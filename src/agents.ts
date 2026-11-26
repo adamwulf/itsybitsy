@@ -24,6 +24,7 @@ import { resolveSandboxEnabled, type PathsConfig, type SandboxConfig } from "./s
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import type { PeerLinkStatus } from "./peers/poller";
 import type { RemoteAgent } from "./peers/peer-link";
+import { treeConnectors, type BareLoneRoot } from "./tui/agent-forest";
 
 /** States that can be written to meta.json */
 export type MetaState = "creating" | "running" | "waiting" | "complete" | "stopped";
@@ -2274,7 +2275,7 @@ export function buildParentDisplayNames(parentDirs: string[]): Map<string, strin
 
 /**
  * Flatten agent tree into display order (depth-first), with indentation level.
- * Computes box-drawing connector strings (├──, └──, │) for tree display.
+ * Box-drawing connectors (├──, └──, │) come from treeConnectors (src/tui/agent-forest.ts).
  * When repos has > 1 entry, inserts repo header rows and groups agents under them.
  * Empty repos (in repos but with no agents) get a header with repoHasAgents=false.
  *
@@ -2316,25 +2317,18 @@ export function flattenAgentTree(
     result.push({ kind: "system-coordinator", state: coordinator.state, age: coordinator.age });
   }
 
-  function walk(agent: Agent, depth: number, ancestorIsLast: boolean[]) {
-    if (agent.archived) return;
-
-    let connector = "";
-    if (ancestorIsLast.length > 0) {
-      // Build prefix from ancestors: "│   " if ancestor has more siblings, "    " if last
-      for (let i = 0; i < ancestorIsLast.length - 1; i++) {
-        connector += ancestorIsLast[i] ? "    " : "│   ";
-      }
-      // Current level connector
-      connector += ancestorIsLast[ancestorIsLast.length - 1] ? "└── " : "├── ";
-    }
-
-    result.push({ kind: "agent", agent, depth, connector });
-    const nonArchivedChildren = agent.children.filter((c) => !c.archived);
-    for (let i = 0; i < nonArchivedChildren.length; i++) {
-      const isLast = i === nonArchivedChildren.length - 1;
-      walk(nonArchivedChildren[i]!, depth + 1, [...ancestorIsLast, isLast]);
-    }
+  // Emit `trees` (depth first, archived agents and their subtrees left out)
+  // with connectors from the one connector routine (src/tui/agent-forest.ts).
+  function emitTrees(trees: Agent[], bareLoneRoot?: BareLoneRoot) {
+    const rows: { agent: Agent; depth: number; parent: number }[] = [];
+    const visit = (agent: Agent, depth: number, parent: number): void => {
+      if (agent.archived) return;
+      const index = rows.push({ agent, depth, parent }) - 1;
+      for (const child of agent.children) visit(child, depth + 1, index);
+    };
+    for (const root of trees) visit(root, 0, -1);
+    const connectors = treeConnectors(rows.map((row) => row.parent), bareLoneRoot ? { bareLoneRoot } : {});
+    rows.forEach(({ agent, depth }, i) => result.push({ kind: "agent", agent, depth, connector: connectors[i]! }));
   }
 
   const nonArchivedRoots = roots.filter((r) => !r.archived);
@@ -2370,10 +2364,7 @@ export function flattenAgentTree(
         const hasNonStoppedAgents = nonCoordinators.some(subtreeHasNonStopped);
         // Repo with agents — emit repo header then walk agents
         result.push({ kind: "repo-header", repoName, repoRegistryName, repoPath, hasAgents: nonCoordinators.length > 0, hasRunningAgents, hasNonStoppedAgents });
-        for (let i = 0; i < nonCoordinators.length; i++) {
-          const isLast = i === nonCoordinators.length - 1;
-          walk(nonCoordinators[i]!, 0, [isLast]);
-        }
+        emitTrees(nonCoordinators);
       } else {
         // Empty repo — just a header
         result.push({ kind: "repo-header", repoName, repoRegistryName, repoPath, hasAgents: false, hasRunningAgents: false, hasNonStoppedAgents: false });
@@ -2419,13 +2410,10 @@ export function flattenAgentTree(
       for (const repoName of sortedNames) emitRepo(repoName);
     }
   } else {
-    // Filter out per-repo coordinators — they don't appear in the agent tree
+    // Filter out per-repo coordinators — they don't appear in the agent tree.
+    // Headerless: a lone root draws no branch, and its children are the top level.
     const nonCoordRoots = nonArchivedRoots.filter(a => a.meta.agentType !== REPO_COORDINATOR_TYPE);
-    const multiRoot = nonCoordRoots.length > 1;
-    for (let ri = 0; ri < nonCoordRoots.length; ri++) {
-      const isLast = ri === nonCoordRoots.length - 1;
-      walk(nonCoordRoots[ri]!, 0, multiRoot ? [isLast] : []);
-    }
+    emitTrees(nonCoordRoots, "flush");
   }
   return result;
 }

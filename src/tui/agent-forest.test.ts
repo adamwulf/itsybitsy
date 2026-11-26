@@ -3,7 +3,7 @@ import { buildAgentTree, flattenAgentTree, type Agent } from "../agents";
 import type { RemoteAgent } from "../peers/peer-link";
 import type { PeerLinkState } from "../peers/poller";
 import { makeAgent, setAgentState } from "../test-utils";
-import { drawForest, favoriteNodes, inSpawnOrder, localForest, MAX_REMOTE_DEPTH, type ForestNode, type LocalAgentRow, type TreeAgentRow } from "./agent-forest";
+import { drawForest, favoriteNodes, inSpawnOrder, localForest, MAX_REMOTE_DEPTH, treeConnectors, type ForestNode, type LocalAgentRow, type TreeAgentRow } from "./agent-forest";
 import { collectPeerRepos } from "./peer-repos";
 
 function local(id: string, manager: string | null, epoch: number, state = "running"): Agent {
@@ -92,6 +92,29 @@ describe("drawForest", () => {
     const rows = drawForest(peerRoots(chain), () => true);
     expect(rows).toHaveLength(3000);
     expect(Math.max(...rows.map((row) => row.connector.length))).toBe(4 * MAX_REMOTE_DEPTH);
+  });
+});
+
+describe("treeConnectors", () => {
+  // root → (a → a1, b): parents in preorder.
+  const parents = [-1, 0, 1, 0];
+
+  test("draws siblings, the last one, and the line beneath a sibling that is not last", () => {
+    expect(treeConnectors(parents)).toEqual(["└── ", "    ├── ", "    │   └── ", "    └── "]);
+    expect(treeConnectors([-1, 0, -1])).toEqual(["├── ", "│   └── ", "└── "]);
+  });
+
+  test("a lone bare root: indented keeps the root's column for the rows beneath, flush starts them at the edge", () => {
+    expect(treeConnectors(parents, { bareLoneRoot: "indented" })).toEqual(["", "    ├── ", "    │   └── ", "    └── "]);
+    expect(treeConnectors(parents, { bareLoneRoot: "flush" })).toEqual(["", "├── ", "│   └── ", "└── "]);
+    // With two roots, neither is bare.
+    expect(treeConnectors([-1, -1], { bareLoneRoot: "flush" })).toEqual(["├── ", "└── "]);
+  });
+
+  test("flattenAgentTree's headerless single repo is the flush layout", () => {
+    const agents = [local("root", null, 1), local("a", "root", 2), local("a1", "a", 3), local("b", "root", 4)];
+    const flat = flattenAgentTree(buildAgentTree(agents), [{ name: "app", path: "/repos/app" }]);
+    expect(flat.map((row) => (row.kind === "agent" ? row.connector : row.kind))).toEqual(treeConnectors(parents, { bareLoneRoot: "flush" }));
   });
 });
 

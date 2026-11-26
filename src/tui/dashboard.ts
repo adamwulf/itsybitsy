@@ -1267,21 +1267,7 @@ export class DashboardComponent implements Component {
         return this.submitRemoteMessage(remote, trimmed);
       }
       if (!agent || !trimmed) return;
-      return promptAndStageAttachmentsIfNeeded({
-        text: trimmed,
-        baseDir: agent.repoPath,
-        showDialog: (d) => this.showDialog(d),
-        closeDialog: () => this.closeDialog(),
-        setNotice: (msg, kind) => this.setNotice(msg, kind),
-        onConfirm: (processedText) => {
-          return this.executeSendAndRefresh(async () => {
-            const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
-            if (result.ok) { this.setNotice(`Sent to ${agent.id}`, "info"); return true; }
-            this.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
-            return false;
-          });
-        },
-      });
+      return this.sendToLocalAgent(agent, trimmed);
     };
     this.inputField.onCancel = () => {
       // clear() already called by InputFieldComponent before firing onCancel
@@ -1343,21 +1329,7 @@ export class DashboardComponent implements Component {
       const agent = this.rightPane.repoCoordinatorAgent;
       const trimmed = text.trim();
       if (!agent || !trimmed) return;
-      return promptAndStageAttachmentsIfNeeded({
-        text: trimmed,
-        baseDir: agent.repoPath,
-        showDialog: (d) => this.showDialog(d),
-        closeDialog: () => this.closeDialog(),
-        setNotice: (msg, kind) => this.setNotice(msg, kind),
-        onConfirm: (processedText) => {
-          return this.executeSendAndRefresh(async () => {
-            const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
-            if (result.ok) { this.setNotice(`Sent to ${agent.id}`, "info"); return true; }
-            this.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
-            return false;
-          });
-        },
-      });
+      return this.sendToLocalAgent(agent, trimmed);
     };
     this.repoCoordinatorInputField.onCancel = () => {
       this.focusManager.setFocus("agent-tree");
@@ -2292,6 +2264,31 @@ export class DashboardComponent implements Component {
       this.invalidate();
       this.tui?.requestRender();
     }
+  }
+
+  /**
+   * Send `text` from an inline input field to a local agent: when `text` names
+   * files, the path dialog asks which to copy to /tmp first; then
+   * `sendStagedMessage` sends it and the result shows as a notice. Resolves
+   * true on acceptance, so the field clears its draft, and false on failure or
+   * when the path dialog is cancelled, so the field keeps it.
+   */
+  private sendToLocalAgent(agent: Agent, text: string): Promise<boolean> {
+    return promptAndStageAttachmentsIfNeeded({
+      text,
+      baseDir: agent.repoPath,
+      showDialog: (d) => this.showDialog(d),
+      closeDialog: () => this.closeDialog(),
+      setNotice: (msg, kind) => this.setNotice(msg, kind),
+      onConfirm: (processedText) => {
+        return this.executeSendAndRefresh(async () => {
+          const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
+          if (result.ok) { this.setNotice(`Sent to ${agent.id}`, "info"); return true; }
+          this.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
+          return false;
+        });
+      },
+    });
   }
 
   /**

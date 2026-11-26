@@ -3493,6 +3493,47 @@ describe("DashboardComponent right pane and navigation features", () => {
     }
   });
 
+  test("the per-repo coordinator field sends to its coordinator and resolves whether the send was accepted", async () => {
+    const sends: Array<[string, string]> = [];
+    let accept = true;
+    setStagedSenderForTests(async (agent, message) => {
+      sends.push([agent.repoPath, message]);
+      return accept
+        ? { ok: true, exitCode: 0, stdout: "", stderr: "" }
+        : { ok: false, exitCode: 1, stdout: "", stderr: "no tmux session" };
+    });
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult(1));
+    try {
+      dashboard = makeDashboard();
+      const coord = _makeAgent({ id: "app", repoPath: "/x/app", repoName: "app" });
+      coord.meta.agentType = "repo-coordinator";
+      dashboard.watcher = {
+        lastAgents: [coord],
+        lastLiveTmuxSessions: new Set<string>(),
+        healthReports: new Map(),
+        refresh: () => {},
+        updateRepos: () => {},
+        recheckHealth: () => {},
+      } as unknown as DashboardComponent["watcher"];
+      dashboard.onUpdate([coord], [makeFlatRepoHeader("app", "/x/app")], []);
+      dashboard.agentTree.selectByRepoPath("/x/app");
+      dashboard.syncSelectedAgent();
+      expect(dashboard.rightPane.repoCoordinatorAgent).toBe(coord);
+
+      expect(await dashboard.repoCoordinatorInputField.onSubmit!("  hello  ")).toBe(true);
+      expect(sends).toEqual([["/x/app", "hello"]]);
+      expect(dashboard.notice).toBe("Sent to app");
+
+      accept = false;
+      expect(await dashboard.repoCoordinatorInputField.onSubmit!("again")).toBe(false);
+      expect(sends).toEqual([["/x/app", "hello"], ["/x/app", "again"]]);
+      expect(dashboard.notice).toBe("Send failed: no tmux session");
+    } finally {
+      tmuxPollerSpawnCtx.reset();
+      resetStagedSenderForTests();
+    }
+  });
+
   test("a question marks (red) and filters to its own repo's agent, not another repo's agent with the same id", () => {
     dashboard = makeDashboard();
     dashboard.setMachineName("studio");

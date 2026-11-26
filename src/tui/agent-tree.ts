@@ -222,7 +222,7 @@ export function remoteStateColor(state: string): string {
   return Object.hasOwn(colors, state) ? colors[state]! : colors.unknown!;
 }
 
-/** Reverse-video a selected row across its full width. Every tree row kind uses it. */
+/** Reverse-video a selected row across its full width. Every selectable tree row uses it. */
 function highlightRow(truncated: string, selected: boolean, width: number): string {
   if (!selected) return truncated;
   const pad = Math.max(0, width - visibleWidth(truncated));

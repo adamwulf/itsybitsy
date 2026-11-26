@@ -2268,7 +2268,7 @@ export class DashboardComponent implements Component {
 
   /**
    * Send `text` from an inline input field to a local agent: when `text` names
-   * files, the path dialog asks which to copy to /tmp first; then
+   * files, the path dialog asks which to copy as attachments first; then
    * `sendStagedMessage` sends it and the result shows as a notice. Resolves
    * true on acceptance, so the field clears its draft, and false on failure or
    * when the path dialog is cancelled, so the field keeps it.

@@ -18,8 +18,7 @@ function remotePane(fetch: Fetch, every: Every = () => () => {}) {
   const poller = new PeerPanePoller(fetch, { onOutput: p => pane.setPane(p), onError: m => pane.setError(m) }, every);
   const select = (selection: Selection, denial: string | null = null) => {
     const dropped = pane.select(selection, denial);
-    poller.setLines(pane.captureLines());
-    poller.setTarget(selection && denial === null ? { peerId: selection.peerId, target: selection.target } : null);
+    poller.setTarget(selection && denial === null ? { peerId: selection.peerId, target: selection.target } : null, pane.captureLines());
     if (dropped) poller.refresh();
   };
   return { pane, poller, select };

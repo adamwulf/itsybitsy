@@ -10777,6 +10777,70 @@ describe("Unified peer repos in the Agents tree", () => {
     }
   });
 
+  /** A peer's capture of `lines` numbered history lines, then a Claude input box and three status lines. */
+  const peerHistory = (lines: number) => [
+    ...Array.from({ length: lines }, (_, i) => "history " + (lines - i)),
+    "─".repeat(300), "❯ ", "─".repeat(300), "  status one", "  status two", "  status three",
+  ].join("\n");
+
+  test("leaving a scrolled-back remote agent reads only the row it moves to, with that row's budget", async () => {
+    const { dashboard, service } = setup();
+    const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+    service.fetchPane.mockImplementation(async (_peer, _target, lines) => ({ state: "running", text: peerHistory(lines) }));
+    try {
+      selectByKey(dashboard, WORKER_KEY);
+      const screen = () => stripAnsi(dashboard.render(180).join("\n"));
+      await waitFor(() => screen().includes("history 1"));
+      for (let i = 0; i < 80; i++) { dashboard.handleInput(";"); screen(); }
+      await waitFor(() => /history [2-9]\d\d/.test(screen()));
+      const worker = service.fetchPane.mock.calls.at(-1)!;
+      expect(worker[1]).toEqual({ op: "agent-pane", repo: "itsybitsy", id: "worker-abc" });
+      expect(worker[2]).toBeGreaterThan(200);
+      // The worker's reads have settled; move to the manager above it.
+      await Bun.sleep(0);
+      const before = service.fetchPane.mock.calls.length;
+      dashboard.handleInput("k");
+      expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
+      screen();
+      await Bun.sleep(0);
+      expect(service.fetchPane.mock.calls.slice(before)).toEqual([
+        [PEER_B, { op: "agent-pane", repo: "itsybitsy", id: "manager-def" }, 200],
+      ]);
+    } finally {
+      running.mockRestore();
+      dashboard.stopPolling();
+    }
+  });
+
+  test("re-syncing an unchanged remote selection while scrolled back, or opening a dialog, starts no read", async () => {
+    const { dashboard, service } = setup();
+    const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+    service.fetchPane.mockImplementation(async (_peer, _target, lines) => ({ state: "running", text: peerHistory(lines) }));
+    try {
+      // The manager reports no model, so its capture is sliced by Claude's detector.
+      selectByKey(dashboard, agentKey(PEER_B, "itsybitsy", "manager-def"));
+      const screen = () => stripAnsi(dashboard.render(180).join("\n"));
+      await waitFor(() => screen().includes("status one"));
+      expect((dashboard as any).remotePane.statusLines(80)).toHaveLength(3);
+      for (let i = 0; i < 80; i++) { dashboard.handleInput(";"); screen(); }
+      await waitFor(() => /history [2-9]\d\d/.test(screen()));
+      expect(service.fetchPane.mock.calls.at(-1)![2]).toBeGreaterThan(200);
+      await Bun.sleep(0);
+      const before = service.fetchPane.mock.calls.length;
+      // The three status lines sit under the editor; the re-sync sizes the pane as render() does.
+      for (let i = 0; i < 3; i++) { (dashboard as any).syncRemotePane(); screen(); }
+      await Bun.sleep(0);
+      expect(service.fetchPane.mock.calls.length).toBe(before);
+      dashboard.handleInput("?");
+      expect(dashboard.dialog).not.toBeNull();
+      await Bun.sleep(0);
+      expect(service.fetchPane.mock.calls.length).toBe(before);
+    } finally {
+      running.mockRestore();
+      dashboard.stopPolling();
+    }
+  });
+
   test("scrolling a remote agent requests older history on the next poll", async () => {
     const { dashboard, service } = setup();
     const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);

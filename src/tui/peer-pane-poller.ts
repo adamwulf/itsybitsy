@@ -44,15 +44,24 @@ export class PeerPanePoller {
     },
   ) {}
 
-  /** Poll `source`, or nothing. The same source again is a no-op. */
-  setTarget(source: PeerPaneSource | null): void {
+  /**
+   * Poll `source` for `lines` of history, or nothing: one change, so a new
+   * line count never reads the source being left. A new source reads once at
+   * once, with these lines. The same source again only takes the line count
+   * (setLines); null stops reads and keeps the count.
+   */
+  setTarget(source: PeerPaneSource | null, lines: number): void {
     const key = source && JSON.stringify([source.peerId, source.target]);
-    if (key === this.key) return;
+    if (key === this.key) {
+      this.setLines(lines);
+      return;
+    }
     this.cancel?.();
     this.cancel = null;
     this.key = key;
     this.source = null;
     this.last = null;
+    this.lines = clampPaneLines(lines);
     if (source === null) return;
     // A fresh identity, so a result for an earlier selection of the same pane is stale.
     const active = { ...source };
@@ -63,9 +72,10 @@ export class PeerPanePoller {
   }
 
   /**
-   * Lines of history to request, clamped to the wire's 200–5,000. A changed
-   * count reads at once, as TmuxPoller.setLines does, or as soon as the
-   * peer's read slot frees.
+   * Lines of history to request from the current source, clamped to the
+   * wire's 200–5,000. A changed count reads at once, as TmuxPoller.setLines
+   * does, or as soon as the peer's read slot frees. A caller changing the
+   * source too passes both to setTarget instead.
    */
   setLines(lines: number): void {
     const clamped = clampPaneLines(lines);

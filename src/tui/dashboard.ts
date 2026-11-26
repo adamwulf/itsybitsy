@@ -379,24 +379,24 @@ function remoteAgentKey(row: Extract<RemoteEntry, { kind: "remote-agent" }>): st
  * and the right pane's "not available" placeholder, side by side
  * on the split layout's seam, `height` rows. Each is word-wrapped to its pane
  * (the right pane is often narrow), and a word longer than the pane is broken.
- * `input` renders the message editor and the CLI's status lines at the center
- * pane's width; they sit at the bottom of the center pane, as on a local
- * agent's tmux pane. `rightPane`, when given, renders the right pane in place
- * of the placeholder.
+ * `center` is the center column's width and the rows above the editor
+ * (DashboardComponent.remoteCaptureSize). `input` renders the message editor
+ * and the CLI's status lines at that width; they sit at the bottom of the
+ * center pane, as on a local agent's tmux pane. `rightPane`, when given,
+ * renders the right pane in place of the placeholder.
  */
-function renderRemotePanes(entry: RemoteEntry, pane: RemotePane, mainWidth: number, leftPaneW: number, height: number, input?: (width: number) => string[], rightPane?: (width: number, rows: number) => string[]): string[] {
-  const lw = Math.max(1, Math.min(leftPaneW, mainWidth - 2));
+function renderRemotePanes(entry: RemoteEntry, pane: RemotePane, mainWidth: number, center: { width: number; height: number }, height: number, input?: (width: number) => string[], rightPane?: (width: number, rows: number) => string[]): string[] {
+  const lw = center.width;
   const rw = Math.max(1, mainWidth - lw - 1);
   const editor = input?.(lw) ?? [];
   const placeholder = (text: string, width: number, rows: number) =>
     padLines(wordWrapSingleLine(text, width).map((line) => `${DIM}${truncateToWidth(line, width, "")}${RESET}`), rows);
-  const bodyHeight = Math.max(0, height - editor.length);
-  const body = entry.kind === "remote-repo-header" ? placeholder(`Remote repo on ${entry.peerName} (read-only)`, lw, bodyHeight) : pane.render(lw, bodyHeight);
+  const body = entry.kind === "remote-repo-header" ? placeholder(`Remote repo on ${entry.peerName} (read-only)`, lw, center.height) : pane.render(lw, center.height);
   // Clamped like the coordinator's view: the peer's status lines can be long (a `/` menu).
-  const center = [...body, ...editor].slice(0, height);
+  const column = [...body, ...editor].slice(0, height);
   const right = rightPane?.(rw, height) ?? placeholder(REMOTE_RIGHT_PANE_TEXT, rw, height);
   const sep = `${DIM_GRAY}│${RESET}`;
-  return center.map((line, i) => closeOsc8(padToWidth(line, lw)) + sep + (right[i] ?? ""));
+  return column.map((line, i) => closeOsc8(padToWidth(line, lw)) + sep + (right[i] ?? ""));
 }
 
 /**
@@ -887,16 +887,18 @@ export class DashboardComponent implements Component {
         ? { peerId: row.peerId, target: { op: "agent-pane", repo: row.remote.repoRegistryName, id: row.remote.id } }
         : { peerId: row.peerId, target: { op: "coordinator-pane" } };
       const denial = this.peerService.remoteStartDenial;
-      this.remotePane.displayHeight = Math.max(0, this.availableMainHeight() - this.inputField.getHeight(this.getMainWidth()));
       const dropped = this.remotePane.select({ ...source, model: row.kind === "remote-agent" ? row.remote.model : null }, denial);
-      this.remotePanePoller.setLines(this.remotePane.captureLines());
-      // A denial sends no request. A dialog, the expanded tree or the agent's
-      // questions cover the pane: reads pause, and a late result is discarded.
-      this.remotePanePoller.setTarget(denial === null && visible && !this.remoteQuestionsVisible ? source : null);
+      // The height render() gives the capture, so re-syncing the same
+      // selection asks for the lines it already reads.
+      this.remotePane.displayHeight = this.remoteCaptureSize(row).height;
+      // One change: the target, whether it is read, and how much. A denial
+      // sends no request. A dialog, the expanded tree or the agent's questions
+      // cover the pane: reads pause, and a late result is discarded.
+      this.remotePanePoller.setTarget(denial === null && visible && !this.remoteQuestionsVisible ? source : null, this.remotePane.captureLines());
       // A new model on the same source: the pane dropped its capture, so read again now.
       if (dropped) this.remotePanePoller.refresh();
     } else {
-      this.remotePanePoller.setTarget(null);
+      this.remotePanePoller.setTarget(null, this.remotePane.captureLines());
       this.remotePane.select(null);
     }
     // Read a remote agent's prompt only while INITIAL PROMPT shows it.
@@ -904,6 +906,21 @@ export class DashboardComponent implements Component {
       && this.tmuxPoller.isRunning() && this.peerService
       ? { key: remoteAgentKey(row), peerId: row.peerId, repo: row.remote.repoRegistryName, id: row.remote.id }
       : null);
+  }
+
+  /**
+   * The remote pane's capture width and body height, as render() lays them
+   * out: a peer coordinator at the main width, a remote agent (or a header's
+   * placeholder) in the split's center column. The rows are what is left above
+   * the message editor and the CLI's status lines; a header has neither.
+   * `termWidth` is render()'s width; without it, the terminal's.
+   */
+  private remoteCaptureSize(row: RemoteEntry, termWidth?: number): { width: number; height: number } {
+    const layout = this.liveLayout(termWidth);
+    const mainWidth = getLiveMainWidth(layout);
+    const width = row.kind === "remote-coordinator" ? mainWidth : Math.max(1, Math.min(getLiveLeftPaneWidth(layout), mainWidth - 2));
+    const editor = row.kind === "remote-repo-header" ? 0 : this.inputField.getHeight(width) + this.remotePane.statusLines(width).length;
+    return { width, height: Math.max(0, this.availableMainHeight() - editor) };
   }
   watcher: AgentWatcher | null = null;
   repos: RepoEntry[] = [];
@@ -1474,7 +1491,7 @@ export class DashboardComponent implements Component {
 
   stopPolling() {
     this.tmuxPoller.stop();
-    this.remotePanePoller.setTarget(null);
+    this.remotePanePoller.setTarget(null, this.remotePane.captureLines());
     this.remotePane.select(null);
     this.remotePrompt.select(null);
     this.coordinatorPoller.stop();
@@ -4314,12 +4331,14 @@ export class DashboardComponent implements Component {
       const focused = this.focusManager.current() === "active-agent";
       this.inputField.active = acceptsText && focused && this.focusManager.subFocus !== "pane";
       this.inputField.setFocusState(this.focusManager.subFocus === "send" ? "send" : "text");
+      // The geometry syncRemotePane sizes the reads from.
+      const captureSize = this.remoteCaptureSize(remote, width);
       if (remoteCoordinator) {
         // Full width, like the local coordinator's TMUX view: the capture with
         // its input box sliced off, this input field, then the CLI's status lines.
         // Clamped like the local view: the peer's status lines can be long (a `/` menu).
         const input = [...this.inputField.render(mainWidth), ...this.remotePane.statusLines(mainWidth)];
-        const body = this.remotePane.render(mainWidth, Math.max(0, availableHeight - input.length));
+        const body = this.remotePane.render(captureSize.width, captureSize.height);
         mainLines = [mainTitleSep, ...[...body, ...input].slice(0, availableHeight)];
       } else {
         // As on a local agent: the input field, then the CLI's status lines sliced off the capture.
@@ -4332,7 +4351,7 @@ export class DashboardComponent implements Component {
             return this.rightPane.render(width);
           }
           : undefined;
-        mainLines = [mainTitleSep, ...renderRemotePanes(remote, this.remotePane, mainWidth, leftPaneW, availableHeight, input, prompt)];
+        mainLines = [mainTitleSep, ...renderRemotePanes(remote, this.remotePane, mainWidth, captureSize, availableHeight, input, prompt)];
       }
       // As tmuxPoller.setLines: capture what the pane shows at its scroll offset.
       this.remotePanePoller.setLines(this.remotePane.captureLines());

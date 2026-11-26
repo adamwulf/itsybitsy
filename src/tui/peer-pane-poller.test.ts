@@ -1,0 +1,64 @@
+import { expect, mock, test } from "bun:test";
+import { PeerPanePoller } from "./peer-pane-poller";
+import type { PeerPane, PeerPaneTarget } from "../peers/peer-link";
+
+const coordinator = { peerId: "A", target: { op: "coordinator-pane" } } as const;
+
+/** A poller whose interval is driven by hand: `tick()` runs the current timer once. */
+function rig(fetch: (peerId: string, target: PeerPaneTarget, lines: number) => Promise<PeerPane>) {
+  const events = { onOutput: mock((_pane: PeerPane) => {}), onError: mock((_message: string) => {}) };
+  let tick: (() => void) | null = null;
+  const every = mock((_ms: number, run: () => void) => { tick = run; return () => { tick = null; }; });
+  const poller = new PeerPanePoller(fetch, events, every);
+  return { poller, events, every, tick: () => tick?.() };
+}
+
+test("unchanged output and a repeated reason are delivered once; output after an error is delivered again", async () => {
+  const fetch = mock(async (): Promise<PeerPane> => ({ state: "running", text: "same" }));
+  const { poller, events, every, tick } = rig(fetch);
+  poller.setTarget(coordinator);
+  expect(every.mock.calls[0]![0]).toBe(2_000);
+  await Bun.sleep(0);
+  tick();
+  await Bun.sleep(0);
+  expect(events.onOutput.mock.calls).toEqual([[{ state: "running", text: "same" }]]);
+  fetch.mockRejectedValueOnce(new Error("down\u0007")).mockRejectedValueOnce(new Error("down"));
+  tick();
+  await Bun.sleep(0);
+  tick();
+  await Bun.sleep(0);
+  // The reason is sanitized; the same reason twice is one delivery.
+  expect(events.onError.mock.calls).toEqual([["down"]]);
+  tick();
+  await Bun.sleep(0);
+  expect(events.onOutput).toHaveBeenCalledTimes(2);
+});
+
+test("the same source again is a no-op; null stops and discards the read in flight", async () => {
+  const pending = Promise.withResolvers<PeerPane>();
+  const fetch = mock((_peer: string, _target: PeerPaneTarget, _lines: number) => pending.promise);
+  const { poller, events, every } = rig(fetch);
+  poller.setTarget(coordinator);
+  poller.setTarget({ peerId: "A", target: { op: "coordinator-pane" } });
+  expect(every).toHaveBeenCalledTimes(1);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  poller.setTarget(null);
+  pending.resolve({ state: "running", text: "late" });
+  await Bun.sleep(0);
+  expect(events.onOutput).not.toHaveBeenCalled();
+});
+
+test("refresh reads now and delivers an unchanged reply; the line count is clamped to the wire's range", async () => {
+  const fetch = mock(async (_peer: string, _target: PeerPaneTarget, _lines: number): Promise<PeerPane> => ({ state: "running", text: "same" }));
+  const { poller, events } = rig(fetch);
+  poller.setLines(9_000);
+  poller.setTarget(coordinator);
+  await Bun.sleep(0);
+  poller.refresh();
+  await Bun.sleep(0);
+  expect(fetch.mock.calls.map(call => call[2])).toEqual([5_000, 5_000]);
+  expect(events.onOutput).toHaveBeenCalledTimes(2);
+  poller.setTarget(null);
+  poller.refresh();
+  expect(fetch).toHaveBeenCalledTimes(2);
+});

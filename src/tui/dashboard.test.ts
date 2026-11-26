@@ -10694,7 +10694,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
     const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
     const timers = new Set<() => void>();
-    (dashboard as any).remotePane.every = (_ms: number, tick: () => void) => {
+    (dashboard as any).remotePanePoller.every = (_ms: number, tick: () => void) => {
       timers.add(tick);
       return () => timers.delete(tick);
     };
@@ -10748,7 +10748,7 @@ describe("Unified peer repos in the Agents tree", () => {
     const { dashboard, service } = setup();
     const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
     let poll: () => void = () => {};
-    (dashboard as any).remotePane.every = (_ms: number, tick: () => void) => { poll = tick; return () => {}; };
+    (dashboard as any).remotePanePoller.every = (_ms: number, tick: () => void) => { poll = tick; return () => {}; };
     service.fetchPane.mockImplementation(async (_peer, _target, lines) => ({
       state: "running", text: Array.from({ length: lines }, (_, i) => "history " + (lines - i)).join("\n"),
     }));
@@ -10795,8 +10795,8 @@ describe("Unified peer repos in the Agents tree", () => {
       // still fill the terminal exactly, with the editor kept on screen.
       const menu = Array.from({ length: 60 }, (_, i) => `  /command-${i}`);
       service.fetchPane.mockResolvedValue({ state: "running", text: ["peer reply", sep, "❯ /", sep, ...menu].join("\n") });
-      const pane = (dashboard as any).remotePane;
-      pane.poll(pane.active);
+      const poller = (dashboard as any).remotePanePoller;
+      poller.poll(poller.source);
       await waitFor(() => stripAnsi(dashboard.render(180).join("\n")).includes("/command-0"));
       const lines = dashboard.render(180);
       expect(lines).toHaveLength(process.stdout.rows);
@@ -10874,7 +10874,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
     const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
     const cancel = mock(() => {});
-    (dashboard as any).remotePane.every = () => cancel;
+    (dashboard as any).remotePanePoller.every = () => cancel;
     try {
       selectByKey(dashboard, PEER_B + "/@system");
       const remaining = [{ id: PEER_C, name: "Renamed machine", pairedAt: "now" }];
@@ -14202,7 +14202,7 @@ describe("Unified peer repos in the Agents tree", () => {
       const { dashboard } = setupQuestions();
       const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
       const timers = new Set<() => void>();
-      (dashboard as any).remotePane.every = (_ms: number, tick: () => void) => {
+      (dashboard as any).remotePanePoller.every = (_ms: number, tick: () => void) => {
         timers.add(tick);
         return () => timers.delete(tick);
       };

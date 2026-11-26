@@ -1,8 +1,26 @@
 import { expect, mock, test } from "bun:test";
 import { RemotePane } from "./remote-pane";
+import { PeerPanePoller } from "./peer-pane-poller";
 import { createFakeClock } from "../peers/test-pair-transport";
 import { stripAnsi } from "../parse-state";
-import type { PeerPane } from "../peers/peer-link";
+import type { PeerPane, PeerPaneTarget } from "../peers/peer-link";
+
+type Fetch = (peerId: string, target: PeerPaneTarget, lines: number) => Promise<PeerPane>;
+type Every = (ms: number, tick: () => void) => () => void;
+type Selection = Parameters<RemotePane["select"]>[0];
+
+/** A RemotePane fed by a PeerPanePoller, wired as the dashboard wires them (syncRemotePane). */
+function remotePane(fetch: Fetch, every: Every = () => () => {}) {
+  const pane = new RemotePane();
+  const poller = new PeerPanePoller(fetch, { onOutput: p => pane.setPane(p), onError: m => pane.setError(m) }, every);
+  const select = (selection: Selection, denial: string | null = null) => {
+    const dropped = pane.select(selection, denial);
+    poller.setLines(pane.captureLines());
+    poller.setTarget(selection && denial === null ? { peerId: selection.peerId, target: selection.target } : null);
+    if (dropped) poller.refresh();
+  };
+  return { pane, poller, select };
+}
 
 test("reads immediately and every two seconds, serializes per peer, and ignores stale completions", async () => {
   const clock = createFakeClock();
@@ -12,19 +30,19 @@ test("reads immediately and every two seconds, serializes per peer, and ignores 
     return () => cancel();
   };
   const requests: { id: string; reply: ReturnType<typeof Promise.withResolvers<PeerPane>> }[] = [];
-  const pane = new RemotePane(id => {
+  const { pane, select } = remotePane(id => {
     const reply = Promise.withResolvers<PeerPane>();
     requests.push({ id, reply });
     return reply.promise;
-  }, () => {}, every);
+  }, every);
   const output = () => stripAnsi(pane.render(60, 4).join("\n"));
   clock.advance(6_000);
   expect(requests).toHaveLength(0);
-  pane.select({ peerId: "A", target: { op: "coordinator-pane" } });
+  select({ peerId: "A", target: { op: "coordinator-pane" } });
   clock.advance(4_000);
   expect(requests.map(r => r.id)).toEqual(["A"]);
-  pane.select({ peerId: "B", target: { op: "coordinator-pane" } });
-  pane.select({ peerId: "A", target: { op: "coordinator-pane" } });
+  select({ peerId: "B", target: { op: "coordinator-pane" } });
+  select({ peerId: "A", target: { op: "coordinator-pane" } });
   expect(requests.map(r => r.id)).toEqual(["A", "B"]);
   for (const { reply } of requests) reply.resolve({ state: "running", text: "stale" });
   await Promise.resolve();
@@ -45,7 +63,7 @@ test("reads immediately and every two seconds, serializes per peer, and ignores 
   await Promise.resolve();
   expect(output()).toContain("new capture");
   expect(output()).not.toContain("peer went offline");
-  pane.select(null);
+  select(null);
   clock.advance(20_000);
   expect(requests).toHaveLength(5);
 });
@@ -53,8 +71,8 @@ test("reads immediately and every two seconds, serializes per peer, and ignores 
 test("a denied selection displays the reason without scheduling a read", () => {
   const fetch = mock(async () => ({ state: "", text: "" }));
   const every = mock(() => () => {});
-  const pane = new RemotePane(fetch, () => {}, every);
-  pane.select({ peerId: "A", target: { op: "coordinator-pane" } }, "Human dashboard required");
+  const { pane, select } = remotePane(fetch, every);
+  select({ peerId: "A", target: { op: "coordinator-pane" } }, "Human dashboard required");
   expect(pane.render(60, 2)).toContain("Human dashboard required");
   expect(fetch).not.toHaveBeenCalled();
   expect(every).not.toHaveBeenCalled();
@@ -63,15 +81,15 @@ test("a denied selection displays the reason without scheduling a read", () => {
 test("the coordinator's input box is sliced off and its status lines are returned below it", async () => {
   const sep = "─".repeat(200);
   const text = ["reply one", "reply two", sep, "❯ ", sep, "  ⏵⏵ auto mode on (shift+tab to cycle)", "  Update available!", ""].join("\n");
-  const pane = new RemotePane(async () => ({ state: "running", text }), () => {}, () => () => {});
-  pane.select({ peerId: "A", target: { op: "coordinator-pane" } });
+  const { pane, select } = remotePane(async () => ({ state: "running", text }));
+  select({ peerId: "A", target: { op: "coordinator-pane" } });
   await Promise.resolve();
   expect(pane.render(40, 3).map(stripAnsi)).toEqual(["reply one", "reply two", ""]);
   expect(pane.statusLines(20).map(stripAnsi)).toEqual(["  ⏵⏵ auto mode on (s", "  Update available!"]);
-  pane.select({ peerId: "B", target: { op: "coordinator-pane" } }, "Human dashboard required");
+  select({ peerId: "B", target: { op: "coordinator-pane" } }, "Human dashboard required");
   expect(pane.statusLines(20)).toEqual([]);
   // An agent without a model (Claude, as for a local agent) is sliced the same way.
-  pane.select({ peerId: "A", target: { op: "agent-pane", repo: "r", id: "a" }, model: null });
+  select({ peerId: "A", target: { op: "agent-pane", repo: "r", id: "a" }, model: null });
   await Promise.resolve();
   expect(pane.render(40, 3).map(stripAnsi)).toEqual(["reply one", "reply two", ""]);
   expect(pane.statusLines(20).map(stripAnsi)).toEqual(["  ⏵⏵ auto mode on (s", "  Update available!"]);
@@ -80,9 +98,9 @@ test("the coordinator's input box is sliced off and its status lines are returne
 test("an agent's input box is sliced off by the detector for the CLI its model names", async () => {
   const codexStatus = "gpt-5-codex · ~/proj · Context 42% · 3h left";
   const text = ["codex reply", "› draft", codexStatus].join("\n");
-  const pane = new RemotePane(async () => ({ state: "running", text }), () => {}, () => () => {});
+  const { pane, select } = remotePane(async () => ({ state: "running", text }));
   const view = async (model: string) => {
-    pane.select({ peerId: "A", target: { op: "agent-pane", repo: "r", id: "a" }, model });
+    select({ peerId: "A", target: { op: "agent-pane", repo: "r", id: "a" }, model });
     await Promise.resolve();
     return { body: pane.render(60, 3).map(stripAnsi), status: pane.statusLines(60).map(stripAnsi) };
   };
@@ -94,8 +112,8 @@ test("an agent's input box is sliced off by the detector for the CLI its model n
 
 test("an agy agent's background-task section stays in its status lines, below the input box", async () => {
   const text = await Bun.file(new URL("../fixtures/agy-background-task.txt", import.meta.url)).text();
-  const pane = new RemotePane(async () => ({ state: "running", text }), () => {}, () => () => {});
-  pane.select({ peerId: "A", target: { op: "agent-pane", repo: "r", id: "a" }, model: "agy:default" });
+  const { pane, select } = remotePane(async () => ({ state: "running", text }));
+  select({ peerId: "A", target: { op: "agent-pane", repo: "r", id: "a" }, model: "agy:default" });
   await Promise.resolve();
   expect(stripAnsi(pane.render(100, 20).join("\n")).trim()).toBe("WAITING");
   expect(pane.statusLines(100).map(stripAnsi)).toEqual([
@@ -109,8 +127,8 @@ test("scrollback clamps at each wrap width, counts the lines below as a local pa
   let tick: () => void = () => {};
   const [a, b, c] = ["a", "b", "c"].map(ch => ch.repeat(22)) as [string, string, string];
   const fetch = mock(async () => ({ state: "running", text: `${a}${a}\n${b}${b}\n${c}${c}` }));
-  const pane = new RemotePane(fetch, () => {}, (_ms, poll) => { tick = poll; return () => {}; });
-  pane.select({ peerId: "A", target: { op: "coordinator-pane" } });
+  const { pane, select } = remotePane(fetch, (_ms, poll) => { tick = poll; return () => {}; });
+  select({ peerId: "A", target: { op: "coordinator-pane" } });
   await Promise.resolve();
   const rows = (w: number) => pane.render(w, 4).map(stripAnsi);
   // Without an error line the indicator is the pane's last row. Six rows at
@@ -133,7 +151,7 @@ test("scrollback clamps at each wrap width, counts the lines below as a local pa
   expect(rows(22)).toEqual([b, b, "── ↓ 2 lines below ──", "down"]);
   pane.scroll(-2);
   expect(rows(22)).toEqual([b, c, c, "down"]);
-  pane.select(null);
+  select(null);
 });
 
 
@@ -141,11 +159,11 @@ test("switching from the coordinator to an agent on the same peer discards the o
   let poll = () => {};
   const pending = Promise.withResolvers<PeerPane>();
   const fetch = mock((_peer: string, _target: import("../peers/peer-link").PeerPaneTarget, _lines: number) => pending.promise);
-  const pane = new RemotePane(fetch, () => {}, (_ms, tick) => { poll = tick; return () => {}; });
+  const { pane, select } = remotePane(fetch, (_ms, tick) => { poll = tick; return () => {}; });
   const agent = { op: "agent-pane", repo: "app", id: "worker" } as const;
   pane.render(40, 250);
-  pane.select({ peerId: "B", target: { op: "coordinator-pane" } });
-  pane.select({ peerId: "B", target: agent });
+  select({ peerId: "B", target: { op: "coordinator-pane" } });
+  select({ peerId: "B", target: agent });
   poll();
   expect(fetch.mock.calls).toEqual([["B", { op: "coordinator-pane" }, 260]]);
   fetch.mockResolvedValueOnce({ state: "running", text: "current worker" });
@@ -155,5 +173,5 @@ test("switching from the coordinator to an agent on the same peer discards the o
   await Promise.resolve();
   expect(fetch.mock.calls[1]).toEqual(["B", agent, 260]);
   expect(pane.render(40, 250)).toContain("current worker");
-  pane.select(null);
+  select(null);
 });

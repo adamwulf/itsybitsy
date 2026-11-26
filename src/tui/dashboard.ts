@@ -65,6 +65,7 @@ import { installWatchCrashHandlers, type WatchCrashHandlers } from "./watch-cras
 import { wrapSingleLine, wordWrapLines, wordWrapSingleLine, padLines } from "./wrap";
 import { CaptureView, captureBudget, noSessionPanel, openedInTerminalPanel } from "./capture-view";
 import { RemotePane } from "./remote-pane";
+import { PeerPanePoller, type PeerPaneSource } from "./peer-pane-poller";
 import { RemotePrompt } from "./remote-prompt";
 import { closeOsc8 } from "../hyperlinks";
 import { codexUsageResult, fetchGeminiUsage, newerCodexReading, passedCodexResets, readCodexLogUsage } from "../usage";
@@ -857,9 +858,14 @@ export class DashboardComponent implements Component {
    * snapshot lists it.
    */
   private readonly acknowledgedPeerQuestions = new Set<string>();
-  private readonly remotePane = new RemotePane(
+  /** The selected remote agent's or peer coordinator's capture, fed by remotePanePoller as tmuxPane is by tmuxPoller. */
+  private readonly remotePane = new RemotePane();
+  private readonly remotePanePoller = new PeerPanePoller(
     (peerId, target, lines) => this.peerService!.fetchPane(peerId, target, lines),
-    () => this.tui?.requestRender(),
+    {
+      onOutput: (pane) => { this.remotePane.setPane(pane); this.tui?.requestRender(); },
+      onError: (message) => { this.remotePane.setError(message); this.tui?.requestRender(); },
+    },
   );
   private readonly remotePrompt = new RemotePrompt(
     (peerId, repo, id) => this.peerService!.fetchAgentPrompt(peerId, repo, id),
@@ -876,12 +882,20 @@ export class DashboardComponent implements Component {
     const row = this.remoteSelection;
     const visible = this._dialog === null && !this.expandedAgentsTreeVisible;
     if (row && row.kind !== "remote-repo-header" && this.tmuxPoller.isRunning() && this.peerService) {
+      const source: PeerPaneSource = row.kind === "remote-agent"
+        ? { peerId: row.peerId, target: { op: "agent-pane", repo: row.remote.repoRegistryName, id: row.remote.id } }
+        : { peerId: row.peerId, target: { op: "coordinator-pane" } };
+      const denial = this.peerService.remoteStartDenial;
       this.remotePane.displayHeight = Math.max(0, this.availableMainHeight() - this.inputField.getHeight(this.getMainWidth()));
-      this.remotePane.select(row.kind === "remote-agent"
-        ? { peerId: row.peerId, target: { op: "agent-pane", repo: row.remote.repoRegistryName, id: row.remote.id }, model: row.remote.model }
-        : { peerId: row.peerId, target: { op: "coordinator-pane" } },
-      this.peerService.remoteStartDenial, visible && !this.remoteQuestionsVisible);
+      const dropped = this.remotePane.select({ ...source, model: row.kind === "remote-agent" ? row.remote.model : null }, denial);
+      this.remotePanePoller.setLines(this.remotePane.captureLines());
+      // A denial sends no request. A dialog, the expanded tree or the agent's
+      // questions cover the pane: reads pause, and a late result is discarded.
+      this.remotePanePoller.setTarget(denial === null && visible && !this.remoteQuestionsVisible ? source : null);
+      // A new model on the same source: the pane dropped its capture, so read again now.
+      if (dropped) this.remotePanePoller.refresh();
     } else {
+      this.remotePanePoller.setTarget(null);
       this.remotePane.select(null);
     }
     // Read a remote agent's prompt only while INITIAL PROMPT shows it.
@@ -1459,6 +1473,7 @@ export class DashboardComponent implements Component {
 
   stopPolling() {
     this.tmuxPoller.stop();
+    this.remotePanePoller.setTarget(null);
     this.remotePane.select(null);
     this.remotePrompt.select(null);
     this.coordinatorPoller.stop();
@@ -2341,6 +2356,8 @@ export class DashboardComponent implements Component {
     // A remote agent's QUESTIONS hide its capture: scroll the list, as for a local agent.
     if (remoteMessageTarget(this.remoteSelection) && !this.remoteQuestionsVisible) {
       this.remotePane.scroll(up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP);
+      this.remotePanePoller.setLines(this.remotePane.captureLines());
+      this.tui?.requestRender();
       // As on a local agent, a remote agent's right pane (INITIAL PROMPT) scrolls
       // with the output. A peer coordinator has no right pane.
       if (this.remoteSelection?.kind === "remote-agent") {
@@ -4282,6 +4299,8 @@ export class DashboardComponent implements Component {
           : undefined;
         mainLines = [mainTitleSep, ...renderRemotePanes(remote, this.remotePane, mainWidth, leftPaneW, availableHeight, input, prompt)];
       }
+      // As tmuxPoller.setLines: capture what the pane shows at its scroll offset.
+      this.remotePanePoller.setLines(this.remotePane.captureLines());
     } else if (isTreeMode) {
       // TREE mode: full-height tree in the main area. The sidebar hides its
       // tree in this mode (sidebar.hideTree), so this tall maxHeight stays set

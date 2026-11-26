@@ -7,7 +7,7 @@ export interface PeerPaneSource {
 }
 
 export interface PeerPanePollerEvents {
-  /** A reply for the current source that differs from the last delivery since it was set (or redeliverNext()). */
+  /** A reply for the current source that differs from the last delivery since it was set (or refresh()). */
   onOutput(pane: PeerPane): void;
   /** A failed read for the current source, sanitized; a reason repeated with nothing between is delivered once. */
   onError(message: string): void;

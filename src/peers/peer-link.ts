@@ -841,32 +841,45 @@ export async function requestNewAgent(conn: PairConnection, { repo, type, name, 
 export async function requestLifecycle(conn: PairConnection, request: RemoteLifecycleRequest, machine: string, setTimer: Timer, transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient">): Promise<RemoteLifecycleOutcome> {
   const bytes = encodeJson({ ...request, op: "lifecycle" });
   if (bytes.length > PEER_MAX_REQUEST_BYTES) throw new Error("Lifecycle request exceeds the request limit");
+  return exchangeChange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => {
+      if (reply.ok !== true || typeof reply.output !== "string" ||
+          (reply.pushFailure !== undefined && typeof reply.pushFailure !== "string") ||
+          (reply.warnings !== undefined && typeof reply.warnings !== "string")) return NOT_SUCCESS;
+      return {
+        output: lifecycleText(reply.output),
+        ...(reply.pushFailure ? { pushFailure: lifecycleText(reply.pushFailure) } : {}),
+        ...(reply.warnings ? { warnings: lifecycleText(reply.warnings) } : {}),
+      };
+    },
+    refusal: (text, reply) => {
+      const reason = lifecycleText(text);
+      if (!Array.isArray(reply.candidates)) return reason;
+      const addresses = reply.candidates.map(candidate => {
+        if (!isStoredRepoName(candidate?.repo) || typeof candidate.id !== "string" || !isValidAgentId(candidate.id)) {
+          throw new PeerProtocolError("Malformed rehire candidate");
+        }
+        return suggestedAddress(`${machine}/${candidate.repo}/${candidate.id}`);
+      }).sort();
+      return `${reason}; use ${addresses.join(" or ")}`;
+    },
+    malformed: "Malformed lifecycle reply",
+  }), machine, lifecycleTimeout(request.action), { ...transfer, setTimer });
+}
+
+/**
+ * The exchange of a change on `machine` (a lifecycle command, a permissions
+ * change), whose outcome a lost reply leaves unknown: its timeout, a failure
+ * after FIN (a dropped link, a malformed reply) and a stream operation past
+ * its idle deadline all report `outcome unknown — check <machine>` (SPEC
+ * §20.4 "Remote lifecycle commands", "Remote permissions"). An error reply is
+ * the other side's refusal and stays one.
+ */
+async function exchangeChange<T>(conn: PairConnection, bytes: Uint8Array, decode: (bytes: Uint8Array) => T, machine: string, timeoutMs: number,
+  options: Omit<ClientOptions, "timeout" | "unknownAfterFin">): Promise<T> {
   const unknown = new Error(`outcome unknown — check ${machine}`);
   try {
-    return await clientExchange(conn, bytes, payload => decodeReply(payload, {
-      success: reply => {
-        if (reply.ok !== true || typeof reply.output !== "string" ||
-            (reply.pushFailure !== undefined && typeof reply.pushFailure !== "string") ||
-            (reply.warnings !== undefined && typeof reply.warnings !== "string")) return NOT_SUCCESS;
-        return {
-          output: lifecycleText(reply.output),
-          ...(reply.pushFailure ? { pushFailure: lifecycleText(reply.pushFailure) } : {}),
-          ...(reply.warnings ? { warnings: lifecycleText(reply.warnings) } : {}),
-        };
-      },
-      refusal: (text, reply) => {
-        const reason = lifecycleText(text);
-        if (!Array.isArray(reply.candidates)) return reason;
-        const addresses = reply.candidates.map(candidate => {
-          if (!isStoredRepoName(candidate?.repo) || typeof candidate.id !== "string" || !isValidAgentId(candidate.id)) {
-            throw new PeerProtocolError("Malformed rehire candidate");
-          }
-          return suggestedAddress(`${machine}/${candidate.repo}/${candidate.id}`);
-        }).sort();
-        return `${reason}; use ${addresses.join(" or ")}`;
-      },
-      malformed: "Malformed lifecycle reply",
-    }), { ...transfer, setTimer, unknownAfterFin: unknown.message, timeout: [lifecycleTimeout(request.action), unknown] });
+    return await clientExchange(conn, bytes, decode, { ...options, unknownAfterFin: unknown.message, timeout: [timeoutMs, unknown] });
   } catch (err) {
     if (err instanceof TransferIdleError) throw unknown;
     throw err;
@@ -898,27 +911,22 @@ const PERMISSIONS_TIMEOUT_MS = 30_000;
 export async function requestPermissions(conn: PairConnection, request: RemotePermissionRequest, machine: string, setTimer: Timer): Promise<RemotePermissionOutcome> {
   const bytes = encodeJson({ ...request, op: "permissions" });
   if (bytes.length > PEER_MAX_REQUEST_BYTES) throw new Error("Permission request exceeds the request limit");
-  const change = request.allow !== undefined || request.canSpawnChildren !== undefined;
-  const unknown = new Error(`outcome unknown — check ${machine}`);
-  try {
-    return await clientExchange(conn, bytes, payload => decodeReply(payload, {
-      success: reply => {
-        if (reply.ok !== true || typeof reply.canSpawnChildren !== "boolean" ||
-            (reply.notifyError !== undefined && typeof reply.notifyError !== "string")) return NOT_SUCCESS;
-        return {
-          canSpawnChildren: reply.canSpawnChildren,
-          ...(typeof reply.notifyError === "string" && { notifyError: sendDiagnostic(reply.notifyError) }),
-        };
-      },
-      refusal: sendDiagnostic,
-      malformed: "Malformed permissions reply",
-    }), change
-      ? { setTimer, unknownAfterFin: unknown.message, timeout: [PERMISSIONS_TIMEOUT_MS, unknown] }
-      : { setTimer, timeout: [PERMISSIONS_TIMEOUT_MS, new Error("Permission request timed out")] });
-  } catch (err) {
-    if (change && err instanceof TransferIdleError) throw unknown;
-    throw err;
+  const decode = (payload: Uint8Array) => decodeReply(payload, {
+    success: reply => {
+      if (reply.ok !== true || typeof reply.canSpawnChildren !== "boolean" ||
+          (reply.notifyError !== undefined && typeof reply.notifyError !== "string")) return NOT_SUCCESS;
+      return {
+        canSpawnChildren: reply.canSpawnChildren,
+        ...(typeof reply.notifyError === "string" && { notifyError: sendDiagnostic(reply.notifyError) }),
+      };
+    },
+    refusal: sendDiagnostic,
+    malformed: "Malformed permissions reply",
+  });
+  if (request.allow !== undefined || request.canSpawnChildren !== undefined) {
+    return exchangeChange(conn, bytes, decode, machine, PERMISSIONS_TIMEOUT_MS, { setTimer });
   }
+  return clientExchange(conn, bytes, decode, { setTimer, timeout: [PERMISSIONS_TIMEOUT_MS, new Error("Permission request timed out")] });
 }
 
 export const SEND_UNKNOWN = "outcome unknown — check the agent";

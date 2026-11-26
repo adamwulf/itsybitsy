@@ -10,6 +10,7 @@ import { irohAddonLoaderCtx } from "./iroh";
 import type { PairConnection } from "./pairing";
 import {
   NOT_SUCCESS,
+  PEER_CLOSE,
   PEER_MAX_REQUEST_BYTES,
   PeerErrorReply,
   PeerProtocolError,
@@ -22,7 +23,7 @@ import {
   requestPermissions,
   type ReplyRules,
 } from "./peer-link";
-import { createFakeClock, createMemoryLink, type MemoryConnection } from "./test-pair-transport";
+import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
 
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
@@ -169,5 +170,85 @@ describe("each request reads its reply with its own rules", () => {
     const result = requests[request](answeringOnce(both));
     if (successFirst) expect(await result).toEqual(request === "new-agent" ? "worker-1" : undefined);
     else await expect(result).rejects.toThrow(new PeerErrorReply("no"));
+  });
+});
+
+describe("the unknown-outcome wrapper of a change", () => {
+  const changes = [
+    ["a retire", 30_000, (conn: PairConnection, clock: FakeClock) =>
+      requestLifecycle(conn, { action: "retire", repo: "app", id: "worker" }, "Laptop B", clock.setTimer)],
+    ["a merge", 120_000, (conn: PairConnection, clock: FakeClock) =>
+      requestLifecycle(conn, { action: "merge", repo: "app", id: "worker" }, "Laptop B", clock.setTimer)],
+    ["a permissions change", 30_000, (conn: PairConnection, clock: FakeClock) =>
+      requestPermissions(conn, { repo: "app", id: "worker", canSpawnChildren: true }, "Laptop B", clock.setTimer)],
+  ] as const;
+
+  test.each(changes)("%s that gets no reply within its %i ms reports the machine to check", async (_name, ms, request) => {
+    const link = createMemoryLink(ID_A, ID_B);
+    const clock = createFakeClock();
+    let settled = false;
+    const result = request(link.a, clock).catch((err: Error) => err).finally(() => { settled = true; });
+    await (await link.b.acceptBi()).readToEnd(PEER_MAX_REQUEST_BYTES);
+    await Bun.sleep(0);
+    clock.advance(ms - 1);
+    await Bun.sleep(0);
+    expect(settled).toBe(false);
+    clock.advance(1);
+    await Bun.sleep(0);
+    clock.advance(750); // the stalled teardown's grace
+    expect(await result).toHaveProperty("message", "outcome unknown — check Laptop B");
+  });
+
+  test.each(changes)("%s whose reply is lost after FIN reports the machine to check, the loss as its cause", async (_name, _ms, request) => {
+    const link = createMemoryLink(ID_A, ID_B);
+    const result = request(link.a, createFakeClock()).catch((err: Error) => err);
+    await (await link.b.acceptBi()).readToEnd(PEER_MAX_REQUEST_BYTES);
+    link.b.close(PEER_CLOSE.done, "receiver stopped");
+    const err = await result;
+    expect(err).toHaveProperty("message", "outcome unknown — check Laptop B");
+    expect((err as Error).cause).toHaveProperty("message", "connection lost");
+  });
+
+  test.each(changes)("%s refused by the other side is that refusal, not an unknown outcome", async (_name, _ms, request) => {
+    await expect(request(answeringOnce({ op: "error", reason: "Agent not found" }), createFakeClock()))
+      .rejects.toThrow(new PeerErrorReply("Agent not found"));
+  });
+
+  test("a merge whose stream does not open within the 60 s IO deadline reports the machine to check, before its 2-minute deadline", async () => {
+    const closes: Array<[number, string]> = [];
+    const conn = {
+      remoteId: ID_B,
+      openBi: () => new Promise<never>(() => {}),
+      closeInfo: () => null,
+      close: (code: number, reason: string) => { closes.push([code, reason]); },
+    } as unknown as PairConnection;
+    const clock = createFakeClock();
+    let settled = false;
+    const result = requestLifecycle(conn, { action: "merge", repo: "app", id: "worker" }, "Laptop B", clock.setTimer)
+      .catch((err: Error) => err).finally(() => { settled = true; });
+    expect(clock.pending()).toBe(2); // the merge's 2-minute deadline and the open's IO deadline
+    await Bun.sleep(0);
+    clock.advance(59_999);
+    await Bun.sleep(0);
+    expect(settled).toBe(false);
+    clock.advance(1);
+    await Bun.sleep(0);
+    clock.advance(750); // the pending open's teardown grace
+    const err = await result;
+    expect(err).toHaveProperty("message", "outcome unknown — check Laptop B");
+    expect((err as Error).cause).toBeUndefined();
+    expect(closes).toEqual([[PEER_CLOSE.error, "send reset stalled"]]);
+  });
+
+  test("a permissions read changes nothing: its timeout keeps its own text", async () => {
+    const link = createMemoryLink(ID_A, ID_B);
+    const clock = createFakeClock();
+    const result = requestPermissions(link.a, { repo: "app", id: "worker" }, "Laptop B", clock.setTimer).catch((err: Error) => err);
+    await (await link.b.acceptBi()).readToEnd(PEER_MAX_REQUEST_BYTES);
+    await Bun.sleep(0);
+    clock.advance(30_000);
+    await Bun.sleep(0);
+    clock.advance(750);
+    expect(await result).toHaveProperty("message", "Permission request timed out");
   });
 });

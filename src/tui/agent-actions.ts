@@ -1467,26 +1467,34 @@ function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
 }
 
 /**
- * Send `text` to the local `agent` (SPEC §4.1.2): when it names files, the
- * path dialog asks which to copy as attachments first, then
- * `sendStagedMessage` queues it. Resolves true once the queue accepts it. A
- * failure shows `Send failed: <reason>` and a cancelled path dialog
- * `cancelNotice`; both resolve false, so the dialog keeps the draft.
+ * The local path dialog (SPEC §4.1.2): when `text` names files, ask which to
+ * copy as attachments for `agent`, then run `then` with the text rewritten to
+ * the copies (`text` itself when it names none). A cancelled path dialog shows
+ * `cancelNotice` and runs nothing. Resolves to what `then` resolved (true when
+ * it returned nothing), or false when it did not run; a failed copy shows
+ * `Failed to copy attachments: <reason>`.
  */
-function sendLocal(ctx: ActionCtx, agent: Agent, text: string, cancelNotice: string): Promise<boolean> {
+function stageLocal(ctx: ActionCtx, agent: Agent, text: string, cancelNotice: string, then: (text: string) => Promise<boolean | void>): Promise<boolean> {
   return promptAndStageAttachmentsIfNeeded({
     text,
     baseDir: agent.repoPath,
     showDialog: (dialog) => ctx.showDialog(dialog),
     closeDialog: () => ctx.closeDialog(),
     setNotice: (text, kind) => ctx.setNotice(text, kind),
-    onConfirm: async (processedText) => {
-      const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
-      if (!result.ok) ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
-      return result.ok;
-    },
+    onConfirm: then,
     onCancel: () => ctx.setNotice(cancelNotice, "info"),
   });
+}
+
+/**
+ * Queue staged `text` for the local `agent` with `sendStagedMessage`. Resolves
+ * true once the queue accepts it; a failure shows `Send failed: <reason>` and
+ * resolves false, so the dialog keeps the draft.
+ */
+async function deliverLocal(ctx: ActionCtx, agent: Agent, text: string): Promise<boolean> {
+  const result = await sendStagedMessage(agent, text, { cwd: "/", attachmentBaseDir: agent.repoPath });
+  if (!result.ok) ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
+  return result.ok;
 }
 
 /**
@@ -1513,7 +1521,7 @@ function sendRemote(ctx: ActionCtx, remote: RemoteMessageEntry, peerName: string
 /** The send dialog's send to a local agent or per-repo coordinator: it closes once `agent` accepts. */
 function localSendTo(ctx: ActionCtx, agent: Agent): SendDialogTarget["send"] {
   return (text, controls) => ctx.executeAndRefresh(async () => {
-    if (!await sendLocal(ctx, agent, text, "Send cancelled")) return;
+    if (!await stageLocal(ctx, agent, text, "Send cancelled", (staged) => deliverLocal(ctx, agent, staged))) return;
     controls.accepted();
     ctx.setNotice(`Sent to ${agent.id}`, "info");
   });
@@ -2110,7 +2118,15 @@ function questionAgent(ctx: ActionCtx, q: PendingQuestion): Agent | null {
 interface AnswerTarget {
   /** The asker as the dialog and its notices name it: `<id>`, or `<machine>/<id>` for a peer's question. */
   label: string;
-  /** Send the answer and show why it failed; resolves true once the recipient accepts it. */
+  /**
+   * Run on every submit, a retry that only acknowledges included: get the
+   * draft ready, then run `answer` with the text to send. A local question's
+   * path dialog opens here, and cancelling it shows `Answer cancelled` and
+   * runs nothing. A peer's question runs `answer` at once, since its `send`
+   * asks for attachments itself.
+   */
+  prepare(text: string, answer: (text: string) => Promise<void>): Promise<unknown>;
+  /** Send the prepared answer and show why it failed; resolves true once the recipient accepts it. */
   send(text: string, controls: SendControls): Promise<boolean>;
   /** Acknowledge the question where it was asked; resolves to the failure's reason, or undefined. */
   acknowledge(): Promise<string | undefined>;
@@ -2124,8 +2140,9 @@ interface AnswerTarget {
  * acknowledged: acknowledging first would permanently remove the question even
  * when a missing or cancelled attachment meant the answer never went out.
  * `answered` records that the answer was ACCEPTED for delivery, so it is never
- * resent: when the acknowledge fails the dialog stays open with `Answered
- * <label>, but acknowledge failed: <reason>`, and a retry only acknowledges.
+ * resent: when the acknowledge fails, the dialog stays open with `Answered
+ * <label>, but acknowledge failed: <reason>`, and a retry only acknowledges. `answered` guards the delivery alone: a retry still
+ * runs `prepare`, so a local draft edited to name a file opens the path dialog.
  */
 function showAnswerDialog(ctx: ActionCtx, target: AnswerTarget) {
   let answered = false;
@@ -2146,21 +2163,23 @@ function showAnswerDialog(ctx: ActionCtx, target: AnswerTarget) {
       };
       dialog.inFlight = true;
       void ctx.executeAndRefresh(async () => {
-        if (!answered) {
-          // On failure keep the draft and DO NOT acknowledge: the question must
-          // remain until the answer is accepted.
-          if (!await target.send(trimmed, controls)) return;
-          answered = true;
-          dialog.onCancelInFlight = undefined;
-          dialog.inFlightNote = undefined;
-        }
-        const failure = await target.acknowledge();
-        if (failure !== undefined) {
-          ctx.setNotice(`Answered ${target.label}, but acknowledge failed: ${failure}`, "error");
-          return;
-        }
-        ctx.closeDialog();
-        ctx.setNotice(`Answered ${target.label}`, "info");
+        await target.prepare(trimmed, async (text) => {
+          if (!answered) {
+            // On failure keep the draft and DO NOT acknowledge: the question must
+            // remain until the answer is accepted.
+            if (!await target.send(text, controls)) return;
+            answered = true;
+            dialog.onCancelInFlight = undefined;
+            dialog.inFlightNote = undefined;
+          }
+          const failure = await target.acknowledge();
+          if (failure !== undefined) {
+            ctx.setNotice(`Answered ${target.label}, but acknowledge failed: ${failure}`, "error");
+            return;
+          }
+          ctx.closeDialog();
+          ctx.setNotice(`Answered ${target.label}`, "info");
+        });
       }).finally(() => {
         dialog.inFlight = false;
         dialog.onCancelInFlight = undefined;
@@ -2205,6 +2224,7 @@ function answerTarget(ctx: ActionCtx, q: PendingQuestion): AnswerTarget | null {
     if (!row) { ctx.setNotice(`Agent ${label} not found`, "error"); return null; }
     return {
       label,
+      prepare: (text, answer) => answer(text),
       send: (text, controls) => sendRemote(ctx, row, peer.name, text, controls),
       acknowledge: () => acknowledgePeer(ctx, peer, q.id),
     };
@@ -2213,7 +2233,8 @@ function answerTarget(ctx: ActionCtx, q: PendingQuestion): AnswerTarget | null {
   if (!asker) { ctx.setNotice(`Agent ${q.agent} not found`, "error"); return null; }
   return {
     label: q.agent,
-    send: (text) => sendLocal(ctx, asker, text, "Answer cancelled"),
+    prepare: (text, answer) => stageLocal(ctx, asker, text, "Answer cancelled", answer),
+    send: (text) => deliverLocal(ctx, asker, text),
     acknowledge: () => acknowledgeLocal(asker.repoPath, q.id),
   };
 }

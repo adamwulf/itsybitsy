@@ -4440,6 +4440,60 @@ describe("shared send dialog and answer flow, local and remote (plan Phase 5)", 
       expect(notices.at(-1)).toBe("Answered agent-1");
     });
 
+    /** A file outside the question's repo for a draft to name, its staged copies kept in the same folder. */
+    async function withAttachableFile(run: (file: string) => Promise<void>) {
+      const fileDir = await mkdtemp(join(process.cwd(), ".test-aa-answer-"));
+      const restoreTemp = useAttachmentTemp(fileDir);
+      try {
+        const file = join(fileDir, "notes.txt");
+        await Bun.write(file, "notes");
+        await run(file);
+      } finally {
+        restoreTemp();
+        await rm(fileDir, { recursive: true, force: true });
+      }
+    }
+
+    /** After a submit: the local path dialog, once it opens (or null if the flow settled without it). */
+    async function pathDialogAfterSubmit(ctx: ActionCtx, d: { inFlight?: boolean }) {
+      await waitFor(() => ctx.dialog?.type === "multi-select" || !d.inFlight, { message: "the path dialog or the end of the flow", timeoutMs: WAIT_MS });
+      return ctx.dialog?.type === "multi-select" ? ctx.dialog : null;
+    }
+
+    test("local: a retry whose draft now names a file opens the path dialog; cancelling it acknowledges nothing, and the answer is never resent", async () => {
+      await withAttachableFile(async (file) => {
+        let sends = 0;
+        setStagedSenderForTests(async () => { sends++; return okResult; });
+        const { ctx, dialogs, notices, flushActions } = localQuestion();
+        handleAnswerQuestion(ctx);
+        const d = assertDialog(dialogs[0]!, "textarea");
+        d.onSubmit("yes");
+        await flushActions();
+        expect(sends).toBe(1);
+        expect(ctx.dialog).toBe(d);
+        expect(notices).toEqual(["Answered agent-1, but acknowledge failed: No questions file found"]);
+
+        // The draft is edited to name a file; an acknowledge would now succeed.
+        await writeQuestion();
+        const edited = `Read ${file}`;
+        d.onSubmit(edited);
+        const picker = assertDialog(await pathDialogAfterSubmit(ctx, d), "multi-select");
+        expect(picker.prompt).toBe("Copy paths to /tmp:");
+        expect(picker.items).toEqual([file]);
+        picker.onCancel!();
+        await flushActions();
+        expect(notices.at(-1)).toBe("Answer cancelled");
+        expect(await questionStatus()).toBe("pending");
+
+        d.onSubmit(edited);
+        await assertDialog(await pathDialogAfterSubmit(ctx, d), "multi-select").onSubmit([0]);
+        await flushActions();
+        expect(sends).toBe(1);
+        expect(await questionStatus()).toBe("acknowledged");
+        expect(notices.at(-1)).toBe("Answered agent-1");
+      });
+    });
+
     test("peer: Esc cancels the answer until it is written; a failed send keeps the draft and acknowledges nothing", async () => {
       const { ctx, dialogs, notices, row, calls, acks, flushActions } = peerQuestion();
       handleAnswerQuestion(ctx);

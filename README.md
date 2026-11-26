@@ -158,6 +158,8 @@ Run `ib watch` on both machines. For human remote sends, launch the dashboard or
 
 In `ib watch`, highlight a paired machine’s agent or its `@system` row to see its live, read-only screen. Press `;` to scroll back through up to 5,000 lines of history and `l` to return toward the latest output. Press `s` to message the selected agent or coordinator.
 
+A paired machine’s agents sit in the Agents tab beside yours, in italic, in the same row as a local agent: type icon, name, state and age, plus the model and the start of the summary in a wide tree. `⚠` marks one whose manager that machine does not list. Its info panel shows the machine and link status, then the type, full id, nickname, model and summary. Pairing shares each agent’s icon and the first 160 characters of its summary, or of its prompt when it has no summary. The whole prompt is read only while the INITIAL PROMPT pane shows it.
+
 A paired machine’s agent with a pending `ib ask` question shows its name in red. Select it and press `q` to see its questions; Enter answers one and Esc acknowledges it on that machine.
 
 Ordinary messages from a human shell or the dashboard carry the same user label as local sends. An agent can only send as itself and appears as `[sent by agent <machine>/<repo>/<id>]`. A successful send confirms that the receiver queued the message. Delivery to the recipient follows.

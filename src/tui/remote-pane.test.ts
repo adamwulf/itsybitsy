@@ -5,6 +5,7 @@ import { createFakeClock, createMemoryLink } from "../peers/test-pair-transport"
 import { stripAnsi } from "../parse-state";
 import { requestPane, serveTrustedConnection, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
 import { waitFor } from "../test-utils";
+import { remoteStateColor } from "./agent-tree";
 
 type Fetch = (peerId: string, target: PeerPaneTarget, lines: number) => Promise<PeerPane>;
 type Every = (ms: number, tick: () => void) => () => void;
@@ -309,4 +310,41 @@ describe("larger captures", () => {
       select(null);
     } finally { peer.close(); }
   });
+});
+
+test("an agent with no live session shows the local no-session panel; a failed read keeps it with the error line", async () => {
+  let tick = () => {};
+  const fetch = mock(async (_peer: string, _target: PeerPaneTarget, _lines: number): Promise<PeerPane> => ({ state: "stopped", text: null }));
+  const { pane, select } = remotePane(fetch, (_ms, poll) => { tick = poll; return () => {}; });
+  select({ peerId: "A", target: { op: "agent-pane", repo: "app", id: "worker" }, model: null });
+  await Promise.resolve();
+  const screen = (height = 6) => pane.render(40, height).map(stripAnsi);
+  expect(screen()).toEqual(["worker", "stopped", "", "No active tmux session", "Agent has stopped or been archived.", ""]);
+  expect(pane.statusLines(40)).toEqual([]);
+  // Another state: no stopped note, and no Session line (its name stays on the peer).
+  fetch.mockResolvedValueOnce({ state: "waiting", text: null });
+  tick();
+  await Promise.resolve();
+  expect(screen()).toEqual(["worker", "waiting", "", "No active tmux session", "", ""]);
+  fetch.mockRejectedValueOnce(new Error("peer went offline"));
+  tick();
+  await Promise.resolve();
+  expect(screen(5)).toEqual(["worker", "waiting", "", "No active tmux session", "peer went offline"]);
+  // The session is back: its capture replaces the panel.
+  fetch.mockResolvedValueOnce({ state: "running", text: "back again" });
+  tick();
+  await Promise.resolve();
+  expect(screen(2)).toEqual(["back again", ""]);
+  select(null);
+});
+
+test("the no-session panel colors a peer's state by its own entry only", async () => {
+  const { pane, select } = remotePane(async () => ({ state: "constructor", text: null }));
+  select({ peerId: "A", target: { op: "agent-pane", repo: "app", id: "worker" } });
+  await Promise.resolve();
+  const stateRow = pane.render(40, 5)[1]!;
+  expect(stripAnsi(stateRow)).toBe("constructor");
+  expect(stateRow).toStartWith(remoteStateColor("unknown"));
+  expect(stateRow).not.toContain("function");
+  select(null);
 });

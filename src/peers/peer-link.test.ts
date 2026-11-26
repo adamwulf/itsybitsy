@@ -1313,14 +1313,48 @@ describe("agent-pane", () => {
       await expect(requestPane(side.a, { ...target, id: "missing" }, 200)).rejects.toThrow("Agent not found");
       await expect(requestPane(side.a, { ...target, repo: "elsewhere" }, 200)).rejects.toThrow("Agent not found");
       expect(capture).toHaveBeenCalledTimes(1);
+      // No live session is a reply, not an error: the viewer shows the local no-session panel.
       capture.mockReturnValueOnce(makeSpawnResult(1, "", "can't find session"));
-      await expect(requestPane(side.a, target, 200)).rejects.toThrow("Agent session is unavailable");
+      expect(await requestPane(side.a, target, 200)).toEqual({ text: null, state: "running" });
       capture.mockReturnValueOnce(makeSpawnResult(0, "1\ndead pane"));
-      await expect(requestPane(side.a, target, 200)).rejects.toThrow("Agent session is unavailable");
+      expect(await requestPane(side.a, target, 200)).toEqual({ text: null, state: "running" });
     } finally {
       paneCapture.reset();
       side.a.close(0, "done");
     }
+  });
+
+  test("an agent without a live session replies with a null text and its detected state", async () => {
+    const stopped: Agent = { ...fullAgent("reader", { tmux_session: "" }), state: "stopped" };
+    const capture = mock(() => makeSpawnResult(0, "0\nunused"));
+    paneCapture.set(capture);
+    const side = serve({ captureAgent: (repo, id, lines) => captureAgentPane([stopped], repo, id, lines) });
+    try {
+      expect(decodeText(await rawRequest(side.a, encode({ ...target, lines: 200 })))).toEqual({ op: "agent-pane", state: "stopped", text: null });
+      expect(await requestPane(side.a, target, 200)).toEqual({ text: null, state: "stopped" });
+      // No session in the metadata: nothing is captured.
+      expect(capture).not.toHaveBeenCalled();
+    } finally {
+      paneCapture.reset();
+      side.a.close(0, "done");
+    }
+  });
+
+  test.each([
+    ["a null text on a coordinator reply", { op: "coordinator-pane" }, { op: "coordinator-pane", state: "running", text: null }],
+    ["an agent reply without its text key", target, { op: "agent-pane", state: "running" }],
+    ["an agent reply with a numeric text", target, { op: "agent-pane", state: "running", text: 0 }],
+  ] as const)("the dialer refuses %s", async (_name, requested, reply) => {
+    const link = createMemoryLink(ID_A, ID_B);
+    const responder = (async () => {
+      const stream = await link.b.acceptBi();
+      await stream.readToEnd(PEER_MAX_REQUEST_BYTES);
+      await stream.writeAll(encode(reply));
+      await stream.finish();
+    })();
+    await expect(requestPane(link.a, requested, 200)).rejects.toThrow(new PeerProtocolError(`malformed ${requested.op} reply`));
+    await responder;
+    link.a.close(PEER_CLOSE.done, "done");
   });
 
   test.each([[-1, 200], [813, 813], [5001, 5000]])("clamps both incoming pane requests at %i lines", async (lines, expected) => {

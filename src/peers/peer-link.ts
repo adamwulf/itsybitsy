@@ -212,9 +212,14 @@ export function clampPaneLines(lines: number): number {
   return Math.min(5000, Math.max(200, Math.trunc(lines)));
 }
 
+/**
+ * A pane reply. `text` is null only on an `agent-pane` reply, when the
+ * agent's tmux session is unavailable (SPEC §20.4): the viewer then shows
+ * the local no-session panel with `state`.
+ */
 export interface PeerPane {
   state: string;
-  text: string;
+  text: string | null;
 }
 
 function sanitizePane(text: string): string {
@@ -224,6 +229,7 @@ function sanitizePane(text: string): string {
 /** Budget the encoded JSON (including escaped newlines, link escapes and UTF-8). */
 function encodePane(op: PeerPaneTarget["op"], pane: PeerPane): Uint8Array {
   const state = cleanRemoteText(pane.state);
+  if (pane.text === null) return encodeJson({ op, state, text: null });
   const encode = (text: string) => encodeJson({ op, state, text });
   const text = sanitizePane(pane.text);
   const reply = encode(text);
@@ -601,10 +607,12 @@ export function requestPane(conn: PairConnection, target: PeerPaneTarget, lines:
   return clientExchange(conn, encodeJson({ ...target, lines: clampPaneLines(lines) }), bytes => {
     const reply = decodeObject(bytes, "reply");
     if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(cleanRemoteText(reply.reason));
-    if (reply.op !== target.op || typeof reply.state !== "string" || typeof reply.text !== "string") {
+    // `text: null` (no live session) is an agent-pane reply only; the key is required.
+    const noSession = reply.text === null && target.op === "agent-pane";
+    if (reply.op !== target.op || typeof reply.state !== "string" || (typeof reply.text !== "string" && !noSession)) {
       throw new PeerProtocolError(`malformed ${target.op} reply`);
     }
-    return { state: cleanRemoteText(reply.state), text: sanitizePane(reply.text) };
+    return { state: cleanRemoteText(reply.state), text: typeof reply.text === "string" ? sanitizePane(reply.text) : null };
   }, { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error(target.op === "agent-pane" ? "Agent pane request timed out" : "Coordinator pane request timed out")], keepOpenOnTimeout });
 }
 
@@ -1078,7 +1086,9 @@ export interface PeerResponderDeps {
   /** The agent list to send: built from the watcher's last fully detected snapshot, with no IO. */
   snapshot(): PeerSnapshot;
   receiveMessage?(header: SendHeader, peerId: string, readPeerName: () => Promise<string | null>, body?: Pick<PairStream, "read">, options?: ReceiptOptions): Promise<void>;
-  captureCoordinator?(lines: number): Promise<PeerPane | null>;
+  /** The system coordinator's capture, or null when there is none. Never a null `text`. */
+  captureCoordinator?(lines: number): Promise<{ state: string; text: string } | null>;
+  /** An agent's capture, with a null `text` when its session is unavailable. Throws for an unknown agent. */
   captureAgent?(repo: string, id: string, lines: number): Promise<PeerPane>;
   captureDiff?(repo: string, id: string): Promise<AgentDiff>;
   readPrompt?(repo: string, id: string): Promise<string>;

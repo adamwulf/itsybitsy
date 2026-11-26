@@ -62,3 +62,17 @@ test("refresh reads now and delivers an unchanged reply; the line count is clamp
   poller.refresh();
   expect(fetch).toHaveBeenCalledTimes(2);
 });
+
+test("a no-session reply is delivered again when its state changes, not when it repeats", async () => {
+  const agent = { peerId: "A", target: { op: "agent-pane", repo: "app", id: "worker" } } as const;
+  const fetch = mock(async (): Promise<PeerPane> => ({ state: "waiting", text: null }));
+  const { poller, events, tick } = rig(fetch);
+  poller.setTarget(agent);
+  await Bun.sleep(0);
+  tick();
+  await Bun.sleep(0);
+  fetch.mockResolvedValueOnce({ state: "stopped", text: null });
+  tick();
+  await Bun.sleep(0);
+  expect(events.onOutput.mock.calls.map(([pane]) => pane.state)).toEqual(["waiting", "stopped"]);
+});

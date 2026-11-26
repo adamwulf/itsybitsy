@@ -12,11 +12,13 @@ function findAgent(agents: readonly Agent[], repo: string, id: string): Agent {
   return agent;
 }
 
+/** The agent's capture, or a null `text` when it has no session or its pane
+ * is dead or cannot be captured: what its local pane shows as `No active tmux
+ * session` (SPEC §20.4). */
 export async function captureAgentPane(agents: readonly Agent[], repo: string, id: string, lines: number): Promise<PeerPane> {
   const agent = findAgent(agents, repo, id);
   const session = agent.meta.tmux_session;
   const text = session ? await captureLiveDisplayPane(session, lines) : null;
-  if (text === null) throw new Error("Agent session is unavailable");
   return { text, state: agent.state };
 }
 

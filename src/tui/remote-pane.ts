@@ -1,7 +1,8 @@
 import { truncateToWidth } from "@mariozechner/pi-tui";
 import { metadataCliOrClaude } from "../agent-cli";
 import type { PeerPane, PeerPaneTarget } from "../peers/peer-link";
-import { CaptureView, captureBudget } from "./capture-view";
+import { remoteStateColor } from "./agent-tree";
+import { CaptureView, captureBudget, captureErrorLine, noSessionPanel } from "./capture-view";
 import { DIM, RESET } from "./colors";
 import { padLines, wordWrapSingleLine } from "./wrap";
 
@@ -22,7 +23,11 @@ type Selection = { peerId: string; target: PeerPaneTarget; model?: string | null
 export class RemotePane {
   private selectedKey: string | null = null;
   private denial: string | null = null;
+  /** The selected remote agent's id; null for a peer coordinator. */
+  private agentId: string | null = null;
   private view = new CaptureView();
+  /** The agent's state from a reply saying it has no live session; null otherwise. */
+  private noSessionState: string | null = null;
   private error: string | null = null;
   private scrollBack = 0;
   /** The largest offset the last drawn capture allowed. */
@@ -40,17 +45,28 @@ export class RemotePane {
     if (key === this.selectedKey && denial === this.denial) return false;
     this.selectedKey = key;
     this.denial = denial;
+    this.agentId = selection?.target.op === "agent-pane" ? selection.target.id : null;
     this.view.reset();
     this.view.cli = metadataCliOrClaude(selection?.model);
+    this.noSessionState = null;
     this.error = null;
     this.scrollBack = 0;
     this.maxOffset = 0;
     return true;
   }
 
-  /** A reply for the selected pane: it replaces the capture and clears the error. */
+  /**
+   * A reply for the selected pane: it replaces the capture and clears the
+   * error. A null `text` says the agent has no live session (SPEC §20.4).
+   */
   setPane(pane: PeerPane): void {
-    this.view.raw = pane.text;
+    if (pane.text === null) {
+      this.view.reset();
+      this.noSessionState = pane.state;
+    } else {
+      this.view.raw = pane.text;
+      this.noSessionState = null;
+    }
     this.error = null;
   }
 
@@ -81,6 +97,14 @@ export class RemotePane {
     this.displayHeight = height;
     if (height <= 0) return [];
     if (this.denial !== null) return padLines(wordWrapSingleLine(this.denial, width), height);
+    if (this.noSessionState !== null && this.agentId !== null) {
+      // The local no-session panel, without the `Session:` line: the session
+      // name stays on the agent's machine. The state is the peer's text, so
+      // its color comes from the own-property lookup.
+      const state = this.noSessionState;
+      const panel = noSessionPanel(width, height - (this.error === null ? 0 : 1), { id: this.agentId, state, stateColor: remoteStateColor(state) });
+      return this.error === null ? panel : [...panel, captureErrorLine(this.error, width)];
+    }
     if (this.view.raw === null && this.error === null) {
       return padLines([truncateToWidth(`${DIM}Waiting for output…${RESET}`, width, "")], height);
     }

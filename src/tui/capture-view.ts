@@ -125,9 +125,14 @@ export class CaptureView {
       if (pin === "bottom") lines.unshift(...Array<string>(pad).fill(" "));
       else lines.push(...Array<string>(pad).fill(""));
     }
-    if (error !== null && height > 0) lines.push(truncateToWidth(`${RED}${error}${RESET}`, width, "…"));
+    if (error !== null && height > 0) lines.push(captureErrorLine(error, width));
     return { lines, offset, maxOffset };
   }
+}
+
+/** The red line a capture pane shows below its rows for a failed read. */
+export function captureErrorLine(error: string, width: number): string {
+  return truncateToWidth(`${RED}${error}${RESET}`, width, "…");
 }
 
 /** `text` centered in `width` (left padding only), truncated to it. */

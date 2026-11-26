@@ -13,7 +13,7 @@ export interface PeerPanePollerEvents {
   onError(message: string): void;
 }
 
-type Delivery = { kind: "output"; text: string } | { kind: "error"; message: string };
+type Delivery = { kind: "output"; state: string; text: string | null } | { kind: "error"; message: string };
 
 /**
  * Polls one remote pane over the peer link, the remote counterpart of
@@ -92,7 +92,7 @@ export class PeerPanePoller {
     try {
       const pane = await this.fetch(id, source.target, lines);
       if (source !== this.source) return;
-      this.deliver({ kind: "output", text: pane.text }, () => this.events.onOutput(pane));
+      this.deliver({ kind: "output", state: pane.state, text: pane.text }, () => this.events.onOutput(pane));
     } catch (err) {
       if (source !== this.source) return;
       const message = cleanRemoteText(err instanceof Error ? err.message : String(err)) || "Pane read failed";
@@ -107,7 +107,9 @@ export class PeerPanePoller {
 
   private deliver(next: Delivery, emit: () => void): void {
     const last = this.last;
-    const same = last?.kind === "output" && next.kind === "output" ? last.text === next.text
+    // A capture is drawn without its state; a no-session reply (null text) shows it.
+    const same = last?.kind === "output" && next.kind === "output"
+      ? last.text === next.text && (next.text !== null || last.state === next.state)
       : last?.kind === "error" && next.kind === "error" ? last.message === next.message
       : false;
     if (same) return;

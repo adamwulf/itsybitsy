@@ -40,6 +40,7 @@ import type { RemoteAgent, RemoteQuestion } from "../peers/peer-link";
 import type { RemotePermissionOutcome } from "../peers/remote-permissions";
 import type { RemoteLifecycleOutcome } from "../peers/remote-lifecycle";
 import { setWatchLogPath, resetWatchLogPath } from "../watch-log";
+import { remoteLifecycleDenial, remotePermissionDenial } from "../peers/remote-start-caller";
 import type { PeerLinkState } from "../peers/poller";
 import { remoteTerminalSession, remoteTerminalSessionFor, terminalWindowCtx } from "../peers/terminal-window";
 import { peerEntryKey } from "./peer-repos";
@@ -14793,6 +14794,76 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.handleInput("\x1b");
       expect(dashboard.dialog).toBeNull();
       expect(dashboard.notice).toBeNull();
+    });
+  });
+
+  // Plan Phase 5: runRemoteRowCommand and runRemotePermissions share one
+  // helper for the pending-command bookkeeping (withPendingCommand).
+  describe("pending commands on a remote agent", () => {
+    const MANAGER_KEY = agentKey(PEER_B, "itsybitsy", "manager-def");
+    const rowOf = (dashboard: DashboardComponent, id: string) => dashboard.agentTree.remoteAgentRow(PEER_B, "itsybitsy", id)!;
+    const header = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH)[0]!);
+    const pendingCount = (dashboard: DashboardComponent) => (dashboard as any).pendingLifecycle.size as number;
+
+    test("without a peer service each command refuses with its own text and leaves nothing pending", async () => {
+      const { dashboard } = setup();
+      const worker = rowOf(dashboard, "worker-abc");
+      dashboard.peerService = null;
+      await expect(dashboard.runRemoteRowCommand(worker, { action: "retire" })).rejects.toThrow("Remote lifecycle commands are unavailable");
+      await expect(dashboard.runRemotePermissions(worker, {})).rejects.toThrow("Remote permissions are unavailable");
+      expect(pendingCount(dashboard)).toBe(0);
+    });
+
+    test("under the startup caller's denial each command refuses in its own words and never asks the peer", async () => {
+      const { dashboard, service } = setup();
+      const worker = rowOf(dashboard, "worker-abc");
+      const reason = "Remote starts require a human caller";
+      service.remoteStartDenial = reason;
+      const run = spyOn(service, "runRemoteLifecycle");
+      await expect(dashboard.runRemoteRowCommand(worker, { action: "merge", checkOnly: true })).rejects.toThrow(remoteLifecycleDenial(reason, "merge"));
+      await expect(dashboard.runRemoteRowCommand(worker, { action: "pause" })).rejects.toThrow(remoteLifecycleDenial(reason, "pause"));
+      await expect(dashboard.runRemotePermissions(worker, {})).rejects.toThrow(remotePermissionDenial(reason));
+      expect(run).not.toHaveBeenCalled();
+      expect(service.remotePermissions).not.toHaveBeenCalled();
+      expect(pendingCount(dashboard)).toBe(0);
+    });
+
+    test("one command at a time per agent, across both kinds, each shown in the header until it settles, a failure included", async () => {
+      const { dashboard, service } = setup();
+      const worker = rowOf(dashboard, "worker-abc");
+      const read = Promise.withResolvers<RemotePermissionOutcome>();
+      service.remotePermissions.mockImplementationOnce(() => read.promise);
+      const reading = dashboard.runRemotePermissions(worker, {});
+      expect(header(dashboard)).toContain(`permissions ${WORKER_KEY}…`);
+
+      // A request that got through would settle at once, so a missing refusal fails here, not by a timeout.
+      const run = spyOn(service, "runRemoteLifecycle").mockResolvedValue({ output: "" });
+      const refusal = `A remote command is already pending for ${WORKER_KEY}`;
+      await expect(dashboard.runRemoteRowCommand(worker, { action: "retire" })).rejects.toThrow(refusal);
+      await expect(dashboard.runRemotePermissions(worker, { canSpawnChildren: true })).rejects.toThrow(refusal);
+      expect(run).not.toHaveBeenCalled();
+      expect(service.remotePermissions).toHaveBeenCalledTimes(1);
+
+      // Another agent on the same peer is not held up.
+      const check = Promise.withResolvers<{ output: string }>();
+      run.mockImplementationOnce(() => check.promise);
+      const managerCheck = dashboard.runRemoteRowCommand(rowOf(dashboard, "manager-def"), { action: "merge", checkOnly: true });
+      expect(run.mock.calls).toEqual([[PEER_B, { id: "manager-def", repo: "itsybitsy", action: "merge", checkOnly: true }]]);
+      expect(header(dashboard)).toContain(`merge-check ${MANAGER_KEY}…`);
+
+      read.resolve({ canSpawnChildren: false });
+      expect(await reading).toEqual({ canSpawnChildren: false });
+      expect(header(dashboard)).not.toContain(`permissions ${WORKER_KEY}…`);
+
+      check.reject(new Error("Laptop B is disconnected"));
+      await expect(managerCheck).rejects.toThrow("Laptop B is disconnected");
+      expect(header(dashboard)).not.toContain("merge-check");
+      expect(pendingCount(dashboard)).toBe(0);
+
+      // Settled, the agent takes a new command.
+      run.mockResolvedValueOnce({ output: "" });
+      expect(await dashboard.runRemoteRowCommand(worker, { action: "pause" })).toBe("");
+      expect(dashboard.notice).toBe(`${WORKER_KEY} paused`);
     });
   });
 });

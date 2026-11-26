@@ -6,7 +6,9 @@ import { join } from "path";
 import { makeAgent, makeFlatAgent, makeFlatRepoHeader, makeFlatSystemCoordinator, makeSpawnResult, waitFor, waitForValue } from "../test-utils";
 import type { Agent, FlatEntry, PendingQuestion } from "../agents";
 import type { RepoEntry } from "../registry";
-import type { ActionCtx } from "./agent-actions";
+import type { ActionCtx, RemoteSendHooks } from "./agent-actions";
+import type { RemoteEntry } from "../agents";
+import type { RemoteMessageEntry } from "./peer-repos";
 import { fuzzyFilterIndices, handleDialogInput, type DialogCtx, type DialogState } from "./dialog-handler";
 import { buildFolderItems } from "./folder-browser";
 import { createRepoSpawnCtx } from "../create-repo";
@@ -4114,5 +4116,424 @@ describe("handleAnswerQuestion — deliver the answer before acknowledging", () 
     } finally {
       await rm(repoDir, { recursive: true, force: true });
     }
+  });
+});
+
+// Plan Phase 5 (docs/plans/local-remote-agent-sharing-plan.md): one send
+// dialog and one answer flow serve local and remote targets. Each test drives
+// the shared flow through a local endpoint (the staged sender, the repo's
+// user-questions.json) and a remote one (a scripted ctx.submitRemoteMessage
+// and ctx.acknowledgePeerQuestion), as the dashboard wires them.
+describe("shared send dialog and answer flow, local and remote (plan Phase 5)", () => {
+  const okResult = { ok: true, exitCode: 0, stdout: "", stderr: "" };
+  const failResult = { ok: false, exitCode: 1, stdout: "", stderr: "cannot stage attachment /tmp/missing.png" };
+
+  afterEach(() => {
+    resetStagedSenderForTests();
+  });
+
+  function remoteRow(id = "worker-abc"): Extract<RemoteEntry, { kind: "remote-agent" }> {
+    return {
+      kind: "remote-agent", peerId: "peer-b", peerName: "Laptop B", connector: "", linkStatus: "connected", orphaned: false,
+      remote: {
+        id, nickname: null, repoName: "itsybitsy", repoRegistryName: "itsybitsy", repoPath: "/remote/itsybitsy", state: "running",
+        agentType: "worker", manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "",
+      },
+    };
+  }
+
+  /** One call of the scripted remote send: settle it, or abort it through its controller. */
+  interface RemoteCall {
+    remote: RemoteMessageEntry;
+    text: string;
+    controller: AbortController;
+    hooks: RemoteSendHooks;
+    settle(accepted: boolean): void;
+  }
+
+  /** Replace ctx.submitRemoteMessage with one the test settles; an abort fails it, as the dashboard's does. */
+  function scriptRemoteSends(ctx: ActionCtx): RemoteCall[] {
+    const calls: RemoteCall[] = [];
+    ctx.submitRemoteMessage = (remote, text, controller = new AbortController(), hooks = {}) => {
+      const { promise, resolve } = Promise.withResolvers<boolean>();
+      controller.signal.addEventListener("abort", () => resolve(false));
+      calls.push({ remote, text, controller, hooks, settle: resolve });
+      return promise;
+    };
+    return calls;
+  }
+
+  function typeDraft(dialog: { buffer: { handleInput(data: string): boolean } }, draft: string) {
+    for (const ch of draft) dialog.buffer.handleInput(ch);
+  }
+
+  const helpDialog = (): NonNullable<DialogState> => ({ type: "help", lines: ["help"] });
+
+  describe("the send dialog", () => {
+    test("each single-target dialog has its title and only its own optional parts", () => {
+      const agent = makeAgent({ id: "agent-1" });
+      const local = makeMockCtx({ agent });
+      handleSend(local.ctx);
+      const toAgent = assertDialog(local.dialogs[0]!, "textarea");
+      expect(toAgent.prompt).toBe("Send message to agent-1:");
+      expect(toAgent.sendAll).toBe(false);
+      expect(toAgent.onSendEsc).toBeFunction();
+
+      const coordinator = makeMockCtx({ repoHeader: "repo" });
+      coordinator.ctx.rightPane.repoCoordinatorAgent = makeAgent({ id: "coord-1", state: "running" });
+      handleSend(coordinator.ctx);
+      const toCoordinator = assertDialog(coordinator.dialogs[0]!, "textarea");
+      expect(toCoordinator.prompt).toBe("Send message to coord-1 (coordinator):");
+      expect(toCoordinator.sendAll).toBeUndefined();
+      expect(toCoordinator.onSendEsc).toBeFunction();
+
+      const remote = makeMockCtx();
+      remote.ctx.remoteSelection = remoteRow();
+      handleSend(remote.ctx);
+      const toRemote = assertDialog(remote.dialogs[0]!, "textarea");
+      expect(toRemote.prompt).toBe("Send message to Laptop B/worker-abc:");
+      expect(toRemote.sendAll).toBeUndefined();
+      expect(toRemote.onSendEsc).toBeUndefined();
+      remote.ctx.remoteSelection = { kind: "remote-coordinator", peerId: "peer-b", peerName: "Laptop B", state: "running", linkStatus: "connected", connectedAt: null, lastOkAt: null };
+      handleSend(remote.ctx);
+      expect(assertDialog(remote.dialogs[1]!, "textarea").prompt).toBe("Send message to Laptop B/@system:");
+    });
+
+    test("an empty draft closes a local and a remote dialog alike with Send cancelled, sending nothing", () => {
+      let sends = 0;
+      setStagedSenderForTests(async () => { sends++; return okResult; });
+      const local = makeMockCtx({ agent: makeAgent({ id: "agent-1" }) });
+      const remote = makeMockCtx();
+      remote.ctx.remoteSelection = remoteRow();
+      const remoteCalls = scriptRemoteSends(remote.ctx);
+      for (const { ctx, dialogs, notices } of [local, remote]) {
+        handleSend(ctx);
+        assertDialog(dialogs[0]!, "textarea").onSubmit("  \n ");
+        expect(ctx.dialog).toBeNull();
+        expect(notices).toEqual(["Send cancelled"]);
+      }
+      expect(sends).toBe(0);
+      expect(remoteCalls).toEqual([]);
+    });
+
+    test("local: frozen while in flight with no Esc cancel, the draft kept on failure, and closed on acceptance", async () => {
+      const results = [Promise.withResolvers<typeof okResult>(), Promise.withResolvers<typeof okResult>()];
+      const sent: string[] = [];
+      setStagedSenderForTests(async (_agent, message) => { sent.push(message); return results[sent.length - 1]!.promise; });
+      const { ctx, dialogs, notices, flushActions } = makeMockCtx({ agent: makeAgent({ id: "agent-1" }) });
+      handleSend(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      typeDraft(d, "hello");
+      d.onSubmit("hello");
+      expect(d.inFlight).toBe(true);
+      expect(d.onCancelInFlight).toBeUndefined();
+      d.onSubmit("hello");
+      expect(sent).toEqual(["hello"]);
+
+      results[0]!.resolve(failResult);
+      await flushActions();
+      expect(d.inFlight).toBe(false);
+      expect(ctx.dialog).toBe(d);
+      expect(d.buffer.getText()).toBe("hello");
+      expect(notices).toEqual(["Send failed: cannot stage attachment /tmp/missing.png"]);
+
+      d.onSubmit("hello");
+      results[1]!.resolve(okResult);
+      await flushActions();
+      expect(sent).toEqual(["hello", "hello"]);
+      expect(ctx.dialog).toBeNull();
+      expect(notices.at(-1)).toBe("Sent to agent-1");
+    });
+
+    test("remote: open while it looks for attachments, closed once pending, and back with the draft when it then fails", async () => {
+      const { ctx, dialogs, notices } = makeMockCtx();
+      const row = remoteRow();
+      ctx.remoteSelection = row;
+      const calls = scriptRemoteSends(ctx);
+      handleSend(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      typeDraft(d, "hello");
+      d.onSubmit("hello");
+      expect(calls.map(call => [call.remote, call.text])).toEqual([[row, "hello"]]);
+      expect(d.inFlight).toBe(true);
+      expect(ctx.dialog).toBe(d);
+      d.onSubmit("hello");
+      expect(calls).toHaveLength(1);
+
+      calls[0]!.hooks.onPending!();
+      expect(ctx.dialog).toBeNull();
+      calls[0]!.settle(false);
+      await waitFor(() => ctx.dialog === d, { message: "the dialog to come back" });
+      expect(d.inFlight).toBe(false);
+      expect(d.onCancelInFlight).toBeUndefined();
+      expect(d.buffer.getText()).toBe("hello");
+      // The remote send shows its own notices; the dialog adds none.
+      expect(notices).toEqual([]);
+    });
+
+    test("remote: a failure before pending keeps the open dialog, and one after pending leaves a dialog opened meanwhile", async () => {
+      const { ctx, dialogs } = makeMockCtx();
+      ctx.remoteSelection = remoteRow();
+      const calls = scriptRemoteSends(ctx);
+      handleSend(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      d.onSubmit("hello");
+      calls[0]!.settle(false);
+      await waitFor(() => !d.inFlight);
+      expect(ctx.dialog).toBe(d);
+
+      d.onSubmit("hello");
+      calls[1]!.hooks.onPending!();
+      const help = helpDialog();
+      ctx.showDialog(help);
+      calls[1]!.settle(false);
+      await waitFor(() => !d.inFlight);
+      await Bun.sleep(0);
+      expect(ctx.dialog).toBe(help);
+    });
+
+    test("remote: accepted after pending, it closes nothing, so a dialog opened meanwhile stays", async () => {
+      const { ctx, dialogs } = makeMockCtx();
+      ctx.remoteSelection = remoteRow();
+      const calls = scriptRemoteSends(ctx);
+      handleSend(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      d.onSubmit("hello");
+      calls[0]!.hooks.onPending!();
+      const help = helpDialog();
+      ctx.showDialog(help);
+      calls[0]!.settle(true);
+      await waitFor(() => !d.inFlight);
+      await Bun.sleep(0);
+      expect(ctx.dialog).toBe(help);
+    });
+
+    test("remote: Esc cancels until the request is written, then the dialog waits for the peer and Esc cannot cancel", async () => {
+      const { ctx, dialogs, notices } = makeMockCtx();
+      ctx.remoteSelection = remoteRow();
+      const calls = scriptRemoteSends(ctx);
+      handleSend(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      typeDraft(d, "hello");
+      d.onSubmit("hello");
+      d.onCancelInFlight!();
+      expect(calls[0]!.controller.signal.aborted).toBe(true);
+      expect(calls[0]!.controller.signal.reason).toEqual(new Error("Send cancelled"));
+      await waitFor(() => !d.inFlight);
+      expect(ctx.dialog).toBe(d);
+      expect(d.buffer.getText()).toBe("hello");
+
+      d.onSubmit("hello");
+      calls[1]!.hooks.onPending!();
+      calls[1]!.hooks.onSent!();
+      expect(d.inFlightNote).toBe("Waiting for Laptop B to confirm…");
+      d.onCancelInFlight!();
+      expect(calls[1]!.controller.signal.aborted).toBe(false);
+      expect(notices).toEqual(["Cannot cancel: waiting for Laptop B to confirm"]);
+      calls[1]!.settle(true);
+      await waitFor(() => !d.inFlight);
+      expect(d.inFlightNote).toBeUndefined();
+      expect(d.onCancelInFlight).toBeUndefined();
+      expect(ctx.dialog).toBeNull();
+    });
+  });
+
+  describe("the answer flow", () => {
+    let repoDir: string;
+    beforeEach(async () => {
+      repoDir = await mkdtemp(join(tmpdir(), "aa-shared-answer-"));
+      await mkdir(join(repoDir, ".itsybitsy"), { recursive: true });
+    });
+    afterEach(async () => {
+      await rm(repoDir, { recursive: true, force: true });
+    });
+
+    const questionsFile = () => join(repoDir, ".itsybitsy", "user-questions.json");
+    const writeQuestion = () => Bun.write(questionsFile(), JSON.stringify({
+      questions: [{ id: "q1", agent: "agent-1", question: "?", status: "pending", timestamp: "2026-01-01T00:00:00Z" }],
+    }));
+    const questionStatus = async () => (await Bun.file(questionsFile()).json()).questions[0].status;
+
+    function localQuestion() {
+      const agent = makeAgent({ id: "agent-1", repoPath: repoDir });
+      const question: PendingQuestion = { id: "q1", agent: "agent-1", question: "?", timestamp: "2026-01-01T00:00:00Z", status: "pending", repoPath: repoDir };
+      return makeMockCtx({ agent, flatList: [makeFlatAgent(agent)], questions: [question] });
+    }
+
+    /** A paired machine's question, with its agent row in the tree and a recording acknowledge. */
+    function peerQuestion() {
+      const question: PendingQuestion = {
+        id: "q-peer", agent: "worker-abc", question: "?", timestamp: "2026-01-01T00:00:00Z", status: "pending",
+        repoPath: "/remote/itsybitsy", peer: { id: "peer-b", name: "Laptop B", repo: "itsybitsy" },
+      };
+      const mock = makeMockCtx({ questions: [question] });
+      const row = remoteRow();
+      mock.ctx.agentTree.remoteAgentRow = (peerId, repo, id) => peerId === "peer-b" && repo === "itsybitsy" && id === "worker-abc" ? row : null;
+      const acks: Array<[NonNullable<PendingQuestion["peer"]>, string]> = [];
+      const ackFailures: string[] = [];
+      mock.ctx.acknowledgePeerQuestion = async (peer, id) => {
+        acks.push([peer, id]);
+        const failure = ackFailures.shift();
+        if (failure) throw new Error(failure);
+      };
+      return { ...mock, row, acks, ackFailures, calls: scriptRemoteSends(mock.ctx) };
+    }
+
+    test("an empty answer closes a local and a peer question's dialog alike with Answer cancelled", () => {
+      for (const { ctx, dialogs, notices } of [localQuestion(), peerQuestion()]) {
+        handleAnswerQuestion(ctx);
+        assertDialog(dialogs[0]!, "textarea").onSubmit("   ");
+        expect(ctx.dialog).toBeNull();
+        expect(notices).toEqual(["Answer cancelled"]);
+      }
+    });
+
+    test("local: frozen while in flight; a failed send keeps the draft and acknowledges nothing; then answers, acknowledges and closes", async () => {
+      await writeQuestion();
+      const results = [Promise.withResolvers<typeof okResult>(), Promise.withResolvers<typeof okResult>()];
+      let sends = 0;
+      setStagedSenderForTests(async () => results[sends++]!.promise);
+      const { ctx, dialogs, notices, flushActions } = localQuestion();
+      handleAnswerQuestion(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      expect(d.prompt).toBe("Answer agent-1's question:");
+      typeDraft(d, "yes");
+      d.onSubmit("yes");
+      expect(d.inFlight).toBe(true);
+      expect(d.onCancelInFlight).toBeUndefined();
+      d.onSubmit("yes");
+      expect(sends).toBe(1);
+      results[0]!.resolve(failResult);
+      await flushActions();
+      expect(d.inFlight).toBe(false);
+      expect(ctx.dialog).toBe(d);
+      expect(d.buffer.getText()).toBe("yes");
+      expect(notices).toEqual(["Send failed: cannot stage attachment /tmp/missing.png"]);
+      expect(await questionStatus()).toBe("pending");
+
+      d.onSubmit("yes");
+      results[1]!.resolve(okResult);
+      await flushActions();
+      expect(await questionStatus()).toBe("acknowledged");
+      expect(ctx.dialog).toBeNull();
+      expect(notices.at(-1)).toBe("Answered agent-1");
+    });
+
+    test("local: a failed acknowledge keeps the dialog with its reason, and the retry only acknowledges", async () => {
+      let sends = 0;
+      setStagedSenderForTests(async () => { sends++; return okResult; });
+      const { ctx, dialogs, notices, flushActions } = localQuestion();
+      handleAnswerQuestion(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      d.onSubmit("yes");
+      await flushActions();
+      expect(sends).toBe(1);
+      expect(ctx.dialog).toBe(d);
+      expect(notices).toEqual(["Answered agent-1, but acknowledge failed: No questions file found"]);
+
+      await writeQuestion();
+      d.onSubmit("yes");
+      await flushActions();
+      expect(sends).toBe(1);
+      expect(await questionStatus()).toBe("acknowledged");
+      expect(ctx.dialog).toBeNull();
+      expect(notices.at(-1)).toBe("Answered agent-1");
+    });
+
+    test("peer: Esc cancels the answer until it is written; a failed send keeps the draft and acknowledges nothing", async () => {
+      const { ctx, dialogs, notices, row, calls, acks, flushActions } = peerQuestion();
+      handleAnswerQuestion(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      expect(d.prompt).toBe("Answer Laptop B/worker-abc's question:");
+      typeDraft(d, "yes");
+      d.onSubmit("yes");
+      expect(calls.map(call => [call.remote, call.text])).toEqual([[row, "yes"]]);
+      expect(d.inFlight).toBe(true);
+      d.onSubmit("yes");
+      expect(calls).toHaveLength(1);
+      // The answer dialog stays frozen while the send is pending.
+      calls[0]!.hooks.onPending!();
+      expect(ctx.dialog).toBe(d);
+      d.onCancelInFlight!();
+      expect(calls[0]!.controller.signal.aborted).toBe(true);
+      await flushActions();
+      expect(d.inFlight).toBe(false);
+      expect(d.onCancelInFlight).toBeUndefined();
+      expect(ctx.dialog).toBe(d);
+      expect(d.buffer.getText()).toBe("yes");
+      expect(acks).toEqual([]);
+
+      d.onSubmit("yes");
+      calls[1]!.settle(false);
+      await flushActions();
+      expect(ctx.dialog).toBe(d);
+      expect(acks).toEqual([]);
+      expect(notices).toEqual([]);
+    });
+
+    test("peer: once written it waits for the peer and cannot be cancelled; accepted, it is acknowledged there and never resent", async () => {
+      const { ctx, dialogs, notices, calls, acks, ackFailures, flushActions } = peerQuestion();
+      handleAnswerQuestion(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      d.onSubmit("yes");
+      calls[0]!.hooks.onSent!();
+      expect(d.inFlightNote).toBe("Waiting for Laptop B to confirm…");
+      d.onCancelInFlight!();
+      expect(calls[0]!.controller.signal.aborted).toBe(false);
+      expect(notices).toEqual(["Cannot cancel: waiting for Laptop B to confirm"]);
+
+      ackFailures.push("Laptop B is disconnected");
+      calls[0]!.settle(true);
+      await flushActions();
+      expect(d.inFlight).toBe(false);
+      expect(d.inFlightNote).toBeUndefined();
+      expect(d.onCancelInFlight).toBeUndefined();
+      expect(ctx.dialog).toBe(d);
+      expect(notices.at(-1)).toBe("Answered Laptop B/worker-abc, but acknowledge failed: Laptop B is disconnected");
+
+      // A resend would start at once, and wait on a send nobody settles: check before waiting.
+      d.onSubmit("yes");
+      expect(calls).toHaveLength(1);
+      await flushActions();
+      expect(acks).toEqual([[{ id: "peer-b", name: "Laptop B", repo: "itsybitsy" }, "q-peer"], [{ id: "peer-b", name: "Laptop B", repo: "itsybitsy" }, "q-peer"]]);
+      expect(ctx.dialog).toBeNull();
+      expect(notices.at(-1)).toBe("Answered Laptop B/worker-abc");
+    });
+
+    test("an asker missing from the tree opens no dialog, local or peer", () => {
+      const local = makeMockCtx({ questions: [{ id: "q1", agent: "agent-1", question: "?", timestamp: "2026-01-01T00:00:00Z", status: "pending", repoPath: repoDir }] });
+      handleAnswerQuestion(local.ctx);
+      expect(local.dialogs).toEqual([]);
+      expect(local.notices).toEqual(["Agent agent-1 not found"]);
+
+      const peer = peerQuestion();
+      peer.ctx.agentTree.remoteAgentRow = () => null;
+      handleAnswerQuestion(peer.ctx);
+      expect(peer.dialogs).toEqual([]);
+      expect(peer.notices).toEqual(["Agent Laptop B/worker-abc not found"]);
+    });
+
+    test("A acknowledges a local and a peer question through the same acknowledge, with the same notices", async () => {
+      const local = localQuestion();
+      handleAcknowledgeQuestion(local.ctx);
+      await local.flushActions();
+      expect(local.notices).toEqual(["Acknowledge failed: No questions file found"]);
+      await writeQuestion();
+      handleAcknowledgeQuestion(local.ctx);
+      await local.flushActions();
+      expect(local.notices.at(-1)).toBe("Acknowledged q1");
+      expect(await questionStatus()).toBe("acknowledged");
+
+      const peer = peerQuestion();
+      peer.ackFailures.push("Laptop B is disconnected");
+      handleAcknowledgeQuestion(peer.ctx);
+      await peer.flushActions();
+      expect(peer.notices).toEqual(["Acknowledge failed: Laptop B is disconnected"]);
+      handleAcknowledgeQuestion(peer.ctx);
+      await peer.flushActions();
+      expect(peer.notices.at(-1)).toBe("Acknowledged q-peer");
+      expect(peer.acks.map(([, id]) => id)).toEqual(["q-peer", "q-peer"]);
+      expect(peer.calls).toEqual([]);
+    });
   });
 });

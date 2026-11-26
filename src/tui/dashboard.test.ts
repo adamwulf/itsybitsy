@@ -894,8 +894,8 @@ describe("TmuxPaneComponent word-wrap + memoization", () => {
     const bigDivider = "─".repeat(1000); // codex content divider, NOT the input box
     const codexStatus = "gpt-5-codex · ~/proj · Context 42% · 3h left";
     const pane = new TmuxPaneComponent();
-    // makeAgent defaults to a claude model; force a codex model so isCodexAgent()
-    // routes through the codex chrome detector.
+    // makeAgent defaults to a claude model; force a codex model so
+    // metadataCliOrClaude() routes through the codex chrome detector.
     const agent = makeAgent("agent-codex", "/tmp/test");
     agent.meta.model = "codex:gpt-5-codex";
     pane.agent = agent;

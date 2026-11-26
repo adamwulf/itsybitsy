@@ -41,7 +41,7 @@ import type { RepoEntry } from "../registry";
 import { readRepoCloneInfo, resolveCloneRoot, type RepoCloneInfo } from "../clone-repo";
 import { AgentWatcher } from "../watcher";
 import { TmuxPoller, hasAttachedClient, resizeTmuxWindow, expandTabs } from "../tmux-poller";
-import { isCodexBackedCli, parseModel } from "../agent-cli";
+import { isCodexBackedCli, metadataCliOrClaude } from "../agent-cli";
 import {
   BOUNCE_QUIT_DELAY_MS,
   BOUNCE_SIGNAL,
@@ -225,7 +225,8 @@ export class TmuxPaneComponent implements Component {
   private chromeSlice(): ChromeSlice {
     const cached = this.chromeCache;
     if (cached && cached.raw === this.rawOutput) return cached.slice;
-    const slice = computeChromeSlice(this.rawOutput, isCodexAgent(this.agent), isAgyAgent(this.agent));
+    const cli = metadataCliOrClaude(this.agent?.meta.model);
+    const slice = computeChromeSlice(this.rawOutput, isCodexBackedCli(cli), cli === "agy");
     this.chromeCache = { raw: this.rawOutput, slice };
     return slice;
   }
@@ -387,31 +388,12 @@ export class TmuxPaneComponent implements Component {
   }
 }
 
-function isCodexAgent(agent: Agent | null): boolean {
-  if (!agent) return false;
-  try {
-    return isCodexBackedCli(parseModel(agent.meta.model).cli);
-  } catch {
-    return false;
-  }
-}
-
-/** Whether the agent is an Antigravity CLI (`agy`) agent (for chrome detection). */
-function isAgyAgent(agent: Agent | null): boolean {
-  if (!agent) return false;
-  try {
-    return parseModel(agent.meta.model).cli === "agy";
-  } catch {
-    return false;
-  }
-}
-
 /**
  * Whether the agent is an agy agent that is not stopped or archived — the
  * only case in which the status bar polls `agy -p /usage`.
  */
 function isLiveAgyAgent(agent: Agent): boolean {
-  return !agent.archived && agent.state !== "stopped" && isAgyAgent(agent);
+  return !agent.archived && agent.state !== "stopped" && metadataCliOrClaude(agent.meta.model) === "agy";
 }
 // Codex input-chrome detection moved to wrap.ts (findCodexInputChromeLogical,
 // used by computeChromeSlice) — it now runs on UNWRAPPED logical lines.

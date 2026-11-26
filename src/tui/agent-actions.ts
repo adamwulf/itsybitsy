@@ -32,8 +32,7 @@ import type { NewAgentOptions, IbCommandResult } from "../ib-commands";
 import { pushFailedNotice } from "../push-failure";
 import { captureTmuxOutput, killTmuxSession, sendTmuxEscape, expandTabs } from "../tmux-poller";
 import { parseStateForCli } from "../parse-state";
-import { parseModel } from "../agent-cli";
-import type { AgentCli } from "../agent-cli";
+import { metadataCliOrClaude } from "../agent-cli";
 import { openInGhostty, openPathInGhostty } from "../ghostty";
 import { openRemoteTerminal } from "../peers/terminal-window";
 import { remoteTerminalDenial } from "../peers/remote-start-caller";
@@ -62,15 +61,6 @@ import { fullyQualifiedAgentId } from "./row-keys";
 import type { PaneMode, TailLogMode } from "./pane-manager";
 import { isTailLogMode } from "./pane-manager";
 import { RESET, BOLD, DIM, RED } from "./colors";
-
-function classifyAgentCli(model: string | undefined | null): AgentCli {
-  if (!model) return "claude";
-  try {
-    return parseModel(model).cli;
-  } catch {
-    return "claude";
-  }
-}
 import { clampLeftWidthAbsolute } from "./widths";
 import { wordWrapLines } from "./wrap";
 import type { RepoHealthReport } from "../health-check";
@@ -2951,7 +2941,7 @@ export function handleSnapshot(ctx: ActionCtx) {
       if (!strippedOutput) { ctx.setNotice("No tmux output captured", "error"); return; }
       // Run state detection on the raw capture (NOT tab-expanded) so it matches
       // the live detectAgentStates path exactly — captureTmuxOutput feeds both.
-      const result = parseStateForCli(strippedOutput, classifyAgentCli(agent.meta.model));
+      const result = parseStateForCli(strippedOutput, metadataCliOrClaude(agent.meta.model));
       // The live display poller tab-expands its output (TmuxPoller.onOutput), but
       // captureTmuxOutput does not. Expand tabs here so both saved bodies match
       // what the pane actually renders — otherwise a capture containing literal

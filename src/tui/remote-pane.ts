@@ -1,5 +1,5 @@
 import { truncateToWidth } from "@mariozechner/pi-tui";
-import { isCodexBackedCli, metadataCli, type AgentCli } from "../agent-cli";
+import { isCodexBackedCli, metadataCliOrClaude, type AgentCli } from "../agent-cli";
 import { closeOsc8 } from "../hyperlinks";
 import { clampPaneLines, cleanRemoteText, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
 import { DIM, RED, RESET } from "./colors";
@@ -47,7 +47,7 @@ export class RemotePane {
     this.cancel = null;
     this.selectedKey = key;
     this.active = null;
-    this.cli = metadataCli(selection?.model) ?? "claude";
+    this.cli = metadataCliOrClaude(selection?.model);
     this.denial = denial;
     this.visible = visible;
     if (!sameSelection) {

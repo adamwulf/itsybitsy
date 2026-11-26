@@ -14,7 +14,7 @@ import { diffAgent, statusAgent } from "../ib-commands";
 import { wrapLines, wordWrapLines, WordWrapCache, computeChromeSlice } from "./wrap";
 import type { ChromeSlice } from "./wrap";
 import { closeOsc8 } from "../hyperlinks";
-import { isCodexBackedCli, parseModel } from "../agent-cli";
+import { isCodexBackedCli, metadataCliOrClaude } from "../agent-cli";
 import { getStateColors } from "./color-scheme";
 import { displayState, computeStateColWidth, AGE_COL_WIDTH, favoriteStar } from "./agent-tree";
 import { buildFocusSeparator } from "./focus";
@@ -304,35 +304,12 @@ export class RightPaneComponent implements Component {
   private repoCoordinatorChromeSlice(raw: string): ChromeSlice {
     const cached = this.repoCoordinatorChromeCache;
     if (cached && cached.raw === raw) return cached.slice;
-    const isCodex = this.isRepoCoordinatorCodex();
-    // agy coordinators are rejected (D11), so this is effectively always false;
-    // computed anyway so a future agy-coordinator can't silently mis-slice.
-    const isAgy = this.isRepoCoordinatorAgy();
-    const slice = computeChromeSlice(raw, isCodex, isAgy);
+    const cli = metadataCliOrClaude(this.repoCoordinatorAgent?.meta.model);
+    // agy coordinators are rejected (D11), so the agy flag is effectively always
+    // false; computed anyway so a future agy-coordinator can't silently mis-slice.
+    const slice = computeChromeSlice(raw, isCodexBackedCli(cli), cli === "agy");
     this.repoCoordinatorChromeCache = { raw, slice };
     return slice;
-  }
-
-  /** Whether the per-repo coordinator agent is codex-backed (for chrome detection). */
-  private isRepoCoordinatorCodex(): boolean {
-    const agent = this.repoCoordinatorAgent;
-    if (!agent) return false;
-    try {
-      return isCodexBackedCli(parseModel(agent.meta.model).cli);
-    } catch {
-      return false;
-    }
-  }
-
-  /** Whether the per-repo coordinator agent is an Antigravity CLI (`agy`) agent. */
-  private isRepoCoordinatorAgy(): boolean {
-    const agent = this.repoCoordinatorAgent;
-    if (!agent) return false;
-    try {
-      return parseModel(agent.meta.model).cli === "agy";
-    } catch {
-      return false;
-    }
   }
 
   invalidate(): void {}

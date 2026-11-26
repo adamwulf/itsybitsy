@@ -3557,7 +3557,7 @@ Path policy remains frozen on resume: type edits take effect only after `ib sand
 
 ### 18.8 Watchdog (Codex side)
 
-`runPerAgentWatchdog` in `src/watchdog.ts` branches Claude-specific behaviors behind a `classifyAgentCli(meta)` helper (= `parseModel(meta.model).cli`). Three Claude-only behaviors are gated:
+`runPerAgentWatchdog` in `src/watchdog.ts` branches Claude-specific behaviors on `metadataCliOrClaude(meta.model)` (`src/agent-cli.ts`): `parseModel(meta.model).cli`, with an absent, bare or unparseable model treated as Claude. Three Claude-only behaviors are gated:
 
 - **`handleRateLimited`** — uses claude's `usage limit reached` / `/upgrade` UI strings and the claude-specific bare-Enter bypass. Skipped for codex agents.
 - **`handleApiError`** — uses claude's API error UI signature. Skipped for codex agents.
@@ -3604,7 +3604,7 @@ Per the mandated `AGENTS.md` Cross-Cutting Review Checklist:
 
 1. **General agent functionality** — **affected.** New spawn (§18.6) and resume (§18.7) paths branch on a new CLI discriminator derived from `meta.model`. Codex agents skip the claude-side `settings.local.json` write entirely and instead get their role instructions from the codex SessionStart hook's `additionalContext`, as Claude does (nothing written into the worktree) + a `.codex/` gitignore entry. One new optional meta field (`codex_session_id`, §18.10). One new mutate-meta-from-shell subcommand (`ib write-pid`, §18.11) used by spawn scripts of BOTH CLIs.
 2. **Hooks** — **affected.** Four codex-side hook handlers (PreToolUse, SessionStart, UserPromptSubmit, Stop) dispatched through a fail-open-safe dispatcher with `--dry-run` support (§18.5). All four are registered via inline `-c` flags at spawn time (no on-disk codex config is written). Claude-side hooks are unchanged.
-3. **Watchdog** — **affected.** Three Claude-specific behaviors (`handleRateLimited`, `handleApiError`, permission auto-accept) are gated behind `classifyAgentCli(meta)` (§18.8). The outbox drain, `fs.watch` coalescing, `runSessionExclusive` mutex, nudge timing, and notification routing stay CLI-agnostic.
+3. **Watchdog** — **affected.** Three Claude-specific behaviors (`handleRateLimited`, `handleApiError`, permission auto-accept) are gated behind `metadataCliOrClaude(meta.model)` (§18.8). The outbox drain, `fs.watch` coalescing, `runSessionExclusive` mutex, nudge timing, and notification routing stay CLI-agnostic.
 4. **`ib watch` / dashboard** — **largely unaffected.** Info-panel and agent-tree render `meta.model` verbatim (D8), so `codex:<model>` displays correctly with no special split required. No new modes, no new panels, no new layout fields. (State detection in the dashboard for codex's override states is deferred — §18.9.)
 
 ### 18.13 Open Risks
@@ -3638,7 +3638,7 @@ Grep-able file list for the codex implementation:
 | `src/hooks/codex-stop.ts` | Stop handler — writes `state: "waiting"` / `"complete"`. |
 | `src/hooks/codex-dispatcher.ts` | Fail-open-safe wrapper around all three handlers; supports `--dry-run`. |
 | `src/ib-commands.ts` | `newAgent()` + `resumeAgent()` codex branches (calls `buildCodexStartContent` / `buildCodexResumeContent`); rejects `codex` for `--coordinator`. |
-| `src/watchdog.ts` | `classifyAgentCli(meta)` gate on `handleRateLimited`, `handleApiError`, permission auto-accept. |
+| `src/watchdog.ts` | `metadataCliOrClaude(meta.model)` gate on `handleRateLimited`, `handleApiError`, permission auto-accept. |
 | `src/codex-live-usage.ts` | `fetchCodexLiveUsage()`: the `codex app-server` `account/rateLimits/read` probe behind the `ib watch` codex usage segment (§6.6.3). Not used by agents or the watchdog. |
 | `src/index.ts` | Routes for `hooks codex-pre-tool-use` / `hooks codex-session-start` / `hooks codex-stop` (all via `codex-dispatcher.ts`); `write-pid` subcommand. |
 | `src/agents.ts` | `codex_session_id?: string` on `AgentMeta`; `mutateAgentMeta()` helper used by `ib write-pid`. |
@@ -3674,7 +3674,7 @@ Verbatim summary of `SPEC-ANTIGRAVITY-CLI.md` §2:
 | D7 | Both generated files are appended to the worktree `.gitignore`. If either path is already **tracked**, the spawn is refused (v1). |
 | D8 | Sub-agent tools (`invoke_subagent`, `define_subagent`, `manage_subagents`) are always denied ("spawn sub-agents with `ib new-agent`"). Every tool not in the translation table is denied unless an agent-type allow list names the raw `agy` tool. |
 | D9 | State: `PreInvocation` → `running` + captures `agy_conversation_id`; `Stop` → `waiting`, or `complete` when the last `PLANNER_RESPONSE` carries the completion sentinel; `Stop` may return `{"decision":"continue"}` for the uncommitted-work nudge. |
-| D10 | Watchdog: gate the claude-only branches on `classifyAgentCli`; add two `agy` answers — `Enter` on the trust card (fallback) and `0` on the survey overlay. |
+| D10 | Watchdog: gate the claude-only branches on `metadataCliOrClaude`; add two `agy` answers — `Enter` on the trust card (fallback) and `0` on the survey overlay. |
 | D11 | Rendering: leave `altScreenMode` alone (alt-screen; the pane shows the current agy screen). The dashboard treats the pane as screen-only for `agy` agents. |
 | D12 | `meta.model` stores the raw `agy:<slug>`; UI renders it verbatim. New optional meta fields `agy_conversation_id` and `agy_version`. `claude_pid` keeps its name. |
 | D13 | `~/.gemini/config/` is never written; the only global mutation is the `trustedWorkspaces` entry of D5. |
@@ -3719,7 +3719,7 @@ At spawn, `agy --version` is stamped into `meta.agy_version` (best effort). The 
 
 ### 19.6 Watchdog (agy side)
 
-The three claude-only behaviors (`handleRateLimited`, `handleApiError`, the permission auto-accept Enter) skip `agy` via their `classifyAgentCli` gate. `runPerAgentWatchdog` adds an `agy` branch: **Enter** when the pane shows `Do you trust the contents of this project?` (fallback only — logged loudly, since pre-trust should have suppressed it) and literal **`0`** when it shows `How's the CLI experience so far?`, both under `runSessionExclusive` like the claude auto-accept Enter. **Liveness:** if `<agentDir>/agy-hook-heartbeat` never appears within 60s of spawn (`AGY_HEARTBEAT_GRACE_MS`, from `meta.created_epoch`), the watchdog logs `[watchdog] agy hooks never fired — check auth mode (API-key auth disables hooks) and the agy log` **once** and notifies the manager **once** (no kill in v1).
+The three claude-only behaviors (`handleRateLimited`, `handleApiError`, the permission auto-accept Enter) skip `agy` via their `metadataCliOrClaude` gate. `runPerAgentWatchdog` adds an `agy` branch: **Enter** when the pane shows `Do you trust the contents of this project?` (fallback only — logged loudly, since pre-trust should have suppressed it) and literal **`0`** when it shows `How's the CLI experience so far?`, both under `runSessionExclusive` like the claude auto-accept Enter. **Liveness:** if `<agentDir>/agy-hook-heartbeat` never appears within 60s of spawn (`AGY_HEARTBEAT_GRACE_MS`, from `meta.created_epoch`), the watchdog logs `[watchdog] agy hooks never fired — check auth mode (API-key auth disables hooks) and the agy log` **once** and notifies the manager **once** (no kill in v1).
 
 ### 19.7 State Detection (agy side)
 

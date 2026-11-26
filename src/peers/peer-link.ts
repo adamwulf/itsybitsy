@@ -820,12 +820,12 @@ export async function requestNewAgent(conn: PairConnection, { repo, type, name, 
     // The frame header has the same 256 KiB cap.
     try { bytes = encodeFrameHeader(header); } catch { throw tooLong; }
   }
-  return clientExchange(conn, bytes, payload => {
-    const reply = decodeObject(payload, "reply");
-    if (reply.ok === true && typeof reply.id === "string" && isValidAgentId(reply.id)) return reply.id;
-    if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(framed ? sendDiagnostic(reply.reason) : cleanRemoteText(reply.reason));
-    throw new PeerProtocolError("malformed new-agent reply");
-  }, {
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    successFirst: true,
+    success: reply => reply.ok === true && typeof reply.id === "string" && isValidAgentId(reply.id) ? reply.id : NOT_SUCCESS,
+    refusal: framed ? sendDiagnostic : cleanRemoteText,
+    malformed: "malformed new-agent reply",
+  }), {
     setTimer, timeout: [NEW_AGENT_TIMEOUT_MS, new Error("Remote agent request timed out after 30 s. Check the peer for the agent.")],
     // Both forms can be aborted (dashboard shutdown); the file transfer is framed-only.
     signal: transfer.signal, onSent: transfer.onSent,
@@ -1121,12 +1121,12 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array, decode
 
 export async function requestSend(conn: PairConnection, header: SendHeader, setTimer: Timer, transfer: OutgoingTransfer = {}): Promise<string> {
   if (header.files.length && !transfer.filesDir) throw new Error("Missing staged attachments");
-  return clientExchange(conn, encodeSendHeader(header), bytes => {
-    const reply = decodeObject(bytes, "reply");
-    if (reply.ok === true && reply.id === header.id) return header.id;
-    if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(sendDiagnostic(reply.reason));
-    throw new PeerProtocolError("Malformed send acknowledgement");
-  }, { ...transfer, setTimer, files: header.files, unknownAfterFin: SEND_UNKNOWN });
+  return clientExchange(conn, encodeSendHeader(header), bytes => decodeReply(bytes, {
+    successFirst: true,
+    success: reply => reply.ok === true && reply.id === header.id ? header.id : NOT_SUCCESS,
+    refusal: sendDiagnostic,
+    malformed: "Malformed send acknowledgement",
+  }), { ...transfer, setTimer, files: header.files, unknownAfterFin: SEND_UNKNOWN });
 }
 
 // ---------------------------------------------------------------------------

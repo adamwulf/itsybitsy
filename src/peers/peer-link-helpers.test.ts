@@ -21,12 +21,14 @@ import {
   requestNewAgent,
   requestPane,
   requestPermissions,
+  requestSend,
   type ReplyRules,
 } from "./peer-link";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
 
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
+const SEND_ID = "0b6f8a52-6f4e-4f7a-9d3c-2f1e5a7b9c01";
 
 beforeEach(() => {
   irohAddonLoaderCtx.set(async () => {
@@ -120,6 +122,9 @@ describe("each request reads its reply with its own rules", () => {
     acknowledge: (conn: PairConnection) => requestAcknowledge(conn, "app", "q-1", createFakeClock().setTimer),
     "permissions read": (conn: PairConnection) => requestPermissions(conn, { repo: "app", id: "worker" }, "Laptop B", createFakeClock().setTimer),
     "new-agent": (conn: PairConnection) => requestNewAgent(conn, { repo: "app", type: "worker", prompt: "hi" }, createFakeClock().setTimer),
+    send: (conn: PairConnection) => requestSend(conn, {
+      op: "send", id: SEND_ID, from: { kind: "user" }, target: { kind: "system" }, files: [], message: "hi",
+    }, createFakeClock().setTimer),
   };
   type Request = keyof typeof requests;
 
@@ -130,6 +135,7 @@ describe("each request reads its reply with its own rules", () => {
     ["acknowledge", SHORT],
     ["new-agent", SHORT],
     ["permissions read", DIAGNOSTIC],
+    ["send", DIAGNOSTIC],
     ["lifecycle", DETAIL], // lifecycleText keeps the lines
   ] as const)("%s cleans an error reply's reason its own way", async (request: Request, message) => {
     const err = await requests[request](answeringOnce({ op: "error", reason: DETAIL })).catch((e: unknown) => e);
@@ -150,25 +156,30 @@ describe("each request reads its reply with its own rules", () => {
     expect(err).toHaveProperty("message", message);
   });
 
-  test("a malformed lifecycle reply after FIN is the unknown outcome, its malformed text the cause", async () => {
-    const err = await requests.lifecycle(answeringOnce({ op: "other" })).catch((e: unknown) => e);
-    expect(err).toHaveProperty("message", "outcome unknown — check Laptop B");
+  test.each([
+    ["lifecycle", "outcome unknown — check Laptop B", "Malformed lifecycle reply"],
+    ["send", "outcome unknown — check the agent", "Malformed send acknowledgement"],
+  ] as const)("a malformed %s reply after FIN is the unknown outcome, its malformed text the cause", async (request: Request, message, cause) => {
+    const err = await requests[request](answeringOnce({ op: "other" })).catch((e: unknown) => e);
+    expect(err).toHaveProperty("message", message);
     expect((err as Error).cause).toBeInstanceOf(PeerProtocolError);
-    expect((err as Error).cause).toHaveProperty("message", "Malformed lifecycle reply");
+    expect((err as Error).cause).toHaveProperty("message", cause);
   });
 
   // A reply that is both a success and an error reply: lifecycle, permissions
-  // and the pane read the error first, acknowledge and new-agent the success.
-  const both = { ok: true, op: "error", reason: "no", output: "done", canSpawnChildren: true, id: "worker-1" };
+  // and the pane read the error first; acknowledge, new-agent and send read
+  // the success first.
   test.each([
-    ["lifecycle", false],
-    ["permissions read", false],
-    ["agent-pane", false],
-    ["acknowledge", true],
-    ["new-agent", true],
-  ] as const)("%s keeps its order on a reply that is both a success and an error (success first: %p)", async (request: Request, successFirst) => {
+    ["lifecycle", null],
+    ["permissions read", null],
+    ["agent-pane", null],
+    ["acknowledge", { result: undefined }],
+    ["new-agent", { result: "worker-1" }],
+    ["send", { result: SEND_ID }],
+  ] as const)("%s keeps its order on a reply that is both a success and an error", async (request: Request, success) => {
+    const both = { ok: true, op: "error", reason: "no", output: "done", canSpawnChildren: true, id: request === "send" ? SEND_ID : "worker-1" };
     const result = requests[request](answeringOnce(both));
-    if (successFirst) expect(await result).toEqual(request === "new-agent" ? "worker-1" : undefined);
+    if (success) expect(await result).toEqual(success.result);
     else await expect(result).rejects.toThrow(new PeerErrorReply("no"));
   });
 });

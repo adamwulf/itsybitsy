@@ -443,11 +443,11 @@ class StatusBarComponent implements Component {
   /** The footer layout of the effective selection: "header" on a local or remote-only repo header. */
   layout: FooterLayout = "agent";
   /**
-   * Whether the footer lists an action's hint (footerShows): the dashboard
-   * sets it, so the footer filters by the same capabilities the read-only
-   * guard checks (SPEC §20.5).
+   * The test for whether the footer lists an action's hint (footerShows),
+   * taken once per render. The dashboard sets it, so the footer filters by
+   * the same capabilities the read-only guard checks (SPEC §20.5).
    */
-  shows: (action: KeyAction) => boolean = () => true;
+  hintFilter: () => (action: KeyAction) => boolean = () => () => true;
   hasResolvableWarnings = false;
 
   invalidate(): void {}
@@ -469,7 +469,7 @@ class StatusBarComponent implements Component {
     // The hints come from the action table, filtered by the selected row's
     // capabilities: a remote row's footer is the local footer of its layout
     // without the keys it refuses (SPEC §20.5).
-    const [hints1, hints2] = footerHints(this.layout, this.shows, this);
+    const [hints1, hints2] = footerHints(this.layout, this.hintFilter(), this);
     const row1Left = `${DIM}${hints1.join("    ")}${errBadge}${RESET}`;
     const row2Left = `${DIM}${timeStr}  ${hints2.join("    ")}${RESET}`;
 
@@ -1151,7 +1151,10 @@ export class DashboardComponent implements Component {
     this.tmuxPane = new TmuxPaneComponent();
     this.infoPanel = new InfoPanelComponent();
     this.statusBar = new StatusBarComponent();
-    this.statusBar.shows = (action) => footerShows(this, selectedRowAccess(this), action);
+    this.statusBar.hintFilter = () => {
+      const access = selectedRowAccess(this);
+      return (action) => footerShows(this, access, action);
+    };
     this.dialogOverlay = new DialogOverlayComponent(() => this._dialog, () => new Set(this.repos.map((r) => r.path)));
 
     this.coordinatorPane = new TmuxPaneComponent();

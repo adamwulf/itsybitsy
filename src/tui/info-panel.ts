@@ -328,7 +328,7 @@ export class InfoPanelComponent implements Component {
           fullId: fullyQualifiedAgentId(cleanPeerName({ id: entry.peerId, name: entry.peerName }), agent.repoRegistryName, agent.id),
           id: agent.id,
           nickname: agent.nickname,
-          orphan: entry.orphaned && agent.manager !== null ? { manager: agent.manager, reason: "not found" } : null,
+          orphan: entry.orphaned && agent.manager ? { manager: agent.manager, reason: "not found" } : null,
           model: agent.model ?? "—",
           summary: agent.summary,
         }, width);

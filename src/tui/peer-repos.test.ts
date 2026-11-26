@@ -1,8 +1,10 @@
 import { expect, test } from "bun:test";
-import type { RemoteAgent } from "../peers/peer-link";
+import { decodeAgentsReply, encodeAgentsReply, peerSnapshot, type RemoteAgent } from "../peers/peer-link";
 import type { PeerLinkState } from "../peers/poller";
 import { collectPeerRepos, visibleRemoteAgents, MAX_REMOTE_DEPTH } from "./peer-repos";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
+import { buildAgentTree } from "../agents";
+import { makeAgent } from "../test-utils";
 
 function agent(id: string, manager: string | null = null, createdEpoch = 0): RemoteAgent {
   return { id, manager, state: "running", agentType: "worker", nickname: null,
@@ -96,4 +98,20 @@ test("an agent whose manager its peer does not list in that repo is orphaned, as
     "Desk/mgr": false, "Desk/kid": false, "Desk/root": false, "Desk/coordinated": false,
     "Desk/lost": true, "Desk/cross-repo": true, "Desk/cross-peer": true,
   });
+});
+
+test("an empty manager is no manager: round-tripped through the snapshot codec, as on the local tree", () => {
+  const local = (id: string, manager: string | null) => {
+    const agent = makeAgent({ id, repoName: "App", repoRegistryName: "App", repoPath: "/peer/app", state: "running" });
+    agent.meta.manager = manager;
+    return agent;
+  };
+  const agents = [local("mgr", null), local("blank", ""), local("kid", "mgr"), local("lost", "gone")];
+  buildAgentTree(agents);
+  const sent = decodeAgentsReply(encodeAgentsReply(peerSnapshot([], agents, [], undefined, new Map()))).agents;
+  expect(sent.find((agent) => agent.id === "blank")?.manager).toBe("");
+  const repo = collectPeerRepos([link("peer", "Desk", sent)]).get("/app")!;
+  const remote = Object.fromEntries(repo.nodes.map(({ row }) => [row.remote.id, row.orphaned]));
+  expect(remote).toEqual({ mgr: false, blank: false, kid: false, lost: true });
+  expect(Object.fromEntries(agents.map((agent) => [agent.id, !!agent.orphaned]))).toEqual(remote);
 });

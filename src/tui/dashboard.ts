@@ -2059,9 +2059,10 @@ export class DashboardComponent implements Component {
     this.agentTree.setPeerLinks(links, peers);
     const questionsChanged = this.syncQuestions();
     const selected = this.remoteSelection;
-    // The connector can change when another root appears. Only the tree displays it.
+    // The connector can change when another root appears. Only the tree displays
+    // it. The orphan flag shows in the info panel too, so it counts.
     const details = (entry: RemoteEntry | null) => entry?.kind === "remote-agent"
-      ? [entry.peerName, entry.remote, entry.linkStatus] : entry;
+      ? [entry.peerName, entry.remote, entry.linkStatus, entry.orphaned] : entry;
     const selectionChanged = JSON.stringify(details(previous)) !== JSON.stringify(details(selected));
     if (selectionChanged) this.syncSelectedAgent();
     else if (questionsChanged) this.rightPane.updateContent();

@@ -226,7 +226,8 @@ function appendTrees(repo: PeerRepo, roots: readonly MachineRoot[]): void {
       repo.nodes.push({
         parent,
         row: { kind: "remote-agent", peerId: link.id, peerName: link.name, remote: agent,
-          connector: "", linkStatus: peerLinkStatus(link), orphaned: agent.manager !== null && !ids.has(agent.manager) },
+          // An empty manager is no manager, as in buildAgentTree.
+          connector: "", linkStatus: peerLinkStatus(link), orphaned: !!agent.manager && !ids.has(agent.manager) },
       });
       const kids = children.get(agent) ?? [];
       for (let i = kids.length - 1; i >= 0; i--) stack.push({ agent: kids[i]!, parent: index });

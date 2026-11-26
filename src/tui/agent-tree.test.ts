@@ -12,7 +12,7 @@ import {
   remoteStateColor,
 } from "./agent-tree";
 import { isRunningState, isVisibleUnderRunningFilter, buildAgentTree, flattenAgentTree, type Agent, type FlatEntry, type RemoteEntry } from "../agents";
-import type { RemoteAgent } from "../peers/peer-link";
+import { decodeAgentsReply, type RemoteAgent } from "../peers/peer-link";
 import { getStateColors } from "./color-scheme";
 import { DIM, ITALIC, RED, RESET, REVERSE, YELLOW } from "./colors";
 import { visibleWidth } from "@mariozechner/pi-tui";
@@ -2157,4 +2157,25 @@ describe("one row layout for local and remote agents", () => {
     const stateColumns = rows.map((row) => visibleWidth(row.slice(0, row.indexOf(" running ") + 1)));
     expect(new Set(stateColumns).size).toBe(1);
   });
+});
+
+test("a fractional createdEpoch from the wire draws a whole-second age, and the model and summary keep their place", () => {
+  const now = Math.floor(Date.now() / 1000);
+  const entry = (id: string, createdEpoch: number) => ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha",
+    state: "running", agentType: "worker", manager: null, createdEpoch, model: "sonnet", icon: "⚙", summary: "Builds the parser" });
+  const { agents } = decodeAgentsReply(new TextEncoder().encode(JSON.stringify({
+    op: "agents", coordinator: null, questions: [], repos: [{ registryName: "alpha", displayName: "alpha" }],
+    // Just under now (2.4e-7 s is the step between doubles here): it once drew `2.384185791015625e-7s`.
+    agents: [entry("tiny", now - 2.5e-7), entry("half", now - 120.5), entry("ahead", now + 0.5)],
+  })));
+  expect(agents.map((agent) => agent.createdEpoch % 1 !== 0)).toEqual([true, true, true]);
+  const tree = new AgentTreeComponent();
+  tree.setPeerLinks([{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null,
+    repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }], agents, questions: [] }]);
+  tree.maxHeight = 100;
+  const rows = tree.render(120).map(stripAnsi).filter((row) => row.includes("sonnet"));
+  expect(rows).toHaveLength(3);
+  for (const row of rows) expect(row.trimEnd()).toMatch(/ running +\d+[smhd]  sonnet  Builds the parser$/);
+  // Every age is a whole number of seconds, so the model starts at one column.
+  expect(new Set(rows.map((row) => row.indexOf("sonnet"))).size).toBe(1);
 });

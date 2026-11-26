@@ -11300,6 +11300,28 @@ describe("Unified peer repos in the Agents tree", () => {
     expect(row.trimEnd()).toMatch(new RegExp(`worker +${"s".repeat(15)}… +\\d+s  —$`));
   });
 
+  test("the selected remote agent's orphan warning follows its manager leaving and coming back, with no local refresh", () => {
+    const { dashboard, service } = setup();
+    selectByKey(dashboard, WORKER_KEY);
+    dashboard.infoPanel.displayHeight = 20;
+    const warned = () => dashboard.infoPanel.render(60).map(stripAnsi).some((line) => line.startsWith("⚠ Manager not found: manager-def"));
+    const row = () => treeRows(dashboard).map(stripAnsi).find((r) => r.includes("abc-nick"))!;
+    const peers = () => {
+      const [first, ...rest] = links();
+      return { first: first!, rest };
+    };
+    expect(warned()).toBe(false);
+    const gone = peers();
+    service.set({ links: [{ ...gone.first, agents: gone.first.agents!.filter((agent) => agent.id !== "manager-def") }, ...gone.rest] });
+    expect(keyOf(dashboard)).toBe(WORKER_KEY);
+    expect(row()).toContain("⚠ ⚙ abc-nick");
+    expect(warned()).toBe(true);
+    const back = peers();
+    service.set({ links: [back.first, ...back.rest] });
+    expect(row()).not.toContain("⚠");
+    expect(warned()).toBe(false);
+  });
+
   test("same-id agents in a shared repo keep their own highlight and info when peer rows move or disconnect", () => {
     const { dashboard, service, local } = setup();
     const name = local.repoRegistryName;

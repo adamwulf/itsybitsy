@@ -316,8 +316,9 @@ export function formatRemoteRepoRow(
 
 /**
  * A remote agent's row fields. Age is counted from the peer's `createdEpoch`,
- * clamped to between 0 and now, so a skewed or hostile clock cannot draw a
- * negative or exponent-length age.
+ * clamped to between 0 and now and floored to whole seconds, so a skewed or
+ * hostile clock, or a fractional epoch, cannot draw a negative,
+ * exponent-length or fractional age.
  */
 export function remoteRowFields(entry: Extract<RemoteEntry, { kind: "remote-agent" }>): AgentRowFields {
   const { remote } = entry;
@@ -327,7 +328,7 @@ export function remoteRowFields(entry: Extract<RemoteEntry, { kind: "remote-agen
     icon: remote.icon,
     name: remoteDisplayName(remote),
     state: remote.state,
-    age: computeAge(Math.min(now, Math.max(0, remote.createdEpoch))),
+    age: computeAge(Math.floor(Math.min(now, Math.max(0, remote.createdEpoch)))),
     model: remote.model ?? "—",
     summary: remote.summary,
   };

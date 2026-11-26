@@ -2151,17 +2151,42 @@ export class DashboardComponent implements Component {
     } finally { clearTimeout(timer); }
   }
 
-  async runRemoteRowCommand(row: Extract<RemoteEntry, { kind: "remote-agent" }>, options: Pick<RemoteLifecycleRequest, "action" | "checkOnly" | "keep">) {
+  /**
+   * Run `run` as the pending command on remote agent `row` (SPEC §20.5). It
+   * refuses, by throwing, without a peer service (`command.unavailable`),
+   * under the startup caller's denial (`command.denial`), and while another
+   * command is pending for the same agent. Until `run` settles the header
+   * alert shows `<command.action> <peer>/<repo>/<id>…`.
+   */
+  private async withPendingCommand<T>(
+    row: Extract<RemoteEntry, { kind: "remote-agent" }>,
+    command: { unavailable: string; denial: (reason: string) => string; action: string },
+    run: (service: PeersDialogService, agent: { id: string; repo: string; label: string }) => Promise<T>,
+  ): Promise<T> {
     const service = this.peerService;
-    if (!service) throw new Error("Remote lifecycle commands are unavailable");
-    if (service.remoteStartDenial !== null) throw new Error(remoteLifecycleDenial(service.remoteStartDenial, options.action));
+    if (!service) throw new Error(command.unavailable);
+    if (service.remoteStartDenial !== null) throw new Error(command.denial(service.remoteStartDenial));
     const { id, repoRegistryName: repo } = row.remote;
     const label = `${row.peerName}/${repo}/${id}`;
     if (this.pendingLifecycle.has(label)) throw new Error(`A remote command is already pending for ${label}`);
-    this.pendingLifecycle.set(label, `${options.checkOnly ? "merge-check" : options.action} ${label}…`);
+    this.pendingLifecycle.set(label, `${command.action} ${label}…`);
     this.invalidate();
     this.tui?.requestRender();
     try {
+      return await run(service, { id, repo, label });
+    } finally {
+      this.pendingLifecycle.delete(label);
+      this.invalidate();
+      this.tui?.requestRender();
+    }
+  }
+
+  runRemoteRowCommand(row: Extract<RemoteEntry, { kind: "remote-agent" }>, options: Pick<RemoteLifecycleRequest, "action" | "checkOnly" | "keep">): Promise<string> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote lifecycle commands are unavailable",
+      denial: reason => remoteLifecycleDenial(reason, options.action),
+      action: options.checkOnly ? "merge-check" : options.action,
+    }, async (service, { id, repo, label }) => {
       const { output, pushFailure, warnings } = await service.runRemoteLifecycle(row.peerId, { ...options, id, repo });
       if (!options.checkOnly) {
         const verb = lifecyclePast[options.action];
@@ -2186,11 +2211,7 @@ export class DashboardComponent implements Component {
         }
       }
       return output;
-    } finally {
-      this.pendingLifecycle.delete(label);
-      this.invalidate();
-      this.tui?.requestRender();
-    }
+    });
   }
 
   /**
@@ -2232,23 +2253,12 @@ export class DashboardComponent implements Component {
    * `b` on a remote agent (SPEC §20.4 "Remote permissions"): with no change,
    * read its spawn capability for the dialog. Pending like a lifecycle command.
    */
-  async runRemotePermissions(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: Pick<RemotePermissionRequest, "allow" | "canSpawnChildren">): Promise<RemotePermissionOutcome> {
-    const service = this.peerService;
-    if (!service) throw new Error("Remote permissions are unavailable");
-    if (service.remoteStartDenial !== null) throw new Error(remotePermissionDenial(service.remoteStartDenial));
-    const { id, repoRegistryName: repo } = row.remote;
-    const label = `${row.peerName}/${repo}/${id}`;
-    if (this.pendingLifecycle.has(label)) throw new Error(`A remote command is already pending for ${label}`);
-    this.pendingLifecycle.set(label, `permissions ${label}…`);
-    this.invalidate();
-    this.tui?.requestRender();
-    try {
-      return await service.remotePermissions(row.peerId, { ...change, repo, id });
-    } finally {
-      this.pendingLifecycle.delete(label);
-      this.invalidate();
-      this.tui?.requestRender();
-    }
+  runRemotePermissions(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: Pick<RemotePermissionRequest, "allow" | "canSpawnChildren">): Promise<RemotePermissionOutcome> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote permissions are unavailable",
+      denial: remotePermissionDenial,
+      action: "permissions",
+    }, (service, { id, repo }) => service.remotePermissions(row.peerId, { ...change, repo, id }));
   }
 
   /**

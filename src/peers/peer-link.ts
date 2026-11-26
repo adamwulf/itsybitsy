@@ -600,6 +600,46 @@ function errorDetail(err: unknown): string {
 // Dialer
 // ---------------------------------------------------------------------------
 
+/** What {@link ReplyRules.success} returns for a reply that is not the op's success. */
+export const NOT_SUCCESS: unique symbol = Symbol("not a success reply");
+
+/**
+ * How {@link decodeReply} reads one op's JSON reply. Each op keeps its own
+ * cleaning of the other side's text and its own malformed-reply message.
+ */
+export interface ReplyRules<T> {
+  /** The result, its text cleaned, when `reply` is this op's success; else {@link NOT_SUCCESS}. */
+  success(reply: Record<string, unknown>): T | typeof NOT_SUCCESS;
+  /**
+   * The message of the {@link PeerErrorReply} for `{"op":"error","reason":<string>}`:
+   * `reason` cleaned this op's way (`cleanRemoteText`, `sendDiagnostic` or `lifecycleText`).
+   */
+  refusal(reason: string, reply: Record<string, unknown>): string;
+  /** The message of the {@link PeerProtocolError} for any other reply. */
+  malformed: string;
+  /**
+   * Read the success before the error reply. A reply that is both is then a
+   * success: acknowledge, new-agent and send read `ok` first; the other ops
+   * read an error reply first.
+   */
+  successFirst?: boolean;
+}
+
+/**
+ * One JSON reply, read by its op's `rules`: the op's result, a
+ * {@link PeerErrorReply} for an error reply, or a {@link PeerProtocolError}
+ * for anything else, including bytes that are not a JSON object.
+ */
+export function decodeReply<T>(bytes: Uint8Array, rules: ReplyRules<T>): T {
+  const reply = decodeObject(bytes, "reply");
+  let result = rules.successFirst ? rules.success(reply) : NOT_SUCCESS;
+  if (result !== NOT_SUCCESS) return result;
+  if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(rules.refusal(reply.reason, reply));
+  if (!rules.successFirst) result = rules.success(reply);
+  if (result === NOT_SUCCESS) throw new PeerProtocolError(rules.malformed);
+  return result;
+}
+
 /**
  * Ask for the other install's agents on its own bi stream. Throws on any
  * failure: the transport's error, a {@link PeerErrorReply}, or a
@@ -613,26 +653,25 @@ export function requestAgents(conn: PairConnection, setTimer = realTimer, timeou
 }
 
 export function requestPane(conn: PairConnection, target: PeerPaneTarget, lines: number, setTimer = realTimer, keepOpenOnTimeout?: () => boolean): Promise<PeerPane> {
-  return clientExchange(conn, encodeJson({ ...target, lines: clampPaneLines(lines) }), bytes => {
-    const reply = decodeObject(bytes, "reply");
-    if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(cleanRemoteText(reply.reason));
-    // `text: null` (no live session) is an agent-pane reply only; the key is required.
-    const noSession = reply.text === null && target.op === "agent-pane";
-    if (reply.op !== target.op || typeof reply.state !== "string" || (typeof reply.text !== "string" && !noSession)) {
-      throw new PeerProtocolError(`malformed ${target.op} reply`);
-    }
-    return { state: cleanRemoteText(reply.state), text: typeof reply.text === "string" ? sanitizePane(reply.text) : null };
-  }, { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error(target.op === "agent-pane" ? "Agent pane request timed out" : "Coordinator pane request timed out")], keepOpenOnTimeout });
+  return clientExchange(conn, encodeJson({ ...target, lines: clampPaneLines(lines) }), bytes => decodeReply(bytes, {
+    success: reply => {
+      // `text: null` (no live session) is an agent-pane reply only; the key is required.
+      const noSession = reply.text === null && target.op === "agent-pane";
+      if (reply.op !== target.op || typeof reply.state !== "string" || (typeof reply.text !== "string" && !noSession)) return NOT_SUCCESS;
+      return { state: cleanRemoteText(reply.state), text: typeof reply.text === "string" ? sanitizePane(reply.text) : null };
+    },
+    refusal: cleanRemoteText,
+    malformed: `malformed ${target.op} reply`,
+  }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error(target.op === "agent-pane" ? "Agent pane request timed out" : "Coordinator pane request timed out")], keepOpenOnTimeout });
 }
 
 /** The agent's prompt as its own INITIAL PROMPT pane shows it, safe to draw. */
 export function requestAgentPrompt(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<string> {
-  return clientExchange(conn, encodeJson({ op: "agent-prompt", repo, id }), bytes => {
-    const reply = decodeObject(bytes, "reply");
-    if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(cleanRemoteText(reply.reason));
-    if (reply.op !== "agent-prompt" || typeof reply.prompt !== "string") throw new PeerProtocolError("malformed agent-prompt reply");
-    return cleanLines(reply.prompt);
-  }, { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Agent prompt request timed out")] });
+  return clientExchange(conn, encodeJson({ op: "agent-prompt", repo, id }), bytes => decodeReply(bytes, {
+    success: reply => reply.op !== "agent-prompt" || typeof reply.prompt !== "string" ? NOT_SUCCESS : cleanLines(reply.prompt),
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-prompt reply",
+  }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Agent prompt request timed out")] });
 }
 
 export function requestAgentDiff(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<AgentDiff> {
@@ -804,28 +843,30 @@ export async function requestLifecycle(conn: PairConnection, request: RemoteLife
   if (bytes.length > PEER_MAX_REQUEST_BYTES) throw new Error("Lifecycle request exceeds the request limit");
   const unknown = new Error(`outcome unknown — check ${machine}`);
   try {
-    return await clientExchange(conn, bytes, payload => {
-      const reply = decodeObject(payload, "reply");
-      if (reply.op === "error" && typeof reply.reason === "string") {
-        const reason = lifecycleText(reply.reason);
-        if (!Array.isArray(reply.candidates)) throw new PeerErrorReply(reason);
+    return await clientExchange(conn, bytes, payload => decodeReply(payload, {
+      success: reply => {
+        if (reply.ok !== true || typeof reply.output !== "string" ||
+            (reply.pushFailure !== undefined && typeof reply.pushFailure !== "string") ||
+            (reply.warnings !== undefined && typeof reply.warnings !== "string")) return NOT_SUCCESS;
+        return {
+          output: lifecycleText(reply.output),
+          ...(reply.pushFailure ? { pushFailure: lifecycleText(reply.pushFailure) } : {}),
+          ...(reply.warnings ? { warnings: lifecycleText(reply.warnings) } : {}),
+        };
+      },
+      refusal: (text, reply) => {
+        const reason = lifecycleText(text);
+        if (!Array.isArray(reply.candidates)) return reason;
         const addresses = reply.candidates.map(candidate => {
           if (!isStoredRepoName(candidate?.repo) || typeof candidate.id !== "string" || !isValidAgentId(candidate.id)) {
             throw new PeerProtocolError("Malformed rehire candidate");
           }
           return suggestedAddress(`${machine}/${candidate.repo}/${candidate.id}`);
         }).sort();
-        throw new PeerErrorReply(`${reason}; use ${addresses.join(" or ")}`);
-      }
-      if (reply.ok !== true || typeof reply.output !== "string" ||
-          (reply.pushFailure !== undefined && typeof reply.pushFailure !== "string") ||
-          (reply.warnings !== undefined && typeof reply.warnings !== "string")) throw new PeerProtocolError("Malformed lifecycle reply");
-      return {
-        output: lifecycleText(reply.output),
-        ...(reply.pushFailure ? { pushFailure: lifecycleText(reply.pushFailure) } : {}),
-        ...(reply.warnings ? { warnings: lifecycleText(reply.warnings) } : {}),
-      };
-    }, { ...transfer, setTimer, unknownAfterFin: unknown.message, timeout: [lifecycleTimeout(request.action), unknown] });
+        return `${reason}; use ${addresses.join(" or ")}`;
+      },
+      malformed: "Malformed lifecycle reply",
+    }), { ...transfer, setTimer, unknownAfterFin: unknown.message, timeout: [lifecycleTimeout(request.action), unknown] });
   } catch (err) {
     if (err instanceof TransferIdleError) throw unknown;
     throw err;
@@ -838,12 +879,12 @@ function lifecycleText(text: string): string {
 
 /** Acknowledge one of the other install's pending questions (SPEC §20.4). */
 export function requestAcknowledge(conn: PairConnection, repo: string, id: string, setTimer: Timer): Promise<void> {
-  return clientExchange(conn, encodeJson({ op: "acknowledge", repo, id }), payload => {
-    const reply = decodeObject(payload, "reply");
-    if (reply.ok === true) return;
-    if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(cleanRemoteText(reply.reason));
-    throw new PeerProtocolError("malformed acknowledge reply");
-  }, { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Acknowledge request timed out")] });
+  return clientExchange(conn, encodeJson({ op: "acknowledge", repo, id }), payload => decodeReply(payload, {
+    successFirst: true,
+    success: reply => reply.ok === true ? undefined : NOT_SUCCESS,
+    refusal: cleanRemoteText,
+    malformed: "malformed acknowledge reply",
+  }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Acknowledge request timed out")] });
 }
 
 /** A change re-seals a sandboxed agent and enqueues a message to it before the reply. */
@@ -860,16 +901,18 @@ export async function requestPermissions(conn: PairConnection, request: RemotePe
   const change = request.allow !== undefined || request.canSpawnChildren !== undefined;
   const unknown = new Error(`outcome unknown — check ${machine}`);
   try {
-    return await clientExchange(conn, bytes, payload => {
-      const reply = decodeObject(payload, "reply");
-      if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(sendDiagnostic(reply.reason));
-      if (reply.ok !== true || typeof reply.canSpawnChildren !== "boolean" ||
-          (reply.notifyError !== undefined && typeof reply.notifyError !== "string")) throw new PeerProtocolError("Malformed permissions reply");
-      return {
-        canSpawnChildren: reply.canSpawnChildren,
-        ...(typeof reply.notifyError === "string" && { notifyError: sendDiagnostic(reply.notifyError) }),
-      };
-    }, change
+    return await clientExchange(conn, bytes, payload => decodeReply(payload, {
+      success: reply => {
+        if (reply.ok !== true || typeof reply.canSpawnChildren !== "boolean" ||
+            (reply.notifyError !== undefined && typeof reply.notifyError !== "string")) return NOT_SUCCESS;
+        return {
+          canSpawnChildren: reply.canSpawnChildren,
+          ...(typeof reply.notifyError === "string" && { notifyError: sendDiagnostic(reply.notifyError) }),
+        };
+      },
+      refusal: sendDiagnostic,
+      malformed: "Malformed permissions reply",
+    }), change
       ? { setTimer, unknownAfterFin: unknown.message, timeout: [PERMISSIONS_TIMEOUT_MS, unknown] }
       : { setTimer, timeout: [PERMISSIONS_TIMEOUT_MS, new Error("Permission request timed out")] });
   } catch (err) {

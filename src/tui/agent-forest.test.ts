@@ -2,12 +2,13 @@ import { describe, expect, test } from "bun:test";
 import { buildAgentTree, flattenAgentTree, type Agent } from "../agents";
 import type { RemoteAgent } from "../peers/peer-link";
 import type { PeerLinkState } from "../peers/poller";
-import { makeAgent } from "../test-utils";
-import { drawForest, favoriteNodes, inSpawnOrder, localForest, MAX_REMOTE_DEPTH, type ForestNode, type LocalAgentRow } from "./agent-forest";
+import { makeAgent, setAgentState } from "../test-utils";
+import { drawForest, favoriteNodes, inSpawnOrder, localForest, MAX_REMOTE_DEPTH, type ForestNode, type LocalAgentRow, type TreeAgentRow } from "./agent-forest";
 import { collectPeerRepos } from "./peer-repos";
 
 function local(id: string, manager: string | null, epoch: number, state = "running"): Agent {
-  const agent = makeAgent({ id, repoName: "app", repoPath: "/repos/app", state });
+  const agent = makeAgent({ id, repoName: "app", repoPath: "/repos/app" });
+  setAgentState(agent, state);
   agent.meta = { ...agent.meta, manager, created_epoch: epoch };
   return agent;
 }
@@ -29,8 +30,8 @@ function peerRoots(agents: RemoteAgent[]): ForestNode[] {
   return collectPeerRepos([link]).get("/app")!.roots;
 }
 
-const drawn = (rows: { kind: string; connector: string }[]) =>
-  rows.map((row) => row.connector + (row.kind === "agent" ? (row as LocalAgentRow).agent.id : (row as { remote: RemoteAgent }).remote.id));
+const drawn = (rows: readonly TreeAgentRow[]) =>
+  rows.map((row) => row.connector + (row.kind === "agent" ? row.agent.id : row.remote.id));
 
 describe("localForest", () => {
   test("nests each row beneath the nearest less deep row above it, as flattenAgentTree drew it", () => {

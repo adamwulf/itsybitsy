@@ -580,7 +580,10 @@ export class AgentTreeComponent implements Component {
   }
 
   /**
-   * The flat list without archived agents. flattenAgentTree draws a single
+   * The flat list without archived agents (the watcher never sends one: it
+   * reads only the active agents dirs, and flattenAgentTree leaves archived
+   * agents and their subtrees out; only a hand-built list can hold one,
+   * whose rows then pass no favorite down). flattenAgentTree draws a single
    * repo without a header; when one repo is registered, the tree adds its
    * header while peer repos show (so peers' agents can join it) or while
    * that header is the selection. `addedHeader` says the tree added it.

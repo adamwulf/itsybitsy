@@ -2179,3 +2179,112 @@ test("a fractional createdEpoch from the wire draws a whole-second age, and the 
   // Every age is a whole number of seconds, so the model starts at one column.
   expect(new Set(rows.map((row) => row.indexOf("sonnet"))).size).toBe(1);
 });
+
+// Two local repos registered under one name before names were unique (SPEC
+// §17.1 Row keys): different nicknames and paths, one registry name, so their
+// agents' full ids can collide. A manager is always its agent's own repo's
+// (buildAgentTree nests by repo path), so the same id in the other repo never
+// nests, inherits a favorite, or shares a connector. The tree before Phase 4
+// looked managers up by full id across the whole flat list, so a repeated
+// manager id could resolve to the other repo's agent. That is the one
+// deliberate difference from it (see src/tui/agent-tree-equivalence.test.ts).
+describe("one legacy registry name for two local repos: managers stay in their own repo", () => {
+  type Selection = { name: string; select: (tree: AgentTreeComponent, agents: Record<string, Agent>) => void };
+  function inRepo(id: string, repo: "Alpha" | "Beta", manager: string | null, state = "running"): Agent {
+    const agent = makeAgent(id, state, { repoName: repo, repoRegistryName: "same", repoPath: repo === "Alpha" ? "/x/same" : "/y/same" });
+    agent.meta = { ...agent.meta, manager };
+    return agent;
+  }
+  function makeTree(agents: Agent[], favorites: string[]): AgentTreeComponent {
+    const tree = new AgentTreeComponent();
+    tree.machineName = "Studio";
+    tree.setFlatList(flattenAgentTree(buildAgentTree(agents), [
+      { name: "Alpha", path: "/x/same", registryName: "same" },
+      { name: "Beta", path: "/y/same", registryName: "same" },
+    ]));
+    for (const key of favorites) tree.toggleFavorite(key);
+    return tree;
+  }
+  const rows = (tree: AgentTreeComponent) => tree.visibleList.flatMap((f) =>
+    f.kind === "agent" ? [`${f.connector}${f.agent.repoName}:${f.agent.id}`] : f.kind === "repo-header" ? [`[${f.repoName}]`] : []);
+  const filters = ["all", "non-empty", "running-only"] as const;
+  const none: Selection = { name: "no selection", select: () => {} };
+
+  function check(build: () => { agents: Record<string, Agent>; favorites: string[] }, cases: { selection: Selection; favorites: string[]; plain: string[] }[]): void {
+    for (const filter of filters) {
+      for (const { selection, favorites, plain } of cases) {
+        const { agents, favorites: favs } = build();
+        const tree = makeTree(Object.values(agents), favs);
+        tree.setRepoFilter(filter);
+        selection.select(tree, agents);
+        const label = `${filter}, ${selection.name}`;
+        expect({ label, rows: rows(tree) }).toEqual({ label, rows: plain });
+        tree.setFavoritesOnly(true);
+        expect({ label, rows: rows(tree) }).toEqual({ label, rows: favorites });
+      }
+    }
+  }
+
+  test("a favorite manager that is gone from one repo gives no favorite to the other repo's agents of the same ids", () => {
+    // Alpha: p → kid. Beta: p, whose manager "gone" is a favorite.
+    const build = () => ({
+      agents: { alphaP: inRepo("p", "Alpha", null), kid: inRepo("kid", "Alpha", "p"), betaP: inRepo("p", "Beta", "gone") },
+      favorites: ["Studio/same/gone"],
+    });
+    const plain = ["[Alpha]", "└── Alpha:p", "    └── Alpha:kid", "[Beta]", "└── Beta:p"];
+    check(build, [
+      { selection: none, plain, favorites: ["[Beta]", "└── Beta:p"] },
+      // Beta's p shares Alpha's p's key; selecting it reveals only itself.
+      { selection: { name: "Beta's p selected", select: (tree, a) => { tree.selectAgent(a.betaP!); } }, plain, favorites: ["[Beta]", "└── Beta:p"] },
+      // The carve-out shows Alpha's p, but its child inherits nothing from it.
+      { selection: { name: "Alpha's p selected", select: (tree, a) => { tree.selectAgent(a.alphaP!); } }, plain,
+        favorites: ["[Alpha]", "└── Alpha:p", "[Beta]", "└── Beta:p"] },
+    ]);
+  });
+
+  test("a favorite's descendants show whole, whatever the other repo has under the same manager id", () => {
+    // Alpha: fav → manager → leaf, the manager stopped. Beta: a root also named manager.
+    const build = () => ({
+      agents: {
+        fav: inRepo("fav", "Alpha", null), alphaManager: inRepo("manager", "Alpha", "fav", "stopped"),
+        leaf: inRepo("leaf", "Alpha", "manager"), betaManager: inRepo("manager", "Beta", null),
+      },
+      favorites: ["Studio/same/fav"],
+    });
+    const plain = ["[Alpha]", "└── Alpha:fav", "    └── Alpha:manager", "        └── Alpha:leaf", "[Beta]", "└── Beta:manager"];
+    const favorites = ["[Alpha]", "└── Alpha:fav", "    └── Alpha:manager", "        └── Alpha:leaf"];
+    check(build, [
+      { selection: none, plain, favorites },
+      { selection: { name: "the leaf selected", select: (tree, a) => { tree.selectAgent(a.leaf!); } }, plain, favorites },
+      { selection: { name: "Beta's manager selected", select: (tree, a) => { tree.selectAgent(a.betaManager!); } }, plain,
+        favorites: [...favorites, "[Beta]", "└── Beta:manager"] },
+    ]);
+  });
+});
+
+// The watcher never sends archived agents: it reads only each repo's active
+// agents dir (readAllAgents with includeArchived false), and flattenAgentTree
+// leaves archived agents and their subtrees out. So in production localRows'
+// archived filter never removes a row. For a hand-built list that holds
+// archived rows anyway, they are dropped before the tree is built: they do
+// not show, and they pass no favorite down to a live row beneath them.
+test("archived rows in a hand-built flat list never enter the tree, so they pass no favorite down", () => {
+  const fav = makeAgent("fav", "running", { repoName: "alpha", repoPath: "/repos/alpha", archived: true });
+  const manager = makeAgent("manager", "running", { repoName: "alpha", repoPath: "/repos/alpha", archived: true });
+  manager.meta = { ...manager.meta, manager: "fav" };
+  const leaf = makeAgent("leaf", "running", { repoName: "alpha", repoPath: "/repos/alpha" });
+  leaf.meta = { ...leaf.meta, manager: "manager" };
+  const tree = new AgentTreeComponent();
+  tree.setFlatList([
+    { kind: "repo-header", repoName: "alpha", repoRegistryName: "alpha", repoPath: "/repos/alpha", hasAgents: true, hasRunningAgents: true, hasNonStoppedAgents: true },
+    { kind: "agent", agent: fav, depth: 0, connector: "└── " },
+    { kind: "agent", agent: manager, depth: 1, connector: "    └── " },
+    { kind: "agent", agent: leaf, depth: 2, connector: "        └── " },
+  ]);
+  tree.toggleFavorite(keyOf(tree, "fav"));
+  const ids = () => tree.visibleList.flatMap((f) => (f.kind === "agent" ? [f.agent.id] : []));
+  expect(ids()).toEqual(["leaf"]);
+  tree.setFavoritesOnly(true);
+  expect(ids()).toEqual([]);
+  expect(tree.render(60).join("\n")).toContain("No favorites — press . on an agent");
+});

@@ -16,6 +16,16 @@
  * compares its visibleList (whole rows) with the fixture's. A failure names
  * the test, the seed and the operations so far, and prints the command that
  * replays that one seed (TREE_EQUIVALENCE_SEED).
+ *
+ * One deliberate difference: two local repos under one legacy registry name
+ * (entries made before names were unique). The fixture looks a manager up by
+ * full id across the whole flat list, so a repeated manager id can resolve to
+ * the other repo's agent and pass a favorite, or a connector, across. The new
+ * tree keeps each agent under its own repo's manager, as SPEC §17.1 says. The
+ * generator never makes such repos (LOCAL_NAMES are distinct, also ignoring
+ * case); "one legacy registry name for two local repos" in agent-tree.test.ts
+ * pins the new result. Local rows come only through flattenAgentTree, so the
+ * flat list never holds an archived row, as in production.
  */
 import { describe, expect, test } from "bun:test";
 import { AgentTreeComponent, type RepoFilter } from "./agent-tree";
@@ -649,6 +659,7 @@ const BASE: Profile = {
 
 const STATES = ["running", "waiting", "stopped", "complete", "creating"] as const;
 const FILTERS: readonly RepoFilter[] = ["all", "non-empty", "running-only"];
+/** Distinct registry names, also ignoring case: two local repos under one name are the one deliberate difference (see the top). */
 const LOCAL_NAMES = ["alpha", "Beta", "gamma", "Delta", "app"];
 const NICKNAMES = ["Zed", "aaa", "Middle", "Nick"];
 const PARENT_DIRS = ["/dev/one", "/dev/two"];

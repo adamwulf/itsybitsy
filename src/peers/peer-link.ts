@@ -29,10 +29,11 @@ import { singleLine } from "./single-line";
  *
  * A request over its op-specific cap, or one that is not UTF-8, not JSON, not an object
  * or has no op, closes the connection with {@link PEER_CLOSE.error} and the
- * reason. The agent list carries only the fields of {@link RemoteAgent} (SPEC §20.4): a
- * 160-character one-line excerpt of each summary or prompt, never a whole prompt,
- * logs or tmux output, and never the system coordinator. A prompt is read
- * on its own request, only while the other side shows it.
+ * reason. The agent list carries only the fields of {@link RemoteAgent} (SPEC §20.4):
+ * a one-line excerpt of at most 160 characters of each summary or prompt (all of
+ * a prompt that short, when there is no summary), never logs or tmux output, and
+ * never the system coordinator. The rest of a longer prompt is read on its own
+ * request, only while the other side shows it.
  *
  * The transport is the pair protocol's seam ({@link PairConnection}):
  * service.ts adapts the iroh wrapper with `toPairConnection`, and the tests use
@@ -145,7 +146,8 @@ export interface RemoteAgent {
   /**
    * A one-line excerpt of the agent's `meta.summary`, else its `meta.prompt`,
    * of at most {@link REMOTE_SUMMARY_MAX_CHARS} characters: what the receiving
-   * row and info panel show. The full prompt is read on its own request.
+   * row and info panel show. A prompt that short crosses whole (newlines as
+   * spaces); the full text of a longer one is read on its own request.
    */
   summary: string;
 }

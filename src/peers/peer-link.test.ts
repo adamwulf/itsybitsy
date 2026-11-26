@@ -1796,3 +1796,17 @@ describe("icon and summary in the agents reply", () => {
     }
   });
 });
+
+test("with no summary, a prompt of 160 characters or fewer crosses whole; a longer one only as its excerpt (SPEC §20.4 Disclosure)", () => {
+  const sent = (prompt: string) => {
+    const agent = makeAgent({ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running" });
+    agent.meta.prompt = prompt;
+    return decodeAgentsReply(encodeAgentsReply(peerSnapshot([], [agent], [], undefined, new Map()))).agents[0]!.summary;
+  };
+  const short = `Fix the login bug\n${"x".repeat(142)}`;
+  expect(Array.from(short)).toHaveLength(160);
+  expect(sent(short)).toBe(short.replace("\n", " "));
+  const long = `${short}SECRET`;
+  expect(sent(long)).toBe(`${short.replace("\n", " ").slice(0, 159)}…`);
+  expect(sent(long)).not.toContain("SECRET");
+});

@@ -5,7 +5,6 @@ import * as runtimeNames from "../runtime-names";
  * Each function takes a context object that provides access to dashboard state.
  */
 
-import { existsSync } from "node:fs";
 import { stat, readdir } from "node:fs/promises";
 import { dirname, join, basename } from "node:path";
 import { agentWorktreePath } from "../agents";
@@ -17,30 +16,24 @@ import { createRepo } from "../create-repo";
 import { checkCloneUrl, cloneDestination, cloneRepo, resolveCloneRoot } from "../clone-repo";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import {
-  retireAgent, nukeAgent, nukeAllAgents, resumeAgent, pauseAgent, reassignAgent, renameAgent,
-  mergeCheckAgent, mergeAgent, newAgent,
-  acknowledgeQuestion, hooksStatus, interceptHooksStatus,
+  nukeAgent, nukeAllAgents, resumeAgent, reassignAgent, renameAgent,
+  newAgent,
+  hooksStatus, interceptHooksStatus,
   installSafetyHooks, uninstallSafetyHooks,
   installInterceptHook, uninstallInterceptHook,
   teamCreate, teamAdd, teamDelete, teamRemove, teamRemoveStoredMember,
 } from "../ib-commands";
-import {
-  effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, INVALID_PERMISSION_ENTRY, type PermissionChangeResult,
-} from "../agent-permissions";
+import { INVALID_PERMISSION_ENTRY, type PermissionChangeResult } from "../agent-permissions";
 import { repoNameFromFolder, sanitizeAgentNameInput } from "../validation";
 import type { NewAgentOptions, IbCommandResult } from "../ib-commands";
-import { pushFailedNotice } from "../push-failure";
 import { captureTmuxOutput, killTmuxSession, sendTmuxEscape, expandTabs } from "../tmux-poller";
 import { parseStateForCli } from "../parse-state";
 import { metadataCliOrClaude } from "../agent-cli";
 import { openInGhostty, openPathInGhostty } from "../ghostty";
-import { openRemoteTerminal } from "../peers/terminal-window";
-import { remoteTerminalDenial } from "../peers/remote-start-caller";
 import { buildFolderItems } from "./folder-browser";
 import { truncatePeerField } from "./peer-repos";
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
-import { EMPTY_DIFF, prepareDiffCopy } from "../peers/agent-diff";
 import { resolveDefaultAgentType } from "./default-agent-type";
 import type { DialogState, SetupItem, ConfigDialogItem } from "./dialog-handler";
 import { cleanRemoteText } from "../peers/peer-link";
@@ -56,7 +49,11 @@ import type { ConfigResult } from "../config";
 import { PEERS_TAB, SCHEDULED_TAB, syncNewAgentMachine, fuzzyFilterIndices, dialogTitleMaxWidth, elideLeft } from "./dialog-handler";
 import { openScheduledTab, type ScheduledTabOptions } from "./scheduled-dialog";
 import { displayState, computeStateColWidth, AGE_COL_WIDTH } from "./agent-tree";
-import { peerEntryKey, remoteTitle, type RemoteMessageEntry } from "./peer-repos";
+import type { RemoteMessageEntry } from "./peer-repos";
+import {
+  localAgentHandle, questionAsker, selectedAgentHandle, selectedRemoteRow, showCoordinatorResetResult, showTeardownResult, worktreeDiff,
+  type AgentHandle, type SendControls, type SendDialogControls,
+} from "./agent-handle";
 import { fullyQualifiedAgentId } from "./row-keys";
 import type { PaneMode, TailLogMode } from "./pane-manager";
 import { isTailLogMode } from "./pane-manager";
@@ -317,67 +314,27 @@ export interface ActionCtx {
   getSnapshotPaneWidth(): number;
 }
 
+/** `x` on an agent, local or remote: the retire confirm. */
 export function handleRetire(ctx: ActionCtx) {
-  const row = ctx.remoteSelection;
-  if (row?.kind === "remote-agent") {
-    retireDialog(ctx, remoteAgentLabel(row), () => ctx.runRemoteRowCommand(row, { action: "retire" }));
-    return;
-  }
-  if (ctx.agentTree.isSystemCoordinatorSelected) return;
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
-  confirmRetire(ctx, agent);
-}
-
-function showTeardownResult(ctx: ActionCtx, summary: string, warnings: string, kind: "info" | "error" = "info") {
-  ctx.setNotice(summary, kind);
-  if (warnings) ctx.showDialog({ type: "cleanup-warnings", text: `${summary}\n\n${warnings}`, offset: 0 });
-}
-
-function showCoordinatorResetResult(ctx: ActionCtx, agent: Agent, result: IbCommandResult) {
-  if (result.ok) {
-    showTeardownResult(ctx, `Reset coordinator ${agent.id}`, result.stderr);
-  } else if (result.cleanupWarnings) {
-    showTeardownResult(ctx, `Could not reset coordinator ${agent.id}`, result.stderr, "error");
-  } else {
-    ctx.setNotice(`Reset failed: ${result.stderr || result.stdout}`, "error");
-  }
+  const handle = selectedAgentHandle(ctx);
+  if (handle) retireDialog(ctx, handle);
 }
 
 /**
- * The retire flow for one agent: a confirm dialog, then `retireAgent`. Shared
- * by `x` on an agent (`handleRetire`) and the "Retire" row of the team-member
- * picker (`handleManageTeamMember`).
+ * The retire flow for one agent: a confirm dialog, then the handle's retire.
+ * Shared by `x` on an agent (`handleRetire`) and the "Retire" row of the
+ * team-member picker (`handleManageTeamMember`).
  */
-function remoteAgentLabel(row: Extract<RemoteEntry, { kind: "remote-agent" }>) {
-  return `${row.peerName}/${row.remote.repoRegistryName}/${row.remote.id}`;
-}
-
-/** Whether `row` is still the selection, after a peer request it waited on. */
-function isRemoteRowSelected(ctx: ActionCtx, row: Extract<RemoteEntry, { kind: "remote-agent" }>) {
-  const selected = ctx.remoteSelection;
-  return selected?.kind === "remote-agent" && row.peerId === selected.peerId &&
-    row.remote.id === selected.remote.id && row.remote.repoRegistryName === selected.remote.repoRegistryName;
-}
-
-function confirmRetire(ctx: ActionCtx, agent: Agent) {
-  retireDialog(ctx, agent.id, async () => {
-    const result = await retireAgent(agent);
-    if (result.ok) showTeardownResult(ctx, `Retired ${agent.id}`, result.stderr);
-    else ctx.setNotice(`Retire failed: ${result.stderr || result.stdout}`, "error");
-  });
-}
-
-function retireDialog(ctx: ActionCtx, label: string, retire: () => Promise<unknown>) {
+function retireDialog(ctx: ActionCtx, handle: AgentHandle) {
   ctx.showDialog({
     type: "confirm",
-    prompt: `Retire agent ${label}?`,
+    prompt: `Retire agent ${handle.label}?`,
     confirmLabel: "Retire",
     focusedButton: "cancel",
     confirmColor: RED,
     onYes: () => {
       ctx.closeDialog();
-      ctx.executeAndRefresh(async () => { await retire(); });
+      ctx.executeAndRefresh(() => handle.retire());
     },
   });
 }
@@ -512,9 +469,9 @@ export function handleNukeAll(ctx: ActionCtx) {
 }
 
 export function handleResume(ctx: ActionCtx) {
-  const row = ctx.remoteSelection;
-  if (row?.kind === "remote-agent") {
-    ctx.executeAndRefresh(async () => { await ctx.runRemoteRowCommand(row, { action: "resume" }); });
+  const handle = selectedAgentHandle(ctx);
+  if (handle) {
+    ctx.executeAndRefresh(() => handle.resume());
     return;
   }
   if (ctx.agentTree.isSystemCoordinatorSelected) {
@@ -570,66 +527,26 @@ export function handleResume(ctx: ActionCtx) {
         coordinatorSpawnsInFlight.delete(spawnKey);
       }
     });
-    return;
   }
-
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
-
-  // No state gate here: we defer to resumeAgent()'s authoritative tmux-liveness
-  // check (src/ib-commands.ts) rather than the racy 2s agent.state snapshot from
-  // detectAgentStates(). A genuinely-finished agent reads "stopped" (a "complete"
-  // agent only shows "complete" while its tmux session is alive), and a live
-  // agent's resume is correctly refused by resumeAgent()'s `tmux has-session`
-  // guard. That liveness check is the single source of truth for refusing.
-  //
-  // Concurrent-press protection is now durable, not in-memory: resumeAgent()
-  // takes the cross-process op-guard (kind `restarting`) at its top, so a
-  // mashed 'R' (or a shell `ib resume`, or a second `ib watch`) gets a refusal
-  // whose stderr ("Agent is currently restarting…") we surface verbatim below.
-
-  // Immediate feedback — resumeAgent() can block for several seconds.
-  ctx.setNotice(`Resuming ${agent.id}…`, "info");
-  ctx.executeAndRefresh(async () => {
-    const result = await resumeAgent(agent);
-    if (agent.meta.agentType === REPO_COORDINATOR_TYPE) showCoordinatorResetResult(ctx, agent, result);
-    else if (result.ok) ctx.setNotice(`Resumed ${agent.id}`, "info");
-    else ctx.setNotice(`Resume failed: ${result.stderr || result.stdout}`, "error");
-  });
 }
 
 const PAUSE_STOPPED_NOTICE = "Can only pause running, waiting, or complete agents";
 
 export function handlePause(ctx: ActionCtx) {
-  const row = ctx.remoteSelection;
-  if (row?.kind === "remote-agent") {
-    // The state the peer last reported; the peer checks it again.
-    if (row.remote.state === "stopped") { ctx.setNotice(PAUSE_STOPPED_NOTICE, "error"); return; }
-    pauseDialog(ctx, remoteAgentLabel(row), () => ctx.runRemoteRowCommand(row, { action: "pause" }));
-    return;
-  }
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
-  if (agent.state === "stopped" || agent.archived) {
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) return;
+  if (!handle.canPause) {
     ctx.setNotice(PAUSE_STOPPED_NOTICE, "error");
     return;
   }
-  pauseDialog(ctx, agent.id, async () => {
-    const result = await pauseAgent(agent);
-    if (result.ok) ctx.setNotice(`Paused ${agent.id}`, "info");
-    else ctx.setNotice(`Pause failed: ${result.stderr || result.stdout}`, "error");
-  });
-}
-
-function pauseDialog(ctx: ActionCtx, label: string, pause: () => Promise<unknown>) {
   ctx.showDialog({
     type: "confirm",
-    prompt: `Pause agent ${label}?`,
+    prompt: `Pause agent ${handle.label}?`,
     confirmLabel: "Pause",
     focusedButton: "cancel",
     onYes: () => {
       ctx.closeDialog();
-      ctx.executeAndRefresh(async () => { await pause(); });
+      ctx.executeAndRefresh(() => handle.pause());
     },
   });
 }
@@ -1250,7 +1167,7 @@ export function handleManageTeamMember(ctx: ActionCtx, teamName: string, agent: 
     onSelect: (index: number) => {
       ctx.closeDialog();
       if (index === 0) confirmRemoveMember(ctx, teamName, agent, label);
-      else if (index === 1 && canRetire) confirmRetire(ctx, agent);
+      else if (index === 1 && canRetire) retireDialog(ctx, localAgentHandle(ctx, agent));
     },
   });
 }
@@ -1315,82 +1232,26 @@ export function handleDisbandTeam(ctx: ActionCtx, teamName: string) {
   });
 }
 
+/** `m` on an agent, local or remote: the merge check, then the merge confirm with its keep checkbox. */
 export function handleMerge(ctx: ActionCtx) {
-  const row = ctx.remoteSelection;
-  if (row?.kind === "remote-agent") {
-    ctx.executeAndRefresh(async () => {
-      const output = await ctx.runRemoteRowCommand(row, { action: "merge", checkOnly: true });
-      if (ctx.dialog || !isRemoteRowSelected(ctx, row)) return;
-      mergeDialog(ctx, remoteAgentLabel(row), output, keep => ctx.runRemoteRowCommand(row, { action: "merge", keep }));
-    });
-    return;
-  }
-  if (ctx.agentTree.isSystemCoordinatorSelected) return;
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
-  ctx.setNotice(`Running merge-check for ${agent.id}...`, "info");
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) return;
   ctx.executeAndRefresh(async () => {
-    let checkResult;
-    try {
-      checkResult = await mergeCheckAgent(agent);
-    } catch (err) {
-      ctx.setNotice(`Merge-check error: ${err}`, "error");
-      return;
-    }
-    const checkOutput = checkResult.stdout || checkResult.stderr || "(no output)";
-    if (!checkResult.ok) {
-      ctx.setNotice(`Merge-check failed for ${agent.id}: ${checkOutput}`, "error");
-      return;
-    }
-    mergeDialog(ctx, agent.id, checkOutput, async keep => {
-      const result = await mergeAgent(agent, agent.repoPath, { keep });
-      if (result.ok) {
-        const notice = keep
-          ? `${agent.id} kept running: ${result.stdout.startsWith("Nothing to merge:") ? "nothing to merge" : "merge complete"}`
-          : `Merged ${agent.id}`;
-        // A failed push after the merge (merge.pushAfterMerge) leaves the
-        // merge done, but it is an alert, not an info notice. The one-row
-        // notice drops git's `To <url>` and `hint:` lines.
-        if (result.pushFailure) showTeardownResult(ctx, pushFailedNotice(notice, result.pushFailure), result.stderr, "error");
-        else showTeardownResult(ctx, notice, result.stderr);
-      } else ctx.setNotice(`Merge failed: ${result.stderr || result.stdout}`, "error");
+    const output = await handle.mergeCheck();
+    if (output === null) return;
+    const checkbox = { label: "Keep agent after merge", checked: false };
+    ctx.showDialog({
+      type: "confirm",
+      prompt: `Merge ${handle.label}?\n${output}`,
+      confirmLabel: "Merge",
+      focusedButton: "cancel",
+      checkbox,
+      onYes: () => {
+        ctx.closeDialog();
+        ctx.executeAndRefresh(() => handle.merge(checkbox.checked));
+      },
     });
   });
-}
-
-function mergeDialog(ctx: ActionCtx, label: string, output: string, merge: (keep: boolean) => Promise<unknown>) {
-  const checkbox = { label: "Keep agent after merge", checked: false };
-  ctx.showDialog({
-    type: "confirm",
-    prompt: `Merge ${label}?\n${output}`,
-    confirmLabel: "Merge",
-    focusedButton: "cancel",
-    checkbox,
-    onYes: () => {
-      ctx.closeDialog();
-      ctx.executeAndRefresh(async () => { await merge(checkbox.checked); });
-    },
-  });
-}
-
-/**
- * How a send drives the frozen dialog that started it (plan Phase 5). A local
- * send leaves these alone. A remote send (SPEC §20.5) sets what Esc does while
- * it is in flight and, once its request is written, the note shown instead of
- * `Sending… Esc: cancel`, and it reports when it is pending in the header alert.
- */
-interface SendControls {
-  /** What Esc does while the send is in flight; unset, Esc does nothing. */
-  setCancel(cancel: (() => void) | undefined): void;
-  /** Shown in place of `Sending… Esc: cancel` while the send is in flight. */
-  setNote(note: string | undefined): void;
-  /** The send is pending in the header alert, after any path dialog. */
-  pending(): void;
-}
-
-/** The send dialog's {@link SendControls}: it also hears when the recipient accepts. */
-interface SendDialogControls extends SendControls {
-  accepted(): void;
 }
 
 /**
@@ -1467,67 +1328,6 @@ function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
 }
 
 /**
- * The local path dialog (SPEC §4.1.2): when `text` names files, ask which to
- * copy as attachments for `agent`, then run `then` with the text rewritten to
- * the copies (`text` itself when it names none). A cancelled path dialog shows
- * `cancelNotice` and runs nothing. Resolves to what `then` resolved (true when
- * it returned nothing), or false when it did not run; a failed copy shows
- * `Failed to copy attachments: <reason>`.
- */
-function stageLocal(ctx: ActionCtx, agent: Agent, text: string, cancelNotice: string, then: (text: string) => Promise<boolean | void>): Promise<boolean> {
-  return promptAndStageAttachmentsIfNeeded({
-    text,
-    baseDir: agent.repoPath,
-    showDialog: (dialog) => ctx.showDialog(dialog),
-    closeDialog: () => ctx.closeDialog(),
-    setNotice: (text, kind) => ctx.setNotice(text, kind),
-    onConfirm: then,
-    onCancel: () => ctx.setNotice(cancelNotice, "info"),
-  });
-}
-
-/**
- * Queue staged `text` for the local `agent` with `sendStagedMessage`. Resolves
- * true once the queue accepts it; a failure shows `Send failed: <reason>` and
- * resolves false, so the dialog keeps the draft.
- */
-async function deliverLocal(ctx: ActionCtx, agent: Agent, text: string): Promise<boolean> {
-  const result = await sendStagedMessage(agent, text, { cwd: "/", attachmentBaseDir: agent.repoPath });
-  if (!result.ok) ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
-  return result.ok;
-}
-
-/**
- * Send `text` to a remote agent or peer coordinator through the dashboard's
- * remote send (submitRemoteMessage, SPEC §20.5: the caller gate, attachments,
- * the pending entry, the notice). Esc cancels it until it is written; after
- * that the dialog shows `Waiting for <peer> to confirm…` and Esc only says it
- * cannot cancel, since aborting a written request would only leave its
- * outcome unknown. Resolves true once the peer accepts it.
- */
-function sendRemote(ctx: ActionCtx, remote: RemoteMessageEntry, peerName: string, text: string, controls: SendControls): Promise<boolean> {
-  const controller = new AbortController();
-  controls.setCancel(() => controller.abort(new Error("Send cancelled")));
-  return ctx.submitRemoteMessage(remote, text, controller, {
-    onPending: () => controls.pending(),
-    onSent: () => {
-      controls.setNote(`Waiting for ${peerName} to confirm…`);
-      controls.setCancel(() => ctx.setNotice(`Cannot cancel: waiting for ${peerName} to confirm`, "info"));
-      ctx.tui?.requestRender();
-    },
-  });
-}
-
-/** The send dialog's send to a local agent or per-repo coordinator: it closes once `agent` accepts. */
-function localSendTo(ctx: ActionCtx, agent: Agent): SendDialogTarget["send"] {
-  return (text, controls) => ctx.executeAndRefresh(async () => {
-    if (!await stageLocal(ctx, agent, text, "Send cancelled", (staged) => deliverLocal(ctx, agent, staged))) return;
-    controls.accepted();
-    ctx.setNotice(`Sent to ${agent.id}`, "info");
-  });
-}
-
-/**
  * The send-to-all toggle's send: `text` to every non-archived agent with an
  * active tmux session, its attachments staged once from `agent`'s repo.
  * `acceptedAll` remembers the recipients already accepted, so an
@@ -1580,23 +1380,11 @@ function sendToAllAgents(ctx: ActionCtx, agent: Agent): SendDialogTarget["send"]
   };
 }
 
-/** [Send Esc] on a local agent's send dialog: close it and send Esc to the agent's tmux session. */
-function sendEscTo(ctx: ActionCtx, agent: Agent): () => void {
-  return () => {
-    ctx.closeDialog();
-    const session = agent.meta.tmux_session;
-    if (!session) { ctx.setNotice("No active tmux session", "error"); return; }
-    ctx.executeAndRefresh(async () => {
-      const ok = await sendTmuxEscape(session);
-      if (ok) ctx.setNotice(`Sent Esc to ${agent.id}`, "info");
-      else ctx.setNotice(`Failed to send Esc to ${agent.id}`, "error");
-    });
-  };
-}
-
 export function handleSend(ctx: ActionCtx) {
-  if (ctx.remoteSelection) {
-    if (ctx.remoteSelection.kind !== "remote-repo-header") handleSendToRemote(ctx, ctx.remoteSelection);
+  // A remote agent or peer coordinator (SPEC §20.5); a remote-only header takes no message.
+  const remote = selectedRemoteRow(ctx);
+  if (remote) {
+    if (remote.recipient) showSendDialog(ctx, { title: `Send message to ${remote.recipient.sendLabel}:`, send: remote.recipient.send });
     return;
   }
   // §17.3a: team-target branch — when the Teams tree OWNS THE ACTIVE
@@ -1638,11 +1426,12 @@ export function handleSend(ctx: ActionCtx) {
   // send target is correct without going through the agentTree.
   const agent = teamSel?.kind === "agent" ? teamSel.agent : ctx.agentTree.selectedAgent;
   if (!agent) return;
+  const handle = localAgentHandle(ctx, agent);
   showSendDialog(ctx, {
-    title: `Send message to ${agent.id}:`,
-    send: localSendTo(ctx, agent),
+    title: `Send message to ${handle.sendLabel}:`,
+    send: handle.send,
     sendAll: sendToAllAgents(ctx, agent),
-    sendEsc: sendEscTo(ctx, agent),
+    sendEsc: handle.sendEsc,
   });
 }
 
@@ -1705,26 +1494,6 @@ function handleSendToTeam(ctx: ActionCtx, teamName: string) {
   ctx.showDialog(dialog);
 }
 
-/**
- * SPEC §20.5: the send dialog, `Send message to <peer>/<target>:`, for a
- * remote agent or peer coordinator, sent through the same peer path as the
- * inline editor. It is frozen while the send looks for attachments, and Esc
- * then cancels. It closes once the send is pending: the header alert carries
- * it from there, and Esc on the row cancels it until it is written. A send
- * that fails before it is pending keeps the draft in the open dialog; one that
- * fails or is cancelled after that reopens the dialog with the draft, unless
- * another dialog is open by then.
- * There is no send-to-all toggle and no [Send Esc]: neither reaches a peer.
- */
-function handleSendToRemote(ctx: ActionCtx, remote: RemoteMessageEntry) {
-  showSendDialog(ctx, {
-    title: `Send message to ${remoteTitle(remote)}:`,
-    send: async (text, controls) => {
-      if (await sendRemote(ctx, remote, remote.peerName, text, controls)) controls.accepted();
-    },
-  });
-}
-
 function handleSendToCoordinator(ctx: ActionCtx) {
   ctx.showDialog({
     type: "textarea",
@@ -1784,10 +1553,11 @@ function handleSendToCoordinator(ctx: ActionCtx) {
  * [Send Esc] but no send-to-all toggle.
  */
 function handleSendToRepoCoordinator(ctx: ActionCtx, agent: Agent) {
+  const handle = localAgentHandle(ctx, agent);
   showSendDialog(ctx, {
-    title: `Send message to ${agent.id} (coordinator):`,
-    send: localSendTo(ctx, agent),
-    sendEsc: sendEscTo(ctx, agent),
+    title: `Send message to ${handle.sendLabel} (coordinator):`,
+    send: handle.send,
+    sendEsc: handle.sendEsc,
   });
 }
 
@@ -1797,49 +1567,30 @@ function handleSendToRepoCoordinator(ctx: ActionCtx, agent: Agent) {
  * and its machine makes the change (SPEC §20.4 "Remote permissions").
  */
 export function handleAddPermission(ctx: ActionCtx) {
-  const row = ctx.remoteSelection;
-  if (row?.kind === "remote-agent") {
-    const label = remoteAgentLabel(row);
-    ctx.runRemotePermissions(row, {}).then(({ canSpawnChildren }) => {
-      if (ctx.dialog || !isRemoteRowSelected(ctx, row)) return;
-      showAddPermissionDialog(ctx, label, canSpawnChildren, change => ctx.runRemotePermissions(row, change).then(
-        ({ notifyError }) => ({ ok: true, ...(notifyError !== undefined && { notifyError }) }),
-        (err) => ({ ok: false, error: (err as Error).message }),
-      ));
-    }, (err) => ctx.setNotice((err as Error).message, "error"));
-    return;
-  }
-  if (ctx.agentTree.isSystemCoordinatorSelected) return;
-
-  // Resolve target agent: if a repo header is selected with a coordinator,
-  // route to the coordinator; otherwise use the selected agent.
-  let target: Agent | null = null;
-  if (ctx.agentTree.selectedRepoHeader && !ctx.agentTree.selectedAgent) {
-    if (ctx.rightPane.repoCoordinatorAgent) {
-      target = ctx.rightPane.repoCoordinatorAgent;
-    } else {
-      ctx.setNotice("No coordinator for this repo", "error");
-      return;
-    }
-  } else {
-    target = ctx.agentTree.selectedAgent;
-  }
-  if (!target) return;
-  if (target.archived) {
-    ctx.setNotice("Cannot modify archived agent", "error");
-    return;
-  }
-  const agent = target;
-
-  // Compute the target's current effective spawn capability for the toggle label,
+  const handle = permissionTarget(ctx);
+  if (!handle) return;
+  // Read the target's current effective spawn capability for the toggle label,
   // then open the dialog with the text input focused by default.
-  effectiveSpawnCapability(agent).then((canSpawn) => {
-    showAddPermissionDialog(ctx, agent.id, canSpawn, change => "allow" in change
-      ? grantAgentPermission(agent, change.allow)
-      : setAgentSpawnCapability(agent, change.canSpawnChildren));
-  }).catch((err) => {
-    ctx.setNotice(`Failed: ${(err as Error).message}`, "error");
+  void handle.readSpawnCapability().then((canSpawn) => {
+    if (canSpawn === null) return;
+    showAddPermissionDialog(ctx, handle.label, canSpawn, (change) => handle.changePermission(change));
   });
+}
+
+/**
+ * Whose permissions `b` changes: the selected agent, local or remote, or the
+ * coordinator of a selected local repo header (`No coordinator for this repo`
+ * without one). Null for anything else.
+ */
+function permissionTarget(ctx: ActionCtx): AgentHandle | null {
+  const handle = selectedAgentHandle(ctx);
+  if (handle || ctx.agentTree.isSystemCoordinatorSelected || !ctx.agentTree.selectedRepoHeader) return handle;
+  const coordinator = ctx.rightPane.repoCoordinatorAgent;
+  if (!coordinator) {
+    ctx.setNotice("No coordinator for this repo", "error");
+    return null;
+  }
+  return localAgentHandle(ctx, coordinator);
 }
 
 /**
@@ -1891,20 +1642,14 @@ function showAddPermissionDialog(
   });
 }
 
-/** 'a' — infer repo from current selection, fallback to first repo */
+/**
+ * 'a' — infer repo from current selection, fallback to first repo. A remote
+ * agent or a remote-only header opens the form for its repo (SPEC §20.5).
+ */
 export function handleNewAgent(ctx: ActionCtx) {
-  const remote = ctx.remoteSelection;
-  if (remote?.kind === "remote-repo-header") {
-    showNewAgentFormDialog(ctx, null, remote.repoRegistryName, remote.repoName);
-    return;
-  }
-  // A remote agent: its repo, as for a local agent. Registry names match
-  // across machines ignoring case (SPEC §20.5), so the form offers this
-  // machine too when the repo is registered here.
-  if (remote?.kind === "remote-agent") {
-    const registryName = remote.remote.repoRegistryName;
-    const local = ctx.repos.find(r => r.name.toLowerCase() === registryName.toLowerCase()) ?? null;
-    showNewAgentFormDialog(ctx, local, registryName, local ? repoDisplayName(local) : remote.remote.repoName);
+  const remote = selectedRemoteRow(ctx)?.newAgentRepo;
+  if (remote) {
+    showNewAgentFormDialog(ctx, remote.local, remote.registryName, remote.displayName);
     return;
   }
   const path = ctx.agentTree.selectedAgent?.repoPath ?? ctx.agentTree.selectedRepoPath;
@@ -2099,19 +1844,6 @@ function choosePeerStartPaths(ctx: ActionCtx, candidates: readonly PeerAttachmen
 }
 
 /**
- * The local agent that asked `q`: the tree's agent with the question's id in
- * the question's repo (an id is unique only per repo, SPEC §17.1), or null. A
- * peer's question has none, even when this machine has the same path and id.
- */
-function questionAgent(ctx: ActionCtx, q: PendingQuestion): Agent | null {
-  if (q.peer) return null;
-  const entry = ctx.agentTree.flatList.find(
-    (f) => f.kind === "agent" && f.agent.id === q.agent && f.agent.repoPath === q.repoPath,
-  );
-  return entry?.kind === "agent" ? entry.agent : null;
-}
-
-/**
  * What the answer dialog needs from the machine that asked (plan Phase 5):
  * the asking agent on this machine or on a paired one (SPEC §20.5).
  */
@@ -2198,25 +1930,6 @@ function showAnswerDialog(ctx: ActionCtx, target: AnswerTarget) {
   ctx.showDialog(dialog);
 }
 
-/** Acknowledge a question in `repoPath`; resolves to the failure's reason, or undefined. */
-async function acknowledgeLocal(repoPath: string, id: string): Promise<string | undefined> {
-  const result = await acknowledgeQuestion(repoPath, id);
-  return result.ok ? undefined : result.stderr || result.stdout;
-}
-
-/**
- * Acknowledge a peer's question on the machine that owns it (SPEC §20.5); it
- * leaves the list at once. Resolves to the failure's reason, or undefined.
- */
-async function acknowledgePeer(ctx: ActionCtx, peer: NonNullable<PendingQuestion["peer"]>, id: string): Promise<string | undefined> {
-  try {
-    await ctx.acknowledgePeerQuestion(peer, id);
-    return undefined;
-  } catch (err) {
-    return err instanceof Error ? err.message : String(err);
-  }
-}
-
 /**
  * Where `q` is answered: the asking agent on this machine, or on the paired
  * machine that asked (SPEC §20.5), whose answer goes out as `s` sends (the
@@ -2224,26 +1937,9 @@ async function acknowledgePeer(ctx: ActionCtx, peer: NonNullable<PendingQuestion
  * Null, with a notice, when the asker is not in the tree.
  */
 function answerTarget(ctx: ActionCtx, q: PendingQuestion): AnswerTarget | null {
-  const peer = q.peer;
-  if (peer) {
-    const label = `${peer.name}/${q.agent}`;
-    const row = ctx.agentTree.remoteAgentRow(peer.id, peer.repo, q.agent);
-    if (!row) { ctx.setNotice(`Agent ${label} not found`, "error"); return null; }
-    return {
-      label,
-      prepare: (text, answer) => answer(text),
-      send: (text, controls) => sendRemote(ctx, row, peer.name, text, controls),
-      acknowledge: () => acknowledgePeer(ctx, peer, q.id),
-    };
-  }
-  const asker = questionAgent(ctx, q);
-  if (!asker) { ctx.setNotice(`Agent ${q.agent} not found`, "error"); return null; }
-  return {
-    label: q.agent,
-    prepare: (text, answer) => stageLocal(ctx, asker, text, "Answer cancelled", answer),
-    send: (text) => deliverLocal(ctx, asker, text),
-    acknowledge: () => acknowledgeLocal(asker.repoPath, q.id),
-  };
+  const { label, handle, acknowledge } = questionAsker(ctx, q);
+  if (!handle || !acknowledge) { ctx.setNotice(`Agent ${label} not found`, "error"); return null; }
+  return { label, prepare: handle.prepareAnswer, send: handle.sendAnswer, acknowledge };
 }
 
 export function handleAnswerQuestion(ctx: ActionCtx) {
@@ -2259,16 +1955,9 @@ export function handleAcknowledgeQuestion(ctx: ActionCtx) {
   const idx = ctx.rightPane.questionsSelectedIndex;
   if (idx < 0 || idx >= questions.length) return;
   const q = questions[idx]!;
-  let acknowledge: () => Promise<string | undefined>;
-  const peer = q.peer;
-  if (peer) {
-    // On the machine that owns the question (SPEC §20.5).
-    acknowledge = () => acknowledgePeer(ctx, peer, q.id);
-  } else {
-    const asker = questionAgent(ctx, q);
-    if (!asker) { ctx.setNotice(`Agent ${q.agent} not found`, "error"); return; }
-    acknowledge = () => acknowledgeLocal(asker.repoPath, q.id);
-  }
+  // Where it was asked: a peer's on its machine (SPEC §20.5).
+  const { label, acknowledge } = questionAsker(ctx, q);
+  if (!acknowledge) { ctx.setNotice(`Agent ${label} not found`, "error"); return; }
   ctx.executeAndRefresh(async () => {
     const failure = await acknowledge();
     if (failure === undefined) ctx.setNotice(`Acknowledged ${q.id}`, "info");
@@ -2280,11 +1969,9 @@ export function handleGoToQuestionAgent(ctx: ActionCtx) {
   const questions = ctx.rightPane.filteredQuestions;
   const idx = ctx.rightPane.questionsSelectedIndex;
   if (idx < 0 || idx >= questions.length) return;
-  const q = questions[idx]!;
-  const asker = questionAgent(ctx, q);
   // A peer's question goes to its remote agent row (SPEC §20.5).
-  const remote = q.peer && ctx.agentTree.remoteAgentRow(q.peer.id, q.peer.repo, q.agent);
-  if (remote ? ctx.agentTree.selectAgentByKey(peerEntryKey(remote)) : asker && ctx.agentTree.selectAgent(asker)) {
+  const { label, handle } = questionAsker(ctx, questions[idx]!);
+  if (handle?.select()) {
     // §17.1 Phase 2: jumping from the QUESTIONS pane to an agent is an
     // Agents-panel operation — make the Agents tree the active source and
     // ensure the sidebar shows it (parallel to the @-fuzzy jump). The
@@ -2296,7 +1983,7 @@ export function handleGoToQuestionAgent(ctx: ActionCtx) {
     ctx.jumpToMode("AGENT LOG");
     ctx.tui?.requestRender();
   } else {
-    ctx.setNotice(`Agent ${q.peer ? `${q.peer.name}/${q.agent}` : q.agent} not found in tree`, "error");
+    ctx.setNotice(`Agent ${label} not found in tree`, "error");
   }
 }
 
@@ -2455,9 +2142,13 @@ export function handleOpenWorktree(ctx: ActionCtx) {
   })();
 }
 
-/** 'o' — diff the agent's worktree against its merge-base with main. */
+/**
+ * 'o' — diff the agent's worktree against its merge-base with main. A remote
+ * agent's diff comes from its machine (SPEC §20.4).
+ */
 export async function handleOpenDiffTool(ctx: ActionCtx) {
-  await openDiffTool(ctx);
+  const handle = selectedAgentHandle(ctx);
+  await openDiffTool(ctx, handle && { id: handle.id, prepare: () => handle.diffDirectory().then((cwd) => ({ cwd })) });
 }
 
 /**
@@ -2465,71 +2156,54 @@ export async function handleOpenDiffTool(ctx: ActionCtx) {
  * merge-base). Shows the worker's changes alongside the inverse of whatever
  * the manager's branch has accumulated since the worker was spawned, so you
  * can compare the worker's in-flight work with the manager's current state.
+ * Local agents only.
  */
 export async function handleOpenDiffToolVsManager(ctx: ActionCtx) {
-  await openDiffTool(ctx, async (cwd, agent) => {
-    const manager = agent.meta.manager;
-    if (!manager) return { error: "Agent has no manager — use 'o' to diff against main" };
-    const managerBranch = `agent/${manager}`;
-    const verifyProc = Bun.spawn(
-      ["git", "rev-parse", "--verify", "--quiet", managerBranch],
-      { cwd, stdout: "ignore", stderr: "ignore" },
-    );
-    if ((await verifyProc.exited) !== 0) {
-      return { error: `Manager branch ${managerBranch} not found — manager may have been merged or retired` };
-    }
-    return { ref: managerBranch };
+  const agent = ctx.agentTree.selectedAgent;
+  await openDiffTool(ctx, agent && {
+    id: agent.id,
+    prepare: () => worktreeDiff(agent, async (cwd, agent) => {
+      const manager = agent.meta.manager;
+      if (!manager) return { error: "Agent has no manager — use 'o' to diff against main" };
+      const managerBranch = `agent/${manager}`;
+      const verifyProc = Bun.spawn(
+        ["git", "rev-parse", "--verify", "--quiet", managerBranch],
+        { cwd, stdout: "ignore", stderr: "ignore" },
+      );
+      if ((await verifyProc.exited) !== 0) {
+        return { error: `Manager branch ${managerBranch} not found — manager may have been merged or retired` };
+      }
+      return { ref: managerBranch };
+    }).then(({ cwd, ref }) => ({ cwd, managerRef: ref })),
   });
 }
 
 /**
- * Shared launcher for the external diff tool. `resolveBase` produces the git
- * ref the worktree is diffed against (or an error message shown as a notice).
+ * What the diff tool opens: the agent's id, and `prepare`, which gets the
+ * directory ready (with the manager's branch for `O`). When there is nothing
+ * to diff, `prepare` throws or rejects with the notice to show; a throw shows
+ * it before the key returns, as before any await.
  */
-async function openDiffTool(
-  ctx: ActionCtx,
-  resolveBase?: (cwd: string, agent: Agent) => Promise<{ ref: string } | { error: string }>,
-) {
+interface DiffTarget {
+  id: string;
+  prepare(): Promise<{ cwd: string; managerRef?: string }>;
+}
+
+/** Shared launcher for the external diff tool; `target` is null when no agent is selected. */
+async function openDiffTool(ctx: ActionCtx, target: DiffTarget | null) {
   // Kill previous diff process before doing anything else
   killActiveDiffProc();
 
   if (diffToolLaunching) { ctx.setNotice("Diff tool is already launching", "error"); return; }
 
-  const agent = ctx.agentTree.selectedAgent;
-  const remote = !resolveBase && ctx.remoteSelection?.kind === "remote-agent" ? ctx.remoteSelection : null;
-  if (!agent && !remote) { ctx.setNotice("No agent selected", "error"); return; }
+  if (!target) { ctx.setNotice("No agent selected", "error"); return; }
   if (!ctx.diffTool) { ctx.setNotice("No diff tool configured — set externalDiffTool in ~/.itsybitsy/config.json", "error"); return; }
   const tool = ctx.diffTool;
 
   diffToolLaunching = true;
   try {
-    if (remote) {
-      const service = ctx.peerService;
-      if (!service) throw new Error("Remote diffs are unavailable");
-      if (service.remoteStartDenial !== null) throw new Error(service.remoteStartDenial);
-      const { repoRegistryName: repo, id } = remote.remote;
-      const local = ctx.repos.find(r => r.name.toLowerCase() === repo.toLowerCase());
-      if (!local) throw new Error(`Open diff needs ${repo} on this machine`);
-      const diff = await service.fetchAgentDiff(remote.peerId, repo, id);
-      const cwd = await prepareDiffCopy(local.path, repo, remote.peerName, diff);
-      launchDiffTool(ctx, cwd, tool, id);
-      return;
-    }
-    const cwd = agentWorktreePath(agent!);
-    if (!existsSync(cwd)) throw new Error("Worktree no longer exists — agent may have been merged");
-    let ref: string;
-    if (resolveBase) {
-      const base = await resolveBase(cwd, agent!);
-      if ("error" in base) throw new Error(base.error);
-      ref = base.ref;
-    } else {
-      const base = await Bun.$`git merge-base HEAD main`.cwd(cwd).quiet().nothrow();
-      if (base.exitCode) throw new Error("Could not determine merge-base with main");
-      ref = base.text().trim();
-    }
-    const check = await Bun.$`git diff --quiet ${ref}`.cwd(cwd).quiet().nothrow();
-    if (check.exitCode === 0) throw new Error(EMPTY_DIFF);
-    launchDiffTool(ctx, cwd, tool, agent!.id, resolveBase ? ref : undefined);
+    const { cwd, managerRef } = await target.prepare();
+    launchDiffTool(ctx, cwd, tool, target.id, managerRef);
   } catch (err) {
     ctx.setNotice(err instanceof Error ? err.message : String(err), "error");
   } finally { diffToolLaunching = false; }
@@ -2973,32 +2647,15 @@ export function handleOpenGhostty(ctx: ActionCtx) {
 }
 
 export function handleOpenGhosttyTmux(ctx: ActionCtx) {
-  const remote = ctx.remoteSelection;
-  if (remote?.kind === "remote-agent") {
-    // A local tmux session running `ib peer attach` (SPEC §20.5), under the
-    // startup decision the dashboard's other peer requests use.
-    const denial = ctx.peerService ? ctx.peerService.remoteStartDenial : "Remote terminals are unavailable";
-    if (denial !== null) { ctx.setNotice(remoteTerminalDenial(denial), "error"); return; }
-    void openRemoteTerminal({
-      peerId: remote.peerId, peerName: remote.peerName, repo: remote.remote.repoRegistryName, agent: remote.remote.id,
-    }).then((result) => ctx.setNotice(result.message, result.ok ? "info" : "error"));
-    // The client attaches once Ghostty is up (or by hand, as a failed open's notice says).
-    ctx.watchOpenedTerminal?.();
+  // An agent, local or remote: its session in a terminal, watched while the row
+  // stays selected (a remote agent's is a local `ib peer attach` session, SPEC §20.5).
+  const handle = selectedAgentHandle(ctx);
+  if (handle) {
+    if (handle.openTerminal()) ctx.watchOpenedTerminal?.();
     return;
   }
   if (ctx.agentTree.isSystemCoordinatorSelected) {
     openSystemCoordinatorInGhostty(ctx);
-    ctx.watchOpenedTerminal?.();
-    return;
-  }
-  const agent = ctx.agentTree.selectedAgent;
-  if (agent) {
-    if (!agent.meta.tmux_session) { ctx.setNotice("No active tmux session", "error"); return; }
-    openInGhostty(agent.meta.tmux_session).then((result) => {
-      ctx.setNotice(result.message, result.ok ? "info" : "error");
-    }).catch((err) => {
-      ctx.setNotice(`Ghostty error: ${err}`, "error");
-    });
     ctx.watchOpenedTerminal?.();
     return;
   }
@@ -3007,11 +2664,7 @@ export function handleOpenGhosttyTmux(ctx: ActionCtx) {
   // client check is already running, so there is nothing to watch.
   const coordAgent = ctx.rightPane.repoCoordinatorAgent;
   if (coordAgent && coordAgent.meta.tmux_session) {
-    openInGhostty(coordAgent.meta.tmux_session).then((result) => {
-      ctx.setNotice(result.message, result.ok ? "info" : "error");
-    }).catch((err) => {
-      ctx.setNotice(`Ghostty error: ${err}`, "error");
-    });
+    localAgentHandle(ctx, coordAgent).openTerminal();
     return;
   }
   if (ctx.agentTree.selectedRepoHeader) {
@@ -3451,8 +3104,8 @@ const clonesInFlight = new Set<string>();
  * itself runs after submit.
  */
 export async function handleCloneHere(ctx: ActionCtx): Promise<void> {
-  const header = ctx.remoteSelection;
-  if (header?.kind !== "remote-repo-header") {
+  const header = selectedRemoteRow(ctx)?.cloneSource;
+  if (!header) {
     ctx.setNotice("Clone here works on a repo header that only a peer has", "error");
     return;
   }

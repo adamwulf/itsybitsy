@@ -4,17 +4,47 @@
  * selection's handle and calls it; it never receives a local `Agent` for a
  * remote row, nor a `RemoteEntry` it has to branch on. The type boundary of
  * SPEC §20.5 ("Local tmux, git and right-pane loaders receive no remote
- * target") now sits here, in the two factories below.
+ * target") now sits here, in the factories below, which are the only readers
+ * of `ActionCtx.remoteSelection`.
+ *
+ * A handle does the machine-specific part of an action and shows its notices:
+ * the `ib-commands` and `agent-permissions` calls and the staged send for a
+ * local agent, the peer requests the dashboard exposes for a remote one
+ * (each a pending command in the header alert, SPEC §20.5). The handler keeps
+ * the flow both share: the confirm dialogs, the send and answer dialogs, the
+ * permission dialog.
+ *
+ * The two remote rows that are not agents, a remote-only repo header and a
+ * peer's system coordinator, get a {@link RemoteRowHandle} without an agent:
+ * the parts of it they have (a message recipient, a New Agent repo, a Clone
+ * here source) are set, the others are null.
  *
  * Adding a remote action means a handle method plus an action-table entry
  * (action-table.ts), with its capability in the remote handle's set.
  */
 
-import type { Agent, RemoteEntry } from "../agents";
+import { existsSync } from "node:fs";
+import { agentWorktreePath } from "../agents";
+import type { Agent, PendingQuestion, RemoteEntry } from "../agents";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
+import {
+  acknowledgeQuestion, mergeAgent, mergeCheckAgent, pauseAgent, resumeAgent, retireAgent, type IbCommandResult,
+} from "../ib-commands";
+import {
+  effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, type PermissionChangeResult,
+} from "../agent-permissions";
+import { pushFailedNotice } from "../push-failure";
+import { repoDisplayName, type RepoEntry } from "../registry";
+import { sendTmuxEscape } from "../tmux-poller";
+import { openInGhostty } from "../ghostty";
+import { openRemoteTerminal } from "../peers/terminal-window";
+import { remoteTerminalDenial } from "../peers/remote-start-caller";
+import { EMPTY_DIFF, prepareDiffCopy } from "../peers/agent-diff";
 import type { ActionCtx } from "./agent-actions";
 import { agentDisplayName } from "./agent-tree";
-import { peerEntryKey, remoteDisplayName } from "./peer-repos";
+import { promptAndStageAttachmentsIfNeeded } from "./attachment-prompt";
+import { sendStagedMessage } from "./message-send";
+import { peerEntryKey, remoteDisplayName, remoteTitle, type RemoteMessageEntry } from "./peer-repos";
 import { localAgentKey } from "./row-keys";
 import {
   LOCAL_ROW_ACCESS, PEER_COORDINATOR_ACCESS, READ_ONLY, REMOTE_REPO_HEADER_ACCESS, REMOTE_ROW_CAPABILITIES,
@@ -22,13 +52,53 @@ import {
 } from "./row-access";
 
 export type RemoteAgentEntry = Extract<RemoteEntry, { kind: "remote-agent" }>;
+export type RemoteRepoHeaderEntry = Extract<RemoteEntry, { kind: "remote-repo-header" }>;
 
-/** What the factories read from the dashboard. */
-export type HandleCtx = Pick<ActionCtx, "agentTree" | "remoteSelection">;
+/** What the handles read from and call on the dashboard. */
+export type HandleCtx = Pick<ActionCtx,
+  | "agentTree" | "remoteSelection" | "repos" | "peerService" | "dialog" | "tui"
+  | "setNotice" | "showDialog" | "closeDialog" | "executeAndRefresh"
+  | "submitRemoteMessage" | "runRemoteRowCommand" | "runRemotePermissions" | "acknowledgePeerQuestion">;
 
-export interface AgentHandle extends RowAccess {
+/**
+ * How a send drives the frozen dialog that started it (plan Phase 5). A local
+ * send leaves these alone. A remote send (SPEC §20.5) sets what Esc does while
+ * it is in flight and, once its request is written, the note shown instead of
+ * `Sending… Esc: cancel`, and it reports when it is pending in the header alert.
+ */
+export interface SendControls {
+  /** What Esc does while the send is in flight; unset, Esc does nothing. */
+  setCancel(cancel: (() => void) | undefined): void;
+  /** Shown in place of `Sending… Esc: cancel` while the send is in flight. */
+  setNote(note: string | undefined): void;
+  /** The send is pending in the header alert, after any path dialog. */
+  pending(): void;
+}
+
+/** The send dialog's {@link SendControls}: it also hears when the recipient accepts. */
+export interface SendDialogControls extends SendControls {
+  accepted(): void;
+}
+
+/** A row the `s` dialog sends to: an agent, local or remote, or a peer's system coordinator. */
+export interface MessageRecipient {
+  /** How the send dialog names it: `Send message to <sendLabel>:`. */
+  readonly sendLabel: string;
+  /**
+   * Send the dialog's trimmed draft and show the outcome as a notice, calling
+   * `controls.accepted()` once the recipient accepts it. The dialog stays
+   * frozen until the returned promise settles.
+   */
+  send(text: string, controls: SendDialogControls): Promise<unknown>;
+  /** [Send Esc]: close the dialog and send Esc to the agent's session. A local agent's only: it does not reach a peer. */
+  readonly sendEsc?: () => void;
+}
+
+export interface AgentHandle extends RowAccess, MessageRecipient {
   /** Which machine the agent runs on. */
   readonly where: "local" | "remote";
+  /** Its id on its machine. */
+  readonly id: string;
   /**
    * The agent as lifecycle and permission dialogs and notices name it: its id
    * locally, `<peer>/<repo>/<id>` remotely.
@@ -38,6 +108,172 @@ export interface AgentHandle extends RowAccess {
   readonly key: string;
   /** Its nickname, else its id: the name `Favorited <name>` shows. */
   readonly name: string;
+
+  /** `x`, once confirmed: retire it and show the outcome. */
+  retire(): Promise<void>;
+  /** Whether `P` may pause it: not when it is stopped (as its machine last reported) or archived. */
+  readonly canPause: boolean;
+  /** `P`, once confirmed: pause it and show the outcome. */
+  pause(): Promise<void>;
+  /** `R`: resume it (a repo coordinator is reset) and show the outcome. */
+  resume(): Promise<void>;
+  /**
+   * `m`: run the merge check. Resolves to its output for the merge dialog, or
+   * to null when no dialog should open: the check failed (its notice is
+   * shown), or, for a remote agent, a dialog opened or the row was left while
+   * its machine answered.
+   */
+  mergeCheck(): Promise<string | null>;
+  /** `m`, once confirmed: merge it, keeping it running when `keep`, and show the outcome. */
+  merge(keep: boolean): Promise<void>;
+  /**
+   * `b`: read its sub-agent spawning for the permission dialog. Resolves to
+   * null when no dialog should open: it is archived, the read failed (both
+   * with a notice), or, for a remote agent, a dialog opened or the row was
+   * left while its machine answered.
+   */
+  readSpawnCapability(): Promise<boolean | null>;
+  /** `b`: make one change on its machine. The handler shows the outcome. */
+  changePermission(change: { allow: string } | { canSpawnChildren: boolean }): Promise<PermissionChangeResult>;
+  /**
+   * `o`: the directory the diff tool runs in, diffed against its merge-base
+   * with main: the worktree locally, a copy of the diff from its machine
+   * remotely (SPEC §20.4). When there is none it fails with the notice to
+   * show: it throws at once for what it can tell without waiting (no
+   * worktree; no peer service, the caller's denial or no local repo for a
+   * peer), so that notice shows before the key returns, and rejects
+   * otherwise.
+   */
+  diffDirectory(): Promise<string>;
+  /**
+   * `C`: open its session in a terminal. Returns false when it refused, with
+   * a notice (no session, or the startup caller's denial for a peer).
+   */
+  openTerminal(): boolean;
+  /**
+   * Get an answer to its question ready, then run `answer` with the text to
+   * send. A local agent's path dialog opens here, and cancelling it shows
+   * `Answer cancelled` and runs nothing. A remote agent runs `answer` at
+   * once, since its send asks for attachments itself.
+   */
+  prepareAnswer(text: string, answer: (text: string) => Promise<void>): Promise<unknown>;
+  /** Send a prepared answer and show why it failed; resolves true once it is accepted. */
+  sendAnswer(text: string, controls: SendControls): Promise<boolean>;
+  /** Select its row in the Agents tree; false when the row is not there. */
+  select(): boolean;
+}
+
+/** Show a teardown's summary as a notice, and its cleanup warnings, if any, in their own dialog. */
+export function showTeardownResult(ctx: Pick<HandleCtx, "setNotice" | "showDialog">, summary: string, warnings: string, kind: "info" | "error" = "info") {
+  ctx.setNotice(summary, kind);
+  if (warnings) ctx.showDialog({ type: "cleanup-warnings", text: `${summary}\n\n${warnings}`, offset: 0 });
+}
+
+/** The outcome of resetting a local repo coordinator. */
+export function showCoordinatorResetResult(ctx: Pick<HandleCtx, "setNotice" | "showDialog">, agent: Agent, result: IbCommandResult) {
+  if (result.ok) {
+    showTeardownResult(ctx, `Reset coordinator ${agent.id}`, result.stderr);
+  } else if (result.cleanupWarnings) {
+    showTeardownResult(ctx, `Could not reset coordinator ${agent.id}`, result.stderr, "error");
+  } else {
+    ctx.setNotice(`Reset failed: ${result.stderr || result.stdout}`, "error");
+  }
+}
+
+/**
+ * The local path dialog (SPEC §4.1.2): when `text` names files, ask which to
+ * copy as attachments for `agent`, then run `then` with the text rewritten to
+ * the copies (`text` itself when it names none). A cancelled path dialog shows
+ * `cancelNotice` and runs nothing. Resolves to what `then` resolved (true when
+ * it returned nothing), or false when it did not run; a failed copy shows
+ * `Failed to copy attachments: <reason>`.
+ */
+function stageLocal(ctx: HandleCtx, agent: Agent, text: string, cancelNotice: string, then: (text: string) => Promise<boolean | void>): Promise<boolean> {
+  return promptAndStageAttachmentsIfNeeded({
+    text,
+    baseDir: agent.repoPath,
+    showDialog: (dialog) => ctx.showDialog(dialog),
+    closeDialog: () => ctx.closeDialog(),
+    setNotice: (text, kind) => ctx.setNotice(text, kind),
+    onConfirm: then,
+    onCancel: () => ctx.setNotice(cancelNotice, "info"),
+  });
+}
+
+/**
+ * Queue staged `text` for the local `agent` with `sendStagedMessage`. Resolves
+ * true once the queue accepts it; a failure shows `Send failed: <reason>` and
+ * resolves false, so the dialog keeps the draft.
+ */
+async function deliverLocal(ctx: HandleCtx, agent: Agent, text: string): Promise<boolean> {
+  const result = await sendStagedMessage(agent, text, { cwd: "/", attachmentBaseDir: agent.repoPath });
+  if (!result.ok) ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
+  return result.ok;
+}
+
+/**
+ * Send `text` to a remote agent or peer coordinator through the dashboard's
+ * remote send (submitRemoteMessage, SPEC §20.5: the caller gate, attachments,
+ * the pending entry, the notice). Esc cancels it until it is written; after
+ * that the dialog shows `Waiting for <peer> to confirm…` and Esc only says it
+ * cannot cancel, since aborting a written request would only leave its
+ * outcome unknown. Resolves true once the peer accepts it.
+ */
+function sendRemote(ctx: HandleCtx, remote: RemoteMessageEntry, text: string, controls: SendControls): Promise<boolean> {
+  const { peerName } = remote;
+  const controller = new AbortController();
+  controls.setCancel(() => controller.abort(new Error("Send cancelled")));
+  return ctx.submitRemoteMessage(remote, text, controller, {
+    onPending: () => controls.pending(),
+    onSent: () => {
+      controls.setNote(`Waiting for ${peerName} to confirm…`);
+      controls.setCancel(() => ctx.setNotice(`Cannot cancel: waiting for ${peerName} to confirm`, "info"));
+      ctx.tui?.requestRender();
+    },
+  });
+}
+
+/**
+ * A remote row the send dialog sends to (SPEC §20.5): `Send message to
+ * <peer>/<target>:`, with no send-to-all toggle and no [Send Esc], since
+ * neither reaches a peer. The remote send shows its own notices.
+ */
+function remoteRecipient(ctx: HandleCtx, remote: RemoteMessageEntry): MessageRecipient {
+  return {
+    sendLabel: remoteTitle(remote),
+    send: async (text, controls) => {
+      if (await sendRemote(ctx, remote, text, controls)) controls.accepted();
+    },
+  };
+}
+
+/**
+ * Local `agent`'s worktree, ready for the diff tool: it must exist and differ
+ * from the base `resolveBase` names (its merge-base with main when unset).
+ * `o` and `O` share it. A missing worktree throws at once, so its notice
+ * shows before the key returns; the git checks reject.
+ */
+export function worktreeDiff(
+  agent: Agent,
+  resolveBase?: (cwd: string, agent: Agent) => Promise<{ ref: string } | { error: string }>,
+): Promise<{ cwd: string; ref: string }> {
+  const cwd = agentWorktreePath(agent);
+  if (!existsSync(cwd)) throw new Error("Worktree no longer exists — agent may have been merged");
+  return (async () => {
+    let ref: string;
+    if (resolveBase) {
+      const base = await resolveBase(cwd, agent);
+      if ("error" in base) throw new Error(base.error);
+      ref = base.ref;
+    } else {
+      const base = await Bun.$`git merge-base HEAD main`.cwd(cwd).quiet().nothrow();
+      if (base.exitCode) throw new Error("Could not determine merge-base with main");
+      ref = base.text().trim();
+    }
+    const check = await Bun.$`git diff --quiet ${ref}`.cwd(cwd).quiet().nothrow();
+    if (check.exitCode === 0) throw new Error(EMPTY_DIFF);
+    return { cwd, ref };
+  })();
 }
 
 /** The capabilities a remote agent has (SPEC §20.5); a remote repo coordinator stays read-only. */
@@ -52,45 +288,340 @@ function remoteAgentCapabilities(row: RemoteAgentEntry): ReadonlySet<Capability>
 export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
   return {
     where: "local",
+    id: agent.id,
     label: agent.id,
     key: localAgentKey(ctx.agentTree.machineName, agent),
     name: agentDisplayName(agent),
     capabilities: LOCAL_ROW_ACCESS.capabilities,
     refusal: LOCAL_ROW_ACCESS.refusal,
+
+    sendLabel: agent.id,
+    send: (text, controls) => ctx.executeAndRefresh(async () => {
+      if (!await stageLocal(ctx, agent, text, "Send cancelled", (staged) => deliverLocal(ctx, agent, staged))) return;
+      controls.accepted();
+      ctx.setNotice(`Sent to ${agent.id}`, "info");
+    }),
+    sendEsc: () => {
+      ctx.closeDialog();
+      const session = agent.meta.tmux_session;
+      if (!session) { ctx.setNotice("No active tmux session", "error"); return; }
+      ctx.executeAndRefresh(async () => {
+        const ok = await sendTmuxEscape(session);
+        if (ok) ctx.setNotice(`Sent Esc to ${agent.id}`, "info");
+        else ctx.setNotice(`Failed to send Esc to ${agent.id}`, "error");
+      });
+    },
+
+    retire: async () => {
+      const result = await retireAgent(agent);
+      if (result.ok) showTeardownResult(ctx, `Retired ${agent.id}`, result.stderr);
+      else ctx.setNotice(`Retire failed: ${result.stderr || result.stdout}`, "error");
+    },
+    canPause: agent.state !== "stopped" && !agent.archived,
+    pause: async () => {
+      const result = await pauseAgent(agent);
+      if (result.ok) ctx.setNotice(`Paused ${agent.id}`, "info");
+      else ctx.setNotice(`Pause failed: ${result.stderr || result.stdout}`, "error");
+    },
+    resume: async () => {
+      // No state gate here: we defer to resumeAgent()'s authoritative tmux-liveness
+      // check (src/ib-commands.ts) rather than the racy 2s agent.state snapshot from
+      // detectAgentStates(). A genuinely-finished agent reads "stopped" (a "complete"
+      // agent only shows "complete" while its tmux session is alive), and a live
+      // agent's resume is correctly refused by resumeAgent()'s `tmux has-session`
+      // guard. That liveness check is the single source of truth for refusing.
+      //
+      // Concurrent-press protection is now durable, not in-memory: resumeAgent()
+      // takes the cross-process op-guard (kind `restarting`) at its top, so a
+      // mashed 'R' (or a shell `ib resume`, or a second `ib watch`) gets a refusal
+      // whose stderr ("Agent is currently restarting…") we surface verbatim below.
+
+      // Immediate feedback — resumeAgent() can block for several seconds.
+      ctx.setNotice(`Resuming ${agent.id}…`, "info");
+      const result = await resumeAgent(agent);
+      if (agent.meta.agentType === REPO_COORDINATOR_TYPE) showCoordinatorResetResult(ctx, agent, result);
+      else if (result.ok) ctx.setNotice(`Resumed ${agent.id}`, "info");
+      else ctx.setNotice(`Resume failed: ${result.stderr || result.stdout}`, "error");
+    },
+    mergeCheck: async () => {
+      ctx.setNotice(`Running merge-check for ${agent.id}...`, "info");
+      let checkResult;
+      try {
+        checkResult = await mergeCheckAgent(agent);
+      } catch (err) {
+        ctx.setNotice(`Merge-check error: ${err}`, "error");
+        return null;
+      }
+      const checkOutput = checkResult.stdout || checkResult.stderr || "(no output)";
+      if (!checkResult.ok) {
+        ctx.setNotice(`Merge-check failed for ${agent.id}: ${checkOutput}`, "error");
+        return null;
+      }
+      return checkOutput;
+    },
+    merge: async (keep) => {
+      const result = await mergeAgent(agent, agent.repoPath, { keep });
+      if (result.ok) {
+        const notice = keep
+          ? `${agent.id} kept running: ${result.stdout.startsWith("Nothing to merge:") ? "nothing to merge" : "merge complete"}`
+          : `Merged ${agent.id}`;
+        // A failed push after the merge (merge.pushAfterMerge) leaves the
+        // merge done, but it is an alert, not an info notice. The one-row
+        // notice drops git's `To <url>` and `hint:` lines.
+        if (result.pushFailure) showTeardownResult(ctx, pushFailedNotice(notice, result.pushFailure), result.stderr, "error");
+        else showTeardownResult(ctx, notice, result.stderr);
+      } else ctx.setNotice(`Merge failed: ${result.stderr || result.stdout}`, "error");
+    },
+    readSpawnCapability: () => {
+      if (agent.archived) {
+        ctx.setNotice("Cannot modify archived agent", "error");
+        return Promise.resolve(null);
+      }
+      return effectiveSpawnCapability(agent).then((canSpawn) => canSpawn, (err) => {
+        ctx.setNotice(`Failed: ${(err as Error).message}`, "error");
+        return null;
+      });
+    },
+    changePermission: (change) => "allow" in change
+      ? grantAgentPermission(agent, change.allow)
+      : setAgentSpawnCapability(agent, change.canSpawnChildren),
+    diffDirectory: () => worktreeDiff(agent).then(({ cwd }) => cwd),
+    openTerminal: () => {
+      const session = agent.meta.tmux_session;
+      if (!session) { ctx.setNotice("No active tmux session", "error"); return false; }
+      openInGhostty(session).then((result) => {
+        ctx.setNotice(result.message, result.ok ? "info" : "error");
+      }).catch((err) => {
+        ctx.setNotice(`Ghostty error: ${err}`, "error");
+      });
+      return true;
+    },
+    prepareAnswer: (text, answer) => stageLocal(ctx, agent, text, "Answer cancelled", answer),
+    sendAnswer: (text) => deliverLocal(ctx, agent, text),
+    select: () => ctx.agentTree.selectAgent(agent),
   };
 }
 
-/** A remote agent's handle (SPEC §20.5). */
-export function remoteAgentHandle(_ctx: HandleCtx, row: RemoteAgentEntry): AgentHandle {
+/** Whether `row` is still the selection, after a peer request it waited on. */
+function isRemoteRowSelected(ctx: HandleCtx, row: RemoteAgentEntry) {
+  const selected = ctx.remoteSelection;
+  return selected?.kind === "remote-agent" && row.peerId === selected.peerId &&
+    row.remote.id === selected.remote.id && row.remote.repoRegistryName === selected.remote.repoRegistryName;
+}
+
+/**
+ * A remote agent's handle (SPEC §20.5). Each lifecycle and permission request
+ * goes through the dashboard (runRemoteRowCommand, runRemotePermissions), which
+ * shows it as a pending command in the header alert and refuses it without a
+ * peer service, under the startup caller's denial, or while another command
+ * for the agent is pending, by throwing.
+ */
+export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentHandle {
+  const run = (options: Parameters<HandleCtx["runRemoteRowCommand"]>[1]) => ctx.runRemoteRowCommand(row, options);
+  /** A peer's answer opens its dialog only if nothing else did meanwhile and the row is still selected. */
+  const stillWanted = () => !ctx.dialog && isRemoteRowSelected(ctx, row);
   return {
     where: "remote",
+    id: row.remote.id,
     label: `${row.peerName}/${row.remote.repoRegistryName}/${row.remote.id}`,
     key: peerEntryKey(row),
     name: remoteDisplayName(row.remote),
     capabilities: remoteAgentCapabilities(row),
     refusal: () => READ_ONLY,
+
+    ...remoteRecipient(ctx, row),
+
+    retire: async () => { await run({ action: "retire" }); },
+    // The state the peer last reported; the peer checks it again.
+    canPause: row.remote.state !== "stopped",
+    pause: async () => { await run({ action: "pause" }); },
+    resume: async () => { await run({ action: "resume" }); },
+    mergeCheck: async () => {
+      const output = await run({ action: "merge", checkOnly: true });
+      return stillWanted() ? output : null;
+    },
+    merge: async (keep) => { await run({ action: "merge", keep }); },
+    readSpawnCapability: () => ctx.runRemotePermissions(row, {}).then(
+      ({ canSpawnChildren }) => stillWanted() ? canSpawnChildren : null,
+      (err) => {
+        ctx.setNotice((err as Error).message, "error");
+        return null;
+      },
+    ),
+    changePermission: (change) => ctx.runRemotePermissions(row, change).then(
+      ({ notifyError }) => ({ ok: true, ...(notifyError !== undefined && { notifyError }) }),
+      (err) => ({ ok: false, error: (err as Error).message }),
+    ),
+    diffDirectory: () => {
+      const service = ctx.peerService;
+      if (!service) throw new Error("Remote diffs are unavailable");
+      if (service.remoteStartDenial !== null) throw new Error(service.remoteStartDenial);
+      const { repoRegistryName: repo, id } = row.remote;
+      const local = ctx.repos.find(r => r.name.toLowerCase() === repo.toLowerCase());
+      if (!local) throw new Error(`Open diff needs ${repo} on this machine`);
+      return service.fetchAgentDiff(row.peerId, repo, id).then((diff) => prepareDiffCopy(local.path, repo, row.peerName, diff));
+    },
+    openTerminal: () => {
+      // A local tmux session running `ib peer attach` (SPEC §20.5), under the
+      // startup decision the dashboard's other peer requests use.
+      const denial = ctx.peerService ? ctx.peerService.remoteStartDenial : "Remote terminals are unavailable";
+      if (denial !== null) { ctx.setNotice(remoteTerminalDenial(denial), "error"); return false; }
+      void openRemoteTerminal({
+        peerId: row.peerId, peerName: row.peerName, repo: row.remote.repoRegistryName, agent: row.remote.id,
+      }).then((result) => ctx.setNotice(result.message, result.ok ? "info" : "error"));
+      return true;
+    },
+    prepareAnswer: (text, answer) => answer(text),
+    sendAnswer: (text, controls) => sendRemote(ctx, row, text, controls),
+    select: () => ctx.agentTree.selectAgentByKey(peerEntryKey(row)),
   };
+}
+
+/** The repo `a` opens the New Agent form for (SPEC §20.5 "New Agent dialog"). */
+export interface NewAgentRepo {
+  /** This machine's repo of that registry name, or null when it is not registered here. */
+  readonly local: RepoEntry | null;
+  readonly registryName: string;
+  readonly displayName: string;
+}
+
+/** What Clone here clones: the repo a peer reports for a remote-only header (SPEC §20.5). */
+export type CloneSource = Pick<RemoteRepoHeaderEntry, "peerName" | "repoName" | "repoRegistryName" | "remoteUrl" | "remoteUrlPeer" | "relPath">;
+
+/**
+ * The selected remote row as handlers see it (SPEC §20.5): what it allows,
+ * and the parts of it a handler can act on. Each part is null on a row that
+ * does not have it.
+ */
+export interface RemoteRowHandle extends RowAccess {
+  /** A remote agent's handle. */
+  readonly agent: AgentHandle | null;
+  /** Where `s` sends: a remote agent, or a peer's system coordinator. */
+  readonly recipient: MessageRecipient | null;
+  /**
+   * The repo `a` opens the New Agent form for: a remote agent's or a
+   * remote-only header's registry name, with this machine's repo of that name
+   * for a remote agent. Null on a peer coordinator, which uses the local rule.
+   */
+  readonly newAgentRepo: NewAgentRepo | null;
+  /** Clone here's source: a remote-only header's. */
+  readonly cloneSource: CloneSource | null;
+}
+
+/** The selected remote row's handle, or null for a local row or no selection. */
+export function selectedRemoteRow(ctx: HandleCtx): RemoteRowHandle | null {
+  const row = ctx.remoteSelection;
+  if (!row) return null;
+  switch (row.kind) {
+    case "remote-agent": {
+      const agent = remoteAgentHandle(ctx, row);
+      // Registry names match across machines ignoring case (SPEC §20.5), so
+      // the form offers this machine too when the repo is registered here.
+      const registryName = row.remote.repoRegistryName;
+      const local = ctx.repos.find(r => r.name.toLowerCase() === registryName.toLowerCase()) ?? null;
+      return {
+        capabilities: agent.capabilities, refusal: agent.refusal,
+        agent, recipient: agent,
+        newAgentRepo: { local, registryName, displayName: local ? repoDisplayName(local) : row.remote.repoName },
+        cloneSource: null,
+      };
+    }
+    case "remote-repo-header":
+      return {
+        ...REMOTE_REPO_HEADER_ACCESS,
+        agent: null, recipient: null,
+        newAgentRepo: { local: null, registryName: row.repoRegistryName, displayName: row.repoName },
+        cloneSource: row,
+      };
+    case "remote-coordinator":
+      return { ...PEER_COORDINATOR_ACCESS, agent: null, recipient: remoteRecipient(ctx, row), newAgentRepo: null, cloneSource: null };
+  }
 }
 
 /**
  * The Agents tree's selected agent, local or remote, or null for anything
- * else (a header, a coordinator, no selection).
+ * else (a header, a coordinator, no selection). A remote selection never
+ * resolves to a local agent.
  */
 export function selectedAgentHandle(ctx: HandleCtx): AgentHandle | null {
+  const remote = selectedRemoteRow(ctx);
+  if (remote) return remote.agent;
   const agent = ctx.agentTree.selectedAgent;
-  if (agent) return localAgentHandle(ctx, agent);
-  const remote = ctx.remoteSelection;
-  return remote?.kind === "remote-agent" ? remoteAgentHandle(ctx, remote) : null;
+  return agent ? localAgentHandle(ctx, agent) : null;
 }
 
 /**
- * What the effective selection allows: the selected agent's handle, a remote
- * header's or peer coordinator's own set, or a local row's (every capability).
+ * What the effective selection allows: a remote row's own set (a remote
+ * agent's handle, a remote-only header's, a peer coordinator's), or a local
+ * row's (every capability).
  */
 export function selectedRowAccess(ctx: HandleCtx): RowAccess {
-  const remote = ctx.remoteSelection;
-  if (remote?.kind === "remote-agent") return remoteAgentHandle(ctx, remote);
-  if (remote?.kind === "remote-repo-header") return REMOTE_REPO_HEADER_ACCESS;
-  if (remote?.kind === "remote-coordinator") return PEER_COORDINATOR_ACCESS;
-  return LOCAL_ROW_ACCESS;
+  return selectedRemoteRow(ctx) ?? LOCAL_ROW_ACCESS;
+}
+
+/**
+ * The local agent that asked `q`: the tree's agent with the question's id in
+ * the question's repo (an id is unique only per repo, SPEC §17.1), or null. A
+ * peer's question has none, even when this machine has the same path and id.
+ */
+function questionAgent(ctx: HandleCtx, q: PendingQuestion): Agent | null {
+  if (q.peer) return null;
+  const entry = ctx.agentTree.flatList.find(
+    (f) => f.kind === "agent" && f.agent.id === q.agent && f.agent.repoPath === q.repoPath,
+  );
+  return entry?.kind === "agent" ? entry.agent : null;
+}
+
+/** Acknowledge a question in `repoPath`; resolves to the failure's reason, or undefined. */
+async function acknowledgeLocal(repoPath: string, id: string): Promise<string | undefined> {
+  const result = await acknowledgeQuestion(repoPath, id);
+  return result.ok ? undefined : result.stderr || result.stdout;
+}
+
+/**
+ * Acknowledge a peer's question on the machine that owns it (SPEC §20.5); it
+ * leaves the list at once. Resolves to the failure's reason, or undefined.
+ */
+async function acknowledgePeer(ctx: HandleCtx, peer: NonNullable<PendingQuestion["peer"]>, id: string): Promise<string | undefined> {
+  try {
+    await ctx.acknowledgePeerQuestion(peer, id);
+    return undefined;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+/** The agent that asked a listed question (SPEC §20.5 "Questions"), on this machine or a paired one. */
+export interface QuestionAsker {
+  /** The asker as the answer dialog and the notices name it: `<id>`, or `<machine>/<id>` for a peer's question. */
+  readonly label: string;
+  /** Its handle, or null when its row is not in the tree. */
+  readonly handle: AgentHandle | null;
+  /**
+   * Acknowledge the question where it was asked; resolves to the failure's
+   * reason, or undefined. A local question is acknowledged in its asker's
+   * repo, so this is null when the asker is not in the tree. A peer's is
+   * acknowledged on its machine by the peer and repo it names, which needs no
+   * row.
+   */
+  readonly acknowledge: (() => Promise<string | undefined>) | null;
+}
+
+/** Who asked `q`: the agent on this machine, or on the paired machine that asked (SPEC §20.5). */
+export function questionAsker(ctx: HandleCtx, q: PendingQuestion): QuestionAsker {
+  const peer = q.peer;
+  if (peer) {
+    const row = ctx.agentTree.remoteAgentRow(peer.id, peer.repo, q.agent);
+    return {
+      label: `${peer.name}/${q.agent}`,
+      handle: row && remoteAgentHandle(ctx, row),
+      acknowledge: () => acknowledgePeer(ctx, peer, q.id),
+    };
+  }
+  const agent = questionAgent(ctx, q);
+  return {
+    label: q.agent,
+    handle: agent && localAgentHandle(ctx, agent),
+    acknowledge: agent && (() => acknowledgeLocal(agent.repoPath, q.id)),
+  };
 }

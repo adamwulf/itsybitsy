@@ -8556,6 +8556,39 @@ describe("DashboardComponent — §17 Teams panel wiring", () => {
   });
 });
 
+describe("a center pane with more status lines than rows", () => {
+  test("renders the screen the dashboard drew before the capture view (base output)", async () => {
+    // The CLI's 60 status lines (a `/` menu) outnumber the 24-row terminal,
+    // so render() gives the center pane a negative height. The rows that
+    // still come out are what SplitPane and the input overlay place. The
+    // fixture is this render from agent/peer-and-local-share at 75ccca40, the
+    // commit before CaptureView, with the footer clock as HH:MM.
+    const expected = (await Bun.file(new URL("../fixtures/center-pane-long-menu.txt", import.meta.url)).text()).replace(/\n$/, "").split("\n");
+    const origRows = process.stdout.rows;
+    Object.defineProperty(process.stdout, "rows", { value: 24, writable: true, configurable: true });
+    try {
+      const dashboard = makeDashboard();
+      const agent = _makeAgent({ id: "agent-menu", repoPath: "/repos/local" });
+      agent.meta.tmux_session = "itsybitsy-abcdef01-agent-menu";
+      dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+      const sep = "─".repeat(1000);
+      dashboard.tmuxPane.rawOutput = [
+        ...Array.from({ length: 200 }, (_, i) => `transcript ${i + 1}`),
+        sep, "❯ /", sep,
+        ...Array.from({ length: 60 }, (_, i) => `/command-${i}`),
+      ].join("\n");
+      dashboard.tmuxPane.hasPolled = true;
+      dashboard.tmuxPane.scrollBack = 500;
+      const lines = dashboard.render(180).map((line) => stripAnsi(line).trimEnd().replace(/^\d\d:\d\d(?=  )/, "HH:MM"));
+      expect(lines).toEqual(expected);
+      expect(dashboard.tmuxPane.displayHeight).toBe(-44);
+      expect(dashboard.tmuxPane.scrollBack).toBe(244);
+    } finally {
+      Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+    }
+  });
+});
+
 describe("pinned-width resize side-effects", () => {
   /**
    * Install a tmux mock that records `tmux resize-window -t <target> -x <width>`

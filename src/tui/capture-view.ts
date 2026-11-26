@@ -49,7 +49,7 @@ export interface CaptureBodyOptions {
 }
 
 export interface CaptureBody {
-  /** `height` rows, or none when `height` is 0 or less. */
+  /** `height` rows. Below one row, top-pinned: whatever the old center pane's arithmetic leaves (body()). */
   lines: string[];
   /** The offset shown: `scrollBack` clamped to `maxOffset`. */
   offset: number;

@@ -67,6 +67,14 @@ describe("body", () => {
     expect(rows(view(null).body({ width: 30, height: 3, scrollBack: 0, trimChrome: true, error: "down" }).lines)).toEqual(["", "", "down"]);
   });
 
+  test("below a height of one, top-pinned output keeps the old center pane's rows, which the dashboard still places", () => {
+    // Height -2, scrolled back past the output: the slice end goes negative and
+    // counts from the end, then padLines' slice(0, -2) trims two rows.
+    const body = view(numbered(10)).body({ width: 30, height: -2, scrollBack: 11, trimChrome: false });
+    expect(body.offset).toBe(11);
+    expect(rows(body.lines)).toEqual(["line 3", "line 4", "line 5", "line 6", "line 7", "line 8"]);
+  });
+
   test("a logical line joined by tmux -J wraps into rows at the pane width, and the offset counts rows", () => {
     const joined = Array.from({ length: 6 }, (_, i) => `word${i}`).join(" ");
     const v = view(`first\n${joined}`);

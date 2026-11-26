@@ -258,6 +258,8 @@ These gaps came up while phases ran. Each is outside its phase's scope, so it is
 **Open: parity gaps (remote differs from local)**
 - **Running-only filter.** It keeps a stopped local manager that has a live descendant, but hides a stopped remote one (Phase 4 report). Under "local is the reference", the remote rule should become the local one.
 - **Shared repo header.** It takes `hasAgents` from the remote rows that show, but its running and non-stopped flags are local-only (Phase 4 report).
+- **Path dialog over a local send or answer.** The local path dialog (`Copy paths to /tmp:`) replaces the frozen `s` or answer dialog and closes it. Once it is confirmed, a failed send or acknowledge leaves no dialog to retry from, only the notice. A remote send's path dialog brings back the dialog under it (Phase 5; left as it was, since Phase 5 is a refactor).
+- **A thrown acknowledge from `A`.** On a local question it shows `Error: Error: <reason>`; on a peer's question it shows `Acknowledge failed: <reason>`. Phase 5 changed only the answer dialog's text for the same throw (review round 1).
 
 **Open: local behavior that contradicts SPEC §20.5**
 - **Vanishing local agents.** Members of a local manager cycle, a self-managed agent, and the children of a local repo coordinator never reach the local flat list. SPEC §20.5 says "a manager cycle terminates" and "hidden repo coordinators leave their children at the root"; that is true only for remote agents (Phase 4 report). Either the SPEC sentence or the local tree is wrong, and it needs Adam's decision.

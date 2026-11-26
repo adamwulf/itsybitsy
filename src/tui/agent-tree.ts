@@ -161,13 +161,7 @@ export function formatAgentRow(
     line = `${namePrefix}${" ".repeat(namePad)}  ${coloredState}  ${paddedAge}  ${agent.meta.model}  ${promptText}`;
   }
 
-  const truncated = truncateToWidth(line, width, "");
-  if (selected) {
-    const pad = Math.max(0, width - visibleWidth(truncated));
-    const highlighted = truncated.replaceAll(RESET, RESET + REVERSE);
-    return `${REVERSE}${highlighted}${" ".repeat(pad)}${RESET}`;
-  }
-  return truncated;
+  return highlightRow(truncateToWidth(line, width, ""), selected, width);
 }
 
 /** Format system coordinator row for the tree */
@@ -187,13 +181,7 @@ export function formatCoordinatorRow(
   const paddedAge = age.padStart(AGE_COL_WIDTH);
 
   const line = `${namePrefix}${" ".repeat(namePad)}  ${coloredState}  ${paddedAge}`;
-  const truncated = truncateToWidth(line, width, "");
-  if (selected) {
-    const pad = Math.max(0, width - visibleWidth(truncated));
-    const highlighted = truncated.replaceAll(RESET, RESET + REVERSE);
-    return `${REVERSE}${highlighted}${" ".repeat(pad)}${RESET}`;
-  }
-  return truncated;
+  return highlightRow(truncateToWidth(line, width, ""), selected, width);
 }
 
 /** Sentinel ID used to persist selection on the system coordinator */
@@ -234,7 +222,7 @@ export function remoteStateColor(state: string): string {
   return Object.hasOwn(colors, state) ? colors[state]! : colors.unknown!;
 }
 
-/** Reverse-video a selected row across its full width, as the local rows do. */
+/** Reverse-video a selected row across its full width. Every tree row kind uses it. */
 function highlightRow(truncated: string, selected: boolean, width: number): string {
   if (!selected) return truncated;
   const pad = Math.max(0, width - visibleWidth(truncated));
@@ -1610,13 +1598,7 @@ export class AgentTreeComponent implements Component {
           healthIndicator = hasError ? " 🔴" : " ⚠️";
         }
         const truncated = truncateToWidth(`${repoIndent}${BOLD}${triangle} ${item.repoName}${healthIndicator}${RESET}`, width, "");
-        if (selected) {
-          const pad = Math.max(0, width - visibleWidth(truncated));
-          const highlighted = truncated.replaceAll(RESET, RESET + REVERSE);
-          lines.push(`${REVERSE}${highlighted}${" ".repeat(pad)}${RESET}`);
-        } else {
-          lines.push(truncated);
-        }
+        lines.push(highlightRow(truncated, selected, width));
       } else {
         const hasQ = this.questionAgentKeys.has(this.agentKey(item.agent));
         // Indent the whole agent row with its repo subtree when grouping is

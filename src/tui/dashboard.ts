@@ -1530,6 +1530,9 @@ export class DashboardComponent implements Component {
       clearInterval(this.clientCheckTimer);
       this.clientCheckTimer = null;
     }
+    // A client check still waiting on tmux belongs to a watch that has ended:
+    // its answer must not restart the timer or change a pane.
+    this.clientWatchGeneration++;
     if (this.coordClientCheckTimer) {
       clearInterval(this.coordClientCheckTimer);
       this.coordClientCheckTimer = null;

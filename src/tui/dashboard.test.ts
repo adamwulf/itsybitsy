@@ -8600,6 +8600,45 @@ describe("C watches the opened session's attach state while its row stays select
     }
   });
 
+  test.each([
+    ["the selection's check", false],
+    ["the watch C starts", true],
+  ] as const)("an attach reply that arrives after stopPolling, for %s, neither restarts the timer nor changes the pane", async (_name, pressC) => {
+    // Every list-clients answers "attached", but only when the test releases it.
+    const replies: ((code: number) => void)[] = [];
+    tmuxPollerSpawnCtx.set((cmd: string[]) => {
+      if (cmd[1] !== "list-clients") return makeSpawnResult(0);
+      const exited = Promise.withResolvers<number>();
+      replies.push(exited.resolve);
+      return { stdout: new Response("client-0\n").body, stderr: new Response("").body, exited: exited.promise };
+    });
+    const open = spyOn(ghostty, "openInGhostty").mockResolvedValue({ ok: true, message: "Opened in Ghostty" });
+    try {
+      const dashboard = makeDashboard();
+      dashboard.clientCheckIntervalMs = 10;
+      const agent = makeAgent("agent-late", "/repos/local");
+      dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+      await waitFor(() => replies.length === 1);
+      if (pressC) {
+        dashboard.handleInput("C");
+        await waitFor(() => replies.length === 2);
+        expect((dashboard as any).clientCheckTimer).not.toBeNull();
+      }
+      dashboard.stopPolling();
+      expect((dashboard as any).clientCheckTimer).toBeNull();
+      for (const reply of replies) reply(0);
+      await Bun.sleep(30);
+      expect((dashboard as any).clientCheckTimer).toBeNull();
+      expect(dashboard.tmuxPane.clientAttached).toBe(false);
+      // Nothing polls tmux after the stop.
+      const asked = replies.length;
+      await Bun.sleep(30);
+      expect(replies).toHaveLength(asked);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
   test("C on the system coordinator outside its TMUX view checks its session until the row is left, so a detach re-pins it", async () => {
     const { live, calls } = fakeTmux();
     const open = spyOn(ghostty, "openInGhostty").mockResolvedValue({ ok: true, message: "Opened in Ghostty" });

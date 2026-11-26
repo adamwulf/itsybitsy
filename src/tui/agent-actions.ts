@@ -2140,8 +2140,9 @@ interface AnswerTarget {
  * acknowledged: acknowledging first would permanently remove the question even
  * when a missing or cancelled attachment meant the answer never went out.
  * `answered` records that the answer was ACCEPTED for delivery, so it is never
- * resent: when the acknowledge fails, the dialog stays open with `Answered
- * <label>, but acknowledge failed: <reason>`, and a retry only acknowledges. `answered` guards the delivery alone: a retry still
+ * resent: when the acknowledge fails, by its result or by throwing, the dialog
+ * stays open with `Answered <label>, but acknowledge failed: <reason>`, and a
+ * retry only acknowledges. `answered` guards the delivery alone: a retry still
  * runs `prepare`, so a local draft edited to name a file opens the path dialog.
  */
 function showAnswerDialog(ctx: ActionCtx, target: AnswerTarget) {
@@ -2172,7 +2173,13 @@ function showAnswerDialog(ctx: ActionCtx, target: AnswerTarget) {
             dialog.onCancelInFlight = undefined;
             dialog.inFlightNote = undefined;
           }
-          const failure = await target.acknowledge();
+          let failure: string | undefined;
+          try {
+            failure = await target.acknowledge();
+          } catch (err) {
+            // A thrown acknowledge (an unwritable questions file) is a failed one.
+            failure = err instanceof Error ? err.message : String(err);
+          }
           if (failure !== undefined) {
             ctx.setNotice(`Answered ${target.label}, but acknowledge failed: ${failure}`, "error");
             return;

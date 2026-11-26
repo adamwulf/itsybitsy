@@ -4494,6 +4494,46 @@ describe("shared send dialog and answer flow, local and remote (plan Phase 5)", 
       });
     });
 
+    // Plan Phase 5's one deliberate notice change: a thrown local acknowledge
+    // was `Failed to copy attachments: <reason>` after a confirmed path dialog
+    // (and `Error: …` without one); it now reads as a failed acknowledge.
+    test.skipIf(process.getuid?.() === 0)("local: an acknowledge that throws after the path dialog is confirmed reads as a failed acknowledge, for the retry too", async () => {
+      await withAttachableFile(async (file) => {
+        await writeQuestion();
+        // Readable, so the question is found, but not writable: acknowledgeQuestion's write throws.
+        await chmod(questionsFile(), 0o444);
+        let sends = 0;
+        setStagedSenderForTests(async () => { sends++; return okResult; });
+        const { ctx, dialogs, notices, flushActions } = localQuestion();
+        handleAnswerQuestion(ctx);
+        const d = assertDialog(dialogs[0]!, "textarea");
+        const answer = `See ${file}`;
+        const submitConfirmingPaths = async () => {
+          d.onSubmit(answer);
+          await assertDialog(await pathDialogAfterSubmit(ctx, d), "multi-select").onSubmit([0]);
+          await flushActions();
+        };
+
+        await submitConfirmingPaths();
+        expect(sends).toBe(1);
+        const failed = notices.at(-1)!;
+        expect(failed).toStartWith("Answered agent-1, but acknowledge failed: ");
+        expect(failed).toContain("EACCES");
+        expect(await questionStatus()).toBe("pending");
+
+        await submitConfirmingPaths();
+        expect(sends).toBe(1);
+        expect(notices.at(-1)).toBe(failed);
+
+        await chmod(questionsFile(), 0o644);
+        await submitConfirmingPaths();
+        expect(sends).toBe(1);
+        expect(await questionStatus()).toBe("acknowledged");
+        expect(notices.at(-1)).toBe("Answered agent-1");
+        expect(notices.filter((n) => n.startsWith("Failed to copy attachments") || n.startsWith("Error:"))).toEqual([]);
+      });
+    });
+
     test("peer: Esc cancels the answer until it is written; a failed send keeps the draft and acknowledges nothing", async () => {
       const { ctx, dialogs, notices, row, calls, acks, flushActions } = peerQuestion();
       handleAnswerQuestion(ctx);

@@ -753,7 +753,7 @@ describe("REPO mode with coordinator", () => {
     const width = 30;
 
     // Reach into the shared cache (private) to observe the memoized array length.
-    const cache = (rp as any).repoCoordinatorWrapCache as { get(raw: string, w: number): string[] };
+    const cache = (rp as any).repoCoordinatorView.wrapCache as { get(raw: string, w: number): string[] };
 
     rp.renderRepoCoordinatorSection(width, 12, false);
     const cachedAfterFirst = cache.get(rp.repoCoordinatorOutput!, width);

@@ -11,10 +11,10 @@ import type { RepoHealthReport } from "../health-check";
 import { getResolvableWarnings } from "../health-check";
 import { readAgentLog, readAgentFileWindow, statAgentLogSize, statAgentFileSize, readAgentPrompt, parseDenials, resolveAgentIcon } from "../agents";
 import { diffAgent, statusAgent } from "../ib-commands";
-import { wrapLines, wordWrapLines, WordWrapCache, computeChromeSlice } from "./wrap";
-import type { ChromeSlice } from "./wrap";
+import { wrapLines, wordWrapLines } from "./wrap";
+import { CaptureView } from "./capture-view";
 import { closeOsc8 } from "../hyperlinks";
-import { isCodexBackedCli, metadataCliOrClaude } from "../agent-cli";
+import { metadataCliOrClaude } from "../agent-cli";
 import { getStateColors } from "./color-scheme";
 import { displayState, computeStateColWidth, AGE_COL_WIDTH, favoriteStar } from "./agent-tree";
 import { buildFocusSeparator } from "./focus";
@@ -206,23 +206,24 @@ export class RightPaneComponent implements Component {
   // `mainWidth`, matching the system coordinator. The fields are colocated
   // here because the existing render call site is `rightPane.render(...)`,
   // not because the coordinator is right-pane-scoped.
-  /** Per-repo coordinator tmux output (raw) for REPO mode */
-  repoCoordinatorOutput: string | null = null;
   /**
-   * Memoized word-wrap of repoCoordinatorOutput, mirroring TmuxPaneComponent.
-   * The coordinator poller assigns a fresh string each poll, so the (raw, width)
-   * identity key invalidates correctly. Word-wrap (not char-wrap) keeps this
-   * pane consistent with the center tmux pane and avoids mid-word breaks; the
-   * memo keeps repeated renders between polls O(1).
+   * The per-repo coordinator's capture with its memoized chrome slice and
+   * word-wrap, the same view as the center tmux pane's (capture-view.ts).
+   * Word-wrap (not char-wrap) keeps this pane consistent with the center pane
+   * and avoids mid-word breaks. The chrome slice is used when our input overlay
+   * is shown, to trim the coordinator's own input box and surface its status
+   * bar below our input — matching the system coordinator's behavior.
    */
-  private repoCoordinatorWrapCache = new WordWrapCache();
-  /**
-   * Memoized chrome slice of repoCoordinatorOutput (width-independent), mirroring
-   * TmuxPaneComponent.chromeSlice. Used when our input overlay is shown to trim
-   * the coordinator's own input box and surface its status bar below our input —
-   * matching the system coordinator's behavior. Keyed on raw identity.
-   */
-  private repoCoordinatorChromeCache: { raw: string; slice: ChromeSlice } | null = null;
+  private repoCoordinatorView = new CaptureView();
+
+  /** Per-repo coordinator tmux output (raw) for REPO mode; null before the first poll */
+  get repoCoordinatorOutput(): string | null {
+    return this.repoCoordinatorView.raw;
+  }
+
+  set repoCoordinatorOutput(raw: string | null) {
+    this.repoCoordinatorView.raw = raw;
+  }
   /**
    * Status lines (the coordinator's chrome below its input separator) surfaced
    * when our input overlay is shown; the caller (renderRepoWithCoordinator)
@@ -273,11 +274,9 @@ export class RightPaneComponent implements Component {
    * changes so a stale wrap can't survive into the next coordinator's pane.
    */
   resetRepoCoordinator(): void {
-    this.repoCoordinatorOutput = null;
+    this.repoCoordinatorView.reset();
     this.repoCoordinatorHasPolled = false;
     this.repoCoordinatorScrollBack = 0;
-    this.repoCoordinatorWrapCache.reset();
-    this.repoCoordinatorChromeCache = null;
     this.repoCoordinatorStatusLines = [];
   }
 
@@ -296,20 +295,14 @@ export class RightPaneComponent implements Component {
   }
 
   /**
-   * Split the per-repo coordinator capture into transcript + input-box chrome,
-   * detecting on the UNWRAPPED logical lines (see wrap.ts computeChromeSlice).
-   * Width-independent; memoized on raw identity. Mirrors
-   * TmuxPaneComponent.chromeSlice.
+   * The per-repo coordinator's capture view, sliced by the detector for its
+   * CLI. agy coordinators are rejected (D11), so the CLI is never agy in
+   * practice; it is taken from the model anyway so a future agy coordinator
+   * can't silently mis-slice.
    */
-  private repoCoordinatorChromeSlice(raw: string): ChromeSlice {
-    const cached = this.repoCoordinatorChromeCache;
-    if (cached && cached.raw === raw) return cached.slice;
-    const cli = metadataCliOrClaude(this.repoCoordinatorAgent?.meta.model);
-    // agy coordinators are rejected (D11), so the agy flag is effectively always
-    // false; computed anyway so a future agy-coordinator can't silently mis-slice.
-    const slice = computeChromeSlice(raw, isCodexBackedCli(cli), cli === "agy");
-    this.repoCoordinatorChromeCache = { raw, slice };
-    return slice;
+  private repoCoordinatorCapture(): CaptureView {
+    this.repoCoordinatorView.cli = metadataCliOrClaude(this.repoCoordinatorAgent?.meta.model);
+    return this.repoCoordinatorView;
   }
 
   invalidate(): void {}
@@ -562,54 +555,20 @@ export class RightPaneComponent implements Component {
       return lines;
     }
 
-    // Render coordinator tmux output (bottom-pinned, with optional scrollback).
-    // The poller delivers -J logical lines. When our input overlay is shown, wrap
-    // the chrome-SLICED transcript (coordinator input box trimmed on the logical
-    // lines first) and surface its status bar via repoCoordinatorStatusLines;
-    // otherwise wrap the full capture (over-width ─ separators/dividers collapse
-    // to one row in the wrap path either way). Word-wrap (same path as the center
-    // TmuxPaneComponent) breaks at spaces, memoized on (raw, width) so re-renders
-    // between polls are O(1). WordWrapCache.get() hands back the SAME array it
-    // memoizes, so copy it before trimming — the trailing-blank pop() below must
-    // not mutate the cached array. The center TmuxPaneComponent copies via
-    // slice() for the same reason; keep both consumers non-mutating.
-    let rawForWrap = this.repoCoordinatorOutput!;
-    if (trimChrome) {
-      const slice = this.repoCoordinatorChromeSlice(this.repoCoordinatorOutput!);
-      rawForWrap = slice.transcriptRaw;
-      this.repoCoordinatorStatusLines = slice.statusLines.map((line) => closeOsc8(truncateToWidth(line, width, "")));
-    }
-    const wrapped = this.repoCoordinatorWrapCache.get(rawForWrap, width).slice();
-    // Trim trailing blank lines (operates on the copy, not the cached array)
-    while (wrapped.length > 0 && wrapped[wrapped.length - 1]!.trim() === "") {
-      wrapped.pop();
-    }
-
-    // Clamp scrollBack to valid range
-    const maxScrollBack = Math.max(0, wrapped.length - contentHeight);
-    if (this.repoCoordinatorScrollBack > maxScrollBack) {
-      this.repoCoordinatorScrollBack = maxScrollBack;
-    }
-
-    // Reserve a row for the scroll indicator when scrolled back
-    const visibleHeight = this.repoCoordinatorScrollBack > 0 ? contentHeight - 1 : contentHeight;
-    const end = wrapped.length - this.repoCoordinatorScrollBack;
-    const start = Math.max(0, end - visibleHeight);
-    const visible = wrapped.slice(start, end);
-    const contentLines = visible.map((line) => truncateToWidth(line, width, ""));
-
-    if (this.repoCoordinatorScrollBack > 0) {
-      contentLines.push(truncateToWidth(
-        `${DIM}── ↓ ${this.repoCoordinatorScrollBack} lines below ──${RESET}`,
-        width,
-        ""
-      ));
-    }
-
-    // Bottom-pin: pad at the top so content sticks to the bottom
-    const padCount = Math.max(0, contentHeight - contentLines.length);
-    for (let i = 0; i < padCount; i++) lines.push(" ");
-    lines.push(...contentLines);
+    // Render coordinator tmux output (bottom-pinned: trailing blank rows dropped
+    // and padding above, with optional scrollback). The poller delivers -J
+    // logical lines. When our input overlay is shown, wrap the chrome-SLICED
+    // transcript (coordinator input box trimmed on the logical lines first) and
+    // surface its status bar via repoCoordinatorStatusLines; otherwise wrap the
+    // full capture (over-width ─ separators/dividers collapse to one row in the
+    // wrap path either way). The stored offset is clamped to what it can show.
+    const view = this.repoCoordinatorCapture();
+    if (trimChrome) this.repoCoordinatorStatusLines = view.statusLines(width);
+    const body = view.body({
+      width, height: contentHeight, scrollBack: this.repoCoordinatorScrollBack, trimChrome, pin: "bottom",
+    });
+    this.repoCoordinatorScrollBack = body.offset;
+    lines.push(...body.lines);
     return lines;
   }
 
@@ -739,7 +698,7 @@ export class RightPaneComponent implements Component {
     if (coordinatorHeight > 0) {
       const showInputField = this.repoCoordinatorFocused && this.repoCoordinatorInputField?.active === true;
       const statusLineCount = showInputField && this.repoCoordinatorOutput
-        ? this.repoCoordinatorChromeSlice(this.repoCoordinatorOutput).statusLines.length
+        ? this.repoCoordinatorCapture().chromeSlice().statusLines.length
         : 0;
       const inputFieldHeight = showInputField
         ? this.repoCoordinatorInputField!.getHeight(width) + statusLineCount

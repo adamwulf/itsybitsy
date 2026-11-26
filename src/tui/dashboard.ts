@@ -41,7 +41,7 @@ import type { RepoEntry } from "../registry";
 import { readRepoCloneInfo, resolveCloneRoot, type RepoCloneInfo } from "../clone-repo";
 import { AgentWatcher } from "../watcher";
 import { TmuxPoller, hasAttachedClient, resizeTmuxWindow, expandTabs } from "../tmux-poller";
-import { isCodexBackedCli, metadataCliOrClaude } from "../agent-cli";
+import { metadataCliOrClaude } from "../agent-cli";
 import {
   BOUNCE_QUIT_DELAY_MS,
   BOUNCE_SIGNAL,
@@ -62,11 +62,11 @@ import { SplitPane } from "./split-pane";
 import { TypePickerKeyboard } from "./type-picker-keyboard";
 import { installTerminalCleanup } from "./terminal-cleanup";
 import { installWatchCrashHandlers, type WatchCrashHandlers } from "./watch-crash";
-import { wrapSingleLine, wordWrapLines, wordWrapSingleLine, padLines, WordWrapCache, computeChromeSlice } from "./wrap";
+import { wrapSingleLine, wordWrapLines, wordWrapSingleLine, padLines } from "./wrap";
+import { CaptureView, captureBudget, noSessionPanel, openedInTerminalPanel } from "./capture-view";
 import { RemotePane } from "./remote-pane";
 import { RemotePrompt } from "./remote-prompt";
 import { closeOsc8 } from "../hyperlinks";
-import type { ChromeSlice } from "./wrap";
 import { codexUsageResult, fetchGeminiUsage, newerCodexReading, passedCodexResets, readCodexLogUsage } from "../usage";
 import type { CodexUsageReading, UsageData } from "../usage";
 import { fetchCodexLiveUsage } from "../codex-live-usage";
@@ -169,10 +169,11 @@ export { findLastTwoSeparators } from "./wrap";
 /**
  * Tmux output pane — shows live tmux capture for the selected agent.
  * Wraps long lines to pane width, supports scroll-back from bottom.
+ * The capture, its chrome slice and its wrap live in a CaptureView
+ * (capture-view.ts), shared with the per-repo coordinator and remote panes.
  */
 export class TmuxPaneComponent implements Component {
   agent: Agent | null = null;
-  rawOutput: string = "";
   /** Whether at least one poll has completed for the current agent */
   hasPolled = false;
   /** Lines scrolled back from the bottom. 0 = following newest output. */
@@ -194,64 +195,47 @@ export class TmuxPaneComponent implements Component {
    */
   onReset?: () => void;
   /**
-   * Memoized word-wrap keyed on (raw identity, width). The raw we wrap is the
-   * chrome-SLICED transcript (input-box chrome removed on the UNWRAPPED logical
-   * lines first — see chromeSlice), not the full capture, so wrapping never sees
-   * the input separators. Both render() and parseStatusLines() run several times
-   * between polls (input-field height, status-line count, then the actual
-   * render), so caching keeps repeated renders O(1). onOutput assigns a fresh
-   * string every poll, so an identity check invalidates correctly.
+   * The capture and its memoized chrome slice and word-wrap. The wrap is of
+   * the chrome-SLICED transcript when trimInputSeparator is set (input-box
+   * chrome removed on the UNWRAPPED logical lines first), so wrapping never
+   * sees the input separators. render() and parseStatusLines() run several
+   * times between polls (input-field height, status-line count, then the
+   * actual render); the caches keep repeated renders O(1).
    */
-  private wrapCache = new WordWrapCache();
-  /**
-   * Memoized chrome slice of rawOutput. Chrome detection now runs on the
-   * UNWRAPPED logical lines (rawOutput.split("\n")), NOT on wrapped rows: at the
-   * pinned tmux width an input-box separator is a single ~1000-col logical line,
-   * but after word-wrapping to a narrow pane it becomes many consecutive
-   * full-width separator rows, which made findLastTwoSeparators / findCodexInput-
-   * Chrome mis-slice. Detecting on logical lines is width-independent, so this
-   * memo keys on rawOutput identity alone.
-   */
-  private chromeCache: { raw: string; slice: ChromeSlice } | null = null;
+  private view = new CaptureView();
+
+  /** The poller's last capture ("" for none or a missing session). */
+  get rawOutput(): string {
+    return this.view.raw ?? "";
+  }
+
+  set rawOutput(raw: string) {
+    this.view.raw = raw;
+  }
 
   invalidate(): void {}
 
-  /**
-   * Split rawOutput into logical lines, detect the CLI's input-box chrome there,
-   * and return the transcript (everything above the chrome) plus the status
-   * lines (chrome below the input separator). Width-independent — memoized on
-   * rawOutput identity. See ChromeSlice / computeChromeSlice.
-   */
-  private chromeSlice(): ChromeSlice {
-    const cached = this.chromeCache;
-    if (cached && cached.raw === this.rawOutput) return cached.slice;
-    const cli = metadataCliOrClaude(this.agent?.meta.model);
-    const slice = computeChromeSlice(this.rawOutput, isCodexBackedCli(cli), cli === "agy");
-    this.chromeCache = { raw: this.rawOutput, slice };
-    return slice;
+  /** The capture as the agent's CLI draws it, so the view slices the right input box. */
+  private syncCli(): void {
+    this.view.cli = metadataCliOrClaude(this.agent?.meta.model);
   }
 
   /**
-   * Word-wrap the transcript to `width`. When trimInputSeparator is set we wrap
-   * the chrome-sliced transcript (input box removed on the logical lines first);
-   * otherwise we wrap the full capture. Reuses the memoized result when neither
-   * the (sliced) raw nor the width changed. Word-wrap (break at spaces,
-   * hard-wrap over-width tokens) renders the whole buffer at one consistent
-   * width.
+   * Word-wrap the transcript to `width`: the chrome-sliced transcript when
+   * trimInputSeparator is set, else the full capture. Reuses the memoized
+   * result when neither the (sliced) raw nor the width changed.
    */
   getWrapped(width: number): string[] {
-    const raw = this.trimInputSeparator ? this.chromeSlice().transcriptRaw : this.rawOutput;
-    return this.wrapCache.get(raw, width);
+    this.syncCli();
+    return this.view.wrapped(width, this.trimInputSeparator);
   }
 
   /** Reset state when switching agents */
   resetForAgent() {
-    this.rawOutput = "";
+    this.view.reset("");
     this.hasPolled = false;
     this.scrollBack = 0;
     this.clientAttached = false;
-    this.wrapCache.reset();
-    this.chromeCache = null;
     this.onReset?.();
   }
 
@@ -264,23 +248,17 @@ export class TmuxPaneComponent implements Component {
   }
 
   /**
-   * Pre-compute status lines from rawOutput without rendering.
-   * Extracts lines after the last ────────── separator in tmux output.
-   * Call before render() so the dashboard can account for statusLines height.
+   * Pre-compute status lines from rawOutput without rendering: the CLI's
+   * chrome below its input separator (Claude's status bar, or codex's status
+   * bar + prompt), each truncated to width, never wrapped (a wrapped status
+   * bar would spill onto rows the overlay didn't reserve). Call before
+   * render() so the dashboard can account for statusLines height.
    */
   parseStatusLines(width: number): void {
     this.statusLines = [];
     if (!this.trimInputSeparator || !this.rawOutput) return;
-
-    // Status lines are the CLI's chrome below the input separator (Claude's
-    // status bar, or codex's status bar + prompt). They are detected on the
-    // UNWRAPPED logical lines (chromeSlice) so a pinned-width separator doesn't
-    // wrap into many rows and mis-slice. Status lines are chrome: TRUNCATE each
-    // logical line to width — never word-wrap them (a wrapped status bar would
-    // spill onto extra rows the overlay didn't reserve).
-    this.statusLines = this.chromeSlice().statusLines.map(
-      (line) => closeOsc8(truncateToWidth(line, width, ""))
-    );
+    this.syncCli();
+    this.statusLines = this.view.statusLines(width);
   }
 
   render(width: number): string[] {
@@ -306,43 +284,17 @@ export class TmuxPaneComponent implements Component {
 
     // Show centered message when agent's tmux session is opened in an external terminal
     if (this.clientAttached && this.agent) {
-      const lines: string[] = [];
-      const midLine = Math.floor(this.displayHeight / 2);
-      const idText = `${DIM}${this.agent.id}${RESET}`;
-      const sessionText = `${DIM}${this.agent.meta.tmux_session}${RESET}`;
-      const msgText = `${DIM}[opened in terminal]${RESET}`;
-      for (let i = 0; i < this.displayHeight; i++) {
-        if (i === midLine - 1) {
-          const pad = Math.max(0, Math.floor((width - visibleWidth(idText)) / 2));
-          lines.push(truncateToWidth(" ".repeat(pad) + idText, width, ""));
-        } else if (i === midLine) {
-          const pad = Math.max(0, Math.floor((width - visibleWidth(sessionText)) / 2));
-          lines.push(truncateToWidth(" ".repeat(pad) + sessionText, width, ""));
-        } else if (i === midLine + 1) {
-          const pad = Math.max(0, Math.floor((width - visibleWidth(msgText)) / 2));
-          lines.push(truncateToWidth(" ".repeat(pad) + msgText, width, ""));
-        } else {
-          lines.push("");
-        }
-      }
-      return lines;
+      return openedInTerminalPanel(width, this.displayHeight, this.agent.id, this.agent.meta.tmux_session);
     }
 
     // Graceful display for stopped/orphaned agents (no tmux session)
     if (this.hasPolled && !this.rawOutput && this.agent) {
-      const stateColor = getStateColors()[this.agent.state] ?? getStateColors().unknown;
-      const lines = [
-        truncateToWidth(`${BOLD}${this.agent.id}${RESET}`, width, ""),
-        truncateToWidth(`${stateColor}${this.agent.state}${RESET}`, width, ""),
-        "",
-        truncateToWidth(`${DIM}No active tmux session${RESET}`, width, ""),
-      ];
-      if (this.agent.state === "stopped") {
-        lines.push(truncateToWidth(`${DIM}Agent has stopped or been archived.${RESET}`, width, ""));
-      } else {
-        lines.push(truncateToWidth(`${DIM}Session: ${this.agent.meta.tmux_session}${RESET}`, width, ""));
-      }
-      return padLines(lines, this.displayHeight);
+      return noSessionPanel(width, this.displayHeight, {
+        id: this.agent.id,
+        state: this.agent.state,
+        stateColor: getStateColors()[this.agent.state] ?? getStateColors().unknown!,
+        detail: `Session: ${this.agent.meta.tmux_session}`,
+      });
     }
 
     if (!this.rawOutput && this.agent) {
@@ -352,39 +304,16 @@ export class TmuxPaneComponent implements Component {
       ], this.displayHeight);
     }
 
-    // Word-wrap the transcript to pane width (memoized). getWrapped already
-    // returns the chrome-SLICED transcript when trimInputSeparator is set — the
-    // CLI's input box is removed on the UNWRAPPED logical lines first
-    // (chromeSlice), so wrapping never sees the input separators and there is no
-    // per-width re-slice to do here. rawOutput is tmux -J output (soft-wrapped
-    // continuation rows already rejoined), so this is the single place the whole
-    // transcript gets word-wrapped to the current width.
-    const wrapped = this.getWrapped(width);
-
-    // Clamp scrollBack to valid range
-    const maxScrollBack = Math.max(0, wrapped.length - this.displayHeight);
-    if (this.scrollBack > maxScrollBack) {
-      this.scrollBack = maxScrollBack;
-    }
-
-    // Slice visible window from the bottom.
-    const contentHeight = this.scrollBack > 0 ? this.displayHeight - 1 : this.displayHeight;
-    const end = wrapped.length - this.scrollBack;
-    const start = Math.max(0, end - contentHeight);
-    const visible = wrapped.slice(start, end);
-
-    const lines = visible.map((line) => truncateToWidth(line, width, ""));
-
-    // Append scroll indicator when scrolled back
-    if (this.scrollBack > 0) {
-      lines.push(truncateToWidth(
-        `${DIM}── ↓ ${this.scrollBack} lines below ──${RESET}`,
-        width,
-        ""
-      ));
-    }
-
-    return padLines(lines, this.displayHeight);
+    // rawOutput is tmux -J output (soft-wrapped continuation rows already
+    // rejoined), so the view's wrap is the single place the whole transcript
+    // gets word-wrapped to the current width. The stored offset is clamped to
+    // what this output can show.
+    this.syncCli();
+    const body = this.view.body({
+      width, height: this.displayHeight, scrollBack: this.scrollBack, trimChrome: this.trimInputSeparator,
+    });
+    this.scrollBack = body.offset;
+    return body.lines;
   }
 }
 
@@ -4310,9 +4239,7 @@ export class DashboardComponent implements Component {
       const inputFieldHeight = showCoordInput ? this.coordinatorInputField.getHeight(mainWidth) + statusLinesCount : 0;
       this.coordinatorPane.displayHeight = Math.max(0, availableHeight - inputFieldHeight);
       // Match tmuxPane: only capture as much scrollback as the pane will actually render.
-      this.coordinatorPoller.setLines(
-        Math.max(200, this.coordinatorPane.displayHeight + this.coordinatorPane.scrollBack + 10)
-      );
+      this.coordinatorPoller.setLines(captureBudget(this.coordinatorPane.displayHeight, this.coordinatorPane.scrollBack));
 
       const tmuxLines = this.coordinatorPane.render(mainWidth);
 
@@ -4390,21 +4317,17 @@ export class DashboardComponent implements Component {
       const inputFieldHeight = showInputField ? this.inputField.getHeight(leftW) + statusLinesCount : 0;
       this.tmuxPane.displayHeight = showInputField ? availableHeight - inputFieldHeight : availableHeight;
       this.rightPane.displayHeight = availableHeight;
-      // Cap tmux capture-pane scrollback to what's actually visible (+10 padding
-      // for trimInputSeparator). Keeps a 200-line floor so parseStatusLines
-      // separator detection always has plenty of context.
-      this.tmuxPoller.setLines(
-        Math.max(200, this.tmuxPane.displayHeight + this.tmuxPane.scrollBack + 10)
-      );
+      // Cap tmux capture-pane scrollback to what's actually visible (captureBudget:
+      // +10 for trimInputSeparator, and a 200-line floor so parseStatusLines
+      // separator detection always has plenty of context).
+      this.tmuxPoller.setLines(captureBudget(this.tmuxPane.displayHeight, this.tmuxPane.scrollBack));
       // Per-repo coordinator capture: size scrollback to the coordinator
       // section's height in REPO mode. The section renders within the
       // full-main-width REPO view (vertical split: repo info on top,
       // coordinator tmux on bottom).
       if (this.rightPane.repoCoordinatorAgent) {
         const { coordinatorHeight } = this.rightPane.computeRepoCoordinatorSplit();
-        this.repoCoordinatorPoller.setLines(
-          Math.max(200, coordinatorHeight + this.rightPane.repoCoordinatorScrollBack + 10)
-        );
+        this.repoCoordinatorPoller.setLines(captureBudget(coordinatorHeight, this.rightPane.repoCoordinatorScrollBack));
       }
       this.splitPane.fullWidth = isFullWidth;
       const splitLines = this.splitPane.render(mainWidth);

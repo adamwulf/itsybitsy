@@ -103,6 +103,11 @@ export class CaptureView {
   /**
    * The scroll window: the newest rows, or older ones when scrolled back,
    * with `── ↓ N lines below ──` on the last row above the error line.
+   *
+   * Top-pinned, the arithmetic is the center pane's as it has always been,
+   * including a height below zero: the dashboard gives the center pane one
+   * when the CLI's status lines outnumber the rows (a long `/` menu), and the
+   * rows that come out are what SplitPane and the input overlay place.
    */
   body(options: CaptureBodyOptions): CaptureBody {
     const { width, height, scrollBack, trimChrome, pin = "top", error = null } = options;
@@ -115,18 +120,16 @@ export class CaptureView {
     const room = height - (error === null ? 0 : 1);
     const maxOffset = Math.max(0, rows.length - room);
     const offset = Math.min(scrollBack, maxOffset);
-    const lines: string[] = [];
-    if (room > 0) {
-      const shown = offset > 0 ? room - 1 : room;
-      const end = rows.length - offset;
-      for (const row of rows.slice(Math.max(0, end - shown), end)) lines.push(truncateToWidth(row, width, ""));
-      if (offset > 0) lines.push(truncateToWidth(`${DIM}── ↓ ${offset} lines below ──${RESET}`, width, ""));
-      const pad = room - lines.length;
-      if (pin === "bottom") lines.unshift(...Array<string>(pad).fill(" "));
-      else lines.push(...Array<string>(pad).fill(""));
-    }
-    if (error !== null && height > 0) lines.push(captureErrorLine(error, width));
-    return { lines, offset, maxOffset };
+    const shown = offset > 0 ? room - 1 : room;
+    const end = rows.length - offset;
+    // Below one row, `end` can be negative, and slice() then counts it from the end.
+    const lines = rows.slice(Math.max(0, end - shown), end).map((row) => truncateToWidth(row, width, ""));
+    if (offset > 0) lines.push(truncateToWidth(`${DIM}── ↓ ${offset} lines below ──${RESET}`, width, ""));
+    const body = pin === "bottom"
+      ? [...Array<string>(Math.max(0, room - lines.length)).fill(" "), ...lines]
+      : padLines(lines, room);
+    if (error !== null && height > 0) body.push(captureErrorLine(error, width));
+    return { lines: body, offset, maxOffset };
   }
 }
 

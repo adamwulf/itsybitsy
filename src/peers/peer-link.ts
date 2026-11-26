@@ -226,8 +226,17 @@ function sanitizePane(text: string): string {
   return linkifyMessageUrls(keepAllowedLinks(expandTabs(text)));
 }
 
-/** Budget the encoded JSON (including escaped newlines, link escapes and UTF-8). */
+/**
+ * Budget the encoded JSON (including escaped newlines, link escapes and UTF-8).
+ * The reply shape is checked here, not only by the providers' types: `text`
+ * is a string, or null on an `agent-pane` reply (no live session). Anything
+ * else throws, and the handler answers with an error reply, as for a failed
+ * capture.
+ */
 function encodePane(op: PeerPaneTarget["op"], pane: PeerPane): Uint8Array {
+  if (typeof pane.text !== "string" && !(pane.text === null && op === "agent-pane")) {
+    throw new Error(op === "coordinator-pane" ? "Coordinator capture failed" : "Agent capture failed");
+  }
   const state = cleanRemoteText(pane.state);
   if (pane.text === null) return encodeJson({ op, state, text: null });
   const encode = (text: string) => encodeJson({ op, state, text });

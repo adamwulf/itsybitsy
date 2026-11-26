@@ -43,6 +43,7 @@ import {
   summaryExcerpt,
   toRemoteAgents,
   peerSnapshot,
+  type PeerPane,
   type PeerSnapshot,
   type PeerResponderDeps,
   type RemoteAgent,
@@ -1355,6 +1356,22 @@ describe("agent-pane", () => {
     await expect(requestPane(link.a, requested, 200)).rejects.toThrow(new PeerProtocolError(`malformed ${requested.op} reply`));
     await responder;
     link.a.close(PEER_CLOSE.done, "done");
+  });
+
+  test("the responder answers a coordinator provider's null text, or any text that is not a string, with an error reply", async () => {
+    // The providers' types rule these out; the responder checks the shape itself.
+    const captureCoordinator = mock(async (_lines: number) => ({ state: "running", text: null }) as unknown as { state: string; text: string });
+    const captureAgent = mock(async (_repo: string, _id: string, _lines: number) => ({ state: "running", text: 42 }) as unknown as PeerPane);
+    const side = serve({ captureCoordinator, captureAgent });
+    try {
+      expect(decodeText(await rawRequest(side.a, encode({ op: "coordinator-pane", lines: 200 }))))
+        .toEqual({ op: "error", reason: "Coordinator capture failed" });
+      await expect(requestPane(side.a, { op: "coordinator-pane" }, 200)).rejects.toThrow("Coordinator capture failed");
+      expect(decodeText(await rawRequest(side.a, encode({ ...target, lines: 200 }))))
+        .toEqual({ op: "error", reason: "Agent capture failed" });
+      expect(captureCoordinator).toHaveBeenCalledTimes(2);
+      expect(captureAgent).toHaveBeenCalledTimes(1);
+    } finally { side.a.close(0, "done"); }
   });
 
   test.each([[-1, 200], [813, 813], [5001, 5000]])("clamps both incoming pane requests at %i lines", async (lines, expected) => {

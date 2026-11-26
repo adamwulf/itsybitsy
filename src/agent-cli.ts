@@ -113,6 +113,16 @@ export function metadataCli(model: unknown): AgentCli | undefined {
 }
 
 /**
+ * The CLI to treat an agent as when its behavior depends on the CLI: which
+ * input box the dashboard slices off a capture, which state parser reads a
+ * snapshot, and whether the watchdog runs its Claude-only recovery. Absent,
+ * bare and unparseable models are Claude.
+ */
+export function metadataCliOrClaude(model: unknown): AgentCli {
+  return metadataCli(model) ?? "claude";
+}
+
+/**
  * Human-readable name of the CLI program an agent runs, for display (the info
  * panel's process stoplight). `fugu` is Codex-backed, so its process is Codex.
  */

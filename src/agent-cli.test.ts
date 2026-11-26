@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test";
-import { kernelSandboxStatus, resolveCli, isCodexModel, parseModel, mapEffortForCodex, mapEffortForAgy, agySlugHasEffort, isAgyDefaultModel, AGY_DEFAULT_MODEL, KNOWN_CLIS, type AgentCli } from "./agent-cli";
+import { kernelSandboxStatus, metadataCliOrClaude, resolveCli, isCodexModel, parseModel, mapEffortForCodex, mapEffortForAgy, agySlugHasEffort, isAgyDefaultModel, AGY_DEFAULT_MODEL, KNOWN_CLIS, type AgentCli } from "./agent-cli";
 
 describe("parseModel", () => {
   describe("split on first colon, model is greedy-to-end (SPEC §5.1)", () => {
@@ -414,5 +414,50 @@ describe("kernelSandboxStatus", () => {
   });
   test("the global coordinator remains disabled", () => {
     expect(kernelSandboxStatus({ id: "@system", model: "claude:opus" })).toBe("disabled");
+  });
+});
+
+describe("metadataCliOrClaude", () => {
+  // The decision the six replaced copies made (classifyAgentCli in watchdog.ts
+  // and agent-actions.ts; the dashboard and per-repo coordinator pane's Codex
+  // and agy checks): parseModel's CLI, or Claude when the model is absent or
+  // parseModel throws.
+  function replacedDecision(model: string | null | undefined): AgentCli {
+    if (!model) return "claude";
+    try {
+      return parseModel(model).cli;
+    } catch {
+      return "claude";
+    }
+  }
+
+  const cases: Array<[string, string | null | undefined, AgentCli]> = [
+    ["absent", undefined, "claude"],
+    ["absent", null, "claude"],
+    ["absent", "", "claude"],
+    ["absent", "null", "claude"],
+    ["bare", "sonnet", "claude"],
+    ["bare", "opus", "claude"],
+    ["bare", "claude-opus-4-7", "claude"],
+    ["bare", "unknown", "claude"],
+    ["qualified", "claude:opus", "claude"],
+    ["qualified", "codex:gpt-5.1-codex", "codex"],
+    ["qualified", "fugu:fugu-ultra", "fugu"],
+    ["qualified", "agy:default", "agy"],
+    ["qualified", " Codex :o3", "codex"],
+    ["qualified", "claude:weird:value", "claude"],
+    ["unparseable", "gemini:foo", "claude"],
+    ["unparseable", "1bad:x", "claude"],
+    ["unparseable", ":opus", "claude"],
+    ["unparseable", "has space", "claude"],
+  ];
+
+  test.each(cases)("%s model %p is %s, as the replaced copies decided", (_kind, model, cli) => {
+    expect(metadataCliOrClaude(model)).toBe(cli);
+    expect(metadataCliOrClaude(model)).toBe(replacedDecision(model));
+  });
+
+  test("a model that is not a string is Claude", () => {
+    for (const model of [42, {}, ["codex:o3"], true]) expect(metadataCliOrClaude(model)).toBe("claude");
   });
 });

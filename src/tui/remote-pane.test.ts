@@ -348,3 +348,12 @@ test("the no-session panel colors a peer's state by its own entry only", async (
   expect(stateRow).not.toContain("function");
   select(null);
 });
+
+test("before the first reply a remote agent waits with a local agent's text, a peer coordinator with the local coordinator's", () => {
+  const { pane, select } = remotePane(() => new Promise<PeerPane>(() => {}));
+  select({ peerId: "A", target: { op: "agent-pane", repo: "app", id: "worker" } });
+  expect(pane.render(40, 2).map(stripAnsi)).toEqual(["Waiting for tmux output...", ""]);
+  select({ peerId: "A", target: { op: "coordinator-pane" } });
+  expect(pane.render(40, 2).map(stripAnsi)).toEqual(["Waiting for output...", ""]);
+  select(null);
+});

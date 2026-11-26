@@ -106,7 +106,9 @@ export class RemotePane {
       return this.error === null ? panel : [...panel, captureErrorLine(this.error, width)];
     }
     if (this.view.raw === null && this.error === null) {
-      return padLines([truncateToWidth(`${DIM}Waiting for output…${RESET}`, width, "")], height);
+      // The local panes' text: an agent's tmux pane, or the system coordinator's.
+      const waiting = this.agentId !== null ? "Waiting for tmux output..." : "Waiting for output...";
+      return padLines([truncateToWidth(`${DIM}${waiting}${RESET}`, width, "")], height);
     }
     // As on a local agent's tmux pane: scrolled back, the last row above the
     // error line says how many lines are below.

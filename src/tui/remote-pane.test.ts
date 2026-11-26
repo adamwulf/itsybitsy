@@ -1,9 +1,10 @@
-import { expect, mock, test } from "bun:test";
+import { describe, expect, mock, test } from "bun:test";
 import { RemotePane } from "./remote-pane";
 import { PeerPanePoller } from "./peer-pane-poller";
-import { createFakeClock } from "../peers/test-pair-transport";
+import { createFakeClock, createMemoryLink } from "../peers/test-pair-transport";
 import { stripAnsi } from "../parse-state";
-import type { PeerPane, PeerPaneTarget } from "../peers/peer-link";
+import { requestPane, serveTrustedConnection, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
+import { waitFor } from "../test-utils";
 
 type Fetch = (peerId: string, target: PeerPaneTarget, lines: number) => Promise<PeerPane>;
 type Every = (ms: number, tick: () => void) => () => void;
@@ -174,4 +175,138 @@ test("switching from the coordinator to an agent on the same peer discards the o
   expect(fetch.mock.calls[1]).toEqual(["B", agent, 260]);
   expect(pane.render(40, 250)).toContain("current worker");
   select(null);
+});
+
+describe("larger captures", () => {
+  const agent = { op: "agent-pane", repo: "app", id: "worker" } as const;
+  /** The newest `lines` of a peer history of `count` numbered lines, as `capture-pane -S -<lines>` returns them. */
+  const history = (count: number, lines: number, pad = 0) => {
+    const first = count - Math.min(lines, count) + 1;
+    return Array.from({ length: count - first + 1 }, (_, i) => `history ${first + i}`.padEnd(pad, "x")).join("\n");
+  };
+  const rowsOf = (first: number, last: number) => Array.from({ length: last - first + 1 }, (_, i) => `history ${first + i}`);
+
+  /** Reads through a real responder and dialer over a memory link: both ends clamp, and the responder trims with encodePane. */
+  function linked(text: (lines: number) => string) {
+    const link = createMemoryLink("a1".repeat(32), "b2".repeat(32));
+    const asked: number[] = [];
+    void serveTrustedConnection(link.b, {
+      setTimer: (ms, fn) => { const t = setTimeout(fn, ms); return () => clearTimeout(t); },
+      peerName: async () => "Alice",
+      snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+      paneReaders: new Set(),
+      captureAgent: async (_repo, _id, lines) => { asked.push(lines); return { state: "running", text: text(lines) }; },
+      log: () => {},
+    });
+    const replies: PeerPane[] = [];
+    const fetch: Fetch = async (_peer, target, lines) => {
+      const pane = await requestPane(link.a, target, lines);
+      replies.push(pane);
+      return pane;
+    };
+    return { fetch, asked, replies, close: () => link.a.close(0, "done") };
+  }
+
+  test("scrolling back past the capture reads a larger one at once, one read per peer; until it arrives the shown offset is clamped to the capture at hand", async () => {
+    const replies: { lines: number; reply: ReturnType<typeof Promise.withResolvers<PeerPane>> }[] = [];
+    const fetch = mock((_peer: string, _target: PeerPaneTarget, lines: number) => {
+      const reply = Promise.withResolvers<PeerPane>();
+      replies.push({ lines, reply });
+      return reply.promise;
+    });
+    const { pane, poller, select } = remotePane(fetch);
+    const screen = () => pane.render(40, 10).map(stripAnsi);
+    pane.render(40, 10);
+    select({ peerId: "A", target: agent });
+    expect(replies.map(r => r.lines)).toEqual([200]);
+    replies[0]!.reply.resolve({ state: "running", text: history(1000, 200) });
+    await Promise.resolve();
+    expect(screen()).toEqual(rowsOf(991, 1000));
+
+    // What the dashboard does on `;`: scroll, then size the next read. No tick is needed.
+    pane.scroll(500);
+    poller.setLines(pane.captureLines());
+    expect(replies.map(r => r.lines)).toEqual([200, 520]);
+    // Before the larger capture arrives: the top of the 200 lines at hand.
+    expect(screen()).toEqual([...rowsOf(802, 810), "── ↓ 190 lines below ──"]);
+    replies[1]!.reply.resolve({ state: "running", text: history(1000, 520) });
+    await Promise.resolve();
+    // After: the offset that was asked for.
+    expect(screen()).toEqual([...rowsOf(492, 500), "── ↓ 500 lines below ──"]);
+
+    // A count changed while the peer's read is out waits for it, then reads at once.
+    pane.scroll(100);
+    poller.setLines(pane.captureLines());
+    pane.scroll(100);
+    poller.setLines(pane.captureLines());
+    expect(replies.map(r => r.lines)).toEqual([200, 520, 620]);
+    replies[2]!.reply.resolve({ state: "running", text: history(1000, 620) });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(replies.map(r => r.lines)).toEqual([200, 520, 620, 720]);
+    select(null);
+  });
+
+  test("a resize while scrolled back keeps the requested offset and reads the new height's budget at once", async () => {
+    const fetch = mock(async (_peer: string, _target: PeerPaneTarget, lines: number) => ({ state: "running", text: history(1000, lines) }));
+    const { pane, poller, select } = remotePane(fetch);
+    pane.render(40, 10);
+    select({ peerId: "A", target: agent });
+    pane.scroll(300);
+    poller.setLines(pane.captureLines());
+    await Bun.sleep(0);
+    expect(pane.render(40, 10).map(stripAnsi).at(-1)).toBe("── ↓ 300 lines below ──");
+    // Taller: the 320 lines at hand allow 290 rows below at 30 rows...
+    expect(pane.render(40, 30).map(stripAnsi).slice(-2)).toEqual(["history 710", "── ↓ 290 lines below ──"]);
+    // ...so the new height's budget (30 + 300 + 10) is read at once, and the offset asked for returns.
+    poller.setLines(pane.captureLines());
+    expect(fetch.mock.calls.at(-1)![2]).toBe(340);
+    await Bun.sleep(0);
+    expect(pane.render(40, 30).map(stripAnsi).slice(-2)).toEqual(["history 700", "── ↓ 300 lines below ──"]);
+    // Narrower: each line still fits one row, so the offset holds.
+    expect(pane.render(12, 30).map(stripAnsi).at(-1)).toBe("── ↓ 300 lin");
+    select(null);
+  });
+
+  test("the wire caps a read at 5,000 lines: scrolled further, the pane shows the top of that capture and scrolls down from what it shows", async () => {
+    const peer = linked(lines => history(9_000, lines));
+    try {
+      const { pane, poller, select } = remotePane(peer.fetch);
+      pane.render(40, 10);
+      select({ peerId: "A", target: agent });
+      pane.scroll(6_000);
+      poller.setLines(pane.captureLines());
+      await waitFor(() => peer.replies.length === 2);
+      // 10 + 6,000 + 10 lines were wanted; both ends clamp the request.
+      expect(peer.asked).toEqual([200, 5_000]);
+      expect(pane.render(40, 10).map(stripAnsi)).toEqual([...rowsOf(4_002, 4_010), "── ↓ 4990 lines below ──"]);
+      pane.scroll(-1);
+      expect(pane.render(40, 10).map(stripAnsi).at(-1)).toBe("── ↓ 4989 lines below ──");
+      select(null);
+    } finally { peer.close(); }
+  });
+
+  test("a reply trimmed by encodePane's byte cap shows from its oldest kept line, and scrolling down starts there", async () => {
+    // 5,000 lines of 300 columns are over the 1 MiB reply cap: the responder keeps the newest lines that fit.
+    const peer = linked(lines => history(5_000, lines, 300));
+    try {
+      const { pane, poller, select } = remotePane(peer.fetch);
+      pane.render(400, 10);
+      select({ peerId: "A", target: agent });
+      pane.scroll(4_990);
+      poller.setLines(pane.captureLines());
+      await waitFor(() => peer.replies.length === 2);
+      const kept = peer.replies[1]!.text!.split("\n");
+      expect(kept.length).toBeLessThan(5_000);
+      expect(kept.at(-1)).toStartWith("history 5000x");
+      const oldest = 5_000 - kept.length + 1;
+      expect(kept[0]).toStartWith(`history ${oldest}x`);
+      const shown = pane.render(400, 10).map(stripAnsi);
+      expect(shown[0]).toStartWith(`history ${oldest + 1}x`);
+      expect(shown.at(-1)).toBe(`── ↓ ${kept.length - 10} lines below ──`);
+      pane.scroll(-1);
+      expect(pane.render(400, 10).map(stripAnsi).at(-1)).toBe(`── ↓ ${kept.length - 11} lines below ──`);
+      select(null);
+    } finally { peer.close(); }
+  });
 });

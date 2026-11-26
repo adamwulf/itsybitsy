@@ -62,9 +62,16 @@ export class PeerPanePoller {
     tick();
   }
 
-  /** Lines of history the next read requests, clamped to the wire's 200–5,000. */
+  /**
+   * Lines of history to request, clamped to the wire's 200–5,000. A changed
+   * count reads at once, as TmuxPoller.setLines does, or as soon as the
+   * peer's read slot frees.
+   */
   setLines(lines: number): void {
-    this.lines = clampPaneLines(lines);
+    const clamped = clampPaneLines(lines);
+    if (clamped === this.lines) return;
+    this.lines = clamped;
+    if (this.source) void this.poll(this.source);
   }
 
   /**
@@ -81,8 +88,9 @@ export class PeerPanePoller {
     const id = source.peerId;
     if (this.source !== source || this.inFlight.has(id)) return;
     this.inFlight.add(id);
+    const lines = this.lines;
     try {
-      const pane = await this.fetch(id, source.target, this.lines);
+      const pane = await this.fetch(id, source.target, lines);
       if (source !== this.source) return;
       this.deliver({ kind: "output", text: pane.text }, () => this.events.onOutput(pane));
     } catch (err) {
@@ -91,9 +99,9 @@ export class PeerPanePoller {
       this.deliver({ kind: "error", message }, () => this.events.onError(message));
     } finally {
       this.inFlight.delete(id);
-      // Another pane on this peer may have waited for the slot.
+      // Another pane on this peer, or a new line count, may have waited for the slot.
       const current = this.source;
-      if (current?.peerId === id && current !== source) void this.poll(current);
+      if (current?.peerId === id && (current !== source || this.lines !== lines)) void this.poll(current);
     }
   }
 

@@ -45,7 +45,10 @@ import type { PeerLinkState } from "../peers/poller";
 import { remoteTerminalSession, remoteTerminalSessionFor, terminalWindowCtx } from "../peers/terminal-window";
 import { peerEntryKey } from "./peer-repos";
 import { keyOf as treeKeyOf, selectById } from "./test-tree-keys";
-import { MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT, isRemoteAllowedKey } from "./dashboard";
+import { MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT } from "./dashboard";
+import { footerHints, footerShows, rowAllowsKey } from "./action-table";
+import { remoteAgentHandle } from "./agent-handle";
+import { remoteRowAccess } from "./row-access";
 import { BOLD, DIM, GREEN, ITALIC, RED, RESET, REVERSE, YELLOW } from "./colors";
 import { setSandboxedProcessOverride } from "../sandbox-detect";
 import { getStateColors } from "./color-scheme";
@@ -11204,7 +11207,7 @@ describe("Unified peer repos in the Agents tree", () => {
     expect(stripAnsi(dashboard.infoPanel.render(60).join("\n"))).toContain("Machine: Laptop C · offline");
     const permittedAscii = new Set([..."jkJK123V@?/I;ls.ahATEH", "\t", "\x03"]);
     const ascii = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
-    for (const key of permittedAscii) expect(dashboard.refuseOnRemoteRow(key)).toBe(false);
+    for (const key of permittedAscii) expect(dashboard.refuseKey(key)).toBe(false);
     const refused = new Set([
       ...ascii.filter(key => !permittedAscii.has(key)),
       "i", " ", "\r", "edit these notes", "x", "!", "R", "P", "r", "m", "N",
@@ -12658,8 +12661,8 @@ describe("Unified peer repos in the Agents tree", () => {
 
     // A remote coordinator stays read-only.
     const row = dashboard.agentTree.selectedRemote!;
-    expect(isRemoteAllowedKey("b", row)).toBe(true);
-    expect(row.kind === "remote-agent" && isRemoteAllowedKey("b", { ...row, remote: { ...row.remote, agentType: "repo-coordinator" } })).toBe(false);
+    expect(rowAllowsKey(dashboard, "b")).toBe(true);
+    expect(row.kind === "remote-agent" && rowAllowsKey(dashboard, "b", remoteAgentHandle(dashboard, { ...row, remote: { ...row.remote, agentType: "repo-coordinator" } }))).toBe(false);
   });
 
   test("P on a remote agent its peer reports stopped is refused without asking the peer", () => {
@@ -12945,7 +12948,7 @@ describe("Unified peer repos in the Agents tree", () => {
     await waitFor(() => dashboard.notice === "No changes to show — diff is empty");
     expect(service.fetchAgentDiff.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
     selectByKey(dashboard, repoKey("other-repo"));
-    expect(dashboard.refuseOnRemoteRow("o")).toBe(true);
+    expect(dashboard.refuseKey("o")).toBe(true);
   });
 
   test("remote o passes the merge base to the tool and retains its fresh checkout after the launcher exits", async () => {
@@ -13785,8 +13788,7 @@ describe("Unified peer repos in the Agents tree", () => {
       .filter((name) => typeof (agentActions as Record<string, unknown>)[name] === "function")
       .map((name) => spyOn(agentActions as Record<string, any>, name).mockImplementation(() => undefined));
     try {
-      const header = dashboard.agentTree.selectedRemote!;
-      for (const k of Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)).filter((k) => k !== "c" && !isRemoteAllowedKey(k, header))) {
+      for (const k of Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)).filter((k) => k !== "c" && !rowAllowsKey(dashboard, k))) {
         resetNotice(dashboard);
         dashboard.handleInput(k);
         expect(dashboard.notice).toBe(REMOTE_READ_ONLY_NOTICE);
@@ -13855,20 +13857,24 @@ describe("Unified peer repos in the Agents tree", () => {
 
     selectByKey(dashboard, WORKER_KEY);
     const text = footer();
-    const shown = [";/l: scroll", "j/k: select", "J/K: repo", "p/n: pane", "1/2/3: tab", "V: filter", "[ ] { }: resize", "@: jump", "/: commands", "?: help", "I: peers tab", "C: terminal"];
+    const shown = [";/l: scroll", "j/k: select", "J/K: repo", "p/n: pane", "@: jump", "/: commands", "?: help"];
     for (const hint of shown) expect(text).toContain(hint);
     // Nothing is cut at the narrowest width the dashboard draws.
     const narrow = ((dashboard as any).statusBar.render(MIN_TERMINAL_WIDTH) as string[]).map(stripAnsi).join("\n");
-    for (const hint of ["C: terminal", ".: favorite", "s: send"]) expect(narrow).toContain(hint);
+    for (const hint of ["s: send", "x: retire"]) expect(narrow).toContain(hint);
     expect(text).toContain("s: send");
-    for (const hint of [".: favorite", "o: diff", "m: merge", "x: retire", "R/P: resume/pause", "q: questions"]) expect(text).toContain(hint);
-    // The global dialogs come last on the row, after the row's own actions.
+    for (const hint of ["m: merge", "x: retire", "q: questions"]) expect(text).toContain(hint);
+    // The remote footer is the local footer filtered by capability, in the
+    // local order. The keys the local footer does not list stay in `?` help.
     const wide = ((dashboard as any).statusBar.render(240) as string[]).map(stripAnsi).join("\n");
-    expect(wide).toMatch(/\.: favorite +a: new agent +h: setup/);
-    // A global hint that does not fit whole is left out, never cut in half.
+    expect(wide).toMatch(/a: new agent +\?: help +h: setup +x: retire/);
+    for (const hint of ["1/2/3: tab", "V: filter", "[ ] { }: resize", "I: peers tab", "C: terminal", "o: diff", "R/P: resume/pause", ".: favorite"]) {
+      expect(wide).not.toContain(hint);
+    }
+    // The row ends with the row's own action, as a local agent's does.
     for (const cols of [MIN_TERMINAL_WIDTH, 150, 158]) {
       const row2 = stripAnsi(((dashboard as any).statusBar.render(cols) as string[])[1]!).trimEnd();
-      expect(row2).toMatch(/(\.: favorite|a: new agent|h: setup)$/);
+      expect(row2).toMatch(/x: retire$/);
     }
     // Nor does one push the version on the right out of the row.
     (dashboard as any).statusBar.version = "0.1.0";
@@ -13887,21 +13893,51 @@ describe("Unified peer repos in the Agents tree", () => {
     }
     // Every key the remote footer names is one the guard allows.
     for (const key of ["j", "k", "J", "K", "p", "n", "1", "2", "3", "[", "]", "{", "}", "@", "/", "?", "I", "a", "h"]) {
-      expect(isRemoteAllowedKey(key)).toBe(true);
+      expect(rowAllowsKey(dashboard, key, remoteRowAccess([]))).toBe(true);
     }
-    expect(isRemoteAllowedKey("q", dashboard.agentTree.selectedRemote!)).toBe(true);
+    expect(rowAllowsKey(dashboard, "q")).toBe(true);
 
     selectByKey(dashboard, repoKey("itsybitsy"));
-    expect(footer()).toContain(".: pin");
+    expect(footer()).not.toContain(".: pin");
     expect(footer()).not.toContain("q: questions");
-    expect(isRemoteAllowedKey("q", dashboard.agentTree.selectedRemote!)).toBe(false);
-    // A remote-only header adds the two keys it alone takes.
+    expect(rowAllowsKey(dashboard, "q")).toBe(false);
+    // A remote-only header has the header layout, with Clone here, the key it alone takes.
     for (const hint of ["a: new agent", "c: clone here"]) expect(footer()).toContain(hint);
     expect(footer()).not.toContain("s: send");
     for (let i = 0; i < 20 && dashboard.selectedAgent !== local; i++) dashboard.handleInput("k");
     expect(footer()).toContain("s: send");
     expect(footer()).not.toContain("C: terminal");
     expect(footer()).not.toContain("c: clone here");
+  });
+
+  test("each remote row's footer is the local footer of its layout without the keys the row refuses", () => {
+    const { dashboard } = setup();
+    dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
+    const footer = () => ((dashboard as any).statusBar.render(WIDTH) as string[]).map((row) => stripAnsi(row).replace(/^\d{2}:\d{2}  /, "HH:MM  "));
+    selectByKey(dashboard, PEER_B + "/@system");
+    expect(footer()).toEqual([
+      "j/k: select    J/K: repo    ;/l: scroll    s: send",
+      "HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup",
+    ]);
+    selectByKey(dashboard, WORKER_KEY);
+    expect(footer()).toEqual([
+      "j/k: select    J/K: repo    ;/l: scroll    p/n: pane    q: questions    s: send    m: merge",
+      "HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    x: retire",
+    ]);
+    // A remote repo coordinator has no merge or retire.
+    const worker = dashboard.agentTree.selectedRemote!;
+    if (worker.kind !== "remote-agent") throw new Error("expected a remote agent");
+    const repoCoordinator = remoteAgentHandle(dashboard, { ...worker, remote: { ...worker.remote, agentType: "repo-coordinator" } });
+    expect(footerHints("agent", (action) => footerShows(dashboard, repoCoordinator, action), { pendingQuestions: 0, hasResolvableWarnings: true })).toEqual([
+      ["j/k: select", "J/K: repo", ";/l: scroll", "p/n: pane", "q: questions", "s: send"],
+      ["@: jump", "/: commands", "a: new agent", "?: help", "h: setup"],
+    ]);
+    selectByKey(dashboard, repoKey("itsybitsy"));
+    (dashboard as any).statusBar.hasResolvableWarnings = true;
+    expect(footer()).toEqual([
+      "j/k: select    J/K: repo    p/n: pane",
+      "HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    A: add repo    c: clone here",
+    ]);
   });
 
   test("C on a remote agent opens a local tmux session running ib peer attach on it; a remote repo header refuses C", async () => {

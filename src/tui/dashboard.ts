@@ -76,7 +76,7 @@ import { InjectionContext } from "../types";
 import { getStateColors, setupColorSchemeDetection } from "./color-scheme";
 import { installExitDrain, openTerminalOutput, sameTerminalAsStdout } from "./terminal-writer";
 import { WatchTerminal } from "./watch-terminal";
-import { AgentTreeComponent, nextRepoFilter, agentDisplayName } from "./agent-tree";
+import { AgentTreeComponent, nextRepoFilter } from "./agent-tree";
 import { TeamsTreeComponent, flattenTeamsTree } from "./teams-tree";
 import { ChannelPaneComponent } from "./channel-pane";
 import { TeamLogPaneComponent } from "./team-log-pane";
@@ -89,7 +89,7 @@ import type { DialogState } from "./dialog-handler";
 import {
   wrapTextareaLines, TEXTAREA_VISIBLE_HEIGHT, DIALOG_WIDTH, MULTI_SELECT_WIDTH, dialogTitleMaxWidth,
   handleDialogInput, syncNewAgentMachine, renderTextareaBlock, buildFolderBrowserContent, buildNewAgentFormContent,
-  PEERS_TAB, buildSetupContent, buildPermissionsEditorContent, buildMultiSelectContent,
+  buildSetupContent, buildPermissionsEditorContent, buildMultiSelectContent,
 } from "./dialog-handler";
 import {
   RightPaneComponent, colorizeDiff, colorizeLog,
@@ -135,7 +135,9 @@ import { PeerService, defaultPeerServiceDeps, type PeerServiceView } from "../pe
 import { localTerminalHost } from "../peers/terminal-host";
 import { remoteTerminalSessionFor } from "../peers/terminal-window";
 import { peerLinkStatus, type PeerLinkState } from "../peers/poller";
-import { peerEntryKey, remoteDisplayName, remoteMessageTarget, remoteTitle, type RemoteMessageEntry } from "./peer-repos";
+import { peerEntryKey, remoteMessageTarget, remoteTitle, type RemoteMessageEntry } from "./peer-repos";
+import { actionCapability, footerHints, footerShows, paletteActions, resolveKeyAction, type FooterLayout, type KeyAction } from "./action-table";
+import { localAgentHandle, selectedAgentHandle, selectedRowAccess } from "./agent-handle";
 
 // Re-export for test compatibility
 export { AgentTreeComponent, formatAgentRow } from "./agent-tree";
@@ -147,6 +149,7 @@ export type { FocusTarget } from "./focus";
 export { InputFieldComponent } from "./input-field";
 export { SystemDashboardComponent } from "./system-dashboard";
 export type { Selection } from "./selection";
+export { REMOTE_READ_ONLY_NOTICE } from "./row-access";
 
 const LEFT_WIDTH_STEP = 5;
 
@@ -437,24 +440,19 @@ class StatusBarComponent implements Component {
   codexUsage: UsageData | null = null;
   codexUsageError = false;
   version = "";
-  repoHeaderSelected = false;
+  /** The footer layout of the effective selection: "header" on a local or remote-only repo header. */
+  layout: FooterLayout = "agent";
   /**
-   * A remote row is selected (SPEC §20.5): the footer lists only keys
-   * the read-only guard allows (isRemoteAllowedKey), not the agent actions it
-   * would refuse.
+   * Whether the footer lists an action's hint (footerShows): the dashboard
+   * sets it, so the footer filters by the same capabilities the read-only
+   * guard checks (SPEC §20.5).
    */
-  remoteSelected = false;
-  remoteCoordinatorVisible = false;
-  remoteRepoSelected = false;
-  remoteAgentSelected = false;
+  shows: (action: KeyAction) => boolean = () => true;
   hasResolvableWarnings = false;
 
   invalidate(): void {}
 
   render(width: number): string[] {
-    const qLabel = this.pendingQuestions > 0
-      ? `q: questions (${this.pendingQuestions})`
-      : "q: questions";
     const errBadge = this.errorCount > 0
       ? `  ${BOLD}${RED}[${this.errorCount} errors]${RESET}${DIM}`
       : "";
@@ -468,32 +466,12 @@ class StatusBarComponent implements Component {
     const rightUsage = this.composeRight(geminiUsageStr, codexUsageStr);
     const row2Right = this.composeRight(rightUsage, versionStr ? `${DIM}${versionStr}${RESET}` : "");
 
-    let row1Left: string;
-    let row2Left: string;
-    if (this.remoteSelected) {
-      const markHint = this.remoteRepoSelected ? "    .: pin" : this.remoteAgentSelected ? "    .: favorite" : "";
-      // `q` works on every remote agent row, whatever its type (isRemoteAllowedKey).
-      const questionsHint = this.remoteRepoSelected || this.remoteCoordinatorVisible ? "" : `${qLabel}    `;
-      row1Left = `${DIM}j/k: select    J/K: repo    ${this.remoteRepoSelected ? "" : ";/l: scroll    "}${this.remoteCoordinatorVisible ? "" : "p/n: pane    "}${questionsHint}1/2/3: tab    V: filter${this.remoteCoordinatorVisible ? "" : "    [ ] { }: resize"}${this.remoteAgentSelected ? "    C: terminal" : ""}${errBadge}${RESET}`;
-      let row2 = `${DIM}${timeStr}  @: jump    /: commands    ?: help    I: peers tab${this.remoteAgentSelected ? "    o: diff    m: merge    x: retire    R/P: resume/pause" : ""}${this.remoteRepoSelected ? "    c: clone here" : "    s: send"}${markHint}`;
-      // `a` and `h` come last, and only whole: on a narrow terminal the row's
-      // own actions and the usage/version on the right matter more than the
-      // two global dialogs, and a hint cut in half is noise. The room kept
-      // for the right text is composeLine's minimum: a 2-column gap plus 1.
-      const rightRoom = row2Right ? visibleWidth(row2Right) + 3 : 0;
-      for (const hint of ["a: new agent", "h: setup"]) {
-        if (visibleWidth(`${row2}    ${hint}`) + rightRoom > width) break;
-        row2 += `    ${hint}`;
-      }
-      row2Left = `${row2}${RESET}`;
-    } else if (this.repoHeaderSelected) {
-      const fixHint = this.hasResolvableWarnings ? "    f: fix" : "";
-      row1Left = `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    ${qLabel}${errBadge}${RESET}`;
-      row2Left = `${DIM}${timeStr}  @: jump    /: commands    a: new agent    ?: help    h: setup    A: add repo${fixHint}${RESET}`;
-    } else {
-      row1Left = `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    ${qLabel}    s: send    m: merge${errBadge}${RESET}`;
-      row2Left = `${DIM}${timeStr}  @: jump    /: commands    a: new agent    ?: help    h: setup    x: retire${RESET}`;
-    }
+    // The hints come from the action table, filtered by the selected row's
+    // capabilities: a remote row's footer is the local footer of its layout
+    // without the keys it refuses (SPEC §20.5).
+    const [hints1, hints2] = footerHints(this.layout, this.shows, this);
+    const row1Left = `${DIM}${hints1.join("    ")}${errBadge}${RESET}`;
+    const row2Left = `${DIM}${timeStr}  ${hints2.join("    ")}${RESET}`;
 
     const row1 = this.composeLine(row1Left, claudeUsageStr, width);
     const row2 = this.composeLine(row2Left, row2Right, width);
@@ -696,55 +674,6 @@ class DialogOverlayComponent implements Component {
       }
     }
   }
-}
-
-/** The notice for a key refused on a remote row (SPEC §20.5). */
-export const REMOTE_READ_ONLY_NOTICE = "Read-only remote agent";
-
-/**
- * The read-only guard's allowlist (SPEC §20.5): the only keys that work while
- * the effective selection is a remote row. Every other key, including
- * any key added to the dashboard later, is refused, so no action can reach a
- * remote row by default.
- *
- * - navigation and focus: j/k, J/K, the arrows, Tab and Shift+Tab, `[` `]` `{` `}`;
- * - the sidebar tabs 1, 2 and 3 and the tree filter V;
- * - pane cycling: p and n (and ←/→, their arrow forms), and the direct
- *   jumps d, e and g to modes that cycling reaches (the palette's mode jumps
- *   pass as `p`);
- * - the `@` jump: it lists only local rows (handleFuzzyAgent keeps only local
- *   kinds), so it is the quick way back from a remote row;
- * - help `?`, the command palette `/` (whose commands pass this same guard) and Peers `I`;
- * - the dialogs and actions that do not act on the selected row: new agent `a`
- *   (handleNewAgent picks the remote row's repo), setup `h`, add repo `A`,
- *   create team `T`, cross-repo send `E` and the repo health re-check `H`;
- * - quit (Ctrl+C, which the TUI's input listener handles before the dashboard);
- * - on a remote agent, `q` for its questions (refuseOnRemoteRow then allows
- *   Enter, Esc and `g` while they are shown).
- *
- * The footer's remote hints (StatusBarComponent.remoteSelected) list these keys.
- */
-export function isRemoteAllowedKey(data: string, row?: RemoteEntry): boolean {
-  if (data === ".") return row?.kind === "remote-agent" || row?.kind === "remote-repo-header" || row?.kind === "remote-coordinator";
-  if (data === "q") return row?.kind === "remote-agent";
-  if (data === "o" || data === "m" || data === "x" || data === "R" || data === "P" || data === "b") return row?.kind === "remote-agent" && row.remote.agentType !== REPO_COORDINATOR_TYPE;
-  // A terminal on the agent's tmux session (SPEC §20.4 "Remote terminal").
-  if (data === "C") return row?.kind === "remote-agent";
-  switch (data) {
-    case "j": case "k": case "J": case "K":
-    case "\t": case "\x1b[Z":
-    case "[": case "]": case "{": case "}":
-    case "1": case "2": case "3": case "V":
-    case "p": case "n": case "d": case "e": case "g":
-    case "@":
-    case "?": case "/": case "I":
-    case "a": case "h": case "A": case "T": case "E": case "H":
-      return true;
-  }
-  return matchesKey(data, Key.up) || matchesKey(data, Key.down)
-    || matchesKey(data, Key.left) || matchesKey(data, Key.right)
-    || matchesKey(data, Key.tab) || matchesKey(data, Key.shift("tab"))
-    || matchesKey(data, Key.ctrl("c"));
 }
 
 /**
@@ -1222,6 +1151,7 @@ export class DashboardComponent implements Component {
     this.tmuxPane = new TmuxPaneComponent();
     this.infoPanel = new InfoPanelComponent();
     this.statusBar = new StatusBarComponent();
+    this.statusBar.shows = (action) => footerShows(this, selectedRowAccess(this), action);
     this.dialogOverlay = new DialogOverlayComponent(() => this._dialog, () => new Set(this.repos.map((r) => r.path)));
 
     this.coordinatorPane = new TmuxPaneComponent();
@@ -1566,7 +1496,6 @@ export class DashboardComponent implements Component {
   private updatePaneVisibility() {
     this.syncRemotePane();
     const peerCoordinator = this.remoteSelection?.kind === "remote-coordinator";
-    this.statusBar.remoteCoordinatorVisible = peerCoordinator;
     if (peerCoordinator) {
       this.focusManager.skipTargets.add("right-pane");
       const focus = this.focusManager.current();
@@ -2093,7 +2022,7 @@ export class DashboardComponent implements Component {
   }
 
   /** A remote agent's QUESTIONS replace its split view with the normal full-width pane (SPEC §20.5). */
-  private get remoteQuestionsVisible(): boolean {
+  get remoteQuestionsVisible(): boolean {
     return this.remoteSelection?.kind === "remote-agent" && this.rightPane.mode === "QUESTIONS";
   }
 
@@ -2376,33 +2305,28 @@ export class DashboardComponent implements Component {
   }
 
   /**
-   * The read-only guard (SPEC §20.5): while the effective selection is a
-   * remote row, refuse `key` with a notice unless isRemoteAllowedKey
-   * allows it. Returns true when it refused. The key dispatch (handleInput)
-   * and the command palette both go through it.
+   * The read-only guard (SPEC §20.5): refuse `action` unless the effective
+   * selection's capabilities (selectedRowAccess) have its capability, `input`
+   * for a key that names no action. A refused action shows the row's refusal
+   * notice. Returns true when it refused. A local row has every capability, so
+   * only a remote row ever refuses. The key dispatch (handleInput) and the
+   * command palette both go through it, ahead of the action.
    */
-  refuseOnRemoteRow(key: string): boolean {
-    const remote = this.remoteSelection;
-    if (remote?.kind === "remote-coordinator" && ["[", "]", "{", "}"].includes(key)) {
-      this.setNotice("resize from a local row", "info");
-      return true;
-    }
-    if (remote?.kind === "remote-coordinator" && (["p", "n", "d", "e", "g"].includes(key) || matchesKey(key, Key.left) || matchesKey(key, Key.right))) {
-      this.setNotice("view mode is fixed for remote coordinators", "info");
-      return true;
-    }
-    if (key === "s" && remoteMessageTarget(remote)) return false;
-    // A remote agent's QUESTIONS: answer, acknowledge, go to the agent.
-    if (this.remoteQuestionsVisible && (key === "g" || matchesKey(key, Key.enter) || matchesKey(key, Key.escape))) return false;
-    if (remote === null || isRemoteAllowedKey(key, remote)) return false;
-    if (remote.kind !== "remote-repo-header" && (key === ";" || key === "l")) return false;
-    // A remote-only header also takes Clone here.
-    if (remote.kind === "remote-repo-header" && key === "c") return false;
-    this.setNotice(REMOTE_READ_ONLY_NOTICE, "error");
+  refuseAction(action: KeyAction | null): boolean {
+    const capability = actionCapability(action);
+    const access = selectedRowAccess(this);
+    if (access.capabilities.has(capability)) return false;
+    const notice = access.refusal(capability);
+    if (notice) this.setNotice(notice.text, notice.kind);
     return true;
   }
 
-  private scrollOutput(up: boolean): void {
+  /** The read-only guard for a key: refuseAction of the action `key` runs now (resolveKeyAction). */
+  refuseKey(key: string): boolean {
+    return this.refuseAction(resolveKeyAction(this, key));
+  }
+
+  scrollOutput(up: boolean): void {
     // A remote agent's QUESTIONS hide its capture: scroll the list, as for a local agent.
     if (remoteMessageTarget(this.remoteSelection) && !this.remoteQuestionsVisible) {
       this.remotePane.scroll(up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP);
@@ -2570,51 +2494,13 @@ export class DashboardComponent implements Component {
 
   // --- Command palette ---
 
-  private handleCommandPalette() {
-    // `key` is the key the read-only guard checks: the command's own key, and
-    // for a mode jump `p`, the pane cycling that reaches the same modes, so a
-    // jump works wherever `p`/`n` do (QUESTIONS carries `q`, which a remote
-    // agent row allows). A command without a key is refused on a remote row.
-    type Command = { label: string; key?: string; action: () => void };
-    const modeJump = (label: string, mode: PaneMode, forceRefresh = false): Command =>
-      ({ label, key: "p", action: () => this.jumpToMode(mode, forceRefresh) });
-    const commands: Command[] = [
-      modeJump("AGENT LOG — show agent log", "AGENT LOG"),
-      modeJump("WATCHDOG LOG — show watchdog log", "WATCHDOG LOG"),
-      modeJump("PROXY LOG — show sandbox proxy log", "PROXY LOG"),
-      modeJump("INITIAL PROMPT — show initial prompt", "INITIAL PROMPT"),
-      modeJump("DENIALS — show tool denials", "DENIALS"),
-      modeJump("TREE — show full agent tree", "TREE"),
-      modeJump("ERRORS — show errors", "ERRORS"),
-      modeJump("DIFF — run ib diff", "DIFF", true),
-      modeJump("STATUS — run ib status", "STATUS", true),
-      { label: "QUESTIONS — show pending questions", key: "q", action: () => this.jumpToMode("QUESTIONS") },
-      { label: "send message — s", key: "s", action: () => agentActions.handleSend(this) },
-      { label: "merge agent — m", key: "m", action: () => agentActions.handleMerge(this) },
-      { label: "retire agent — x", key: "x", action: () => agentActions.handleRetire(this) },
-      { label: "force kill agent — !", key: "!", action: () => agentActions.handleNuke(this) },
-      { label: "resume agent — R", key: "R", action: () => agentActions.handleResume(this) },
-      { label: "pause agent — P", key: "P", action: () => agentActions.handlePause(this) },
-      { label: "reassign manager — r", key: "r", action: () => agentActions.handleReassign(this) },
-      { label: "nickname agent — N", key: "N", action: () => agentActions.handleRename(this) },
-      { label: "new agent — a", key: "a", action: () => agentActions.handleNewAgent(this) },
-      { label: "clone repo here (peer-only repo) — c", key: "c", action: () => void agentActions.handleCloneHere(this) },
-      { label: "open worktree — w", key: "w", action: () => agentActions.handleOpenWorktree(this) },
-      { label: "open diff in tool — o", key: "o", action: () => agentActions.handleOpenDiffTool(this) },
-      { label: "open diff vs manager in tool — O", key: "O", action: () => agentActions.handleOpenDiffToolVsManager(this) },
-      { label: "open in Ghostty (repo/worktree) — G", key: "G", action: () => agentActions.handleOpenGhostty(this) },
-      { label: "open in Ghostty (Claude tmux) — C", key: "C", action: () => agentActions.handleOpenGhosttyTmux(this) },
-      { label: "debug snapshot — S", key: "S", action: () => agentActions.handleSnapshot(this) },
-      { label: "fuzzy jump to agent/repo/coordinator — @", key: "@", action: () => agentActions.handleFuzzyAgent(this) },
-      { label: "add repo — A", key: "A", action: () => agentActions.handleAddRepo(this) },
-      { label: "remove repo — D", key: "D", action: () => this.executeAndRefresh(() => agentActions.handleRemoveRepoSafe(this)) },
-      { label: "help — ?", key: "?", action: () => agentActions.handleHelp(this) },
-      { label: "setup (Hooks, Config, Peers, Scheduled) — h", key: "h", action: () => agentActions.handleSetup(this) },
-      { label: "setup: Peers tab — I", key: "I", action: () => agentActions.handleSetup(this, PEERS_TAB) },
-      { label: "scroll up — ;", key: ";", action: () => this.scrollOutput(true) },
-      { label: "scroll down — l", key: "l", action: () => this.scrollOutput(false) },
-    ];
-
+  /**
+   * `/`: the command palette, the action table's palette entries in
+   * PALETTE_ORDER (action-table.ts). A command runs its action directly, with
+   * no key resolution, after the same read-only guard as its key.
+   */
+  handleCommandPalette() {
+    const commands = paletteActions();
     const allItems = commands.map((c) => c.label);
     this.showDialog({
       type: "fuzzy",
@@ -2626,10 +2512,10 @@ export class DashboardComponent implements Component {
       selectedIndex: 0,
       onSelect: (originalIndex: number) => {
         this.closeDialog();
-        const command = commands[originalIndex]!;
+        const { action } = commands[originalIndex]!;
         // The palette is a second way to press a key: the same read-only guard.
-        if (this.refuseOnRemoteRow(command.key ?? "")) return;
-        command.action();
+        if (this.refuseAction(action)) return;
+        action.run(this);
         this.tui?.requestRender();
       },
     });
@@ -2832,10 +2718,8 @@ export class DashboardComponent implements Component {
     this.rightPane.remoteAgent = remote?.kind === "remote-agent" ? remote : null;
     this.rightPane.selectedRepo = repo;
     this.tmuxPane.agent = selected;
-    this.statusBar.repoHeaderSelected = !selected && !isCoordinator && selectedRepoHeader !== null;
-    this.statusBar.remoteSelected = remote !== null;
-    this.statusBar.remoteAgentSelected = remote?.kind === "remote-agent" && remote.remote.agentType !== REPO_COORDINATOR_TYPE;
-    this.statusBar.remoteRepoSelected = remote?.kind === "remote-repo-header";
+    this.statusBar.layout = (!selected && !isCoordinator && selectedRepoHeader !== null) || remote?.kind === "remote-repo-header"
+      ? "header" : "agent";
 
     // Wire info panel
     this.infoPanel.agent = selected;
@@ -3165,7 +3049,7 @@ export class DashboardComponent implements Component {
    * tree has selected (same id AND repo). Otherwise this returns null and `x`
    * acts on the Agents-tree selection, as it did before the picker existed.
    */
-  private teamMemberRowForX(): { teamName: string; agent: Agent } | null {
+  teamMemberRowForX(): { teamName: string; agent: Agent } | null {
     if (this.sidebarMode !== "teams") return null;
     const row = this.teamsTree.selectedMember;
     if (!row || this.activeSelectionSource === "teams") return row;
@@ -3601,7 +3485,10 @@ export class DashboardComponent implements Component {
 
     // Editor keystrokes above are consumed as text. Every action, including the
     // fallthrough from Send sub-focus, must still pass the remote-row guard.
-    if (this.refuseOnRemoteRow(data)) return;
+    // The key resolves once, here: the guard checks the very action the
+    // dispatch at the end runs (the editors in between only consume keys).
+    const action = resolveKeyAction(this, data);
+    if (this.refuseAction(action)) return;
 
     // The coordinator editor belongs only to the effective local coordinator selection.
     if (this.focusManager.current() === "coordinator" && this.activeSelectionSource === "agents"
@@ -3759,17 +3646,9 @@ export class DashboardComponent implements Component {
       }
     }
 
-    // Tab / Shift-Tab: cycle focus between panels
-    if (data === "\t" || matchesKey(data, Key.tab)) {
-      this.focusManager.cycle(1);
-      this.tui?.requestRender();
-      return;
-    }
-    if (data === "\x1b[Z" || matchesKey(data, Key.shift("tab"))) {
-      this.focusManager.cycle(-1);
-      this.tui?.requestRender();
-      return;
-    }
+    // Tab / Shift-Tab past the sub-focus editors cycle focus between panels:
+    // the table's focus-next / focus-prev, dispatched below. The notes editor
+    // never sees them: the info-panel Tab handling above takes them first.
 
     // Info panel: Default Agent Type cycle/clear when the row is the focused
     // sub-field. selectedRepoHeader != null implies neither agent nor
@@ -3805,366 +3684,228 @@ export class DashboardComponent implements Component {
       }
     }
 
-    // §17.1 (Phase 3 three-axis model): '1' / '2' / '3' switch the sidebar
-    // tab (`sidebarMode`: Agents / Teams / Favorites). They do NOT change the
-    // GLOBAL selection (`activeSelectionSource`, set by j/k navigation). Focus
-    // moves only when the current focus target would not exist in the new
-    // cycle: entering teams moves `agent-tree` and `repo-coordinator`
-    // (agents-only) to `teams-tree`; entering agents or favorites (both use
-    // the agents cycle) moves `teams-tree` to `agent-tree`. Other targets
-    // (`info` / `active-agent` / `right-pane`) are present in BOTH orders, so
-    // focus stays where it is. We also mirror the active selection into the
-    // newly-visible tree (visual only — `activeSelectionSource` is unchanged)
-    // and re-run selection sync so the info / main / right panes update
-    // immediately instead of waiting a tmux-poll tick. Gated by the
-    // dialog/input-field returns above AND placed after the info-panel notes
-    // editor, so digits typed into repo notes reach the editor first.
-    const tabMode: SidebarMode | null =
-      data === "1" ? "agents" : data === "2" ? "teams" : data === "3" ? "favorites" : null;
-    if (tabMode !== null) {
-      this.setSidebarMode(tabMode);
-      const focus = this.focusManager.current();
-      if (focus === "agent-tree" || focus === "teams-tree" || (focus === "repo-coordinator" && tabMode === "teams")) {
-        this.focusManager.setFocus(this.visibleNavigationTree);
-      }
-      // syncSelectedAgent() runs the inactive-tree mirror at its top.
-      this.syncSelectedAgent();
-      this.tui?.requestRender();
-      return;
-    }
+    // Every other key runs the action it resolved to above (action-table.ts).
+    // It runs after the editors, so digits typed into repo notes reach the
+    // notes editor before `1` / `2` / `3` switch the sidebar tab.
+    action?.run(this);
+  }
 
-    // Navigation. §17.1 (Phase 2 three-axis model): j/k and shift+j/k navigate
-    // whichever tree is currently VISIBLE in the sidebar (`sidebarMode`; the
-    // Favorites tab shows the Agents tree). After any navigation, the
-    // navigated tree becomes the active selection source — the user just
-    // declared what they are selecting by moving the cursor in this tree.
-    // QUESTIONS-mode j/k retains its agent-tree-only special case below and
-    // does NOT touch activeSelectionSource (it's a right-pane question
-    // selector, not a sidebar-tree navigation).
+  // --- Key actions: the bodies the action table (action-table.ts) runs ---
+
+  /**
+   * `1` / `2` / `3` (§17.1, Phase 3 three-axis model): switch the sidebar tab
+   * (`sidebarMode`: Agents / Teams / Favorites). They do NOT change the GLOBAL
+   * selection (`activeSelectionSource`, set by j/k navigation). Focus moves
+   * only when the current focus target would not exist in the new cycle:
+   * entering teams moves `agent-tree` and `repo-coordinator` (agents-only) to
+   * `teams-tree`; entering agents or favorites (both use the agents cycle)
+   * moves `teams-tree` to `agent-tree`. Other targets (`info` /
+   * `active-agent` / `right-pane`) are present in BOTH orders, so focus stays
+   * where it is. We also mirror the active selection into the newly-visible
+   * tree (visual only — `activeSelectionSource` is unchanged) and re-run
+   * selection sync so the info / main / right panes update immediately
+   * instead of waiting a tmux-poll tick.
+   */
+  switchSidebarTab(tabMode: SidebarMode): void {
+    this.setSidebarMode(tabMode);
+    const focus = this.focusManager.current();
+    if (focus === "agent-tree" || focus === "teams-tree" || (focus === "repo-coordinator" && tabMode === "teams")) {
+      this.focusManager.setFocus(this.visibleNavigationTree);
+    }
+    // syncSelectedAgent() runs the inactive-tree mirror at its top.
+    this.syncSelectedAgent();
+    this.tui?.requestRender();
+  }
+
+  /**
+   * Navigation. §17.1 (Phase 2 three-axis model): j/k and shift+j/k navigate
+   * whichever tree is currently VISIBLE in the sidebar (`sidebarMode`; the
+   * Favorites tab shows the Agents tree). After any navigation, the
+   * navigated tree becomes the active selection source — the user just
+   * declared what they are selecting by moving the cursor in this tree.
+   * QUESTIONS-mode j/k retains its agent-tree-only special case in
+   * navigateRow and does NOT touch activeSelectionSource (it's a right-pane
+   * question selector, not a sidebar-tree navigation).
+   *
+   * `J` / `K`: the next or previous repo (team anchor in the Teams tree).
+   */
+  navigateRepo(delta: 1 | -1): void {
     const navigatesTeams = this.visibleNavigationTree === "teams-tree";
-    const navigatedSource: SelectionSource = navigatesTeams ? "teams" : "agents";
-    if (data === "J") {
-      if (navigatesTeams) {
-        this.teamsTree.navigateAnchor(1);
-      } else {
-        this.agentTree.moveToRepo(1);
-      }
-      this.activeSelectionSource = navigatedSource;
-      this.syncSelectedAgent();
-      this.tui?.requestRender();
-    } else if (data === "K") {
-      if (navigatesTeams) {
-        this.teamsTree.navigateAnchor(-1);
-      } else {
-        this.agentTree.moveToRepo(-1);
-      }
-      this.activeSelectionSource = navigatedSource;
-      this.syncSelectedAgent();
-      this.tui?.requestRender();
-    } else if (matchesKey(data, Key.down) || data === "j") {
-      if (this.rightPane.mode === "QUESTIONS" && this._questionsFocused && this.rightPane.filteredQuestions.length > 0) {
-        this.rightPane.questionsSelectedIndex = Math.min(
-          this.rightPane.filteredQuestions.length - 1,
-          this.rightPane.questionsSelectedIndex + 1
-        );
-        this.rightPane.updateContent();
-        this.tui?.requestRender();
-      } else {
-        if (navigatesTeams) {
-          this.teamsTree.navigate(1);
-        } else {
-          this.agentTree.moveSelection(1);
-        }
-        this.activeSelectionSource = navigatedSource;
-        this.syncSelectedAgent();
-        this.tui?.requestRender();
-      }
-    } else if (matchesKey(data, Key.up) || data === "k") {
-      if (this.rightPane.mode === "QUESTIONS" && this._questionsFocused && this.rightPane.filteredQuestions.length > 0) {
-        this.rightPane.questionsSelectedIndex = Math.max(0, this.rightPane.questionsSelectedIndex - 1);
-        this.rightPane.updateContent();
-        this.tui?.requestRender();
-      } else {
-        if (navigatesTeams) {
-          this.teamsTree.navigate(-1);
-        } else {
-          this.agentTree.moveSelection(-1);
-        }
-        this.activeSelectionSource = navigatedSource;
-        this.syncSelectedAgent();
-        this.tui?.requestRender();
-      }
+    if (navigatesTeams) {
+      this.teamsTree.navigateAnchor(delta);
+    } else {
+      this.agentTree.moveToRepo(delta);
     }
-    // Right pane cycling. Suppressed entirely when a team is the GLOBAL
-    // selection (`activeSelectionSource === "teams"` + a team in channelPane)
-    // — the team view fixes the right pane to the team log, and cycling here
-    // would silently mutate the underlying right-pane mode that re-appears
-    // when the active selection returns to an agent. Phase 2 (§17.1): keyed
-    // on the active source, not on sidebar visibility.
-    else if (data === "p" || matchesKey(data, Key.left)) {
-      if (this.activeSelectionSource === "teams" && this.channelPane.teamName !== null) {
-        // no-op in teams view
-      } else if (this.agentTree.isSystemCoordinatorSelected) {
-        this.coordinatorViewMode = this.coordinatorViewMode === "TMUX" ? "DASHBOARD" : "TMUX";
-        // Switching to DASHBOARD hides the coordinator tmux output; switching
-        // back to TMUX shows it again. Pause/resume the poller to match.
-        this.updatePaneVisibility();
-      } else {
-        this.cyclePaneMode(1);
-      }
+    this.activeSelectionSource = navigatesTeams ? "teams" : "agents";
+    this.syncSelectedAgent();
+    this.tui?.requestRender();
+  }
+
+  /** `j` / `k` and the arrows: the next or previous row, or question in QUESTIONS (see navigateRepo). */
+  navigateRow(delta: 1 | -1): void {
+    if (this.rightPane.mode === "QUESTIONS" && this._questionsFocused && this.rightPane.filteredQuestions.length > 0) {
+      this.rightPane.questionsSelectedIndex = delta > 0
+        ? Math.min(this.rightPane.filteredQuestions.length - 1, this.rightPane.questionsSelectedIndex + 1)
+        : Math.max(0, this.rightPane.questionsSelectedIndex - 1);
+      this.rightPane.updateContent();
       this.tui?.requestRender();
-    } else if (data === "n" || matchesKey(data, Key.right)) {
-      if (this.activeSelectionSource === "teams" && this.channelPane.teamName !== null) {
-        // no-op in teams view (see "p" branch above)
-      } else if (this.agentTree.isSystemCoordinatorSelected) {
-        this.coordinatorViewMode = this.coordinatorViewMode === "TMUX" ? "DASHBOARD" : "TMUX";
-        this.updatePaneVisibility();
-      } else {
-        this.cyclePaneMode(-1);
-      }
-      this.tui?.requestRender();
-    }
-    // Direct pane jumps
-    else if (data === "d") {
-      this.jumpToMode("DIFF", true);
-      this.tui?.requestRender();
-    } else if (data === "g") {
-      // Only a list on screen: a remote-only header in QUESTIONS hides it (SPEC §20.5).
-      if (this.rightPane.mode === "QUESTIONS" && (!this.remoteSelection || this.remoteQuestionsVisible)) {
-        agentActions.handleGoToQuestionAgent(this);
-      } else {
-        this.jumpToMode("STATUS", true);
-        this.tui?.requestRender();
-      }
-    } else if (data === "e") {
-      this.jumpToMode("ERRORS");
-      this.tui?.requestRender();
-    } else if (data === "q") {
-      this.jumpToMode("QUESTIONS");
-      this.tui?.requestRender();
-    }
-    // Clone here (on a remote-only repo header), else clear errors
-    else if (data === "c") {
-      if (this.remoteSelection?.kind === "remote-repo-header") { void agentActions.handleCloneHere(this); }
-      else if (this.rightPane.mode === "ERRORS") { this.clearErrors(); }
-    }
-    // Kill orphaned tmux session (Enter in ERRORS mode)
-    else if (matchesKey(data, Key.enter) && this.rightPane.mode === "ERRORS" && this.rightPane.orphanedTmuxSessions.length > 0) {
-      agentActions.handleKillOrphanedSessions(this);
       return;
     }
-    // Enter: answer question
-    else if (matchesKey(data, Key.enter)) {
-      if (this.rightPane.mode === "QUESTIONS" && this.rightPane.filteredQuestions.length > 0) {
-        agentActions.handleAnswerQuestion(this);
+    const navigatesTeams = this.visibleNavigationTree === "teams-tree";
+    if (navigatesTeams) {
+      this.teamsTree.navigate(delta);
+    } else {
+      this.agentTree.moveSelection(delta);
+    }
+    this.activeSelectionSource = navigatesTeams ? "teams" : "agents";
+    this.syncSelectedAgent();
+    this.tui?.requestRender();
+  }
+
+  /** Tab / Shift-Tab: cycle focus between panels (the sub-focus editors in handleInput take it first). */
+  cycleFocus(delta: 1 | -1): void {
+    this.focusManager.cycle(delta);
+    this.tui?.requestRender();
+  }
+
+  /**
+   * `p` / `n` and ←/→: cycle the right pane, or the system coordinator's view.
+   * Suppressed entirely when a team is the GLOBAL selection
+   * (`activeSelectionSource === "teams"` + a team in channelPane) — the team
+   * view fixes the right pane to the team log, and cycling here would silently
+   * mutate the underlying right-pane mode that re-appears when the active
+   * selection returns to an agent. Phase 2 (§17.1): keyed on the active
+   * source, not on sidebar visibility.
+   */
+  cyclePane(delta: 1 | -1): void {
+    if (this.activeSelectionSource === "teams" && this.channelPane.teamName !== null) {
+      // no-op in teams view
+    } else if (this.agentTree.isSystemCoordinatorSelected) {
+      this.coordinatorViewMode = this.coordinatorViewMode === "TMUX" ? "DASHBOARD" : "TMUX";
+      // Switching to DASHBOARD hides the coordinator tmux output; switching
+      // back to TMUX shows it again. Pause/resume the poller to match.
+      this.updatePaneVisibility();
+    } else {
+      this.cyclePaneMode(delta);
+    }
+    this.tui?.requestRender();
+  }
+
+  /** `[` / `]`: width resize, focus-aware (SPEC §13.3.1). `]` is +1. */
+  resizeWidth(direction: 1 | -1): void {
+    const delta = direction * LEFT_WIDTH_STEP;
+    const focus = this.focusManager.current();
+    if (focus === "agent-tree" || focus === "teams-tree" || focus === "info" || focus === "coordinator") {
+      // Sidebar panel focused: adjust sidebar width.
+      // teams-tree shares the sidebar region with agent-tree (§17.3), so width
+      // changes apply to the sidebar exactly as they do when agent-tree is focused.
+      this.sidebarWidth = clampSidebarWidth(this.sidebarWidth + delta);
+      // No tmux resize on sidebar-width change: both the system coordinator and
+      // per-repo coordinator windows stay pinned to PINNED_TMUX_WIDTH. Their
+      // panes reflow to the new mainWidth at display time via WordWrapCache, so
+      // resizing the sidebar never repaints a coordinator TUI at a new width.
+      this.tui?.requestRender();
+
+    } else if (focus === "right-pane") {
+      // Right pane focused: ] grows right (shrinks middle) = negative delta to handleResizeLeft
+      agentActions.handleResizeLeft(this, -delta);
+    } else {
+      // active-agent: ] grows middle (shrinks right) = positive delta
+      agentActions.handleResizeLeft(this, delta);
+    }
+    this.persistLayout();
+  }
+
+  /** `{` / `}`: height resize, sidebar panels only (SPEC §13.3.1). `}` is +1. */
+  resizeHeight(delta: 1 | -1): void {
+    const focus = this.focusManager.current();
+    if (focus === "agent-tree" || focus === "teams-tree" || focus === "info") {
+      // `}` grows the focused panel by one row taken from the other, `{`
+      // gives one back. teams-tree shares the sidebar tree region (and
+      // heightOffsets.tree) with agent-tree (§17.3).
+      const treeDelta = focus === "info" ? -delta : delta;
+      // Guards and the stored result use the clamped copy the render lays
+      // out from, so a keypress always moves the rendered height, and a key
+      // the guard stops leaves the stored offsets alone.
+      const { base, offsets } = this.sidebar.clampedHeights(this.sidebarMode);
+      // §7.7 guard: the donor (info when the tree grows, else the tree) must stay ≥ 1.
+      const donorHeight = treeDelta > 0 ? base.infoHeight + offsets.info : base.treeHeight + offsets.tree;
+      if (donorHeight > 1) {
+        this.sidebar.heightOffsets = { ...offsets, tree: offsets.tree + treeDelta, info: offsets.info - treeDelta };
       }
-    }
-    // Escape: acknowledge question
-    else if (matchesKey(data, Key.escape)) {
-      if (this.rightPane.mode === "QUESTIONS" && this.rightPane.filteredQuestions.length > 0) {
-        agentActions.handleAcknowledgeQuestion(this);
-      }
-    }
-    // Scroll
-    else if (data === ";") { this.scrollOutput(true); }
-    else if (data === "l") { this.scrollOutput(false); }
-    // Agent/repo actions — context-sensitive on whether a repo header is selected
-    else if (data === "x") {
-      // §17.3 manage-team: when a team ANCHOR is the GLOBAL selection
-      // (active source = teams), `x` opens the manage-team picker (disband or
-      // remove a single member, each gated by a second confirm dialog).
-      // Phase 2 (§17.1) keys this off `activeSelectionSource` — the same
-      // source of truth as syncSelectedAgent — so the effective selection
-      // stays consistent.
-      //
-      // §17.3 team-member picker: when the Teams tab is SHOWING and a team
-      // MEMBER row is selected in it, `x` opens a picker (remove the agent
-      // from that row's team, or retire it) instead of the retire confirm.
-      // This one is keyed off the visible tab, not the active source: it
-      // exists so that `x` on a row the user sees under a team never goes
-      // straight to retire, and the row is highlighted the same way whether
-      // j/k selected it or the mirror did (§17.1). With the Agents or
-      // Favorites tab showing, `x` on an agent is the retire confirm as ever.
-      const teamsActive = this.activeSelectionSource === "teams";
-      const teamSel = teamsActive ? this.teamsTree.selection : null;
-      const memberRow = this.teamMemberRowForX();
-      if (this.remoteSelection?.kind === "remote-agent") {
-        agentActions.handleRetire(this);
-      } else if (teamSel?.kind === "team") {
-        agentActions.handleManageTeam(this, teamSel.teamName);
-      } else if (memberRow) {
-        agentActions.handleManageTeamMember(this, memberRow.teamName, memberRow.agent);
-      } else if (this.agentTree.isSystemCoordinatorSelected) {
-        agentActions.handleKillSystemCoordinator(this);
-      } else if (!this.agentTree.selectedAgent && this.agentTree.selectedRepoHeader) {
-        this.executeAndRefresh(() => agentActions.handleRemoveRepoSafe(this));
-      } else {
-        agentActions.handleRetire(this);
-      }
-    }
-    else if (data === "!") { agentActions.handleNuke(this); }
-    else if (data === "R") { agentActions.handleResume(this); }
-    else if (data === "P") { agentActions.handlePause(this); }
-    else if (data === "r") {
-      if (!this.agentTree.selectedAgent && this.agentTree.selectedRepoHeader) {
-        agentActions.handleRenameRepo(this);
-      } else {
-        agentActions.handleReassign(this);
-      }
-    }
-    // Nickname the selected agent (distinct from `r`=reassign and `n`=pane-cycle)
-    else if (data === "N") { agentActions.handleRename(this); }
-    else if (data === "m") { agentActions.handleMerge(this); }
-    else if (data === "s") { agentActions.handleSend(this); }
-    // Team actions: T = create a new team, t = add the selected agent to a
-    // team or remove it from one (or manage roster when a team anchor in the
-    // Teams tree is the active selection). Phase 2 (§17.1): keyed off
-    // `activeSelectionSource` — the same source-of-truth the
-    // `x`-on-team-anchor dispatch uses — so a visible-but-not-active Teams
-    // panel doesn't mis-fire the roster path. The Teams panel must own the
-    // global selection for `t` to route to the manage-roster dialog. A team
-    // MEMBER row that owns the selection hands its own agent to the picker,
-    // so the picker does not depend on the Agents tree having a row for it.
-    else if (data === "T") { agentActions.handleCreateTeam(this); }
-    else if (data === "t") {
-      const teamSel = this.activeSelectionSource === "teams" ? this.teamsTree.selection : null;
-      if (teamSel?.kind === "team") {
-        agentActions.handleManageRoster(this, teamSel.teamName);
-      } else {
-        agentActions.handleAddAgentToTeam(this, teamSel?.kind === "agent" ? teamSel.agent : undefined);
-      }
-    }
-    // Add permission to selected agent's settings.local.json allow list
-    else if (data === "b") { agentActions.handleAddPermission(this); }
-    // New agent
-    else if (data === "a") { agentActions.handleNewAgent(this); }
-    // Fuzzy jump
-    else if (data === "@") { agentActions.handleFuzzyAgent(this); }
-    // Command palette
-    else if (data === "/") { this.handleCommandPalette(); }
-    // Open worktree
-    else if (data === "w") { agentActions.handleOpenWorktree(this); }
-    // Open diff in external tool
-    else if (data === "o") { agentActions.handleOpenDiffTool(this); }
-    // Open diff vs manager's branch in external tool
-    else if (data === "O") { agentActions.handleOpenDiffToolVsManager(this); }
-    // Help dialog
-    else if (data === "?") { agentActions.handleHelp(this); }
-    // Peers tab: this install's id, paired peers, pairing
-    else if (data === "I") { agentActions.handleSetup(this, PEERS_TAB); }
-    // Setup dialog
-    else if (data === "h") { agentActions.handleSetup(this); }
-    // Re-check repo health
-    else if (data === "H") {
-      this.setNotice("Re-checking repo health...", "info");
-      this.watcher?.recheckHealth();
-    }
-    // V — cycle repo filter: all → non-empty → running-only → all
-    else if (data === "V") {
-      const next = nextRepoFilter(this.agentTree.repoFilter);
-      this.agentTree.setRepoFilter(next);
-      const notice =
-        next === "all" ? "Showing all repos"
-        : next === "non-empty" ? "Hiding empty repos"
-        : "Hiding stopped agents";
-      this.setNotice(notice, "info");
       this.tui?.requestRender();
     }
-    // . — on an agent, toggle it as a favorite (★, Favorites tab); on a repo
-    // header, toggle its pin (pinned repos stay visible under V). Acts on the
-    // EFFECTIVE selection (`activeSelectionSource`), so a team member selected
-    // in the Teams tree is favorited too.
-    else if (data === ".") {
-      const selection = this.activeSelectionSource === "teams"
-        ? this.teamsTree.selection
-        : this.agentTree.selection;
-      const sel = selection?.kind === "remote" ? selection.entry : selection;
-      if (sel?.kind === "agent" || sel?.kind === "remote-agent") {
-        const key = sel.kind === "agent" ? this.agentTree.agentKey(sel.agent) : peerEntryKey(sel);
-        const name = sel.kind === "agent" ? agentDisplayName(sel.agent) : remoteDisplayName(sel.remote);
-        const nowFavorite = this.agentTree.toggleFavorite(key);
-        this.setNotice(nowFavorite ? `Favorited ${name}` : `Unfavorited ${name}`, "info");
-        this.favoritesChanged();
-      } else if (sel?.kind === "repo-header" || sel?.kind === "remote-repo-header") {
-        const nowPinned = sel.kind === "repo-header"
-          ? this.agentTree.togglePinnedRepo(sel.repoPath)
-          : this.agentTree.togglePinnedRemoteRepo(sel.repoRegistryName);
-        this.setNotice(nowPinned ? `Pinned ${sel.repoName}` : `Unpinned ${sel.repoName}`, "info");
-        // Persist the pin change so it survives an `ib watch` restart.
-        this.persistLayout();
-        this.tui?.requestRender();
-      } else {
-        this.setNotice("Select an agent or repo header", "info");
-      }
+    else if ((focus === "right-pane" || focus === "repo-coordinator") && this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent) {
+      // Resize repo coordinator split: } grows coordinator, { shrinks it.
+      // computeRepoCoordinatorSplit() normalizes the offset in-place to the clamped value (BUG-10),
+      // so no separate revert check is needed — the render path enforces valid bounds.
+      this.rightPane.repoCoordinatorHeightOffset += delta;
+      this.rightPane.computeRepoCoordinatorSplit();
+      this.tui?.requestRender();
     }
-    // Fix resolvable health warnings (REPO mode only)
-    else if (data === "f") { agentActions.handleResolveHealth(this); }
-    // Ghostty — repo/worktree
-    else if (data === "G") { agentActions.handleOpenGhostty(this); }
-    // Ghostty — Claude tmux session
-    else if (data === "C") { agentActions.handleOpenGhosttyTmux(this); }
-    // Cross-repo send
-    else if (data === "E") { agentActions.handleCrossRepoSend(this); }
-    // Snapshot
-    else if (data === "S") { agentActions.handleSnapshot(this); }
-    // Width resize — focus-aware (SPEC §13.3.1)
-    else if (data === "[" || data === "]") {
-      const delta = data === "]" ? LEFT_WIDTH_STEP : -LEFT_WIDTH_STEP;
-      const focus = this.focusManager.current();
-      if (focus === "agent-tree" || focus === "teams-tree" || focus === "info" || focus === "coordinator") {
-        // Sidebar panel focused: adjust sidebar width.
-        // teams-tree shares the sidebar region with agent-tree (§17.3), so width
-        // changes apply to the sidebar exactly as they do when agent-tree is focused.
-        this.sidebarWidth = clampSidebarWidth(this.sidebarWidth + delta);
-        // No tmux resize on sidebar-width change: both the system coordinator and
-        // per-repo coordinator windows stay pinned to PINNED_TMUX_WIDTH. Their
-        // panes reflow to the new mainWidth at display time via WordWrapCache, so
-        // resizing the sidebar never repaints a coordinator TUI at a new width.
-        this.tui?.requestRender();
+    this.persistLayout();
+  }
 
-      } else if (focus === "right-pane") {
-        // Right pane focused: ] grows right (shrinks middle) = negative delta to handleResizeLeft
-        agentActions.handleResizeLeft(this, -delta);
-      } else {
-        // active-agent: ] grows middle (shrinks right) = positive delta
-        agentActions.handleResizeLeft(this, delta);
-      }
-      this.persistLayout();
+  /** `V`: cycle the repo filter: all → non-empty → running-only → all. */
+  cycleRepoFilter(): void {
+    const next = nextRepoFilter(this.agentTree.repoFilter);
+    this.agentTree.setRepoFilter(next);
+    const notice =
+      next === "all" ? "Showing all repos"
+      : next === "non-empty" ? "Hiding empty repos"
+      : "Hiding stopped agents";
+    this.setNotice(notice, "info");
+    this.tui?.requestRender();
+  }
+
+  /** `H`: re-check repo health. */
+  recheckHealth(): void {
+    this.setNotice("Re-checking repo health...", "info");
+    this.watcher?.recheckHealth();
+  }
+
+  /**
+   * The repo header `.` pins: the EFFECTIVE selection's (`activeSelectionSource`)
+   * local or remote-only header, or null. The Teams tree has no headers.
+   */
+  get pinTarget() {
+    const selection = this.activeSelectionSource === "teams"
+      ? this.teamsTree.selection
+      : this.agentTree.selection;
+    const sel = selection?.kind === "remote" ? selection.entry : selection;
+    return sel?.kind === "repo-header" || sel?.kind === "remote-repo-header" ? sel : null;
+  }
+
+  /** `.` on a repo header: toggle its pin (pinned repos stay visible under V). */
+  togglePin(): void {
+    const sel = this.pinTarget;
+    if (!sel) return;
+    const nowPinned = sel.kind === "repo-header"
+      ? this.agentTree.togglePinnedRepo(sel.repoPath)
+      : this.agentTree.togglePinnedRemoteRepo(sel.repoRegistryName);
+    this.setNotice(nowPinned ? `Pinned ${sel.repoName}` : `Unpinned ${sel.repoName}`, "info");
+    // Persist the pin change so it survives an `ib watch` restart.
+    this.persistLayout();
+    this.tui?.requestRender();
+  }
+
+  /**
+   * `.` on an agent: toggle it as a favorite (★, Favorites tab). Acts on the
+   * EFFECTIVE selection (`activeSelectionSource`), so a team member selected
+   * in the Teams tree is favorited too.
+   */
+  toggleFavorite(): void {
+    const team = this.activeSelectionSource === "teams" ? this.teamsTree.selection : null;
+    const handle = this.activeSelectionSource === "teams"
+      ? team?.kind === "agent" ? localAgentHandle(this, team.agent) : null
+      : selectedAgentHandle(this);
+    if (!handle) {
+      this.setNotice("Select an agent or repo header", "info");
+      return;
     }
-    // Height resize — sidebar panels only (SPEC §13.3.1)
-    else if (data === "{" || data === "}") {
-      const delta = data === "}" ? 1 : -1;
-      const focus = this.focusManager.current();
-      if (focus === "agent-tree" || focus === "teams-tree" || focus === "info") {
-        // `}` grows the focused panel by one row taken from the other, `{`
-        // gives one back. teams-tree shares the sidebar tree region (and
-        // heightOffsets.tree) with agent-tree (§17.3).
-        const treeDelta = focus === "info" ? -delta : delta;
-        // Guards and the stored result use the clamped copy the render lays
-        // out from, so a keypress always moves the rendered height, and a key
-        // the guard stops leaves the stored offsets alone.
-        const { base, offsets } = this.sidebar.clampedHeights(this.sidebarMode);
-        // §7.7 guard: the donor (info when the tree grows, else the tree) must stay ≥ 1.
-        const donorHeight = treeDelta > 0 ? base.infoHeight + offsets.info : base.treeHeight + offsets.tree;
-        if (donorHeight > 1) {
-          this.sidebar.heightOffsets = { ...offsets, tree: offsets.tree + treeDelta, info: offsets.info - treeDelta };
-        }
-        this.tui?.requestRender();
-      }
-      else if ((focus === "right-pane" || focus === "repo-coordinator") && this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent) {
-        // Resize repo coordinator split: } grows coordinator, { shrinks it.
-        // computeRepoCoordinatorSplit() normalizes the offset in-place to the clamped value (BUG-10),
-        // so no separate revert check is needed — the render path enforces valid bounds.
-        this.rightPane.repoCoordinatorHeightOffset += delta;
-        this.rightPane.computeRepoCoordinatorSplit();
-        this.tui?.requestRender();
-      }
-      this.persistLayout();
-    }
-    // Folder browser / add repo
-    else if (data === "A") { agentActions.handleAddRepo(this); }
-    // Remove repo (safe — requires repo header selected and zero agents)
-    else if (data === "D") { this.executeAndRefresh(() => agentActions.handleRemoveRepoSafe(this)); }
+    const nowFavorite = this.agentTree.toggleFavorite(handle.key);
+    this.setNotice(nowFavorite ? `Favorited ${handle.name}` : `Unfavorited ${handle.name}`, "info");
+    this.favoritesChanged();
   }
 
   // --- Rendering ---

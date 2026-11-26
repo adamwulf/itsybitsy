@@ -1,6 +1,6 @@
 # Plan: one implementation for local and remote agents
 
-Status: plan, 2026-11-26. The analysis behind it is [local-remote-agent-sharing.md](local-remote-agent-sharing.md). Section references below ("inventory item N") point there.
+Status: plan, 2026-11-26, revised after review round 1 ([plan-review-1.md](reviews/plan-review-1.md); all 14 findings accepted). The analysis behind it is [local-remote-agent-sharing.md](local-remote-agent-sharing.md). Section references below ("inventory item N") point there.
 
 ## Goal
 
@@ -13,12 +13,25 @@ Remote agents behave the same as local agents wherever the data can cross the pe
   - cancel-until-written and "waiting for <peer> to confirm";
   - the startup human-caller decision and its denial text;
   - the "Send as attachments to <machine>" dialog;
+  - holding a requested scroll offset until the larger capture arrives;
   - sanitizing peer text;
   - the remote marker (italic, dimmed while offline).
-- **The type boundary stays.** No handler is ever given a local `Agent` for a remote row. Phase 6 moves the boundary from the selection into an agent handle; it does not remove it.
-- **New wire fields are optional.** They go through `parseRemoteAgent`'s `optional()`, so a missing field reads as `null`, the same way `model` was added. An older peer then shows what it shows today. No other compatibility code.
-- **New peer ops follow the existing op rules.** Re-check pairing before answering; apply the requester's startup caller decision; cap sizes; sanitize text at the boundary; set a timeout. Each one is documented in SPEC §20.4.
+- **The type boundary stays.** No handler is ever given a local `Agent` for a remote row, and no local loader is given a remote target (SPEC §20.5). Shared code is shared presenters and flows that take plain data or a handle. Reuse never comes from building a local `Agent` out of a remote row. Phase 6 moves the boundary from the selection into an agent handle; it does not remove it.
+- **Shared presenters keep the guards for remote text.** Peer text is sanitized at the wire boundary as today. A shared presenter that draws peer text keeps the remote guards for every row it draws: the own-property state-color lookup (`remoteStateColor`, so text such as `constructor` cannot pick an inherited function) and the width caps.
+- **The wire follows SPEC §20.4's same-build rule.** "Both installs run the same build", so each new field or op is defined directly for the current build. A field is required unless its value can be unset. There is no fallback path for an older peer. Each new field and op gets:
+  - a typed parser on the dialer (the existing string `optional()` only for nullable strings);
+  - an explicit cap;
+  - a SPEC §20.4 entry stating what it discloses to the paired machine.
+- **New peer ops follow the existing op rules.**
+  - Re-check pairing before answering.
+  - Apply the requester's startup caller decision.
+  - On the host, resolve the registered repo and the exact active agent, and take a closed set of inputs, never a path from the peer.
+  - Cap sizes, sanitize text at the boundary, set a timeout.
+  - Acceptance includes unknown input, wrong repo, unknown agent and revoked pairing.
 - **Out of scope:** the teams tree, the system dashboard, Telegram.
+- **Tests:**
+  - A refactor phase keeps every existing expectation unchanged; only imports and moved helpers may be touched. Focused regression tests for the new shared code are welcome in every phase.
+  - A parity phase changes only the expectations its visible changes require, and names them in its report.
 - **Every phase must pass the checks:**
   - `bun install` in a fresh worktree.
   - Full `bun test` (read the totals with `--reporter=junit --reporter-outfile=<dir>/junit.xml`; see Test notes).
@@ -40,54 +53,71 @@ Remote agents behave the same as local agents wherever the data can cross the pe
 | 5 | Shared send and answer flows | refactor | 2 | 4, 7 |
 | 6 | Agent handle and action table | refactor | 4, 5 | — |
 | 7 | Peer protocol helpers | refactor | 1 | 4, 5 |
-| 8 | Right-pane modes on remote agents | parity (new ops) | 6, 7 | 9 |
-| 9 | Live info-panel fields on remote agents | parity (new ops) | 6, 7 | 8 |
-| 10 | Remaining actions on remote agents | parity (new ops) | 8, 9 | — |
+| 8 | Right-pane modes on remote agents | parity (new ops) | 6, 7 | — |
+| 9 | Live info-panel fields on remote agents | parity (new ops) | 8 | — |
+| 10 | Remaining actions on remote agents | parity (new ops) | 9 | — |
 
-Waves: 1 → (2 ∥ 3) → (4 ∥ 5 ∥ 7) → 6 → (8 ∥ 9) → 10.
+Waves: 1 → (2 ∥ 3) → (4 ∥ 5 ∥ 7) → 6 → 8 → 9 → 10.
+
+Phases 8, 9 and 10 run one after another. Each one adds ops to the responder table from Phase 7, entries to `PeerServiceDeps`, and remote-selection plumbing in `syncRemotePane`; parallel branches would conflict there.
 
 ### Phase 1: small shared helpers
 
 **Change**
 - Add one exported helper in `src/agent-cli.ts` returning `metadataCli(model) ?? "claude"`. Replace the six functions that make the same decision (inventory item 2): `isCodexAgent` and `isAgyAgent` in dashboard.ts, `RightPaneComponent.isRepoCoordinatorCodex` and `isRepoCoordinatorAgy`, and `classifyAgentCli` in agent-actions.ts and watchdog.ts. Callers that test for Codex keep using `isCodexBackedCli`.
 - `formatAgentRow` and `formatCoordinatorRow` use `highlightRow`.
-- Add one `sendToLocalAgent(agent, text, notices)` helper for the identical "stage attachments, `sendStagedMessage`, notice" blocks: the `inputField.onSubmit` and `repoCoordinatorInputField.onSubmit` blocks in the `DashboardComponent` constructor, and the single-target branch of `handleSend`.
+- Add one `sendToLocalAgent` helper for the "stage attachments, `sendStagedMessage`, notice" step. It replaces the identical `inputField.onSubmit` and `repoCoordinatorInputField.onSubmit` blocks in the `DashboardComponent` constructor. Each caller keeps its own completion: the inline fields return the acceptance boolean.
 - Fix `docs/implementation-notes.md`'s claim that the per-repo coordinator pane never trims chrome.
 
 **Must stay the same:** everything a user sees. The CLI decision must match for every input: absent, bare (`sonnet`), qualified, and unparseable.
 
-**Done when:** the six functions are gone, the checks pass, and there are no test changes beyond imports.
+**Done when:** the six functions are gone; existing expectations are unchanged; the checks pass.
 
 ### Phase 2: one capture view and pane poller
 
 **Change**
-- Add `src/tui/capture-view.ts`. It holds a capture's raw text, its CLI, the chrome-slice and wrap caches, and the scroll offset. It exposes the body for (width, height, whether to trim chrome, optional error line), `statusLines(width)`, and the capture-size budget (`max(200, height + scrollBack + 10)`). All four panes render their normal path through it: local agent, system coordinator, per-repo coordinator section, and `RemotePane`. Each pane keeps its own placeholder states.
+- Add `src/tui/capture-view.ts`. It holds a capture's raw text, its CLI, and the chrome-slice and wrap caches. It exposes the body for (width, height, scroll offset, whether to trim chrome, optional error line), `statusLines(width)`, and the capture-size budget (`max(200, height + scrollBack + 10)`). All four panes render their normal path through it: local agent, system coordinator, per-repo coordinator section, and `RemotePane`. Each pane keeps its own placeholder states.
 - The capture budget is computed once. Remote still applies `clampPaneLines`, which is a wire limit.
-- Each local pane keeps its pinning. The per-repo coordinator stays bottom-pinned and trims trailing blank rows; the others stay top-pinned. This becomes an option of the view, not a copy.
-- Scrolling holds the requested offset (needed when the capture arrives later) and clamps what is shown. Once a capture comes back shorter than it was asked for, history has run out, and the requested offset must stop growing. This holds for local and remote panes alike.
+- Each pane keeps its own pinning and scroll semantics. These become options of the view, not copies:
+  - the per-repo coordinator stays bottom-pinned and trims trailing blank rows; the others stay top-pinned;
+  - local panes clamp the stored offset to the wrapped output, as today;
+  - `RemotePane` keeps holding the requested offset and clamping what it shows, because its larger capture arrives on a later read (a network difference).
 - Split polling out of `RemotePane` into a peer pane poller with `TmuxPoller`'s shape: target, lines, output and error callbacks, stale-result discard, unchanged-output skip. Keep its rules: at most one read per peer, the 2 s interval, pause while a dialog shows, and the 15 s deadline and keep rule of SPEC §20.4–20.5.
 
 **Remote parity in this phase**
-1. Asking for more history fetches at once, as `TmuxPoller.setLines` does, instead of waiting for the next 2 s tick.
-2. When the host reports that the agent's session is unavailable, show the local no-session panel (id, state, `No active tmux session`, and the stopped note when the state is `stopped`) instead of an error line under the old capture. A link or read failure keeps today's behavior (last capture plus error line), since a local pane has no such failure. An explicit reply shape is preferred over matching error text; an older peer's error reply still shows the error line.
+1. A larger capture budget fetches at once, as `TmuxPoller.setLines` does, instead of waiting for the next 2 s tick. The usual one-read-per-peer rule still applies.
+2. When the host's agent session is unavailable, show the local no-session panel (id, state, `No active tmux session`, and the stopped note when the state is `stopped`). The host signals this with an explicit `agent-pane` reply shape defined in SPEC §20.4; the viewer does not match error text. A link or read failure keeps today's last capture plus error line, since a local pane has no such failure.
 3. The waiting text matches the local `Waiting for tmux output...`.
 4. While this machine's `ib-remote-…` session for that agent has an attached client, the pane shows the local `[opened in terminal]` panel. SPEC §20.5 says the remote window keeps that client's size, which is the reason the local pane hides its capture.
 
-**Must stay the same:** every local pane's output. The remote rules in SPEC §20.5 not listed above.
+**Must stay the same:** every local pane's output and scroll behavior. The remote rules in SPEC §20.5 not listed above.
 
-**Done when:** the three copies of the scroll window and indicator, the three chrome caches and the four budget formulas are gone; `RemotePane` holds rendering only; SPEC §20.5 describes the parity changes; the checks pass.
+**Tests:**
+- Scrolling back before the larger capture arrives, and after it does.
+- Logical lines joined by `tmux -J`.
+- A reply trimmed by `encodePane`'s byte cap.
+- The 5,000-line wire cap.
+- A resize while scrolled back.
+- The new no-session reply.
+
+**Done when:** the three copies of the scroll window and indicator, the three chrome caches and the four budget formulas are gone; `RemotePane` holds rendering only; SPEC §20.4–20.5 describe the parity changes and the reply shape; the checks pass.
 
 ### Phase 3: row and info-panel parity
 
 **Change**
-- **Wire.** Add optional `icon` (the host's `resolveAgentIcon(meta)`) and `summary` (`meta.summary ?? meta.prompt`, one line, capped) to `RemoteAgent`, `toRemoteAgents` and `parseRemoteAgent`. On receipt, sanitize them as the other fields are, and cap the icon to one character cell or two. A missing icon falls back to the same rule `resolveAgentIcon` applies to `agentType`.
+- **Wire.** Add two required fields to `RemoteAgent`, `toRemoteAgents` and `parseRemoteAgent`:
+  - `icon`: the host's `resolveAgentIcon(meta)`. On receipt, sanitize it and cap it to one character cell or two.
+  - `summary`: a one-line excerpt of `meta.summary ?? meta.prompt`, capped at 160 characters, as the local row shows.
+
+  Update SPEC §20.4: its "ten fields" and "excludes prompts" sentences become "includes a 160-character one-line excerpt of the summary or prompt". The full prompt stays on demand (`agent-prompt`). Test the snapshot's 1 MB cap with many agents at the maximum excerpt length.
 - **Rows.** Remote agent rows use the local row layout: `<connector>[⚠ ]<icon> [★ ]<name>  <state>  <age>`, plus `<model>  <summary>` in full width. Age is `computeAge(createdEpoch)`. Italic, and italic plus dim while offline, remain the remote marker. The 16-cell cap on a remote state remains.
+- **Safe state color.** The shared row formatter and info panel look up state colors with the own-property rule of `remoteStateColor`. Test peer states named `constructor`, `toString` and `__proto__` through both.
 - **Orphan marker.** A remote agent whose manager is not among its peer's agents in that repo gets `⚠` and the info panel's `Manager not found` line, as a local agent does.
-- **Info panel.** One renderer for both. A remote agent shows the local fields it has: Type, Full id, the nickname line, the orphan warning, Model and Summary. A `Machine: <peer> · <link>` line replaces the `Remote agent (read-only)` title. Process lights, Git Status, Sandbox and Paths wait for Phase 9.
+- **Info panel.** One renderer for both, taking plain fields rather than a fabricated `Agent`. A remote agent shows the local fields it has: Type, Full id, the nickname line, the orphan warning, Model and Summary. A `Machine: <peer> · <link>` line replaces the `Remote agent (read-only)` title. Process lights, Git Status, Sandbox and Paths wait for Phase 9.
 
 **Must stay the same:** local rows and the local info panel; column alignment across local and remote rows; offline dimming.
 
-**Done when:** `formatRemoteAgentRow` and `renderRemoteInfo` are gone or reduced to the remote marker and the Machine line; SPEC §20.4 lists the new fields and §20.5 the new row and panel; the checks pass.
+**Done when:** `formatRemoteAgentRow` and `renderRemoteInfo` are gone or reduced to the remote marker and the Machine line; SPEC §20.4 lists the new fields and their disclosure, and §20.5 the new row and panel; the checks pass.
 
 ### Phase 4: one tree builder
 
@@ -95,20 +125,33 @@ Waves: 1 → (2 ∥ 3) → (4 ∥ 5 ∥ 7) → 6 → (8 ∥ 9) → 10.
 
 **Removed:** `recomputeConnectorsForVisible`, `visibleRemoteAgents`' connector code, and `buildVisibleList`'s rewrite of `└`/`    ` (inventory item 3).
 
-**Must stay the same:** the current tree for every case the tests cover. That includes spawn-order interleaving and its tie rules (SPEC §20.5), cycle handling, the remote eight-level drawing cap (a bound on untrusted peer data; local stays uncapped), parent-directory groups and `Peer Only`, pins, and selection by key.
+**Must stay the same:** the current tree for every case the tests cover. That includes:
+- spawn-order interleaving and its tie rules (SPEC §20.5);
+- cycle handling;
+- the remote eight-level drawing cap (a bound on untrusted peer data; local stays uncapped);
+- parent-directory groups and `Peer Only`;
+- pins, and selection by key.
 
-**Done when:** one connector algorithm remains; the `agent-tree`, `peer-repos` and dashboard tree tests pass unchanged; the checks pass.
+**Done when:** one connector algorithm remains; the existing `agent-tree`, `peer-repos` and dashboard tree expectations pass unchanged; the checks pass.
 
 ### Phase 5: shared send and answer flows
 
 **Change**
 - One answer-question flow, given `{ label, send(text, controls), acknowledge() }`. It keeps: frozen while in flight, keep the draft on failure, never resend an accepted answer, retry only the acknowledge. The remote send uses `controls` for cancel and the "Waiting for <peer> to confirm…" note.
-- One single-target send dialog, given `{ label, send, sendAll?, sendEsc? }`. The remote side leaves out the optional parts, as today.
+- One single-target send dialog, given `{ title, send, sendAll?, sendEsc? }`. It serves:
+
+  | Dialog | Title | Optional parts |
+  |---|---|---|
+  | `handleSend` (single target) | `Send message to <id>:` | send-to-all, [Send Esc] |
+  | `handleSendToRepoCoordinator` | `Send message to <id> (coordinator):` | [Send Esc]; no send-to-all |
+  | `handleSendToRemote` | as today | none |
+
+  Each keeps its close rule: a local dialog closes on acceptance and keeps the draft on failure; a remote one closes once the send is pending.
 - One helper for the pending-command bookkeeping that `runRemoteRowCommand` and `runRemotePermissions` repeat.
 
-**Must stay the same:** every dialog, notice and draft rule, local and remote. The send-to-all dialog of a local send.
+**Must stay the same:** every dialog, notice and draft rule, local and remote. The send-to-all behavior of a local send.
 
-**Done when:** `answerPeerQuestion` and the duplicated dialog bodies are gone; the checks pass with test changes limited to moved helpers.
+**Done when:** `answerPeerQuestion` and the duplicated dialog bodies are gone; existing expectations are unchanged; the checks pass.
 
 ### Phase 6: agent handle and action table
 
@@ -116,11 +159,17 @@ Waves: 1 → (2 ∥ 3) → (4 ∥ 5 ∥ 7) → 6 → (8 ∥ 9) → 10.
 - An `AgentHandle` for the selected agent row, local or remote: a label, a capability set, and the actions dashboard keys run (send, merge with check, retire, pause, resume, permissions, diff, terminal, questions, favorite).
 - A local handle wraps `Agent` and the `ib-commands` / `agent-actions` calls. A remote handle wraps the remote row and `PeerService`, including the pending-command entries and the "still selected after the await" checks.
 - One action table maps each key to its capability, its handler, its footer hint and its help row.
-- The guard becomes "refuse unless the selected row has the capability", still default-deny, still ahead of dispatch and the palette.
+- The guard becomes "refuse unless the selected row has the capability", still default-deny, still ahead of dispatch and the palette. It keeps today's contextual exceptions:
+  - QUESTIONS (`g`, Enter and Esc while a remote agent's questions show);
+  - a remote-only header's `c`;
+  - a peer coordinator's resize and mode-jump notices;
+  - `;`/`l` scrolling.
 - The footer and help come from the table. The remote footer is the local footer filtered by capability, so it lists the keys in the local order.
 - Repo headers and the system and peer coordinators go through the same table with their own capability sets.
 
 **Must stay the same:** what every key does on every row kind. Only the remote footer's order and wording may change, toward the local one; SPEC §20.5 records it.
+
+**Tests:** a matrix of row kind (local agent, local repo header, system coordinator, remote agent, remote-only header, peer coordinator) × every key, through both direct keys and the command palette. It covers default denial of an unknown action, the contextual exceptions above, and that a local and a remote agent with the same id never reach each other's handle.
 
 **Done when:** no handler opens with `if (row?.kind === "remote-agent")`; `isRemoteAllowedKey` and the hand-built remote footer strings are gone; adding a remote action means a handle method plus a table entry; the checks pass.
 
@@ -128,7 +177,7 @@ Waves: 1 → (2 ∥ 3) → (4 ∥ 5 ∥ 7) → 6 → (8 ∥ 9) → 10.
 
 **Change**
 - **Client.** One reply decoder for the repeated "decode, refuse `op: error`, check shape" step in `requestPane`, `requestAgentPrompt`, `requestLifecycle`, `requestAcknowledge` and `requestPermissions`. One wrapper for the "outcome unknown — check <machine>" mapping shared by lifecycle and permissions.
-- **Responder.** `serveRequest`'s JSON ops become a table. The pairing re-check after an asynchronous answer (pane, diff, prompt) and the error-reply wrapping are each written once.
+- **Responder.** `serveRequest`'s JSON ops become a table. The pairing re-check after an asynchronous answer (pane, diff, prompt) and the error-reply wrapping are each written once. This table is where Phases 8–10 add ops.
 
 **Must stay the same:** every byte on the wire, every error text, every timeout, and every log line.
 
@@ -136,25 +185,42 @@ Waves: 1 → (2 ∥ 3) → (4 ∥ 5 ∥ 7) → 6 → (8 ∥ 9) → 10.
 
 ### Phase 8: right-pane modes on remote agents
 
-**Change:** the right pane's modes work on a remote agent as on a local one, through handle methods and peer ops.
+Two parts, in order, under one manager.
 
-| Mode | How it reaches the remote agent |
-|---|---|
-| DIFF | The existing `agent-diff` op, drawn with `colorizeDiff` |
-| STATUS | A new op returning what the local STATUS mode shows |
-| AGENT LOG, WATCHDOG LOG, PROXY LOG | One new op reading a byte window of the named agent file, with `readAgentFileWindow`'s window rules |
-| DENIALS | The same file op, parsed locally with `parseDenials` |
+**8a. Host read ops.** Each returns what the local loader shows, computed on the host with the local code:
 
-Each read follows the `agent-prompt` pattern: only while the mode shows, cached per agent, at most one read at a time.
+| Mode | Op returns | Local loader it matches |
+|---|---|---|
+| DIFF | `diffAgent`'s output as sanitized display text, capped | `loadDiff` |
+| STATUS | `statusAgent`'s output, the same way | `loadStatus` |
+| AGENT LOG, WATCHDOG LOG, PROXY LOG | A byte window of one file | `loadTailLog` |
+| DENIALS | The host's `parseDenials` over the whole `agent.log`, capped by count and bytes | `loadDenials` |
+
+- The DIFF op is separate from the existing `agent-diff` patch, which stays for `o`: the patch includes uncommitted work against `main`, while the pane shows the committed branch against its parent.
+- The log op takes a closed enum (`agent-log`, `watchdog-log`, `proxy-log`) that the host maps to its file names, plus bounded integer window inputs. It replies with the file size and window metadata `readAgentFileWindow` uses, and its text is sanitized with newlines kept.
+- DENIALS counts every denial in the log, not just those in a window, as locally.
+
+**Tests:**
+- DIFF: a managed agent with commits only on its parent, uncommitted edits, a binary change, and an empty diff.
+- DENIALS: a denial older than any window, and repeated denials.
+- Log op: path-like or unknown file names, wrong repo, unknown agent, revoked pairing.
+
+**8b. Shared presentation.** The right pane draws these modes for a remote agent through the local mode code:
+- the full-width modes (`FULL_WIDTH_MODES`) leave the split as locally;
+- focus, scrolling and cache invalidation per mode match the local ones;
+- tail logs follow the local window-coverage and growth rules;
+- reads happen only while the mode shows, at most one at a time, as `RemotePrompt` does.
+
+ERRORS is this dashboard's own list (errors and orphaned local tmux sessions), not agent data. On a remote row it shows that list as it does on a local row.
 
 **Must stay the same:** local modes; remote coordinators keep their fixed view.
 
-**Done when:** `Not available for remote agents` remains only for modes with no remote equivalent (it should end up with none for agents); SPEC §20.4 documents the ops and their caps; the checks pass.
+**Done when:** `Not available for remote agents` is no longer shown for any mode on a remote agent; SPEC §20.4 documents each op, its inputs, caps and disclosure; the checks pass.
 
 ### Phase 9: live info-panel fields on remote agents
 
 **Change**
-- Sandbox and Paths cross in the snapshot as optional fields. Both are static meta.
+- Sandbox and Paths cross in the snapshot as display projections with typed parsers. Sandbox is the host's `kernelSandboxStatus` text. Paths is the three lists the panel shows, capped by count and length. The SPEC records the disclosure.
 - The process lights (CLI, Watchdog, Tmux) and the Git Status line (clean/dirty, head, commit count) come from one on-demand op. It is polled only while the remote agent is selected, at the local probe's interval.
 
 **Must stay the same:** the local info panel and its probes.
@@ -165,12 +231,13 @@ Each read follows the `agent-prompt` pattern: only while the mode shows, cached 
 
 Each action is a handle method, plus a peer op where needed:
 
-- `N` nickname;
-- `r` reassign within the peer's repo;
-- `!` nuke, with the local confirmation;
-- `O` diff against the manager (a base option on `agent-diff`);
-- `S` snapshot (the capture is already local, so no new op);
-- `[Send Esc]` in the send dialog.
+- **`N` nickname.**
+- **`!` nuke,** with the local confirmation.
+- **`O` diff against the manager:** a base option on `agent-diff`.
+- **`r` reassign.** The host resolves the picker's candidates with the local rules (`meta.worker`, same repo, archived, descendants), since the snapshot does not carry them. It revalidates the chosen manager immediately before calling `reassignAgent`. Test custom worker types, descendants, the same ids on different machines and repos, and a parent that changes while the picker is open.
+- **`S` snapshot.** The host runs its local snapshot code for its agent: a fresh capture, state detection, the wrapped and unwrapped files under its agent's debug-logs and its snapshots directory, and the note. It returns the snapshot text. The viewer writes a copy into its own snapshots directory under a name built from validated ids, never from a peer-supplied path, and shows the local notice.
+- **`[Send Esc]`** in the send dialog.
+- **`@` jump.** It lists and selects remote agents as local ones, through the shared selection and the handle. Today `handleFuzzyAgent` filters them out and SPEC §20.5 says the jump offers local rows; both change.
 
 Not ported:
 
@@ -179,11 +246,11 @@ Not ported:
 
 **Open question, to ask Adam before this phase:** should the send dialog's send-to-all include remote agents?
 
-**Done when:** each listed key works on a remote agent with the local dialog and notices; SPEC §20.5 updated; the checks pass.
+**Done when:** each listed key works on a remote agent with the local dialog and notices; SPEC §20.4–20.5 updated; the checks pass.
 
 ## Process
 
-1. **Plan review.** One `sol` agent reviews this plan against the code. Accepted findings are folded in before Phase 1.
+1. **Plan review.** One `sol` agent reviewed this plan (round 1, linked above). Its findings are folded in.
 2. **Implementation.** Per phase, one `manager` sub-agent implements on its own branch, forked from `agent/peer-and-local-share`. It may split the work among workers, and it reports when the checks pass.
 3. **Review.** Two `sol` reviewers independently review the manager's branch against its phase section. They report findings and change nothing.
 4. **Fix and repeat.** Every code issue and every meaningful doc issue goes back to the manager. Fresh reviewers review the fixed branch. This repeats until a round finds nothing.

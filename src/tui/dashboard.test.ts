@@ -14921,3 +14921,88 @@ describe("the peer snapshot's clone-info cache", () => {
     expect([...dashboard.repoCloneInfo]).toEqual([["/repos/new", { remoteUrl: "git@github.com:owner/new.git", relPath: null }]]);
   });
 });
+
+describe("footer and palette regressions (plan Phase 6)", () => {
+  function setupLocalRows() {
+    const dashboard = makeDashboard();
+    Object.defineProperty(process.stdout, "rows", { value: 40, writable: true, configurable: true });
+    const agent = _makeAgent({ id: "agent-a", repoPath: "/repos/alpha", repoName: "alpha" });
+    agent.state = "running";
+    dashboard.setRepos([{ path: "/repos/alpha", name: "alpha" }]);
+    dashboard.onUpdate([agent], [makeFlatRepoHeader("alpha", "/repos/alpha", true), makeFlatAgent(agent, { connector: "└── " })], []);
+    return dashboard;
+  }
+  const footerRows = (dashboard: DashboardComponent) =>
+    ((dashboard as any).statusBar.render(200) as string[]).map((row) => row.replace(/\d{2}:\d{2}  /, "HH:MM  "));
+
+  test("a local agent's and a local repo header's footers are pinned byte for byte", () => {
+    const dashboard = setupLocalRows();
+    const statusBar = (dashboard as any).statusBar;
+    expect(dashboard.agentTree.selectedRepoHeader).toBe("alpha");
+    expect(footerRows(dashboard)).toEqual([
+      `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    q: questions${RESET}`,
+      `${DIM}HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    A: add repo${RESET}`,
+    ]);
+    statusBar.hasResolvableWarnings = true;
+    statusBar.pendingQuestions = 2;
+    statusBar.errorCount = 3;
+    expect(footerRows(dashboard)).toEqual([
+      `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    q: questions (2)  ${BOLD}${RED}[3 errors]${RESET}${DIM}${RESET}`,
+      `${DIM}HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    A: add repo    f: fix${RESET}`,
+    ]);
+
+    dashboard.handleInput("j");
+    expect(dashboard.selectedAgent?.id).toBe("agent-a");
+    expect(footerRows(dashboard)).toEqual([
+      `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    q: questions (2)    s: send    m: merge  ${BOLD}${RED}[3 errors]${RESET}${DIM}${RESET}`,
+      `${DIM}HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    x: retire${RESET}`,
+    ]);
+    statusBar.pendingQuestions = 0;
+    statusBar.errorCount = 0;
+    expect(footerRows(dashboard)).toEqual([
+      `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    q: questions    s: send    m: merge${RESET}`,
+      `${DIM}HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    x: retire${RESET}`,
+    ]);
+  });
+
+  test("the command palette lists its commands in order", () => {
+    const dashboard = setupLocalRows();
+    dashboard.handleInput("/");
+    expect(assertDialog(dashboard.dialog!, "fuzzy").allItems).toEqual([
+      "AGENT LOG — show agent log",
+      "WATCHDOG LOG — show watchdog log",
+      "PROXY LOG — show sandbox proxy log",
+      "INITIAL PROMPT — show initial prompt",
+      "DENIALS — show tool denials",
+      "TREE — show full agent tree",
+      "ERRORS — show errors",
+      "DIFF — run ib diff",
+      "STATUS — run ib status",
+      "QUESTIONS — show pending questions",
+      "send message — s",
+      "merge agent — m",
+      "retire agent — x",
+      "force kill agent — !",
+      "resume agent — R",
+      "pause agent — P",
+      "reassign manager — r",
+      "nickname agent — N",
+      "new agent — a",
+      "clone repo here (peer-only repo) — c",
+      "open worktree — w",
+      "open diff in tool — o",
+      "open diff vs manager in tool — O",
+      "open in Ghostty (repo/worktree) — G",
+      "open in Ghostty (Claude tmux) — C",
+      "debug snapshot — S",
+      "fuzzy jump to agent/repo/coordinator — @",
+      "add repo — A",
+      "remove repo — D",
+      "help — ?",
+      "setup (Hooks, Config, Peers, Scheduled) — h",
+      "setup: Peers tab — I",
+      "scroll up — ;",
+      "scroll down — l",
+    ]);
+  });
+});

@@ -1184,6 +1184,76 @@ describe("handleHelp", () => {
     expect(lines[4]!.startsWith(row("", ""))).toBe(true);
     expect(lines[4]!.trim()).not.toBe("");
   });
+
+  test("help lists every key section and row, byte for byte", () => {
+    const { ctx, dialogs } = makeMockCtx();
+    handleHelp(ctx);
+    const bold = "\x1b[1m";
+    const reset = "\x1b[0m";
+    const header = (title: string) => `${bold}${title}${reset}`;
+    const row = (key: string, desc: string) => `  ${bold}${key.padEnd(18)}${reset}${desc}`;
+    expect(assertDialog(dialogs[0]!, "help").lines).toEqual([
+      header("Navigation"),
+      row("j / k / ↑↓", "select agent"),
+      row("1 / 2 / 3", "switch sidebar (Agents / Teams / Favorites)"),
+      row("@", "fuzzy jump to agent/repo/coordinator"),
+      row("/", "fuzzy mode picker"),
+      "",
+      header("Panes"),
+      row("p / n / ←→", "cycle pane left/right"),
+      row("[ / ]", "resize tmux/right split"),
+      row("d / g / e / q", "diff / status / errors / questions"),
+      "",
+      header("Scroll"),
+      row(";", "scroll up"),
+      row("l", "scroll down"),
+      "",
+      header("Actions"),
+      row("s", "send message"),
+      row("E", "cross-repo send"),
+      row("T", "create team"),
+      row("t", "add agent to team / remove from team"),
+      row("b", "add permission / toggle sub-agent spawning (Tab)"),
+      row("m", "merge"),
+      row("x / !", "retire / nuke (all if none selected)"),
+      row("R", "resume"),
+      row("P", "pause"),
+      row("r", "reassign"),
+      row("N", "nickname agent"),
+      row(".", "favorite/unfavorite agent (★, Favorites tab)"),
+      row("a", "new agent"),
+      "",
+      header("Team (Teams tab)"),
+      row("t", "edit roster (on a team)"),
+      row("x", "disband / remove a member (on a team)"),
+      row("x", "remove from team / retire (on a member)"),
+      "",
+      header("Repo"),
+      row("+ / A", "add repo"),
+      row("x / D", "remove repo (on header)"),
+      row("r", "rename repo (on header)"),
+      row("c", "clone here (on a repo only a peer has)"),
+      row("f", "fix resolvable health warnings"),
+      row("V", "cycle filter: all / non-empty / running-only"),
+      row(".", "pin/unpin repo (on header; stays visible under V)"),
+      "",
+      header("Open"),
+      row("w", "worktree"),
+      row("o", "diff tool"),
+      row("O", "diff tool vs manager"),
+      row("G", "Ghostty (repo/worktree)"),
+      row("C", "Ghostty (Claude tmux; remote agent: its terminal)"),
+      row("S", "snapshot"),
+      "",
+      header("App"),
+      row("?", "help"),
+      row("h", "setup (Hooks, Config, Peers, Scheduled)"),
+      row("I", "setup: Peers tab (id and pairing)"),
+      row("Ctrl-C", "quit"),
+      "",
+      "\x1b[2mPress any key to dismiss\x1b[0m",
+    ]);
+  });
 });
 
 describe("handleFuzzyAgent nickname search", () => {

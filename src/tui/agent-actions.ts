@@ -1373,6 +1373,219 @@ function mergeDialog(ctx: ActionCtx, label: string, output: string, merge: (keep
   });
 }
 
+/**
+ * How a send drives the frozen dialog that started it (plan Phase 5). A local
+ * send leaves these alone. A remote send (SPEC §20.5) sets what Esc does while
+ * it is in flight and, once its request is written, the note shown instead of
+ * `Sending… Esc: cancel`, and it reports when it is pending in the header alert.
+ */
+interface SendControls {
+  /** What Esc does while the send is in flight; unset, Esc does nothing. */
+  setCancel(cancel: (() => void) | undefined): void;
+  /** Shown in place of `Sending… Esc: cancel` while the send is in flight. */
+  setNote(note: string | undefined): void;
+  /** The send is pending in the header alert, after any path dialog. */
+  pending(): void;
+}
+
+/** The send dialog's {@link SendControls}: it also hears when the recipient accepts. */
+interface SendDialogControls extends SendControls {
+  accepted(): void;
+}
+
+/**
+ * What the single-target send dialog sends to (plan Phase 5): a local agent, a
+ * per-repo coordinator, or a remote agent or peer coordinator.
+ */
+interface SendDialogTarget {
+  /** The dialog's title: `Send message to <target>:`. */
+  title: string;
+  /**
+   * Send the trimmed draft and show the outcome as a notice, calling
+   * `controls.accepted()` once the recipient accepts it. The dialog stays
+   * frozen until the returned promise settles; returning nothing means the
+   * send ended at once.
+   */
+  send(text: string, controls: SendDialogControls): Promise<unknown> | void;
+  /** When set, the dialog has the send-to-all toggle (Ctrl-A), and this sends while it is on. */
+  sendAll?: SendDialogTarget["send"];
+  /** When set, the dialog has [Send Esc], which runs this. */
+  sendEsc?: () => void;
+}
+
+/**
+ * The one single-target send dialog, local and remote. Send with an empty
+ * draft closes it with `Send cancelled`, so no attachment is copied. While a
+ * send is in flight the dialog is frozen: a second Send is ignored, and Esc
+ * does only what the send set. It closes when the recipient accepts and keeps
+ * the draft otherwise. A send that is pending in the header alert (a remote
+ * one, SPEC §20.5) closes it at once instead, since a remote send waits on the
+ * whole transfer; when that send then fails or is cancelled, the dialog comes
+ * back with its draft, unless another dialog is open by then.
+ */
+function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
+  const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
+    type: "textarea",
+    prompt: target.title,
+    buffer: new TextBuffer(),
+    focusedButton: "text",
+    ...(target.sendAll ? { sendAll: false } : {}),
+    ...(target.sendEsc ? { onSendEsc: target.sendEsc } : {}),
+    onSubmit: (message: string) => {
+      if (dialog.inFlight) return;
+      const trimmed = message.trim();
+      if (!trimmed) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
+      let pending = false;
+      let accepted = false;
+      const controls: SendDialogControls = {
+        setCancel: (cancel) => { dialog.onCancelInFlight = cancel; },
+        setNote: (note) => { dialog.inFlightNote = note; },
+        pending: () => {
+          pending = true;
+          if (ctx.dialog === dialog) ctx.closeDialog();
+        },
+        accepted: () => {
+          accepted = true;
+          // A pending send's dialog has closed already, and another may be open now.
+          if (!pending) ctx.closeDialog();
+        },
+      };
+      const send = dialog.sendAll && target.sendAll ? target.sendAll : target.send;
+      dialog.inFlight = true;
+      const running = send(trimmed, controls);
+      if (!running) { dialog.inFlight = false; return; }
+      void running.finally(() => {
+        dialog.inFlight = false;
+        dialog.onCancelInFlight = undefined;
+        dialog.inFlightNote = undefined;
+        if (pending && !accepted && !ctx.dialog) ctx.showDialog(dialog);
+        ctx.tui?.requestRender();
+      });
+    },
+  };
+  ctx.showDialog(dialog);
+}
+
+/**
+ * Send `text` to the local `agent` (SPEC §4.1.2): when it names files, the
+ * path dialog asks which to copy as attachments first, then
+ * `sendStagedMessage` queues it. Resolves true once the queue accepts it. A
+ * failure shows `Send failed: <reason>` and a cancelled path dialog
+ * `cancelNotice`; both resolve false, so the dialog keeps the draft.
+ */
+function sendLocal(ctx: ActionCtx, agent: Agent, text: string, cancelNotice: string): Promise<boolean> {
+  return promptAndStageAttachmentsIfNeeded({
+    text,
+    baseDir: agent.repoPath,
+    showDialog: (dialog) => ctx.showDialog(dialog),
+    closeDialog: () => ctx.closeDialog(),
+    setNotice: (text, kind) => ctx.setNotice(text, kind),
+    onConfirm: async (processedText) => {
+      const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
+      if (!result.ok) ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
+      return result.ok;
+    },
+    onCancel: () => ctx.setNotice(cancelNotice, "info"),
+  });
+}
+
+/**
+ * Send `text` to a remote agent or peer coordinator through the dashboard's
+ * remote send (submitRemoteMessage, SPEC §20.5: the caller gate, attachments,
+ * the pending entry, the notice). Esc cancels it until it is written; after
+ * that the dialog shows `Waiting for <peer> to confirm…` and Esc only says it
+ * cannot cancel, since aborting a written request would only leave its
+ * outcome unknown. Resolves true once the peer accepts it.
+ */
+function sendRemote(ctx: ActionCtx, remote: RemoteMessageEntry, peerName: string, text: string, controls: SendControls): Promise<boolean> {
+  const controller = new AbortController();
+  controls.setCancel(() => controller.abort(new Error("Send cancelled")));
+  return ctx.submitRemoteMessage(remote, text, controller, {
+    onPending: () => controls.pending(),
+    onSent: () => {
+      controls.setNote(`Waiting for ${peerName} to confirm…`);
+      controls.setCancel(() => ctx.setNotice(`Cannot cancel: waiting for ${peerName} to confirm`, "info"));
+      ctx.tui?.requestRender();
+    },
+  });
+}
+
+/** The send dialog's send to a local agent or per-repo coordinator: it closes once `agent` accepts. */
+function localSendTo(ctx: ActionCtx, agent: Agent): SendDialogTarget["send"] {
+  return (text, controls) => ctx.executeAndRefresh(async () => {
+    if (!await sendLocal(ctx, agent, text, "Send cancelled")) return;
+    controls.accepted();
+    ctx.setNotice(`Sent to ${agent.id}`, "info");
+  });
+}
+
+/**
+ * The send-to-all toggle's send: `text` to every non-archived agent with an
+ * active tmux session, its attachments staged once from `agent`'s repo.
+ * `acceptedAll` remembers the recipients already accepted, so an
+ * identical-draft retry after a partial failure resends only the remainder.
+ * It is scoped to `acceptedAllKey` (the exact message) and reset the moment
+ * the draft text changes, so an EDITED message is sent afresh to everyone.
+ */
+function sendToAllAgents(ctx: ActionCtx, agent: Agent): SendDialogTarget["send"] {
+  const acceptedAll = new Set<string>();
+  let acceptedAllKey = "";
+  return (text, controls) => {
+    if (text !== acceptedAllKey) { acceptedAll.clear(); acceptedAllKey = text; }
+    const targets = ctx.agentTree.flatList.filter(
+      (f): f is Extract<FlatEntry, { kind: "agent" }> => f.kind === "agent" && !f.agent.archived && !!f.agent.meta.tmux_session
+    );
+    if (targets.length === 0) { ctx.closeDialog(); ctx.setNotice("No active agents to send to", "error"); return; }
+    // Never resend to a recipient that accepted this message on an earlier attempt.
+    const pending = targets.filter((f) => !acceptedAll.has(f.agent.id));
+    if (pending.length === 0) {
+      controls.accepted();
+      ctx.setNotice(`Sent to ${acceptedAll.size} agents`, "info");
+      return;
+    }
+    return ctx.executeAndRefresh(async () => {
+      await promptAndStageAttachmentsIfNeeded({
+        text,
+        baseDir: agent.repoPath,
+        showDialog: (dialog) => ctx.showDialog(dialog),
+        closeDialog: () => ctx.closeDialog(),
+        setNotice: (text, kind) => ctx.setNotice(text, kind),
+        onConfirm: async (processedText) => {
+          let failed = 0;
+          for (const f of pending) {
+            const result = await sendStagedMessage(f.agent, processedText, { cwd: "/", attachmentBaseDir: f.agent.repoPath });
+            if (result.ok) acceptedAll.add(f.agent.id); else failed++;
+          }
+          // The dialog closes only once every recipient has accepted.
+          if (failed === 0) {
+            controls.accepted();
+            ctx.setNotice(`Sent to ${acceptedAll.size} agents`, "info");
+          } else {
+            ctx.setNotice(`Sent to ${acceptedAll.size} agents, ${failed} failed — press Send to retry`, "error");
+          }
+        },
+        onCancel: () => {
+          ctx.setNotice("Send cancelled", "info");
+        },
+      });
+    });
+  };
+}
+
+/** [Send Esc] on a local agent's send dialog: close it and send Esc to the agent's tmux session. */
+function sendEscTo(ctx: ActionCtx, agent: Agent): () => void {
+  return () => {
+    ctx.closeDialog();
+    const session = agent.meta.tmux_session;
+    if (!session) { ctx.setNotice("No active tmux session", "error"); return; }
+    ctx.executeAndRefresh(async () => {
+      const ok = await sendTmuxEscape(session);
+      if (ok) ctx.setNotice(`Sent Esc to ${agent.id}`, "info");
+      else ctx.setNotice(`Failed to send Esc to ${agent.id}`, "error");
+    });
+  };
+}
+
 export function handleSend(ctx: ActionCtx) {
   if (ctx.remoteSelection) {
     if (ctx.remoteSelection.kind !== "remote-repo-header") handleSendToRemote(ctx, ctx.remoteSelection);
@@ -1417,113 +1630,12 @@ export function handleSend(ctx: ActionCtx) {
   // send target is correct without going through the agentTree.
   const agent = teamSel?.kind === "agent" ? teamSel.agent : ctx.agentTree.selectedAgent;
   if (!agent) return;
-  // Per-dialog send state, kept across failed submits so the draft stays editable.
-  // While a send is in flight the dialog itself is frozen (`dialog.inFlight`), so
-  // it cannot be re-submitted or cancelled out from under the send. `acceptedAll`
-  // remembers the send-all recipients already accepted so an identical-draft
-  // retry after a partial failure resends only the remainder; it is scoped to
-  // `acceptedAllKey` (the exact message) and reset the moment the draft text
-  // changes, so an EDITED message is sent afresh to everyone.
-  const acceptedAll = new Set<string>();
-  let acceptedAllKey = "";
-  const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
-    type: "textarea",
-    prompt: `Send message to ${agent.id}:`,
-    buffer: new TextBuffer(),
-    focusedButton: "text",
-    sendAll: false,
-    onSendEsc: () => {
-      ctx.closeDialog();
-      const session = agent.meta.tmux_session;
-      if (!session) { ctx.setNotice("No active tmux session", "error"); return; }
-      ctx.executeAndRefresh(async () => {
-        const ok = await sendTmuxEscape(session);
-        if (ok) ctx.setNotice(`Sent Esc to ${agent.id}`, "info");
-        else ctx.setNotice(`Failed to send Esc to ${agent.id}`, "error");
-      });
-    },
-    onSubmit: (message: string) => {
-      // Duplicate-submit guard: ignore a Send press while a send is in flight.
-      if (dialog.inFlight) return;
-      // Cancellation-by-empty closes without sending — no attachment is copied.
-      if (!message.trim()) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
-      const trimmed = message.trim();
-      if (dialog.sendAll) {
-        // The accepted set only applies to the SAME message. If the draft text
-        // changed since it was populated, this is a new message — reset so it is
-        // sent to everyone, not silently skipped for earlier recipients.
-        if (trimmed !== acceptedAllKey) { acceptedAll.clear(); acceptedAllKey = trimmed; }
-        // Send to all non-archived agents with active tmux sessions, skipping any
-        // already accepted on a prior identical-draft retry (never resend those).
-        const targets = ctx.agentTree.flatList.filter(
-          (f): f is Extract<FlatEntry, { kind: "agent" }> => f.kind === "agent" && !f.agent.archived && !!f.agent.meta.tmux_session
-        );
-        if (targets.length === 0) { ctx.closeDialog(); ctx.setNotice("No active agents to send to", "error"); return; }
-        const pending = targets.filter((f) => !acceptedAll.has(f.agent.id));
-        if (pending.length === 0) {
-          // Everything already accepted on an earlier attempt — nothing to resend.
-          ctx.closeDialog();
-          ctx.setNotice(`Sent to ${acceptedAll.size} agents`, "info");
-          return;
-        }
-        dialog.inFlight = true;
-        void ctx.executeAndRefresh(async () => {
-          await promptAndStageAttachmentsIfNeeded({
-            text: trimmed,
-            baseDir: agent.repoPath,
-            showDialog: (dialog) => ctx.showDialog(dialog),
-            closeDialog: () => ctx.closeDialog(),
-            setNotice: (text, kind) => ctx.setNotice(text, kind),
-            onConfirm: async (processedText) => {
-              let failed = 0;
-              for (const f of pending) {
-                const result = await sendStagedMessage(f.agent, processedText, { cwd: "/", attachmentBaseDir: f.agent.repoPath });
-                if (result.ok) acceptedAll.add(f.agent.id); else failed++;
-              }
-              if (failed === 0) {
-                // Close only once every recipient has accepted.
-                ctx.closeDialog();
-                ctx.setNotice(`Sent to ${acceptedAll.size} agents`, "info");
-              } else {
-                // Keep the draft open; the accepted set makes a retry resend only the
-                // remaining agents.
-                ctx.setNotice(`Sent to ${acceptedAll.size} agents, ${failed} failed — press Send to retry`, "error");
-              }
-            },
-            onCancel: () => {
-              ctx.setNotice("Send cancelled", "info");
-            },
-          });
-        }).finally(() => { dialog.inFlight = false; });
-      } else {
-        dialog.inFlight = true;
-        void ctx.executeAndRefresh(async () => {
-          await promptAndStageAttachmentsIfNeeded({
-            text: trimmed,
-            baseDir: agent.repoPath,
-            showDialog: (dialog) => ctx.showDialog(dialog),
-            closeDialog: () => ctx.closeDialog(),
-            setNotice: (text, kind) => ctx.setNotice(text, kind),
-            onConfirm: async (processedText) => {
-              const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
-              if (result.ok) {
-                // Close/clear only on acceptance.
-                ctx.closeDialog();
-                ctx.setNotice(`Sent to ${agent.id}`, "info");
-              } else {
-                // Keep the editable draft so the user can fix a bad path and resubmit.
-                ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
-              }
-            },
-            onCancel: () => {
-              ctx.setNotice("Send cancelled", "info");
-            },
-          });
-        }).finally(() => { dialog.inFlight = false; });
-      }
-    },
-  };
-  ctx.showDialog(dialog);
+  showSendDialog(ctx, {
+    title: `Send message to ${agent.id}:`,
+    send: localSendTo(ctx, agent),
+    sendAll: sendToAllAgents(ctx, agent),
+    sendEsc: sendEscTo(ctx, agent),
+  });
 }
 
 /**
@@ -1586,46 +1698,23 @@ function handleSendToTeam(ctx: ActionCtx, teamName: string) {
 }
 
 /**
- * SPEC §20.5: open a `Send message to <peer>/<target>:` dialog for a remote
- * agent or peer coordinator, sent through the same peer path as the inline
- * editor. It is frozen while the send looks for attachments, and Esc then
- * cancels. It closes once the send is pending, since a remote send waits on
- * the whole transfer: the header alert carries it from there, and Esc on the
- * row cancels it until it is written. A send that fails before it is pending
- * keeps the draft in the open dialog; one that fails or is cancelled after
- * that reopens the dialog with the draft, unless another dialog is open by
- * then.
+ * SPEC §20.5: the send dialog, `Send message to <peer>/<target>:`, for a
+ * remote agent or peer coordinator, sent through the same peer path as the
+ * inline editor. It is frozen while the send looks for attachments, and Esc
+ * then cancels. It closes once the send is pending: the header alert carries
+ * it from there, and Esc on the row cancels it until it is written. A send
+ * that fails before it is pending keeps the draft in the open dialog; one that
+ * fails or is cancelled after that reopens the dialog with the draft, unless
+ * another dialog is open by then.
  * There is no send-to-all toggle and no [Send Esc]: neither reaches a peer.
  */
 function handleSendToRemote(ctx: ActionCtx, remote: RemoteMessageEntry) {
-  const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
-    type: "textarea",
-    prompt: `Send message to ${remoteTitle(remote)}:`,
-    buffer: new TextBuffer(),
-    focusedButton: "text",
-    onSubmit: async (message: string) => {
-      if (dialog.inFlight) return;
-      const trimmed = message.trim();
-      if (!trimmed) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
-      const controller = new AbortController();
-      dialog.onCancelInFlight = () => controller.abort(new Error("Send cancelled"));
-      dialog.inFlight = true;
-      let pending = false;
-      let ok = false;
-      try {
-        ok = await ctx.submitRemoteMessage(remote, trimmed, controller, { onPending: () => {
-          pending = true;
-          if (ctx.dialog === dialog) ctx.closeDialog();
-        } });
-      } finally {
-        dialog.inFlight = false;
-        dialog.onCancelInFlight = undefined;
-        if (!ok && pending && !ctx.dialog) ctx.showDialog(dialog);
-        ctx.tui?.requestRender();
-      }
+  showSendDialog(ctx, {
+    title: `Send message to ${remoteTitle(remote)}:`,
+    send: async (text, controls) => {
+      if (await sendRemote(ctx, remote, remote.peerName, text, controls)) controls.accepted();
     },
-  };
-  ctx.showDialog(dialog);
+  });
 }
 
 function handleSendToCoordinator(ctx: ActionCtx) {
@@ -1680,55 +1769,18 @@ function handleSendToCoordinator(ctx: ActionCtx) {
   });
 }
 
+/**
+ * The send dialog for a per-repo coordinator, `Send message to <id>
+ * (coordinator):`. A repo coordinator is a normal repository agent (not the
+ * global @system coordinator), so its human sends stage like any other. It has
+ * [Send Esc] but no send-to-all toggle.
+ */
 function handleSendToRepoCoordinator(ctx: ActionCtx, agent: Agent) {
-  // A repo coordinator is a normal repository agent (not the global @system
-  // coordinator), so its human sends stage like any other. The dialog is frozen
-  // while a send is in flight (no re-submit, no cancel) and the draft is kept on
-  // failure.
-  const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
-    type: "textarea",
-    prompt: `Send message to ${agent.id} (coordinator):`,
-    buffer: new TextBuffer(),
-    focusedButton: "text",
-    onSendEsc: () => {
-      ctx.closeDialog();
-      const session = agent.meta.tmux_session;
-      if (!session) { ctx.setNotice("No active tmux session", "error"); return; }
-      ctx.executeAndRefresh(async () => {
-        const ok = await sendTmuxEscape(session);
-        if (ok) ctx.setNotice(`Sent Esc to ${agent.id}`, "info");
-        else ctx.setNotice(`Failed to send Esc to ${agent.id}`, "error");
-      });
-    },
-    onSubmit: (message: string) => {
-      if (dialog.inFlight) return;
-      if (!message.trim()) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
-      const trimmed = message.trim();
-      dialog.inFlight = true;
-      void ctx.executeAndRefresh(async () => {
-        await promptAndStageAttachmentsIfNeeded({
-          text: trimmed,
-          baseDir: agent.repoPath,
-          showDialog: (dialog) => ctx.showDialog(dialog),
-          closeDialog: () => ctx.closeDialog(),
-          setNotice: (text, kind) => ctx.setNotice(text, kind),
-          onConfirm: async (processedText) => {
-            const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
-            if (result.ok) {
-              ctx.closeDialog();
-              ctx.setNotice(`Sent to ${agent.id}`, "info");
-            } else {
-              ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
-            }
-          },
-          onCancel: () => {
-            ctx.setNotice("Send cancelled", "info");
-          },
-        });
-      }).finally(() => { dialog.inFlight = false; });
-    },
-  };
-  ctx.showDialog(dialog);
+  showSendDialog(ctx, {
+    title: `Send message to ${agent.id} (coordinator):`,
+    send: localSendTo(ctx, agent),
+    sendEsc: sendEscTo(ctx, agent),
+  });
 }
 
 /**
@@ -2052,53 +2104,63 @@ function questionAgent(ctx: ActionCtx, q: PendingQuestion): Agent | null {
 }
 
 /**
- * SPEC §20.5: answer a paired machine's question with the remote send
- * (submitRemoteMessage: the caller gate, attachments, the pending-send entry,
- * the notice), then acknowledge it on that machine. As for a local question
- * the dialog is frozen while in flight, keeps the draft when the send fails
- * and never resends an accepted answer, so a retry after a failed acknowledge
- * only acknowledges. As for a remote send, Esc cancels the send until it is
- * written; after that the dialog shows `Waiting for <peer> to confirm…`, and
- * Esc only says it cannot cancel.
+ * What the answer dialog needs from the machine that asked (plan Phase 5):
+ * the asking agent on this machine or on a paired one (SPEC §20.5).
  */
-function answerPeerQuestion(ctx: ActionCtx, q: PendingQuestion, peer: NonNullable<PendingQuestion["peer"]>) {
-  const label = `${peer.name}/${q.agent}`;
-  const row = ctx.agentTree.remoteAgentRow(peer.id, peer.repo, q.agent);
-  if (!row) { ctx.setNotice(`Agent ${label} not found`, "error"); return; }
+interface AnswerTarget {
+  /** The asker as the dialog and its notices name it: `<id>`, or `<machine>/<id>` for a peer's question. */
+  label: string;
+  /** Send the answer and show why it failed; resolves true once the recipient accepts it. */
+  send(text: string, controls: SendControls): Promise<boolean>;
+  /** Acknowledge the question where it was asked; resolves to the failure's reason, or undefined. */
+  acknowledge(): Promise<string | undefined>;
+}
+
+/**
+ * The answer dialog for a local or a peer question, `Answer <label>'s
+ * question:`. An empty answer closes it with `Answer cancelled`. The dialog is
+ * frozen while in flight (no re-submit; Esc does only what the send set) and
+ * keeps the draft on failure. The answer is delivered BEFORE the question is
+ * acknowledged: acknowledging first would permanently remove the question even
+ * when a missing or cancelled attachment meant the answer never went out.
+ * `answered` records that the answer was ACCEPTED for delivery, so it is never
+ * resent: when the acknowledge fails the dialog stays open with `Answered
+ * <label>, but acknowledge failed: <reason>`, and a retry only acknowledges.
+ */
+function showAnswerDialog(ctx: ActionCtx, target: AnswerTarget) {
   let answered = false;
   const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
     type: "textarea",
-    prompt: `Answer ${label}'s question:`,
+    prompt: `Answer ${target.label}'s question:`,
     buffer: new TextBuffer(),
     focusedButton: "text",
     onSubmit: (answer: string) => {
       if (dialog.inFlight) return;
       const trimmed = answer.trim();
       if (!trimmed) { ctx.closeDialog(); ctx.setNotice("Answer cancelled", "info"); return; }
+      const controls: SendControls = {
+        setCancel: (cancel) => { dialog.onCancelInFlight = cancel; },
+        setNote: (note) => { dialog.inFlightNote = note; },
+        // The answer dialog stays frozen while a remote send waits (SPEC §20.5).
+        pending: () => {},
+      };
       dialog.inFlight = true;
       void ctx.executeAndRefresh(async () => {
         if (!answered) {
-          const controller = new AbortController();
-          dialog.onCancelInFlight = () => controller.abort(new Error("Send cancelled"));
-          const onSent = () => {
-            // Aborting a written answer would only leave its outcome unknown.
-            dialog.inFlightNote = `Waiting for ${peer.name} to confirm…`;
-            dialog.onCancelInFlight = () => ctx.setNotice(`Cannot cancel: waiting for ${peer.name} to confirm`, "info");
-            ctx.tui?.requestRender();
-          };
-          if (!await ctx.submitRemoteMessage(row, trimmed, controller, { onSent })) return;
+          // On failure keep the draft and DO NOT acknowledge: the question must
+          // remain until the answer is accepted.
+          if (!await target.send(trimmed, controls)) return;
           answered = true;
           dialog.onCancelInFlight = undefined;
           dialog.inFlightNote = undefined;
         }
-        try {
-          await ctx.acknowledgePeerQuestion(peer, q.id);
-        } catch (err) {
-          ctx.setNotice(`Answered ${label}, but acknowledge failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+        const failure = await target.acknowledge();
+        if (failure !== undefined) {
+          ctx.setNotice(`Answered ${target.label}, but acknowledge failed: ${failure}`, "error");
           return;
         }
         ctx.closeDialog();
-        ctx.setNotice(`Answered ${label}`, "info");
+        ctx.setNotice(`Answered ${target.label}`, "info");
       }).finally(() => {
         dialog.inFlight = false;
         dialog.onCancelInFlight = undefined;
@@ -2110,62 +2172,58 @@ function answerPeerQuestion(ctx: ActionCtx, q: PendingQuestion, peer: NonNullabl
   ctx.showDialog(dialog);
 }
 
+/** Acknowledge a question in `repoPath`; resolves to the failure's reason, or undefined. */
+async function acknowledgeLocal(repoPath: string, id: string): Promise<string | undefined> {
+  const result = await acknowledgeQuestion(repoPath, id);
+  return result.ok ? undefined : result.stderr || result.stdout;
+}
+
+/**
+ * Acknowledge a peer's question on the machine that owns it (SPEC §20.5); it
+ * leaves the list at once. Resolves to the failure's reason, or undefined.
+ */
+async function acknowledgePeer(ctx: ActionCtx, peer: NonNullable<PendingQuestion["peer"]>, id: string): Promise<string | undefined> {
+  try {
+    await ctx.acknowledgePeerQuestion(peer, id);
+    return undefined;
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+}
+
+/**
+ * Where `q` is answered: the asking agent on this machine, or on the paired
+ * machine that asked (SPEC §20.5), whose answer goes out as `s` sends (the
+ * caller gate, attachments, the pending entry, Esc to cancel until written).
+ * Null, with a notice, when the asker is not in the tree.
+ */
+function answerTarget(ctx: ActionCtx, q: PendingQuestion): AnswerTarget | null {
+  const peer = q.peer;
+  if (peer) {
+    const label = `${peer.name}/${q.agent}`;
+    const row = ctx.agentTree.remoteAgentRow(peer.id, peer.repo, q.agent);
+    if (!row) { ctx.setNotice(`Agent ${label} not found`, "error"); return null; }
+    return {
+      label,
+      send: (text, controls) => sendRemote(ctx, row, peer.name, text, controls),
+      acknowledge: () => acknowledgePeer(ctx, peer, q.id),
+    };
+  }
+  const asker = questionAgent(ctx, q);
+  if (!asker) { ctx.setNotice(`Agent ${q.agent} not found`, "error"); return null; }
+  return {
+    label: q.agent,
+    send: (text) => sendLocal(ctx, asker, text, "Answer cancelled"),
+    acknowledge: () => acknowledgeLocal(asker.repoPath, q.id),
+  };
+}
+
 export function handleAnswerQuestion(ctx: ActionCtx) {
   const questions = ctx.rightPane.filteredQuestions;
   const idx = ctx.rightPane.questionsSelectedIndex;
   if (idx < 0 || idx >= questions.length) return;
-  const q = questions[idx]!;
-  if (q.peer) { answerPeerQuestion(ctx, q, q.peer); return; }
-  const answerAgent = questionAgent(ctx, q);
-  if (!answerAgent) { ctx.setNotice(`Agent ${q.agent} not found`, "error"); return; }
-  // The dialog is frozen while a send is in flight (no re-submit, no cancel) and
-  // the draft is kept on failure. `answered` records that the answer was ACCEPTED
-  // for delivery so it is never resent — the acknowledge is what may still be
-  // retried. Critically, the answer is delivered BEFORE the question is
-  // acknowledged: acknowledging first would permanently remove the question even
-  // when a missing/cancelled attachment meant the answer never went out.
-  let answered = false;
-  const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
-    type: "textarea",
-    prompt: `Answer ${q.agent}'s question:`,
-    buffer: new TextBuffer(),
-    focusedButton: "text",
-    onSubmit: (answer: string) => {
-      if (dialog.inFlight) return;
-      if (!answer.trim()) { ctx.closeDialog(); ctx.setNotice("Answer cancelled", "info"); return; }
-      const trimmed = answer.trim();
-      dialog.inFlight = true;
-      void ctx.executeAndRefresh(async () => {
-        await promptAndStageAttachmentsIfNeeded({
-          text: trimmed,
-          baseDir: answerAgent.repoPath,
-          showDialog: (dialog) => ctx.showDialog(dialog),
-          closeDialog: () => ctx.closeDialog(),
-          setNotice: (text, kind) => ctx.setNotice(text, kind),
-          onConfirm: async (processedAnswer) => {
-            // 1) Deliver the answer FIRST. On failure keep the draft and DO NOT
-            //    acknowledge — the question must remain until the answer is queued.
-            if (!answered) {
-              const sendResult = await sendStagedMessage(answerAgent, processedAnswer, { cwd: "/", attachmentBaseDir: answerAgent.repoPath });
-              if (!sendResult.ok) { ctx.setNotice(`Send failed: ${sendResult.stderr || sendResult.stdout}`, "error"); return; }
-              answered = true;
-            }
-            // 2) The answer is accepted (never resend it). Now acknowledge. If the
-            //    acknowledge fails, keep the dialog open — a retry re-acks only,
-            //    never re-sends the already-delivered answer.
-            const ackResult = await acknowledgeQuestion(answerAgent.repoPath, q.id);
-            if (!ackResult.ok) { ctx.setNotice(`Answered ${q.agent}, but acknowledge failed: ${ackResult.stderr || ackResult.stdout}`, "error"); return; }
-            ctx.closeDialog();
-            ctx.setNotice(`Answered ${q.agent}`, "info");
-          },
-          onCancel: () => {
-            ctx.setNotice("Answer cancelled", "info");
-          },
-        });
-      }).finally(() => { dialog.inFlight = false; });
-    },
-  };
-  ctx.showDialog(dialog);
+  const target = answerTarget(ctx, questions[idx]!);
+  if (target) showAnswerDialog(ctx, target);
 }
 
 export function handleAcknowledgeQuestion(ctx: ActionCtx) {
@@ -2173,25 +2231,20 @@ export function handleAcknowledgeQuestion(ctx: ActionCtx) {
   const idx = ctx.rightPane.questionsSelectedIndex;
   if (idx < 0 || idx >= questions.length) return;
   const q = questions[idx]!;
+  let acknowledge: () => Promise<string | undefined>;
   const peer = q.peer;
   if (peer) {
     // On the machine that owns the question (SPEC §20.5).
-    ctx.executeAndRefresh(async () => {
-      try {
-        await ctx.acknowledgePeerQuestion(peer, q.id);
-        ctx.setNotice(`Acknowledged ${q.id}`, "info");
-      } catch (err) {
-        ctx.setNotice(`Acknowledge failed: ${err instanceof Error ? err.message : String(err)}`, "error");
-      }
-    });
-    return;
+    acknowledge = () => acknowledgePeer(ctx, peer, q.id);
+  } else {
+    const asker = questionAgent(ctx, q);
+    if (!asker) { ctx.setNotice(`Agent ${q.agent} not found`, "error"); return; }
+    acknowledge = () => acknowledgeLocal(asker.repoPath, q.id);
   }
-  const asker = questionAgent(ctx, q);
-  if (!asker) { ctx.setNotice(`Agent ${q.agent} not found`, "error"); return; }
   ctx.executeAndRefresh(async () => {
-    const result = await acknowledgeQuestion(asker.repoPath, q.id);
-    if (result.ok) ctx.setNotice(`Acknowledged ${q.id}`, "info");
-    else ctx.setNotice(`Acknowledge failed: ${result.stderr || result.stdout}`, "error");
+    const failure = await acknowledge();
+    if (failure === undefined) ctx.setNotice(`Acknowledged ${q.id}`, "info");
+    else ctx.setNotice(`Acknowledge failed: ${failure}`, "error");
   });
 }
 

@@ -7,12 +7,15 @@ import type { RemoteAgent } from "../peers/peer-link";
 import type { SendTarget } from "../peers/send-frame";
 import { peerLinkStatus, type PeerLinkState } from "../peers/poller";
 import { fullyQualifiedAgentId, repoRowKey } from "./row-keys";
+import type { ForestNode, RemoteAgentRow } from "./agent-forest";
 
-export const MAX_REMOTE_DEPTH = 8;
-type AgentRow = Extract<RemoteEntry, { kind: "remote-agent" }>;
+export type RemoteNode = ForestNode<RemoteAgentRow>;
 export interface PeerRepo {
   header: Extract<RemoteEntry, { kind: "remote-repo-header" }>;
-  nodes: { row: AgentRow; parent: number }[];
+  /** Every machine's trees in this repo, in their roots' spawn order. */
+  roots: RemoteNode[];
+  /** Every agent of those trees in preorder, parents first. */
+  nodes: RemoteNode[];
 }
 
 export function peerEntryKey(entry: RemoteEntry): string {
@@ -81,6 +84,7 @@ export function collectPeerRepos(links: readonly PeerLinkState[]): Map<string, P
         header: { kind: "remote-repo-header", peerName: link.name, repoName: displayName,
           repoRegistryName: registryName, agentCount: 0,
           remoteUrl, relPath: remoteUrl === null ? null : relPath, remoteUrlPeer: remoteUrl === null ? null : link.name },
+        roots: [],
         nodes: [],
       });
       else if (known.header.remoteUrl === null && remoteUrl !== null) {
@@ -113,62 +117,6 @@ export function collectPeerRepos(links: readonly PeerLinkState[]): Map<string, P
   }
   return new Map([...repos].sort(([, a], [, b]) => a.header.repoName.localeCompare(b.header.repoName)
     || a.header.repoRegistryName.localeCompare(b.header.repoRegistryName)));
-}
-
-/** Favorites and their descendants, using the same per-machine tree as the Agents tab. */
-export function favoriteRemoteAgents(repo: PeerRepo, favorites: ReadonlySet<string>): Set<AgentRow> {
-  const shown = new Set<AgentRow>();
-  for (const { row, parent } of repo.nodes) {
-    const { manager, repoRegistryName } = row.remote;
-    if (favorites.has(peerEntryKey(row)) || (parent >= 0 && shown.has(repo.nodes[parent]!.row))
-      || (manager !== null && favorites.has(fullyQualifiedAgentId(row.peerName, repoRegistryName, manager)))) {
-      shown.add(row);
-    }
-  }
-  return shown;
-}
-
-/**
- * Each agent's tree root's spawn time, even when a filter hides that root:
- * what its rows sort by beside the local agents.
- */
-export function rootSpawnEpochs(repo: PeerRepo): Map<RemoteAgent, number> {
-  const epochs: number[] = [];
-  const byAgent = new Map<RemoteAgent, number>();
-  for (const { row, parent } of repo.nodes) {
-    const epoch = parent < 0 ? row.remote.createdEpoch : epochs[parent]!;
-    epochs.push(epoch);
-    byAgent.set(row.remote, epoch);
-  }
-  return byAgent;
-}
-
-/** Resolve hidden parents in preorder, then draw connectors across all peers. */
-export function visibleRemoteAgents(repo: PeerRepo, keep: (row: AgentRow) => boolean): AgentRow[] {
-  const nearest: number[] = [];
-  const parents: number[] = [];
-  const lastChild = new Map<number, number>();
-  const rows: AgentRow[] = [];
-  for (const { parent, row } of repo.nodes) {
-    const visibleParent = parent < 0 ? -1 : nearest[parent]!;
-    if (!keep(row)) {
-      nearest.push(visibleParent);
-      continue;
-    }
-    nearest.push(rows.length);
-    parents.push(visibleParent);
-    lastChild.set(visibleParent, rows.length);
-    rows.push(row);
-  }
-  const prefixes: string[] = [];
-  return rows.map((row, index) => {
-    const parent = parents[index]!;
-    const prefix = parent < 0 ? "" : prefixes[parent]!;
-    const last = lastChild.get(parent) === index;
-    const connector = prefix + (last ? "└── " : "├── ");
-    prefixes.push((prefix + (last ? "    " : "│   ")).slice(-4 * (MAX_REMOTE_DEPTH - 1)));
-    return { ...row, connector };
-  });
 }
 
 /** One machine's agents in a repo as roots and child lists, siblings in spawn order. */
@@ -214,23 +162,37 @@ function machineForest(agents: RemoteAgent[]): { roots: RemoteAgent[]; children:
   return { roots, children };
 }
 
+/** Place each machine root's tree in the repo's forest, in the given order. */
 function appendTrees(repo: PeerRepo, roots: readonly MachineRoot[]): void {
   // A cycle can revisit a node, but the parent always precedes its child.
   for (const { link, root, children, visited, ids } of roots) {
-    const stack = [{ agent: root, parent: -1 }];
+    const stack: { agent: RemoteAgent; parent: RemoteNode | null }[] = [{ agent: root, parent: null }];
     while (stack.length > 0) {
       const { agent, parent } = stack.pop()!;
       if (visited.has(agent)) continue;
       visited.add(agent);
-      const index = repo.nodes.length;
-      repo.nodes.push({
-        parent,
-        row: { kind: "remote-agent", peerId: link.id, peerName: link.name, remote: agent,
-          // An empty manager is no manager, as in buildAgentTree.
-          connector: "", linkStatus: peerLinkStatus(link), orphaned: !!agent.manager && !ids.has(agent.manager) },
-      });
+      const node = remoteNode(link, agent, ids);
+      (parent ? parent.children : repo.roots).push(node);
+      repo.nodes.push(node);
       const kids = children.get(agent) ?? [];
-      for (let i = kids.length - 1; i >= 0; i--) stack.push({ agent: kids[i]!, parent: index });
+      for (let i = kids.length - 1; i >= 0; i--) stack.push({ agent: kids[i]!, parent: node });
     }
   }
+}
+
+/** A peer agent's forest node and row. */
+function remoteNode(link: PeerLinkState, agent: RemoteAgent, ids: ReadonlySet<string>): RemoteNode {
+  const row: RemoteAgentRow = {
+    kind: "remote-agent", peerId: link.id, peerName: link.name, remote: agent,
+    // An empty manager is no manager, as in buildAgentTree.
+    connector: "", linkStatus: peerLinkStatus(link), orphaned: !!agent.manager && !ids.has(agent.manager),
+  };
+  return {
+    key: peerEntryKey(row),
+    managerKey: agent.manager === null ? null : fullyQualifiedAgentId(link.name, agent.repoRegistryName, agent.manager),
+    createdEpoch: agent.createdEpoch,
+    state: agent.state,
+    row,
+    children: [],
+  };
 }

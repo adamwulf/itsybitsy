@@ -1,7 +1,8 @@
 import { expect, test } from "bun:test";
 import { decodeAgentsReply, encodeAgentsReply, peerSnapshot, type RemoteAgent } from "../peers/peer-link";
 import type { PeerLinkState } from "../peers/poller";
-import { collectPeerRepos, visibleRemoteAgents, MAX_REMOTE_DEPTH } from "./peer-repos";
+import { collectPeerRepos } from "./peer-repos";
+import { drawForest, MAX_REMOTE_DEPTH } from "./agent-forest";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { buildAgentTree } from "../agents";
 import { makeAgent } from "../test-utils";
@@ -18,7 +19,7 @@ function link(id: string, name: string, agents: RemoteAgent[]): PeerLinkState {
 
 function rows(agents: RemoteAgent[], keep = (_: RemoteAgent) => true) {
   const repos = collectPeerRepos([link("peer", "Desk", agents)]);
-  return visibleRemoteAgents(repos.get("/app")!, (row) => keep(row.remote));
+  return drawForest(repos.get("/app")!.roots, (node) => keep(node.row.remote));
 }
 
 test("siblings draw in spawn order, oldest first, whatever order the peer sent them in", () => {
@@ -34,7 +35,7 @@ test("the roots of several peers interleave in spawn order, each keeping its own
     link("a", "Desk", [agent("desk-new", null, 400), agent("desk-old", null, 100), agent("desk-kid", "desk-old", 500)]),
     link("b", "Laptop", [agent("laptop-mid", null, 200)]),
   ]).get("/app")!;
-  expect(visibleRemoteAgents(repo, () => true).map((r) => `${r.connector}${r.peerName}/${r.remote.id}`)).toEqual([
+  expect(drawForest(repo.roots, () => true).map((r) => `${r.connector}${r.peerName}/${r.remote.id}`)).toEqual([
     "├── Desk/desk-old", "│   └── Desk/desk-kid", "├── Laptop/laptop-mid", "└── Desk/desk-new",
   ]);
   expect(repo.header.agentCount).toBe(4);

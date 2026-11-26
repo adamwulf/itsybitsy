@@ -8556,6 +8556,84 @@ describe("DashboardComponent — §17 Teams panel wiring", () => {
   });
 });
 
+describe("C watches the opened session's attach state while its row stays selected", () => {
+  /** tmux answering `list-clients` from `live`, recording every command. */
+  function fakeTmux() {
+    const live = { attached: false };
+    const calls: string[][] = [];
+    tmuxPollerSpawnCtx.set((cmd: string[]) => {
+      calls.push(cmd);
+      if (cmd[1] === "list-clients") return makeSpawnResult(0, live.attached ? "client-0\n" : "");
+      return makeSpawnResult(0);
+    });
+    return { live, calls };
+  }
+  afterEach(() => {
+    tmuxPollerSpawnCtx.reset();
+  });
+
+  test("C on a detached local agent shows [opened in terminal] once the client attaches, without selecting the row again", async () => {
+    const { live } = fakeTmux();
+    const open = spyOn(ghostty, "openInGhostty").mockResolvedValue({ ok: true, message: "Opened in Ghostty" });
+    try {
+      const dashboard = makeDashboard();
+      dashboard.clientCheckIntervalMs = 10;
+      const agent = makeAgent("agent-c", "/repos/local");
+      dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+      dashboard.tmuxPane.rawOutput = "agent output";
+      dashboard.tmuxPane.hasPolled = true;
+      const screen = () => stripAnsi(dashboard.render(160).join("\n"));
+      // Detached on selection: that check does not keep polling.
+      await Bun.sleep(30);
+      expect(screen()).toContain("agent output");
+      dashboard.handleInput("C");
+      expect(open).toHaveBeenCalledWith(agent.meta.tmux_session);
+      await Bun.sleep(30);
+      expect(screen()).not.toContain("[opened in terminal]");
+      live.attached = true;
+      await waitFor(() => screen().includes("[opened in terminal]"));
+      expect(dashboard.selectedAgent).toBe(agent);
+      live.attached = false;
+      await waitFor(() => screen().includes("agent output"));
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  test("C on the system coordinator outside its TMUX view checks its session until the row is left, so a detach re-pins it", async () => {
+    const { live, calls } = fakeTmux();
+    const open = spyOn(ghostty, "openInGhostty").mockResolvedValue({ ok: true, message: "Opened in Ghostty" });
+    const local = makeAgent("agent-1", "/repos/local");
+    try {
+      const dashboard = makeDashboard();
+      dashboard.onUpdate([local], [makeFlatSystemCoordinator(), makeFlatAgent(local)], []);
+      expect(dashboard.agentTree.isSystemCoordinatorSelected).toBe(true);
+      (dashboard as any).coordinatorViewMode = "DASHBOARD";
+      (dashboard as any).updatePaneVisibility();
+      expect((dashboard as any).coordClientCheckTimer).toBeNull();
+      const checked = () => calls.filter((cmd) => cmd[1] === "list-clients" && cmd[3] === `=${IB_COORDINATOR_SESSION}:`).length;
+      const before = checked();
+      dashboard.handleInput("C");
+      expect(open).toHaveBeenCalledWith(IB_COORDINATOR_SESSION);
+      expect((dashboard as any).coordClientCheckTimer).not.toBeNull();
+      await waitFor(() => checked() > before);
+      live.attached = true;
+      await dashboard.checkCoordinatorClients();
+      live.attached = false;
+      await dashboard.checkCoordinatorClients();
+      expect(calls.filter((cmd) => cmd[1] === "resize-window" && cmd.includes(`=${IB_COORDINATOR_SESSION}:`))).toHaveLength(1);
+      // Leaving the row ends the watch.
+      dashboard.handleInput("j");
+      expect(dashboard.agentTree.isSystemCoordinatorSelected).toBe(false);
+      const after = checked();
+      await dashboard.checkCoordinatorClients();
+      expect(checked()).toBe(after);
+    } finally {
+      open.mockRestore();
+    }
+  });
+});
+
 describe("a center pane with more status lines than rows", () => {
   test("renders the screen the dashboard drew before the capture view (base output)", async () => {
     // The CLI's 60 status lines (a `/` menu) outnumber the 24-row terminal,
@@ -10862,6 +10940,41 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.handleInput("s");
       expect(assertDialog(dashboard.dialog, "textarea").prompt).toBe("Send message to Laptop B/abc-nick:");
     } finally {
+      running.mockRestore();
+      dashboard.stopPolling();
+    }
+  });
+
+  test("C on a detached remote agent shows [opened in terminal] once the client attaches, without selecting the row again", async () => {
+    const { dashboard, service } = setup();
+    dashboard.clientCheckIntervalMs = 10;
+    const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+    const session = remoteTerminalSessionFor({ peerId: PEER_B, repo: "itsybitsy", agent: "worker-abc" })!;
+    const live = { attached: false };
+    tmuxPollerSpawnCtx.set((cmd: string[]) => {
+      if (cmd[1] !== "list-clients") return makeSpawnResult(1);
+      return makeSpawnResult(0, live.attached && cmd[3] === `=${session}:` ? "client-0\n" : "");
+    });
+    terminalWindowCtx.set({ runTmux: async () => 0, openInGhostty: async () => ({ ok: true, message: "Opened in Ghostty" }) });
+    service.fetchPane.mockResolvedValue({ state: "running", text: "peer capture" });
+    try {
+      selectByKey(dashboard, WORKER_KEY);
+      const screen = () => stripAnsi(dashboard.render(180).join("\n"));
+      await waitFor(() => screen().includes("peer capture"));
+      // Detached on selection, so the selection's own check stopped.
+      await Bun.sleep(30);
+      expect(screen()).not.toContain("[opened in terminal]");
+      dashboard.handleInput("C");
+      await Bun.sleep(30);
+      expect(screen()).not.toContain("[opened in terminal]");
+      live.attached = true;
+      await waitFor(() => screen().includes("[opened in terminal]"));
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+      // Detaching brings the capture back on a later check, still with no reselection.
+      live.attached = false;
+      await waitFor(() => screen().includes("peer capture"));
+    } finally {
+      terminalWindowCtx.reset();
       running.mockRestore();
       dashboard.stopPolling();
     }

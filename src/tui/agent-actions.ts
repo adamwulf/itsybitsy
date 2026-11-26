@@ -134,6 +134,11 @@ export interface RemoteSendHooks {
 /** Context interface — DashboardComponent satisfies this structurally */
 export interface ActionCtx {
   readonly dialog: DialogState;
+  /**
+   * `C` opened the selected row's tmux session in a terminal: poll its
+   * attach state every 3 s while the row stays selected (SPEC §13.8, §20.5).
+   */
+  watchOpenedTerminal?(): void;
   /** Send to a remote row (SPEC §20.5); true once the peer accepts. Aborting `controller` cancels. */
   submitRemoteMessage(remote: RemoteMessageEntry, text: string, controller?: AbortController, hooks?: RemoteSendHooks): Promise<boolean>;
   remoteStartPending: boolean;
@@ -2896,10 +2901,13 @@ export function handleOpenGhosttyTmux(ctx: ActionCtx) {
     void openRemoteTerminal({
       peerId: remote.peerId, peerName: remote.peerName, repo: remote.remote.repoRegistryName, agent: remote.remote.id,
     }).then((result) => ctx.setNotice(result.message, result.ok ? "info" : "error"));
+    // The client attaches once Ghostty is up (or by hand, as a failed open's notice says).
+    ctx.watchOpenedTerminal?.();
     return;
   }
   if (ctx.agentTree.isSystemCoordinatorSelected) {
     openSystemCoordinatorInGhostty(ctx);
+    ctx.watchOpenedTerminal?.();
     return;
   }
   const agent = ctx.agentTree.selectedAgent;
@@ -2910,10 +2918,12 @@ export function handleOpenGhosttyTmux(ctx: ActionCtx) {
     }).catch((err) => {
       ctx.setNotice(`Ghostty error: ${err}`, "error");
     });
+    ctx.watchOpenedTerminal?.();
     return;
   }
   // No agent selected — for repo header, open the per-repo coordinator's tmux
-  // (parallel to G opening the repo's directory).
+  // (parallel to G opening the repo's directory). Its REPO-mode section's
+  // client check is already running, so there is nothing to watch.
   const coordAgent = ctx.rightPane.repoCoordinatorAgent;
   if (coordAgent && coordAgent.meta.tmux_session) {
     openInGhostty(coordAgent.meta.tmux_session).then((result) => {

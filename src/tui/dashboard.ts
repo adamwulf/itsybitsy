@@ -1100,6 +1100,16 @@ export class DashboardComponent implements Component {
   /** Cache of which agents have an attached tmux client, by fully qualified id (SPEC §17.1) */
   private _clientAttached: Map<string, boolean> = new Map();
   private clientCheckTimer: ReturnType<typeof setInterval> | null = null;
+  /** The selected agent's client re-check interval; tests shorten it. */
+  clientCheckIntervalMs = 3_000;
+  /** Bumped by each watchClientAttached, so a check from an earlier watch cannot stop a later watch's timer. */
+  private clientWatchGeneration = 0;
+  /**
+   * `C` opened the system coordinator's session while its row is selected:
+   * its client check runs even when its pane is not shown (DASHBOARD view),
+   * until the row is left.
+   */
+  private systemCoordinatorTerminalOpened = false;
   /**
    * Coordinator-session attach cache (session name → attached), separate from the
    * agent cache. Coordinators (system + per-repo) can be opened in Ghostty too;
@@ -1587,10 +1597,25 @@ export class DashboardComponent implements Component {
 
     // Coordinator windows can be opened in Ghostty (handleOpenGhosttyTmux covers
     // IB_COORDINATOR_SESSION + the per-repo coordinator). Run a client-attach
-    // check for whichever coordinator session is currently displayed so we re-pin
-    // it to PINNED_TMUX_WIDTH on the attached→detached transition — the agent
-    // checkClientAttached path never covers coordinators.
-    this.updateCoordinatorClientCheck(coordinatorVisible, repoCoordinatorVisible);
+    // check for whichever coordinator session is currently displayed (or, for
+    // the system coordinator, opened with `C` from its selected row) so we
+    // re-pin it to PINNED_TMUX_WIDTH on the attached→detached transition — the
+    // agent checkClientAttached path never covers coordinators.
+    this.updateCoordinatorClientCheck(this.systemCoordinatorClientChecked(), repoCoordinatorVisible);
+  }
+
+  /**
+   * Whether the system coordinator's session gets the 3 s client check: its
+   * TMUX view shows, or `C` opened it and its row is still selected.
+   */
+  private systemCoordinatorClientChecked(): boolean {
+    const selected = this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected;
+    return selected && (this.coordinatorViewMode === "TMUX" || this.systemCoordinatorTerminalOpened);
+  }
+
+  /** Whether the per-repo coordinator's session gets the 3 s client check: its REPO-mode section shows. */
+  private repoCoordinatorClientChecked(): boolean {
+    return this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent != null;
   }
 
   /**
@@ -1640,13 +1665,7 @@ export class DashboardComponent implements Component {
    * between ticks is handled. Public for testing (drive one tick directly).
    */
   async checkCoordinatorClients(): Promise<void> {
-    const coordinatorVisible =
-      this.activeSelectionSource === "agents"
-      && this.agentTree.isSystemCoordinatorSelected
-      && this.coordinatorViewMode === "TMUX";
-    const repoCoordinatorVisible =
-      this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent != null;
-    const sessions = this.visibleCoordinatorSessions(coordinatorVisible, repoCoordinatorVisible);
+    const sessions = this.visibleCoordinatorSessions(this.systemCoordinatorClientChecked(), this.repoCoordinatorClientChecked());
     // Do NOT drop attach state for sessions that are momentarily not visible.
     // The last-observed state must persist across visibility changes, exactly
     // like the agent path (_clientAttached is never deleted on switch-away).
@@ -2775,6 +2794,8 @@ export class DashboardComponent implements Component {
 
     // Update focus cycling for coordinator mode
     this.focusManager.coordinatorMode = isCoordinator;
+    // A `C` on the system coordinator watches its session only while its row stays selected.
+    if (!isCoordinator) this.systemCoordinatorTerminalOpened = false;
 
     // When entering coordinator mode (transition, not every tick), reset view and focus
     const wasCoordinator = this.currentAgentKey === "__coordinator__";
@@ -3282,40 +3303,53 @@ export class DashboardComponent implements Component {
    * Each result for the current row goes to `onResult`. One timer
    * (clientCheckTimer) serves the selected row, local or remote.
    */
-  private watchClientAttached(session: string, isCurrent: () => boolean, onResult: (attached: boolean) => void) {
+  private watchClientAttached(session: string, isCurrent: () => boolean, onResult: (attached: boolean) => void, untilDeselected = false) {
+    const generation = ++this.clientWatchGeneration;
+    const stop = () => {
+      if (this.clientCheckTimer) {
+        clearInterval(this.clientCheckTimer);
+        this.clientCheckTimer = null;
+      }
+    };
+    const start = () => {
+      this.clientCheckTimer = setInterval(() => {
+        if (!isCurrent()) {
+          // Agent switched away, stop polling
+          stop();
+          return;
+        }
+        doCheck();
+      }, this.clientCheckIntervalMs);
+    };
     const doCheck = async () => {
       const attached = await hasAttachedClient(session);
 
-      // Discard result if the agent changed while we were awaiting
-      if (!isCurrent()) return;
+      // Discard result if the agent changed while we were awaiting, or a later
+      // watch (a new selection, or `C`) owns the timer now.
+      if (generation !== this.clientWatchGeneration || !isCurrent()) return;
 
       if (attached && !this.clientCheckTimer) {
         // Start polling every 3s to detect disconnect
-        this.clientCheckTimer = setInterval(() => {
-          if (!isCurrent()) {
-            // Agent switched away, stop polling
-            if (this.clientCheckTimer) {
-              clearInterval(this.clientCheckTimer);
-              this.clientCheckTimer = null;
-            }
-            return;
-          }
-          doCheck();
-        }, 3000);
-      } else if (!attached && this.clientCheckTimer) {
+        start();
+      } else if (!attached && this.clientCheckTimer && !untilDeselected) {
         // Client disconnected, stop polling
-        clearInterval(this.clientCheckTimer);
-        this.clientCheckTimer = null;
+        stop();
       }
 
       onResult(attached);
     };
 
+    // After `C`, poll from now on, attached or not, so the client is seen
+    // when it attaches.
+    if (untilDeselected) {
+      stop();
+      start();
+    }
     doCheck();
   }
 
   /** Check if the selected agent's tmux session has an attached client, start/stop polling accordingly */
-  private checkClientAttached(agent: Agent) {
+  private checkClientAttached(agent: Agent, untilDeselected = false) {
     // By fully qualified id: the same bare id in another repo is another agent.
     const agentKey = this.agentTree.agentKey(agent);
     const session = agent.meta.tmux_session;
@@ -3342,7 +3376,7 @@ export class DashboardComponent implements Component {
         }
         this.tui?.requestRender();
       }
-    });
+    }, untilDeselected);
   }
 
   /**
@@ -3352,7 +3386,7 @@ export class DashboardComponent implements Component {
    * keeps that client's size. That session is not an agent's, so it is not
    * re-pinned on detach.
    */
-  private checkRemoteClientAttached(row: Extract<RemoteEntry, { kind: "remote-agent" }>, key: string) {
+  private checkRemoteClientAttached(row: Extract<RemoteEntry, { kind: "remote-agent" }>, key: string, untilDeselected = false) {
     const session = remoteTerminalSessionFor({ peerId: row.peerId, repo: row.remote.repoRegistryName, agent: row.remote.id });
     if (session === null) return;
     this.watchClientAttached(session, () => this.currentAgentKey === key, (attached) => {
@@ -3360,7 +3394,32 @@ export class DashboardComponent implements Component {
       if (this.remotePane.terminalSession !== session || this.remotePane.clientAttached === attached) return;
       this.remotePane.clientAttached = attached;
       this.tui?.requestRender();
-    });
+    }, untilDeselected);
+  }
+
+  /**
+   * `C` opened the selected row's tmux session in a terminal (agentActions
+   * handleOpenGhosttyTmux). Its client attaches after Ghostty starts, so poll
+   * the attach state every 3 s while the row stays selected, attached or not:
+   * a local or remote agent's pane then shows `[opened in terminal]` once the
+   * client attaches, without the row being selected again. The system
+   * coordinator's re-pin check runs even outside its TMUX view meanwhile. The
+   * per-repo coordinator's `C` acts from its repo header in REPO mode, where its
+   * check already runs.
+   */
+  watchOpenedTerminal(): void {
+    const remote = this.remoteSelection;
+    if (remote?.kind === "remote-agent") {
+      this.checkRemoteClientAttached(remote, remoteAgentKey(remote), true);
+      return;
+    }
+    if (this.agentTree.isSystemCoordinatorSelected) {
+      this.systemCoordinatorTerminalOpened = true;
+      this.updateCoordinatorClientCheck(this.systemCoordinatorClientChecked(), this.repoCoordinatorClientChecked());
+      return;
+    }
+    const agent = this.agentTree.selectedAgent;
+    if (agent?.meta.tmux_session) this.checkClientAttached(agent, true);
   }
 
   /** Persist a new default-agent-type for the currently selected repo header. */

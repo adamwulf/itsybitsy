@@ -8,9 +8,11 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { irohAddonLoaderCtx } from "./iroh";
 import type { PairConnection } from "./pairing";
+import { AmbiguousRemoteRehire } from "./remote-lifecycle";
 import {
   NOT_SUCCESS,
   PEER_CLOSE,
+  PEER_MAX_REPLY_BYTES,
   PEER_MAX_REQUEST_BYTES,
   PeerErrorReply,
   PeerProtocolError,
@@ -22,9 +24,12 @@ import {
   requestPane,
   requestPermissions,
   requestSend,
+  serveTrustedConnection,
+  type PeerResponderDeps,
   type ReplyRules,
 } from "./peer-link";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
+import { waitFor } from "../test-utils";
 
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
@@ -59,6 +64,8 @@ function answeringOnce(reply: unknown): MemoryConnection {
 
 // 317 characters on two lines, so each op's cleaning of peer text shows.
 const DETAIL = `first\nsecond ${"y".repeat(300)} end`;
+/** `singleLine(DETAIL)`: the lifecycle text as its log line shows it. */
+const FLAT = `first second ${"y".repeat(300)} end`;
 /** `cleanRemoteText(DETAIL)`: one line of at most 80 characters. */
 const SHORT = `first second ${"y".repeat(66)}…`;
 /** `sendDiagnostic(DETAIL)`: one line, its head and its 200-character tail. */
@@ -261,5 +268,138 @@ describe("the unknown-outcome wrapper of a change", () => {
     await Bun.sleep(0);
     clock.advance(750);
     expect(await result).toHaveProperty("message", "Permission request timed out");
+  });
+});
+
+/**
+ * B serves the trusted ALPN with `deps`; `lookup` answers each pairing check
+ * by its 1-based number: 1 at the connection's accept, then per request 2 when
+ * its stream is accepted, 3 right before the answer, and 4 after an
+ * asynchronous answer.
+ */
+function serve(deps: Partial<PeerResponderDeps>, lookup: (check: number) => Promise<string | null> = async () => "Alice") {
+  const link = createMemoryLink(ID_A, ID_B);
+  const logs: string[] = [];
+  let checks = 0;
+  const clock = createFakeClock();
+  const done = serveTrustedConnection(link.b, {
+    setTimer: clock.setTimer,
+    now: clock.now,
+    snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+    paneReaders: new Set(),
+    ...deps,
+    peerName: async () => lookup(++checks),
+    log: line => logs.push(line),
+  });
+  return { a: link.a, logs, done, checks: () => checks };
+}
+
+/** One raw JSON request on A's end: the reply bytes, or the error. */
+async function rawRequest(conn: MemoryConnection, request: unknown): Promise<Uint8Array | Error> {
+  try {
+    const stream = await conn.openBi();
+    await stream.writeAll(encode(request));
+    await stream.finish();
+    return await stream.readToEnd(PEER_MAX_REPLY_BYTES);
+  } catch (err) {
+    return err as Error;
+  }
+}
+
+const text = (bytes: Uint8Array | Error) => new TextDecoder().decode(bytes as Uint8Array);
+const SHORT_A = ID_A.slice(0, 10);
+
+describe("the responder's op table", () => {
+  test.each(["prompts", "constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"])(
+    "%j is no op of the table, inherited names included: the unknown-op reply, after three pairing checks", async op => {
+      const side = serve({});
+      expect(text(await rawRequest(side.a, { op }))).toBe(JSON.stringify({ op: "error", reason: `unknown op ${JSON.stringify(op)}` }));
+      expect(side.checks()).toBe(3);
+      expect(side.logs).toEqual([`peer link: ${SHORT_A} connected`]);
+      expect(side.a.closeInfo()).toBeNull();
+      side.a.close(PEER_CLOSE.done, "done");
+      await side.done;
+    });
+
+  // Each JSON op with a provider that succeeds and makes no pairing check of its own.
+  const succeeding: Record<string, [Partial<PeerResponderDeps>, Record<string, unknown>]> = {
+    agents: [{}, { op: "agents" }],
+    "coordinator-pane": [{ captureCoordinator: async () => ({ state: "running", text: "pane" }) }, { op: "coordinator-pane", lines: 200 }],
+    "agent-pane": [{ captureAgent: async () => ({ state: "running", text: "pane" }) }, { op: "agent-pane", repo: "app", id: "worker", lines: 200 }],
+    "agent-diff": [{ captureDiff: async () => ({ base: "0".repeat(40), patch: Buffer.from("diff") }) }, { op: "agent-diff", repo: "app", id: "worker" }],
+    "agent-prompt": [{ readPrompt: async () => "the prompt" }, { op: "agent-prompt", repo: "app", id: "worker" }],
+    "new-agent": [{ startAgent: async () => "worker-1" }, { op: "new-agent", repo: "app", type: "worker", prompt: "hi" }],
+    lifecycle: [{ lifecycle: async () => ({ output: "retired" }) }, { op: "lifecycle", action: "retire", repo: "app", id: "worker" }],
+    acknowledge: [{ acknowledgeQuestion: async () => {} }, { op: "acknowledge", repo: "app", id: "q-1" }],
+    permissions: [{ permissions: async () => ({ canSpawnChildren: true }) }, { op: "permissions", repo: "app", id: "worker" }],
+  };
+
+  test.each([
+    ["agents", 3], ["new-agent", 3], ["lifecycle", 3], ["acknowledge", 3], ["permissions", 3],
+    ["coordinator-pane", 4], ["agent-pane", 4], ["agent-diff", 4], ["agent-prompt", 4],
+  ] as const)("%s is answered after %i pairing checks: only the reads check again after their asynchronous answer", async (op, checks) => {
+    const [deps, request] = succeeding[op]!;
+    const side = serve(deps);
+    expect(await rawRequest(side.a, request)).toBeInstanceOf(Uint8Array);
+    expect(side.checks()).toBe(checks);
+    side.a.close(PEER_CLOSE.done, "done");
+    await side.done;
+  });
+
+  const failing: Record<string, Partial<PeerResponderDeps>> = {
+    "coordinator-pane": { captureCoordinator: async () => { throw new Error("capture failed"); } },
+    "agent-pane": { captureAgent: async () => { throw new Error("capture failed"); } },
+    "agent-diff": { captureDiff: async () => { throw new Error("diff failed"); } },
+    "agent-prompt": { readPrompt: async () => { throw new Error("read failed"); } },
+  };
+  const recheckCases = (["coordinator-pane", "agent-pane", "agent-diff", "agent-prompt"] as const).flatMap(op =>
+    (["succeeds", "fails"] as const).flatMap(answer => (["says not a peer", "throws"] as const).map(recheck => [op, answer, recheck] as const)));
+
+  test.each(recheckCases)("%s: when its answer %s and the pairing check after it %s, nothing is sent and the connection closes with code 1", async (op, answer, recheck) => {
+    const side = serve(answer === "succeeds" ? succeeding[op]![0] : failing[op]!, async check => {
+      if (check < 4) return "Alice";
+      if (recheck === "throws") throw new Error("peers.json: EIO");
+      return null;
+    });
+    expect(await rawRequest(side.a, succeeding[op]![1])).toBeInstanceOf(Error);
+    expect(side.a.closeInfo()).toEqual({ byPeer: true, code: PEER_CLOSE.notPeer, reason: "not a peer" });
+    expect(side.checks()).toBe(4);
+    await side.done;
+    await waitFor(() => side.logs.some(line => line.includes("disconnected")), { message: "the disconnect line" });
+    // No refusal line of the connection's own check, no slow-answer line and no coordinator read line.
+    expect(side.logs).toEqual([
+      `peer link: ${SHORT_A} connected`,
+      ...recheck === "throws" ? ["peer link: pairing lookup failed: peers.json: EIO"] : [],
+      `peer link: Alice (${SHORT_A}): disconnected (accepted, up 0s): closed`,
+    ]);
+  });
+
+  const boom = async () => { throw new Error(DETAIL); };
+  test.each([
+    ["agents", { snapshot: () => { throw new Error(DETAIL); } }, "internal error", `peer link: could not build the agent list for ${SHORT_A}: ${DETAIL}`],
+    ["coordinator-pane", { captureCoordinator: boom }, SHORT, null],
+    ["agent-pane", { captureAgent: boom }, SHORT, null],
+    ["agent-diff", { captureDiff: boom }, DIAGNOSTIC, null],
+    ["agent-prompt", { readPrompt: boom }, SHORT, null],
+    ["new-agent", { startAgent: boom }, SHORT, `peer link: new-agent from ${SHORT_A} failed: ${SHORT}`],
+    ["lifecycle", { lifecycle: boom }, DETAIL, `peer link: lifecycle request from ${SHORT_A} failed: ${FLAT}`],
+    ["acknowledge", { acknowledgeQuestion: boom }, SHORT, `peer link: acknowledge from ${SHORT_A} failed: ${SHORT}`],
+    ["permissions", { permissions: boom }, DIAGNOSTIC, `peer link: permissions request from ${SHORT_A} failed: ${DIAGNOSTIC}`],
+  ] as const)("a failed %s answer is its error reply, the reason cleaned and logged its op's way", async (op, deps, reason, line) => {
+    const side = serve(deps as Partial<PeerResponderDeps>);
+    expect(text(await rawRequest(side.a, succeeding[op]![1]))).toBe(JSON.stringify({ op: "error", reason }));
+    expect(side.logs).toEqual([`peer link: ${SHORT_A} connected`, ...line === null ? [] : [line]]);
+    expect(side.a.closeInfo()).toBeNull();
+    side.a.close(PEER_CLOSE.done, "done");
+    await side.done;
+  });
+
+  test("a lifecycle refusal with rehire candidates carries them after its reason", async () => {
+    const side = serve({ lifecycle: async () => { throw new AmbiguousRemoteRehire("Ambiguous nickname", [{ repo: "app", id: "w1" }]); } });
+    expect(text(await rawRequest(side.a, { op: "lifecycle", action: "rehire", id: "builder" })))
+      .toBe(JSON.stringify({ op: "error", reason: "Ambiguous nickname", candidates: [{ repo: "app", id: "w1" }] }));
+    expect(side.logs).toContain(`peer link: lifecycle request from ${SHORT_A} failed: Ambiguous nickname`);
+    side.a.close(PEER_CLOSE.done, "done");
+    await side.done;
   });
 });

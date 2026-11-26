@@ -1345,9 +1345,181 @@ async function sendReply(conn: PairConnection, stream: PairStream, deps: PeerRes
   return delivered;
 }
 
-/** Plain request/reply ops whose answer is timed: one taking {@link SLOW_ANSWER_MS} or more is logged. */
-const TIMED_OPS = new Set(["agents", "coordinator-pane", "agent-pane", "agent-prompt", "agent-diff", "lifecycle", "acknowledge", "permissions"]);
+/** An answer this slow or slower, from the stream's accept to the written reply, is logged (unless its op is `untimed`). */
 const SLOW_ANSWER_MS = 5_000;
+
+/** A JSON request as {@link decodePeerRequest} left it: every field but `op` is still unchecked. */
+type PeerRequest = ReturnType<typeof decodePeerRequest>;
+/** A reply: one JSON object, or a frame header and its body. */
+type PeerReply = Uint8Array | Uint8Array[];
+
+/** What an op in {@link PEER_OPS} answers with. Pairing held at the check right before the answer. */
+interface PeerOpContext {
+  conn: PairConnection;
+  stream: PairStream;
+  deps: PeerResponderDeps;
+  /** The requester's short id, as `watch.log` names it. */
+  from: string;
+  /** The requester's paired name, from that check. */
+  peerName: string;
+  /** The connection's own pairing re-check: when it fails it logs the refusal and closes with code 1 or 3. */
+  stillPaired: () => Promise<string | null>;
+  /** A handler's own pairing check (`deps.peerName` of the requester): null once it no longer holds. It closes nothing. */
+  readPeerName: () => Promise<string | null>;
+}
+
+/** An op answered with one reply, or with an error reply when its answer throws. */
+interface AnsweredOp {
+  /** The reply. A throw is answered with an error reply instead. */
+  answer(request: PeerRequest, context: PeerOpContext): PeerReply | Promise<PeerReply>;
+  /** The error reply's reason, from the failure's message: this op's own cleaning (`cleanRemoteText`, `sendDiagnostic`, `lifecycleText`). */
+  errorReason(detail: string): string;
+  /** The error reply for a failed answer, when it is not `{"op":"error","reason":<reason>}`. */
+  errorReply?(reason: string, err: unknown): Uint8Array;
+  /** The `watch.log` line for a failed answer. Without it a failure is not logged. */
+  failureLine?(reason: string, context: PeerOpContext, err: unknown): string;
+  /**
+   * The answer is asynchronous work on this machine (a capture, a file read),
+   * and the pairing can end during it. After it, whether it succeeded or
+   * failed, `deps.peerName` is read once more: when the requester is no longer
+   * a peer, or that read fails, the connection closes with code 1 and the
+   * reply is not sent (SPEC §20.4 "Allowlist").
+   */
+  recheckPairing?: true;
+  /** Not timed (a start): every other op's answer of {@link SLOW_ANSWER_MS} or more is logged. */
+  untimed?: true;
+  /** Runs once a successful answer's reply is written. */
+  delivered?(context: PeerOpContext): void;
+}
+
+/** An op that writes its own reply (`watch-log`: a framed reply at the body priority, counted as a transfer). */
+interface StreamingOp {
+  serve(context: PeerOpContext): Promise<void>;
+}
+
+type PeerOp = AnsweredOp | StreamingOp;
+
+/** A pane request's line count, clamped (SPEC §20.4 "Agent pane"); `fallback` when the request has none. */
+function paneLines(request: PeerRequest, fallback?: number): number {
+  const count = request.lines === undefined ? fallback : request.lines;
+  if (typeof count !== "number" || !Number.isInteger(count)) throw new Error("Expected an integer line count");
+  return clampPaneLines(count);
+}
+
+/**
+ * Every JSON op the responder answers (SPEC §20.4 "Requests"), by its `op`.
+ * Any other op gets `unknown op "<op>"` and the connection stays open.
+ * `serveRequest` reads, decodes and re-checks the pairing before an entry
+ * runs, then does what the entry asks: the error reply, the pairing re-check
+ * after an asynchronous answer, the slow-answer line. To add an op, add its
+ * entry here and its provider to {@link PeerResponderDeps}.
+ */
+const PEER_OPS: Readonly<Record<string, PeerOp>> = {
+  agents: {
+    answer: (_request, { deps }) => encodeAgentsReply(deps.snapshot()),
+    errorReason: () => "internal error",
+    failureLine: (_reason, { from }, err) => `peer link: could not build the agent list for ${from}: ${errorDetail(err)}`,
+  },
+  "coordinator-pane": {
+    answer: async (request, { deps }) => {
+      const lines = paneLines(request, 200);
+      const pane = await deps.captureCoordinator?.(lines);
+      if (!pane) throw new Error("No system coordinator");
+      return encodePane("coordinator-pane", pane);
+    },
+    errorReason: cleanRemoteText,
+    // A tmux capture is asynchronous. Pairing must still hold before sending
+    // either the capture or the reason it failed.
+    recheckPairing: true,
+    delivered: ({ conn, deps, peerName, from }) => {
+      if (!deps.paneReaders || deps.paneReaders.has(conn.remoteId)) return;
+      deps.paneReaders.add(conn.remoteId);
+      deps.log(`peer link: ${peerName} (${from}) read the system coordinator pane`);
+    },
+  },
+  "agent-pane": {
+    answer: async (request, { deps }) => {
+      const lines = paneLines(request);
+      if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Expected repo and agent id");
+      const pane = await deps.captureAgent?.(request.repo, request.id, lines);
+      if (!pane) throw new Error("Agent pane unavailable");
+      return encodePane("agent-pane", pane);
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+  },
+  "agent-diff": {
+    answer: async (request, { deps }) => {
+      if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Malformed agent-diff request");
+      if (!deps.captureDiff) throw new Error("Remote diffs are unavailable");
+      const { base, patch } = await deps.captureDiff(request.repo, request.id);
+      if (patch.length > MAX_AGENT_DIFF_BYTES) throw new Error("Agent diff exceeds 64 MiB");
+      const sha256 = createHash("sha256").update(patch).digest("hex");
+      return [encodeFrameHeader({ op: "agent-diff", base, size: patch.length, sha256 }), patch];
+    },
+    errorReason: sendDiagnostic,
+    recheckPairing: true,
+  },
+  "watch-log": {
+    serve: ({ conn, stream, from, peerName, deps, stillPaired }) => serveWatchLog(conn, stream, from, peerName, deps, stillPaired),
+  },
+  "agent-prompt": {
+    answer: async (request, { deps }) => {
+      if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Expected repo and agent id");
+      if (!deps.readPrompt) throw new Error("Remote prompts are unavailable");
+      const reply = encodeJson({ op: "agent-prompt", prompt: await deps.readPrompt(request.repo, request.id) });
+      if (reply.length > PEER_MAX_REPLY_BYTES) throw new Error(`The prompt is over ${PEER_MAX_REPLY_BYTES} bytes`);
+      return reply;
+    },
+    errorReason: cleanRemoteText,
+    // Reading prompt.txt is asynchronous, as a capture is.
+    recheckPairing: true,
+  },
+  "new-agent": {
+    answer: async (request, { conn, deps }) => encodeJson({ ok: true, id: await startAgentWithDeadline(deps, request, conn.remoteId) }),
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: new-agent from ${from} failed: ${reason}`,
+    untimed: true,
+  },
+  lifecycle: {
+    answer: async (request, { deps, readPeerName }) => {
+      if (!deps.lifecycle) throw new Error("Remote lifecycle commands are unavailable");
+      const { output, pushFailure, warnings } = await deps.lifecycle(parseLifecycleRequest(request), readPeerName);
+      return encodeJson({
+        ok: true, output: lifecycleText(output),
+        ...(pushFailure ? { pushFailure: lifecycleText(pushFailure) } : {}),
+        ...(warnings ? { warnings: lifecycleText(warnings) } : {}),
+      });
+    },
+    errorReason: lifecycleText,
+    errorReply: (reason, err) => err instanceof AmbiguousRemoteRehire
+      ? encodeJson({ op: "error", reason, candidates: err.candidates }) : encodeErrorReply(reason),
+    failureLine: (reason, { from }) => `peer link: lifecycle request from ${from} failed: ${singleLine(reason)}`,
+  },
+  acknowledge: {
+    answer: async (request, { deps, readPeerName }) => {
+      if (!deps.acknowledgeQuestion) throw new Error("Remote acknowledgements are unavailable");
+      await deps.acknowledgeQuestion(request.repo, request.id, readPeerName);
+      return encodeJson({ ok: true });
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: acknowledge from ${from} failed: ${reason}`,
+  },
+  permissions: {
+    answer: async (request, { deps, readPeerName }) => {
+      if (!deps.permissions) throw new Error("Remote permissions are unavailable");
+      const { canSpawnChildren, notifyError } = await deps.permissions(parsePermissionRequest(request), readPeerName);
+      return encodeJson({ ok: true, canSpawnChildren, ...(notifyError !== undefined && { notifyError: sendDiagnostic(notifyError) }) });
+    },
+    errorReason: sendDiagnostic,
+    failureLine: (reason, { from }) => `peer link: permissions request from ${from} failed: ${reason}`,
+  },
+};
+
+/** The table's entry for `op`, by own property only, so `constructor` or `__proto__` is no op. */
+function peerOp(op: string): PeerOp | undefined {
+  return Object.hasOwn(PEER_OPS, op) ? PEER_OPS[op] : undefined;
+}
 
 /**
  * One request on its own stream. Every error stays here. `acceptedAt` is when
@@ -1355,7 +1527,7 @@ const SLOW_ANSWER_MS = 5_000;
  */
 async function serveRequest(conn: PairConnection, stream: PairStream, from: string, deps: PeerResponderDeps, signal: AbortSignal,
   acceptedAt: number, stillPaired: () => Promise<string | null>): Promise<void> {
-  let request: ReturnType<typeof decodePeerRequest>;
+  let request: PeerRequest;
   let reading: Promise<Uint8Array> | undefined;
   async function read(limit: number) {
     reading = stream.read(limit);
@@ -1469,128 +1641,35 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
   const peerName = await stillPaired();
   if (peerName === null) return;
 
-  let reply: Uint8Array | Uint8Array[];
-  let capturedCoordinator = false;
-  if (request.op === "agents") {
-    try {
-      reply = encodeAgentsReply(deps.snapshot());
-    } catch (err) {
-      deps.log(`peer link: could not build the agent list for ${from}: ${errorDetail(err)}`);
-      reply = encodeErrorReply("internal error");
-    }
-  } else if (request.op === "coordinator-pane" || request.op === "agent-pane") {
-    try {
-      const count = request.lines === undefined && request.op === "coordinator-pane" ? 200 : request.lines;
-      if (typeof count !== "number" || !Number.isInteger(count)) throw new Error("Expected an integer line count");
-      const lines = clampPaneLines(count);
-      let pane;
-      if (request.op === "agent-pane") {
-        if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Expected repo and agent id");
-        pane = await deps.captureAgent?.(request.repo, request.id, lines);
-        if (!pane) throw new Error("Agent pane unavailable");
-      } else {
-        pane = await deps.captureCoordinator?.(lines);
-        if (!pane) throw new Error("No system coordinator");
-      }
-      reply = encodePane(request.op, pane);
-      capturedCoordinator = request.op === "coordinator-pane";
-    } catch (err) {
-      reply = encodeErrorReply(cleanRemoteText(errorDetail(err)));
-    }
-    // A tmux capture is asynchronous. Pairing must still hold before sending
-    // either the capture or the reason it failed.
-    if (await deps.peerName(conn.remoteId) === null) {
-      closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
-      return;
-    }
-  } else if (request.op === "agent-diff") {
-    try {
-      if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Malformed agent-diff request");
-      if (!deps.captureDiff) throw new Error("Remote diffs are unavailable");
-      const { base, patch } = await deps.captureDiff(request.repo, request.id);
-      if (patch.length > MAX_AGENT_DIFF_BYTES) throw new Error("Agent diff exceeds 64 MiB");
-      const sha256 = createHash("sha256").update(patch).digest("hex");
-      reply = [encodeFrameHeader({ op: "agent-diff", base, size: patch.length, sha256 }), patch];
-    } catch (err) {
-      reply = encodeErrorReply(sendDiagnostic(errorDetail(err)));
-    }
-    if (await deps.peerName(conn.remoteId) === null) {
-      closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
-      return;
-    }
-  } else if (request.op === "watch-log") {
-    return serveWatchLog(conn, stream, from, peerName, deps, stillPaired);
-  } else if (request.op === "agent-prompt") {
-    try {
-      if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Expected repo and agent id");
-      if (!deps.readPrompt) throw new Error("Remote prompts are unavailable");
-      reply = encodeJson({ op: "agent-prompt", prompt: await deps.readPrompt(request.repo, request.id) });
-      if (reply.length > PEER_MAX_REPLY_BYTES) throw new Error(`The prompt is over ${PEER_MAX_REPLY_BYTES} bytes`);
-    } catch (err) {
-      reply = encodeErrorReply(cleanRemoteText(errorDetail(err)));
-    }
-    // Reading prompt.txt is asynchronous, as a capture is.
-    if (await deps.peerName(conn.remoteId) === null) {
-      closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
-      return;
-    }
-  } else if (request.op === "new-agent") {
-    try {
-      const id = await startAgentWithDeadline(deps, request, conn.remoteId);
-      reply = encodeJson({ ok: true, id });
-    } catch (err) {
-      const error = cleanRemoteText(errorDetail(err));
-      deps.log(`peer link: new-agent from ${from} failed: ${error}`);
-      reply = encodeErrorReply(error);
-    }
-  } else if (request.op === "lifecycle") {
-    try {
-      if (!deps.lifecycle) throw new Error("Remote lifecycle commands are unavailable");
-      const { output, pushFailure, warnings } = await deps.lifecycle(parseLifecycleRequest(request), () => deps.peerName(conn.remoteId));
-      reply = encodeJson({
-        ok: true, output: lifecycleText(output),
-        ...(pushFailure ? { pushFailure: lifecycleText(pushFailure) } : {}),
-        ...(warnings ? { warnings: lifecycleText(warnings) } : {}),
-      });
-    } catch (err) {
-      const error = lifecycleText(errorDetail(err));
-      deps.log(`peer link: lifecycle request from ${from} failed: ${singleLine(error)}`);
-      reply = err instanceof AmbiguousRemoteRehire
-        ? encodeJson({ op: "error", reason: error, candidates: err.candidates }) : encodeErrorReply(error);
-    }
-  } else if (request.op === "acknowledge") {
-    try {
-      if (!deps.acknowledgeQuestion) throw new Error("Remote acknowledgements are unavailable");
-      await deps.acknowledgeQuestion(request.repo, request.id, () => deps.peerName(conn.remoteId));
-      reply = encodeJson({ ok: true });
-    } catch (err) {
-      const error = cleanRemoteText(errorDetail(err));
-      deps.log(`peer link: acknowledge from ${from} failed: ${error}`);
-      reply = encodeErrorReply(error);
-    }
-  } else if (request.op === "permissions") {
-    try {
-      if (!deps.permissions) throw new Error("Remote permissions are unavailable");
-      const { canSpawnChildren, notifyError } = await deps.permissions(parsePermissionRequest(request), () => deps.peerName(conn.remoteId));
-      reply = encodeJson({ ok: true, canSpawnChildren, ...(notifyError !== undefined && { notifyError: sendDiagnostic(notifyError) }) });
-    } catch (err) {
-      const error = sendDiagnostic(errorDetail(err));
-      deps.log(`peer link: permissions request from ${from} failed: ${error}`);
-      reply = encodeErrorReply(error);
-    }
-  } else {
-    reply = encodeErrorReply(`unknown op ${JSON.stringify(cleanRemoteText(request.op))}`);
+  const op = peerOp(request.op);
+  if (op === undefined) {
+    await sendReply(conn, stream, deps, encodeErrorReply(`unknown op ${JSON.stringify(cleanRemoteText(request.op))}`));
+    return;
+  }
+  const context: PeerOpContext = { conn, stream, deps, from, peerName, stillPaired, readPeerName: () => deps.peerName(conn.remoteId) };
+  if ("serve" in op) return op.serve(context);
+  let reply: PeerReply;
+  let answered = false;
+  try {
+    reply = await op.answer(request, context);
+    answered = true;
+  } catch (err) {
+    const reason = op.errorReason(errorDetail(err));
+    const line = op.failureLine?.(reason, context, err);
+    if (line !== undefined) deps.log(line);
+    reply = op.errorReply?.(reason, err) ?? encodeErrorReply(reason);
+  }
+  if (op.recheckPairing && await deps.peerName(conn.remoteId) === null) {
+    closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
+    return;
   }
   const delivered = await sendReply(conn, stream, deps, reply);
   // From the stream's accept until the reply was written, or its write failed.
   const tookMs = (deps.now ?? Date.now)() - acceptedAt;
-  if (TIMED_OPS.has(request.op) && tookMs >= SLOW_ANSWER_MS) {
+  if (!op.untimed && tookMs >= SLOW_ANSWER_MS) {
     deps.log(`peer link: answered ${request.op} for ${peerName} (${from}) in ${(tookMs / 1000).toFixed(1)} s${delivered ? "" : "; writing the reply failed"}`);
   }
-  if (delivered && capturedCoordinator && deps.paneReaders && !deps.paneReaders.has(conn.remoteId)) {
-    deps.paneReaders.add(conn.remoteId);
-    deps.log(`peer link: ${peerName} (${from}) read the system coordinator pane`);
-  }
+  if (delivered && answered) op.delivered?.(context);
 }
 
 /**

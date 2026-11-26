@@ -248,6 +248,21 @@ Not ported:
 
 **Done when:** each listed key works on a remote agent with the local dialog and notices; SPEC §20.4–20.5 updated; the checks pass.
 
+## Found during implementation
+
+These gaps came up while phases ran. Each is outside its phase's scope, so it is recorded here rather than fixed silently.
+
+**Fixed in a phase**
+- **The attach state after `C` (Phase 2).** It was checked only on selection, so `C` on an already-selected detached row never showed `[opened in terminal]`. This was true locally as well as remotely. After `C`, the dashboard now watches the attach state while the row stays selected, for local and remote agents alike.
+
+**Open: parity gaps (remote differs from local)**
+- **Running-only filter.** It keeps a stopped local manager that has a live descendant, but hides a stopped remote one (Phase 4 report). Under "local is the reference", the remote rule should become the local one.
+- **Shared repo header.** It takes `hasAgents` from the remote rows that show, but its running and non-stopped flags are local-only (Phase 4 report).
+
+**Open: local behavior that contradicts SPEC §20.5**
+- **Vanishing local agents.** Members of a local manager cycle, a self-managed agent, and the children of a local repo coordinator never reach the local flat list. SPEC §20.5 says "a manager cycle terminates" and "hidden repo coordinators leave their children at the root"; that is true only for remote agents (Phase 4 report). Either the SPEC sentence or the local tree is wrong, and it needs Adam's decision.
+- **Single-repo header.** A single registered repo gets its header only when a peer reports at least one repo; peer coordinator rows alone do not trigger it (Phase 4 report).
+
 ## Process
 
 1. **Plan review.** One `sol` agent reviewed this plan (round 1, linked above). Its findings are folded in.

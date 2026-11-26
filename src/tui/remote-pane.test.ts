@@ -6,6 +6,7 @@ import { stripAnsi } from "../parse-state";
 import { requestPane, serveTrustedConnection, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
 import { waitFor } from "../test-utils";
 import { remoteStateColor } from "./agent-tree";
+import { remoteTerminalSessionFor } from "../peers/terminal-window";
 
 type Fetch = (peerId: string, target: PeerPaneTarget, lines: number) => Promise<PeerPane>;
 type Every = (ms: number, tick: () => void) => () => void;
@@ -355,5 +356,25 @@ test("before the first reply a remote agent waits with a local agent's text, a p
   expect(pane.render(40, 2).map(stripAnsi)).toEqual(["Waiting for tmux output...", ""]);
   select({ peerId: "A", target: { op: "coordinator-pane" } });
   expect(pane.render(40, 2).map(stripAnsi)).toEqual(["Waiting for output...", ""]);
+  select(null);
+});
+
+test("while the agent's local terminal session has a client, the pane shows the local [opened in terminal] panel instead of the capture", async () => {
+  const peerId = "0b".repeat(32);
+  const { pane, select } = remotePane(async () => ({ state: "running", text: "capture" }));
+  select({ peerId, target: { op: "agent-pane", repo: "app", id: "worker" } });
+  await Promise.resolve();
+  const session = remoteTerminalSessionFor({ peerId, repo: "app", agent: "worker" })!;
+  expect(pane.terminalSession).toBe(session);
+  expect(pane.render(80, 2).map(stripAnsi)).toEqual(["capture", ""]);
+  pane.clientAttached = true;
+  expect(pane.render(80, 6).map(line => stripAnsi(line).trim())).toEqual(["", "", "worker", session, "[opened in terminal]", ""]);
+  // A new selection clears it, and a peer coordinator has no terminal session.
+  select({ peerId, target: { op: "coordinator-pane" } });
+  expect(pane.clientAttached).toBe(false);
+  expect(pane.terminalSession).toBeNull();
+  pane.clientAttached = true;
+  await Promise.resolve();
+  expect(pane.render(80, 2).map(stripAnsi)).toEqual(["capture", ""]);
   select(null);
 });

@@ -41,7 +41,7 @@ import type { RemotePermissionOutcome } from "../peers/remote-permissions";
 import type { RemoteLifecycleOutcome } from "../peers/remote-lifecycle";
 import { setWatchLogPath, resetWatchLogPath } from "../watch-log";
 import type { PeerLinkState } from "../peers/poller";
-import { remoteTerminalSession, terminalWindowCtx } from "../peers/terminal-window";
+import { remoteTerminalSession, remoteTerminalSessionFor, terminalWindowCtx } from "../peers/terminal-window";
 import { peerEntryKey } from "./peer-repos";
 import { keyOf as treeKeyOf, selectById } from "./test-tree-keys";
 import { MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT, isRemoteAllowedKey } from "./dashboard";
@@ -10770,6 +10770,38 @@ describe("Unified peer repos in the Agents tree", () => {
     }
   });
 
+  test("while this machine's ib-remote session for a remote agent has a client, its pane shows the local [opened in terminal] panel", async () => {
+    const { dashboard, service } = setup();
+    const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+    const session = remoteTerminalSessionFor({ peerId: PEER_B, repo: "itsybitsy", agent: "worker-abc" })!;
+    const live = { attached: true };
+    const asked: string[] = [];
+    tmuxPollerSpawnCtx.set((cmd: string[]) => {
+      if (cmd[1] !== "list-clients") return makeSpawnResult(1);
+      asked.push(cmd[3]!);
+      return makeSpawnResult(0, live.attached ? "client-0\n" : "");
+    });
+    service.fetchPane.mockResolvedValue({ state: "running", text: "peer capture" });
+    try {
+      selectByKey(dashboard, WORKER_KEY);
+      const screen = () => stripAnsi(dashboard.render(180).join("\n"));
+      await waitFor(() => screen().includes("[opened in terminal]"));
+      // Each remote row passed on the way was checked as it was selected.
+      expect(asked.at(-1)).toBe(`=${session}:`);
+      expect(screen()).toContain(session);
+      expect(screen()).not.toContain("peer capture");
+      // Detached and selected again: the capture is back.
+      live.attached = false;
+      dashboard.handleInput("k");
+      selectByKey(dashboard, WORKER_KEY);
+      await waitFor(() => screen().includes("peer capture"));
+      expect(screen()).not.toContain("[opened in terminal]");
+    } finally {
+      running.mockRestore();
+      dashboard.stopPolling();
+    }
+  });
+
   test("the peer coordinator's own input box is trimmed and its status lines sit below the dashboard editor", async () => {
     const { dashboard, service } = setup();
     dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
@@ -11537,7 +11569,9 @@ describe("Unified peer repos in the Agents tree", () => {
       for (const loader of loaders) expect(loader).not.toHaveBeenCalled();
       expect(triggeredWith.length).toBeGreaterThan(0);
       expect(triggeredWith.every((agent) => agent === null)).toBe(true);
-      expect(spawns).toEqual([]);
+      // The one local tmux call is the client check on this machine's own
+      // `ib-remote-…` session for the row (`C`), for [opened in terminal].
+      expect(spawns.filter((cmd) => !(cmd[1] === "list-clients" && cmd[3]?.startsWith("=ib-remote-")))).toEqual([]);
       expect(dashboard.rightPane.agent).toBeNull();
       expect(dashboard.tmuxPane.agent).toBeNull();
       expect(dashboard.infoPanel.agent).toBeNull();

@@ -1,8 +1,9 @@
 import { truncateToWidth } from "@mariozechner/pi-tui";
 import { metadataCliOrClaude } from "../agent-cli";
 import type { PeerPane, PeerPaneTarget } from "../peers/peer-link";
+import { remoteTerminalSessionFor } from "../peers/terminal-window";
 import { remoteStateColor } from "./agent-tree";
-import { CaptureView, captureBudget, captureErrorLine, noSessionPanel } from "./capture-view";
+import { CaptureView, captureBudget, captureErrorLine, noSessionPanel, openedInTerminalPanel } from "./capture-view";
 import { DIM, RESET } from "./colors";
 import { padLines, wordWrapSingleLine } from "./wrap";
 
@@ -25,6 +26,14 @@ export class RemotePane {
   private denial: string | null = null;
   /** The selected remote agent's id; null for a peer coordinator. */
   private agentId: string | null = null;
+  /** The local `ib-remote-…` session `C` opens for the selected agent (terminal-window.ts), or null. */
+  terminalSession: string | null = null;
+  /**
+   * Whether terminalSession has an attached client. As on a local agent's
+   * pane, the capture is then hidden: the remote window keeps that client's
+   * size (SPEC §20.5). The dashboard sets it; select() clears it.
+   */
+  clientAttached = false;
   private view = new CaptureView();
   /** The agent's state from a reply saying it has no live session; null otherwise. */
   private noSessionState: string | null = null;
@@ -45,7 +54,12 @@ export class RemotePane {
     if (key === this.selectedKey && denial === this.denial) return false;
     this.selectedKey = key;
     this.denial = denial;
-    this.agentId = selection?.target.op === "agent-pane" ? selection.target.id : null;
+    const target = selection?.target;
+    this.agentId = target?.op === "agent-pane" ? target.id : null;
+    this.terminalSession = target?.op === "agent-pane"
+      ? remoteTerminalSessionFor({ peerId: selection!.peerId, repo: target.repo, agent: target.id })
+      : null;
+    this.clientAttached = false;
     this.view.reset();
     this.view.cli = metadataCliOrClaude(selection?.model);
     this.noSessionState = null;
@@ -97,6 +111,9 @@ export class RemotePane {
     this.displayHeight = height;
     if (height <= 0) return [];
     if (this.denial !== null) return padLines(wordWrapSingleLine(this.denial, width), height);
+    if (this.clientAttached && this.agentId !== null && this.terminalSession !== null) {
+      return openedInTerminalPanel(width, height, this.agentId, this.terminalSession);
+    }
     if (this.noSessionState !== null && this.agentId !== null) {
       // The local no-session panel, without the `Session:` line: the session
       // name stays on the agent's machine. The state is the peer's text, so

@@ -48,13 +48,27 @@ export interface RemoteTerminalRow {
   agent: string;
 }
 
+/**
+ * The id and repo come from the peer: the session name must match
+ * openInGhostty's /^[\w-]+$/, and the attach target must parse as three
+ * segments, so a repo with `/` or control characters is left out.
+ */
+function terminalRow(row: Pick<RemoteTerminalRow, "peerId" | "repo" | "agent">): { session: string; repoName: string } | null {
+  if (!isValidAgentId(row.agent)) return null;
+  const repoName = row.repo.length > 0 && !/[/\p{Cc}\p{Cf}]/u.test(row.repo) ? row.repo : "";
+  return { session: remoteTerminalSession(row.peerId, repoName, row.agent), repoName };
+}
+
+/** The local session `C` uses for `row`, or null for an agent id `C` refuses. */
+export function remoteTerminalSessionFor(row: Pick<RemoteTerminalRow, "peerId" | "repo" | "agent">): string | null {
+  return terminalRow(row)?.session ?? null;
+}
+
 /** Start (or reuse) the local session for `row` and open it in Ghostty. Never throws. */
 export async function openRemoteTerminal(row: RemoteTerminalRow, deps: TerminalWindowDeps = terminalWindowCtx.fn): Promise<{ ok: boolean; message: string }> {
-  // The id and repo come from the peer: the session name must match
-  // openInGhostty's /^[\w-]+$/, and the target must parse as three segments.
-  if (!isValidAgentId(row.agent)) return { ok: false, message: "Invalid remote agent id" };
-  const repoName = row.repo.length > 0 && !/[/\p{Cc}\p{Cf}]/u.test(row.repo) ? row.repo : "";
-  const session = remoteTerminalSession(row.peerId, repoName, row.agent);
+  const named = terminalRow(row);
+  if (named === null) return { ok: false, message: "Invalid remote agent id" };
+  const { session, repoName } = named;
   const repo = repoName ? `${repoName}/` : "";
   try {
     if (await deps.runTmux(["has-session", "-t", `=${session}`]) !== 0) {

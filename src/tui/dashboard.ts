@@ -133,6 +133,7 @@ import { buildScheduledTaskFormContent } from "./scheduled-dialog";
 import { captureAgentPane, readAgentPromptText } from "../peers/agent-pane";
 import { PeerService, defaultPeerServiceDeps, type PeerServiceView } from "../peers/service";
 import { localTerminalHost } from "../peers/terminal-host";
+import { remoteTerminalSessionFor } from "../peers/terminal-window";
 import { peerLinkStatus, type PeerLinkState } from "../peers/poller";
 import { peerEntryKey, remoteDisplayName, remoteMessageTarget, remoteTitle, type RemoteMessageEntry } from "./peer-repos";
 
@@ -2972,7 +2973,9 @@ export class DashboardComponent implements Component {
         clearInterval(this.clientCheckTimer);
         this.clientCheckTimer = null;
       }
-      if (selected?.meta.tmux_session) {
+      if (remote?.kind === "remote-agent" && newKey !== null) {
+        this.checkRemoteClientAttached(remote, newKey);
+      } else if (selected?.meta.tmux_session) {
         this.checkClientAttached(selected);
         // No resize on selection: the agent's tmux window stays pinned to
         // PINNED_TMUX_WIDTH regardless of which agent is selected or how wide the
@@ -3256,27 +3259,23 @@ export class DashboardComponent implements Component {
     this.tui?.requestRender();
   }
 
-  /** Check if the selected agent's tmux session has an attached client, start/stop polling accordingly */
-  private checkClientAttached(agent: Agent) {
-    // By fully qualified id: the same bare id in another repo is another agent.
-    const agentKey = this.agentTree.agentKey(agent);
-    const session = agent.meta.tmux_session;
-
+  /**
+   * Check whether `session` has an attached client now, then every 3s while
+   * it has one, for as long as `isCurrent()` says its row is still selected.
+   * Each result for the current row goes to `onResult`. One timer
+   * (clientCheckTimer) serves the selected row, local or remote.
+   */
+  private watchClientAttached(session: string, isCurrent: () => boolean, onResult: (attached: boolean) => void) {
     const doCheck = async () => {
       const attached = await hasAttachedClient(session);
 
       // Discard result if the agent changed while we were awaiting
-      const current = this.agentTree.selectedAgent;
-      if (!current || this.agentTree.agentKey(current) !== agentKey) return;
-
-      const wasAttached = this._clientAttached.get(agentKey) ?? false;
-      this._clientAttached.set(agentKey, attached);
+      if (!isCurrent()) return;
 
       if (attached && !this.clientCheckTimer) {
         // Start polling every 3s to detect disconnect
         this.clientCheckTimer = setInterval(() => {
-          const sel = this.agentTree.selectedAgent;
-          if (!sel || this.agentTree.agentKey(sel) !== agentKey) {
+          if (!isCurrent()) {
             // Agent switched away, stop polling
             if (this.clientCheckTimer) {
               clearInterval(this.clientCheckTimer);
@@ -3292,6 +3291,26 @@ export class DashboardComponent implements Component {
         this.clientCheckTimer = null;
       }
 
+      onResult(attached);
+    };
+
+    doCheck();
+  }
+
+  /** Check if the selected agent's tmux session has an attached client, start/stop polling accordingly */
+  private checkClientAttached(agent: Agent) {
+    // By fully qualified id: the same bare id in another repo is another agent.
+    const agentKey = this.agentTree.agentKey(agent);
+    const session = agent.meta.tmux_session;
+    const isCurrent = () => {
+      const current = this.agentTree.selectedAgent;
+      return !!current && this.agentTree.agentKey(current) === agentKey;
+    };
+
+    this.watchClientAttached(session, isCurrent, (attached) => {
+      const wasAttached = this._clientAttached.get(agentKey) ?? false;
+      this._clientAttached.set(agentKey, attached);
+
       if (attached !== wasAttached) {
         this.tmuxPane.clientAttached = attached;
         // When an external client (e.g. Ghostty) DETACHES, re-pin the window to
@@ -3306,9 +3325,25 @@ export class DashboardComponent implements Component {
         }
         this.tui?.requestRender();
       }
-    };
+    });
+  }
 
-    doCheck();
+  /**
+   * The remote agent's counterpart (SPEC §20.5): while this machine's
+   * `ib-remote-…` session for it (`C`) has an attached client, its pane
+   * shows the local `[opened in terminal]` panel, since the remote window
+   * keeps that client's size. That session is not an agent's, so it is not
+   * re-pinned on detach.
+   */
+  private checkRemoteClientAttached(row: Extract<RemoteEntry, { kind: "remote-agent" }>, key: string) {
+    const session = remoteTerminalSessionFor({ peerId: row.peerId, repo: row.remote.repoRegistryName, agent: row.remote.id });
+    if (session === null) return;
+    this.watchClientAttached(session, () => this.currentAgentKey === key, (attached) => {
+      // The pane may not have taken the new selection yet; it does before the next check.
+      if (this.remotePane.terminalSession !== session || this.remotePane.clientAttached === attached) return;
+      this.remotePane.clientAttached = attached;
+      this.tui?.requestRender();
+    });
   }
 
   /** Persist a new default-agent-type for the currently selected repo header. */

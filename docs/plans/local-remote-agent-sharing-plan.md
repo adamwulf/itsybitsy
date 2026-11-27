@@ -375,10 +375,16 @@ These gaps came up while phases ran. Each is outside its phase's scope, so it is
 - **Shared repo header (Phase 11).** It took `hasAgents` from the remote rows that show, but its running and non-stopped flags were local-only (Phase 4 report). All three now count the shown remote rows.
 - **Vanishing local agents (Phase 11).** Members of a local manager cycle, a self-managed agent, and the children of a local repo coordinator never reached the local flat list, contradicting SPEC §20.5 (Phase 4 report). Adam: fix the tree. One nesting rule (`nestByManager`) now serves local and remote agents.
 - **Descendant walk on disk (Phase 11).** `getDescendantsRecursive`, behind nuke and reassign, followed `meta.manager` with no guard, so a cycle member or a self-managed agent would have made `!` or `r` recurse forever once the tree let them be selected. It now lists each agent once.
+- **A remote agent's full-width title (Phase 8).** A remote agent's QUESTIONS title named no agent, where a local agent's names its id. Phase 8 made DIFF, DENIALS and ERRORS full width on a remote agent too, so the title now names the remote agent as its split title does, in every full-width mode and in TREE.
 
 **Open: parity gaps (remote differs from local)**
 - **Path dialog over a local answer.** The local path dialog (`Copy paths to /tmp:`) replaces the frozen answer dialog and closes it. Once it is confirmed, a failed send or acknowledge leaves no dialog to retry from, only the notice. A remote send's path dialog brings back the dialog under it (Phase 5; left as it was, since Phase 5 is a refactor). Phase 12 fixed the same gap for the `s` dialog (above); the answer dialog's case stays open.
 - **A thrown acknowledge from `A`.** On a local question it shows `Error: Error: <reason>`; on a peer's question it shows `Acknowledge failed: <reason>`. Phase 5 changed only the answer dialog's text for the same throw (review round 1).
+- **A remote-only header's right pane.** Selecting a local repo header switches the right pane to REPO, and the agent modes show the repo summary there. A remote-only header shows `Not available for remote agents` in every mode but TREE, as before Phase 8, which covered remote agents only.
+
+**Open: observed, not changed**
+- **AGENT LOG does not follow growth (Phase 8).** Locally it loads on selection change, scroll and resize, not on watcher updates; WATCHDOG LOG and PROXY LOG reload on each update. A remote agent's AGENT LOG follows the same rule, so it loads when the mode first shows for the selection.
+- **Broken records on the older peer reads (Phase 8a).** `findAgent` in `src/peers/agent-pane.ts`, which the `agent-pane` and `agent-prompt` ops use, does not skip an agent whose record failed to read, though the `agents` reply does not list one. The Phase 8 reads and the terminal host skip it.
 
 **Open: local behavior that contradicts SPEC §20.5**
 - **Single-repo header.** A single registered repo gets its header only when a peer reports at least one repo; peer coordinator rows alone do not trigger it (Phase 4 report).

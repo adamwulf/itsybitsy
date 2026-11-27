@@ -183,8 +183,11 @@ function selectWhere(d: DashboardComponent, what: string, selected: () => boolea
 
 const remoteKind = (d: DashboardComponent) => d.remoteSelection?.kind ?? null;
 
+/** The row kinds of the Agents tab. */
+type AgentsRow = Exclude<RowKind, "team-anchor" | "team-member">;
+
 /** Select `row` in an agents fixture. */
-function selectRow(f: AgentsFixture, row: Exclude<RowKind, "team-anchor" | "team-member">): void {
+function selectRow(f: AgentsFixture, row: AgentsRow): void {
   const d = f.dashboard;
   switch (row) {
     case "local-agent": return selectWhere(d, row, () => d.agentTree.selectedAgent === f.local);
@@ -240,7 +243,7 @@ function rowFixture(row: RowKind): DashboardComponent {
 function selectionOf(d: DashboardComponent): string {
   if (d.activeSelectionSource === "teams") {
     const s = d.teamsTree.selection;
-    return !s ? "teams:none" : s.kind === "team" ? `teams:team:${s.teamName}` : `teams:agent:${s.agent.id}`;
+    return !s ? "teams:none" : s.kind === "team" ? `teams:team:${s.teamName}` : s.kind === "agent" ? `teams:agent:${s.agent.id}` : `teams:${s.kind}`;
   }
   const s = d.agentTree.selection;
   if (!s) return "agents:none";
@@ -581,4 +584,270 @@ describe("action matrix: every key on every row kind (SPEC §20.5, plan Phase 6)
       }
     });
   }
+});
+
+// --- 2. Default denial ---
+
+describe("action matrix: default denial", () => {
+  test("an action whose capability no row lists is refused on every row kind, local ones included, by key and by palette", () => {
+    for (const row of ROW_KINDS) {
+      for (const capability of ["teleport" as Capability, "navigate" as const]) {
+        const d = rowFixture(row);
+        const run = mock(() => {});
+        const action: KeyAction = { id: capability, keys: ["\x00"], capability, run };
+        // The action reaches the guard as a table entry would: the key
+        // resolves to it, and the palette lists it.
+        const resolve = spyOn(actionTable, "resolveKeyAction").mockImplementation((_d, data) => data === "\x00" ? action : null);
+        const palette = spyOn(actionTable, "paletteActions").mockReturnValue([{ label: capability, action }]);
+        const notices = spyOn(d, "setNotice");
+        try {
+          const refused = d.refuseAction(action);
+          d.handleInput("\x00");
+          d.handleCommandPalette();
+          assertDialog(d.dialog, "fuzzy").onSelect(0);
+          const outcome = { refused, runs: run.mock.calls.length, notices: notices.mock.calls };
+          if (capability === "navigate") {
+            // The control: a capability every row has passes and runs, by key and by palette.
+            expect({ row, ...outcome }).toEqual({ row, refused: false, runs: 2, notices: [] });
+          } else {
+            // A local row refuses it without a notice; a remote row says it is read-only.
+            const notice: [string, "error"][] = isRemote(row) ? [[READ_ONLY_TEXT, "error"]] : [];
+            expect({ row, ...outcome }).toEqual({ row, refused: true, runs: 0, notices: [...notice, ...notice, ...notice] });
+          }
+        } finally {
+          resolve.mockRestore();
+          palette.mockRestore();
+          notices.mockRestore();
+        }
+      }
+    }
+  });
+
+  test("a key that names no action passes on local rows and is refused read-only on remote rows", () => {
+    for (const row of ROW_KINDS) {
+      const d = rowFixture(row);
+      const notices = spyOn(d, "setNotice");
+      const outcome = ["z", " ", "\x1b[200~pasted text\x1b[201~"].map((key) => ({ key, refused: d.refuseKey(key) }));
+      expect({ row, outcome, notices: notices.mock.calls }).toEqual({
+        row,
+        outcome: outcome.map(({ key }) => ({ key, refused: isRemote(row) })),
+        notices: isRemote(row) ? Array(3).fill([READ_ONLY_TEXT, "error"]) : [],
+      });
+    }
+  });
+});
+
+// --- 3. The contextual exceptions ---
+
+/** A key, or a palette command by its label. */
+type Press = string | { readonly palette: string };
+
+/** Press each step's key (or pick its palette command) and compare what ran with its outcome. */
+function pressSteps(d: DashboardComponent, spies: ReturnType<typeof spyHandlers>, steps: readonly (readonly [string, Press, Outcome])[]) {
+  const actual: Record<string, Observed> = {};
+  const wanted: Record<string, Observed> = {};
+  const selection = selectionOf(d);
+  for (const [name, press, outcome] of steps) {
+    if (typeof press === "string") {
+      spies.clear();
+      d.handleInput(press);
+    } else {
+      d.handleInput("/");
+      const palette = assertDialog(d.dialog, "fuzzy");
+      spies.clear();
+      palette.onSelect(palette.allItems.indexOf(press.palette));
+    }
+    actual[name] = spies.observe();
+    wanted[name] = toObserved(outcome, selection);
+  }
+  return mismatches(actual, wanted);
+}
+
+describe("action matrix: the contextual exceptions", () => {
+  test("QUESTIONS: g, Enter and Esc act on a remote agent's questions while they show, a remote repo coordinator's too", () => {
+    for (const row of ["remote-agent", "remote-repo-coordinator"] as const) {
+      const f = agentsFixture({ peerQuestions: [asked("worker-abc", "itsybitsy")] });
+      selectRow(f, row);
+      const d = f.dashboard;
+      d.handleInput("q");
+      expect(d.currentMode).toBe("QUESTIONS");
+      expect(d.rightPane.filteredQuestions.map((q) => q.id)).toEqual(["q-worker-abc"]);
+      const spies = spyHandlers(d, ["d.handleCommandPalette"]);
+      try {
+        expect({ row, mismatches: pressSteps(d, spies, [
+          ["g", "g", ran("handleGoToQuestionAgent")],
+          ["Enter", "\r", ran("handleAnswerQuestion")],
+          ["Esc", "\x1b", ran("handleAcknowledgeQuestion")],
+          // The palette's STATUS is a mode jump, not g: it leaves the questions.
+          ["palette STATUS", { palette: "STATUS — run ib status" }, ran("d.jumpToMode", "STATUS", true)],
+        ]) }).toEqual({ row, mismatches: [] });
+      } finally {
+        spies.restore();
+      }
+    }
+  });
+
+  test("QUESTIONS: a remote agent with no question of its own takes g (it never checked the list) but Enter and Esc do nothing", () => {
+    const f = agentsFixture({ extra: [remote("scout", "itsybitsy")], peerQuestions: [asked("worker-abc", "itsybitsy")] });
+    const d = f.dashboard;
+    selectWhere(d, "scout", () => d.remoteSelection?.kind === "remote-agent" && d.remoteSelection.remote.id === "scout");
+    d.handleInput("q");
+    expect(d.currentMode).toBe("QUESTIONS");
+    expect(d.rightPane.filteredQuestions).toEqual([]);
+    const spies = spyHandlers(d);
+    try {
+      expect(pressSteps(d, spies, [
+        ["g", "g", ran("handleGoToQuestionAgent")],
+        ["Enter", "\r", NOTHING],
+        ["Esc", "\x1b", NOTHING],
+      ])).toEqual([]);
+    } finally {
+      spies.restore();
+    }
+  });
+
+  test("QUESTIONS: a remote-only header left in QUESTIONS jumps g to STATUS and refuses Enter and Esc", () => {
+    const f = agentsFixture({ peerQuestions: [asked("worker-abc", "itsybitsy")] });
+    const d = f.dashboard;
+    selectRow(f, "remote-agent");
+    d.handleInput("q");
+    for (let i = 0; i < 5 && remoteKind(d) !== "remote-repo-header"; i++) d.handleInput("k");
+    expect(remoteKind(d)).toBe("remote-repo-header");
+    expect(d.currentMode).toBe("QUESTIONS");
+    expect(d.rightPane.questions.length).toBeGreaterThan(0);
+    const spies = spyHandlers(d);
+    try {
+      expect(pressSteps(d, spies, [
+        ["g", "g", ran("d.jumpToMode", "STATUS", true)],
+        ["Enter", "\r", READ_ONLY],
+        ["Esc", "\x1b", READ_ONLY],
+      ])).toEqual([]);
+    } finally {
+      spies.restore();
+    }
+  });
+
+  test("QUESTIONS: a peer coordinator is never left in QUESTIONS, so its g is a mode jump and Enter and Esc are read-only", () => {
+    const f = agentsFixture({ peerQuestions: [asked("worker-abc", "itsybitsy")] });
+    const d = f.dashboard;
+    selectRow(f, "remote-agent");
+    d.handleInput("q");
+    for (let i = 0; i < 10 && remoteKind(d) !== "remote-coordinator"; i++) d.handleInput("k");
+    expect(remoteKind(d)).toBe("remote-coordinator");
+    // Selecting a peer coordinator resets its fixed view to the default mode (syncSelectedAgent).
+    expect(d.currentMode).toBe("AGENT LOG");
+    const spies = spyHandlers(d);
+    try {
+      expect(pressSteps(d, spies, [
+        ["g", "g", VIEW_FIXED],
+        ["Enter", "\r", READ_ONLY],
+        ["Esc", "\x1b", READ_ONLY],
+      ])).toEqual([]);
+    } finally {
+      spies.restore();
+    }
+  });
+
+  test("c is Clone here on a remote-only header, in ERRORS too, and clears errors on a local row only in ERRORS", () => {
+    const cases: { row: AgentsRow; errors: boolean; c: Outcome; enter: Outcome }[] = [
+      { row: "local-agent", errors: false, c: NOTHING, enter: NOTHING },
+      { row: "local-agent", errors: true, c: ran("d.clearErrors"), enter: ran("handleKillOrphanedSessions") },
+      { row: "local-header", errors: true, c: ran("d.clearErrors"), enter: ran("handleKillOrphanedSessions") },
+      { row: "remote-header", errors: false, c: ran("handleCloneHere"), enter: READ_ONLY },
+      { row: "remote-header", errors: true, c: ran("handleCloneHere"), enter: READ_ONLY },
+      { row: "remote-agent", errors: true, c: READ_ONLY, enter: READ_ONLY },
+      { row: "peer-coordinator", errors: false, c: READ_ONLY, enter: READ_ONLY },
+    ];
+    for (const { row, errors, c, enter } of cases) {
+      // An orphaned tmux session, so Enter in ERRORS has something to kill.
+      const f = agentsFixture({ orphans: ["ib-orphan-1"] });
+      selectRow(f, row);
+      const d = f.dashboard;
+      if (errors) d.handleInput("e");
+      expect(d.currentMode === "ERRORS").toBe(errors);
+      const spies = spyHandlers(d);
+      try {
+        expect({ row, errors, mismatches: pressSteps(d, spies, [["c", "c", c], ["Enter", "\r", enter]]) })
+          .toEqual({ row, errors, mismatches: [] });
+      } finally {
+        spies.restore();
+      }
+    }
+  });
+
+  test("a peer coordinator refuses resizing and pane modes by key and by palette, with their own notices; a local row resizes", () => {
+    const f = agentsFixture();
+    const d = f.dashboard;
+    selectRow(f, "peer-coordinator");
+    const width = d.sidebarWidth;
+    const heights = { ...d.sidebar.heightOffsets };
+    const mode = d.currentMode;
+    const notices = spyOn(d, "setNotice");
+    const refusal = (press: Press) => {
+      notices.mockClear();
+      if (typeof press === "string") d.handleInput(press);
+      else {
+        d.handleInput("/");
+        const palette = assertDialog(d.dialog, "fuzzy");
+        palette.onSelect(palette.allItems.indexOf(press.palette));
+      }
+      return notices.mock.calls.map(([text]) => text);
+    };
+    const resize = ["[", "]", "{", "}"].map((key) => [key, refusal(key)]);
+    expect(resize).toEqual(["[", "]", "{", "}"].map((key) => [key, ["resize from a local row"]]));
+    const view = ["p", "n", "\x1b[D", "\x1b[C", "d", "e", "g"].map((key) => [key, refusal(key)]);
+    expect(view).toEqual(["p", "n", "\x1b[D", "\x1b[C", "d", "e", "g"].map((key) => [key, ["view mode is fixed for remote coordinators"]]));
+    const jumps = PALETTE.slice(0, 9).map((c) => [c.label, refusal({ palette: c.label })]);
+    expect(jumps).toEqual(PALETTE.slice(0, 9).map((c) => [c.label, ["view mode is fixed for remote coordinators"]]));
+    // QUESTIONS is not a view of a coordinator: the palette's is read-only, as `q` is.
+    expect(refusal({ palette: "QUESTIONS — show pending questions" })).toEqual([READ_ONLY_TEXT]);
+    expect(d.sidebarWidth).toBe(width);
+    expect(d.sidebar.heightOffsets).toEqual(heights);
+    expect(d.currentMode).toBe(mode);
+    expect(remoteKind(d)).toBe("remote-coordinator");
+
+    // From a local row the same keys resize.
+    selectRow(f, "local-agent");
+    d.handleInput("]");
+    expect(d.sidebarWidth).toBeGreaterThan(width);
+    notices.mockRestore();
+  });
+
+  test("; and l scroll a remote agent's and a peer coordinator's capture by key and palette, and not a remote-only header", () => {
+    const step = agentActions.SCROLL_STEP;
+    const cases: { row: AgentsRow; scrolls: number[]; local: string[]; notices: string[] }[] = [
+      { row: "remote-agent", scrolls: [step, -step, step, -step], local: [], notices: [] },
+      { row: "peer-coordinator", scrolls: [step, -step, step, -step], local: [], notices: [] },
+      { row: "remote-header", scrolls: [], local: [], notices: Array(4).fill(READ_ONLY_TEXT) },
+      // A local agent scrolls its own pane.
+      { row: "local-agent", scrolls: [], local: ["handleScrollUp", "handleScrollDown", "handleScrollUp", "handleScrollDown"], notices: [] },
+    ];
+    for (const { row, scrolls, local, notices: wanted } of cases) {
+      const f = agentsFixture();
+      selectRow(f, row);
+      const d = f.dashboard;
+      const pane = (d as unknown as { remotePane: { scroll(lines: number): void } }).remotePane;
+      const scroll = spyOn(pane, "scroll");
+      const localCalls: string[] = [];
+      const up = spyOn(agentActions, "handleScrollUp").mockImplementation(() => { localCalls.push("handleScrollUp"); });
+      const down = spyOn(agentActions, "handleScrollDown").mockImplementation(() => { localCalls.push("handleScrollDown"); });
+      const notices = spyOn(d, "setNotice");
+      try {
+        d.handleInput(";");
+        d.handleInput("l");
+        for (const label of ["scroll up — ;", "scroll down — l"]) {
+          d.handleInput("/");
+          const palette = assertDialog(d.dialog, "fuzzy");
+          palette.onSelect(palette.allItems.indexOf(label));
+        }
+        expect({ row, scrolls: scroll.mock.calls.map(([lines]) => lines), local: localCalls, notices: notices.mock.calls.map(([text]) => text) })
+          .toEqual({ row, scrolls, local, notices: wanted });
+      } finally {
+        scroll.mockRestore();
+        up.mockRestore();
+        down.mockRestore();
+        notices.mockRestore();
+      }
+    }
+  });
 });

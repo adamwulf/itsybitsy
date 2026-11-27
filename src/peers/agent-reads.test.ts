@@ -18,8 +18,8 @@ import { agentWorktree } from "../runtime-names";
 import { makeAgent } from "../test-utils";
 import type { SpawnFn, SpawnResult } from "../types";
 import {
-  MAX_PEER_DENIALS, PEER_GIT_DEADLINE_MS, PEER_LOG_WINDOW_LIMITS, readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText,
-  type GitReadBounds, type PeerLogFile, type PeerLogWindowRequest,
+  isCollectorAlert, MAX_PEER_DENIALS, PEER_DENIALS_DEADLINE_MS, PEER_GIT_DEADLINE_MS, PEER_LOG_WINDOW_LIMITS, readAgentDenials, readAgentDiffText,
+  readAgentLogWindow, readAgentStatusText, type GitReadBounds, type PeerLogFile, type PeerLogWindowRequest,
 } from "./agent-reads";
 import { irohAddonLoaderCtx } from "./iroh";
 import {
@@ -478,14 +478,83 @@ describe("agent-denials", () => {
     } finally { await side.close(); }
   });
 
-  const entry = (i: number, line = `denial ${i}`): DenialEntry => ({ timestamp: "2026-11-27 09:00:00", epoch: 1_795_000_000 + i, line: `[2026-11-27 09:00:00] ${line}` });
+  /**
+   * A log of 3,000 denials among 9,000 other lines, an old denial first; every
+   * tenth denial a collector alert. Multi-byte characters in every line put
+   * some of them across the scan's chunk boundaries.
+   */
+  function longLog(): string[] {
+    const lines = ["[2026-11-01 08:00:00] [PreToolUse] Permission denied: Write /etc/hosts"];
+    for (let i = 0; i < 9000; i++) {
+      lines.push(`[2026-11-27 08:00:00] [watchdog] tick ${i} ünïcödé 😀 ${"-".repeat(i % 97)}`);
+      if (i % 3 !== 0) continue;
+      lines.push(i % 30 === 0 ? `[2026-11-27 09:00:00] [SandboxCollector] ERROR: alert ${i} 😀` : `[2026-11-27 09:00:00] [PreToolUse] Permission denied: Bash ${i} ✓`);
+    }
+    lines.push("");
+    return lines;
+  }
 
-  test("over the count cap: the newest entries in log order, the totals still whole", async () => {
+  test.each([
+    ["the count bound", { deadlineMs: 10_000, chunkBytes: 1000, maxEntries: 40, maxBytes: PEER_MAX_REPLY_BYTES }],
+    ["the byte bound", { deadlineMs: 10_000, chunkBytes: 777, maxEntries: MAX_PEER_DENIALS, maxBytes: 3000 }],
+    ["the default bounds", undefined],
+  ] as const)("the scan counts every denial of a long log, the oldest too, and keeps only the newest within %s", async (_name, bounds) => {
+    const lines = longLog();
+    await Bun.write(join(dir, "agent.log"), lines.join("\n"));
+    const all = parseDenials(lines);
+    expect(all).toHaveLength(3001);
+    const read = await readAgentDenials([agent], "app", "worker", bounds);
+    expect(read.total).toBe(all.length);
+    expect(read.alerts).toBe(all.filter(d => isCollectorAlert(d.line)).length);
+    // The newest entries that fit both bounds, in log order: the oldest denial is counted, not kept.
+    const { maxEntries, maxBytes } = bounds ?? { maxEntries: MAX_PEER_DENIALS, maxBytes: PEER_MAX_REPLY_BYTES };
+    let fit = 0;
+    let bytes = 0;
+    while (fit < maxEntries && bytes + Buffer.byteLength(all.at(-1 - fit)!.line) <= maxBytes) bytes += Buffer.byteLength(all.at(-1 - fit++)!.line);
+    expect(read.denials).toEqual(all.slice(-fit));
+    expect(fit).toBeLessThan(all.length);
+    if (bounds?.maxBytes === 3000) expect(fit).toBeLessThan(maxEntries);
+    else expect(fit).toBe(maxEntries);
+  });
+
+  test("a line longer than the byte bound is matched and counted by its prefix, which is all of it kept", async () => {
+    const long = `[2026-11-27 09:00:00] [PreToolUse] Permission denied: Write ${"x".repeat(10_000)}`;
+    const bounds = { deadlineMs: 10_000, chunkBytes: 1000, maxEntries: MAX_PEER_DENIALS, maxBytes: 3000 };
+    // The log's last line, with no line break after it.
+    await Bun.write(join(dir, "agent.log"), `[2026-11-27 08:00:00] [watchdog] start\n${long}`);
+    expect(await readAgentDenials([agent], "app", "worker", bounds)).toEqual({
+      total: 1, alerts: 0, denials: [{ timestamp: "2026-11-27 09:00:00", epoch: parseDenials([long])[0]!.epoch, line: long.slice(0, 3000) }],
+    });
+    // Lines after an overlong one are read as before.
+    const sandbox = "[2026-11-27 10:00:00] [Sandbox] file-write-data process=node /etc/hosts";
+    await Bun.write(join(dir, "agent.log"), [long, `[2026-11-27 08:00:00] [watchdog] ${"y".repeat(10_000)}`, sandbox, ""].join("\n"));
+    expect(await readAgentDenials([agent], "app", "worker", bounds)).toEqual({ total: 2, alerts: 0, denials: parseDenials([sandbox]) });
+  });
+
+  test("a scan past its deadline is refused, never answered with partial totals", async () => {
+    await Bun.write(join(dir, "agent.log"), "[2026-11-27 09:00:00] [PreToolUse] Permission denied: Bash ls\n".repeat(40_000));
+    // 16 bytes at a time, 2.4 MB take far longer than 20 ms.
+    const bounds = { deadlineMs: 20, chunkBytes: 16, maxEntries: MAX_PEER_DENIALS, maxBytes: PEER_MAX_REPLY_BYTES };
+    const side = serve({ readDenials: (repo, id) => readAgentDenials([agent], repo, id, bounds) });
+    try {
+      expect(decode(await rawRequest(side.a, { op: "agent-denials", repo: "app", id: "worker" })))
+        .toEqual({ op: "error", reason: "Agent denials scan took longer than 0.02 s" });
+    } finally { await side.close(); }
+  });
+
+  test("the default scan deadline is 12 s, under the requester's 15 s", () => {
+    expect(PEER_DENIALS_DEADLINE_MS).toBe(12_000);
+  });
+
+  const entry = (i: number, line = `denial ${i}`): DenialEntry => ({ timestamp: "2026-11-27 09:00:00", epoch: 1_795_000_000 + i, line: `[2026-11-27 09:00:00] ${line}` });
+  const denials = (entries: DenialEntry[]) => ({ total: entries.length, alerts: entries.filter(e => isCollectorAlert(e.line)).length, denials: entries });
+
+  test("a provider's entries over the count cap: the newest in log order, the totals as the provider counted them", async () => {
     const entries = Array.from({ length: MAX_PEER_DENIALS + 500 }, (_, i) => entry(i, i % 10 === 0 ? `[SandboxCollector] ERROR: alert ${i}` : `denial ${i}`));
-    const side = serve({ readDenials: async () => entries });
+    const side = serve({ readDenials: async () => ({ ...denials(entries), total: 9000 }) });
     try {
       const reply = await requestAgentDenials(side.a, "app", "worker");
-      expect(reply.total).toBe(MAX_PEER_DENIALS + 500);
+      expect(reply.total).toBe(9000);
       expect(reply.alerts).toBe((MAX_PEER_DENIALS + 500) / 10);
       expect(reply.denials).toEqual(entries.slice(500));
     } finally { await side.close(); }
@@ -493,7 +562,7 @@ describe("agent-denials", () => {
 
   test("over the byte cap: the oldest dropped until the reply fits, the totals still whole", async () => {
     const entries = Array.from({ length: 1500 }, (_, i) => entry(i, `denial ${i} ${"\"".repeat(500)}`));
-    const side = serve({ readDenials: async () => entries });
+    const side = serve({ readDenials: async () => denials(entries) });
     try {
       const bytes = await rawRequest(side.a, { op: "agent-denials", repo: "app", id: "worker" });
       expect(bytes.length).toBeLessThanOrEqual(PEER_MAX_REPLY_BYTES);
@@ -506,7 +575,7 @@ describe("agent-denials", () => {
   });
 
   test("each entry is cleaned on the host before it is measured", async () => {
-    const side = serve({ readDenials: async () => [{ timestamp: "2026-11-27\x1b 09:00:00", epoch: 1, line: "[x] \x1b[31mred\x1b[0m\tdenied‮\r" }] });
+    const side = serve({ readDenials: async () => denials([{ timestamp: "2026-11-27\x1b 09:00:00", epoch: 1, line: "[x] \x1b[31mred\x1b[0m\tdenied‮\r" }]) });
     try {
       expect(decode(await rawRequest(side.a, { op: "agent-denials", repo: "app", id: "worker" })).denials)
         .toEqual([{ timestamp: "2026-11-27 09:00:00", epoch: 1, line: "[x] [31mred[0m   denied" }]);

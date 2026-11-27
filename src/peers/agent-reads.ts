@@ -10,7 +10,11 @@
  * `PeerService.fetch…` in service.ts) reads it back.
  */
 
-import { parseDenials, readAgentFileWindow, readAgentLog, statAgentFileSize, type Agent, type DenialEntry, type LogWindow } from "../agents";
+import { open } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  agentStorageDir, matchDenial, readAgentFileWindow, statAgentFileSize, statAgentFileSizeStrict, type Agent, type DenialEntry, type LogWindow,
+} from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { diffAgent, diffStatusSpawnCtx, statusAgent, type DiffStatusRunner, type IbCommandResult } from "../ib-commands";
 import type { SpawnFn } from "../types";
@@ -68,10 +72,11 @@ export interface PeerLogReply {
 export const MAX_PEER_DENIALS = 2000;
 
 /**
- * An `agent-denials` reply: `parseDenials` over the host's whole `agent.log`.
- * `total` counts every entry it found and `alerts` the `[SandboxCollector]`
- * entries among them; `denials` is the newest of them, in log order, cut to
- * {@link MAX_PEER_DENIALS} and to the reply's byte cap.
+ * An `agent-denials` reply, and what the host's scan returns: `parseDenials`'
+ * rule over the host's whole `agent.log`. `total` counts every entry it found
+ * and `alerts` the `[SandboxCollector]` entries among them; `denials` is the
+ * newest of them, in log order, cut to {@link MAX_PEER_DENIALS} and to the
+ * reply's byte cap.
  */
 export interface PeerDenials {
   total: number;
@@ -263,7 +268,160 @@ export async function readAgentLogWindow(agents: readonly Agent[], repo: string,
   return { size, window: window === null ? null : await readAgentFileWindow(agent, fileName, window) };
 }
 
-/** Every denial `parseDenials` finds in the agent's whole `agent.log`, in log order, as the local DENIALS loader reads them. */
-export async function readAgentDenials(agents: readonly Agent[], repo: string, id: string): Promise<DenialEntry[]> {
-  return parseDenials(await readAgentLog(findSharedAgent(agents, repo, id)));
+/** The host's deadline for a DENIALS scan: under the requester's 15 s, so its refusal still arrives. */
+export const PEER_DENIALS_DEADLINE_MS = 12_000;
+
+/** The bounds of a host DENIALS scan. Tests shrink them. */
+export interface DenialScanBounds {
+  /** One deadline for the whole scan. */
+  deadlineMs: number;
+  /** The bytes of `agent.log` read at a time. */
+  chunkBytes: number;
+  /** The most entries kept: the newest. */
+  maxEntries: number;
+  /** About the most bytes kept: the newest entries' lines in UTF-8, and the characters kept of one line. */
+  maxBytes: number;
+}
+
+const DENIAL_SCAN_BOUNDS: DenialScanBounds = {
+  deadlineMs: PEER_DENIALS_DEADLINE_MS, chunkBytes: 256 * 1024, maxEntries: MAX_PEER_DENIALS, maxBytes: PEER_MAX_REPLY_BYTES,
+};
+
+/** At most `max` characters of `text`, without a high surrogate left alone at the end. */
+function textPrefix(text: string, max: number): string {
+  const prefix = text.slice(0, max);
+  const last = prefix.charCodeAt(prefix.length - 1);
+  return last >= 0xd800 && last <= 0xdbff ? prefix.slice(0, -1) : prefix;
+}
+
+/**
+ * The entries of a DENIALS scan, fed the log's text in pieces of any size.
+ * Each line is matched with `parseDenials`' rule (`matchDenial`) and counted.
+ * Only the newest entries are kept: at most `maxEntries`, and their lines at
+ * most about `maxBytes` in UTF-8. A line longer than `maxBytes` characters is
+ * matched and counted by that prefix, which is all of it that is kept: the
+ * rest is skipped up to the next line break.
+ */
+class DenialTally {
+  private total = 0;
+  private alerts = 0;
+  /** The kept entries from `head` on; a dropped one's slot is cleared until the array is compacted. */
+  private kept: ({ entry: DenialEntry; bytes: number } | null)[] = [];
+  private head = 0;
+  private keptBytes = 0;
+  /** The current line so far, at most `maxBytes` characters. */
+  private line = "";
+  private overlong = false;
+
+  constructor(private readonly maxEntries: number, private readonly maxBytes: number) {}
+
+  feed(text: string): void {
+    let start = 0;
+    for (;;) {
+      const end = text.indexOf("\n", start);
+      if (!this.overlong) {
+        this.line += end < 0 ? text.slice(start) : text.slice(start, end);
+        if (this.line.length > this.maxBytes) {
+          this.line = textPrefix(this.line, this.maxBytes);
+          this.overlong = true;
+        }
+      }
+      if (end < 0) return;
+      this.take(this.line);
+      this.line = "";
+      this.overlong = false;
+      start = end + 1;
+    }
+  }
+
+  /** The totals and the kept entries, once the last line (after the last line break) is taken. */
+  finish(): PeerDenials {
+    this.take(this.line);
+    this.line = "";
+    const denials = this.kept.slice(this.head).map(kept => kept!.entry);
+    return { total: this.total, alerts: this.alerts, denials };
+  }
+
+  private take(line: string): void {
+    const entry = matchDenial(line);
+    if (!entry) return;
+    this.total++;
+    if (isCollectorAlert(entry.line)) this.alerts++;
+    const bytes = Buffer.byteLength(entry.line);
+    this.kept.push({ entry, bytes });
+    this.keptBytes += bytes;
+    while (this.kept.length - this.head > this.maxEntries || (this.keptBytes > this.maxBytes && this.head < this.kept.length)) {
+      this.keptBytes -= this.kept[this.head]!.bytes;
+      this.kept[this.head++] = null;
+    }
+    if (this.head >= 1024 && this.head * 2 >= this.kept.length) {
+      this.kept = this.kept.slice(this.head);
+      this.head = 0;
+    }
+  }
+}
+
+/**
+ * Every denial in `agent.log` (from `path`, `size` bytes as it stood when
+ * stat'ed), read `chunkBytes` at a time through a streaming UTF-8 decoder,
+ * lines carried across chunks. It stops at its next chunk once `scan.stopped`.
+ */
+async function scanDenials(path: string, size: number, bounds: DenialScanBounds, scan: { stopped: boolean }): Promise<PeerDenials> {
+  const tally = new DenialTally(bounds.maxEntries, bounds.maxBytes);
+  const handle = await open(path, "r").catch((err: unknown) => {
+    // Removed since the stat: a missing log has no denials.
+    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
+    throw err;
+  });
+  if (!handle) return tally.finish();
+  try {
+    const decoder = new TextDecoder();
+    const chunk = Buffer.allocUnsafe(bounds.chunkBytes);
+    let left = size;
+    while (left > 0) {
+      if (scan.stopped) throw new Error("The scan's deadline passed");
+      const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, left), null);
+      if (bytesRead === 0) break;
+      left -= bytesRead;
+      tally.feed(decoder.decode(chunk.subarray(0, bytesRead), { stream: true }));
+    }
+    tally.feed(decoder.decode());
+    return tally.finish();
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * The DENIALS read: `parseDenials`' rule over the agent's whole `agent.log`,
+ * so a denial older than any window counts, as on the local DENIALS pane.
+ * The log is scanned in chunks so the host's work and memory stay bounded
+ * however long the log is: `total` and `alerts` count every entry, and
+ * `denials` keeps the newest within `bounds`. A missing log has no denials.
+ * Any other read failure throws, and so does a scan past the deadline, which
+ * is never answered with partial totals.
+ */
+export async function readAgentDenials(agents: readonly Agent[], repo: string, id: string,
+  bounds: DenialScanBounds = DENIAL_SCAN_BOUNDS): Promise<PeerDenials> {
+  const agent = findSharedAgent(agents, repo, id);
+  const scan = { stopped: false };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      scan.stopped = true;
+      reject(new Error(`Agent denials scan took longer than ${bounds.deadlineMs / 1000} s`));
+    }, bounds.deadlineMs);
+  });
+  const work = (async () => {
+    const size = await statAgentFileSizeStrict(agent, "agent.log");
+    if (size === null) return { total: 0, alerts: 0, denials: [] };
+    return scanDenials(join(agentStorageDir(agent), "agent.log"), size, bounds, scan);
+  })();
+  try {
+    return await Promise.race([work, deadline]);
+  } finally {
+    clearTimeout(timer);
+    // Past the deadline the scan is abandoned: its own failure is not the reply.
+    work.catch(() => {});
+  }
 }

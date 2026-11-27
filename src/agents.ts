@@ -4411,6 +4411,22 @@ export interface DenialEntry {
   line: string;
 }
 
+const HOOK_DENIAL_PATTERN = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[PreToolUse\] Permission denied:/;
+const SANDBOX_DENIAL_PATTERN = /^\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)\] (?:\[Sandbox\] [a-z][a-z0-9*-]* process=|\[SandboxProxy\] denied |\[SandboxCollector\] (?:ERROR|WARNING):)/;
+
+/**
+ * One agent.log line as a denial, or null when it is not one: the rule
+ * {@link parseDenials} applies to each line. Both patterns are anchored at
+ * the line's start, so a line's prefix matches as the whole line does.
+ */
+export function matchDenial(line: string): DenialEntry | null {
+  const match = HOOK_DENIAL_PATTERN.exec(line) ?? SANDBOX_DENIAL_PATTERN.exec(line);
+  if (!match) return null;
+  const timestamp = match[1]!;
+  const epoch = new Date(timestamp.replace(" ", "T").replace(/([+-]\d{2})(\d{2})$/, "$1:$2")).getTime() / 1000;
+  return Number.isFinite(epoch) ? { timestamp, epoch, line } : null;
+}
+
 /**
  * Parse agent.log for tool denial lines.
  * Format: [YYYY-MM-DD HH:MM:SS] [PreToolUse] Permission denied: ...
@@ -4419,15 +4435,9 @@ export interface DenialEntry {
  */
 export function parseDenials(logLines: string[]): DenialEntry[] {
   const denials: DenialEntry[] = [];
-  const pattern = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[PreToolUse\] Permission denied:/;
-  const sandboxPattern = /^\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)\] (?:\[Sandbox\] [a-z][a-z0-9*-]* process=|\[SandboxProxy\] denied |\[SandboxCollector\] (?:ERROR|WARNING):)/;
   for (const line of logLines) {
-    const match = pattern.exec(line) ?? sandboxPattern.exec(line);
-    if (match) {
-      const timestamp = match[1]!;
-      const epoch = new Date(timestamp.replace(" ", "T").replace(/([+-]\d{2})(\d{2})$/, "$1:$2")).getTime() / 1000;
-      if (Number.isFinite(epoch)) denials.push({ timestamp, epoch, line });
-    }
+    const entry = matchDenial(line);
+    if (entry) denials.push(entry);
   }
   return denials;
 }
@@ -4477,6 +4487,22 @@ export async function statAgentFileSize(agent: Agent, fileName: string): Promise
   } catch {
     return null;
   }
+}
+
+/**
+ * {@link statAgentFileSize} for a paired machine's read (SPEC §20.4 "Agent
+ * right-pane reads"): null only when the file does not exist (ENOENT). Any
+ * other failure throws, and so does a path that is not a regular file, which
+ * the read would otherwise open (a FIFO would block the open).
+ */
+export async function statAgentFileSizeStrict(agent: Agent, fileName: string): Promise<number | null> {
+  const info = await stat(join(agentStorageDir(agent), fileName)).catch((err: unknown) => {
+    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
+    throw err;
+  });
+  if (info === null) return null;
+  if (!info.isFile()) throw new Error(`${fileName} is not a regular file`);
+  return info.size;
 }
 
 /** Tail-window snapshot of an agent log file (agent.log, watchdog.log, sandbox-proxy.log) */

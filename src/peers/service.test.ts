@@ -920,7 +920,7 @@ describe("PeerService at boot", () => {
         setTimer: createFakeClock().setTimer, peerName: async () => "paired",
         snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }), log() {},
         readDiffText: async () => ({ text: "the diff", cut: false }), readStatus: async () => ({ text: "the status", cut: false }),
-        readLog: async () => ({ size: 12, window: null }), readDenials: async () => [],
+        readLog: async () => ({ size: 12, window: null }), readDenials: async () => ({ total: 0, alerts: 0, denials: [] }),
       });
       return serviceConnection(link.a, PEER_ALPN);
     };

@@ -58,7 +58,7 @@ import { isValidAgentId } from "../validation";
 import { resolveAgentIcon, type Agent, type AgentMeta, type DenialEntry, type PendingQuestion } from "../agents";
 import { truncateToWidth } from "@mariozechner/pi-tui";
 import {
-  isCollectorAlert, isSharedAgent, MAX_PEER_DENIALS, PEER_LOG_FILE_NAMES, PEER_LOG_WINDOW_LIMITS,
+  isSharedAgent, MAX_PEER_DENIALS, PEER_LOG_FILE_NAMES, PEER_LOG_WINDOW_LIMITS,
   type AgentLogRead, type AgentTextRead, type PeerDenials, type PeerLogFile, type PeerLogReply, type PeerLogWindow, type PeerLogWindowRequest,
 } from "./agent-reads";
 import { isSafeCloneRelPath } from "../clone-repo";
@@ -343,13 +343,12 @@ function encodeLogReply({ size, window }: AgentLogRead, fileName: string): Uint8
 }
 
 /**
- * An `agent-denials` reply: `total` and `alerts` count every entry, and
- * `denials` is the newest {@link MAX_PEER_DENIALS} of them, each cleaned,
- * less the oldest until the reply fits its cap.
+ * An `agent-denials` reply: `total` and `alerts` as the host's scan counted
+ * them over the whole log, and `denials` the newest {@link MAX_PEER_DENIALS}
+ * of the entries it kept, each cleaned, less the oldest until the reply fits
+ * its cap.
  */
-function encodeDenialsReply(entries: readonly DenialEntry[]): Uint8Array {
-  const total = entries.length;
-  const alerts = entries.filter(entry => isCollectorAlert(entry.line)).length;
+function encodeDenialsReply({ total, alerts, denials: entries }: PeerDenials): Uint8Array {
   const denials = entries.slice(-MAX_PEER_DENIALS).map(({ timestamp, epoch, line }) => ({ timestamp: cleanLine(timestamp), epoch, line: cleanLine(line) }));
   const encode = (list: DenialEntry[]) => encodeJson({ op: "agent-denials", total, alerts, denials: list });
   const reply = encode(denials);
@@ -1357,14 +1356,14 @@ export interface PeerResponderDeps {
   /**
    * The right-pane reads of an agent the `agents` reply lists (agent-reads.ts):
    * what the local DIFF and STATUS panes show (with whether git's output was
-   * cut), one log's size and window, and every denial in `agent.log`, as the
-   * local loaders read them. Each throws for any other agent. The op cleans
-   * and caps the result.
+   * cut), one log's size and window, and the denials in `agent.log` (the
+   * whole log's totals and the newest entries), as the local loaders read
+   * them. Each throws for any other agent. The op cleans and caps the result.
    */
   readDiffText?(repo: string, id: string): Promise<AgentTextRead>;
   readStatus?(repo: string, id: string): Promise<AgentTextRead>;
   readLog?(repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null): Promise<AgentLogRead>;
-  readDenials?(repo: string, id: string): Promise<DenialEntry[]>;
+  readDenials?(repo: string, id: string): Promise<PeerDenials>;
   /** This machine's name, `ib` version and watch log files, for a `watch-log` request. Without it the request is refused. */
   readWatchLog?(): Promise<{ name: string; version: string; files: WatchLogFile[] }>;
   /** Transfers per peer (transfer-activity.ts): a `watch-log` reply's write is one. */

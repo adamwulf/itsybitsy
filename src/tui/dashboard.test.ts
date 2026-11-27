@@ -1952,6 +1952,61 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(d.prompt).toContain("Send message");
   });
 
+  test("send textarea: the open To: list is drawn under the field, and a frozen dialog draws it closed", async () => {
+    await setupDashboardWithAgent();
+    dashboard.handleInput("s");
+    const d = assertDialog(dashboard.dialog, 'textarea');
+    const content = (width: number) => ((dashboard as any).dialogOverlay.render(width) as string[]).slice(1, -1).map(row => stripAnsi(row).slice(3, -1).trimEnd());
+    for (const ch of "hi") dashboard.handleInput(ch);
+    dashboard.handleInput("\t"); // To: field
+    dashboard.handleInput("\r"); // open
+    dashboard.handleInput("j");
+    expect(content(80).slice(0, 6)).toEqual([
+      "To: this agent ▾",
+      "    ✓ this agent",
+      "  >   all agents",
+      "      local agents",
+      "      remote agents",
+      "hi",
+    ]);
+    // Narrow: the field's rows are cut to the box.
+    const narrow = (dashboard as any).dialogOverlay.render(20) as string[];
+    expect(narrow.slice(1, 6).map(row => visibleWidth(row))).toEqual([20, 20, 20, 20, 20]);
+    // 16 columns inside the box.
+    expect(content(20).slice(0, 5)).toEqual(["To: this agent ▾", "    ✓ this agent", "  >   all agents", "      local agen", "      remote age"]);
+    // Enter commits; the list closes and the text follows the field again.
+    dashboard.handleInput("\r");
+    expect(content(80).slice(0, 2)).toEqual(["To: all agents ▾", "hi"]);
+    // A list left open while a send is in flight is drawn closed.
+    d.target!.open = true;
+    d.inFlight = true;
+    expect(content(80).slice(0, 2)).toEqual(["To: all agents ▾", "hi"]);
+    d.inFlight = false;
+  });
+
+  test("send textarea: a choice committed from the open list is what Send uses", async () => {
+    dashboard = makeDashboard();
+    setupSendMock();
+    const agent1 = makeAgent("agent-a", sendRepoDir);
+    agent1.state = "running";
+    const agent2 = makeAgent("agent-b", sendRepoDir);
+    agent2.state = "running";
+    dashboard.onUpdate([agent1, agent2], [makeFlatAgent(agent1), makeFlatAgent(agent2)], []);
+
+    dashboard.handleInput("s");
+    for (const ch of "hi") dashboard.handleInput(ch);
+    dashboard.handleInput("\t"); // To: field
+    dashboard.handleInput(" ");  // open
+    dashboard.handleInput("j");  // all agents
+    dashboard.handleInput("\r"); // commit
+    expect(assertDialog(dashboard.dialog, 'textarea').target!.choice).toBe("all");
+    dashboard.handleInput("\t"); // cancel
+    dashboard.handleInput("\t"); // send
+    dashboard.handleInput("\r");
+    await dashboard.flushPendingActions();
+    expect(sentMessages.length).toBe(2);
+  });
+
   test("send textarea: answer question dialog does NOT have the To: field", () => {
     dashboard = makeDashboard();
     const agent = makeAgent("agent-test", "/repos/test");

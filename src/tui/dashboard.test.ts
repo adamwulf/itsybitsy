@@ -36,7 +36,7 @@ import { setLayoutPath, loadLayout, flushPendingSave, cancelPendingSave } from "
 import type { PeersDialogService } from "./peers-dialog";
 import type { PeerServiceView } from "../peers/service";
 import { parsePairTarget, type PairStage } from "../peers/pairing";
-import { SEND_UNKNOWN, type RemoteAgent, type RemoteQuestion } from "../peers/peer-link";
+import { PeerErrorReply, SEND_UNKNOWN, type RemoteAgent, type RemoteQuestion } from "../peers/peer-link";
 import type { SendHeader } from "../peers/send-frame";
 import type { RemotePermissionOutcome } from "../peers/remote-permissions";
 import type { RemoteLifecycleOutcome } from "../peers/remote-lifecycle";
@@ -12325,6 +12325,43 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.handleInput("g");
       await waitFor(() => dashboard.rightPane.statusContent !== null);
       expect(dashboard.rightPane.statusContent).toEqual(["Error loading status: Error: Machine is disconnected"]);
+    });
+
+    test("a read that fails on the agent's machine, answered with an error reply, keeps a populated log and DENIALS, and shows the reply's reason in red in an empty one", async () => {
+      const { dashboard, service, local } = setupModes();
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 1, alerts: 0, denials: [denial(1)] }));
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await waitFor(() => right(dashboard) === "watchdog-log of worker-abc");
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("1 denial(s)"));
+      // The host's file reads fail (EACCES): its error reply carries the reason,
+      // which the dialer throws as a PeerErrorReply. Each file grew, so each mode reads again.
+      const reason = "EACCES: permission denied, open 'agent.log'";
+      service.fetchAgentLog.mockImplementation(async (_peerId, _repo, _id, _file, window) => {
+        if (window === null) return { size: 200, window: null };
+        throw new PeerErrorReply(reason);
+      });
+      service.fetchAgentDenials.mockImplementation(async () => {
+        throw new PeerErrorReply(reason);
+      });
+      // Kept: DENIALS' list, then WATCHDOG LOG's lines.
+      watcherUpdate(dashboard, local);
+      await waitFor(() => service.fetchAgentDenials.mock.calls.length === 2);
+      await settle();
+      expect(screen(dashboard)).toContain("1 denial(s)");
+      expect(dashboard.rightPane.denialsError).toBeNull();
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await waitFor(() => logReads(service).at(-1)?.startsWith("watchdog-log window ") === true);
+      await settle();
+      expect(right(dashboard)).toBe("watchdog-log of worker-abc");
+      // Nothing shown yet: the reply's reason, in red.
+      dashboard.jumpToMode("PROXY LOG");
+      await waitFor(() => right(dashboard) === reason);
+      expect(dashboard.rightPane.proxyLogContent).toEqual([`${RED}${reason}${RESET}`]);
+      dashboard.handleInput("k");
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes(reason));
+      expect(dashboard.rightPane.denialsError).toEqual([`${RED}${reason}${RESET}`]);
     });
 
     test("the startup caller decision's denial is a failed read: shown in red, and as the local error text", async () => {

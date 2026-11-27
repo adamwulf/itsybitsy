@@ -4,7 +4,7 @@
 
 import type { Component } from "@mariozechner/pi-tui";
 import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
-import { computeAge, resolveAgentIcon, isRunningState, isVisibleUnderRunningFilter, subtreeHasNonStopped, type Agent, type FlatEntry, type RemoteEntry } from "../agents";
+import { computeAge, resolveAgentIcon, isRunningState, isVisibleUnderRunningFilter, nonStoppedSubtrees, type Agent, type FlatEntry, type RemoteEntry } from "../agents";
 import type { RepoHealthReport } from "../health-check";
 import type { Selection } from "./selection";
 import { getStateColors } from "./color-scheme";
@@ -610,20 +610,22 @@ export class AgentTreeComponent implements Component {
     const localRoots = localForest(local, this.machineName);
     const roots = peer ? inSpawnOrder(localRoots, peer.roots) : localRoots;
     const favorites = this.favoritesOnly ? favoriteNodes(roots, this.favoriteAgentIds) : null;
-    return drawForest(roots, (node) => this.shows(node, favorites), bareLoneRoot);
+    const running = this.repoFilter === "running-only" ? nonStoppedSubtrees(roots) : null;
+    return drawForest(roots, (node) => this.shows(node, favorites, running), bareLoneRoot);
   }
 
   /**
    * The filter predicate for agent rows, local and remote (SPEC §17.1,
    * §20.5). The selected row always shows. Any other must pass the Favorites
    * view (`favorites`, from favoriteNodes, while it is on) and the V filter's
-   * running-only rule. Running-only keeps a stopped manager that has a live
-   * descendant in its forest, for context, whether it is local or remote.
+   * running-only rule (`running`, from nonStoppedSubtrees, while it is on):
+   * a stopped manager that has a live descendant in its forest stays, for
+   * context, whether it is local or remote.
    */
-  private shows(node: ForestNode, favorites: ReadonlySet<ForestNode> | null): boolean {
+  private shows(node: ForestNode, favorites: ReadonlySet<ForestNode> | null, running: ReadonlySet<ForestNode> | null): boolean {
     if (this.isSelectedRow(node.row)) return true;
     if (favorites !== null && !favorites.has(node)) return false;
-    return this.repoFilter !== "running-only" || subtreeHasNonStopped(node);
+    return running === null || running.has(node);
   }
 
   get visibleList(): FlatEntry[] {

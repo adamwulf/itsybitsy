@@ -2216,8 +2216,10 @@ export function isVisibleUnderRunningFilter(state: string): boolean {
  * True if `node` or any non-archived descendant is NOT stopped — the subtree
  * analogue of `isVisibleUnderRunningFilter`. Used by the "running-only" filter
  * to keep a manager visible when any descendant survives the filter, so
- * non-stopped children are never orphaned under a hidden parent. The Agents
- * tab asks it of local and remote forest nodes alike (SPEC §20.5).
+ * non-stopped children are never orphaned under a hidden parent: the
+ * dashboard's header flags ask it of flattenAgentTree's display trees, and
+ * the Agents tab asks it of every local and remote forest node at once
+ * through nonStoppedSubtrees (SPEC §20.5).
  */
 export function subtreeHasNonStopped(node: StateTree): boolean {
   if (node.archived) return false;
@@ -2226,6 +2228,30 @@ export function subtreeHasNonStopped(node: StateTree): boolean {
     if (subtreeHasNonStopped(child)) return true;
   }
   return false;
+}
+
+/**
+ * The nodes under `roots` for which subtreeHasNonStopped holds, found in one
+ * pass instead of one walk per node: what the Agents tab's running-only view
+ * keeps, local and remote alike (SPEC §20.5), so a long chain from a peer
+ * costs one step per node.
+ */
+export function nonStoppedSubtrees<T extends StateTree>(roots: readonly T[]): Set<T> {
+  const kept = new Set<T>();
+  // Parents before children; read backwards, children before parents.
+  const order: T[] = [];
+  const stack: T[] = [...roots];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.archived) continue;
+    order.push(node);
+    for (const child of node.children) stack.push(child as T);
+  }
+  for (let i = order.length - 1; i >= 0; i--) {
+    const node = order[i]!;
+    if (isVisibleUnderRunningFilter(node.state) || node.children.some((child) => kept.has(child as T))) kept.add(node);
+  }
+  return kept;
 }
 
 /**

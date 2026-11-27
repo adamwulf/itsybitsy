@@ -261,7 +261,7 @@ export function favoriteNodes(roots: readonly ForestNode[], favorites: ReadonlyS
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (!decided.has(node)) decide(node);
-    stack.push(...node.children);
+    for (const child of node.children) stack.push(child);
   }
   return shown;
 }

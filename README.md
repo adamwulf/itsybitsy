@@ -174,6 +174,8 @@ In the dashboard, press `s` on a remote agent or coordinator row, drop a file fr
 
 Press `h` → **Config** to edit the integer limits under `peering.attachments`. Defaults are `maxFileMB` 1024 (0–65536), `maxMessageMB` 2048 (0–131072), and `maxFiles` 20 (0–100). MB means MiB. When both sizes are positive, the message limit must cover at least one maximum-size file. Zero in any field rejects every attachment, even an empty file. The receiver enforces its own limits and each refusal names the machine, limit and value.
 
+The `s` dialog of a local or remote agent has a **To:** field: this agent (the default), all agents, local agents or remote agents. Tab to it and press Enter or Space to open the list, or press Ctrl-A to cycle it. Local agents are every agent with a live tmux session on this machine, remote agents every agent of a connected paired machine that is not stopped, whatever the tree's filter or Favorites show. Files the message names are offered once, in one picker, and each remote agent gets its own copy. A send with remote recipients shows one `sending to N agents… k/N` entry in the header, and Esc there cancels whatever is not written yet. The notice counts the agents that got it. Send the same draft again to retry only the agents that failed or were cancelled; an agent whose outcome is unknown is never sent it twice, so check it first.
+
 Press Ctrl-C during a CLI send, or Esc on the dashboard’s transfer row. `cancelled before sending` means nothing was queued. With `outcome unknown`, the full message may already be queued. Check the recipient before sending again.
 
 ### Managing agents on paired machines
@@ -218,7 +220,7 @@ Press `?` in the dashboard for this list.
 | | `d` / `g` / `e` / `q` | Diff / status / errors / questions |
 | | `[` / `]` | Resize split |
 | | `;` / `l` | Scroll up / down |
-| Actions | `s` / `E` | Send message / cross-repo send |
+| Actions | `s` / `E` | Send message (its **To:** field, Ctrl-A, picks this agent, all, local or remote agents) / cross-repo send |
 | | `a` | New agent |
 | | `m` | Merge (runs merge-check first) |
 | | `x` / `!` | Retire / nuke |

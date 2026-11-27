@@ -15054,6 +15054,18 @@ describe("diffAgent (native)", () => {
     expect(result.ok).toBe(false);
     expect(result.stderr).toContain("no worktree");
   });
+
+  test("a worktree path that is not a directory is no worktree, and no git runs", async () => {
+    const agentDir = join(tempDir, ".itsybitsy", "agents", "agent-abc");
+    await mkdir(agentDir, { recursive: true });
+    writeFileSync(join(agentDir, "repo"), "not a directory\n");
+    const spawned: string[][] = [];
+    setDiffStatusSpawnRunner((cmd: string[]) => { spawned.push(cmd); return makeSpawnResult(); });
+
+    const result = await diffAgent(makeAgent("agent-abc", tempDir));
+    expect(result).toEqual({ ok: false, exitCode: 1, stdout: "", stderr: "Agent 'agent-abc' has no worktree" });
+    expect(spawned).toEqual([]);
+  });
 });
 
 describe("diffCwd", () => {
@@ -15214,6 +15226,18 @@ describe("statusAgent (native)", () => {
 
     expect(result.ok).toBe(false);
     expect(result.stderr).toContain("no worktree");
+  });
+
+  test("a worktree path that is not a directory is no worktree, and no git runs", async () => {
+    const agentDir = join(tempDir, ".itsybitsy", "agents", "agent-abc");
+    await mkdir(agentDir, { recursive: true });
+    writeFileSync(join(agentDir, "repo"), "not a directory\n");
+    const spawned: string[][] = [];
+    setDiffStatusSpawnRunner((cmd: string[]) => { spawned.push(cmd); return makeSpawnResult(); });
+
+    const result = await statusAgent(makeAgent("agent-abc", tempDir));
+    expect(result).toEqual({ ok: false, exitCode: 1, stdout: "", stderr: "Agent 'agent-abc' has no worktree" });
+    expect(spawned).toEqual([]);
   });
 });
 

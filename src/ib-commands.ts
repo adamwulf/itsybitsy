@@ -8549,15 +8549,22 @@ export type DiffStatusRunner = (cmd: string[]) => Promise<{ stdout: string; stde
 const runDiffStatusGit: DiffStatusRunner = cmd => diffStatusSpawnCtx.run(cmd);
 
 /**
+ * Whether the agent's worktree is there: a directory at its path. One stat,
+ * never a listing, so a worktree with a huge top level costs nothing here (a
+ * paired machine's read runs this too, SPEC §20.4 "Agent right-pane reads").
+ */
+async function hasWorktreeDir(worktreePath: string): Promise<boolean> {
+  return (await stat(worktreePath).catch(() => null))?.isDirectory() ?? false;
+}
+
+/**
  * Native diff implementation — replaces `ib diff <id>`.
  * Runs git merge-base HEAD main, then git diff <merge-base> in the agent worktree.
  */
 export async function diffAgent(agent: Agent, opts?: { stat?: boolean; run?: DiffStatusRunner }): Promise<IbCommandResult> {
   const run = opts?.run ?? runDiffStatusGit;
   const worktreePath = runtimeNames.agentWorktree(agent.repoPath, agent.id);
-  try {
-    await readdir(worktreePath);
-  } catch {
+  if (!(await hasWorktreeDir(worktreePath))) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' has no worktree` };
   }
 
@@ -8619,9 +8626,7 @@ export async function diffCwd(opts?: { stat?: boolean }): Promise<IbCommandResul
 export async function statusAgent(agent: Agent, opts?: { run?: DiffStatusRunner }): Promise<IbCommandResult> {
   const run = opts?.run ?? runDiffStatusGit;
   const worktreePath = runtimeNames.agentWorktree(agent.repoPath, agent.id);
-  try {
-    await readdir(worktreePath);
-  } catch {
+  if (!(await hasWorktreeDir(worktreePath))) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' has no worktree` };
   }
 

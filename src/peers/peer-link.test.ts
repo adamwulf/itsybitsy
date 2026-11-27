@@ -754,7 +754,7 @@ describe("the acceptor's connection log lines (SPEC §20.4)", () => {
   });
 
   // A slow pairing re-check before the answer counts too: the time runs from the stream's accept.
-  test.each(["agents", "coordinator-pane", "agent-pane", "agent-prompt", "agent-diff", "lifecycle", "acknowledge", "permissions"])(
+  test.each(["agents", "coordinator-pane", "agent-pane", "agent-prompt", "agent-diff", "lifecycle", "acknowledge", "permissions", "agent-esc"])(
     "a slow %s answer is logged, even when the answer is an error reply", async (op) => {
       const holder: { jump?: (ms: number) => void } = {};
       const side = serve({ snapshot: empty, lookup: async (check) => {

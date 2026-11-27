@@ -1,6 +1,7 @@
 import { suggestedAddress } from "../resolve-target";
 import { AmbiguousRemoteRehire, lifecycleTimeout, parseLifecycleRequest, type RemoteLifecycleOutcome, type RemoteLifecycleRequest } from "./remote-lifecycle";
 import { parsePermissionRequest, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
+import { parseEscRequest, type RemoteEscRequest } from "./remote-esc";
 import { trackSendCleanup } from "../send-cleanup";
 import { singleLine } from "./single-line";
 /**
@@ -24,7 +25,7 @@ import { singleLine } from "./single-line";
  * A stream whose first byte is 1 is a long-lived remote terminal, served by
  * terminal-host.ts (SPEC §20.4 "Remote terminal").
  *
- * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, new-agent, lifecycle, acknowledge, permissions and send.
+ * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, new-agent, lifecycle, acknowledge, permissions, agent-esc and send.
  * A `watch-log` reply (`ib export-logs`, "Watch log copies") is framed like `agent-diff`.
  *
  * A request over its op-specific cap, or one that is not UTF-8, not JSON, not an object
@@ -929,6 +930,20 @@ export async function requestPermissions(conn: PairConnection, request: RemotePe
   return clientExchange(conn, bytes, decode, { setTimer, timeout: [PERMISSIONS_TIMEOUT_MS, new Error("Permission request timed out")] });
 }
 
+/**
+ * Send Escape to one of the other install's agents ([Send Esc], SPEC §20.4
+ * "Remote Esc"). A lost reply just fails: Esc changes nothing to check.
+ */
+export function requestAgentEsc(conn: PairConnection, repo: string, id: string, setTimer: Timer): Promise<void> {
+  const bytes = encodeJson({ op: "agent-esc", repo, id });
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) return Promise.reject(new Error("Esc request exceeds the request limit"));
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => reply.ok === true ? undefined : NOT_SUCCESS,
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-esc reply",
+  }), { setTimer, timeout: [15_000, new Error("Esc request timed out")] });
+}
+
 export const SEND_UNKNOWN = "outcome unknown — check the agent";
 
 /** `milestone` gets the bytes of `bytes` written so far, after each write. */
@@ -1166,6 +1181,8 @@ export interface PeerResponderDeps {
   /** The request's `repo` and `id` as received: the handler validates them. */
   acknowledgeQuestion?(repo: unknown, id: unknown, readPeerName: () => Promise<string | null>): Promise<void>;
   permissions?(request: RemotePermissionRequest, readPeerName: () => Promise<string | null>): Promise<RemotePermissionOutcome>;
+  /** [Send Esc] on one of this machine's agents (remote-esc.ts). Without it the request is refused. */
+  sendAgentEsc?(request: RemoteEscRequest, readPeerName: () => Promise<string | null>): Promise<void>;
   startAgent?(request: Record<string, unknown>, readPeerName: () => Promise<string | null>): Promise<string>;
   /** A framed new-agent request: validate, receive the bodies, then spawn within {@link withStartDeadline}. */
   startAgentWithFiles?(header: NewAgentHeader, peerId: string, readPeerName: () => Promise<string | null>, body: Pick<PairStream, "read">, options: StartReceiptOptions): Promise<string>;
@@ -1513,6 +1530,15 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     },
     errorReason: sendDiagnostic,
     failureLine: (reason, { from }) => `peer link: permissions request from ${from} failed: ${reason}`,
+  },
+  "agent-esc": {
+    answer: async (request, { deps, readPeerName }) => {
+      if (!deps.sendAgentEsc) throw new Error("Remote Esc is unavailable");
+      await deps.sendAgentEsc(parseEscRequest(request), readPeerName);
+      return encodeJson({ ok: true });
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: agent-esc from ${from} failed: ${reason}`,
   },
 };
 

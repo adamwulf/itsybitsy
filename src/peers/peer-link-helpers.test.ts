@@ -18,6 +18,7 @@ import {
   PeerProtocolError,
   decodeReply,
   requestAcknowledge,
+  requestAgentEsc,
   requestAgentPrompt,
   requestLifecycle,
   requestNewAgent,
@@ -128,6 +129,7 @@ describe("each request reads its reply with its own rules", () => {
     lifecycle: (conn: PairConnection) => requestLifecycle(conn, { action: "retire", repo: "app", id: "worker" }, "Laptop B", createFakeClock().setTimer),
     acknowledge: (conn: PairConnection) => requestAcknowledge(conn, "app", "q-1", createFakeClock().setTimer),
     "permissions read": (conn: PairConnection) => requestPermissions(conn, { repo: "app", id: "worker" }, "Laptop B", createFakeClock().setTimer),
+    "agent-esc": (conn: PairConnection) => requestAgentEsc(conn, "app", "worker", createFakeClock().setTimer),
     "new-agent": (conn: PairConnection) => requestNewAgent(conn, { repo: "app", type: "worker", prompt: "hi" }, createFakeClock().setTimer),
     send: (conn: PairConnection) => requestSend(conn, {
       op: "send", id: SEND_ID, from: { kind: "user" }, target: { kind: "system" }, files: [], message: "hi",
@@ -140,6 +142,7 @@ describe("each request reads its reply with its own rules", () => {
     ["coordinator-pane", SHORT],
     ["agent-prompt", SHORT],
     ["acknowledge", SHORT],
+    ["agent-esc", SHORT],
     ["new-agent", SHORT],
     ["permissions read", DIAGNOSTIC],
     ["send", DIAGNOSTIC],
@@ -155,6 +158,7 @@ describe("each request reads its reply with its own rules", () => {
     ["coordinator-pane", "malformed coordinator-pane reply"],
     ["agent-prompt", "malformed agent-prompt reply"],
     ["acknowledge", "malformed acknowledge reply"],
+    ["agent-esc", "malformed agent-esc reply"],
     ["new-agent", "malformed new-agent reply"],
     ["permissions read", "Malformed permissions reply"],
   ] as const)("%s refuses any other reply with its own malformed text", async (request: Request, message) => {
@@ -173,13 +177,14 @@ describe("each request reads its reply with its own rules", () => {
     expect((err as Error).cause).toHaveProperty("message", cause);
   });
 
-  // A reply that is both a success and an error reply: lifecycle, permissions
-  // and the pane read the error first; acknowledge, new-agent and send read
+  // A reply that is both a success and an error reply: lifecycle, permissions,
+  // agent-esc and the pane read the error first; acknowledge, new-agent and send read
   // the success first.
   test.each([
     ["lifecycle", null],
     ["permissions read", null],
     ["agent-pane", null],
+    ["agent-esc", null],
     ["acknowledge", { result: undefined }],
     ["new-agent", { result: "worker-1" }],
     ["send", { result: SEND_ID }],
@@ -332,10 +337,11 @@ describe("the responder's op table", () => {
     lifecycle: [{ lifecycle: async () => ({ output: "retired" }) }, { op: "lifecycle", action: "retire", repo: "app", id: "worker" }],
     acknowledge: [{ acknowledgeQuestion: async () => {} }, { op: "acknowledge", repo: "app", id: "q-1" }],
     permissions: [{ permissions: async () => ({ canSpawnChildren: true }) }, { op: "permissions", repo: "app", id: "worker" }],
+    "agent-esc": [{ sendAgentEsc: async () => {} }, { op: "agent-esc", repo: "app", id: "worker" }],
   };
 
   test.each([
-    ["agents", 3], ["new-agent", 3], ["lifecycle", 3], ["acknowledge", 3], ["permissions", 3],
+    ["agents", 3], ["new-agent", 3], ["lifecycle", 3], ["acknowledge", 3], ["permissions", 3], ["agent-esc", 3],
     ["coordinator-pane", 4], ["agent-pane", 4], ["agent-diff", 4], ["agent-prompt", 4],
   ] as const)("%s is answered after %i pairing checks: only the reads check again after their asynchronous answer", async (op, checks) => {
     const [deps, request] = succeeding[op]!;
@@ -385,6 +391,7 @@ describe("the responder's op table", () => {
     ["lifecycle", { lifecycle: boom }, DETAIL, `peer link: lifecycle request from ${SHORT_A} failed: ${FLAT}`],
     ["acknowledge", { acknowledgeQuestion: boom }, SHORT, `peer link: acknowledge from ${SHORT_A} failed: ${SHORT}`],
     ["permissions", { permissions: boom }, DIAGNOSTIC, `peer link: permissions request from ${SHORT_A} failed: ${DIAGNOSTIC}`],
+    ["agent-esc", { sendAgentEsc: boom }, SHORT, `peer link: agent-esc from ${SHORT_A} failed: ${SHORT}`],
   ] as const)("a failed %s answer is its error reply, the reason cleaned and logged its op's way", async (op, deps, reason, line) => {
     const side = serve(deps as Partial<PeerResponderDeps>);
     expect(text(await rawRequest(side.a, succeeding[op]![1]))).toBe(JSON.stringify({ op: "error", reason }));

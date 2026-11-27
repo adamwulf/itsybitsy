@@ -8558,10 +8558,32 @@ async function hasWorktreeDir(worktreePath: string): Promise<boolean> {
 }
 
 /**
+ * The options a paired machine's DIFF and STATUS reads put right after
+ * `diff` in each `git diff`: git's own patch, with no external diff program
+ * (`diff.external`, `GIT_EXTERNAL_DIFF`, a `diff.<driver>.command`) and no
+ * textconv filter, so a peer's request never runs a program the host's git
+ * config names (SPEC §20.4 "Agent right-pane reads").
+ */
+export const BUILTIN_DIFF_OPTIONS: readonly string[] = ["--no-ext-diff", "--no-textconv"];
+
+/** What `diffAgent` and `statusAgent` take besides the agent. */
+export interface DiffStatusOptions {
+  /** Runs each git command: {@link runDiffStatusGit} when unset. */
+  run?: DiffStatusRunner;
+  /** Every `git diff` gets {@link BUILTIN_DIFF_OPTIONS}: a paired machine's read sets it. */
+  builtinDiff?: boolean;
+}
+
+/** `git diff` in `worktreePath` with `args`, after {@link BUILTIN_DIFF_OPTIONS} when `opts` asks for them. */
+function gitDiffCmd(worktreePath: string, opts: DiffStatusOptions | undefined, ...args: string[]): string[] {
+  return ["git", "-C", worktreePath, "diff", ...(opts?.builtinDiff ? BUILTIN_DIFF_OPTIONS : []), ...args];
+}
+
+/**
  * Native diff implementation — replaces `ib diff <id>`.
  * Runs git merge-base HEAD main, then git diff <merge-base> in the agent worktree.
  */
-export async function diffAgent(agent: Agent, opts?: { stat?: boolean; run?: DiffStatusRunner }): Promise<IbCommandResult> {
+export async function diffAgent(agent: Agent, opts?: DiffStatusOptions & { stat?: boolean }): Promise<IbCommandResult> {
   const run = opts?.run ?? runDiffStatusGit;
   const worktreePath = runtimeNames.agentWorktree(agent.repoPath, agent.id);
   if (!(await hasWorktreeDir(worktreePath))) {
@@ -8577,8 +8599,8 @@ export async function diffAgent(agent: Agent, opts?: { stat?: boolean; run?: Dif
   }
 
   const diffCmd = opts?.stat
-    ? ["git", "-C", worktreePath, "diff", "--stat", `${mergeBase.stdout}..${agentBranch}`]
-    : ["git", "-C", worktreePath, "diff", `${mergeBase.stdout}..${agentBranch}`];
+    ? gitDiffCmd(worktreePath, opts, "--stat", `${mergeBase.stdout}..${agentBranch}`)
+    : gitDiffCmd(worktreePath, opts, `${mergeBase.stdout}..${agentBranch}`);
   const diff = await run(diffCmd);
   return { ok: diff.exitCode === 0, exitCode: diff.exitCode, stdout: diff.stdout, stderr: diff.stderr };
 }
@@ -8623,7 +8645,7 @@ export async function diffCwd(opts?: { stat?: boolean }): Promise<IbCommandResul
  * Native status implementation — replaces `ib status <id>`.
  * Shows header, commits vs parent branch, uncommitted changes, and file change summary.
  */
-export async function statusAgent(agent: Agent, opts?: { run?: DiffStatusRunner }): Promise<IbCommandResult> {
+export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promise<IbCommandResult> {
   const run = opts?.run ?? runDiffStatusGit;
   const worktreePath = runtimeNames.agentWorktree(agent.repoPath, agent.id);
   if (!(await hasWorktreeDir(worktreePath))) {
@@ -8669,7 +8691,7 @@ export async function statusAgent(agent: Agent, opts?: { run?: DiffStatusRunner 
 
   // File change summary
   if (mb.exitCode === 0 && mb.stdout) {
-    const stat = await run(["git", "-C", worktreePath, "diff", "--stat", `${mb.stdout}..${agentBranch}`]);
+    const stat = await run(gitDiffCmd(worktreePath, opts, "--stat", `${mb.stdout}..${agentBranch}`));
     if (stat.stdout) {
       const statLines = stat.stdout.split("\n");
       const summaryLine = statLines[statLines.length - 1]?.trim() ?? "";
@@ -8679,7 +8701,7 @@ export async function statusAgent(agent: Agent, opts?: { run?: DiffStatusRunner 
 
         // Per-file details: numstat for line counts, name-status for status labels
         // Use a single combined call isn't possible, so run both with consistent filters
-        const numstatResult = await run(["git", "-C", worktreePath, "diff", "--numstat", "-M", `${mb.stdout}..${agentBranch}`]);
+        const numstatResult = await run(gitDiffCmd(worktreePath, opts, "--numstat", "-M", `${mb.stdout}..${agentBranch}`));
         const fileStats = new Map<string, { added: string; deleted: string }>();
         if (numstatResult.stdout) {
           for (const line of numstatResult.stdout.split("\n")) {
@@ -8699,7 +8721,7 @@ export async function statusAgent(agent: Agent, opts?: { run?: DiffStatusRunner 
           }
         }
 
-        const nameStatusResult = await run(["git", "-C", worktreePath, "diff", "--name-status", "-M", `${mb.stdout}..${agentBranch}`]);
+        const nameStatusResult = await run(gitDiffCmd(worktreePath, opts, "--name-status", "-M", `${mb.stdout}..${agentBranch}`));
         const statusLabels = new Map<string, string>();
         if (nameStatusResult.stdout) {
           for (const line of nameStatusResult.stdout.split("\n")) {

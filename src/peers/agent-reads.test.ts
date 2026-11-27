@@ -16,7 +16,7 @@ import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { diffAgent, diffStatusSpawnCtx, statusAgent } from "../ib-commands";
 import { agentWorktree } from "../runtime-names";
 import { makeAgent } from "../test-utils";
-import type { SpawnFn, SpawnResult } from "../types";
+import { runCmd, type SpawnFn, type SpawnResult } from "../types";
 import {
   isCollectorAlert, MAX_PEER_DENIALS, PEER_DENIALS_DEADLINE_MS, PEER_GIT_DEADLINE_MS, PEER_LOG_WINDOW_LIMITS, readAgentDenials, readAgentDiffText,
   readAgentLogWindow, readAgentStatusText, type GitReadBounds, type PeerLogFile, type PeerLogWindowRequest,
@@ -172,20 +172,51 @@ describe("DIFF and STATUS over real git repos", () => {
 
   /**
    * A spawn that runs each git command, except that the `sub` subcommand
-   * (`git -C <tree> <sub> …`) runs `stand_in` instead. It records every
-   * command it was given and every stand-in process.
+   * (`git -C <tree> <sub> …`) runs `stand_in` instead, both with the options
+   * the read gives (its own process group). It records every command it was
+   * given and every stand-in process.
    */
   function standIn(sub: string, stand_in: string[]) {
     const spawned: string[][] = [];
     const procs: Subprocess[] = [];
-    const spawn: SpawnFn = cmd => {
+    const spawn: SpawnFn = (cmd, opts) => {
       spawned.push(cmd);
-      if (cmd[3] !== sub) return Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
-      const proc = Bun.spawn(stand_in, { stdout: "pipe", stderr: "pipe" });
+      if (cmd[3] !== sub) return Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", ...opts }) as SpawnResult;
+      const proc = Bun.spawn(stand_in, { stdout: "pipe", stderr: "pipe", ...opts });
       procs.push(proc);
       return proc as SpawnResult;
     };
     return { spawn, spawned, procs };
+  }
+
+  /**
+   * A git that starts a helper which outlives it, as an external diff or a
+   * textconv filter that starts a long-lived child would: `sleep 60` in the
+   * background, its pid written to `pidFile`, then `then`.
+   */
+  const helperGit = (pidFile: string, then: string) => ["sh", "-c", `sleep 60 & echo $! > '${pidFile}'; ${then}`];
+
+  /** Whether process `pid` still exists. */
+  function alive(pid: number): boolean {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The helper's pid, from its `pidFile`. */
+  const helperPid = async (pidFile: string) => Number((await Bun.file(pidFile).text()).trim());
+
+  /** Real git with `config` added through GIT_CONFIG_COUNT, with the options the read gives. */
+  function gitWithConfig(config: Record<string, string>): SpawnFn {
+    const env: Record<string, string | undefined> = { ...process.env, GIT_CONFIG_COUNT: String(Object.keys(config).length) };
+    Object.entries(config).forEach(([key, value], i) => {
+      env[`GIT_CONFIG_KEY_${i}`] = key;
+      env[`GIT_CONFIG_VALUE_${i}`] = value;
+    });
+    return (cmd, opts) => Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", ...opts, env }) as SpawnResult;
   }
 
   /** The two git reads over `[worker]`, each under `bounds`. */
@@ -196,19 +227,76 @@ describe("DIFF and STATUS over real git repos", () => {
 
   // DIFF hangs in `git diff`; STATUS in its first `git log`, after its merge-base.
   test.each([["agent-diff-text", "diff", "Agent diff"], ["agent-status", "log", "Agent status"]] as const)(
-    "%s past the host deadline: the running git is killed and reaped, nothing more runs, and the read is refused", async (op, sub, what) => {
-      const { spawn, spawned, procs } = standIn(sub, ["sleep", "30"]);
+    "%s past the host deadline: the running git and the helper it started are killed and gone, nothing more runs, and the read is refused", async (op, sub, what) => {
+      const pidFile = join(root, `${op}-deadline.pid`);
+      const { spawn, spawned, procs } = standIn(sub, helperGit(pidFile, "sleep 60"));
       const side = serve(boundedReaders({ deadlineMs: 300, maxBytes: PEER_MAX_REPLY_BYTES, spawn }));
       try {
         expect(decode(await rawRequest(side.a, { op, repo: "app", id: "worker" }))).toEqual({ op: "error", reason: `${what} took longer than 0.3 s` });
-        // Reaped before the reply went out: its exit is already known.
+        // Reaped before the reply went out: its exit is already known, and its helper is gone.
         expect(procs).toHaveLength(1);
         expect(procs[0]!.signalCode).toBe("SIGKILL");
+        expect(alive(await helperPid(pidFile))).toBe(false);
         expect(spawned.map(cmd => cmd[3])).toEqual(["merge-base", sub]);
         await Bun.sleep(100);
         expect(spawned).toHaveLength(2);
       } finally { await side.close(); }
     });
+
+  test.each([["agent-diff-text", "diff"], ["agent-status", "log"]] as const)(
+    "%s output past the bound from a git that started a helper: the helper is gone with git, and the text is cut", async (op, sub) => {
+      const pidFile = join(root, `${op}-cap.pid`);
+      const { spawn, procs } = standIn(sub, helperGit(pidFile, "yes +line"));
+      const side = serve(boundedReaders({ deadlineMs: 10_000, maxBytes: 1000, spawn }));
+      try {
+        const shown: string[] = decode(await rawRequest(side.a, { op, repo: "app", id: "worker" })).text.split("\n");
+        expect(shown.at(-1)).toBe(PEER_TEXT_CUT_LINE);
+        expect(shown.filter(line => line.startsWith("+"))).toContain("+line");
+        expect(procs.length).toBeGreaterThan(0);
+        expect(procs.every(proc => proc.signalCode === "SIGKILL")).toBe(true);
+        expect(alive(await helperPid(pidFile))).toBe(false);
+      } finally { await side.close(); }
+    });
+
+  test("a real git status whose fsmonitor hook starts a long-lived child: at the deadline the hook and its child are gone too", async () => {
+    // core.fsmonitor names a hook that git status runs and waits for: it starts a child and blocks.
+    const hook = join(root, "fsmonitor-hook.sh");
+    const pidFile = join(root, "fsmonitor-child.pid");
+    await Bun.write(hook, `#!/bin/sh\nsleep 60 &\necho $! > '${pidFile}'\nsleep 60\n`);
+    await chmod(hook, 0o755);
+    const spawn = gitWithConfig({ "core.fsmonitor": hook });
+    const side = serve(boundedReaders({ deadlineMs: 2000, maxBytes: PEER_MAX_REPLY_BYTES, spawn }));
+    try {
+      expect(decode(await rawRequest(side.a, { op: "agent-status", repo: "app", id: "worker" })))
+        .toEqual({ op: "error", reason: "Agent status took longer than 2 s" });
+      expect(alive(await helperPid(pidFile))).toBe(false);
+    } finally { await side.close(); }
+  });
+
+  test.each([
+    ["an external diff", (dir: string) => ({ "diff.external": join(dir, "helper.sh") })],
+    ["a textconv filter", (dir: string) => ({ "core.attributesFile": join(dir, "attributes"), "diff.hex.textconv": join(dir, "helper.sh") })],
+  ] as const)("with %s configured, the host's DIFF is git's own patch and runs no helper; STATUS is the local text", async (_name, config) => {
+    const dir = await mkdtemp(join(root, "helper-"));
+    const ran = join(dir, "ran");
+    await Bun.write(join(dir, "helper.sh"), `#!/bin/sh\necho ran >> '${ran}'\necho "HELPER OUTPUT"\n`);
+    await chmod(join(dir, "helper.sh"), 0o755);
+    await Bun.write(join(dir, "attributes"), "*.bin diff=hex\n");
+    const spawn = gitWithConfig(config(dir));
+    const local = { run: (cmd: string[]) => runCmd(spawn, cmd) };
+    // The local pane, under the same config, runs the helper.
+    expect((await diffAgent(worker, local)).stdout).toContain("HELPER OUTPUT");
+    expect(await Bun.file(ran).exists()).toBe(true);
+    await rm(ran);
+    const side = serve(boundedReaders({ deadlineMs: 10_000, maxBytes: PEER_MAX_REPLY_BYTES, spawn }));
+    try {
+      // The text a default config gives, locally and remotely.
+      expect(await requestAgentDiffText(side.a, "app", "worker")).toBe((await diffAgent(worker)).stdout);
+      expect(await requestAgentStatus(side.a, "app", "worker")).toBe((await statusAgent(worker, local)).stdout);
+      // STATUS's diffs (stat, numstat, name-status) run no helper locally either.
+      expect(await Bun.file(ran).exists()).toBe(false);
+    } finally { await side.close(); }
+  });
 
   test("the default host deadline is 25 s, under the requester's 30 s", () => {
     expect(PEER_GIT_DEADLINE_MS).toBe(25_000);

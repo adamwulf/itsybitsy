@@ -20,7 +20,7 @@ import {
 } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { diffAgent, diffStatusSpawnCtx, statusAgent, type DiffStatusRunner, type IbCommandResult } from "../ib-commands";
-import type { SpawnFn } from "../types";
+import type { SpawnFn, SpawnResult } from "../types";
 import { PEER_MAX_REPLY_BYTES } from "./transfer-limits";
 
 /** The closed set of log files the `agent-log` op reads. The host maps each to its file; a peer never names a path. */
@@ -139,39 +139,76 @@ export interface GitReadBounds {
 
 const GIT_READ_BOUNDS: GitReadBounds = { deadlineMs: PEER_GIT_DEADLINE_MS, maxBytes: PEER_MAX_REPLY_BYTES };
 
+/** How long a stop waits, once git is reaped, for the rest of its process group (the helpers it started) to be gone. */
+export const GIT_GROUP_EXIT_WAIT_MS = 2_000;
+
+/**
+ * SIGKILL the process group `proc` leads (it was spawned `detached`), then
+ * `proc` itself, for a spawn that gave it no group of its own.
+ */
+function killProcessGroup(proc: SpawnResult): void {
+  if (proc.pid !== undefined) {
+    try { process.kill(-proc.pid, "SIGKILL"); } catch { /* no such group: it is gone, or the spawn made none */ }
+  }
+  proc.kill?.("SIGKILL");
+}
+
+/** Whether the process group `pgid` has a member left (EPERM: one this process may not signal). */
+function processGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
+  }
+}
+
+/** Wait until the process group `pgid` is gone, or `ms` passed. */
+async function processGroupGone(pgid: number, ms: number): Promise<void> {
+  const until = performance.now() + ms;
+  while (processGroupAlive(pgid) && performance.now() < until) await Bun.sleep(10);
+}
+
 /**
  * The runner a host DIFF or STATUS read gives `diffAgent` or `statusAgent`
- * (SPEC §20.4 "Agent right-pane reads"). It keeps at most `maxBytes` of each
- * command's stdout and of its stderr: past that it stops reading, kills git
- * and records `cut`. {@link expire} kills the running git, waits for it to
- * exit, and makes every later command fail without starting.
+ * (SPEC §20.4 "Agent right-pane reads"). Each command runs in its own process
+ * group, so stopping it stops what git started too: an external diff, a
+ * textconv filter, an fsmonitor hook, a submodule's git. It keeps at most
+ * `maxBytes` of each command's stdout and of its stderr: past that it stops
+ * reading, kills the group and records `cut`. {@link expire} kills the running
+ * command's group and makes every later command fail without starting. Every
+ * stop waits for git's exit and then for its group to be gone, the latter at
+ * most {@link GIT_GROUP_EXIT_WAIT_MS}.
  */
 class BoundedGit {
   cut = false;
   expired = false;
-  private running: { stop(): void; exited: Promise<unknown> } | null = null;
+  /** Stops the running command: its group killed, its streams cancelled, git reaped and the group gone. */
+  private running: (() => Promise<void>) | null = null;
 
   constructor(private readonly maxBytes: number, private readonly spawn: SpawnFn) {}
 
   readonly run: DiffStatusRunner = async cmd => {
     if (this.expired) throw new Error("The read's deadline passed");
-    const proc = this.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
+    const proc = this.spawn(cmd, { stdout: "pipe", stderr: "pipe", detached: true });
     const readers = [proc.stdout?.getReader(), proc.stderr?.getReader()];
-    let stopped = false;
-    const stop = () => {
-      if (stopped) return;
-      stopped = true;
-      proc.kill?.("SIGKILL");
+    let stopping: Promise<void> | undefined;
+    const stop = (): Promise<void> => stopping ??= (async () => {
+      killProcessGroup(proc);
       for (const reader of readers) reader?.cancel().catch(() => {});
-    };
-    this.running = { stop, exited: proc.exited };
+      await proc.exited;
+      if (proc.pid !== undefined) await processGroupGone(proc.pid, GIT_GROUP_EXIT_WAIT_MS);
+    })();
+    this.running = stop;
     try {
-      const [stdout, stderr] = await Promise.all(readers.map(reader => this.collect(reader, stop, () => stopped))).catch(async (err: unknown) => {
-        // A failed output stream fails the read, with its git stopped and reaped all the same.
-        stop();
-        await proc.exited;
-        throw err;
-      });
+      const [stdout, stderr] = await Promise.all(readers.map(reader => this.collect(reader, stop, () => stopping !== undefined)))
+        .catch(async (err: unknown) => {
+          // A failed output stream fails the read, with its group stopped and gone all the same.
+          await stop();
+          throw err;
+        });
+      // A command stopped at the cap: its group is gone before the read goes on.
+      await stopping;
       const exitCode = await proc.exited;
       if (this.expired) throw new Error("The read's deadline passed");
       return { stdout: stdout!.trim(), stderr: stderr!.trim(), exitCode };
@@ -188,7 +225,7 @@ class BoundedGit {
    * cap, the deadline). So a cut command's outputs end on a whole line
    * wherever they sit in the pane's text.
    */
-  private async collect(reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> } | undefined, stop: () => void,
+  private async collect(reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> } | undefined, stop: () => unknown,
     stopped: () => boolean): Promise<string> {
     if (!reader) return "";
     const chunks: Uint8Array[] = [];
@@ -213,20 +250,17 @@ class BoundedGit {
     return stopped() ? wholeLines(all) : new TextDecoder().decode(all);
   }
 
-  /** The deadline: no command starts after this, and the running one is killed and reaped. */
+  /** The deadline: no command starts after this, and the running one's group is killed and gone. */
   async expire(): Promise<void> {
     this.expired = true;
-    const running = this.running;
-    if (!running) return;
-    running.stop();
-    await running.exited;
+    await this.running?.();
   }
 }
 
 /**
  * `read` with a {@link BoundedGit} runner under `bounds`, as the pane's text:
  * the output, else the error, else `(no output)`. At the deadline the running
- * git is killed and reaped and the read refused, whatever it has so far.
+ * git's group is killed and gone and the read refused, whatever it has so far.
  */
 async function readBoundedGitText(what: "diff" | "status", bounds: GitReadBounds,
   read: (run: DiffStatusRunner) => Promise<IbCommandResult>): Promise<AgentTextRead> {
@@ -257,19 +291,26 @@ async function readBoundedGitText(what: "diff" | "status", bounds: GitReadBounds
 /**
  * What the local DIFF pane shows, before its colors: `diffAgent`'s output,
  * else its error, else `(no output)`. Its git runs under `bounds`: one
- * deadline for the read, each output kept up to the reply cap.
+ * deadline for the read, each output kept up to the reply cap. Its `git diff`
+ * is git's own patch (`builtinDiff`: no external diff, no textconv), which is
+ * the local pane's text unless the host's git config names such a program.
  */
 export async function readAgentDiffText(agents: readonly Agent[], repo: string, id: string,
   bounds: GitReadBounds = GIT_READ_BOUNDS): Promise<AgentTextRead> {
   const agent = findSharedAgent(agents, repo, id);
-  return readBoundedGitText("diff", bounds, run => diffAgent(agent, { run }));
+  return readBoundedGitText("diff", bounds, run => diffAgent(agent, { run, builtinDiff: true }));
 }
 
-/** What the local STATUS pane shows: `statusAgent`'s output, else its error, else `(no output)`, its git under `bounds` as DIFF's. */
+/**
+ * What the local STATUS pane shows: `statusAgent`'s output, else its error,
+ * else `(no output)`, its git under `bounds` and its `git diff`s built in, as
+ * DIFF's. Those are `--stat`, `--numstat` and `--name-status`, which run no
+ * external diff or textconv anyway, so the text is the local pane's.
+ */
 export async function readAgentStatusText(agents: readonly Agent[], repo: string, id: string,
   bounds: GitReadBounds = GIT_READ_BOUNDS): Promise<AgentTextRead> {
   const agent = findSharedAgent(agents, repo, id);
-  return readBoundedGitText("status", bounds, run => statusAgent(agent, { run }));
+  return readBoundedGitText("status", bounds, run => statusAgent(agent, { run, builtinDiff: true }));
 }
 
 /** One of the agent's logs as the local tail-log loader reads it: the file's size, and the window when asked for. */

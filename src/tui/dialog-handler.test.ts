@@ -3,7 +3,9 @@ import type { DialogState, DialogCtx } from "./dialog-handler";
 import {
   handleDialogInput, fuzzyFilterIndices, wrapTextareaLines,
   buildMultiSelectContent, MULTI_SELECT_MAX_VISIBLE, buildFolderBrowserContent, elideLeft,
+  dialogTitleMaxWidth, MULTI_SELECT_WIDTH,
 } from "./dialog-handler";
+import { visibleWidth } from "@mariozechner/pi-tui";
 import type { FolderItem } from "./folder-browser";
 import { DIM, RESET } from "./colors";
 import { TextBuffer, deleteWord } from "./text-buffer";
@@ -416,6 +418,27 @@ describe("multi-select dialog", () => {
     expect(joined).toContain("c");
     // No "N more" indicators when everything fits.
     expect(joined).not.toContain("more");
+  });
+
+  test("a promptFor title follows the checked rows and is cut to the border", () => {
+    const dialog: Extract<NonNullable<DialogState>, { type: "multi-select" }> = {
+      type: "multi-select", prompt: "Pick:",
+      promptFor: checked => `${checked.filter(Boolean).length} checked`,
+      items: ["a", "b"], checked: [false, false], selectedIndex: 0,
+      onSubmit: () => {},
+    };
+    const innerWidth = MULTI_SELECT_WIDTH - 4;
+    expect(buildMultiSelectContent(dialog, innerWidth).title).toBe("0 checked");
+    const ctx = makeDialogCtx(dialog);
+    handleDialogInput(ctx, " ");
+    expect(buildMultiSelectContent(dialog, innerWidth).title).toBe("1 checked");
+    dialog.promptFor = () => "x".repeat(200);
+    const long = buildMultiSelectContent(dialog, innerWidth).title;
+    expect(long).toEndWith("…");
+    expect(visibleWidth(long)).toBe(dialogTitleMaxWidth(MULTI_SELECT_WIDTH));
+    // Without promptFor the static prompt is the title, unchanged.
+    delete dialog.promptFor;
+    expect(buildMultiSelectContent(dialog, innerWidth).title).toBe("Pick:");
   });
 });
 

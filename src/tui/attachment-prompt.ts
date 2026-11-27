@@ -94,7 +94,14 @@ export async function findCandidateAttachments(
   } catch {
     return [];
   }
+  return candidatesAmong(refs, baseDir);
+}
 
+/** The local rules of {@link findCandidateAttachments} applied to `refs`, already parsed from the text. */
+export async function candidatesAmong(
+  refs: readonly PathReference[],
+  baseDir?: string,
+): Promise<CandidateAttachment[]> {
   const candidates: CandidateAttachment[] = [];
   for (const ref of refs) {
     const fileInfo = await checkCandidateFile(ref, baseDir);
@@ -111,6 +118,9 @@ export async function findCandidateAttachments(
   return candidates;
 }
 
+/** Where a local send's copies go: `mkdtemp` makes a fresh `/tmp/itsybitsy-attachments-XXXX` for each. */
+export const LOCAL_ATTACHMENT_PREFIX = "/tmp/itsybitsy-attachments-";
+
 export async function stageSelectedAttachments(
   message: string,
   selectedPaths: Set<string>,
@@ -121,7 +131,21 @@ export async function stageSelectedAttachments(
   const toStage = candidates.filter((c) => selectedPaths.has(c.path));
   if (toStage.length === 0) return message;
 
-  const directory = await mkdtemp("/tmp/itsybitsy-attachments-");
+  return copySelectedAttachments(message, selectedPaths, candidates, await mkdtemp(LOCAL_ATTACHMENT_PREFIX));
+}
+
+/**
+ * {@link stageSelectedAttachments} into `directory`, made by the caller: copy
+ * each selected file once, into `<directory>/<n>/<name>`, and return `message`
+ * with every selected spelling rewritten to its copy. A failure leaves what it
+ * copied for the caller to remove.
+ */
+export async function copySelectedAttachments(
+  message: string,
+  selectedPaths: Set<string>,
+  candidates: CandidateAttachment[],
+  directory: string,
+): Promise<string> {
   const destinations = new Map<string, string>();
 
   const sorted = [...candidates].sort((a, b) => a.start - b.start);
@@ -166,6 +190,8 @@ export interface PathDialogOptions {
   /** Initial checked state, parallel to `paths`. Unchecked when omitted. */
   checked?: readonly boolean[];
   prompt: string;
+  /** A title that follows the rows checked now (the multi-select dialog's `promptFor`), parallel to the rows shown. */
+  promptFor?: (checked: readonly boolean[]) => string;
   showDialog: (dialog: NonNullable<DialogState>) => void;
   closeDialog: () => void;
 }
@@ -189,6 +215,7 @@ export function showPathDialog(opts: PathDialogOptions & {
   opts.showDialog({
     type: "multi-select",
     prompt: opts.prompt,
+    ...(opts.promptFor ? { promptFor: opts.promptFor } : {}),
     items,
     checked,
     selectedIndex: 0,

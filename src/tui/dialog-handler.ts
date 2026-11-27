@@ -86,6 +86,9 @@ export type DialogState =
   | ({
       type: "multi-select";
       prompt: string;
+      /** When set, builds the title in place of `prompt` from the rows checked now, so it
+       *  follows each toggle; cut to the overlay's title width. */
+      promptFor?: (checked: readonly boolean[]) => string;
       items: string[];
       /** Parallel to `items`, same length. true = checked. */
       checked: boolean[];
@@ -1104,7 +1107,10 @@ export function buildMultiSelectContent(
   if (remaining > 0) {
     lines.push(`${DIM}  ↓ ${remaining} more${RESET}`);
   }
-  return { title: dialog.prompt, contentLines: lines };
+  const title = dialog.promptFor
+    ? truncateToWidth(dialog.promptFor(dialog.checked), dialogTitleMaxWidth(innerWidth + 4), "…")
+    : dialog.prompt;
+  return { title, contentLines: lines };
 }
 
 /** Build content for the folder-browser dialog */

@@ -1,0 +1,584 @@
+// Plan Phase 6 (docs/plans/local-remote-agent-sharing-plan.md, "Tests"): what
+// every key and every palette command does on every row kind, written down
+// here as the dashboard did it before the action table (c83451b6:
+// src/tui/dashboard.ts, handleInput's dispatch chain, refuseOnRemoteRow and
+// isRemoteAllowedKey). The expected outcomes below are that table, typed by
+// hand. They are not read from ACTIONS, PALETTE_ORDER or the capability sets,
+// so a wrong action-table entry or capability set fails here.
+//
+// Each case presses a real key (or picks a real palette command) on a real
+// dashboard with the row selected through real navigation, after spying every
+// agentActions function and the dashboard methods the table runs as no-ops.
+// It then names the one handler that ran (with its arguments) or the notice
+// that refused the key.
+import { test, expect, describe, beforeEach, afterEach, spyOn, mock, type Mock } from "bun:test";
+import { join } from "path";
+import { mkdtemp, rm } from "fs/promises";
+import { tmpdir } from "os";
+import { matchesKey } from "@mariozechner/pi-tui";
+import type { Agent, PendingQuestion } from "../agents";
+import { makeAgent, makeFlatAgent, makeFlatRepoHeader, makeFlatSystemCoordinator, makeSpawnResult, waitFor } from "../test-utils";
+import { DashboardComponent, usageFetchCtx } from "./dashboard";
+import { spawnCtx as tmuxPollerSpawnCtx } from "../tmux-poller";
+import { gitStatusSpawnCtx } from "../git-status";
+import { setUserHome, resetUserHome } from "../home";
+import { setLayoutPath, cancelPendingSave } from "./layout";
+import type { PeersDialogService } from "./peers-dialog";
+import type { PeerServiceView } from "../peers/service";
+import type { RemoteAgent, RemoteQuestion } from "../peers/peer-link";
+import type { PeerLinkState } from "../peers/poller";
+import { peerEntryKey } from "./peer-repos";
+import { PEERS_TAB } from "./dialog-handler";
+import { assertDialog } from "./test-helpers";
+import { ACTIONS, type KeyAction } from "./action-table";
+import * as actionTable from "./action-table";
+import type { Capability } from "./row-access";
+import { setStagedSenderForTests, resetStagedSenderForTests } from "./message-send";
+import * as agentActions from "./agent-actions";
+import * as ibCommands from "../ib-commands";
+import * as agentPermissions from "../agent-permissions";
+import * as ghostty from "../ghostty";
+import * as terminalWindow from "../peers/terminal-window";
+
+setLayoutPath(join(tmpdir(), `itsybitsy-layout-action-matrix-test-${process.pid}.json`));
+
+const PEER_B = "0b".repeat(32);
+const READ_ONLY_TEXT = "Read-only remote agent";
+
+let home: string;
+let origRows: number;
+const dashboards: DashboardComponent[] = [];
+
+beforeEach(async () => {
+  home = await mkdtemp(join(tmpdir(), "ib-action-matrix-"));
+  setUserHome(home);
+  origRows = process.stdout.rows;
+  Object.defineProperty(process.stdout, "rows", { value: 40, writable: true, configurable: true });
+  // Selecting a row starts pollers; nothing here reaches a real tmux session or worktree.
+  tmuxPollerSpawnCtx.set(() => makeSpawnResult(1));
+  gitStatusSpawnCtx.set(() => makeSpawnResult(1));
+  usageFetchCtx.set({
+    readClaudeUsage: async () => ({ data: null, error: false }),
+    fetchGeminiUsage: async () => ({ data: null, error: false }),
+    readCodexLogUsage: async () => null,
+    fetchCodexLiveUsage: async () => ({ reading: null, error: "inert test fetcher" }),
+  });
+});
+
+afterEach(async () => {
+  for (const d of dashboards.splice(0)) d.stopPolling();
+  usageFetchCtx.reset();
+  tmuxPollerSpawnCtx.reset();
+  gitStatusSpawnCtx.reset();
+  cancelPendingSave();
+  Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+  resetUserHome();
+  await rm(home, { recursive: true, force: true });
+});
+
+// --- Fixtures ---
+
+function makeDashboard(): DashboardComponent {
+  const d = new DashboardComponent();
+  d.setTerminalTitle = () => {};
+  d.setMachineName("studio");
+  dashboards.push(d);
+  return d;
+}
+
+function remote(id: string, repo: string, overrides: Partial<RemoteAgent> = {}): RemoteAgent {
+  return {
+    id, nickname: null, repoName: repo, repoRegistryName: repo, repoPath: `/remote/${repo}`, state: "running", agentType: "worker",
+    manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, icon: "⚙", summary: "", ...overrides,
+  };
+}
+
+const asked = (agent: string, repo: string): RemoteQuestion =>
+  ({ id: `q-${agent}`, agent, repoRegistryName: repo, question: `${agent} asks?`, timestamp: "2026-11-24T10:00:00Z" });
+
+/** Laptop B, connected, with its coordinator, one repo (`repo`) and `agents`. */
+function laptopB(repo: string, agents: RemoteAgent[], questions: RemoteQuestion[] = []): PeerLinkState {
+  const now = Date.now();
+  return {
+    id: PEER_B, name: "Laptop B", connected: true, connectedAt: now - 300_000, lastOkAt: now, lastError: null, coordinator: { state: "running" },
+    repos: [{ registryName: repo, displayName: repo, remoteUrl: null, relPath: null }], agents, questions,
+  };
+}
+
+/** A scripted peer service: the poller's state is fixed, and every peer request is a stub a test can spy on. */
+class FakePeerService implements PeersDialogService {
+  remoteStartDenial: string | null = null;
+  sendRemoteMessage: PeersDialogService["sendRemoteMessage"] = async (_id, header) => header.id;
+  fetchPane: PeersDialogService["fetchPane"] = async () => ({ state: "running", text: "peer capture" });
+  fetchAgentDiff: PeersDialogService["fetchAgentDiff"] = async () => { throw new Error("No changes to show — diff is empty"); };
+  fetchAgentPrompt: PeersDialogService["fetchAgentPrompt"] = async (_peer, _repo, id) => `Prompt for ${id}`;
+  runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
+  acknowledgeRemoteQuestion: PeersDialogService["acknowledgeRemoteQuestion"] = async () => {};
+  remotePermissions: PeersDialogService["remotePermissions"] = async () => { throw new Error("Unexpected permissions request"); };
+  startRemoteAgent: PeersDialogService["startRemoteAgent"] = async () => { throw new Error("Unexpected remote start"); };
+  state: PeerServiceView;
+  constructor(links: PeerLinkState[]) {
+    this.state = {
+      status: { kind: "listening" }, selfId: "5e".repeat(32), identityError: null, peersError: null, session: null,
+      peers: links.map((link) => ({ id: link.id, name: link.name, pairedAt: "x" })), links,
+    };
+  }
+  view(): PeerServiceView { return this.state; }
+  openDialog(): void {}
+  closeDialog(): void {}
+  pairWith(): string | null { return null; }
+  submitCode(): void {}
+  submitName(): void {}
+  cancel(): void {}
+  dismiss(): void {}
+  reconnectPeer(): string | null { return null; }
+  removePeer(): Promise<string | null> { return Promise.resolve(null); }
+  onChange(): () => void { return () => {}; }
+}
+
+const ROW_KINDS = [
+  "local-agent", "local-header", "system-coordinator", "team-anchor", "team-member",
+  "remote-agent", "remote-repo-coordinator", "remote-header", "peer-coordinator", "no-selection",
+] as const;
+type RowKind = (typeof ROW_KINDS)[number];
+
+/** The remote rows by the one-letter flag the tables below use: the old guard's row kinds. */
+const REMOTE_FLAG: Partial<Record<RowKind, string>> = {
+  "remote-agent": "A", "remote-repo-coordinator": "C", "remote-header": "H", "peer-coordinator": "P",
+};
+const isRemote = (row: RowKind) => REMOTE_FLAG[row] !== undefined;
+
+/** The Teams tab's member row: its agent is what `x` and `t` hand to the team pickers. */
+const TEAM_AGENT = makeAgent({ id: "agent-tm", repoPath: "/repos/local", repoName: "local" });
+
+interface AgentsFixture {
+  dashboard: DashboardComponent;
+  service: FakePeerService;
+  local: Agent;
+}
+
+/**
+ * The Agents tab: the system coordinator, Laptop B's coordinator under it, a
+ * local repo `local` with `agent-1`, and Laptop B's repo `itsybitsy` (a
+ * remote-only header) with `worker-abc` and any `extra` agents.
+ */
+function agentsFixture(options: { extra?: RemoteAgent[]; peerQuestions?: RemoteQuestion[]; localQuestions?: PendingQuestion[]; orphans?: string[] } = {}): AgentsFixture {
+  const dashboard = makeDashboard();
+  const local = makeAgent({ id: "agent-1", repoPath: "/repos/local", repoName: "local" });
+  local.state = "running";
+  dashboard.setRepos([{ name: "local", path: "/repos/local" }]);
+  dashboard.onUpdate([local], [
+    makeFlatSystemCoordinator(), makeFlatRepoHeader("local", "/repos/local", true), makeFlatAgent(local, { connector: "└── " }),
+  ], options.localQuestions ?? [], options.orphans ?? []);
+  const service = new FakePeerService([laptopB("itsybitsy", [remote("worker-abc", "itsybitsy"), ...options.extra ?? []], options.peerQuestions)]);
+  dashboard.setPeerService(service);
+  return { dashboard, service, local };
+}
+
+/** Press j (real navigation, through the guard) until `selected` holds. */
+function selectWhere(d: DashboardComponent, what: string, selected: () => boolean): void {
+  for (let i = 0; i < 20 && !selected(); i++) d.handleInput("j");
+  if (!selected()) throw new Error(`could not select ${what}`);
+}
+
+const remoteKind = (d: DashboardComponent) => d.remoteSelection?.kind ?? null;
+
+/** Select `row` in an agents fixture. */
+function selectRow(f: AgentsFixture, row: Exclude<RowKind, "team-anchor" | "team-member">): void {
+  const d = f.dashboard;
+  switch (row) {
+    case "local-agent": return selectWhere(d, row, () => d.agentTree.selectedAgent === f.local);
+    case "local-header": return selectWhere(d, row, () => d.agentTree.selectedRepoHeader === "local");
+    case "system-coordinator": return selectWhere(d, row, () => d.agentTree.isSystemCoordinatorSelected);
+    case "remote-agent": return selectWhere(d, row, () => d.remoteSelection?.kind === "remote-agent" && d.remoteSelection.remote.id === "worker-abc");
+    case "remote-repo-coordinator": {
+      selectRow(f, "remote-agent");
+      // The tree hides a peer's repo coordinator (peer-repos.ts, as locally),
+      // so this marks the selected row's record as one, the way the handle and
+      // the old guard read it (`remote.agentType`).
+      const selected = d.remoteSelection;
+      if (selected?.kind !== "remote-agent") throw new Error("expected a remote agent");
+      selected.remote.agentType = "repo-coordinator";
+      return;
+    }
+    case "remote-header": return selectWhere(d, row, () => remoteKind(d) === "remote-repo-header");
+    case "peer-coordinator": return selectWhere(d, row, () => remoteKind(d) === "remote-coordinator");
+    case "no-selection":
+      d.agentTree.deselect();
+      d.syncSelectedAgent();
+      return;
+  }
+}
+
+/** The Teams tab with team `east` and its one member, TEAM_AGENT; `row` is selected in the Teams tree. */
+function teamsFixture(row: "team-anchor" | "team-member"): DashboardComponent {
+  const d = makeDashboard();
+  // Both lists set directly: onUpdate would start an async Teams rebuild that lands mid-test.
+  d.agentTree.setFlatList([makeFlatAgent(TEAM_AGENT)]);
+  d.teamsTree.setFlatList([
+    { kind: "team-header", teamName: "east", memberCount: 1, createdEpoch: 1700000000, createdBy: "user" },
+    { kind: "team-member", teamName: "east", agent: TEAM_AGENT, connector: "  " },
+  ]);
+  d.handleInput("2");
+  d.handleInput("j");
+  if (row === "team-member") d.handleInput("j");
+  expect(d.activeSelectionSource).toBe("teams");
+  expect(d.teamsTree.selection?.kind).toBe(row === "team-anchor" ? "team" : "agent");
+  return d;
+}
+
+/** A dashboard with `row` selected, focus on its tree. */
+function rowFixture(row: RowKind): DashboardComponent {
+  if (row === "team-anchor" || row === "team-member") return teamsFixture(row);
+  const f = agentsFixture();
+  selectRow(f, row);
+  expect(f.dashboard.focus).toBe("agent-tree");
+  return f.dashboard;
+}
+
+/** The selection, as a string to compare before and after a key. */
+function selectionOf(d: DashboardComponent): string {
+  if (d.activeSelectionSource === "teams") {
+    const s = d.teamsTree.selection;
+    return !s ? "teams:none" : s.kind === "team" ? `teams:team:${s.teamName}` : `teams:agent:${s.agent.id}`;
+  }
+  const s = d.agentTree.selection;
+  if (!s) return "agents:none";
+  if (s.kind === "remote") return `agents:${s.entry.kind}:${peerEntryKey(s.entry)}`;
+  if (s.kind === "agent") return `agents:agent:${s.agent.id}`;
+  if (s.kind === "repo-header") return `agents:repo-header:${s.repoName}`;
+  return `agents:${s.kind}`;
+}
+
+// --- The expected outcomes (the dashboard before Phase 6) ---
+
+type Outcome =
+  | { readonly kind: "ran"; readonly handler: string; readonly args: readonly unknown[]; readonly refreshed: boolean }
+  | { readonly kind: "refused"; readonly notice: string; readonly noticeKind: "info" | "error" }
+  | { readonly kind: "nothing" };
+
+/** `handler` ran with `args` (after the ctx, for an agentActions handler). A `d.` handler is a dashboard method. */
+const ran = (handler: string, ...args: unknown[]): Outcome => ({ kind: "ran", handler, args, refreshed: false });
+/** handleRemoveRepoSafe, through executeAndRefresh (its error becomes a notice, then the watcher refreshes). */
+const REMOVE_REPO: Outcome = { kind: "ran", handler: "handleRemoveRepoSafe", args: [], refreshed: true };
+const NOTHING: Outcome = { kind: "nothing" };
+const READ_ONLY: Outcome = { kind: "refused", notice: READ_ONLY_TEXT, noticeKind: "error" };
+const RESIZE_FROM_LOCAL: Outcome = { kind: "refused", notice: "resize from a local row", noticeKind: "info" };
+const VIEW_FIXED: Outcome = { kind: "refused", notice: "view mode is fixed for remote coordinators", noticeKind: "info" };
+
+interface Case {
+  /** What it does on a local agent in the Agents tab. */
+  readonly local: Outcome;
+  /** The rows on which it does something else. */
+  readonly on?: Partial<Record<RowKind, Outcome>>;
+  /**
+   * The remote rows that take it, by REMOTE_FLAG (A remote agent, C remote
+   * repo coordinator, H remote-only header, P peer coordinator); on them it
+   * does what it does locally. Every other remote row refuses it read-only.
+   */
+  readonly remote: string;
+}
+
+interface KeyCase extends Case {
+  readonly key: string;
+  readonly data: string;
+}
+
+function expected(c: Case, row: RowKind): Outcome {
+  const override = c.on?.[row];
+  if (override) return override;
+  const flag = REMOTE_FLAG[row];
+  return flag !== undefined && !c.remote.includes(flag) ? READ_ONLY : c.local;
+}
+
+const ALL = "ACHP";
+const k = (key: string, c: Case, data = key): KeyCase => ({ key, data, ...c });
+
+/**
+ * Every key of every action, and some that name none. The old guard
+ * (refuseOnRemoteRow): a peer coordinator refuses `[ ] { }` with "resize from
+ * a local row" and `p n ← → d e g` with "view mode is fixed for remote
+ * coordinators"; `s` passes on a remote agent and a peer coordinator; the
+ * isRemoteAllowedKey allowlist passes everywhere remote, `.` on every remote
+ * row, `q` and `C` on a remote agent, `o m x R P b` on a remote agent that is
+ * not a repo coordinator; `;` and `l` pass on every remote row but a
+ * remote-only header, which alone takes `c`. Everything else is read-only.
+ */
+const KEYS: readonly KeyCase[] = [
+  // Navigation
+  k("j", { local: ran("d.navigateRow", 1), remote: ALL }),
+  k("↓", { local: ran("d.navigateRow", 1), remote: ALL }, "\x1b[B"),
+  k("k", { local: ran("d.navigateRow", -1), remote: ALL }),
+  k("↑", { local: ran("d.navigateRow", -1), remote: ALL }, "\x1b[A"),
+  k("J", { local: ran("d.navigateRepo", 1), remote: ALL }),
+  k("K", { local: ran("d.navigateRepo", -1), remote: ALL }),
+  k("Tab", { local: ran("d.cycleFocus", 1), remote: ALL }, "\t"),
+  k("Shift+Tab", { local: ran("d.cycleFocus", -1), remote: ALL }, "\x1b[Z"),
+  k("1", { local: ran("d.switchSidebarTab", "agents"), remote: ALL }),
+  k("2", { local: ran("d.switchSidebarTab", "teams"), remote: ALL }),
+  k("3", { local: ran("d.switchSidebarTab", "favorites"), remote: ALL }),
+  k("@", { local: ran("handleFuzzyAgent"), remote: ALL }),
+  k("/", { local: ran("d.handleCommandPalette"), remote: ALL }),
+  // Panes: a peer coordinator's view is fixed, and it resizes nothing.
+  k("p", { local: ran("d.cyclePane", 1), remote: "ACH", on: { "peer-coordinator": VIEW_FIXED } }),
+  k("←", { local: ran("d.cyclePane", 1), remote: "ACH", on: { "peer-coordinator": VIEW_FIXED } }, "\x1b[D"),
+  k("n", { local: ran("d.cyclePane", -1), remote: "ACH", on: { "peer-coordinator": VIEW_FIXED } }),
+  k("→", { local: ran("d.cyclePane", -1), remote: "ACH", on: { "peer-coordinator": VIEW_FIXED } }, "\x1b[C"),
+  k("[", { local: ran("d.resizeWidth", -1), remote: "ACH", on: { "peer-coordinator": RESIZE_FROM_LOCAL } }),
+  k("]", { local: ran("d.resizeWidth", 1), remote: "ACH", on: { "peer-coordinator": RESIZE_FROM_LOCAL } }),
+  k("{", { local: ran("d.resizeHeight", -1), remote: "ACH", on: { "peer-coordinator": RESIZE_FROM_LOCAL } }),
+  k("}", { local: ran("d.resizeHeight", 1), remote: "ACH", on: { "peer-coordinator": RESIZE_FROM_LOCAL } }),
+  k("d", { local: ran("d.jumpToMode", "DIFF", true), remote: "ACH", on: { "peer-coordinator": VIEW_FIXED } }),
+  // Outside QUESTIONS (its g, Enter and Esc are in the exceptions below).
+  k("g", { local: ran("d.jumpToMode", "STATUS", true), remote: "ACH", on: { "peer-coordinator": VIEW_FIXED } }),
+  k("e", { local: ran("d.jumpToMode", "ERRORS", false), remote: "ACH", on: { "peer-coordinator": VIEW_FIXED } }),
+  k("q", { local: ran("d.jumpToMode", "QUESTIONS", false), remote: "AC" }),
+  // Enter and Esc act only on the QUESTIONS and ERRORS lists (the exceptions below).
+  k("Enter", { local: NOTHING, remote: "" }, "\r"),
+  k("Esc", { local: NOTHING, remote: "" }, "\x1b"),
+  // Scroll
+  k(";", { local: ran("d.scrollOutput", true), remote: "ACP" }),
+  k("l", { local: ran("d.scrollOutput", false), remote: "ACP" }),
+  // Actions
+  k("s", { local: ran("handleSend"), remote: "ACP" }),
+  k("E", { local: ran("handleCrossRepoSend"), remote: ALL }),
+  k("T", { local: ran("handleCreateTeam"), remote: ALL }),
+  k("t", {
+    local: ran("handleAddAgentToTeam", undefined), remote: "",
+    on: { "team-anchor": ran("handleManageRoster", "east"), "team-member": ran("handleAddAgentToTeam", TEAM_AGENT) },
+  }),
+  k("b", { local: ran("handleAddPermission"), remote: "A" }),
+  k("m", { local: ran("handleMerge"), remote: "A" }),
+  k("x", {
+    local: ran("handleRetire"), remote: "A",
+    on: {
+      "local-header": REMOVE_REPO, "system-coordinator": ran("handleKillSystemCoordinator"),
+      "team-anchor": ran("handleManageTeam", "east"), "team-member": ran("handleManageTeamMember", "east", TEAM_AGENT),
+    },
+  }),
+  k("!", { local: ran("handleNuke"), remote: "" }),
+  k("R", { local: ran("handleResume"), remote: "A" }),
+  k("P", { local: ran("handlePause"), remote: "A" }),
+  k("r", { local: ran("handleReassign"), remote: "", on: { "local-header": ran("handleRenameRepo") } }),
+  k("N", { local: ran("handleRename"), remote: "" }),
+  // Favorite an agent; pin a header. Elsewhere `.` says "Select an agent or repo header" (toggleFavorite).
+  k(".", { local: ran("d.toggleFavorite"), remote: ALL, on: { "local-header": ran("d.togglePin"), "remote-header": ran("d.togglePin") } }),
+  k("a", { local: ran("handleNewAgent"), remote: ALL }),
+  // Repo
+  k("A", { local: ran("handleAddRepo"), remote: ALL }),
+  k("D", { local: REMOVE_REPO, remote: "" }),
+  // Clear errors only in ERRORS (the exceptions below); Clone here on a remote-only header.
+  k("c", { local: NOTHING, remote: "", on: { "remote-header": ran("handleCloneHere") } }),
+  k("f", { local: ran("handleResolveHealth"), remote: "" }),
+  k("V", { local: ran("d.cycleRepoFilter"), remote: ALL }),
+  k("H", { local: ran("d.recheckHealth"), remote: ALL }),
+  // Open
+  k("w", { local: ran("handleOpenWorktree"), remote: "" }),
+  k("o", { local: ran("handleOpenDiffTool"), remote: "A" }),
+  k("O", { local: ran("handleOpenDiffToolVsManager"), remote: "" }),
+  k("G", { local: ran("handleOpenGhostty"), remote: "" }),
+  k("C", { local: ran("handleOpenGhosttyTmux"), remote: "AC" }),
+  k("S", { local: ran("handleSnapshot"), remote: "" }),
+  // App
+  k("?", { local: ran("handleHelp"), remote: ALL }),
+  k("h", { local: ran("handleSetup"), remote: ALL }),
+  k("I", { local: ran("handleSetup", PEERS_TAB), remote: ALL }),
+  // The TUI's input listener quits on Ctrl-C before the dashboard sees it.
+  k("Ctrl+C", { local: NOTHING, remote: ALL }, "\x03"),
+  // Keys that name no action: text for an editor on a local row, read-only on a remote one.
+  k("z", { local: NOTHING, remote: "" }),
+  k("Z", { local: NOTHING, remote: "" }),
+  k("space", { local: NOTHING, remote: "" }, " "),
+  k("a pasted string", { local: NOTHING, remote: "" }, "\x1b[200~pasted text\x1b[201~"),
+];
+
+interface PaletteCase extends Case {
+  readonly label: string;
+}
+
+/** A palette mode jump. Its guard key was `p`, so it passes wherever `p` did. */
+const modeJump = (label: string, mode: string, force = false): PaletteCase =>
+  ({ label, local: ran("d.jumpToMode", mode, force), remote: "ACH", on: { "peer-coordinator": VIEW_FIXED } });
+
+/**
+ * The palette, in its order. A command ran its action directly (no key
+ * resolution: retire is handleRetire on a repo header too) after the guard of
+ * its key: `p` for a mode jump, `q` for QUESTIONS, its own key otherwise.
+ */
+const PALETTE: readonly PaletteCase[] = [
+  modeJump("AGENT LOG — show agent log", "AGENT LOG"),
+  modeJump("WATCHDOG LOG — show watchdog log", "WATCHDOG LOG"),
+  modeJump("PROXY LOG — show sandbox proxy log", "PROXY LOG"),
+  modeJump("INITIAL PROMPT — show initial prompt", "INITIAL PROMPT"),
+  modeJump("DENIALS — show tool denials", "DENIALS"),
+  modeJump("TREE — show full agent tree", "TREE"),
+  modeJump("ERRORS — show errors", "ERRORS"),
+  modeJump("DIFF — run ib diff", "DIFF", true),
+  modeJump("STATUS — run ib status", "STATUS", true),
+  { label: "QUESTIONS — show pending questions", local: ran("d.jumpToMode", "QUESTIONS", false), remote: "AC" },
+  { label: "send message — s", local: ran("handleSend"), remote: "ACP" },
+  { label: "merge agent — m", local: ran("handleMerge"), remote: "A" },
+  { label: "retire agent — x", local: ran("handleRetire"), remote: "A" },
+  { label: "force kill agent — !", local: ran("handleNuke"), remote: "" },
+  { label: "resume agent — R", local: ran("handleResume"), remote: "A" },
+  { label: "pause agent — P", local: ran("handlePause"), remote: "A" },
+  { label: "reassign manager — r", local: ran("handleReassign"), remote: "" },
+  { label: "nickname agent — N", local: ran("handleRename"), remote: "" },
+  { label: "new agent — a", local: ran("handleNewAgent"), remote: ALL },
+  { label: "clone repo here (peer-only repo) — c", local: ran("handleCloneHere"), remote: "H" },
+  { label: "open worktree — w", local: ran("handleOpenWorktree"), remote: "" },
+  { label: "open diff in tool — o", local: ran("handleOpenDiffTool"), remote: "A" },
+  { label: "open diff vs manager in tool — O", local: ran("handleOpenDiffToolVsManager"), remote: "" },
+  { label: "open in Ghostty (repo/worktree) — G", local: ran("handleOpenGhostty"), remote: "" },
+  { label: "open in Ghostty (Claude tmux) — C", local: ran("handleOpenGhosttyTmux"), remote: "AC" },
+  { label: "debug snapshot — S", local: ran("handleSnapshot"), remote: "" },
+  { label: "fuzzy jump to agent/repo/coordinator — @", local: ran("handleFuzzyAgent"), remote: ALL },
+  { label: "add repo — A", local: ran("handleAddRepo"), remote: ALL },
+  { label: "remove repo — D", local: REMOVE_REPO, remote: "" },
+  { label: "help — ?", local: ran("handleHelp"), remote: ALL },
+  { label: "setup (Hooks, Config, Peers, Scheduled) — h", local: ran("handleSetup"), remote: ALL },
+  { label: "setup: Peers tab — I", local: ran("handleSetup", PEERS_TAB), remote: ALL },
+  { label: "scroll up — ;", local: ran("d.scrollOutput", true), remote: "ACP" },
+  { label: "scroll down — l", local: ran("d.scrollOutput", false), remote: "ACP" },
+];
+
+// --- Spies and observations ---
+
+/** The dashboard methods the action table runs. */
+const DASHBOARD_METHODS = [
+  "navigateRow", "navigateRepo", "cycleFocus", "switchSidebarTab", "handleCommandPalette", "cyclePane", "resizeWidth",
+  "resizeHeight", "jumpToMode", "scrollOutput", "toggleFavorite", "togglePin", "clearErrors", "cycleRepoFilter", "recheckHealth",
+] as const;
+
+/** What one key or command did: the handlers that ran, the notices, and the state it must leave alone. */
+interface Observed {
+  handlers: { name: string; args: unknown[] }[];
+  notices: unknown[][];
+  refreshed: boolean;
+  dialog: string | null;
+  selection: string;
+}
+
+/** A call's arguments as the tables write them: a jump's refresh flag defaults to false; trailing undefineds go. */
+function normalizeArgs(name: string, args: readonly unknown[]): unknown[] {
+  const out = [...args];
+  if (name === "d.jumpToMode") out[1] = out[1] ?? false;
+  while (out.length > 0 && out[out.length - 1] === undefined) out.pop();
+  return out;
+}
+
+function toObserved(outcome: Outcome, selection: string): Observed {
+  switch (outcome.kind) {
+    case "ran":
+      return { handlers: [{ name: outcome.handler, args: normalizeArgs(outcome.handler, outcome.args) }], notices: [], refreshed: outcome.refreshed, dialog: null, selection };
+    case "refused":
+      return { handlers: [], notices: [[outcome.notice, outcome.noticeKind]], refreshed: false, dialog: null, selection };
+    case "nothing":
+      return { handlers: [], notices: [], refreshed: false, dialog: null, selection };
+  }
+}
+
+type AnySpy = Mock<(...args: any[]) => any>;
+
+/**
+ * Spy every agentActions function and the table's dashboard methods as no-ops
+ * (but `except`), and setNotice and executeAndRefresh as pass-throughs.
+ */
+function spyHandlers(d: DashboardComponent, except: readonly string[] = []) {
+  const handlers = new Map<string, AnySpy>();
+  const actions = agentActions as unknown as Record<string, unknown>;
+  for (const name of Object.keys(actions)) {
+    if (typeof actions[name] !== "function") continue;
+    handlers.set(name, spyOn(actions as Record<string, (...args: any[]) => any>, name).mockImplementation(() => undefined));
+  }
+  const methods = d as unknown as Record<string, (...args: any[]) => any>;
+  for (const method of DASHBOARD_METHODS) {
+    if (!except.includes(`d.${method}`)) handlers.set(`d.${method}`, spyOn(methods, method).mockImplementation(() => undefined));
+  }
+  const notices = spyOn(d, "setNotice");
+  const refresh = spyOn(d, "executeAndRefresh");
+  const all = [...handlers.values(), notices, refresh];
+  return {
+    handlers,
+    clear() { for (const spy of all) spy.mockClear(); },
+    observe(): Observed {
+      const ran = [...handlers].flatMap(([name, spy]) => spy.mock.calls.map((call) => {
+        const action = !name.startsWith("d.");
+        return { name: action && call[0] !== d ? `${name} (on another ctx)` : name, args: normalizeArgs(name, action ? call.slice(1) : call) };
+      }));
+      return { handlers: ran, notices: notices.mock.calls, refreshed: refresh.mock.calls.length > 0, dialog: d.dialog?.type ?? null, selection: selectionOf(d) };
+    },
+    restore() { for (const spy of all) spy.mockRestore(); },
+  };
+}
+
+/** The cases whose observation differs from the expectation, by name, with both: empty when all match. */
+function mismatches(actual: Record<string, Observed>, wanted: Record<string, Observed>) {
+  return Object.keys(wanted).filter((name) => !Bun.deepEquals(actual[name], wanted[name]))
+    .map((name) => ({ case: name, actual: actual[name], wanted: wanted[name] }));
+}
+
+/** Every handler a table names must be spied, or a case could pass with nothing observed. */
+function expectSpied(spies: ReturnType<typeof spyHandlers>, cases: readonly Case[]) {
+  const named = new Set(cases.flatMap((c) => [c.local, ...Object.values(c.on ?? {})]).flatMap((o) => o.kind === "ran" ? [o.handler] : []));
+  expect([...named].filter((name) => !spies.handlers.has(name))).toEqual([]);
+}
+
+// --- 1. Row kind × every key, and × every palette command ---
+
+describe("action matrix: every key on every row kind (SPEC §20.5, plan Phase 6)", () => {
+  test("the key table names every key of every action, and the palette table every palette command", () => {
+    const uncovered = (ACTIONS as readonly KeyAction[]).flatMap((action) => action.keys
+      .filter((matcher) => !KEYS.some((c) => typeof matcher === "string" ? c.data === matcher : matchesKey(c.data, matcher.named)))
+      .map((matcher) => `${action.id}: ${JSON.stringify(matcher)}`));
+    expect(uncovered).toEqual([]);
+    const d = rowFixture("local-agent");
+    d.handleInput("/");
+    expect(assertDialog(d.dialog, "fuzzy").allItems).toEqual(PALETTE.map((c) => c.label));
+  });
+
+  for (const row of ROW_KINDS) {
+    test(`${row}: each key runs the handler it ran before the action table, or its refusal`, () => {
+      const d = rowFixture(row);
+      const selection = selectionOf(d);
+      const spies = spyHandlers(d);
+      try {
+        expectSpied(spies, KEYS);
+        const actual: Record<string, Observed> = {};
+        const wanted: Record<string, Observed> = {};
+        for (const c of KEYS) {
+          spies.clear();
+          d.handleInput(c.data);
+          actual[c.key] = spies.observe();
+          wanted[c.key] = toObserved(expected(c, row), selection);
+        }
+        expect(mismatches(actual, wanted)).toEqual([]);
+      } finally {
+        spies.restore();
+      }
+    });
+
+    test(`${row}: each palette command runs its action directly, or its refusal`, () => {
+      const d = rowFixture(row);
+      const selection = selectionOf(d);
+      const spies = spyHandlers(d, ["d.handleCommandPalette"]);
+      try {
+        expectSpied(spies, PALETTE);
+        const actual: Record<string, Observed> = {};
+        const wanted: Record<string, Observed> = {};
+        for (const c of PALETTE) {
+          // `/` passes on every row and opens the real palette.
+          d.handleInput("/");
+          const palette = assertDialog(d.dialog, "fuzzy");
+          spies.clear();
+          palette.onSelect(palette.allItems.indexOf(c.label));
+          actual[c.label] = spies.observe();
+          wanted[c.label] = toObserved(expected(c, row), selection);
+        }
+        expect(mismatches(actual, wanted)).toEqual([]);
+      } finally {
+        spies.restore();
+      }
+    });
+  }
+});

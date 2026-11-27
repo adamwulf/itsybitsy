@@ -120,6 +120,13 @@ class FakePeerService implements PeersDialogService {
   fetchPane: PeersDialogService["fetchPane"] = async () => ({ state: "running", text: "peer capture" });
   fetchAgentDiff: PeersDialogService["fetchAgentDiff"] = async () => { throw new Error("No changes to show — diff is empty"); };
   fetchAgentPrompt: PeersDialogService["fetchAgentPrompt"] = async (_peer, _repo, id) => `Prompt for ${id}`;
+  fetchAgentDiffText: PeersDialogService["fetchAgentDiffText"] = async (_peer, _repo, id) => `diff of ${id}`;
+  fetchAgentStatus: PeersDialogService["fetchAgentStatus"] = async (_peer, _repo, id) => `status of ${id}`;
+  fetchAgentLog: PeersDialogService["fetchAgentLog"] = async (_peer, _repo, id, file, window) => ({
+    size: 1,
+    window: window && { lines: [`${file} of ${id}`], fileSize: 1, atTop: true, isPlaceholder: false, fileState: null },
+  });
+  fetchAgentDenials: PeersDialogService["fetchAgentDenials"] = async () => ({ total: 0, alerts: 0, denials: [] });
   runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
   acknowledgeRemoteQuestion: PeersDialogService["acknowledgeRemoteQuestion"] = async () => {};
   remotePermissions: PeersDialogService["remotePermissions"] = async () => { throw new Error("Unexpected permissions request"); };
@@ -380,7 +387,8 @@ const KEYS: readonly KeyCase[] = [
   k("A", { local: ran("handleAddRepo"), remote: ALL }),
   k("D", { local: REMOVE_REPO, remote: "" }),
   // Clear errors only in ERRORS (the exceptions below); Clone here on a remote-only header.
-  k("c", { local: NOTHING, remote: "", on: { "remote-header": ran("handleCloneHere") } }),
+  // A remote agent has ERRORS' keys since plan Phase 8: they act on this dashboard's list.
+  k("c", { local: NOTHING, remote: "AC", on: { "remote-header": ran("handleCloneHere") } }),
   k("f", { local: ran("handleResolveHealth"), remote: "" }),
   k("V", { local: ran("d.cycleRepoFilter"), remote: ALL }),
   k("H", { local: ran("d.recheckHealth"), remote: ALL }),
@@ -757,14 +765,17 @@ describe("action matrix: the contextual exceptions", () => {
     }
   });
 
-  test("c is Clone here on a remote-only header, in ERRORS too, and clears errors on a local row only in ERRORS", () => {
+  test("c is Clone here on a remote-only header, in ERRORS too, and clears errors on a local row or a remote agent only in ERRORS", () => {
+    // ERRORS is this dashboard's list, so its keys act on a remote agent's row as on a local one (plan Phase 8).
     const cases: { row: AgentsRow; errors: boolean; c: Outcome; enter: Outcome }[] = [
       { row: "local-agent", errors: false, c: NOTHING, enter: NOTHING },
       { row: "local-agent", errors: true, c: ran("d.clearErrors"), enter: ran("handleKillOrphanedSessions") },
       { row: "local-header", errors: true, c: ran("d.clearErrors"), enter: ran("handleKillOrphanedSessions") },
       { row: "remote-header", errors: false, c: ran("handleCloneHere"), enter: READ_ONLY },
       { row: "remote-header", errors: true, c: ran("handleCloneHere"), enter: READ_ONLY },
-      { row: "remote-agent", errors: true, c: READ_ONLY, enter: READ_ONLY },
+      { row: "remote-agent", errors: false, c: NOTHING, enter: READ_ONLY },
+      { row: "remote-agent", errors: true, c: ran("d.clearErrors"), enter: ran("handleKillOrphanedSessions") },
+      { row: "remote-repo-coordinator", errors: true, c: ran("d.clearErrors"), enter: ran("handleKillOrphanedSessions") },
       { row: "peer-coordinator", errors: false, c: READ_ONLY, enter: READ_ONLY },
     ];
     for (const { row, errors, c, enter } of cases) {

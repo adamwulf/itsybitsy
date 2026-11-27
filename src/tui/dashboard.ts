@@ -97,9 +97,10 @@ import {
   RightPaneComponent, colorizeDiff, colorizeLog,
   PANE_MODES, FULL_WIDTH_MODES, DEFAULT_MODE_INDEX,
   cyclePaneMode, jumpToMode, triggerAsyncLoadIfNeeded,
-  loadAgentLog, loadTailLog, isTailLogMode, loadAgentPrompt,
+  loadAgentLog, loadTailLogFrom, isTailLogMode, loadAgentPrompt, localPaneReader,
 } from "./pane-manager";
-import type { PaneMode, TailLogMode } from "./pane-manager";
+import type { PaneMode, PaneReader, TailLogMode } from "./pane-manager";
+import { RemotePaneReaders } from "./remote-pane-reader";
 import * as agentActions from "./agent-actions";
 import { RESET, BOLD, DIM, RED, GREEN, YELLOW, DIM_GRAY, REVERSE } from "./colors";
 import { FocusManager } from "./focus";
@@ -362,7 +363,7 @@ function padToWidth(str: string, width: number): string {
   return str + (needsReset ? RESET : "") + " ".repeat(width - vw);
 }
 
-/** The right pane's text for a selected remote row, in every mode but INITIAL PROMPT on an agent (SPEC §20.5). */
+/** The right pane's text for a selected remote-only repo header, in every mode but TREE (SPEC §20.5). */
 export const REMOTE_RIGHT_PANE_TEXT = "Not available for remote agents";
 
 /** How long quitting waits for its peer step (`shutdownPeerTransfers`): the 2 s its Telegram and scheduler steps get too. */
@@ -390,14 +391,14 @@ function remoteAgentKey(row: Extract<RemoteEntry, { kind: "remote-agent" }>): st
 
 /**
  * The selected remote agent's capture (or a repo header's placeholder)
- * and the right pane's "not available" placeholder, side by side
- * on the split layout's seam, `height` rows. Each is word-wrapped to its pane
- * (the right pane is often narrow), and a word longer than the pane is broken.
+ * and the right pane, side by side on the split layout's seam, `height` rows.
  * `center` is the center column's width and the rows above the editor
  * (DashboardComponent.remoteCaptureSize). `input` renders the message editor
  * and the CLI's status lines at that width; they sit at the bottom of the
- * center pane, as on a local agent's tmux pane. `rightPane`, when given,
- * renders the right pane in place of the placeholder.
+ * center pane, as on a local agent's tmux pane. `rightPane`, given for a
+ * remote agent, renders its split mode; without it the right pane is the
+ * "not available" placeholder. Each placeholder is word-wrapped to its pane
+ * (the right pane is often narrow), and a word longer than the pane is broken.
  */
 function renderRemotePanes(entry: RemoteEntry, pane: RemotePane, mainWidth: number, center: { width: number; height: number }, height: number, input?: (width: number) => string[], rightPane?: (width: number, rows: number) => string[]): string[] {
   const lw = center.width;
@@ -815,6 +816,28 @@ export class DashboardComponent implements Component {
     },
   );
 
+  /** Remote agents' right-pane readers (remote-pane-reader.ts): one request at a time per agent. */
+  private readonly remotePaneReaders = new RemotePaneReaders(() => this.peerService);
+
+  /**
+   * The selection's right-pane reader (PaneCtx.paneReader): the selected local
+   * agent's, or the remote agent's. A remote agent has none while a dialog is
+   * open, the expanded tree shows, or before the selection has switched to it
+   * (`currentAgentKey`), so then nothing is read from its machine; closing the
+   * dialog loads again (closeDialog).
+   */
+  get paneReader(): PaneReader | null {
+    const remote = this.remoteSelection;
+    if (!remote) {
+      const agent = this.agentTree.selectedAgent;
+      return agent ? localPaneReader(agent, this.agentTree.agentKey(agent)) : null;
+    }
+    if (remote.kind !== "remote-agent" || !this.peerService || !this.tmuxPoller.isRunning()) return null;
+    const key = remoteAgentKey(remote);
+    if (this._dialog !== null || this.expandedAgentsTreeVisible || key !== this.currentAgentKey) return null;
+    return this.remotePaneReaders.reader({ key, peerId: remote.peerId, repo: remote.remote.repoRegistryName, id: remote.remote.id });
+  }
+
   private syncRemotePane(): void {
     const row = this.remoteSelection;
     const visible = this._dialog === null && !this.expandedAgentsTreeVisible;
@@ -828,9 +851,10 @@ export class DashboardComponent implements Component {
       // selection asks for the lines it already reads.
       this.remotePane.displayHeight = this.remoteCaptureSize(row).height;
       // One change: the target, whether it is read, and how much. A denial
-      // sends no request. A dialog, the expanded tree or the agent's questions
-      // cover the pane: reads pause, and a late result is discarded.
-      this.remotePanePoller.setTarget(denial === null && visible && !this.remoteQuestionsVisible ? source : null, this.remotePane.captureLines());
+      // sends no request. A dialog, the expanded tree or a full-width mode
+      // (the agent's questions, DIFF, DENIALS, ERRORS) cover the pane: reads
+      // pause, and a late result is discarded.
+      this.remotePanePoller.setTarget(denial === null && visible && !this.remoteFullWidthVisible ? source : null, this.remotePane.captureLines());
       // A new model on the same source: the pane dropped its capture, so read again now.
       if (dropped) this.remotePanePoller.refresh();
     } else {
@@ -2033,9 +2057,19 @@ export class DashboardComponent implements Component {
     return changed;
   }
 
-  /** A remote agent's QUESTIONS replace its split view with the normal full-width pane (SPEC §20.5). */
+  /** A remote agent's QUESTIONS show: its questions list, not the tree, takes j/k, g, Enter and Esc (SPEC §20.5). */
   get remoteQuestionsVisible(): boolean {
     return this.remoteSelection?.kind === "remote-agent" && this.rightPane.mode === "QUESTIONS";
+  }
+
+  /**
+   * A remote agent in a full-width mode (FULL_WIDTH_MODES: DIFF, DENIALS,
+   * ERRORS, QUESTIONS): as on a local agent, the normal full-width pane
+   * replaces its split view, its capture is not read, and `;`/`l` scroll the
+   * right pane (SPEC §20.5).
+   */
+  get remoteFullWidthVisible(): boolean {
+    return this.remoteSelection?.kind === "remote-agent" && FULL_WIDTH_MODES.has(this.rightPane.mode);
   }
 
   /** Acknowledge a peer question on the machine that owns it. It leaves the list and the red name at once. */
@@ -2403,16 +2437,20 @@ export class DashboardComponent implements Component {
   }
 
   scrollOutput(up: boolean): void {
-    // A remote agent's QUESTIONS hide its capture: scroll the list, as for a local agent.
-    if (remoteMessageTarget(this.remoteSelection) && !this.remoteQuestionsVisible) {
+    // A remote agent's full-width modes hide its capture: scroll the right pane, as for a local agent.
+    if (remoteMessageTarget(this.remoteSelection) && !this.remoteFullWidthVisible) {
       this.remotePane.scroll(up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP);
       this.remotePanePoller.setLines(this.remotePane.captureLines());
-      this.tui?.requestRender();
-      // As on a local agent, a remote agent's right pane (INITIAL PROMPT) scrolls
-      // with the output. A peer coordinator has no right pane.
+      // As on a local agent, a remote agent's right pane scrolls with the
+      // output, and a tail log reads the lines the scroll needs
+      // (handleScrollUp). A peer coordinator has no right pane.
       if (this.remoteSelection?.kind === "remote-agent") {
         this.rightPane.scrollOffset = Math.max(0, this.rightPane.scrollOffset + (up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP));
+        this.rightPane.updateContent();
+        const mode = this.rightPane.mode;
+        if (isTailLogMode(mode)) this.loadTailLogIfNeeded(mode);
       }
+      this.tui?.requestRender();
     } else if (up) agentActions.handleScrollUp(this);
     else agentActions.handleScrollDown(this);
   }
@@ -2463,6 +2501,12 @@ export class DashboardComponent implements Component {
     const previous = this._dialog;
     this._dialog = null;
     this.syncRemotePane();
+    // A remote agent's right pane read nothing under the dialog: load it now.
+    // A dialog can hand off to another as it closes, so this waits a
+    // microtask, when the reader is null again if one opened.
+    queueMicrotask(() => {
+      if (this.remoteSelection?.kind === "remote-agent") triggerAsyncLoadIfNeeded(this);
+    });
     this.updatePeersTabVisibility(previous);
     this.overlayHandle?.hide();
     this.overlayHandle = null;
@@ -2553,11 +2597,11 @@ export class DashboardComponent implements Component {
     this.updatePaneVisibility();
   }
 
-  /** Reload a tail-log mode's window (or skip via cache) — called from scroll/resize handlers. */
+  /** Reload a tail-log mode's window (or skip via cache) through the selection's reader — called from scroll/resize handlers. */
   loadTailLogIfNeeded(mode: TailLogMode) {
-    const agent = this.agentTree.selectedAgent;
-    if (!agent) return;
-    void loadTailLog(this, agent, mode);
+    const reader = this.paneReader;
+    if (!reader) return;
+    void loadTailLogFrom(this, reader, mode);
   }
 
   private cyclePaneMode(delta: number) {
@@ -2754,9 +2798,10 @@ export class DashboardComponent implements Component {
     const selectedRepoPath = repo?.repoPath ?? null;
     // A remote row (SPEC §20.5). It is none of the above: `selected`,
     // `isCoordinator` and the repo header are all empty for it, so every local
-    // path below (tmux pollers, git probe, right-pane loaders, the per-repo
-    // coordinator) sees no selection. Only the info panel, render() and the
-    // remote pane and prompt readers (syncRemotePane) use it.
+    // path below (tmux pollers, git probe, the local loaders, the per-repo
+    // coordinator) sees no selection. Only the info panel, render(), the
+    // remote pane and prompt readers (syncRemotePane) and the right pane's
+    // remote reader (paneReader) use it.
     const remote = this.remoteSelection;
     const peerCoordinator = remote?.kind === "remote-coordinator";
     const leftPeerCoordinator = !peerCoordinator && this.infoPanel.remote?.kind === "remote-coordinator";
@@ -2954,6 +2999,8 @@ export class DashboardComponent implements Component {
       this.rightPane.resetTailLogs();
       this.rightPane.promptContent = null;
       this.rightPane.denialsContent = null;
+      this.rightPane.denialsCounts = null;
+      this.rightPane.denialsError = null;
       this.rightPane.loadedDenialsLog = null;
       this.rightPane.denialsLoading = false;
       this.rightPane.diffContent = null;
@@ -2996,8 +3043,8 @@ export class DashboardComponent implements Component {
       }
     }
 
-    // On a remote row the right pane is a placeholder, so j/k must move the
-    // tree, never a hidden QUESTIONS cursor. A remote agent's QUESTIONS are shown.
+    // On a remote row outside its QUESTIONS no questions list shows, so j/k
+    // must move the tree, never a hidden QUESTIONS cursor.
     if (remote && !this.remoteQuestionsVisible) this.setQuestionsFocused(false);
 
     this.rightPane.updateContent();
@@ -4027,9 +4074,10 @@ export class DashboardComponent implements Component {
     // split layout, whatever the right-pane mode, except TREE: that mode draws
     // the tree itself in the main area (the sidebar hides its own), and it must
     // stay on screen while j/k move through the tree. A remote agent's
-    // QUESTIONS use the normal full-width pane too.
+    // full-width modes (DIFF, DENIALS, ERRORS, QUESTIONS) use the normal
+    // full-width pane, as a local agent's do.
     const remote = this.remoteSelection;
-    const remoteView = remote !== null && !isTreeMode && !this.remoteQuestionsVisible;
+    const remoteView = remote !== null && !isTreeMode && !this.remoteFullWidthVisible;
     const remoteCoordinator = remoteView && remote.kind === "remote-coordinator" ? remote : null;
     const isFullWidth = remoteCoordinator !== null || (!remoteView && (isCoordinatorView || FULL_WIDTH_MODES.has(this.rightPane.mode)));
 
@@ -4248,13 +4296,15 @@ export class DashboardComponent implements Component {
         const input = acceptsText
           ? (width: number) => [...this.inputField.render(width), ...this.remotePane.statusLines(width)]
           : undefined;
-        const prompt = remote.kind === "remote-agent" && this.rightPane.mode === "INITIAL PROMPT"
+        // A remote agent's split mode (the three logs, INITIAL PROMPT, STATUS)
+        // beside its capture, as a local agent's beside its tmux pane.
+        const rightPane = remote.kind === "remote-agent"
           ? (width: number, rows: number) => {
             this.rightPane.displayHeight = rows;
             return this.rightPane.render(width);
           }
           : undefined;
-        mainLines = [mainTitleSep, ...renderRemotePanes(remote, this.remotePane, mainWidth, captureSize, availableHeight, input, prompt)];
+        mainLines = [mainTitleSep, ...renderRemotePanes(remote, this.remotePane, mainWidth, captureSize, availableHeight, input, rightPane)];
       }
       // As tmuxPoller.setLines: capture what the pane shows at its scroll offset.
       this.remotePanePoller.setLines(this.remotePane.captureLines());

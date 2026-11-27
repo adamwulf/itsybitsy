@@ -9563,6 +9563,13 @@ class FakePeerService implements PeersDialogService {
   fetchPane = mock(async (_peerId: string, _target: import("../peers/peer-link").PeerPaneTarget, _lines: number) => ({ state: "running", text: "peer capture" }));
   fetchAgentDiff = mock<PeersDialogService["fetchAgentDiff"]>(async () => { throw new Error("No changes to show — diff is empty"); });
   fetchAgentPrompt = mock<PeersDialogService["fetchAgentPrompt"]>(async (_peerId, _repo, id) => `Prompt for ${id}\nsecond line`);
+  fetchAgentDiffText = mock<PeersDialogService["fetchAgentDiffText"]>(async (_peerId, _repo, id) => `diff --git a/${id} b/${id}\n+added by ${id}`);
+  fetchAgentStatus = mock<PeersDialogService["fetchAgentStatus"]>(async (_peerId, _repo, id) => `status of ${id}`);
+  fetchAgentLog = mock<PeersDialogService["fetchAgentLog"]>(async (_peerId, _repo, id, file, window) => ({
+    size: 100,
+    window: window && { lines: [`${file} of ${id}`], fileSize: 100, atTop: true, isPlaceholder: false, fileState: null },
+  }));
+  fetchAgentDenials = mock<PeersDialogService["fetchAgentDenials"]>(async () => ({ total: 0, alerts: 0, denials: [] }));
   remoteStartDenial: string | null = null;
   runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
   acknowledgeRemoteQuestion = mock<PeersDialogService["acknowledgeRemoteQuestion"]>(async () => {});
@@ -11746,18 +11753,25 @@ describe("Unified peer repos in the Agents tree", () => {
       selectByKey(dashboard, WORKER_KEY);
       await waitFor(() => paneText(dashboard.render(WIDTH), 2).startsWith("peer capture"));
       expect(service.fetchPane.mock.calls.at(-1)).toEqual([PEER_B, { op: "agent-pane", repo: "itsybitsy", id: "worker-abc" }, 200]);
-      // TREE draws the tree, and QUESTIONS the agent's questions full-width.
-      for (const mode of PANE_MODES.filter((m) => m !== "TREE" && m !== "QUESTIONS")) {
+      // TREE draws the tree, and the full-width modes (DIFF, DENIALS, ERRORS,
+      // QUESTIONS) the normal full-width pane. Since plan Phase 8 each split
+      // mode shows the agent's own content, read from the peer, where it
+      // showed `Not available for remote agents`.
+      const splitText: Partial<Record<PaneMode, string>> = {
+        "PROXY LOG": "proxy-log of worker-abc",
+        "WATCHDOG LOG": "watchdog-log of worker-abc",
+        "AGENT LOG": "agent-log of worker-abc",
+        "INITIAL PROMPT": "Prompt: Prompt for worker-abc second line",
+        // STATUS cuts its lines at the pane's width, as on a local agent.
+        "STATUS": "status of worker-",
+      };
+      for (const mode of PANE_MODES.filter((m) => m !== "TREE" && !FULL_WIDTH_MODES.has(m))) {
         dashboard.jumpToMode(mode);
-        // INITIAL PROMPT shows the agent's prompt, read from the peer, instead of the placeholder.
-        const prompt = mode === "INITIAL PROMPT";
-        if (prompt) await waitFor(() => paneText(dashboard.render(WIDTH), 1).startsWith("Prompt:"));
+        await waitFor(() => paneText(dashboard.render(WIDTH), 1) === splitText[mode], { message: `${mode}'s content` });
         const lines = dashboard.render(WIDTH);
         // The message editor sits at the bottom of the center pane, under the
         // capture, as on a local agent's tmux pane, and never spans the right pane.
         expect(paneText(lines, 2)).toMatch(/^peer capture ─+ ❯ ─+ \[Send\] ─+$/);
-        // The right pane is narrow at this width: the placeholder wraps rather than being cut.
-        expect(paneText(lines, 1)).toBe(prompt ? "Prompt: Prompt for worker-abc second line" : REMOTE_RIGHT_PANE_TEXT);
         expect(stripAnsi(lines[1]!)).toContain(` Laptop B/abc-nick ─`);
         expect(stripAnsi(lines[1]!)).toContain(` ${mode} `);
       }
@@ -13477,7 +13491,8 @@ describe("Unified peer repos in the Agents tree", () => {
       .filter((name) => typeof (agentActions as Record<string, unknown>)[name] === "function")
       .map((name) => spyOn(agentActions as Record<string, any>, name).mockImplementation(() => undefined));
     try {
-      for (const key of ["c", "t", "!", "S", "O", "N"]) {
+      // `c` left this list in plan Phase 8: on a remote agent it is ERRORS' "clear errors" key, as on a local one.
+      for (const key of ["t", "!", "S", "O", "N"]) {
         resetNotice(dashboard);
         dashboard.handleInput(key);
         expect(dashboard.notice).toBe(REMOTE_READ_ONLY_NOTICE);
@@ -13974,11 +13989,12 @@ describe("Unified peer repos in the Agents tree", () => {
     const { dashboard, local } = setup();
     const clone = spyOn(agentActions, "handleCloneHere");
     try {
-      // A remote agent row: refused by the guard.
+      // A remote agent row: c is ERRORS' "clear errors" key, as on a local row
+      // (plan Phase 8), so outside ERRORS it does nothing.
       selectByKey(dashboard, WORKER_KEY);
       resetNotice(dashboard);
       dashboard.handleInput("c");
-      expect(dashboard.notice).toBe(REMOTE_READ_ONLY_NOTICE);
+      expect(dashboard.notice).toBeNull();
       expect(clone).not.toHaveBeenCalled();
 
       // A remote-only header whose peer reports no remote.
@@ -15017,11 +15033,13 @@ describe("Unified peer repos in the Agents tree", () => {
         expect(text).not.toContain("Local asks?");
         expect(text).not.toContain(REMOTE_RIGHT_PANE_TEXT);
         expect(text).not.toContain("peer capture");
-        // p/n cycle out to the split view and its read, and back to the same questions.
-        dashboard.handleInput("n");
+        // p/n cycle out to the split view and its read, and back to the same
+        // questions. `p` reaches STATUS: `n` reaches DIFF, which is full width
+        // since plan Phase 8.
+        dashboard.handleInput("p");
         expect(dashboard.currentMode).not.toBe("QUESTIONS");
         expect(timers.size).toBe(1);
-        dashboard.handleInput("p");
+        dashboard.handleInput("n");
         expect(dashboard.currentMode).toBe("QUESTIONS");
         expect(timers.size).toBe(0);
         expect(screen(dashboard)).toContain("Laptop B/worker-abc: worker-abc asks?");
@@ -15263,8 +15281,9 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(dashboard.rightPane.scrollOffset).toBeGreaterThan(0);
       dashboard.handleInput("l");
       expect(dashboard.rightPane.scrollOffset).toBe(0);
-      // In the split view `;` scrolls the capture again.
-      dashboard.handleInput("n");
+      // In the split view `;` scrolls the capture again. `p` reaches STATUS:
+      // `n` reaches DIFF, which is full width since plan Phase 8.
+      dashboard.handleInput("p");
       dashboard.handleInput(";");
       expect(pane.scrollBack).toBeGreaterThan(0);
     });

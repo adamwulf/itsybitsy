@@ -294,12 +294,16 @@ export function worktreeDiff(
   })();
 }
 
-/** The capabilities a remote agent has (SPEC §20.5); a remote repo coordinator stays read-only. */
+/**
+ * The capabilities a remote agent has (SPEC §20.5); a remote repo coordinator
+ * stays read-only. ERRORS' keys (`c`, Enter) act on this dashboard's own
+ * list, not on the row, so every remote agent has them.
+ */
 function remoteAgentCapabilities(row: RemoteAgentEntry): ReadonlySet<Capability> {
   const actions: Capability[] = row.remote.agentType === REPO_COORDINATOR_TYPE
     ? []
     : ["merge", "retire", "pause", "resume", "permissions", "diff"];
-  return new Set([...REMOTE_ROW_CAPABILITIES, "scroll", "questions", "send", "terminal", "mark", ...actions]);
+  return new Set([...REMOTE_ROW_CAPABILITIES, "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans", ...actions]);
 }
 
 /** A local agent's handle. */

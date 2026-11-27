@@ -42,6 +42,11 @@ export interface PeersDialogService {
   sendRemoteEsc: import("../peers/service").PeerService["sendRemoteEsc"];
   fetchAgentDiff: import("../peers/service").PeerService["fetchAgentDiff"];
   fetchAgentPrompt: import("../peers/service").PeerService["fetchAgentPrompt"];
+  /** The right pane's reads of a remote agent (remote-pane-reader.ts, plan Phase 8). */
+  fetchAgentDiffText: import("../peers/service").PeerService["fetchAgentDiffText"];
+  fetchAgentStatus: import("../peers/service").PeerService["fetchAgentStatus"];
+  fetchAgentLog: import("../peers/service").PeerService["fetchAgentLog"];
+  fetchAgentDenials: import("../peers/service").PeerService["fetchAgentDenials"];
   startRemoteAgent(peerId: string, request: RemoteNewAgentRequest, transfer?: OutgoingTransfer): Promise<string>;
   openDialog(): void;
   closeDialog(): void;

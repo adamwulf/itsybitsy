@@ -6,10 +6,10 @@
 import type { Component } from "@mariozechner/pi-tui";
 import { truncateToWidth } from "@mariozechner/pi-tui";
 import type { InputFieldComponent } from "./input-field";
-import type { Agent, FlatEntry, PendingQuestion, DenialEntry, RemoteEntry } from "../agents";
+import type { Agent, FlatEntry, PendingQuestion, DenialEntry, RemoteEntry, LogWindow } from "../agents";
 import type { RepoHealthReport } from "../health-check";
 import { getResolvableWarnings } from "../health-check";
-import { readAgentLog, readAgentFileWindow, statAgentLogSize, statAgentFileSize, readAgentPrompt, parseDenials, resolveAgentIcon } from "../agents";
+import { readAgentLog, readAgentFileWindow, statAgentFileSize, readAgentPrompt, parseDenials, resolveAgentIcon } from "../agents";
 import { diffAgent, statusAgent } from "../ib-commands";
 import { wrapLines, wordWrapLines } from "./wrap";
 import { CaptureView } from "./capture-view";
@@ -78,6 +78,68 @@ const TAIL_LOG_SLOTS: Record<TailLogMode, TailLogSlot> = {
 
 export function isTailLogMode(mode: PaneMode): mode is TailLogMode {
   return Object.hasOwn(TAIL_LOG_SLOTS, mode);
+}
+
+/** The window a tail-log load asks for: `readAgentFileWindow`'s options, every one set. */
+export interface PaneWindowRequest {
+  rows: number;
+  scrollOffset: number;
+  bufferRows: number;
+}
+
+/**
+ * DENIALS as a reader returns them. `counts` is the whole log's when `entries`
+ * may hold only its newest entries (a remote read, SPEC §20.4); null means
+ * `entries` is every entry, and the pane counts them itself.
+ */
+export interface PaneDenials {
+  entries: DenialEntry[];
+  counts: { total: number; alerts: number } | null;
+}
+
+/**
+ * Where the right pane's agent modes read from (plan Phase 8): a local agent's
+ * files and git (localPaneReader), or a paired machine's agent over the peer
+ * link (remote-pane-reader.ts). loadDiff, loadStatus, loadTailLog and
+ * loadDenials run against one, so a local and a remote agent share the mode
+ * code, and no loader is given a remote target as an `Agent`.
+ */
+export interface PaneReader {
+  /** The agent's fully qualified id: `currentAgentKey` while it is selected. */
+  readonly key: string;
+  /** DIFF's text before colouring: `diffAgent`'s stdout, else its stderr, else `(no output)`. */
+  diff(): Promise<string>;
+  /** STATUS's text, the same way from `statusAgent`. */
+  status(): Promise<string>;
+  /** The size of `mode`'s log file, or null when it does not exist. */
+  fileSize(mode: TailLogMode): Promise<number | null>;
+  /** The tail window of `mode`'s log file, as `readAgentFileWindow` reads it. */
+  readWindow(mode: TailLogMode, request: PaneWindowRequest): Promise<LogWindow>;
+  /** `parseDenials` over the whole agent.log. */
+  denials(): Promise<PaneDenials>;
+}
+
+/** A command's display text, as the DIFF and STATUS panes show it. */
+function commandText(result: { stdout: string; stderr: string }): string {
+  return result.stdout || result.stderr || "(no output)";
+}
+
+/** A local agent's reader: exactly the calls its loaders made before readers existed. `key` is its full id. */
+export function localPaneReader(agent: Agent, key: string): PaneReader {
+  return {
+    key,
+    diff: async () => commandText(await diffAgent(agent)),
+    status: async () => commandText(await statusAgent(agent)),
+    fileSize: (mode) => statAgentFileSize(agent, TAIL_LOG_SLOTS[mode].fileName),
+    readWindow: (mode, request) => readAgentFileWindow(agent, TAIL_LOG_SLOTS[mode].fileName, request),
+    denials: async () => ({ entries: parseDenials(await readAgentLog(agent)), counts: null }),
+  };
+}
+
+/** A failed read's reason, drawn in red where the mode had nothing to show (RemotePrompt's rule). */
+function readFailure(err: unknown, fallback: string): string[] {
+  const reason = err instanceof Error ? err.message : String(err);
+  return [`${RED}${reason || fallback}${RESET}`];
 }
 
 /** Escape a string for use in a RegExp */
@@ -187,6 +249,10 @@ export class RightPaneComponent implements Component {
   proxyLogLoading = false;
   promptContent: string[] | null = null;
   denialsContent: DenialEntry[] | null = null;
+  /** The whole log's counts when denialsContent may be only its newest entries (PaneDenials); null: count denialsContent. */
+  denialsCounts: PaneDenials["counts"] = null;
+  /** A failed DENIALS read's reason, in red, shown only while denialsContent is null. */
+  denialsError: string[] | null = null;
   denialsLoading = false;
   loadedDenialsLog: { agentKey: string; fileSize: number } | null = null;
   private denialsRowsCache: { content: string; width: number; rows: string[] } | null = null;
@@ -247,7 +313,8 @@ export class RightPaneComponent implements Component {
 
   /**
    * The selected remote agent row (SPEC §20.5); `agent` is then null. The
-   * dashboard fills `promptContent` from the peer, and QUESTIONS lists its questions.
+   * agent modes draw it as they draw `agent`, from what its reader (PaneCtx)
+   * or the dashboard's RemotePrompt fills in, and QUESTIONS lists its questions.
    */
   remoteAgent: Extract<RemoteEntry, { kind: "remote-agent" }> | null = null;
 
@@ -351,30 +418,35 @@ export class RightPaneComponent implements Component {
       }
     }
 
+    // A local or a remote agent: the agent modes draw either one with the same code (plan Phase 8).
+    const hasAgent = this.agent !== null || this.remoteAgent !== null;
     switch (this.mode) {
       case "AGENT LOG":
       case "WATCHDOG LOG":
       case "PROXY LOG": {
         const slot = TAIL_LOG_SLOTS[this.mode];
         this.content = this[slot.contentKey]
-          ?? (this.agent
+          ?? (hasAgent
             ? [`${DIM}Loading ${slot.fileName}...${RESET}`]
             : [`${DIM}No agent selected${RESET}`]);
         break;
       }
       case "INITIAL PROMPT":
-        if (!this.agent && !this.remoteAgent) { this.content = [`${DIM}No agent selected${RESET}`]; }
+        if (!hasAgent) { this.content = [`${DIM}No agent selected${RESET}`]; }
         else if (this.promptContent) { this.content = [`${BOLD}Prompt:${RESET}`, "", ...this.promptContent]; }
         else { this.content = [`${DIM}Loading prompt.txt...${RESET}`]; }
         break;
       case "DENIALS":
-        if (!this.agent) { this.content = [`${DIM}No agent selected${RESET}`]; }
-        else if (!this.denialsContent) { this.content = [`${DIM}Loading denials...${RESET}`]; }
+        if (!hasAgent) { this.content = [`${DIM}No agent selected${RESET}`]; }
+        else if (!this.denialsContent) { this.content = this.denialsError ?? [`${DIM}Loading denials...${RESET}`]; }
         else {
           const denials = this.denialsContent;
-          const alerts = denials.filter(d => /^\[[^\]]+\] \[SandboxCollector\]/.test(d.line)).length;
-          this.content = [`${DIM}${denials.length - alerts} denial(s)${alerts ? `, ${alerts} collector alert(s)` : ""}${RESET}`];
-          if (denials.length === 0) { this.content.push(`${DIM}No denials found${RESET}`); }
+          // The header counts the whole log: a remote reply's counts, else this list's.
+          const total = this.denialsCounts?.total ?? denials.length;
+          const alerts = this.denialsCounts?.alerts ?? denials.filter(d => /^\[[^\]]+\] \[SandboxCollector\]/.test(d.line)).length;
+          this.content = [`${DIM}${total - alerts} denial(s)${alerts ? `, ${alerts} collector alert(s)` : ""}${RESET}`];
+          if (denials.length < total) this.content.push(`${DIM}Showing the newest ${denials.length} of ${total}${RESET}`);
+          if (total === 0) { this.content.push(`${DIM}No denials found${RESET}`); }
           else { for (const d of denials) {
             const stripped = formatSandboxDisplay(d.line.replace(/^\[.*?\] /, ""));
             this.content.push(`${DIM}[${d.timestamp}]${RESET} ${stripped}`);
@@ -409,13 +481,13 @@ export class RightPaneComponent implements Component {
         break;
       }
       case "DIFF":
-        if (!this.agent) { this.content = [`${DIM}No agent selected${RESET}`]; }
+        if (!hasAgent) { this.content = [`${DIM}No agent selected${RESET}`]; }
         else if (this.diffLoading) { this.content = [`${DIM}Loading diff...${RESET}`]; }
         else if (this.diffContent) { this.content = this.diffContent; }
         else { this.content = [`${DIM}Loading diff...${RESET}`]; }
         break;
       case "STATUS":
-        if (!this.agent) { this.content = [`${DIM}No agent selected${RESET}`]; }
+        if (!hasAgent) { this.content = [`${DIM}No agent selected${RESET}`]; }
         else if (this.statusLoading) { this.content = [`${DIM}Loading status...${RESET}`]; }
         else if (this.statusContent) { this.content = this.statusContent; }
         else { this.content = [`${DIM}Loading status...${RESET}`]; }
@@ -736,6 +808,20 @@ export interface PaneCtx {
   currentAgentKey: string | null;
   tui: { requestRender(): void } | null;
   setQuestionsFocused(value: boolean): void;
+  /**
+   * The selection's reader: a local agent's, a remote agent's, or null, which
+   * reads nothing (a remote agent while a dialog is open or the expanded tree
+   * shows). The dashboard always sets it; left out, the selected local agent's
+   * reader is used.
+   */
+  readonly paneReader?: PaneReader | null;
+}
+
+/** The reader the selection's loads go through (PaneCtx.paneReader). */
+function selectedPaneReader(ctx: PaneCtx): PaneReader | null {
+  if (ctx.paneReader !== undefined) return ctx.paneReader;
+  const agent = ctx.agentTree.selectedAgent;
+  return agent ? localPaneReader(agent, ctx.agentTree.agentKey(agent)) : null;
 }
 
 export function cyclePaneMode(ctx: PaneCtx, delta: number) {
@@ -773,21 +859,28 @@ export function jumpToMode(ctx: PaneCtx, mode: PaneMode, forceRefresh = false) {
 }
 
 export function triggerAsyncLoadIfNeeded(ctx: PaneCtx, forceRefresh = false) {
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
+  const reader = selectedPaneReader(ctx);
+  if (!reader) return;
   const mode = PANE_MODES[ctx.modeIndex]!;
   if (mode === "DIFF" && (forceRefresh || (!ctx.rightPane.diffContent && !ctx.rightPane.diffLoading))) {
-    loadDiff(ctx, agent, forceRefresh);
+    void loadDiffFrom(ctx, reader, forceRefresh);
   } else if (mode === "STATUS" && (forceRefresh || (!ctx.rightPane.statusContent && !ctx.rightPane.statusLoading))) {
-    loadStatus(ctx, agent, forceRefresh);
+    void loadStatusFrom(ctx, reader, forceRefresh);
   } else if (mode === "DENIALS") {
-    loadDenials(ctx, agent, forceRefresh);
+    void loadDenialsFrom(ctx, reader, forceRefresh);
   } else if (mode === "WATCHDOG LOG" || mode === "PROXY LOG") {
     // Entering the mode, selection changes and every dashboard sync land here;
     // the stat-based cache in loadTailLog makes repeat calls free until the
-    // log grows (same live-growth path as DENIALS). AGENT LOG is loaded
-    // directly on selection change instead.
-    loadTailLog(ctx, agent, mode);
+    // log grows (same live-growth path as DENIALS).
+    void loadTailLogFrom(ctx, reader, mode);
+  } else if (mode === "AGENT LOG" && ctx.rightPane.agentLogContent === null && reader.key === ctx.currentAgentKey) {
+    // AGENT LOG does not follow growth: a local agent's is loaded directly on
+    // selection change (in flight by the time this runs, so this call returns
+    // at its loading guard). A remote agent's is read only while it shows, so
+    // its selection-change load waits for the mode to show. A mode jump made
+    // while the selection is still changing (its key not yet current) waits
+    // for that change.
+    void loadTailLogFrom(ctx, reader, "AGENT LOG");
   }
 }
 
@@ -841,7 +934,16 @@ export function loadAgentLog(ctx: PaneCtx, agent: Agent): Promise<void> {
  * the read when the mode's cached window still covers the view (see
  * logCacheCovers). Writes only that mode's own slot fields (TAIL_LOG_SLOTS).
  */
-export async function loadTailLog(ctx: PaneCtx, agent: Agent, mode: TailLogMode) {
+export function loadTailLog(ctx: PaneCtx, agent: Agent, mode: TailLogMode): Promise<void> {
+  return loadTailLogFrom(ctx, localPaneReader(agent, ctx.agentTree.agentKey(agent)), mode);
+}
+
+/**
+ * loadTailLog against any reader. A failed read keeps what the mode shows;
+ * with nothing shown yet, the mode shows the reason in red. Nothing is
+ * cached then, so the next load reads again.
+ */
+export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: TailLogMode): Promise<void> {
   const slot = TAIL_LOG_SLOTS[mode];
   // Avoid concurrent reads stomping on each other. Set the guard
   // synchronously BEFORE the stat — otherwise two callers can both pass the
@@ -851,7 +953,7 @@ export async function loadTailLog(ctx: PaneCtx, agent: Agent, mode: TailLogMode)
 
   // Capture the agent's full id we started with so a stale finally can detect
   // that a newer load owns the flag and decline to clear it.
-  const startedForAgentKey = ctx.agentTree.agentKey(agent);
+  const startedForAgentKey = reader.key;
 
   try {
     const displayHeight = Math.max(1, ctx.rightPane.displayHeight);
@@ -860,7 +962,7 @@ export async function loadTailLog(ctx: PaneCtx, agent: Agent, mode: TailLogMode)
 
     // Stat the file before deciding on cache coverage so growing logs from
     // active agents trigger a re-read instead of being served stale forever.
-    const currentFileSize = await statAgentFileSize(agent, slot.fileName);
+    const currentFileSize = await reader.fileSize(mode);
     if (ctx.currentAgentKey !== startedForAgentKey) return;
 
     // Cache hit: the loaded window already covers the visible area for this agent.
@@ -868,7 +970,7 @@ export async function loadTailLog(ctx: PaneCtx, agent: Agent, mode: TailLogMode)
       return;
     }
 
-    const window = await readAgentFileWindow(agent, slot.fileName, {
+    const window = await reader.readWindow(mode, {
       rows: displayHeight,
       scrollOffset,
       bufferRows,
@@ -889,6 +991,12 @@ export async function loadTailLog(ctx: PaneCtx, agent: Agent, mode: TailLogMode)
     };
     ctx.rightPane.updateContent();
     ctx.tui?.requestRender();
+  } catch (err) {
+    if (ctx.currentAgentKey === startedForAgentKey && ctx.rightPane[slot.contentKey] === null) {
+      ctx.rightPane[slot.contentKey] = readFailure(err, `${slot.fileName} read failed`);
+      ctx.rightPane.updateContent();
+      ctx.tui?.requestRender();
+    }
   } finally {
     // Only clear the loading flag if this load is still the active one for
     // the currently-selected agent — otherwise leave it alone so we don't
@@ -903,17 +1011,25 @@ export async function loadTailLog(ctx: PaneCtx, agent: Agent, mode: TailLogMode)
  * Load DENIALS for the entire agent.log. Unlike AGENT LOG this needs the full
  * file so the all-time denial count is correct.
  */
-export async function loadDenials(ctx: PaneCtx, agent: Agent, forceRefresh = false) {
+export function loadDenials(ctx: PaneCtx, agent: Agent, forceRefresh = false): Promise<void> {
+  return loadDenialsFrom(ctx, localPaneReader(agent, ctx.agentTree.agentKey(agent)), forceRefresh);
+}
+
+/**
+ * loadDenials against any reader. A failed read keeps the list it shows; with
+ * none shown yet, the mode shows the reason in red.
+ */
+export async function loadDenialsFrom(ctx: PaneCtx, reader: PaneReader, forceRefresh = false): Promise<void> {
   if (ctx.rightPane.denialsLoading) return;
   if (forceRefresh) ctx.rightPane.denialsContent = null;
   // Capture the agent's full id we started with — when we resolve we must NOT
   // touch shared state (denialsLoading) on behalf of a different agent's load,
   // otherwise we'd clobber the new agent's in-flight load flag.
-  const startedForAgentKey = ctx.agentTree.agentKey(agent);
+  const startedForAgentKey = reader.key;
   ctx.rightPane.denialsLoading = true;
   let didRead = false;
   try {
-    const fileSize = await statAgentLogSize(agent);
+    const fileSize = await reader.fileSize("AGENT LOG");
     if (ctx.currentAgentKey !== startedForAgentKey) return;
     const cached = ctx.rightPane.loadedDenialsLog;
     if (!forceRefresh && ctx.rightPane.denialsContent && fileSize !== null
@@ -921,10 +1037,17 @@ export async function loadDenials(ctx: PaneCtx, agent: Agent, forceRefresh = fal
     didRead = true;
     ctx.rightPane.updateContent();
     ctx.tui?.requestRender();
-    const lines = await readAgentLog(agent);
+    const denials = await reader.denials();
     if (ctx.currentAgentKey === startedForAgentKey) {
-      ctx.rightPane.denialsContent = parseDenials(lines);
+      ctx.rightPane.denialsContent = denials.entries;
+      ctx.rightPane.denialsCounts = denials.counts;
+      ctx.rightPane.denialsError = null;
       ctx.rightPane.loadedDenialsLog = fileSize === null ? null : { agentKey: startedForAgentKey, fileSize };
+    }
+  } catch (err) {
+    if (ctx.currentAgentKey === startedForAgentKey && ctx.rightPane.denialsContent === null) {
+      ctx.rightPane.denialsError = readFailure(err, "Denials read failed");
+      didRead = true;
     }
   } finally {
     // Only clear the loading flag if this load is still the active one for
@@ -950,17 +1073,21 @@ export async function loadAgentPrompt(ctx: PaneCtx, agent: Agent) {
   }
 }
 
-export async function loadDiff(ctx: PaneCtx, agent: Agent, forceRefresh = false) {
+export function loadDiff(ctx: PaneCtx, agent: Agent, forceRefresh = false): Promise<void> {
+  return loadDiffFrom(ctx, localPaneReader(agent, ctx.agentTree.agentKey(agent)), forceRefresh);
+}
+
+/** loadDiff against any reader. */
+export async function loadDiffFrom(ctx: PaneCtx, reader: PaneReader, forceRefresh = false): Promise<void> {
   if (ctx.rightPane.diffLoading) return;
   if (forceRefresh) ctx.rightPane.diffContent = null;
   ctx.rightPane.diffLoading = true;
   ctx.rightPane.updateContent();
   ctx.tui?.requestRender();
-  const key = ctx.agentTree.agentKey(agent);
+  const key = reader.key;
   try {
-    const result = await diffAgent(agent);
+    const output = await reader.diff();
     if (ctx.currentAgentKey === key) {
-      const output = result.stdout || result.stderr || "(no output)";
       ctx.rightPane.diffContent = colorizeDiff(output.split("\n"));
       ctx.rightPane.diffLoading = false;
       ctx.rightPane.updateContent();
@@ -976,17 +1103,21 @@ export async function loadDiff(ctx: PaneCtx, agent: Agent, forceRefresh = false)
   }
 }
 
-export async function loadStatus(ctx: PaneCtx, agent: Agent, forceRefresh = false) {
+export function loadStatus(ctx: PaneCtx, agent: Agent, forceRefresh = false): Promise<void> {
+  return loadStatusFrom(ctx, localPaneReader(agent, ctx.agentTree.agentKey(agent)), forceRefresh);
+}
+
+/** loadStatus against any reader. */
+export async function loadStatusFrom(ctx: PaneCtx, reader: PaneReader, forceRefresh = false): Promise<void> {
   if (ctx.rightPane.statusLoading) return;
   if (forceRefresh) ctx.rightPane.statusContent = null;
   ctx.rightPane.statusLoading = true;
   ctx.rightPane.updateContent();
   ctx.tui?.requestRender();
-  const key = ctx.agentTree.agentKey(agent);
+  const key = reader.key;
   try {
-    const result = await statusAgent(agent);
+    const output = await reader.status();
     if (ctx.currentAgentKey === key) {
-      const output = result.stdout || result.stderr || "(no output)";
       ctx.rightPane.statusContent = output.split("\n");
       ctx.rightPane.statusLoading = false;
       ctx.rightPane.updateContent();

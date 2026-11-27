@@ -55,6 +55,9 @@ export const ALL_CAPABILITIES = [
   "terminal",         // C
   "mark",             // . (favorite an agent, pin a header)
   "clone-here",       // c on a remote-only header
+  // ERRORS' keys: they act on this dashboard's own list, not on the row, so remote agents have them.
+  "clear-errors",     // c in ERRORS
+  "kill-orphans",     // Enter in ERRORS
   // Row actions only local rows have today.
   "nuke",             // !
   "reassign",         // r
@@ -68,8 +71,6 @@ export const ALL_CAPABILITIES = [
   "remove-repo",      // D, and x on a repo header
   "rename-repo",      // r on a repo header
   "fix-health",       // f
-  "clear-errors",     // c in ERRORS
-  "kill-orphans",     // Enter in ERRORS
   // A key that names no action (see the module comment).
   "input",
 ] as const;

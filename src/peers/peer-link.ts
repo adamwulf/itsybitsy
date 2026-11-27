@@ -1358,11 +1358,14 @@ export interface PeerResponderDeps {
    * cut), one log's size and window, and the denials in `agent.log` (the
    * whole log's totals and the newest entries), as the local loaders read
    * them. Each throws for any other agent. The op cleans and caps the result.
+   * `signal` is the connection's: it aborts when the requester disconnects,
+   * and the read then stops its work on this machine (git killed, no other
+   * started, the scan stopped) and throws; nothing is sent.
    */
-  readDiffText?(repo: string, id: string): Promise<AgentTextRead>;
-  readStatus?(repo: string, id: string): Promise<AgentTextRead>;
-  readLog?(repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null): Promise<AgentLogRead>;
-  readDenials?(repo: string, id: string): Promise<PeerDenials>;
+  readDiffText?(repo: string, id: string, signal: AbortSignal): Promise<AgentTextRead>;
+  readStatus?(repo: string, id: string, signal: AbortSignal): Promise<AgentTextRead>;
+  readLog?(repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null, signal: AbortSignal): Promise<AgentLogRead>;
+  readDenials?(repo: string, id: string, signal: AbortSignal): Promise<PeerDenials>;
   /** This machine's name, `ib` version and watch log files, for a `watch-log` request. Without it the request is refused. */
   readWatchLog?(): Promise<{ name: string; version: string; files: WatchLogFile[] }>;
   /** Transfers per peer (transfer-activity.ts): a `watch-log` reply's write is one. */
@@ -1579,6 +1582,8 @@ interface PeerOpContext {
   stillPaired: () => Promise<string | null>;
   /** A handler's own pairing check (`deps.peerName` of the requester): null once it no longer holds. It closes nothing. */
   readPeerName: () => Promise<string | null>;
+  /** The connection's life: aborted once it closes. The right-pane reads stop their work on it. */
+  signal: AbortSignal;
 }
 
 /** An op answered with one reply, or with an error reply when its answer throws. */
@@ -1718,32 +1723,33 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     recheckPairing: true,
   },
   // The right-pane reads (SPEC §20.4 "Agent right-pane reads"). Each runs git
-  // or reads a file, asynchronously, as a capture does.
+  // or reads a file, asynchronously, as a capture does, and stops that work
+  // when the connection closes.
   "agent-diff-text": {
-    answer: async (request, { deps }) => {
+    answer: async (request, { deps, signal }) => {
       const { repo, id } = agentTarget(request);
       if (!deps.readDiffText) throw new Error("Remote diff text is unavailable");
-      return encodeTopText("agent-diff-text", await deps.readDiffText(repo, id));
+      return encodeTopText("agent-diff-text", await deps.readDiffText(repo, id, signal));
     },
     errorReason: cleanRemoteText,
     recheckPairing: true,
   },
   "agent-status": {
-    answer: async (request, { deps }) => {
+    answer: async (request, { deps, signal }) => {
       const { repo, id } = agentTarget(request);
       if (!deps.readStatus) throw new Error("Remote status is unavailable");
-      return encodeTopText("agent-status", await deps.readStatus(repo, id));
+      return encodeTopText("agent-status", await deps.readStatus(repo, id, signal));
     },
     errorReason: cleanRemoteText,
     recheckPairing: true,
   },
   "agent-log": {
-    answer: async (request, { deps }) => {
+    answer: async (request, { deps, signal }) => {
       const { repo, id } = agentTarget(request);
       const file = logFile(request);
       const window = logWindow(request);
       if (!deps.readLog) throw new Error("Remote logs are unavailable");
-      const read = await deps.readLog(repo, id, file, window);
+      const read = await deps.readLog(repo, id, file, window, signal);
       // The dialer requires a window exactly when it asked for one.
       if ((read.window === null) !== (window === null)) throw new Error("Log read failed");
       return encodeLogReply(read, PEER_LOG_FILE_NAMES[file]);
@@ -1752,10 +1758,10 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     recheckPairing: true,
   },
   "agent-denials": {
-    answer: async (request, { deps }) => {
+    answer: async (request, { deps, signal }) => {
       const { repo, id } = agentTarget(request);
       if (!deps.readDenials) throw new Error("Remote denials are unavailable");
-      return encodeDenialsReply(await deps.readDenials(repo, id));
+      return encodeDenialsReply(await deps.readDenials(repo, id, signal));
     },
     errorReason: cleanRemoteText,
     recheckPairing: true,
@@ -1940,7 +1946,7 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
     await sendReply(conn, stream, deps, encodeErrorReply(`unknown op ${JSON.stringify(cleanRemoteText(request.op))}`));
     return;
   }
-  const context: PeerOpContext = { conn, stream, deps, from, peerName, stillPaired, readPeerName: () => deps.peerName(conn.remoteId) };
+  const context: PeerOpContext = { conn, stream, deps, from, peerName, stillPaired, readPeerName: () => deps.peerName(conn.remoteId), signal };
   if ("serve" in op) return op.serve(context);
   let reply: PeerReply;
   let answered = false;
@@ -1953,6 +1959,9 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
     if (line !== undefined) deps.log(line);
     reply = op.errorReply?.(reason, err) ?? encodeErrorReply(reason);
   }
+  // The lookup is bound to the connection's life, so once it closed this
+  // check fails too and nothing is written: an answer cut short by the
+  // disconnect, as a right-pane read stopped by `signal` is, sends nothing.
   if (op.recheckPairing && await deps.peerName(conn.remoteId) === null) {
     closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
     return;

@@ -6,21 +6,21 @@
  * shared rules (pairing re-checks, error cleaning, malformed replies) are in
  * peer-link-helpers.test.ts.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { Subprocess } from "bun";
-import { chmod, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseDenials, readAgentFileWindow, readAgentLog, statAgentFileSize, type Agent, type DenialEntry, type LogWindow } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { diffAgent, diffStatusSpawnCtx, statusAgent } from "../ib-commands";
 import { agentWorktree } from "../runtime-names";
-import { makeAgent } from "../test-utils";
+import { makeAgent, waitFor } from "../test-utils";
 import { runCmd, type SpawnFn, type SpawnResult } from "../types";
 import {
   isCollectorAlert, MAX_PEER_DENIALS, PEER_DENIALS_DEADLINE_MS, PEER_GIT_DEADLINE_MS, PEER_LOG_FILE_NAMES, PEER_LOG_FILES, PEER_LOG_WINDOW_LIMITS,
-  readAgentDenials, readAgentDiffText,
-  readAgentLogWindow, readAgentStatusText, type GitReadBounds, type PeerLogFile, type PeerLogWindowRequest,
+  readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText,
+  type AgentLogRead, type AgentTextRead, type GitReadBounds, type PeerDenials, type PeerLogFile, type PeerLogWindowRequest,
 } from "./agent-reads";
 import { irohAddonLoaderCtx } from "./iroh";
 import {
@@ -39,9 +39,23 @@ beforeEach(() => {
 });
 afterEach(() => irohAddonLoaderCtx.reset());
 
-/** B serves the trusted ALPN with `deps` on its end of a memory link; A's end dials. */
+/**
+ * B serves the trusted ALPN with `deps` on its end of a memory link; A's end
+ * dials. `written` records every write and finish B's responder makes on a
+ * request stream, attempted ones included (after a close they throw).
+ */
 function serve(deps: Partial<PeerResponderDeps>) {
   const link = createMemoryLink(ID_A, ID_B);
+  const written: string[] = [];
+  const acceptBi = link.b.acceptBi.bind(link.b);
+  link.b.acceptBi = async () => {
+    const stream = await acceptBi();
+    const write = stream.write.bind(stream);
+    const finish = stream.finish.bind(stream);
+    stream.write = async bytes => { written.push(new TextDecoder().decode(bytes)); return write(bytes); };
+    stream.finish = async () => { written.push("FIN"); return finish(); };
+    return stream;
+  };
   const done = serveTrustedConnection(link.b, {
     setTimer: createFakeClock().setTimer,
     snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
@@ -51,17 +65,25 @@ function serve(deps: Partial<PeerResponderDeps>) {
   });
   return {
     a: link.a,
+    written,
     close: async () => { link.a.close(PEER_CLOSE.done, "done"); await done; },
   };
+}
+
+/** Send `request` on a new stream of A's end without waiting for its reply (the test then disconnects). */
+async function sendRequest(conn: MemoryConnection, request: unknown): Promise<void> {
+  const stream = await conn.openBi();
+  await stream.writeAll(new TextEncoder().encode(JSON.stringify(request)));
+  await stream.finish();
 }
 
 /** The four readers over `agents`, as `startDashboard` gives them to the responder. */
 function readers(agents: Agent[]): Partial<PeerResponderDeps> {
   return {
-    readDiffText: (repo, id) => readAgentDiffText(agents, repo, id),
-    readStatus: (repo, id) => readAgentStatusText(agents, repo, id),
-    readLog: (repo, id, file, window) => readAgentLogWindow(agents, repo, id, file, window),
-    readDenials: (repo, id) => readAgentDenials(agents, repo, id),
+    readDiffText: (repo, id, signal) => readAgentDiffText(agents, repo, id, { signal }),
+    readStatus: (repo, id, signal) => readAgentStatusText(agents, repo, id, { signal }),
+    readLog: (repo, id, file, window, signal) => readAgentLogWindow(agents, repo, id, file, window, { signal }),
+    readDenials: (repo, id, signal) => readAgentDenials(agents, repo, id, { signal }),
   };
 }
 
@@ -220,11 +242,14 @@ describe("DIFF and STATUS over real git repos", () => {
     return (cmd, opts) => Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", ...opts, env }) as SpawnResult;
   }
 
-  /** The two git reads over `[worker]`, each under `bounds`. */
-  const boundedReaders = (bounds: GitReadBounds): Partial<PeerResponderDeps> => ({
-    readDiffText: (repo, id) => readAgentDiffText([worker], repo, id, bounds),
-    readStatus: (repo, id) => readAgentStatusText([worker], repo, id, bounds),
-  });
+  /** The two git reads over `[worker]`, each under `bounds` and the connection's signal; `reads` gets each read's promise. */
+  function boundedReaders(bounds: GitReadBounds, reads: Promise<AgentTextRead>[] = []): Partial<PeerResponderDeps> {
+    const kept = (read: Promise<AgentTextRead>) => { reads.push(read); return read; };
+    return {
+      readDiffText: (repo, id, signal) => kept(readAgentDiffText([worker], repo, id, { signal, bounds })),
+      readStatus: (repo, id, signal) => kept(readAgentStatusText([worker], repo, id, { signal, bounds })),
+    };
+  }
 
   // DIFF hangs in `git diff`; STATUS in its first `git log`, after its merge-base.
   test.each([["agent-diff-text", "diff", "Agent diff"], ["agent-status", "log", "Agent status"]] as const)(
@@ -241,6 +266,28 @@ describe("DIFF and STATUS over real git repos", () => {
         expect(spawned.map(cmd => cmd[3])).toEqual(["merge-base", sub]);
         await Bun.sleep(100);
         expect(spawned).toHaveLength(2);
+      } finally { await side.close(); }
+    });
+
+  test.each([["agent-diff-text", "diff"], ["agent-status", "log"]] as const)(
+    "%s whose requester disconnects mid-read: git and its helper are stopped and gone, nothing more runs, and nothing is sent", async (op, sub) => {
+      const pidFile = join(root, `${op}-disconnect.pid`);
+      const { spawn, spawned, procs } = standIn(sub, helperGit(pidFile, "sleep 60"));
+      const reads: Promise<AgentTextRead>[] = [];
+      // A deadline far past the test's: only the disconnect stops this read.
+      const side = serve(boundedReaders({ deadlineMs: 60_000, maxBytes: PEER_MAX_REPLY_BYTES, spawn }, reads));
+      try {
+        await sendRequest(side.a, { op, repo: "app", id: "worker" });
+        await waitFor(async () => procs.length === 1 && await Bun.file(pidFile).exists() && (await Bun.file(pidFile).text()).trim() !== "",
+          { message: "the stand-in git and its helper" });
+        side.a.close(PEER_CLOSE.done, "requester gone");
+        // The read gives up only once git and its helper are gone.
+        await expect(reads[0]!).rejects.toThrow("Peer connection closed");
+        expect(procs[0]!.signalCode).toBe("SIGKILL");
+        expect(alive(await helperPid(pidFile))).toBe(false);
+        await Bun.sleep(100);
+        expect(spawned.map(cmd => cmd[3])).toEqual(["merge-base", sub]);
+        expect(side.written).toEqual([]);
       } finally { await side.close(); }
     });
 
@@ -430,6 +477,31 @@ describe("agent-log", () => {
         size: 38,
         window: { lines: ["first", "   indented [31mred[0m", "last", ""], fileSize: 38, atTop: true, isPlaceholder: false, fileState: null },
       });
+    } finally { await side.close(); }
+  });
+
+  test("a log read whose requester disconnects after the open stops before reading a byte, and sends nothing", async () => {
+    await Bun.write(join(dir, "agent.log"), "one\ntwo\n");
+    const opened = Promise.withResolvers<FileHandle>();
+    const release = Promise.withResolvers<void>();
+    const reads: Promise<AgentLogRead>[] = [];
+    const side = serve({ readLog: (repo, id, file, window, signal) => {
+      const read = readAgentLogWindow([agent], repo, id, file, window, { signal, opened: async handle => {
+        opened.resolve(handle);
+        await release.promise;
+      } });
+      reads.push(read);
+      return read;
+    } });
+    try {
+      await sendRequest(side.a, { op: "agent-log", repo: "app", id: "worker", file: "agent-log", window: WINDOW });
+      const readSpy = spyOn(await opened.promise, "read");
+      side.a.close(PEER_CLOSE.done, "requester gone");
+      release.resolve();
+      await expect(reads[0]!).rejects.toThrow("Peer connection closed");
+      expect(readSpy).not.toHaveBeenCalled();
+      await Bun.sleep(50);
+      expect(side.written).toEqual([]);
     } finally { await side.close(); }
   });
 
@@ -657,6 +729,37 @@ describe("agent-denials", () => {
     try {
       expect(decode(await rawRequest(side.a, { op: "agent-denials", repo: "app", id: "worker" })))
         .toEqual({ op: "error", reason: "Agent denials scan took longer than 0.02 s" });
+    } finally { await side.close(); }
+  });
+
+  test("a scan whose requester disconnects mid-scan stops at its next chunk, closes the log, and sends nothing", async () => {
+    await Bun.write(join(dir, "agent.log"), "[2026-11-27 09:00:00] [PreToolUse] Permission denied: Bash ls\n".repeat(40_000));
+    // 16 bytes at a time, 2.4 MB take seconds; the deadline is far past the test's.
+    const bounds = { deadlineMs: 60_000, chunkBytes: 16, maxEntries: MAX_PEER_DENIALS, maxBytes: PEER_MAX_REPLY_BYTES };
+    let readSpy: { mock: { calls: unknown[] } } | undefined;
+    let closed = false;
+    const reads: Promise<PeerDenials>[] = [];
+    const side = serve({ readDenials: (repo, id, signal) => {
+      const read = readAgentDenials([agent], repo, id, { signal, bounds, opened: handle => {
+        readSpy = spyOn(handle, "read");
+        const close = handle.close.bind(handle);
+        handle.close = async () => { closed = true; return close(); };
+      } });
+      reads.push(read);
+      return read;
+    } });
+    try {
+      await sendRequest(side.a, { op: "agent-denials", repo: "app", id: "worker" });
+      await waitFor(() => (readSpy?.mock.calls.length ?? 0) >= 100, { message: "the scan under way" });
+      side.a.close(PEER_CLOSE.done, "requester gone");
+      await expect(reads[0]!).rejects.toThrow("Peer connection closed");
+      // Stopped, not abandoned: the log is closed and no read follows.
+      expect(closed).toBe(true);
+      const at = readSpy!.mock.calls.length;
+      expect(at).toBeLessThan(10_000);
+      await Bun.sleep(100);
+      expect(readSpy!.mock.calls.length).toBe(at);
+      expect(side.written).toEqual([]);
     } finally { await side.close(); }
   });
 

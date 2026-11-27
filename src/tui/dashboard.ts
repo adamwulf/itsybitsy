@@ -4812,10 +4812,10 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   peerDeps.captureDiff = (repo, id) => captureAgentDiff(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
   peerDeps.readPrompt = (repo, id) => readAgentPromptText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
   // The right-pane reads (SPEC §20.4 "Agent right-pane reads") serve the agents the link reports.
-  peerDeps.readDiffText = (repo, id) => readAgentDiffText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
-  peerDeps.readStatus = (repo, id) => readAgentStatusText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
-  peerDeps.readLog = (repo, id, file, window) => readAgentLogWindow(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, file, window);
-  peerDeps.readDenials = (repo, id) => readAgentDenials(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
+  peerDeps.readDiffText = (repo, id, signal) => readAgentDiffText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
+  peerDeps.readStatus = (repo, id, signal) => readAgentStatusText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
+  peerDeps.readLog = (repo, id, file, window, signal) => readAgentLogWindow(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, file, window, { signal });
+  peerDeps.readDenials = (repo, id, signal) => readAgentDenials(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
   // Remote terminals (SPEC §20.4) attach to the same agents the link reports.
   peerDeps.terminal = localTerminalHost(() => dashboard.watcher?.lastDetectedAgents ?? []);
   const peerService = new PeerService(peerDeps);

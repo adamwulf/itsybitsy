@@ -6,8 +6,9 @@
  * This module holds the shapes both ends share, and the host's readers: what
  * `ib watch` gives the responder, each returning what the local loader has.
  * A peer's request must cost the host bounded work, and the requester's
- * timeout or closed stream stops nothing here, so each reader keeps its own
- * deadline and bounds, and a read failure is an error, not a placeholder.
+ * timeout stops nothing here, so each reader keeps its own deadline and
+ * bounds, and a read failure is an error, not a placeholder. The responder
+ * passes each reader its connection's signal: a disconnect stops the work.
  * The responder's op entries in peer-link.ts clean and cap that for the wire,
  * where they encode it; the dialer side (`request…` in peer-link.ts,
  * `PeerService.fetch…` in service.ts) reads it back.
@@ -174,21 +175,21 @@ async function processGroupGone(pgid: number, ms: number): Promise<void> {
  * group, so stopping it stops what git started too: an external diff, a
  * textconv filter, an fsmonitor hook, a submodule's git. It keeps at most
  * `maxBytes` of each command's stdout and of its stderr: past that it stops
- * reading, kills the group and records `cut`. {@link expire} kills the running
- * command's group and makes every later command fail without starting. Every
- * stop waits for git's exit and then for its group to be gone, the latter at
- * most {@link GIT_GROUP_EXIT_WAIT_MS}.
+ * reading, kills the group and records `cut`. {@link halt} (the deadline, a
+ * disconnect) kills the running command's group and makes every later
+ * command fail without starting. Every stop waits for git's exit and then
+ * for its group to be gone, the latter at most {@link GIT_GROUP_EXIT_WAIT_MS}.
  */
 class BoundedGit {
   cut = false;
-  expired = false;
+  halted = false;
   /** Stops the running command: its group killed, its streams cancelled, git reaped and the group gone. */
   private running: (() => Promise<void>) | null = null;
 
   constructor(private readonly maxBytes: number, private readonly spawn: SpawnFn) {}
 
   readonly run: DiffStatusRunner = async cmd => {
-    if (this.expired) throw new Error("The read's deadline passed");
+    if (this.halted) throw new Error("The read was stopped");
     const proc = this.spawn(cmd, { stdout: "pipe", stderr: "pipe", detached: true });
     const readers = [proc.stdout?.getReader(), proc.stderr?.getReader()];
     let stopping: Promise<void> | undefined;
@@ -209,7 +210,7 @@ class BoundedGit {
       // A command stopped at the cap: its group is gone before the read goes on.
       await stopping;
       const exitCode = await proc.exited;
-      if (this.expired) throw new Error("The read's deadline passed");
+      if (this.halted) throw new Error("The read was stopped");
       return { stdout: stdout!.trim(), stderr: stderr!.trim(), exitCode };
     } finally {
       this.running = null;
@@ -221,8 +222,8 @@ class BoundedGit {
    * marks the read cut. A stopped command's output is kept only up to its
    * last line break: the stream that went over the cap, and the other one,
    * which the stop cancels while it may still be open (the other stream's
-   * cap, the deadline). So a cut command's outputs end on a whole line
-   * wherever they sit in the pane's text.
+   * cap, a halt). So a cut command's outputs end on a whole line wherever
+   * they sit in the pane's text.
    */
   private async collect(reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> } | undefined, stop: () => unknown,
     stopped: () => boolean): Promise<string> {
@@ -249,67 +250,85 @@ class BoundedGit {
     return stopped() ? wholeLines(all) : new TextDecoder().decode(all);
   }
 
-  /** The deadline: no command starts after this, and the running one's group is killed and gone. */
-  async expire(): Promise<void> {
-    this.expired = true;
+  /** The deadline or a disconnect: no command starts after this, and the running one's group is killed and gone. */
+  async halt(): Promise<void> {
+    this.halted = true;
     await this.running?.();
   }
 }
 
+/** What a host read takes besides its target. */
+export interface HostReadOptions {
+  /** The connection's signal (`PeerOpContext.signal`): its abort, a disconnect, stops the read. */
+  signal?: AbortSignal;
+}
+
+/** What a host DIFF or STATUS read takes besides its target. */
+export interface GitReadOptions extends HostReadOptions {
+  /** The read's bounds: {@link GIT_READ_BOUNDS} when unset. */
+  bounds?: GitReadBounds;
+}
+
 /**
  * `read` with a {@link BoundedGit} runner under `bounds`, as the pane's text:
- * the output, else the error, else `(no output)`. At the deadline the running
- * git's group is killed and gone and the read refused, whatever it has so far.
+ * the output, else the error, else `(no output)`. At the deadline, and when
+ * `signal` aborts (the requester disconnected), the read halts: the running
+ * git's group is killed and gone, no other command starts, and the read is
+ * refused, whatever it has so far: with the deadline's text, or with the
+ * signal's reason, which the responder answers with nothing.
  */
-async function readBoundedGitText(what: "diff" | "status", bounds: GitReadBounds,
+async function readBoundedGitText(what: "diff" | "status", bounds: GitReadBounds, signal: AbortSignal | undefined,
   read: (run: DiffStatusRunner) => Promise<IbCommandResult>): Promise<AgentTextRead> {
+  signal?.throwIfAborted();
   const git = new BoundedGit(bounds.maxBytes, bounds.spawn ?? diffStatusSpawnCtx.runner);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      void git.expire().catch(() => {}).then(() => reject(new Error(`Agent ${what} took longer than ${bounds.deadlineMs / 1000} s`)));
-    }, bounds.deadlineMs);
-  });
-  deadline.catch(() => {});
+  const halted = Promise.withResolvers<never>();
+  halted.promise.catch(() => {});
+  /** Halt the read, then refuse it with `reason` once the running git's group is gone. The first reason wins. */
+  const halt = (reason: unknown) => { void git.halt().catch(() => {}).then(() => halted.reject(reason)); };
+  const timer = setTimeout(() => halt(new Error(`Agent ${what} took longer than ${bounds.deadlineMs / 1000} s`)), bounds.deadlineMs);
+  const disconnected = () => halt(signal!.reason);
+  signal?.addEventListener("abort", disconnected, { once: true });
   const work = read(git.run);
   try {
-    const result = await Promise.race([work, deadline]);
+    const result = await Promise.race([work, halted.promise]);
     return { text: result.stdout || result.stderr || "(no output)", cut: git.cut };
   } catch (err) {
-    // The command the deadline killed fails the read first: the refusal is
-    // still the deadline's, given once that git is reaped.
-    if (git.expired) await deadline;
+    // The command a halt killed fails the read first: the refusal is still
+    // the halt's, given once that git's group is gone.
+    if (git.halted) await halted.promise;
     throw err;
   } finally {
     clearTimeout(timer);
-    // Past the deadline the read is abandoned: its own failure is not the reply.
+    signal?.removeEventListener("abort", disconnected);
+    // A halted read is abandoned: its own failure is not the reply.
     work.catch(() => {});
   }
 }
 
 /**
  * What the local DIFF pane shows, before its colors: `diffAgent`'s output,
- * else its error, else `(no output)`. Its git runs under `bounds`: one
- * deadline for the read, each output kept up to the reply cap. Its `git diff`
- * is git's own patch (`builtinDiff`: no external diff, no textconv), which is
- * the local pane's text unless the host's git config names such a program.
+ * else its error, else `(no output)`. Its git runs under `options.bounds`:
+ * one deadline for the read, each output kept up to the reply cap; and
+ * `options.signal` halts it. Its `git diff` is git's own patch
+ * (`builtinDiff`: no external diff, no textconv), which is the local pane's
+ * text unless the host's git config names such a program.
  */
 export async function readAgentDiffText(agents: readonly Agent[], repo: string, id: string,
-  bounds: GitReadBounds = GIT_READ_BOUNDS): Promise<AgentTextRead> {
+  options: GitReadOptions = {}): Promise<AgentTextRead> {
   const agent = findSharedAgent(agents, repo, id);
-  return readBoundedGitText("diff", bounds, run => diffAgent(agent, { run, builtinDiff: true }));
+  return readBoundedGitText("diff", options.bounds ?? GIT_READ_BOUNDS, options.signal, run => diffAgent(agent, { run, builtinDiff: true }));
 }
 
 /**
  * What the local STATUS pane shows: `statusAgent`'s output, else its error,
- * else `(no output)`, its git under `bounds` and its `git diff`s built in, as
- * DIFF's. Those are `--stat`, `--numstat` and `--name-status`, which run no
- * external diff or textconv anyway, so the text is the local pane's.
+ * else `(no output)`, its git under `options` and its `git diff`s built in,
+ * as DIFF's. Those are `--stat`, `--numstat` and `--name-status`, which run
+ * no external diff or textconv anyway, so the text is the local pane's.
  */
 export async function readAgentStatusText(agents: readonly Agent[], repo: string, id: string,
-  bounds: GitReadBounds = GIT_READ_BOUNDS): Promise<AgentTextRead> {
+  options: GitReadOptions = {}): Promise<AgentTextRead> {
   const agent = findSharedAgent(agents, repo, id);
-  return readBoundedGitText("status", bounds, run => statusAgent(agent, { run, builtinDiff: true }));
+  return readBoundedGitText("status", options.bounds ?? GIT_READ_BOUNDS, options.signal, run => statusAgent(agent, { run, builtinDiff: true }));
 }
 
 /** One of the agent's logs as the local tail-log loader reads it: the file's size, and the window when asked for. */
@@ -332,7 +351,7 @@ function readFailure(fileName: string, err: unknown): Error {
 export type OpenedHook = (handle: FileHandle) => void | Promise<void>;
 
 /** What a host log read takes besides its target. */
-export interface LogReadOptions {
+export interface LogReadOptions extends HostReadOptions {
   opened?: OpenedHook;
 }
 
@@ -368,12 +387,14 @@ async function openAgentFile(agent: Agent, fileName: string): Promise<{ handle: 
 /**
  * Bytes [start, end) of `handle` as UTF-8 text, decoded as `Bun.file().text()`
  * does (a leading BOM dropped, a bad byte U+FFFD), {@link WINDOW_READ_CHUNK_BYTES}
- * at a time. Fewer when the file has shrunk since its fstat.
+ * at a time. Fewer when the file has shrunk since its fstat. It stops before
+ * its next read once `signal` aborts.
  */
-async function readRangeText(handle: FileHandle, start: number, end: number): Promise<string> {
+async function readRangeText(handle: FileHandle, start: number, end: number, signal?: AbortSignal): Promise<string> {
   const bytes = Buffer.allocUnsafe(Math.max(0, end - start));
   let filled = 0;
   while (filled < bytes.length) {
+    signal?.throwIfAborted();
     const { bytesRead } = await handle.read(bytes, filled, Math.min(WINDOW_READ_CHUNK_BYTES, bytes.length - filled), start + filled);
     if (bytesRead === 0) break;
     filled += bytesRead;
@@ -389,23 +410,30 @@ async function readRangeText(handle: FileHandle, start: number, end: number): Pr
  * symlink). A missing or empty file is the local placeholder. Unlike the
  * local loader's, any other failure to open or read the file throws, a
  * symlink and a file that is not a regular one included, so the peer gets an
- * error reply and not a placeholder that reads as content.
+ * error reply and not a placeholder that reads as content. Once
+ * `options.signal` aborts (the requester disconnected) the read stops before
+ * its next step and throws the signal's reason, which gets no reply.
  */
 export async function readAgentLogWindow(agents: readonly Agent[], repo: string, id: string, file: PeerLogFile,
   window: PeerLogWindowRequest | null, options: LogReadOptions = {}): Promise<AgentLogRead> {
   const agent = findSharedAgent(agents, repo, id);
   const fileName = PEER_LOG_FILE_NAMES[file];
+  const { signal } = options;
   try {
+    signal?.throwIfAborted();
     const opened = await openAgentFile(agent, fileName);
     if (!opened) return { size: null, window: window === null ? null : await readLogTail(fileName, window, null, async () => "") };
     try {
       await options.opened?.(opened.handle);
-      const read = (start: number, end: number) => readRangeText(opened.handle, start, end);
+      signal?.throwIfAborted();
+      const read = (start: number, end: number) => readRangeText(opened.handle, start, end, signal);
       return { size: opened.size, window: window === null ? null : await readLogTail(fileName, window, opened.size, read) };
     } finally {
       await opened.handle.close();
     }
   } catch (err) {
+    // A disconnect is not a read failure.
+    if (signal?.aborted) throw signal.reason;
     throw readFailure(fileName, err);
   }
 }
@@ -506,15 +534,16 @@ class DenialTally {
 /**
  * Every denial in the open `agent.log` (`size` bytes, as it stood at its
  * fstat), read `chunkBytes` at a time through a streaming UTF-8 decoder,
- * lines carried across chunks. It stops at its next chunk once `scan.stopped`.
+ * lines carried across chunks. Once `stop` aborts (the deadline, a
+ * disconnect) it stops at its next chunk and throws the abort's reason.
  */
-async function scanDenials(handle: FileHandle, size: number, bounds: DenialScanBounds, scan: { stopped: boolean }): Promise<PeerDenials> {
+async function scanDenials(handle: FileHandle, size: number, bounds: DenialScanBounds, stop: AbortSignal): Promise<PeerDenials> {
   const tally = new DenialTally(bounds.maxEntries, bounds.maxBytes);
   const decoder = new TextDecoder();
   const chunk = Buffer.allocUnsafe(bounds.chunkBytes);
   let left = size;
   while (left > 0) {
-    if (scan.stopped) throw new Error("The scan's deadline passed");
+    stop.throwIfAborted();
     const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, left), null);
     if (bytesRead === 0) break;
     left -= bytesRead;
@@ -538,36 +567,41 @@ export interface DenialReadOptions extends LogReadOptions {
  * memory stay bounded however long the log is: `total` and `alerts` count
  * every entry, and `denials` keeps the newest within the bounds. A missing
  * log has no denials. Any other open or read failure throws, and so does a
- * scan past the deadline, which is never answered with partial totals.
+ * scan past the deadline, which is never answered with partial totals. Once
+ * `options.signal` aborts (the requester disconnected) the scan stops at its
+ * next chunk, closes the log and throws the signal's reason, which gets no
+ * reply.
  */
 export async function readAgentDenials(agents: readonly Agent[], repo: string, id: string,
   options: DenialReadOptions = {}): Promise<PeerDenials> {
   const agent = findSharedAgent(agents, repo, id);
   const bounds = options.bounds ?? DENIAL_SCAN_BOUNDS;
-  const scan = { stopped: false };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      scan.stopped = true;
-      reject(new Error(`Agent denials scan took longer than ${bounds.deadlineMs / 1000} s`));
-    }, bounds.deadlineMs);
-  });
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(new Error(`Agent denials scan took longer than ${bounds.deadlineMs / 1000} s`)), bounds.deadlineMs);
+  // The deadline's refusal goes out at once; the scan stops at its next chunk.
+  const timedOut = new Promise<never>((_, reject) => deadline.signal.addEventListener("abort", () => reject(deadline.signal.reason), { once: true }));
+  timedOut.catch(() => {});
+  /** The deadline or a disconnect, whichever comes first, with its reason. */
+  const stop = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
   const work = (async () => {
     try {
+      stop.throwIfAborted();
       const opened = await openAgentFile(agent, "agent.log");
       if (!opened) return { total: 0, alerts: 0, denials: [] };
       try {
         await options.opened?.(opened.handle);
-        return await scanDenials(opened.handle, opened.size, bounds, scan);
+        return await scanDenials(opened.handle, opened.size, bounds, stop);
       } finally {
         await opened.handle.close();
       }
     } catch (err) {
+      // A stopped scan is not a read failure.
+      if (stop.aborted) throw stop.reason;
       throw readFailure("agent.log", err);
     }
   })();
   try {
-    return await Promise.race([work, deadline]);
+    return await Promise.race([work, timedOut]);
   } finally {
     clearTimeout(timer);
     // Past the deadline the scan is abandoned: its own failure is not the reply.

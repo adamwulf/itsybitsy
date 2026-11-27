@@ -13,6 +13,8 @@ import {
 } from "./agent-tree";
 import { isRunningState, isVisibleUnderRunningFilter, buildAgentTree, flattenAgentTree, type Agent, type FlatEntry, type RemoteEntry } from "../agents";
 import { decodeAgentsReply, type RemoteAgent } from "../peers/peer-link";
+import type { PeerLinkState } from "../peers/poller";
+import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { getStateColors } from "./color-scheme";
 import { DIM, ITALIC, RED, RESET, REVERSE, YELLOW } from "./colors";
 import { visibleWidth } from "@mariozechner/pi-tui";
@@ -2307,4 +2309,404 @@ test("archived rows in a hand-built flat list never enter the tree, so they pass
   tree.setFavoritesOnly(true);
   expect(ids()).toEqual([]);
   expect(tree.render(60).join("\n")).toContain("No favorites — press . on an agent");
+});
+
+// Plan Phase 11: the local tree follows SPEC §20.5's one nesting rule, as the
+// remote tree did. Every fixture runs the production pipeline,
+// flattenAgentTree(buildAgentTree(...)) and setPeerLinks, over a three- and a
+// two-agent manager cycle, a self-managed agent, and a repo coordinator's
+// children and grandchild, locally and on a peer.
+describe("manager cycles, self managers and repo coordinators through the production pipeline", () => {
+  const PEER_ID = "a1".repeat(32);
+  type Shape = { id: string; manager: string | null; state: string; type?: string };
+  // Spawned in this order, one second apart. Drawn: cyc-a → cyc-c → cyc-b,
+  // pair-p → pair-q, self-mgr → self-kid; coord is hidden and its children
+  // sit at the root. Under running-only the stopped managers above cyc-b,
+  // self-kid and coord-grandkid stay; the pair and coord-kid2 hide.
+  const SHAPES: Shape[] = [
+    { id: "cyc-a", manager: "cyc-b", state: "stopped" }, { id: "cyc-b", manager: "cyc-c", state: "running" },
+    { id: "cyc-c", manager: "cyc-a", state: "stopped" },
+    { id: "pair-p", manager: "pair-q", state: "stopped" }, { id: "pair-q", manager: "pair-p", state: "stopped" },
+    { id: "self-mgr", manager: "self-mgr", state: "stopped" }, { id: "self-kid", manager: "self-mgr", state: "waiting" },
+    { id: "coord", manager: null, state: "running", type: REPO_COORDINATOR_TYPE },
+    { id: "coord-kid", manager: "coord", state: "stopped" }, { id: "coord-grandkid", manager: "coord-kid", state: "running" },
+    { id: "coord-kid2", manager: "coord", state: "stopped" },
+  ];
+  const REPOS = ["alpha", "beta", "gamma"].map((name) => ({ name, path: `/repos/${name}` }));
+
+  function localOf(shape: Shape, epoch: number, repo = "alpha"): Agent {
+    const agent = makeAgent(shape.id, shape.state, { repoName: repo, repoPath: `/repos/${repo}` });
+    agent.meta = { ...agent.meta, manager: shape.manager, created_epoch: epoch, ...(shape.type ? { agentType: shape.type } : {}) };
+    return agent;
+  }
+  /** Fresh local agents: the shapes (and `extra`) in alpha, a running `solo` in beta; gamma is empty. */
+  const localAgents = (extra: Shape[] = []): Agent[] =>
+    [...[...SHAPES, ...extra].map((shape, i) => localOf(shape, 1 + i)), localOf({ id: "solo", manager: null, state: "running" }, 50, "beta")];
+  const remoteOf = (shape: Shape, createdEpoch: number, repo = "alpha"): RemoteAgent => ({ id: shape.id, nickname: null,
+    repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, state: shape.state, agentType: shape.type ?? "worker",
+    manager: shape.manager, createdEpoch, model: null, icon: "⚙", summary: "" });
+  /** Fresh remote agents: the same shapes (and `extra`) in alpha, spawned after every local agent. */
+  const remoteAgents = (extra: Shape[] = []): RemoteAgent[] => [...SHAPES, ...extra].map((shape, i) => remoteOf(shape, 101 + i));
+  const peer = (agents: RemoteAgent[], repos = ["alpha"]): PeerLinkState => ({ id: PEER_ID, name: "Laptop", connected: true,
+    connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, agents, questions: [],
+    repos: repos.map((name) => ({ registryName: name, displayName: name, remoteUrl: null, relPath: null })) });
+  /** Republish the local list, as the watcher does, from these agents. */
+  const publish = (tree: AgentTreeComponent, agents: Agent[] = localAgents()): void =>
+    tree.setFlatList(flattenAgentTree(buildAgentTree(agents), REPOS));
+  function makeTree(withPeer = false): AgentTreeComponent {
+    const tree = new AgentTreeComponent();
+    tree.machineName = "studio";
+    publish(tree);
+    if (withPeer) tree.setPeerLinks([peer(remoteAgents())]);
+    return tree;
+  }
+
+  /** The visible rows: `<connector><id>` for a local agent, `<connector>Laptop/<id>` for a remote one, `[<repo>]` for a header. */
+  const rows = (tree: AgentTreeComponent) => tree.visibleList.flatMap((f) =>
+    f.kind === "agent" ? [`${f.connector}${f.agent.id}`]
+      : f.kind === "remote-agent" ? [`${f.connector}${f.peerName}/${f.remote.id}`]
+        : f.kind === "repo-header" || f.kind === "remote-repo-header" ? [`[${f.repoName}]`] : []);
+  /** The selected row, named as `rows` names it without the connector. */
+  const selected = (tree: AgentTreeComponent): string => {
+    const sel = tree.selection;
+    if (sel?.kind === "agent") return sel.agent.id;
+    if (sel?.kind === "remote" && sel.entry.kind === "remote-agent") return `${sel.entry.peerName}/${sel.entry.remote.id}`;
+    return sel?.kind === "repo-header" ? `[${sel.repoName}]` : sel?.kind ?? "none";
+  };
+  /** The same rows drawn for the peer's agents. */
+  const onLaptop = (lines: readonly string[]) => lines.map((line) => (line.startsWith("[") ? line : line.replace(/^([│├└─ ]*)/, "$1Laptop/")));
+
+  const LOCAL_ALL = [
+    "[alpha]",
+    "├── cyc-a", "│   └── cyc-c", "│       └── cyc-b",
+    "├── pair-p", "│   └── pair-q",
+    "├── self-mgr", "│   └── self-kid",
+    "├── coord-kid", "│   └── coord-grandkid",
+    "└── coord-kid2",
+    "[beta]", "└── solo",
+    "[gamma]",
+  ];
+  const LOCAL_RUNNING = [
+    "[alpha]",
+    "├── cyc-a", "│   └── cyc-c", "│       └── cyc-b",
+    "├── self-mgr", "│   └── self-kid",
+    "└── coord-kid", "    └── coord-grandkid",
+    "[beta]", "└── solo",
+  ];
+  const PEER_ALL = [
+    "[alpha]",
+    "├── cyc-a", "│   └── cyc-c", "│       └── cyc-b",
+    "├── pair-p", "│   └── pair-q",
+    "├── self-mgr", "│   └── self-kid",
+    "├── coord-kid", "│   └── coord-grandkid",
+    "├── coord-kid2",
+    "├── Laptop/cyc-a", "│   └── Laptop/cyc-c", "│       └── Laptop/cyc-b",
+    "├── Laptop/pair-p", "│   └── Laptop/pair-q",
+    "├── Laptop/self-mgr", "│   └── Laptop/self-kid",
+    "├── Laptop/coord-kid", "│   └── Laptop/coord-grandkid",
+    "└── Laptop/coord-kid2",
+    "[beta]", "└── solo",
+    "[gamma]",
+  ];
+  const PEER_RUNNING = [
+    "[alpha]",
+    "├── cyc-a", "│   └── cyc-c", "│       └── cyc-b",
+    "├── self-mgr", "│   └── self-kid",
+    "├── coord-kid", "│   └── coord-grandkid",
+    "├── Laptop/cyc-a", "│   └── Laptop/cyc-c", "│       └── Laptop/cyc-b",
+    "├── Laptop/self-mgr", "│   └── Laptop/self-kid",
+    "└── Laptop/coord-kid", "    └── Laptop/coord-grandkid",
+    "[beta]", "└── solo",
+  ];
+
+  test("local cycles, a self-managed agent and a coordinator's children show under every V filter, with their connectors", () => {
+    const tree = makeTree();
+    expect(rows(tree)).toEqual(LOCAL_ALL);
+    tree.setRepoFilter("non-empty");
+    expect(rows(tree)).toEqual(LOCAL_ALL.filter((row) => row !== "[gamma]"));
+    tree.setRepoFilter("running-only");
+    expect(rows(tree)).toEqual(LOCAL_RUNNING);
+  });
+
+  test("the same shapes on a peer show under the shared header after the local trees, under every V filter", () => {
+    const tree = makeTree(true);
+    expect(rows(tree)).toEqual(PEER_ALL);
+    tree.setRepoFilter("non-empty");
+    expect(rows(tree)).toEqual(PEER_ALL.filter((row) => row !== "[gamma]"));
+    tree.setRepoFilter("running-only");
+    expect(rows(tree)).toEqual(PEER_RUNNING);
+  });
+
+  test("Favorites: any member of a cycle shows the whole cycle, and a coordinator's child shows with its own, under every V filter, local and remote", () => {
+    // Per favorite: the Favorites rows, and those rows under running-only.
+    const cycle = ["[alpha]", "└── cyc-a", "    └── cyc-c", "        └── cyc-b"];
+    const pair = ["[alpha]", "└── pair-p", "    └── pair-q"];
+    const cases: { favorite: string; shown: string[]; running: string[] }[] = [
+      ...["cyc-a", "cyc-b", "cyc-c"].map((favorite) => ({ favorite, shown: cycle, running: cycle })),
+      ...["pair-p", "pair-q"].map((favorite) => ({ favorite, shown: pair, running: [] })),
+      { favorite: "self-mgr", shown: ["[alpha]", "└── self-mgr", "    └── self-kid"], running: ["[alpha]", "└── self-mgr", "    └── self-kid"] },
+      { favorite: "self-kid", shown: ["[alpha]", "└── self-kid"], running: ["[alpha]", "└── self-kid"] },
+      { favorite: "coord-kid", shown: ["[alpha]", "└── coord-kid", "    └── coord-grandkid"], running: ["[alpha]", "└── coord-kid", "    └── coord-grandkid"] },
+      { favorite: "coord-grandkid", shown: ["[alpha]", "└── coord-grandkid"], running: ["[alpha]", "└── coord-grandkid"] },
+      { favorite: "coord-kid2", shown: ["[alpha]", "└── coord-kid2"], running: [] },
+    ];
+    for (const machine of ["studio", "Laptop"]) {
+      for (const { favorite, shown, running } of cases) {
+        for (const filter of ["all", "non-empty", "running-only"] as const) {
+          const tree = makeTree(true);
+          tree.toggleFavorite(`${machine}/alpha/${favorite}`);
+          tree.setRepoFilter(filter);
+          tree.setFavoritesOnly(true);
+          const expected = filter === "running-only" ? running : shown;
+          const label = `${machine}/${favorite}, ${filter}`;
+          expect({ label, rows: rows(tree) }).toEqual({ label, rows: machine === "Laptop" ? onLaptop(expected) : expected });
+        }
+      }
+    }
+  });
+
+  test("the selected row shows under every filter: a hidden cycle member, a stopped coordinator's child, a non-favorite, local and remote", () => {
+    // Under running-only the selected pair-q, its manager hidden, takes the pair's place.
+    const tree = makeTree();
+    tree.setRepoFilter("running-only");
+    expect(tree.selectAgentByKey("studio/alpha/pair-q")).toBe(true);
+    expect(rows(tree)).toEqual([...LOCAL_RUNNING.slice(0, 4), "├── pair-q", ...LOCAL_RUNNING.slice(4)]);
+    // Once the selection moves away, it hides again.
+    tree.moveSelection(1);
+    expect(selected(tree)).toBe("self-mgr");
+    expect(rows(tree)).toEqual(LOCAL_RUNNING);
+
+    const favorites = makeTree();
+    favorites.toggleFavorite("studio/alpha/cyc-c");
+    favorites.setFavoritesOnly(true);
+    expect(favorites.selectAgentByKey("studio/alpha/coord-kid2")).toBe(true);
+    expect(rows(favorites)).toEqual(["[alpha]", "├── cyc-a", "│   └── cyc-c", "│       └── cyc-b", "└── coord-kid2"]);
+    favorites.setFavoritesOnly(false);
+    favorites.setRepoFilter("running-only");
+    favorites.setFavoritesOnly(true);
+    favorites.toggleFavorite("studio/alpha/cyc-c");
+    favorites.toggleFavorite("studio/alpha/self-kid");
+    expect(favorites.selectAgentByKey("studio/alpha/pair-p")).toBe(true);
+    expect(rows(favorites)).toEqual(["[alpha]", "├── pair-p", "└── self-kid"]);
+
+    const remote = makeTree(true);
+    remote.setRepoFilter("running-only");
+    expect(remote.selectAgentByKey("Laptop/alpha/pair-q")).toBe(true);
+    expect(rows(remote)).toEqual([...PEER_RUNNING.slice(0, 11), "├── Laptop/pair-q", ...PEER_RUNNING.slice(11)]);
+    remote.toggleFavorite("Laptop/alpha/cyc-c");
+    remote.setFavoritesOnly(true);
+    expect(remote.selectAgentByKey("Laptop/alpha/coord-kid2")).toBe(true);
+    expect(rows(remote)).toEqual(onLaptop(["[alpha]", "├── cyc-a", "│   └── cyc-c", "│       └── cyc-b", "└── coord-kid2"]));
+  });
+
+  test("the ⚠ marks only an orphan, never a cycle member, a self-managed agent or a coordinator's child, local or remote", () => {
+    const lost: Shape = { id: "lost", manager: "gone", state: "running" };
+    const tree = new AgentTreeComponent();
+    tree.machineName = "studio";
+    publish(tree, localAgents([lost]));
+    tree.setPeerLinks([peer(remoteAgents([lost]))]);
+    tree.maxHeight = 100;
+    const lines = tree.render(100).map(stripAnsi);
+    // `<connector>[⚠ ]<icon> <name>`: the name of each agent row.
+    const nameOf = (line: string) => line.match(/^[│├└─ ]*(?:⚠ )?\S+ (\S+)  /)?.[1];
+    const agentLines = lines.filter((line) => /^[│├└─ ]+/.test(line));
+    expect(agentLines.filter((line) => line.includes("⚠")).map(nameOf)).toEqual(["lost", "lost"]);
+    const unmarked = agentLines.filter((line) => !line.includes("⚠")).map(nameOf);
+    for (const id of ["cyc-a", "cyc-b", "cyc-c", "pair-p", "pair-q", "self-mgr", "self-kid", "coord-kid", "coord-grandkid", "coord-kid2"]) {
+      expect({ id, rows: unmarked.filter((name) => name === id).length }).toEqual({ id, rows: 2 });
+    }
+  });
+
+  test("the Favorites empty hint: press '.' with no favorites, the V filter when the favorite is a stopped cycle, local or remote", () => {
+    const tree = makeTree(true);
+    tree.setFavoritesOnly(true);
+    expect(rows(tree)).toEqual([]);
+    expect(tree.render(80).join("\n")).toContain("No favorites — press . on an agent");
+
+    for (const key of ["studio/alpha/pair-q", "Laptop/alpha/pair-p"]) {
+      const filtered = makeTree(true);
+      filtered.toggleFavorite(key);
+      filtered.setFavoritesOnly(true);
+      filtered.setRepoFilter("running-only");
+      expect({ key, rows: rows(filtered) }).toEqual({ key, rows: [] });
+      const text = filtered.render(80).join("\n");
+      expect({ key, hint: text.includes("No favorites match the V filter"), press: text.includes("press . on an agent") })
+        .toEqual({ key, hint: true, press: false });
+    }
+
+    // A stopped cycle member with a live member beneath it is no empty view.
+    const live = makeTree(true);
+    live.toggleFavorite("studio/alpha/cyc-a");
+    live.setFavoritesOnly(true);
+    live.setRepoFilter("running-only");
+    expect(live.render(80).join("\n")).not.toContain("No favorites");
+  });
+
+  test("after a republish with fresh agents, the selection stays on a cycle member and a coordinator's grandchild, and j/k walk the drawn order", () => {
+    const tree = makeTree(true);
+    const walkDown = (): string[] => {
+      tree.deselect();
+      const seen: string[] = [];
+      for (let i = 0; i < tree.visibleList.length; i++) {
+        tree.moveSelection(1);
+        seen.push(selected(tree));
+      }
+      return seen;
+    };
+    const drawnOrder = () => rows(tree).map((row) => row.replace(/^[│├└─ ]*/, ""));
+    expect(walkDown()).toEqual(drawnOrder());
+
+    expect(tree.selectAgentByKey("studio/alpha/pair-q")).toBe(true);
+    const fresh = localAgents();
+    publish(tree, fresh);
+    tree.setPeerLinks([peer(remoteAgents())]);
+    expect(tree.selectedAgent).toBe(fresh.find((agent) => agent.id === "pair-q")!);
+    tree.moveSelection(1);
+    expect(selected(tree)).toBe("self-mgr");
+    tree.moveSelection(-1);
+    tree.moveSelection(-1);
+    expect(selected(tree)).toBe("pair-p");
+    publish(tree);
+    expect(selected(tree)).toBe("pair-p");
+
+    // A remote cycle member, republished by the peer.
+    expect(tree.selectAgentByKey("Laptop/alpha/cyc-b")).toBe(true);
+    const freshRemote = remoteAgents();
+    tree.setPeerLinks([peer(freshRemote)]);
+    expect(tree.selectedRemote?.kind === "remote-agent" && tree.selectedRemote.remote).toBe(freshRemote[1]!);
+    tree.moveSelection(1);
+    expect(selected(tree)).toBe("Laptop/pair-p");
+    tree.moveSelection(-2);
+    expect(selected(tree)).toBe("Laptop/cyc-c");
+
+    // Under running-only: a coordinator's grandchild, then the rows above it.
+    tree.setRepoFilter("running-only");
+    expect(walkDown()).toEqual(drawnOrder());
+    expect(tree.selectAgentByKey("studio/alpha/coord-grandkid")).toBe(true);
+    publish(tree);
+    tree.setPeerLinks([peer(remoteAgents())]);
+    expect(selected(tree)).toBe("coord-grandkid");
+    tree.moveSelection(-1);
+    expect(selected(tree)).toBe("coord-kid");
+    tree.moveSelection(-1);
+    expect(selected(tree)).toBe("self-kid");
+  });
+
+  test("J and K land on a cycle member and on a coordinator's grandchild as the repo's first and last live agent, also after a republish", () => {
+    for (const withPeer of [false, true]) {
+      const tree = makeTree(withPeer);
+      expect(tree.selectAgentByKey("studio/beta/solo")).toBe(true);
+      // gamma has no agent, so J wraps to alpha, whose first live agent is cyc-b, drawn below its stopped managers.
+      tree.moveToRepo(1);
+      expect({ withPeer, at: selected(tree) }).toEqual({ withPeer, at: "cyc-b" });
+      publish(tree);
+      if (withPeer) tree.setPeerLinks([peer(remoteAgents())]);
+      tree.moveToRepo(-1);
+      expect({ withPeer, at: selected(tree) }).toEqual({ withPeer, at: "solo" });
+      // alpha's last live agent: a coordinator's grandchild (coord-kid2 below it is stopped).
+      tree.moveToRepo(-1);
+      expect({ withPeer, at: selected(tree) }).toEqual({ withPeer, at: withPeer ? "Laptop/coord-grandkid" : "coord-grandkid" });
+    }
+  });
+
+  test("selectAgentByKey reaches a cycle member and a coordinator's grandchild, local and remote; a hidden coordinator has no row", () => {
+    const tree = makeTree(true);
+    for (const [key, at] of [["studio/alpha/cyc-c", "cyc-c"], ["studio/alpha/coord-grandkid", "coord-grandkid"],
+      ["Laptop/alpha/cyc-c", "Laptop/cyc-c"], ["Laptop/alpha/coord-grandkid", "Laptop/coord-grandkid"]] as const) {
+      expect(tree.selectAgentByKey(key)).toBe(true);
+      expect(selected(tree)).toBe(at);
+    }
+    expect(tree.selectAgentByKey("studio/alpha/coord")).toBe(false);
+    expect(tree.selectAgentByKey("Laptop/alpha/coord")).toBe(false);
+    expect(selected(tree)).toBe("Laptop/coord-grandkid");
+    // A hidden cycle member under running-only is revealed by the selection.
+    tree.setRepoFilter("running-only");
+    expect(tree.selectAgentByKey("studio/alpha/pair-p")).toBe(true);
+    expect(rows(tree)).toContain("├── pair-p");
+  });
+
+  test("in the headerless single-repo layout a lone cycle or coordinator's child draws no branch, flush unfiltered and indented under running-only and Favorites", () => {
+    const tree = new AgentTreeComponent();
+    tree.machineName = "studio";
+    const single = (agents: Agent[]) => tree.setFlatList(flattenAgentTree(buildAgentTree(agents), [{ name: "alpha", path: "/repos/alpha" }]));
+    const shapes = (prefix: string) => localAgents().filter((agent) => agent.repoName === "alpha" && agent.id.startsWith(prefix));
+
+    single(shapes("cyc"));
+    expect(rows(tree)).toEqual(["cyc-a", "└── cyc-c", "    └── cyc-b"]);
+    tree.setRepoFilter("running-only");
+    expect(rows(tree)).toEqual(["cyc-a", "    └── cyc-c", "        └── cyc-b"]);
+
+    tree.setRepoFilter("all");
+    single([...shapes("cyc"), ...shapes("coord")]);
+    expect(rows(tree)).toEqual(["├── cyc-a", "│   └── cyc-c", "│       └── cyc-b", "├── coord-kid", "│   └── coord-grandkid", "└── coord-kid2"]);
+    tree.setRepoFilter("running-only");
+    expect(rows(tree)).toEqual(["├── cyc-a", "│   └── cyc-c", "│       └── cyc-b", "└── coord-kid", "    └── coord-grandkid"]);
+    tree.setFavoritesOnly(true);
+    tree.toggleFavorite("studio/alpha/coord-kid");
+    expect(rows(tree)).toEqual(["coord-kid", "    └── coord-grandkid"]);
+    tree.setRepoFilter("all");
+    tree.toggleFavorite("studio/alpha/coord-kid");
+    tree.toggleFavorite("studio/alpha/cyc-b");
+    expect(rows(tree)).toEqual(["cyc-a", "    └── cyc-c", "        └── cyc-b"]);
+  });
+
+  test("running-only keeps a stopped remote manager with a live child, with and without Favorites, under a shared and a remote-only header", () => {
+    const tree = new AgentTreeComponent();
+    tree.machineName = "studio";
+    tree.setFlatList(flattenAgentTree(buildAgentTree([localOf({ id: "old", manager: null, state: "running" }, 1)]), REPOS.slice(0, 2)));
+    const r = (id: string, manager: string | null, epoch: number, state: string, repo = "alpha") => remoteOf({ id, manager, state }, epoch, repo);
+    tree.setPeerLinks([peer([
+      r("mgr", null, 100, "stopped"), r("kid", "mgr", 200, "running"), r("kid-kid", "kid", 300, "stopped"),
+      r("idle", null, 150, "stopped"), r("idle-kid", "idle", 160, "stopped"),
+      r("zmgr", null, 100, "stopped", "zeta"), r("zkid", "zmgr", 200, "waiting", "zeta"),
+    ], ["alpha", "zeta"])]);
+    expect(rows(tree)).toEqual([
+      "[alpha]", "├── old", "├── Laptop/mgr", "│   └── Laptop/kid", "│       └── Laptop/kid-kid", "└── Laptop/idle", "    └── Laptop/idle-kid",
+      "[beta]",
+      "[zeta]", "└── Laptop/zmgr", "    └── Laptop/zkid",
+    ]);
+    tree.setRepoFilter("running-only");
+    expect(rows(tree)).toEqual(["[alpha]", "├── old", "└── Laptop/mgr", "    └── Laptop/kid", "[zeta]", "└── Laptop/zmgr", "    └── Laptop/zkid"]);
+
+    tree.setFavoritesOnly(true);
+    tree.toggleFavorite("Laptop/alpha/mgr");
+    tree.toggleFavorite("Laptop/zeta/zmgr");
+    expect(rows(tree)).toEqual(["[alpha]", "└── Laptop/mgr", "    └── Laptop/kid", "[zeta]", "└── Laptop/zmgr", "    └── Laptop/zkid"]);
+    tree.setRepoFilter("all");
+    expect(rows(tree)).toEqual(["[alpha]", "└── Laptop/mgr", "    └── Laptop/kid", "        └── Laptop/kid-kid", "[zeta]", "└── Laptop/zmgr", "    └── Laptop/zkid"]);
+    // A favorite live child alone: its stopped manager is no favorite, so it hides and the child moves up.
+    tree.toggleFavorite("Laptop/alpha/mgr");
+    tree.toggleFavorite("Laptop/zeta/zmgr");
+    tree.toggleFavorite("Laptop/alpha/kid");
+    tree.setRepoFilter("running-only");
+    expect(rows(tree)).toEqual(["[alpha]", "└── Laptop/kid"]);
+  });
+
+  test("a shared header whose only running or non-stopped agent is remote takes its flags from that row, and running-only keeps it", () => {
+    type Header = Extract<FlatEntry, { kind: "repo-header" }>;
+    const flags = (header: Header | undefined) => header && { hasAgents: header.hasAgents, hasRunningAgents: header.hasRunningAgents, hasNonStoppedAgents: header.hasNonStoppedAgents };
+    const alphaHeader = (list: readonly FlatEntry[]) => list.find((f): f is Header => f.kind === "repo-header" && f.repoName === "alpha");
+    const cases = [
+      { state: "running", visible: { hasAgents: true, hasRunningAgents: true, hasNonStoppedAgents: true }, keptByRunningOnly: true },
+      { state: "waiting", visible: { hasAgents: true, hasRunningAgents: false, hasNonStoppedAgents: true }, keptByRunningOnly: true },
+      { state: "stopped", visible: { hasAgents: true, hasRunningAgents: false, hasNonStoppedAgents: false }, keptByRunningOnly: false },
+    ];
+    for (const { state, visible, keptByRunningOnly } of cases) {
+      const tree = new AgentTreeComponent();
+      tree.machineName = "studio";
+      tree.setFlatList(flattenAgentTree(buildAgentTree([
+        localOf({ id: "old", manager: null, state: "stopped" }, 1), localOf({ id: "solo", manager: null, state: "running" }, 2, "beta"),
+      ]), REPOS.slice(0, 2)));
+      // flattenAgentTree's header counts the local agents only.
+      expect({ state, flat: flags(alphaHeader(tree.flatList)) })
+        .toEqual({ state, flat: { hasAgents: true, hasRunningAgents: false, hasNonStoppedAgents: false } });
+      tree.setPeerLinks([peer([remoteOf({ id: "far", manager: null, state }, 50)])]);
+      expect({ state, all: flags(alphaHeader(tree.visibleList)) }).toEqual({ state, all: visible });
+
+      tree.setRepoFilter("running-only");
+      const expected = keptByRunningOnly ? ["[alpha]", "└── Laptop/far", "[beta]", "└── solo"] : ["[beta]", "└── solo"];
+      expect({ state, rows: rows(tree) }).toEqual({ state, rows: expected });
+      if (keptByRunningOnly) expect({ state, runningOnly: flags(alphaHeader(tree.visibleList)) }).toEqual({ state, runningOnly: visible });
+    }
+  });
 });

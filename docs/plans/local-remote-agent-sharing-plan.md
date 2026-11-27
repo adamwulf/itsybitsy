@@ -1,6 +1,6 @@
 # Plan: one implementation for local and remote agents
 
-Status: plan, 2026-11-26, revised after review round 1 ([plan-review-1.md](reviews/plan-review-1.md); all 14 findings accepted). The analysis behind it is [local-remote-agent-sharing.md](local-remote-agent-sharing.md). Section references below ("inventory item N") point there.
+Status: Phases 1–7 merged into `agent/peer-and-local-share` as of 2026-11-27. Every phase was reviewed by two `sol` reviewers until a round found nothing, and the merged branch passes 9,871 tests with 0 failures. Phases 8–10 wait for Adam's decision on what they disclose to a paired machine. The plan was written on 2026-11-26 and revised after review round 1 ([plan-review-1.md](reviews/plan-review-1.md); all 14 findings accepted). The analysis behind it is [local-remote-agent-sharing.md](local-remote-agent-sharing.md). Section references below ("inventory item N") point there.
 
 ## Goal
 

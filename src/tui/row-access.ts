@@ -20,64 +20,61 @@
 /** The notice for a key refused on a remote row (SPEC §20.5). */
 export const REMOTE_READ_ONLY_NOTICE = "Read-only remote agent";
 
-export type Capability =
+/**
+ * Every capability, which a local row has all of. `Capability` is read off
+ * this list, so a capability cannot be missing from a local row.
+ */
+export const ALL_CAPABILITIES = [
   // Moving around, and the views and dialogs that do not act on the selected row.
-  | "navigate"          // j k J K, the arrows, Tab and Shift+Tab, Ctrl-C
-  | "sidebar-tab"       // 1 2 3
-  | "filter"            // V
-  | "resize"            // [ ] { }
-  | "pane-cycle"        // p n ← →
-  | "mode-jump"         // d e g, and the palette's mode entries other than QUESTIONS
-  | "jump"              // @
-  | "help"              // ?
-  | "palette"           // /
-  | "peers"             // I
-  | "new-agent"         // a
-  | "setup"             // h
-  | "add-repo"          // A
-  | "create-team"       // T
-  | "cross-repo-send"   // E
-  | "health-recheck"    // H
+  "navigate",         // j k J K, the arrows, Tab and Shift+Tab, Ctrl-C
+  "sidebar-tab",      // 1 2 3
+  "filter",           // V
+  "resize",           // [ ] { }
+  "pane-cycle",       // p n ← →
+  "mode-jump",        // d e g, and the palette's mode entries other than QUESTIONS
+  "jump",             // @
+  "help",             // ?
+  "palette",          // /
+  "peers",            // I
+  "new-agent",        // a
+  "setup",            // h
+  "add-repo",         // A
+  "create-team",      // T
+  "cross-repo-send",  // E
+  "health-recheck",   // H
   // Row actions that some remote rows have.
-  | "scroll"            // ; l
-  | "questions"         // q, and g, Enter and Esc on the questions list
-  | "send"              // s
-  | "merge"             // m
-  | "retire"            // x
-  | "pause"             // P
-  | "resume"            // R
-  | "permissions"       // b
-  | "diff"              // o
-  | "terminal"          // C
-  | "mark"              // . (favorite an agent, pin a header)
-  | "clone-here"        // c on a remote-only header
+  "scroll",           // ; l
+  "questions",        // q, and g, Enter and Esc on the questions list
+  "send",             // s
+  "merge",            // m
+  "retire",           // x
+  "pause",            // P
+  "resume",           // R
+  "permissions",      // b
+  "diff",             // o
+  "terminal",         // C
+  "mark",             // . (favorite an agent, pin a header)
+  "clone-here",       // c on a remote-only header
   // Row actions only local rows have today.
-  | "nuke"              // !
-  | "reassign"          // r
-  | "nickname"          // N
-  | "diff-vs-manager"   // O
-  | "worktree"          // w
-  | "ghostty"           // G
-  | "snapshot"          // S
-  | "team"              // t, and x on a team or a team member
-  | "kill-coordinator"  // x on the system coordinator
-  | "remove-repo"       // D, and x on a repo header
-  | "rename-repo"       // r on a repo header
-  | "fix-health"        // f
-  | "clear-errors"      // c in ERRORS
-  | "kill-orphans"      // Enter in ERRORS
+  "nuke",             // !
+  "reassign",         // r
+  "nickname",         // N
+  "diff-vs-manager",  // O
+  "worktree",         // w
+  "ghostty",          // G
+  "snapshot",         // S
+  "team",             // t, and x on a team or a team member
+  "kill-coordinator", // x on the system coordinator
+  "remove-repo",      // D, and x on a repo header
+  "rename-repo",      // r on a repo header
+  "fix-health",       // f
+  "clear-errors",     // c in ERRORS
+  "kill-orphans",     // Enter in ERRORS
   // A key that names no action (see the module comment).
-  | "input";
-
-/** Every capability, in the order above. A local row has all of them. */
-export const ALL_CAPABILITIES: readonly Capability[] = [
-  "navigate", "sidebar-tab", "filter", "resize", "pane-cycle", "mode-jump", "jump", "help", "palette", "peers",
-  "new-agent", "setup", "add-repo", "create-team", "cross-repo-send", "health-recheck",
-  "scroll", "questions", "send", "merge", "retire", "pause", "resume", "permissions", "diff", "terminal", "mark", "clone-here",
-  "nuke", "reassign", "nickname", "diff-vs-manager", "worktree", "ghostty", "snapshot", "team", "kill-coordinator",
-  "remove-repo", "rename-repo", "fix-health", "clear-errors", "kill-orphans",
   "input",
-];
+] as const;
+
+export type Capability = (typeof ALL_CAPABILITIES)[number];
 
 /** The capabilities every remote row has: moving around, the views, and the dialogs that do not act on the row. */
 export const REMOTE_ROW_CAPABILITIES: readonly Capability[] = [

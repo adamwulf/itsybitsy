@@ -5,6 +5,9 @@
  *
  * This module holds the shapes both ends share, and the host's readers: what
  * `ib watch` gives the responder, each returning what the local loader has.
+ * A peer's request must cost the host bounded work, and the requester's
+ * timeout or closed stream stops nothing here, so each reader keeps its own
+ * deadline and bounds, and a read failure is an error, not a placeholder.
  * The responder's op entries in peer-link.ts clean and cap that for the wire,
  * where they encode it; the dialer side (`request…` in peer-link.ts,
  * `PeerService.fetch…` in service.ts) reads it back.
@@ -160,7 +163,12 @@ class BoundedGit {
     };
     this.running = { stop, exited: proc.exited };
     try {
-      const [stdout, stderr] = await Promise.all(readers.map(reader => this.collect(reader, stop)));
+      const [stdout, stderr] = await Promise.all(readers.map(reader => this.collect(reader, stop))).catch(async (err: unknown) => {
+        // A failed output stream fails the read, with its git stopped and reaped all the same.
+        stop();
+        await proc.exited;
+        throw err;
+      });
       const exitCode = await proc.exited;
       if (this.expired) throw new Error("The read's deadline passed");
       return { stdout: stdout!.trim(), stderr: stderr!.trim(), exitCode };

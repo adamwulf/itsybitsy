@@ -287,8 +287,8 @@ const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(v
  * cleaned with {@link cleanLines}, then measured. Both panes are top-anchored,
  * so a text over the reply cap keeps the leading whole lines that fit and
  * ends with {@link PEER_TEXT_CUT_LINE}. A text the host cut while it
- * collected git's output loses its partial last line and ends with that
- * line too, even when it would fit.
+ * collected git's output (each cut output already ends on a whole line)
+ * ends with that line too, even when it would fit.
  */
 function encodeTopText(op: "agent-diff-text" | "agent-status", { text, cut }: AgentTextRead): Uint8Array {
   const clean = cleanLines(text);
@@ -300,7 +300,6 @@ function encodeTopText(op: "agent-diff-text" | "agent-status", { text, cut }: Ag
   // (`\n`, 2 bytes): as many bytes as its quoted JSON string.
   let remaining = PEER_MAX_REPLY_BYTES - encodeJson({ op, text: PEER_TEXT_CUT_LINE }).length;
   const lines = clean.split("\n");
-  if (cut) lines.pop();
   let kept = 0;
   while (kept < lines.length) {
     const cost = jsonBytes(lines[kept]);

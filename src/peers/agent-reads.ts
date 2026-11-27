@@ -113,8 +113,8 @@ function findSharedAgent(agents: readonly Agent[], repo: string, id: string): Ag
 
 /**
  * A DIFF or STATUS read: the pane's text, and whether the output of any git
- * command it ran was cut at the collection bound. The op ends a cut text
- * with its cut line, after dropping the partial last line.
+ * command it ran was cut at the collection bound. A cut output is kept up to
+ * its last whole line, and the op ends a cut text with its cut line.
  */
 export interface AgentTextRead {
   text: string;
@@ -177,7 +177,12 @@ class BoundedGit {
     }
   };
 
-  /** One output stream, up to `maxBytes`: one byte more stops the command and marks the read cut. */
+  /**
+   * One output stream, up to `maxBytes`. One byte more stops the command and
+   * marks the read cut, and the output is kept only up to its last line
+   * break, so a cut command's output ends on a whole line wherever it sits
+   * in the pane's text.
+   */
   private async collect(reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> } | undefined, stop: () => void): Promise<string> {
     if (!reader) return "";
     const chunks: Uint8Array[] = [];
@@ -190,7 +195,8 @@ class BoundedGit {
         chunks.push(value.subarray(0, room));
         this.cut = true;
         stop();
-        break;
+        const kept = Buffer.concat(chunks);
+        return new TextDecoder().decode(kept.subarray(0, kept.lastIndexOf(0x0a) + 1));
       }
       chunks.push(value);
       size += value.length;

@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseDenials, readAgentFileWindow, readAgentLog, statAgentFileSize, type Agent, type DenialEntry, type LogWindow } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
-import { diffAgent, statusAgent } from "../ib-commands";
+import { diffAgent, diffStatusSpawnCtx, statusAgent } from "../ib-commands";
 import { agentWorktree } from "../runtime-names";
 import { makeAgent } from "../test-utils";
 import type { SpawnFn, SpawnResult } from "../types";
@@ -223,6 +223,24 @@ describe("DIFF and STATUS over real git repos", () => {
       expect(await requestAgentDiffText(side.a, "app", "worker")).toBe([...Array<string>(166).fill("+line"), PEER_TEXT_CUT_LINE].join("\n"));
       expect(procs).toHaveLength(1);
       expect(procs[0]!.signalCode).toBe("SIGKILL");
+    } finally { await side.close(); }
+  });
+
+  test("STATUS whose commit log is cut mid-text: that output ends on a whole line, the later sections are intact, the cut line ends the text", async () => {
+    const { spawn, procs } = standIn("log", ["yes", "+line"]);
+    const side = serve(boundedReaders({ deadlineMs: 10_000, maxBytes: 1000, spawn }));
+    try {
+      const text = await requestAgentStatus(side.a, "app", "worker");
+      // What statusAgent prints when each `git log` gives the 166 whole lines the bound keeps.
+      const whole = Array<string>(166).fill("+line").join("\n");
+      const expected = await statusAgent(worker, { run: async cmd => cmd[3] === "log" ? { stdout: whole, stderr: "", exitCode: 0 } : diffStatusSpawnCtx.run(cmd) });
+      expect(text).toBe(`${expected.stdout}\n${PEER_TEXT_CUT_LINE}`);
+      expect(text).toContain("═══ Commits (166) vs agent/mgr ═══");
+      expect(text).toContain("═══ Uncommitted Changes ═══\n");
+      expect(text).toMatch(/═══ Files Changed ═══\n {2}2 files changed.*\n\n {2}added {4}image\.bin\n {2}added {4}worker\.txt +\(\+1\)\n── cut/);
+      expect(text.split("\n").filter(line => line.startsWith("+"))).toEqual(Array<string>(166).fill("+line"));
+      // Both `git log` stand-ins were stopped at the bound.
+      expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL", "SIGKILL"]);
     } finally { await side.close(); }
   });
 

@@ -1,6 +1,6 @@
 # Plan: one implementation for local and remote agents
 
-Status: Phases 1–7 merged into `agent/peer-and-local-share` as of 2026-11-27. Every phase was reviewed by two `sol` reviewers until a round found nothing, and the merged branch passes 9,871 tests with 0 failures. Phases 8–10 wait for Adam's decision on what they disclose to a paired machine. The plan was written on 2026-11-26 and revised after review round 1 ([plan-review-1.md](reviews/plan-review-1.md); all 14 findings accepted). The analysis behind it is [local-remote-agent-sharing.md](local-remote-agent-sharing.md). Section references below ("inventory item N") point there.
+Status: Phases 1–7 merged into `agent/peer-and-local-share` as of 2026-11-27. Every phase was reviewed by two `sol` reviewers until a round found nothing, and the merged branch passes 9,871 tests with 0 failures. Adam approved Phases 8–10 on 2026-11-27 and added Phases 11 and 12 (see "Adam's decisions" under Phases). The plan was written on 2026-11-26 and revised after review round 1 ([plan-review-1.md](reviews/plan-review-1.md); all 14 findings accepted). The analysis behind it is [local-remote-agent-sharing.md](local-remote-agent-sharing.md). Section references below ("inventory item N") point there.
 
 ## Goal
 
@@ -56,10 +56,18 @@ Remote agents behave the same as local agents wherever the data can cross the pe
 | 8 | Right-pane modes on remote agents | parity (new ops) | 6, 7 | — |
 | 9 | Live info-panel fields on remote agents | parity (new ops) | 8 | — |
 | 10 | Remaining actions on remote agents | parity (new ops) | 9 | — |
+| 11 | Tree parity and the local tree fix | parity + local fix | 6 | 8, 12 |
+| 12 | Send target selector, and Send Esc on remote | feature + parity (new op) | 6, 7 | 8, 11 |
 
-Waves: 1 → (2 ∥ 3) → (4 ∥ 5 ∥ 7) → 6 → 8 → 9 → 10.
+Waves: 1 → (2 ∥ 3) → (4 ∥ 5 ∥ 7) → 6 → (8 ∥ 11 ∥ 12) → 9 → 10.
 
-Phases 8, 9 and 10 run one after another. Each one adds ops to the responder table from Phase 7, entries to `PeerServiceDeps`, and remote-selection plumbing in `syncRemotePane`; parallel branches would conflict there.
+Phases 8, 9 and 10 run one after another. Each one adds ops to the responder table from Phase 7, entries to `PeerServiceDeps`, and remote-selection plumbing in `syncRemotePane`; parallel branches would conflict there. Phase 12 adds one op too. It runs beside Phase 8 because its other edits are in the `s` dialog, which Phase 8 does not touch; whichever of the two merges second rebases. Phase 11 touches only the tree.
+
+**Adam's decisions, 2026-11-27:**
+1. Phases 8–10 go ahead in full.
+2. The running-only filter treats a stopped remote manager with a live descendant as it treats a local one.
+3. The local tree is fixed to follow SPEC §20.5's rule for cycles and repo coordinators' children.
+4. The `s` dialog gets a target dropdown: this agent, all agents, local agents, remote agents.
 
 ### Phase 1: small shared helpers
 
@@ -236,7 +244,6 @@ Each action is a handle method, plus a peer op where needed:
 - **`O` diff against the manager:** a base option on `agent-diff`.
 - **`r` reassign.** The host resolves the picker's candidates with the local rules (`meta.worker`, same repo, archived, descendants), since the snapshot does not carry them. It revalidates the chosen manager immediately before calling `reassignAgent`. Test custom worker types, descendants, the same ids on different machines and repos, and a parent that changes while the picker is open.
 - **`S` snapshot.** The host runs its local snapshot code for its agent: a fresh capture, state detection, the wrapped and unwrapped files under its agent's debug-logs and its snapshots directory, and the note. It returns the snapshot text. The viewer writes a copy into its own snapshots directory under a name built from validated ids, never from a peer-supplied path, and shows the local notice.
-- **`[Send Esc]`** in the send dialog.
 - **`@` jump.** It lists and selects remote agents as local ones, through the shared selection and the handle. Today `handleFuzzyAgent` filters them out and SPEC §20.5 says the jump offers local rows; both change.
 
 Not ported:
@@ -244,9 +251,70 @@ Not ported:
 - `w` and `G`, which open this machine's file system;
 - `t` and teams, which are machine-local (SPEC §20.5: "Teams shows local rows").
 
-**Open question, to ask Adam before this phase:** should the send dialog's send-to-all include remote agents?
+`[Send Esc]` on a remote agent is in Phase 12, with the rest of the `s` dialog.
 
 **Done when:** each listed key works on a remote agent with the local dialog and notices; SPEC §20.4–20.5 updated; the checks pass.
+
+### Phase 11: tree parity and the local tree fix
+
+Adam's decisions 2 and 3. This phase changes what the tree shows, on purpose, in three ways.
+
+**Change**
+1. **Vanishing local agents come back.** Local agents follow the rule SPEC §20.5 gives and the remote tree already uses (`machineForest` in `src/tui/peer-repos.ts`):
+   - a manager cycle is entered at its first agent;
+   - a self-managed agent is a root;
+   - the children of a hidden repo coordinator sit at the root.
+   Today `buildAgentTree` / `flattenAgentTree` drop all three, and everything below them. Build the local forest from `meta.manager` with the same rule and the same code as the remote one, so one rule decides nesting for both. Phase 4 kept local nesting from flat-list depth only to stay identical to the old output. Keep each agent's orphan flag as it is: a cycle member, a self-managed agent and a coordinator's child are not orphans.
+2. **Running-only parity.** A stopped remote manager with a live descendant stays visible under running-only, as a local one does (`subtreeHasNonStopped`). One predicate decides both.
+3. **Shared header flags.** A shared repo header's running and non-stopped flags count the remote rows that show, as `hasAgents` already does. These flags feed the V filter's empty-repo rule.
+
+**Must stay the same:** every other tree output. Phase 4's equivalence test keeps passing for every input outside the three changes. Its old-algorithm fixture states each of the three as an expected difference, as it already does for duplicate legacy registry names.
+
+**Tests:**
+- a local two-agent cycle, a self-managed agent, and a local repo coordinator with children (and grandchildren);
+- each under every V filter and Favorites, and selected;
+- a stopped remote manager with a live child under running-only;
+- a shared header whose only running agent is remote.
+
+**Done when:** the three changes hold for local and remote alike. SPEC §20.5 says so: its cycle and coordinator sentences now hold for local agents too, and the running-only and header rules name both kinds. The checks pass.
+
+### Phase 12: send target selector, and Send Esc on remote
+
+Adam's decision 4. Today the only way to send to everyone is a dim `[ALL] Ctrl-A: send to all` line in a local agent's `s` dialog. It is easy to miss, and remote rows do not have it.
+
+**Change**
+1. **A visible target field.** The `s` dialog of a local agent and a remote agent shows a target field (`To: <agent>`) in place of the `[ALL]` line. It has four choices:
+   - this agent (the default);
+   - all agents;
+   - local agents;
+   - remote agents.
+
+   It works like a dropdown: Tab reaches it like the dialog's buttons, and Enter or Space opens the list of choices. Ctrl-A stays as a shortcut that cycles the choices. The repo coordinator's and the system coordinator's `s` dialogs keep their single target, as today.
+2. **Who each choice reaches.**
+   - **Local agents:** today's send-to-all set (non-archived agents with an active tmux session).
+   - **Remote agents:** every remote agent row of a connected peer whose state is not `stopped`. Repo coordinators are excluded, as on the local side.
+   - **All agents:** both sets together.
+   - **Denial:** while the startup caller decision denies remote sends, the remote choices show the denial and send nothing.
+3. **How a fan-out sends.** Each local recipient gets today's staged local send; each remote recipient gets a remote send.
+   - **Attachments:** the path dialog is shown once per submit, not once per recipient. Local recipients get the local "Copy paths to /tmp:" choice, and remote recipients get the "Send as attachments to <machines>:" choice, once for all machines.
+   - **Retry:** the accepted-recipient retry rule covers remote recipients too, keyed by full id. A retry of the same draft resends only to the recipients not yet accepted; an edited draft goes to everyone.
+   - **Pending sends:** a remote fan-out shows pending entries in the header alert as single remote sends do. Esc cancels the ones not yet written.
+   - **Result:** the result notice counts both kinds: `Sent to N agents (L local, R remote)`, or `…, F failed — press Send to retry`.
+4. **`[Send Esc]` on a remote agent.** It reaches the remote agent through a new peer op. The host resolves the registered repo and the exact active agent and sends Escape to its tmux session, as the local `[Send Esc]` does. It follows the op rules in the ground rules.
+
+**Must stay the same:**
+- a single-target send, local or remote;
+- every dialog and notice the selector does not touch;
+- the coordinators' `s` dialogs.
+
+**Tests:**
+- each choice on a local and a remote row;
+- a partial failure and its retry across both kinds;
+- a cancelled path dialog for each kind;
+- the caller denial;
+- remote `[Send Esc]`, including wrong repo, unknown agent and revoked pairing.
+
+**Done when:** the selector works as described. SPEC §20.5 (the `s` dialog) and §20.4 (the Esc op and what it discloses) are updated, and the checks pass.
 
 ## Found during implementation
 
@@ -255,14 +323,16 @@ These gaps came up while phases ran. Each is outside its phase's scope, so it is
 **Fixed in a phase**
 - **The attach state after `C` (Phase 2).** It was checked only on selection, so `C` on an already-selected detached row never showed `[opened in terminal]`. This was true locally as well as remotely. After `C`, the dashboard now watches the attach state while the row stays selected, for local and remote agents alike.
 
-**Open: parity gaps (remote differs from local)**
-- **Running-only filter.** It keeps a stopped local manager that has a live descendant, but hides a stopped remote one (Phase 4 report). Under "local is the reference", the remote rule should become the local one.
+**Scheduled in Phase 11 (Adam, 2026-11-27)**
+- **Running-only filter.** It keeps a stopped local manager that has a live descendant, but hides a stopped remote one (Phase 4 report).
 - **Shared repo header.** It takes `hasAgents` from the remote rows that show, but its running and non-stopped flags are local-only (Phase 4 report).
+- **Vanishing local agents.** Members of a local manager cycle, a self-managed agent, and the children of a local repo coordinator never reach the local flat list, contradicting SPEC §20.5 (Phase 4 report). Adam: fix the tree.
+
+**Open: parity gaps (remote differs from local)**
 - **Path dialog over a local send or answer.** The local path dialog (`Copy paths to /tmp:`) replaces the frozen `s` or answer dialog and closes it. Once it is confirmed, a failed send or acknowledge leaves no dialog to retry from, only the notice. A remote send's path dialog brings back the dialog under it (Phase 5; left as it was, since Phase 5 is a refactor).
 - **A thrown acknowledge from `A`.** On a local question it shows `Error: Error: <reason>`; on a peer's question it shows `Acknowledge failed: <reason>`. Phase 5 changed only the answer dialog's text for the same throw (review round 1).
 
 **Open: local behavior that contradicts SPEC §20.5**
-- **Vanishing local agents.** Members of a local manager cycle, a self-managed agent, and the children of a local repo coordinator never reach the local flat list. SPEC §20.5 says "a manager cycle terminates" and "hidden repo coordinators leave their children at the root"; that is true only for remote agents (Phase 4 report). Either the SPEC sentence or the local tree is wrong, and it needs Adam's decision.
 - **Single-repo header.** A single registered repo gets its header only when a peer reports at least one repo; peer coordinator rows alone do not trigger it (Phase 4 report).
 
 ## Process

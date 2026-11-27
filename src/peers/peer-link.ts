@@ -25,7 +25,7 @@ import { singleLine } from "./single-line";
  * A stream whose first byte is 1 is a long-lived remote terminal, served by
  * terminal-host.ts (SPEC §20.4 "Remote terminal").
  *
- * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, new-agent, lifecycle, acknowledge, permissions, agent-esc and send.
+ * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads (agent-reads.ts), new-agent, lifecycle, acknowledge, permissions, agent-esc and send.
  * A `watch-log` reply (`ib export-logs`, "Watch log copies") is framed like `agent-diff`.
  *
  * A request over its op-specific cap, or one that is not UTF-8, not JSON, not an object

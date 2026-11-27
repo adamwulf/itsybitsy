@@ -119,6 +119,7 @@ import { addPeer, cleanPeerName, normalizePeerId, readPeers, removePeer, shortPe
 import { cleanMachineName } from "../machine-name";
 import { TransferActivity, type ActiveTransfer } from "./transfer-activity";
 import { requestWatchLog } from "./peer-link";
+import type { PeerDenials, PeerLogFile, PeerLogReply, PeerLogWindowRequest } from "./agent-reads";
 import { encodeWatchLogOutput, readWatchLogFiles, type PeerWatchLog } from "./watch-log-files";
 import { IB_VERSION } from "../ib-version";
 
@@ -875,6 +876,30 @@ export class PeerService {
     const conn = this.poller.connectedConnection(peerId);
     if (!conn) throw new Error("Machine is disconnected");
     return requestAgentPrompt(conn, repo, id, this.deps.setTimer);
+  }
+
+  // The right-pane reads (plan Phase 8, SPEC §20.4). Contract stubs: each
+  // applies the startup caller decision, checks the pairing and needs the
+  // connected link, as fetchAgentPrompt does.
+
+  /** The agent's DIFF pane text as its own machine shows it: `diffAgent`'s output, cleaned and capped. */
+  async fetchAgentDiffText(_peerId: string, _repo: string, _id: string): Promise<string> {
+    throw new Error("Remote diff text is not implemented yet");
+  }
+
+  /** The agent's STATUS pane text as its own machine shows it: `statusAgent`'s output, cleaned and capped. */
+  async fetchAgentStatus(_peerId: string, _repo: string, _id: string): Promise<string> {
+    throw new Error("Remote status is not implemented yet");
+  }
+
+  /** One of the agent's logs: its size, and with `window` the window `readAgentFileWindow` reads. */
+  async fetchAgentLog(_peerId: string, _repo: string, _id: string, _file: PeerLogFile, _window: PeerLogWindowRequest | null): Promise<PeerLogReply> {
+    throw new Error("Remote logs are not implemented yet");
+  }
+
+  /** The denials `parseDenials` finds in the agent's whole `agent.log`, capped. */
+  async fetchAgentDenials(_peerId: string, _repo: string, _id: string): Promise<PeerDenials> {
+    throw new Error("Remote denials are not implemented yet");
   }
 
   /**

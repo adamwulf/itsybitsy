@@ -109,7 +109,7 @@ import { detectAgentStates } from "../agents";
 import { acknowledgeQuestion, newAgent, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent } from "../ib-commands";
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { listRepos } from "../registry";
-import { PEER_ALPN, requestAgentDiff, requestAgentPrompt, requestNewAgent, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
+import { PEER_ALPN, requestAgentDenials, requestAgentDiff, requestAgentDiffText, requestAgentLog, requestAgentPrompt, requestAgentStatus, requestNewAgent, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
 import { captureMarkedCoordinatorPane, sendTmuxEscape } from "../tmux-poller";
 import { classifyCoordinatorState, IB_COORDINATOR_SESSION } from "../coordinator";
 import { stripAnsi } from "../parse-state";
@@ -174,6 +174,11 @@ export interface PeerServiceDeps {
   captureAgent?: PeerResponderDeps["captureAgent"];
   captureDiff?: PeerResponderDeps["captureDiff"];
   readPrompt?: PeerResponderDeps["readPrompt"];
+  /** The right-pane reads a peer may make of this machine's agents (agent-reads.ts). */
+  readDiffText?: PeerResponderDeps["readDiffText"];
+  readStatus?: PeerResponderDeps["readStatus"];
+  readLog?: PeerResponderDeps["readLog"];
+  readDenials?: PeerResponderDeps["readDenials"];
   /** This machine's watch log files for a peer's `watch-log` request (`ib export-logs`). */
   readWatchLog?: PeerResponderDeps["readWatchLog"];
   remoteStartDenial: string | null | Promise<string | null>;
@@ -878,28 +883,37 @@ export class PeerService {
     return requestAgentPrompt(conn, repo, id, this.deps.setTimer);
   }
 
-  // The right-pane reads (plan Phase 8, SPEC §20.4). Contract stubs: each
-  // applies the startup caller decision, checks the pairing and needs the
-  // connected link, as fetchAgentPrompt does.
+  // The right-pane reads (plan Phase 8, SPEC §20.4 "Agent right-pane reads").
+  // Each applies the startup caller decision, checks the pairing and needs
+  // the connected link, as fetchAgentPrompt does.
+
+  /** The connected link for a dashboard read of `peerId`'s agents; throws the read's refusal. */
+  private async readLink(peerId: string): Promise<PairConnection> {
+    if (this.remoteStartDenial !== null) throw new Error(this.remoteStartDenial);
+    if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error("Machine is disconnected");
+    return conn;
+  }
 
   /** The agent's DIFF pane text as its own machine shows it: `diffAgent`'s output, cleaned and capped. */
-  async fetchAgentDiffText(_peerId: string, _repo: string, _id: string): Promise<string> {
-    throw new Error("Remote diff text is not implemented yet");
+  async fetchAgentDiffText(peerId: string, repo: string, id: string): Promise<string> {
+    return requestAgentDiffText(await this.readLink(peerId), repo, id, this.deps.setTimer);
   }
 
   /** The agent's STATUS pane text as its own machine shows it: `statusAgent`'s output, cleaned and capped. */
-  async fetchAgentStatus(_peerId: string, _repo: string, _id: string): Promise<string> {
-    throw new Error("Remote status is not implemented yet");
+  async fetchAgentStatus(peerId: string, repo: string, id: string): Promise<string> {
+    return requestAgentStatus(await this.readLink(peerId), repo, id, this.deps.setTimer);
   }
 
   /** One of the agent's logs: its size, and with `window` the window `readAgentFileWindow` reads. */
-  async fetchAgentLog(_peerId: string, _repo: string, _id: string, _file: PeerLogFile, _window: PeerLogWindowRequest | null): Promise<PeerLogReply> {
-    throw new Error("Remote logs are not implemented yet");
+  async fetchAgentLog(peerId: string, repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null): Promise<PeerLogReply> {
+    return requestAgentLog(await this.readLink(peerId), repo, id, file, window, this.deps.setTimer);
   }
 
   /** The denials `parseDenials` finds in the agent's whole `agent.log`, capped. */
-  async fetchAgentDenials(_peerId: string, _repo: string, _id: string): Promise<PeerDenials> {
-    throw new Error("Remote denials are not implemented yet");
+  async fetchAgentDenials(peerId: string, repo: string, id: string): Promise<PeerDenials> {
+    return requestAgentDenials(await this.readLink(peerId), repo, id, this.deps.setTimer);
   }
 
   /**
@@ -1385,6 +1399,10 @@ export class PeerService {
           captureAgent: this.deps.captureAgent,
           captureDiff: this.deps.captureDiff,
           readPrompt: this.deps.readPrompt,
+          readDiffText: this.deps.readDiffText,
+          readStatus: this.deps.readStatus,
+          readLog: this.deps.readLog,
+          readDenials: this.deps.readDenials,
           readWatchLog: this.deps.readWatchLog,
           transfers: this.transfers,
           terminal: this.deps.terminal,

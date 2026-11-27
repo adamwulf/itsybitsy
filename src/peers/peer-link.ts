@@ -55,9 +55,12 @@ import {
 } from "./send-frame";
 import { isStoredRepoName, repoDisplayName, type RepoEntry } from "../registry";
 import { isValidAgentId } from "../validation";
-import { resolveAgentIcon, type Agent, type AgentMeta, type PendingQuestion } from "../agents";
+import { resolveAgentIcon, type Agent, type AgentMeta, type DenialEntry, type PendingQuestion } from "../agents";
 import { truncateToWidth } from "@mariozechner/pi-tui";
-import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
+import {
+  isCollectorAlert, isSharedAgent, MAX_PEER_DENIALS, PEER_LOG_FILE_NAMES, PEER_LOG_WINDOW_LIMITS,
+  type AgentLogRead, type PeerDenials, type PeerLogFile, type PeerLogReply, type PeerLogWindow, type PeerLogWindowRequest,
+} from "./agent-reads";
 import { isSafeCloneRelPath } from "../clone-repo";
 import { PairProtocolError, type PairCloseInfo, type PairConnection, type PairStream } from "./pairing";
 import { shortPeerId } from "./store";
@@ -271,6 +274,90 @@ function encodePane(op: PeerPaneTarget["op"], pane: PeerPane): Uint8Array {
   return encode(chars.slice(start).join("") + (first < lines.length ? "\n" : "") + tail);
 }
 
+/** The last line of a DIFF or STATUS reply that the reply cap cut. */
+export const PEER_TEXT_CUT_LINE = `── cut at the ${PEER_MAX_REPLY_BYTES}-byte reply limit ──`;
+
+/** The bytes `value` adds inside a JSON reply: its encoded JSON, quotes included for a string. */
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
+
+/**
+ * A DIFF or STATUS reply (SPEC §20.4 "Agent right-pane reads"): the text
+ * cleaned with {@link cleanLines}, then measured. Both panes are top-anchored,
+ * so a text over the reply cap keeps the leading whole lines that fit and
+ * ends with {@link PEER_TEXT_CUT_LINE}.
+ */
+function encodeTopText(op: "agent-diff-text" | "agent-status", text: string): Uint8Array {
+  const clean = cleanLines(text);
+  const reply = encodeJson({ op, text: clean });
+  if (reply.length <= PEER_MAX_REPLY_BYTES) return reply;
+  // Each kept line costs its JSON text and the escaped line break after it
+  // (`\n`, 2 bytes): as many bytes as its quoted JSON string.
+  let remaining = PEER_MAX_REPLY_BYTES - encodeJson({ op, text: PEER_TEXT_CUT_LINE }).length;
+  const lines = clean.split("\n");
+  let kept = 0;
+  while (kept < lines.length) {
+    const cost = jsonBytes(lines[kept]);
+    if (cost > remaining) break;
+    remaining -= cost;
+    kept++;
+  }
+  return encodeJson({ op, text: [...lines.slice(0, kept), PEER_TEXT_CUT_LINE].join("\n") });
+}
+
+/** A log or denial line as it crosses: tabs expanded, every control and format character dropped (one line). */
+const cleanLine = (text: string): string => cleanField(expandTabs(text));
+
+/**
+ * An `agent-log` reply. Each window line is cleaned before it is measured. A
+ * window is bottom-anchored, so one over the reply cap keeps the newest lines
+ * that fit and reports `atTop: false`; when even the newest line does not
+ * fit, the window is the local `<file> line too long to window` placeholder.
+ */
+function encodeLogReply({ size, window }: AgentLogRead, fileName: string): Uint8Array {
+  if (window === null) return encodeJson({ op: "agent-log", size, window: null });
+  const fileState = window.fileState ?? null;
+  const encode = (lines: string[], atTop: boolean, isPlaceholder: boolean, state: PeerLogWindow["fileState"]) =>
+    encodeJson({ op: "agent-log", size, window: { lines, fileSize: window.fileSize, atTop, isPlaceholder, fileState: state } });
+  const lines = window.lines.map(cleanLine);
+  const reply = encode(lines, window.atTop, window.isPlaceholder, fileState);
+  if (reply.length <= PEER_MAX_REPLY_BYTES) return reply;
+  // Each kept line costs its JSON string and a comma, one comma fewer than lines.
+  let remaining = PEER_MAX_REPLY_BYTES - encode([], false, window.isPlaceholder, fileState).length + 1;
+  let first = lines.length;
+  while (first > 0) {
+    const cost = jsonBytes(lines[first - 1]) + 1;
+    if (cost > remaining) break;
+    remaining -= cost;
+    first--;
+  }
+  const newest = lines.findLastIndex(line => line !== "");
+  if (newest >= 0 && first > newest) return encode([`${fileName} line too long to window`], false, true, null);
+  return encode(lines.slice(first), false, window.isPlaceholder, fileState);
+}
+
+/**
+ * An `agent-denials` reply: `total` and `alerts` count every entry, and
+ * `denials` is the newest {@link MAX_PEER_DENIALS} of them, each cleaned,
+ * less the oldest until the reply fits its cap.
+ */
+function encodeDenialsReply(entries: readonly DenialEntry[]): Uint8Array {
+  const total = entries.length;
+  const alerts = entries.filter(entry => isCollectorAlert(entry.line)).length;
+  const denials = entries.slice(-MAX_PEER_DENIALS).map(({ timestamp, epoch, line }) => ({ timestamp: cleanLine(timestamp), epoch, line: cleanLine(line) }));
+  const encode = (list: DenialEntry[]) => encodeJson({ op: "agent-denials", total, alerts, denials: list });
+  const reply = encode(denials);
+  if (reply.length <= PEER_MAX_REPLY_BYTES) return reply;
+  let remaining = PEER_MAX_REPLY_BYTES - encode([]).length + 1;
+  let first = denials.length;
+  while (first > 0) {
+    const cost = jsonBytes(denials[first - 1]) + 1;
+    if (cost > remaining) break;
+    remaining -= cost;
+    first--;
+  }
+  return encode(denials.slice(first));
+}
+
 /**
  * The `agents` reply. `questions` are the watcher's pending questions from the
  * same refresh as `agents`: only those of an agent the reply sends, each named
@@ -340,11 +427,12 @@ function sendDiagnostic(text: string) {
  * (`AgentWatcher.lastDetectedAgents` in `ib watch`): the twelve
  * allowed fields of each agent, and no system coordinator. (The system
  * coordinator has no agent directory, so the watcher never lists it; the
- * filter keeps it out even if that changes.)
+ * filter keeps it out even if that changes.) The right-pane reads serve the
+ * same agents (`isSharedAgent`).
  */
 export function toRemoteAgents(agents: readonly Agent[]): RemoteAgent[] {
   return agents
-    .filter((a) => !a.metadataError && a.meta.agentType !== SYSTEM_COORDINATOR_TYPE)
+    .filter(isSharedAgent)
     .map((a) => ({
       id: a.id,
       nickname: a.meta.nickname ?? null,
@@ -673,6 +761,98 @@ export function requestAgentPrompt(conn: PairConnection, repo: string, id: strin
     refusal: cleanRemoteText,
     malformed: "malformed agent-prompt reply",
   }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Agent prompt request timed out")] });
+}
+
+/** DIFF and STATUS run git on the other side. */
+const AGENT_TEXT_TIMEOUT_MS = 30_000;
+/** The log and denials reads read one file. */
+const AGENT_FILE_TIMEOUT_MS = 15_000;
+
+/** A DIFF or STATUS read: the text its own pane shows, safe to draw (line breaks kept). */
+function requestAgentText(conn: PairConnection, op: "agent-diff-text" | "agent-status", repo: string, id: string, setTimer: Timer, timedOut: string): Promise<string> {
+  return clientExchange(conn, encodeJson({ op, repo, id }), bytes => decodeReply(bytes, {
+    success: reply => reply.op !== op || typeof reply.text !== "string" ? NOT_SUCCESS : cleanLines(reply.text),
+    refusal: cleanRemoteText,
+    malformed: `malformed ${op} reply`,
+  }), { setTimer, timeout: [AGENT_TEXT_TIMEOUT_MS, new Error(timedOut)] });
+}
+
+/** The agent's DIFF pane text on its own machine: its branch's committed diff against its parent, cleaned and capped. */
+export function requestAgentDiffText(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<string> {
+  return requestAgentText(conn, "agent-diff-text", repo, id, setTimer, "Agent diff request timed out");
+}
+
+/** The agent's STATUS pane text on its own machine, cleaned and capped. */
+export function requestAgentStatus(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<string> {
+  return requestAgentText(conn, "agent-status", repo, id, setTimer, "Agent status request timed out");
+}
+
+/** A size or count from the other side: a safe integer from 0. */
+const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** A received log window, every field required with its type; null when it is not one. */
+function parseLogWindow(value: unknown): PeerLogWindow | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const { lines, fileSize, atTop, isPlaceholder, fileState } = value as Record<string, unknown>;
+  if (!Array.isArray(lines) || !lines.every(line => typeof line === "string") || !isCount(fileSize)
+    || typeof atTop !== "boolean" || typeof isPlaceholder !== "boolean"
+    || !(fileState === null || fileState === "missing" || fileState === "empty")) return null;
+  return { lines: lines.map(cleanLine), fileSize, atTop, isPlaceholder, fileState };
+}
+
+/** `value` clamped into `limit`: the dialer asks only for what the other side accepts. */
+const clampWindowInput = (value: number, { min, max }: { min: number; max: number }): number =>
+  Number.isFinite(value) ? Math.min(max, Math.max(min, Math.trunc(value))) : min;
+
+/**
+ * One of the agent's logs on its own machine: the file's size, and with
+ * `window` the window its local tail-log pane reads, each line safe to draw.
+ * The window's inputs are clamped into {@link PEER_LOG_WINDOW_LIMITS}.
+ */
+export function requestAgentLog(conn: PairConnection, repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null,
+  setTimer = realTimer): Promise<PeerLogReply> {
+  const asked = window && {
+    rows: clampWindowInput(window.rows, PEER_LOG_WINDOW_LIMITS.rows),
+    scrollOffset: clampWindowInput(window.scrollOffset, PEER_LOG_WINDOW_LIMITS.scrollOffset),
+    bufferRows: clampWindowInput(window.bufferRows, PEER_LOG_WINDOW_LIMITS.bufferRows),
+  };
+  return clientExchange(conn, encodeJson({ op: "agent-log", repo, id, file, window: asked }), bytes => decodeReply(bytes, {
+    success: reply => {
+      if (reply.op !== "agent-log" || !(reply.size === null || isCount(reply.size))) return NOT_SUCCESS;
+      // A window exactly when this side asked for one.
+      if (asked === null) return reply.window === null ? { size: reply.size, window: null } : NOT_SUCCESS;
+      const parsed = parseLogWindow(reply.window);
+      return parsed === null ? NOT_SUCCESS : { size: reply.size, window: parsed };
+    },
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-log reply",
+  }), { setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent log request timed out")] });
+}
+
+/** A received denial entry, every field required with its type; null when it is not one. */
+function parseDenialEntry(value: unknown): DenialEntry | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const { timestamp, epoch, line } = value as Record<string, unknown>;
+  if (typeof timestamp !== "string" || typeof epoch !== "number" || !Number.isFinite(epoch) || typeof line !== "string") return null;
+  return { timestamp: cleanLine(timestamp), epoch, line: cleanLine(line) };
+}
+
+/**
+ * The denials in the agent's whole `agent.log` on its own machine: the
+ * totals, and the newest entries, each safe to draw.
+ */
+export function requestAgentDenials(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<PeerDenials> {
+  return clientExchange(conn, encodeJson({ op: "agent-denials", repo, id }), bytes => decodeReply(bytes, {
+    success: reply => {
+      const { op, total, alerts, denials } = reply;
+      if (op !== "agent-denials" || !isCount(total) || !isCount(alerts) || alerts > total
+        || !Array.isArray(denials) || denials.length > Math.min(total, MAX_PEER_DENIALS)) return NOT_SUCCESS;
+      const entries = denials.map(parseDenialEntry);
+      return entries.includes(null) ? NOT_SUCCESS : { total, alerts, denials: entries as DenialEntry[] };
+    },
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-denials reply",
+  }), { setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent denials request timed out")] });
 }
 
 export function requestAgentDiff(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<AgentDiff> {
@@ -1167,6 +1347,16 @@ export interface PeerResponderDeps {
   captureAgent?(repo: string, id: string, lines: number): Promise<PeerPane>;
   captureDiff?(repo: string, id: string): Promise<AgentDiff>;
   readPrompt?(repo: string, id: string): Promise<string>;
+  /**
+   * The right-pane reads of an agent the `agents` reply lists (agent-reads.ts):
+   * what the local DIFF and STATUS panes show, one log's size and window, and
+   * every denial in `agent.log`, as the local loaders read them. Each throws
+   * for any other agent. The op cleans and caps the result.
+   */
+  readDiffText?(repo: string, id: string): Promise<string>;
+  readStatus?(repo: string, id: string): Promise<string>;
+  readLog?(repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null): Promise<AgentLogRead>;
+  readDenials?(repo: string, id: string): Promise<DenialEntry[]>;
   /** This machine's name, `ib` version and watch log files, for a `watch-log` request. Without it the request is refused. */
   readWatchLog?(): Promise<{ name: string; version: string; files: WatchLogFile[] }>;
   /** Transfers per peer (transfer-activity.ts): a `watch-log` reply's write is one. */
@@ -1423,6 +1613,35 @@ function paneLines(request: PeerRequest, fallback?: number): number {
   return clampPaneLines(count);
 }
 
+/** A read's `repo` and `id`, which must be strings. */
+function agentTarget(request: PeerRequest): { repo: string; id: string } {
+  if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Expected repo and agent id");
+  return { repo: request.repo, id: request.id };
+}
+
+/** An `agent-log` read's `file`: one of the closed set, by own key, so no path or inherited name (`constructor`) is one. */
+function logFile(request: PeerRequest): PeerLogFile {
+  const { file } = request;
+  if (typeof file !== "string" || !Object.hasOwn(PEER_LOG_FILE_NAMES, file)) throw new Error("Unknown log file");
+  return file as PeerLogFile;
+}
+
+/** An `agent-log` read's `window`: null for a size-only read, else the three integers inside {@link PEER_LOG_WINDOW_LIMITS}. */
+function logWindow(request: PeerRequest): PeerLogWindowRequest | null {
+  const { window } = request;
+  if (window === null) return null;
+  if (typeof window !== "object" || window === undefined || Array.isArray(window)) throw new Error("Expected a log window or null");
+  const input = (key: keyof PeerLogWindowRequest): number => {
+    const value = (window as Record<string, unknown>)[key];
+    const { min, max } = PEER_LOG_WINDOW_LIMITS[key];
+    if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+      throw new Error(`Log window ${key} must be an integer from ${min} to ${max}`);
+    }
+    return value;
+  };
+  return { rows: input("rows"), scrollOffset: input("scrollOffset"), bufferRows: input("bufferRows") };
+}
+
 /**
  * Every JSON op the responder answers (SPEC §20.4 "Requests"), by its `op`.
  * Any other op gets `unknown op "<op>"` and the connection stays open.
@@ -1490,6 +1709,49 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     },
     errorReason: cleanRemoteText,
     // Reading prompt.txt is asynchronous, as a capture is.
+    recheckPairing: true,
+  },
+  // The right-pane reads (SPEC §20.4 "Agent right-pane reads"). Each runs git
+  // or reads a file, asynchronously, as a capture does.
+  "agent-diff-text": {
+    answer: async (request, { deps }) => {
+      const { repo, id } = agentTarget(request);
+      if (!deps.readDiffText) throw new Error("Remote diff text is unavailable");
+      return encodeTopText("agent-diff-text", await deps.readDiffText(repo, id));
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+  },
+  "agent-status": {
+    answer: async (request, { deps }) => {
+      const { repo, id } = agentTarget(request);
+      if (!deps.readStatus) throw new Error("Remote status is unavailable");
+      return encodeTopText("agent-status", await deps.readStatus(repo, id));
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+  },
+  "agent-log": {
+    answer: async (request, { deps }) => {
+      const { repo, id } = agentTarget(request);
+      const file = logFile(request);
+      const window = logWindow(request);
+      if (!deps.readLog) throw new Error("Remote logs are unavailable");
+      const read = await deps.readLog(repo, id, file, window);
+      // The dialer requires a window exactly when it asked for one.
+      if ((read.window === null) !== (window === null)) throw new Error("Log read failed");
+      return encodeLogReply(read, PEER_LOG_FILE_NAMES[file]);
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+  },
+  "agent-denials": {
+    answer: async (request, { deps }) => {
+      const { repo, id } = agentTarget(request);
+      if (!deps.readDenials) throw new Error("Remote denials are unavailable");
+      return encodeDenialsReply(await deps.readDenials(repo, id));
+    },
+    errorReason: cleanRemoteText,
     recheckPairing: true,
   },
   "new-agent": {

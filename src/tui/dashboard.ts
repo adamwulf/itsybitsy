@@ -133,6 +133,7 @@ import { telegramLight, type TelegramConnectionView } from "../channels/connecti
 import { syncPeersDialog, type PeersDialogService } from "./peers-dialog";
 import { buildScheduledTaskFormContent } from "./scheduled-dialog";
 import { captureAgentPane, readAgentPromptText } from "../peers/agent-pane";
+import { readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText } from "../peers/agent-reads";
 import { PeerService, defaultPeerServiceDeps, type PeerServiceView } from "../peers/service";
 import { localTerminalHost } from "../peers/terminal-host";
 import { remoteTerminalSessionFor } from "../peers/terminal-window";
@@ -4731,6 +4732,11 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   peerDeps.captureAgent = (repo, id, lines) => captureAgentPane(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, lines);
   peerDeps.captureDiff = (repo, id) => captureAgentDiff(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
   peerDeps.readPrompt = (repo, id) => readAgentPromptText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
+  // The right-pane reads (SPEC §20.4 "Agent right-pane reads") serve the agents the link reports.
+  peerDeps.readDiffText = (repo, id) => readAgentDiffText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
+  peerDeps.readStatus = (repo, id) => readAgentStatusText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
+  peerDeps.readLog = (repo, id, file, window) => readAgentLogWindow(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, file, window);
+  peerDeps.readDenials = (repo, id) => readAgentDenials(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
   // Remote terminals (SPEC §20.4) attach to the same agents the link reports.
   peerDeps.terminal = localTerminalHost(() => dashboard.watcher?.lastDetectedAgents ?? []);
   const peerService = new PeerService(peerDeps);

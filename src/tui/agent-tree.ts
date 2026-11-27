@@ -984,6 +984,15 @@ export class AgentTreeComponent implements Component {
     return null;
   }
 
+  /**
+   * Every remote agent row of every peer repo, shown or not (SPEC §20.5), in
+   * repo order: the remote side of the `s` dialog's fan-out (send-fanout.ts),
+   * which V and Favorites must not narrow.
+   */
+  remoteAgentRows(): Extract<RemoteEntry, { kind: "remote-agent" }>[] {
+    return [...this.peerRepos.values()].flatMap((peerRepo) => peerRepo.nodes.map(({ row }) => row));
+  }
+
   /** Select this local agent's row (its fully qualified id, in its own repo). Returns true if found. */
   selectAgent(agent: Agent): boolean {
     return this.selectAgentRow(this.agentKey(agent), agent.repoPath);

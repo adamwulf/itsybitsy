@@ -1917,6 +1917,23 @@ describe("fully qualified row keys", () => {
     expect(tree.selection?.kind === "remote" && peerEntryKey(tree.selection.entry)).toBe("Laptop/alpha/asker");
   });
 
+  test("remoteAgentRows lists every peer's agent rows in every repo, shown or not, without repo coordinators", () => {
+    const { tree } = twoRepos();
+    const remote = (id: string, repo: string, state = "running", agentType = "worker") => ({ id, nickname: null, repoName: repo, repoRegistryName: repo,
+      repoPath: `/r/${repo}`, state, agentType, manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "" });
+    const repos = ["alpha", "gamma"].map((registryName) => ({ registryName, displayName: registryName, remoteUrl: null, relPath: null }));
+    tree.setPeerLinks([
+      { id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, repos, questions: [],
+        agents: [remote("live", "alpha"), remote("done", "gamma", "stopped"), remote("coord", "alpha", "running", "repo-coordinator")] },
+      { id: "b2".repeat(32), name: "Desk", connected: false, connectedAt: null, lastOkAt: 1, coordinator: null, lastError: "lost", repos, questions: [],
+        agents: [remote("away", "alpha")] },
+    ]);
+    tree.setRepoFilter("running-only");
+    tree.setFavoritesOnly(true);
+    expect(tree.visibleList.some((f) => f.kind === "remote-agent")).toBe(false);
+    expect(tree.remoteAgentRows().map(peerEntryKey).sort()).toEqual(["Desk/alpha/away", "Laptop/alpha/live", "Laptop/gamma/done"]);
+  });
+
   test("a vanished local row clamps within the local rows (local keys start with this machine's name)", () => {
     const { tree, betaDup } = twoRepos();
     const remote = { id: "x", nickname: null, repoName: "r", repoRegistryName: "r", repoPath: "/r", state: "running", agentType: null, manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "" };

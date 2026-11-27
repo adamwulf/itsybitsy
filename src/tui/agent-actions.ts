@@ -44,6 +44,14 @@ import { choosePaths, peerAttachmentPrompt, promptAndStageAttachmentsIfNeeded } 
 import { peerAttachmentCandidates, stagePeerAttachments, type PeerAttachmentCandidate, type StagedPeerAttachments } from "../peers/dashboard-attachments";
 import { TextBuffer } from "./text-buffer";
 import { newSendTargetField } from "./send-target";
+import {
+  FanOutLedger, fanOutNotice, fanOutRecipients, noRecipientsNotice, PendingFanOut, startFanOut,
+  type FanOutChoice, type FanOutRecipient,
+} from "./send-fanout";
+import { prepareFanOutAttachments, type FanOutAttachments, type FanOutPicker } from "./fanout-attachments";
+import { remoteMessageTarget } from "./peer-repos";
+import { textHeader } from "../peers/peer-outbox";
+import { remoteSendDenial } from "../peers/remote-start-caller";
 import { readConfig, writeConfig, CONFIG_KEYS, defaultUserConfigPath } from "../config";
 import { attachmentSettingKey, TRANSFER_SETTING_BOUNDS } from "../peers/transfer-limits";
 import type { ConfigResult } from "../config";
@@ -173,7 +181,16 @@ export interface ActionCtx {
     selectByRepoPath(repoPath: string): boolean;
     selectSystemCoordinator(): boolean;
     remoteAgentRow(peerId: string, repo: string, id: string): Extract<RemoteEntry, { kind: "remote-agent" }> | null;
+    /** Every remote agent row, shown or not: the remote side of the `s` dialog's fan-out (send-fanout.ts). */
+    remoteAgentRows(): Extract<RemoteEntry, { kind: "remote-agent" }>[];
   };
+  /**
+   * Show a fan-out with remote recipients (plan Phase 12, SPEC §20.5) as one
+   * pending entry in the header alert until its `done` settles. Esc cancels
+   * the newest one's unwritten remainder, and dashboard shutdown stops it and
+   * waits for it.
+   */
+  trackFanOut(fanOut: PendingFanOut): void;
   /**
    * §17.3a / §17.3: handlers that need to gate on the FOCUSED PANEL (the
    * team-send branch, the `@`-jump's "always force-select in Agents" rule) read
@@ -1262,8 +1279,9 @@ export function handleMerge(ctx: ActionCtx) {
 }
 
 /**
- * What the single-target send dialog sends to (plan Phase 5): a local agent, a
- * per-repo coordinator, or a remote agent or peer coordinator.
+ * What the send dialog sends to (plan Phases 5 and 12): a local agent, a
+ * per-repo coordinator, or a remote agent or peer coordinator, and for an
+ * agent the fan-out its `To:` field can pick instead.
  */
 interface SendDialogTarget {
   /** The dialog's title: `Send message to <target>:`. */
@@ -1275,21 +1293,27 @@ interface SendDialogTarget {
    * send ended at once.
    */
   send(text: string, controls: SendDialogControls): Promise<unknown> | void;
-  /** When set, the dialog has the send-to-all toggle (Ctrl-A), and this sends while it is on. */
-  sendAll?: SendDialogTarget["send"];
+  /**
+   * When set, the dialog has the `To:` field (send-target.ts), and a choice
+   * other than this agent sends with this instead of `send`, under the same
+   * contract.
+   */
+  fanOut?(choice: FanOutChoice, text: string, controls: SendDialogControls): Promise<unknown> | void;
   /** When set, the dialog has [Send Esc], which runs this. */
   sendEsc?: () => void;
 }
 
 /**
- * The one single-target send dialog, local and remote. Send with an empty
- * draft closes it with `Send cancelled`, so no attachment is copied. While a
- * send is in flight the dialog is frozen: a second Send is ignored, and Esc
- * does only what the send set. It closes when the recipient accepts and keeps
- * the draft otherwise. A send that is pending in the header alert (a remote
- * one, SPEC §20.5) closes it at once instead, since a remote send waits on the
- * whole transfer; when that send then fails or is cancelled, the dialog comes
- * back with its draft, unless another dialog is open by then.
+ * The one send dialog, local and remote. Send with an empty draft closes it
+ * with `Send cancelled`, so no attachment is copied. While a send is in
+ * flight the dialog is frozen: a second Send is ignored, the `To:` field does
+ * not move, and Esc does only what the send set. It closes when the
+ * recipients accept and keeps the draft otherwise. A send that is pending in
+ * the header alert (a remote one, or a fan-out with remote recipients, SPEC
+ * §20.5) closes it at once instead, since it waits on whole transfers; when
+ * that send then fails or is cancelled, the dialog comes back with its draft,
+ * its `To:` choice and its fan-out ledger, unless another dialog is open by
+ * then.
  */
 function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
   const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
@@ -1297,7 +1321,7 @@ function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
     prompt: target.title,
     buffer: new TextBuffer(),
     focusedButton: "text",
-    ...(target.sendAll ? { target: newSendTargetField() } : {}),
+    ...(target.fanOut ? { target: newSendTargetField() } : {}),
     ...(target.sendEsc ? { onSendEsc: target.sendEsc } : {}),
     onSubmit: (message: string) => {
       if (dialog.inFlight) return;
@@ -1318,9 +1342,9 @@ function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
           if (!pending) ctx.closeDialog();
         },
       };
-      const send = dialog.target && dialog.target.choice !== "agent" && target.sendAll ? target.sendAll : target.send;
+      const choice = dialog.target?.choice ?? "agent";
       dialog.inFlight = true;
-      const running = send(trimmed, controls);
+      const running = choice !== "agent" && target.fanOut ? target.fanOut(choice, trimmed, controls) : target.send(trimmed, controls);
       if (!running) { dialog.inFlight = false; return; }
       void running.finally(() => {
         dialog.inFlight = false;
@@ -1334,68 +1358,161 @@ function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
   ctx.showDialog(dialog);
 }
 
+/** The busy pause's timer (send-fanout.ts); tests replace it with setFanOutTimerForTests. */
+let fanOutTimer = (ms: number, fn: () => void) => {
+  const timer = setTimeout(fn, ms);
+  return () => clearTimeout(timer);
+};
+
+/** Replace the fan-out's busy-pause timer; returns a function that restores it. */
+export function setFanOutTimerForTests(timer: typeof fanOutTimer): () => void {
+  const previous = fanOutTimer;
+  fanOutTimer = timer;
+  return () => { fanOutTimer = previous; };
+}
+
 /**
- * The send-to-all toggle's send: `text` to every non-archived agent with an
- * active tmux session, its attachments staged once from `agent`'s repo.
- * `acceptedAll` remembers the recipients already accepted, so an
- * identical-draft retry after a partial failure resends only the remainder.
- * It is scoped to `acceptedAllKey` (the exact message) and reset the moment
- * the draft text changes, so an EDITED message is sent afresh to everyone.
+ * The one picker of a fan-out (fanout-attachments.ts) in place of the frozen
+ * `s` dialog, which comes back when it closes, as a remote send's path dialog
+ * does. Aborting `signal` closes it.
  */
-function sendToAllAgents(ctx: ActionCtx, agent: Agent): SendDialogTarget["send"] {
-  const acceptedAll = new Set<string>();
-  let acceptedAllKey = "";
-  return (text, controls) => {
-    if (text !== acceptedAllKey) { acceptedAll.clear(); acceptedAllKey = text; }
-    const targets = ctx.agentTree.flatList.filter(
-      (f): f is Extract<FlatEntry, { kind: "agent" }> => f.kind === "agent" && !f.agent.archived && !!f.agent.meta.tmux_session
-    );
-    if (targets.length === 0) { ctx.closeDialog(); ctx.setNotice("No active agents to send to", "error"); return; }
-    // Never resend to a recipient that accepted this message on an earlier attempt.
-    const pending = targets.filter((f) => !acceptedAll.has(f.agent.id));
-    if (pending.length === 0) {
+function chooseFanOutPaths(ctx: ActionCtx, picker: FanOutPicker, signal: AbortSignal): Promise<Set<string> | null> {
+  const previous = ctx.dialog;
+  return choosePaths({
+    ...picker, signal, openDialog: () => ctx.dialog,
+    showDialog: (dialog) => ctx.showDialog(dialog),
+    closeDialog: () => {
+      ctx.closeDialog();
+      if (previous) ctx.showDialog(previous);
+    },
+  });
+}
+
+/**
+ * An `s` dialog's fan-out (plan Phase 12, SPEC §20.5): a send to all, local
+ * or remote agents, with the ledger of the dialog's draft. `checkout` is the
+ * selected agent's repo on this machine, which attachment paths resolve
+ * against; undefined for a remote agent whose repo is not registered here.
+ *
+ * - The startup caller decision refuses All and Remote before anything else,
+ *   local recipients included, and the dialog keeps its draft.
+ * - A choice that reaches nobody closes the dialog with its notice.
+ * - A Send that finds every recipient already in the ledger (accepted or
+ *   unknown) sends nothing, closes the dialog and shows the notice.
+ */
+function fanOutSend(ctx: ActionCtx, checkout: string | undefined): NonNullable<SendDialogTarget["fanOut"]> {
+  const ledger = new FanOutLedger();
+  return (choice, text, controls) => {
+    const denial = choice === "local" ? null : ctx.peerService?.remoteStartDenial ?? null;
+    if (denial !== null) { ctx.setNotice(remoteSendDenial(denial), "error"); return; }
+    ledger.useDraft(text);
+    const recipients = fanOutRecipients(choice, {
+      flatList: ctx.agentTree.flatList, machineName: ctx.agentTree.machineName, remoteRows: ctx.agentTree.remoteAgentRows(),
+    });
+    if (!recipients.length) { ctx.closeDialog(); ctx.setNotice(noRecipientsNotice(choice), "error"); return; }
+    const unsent = ledger.unsent(recipients);
+    if (!unsent.length) {
       controls.accepted();
-      ctx.setNotice(`Sent to ${acceptedAll.size} agents`, "info");
+      const notice = fanOutNotice(ledger);
+      ctx.setNotice(notice.text, notice.kind);
       return;
     }
-    return ctx.executeAndRefresh(async () => {
-      await promptAndStageAttachmentsIfNeeded({
-        text,
-        baseDir: agent.repoPath,
-        showDialog: (dialog) => ctx.showDialog(dialog),
-        closeDialog: () => ctx.closeDialog(),
-        setNotice: (text, kind) => ctx.setNotice(text, kind),
-        onConfirm: async (processedText) => {
-          let failed = 0;
-          for (const f of pending) {
-            const result = await sendStagedMessage(f.agent, processedText, { cwd: "/", attachmentBaseDir: f.agent.repoPath });
-            if (result.ok) acceptedAll.add(f.agent.id); else failed++;
-          }
-          // The dialog closes only once every recipient has accepted.
-          if (failed === 0) {
-            controls.accepted();
-            ctx.setNotice(`Sent to ${acceptedAll.size} agents`, "info");
-          } else {
-            ctx.setNotice(`Sent to ${acceptedAll.size} agents, ${failed} failed — press Send to retry`, "error");
-          }
-        },
-        onCancel: () => {
-          ctx.setNotice("Send cancelled", "info");
-        },
-      });
-    });
+    return ctx.executeAndRefresh(() => runFanOut(ctx, { text, checkout, recipients: unsent, ledger, controls }));
   };
+}
+
+/**
+ * One Send of a fan-out: the one attachment decision, then the round, then
+ * its notice. With remote recipients it is one pending entry in the header
+ * alert from when the picker closes (the dialog closes then, as a remote
+ * send's does); a local-only one keeps the dialog frozen, where Esc cancels
+ * its remainder. Every recipient accepted closes the dialog. The remote
+ * staging is released once, after the round, and on every early return.
+ */
+async function runFanOut(ctx: ActionCtx, send: {
+  text: string; checkout: string | undefined; recipients: FanOutRecipient[]; ledger: FanOutLedger; controls: SendDialogControls;
+}) {
+  const { text, checkout, recipients, ledger, controls } = send;
+  const remoteCount = recipients.filter((r) => r.kind === "remote").length;
+  const pending = remoteCount ? new PendingFanOut(recipients.length) : null;
+  const staging = pending?.controller ?? new AbortController();
+  let shown = false;
+  const showPending = () => {
+    if (!pending || shown) return;
+    shown = true;
+    ctx.trackFanOut(pending);
+    controls.pending();
+  };
+  if (!pending) controls.setCancel(() => staging.abort(new Error("Send cancelled")));
+  let attachments: FanOutAttachments | null = null;
+  try {
+    try {
+      attachments = await prepareFanOutAttachments({
+        text, checkout, localCount: recipients.length - remoteCount, remoteCount, signal: staging.signal,
+        choose: async (picker) => {
+          const selected = await chooseFanOutPaths(ctx, picker, staging.signal);
+          // Staging what was checked can take a while: show it as pending meanwhile.
+          if (selected?.size) showPending();
+          return selected;
+        },
+        onCleanupError: (err) => ctx.addError?.(`Outgoing attachment cleanup failed: ${err}`),
+      });
+    } catch (err) {
+      if (staging.signal.aborted) ctx.setNotice("Send cancelled", "info");
+      else ctx.setNotice(err instanceof Error ? err.message : String(err), "error");
+      return;
+    }
+    if (!attachments || staging.signal.aborted) { ctx.setNotice("Send cancelled", "info"); return; }
+    showPending();
+    const { localText, remote } = attachments;
+    const round = startFanOut(recipients, ledger, {
+      sendLocal: async (r) => (await sendStagedMessage(r.agent, localText, { cwd: "/", attachmentBaseDir: r.agent.repoPath })).ok,
+      sendRemote: (r, transfer) => {
+        const service = ctx.peerService;
+        if (!service) throw new Error("Remote messaging is unavailable");
+        // A fresh header (a new UUID) per recipient, all streaming from the one staging.
+        const header = textHeader(remoteMessageTarget(r.row), remote.text, { kind: "user" });
+        header.files = remote.files;
+        if (remote.noPassthrough) header.noPassthrough = true;
+        return service.sendRemoteMessage(r.peerId, header, "dashboard", { filesDir: remote.filesDir, ...transfer });
+      },
+      setTimer: fanOutTimer,
+      onChange: () => ctx.tui?.requestRender(),
+    }, remote.totalBytes);
+    if (pending) pending.round = round;
+    else controls.setCancel(() => round.cancel());
+    const summary = await round.done;
+    const notice = fanOutNotice(ledger, summary);
+    ctx.setNotice(notice.text, notice.kind);
+    // The dialog closes only once no recipient is failed or cancelled.
+    if (!summary.failed && !summary.cancelled) controls.accepted();
+  } finally {
+    await attachments?.release();
+    pending?.finish();
+  }
+}
+
+/** The repo of this machine with `registryName`, which matches across machines ignoring case (SPEC §20.5). */
+function localRepoNamed(ctx: ActionCtx, registryName: string): RepoEntry | undefined {
+  return ctx.repos.find((r) => r.name.toLowerCase() === registryName.toLowerCase());
 }
 
 export function handleSend(ctx: ActionCtx) {
   // A remote agent or peer coordinator (SPEC §20.5); a remote-only header takes no message.
   const remote = selectedRemoteRow(ctx);
   if (remote) {
-    if (remote.recipient) {
-      // [Send Esc] on a remote agent (SPEC §20.4 "Remote Esc"); a peer coordinator's recipient has none.
-      const { sendLabel, send, sendEsc } = remote.recipient;
-      showSendDialog(ctx, { title: `Send message to ${sendLabel}:`, send, sendEsc });
-    }
+    if (!remote.recipient) return;
+    // [Send Esc] on a remote agent (SPEC §20.4 "Remote Esc"); a peer coordinator's recipient has none.
+    const { sendLabel, send, sendEsc } = remote.recipient;
+    // A remote agent's dialog has the `To:` field; a peer coordinator's does not.
+    const row = ctx.remoteSelection?.kind === "remote-agent" && remote.agent && ctx.remoteSelection.remote.agentType !== REPO_COORDINATOR_TYPE
+      ? ctx.remoteSelection : null;
+    showSendDialog(ctx, {
+      title: `Send message to ${sendLabel}:`,
+      send,
+      sendEsc,
+      ...(row ? { fanOut: fanOutSend(ctx, localRepoNamed(ctx, row.remote.repoRegistryName)?.path) } : {}),
+    });
     return;
   }
   // §17.3a: team-target branch — when the Teams tree OWNS THE ACTIVE
@@ -1441,7 +1558,7 @@ export function handleSend(ctx: ActionCtx) {
   showSendDialog(ctx, {
     title: `Send message to ${handle.sendLabel}:`,
     send: handle.send,
-    sendAll: sendToAllAgents(ctx, agent),
+    fanOut: fanOutSend(ctx, agent.repoPath),
     sendEsc: handle.sendEsc,
   });
 }
@@ -1450,7 +1567,7 @@ export function handleSend(ctx: ActionCtx) {
  * §17.3a: open a `Send message to @<team>:` dialog. On submit, resolve the
  * team's members from the dashboard's `lastAgents` (the same source the
  * Teams tree already uses) and call `ctx.teamSend` (the fan-out path, §16.4).
- * The `sendAll`/`Ctrl-A` toggle is intentionally omitted — a team send already
+ * The `To:` target field is intentionally omitted — a team send already
  * fans out, so the all-agents broadcast is a separate, repo-wide concern.
  *
  * fromAgent is left undefined: a `s`-key send from the dashboard is a CLI/
@@ -1561,7 +1678,7 @@ function handleSendToCoordinator(ctx: ActionCtx) {
  * The send dialog for a per-repo coordinator, `Send message to <id>
  * (coordinator):`. A repo coordinator is a normal repository agent (not the
  * global @system coordinator), so its human sends stage like any other. It has
- * [Send Esc] but no send-to-all toggle.
+ * [Send Esc] but no `To:` target field.
  */
 function handleSendToRepoCoordinator(ctx: ActionCtx, agent: Agent) {
   const handle = localAgentHandle(ctx, agent);

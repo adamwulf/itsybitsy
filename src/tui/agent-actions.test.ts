@@ -11,6 +11,7 @@ import type { RemoteEntry } from "../agents";
 import type { RemoteMessageEntry } from "./peer-repos";
 import { fuzzyFilterIndices, handleDialogInput, type DialogCtx, type DialogState } from "./dialog-handler";
 import { newSendTargetField } from "./send-target";
+import type { PendingFanOut } from "./send-fanout";
 import { buildFolderItems } from "./folder-browser";
 import { createRepoSpawnCtx } from "../create-repo";
 import { makeGitIdentity } from "../test-git-identity";
@@ -121,8 +122,12 @@ function makeMockCtx(overrides?: {
    *  that look up live Agent records by id (e.g. handleManageTeam for the
    *  <repo>/<id> member labels). Defaults to []. */
   lastAgents?: Agent[];
+  /** Every remote agent row (agentTree.remoteAgentRows), shown or not. Defaults to []. */
+  remoteRows?: Extract<RemoteEntry, { kind: "remote-agent" }>[];
 }): {
   ctx: ActionCtx;
+  /** The fan-outs the handler showed as pending (ctx.trackFanOut), in order. */
+  fanOuts: PendingFanOut[];
   dialogs: NonNullable<DialogState>[];
   notices: string[];
   refreshCalls: number[];
@@ -144,6 +149,7 @@ function makeMockCtx(overrides?: {
 } {
   const dialogs: NonNullable<DialogState>[] = [];
   const notices: string[] = [];
+  const fanOuts: PendingFanOut[] = [];
   const refreshCalls: number[] = [];
   const scrollUpCalls: number[] = [];
   const scrollDownCalls: number[] = [];
@@ -183,7 +189,9 @@ function makeMockCtx(overrides?: {
       selectByRepoPath: () => true,
       selectSystemCoordinator: () => true,
       remoteAgentRow: () => null,
+      remoteAgentRows: () => overrides?.remoteRows ?? [],
     },
+    trackFanOut: (fanOut) => { fanOuts.push(fanOut); },
     // §17 ActionCtx additions: a focus handle, a teams-tree selection handle,
     // and a teamSend ctx field. Defaults: focus on agent-tree, no teams
     // selection, teamSend stub that returns OK.
@@ -281,7 +289,7 @@ function makeMockCtx(overrides?: {
     getSnapshotPaneWidth: () => leftWidth,
   };
   const flushActions = async () => { await Promise.all(pendingActions); };
-  return { ctx, dialogs, notices, refreshCalls, scrollUpCalls, scrollDownCalls, loadTailLogIfNeededCalls, setFocusCalls, teamSendCalls, setActiveSelectionSourceCalls, setSidebarModeCalls, flushActions };
+  return { ctx, dialogs, notices, fanOuts, refreshCalls, scrollUpCalls, scrollDownCalls, loadTailLogIfNeededCalls, setFocusCalls, teamSendCalls, setActiveSelectionSourceCalls, setSidebarModeCalls, flushActions };
 }
 
 // Per-test isolated repo root + coordinator home. sendMessage now writes a
@@ -4264,7 +4272,8 @@ describe("shared send dialog and answer flow, local and remote (plan Phase 5)", 
       handleSend(remote.ctx);
       const toRemote = assertDialog(remote.dialogs[0]!, "textarea");
       expect(toRemote.prompt).toBe("Send message to Laptop B/worker-abc:");
-      expect(toRemote.target).toBeUndefined();
+      // Plan Phase 12: a remote agent's dialog has the `To:` field too; a peer coordinator's does not.
+      expect(toRemote.target).toEqual(newSendTargetField());
       // [Send Esc] reaches a remote agent through its machine (SPEC §20.4 "Remote Esc").
       expect(toRemote.onSendEsc).toBeFunction();
       remote.ctx.remoteSelection = { kind: "remote-coordinator", peerId: "peer-b", peerName: "Laptop B", state: "running", linkStatus: "connected", connectedAt: null, lastOkAt: null };

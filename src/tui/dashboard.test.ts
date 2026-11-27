@@ -11958,7 +11958,8 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("s");
     const send = assertDialog(dashboard.dialog, "textarea");
     expect(send.prompt).toBe("Send message to Laptop B/abc-nick:");
-    expect(send.target).toBeUndefined();
+    // Plan Phase 12: a remote agent's dialog has the `To:` field, on this agent.
+    expect(send.target).toMatchObject({ choice: "agent", open: false });
     // [Send Esc] reaches the agent through its machine (SPEC §20.4 "Remote Esc").
     expect(send.onSendEsc).toBeFunction();
     expect(dashboard.focusManager.subFocus).toBe("pane");

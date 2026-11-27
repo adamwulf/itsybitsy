@@ -75,6 +75,7 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
       selectSystemCoordinator: () => true,
       remoteAgentRow: (peerId, repo, id) =>
         rows.find((row) => row.peerId === peerId && row.remote.repoRegistryName === repo && row.remote.id === id) ?? null,
+      remoteAgentRows: () => rows,
     },
     get remoteSelection() { return remoteSelection; },
     repos: options.repos ?? [],

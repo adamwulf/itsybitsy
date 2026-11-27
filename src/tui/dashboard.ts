@@ -92,6 +92,7 @@ import {
   buildSetupContent, buildPermissionsEditorContent, buildMultiSelectContent,
 } from "./dialog-handler";
 import { renderSendTargetLines } from "./send-target";
+import type { PendingFanOut } from "./send-fanout";
 import {
   RightPaneComponent, colorizeDiff, colorizeLog,
   PANE_MODES, FULL_WIDTH_MODES, DEFAULT_MODE_INDEX,
@@ -874,6 +875,8 @@ export class DashboardComponent implements Component {
   private selectedReceipt: string | undefined;
   private pendingLifecycle = new Map<string, string>();
   private pendingRemoteSends = new Map<string, agentActions.TransferProgress & { id: string; peerId: string; target: SendTarget; label: string; controller: AbortController; done: Promise<void> }>();
+  /** The pending fan-outs with remote recipients (plan Phase 12), oldest first: one header entry each. */
+  private pendingFanOuts: PendingFanOut[] = [];
   private lastSentNotice: string | null = null;
   private lastSentNoticeKind: "info" | "error" = "info";
   private usageTimer: ReturnType<typeof setInterval> | null = null;
@@ -2064,10 +2067,38 @@ export class DashboardComponent implements Component {
       send.peerId === selected.peerId && JSON.stringify(send.target) === JSON.stringify(target));
   }
 
+  /**
+   * The fan-out Esc acts on (SPEC §20.5), on any row, once neither a selected
+   * receipt nor a single send for the selected row takes it: the newest one
+   * with an unwritten remainder to cancel, else the newest one waiting for a
+   * peer to confirm, for its notice. No dialog may be open.
+   */
+  private escapeFanOut() {
+    if (!this.pendingFanOuts.length || this._dialog) return;
+    if (this.selectedReceipt && this.peerService?.view().incoming?.some(row => row.id === this.selectedReceipt)) return;
+    if (this.escapeSend()) return;
+    const newest = [...this.pendingFanOuts].reverse();
+    return newest.find(fanOut => fanOut.cancellable) ?? newest.find(fanOut => fanOut.waitingFor !== null);
+  }
+
+  trackFanOut(fanOut: PendingFanOut): void {
+    this.pendingFanOuts.push(fanOut);
+    void fanOut.done.finally(() => {
+      this.pendingFanOuts = this.pendingFanOuts.filter(entry => entry !== fanOut);
+      this.invalidate();
+      this.tui?.requestRender();
+    });
+    this.invalidate();
+    this.tui?.requestRender();
+  }
+
   async stopRemoteSends() {
     const sends = [...this.pendingRemoteSends.values(), ...this.remoteStart ? [this.remoteStart] : []];
-    for (const { controller } of sends) controller.abort(new Error("Dashboard shutting down"));
-    await Promise.allSettled(sends.map(send => send.done));
+    const reason = new Error("Dashboard shutting down");
+    for (const { controller } of sends) controller.abort(reason);
+    const fanOuts = [...this.pendingFanOuts];
+    for (const fanOut of fanOuts) fanOut.stop(reason);
+    await Promise.allSettled([...sends.map(send => send.done), ...fanOuts.map(fanOut => fanOut.done)]);
   }
 
   async shutdownPeerTransfers(service: Pick<PeerService, "shutdown">) {
@@ -3429,6 +3460,14 @@ export class DashboardComponent implements Component {
         else send.controller.abort(new Error("Send cancelled"));
         return;
       }
+      const fanOut = this.escapeFanOut();
+      if (fanOut) {
+        // Its written requests run to their outcome; only the unwritten remainder stops.
+        if (fanOut.cancellable) fanOut.cancel();
+        else this.setNotice(`Cannot cancel: waiting for ${fanOut.waitingFor} to confirm`, "info");
+        this.tui?.requestRender();
+        return;
+      }
     }
 
     // When active-agent panel is focused, use three-level sub-focus: pane → input → send.
@@ -3967,12 +4006,18 @@ export class DashboardComponent implements Component {
     // of them adds a row and shifts the layout. The transfer Esc acts on goes
     // first, so its hint survives a cut header.
     const cancellableSend = this.escapeSend();
+    const escFanOut = this.escapeFanOut();
     const incoming = this.peerService?.view().incoming ?? [];
     const start = this.remoteStart?.progress;
     const transfers = [
       ...[...this.pendingRemoteSends.values()].map((send) => {
         const esc = send === cancellableSend;
         return { esc, text: `sending to ${send.label}…${transferStatus(send)}${esc && !send.sent ? "  Esc: cancel" : ""}` };
+      }),
+      // A fan-out is one entry, whatever its recipients (plan Phase 12).
+      ...this.pendingFanOuts.map((fanOut) => {
+        const esc = fanOut === escFanOut;
+        return { esc, text: fanOut.entry(esc) };
       }),
       ...start ? [{ esc: false, text: `starting agent on ${start.peerName}…${transferStatus(start)}` }] : [],
       ...incoming.map((row) => {

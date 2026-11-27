@@ -30,9 +30,10 @@ import type { Agent, FlatEntry, RemoteEntry } from "../agents";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { PeerErrorReply, SEND_UNKNOWN } from "../peers/peer-link";
 import { localAgentKey } from "./row-keys";
+import type { SendTargetChoice } from "./send-target";
 
 /** The `To:` choices that fan out; `agent` (this agent) is the single-target send. */
-export type FanOutChoice = "all" | "local" | "remote";
+export type FanOutChoice = Exclude<SendTargetChoice, "agent">;
 
 type RemoteAgentEntry = Extract<RemoteEntry, { kind: "remote-agent" }>;
 
@@ -461,4 +462,58 @@ export class FanOutRound {
 /** Start a round to `recipients`; `bytesPerCopy` is one remote copy's attachment bytes. */
 export function startFanOut(recipients: readonly FanOutRecipient[], ledger: FanOutLedger, deps: FanOutDeps, bytesPerCopy = 0): FanOutRound {
   return new FanOutRound(recipients, ledger, deps, bytesPerCopy);
+}
+
+/**
+ * A fan-out with remote recipients as the header alert shows it (SPEC §20.5):
+ * one pending entry, from when its attachments are staged until its last
+ * recipient has ended and its staging is released. Esc cancels its unwritten
+ * remainder; dashboard shutdown stops it and waits for {@link done}.
+ */
+export class PendingFanOut {
+  /** Set once the sends start; null while the attachments are staged. */
+  round: FanOutRound | null = null;
+  /** Aborts the staging, before the round starts. */
+  readonly controller = new AbortController();
+  private readonly finished = Promise.withResolvers<void>();
+  /** Settles once the round has ended and the staging is released. */
+  readonly done: Promise<void> = this.finished.promise;
+
+  /** `total`: the recipients this Send reaches. */
+  constructor(readonly total: number) {}
+
+  finish(): void {
+    this.finished.resolve();
+  }
+
+  /** Whether {@link cancel} would stop anything: the staging, or the round's unwritten remainder. */
+  get cancellable(): boolean {
+    return this.round ? this.round.cancellable : !this.controller.signal.aborted;
+  }
+
+  /** The peer of the first recipient written and not yet confirmed, or null. */
+  get waitingFor(): string | null {
+    return this.round?.waitingFor ?? null;
+  }
+
+  cancel(): void {
+    if (!this.controller.signal.aborted) this.controller.abort(new Error("Send cancelled"));
+    this.round?.cancel();
+  }
+
+  stop(reason: Error): void {
+    if (!this.controller.signal.aborted) this.controller.abort(reason);
+    this.round?.stop(reason);
+  }
+
+  /**
+   * The entry: `sending to N agents… k/N`, then ` B / T bytes` with
+   * attachments, then `  Esc: cancel` when `esc` (Esc acts on this fan-out)
+   * and something is left to cancel.
+   */
+  entry(esc: boolean): string {
+    const { done, totalBytes, bytes } = this.round?.progress() ?? { done: 0, totalBytes: 0, bytes: 0 };
+    const transfer = totalBytes ? ` ${bytes} / ${totalBytes} bytes` : "";
+    return `sending to ${this.total} agents… ${done}/${this.total}${transfer}${esc && this.cancellable ? "  Esc: cancel" : ""}`;
+  }
 }

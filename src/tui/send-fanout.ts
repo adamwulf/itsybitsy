@@ -5,9 +5,9 @@
  * given. The dialog (agent-actions.ts `fanOutSend`, `runFanOut`) owns one
  * {@link FanOutLedger} per dialog and starts a {@link FanOutRound} for each
  * Send. Each Send is one {@link PendingFanOut} from Send on, which the
- * dashboard stops at shutdown; one with remote recipients it also draws in its
- * header alert and routes Esc to once it shows (dashboard.ts `trackFanOut`,
- * `escapeFanOut`, `stopRemoteSends`).
+ * dashboard stops at shutdown. Once one with remote recipients shows, the
+ * dashboard also draws it in its header alert and routes Esc to it
+ * (dashboard.ts `trackFanOut`, `escapeFanOut`, `stopRemoteSends`).
  *
  * - **Recipients** are read from unfiltered sources when Send is pressed, never
  *   from the visible tree, so the V filter and Favorites do not change them.
@@ -486,7 +486,7 @@ export class PendingFanOut {
   /** Aborts the attachment search's picker and the staging, before the round starts. */
   readonly controller = new AbortController();
   private readonly finished = Promise.withResolvers<void>();
-  /** Settles once the round has ended and the staging is released. */
+  /** Settles once the round has ended and its cleanup (the staging, an unaccepted local copy) has finished. */
   readonly done: Promise<void> = this.finished.promise;
   private shown = false;
 

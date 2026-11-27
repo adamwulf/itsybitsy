@@ -187,8 +187,8 @@ export interface ActionCtx {
   /**
    * Hold a fan-out (plan Phase 12, SPEC §20.5) from Send until its `done`
    * settles, shown or not: dashboard shutdown stops it and waits for it. Once
-   * it `visible`, it is one pending entry in the header alert, and Esc acts on
-   * the newest visible one.
+   * it is `visible`, it is one pending entry in the header alert, and Esc acts
+   * on the newest visible one.
    */
   trackFanOut(fanOut: PendingFanOut): void;
   /**

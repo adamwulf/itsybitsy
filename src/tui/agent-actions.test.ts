@@ -36,8 +36,9 @@ import {
   handleAddPermission, handleAnswerQuestion, handleAcknowledgeQuestion,
   getCoordinatorSpawnsInFlight, clearCoordinatorSpawnsInFlight,
   handleCreateTeam, handleAddAgentToTeam, handleDisbandTeam, handleManageRoster, handleManageTeam, handleManageTeamMember,
-  handleFolderBrowser, newRepoPrompt, newAgentFormTypeOrder,
+  handleFolderBrowser, newRepoPrompt, newAgentFormTypeOrder, handleReassign,
 } from "./agent-actions";
+import { FOREST_REPO, FOREST_ROWS, managerForest } from "./test-manager-forest";
 import { addPermissionToSettings, agentSettingsLocalPath, effectiveSpawnCapability } from "../agent-permissions";
 import { setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
@@ -1296,6 +1297,57 @@ describe("handleFuzzyAgent nickname search", () => {
     handleFuzzyAgent(ctx);
     const d = assertDialog(dialogs[0]!, "fuzzy");
     expect(d.allItems.some((s) => s.includes("agent-fuzz2"))).toBe(true);
+  });
+});
+
+describe("reassign picker and @ jump over the tree pipeline's cycle, self-managed and coordinator rows (plan Phase 11)", () => {
+  // The flat list is the watcher's (buildAgentTree → flattenAgentTree); the
+  // selected agent's `children` are buildAgentTree's, which have no cycle.
+  const NO_PARENT = "(No parent - make root)";
+
+  /** The reassign picker's items for the fixture agent `id`; the handler returns with the dialog open. */
+  function reassignItems(id: string): string[] {
+    const forest = managerForest();
+    const { ctx, dialogs } = makeMockCtx({ agent: forest.agent(id), flatList: forest.flatList });
+    handleReassign(ctx);
+    expect(dialogs).toHaveLength(1);
+    const d = assertDialog(dialogs[0]!, "fuzzy");
+    expect(d.prompt).toBe(`Reassign ${id} to:`);
+    return d.allItems;
+  }
+
+  test("reassign on a cycle's entry excludes the other members, its descendants", () => {
+    // agent-rim is a worker; agent-hub has no row; agent-other is another repo's.
+    expect(reassignItems("agent-cyc-a")).toEqual([NO_PARENT, "agent-self", "agent-spoke"]);
+  });
+
+  test("reassign on a cycle member past the entry excludes only the members drawn beneath it", () => {
+    expect(reassignItems("agent-cyc-c")).toEqual([NO_PARENT, "agent-cyc-a", "agent-self", "agent-spoke"]);
+    expect(reassignItems("agent-cyc-b")).toEqual([NO_PARENT, "agent-cyc-a", "agent-cyc-c", "agent-self", "agent-spoke"]);
+  });
+
+  test("reassign on a self-managed agent excludes only itself, and offers a coordinator's child", () => {
+    expect(reassignItems("agent-self")).toEqual([NO_PARENT, "agent-cyc-a", "agent-cyc-c", "agent-cyc-b", "agent-spoke"]);
+  });
+
+  test("reassign on a coordinator's child offers the cycle members and the self-managed agent", () => {
+    expect(reassignItems("agent-spoke")).toEqual([NO_PARENT, "agent-cyc-a", "agent-cyc-c", "agent-cyc-b", "agent-self"]);
+  });
+
+  test("@ lists the cycle members, the self-managed agent and a coordinator's children, and selecting one selects it", () => {
+    const forest = managerForest();
+    const { ctx, dialogs } = makeMockCtx({ flatList: forest.flatList });
+    const selected: Agent[] = [];
+    ctx.agentTree.selectAgent = (agent) => { selected.push(agent); return true; };
+    handleFuzzyAgent(ctx);
+    const d = assertDialog(dialogs[0]!, "fuzzy");
+    const agentItems = d.allItems.filter((item) => !item.endsWith("(repo)")).map((item) => item.split("  ")[0]);
+    expect(agentItems).toEqual([...FOREST_ROWS.map((id) => `${FOREST_REPO}/${id}`), "other/agent-other"]);
+    for (const id of ["agent-cyc-b", "agent-self", "agent-spoke", "agent-rim"]) {
+      d.onSelect(d.allItems.findIndex((item) => item.startsWith(`${FOREST_REPO}/${id}  `)));
+      expect(selected.at(-1)).toBe(forest.agent(id));
+    }
+    expect(selected).toHaveLength(4);
   });
 });
 

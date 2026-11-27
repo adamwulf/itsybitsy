@@ -60,6 +60,7 @@ import * as paneManager from "./pane-manager";
 import * as runtimeNames from "../runtime-names";
 import * as dashboardAttachments from "../peers/dashboard-attachments";
 import { sweepDiffCopies } from "../peers/transfer-owner";
+import { FOREST_ROWS, managerForest, writeForestMeta, type ManagerForest } from "./test-manager-forest";
 
 // Many tests below simulate resize keystrokes, which call persistLayout() and
 // schedule debounced layout saves. Route them to a temp file so a test run can
@@ -15650,5 +15651,164 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "scroll up — ;",
       "scroll down — l",
     ]);
+  });
+});
+
+describe("dashboard over the tree pipeline's cycle, self-managed and coordinator rows (plan Phase 11)", () => {
+  // The watcher's flat list (buildAgentTree → flattenAgentTree) now holds the
+  // agents it used to drop: a manager cycle, a self-managed agent and a hidden
+  // repo coordinator's children (src/tui/test-manager-forest.ts).
+  const WIDTH = 160;
+  const NO_PARENT = "(No parent - make root)";
+  let origRows: number;
+  let home: string;
+
+  beforeEach(async () => {
+    origRows = process.stdout.rows;
+    Object.defineProperty(process.stdout, "rows", { value: 40, writable: true, configurable: true });
+    home = await mkdtemp(join(tmpdir(), "dashboard-forest-"));
+    // Teams, outboxes and config resolve inside the fixture, not the developer's home.
+    setUserHome(home);
+    setCoordinatorHome(join(home, "coord-home"));
+    setUserConfigPath(join(home, "config.json"));
+    await Bun.write(join(home, ".itsybitsy", "machine-name"), "studio");
+    setSendSpawnRunner((cmd: string[]) => makeSpawnResult(cmd.includes("has-session") ? 1 : 0));
+  });
+
+  afterEach(async () => {
+    Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+    resetSendSpawnRunner();
+    resetUserConfigPath();
+    resetCoordinatorHome();
+    resetUserHome();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  function forestDashboard(forest = managerForest()): { dashboard: DashboardComponent; forest: ManagerForest } {
+    const dashboard = makeDashboard();
+    dashboard.onUpdate(forest.agents, forest.flatList, []);
+    return { dashboard, forest };
+  }
+
+  /** The ids of the tree rows a rendered screen draws, in order. */
+  const drawnRows = (lines: string[]): string[] => lines.map(stripAnsi).flatMap((line) => {
+    const match = /[├└]── \S+ (agent-[\w-]+)/.exec(line);
+    return match ? [match[1]!] : [];
+  });
+
+  test("the Agents tree, the right pane and the system dashboard share a flat list holding every one of them", () => {
+    const { dashboard, forest } = forestDashboard();
+    const ids = (list: FlatEntry[]) => list.flatMap((f) => f.kind === "agent" ? [f.agent.id] : []);
+    expect(ids(dashboard.agentTree.visibleList)).toEqual([...FOREST_ROWS, "agent-other"]);
+    expect(dashboard.rightPane.allAgents).toBe(forest.flatList);
+    expect(dashboard.systemDashboard.flatList).toBe(forest.flatList);
+  });
+
+  test("TREE draws the cycle from its entry, the self-managed agent and a hidden coordinator's children in the main area", () => {
+    const { dashboard } = forestDashboard();
+    dashboard.jumpToMode("TREE");
+    const screen = dashboard.render(WIDTH);
+    expect(drawnRows(screen)).toEqual([...FOREST_ROWS, "agent-other"]);
+    expect(drawnRows(screen)).not.toContain("agent-hub");
+  });
+
+  test("REPO lists the selected repo's cycle, self-managed agent and coordinator's children", () => {
+    const { dashboard } = forestDashboard();
+    expect(dashboard.agentTree.selectByRepoPath("/repos/forest")).toBe(true);
+    dashboard.syncSelectedAgent();
+    dashboard.jumpToMode("REPO");
+    // The sidebar draws the Agents tree beside it; read the REPO pane alone.
+    expect(drawnRows(dashboard.rightPane.render(100))).toEqual(FOREST_ROWS);
+  });
+
+  /** Open the reassign picker on the fixture agent `id` and return its items. */
+  function reassignItems(dashboard: DashboardComponent, id: string): string[] {
+    expect(selectById(dashboard.agentTree, id)).toBe(true);
+    dashboard.handleInput("r");
+    const items = assertDialog(dashboard.dialog, "fuzzy").allItems;
+    dashboard.handleInput("\x1b");
+    expect(dashboard.dialog).toBeNull();
+    return items;
+  }
+
+  test("r on a cycle's entry offers neither the other members nor itself; on a self-managed agent, all but itself", () => {
+    const { dashboard } = forestDashboard();
+    // agent-rim is a worker; agent-hub has no row; agent-other is another repo's.
+    expect(reassignItems(dashboard, "agent-cyc-a")).toEqual([NO_PARENT, "agent-self", "agent-spoke"]);
+    expect(reassignItems(dashboard, "agent-self")).toEqual([NO_PARENT, "agent-cyc-a", "agent-cyc-c", "agent-cyc-b", "agent-spoke"]);
+    expect(reassignItems(dashboard, "agent-spoke")).toEqual([NO_PARENT, "agent-cyc-a", "agent-cyc-c", "agent-cyc-b", "agent-self"]);
+  });
+
+  test.each(["agent-cyc-a", "agent-self"])("r on %s to a coordinator's child writes the new manager and ends", async (id) => {
+    const repo = join(home, "forest");
+    const forest = managerForest(repo);
+    await writeForestMeta(forest, repo);
+    const { dashboard } = forestDashboard(forest);
+    expect(selectById(dashboard.agentTree, id)).toBe(true);
+    dashboard.handleInput("r");
+    const d = assertDialog(dashboard.dialog, "fuzzy");
+    d.onSelect(d.allItems.indexOf("agent-spoke"));
+    await dashboard.flushPendingActions();
+    expect(dashboard.notice).toBe(`Reassigned ${id} → agent-spoke`);
+    const meta = await Bun.file(join(runtimeNames.agentDir(repo, id), "meta.json")).json();
+    expect(meta.manager).toBe("agent-spoke");
+  });
+
+  test("@ lists them, and picking one selects its row", () => {
+    const { dashboard, forest } = forestDashboard();
+    dashboard.handleInput("@");
+    const items = assertDialog(dashboard.dialog, "fuzzy").allItems;
+    expect(items.filter((item) => !item.endsWith("(repo)")).map((item) => item.split("  ")[0]))
+      .toEqual([...FOREST_ROWS.map((id) => `forest/${id}`), "other/agent-other"]);
+    dashboard.handleInput("\x1b");
+
+    for (const id of ["agent-cyc-b", "agent-self", "agent-rim"]) {
+      dashboard.handleInput("@");
+      const d = assertDialog(dashboard.dialog, "fuzzy");
+      d.onSelect(d.allItems.findIndex((item) => item.startsWith(`forest/${id}  `)));
+      expect(dashboard.dialog).toBeNull();
+      expect(dashboard.agentTree.selectedAgent).toBe(forest.agent(id));
+      expect(dashboard.selectedAgent).toBe(forest.agent(id));
+    }
+  });
+
+  test("a team member that is a cycle member or a coordinator's child mirrors between the Agents and Teams trees", async () => {
+    const { createTeam, addMember } = await import("../teams");
+    await createTeam("crew", "user", 1700000000);
+    for (const id of ["agent-cyc-b", "agent-spoke", "agent-hub"]) await addMember("crew", id);
+    const { dashboard, forest } = forestDashboard();
+    // The Teams tree is built from the complete agent list, the hidden coordinator included.
+    await waitFor(() => dashboard.teamsTree.flatList.length === 4, {
+      timeoutMs: WAIT_TIMEOUT_MS,
+      message: "the Teams tree to list @crew's three members",
+    });
+    const members = dashboard.teamsTree.flatList.flatMap((row) => row.kind === "team-member" ? [row.agent] : []);
+    expect(members).toEqual([forest.agent("agent-cyc-b"), forest.agent("agent-spoke"), forest.agent("agent-hub")]);
+
+    // Selected in Teams, each member with an Agents row mirrors into the Agents tree.
+    dashboard.handleInput("2");
+    dashboard.handleInput("j"); // @crew
+    for (const id of ["agent-cyc-b", "agent-spoke"]) {
+      dashboard.handleInput("j");
+      expect(dashboard.activeSelectionSource).toBe("teams");
+      expect(dashboard.teamsTree.selectedMember).toEqual({ teamName: "crew", agent: forest.agent(id) });
+      expect(dashboard.agentTree.selectedAgent).toBe(forest.agent(id));
+    }
+    // The coordinator has no Agents row: the Agents tree holds no selection for it.
+    dashboard.handleInput("j");
+    expect(dashboard.teamsTree.selectedMember).toEqual({ teamName: "crew", agent: forest.agent("agent-hub") });
+    expect(dashboard.agentTree.selection).toBeNull();
+
+    // Selected in Agents, each mirrors into the Teams tree.
+    dashboard.handleInput("1");
+    for (const id of ["agent-cyc-b", "agent-spoke"]) {
+      dashboard.handleInput("@");
+      const d = assertDialog(dashboard.dialog, "fuzzy");
+      d.onSelect(d.allItems.findIndex((item) => item.startsWith(`forest/${id}  `)));
+      expect(dashboard.activeSelectionSource).toBe("agents");
+      dashboard.handleInput("2");
+      expect(dashboard.teamsTree.selectedMember).toEqual({ teamName: "crew", agent: forest.agent(id) });
+      dashboard.handleInput("1");
+    }
   });
 });

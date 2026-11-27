@@ -121,6 +121,9 @@ export interface AgentTextRead {
   cut: boolean;
 }
 
+/** `bytes` up to its last line break, as text: no partial last line. */
+const wholeLines = (bytes: Uint8Array): string => new TextDecoder().decode(bytes.subarray(0, bytes.lastIndexOf(0x0a) + 1));
+
 /** The host's deadline for a whole DIFF or STATUS read: under the requester's 30 s, so its refusal still arrives. */
 export const PEER_GIT_DEADLINE_MS = 25_000;
 
@@ -163,7 +166,7 @@ class BoundedGit {
     };
     this.running = { stop, exited: proc.exited };
     try {
-      const [stdout, stderr] = await Promise.all(readers.map(reader => this.collect(reader, stop))).catch(async (err: unknown) => {
+      const [stdout, stderr] = await Promise.all(readers.map(reader => this.collect(reader, stop, () => stopped))).catch(async (err: unknown) => {
         // A failed output stream fails the read, with its git stopped and reaped all the same.
         stop();
         await proc.exited;
@@ -179,11 +182,14 @@ class BoundedGit {
 
   /**
    * One output stream, up to `maxBytes`. One byte more stops the command and
-   * marks the read cut, and the output is kept only up to its last line
-   * break, so a cut command's output ends on a whole line wherever it sits
-   * in the pane's text.
+   * marks the read cut. A stopped command's output is kept only up to its
+   * last line break: the stream that went over the cap, and the other one,
+   * which the stop cancels while it may still be open (the other stream's
+   * cap, the deadline). So a cut command's outputs end on a whole line
+   * wherever they sit in the pane's text.
    */
-  private async collect(reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> } | undefined, stop: () => void): Promise<string> {
+  private async collect(reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> } | undefined, stop: () => void,
+    stopped: () => boolean): Promise<string> {
     if (!reader) return "";
     const chunks: Uint8Array[] = [];
     let size = 0;
@@ -195,13 +201,16 @@ class BoundedGit {
         chunks.push(value.subarray(0, room));
         this.cut = true;
         stop();
-        const kept = Buffer.concat(chunks);
-        return new TextDecoder().decode(kept.subarray(0, kept.lastIndexOf(0x0a) + 1));
+        return wholeLines(Buffer.concat(chunks));
       }
       chunks.push(value);
       size += value.length;
     }
-    return new TextDecoder().decode(Buffer.concat(chunks));
+    // A stream that ends after the stop was cancelled, maybe mid-line. One
+    // that ended on its own just before it ends on a line break, as git's
+    // output does, and loses nothing here.
+    const all = Buffer.concat(chunks);
+    return stopped() ? wholeLines(all) : new TextDecoder().decode(all);
   }
 
   /** The deadline: no command starts after this, and the running one is killed and reaped. */

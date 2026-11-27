@@ -226,6 +226,17 @@ describe("DIFF and STATUS over real git repos", () => {
     } finally { await side.close(); }
   });
 
+  test("error output past the bound while the output holds a partial line: the stop drops that partial line too", async () => {
+    // The output's fragment arrives first; then the error output floods past the bound and stops the command.
+    const { spawn, procs } = standIn("diff", ["sh", "-c", "printf '+whole\\n+partial'; sleep 0.3; yes err >&2"]);
+    const side = serve(boundedReaders({ deadlineMs: 10_000, maxBytes: 1000, spawn }));
+    try {
+      expect(await requestAgentDiffText(side.a, "app", "worker")).toBe(`+whole\n${PEER_TEXT_CUT_LINE}`);
+      expect(procs).toHaveLength(1);
+      expect(procs[0]!.signalCode).toBe("SIGKILL");
+    } finally { await side.close(); }
+  });
+
   test("STATUS whose commit log is cut mid-text: that output ends on a whole line, the later sections are intact, the cut line ends the text", async () => {
     const { spawn, procs } = standIn("log", ["yes", "+line"]);
     const side = serve(boundedReaders({ deadlineMs: 10_000, maxBytes: 1000, spawn }));

@@ -370,6 +370,7 @@ These gaps came up while phases ran. Each is outside its phase's scope, so it is
 
 **Fixed in a phase**
 - **The attach state after `C` (Phase 2).** It was checked only on selection, so `C` on an already-selected detached row never showed `[opened in terminal]`. This was true locally as well as remotely. After `C`, the dashboard now watches the attach state while the row stays selected, for local and remote agents alike.
+- **Path dialog over a local `s` send (Phase 12).** The local path dialog closed the frozen `s` dialog it replaced, so a send that failed after it left no dialog to retry from. It now puts the `s` dialog back when it closes, as a remote send's does, for a single local send (the repo coordinator's `s` dialog included, since it sends the same way) and for a fan-out. The answer dialog's case stays open (below).
 
 **Scheduled in Phase 11 (Adam, 2026-11-27)**
 - **Running-only filter.** It keeps a stopped local manager that has a live descendant, but hides a stopped remote one (Phase 4 report).
@@ -377,7 +378,7 @@ These gaps came up while phases ran. Each is outside its phase's scope, so it is
 - **Vanishing local agents.** Members of a local manager cycle, a self-managed agent, and the children of a local repo coordinator never reach the local flat list, contradicting SPEC §20.5 (Phase 4 report). Adam: fix the tree.
 
 **Open: parity gaps (remote differs from local)**
-- **Path dialog over a local send or answer.** The local path dialog (`Copy paths to /tmp:`) replaces the frozen `s` or answer dialog and closes it. Once it is confirmed, a failed send or acknowledge leaves no dialog to retry from, only the notice. A remote send's path dialog brings back the dialog under it (Phase 5; left as it was, since Phase 5 is a refactor). Phase 12 fixes it for the `s` dialog; the answer dialog's case stays open.
+- **Path dialog over a local answer.** The local path dialog (`Copy paths to /tmp:`) replaces the frozen answer dialog and closes it. Once it is confirmed, a failed send or acknowledge leaves no dialog to retry from, only the notice. A remote send's path dialog brings back the dialog under it (Phase 5; left as it was, since Phase 5 is a refactor). Phase 12 fixed the same gap for the `s` dialog (above); the answer dialog's case stays open.
 - **A thrown acknowledge from `A`.** On a local question it shows `Error: Error: <reason>`; on a peer's question it shows `Acknowledge failed: <reason>`. Phase 5 changed only the answer dialog's text for the same throw (review round 1).
 
 **Open: local behavior that contradicts SPEC §20.5**

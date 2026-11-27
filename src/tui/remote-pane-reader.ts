@@ -9,12 +9,19 @@
 import type { LogWindow } from "../agents";
 import type { PeerLogFile, PeerLogWindow } from "../peers/agent-reads";
 import { cleanRemoteText } from "../peers/peer-link";
-import type { PaneReader, TailLogMode } from "./pane-manager";
+import { PaneReadSkipped, type PaneMode, type PaneReader, type TailLogMode } from "./pane-manager";
 import type { PeersDialogService } from "./peers-dialog";
 import type { RemotePromptTarget } from "./remote-prompt";
 
 /** The peer service requests a remote reader makes. */
 export type RemotePaneReads = Pick<PeersDialogService, "fetchAgentDiffText" | "fetchAgentStatus" | "fetchAgentLog" | "fetchAgentDenials">;
+
+/**
+ * Whether a request for the agent with dashboard key `key`, serving `mode`,
+ * may start now: that agent is selected and current, the right pane shows
+ * `mode`, no dialog is open and the expanded tree is not showing.
+ */
+export type RemoteReadStartCheck = (key: string, mode: PaneMode) => boolean;
 
 /** The `agent-log` op's file for each tail-log mode. */
 const PEER_LOG_FILE: Readonly<Record<TailLogMode, PeerLogFile>> = {
@@ -32,40 +39,51 @@ function logWindow(window: PeerLogWindow): LogWindow {
 /**
  * Hands out remote agents' readers. Each agent's requests run one at a time:
  * a read that arrives while another for the same agent is outstanding waits
- * for it to settle. A failure is rethrown as a plain `Error` carrying the
- * reason, cleaned like other peer text, so the loaders show it as they show a
- * local error.
+ * for it to settle. Each request serves one mode and checks `canStart` as it
+ * starts, also after waiting: one it stops is not sent and rejects with
+ * {@link PaneReadSkipped}. A failure is rethrown as a plain `Error` carrying
+ * the reason, cleaned like other peer text, so the loaders show it as they
+ * show a local error.
  */
 export class RemotePaneReaders {
   /** Each agent's newest read, settled either way, by key: the next one starts after it. */
   private readonly queues = new Map<string, Promise<void>>();
 
-  constructor(private readonly service: () => RemotePaneReads | null) {}
+  constructor(
+    private readonly service: () => RemotePaneReads | null,
+    private readonly canStart: RemoteReadStartCheck,
+  ) {}
 
   /** The reader of `target`'s agent; its key is the dashboard's key for the agent. */
   reader(target: RemotePromptTarget): PaneReader {
     const { key, peerId, repo, id } = target;
-    const run = <T>(read: (service: RemotePaneReads) => Promise<T>) => this.run(key, read);
+    const run = <T>(mode: PaneMode, read: (service: RemotePaneReads) => Promise<T>) => this.run(key, mode, read);
+    const logSize = async (mode: PaneMode, file: PeerLogFile) =>
+      (await run(mode, (service) => service.fetchAgentLog(peerId, repo, id, file, null))).size;
     return {
       key,
-      diff: () => run((service) => service.fetchAgentDiffText(peerId, repo, id)),
-      status: () => run((service) => service.fetchAgentStatus(peerId, repo, id)),
-      fileSize: async (mode) => (await run((service) => service.fetchAgentLog(peerId, repo, id, PEER_LOG_FILE[mode], null))).size,
+      diff: () => run("DIFF", (service) => service.fetchAgentDiffText(peerId, repo, id)),
+      status: () => run("STATUS", (service) => service.fetchAgentStatus(peerId, repo, id)),
+      fileSize: (mode) => logSize(mode, PEER_LOG_FILE[mode]),
       readWindow: async (mode, request) => {
         // requestAgentLog clamps the window's inputs into PEER_LOG_WINDOW_LIMITS.
-        const reply = await run((service) => service.fetchAgentLog(peerId, repo, id, PEER_LOG_FILE[mode], request));
+        const reply = await run(mode, (service) => service.fetchAgentLog(peerId, repo, id, PEER_LOG_FILE[mode], request));
         if (!reply.window) throw new Error("The reply has no log window");
         return logWindow(reply.window);
       },
+      denialsLogSize: () => logSize("DENIALS", "agent-log"),
       denials: async () => {
-        const reply = await run((service) => service.fetchAgentDenials(peerId, repo, id));
+        const reply = await run("DENIALS", (service) => service.fetchAgentDenials(peerId, repo, id));
         return { entries: reply.denials, counts: { total: reply.total, alerts: reply.alerts } };
       },
     };
   }
 
-  private run<T>(key: string, read: (service: RemotePaneReads) => Promise<T>): Promise<T> {
+  private run<T>(key: string, mode: PaneMode, read: (service: RemotePaneReads) => Promise<T>): Promise<T> {
     const start = () => {
+      // Checked here, as the request starts: one that waited in the queue, or
+      // follows its loader's size read, reads nothing for a mode hidden since.
+      if (!this.canStart(key, mode)) throw new PaneReadSkipped();
       const service = this.service();
       if (!service) throw new Error("Remote reads are unavailable");
       return read(service);
@@ -73,6 +91,7 @@ export class RemotePaneReaders {
     const previous = this.queues.get(key);
     // With nothing outstanding the request goes out at once.
     const result = (previous ? previous.then(start) : (async () => start())()).catch((err: unknown) => {
+      if (err instanceof PaneReadSkipped) throw err;
       throw new Error(cleanRemoteText(err instanceof Error ? err.message : String(err)));
     });
     const settled = result.then(() => {}, () => {});

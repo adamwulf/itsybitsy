@@ -9,7 +9,7 @@ import type { InputFieldComponent } from "./input-field";
 import type { Agent, FlatEntry, PendingQuestion, DenialEntry, RemoteEntry, LogWindow } from "../agents";
 import type { RepoHealthReport } from "../health-check";
 import { getResolvableWarnings } from "../health-check";
-import { readAgentLog, readAgentFileWindow, statAgentFileSize, readAgentPrompt, parseDenials, resolveAgentIcon } from "../agents";
+import { readAgentLog, readAgentFileWindow, statAgentFileSize, statAgentLogSize, readAgentPrompt, parseDenials, resolveAgentIcon } from "../agents";
 import { diffAgent, statusAgent } from "../ib-commands";
 import { isCollectorAlert } from "../peers/agent-reads";
 import { wrapLines, wordWrapLines } from "./wrap";
@@ -99,11 +99,26 @@ export interface PaneDenials {
 }
 
 /**
+ * A reader's answer to a request it did not start: nothing was read. A
+ * remote reader checks, as each request starts, that the mode it serves still
+ * shows (SPEC §20.5). A loader that meets it shows and caches nothing, keeps
+ * the mode's content, and clears its loading flag, so the mode's next load
+ * reads again.
+ */
+export class PaneReadSkipped extends Error {
+  constructor() {
+    super("Read skipped");
+    this.name = "PaneReadSkipped";
+  }
+}
+
+/**
  * Where the right pane's agent modes read from (plan Phase 8): a local agent's
  * files and git (localPaneReader), or a paired machine's agent over the peer
  * link (remote-pane-reader.ts). loadDiff, loadStatus, loadTailLog and
  * loadDenials run against one, so a local and a remote agent share the mode
- * code, and no loader is given a remote target as an `Agent`.
+ * code, and no loader is given a remote target as an `Agent`. Each request
+ * serves one mode; a reader may decline to start one ({@link PaneReadSkipped}).
  */
 export interface PaneReader {
   /** The agent's fully qualified id: `currentAgentKey` while it is selected. */
@@ -116,6 +131,8 @@ export interface PaneReader {
   fileSize(mode: TailLogMode): Promise<number | null>;
   /** The tail window of `mode`'s log file, as `readAgentFileWindow` reads it. */
   readWindow(mode: TailLogMode, request: PaneWindowRequest): Promise<LogWindow>;
+  /** DENIALS' read of agent.log's size, by which it decides whether to read the denials again; null when it does not exist. */
+  denialsLogSize(): Promise<number | null>;
   /** `parseDenials` over the whole agent.log. */
   denials(): Promise<PaneDenials>;
 }
@@ -133,6 +150,7 @@ export function localPaneReader(agent: Agent, key: string): PaneReader {
     status: async () => commandText(await statusAgent(agent)),
     fileSize: (mode) => statAgentFileSize(agent, TAIL_LOG_SLOTS[mode].fileName),
     readWindow: (mode, request) => readAgentFileWindow(agent, TAIL_LOG_SLOTS[mode].fileName, request),
+    denialsLogSize: () => statAgentLogSize(agent),
     denials: async () => ({ entries: parseDenials(await readAgentLog(agent)), counts: null }),
   };
 }
@@ -942,7 +960,8 @@ export function loadTailLog(ctx: PaneCtx, agent: Agent, mode: TailLogMode): Prom
 /**
  * loadTailLog against any reader. A failed read keeps what the mode shows;
  * with nothing shown yet, the mode shows the reason in red. Nothing is
- * cached then, so the next load reads again.
+ * cached then, so the next load reads again. A request the reader did not
+ * start ({@link PaneReadSkipped}) shows nothing and caches nothing.
  */
 export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: TailLogMode): Promise<void> {
   const slot = TAIL_LOG_SLOTS[mode];
@@ -993,7 +1012,7 @@ export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: Ta
     ctx.rightPane.updateContent();
     ctx.tui?.requestRender();
   } catch (err) {
-    if (ctx.currentAgentKey === startedForAgentKey && ctx.rightPane[slot.contentKey] === null) {
+    if (!(err instanceof PaneReadSkipped) && ctx.currentAgentKey === startedForAgentKey && ctx.rightPane[slot.contentKey] === null) {
       ctx.rightPane[slot.contentKey] = readFailure(err, `${slot.fileName} read failed`);
       ctx.rightPane.updateContent();
       ctx.tui?.requestRender();
@@ -1018,7 +1037,8 @@ export function loadDenials(ctx: PaneCtx, agent: Agent, forceRefresh = false): P
 
 /**
  * loadDenials against any reader. A failed read keeps the list it shows; with
- * none shown yet, the mode shows the reason in red.
+ * none shown yet, the mode shows the reason in red. A request the reader did
+ * not start ({@link PaneReadSkipped}) shows nothing and caches nothing.
  */
 export async function loadDenialsFrom(ctx: PaneCtx, reader: PaneReader, forceRefresh = false): Promise<void> {
   if (ctx.rightPane.denialsLoading) return;
@@ -1030,7 +1050,7 @@ export async function loadDenialsFrom(ctx: PaneCtx, reader: PaneReader, forceRef
   ctx.rightPane.denialsLoading = true;
   let didRead = false;
   try {
-    const fileSize = await reader.fileSize("AGENT LOG");
+    const fileSize = await reader.denialsLogSize();
     if (ctx.currentAgentKey !== startedForAgentKey) return;
     const cached = ctx.rightPane.loadedDenialsLog;
     if (!forceRefresh && ctx.rightPane.denialsContent && fileSize !== null
@@ -1046,7 +1066,7 @@ export async function loadDenialsFrom(ctx: PaneCtx, reader: PaneReader, forceRef
       ctx.rightPane.loadedDenialsLog = fileSize === null ? null : { agentKey: startedForAgentKey, fileSize };
     }
   } catch (err) {
-    if (ctx.currentAgentKey === startedForAgentKey && ctx.rightPane.denialsContent === null) {
+    if (!(err instanceof PaneReadSkipped) && ctx.currentAgentKey === startedForAgentKey && ctx.rightPane.denialsContent === null) {
       ctx.rightPane.denialsError = readFailure(err, "Denials read failed");
       didRead = true;
     }
@@ -1078,7 +1098,7 @@ export function loadDiff(ctx: PaneCtx, agent: Agent, forceRefresh = false): Prom
   return loadDiffFrom(ctx, localPaneReader(agent, ctx.agentTree.agentKey(agent)), forceRefresh);
 }
 
-/** loadDiff against any reader. */
+/** loadDiff against any reader. A request the reader did not start ({@link PaneReadSkipped}) writes no error text. */
 export async function loadDiffFrom(ctx: PaneCtx, reader: PaneReader, forceRefresh = false): Promise<void> {
   if (ctx.rightPane.diffLoading) return;
   if (forceRefresh) ctx.rightPane.diffContent = null;
@@ -1096,7 +1116,7 @@ export async function loadDiffFrom(ctx: PaneCtx, reader: PaneReader, forceRefres
     }
   } catch (err) {
     if (ctx.currentAgentKey === key) {
-      ctx.rightPane.diffContent = [`Error loading diff: ${err}`];
+      if (!(err instanceof PaneReadSkipped)) ctx.rightPane.diffContent = [`Error loading diff: ${err}`];
       ctx.rightPane.diffLoading = false;
       ctx.rightPane.updateContent();
       ctx.tui?.requestRender();
@@ -1108,7 +1128,7 @@ export function loadStatus(ctx: PaneCtx, agent: Agent, forceRefresh = false): Pr
   return loadStatusFrom(ctx, localPaneReader(agent, ctx.agentTree.agentKey(agent)), forceRefresh);
 }
 
-/** loadStatus against any reader. */
+/** loadStatus against any reader. A request the reader did not start ({@link PaneReadSkipped}) writes no error text. */
 export async function loadStatusFrom(ctx: PaneCtx, reader: PaneReader, forceRefresh = false): Promise<void> {
   if (ctx.rightPane.statusLoading) return;
   if (forceRefresh) ctx.rightPane.statusContent = null;
@@ -1126,7 +1146,7 @@ export async function loadStatusFrom(ctx: PaneCtx, reader: PaneReader, forceRefr
     }
   } catch (err) {
     if (ctx.currentAgentKey === key) {
-      ctx.rightPane.statusContent = [`Error loading status: ${err}`];
+      if (!(err instanceof PaneReadSkipped)) ctx.rightPane.statusContent = [`Error loading status: ${err}`];
       ctx.rightPane.statusLoading = false;
       ctx.rightPane.updateContent();
       ctx.tui?.requestRender();

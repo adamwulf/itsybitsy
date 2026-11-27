@@ -43,6 +43,7 @@ import type { RemoteLifecycleOutcome } from "../peers/remote-lifecycle";
 import { setWatchLogPath, resetWatchLogPath } from "../watch-log";
 import { remoteLifecycleDenial, remotePermissionDenial } from "../peers/remote-start-caller";
 import type { PeerLinkState } from "../peers/poller";
+import type { PeerLogFile } from "../peers/agent-reads";
 import { remoteTerminalSession, remoteTerminalSessionFor, terminalWindowCtx } from "../peers/terminal-window";
 import { peerEntryKey } from "./peer-repos";
 import { keyOf as treeKeyOf, selectById } from "./test-tree-keys";
@@ -12151,6 +12152,106 @@ describe("Unified peer repos in the Agents tree", () => {
       await settle();
       expect(right(dashboard)).toBe("manager-def ok");
       expect(dashboard.rightPane.statusContent).toEqual(["manager-def ok"]);
+    });
+
+    /** The fake's log reply, each `file` size read first waiting for a gate pushed to `gates`. */
+    const gateSizeReads = (service: FakePeerService, file: PeerLogFile, gates: PromiseWithResolvers<void>[]) =>
+      service.fetchAgentLog.mockImplementation(async (_peerId, _repo, id, asked, window) => {
+        if (asked === file && window === null) {
+          const gate = Promise.withResolvers<void>();
+          gates.push(gate);
+          await gate.promise;
+        }
+        return { size: 100, window: window && { lines: [`${asked} of ${id}`], fileSize: 100, atTop: true, isPlaceholder: false, fileState: null } };
+      });
+
+    test("a request starts only while its mode shows: a queued STATUS read after STATUS is left, and a log window after its size read once TREE or another mode shows, read nothing", async () => {
+      const { dashboard, service } = setupModes();
+      await settle();
+      // g asks for STATUS while DIFF's read is outstanding, then STATUS is left.
+      const diff = Promise.withResolvers<string>();
+      service.fetchAgentDiffText.mockImplementation(() => diff.promise);
+      dashboard.handleInput("d");
+      dashboard.handleInput("g");
+      expect(dashboard.currentMode).toBe("STATUS");
+      dashboard.jumpToMode("ERRORS");
+      diff.resolve("+late diff");
+      await settle();
+      expect(service.fetchAgentStatus).not.toHaveBeenCalled();
+      // Skipped, not failed: no error text and nothing loading, so showing STATUS again reads.
+      expect(dashboard.rightPane.statusContent).toBeNull();
+      expect(dashboard.rightPane.statusLoading).toBe(false);
+      dashboard.jumpToMode("STATUS");
+      await waitFor(() => right(dashboard) === "worker-abc ok");
+      expect(service.fetchAgentStatus).toHaveBeenCalledTimes(1);
+
+      const gates: PromiseWithResolvers<void>[] = [];
+      gateSizeReads(service, "watchdog-log", gates);
+      service.fetchAgentLog.mockClear();
+      // TREE shows while WATCHDOG LOG's size read is outstanding: its window is not read.
+      dashboard.jumpToMode("WATCHDOG LOG");
+      expect(logReads(service)).toEqual(["watchdog-log size"]);
+      dashboard.jumpToMode("TREE");
+      gates.shift()!.resolve();
+      await settle();
+      expect(logReads(service)).toEqual(["watchdog-log size"]);
+      expect(dashboard.rightPane.watchdogLogContent).toBeNull();
+      expect(dashboard.rightPane.watchdogLogLoading).toBe(false);
+      // PROXY LOG shows instead: its own reads run, WATCHDOG LOG's window does not.
+      service.fetchAgentLog.mockClear();
+      dashboard.jumpToMode("WATCHDOG LOG");
+      dashboard.jumpToMode("PROXY LOG");
+      expect(logReads(service)).toEqual(["watchdog-log size"]);
+      gates.shift()!.resolve();
+      await waitFor(() => right(dashboard) === "proxy-log of worker-abc");
+      expect(logReads(service)).toEqual(["watchdog-log size", "proxy-log size", expect.stringMatching(/^proxy-log window /)]);
+      expect(dashboard.rightPane.watchdogLogContent).toBeNull();
+      // Showing WATCHDOG LOG again reads it.
+      dashboard.jumpToMode("WATCHDOG LOG");
+      gates.shift()!.resolve();
+      await waitFor(() => right(dashboard) === "watchdog-log of worker-abc");
+      expect(logReads(service).slice(3)).toEqual(["watchdog-log size", expect.stringMatching(/^watchdog-log window /)]);
+    });
+
+    test("a dialog opened while a request is pending: nothing starts under it, a queued read nor a size read's next read, and closing it reads", async () => {
+      const { dashboard, service } = setupModes();
+      await settle();
+      // A STATUS read queued behind DIFF's.
+      const diff = Promise.withResolvers<string>();
+      service.fetchAgentDiffText.mockImplementation(() => diff.promise);
+      dashboard.handleInput("d");
+      dashboard.handleInput("g");
+      dashboard.handleInput("?");
+      expect(dashboard.dialog).not.toBeNull();
+      diff.resolve("+late diff");
+      await settle();
+      expect(service.fetchAgentStatus).not.toHaveBeenCalled();
+      expect(dashboard.rightPane.statusContent).toBeNull();
+      dashboard.handleInput("\x1b");
+      expect(dashboard.dialog).toBeNull();
+      await waitFor(() => right(dashboard) === "worker-abc ok");
+      expect(service.fetchAgentStatus).toHaveBeenCalledTimes(1);
+
+      // DENIALS' read after its agent.log size read.
+      const gates: PromiseWithResolvers<void>[] = [];
+      gateSizeReads(service, "agent-log", gates);
+      service.fetchAgentLog.mockClear();
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 1, alerts: 0, denials: [denial(1)] }));
+      dashboard.jumpToMode("DENIALS");
+      expect(logReads(service)).toEqual(["agent-log size"]);
+      dashboard.handleInput("?");
+      expect(dashboard.dialog).not.toBeNull();
+      gates.shift()!.resolve();
+      await settle();
+      expect(service.fetchAgentDenials).not.toHaveBeenCalled();
+      expect(dashboard.rightPane.denialsError).toBeNull();
+      expect(dashboard.rightPane.denialsLoading).toBe(false);
+      dashboard.handleInput("\x1b");
+      await waitFor(() => gates.length === 1);
+      gates.shift()!.resolve();
+      await waitFor(() => screen(dashboard).includes("1 denial(s)"));
+      expect(service.fetchAgentDenials).toHaveBeenCalledTimes(1);
+      expect(logReads(service)).toEqual(["agent-log size", "agent-log size"]);
     });
 
     test("a failed read shows its reason in red where the mode had nothing, keeps what it shows otherwise, and DIFF and STATUS keep the local error text", async () => {

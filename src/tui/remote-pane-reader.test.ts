@@ -1,5 +1,6 @@
 import { test, expect, describe, mock } from "bun:test";
 import type { PeerLogReply } from "../peers/agent-reads";
+import { PaneReadSkipped, type PaneMode } from "./pane-manager";
 import { RemotePaneReaders, type RemotePaneReads } from "./remote-pane-reader";
 
 const PEER = "0b".repeat(32);
@@ -23,7 +24,7 @@ describe("RemotePaneReaders", () => {
       { size: 7, window: null },
     ];
     const reads = fakeReads({ fetchAgentLog: mock(async () => replies.shift()!) });
-    const reader = new RemotePaneReaders(() => reads).reader(target("worker"));
+    const reader = new RemotePaneReaders(() => reads, () => true).reader(target("worker"));
     const window = await reader.readWindow("AGENT LOG", { rows: 5, scrollOffset: 0, bufferRows: 10 });
     expect(window).toEqual({ lines: ["a"], fileSize: 10, atTop: true, isPlaceholder: false });
     expect("fileState" in window).toBe(false);
@@ -40,18 +41,45 @@ describe("RemotePaneReaders", () => {
   test("denials carry the reply's whole-log counts", async () => {
     const entry = { timestamp: "2026-11-27 10:00:00", epoch: 1, line: "[2026-11-27 10:00:00] [PreToolUse] Permission denied: x" };
     const reads = fakeReads({ fetchAgentDenials: mock(async () => ({ total: 9, alerts: 2, denials: [entry] })) });
-    expect(await new RemotePaneReaders(() => reads).reader(target("worker")).denials())
+    expect(await new RemotePaneReaders(() => reads, () => true).reader(target("worker")).denials())
       .toEqual({ entries: [entry], counts: { total: 9, alerts: 2 } });
   });
 
   test("a failure is rethrown as a plain Error with the reason cleaned to one line", async () => {
     const reads = fakeReads({ fetchAgentDiffText: mock(async () => { throw new TypeError("Machine is\ndisconnected"); }) });
-    const failure = await new RemotePaneReaders(() => reads).reader(target("worker")).diff().catch((err: unknown) => err);
+    const failure = await new RemotePaneReaders(() => reads, () => true).reader(target("worker")).diff().catch((err: unknown) => err);
     expect(failure).toBeInstanceOf(Error);
     expect((failure as Error).constructor).toBe(Error);
     expect(String(failure)).toBe("Error: Machine is disconnected");
-    const none = await new RemotePaneReaders(() => null).reader(target("worker")).status().catch((err: unknown) => String(err));
+    const none = await new RemotePaneReaders(() => null, () => true).reader(target("worker")).status().catch((err: unknown) => String(err));
     expect(none).toBe("Error: Remote reads are unavailable");
+  });
+
+  test("each request is checked against the mode it serves as it starts, also after waiting; one the check stops is not sent and rejects as skipped", async () => {
+    const status = Promise.withResolvers<string>();
+    const reads = fakeReads({ fetchAgentStatus: mock(() => status.promise) });
+    const checked: string[] = [];
+    let showing: PaneMode = "STATUS";
+    const reader = new RemotePaneReaders(() => reads, (key, mode) => {
+      checked.push(`${key.split("/").at(-1)} ${mode}`);
+      return mode === showing;
+    }).reader(target("worker"));
+    const first = reader.status();
+    const queued = reader.diff();
+    // The queued request is checked when it starts, not when it was asked for.
+    expect(checked).toEqual(["worker STATUS"]);
+    status.resolve("clean");
+    expect(await first).toBe("clean");
+    const skipped = await queued.catch((err: unknown) => err);
+    expect(skipped).toBeInstanceOf(PaneReadSkipped);
+    expect(reads.fetchAgentDiffText).not.toHaveBeenCalled();
+    expect(checked).toEqual(["worker STATUS", "worker DIFF"]);
+    // DENIALS' agent.log size read is its own, checked against DENIALS; AGENT LOG's is not it.
+    showing = "DENIALS";
+    expect(await reader.denialsLogSize()).toBe(1);
+    expect(await reader.fileSize("AGENT LOG").catch((err: unknown) => err)).toBeInstanceOf(PaneReadSkipped);
+    expect(checked.slice(2)).toEqual(["worker DENIALS", "worker AGENT LOG"]);
+    expect((reads.fetchAgentLog as ReturnType<typeof mock>).mock.calls).toEqual([[PEER, "app", "worker", "agent-log", null]]);
   });
 
   test("one request at a time per agent, the next starting once the outstanding one settles, failed or not; other agents do not wait", async () => {
@@ -65,7 +93,7 @@ describe("RemotePaneReaders", () => {
         return reply.promise;
       }),
     });
-    const readers = new RemotePaneReaders(() => reads);
+    const readers = new RemotePaneReaders(() => reads, () => true);
     const first = readers.reader(target("worker")).status();
     const second = readers.reader(target("worker")).status();
     const other = readers.reader(target("manager")).status();

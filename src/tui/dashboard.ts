@@ -816,8 +816,29 @@ export class DashboardComponent implements Component {
     },
   );
 
-  /** Remote agents' right-pane readers (remote-pane-reader.ts): one request at a time per agent. */
-  private readonly remotePaneReaders = new RemotePaneReaders(() => this.peerService);
+  /**
+   * Remote agents' right-pane readers (remote-pane-reader.ts): one request at
+   * a time per agent. Each request starts only if its agent may still read
+   * and the right pane still shows the mode it serves; this is checked as it
+   * starts, also after it waited in the queue or followed a size read.
+   */
+  private readonly remotePaneReaders = new RemotePaneReaders(
+    () => this.peerService,
+    (key, mode) => this.readableRemoteAgent?.key === key && this.rightPane.mode === mode,
+  );
+
+  /**
+   * The selected remote agent while its right pane may read its machine:
+   * polling runs, no dialog is open, the expanded tree is not showing, and the
+   * selection has switched to it (`currentAgentKey`). Null otherwise.
+   */
+  private get readableRemoteAgent(): { row: Extract<RemoteEntry, { kind: "remote-agent" }>; key: string } | null {
+    const remote = this.remoteSelection;
+    if (remote?.kind !== "remote-agent" || !this.peerService || !this.tmuxPoller.isRunning()) return null;
+    const key = remoteAgentKey(remote);
+    if (this._dialog !== null || this.expandedAgentsTreeVisible || key !== this.currentAgentKey) return null;
+    return { row: remote, key };
+  }
 
   /**
    * The selection's right-pane reader (PaneCtx.paneReader): the selected local
@@ -832,10 +853,10 @@ export class DashboardComponent implements Component {
       const agent = this.agentTree.selectedAgent;
       return agent ? localPaneReader(agent, this.agentTree.agentKey(agent)) : null;
     }
-    if (remote.kind !== "remote-agent" || !this.peerService || !this.tmuxPoller.isRunning()) return null;
-    const key = remoteAgentKey(remote);
-    if (this._dialog !== null || this.expandedAgentsTreeVisible || key !== this.currentAgentKey) return null;
-    return this.remotePaneReaders.reader({ key, peerId: remote.peerId, repo: remote.remote.repoRegistryName, id: remote.remote.id });
+    const readable = this.readableRemoteAgent;
+    if (!readable) return null;
+    const { row, key } = readable;
+    return this.remotePaneReaders.reader({ key, peerId: row.peerId, repo: row.remote.repoRegistryName, id: row.remote.id });
   }
 
   private syncRemotePane(): void {

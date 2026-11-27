@@ -1630,7 +1630,7 @@ function logFile(request: PeerRequest): PeerLogFile {
 function logWindow(request: PeerRequest): PeerLogWindowRequest | null {
   const { window } = request;
   if (window === null) return null;
-  if (typeof window !== "object" || window === undefined || Array.isArray(window)) throw new Error("Expected a log window or null");
+  if (typeof window !== "object" || Array.isArray(window)) throw new Error("Expected a log window or null");
   const input = (key: keyof PeerLogWindowRequest): number => {
     const value = (window as Record<string, unknown>)[key];
     const { min, max } = PEER_LOG_WINDOW_LIMITS[key];

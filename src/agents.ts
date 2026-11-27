@@ -4489,22 +4489,6 @@ export async function statAgentFileSize(agent: Agent, fileName: string): Promise
   }
 }
 
-/**
- * {@link statAgentFileSize} for a paired machine's read (SPEC §20.4 "Agent
- * right-pane reads"): null only when the file does not exist (ENOENT). Any
- * other failure throws, and so does a path that is not a regular file, which
- * the read would otherwise open (a FIFO would block the open).
- */
-export async function statAgentFileSizeStrict(agent: Agent, fileName: string): Promise<number | null> {
-  const info = await stat(join(agentStorageDir(agent), fileName)).catch((err: unknown) => {
-    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
-    throw err;
-  });
-  if (info === null) return null;
-  if (!info.isFile()) throw new Error("not a regular file");
-  return info.size;
-}
-
 /** Tail-window snapshot of an agent log file (agent.log, watchdog.log, sandbox-proxy.log) */
 export interface LogWindow {
   /** Lines in chronological order (newest-last). If start > 0, the partial first line is dropped. */
@@ -4557,23 +4541,26 @@ export async function readAgentFileWindow(
 ): Promise<LogWindow> {
   try {
     const file = Bun.file(join(agentStorageDir(agent), fileName));
-    return await readAgentFileTail(agent, fileName, opts, (await file.exists()) ? file.size : null);
+    return await readLogTail(fileName, opts, (await file.exists()) ? file.size : null, (start, end) => file.slice(start, end).text());
   } catch {
     return { lines: [`Failed to read ${fileName}`], fileSize: 0, atTop: true, isPlaceholder: true };
   }
 }
 
 /**
- * The window {@link readAgentFileWindow} reads, given the file's size as its
- * caller found it: null when the file does not exist. A failure to read the
- * file throws: a paired machine's read reports it as an error, where the
+ * The window {@link readAgentFileWindow} reads from the log `fileName`, given
+ * the file's size as its caller found it (null when the file does not exist)
+ * and `readRange`, which reads bytes [start, end) of it as UTF-8 text. The
+ * local read reads by path; a paired machine's read (SPEC §20.4 "Agent
+ * right-pane reads") reads through the descriptor it opened. A failure to
+ * read the file throws: the remote read reports it as an error, where the
  * local pane shows the placeholder.
  */
-export async function readAgentFileTail(
-  agent: Agent,
+export async function readLogTail(
   fileName: string,
   opts: ReadLogWindowOpts,
   fileSize: number | null,
+  readRange: (start: number, end: number) => Promise<string>,
 ): Promise<LogWindow> {
   if (fileSize === null) {
     return { lines: [`No ${fileName} found`], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "missing" };
@@ -4587,7 +4574,7 @@ export async function readAgentFileTail(
   const desiredLines = rows + Math.max(0, opts.scrollOffset) + bufferRows;
   const desiredBytes = Math.max(MIN_TAIL_BYTES, desiredLines * BYTES_PER_LINE_ESTIMATE);
   const start = Math.max(0, fileSize - desiredBytes);
-  const text = await Bun.file(join(agentStorageDir(agent), fileName)).slice(start, fileSize).text();
+  const text = await readRange(start, fileSize);
   if (!text) {
     return { lines: [`${fileName} is empty`], fileSize, atTop: true, isPlaceholder: true };
   }

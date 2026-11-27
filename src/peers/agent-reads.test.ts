@@ -8,7 +8,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Subprocess } from "bun";
-import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseDenials, readAgentFileWindow, readAgentLog, statAgentFileSize, type Agent, type DenialEntry, type LogWindow } from "../agents";
@@ -18,7 +18,8 @@ import { agentWorktree } from "../runtime-names";
 import { makeAgent } from "../test-utils";
 import { runCmd, type SpawnFn, type SpawnResult } from "../types";
 import {
-  isCollectorAlert, MAX_PEER_DENIALS, PEER_DENIALS_DEADLINE_MS, PEER_GIT_DEADLINE_MS, PEER_LOG_WINDOW_LIMITS, readAgentDenials, readAgentDiffText,
+  isCollectorAlert, MAX_PEER_DENIALS, PEER_DENIALS_DEADLINE_MS, PEER_GIT_DEADLINE_MS, PEER_LOG_FILE_NAMES, PEER_LOG_FILES, PEER_LOG_WINDOW_LIMITS,
+  readAgentDenials, readAgentDiffText,
   readAgentLogWindow, readAgentStatusText, type GitReadBounds, type PeerLogFile, type PeerLogWindowRequest,
 } from "./agent-reads";
 import { irohAddonLoaderCtx } from "./iroh";
@@ -620,7 +621,7 @@ describe("agent-denials", () => {
     await Bun.write(join(dir, "agent.log"), lines.join("\n"));
     const all = parseDenials(lines);
     expect(all).toHaveLength(3001);
-    const read = await readAgentDenials([agent], "app", "worker", bounds);
+    const read = await readAgentDenials([agent], "app", "worker", { bounds });
     expect(read.total).toBe(all.length);
     expect(read.alerts).toBe(all.filter(d => isCollectorAlert(d.line)).length);
     // The newest entries that fit both bounds, in log order: the oldest denial is counted, not kept.
@@ -639,20 +640,20 @@ describe("agent-denials", () => {
     const bounds = { deadlineMs: 10_000, chunkBytes: 1000, maxEntries: MAX_PEER_DENIALS, maxBytes: 3000 };
     // The log's last line, with no line break after it.
     await Bun.write(join(dir, "agent.log"), `[2026-11-27 08:00:00] [watchdog] start\n${long}`);
-    expect(await readAgentDenials([agent], "app", "worker", bounds)).toEqual({
+    expect(await readAgentDenials([agent], "app", "worker", { bounds })).toEqual({
       total: 1, alerts: 0, denials: [{ timestamp: "2026-11-27 09:00:00", epoch: parseDenials([long])[0]!.epoch, line: long.slice(0, 3000) }],
     });
     // Lines after an overlong one are read as before.
     const sandbox = "[2026-11-27 10:00:00] [Sandbox] file-write-data process=node /etc/hosts";
     await Bun.write(join(dir, "agent.log"), [long, `[2026-11-27 08:00:00] [watchdog] ${"y".repeat(10_000)}`, sandbox, ""].join("\n"));
-    expect(await readAgentDenials([agent], "app", "worker", bounds)).toEqual({ total: 2, alerts: 0, denials: parseDenials([sandbox]) });
+    expect(await readAgentDenials([agent], "app", "worker", { bounds })).toEqual({ total: 2, alerts: 0, denials: parseDenials([sandbox]) });
   });
 
   test("a scan past its deadline is refused, never answered with partial totals", async () => {
     await Bun.write(join(dir, "agent.log"), "[2026-11-27 09:00:00] [PreToolUse] Permission denied: Bash ls\n".repeat(40_000));
     // 16 bytes at a time, 2.4 MB take far longer than 20 ms.
     const bounds = { deadlineMs: 20, chunkBytes: 16, maxEntries: MAX_PEER_DENIALS, maxBytes: PEER_MAX_REPLY_BYTES };
-    const side = serve({ readDenials: (repo, id) => readAgentDenials([agent], repo, id, bounds) });
+    const side = serve({ readDenials: (repo, id) => readAgentDenials([agent], repo, id, { bounds }) });
     try {
       expect(decode(await rawRequest(side.a, { op: "agent-denials", repo: "app", id: "worker" })))
         .toEqual({ op: "error", reason: "Agent denials scan took longer than 0.02 s" });
@@ -719,13 +720,13 @@ describe.skipIf(process.getuid?.() === 0)("a host read failure is an error reply
   const request = (op: string, extra: Record<string, unknown> = {}) => ({ op, repo: "app", id: "worker", ...extra });
   const EACCES = { op: "error", reason: "Could not read agent.log: EACCES" };
 
-  test("an unreadable log: the window read and the denials read are errors; its size, which a stat still reads, is not", async () => {
+  test("an unreadable log: the size read, the window read and the denials read are errors, since each opens the file", async () => {
     await chmod(join(dir, "agent.log"), 0o000);
     const side = serve(readers([agent]));
     try {
+      expect(decode(await rawRequest(side.a, request("agent-log", { file: "agent-log", window: null })))).toEqual(EACCES);
       expect(decode(await rawRequest(side.a, request("agent-log", { file: "agent-log", window: WINDOW })))).toEqual(EACCES);
       expect(decode(await rawRequest(side.a, request("agent-denials")))).toEqual(EACCES);
-      expect(await requestAgentLog(side.a, "app", "worker", "agent-log", null)).toEqual({ size: 62, window: null });
     } finally { await side.close(); }
   });
 
@@ -739,9 +740,13 @@ describe.skipIf(process.getuid?.() === 0)("a host read failure is an error reply
     } finally { await side.close(); }
   });
 
-  test("a log that is not a regular file is an error, read by none of the three", async () => {
+  // A FIFO with no writer would block a plain open: O_NONBLOCK opens it at once, and its fstat refuses it.
+  test.each([
+    ["a directory", (path: string) => mkdir(path)],
+    ["a FIFO", (path: string) => Bun.$`mkfifo ${path}`.quiet()],
+  ] as const)("a log that is %s is an error, read by none of the three", async (_name, make) => {
     await rm(join(dir, "agent.log"));
-    await mkdir(join(dir, "agent.log"));
+    await make(join(dir, "agent.log"));
     const side = serve(readers([agent]));
     try {
       const notAFile = { op: "error", reason: "Could not read agent.log: not a regular file" };
@@ -772,6 +777,69 @@ describe.skipIf(process.getuid?.() === 0)("a host read failure is an error reply
     await chmod(dir, 0o000);
     expect(await statAgentFileSize(agent, "agent.log")).toBeNull();
     expect(await readAgentFileWindow(agent, "agent.log", WINDOW)).toMatchObject({ lines: ["No agent.log found"], fileState: "missing" });
+  });
+});
+
+describe("a host log read reads only the file it names, through the one descriptor it opened", () => {
+  let dir: string;
+  let agent: Agent;
+  /** A regular file that is not one of the three logs. */
+  let other: string;
+  const OTHER_LINE = "[2026-11-27 09:00:00] [PreToolUse] Permission denied: Read /secret/other-file";
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "ib-agent-reads-open-"));
+    agent = { ...makeAgent({ id: "worker", repoRegistryName: "app", repoPath: "/repos/app" }), storageDir: dir };
+    other = join(dir, "other.txt");
+    await Bun.write(other, `${OTHER_LINE}\n`);
+  });
+  afterEach(() => rm(dir, { recursive: true, force: true }));
+
+  const WINDOW = { rows: 10, scrollOffset: 0, bufferRows: 20 };
+  const request = (op: string, extra: Record<string, unknown> = {}) => ({ op, repo: "app", id: "worker", ...extra });
+
+  test.each(PEER_LOG_FILES.map(file => [file]))("a %s that is a symlink to another regular file is refused by every read, its target never read", async file => {
+    const name = PEER_LOG_FILE_NAMES[file];
+    await symlink(other, join(dir, name));
+    const side = serve(readers([agent]));
+    try {
+      const refused = { op: "error", reason: `Could not read ${name}: ELOOP` };
+      expect(decode(await rawRequest(side.a, request("agent-log", { file, window: null })))).toEqual(refused);
+      expect(decode(await rawRequest(side.a, request("agent-log", { file, window: WINDOW })))).toEqual(refused);
+      if (file === "agent-log") expect(decode(await rawRequest(side.a, request("agent-denials")))).toEqual(refused);
+    } finally { await side.close(); }
+  });
+
+  test("the local readers still follow a symlinked log: they never take a peer's request", async () => {
+    await symlink(other, join(dir, "agent.log"));
+    expect((await readAgentFileWindow(agent, "agent.log", WINDOW)).lines).toEqual([OTHER_LINE, ""]);
+    expect(parseDenials(await readAgentLog(agent))).toHaveLength(1);
+  });
+
+  /** An `opened` hook: once the read has opened `name`, a symlink to the other file takes its place at the path. */
+  const swapAfterOpen = (name: string) => async () => {
+    await rm(join(dir, name));
+    await symlink(other, join(dir, name));
+  };
+
+  test("a log replaced at its path between the open and the read: the size and the window are the opened file's", async () => {
+    await Bun.write(join(dir, "watchdog.log"), "opened line one\nopened line two\n");
+    const side = serve({ readLog: (repo, id, file, window) => readAgentLogWindow([agent], repo, id, file, window, { opened: swapAfterOpen("watchdog.log") }) });
+    try {
+      expect(await requestAgentLog(side.a, "app", "worker", "watchdog-log", WINDOW)).toEqual({
+        size: 32, window: { lines: ["opened line one", "opened line two", ""], fileSize: 32, atTop: true, isPlaceholder: false, fileState: null },
+      });
+      // The path now holds the symlink, which the next read refuses at its open.
+      await expect(requestAgentLog(side.a, "app", "worker", "watchdog-log", WINDOW)).rejects.toThrow(new PeerErrorReply("Could not read watchdog.log: ELOOP"));
+    } finally { await side.close(); }
+  });
+
+  test("an agent.log replaced at its path between the open and the scan: the denials are the opened file's", async () => {
+    const opened = "[2026-11-27 08:00:00] [PreToolUse] Permission denied: Bash ls";
+    await Bun.write(join(dir, "agent.log"), `${opened}\n`);
+    const side = serve({ readDenials: (repo, id) => readAgentDenials([agent], repo, id, { opened: swapAfterOpen("agent.log") }) });
+    try {
+      expect(await requestAgentDenials(side.a, "app", "worker")).toEqual({ total: 1, alerts: 0, denials: parseDenials([opened]) });
+    } finally { await side.close(); }
   });
 });
 

@@ -13,11 +13,10 @@
  * `PeerService.fetch…` in service.ts) reads it back.
  */
 
-import { open } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import {
-  agentStorageDir, matchDenial, readAgentFileTail, statAgentFileSizeStrict, type Agent, type DenialEntry, type LogWindow,
-} from "../agents";
+import { agentStorageDir, matchDenial, readLogTail, type Agent, type DenialEntry, type LogWindow } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { diffAgent, diffStatusSpawnCtx, statusAgent, type DiffStatusRunner, type IbCommandResult } from "../ib-commands";
 import type { SpawnFn, SpawnResult } from "../types";
@@ -329,21 +328,83 @@ function readFailure(fileName: string, err: unknown): Error {
   return new Error(`Could not read ${fileName}: ${typeof code === "string" ? code : err instanceof Error ? err.message : String(err)}`);
 }
 
+/** Test seam of the host's log reads: runs once the file is open and checked, before any byte of it is read. */
+export type OpenedHook = (handle: FileHandle) => void | Promise<void>;
+
+/** What a host log read takes besides its target. */
+export interface LogReadOptions {
+  opened?: OpenedHook;
+}
+
+/** The bytes a host window read reads at a time. */
+const WINDOW_READ_CHUNK_BYTES = 256 * 1024;
+
+/**
+ * One of the agent's files opened for a host read, with its size, or null
+ * when it does not exist (ENOENT). The path is opened once, with O_NOFOLLOW,
+ * so a symlink is refused (ELOOP) and never followed out of the storage
+ * folder, and with O_NONBLOCK, so a FIFO cannot block the open. Then the
+ * descriptor is fstat'ed, and must be a regular file. Every byte the read
+ * sends comes through this descriptor, so a file put at the path after the
+ * open is never read. The caller closes the handle.
+ */
+async function openAgentFile(agent: Agent, fileName: string): Promise<{ handle: FileHandle; size: number } | null> {
+  const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  const handle = await open(join(agentStorageDir(agent), fileName), flags).catch((err: unknown) => {
+    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
+    throw err;
+  });
+  if (!handle) return null;
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error("not a regular file");
+    return { handle, size: info.size };
+  } catch (err) {
+    await handle.close();
+    throw err;
+  }
+}
+
+/**
+ * Bytes [start, end) of `handle` as UTF-8 text, decoded as `Bun.file().text()`
+ * does (a leading BOM dropped, a bad byte U+FFFD), {@link WINDOW_READ_CHUNK_BYTES}
+ * at a time. Fewer when the file has shrunk since its fstat.
+ */
+async function readRangeText(handle: FileHandle, start: number, end: number): Promise<string> {
+  const bytes = Buffer.allocUnsafe(Math.max(0, end - start));
+  let filled = 0;
+  while (filled < bytes.length) {
+    const { bytesRead } = await handle.read(bytes, filled, Math.min(WINDOW_READ_CHUNK_BYTES, bytes.length - filled), start + filled);
+    if (bytesRead === 0) break;
+    filled += bytesRead;
+  }
+  return new TextDecoder().decode(bytes.subarray(0, filled));
+}
+
 /**
  * The size of one of the agent's logs, null when the file does not exist,
  * then, with `window`, the window `readAgentFileWindow` reads at that size:
- * the local loader's stat and read. A missing or empty file is the local
- * placeholder. Unlike the local loader's, any other failure to stat or read
- * the file throws (`statAgentFileSizeStrict`, `readAgentFileTail`), so the
- * peer gets an error reply and not a placeholder that reads as content.
+ * the local loader's size and read, through the one descriptor
+ * {@link openAgentFile} opened (the local loader reads by path and follows a
+ * symlink). A missing or empty file is the local placeholder. Unlike the
+ * local loader's, any other failure to open or read the file throws, a
+ * symlink and a file that is not a regular one included, so the peer gets an
+ * error reply and not a placeholder that reads as content.
  */
 export async function readAgentLogWindow(agents: readonly Agent[], repo: string, id: string, file: PeerLogFile,
-  window: PeerLogWindowRequest | null): Promise<AgentLogRead> {
+  window: PeerLogWindowRequest | null, options: LogReadOptions = {}): Promise<AgentLogRead> {
   const agent = findSharedAgent(agents, repo, id);
   const fileName = PEER_LOG_FILE_NAMES[file];
   try {
-    const size = await statAgentFileSizeStrict(agent, fileName);
-    return { size, window: window === null ? null : await readAgentFileTail(agent, fileName, window, size) };
+    const opened = await openAgentFile(agent, fileName);
+    if (!opened) return { size: null, window: window === null ? null : await readLogTail(fileName, window, null, async () => "") };
+    try {
+      await options.opened?.(opened.handle);
+      const read = (start: number, end: number) => readRangeText(opened.handle, start, end);
+      return { size: opened.size, window: window === null ? null : await readLogTail(fileName, window, opened.size, read) };
+    } finally {
+      await opened.handle.close();
+    }
   } catch (err) {
     throw readFailure(fileName, err);
   }
@@ -443,48 +504,46 @@ class DenialTally {
 }
 
 /**
- * Every denial in `agent.log` (from `path`, `size` bytes as it stood when
- * stat'ed), read `chunkBytes` at a time through a streaming UTF-8 decoder,
+ * Every denial in the open `agent.log` (`size` bytes, as it stood at its
+ * fstat), read `chunkBytes` at a time through a streaming UTF-8 decoder,
  * lines carried across chunks. It stops at its next chunk once `scan.stopped`.
  */
-async function scanDenials(path: string, size: number, bounds: DenialScanBounds, scan: { stopped: boolean }): Promise<PeerDenials> {
+async function scanDenials(handle: FileHandle, size: number, bounds: DenialScanBounds, scan: { stopped: boolean }): Promise<PeerDenials> {
   const tally = new DenialTally(bounds.maxEntries, bounds.maxBytes);
-  const handle = await open(path, "r").catch((err: unknown) => {
-    // Removed since the stat: a missing log has no denials.
-    if ((err as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
-    throw err;
-  });
-  if (!handle) return tally.finish();
-  try {
-    const decoder = new TextDecoder();
-    const chunk = Buffer.allocUnsafe(bounds.chunkBytes);
-    let left = size;
-    while (left > 0) {
-      if (scan.stopped) throw new Error("The scan's deadline passed");
-      const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, left), null);
-      if (bytesRead === 0) break;
-      left -= bytesRead;
-      tally.feed(decoder.decode(chunk.subarray(0, bytesRead), { stream: true }));
-    }
-    tally.feed(decoder.decode());
-    return tally.finish();
-  } finally {
-    await handle.close();
+  const decoder = new TextDecoder();
+  const chunk = Buffer.allocUnsafe(bounds.chunkBytes);
+  let left = size;
+  while (left > 0) {
+    if (scan.stopped) throw new Error("The scan's deadline passed");
+    const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, left), null);
+    if (bytesRead === 0) break;
+    left -= bytesRead;
+    tally.feed(decoder.decode(chunk.subarray(0, bytesRead), { stream: true }));
   }
+  tally.feed(decoder.decode());
+  return tally.finish();
+}
+
+/** What a host DENIALS read takes besides its target. */
+export interface DenialReadOptions extends LogReadOptions {
+  /** The scan's bounds: {@link DENIAL_SCAN_BOUNDS} when unset. */
+  bounds?: DenialScanBounds;
 }
 
 /**
  * The DENIALS read: `parseDenials`' rule over the agent's whole `agent.log`,
  * so a denial older than any window counts, as on the local DENIALS pane.
- * The log is scanned in chunks so the host's work and memory stay bounded
- * however long the log is: `total` and `alerts` count every entry, and
- * `denials` keeps the newest within `bounds`. A missing log has no denials.
- * Any other read failure throws, and so does a scan past the deadline, which
- * is never answered with partial totals.
+ * The log is opened once ({@link openAgentFile}: no symlink, a regular file)
+ * and scanned through that descriptor in chunks, so the host's work and
+ * memory stay bounded however long the log is: `total` and `alerts` count
+ * every entry, and `denials` keeps the newest within the bounds. A missing
+ * log has no denials. Any other open or read failure throws, and so does a
+ * scan past the deadline, which is never answered with partial totals.
  */
 export async function readAgentDenials(agents: readonly Agent[], repo: string, id: string,
-  bounds: DenialScanBounds = DENIAL_SCAN_BOUNDS): Promise<PeerDenials> {
+  options: DenialReadOptions = {}): Promise<PeerDenials> {
   const agent = findSharedAgent(agents, repo, id);
+  const bounds = options.bounds ?? DENIAL_SCAN_BOUNDS;
   const scan = { stopped: false };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -495,9 +554,14 @@ export async function readAgentDenials(agents: readonly Agent[], repo: string, i
   });
   const work = (async () => {
     try {
-      const size = await statAgentFileSizeStrict(agent, "agent.log");
-      if (size === null) return { total: 0, alerts: 0, denials: [] };
-      return await scanDenials(join(agentStorageDir(agent), "agent.log"), size, bounds, scan);
+      const opened = await openAgentFile(agent, "agent.log");
+      if (!opened) return { total: 0, alerts: 0, denials: [] };
+      try {
+        await options.opened?.(opened.handle);
+        return await scanDenials(opened.handle, opened.size, bounds, scan);
+      } finally {
+        await opened.handle.close();
+      }
     } catch (err) {
       throw readFailure("agent.log", err);
     }

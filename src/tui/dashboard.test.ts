@@ -11956,6 +11956,30 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(timers.size).toBe(1);
     });
 
+    test("a full-width mode's title names the remote agent as the split title does, as a local agent's names its id; QUESTIONS's too", () => {
+      const { dashboard, service, local } = setupModes();
+      // The main area's part of the title row.
+      const title = () => stripAnsi(dashboard.render(WIDTH)[1]!).split("│").at(-1)!;
+      // A long nickname, so the split title cuts it.
+      const [b, ...rest] = links();
+      service.set({ links: [{ ...b!, agents: b!.agents!.map((agent) => agent.id === "worker-abc" ? { ...agent, nickname: "n".repeat(200) } : agent) }, ...rest] });
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+      const split = /^─+ (.+?) ─+┬ AGENT LOG ─+$/.exec(title())?.[1];
+      expect(split).toStartWith("Laptop B/nnn");
+      expect(split).toEndWith("…");
+      for (const [key, mode] of [["d", "DIFF"], ["q", "QUESTIONS"]] as const) {
+        dashboard.handleInput(key);
+        expect(dashboard.currentMode).toBe(mode);
+        expect(title()).toMatch(/^─── .+  [A-Z]+ ─+$/);
+        expect(title()).toStartWith(`─── ${split}  ${mode} ─`);
+      }
+      // A local agent's full-width title, the same shape with its id.
+      dashboard.agentTree.selectAgent(local);
+      dashboard.syncSelectedAgent();
+      dashboard.handleInput("d");
+      expect(title()).toMatch(/^─── agent-1  DIFF ─+$/);
+    });
+
     test("the logs, INITIAL PROMPT and STATUS draw beside the capture, ; and l scroll both, and d and g read again", async () => {
       const { dashboard, service } = setupModes();
       const pane = (dashboard as any).remotePane;

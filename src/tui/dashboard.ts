@@ -4474,7 +4474,13 @@ export class DashboardComponent implements Component {
     const selAgent = this.agentTree.selectedAgent;
     const repoHeader = this.agentTree.selectedRepoHeader;
     const isRepoMode = this.rightPane.mode === "REPO";
-    const leftTitle = isRepoMode ? ` ${repoHeader ?? ""} ` : (selAgent ? ` ${selAgent.id} ` : "");
+    // A remote agent (its full-width modes, TREE) is named as a local agent's
+    // id is, by the split title's text and cut (SPEC §20.5).
+    const remote = this.remoteSelection;
+    const agentTitle = selAgent ? ` ${selAgent.id} `
+      : remote?.kind === "remote-agent" ? ` ${truncateToWidth(remoteTitle(remote), Math.max(1, leftPaneW - 8), "…")} `
+      : "";
+    const leftTitle = isRepoMode ? ` ${repoHeader ?? ""} ` : agentTitle;
     const rightTitle = isRepoMode ? " REPO "
       : isTreeMode ? " TREE "
       : repoHeader ? ` ${repoHeader} `

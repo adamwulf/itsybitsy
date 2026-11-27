@@ -4,8 +4,9 @@ import * as fsp from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { processStartEpochSecondsCtx } from "../agents";
+import { isPidAliveCtx, processStartEpochSecondsCtx } from "../agents";
 import { resetUserHome, setUserHome } from "../home";
+import { defaultPeerServiceDeps } from "../peers/service";
 import * as runtimeNames from "../runtime-names";
 import { useAttachmentTemp } from "../test-attachment-temp";
 import { choosePaths } from "./attachment-prompt";
@@ -39,6 +40,7 @@ afterEach(async () => {
   restoreTemp();
   stagingSpy.mockRestore();
   processStartEpochSecondsCtx.reset();
+  isPidAliveCtx.reset();
   resetUserHome();
   await rm(root, { recursive: true, force: true });
   await rm(staging, { recursive: true, force: true });
@@ -347,6 +349,34 @@ test("release with nothing staged does nothing", async () => {
   const result = (await prepareFanOutAttachments(req))!;
   await result.release();
   await result.release();
+});
+
+// A quit cut off at the dashboard's 2 s bound exits before release() (SPEC §20.5 "Shutdown").
+describe("a remote staging its process never released", () => {
+  test("stays while this process owns it, and the service's startup recovery removes it once the owner is gone", async () => {
+    const notes = await file(project, "notes.txt", "notes");
+    const recover = defaultPeerServiceDeps("sender", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null, join(staging, "root")).recoverTransfers!;
+    const stage = async () => {
+      await prepareFanOutAttachments(request(`read ${notes}`, { localCount: 0, remoteCount: 2 }).req);
+      const [dir] = await outgoingDirs();
+      expect(dir).toMatch(/^root\/outgoing\/snapshot-[a-zA-Z0-9]{6}$/);
+      expect(await Bun.file(join(staging, dir!, "owner.json")).json()).toEqual({ pid: process.pid, start: 123 });
+      return dir!;
+    };
+    const kept = await stage();
+    await recover();
+    expect(await outgoingDirs()).toEqual([kept]);
+    // Its PID now names a process with another start time, as after ib watch exited and the PID was reused.
+    processStartEpochSecondsCtx.set(() => 124);
+    await recover();
+    expect(await outgoingDirs()).toEqual([]);
+    // Its PID names no process.
+    processStartEpochSecondsCtx.set(() => 123);
+    await stage();
+    isPidAliveCtx.set(pid => pid !== process.pid);
+    await recover();
+    expect(await outgoingDirs()).toEqual([]);
+  });
 });
 
 describe("staging failures", () => {

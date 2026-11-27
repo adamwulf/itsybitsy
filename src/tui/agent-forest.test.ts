@@ -3,7 +3,7 @@ import { buildAgentTree, flattenAgentTree, type Agent } from "../agents";
 import type { RemoteAgent } from "../peers/peer-link";
 import type { PeerLinkState } from "../peers/poller";
 import { makeAgent, setAgentState } from "../test-utils";
-import { drawForest, favoriteNodes, inSpawnOrder, localForest, MAX_REMOTE_DEPTH, treeConnectors, type ForestNode, type LocalAgentRow, type TreeAgentRow } from "./agent-forest";
+import { drawForest, favoriteNodes, inSpawnOrder, localForest, MAX_REMOTE_DEPTH, nestByManager, treeConnectors, type ForestNode, type LocalAgentRow, type ManagerForest, type TreeAgentRow } from "./agent-forest";
 import { collectPeerRepos } from "./peer-repos";
 
 function local(id: string, manager: string | null, epoch: number, state = "running"): Agent {
@@ -32,6 +32,170 @@ function peerRoots(agents: RemoteAgent[]): ForestNode[] {
 
 const drawn = (rows: readonly TreeAgentRow[]) =>
   rows.map((row) => row.connector + (row.kind === "agent" ? row.agent.id : row.remote.id));
+
+/** An item for nestByManager: its id, the id of the manager it names, its spawn time, and whether it is hidden. */
+interface Item { id: string; manager: string | null; epoch: number; hidden: boolean }
+const item = (id: string, manager: string | null, epoch = 0, hidden = false): Item => ({ id, manager, epoch, hidden });
+
+/** nestByManager over `items`, finding a manager by id among them. */
+function nest(items: readonly Item[]): ManagerForest<Item> {
+  const byId = new Map(items.map((i) => [i.id, i]));
+  return nestByManager(items, {
+    managerOf: (i) => (i.manager === null ? undefined : byId.get(i.manager)),
+    createdEpoch: (i) => i.epoch,
+    hidden: (i) => i.hidden,
+  });
+}
+
+/** The forest as lines, two spaces per level; throws on an item drawn twice, so a cycle fails instead of hanging. */
+function outline(forest: ManagerForest<Item>): string[] {
+  const lines: string[] = [];
+  const seen = new Set<Item>();
+  const visit = (node: Item, depth: number): void => {
+    if (seen.has(node)) throw new Error(`${node.id} is drawn twice`);
+    seen.add(node);
+    lines.push("  ".repeat(depth) + node.id);
+    for (const child of forest.children.get(node) ?? []) visit(child, depth + 1);
+  };
+  for (const root of forest.roots) visit(root, 0);
+  return lines;
+}
+
+/** The manager links as id → manager id. */
+const managerLinks = (forest: ManagerForest<Item>) => Object.fromEntries([...forest.manager].map(([i, m]) => [i.id, m.id]));
+
+describe("nestByManager", () => {
+  test("a self-managed item is a root with no manager link, and is not its own child", () => {
+    const self = item("self", "self", 1);
+    const forest = nest([self, item("other", null, 2)]);
+    expect(outline(forest)).toEqual(["self", "other"]);
+    expect(forest.children.get(self)).toBeUndefined();
+    expect(forest.manager.has(self)).toBe(false);
+  });
+
+  test("an item whose manager is not found is a root with no manager link; its own children stay beneath it", () => {
+    const forest = nest([item("lost", "gone", 1), item("kid", "lost", 2)]);
+    expect(outline(forest)).toEqual(["lost", "  kid"]);
+    expect(managerLinks(forest)).toEqual({ kid: "lost" });
+  });
+
+  test("a hidden item is left out, and the items it manages sit at the root with their own children", () => {
+    const coord = item("coord", null, 1, true);
+    const forest = nest([coord, item("k1", "coord", 2), item("k2", "coord", 3), item("g1", "k1", 4), item("solo", null, 0)]);
+    expect(outline(forest)).toEqual(["solo", "k1", "  g1", "k2"]);
+    // No link points at the hidden item, and it has no child list.
+    expect(managerLinks(forest)).toEqual({ g1: "k1" });
+    expect(forest.children.has(coord)).toBe(false);
+    expect(forest.manager.has(coord)).toBe(false);
+  });
+
+  test("a hidden item beneath a drawn one takes nothing with it: that manager has no child, and the hidden item's own sit at the root", () => {
+    const x = item("x", null, 1);
+    const forest = nest([x, item("coord", "x", 2, true), item("y", "coord", 3)]);
+    expect(outline(forest)).toEqual(["x", "y"]);
+    expect(forest.children.get(x)).toBeUndefined();
+    expect(managerLinks(forest)).toEqual({});
+  });
+
+  test("a two-item cycle is entered at its first item in input order, whatever their spawn times; the entry keeps its manager link", () => {
+    const a = item("a", "b", 5);
+    const b = item("b", "a", 1);
+    expect(outline(nest([a, b]))).toEqual(["a", "  b"]);
+    expect(outline(nest([b, a]))).toEqual(["b", "  a"]);
+    // a is not b's child, but still names b as its manager.
+    expect(managerLinks(nest([a, b]))).toEqual({ a: "b", b: "a" });
+  });
+
+  test("the three-item cycle A→B→C→A, entered at A, is drawn A→C→B", () => {
+    // A.manager = B, B.manager = C, C.manager = A.
+    const forest = nest([item("A", "B", 1), item("B", "C", 2), item("C", "A", 3)]);
+    expect(outline(forest)).toEqual(["A", "  C", "    B"]);
+    expect(managerLinks(forest)).toEqual({ A: "B", B: "C", C: "A" });
+    // Entered at B when B comes first.
+    expect(outline(nest([item("B", "C", 2), item("C", "A", 3), item("A", "B", 1)]))).toEqual(["B", "  A", "    C"]);
+  });
+
+  test("an item beneath a cycle that comes first in input order, spawned after the cycle, is drawn once, beneath its manager", () => {
+    // kid is first and unreached, so it is entered; the cycle is entered at a,
+    // the next unreached item, whose older tree reaches kid first.
+    const forest = nest([item("kid", "a", 3), item("a", "b", 1), item("b", "a", 2)]);
+    expect(outline(forest)).toEqual(["a", "  b", "  kid"]);
+    expect(managerLinks(forest)).toEqual({ kid: "a", a: "b", b: "a" });
+  });
+
+  test("an item beneath a cycle that comes first in input order, spawned before the cycle, is a root of its own and keeps its manager link", () => {
+    const forest = nest([item("kid", "a", 0), item("a", "b", 1), item("b", "a", 2)]);
+    expect(outline(forest)).toEqual(["kid", "a", "  b"]);
+    expect(managerLinks(forest)).toEqual({ kid: "a", a: "b", b: "a" });
+  });
+
+  test("roots and siblings go in spawn order, input order breaking ties", () => {
+    const items = [item("r2", null, 5), item("r1", null, 1), item("r3", null, 5), item("k2", "r1", 10), item("k1", "r1", 7), item("k3", "r1", 10)];
+    expect(outline(nest(items))).toEqual(["r1", "  k1", "  k2", "  k3", "r2", "r3"]);
+  });
+
+  test("a cycle's entry takes its place among the roots by its spawn time", () => {
+    const forest = nest([item("root", null, 5), item("a", "b", 3), item("b", "a", 9), item("late", null, 7)]);
+    expect(outline(forest)).toEqual(["a", "  b", "root", "late"]);
+  });
+
+  test("a cycle's entry spawned in the same second as a root earlier in input order goes after it", () => {
+    const forest = nest([item("root", null, 5), item("a", "b", 5), item("b", "a", 6)]);
+    expect(outline(forest)).toEqual(["root", "a", "  b"]);
+  });
+
+  test("every drawn item is placed exactly once, beneath only the manager it names, and the children lists have no cycle", () => {
+    // Pseudo-random managers: none, gone, self, or any item (cycles of every
+    // length), some items hidden, spawn times with many ties.
+    for (let seed = 1; seed <= 25; seed++) {
+      let state = seed;
+      const random = (): number => (state = (state * 1103515245 + 12345) % 2147483648) / 2147483648;
+      const ids = Array.from({ length: 60 }, (_, i) => `i${i}`);
+      const items = ids.map((id) => {
+        const roll = random();
+        const manager = roll < 0.15 ? null : roll < 0.25 ? "gone" : roll < 0.3 ? id : ids[Math.floor(random() * ids.length)]!;
+        return item(id, manager, Math.floor(random() * 10), random() < 0.1);
+      });
+      const byId = new Map(items.map((i) => [i.id, i]));
+      const forest = nest(items);
+      const drawnItems = items.filter((i) => !i.hidden);
+
+      // outline throws on an item reached twice, so the walk is a forest walk.
+      const lines = outline(forest);
+      expect({ seed, count: lines.length }).toEqual({ seed, count: drawnItems.length });
+      expect(new Set(lines.map((line) => line.trim()))).toEqual(new Set(drawnItems.map((i) => i.id)));
+
+      const bySpawn = (list: readonly Item[]) => list.every((x, i) => i === 0 || list[i - 1]!.epoch <= x.epoch);
+      expect({ seed, rootsInSpawnOrder: bySpawn(forest.roots) }).toEqual({ seed, rootsInSpawnOrder: true });
+      for (const [parent, children] of forest.children) {
+        expect(parent.hidden).toBe(false);
+        expect(bySpawn(children)).toBe(true);
+        for (const child of children) {
+          expect(child.hidden).toBe(false);
+          expect(child.manager).toBe(parent.id);
+        }
+      }
+      // A link for each drawn item whose manager is found, drawn and not itself; none otherwise.
+      const drawnManager = (i: Item): Item | undefined => {
+        const found = i.manager === null ? undefined : byId.get(i.manager);
+        return found && found !== i && !found.hidden ? found : undefined;
+      };
+      for (const i of drawnItems) expect(forest.manager.get(i)).toBe(drawnManager(i));
+      // A root names no drawn manager, or no other root reaches it: its manager
+      // chain runs into a cycle (it is a cycle's member, or beneath one).
+      for (const root of forest.roots) {
+        if (drawnManager(root) === undefined) continue;
+        const chain = new Set<Item>();
+        let up: Item | undefined = root;
+        while (up && !chain.has(up)) {
+          chain.add(up);
+          up = drawnManager(up);
+        }
+        expect({ seed, root: root.id, chainRunsIntoCycle: up !== undefined }).toEqual({ seed, root: root.id, chainRunsIntoCycle: true });
+      }
+    }
+  });
+});
 
 describe("localForest", () => {
   test("nests each row beneath the nearest less deep row above it, as flattenAgentTree drew it", () => {
@@ -134,5 +298,92 @@ describe("favoriteNodes", () => {
     const shown = favoriteNodes(roots, new Set(["studio/app/fav", "studio/app/gone"]));
     const keys = [...shown].map((node) => node.key).sort();
     expect(keys).toEqual(["studio/app/fav", "studio/app/kid", "studio/app/orphan", "studio/app/orphan-kid"]);
+  });
+
+  const shownIds = (roots: readonly ForestNode[], favorites: string[]) =>
+    [...favoriteNodes(roots, new Set(favorites))].map((node) => node.key.split("/")[2]).sort();
+
+  test("favoriting any member of the local cycle A→B→C→A, drawn A→C→B, shows all three and the agent beneath them", () => {
+    // A.manager = B, B.manager = C, C.manager = A; kid works for B.
+    const rows = localRows([local("A", "B", 1), local("B", "C", 2), local("C", "A", 3), local("kid", "B", 4), local("other", null, 5)]);
+    const roots = localForest(rows, "studio");
+    expect(drawn(drawForest(roots, () => true))).toEqual(["├── A", "│   └── C", "│       └── B", "│           └── kid", "└── other"]);
+    for (const member of ["A", "B", "C"]) {
+      expect({ member, shown: shownIds(roots, [`studio/app/${member}`]) }).toEqual({ member, shown: ["A", "B", "C", "kid"] });
+    }
+    expect(shownIds(roots, ["studio/app/kid"])).toEqual(["kid"]);
+    expect(shownIds(roots, ["studio/app/other"])).toEqual(["other"]);
+  });
+
+  test("favoriting any member of a peer's cycle A→B→C→A, drawn A→C→B, shows all three and the agent beneath them", () => {
+    const roots = peerRoots([remote("A", "B", 1), remote("B", "C", 2), remote("C", "A", 3), remote("kid", "B", 4), remote("other", null, 5)]);
+    expect(drawn(drawForest(roots, () => true))).toEqual(["├── A", "│   └── C", "│       └── B", "│           └── kid", "└── other"]);
+    for (const member of ["A", "B", "C"]) {
+      expect({ member, shown: shownIds(roots, [`Desk/app/${member}`]) }).toEqual({ member, shown: ["A", "B", "C", "kid"] });
+    }
+    expect(shownIds(roots, ["Desk/app/kid"])).toEqual(["kid"]);
+  });
+
+  test("favoriting either member of a two-agent cycle shows both, local and remote", () => {
+    const localRoots = localForest(localRows([local("a", "b", 1), local("b", "a", 2)]), "studio");
+    const remoteRoots = peerRoots([remote("a", "b", 1), remote("b", "a", 2)]);
+    for (const member of ["a", "b"]) {
+      expect(shownIds(localRoots, [`studio/app/${member}`])).toEqual(["a", "b"]);
+      expect(shownIds(remoteRoots, [`Desk/app/${member}`])).toEqual(["a", "b"]);
+    }
+  });
+
+  test("a self-managed favorite shows itself only, and a self-managed agent inherits nothing", () => {
+    const roots = localForest(localRows([local("self", "self", 1), local("kid", "self", 2), local("other", null, 3)]), "studio");
+    expect(shownIds(roots, ["studio/app/self"])).toEqual(["kid", "self"]);
+    expect(shownIds(roots, ["studio/app/other"])).toEqual(["other"]);
+  });
+
+  test("a cycle with no favorite on it shows none of its members", () => {
+    const roots = localForest(localRows([local("A", "B", 1), local("B", "C", 2), local("C", "A", 3), local("other", null, 4)]), "studio");
+    expect(shownIds(roots, ["studio/app/other", "studio/app/gone"])).toEqual(["other"]);
+  });
+
+  test("a gone favorite manager on a peer keeps its orphans and their descendants showing", () => {
+    const roots = peerRoots([remote("lost", "gone", 1), remote("kid", "lost", 2), remote("other", null, 3)]);
+    expect(shownIds(roots, ["Desk/app/gone"])).toEqual(["kid", "lost"]);
+  });
+
+  /**
+   * A manager chain n0 ← n1 ← … ← n(length-1) of hand-built nodes, each node
+   * a root of its own so the walk meets the deepest first; `cyclic` makes n0's
+   * manager the last node. `reads` counts every manager link followed.
+   */
+  function managerChain(length: number, cyclic = false): { roots: ForestNode[]; counter: { reads: number } } {
+    const counter = { reads: 0 };
+    const nodes: ForestNode[] = [];
+    for (let i = 0; i < length; i++) {
+      nodes.push({ key: `studio/app/n${i}`, managerKey: i === 0 ? (cyclic ? `studio/app/n${length - 1}` : null) : `studio/app/n${i - 1}`,
+        createdEpoch: i, state: "running", row: null as unknown as TreeAgentRow, children: [], manager: null });
+    }
+    nodes.forEach((node, i) => {
+      const manager = i > 0 ? nodes[i - 1]! : cyclic ? nodes[length - 1]! : null;
+      Object.defineProperty(node, "manager", { get: () => (counter.reads++, manager) });
+    });
+    return { roots: nodes, counter };
+  }
+
+  test("a 5,000-agent manager chain is decided in a few steps per agent", () => {
+    const length = 5000;
+    for (const [favorite, count] of [["n0", length], ["n2500", 2500], [`n${length - 1}`, 1], ["none", 0]] as const) {
+      const { roots, counter } = managerChain(length);
+      expect({ favorite, shown: favoriteNodes(roots, new Set([`studio/app/${favorite}`])).size }).toEqual({ favorite, shown: count });
+      // One walk up the whole chain, then one step per agent: never a walk per agent.
+      expect({ favorite, linear: counter.reads <= 3 * length }).toEqual({ favorite, linear: true });
+    }
+  });
+
+  test("a 5,000-agent manager cycle is decided in a few steps per agent, its members sharing one answer", () => {
+    const length = 5000;
+    for (const [favorite, count] of [["n1234", length], ["none", 0]] as const) {
+      const { roots, counter } = managerChain(length, true);
+      expect({ favorite, shown: favoriteNodes(roots, new Set([`studio/app/${favorite}`])).size }).toEqual({ favorite, shown: count });
+      expect({ favorite, linear: counter.reads <= 3 * length }).toEqual({ favorite, linear: true });
+    }
   });
 });

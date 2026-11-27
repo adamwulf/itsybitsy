@@ -3,7 +3,7 @@ import { buildAgentTree, flattenAgentTree, type Agent } from "../agents";
 import type { RemoteAgent } from "../peers/peer-link";
 import type { PeerLinkState } from "../peers/poller";
 import { makeAgent, setAgentState } from "../test-utils";
-import { drawForest, favoriteNodes, inSpawnOrder, localForest, MAX_REMOTE_DEPTH, nestByManager, treeConnectors, type ForestNode, type LocalAgentRow, type ManagerForest, type TreeAgentRow } from "./agent-forest";
+import { drawForest, favoriteNodes, inSpawnOrder, localForest, MAX_REMOTE_DEPTH, nestByManager, treeConnectors, type ForestNode, type LocalAgentRow, type ManagerForest, type ManagerRelation, type TreeAgentRow } from "./agent-forest";
 import { collectPeerRepos } from "./peer-repos";
 
 function local(id: string, manager: string | null, epoch: number, state = "running"): Agent {
@@ -367,15 +367,21 @@ describe("favoriteNodes", () => {
    */
   function managerChain(length: number, cyclic = false): { roots: ForestNode[]; counter: { reads: number } } {
     const counter = { reads: 0 };
-    const nodes: ForestNode[] = [];
-    for (let i = 0; i < length; i++) {
-      nodes.push({ key: `studio/app/n${i}`, managerKey: i === 0 ? (cyclic ? `studio/app/n${length - 1}` : null) : `studio/app/n${i - 1}`,
-        createdEpoch: i, state: "running", row: null as unknown as TreeAgentRow, children: [], manager: null, passed: [] });
-    }
-    nodes.forEach((node, i) => {
-      const manager = i > 0 ? nodes[i - 1]! : cyclic ? nodes[length - 1]! : null;
-      Object.defineProperty(node, "manager", { get: () => (counter.reads++, manager) });
-    });
+    const agents = Array.from({ length }, (_, i) => remote(`n${i}`, i === 0 ? (cyclic ? `n${length - 1}` : null) : `n${i - 1}`, i));
+    const index = new Map(agents.map((agent, i) => [agent, i]));
+    const relation: ManagerRelation = {
+      managerOf: (agent) => {
+        counter.reads++;
+        const i = index.get(agent as RemoteAgent)!;
+        return i > 0 ? agents[i - 1] : cyclic ? agents[length - 1] : undefined;
+      },
+      keyOf: (agent) => `studio/app/${agent.id}`,
+      namedKey: () => null,
+    };
+    const nodes: ForestNode[] = agents.map((agent, i) => ({
+      key: `studio/app/n${i}`, managerKey: null, createdEpoch: i, state: "running",
+      row: { kind: "remote-agent", remote: agent } as unknown as TreeAgentRow, children: [], relation,
+    }));
     return { roots: nodes, counter };
   }
 

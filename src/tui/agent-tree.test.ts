@@ -2869,3 +2869,85 @@ describe("the manager relation, not the drawn tree (review round 1)", () => {
     });
   });
 });
+
+// Plan Phase 11, review round 2: a peer can send a long chain of hidden repo
+// coordinators with many agents beneath its last one. The Favorites chain
+// must cost one step per agent, and nothing at all while Favorites is off:
+// every node of a machine and repo shares one manager relation, and no node
+// stores a copy of the chain above it.
+describe("a long chain of hidden coordinators costs linear work, and none with Favorites off (review round 2)", () => {
+  const HIDDEN = 2400;
+  const WORKERS = 2400;
+  const PEER_ID = "c3".repeat(32);
+  /** c0 ← c1 ← … (each coordinator managed by the one before), and every worker managed by the last. */
+  const chain = (): { id: string; manager: string | null; coordinator: boolean }[] => [
+    ...Array.from({ length: HIDDEN }, (_, i) => ({ id: `c${i}`, manager: i === 0 ? null : `c${i - 1}`, coordinator: true })),
+    ...Array.from({ length: WORKERS }, (_, i) => ({ id: `w${i}`, manager: `c${HIDDEN - 1}`, coordinator: false })),
+  ];
+  const links = (): PeerLinkState[] => [{
+    id: PEER_ID, name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, questions: [],
+    repos: [{ registryName: "zeta", displayName: "zeta", remoteUrl: null, relPath: null }],
+    agents: chain().map(({ id, manager, coordinator }, i) => ({ id, nickname: null, repoName: "zeta", repoRegistryName: "zeta",
+      repoPath: "/r/zeta", state: "running", agentType: coordinator ? REPO_COORDINATOR_TYPE : "worker", manager, createdEpoch: i,
+      model: null, icon: "⚙", summary: "" })),
+  }];
+  type Internals = { peerRepos: Map<string, { nodes: { relation: import("./agent-forest").ManagerRelation }[] }> };
+
+  /** A tree with the chain locally (alpha) and on a peer (zeta); `reads` counts every manager link followed, on both. */
+  function build(): { tree: AgentTreeComponent; reads: { local: number; remote: number } } {
+    const reads = { local: 0, remote: 0 };
+    const agents = chain().map(({ id, manager, coordinator }, i) => {
+      const agent = makeAgent(id, "running", { repoName: "alpha", repoRegistryName: "alpha", repoPath: "/repos/alpha" });
+      agent.meta = { ...agent.meta, manager, created_epoch: i, ...(coordinator ? { agentType: REPO_COORDINATOR_TYPE } : {}) };
+      return agent;
+    });
+    const flat = flattenAgentTree(buildAgentTree(agents), ["alpha", "beta"].map((name) => ({ name, path: `/repos/${name}` })));
+    // Count every later read of the local relation (Agent.managerAgent).
+    for (const agent of agents) {
+      const manager = agent.managerAgent;
+      Object.defineProperty(agent, "managerAgent", { get: () => (reads.local++, manager), configurable: true });
+    }
+    const tree = new AgentTreeComponent();
+    tree.machineName = "studio";
+    tree.setFlatList(flat);
+    tree.setPeerLinks(links());
+    // Every remote node shares its machine's one relation: count its manager lookups.
+    const nodes = [...(tree as unknown as Internals).peerRepos.values()].flatMap((repo) => repo.nodes);
+    const shared = nodes[0]!.relation;
+    expect(nodes.every((node) => node.relation === shared)).toBe(true);
+    const counted = { ...shared, managerOf: (agent: Parameters<typeof shared.managerOf>[0]) => (reads.remote++, shared.managerOf(agent)) };
+    for (const node of nodes) node.relation = counted;
+    return { tree, reads };
+  }
+  const workerRows = (tree: AgentTreeComponent) => tree.visibleList.filter((f) => f.kind === "agent" || f.kind === "remote-agent").length;
+
+  test("Favorites off: the rows draw without following a single manager link, locally or remotely", () => {
+    const { tree, reads } = build();
+    expect(workerRows(tree)).toBe(2 * WORKERS);
+    tree.setRepoFilter("running-only");
+    expect(workerRows(tree)).toBe(2 * WORKERS);
+    expect(reads).toEqual({ local: 0, remote: 0 });
+  });
+
+  test("Favorites on: each agent and each hidden coordinator is visited about once, however long the chain", () => {
+    for (const [favorite, shown] of [["c0", WORKERS], ["w7", 1], ["nobody", 0]] as const) {
+      const { tree, reads } = build();
+      tree.toggleFavorite(`studio/alpha/${favorite}`);
+      tree.toggleFavorite(`Laptop/zeta/${favorite}`);
+      tree.setFavoritesOnly(true);
+      expect({ favorite, rows: workerRows(tree) }).toEqual({ favorite, rows: 2 * shown });
+      // A copy of the chain per worker would be HIDDEN × WORKERS (5.76 million) reads.
+      const bound = 2 * (HIDDEN + WORKERS);
+      expect({ favorite, local: reads.local <= bound, remote: reads.remote <= bound }).toEqual({ favorite, local: true, remote: true });
+    }
+  });
+
+  test("no node stores the chain above it: its only array is its children", () => {
+    const tree = build().tree;
+    const nodes = [...(tree as unknown as Internals).peerRepos.values()].flatMap((repo) => repo.nodes);
+    for (const node of nodes) {
+      const arrays = Object.entries(node).filter(([, value]) => Array.isArray(value)).map(([name]) => name);
+      expect(arrays).toEqual(["children"]);
+    }
+  });
+});

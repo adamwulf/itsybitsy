@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { REMOTE_PROMPT_REFRESH_MS, RemotePrompt, type RemotePromptTarget } from "./remote-prompt";
 import { createFakeClock } from "../peers/test-pair-transport";
 import { stripAnsi } from "../parse-state";
+import { PaneReadSkipped } from "./pane-manager";
 
 const target = (id: string): RemotePromptTarget => ({ key: `peer/app/${id}`, peerId: "peer", repo: "app", id });
 
@@ -14,7 +15,7 @@ function setup() {
   };
   const requests: { id: string; reply: ReturnType<typeof Promise.withResolvers<string>> }[] = [];
   const shown: [string, string][] = [];
-  const prompt = new RemotePrompt((_peerId, _repo, id) => {
+  const prompt = new RemotePrompt(({ id }) => {
     const reply = Promise.withResolvers<string>();
     requests.push({ id, reply });
     return reply.promise;
@@ -76,4 +77,26 @@ test("each agent's last prompt is cached: shown at once on return, and kept when
   await Promise.resolve();
   prompt.select(target("b"));
   expect(shown.at(-1)).toEqual(["peer/app/b", "prompt b"]);
+});
+
+test("a read the queue skipped shows nothing and keeps the cache; the next read reads", async () => {
+  const { requests, shown, prompt } = setup();
+  prompt.select(target("a"));
+  requests[0]!.reply.resolve("prompt a");
+  await Promise.resolve();
+  // b's read is skipped with nothing cached: no reason is shown, as a failure's would be.
+  prompt.select(target("b"));
+  requests[1]!.reply.reject(new PaneReadSkipped());
+  await Promise.resolve();
+  expect(shown).toEqual([["peer/app/a", "prompt a"]]);
+  // a's cached prompt shows at once; its skipped read leaves it.
+  prompt.select(target("a"));
+  requests[2]!.reply.reject(new PaneReadSkipped());
+  await Promise.resolve();
+  expect(shown).toEqual([["peer/app/a", "prompt a"], ["peer/app/a", "prompt a"]]);
+  prompt.select(target("b"));
+  requests[3]!.reply.resolve("prompt b");
+  await Promise.resolve();
+  expect(shown.at(-1)).toEqual(["peer/app/b", "prompt b"]);
+  expect(requests.map((r) => r.id)).toEqual(["a", "b", "a", "b"]);
 });

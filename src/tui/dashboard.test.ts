@@ -11822,6 +11822,8 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(ids()).toEqual([]);
       dashboard.jumpToMode("INITIAL PROMPT");
       expect(right()).toBe("Loading prompt.txt...");
+      // The read waits for the AGENT LOG read the selection started: one request at a time per agent.
+      await waitFor(() => ids().length === 1);
       const long = Array.from({ length: 100 }, (_, i) => `line ${i + 1}`).join("\n");
       replies.get("worker-abc")!.resolve(long);
       // Anchored at the bottom, as a local agent's prompt is.
@@ -12252,6 +12254,38 @@ describe("Unified peer repos in the Agents tree", () => {
       await waitFor(() => screen(dashboard).includes("1 denial(s)"));
       expect(service.fetchAgentDenials).toHaveBeenCalledTimes(1);
       expect(logReads(service)).toEqual(["agent-log size", "agent-log size"]);
+    });
+
+    test("INITIAL PROMPT's reads share the agent's queue: STATUS waits for a pending prompt read, and a refresh tick once the prompt is hidden reads nothing", async () => {
+      const { dashboard, service } = setupModes();
+      await settle();
+      // The prompt's refresh timer, held: its cancel leaves the tick callable.
+      const ticks: (() => void)[] = [];
+      (dashboard as any).remotePrompt.every = (_ms: number, tick: () => void) => {
+        ticks.push(tick);
+        return () => {};
+      };
+      const prompt = Promise.withResolvers<string>();
+      service.fetchAgentPrompt.mockImplementation(() => prompt.promise);
+      dashboard.jumpToMode("INITIAL PROMPT");
+      expect(service.fetchAgentPrompt).toHaveBeenCalledTimes(1);
+      // STATUS, shown while the prompt read is outstanding, waits for it.
+      dashboard.jumpToMode("STATUS");
+      await settle();
+      expect(service.fetchAgentStatus).not.toHaveBeenCalled();
+      expect(right(dashboard)).toBe("Loading status...");
+      prompt.resolve("the prompt");
+      await waitFor(() => right(dashboard) === "worker-abc ok");
+      expect(service.fetchAgentStatus).toHaveBeenCalledTimes(1);
+      // INITIAL PROMPT is hidden: a refresh tick starts no read.
+      expect(ticks).toHaveLength(1);
+      ticks[0]!();
+      await settle();
+      expect(service.fetchAgentPrompt).toHaveBeenCalledTimes(1);
+      // Shown again: the cached prompt at once, and a new read.
+      dashboard.jumpToMode("INITIAL PROMPT");
+      expect(right(dashboard)).toBe("Prompt: the prompt");
+      expect(service.fetchAgentPrompt).toHaveBeenCalledTimes(2);
     });
 
     test("a failed read shows its reason in red where the mode had nothing, keeps what it shows otherwise, and DIFF and STATUS keep the local error text", async () => {

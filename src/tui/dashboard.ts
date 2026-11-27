@@ -806,7 +806,9 @@ export class DashboardComponent implements Component {
     },
   );
   private readonly remotePrompt = new RemotePrompt(
-    (peerId, repo, id) => this.peerService!.fetchAgentPrompt(peerId, repo, id),
+    // In the agent's right-pane queue, with its start check (mode INITIAL
+    // PROMPT): one request at a time per agent, whatever mode asks.
+    (target) => this.remotePaneReaders.prompt(target),
     (key, lines) => {
       // As in loadAgentPrompt: a read for an agent no longer selected is only cached.
       if (key !== this.currentAgentKey) return;

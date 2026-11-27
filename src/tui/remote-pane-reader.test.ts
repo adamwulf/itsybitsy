@@ -12,6 +12,7 @@ function fakeReads(overrides: Partial<RemotePaneReads> = {}): RemotePaneReads {
     fetchAgentStatus: mock(async () => "status"),
     fetchAgentLog: mock(async () => ({ size: 1, window: null })),
     fetchAgentDenials: mock(async () => ({ total: 0, alerts: 0, denials: [] })),
+    fetchAgentPrompt: mock(async () => "prompt"),
     ...overrides,
   };
 }
@@ -106,5 +107,23 @@ describe("RemotePaneReaders", () => {
     pending.get("manager")!.resolve("dirty");
     expect(await second).toBe("clean");
     expect(await other).toBe("dirty");
+  });
+
+  test("a prompt read is in its agent's queue and is checked against INITIAL PROMPT", async () => {
+    const prompt = Promise.withResolvers<string>();
+    const reads = fakeReads({ fetchAgentPrompt: mock(() => prompt.promise) });
+    const checked: PaneMode[] = [];
+    const readers = new RemotePaneReaders(() => reads, (_key, mode) => {
+      checked.push(mode);
+      return true;
+    });
+    const read = readers.prompt(target("worker"));
+    const status = readers.reader(target("worker")).status();
+    expect((reads.fetchAgentPrompt as ReturnType<typeof mock>).mock.calls).toEqual([[PEER, "app", "worker"]]);
+    expect(reads.fetchAgentStatus).not.toHaveBeenCalled();
+    prompt.resolve("the prompt");
+    expect(await read).toBe("the prompt");
+    expect(await status).toBe("status");
+    expect(checked).toEqual(["INITIAL PROMPT", "STATUS"]);
   });
 });

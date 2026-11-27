@@ -3,7 +3,8 @@
  * the three tail logs and DENIALS, read through the PeerService requests
  * (SPEC §20.4) in the shapes the local loaders take (pane-manager.ts
  * PaneReader). The loaders are the local ones; only this reader knows the
- * agent is on another machine.
+ * agent is on another machine. INITIAL PROMPT's reads (RemotePrompt) go
+ * through the same per-agent queue.
  */
 
 import type { LogWindow } from "../agents";
@@ -14,7 +15,7 @@ import type { PeersDialogService } from "./peers-dialog";
 import type { RemotePromptTarget } from "./remote-prompt";
 
 /** The peer service requests a remote reader makes. */
-export type RemotePaneReads = Pick<PeersDialogService, "fetchAgentDiffText" | "fetchAgentStatus" | "fetchAgentLog" | "fetchAgentDenials">;
+export type RemotePaneReads = Pick<PeersDialogService, "fetchAgentDiffText" | "fetchAgentStatus" | "fetchAgentLog" | "fetchAgentDenials" | "fetchAgentPrompt">;
 
 /**
  * Whether a request for the agent with dashboard key `key`, serving `mode`,
@@ -77,6 +78,12 @@ export class RemotePaneReaders {
         return { entries: reply.denials, counts: { total: reply.total, alerts: reply.alerts } };
       },
     };
+  }
+
+  /** `target`'s prompt for INITIAL PROMPT (RemotePrompt's read), in its agent's queue. */
+  prompt(target: RemotePromptTarget): Promise<string> {
+    const { key, peerId, repo, id } = target;
+    return this.run(key, "INITIAL PROMPT", (service) => service.fetchAgentPrompt(peerId, repo, id));
   }
 
   private run<T>(key: string, mode: PaneMode, read: (service: RemotePaneReads) => Promise<T>): Promise<T> {

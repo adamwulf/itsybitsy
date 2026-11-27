@@ -2,9 +2,11 @@
  * The `s` dialog's fan-out (plan Phase 12, SPEC §20.5): who a send to all,
  * local or remote agents reaches, how it is dispatched, and what became of
  * each recipient. It is pure apart from the send functions and the timer it is
- * given. The dialog (agent-actions.ts) owns one {@link FanOutLedger} per
- * draft and starts a {@link FanOutRound} for each Send; the dashboard draws a
- * round's pending entry and routes Esc to it (dashboard.ts).
+ * given. The dialog (agent-actions.ts `fanOutSend`, `runFanOut`) owns one
+ * {@link FanOutLedger} per dialog and starts a {@link FanOutRound} for each
+ * Send. With remote recipients the Send is one {@link PendingFanOut}, which
+ * the dashboard draws in its header alert, routes Esc to, and stops at
+ * shutdown (dashboard.ts `trackFanOut`, `escapeFanOut`, `stopRemoteSends`).
  *
  * - **Recipients** are read from unfiltered sources when Send is pressed, never
  *   from the visible tree, so the V filter and Favorites do not change them.

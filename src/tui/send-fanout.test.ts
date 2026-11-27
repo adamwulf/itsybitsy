@@ -6,7 +6,7 @@ import { makeAgent } from "../test-utils";
 import { AgentTreeComponent } from "./agent-tree";
 import {
   FANOUT_BUSY_PAUSE_MS, FanOutLedger, fanOutNotice, fanOutRecipients, localRecipient, MAX_FANOUT_TRIES, noRecipientsNotice,
-  remoteRecipient, startFanOut, type FanOutDeps, type FanOutRecipient, type FanOutTransfer, type LocalRecipient,
+  PendingFanOut, remoteRecipient, startFanOut, type FanOutDeps, type FanOutRecipient, type FanOutTransfer, type LocalRecipient,
   type RecipientSources, type RemoteRecipient,
 } from "./send-fanout";
 
@@ -479,5 +479,39 @@ describe("dispatch", () => {
     const round = startFanOut([], new FanOutLedger(), fakeSends().deps(fakeTimers()));
     expect(await round.done).toEqual({ accepted: 0, failed: 0, cancelled: 0, unknown: 0 });
     expect(round.cancellable).toBe(false);
+  });
+});
+
+describe("the pending entry", () => {
+  test("while staging: 0/N, cancellable through its controller; then the round's progress, bytes and Esc hint", async () => {
+    const entry = new PendingFanOut(3);
+    expect(entry.entry(true)).toBe("sending to 3 agents… 0/3  Esc: cancel");
+    expect(entry.entry(false)).toBe("sending to 3 agents… 0/3");
+    const sends = fakeSends();
+    const recipients = [localRecipient("studio", local("mine")), remoteRecipient(row(PEER_A, "Laptop", "a1")),
+      remoteRecipient(row(PEER_A, "Laptop", "a2"))];
+    entry.round = startFanOut(recipients, new FanOutLedger(), sends.deps(fakeTimers()), 10);
+    sends.local[0]!.resolve();
+    await tick();
+    sends.remote[0]!.transfer.onProgress(4);
+    expect(entry.entry(true)).toBe("sending to 3 agents… 1/3 4 / 20 bytes  Esc: cancel");
+    sends.remote[0]!.written();
+    entry.cancel();
+    expect(entry.cancellable).toBe(false);
+    expect(entry.waitingFor).toBe("Laptop");
+    expect(entry.entry(true)).toBe("sending to 3 agents… 2/3 4 / 20 bytes");
+    sends.remote[0]!.resolve();
+    await entry.round.done;
+  });
+
+  test("cancel and stop abort the staging before the round starts", () => {
+    const cancelled = new PendingFanOut(1);
+    cancelled.cancel();
+    expect(cancelled.controller.signal.aborted).toBe(true);
+    expect(cancelled.cancellable).toBe(false);
+    const stopped = new PendingFanOut(1);
+    const reason = new Error("Dashboard shutting down");
+    stopped.stop(reason);
+    expect(stopped.controller.signal.reason).toBe(reason);
   });
 });

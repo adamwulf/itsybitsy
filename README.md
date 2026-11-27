@@ -206,6 +206,8 @@ Set a bot token (`ib config set channels.telegram.bot_token <token>`) and allow 
 
 `ib watch` is a full-screen TUI: a sidebar tree of every repo and agent (with Agents / Teams / Favorites tabs on `1`/`2`/`3`), a live view of the selected agent's terminal, an info panel, a chat pane for the system coordinator, and a right pane that cycles between diff, git status, errors, and pending questions.
 
+The tree nests each agent beneath its manager, oldest first, by the same rule for your agents and a paired machine's, and leaves none out. A loop of managers is drawn from its first member, an agent that names itself as its manager is a top-level row, and the agents of a per-repo coordinator sit at the top of their repo; the coordinator itself is reached from the repo header. `ib list`, `ib state` and `ib agents` list these agents too. The Favorites tab shows each favorite and every agent whose chain of managers leads to one. The `V` filter's running-only view hides stopped agents, but keeps a stopped manager while one of its agents is live, on either machine.
+
 ### Keybindings
 
 Press `?` in the dashboard for this list.

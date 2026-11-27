@@ -18,8 +18,12 @@ import {
   PeerProtocolError,
   decodeReply,
   requestAcknowledge,
+  requestAgentDenials,
+  requestAgentDiffText,
   requestAgentEsc,
+  requestAgentLog,
   requestAgentPrompt,
+  requestAgentStatus,
   requestLifecycle,
   requestNewAgent,
   requestPane,
@@ -31,6 +35,7 @@ import {
 } from "./peer-link";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
 import { waitFor } from "../test-utils";
+import { MAX_PEER_DENIALS } from "./agent-reads";
 
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
@@ -126,6 +131,10 @@ describe("each request reads its reply with its own rules", () => {
     "agent-pane": (conn: PairConnection) => requestPane(conn, { op: "agent-pane", repo: "app", id: "worker" }, 200),
     "coordinator-pane": (conn: PairConnection) => requestPane(conn, { op: "coordinator-pane" }, 200),
     "agent-prompt": (conn: PairConnection) => requestAgentPrompt(conn, "app", "worker"),
+    "agent-diff-text": (conn: PairConnection) => requestAgentDiffText(conn, "app", "worker"),
+    "agent-status": (conn: PairConnection) => requestAgentStatus(conn, "app", "worker"),
+    "agent-log": (conn: PairConnection) => requestAgentLog(conn, "app", "worker", "agent-log", null),
+    "agent-denials": (conn: PairConnection) => requestAgentDenials(conn, "app", "worker"),
     lifecycle: (conn: PairConnection) => requestLifecycle(conn, { action: "retire", repo: "app", id: "worker" }, "Laptop B", createFakeClock().setTimer),
     acknowledge: (conn: PairConnection) => requestAcknowledge(conn, "app", "q-1", createFakeClock().setTimer),
     "permissions read": (conn: PairConnection) => requestPermissions(conn, { repo: "app", id: "worker" }, "Laptop B", createFakeClock().setTimer),
@@ -141,6 +150,10 @@ describe("each request reads its reply with its own rules", () => {
     ["agent-pane", SHORT],
     ["coordinator-pane", SHORT],
     ["agent-prompt", SHORT],
+    ["agent-diff-text", SHORT],
+    ["agent-status", SHORT],
+    ["agent-log", SHORT],
+    ["agent-denials", SHORT],
     ["acknowledge", SHORT],
     ["agent-esc", SHORT],
     ["new-agent", SHORT],
@@ -157,6 +170,10 @@ describe("each request reads its reply with its own rules", () => {
     ["agent-pane", "malformed agent-pane reply"],
     ["coordinator-pane", "malformed coordinator-pane reply"],
     ["agent-prompt", "malformed agent-prompt reply"],
+    ["agent-diff-text", "malformed agent-diff-text reply"],
+    ["agent-status", "malformed agent-status reply"],
+    ["agent-log", "malformed agent-log reply"],
+    ["agent-denials", "malformed agent-denials reply"],
     ["acknowledge", "malformed acknowledge reply"],
     ["agent-esc", "malformed agent-esc reply"],
     ["new-agent", "malformed new-agent reply"],
@@ -193,6 +210,95 @@ describe("each request reads its reply with its own rules", () => {
     const result = requests[request](answeringOnce(both));
     if (success) expect(await result).toEqual(success.result);
     else await expect(result).rejects.toThrow(new PeerErrorReply("no"));
+  });
+});
+
+describe("the right-pane reads' typed replies", () => {
+  const WINDOW = { rows: 10, scrollOffset: 0, bufferRows: 20 };
+  const window = { lines: ["a"], fileSize: 1, atTop: true, isPlaceholder: false, fileState: null };
+  const entry = { timestamp: "2026-11-27 09:00:00", epoch: 1_795_000_000, line: "[2026-11-27 09:00:00] denied" };
+  const reads = {
+    "agent-diff-text": (conn: PairConnection) => requestAgentDiffText(conn, "app", "worker"),
+    "agent-status": (conn: PairConnection) => requestAgentStatus(conn, "app", "worker"),
+    "a size-only agent-log": (conn: PairConnection) => requestAgentLog(conn, "app", "worker", "agent-log", null),
+    "an agent-log window": (conn: PairConnection) => requestAgentLog(conn, "app", "worker", "agent-log", WINDOW),
+    "agent-denials": (conn: PairConnection) => requestAgentDenials(conn, "app", "worker"),
+  };
+  type Read = keyof typeof reads;
+  const malformed = (read: Read) => `malformed ${read.replace(/^(a size-only|an) /, "").replace(/ window$/, "")} reply`;
+
+  test.each([
+    ["agent-diff-text", { op: "agent-diff-text" }],
+    ["agent-diff-text", { op: "agent-diff-text", text: 7 }],
+    ["agent-diff-text", { op: "agent-status", text: "the other op" }],
+    ["agent-status", { op: "agent-status", text: null }],
+    ["agent-status", { op: "agent-diff-text", text: "the other op" }],
+    ["a size-only agent-log", { op: "agent-log", window: null }],
+    ["a size-only agent-log", { op: "agent-log", size: -1, window: null }],
+    ["a size-only agent-log", { op: "agent-log", size: 1.5, window: null }],
+    ["a size-only agent-log", { op: "agent-log", size: "8", window: null }],
+    ["a size-only agent-log", { op: "agent-log", size: 8 }],
+    ["a size-only agent-log", { op: "agent-log", size: 8, window }],
+    ["an agent-log window", { op: "agent-log", size: 1, window: null }],
+    ["an agent-log window", { op: "agent-log", size: 1, window: [] }],
+    ["an agent-log window", { op: "agent-log", size: 1, window: { ...window, lines: "a" } }],
+    ["an agent-log window", { op: "agent-log", size: 1, window: { ...window, lines: ["a", 2] } }],
+    ["an agent-log window", { op: "agent-log", size: 1, window: { ...window, fileSize: -1 } }],
+    ["an agent-log window", { op: "agent-log", size: 1, window: { ...window, atTop: "true" } }],
+    ["an agent-log window", { op: "agent-log", size: 1, window: { ...window, isPlaceholder: undefined } }],
+    ["an agent-log window", { op: "agent-log", size: 1, window: { ...window, fileState: "gone" } }],
+    ["an agent-log window", { op: "agent-log", size: 1, window: { ...window, fileState: undefined } }],
+    ["agent-denials", { op: "agent-denials", total: 1, alerts: 0 }],
+    ["agent-denials", { op: "agent-denials", total: -1, alerts: 0, denials: [] }],
+    ["agent-denials", { op: "agent-denials", total: 1, alerts: 2, denials: [entry] }],
+    ["agent-denials", { op: "agent-denials", total: 1, alerts: 0.5, denials: [entry] }],
+    ["agent-denials", { op: "agent-denials", total: 1, denials: [entry] }],
+    ["agent-denials", { op: "agent-denials", total: 1, alerts: 0, denials: [entry, entry] }],
+    ["agent-denials", { op: "agent-denials", total: MAX_PEER_DENIALS + 5, alerts: 0, denials: Array(MAX_PEER_DENIALS + 1).fill(entry) }],
+    ["agent-denials", { op: "agent-denials", total: 1, alerts: 0, denials: [null] }],
+    ["agent-denials", { op: "agent-denials", total: 1, alerts: 0, denials: [{ ...entry, epoch: "1795000000" }] }],
+    ["agent-denials", { op: "agent-denials", total: 1, alerts: 0, denials: [{ ...entry, timestamp: undefined }] }],
+    ["agent-denials", { op: "agent-denials", total: 1, alerts: 0, denials: [{ ...entry, line: 7 }] }],
+  ] as const)("%s refuses the reply %j as malformed", async (read: Read, reply) => {
+    const err = await reads[read](answeringOnce(reply)).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PeerProtocolError);
+    expect(err).toHaveProperty("message", malformed(read));
+  });
+
+  test("each read cleans the other side's text again: a log or denial line stays one line", async () => {
+    expect(await requestAgentDiffText(answeringOnce({ op: "agent-diff-text", text: "a\r\n\tb\x1b[1m‮" }), "app", "worker")).toBe("a\n   b[1m");
+    expect(await requestAgentStatus(answeringOnce({ op: "agent-status", text: "x\x07\ny" }), "app", "worker")).toBe("x\ny");
+    expect(await requestAgentLog(answeringOnce({ op: "agent-log", size: 3, window: { ...window, lines: ["one\ntwo", "\tthree\x1b", "‮"] } }), "app", "worker", "agent-log", WINDOW))
+      .toEqual({ size: 3, window: { ...window, lines: ["onetwo", "   three", ""] } });
+    expect(await requestAgentDenials(answeringOnce({ op: "agent-denials", total: 9, alerts: 9, denials: [{ ...entry, timestamp: "2026\n-11", line: "[x]\n\tdenied\x1b" }] }), "app", "worker"))
+      .toEqual({ total: 9, alerts: 9, denials: [{ ...entry, timestamp: "2026-11", line: "[x]   denied" }] });
+  });
+
+  test.each([
+    ["agent-diff-text", 30_000, "Agent diff request timed out"],
+    ["agent-status", 30_000, "Agent status request timed out"],
+    ["an agent-log window", 15_000, "Agent log request timed out"],
+    ["agent-denials", 15_000, "Agent denials request timed out"],
+  ] as const)("%s gives up after %i ms with its own text", async (read, ms, message) => {
+    const link = createMemoryLink(ID_A, ID_B);
+    const clock = createFakeClock();
+    const requests = {
+      "agent-diff-text": () => requestAgentDiffText(link.a, "app", "worker", clock.setTimer),
+      "agent-status": () => requestAgentStatus(link.a, "app", "worker", clock.setTimer),
+      "an agent-log window": () => requestAgentLog(link.a, "app", "worker", "watchdog-log", WINDOW, clock.setTimer),
+      "agent-denials": () => requestAgentDenials(link.a, "app", "worker", clock.setTimer),
+    };
+    let settled = false;
+    const result = requests[read]().catch((err: Error) => err).finally(() => { settled = true; });
+    await (await link.b.acceptBi()).readToEnd(PEER_MAX_REQUEST_BYTES);
+    await Bun.sleep(0);
+    clock.advance(ms - 1);
+    await Bun.sleep(0);
+    expect(settled).toBe(false);
+    clock.advance(1);
+    await Bun.sleep(0);
+    clock.advance(750); // the stalled teardown's grace
+    expect(await result).toHaveProperty("message", message);
   });
 });
 
@@ -333,6 +439,10 @@ describe("the responder's op table", () => {
     "agent-pane": [{ captureAgent: async () => ({ state: "running", text: "pane" }) }, { op: "agent-pane", repo: "app", id: "worker", lines: 200 }],
     "agent-diff": [{ captureDiff: async () => ({ base: "0".repeat(40), patch: Buffer.from("diff") }) }, { op: "agent-diff", repo: "app", id: "worker" }],
     "agent-prompt": [{ readPrompt: async () => "the prompt" }, { op: "agent-prompt", repo: "app", id: "worker" }],
+    "agent-diff-text": [{ readDiffText: async () => "diff" }, { op: "agent-diff-text", repo: "app", id: "worker" }],
+    "agent-status": [{ readStatus: async () => "status" }, { op: "agent-status", repo: "app", id: "worker" }],
+    "agent-log": [{ readLog: async () => ({ size: 1, window: null }) }, { op: "agent-log", repo: "app", id: "worker", file: "agent-log", window: null }],
+    "agent-denials": [{ readDenials: async () => [] }, { op: "agent-denials", repo: "app", id: "worker" }],
     "new-agent": [{ startAgent: async () => "worker-1" }, { op: "new-agent", repo: "app", type: "worker", prompt: "hi" }],
     lifecycle: [{ lifecycle: async () => ({ output: "retired" }) }, { op: "lifecycle", action: "retire", repo: "app", id: "worker" }],
     acknowledge: [{ acknowledgeQuestion: async () => {} }, { op: "acknowledge", repo: "app", id: "q-1" }],
@@ -343,6 +453,7 @@ describe("the responder's op table", () => {
   test.each([
     ["agents", 3], ["new-agent", 3], ["lifecycle", 3], ["acknowledge", 3], ["permissions", 3], ["agent-esc", 3],
     ["coordinator-pane", 4], ["agent-pane", 4], ["agent-diff", 4], ["agent-prompt", 4],
+    ["agent-diff-text", 4], ["agent-status", 4], ["agent-log", 4], ["agent-denials", 4],
   ] as const)("%s is answered after %i pairing checks: only the reads check again after their asynchronous answer", async (op, checks) => {
     const [deps, request] = succeeding[op]!;
     const side = serve(deps);
@@ -357,8 +468,12 @@ describe("the responder's op table", () => {
     "agent-pane": { captureAgent: async () => { throw new Error("capture failed"); } },
     "agent-diff": { captureDiff: async () => { throw new Error("diff failed"); } },
     "agent-prompt": { readPrompt: async () => { throw new Error("read failed"); } },
+    "agent-diff-text": { readDiffText: async () => { throw new Error("Agent not found"); } },
+    "agent-status": { readStatus: async () => { throw new Error("Agent not found"); } },
+    "agent-log": { readLog: async () => { throw new Error("Agent not found"); } },
+    "agent-denials": { readDenials: async () => { throw new Error("Agent not found"); } },
   };
-  const recheckCases = (["coordinator-pane", "agent-pane", "agent-diff", "agent-prompt"] as const).flatMap(op =>
+  const recheckCases = (["coordinator-pane", "agent-pane", "agent-diff", "agent-prompt", "agent-diff-text", "agent-status", "agent-log", "agent-denials"] as const).flatMap(op =>
     (["succeeds", "fails"] as const).flatMap(answer => (["says not a peer", "throws"] as const).map(recheck => [op, answer, recheck] as const)));
 
   test.each(recheckCases)("%s: when its answer %s and the pairing check after it %s, nothing is sent and the connection closes with code 1", async (op, answer, recheck) => {
@@ -387,6 +502,10 @@ describe("the responder's op table", () => {
     ["agent-pane", { captureAgent: boom }, SHORT, null],
     ["agent-diff", { captureDiff: boom }, DIAGNOSTIC, null],
     ["agent-prompt", { readPrompt: boom }, SHORT, null],
+    ["agent-diff-text", { readDiffText: boom }, SHORT, null],
+    ["agent-status", { readStatus: boom }, SHORT, null],
+    ["agent-log", { readLog: boom }, SHORT, null],
+    ["agent-denials", { readDenials: boom }, SHORT, null],
     ["new-agent", { startAgent: boom }, SHORT, `peer link: new-agent from ${SHORT_A} failed: ${SHORT}`],
     ["lifecycle", { lifecycle: boom }, DETAIL, `peer link: lifecycle request from ${SHORT_A} failed: ${FLAT}`],
     ["acknowledge", { acknowledgeQuestion: boom }, SHORT, `peer link: acknowledge from ${SHORT_A} failed: ${SHORT}`],

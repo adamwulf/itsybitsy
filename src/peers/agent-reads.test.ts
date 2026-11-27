@@ -1,0 +1,474 @@
+/**
+ * The right-pane reads of a paired machine's agent (plan Phase 8a, SPEC §20.4
+ * "Agent right-pane reads"): the host readers in agent-reads.ts over real git
+ * repos and files, served by the responder's op entries and read back by the
+ * dialer's `request…` functions over the in-memory link. The op table's
+ * shared rules (pairing re-checks, error cleaning, malformed replies) are in
+ * peer-link-helpers.test.ts.
+ */
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseDenials, readAgentFileWindow, type Agent, type DenialEntry, type LogWindow } from "../agents";
+import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
+import { diffAgent, statusAgent } from "../ib-commands";
+import { agentWorktree } from "../runtime-names";
+import { makeAgent } from "../test-utils";
+import {
+  MAX_PEER_DENIALS, PEER_LOG_WINDOW_LIMITS, readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText,
+  type PeerLogFile, type PeerLogWindowRequest,
+} from "./agent-reads";
+import { irohAddonLoaderCtx } from "./iroh";
+import {
+  PEER_CLOSE, PEER_MAX_REPLY_BYTES, PEER_TEXT_CUT_LINE, PeerErrorReply, requestAgentDenials, requestAgentDiffText,
+  requestAgentLog, requestAgentStatus, serveTrustedConnection, toRemoteAgents, type PeerResponderDeps,
+} from "./peer-link";
+import { createFakeClock, createMemoryLink, type MemoryConnection } from "./test-pair-transport";
+
+const ID_A = "a1".repeat(32);
+const ID_B = "b2".repeat(32);
+
+beforeEach(() => {
+  irohAddonLoaderCtx.set(async () => {
+    throw new Error("an agent-reads test loaded the iroh addon");
+  });
+});
+afterEach(() => irohAddonLoaderCtx.reset());
+
+/** B serves the trusted ALPN with `deps` on its end of a memory link; A's end dials. */
+function serve(deps: Partial<PeerResponderDeps>) {
+  const link = createMemoryLink(ID_A, ID_B);
+  const done = serveTrustedConnection(link.b, {
+    setTimer: createFakeClock().setTimer,
+    snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+    peerName: async () => "Alice",
+    log: () => {},
+    ...deps,
+  });
+  return {
+    a: link.a,
+    close: async () => { link.a.close(PEER_CLOSE.done, "done"); await done; },
+  };
+}
+
+/** The four readers over `agents`, as `startDashboard` gives them to the responder. */
+function readers(agents: Agent[]): Partial<PeerResponderDeps> {
+  return {
+    readDiffText: (repo, id) => readAgentDiffText(agents, repo, id),
+    readStatus: (repo, id) => readAgentStatusText(agents, repo, id),
+    readLog: (repo, id, file, window) => readAgentLogWindow(agents, repo, id, file, window),
+    readDenials: (repo, id) => readAgentDenials(agents, repo, id),
+  };
+}
+
+/** One raw JSON request on A's end: the reply bytes, or the error. */
+async function rawRequest(conn: MemoryConnection, request: unknown): Promise<Uint8Array> {
+  const stream = await conn.openBi();
+  await stream.writeAll(new TextEncoder().encode(JSON.stringify(request)));
+  await stream.finish();
+  return stream.readToEnd(PEER_MAX_REPLY_BYTES);
+}
+
+const decode = (bytes: Uint8Array) => JSON.parse(new TextDecoder().decode(bytes));
+
+const commit = (cwd: string, message: string) =>
+  Bun.$`git -c user.name=test -c user.email=test@example.org -c commit.gpgsign=false commit -qm ${message}`.cwd(cwd).quiet();
+
+describe("DIFF and STATUS over real git repos", () => {
+  let root: string;
+  let repo: string;
+  let worker: Agent;
+  let idle: Agent;
+  let unmade: Agent;
+
+  /**
+   * A repo whose manager `mgr` (the main checkout, on `agent/mgr`) has the
+   * worker `worker` and the worker `idle`, both forked from it. The manager
+   * commits again after they fork; `worker` commits a text and a binary
+   * change, then edits and adds files without committing; `idle` commits
+   * nothing. `unmade` has no worktree.
+   */
+  beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), "ib-agent-reads-git-"));
+    repo = join(root, "app");
+    await mkdir(repo);
+    await Bun.$`git init -qb main`.cwd(repo).quiet();
+    await Bun.write(join(repo, "base.txt"), "base\n");
+    await Bun.$`git add base.txt`.cwd(repo).quiet();
+    await commit(repo, "base");
+    await Bun.$`git checkout -qb agent/mgr`.cwd(repo).quiet();
+    await Bun.write(join(repo, "manager.txt"), "manager work before the fork\n");
+    await Bun.$`git add manager.txt`.cwd(repo).quiet();
+    await commit(repo, "manager work");
+
+    const agent = (id: string) => {
+      const a = makeAgent({ id, repoName: "App", repoRegistryName: "App", repoPath: repo, state: "running" });
+      a.meta.manager = "mgr";
+      return a;
+    };
+    worker = agent("worker");
+    idle = agent("idle");
+    unmade = agent("unmade");
+    for (const id of ["worker", "idle"]) {
+      await Bun.$`git worktree add -qb agent/${id} ${agentWorktree(repo, id)} agent/mgr`.cwd(repo).quiet();
+    }
+
+    // The parent's later commit: in the parent only, so neither worker's diff shows it.
+    await Bun.write(join(repo, "manager-later.txt"), "manager only, after the fork\n");
+    await Bun.$`git add manager-later.txt`.cwd(repo).quiet();
+    await commit(repo, "manager later");
+
+    const tree = agentWorktree(repo, "worker");
+    await Bun.write(join(tree, "worker.txt"), "committed by the worker\n");
+    await Bun.write(join(tree, "image.bin"), Uint8Array.of(0, 1, 2, 0xff, 0, 0x1b, 0x5b));
+    await Bun.$`git add worker.txt image.bin`.cwd(tree).quiet();
+    await commit(tree, "worker change");
+    await Bun.write(join(tree, "worker.txt"), "an uncommitted edit\n");
+    await Bun.write(join(tree, "untracked.txt"), "never added\n");
+  });
+  afterAll(() => rm(root, { recursive: true, force: true }));
+
+  test("DIFF is the committed branch against its parent: not the parent's later commits, not uncommitted edits, a binary change as git's line", async () => {
+    const side = serve(readers([worker, idle]));
+    try {
+      const text = await requestAgentDiffText(side.a, "app", "worker");
+      // Exactly what the local DIFF pane shows before its colors.
+      expect(text).toBe((await diffAgent(worker)).stdout);
+      expect(text).toContain("+committed by the worker");
+      expect(text).toContain("Binary files /dev/null and b/image.bin differ");
+      expect(text).not.toContain("manager");
+      expect(text).not.toContain("uncommitted");
+      expect(text).not.toContain("untracked");
+      expect(text).not.toMatch(/[\x00\x1b\xff]/);
+    } finally { await side.close(); }
+  });
+
+  test("an empty DIFF is `(no output)`, and a git failure is its stderr, as locally", async () => {
+    const side = serve(readers([worker, idle, unmade]));
+    try {
+      expect(await requestAgentDiffText(side.a, "App", "idle")).toBe("(no output)");
+      expect(await requestAgentDiffText(side.a, "App", "unmade")).toBe("Agent 'unmade' has no worktree");
+      expect(await requestAgentStatus(side.a, "App", "unmade")).toBe("Agent 'unmade' has no worktree");
+    } finally { await side.close(); }
+  });
+
+  test("STATUS is statusAgent's output: worktree path, branch, commit subjects, uncommitted file names", async () => {
+    const side = serve(readers([worker, idle]));
+    try {
+      const text = await requestAgentStatus(side.a, "app", "worker");
+      expect(text).toBe((await statusAgent(worker)).stdout);
+      expect(text).toStartWith(`Agent: worker\nBranch: agent/worker\nWorktree: ${agentWorktree(repo, "worker")}\n`);
+      expect(text).toContain("═══ Commits (1) vs agent/mgr ═══");
+      // statusAgent trims each git output, so a section's first line loses its indent.
+      expect(text).toMatch(/^ *[0-9a-f]+ worker change$/m);
+      expect(text).toMatch(/^ ?M worker\.txt$/m);
+      expect(text).toContain("?? untracked.txt");
+      expect(await requestAgentStatus(side.a, "app", "idle")).toContain("═══ No commits vs agent/mgr ═══");
+    } finally { await side.close(); }
+  });
+});
+
+describe("which agent a read names", () => {
+  const listed = makeAgent({ id: "worker", repoName: "app nickname", repoRegistryName: "App", repoPath: "/repos/app" });
+  const elsewhere = makeAgent({ id: "other", repoName: "lib", repoRegistryName: "lib", repoPath: "/repos/lib" });
+  const system = makeAgent({ id: "system", repoRegistryName: "App", repoPath: "/repos/app" });
+  system.meta.agentType = SYSTEM_COORDINATOR_TYPE;
+  const broken = { ...makeAgent({ id: "broken", repoRegistryName: "App", repoPath: "/repos/app" }), metadataError: "meta.json is not JSON" };
+  const agents = [listed, elsewhere, system, broken];
+
+  test("the reads serve exactly the agents the agents reply lists", () => {
+    expect(toRemoteAgents(agents).map(a => a.id)).toEqual(["worker", "other"]);
+  });
+
+  const reads = {
+    "agent-diff-text": (conn: MemoryConnection, repo: string, id: string) => requestAgentDiffText(conn, repo, id),
+    "agent-status": (conn: MemoryConnection, repo: string, id: string) => requestAgentStatus(conn, repo, id),
+    "agent-log": (conn: MemoryConnection, repo: string, id: string) => requestAgentLog(conn, repo, id, "agent-log", null),
+    "agent-denials": (conn: MemoryConnection, repo: string, id: string) => requestAgentDenials(conn, repo, id),
+  };
+  const refused = [
+    ["a wrong repo", "lib", "worker"],
+    ["the repo's display name", "app nickname", "worker"],
+    ["an unknown agent", "App", "missing"],
+    ["an id in another case", "App", "WORKER"],
+    ["the system coordinator", "App", "system"],
+    ["an unreadable record", "App", "broken"],
+  ] as const;
+
+  test.each(Object.keys(reads) as (keyof typeof reads)[])("%s refuses every agent the agents reply does not list with one text", async op => {
+    const side = serve(readers(agents));
+    try {
+      for (const [, repo, id] of refused) {
+        await expect(reads[op](side.a, repo, id)).rejects.toThrow(new PeerErrorReply("Agent not found"));
+      }
+      // The registry name's case is ignored; the read itself then runs (the log op is the cheap one to check).
+      if (op === "agent-log") expect(await reads[op](side.a, "APP", "worker")).toEqual({ size: null, window: null });
+    } finally { await side.close(); }
+  });
+});
+
+describe("agent-log", () => {
+  let dir: string;
+  let agent: Agent;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "ib-agent-reads-log-"));
+    agent = { ...makeAgent({ id: "worker", repoRegistryName: "app", repoPath: "/repos/app" }), storageDir: dir };
+  });
+  afterEach(() => rm(dir, { recursive: true, force: true }));
+
+  const WINDOW = { rows: 10, scrollOffset: 0, bufferRows: 20 };
+
+  test("a size-only read is the file's size and no window; a missing file's size is null", async () => {
+    await Bun.write(join(dir, "agent.log"), "one\ntwo\n");
+    const side = serve(readers([agent]));
+    try {
+      expect(decode(await rawRequest(side.a, { op: "agent-log", repo: "app", id: "worker", file: "agent-log", window: null })))
+        .toEqual({ op: "agent-log", size: 8, window: null });
+      expect(await requestAgentLog(side.a, "app", "worker", "watchdog-log", null)).toEqual({ size: null, window: null });
+    } finally { await side.close(); }
+  });
+
+  test("a window read is readAgentFileWindow's window, each line cleaned", async () => {
+    await Bun.write(join(dir, "watchdog.log"), "first\r\n\tindented \x1b[31mred\x1b[0m‮\nlast\n");
+    const side = serve(readers([agent]));
+    try {
+      expect(await requestAgentLog(side.a, "app", "worker", "watchdog-log", WINDOW)).toEqual({
+        size: 38,
+        window: { lines: ["first", "   indented [31mred[0m", "last", ""], fileSize: 38, atTop: true, isPlaceholder: false, fileState: null },
+      });
+    } finally { await side.close(); }
+  });
+
+  test("a missing and an empty file are the local placeholders, with their file states", async () => {
+    await Bun.write(join(dir, "sandbox-proxy.log"), "");
+    const side = serve(readers([agent]));
+    try {
+      expect(await requestAgentLog(side.a, "app", "worker", "agent-log", WINDOW)).toEqual({
+        size: null,
+        window: { lines: ["No agent.log found"], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "missing" },
+      });
+      expect(await requestAgentLog(side.a, "app", "worker", "proxy-log", WINDOW)).toEqual({
+        size: 0,
+        window: { lines: ["sandbox-proxy.log is empty"], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "empty" },
+      });
+    } finally { await side.close(); }
+  });
+
+  test("a file longer than the window is the local tail: its partial first line dropped, atTop false", async () => {
+    const lines = Array.from({ length: 2000 }, (_, i) => `line ${i} ${"x".repeat(i % 50)}`);
+    await Bun.write(join(dir, "agent.log"), lines.join("\n") + "\n");
+    const side = serve(readers([agent]));
+    try {
+      const local = await readAgentFileWindow(agent, "agent.log", WINDOW);
+      expect(local.atTop).toBe(false);
+      const reply = await requestAgentLog(side.a, "app", "worker", "agent-log", WINDOW);
+      expect(reply.window).toEqual({ ...local, fileState: null });
+      expect(reply.window!.lines.at(-2)).toBe(lines.at(-1)!);
+    } finally { await side.close(); }
+  });
+
+  // One-element rows: test.each spreads a row that is an array.
+  test.each(["../agent.log", "/etc/passwd", "agent.log", "Agent-Log", "constructor", "__proto__", "toString", "hasOwnProperty", "", 7, null, ["agent-log"]].map(file => [file]))(
+    "the file %j is refused before anything is read", async file => {
+      let reads = 0;
+      const side = serve({ readLog: async () => { reads++; return { size: 0, window: null }; } });
+      try {
+        expect(decode(await rawRequest(side.a, { op: "agent-log", repo: "app", id: "worker", file, window: null })))
+          .toEqual({ op: "error", reason: "Unknown log file" });
+        expect(reads).toBe(0);
+      } finally { await side.close(); }
+    });
+
+  const outside = (key: keyof PeerLogWindowRequest) => {
+    const { min, max } = PEER_LOG_WINDOW_LIMITS[key];
+    return `Log window ${key} must be an integer from ${min} to ${max}`;
+  };
+  test.each([
+    [{ ...WINDOW, rows: 0 }, outside("rows")],
+    [{ ...WINDOW, rows: 1001 }, outside("rows")],
+    [{ ...WINDOW, rows: 1.5 }, outside("rows")],
+    [{ ...WINDOW, rows: "10" }, outside("rows")],
+    [{ ...WINDOW, rows: null }, outside("rows")],
+    [{ scrollOffset: 0, bufferRows: 0 }, outside("rows")],
+    [{ ...WINDOW, scrollOffset: -1 }, outside("scrollOffset")],
+    [{ ...WINDOW, scrollOffset: 2001 }, outside("scrollOffset")],
+    [{ ...WINDOW, scrollOffset: 1e300 }, outside("scrollOffset")],
+    [{ ...WINDOW, bufferRows: -1 }, outside("bufferRows")],
+    [{ ...WINDOW, bufferRows: 2001 }, outside("bufferRows")],
+    [{ ...WINDOW, bufferRows: 0.5 }, outside("bufferRows")],
+    [undefined, "Expected a log window or null"],
+    [[10, 0, 20], "Expected a log window or null"],
+    ["rows=10", "Expected a log window or null"],
+    [5, "Expected a log window or null"],
+  ] as const)("the window %j is refused before anything is read", async (window, reason) => {
+    let reads = 0;
+    const side = serve({ readLog: async () => { reads++; return { size: 0, window: null }; } });
+    try {
+      const request = { op: "agent-log", repo: "app", id: "worker", file: "agent-log", ...window !== undefined && { window } };
+      expect(decode(await rawRequest(side.a, request))).toEqual({ op: "error", reason });
+      expect(reads).toBe(0);
+    } finally { await side.close(); }
+  });
+
+  test("each input's bounds are accepted, and the dialer clamps its own inputs into them", async () => {
+    const asked: [PeerLogFile, PeerLogWindowRequest | null][] = [];
+    const window: LogWindow = { lines: ["a"], fileSize: 1, atTop: true, isPlaceholder: false };
+    const side = serve({ readLog: async (_repo, _id, file, w) => { asked.push([file, w]); return { size: 1, window: w && window }; } });
+    try {
+      for (const w of [{ rows: 1, scrollOffset: 0, bufferRows: 0 }, { rows: 1000, scrollOffset: 2000, bufferRows: 2000 }]) {
+        expect(decode(await rawRequest(side.a, { op: "agent-log", repo: "app", id: "worker", file: "proxy-log", window: w })).window).not.toBeNull();
+      }
+      await requestAgentLog(side.a, "app", "worker", "agent-log", { rows: 0, scrollOffset: -3, bufferRows: Number.NaN });
+      await requestAgentLog(side.a, "app", "worker", "agent-log", { rows: 5000, scrollOffset: 2500.7, bufferRows: 12.9 });
+      expect(asked).toEqual([
+        ["proxy-log", { rows: 1, scrollOffset: 0, bufferRows: 0 }],
+        ["proxy-log", { rows: 1000, scrollOffset: 2000, bufferRows: 2000 }],
+        ["agent-log", { rows: 1, scrollOffset: 0, bufferRows: 0 }],
+        ["agent-log", { rows: 1000, scrollOffset: 2000, bufferRows: 12 }],
+      ]);
+    } finally { await side.close(); }
+  });
+
+  test("a window over the reply cap keeps its newest lines and is no longer atTop", async () => {
+    const lines = Array.from({ length: 6000 }, (_, i) => `${String(i).padStart(4, "0")} ${"\\".repeat(150)}`);
+    const side = serve({ readLog: async () => ({ size: 9_000_000, window: { lines, fileSize: 9_000_000, atTop: true, isPlaceholder: false } }) });
+    try {
+      const bytes = await rawRequest(side.a, { op: "agent-log", repo: "app", id: "worker", file: "agent-log", window: WINDOW });
+      expect(bytes.length).toBeLessThanOrEqual(PEER_MAX_REPLY_BYTES);
+      expect(bytes.length).toBeGreaterThan(PEER_MAX_REPLY_BYTES - 400);
+      const { window } = decode(bytes);
+      expect(window.lines.length).toBeLessThan(lines.length);
+      expect(window.lines).toEqual(lines.slice(-window.lines.length));
+      expect(window).toMatchObject({ fileSize: 9_000_000, atTop: false, isPlaceholder: false, fileState: null });
+    } finally { await side.close(); }
+  });
+
+  test("a window whose newest line alone is over the cap is the local `line too long` placeholder", async () => {
+    const lines = ["older", "\\".repeat(PEER_MAX_REPLY_BYTES / 2), ""];
+    const side = serve({ readLog: async () => ({ size: 600_000, window: { lines, fileSize: 600_000, atTop: true, isPlaceholder: false } }) });
+    try {
+      expect(await requestAgentLog(side.a, "app", "worker", "watchdog-log", WINDOW)).toEqual({
+        size: 600_000,
+        window: { lines: ["watchdog.log line too long to window"], fileSize: 600_000, atTop: false, isPlaceholder: true, fileState: null },
+      });
+    } finally { await side.close(); }
+  });
+
+  test("a read that returns a window for a size-only request, or none for a window request, is refused", async () => {
+    const window: LogWindow = { lines: ["a"], fileSize: 1, atTop: true, isPlaceholder: false };
+    const always = serve({ readLog: async () => ({ size: 1, window }) });
+    const never = serve({ readLog: async () => ({ size: 1, window: null }) });
+    try {
+      await expect(requestAgentLog(always.a, "app", "worker", "agent-log", null)).rejects.toThrow(new PeerErrorReply("Log read failed"));
+      await expect(requestAgentLog(never.a, "app", "worker", "agent-log", WINDOW)).rejects.toThrow(new PeerErrorReply("Log read failed"));
+    } finally { await always.close(); await never.close(); }
+  });
+});
+
+describe("agent-denials", () => {
+  let dir: string;
+  let agent: Agent;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "ib-agent-reads-denials-"));
+    agent = { ...makeAgent({ id: "worker", repoRegistryName: "app", repoPath: "/repos/app" }), storageDir: dir };
+  });
+  afterEach(() => rm(dir, { recursive: true, force: true }));
+
+  test("every denial in the whole agent.log counts: one older than any window, and each of repeated ones", async () => {
+    const old = "[2026-11-01 08:00:00] [PreToolUse] Permission denied: Write /etc/hosts";
+    const repeated = "[2026-11-27 09:00:00] [PreToolUse] Permission denied: Bash rm -rf /";
+    const alert = "[2026-11-27 09:01:00] [SandboxCollector] WARNING: the collector fell behind";
+    const proxy = "[2026-11-27 09:02:00] [SandboxProxy] denied example.com:443\t(no rule)";
+    const filler = Array.from({ length: 6000 }, (_, i) => `[2026-11-27 08:00:00] [watchdog] tick ${i} ${"-".repeat(170)}`);
+    const lines = [old, ...filler, repeated, repeated, repeated, alert, proxy, ""];
+    await Bun.write(join(dir, "agent.log"), lines.join("\n"));
+    // The largest window a peer may ask for does not reach the oldest denial.
+    const widest = await readAgentFileWindow(agent, "agent.log", { rows: 1000, scrollOffset: 2000, bufferRows: 2000 });
+    expect(widest.lines).not.toContain(old);
+    const side = serve(readers([agent]));
+    try {
+      const reply = await requestAgentDenials(side.a, "app", "worker");
+      expect(reply.total).toBe(6);
+      expect(reply.alerts).toBe(1);
+      expect(reply.denials.map(d => d.line)).toEqual([old, repeated, repeated, repeated, alert, proxy.replace("\t", "   ")]);
+      expect(reply.denials).toEqual(parseDenials(lines).map(d => ({ ...d, line: d.line.replace("\t", "   ") })));
+    } finally { await side.close(); }
+  });
+
+  test("a missing agent.log has no denials", async () => {
+    const side = serve(readers([agent]));
+    try {
+      expect(await requestAgentDenials(side.a, "app", "worker")).toEqual({ total: 0, alerts: 0, denials: [] });
+    } finally { await side.close(); }
+  });
+
+  const entry = (i: number, line = `denial ${i}`): DenialEntry => ({ timestamp: "2026-11-27 09:00:00", epoch: 1_795_000_000 + i, line: `[2026-11-27 09:00:00] ${line}` });
+
+  test("over the count cap: the newest entries in log order, the totals still whole", async () => {
+    const entries = Array.from({ length: MAX_PEER_DENIALS + 500 }, (_, i) => entry(i, i % 10 === 0 ? `[SandboxCollector] ERROR: alert ${i}` : `denial ${i}`));
+    const side = serve({ readDenials: async () => entries });
+    try {
+      const reply = await requestAgentDenials(side.a, "app", "worker");
+      expect(reply.total).toBe(MAX_PEER_DENIALS + 500);
+      expect(reply.alerts).toBe((MAX_PEER_DENIALS + 500) / 10);
+      expect(reply.denials).toEqual(entries.slice(500));
+    } finally { await side.close(); }
+  });
+
+  test("over the byte cap: the oldest dropped until the reply fits, the totals still whole", async () => {
+    const entries = Array.from({ length: 1500 }, (_, i) => entry(i, `denial ${i} ${"\"".repeat(500)}`));
+    const side = serve({ readDenials: async () => entries });
+    try {
+      const bytes = await rawRequest(side.a, { op: "agent-denials", repo: "app", id: "worker" });
+      expect(bytes.length).toBeLessThanOrEqual(PEER_MAX_REPLY_BYTES);
+      expect(bytes.length).toBeGreaterThan(PEER_MAX_REPLY_BYTES - 1200);
+      const reply = decode(bytes);
+      expect(reply).toMatchObject({ op: "agent-denials", total: 1500, alerts: 0 });
+      expect(reply.denials.length).toBeLessThan(1500);
+      expect(reply.denials).toEqual(entries.slice(-reply.denials.length));
+    } finally { await side.close(); }
+  });
+
+  test("each entry is cleaned on the host before it is measured", async () => {
+    const side = serve({ readDenials: async () => [{ timestamp: "2026-11-27\x1b 09:00:00", epoch: 1, line: "[x] \x1b[31mred\x1b[0m\tdenied‮\r" }] });
+    try {
+      expect(decode(await rawRequest(side.a, { op: "agent-denials", repo: "app", id: "worker" })).denials)
+        .toEqual([{ timestamp: "2026-11-27 09:00:00", epoch: 1, line: "[x] [31mred[0m   denied" }]);
+    } finally { await side.close(); }
+  });
+});
+
+describe("DIFF and STATUS caps", () => {
+  test.each(["agent-diff-text", "agent-status"] as const)("%s over the reply cap keeps its leading whole lines and ends with the cut line", async op => {
+    const lines = Array.from({ length: 12_000 }, (_, i) => `+${String(i).padStart(5, "0")} ${"\"".repeat(50)}`);
+    const text = lines.join("\n");
+    const side = serve({ readDiffText: async () => text, readStatus: async () => text });
+    try {
+      const bytes = await rawRequest(side.a, { op, repo: "app", id: "worker" });
+      expect(bytes.length).toBeLessThanOrEqual(PEER_MAX_REPLY_BYTES);
+      expect(bytes.length).toBeGreaterThan(PEER_MAX_REPLY_BYTES - 200);
+      const shown: string[] = decode(bytes).text.split("\n");
+      expect(shown.at(-1)).toBe(PEER_TEXT_CUT_LINE);
+      expect(PEER_TEXT_CUT_LINE).toBe("── cut at the 1048576-byte reply limit ──");
+      expect(shown.slice(0, -1)).toEqual(lines.slice(0, shown.length - 1));
+      expect(shown.length).toBeLessThan(lines.length);
+    } finally { await side.close(); }
+  });
+
+  test("an oversized line ends the kept text: nothing after it is shown, even what would fit", async () => {
+    const text = ["diff --git a/min.js b/min.js", `+${"x".repeat(PEER_MAX_REPLY_BYTES)}`, "+short"].join("\n");
+    const side = serve({ readDiffText: async () => text });
+    try {
+      expect(await requestAgentDiffText(side.a, "app", "worker")).toBe(`diff --git a/min.js b/min.js\n${PEER_TEXT_CUT_LINE}`);
+    } finally { await side.close(); }
+  });
+
+  test("the text is cleaned on the host: line breaks kept, tabs expanded, other control and format characters dropped", async () => {
+    const side = serve({ readStatus: async () => "Agent: w\r\n\tcommit \x1b[1mbold\x1b[0m‮\x07\nlast" });
+    try {
+      expect(decode(await rawRequest(side.a, { op: "agent-status", repo: "app", id: "worker" })))
+        .toEqual({ op: "agent-status", text: "Agent: w\n   commit [1mbold[0m\nlast" });
+    } finally { await side.close(); }
+  });
+});

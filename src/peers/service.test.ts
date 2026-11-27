@@ -904,6 +904,65 @@ describe("PeerService at boot", () => {
     }
   });
 
+  // The right-pane reads (plan Phase 8a), each with the replies of the responder below.
+  const rightPaneReads: Record<string, [(service: PeerService) => Promise<unknown>, unknown]> = {
+    fetchAgentDiffText: [service => service.fetchAgentDiffText(ID_REMOTE, "app", "worker"), "the diff"],
+    fetchAgentStatus: [service => service.fetchAgentStatus(ID_REMOTE, "app", "worker"), "the status"],
+    fetchAgentLog: [service => service.fetchAgentLog(ID_REMOTE, "app", "worker", "proxy-log", null), { size: 12, window: null }],
+    fetchAgentDenials: [service => service.fetchAgentDenials(ID_REMOTE, "app", "worker"), { total: 0, alerts: 0, denials: [] }],
+  };
+  const rightPaneReadNames = Object.keys(rightPaneReads);
+  /** Dials reach a responder that answers each read. */
+  function answerReads(endpoint: FakeEndpoint): void {
+    endpoint.connectImpl = async id => {
+      const link = createMemoryLink("00".repeat(32), id);
+      void serveTrustedConnection(link.b, {
+        setTimer: createFakeClock().setTimer, peerName: async () => "paired",
+        snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }), log() {},
+        readDiffText: async () => "the diff", readStatus: async () => "the status",
+        readLog: async () => ({ size: 12, window: null }), readDenials: async () => [],
+      });
+      return serviceConnection(link.a, PEER_ALPN);
+    };
+  }
+
+  test.each(rightPaneReadNames.flatMap(read => (["caller denied", "local removal"] as const).map(scenario => [read, scenario] as const)))(
+    "%s opens no stream while the caller decision is pending or after %s", async (read, scenario) => {
+      await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+      const decision = gate<string | null>();
+      const { service, endpoint } = makeService({ remoteStartDenial: decision.promise });
+      const connections = answerDials(endpoint, []);
+      const [fetch] = rightPaneReads[read]!;
+      try {
+        await service.bootIfPaired();
+        await waitFor(() => service.view().links[0]?.connected === true);
+        const open = spyOn(connections[0]!.peer, "openBi");
+        await expect(fetch(service)).rejects.toThrow("checking whether remote starts are allowed");
+        decision.resolve(scenario === "caller denied" ? "Dashboard inside tmux" : null);
+        await flushMicrotasks();
+        if (scenario === "local removal") await writeFile(peersFile(), "[]");
+        await expect(fetch(service)).rejects.toThrow(scenario === "caller denied" ? "Dashboard inside tmux" : "Machine is no longer paired");
+        expect(open).not.toHaveBeenCalled();
+      } finally {
+        await service.shutdown();
+      }
+    });
+
+  test.each(rightPaneReadNames)("%s needs the connected link, then reads the other side's answer", async read => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service, endpoint } = makeService();
+    answerReads(endpoint);
+    const [fetch, answer] = rightPaneReads[read]!;
+    try {
+      await expect(fetch(service)).rejects.toThrow("Machine is disconnected");
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      expect(await fetch(service)).toEqual(answer);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
   test("dashboard lifecycle commands require the startup human decision before opening a stream", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop C" });
     const decision = gate<string | null>();

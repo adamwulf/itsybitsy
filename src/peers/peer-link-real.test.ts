@@ -10,7 +10,8 @@ import { afterEach, expect, mock, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { Agent } from "../agents";
+import { parseDenials, type Agent } from "../agents";
+import { readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText } from "./agent-reads";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { resetUserHome, setUserHome } from "../home";
 import { makeAgent, waitFor } from "../test-utils";
@@ -101,6 +102,10 @@ function makeNetwork(iroh: Iroh) {
       captureCoordinator: async () => ({ state: "running", text: label + " coordinator" }),
       captureDiff: (repo, id) => captureAgentDiff(agents, repo, id),
       readPrompt: (repo, id) => readAgentPromptText(agents, repo, id),
+      readDiffText: (repo, id) => readAgentDiffText(agents, repo, id),
+      readStatus: (repo, id) => readAgentStatusText(agents, repo, id),
+      readLog: (repo, id, file, window) => readAgentLogWindow(agents, repo, id, file, window),
+      readDenials: (repo, id) => readAgentDenials(agents, repo, id),
       acquireLock: async () => ({ acquired: true }),
       releaseLock: async () => true,
       loadIdentity: () => inHome(home, loadOrCreateIdentity),
@@ -384,6 +389,28 @@ test("reads a registered agent's prompt.txt over a paired loopback connection", 
   await waitFor(() => !!link(a)?.connected);
   expect(await a.service.fetchAgentPrompt(b.id, "app", "worker")).toBe("Build it\nthen test it");
   await expect(a.service.fetchAgentPrompt(b.id, "app", "missing")).rejects.toThrow("Agent not found");
+});
+
+test("reads a registered agent's log window and denials over a paired loopback connection", async () => {
+  const net = makeNetwork(await loadIroh());
+  const agent = localAgent("worker");
+  const a = await net.makeSide("a", []);
+  const b = await net.makeSide("b", [agent]);
+  agent.storageDir = join(b.home, "worker");
+  const denial = "[2026-11-27 09:00:00] [PreToolUse] Permission denied: Write /etc/hosts";
+  const log = `started\n${denial}\n\tdone\n`;
+  await Bun.write(join(agent.storageDir, "agent.log"), log);
+  await pairBoth(a, b);
+  await bootPair(a, b);
+  await waitFor(() => !!link(a)?.connected);
+  const size = Buffer.byteLength(log);
+  expect(await a.service.fetchAgentLog(b.id, "app", "worker", "agent-log", null)).toEqual({ size, window: null });
+  expect(await a.service.fetchAgentLog(b.id, "app", "worker", "agent-log", { rows: 10, scrollOffset: 0, bufferRows: 20 })).toEqual({
+    size,
+    window: { lines: ["started", denial, "   done", ""], fileSize: size, atTop: true, isPlaceholder: false, fileState: null },
+  });
+  expect(await a.service.fetchAgentDenials(b.id, "app", "worker")).toEqual({ total: 1, alerts: 0, denials: parseDenials([denial]) });
+  await expect(a.service.fetchAgentLog(b.id, "app", "missing", "agent-log", null)).rejects.toThrow("Agent not found");
 });
 
 test("agents send text and two files in both directions over real paired endpoints", async () => {

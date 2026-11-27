@@ -26,9 +26,9 @@
  * The second half generates trees from fixed seeds, drives a real
  * AgentTreeComponent through its public API, and after every operation
  * compares its visibleList with the oracle's. A failure names the test, the
- * seed, the operations so far and the exempt segments, shows both lists side
- * by side, and prints the command that replays that one seed
- * (TREE_EQUIVALENCE_SEED).
+ * seed, the operations so far and the touched segments with their touched
+ * rows, shows both lists side by side, and prints the command that replays
+ * that one seed (TREE_EQUIVALENCE_SEED).
  *
  * The four intended differences (Phase 11):
  * 1. Vanishing local agents come back. The local flat list now holds the
@@ -37,40 +37,74 @@
  *    self-managed agents, and the children and descendants of a repo
  *    coordinator, at the root. A repo coordinator is hidden wherever it sits;
  *    before, only a root one was, and one under another agent was drawn.
- * 2. Favorites follow the manager chain, not the drawn tree, locally and
- *    remotely: a cycle drawn A→C→B from its entry A shows A when C is a
- *    favorite.
+ * 2. Favorites follow the manager chain, not the drawn tree, through hidden
+ *    repo coordinators, locally and remotely: a cycle drawn A→C→B from its
+ *    entry A shows A when C is a favorite.
  * 3. Running-only keeps a stopped remote agent that has a non-stopped
  *    descendant, as it kept a local one; before, it hid and its rows moved up.
  * 4. A shared repo header (a local header with remote rows beneath it) ORs
  *    its running and non-stopped flags with the remote rows that show.
+ * Production's buildAgentTree also gives each agent `managerAgent`, which the
+ * frozen pipeline never sets; the comparison leaves it out
+ * (withoutManagerAgent).
  *
- * How touched segments are found. Both visible lists are split into segments
- * (segmentsOf): the top rows (system and peer coordinators), the headerless
- * single repo's agent rows, each repo header with the agent rows beneath it,
- * and each parent-header. Segments are matched by key: a local repo by its
- * registry key and path, a remote-only repo by its registry key. Which
- * segments a change touches is computed from the state, never from the two
- * outputs (touchesOf):
- * - change 1: the local repo's rows differ between the old and new flat lists;
- * - change 2: Favorites is on, and for some agent in the repo the old
- *   drawn-tree rule (locally Phase 4's favoriteNodes, remotely the fixture's
- *   favoriteRemoteAgents) and the manager-chain rule disagree;
- * - change 3: running-only is on, and the repo has a remote agent, not the
- *   selected row and passing Favorites when that is on, that is stopped and
- *   has a non-stopped descendant;
- * - a parent-header is touched when a segment in its span is.
- * Change 4 exempts nothing: a shared header's segment is compared exactly
- * except its two flags, which must equal the oracle's ORed with the states of
- * the remote rows shown beneath it. Every untouched segment is in both lists
- * or neither and is compared exactly, in order; a touched one is exempt only
- * from that, so the segments both lists hold still come in the same order.
- * The Favorites empty hint is compared unless change 1 or 2 applies anywhere.
- * Each test counts the segments it compared and exempted over its seeds, and
- * fails unless most were compared and, with peers, some segments drawing a
- * remote cycle were among them, so an exemption cannot quietly swallow
- * everything (a replay of one seed skips these counts). Each change also has
- * an explicit fixture at the end, with its old and new rows written out.
+ * What the changes touch is decided from the spec (the LocalSpec and the
+ * peers' snapshots) and the tree's state, never from the two outputs
+ * (planOf). Change 1 starts from R, per local repo: the agents the old
+ * pipeline dropped or drew differently, found by a rule on the manager ids
+ * alone (localModel). An agent is outside R when its manager chain reaches a
+ * root with no repeat and no repo coordinator on it; so R holds a cycle's
+ * members, a self-managed agent, a root coordinator and a nested coordinator,
+ * each with every agent below it. A row is touched when a change lets it show
+ * in one list and not the other, or moves it: change 1, an agent of R, or
+ * under running-only an agent outside R that the old pipeline kept only for a
+ * live agent below a nested coordinator; change 2, under Favorites, a remote
+ * agent the old drawn-tree rule (favoriteRemoteAgents) and the chain rule
+ * show differently; change 3, under running-only, a stopped remote agent kept
+ * for a live descendant. Locally the chain rule shows only on R's rows:
+ * outside R the old lookup walks the same agents. Every other row is kept.
+ *
+ * How the lists are compared. The flat lists first: the old pipeline drew
+ * exactly the agents whose chain reaches a root that is not a coordinator (a
+ * check on the rule), the new one every agent but the coordinators, in the
+ * spec layout's order, depths and connectors. Then both visible lists are
+ * split into segments (segmentsOf): the top rows (system and peer
+ * coordinators), the headerless single repo's agent rows, each repo header
+ * with the agent rows beneath it, and each parent-header, matched by key (a
+ * local repo by its registry key and path, a remote-only repo by its registry
+ * key). The segments both lists hold come in the same order. A segment with
+ * no touched row is in both lists or neither and is compared exactly, a
+ * shared header's two flags by change 4's rule (the oracle's ORed with the
+ * remote rows shown beneath it). A segment with touched rows is compared
+ * three ways (compareTouchedSegment):
+ * - with the spec: whether it shows; its header, whose flags under change 1
+ *   count every agent but the coordinators, raised by change 4; its rows in
+ *   order, each beneath the nearest shown row above it in the spec's forest
+ *   (local nesting restated from SPEC §20.5, the peers' drawn forests, roots
+ *   in spawn order), drawn by treeConnectors; a touched local row's fields
+ *   against the agent the spec makes, every remote row's against its node
+ *   in the peer's drawn forest;
+ * - with the oracle: the kept rows are in both lists, in the same order,
+ *   with every field equal but the connector;
+ * - the connector of a kept row whose drawn ancestors are all kept differs
+ *   from the oracle's only by columns flipped between their last and not-last
+ *   forms: its own branch `└── ` ↔ `├── `, an ancestor's column `    ` ↔
+ *   `│   `. That is what a sibling group that gained or lost a touched row
+ *   does: a root that was last, with a returned root now after it, turns
+ *   `└── ` into `├── ` and its subtree's first column into `│   `. A remote
+ *   row flips only its root's column unless change 2 or 3 touches a remote
+ *   row of the segment. A headerless lone root draws no branch, so both
+ *   drawings are compared with its branch drawn (branchForms).
+ * A parent-header over a touched segment is compared when both lists hold
+ * it, and shows exactly when a segment of its span does. The Favorites empty
+ * hint is compared with the oracle's unless change 1 or 2 can alter it, and
+ * then with the spec's. Each test counts what it compared over its seeds, and
+ * fails unless most segments were compared exactly, most agent rows were
+ * compared with the oracle's, and with peers, some segments drawing a remote
+ * cycle were compared exactly (a replay of one seed skips these counts). Each
+ * change has an explicit fixture with its old and new rows written out, and
+ * the last block tampers with the tree's lists to prove the check fails on a
+ * difference no change permits, also inside a touched segment.
  *
  * One older deliberate difference: two local repos under one legacy registry
  * name (entries made before names were unique). The fixture looks a manager
@@ -838,12 +872,40 @@ function appendTrees(repo: PeerRepo, roots: readonly MachineRoot[]): void {
   }
 }
 
-// ───────────────────────── Touched segments ─────────────────────────
+// ───────────────────────── What the changes touch ─────────────────────────
 
 type LocalRow = Extract<FlatEntry, { kind: "agent" }>;
+type TreeRow = LocalRow | AgentRow;
+type RepoHeaderRow = Extract<FlatEntry, { kind: "repo-header" }>;
+type RemoteHeaderRow = Extract<RemoteEntry, { kind: "remote-repo-header" }>;
+type HeaderFlags = Pick<RepoHeaderRow, "hasAgents" | "hasRunningAgents" | "hasNonStoppedAgents">;
 
-/** The Phase 11 changes that can exempt a segment from exact comparison. Change 4 never does. */
+/** The Phase 11 changes that can show, hide or move a row. Change 4 only raises header flags. */
 type Change = 1 | 2 | 3;
+
+function isTreeRow(row: FlatEntry): row is TreeRow {
+  return row.kind === "agent" || row.kind === "remote-agent";
+}
+
+const remoteSerials = new WeakMap<RemoteAgent, number>();
+let nextRemoteSerial = 0;
+
+/**
+ * A row's identity in both lists: a local agent by its repo path and id (each
+ * pipeline has its own Agent objects), a remote one by its snapshot object
+ * (both lists read the same links), numbered so two agents with one id stay
+ * apart.
+ */
+function identityOf(row: TreeRow): string {
+  if (row.kind === "agent") return localIdentity(row.agent.repoPath, row.agent.id);
+  let serial = remoteSerials.get(row.remote);
+  if (serial === undefined) remoteSerials.set(row.remote, (serial = nextRemoteSerial++));
+  return `remote #${serial} ${row.peerName}:${row.remote.repoRegistryName}/${row.remote.id}`;
+}
+
+function localIdentity(repoPath: string, id: string): string {
+  return `local ${repoPath} ${id}`;
+}
 
 /**
  * A run of a visible list that the comparison matches by `key`: the top rows
@@ -915,73 +977,343 @@ function segmentsOf(list: readonly FlatEntry[]): Segment[] {
   return segments;
 }
 
-/** Which changes apply where in one state, computed from the inputs, never from the two outputs. */
-interface Touches {
-  /** Change 1: the local repos (localSegmentKey) whose rows differ between the old and new flat lists. */
-  change1: Set<string>;
-  /** Change 2: the local repos (localSegmentKey) and peer repos (repoRowKey) where the two Favorites rules disagree. */
-  change2: Set<string>;
-  /** Change 3: the peer repos (repoRowKey) with a stopped remote agent that running-only now keeps. */
-  change3: Set<string>;
-  /** The remote agents in a manager cycle of two or more on their machine. */
+/** One local agent of the spec, with what the old and the new pipeline make of it. */
+interface SpecAgent {
+  spec: LocalAgentSpec;
+  repo: LocalRepoSpec;
+  identity: string;
+  /** Its row key (localAgentKey). */
+  key: string;
+  coordinator: boolean;
+  /** The agent its manager id names in its own repo (itself, for a self-managed agent), or undefined. */
+  manager: SpecAgent | undefined;
+  /** Outside R: its manager chain reaches a root with no repeat and no repo coordinator on it. */
+  stable: boolean;
+  /** The old pipeline drew it: its manager chain reaches a root that is not a repo coordinator, with no repeat. */
+  oldDrawn: boolean;
+  /** Where the new layout draws it; a repo coordinator is never drawn. */
+  parent: SpecAgent | null;
+  children: SpecAgent[];
+  depth: number;
+}
+
+/** One local repo of the spec. */
+interface LocalModel {
+  repo: LocalRepoSpec;
+  segmentKey: string;
+  agents: SpecAgent[];
+  /** Every drawn agent in the new layout's preorder: the new flat list's order. */
+  order: SpecAgent[];
+}
+
+/** The agent, its manager, that one's and so on, each once: it stops at a root (no manager found) or before a repeat. */
+function managerChain(agent: SpecAgent): SpecAgent[] {
+  const chain: SpecAgent[] = [];
+  for (let at: SpecAgent | undefined = agent; at !== undefined && !chain.includes(at); at = at.manager) chain.push(at);
+  return chain;
+}
+
+/**
+ * Repo `index` of `spec`: R and the new layout, both from the manager ids
+ * alone.
+ *
+ * R is what the old pipeline dropped or drew differently. An agent is outside
+ * R (`stable`) when its manager chain reaches a root without a repeat and
+ * without a repo coordinator on it. So R holds the members of a manager cycle
+ * and every agent below them, a self-managed agent and every agent below it,
+ * a repo coordinator at the root and every agent below it (the old pipeline
+ * dropped a root coordinator's subtree), and a coordinator nested under
+ * another agent and every agent below it (the old pipeline drew it with its
+ * subtree beneath it; the new one hides it and puts its children at the
+ * root). Outside R both pipelines nest alike.
+ *
+ * The new layout restates SPEC §20.5's rule: a repo coordinator is never
+ * drawn; an agent sits beneath the manager it names when that one is drawn,
+ * and is a root otherwise (no manager found, itself, a coordinator); the
+ * agents no root reaches (a cycle and what hangs below it) are entered at the
+ * first of them in spec order, then at the next one not yet reached, until
+ * all are; roots and siblings go oldest first, ties in the order they came,
+ * ordinary roots before entries; each agent is drawn where a walk of the
+ * roots first reaches it.
+ */
+function localModel(spec: LocalSpec, index: number, machine: string): LocalModel {
+  const repo = spec.repos[index]!;
+  const agents = spec.agents.filter((a) => a.repo === index).map((a): SpecAgent => ({
+    spec: a, repo, identity: localIdentity(repo.path, a.id), key: localAgentKey(machine, { repoRegistryName: repo.name, id: a.id }),
+    coordinator: a.agentType === REPO_COORDINATOR_TYPE, manager: undefined, stable: false, oldDrawn: false,
+    parent: null, children: [], depth: 0,
+  }));
+  // Ids are unique within a repo (genLocal).
+  const byId = new Map(agents.map((agent) => [agent.spec.id, agent]));
+  for (const agent of agents) agent.manager = agent.spec.manager ? byId.get(agent.spec.manager) : undefined;
+  for (const agent of agents) {
+    const chain = managerChain(agent);
+    const root = chain.at(-1)!;
+    agent.oldDrawn = root.manager === undefined && !root.coordinator;
+    agent.stable = agent.oldDrawn && chain.every((member) => !member.coordinator);
+  }
+
+  const drawn = agents.filter((agent) => !agent.coordinator);
+  const drawnManager = (agent: SpecAgent): SpecAgent | null =>
+    (agent.manager !== undefined && agent.manager !== agent && !agent.manager.coordinator ? agent.manager : null);
+  const bySpawn = (a: SpecAgent, b: SpecAgent): number => a.spec.createdEpoch - b.spec.createdEpoch;
+  const beneath = new Map(drawn.map((agent) => [agent, drawn.filter((other) => drawnManager(other) === agent).sort(bySpawn)]));
+  const reached = new Set<SpecAgent>();
+  const reach = (agent: SpecAgent): void => {
+    if (reached.has(agent)) return;
+    reached.add(agent);
+    for (const child of beneath.get(agent)!) reach(child);
+  };
+  const starts = drawn.filter((agent) => drawnManager(agent) === null);
+  for (const start of starts) reach(start);
+  for (const agent of drawn) {
+    if (!reached.has(agent)) {
+      starts.push(agent);
+      reach(agent);
+    }
+  }
+  const order: SpecAgent[] = [];
+  const place = (agent: SpecAgent, parent: SpecAgent | null): void => {
+    if (order.includes(agent)) return;
+    agent.parent = parent;
+    agent.depth = parent === null ? 0 : parent.depth + 1;
+    parent?.children.push(agent);
+    order.push(agent);
+    for (const child of beneath.get(agent)!) place(child, agent);
+  };
+  for (const start of starts.sort(bySpawn)) place(start, null);
+  return { repo, segmentKey: localSegmentKey(repo.name, repo.path), agents, order };
+}
+
+/**
+ * A local agent's Favorites chain (SPEC §17.1) as keys: the agent, its
+ * manager, that one's and so on, repo coordinators included, up to a repeat;
+ * then, when the last names a manager that is not found, that manager's key.
+ */
+function localChainKeys(agent: SpecAgent, machine: string): string[] {
+  const chain = managerChain(agent);
+  const last = chain.at(-1)!;
+  const gone = last.manager === undefined && last.spec.manager
+    ? [localAgentKey(machine, { repoRegistryName: last.repo.name, id: last.spec.manager })]
+    : [];
+  return [...chain.map((member) => member.key), ...gone];
+}
+
+/** One machine's agents in one repo it lists, repo coordinators included, with the agent each id names. */
+interface MachineRepo {
+  agents: RemoteAgent[];
+  /** The first agent with the id, a repo coordinator only while no other agent has it (machineForest's rule). */
+  byId: Map<string, RemoteAgent>;
+}
+
+const isRemoteCoordinator = (agent: RemoteAgent): boolean => agent.agentType === REPO_COORDINATOR_TYPE;
+
+/** Each link's listed repos, keyed by `${link id} ${repoRowKey}`. */
+function machineRepos(links: readonly PeerLinkState[]): Map<string, MachineRepo> {
+  const repos = new Map<string, MachineRepo>();
+  for (const link of links) {
+    const listed = new Set((link.repos ?? []).map((repo) => repoRowKey(repo.registryName)));
+    for (const agent of link.agents ?? []) {
+      const repoKey = repoRowKey(agent.repoRegistryName);
+      if (!listed.has(repoKey)) continue;
+      const key = `${link.id} ${repoKey}`;
+      const repo = repos.get(key) ?? { agents: [], byId: new Map<string, RemoteAgent>() };
+      repos.set(key, repo);
+      repo.agents.push(agent);
+      const known = repo.byId.get(agent.id);
+      if (!known || (isRemoteCoordinator(known) && !isRemoteCoordinator(agent))) repo.byId.set(agent.id, agent);
+    }
+  }
+  return repos;
+}
+
+/** A remote row's Favorites chain, on its own machine, as localChainKeys gives a local agent's. */
+function remoteChainKeys(row: AgentRow, repos: ReadonlyMap<string, MachineRepo>): string[] {
+  const byId = repos.get(`${row.peerId} ${repoRowKey(row.remote.repoRegistryName)}`)?.byId ?? new Map<string, RemoteAgent>();
+  const keyOf = (agent: RemoteAgent, id: string): string => fullyQualifiedAgentId(row.peerName, agent.repoRegistryName, id);
+  const chain: RemoteAgent[] = [];
+  let at: RemoteAgent | undefined = row.remote;
+  while (at !== undefined && !chain.includes(at)) {
+    chain.push(at);
+    at = at.manager === null ? undefined : byId.get(at.manager);
+  }
+  const last = chain.at(-1)!;
+  const gone = at === undefined && last.manager ? [keyOf(last, last.manager)] : [];
+  return [...chain.map((agent) => keyOf(agent, agent.id)), ...gone];
+}
+
+/** The drawn remote agents whose manager chain comes back to them in two steps or more; a repo coordinator ends a chain, as it is never drawn. */
+function remoteCycleMembers(repos: ReadonlyMap<string, MachineRepo>): Set<RemoteAgent> {
+  const members = new Set<RemoteAgent>();
+  for (const { agents, byId } of repos.values()) {
+    const managerOf = (agent: RemoteAgent): RemoteAgent | undefined => {
+      const manager = agent.manager === null ? undefined : byId.get(agent.manager);
+      return manager === undefined || isRemoteCoordinator(manager) ? undefined : manager;
+    };
+    for (const agent of agents) {
+      if (isRemoteCoordinator(agent)) continue;
+      let at = managerOf(agent);
+      for (let steps = 0; at !== undefined && at !== agent && steps < agents.length; steps++) at = managerOf(at);
+      if (at === agent && managerOf(agent) !== agent) members.add(agent);
+    }
+  }
+  return members;
+}
+
+/** One row of a segment's forest as the new tree nests it, before any filter. */
+interface PlanRow {
+  identity: string;
+  /** A local row's spec agent, or a remote row's node row in the peer's drawn forest (connector ""). */
+  local: SpecAgent | null;
+  remote: AgentRow | null;
+  epoch: number;
+  parent: PlanRow | null;
+  children: PlanRow[];
+  /** The new tree shows it: it is selected, or it passes the Favorites view and running-only by the new rules. */
+  shows: boolean;
+  /** The changes that let it show where the oracle does not, or the other way round, or move; empty for a kept row. */
+  changes: Change[];
+}
+
+/** One segment of the visible lists as the spec has it. */
+interface SegmentPlan {
+  key: string;
+  /** The local header the oracle's localRows draws, a remote-only repo's header, or null (the headerless layout). */
+  header: RepoHeaderRow | RemoteHeaderRow | null;
+  /** A local header's own flags when change 1 touches its repo: every agent but its repo coordinators counts. */
+  localFlags: HeaderFlags | null;
+  /** Local and remote roots, in spawn order (inSpawnOrder: a local root first within a second). */
+  roots: PlanRow[];
+  rows: Map<string, PlanRow>;
+  /** The rows a change touches, in either list, with the changes; a kept row is not here. */
+  touched: Map<string, Change[]>;
+}
+
+/** What check decides from the spec and the tree's state before it looks at either output. */
+interface Plan {
+  segments: Map<string, SegmentPlan>;
+  locals: LocalModel[];
+  /** The Favorites empty hint by the spec, and whether change 1 or 2 can make it differ from the oracle's. */
+  hint: { text: string; touched: boolean };
   remoteCycleMembers: Set<RemoteAgent>;
 }
 
-function changesOf(segment: Segment, touches: Touches): Change[] {
-  const has = (set: ReadonlySet<string>, key: string | null): boolean => key !== null && set.has(key);
-  const changes: Change[] = [];
-  if (has(touches.change1, segment.localRepo)) changes.push(1);
-  if (has(touches.change2, segment.localRepo) || has(touches.change2, segment.peerRepo)) changes.push(2);
-  if (has(touches.change3, segment.peerRepo)) changes.push(3);
-  return changes;
-}
+/**
+ * The plan for one state: per segment, the new tree's forest and the rows the
+ * changes touch, all from the spec (the LocalSpec and the peers' snapshots)
+ * and the tree's state (filters, favorites, selection, pins), never from the
+ * two outputs. Of the oracle it reads only what it is fed: localRows (which
+ * header the local rows carry) and the peers' drawn forests, which Phase 11
+ * left as they were.
+ *
+ * A row is touched when a change lets it show in one list and not the other,
+ * or moves it:
+ * - change 1: every agent of R; and, under running-only, an agent outside R
+ *   that the old pipeline kept as a stopped manager only for a live agent
+ *   below a nested coordinator, which the new one draws elsewhere;
+ * - change 2: under Favorites, a remote agent that the old drawn-tree rule
+ *   (favoriteRemoteAgents) and the manager-chain rule show differently;
+ * - change 3: under running-only, a stopped remote agent kept for a live
+ *   descendant, which the old rule hid.
+ * Change 2 has no local rows of its own: outside R the old manager-chain
+ * lookup (hasFavoriteInChain) and the new rule walk the same agents, so it
+ * shows only on R's rows, which change 1 touches already.
+ */
+function planOf(t: OldTree, spec: LocalSpec): Plan {
+  const favorites = t.favoriteAgentIds;
+  const shows = (selected: boolean, favorite: boolean, live: boolean): boolean =>
+    selected || ((!t.favoritesOnly || favorite) && (t.repoFilter !== "running-only" || live));
+  const segments = new Map<string, SegmentPlan>();
+  const open = (key: string, header: SegmentPlan["header"]): SegmentPlan => {
+    const known = segments.get(key);
+    if (known) return known;
+    const segment: SegmentPlan = { key, header, localFlags: null, roots: [], rows: new Map(), touched: new Map() };
+    segments.set(key, segment);
+    return segment;
+  };
+  const add = (segment: SegmentPlan, row: PlanRow): void => {
+    (row.parent ? row.parent.children : segment.roots).push(row);
+    segment.rows.set(row.identity, row);
+  };
+  const headers = new Map<string, RepoHeaderRow>();
+  for (const row of localRows(t)) if (row.kind === "repo-header") headers.set(repoRowKey(row.repoRegistryName), row);
+  let hasFavorite = false;
+  let hintTouched = false;
 
-function touchesOf(t: OldTree, newFlatList: readonly FlatEntry[]): Touches {
-  const lookups = machineRepos(t.links);
-  const chain = (row: AgentRow): boolean => remoteChainReachesFavorite(row, lookups, t.favoriteAgentIds);
-  const change2 = new Set<string>();
-  const change3 = new Set<string>();
-  if (t.favoritesOnly) {
-    for (const segment of segmentsOf(newFlatList)) {
-      const rows = segment.rows.filter((row): row is LocalRow => row.kind === "agent");
-      if (segment.localRepo !== null && localFavoriteRulesDisagree(rows, t.machineName, t.favoriteAgentIds)) {
-        change2.add(segment.localRepo);
-      }
+  const locals = spec.repos.map((_, index) => localModel(spec, index, t.machineName));
+  for (const model of locals) {
+    const segment = open(model.segmentKey, headers.get(repoRowKey(model.repo.name)) ?? null);
+    // A stopped agent kept under running-only: by the old pipeline for any live
+    // agent whose manager chain passes it, by the new one for a live agent drawn below it.
+    const liveOld = new Set<SpecAgent>();
+    for (const agent of model.agents) {
+      if (isVisibleUnderRunningFilter(agent.spec.state)) for (const member of managerChain(agent)) liveOld.add(member);
     }
-    for (const [key, repo] of t.peerRepos) {
-      const drawn = favoriteRemoteAgents(repo, t.favoriteAgentIds);
-      if (repo.nodes.some(({ row }) => drawn.has(row) !== chain(row))) change2.add(key);
+    const liveNew = new Set<SpecAgent>();
+    for (const agent of [...model.order].reverse()) {
+      if (isVisibleUnderRunningFilter(agent.spec.state) || agent.children.some((child) => liveNew.has(child))) liveNew.add(agent);
+    }
+    const rows = new Map<SpecAgent, PlanRow>();
+    for (const agent of model.order) {
+      const selected = t.hasSelection && t.selectedId === agent.key
+        && (t.selectedRowRepo === null || t.selectedRowRepo === model.repo.path);
+      const favorite = localChainKeys(agent, t.machineName).some((key) => favorites.has(key));
+      hasFavorite ||= favorite;
+      const now = shows(selected, favorite, liveNew.has(agent));
+      const changes: Change[] = !agent.stable || shows(selected, favorite, liveOld.has(agent)) !== now ? [1] : [];
+      const row: PlanRow = { identity: agent.identity, local: agent, remote: null, epoch: agent.spec.createdEpoch,
+        parent: agent.parent === null ? null : rows.get(agent.parent)!, children: [], shows: now, changes };
+      rows.set(agent, row);
+      add(segment, row);
+      if (changes.length > 0) segment.touched.set(row.identity, changes);
+    }
+    // R's rows that only the old list can hold: the nested repo coordinators.
+    for (const agent of model.agents) if (agent.coordinator && agent.oldDrawn) segment.touched.set(agent.identity, [1]);
+    if (model.agents.some((agent) => !agent.stable && (!agent.coordinator || agent.oldDrawn))) {
+      hintTouched = true;
+      const states = model.order.map((agent) => agent.spec.state);
+      segment.localFlags = { hasAgents: states.length > 0, hasRunningAgents: states.some(isRunningState),
+        hasNonStoppedAgents: states.some(isVisibleUnderRunningFilter) };
     }
   }
-  if (t.repoFilter === "running-only") {
-    for (const [key, repo] of t.peerRepos) {
-      // Whether each node has a non-stopped descendant (nodes are in preorder, each after its parent).
-      const liveBelow = repo.nodes.map(() => false);
-      for (let i = repo.nodes.length - 1; i >= 0; i--) {
-        const { row, parent } = repo.nodes[i]!;
-        if (parent >= 0 && (liveBelow[i] || isVisibleUnderRunningFilter(row.remote.state))) liveBelow[parent] = true;
-      }
-      const kept = repo.nodes.some(({ row }, i) => !isVisibleUnderRunningFilter(row.remote.state) && liveBelow[i]
-        && !isSelectedRow(t, row) && (!t.favoritesOnly || chain(row)));
-      if (kept) change3.add(key);
+
+  const machines = machineRepos(t.links);
+  for (const [repoKey, repo] of t.peerRepos) {
+    const shared = headers.get(repoKey);
+    const segment = shared ? open(localSegmentKey(shared.repoRegistryName, shared.repoPath), shared) : open(`remote ${repoKey}`, repo.header);
+    const wasFavorite = favoriteRemoteAgents(repo, favorites);
+    const rows: PlanRow[] = [];
+    for (const { row, parent } of repo.nodes) {
+      const planRow: PlanRow = { identity: identityOf(row), local: null, remote: row, epoch: row.remote.createdEpoch,
+        parent: parent < 0 ? null : rows[parent]!, children: [], shows: false, changes: [] };
+      rows.push(planRow);
+      add(segment, planRow);
+    }
+    const live = new Set<PlanRow>();
+    for (const planRow of [...rows].reverse()) {
+      if (isVisibleUnderRunningFilter(planRow.remote!.remote.state) || planRow.children.some((child) => live.has(child))) live.add(planRow);
+    }
+    for (const planRow of rows) {
+      const row = planRow.remote!;
+      const selected = isSelectedRow(t, row);
+      const favorite = remoteChainKeys(row, machines).some((key) => favorites.has(key));
+      const before = { favorite: wasFavorite.has(row), live: isVisibleUnderRunningFilter(row.remote.state) };
+      hasFavorite ||= favorite;
+      hintTouched ||= before.favorite !== favorite;
+      planRow.shows = shows(selected, favorite, live.has(planRow));
+      if (shows(selected, before.favorite, before.live) === planRow.shows) continue;
+      planRow.changes = [
+        ...(t.favoritesOnly && before.favorite !== favorite ? [2 as const] : []),
+        ...(t.repoFilter === "running-only" && before.live !== live.has(planRow) ? [3 as const] : []),
+      ];
+      segment.touched.set(planRow.identity, planRow.changes);
     }
   }
-  return { change1: changedLocalRepos(t.flatList, newFlatList), change2, change3, remoteCycleMembers: remoteCycleMembers(lookups) };
-}
-
-/** Change 1: the local repos whose header or agent rows differ between the two flat lists. */
-function changedLocalRepos(oldFlatList: readonly FlatEntry[], newFlatList: readonly FlatEntry[]): Set<string> {
-  const runs = (list: readonly FlatEntry[]): Map<string, string> => new Map(segmentsOf(list).flatMap((segment) =>
-    segment.localRepo === null ? [] : [[segment.localRepo, segment.rows.map(flatRowSignature).join("\n")] as const]));
-  const before = runs(oldFlatList);
-  const after = runs(newFlatList);
-  return new Set([...before.keys(), ...after.keys()].filter((key) => before.get(key) !== after.get(key)));
-}
-
-/** A flat-list row as it draws: its own agent's fields, not the agent's children. */
-function flatRowSignature(f: FlatEntry): string {
-  if (f.kind !== "agent") return JSON.stringify(f);
-  return `${f.connector}${f.agent.repoRegistryName}/${f.agent.id} depth=${f.depth} ${f.agent.state} orphaned=${f.agent.orphaned === true}`;
+  for (const segment of segments.values()) segment.roots.sort((a, b) => a.epoch - b.epoch);
+  return {
+    segments, locals, remoteCycleMembers: remoteCycleMembers(machines),
+    hint: { touched: hintTouched, text: hasFavorite ? "No favorites match the V filter" : "No favorites — press . on an agent" },
+  };
 }
 
 /** The flat list without its agent rows and header flags: what change 1 leaves as it was. */
@@ -992,171 +1324,109 @@ function skeleton(flatList: readonly FlatEntry[]): unknown[] {
 }
 
 /**
- * Change 2, locally: whether, for some agent in one repo's run of new flat
- * rows, the old drawn-tree rule (Phase 4's favoriteNodes: a favorite, an
- * agent whose manager's key is one, and every row drawn beneath one of those)
- * and the manager-chain rule disagree.
+ * The flat lists against the spec, repo by repo: the old pipeline drew
+ * exactly the agents whose manager chain reaches a root that is not a repo
+ * coordinator (a check on the rule that finds R), and the new one draws every
+ * agent but the repo coordinators, in the spec layout's order, depths and
+ * connectors.
  */
-function localFavoriteRulesDisagree(rows: readonly LocalRow[], machine: string, favorites: ReadonlySet<string>): boolean {
-  const keyOf = (agent: Agent): string => localAgentKey(machine, agent);
-  const managerKeyOf = (agent: Agent): string | null => (agent.meta.manager
-    ? localAgentKey(machine, { repoRegistryName: agent.repoRegistryName, id: agent.meta.manager })
-    : null);
-  const drawn: boolean[] = [];
-  const open: number[] = [];
-  rows.forEach((row, i) => {
-    while (open.length > 0 && rows[open.at(-1)!]!.depth >= row.depth) open.pop();
-    const parent = open.at(-1);
-    const managerKey = managerKeyOf(row.agent);
-    drawn.push((parent !== undefined && drawn[parent]!) || favorites.has(keyOf(row.agent))
-      || (managerKey !== null && favorites.has(managerKey)));
-    open.push(i);
-  });
-  // The chain rule: the agent, its manager, that manager's and so on, within
-  // the repo's drawn agents; a manager not among them ends it, and its key
-  // still counts. A repeat (a cycle) ends it with no favorite.
-  const byKey = new Map<string, Agent>();
-  for (const { agent } of rows) if (!byKey.has(keyOf(agent))) byKey.set(keyOf(agent), agent);
-  const chain = (start: Agent): boolean => {
-    const seen = new Set<Agent>([start]);
-    for (let agent = start; ;) {
-      if (favorites.has(keyOf(agent))) return true;
-      const managerKey = managerKeyOf(agent);
-      if (managerKey === null) return false;
-      const manager = byKey.get(managerKey);
-      if (manager === undefined || manager === agent) return favorites.has(managerKey);
-      if (seen.has(manager)) return false;
-      seen.add(manager);
-      agent = manager;
-    }
-  };
-  return rows.some((row, i) => drawn[i] !== chain(row.agent));
-}
-
-/** One machine's drawn agents in one repo it lists, with the manager each finds by id (the first drawn agent with it). */
-interface MachineRepo {
-  agents: RemoteAgent[];
-  byId: Map<string, RemoteAgent>;
-}
-
-/** Each link's listed repos, keyed by `${link id} ${repoRowKey}`. A repo coordinator is never drawn, so it is left out. */
-function machineRepos(links: readonly PeerLinkState[]): Map<string, MachineRepo> {
-  const repos = new Map<string, MachineRepo>();
-  for (const link of links) {
-    const listed = new Set((link.repos ?? []).map((repo) => repoRowKey(repo.registryName)));
-    for (const agent of link.agents ?? []) {
-      const repoKey = repoRowKey(agent.repoRegistryName);
-      if (!listed.has(repoKey) || agent.agentType === REPO_COORDINATOR_TYPE) continue;
-      const key = `${link.id} ${repoKey}`;
-      const repo = repos.get(key) ?? { agents: [], byId: new Map<string, RemoteAgent>() };
-      repos.set(key, repo);
-      repo.agents.push(agent);
-      if (!repo.byId.has(agent.id)) repo.byId.set(agent.id, agent);
-    }
-  }
-  return repos;
-}
-
-/**
- * Change 2, remotely: the manager-chain rule for one remote row, on its own
- * machine. A manager not found (also a hidden repo coordinator) or the agent
- * itself ends the chain, and its key still counts; a repeat ends it with no
- * favorite.
- */
-function remoteChainReachesFavorite(row: AgentRow, repos: ReadonlyMap<string, MachineRepo>, favorites: ReadonlySet<string>): boolean {
-  const byId = repos.get(`${row.peerId} ${repoRowKey(row.remote.repoRegistryName)}`)?.byId ?? new Map<string, RemoteAgent>();
-  const keyOf = (agent: RemoteAgent, id: string): string => fullyQualifiedAgentId(row.peerName, agent.repoRegistryName, id);
-  const seen = new Set<RemoteAgent>([row.remote]);
-  for (let agent = row.remote; ;) {
-    if (favorites.has(keyOf(agent, agent.id))) return true;
-    if (agent.manager === null) return false;
-    const manager = byId.get(agent.manager);
-    if (manager === undefined || manager === agent) return favorites.has(keyOf(agent, agent.manager));
-    if (seen.has(manager)) return false;
-    seen.add(manager);
-    agent = manager;
+function checkFlatLists(newFlat: readonly FlatEntry[], oldFlat: readonly FlatEntry[], plan: Plan, spec: LocalSpec): void {
+  const runs = (list: readonly FlatEntry[]): Map<string, TreeRow[]> => new Map(segmentsOf(list).flatMap((segment) =>
+    (segment.localRepo === null ? [] : [[segment.localRepo, segment.rows.filter(isTreeRow)] as const])));
+  const before = runs(oldFlat);
+  const after = runs(newFlat);
+  for (const model of plan.locals) {
+    expect((before.get(model.segmentKey) ?? []).map(identityOf).sort())
+      .toEqual(model.agents.filter((agent) => agent.oldDrawn).map((agent) => agent.identity).sort());
+    const rows = after.get(model.segmentKey) ?? [];
+    expect(rows.map((row) => `${identityOf(row)} depth=${row.kind === "agent" ? row.depth : "remote"}`))
+      .toEqual(model.order.map((agent) => `${agent.identity} depth=${agent.depth}`));
+    const parents = model.order.map((agent) => (agent.parent === null ? -1 : model.order.indexOf(agent.parent)));
+    expect(rows.map((row) => row.connector)).toEqual(treeConnectors(parents, spec.repos.length <= 1 ? { bareLoneRoot: "flush" } : {}));
   }
 }
 
-/** The remote agents whose manager chain comes back to them in two steps or more. */
-function remoteCycleMembers(repos: ReadonlyMap<string, MachineRepo>): Set<RemoteAgent> {
-  const members = new Set<RemoteAgent>();
-  for (const { agents, byId } of repos.values()) {
-    const managerOf = (agent: RemoteAgent): RemoteAgent | undefined => (agent.manager === null ? undefined : byId.get(agent.manager));
-    for (const agent of agents) {
-      let at = managerOf(agent);
-      for (let steps = 0; at !== undefined && at !== agent && steps < agents.length; steps++) at = managerOf(at);
-      if (at === agent && managerOf(agent) !== agent) members.add(agent);
-    }
-  }
-  return members;
-}
-
-/** The exempt segment keys of both lists, each with its reasons: the changes that touch it, or a parent-header's span. */
-function exemptions(tree: readonly Segment[], oracle: readonly Segment[], touches: Touches): Map<string, string[]> {
-  const exempt = new Map<string, string[]>();
+/** The segment keys of both lists that hold touched rows, each with its changes, and the parent-headers over them ("span"). */
+function touchedSegments(tree: readonly Segment[], oracle: readonly Segment[], plan: Plan): Map<string, string[]> {
+  const touched = new Map<string, string[]>();
   for (const segment of [...tree, ...oracle]) {
-    const changes = changesOf(segment, touches);
-    if (changes.length === 0) continue;
-    exempt.set(segment.key, changes.map((change) => `change ${change}`));
-    if (segment.parent !== null) exempt.set(segment.parent, ["span"]);
+    const rows = plan.segments.get(segment.key)?.touched;
+    if (rows === undefined || rows.size === 0) continue;
+    touched.set(segment.key, [...new Set([...rows.values()].flat())].sort().map((change) => `change ${change}`));
+    if (segment.parent !== null) touched.set(segment.parent, ["span"]);
   }
-  return exempt;
+  return touched;
 }
 
-/** Counts over one test's checks: how much was compared exactly, and what was exempted and why. */
+/** Counts over one test's checks: how much was compared with the oracle, and what only with the spec, and why. */
 interface Stats {
+  /** Segments compared exactly with the oracle's. */
   compared: number;
-  exempted: number;
-  /** Exempted segments per reason ("change 1" to "change 3", "span"); one segment can have several. */
+  /** Segments with touched rows, and parent-headers over them, compared by compareTouchedSegment and compareSpan. */
+  touched: number;
+  /** Touched segments per reason ("change 1" to "change 3", "span"); one segment can have several. */
   reasons: Record<string, number>;
-  /** Segments drawing a remote cycle member, compared and exempted. */
+  /** Agent rows compared with the oracle's: those of exact segments and the kept rows of touched ones. */
+  rowsCompared: number;
+  /** Touched agent rows the tree shows, checked against the spec alone. */
+  rowsFromSpec: number;
+  /** Segments drawing a remote cycle member, compared exactly and touched. */
   remoteCyclesCompared: number;
-  remoteCyclesExempted: number;
-  /** Shared headers checked by change 4's rule, and how many of them it raised a flag on. */
+  remoteCyclesTouched: number;
+  /** Shared headers checked by change 4's rule in exact segments, and how many of them it raised a flag on. */
   sharedHeaders: number;
   sharedFlagsRaised: number;
   hintsCompared: number;
-  hintsExempted: number;
+  /** Favorites empty hints that change 1 or 2 can alter, checked against the spec. */
+  hintsFromSpec: number;
 }
 
 function emptyStats(): Stats {
-  return { compared: 0, exempted: 0, reasons: {}, remoteCyclesCompared: 0, remoteCyclesExempted: 0,
-    sharedHeaders: 0, sharedFlagsRaised: 0, hintsCompared: 0, hintsExempted: 0 };
+  return { compared: 0, touched: 0, reasons: {}, rowsCompared: 0, rowsFromSpec: 0, remoteCyclesCompared: 0,
+    remoteCyclesTouched: 0, sharedHeaders: 0, sharedFlagsRaised: 0, hintsCompared: 0, hintsFromSpec: 0 };
 }
 
 /**
  * Compare the tree's visible list with the oracle's, segment by segment: the
- * segments both lists hold come in the same order, every segment no change
- * touches is in both or neither, and each of those is identical (a shared
- * header by change 4's rule).
+ * segments both lists hold come in the same order; every segment with no
+ * touched row is in both or neither, and each of those is identical (a
+ * shared header by change 4's rule); each segment with touched rows is
+ * compared by compareTouchedSegment, and each parent-header over one by
+ * compareSpan.
  */
-function compareSegments(actual: readonly FlatEntry[], expected: readonly FlatEntry[], touches: Touches, stats: Stats): void {
+function compareSegments(actual: readonly FlatEntry[], expected: readonly FlatEntry[], plan: Plan, t: OldTree, stats: Stats): void {
   const tree = segmentsOf(actual);
   const oracle = segmentsOf(expected);
-  const exempt = exemptions(tree, oracle, touches);
+  const touched = touchedSegments(tree, oracle, plan);
   const common = (segments: readonly Segment[], others: readonly Segment[]): string[] => {
     const keys = new Set(others.map((segment) => segment.key));
     return segments.map((segment) => segment.key).filter((key) => keys.has(key));
   };
   expect(common(tree, oracle)).toEqual(common(oracle, tree));
-  const compared = tree.filter((segment) => !exempt.has(segment.key));
-  const oracleCompared = oracle.filter((segment) => !exempt.has(segment.key));
-  expect(compared.map((segment) => segment.key)).toEqual(oracleCompared.map((segment) => segment.key));
-  compared.forEach((segment, i) => compareSegment(segment, oracleCompared[i]!, stats));
+  const exact = tree.filter((segment) => !touched.has(segment.key));
+  const oracleExact = oracle.filter((segment) => !touched.has(segment.key));
+  expect(exact.map((segment) => segment.key)).toEqual(oracleExact.map((segment) => segment.key));
+  exact.forEach((segment, i) => compareSegment(segment, oracleExact[i]!, stats));
+  const find = (segments: readonly Segment[], key: string): Segment | undefined => segments.find((segment) => segment.key === key);
+  for (const segment of plan.segments.values()) {
+    // Also where neither list holds it: the spec must hide it too.
+    if (segment.touched.size > 0) compareTouchedSegment(find(tree, segment.key), find(oracle, segment.key), segment, t, stats);
+  }
+  for (const [key, reasons] of touched) if (reasons[0] === "span") compareSpan(key, tree, oracle);
 
   const drawsRemoteCycle = (segment: Segment): boolean =>
-    segment.rows.some((row) => row.kind === "remote-agent" && touches.remoteCycleMembers.has(row.remote));
-  stats.compared += compared.length;
-  stats.remoteCyclesCompared += compared.filter(drawsRemoteCycle).length;
-  for (const [key, reasons] of exempt) {
-    stats.exempted++;
+    segment.rows.some((row) => row.kind === "remote-agent" && plan.remoteCycleMembers.has(row.remote));
+  stats.compared += exact.length;
+  stats.rowsCompared += exact.reduce((count, segment) => count + segment.rows.filter(isTreeRow).length, 0);
+  stats.remoteCyclesCompared += exact.filter(drawsRemoteCycle).length;
+  for (const [key, reasons] of touched) {
+    stats.touched++;
     for (const reason of reasons) stats.reasons[reason] = (stats.reasons[reason] ?? 0) + 1;
-    if ([...tree, ...oracle].some((segment) => segment.key === key && drawsRemoteCycle(segment))) stats.remoteCyclesExempted++;
+    if ([...tree, ...oracle].some((segment) => segment.key === key && drawsRemoteCycle(segment))) stats.remoteCyclesTouched++;
   }
 }
 
-/** One untouched segment. A shared header's two flags follow change 4: the oracle's ORed with the remote rows shown beneath it. */
+/** One segment with no touched row. A shared header's two flags follow change 4: the oracle's ORed with the remote rows shown beneath it. */
 function compareSegment(segment: Segment, oracle: Segment, stats: Stats): void {
   const [header, ...rows] = segment.rows;
   const remoteStates = rows.flatMap((row) => (row.kind === "remote-agent" ? [row.remote.state] : []));
@@ -1177,6 +1447,171 @@ function compareSegment(segment: Segment, oracle: Segment, stats: Stats): void {
   expect({ hasRunningAgents, hasNonStoppedAgents }).toEqual(raised);
   stats.sharedHeaders++;
   if (raised.hasRunningAgents !== wasRunning || raised.hasNonStoppedAgents !== wasNonStopped) stats.sharedFlagsRaised++;
+}
+
+/**
+ * A segment with touched rows (planOf), compared three ways:
+ * - with the spec: whether it shows; its header (a local one's flags by
+ *   change 1 from the spec, then raised by change 4 with the remote rows that
+ *   show); and its rows, in the new tree's order, each beneath the nearest
+ *   shown row above it in the plan's forest, with the connectors
+ *   treeConnectors draws for that; a touched local row's fields come from
+ *   the spec, every remote row's from its node in the peer's drawn forest;
+ * - with the oracle: the kept rows (no change touches them) are in both
+ *   lists, in the same order, with every field equal but the connector;
+ * - a kept row whose drawn ancestors are all kept has the oracle's connector
+ *   but for columns flipped between their last and not-last forms
+ *   (flipsOnly): what a sibling group that gained or lost a touched row does
+ *   to the rows in it and below it. A remote row flips only its root's
+ *   column, unless change 2 or 3 touches a remote row of the segment.
+ */
+function compareTouchedSegment(tree: Segment | undefined, oracle: Segment | undefined, plan: SegmentPlan, t: OldTree, stats: Stats): void {
+  const hides = t.favoritesOnly || t.repoFilter === "running-only";
+  // The headerless layout draws a lone root bare: flush in the flat list, indented when the tree redraws it.
+  const flush = plan.header === null && !hides;
+  const shown: { row: PlanRow; parent: number }[] = [];
+  const walk = (row: PlanRow, parent: number): void => {
+    const at = row.shows ? shown.push({ row, parent }) - 1 : parent;
+    for (const child of row.children) walk(child, at);
+  };
+  for (const root of plan.roots) walk(root, -1);
+  const connectors = treeConnectors(shown.map(({ parent }) => parent), {
+    capped: (index) => shown[index]!.row.remote !== null,
+    ...(plan.header === null ? { bareLoneRoot: flush ? "flush" as const : "indented" as const } : {}),
+  });
+  const header = expectedHeader(plan, shown.map(({ row }) => row));
+  const showsSegment = header === null ? shown.length > 0 : headerShows(t, header, shown.length);
+  if ((tree !== undefined) !== showsSegment) {
+    throw new Error(`segment ${plan.key}: the spec ${showsSegment ? "shows" : "hides"} it, the tree ${tree ? "shows" : "hides"} it`);
+  }
+  const rows = (tree?.rows ?? []).filter(isTreeRow);
+  if (tree !== undefined && header !== null) expect(tree.rows[0]).toEqual(header);
+  expect(rows.map(identityOf)).toEqual(shown.map(({ row }) => row.identity));
+  expect(rows.map((row) => row.connector)).toEqual(connectors);
+  rows.forEach((row, i) => {
+    const planRow = shown[i]!.row;
+    if (row.kind === "remote-agent") expect({ ...row, connector: "" }).toEqual(planRow.remote!);
+    else if (planRow.changes.length > 0) expectSpecRow(row, planRow.local!);
+  });
+
+  const oldRows = (oracle?.rows ?? []).filter(isTreeRow);
+  const kept = (list: readonly TreeRow[]): number[] => list.flatMap((row, i) => (plan.touched.has(identityOf(row)) ? [] : [i]));
+  const keptOld = kept(oldRows);
+  const keptNew = kept(rows);
+  expect(keptNew.map((i) => identityOf(rows[i]!))).toEqual(keptOld.map((i) => identityOf(oldRows[i]!)));
+  const oldForms = branchForms(oldRows, flush);
+  const newForms = branchForms(rows, flush);
+  const remoteTouched = [...plan.touched.values()].some((changes) => changes.some((change) => change !== 1));
+  keptNew.forEach((at, n) => {
+    const row = rows[at]!;
+    const old = oldRows[keptOld[n]!]!;
+    expect({ ...row, connector: "" }).toEqual({ ...old, connector: "" });
+    let steady = true;
+    for (let up = plan.rows.get(identityOf(row))!.parent; up !== null; up = up.parent) steady &&= up.changes.length === 0;
+    const columns = row.kind === "remote-agent" && !remoteTouched ? 1 : Infinity;
+    if (steady && !flipsOnly(oldForms[keptOld[n]!]!, newForms[at]!, columns)) {
+      throw new Error(`segment ${plan.key}: ${identityOf(row)} was drawn ${JSON.stringify(old.connector)} and now `
+        + `${JSON.stringify(row.connector)}, which no flip of a last-sibling column explains`);
+    }
+  });
+  stats.rowsCompared += keptNew.length;
+  stats.rowsFromSpec += rows.length - keptNew.length;
+}
+
+/** A touched segment's header as the new tree draws it: change 1's local flags, raised by change 4 with the remote rows that show. */
+function expectedHeader(plan: SegmentPlan, shown: readonly PlanRow[]): RepoHeaderRow | RemoteHeaderRow | null {
+  const header = plan.header;
+  if (header?.kind !== "repo-header") return header;
+  const states = shown.flatMap((row) => (row.remote ? [row.remote.remote.state] : []));
+  const own = plan.localFlags ?? header;
+  return {
+    ...header, hasAgents: own.hasAgents || states.length > 0,
+    hasRunningAgents: own.hasRunningAgents || states.some(isRunningState),
+    hasNonStoppedAgents: own.hasNonStoppedAgents || states.some(isVisibleUnderRunningFilter),
+  };
+}
+
+/** Whether a header shows with `count` agent rows beneath it: applyRepoFilter's and dropAgentlessRepoHeaders' rule. */
+function headerShows(t: OldTree, header: RepoHeaderRow | RemoteHeaderRow, count: number): boolean {
+  if (count > 0 || isSelectedRow(t, header)) return true;
+  if (t.favoritesOnly) return false;
+  if (t.repoFilter === "all") return true;
+  if (header.kind === "remote-repo-header") return t.pinnedRemoteRepoNames.has(header.repoRegistryName.toLowerCase());
+  return (t.repoFilter === "non-empty" ? header.hasAgents : header.hasNonStoppedAgents)
+    || t.pinnedRepoPaths.has(header.repoPath) || header.repoPath === t.stickyRevealedRepoPath;
+}
+
+/** A parent-header over a touched segment: equal when both lists hold it, and in the tree's list exactly when a segment of its span is. */
+function compareSpan(key: string, tree: readonly Segment[], oracle: readonly Segment[]): void {
+  const mine = tree.find((segment) => segment.key === key);
+  const theirs = oracle.find((segment) => segment.key === key);
+  if (mine && theirs) expect(mine.rows).toEqual(theirs.rows);
+  const span = new Set([...tree, ...oracle].filter((segment) => segment.parent === key).map((segment) => segment.key));
+  if (tree.some((segment) => span.has(segment.key)) !== (mine !== undefined)) {
+    throw new Error(`parent-header ${key} ${mine ? "shows with no segment of its span" : "is gone while a segment of its span shows"}`);
+  }
+}
+
+/**
+ * A segment's connectors with a bare lone root's branch drawn: in the
+ * headerless layout one root draws no branch (""), so it becomes `└── `,
+ * and in the flat list's flush layout the rows beneath it get the root's
+ * column. Two drawings of the segment then compare column by column.
+ */
+function branchForms(rows: readonly TreeRow[], flush: boolean): string[] {
+  const bare = rows.some((row) => row.connector === "");
+  return rows.map(({ connector }) => (!bare ? connector : connector === "" ? "└── " : flush ? `    ${connector}` : connector));
+}
+
+/**
+ * Whether `now` is `old` with some columns flipped between their last and
+ * not-last forms, and nothing else: the row's own branch `└── ` ↔ `├── `, an
+ * ancestor's column `    ` ↔ `│   `, only in the first `columns` columns.
+ */
+function flipsOnly(old: string, now: string, columns: number): boolean {
+  if (old.length !== now.length) return false;
+  for (let at = 0; at < old.length; at += 4) {
+    const before = old.slice(at, at + 4);
+    const after = now.slice(at, at + 4);
+    if (before === after) continue;
+    const forms = at + 4 === old.length ? ["└── ", "├── "] : ["    ", "│   "];
+    if (at / 4 >= columns || !forms.includes(before) || !forms.includes(after)) return false;
+  }
+  return true;
+}
+
+/** A touched local row against the spec: the agent freshAgent makes for it, its orphan flag, and its depth in the new layout. */
+function expectSpecRow(row: LocalRow, agent: SpecAgent): void {
+  const own = (of: Agent): Partial<Agent> => {
+    const fields: Partial<Agent> = { ...of };
+    delete fields.children;
+    delete fields.managerAgent;
+    delete fields.orphaned;
+    return fields;
+  };
+  expect(own(row.agent)).toEqual(own(freshAgent(agent.repo, agent.spec)));
+  expect(row.agent.orphaned === true).toBe(!!agent.spec.manager && agent.manager === undefined);
+  expect(row.depth).toBe(agent.depth);
+}
+
+/**
+ * A visible-list row as the frozen pipeline would hold it: production's
+ * buildAgentTree gives each agent `managerAgent`, which that pipeline never
+ * sets, so it is left out, also from the agents reached through `children`.
+ */
+function withoutManagerAgent(row: FlatEntry): FlatEntry {
+  if (row.kind !== "agent") return row;
+  const copies = new Map<Agent, Agent>();
+  const copy = (agent: Agent): Agent => {
+    const known = copies.get(agent);
+    if (known) return known;
+    const out: Agent = { ...agent, children: [] };
+    delete out.managerAgent;
+    copies.set(agent, out);
+    out.children = agent.children.map(copy);
+    return out;
+  };
+  return { ...row, agent: copy(row.agent) };
 }
 
 // ──────────────────────────── Generators ────────────────────────────
@@ -1331,17 +1766,19 @@ function genLocal(rng: Rng, profile: Profile): LocalSpec {
   };
 }
 
+/** A fresh agent for `a`, an agent of `repo`. */
+function freshAgent(repo: LocalRepoSpec, a: LocalAgentSpec): Agent {
+  const agent = makeAgent({ id: a.id, repoPath: repo.path, repoName: repoDisplayName(repo), repoRegistryName: repo.name });
+  setAgentState(agent, a.state);
+  agent.meta.manager = a.manager;
+  agent.meta.created_epoch = a.createdEpoch;
+  if (a.agentType) agent.meta.agentType = a.agentType;
+  return agent;
+}
+
 /** Fresh agents for `spec`, in its order. Each pipeline needs its own: buildAgentTree writes `children` and `orphaned`. */
 function freshAgents(spec: LocalSpec): Agent[] {
-  return spec.agents.map((a) => {
-    const repo = spec.repos[a.repo]!;
-    const agent = makeAgent({ id: a.id, repoPath: repo.path, repoName: repoDisplayName(repo), repoRegistryName: repo.name });
-    setAgentState(agent, a.state);
-    agent.meta.manager = a.manager;
-    agent.meta.created_epoch = a.createdEpoch;
-    if (a.agentType) agent.meta.agentType = a.agentType;
-    return agent;
-  });
+  return spec.agents.map((a) => freshAgent(spec.repos[a.repo]!, a));
 }
 
 function repoInfos(spec: LocalSpec): { name: string; path: string; registryName: string }[] {
@@ -1556,30 +1993,39 @@ function sideBySide(actual: FlatEntry[], expected: FlatEntry[]): string {
 }
 
 /**
- * Compare the tree with the fixture, segment by segment, leaving out only the
- * segments a Phase 11 change touches (see the top of the file); on a
- * mismatch, throw with the scenario, seed, operations and exempt segments.
+ * Compare the tree with the fixture (see the top of the file): the flat lists
+ * with the spec, then the visible lists segment by segment, a segment with
+ * rows a Phase 11 change touches by what that change permits, and the
+ * Favorites empty hint. The plan of what the changes touch comes from the
+ * spec and the tree's state before either list is read. On a mismatch, throw
+ * with the scenario, seed, operations and touched segments.
  */
 function check(h: Harness, context: () => string, stats: Stats = emptyStats()): void {
-  const actual = h.tree.visibleList;
+  const actual = h.tree.visibleList.map(withoutManagerAgent);
   const t = oldTree(h.stateOf());
   const expected = buildVisibleList(t);
-  const touches = touchesOf(t, h.tree.flatList);
+  const plan = planOf(t, h.local);
   try {
     expect(skeleton(h.tree.flatList)).toEqual(skeleton(t.flatList));
-    compareSegments(actual, expected, touches, stats);
+    checkFlatLists(h.tree.flatList, t.flatList, plan, h.local);
+    compareSegments(actual, expected, plan, t, stats);
     if (h.tree.favoritesOnly) {
-      if (touches.change1.size > 0 || touches.change2.size > 0) stats.hintsExempted++;
-      else {
-        expect(h.internals.favoritesEmptyHint()).toBe(favoritesEmptyHint(t));
+      const hint = h.internals.favoritesEmptyHint();
+      if (plan.hint.touched) {
+        expect(hint).toBe(plan.hint.text);
+        stats.hintsFromSpec++;
+      } else {
+        expect(hint).toBe(favoritesEmptyHint(t));
         stats.hintsCompared++;
       }
     }
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    const exempt = [...exemptions(segmentsOf(actual), segmentsOf(expected), touches)]
-      .map(([key, reasons]) => `  ${key} (${reasons.join(", ")})`);
-    throw new Error(`${context()}\n\nexempt segments:\n${exempt.length > 0 ? exempt.join("\n") : "  (none)"}\n\n`
+    const touched = [...touchedSegments(segmentsOf(actual), segmentsOf(expected), plan)].map(([key, reasons]) => {
+      const rows = [...(plan.segments.get(key)?.touched.keys() ?? [])];
+      return `  ${key} (${reasons.join(", ")})${rows.length > 0 ? `: ${rows.join(", ")}` : ""}`;
+    });
+    throw new Error(`${context()}\n\ntouched segments:\n${touched.length > 0 ? touched.join("\n") : "  (none)"}\n\n`
       + `rows (>> marks a difference):\n${sideBySide(actual, expected)}\n\n${detail.slice(0, 4000)}`);
   }
 }
@@ -1734,8 +2180,9 @@ function seeds(testIndex: number): number[] {
 /**
  * A test named `name` that runs `profile` over its seeds; `index` keeps each
  * test's seeds apart. Over all its seeds, most segments must have been
- * compared exactly, and with peers, some segments drawing a remote cycle
- * among them. A replay of one seed skips these two counts.
+ * compared exactly, most agent rows compared with the oracle's, and with
+ * peers, some segments drawing a remote cycle compared exactly. A replay of
+ * one seed skips these counts.
  */
 function scenarios(name: string, index: number, profile: Profile): void {
   test(name, () => {
@@ -1743,7 +2190,8 @@ function scenarios(name: string, index: number, profile: Profile): void {
     for (const seed of seeds(index)) runScenario(name, profile, seed, stats);
     if (replaySeed !== null) return;
     const counts = `[${name}] ${JSON.stringify(stats)}`;
-    if (stats.compared <= stats.exempted) throw new Error(`${counts}\nmost segments must be compared exactly`);
+    if (stats.compared <= stats.touched) throw new Error(`${counts}\nmost segments must be compared exactly`);
+    if (stats.rowsCompared <= stats.rowsFromSpec) throw new Error(`${counts}\nmost rows must be compared with the oracle's`);
     if (profile.links[1] > 0 && stats.remoteCyclesCompared === 0) {
       throw new Error(`${counts}\nno segment drawing a remote cycle was compared exactly`);
     }
@@ -1795,20 +2243,23 @@ function fixtureTree(local: LocalSpec, links: PeerLinkState[], options: { filter
   return h;
 }
 
-/**
- * The oracle's rows (old) and the tree's (new), and the segments the
- * randomized tests would exempt in this state, with why. It also runs the
- * randomized tests' check, which must accept the state.
- */
-function fixtureOutputs(h: Harness): { oldRows: string[]; newRows: string[]; exempt: Record<string, string[]> } {
+/** The segments with touched rows in `h`'s state, with their changes, as check finds them. */
+function touchedOf(h: Harness): Record<string, string[]> {
   const t = oldTree(h.stateOf());
-  const expected = buildVisibleList(t);
-  const actual = h.tree.visibleList;
+  return Object.fromEntries(touchedSegments(segmentsOf(h.tree.visibleList), segmentsOf(buildVisibleList(t)), planOf(t, h.local)));
+}
+
+/**
+ * The oracle's rows (old) and the tree's (new), and the segments with rows a
+ * change touches in this state, with which. It also runs the randomized
+ * tests' check, which must accept the state.
+ */
+function fixtureOutputs(h: Harness): { oldRows: string[]; newRows: string[]; touched: Record<string, string[]> } {
   check(h, () => "explicit fixture");
   return {
-    oldRows: expected.map(describeRow),
-    newRows: actual.map(describeRow),
-    exempt: Object.fromEntries(exemptions(segmentsOf(actual), segmentsOf(expected), touchesOf(t, h.tree.flatList))),
+    oldRows: buildVisibleList(oldTree(h.stateOf())).map(describeRow),
+    newRows: h.tree.visibleList.map(describeRow),
+    touched: touchedOf(h),
   };
 }
 
@@ -1855,7 +2306,8 @@ describe("each Phase 11 change, with its old and new rows", () => {
       "└── beta/kid stopped depth=0",
       "    └── beta/grandkid running depth=1",
     ]);
-    expect(out.exempt).toEqual({ "local /alpha /dev/one/alpha": ["change 1"], "local /beta /dev/one/beta": ["change 1"] });
+    // R: alpha's nested coordinator and nkid, the cycle and solo; beta's rc and its subtree. lead is compared with the oracle.
+    expect(out.touched).toEqual({ "local /alpha /dev/one/alpha": ["change 1"], "local /beta /dev/one/beta": ["change 1"] });
   });
 
   test("2. Favorites follow the manager chain: the cycle a → b → c → a drawn a → c → b shows a when c is a favorite", () => {
@@ -1891,7 +2343,8 @@ describe("each Phase 11 change, with its old and new rows", () => {
       "    └── Laptop:beta/c running",
       "        └── Laptop:beta/b running",
     ]);
-    expect(out.exempt).toEqual({ "local /alpha /dev/one/alpha": ["change 1", "change 2"], "remote /beta": ["change 2"] });
+    // Locally the chain rule shows only on the rows change 1 brings back, which the check holds to the spec's chain.
+    expect(out.touched).toEqual({ "local /alpha /dev/one/alpha": ["change 1"], "remote /beta": ["change 2"] });
   });
 
   test("3. running-only keeps a stopped remote manager with a live child", () => {
@@ -1903,7 +2356,7 @@ describe("each Phase 11 change, with its old and new rows", () => {
     const out = fixtureOutputs(fixtureTree(local, [laptop], { filter: "running-only" }));
     expect(out.oldRows).toEqual(["▾ beta [remote beta] count=2", "└── Laptop:beta/kid running"]);
     expect(out.newRows).toEqual(["▾ beta [remote beta] count=2", "└── Laptop:beta/mgr stopped", "    └── Laptop:beta/kid running"]);
-    expect(out.exempt).toEqual({ "remote /beta": ["change 3"] });
+    expect(out.touched).toEqual({ "remote /beta": ["change 3"] });
   });
 
   test("4. a shared header counts the remote rows shown beneath it in its running and non-stopped flags", () => {
@@ -1937,7 +2390,155 @@ describe("each Phase 11 change, with its old and new rows", () => {
       "├── gamma/idle stopped depth=0",
       "└── Laptop:gamma/wait waiting",
     ]);
-    // Nothing is exempt: check compared both segments, the two flags by change 4's rule.
-    expect(out.exempt).toEqual({});
+    // No row is touched: check compared both segments exactly, the two flags by change 4's rule.
+    expect(out.touched).toEqual({});
+  });
+});
+
+// ──────────── The check fails on a difference no change permits ────────────
+
+/** Make `h.tree.visibleList` return `edit` of what the tree draws: a stand-in for a tree with a bug. */
+function tamper(h: Harness, edit: (rows: FlatEntry[]) => FlatEntry[]): void {
+  const draw = Object.getOwnPropertyDescriptor(AgentTreeComponent.prototype, "visibleList")!.get!;
+  Object.defineProperty(h.tree, "visibleList", { configurable: true, get: () => edit(draw.call(h.tree) as FlatEntry[]) });
+}
+
+/** The index of the agent row, local or remote, whose agent has `id`. */
+function rowAt(rows: readonly FlatEntry[], id: string): number {
+  const index = rows.findIndex((row) => (row.kind === "agent" && row.agent.id === id) || (row.kind === "remote-agent" && row.remote.id === id));
+  if (index < 0) throw new Error(`no row for ${id}`);
+  return index;
+}
+
+function swapped<T>(items: readonly T[], i: number, j: number): T[] {
+  const out = [...items];
+  [out[i], out[j]] = [out[j]!, out[i]!];
+  return out;
+}
+
+/** `rows` with the row of `id` replaced by `edit` of it. */
+function edited(rows: readonly FlatEntry[], id: string, edit: (row: FlatEntry) => FlatEntry): FlatEntry[] {
+  const at = rowAt(rows, id);
+  return rows.map((row, i) => (i === at ? edit(row) : row));
+}
+
+describe("the check fails on a difference no change permits", () => {
+  // Change 1's alpha with a second ordinary root (plain) and a peer sharing its header: lead,
+  // plain and the peer's rows are kept; the cycle, solo, nc and nkid are R.
+  const changeOne = (): Harness => fixtureTree({
+    repos: [{ name: "alpha", path: "/dev/one/alpha" }, { name: "gamma", path: "/dev/one/gamma" }],
+    agents: [
+      { id: "lead", repo: 0, state: "running", manager: null, createdEpoch: 100 },
+      { id: "nc", repo: 0, state: "waiting", manager: "lead", createdEpoch: 105, agentType: REPO_COORDINATOR_TYPE },
+      { id: "nkid", repo: 0, state: "running", manager: "nc", createdEpoch: 170 },
+      { id: "c1", repo: 0, state: "running", manager: "c2", createdEpoch: 110 },
+      { id: "c2", repo: 0, state: "waiting", manager: "c3", createdEpoch: 120 },
+      { id: "c3", repo: 0, state: "stopped", manager: "c1", createdEpoch: 130 },
+      { id: "solo", repo: 0, state: "complete", manager: "solo", createdEpoch: 140 },
+      { id: "plain", repo: 0, state: "waiting", manager: null, createdEpoch: 150 },
+    ],
+    groupByParent: false, registered: true,
+  }, [fixtureLink("Laptop", ["alpha"], [
+    { id: "p1", repo: "alpha", manager: null, state: "running", createdEpoch: 160 },
+    { id: "p2", repo: "alpha", manager: "p1", state: "waiting", createdEpoch: 161 },
+  ])]);
+
+  /** The untampered state passes, and `key` is touched by `changes` only. */
+  const passesTouched = (h: Harness, key: string, changes: string[]): void => {
+    check(h, () => "untampered");
+    expect(touchedOf(h)[key]).toEqual(changes);
+  };
+  const fails = (h: Harness): void => {
+    expect(() => check(h, () => "tampered")).toThrow();
+  };
+
+  test("the untampered change-1 segment: the returned root nkid after the peer's root rewrites its branch", () => {
+    const h = changeOne();
+    passesTouched(h, "local /alpha /dev/one/alpha", ["change 1"]);
+    const { oldRows, newRows } = fixtureOutputs(h);
+    expect(oldRows.slice(0, 7)).toEqual([
+      "▾ alpha [alpha] hasAgents=true running=true nonStopped=true",
+      "├── alpha/lead running depth=0",
+      "│   └── alpha/nc waiting depth=1",
+      "│       └── alpha/nkid running depth=2",
+      "├── alpha/plain waiting depth=0",
+      "└── Laptop:alpha/p1 running",
+      "    └── Laptop:alpha/p2 waiting",
+    ]);
+    expect(newRows.slice(0, 10)).toEqual([
+      "▾ alpha [alpha] hasAgents=true running=true nonStopped=true",
+      "├── alpha/lead running depth=0",
+      "├── alpha/c1 running depth=0",
+      "│   └── alpha/c3 stopped depth=1",
+      "│       └── alpha/c2 waiting depth=2",
+      "├── alpha/solo complete depth=0",
+      "├── alpha/plain waiting depth=0",
+      "├── Laptop:alpha/p1 running",
+      "│   └── Laptop:alpha/p2 waiting",
+      "└── alpha/nkid running depth=0",
+    ]);
+  });
+
+  test("two ordinary roots swapped in the tree's flat list", () => {
+    const h = changeOne();
+    passesTouched(h, "local /alpha /dev/one/alpha", ["change 1"]);
+    const list = h.tree.flatList;
+    h.tree.setFlatList(swapped(list, rowAt(list, "lead"), rowAt(list, "plain")));
+    fails(h);
+  });
+
+  test("an ordinary row's state changed in the tree's flat list", () => {
+    const h = changeOne();
+    passesTouched(h, "local /alpha /dev/one/alpha", ["change 1"]);
+    h.tree.setFlatList(edited(h.tree.flatList, "plain", (row) => (row.kind === "agent"
+      ? { ...row, agent: { ...row.agent, state: "stopped" } } : row)));
+    fails(h);
+  });
+
+  test("two ordinary roots swapped in the visible list", () => {
+    const h = changeOne();
+    passesTouched(h, "local /alpha /dev/one/alpha", ["change 1"]);
+    tamper(h, (rows) => swapped(rows, rowAt(rows, "lead"), rowAt(rows, "plain")));
+    fails(h);
+  });
+
+  test("a peer row in a change-1 segment drawn as before change 1, with its root's branch not rewritten", () => {
+    const h = changeOne();
+    passesTouched(h, "local /alpha /dev/one/alpha", ["change 1"]);
+    tamper(h, (rows) => edited(edited(rows, "p1", (row) => ({ ...row, connector: "└── " } as FlatEntry)),
+      "p2", (row) => ({ ...row, connector: "    └── " } as FlatEntry)));
+    fails(h);
+  });
+
+  test("a peer row in a change-1 segment with its orphan flag changed", () => {
+    const h = changeOne();
+    passesTouched(h, "local /alpha /dev/one/alpha", ["change 1"]);
+    tamper(h, (rows) => edited(rows, "p2", (row) => (row.kind === "remote-agent" ? { ...row, orphaned: true } : row)));
+    fails(h);
+  });
+
+  test("a row that change 2 does not touch, altered in its segment", () => {
+    // Fixture 2's peer cycle, c a favorite, and z, a favorite root that both rules show.
+    const h = fixtureTree({ repos: [], agents: [], groupByParent: false, registered: true }, [fixtureLink("Laptop", ["beta"], [
+      { id: "a", repo: "beta", manager: "b", state: "running", createdEpoch: 100 },
+      { id: "b", repo: "beta", manager: "c", state: "running", createdEpoch: 110 },
+      { id: "c", repo: "beta", manager: "a", state: "running", createdEpoch: 120 },
+      { id: "z", repo: "beta", manager: null, state: "running", createdEpoch: 130 },
+    ])], { favorites: ["Laptop/beta/c", "Laptop/beta/z"] });
+    passesTouched(h, "remote /beta", ["change 2"]);
+    tamper(h, (rows) => edited(rows, "z", (row) => (row.kind === "remote-agent" ? { ...row, orphaned: true } : row)));
+    fails(h);
+  });
+
+  test("a row that change 3 does not touch, altered in its segment", () => {
+    // Fixture 3's stopped manager with a live child, and other, a live root that both rules show.
+    const h = fixtureTree({ repos: [], agents: [], groupByParent: false, registered: true }, [fixtureLink("Laptop", ["beta"], [
+      { id: "mgr", repo: "beta", manager: null, state: "stopped", createdEpoch: 100 },
+      { id: "kid", repo: "beta", manager: "mgr", state: "running", createdEpoch: 110 },
+      { id: "other", repo: "beta", manager: null, state: "running", createdEpoch: 120 },
+    ])], { filter: "running-only" });
+    passesTouched(h, "remote /beta", ["change 3"]);
+    tamper(h, (rows) => edited(rows, "other", (row) => (row.kind === "remote-agent" ? { ...row, orphaned: true } : row)));
+    fails(h);
   });
 });

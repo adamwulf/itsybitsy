@@ -11,6 +11,7 @@ import type { RepoHealthReport } from "../health-check";
 import { getResolvableWarnings } from "../health-check";
 import { readAgentLog, readAgentFileWindow, statAgentFileSize, readAgentPrompt, parseDenials, resolveAgentIcon } from "../agents";
 import { diffAgent, statusAgent } from "../ib-commands";
+import { isCollectorAlert } from "../peers/agent-reads";
 import { wrapLines, wordWrapLines } from "./wrap";
 import { CaptureView } from "./capture-view";
 import { closeOsc8 } from "../hyperlinks";
@@ -443,7 +444,7 @@ export class RightPaneComponent implements Component {
           const denials = this.denialsContent;
           // The header counts the whole log: a remote reply's counts, else this list's.
           const total = this.denialsCounts?.total ?? denials.length;
-          const alerts = this.denialsCounts?.alerts ?? denials.filter(d => /^\[[^\]]+\] \[SandboxCollector\]/.test(d.line)).length;
+          const alerts = this.denialsCounts?.alerts ?? denials.filter(d => isCollectorAlert(d.line)).length;
           this.content = [`${DIM}${total - alerts} denial(s)${alerts ? `, ${alerts} collector alert(s)` : ""}${RESET}`];
           if (denials.length < total) this.content.push(`${DIM}Showing the newest ${denials.length} of ${total}${RESET}`);
           if (total === 0) { this.content.push(`${DIM}No denials found${RESET}`); }

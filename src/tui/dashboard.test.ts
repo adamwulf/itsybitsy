@@ -6,7 +6,6 @@ import { mkdtemp, rm, mkdir, readdir, realpath, symlink, writeFile } from "fs/pr
 import { tmpdir } from "os";
 import { readAgentLog, readAgentFileWindow, readAgentPrompt, parseDenials } from "../agents";
 import type { Agent, AgentMeta, DenialEntry, FlatEntry, PendingQuestion } from "../agents";
-import { PEER_LOG_WINDOW_LIMITS } from "../peers/agent-reads";
 import { stripAnsi } from "../parse-state";
 import { makeAgent as _makeAgent, makeFlatAgent, makeFlatRepoHeader, makeFlatSystemCoordinator, setAgentState, makeSpawnResult, waitFor, waitForValue } from "../test-utils";
 import { TmuxPaneComponent, RightPaneComponent, DashboardComponent, AgentTreeComponent, colorizeDiff, colorizeLog, formatAgentRow, formatFooterClock, usageFetchCtx, CODEX_LIVE_PROBE_INTERVAL_MS } from "./dashboard";
@@ -12038,18 +12037,6 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(reads.slice(-2)).toEqual(["watchdog-log size", `watchdog-log window ${shorter}/${offset}/${2 * shorter}`]);
       // Each read asked for this agent's file, never another mode's.
       expect(service.fetchAgentLog.mock.calls.every(([peer, repo, id]) => peer === PEER_B && repo === "itsybitsy" && id === "worker-abc")).toBe(true);
-    });
-
-    test("a window input past the host's bounds is clamped into PEER_LOG_WINDOW_LIMITS", async () => {
-      const { dashboard, service } = setupModes();
-      await settle();
-      dashboard.rightPane.scrollOffset = 5000;
-      dashboard.rightPane.invalidateTailLogWindow("AGENT LOG");
-      dashboard.loadTailLogIfNeeded("AGENT LOG");
-      await settle();
-      const window = service.fetchAgentLog.mock.calls.at(-1)![4]!;
-      expect(window.scrollOffset).toBe(PEER_LOG_WINDOW_LIMITS.scrollOffset.max);
-      expect(window.rows).toBeLessThanOrEqual(PEER_LOG_WINDOW_LIMITS.rows.max);
     });
 
     test("DENIALS counts the whole log from the reply, says how many of the newest show, and reads them again only when agent.log changes size", async () => {

@@ -1,6 +1,6 @@
 import { test, expect, describe, mock } from "bun:test";
-import { PEER_LOG_WINDOW_LIMITS, type PeerLogReply } from "../peers/agent-reads";
-import { RemotePaneReaders, peerWindowRequest, type RemotePaneReads } from "./remote-pane-reader";
+import type { PeerLogReply } from "../peers/agent-reads";
+import { RemotePaneReaders, type RemotePaneReads } from "./remote-pane-reader";
 
 const PEER = "0b".repeat(32);
 const target = (id: string) => ({ key: `${PEER}/app/${id}`, peerId: PEER, repo: "app", id });
@@ -14,20 +14,6 @@ function fakeReads(overrides: Partial<RemotePaneReads> = {}): RemotePaneReads {
     ...overrides,
   };
 }
-
-describe("peerWindowRequest", () => {
-  test("clamps each input into the host's bounds and keeps those inside them", () => {
-    expect(peerWindowRequest({ rows: 0, scrollOffset: -5, bufferRows: -1 })).toEqual({
-      rows: PEER_LOG_WINDOW_LIMITS.rows.min, scrollOffset: 0, bufferRows: 0,
-    });
-    expect(peerWindowRequest({ rows: 5000, scrollOffset: 9000, bufferRows: 9000 })).toEqual({
-      rows: PEER_LOG_WINDOW_LIMITS.rows.max,
-      scrollOffset: PEER_LOG_WINDOW_LIMITS.scrollOffset.max,
-      bufferRows: PEER_LOG_WINDOW_LIMITS.bufferRows.max,
-    });
-    expect(peerWindowRequest({ rows: 30, scrollOffset: 10, bufferRows: 60 })).toEqual({ rows: 30, scrollOffset: 10, bufferRows: 60 });
-  });
-});
 
 describe("RemotePaneReaders", () => {
   test("a window keeps the host's fields, a null fileState left unset; a size read asks for no window", async () => {

@@ -7,9 +7,9 @@
  */
 
 import type { LogWindow } from "../agents";
-import { PEER_LOG_WINDOW_LIMITS, type PeerLogFile, type PeerLogWindow, type PeerLogWindowRequest } from "../peers/agent-reads";
+import type { PeerLogFile, PeerLogWindow } from "../peers/agent-reads";
 import { cleanRemoteText } from "../peers/peer-link";
-import type { PaneReader, PaneWindowRequest, TailLogMode } from "./pane-manager";
+import type { PaneReader, TailLogMode } from "./pane-manager";
 import type { PeersDialogService } from "./peers-dialog";
 import type { RemotePromptTarget } from "./remote-prompt";
 
@@ -22,19 +22,6 @@ const PEER_LOG_FILE: Readonly<Record<TailLogMode, PeerLogFile>> = {
   "WATCHDOG LOG": "watchdog-log",
   "PROXY LOG": "proxy-log",
 };
-
-function clamp(value: number, limits: { readonly min: number; readonly max: number }): number {
-  return Math.min(limits.max, Math.max(limits.min, Math.trunc(value)));
-}
-
-/** A tail-log load's window, each input clamped into the bounds the host accepts (PEER_LOG_WINDOW_LIMITS). */
-export function peerWindowRequest(request: PaneWindowRequest): PeerLogWindowRequest {
-  return {
-    rows: clamp(request.rows, PEER_LOG_WINDOW_LIMITS.rows),
-    scrollOffset: clamp(request.scrollOffset, PEER_LOG_WINDOW_LIMITS.scrollOffset),
-    bufferRows: clamp(request.bufferRows, PEER_LOG_WINDOW_LIMITS.bufferRows),
-  };
-}
 
 /** A peer's window as `readAgentFileWindow` returns one: its null `fileState` is unset. */
 function logWindow(window: PeerLogWindow): LogWindow {
@@ -65,7 +52,8 @@ export class RemotePaneReaders {
       status: () => run((service) => service.fetchAgentStatus(peerId, repo, id)),
       fileSize: async (mode) => (await run((service) => service.fetchAgentLog(peerId, repo, id, PEER_LOG_FILE[mode], null))).size,
       readWindow: async (mode, request) => {
-        const reply = await run((service) => service.fetchAgentLog(peerId, repo, id, PEER_LOG_FILE[mode], peerWindowRequest(request)));
+        // requestAgentLog clamps the window's inputs into PEER_LOG_WINDOW_LIMITS.
+        const reply = await run((service) => service.fetchAgentLog(peerId, repo, id, PEER_LOG_FILE[mode], request));
         if (!reply.window) throw new Error("The reply has no log window");
         return logWindow(reply.window);
       },

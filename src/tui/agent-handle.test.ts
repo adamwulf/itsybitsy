@@ -270,38 +270,42 @@ describe("remote agent handle: peer requests", () => {
     expect(localAgentHandle(makeCtx().ctx, makeAgent({ id: "a", state: "running" })).canPause).toBe(true);
   });
 
-  test("the merge check's output opens the dialog only while the row stays selected and no other dialog opened", async () => {
+  test("a result may open its dialog only while the row stays selected and no other dialog is open", () => {
+    const row = remoteRow();
+    const fixture = makeCtx({ remote: row });
+    const handle = remoteAgentHandle(fixture.ctx, row);
+    expect(handle.canOpenResult()).toBe(true);
+    // The same row, read again from the tree, is still the selection.
+    fixture.select(remoteRow());
+    expect(handle.canOpenResult()).toBe(true);
+    fixture.select(remoteRow({ id: "worker-other" }));
+    expect(handle.canOpenResult()).toBe(false);
+    fixture.select(peerCoordinator);
+    expect(handle.canOpenResult()).toBe(false);
+    fixture.select(row);
+    fixture.setDialog({ type: "help", lines: ["help"] });
+    expect(handle.canOpenResult()).toBe(false);
+    // A local result opens whatever happened meanwhile, as before Phase 6.
+    expect(localAgentHandle(fixture.ctx, makeAgent({ id: "a" })).canOpenResult()).toBe(true);
+  });
+
+  test("the merge check asks the peer and returns its output; merge sends the keep choice", async () => {
     const row = remoteRow();
     const fixture = makeCtx({ remote: row });
     const handle = remoteAgentHandle(fixture.ctx, row);
     expect(await handle.mergeCheck()).toBe("check output");
     expect(fixture.calls.remoteCommands).toEqual([[row, { action: "merge", checkOnly: true }]]);
-
-    // The same row, read again from the tree, is still the selection.
-    fixture.select(remoteRow());
-    expect(await handle.mergeCheck()).toBe("check output");
-
-    fixture.select(remoteRow({ id: "worker-other" }));
-    expect(await handle.mergeCheck()).toBeNull();
-    fixture.select(row);
-    fixture.setDialog({ type: "help", lines: ["help"] });
-    expect(await handle.mergeCheck()).toBeNull();
-
     await handle.merge(true);
     expect(fixture.calls.remoteCommands.at(-1)).toEqual([row, { action: "merge", keep: true }]);
   });
 
-  test("the permission read opens the dialog only while the row stays selected; a failed read shows its reason", async () => {
+  test("the permission read returns the peer's capability; a failed read shows its reason", async () => {
     const row = remoteRow();
     const fixture = makeCtx({ remote: row });
     const handle = remoteAgentHandle(fixture.ctx, row);
     expect(await handle.readSpawnCapability()).toBe(true);
     expect(fixture.calls.remotePermissions).toEqual([[row, {}]]);
 
-    fixture.select(peerCoordinator);
-    expect(await handle.readSpawnCapability()).toBeNull();
-
-    fixture.select(row);
     fixture.scriptPermissionRead(Promise.reject(new Error("Remote permissions are unavailable")));
     expect(await handle.readSpawnCapability()).toBeNull();
     expect(fixture.calls.notices).toEqual(["Remote permissions are unavailable"]);

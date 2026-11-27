@@ -14901,6 +14901,42 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(await dashboard.runRemoteRowCommand(worker, { action: "pause" })).toBe("");
       expect(dashboard.notice).toBe(`${WORKER_KEY} paused`);
     });
+
+    // Review round 1 of Phase 6: the handle's answer and the handler's dialog
+    // are two steps with promise boundaries between them, so the "still
+    // wanted" check must sit right before the dialog opens. Each case lets
+    // the peer answer, then, after `depth` microtasks, selects another row or
+    // opens another dialog: whenever that happens before the dialog opened,
+    // the dialog must never open (SPEC §20.5: "a read answered once another
+    // dialog is open or another row is selected opens nothing").
+    const DEPTHS = Array.from({ length: 24 }, (_, depth) => depth);
+    const isOpen = (dashboard: DashboardComponent, type: "confirm" | "add-permission") => dashboard.dialog?.type === type;
+    for (const [key, type] of [["m", "confirm"], ["b", "add-permission"]] as const) {
+      for (const meanwhile of ["selects another row", "opens another dialog"] as const) {
+        test(`${key}: a peer answer that arrives just as the user ${meanwhile} opens nothing, at every microtask depth`, async () => {
+          let reachedBeforeOpen = 0;
+          for (const depth of DEPTHS) {
+            const { dashboard, service } = setup();
+            selectByKey(dashboard, WORKER_KEY);
+            const answer = Promise.withResolvers<void>();
+            if (key === "m") spyOn(service, "runRemoteLifecycle").mockImplementation(() => answer.promise.then(() => ({ output: "Ready to merge" })));
+            else service.remotePermissions.mockImplementationOnce(() => answer.promise.then(() => ({ canSpawnChildren: true })));
+            dashboard.handleInput(key);
+            answer.resolve();
+            for (let i = 0; i < depth; i++) await Promise.resolve();
+            if (isOpen(dashboard, type)) continue;
+            reachedBeforeOpen++;
+            if (meanwhile === "selects another row") selectByKey(dashboard, agentKey(PEER_B, "itsybitsy", "manager-def"));
+            else dashboard.showDialog({ type: "help", lines: ["help"] });
+            await Bun.sleep(0);
+            await dashboard.flushPendingActions();
+            expect({ depth, dialog: dashboard.dialog?.type ?? null }).toEqual({ depth, dialog: meanwhile === "opens another dialog" ? "help" : null });
+          }
+          // The early depths reach the gap the review found, before the dialog opens.
+          expect(reachedBeforeOpen).toBeGreaterThan(2);
+        });
+      }
+    }
   });
 });
 

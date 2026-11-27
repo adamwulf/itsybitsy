@@ -1240,7 +1240,9 @@ export function handleMerge(ctx: ActionCtx) {
   if (!handle) return;
   ctx.executeAndRefresh(async () => {
     const output = await handle.mergeCheck();
-    if (output === null) return;
+    // Asked here, with no await before showDialog: a peer's check opens
+    // nothing once another dialog is open or another row is selected.
+    if (output === null || !handle.canOpenResult()) return;
     const checkbox = { label: "Keep agent after merge", checked: false };
     ctx.showDialog({
       type: "confirm",
@@ -1574,7 +1576,9 @@ export function handleAddPermission(ctx: ActionCtx) {
   // Read the target's current effective spawn capability for the toggle label,
   // then open the dialog with the text input focused by default.
   void handle.readSpawnCapability().then((canSpawn) => {
-    if (canSpawn === null) return;
+    // Asked here, in the continuation that opens the dialog: a peer's read
+    // opens nothing once another dialog is open or another row is selected.
+    if (canSpawn === null || !handle.canOpenResult()) return;
     showAddPermissionDialog(ctx, handle.label, canSpawn, (change) => handle.changePermission(change));
   });
 }

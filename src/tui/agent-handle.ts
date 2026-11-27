@@ -118,19 +118,26 @@ export interface AgentHandle extends RowAccess, MessageRecipient {
   /** `R`: resume it (a repo coordinator is reset) and show the outcome. */
   resume(): Promise<void>;
   /**
+   * Whether a dialog built from an answer this handle waited for may open now.
+   * Always locally. On a remote agent, only while no dialog is open and its
+   * row is still the selection (SPEC §20.5: "a read answered once another
+   * dialog is open or another row is selected opens nothing"). The handler
+   * asks it right before `showDialog`, in the same continuation, since
+   * anything can run between a handle's answer and the handler's next step.
+   */
+  canOpenResult(): boolean;
+  /**
    * `m`: run the merge check. Resolves to its output for the merge dialog, or
-   * to null when no dialog should open: the check failed (its notice is
-   * shown), or, for a remote agent, a dialog opened or the row was left while
-   * its machine answered.
+   * to null when the check failed (its notice is shown). The handler then asks
+   * {@link canOpenResult} before it opens the dialog.
    */
   mergeCheck(): Promise<string | null>;
   /** `m`, once confirmed: merge it, keeping it running when `keep`, and show the outcome. */
   merge(keep: boolean): Promise<void>;
   /**
    * `b`: read its sub-agent spawning for the permission dialog. Resolves to
-   * null when no dialog should open: it is archived, the read failed (both
-   * with a notice), or, for a remote agent, a dialog opened or the row was
-   * left while its machine answered.
+   * null when it is archived or the read failed (both with a notice). The
+   * handler then asks {@link canOpenResult} before it opens the dialog.
    */
   readSpawnCapability(): Promise<boolean | null>;
   /** `b`: make one change on its machine. The handler shows the outcome. */
@@ -343,6 +350,8 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
       else if (result.ok) ctx.setNotice(`Resumed ${agent.id}`, "info");
       else ctx.setNotice(`Resume failed: ${result.stderr || result.stdout}`, "error");
     },
+    // A local check or read opens its dialog whatever happened meanwhile, as it always has.
+    canOpenResult: () => true,
     mergeCheck: async () => {
       ctx.setNotice(`Running merge-check for ${agent.id}...`, "info");
       let checkResult;
@@ -418,8 +427,6 @@ function isRemoteRowSelected(ctx: HandleCtx, row: RemoteAgentEntry) {
  */
 export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentHandle {
   const run = (options: Parameters<HandleCtx["runRemoteRowCommand"]>[1]) => ctx.runRemoteRowCommand(row, options);
-  /** A peer's answer opens its dialog only if nothing else did meanwhile and the row is still selected. */
-  const stillWanted = () => !ctx.dialog && isRemoteRowSelected(ctx, row);
   return {
     where: "remote",
     id: row.remote.id,
@@ -436,13 +443,12 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
     canPause: row.remote.state !== "stopped",
     pause: async () => { await run({ action: "pause" }); },
     resume: async () => { await run({ action: "resume" }); },
-    mergeCheck: async () => {
-      const output = await run({ action: "merge", checkOnly: true });
-      return stillWanted() ? output : null;
-    },
+    // A peer's answer opens its dialog only if nothing else did meanwhile and the row is still selected.
+    canOpenResult: () => !ctx.dialog && isRemoteRowSelected(ctx, row),
+    mergeCheck: () => run({ action: "merge", checkOnly: true }),
     merge: async (keep) => { await run({ action: "merge", keep }); },
     readSpawnCapability: () => ctx.runRemotePermissions(row, {}).then(
-      ({ canSpawnChildren }) => stillWanted() ? canSpawnChildren : null,
+      ({ canSpawnChildren }) => canSpawnChildren,
       (err) => {
         ctx.setNotice((err as Error).message, "error");
         return null;

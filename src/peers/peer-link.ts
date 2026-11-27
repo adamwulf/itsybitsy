@@ -42,7 +42,7 @@ import { singleLine } from "./single-line";
  * throws {@link PairProtocolError} when the stream is over its limit.
  */
 
-import { CHUNK_BYTES, IDLE_TIMEOUT_MS } from "./transfer-limits";
+import { CHUNK_BYTES, IDLE_TIMEOUT_MS, PEER_MAX_REPLY_BYTES } from "./transfer-limits";
 import type { TransferActivity } from "./transfer-activity";
 import { createHash } from "node:crypto";
 import { MAX_AGENT_DIFF_BYTES, type AgentDiff } from "./agent-diff";
@@ -59,7 +59,7 @@ import { resolveAgentIcon, type Agent, type AgentMeta, type DenialEntry, type Pe
 import { truncateToWidth } from "@mariozechner/pi-tui";
 import {
   isCollectorAlert, isSharedAgent, MAX_PEER_DENIALS, PEER_LOG_FILE_NAMES, PEER_LOG_WINDOW_LIMITS,
-  type AgentLogRead, type PeerDenials, type PeerLogFile, type PeerLogReply, type PeerLogWindow, type PeerLogWindowRequest,
+  type AgentLogRead, type AgentTextRead, type PeerDenials, type PeerLogFile, type PeerLogReply, type PeerLogWindow, type PeerLogWindowRequest,
 } from "./agent-reads";
 import { isSafeCloneRelPath } from "../clone-repo";
 import { PairProtocolError, type PairCloseInfo, type PairConnection, type PairStream } from "./pairing";
@@ -101,8 +101,10 @@ export interface RemoteNewAgentRequest {
   /** Staged attachments, numbered in `OutgoingTransfer.filesDir`. With any, the request is framed like `send`. */
   files?: AttachmentEntry[];
 }
-/** Longest reply the dialer reads (`readToEnd` limit), and the cap on the agent list. */
-export const PEER_MAX_REPLY_BYTES = 1_048_576;
+// Longest reply the dialer reads (`readToEnd` limit), and the cap on the agent
+// list. It lives in transfer-limits.ts so the host's right-pane readers
+// (agent-reads.ts) can bound their work by it without importing this module.
+export { PEER_MAX_REPLY_BYTES };
 
 /**
  * The send priority of a request stream that carries attachment bodies (a
@@ -284,16 +286,21 @@ const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(v
  * A DIFF or STATUS reply (SPEC §20.4 "Agent right-pane reads"): the text
  * cleaned with {@link cleanLines}, then measured. Both panes are top-anchored,
  * so a text over the reply cap keeps the leading whole lines that fit and
- * ends with {@link PEER_TEXT_CUT_LINE}.
+ * ends with {@link PEER_TEXT_CUT_LINE}. A text the host cut while it
+ * collected git's output loses its partial last line and ends with that
+ * line too, even when it would fit.
  */
-function encodeTopText(op: "agent-diff-text" | "agent-status", text: string): Uint8Array {
+function encodeTopText(op: "agent-diff-text" | "agent-status", { text, cut }: AgentTextRead): Uint8Array {
   const clean = cleanLines(text);
-  const reply = encodeJson({ op, text: clean });
-  if (reply.length <= PEER_MAX_REPLY_BYTES) return reply;
+  if (!cut) {
+    const reply = encodeJson({ op, text: clean });
+    if (reply.length <= PEER_MAX_REPLY_BYTES) return reply;
+  }
   // Each kept line costs its JSON text and the escaped line break after it
   // (`\n`, 2 bytes): as many bytes as its quoted JSON string.
   let remaining = PEER_MAX_REPLY_BYTES - encodeJson({ op, text: PEER_TEXT_CUT_LINE }).length;
   const lines = clean.split("\n");
+  if (cut) lines.pop();
   let kept = 0;
   while (kept < lines.length) {
     const cost = jsonBytes(lines[kept]);
@@ -1349,12 +1356,13 @@ export interface PeerResponderDeps {
   readPrompt?(repo: string, id: string): Promise<string>;
   /**
    * The right-pane reads of an agent the `agents` reply lists (agent-reads.ts):
-   * what the local DIFF and STATUS panes show, one log's size and window, and
-   * every denial in `agent.log`, as the local loaders read them. Each throws
-   * for any other agent. The op cleans and caps the result.
+   * what the local DIFF and STATUS panes show (with whether git's output was
+   * cut), one log's size and window, and every denial in `agent.log`, as the
+   * local loaders read them. Each throws for any other agent. The op cleans
+   * and caps the result.
    */
-  readDiffText?(repo: string, id: string): Promise<string>;
-  readStatus?(repo: string, id: string): Promise<string>;
+  readDiffText?(repo: string, id: string): Promise<AgentTextRead>;
+  readStatus?(repo: string, id: string): Promise<AgentTextRead>;
   readLog?(repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null): Promise<AgentLogRead>;
   readDenials?(repo: string, id: string): Promise<DenialEntry[]>;
   /** This machine's name, `ib` version and watch log files, for a `watch-log` request. Without it the request is refused. */

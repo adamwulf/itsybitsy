@@ -12,7 +12,9 @@
 
 import { parseDenials, readAgentFileWindow, readAgentLog, statAgentFileSize, type Agent, type DenialEntry, type LogWindow } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
-import { diffAgent, statusAgent } from "../ib-commands";
+import { diffAgent, diffStatusSpawnCtx, statusAgent, type DiffStatusRunner, type IbCommandResult } from "../ib-commands";
+import type { SpawnFn } from "../types";
+import { PEER_MAX_REPLY_BYTES } from "./transfer-limits";
 
 /** The closed set of log files the `agent-log` op reads. The host maps each to its file; a peer never names a path. */
 export const PEER_LOG_FILES = ["agent-log", "watchdog-log", "proxy-log"] as const;
@@ -101,16 +103,145 @@ function findSharedAgent(agents: readonly Agent[], repo: string, id: string): Ag
   return agent;
 }
 
-/** What the local DIFF pane shows, before its colors: `diffAgent`'s output, else its error, else `(no output)`. */
-export async function readAgentDiffText(agents: readonly Agent[], repo: string, id: string): Promise<string> {
-  const result = await diffAgent(findSharedAgent(agents, repo, id));
-  return result.stdout || result.stderr || "(no output)";
+/**
+ * A DIFF or STATUS read: the pane's text, and whether the output of any git
+ * command it ran was cut at the collection bound. The op ends a cut text
+ * with its cut line, after dropping the partial last line.
+ */
+export interface AgentTextRead {
+  text: string;
+  cut: boolean;
 }
 
-/** What the local STATUS pane shows: `statusAgent`'s output, else its error, else `(no output)`. */
-export async function readAgentStatusText(agents: readonly Agent[], repo: string, id: string): Promise<string> {
-  const result = await statusAgent(findSharedAgent(agents, repo, id));
-  return result.stdout || result.stderr || "(no output)";
+/** The host's deadline for a whole DIFF or STATUS read: under the requester's 30 s, so its refusal still arrives. */
+export const PEER_GIT_DEADLINE_MS = 25_000;
+
+/** The bounds of a host DIFF or STATUS read. Tests shrink them. */
+export interface GitReadBounds {
+  /** One deadline for the whole read, every git command it runs included. */
+  deadlineMs: number;
+  /** The most bytes kept of each command's stdout, and of its stderr. */
+  maxBytes: number;
+  /** Starts each git command: the local diff/status spawn runner when unset. */
+  spawn?: SpawnFn;
+}
+
+const GIT_READ_BOUNDS: GitReadBounds = { deadlineMs: PEER_GIT_DEADLINE_MS, maxBytes: PEER_MAX_REPLY_BYTES };
+
+/**
+ * The runner a host DIFF or STATUS read gives `diffAgent` or `statusAgent`
+ * (SPEC §20.4 "Agent right-pane reads"). It keeps at most `maxBytes` of each
+ * command's stdout and of its stderr: past that it stops reading, kills git
+ * and records `cut`. {@link expire} kills the running git, waits for it to
+ * exit, and makes every later command fail without starting.
+ */
+class BoundedGit {
+  cut = false;
+  expired = false;
+  private running: { stop(): void; exited: Promise<unknown> } | null = null;
+
+  constructor(private readonly maxBytes: number, private readonly spawn: SpawnFn) {}
+
+  readonly run: DiffStatusRunner = async cmd => {
+    if (this.expired) throw new Error("The read's deadline passed");
+    const proc = this.spawn(cmd, { stdout: "pipe", stderr: "pipe" });
+    const readers = [proc.stdout?.getReader(), proc.stderr?.getReader()];
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      proc.kill?.("SIGKILL");
+      for (const reader of readers) reader?.cancel().catch(() => {});
+    };
+    this.running = { stop, exited: proc.exited };
+    try {
+      const [stdout, stderr] = await Promise.all(readers.map(reader => this.collect(reader, stop)));
+      const exitCode = await proc.exited;
+      if (this.expired) throw new Error("The read's deadline passed");
+      return { stdout: stdout!.trim(), stderr: stderr!.trim(), exitCode };
+    } finally {
+      this.running = null;
+    }
+  };
+
+  /** One output stream, up to `maxBytes`: one byte more stops the command and marks the read cut. */
+  private async collect(reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> } | undefined, stop: () => void): Promise<string> {
+    if (!reader) return "";
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done || !value) break;
+      const room = this.maxBytes - size;
+      if (value.length > room) {
+        chunks.push(value.subarray(0, room));
+        this.cut = true;
+        stop();
+        break;
+      }
+      chunks.push(value);
+      size += value.length;
+    }
+    return new TextDecoder().decode(Buffer.concat(chunks));
+  }
+
+  /** The deadline: no command starts after this, and the running one is killed and reaped. */
+  async expire(): Promise<void> {
+    this.expired = true;
+    const running = this.running;
+    if (!running) return;
+    running.stop();
+    await running.exited;
+  }
+}
+
+/**
+ * `read` with a {@link BoundedGit} runner under `bounds`, as the pane's text:
+ * the output, else the error, else `(no output)`. At the deadline the running
+ * git is killed and reaped and the read refused, whatever it has so far.
+ */
+async function readBoundedGitText(what: "diff" | "status", bounds: GitReadBounds,
+  read: (run: DiffStatusRunner) => Promise<IbCommandResult>): Promise<AgentTextRead> {
+  const git = new BoundedGit(bounds.maxBytes, bounds.spawn ?? diffStatusSpawnCtx.runner);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      void git.expire().catch(() => {}).then(() => reject(new Error(`Agent ${what} took longer than ${bounds.deadlineMs / 1000} s`)));
+    }, bounds.deadlineMs);
+  });
+  deadline.catch(() => {});
+  const work = read(git.run);
+  try {
+    const result = await Promise.race([work, deadline]);
+    return { text: result.stdout || result.stderr || "(no output)", cut: git.cut };
+  } catch (err) {
+    // The command the deadline killed fails the read first: the refusal is
+    // still the deadline's, given once that git is reaped.
+    if (git.expired) await deadline;
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    // Past the deadline the read is abandoned: its own failure is not the reply.
+    work.catch(() => {});
+  }
+}
+
+/**
+ * What the local DIFF pane shows, before its colors: `diffAgent`'s output,
+ * else its error, else `(no output)`. Its git runs under `bounds`: one
+ * deadline for the read, each output kept up to the reply cap.
+ */
+export async function readAgentDiffText(agents: readonly Agent[], repo: string, id: string,
+  bounds: GitReadBounds = GIT_READ_BOUNDS): Promise<AgentTextRead> {
+  const agent = findSharedAgent(agents, repo, id);
+  return readBoundedGitText("diff", bounds, run => diffAgent(agent, { run }));
+}
+
+/** What the local STATUS pane shows: `statusAgent`'s output, else its error, else `(no output)`, its git under `bounds` as DIFF's. */
+export async function readAgentStatusText(agents: readonly Agent[], repo: string, id: string,
+  bounds: GitReadBounds = GIT_READ_BOUNDS): Promise<AgentTextRead> {
+  const agent = findSharedAgent(agents, repo, id);
+  return readBoundedGitText("status", bounds, run => statusAgent(agent, { run }));
 }
 
 /** One of the agent's logs as the local tail-log loader reads it: the file's size, and the window when asked for. */

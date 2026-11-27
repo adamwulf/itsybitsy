@@ -7,6 +7,7 @@
  * peer-link-helpers.test.ts.
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import type { Subprocess } from "bun";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,9 +16,10 @@ import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { diffAgent, statusAgent } from "../ib-commands";
 import { agentWorktree } from "../runtime-names";
 import { makeAgent } from "../test-utils";
+import type { SpawnFn, SpawnResult } from "../types";
 import {
-  MAX_PEER_DENIALS, PEER_LOG_WINDOW_LIMITS, readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText,
-  type PeerLogFile, type PeerLogWindowRequest,
+  MAX_PEER_DENIALS, PEER_GIT_DEADLINE_MS, PEER_LOG_WINDOW_LIMITS, readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText,
+  type GitReadBounds, type PeerLogFile, type PeerLogWindowRequest,
 } from "./agent-reads";
 import { irohAddonLoaderCtx } from "./iroh";
 import {
@@ -167,6 +169,79 @@ describe("DIFF and STATUS over real git repos", () => {
       expect(await requestAgentStatus(side.a, "app", "idle")).toContain("═══ No commits vs agent/mgr ═══");
     } finally { await side.close(); }
   });
+
+  /**
+   * A spawn that runs each git command, except that the `sub` subcommand
+   * (`git -C <tree> <sub> …`) runs `stand_in` instead. It records every
+   * command it was given and every stand-in process.
+   */
+  function standIn(sub: string, stand_in: string[]) {
+    const spawned: string[][] = [];
+    const procs: Subprocess[] = [];
+    const spawn: SpawnFn = cmd => {
+      spawned.push(cmd);
+      if (cmd[3] !== sub) return Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
+      const proc = Bun.spawn(stand_in, { stdout: "pipe", stderr: "pipe" });
+      procs.push(proc);
+      return proc as SpawnResult;
+    };
+    return { spawn, spawned, procs };
+  }
+
+  /** The two git reads over `[worker]`, each under `bounds`. */
+  const boundedReaders = (bounds: GitReadBounds): Partial<PeerResponderDeps> => ({
+    readDiffText: (repo, id) => readAgentDiffText([worker], repo, id, bounds),
+    readStatus: (repo, id) => readAgentStatusText([worker], repo, id, bounds),
+  });
+
+  // DIFF hangs in `git diff`; STATUS in its first `git log`, after its merge-base.
+  test.each([["agent-diff-text", "diff", "Agent diff"], ["agent-status", "log", "Agent status"]] as const)(
+    "%s past the host deadline: the running git is killed and reaped, nothing more runs, and the read is refused", async (op, sub, what) => {
+      const { spawn, spawned, procs } = standIn(sub, ["sleep", "30"]);
+      const side = serve(boundedReaders({ deadlineMs: 300, maxBytes: PEER_MAX_REPLY_BYTES, spawn }));
+      try {
+        expect(decode(await rawRequest(side.a, { op, repo: "app", id: "worker" }))).toEqual({ op: "error", reason: `${what} took longer than 0.3 s` });
+        // Reaped before the reply went out: its exit is already known.
+        expect(procs).toHaveLength(1);
+        expect(procs[0]!.signalCode).toBe("SIGKILL");
+        expect(spawned.map(cmd => cmd[3])).toEqual(["merge-base", sub]);
+        await Bun.sleep(100);
+        expect(spawned).toHaveLength(2);
+      } finally { await side.close(); }
+    });
+
+  test("the default host deadline is 25 s, under the requester's 30 s", () => {
+    expect(PEER_GIT_DEADLINE_MS).toBe(25_000);
+  });
+
+  test("DIFF output past a small bound: collection stops there and kills git, the partial line is dropped, the cut line ends it", async () => {
+    // `yes` never ends: only the bound stops the read.
+    const { spawn, procs } = standIn("diff", ["yes", "+line"]);
+    const side = serve(boundedReaders({ deadlineMs: 10_000, maxBytes: 1000, spawn }));
+    try {
+      // 1000 bytes are 166 whole `+line` lines and the partial `+lin`. The text fits the reply, and is still cut.
+      expect(await requestAgentDiffText(side.a, "app", "worker")).toBe([...Array<string>(166).fill("+line"), PEER_TEXT_CUT_LINE].join("\n"));
+      expect(procs).toHaveLength(1);
+      expect(procs[0]!.signalCode).toBe("SIGKILL");
+    } finally { await side.close(); }
+  });
+
+  test.each([["agent-diff-text", "diff"], ["agent-status", "log"]] as const)(
+    "%s output past the default bound: the reply fits, every kept line is whole, the cut line ends it", async (op, sub) => {
+      const { spawn, procs } = standIn(sub, ["yes", "+line"]);
+      const side = serve(boundedReaders({ deadlineMs: 10_000, maxBytes: PEER_MAX_REPLY_BYTES, spawn }));
+      try {
+        const bytes = await rawRequest(side.a, { op, repo: "app", id: "worker" });
+        expect(bytes.length).toBeLessThanOrEqual(PEER_MAX_REPLY_BYTES);
+        const shown: string[] = decode(bytes).text.split("\n");
+        expect(shown.at(-1)).toBe(PEER_TEXT_CUT_LINE);
+        const output = shown.filter(line => line.startsWith("+"));
+        expect(output.length).toBeGreaterThan(100_000);
+        expect(output.every(line => line === "+line")).toBe(true);
+        expect(procs.length).toBeGreaterThan(0);
+        expect(procs.every(proc => proc.signalCode === "SIGKILL")).toBe(true);
+      } finally { await side.close(); }
+    });
 });
 
 describe("which agent a read names", () => {
@@ -443,7 +518,7 @@ describe("DIFF and STATUS caps", () => {
   test.each(["agent-diff-text", "agent-status"] as const)("%s over the reply cap keeps its leading whole lines and ends with the cut line", async op => {
     const lines = Array.from({ length: 12_000 }, (_, i) => `+${String(i).padStart(5, "0")} ${"\"".repeat(50)}`);
     const text = lines.join("\n");
-    const side = serve({ readDiffText: async () => text, readStatus: async () => text });
+    const side = serve({ readDiffText: async () => ({ text, cut: false }), readStatus: async () => ({ text, cut: false }) });
     try {
       const bytes = await rawRequest(side.a, { op, repo: "app", id: "worker" });
       expect(bytes.length).toBeLessThanOrEqual(PEER_MAX_REPLY_BYTES);
@@ -458,14 +533,14 @@ describe("DIFF and STATUS caps", () => {
 
   test("an oversized line ends the kept text: nothing after it is shown, even what would fit", async () => {
     const text = ["diff --git a/min.js b/min.js", `+${"x".repeat(PEER_MAX_REPLY_BYTES)}`, "+short"].join("\n");
-    const side = serve({ readDiffText: async () => text });
+    const side = serve({ readDiffText: async () => ({ text, cut: false }) });
     try {
       expect(await requestAgentDiffText(side.a, "app", "worker")).toBe(`diff --git a/min.js b/min.js\n${PEER_TEXT_CUT_LINE}`);
     } finally { await side.close(); }
   });
 
   test("the text is cleaned on the host: line breaks kept, tabs expanded, other control and format characters dropped", async () => {
-    const side = serve({ readStatus: async () => "Agent: w\r\n\tcommit \x1b[1mbold\x1b[0m‮\x07\nlast" });
+    const side = serve({ readStatus: async () => ({ text: "Agent: w\r\n\tcommit \x1b[1mbold\x1b[0m‮\x07\nlast", cut: false }) });
     try {
       expect(decode(await rawRequest(side.a, { op: "agent-status", repo: "app", id: "worker" })))
         .toEqual({ op: "agent-status", text: "Agent: w\n   commit [1mbold[0m\nlast" });

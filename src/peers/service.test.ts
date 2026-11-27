@@ -919,7 +919,7 @@ describe("PeerService at boot", () => {
       void serveTrustedConnection(link.b, {
         setTimer: createFakeClock().setTimer, peerName: async () => "paired",
         snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }), log() {},
-        readDiffText: async () => "the diff", readStatus: async () => "the status",
+        readDiffText: async () => ({ text: "the diff", cut: false }), readStatus: async () => ({ text: "the status", cut: false }),
         readLog: async () => ({ size: 12, window: null }), readDenials: async () => [],
       });
       return serviceConnection(link.a, PEER_ALPN);

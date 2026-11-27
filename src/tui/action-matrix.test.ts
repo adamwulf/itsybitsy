@@ -851,3 +851,255 @@ describe("action matrix: the contextual exceptions", () => {
     }
   });
 });
+
+// --- 4. A local and a remote agent with the same id ---
+
+const OK = { ok: true, exitCode: 0, stdout: "", stderr: "" };
+
+/**
+ * `worker-abc` twice: on this machine in the registered repo `itsybitsy`, and
+ * on Laptop B in its repo of the same registry name, each with a question.
+ */
+function twinsFixture() {
+  const d = makeDashboard();
+  const local = makeAgent({ id: "worker-abc", repoPath: "/repos/itsybitsy", repoName: "itsybitsy" });
+  local.state = "running";
+  local.meta.tmux_session = "itsybitsy-abcdef01-worker-abc";
+  d.setRepos([{ name: "itsybitsy", path: "/repos/itsybitsy" }]);
+  d.onUpdate([local], [makeFlatRepoHeader("itsybitsy", "/repos/itsybitsy", true), makeFlatAgent(local, { connector: "└── " })], [
+    { id: "q-local", agent: "worker-abc", question: "Local asks?", timestamp: "2026-11-24T09:00:00Z", status: "pending", repoPath: "/repos/itsybitsy" },
+  ]);
+  const service = new FakePeerService([laptopB("itsybitsy", [remote("worker-abc", "itsybitsy")], [asked("worker-abc", "itsybitsy")])]);
+  d.setPeerService(service);
+  d.diffTool = "diff-tool";
+  const selectLocal = () => selectWhere(d, "the local worker-abc", () => d.agentTree.selectedAgent === local);
+  const selectRemote = () => selectWhere(d, "Laptop B's worker-abc",
+    () => d.remoteSelection?.kind === "remote-agent" && d.remoteSelection.remote.id === "worker-abc");
+  return { d, service, local, selectLocal, selectRemote };
+}
+
+/**
+ * Spy both sides of the type boundary: what a local handle calls (ib-commands,
+ * agent-permissions, the staged send, Ghostty) and what a remote handle calls
+ * (the dashboard's peer requests, the peer service's diff, the remote
+ * terminal). `take()` returns the calls since the last take, in order, with
+ * their arguments named: an Agent by its id and repo path, a remote row by
+ * its peer, repo and id.
+ */
+function spyBoundary(d: DashboardComponent, service: FakePeerService) {
+  const log: [string, unknown[]][] = [];
+  const named = (arg: unknown): unknown => {
+    if (arg instanceof AbortController) return "an AbortController";
+    if (typeof arg !== "object" || arg === null) return arg;
+    if ("meta" in arg && "repoPath" in arg) return `agent ${(arg as Agent).id} in ${(arg as Agent).repoPath}`;
+    if ("kind" in arg && arg.kind === "remote-agent" && "remote" in arg) {
+      const row = arg as unknown as { peerName: string; remote: RemoteAgent };
+      return `${row.peerName}'s row ${row.remote.repoRegistryName}/${row.remote.id}`;
+    }
+    if (Object.values(arg).some((value) => typeof value === "function")) return "callbacks";
+    return arg;
+  };
+  /** `reply`, logging the call under `name` first. */
+  const recorded = <A extends unknown[], R>(name: string, reply: (...args: A) => R) => (...args: A): R => {
+    log.push([name, args.map(named)]);
+    return reply(...args);
+  };
+  setStagedSenderForTests(recorded("sendStagedMessage", async () => OK));
+  const spies: AnySpy[] = [
+    // A local handle's side.
+    spyOn(ibCommands, "retireAgent").mockImplementation(recorded("retireAgent", async () => OK)),
+    spyOn(ibCommands, "mergeCheckAgent").mockImplementation(recorded("mergeCheckAgent", async () => ({ ...OK, stdout: "ok to merge" }))),
+    spyOn(ibCommands, "mergeAgent").mockImplementation(recorded("mergeAgent", async () => OK)),
+    spyOn(ibCommands, "pauseAgent").mockImplementation(recorded("pauseAgent", async () => OK)),
+    spyOn(ibCommands, "resumeAgent").mockImplementation(recorded("resumeAgent", async () => OK)),
+    spyOn(ibCommands, "acknowledgeQuestion").mockImplementation(recorded("acknowledgeQuestion", async () => OK)),
+    spyOn(agentPermissions, "effectiveSpawnCapability").mockImplementation(recorded("effectiveSpawnCapability", async () => true)),
+    spyOn(agentPermissions, "grantAgentPermission").mockImplementation(recorded("grantAgentPermission", async () => ({ ok: true as const }))),
+    spyOn(ghostty, "openInGhostty").mockImplementation(recorded("openInGhostty", async () => ({ ok: true, message: "Opened in Ghostty" }))),
+    // A remote handle's side.
+    spyOn(d, "runRemoteRowCommand").mockImplementation(recorded("runRemoteRowCommand",
+      async (_row: unknown, options: { checkOnly?: boolean }) => options.checkOnly ? "ready to merge" : "")),
+    spyOn(d, "runRemotePermissions").mockImplementation(recorded("runRemotePermissions", async () => ({ canSpawnChildren: true }))),
+    spyOn(d, "submitRemoteMessage").mockImplementation(recorded("submitRemoteMessage", async () => true)),
+    spyOn(d, "acknowledgePeerQuestion").mockImplementation(recorded("acknowledgePeerQuestion", async () => {})),
+    spyOn(service, "fetchAgentDiff").mockImplementation(recorded("fetchAgentDiff", async () => {
+      throw new Error("No changes to show — diff is empty");
+    })),
+    spyOn(terminalWindow, "openRemoteTerminal").mockImplementation(recorded("openRemoteTerminal",
+      async () => ({ ok: true, message: "Opened Laptop B/itsybitsy/worker-abc" }))),
+  ];
+  return {
+    take: (): [string, unknown[]][] => log.splice(0),
+    restore() {
+      for (const spy of spies) spy.mockRestore();
+      resetStagedSenderForTests();
+    },
+  };
+}
+
+describe("action matrix: a local and a remote agent with the same id never reach each other's handle", () => {
+  const LOCAL = "agent worker-abc in /repos/itsybitsy";
+  const ROW = "Laptop B's row itsybitsy/worker-abc";
+
+  /** Press `key`, wait for the dialog of `type`, and return it. */
+  async function dialogFor<T extends NonNullable<DashboardComponent["dialog"]>["type"]>(d: DashboardComponent, key: string, type: T) {
+    d.handleInput(key);
+    await waitFor(() => d.dialog?.type === type, { message: `the ${type} dialog after ${key}` });
+    return assertDialog(d.dialog, type);
+  }
+
+  /** Wait for the in-flight actions, then for `notice`. */
+  async function noticed(d: DashboardComponent, notice: string) {
+    await d.flushPendingActions();
+    await waitFor(() => d.notice === notice, { message: `the notice ${JSON.stringify(notice)} (now ${JSON.stringify(d.notice)})` });
+  }
+
+  for (const where of ["local", "remote"] as const) {
+    const local = where === "local";
+    const who = local ? LOCAL : ROW;
+    const label = local ? "worker-abc" : "Laptop B/itsybitsy/worker-abc";
+
+    test(`the ${where} worker-abc: x m P R b s o C . reach only its ${local ? "ib-commands and local paths" : "peer calls"}, named ${label}`, async () => {
+      const f = twinsFixture();
+      const d = f.d;
+      if (local) f.selectLocal();
+      else f.selectRemote();
+      const boundary = spyBoundary(d, f.service);
+      try {
+        // x: the retire confirm, then the retire.
+        const retire = await dialogFor(d, "x", "confirm");
+        expect(retire.prompt).toBe(`Retire agent ${label}?`);
+        retire.onYes();
+        await d.flushPendingActions();
+        expect(boundary.take()).toEqual(local ? [["retireAgent", [LOCAL]]] : [["runRemoteRowCommand", [ROW, { action: "retire" }]]]);
+        if (local) expect(d.notice).toBe("Retired worker-abc");
+
+        // m: the merge check, its confirm, then the merge.
+        const merge = await dialogFor(d, "m", "confirm");
+        expect(merge.prompt).toBe(`Merge ${label}?\n${local ? "ok to merge" : "ready to merge"}`);
+        expect(boundary.take()).toEqual(local ? [["mergeCheckAgent", [LOCAL]]] : [["runRemoteRowCommand", [ROW, { action: "merge", checkOnly: true }]]]);
+        merge.onYes();
+        await d.flushPendingActions();
+        expect(boundary.take()).toEqual(local
+          ? [["mergeAgent", [LOCAL, "/repos/itsybitsy", { keep: false }]]]
+          : [["runRemoteRowCommand", [ROW, { action: "merge", keep: false }]]]);
+        if (local) expect(d.notice).toBe("Merged worker-abc");
+
+        // P: the pause confirm, then the pause.
+        const pause = await dialogFor(d, "P", "confirm");
+        expect(pause.prompt).toBe(`Pause agent ${label}?`);
+        pause.onYes();
+        await d.flushPendingActions();
+        expect(boundary.take()).toEqual(local ? [["pauseAgent", [LOCAL]]] : [["runRemoteRowCommand", [ROW, { action: "pause" }]]]);
+        if (local) expect(d.notice).toBe("Paused worker-abc");
+
+        // R: the resume.
+        d.handleInput("R");
+        await d.flushPendingActions();
+        expect(boundary.take()).toEqual(local ? [["resumeAgent", [LOCAL]]] : [["runRemoteRowCommand", [ROW, { action: "resume" }]]]);
+        if (local) expect(d.notice).toBe("Resumed worker-abc");
+
+        // b: read the spawn capability, then add an allow entry.
+        const permission = await dialogFor(d, "b", "add-permission");
+        expect(permission.prompt).toBe(`Add permission to ${label}:`);
+        expect(boundary.take()).toEqual(local ? [["effectiveSpawnCapability", [LOCAL]]] : [["runRemotePermissions", [ROW, {}]]]);
+        permission.onSubmit("Read");
+        await noticed(d, `Added Read to ${label} allow list`);
+        expect(boundary.take()).toEqual(local ? [["grantAgentPermission", [LOCAL, "Read"]]] : [["runRemotePermissions", [ROW, { allow: "Read" }]]]);
+
+        // s: the send dialog, then the send.
+        const send = await dialogFor(d, "s", "textarea");
+        expect(send.prompt).toBe(`Send message to ${local ? "worker-abc" : "Laptop B/worker-abc"}:`);
+        // [Send Esc] and send-to-all reach only a local agent.
+        expect([send.onSendEsc !== undefined, send.sendAll !== undefined]).toEqual([local, local]);
+        send.onSubmit("hello");
+        await d.flushPendingActions();
+        await waitFor(() => d.dialog === null, { message: "the send dialog to close" });
+        expect(boundary.take()).toEqual(local
+          ? [["sendStagedMessage", [LOCAL, "hello", { cwd: "/", attachmentBaseDir: "/repos/itsybitsy" }]]]
+          : [["submitRemoteMessage", [ROW, "hello", "an AbortController", "callbacks"]]]);
+        if (local) expect(d.notice).toBe("Sent to worker-abc");
+
+        // o: the worktree, or a copy of the diff from Laptop B.
+        d.handleInput("o");
+        await noticed(d, local ? "Worktree no longer exists — agent may have been merged" : "No changes to show — diff is empty");
+        expect(boundary.take()).toEqual(local ? [] : [["fetchAgentDiff", [PEER_B, "itsybitsy", "worker-abc"]]]);
+
+        // C: its tmux session in Ghostty, or a terminal on Laptop B's.
+        d.handleInput("C");
+        await noticed(d, local ? "Opened in Ghostty" : "Opened Laptop B/itsybitsy/worker-abc");
+        expect(boundary.take()).toEqual(local
+          ? [["openInGhostty", ["itsybitsy-abcdef01-worker-abc"]]]
+          : [["openRemoteTerminal", [{ peerId: PEER_B, peerName: "Laptop B", repo: "itsybitsy", agent: "worker-abc" }]]]);
+
+        // .: favorite it by its own fully qualified id.
+        d.handleInput(".");
+        expect(d.notice).toBe("Favorited worker-abc");
+        expect([...d.agentTree.favoriteAgentIds]).toEqual([local ? "studio/itsybitsy/worker-abc" : "Laptop B/itsybitsy/worker-abc"]);
+        expect(boundary.take()).toEqual([]);
+      } finally {
+        boundary.restore();
+      }
+    });
+
+    test(`the ${where} worker-abc: QUESTIONS lists only its question, and g, Enter and Esc stay on it`, async () => {
+      const f = twinsFixture();
+      const d = f.d;
+      if (local) f.selectLocal();
+      else f.selectRemote();
+      const selection = selectionOf(d);
+      const boundary = spyBoundary(d, f.service);
+      try {
+        d.handleInput("q");
+        expect(d.rightPane.filteredQuestions.map((q) => q.id)).toEqual([local ? "q-local" : "q-worker-abc"]);
+
+        // g: select the agent that asked, which is this one, not its twin.
+        d.handleInput("g");
+        expect(selectionOf(d)).toBe(selection);
+        expect(d.currentMode).toBe("AGENT LOG");
+        expect(d.agentTree.selectedAgent).toBe(local ? f.local : null);
+
+        // Enter: answer it through this agent's send, then acknowledge it where it was asked.
+        d.handleInput("q");
+        const answer = await dialogFor(d, "\r", "textarea");
+        expect(answer.prompt).toBe(`Answer ${local ? "worker-abc" : "Laptop B/worker-abc"}'s question:`);
+        answer.onSubmit("yes");
+        await waitFor(() => d.dialog === null, { message: "the answer dialog to close" });
+        await d.flushPendingActions();
+        expect(boundary.take()).toEqual(local
+          ? [["sendStagedMessage", [LOCAL, "yes", { cwd: "/", attachmentBaseDir: "/repos/itsybitsy" }]], ["acknowledgeQuestion", ["/repos/itsybitsy", "q-local"]]]
+          : [["submitRemoteMessage", [ROW, "yes", "an AbortController", "callbacks"]], ["acknowledgePeerQuestion", [{ id: PEER_B, name: "Laptop B", repo: "itsybitsy" }, "q-worker-abc"]]]);
+
+        // Esc: acknowledge it where it was asked.
+        d.handleInput("\x1b");
+        await noticed(d, `Acknowledged ${local ? "q-local" : "q-worker-abc"}`);
+        expect(boundary.take()).toEqual(local
+          ? [["acknowledgeQuestion", ["/repos/itsybitsy", "q-local"]]]
+          : [["acknowledgePeerQuestion", [{ id: PEER_B, name: "Laptop B", repo: "itsybitsy" }, "q-worker-abc"]]]);
+        expect(selectionOf(d)).toBe(selection);
+      } finally {
+        boundary.restore();
+      }
+    });
+  }
+
+  test("with no agent selected, g on each twin's question selects that twin's row", () => {
+    const f = twinsFixture();
+    const d = f.d;
+    const goTo = (questionId: string) => {
+      d.agentTree.deselect();
+      d.syncSelectedAgent();
+      d.handleInput("q");
+      const questions = d.rightPane.filteredQuestions;
+      expect(questions.map((q) => q.id).sort()).toEqual(["q-local", "q-worker-abc"]);
+      d.rightPane.questionsSelectedIndex = questions.findIndex((q) => q.id === questionId);
+      d.handleInput("g");
+      return selectionOf(d);
+    };
+    expect(goTo("q-worker-abc")).toBe("agents:remote-agent:Laptop B/itsybitsy/worker-abc");
+    expect(d.agentTree.selectedAgent).toBeNull();
+    expect(goTo("q-local")).toBe("agents:agent:worker-abc");
+    expect(d.agentTree.selectedAgent).toBe(f.local);
+    expect(d.remoteSelection).toBeNull();
+  });
+});

@@ -3368,6 +3368,44 @@ describe("nukeAgent (native)", () => {
     expect(result.ok).toBe(true);
     expect(result.stdout).toContain("Nuked 0 agent(s)");
   });
+
+  // The dashboard draws manager cycles and self-managed agents (SPEC §20.5),
+  // so `!` can reach one; the descendant walk must end there.
+  /** One agent dir per `[id, manager]`, each a non-worker with its own tmux session. */
+  async function writeManagers(managers: [string, string | null][]): Promise<void> {
+    for (const [id, manager] of managers) {
+      const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+      await mkdir(agentDir, { recursive: true });
+      await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, tmux_session: `tmux-${id}`, manager, worker: false }));
+    }
+  }
+  const metaExists = (id: string) => Bun.file(join(tempDir, ".itsybitsy", "agents", id, "meta.json")).exists();
+
+  test("nuking a manager-cycle member ends and tears down the whole cycle and the agents beneath it, once each", async () => {
+    await writeManagers([
+      ["agent-a", "agent-b"], ["agent-b", "agent-c"], ["agent-c", "agent-a"],
+      ["agent-c-worker", "agent-c"], ["agent-bystander", null],
+    ]);
+
+    const result = await nukeAgent(makeAgent("agent-a", tempDir));
+
+    expect(result.ok).toBe(true);
+    expect(result.stdout).toContain("Nuked 4 agent(s)");
+    for (const id of ["agent-a", "agent-b", "agent-c", "agent-c-worker"]) expect(await metaExists(id)).toBe(false);
+    expect(await metaExists("agent-bystander")).toBe(true);
+  });
+
+  test("nuking a self-managed agent ends and tears down it and its children, once each", async () => {
+    await writeManagers([["agent-self", "agent-self"], ["agent-kid", "agent-self"], ["agent-bystander", null]]);
+
+    const result = await nukeAgent(makeAgent("agent-self", tempDir));
+
+    expect(result.ok).toBe(true);
+    expect(result.stdout).toContain("Nuked 2 agent(s)");
+    expect(await metaExists("agent-self")).toBe(false);
+    expect(await metaExists("agent-kid")).toBe(false);
+    expect(await metaExists("agent-bystander")).toBe(true);
+  });
 });
 
 describe("nukeAllAgents (native)", () => {
@@ -14481,6 +14519,49 @@ describe("reassignAgent (native)", () => {
     const selfMsg = messages.find(m => m.includes("You've been reassigned"));
     expect(selfMsg).toBeDefined();
     expect(selfMsg!).toContain("from agent-old to (none)");
+  });
+
+  // The dashboard draws manager cycles and self-managed agents (SPEC §20.5),
+  // so `r` can reach one; the circular-dependency walk must end there.
+  /** One agent dir per `[id, manager]`. */
+  async function writeManagers(managers: [string, string | null][]): Promise<void> {
+    for (const [id, manager] of managers) {
+      const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+      await mkdir(agentDir, { recursive: true });
+      await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, manager, tmux_session: `tmux-${id}` }));
+    }
+  }
+  const managerOnDisk = async (id: string) =>
+    (await Bun.file(join(tempDir, ".itsybitsy", "agents", id, "meta.json")).json()).manager;
+
+  test("reassigning a manager-cycle member to another member reports the circular dependency and leaves meta.json alone", async () => {
+    // a names b, b names c, c names a: every member is a descendant of every other.
+    await writeManagers([["agent-a", "agent-b"], ["agent-b", "agent-c"], ["agent-c", "agent-a"]]);
+
+    const result = await reassignAgent(makeAgent("agent-a", tempDir), "agent-c");
+
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toBe("Circular dependency: 'agent-c' is a descendant of 'agent-a'");
+    expect(await managerOnDisk("agent-a")).toBe("agent-b");
+  });
+
+  test("reassigning a self-managed agent to another agent ends and writes the new manager", async () => {
+    await writeManagers([["agent-self", "agent-self"], ["agent-kid", "agent-self"], ["agent-mgr", null]]);
+
+    const result = await reassignAgent(makeAgent("agent-self", tempDir), "agent-mgr");
+
+    expect(result.ok).toBe(true);
+    expect(await managerOnDisk("agent-self")).toBe("agent-mgr");
+  });
+
+  test("reassigning a self-managed agent to its own child reports the circular dependency", async () => {
+    await writeManagers([["agent-self", "agent-self"], ["agent-kid", "agent-self"]]);
+
+    const result = await reassignAgent(makeAgent("agent-self", tempDir), "agent-kid");
+
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toBe("Circular dependency: 'agent-kid' is a descendant of 'agent-self'");
+    expect(await managerOnDisk("agent-self")).toBe("agent-self");
   });
 });
 

@@ -601,6 +601,68 @@ describe("agent-lifecycle", () => {
       expect(result).toEqual(["nonexistent"]);
       await rm(dir, { recursive: true, force: true });
     });
+
+    // meta.manager can form a cycle or name the agent itself; the dashboard
+    // draws those agents (SPEC §20.5), so `!` and `r` reach this walk.
+    /** An agents dir holding one meta.json per `[id, manager]`. */
+    async function agentsDirWith(managers: [string, string | null][]): Promise<{ dir: string; agentsDir: string }> {
+      const dir = await makeTempDir();
+      const agentsDir = join(dir, "agents");
+      for (const [id, manager] of managers) {
+        await mkdir(join(agentsDir, id), { recursive: true });
+        await Bun.write(join(agentsDir, id, "meta.json"), JSON.stringify({ id, manager }));
+      }
+      return { dir, agentsDir };
+    }
+
+    test("a two-agent manager cycle ends and lists both agents once, the manager first", async () => {
+      const { dir, agentsDir } = await agentsDirWith([["agent-a", "agent-b"], ["agent-b", "agent-a"]]);
+      try {
+        expect(await getDescendantsRecursive(agentsDir, "agent-a")).toEqual(["agent-a", "agent-b"]);
+        expect(await getDescendantsRecursive(agentsDir, "agent-b")).toEqual(["agent-b", "agent-a"]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("a three-agent manager cycle ends from each member and lists every member once, the manager first", async () => {
+      // a names b, b names c, c names a: a manages c, c manages b, b manages a.
+      const { dir, agentsDir } = await agentsDirWith([
+        ["agent-a", "agent-b"], ["agent-b", "agent-c"], ["agent-c", "agent-a"],
+      ]);
+      try {
+        expect(await getDescendantsRecursive(agentsDir, "agent-a")).toEqual(["agent-a", "agent-c", "agent-b"]);
+        expect(await getDescendantsRecursive(agentsDir, "agent-b")).toEqual(["agent-b", "agent-a", "agent-c"]);
+        expect(await getDescendantsRecursive(agentsDir, "agent-c")).toEqual(["agent-c", "agent-b", "agent-a"]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("a manager cycle's walk reaches the agents beneath every member, each once", async () => {
+      const { dir, agentsDir } = await agentsDirWith([
+        ["agent-a", "agent-b"], ["agent-b", "agent-a"], ["agent-a-worker", "agent-a"], ["agent-b-worker", "agent-b"],
+      ]);
+      try {
+        const result = await getDescendantsRecursive(agentsDir, "agent-a");
+        expect(result[0]).toBe("agent-a");
+        expect([...result].sort()).toEqual(["agent-a", "agent-a-worker", "agent-b", "agent-b-worker"]);
+        // agent-b-worker is reached through agent-b.
+        expect(result.indexOf("agent-b-worker")).toBeGreaterThan(result.indexOf("agent-b"));
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("a self-managed agent ends and lists itself once, then its children", async () => {
+      const { dir, agentsDir } = await agentsDirWith([["agent-self", "agent-self"], ["agent-kid", "agent-self"]]);
+      try {
+        expect(await getDescendantsRecursive(agentsDir, "agent-self")).toEqual(["agent-self", "agent-kid"]);
+        expect(await getDescendantsRecursive(agentsDir, "agent-kid")).toEqual(["agent-kid"]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
   });
 
   // ── isRunningAsAgent ───────────────────────────────────────────────────

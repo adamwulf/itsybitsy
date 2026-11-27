@@ -2191,6 +2191,19 @@ export class DashboardComponent implements Component {
   }
 
   /**
+   * [Send Esc] on a remote agent (SPEC §20.4 "Remote Esc"): Escape to its
+   * session on its machine. Pending like a lifecycle command, and refused
+   * under the startup caller's denial as a remote send is.
+   */
+  runRemoteEsc(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<void> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote Esc is unavailable",
+      denial: remoteSendDenial,
+      action: "send-esc",
+    }, (service, { id, repo }) => service.sendRemoteEsc(row.peerId, repo, id));
+  }
+
+  /**
    * Send `text` from an inline input field to a local agent: when `text` names
    * files, the path dialog asks which to copy as attachments first; then
    * `sendStagedMessage` sends it and the result shows as a notice. Resolves

@@ -155,6 +155,8 @@ export interface ActionCtx {
   runRemoteRowCommand(row: Extract<RemoteEntry, { kind: "remote-agent" }>, options: Pick<import("../peers/remote-lifecycle").RemoteLifecycleRequest, "action" | "checkOnly" | "keep">): Promise<string>;
   /** `b` on a remote agent: read (no change) or change its permissions on its machine (SPEC §20.4). */
   runRemotePermissions(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: Pick<import("../peers/remote-permissions").RemotePermissionRequest, "allow" | "canSpawnChildren">): Promise<import("../peers/remote-permissions").RemotePermissionOutcome>;
+  /** [Send Esc] on a remote agent: send Escape to its session on its machine (SPEC §20.4 "Remote Esc"). */
+  runRemoteEsc(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<void>;
   /** Acknowledge a peer question on its machine (SPEC §20.5); it leaves the list at once. */
   acknowledgePeerQuestion(peer: NonNullable<PendingQuestion["peer"]>, id: string): Promise<void>;
   agentTree: {
@@ -1389,7 +1391,11 @@ export function handleSend(ctx: ActionCtx) {
   // A remote agent or peer coordinator (SPEC §20.5); a remote-only header takes no message.
   const remote = selectedRemoteRow(ctx);
   if (remote) {
-    if (remote.recipient) showSendDialog(ctx, { title: `Send message to ${remote.recipient.sendLabel}:`, send: remote.recipient.send });
+    if (remote.recipient) {
+      // [Send Esc] on a remote agent (SPEC §20.4 "Remote Esc"); a peer coordinator's recipient has none.
+      const { sendLabel, send, sendEsc } = remote.recipient;
+      showSendDialog(ctx, { title: `Send message to ${sendLabel}:`, send, sendEsc });
+    }
     return;
   }
   // §17.3a: team-target branch — when the Teams tree OWNS THE ACTIVE

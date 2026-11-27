@@ -27,6 +27,7 @@ import type { Agent, PendingQuestion } from "../agents";
 import { makeAgent, makeFlatAgent, makeFlatRepoHeader, makeFlatSystemCoordinator, makeSpawnResult, waitFor } from "../test-utils";
 import { DashboardComponent, usageFetchCtx } from "./dashboard";
 import { spawnCtx as tmuxPollerSpawnCtx } from "../tmux-poller";
+import * as tmuxPoller from "../tmux-poller";
 import { gitStatusSpawnCtx } from "../git-status";
 import { setUserHome, resetUserHome } from "../home";
 import { setLayoutPath, cancelPendingSave } from "./layout";
@@ -122,6 +123,7 @@ class FakePeerService implements PeersDialogService {
   runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
   acknowledgeRemoteQuestion: PeersDialogService["acknowledgeRemoteQuestion"] = async () => {};
   remotePermissions: PeersDialogService["remotePermissions"] = async () => { throw new Error("Unexpected permissions request"); };
+  sendRemoteEsc: PeersDialogService["sendRemoteEsc"] = async () => { throw new Error("Unexpected Esc request"); };
   startRemoteAgent: PeersDialogService["startRemoteAgent"] = async () => { throw new Error("Unexpected remote start"); };
   state: PeerServiceView;
   constructor(links: PeerLinkState[]) {
@@ -923,10 +925,12 @@ function spyBoundary(d: DashboardComponent, service: FakePeerService) {
     spyOn(agentPermissions, "effectiveSpawnCapability").mockImplementation(recorded("effectiveSpawnCapability", async () => true)),
     spyOn(agentPermissions, "grantAgentPermission").mockImplementation(recorded("grantAgentPermission", async () => ({ ok: true as const }))),
     spyOn(ghostty, "openInGhostty").mockImplementation(recorded("openInGhostty", async () => ({ ok: true, message: "Opened in Ghostty" }))),
+    spyOn(tmuxPoller, "sendTmuxEscape").mockImplementation(recorded("sendTmuxEscape", async () => true)),
     // A remote handle's side.
     spyOn(d, "runRemoteRowCommand").mockImplementation(recorded("runRemoteRowCommand",
       async (_row: unknown, options: { checkOnly?: boolean }) => options.checkOnly ? "ready to merge" : "")),
     spyOn(d, "runRemotePermissions").mockImplementation(recorded("runRemotePermissions", async () => ({ canSpawnChildren: true }))),
+    spyOn(d, "runRemoteEsc").mockImplementation(recorded("runRemoteEsc", async () => {})),
     spyOn(d, "submitRemoteMessage").mockImplementation(recorded("submitRemoteMessage", async () => true)),
     spyOn(d, "acknowledgePeerQuestion").mockImplementation(recorded("acknowledgePeerQuestion", async () => {})),
     spyOn(service, "fetchAgentDiff").mockImplementation(recorded("fetchAgentDiff", async () => {
@@ -1017,8 +1021,8 @@ describe("action matrix: a local and a remote agent with the same id never reach
         // s: the send dialog, then the send.
         const send = await dialogFor(d, "s", "textarea");
         expect(send.prompt).toBe(`Send message to ${local ? "worker-abc" : "Laptop B/worker-abc"}:`);
-        // [Send Esc] and the `To:` target field reach only a local agent.
-        expect([send.onSendEsc !== undefined, send.target !== undefined]).toEqual([local, local]);
+        // Both have [Send Esc] (SPEC §20.4 "Remote Esc"); the `To:` target field reaches only a local agent.
+        expect([send.onSendEsc !== undefined, send.target !== undefined]).toEqual([true, local]);
         send.onSubmit("hello");
         await d.flushPendingActions();
         await waitFor(() => d.dialog === null, { message: "the send dialog to close" });
@@ -1026,6 +1030,13 @@ describe("action matrix: a local and a remote agent with the same id never reach
           ? [["sendStagedMessage", [LOCAL, "hello", { cwd: "/", attachmentBaseDir: "/repos/itsybitsy" }]]]
           : [["submitRemoteMessage", [ROW, "hello", "an AbortController", "callbacks"]]]);
         if (local) expect(d.notice).toBe("Sent to worker-abc");
+
+        // s, then [Send Esc]: the local agent's session, or its machine.
+        const esc = await dialogFor(d, "s", "textarea");
+        esc.onSendEsc!();
+        expect(d.dialog).toBeNull();
+        await noticed(d, `Sent Esc to ${local ? "worker-abc" : "Laptop B/worker-abc"}`);
+        expect(boundary.take()).toEqual(local ? [["sendTmuxEscape", ["itsybitsy-abcdef01-worker-abc"]]] : [["runRemoteEsc", [ROW]]]);
 
         // o: the worktree, or a copy of the diff from Laptop B.
         d.handleInput("o");

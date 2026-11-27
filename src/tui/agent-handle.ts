@@ -58,7 +58,7 @@ export type RemoteRepoHeaderEntry = Extract<RemoteEntry, { kind: "remote-repo-he
 export type HandleCtx = Pick<ActionCtx,
   | "agentTree" | "remoteSelection" | "repos" | "peerService" | "dialog" | "tui"
   | "setNotice" | "showDialog" | "closeDialog" | "executeAndRefresh"
-  | "submitRemoteMessage" | "runRemoteRowCommand" | "runRemotePermissions" | "acknowledgePeerQuestion">;
+  | "submitRemoteMessage" | "runRemoteRowCommand" | "runRemotePermissions" | "runRemoteEsc" | "acknowledgePeerQuestion">;
 
 /**
  * How a send drives the frozen dialog that started it (plan Phase 5). A local
@@ -90,7 +90,11 @@ export interface MessageRecipient {
    * frozen until the returned promise settles.
    */
   send(text: string, controls: SendDialogControls): Promise<unknown>;
-  /** [Send Esc]: close the dialog and send Esc to the agent's session. A local agent's only: it does not reach a peer. */
+  /**
+   * [Send Esc]: close the dialog and send Esc to the agent's session, on
+   * this machine or, for a remote agent, on its own (SPEC §20.4 "Remote
+   * Esc"). A peer's system coordinator has none.
+   */
   readonly sendEsc?: () => void;
 }
 
@@ -242,8 +246,9 @@ function sendRemote(ctx: HandleCtx, remote: RemoteMessageEntry, text: string, co
 
 /**
  * A remote row the send dialog sends to (SPEC §20.5): `Send message to
- * <peer>/<target>:`, with no send-to-all toggle and no [Send Esc], since
- * neither reaches a peer. The remote send shows its own notices.
+ * <peer>/<target>:`, with no send-to-all toggle. A remote agent's handle adds
+ * [Send Esc]; a peer coordinator has none. The remote send shows its own
+ * notices.
  */
 function remoteRecipient(ctx: HandleCtx, remote: RemoteMessageEntry): MessageRecipient {
   return {
@@ -419,11 +424,12 @@ function isRemoteRowSelected(ctx: HandleCtx, row: RemoteAgentEntry) {
 }
 
 /**
- * A remote agent's handle (SPEC §20.5). Each lifecycle and permission request
- * goes through the dashboard (runRemoteRowCommand, runRemotePermissions), which
- * shows it as a pending command in the header alert and refuses it without a
- * peer service, under the startup caller's denial, or while another command
- * for the agent is pending, by throwing.
+ * A remote agent's handle (SPEC §20.5). Each lifecycle, permission and Esc
+ * request goes through the dashboard (runRemoteRowCommand,
+ * runRemotePermissions, runRemoteEsc), which shows it as a pending command in
+ * the header alert and refuses it without a peer service, under the startup
+ * caller's denial, or while another command for the agent is pending, by
+ * throwing.
  */
 export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentHandle {
   const run = (options: Parameters<HandleCtx["runRemoteRowCommand"]>[1]) => ctx.runRemoteRowCommand(row, options);
@@ -437,6 +443,16 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
     refusal: () => READ_ONLY,
 
     ...remoteRecipient(ctx, row),
+    // As the local [Send Esc]: the dialog closes, then the notice names the
+    // agent as the dialog's title does. The request is a pending command.
+    sendEsc: () => {
+      ctx.closeDialog();
+      const name = remoteTitle(row);
+      ctx.runRemoteEsc(row).then(
+        () => ctx.setNotice(`Sent Esc to ${name}`, "info"),
+        (err) => ctx.setNotice(`Failed to send Esc to ${name}: ${(err as Error).message}`, "error"),
+      );
+    },
 
     retire: async () => { await run({ action: "retire" }); },
     // The state the peer last reported; the peer checks it again.

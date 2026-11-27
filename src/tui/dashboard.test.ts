@@ -9564,6 +9564,7 @@ class FakePeerService implements PeersDialogService {
   runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
   acknowledgeRemoteQuestion = mock<PeersDialogService["acknowledgeRemoteQuestion"]>(async () => {});
   remotePermissions = mock<PeersDialogService["remotePermissions"]>(async () => { throw new Error("Unexpected permissions request"); });
+  sendRemoteEsc = mock<PeersDialogService["sendRemoteEsc"]>(async () => { throw new Error("Unexpected Esc request"); });
   startRemoteAgent: PeersDialogService["startRemoteAgent"] = async () => { throw new Error("Unexpected remote start"); };
   state: PeerServiceView = {
     status: { kind: "listening" },
@@ -11958,9 +11959,12 @@ describe("Unified peer repos in the Agents tree", () => {
     const send = assertDialog(dashboard.dialog, "textarea");
     expect(send.prompt).toBe("Send message to Laptop B/abc-nick:");
     expect(send.target).toBeUndefined();
-    expect(send.onSendEsc).toBeUndefined();
+    // [Send Esc] reaches the agent through its machine (SPEC §20.4 "Remote Esc").
+    expect(send.onSendEsc).toBeFunction();
     expect(dashboard.focusManager.subFocus).toBe("pane");
     for (const ch of "/compact") dashboard.handleInput(ch);
+    // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
+    dashboard.handleInput("\x1b[Z");
     dashboard.handleInput("\x1b[Z");
     expect(send.focusedButton).toBe("send");
     // Enter on [ Send ]; focus stays there for the retry.
@@ -12018,6 +12022,8 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("s");
     const send = assertDialog(dashboard.dialog, "textarea");
     for (const ch of "hello") dashboard.handleInput(ch);
+    // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
+    dashboard.handleInput("\x1b[Z");
     dashboard.handleInput("\x1b[Z");
     dashboard.handleInput("\r");
     await waitFor(() => service.sendRemoteMessage.mock.calls.length === 1);
@@ -12296,6 +12302,8 @@ describe("Unified peer repos in the Agents tree", () => {
       const send = assertDialog(dashboard.dialog, "textarea");
       const draft = `Read ${file}`;
       for (const ch of draft) dashboard.handleInput(ch);
+      // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
+      dashboard.handleInput("\x1b[Z");
       dashboard.handleInput("\x1b[Z");
       const submit = async () => {
         dashboard.handleInput("\r");
@@ -12347,6 +12355,8 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.handleInput("s");
       const send = assertDialog(dashboard.dialog, "textarea");
       for (const ch of `Read ${file}`) dashboard.handleInput(ch);
+      // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
+      dashboard.handleInput("\x1b[Z");
       dashboard.handleInput("\x1b[Z");
       dashboard.handleInput("\r");
       dashboard.handleInput("\x1b");
@@ -15017,6 +15027,103 @@ describe("Unified peer repos in the Agents tree", () => {
         });
       }
     }
+  });
+  // Plan Phase 12 item 7: [Send Esc] in a remote agent's `s` dialog reaches
+  // the agent through its machine (SPEC §20.4 "Remote Esc").
+  describe("[Send Esc] on a remote agent", () => {
+    const header = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH)[0]!);
+    const pendingCount = (dashboard: DashboardComponent) => (dashboard as any).pendingLifecycle.size as number;
+    const sendKeys = () => spawns.filter(cmd => cmd[0] === "tmux" && cmd[1] === "send-keys");
+
+    /** `s`, then Shift+Tab from the editor to [Send Esc] (the dialog's last control), then Enter. */
+    function pressSendEsc(dashboard: DashboardComponent) {
+      dashboard.handleInput("s");
+      const send = assertDialog(dashboard.dialog, "textarea");
+      expect(send.onSendEsc).toBeFunction();
+      dashboard.handleInput("\x1b[Z");
+      expect(send.focusedButton).toBe("esc");
+      dashboard.handleInput("\r");
+    }
+
+    test("closes the dialog, is pending in the header, asks the row's peer for its repo and id, then shows the outcome", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const sent = Promise.withResolvers<void>();
+      service.sendRemoteEsc.mockImplementationOnce(() => sent.promise);
+      pressSendEsc(dashboard);
+      expect(dashboard.dialog).toBeNull();
+      expect(header(dashboard)).toContain(`send-esc ${WORKER_KEY}…`);
+      expect(service.sendRemoteEsc.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
+
+      // One command per agent: a second press while it is pending asks nothing.
+      pressSendEsc(dashboard);
+      await waitFor(() => dashboard.notice === `Failed to send Esc to Laptop B/abc-nick: A remote command is already pending for ${WORKER_KEY}`,
+        { message: "the pending refusal" });
+      expect(service.sendRemoteEsc).toHaveBeenCalledTimes(1);
+
+      sent.resolve();
+      await waitFor(() => dashboard.notice === "Sent Esc to Laptop B/abc-nick", { message: "the sent notice" });
+      expect(header(dashboard)).not.toContain("send-esc");
+      expect(pendingCount(dashboard)).toBe(0);
+
+      service.sendRemoteEsc.mockRejectedValueOnce(new Error("No active tmux session"));
+      pressSendEsc(dashboard);
+      await waitFor(() => dashboard.notice === "Failed to send Esc to Laptop B/abc-nick: No active tmux session", { message: "the failure notice" });
+      expect(pendingCount(dashboard)).toBe(0);
+      expect(sendKeys()).toEqual([]);
+    });
+
+    test("the startup caller's denial and a missing peer service refuse without asking the peer", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      service.remoteStartDenial = "Remote starts are disabled inside tmux";
+      pressSendEsc(dashboard);
+      await waitFor(() => dashboard.notice === "Failed to send Esc to Laptop B/abc-nick: Remote sends are disabled while ib watch runs inside tmux; restart ib watch from a terminal outside tmux",
+        { message: "the caller denial" });
+      expect(service.sendRemoteEsc).not.toHaveBeenCalled();
+      expect(pendingCount(dashboard)).toBe(0);
+
+      const worker = dashboard.agentTree.remoteAgentRow(PEER_B, "itsybitsy", "worker-abc")!;
+      dashboard.peerService = null;
+      await expect(dashboard.runRemoteEsc(worker)).rejects.toThrow("Remote Esc is unavailable");
+      expect(pendingCount(dashboard)).toBe(0);
+    });
+
+    test("a local and a remote agent with the same id each reach only their own Esc", async () => {
+      const { dashboard, service } = setup();
+      // The local agent-1 is selected: its Esc is this machine's send-keys, never the peer.
+      expect(dashboard.agentTree.selectedAgent?.id).toBe("agent-1");
+      dashboard.handleInput("s");
+      assertDialog(dashboard.dialog, "textarea").onSendEsc!();
+      await dashboard.flushPendingActions();
+      await waitFor(() => sendKeys().length === 1, { message: "the local send-keys" });
+      expect(sendKeys()[0]).toEqual(["tmux", "send-keys", "-t", expect.stringContaining("itsybitsy-abcdef01-agent-1"), "Escape"]);
+      expect(service.sendRemoteEsc).not.toHaveBeenCalled();
+
+      // Laptop B's agent-1: its machine, by its own repo, and no local send-keys.
+      service.sendRemoteEsc.mockResolvedValueOnce(undefined);
+      selectByKey(dashboard, agentKey(PEER_B, "other-repo", "agent-1"));
+      pressSendEsc(dashboard);
+      await waitFor(() => dashboard.notice === "Sent Esc to Laptop B/agent-1", { message: "the remote notice" });
+      expect(service.sendRemoteEsc.mock.calls).toEqual([[PEER_B, "other-repo", "agent-1"]]);
+      expect(sendKeys()).toHaveLength(1);
+    });
+
+    test("a peer coordinator's s dialog has no [Send Esc]", () => {
+      const { dashboard } = setup();
+      dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
+      const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+      try {
+        selectByKey(dashboard, PEER_B + "/@system");
+        dashboard.handleInput("s");
+        const send = assertDialog(dashboard.dialog, "textarea");
+        expect(send.prompt).toBe("Send message to Laptop B/@system:");
+        expect(send.onSendEsc).toBeUndefined();
+      } finally {
+        running.mockRestore();
+        dashboard.stopPolling();
+      }
+    });
   });
 });
 

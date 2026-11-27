@@ -39,6 +39,7 @@ export interface PeersDialogService {
   runRemoteLifecycle(peerId: string, request: import("../peers/remote-lifecycle").RemoteLifecycleRequest): Promise<import("../peers/remote-lifecycle").RemoteLifecycleOutcome>;
   acknowledgeRemoteQuestion(peerId: string, repo: string, questionId: string): Promise<void>;
   remotePermissions: import("../peers/service").PeerService["remotePermissions"];
+  sendRemoteEsc: import("../peers/service").PeerService["sendRemoteEsc"];
   fetchAgentDiff: import("../peers/service").PeerService["fetchAgentDiff"];
   fetchAgentPrompt: import("../peers/service").PeerService["fetchAgentPrompt"];
   startRemoteAgent(peerId: string, request: RemoteNewAgentRequest, transfer?: OutgoingTransfer): Promise<string>;

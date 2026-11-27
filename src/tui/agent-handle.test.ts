@@ -48,6 +48,7 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
     selectAgentByKey: [] as string[],
     remoteCommands: [] as Array<[RemoteAgentEntry, unknown]>,
     remotePermissions: [] as Array<[RemoteAgentEntry, unknown]>,
+    remoteEsc: [] as RemoteAgentEntry[],
     remoteSends: [] as Array<[RemoteEntry, string]>,
     peerAcks: [] as Array<[NonNullable<PendingQuestion["peer"]>, string]>,
     notices: [] as string[],
@@ -58,6 +59,7 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
   let remoteSelection: RemoteEntry | null = options.remote ?? null;
   let commandOutput = Promise.resolve("check output");
   let permissionRead = Promise.resolve({ canSpawnChildren: true });
+  let escSent = Promise.resolve();
   const ctx: HandleCtx = {
     agentTree: {
       selectedAgent: options.agent ?? null,
@@ -86,6 +88,7 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
     submitRemoteMessage: async (remote, text) => { calls.remoteSends.push([remote, text]); return true; },
     runRemoteRowCommand: (row, command) => { calls.remoteCommands.push([row, command]); return commandOutput; },
     runRemotePermissions: (row, change) => { calls.remotePermissions.push([row, change]); return permissionRead; },
+    runRemoteEsc: (row) => { calls.remoteEsc.push(row); return escSent; },
     acknowledgePeerQuestion: async (peer, id) => { calls.peerAcks.push([peer, id]); },
   };
   return {
@@ -95,6 +98,7 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
     select(entry: RemoteEntry | null) { remoteSelection = entry; },
     scriptCommand(output: Promise<string>) { commandOutput = output; },
     scriptPermissionRead(read: Promise<{ canSpawnChildren: boolean }>) { permissionRead = read; },
+    scriptEsc(sent: Promise<void>) { escSent = sent; },
   };
 }
 
@@ -132,8 +136,8 @@ describe("agent handle: labels and keys", () => {
     expect(handle.sendLabel).toBe("Laptop B/Scout");
     expect(handle.key).toBe("Laptop B/itsybitsy/worker-abc");
     expect(handle.name).toBe("Scout");
-    // [Send Esc] does not reach a peer.
-    expect(handle.sendEsc).toBeUndefined();
+    // [Send Esc] reaches the agent through its machine (SPEC §20.4 "Remote Esc").
+    expect(handle.sendEsc).toBeFunction();
     expect(remoteAgentHandle(makeCtx().ctx, remoteRow()).name).toBe("worker-abc");
   });
 });
@@ -203,6 +207,8 @@ describe("agent handle: the type boundary", () => {
     await handle.retire();
     await handle.resume();
     expect(calls.remoteCommands).toEqual([[row, { action: "retire" }], [row, { action: "resume" }]]);
+    handle.sendEsc!();
+    expect(calls.remoteEsc).toEqual([row]);
     expect(handle.select()).toBe(true);
     expect(calls.selectAgentByKey).toEqual(["Laptop B/itsybitsy/worker-abc"]);
     expect(calls.selectAgent).toEqual([]);
@@ -320,6 +326,28 @@ describe("remote agent handle: peer requests", () => {
     expect(fixture.calls.remotePermissions).toEqual([[row, { allow: "Bash(ls:*)" }]]);
     fixture.scriptPermissionRead(Promise.reject(new Error("Already in allow list")));
     expect(await handle.changePermission({ canSpawnChildren: true })).toEqual({ ok: false, error: "Already in allow list" });
+  });
+
+  test("[Send Esc] closes the dialog, asks the agent's machine, and names the agent as the send dialog does", async () => {
+    const row = remoteRow({ nickname: "Scout" });
+    const fixture = makeCtx({ remote: row });
+    const handle = remoteAgentHandle(fixture.ctx, row);
+    fixture.setDialog({ type: "help", lines: ["the send dialog"] });
+    const sent = Promise.withResolvers<void>();
+    fixture.scriptEsc(sent.promise);
+    handle.sendEsc!();
+    expect(fixture.ctx.dialog).toBeNull();
+    expect(fixture.calls.remoteEsc).toEqual([row]);
+    expect(fixture.calls.notices).toEqual([]);
+    sent.resolve();
+    await Bun.sleep(0);
+    expect(fixture.calls.notices).toEqual(["Sent Esc to Laptop B/Scout"]);
+
+    fixture.scriptEsc(Promise.reject(new Error("No active tmux session")));
+    handle.sendEsc!();
+    await Bun.sleep(0);
+    expect(fixture.calls.notices.at(-1)).toBe("Failed to send Esc to Laptop B/Scout: No active tmux session");
+    expect(fixture.calls.remoteEsc).toEqual([row, row]);
   });
 
   test("diff and terminal refuse at once without a peer service", () => {

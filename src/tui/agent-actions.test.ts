@@ -165,6 +165,7 @@ function makeMockCtx(overrides?: {
     submitRemoteMessage: async () => true,
     runRemoteRowCommand: async () => { throw new Error("Unexpected remote command"); },
     runRemotePermissions: async () => { throw new Error("Unexpected remote permissions request"); },
+    runRemoteEsc: async () => { throw new Error("Unexpected remote Esc"); },
     acknowledgePeerQuestion: async () => { throw new Error("Unexpected peer acknowledge"); },
     get dialog() { return currentDialog; },
     peerService: null,
@@ -4264,10 +4265,30 @@ describe("shared send dialog and answer flow, local and remote (plan Phase 5)", 
       const toRemote = assertDialog(remote.dialogs[0]!, "textarea");
       expect(toRemote.prompt).toBe("Send message to Laptop B/worker-abc:");
       expect(toRemote.target).toBeUndefined();
-      expect(toRemote.onSendEsc).toBeUndefined();
+      // [Send Esc] reaches a remote agent through its machine (SPEC §20.4 "Remote Esc").
+      expect(toRemote.onSendEsc).toBeFunction();
       remote.ctx.remoteSelection = { kind: "remote-coordinator", peerId: "peer-b", peerName: "Laptop B", state: "running", linkStatus: "connected", connectedAt: null, lastOkAt: null };
       handleSend(remote.ctx);
-      expect(assertDialog(remote.dialogs[1]!, "textarea").prompt).toBe("Send message to Laptop B/@system:");
+      const toPeerCoordinator = assertDialog(remote.dialogs[1]!, "textarea");
+      expect(toPeerCoordinator.prompt).toBe("Send message to Laptop B/@system:");
+      expect(toPeerCoordinator.target).toBeUndefined();
+      expect(toPeerCoordinator.onSendEsc).toBeUndefined();
+    });
+
+    test("[Send Esc] on a remote agent's dialog closes it, asks its machine for that row, and shows the outcome", async () => {
+      const remote = makeMockCtx();
+      const row = remoteRow();
+      remote.ctx.remoteSelection = row;
+      const asked: unknown[] = [];
+      const sent = Promise.withResolvers<void>();
+      remote.ctx.runRemoteEsc = (r) => { asked.push(r); return sent.promise; };
+      handleSend(remote.ctx);
+      assertDialog(remote.dialogs[0]!, "textarea").onSendEsc!();
+      expect(remote.ctx.dialog).toBeNull();
+      expect(asked).toEqual([row]);
+      sent.resolve();
+      await Bun.sleep(0);
+      expect(remote.notices.at(-1)).toBe("Sent Esc to Laptop B/worker-abc");
     });
 
     test("an empty draft closes a local and a remote dialog alike with Send cancelled, sending nothing", () => {

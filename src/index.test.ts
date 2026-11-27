@@ -1367,6 +1367,201 @@ describe("nickname CLI command", () => {
   });
 });
 
+// ─── CLI tree output: cycles, self-managed agents, repo coordinators ────────
+
+describe("CLI tree output over manager cycles, self-managed agents and repo coordinators", () => {
+  // SPEC §20.5's nesting rule, as `ib list`, `ib tree` and `ib state` draw it
+  // (plan Phase 11). A cycle cyc-a → cyc-b → cyc-c → cyc-a (each names the
+  // next as its manager) is entered at its first member in directory order,
+  // which the filesystem decides, so the cycle's assertions follow the manager
+  // links from whichever member is the entry. agent-lost names a manager that
+  // does not exist: the one orphan, so a missing ⚠ elsewhere means something.
+  let cli: CliFixture;
+  beforeEach(async () => { cli = await createCliFixture(); });
+  afterEach(async () => { await cli.cleanup(); });
+
+  const CYCLE = ["agent-cyc-a", "agent-cyc-b", "agent-cyc-c"];
+
+  async function addForest(): Promise<void> {
+    const repo = await cli.addRepo("forest-repo");
+    await cli.addAgent(repo, "agent-cyc-a", { manager: "agent-cyc-b", created_epoch: 100 });
+    await cli.addAgent(repo, "agent-cyc-b", { manager: "agent-cyc-c", created_epoch: 200 });
+    await cli.addAgent(repo, "agent-cyc-c", { manager: "agent-cyc-a", created_epoch: 300 });
+    await cli.addAgent(repo, "agent-self", { manager: "agent-self", created_epoch: 400 });
+    await cli.addAgent(repo, "agent-hub", { manager: null, agentType: "repo-coordinator", created_epoch: 500 });
+    await cli.addAgent(repo, "agent-spoke", { manager: "agent-hub", created_epoch: 600 });
+    await cli.addAgent(repo, "agent-rim", { manager: "agent-spoke", created_epoch: 700 });
+    await cli.addAgent(repo, "agent-lost", { manager: "agent-gone", created_epoch: 800 });
+  }
+
+  const stripAnsi = (text: string): string => text.replace(/\x1b\[[0-9;]*m/g, "");
+
+  /** `ib list`'s agent rows: two spaces of indent per level, then an optional ⚠, the icon and the id. */
+  function listRows(stdout: string): { id: string; depth: number; orphanMark: boolean }[] {
+    return stripAnsi(stdout).split("\n").flatMap((line) => {
+      const match = /^( *)(⚠ )?\S+ (agent-[\w-]+)/.exec(line);
+      return match ? [{ id: match[3]!, depth: match[1]!.length / 2, orphanMark: match[2] !== undefined }] : [];
+    });
+  }
+
+  /** `ib tree`'s agent rows: four columns per level before the branch, then an optional ⚠, the icon and the id. */
+  function treeRows(stdout: string): { id: string; depth: number; orphanMark: boolean }[] {
+    return stripAnsi(stdout).split("\n").flatMap((line) => {
+      const match = /^([│ ]*)[├└]── (⚠ )?\S+ (agent-[\w-]+)/.exec(line);
+      return match ? [{ id: match[3]!, depth: match[1]!.length / 4, orphanMark: match[2] !== undefined }] : [];
+    });
+  }
+
+  /** The cycle's members in drawn order, from `ib list --json` (each row after the entry is managed by the row before). */
+  async function cycleOrder(): Promise<string[]> {
+    const result = await cli.run(["list", "--json"]);
+    expect(result.exitCode).toBe(0);
+    const rows = JSON.parse(result.stdout) as { id: string; manager: string | null }[];
+    const drawn = rows.filter((row) => CYCLE.includes(row.id)).map((row) => row.id);
+    expect([...drawn].sort()).toEqual([...CYCLE].sort());
+    return drawn;
+  }
+
+  /** Asserts `rows` hold the cycle once each, entered at depth 0, each member beneath the agent it names. */
+  function expectCycleNested(rows: { id: string; depth: number; orphanMark: boolean }[]): void {
+    const at = rows.findIndex((row) => CYCLE.includes(row.id));
+    expect(at).toBeGreaterThanOrEqual(0);
+    const cycle = rows.slice(at, at + 3);
+    expect(cycle.map((row) => row.depth)).toEqual([0, 1, 2]);
+    expect(cycle.map((row) => row.id).sort()).toEqual([...CYCLE].sort());
+    expect(rows.filter((row) => CYCLE.includes(row.id))).toHaveLength(3);
+    const managerOf = (id: string): string => CYCLE[(CYCLE.indexOf(id) + 1) % 3]!;
+    expect(managerOf(cycle[1]!.id)).toBe(cycle[0]!.id);
+    expect(managerOf(cycle[2]!.id)).toBe(cycle[1]!.id);
+    expect(cycle.every((row) => !row.orphanMark)).toBe(true);
+  }
+
+  test("ib list shows a manager cycle nested from its entry, a self-managed root and a coordinator's children, with no ⚠ on any", async () => {
+    await addForest();
+    const result = await cli.run(["list"]);
+    expect(result.exitCode).toBe(0);
+    const rows = listRows(result.stdout);
+    expectCycleNested(rows);
+    const rest = rows.filter((row) => !CYCLE.includes(row.id));
+    expect(rest).toEqual([
+      { id: "agent-self", depth: 0, orphanMark: false },
+      { id: "agent-hub", depth: 0, orphanMark: false },
+      { id: "agent-spoke", depth: 1, orphanMark: false },
+      { id: "agent-rim", depth: 2, orphanMark: false },
+      { id: "agent-lost", depth: 0, orphanMark: true },
+    ]);
+    // Roots in spawn order: the cycle (100–300), self (400), hub (500), lost (800).
+    expect(rows.map((row) => row.id).slice(3)).toEqual(["agent-self", "agent-hub", "agent-spoke", "agent-rim", "agent-lost"]);
+  });
+
+  test("ib list --json lists the cycle members, the self-managed agent and the coordinator's children once each, with orphaned false", async () => {
+    await addForest();
+    const result = await cli.run(["list", "--json"]);
+    expect(result.exitCode).toBe(0);
+    const rows = JSON.parse(result.stdout) as { id: string; manager: string | null; orphaned: boolean }[];
+    expect(rows.map((row) => row.id).sort()).toEqual([
+      "agent-cyc-a", "agent-cyc-b", "agent-cyc-c", "agent-hub", "agent-lost", "agent-rim", "agent-self", "agent-spoke",
+    ]);
+    const orphaned = Object.fromEntries(rows.map((row) => [row.id, row.orphaned]));
+    expect(orphaned).toEqual({
+      "agent-cyc-a": false, "agent-cyc-b": false, "agent-cyc-c": false,
+      "agent-self": false, "agent-hub": false, "agent-spoke": false, "agent-rim": false,
+      "agent-lost": true,
+    });
+    // The cycle's rows run from its entry down the manager links.
+    const cycle = rows.filter((row) => CYCLE.includes(row.id));
+    expect(cycle[1]!.manager).toBe(cycle[0]!.id);
+    expect(cycle[2]!.manager).toBe(cycle[1]!.id);
+    // Each agent keeps the manager it names, the cycle's entry included.
+    expect(rows.find((row) => row.id === "agent-self")!.manager).toBe("agent-self");
+    expect(rows.find((row) => row.id === "agent-spoke")!.manager).toBe("agent-hub");
+  });
+
+  test("ib list --manager on each cycle member lists the members drawn beneath it and ends", async () => {
+    await addForest();
+    const [entry, middle, last] = await cycleOrder();
+    const childrenOf = async (manager: string): Promise<string[]> => {
+      const result = await cli.run(["list", "--manager", manager, "--json"]);
+      expect(result.exitCode).toBe(0);
+      return (JSON.parse(result.stdout) as { id: string }[]).map((row) => row.id);
+    };
+    expect(await childrenOf(entry!)).toEqual([middle!, last!]);
+    expect(await childrenOf(middle!)).toEqual([last!]);
+    // The entry names `last` as its manager, but the cycle is broken there: it is not drawn beneath it.
+    expect(await childrenOf(last!)).toEqual([]);
+
+    const text = await cli.run(["list", "--manager", entry!]);
+    expect(text.exitCode).toBe(0);
+    expect(listRows(text.stdout)).toEqual([
+      { id: middle!, depth: 1, orphanMark: false },
+      { id: last!, depth: 2, orphanMark: false },
+    ]);
+  });
+
+  test("ib list --manager on a self-managed agent lists nothing beneath it and ends", async () => {
+    await addForest();
+    const result = await cli.run(["list", "--manager", "agent-self", "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual([]);
+  });
+
+  test("ib list --manager on a repo coordinator lists its children and grandchildren", async () => {
+    await addForest();
+    const result = await cli.run(["list", "--manager", "agent-hub", "--json"]);
+    expect(result.exitCode).toBe(0);
+    expect((JSON.parse(result.stdout) as { id: string }[]).map((row) => row.id)).toEqual(["agent-spoke", "agent-rim"]);
+  });
+
+  test.each(["tree", "agents"])("ib %s shows the cycle and the self-managed agent, and a hidden coordinator's children at the root", async (command) => {
+    await addForest();
+    const result = await cli.run([command]);
+    expect(result.exitCode).toBe(0);
+    const rows = treeRows(result.stdout);
+    expectCycleNested(rows);
+    expect(rows.filter((row) => !CYCLE.includes(row.id))).toEqual([
+      { id: "agent-self", depth: 0, orphanMark: false },
+      { id: "agent-spoke", depth: 0, orphanMark: false },
+      { id: "agent-rim", depth: 1, orphanMark: false },
+      { id: "agent-lost", depth: 0, orphanMark: true },
+    ]);
+    // The coordinator itself is not a row.
+    expect(stripAnsi(result.stdout)).not.toMatch(/agent-hub\b/);
+  });
+
+  test("ib state shows the cycle members, the self-managed agent and the coordinator's children", async () => {
+    await addForest();
+    // The orphan scan lists the machine's processes. A fixture `ps` that lists
+    // none stands in for it, so the host's processes never enter the run.
+    const bin = join(cli.root, "bin");
+    await mkdir(bin);
+    await Bun.write(join(bin, "ps"), "#!/bin/sh\nexit 0\n");
+    await chmod(join(bin, "ps"), 0o755);
+    const runState = (cliArgs: string[]) => cli.run(cliArgs, {
+      env: { PATH: `${bin}:/usr/bin:/bin` },
+      allowedProcesses: [["ps", "-o", "pid=,command=", "-A"]],
+    });
+    const json = await runState(["state", "--json"]);
+    expect(json.exitCode).toBe(0);
+    const payload = JSON.parse(json.stdout) as { agents: { id: string }[] };
+    expect(payload.agents.map((row) => row.id).sort()).toEqual([
+      "agent-cyc-a", "agent-cyc-b", "agent-cyc-c", "agent-hub", "agent-lost", "agent-rim", "agent-self", "agent-spoke",
+    ]);
+
+    // The text rows nest as `ib list`'s do.
+    const text = await runState(["state"]);
+    expect(text.exitCode).toBe(0);
+    const rows = listRows(text.stdout);
+    expectCycleNested(rows);
+    expect(rows.filter((row) => !CYCLE.includes(row.id))).toEqual([
+      { id: "agent-self", depth: 0, orphanMark: false },
+      { id: "agent-hub", depth: 0, orphanMark: false },
+      { id: "agent-spoke", depth: 1, orphanMark: false },
+      { id: "agent-rim", depth: 2, orphanMark: false },
+      { id: "agent-lost", depth: 0, orphanMark: true },
+    ]);
+  });
+});
+
 // ─── resolveTarget addressing ─────────────────────────────────────────────
 
 describe("resolveTarget addressing", () => {

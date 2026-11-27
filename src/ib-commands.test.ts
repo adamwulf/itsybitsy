@@ -15066,6 +15066,29 @@ describe("diffAgent (native)", () => {
     expect(result).toEqual({ ok: false, exitCode: 1, stdout: "", stderr: "Agent 'agent-abc' has no worktree" });
     expect(spawned).toEqual([]);
   });
+
+  test("a worktree directory that cannot be listed is still a worktree: the check never lists it", async () => {
+    // Write and search, no read: stat works, a listing fails with EACCES, so
+    // a check that lists the worktree would report it missing and run no git.
+    const worktree = join(tempDir, ".itsybitsy", "agents", "agent-abc", "repo");
+    await mkdir(worktree, { recursive: true });
+    chmodSync(worktree, 0o300);
+    try {
+      expect(await fsPromises.readdir(worktree).then(() => "listed", () => "refused")).toBe("refused");
+      const spawned: string[][] = [];
+      setDiffStatusSpawnRunner((cmd: string[]) => {
+        spawned.push(cmd);
+        return cmd.includes("merge-base") ? makeSpawnResult(0, "abc123\n") : makeSpawnResult(0, "+added line\n");
+      });
+
+      const result = await diffAgent(makeAgent("agent-abc", tempDir));
+      expect(result.ok).toBe(true);
+      expect(result.stdout).toContain("+added line");
+      expect(spawned.map((cmd) => cmd[3])).toEqual(["merge-base", "diff"]);
+    } finally {
+      chmodSync(worktree, 0o755);
+    }
+  });
 });
 
 describe("diffCwd", () => {
@@ -15238,6 +15261,28 @@ describe("statusAgent (native)", () => {
     const result = await statusAgent(makeAgent("agent-abc", tempDir));
     expect(result).toEqual({ ok: false, exitCode: 1, stdout: "", stderr: "Agent 'agent-abc' has no worktree" });
     expect(spawned).toEqual([]);
+  });
+
+  test("a worktree directory that cannot be listed is still a worktree: the check never lists it", async () => {
+    // As for diffAgent: a listing fails with EACCES where stat works.
+    const worktree = join(tempDir, ".itsybitsy", "agents", "agent-abc", "repo");
+    await mkdir(worktree, { recursive: true });
+    chmodSync(worktree, 0o300);
+    try {
+      expect(await fsPromises.readdir(worktree).then(() => "listed", () => "refused")).toBe("refused");
+      const spawned: string[][] = [];
+      setDiffStatusSpawnRunner((cmd: string[]) => {
+        spawned.push(cmd);
+        return cmd.includes("merge-base") ? makeSpawnResult(0, "abc123\n") : makeSpawnResult();
+      });
+
+      const result = await statusAgent(makeAgent("agent-abc", tempDir));
+      expect(result.stdout).toContain("Agent: agent-abc");
+      expect(result.stderr).not.toContain("no worktree");
+      expect(spawned[0]?.[3]).toBe("merge-base");
+    } finally {
+      chmodSync(worktree, 0o755);
+    }
   });
 });
 

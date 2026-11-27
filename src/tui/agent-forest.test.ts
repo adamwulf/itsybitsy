@@ -139,9 +139,14 @@ describe("nestByManager", () => {
     expect(outline(forest)).toEqual(["a", "  b", "root", "late"]);
   });
 
-  test("a cycle's entry spawned in the same second as a root earlier in input order goes after it", () => {
-    const forest = nest([item("root", null, 5), item("a", "b", 5), item("b", "a", 6)]);
-    expect(outline(forest)).toEqual(["root", "a", "  b"]);
+  test("roots in the same second keep the order they became roots in: an ordinary root before a cycle's entry, whatever the input order", () => {
+    expect(outline(nest([item("root", null, 5), item("a", "b", 5), item("b", "a", 6)]))).toEqual(["root", "a", "  b"]);
+    expect(outline(nest([item("a", "b", 5), item("b", "a", 6), item("root", null, 5)]))).toEqual(["root", "a", "  b"]);
+  });
+
+  test("ordinary roots in the same second keep input order, and so do cycle entries in the same second", () => {
+    const items = [item("c1", "c2", 5), item("c2", "c1", 9), item("r2", null, 5), item("d1", "d2", 5), item("d2", "d1", 9), item("r1", null, 5)];
+    expect(outline(nest(items))).toEqual(["r2", "r1", "c1", "  c2", "d1", "  d2"]);
   });
 
   test("every drawn item is placed exactly once, beneath only the manager it names, and the children lists have no cycle", () => {

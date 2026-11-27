@@ -12871,6 +12871,85 @@ describe("Unified peer repos in the Agents tree", () => {
       await turns();
       expect(sent).toEqual([local.id]);
     });
+
+    test("quit returns at the 2 s bound while a fan-out's local send is held, and the next startup removes the staging it left", async () => {
+      const { PeerService, defaultPeerServiceDeps } = await import("../peers/service");
+      const owners = await import("../peers/transfer-owner");
+      const { processStartEpochSecondsCtx } = await import("../agents");
+      const root = await mkdtemp(join(tmpdir(), "dash-fanout-quit-"));
+      setUserHome(root);
+      const restoreTemp = useAttachmentTemp(root);
+      processStartEpochSecondsCtx.set(() => 123);
+      const create = owners.makeOutgoingDirectory;
+      let staged = "";
+      const make = spyOn(owners, "makeOutgoingDirectory").mockImplementation(async () => staged = await create(join(root, "staging")));
+      const delivery = Promise.withResolvers<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>();
+      // The next ib watch's peer service: its startup runs the real transfer recovery over the same root.
+      const next = new PeerService({
+        ...defaultPeerServiceDeps("local", () => {}, () => ({ agents: [], repos: [], coordinator: null, questions: [] }), () => {}, null, join(root, "staging")),
+        readPeers: async () => [],
+      });
+      const copies = async () => (await readdir(root)).filter(name => name.startsWith("itsybitsy-attachments-"));
+      try {
+        await Bun.write(join(root, ".itsybitsy/machine-name"), "local");
+        const file = join(root, "notes.txt");
+        await Bun.write(file, "notes");
+        const { dashboard, service, local } = setup();
+        const calls = scriptSends(service);
+        // A local send in flight cannot be aborted: held, it keeps the fan-out going past the bound.
+        const sent: string[] = [];
+        setStagedSenderForTests(async (agent) => { sent.push(agent.id); return delivery.promise; });
+        selectByKey(dashboard, WORKER_KEY);
+        const send = fanOut(dashboard, 1, `see ${file}`);
+        expect(send.target!.choice).toBe("all");
+        await waitFor(() => dashboard.dialog?.type === "multi-select", { message: "the picker" });
+        dashboard.handleInput(" ");
+        dashboard.handleInput("\r");
+        await waitFor(() => calls.length === 1 && sent.length === 1, { message: "the first remote send and the local send" });
+        const [copy] = await copies();
+        expect(copy).toBeDefined();
+        expect(await Bun.file(join(staged, "owner.json")).json()).toEqual({ pid: process.pid, start: 123 });
+
+        const bounds: number[] = [];
+        let expire = () => {};
+        let returned = false;
+        const quitting = dashboard.shutdownPeerTransfers({ shutdown: async () => {} }, (ms, fn) => {
+          bounds.push(ms);
+          expire = fn;
+          return () => {};
+        }).then(() => { returned = true; });
+        await turns();
+        // Stopped: the remote send in flight is aborted; the held local send keeps the quit waiting.
+        expect(bounds).toEqual([2000]);
+        expect(calls[0]!.signal.aborted).toBe(true);
+        expect(returned).toBe(false);
+        expire();
+        await quitting;
+        // No recipient started after the stop: Laptop B's two queued agents never did.
+        expect({ remote: calls.length, local: sent }).toEqual({ remote: 1, local: [local.id] });
+        // Its cleanup has not run: the staging this process owns and the local copy are both still there.
+        expect(await Bun.file(join(staged, "owner.json")).json()).toEqual({ pid: process.pid, start: 123 });
+        expect(await copies()).toEqual([copy!]);
+
+        // The next startup, once the PID names a process with another start time (ib watch exited, the PID was reused).
+        processStartEpochSecondsCtx.set(() => 124);
+        await next.bootIfPaired();
+        expect(await readdir(join(root, "staging", "outgoing"))).toEqual([]);
+        // No sweep reads the local copy: it is left to OS cleanup.
+        expect(await copies()).toEqual([copy!]);
+
+        // Settle the held send. In this process the fan-out then ends, and it removes the copy no local agent accepted.
+        delivery.resolve({ ok: false, exitCode: 1, stdout: "", stderr: "" });
+        await waitFor(() => dashboard.notice === "Sent to 0 agents (0 local, 0 remote), 1 failed, 3 cancelled", { message: "the fan-out's notice" });
+        expect(await copies()).toEqual([]);
+        expect(calls.length).toBe(1);
+      } finally {
+        delivery.resolve({ ok: false, exitCode: 1, stdout: "", stderr: "" });
+        await next.shutdown();
+        make.mockRestore(); restoreTemp(); processStartEpochSecondsCtx.reset(); resetUserHome();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
   });
 
   test("incoming notices and overlapping completions leave each pending send visible", async () => {

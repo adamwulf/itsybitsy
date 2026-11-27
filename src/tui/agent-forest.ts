@@ -57,8 +57,11 @@ export interface ManagerForest<T> {
  * - The items no root reaches are a manager cycle and the items beneath it.
  *   The first of them in `items` order becomes a root, which enters the
  *   cycle; until every item is reached, the next unreached one does too.
- * - Roots and siblings are in spawn order, oldest first, with `items` order
- *   breaking ties.
+ * - Roots and siblings are in spawn order, oldest first. The sort is stable:
+ *   siblings in the same second keep `items` order; roots in the same second
+ *   keep the order they became roots in, so every ordinary root goes before
+ *   a cycle's entry, each group in `items` order (as the remote tree did
+ *   before this rule was shared).
  * - Each item is drawn once, at the first place a walk of the roots in that
  *   order reaches it. So a cycle's entry is not also its manager's child,
  *   and `children` has no cycle.

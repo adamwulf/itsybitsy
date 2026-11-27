@@ -364,6 +364,14 @@ function padToWidth(str: string, width: number): string {
 /** The right pane's text for a selected remote row, in every mode but INITIAL PROMPT on an agent (SPEC §20.5). */
 export const REMOTE_RIGHT_PANE_TEXT = "Not available for remote agents";
 
+/** How long quitting waits for its peer step (`shutdownPeerTransfers`): the 2 s its Telegram and scheduler steps get too. */
+export const PEER_QUIT_BOUND_MS = 2_000;
+
+function quitBoundTimer(ms: number, fn: () => void): () => void {
+  const timer = setTimeout(fn, ms);
+  return () => clearTimeout(timer);
+}
+
 /**
  * A pending peer request's header status after its `…` (SPEC §20.5): the
  * bytes written to the link for attachments, then, once all are written, the
@@ -2085,7 +2093,8 @@ export class DashboardComponent implements Component {
 
   /**
    * Hold a fan-out from Send until it is done, shown or not, so shutdown
-   * stops it (`stopRemoteSends`). The header alert and Esc look only at the
+   * stops it (`stopRemoteSends`) and waits for it up to the quit bound
+   * (`shutdownPeerTransfers`). The header alert and Esc look only at the
    * visible ones.
    */
   trackFanOut(fanOut: PendingFanOut): void {
@@ -2099,6 +2108,11 @@ export class DashboardComponent implements Component {
     this.tui?.requestRender();
   }
 
+  /**
+   * Abort every pending single send and remote start, stop every fan-out, and
+   * resolve once all of them are done, cleanup included. This wait has no
+   * bound of its own: the quit path bounds it (`shutdownPeerTransfers`).
+   */
   async stopRemoteSends() {
     const sends = [...this.pendingRemoteSends.values(), ...this.remoteStart ? [this.remoteStart] : []];
     const reason = new Error("Dashboard shutting down");
@@ -2109,14 +2123,23 @@ export class DashboardComponent implements Component {
     await Promise.allSettled([...sends.map(send => send.done), ...fanOuts.map(fanOut => fanOut.done)]);
   }
 
-  async shutdownPeerTransfers(service: Pick<PeerService, "shutdown">) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * The quit path's peer step: `stopRemoteSends()` and the service's shutdown,
+   * waited for up to {@link PEER_QUIT_BOUND_MS}, after which `quitDashboard`
+   * exits. A send or fan-out still delivering or cleaning up then is cut off:
+   * the remote staging it leaves (owned by this process) is removed by the
+   * next startup's transfer recovery (`sweepOutgoingDirectories`), and a
+   * fan-out's unaccepted local copy under /tmp is left to OS cleanup, as a
+   * published snapshot is (SPEC §4.1.2). `setTimer` is a test seam.
+   */
+  async shutdownPeerTransfers(service: Pick<PeerService, "shutdown">, setTimer = quitBoundTimer) {
+    let clear: (() => void) | undefined;
     try {
       await Promise.race([
         Promise.allSettled([this.stopRemoteSends(), service.shutdown()]),
-        new Promise<void>(resolve => { timer = setTimeout(resolve, 2000); }),
+        new Promise<void>(resolve => { clear = setTimer(PEER_QUIT_BOUND_MS, resolve); }),
       ]);
-    } finally { clearTimeout(timer); }
+    } finally { clear?.(); }
   }
 
   /**
@@ -4920,9 +4943,11 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
       new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
     ]);
     // Stop the peer poller, close the iroh endpoint (if boot or the Peers
-    // dialog bound it) and release the endpoint lock. Raced like Telegram:
-    // under the n0 preset close() can take about a second, and a stuck one
-    // must not hold up the exit.
+    // dialog bound it) and release the endpoint lock, and stop every pending
+    // send and fan-out. Raced like Telegram: under the n0 preset
+    // close() can take about a second, and a stuck one must not hold up the
+    // exit. What a send or fan-out cut off at the bound leaves behind is
+    // described at shutdownPeerTransfers.
     const stopPeers = dashboard.shutdownPeerTransfers(peerService);
     // Flush layout save to disk before exiting, then release coordinator
     Promise.all([

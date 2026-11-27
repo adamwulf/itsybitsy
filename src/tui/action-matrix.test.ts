@@ -11,6 +11,13 @@
 // agentActions function and the dashboard methods the table runs as no-ops.
 // It then names the one handler that ran (with its arguments) or the notice
 // that refused the key.
+//
+// 1. Row kind × every key, and × every palette command.
+// 2. Default denial: an action with a capability no row lists, and a key that names no action.
+// 3. The guard's contextual exceptions: QUESTIONS g / Enter / Esc, `c`, a peer
+//    coordinator's resize and view keys, `;` / `l`.
+// 4. A local and a remote agent with the same id: each reaches only its own
+//    side of the type boundary (SPEC §20.5), with handlers left real.
 import { test, expect, describe, beforeEach, afterEach, spyOn, mock, type Mock } from "bun:test";
 import { join } from "path";
 import { mkdtemp, rm } from "fs/promises";

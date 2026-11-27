@@ -7,7 +7,7 @@ import type { RemoteAgent } from "../peers/peer-link";
 import type { SendTarget } from "../peers/send-frame";
 import { peerLinkStatus, type PeerLinkState } from "../peers/poller";
 import { fullyQualifiedAgentId, repoRowKey } from "./row-keys";
-import { nestByManager, type ForestNode, type ManagerForest, type RemoteAgentRow } from "./agent-forest";
+import { linkManagerChain, nestByManager, type ChainSteps, type ForestNode, type ManagerForest, type RemoteAgentRow } from "./agent-forest";
 
 export type RemoteNode = ForestNode<RemoteAgentRow>;
 export interface PeerRepo {
@@ -155,15 +155,21 @@ function appendTrees(repo: PeerRepo, roots: readonly MachineRoot[]): void {
       for (let i = kids.length - 1; i >= 0; i--) stack.push({ agent: kids[i]!, parent: node });
     }
   }
-  // Once every tree is placed, link each node to its manager's node on the same machine.
+  // Once every tree is placed, link each node up its manager chain on the
+  // same machine, through hidden repo coordinators (linkManagerChain).
   const linked = new Set<Map<RemoteAgent, RemoteNode>>();
-  for (const { forest, nodes } of roots) {
+  for (const { link, forest, nodes } of roots) {
     if (linked.has(nodes)) continue;
     linked.add(nodes);
-    for (const [agent, node] of nodes) {
-      const manager = forest.manager.get(agent);
-      node.manager = manager === undefined ? null : nodes.get(manager) ?? null;
-    }
+    const keyOf = (agent: RemoteAgent): string => fullyQualifiedAgentId(link.name, agent.repoRegistryName, agent.id);
+    const steps: ChainSteps<RemoteAgent> = {
+      managerOf: (agent) => forest.manager.get(agent),
+      // An empty manager is no manager, as in buildAgentTree.
+      namedKey: (agent) => (agent.manager ? fullyQualifiedAgentId(link.name, agent.repoRegistryName, agent.manager) : null),
+      keyOf,
+      nodeOf: (agent) => nodes.get(agent),
+    };
+    for (const [agent, node] of nodes) Object.assign(node, linkManagerChain(agent, steps));
   }
 }
 
@@ -182,5 +188,6 @@ function remoteNode(link: PeerLinkState, agent: RemoteAgent, ids: ReadonlySet<st
     row,
     children: [],
     manager: null,
+    passed: [],
   };
 }

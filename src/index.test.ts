@@ -5,7 +5,6 @@ import { join } from "path";
 import { makeAgent, makeSpawnResult } from "./test-utils";
 import {
   collectAgents,
-  findManagerInTree,
   matchAgentById,
   formatAgentPathPolicy,
   resolveTarget,
@@ -21,7 +20,7 @@ import {
 import { setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import { IB_COORDINATOR_SESSION } from "./coordinator";
-import type { Agent } from "./agents";
+import { buildAgentTree, collectManagedAgents, type Agent } from "./agents";
 import type { RepoEntry } from "./registry";
 import type { RecordedCliAction } from "./test-cli-driver";
 import {
@@ -225,46 +224,54 @@ describe("formatAgentPathPolicy", () => {
   });
 });
 
-// ─── findManagerInTree ───────────────────────────────────────────────────────
+// ─── collectManagedAgents (`--manager`) ──────────────────────────────────────
+// Plan Phase 11 review round 1: `--manager` lists the agents an agent manages
+// by meta.manager, not the drawn tree. These four cases replace the tests of
+// findManagerInTree, which walked the drawn tree and is gone.
 
-describe("findManagerInTree", () => {
-  test("finds manager at root and collects its children", () => {
-    const child1 = makeAgent({ id: "c1" });
-    const child2 = makeAgent({ id: "c2" });
-    const manager = makeAgent({ id: "mgr", children: [child1, child2] });
-    const result: { agent: Agent; depth: number }[] = [];
-    findManagerInTree(manager, "mgr", result);
-    expect(result).toHaveLength(2);
-    expect(result.map((r) => r.agent.id)).toEqual(["c1", "c2"]);
-    // Children are collected at depth 1
-    expect(result.every((r) => r.depth === 1)).toBe(true);
+describe("collectManagedAgents", () => {
+  /** Agents with these `[id, manager]` pairs and spawn times in list order, through buildAgentTree. */
+  function managed(pairs: [string, string | null, { archived?: boolean }?][]): Agent[] {
+    const agents = pairs.map(([id, manager, options], i) => {
+      const agent = makeAgent({ id, archived: options?.archived ?? false });
+      agent.meta.manager = manager;
+      agent.meta.created_epoch = i;
+      return agent;
+    });
+    buildAgentTree(agents);
+    return agents;
+  }
+  const listed = (agents: Agent[], id: string) =>
+    collectManagedAgents(agents, { id, repoPath: agents[0]!.repoPath }).map(({ agent, depth }) => `${agent.id}@${depth}`);
+
+  test("lists a manager's own agents at depth 1", () => {
+    expect(listed(managed([["mgr", null], ["c1", "mgr"], ["c2", "mgr"]]), "mgr")).toEqual(["c1@1", "c2@1"]);
   });
 
-  test("finds manager deep in tree", () => {
-    const grandchild = makeAgent({ id: "gc1" });
-    const deepManager = makeAgent({ id: "deep-mgr", children: [grandchild] });
-    const root = makeAgent({ id: "root", children: [deepManager] });
-    const result: { agent: Agent; depth: number }[] = [];
-    findManagerInTree(root, "deep-mgr", result);
-    expect(result).toHaveLength(1);
-    expect(result[0]!.agent.id).toBe("gc1");
+  test("lists a manager deep in the tree, and what its agents manage beneath them", () => {
+    expect(listed(managed([["root", null], ["deep-mgr", "root"], ["gc1", "deep-mgr"], ["gc2", "gc1"]]), "deep-mgr"))
+      .toEqual(["gc1@1", "gc2@2"]);
   });
 
   test("returns empty when manager not found", () => {
-    const root = makeAgent({ id: "root", children: [makeAgent({ id: "c1" })] });
-    const result: { agent: Agent; depth: number }[] = [];
-    findManagerInTree(root, "nonexistent", result);
-    expect(result).toHaveLength(0);
+    expect(listed(managed([["root", null], ["c1", "root"]]), "nonexistent")).toEqual([]);
   });
 
-  test("skips archived children of the found manager", () => {
-    const active = makeAgent({ id: "active" });
-    const archived = makeAgent({ id: "archived", archived: true });
-    const manager = makeAgent({ id: "mgr", children: [archived, active] });
-    const result: { agent: Agent; depth: number }[] = [];
-    findManagerInTree(manager, "mgr", result);
-    expect(result).toHaveLength(1);
-    expect(result[0]!.agent.id).toBe("active");
+  test("skips archived agents of the manager", () => {
+    expect(listed(managed([["mgr", null], ["archived", "mgr", { archived: true }], ["active", "mgr"]]), "mgr")).toEqual(["active@1"]);
+  });
+
+  test("follows meta.manager through a manager cycle, which the drawn tree cuts, each agent once", () => {
+    // a.manager = b, b.manager = c, c.manager = a: drawn a → c → b, so b has no drawn child.
+    const agents = managed([["a", "b"], ["b", "c"], ["c", "a"]]);
+    expect(agents.find((agent) => agent.id === "b")!.children).toEqual([]);
+    expect(listed(agents, "b")).toEqual(["a@1", "c@2"]);
+    expect(listed(agents, "a")).toEqual(["c@1", "b@2"]);
+    expect(listed(agents, "c")).toEqual(["b@1", "a@2"]);
+  });
+
+  test("a self-managed agent manages only its own agents, not itself", () => {
+    expect(listed(managed([["self", "self"], ["kid", "self"]]), "self")).toEqual(["kid@1"]);
   });
 });
 
@@ -1477,7 +1484,7 @@ describe("CLI tree output over manager cycles, self-managed agents and repo coor
     expect(rows.find((row) => row.id === "agent-spoke")!.manager).toBe("agent-hub");
   });
 
-  test("ib list --manager on each cycle member lists the members drawn beneath it and ends", async () => {
+  test("ib list --manager on each cycle member lists, by meta.manager, every member it manages and ends", async () => {
     await addForest();
     const [entry, middle, last] = await cycleOrder();
     const childrenOf = async (manager: string): Promise<string[]> => {
@@ -1486,16 +1493,19 @@ describe("CLI tree output over manager cycles, self-managed agents and repo coor
       return (JSON.parse(result.stdout) as { id: string }[]).map((row) => row.id);
     };
     expect(await childrenOf(entry!)).toEqual([middle!, last!]);
-    expect(await childrenOf(middle!)).toEqual([last!]);
-    // The entry names `last` as its manager, but the cycle is broken there: it is not drawn beneath it.
-    expect(await childrenOf(last!)).toEqual([]);
+    expect(await childrenOf(middle!)).toEqual([last!, entry!]);
+    // Review round 1: the entry names `last` as its manager. The drawn tree
+    // breaks the cycle there, but --manager follows meta.manager, not the drawing.
+    expect(await childrenOf(last!)).toEqual([entry!, middle!]);
 
-    const text = await cli.run(["list", "--manager", entry!]);
-    expect(text.exitCode).toBe(0);
-    expect(listRows(text.stdout)).toEqual([
-      { id: middle!, depth: 1, orphanMark: false },
-      { id: last!, depth: 2, orphanMark: false },
-    ]);
+    for (const [manager, rows] of [[entry!, [middle!, last!]], [last!, [entry!, middle!]]] as const) {
+      const text = await cli.run(["list", "--manager", manager]);
+      expect(text.exitCode).toBe(0);
+      expect(listRows(text.stdout)).toEqual([
+        { id: rows[0], depth: 1, orphanMark: false },
+        { id: rows[1], depth: 2, orphanMark: false },
+      ]);
+    }
   });
 
   test("ib list --manager on a self-managed agent lists nothing beneath it and ends", async () => {
@@ -1559,6 +1569,13 @@ describe("CLI tree output over manager cycles, self-managed agents and repo coor
       { id: "agent-rim", depth: 2, orphanMark: false },
       { id: "agent-lost", depth: 0, orphanMark: true },
     ]);
+
+    // Review round 1: `ib state --manager` follows meta.manager too, also
+    // where the drawn tree breaks the cycle (the entry names `last`).
+    const [entry, middle, last] = await cycleOrder();
+    const managed = await runState(["state", "--manager", last!, "--json"]);
+    expect(managed.exitCode).toBe(0);
+    expect((JSON.parse(managed.stdout) as { agents: { id: string }[] }).agents.map((row) => row.id)).toEqual([entry!, middle!]);
   });
 });
 

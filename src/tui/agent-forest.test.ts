@@ -83,8 +83,9 @@ describe("nestByManager", () => {
     const coord = item("coord", null, 1, true);
     const forest = nest([coord, item("k1", "coord", 2), item("k2", "coord", 3), item("g1", "k1", 4), item("solo", null, 0)]);
     expect(outline(forest)).toEqual(["solo", "k1", "  g1", "k2"]);
-    // No link points at the hidden item, and it has no child list.
-    expect(managerLinks(forest)).toEqual({ g1: "k1" });
+    // The hidden item has no child list, but the manager relation keeps it
+    // (review round 1: the Favorites chain passes a hidden coordinator).
+    expect(managerLinks(forest)).toEqual({ g1: "k1", k1: "coord", k2: "coord" });
     expect(forest.children.has(coord)).toBe(false);
     expect(forest.manager.has(coord)).toBe(false);
   });
@@ -94,7 +95,8 @@ describe("nestByManager", () => {
     const forest = nest([x, item("coord", "x", 2, true), item("y", "coord", 3)]);
     expect(outline(forest)).toEqual(["x", "y"]);
     expect(forest.children.get(x)).toBeUndefined();
-    expect(managerLinks(forest)).toEqual({});
+    // The manager relation still runs y → coord → x.
+    expect(managerLinks(forest)).toEqual({ coord: "x", y: "coord" });
   });
 
   test("a two-item cycle is entered at its first item in input order, whatever their spawn times; the entry keeps its manager link", () => {
@@ -180,12 +182,16 @@ describe("nestByManager", () => {
           expect(child.manager).toBe(parent.id);
         }
       }
-      // A link for each drawn item whose manager is found, drawn and not itself; none otherwise.
+      // The manager relation: a link for each item whose manager is found and
+      // not itself, hidden ones included (review round 1); none otherwise.
       const drawnManager = (i: Item): Item | undefined => {
         const found = i.manager === null ? undefined : byId.get(i.manager);
         return found && found !== i && !found.hidden ? found : undefined;
       };
-      for (const i of drawnItems) expect(forest.manager.get(i)).toBe(drawnManager(i));
+      for (const i of items) {
+        const found = i.manager === null ? undefined : byId.get(i.manager);
+        expect(forest.manager.get(i)).toBe(found === i ? undefined : found);
+      }
       // A root names no drawn manager, or no other root reaches it: its manager
       // chain runs into a cycle (it is a cycle's member, or beneath one).
       for (const root of forest.roots) {
@@ -364,7 +370,7 @@ describe("favoriteNodes", () => {
     const nodes: ForestNode[] = [];
     for (let i = 0; i < length; i++) {
       nodes.push({ key: `studio/app/n${i}`, managerKey: i === 0 ? (cyclic ? `studio/app/n${length - 1}` : null) : `studio/app/n${i - 1}`,
-        createdEpoch: i, state: "running", row: null as unknown as TreeAgentRow, children: [], manager: null });
+        createdEpoch: i, state: "running", row: null as unknown as TreeAgentRow, children: [], manager: null, passed: [] });
     }
     nodes.forEach((node, i) => {
       const manager = i > 0 ? nodes[i - 1]! : cyclic ? nodes[length - 1]! : null;

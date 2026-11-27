@@ -1321,9 +1321,11 @@ describe("reassign picker and @ jump over the tree pipeline's cycle, self-manage
     expect(reassignItems("agent-cyc-a")).toEqual([NO_PARENT, "agent-self", "agent-spoke"]);
   });
 
-  test("reassign on a cycle member past the entry excludes only the members drawn beneath it", () => {
-    expect(reassignItems("agent-cyc-c")).toEqual([NO_PARENT, "agent-cyc-a", "agent-self", "agent-spoke"]);
-    expect(reassignItems("agent-cyc-b")).toEqual([NO_PARENT, "agent-cyc-a", "agent-cyc-c", "agent-self", "agent-spoke"]);
+  test("reassign on a cycle member past the entry excludes every other member: each manages it by meta.manager", () => {
+    // Review round 1: the drawn tree cuts the cycle at the entry, but
+    // reassignAgent refuses every member as circular, so the picker offers none.
+    expect(reassignItems("agent-cyc-c")).toEqual([NO_PARENT, "agent-self", "agent-spoke"]);
+    expect(reassignItems("agent-cyc-b")).toEqual([NO_PARENT, "agent-self", "agent-spoke"]);
   });
 
   test("reassign on a self-managed agent excludes only itself, and offers a coordinator's child", () => {

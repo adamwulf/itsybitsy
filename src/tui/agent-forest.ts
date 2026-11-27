@@ -17,7 +17,7 @@
  * - `treeConnectors` is the one routine that builds connector strings, for
  *   drawForest and for flattenAgentTree in src/agents.ts.
  */
-import type { FlatEntry } from "../agents";
+import type { Agent, FlatEntry } from "../agents";
 import { localAgentKey } from "./row-keys";
 
 /** What nestByManager needs to know about the items it nests. */
@@ -41,9 +41,10 @@ export interface ManagerForest<T> {
    */
   children: Map<T, T[]>;
   /**
-   * The manager each drawn item names, when it is found, drawn and not the
-   * item itself, also where the item does not sit beneath it (a manager
-   * cycle's entry). The Favorites view follows these links (SPEC §17.1).
+   * The manager relation itself: the manager each item names, hidden items
+   * and hidden managers included, when it is found and is not the item
+   * itself, also where the item does not sit beneath it (a manager cycle's
+   * entry). The Favorites view follows it (SPEC §17.1, `linkManagerChain`).
    */
   manager: Map<T, T>;
 }
@@ -73,13 +74,16 @@ export function nestByManager<T>(items: readonly T[], options: NestOptions<T>): 
   const manager = new Map<T, T>();
   const childLists = new Map<T, T[]>();
   const starts: T[] = [];
-  for (const item of drawn) {
+  for (const item of items) {
     const found = managerOf(item);
-    if (found === undefined || found === item || hidden(found)) {
+    if (found !== undefined && found !== item) manager.set(item, found);
+  }
+  for (const item of drawn) {
+    const found = manager.get(item);
+    if (found === undefined || hidden(found)) {
       starts.push(item);
       continue;
     }
-    manager.set(item, found);
     const siblings = childLists.get(found);
     if (siblings) siblings.push(item);
     else childLists.set(found, [item]);
@@ -154,31 +158,91 @@ export interface ForestNode<Row extends TreeAgentRow = TreeAgentRow> {
   /** The agents nested beneath this one, in spawn order. */
   children: ForestNode<Row>[];
   /**
-   * The node of the manager this agent names, when that manager is in the
-   * same forest (same machine and repo) and is not the agent itself; null
-   * otherwise. It is set where the agent does not sit beneath it too (a
-   * manager cycle's entry), so the Favorites view can follow the manager
-   * chain apart from the drawn tree.
+   * The next drawn agent up this agent's manager chain (SPEC §17.1), in the
+   * same forest (same machine and repo): its manager's node, or, when its
+   * manager is a hidden repo coordinator, the node of the first drawn agent
+   * above it. Null when the chain leaves the forest first: no manager, a
+   * manager that is gone, the agent itself, or a loop of hidden agents. The
+   * chain follows the manager relation, not the drawn tree, so a manager
+   * cycle's entry is linked to the member it names too.
    */
   manager: ForestNode<Row> | null;
+  /**
+   * The keys of the agents the chain passes on the way to `manager` that
+   * have no node (hidden repo coordinators), and last, when `manager` is
+   * null, the key of a gone manager. Each counts as a favorite of the chain.
+   */
+  passed: readonly string[];
 }
 
 export type LocalNode = ForestNode<LocalAgentRow>;
+
+/**
+ * The manager relation by metadata (`Agent.managerAgent`) for an agent that
+ * went through buildAgentTree; for one that did not (a hand-built agent),
+ * the agent in `agents` with its `meta.manager` id in its own repo, not
+ * archived. Null when it names none, names itself, or names no such agent.
+ */
+export function managerByMetadata(agent: Agent, agents: readonly Agent[]): Agent | null {
+  if (agent.managerAgent !== undefined) return agent.managerAgent;
+  const id = agent.meta.manager;
+  if (!id) return null;
+  const manager = agents.find((other) => other.id === id && other.repoPath === agent.repoPath && !other.archived);
+  return manager === undefined || manager === agent ? null : manager;
+}
+
+/** How linkManagerChain steps up one machine's manager relation. */
+export interface ChainSteps<A> {
+  /** The manager `agent` names, found on its machine and in its repo (hidden ones included), or undefined. */
+  managerOf: (agent: A) => A | undefined;
+  /** The key of the manager `agent` names, found or not; null when it names none. */
+  namedKey: (agent: A) => string | null;
+  keyOf: (agent: A) => string;
+  /** The agent's node in this forest; undefined for an agent the tree does not draw. */
+  nodeOf: (agent: A) => ForestNode | undefined;
+}
+
+/**
+ * Where `agent`'s manager chain goes (ForestNode.manager and .passed): up
+ * the manager relation, past the agents the tree does not draw, to the next
+ * drawn one. Local (localForest) and remote (collectPeerRepos) nodes are
+ * linked by it alike.
+ */
+export function linkManagerChain<A>(agent: A, steps: ChainSteps<A>): { manager: ForestNode | null; passed: string[] } {
+  const passed: string[] = [];
+  const seen = new Set<A>([agent]);
+  for (let current = agent; ;) {
+    const next = steps.managerOf(current);
+    if (next === undefined) {
+      const gone = steps.namedKey(current);
+      if (gone !== null && gone !== steps.keyOf(current)) passed.push(gone);
+      return { manager: null, passed };
+    }
+    const node = steps.nodeOf(next);
+    if (node !== undefined) return { manager: node, passed };
+    if (seen.has(next)) return { manager: null, passed };
+    seen.add(next);
+    passed.push(steps.keyOf(next));
+    current = next;
+  }
+}
 
 /**
  * A repo's local agent rows (the run beneath its header, in flat-list order)
  * as a forest. flattenAgentTree already nested them by manager
  * (nestByManager), within the agent's own repo, and wrote that nesting as
  * each row's depth: a row sits beneath the nearest row above it that is less
- * deep. A node's `manager` is the run's node with its manager's key; the run
- * is one repo's, whose ids are unique. The manager key (an empty manager is
- * none) is what the Favorites view checks for a favorite manager that is gone.
+ * deep. Each node's manager chain follows the manager relation buildAgentTree
+ * resolved (`Agent.managerAgent`, by repo path, so two repos that share a
+ * registry name never lend each other a manager), through hidden repo
+ * coordinators. An agent that never went through buildAgentTree (a
+ * hand-built row) finds its manager among the run's rows by id, in its own
+ * repo. The manager key (an empty manager is none) names a gone manager.
  */
 export function localForest(rows: readonly LocalAgentRow[], machine: string): LocalNode[] {
   const roots: LocalNode[] = [];
   const open: LocalNode[] = [];
-  const byKey = new Map<string, LocalNode>();
-  const nodes: LocalNode[] = [];
+  const byAgent = new Map<Agent, LocalNode>();
   for (const row of rows) {
     const { agent } = row;
     const manager = agent.meta.manager;
@@ -190,19 +254,23 @@ export function localForest(rows: readonly LocalAgentRow[], machine: string): Lo
       row,
       children: [],
       manager: null,
+      passed: [],
     };
-    if (!byKey.has(node.key)) byKey.set(node.key, node);
-    nodes.push(node);
+    if (!byAgent.has(agent)) byAgent.set(agent, node);
     while (open.length > 0 && open.at(-1)!.row.depth >= row.depth) open.pop();
     const parent = open.at(-1);
     if (parent) parent.children.push(node);
     else roots.push(node);
     open.push(node);
   }
-  for (const node of nodes) {
-    const found = node.managerKey === null ? undefined : byKey.get(node.managerKey);
-    node.manager = found === undefined || found === node ? null : found;
-  }
+  const runAgents = [...byAgent.keys()];
+  const steps: ChainSteps<Agent> = {
+    managerOf: (agent) => managerByMetadata(agent, runAgents) ?? undefined,
+    namedKey: (agent) => agent.meta.manager ? localAgentKey(machine, { repoRegistryName: agent.repoRegistryName, id: agent.meta.manager }) : null,
+    keyOf: (agent) => localAgentKey(machine, agent),
+    nodeOf: (agent) => byAgent.get(agent),
+  };
+  for (const [agent, node] of byAgent) Object.assign(node, linkManagerChain(agent, steps));
   return roots;
 }
 
@@ -221,9 +289,11 @@ export function inSpawnOrder(local: readonly ForestNode[], remote: readonly Fore
  * chain reaches a favorite. The chain is the agent, its manager, that
  * manager's manager and so on, following `manager` links rather than the
  * drawn tree, so a manager cycle drawn from its entry still passes a favorite
- * to every member. It ends at a repeat (a cycle) or at an agent whose
- * manager is not in the forest; that manager still counts when its key is a
- * favorite (a gone favorite manager keeps its orphans showing).
+ * to every member. The agents a link passes without a node (`passed`: a
+ * hidden repo coordinator, a gone manager at the end) count too, so a
+ * favorite above a hidden coordinator reaches the agents beneath it, and a
+ * gone favorite manager keeps its orphans showing. The chain ends at a
+ * repeat (a cycle) or where it leaves the forest.
  *
  * Each node is decided once: a chain stops at a node already decided, and a
  * cycle's members share one answer, so a long chain costs one step per node.
@@ -246,14 +316,11 @@ export function favoriteNodes(roots: readonly ForestNode[], favorites: ReadonlyS
       if (onPath.has(node)) break; // a cycle with no favorite on it
       path.push(node);
       onPath.add(node);
-      if (favorites.has(node.key)) {
+      if (favorites.has(node.key) || node.passed.some((key) => favorites.has(key))) {
         answer = true;
         break;
       }
-      if (node.manager === null) {
-        answer = node.managerKey !== null && favorites.has(node.managerKey);
-        break;
-      }
+      if (node.manager === null) break;
     }
     for (const node of path) {
       decided.set(node, answer);

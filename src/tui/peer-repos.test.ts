@@ -164,18 +164,21 @@ test("a peer's repo coordinator is hidden: its children sit at the root with the
     // The coordinator is not counted: the header counts the rows it can show.
     agentCount: 5,
   });
-  // The hidden coordinator's key is still the child's manager key.
+  // The hidden coordinator's key is still the child's manager key, and its chain passes it.
   expect(repo.nodes.find((node) => node.row.remote.id === "k1")!.managerKey).toBe("Desk/App/coord");
+  expect(repo.nodes.find((node) => node.row.remote.id === "k1")!.passed).toEqual(["Desk/App/coord"]);
 });
 
-test("a peer's repo coordinator nested under an agent leaves that agent childless, and its children sit at the root", () => {
+test("a peer's repo coordinator nested under an agent leaves that agent childless, and its children sit at the root, chained up to that agent", () => {
   const repo = collectPeerRepos([link("peer", "Desk", [agent("x", null, 1), coordinator("coord", "x", 2), agent("y", "coord", 3), agent("y-kid", "y", 4)])]).get("/app")!;
   expect(shape(repo)).toEqual({
     rows: ["├── Desk/x", "└── Desk/y", "    └── Desk/y-kid"],
-    manager: { "Desk/x": null, "Desk/y": null, "Desk/y-kid": "Desk/y" },
+    // Review round 1: the manager chain passes the hidden coordinator to x.
+    manager: { "Desk/x": null, "Desk/y": "Desk/x", "Desk/y-kid": "Desk/y" },
     orphaned: { "Desk/x": false, "Desk/y": false, "Desk/y-kid": false },
     agentCount: 3,
   });
+  expect(repo.nodes.find((node) => node.row.remote.id === "y")!.passed).toEqual(["Desk/App/coord"]);
 });
 
 test("two peers with the same cycle ids: each node is linked to its manager on its own machine, and the trees interleave by spawn time", () => {

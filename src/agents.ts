@@ -208,7 +208,20 @@ export interface Agent {
   /** Actual agents/<id> or timestamped archive directory backing this record. */
   storageDir?: string;
   orphaned?: boolean;
+  /**
+   * The agents drawn beneath this one by buildAgentTree, which breaks a
+   * manager cycle to draw it. For "who manages whom" read `managerAgent`.
+   */
   children: Agent[];
+  /**
+   * The manager relation by metadata, as buildAgentTree resolved it: the
+   * agent `meta.manager` names in this agent's repo, a hidden repo
+   * coordinator or a cycle member included. Null when it names none, names
+   * itself, or names an agent that is missing or archived. Undefined until
+   * buildAgentTree runs. Unlike `children`, it is never cut to draw a cycle,
+   * so the Favorites chain, `ib list --manager` and reassign's picker read it.
+   */
+  managerAgent?: Agent | null;
 }
 
 export interface PendingQuestion {
@@ -2134,12 +2147,62 @@ export function buildAgentTree(agents: Agent[]): Agent[] {
   };
 
   const { roots, children } = nestByManager(agents, { managerOf, createdEpoch: createdEpochOf });
-  for (const agent of agents) {
+  agents.forEach((agent, index) => {
     agent.children = children.get(agent) ?? [];
+    const manager = managerOf(agent);
+    agent.managerAgent = manager === undefined || manager === agent ? null : manager;
     // If manager is set but not found or is archived, mark as orphaned
-    agent.orphaned = !!agent.meta.manager && managerOf(agent) === undefined;
-  }
+    agent.orphaned = !!agent.meta.manager && manager === undefined;
+    listOrder.set(agent, index);
+  });
   return roots;
+}
+
+/**
+ * Each agent's place in the list buildAgentTree was given (its machine's
+ * order, readAllAgents'): the order a peer's snapshot keeps, which decides a
+ * manager cycle's entry. flattenAgentTree draws the display forest in it, so
+ * the same agents give the same tree here and on a paired machine.
+ */
+const listOrder = new WeakMap<Agent, number>();
+
+/**
+ * The agents `manager` manages, by metadata (SPEC §9.3 `ib list --manager`):
+ * those whose `meta.manager` names it, then those theirs name, and so on,
+ * each once and depth first, siblings oldest first, with their depth below
+ * `manager` (1 for its own). Read from `managerAgent`, not from the drawn
+ * tree, so a manager cycle broken to draw it still lists every agent each
+ * member manages; the walk stops at an agent it has listed. Archived agents
+ * are left out, with what only they manage. `agents` must have gone through
+ * buildAgentTree; `manager` is matched by id and repo.
+ */
+export function collectManagedAgents(agents: readonly Agent[], manager: { id: string; repoPath: string }): { agent: Agent; depth: number }[] {
+  const managed = new Map<Agent, Agent[]>();
+  const tops: Agent[] = [];
+  for (const agent of agents) {
+    if (agent.archived) continue;
+    const m = agent.managerAgent;
+    if (!m) continue;
+    if (m.id === manager.id && sameRepoPath(m.repoPath, manager.repoPath)) tops.push(agent);
+    else {
+      const list = managed.get(m);
+      if (list) list.push(agent);
+      else managed.set(m, [agent]);
+    }
+  }
+  const bySpawn = (a: Agent, b: Agent): number => createdEpochOf(a) - createdEpochOf(b);
+  const result: { agent: Agent; depth: number }[] = [];
+  const listed = new Set<Agent>();
+  const stack = [...tops].sort(bySpawn).reverse().map((agent) => ({ agent, depth: 1 }));
+  while (stack.length > 0) {
+    const { agent, depth } = stack.pop()!;
+    if (listed.has(agent) || (agent.id === manager.id && sameRepoPath(agent.repoPath, manager.repoPath))) continue;
+    listed.add(agent);
+    result.push({ agent, depth });
+    const kids = [...(managed.get(agent) ?? [])].sort(bySpawn);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push({ agent: kids[i]!, depth: depth + 1 });
+  }
+  return result;
 }
 
 export type FlatEntry =
@@ -2463,7 +2526,13 @@ interface DisplayNode extends StateTree {
  * by the one nesting rule (nestByManager, SPEC §20.5) with every repo
  * coordinator hidden, wherever it sits: its children sit at the root, as a
  * peer's do. Archived agents are left out (nobody nests beneath one).
- * `roots` and the `children` beneath them are acyclic, so the walk ends.
+ *
+ * It nests from the manager relation itself (`managerAgent`) in the order
+ * buildAgentTree was given the agents, as a peer's tree nests from its
+ * snapshot, not from buildAgentTree's drawing: that drawing breaks a cycle
+ * through a coordinator before the coordinator is hidden, which would cut
+ * another edge. Hand-built agents that never went through buildAgentTree
+ * keep their `children`. The walk over `children` ends: they are acyclic.
  */
 function displayForest(roots: readonly Agent[]): DisplayNode[] {
   const agents: Agent[] = [];
@@ -2479,8 +2548,10 @@ function displayForest(roots: readonly Agent[]): DisplayNode[] {
       stack.push(child);
     }
   }
+  const resolved = agents.every((agent) => agent.managerAgent !== undefined && listOrder.has(agent));
+  if (resolved) agents.sort((a, b) => listOrder.get(a)! - listOrder.get(b)!);
   const forest = nestByManager(agents, {
-    managerOf: (agent) => parentOf.get(agent),
+    managerOf: (agent) => (resolved ? agent.managerAgent ?? undefined : parentOf.get(agent)),
     createdEpoch: createdEpochOf,
     hidden: (agent) => agent.meta.agentType === REPO_COORDINATOR_TYPE,
   });

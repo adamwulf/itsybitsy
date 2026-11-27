@@ -31,6 +31,7 @@ import { parseStateForCli } from "../parse-state";
 import { metadataCliOrClaude } from "../agent-cli";
 import { openInGhostty, openPathInGhostty } from "../ghostty";
 import { buildFolderItems } from "./folder-browser";
+import { managerByMetadata } from "./agent-forest";
 import { truncatePeerField } from "./peer-repos";
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
@@ -574,17 +575,22 @@ export function handlePause(ctx: ActionCtx) {
   });
 }
 
-/** Collect all descendant IDs of an agent (recursive). */
-function getDescendantIds(agent: Agent): Set<string> {
-  const ids = new Set<string>();
-  function walk(a: Agent) {
-    for (const child of a.children) {
-      ids.add(child.id);
-      walk(child);
-    }
+/**
+ * Whether `candidate` is managed by `agent`, directly or further down: its
+ * manager chain by metadata (managerByMetadata, which passes hidden repo
+ * coordinators and never the drawn tree's cut) reaches `agent`. These are
+ * the managers reassignAgent refuses as circular (getDescendantsRecursive
+ * walks the same `meta.manager` relation on disk). The walk stops at a repeat.
+ */
+function isManagedBy(candidate: Agent, agent: Agent, agents: readonly Agent[]): boolean {
+  const same = (a: Agent): boolean => a.id === agent.id && a.repoPath === agent.repoPath;
+  const seen = new Set<Agent>([candidate]);
+  for (let m = managerByMetadata(candidate, agents); m !== null; m = managerByMetadata(m, agents)) {
+    if (same(m)) return true;
+    if (seen.has(m)) return false;
+    seen.add(m);
   }
-  walk(agent);
-  return ids;
+  return false;
 }
 
 const NO_PARENT_LABEL = "(No parent - make root)";
@@ -596,19 +602,18 @@ export function handleReassign(ctx: ActionCtx) {
 
   // Collect all agents in the same repo, excluding:
   // - the agent being reassigned
-  // - its descendants (circular dependency prevention)
+  // - its descendants by meta.manager (circular dependency prevention)
   // - worker agents (can't be managers)
   // - archived agents
-  const descendantIds = getDescendantIds(agent);
-  const candidates = ctx.agentTree.flatList
-    .filter((f): f is Extract<FlatEntry, { kind: "agent" }> =>
-      f.kind === "agent" &&
-      f.agent.repoPath === agent.repoPath &&
-      f.agent.id !== agent.id &&
-      !descendantIds.has(f.agent.id) &&
-      !f.agent.meta.worker &&
-      !f.agent.archived
-    );
+  const rows = ctx.agentTree.flatList.filter((f): f is Extract<FlatEntry, { kind: "agent" }> => f.kind === "agent");
+  const rowAgents = rows.map((f) => f.agent);
+  const candidates = rows.filter((f) =>
+    f.agent.repoPath === agent.repoPath &&
+    f.agent.id !== agent.id &&
+    !isManagedBy(f.agent, agent, rowAgents) &&
+    !f.agent.meta.worker &&
+    !f.agent.archived
+  );
 
   // Build display items: "(No parent)" first, then candidate agents
   const allItems = [

@@ -36,7 +36,8 @@ import { setLayoutPath, loadLayout, flushPendingSave, cancelPendingSave } from "
 import type { PeersDialogService } from "./peers-dialog";
 import type { PeerServiceView } from "../peers/service";
 import { parsePairTarget, type PairStage } from "../peers/pairing";
-import type { RemoteAgent, RemoteQuestion } from "../peers/peer-link";
+import { SEND_UNKNOWN, type RemoteAgent, type RemoteQuestion } from "../peers/peer-link";
+import type { SendHeader } from "../peers/send-frame";
 import type { RemotePermissionOutcome } from "../peers/remote-permissions";
 import type { RemoteLifecycleOutcome } from "../peers/remote-lifecycle";
 import { setWatchLogPath, resetWatchLogPath } from "../watch-log";
@@ -12564,6 +12565,133 @@ describe("Unified peer repos in the Agents tree", () => {
     expect(header().match(/Esc: cancel/g)).toHaveLength(1);
     pending.resolve(service.sendRemoteMessage.mock.calls[0]![1].id);
     await waitFor(() => dashboard.notice === "Sent to Laptop B/abc-nick");
+  });
+
+  describe("the s dialog's fan-out (plan Phase 12)", () => {
+    afterEach(() => {
+      resetStagedSenderForTests();
+    });
+
+    interface ScriptedSend { peer: string; header: SendHeader; signal: AbortSignal; written(): void; resolve(): void }
+
+    /** Remote sends that wait for the test; an abort rejects one, with SEND_UNKNOWN once it is written, as requestSend does. */
+    function scriptSends(service: FakePeerService): ScriptedSend[] {
+      const calls: ScriptedSend[] = [];
+      service.sendRemoteMessage.mockImplementation((peer, header, _source, transfer) => {
+        const reply = Promise.withResolvers<string>();
+        const signal = transfer!.signal!;
+        let sent = false;
+        signal.addEventListener("abort", () => reply.reject(sent ? new Error(SEND_UNKNOWN) : signal.reason), { once: true });
+        calls.push({ peer, header, signal, written: () => { sent = true; transfer?.onSent?.(); }, resolve: () => reply.resolve(header.id) });
+        return reply.promise;
+      });
+      return calls;
+    }
+
+    /** `s` on the selected row, Ctrl-A `cycles` times (this agent → all → local → remote), then Send `text`. */
+    function fanOut(dashboard: DashboardComponent, cycles: number, text: string) {
+      dashboard.handleInput("s");
+      const send = assertDialog(dashboard.dialog, "textarea");
+      for (let i = 0; i < cycles; i++) dashboard.handleInput("\x01");
+      send.onSubmit(text);
+      return send;
+    }
+
+    const header = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH)[0]!);
+
+    test("from a local row: one pending entry, k/N, no single-send entries, and Esc on any row cancels the unwritten remainder", async () => {
+      const { dashboard, service, local } = setup();
+      setStagedSenderForTests(async () => ({ ok: true, exitCode: 0, stdout: "", stderr: "" }));
+      const calls = scriptSends(service);
+      expect(dashboard.agentTree.selectedAgent).toBe(local);
+      const send = fanOut(dashboard, 1, "hello all");
+      expect(send.target!.choice).toBe("all");
+      // Laptop B's three non-stopped agents, one at a time; Laptop C is offline.
+      await waitFor(() => calls.length === 1, { message: "the first remote send" });
+      expect(dashboard.dialog).toBeNull();
+      await waitFor(() => header(dashboard).startsWith("ib — sending to 4 agents… 1/4  Esc: cancel"), { message: "the entry after the local send" });
+      expect(header(dashboard)).not.toContain("sending to Laptop B/");
+      // In tree order: worker-abc's manager first.
+      expect(calls[0]!.header).toMatchObject({ message: "hello all", target: { kind: "agent", repo: "itsybitsy", agent: "manager-def" } });
+
+      // Esc on another row: the in-flight one is aborted and the queued ones never start.
+      selectByKey(dashboard, agentKey(PEER_B, "other-repo", "agent-1"));
+      dashboard.handleInput("\x1b");
+      expect(calls[0]!.signal.aborted).toBe(true);
+      await waitFor(() => dashboard.notice === "Sent to 1 agents (1 local, 0 remote), 3 cancelled", { message: "the fan-out's notice" });
+      expect(calls.length).toBe(1);
+      expect(header(dashboard)).not.toContain("sending to");
+      // Cancelled recipients bring the dialog back with its draft's choice.
+      expect(dashboard.dialog).toBe(send);
+      expect(send.target!.choice).toBe("all");
+    });
+
+    test("from a remote row: after a write Esc cancels only the rest, then says it is waiting for the peer", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      selectByKey(dashboard, WORKER_KEY);
+      fanOut(dashboard, 3, "hello remote");
+      await waitFor(() => calls.length === 1, { message: "the first remote send" });
+      calls[0]!.written();
+      expect(header(dashboard)).toStartWith("ib — sending to 3 agents… 0/3  Esc: cancel");
+      dashboard.handleInput("\x1b");
+      expect(calls[0]!.signal.aborted).toBe(false);
+      // Nothing left to cancel: the hint goes, and Esc says why.
+      expect(header(dashboard)).toStartWith("ib — sending to 3 agents… 2/3");
+      expect(header(dashboard)).not.toContain("Esc: cancel");
+      dashboard.handleInput("\x1b");
+      expect(dashboard.notice).toBe("Cannot cancel: waiting for Laptop B to confirm");
+      calls[0]!.resolve();
+      await waitFor(() => dashboard.notice === "Sent to 1 agents (0 local, 1 remote), 2 cancelled", { message: "the fan-out's notice" });
+      expect(calls.length).toBe(1);
+    });
+
+    test("Esc order: a selected receipt, then a single send for the selected row, then the newest fan-out", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      fanOut(dashboard, 3, "fan");
+      await waitFor(() => calls.length === 1, { message: "the fan-out's first send" });
+      selectByKey(dashboard, WORKER_KEY);
+      dashboard.handleInput("s");
+      assertDialog(dashboard.dialog, "textarea").onSubmit("single");
+      await waitFor(() => calls.length === 2, { message: "the single send" });
+      const [fan, single] = calls as [ScriptedSend, ScriptedSend];
+      expect(single.header.message).toBe("single");
+      service.set({ incoming: [{ id: "first", label: "Laptop → worker", bytes: 3, total: 12 }] });
+      // The fan-out's entry keeps its hint off while Esc would reach the single send.
+      expect(header(dashboard)).toContain("sending to 3 agents… 0/3");
+      expect(header(dashboard).match(/Esc: cancel/g)).toHaveLength(1);
+
+      dashboard.handleInput("\x14");
+      dashboard.handleInput("\x1b");
+      expect(service.cancelReceipt.mock.calls).toEqual([["first"]]);
+      expect([fan.signal.aborted, single.signal.aborted]).toEqual([false, false]);
+      service.set({ incoming: [] });
+
+      dashboard.handleInput("\x1b");
+      expect([fan.signal.aborted, single.signal.aborted]).toEqual([false, true]);
+      // The cancelled single send brings back its own dialog; close it.
+      await waitFor(() => dashboard.dialog !== null, { message: "the single send's dialog back" });
+      dashboard.closeDialog();
+
+      dashboard.handleInput("\x1b");
+      expect(fan.signal.aborted).toBe(true);
+      await waitFor(() => dashboard.notice === "Sent to 0 agents (0 local, 0 remote), 3 cancelled", { message: "the fan-out's notice" });
+    });
+
+    test("shutdown stops a pending fan-out, written sends included, and waits for it", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      selectByKey(dashboard, WORKER_KEY);
+      fanOut(dashboard, 3, "bye");
+      await waitFor(() => calls.length === 1, { message: "the first remote send" });
+      calls[0]!.written();
+      await dashboard.stopRemoteSends();
+      expect(calls[0]!.signal.aborted).toBe(true);
+      expect(calls.length).toBe(1);
+      expect(header(dashboard)).not.toContain("sending to");
+      expect(dashboard.notice).toBe("Sent to 0 agents (0 local, 0 remote), 2 cancelled, 1 unknown — check Laptop B/itsybitsy/manager-def…");
+    });
   });
 
   test("incoming notices and overlapping completions leave each pending send visible", async () => {

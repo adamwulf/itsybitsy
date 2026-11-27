@@ -2234,7 +2234,9 @@ export function subtreeHasNonStopped(node: StateTree): boolean {
  * The nodes under `roots` for which subtreeHasNonStopped holds, found in one
  * pass instead of one walk per node: what the Agents tab's running-only view
  * keeps, local and remote alike (SPEC §20.5), so a long chain from a peer
- * costs one step per node.
+ * costs one step per node. Like subtreeHasNonStopped it never looks beneath
+ * an archived node, so a node below one is left out even when it is live
+ * (the Agents tab's forests hold no archived node).
  */
 export function nonStoppedSubtrees<T extends StateTree>(roots: readonly T[]): Set<T> {
   const kept = new Set<T>();

@@ -35,9 +35,13 @@
  *   before or during staging. It also rejects with the error of a remote
  *   candidate search that cannot read a path (not a missing one), before any
  *   picker, as a single remote send does. A rejection sends nothing.
- * - The local copies stay after success, as for a local send (SPEC §4.1.2:
- *   they remain until OS cleanup). The caller calls `release()` once, after
- *   the last remote recipient finishes, to remove the remote staging.
+ * - On success the caller owns the local copy. Once a local recipient has
+ *   accepted a message that refers to it, it stays, as for a local send (SPEC
+ *   §4.1.2: it remains until OS cleanup). When none did (each failed, or was
+ *   cancelled or stopped), nothing refers to it, and the caller removes it
+ *   with `discardLocalCopy()` after the last local delivery has ended. The
+ *   caller calls `release()` once, after the last remote recipient finishes,
+ *   to remove the remote staging.
  */
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { references, type PathReference } from "../message-attachments";
@@ -93,6 +97,13 @@ export interface FanOutAttachments {
   };
   /** Remove the remote staging. Call once, after the last remote recipient finishes; idempotent, never rejects. */
   release(): Promise<void>;
+  /**
+   * Remove the local copy that `localText` refers to, when no local recipient
+   * accepted it; call it after the last local delivery has ended. Idempotent,
+   * never rejects; a directory that cannot be removed goes to
+   * `onCleanupError`. Does nothing when nothing was copied.
+   */
+  discardLocalCopy(): Promise<void>;
 }
 
 /** One picker row: a file the message names, however many ways it spells it. */
@@ -174,13 +185,15 @@ export async function prepareFanOutAttachments(req: FanOutAttachmentRequest): Pr
   signal?.throwIfAborted();
   const { rows, noPassthrough } = await pickerRows(req);
   signal?.throwIfAborted();
-  const outcome = (localText: string, staged?: StagedPeerAttachments): FanOutAttachments => {
+  const outcome = (localText: string, staged?: StagedPeerAttachments, directory?: string): FanOutAttachments => {
     let released: Promise<void> | undefined;
+    let discarded: Promise<void> | undefined;
     const files = staged?.files ?? [];
     return {
       localText,
       remote: { text, noPassthrough, files, filesDir: staged?.filesDir, totalBytes: files.reduce((sum, file) => sum + file.size, 0) },
       release: () => released ??= staged ? staged.cleanup() : Promise.resolve(),
+      discardLocalCopy: () => discarded ??= removeLocalCopy(directory, onCleanupError),
     };
   };
   if (!rows.length) return outcome(text);
@@ -215,5 +228,5 @@ export async function prepareFanOutAttachments(req: FanOutAttachmentRequest): Pr
     await removeLocalCopy(directory, onCleanupError);
     throw err;
   }
-  return outcome(localText, staged);
+  return outcome(localText, staged, directory);
 }

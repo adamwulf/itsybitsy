@@ -18,6 +18,7 @@ import type { PeersDialogService } from "./peers-dialog";
 import { remoteSendDenial } from "../peers/remote-start-caller";
 import * as runtimeNames from "../runtime-names";
 import * as dashboardAttachments from "../peers/dashboard-attachments";
+import * as fanoutAttachments from "./fanout-attachments";
 import { buildFolderItems } from "./folder-browser";
 import { createRepoSpawnCtx } from "../create-repo";
 import { makeGitIdentity } from "../test-git-identity";
@@ -42,7 +43,7 @@ import { setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { readTeams, createTeam, addMember, removeMember, deleteTeam } from "../teams";
 import { teamLogPath, channelPath, appendChannelMessage, appendTeamLog } from "../team-channel";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { saveRegistry, loadRegistry } from "../registry";
 import {
   writeAgentTransient,
@@ -4513,6 +4514,81 @@ describe("handleSend — the To: field's fan-out (plan Phase 12)", () => {
     });
 
     const outgoing = () => Array.fromAsync(new Bun.Glob("root/outgoing/*").scan({ cwd: staging, onlyFiles: false }));
+    /** The local copy directories that exist now (the redirected /tmp/itsybitsy-attachments-XXXX). */
+    const localCopies = () => readdirSync(dir).filter((name) => name.startsWith("itsybitsy-attachments-"));
+
+    /** Open the `s` dialog, pick `choice`, send `text` and check every row of the one picker. */
+    async function sendChecked(m: ReturnType<typeof makeMockCtx>, choice: "all" | "local", text: string) {
+      handleSend(m.ctx);
+      const d = assertDialog(m.dialogs[0]!, "textarea");
+      d.target!.choice = choice;
+      d.onSubmit(text);
+      const picker = assertDialog(await waitForValue(() => m.ctx.dialog?.type === "multi-select" ? m.ctx.dialog : undefined,
+        { message: "the picker", timeoutMs: WAIT_MS }), "multi-select");
+      await picker.onSubmit(picker.items.map((_, i) => i));
+      await m.flushActions();
+    }
+
+    test("no local recipient accepting removes the local copy after the last local send, while a remote one accepts", async () => {
+      const file = join(dir, "notes.txt");
+      await Bun.write(file, "notes");
+      const agents = ["mine", "other"].map((id) => makeAgent({ id, repoPath: dir }));
+      const copiesAtSend: number[] = [];
+      const local = recordLocal(() => { copiesAtSend.push(localCopies().length); return true; });
+      const m = makeMockCtx({ agent: agents[0]!, flatList: agents.map((a) => makeFlatAgent(a)), remoteRows: [row(PEER_B, "Laptop B", "theirs")] });
+      const peers = fakePeers(m.ctx);
+      await sendChecked(m, "all", `See ${file}`);
+      expect(local.map((s) => s.to)).toEqual(["test/mine", "test/other"]);
+      expect(local[0]!.message).toContain(join(dir, "itsybitsy-attachments-"));
+      expect(peers.calls.length).toBe(1);
+      expect(m.notices.at(-1)).toBe("Sent to 1 agents (0 local, 1 remote), 2 failed");
+      // The copy was there for each local send; nothing refers to it now.
+      expect(copiesAtSend).toEqual([1, 1]);
+      expect(localCopies()).toEqual([]);
+      expect(await outgoing()).toEqual([]);
+    });
+
+    test("a cancel as preparation ends sends to nobody and removes the local copy and the staging", async () => {
+      const file = join(dir, "notes.txt");
+      await Bun.write(file, "notes");
+      const mine = makeAgent({ id: "mine", repoPath: dir });
+      const local = recordLocal();
+      const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)], remoteRows: [row(PEER_B, "Laptop B", "theirs")] });
+      const peers = fakePeers(m.ctx);
+      const prepare = fanoutAttachments.prepareFanOutAttachments;
+      const copiesWhenCancelled: number[] = [];
+      const spy = spyOn(fanoutAttachments, "prepareFanOutAttachments").mockImplementation(async (req) => {
+        const prepared = await prepare(req);
+        // Esc, or shutdown, once everything is staged and before the round starts.
+        copiesWhenCancelled.push(localCopies().length);
+        m.tracked.at(-1)!.cancel();
+        return prepared;
+      });
+      try {
+        await sendChecked(m, "all", `See ${file}`);
+        expect(copiesWhenCancelled).toEqual([1]);
+        expect(local.length + peers.calls.length).toBe(0);
+        expect(m.notices.at(-1)).toBe("Send cancelled");
+        expect(localCopies()).toEqual([]);
+        expect(await outgoing()).toEqual([]);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    test("a local recipient accepting keeps the local copy its message refers to", async () => {
+      const file = join(dir, "notes.txt");
+      await Bun.write(file, "notes");
+      const agents = ["mine", "other"].map((id) => makeAgent({ id, repoPath: dir }));
+      const local = recordLocal((agent) => agent.id === "other");
+      const m = makeMockCtx({ agent: agents[0]!, flatList: agents.map((a) => makeFlatAgent(a)) });
+      await sendChecked(m, "local", `See ${file}`);
+      expect(m.notices.at(-1)).toBe("Sent to 1 agents (1 local, 0 remote), 1 failed");
+      const copies = localCopies();
+      expect(copies).toHaveLength(1);
+      expect(local[0]!.message).toContain(join(dir, copies[0]!));
+      expect(await Bun.file(join(dir, copies[0]!, "0", "notes.txt")).text()).toBe("notes");
+    });
 
     test("cancelling the one picker sends to nobody and brings the dialog back with its draft", async () => {
       const file = join(dir, "notes.txt");

@@ -475,6 +475,22 @@ describe("dispatch", () => {
     expect(await round.done).toEqual({ accepted: 0, failed: 0, cancelled: 2, unknown: 1 });
   });
 
+  test("acceptedCount counts this round's accepted recipients of each kind", async () => {
+    const sends = fakeSends();
+    const recipients: FanOutRecipient[] = [localRecipient("studio", local("ok")), localRecipient("studio", local("refused")),
+      remoteRecipient(row(PEER_A, "Laptop", "a1")), remoteRecipient(row(PEER_B, "Desk", "b1"))];
+    const round = startFanOut(recipients, new FanOutLedger(), sends.deps(fakeTimers()));
+    expect([round.acceptedCount("local"), round.acceptedCount("remote")]).toEqual([0, 0]);
+    sends.local[0]!.resolve();
+    sends.remote[1]!.resolve();
+    await tick();
+    expect([round.acceptedCount("local"), round.acceptedCount("remote")]).toEqual([1, 1]);
+    sends.local[1]!.reject(new Error("queue refused"));
+    sends.remote[0]!.reject(new PeerErrorReply("agent not found"));
+    await round.done;
+    expect([round.acceptedCount("local"), round.acceptedCount("remote")]).toEqual([1, 1]);
+  });
+
   test("an empty round is done at once", async () => {
     const round = startFanOut([], new FanOutLedger(), fakeSends().deps(fakeTimers()));
     expect(await round.done).toEqual({ accepted: 0, failed: 0, cancelled: 0, unknown: 0 });

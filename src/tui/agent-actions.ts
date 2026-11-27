@@ -1430,7 +1430,10 @@ function fanOutSend(ctx: ActionCtx, checkout: string | undefined): NonNullable<S
  * remote send's does); a local-only one never shows and keeps the dialog
  * frozen, where Esc cancels its remainder. Every recipient accepted closes
  * the dialog. The remote staging is released once, after the round, and on
- * every early return.
+ * every early return. The local copy stays once a local recipient of this
+ * round has accepted a message that refers to it; otherwise it is removed
+ * after the round's last delivery has ended, or on an early return after
+ * preparation, since each Send copies for itself.
  */
 async function runFanOut(ctx: ActionCtx, send: {
   text: string; checkout: string | undefined; recipients: FanOutRecipient[]; ledger: FanOutLedger; controls: SendDialogControls;
@@ -1498,6 +1501,9 @@ async function runFanOut(ctx: ActionCtx, send: {
     // The dialog closes only once no recipient is failed or cancelled.
     if (!summary.failed && !summary.cancelled) controls.accepted();
   } finally {
+    // Once the round is done (it never rejects), its last local delivery has ended.
+    if (fanOut.round) await fanOut.round.done;
+    if (!fanOut.round?.acceptedCount("local")) await attachments?.discardLocalCopy();
     await attachments?.release();
     fanOut.finish();
   }

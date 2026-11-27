@@ -324,6 +324,11 @@ export class FanOutRound {
     return slot?.recipient.kind === "remote" ? slot.recipient.peerName : null;
   }
 
+  /** This round's recipients of `kind` that have accepted so far (a fan-out keeps its local copy once one local one has). */
+  acceptedCount(kind: FanOutRecipient["kind"]): number {
+    return this.slots.filter((s) => s.outcome === "accepted" && s.recipient.kind === kind).length;
+  }
+
   /**
    * Stop the unwritten remainder: every recipient not started yet is
    * cancelled, and every remote one in flight and not yet fully written is

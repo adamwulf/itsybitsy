@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { readdirSync } from "node:fs";
+import * as fsp from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -291,6 +292,54 @@ test("one staging serves every remote recipient, and release removes it once", a
   await result.release();
   expect(await outgoingDirs()).toEqual([]);
   expect(errors).toEqual([]);
+});
+
+describe("discardLocalCopy", () => {
+  test("removes the local copy once, and leaves the remote staging to release", async () => {
+    const notes = await file(project, "notes.txt", "notes");
+    const errors: unknown[] = [];
+    const { req } = request(`read ${notes}`, { localCount: 2, remoteCount: 1, onCleanupError: err => errors.push(err) });
+    const result = (await prepareFanOutAttachments(req))!;
+    expect(await localCopyDirs()).toHaveLength(1);
+    await Promise.all([result.discardLocalCopy(), result.discardLocalCopy()]);
+    await result.discardLocalCopy();
+    expect(await localCopyDirs()).toEqual([]);
+    expect(await outgoingDirs()).toHaveLength(1);
+    await result.release();
+    expect(await outgoingDirs()).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
+  test("does nothing when nothing was copied", async () => {
+    const notes = await file(project, "notes.txt", "notes");
+    // No files named; one checked for remote recipients only; nothing checked.
+    for (const opts of [{ text: "no files here" }, { text: `read ${notes}`, localCount: 0, remoteCount: 1 }, { text: `read ${notes}`, pick: [] }]) {
+      const { text, ...rest } = opts;
+      const { req } = request(text, rest);
+      const result = (await prepareFanOutAttachments(req))!;
+      await result.discardLocalCopy();
+      await result.release();
+    }
+    expect(await localCopyDirs()).toEqual([]);
+    expect(await outgoingDirs()).toEqual([]);
+  });
+
+  test("a copy it cannot remove goes to onCleanupError, and it still resolves", async () => {
+    const notes = await file(project, "notes.txt", "notes");
+    const errors: unknown[] = [];
+    const { req } = request(`read ${notes}`, { onCleanupError: err => errors.push(err) });
+    const result = (await prepareFanOutAttachments(req))!;
+    const failure = new Error("EBUSY: resource busy");
+    const api: { rm(path: string, opts?: object): Promise<void> } = fsp;
+    const removal = spyOn(api, "rm").mockImplementationOnce(async () => { throw failure; });
+    try {
+      await result.discardLocalCopy();
+    } finally {
+      removal.mockRestore();
+    }
+    expect(errors).toEqual([failure]);
+    expect(await localCopyDirs()).toHaveLength(1);
+  });
 });
 
 test("release with nothing staged does nothing", async () => {

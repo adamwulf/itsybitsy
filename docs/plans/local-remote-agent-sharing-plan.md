@@ -403,5 +403,7 @@ These gaps came up while phases ran. Each is outside its phase's scope, so it is
   - `peers/receive-message.test.ts` 4000 ms `waitFor`;
   - `peers/peer-outbox.test.ts` rename `ENOENT`;
   - `peers/local-attachments.test.ts` ~5.05 s timeouts;
-  - `dashboard.test.ts` "a peer start asks which paths to attach".
+  - `dashboard.test.ts` "a peer start asks which paths to attach";
+  - `outbox-path.test.ts` 5 s timeouts (seen 2026-11-27 under load; passes alone with `--timeout 30000`);
+  - `attachment-prompt.test.ts`, whose tests wait a fixed 10 ms for the dialog (seen 2026-11-27; fails about 1 run in 250 on the base too).
 - **Running the CLI.** Tests that run the CLI use `runIsolatedCli` / `createCliFixture` (AGENTS.md).

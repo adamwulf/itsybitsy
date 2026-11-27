@@ -165,6 +165,25 @@ describe("who each choice reaches", () => {
     expect(ledger.unsent(recipients).map((r) => r.key)).toEqual(recipients.slice(1, 4).map((r) => r.key));
   });
 
+  test("the agents Phase 11 brought back to the tree are recipients, a repo coordinator never, on both machines", () => {
+    // A manager cycle, a self-managed agent, and a coordinator's child and grandchild.
+    const shapes: [string, string | null, string?][] = [
+      ["cyc-a", "cyc-b"], ["cyc-b", "cyc-c"], ["cyc-c", "cyc-a"], ["self", "self"],
+      ["coord", null, "repo-coordinator"], ["kid", "coord"], ["grandkid", "kid"],
+    ];
+    const agents = shapes.map(([id, manager, agentType]) => {
+      const agent = local(id);
+      agent.meta = { ...agent.meta, manager, ...(agentType ? { agentType } : {}) };
+      return agent;
+    });
+    const remote = shapes.map(([id, manager, agentType]) => remoteAgent(id, { manager, agentType: agentType ?? "worker" }));
+    const tree = treeOf(agents, [link(PEER_A, "Laptop", remote)]);
+    const ids = ["cyc-a", "cyc-b", "cyc-c", "grandkid", "kid", "self"];
+    const keys = (choice: "local" | "remote") => fanOutRecipients(choice, sourcesOf(tree)).map((r) => r.key).sort();
+    expect(keys("local")).toEqual(ids.map((id) => `local:studio/alpha/${id}`));
+    expect(keys("remote")).toEqual(ids.map((id) => `remote:${PEER_A}/alpha/${id}`));
+  });
+
   test("a peer that reports one agent twice is one recipient", () => {
     const tree = treeOf([], [link(PEER_A, "Laptop", [remoteAgent("twice"), remoteAgent("twice")])]);
     expect(fanOutRecipients("remote", sourcesOf(tree)).map((r) => r.key)).toEqual([`remote:${PEER_A}/alpha/twice`]);

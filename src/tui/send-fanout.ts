@@ -4,9 +4,10 @@
  * each recipient. It is pure apart from the send functions and the timer it is
  * given. The dialog (agent-actions.ts `fanOutSend`, `runFanOut`) owns one
  * {@link FanOutLedger} per dialog and starts a {@link FanOutRound} for each
- * Send. With remote recipients the Send is one {@link PendingFanOut}, which
- * the dashboard draws in its header alert, routes Esc to, and stops at
- * shutdown (dashboard.ts `trackFanOut`, `escapeFanOut`, `stopRemoteSends`).
+ * Send. Each Send is one {@link PendingFanOut} from Send on, which the
+ * dashboard stops at shutdown; one with remote recipients it also draws in its
+ * header alert and routes Esc to once it shows (dashboard.ts `trackFanOut`,
+ * `escapeFanOut`, `stopRemoteSends`).
  *
  * - **Recipients** are read from unfiltered sources when Send is pressed, never
  *   from the visible tree, so the V filter and Favorites do not change them.
@@ -467,22 +468,35 @@ export function startFanOut(recipients: readonly FanOutRecipient[], ledger: FanO
 }
 
 /**
- * A fan-out with remote recipients as the header alert shows it (SPEC §20.5):
- * one pending entry, from when its attachments are staged until its last
- * recipient has ended and its staging is released. Esc cancels its unwritten
- * remainder; dashboard shutdown stops it and waits for {@link done}.
+ * One Send of a fan-out (SPEC §20.5), from Send until its round has ended and
+ * its cleanup has finished. The dashboard holds every one, shown or not, so
+ * shutdown stops it and waits for {@link done}. One with remote recipients
+ * {@link show}s as one pending entry in the header alert once the dialog
+ * closes for it, and Esc acts on the newest one that shows; a local-only one
+ * never shows, and Esc in its frozen dialog cancels it.
  */
 export class PendingFanOut {
-  /** Set once the sends start; null while the attachments are staged. */
+  /** Set once the sends start; null while the attachments are looked for and staged. */
   round: FanOutRound | null = null;
-  /** Aborts the staging, before the round starts. */
+  /** Aborts the attachment search's picker and the staging, before the round starts. */
   readonly controller = new AbortController();
   private readonly finished = Promise.withResolvers<void>();
   /** Settles once the round has ended and the staging is released. */
   readonly done: Promise<void> = this.finished.promise;
+  private shown = false;
 
   /** `total`: the recipients this Send reaches. */
   constructor(readonly total: number) {}
+
+  /** Whether its entry shows in the header alert, where Esc can reach it. */
+  get visible(): boolean {
+    return this.shown;
+  }
+
+  /** Show its entry in the header alert; it stays until {@link done}. */
+  show(): void {
+    this.shown = true;
+  }
 
   finish(): void {
     this.finished.resolve();
@@ -503,6 +517,12 @@ export class PendingFanOut {
     this.round?.cancel();
   }
 
+  /**
+   * Shutdown: abort the picker and the staging, so no round starts, and stop
+   * the round: no recipient starts, local ones included, and every remote one
+   * in flight is aborted, written ones too. A local send in flight cannot be
+   * aborted and runs to its outcome; {@link done} waits for it.
+   */
   stop(reason: Error): void {
     if (!this.controller.signal.aborted) this.controller.abort(reason);
     this.round?.stop(reason);

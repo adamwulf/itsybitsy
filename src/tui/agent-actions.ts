@@ -185,10 +185,10 @@ export interface ActionCtx {
     remoteAgentRows(): Extract<RemoteEntry, { kind: "remote-agent" }>[];
   };
   /**
-   * Show a fan-out with remote recipients (plan Phase 12, SPEC §20.5) as one
-   * pending entry in the header alert until its `done` settles. Esc cancels
-   * the newest one's unwritten remainder, and dashboard shutdown stops it and
-   * waits for it.
+   * Hold a fan-out (plan Phase 12, SPEC §20.5) from Send until its `done`
+   * settles, shown or not: dashboard shutdown stops it and waits for it. Once
+   * it `visible`, it is one pending entry in the header alert, and Esc acts on
+   * the newest visible one.
    */
   trackFanOut(fanOut: PendingFanOut): void;
   /**
@@ -1423,25 +1423,28 @@ function fanOutSend(ctx: ActionCtx, checkout: string | undefined): NonNullable<S
 
 /**
  * One Send of a fan-out: the one attachment decision, then the round, then
- * its notice. With remote recipients it is one pending entry in the header
- * alert from when the picker closes (the dialog closes then, as a remote
- * send's does); a local-only one keeps the dialog frozen, where Esc cancels
- * its remainder. Every recipient accepted closes the dialog. The remote
- * staging is released once, after the round, and on every early return.
+ * its notice. It is registered with the dashboard at once (`trackFanOut`),
+ * so shutdown stops it and waits for it from Send until its cleanup has
+ * finished. With remote recipients it shows as one pending entry in the
+ * header alert from when the picker closes (the dialog closes then, as a
+ * remote send's does); a local-only one never shows and keeps the dialog
+ * frozen, where Esc cancels its remainder. Every recipient accepted closes
+ * the dialog. The remote staging is released once, after the round, and on
+ * every early return.
  */
 async function runFanOut(ctx: ActionCtx, send: {
   text: string; checkout: string | undefined; recipients: FanOutRecipient[]; ledger: FanOutLedger; controls: SendDialogControls;
 }) {
   const { text, checkout, recipients, ledger, controls } = send;
   const remoteCount = recipients.filter((r) => r.kind === "remote").length;
-  const pending = remoteCount ? new PendingFanOut(recipients.length) : null;
-  const staging = pending?.controller ?? new AbortController();
-  let shown = false;
+  const fanOut = new PendingFanOut(recipients.length);
+  ctx.trackFanOut(fanOut);
+  const staging = fanOut.controller;
   const showPending = () => {
-    if (!pending || shown) return;
-    shown = true;
-    ctx.trackFanOut(pending);
+    if (!remoteCount || fanOut.visible) return;
+    fanOut.show();
     controls.pending();
+    ctx.tui?.requestRender();
   };
   // Esc in the frozen dialog cancels, once, and its hint goes: every fan-out while
   // it looks for attachments (as a single remote send does), and a local-only one
@@ -1487,8 +1490,8 @@ async function runFanOut(ctx: ActionCtx, send: {
       setTimer: fanOutTimer,
       onChange: () => ctx.tui?.requestRender(),
     }, remote.totalBytes);
-    if (pending) pending.round = round;
-    else cancelOnce(() => round.cancel());
+    fanOut.round = round;
+    if (!remoteCount) cancelOnce(() => round.cancel());
     const summary = await round.done;
     const notice = fanOutNotice(ledger, summary);
     ctx.setNotice(notice.text, notice.kind);
@@ -1496,7 +1499,7 @@ async function runFanOut(ctx: ActionCtx, send: {
     if (!summary.failed && !summary.cancelled) controls.accepted();
   } finally {
     await attachments?.release();
-    pending?.finish();
+    fanOut.finish();
   }
 }
 

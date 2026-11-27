@@ -2077,10 +2077,15 @@ export class DashboardComponent implements Component {
     if (!this.pendingFanOuts.length || this._dialog) return;
     if (this.selectedReceipt && this.peerService?.view().incoming?.some(row => row.id === this.selectedReceipt)) return;
     if (this.escapeSend()) return;
-    const newest = [...this.pendingFanOuts].reverse();
+    const newest = this.pendingFanOuts.filter(fanOut => fanOut.visible).reverse();
     return newest.find(fanOut => fanOut.cancellable) ?? newest.find(fanOut => fanOut.waitingFor !== null);
   }
 
+  /**
+   * Hold a fan-out from Send until it is done, shown or not, so shutdown
+   * stops it (`stopRemoteSends`). The header alert and Esc look only at the
+   * visible ones.
+   */
   trackFanOut(fanOut: PendingFanOut): void {
     this.pendingFanOuts.push(fanOut);
     void fanOut.done.finally(() => {
@@ -2096,6 +2101,7 @@ export class DashboardComponent implements Component {
     const sends = [...this.pendingRemoteSends.values(), ...this.remoteStart ? [this.remoteStart] : []];
     const reason = new Error("Dashboard shutting down");
     for (const { controller } of sends) controller.abort(reason);
+    // Every fan-out, shown or not: one still looking for attachments, and a local-only one.
     const fanOuts = [...this.pendingFanOuts];
     for (const fanOut of fanOuts) fanOut.stop(reason);
     await Promise.allSettled([...sends.map(send => send.done), ...fanOuts.map(fanOut => fanOut.done)]);
@@ -4014,8 +4020,8 @@ export class DashboardComponent implements Component {
         const esc = send === cancellableSend;
         return { esc, text: `sending to ${send.label}…${transferStatus(send)}${esc && !send.sent ? "  Esc: cancel" : ""}` };
       }),
-      // A fan-out is one entry, whatever its recipients (plan Phase 12).
-      ...this.pendingFanOuts.map((fanOut) => {
+      // A fan-out is one entry, whatever its recipients (plan Phase 12); a local-only one never shows.
+      ...this.pendingFanOuts.filter((fanOut) => fanOut.visible).map((fanOut) => {
         const esc = fanOut === escFanOut;
         return { esc, text: fanOut.entry(esc) };
       }),

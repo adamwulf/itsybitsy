@@ -133,8 +133,10 @@ function makeMockCtx(overrides?: {
   remoteRows?: Extract<RemoteEntry, { kind: "remote-agent" }>[];
 }): {
   ctx: ActionCtx;
-  /** The fan-outs the handler showed as pending (ctx.trackFanOut), in order. */
-  fanOuts: PendingFanOut[];
+  /** The fan-outs the handler showed as pending (registered with ctx.trackFanOut and visible), in order. */
+  readonly fanOuts: PendingFanOut[];
+  /** Every fan-out registered with ctx.trackFanOut, shown or not, in order. */
+  tracked: PendingFanOut[];
   dialogs: NonNullable<DialogState>[];
   notices: string[];
   refreshCalls: number[];
@@ -156,7 +158,7 @@ function makeMockCtx(overrides?: {
 } {
   const dialogs: NonNullable<DialogState>[] = [];
   const notices: string[] = [];
-  const fanOuts: PendingFanOut[] = [];
+  const tracked: PendingFanOut[] = [];
   const refreshCalls: number[] = [];
   const scrollUpCalls: number[] = [];
   const scrollDownCalls: number[] = [];
@@ -198,7 +200,7 @@ function makeMockCtx(overrides?: {
       remoteAgentRow: () => null,
       remoteAgentRows: () => overrides?.remoteRows ?? [],
     },
-    trackFanOut: (fanOut) => { fanOuts.push(fanOut); },
+    trackFanOut: (fanOut) => { tracked.push(fanOut); },
     // §17 ActionCtx additions: a focus handle, a teams-tree selection handle,
     // and a teamSend ctx field. Defaults: focus on agent-tree, no teams
     // selection, teamSend stub that returns OK.
@@ -296,7 +298,7 @@ function makeMockCtx(overrides?: {
     getSnapshotPaneWidth: () => leftWidth,
   };
   const flushActions = async () => { await Promise.all(pendingActions); };
-  return { ctx, dialogs, notices, fanOuts, refreshCalls, scrollUpCalls, scrollDownCalls, loadTailLogIfNeededCalls, setFocusCalls, teamSendCalls, setActiveSelectionSourceCalls, setSidebarModeCalls, flushActions };
+  return { ctx, dialogs, notices, get fanOuts() { return tracked.filter((f) => f.visible); }, tracked, refreshCalls, scrollUpCalls, scrollDownCalls, loadTailLogIfNeededCalls, setFocusCalls, teamSendCalls, setActiveSelectionSourceCalls, setSidebarModeCalls, flushActions };
 }
 
 // Per-test isolated repo root + coordinator home. sendMessage now writes a
@@ -4347,6 +4349,26 @@ describe("handleSend — the To: field's fan-out (plan Phase 12)", () => {
     await m.flushActions();
     expect(sent).toEqual(["one", "two", "three"]);
     expect(m.ctx.dialog).toBeNull();
+  });
+
+  test("every Send registers its fan-out at once, for shutdown; only one with remote recipients shows, once its search ends", async () => {
+    const mine = makeAgent({ id: "mine" });
+    recordLocal();
+    const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)], remoteRows: [row(PEER_B, "Laptop B", "theirs")] });
+    fakePeers(m.ctx);
+    submitTo(m, "local", "hello");
+    // Registered on Send, before the attachment search; a local-only one never shows.
+    expect(m.tracked.map((f) => f.visible)).toEqual([false]);
+    await m.flushActions();
+    await m.tracked[0]!.done;
+    expect(m.tracked.map((f) => f.visible)).toEqual([false]);
+
+    submitTo(m, "all", "hello");
+    expect(m.tracked.map((f) => f.visible)).toEqual([false, false]);
+    await m.flushActions();
+    await m.tracked[1]!.done;
+    expect(m.tracked.map((f) => f.visible)).toEqual([false, true]);
+    expect(m.notices.at(-1)).toBe("Sent to 2 agents (1 local, 1 remote)");
   });
 
   test("Esc in the frozen dialog while a fan-out with remote recipients looks for attachments sends to nobody and keeps the draft", async () => {

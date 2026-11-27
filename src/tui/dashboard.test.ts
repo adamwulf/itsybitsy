@@ -58,6 +58,7 @@ import * as agentActions from "./agent-actions";
 import * as ghostty from "../ghostty";
 import * as paneManager from "./pane-manager";
 import * as runtimeNames from "../runtime-names";
+import * as dashboardAttachments from "../peers/dashboard-attachments";
 import { sweepDiffCopies } from "../peers/transfer-owner";
 
 // Many tests below simulate resize keystrokes, which call persistLayout() and
@@ -12691,6 +12692,88 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(calls.length).toBe(1);
       expect(header(dashboard)).not.toContain("sending to");
       expect(dashboard.notice).toBe("Sent to 0 agents (0 local, 0 remote), 2 cancelled, 1 unknown — check Laptop B/itsybitsy/manager-def…");
+    });
+
+    /** Let pending callbacks run: a held promise stays held, anything else gets to settle. */
+    const turns = async (n = 5) => { for (let i = 0; i < n; i++) await new Promise<void>((resolve) => setImmediate(resolve)); };
+
+    /** Start `stopRemoteSends()` and report whether it has resolved. */
+    function startStopping(dashboard: DashboardComponent) {
+      let resolved = false;
+      const done = dashboard.stopRemoteSends().then(() => { resolved = true; });
+      return { done, resolved: () => resolved };
+    }
+
+    test("shutdown during the attachment search waits for it, and nobody is sent to after it", async () => {
+      const { dashboard, service } = setup();
+      const sent: string[] = [];
+      setStagedSenderForTests(async (agent) => { sent.push(agent.id); return { ok: true, exitCode: 0, stdout: "", stderr: "" }; });
+      const calls = scriptSends(service);
+      const search = Promise.withResolvers<Awaited<ReturnType<typeof dashboardAttachments.peerAttachmentCandidates>>>();
+      const held = spyOn(dashboardAttachments, "peerAttachmentCandidates").mockImplementation(() => search.promise);
+      try {
+        const send = fanOut(dashboard, 1, "hello all");
+        await waitFor(() => held.mock.calls.length === 1, { message: "the candidate search" });
+        // Not shown yet: the frozen dialog is still open.
+        expect(dashboard.dialog).toBe(send);
+        expect(header(dashboard)).not.toContain("sending to");
+        const stopping = startStopping(dashboard);
+        await turns();
+        expect(stopping.resolved()).toBe(false);
+        search.resolve({ candidates: [], noPassthrough: false });
+        await stopping.done;
+        expect({ local: sent, remote: calls.length }).toEqual({ local: [], remote: 0 });
+        await turns();
+        expect({ local: sent, remote: calls.length }).toEqual({ local: [], remote: 0 });
+        expect(header(dashboard)).not.toContain("sending to");
+      } finally {
+        held.mockRestore();
+      }
+    });
+
+    test("shutdown with the picker open closes it, and nobody is sent to", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "dash-fanout-"));
+      try {
+        const file = join(dir, "notes.txt");
+        await Bun.write(file, "notes");
+        const { dashboard, service } = setup();
+        const calls = scriptSends(service);
+        fanOut(dashboard, 3, `see ${file}`);
+        await waitFor(() => dashboard.dialog?.type === "multi-select", { message: "the picker" });
+        expect(assertDialog(dashboard.dialog, "multi-select").prompt).toBe("Send as attachments to 3 remote agents (0 bytes):");
+        await dashboard.stopRemoteSends();
+        expect(dashboard.dialog?.type).not.toBe("multi-select");
+        await turns();
+        expect(calls.length).toBe(0);
+        expect(header(dashboard)).not.toContain("sending to");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("shutdown during a local-only fan-out waits for the local send in flight and starts no other", async () => {
+      const { dashboard, local } = setup();
+      const others = ["agent-2", "agent-3"].map((id) => makeAgent(id, "/repos/local"));
+      dashboard.onUpdate([local, ...others], [local, ...others].map((agent) => makeFlatAgent(agent)), []);
+      expect(dashboard.agentTree.selectedAgent).toBe(local);
+      const first = Promise.withResolvers<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>();
+      const sent: string[] = [];
+      setStagedSenderForTests(async (agent) => {
+        sent.push(agent.id);
+        return agent.id === local.id ? first.promise : { ok: true, exitCode: 0, stdout: "", stderr: "" };
+      });
+      const send = fanOut(dashboard, 2, "hold on");
+      expect(send.target!.choice).toBe("local");
+      await waitFor(() => sent.length === 1, { message: "the first local send" });
+      const stopping = startStopping(dashboard);
+      await turns();
+      expect(stopping.resolved()).toBe(false);
+      first.resolve({ ok: true, exitCode: 0, stdout: "", stderr: "" });
+      await stopping.done;
+      expect(sent).toEqual([local.id]);
+      expect(dashboard.notice).toBe("Sent to 1 agents (1 local, 0 remote), 2 cancelled");
+      await turns();
+      expect(sent).toEqual([local.id]);
     });
   });
 

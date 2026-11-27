@@ -75,7 +75,7 @@ import { finishRecovery, sweepDiffCopies, sweepOutgoingDirectories } from "./tra
 
 import { createPeerOutboxPoll, type pollPeerOutbox } from "./peer-outbox";
 import type { AttachmentEntry, SendHeader } from "./send-frame";
-import { cleanRemoteText, requestAcknowledge, requestLifecycle, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
+import { cleanRemoteText, requestAcknowledge, requestAgentEsc, requestLifecycle, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
 import { createMessageReceiver, targetLabel } from "./receive-message";
 import { createAttachmentReceiver, totalBytes } from "./receive-attachments";
 import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial, remoteStartDenialAtStartup, remoteTerminalDenial } from "./remote-start-caller";
@@ -103,13 +103,14 @@ import { acceptRemoteAgent, acceptRemoteAgentWithFiles, type RemoteSpawnDeps } f
 import { acceptRemoteLifecycle, type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteLifecycleDeps } from "./remote-lifecycle";
 import { acceptRemoteAcknowledge, type RemoteQuestionDeps } from "./remote-questions";
 import { acceptRemotePermission, type RemotePermissionDeps, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
+import { acceptRemoteEsc, type RemoteEscDeps } from "./remote-esc";
 import { effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability } from "../agent-permissions";
 import { detectAgentStates } from "../agents";
 import { acknowledgeQuestion, newAgent, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent } from "../ib-commands";
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { listRepos } from "../registry";
 import { PEER_ALPN, requestAgentDiff, requestAgentPrompt, requestNewAgent, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
-import { captureMarkedCoordinatorPane } from "../tmux-poller";
+import { captureMarkedCoordinatorPane, sendTmuxEscape } from "../tmux-poller";
 import { classifyCoordinatorState, IB_COORDINATOR_SESSION } from "../coordinator";
 import { stripAnsi } from "../parse-state";
 import { writeRemoteAgents } from "./remote-agents";
@@ -178,6 +179,8 @@ export interface PeerServiceDeps {
   remoteLifecycle?: RemoteLifecycleDeps;
   remoteQuestions?: RemoteQuestionDeps;
   remotePermissions?: RemotePermissionDeps;
+  /** [Send Esc] from a paired dashboard on this machine's agents (SPEC §20.4 "Remote Esc"). */
+  remoteEsc?: RemoteEscDeps;
   remoteSpawn?: RemoteSpawnDeps;
   writeRemoteAgents?(states: PeerLinkState[], generation: string): void;
   renewLease?(): Promise<void>;
@@ -232,6 +235,7 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
     remoteLifecycle: { listRepos, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent, detectAgentStates, machine, notice },
     remoteQuestions: { listRepos, acknowledgeQuestion, notice },
     remotePermissions: { listRepos, effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, notice },
+    remoteEsc: { listRepos, sendTmuxEscape, notice },
     remoteSpawn: { listRepos, listSpawnableTypes: listSpawnableTypeNamesSync, newAgent, notice, attachments },
     readWatchLog: async () => ({ name: machine, version: IB_VERSION, files: await readWatchLogFiles() }),
     writeRemoteAgents,
@@ -1011,6 +1015,20 @@ export class PeerService {
     return requestPermissions(conn, request, machine, this.deps.setTimer);
   }
 
+  /**
+   * [Send Esc] on a paired machine's agent (SPEC §20.4 "Remote Esc"): the
+   * startup caller decision worded as for a send, since the button sits in
+   * the send dialog, then the pairing and the connected link.
+   */
+  async sendRemoteEsc(peerId: string, repo: string, id: string): Promise<void> {
+    if (this.remoteStartDenial !== null) throw new Error(remoteSendDenial(this.remoteStartDenial));
+    const machine = await this.peerName(peerId);
+    if (machine === null) throw new Error("Machine is no longer paired");
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error(`${machine} is disconnected`);
+    await requestAgentEsc(conn, repo, id, this.deps.setTimer);
+  }
+
   /** With `request.files`, `transfer.filesDir` holds the staged bodies, numbered as in {@link sendRemoteMessage}. */
   async startRemoteAgent(peerId: string, request: RemoteNewAgentRequest, transfer?: OutgoingTransfer): Promise<string> {
     if (this.remoteStartDenial !== null) throw new Error(this.remoteStartDenial);
@@ -1329,6 +1347,8 @@ export class PeerService {
             acceptRemoteAcknowledge(repo, id, readPeerName, this.deps.remoteQuestions!, this.deps.log)),
           permissions: this.deps.remotePermissions && ((request, readPeerName) =>
             acceptRemotePermission(request, readPeerName, this.deps.remotePermissions!, this.deps.log)),
+          sendAgentEsc: this.deps.remoteEsc && ((request, readPeerName) =>
+            acceptRemoteEsc(request, readPeerName, this.deps.remoteEsc!, this.deps.log)),
           startAgent: remoteSpawn && ((request, readPeerName) =>
             acceptRemoteAgent(request, readPeerName, remoteSpawn, this.deps.log)),
           startAgentWithFiles: remoteSpawn && ((header, peer, readPeerName, body, options) =>

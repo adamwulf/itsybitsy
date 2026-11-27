@@ -10,6 +10,8 @@ import { resetUserHome, setUserHome } from "../home";
 import { agentsDir, peerDir, peerEndpointLockFile, peersFile } from "../runtime-names";
 import { effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability } from "../agent-permissions";
 import type { RemotePermissionDeps } from "./remote-permissions";
+import type { RemoteEscDeps } from "./remote-esc";
+import { sendTmuxEscape } from "../tmux-poller";
 import { makeAgent, waitFor } from "../test-utils";
 import { acquireEndpointLock, releaseEndpointLock } from "./endpoint-lock";
 import { readConnectedPeers } from "./remote-agents";
@@ -22,6 +24,7 @@ import {
   NEW_AGENT_MAX_REQUEST_BYTES,
   encodeAgentsReply,
   encodePeerRequest,
+  requestAgentEsc,
   requestAgents,
   requestPermissions,
   requestWatchLog,
@@ -1138,6 +1141,48 @@ describe("PeerService at boot", () => {
     } finally { await service.shutdown(); }
   });
 
+  test("sendRemoteEsc waits for the startup human decision, needs the pairing and the connected link, then asks the peer", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const decision = gate<string | null>();
+    const { service, endpoint } = makeService({ remoteStartDenial: decision.promise });
+    const requests: unknown[] = [];
+    endpoint.connectImpl = async id => {
+      const link = createMemoryLink("00".repeat(32), id);
+      void serveTrustedConnection(link.b, {
+        setTimer: createFakeClock().setTimer,
+        peerName: async () => "paired", snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }), log: () => {},
+        sendAgentEsc: async request => { requests.push(request); },
+      });
+      return serviceConnection(link.a, PEER_ALPN);
+    };
+    try {
+      await expect(service.sendRemoteEsc(ID_REMOTE, "app", "worker")).rejects.toThrow("checking whether remote sends are allowed");
+      decision.resolve(null);
+      await flushMicrotasks();
+      await expect(service.sendRemoteEsc("cd".repeat(32), "app", "worker")).rejects.toThrow("Machine is no longer paired");
+      await expect(service.sendRemoteEsc(ID_REMOTE, "app", "worker")).rejects.toThrow("Laptop C is disconnected");
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      await service.sendRemoteEsc(ID_REMOTE, "app", "worker");
+      expect(requests).toEqual([{ repo: "app", id: "worker" }]);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  test("a denied dashboard opens no stream for sendRemoteEsc", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service, endpoint } = makeService({ remoteStartDenial: "Only a human can start an agent on another machine" });
+    const connections = answerDials(endpoint, []);
+    try {
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      const open = spyOn(connections[0]!.peer, "openBi");
+      await expect(service.sendRemoteEsc(ID_REMOTE, "app", "worker")).rejects.toThrow("Only a human can send to another machine");
+      expect(open).not.toHaveBeenCalled();
+    } finally { await service.shutdown(); }
+  });
+
   test("the owning watch renews the lease each poll and replaces the snapshot only on visible changes", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop C" });
     const { writeRemoteAgents, renewLease } = defaultPeerServiceDeps("Desk", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null);
@@ -2112,6 +2157,11 @@ test("defaultPeerServiceDeps answers permissions requests with the local b's own
   expect(deps.remotePermissions).toMatchObject({ effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability });
 });
 
+test("defaultPeerServiceDeps answers agent-esc requests with the local [Send Esc]'s own send-keys", () => {
+  const deps = defaultPeerServiceDeps("local", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null, join(home, "staging"));
+  expect(deps.remoteEsc).toMatchObject({ sendTmuxEscape });
+});
+
 test("defaultPeerServiceDeps gives message sends and remote starts one attachment receiver", async () => {
   const deps = defaultPeerServiceDeps("local", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null, join(home, "staging"));
   const file = { name: "a.txt", size: 1, sha256: "0".repeat(64), spellings: ["./a.txt"] };
@@ -2353,6 +2403,31 @@ describe("PeerService trusted ALPN", () => {
       expect(remotePermissions.grantAgentPermission).toHaveBeenCalledWith(expect.objectContaining({ id: "worker", repoPath: repo }), "Read");
       expect(notices).toEqual([["Laptop C added Read to worker allow list in App", "info"]]);
       expect(logs).toContain("Laptop C added Read to worker allow list in App");
+    } finally {
+      conn.close(PEER_CLOSE.done, "done");
+      await service.shutdown();
+    }
+  });
+
+  test("an agent-esc request reaches remoteEsc on this machine's agent, as the paired peer", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const repo = join(home, "app");
+    await Bun.write(join(agentsDir(repo), "worker", "meta.json"), JSON.stringify(makeAgent({ id: "worker" }).meta));
+    const notices: unknown[][] = [];
+    const remoteEsc: RemoteEscDeps = {
+      listRepos: async () => [{ name: "App", path: repo }],
+      sendTmuxEscape: mock<RemoteEscDeps["sendTmuxEscape"]>(async () => true),
+      notice: (...args) => { notices.push(args); },
+    };
+    const { service, endpoint, logs } = makeService({ remoteEsc });
+    endpoint.connectImpl = () => new Promise(() => {}); // the poller's own dial to ID_REMOTE stays pending
+    await service.bootIfPaired();
+    const conn = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    try {
+      await requestAgentEsc(conn, "app", "worker", createFakeClock().setTimer);
+      expect(remoteEsc.sendTmuxEscape).toHaveBeenCalledWith("tmux-worker");
+      expect(notices).toEqual([["Laptop C sent Esc to worker in App"]]);
+      expect(logs).toContain("Laptop C sent Esc to worker in App");
     } finally {
       conn.close(PEER_CLOSE.done, "done");
       await service.shutdown();

@@ -197,14 +197,20 @@ export function showCoordinatorResetResult(ctx: Pick<HandleCtx, "setNotice" | "s
  * the copies (`text` itself when it names none). A cancelled path dialog shows
  * `cancelNotice` and runs nothing. Resolves to what `then` resolved (true when
  * it returned nothing), or false when it did not run; a failed copy shows
- * `Failed to copy attachments: <reason>`.
+ * `Failed to copy attachments: <reason>`. With `restore`, the path dialog
+ * puts back the dialog it replaced when it closes (the frozen `s` dialog, plan
+ * Phase 12), as a remote send's does; without it, it leaves none.
  */
-function stageLocal(ctx: HandleCtx, agent: Agent, text: string, cancelNotice: string, then: (text: string) => Promise<boolean | void>): Promise<boolean> {
+function stageLocal(ctx: HandleCtx, agent: Agent, text: string, cancelNotice: string, then: (text: string) => Promise<boolean | void>, restore = false): Promise<boolean> {
+  const previous = restore ? ctx.dialog : null;
   return promptAndStageAttachmentsIfNeeded({
     text,
     baseDir: agent.repoPath,
     showDialog: (dialog) => ctx.showDialog(dialog),
-    closeDialog: () => ctx.closeDialog(),
+    closeDialog: () => {
+      ctx.closeDialog();
+      if (previous) ctx.showDialog(previous);
+    },
     setNotice: (text, kind) => ctx.setNotice(text, kind),
     onConfirm: then,
     onCancel: () => ctx.setNotice(cancelNotice, "info"),
@@ -246,9 +252,9 @@ function sendRemote(ctx: HandleCtx, remote: RemoteMessageEntry, text: string, co
 
 /**
  * A remote row the send dialog sends to (SPEC §20.5): `Send message to
- * <peer>/<target>:`, with no send-to-all toggle. A remote agent's handle adds
- * [Send Esc]; a peer coordinator has none. The remote send shows its own
- * notices.
+ * <peer>/<target>:`. A remote agent's handle adds [Send Esc], and handleSend
+ * its `To:` field; a peer coordinator has neither. The remote send shows its
+ * own notices.
  */
 function remoteRecipient(ctx: HandleCtx, remote: RemoteMessageEntry): MessageRecipient {
   return {
@@ -309,7 +315,8 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
 
     sendLabel: agent.id,
     send: (text, controls) => ctx.executeAndRefresh(async () => {
-      if (!await stageLocal(ctx, agent, text, "Send cancelled", (staged) => deliverLocal(ctx, agent, staged))) return;
+      // The `s` dialog comes back when its path dialog closes, so a cancel or a failure leaves its draft to retry.
+      if (!await stageLocal(ctx, agent, text, "Send cancelled", (staged) => deliverLocal(ctx, agent, staged), true)) return;
       controls.accepted();
       ctx.setNotice(`Sent to ${agent.id}`, "info");
     }),

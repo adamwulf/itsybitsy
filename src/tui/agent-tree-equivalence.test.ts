@@ -1,47 +1,298 @@
 /**
- * Randomized equivalence test for the Agents tree's visible list, the proof
- * for Phase 4 of docs/plans/local-remote-agent-sharing-plan.md ("one tree
- * builder"): that rewrite must leave `AgentTreeComponent.visibleList`
- * identical for every input.
+ * Randomized equivalence test for the Agents tree's visible list. It was the
+ * proof for Phase 4 of docs/plans/local-remote-agent-sharing-plan.md ("one
+ * tree builder"), which had to leave `AgentTreeComponent.visibleList`
+ * identical for every input. Phase 11 ("tree parity and the local tree fix")
+ * then changed four things on purpose; this test proves that nothing else
+ * changed.
  *
- * The first half of this file is a fixture: the algorithm as it was before
- * the rewrite (agent/share-p4 at a626a254), copied from src/tui/agent-tree.ts
- * and src/tui/peer-repos.ts and turned into standalone functions. The
- * conversion is mechanical (`this.x` became `t.x`); no logic was changed,
- * even where it looks odd. Only helpers the rewrite does not touch are
- * imported from production.
+ * The oracle. The first half of this file is a fixture of two frozen copies,
+ * which no production change reaches:
+ * - The local pipeline before Phase 11: buildAgentTree, flattenAgentTree and
+ *   the Agent-based subtreeHasRunning / subtreeHasNonStopped, copied from
+ *   src/agents.ts at 93148a0a^. `buildLocalOld` runs it for the oracle;
+ *   `buildLocal` runs the production pipeline for the tree. buildAgentTree
+ *   writes `children` and `orphaned` into its agents, so each pipeline gets
+ *   its own fresh agents from the same spec, at setup and at every republish.
+ * - The tree algorithm before Phase 4 (agent/share-p4 at a626a254), copied
+ *   from src/tui/agent-tree.ts and src/tui/peer-repos.ts and turned into
+ *   standalone functions. The conversion is mechanical (`this.x` became
+ *   `t.x`); no logic was changed, even where it looks odd. Its running-only
+ *   rule calls the copied subtreeHasNonStopped, over the old agents.
+ * The copies import from production only helpers that Phase 11 left as they
+ * were (treeConnectors, buildParentDisplayNames, the state predicates, the
+ * row keys).
  *
  * The second half generates trees from fixed seeds, drives a real
  * AgentTreeComponent through its public API, and after every operation
- * compares its visibleList (whole rows) with the fixture's. A failure names
- * the test, the seed and the operations so far, and prints the command that
- * replays that one seed (TREE_EQUIVALENCE_SEED).
+ * compares its visibleList with the oracle's. A failure names the test, the
+ * seed, the operations so far and the exempt segments, shows both lists side
+ * by side, and prints the command that replays that one seed
+ * (TREE_EQUIVALENCE_SEED).
  *
- * One deliberate difference: two local repos under one legacy registry name
- * (entries made before names were unique). The fixture looks a manager up by
- * full id across the whole flat list, so a repeated manager id can resolve to
- * the other repo's agent and pass a favorite, or a connector, across. The new
- * tree keeps each agent under its own repo's manager, as SPEC §17.1 says. The
- * generator never makes such repos (LOCAL_NAMES are distinct, also ignoring
- * case); "one legacy registry name for two local repos" in agent-tree.test.ts
- * pins the new result. Local rows come only through flattenAgentTree, so the
- * flat list never holds an archived row, as in production.
+ * The four intended differences (Phase 11):
+ * 1. Vanishing local agents come back. The local flat list now holds the
+ *    members of a manager cycle (entered at the first unreached agent in
+ *    buildAgentTree's input order, which may be an agent below the cycle),
+ *    self-managed agents, and the children and descendants of a repo
+ *    coordinator, at the root. A repo coordinator is hidden wherever it sits;
+ *    before, only a root one was, and one under another agent was drawn.
+ * 2. Favorites follow the manager chain, not the drawn tree, locally and
+ *    remotely: a cycle drawn A→C→B from its entry A shows A when C is a
+ *    favorite.
+ * 3. Running-only keeps a stopped remote agent that has a non-stopped
+ *    descendant, as it kept a local one; before, it hid and its rows moved up.
+ * 4. A shared repo header (a local header with remote rows beneath it) ORs
+ *    its running and non-stopped flags with the remote rows that show.
+ *
+ * How touched segments are found. Both visible lists are split into segments
+ * (segmentsOf): the top rows (system and peer coordinators), the headerless
+ * single repo's agent rows, each repo header with the agent rows beneath it,
+ * and each parent-header. Segments are matched by key: a local repo by its
+ * registry key and path, a remote-only repo by its registry key. Which
+ * segments a change touches is computed from the state, never from the two
+ * outputs (touchesOf):
+ * - change 1: the local repo's rows differ between the old and new flat lists;
+ * - change 2: Favorites is on, and for some agent in the repo the old
+ *   drawn-tree rule (locally Phase 4's favoriteNodes, remotely the fixture's
+ *   favoriteRemoteAgents) and the manager-chain rule disagree;
+ * - change 3: running-only is on, and the repo has a remote agent, not the
+ *   selected row and passing Favorites when that is on, that is stopped and
+ *   has a non-stopped descendant;
+ * - a parent-header is touched when a segment in its span is.
+ * Change 4 exempts nothing: a shared header's segment is compared exactly
+ * except its two flags, which must equal the oracle's ORed with the states of
+ * the remote rows shown beneath it. Every untouched segment is in both lists
+ * or neither and is compared exactly, in order; a touched one is exempt only
+ * from that, so the segments both lists hold still come in the same order.
+ * The Favorites empty hint is compared unless change 1 or 2 applies anywhere.
+ * Each test counts the segments it compared and exempted over its seeds, and
+ * fails unless most were compared and, with peers, some segments drawing a
+ * remote cycle were among them, so an exemption cannot quietly swallow
+ * everything (a replay of one seed skips these counts). Each change also has
+ * an explicit fixture at the end, with its old and new rows written out.
+ *
+ * One older deliberate difference: two local repos under one legacy registry
+ * name (entries made before names were unique). The fixture looks a manager
+ * up by full id across the whole flat list, so a repeated manager id can
+ * resolve to the other repo's agent and pass a favorite, or a connector,
+ * across. The new tree keeps each agent under its own repo's manager, as SPEC
+ * §17.1 says. The generator never makes such repos (LOCAL_NAMES are distinct,
+ * also ignoring case); "one legacy registry name for two local repos" in
+ * agent-tree.test.ts pins the new result. Local rows come only through
+ * flattenAgentTree, so the flat list never holds an archived row, as in
+ * production.
  */
 import { describe, expect, test } from "bun:test";
+import { dirname } from "node:path";
 import { AgentTreeComponent, type RepoFilter } from "./agent-tree";
 import {
-  buildAgentTree, flattenAgentTree, isRunningState, isVisibleUnderRunningFilter, subtreeHasNonStopped,
-  type Agent, type FlatEntry, type RemoteEntry,
+  buildAgentTree as productionBuildAgentTree, buildParentDisplayNames, flattenAgentTree as productionFlattenAgentTree,
+  isRunningState, isVisibleUnderRunningFilter, type Agent, type FlatEntry, type RemoteEntry,
 } from "../agents";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import type { RemoteAgent, RemoteRepo } from "../peers/peer-link";
 import { peerLinkStatus, type PeerLinkState } from "../peers/poller";
 import { repoDisplayName, type RepoEntry } from "../registry";
+import { treeConnectors, type BareLoneRoot } from "./agent-forest";
 import { peerEntryKey } from "./peer-repos";
 import { fullyQualifiedAgentId, localAgentKey, repoRowKey } from "./row-keys";
 import { makeAgent, setAgentState } from "../test-utils";
 
 // ───────────────────────────── Fixture ─────────────────────────────
+
+// ── src/agents.ts before Phase 11 (93148a0a^): the local pipeline the oracle is fed ──
+
+/** Compare agents by created_epoch (chronological — oldest first) */
+function byCreatedEpoch(a: Agent, b: Agent): number {
+  return a.meta.created_epoch - b.meta.created_epoch;
+}
+
+/**
+ * Build agent tree: set children arrays based on manager field.
+ * Returns only root agents (those with no manager, or whose manager isn't in the list).
+ * Siblings at each level are sorted by created_epoch (oldest first).
+ */
+function buildAgentTree(agents: Agent[]): Agent[] {
+  const keyOf = (repoPath: string, id: string): string => `${repoPath}\0${id}`;
+  const byKey = new Map<string, Agent>();
+  for (const agent of agents) {
+    agent.children = [];
+    agent.orphaned = false;
+    // Non-archived agents take priority over archived ones with the same ID
+    const key = keyOf(agent.repoPath, agent.id);
+    const existing = byKey.get(key);
+    if (!existing || existing.archived) {
+      byKey.set(key, agent);
+    }
+  }
+
+  const roots: Agent[] = [];
+  for (const agent of agents) {
+    const manager = agent.meta.manager ? byKey.get(keyOf(agent.repoPath, agent.meta.manager)) : undefined;
+    if (manager && !manager.archived) {
+      manager.children.push(agent);
+    } else {
+      // If manager is set but not found or is archived, mark as orphaned
+      if (agent.meta.manager) {
+        agent.orphaned = true;
+      }
+      roots.push(agent);
+    }
+  }
+
+  // Sort siblings at each level by creation date (oldest first)
+  roots.sort(byCreatedEpoch);
+  for (const agent of agents) {
+    if (agent.children.length > 1) {
+      agent.children.sort(byCreatedEpoch);
+    }
+  }
+
+  return roots;
+}
+
+/** True if `agent` or any non-archived descendant has a running-ish state. */
+function subtreeHasRunning(agent: Agent): boolean {
+  if (agent.archived) return false;
+  if (isRunningState(agent.state)) return true;
+  for (const child of agent.children) {
+    if (subtreeHasRunning(child)) return true;
+  }
+  return false;
+}
+
+/** True if `agent` or any non-archived descendant is NOT stopped. */
+function subtreeHasNonStopped(agent: Agent): boolean {
+  if (agent.archived) return false;
+  if (isVisibleUnderRunningFilter(agent.state)) return true;
+  for (const child of agent.children) {
+    if (subtreeHasNonStopped(child)) return true;
+  }
+  return false;
+}
+
+/** Flatten agent tree into display order (depth-first), with indentation level. */
+function flattenAgentTree(
+  roots: Agent[],
+  repos: string[] | { name: string; path: string; registryName?: string }[] = [],
+  coordinator?: { state: string; age: string },
+  groupByParent: boolean = false,
+): FlatEntry[] {
+  // Normalize to {name, path} format
+  const repoInfos: { name: string; path: string; registryName?: string }[] = repos.map((r) =>
+    typeof r === "string" ? { name: r, path: "" } : r
+  );
+  const repoNames = repoInfos.map((r) => r.name);
+  // Build maps from name → path and name → registry name for repo headers
+  const repoPathByName = new Map<string, string>();
+  const registryNameByName = new Map<string, string>();
+  for (const r of repoInfos) {
+    repoPathByName.set(r.name, r.path);
+    registryNameByName.set(r.name, r.registryName ?? r.name);
+  }
+  const result: FlatEntry[] = [];
+
+  // Prepend system coordinator entry before all repo headers
+  if (coordinator) {
+    result.push({ kind: "system-coordinator", state: coordinator.state, age: coordinator.age });
+  }
+
+  // Emit `trees` (depth first, archived agents and their subtrees left out)
+  // with connectors from the one connector routine (src/tui/agent-forest.ts).
+  function emitTrees(trees: Agent[], bareLoneRoot?: BareLoneRoot) {
+    const rows: { agent: Agent; depth: number; parent: number }[] = [];
+    const visit = (agent: Agent, depth: number, parent: number): void => {
+      if (agent.archived) return;
+      const index = rows.push({ agent, depth, parent }) - 1;
+      for (const child of agent.children) visit(child, depth + 1, index);
+    };
+    for (const root of trees) visit(root, 0, -1);
+    const connectors = treeConnectors(rows.map((row) => row.parent), bareLoneRoot ? { bareLoneRoot } : {});
+    rows.forEach(({ agent, depth }, i) => result.push({ kind: "agent", agent, depth, connector: connectors[i]! }));
+  }
+
+  const nonArchivedRoots = roots.filter((r) => !r.archived);
+
+  if (repoNames.length > 1) {
+    // Group roots by repo name
+    const repoGroups = new Map<string, Agent[]>();
+    for (const agent of nonArchivedRoots) {
+      const group = repoGroups.get(agent.repoName) ?? [];
+      group.push(agent);
+      repoGroups.set(agent.repoName, group);
+    }
+
+    // Collect all repo names: from agents + from repoNames (for empty repos)
+    const allNames = new Set<string>(repoGroups.keys());
+    for (const name of repoNames) allNames.add(name);
+
+    // Sort alphabetically
+    const sortedNames = [...allNames].sort((a, b) => a.localeCompare(b));
+
+    // Emit a single repo (header + walked agents, or an empty-repo header).
+    // Shared by the flat path and the group-by-parent path so the agent-walk
+    // is never duplicated.
+    const emitRepo = (repoName: string): void => {
+      const agents = repoGroups.get(repoName);
+      const repoPath = repoPathByName.get(repoName) ?? "";
+      // A repo known only from its agents takes its registry name from them.
+      const repoRegistryName = registryNameByName.get(repoName) ?? agents?.[0]?.repoRegistryName ?? repoName;
+      if (agents && agents.length > 0) {
+        // Filter out per-repo coordinators — they don't appear in the agent tree
+        const nonCoordinators = agents.filter(a => a.meta.agentType !== REPO_COORDINATOR_TYPE);
+        const hasRunningAgents = nonCoordinators.some(subtreeHasRunning);
+        const hasNonStoppedAgents = nonCoordinators.some(subtreeHasNonStopped);
+        // Repo with agents — emit repo header then walk agents
+        result.push({ kind: "repo-header", repoName, repoRegistryName, repoPath, hasAgents: nonCoordinators.length > 0, hasRunningAgents, hasNonStoppedAgents });
+        emitTrees(nonCoordinators);
+      } else {
+        // Empty repo — just a header
+        result.push({ kind: "repo-header", repoName, repoRegistryName, repoPath, hasAgents: false, hasRunningAgents: false, hasNonStoppedAgents: false });
+      }
+    };
+
+    if (groupByParent) {
+      // Group repos by the parent directory of their on-disk path. A repo with
+      // an unknown path (empty string) is bucketed under a "" sentinel and gets
+      // NO parent-header (dirname("") is meaningless — don't invent a group).
+      const parentOf = (repoName: string): string => {
+        const path = repoPathByName.get(repoName) ?? "";
+        return path === "" ? "" : dirname(path);
+      };
+      const parentGroups = new Map<string, string[]>();
+      for (const repoName of sortedNames) {
+        const parent = parentOf(repoName);
+        const group = parentGroups.get(parent) ?? [];
+        group.push(repoName);
+        parentGroups.set(parent, group);
+      }
+      // Sort parent groups alphabetically by parentDir; the "" sentinel sorts
+      // first (its repos render flat, with no parent-header).
+      const sortedParents = [...parentGroups.keys()].sort((a, b) => a.localeCompare(b));
+      const realParents = sortedParents.filter((p) => p !== "");
+      const displayNameFor = buildParentDisplayNames(realParents);
+      for (const parentDir of sortedParents) {
+        const repoNamesInGroup = parentGroups.get(parentDir)!; // already sorted (built from sortedNames)
+        if (parentDir !== "") {
+          result.push({ kind: "parent-header", parentDir, displayName: displayNameFor.get(parentDir)! });
+        }
+        for (const repoName of repoNamesInGroup) emitRepo(repoName);
+      }
+    } else {
+      // Flat alphabetical repo list — byte-identical to pre-feature behavior.
+      for (const repoName of sortedNames) emitRepo(repoName);
+    }
+  } else {
+    // Filter out per-repo coordinators — they don't appear in the agent tree.
+    // Headerless: a lone root draws no branch, and its children are the top level.
+    const nonCoordRoots = nonArchivedRoots.filter(a => a.meta.agentType !== REPO_COORDINATOR_TYPE);
+    emitTrees(nonCoordRoots, "flush");
+  }
+  return result;
+}
+
+// ── src/tui/agent-tree.ts and peer-repos.ts before Phase 4 (a626a254): the tree ──
 
 /** agent-tree.ts: the system coordinator's row key. */
 const SYSTEM_COORDINATOR_ID = "__system-coordinator__";
@@ -61,6 +312,7 @@ interface PeerRepo {
 
 /** Everything the old visible list reads. */
 interface OldTreeInput {
+  /** The old local pipeline's flat list (buildLocalOld), not the tree's. */
   flatList: FlatEntry[];
   registeredRepos: readonly RepoEntry[];
   links: readonly PeerLinkState[];
@@ -84,16 +336,9 @@ interface OldTree extends OldTreeInput {
   peerRepos: Map<string, PeerRepo>;
 }
 
+/** The oracle's state for `input`; buildVisibleList and favoritesEmptyHint read it. */
 function oldTree(input: OldTreeInput): OldTree {
   return { ...input, peerCoordinators: peerCoordinatorRows(input.links, input.peers), peerRepos: collectPeerRepos(input.links) };
-}
-
-function oldVisibleList(input: OldTreeInput): FlatEntry[] {
-  return buildVisibleList(oldTree(input));
-}
-
-function oldFavoritesEmptyHint(input: OldTreeInput): string {
-  return favoritesEmptyHint(oldTree(input));
 }
 
 // ── src/tui/agent-tree.ts: module functions ──
@@ -593,6 +838,347 @@ function appendTrees(repo: PeerRepo, roots: readonly MachineRoot[]): void {
   }
 }
 
+// ───────────────────────── Touched segments ─────────────────────────
+
+type LocalRow = Extract<FlatEntry, { kind: "agent" }>;
+
+/** The Phase 11 changes that can exempt a segment from exact comparison. Change 4 never does. */
+type Change = 1 | 2 | 3;
+
+/**
+ * A run of a visible list that the comparison matches by `key`: the top rows
+ * (system and peer coordinators), the headerless single repo's agent rows, a
+ * repo header with the agent rows beneath it, or a parent-header alone.
+ */
+interface Segment {
+  key: string;
+  rows: FlatEntry[];
+  /** The local repo whose agent rows it holds (localSegmentKey), or null. */
+  localRepo: string | null;
+  /** The peer repo whose rows join it (repoRowKey), or null. */
+  peerRepo: string | null;
+  /** The key of the parent-header whose span holds it in its list, or null. */
+  parent: string | null;
+}
+
+const TOP_SEGMENT = "top";
+
+function localSegmentKey(registryName: string, path: string): string {
+  return `local ${repoRowKey(registryName)} ${path}`;
+}
+
+function segmentsOf(list: readonly FlatEntry[]): Segment[] {
+  const segments: Segment[] = [];
+  let parent: string | null = null;
+  /** The segment agent rows join: the last header's, or the headerless repo's. */
+  let joinable: Segment | null = null;
+  const open = (key: string, localRepo: string | null, peerRepo: string | null, inSpan: boolean): Segment => {
+    const segment: Segment = { key, rows: [], localRepo, peerRepo, parent: inSpan ? parent : null };
+    segments.push(segment);
+    return segment;
+  };
+  for (const row of list) {
+    switch (row.kind) {
+      case "system-coordinator":
+      case "remote-coordinator": {
+        const last = segments.at(-1);
+        (last?.key === TOP_SEGMENT ? last : open(TOP_SEGMENT, null, null, false)).rows.push(row);
+        joinable = null;
+        break;
+      }
+      case "parent-header":
+        parent = `parent ${row.parentDir} ${row.displayName}`;
+        open(parent, null, null, false).rows.push(row);
+        joinable = null;
+        break;
+      case "repo-header": {
+        const key = localSegmentKey(row.repoRegistryName, row.repoPath);
+        joinable = open(key, key, repoRowKey(row.repoRegistryName), true);
+        joinable.rows.push(row);
+        break;
+      }
+      case "remote-repo-header":
+        joinable = open(`remote ${repoRowKey(row.repoRegistryName)}`, null, repoRowKey(row.repoRegistryName), true);
+        joinable.rows.push(row);
+        break;
+      case "agent":
+      case "remote-agent":
+        if (joinable === null) {
+          // Above every header: the headerless single repo, which no peer joins.
+          const key = row.kind === "agent" ? localSegmentKey(row.agent.repoRegistryName, row.agent.repoPath) : "headerless remote";
+          joinable = open(key, row.kind === "agent" ? key : null, null, true);
+        }
+        joinable.rows.push(row);
+        break;
+    }
+  }
+  return segments;
+}
+
+/** Which changes apply where in one state, computed from the inputs, never from the two outputs. */
+interface Touches {
+  /** Change 1: the local repos (localSegmentKey) whose rows differ between the old and new flat lists. */
+  change1: Set<string>;
+  /** Change 2: the local repos (localSegmentKey) and peer repos (repoRowKey) where the two Favorites rules disagree. */
+  change2: Set<string>;
+  /** Change 3: the peer repos (repoRowKey) with a stopped remote agent that running-only now keeps. */
+  change3: Set<string>;
+  /** The remote agents in a manager cycle of two or more on their machine. */
+  remoteCycleMembers: Set<RemoteAgent>;
+}
+
+function changesOf(segment: Segment, touches: Touches): Change[] {
+  const has = (set: ReadonlySet<string>, key: string | null): boolean => key !== null && set.has(key);
+  const changes: Change[] = [];
+  if (has(touches.change1, segment.localRepo)) changes.push(1);
+  if (has(touches.change2, segment.localRepo) || has(touches.change2, segment.peerRepo)) changes.push(2);
+  if (has(touches.change3, segment.peerRepo)) changes.push(3);
+  return changes;
+}
+
+function touchesOf(t: OldTree, newFlatList: readonly FlatEntry[]): Touches {
+  const lookups = machineRepos(t.links);
+  const chain = (row: AgentRow): boolean => remoteChainReachesFavorite(row, lookups, t.favoriteAgentIds);
+  const change2 = new Set<string>();
+  const change3 = new Set<string>();
+  if (t.favoritesOnly) {
+    for (const segment of segmentsOf(newFlatList)) {
+      const rows = segment.rows.filter((row): row is LocalRow => row.kind === "agent");
+      if (segment.localRepo !== null && localFavoriteRulesDisagree(rows, t.machineName, t.favoriteAgentIds)) {
+        change2.add(segment.localRepo);
+      }
+    }
+    for (const [key, repo] of t.peerRepos) {
+      const drawn = favoriteRemoteAgents(repo, t.favoriteAgentIds);
+      if (repo.nodes.some(({ row }) => drawn.has(row) !== chain(row))) change2.add(key);
+    }
+  }
+  if (t.repoFilter === "running-only") {
+    for (const [key, repo] of t.peerRepos) {
+      // Whether each node has a non-stopped descendant (nodes are in preorder, each after its parent).
+      const liveBelow = repo.nodes.map(() => false);
+      for (let i = repo.nodes.length - 1; i >= 0; i--) {
+        const { row, parent } = repo.nodes[i]!;
+        if (parent >= 0 && (liveBelow[i] || isVisibleUnderRunningFilter(row.remote.state))) liveBelow[parent] = true;
+      }
+      const kept = repo.nodes.some(({ row }, i) => !isVisibleUnderRunningFilter(row.remote.state) && liveBelow[i]
+        && !isSelectedRow(t, row) && (!t.favoritesOnly || chain(row)));
+      if (kept) change3.add(key);
+    }
+  }
+  return { change1: changedLocalRepos(t.flatList, newFlatList), change2, change3, remoteCycleMembers: remoteCycleMembers(lookups) };
+}
+
+/** Change 1: the local repos whose header or agent rows differ between the two flat lists. */
+function changedLocalRepos(oldFlatList: readonly FlatEntry[], newFlatList: readonly FlatEntry[]): Set<string> {
+  const runs = (list: readonly FlatEntry[]): Map<string, string> => new Map(segmentsOf(list).flatMap((segment) =>
+    segment.localRepo === null ? [] : [[segment.localRepo, segment.rows.map(flatRowSignature).join("\n")] as const]));
+  const before = runs(oldFlatList);
+  const after = runs(newFlatList);
+  return new Set([...before.keys(), ...after.keys()].filter((key) => before.get(key) !== after.get(key)));
+}
+
+/** A flat-list row as it draws: its own agent's fields, not the agent's children. */
+function flatRowSignature(f: FlatEntry): string {
+  if (f.kind !== "agent") return JSON.stringify(f);
+  return `${f.connector}${f.agent.repoRegistryName}/${f.agent.id} depth=${f.depth} ${f.agent.state} orphaned=${f.agent.orphaned === true}`;
+}
+
+/** The flat list without its agent rows and header flags: what change 1 leaves as it was. */
+function skeleton(flatList: readonly FlatEntry[]): unknown[] {
+  return flatList.filter((f) => f.kind !== "agent").map((f) => (f.kind === "repo-header"
+    ? { kind: f.kind, repoName: f.repoName, repoRegistryName: f.repoRegistryName, repoPath: f.repoPath }
+    : f));
+}
+
+/**
+ * Change 2, locally: whether, for some agent in one repo's run of new flat
+ * rows, the old drawn-tree rule (Phase 4's favoriteNodes: a favorite, an
+ * agent whose manager's key is one, and every row drawn beneath one of those)
+ * and the manager-chain rule disagree.
+ */
+function localFavoriteRulesDisagree(rows: readonly LocalRow[], machine: string, favorites: ReadonlySet<string>): boolean {
+  const keyOf = (agent: Agent): string => localAgentKey(machine, agent);
+  const managerKeyOf = (agent: Agent): string | null => (agent.meta.manager
+    ? localAgentKey(machine, { repoRegistryName: agent.repoRegistryName, id: agent.meta.manager })
+    : null);
+  const drawn: boolean[] = [];
+  const open: number[] = [];
+  rows.forEach((row, i) => {
+    while (open.length > 0 && rows[open.at(-1)!]!.depth >= row.depth) open.pop();
+    const parent = open.at(-1);
+    const managerKey = managerKeyOf(row.agent);
+    drawn.push((parent !== undefined && drawn[parent]!) || favorites.has(keyOf(row.agent))
+      || (managerKey !== null && favorites.has(managerKey)));
+    open.push(i);
+  });
+  // The chain rule: the agent, its manager, that manager's and so on, within
+  // the repo's drawn agents; a manager not among them ends it, and its key
+  // still counts. A repeat (a cycle) ends it with no favorite.
+  const byKey = new Map<string, Agent>();
+  for (const { agent } of rows) if (!byKey.has(keyOf(agent))) byKey.set(keyOf(agent), agent);
+  const chain = (start: Agent): boolean => {
+    const seen = new Set<Agent>([start]);
+    for (let agent = start; ;) {
+      if (favorites.has(keyOf(agent))) return true;
+      const managerKey = managerKeyOf(agent);
+      if (managerKey === null) return false;
+      const manager = byKey.get(managerKey);
+      if (manager === undefined || manager === agent) return favorites.has(managerKey);
+      if (seen.has(manager)) return false;
+      seen.add(manager);
+      agent = manager;
+    }
+  };
+  return rows.some((row, i) => drawn[i] !== chain(row.agent));
+}
+
+/** One machine's drawn agents in one repo it lists, with the manager each finds by id (the first drawn agent with it). */
+interface MachineRepo {
+  agents: RemoteAgent[];
+  byId: Map<string, RemoteAgent>;
+}
+
+/** Each link's listed repos, keyed by `${link id} ${repoRowKey}`. A repo coordinator is never drawn, so it is left out. */
+function machineRepos(links: readonly PeerLinkState[]): Map<string, MachineRepo> {
+  const repos = new Map<string, MachineRepo>();
+  for (const link of links) {
+    const listed = new Set((link.repos ?? []).map((repo) => repoRowKey(repo.registryName)));
+    for (const agent of link.agents ?? []) {
+      const repoKey = repoRowKey(agent.repoRegistryName);
+      if (!listed.has(repoKey) || agent.agentType === REPO_COORDINATOR_TYPE) continue;
+      const key = `${link.id} ${repoKey}`;
+      const repo = repos.get(key) ?? { agents: [], byId: new Map<string, RemoteAgent>() };
+      repos.set(key, repo);
+      repo.agents.push(agent);
+      if (!repo.byId.has(agent.id)) repo.byId.set(agent.id, agent);
+    }
+  }
+  return repos;
+}
+
+/**
+ * Change 2, remotely: the manager-chain rule for one remote row, on its own
+ * machine. A manager not found (also a hidden repo coordinator) or the agent
+ * itself ends the chain, and its key still counts; a repeat ends it with no
+ * favorite.
+ */
+function remoteChainReachesFavorite(row: AgentRow, repos: ReadonlyMap<string, MachineRepo>, favorites: ReadonlySet<string>): boolean {
+  const byId = repos.get(`${row.peerId} ${repoRowKey(row.remote.repoRegistryName)}`)?.byId ?? new Map<string, RemoteAgent>();
+  const keyOf = (agent: RemoteAgent, id: string): string => fullyQualifiedAgentId(row.peerName, agent.repoRegistryName, id);
+  const seen = new Set<RemoteAgent>([row.remote]);
+  for (let agent = row.remote; ;) {
+    if (favorites.has(keyOf(agent, agent.id))) return true;
+    if (agent.manager === null) return false;
+    const manager = byId.get(agent.manager);
+    if (manager === undefined || manager === agent) return favorites.has(keyOf(agent, agent.manager));
+    if (seen.has(manager)) return false;
+    seen.add(manager);
+    agent = manager;
+  }
+}
+
+/** The remote agents whose manager chain comes back to them in two steps or more. */
+function remoteCycleMembers(repos: ReadonlyMap<string, MachineRepo>): Set<RemoteAgent> {
+  const members = new Set<RemoteAgent>();
+  for (const { agents, byId } of repos.values()) {
+    const managerOf = (agent: RemoteAgent): RemoteAgent | undefined => (agent.manager === null ? undefined : byId.get(agent.manager));
+    for (const agent of agents) {
+      let at = managerOf(agent);
+      for (let steps = 0; at !== undefined && at !== agent && steps < agents.length; steps++) at = managerOf(at);
+      if (at === agent && managerOf(agent) !== agent) members.add(agent);
+    }
+  }
+  return members;
+}
+
+/** The exempt segment keys of both lists, each with its reasons: the changes that touch it, or a parent-header's span. */
+function exemptions(tree: readonly Segment[], oracle: readonly Segment[], touches: Touches): Map<string, string[]> {
+  const exempt = new Map<string, string[]>();
+  for (const segment of [...tree, ...oracle]) {
+    const changes = changesOf(segment, touches);
+    if (changes.length === 0) continue;
+    exempt.set(segment.key, changes.map((change) => `change ${change}`));
+    if (segment.parent !== null) exempt.set(segment.parent, ["span"]);
+  }
+  return exempt;
+}
+
+/** Counts over one test's checks: how much was compared exactly, and what was exempted and why. */
+interface Stats {
+  compared: number;
+  exempted: number;
+  /** Exempted segments per reason ("change 1" to "change 3", "span"); one segment can have several. */
+  reasons: Record<string, number>;
+  /** Segments drawing a remote cycle member, compared and exempted. */
+  remoteCyclesCompared: number;
+  remoteCyclesExempted: number;
+  /** Shared headers checked by change 4's rule, and how many of them it raised a flag on. */
+  sharedHeaders: number;
+  sharedFlagsRaised: number;
+  hintsCompared: number;
+  hintsExempted: number;
+}
+
+function emptyStats(): Stats {
+  return { compared: 0, exempted: 0, reasons: {}, remoteCyclesCompared: 0, remoteCyclesExempted: 0,
+    sharedHeaders: 0, sharedFlagsRaised: 0, hintsCompared: 0, hintsExempted: 0 };
+}
+
+/**
+ * Compare the tree's visible list with the oracle's, segment by segment: the
+ * segments both lists hold come in the same order, every segment no change
+ * touches is in both or neither, and each of those is identical (a shared
+ * header by change 4's rule).
+ */
+function compareSegments(actual: readonly FlatEntry[], expected: readonly FlatEntry[], touches: Touches, stats: Stats): void {
+  const tree = segmentsOf(actual);
+  const oracle = segmentsOf(expected);
+  const exempt = exemptions(tree, oracle, touches);
+  const common = (segments: readonly Segment[], others: readonly Segment[]): string[] => {
+    const keys = new Set(others.map((segment) => segment.key));
+    return segments.map((segment) => segment.key).filter((key) => keys.has(key));
+  };
+  expect(common(tree, oracle)).toEqual(common(oracle, tree));
+  const compared = tree.filter((segment) => !exempt.has(segment.key));
+  const oracleCompared = oracle.filter((segment) => !exempt.has(segment.key));
+  expect(compared.map((segment) => segment.key)).toEqual(oracleCompared.map((segment) => segment.key));
+  compared.forEach((segment, i) => compareSegment(segment, oracleCompared[i]!, stats));
+
+  const drawsRemoteCycle = (segment: Segment): boolean =>
+    segment.rows.some((row) => row.kind === "remote-agent" && touches.remoteCycleMembers.has(row.remote));
+  stats.compared += compared.length;
+  stats.remoteCyclesCompared += compared.filter(drawsRemoteCycle).length;
+  for (const [key, reasons] of exempt) {
+    stats.exempted++;
+    for (const reason of reasons) stats.reasons[reason] = (stats.reasons[reason] ?? 0) + 1;
+    if ([...tree, ...oracle].some((segment) => segment.key === key && drawsRemoteCycle(segment))) stats.remoteCyclesExempted++;
+  }
+}
+
+/** One untouched segment. A shared header's two flags follow change 4: the oracle's ORed with the remote rows shown beneath it. */
+function compareSegment(segment: Segment, oracle: Segment, stats: Stats): void {
+  const [header, ...rows] = segment.rows;
+  const remoteStates = rows.flatMap((row) => (row.kind === "remote-agent" ? [row.remote.state] : []));
+  if (header?.kind !== "repo-header" || remoteStates.length === 0) {
+    expect(segment.rows).toEqual(oracle.rows);
+    return;
+  }
+  const [oracleHeader, ...oracleRows] = oracle.rows;
+  expect(rows).toEqual(oracleRows);
+  if (oracleHeader?.kind !== "repo-header") throw new Error(`segment ${segment.key}: the oracle's first row is not its repo header`);
+  const { hasRunningAgents, hasNonStoppedAgents, ...rest } = header;
+  const { hasRunningAgents: wasRunning, hasNonStoppedAgents: wasNonStopped, ...oracleRest } = oracleHeader;
+  expect(rest).toEqual(oracleRest);
+  const raised = {
+    hasRunningAgents: wasRunning || remoteStates.some(isRunningState),
+    hasNonStoppedAgents: wasNonStopped || remoteStates.some(isVisibleUnderRunningFilter),
+  };
+  expect({ hasRunningAgents, hasNonStoppedAgents }).toEqual(raised);
+  stats.sharedHeaders++;
+  if (raised.hasRunningAgents !== wasRunning || raised.hasNonStoppedAgents !== wasNonStopped) stats.sharedFlagsRaised++;
+}
+
 // ──────────────────────────── Generators ────────────────────────────
 
 /** mulberry32: a small seeded PRNG, so a scenario replays from its seed alone. */
@@ -745,9 +1331,9 @@ function genLocal(rng: Rng, profile: Profile): LocalSpec {
   };
 }
 
-/** The flat list the watcher would publish for `spec` (src/watcher.ts): fresh agents through the real pipeline. */
-function buildLocal(spec: LocalSpec): FlatEntry[] {
-  const agents = spec.agents.map((a) => {
+/** Fresh agents for `spec`, in its order. Each pipeline needs its own: buildAgentTree writes `children` and `orphaned`. */
+function freshAgents(spec: LocalSpec): Agent[] {
+  return spec.agents.map((a) => {
     const repo = spec.repos[a.repo]!;
     const agent = makeAgent({ id: a.id, repoPath: repo.path, repoName: repoDisplayName(repo), repoRegistryName: repo.name });
     setAgentState(agent, a.state);
@@ -756,8 +1342,20 @@ function buildLocal(spec: LocalSpec): FlatEntry[] {
     if (a.agentType) agent.meta.agentType = a.agentType;
     return agent;
   });
-  const repoInfos = spec.repos.map((r) => ({ name: repoDisplayName(r), path: r.path, registryName: r.name }));
-  return flattenAgentTree(buildAgentTree(agents), repoInfos, spec.coordinator, spec.groupByParent);
+}
+
+function repoInfos(spec: LocalSpec): { name: string; path: string; registryName: string }[] {
+  return spec.repos.map((r) => ({ name: repoDisplayName(r), path: r.path, registryName: r.name }));
+}
+
+/** The flat list the watcher publishes for `spec` (src/watcher.ts): the production pipeline, which the tree is fed. */
+function buildLocal(spec: LocalSpec): FlatEntry[] {
+  return productionFlattenAgentTree(productionBuildAgentTree(freshAgents(spec)), repoInfos(spec), spec.coordinator, spec.groupByParent);
+}
+
+/** The flat list the pipeline before Phase 11 published for `spec`, which the oracle is fed. */
+function buildLocalOld(spec: LocalSpec): FlatEntry[] {
+  return flattenAgentTree(buildAgentTree(freshAgents(spec)), repoInfos(spec), spec.coordinator, spec.groupByParent);
 }
 
 function registeredRepos(spec: LocalSpec): RepoEntry[] {
@@ -876,6 +1474,8 @@ class Harness {
   links: PeerLinkState[] = [];
   peers: { id: string; name: string }[] = [];
   local: LocalSpec;
+  /** The old pipeline's flat list for `local`, the oracle's input; the tree holds the production one. */
+  oldFlatList: FlatEntry[] = [];
   /** Candidate keys and names for the operations, including those of agents and repos since removed. */
   readonly agentKeys: string[];
   readonly repoPaths: string[];
@@ -904,11 +1504,18 @@ class Harness {
     else this.tree.setPeerLinks(links);
   }
 
-  /** The fixture's input, read from the tree after an operation. */
+  /** Publish `spec` as the watcher would: the production flat list to the tree, the old one to the oracle. */
+  publishLocal(spec: LocalSpec): void {
+    this.local = spec;
+    this.oldFlatList = buildLocalOld(spec);
+    this.tree.setFlatList(buildLocal(spec));
+  }
+
+  /** The fixture's input, read from the tree after an operation, with the old flat list. */
   stateOf(): OldTreeInput {
     const { tree, internals } = this;
     return {
-      flatList: tree.flatList, registeredRepos: tree.registeredRepos, links: this.links, peers: this.peers,
+      flatList: this.oldFlatList, registeredRepos: tree.registeredRepos, links: this.links, peers: this.peers,
       machineName: tree.machineName, repoFilter: tree.repoFilter, favoritesOnly: tree.favoritesOnly,
       favoriteAgentIds: tree.favoriteAgentIds, pinnedRepoPaths: tree.pinnedRepoPaths,
       pinnedRemoteRepoNames: tree.pinnedRemoteRepoNames, hasSelection: internals.hasSelection,
@@ -926,7 +1533,7 @@ function describeRow(f: FlatEntry): string {
     case "remote-agent":
       return `${f.connector}${f.peerName}:${f.remote.repoRegistryName}/${f.remote.id} ${f.remote.state}${f.orphaned ? " orphaned" : ""}`;
     case "repo-header":
-      return `▾ ${f.repoName} [${f.repoRegistryName}] hasAgents=${f.hasAgents} nonStopped=${f.hasNonStoppedAgents}`;
+      return `▾ ${f.repoName} [${f.repoRegistryName}] hasAgents=${f.hasAgents} running=${f.hasRunningAgents} nonStopped=${f.hasNonStoppedAgents}`;
     case "remote-repo-header":
       return `▾ ${f.repoName} [remote ${f.repoRegistryName}] count=${f.agentCount}`;
     case "parent-header":
@@ -948,16 +1555,32 @@ function sideBySide(actual: FlatEntry[], expected: FlatEntry[]): string {
   return lines.join("\n");
 }
 
-/** Compare the tree with the fixture; on a mismatch, throw with the scenario, seed and operations. */
-function check(h: Harness, context: () => string): void {
+/**
+ * Compare the tree with the fixture, segment by segment, leaving out only the
+ * segments a Phase 11 change touches (see the top of the file); on a
+ * mismatch, throw with the scenario, seed, operations and exempt segments.
+ */
+function check(h: Harness, context: () => string, stats: Stats = emptyStats()): void {
   const actual = h.tree.visibleList;
-  const expected = oldVisibleList(h.stateOf());
+  const t = oldTree(h.stateOf());
+  const expected = buildVisibleList(t);
+  const touches = touchesOf(t, h.tree.flatList);
   try {
-    expect(actual).toEqual(expected);
-    if (h.tree.favoritesOnly) expect(h.internals.favoritesEmptyHint()).toBe(oldFavoritesEmptyHint(h.stateOf()));
+    expect(skeleton(h.tree.flatList)).toEqual(skeleton(t.flatList));
+    compareSegments(actual, expected, touches, stats);
+    if (h.tree.favoritesOnly) {
+      if (touches.change1.size > 0 || touches.change2.size > 0) stats.hintsExempted++;
+      else {
+        expect(h.internals.favoritesEmptyHint()).toBe(favoritesEmptyHint(t));
+        stats.hintsCompared++;
+      }
+    }
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
-    throw new Error(`${context()}\n\nrows (>> marks a difference):\n${sideBySide(actual, expected)}\n\n${detail.slice(0, 4000)}`);
+    const exempt = [...exemptions(segmentsOf(actual), segmentsOf(expected), touches)]
+      .map(([key, reasons]) => `  ${key} (${reasons.join(", ")})`);
+    throw new Error(`${context()}\n\nexempt segments:\n${exempt.length > 0 ? exempt.join("\n") : "  (none)"}\n\n`
+      + `rows (>> marks a difference):\n${sideBySide(actual, expected)}\n\n${detail.slice(0, 4000)}`);
   }
 }
 
@@ -972,20 +1595,18 @@ const always = () => 1;
 function republishLocal(h: Harness, rng: Rng): string {
   const { agents } = h.local;
   if (agents.length === 0) {
-    h.tree.setFlatList(buildLocal(h.local));
+    h.publishLocal(h.local);
     return "setFlatList(same list, fresh agents)";
   }
   const index = rng.int(0, agents.length - 1);
   const target = agents[index]!;
   const name = `${h.local.repos[target.repo]!.name}/${target.id}`;
   if (rng.chance(0.75)) {
-    h.local = { ...h.local, agents: agents.filter((_, i) => i !== index) };
-    h.tree.setFlatList(buildLocal(h.local));
+    h.publishLocal({ ...h.local, agents: agents.filter((_, i) => i !== index) });
     return `setFlatList(removed ${name})`;
   }
   const state = rng.pick(STATES);
-  h.local = { ...h.local, agents: agents.map((a, i) => (i === index ? { ...a, state } : a)) };
-  h.tree.setFlatList(buildLocal(h.local));
+  h.publishLocal({ ...h.local, agents: agents.map((a, i) => (i === index ? { ...a, state } : a)) });
   return `setFlatList(${name} now ${state})`;
 }
 
@@ -1063,7 +1684,7 @@ function pickOperation(rng: Rng, h: Harness, profile: Profile): Operation {
 }
 
 /** Build one scenario from `seed`, compare, then run 5 to 10 random operations plus a republish and a dropped link, comparing after each. */
-function runScenario(name: string, profile: Profile, seed: number): void {
+function runScenario(name: string, profile: Profile, seed: number, stats: Stats): void {
   const rng = new Rng(seed);
   const local = genLocal(rng, profile);
   const links = genLinks(rng, profile, local.repos.map((r) => r.name));
@@ -1084,12 +1705,12 @@ function runScenario(name: string, profile: Profile, seed: number): void {
   tree.registeredRepos = registeredRepos(local);
   tree.setRepoFilter(profile.filter ?? rng.pick(FILTERS));
   tree.setFavoritesOnly(rng.chance(profile.favoritesOnly));
-  tree.setFlatList(buildLocal(local));
+  h.publishLocal(local);
   if (links.length > 0 || rng.chance(0.5)) {
     if (rng.chance(0.5)) h.setPeerLinks(links);
     else h.setPeerLinks(links, genPeers(rng, links));
   }
-  check(h, context);
+  check(h, context, stats);
 
   const ops: Operation["run"][] = [];
   for (let i = rng.int(5, 10); i > 0; i--) ops.push(pickOperation(rng, h, profile).run);
@@ -1097,7 +1718,7 @@ function runScenario(name: string, profile: Profile, seed: number): void {
   ops.splice(rng.int(0, ops.length), 0, dropLink);
   for (const run of ops) {
     log.push(run(h, rng));
-    check(h, context);
+    check(h, context, stats);
   }
 }
 
@@ -1110,14 +1731,26 @@ function seeds(testIndex: number): number[] {
   return Array.from({ length: SEEDS_PER_TEST }, (_, i) => testIndex * 10_000 + i);
 }
 
-/** A test named `name` that runs `profile` over its seeds; `index` keeps each test's seeds apart. */
+/**
+ * A test named `name` that runs `profile` over its seeds; `index` keeps each
+ * test's seeds apart. Over all its seeds, most segments must have been
+ * compared exactly, and with peers, some segments drawing a remote cycle
+ * among them. A replay of one seed skips these two counts.
+ */
 function scenarios(name: string, index: number, profile: Profile): void {
   test(name, () => {
-    for (const seed of seeds(index)) runScenario(name, profile, seed);
+    const stats = emptyStats();
+    for (const seed of seeds(index)) runScenario(name, profile, seed, stats);
+    if (replaySeed !== null) return;
+    const counts = `[${name}] ${JSON.stringify(stats)}`;
+    if (stats.compared <= stats.exempted) throw new Error(`${counts}\nmost segments must be compared exactly`);
+    if (profile.links[1] > 0 && stats.remoteCyclesCompared === 0) {
+      throw new Error(`${counts}\nno segment drawing a remote cycle was compared exactly`);
+    }
   });
 }
 
-describe("Agents tree visible list matches the pre-Phase-4 algorithm", () => {
+describe("Agents tree visible list matches the old algorithm but for Phase 11's four changes", () => {
   scenarios("local only", 1, { ...BASE, links: [0, 0] });
   scenarios("remote only", 2, { ...BASE, localRepos: [0, 0], links: [1, 3] });
   scenarios("mixed local and remote", 3, { ...BASE, localRepos: [1, 4], links: [1, 3] });
@@ -1129,4 +1762,182 @@ describe("Agents tree visible list matches the pre-Phase-4 algorithm", () => {
     });
   });
   scenarios("Favorites", 9, { ...BASE, localRepos: [1, 4], links: [0, 3], favoritesOnly: 1, favoriteRate: 0.3 });
+});
+
+// ─────────────────────── Each Phase 11 change, old and new ───────────────────────
+
+const FIXTURE_MACHINE = "ThisMac";
+
+interface FixtureRemote { id: string; repo: string; manager: string | null; state: string; createdEpoch: number }
+
+/** A connected peer listing `repos`, with `agents` in the order it sends them. */
+function fixtureLink(name: string, repos: readonly string[], agents: readonly FixtureRemote[]): PeerLinkState {
+  return {
+    id: `peer-${name}`, name, connected: true, connectedAt: 1_000, lastOkAt: 2_000, lastError: null, coordinator: null,
+    repos: repos.map((repo) => ({ registryName: repo, displayName: repo, remoteUrl: null, relPath: null })),
+    agents: agents.map((a) => ({
+      id: a.id, nickname: null, repoName: a.repo, repoRegistryName: a.repo, repoPath: `/peer/${a.repo}`, state: a.state,
+      agentType: "worker", manager: a.manager, createdEpoch: a.createdEpoch, model: null, icon: "⚙", summary: "",
+    })),
+    questions: [],
+  };
+}
+
+/** A tree set up as runScenario sets one up, with nothing selected; `favorites` turns the Favorites view on. */
+function fixtureTree(local: LocalSpec, links: PeerLinkState[], options: { filter?: RepoFilter; favorites?: readonly string[] } = {}): Harness {
+  const h = new Harness(local, links, FIXTURE_MACHINE);
+  h.tree.favoriteAgentIds = new Set(options.favorites ?? []);
+  h.tree.registeredRepos = registeredRepos(local);
+  h.tree.setRepoFilter(options.filter ?? "all");
+  h.tree.setFavoritesOnly(options.favorites !== undefined);
+  h.publishLocal(local);
+  if (links.length > 0) h.setPeerLinks(links);
+  return h;
+}
+
+/**
+ * The oracle's rows (old) and the tree's (new), and the segments the
+ * randomized tests would exempt in this state, with why. It also runs the
+ * randomized tests' check, which must accept the state.
+ */
+function fixtureOutputs(h: Harness): { oldRows: string[]; newRows: string[]; exempt: Record<string, string[]> } {
+  const t = oldTree(h.stateOf());
+  const expected = buildVisibleList(t);
+  const actual = h.tree.visibleList;
+  check(h, () => "explicit fixture");
+  return {
+    oldRows: expected.map(describeRow),
+    newRows: actual.map(describeRow),
+    exempt: Object.fromEntries(exemptions(segmentsOf(actual), segmentsOf(expected), touchesOf(t, h.tree.flatList))),
+  };
+}
+
+describe("each Phase 11 change, with its old and new rows", () => {
+  test("1. vanishing local agents come back: a 3-cycle, a self-managed agent, a coordinator's descendants", () => {
+    const local: LocalSpec = {
+      repos: [{ name: "alpha", path: "/dev/one/alpha" }, { name: "beta", path: "/dev/one/beta" }],
+      agents: [
+        { id: "lead", repo: 0, state: "running", manager: null, createdEpoch: 100 },
+        // A repo coordinator nested under an agent, with a child of its own.
+        { id: "nc", repo: 0, state: "waiting", manager: "lead", createdEpoch: 105, agentType: REPO_COORDINATOR_TYPE },
+        { id: "nkid", repo: 0, state: "running", manager: "nc", createdEpoch: 170 },
+        // c1 → c2 → c3 → c1, entered at c1 (the first in input order) and drawn c1 → c3 → c2.
+        { id: "c1", repo: 0, state: "running", manager: "c2", createdEpoch: 110 },
+        { id: "c2", repo: 0, state: "waiting", manager: "c3", createdEpoch: 120 },
+        { id: "c3", repo: 0, state: "stopped", manager: "c1", createdEpoch: 130 },
+        { id: "solo", repo: 0, state: "complete", manager: "solo", createdEpoch: 140 },
+        // A root repo coordinator with a child and a grandchild.
+        { id: "rc", repo: 1, state: "running", manager: null, createdEpoch: 90, agentType: REPO_COORDINATOR_TYPE },
+        { id: "kid", repo: 1, state: "stopped", manager: "rc", createdEpoch: 150 },
+        { id: "grandkid", repo: 1, state: "running", manager: "kid", createdEpoch: 160 },
+      ],
+      groupByParent: false, registered: true,
+    };
+    const out = fixtureOutputs(fixtureTree(local, []));
+    // Old: the cycle, solo and rc's descendants are lost; the nested coordinator is drawn.
+    expect(out.oldRows).toEqual([
+      "▾ alpha [alpha] hasAgents=true running=true nonStopped=true",
+      "└── alpha/lead running depth=0",
+      "    └── alpha/nc waiting depth=1",
+      "        └── alpha/nkid running depth=2",
+      "▾ beta [beta] hasAgents=false running=false nonStopped=false",
+    ]);
+    // New: every coordinator is hidden and its children sit at the root; roots in spawn order.
+    expect(out.newRows).toEqual([
+      "▾ alpha [alpha] hasAgents=true running=true nonStopped=true",
+      "├── alpha/lead running depth=0",
+      "├── alpha/c1 running depth=0",
+      "│   └── alpha/c3 stopped depth=1",
+      "│       └── alpha/c2 waiting depth=2",
+      "├── alpha/solo complete depth=0",
+      "└── alpha/nkid running depth=0",
+      "▾ beta [beta] hasAgents=true running=true nonStopped=true",
+      "└── beta/kid stopped depth=0",
+      "    └── beta/grandkid running depth=1",
+    ]);
+    expect(out.exempt).toEqual({ "local /alpha /dev/one/alpha": ["change 1"], "local /beta /dev/one/beta": ["change 1"] });
+  });
+
+  test("2. Favorites follow the manager chain: the cycle a → b → c → a drawn a → c → b shows a when c is a favorite", () => {
+    const local: LocalSpec = {
+      repos: [{ name: "alpha", path: "/dev/one/alpha" }, { name: "gamma", path: "/dev/one/gamma" }],
+      agents: [
+        { id: "a", repo: 0, state: "running", manager: "b", createdEpoch: 100 },
+        { id: "b", repo: 0, state: "running", manager: "c", createdEpoch: 110 },
+        { id: "c", repo: 0, state: "running", manager: "a", createdEpoch: 120 },
+      ],
+      groupByParent: false, registered: true,
+    };
+    const laptop = fixtureLink("Laptop", ["beta"], [
+      { id: "a", repo: "beta", manager: "b", state: "running", createdEpoch: 100 },
+      { id: "b", repo: "beta", manager: "c", state: "running", createdEpoch: 110 },
+      { id: "c", repo: "beta", manager: "a", state: "running", createdEpoch: 120 },
+    ]);
+    const out = fixtureOutputs(fixtureTree(local, [laptop], { favorites: ["ThisMac/alpha/c", "Laptop/beta/c"] }));
+    // Old: the local cycle never reached the flat list (change 1); on the peer, only c and the row drawn beneath it.
+    expect(out.oldRows).toEqual([
+      "▾ beta [remote beta] count=3",
+      "└── Laptop:beta/c running",
+      "    └── Laptop:beta/b running",
+    ]);
+    // New: a's chain a → b → c reaches the favorite, locally and on the peer.
+    expect(out.newRows).toEqual([
+      "▾ alpha [alpha] hasAgents=true running=true nonStopped=true",
+      "└── alpha/a running depth=0",
+      "    └── alpha/c running depth=1",
+      "        └── alpha/b running depth=2",
+      "▾ beta [remote beta] count=3",
+      "└── Laptop:beta/a running",
+      "    └── Laptop:beta/c running",
+      "        └── Laptop:beta/b running",
+    ]);
+    expect(out.exempt).toEqual({ "local /alpha /dev/one/alpha": ["change 1", "change 2"], "remote /beta": ["change 2"] });
+  });
+
+  test("3. running-only keeps a stopped remote manager with a live child", () => {
+    const local: LocalSpec = { repos: [], agents: [], groupByParent: false, registered: true };
+    const laptop = fixtureLink("Laptop", ["beta"], [
+      { id: "mgr", repo: "beta", manager: null, state: "stopped", createdEpoch: 100 },
+      { id: "kid", repo: "beta", manager: "mgr", state: "running", createdEpoch: 110 },
+    ]);
+    const out = fixtureOutputs(fixtureTree(local, [laptop], { filter: "running-only" }));
+    expect(out.oldRows).toEqual(["▾ beta [remote beta] count=2", "└── Laptop:beta/kid running"]);
+    expect(out.newRows).toEqual(["▾ beta [remote beta] count=2", "└── Laptop:beta/mgr stopped", "    └── Laptop:beta/kid running"]);
+    expect(out.exempt).toEqual({ "remote /beta": ["change 3"] });
+  });
+
+  test("4. a shared header counts the remote rows shown beneath it in its running and non-stopped flags", () => {
+    const local: LocalSpec = {
+      repos: [{ name: "alpha", path: "/dev/one/alpha" }, { name: "gamma", path: "/dev/one/gamma" }],
+      agents: [
+        { id: "old", repo: 0, state: "stopped", manager: null, createdEpoch: 100 },
+        { id: "idle", repo: 1, state: "stopped", manager: null, createdEpoch: 100 },
+      ],
+      groupByParent: false, registered: true,
+    };
+    // alpha's only running agent is remote; gamma's only non-stopped one is remote, and not running.
+    const laptop = fixtureLink("Laptop", ["alpha", "gamma"], [
+      { id: "live", repo: "alpha", manager: null, state: "running", createdEpoch: 110 },
+      { id: "wait", repo: "gamma", manager: null, state: "waiting", createdEpoch: 110 },
+    ]);
+    const out = fixtureOutputs(fixtureTree(local, [laptop]));
+    expect(out.oldRows).toEqual([
+      "▾ alpha [alpha] hasAgents=true running=false nonStopped=false",
+      "├── alpha/old stopped depth=0",
+      "└── Laptop:alpha/live running",
+      "▾ gamma [gamma] hasAgents=true running=false nonStopped=false",
+      "├── gamma/idle stopped depth=0",
+      "└── Laptop:gamma/wait waiting",
+    ]);
+    expect(out.newRows).toEqual([
+      "▾ alpha [alpha] hasAgents=true running=true nonStopped=true",
+      "├── alpha/old stopped depth=0",
+      "└── Laptop:alpha/live running",
+      "▾ gamma [gamma] hasAgents=true running=false nonStopped=true",
+      "├── gamma/idle stopped depth=0",
+      "└── Laptop:gamma/wait waiting",
+    ]);
+    // Nothing is exempt: check compared both segments, the two flags by change 4's rule.
+    expect(out.exempt).toEqual({});
+  });
 });

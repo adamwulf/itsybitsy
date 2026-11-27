@@ -3,11 +3,15 @@
  * local and remote agents over one node type. One predicate decides which
  * nodes show, and one pass draws the connectors of the rows that do.
  *
+ * - `nestByManager` is the one nesting rule, for local agents
+ *   (buildAgentTree and flattenAgentTree in src/agents.ts) and each peer's
+ *   agents (`collectPeerRepos` in peer-repos.ts).
  * - Local nodes come from the flat list's agent rows, nested as
- *   buildAgentTree nested them (`localForest`). Remote nodes come from each
- *   peer's snapshot, nested per machine (`collectPeerRepos` in peer-repos.ts).
+ *   flattenAgentTree nested them (`localForest`). Remote nodes come from each
+ *   peer's snapshot, nested per machine.
  * - `inSpawnOrder` places every local and remote tree under a header by its
  *   root's spawn time.
+ * - `favoriteNodes` follows each node's manager links, not the drawn tree.
  * - `drawForest` hides what the predicate rejects, moves the shown rows below
  *   a hidden node up to its nearest shown ancestor, and draws the branches.
  * - `treeConnectors` is the one routine that builds connector strings, for
@@ -15,6 +19,113 @@
  */
 import type { FlatEntry } from "../agents";
 import { localAgentKey } from "./row-keys";
+
+/** What nestByManager needs to know about the items it nests. */
+export interface NestOptions<T> {
+  /** The item's manager when it is one of the items; undefined when it names none or its manager is not found. */
+  managerOf: (item: T) => T | undefined;
+  createdEpoch: (item: T) => number;
+  /**
+   * An item the tree never draws (a repo coordinator): it is left out, and
+   * the items it manages sit at the root. Unset, every item is drawn.
+   */
+  hidden?: (item: T) => boolean;
+}
+
+export interface ManagerForest<T> {
+  /** The root items, oldest first. */
+  roots: T[];
+  /**
+   * Each item's children, oldest first. Every drawn item is a root or the
+   * child of exactly one item, so walking these lists always ends.
+   */
+  children: Map<T, T[]>;
+  /**
+   * The manager each drawn item names, when it is found, drawn and not the
+   * item itself, also where the item does not sit beneath it (a manager
+   * cycle's entry). The Favorites view follows these links (SPEC §17.1).
+   */
+  manager: Map<T, T>;
+}
+
+/**
+ * The one nesting rule for agents, local and remote (SPEC §20.5):
+ *
+ * - An item sits beneath the manager `managerOf` finds.
+ * - A self-managed item, an item whose manager is not found, and an item
+ *   whose manager is hidden are roots.
+ * - The items no root reaches are a manager cycle and the items beneath it.
+ *   The first of them in `items` order becomes a root, which enters the
+ *   cycle; until every item is reached, the next unreached one does too.
+ * - Roots and siblings are in spawn order, oldest first, with `items` order
+ *   breaking ties.
+ * - Each item is drawn once, at the first place a walk of the roots in that
+ *   order reaches it. So a cycle's entry is not also its manager's child,
+ *   and `children` has no cycle.
+ */
+export function nestByManager<T>(items: readonly T[], options: NestOptions<T>): ManagerForest<T> {
+  const { managerOf, createdEpoch } = options;
+  const hidden = options.hidden ?? (() => false);
+  const drawn = items.filter((item) => !hidden(item));
+  const manager = new Map<T, T>();
+  const childLists = new Map<T, T[]>();
+  const starts: T[] = [];
+  for (const item of drawn) {
+    const found = managerOf(item);
+    if (found === undefined || found === item || hidden(found)) {
+      starts.push(item);
+      continue;
+    }
+    manager.set(item, found);
+    const siblings = childLists.get(found);
+    if (siblings) siblings.push(item);
+    else childLists.set(found, [item]);
+  }
+
+  // Items no start reaches are in a cycle, or beneath one: enter at the first.
+  const reached = new Set<T>();
+  const reach = (start: T): void => {
+    const stack = [start];
+    while (stack.length > 0) {
+      const item = stack.pop()!;
+      if (reached.has(item)) continue;
+      reached.add(item);
+      for (const child of childLists.get(item) ?? []) stack.push(child);
+    }
+  };
+  for (const start of starts) reach(start);
+  for (const item of drawn) {
+    if (!reached.has(item)) {
+      starts.push(item);
+      reach(item);
+    }
+  }
+  const bySpawn = (a: T, b: T): number => createdEpoch(a) - createdEpoch(b);
+  starts.sort(bySpawn);
+  for (const siblings of childLists.values()) siblings.sort(bySpawn);
+
+  // Draw each item at the first place the walk reaches it, parents first.
+  const roots: T[] = [];
+  const children = new Map<T, T[]>();
+  const placed = new Set<T>();
+  for (const start of starts) {
+    const stack: { item: T; parent: T | null }[] = [{ item: start, parent: null }];
+    while (stack.length > 0) {
+      const { item, parent } = stack.pop()!;
+      if (placed.has(item)) continue;
+      placed.add(item);
+      if (parent === null) roots.push(item);
+      else {
+        const siblings = children.get(parent);
+        if (siblings) siblings.push(item);
+        else children.set(parent, [item]);
+      }
+      const kids = childLists.get(item) ?? [];
+      for (let i = kids.length - 1; i >= 0; i--) stack.push({ item: kids[i]!, parent: item });
+    }
+  }
+  return { roots, children, manager };
+}
 
 /**
  * Remote nesting is drawn to at most this many levels: a bound on what an
@@ -39,21 +150,32 @@ export interface ForestNode<Row extends TreeAgentRow = TreeAgentRow> {
   row: Row;
   /** The agents nested beneath this one, in spawn order. */
   children: ForestNode<Row>[];
+  /**
+   * The node of the manager this agent names, when that manager is in the
+   * same forest (same machine and repo) and is not the agent itself; null
+   * otherwise. It is set where the agent does not sit beneath it too (a
+   * manager cycle's entry), so the Favorites view can follow the manager
+   * chain apart from the drawn tree.
+   */
+  manager: ForestNode<Row> | null;
 }
 
 export type LocalNode = ForestNode<LocalAgentRow>;
 
 /**
  * A repo's local agent rows (the run beneath its header, in flat-list order)
- * as a forest. buildAgentTree already nested them by manager, within the
- * agent's own repo, and flattenAgentTree wrote that nesting as each row's
- * depth: a row sits beneath the nearest row above it that is less deep. The
- * manager key (an empty manager is none) is what the Favorites view checks
- * for a favorite manager that is gone.
+ * as a forest. flattenAgentTree already nested them by manager
+ * (nestByManager), within the agent's own repo, and wrote that nesting as
+ * each row's depth: a row sits beneath the nearest row above it that is less
+ * deep. A node's `manager` is the run's node with its manager's key; the run
+ * is one repo's, whose ids are unique. The manager key (an empty manager is
+ * none) is what the Favorites view checks for a favorite manager that is gone.
  */
 export function localForest(rows: readonly LocalAgentRow[], machine: string): LocalNode[] {
   const roots: LocalNode[] = [];
   const open: LocalNode[] = [];
+  const byKey = new Map<string, LocalNode>();
+  const nodes: LocalNode[] = [];
   for (const row of rows) {
     const { agent } = row;
     const manager = agent.meta.manager;
@@ -64,12 +186,19 @@ export function localForest(rows: readonly LocalAgentRow[], machine: string): Lo
       state: agent.state,
       row,
       children: [],
+      manager: null,
     };
+    if (!byKey.has(node.key)) byKey.set(node.key, node);
+    nodes.push(node);
     while (open.length > 0 && open.at(-1)!.row.depth >= row.depth) open.pop();
     const parent = open.at(-1);
     if (parent) parent.children.push(node);
     else roots.push(node);
     open.push(node);
+  }
+  for (const node of nodes) {
+    const found = node.managerKey === null ? undefined : byKey.get(node.managerKey);
+    node.manager = found === undefined || found === node ? null : found;
   }
   return roots;
 }
@@ -85,18 +214,54 @@ export function inSpawnOrder(local: readonly ForestNode[], remote: readonly Fore
 }
 
 /**
- * The nodes the Favorites view shows (SPEC §17.1): a favorite, an agent whose
- * manager is a favorite (also a manager that is gone), and every node beneath
- * one of those.
+ * The nodes the Favorites view shows (SPEC §17.1): every agent whose manager
+ * chain reaches a favorite. The chain is the agent, its manager, that
+ * manager's manager and so on, following `manager` links rather than the
+ * drawn tree, so a manager cycle drawn from its entry still passes a favorite
+ * to every member. It ends at a repeat (a cycle) or at an agent whose
+ * manager is not in the forest; that manager still counts when its key is a
+ * favorite (a gone favorite manager keeps its orphans showing).
+ *
+ * Each node is decided once: a chain stops at a node already decided, and a
+ * cycle's members share one answer, so a long chain costs one step per node.
  */
 export function favoriteNodes(roots: readonly ForestNode[], favorites: ReadonlySet<string>): Set<ForestNode> {
+  const decided = new Map<ForestNode, boolean>();
   const shown = new Set<ForestNode>();
-  const stack = roots.map((node) => ({ node, under: false })).reverse();
+  const decide = (start: ForestNode): void => {
+    // Walk up until a node already decided, a favorite, the chain's end or a repeat.
+    const path: ForestNode[] = [];
+    const onPath = new Set<ForestNode>();
+    let answer = false;
+    for (let node: ForestNode | null = start; ; node = node.manager) {
+      if (node === null) break;
+      const known = decided.get(node);
+      if (known !== undefined) {
+        answer = known;
+        break;
+      }
+      if (onPath.has(node)) break; // a cycle with no favorite on it
+      path.push(node);
+      onPath.add(node);
+      if (favorites.has(node.key)) {
+        answer = true;
+        break;
+      }
+      if (node.manager === null) {
+        answer = node.managerKey !== null && favorites.has(node.managerKey);
+        break;
+      }
+    }
+    for (const node of path) {
+      decided.set(node, answer);
+      if (answer) shown.add(node);
+    }
+  };
+  const stack = [...roots];
   while (stack.length > 0) {
-    const { node, under } = stack.pop()!;
-    const isShown = under || favorites.has(node.key) || (node.managerKey !== null && favorites.has(node.managerKey));
-    if (isShown) shown.add(node);
-    for (let i = node.children.length - 1; i >= 0; i--) stack.push({ node: node.children[i]!, under: isShown });
+    const node = stack.pop()!;
+    if (!decided.has(node)) decide(node);
+    stack.push(...node.children);
   }
   return shown;
 }

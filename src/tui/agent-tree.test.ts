@@ -1795,8 +1795,11 @@ describe("fully qualified row keys", () => {
       : f.kind === "remote-agent" ? `${f.connector}${peerEntryKey(f)}` : f.kind === "repo-header" ? `[${f.repoName}]` : f.kind);
     const expected = ["[alpha]", "├── studio/alpha/old", "├── Laptop/alpha/kid", "│   └── Laptop/alpha/kid-kid", "└── Laptop/alpha/other"];
 
+    // Plan Phase 11: running-only keeps a stopped remote manager with a live
+    // descendant, as it keeps a local one, so only Favorites hides it here.
     tree.setRepoFilter("running-only");
-    expect(drawn().slice(0, 5)).toEqual(expected);
+    expect(drawn()).toEqual(["[alpha]", "├── studio/alpha/old", "├── Laptop/alpha/mgr", "│   └── Laptop/alpha/kid",
+      "│       └── Laptop/alpha/kid-kid", "└── Laptop/alpha/other"]);
 
     tree.setRepoFilter("all");
     for (const key of ["studio/alpha/old", "Laptop/alpha/kid", "Laptop/alpha/other"]) tree.toggleFavorite(key);

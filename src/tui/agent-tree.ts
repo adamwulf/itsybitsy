@@ -617,15 +617,13 @@ export class AgentTreeComponent implements Component {
    * The filter predicate for agent rows, local and remote (SPEC §17.1,
    * §20.5). The selected row always shows. Any other must pass the Favorites
    * view (`favorites`, from favoriteNodes, while it is on) and the V filter's
-   * running-only rule. Running-only keeps a stopped local manager that has a
-   * live descendant, for context; a stopped remote agent hides, and the rows
-   * beneath it move up.
+   * running-only rule. Running-only keeps a stopped manager that has a live
+   * descendant in its forest, for context, whether it is local or remote.
    */
   private shows(node: ForestNode, favorites: ReadonlySet<ForestNode> | null): boolean {
     if (this.isSelectedRow(node.row)) return true;
     if (favorites !== null && !favorites.has(node)) return false;
-    if (this.repoFilter !== "running-only" || isVisibleUnderRunningFilter(node.state)) return true;
-    return node.row.kind === "agent" && subtreeHasNonStopped(node.row.agent);
+    return this.repoFilter !== "running-only" || subtreeHasNonStopped(node);
   }
 
   get visibleList(): FlatEntry[] {
@@ -695,8 +693,7 @@ export class AgentTreeComponent implements Component {
         const peer = remaining.get(key);
         remaining.delete(key);
         const agents = redraw ? this.repoRows(run, peer) : run;
-        const gainsAgents = !row.hasAgents && agents.some((agent) => agent.kind === "remote-agent");
-        rows.push(gainsAgents ? { ...row, hasAgents: true } : row, ...agents);
+        rows.push(withShownRemoteRows(row, agents), ...agents);
         continue;
       }
       rows.push(row);
@@ -1557,6 +1554,28 @@ export class AgentTreeComponent implements Component {
     const hasPeerFavorite = [...this.peerRepos.values()].some((repo) => hasFavorite(repo.roots));
     return hasFavoriteRow || hasPeerFavorite ? "No favorites match the V filter" : "No favorites — press . on an agent";
   }
+}
+
+/**
+ * A shared repo header whose agent, running and non-stopped flags also count
+ * the remote rows that show beneath it (SPEC §20.5), as the local rows
+ * already do; the header itself when no shown remote row changes a flag.
+ * These flags feed the V filter's empty-repo rule.
+ */
+function withShownRemoteRows(
+  header: Extract<FlatEntry, { kind: "repo-header" }>,
+  rows: readonly TreeAgentRow[],
+): Extract<FlatEntry, { kind: "repo-header" }> {
+  const states = rows.flatMap((row) => (row.kind === "remote-agent" ? [row.remote.state] : []));
+  if (states.length === 0) return header;
+  const flags = {
+    hasAgents: true,
+    hasRunningAgents: header.hasRunningAgents || states.some(isRunningState),
+    hasNonStoppedAgents: header.hasNonStoppedAgents || states.some(isVisibleUnderRunningFilter),
+  };
+  const changed = flags.hasAgents !== header.hasAgents || flags.hasRunningAgents !== header.hasRunningAgents
+    || flags.hasNonStoppedAgents !== header.hasNonStoppedAgents;
+  return changed ? { ...header, ...flags } : header;
 }
 
 /** The runs of consecutive local agent rows in `rows`: each repo's agents, beneath its header. */

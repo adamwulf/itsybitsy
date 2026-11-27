@@ -7,7 +7,7 @@ import type { RemoteAgent } from "../peers/peer-link";
 import type { SendTarget } from "../peers/send-frame";
 import { peerLinkStatus, type PeerLinkState } from "../peers/poller";
 import { fullyQualifiedAgentId, repoRowKey } from "./row-keys";
-import type { ForestNode, RemoteAgentRow } from "./agent-forest";
+import { nestByManager, type ForestNode, type ManagerForest, type RemoteAgentRow } from "./agent-forest";
 
 export type RemoteNode = ForestNode<RemoteAgentRow>;
 export interface PeerRepo {
@@ -57,12 +57,13 @@ export function remoteTitle(entry: RemoteEntry): string {
   }
 }
 
-/** One root of a machine's tree, with that machine's child lists and drawn agents. */
+/** One root of a machine's tree, with that machine's forest of the repo. */
 interface MachineRoot {
   link: PeerLinkState;
   root: RemoteAgent;
-  children: Map<RemoteAgent, RemoteAgent[]>;
-  visited: Set<RemoteAgent>;
+  forest: ManagerForest<RemoteAgent>;
+  /** Each agent's node, as appendTrees makes them: what a node's `manager` link points at. */
+  nodes: Map<RemoteAgent, RemoteNode>;
   /** The ids of every agent the machine reports in the repo, its repo coordinator included: a manager among them is found. */
   ids: ReadonlySet<string>;
 }
@@ -98,14 +99,14 @@ export function collectPeerRepos(links: readonly PeerLinkState[]): Map<string, P
       const ids = idsByRepo.get(key);
       if (ids) ids.add(agent.id);
       else idsByRepo.set(key, new Set([agent.id]));
-      if (agent.agentType !== REPO_COORDINATOR_TYPE) byRepo.get(key)?.push(agent);
+      byRepo.get(key)?.push(agent);
     }
     for (const [key, agents] of byRepo) {
-      const { roots: machineRoots, children } = machineForest(agents);
-      const visited = new Set<RemoteAgent>();
+      const forest = machineForest(agents);
+      const nodes = new Map<RemoteAgent, RemoteNode>();
       const ids = idsByRepo.get(key) ?? new Set<string>();
       const list = roots.get(key) ?? [];
-      for (const root of machineRoots) list.push({ link, root, children, visited, ids });
+      for (const root of forest.roots) list.push({ link, root, forest, nodes, ids });
       roots.set(key, list);
     }
   }
@@ -119,63 +120,49 @@ export function collectPeerRepos(links: readonly PeerLinkState[]): Map<string, P
     || a.header.repoRegistryName.localeCompare(b.header.repoRegistryName)));
 }
 
-/** One machine's agents in a repo as roots and child lists, siblings in spawn order. */
-function machineForest(agents: RemoteAgent[]): { roots: RemoteAgent[]; children: Map<RemoteAgent, RemoteAgent[]> } {
-  const byId = new Map<string, RemoteAgent>();
-  for (const agent of agents) if (!byId.has(agent.id)) byId.set(agent.id, agent);
-  const parentOf = (agent: RemoteAgent): RemoteAgent | undefined => {
-    const parent = agent.manager === null ? undefined : byId.get(agent.manager);
-    return parent === agent ? undefined : parent;
-  };
-  const children = new Map<RemoteAgent, RemoteAgent[]>();
-  const roots: RemoteAgent[] = [];
-  for (const agent of agents) {
-    const parent = parentOf(agent);
-    if (parent === undefined) {
-      roots.push(agent);
-      continue;
-    }
-    const siblings = children.get(parent);
-    if (siblings) siblings.push(agent);
-    else children.set(parent, [agent]);
-  }
+const isRepoCoordinator = (agent: RemoteAgent): boolean => agent.agentType === REPO_COORDINATOR_TYPE;
 
-  // Agents no root reaches are in a cycle: enter each cycle at its first agent.
-  const reached = new Set<RemoteAgent>();
-  const reach = (start: RemoteAgent): void => {
-    const stack = [start];
-    while (stack.length > 0) {
-      const agent = stack.pop()!;
-      if (reached.has(agent)) continue;
-      reached.add(agent);
-      for (const child of children.get(agent) ?? []) stack.push(child);
-    }
-  };
-  for (const root of roots) reach(root);
+/**
+ * One machine's agents in a repo, nested by the one rule local agents use
+ * (nestByManager): repo coordinators are hidden. A manager is found by id;
+ * the peer's text guarantees no unique ids, so the first drawn agent with
+ * the id is the manager, and a repo coordinator only when no drawn agent has it.
+ */
+function machineForest(agents: readonly RemoteAgent[]): ManagerForest<RemoteAgent> {
+  const byId = new Map<string, RemoteAgent>();
   for (const agent of agents) {
-    if (!reached.has(agent)) {
-      roots.push(agent);
-      reach(agent);
-    }
+    const known = byId.get(agent.id);
+    if (!known || (isRepoCoordinator(known) && !isRepoCoordinator(agent))) byId.set(agent.id, agent);
   }
-  for (const siblings of children.values()) siblings.sort((a, b) => a.createdEpoch - b.createdEpoch);
-  return { roots, children };
+  return nestByManager(agents, {
+    managerOf: (agent) => (agent.manager === null ? undefined : byId.get(agent.manager)),
+    createdEpoch: (agent) => agent.createdEpoch,
+    hidden: isRepoCoordinator,
+  });
 }
 
 /** Place each machine root's tree in the repo's forest, in the given order. */
 function appendTrees(repo: PeerRepo, roots: readonly MachineRoot[]): void {
-  // A cycle can revisit a node, but the parent always precedes its child.
-  for (const { link, root, children, visited, ids } of roots) {
+  for (const { link, root, forest, nodes, ids } of roots) {
     const stack: { agent: RemoteAgent; parent: RemoteNode | null }[] = [{ agent: root, parent: null }];
     while (stack.length > 0) {
       const { agent, parent } = stack.pop()!;
-      if (visited.has(agent)) continue;
-      visited.add(agent);
       const node = remoteNode(link, agent, ids);
+      nodes.set(agent, node);
       (parent ? parent.children : repo.roots).push(node);
       repo.nodes.push(node);
-      const kids = children.get(agent) ?? [];
+      const kids = forest.children.get(agent) ?? [];
       for (let i = kids.length - 1; i >= 0; i--) stack.push({ agent: kids[i]!, parent: node });
+    }
+  }
+  // Once every tree is placed, link each node to its manager's node on the same machine.
+  const linked = new Set<Map<RemoteAgent, RemoteNode>>();
+  for (const { forest, nodes } of roots) {
+    if (linked.has(nodes)) continue;
+    linked.add(nodes);
+    for (const [agent, node] of nodes) {
+      const manager = forest.manager.get(agent);
+      node.manager = manager === undefined ? null : nodes.get(manager) ?? null;
     }
   }
 }
@@ -194,5 +181,6 @@ function remoteNode(link: PeerLinkState, agent: RemoteAgent, ids: ReadonlySet<st
     state: agent.state,
     row,
     children: [],
+    manager: null,
   };
 }

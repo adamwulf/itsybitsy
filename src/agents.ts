@@ -24,7 +24,7 @@ import { resolveSandboxEnabled, type PathsConfig, type SandboxConfig } from "./s
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import type { PeerLinkStatus } from "./peers/poller";
 import type { RemoteAgent } from "./peers/peer-link";
-import { treeConnectors, type BareLoneRoot } from "./tui/agent-forest";
+import { nestByManager, treeConnectors, type BareLoneRoot } from "./tui/agent-forest";
 
 /** States that can be written to meta.json */
 export type MetaState = "creating" | "running" | "waiting" | "complete" | "stopped";
@@ -2094,15 +2094,24 @@ export async function readAllQuestions(repoPath: string): Promise<PendingQuestio
   return readQuestionsInternal(repoPath, false);
 }
 
-/** Compare agents by created_epoch (chronological — oldest first) */
-function byCreatedEpoch(a: Agent, b: Agent): number {
-  return a.meta.created_epoch - b.meta.created_epoch;
-}
+/** An agent's spawn time, which orders roots and siblings (oldest first). */
+const createdEpochOf = (agent: Agent): number => agent.meta.created_epoch;
 
 /**
- * Build agent tree: set children arrays based on manager field.
- * Returns only root agents (those with no manager, or whose manager isn't in the list).
- * Siblings at each level are sorted by created_epoch (oldest first).
+ * Build agent tree: set children arrays based on manager field, by the one
+ * nesting rule local and remote agents share (nestByManager, SPEC §20.5).
+ * Returns the root agents: those with no manager, whose manager isn't in the
+ * list or is archived, who manage themselves, and one entry per manager
+ * cycle. Siblings at each level are sorted by created_epoch (oldest first).
+ *
+ * Every agent is a root or the child of exactly one agent, so `children` has
+ * no cycle and every walk over it ends: a cycle's entry keeps its manager
+ * (`meta.manager`), but is not that manager's child. Repo coordinators keep
+ * their children here (the CLI lists them); flattenAgentTree hides them.
+ *
+ * `orphaned` is set when the agent names a manager that is not found or is
+ * archived. A cycle member and a self-managed agent are not orphans: their
+ * manager is found.
  *
  * A manager is always in its agent's own repo (`ib new-agent` resolves it in
  * that repo's agents dir), so it is looked up per repo: the same id in two
@@ -2112,8 +2121,6 @@ export function buildAgentTree(agents: Agent[]): Agent[] {
   const keyOf = (repoPath: string, id: string): string => `${repoPath}\0${id}`;
   const byKey = new Map<string, Agent>();
   for (const agent of agents) {
-    agent.children = [];
-    agent.orphaned = false;
     // Non-archived agents take priority over archived ones with the same ID
     const key = keyOf(agent.repoPath, agent.id);
     const existing = byKey.get(key);
@@ -2121,29 +2128,17 @@ export function buildAgentTree(agents: Agent[]): Agent[] {
       byKey.set(key, agent);
     }
   }
-
-  const roots: Agent[] = [];
-  for (const agent of agents) {
+  const managerOf = (agent: Agent): Agent | undefined => {
     const manager = agent.meta.manager ? byKey.get(keyOf(agent.repoPath, agent.meta.manager)) : undefined;
-    if (manager && !manager.archived) {
-      manager.children.push(agent);
-    } else {
-      // If manager is set but not found or is archived, mark as orphaned
-      if (agent.meta.manager) {
-        agent.orphaned = true;
-      }
-      roots.push(agent);
-    }
-  }
+    return manager && !manager.archived ? manager : undefined;
+  };
 
-  // Sort siblings at each level by creation date (oldest first)
-  roots.sort(byCreatedEpoch);
+  const { roots, children } = nestByManager(agents, { managerOf, createdEpoch: createdEpochOf });
   for (const agent of agents) {
-    if (agent.children.length > 1) {
-      agent.children.sort(byCreatedEpoch);
-    }
+    agent.children = children.get(agent) ?? [];
+    // If manager is set but not found or is archived, mark as orphaned
+    agent.orphaned = !!agent.meta.manager && managerOf(agent) === undefined;
   }
-
   return roots;
 }
 
@@ -2183,11 +2178,23 @@ export function isRunningState(state: string): boolean {
   return state === "running" || state === "creating" || state === "compacting";
 }
 
-/** True if `agent` or any non-archived descendant has a running-ish state. */
-export function subtreeHasRunning(agent: Agent): boolean {
-  if (agent.archived) return false;
-  if (isRunningState(agent.state)) return true;
-  for (const child of agent.children) {
+/**
+ * A node of a manager tree as the subtree predicates walk it: an `Agent`
+ * (its `children` from buildAgentTree), flattenAgentTree's display node, or
+ * the Agents tab's `ForestNode` (local or remote). Every one of these trees
+ * is acyclic (nestByManager), so the walks end.
+ */
+export interface StateTree {
+  readonly state: string;
+  readonly archived?: boolean;
+  readonly children: readonly StateTree[];
+}
+
+/** True if `node` or any non-archived descendant has a running-ish state. */
+export function subtreeHasRunning(node: StateTree): boolean {
+  if (node.archived) return false;
+  if (isRunningState(node.state)) return true;
+  for (const child of node.children) {
     if (subtreeHasRunning(child)) return true;
   }
   return false;
@@ -2206,15 +2213,16 @@ export function isVisibleUnderRunningFilter(state: string): boolean {
 }
 
 /**
- * True if `agent` or any non-archived descendant is NOT stopped — the subtree
+ * True if `node` or any non-archived descendant is NOT stopped — the subtree
  * analogue of `isVisibleUnderRunningFilter`. Used by the "running-only" filter
  * to keep a manager visible when any descendant survives the filter, so
- * non-stopped children are never orphaned under a hidden parent.
+ * non-stopped children are never orphaned under a hidden parent. The Agents
+ * tab asks it of local and remote forest nodes alike (SPEC §20.5).
  */
-export function subtreeHasNonStopped(agent: Agent): boolean {
-  if (agent.archived) return false;
-  if (isVisibleUnderRunningFilter(agent.state)) return true;
-  for (const child of agent.children) {
+export function subtreeHasNonStopped(node: StateTree): boolean {
+  if (node.archived) return false;
+  if (isVisibleUnderRunningFilter(node.state)) return true;
+  for (const child of node.children) {
     if (subtreeHasNonStopped(child)) return true;
   }
   return false;
@@ -2317,14 +2325,13 @@ export function flattenAgentTree(
     result.push({ kind: "system-coordinator", state: coordinator.state, age: coordinator.age });
   }
 
-  // Emit `trees` (depth first, archived agents and their subtrees left out)
-  // with connectors from the one connector routine (src/tui/agent-forest.ts).
-  function emitTrees(trees: Agent[], bareLoneRoot?: BareLoneRoot) {
+  // Emit `trees` (depth first) with connectors from the one connector
+  // routine (src/tui/agent-forest.ts).
+  function emitTrees(trees: readonly DisplayNode[], bareLoneRoot?: BareLoneRoot) {
     const rows: { agent: Agent; depth: number; parent: number }[] = [];
-    const visit = (agent: Agent, depth: number, parent: number): void => {
-      if (agent.archived) return;
-      const index = rows.push({ agent, depth, parent }) - 1;
-      for (const child of agent.children) visit(child, depth + 1, index);
+    const visit = (node: DisplayNode, depth: number, parent: number): void => {
+      const index = rows.push({ agent: node.agent, depth, parent }) - 1;
+      for (const child of node.children) visit(child, depth + 1, index);
     };
     for (const root of trees) visit(root, 0, -1);
     const connectors = treeConnectors(rows.map((row) => row.parent), bareLoneRoot ? { bareLoneRoot } : {});
@@ -2358,13 +2365,13 @@ export function flattenAgentTree(
       // A repo known only from its agents takes its registry name from them.
       const repoRegistryName = registryNameByName.get(repoName) ?? agents?.[0]?.repoRegistryName ?? repoName;
       if (agents && agents.length > 0) {
-        // Filter out per-repo coordinators — they don't appear in the agent tree
-        const nonCoordinators = agents.filter(a => a.meta.agentType !== REPO_COORDINATOR_TYPE);
-        const hasRunningAgents = nonCoordinators.some(subtreeHasRunning);
-        const hasNonStoppedAgents = nonCoordinators.some(subtreeHasNonStopped);
+        // Per-repo coordinators don't appear in the agent tree; their children sit at the root.
+        const trees = displayForest(agents);
+        const hasRunningAgents = trees.some(subtreeHasRunning);
+        const hasNonStoppedAgents = trees.some(subtreeHasNonStopped);
         // Repo with agents — emit repo header then walk agents
-        result.push({ kind: "repo-header", repoName, repoRegistryName, repoPath, hasAgents: nonCoordinators.length > 0, hasRunningAgents, hasNonStoppedAgents });
-        emitTrees(nonCoordinators);
+        result.push({ kind: "repo-header", repoName, repoRegistryName, repoPath, hasAgents: trees.length > 0, hasRunningAgents, hasNonStoppedAgents });
+        emitTrees(trees);
       } else {
         // Empty repo — just a header
         result.push({ kind: "repo-header", repoName, repoRegistryName, repoPath, hasAgents: false, hasRunningAgents: false, hasNonStoppedAgents: false });
@@ -2410,12 +2417,49 @@ export function flattenAgentTree(
       for (const repoName of sortedNames) emitRepo(repoName);
     }
   } else {
-    // Filter out per-repo coordinators — they don't appear in the agent tree.
+    // Per-repo coordinators don't appear in the agent tree; their children sit at the root.
     // Headerless: a lone root draws no branch, and its children are the top level.
-    const nonCoordRoots = nonArchivedRoots.filter(a => a.meta.agentType !== REPO_COORDINATOR_TYPE);
-    emitTrees(nonCoordRoots, "flush");
+    emitTrees(displayForest(nonArchivedRoots), "flush");
   }
   return result;
+}
+
+/** flattenAgentTree's view of one agent: the agent and the agents drawn beneath it. */
+interface DisplayNode extends StateTree {
+  readonly agent: Agent;
+  readonly children: DisplayNode[];
+}
+
+/**
+ * The trees under `roots` (buildAgentTree's) as the Agents tree draws them,
+ * by the one nesting rule (nestByManager, SPEC §20.5) with every repo
+ * coordinator hidden, wherever it sits: its children sit at the root, as a
+ * peer's do. Archived agents are left out (nobody nests beneath one).
+ * `roots` and the `children` beneath them are acyclic, so the walk ends.
+ */
+function displayForest(roots: readonly Agent[]): DisplayNode[] {
+  const agents: Agent[] = [];
+  const parentOf = new Map<Agent, Agent>();
+  const stack = [...roots].reverse();
+  while (stack.length > 0) {
+    const agent = stack.pop()!;
+    if (agent.archived) continue;
+    agents.push(agent);
+    for (let i = agent.children.length - 1; i >= 0; i--) {
+      const child = agent.children[i]!;
+      parentOf.set(child, agent);
+      stack.push(child);
+    }
+  }
+  const forest = nestByManager(agents, {
+    managerOf: (agent) => parentOf.get(agent),
+    createdEpoch: createdEpochOf,
+    hidden: (agent) => agent.meta.agentType === REPO_COORDINATOR_TYPE,
+  });
+  const toNode = (agent: Agent): DisplayNode => ({
+    agent, state: agent.state, children: (forest.children.get(agent) ?? []).map(toNode),
+  });
+  return forest.roots.map(toNode);
 }
 
 /** TTL (ms) for the listTmuxSessions() cache used by readAllAgents(). */

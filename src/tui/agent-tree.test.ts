@@ -2710,3 +2710,162 @@ describe("manager cycles, self managers and repo coordinators through the produc
     }
   });
 });
+
+// Plan Phase 11, review round 1: "who manages whom" reads the manager
+// relation (meta.manager, Agent.managerAgent), never the tree drawn from it,
+// which cuts a cycle to draw it. Findings 1, 2 and 5.
+describe("the manager relation, not the drawn tree (review round 1)", () => {
+  const PEER_ID = "b2".repeat(32);
+  type Shape = { id: string; manager: string | null; state: string; type?: string };
+  const localOf = (shape: Shape, epoch: number, repo = "alpha", repoPath = `/repos/${repo}`): Agent => {
+    const agent = makeAgent(shape.id, shape.state, { repoName: repo, repoRegistryName: repo, repoPath });
+    agent.meta = { ...agent.meta, manager: shape.manager, created_epoch: epoch, ...(shape.type ? { agentType: shape.type } : {}) };
+    return agent;
+  };
+  const remoteOf = (shape: Shape, createdEpoch: number, repo: string): RemoteAgent => ({ id: shape.id, nickname: null,
+    repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, state: shape.state, agentType: shape.type ?? "worker",
+    manager: shape.manager, createdEpoch, model: null, icon: "⚙", summary: "" });
+  const peer = (agents: RemoteAgent[], repo: string): PeerLinkState => ({ id: PEER_ID, name: "Laptop", connected: true,
+    connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, agents, questions: [],
+    repos: [{ registryName: repo, displayName: repo, remoteUrl: null, relPath: null }] });
+  /** The same shapes locally in alpha and on the peer in the remote-only zeta, in this order. */
+  function both(shapes: Shape[]): AgentTreeComponent {
+    const tree = new AgentTreeComponent();
+    tree.machineName = "studio";
+    tree.setFlatList(flattenAgentTree(buildAgentTree(shapes.map((shape, i) => localOf(shape, 1 + i))),
+      ["alpha", "beta"].map((name) => ({ name, path: `/repos/${name}` }))));
+    tree.setPeerLinks([peer(shapes.map((shape, i) => remoteOf(shape, 1 + i, "zeta")), "zeta")]);
+    return tree;
+  }
+  /** Each repo's rows, `<connector><id>`, local (alpha) and remote (zeta) apart. */
+  function sections(tree: AgentTreeComponent): { local: string[]; remote: string[] } {
+    const local: string[] = [];
+    const remote: string[] = [];
+    for (const f of tree.visibleList) {
+      if (f.kind === "agent" && f.agent.repoName === "alpha") local.push(`${f.connector}${f.agent.id}`);
+      if (f.kind === "remote-agent") remote.push(`${f.connector}${f.remote.id}`);
+    }
+    return { local, remote };
+  }
+
+  describe("finding 1: a cycle through a repo coordinator nests alike, local and remote", () => {
+    // a.manager = b, b.manager = coord, coord.manager = a, listed in that
+    // order. Hiding coord first leaves b a root with a beneath it.
+    const CYCLE: Shape[] = [
+      { id: "a", manager: "b", state: "running" },
+      { id: "b", manager: "coord", state: "stopped" },
+      { id: "coord", manager: "a", state: "running", type: REPO_COORDINATOR_TYPE },
+    ];
+    const DRAWN = ["└── b", "    └── a"];
+
+    test("under every V filter: b is a root with a beneath it on both machines, and running-only keeps stopped b", () => {
+      for (const filter of ["all", "non-empty", "running-only"] as const) {
+        const tree = both(CYCLE);
+        tree.setRepoFilter(filter);
+        expect({ filter, ...sections(tree) }).toEqual({ filter, local: DRAWN, remote: DRAWN });
+      }
+    });
+
+    test("under Favorites: favoriting a, b or the hidden coordinator shows both, on both machines", () => {
+      for (const favorite of ["a", "b", "coord"]) {
+        const tree = both(CYCLE);
+        tree.toggleFavorite(`studio/alpha/${favorite}`);
+        tree.toggleFavorite(`Laptop/zeta/${favorite}`);
+        tree.setFavoritesOnly(true);
+        expect({ favorite, ...sections(tree) }).toEqual({ favorite, local: DRAWN, remote: DRAWN });
+      }
+    });
+
+    test("flattenAgentTree draws the same forest in both layouts, with b's link to a's chain intact", () => {
+      const agents = CYCLE.map((shape, i) => localOf(shape, 1 + i));
+      const roots = buildAgentTree(agents);
+      const ids = (rows: FlatEntry[]) => rows.flatMap((f) => (f.kind === "agent" ? [`${f.depth}:${f.agent.id}`] : []));
+      expect(ids(flattenAgentTree(roots, [{ name: "alpha", path: "/repos/alpha" }]))).toEqual(["0:b", "1:a"]);
+      expect(ids(flattenAgentTree(roots, ["alpha", "beta"].map((name) => ({ name, path: `/repos/${name}` }))))).toEqual(["0:b", "1:a"]);
+      // The relation itself is kept on every agent, the coordinator's too.
+      expect(agents.map((agent) => `${agent.id}→${agent.managerAgent?.id ?? "-"}`)).toEqual(["a→b", "b→coord", "coord→a"]);
+    });
+  });
+
+  describe("finding 2: the Favorites chain passes a hidden repo coordinator, on both machines", () => {
+    // p manages the coordinator, which manages kid; other is unrelated.
+    const SHAPES: Shape[] = [
+      { id: "p", manager: null, state: "running" },
+      { id: "coord", manager: "p", state: "running", type: REPO_COORDINATOR_TYPE },
+      { id: "kid", manager: "coord", state: "running" },
+      { id: "grandkid", manager: "kid", state: "running" },
+      { id: "other", manager: null, state: "running" },
+    ];
+
+    test("favoriting p shows the agents its hidden coordinator manages, and not the unrelated root", () => {
+      const tree = both(SHAPES);
+      tree.toggleFavorite("studio/alpha/p");
+      tree.toggleFavorite("Laptop/zeta/p");
+      tree.setFavoritesOnly(true);
+      const drawn = ["├── p", "└── kid", "    └── grandkid"];
+      expect(sections(tree)).toEqual({ local: drawn, remote: drawn });
+    });
+
+    test("favoriting the coordinator itself still shows its agents, and favoriting nothing above shows none", () => {
+      const tree = both(SHAPES);
+      tree.toggleFavorite("studio/alpha/coord");
+      tree.toggleFavorite("Laptop/zeta/coord");
+      tree.setFavoritesOnly(true);
+      const drawn = ["└── kid", "    └── grandkid"];
+      expect(sections(tree)).toEqual({ local: drawn, remote: drawn });
+
+      const none = both(SHAPES);
+      none.toggleFavorite("studio/alpha/other");
+      none.setFavoritesOnly(true);
+      expect(sections(none).local).toEqual(["└── other"]);
+    });
+  });
+
+  describe("finding 5: two repos under one legacy registry and display name never lend each other a manager", () => {
+    // Both registered as `same`, with no nickname, so flattenAgentTree draws
+    // them under one header. /x/same: p manages m. /y/same: another m manages kid.
+    function legacy(): AgentTreeComponent {
+      const tree = new AgentTreeComponent();
+      tree.machineName = "Studio";
+      const agents = [
+        localOf({ id: "p", manager: null, state: "running" }, 1, "same", "/x/same"),
+        localOf({ id: "m", manager: "p", state: "running" }, 2, "same", "/x/same"),
+        localOf({ id: "m", manager: null, state: "running" }, 3, "same", "/y/same"),
+        localOf({ id: "kid", manager: "m", state: "running" }, 4, "same", "/y/same"),
+      ];
+      tree.setFlatList(flattenAgentTree(buildAgentTree(agents), [
+        { name: "same", path: "/x/same" }, { name: "same", path: "/y/same" }, { name: "zzz", path: "/repos/zzz" },
+      ]));
+      return tree;
+    }
+    const rowsOf = (tree: AgentTreeComponent) =>
+      tree.visibleList.flatMap((f) => (f.kind === "agent" ? [`${f.connector}${f.agent.repoPath}:${f.agent.id}`] : []));
+
+    test("favoriting p shows p and its own m, not the other repo's m or kid", () => {
+      const tree = legacy();
+      expect(rowsOf(tree)).toEqual(["├── /x/same:p", "│   └── /x/same:m", "└── /y/same:m", "    └── /y/same:kid"]);
+      tree.toggleFavorite("Studio/same/p");
+      tree.setFavoritesOnly(true);
+      expect(rowsOf(tree)).toEqual(["└── /x/same:p", "    └── /x/same:m"]);
+    });
+
+    test("a hand-built list (no buildAgentTree) looks the manager up in the agent's own repo too", () => {
+      const tree = new AgentTreeComponent();
+      tree.machineName = "Studio";
+      const row = (id: string, repoPath: string, manager: string | null, depth: number, connector: string): FlatEntry => {
+        const agent = makeAgent(id, "running", { repoName: "same", repoRegistryName: "same", repoPath });
+        agent.meta = { ...agent.meta, manager };
+        return { kind: "agent", agent, depth, connector };
+      };
+      tree.setFlatList([
+        { kind: "repo-header", repoName: "same", repoRegistryName: "same", repoPath: "/x/same", hasAgents: true, hasRunningAgents: true, hasNonStoppedAgents: true },
+        row("p", "/x/same", null, 0, "├── "), row("m", "/x/same", "p", 1, "│   └── "),
+        row("m", "/y/same", null, 0, "└── "), row("kid", "/y/same", "m", 1, "    └── "),
+        { kind: "repo-header", repoName: "zzz", repoRegistryName: "zzz", repoPath: "/repos/zzz", hasAgents: false, hasRunningAgents: false, hasNonStoppedAgents: false },
+      ]);
+      tree.toggleFavorite("Studio/same/p");
+      tree.setFavoritesOnly(true);
+      expect(rowsOf(tree)).toEqual(["└── /x/same:p", "    └── /x/same:m"]);
+    });
+  });
+});

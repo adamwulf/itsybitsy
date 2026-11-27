@@ -475,7 +475,10 @@ export function startFanOut(recipients: readonly FanOutRecipient[], ledger: FanO
 /**
  * One Send of a fan-out (SPEC §20.5), from Send until its round has ended and
  * its cleanup has finished. The dashboard holds every one, shown or not, so
- * shutdown stops it and waits for {@link done}. One with remote recipients
+ * shutdown stops it and waits for {@link done} up to the dashboard's 2 s quit
+ * bound (dashboard.ts `shutdownPeerTransfers`). One cut off at the bound
+ * leaves its remote staging to the next startup's sweep and an unaccepted
+ * local copy to OS cleanup. One with remote recipients
  * {@link show}s as one pending entry in the header alert once the dialog
  * closes for it, and Esc acts on the newest one that shows; a local-only one
  * never shows, and Esc in its frozen dialog cancels it.
@@ -486,7 +489,11 @@ export class PendingFanOut {
   /** Aborts the attachment search's picker and the staging, before the round starts. */
   readonly controller = new AbortController();
   private readonly finished = Promise.withResolvers<void>();
-  /** Settles once the round has ended and its cleanup (the staging, an unaccepted local copy) has finished. */
+  /**
+   * Settles once the round has ended and its cleanup (the staging, an
+   * unaccepted local copy) has finished. Shutdown waits for it only up to the
+   * quit bound, so a process that exits first never sees it settle.
+   */
   readonly done: Promise<void> = this.finished.promise;
   private shown = false;
 
@@ -526,7 +533,8 @@ export class PendingFanOut {
    * Shutdown: abort the picker and the staging, so no round starts, and stop
    * the round: no recipient starts, local ones included, and every remote one
    * in flight is aborted, written ones too. A local send in flight cannot be
-   * aborted and runs to its outcome; {@link done} waits for it.
+   * aborted and runs to its outcome; {@link done} waits for it, and shutdown
+   * waits for {@link done} only up to the quit bound.
    */
   stop(reason: Error): void {
     if (!this.controller.signal.aborted) this.controller.abort(reason);

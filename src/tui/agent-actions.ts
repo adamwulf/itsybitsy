@@ -186,9 +186,10 @@ export interface ActionCtx {
   };
   /**
    * Hold a fan-out (plan Phase 12, SPEC §20.5) from Send until its `done`
-   * settles, shown or not: dashboard shutdown stops it and waits for it. Once
-   * it is `visible`, it is one pending entry in the header alert, and Esc acts
-   * on the newest visible one.
+   * settles, shown or not: dashboard shutdown stops it and waits for it up to
+   * the 2 s quit bound (`shutdownPeerTransfers`). Once it is `visible`, it is
+   * one pending entry in the header alert, and Esc acts on the newest visible
+   * one.
    */
   trackFanOut(fanOut: PendingFanOut): void;
   /**
@@ -1424,9 +1425,11 @@ function fanOutSend(ctx: ActionCtx, checkout: string | undefined): NonNullable<S
 /**
  * One Send of a fan-out: the one attachment decision, then the round, then
  * its notice. It is registered with the dashboard at once (`trackFanOut`),
- * so shutdown stops it and waits for it from Send until its cleanup has
- * finished. With remote recipients it shows as one pending entry in the
- * header alert from when the picker closes (the dialog closes then, as a
+ * so shutdown stops it from Send on and waits for its cleanup up to the 2 s
+ * quit bound (`shutdownPeerTransfers`); past the bound the process exits, the
+ * remote staging is left to the next startup's sweep and an unaccepted local
+ * copy to OS cleanup. With remote recipients it shows as one pending entry in
+ * the header alert from when the picker closes (the dialog closes then, as a
  * remote send's does); a local-only one never shows and keeps the dialog
  * frozen, where Esc cancels its remainder. Every recipient accepted closes
  * the dialog. The remote staging is released once, after the round, and on

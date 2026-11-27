@@ -4330,7 +4330,10 @@ describe("handleSend — the To: field's fan-out (plan Phase 12)", () => {
     // Ctrl-A, Tab and Enter do nothing while it is in flight.
     for (const key of ["\x01", "\t", "\r"]) handleDialogInput(dialogCtx, key);
     expect(d.target!.choice).toBe("local");
+    expect(d.onCancelInFlight).toBeFunction();
     handleDialogInput(dialogCtx, "\x1b");
+    // Nothing left to cancel: the dialog's `Esc: cancel` hint goes.
+    expect(d.onCancelInFlight).toBeUndefined();
     first.resolve(okResult);
     await m.flushActions();
     expect(sent).toEqual(["one"]);

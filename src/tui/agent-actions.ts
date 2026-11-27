@@ -1443,7 +1443,13 @@ async function runFanOut(ctx: ActionCtx, send: {
     ctx.trackFanOut(pending);
     controls.pending();
   };
-  if (!pending) controls.setCancel(() => staging.abort(new Error("Send cancelled")));
+  // A local-only fan-out keeps the dialog frozen: Esc there cancels, once, and its hint goes.
+  const cancelOnce = (cancel: () => void) => controls.setCancel(() => {
+    cancel();
+    controls.setCancel(undefined);
+    ctx.tui?.requestRender();
+  });
+  if (!pending) cancelOnce(() => staging.abort(new Error("Send cancelled")));
   let attachments: FanOutAttachments | null = null;
   try {
     try {
@@ -1480,7 +1486,7 @@ async function runFanOut(ctx: ActionCtx, send: {
       onChange: () => ctx.tui?.requestRender(),
     }, remote.totalBytes);
     if (pending) pending.round = round;
-    else controls.setCancel(() => round.cancel());
+    else cancelOnce(() => round.cancel());
     const summary = await round.done;
     const notice = fanOutNotice(ledger, summary);
     ctx.setNotice(notice.text, notice.kind);

@@ -5,7 +5,8 @@ import { mkdirSync } from "fs";
 import { mkdtemp, rm, mkdir, readdir, realpath, symlink, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { readAgentLog, readAgentFileWindow, readAgentPrompt, parseDenials } from "../agents";
-import type { Agent, AgentMeta, FlatEntry, PendingQuestion } from "../agents";
+import type { Agent, AgentMeta, DenialEntry, FlatEntry, PendingQuestion } from "../agents";
+import { PEER_LOG_WINDOW_LIMITS } from "../peers/agent-reads";
 import { stripAnsi } from "../parse-state";
 import { makeAgent as _makeAgent, makeFlatAgent, makeFlatRepoHeader, makeFlatSystemCoordinator, setAgentState, makeSpawnResult, waitFor, waitForValue } from "../test-utils";
 import { TmuxPaneComponent, RightPaneComponent, DashboardComponent, AgentTreeComponent, colorizeDiff, colorizeLog, formatAgentRow, formatFooterClock, usageFetchCtx, CODEX_LIVE_PROBE_INTERVAL_MS } from "./dashboard";
@@ -9564,7 +9565,8 @@ class FakePeerService implements PeersDialogService {
   fetchAgentDiff = mock<PeersDialogService["fetchAgentDiff"]>(async () => { throw new Error("No changes to show — diff is empty"); });
   fetchAgentPrompt = mock<PeersDialogService["fetchAgentPrompt"]>(async (_peerId, _repo, id) => `Prompt for ${id}\nsecond line`);
   fetchAgentDiffText = mock<PeersDialogService["fetchAgentDiffText"]>(async (_peerId, _repo, id) => `diff --git a/${id} b/${id}\n+added by ${id}`);
-  fetchAgentStatus = mock<PeersDialogService["fetchAgentStatus"]>(async (_peerId, _repo, id) => `status of ${id}`);
+  // Short: STATUS cuts its lines at the narrow right pane's width.
+  fetchAgentStatus = mock<PeersDialogService["fetchAgentStatus"]>(async (_peerId, _repo, id) => `${id} ok`);
   fetchAgentLog = mock<PeersDialogService["fetchAgentLog"]>(async (_peerId, _repo, id, file, window) => ({
     size: 100,
     window: window && { lines: [`${file} of ${id}`], fileSize: 100, atTop: true, isPlaceholder: false, fileState: null },
@@ -11762,8 +11764,7 @@ describe("Unified peer repos in the Agents tree", () => {
         "WATCHDOG LOG": "watchdog-log of worker-abc",
         "AGENT LOG": "agent-log of worker-abc",
         "INITIAL PROMPT": "Prompt: Prompt for worker-abc second line",
-        // STATUS cuts its lines at the pane's width, as on a local agent.
-        "STATUS": "status of worker-",
+        "STATUS": "worker-abc ok",
       };
       for (const mode of PANE_MODES.filter((m) => m !== "TREE" && !FULL_WIDTH_MODES.has(m))) {
         dashboard.jumpToMode(mode);
@@ -11868,6 +11869,401 @@ describe("Unified peer repos in the Agents tree", () => {
       running.mockRestore();
       dashboard.stopPolling();
     }
+  });
+
+  // Plan Phase 8b: the right pane draws a remote agent's modes through the
+  // local mode code, reading through the fake peer service.
+  describe("right-pane modes on a remote agent", () => {
+    const cleanups: (() => void)[] = [];
+    afterEach(() => {
+      for (const cleanup of cleanups.splice(0)) cleanup();
+    });
+
+    /**
+     * setup() with polling running, the capture poller's timer held in
+     * `timers` (one while the capture is read), and the worker selected.
+     */
+    function setupModes() {
+      const { dashboard, service, local } = setup();
+      const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+      const timers = new Set<() => void>();
+      (dashboard as any).remotePanePoller.every = (_ms: number, tick: () => void) => {
+        timers.add(tick);
+        return () => timers.delete(tick);
+      };
+      cleanups.push(() => {
+        running.mockRestore();
+        dashboard.stopPolling();
+      });
+      selectByKey(dashboard, WORKER_KEY);
+      return { dashboard, service, local, timers };
+    }
+
+    const right = (dashboard: DashboardComponent) => paneText(dashboard.render(WIDTH), 1);
+    const screen = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH).join("\n"));
+    /** A watcher update, which syncs the selection and its loads as every 2 s in ib watch. */
+    const watcherUpdate = (dashboard: DashboardComponent, local: Agent) => dashboard.onUpdate([local], [makeFlatAgent(local)], []);
+    /** Let every queued read and loader step finish. */
+    const settle = () => Bun.sleep(1);
+    const denial = (n: number, collector = false): DenialEntry => ({
+      timestamp: "2026-11-27 10:00:00",
+      epoch: 1_795_000_000 + n,
+      line: collector
+        ? `[2026-11-27 10:00:00] [SandboxCollector] ERROR: alert ${n}`
+        : `[2026-11-27 10:00:00] [PreToolUse] Permission denied: tool ${n}`,
+    });
+    /**
+     * The `agent-log` reads of `id` so far (selectByKey passes other agents),
+     * as `<file> size` or `<file> window <rows>/<scrollOffset>/<bufferRows>`.
+     */
+    const logReads = (service: FakePeerService, id = "worker-abc") => service.fetchAgentLog.mock.calls
+      .filter((call) => call[2] === id)
+      .map(([, , , file, window]) => window ? `${file} window ${window.rows}/${window.scrollOffset}/${window.bufferRows}` : `${file} size`);
+
+    test("DIFF, DENIALS and ERRORS use the normal full-width pane, pause the capture read, and ; and l scroll the right pane", async () => {
+      const { dashboard, service, timers } = setupModes();
+      const pane = (dashboard as any).remotePane;
+      service.fetchAgentDiffText.mockImplementation(async () => Array.from({ length: 120 }, (_, i) => `+line ${i + 1}`).join("\n"));
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 1, alerts: 0, denials: [denial(1)] }));
+      dashboard.addError("disk full");
+      expect(timers.size).toBe(1);
+      const modes: [PaneMode, () => void, string][] = [
+        ["DIFF", () => dashboard.handleInput("d"), "+line 1"],
+        ["DENIALS", () => dashboard.jumpToMode("DENIALS"), "1 denial(s)"],
+        ["ERRORS", () => dashboard.handleInput("e"), "disk full"],
+      ];
+      for (const [mode, enter, text] of modes) {
+        enter();
+        expect(dashboard.currentMode).toBe(mode);
+        await waitFor(() => screen(dashboard).includes(text), { message: `${mode}'s content` });
+        const title = stripAnsi(dashboard.render(WIDTH)[1]!);
+        // No seam under the title and no capture: the capture is not read either.
+        expect(title).toContain(` ${mode} `);
+        expect(title).not.toContain("┬");
+        expect(screen(dashboard)).not.toContain("peer capture");
+        expect(timers.size).toBe(0);
+        dashboard.handleInput(";");
+        expect(pane.scrollBack).toBe(0);
+        expect(dashboard.rightPane.scrollOffset).toBe(10);
+        dashboard.handleInput("l");
+        expect(dashboard.rightPane.scrollOffset).toBe(0);
+      }
+      // Tab reaches the right pane, whose title shows the focus, as on a local agent.
+      for (let i = 0; i < 10 && dashboard.focus !== "right-pane"; i++) dashboard.handleInput("\t");
+      expect(dashboard.focus).toBe("right-pane");
+      expect(dashboard.render(WIDTH)[1]).toContain(`${REVERSE}${BOLD} ERRORS `);
+      // A split mode reads the capture again.
+      dashboard.jumpToMode("AGENT LOG");
+      expect(timers.size).toBe(1);
+    });
+
+    test("the logs, INITIAL PROMPT and STATUS draw beside the capture, ; and l scroll both, and d and g read again", async () => {
+      const { dashboard, service } = setupModes();
+      const pane = (dashboard as any).remotePane;
+      for (const mode of ["AGENT LOG", "WATCHDOG LOG", "PROXY LOG", "INITIAL PROMPT", "STATUS"] as const) {
+        dashboard.jumpToMode(mode);
+        await waitFor(() => !right(dashboard).startsWith("Loading"), { message: `${mode}'s content` });
+        const lines = dashboard.render(WIDTH);
+        expect(stripAnsi(lines[1]!)).toContain("┬");
+        expect(paneText(lines, 2)).toStartWith("peer capture");
+        dashboard.handleInput(";");
+        expect(pane.scrollBack).toBeGreaterThan(0);
+        expect(dashboard.rightPane.scrollOffset).toBe(10);
+        dashboard.handleInput("l");
+        expect(pane.scrollBack).toBe(0);
+        expect(dashboard.rightPane.scrollOffset).toBe(0);
+      }
+      expect(right(dashboard)).toBe("worker-abc ok");
+      // A jump that does not force keeps what STATUS shows; g reads it again, as locally.
+      dashboard.jumpToMode("STATUS");
+      expect(service.fetchAgentStatus).toHaveBeenCalledTimes(1);
+      dashboard.handleInput("g");
+      await waitFor(() => service.fetchAgentStatus.mock.calls.length === 2);
+      expect(service.fetchAgentDiffText).not.toHaveBeenCalled();
+      dashboard.handleInput("d");
+      await waitFor(() => screen(dashboard).includes("+added by worker-abc"));
+      dashboard.handleInput("d");
+      await waitFor(() => service.fetchAgentDiffText.mock.calls.length === 2);
+      expect(service.fetchAgentDiffText.mock.calls[0]).toEqual([PEER_B, "itsybitsy", "worker-abc"]);
+    });
+
+    test("a tail log reads only its size while its window covers the view, and a window when the size changes, the pane resizes or a scroll needs more lines", async () => {
+      const { dashboard, service, local } = setupModes();
+      let size = 1000;
+      service.fetchAgentLog.mockImplementation(async (_peerId, _repo, _id, file, window) => ({
+        size,
+        window: window && {
+          lines: Array.from({ length: window.rows + window.scrollOffset + window.bufferRows }, (_, i) => `${file} ${i}`),
+          fileSize: size, atTop: false, isPlaceholder: false, fileState: null,
+        },
+      }));
+      await settle();
+      dashboard.render(WIDTH);
+      const rows = dashboard.rightPane.displayHeight;
+      service.fetchAgentLog.mockClear();
+
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await waitFor(() => right(dashboard).endsWith("watchdog-log " + (3 * rows - 1)));
+      expect(logReads(service)).toEqual(["watchdog-log size", `watchdog-log window ${rows}/0/${2 * rows}`]);
+      // Unchanged and covered: each watcher update reads the size alone.
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(logReads(service).slice(2)).toEqual(["watchdog-log size"]);
+      // The file grew: the window is read again.
+      size = 2000;
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(logReads(service).slice(3)).toEqual(["watchdog-log size", `watchdog-log window ${rows}/0/${2 * rows}`]);
+
+      // A resize, as startDashboard's handler does it: the window for the new height.
+      Object.defineProperty(process.stdout, "rows", { value: 30, writable: true, configurable: true });
+      dashboard.render(WIDTH);
+      const shorter = dashboard.rightPane.displayHeight;
+      expect(shorter).toBeLessThan(rows);
+      dashboard.rightPane.invalidateTailLogWindow("WATCHDOG LOG");
+      dashboard.loadTailLogIfNeeded("WATCHDOG LOG");
+      await settle();
+      expect(logReads(service).slice(5)).toEqual(["watchdog-log size", `watchdog-log window ${shorter}/0/${2 * shorter}`]);
+
+      // Scrolling within the window reads the size alone; past it, a window that covers the new offset.
+      service.fetchAgentLog.mockClear();
+      let offset = 0;
+      while (offset + shorter <= 3 * shorter) {
+        dashboard.handleInput(";");
+        offset += 10;
+        await settle();
+      }
+      const reads = logReads(service);
+      expect(reads.slice(0, -2).every((read) => read === "watchdog-log size")).toBe(true);
+      expect(reads.slice(-2)).toEqual(["watchdog-log size", `watchdog-log window ${shorter}/${offset}/${2 * shorter}`]);
+      // Each read asked for this agent's file, never another mode's.
+      expect(service.fetchAgentLog.mock.calls.every(([peer, repo, id]) => peer === PEER_B && repo === "itsybitsy" && id === "worker-abc")).toBe(true);
+    });
+
+    test("a window input past the host's bounds is clamped into PEER_LOG_WINDOW_LIMITS", async () => {
+      const { dashboard, service } = setupModes();
+      await settle();
+      dashboard.rightPane.scrollOffset = 5000;
+      dashboard.rightPane.invalidateTailLogWindow("AGENT LOG");
+      dashboard.loadTailLogIfNeeded("AGENT LOG");
+      await settle();
+      const window = service.fetchAgentLog.mock.calls.at(-1)![4]!;
+      expect(window.scrollOffset).toBe(PEER_LOG_WINDOW_LIMITS.scrollOffset.max);
+      expect(window.rows).toBeLessThanOrEqual(PEER_LOG_WINDOW_LIMITS.rows.max);
+    });
+
+    test("DENIALS counts the whole log from the reply, says how many of the newest show, and reads them again only when agent.log changes size", async () => {
+      const { dashboard, service, local } = setupModes();
+      let size = 500;
+      service.fetchAgentLog.mockImplementation(async () => ({ size, window: null }));
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 5000, alerts: 3, denials: [denial(1), denial(2, true)] }));
+      await settle();
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("4997 denial(s), 3 collector alert(s)"));
+      const text = screen(dashboard);
+      expect(text).toContain("Showing the newest 2 of 5000");
+      expect(text).toContain("[2026-11-27 10:00:00] [PreToolUse] Permission denied: tool 1");
+      expect(service.fetchAgentDenials).toHaveBeenCalledTimes(1);
+      const sizeReads = () => logReads(service).filter((read) => read === "agent-log size").length;
+      const before = sizeReads();
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(sizeReads()).toBe(before + 1);
+      expect(service.fetchAgentDenials).toHaveBeenCalledTimes(1);
+      // agent.log changed size: the denials are read again. All of them came, so no "newest" line.
+      size = 600;
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 2, alerts: 1, denials: [denial(1), denial(2, true)] }));
+      watcherUpdate(dashboard, local);
+      await waitFor(() => screen(dashboard).includes("1 denial(s), 1 collector alert(s)"));
+      expect(service.fetchAgentDenials).toHaveBeenCalledTimes(2);
+      expect(screen(dashboard)).not.toContain("Showing the newest");
+    });
+
+    test("reads only what the shown mode needs: none under a dialog, one after it closes, none in TREE", async () => {
+      const { dashboard, service, local } = setupModes();
+      await waitFor(() => right(dashboard) === "agent-log of worker-abc");
+      const others = () => service.fetchAgentDiffText.mock.calls.length + service.fetchAgentStatus.mock.calls.length + service.fetchAgentDenials.mock.calls.length;
+      // AGENT LOG was read when it showed for the selection, and does not follow growth.
+      expect(logReads(service)).toEqual(["agent-log size", expect.stringMatching(/^agent-log window /)]);
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(logReads(service)).toHaveLength(2);
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await waitFor(() => right(dashboard) === "watchdog-log of worker-abc");
+      expect(logReads(service)).toHaveLength(4);
+      // Under a dialog nothing is read: not on a watcher update, nor from the
+      // scroll and resize handlers' reload. Closing it reads once.
+      dashboard.handleInput("?");
+      expect(dashboard.dialog).not.toBeNull();
+      watcherUpdate(dashboard, local);
+      dashboard.loadTailLogIfNeeded("WATCHDOG LOG");
+      await settle();
+      expect(logReads(service)).toHaveLength(4);
+      dashboard.handleInput("\x1b");
+      expect(dashboard.dialog).toBeNull();
+      await settle();
+      expect(logReads(service).slice(4)).toEqual(["watchdog-log size"]);
+      // The expanded tree reads nothing.
+      dashboard.jumpToMode("TREE");
+      watcherUpdate(dashboard, local);
+      dashboard.handleInput(";");
+      await settle();
+      expect(logReads(service)).toHaveLength(5);
+      expect(others()).toBe(0);
+    });
+
+    test("one read at a time per agent: a load waits for the outstanding one, and a late result for another selection is dropped", async () => {
+      const { dashboard, service } = setupModes();
+      await settle();
+      const diff = Promise.withResolvers<string>();
+      service.fetchAgentDiffText.mockImplementation(() => diff.promise);
+      dashboard.handleInput("d");
+      expect(service.fetchAgentDiffText).toHaveBeenCalledTimes(1);
+      // STATUS, asked for while the diff is outstanding, waits for it.
+      dashboard.handleInput("g");
+      await settle();
+      expect(service.fetchAgentStatus).not.toHaveBeenCalled();
+      expect(right(dashboard)).toBe("Loading status...");
+      diff.resolve("+late diff");
+      await waitFor(() => right(dashboard) === "worker-abc ok");
+      expect(service.fetchAgentStatus).toHaveBeenCalledTimes(1);
+
+      // The worker's next STATUS read finishes after the manager was selected: it is dropped.
+      const late = Promise.withResolvers<string>();
+      service.fetchAgentStatus.mockImplementation((_peerId, _repo, id) => id === "worker-abc" ? late.promise : Promise.resolve(`${id} ok`));
+      dashboard.handleInput("g");
+      dashboard.handleInput("k");
+      expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
+      // The manager's read is its own: it does not wait for the worker's.
+      await waitFor(() => right(dashboard) === "manager-def ok");
+      late.resolve("worker late");
+      await settle();
+      expect(right(dashboard)).toBe("manager-def ok");
+      expect(dashboard.rightPane.statusContent).toEqual(["manager-def ok"]);
+    });
+
+    test("a failed read shows its reason in red where the mode had nothing, keeps what it shows otherwise, and DIFF and STATUS keep the local error text", async () => {
+      const { dashboard, service, local } = setupModes();
+      await waitFor(() => right(dashboard) === "agent-log of worker-abc");
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 1, alerts: 0, denials: [denial(1)] }));
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("1 denial(s)"));
+      const disconnected = async (): Promise<never> => {
+        throw new Error("Machine is disconnected");
+      };
+      service.fetchAgentLog.mockImplementation(disconnected);
+      service.fetchAgentDenials.mockImplementation(disconnected);
+      service.fetchAgentDiffText.mockImplementation(disconnected);
+      service.fetchAgentStatus.mockImplementation(disconnected);
+      // Kept: DENIALS' list and AGENT LOG's lines.
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(screen(dashboard)).toContain("1 denial(s)");
+      dashboard.jumpToMode("AGENT LOG");
+      dashboard.handleInput(";");
+      await settle();
+      expect(service.fetchAgentLog.mock.calls.length).toBeGreaterThan(2);
+      dashboard.handleInput("l");
+      expect(right(dashboard)).toBe("agent-log of worker-abc");
+      // Nothing shown yet: the reason, in red.
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await waitFor(() => right(dashboard) === "Machine is disconnected");
+      expect(dashboard.rightPane.watchdogLogContent).toEqual([`${RED}Machine is disconnected${RESET}`]);
+      dashboard.handleInput("k");
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("Machine is disconnected"));
+      expect(dashboard.rightPane.denialsError).toEqual([`${RED}Machine is disconnected${RESET}`]);
+      // DIFF and STATUS: the local `Error loading …` text.
+      dashboard.handleInput("d");
+      await waitFor(() => screen(dashboard).includes("Error loading diff: Error: Machine is disconnected"));
+      dashboard.handleInput("g");
+      await waitFor(() => dashboard.rightPane.statusContent !== null);
+      expect(dashboard.rightPane.statusContent).toEqual(["Error loading status: Error: Machine is disconnected"]);
+    });
+
+    test("the startup caller decision's denial is a failed read: shown in red, and as the local error text", async () => {
+      const { dashboard, service } = setupModes();
+      await settle();
+      const reason = "Only a human can start an agent on another machine";
+      // As PeerService.fetch…: the caller decision is applied first, and no request is sent.
+      const denied = async (): Promise<never> => {
+        throw new Error(service.remoteStartDenial!);
+      };
+      service.fetchAgentLog.mockImplementation(denied);
+      service.fetchAgentDiffText.mockImplementation(denied);
+      service.remoteStartDenial = reason;
+      dashboard.handleInput("k");
+      dashboard.handleInput("j");
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+      await waitFor(() => dashboard.rightPane.agentLogContent !== null);
+      expect(dashboard.rightPane.agentLogContent).toEqual([`${RED}${reason}${RESET}`]);
+      dashboard.handleInput("d");
+      await waitFor(() => screen(dashboard).includes(`Error loading diff: Error: ${reason}`));
+    });
+
+    test("ERRORS on a remote agent lists this dashboard's errors and orphans; c clears the errors and Enter offers to kill the orphan", () => {
+      const { dashboard, local } = setupModes();
+      dashboard.onUpdate([local], [makeFlatAgent(local)], [], ["ib-orphan-1"]);
+      dashboard.addError("disk full");
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+      dashboard.handleInput("e");
+      const text = screen(dashboard);
+      expect(text).toContain("2 error(s) — 'c' to clear, Enter to kill orphan");
+      expect(text).toContain("disk full");
+      expect(text).toContain("⚠ ib-orphan-1 (no matching agent)");
+      resetNotice(dashboard);
+      dashboard.handleInput("c");
+      expect(dashboard.notice).toBeNull();
+      expect(dashboard.rightPane.errors).toEqual([]);
+      expect(screen(dashboard)).not.toContain("disk full");
+      dashboard.handleInput("\r");
+      expect(assertDialog(dashboard.dialog, "confirm").prompt).toBe('Kill orphaned tmux session "ib-orphan-1"?');
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+    });
+
+    test("no mode shows `Not available for remote agents` on a remote agent; a remote-only header keeps it", async () => {
+      const { dashboard } = setupModes();
+      for (const mode of PANE_MODES.filter((m) => m !== "REPO")) {
+        dashboard.jumpToMode(mode);
+        await settle();
+        const lines = dashboard.render(WIDTH);
+        // The right pane's wrapped text, and the whole screen for the full-width modes.
+        expect(paneText(lines, 1)).not.toContain(REMOTE_RIGHT_PANE_TEXT);
+        expect(stripAnsi(lines.join("\n"))).not.toContain(REMOTE_RIGHT_PANE_TEXT);
+      }
+      dashboard.jumpToMode("AGENT LOG");
+      selectByKey(dashboard, repoKey("other-repo"));
+      expect(right(dashboard)).toBe(REMOTE_RIGHT_PANE_TEXT);
+    });
+
+    test("a peer coordinator keeps its fixed view and reads no right-pane mode", async () => {
+      const { dashboard, service } = setupModes();
+      // The local coordinator's row: a peer coordinator's row shows with it.
+      const update = () => dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
+      update();
+      const [b] = links();
+      service.set({ peers: [{ ...b!, pairedAt: "x" }], links: [b!] });
+      selectByKey(dashboard, PEER_B + "/@system");
+      await settle();
+      for (const mock of [service.fetchAgentDiffText, service.fetchAgentStatus, service.fetchAgentLog, service.fetchAgentDenials]) mock.mockClear();
+      const mode = dashboard.currentMode;
+      for (const key of ["d", "g", "e", "p"]) {
+        resetNotice(dashboard);
+        dashboard.handleInput(key);
+        expect(dashboard.notice).toBe("view mode is fixed for remote coordinators");
+      }
+      dashboard.jumpToMode("DIFF");
+      update();
+      dashboard.handleInput(";");
+      await settle();
+      expect(dashboard.currentMode).toBe(mode);
+      expect(dashboard.paneReader).toBeNull();
+      const lines = dashboard.render(WIDTH);
+      expect(stripAnsi(lines[1]!)).toContain(" Laptop B/@system ");
+      expect(stripAnsi(lines[1]!)).toContain(" TMUX ");
+      expect(service.fetchAgentDiffText.mock.calls.length + service.fetchAgentStatus.mock.calls.length
+        + service.fetchAgentLog.mock.calls.length + service.fetchAgentDenials.mock.calls.length).toBe(0);
+    });
   });
 
   test("a remote-only header keeps the repo placeholder, and a stale agent shows its last contact", () => {

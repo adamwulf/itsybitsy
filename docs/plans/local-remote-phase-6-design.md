@@ -1,6 +1,6 @@
 # Phase 6 working design: agent handle and action table
 
-Working note for the Phase 6 workers of [the sharing plan](local-remote-agent-sharing-plan.md). Read the plan's "Ground rules" and "Phase 6" first. This note fixes the decisions the workers share; it will be folded into SPEC §20.5 and docs/implementation-notes.md when the phase lands.
+Working note for the Phase 6 workers of [the sharing plan](local-remote-agent-sharing-plan.md). Read the plan's "Ground rules" and "Phase 6" first. This note fixed the decisions the workers shared. The behavior it describes is now in SPEC §20.5 ("How the guard decides", "Footer") and the code map in docs/implementation-notes.md ("Agent handle", "Action table", "Adding an action"); those are authoritative, and this note is kept as the record of how the phase was split and what was decided. Two things changed while the workers ran: the handle's method shapes are worker A's (see the implementation notes), and a footer hint shows only when its entry's `when` also holds, which keeps `c: clone here` off local headers, since a local row has every capability.
 
 ## The rule that overrides everything
 

@@ -366,13 +366,21 @@ export class RightPaneComponent implements Component {
     this.repoCoordinatorStatusLines = [];
   }
 
-  /** Clear every tail-log mode's content, cached window and loading flag (agent selection changed). */
+  /**
+   * The tail-log modes whose content is a failed read's reason, shown because
+   * nothing had loaded yet (loadTailLogFrom). Such a mode has loaded nothing,
+   * so its next load reads again, AGENT LOG's included.
+   */
+  readonly tailLogFailures = new Set<TailLogMode>();
+
+  /** Clear every tail-log mode's content, cached window, loading flag and failure (agent selection changed). */
   resetTailLogs(): void {
     for (const slot of Object.values(TAIL_LOG_SLOTS)) {
       this[slot.contentKey] = null;
       this[slot.windowKey] = null;
       this[slot.loadingKey] = false;
     }
+    this.tailLogFailures.clear();
   }
 
   /** Drop a tail-log mode's cached window so its next load re-reads (e.g. after a resize). */
@@ -892,13 +900,15 @@ export function triggerAsyncLoadIfNeeded(ctx: PaneCtx, forceRefresh = false) {
     // the stat-based cache in loadTailLog makes repeat calls free until the
     // log grows (same live-growth path as DENIALS).
     void loadTailLogFrom(ctx, reader, mode);
-  } else if (mode === "AGENT LOG" && ctx.rightPane.agentLogContent === null && reader.key === ctx.currentAgentKey) {
+  } else if (mode === "AGENT LOG" && (ctx.rightPane.agentLogContent === null || ctx.rightPane.tailLogFailures.has("AGENT LOG"))
+    && reader.key === ctx.currentAgentKey) {
     // AGENT LOG does not follow growth: a local agent's is loaded directly on
     // selection change (in flight by the time this runs, so this call returns
     // at its loading guard). A remote agent's is read only while it shows, so
     // its selection-change load waits for the mode to show. A mode jump made
     // while the selection is still changing (its key not yet current) waits
-    // for that change.
+    // for that change. One that shows only a failed read's reason has loaded
+    // nothing, so it reads again; a log that loaded keeps the rule above.
     void loadTailLogFrom(ctx, reader, "AGENT LOG");
   }
 }
@@ -997,6 +1007,7 @@ export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: Ta
     });
     if (ctx.currentAgentKey !== startedForAgentKey) return;
     ctx.rightPane[slot.contentKey] = colorizeLog(window.lines);
+    ctx.rightPane.tailLogFailures.delete(mode);
     // Cache real content and the missing/empty placeholders (keyed on the
     // stat result null / 0, so the file appearing or growing re-reads). Never
     // cache a read-error or "line too long" placeholder.
@@ -1014,6 +1025,7 @@ export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: Ta
   } catch (err) {
     if (!(err instanceof PaneReadSkipped) && ctx.currentAgentKey === startedForAgentKey && ctx.rightPane[slot.contentKey] === null) {
       ctx.rightPane[slot.contentKey] = readFailure(err, `${slot.fileName} read failed`);
+      ctx.rightPane.tailLogFailures.add(mode);
       ctx.rightPane.updateContent();
       ctx.tui?.requestRender();
     }

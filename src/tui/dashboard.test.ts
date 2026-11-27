@@ -12364,6 +12364,53 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(dashboard.rightPane.denialsError).toEqual([`${RED}${reason}${RESET}`]);
     });
 
+    test("a first read that failed is read again once the link is back: leaving and returning shows each log and the denials", async () => {
+      const { dashboard, service } = setupModes();
+      await waitFor(() => right(dashboard) === "agent-log of worker-abc");
+      let linkUp = false;
+      service.fetchAgentLog.mockImplementation(async (_peerId, _repo, id, file, window) => {
+        if (!linkUp) throw new Error("Machine is disconnected");
+        return { size: 100, window: window && { lines: [`${file} of ${id}`], fileSize: 100, atTop: true, isPlaceholder: false, fileState: null } };
+      });
+      service.fetchAgentDenials.mockImplementation(async () => {
+        if (!linkUp) throw new Error("Machine is disconnected");
+        return { total: 1, alerts: 0, denials: [denial(1)] };
+      });
+      // The manager has loaded nothing yet, so each mode's first read fails and shows the reason.
+      dashboard.handleInput("k");
+      expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
+      await waitFor(() => right(dashboard) === "Machine is disconnected");
+      expect(dashboard.rightPane.tailLogFailures.has("AGENT LOG")).toBe(true);
+      for (const mode of ["WATCHDOG LOG", "PROXY LOG"] as const) {
+        dashboard.jumpToMode(mode);
+        await waitFor(() => right(dashboard) === "Machine is disconnected");
+      }
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("Machine is disconnected"));
+
+      // The link is back. Leaving each mode and returning reads it again and shows it.
+      linkUp = true;
+      for (const [mode, file] of [["AGENT LOG", "agent-log"], ["WATCHDOG LOG", "watchdog-log"], ["PROXY LOG", "proxy-log"]] as const) {
+        dashboard.jumpToMode("STATUS");
+        const before = logReads(service, "manager-def").length;
+        dashboard.jumpToMode(mode);
+        await waitFor(() => right(dashboard) === `${file} of manager-def`);
+        expect(logReads(service, "manager-def").slice(before)).toEqual([`${file} size`, expect.stringMatching(new RegExp(`^${file} window `))]);
+      }
+      expect(dashboard.rightPane.tailLogFailures.size).toBe(0);
+      dashboard.jumpToMode("STATUS");
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("1 denial(s)"));
+      expect(dashboard.rightPane.denialsError).toBeNull();
+
+      // A log that loaded keeps AGENT LOG's rule: returning to it reads nothing.
+      const loaded = logReads(service, "manager-def").length;
+      dashboard.jumpToMode("AGENT LOG");
+      await settle();
+      expect(right(dashboard)).toBe("agent-log of manager-def");
+      expect(logReads(service, "manager-def")).toHaveLength(loaded);
+    });
+
     test("the startup caller decision's denial is a failed read: shown in red, and as the local error text", async () => {
       const { dashboard, service } = setupModes();
       await settle();

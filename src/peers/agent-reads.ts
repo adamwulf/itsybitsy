@@ -13,7 +13,7 @@
 import { open } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  agentStorageDir, matchDenial, readAgentFileWindow, statAgentFileSize, statAgentFileSizeStrict, type Agent, type DenialEntry, type LogWindow,
+  agentStorageDir, matchDenial, readAgentFileTail, statAgentFileSizeStrict, type Agent, type DenialEntry, type LogWindow,
 } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { diffAgent, diffStatusSpawnCtx, statusAgent, type DiffStatusRunner, type IbCommandResult } from "../ib-commands";
@@ -256,16 +256,33 @@ export interface AgentLogRead {
 }
 
 /**
- * The size of one of the agent's logs (`statAgentFileSize`, null when the
- * file does not exist), then, with `window`, the window `readAgentFileWindow`
- * reads: the local loader's stat and read.
+ * A host read's I/O failure as its op error: the file and the error's code
+ * (`Could not read agent.log: EACCES`), never the host's path, which Node's
+ * message carries.
+ */
+function readFailure(fileName: string, err: unknown): Error {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return new Error(`Could not read ${fileName}: ${typeof code === "string" ? code : err instanceof Error ? err.message : String(err)}`);
+}
+
+/**
+ * The size of one of the agent's logs, null when the file does not exist,
+ * then, with `window`, the window `readAgentFileWindow` reads at that size:
+ * the local loader's stat and read. A missing or empty file is the local
+ * placeholder. Unlike the local loader's, any other failure to stat or read
+ * the file throws (`statAgentFileSizeStrict`, `readAgentFileTail`), so the
+ * peer gets an error reply and not a placeholder that reads as content.
  */
 export async function readAgentLogWindow(agents: readonly Agent[], repo: string, id: string, file: PeerLogFile,
   window: PeerLogWindowRequest | null): Promise<AgentLogRead> {
   const agent = findSharedAgent(agents, repo, id);
   const fileName = PEER_LOG_FILE_NAMES[file];
-  const size = await statAgentFileSize(agent, fileName);
-  return { size, window: window === null ? null : await readAgentFileWindow(agent, fileName, window) };
+  try {
+    const size = await statAgentFileSizeStrict(agent, fileName);
+    return { size, window: window === null ? null : await readAgentFileTail(agent, fileName, window, size) };
+  } catch (err) {
+    throw readFailure(fileName, err);
+  }
 }
 
 /** The host's deadline for a DENIALS scan: under the requester's 15 s, so its refusal still arrives. */
@@ -413,9 +430,13 @@ export async function readAgentDenials(agents: readonly Agent[], repo: string, i
     }, bounds.deadlineMs);
   });
   const work = (async () => {
-    const size = await statAgentFileSizeStrict(agent, "agent.log");
-    if (size === null) return { total: 0, alerts: 0, denials: [] };
-    return scanDenials(join(agentStorageDir(agent), "agent.log"), size, bounds, scan);
+    try {
+      const size = await statAgentFileSizeStrict(agent, "agent.log");
+      if (size === null) return { total: 0, alerts: 0, denials: [] };
+      return await scanDenials(join(agentStorageDir(agent), "agent.log"), size, bounds, scan);
+    } catch (err) {
+      throw readFailure("agent.log", err);
+    }
   })();
   try {
     return await Promise.race([work, deadline]);

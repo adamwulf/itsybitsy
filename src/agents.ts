@@ -4501,7 +4501,7 @@ export async function statAgentFileSizeStrict(agent: Agent, fileName: string): P
     throw err;
   });
   if (info === null) return null;
-  if (!info.isFile()) throw new Error(`${fileName} is not a regular file`);
+  if (!info.isFile()) throw new Error("not a regular file");
   return info.size;
 }
 
@@ -4543,7 +4543,8 @@ const MIN_TAIL_BYTES = 8192;
 /**
  * Read only the tail of a log file in the agent's storage dir (e.g.
  * "agent.log", "watchdog.log") needed to display the requested window.
- * Placeholder lines name `fileName`.
+ * Placeholder lines name `fileName`. A failure to read the file is the
+ * `Failed to read <file>` placeholder.
  *
  * The window covers `rows + scrollOffset + bufferRows` lines back from the end
  * of the file. To guarantee we land on a line boundary, the first (potentially
@@ -4554,42 +4555,55 @@ export async function readAgentFileWindow(
   fileName: string,
   opts: ReadLogWindowOpts,
 ): Promise<LogWindow> {
-  const logPath = join(agentStorageDir(agent), fileName);
   try {
-    const file = Bun.file(logPath);
-    if (!(await file.exists())) {
-      return { lines: [`No ${fileName} found`], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "missing" };
-    }
-    const fileSize = file.size;
-    if (fileSize === 0) {
-      return { lines: [`${fileName} is empty`], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "empty" };
-    }
-
-    const rows = Math.max(1, opts.rows);
-    const bufferRows = opts.bufferRows ?? rows * 2;
-    const desiredLines = rows + Math.max(0, opts.scrollOffset) + bufferRows;
-    const desiredBytes = Math.max(MIN_TAIL_BYTES, desiredLines * BYTES_PER_LINE_ESTIMATE);
-    const start = Math.max(0, fileSize - desiredBytes);
-    const text = await file.slice(start, fileSize).text();
-    if (!text) {
-      return { lines: [`${fileName} is empty`], fileSize, atTop: true, isPlaceholder: true };
-    }
-
-    let lines = text.split("\n");
-    // If we started past BOF, the first "line" is almost certainly a partial line —
-    // drop it so callers always see whole lines.
-    const atTop = start === 0;
-    if (!atTop && lines.length > 0) {
-      lines = lines.slice(1);
-    }
-    if (lines.length === 0) {
-      // The tail window covered exactly one partial line, which we then dropped.
-      // The file is non-empty but the last line is longer than the read window —
-      // surface that explicitly rather than claiming the file is empty.
-      return { lines: [`${fileName} line too long to window`], fileSize, atTop, isPlaceholder: true };
-    }
-    return { lines, fileSize, atTop, isPlaceholder: false };
+    const file = Bun.file(join(agentStorageDir(agent), fileName));
+    return await readAgentFileTail(agent, fileName, opts, (await file.exists()) ? file.size : null);
   } catch {
     return { lines: [`Failed to read ${fileName}`], fileSize: 0, atTop: true, isPlaceholder: true };
   }
+}
+
+/**
+ * The window {@link readAgentFileWindow} reads, given the file's size as its
+ * caller found it: null when the file does not exist. A failure to read the
+ * file throws: a paired machine's read reports it as an error, where the
+ * local pane shows the placeholder.
+ */
+export async function readAgentFileTail(
+  agent: Agent,
+  fileName: string,
+  opts: ReadLogWindowOpts,
+  fileSize: number | null,
+): Promise<LogWindow> {
+  if (fileSize === null) {
+    return { lines: [`No ${fileName} found`], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "missing" };
+  }
+  if (fileSize === 0) {
+    return { lines: [`${fileName} is empty`], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "empty" };
+  }
+
+  const rows = Math.max(1, opts.rows);
+  const bufferRows = opts.bufferRows ?? rows * 2;
+  const desiredLines = rows + Math.max(0, opts.scrollOffset) + bufferRows;
+  const desiredBytes = Math.max(MIN_TAIL_BYTES, desiredLines * BYTES_PER_LINE_ESTIMATE);
+  const start = Math.max(0, fileSize - desiredBytes);
+  const text = await Bun.file(join(agentStorageDir(agent), fileName)).slice(start, fileSize).text();
+  if (!text) {
+    return { lines: [`${fileName} is empty`], fileSize, atTop: true, isPlaceholder: true };
+  }
+
+  let lines = text.split("\n");
+  // If we started past BOF, the first "line" is almost certainly a partial line —
+  // drop it so callers always see whole lines.
+  const atTop = start === 0;
+  if (!atTop && lines.length > 0) {
+    lines = lines.slice(1);
+  }
+  if (lines.length === 0) {
+    // The tail window covered exactly one partial line, which we then dropped.
+    // The file is non-empty but the last line is longer than the read window —
+    // surface that explicitly rather than claiming the file is empty.
+    return { lines: [`${fileName} line too long to window`], fileSize, atTop, isPlaceholder: true };
+  }
+  return { lines, fileSize, atTop, isPlaceholder: false };
 }

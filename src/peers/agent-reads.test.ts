@@ -8,10 +8,10 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import type { Subprocess } from "bun";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseDenials, readAgentFileWindow, type Agent, type DenialEntry, type LogWindow } from "../agents";
+import { parseDenials, readAgentFileWindow, readAgentLog, statAgentFileSize, type Agent, type DenialEntry, type LogWindow } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { diffAgent, statusAgent } from "../ib-commands";
 import { agentWorktree } from "../runtime-names";
@@ -580,6 +580,81 @@ describe("agent-denials", () => {
       expect(decode(await rawRequest(side.a, { op: "agent-denials", repo: "app", id: "worker" })).denials)
         .toEqual([{ timestamp: "2026-11-27 09:00:00", epoch: 1, line: "[x] [31mred[0m   denied" }]);
     } finally { await side.close(); }
+  });
+});
+
+// chmod 000 denies nothing to root.
+describe.skipIf(process.getuid?.() === 0)("a host read failure is an error reply, not content", () => {
+  let dir: string;
+  let agent: Agent;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), "ib-agent-reads-eacces-"));
+    agent = { ...makeAgent({ id: "worker", repoRegistryName: "app", repoPath: "/repos/app" }), storageDir: dir };
+    await Bun.write(join(dir, "agent.log"), "[2026-11-27 09:00:00] [PreToolUse] Permission denied: Bash ls\n");
+  });
+  afterEach(async () => {
+    await chmod(dir, 0o700);
+    await chmod(join(dir, "agent.log"), 0o600).catch(() => {});
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const WINDOW = { rows: 10, scrollOffset: 0, bufferRows: 20 };
+  const request = (op: string, extra: Record<string, unknown> = {}) => ({ op, repo: "app", id: "worker", ...extra });
+  const EACCES = { op: "error", reason: "Could not read agent.log: EACCES" };
+
+  test("an unreadable log: the window read and the denials read are errors; its size, which a stat still reads, is not", async () => {
+    await chmod(join(dir, "agent.log"), 0o000);
+    const side = serve(readers([agent]));
+    try {
+      expect(decode(await rawRequest(side.a, request("agent-log", { file: "agent-log", window: WINDOW })))).toEqual(EACCES);
+      expect(decode(await rawRequest(side.a, request("agent-denials")))).toEqual(EACCES);
+      expect(await requestAgentLog(side.a, "app", "worker", "agent-log", null)).toEqual({ size: 62, window: null });
+    } finally { await side.close(); }
+  });
+
+  test("a storage folder the host cannot search: the size read, the window read and the denials read are errors", async () => {
+    await chmod(dir, 0o000);
+    const side = serve(readers([agent]));
+    try {
+      expect(decode(await rawRequest(side.a, request("agent-log", { file: "agent-log", window: null })))).toEqual(EACCES);
+      expect(decode(await rawRequest(side.a, request("agent-log", { file: "agent-log", window: WINDOW })))).toEqual(EACCES);
+      expect(decode(await rawRequest(side.a, request("agent-denials")))).toEqual(EACCES);
+    } finally { await side.close(); }
+  });
+
+  test("a log that is not a regular file is an error, read by none of the three", async () => {
+    await rm(join(dir, "agent.log"));
+    await mkdir(join(dir, "agent.log"));
+    const side = serve(readers([agent]));
+    try {
+      const notAFile = { op: "error", reason: "Could not read agent.log: not a regular file" };
+      expect(decode(await rawRequest(side.a, request("agent-log", { file: "agent-log", window: null })))).toEqual(notAFile);
+      expect(decode(await rawRequest(side.a, request("agent-log", { file: "agent-log", window: WINDOW })))).toEqual(notAFile);
+      expect(decode(await rawRequest(side.a, request("agent-denials")))).toEqual(notAFile);
+    } finally { await side.close(); }
+  });
+
+  test("a missing and an empty log are still the placeholders and zero", async () => {
+    const side = serve(readers([agent]));
+    try {
+      await Bun.write(join(dir, "agent.log"), "");
+      expect(await requestAgentLog(side.a, "app", "worker", "agent-log", WINDOW)).toEqual({
+        size: 0, window: { lines: ["agent.log is empty"], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "empty" },
+      });
+      expect(await requestAgentDenials(side.a, "app", "worker")).toEqual({ total: 0, alerts: 0, denials: [] });
+      await rm(join(dir, "agent.log"));
+      expect(await requestAgentLog(side.a, "app", "worker", "agent-log", null)).toEqual({ size: null, window: null });
+      expect(await requestAgentDenials(side.a, "app", "worker")).toEqual({ total: 0, alerts: 0, denials: [] });
+    } finally { await side.close(); }
+  });
+
+  test("the local readers keep their placeholders for the same failures", async () => {
+    await chmod(join(dir, "agent.log"), 0o000);
+    expect(await readAgentFileWindow(agent, "agent.log", WINDOW)).toEqual({ lines: ["Failed to read agent.log"], fileSize: 0, atTop: true, isPlaceholder: true });
+    expect(await readAgentLog(agent)).toEqual(["Failed to read agent.log"]);
+    await chmod(dir, 0o000);
+    expect(await statAgentFileSize(agent, "agent.log")).toBeNull();
+    expect(await readAgentFileWindow(agent, "agent.log", WINDOW)).toMatchObject({ lines: ["No agent.log found"], fileState: "missing" });
   });
 });
 

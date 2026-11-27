@@ -2069,16 +2069,18 @@ export class DashboardComponent implements Component {
 
   /**
    * The fan-out Esc acts on (SPEC §20.5), on any row, once neither a selected
-   * receipt nor a single send for the selected row takes it: the newest one
-   * with an unwritten remainder to cancel, else the newest one waiting for a
-   * peer to confirm, for its notice. No dialog may be open.
+   * receipt nor a single send for the selected row takes it: the newest
+   * visible one, when it has an unwritten remainder to cancel or, for the
+   * notice, a written request waiting for its peer to confirm. Esc never
+   * reaches past it to an older one: when the newest has neither (only a
+   * local send in flight), Esc acts on no fan-out. No dialog may be open.
    */
   private escapeFanOut() {
     if (!this.pendingFanOuts.length || this._dialog) return;
     if (this.selectedReceipt && this.peerService?.view().incoming?.some(row => row.id === this.selectedReceipt)) return;
     if (this.escapeSend()) return;
-    const newest = this.pendingFanOuts.filter(fanOut => fanOut.visible).reverse();
-    return newest.find(fanOut => fanOut.cancellable) ?? newest.find(fanOut => fanOut.waitingFor !== null);
+    const newest = this.pendingFanOuts.findLast(fanOut => fanOut.visible);
+    return newest && (newest.cancellable || newest.waitingFor !== null) ? newest : undefined;
   }
 
   /**

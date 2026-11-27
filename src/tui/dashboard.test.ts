@@ -12680,6 +12680,102 @@ describe("Unified peer repos in the Agents tree", () => {
       await waitFor(() => dashboard.notice === "Sent to 0 agents (0 local, 0 remote), 3 cancelled", { message: "the fan-out's notice" });
     });
 
+    /** Laptop B with every agent but worker-abc stopped, so a fan-out to remote agents reaches it alone. */
+    function onlyWorker(service: FakePeerService) {
+      const [b, ...rest] = links();
+      service.set({ links: [{ ...b!, agents: b!.agents!.map(agent => agent.id === "worker-abc" ? agent : { ...agent, state: "stopped" }) }, ...rest] });
+    }
+
+    test("Esc acts on the newest fan-out only: one waiting for its peer says so, and an older one keeps its recipients", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      // The older fan-out: Laptop B's three agents, one at a time; the first is in flight, unwritten.
+      fanOut(dashboard, 3, "older");
+      await waitFor(() => calls.length === 1, { message: "the older fan-out's first send" });
+      // The newest reaches worker-abc alone, and its one request is written.
+      onlyWorker(service);
+      fanOut(dashboard, 3, "newest");
+      await waitFor(() => calls.length === 2, { message: "the newest fan-out's send" });
+      const [older, newest] = calls as [ScriptedSend, ScriptedSend];
+      expect([older.header.message, newest.header.message]).toEqual(["older", "newest"]);
+      newest.written();
+      // Esc would reach neither's unwritten remainder: no hint on either entry.
+      expect(header(dashboard)).toContain("sending to 3 agents… 0/3");
+      expect(header(dashboard)).toContain("sending to 1 agents… 0/1");
+      expect(header(dashboard)).not.toContain("Esc: cancel");
+      dashboard.handleInput("\x1b");
+      expect(dashboard.notice).toBe("Cannot cancel: waiting for Laptop B to confirm");
+      expect(older.signal.aborted).toBe(false);
+
+      // Once the newest is done, the older one is the newest, still cancellable.
+      newest.resolve();
+      await waitFor(() => header(dashboard).includes("sending to 3 agents… 0/3  Esc: cancel") && !header(dashboard).includes("sending to 1 agents"),
+        { message: "the older fan-out alone, with its hint" });
+      expect(dashboard.notice).toBe("Sent to 1 agents (0 local, 1 remote)");
+      dashboard.handleInput("\x1b");
+      expect(older.signal.aborted).toBe(true);
+      await waitFor(() => dashboard.notice === "Sent to 0 agents (0 local, 0 remote), 3 cancelled", { message: "the older fan-out's notice" });
+      expect(calls.length).toBe(2);
+    });
+
+    test("Esc cancels the newest fan-out's unwritten remainder, not an older one waiting for its peer", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      // The older fan-out reaches worker-abc alone, and its request is written.
+      onlyWorker(service);
+      fanOut(dashboard, 3, "older");
+      await waitFor(() => calls.length === 1, { message: "the older fan-out's send" });
+      calls[0]!.written();
+      // The newest: Laptop B's three agents again; the first is in flight, unwritten.
+      service.set({ links: links() });
+      fanOut(dashboard, 3, "newest");
+      await waitFor(() => calls.length === 2, { message: "the newest fan-out's first send" });
+      const [older, newest] = calls as [ScriptedSend, ScriptedSend];
+      expect(header(dashboard)).toContain("sending to 3 agents… 0/3  Esc: cancel");
+      expect(header(dashboard).match(/Esc: cancel/g)).toHaveLength(1);
+      dashboard.handleInput("\x1b");
+      expect([older.signal.aborted, newest.signal.aborted]).toEqual([false, true]);
+      await waitFor(() => dashboard.notice === "Sent to 0 agents (0 local, 0 remote), 3 cancelled", { message: "the newest fan-out's notice" });
+      // Its cancelled recipients bring its dialog back; close it. Esc then reaches the older one, which is written.
+      await waitFor(() => dashboard.dialog !== null && !header(dashboard).includes("sending to 3 agents"), { message: "the newest fan-out's dialog back" });
+      dashboard.closeDialog();
+      dashboard.handleInput("\x1b");
+      expect(dashboard.notice).toBe("Cannot cancel: waiting for Laptop B to confirm");
+      expect(older.signal.aborted).toBe(false);
+      older.resolve();
+      await waitFor(() => dashboard.notice === "Sent to 1 agents (0 local, 1 remote)", { message: "the older fan-out's notice" });
+    });
+
+    test("Esc acts on no fan-out while the newest has only a local send in flight", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      const held = Promise.withResolvers<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>();
+      const sent: string[] = [];
+      setStagedSenderForTests(async (agent) => { sent.push(agent.id); return held.promise; });
+      // The older fan-out: Laptop B's three agents; the first is in flight, unwritten.
+      fanOut(dashboard, 3, "older");
+      await waitFor(() => calls.length === 1, { message: "the older fan-out's first send" });
+      // The newest: this machine's agent-1 and worker-abc; worker-abc accepts, agent-1's send is held.
+      onlyWorker(service);
+      fanOut(dashboard, 1, "newest");
+      await waitFor(() => calls.length === 2 && sent.length === 1, { message: "the newest fan-out's sends" });
+      calls[1]!.resolve();
+      await waitFor(() => header(dashboard).includes("sending to 2 agents… 1/2"), { message: "the newest fan-out's progress" });
+      expect(header(dashboard)).not.toContain("Esc: cancel");
+      const before = dashboard.notice;
+      dashboard.handleInput("\x1b");
+      expect(calls[0]!.signal.aborted).toBe(false);
+      expect(dashboard.notice).toBe(before);
+
+      held.resolve({ ok: true, exitCode: 0, stdout: "", stderr: "" });
+      await waitFor(() => header(dashboard).includes("sending to 3 agents… 0/3  Esc: cancel") && !header(dashboard).includes("sending to 2 agents"),
+        { message: "the older fan-out alone, with its hint" });
+      expect(dashboard.notice).toBe("Sent to 2 agents (1 local, 1 remote)");
+      dashboard.handleInput("\x1b");
+      expect(calls[0]!.signal.aborted).toBe(true);
+      await waitFor(() => dashboard.notice === "Sent to 0 agents (0 local, 0 remote), 3 cancelled", { message: "the older fan-out's notice" });
+    });
+
     test("shutdown stops a pending fan-out, written sends included, and waits for it", async () => {
       const { dashboard, service } = setup();
       const calls = scriptSends(service);

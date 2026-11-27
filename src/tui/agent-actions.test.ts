@@ -17,6 +17,7 @@ import type { SendHeader } from "../peers/send-frame";
 import type { PeersDialogService } from "./peers-dialog";
 import { remoteSendDenial } from "../peers/remote-start-caller";
 import * as runtimeNames from "../runtime-names";
+import * as dashboardAttachments from "../peers/dashboard-attachments";
 import { buildFolderItems } from "./folder-browser";
 import { createRepoSpawnCtx } from "../create-repo";
 import { makeGitIdentity } from "../test-git-identity";
@@ -4346,6 +4347,38 @@ describe("handleSend — the To: field's fan-out (plan Phase 12)", () => {
     await m.flushActions();
     expect(sent).toEqual(["one", "two", "three"]);
     expect(m.ctx.dialog).toBeNull();
+  });
+
+  test("Esc in the frozen dialog while a fan-out with remote recipients looks for attachments sends to nobody and keeps the draft", async () => {
+    const mine = makeAgent({ id: "mine" });
+    const local = recordLocal();
+    const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)], remoteRows: [row(PEER_B, "Laptop B", "theirs")] });
+    const peers = fakePeers(m.ctx);
+    const search = Promise.withResolvers<Awaited<ReturnType<typeof dashboardAttachments.peerAttachmentCandidates>>>();
+    const held = spyOn(dashboardAttachments, "peerAttachmentCandidates").mockImplementation(() => search.promise);
+    try {
+      handleSend(m.ctx);
+      const d = assertDialog(m.dialogs[0]!, "textarea");
+      typeDraft(d, "see ./notes.txt");
+      d.target!.choice = "all";
+      d.onSubmit(d.buffer.getText());
+      await waitFor(() => held.mock.calls.length === 1, { message: "the candidate search", timeoutMs: WAIT_MS });
+      expect(d.inFlight).toBe(true);
+      expect(m.ctx.dialog).toBe(d);
+      expect(d.onCancelInFlight).toBeFunction();
+      handleDialogInput({ _dialog: d, repos: [], tui: null, closeDialog: () => {} }, "\x1b");
+      expect(d.onCancelInFlight).toBeUndefined();
+      search.resolve({ candidates: [], noPassthrough: false });
+      await m.flushActions();
+      expect(local.length + peers.calls.length).toBe(0);
+      expect(m.fanOuts.length).toBe(0);
+      expect(m.notices.at(-1)).toBe("Send cancelled");
+      expect(m.ctx.dialog).toBe(d);
+      expect(d.inFlight).toBe(false);
+      expect(d.buffer.getText()).toBe("see ./notes.txt");
+    } finally {
+      held.mockRestore();
+    }
   });
 
   test("a failed local fan-out behind the path dialog brings the dialog back with its draft", async () => {

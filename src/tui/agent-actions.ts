@@ -1443,13 +1443,15 @@ async function runFanOut(ctx: ActionCtx, send: {
     ctx.trackFanOut(pending);
     controls.pending();
   };
-  // A local-only fan-out keeps the dialog frozen: Esc there cancels, once, and its hint goes.
+  // Esc in the frozen dialog cancels, once, and its hint goes: every fan-out while
+  // it looks for attachments (as a single remote send does), and a local-only one
+  // until it ends. One with remote recipients closes the dialog once its entry shows.
   const cancelOnce = (cancel: () => void) => controls.setCancel(() => {
     cancel();
     controls.setCancel(undefined);
     ctx.tui?.requestRender();
   });
-  if (!pending) cancelOnce(() => staging.abort(new Error("Send cancelled")));
+  cancelOnce(() => staging.abort(new Error("Send cancelled")));
   let attachments: FanOutAttachments | null = null;
   try {
     try {

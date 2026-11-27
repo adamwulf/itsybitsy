@@ -1741,7 +1741,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.handleInput("\x7f"); // backspace
     for (const ch of "o") dashboard.handleInput(ch);
     expect(assertDialog(dashboard.dialog, 'textarea').buffer.getText()).toBe("hello");
-    // Tab to cancel, then tab to send button, then Enter to submit
+    // Tab to the To: field, then cancel, then the send button, then Enter to submit
+    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\r");
@@ -1750,11 +1751,13 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(sentMessages[0]!.message).toBe("[sent by user]: hello");
   });
 
-  test("send textarea: Tab cycles forward through text → cancel → send → esc → text", async () => {
+  test("send textarea: Tab cycles forward through text → target → cancel → send → esc → text", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
     expect(d.focusedButton).toBe("text");
+    dashboard.handleInput("\t");
+    expect(d.focusedButton).toBe("target");
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("cancel");
     dashboard.handleInput("\t");
@@ -1765,7 +1768,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(d.focusedButton).toBe("text");
   });
 
-  test("send textarea: Shift+Tab cycles backward through text → esc → send → cancel → text", async () => {
+  test("send textarea: Shift+Tab cycles backward through text → esc → send → cancel → target → text", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
@@ -1777,6 +1780,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("cancel");
+    dashboard.handleInput("\x1b[Z");
+    expect(d.focusedButton).toBe("target");
     dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("text");
   });
@@ -1794,6 +1799,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("cancel");
     dashboard.handleInput("\x1b[9;2u");
+    expect(d.focusedButton).toBe("target");
+    dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("text");
   });
 
@@ -1807,7 +1814,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     let invoked = false;
     d.onSendEsc = () => { invoked = true; dashboard.closeDialog(); };
 
-    // Tab to esc focus: text → cancel → send → esc
+    // Tab to esc focus: text → target → cancel → send → esc
+    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
@@ -1817,21 +1825,22 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(dashboard.dialog).toBeNull();
   });
 
-  test("send textarea: sendAll defaults to false", async () => {
+  test("send textarea: the To: field starts on this agent, closed", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
-    expect(assertDialog(dashboard.dialog, 'textarea').sendAll).toBe(false);
+    expect(assertDialog(dashboard.dialog, 'textarea').target).toEqual({ choice: "agent", open: false, highlighted: 0 });
   });
 
-  test("send textarea: Ctrl+A toggles sendAll", async () => {
+  test("send textarea: Ctrl+A cycles the To: choice and wraps", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
-    expect(d.sendAll).toBe(false);
-    dashboard.handleInput("\x01"); // Ctrl+A
-    expect(d.sendAll).toBe(true);
-    dashboard.handleInput("\x01"); // Ctrl+A again
-    expect(d.sendAll).toBe(false);
+    const choices: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      dashboard.handleInput("\x01"); // Ctrl+A
+      choices.push(d.target!.choice);
+    }
+    expect(choices).toEqual(["all", "local", "remote", "agent"]);
   });
 
   test("send textarea: Ctrl+A works from any focus position", async () => {
@@ -1841,20 +1850,32 @@ describe("DashboardComponent dialog and action handlers", () => {
     const d = assertDialog(dashboard.dialog, 'textarea');
     expect(d.focusedButton).toBe("text");
     dashboard.handleInput("\x01");
-    expect(d.sendAll).toBe(true);
+    expect(d.target!.choice).toBe("all");
+    // Tab to the To: field
+    dashboard.handleInput("\t");
+    expect(d.focusedButton).toBe("target");
+    dashboard.handleInput("\x01");
+    expect(d.target!.choice).toBe("local");
     // Tab to cancel
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("cancel");
     dashboard.handleInput("\x01");
-    expect(d.sendAll).toBe(false);
+    expect(d.target!.choice).toBe("remote");
     // Tab to send
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\x01");
-    expect(d.sendAll).toBe(true);
+    expect(d.target!.choice).toBe("agent");
+    // Tab to [Send Esc]
+    dashboard.handleInput("\t");
+    expect(d.focusedButton).toBe("esc");
+    dashboard.handleInput("\x01");
+    expect(d.target!.choice).toBe("all");
+    expect(d.buffer.getText()).toBe("");
+    expect(dashboard.dialog).toBe(d);
   });
 
-  test("send textarea: sendAll sends to all active non-archived agents", async () => {
+  test("send textarea: the all-agents choice sends to all active non-archived agents", async () => {
     dashboard = makeDashboard();
     setupSendMock();
 
@@ -1875,10 +1896,11 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.onUpdate([agent1, agent2, agent3, agent4], flatList, []);
 
     dashboard.handleInput("s");
-    dashboard.handleInput("\x01"); // Ctrl+A to toggle sendAll
-    expect(assertDialog(dashboard.dialog, 'textarea').sendAll).toBe(true);
+    dashboard.handleInput("\x01"); // Ctrl+A: To: all agents
+    expect(assertDialog(dashboard.dialog, 'textarea').target!.choice).toBe("all");
     for (const ch of "hi") dashboard.handleInput(ch);
-    // Tab to cancel, tab to send, enter to submit
+    // Tab to the To: field, tab to cancel, tab to send, enter to submit
+    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\r");
@@ -1889,7 +1911,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(sentMessages[1]!.message).toBe("[sent by user]: hi");
   });
 
-  test("send textarea: sendAll=false sends to selected agent only", async () => {
+  test("send textarea: the this-agent choice sends to selected agent only", async () => {
     dashboard = makeDashboard();
     setupSendMock();
 
@@ -1904,8 +1926,9 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.onUpdate([agent1, agent2], flatList, []);
 
     dashboard.handleInput("s");
-    expect(assertDialog(dashboard.dialog, 'textarea').sendAll).toBe(false);
+    expect(assertDialog(dashboard.dialog, 'textarea').target!.choice).toBe("agent");
     for (const ch of "hi") dashboard.handleInput(ch);
+    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\r");
@@ -1914,20 +1937,22 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(sentMessages[0]!.message).toBe("[sent by user]: hi");
   });
 
-  test("send textarea: sendAll state is reflected in dialog", async () => {
+  test("send textarea: the To: choice is reflected in dialog", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
-    // sendAll starts as false
     const d = assertDialog(dashboard.dialog, 'textarea');
-    expect(d.sendAll).toBe(false);
-    // Toggle sendAll on
+    const overlay = () => ((dashboard as any).dialogOverlay.render(80) as string[]).map(stripAnsi);
+    // The To: line replaces the old [ALL] line, above the text.
+    expect(overlay()[1]!).toContain("To: this agent ▾");
+    expect(overlay().join("\n")).not.toContain("[ALL]");
     dashboard.handleInput("\x01");
-    expect(d.sendAll).toBe(true);
+    expect(d.target!.choice).toBe("all");
+    expect(overlay()[1]!).toContain("To: all agents ▾");
     // Dialog prompt remains the same (title unchanged)
     expect(d.prompt).toContain("Send message");
   });
 
-  test("send textarea: answer question dialog does NOT have sendAll", () => {
+  test("send textarea: answer question dialog does NOT have the To: field", () => {
     dashboard = makeDashboard();
     const agent = makeAgent("agent-test", "/repos/test");
     agent.state = "running";
@@ -1937,7 +1962,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.jumpToMode("QUESTIONS");
     dashboard.handleInput("\r"); // Enter to answer
     const d = assertDialog(dashboard.dialog, 'textarea');
-    expect(d.sendAll).toBeUndefined();
+    expect(d.target).toBeUndefined();
   });
 
   test("m key runs merge-check then shows confirm", async () => {
@@ -11877,7 +11902,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("s");
     const send = assertDialog(dashboard.dialog, "textarea");
     expect(send.prompt).toBe("Send message to Laptop B/abc-nick:");
-    expect(send.sendAll).toBeUndefined();
+    expect(send.target).toBeUndefined();
     expect(send.onSendEsc).toBeUndefined();
     expect(dashboard.focusManager.subFocus).toBe("pane");
     for (const ch of "/compact") dashboard.handleInput(ch);

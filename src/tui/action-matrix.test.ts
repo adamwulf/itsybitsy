@@ -1017,8 +1017,8 @@ describe("action matrix: a local and a remote agent with the same id never reach
         // s: the send dialog, then the send.
         const send = await dialogFor(d, "s", "textarea");
         expect(send.prompt).toBe(`Send message to ${local ? "worker-abc" : "Laptop B/worker-abc"}:`);
-        // [Send Esc] and send-to-all reach only a local agent.
-        expect([send.onSendEsc !== undefined, send.sendAll !== undefined]).toEqual([local, local]);
+        // [Send Esc] and the `To:` target field reach only a local agent.
+        expect([send.onSendEsc !== undefined, send.target !== undefined]).toEqual([local, local]);
         send.onSubmit("hello");
         await d.flushPendingActions();
         await waitFor(() => d.dialog === null, { message: "the send dialog to close" });

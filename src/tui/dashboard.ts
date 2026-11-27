@@ -91,6 +91,7 @@ import {
   handleDialogInput, syncNewAgentMachine, renderTextareaBlock, buildFolderBrowserContent, buildNewAgentFormContent,
   buildSetupContent, buildPermissionsEditorContent, buildMultiSelectContent,
 } from "./dialog-handler";
+import { renderSendTargetLines } from "./send-target";
 import {
   RightPaneComponent, colorizeDiff, colorizeLog,
   PANE_MODES, FULL_WIDTH_MODES, DEFAULT_MODE_INDEX,
@@ -633,12 +634,8 @@ class DialogOverlayComponent implements Component {
       }
       case "textarea": {
         const lines: string[] = [];
-        if (dialog.sendAll !== undefined) {
-          const allIndicator = dialog.sendAll
-            ? `${BOLD}${GREEN}[ALL]${RESET} ${DIM}Ctrl-A: toggle${RESET}`
-            : `${DIM}[ALL] Ctrl-A: send to all${RESET}`;
-          lines.push(allIndicator);
-        }
+        // The `To:` field; a frozen dialog draws its list closed.
+        if (dialog.target) lines.push(...renderSendTargetLines(dialog.target, dialog.focusedButton === "target", innerWidth, dialog.target.open && !dialog.inFlight));
         const { outputLines, hasScrollIndicator } = renderTextareaBlock(dialog.buffer, innerWidth, dialog.focusedButton === "text");
         lines.push(...outputLines);
         if (hasScrollIndicator) { lines.push(`${DIM}↑${RESET}`); }

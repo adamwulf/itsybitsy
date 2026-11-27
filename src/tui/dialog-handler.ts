@@ -11,6 +11,7 @@ import { RESET, BOLD, DIM, REVERSE, GREEN, RED, DIM_GRAY } from "./colors";
 import { resolvePasteText, isPasteInProgress, cancelPaste, sanitizePasteForSingleLine } from "./clipboard";
 import { TextBuffer, deleteWord } from "./text-buffer";
 import { sanitizeAgentNameInput } from "../validation";
+import { cycleSendTarget, handleSendTargetKey, type SendTargetField } from "./send-target";
 import { buildPeersDialogContent, handlePeersDialogInput, peersDialogEditing, type PeersDialogState } from "./peers-dialog";
 import {
   buildScheduledTabContent, handleScheduledTabInput, handleScheduledTaskFormInput,
@@ -105,8 +106,10 @@ export type DialogState =
       type: "textarea";
       prompt: string;
       buffer: TextBuffer;
-      focusedButton: "text" | "send" | "cancel" | "esc";
-      sendAll?: boolean;
+      focusedButton: "text" | "target" | "send" | "cancel" | "esc";
+      /** Optional: the `s` dialog's `To:` field (plan Phase 12,
+       *  `src/tui/send-target.ts`). It joins the focus order after the text. */
+      target?: SendTargetField;
       onSubmit: (value: string) => void;
       /** Optional: when set, an extra right-aligned "[ Send Esc ]" button is
        *  rendered. Activating it (Enter while focused) invokes this callback,
@@ -314,6 +317,13 @@ export function handleDialogInput(ctx: DialogCtx, data: string): boolean {
     return true;
   }
 
+  // An open `To:` list owns Escape: it collapses the list and keeps the dialog.
+  if (matchesKey(data, Key.escape) && dialog.type === "textarea" && dialog.target?.open) {
+    handleSendTargetKey(dialog.target, data);
+    ctx.tui?.requestRender();
+    return true;
+  }
+
   // Escape cancels any dialog. Discard any in-progress chunked bracketed paste
   // so its buffered prefix can't leak into the next dialog or input field.
   if (matchesKey(data, Key.escape)) {
@@ -500,21 +510,24 @@ function handleTextareaDialog(
   d: Extract<NonNullable<DialogState>, { type: "textarea" }>,
   data: string
 ): boolean {
-  // Ctrl+A toggles sendAll from any focus position
-  if (d.sendAll !== undefined && matchesKey(data, Key.ctrl("a"))) {
-    d.sendAll = !d.sendAll;
+  // Ctrl+A cycles the `To:` field's choice from any focus position, open list included
+  if (d.target && matchesKey(data, Key.ctrl("a"))) {
+    cycleSendTarget(d.target);
     ctx.tui?.requestRender();
     return true;
   }
 
   const onAsyncRender = () => ctx.tui?.requestRender();
 
-  // Forward cycle: text → cancel → send → (esc if enabled) → text
-  // Reverse cycle: text → (esc if enabled) → send → cancel → text
-  const hasEsc = d.onSendEsc !== undefined;
-  const cycleForward: Array<typeof d.focusedButton> = hasEsc
-    ? ["text", "cancel", "send", "esc"]
-    : ["text", "cancel", "send"];
+  // Forward cycle: text → (target if set) → cancel → send → (esc if enabled) → text
+  // Reverse cycle: text → (esc if enabled) → send → cancel → (target if set) → text
+  const cycleForward: Array<typeof d.focusedButton> = [
+    "text",
+    ...(d.target ? ["target" as const] : []),
+    "cancel",
+    "send",
+    ...(d.onSendEsc ? ["esc" as const] : []),
+  ];
   const nextFocus = (current: typeof d.focusedButton, dir: 1 | -1): typeof d.focusedButton => {
     const idx = cycleForward.indexOf(current);
     const len = cycleForward.length;
@@ -529,6 +542,21 @@ function handleTextareaDialog(
       d.focusedButton = nextFocus("text", -1);
       ctx.tui?.requestRender();
     } else if (d.buffer.handleInput(data, onAsyncRender)) {
+      ctx.tui?.requestRender();
+    }
+  } else if (d.focusedButton === "target") {
+    // The field takes its own keys (open, move, commit, collapse) and swallows the
+    // rest while its list is open; a key it leaves acts as on the buttons.
+    if (d.target && handleSendTargetKey(d.target, data)) {
+      ctx.tui?.requestRender();
+    } else if (matchesKey(data, Key.tab) || matchesKey(data, Key.right)) {
+      d.focusedButton = nextFocus("target", 1);
+      ctx.tui?.requestRender();
+    } else if (matchesKey(data, Key.shift("tab")) || matchesKey(data, Key.left)) {
+      d.focusedButton = nextFocus("target", -1);
+      ctx.tui?.requestRender();
+    } else if (d.buffer.handleInput(data, onAsyncRender)) {
+      d.focusedButton = "text";
       ctx.tui?.requestRender();
     }
   } else if (d.focusedButton === "send") {

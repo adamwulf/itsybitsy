@@ -43,6 +43,7 @@ import type { StagedTeamSendOptions, TeamSendResult } from "./message-send";
 import { choosePaths, peerAttachmentPrompt, promptAndStageAttachmentsIfNeeded } from "./attachment-prompt";
 import { peerAttachmentCandidates, stagePeerAttachments, type PeerAttachmentCandidate, type StagedPeerAttachments } from "../peers/dashboard-attachments";
 import { TextBuffer } from "./text-buffer";
+import { newSendTargetField } from "./send-target";
 import { readConfig, writeConfig, CONFIG_KEYS, defaultUserConfigPath } from "../config";
 import { attachmentSettingKey, TRANSFER_SETTING_BOUNDS } from "../peers/transfer-limits";
 import type { ConfigResult } from "../config";
@@ -1294,7 +1295,7 @@ function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
     prompt: target.title,
     buffer: new TextBuffer(),
     focusedButton: "text",
-    ...(target.sendAll ? { sendAll: false } : {}),
+    ...(target.sendAll ? { target: newSendTargetField() } : {}),
     ...(target.sendEsc ? { onSendEsc: target.sendEsc } : {}),
     onSubmit: (message: string) => {
       if (dialog.inFlight) return;
@@ -1315,7 +1316,7 @@ function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
           if (!pending) ctx.closeDialog();
         },
       };
-      const send = dialog.sendAll && target.sendAll ? target.sendAll : target.send;
+      const send = dialog.target && dialog.target.choice !== "agent" && target.sendAll ? target.sendAll : target.send;
       dialog.inFlight = true;
       const running = send(trimmed, controls);
       if (!running) { dialog.inFlight = false; return; }

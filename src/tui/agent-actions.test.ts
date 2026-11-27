@@ -10,6 +10,7 @@ import type { ActionCtx, RemoteSendHooks } from "./agent-actions";
 import type { RemoteEntry } from "../agents";
 import type { RemoteMessageEntry } from "./peer-repos";
 import { fuzzyFilterIndices, handleDialogInput, type DialogCtx, type DialogState } from "./dialog-handler";
+import { newSendTargetField } from "./send-target";
 import { buildFolderItems } from "./folder-browser";
 import { createRepoSpawnCtx } from "../create-repo";
 import { makeGitIdentity } from "../test-git-identity";
@@ -2132,10 +2133,10 @@ describe("handleSend — §17.3a team-target branch", () => {
     expect(dialogs).toHaveLength(1);
     const d = assertDialog(dialogs[0]!, "textarea");
     expect(d.prompt).toContain("@backend");
-    // Team send dialog must NOT show a "send to all" toggle (a team send
-    // already fans out). The textarea dialog has no sendAll field for team
+    // Team send dialog must NOT show the `To:` target field (a team send
+    // already fans out). The textarea dialog has no target field for team
     // sends — only the agent-send branch sets that.
-    expect(("sendAll" in d) ? d.sendAll : undefined).toBeUndefined();
+    expect(d.target).toBeUndefined();
   });
 
   test("onSubmit routes through ctx.teamSend (not sendMessage)", async () => {
@@ -3791,7 +3792,7 @@ describe("handleSend — attachment staging + acceptance-gated draft", () => {
     ctx.closeDialog = () => { closeCalls++; };
     handleSend(ctx);
     const d = assertDialog(dialogs[0]!, "textarea");
-    d.sendAll = true;
+    d.target!.choice = "all";
     d.onSubmit("broadcast"); // round 1: agent-1 accepts, agent-2 fails
     await flushActions();
     expect(closeCalls).toBe(0); // partial failure → dialog stays open
@@ -3850,7 +3851,7 @@ describe("handleSend — attachment staging + acceptance-gated draft", () => {
     const { ctx, dialogs, flushActions } = makeMockCtx({ agent: a1, flatList });
     handleSend(ctx);
     const d = assertDialog(dialogs[0]!, "textarea");
-    d.sendAll = true;
+    d.target!.choice = "all";
     d.onSubmit("msg1"); // round 1: agent-1 accepts, agent-2 fails
     await flushActions();
     d.onSubmit("msg2"); // EDITED draft → a new message goes to EVERYONE
@@ -4246,7 +4247,7 @@ describe("shared send dialog and answer flow, local and remote (plan Phase 5)", 
       handleSend(local.ctx);
       const toAgent = assertDialog(local.dialogs[0]!, "textarea");
       expect(toAgent.prompt).toBe("Send message to agent-1:");
-      expect(toAgent.sendAll).toBe(false);
+      expect(toAgent.target).toEqual(newSendTargetField());
       expect(toAgent.onSendEsc).toBeFunction();
 
       const coordinator = makeMockCtx({ repoHeader: "repo" });
@@ -4254,7 +4255,7 @@ describe("shared send dialog and answer flow, local and remote (plan Phase 5)", 
       handleSend(coordinator.ctx);
       const toCoordinator = assertDialog(coordinator.dialogs[0]!, "textarea");
       expect(toCoordinator.prompt).toBe("Send message to coord-1 (coordinator):");
-      expect(toCoordinator.sendAll).toBeUndefined();
+      expect(toCoordinator.target).toBeUndefined();
       expect(toCoordinator.onSendEsc).toBeFunction();
 
       const remote = makeMockCtx();
@@ -4262,7 +4263,7 @@ describe("shared send dialog and answer flow, local and remote (plan Phase 5)", 
       handleSend(remote.ctx);
       const toRemote = assertDialog(remote.dialogs[0]!, "textarea");
       expect(toRemote.prompt).toBe("Send message to Laptop B/worker-abc:");
-      expect(toRemote.sendAll).toBeUndefined();
+      expect(toRemote.target).toBeUndefined();
       expect(toRemote.onSendEsc).toBeUndefined();
       remote.ctx.remoteSelection = { kind: "remote-coordinator", peerId: "peer-b", peerName: "Laptop B", state: "running", linkStatus: "connected", connectedAt: null, lastOkAt: null };
       handleSend(remote.ctx);

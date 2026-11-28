@@ -26,7 +26,8 @@ import { reapChild, waitFor } from "../test-utils";
  * - `during-stall`: quit as soon as a stall started;
  * - `crash-during-stall`: as soon as a stall started, draw a line wider than
  *   the terminal: pi-tui's width exception stops the TUI and throws;
- * - `stop-and-linger`: after a few frames, run the cleanup and stay up.
+ * - `stop-and-linger`: after a few frames, stop drawing, write `IDLE-MARK`,
+ *   and once the parent answers `ACK-IDLE`, run the cleanup and stay up.
  * Marks (one per line in TTY_CHECK_MARKS): `stall`, `tick <ms late>` for
  * each 100 ms timer tick during a stall, `stopped`, the first line of each
  * crash-handler record (`[crash] ...`, `[exit] ...`), `blocking` (logged
@@ -82,20 +83,24 @@ const script = `
   let tickTimer = setTimeout(tick, 100);
   const render = setInterval(() => { frame += 1; tui.requestRender(); }, 20);
   let lastFrame = -1;
-  let idleSince = null;
+  let stoppedOnAck = false;
   const check = setInterval(() => {
     if (finishWhen === "stop-and-linger") {
       // Not before the Kitty negotiation is done: the parent answers the
-      // query, then waits for the push. Then stop drawing, and stop the TUI
-      // once nothing has been queued for 200 ms (the reader has caught up):
-      // the case where stop() restores cooked mode at once.
+      // query, then waits for the push. Then stop drawing and write a last
+      // marker. The parent answers ACK-IDLE once it has read it, so nothing
+      // is unread in the pty, not even in the kernel's queue: the case where
+      // stop() restores cooked mode at once.
       if (!terminal.kittyProtocolActive || frame < 5) return;
-      if (idleSince === null) { clearInterval(render); idleSince = performance.now(); }
-      if (output.backlogged) { idleSince = performance.now(); return; }
-      if (performance.now() - idleSince < 200) return;
       clearInterval(check);
-      stopTerminal();
-      mark("stopped backlogged=" + output.backlogged);
+      clearInterval(render);
+      process.stdin.on("data", (data) => {
+        if (stoppedOnAck || !String(data).includes("ACK-IDLE")) return;
+        stoppedOnAck = true;
+        stopTerminal();
+        mark("stopped backlogged=" + output.backlogged);
+      });
+      output.writeControl("\\r\\nIDLE-MARK\\r\\n");
       return;
     }
     if (finishWhen === "crash-during-stall") {
@@ -351,6 +356,9 @@ test("on a real pty, closing the window during the exit's blocking write fails i
 test.skipIf(isSandboxedProcess())("on a real pty, stopping with nothing backlogged gives cooked mode back at once, and a SIGTERM during the shutdown still runs the exit drain", async () => {
   const run = await startChild("stop-and-linger");
   try {
+    // The child's last marker is read: nothing it wrote is unread. Say so.
+    await waitFor(() => run.screen().includes("IDLE-MARK"), { message: "the child's last marker" });
+    run.child.terminal!.write("ACK-IDLE");
     await waitFor(() => has(run.marks(), "stopped"), { message: "the child's stop" });
     // The case under test: the restores went straight out.
     expect(run.marks()).toContain("stopped backlogged=false");

@@ -99,23 +99,44 @@ export function mockFetch(data: unknown, ok = true, status = 200): FetchLike {
 }
 
 /**
- * End a test's child process: SIGKILL it, then wait up to `ms` for it to
- * exit. A sandboxed agent may not send signals (kill fails with EPERM), so a
- * child a test spawns should also end on its own (its own exit deadline, or
- * EOF on a pipe or pty it reads); this never waits past `ms` either way.
+ * End a test's child process without depending on signals, which a sandboxed
+ * agent may not send (kill fails with EPERM). First close its stdin pipe, if
+ * it has one: EOF ends a child that reads it. Then, if it is still running,
+ * SIGKILL it (EPERM ignored). Each step waits up to `ms` for the exit. A
+ * child that neither reads a pipe from the test nor can be signalled should
+ * also have its own exit deadline; a pty child ends when the test closes the
+ * pty. This never waits past 2 × `ms`.
  */
-export async function reapChild(child: { kill(signal?: NodeJS.Signals): void; exited: Promise<unknown> }, ms = 2_000): Promise<void> {
+export async function reapChild(
+  child: { stdin?: unknown; kill(signal?: NodeJS.Signals): void; exited: Promise<unknown> },
+  ms = 2_000,
+): Promise<void> {
+  let exited = false;
+  child.exited.then(() => { exited = true; }, () => { exited = true; });
+  const waitForExit = async (): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([child.exited.catch(() => {}), new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const stdin = child.stdin as { end?: () => unknown } | null | undefined;
+  if (stdin && typeof stdin.end === "function") {
+    try {
+      await stdin.end();
+    } catch {
+      /* already closed */
+    }
+    await waitForExit();
+    if (exited) return;
+  }
   try {
     child.kill("SIGKILL");
   } catch {
-    /* EPERM in a sandbox: the child ends on its own */
+    /* EPERM in a sandbox: the child's own deadline ends it */
   }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    await Promise.race([child.exited, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
-  } finally {
-    clearTimeout(timer);
-  }
+  await waitForExit();
 }
 
 /**

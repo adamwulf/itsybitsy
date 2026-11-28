@@ -1,11 +1,18 @@
 /**
  * ANSI-aware line wrapping for terminal output.
  * Wraps long lines at a given visible width, preserving ANSI escape codes.
+ *
+ * The word wrap is written as resumable steps (src/cooperative.ts) so that a
+ * snapshot of a large capture can wrap it while sharing the event loop
+ * (`wordWrapLinesSteps`, SPEC §20.4 "Remote snapshots"). Every synchronous
+ * function here runs those same steps to their end at once, with a meter that
+ * never yields, so its result is what it always was.
  */
 
 import { visibleWidth, truncateToWidth } from "@mariozechner/pi-tui";
 import { stripAnsi, isCodexStatusLine, findAgyInputBox } from "../parse-state";
-import { balanceLinkRows, closeOsc8 } from "../hyperlinks";
+import { balanceLinkRowsSteps, closeOsc8 } from "../hyperlinks";
+import { NEVER_YIELD, ROW_UNITS, runSteps, STEP_UNITS, type Steps, type WorkMeter } from "../cooperative";
 
 /**
  * A "separator" line is a full-width visual divider, not prose — Claude's
@@ -97,18 +104,37 @@ function isCsiTerminator(code: number): boolean {
  * Returns an array of wrapped line segments.
  */
 export function wrapSingleLine(line: string, width: number): string[] {
+  return runSteps(wrapSingleLineSteps(line, width, NEVER_YIELD));
+}
+
+/** {@link wrapSingleLine} as resumable steps, reporting its work to `meter` (src/cooperative.ts). */
+function* wrapSingleLineSteps(line: string, width: number, meter: WorkMeter): Steps<string[]> {
   if (width <= 0) return [line];
   if (visibleWidth(line) <= width) return [line];
+  if (meter.spend(line.length)) yield;
 
   const chunks: string[] = [];
   let current = "";
   let visWidth = 0;
 
-  // Measure whole graphemes so a variation selector or joiner stays with its emoji.
-  const segments = Array.from(GRAPHEME_SEGMENTER.segment(line), part => part.segment);
+  // Measure whole graphemes so a variation selector or joiner stays with its
+  // emoji: the line's grapheme segments, gathered one step at a time.
+  const segments: string[] = [];
+  let units = 0;
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(line)) {
+    segments.push(segment);
+    if (++units >= STEP_UNITS) {
+      units = 0;
+      if (meter.spend(STEP_UNITS)) yield;
+    }
+  }
   let i = 0;
 
   while (i < segments.length) {
+    if (++units >= STEP_UNITS) {
+      units = 0;
+      if (meter.spend(STEP_UNITS)) yield;
+    }
     // Check for ANSI escape sequence: ESC [ ... terminator
     // ANSI sequences are pure ASCII, so each byte is a separate segment.
     if (segments[i] === "\x1b" && i + 1 < segments.length && segments[i + 1] === "[") {
@@ -179,6 +205,11 @@ export function wrapLines(text: string, width: number): string[] {
  * ANSI-aware: escape sequences don't count toward visible width.
  */
 export function wordWrapSingleLine(line: string, width: number): string[] {
+  return runSteps(wordWrapSingleLineSteps(line, width, NEVER_YIELD));
+}
+
+/** {@link wordWrapSingleLine} as resumable steps, reporting its work to `meter` (src/cooperative.ts). */
+function* wordWrapSingleLineSteps(line: string, width: number, meter: WorkMeter): Steps<string[]> {
   if (width <= 0) return [line];
   if (visibleWidth(line) <= width) return [line];
 
@@ -198,12 +229,19 @@ export function wordWrapSingleLine(line: string, width: number): string[] {
     // A link cut here closes before the border, so the border isn't clickable.
     return [closeOsc8(truncateToWidth(line, width - visibleWidth(borderSuffix), "")) + borderSuffix];
   }
+  if (meter.spend(line.length)) yield;
 
   const chunks: string[] = [];
-  // Split into tokens: sequences of non-space chars and individual spaces
+  // Split into tokens: sequences of non-space chars and individual spaces,
+  // over the line's code points (its own iterator, as Array.from has them).
   const tokens: string[] = [];
   let current = "";
-  for (const ch of Array.from(line)) {
+  let units = 0;
+  for (const ch of line) {
+    if (++units >= STEP_UNITS) {
+      units = 0;
+      if (meter.spend(STEP_UNITS)) yield;
+    }
     if (ch === " ") {
       if (current) { tokens.push(current); current = ""; }
       tokens.push(" ");
@@ -217,6 +255,11 @@ export function wordWrapSingleLine(line: string, width: number): string[] {
   let lineWidth = 0;
 
   for (const token of tokens) {
+    units += token.length;
+    if (units >= STEP_UNITS) {
+      if (meter.spend(units)) yield;
+      units = 0;
+    }
     const tokenW = visibleWidth(token);
 
     // Skip spaces at the start of a CONTINUATION line (after a wrap point).
@@ -243,9 +286,13 @@ export function wordWrapSingleLine(line: string, width: number): string[] {
       if (lineStr) { chunks.push(lineStr.trimEnd()); lineStr = ""; lineWidth = 0; }
       // If the word itself is wider than width, hard-wrap it
       if (tokenW > width) {
-        const hardWrapped = wrapSingleLine(token, width);
+        const hardWrapped = yield* wrapSingleLineSteps(token, width, meter);
         for (let i = 0; i < hardWrapped.length - 1; i++) {
           chunks.push(hardWrapped[i]!);
+          if (++units >= STEP_UNITS) {
+            units = 0;
+            if (meter.spend(STEP_UNITS)) yield;
+          }
         }
         lineStr = hardWrapped[hardWrapped.length - 1]!;
         lineWidth = visibleWidth(lineStr);
@@ -258,7 +305,7 @@ export function wordWrapSingleLine(line: string, width: number): string[] {
   }
   if (lineStr || chunks.length === 0) chunks.push(lineStr.trimEnd());
   // Balanced per logical line, so no row can carry a link past its own line.
-  return balanceLinkRows(chunks);
+  return yield* balanceLinkRowsSteps(chunks, meter);
 }
 
 // ── Table reflow ──────────────────────────────────────────────────────────────
@@ -295,9 +342,14 @@ function strippedTrimmed(line: string): string {
  * index, or -1 when the block is not a well-formed table.
  */
 export function matchTableBlockEnd(lines: string[], start: number): number {
+  return runSteps(matchTableBlockEndSteps(lines, start, NEVER_YIELD));
+}
+
+function* matchTableBlockEndSteps(lines: string[], start: number, meter: WorkMeter): Steps<number> {
   if (!TABLE_TOP_RE.test(strippedTrimmed(lines[start]!))) return -1;
   let sawRow = false;
   for (let i = start + 1; i < lines.length; i++) {
+    if (meter.spend(lines[i]!.length + ROW_UNITS)) yield;
     const s = strippedTrimmed(lines[i]!);
     if (TABLE_BOT_RE.test(s)) return sawRow ? i : -1;
     if (TABLE_MID_RE.test(s)) continue;
@@ -364,6 +416,10 @@ function shrinkColumnWidths(
  * one row per line).
  */
 export function reflowTable(lines: string[], width: number): string[] | null {
+  return runSteps(reflowTableSteps(lines, width, NEVER_YIELD));
+}
+
+function* reflowTableSteps(lines: string[], width: number, meter: WorkMeter): Steps<string[] | null> {
   const top = strippedTrimmed(lines[0]!);
   // Column count from the top rule's ┬ positions.
   const ncols = top.slice(1, -1).split("┬").length;
@@ -380,6 +436,7 @@ export function reflowTable(lines: string[], width: number): string[] | null {
   const groups: Group[] = [];
   let innerRules = 0;
   for (const line of lines.slice(1, -1)) {
+    if (meter.spend(line.length + ROW_UNITS)) yield;
     const s = strippedTrimmed(line);
     if (TABLE_MID_RE.test(s)) {
       if (s.slice(1, -1).split("┼").length !== ncols) return null;
@@ -417,6 +474,7 @@ export function reflowTable(lines: string[], width: number): string[] | null {
       rows.push({ kind: "rule" });
       continue;
     }
+    if (meter.spend(group.fragments.length * ncols + ROW_UNITS)) yield;
     if (mergeFragments && group.fragments.length > 1) {
       const cells = group.fragments[0]!.map((_, i) =>
         group.fragments
@@ -436,9 +494,12 @@ export function reflowTable(lines: string[], width: number): string[] | null {
   const natural: number[] = new Array(ncols).fill(1);
   for (const row of rows) {
     if (row.kind !== "cells") continue;
+    let units = ROW_UNITS;
     for (let i = 0; i < ncols; i++) {
       natural[i] = Math.max(natural[i]!, visibleWidth(row.cells[i]!));
+      units += row.cells[i]!.length;
     }
+    if (meter.spend(units)) yield;
   }
 
   // Frame overhead: indent + ncols+1 border chars + a space of padding on each
@@ -463,7 +524,11 @@ export function reflowTable(lines: string[], width: number): string[] | null {
     }
     // Word-wrap each cell to its column width; the row's height is its tallest
     // cell, and shorter cells pad with blank rows.
-    const cellLines = row.cells.map((c, i) => (c === "" ? [""] : wordWrapSingleLine(c, widths[i]!)));
+    const cellLines: string[][] = [];
+    for (let i = 0; i < row.cells.length; i++) {
+      const c = row.cells[i]!;
+      cellLines.push(c === "" ? [""] : yield* wordWrapSingleLineSteps(c, widths[i]!, meter));
+    }
     const height = Math.max(...cellLines.map((ls) => ls.length));
     for (let r = 0; r < height; r++) {
       let line = indent + "│";
@@ -472,6 +537,7 @@ export function reflowTable(lines: string[], width: number): string[] | null {
         line += " " + txt + " ".repeat(Math.max(0, widths[i]! - visibleWidth(txt))) + " │";
       }
       out.push(line);
+      if (meter.spend(line.length + ROW_UNITS)) yield;
     }
   }
   out.push(rule("└", "┴", "┘"));
@@ -655,12 +721,13 @@ function parseBorderlessCells(
  * whitespace or in the middle of a token. Light rules are recorded separately
  * and reproduced only where Codex placed them.
  */
-function matchBorderlessTableBlock(lines: string[], start: number): BorderlessTableBlock | null {
+function* matchBorderlessTableBlockSteps(lines: string[], start: number, meter: WorkMeter): Steps<BorderlessTableBlock | null> {
   if (start + 2 >= lines.length) return null;
   const layout = parseBorderlessRule(lines[start + 1]!, "━");
   if (!layout) return null;
   const header = parseBorderlessCells(lines[start]!, layout);
   if (!header) return null;
+  if (meter.spend(lines[start]!.length + lines[start + 1]!.length + ROW_UNITS)) yield;
 
   const rows = [header.cells];
   const dividerBefore = [false];
@@ -674,6 +741,7 @@ function matchBorderlessTableBlock(lines: string[], start: number): BorderlessTa
   let cursor = start + 2;
   let nextHasDivider = false;
   while (cursor < lines.length) {
+    if (meter.spend(lines[cursor]!.length + ROW_UNITS)) yield;
     if (stripAnsi(lines[cursor]!).trim().length === 0) break;
     const divider = parseBorderlessRule(lines[cursor]!, "─");
     if (divider && sameBorderlessLayout(layout, divider)) {
@@ -709,13 +777,16 @@ function matchBorderlessTableBlock(lines: string[], start: number): BorderlessTa
   };
 }
 
-function reflowBorderlessTable(block: BorderlessTableBlock, width: number): string[] | null {
+function* reflowBorderlessTableSteps(block: BorderlessTableBlock, width: number, meter: WorkMeter): Steps<string[] | null> {
   const ncols = block.layout.widths.length;
   const natural: number[] = new Array(ncols).fill(1);
   for (const row of block.rows) {
+    let units = ROW_UNITS;
     for (let i = 0; i < ncols; i++) {
       natural[i] = Math.max(natural[i]!, visibleWidth(row[i]!));
+      units += row[i]!.length;
     }
+    if (meter.spend(units)) yield;
   }
 
   // Each column has one space of padding per side; neighboring columns have a
@@ -731,8 +802,9 @@ function reflowBorderlessTable(block: BorderlessTableBlock, width: number): stri
 
   const rule = (char: "━" | "─") =>
     block.layout.indent + widths.map((cellWidth) => char.repeat(cellWidth + 2)).join("  ");
-  const renderRow = (cells: string[]): string[] => {
-    const cellLines = cells.map((cell, i) => wordWrapSingleLine(cell, widths[i]!));
+  const renderRow = function* (cells: string[]): Steps<string[]> {
+    const cellLines: string[][] = [];
+    for (let i = 0; i < cells.length; i++) cellLines.push(yield* wordWrapSingleLineSteps(cells[i]!, widths[i]!, meter));
     const height = Math.max(...cellLines.map((cell) => cell.length));
     const rendered: string[] = [];
     for (let row = 0; row < height; row++) {
@@ -749,14 +821,15 @@ function reflowBorderlessTable(block: BorderlessTableBlock, width: number): stri
         return " " + " ".repeat(left) + text + " ".repeat(extra - left + 1);
       });
       rendered.push(block.layout.indent + columns.join("  "));
+      if (meter.spend(rendered[rendered.length - 1]!.length + ROW_UNITS)) yield;
     }
     return rendered;
   };
 
-  const output = [...renderRow(block.rows[0]!), rule("━")];
+  const output = [...(yield* renderRow(block.rows[0]!)), rule("━")];
   for (let i = 1; i < block.rows.length; i++) {
     if (block.dividerBefore[i]) output.push(rule("─"));
-    output.push(...renderRow(block.rows[i]!));
+    output.push(...(yield* renderRow(block.rows[i]!)));
   }
   return output;
 }
@@ -767,21 +840,41 @@ function reflowBorderlessTable(block: BorderlessTableBlock, width: number): stri
  * borderless tables, which reflow as blocks (see the table sections above).
  */
 export function wordWrapLines(text: string, width: number): string[] {
+  return runSteps(wordWrapLinesSteps(text, width, NEVER_YIELD));
+}
+
+/** Whether every line of `block` fits `width`: `block.every(...)` as steps. */
+function* allFitSteps(block: string[], width: number, meter: WorkMeter): Steps<boolean> {
+  for (const line of block) {
+    if (meter.spend(line.length + ROW_UNITS)) yield;
+    if (visibleWidth(line) > width) return false;
+  }
+  return true;
+}
+
+/**
+ * {@link wordWrapLines} as resumable steps (src/cooperative.ts): the same
+ * rows, reporting its work to `meter` and yielding wherever it asks, so a
+ * snapshot's wrap of a large capture shares the event loop (agent-snapshot.ts).
+ */
+export function* wordWrapLinesSteps(text: string, width: number, meter: WorkMeter): Steps<string[]> {
   const lines = text.split("\n");
+  if (meter.spend(text.length)) yield;
   const result: string[] = [];
   let i = 0;
   while (i < lines.length) {
     const line = lines[i]!;
+    if (meter.spend(line.length + ROW_UNITS)) yield;
     // A borderless Codex markdown table is anchored by the segmented heavy
     // rule immediately after its header. Reflow the whole block so continuation
     // text stays inside its originating cell instead of returning to column 0.
-    const borderless = matchBorderlessTableBlock(lines, i);
+    const borderless = yield* matchBorderlessTableBlockSteps(lines, i, meter);
     if (borderless) {
       const block = lines.slice(i, borderless.end + 1);
-      if (block.every((candidate) => visibleWidth(candidate) <= width)) {
+      if (yield* allFitSteps(block, width, meter)) {
         result.push(...block);
       } else {
-        const reflowed = reflowBorderlessTable(borderless, width);
+        const reflowed = yield* reflowBorderlessTableSteps(borderless, width, meter);
         if (reflowed) {
           // Reflow is geometry-first. Parsing above already strips ANSI, so an
           // overflowing styled table becomes plain text instead of attempting
@@ -789,7 +882,7 @@ export function wordWrapLines(text: string, width: number): string[] {
           result.push(...reflowed);
         } else {
           for (const candidate of block) {
-            result.push(...wordWrapSingleLine(candidate, width));
+            result.push(...(yield* wordWrapSingleLineSteps(candidate, width, meter)));
           }
         }
       }
@@ -798,25 +891,25 @@ export function wordWrapLines(text: string, width: number): string[] {
     }
     // Cheap pre-filter: only a line containing ┌ can open a table frame.
     if (line.includes("┌")) {
-      const end = matchTableBlockEnd(lines, i);
+      const end = yield* matchTableBlockEndSteps(lines, i, meter);
       if (end > i) {
         const block = lines.slice(i, end + 1);
-        if (block.every((l) => visibleWidth(l) <= width)) {
+        if (yield* allFitSteps(block, width, meter)) {
           // The whole table fits — pass it through untouched (colors intact).
           result.push(...block);
         } else {
-          const reflowed = reflowTable(block, width);
+          const reflowed = yield* reflowTableSteps(block, width, meter);
           if (reflowed) {
             result.push(...reflowed);
           } else {
-            for (const l of block) result.push(...wordWrapSingleLine(l, width));
+            for (const l of block) result.push(...(yield* wordWrapSingleLineSteps(l, width, meter)));
           }
         }
         i = end + 1;
         continue;
       }
     }
-    result.push(...wordWrapSingleLine(line, width));
+    result.push(...(yield* wordWrapSingleLineSteps(line, width, meter)));
     i++;
   }
   return result;

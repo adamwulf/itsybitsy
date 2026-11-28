@@ -263,6 +263,7 @@ wrapper or restores its pre-sandbox process behavior. Tool authorization stays
 hook-driven and prompt-free in either case. Refresh is an unsandboxed operator
 action; agent hooks deny it. Running agents are paused before policy changes, and failed
 transitions restore the prior seal where possible or report explicit recovery.
+After restart, the resume nudge tells the agent that its sandbox permissions have been updated.
 
 ### 1.7 Archiving
 

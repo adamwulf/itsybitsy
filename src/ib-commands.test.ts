@@ -3648,6 +3648,7 @@ describe("resumeAgent (native)", () => {
     // the Stop-hook nudge attribution) — it must not look like a human send.
     const nudgePayload = nudgeCall!.find((a) => a.includes("Resume your work"))!;
     expect(nudgePayload).toContain("[sent by watchdog]:");
+    expect(nudgePayload).not.toContain("sandbox permissions");
     expect(nudgePayload.startsWith("Resume your work")).toBe(false);
   });
 
@@ -9190,11 +9191,21 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       if (cmd[0] === "/usr/bin/sandbox-exec") return makeSpawnResult("", 0);
       if (cmdStr.includes("--git-common-dir")) return makeSpawnResult(".git", 0);
       if (cmdStr.includes("tmux has-session")) return makeSpawnResult("", createdSession ? 0 : 1);
-      if (cmdStr.includes("tmux new-session")) { createdSession = true; return makeSpawnResult("", 0); }
+      if (cmdStr.includes("tmux new-session")) {
+        createdSession = true;
+        transitionEvents.push("restart");
+        return makeSpawnResult("", 0);
+      }
       if (cmdStr.includes("capture-pane")) return makeSpawnResult("Claude Code v1.0", 0);
       return makeSpawnResult("", 0);
     });
-    setSendSpawnRunner(() => makeSpawnResult("", 0));
+    setSendSpawnRunner((cmd) => {
+      if (cmd[1] === "send-keys" && cmd.includes("-l") &&
+          cmd.some(arg => arg.includes("Your sandbox permissions have been updated. Resume your work"))) {
+        transitionEvents.push("notice");
+      }
+      return makeSpawnResult("", 0);
+    });
     try {
       const result = await refreshAgentSandbox(makeAgent("sandbox-refresh-running", tempDir, "running", meta));
       expect(result.ok).toBe(true);
@@ -9206,6 +9217,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     // The pause path ran (its has-session probe fired on the kill/pause runner).
     expect(pauseCalls.some((c) => c.join(" ").includes("has-session"))).toBe(true);
     expect(transitionEvents.indexOf("pause")).toBeLessThan(transitionEvents.indexOf("policy"));
+    expect(transitionEvents.slice(transitionEvents.indexOf("policy"))).toEqual(["policy", "restart", "notice"]);
     const log = await Bun.file(join(agentDir, "agent.log")).text();
     expect(log).toContain("[sandbox refresh] re-derived from agent-type files:");
     expect(await Bun.file(join(agentDir, "resume.sh")).exists()).toBe(true);

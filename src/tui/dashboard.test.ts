@@ -14491,7 +14491,8 @@ describe("Unified peer repos in the Agents tree", () => {
       .map((name) => spyOn(agentActions as Record<string, any>, name).mockImplementation(() => undefined));
     try {
       // `c` left this list in plan Phase 8: on a remote agent it is ERRORS' "clear errors" key, as on a local one.
-      for (const key of ["t", "!", "S", "O", "N"]) {
+      // `!` and `N` left it in plan Phase 10; `w` and `G` open this machine's files and stay local.
+      for (const key of ["t", "S", "O", "w", "G"]) {
         resetNotice(dashboard);
         dashboard.handleInput(key);
         expect(dashboard.notice).toBe(REMOTE_READ_ONLY_NOTICE);
@@ -15727,7 +15728,7 @@ describe("Unified peer repos in the Agents tree", () => {
       pick("retire agent — x");
       expect(retire).toHaveBeenCalledTimes(1);
       resetNotice(dashboard);
-      pick("force kill agent — !");
+      pick("open worktree — w");
       expect(dashboard.notice).toBe(REMOTE_READ_ONLY_NOTICE);
       expect(dashboard.dialog).toBeNull();
       // Clone here is a remote-only header's key, not a remote agent's.

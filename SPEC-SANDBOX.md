@@ -1241,15 +1241,13 @@ request to the caller's own unsandboxed watchdog and waits. Queue, file names,
 atomic writes, at-most-once handling, result clipping and pruning are the spawn
 broker's. `src/lifecycle-broker.ts` adds:
 
-- **Request** — `{v:1, id, op, target, keep?}`, `op` = `retire` | `merge` |
-  `rehire`. A request that has an `op` field is a lifecycle request (except
-  `op: "ask"`, §4C.8, and `op: "send"`, §4C.9); one without is a spawn.
-  `target` must be a plain agent id (it becomes a path segment). `keep` (`ib
-  merge --keep`) is accepted for `merge` only. Any other field is rejected — in
-  particular there is no way to name a directory.
-- **Client** — `routeLifecycleThroughWatchdog`, called from the `retire`,
-  `merge` and `rehire` cases in `src/index.ts` after the target is resolved
-  (`rehire` takes the id as typed and refuses an invalid one before queuing).
+- **Request** — `{v:1, id, op, target, keep?, resolveAddress?}`, with
+  `op` set to `retire`, `merge` or `rehire`. For `merge` and `retire`,
+  `resolveAddress: true` supplies the target address as typed. The watchdog
+  must resolve it to an authorized active agent before acting. Older
+  requests identify their target by exact ID. Only `merge` accepts `keep`.
+- **Client** — The CLI attempts the watchdog route before resolving an active
+  target in the sandbox. `rehire` supplies the archived target address.
   **Only one kind of caller is routed: a worktree agent inside its own
   itsybitsy sandbox.** For every other caller it returns null and the command
   runs directly, exactly as before:
@@ -1432,9 +1430,8 @@ in place of its worktree) — each against files on disk.
    sandboxed `worktree:false` agent has no watchdog to ask (its watchdog's exit
    is pinned by a test in `src/lifecycle-broker.test.ts`), and an agent with its
    itsybitsy sandbox off has no seal (from the code; not run).
-4. `ib merge-check <child>` is not brokered. From a sandboxed worktree manager
-   its `git -C <main repo> show-ref` cannot run, so it reports `Main branch not
-   found` (from the code; not run).
+4. A worktree agent runs `ib merge-check <child>` through the Git inspection
+   operation in §4C.1. Its limits apply to the preflight.
 5. The merge-directory check is check-then-use. `<agentDir>/repo` is tested
    once with `lstat`; `mergeAgent` then uses the same path in several
    `git -C` calls over some seconds, and `AGENTDIR` is the requester's to

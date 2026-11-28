@@ -108,7 +108,7 @@ async function registeredRoots(registryHome: string, strict: boolean, worktreeRo
   }
   if (!registry || !Array.isArray(registry.repos)) throw new Error("Cannot verify caller: invalid repository registry");
   const roots = new Set<string>();
-  let deniedWorktreeRoot: string | undefined;
+  const deniedRoots: string[] = [];
   for (const entry of registry.repos) {
     if (!entry || typeof entry.path !== "string" || !isAbsolute(entry.path)) {
       throw new Error("Cannot verify caller: invalid registered repository path");
@@ -117,16 +117,38 @@ async function registeredRoots(registryHome: string, strict: boolean, worktreeRo
       roots.add(await realpath(entry.path));
     } catch (error) {
       if (!isSkippableRepoError(error)) throw error;
-      // Seatbelt can deny realpath of the exact repo root even when the agent
-      // checkout and Git admin paths are readable. Retain an exact registry
-      // match to the root of the canonical checkout for the Git proof only.
       const code = (error as NodeJS.ErrnoException).code;
-      if (entry.path === worktreeRoot && (code === "EPERM" || code === "EACCES")) {
-        deniedWorktreeRoot = worktreeRoot;
-      } else if (strict) logCallerSkip(entry.path, error);
+      if (worktreeRoot && (code === "EPERM" || code === "EACCES")) deniedRoots.push(entry.path);
+      if (strict) logCallerSkip(entry.path, error);
     }
   }
+  // Seatbelt can deny realpath of the parent while the checkout and Git admin
+  // paths are readable. Retain an independently matched registration for the
+  // Git proof only, without adding denied roots to the ancestry search.
+  const deniedWorktreeRoot = worktreeRoot && !roots.has(worktreeRoot) &&
+    await matchesDeniedRegistryRoot(worktreeRoot, deniedRoots) ? worktreeRoot : undefined;
   return { roots: [...roots], deniedWorktreeRoot };
+}
+
+/** Follow registration aliases with metadata-only directory identity. */
+export async function directoryIdentity(path: string): Promise<string | undefined> {
+  try {
+    const dir = await stat(path, { bigint: true });
+    if (dir.isDirectory()) return `${dir.dev}:${dir.ino}`;
+  } catch (error) {
+    if (!isSkippableRepoError(error) && (error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
+  }
+}
+
+async function matchesDeniedRegistryRoot(worktreeRoot: string, deniedRoots: string[]): Promise<boolean> {
+  if (deniedRoots.includes(worktreeRoot)) return true;
+  if (!deniedRoots.length) return false;
+  const identity = await directoryIdentity(worktreeRoot);
+  if (!identity) return false;
+  for (const path of deniedRoots) {
+    if (await directoryIdentity(path) === identity) return true;
+  }
+  return false;
 }
 
 /**
@@ -289,6 +311,11 @@ export async function resolveNoWorktreeCaller(
       return deps.includeVerifiedWorktree ? worktree : null;
     }
   }
+  // A launch/session hint cannot repair a failed worktree proof. The raw cwd
+  // is only a reason to require stronger evidence if it could not resolve.
+  const unverifiedWorktree = deps.includeVerifiedWorktree &&
+    (worktreeRoot !== undefined || (canonicalCwd === null && runtimeNames.matchWorktreeCaller(cwd) !== null));
+  const worktreeVerificationError = "Cannot verify worktree caller: no registered Git worktree or verified process ancestry";
   for (const repoPath of roots) {
     const agentsDir = runtimeNames.agentsDir(repoPath);
     const entries = await readdir(agentsDir, { withFileTypes: true }).catch((error) => {
@@ -312,7 +339,10 @@ export async function resolveNoWorktreeCaller(
       candidates.push({ meta, agentDir, repoPath });
     }
   }
-  if (!candidates.length) return null;
+  if (!candidates.length) {
+    if (unverifiedWorktree) throw new Error(worktreeVerificationError);
+    return null;
+  }
 
   const readParents = deps.readParents ?? readParentPids;
   const identityCurrent = deps.identityCurrent ?? processIdentityCurrent;
@@ -321,6 +351,7 @@ export async function resolveNoWorktreeCaller(
   try {
     before = deps.dashboardAncestry ?? ancestorPids(pid, readParents());
   } catch (error) {
+    if (unverifiedWorktree) throw new Error(worktreeVerificationError, { cause: error });
     if (!deps.allowSessionFallback) throw error;
     const matches = candidates.filter(matchesLiveLaunch);
     if (matches.length === 1) return matches[0]!;
@@ -332,7 +363,10 @@ export async function resolveNoWorktreeCaller(
     const cliPid = Number(rawPid);
     return cliPid > 1 && Number.isSafeInteger(cliPid) && before.has(cliPid);
   });
-  if (!matches.length) return null;
+  if (!matches.length) {
+    if (unverifiedWorktree) throw new Error(worktreeVerificationError);
+    return null;
+  }
   if (matches.length !== 1) throw new Error("Cannot verify no-worktree caller: ambiguous agent records");
   const caller = matches[0]!;
   const cliPid = Number(caller.meta.claude_pid);

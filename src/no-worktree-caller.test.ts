@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fsPromises from "fs/promises";
-import { chmod, mkdtemp, mkdir, realpath, rm } from "fs/promises";
+import { chmod, mkdtemp, mkdir, realpath, rm, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { remoteStartDenialAtStartup } from "./peers/remote-start-caller";
@@ -138,38 +138,52 @@ describe("trusted no-worktree caller attribution", () => {
     // it does not grant spawn permission to a worker.
   });
 
-  test.each(["verified worktree", "mismatched backlink", "unregistered checkout"])("worktree lookup with an inaccessible repo root: %s", async (checkout) => {
+  test.each([
+    "verified worktree", "registered alias", "unverifiable alias", "mismatched backlink", "unregistered checkout",
+  ])("worktree lookup with an inaccessible repo root: %s", async (checkout) => {
     const other = join(repo, "other");
     await record(other, "unrelated-shared-agent");
     const { cwd, gitDir } = await worktree();
     const nestedCwd = join(cwd, "src");
     await mkdir(nestedCwd);
+    const registeredRoot = checkout.endsWith("alias") ? join(repo, "repo-alias") : repo;
+    if (registeredRoot !== repo) await symlink(repo, registeredRoot);
     await Bun.write(join(repo, "home", ".itsybitsy", "repos.json"), JSON.stringify({
-      repos: (checkout === "unregistered checkout" ? [other] : [repo, other]).map(path => ({ path })),
+      repos: (checkout === "unregistered checkout" ? [other] : [registeredRoot, other]).map(path => ({ path })),
     }));
     if (checkout === "mismatched backlink") {
       const { cwd: wrongCwd } = await worktree(repo, "wrong-agent");
       await Bun.write(join(gitDir, "gitdir"), `${join(wrongCwd, ".git")}\n`);
     }
+    const denial = () => Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
     const original = fsPromises.realpath;
     const probe = spyOn(fsPromises, "realpath").mockImplementation((async (path: string) => {
-      if (path === repo) throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+      if (path === registeredRoot) throw denial();
       return original(path);
     }) as typeof original);
+    const stat = fsPromises.stat;
+    const metadataProbe = checkout === "unverifiable alias" ? spyOn(fsPromises, "stat").mockImplementation((async (...args: Parameters<typeof stat>) => {
+      if (args[0] === registeredRoot) throw denial();
+      return stat(...args);
+    }) as typeof stat) : undefined;
     try {
       const lookup = {
         ...deps(), includeVerifiedWorktree: true,
         readParents: () => { throw new Error("EPERM: posix_spawn /bin/ps"); },
       };
-      if (checkout === "verified worktree") {
+      if (checkout === "verified worktree" || checkout === "registered alias") {
         await expect(resolveNoWorktreeCaller(nestedCwd, lookup)).resolves.toMatchObject({
           repoPath: repo, agentDir: join(cwd, ".."), meta: { id: "worktree-manager" },
         });
-        expect(probe).toHaveBeenCalledWith(repo);
+        expect(probe).toHaveBeenCalledWith(registeredRoot);
       } else {
-        await expect(resolveNoWorktreeCaller(nestedCwd, lookup)).rejects.toThrow("EPERM: posix_spawn /bin/ps");
+        await expect(resolveNoWorktreeCaller(nestedCwd, lookup)).rejects.toThrow("no registered Git worktree or verified process ancestry");
+        await expect(resolveNoWorktreeCaller(nestedCwd, { ...lookup, readParents: parents })).resolves.toMatchObject({
+          repoPath: other, meta: { id: "unrelated-shared-agent" },
+        });
       }
     } finally {
+      metadataProbe?.mockRestore();
       probe.mockRestore();
     }
   });

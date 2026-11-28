@@ -348,8 +348,8 @@ describe("CLI routing cannot reach a live agent", () => {
   });
 
   test.each([
-    { damage: "mismatched backlink", error: "this shell is not inside a registered agent" },
-    { damage: "unregistered checkout", error: "this shell is not inside a registered agent" },
+    { damage: "mismatched backlink", error: "no registered Git worktree or verified process ancestry" },
+    { damage: "unregistered checkout", error: "no registered Git worktree or verified process ancestry" },
     { damage: "conflicting launch hint", error: "checkout conflicts with the agent launch directory" },
   ])("an unreadable repo root with $damage gives new-agent no watchdog authority", async ({ damage, error }) => {
     if (damage === "mismatched backlink") {
@@ -371,6 +371,33 @@ describe("CLI routing cannot reach a live agent", () => {
     expect(calls).toEqual([]);
     expect(await queueEntries(caller)).toEqual([]);
     expect(await queueEntries(peer)).toEqual([]);
+  });
+
+  test.each([
+    { hint: "IB_AGENT_DIR", denyRoot: true },
+    { hint: "CODEX_THREAD_ID", denyRoot: true },
+    { hint: "IB_AGENT_DIR", denyRoot: false },
+  ])("ps denial from an unverified worktree cannot select a different live watchdog with $hint (root denied=$denyRoot)", async ({ hint, denyRoot }) => {
+    const otherRepo = await cli.addRepo("other-repo");
+    const session = crypto.randomUUID();
+    const alternate = await cli.addAgent(otherRepo, "agent-alternate", {
+      model: "codex:test", codex_session_id: session, canSpawnChildren: true,
+      claude_pid: String(process.pid), claude_pid_epoch: Math.floor(Date.now() / 1000),
+    });
+    await Bun.write(join(repo, ".git", "worktrees", caller.id, "gitdir"), `${join(peer.sessionCwd, ".git")}\n`);
+    const deps = fakeWatchdogDeps(calls, otherRepo);
+    const result = await withFixtureWatchdog(alternate, deps, () => withFixtureWatchdog(caller, deps, () =>
+      cli.run(["new-agent", "must not spawn"], {
+        cwd: caller.sessionCwd, sandboxed: true, deniedRepoRoot: denyRoot ? repo : undefined, ancestry: deniedProcessProbe,
+        env: { [hint]: hint === "IB_AGENT_DIR" ? alternate.agentDir : session },
+      })));
+
+    expect(result).toMatchObject({ exitCode: 1, actions: [] });
+    expect(result.stderr).toContain("no registered Git worktree or verified process ancestry");
+    expect(result.stderr).toContain("fixture denied ps");
+    expect(calls).toEqual([]);
+    expect(await queueEntries(caller)).toEqual([]);
+    expect(await queueEntries(alternate)).toEqual([]);
   });
 
   const directRoutes: { args: string[]; action: CliActionName }[] = [

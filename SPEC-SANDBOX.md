@@ -1112,14 +1112,20 @@ tmux-socket access from the requester.
   The FULL prompt text is inside the JSON: the sandbox reads any `-f` file, and
   the unsandboxed watchdog never reads a path on the agent's behalf. Any other
   field (`model`, `repo`, `spawnedBy`, `_trustedCaller`, ...) is rejected.
-  `--repo` and `--spawned-by*` are refused client-side inside a sandbox.
+  Inside a sandbox the CLI refuses `--repo`. Explicit flags cannot override
+  the spawner. `--spawned-by` may match the verified caller's ID as an
+  assertion. The watchdog derives the requester and its repo from the queue
+  it serves.
 - **Client** — `requestSpawnViaWatchdog`. It identifies the caller
   (`resolveCallerAgentContext`) and refuses `--model` and oversize prompts. If
-  Seatbelt denies `realpath` of the repo root, an exact account registry match
-  for the canonical checkout's repo prefix can still select its own watchdog.
+  Seatbelt denies `realpath` of a registered repo root, the CLI can match the
+  canonical checkout's repo prefix against the account registry by path or
+  verify a registered alias by directory identity.
   The CLI requires matching worktree metadata and Git's reciprocal pointers.
-  A conflicting launch directory hint fails verification. The client then
-  checks `hasLiveWatchdog(agentDir)` (a fresh `meta.transient.json` heartbeat,
+  A conflicting launch directory hint fails verification. From an apparent
+  worktree checkout with failed Git or registration proof, the client requires
+  independently verified process ancestry and refuses hint-only attribution.
+  The client then checks `hasLiveWatchdog(agentDir)` (a fresh `meta.transient.json` heartbeat,
   under 15s old, with a live `watchdog_pid`) and, if the watchdog is not live,
   FAILS AT ONCE with a clear message instead of waiting. Otherwise it writes the
   request and polls for the result, giving up after **30 seconds**

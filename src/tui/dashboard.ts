@@ -4975,7 +4975,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   // quitDashboard below, in its order. The async rest (Telegram, peers, the
   // coordinator release) is skipped, as it was when Bun killed the process.
   crashHandlers.setRestoreTerminal(() => {
-    setWatchRunning(false);
+    // Warnings keep going to watch.log until the exit drain is done (below).
     agentActions.killActiveDiffProc();
     stopTerminal();
     terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J\x1b[H");
@@ -4994,8 +4994,9 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     quitting = true;
     // The [exit] line process.exit(0) writes below says this was a quit.
     crashHandlers.noteQuit(pauseRepoCoordinators ? "Ctrl+C" : "ib bounce");
-    // Re-enable stderr-bound warnings — TUI is going down.
-    setWatchRunning(false);
+    // Warnings stay on watch.log through the whole shutdown: stderr is this
+    // terminal, which may not be reading, and a direct write there could
+    // block before the exit drain. The flag clears after the drain (below).
     agentActions.killActiveDiffProc();
     dashboard.stopPolling();
     watcher.stop();
@@ -5139,14 +5140,16 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
   // Re-assert on exit in case anything inside the session re-enabled mouse mode.
   process.on("exit", () => {
-    setWatchRunning(false);
     terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
   });
   // The exit drain: the only terminal write that may block, so the last
-  // "exit" listener. It runs after the [exit] record (watch-crash.ts),
-  // terminal-cleanup's restores and the mouse-off above, all of them after
-  // the quit's shutdown or the [crash] record (SPEC §8.16).
+  // terminal "exit" listener. It runs after the [exit] record
+  // (watch-crash.ts), terminal-cleanup's restores and the mouse-off above,
+  // all of them after the quit's shutdown or the [crash] record (SPEC §8.16).
   installExitDrain(terminalOutput);
+  // Only now may warnings go to stderr again: until the drain is done, stderr
+  // is a terminal that may not be reading (SPEC §8.16).
+  process.on("exit", () => setWatchRunning(false));
   // A crash's text goes to stderr. When stderr is this same terminal, queue
   // it behind the restores instead: a direct write could block before
   // [exit] or land inside a part-written escape sequence. bounce.sh tees

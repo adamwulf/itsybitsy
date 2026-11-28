@@ -73,6 +73,7 @@ export const SPAWN_RESULT_DIRNAME = "spawn-results";
 /** How long a sandboxed `ib new-agent` waits for its watchdog before giving up. */
 export const SPAWN_CLIENT_TIMEOUT_MS = 30_000;
 export const SPAWN_RESULT_POLL_MS = 200;
+const FINAL_LOOKUP_MS = 150;
 /** Largest prompt accepted in a request (the whole prompt travels in the JSON). */
 export const SPAWN_MAX_PROMPT_BYTES = 1024 * 1024;
 /** Cap on stdout/stderr text relayed back to the client. */
@@ -236,7 +237,11 @@ export async function submitWatchdogRequest(
     return result;
   };
   while (!deps.signal?.aborted) {
-    const result = await readResult(deadline - now(), deps.signal);
+    // A claim may have landed before the deadline while the caller slept. Give
+    // the lookup a chance to observe it and start the separate transfer window.
+    const remaining = deadline - now();
+    const budget = awaitingClaim && remaining <= 0 ? FINAL_LOOKUP_MS : remaining;
+    const result = await readResult(budget, deps.signal);
     if (result && !deps.signal?.aborted) return consume(result);
     if (deps.signal?.aborted) break;
     if (!awaitingClaim && deps.readProgress) {
@@ -262,7 +267,7 @@ export async function submitWatchdogRequest(
   try { stillQueued = await withdrawPublishedRequest(requestFile, join(spawnRequestDir(agentDir), `${request.id}@${process.pid}-0.json.withdrawn`)); }
   catch (err) { deps.onUncertain?.(); return brokerFail(`outcome unknown — check the recipient (could not withdraw request: ${err})`); }
   if (!stillQueued && !deps.signal?.aborted) {
-    const result = await readResult(150, deps.signal);
+    const result = await readResult(FINAL_LOOKUP_MS, deps.signal);
     if (result && !deps.signal?.aborted) return consume(result);
     if (resultDiagnostic && !deps.signal?.aborted) return brokerFail(`outcome unknown — check the recipient (${resultDiagnostic})`);
   }

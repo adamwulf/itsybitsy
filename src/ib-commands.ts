@@ -6520,8 +6520,8 @@ async function readCallerMetaFromCwd(cwd: string, options?: CallerLookupOptions)
   }
 
   // The resolver skips process inspection for a verified Git agent worktree.
-  // CLI spawning takes that verified record directly; other consumers retain
-  // their structural metadata fallback.
+  // Sandboxed CLI spawning takes that verified record directly. Direct spawn
+  // gates and other consumers retain their structural metadata fallback.
   const noWorktreeCaller = await (
     noWorktreeCallerResolverOverride ?? resolveNoWorktreeCaller
   )(cwd, options);

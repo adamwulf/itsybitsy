@@ -42,10 +42,11 @@ export async function localCliActor(cwd = process.cwd(), options: { forSpawn?: b
   let caller: ResolvedCallerContext | null;
   try {
     // A sandboxed spawn only selects the watchdog. It verifies the requester and spawn permission.
-    const allowSessionFallback = !options.forSpawn || isSandboxedProcess();
+    const sandboxedSpawn = options.forSpawn === true && isSandboxedProcess();
     caller = await resolveCallerAgentContext(cwd, {
-      includeWorktreePids: true, allowSessionFallback, includeVerifiedWorktree: options.forSpawn,
-      worktreeLaunchDir: options.forSpawn ? process.env.IB_AGENT_DIR : undefined,
+      includeWorktreePids: true, allowSessionFallback: !options.forSpawn || sandboxedSpawn,
+      includeVerifiedWorktree: sandboxedSpawn,
+      worktreeLaunchDir: sandboxedSpawn ? process.env.IB_AGENT_DIR : undefined,
     });
   } catch (error) {
     if (options.forSpawn) throw error;

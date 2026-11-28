@@ -337,6 +337,16 @@ describe("CLI routing cannot reach a live agent", () => {
     expect(await snapshot(live.root)).toEqual(liveBefore);
   });
 
+  test("a direct spawn keeps its agent attribution when the Git backlink is unavailable", async () => {
+    await rm(join(repo, ".git", "worktrees", caller.id, "gitdir"));
+    const result = await cli.run(["new-agent", "direct task"], {
+      cwd: caller.sessionCwd, actions: { newAgent: "record" },
+    });
+    expect(result).toMatchObject({ exitCode: 0, actions: [
+      { name: "newAgent", args: [repo, "direct task", { _trustedCaller: { agentDir: caller.agentDir } }] },
+    ] });
+  });
+
   test.each([
     { damage: "mismatched backlink", error: "this shell is not inside a registered agent" },
     { damage: "unregistered checkout", error: "this shell is not inside a registered agent" },

@@ -870,8 +870,11 @@ Required in the baseline:
   watchdog. The caller supplies an agent address and display options. The
   watchdog verifies the requester, finds the target among registered agents,
   and returns its terminal output or agent log. This lets a manager inspect
-  another repo's agent without filesystem access to that repo. Sandboxed
-  sends use their own broker (§4C.9).
+  another repo's agent without filesystem access to that repo. A tmux capture
+  is limited to 8 MiB. If it exceeds that limit, the caller can retry with
+  fewer lines. If the pane is unavailable, the watchdog reads up to the last
+  1 MiB of the agent log and reports truncation. Brokered `--follow` requests
+  fresh snapshots until Ctrl+C. Sandboxed sends use their own broker (§4C.9).
 - **`ib new-agent` from a sandboxed manager** needs parent-repo `.itsybitsy/`
   mkdir + `.claude/settings.local.json` write — exactly what
   `deriveCodexParentRepoRoots` grants codex today (`ib-commands.ts:4708-4724`).

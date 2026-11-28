@@ -8,7 +8,7 @@ The `ib` binary replaces the bash prototype ("ittybitty"). Per-repo state lives 
 
 Most agent frameworks wrap a model API and invent a new runtime around it. itsybitsy goes the other way: it composes tools that already work, and it keeps every part inspectable.
 
-- **Real CLIs, not API wrappers.** An agent is a normal interactive `claude` (or `codex`) session — the same program you run by hand, with the same tools, UI, and hooks. There is no special "agent mode". You can watch any agent's terminal (`ib look <id>`), attach to it (`ib look <id> --follow`), and simply type to it.
+- **Interactive CLI sessions.** An agent runs the same `claude` or `codex` you use by hand. Use `ib look <id>` to read its output or `ib send <id> "message"` to send it input. From your terminal, `ib look <id> --follow` attaches read-only to tmux (Ctrl+b d to detach). From a worktree agent, the same command follows watchdog snapshots (Ctrl+C to stop).
 - **tmux is the runtime.** Every agent lives in its own detached tmux session. Agents keep working when the dashboard is closed. There is no daemon: if `tmux ls` shows the session, the agent exists.
 - **git worktrees are the isolation.** Each agent works on its own branch (`agent/<id>`) in its own worktree. Agents cannot trample your checkout or each other. To review an agent, run `ib diff`; to integrate it, run `ib merge`. It is plain git underneath, and the commit history stays intact.
 - **Plain files are the state.** Everything about an agent lives in `.itsybitsy/agents/<id>/` inside the repo: `meta.json`, `prompt.txt`, scripts, logs. No database, no server. The dashboard reads these files directly, and so can you.

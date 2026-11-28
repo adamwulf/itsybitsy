@@ -51,7 +51,7 @@ import { MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT } f
 import { footerHints, footerShows, rowAllowsKey } from "./action-table";
 import { remoteAgentHandle } from "./agent-handle";
 import { remoteRowAccess } from "./row-access";
-import { BOLD, DIM, GREEN, ITALIC, RED, RESET, REVERSE, YELLOW } from "./colors";
+import { BOLD, DIM, DIM_GRAY, GREEN, ITALIC, RED, RESET, REVERSE, YELLOW } from "./colors";
 import { setSandboxedProcessOverride } from "../sandbox-detect";
 import { getStateColors } from "./color-scheme";
 import * as settings from "../config";
@@ -11783,10 +11783,11 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(service.fetchAgentPrompt.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
       dashboard.infoPanel.displayHeight = 20;
       const info = dashboard.infoPanel.render(60).map((r) => stripAnsi(r).trimEnd()).filter((r) => r !== "");
-      // The local panel's fields, under the Machine line.
+      // The local panel's fields, under the Machine line: the lights and Git
+      // Status from the agent's probe, Sandbox and Paths from the snapshot.
       expect(info).toEqual([
         "Machine: Laptop B · connected",
-        "● Codex", "● Watchdog", "● Tmux", "● Git Status",
+        "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 0 commits)",
         "Type: worker",
         "Sandbox: disabled",
         "Paths: runtime roots only",
@@ -11877,6 +11878,257 @@ describe("Unified peer repos in the Agents tree", () => {
       running.mockRestore();
       dashboard.stopPolling();
     }
+  });
+
+  // Plan Phase 9: a remote agent's info panel shows its lights and Git Status
+  // from its machine's `agent-probe`, polled only while the agent is selected
+  // and its info panel shows it.
+  describe("a remote agent's info-panel probe", () => {
+    const cleanups: (() => void)[] = [];
+    afterEach(() => {
+      for (const cleanup of cleanups.splice(0)) cleanup();
+    });
+
+    /** setup() with polling running and the probe's interval held: `tick()` runs it, `timers` lists the live ones. */
+    function setupProbe() {
+      const { dashboard, service, local } = setup();
+      const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+      const timers = new Set<{ ms: number; tick: () => void }>();
+      (dashboard as any).remoteInfoProbe.every = (ms: number, tick: () => void) => {
+        const timer = { ms, tick };
+        timers.add(timer);
+        return () => timers.delete(timer);
+      };
+      cleanups.push(() => {
+        running.mockRestore();
+        dashboard.stopPolling();
+      });
+      const tick = () => {
+        for (const timer of [...timers]) timer.tick();
+      };
+      return { dashboard, service, local, timers, tick };
+    }
+    /** The probes sent for `id` so far. */
+    const probes = (service: FakePeerService, id = "worker-abc") => service.fetchAgentProbe.mock.calls.filter((call) => call[2] === id).length;
+    /** Let every queued read finish. */
+    const settle = () => Bun.sleep(1);
+    const probeWith = (head: string, lights = { cli: true, watchdog: false, tmux: true }) =>
+      ({ lights, git: { cleanliness: "dirty" as const, head, commits: 1 } });
+    /** The CLI, Watchdog, Tmux and Git Status lines as the panel draws them, each with its light's color. */
+    const lights = (dashboard: DashboardComponent) => {
+      dashboard.infoPanel.displayHeight = 20;
+      const colors: [string, string][] = [[GREEN, "green"], [RED, "red"], [YELLOW, "yellow"], [DIM_GRAY, "grey"]];
+      return dashboard.infoPanel.render(60).slice(1, 5)
+        .map((line) => `${colors.find(([code]) => line.startsWith(`${code}●`))?.[1]} ${stripAnsi(line).trimEnd()}`);
+    };
+    const GREY = ["grey ● Codex", "grey ● Watchdog", "grey ● Tmux", "grey ● Git Status"];
+    const LIT = ["green ● Codex", "green ● Watchdog", "green ● Tmux", "green ● Git Status (abc1234, 0 commits)"];
+    /** Press k until the selection is no longer a remote agent. */
+    const leaveRemoteAgents = (dashboard: DashboardComponent) => {
+      for (let i = 0; i < 30 && dashboard.agentTree.selectedRemote?.kind === "remote-agent"; i++) dashboard.handleInput("k");
+      expect(dashboard.agentTree.selectedRemote?.kind).not.toBe("remote-agent");
+    };
+
+    test("selecting a remote agent probes at once and then every 3 s, and the panel shows each answer; moving off stops it", async () => {
+      const { dashboard, service, timers, tick } = setupProbe();
+      const counter = countingTui();
+      dashboard.setTui(counter.tui);
+      selectByKey(dashboard, WORKER_KEY);
+      expect(lights(dashboard)).toEqual(GREY);
+      // At once: no tick has run.
+      await waitFor(() => probes(service) === 1);
+      expect(service.fetchAgentProbe.mock.calls.at(-1)).toEqual([PEER_B, "itsybitsy", "worker-abc"]);
+      expect([...timers].map((timer) => timer.ms)).toEqual([3000]);
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      expect(lights(dashboard)).toEqual(LIT);
+      // Each tick probes again. The same answer changes nothing and draws nothing.
+      const shown = dashboard.infoPanel.remoteProbe;
+      await settle();
+      const renders = counter.renders();
+      tick();
+      await waitFor(() => probes(service) === 2);
+      await settle();
+      expect(dashboard.infoPanel.remoteProbe).toBe(shown);
+      expect(counter.renders()).toBe(renders);
+      // A changed one is drawn.
+      service.fetchAgentProbe.mockImplementationOnce(async () => probeWith("fed4321"));
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe?.git.head === "fed4321");
+      expect(counter.renders()).toBeGreaterThan(renders);
+      expect(lights(dashboard)).toEqual(["green ● Codex", "red ● Watchdog", "green ● Tmux", "yellow ● Git Status (fed4321, 1 commit)"]);
+      expect(probes(service)).toBe(3);
+      // Moving to the manager probes it instead, its lights grey until it answers.
+      dashboard.handleInput("k");
+      expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
+      expect(dashboard.infoPanel.remoteProbe).toBeNull();
+      expect(stripAnsi(dashboard.infoPanel.render(60)[1]!)).toBe("● Claude");
+      const managerProbes = probes(service, "manager-def");
+      await waitFor(() => probes(service, "manager-def") === managerProbes + 1);
+      tick();
+      await settle();
+      expect(probes(service)).toBe(3);
+      // Off the remote agents: no timer, and nothing probed.
+      leaveRemoteAgents(dashboard);
+      expect(timers.size).toBe(0);
+      expect(dashboard.infoPanel.remoteProbe).toBeNull();
+      const total = service.fetchAgentProbe.mock.calls.length;
+      tick();
+      await settle();
+      expect(service.fetchAgentProbe.mock.calls.length).toBe(total);
+    });
+
+    test("a dialog pauses it, also a probe already waiting in the agent's queue, and closing the dialog probes at once", async () => {
+      const { dashboard, service, timers, tick } = setupProbe();
+      // The worker's AGENT LOG read, which its selection starts, is held: the probe waits behind it.
+      const gate = Promise.withResolvers<void>();
+      service.fetchAgentLog.mockImplementation(async (_peerId, _repo, id, file, window) => {
+        if (id === "worker-abc") await gate.promise;
+        return { size: 100, window: window && { lines: [`${file} of ${id}`], fileSize: 100, atTop: true, isPlaceholder: false, fileState: null } };
+      });
+      selectByKey(dashboard, WORKER_KEY);
+      await settle();
+      expect(probes(service)).toBe(0);
+      dashboard.handleInput("?");
+      expect(dashboard.dialog).not.toBeNull();
+      expect(timers.size).toBe(0);
+      // The queued probe starts under the dialog: its start check stops it.
+      gate.resolve();
+      await settle();
+      tick();
+      await settle();
+      expect(probes(service)).toBe(0);
+      expect(dashboard.infoPanel.remoteProbe).toBeNull();
+      dashboard.handleInput("\x1b");
+      expect(dashboard.dialog).toBeNull();
+      expect(timers.size).toBe(1);
+      await waitFor(() => probes(service) === 1);
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      expect(lights(dashboard)).toEqual(LIT);
+    });
+
+    test("an info panel the sidebar did not draw is not probed, and showing it again probes; TREE, where it takes the whole sidebar, still probes", async () => {
+      const { dashboard, service, tick } = setupProbe();
+      /** Wait for the `n`th probe and its answer, so the next tick is not held by the in-flight guard. */
+      const probed = async (n: number) => {
+        await waitFor(() => probes(service) === n);
+        await settle();
+      };
+      selectByKey(dashboard, WORKER_KEY);
+      await probed(1);
+      // An Info section of 0 rows. At a legal terminal size the sidebar
+      // always keeps one row for it (MAX_TREE_HEIGHT), so its heights are forced here.
+      const heights = spyOn(dashboard.sidebar, "clampedHeights").mockReturnValue({
+        base: { treeHeight: 40, infoHeight: 0, coordinatorHeight: 0 }, offsets: { tree: 0, info: 0, coordinator: 0 },
+      });
+      try {
+        expect(stripAnsi(dashboard.render(WIDTH).join("\n"))).not.toContain("Info");
+        expect(dashboard.sidebar.infoPanelDrawn).toBe(false);
+        tick();
+        await settle();
+        expect(probes(service)).toBe(1);
+      } finally {
+        heights.mockRestore();
+      }
+      // Shown again: the next tick probes.
+      expect(stripAnsi(dashboard.render(WIDTH).join("\n"))).toContain("Info");
+      tick();
+      await probed(2);
+      // A terminal too small draws no sidebar at all.
+      dashboard.render(MIN_TERMINAL_WIDTH - 1);
+      tick();
+      await settle();
+      expect(probes(service)).toBe(2);
+      dashboard.render(WIDTH);
+      tick();
+      await probed(3);
+      // TREE: the expanded tree in the main area, the info panel the whole sidebar.
+      dashboard.jumpToMode("TREE");
+      const screen = stripAnsi(dashboard.render(WIDTH).join("\n"));
+      expect(screen).toContain("Info");
+      expect(screen).toContain("Machine: Laptop B");
+      tick();
+      await probed(4);
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+      expect(dashboard.rightPane.mode).toBe("TREE");
+    });
+
+    test("a denied caller decision sends no probe", async () => {
+      const { dashboard, service, timers, tick } = setupProbe();
+      service.remoteStartDenial = "the human caller check failed";
+      selectByKey(dashboard, WORKER_KEY);
+      await settle();
+      tick();
+      await settle();
+      expect(timers.size).toBe(0);
+      expect(service.fetchAgentProbe).not.toHaveBeenCalled();
+      expect(lights(dashboard)).toEqual(GREY);
+    });
+
+    test("a busy probe keeps the lights as they are and the next tick reads; a failed one turns them grey and the next tick reads", async () => {
+      const { dashboard, service, tick } = setupProbe();
+      selectByKey(dashboard, WORKER_KEY);
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      const shown = dashboard.infoPanel.remoteProbe;
+      // Busy: skipped, not failed.
+      service.fetchAgentProbe.mockImplementationOnce(async () => { throw new PeerBusyReply("busy, try again"); });
+      tick();
+      await waitFor(() => probes(service) === 2);
+      await settle();
+      expect(dashboard.infoPanel.remoteProbe).toBe(shown);
+      expect(lights(dashboard)).toEqual(LIT);
+      service.fetchAgentProbe.mockImplementationOnce(async () => probeWith("fed4321"));
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe?.git.head === "fed4321");
+      // Failed: unknown, grey, as after a failed local git probe.
+      service.fetchAgentProbe.mockImplementationOnce(async () => { throw new Error("Machine is disconnected"); });
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe === null);
+      expect(lights(dashboard)).toEqual(GREY);
+      expect(stripAnsi(dashboard.render(WIDTH).join("\n"))).not.toContain("disconnected");
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      expect(lights(dashboard)).toEqual(LIT);
+      expect(probes(service)).toBe(5);
+    });
+
+    test("an answer that arrives after another row is selected is dropped", async () => {
+      const { dashboard, service } = setupProbe();
+      const held = Promise.withResolvers<ReturnType<typeof probeWith>>();
+      service.fetchAgentProbe.mockImplementation(async (_peerId, _repo, id) => id === "worker-abc" ? held.promise : probeWith("abc1234", { cli: true, watchdog: true, tmux: true }));
+      selectByKey(dashboard, WORKER_KEY);
+      await waitFor(() => probes(service) === 1);
+      dashboard.handleInput("k");
+      expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      held.resolve(probeWith("dead111"));
+      await settle();
+      expect(dashboard.infoPanel.remoteProbe?.git.head).toBe("abc1234");
+      // On a local row too.
+      leaveRemoteAgents(dashboard);
+      expect(dashboard.infoPanel.remoteProbe).toBeNull();
+    });
+
+    test("the rendered remote panel shows every field of the local panel", async () => {
+      const { dashboard, service } = setupProbe();
+      const [b, ...rest] = links();
+      service.set({ links: [{ ...b!, agents: b!.agents!.map((agent) => agent.id === "worker-abc"
+        ? { ...agent, summary: "Builds the parser", sandbox: "enabled" as const, paths: { allowRead: ["/data"], allowWrite: [], deny: ["/secrets", "/keys"] } }
+        : agent) }, ...rest] });
+      service.fetchAgentProbe.mockImplementation(async () => ({ lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "dirty", head: "abc1234", commits: 1 } }));
+      selectByKey(dashboard, WORKER_KEY);
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      // The sidebar's Info section, as the dashboard draws it: each row's part left of the seam.
+      const info = dashboard.render(WIDTH).map((line) => stripAnsi(line).split("│")[0]!.trimEnd());
+      const start = info.findIndex((line) => line.startsWith("Machine:"));
+      expect(info.slice(start, start + 15)).toEqual([
+        "Machine: Laptop B · connected",
+        "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 1 commit)",
+        "Type: worker", "Sandbox: enabled", "Paths ro: /data", "Paths deny: /secrets, /keys",
+        "Full id: laptop-b/itsybitsy/worker-abc", "abc-nick (id: worker-abc)",
+        "Model: codex:gpt-5-codex", "Summary:", "Builds the parser", "",
+      ]);
+      expect(lights(dashboard)).toEqual(["green ● Codex", "red ● Watchdog", "green ● Tmux", "yellow ● Git Status (abc1234, 1 commit)"]);
+    });
   });
 
   // Plan Phase 8b: the right pane draws a remote agent's modes through the

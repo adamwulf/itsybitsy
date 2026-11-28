@@ -3,6 +3,13 @@ import { GIT_STATUS_PROBE_MS } from "../git-status";
 import { PaneReadSkipped } from "./pane-manager";
 import type { RemotePromptTarget } from "./remote-prompt";
 
+/** Whether two probe answers (or nulls) draw the same lights and Git Status. */
+export function sameAgentProbe(a: AgentProbe | null, b: AgentProbe | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.lights.cli === b.lights.cli && a.lights.watchdog === b.lights.watchdog && a.lights.tmux === b.lights.tmux
+    && a.git.cleanliness === b.git.cleanliness && a.git.head === b.git.head && a.git.commits === b.git.commits;
+}
+
 /**
  * A selected remote agent's info-panel lights and Git Status (SPEC §20.5),
  * polled from its machine's `agent-probe` read: at once on selection, then

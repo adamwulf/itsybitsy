@@ -67,6 +67,7 @@ import { CaptureView, captureBudget, noSessionPanel, openedInTerminalPanel } fro
 import { RemotePane } from "./remote-pane";
 import { PeerPanePoller, type PeerPaneSource } from "./peer-pane-poller";
 import { RemotePrompt } from "./remote-prompt";
+import { RemoteInfoProbe, sameAgentProbe } from "./remote-info-probe";
 import { closeOsc8 } from "../hyperlinks";
 import { codexUsageResult, fetchGeminiUsage, newerCodexReading, passedCodexResets, readCodexLogUsage } from "../usage";
 import type { CodexUsageReading, UsageData } from "../usage";
@@ -100,7 +101,7 @@ import {
   loadAgentLog, loadTailLogFrom, isTailLogMode, loadAgentPrompt, localPaneReader,
 } from "./pane-manager";
 import type { PaneMode, PaneReader, TailLogMode } from "./pane-manager";
-import { RemotePaneReaders } from "./remote-pane-reader";
+import { INFO_PANEL, RemotePaneReaders } from "./remote-pane-reader";
 import * as agentActions from "./agent-actions";
 import { RESET, BOLD, DIM, RED, GREEN, YELLOW, DIM_GRAY, REVERSE } from "./colors";
 import { FocusManager } from "./focus";
@@ -819,15 +820,51 @@ export class DashboardComponent implements Component {
   );
 
   /**
+   * The selected remote agent's info-panel lights and Git Status
+   * (remote-info-probe.ts), polled while syncRemotePane selects it. Each
+   * probe goes through the agent's right-pane queue and starts only while
+   * the agent is still selected with no dialog and the sidebar draws its
+   * info panel.
+   */
+  private readonly remoteInfoProbe = new RemoteInfoProbe(
+    (target) => this.remotePaneReaders.probe(target),
+    (key, probe) => {
+      // As in refreshGitStatus: a probe for an agent no longer selected is dropped.
+      if (key !== this.currentAgentKey || sameAgentProbe(this.infoPanel.remoteProbe, probe)) return;
+      this.infoPanel.remoteProbe = probe;
+      this.tui?.requestRender();
+    },
+  );
+
+  /**
    * Remote agents' right-pane readers (remote-pane-reader.ts): one request at
-   * a time per agent. Each request starts only if its agent may still read
-   * and the right pane still shows the mode it serves; this is checked as it
-   * starts, also after it waited in the queue or followed a size read.
+   * a time per agent, the info panel's probes included. Each request starts
+   * only if its agent may still read and the right pane still shows the mode
+   * it serves, or for a probe the sidebar still draws the info panel; this is
+   * checked as it starts, also after it waited in the queue or followed a
+   * size read.
    */
   private readonly remotePaneReaders = new RemotePaneReaders(
     () => this.peerService,
-    (key, mode) => this.readableRemoteAgent?.key === key && this.rightPane.mode === mode,
+    (key, serves) => serves === INFO_PANEL
+      ? this.selectedRemoteAgent?.key === key && this.sidebar.infoPanelDrawn
+      : this.readableRemoteAgent?.key === key && this.rightPane.mode === serves,
   );
+
+  /**
+   * The selected remote agent while its machine may be read: polling runs,
+   * no dialog is open, and the selection has switched to it
+   * (`currentAgentKey`). Null otherwise. The info panel's probe needs only
+   * this; the right pane also needs the expanded tree hidden
+   * (readableRemoteAgent), since in TREE the info panel still shows.
+   */
+  private get selectedRemoteAgent(): { row: Extract<RemoteEntry, { kind: "remote-agent" }>; key: string } | null {
+    const remote = this.remoteSelection;
+    if (remote?.kind !== "remote-agent" || !this.peerService || !this.tmuxPoller.isRunning()) return null;
+    const key = remoteAgentKey(remote);
+    if (this._dialog !== null || key !== this.currentAgentKey) return null;
+    return { row: remote, key };
+  }
 
   /**
    * The selected remote agent while its right pane may read its machine:
@@ -835,11 +872,8 @@ export class DashboardComponent implements Component {
    * selection has switched to it (`currentAgentKey`). Null otherwise.
    */
   private get readableRemoteAgent(): { row: Extract<RemoteEntry, { kind: "remote-agent" }>; key: string } | null {
-    const remote = this.remoteSelection;
-    if (remote?.kind !== "remote-agent" || !this.peerService || !this.tmuxPoller.isRunning()) return null;
-    const key = remoteAgentKey(remote);
-    if (this._dialog !== null || this.expandedAgentsTreeVisible || key !== this.currentAgentKey) return null;
-    return { row: remote, key };
+    const selected = this.selectedRemoteAgent;
+    return selected && !this.expandedAgentsTreeVisible ? selected : null;
   }
 
   /**
@@ -887,6 +921,14 @@ export class DashboardComponent implements Component {
     // Read a remote agent's prompt only while INITIAL PROMPT shows it.
     this.remotePrompt.select(row?.kind === "remote-agent" && this.rightPane.mode === "INITIAL PROMPT" && visible
       && this.tmuxPoller.isRunning() && this.peerService
+      ? { key: remoteAgentKey(row), peerId: row.peerId, repo: row.remote.repoRegistryName, id: row.remote.id }
+      : null);
+    // Probe a remote agent's lights and Git Status while it is selected with
+    // no dialog open; a denial sends no request. The expanded tree does not
+    // stop it: there the info panel takes the whole sidebar. Each probe's
+    // start check also needs the sidebar to have drawn the info panel.
+    this.remoteInfoProbe.select(row?.kind === "remote-agent" && this._dialog === null
+      && this.tmuxPoller.isRunning() && this.peerService && this.peerService.remoteStartDenial === null
       ? { key: remoteAgentKey(row), peerId: row.peerId, repo: row.remote.repoRegistryName, id: row.remote.id }
       : null);
   }
@@ -1493,6 +1535,7 @@ export class DashboardComponent implements Component {
     this.remotePanePoller.setTarget(null, this.remotePane.captureLines());
     this.remotePane.select(null);
     this.remotePrompt.select(null);
+    this.remoteInfoProbe.select(null);
     this.coordinatorPoller.stop();
     this.repoCoordinatorPoller.stop();
     if (this.usageTimer) {
@@ -3047,6 +3090,8 @@ export class DashboardComponent implements Component {
       this.infoPanel.gitCleanliness = null;
       this.infoPanel.gitHead = null;
       this.infoPanel.gitCommitCount = null;
+      // A remote agent's lights the same way: grey until its first probe answers (syncRemotePane).
+      this.infoPanel.remoteProbe = null;
       void this.refreshGitStatus();
 
       // Client detection: clear previous timer, check new agent
@@ -4080,6 +4125,8 @@ export class DashboardComponent implements Component {
     // Minimum terminal size check
     const termRows = process.stdout.rows || 24;
     if (termRows < MIN_TERMINAL_HEIGHT || width < MIN_TERMINAL_WIDTH) {
+      // No sidebar is drawn, so no info panel shows: a remote agent's probe waits.
+      this.sidebar.infoPanelDrawn = false;
       return [`${BOLD}${YELLOW}[Terminal too small — resize to at least ${MIN_TERMINAL_WIDTH}×${MIN_TERMINAL_HEIGHT}]${RESET}`];
     }
 

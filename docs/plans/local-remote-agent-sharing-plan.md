@@ -233,8 +233,9 @@ ERRORS is this dashboard's own list (errors and orphaned local tmux sessions), n
 ### Phase 9: live info-panel fields on remote agents
 
 **Change**
-- Sandbox and Paths cross in the snapshot as display projections with typed parsers. Sandbox is the host's `kernelSandboxStatus` text. Paths is the three lists the panel shows, capped by count and length. The SPEC records the disclosure.
-- The process lights (CLI, Watchdog, Tmux) and the Git Status line (clean/dirty, head, commit count) come from one on-demand op. It is polled only while the remote agent is selected, at the local probe's interval.
+- Sandbox crosses in the snapshot as a display projection with a typed parser: the host's `kernelSandboxStatus` text. The SPEC records the disclosure.
+- The process lights (CLI, Watchdog, Tmux), the Git Status line (clean/dirty, head, commit count) and Paths come from one on-demand op. It is polled only while the remote agent is selected, at the local probe's interval. Paths is the three lists the panel shows, capped by count and length and cut where the widest panel's line ends.
+- Review round 1 moved Paths from the snapshot into the op: at their maximum sizes, every agent's paths in every poll cut the snapshot from over 800 agents to 304, while the panel shows Paths only for the selected agent, when the op runs.
 
 **Must stay the same:** the local info panel and its probes.
 

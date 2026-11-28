@@ -98,6 +98,64 @@ function isCsiTerminator(code: number): boolean {
 }
 
 /**
+ * Text at least this long is measured and cut by {@link widthUpTo} and
+ * {@link truncateToWidthUpTo} reading only its first columns; shorter text by
+ * pi-tui's own functions, with their cache.
+ */
+const LONG_TEXT = 4096;
+
+/**
+ * `Math.min(visibleWidth(text), cap + 1)`: the width while it is at most
+ * `cap`, read only until it passes `cap`, so a long line costs what its first
+ * columns cost, not a whole-line measure (pi-tui takes over a second for one
+ * 8 MiB line of non-ASCII text). pi-tui's `visibleWidth` is a printable ASCII
+ * string's length, and otherwise the sum of its graphemes' widths once tabs
+ * are three spaces and escape sequences are gone; a grapheme that starts with
+ * a printable ASCII character is at least one column. Short text, and text
+ * with an escape sequence, is measured by `visibleWidth` itself.
+ */
+export function widthUpTo(text: string, cap: number): number {
+  if (text.length < LONG_TEXT) return Math.min(visibleWidth(text), cap + 1);
+  let ascii = 0;
+  while (ascii <= cap && ascii < text.length) {
+    const code = text.charCodeAt(ascii);
+    if (code < 0x20 || code > 0x7e) break;
+    ascii++;
+  }
+  // Its first cap + 1 characters are printable ASCII, each a grapheme of its own.
+  if (ascii > cap) return cap + 1;
+  if (text.includes("\x1b")) return Math.min(visibleWidth(text), cap + 1);
+  const clean = text.includes("\t") ? text.replace(/\t/g, "   ") : text;
+  let width = 0;
+  for (const { segment } of GRAPHEME_SEGMENTER.segment(clean)) {
+    width += visibleWidth(segment);
+    if (width > cap) return cap + 1;
+  }
+  return width;
+}
+
+/**
+ * `truncateToWidth(text, maxWidth, "")`, reading only as far as fits: for long
+ * text with no escape sequence, its graphemes while they fit, then `\x1b[0m`,
+ * as pi-tui builds it; text that fits is returned as it is. Short text, and
+ * text with an escape sequence, is cut by `truncateToWidth` itself.
+ */
+export function truncateToWidthUpTo(text: string, maxWidth: number): string {
+  if (text.length < LONG_TEXT || text.includes("\x1b")) return truncateToWidth(text, maxWidth, "");
+  if (widthUpTo(text, maxWidth) <= maxWidth) return text;
+  if (maxWidth <= 0) return "";
+  let end = 0;
+  let width = 0;
+  for (const { segment, index } of GRAPHEME_SEGMENTER.segment(text)) {
+    const segmentWidth = visibleWidth(segment);
+    if (width + segmentWidth > maxWidth) break;
+    width += segmentWidth;
+    end = index + segment.length;
+  }
+  return `${text.slice(0, end)}\x1b[0m`;
+}
+
+/**
  * Wrap a single line to the given width, preserving ANSI codes.
  * Handles wide characters (CJK, emoji) by measuring each character's
  * visible width rather than assuming width 1.
@@ -110,8 +168,8 @@ export function wrapSingleLine(line: string, width: number): string[] {
 /** {@link wrapSingleLine} as resumable steps, reporting its work to `meter` (src/cooperative.ts). */
 function* wrapSingleLineSteps(line: string, width: number, meter: WorkMeter): Steps<string[]> {
   if (width <= 0) return [line];
-  if (visibleWidth(line) <= width) return [line];
-  if (meter.spend(line.length)) yield;
+  if (widthUpTo(line, width) <= width) return [line];
+  if (meter.spend(width)) yield;
 
   const chunks: string[] = [];
   let current = "";
@@ -211,14 +269,14 @@ export function wordWrapSingleLine(line: string, width: number): string[] {
 /** {@link wordWrapSingleLine} as resumable steps, reporting its work to `meter` (src/cooperative.ts). */
 function* wordWrapSingleLineSteps(line: string, width: number, meter: WorkMeter): Steps<string[]> {
   if (width <= 0) return [line];
-  if (visibleWidth(line) <= width) return [line];
+  if (widthUpTo(line, width) <= width) return [line];
 
   // A full-width ─ separator/divider is a visual element, not prose — truncate
   // it to the pane width (one row) instead of word-wrapping it into many rows.
   // This one rule collapses every over-width separator on every display surface:
   // untrimmed system/repo coordinator panes, the center agent pane's native
   // chrome, and codex's content dividers inside the (trimmed) main transcript.
-  if (isSeparatorLine(line)) return [closeOsc8(truncateToWidth(line, width, ""))];
+  if (isSeparatorLine(line)) return [closeOsc8(truncateToWidthUpTo(line, width))];
 
   // A box-drawing frame line (welcome box border/row, table border/row) is
   // likewise a visual element — clip it to the pane width and re-attach its
@@ -227,7 +285,7 @@ function* wordWrapSingleLineSteps(line: string, width: number, meter: WorkMeter)
   const borderSuffix = boxClipSuffix(line);
   if (borderSuffix !== null) {
     // A link cut here closes before the border, so the border isn't clickable.
-    return [closeOsc8(truncateToWidth(line, width - visibleWidth(borderSuffix), "")) + borderSuffix];
+    return [closeOsc8(truncateToWidthUpTo(line, width - visibleWidth(borderSuffix))) + borderSuffix];
   }
   if (meter.spend(line.length)) yield;
 
@@ -260,7 +318,9 @@ function* wordWrapSingleLineSteps(line: string, width: number, meter: WorkMeter)
       if (meter.spend(units)) yield;
       units = 0;
     }
-    const tokenW = visibleWidth(token);
+    // Its width while it fits, else width + 1: every test below then reads
+    // as the exact width would, and a token wider than the line is hard-wrapped.
+    const tokenW = widthUpTo(token, width);
 
     // Skip spaces at the start of a CONTINUATION line (after a wrap point).
     // On the FIRST physical row (chunks.length === 0) we do NOT skip leading
@@ -490,22 +550,25 @@ function* reflowTableSteps(lines: string[], width: number, meter: WorkMeter): St
   const bottom = strippedTrimmed(lines[lines.length - 1]!);
   if (bottom.slice(1, -1).split("┴").length !== ncols) return null;
 
-  // Natural width per column = widest trimmed cell text in that column.
+  // Frame overhead: indent + ncols+1 border chars + a space of padding on each
+  // side of every cell.
+  const overhead = indent.length + (ncols + 1) + 2 * ncols;
+  const avail = width - overhead;
+
+  // Natural width per column = widest trimmed cell text in that column. A
+  // width past `avail` is read as avail + 1: it is only ever compared with
+  // shares of `avail`, so the result is the one its exact width gives.
   const natural: number[] = new Array(ncols).fill(1);
   for (const row of rows) {
     if (row.kind !== "cells") continue;
     let units = ROW_UNITS;
     for (let i = 0; i < ncols; i++) {
-      natural[i] = Math.max(natural[i]!, visibleWidth(row.cells[i]!));
+      natural[i] = Math.max(natural[i]!, widthUpTo(row.cells[i]!, avail));
       units += row.cells[i]!.length;
     }
     if (meter.spend(units)) yield;
   }
 
-  // Frame overhead: indent + ncols+1 border chars + a space of padding on each
-  // side of every cell.
-  const overhead = indent.length + (ncols + 1) + 2 * ncols;
-  const avail = width - overhead;
   if (avail < ncols * MIN_CELL_WIDTH) return null;
 
   const widths =
@@ -779,20 +842,22 @@ function* matchBorderlessTableBlockSteps(lines: string[], start: number, meter: 
 
 function* reflowBorderlessTableSteps(block: BorderlessTableBlock, width: number, meter: WorkMeter): Steps<string[] | null> {
   const ncols = block.layout.widths.length;
+  // Each column has one space of padding per side; neighboring columns have a
+  // two-space gutter. The source indent sits outside that table geometry.
+  const overhead = block.layout.indentWidth + 2 * ncols + 2 * (ncols - 1);
+  const avail = width - overhead;
+
+  // A width past `avail` is read as avail + 1, as in reflowTable.
   const natural: number[] = new Array(ncols).fill(1);
   for (const row of block.rows) {
     let units = ROW_UNITS;
     for (let i = 0; i < ncols; i++) {
-      natural[i] = Math.max(natural[i]!, visibleWidth(row[i]!));
+      natural[i] = Math.max(natural[i]!, widthUpTo(row[i]!, avail));
       units += row[i]!.length;
     }
     if (meter.spend(units)) yield;
   }
 
-  // Each column has one space of padding per side; neighboring columns have a
-  // two-space gutter. The source indent sits outside that table geometry.
-  const overhead = block.layout.indentWidth + 2 * ncols + 2 * (ncols - 1);
-  const avail = width - overhead;
   if (avail < ncols * MIN_BORDERLESS_CELL_WIDTH) return null;
   const widths =
     natural.reduce((sum, value) => sum + value, 0) <= avail
@@ -847,7 +912,7 @@ export function wordWrapLines(text: string, width: number): string[] {
 function* allFitSteps(block: string[], width: number, meter: WorkMeter): Steps<boolean> {
   for (const line of block) {
     if (meter.spend(line.length + ROW_UNITS)) yield;
-    if (visibleWidth(line) > width) return false;
+    if (widthUpTo(line, width) > width) return false;
   }
   return true;
 }

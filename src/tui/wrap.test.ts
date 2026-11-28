@@ -2,10 +2,10 @@ import { test, expect, describe } from "bun:test";
 import {
   wrapSingleLine, wrapLines, wordWrapSingleLine, wordWrapLines,
   computeChromeSlice, findCodexInputChromeLogical, findAgyInputChromeLogical, findLastTwoSeparators,
-  matchTableBlockEnd, reflowTable,
+  matchTableBlockEnd, reflowTable, truncateToWidthUpTo, widthUpTo, wordWrapLinesSteps,
 } from "./wrap";
 import { stripAnsi } from "../parse-state";
-import { visibleWidth } from "@mariozechner/pi-tui";
+import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 
 describe("wrapSingleLine", () => {
   test("returns short line unchanged", () => {
@@ -1525,5 +1525,80 @@ describe("borderless Codex table reflow (per-cell wrapping)", () => {
     const rows = wordWrapLines(table.join("\n"), 40);
     expect(rows.join(" ")).toContain("SEVENTH-CELL");
     expect(rows.every((row) => visibleWidth(row) <= 40)).toBe(true);
+  });
+});
+
+describe("the word wrap as resumable steps (SPEC §20.4 Remote snapshots)", () => {
+  /** The steps run to their end through a meter that asks for a yield at every report. */
+  function stepped(text: string, width: number): { rows: string[]; yields: number } {
+    const steps = wordWrapLinesSteps(text, width, { spend: () => true });
+    let yields = 0;
+    for (;;) {
+      const step = steps.next();
+      if (step.done) return { rows: step.value, yields };
+      yields++;
+    }
+  }
+
+  const rule = (left: string, mid: string, right: string, widths: number[]) => left + widths.map((w) => "─".repeat(w)).join(mid) + right;
+  const longCell = (seed: string) => `${seed} `.repeat(800).trim();
+  const corpus: Record<string, string> = {
+    "short prose": ["Claude Code v2", "  ⎿ a tool result line", "", "WAITING"].join("\n"),
+    "long words": "word ".repeat(2000),
+    "a long token": "x".repeat(9000),
+    "long CJK": "日本語".repeat(2000),
+    "long CJK words": "日本語 ".repeat(1500),
+    "a long separator": "─".repeat(5000),
+    "a long titled rule": `─ Worked for 3m ${"─".repeat(5000)}`,
+    "a long box row": `│ ${"x ".repeat(3000)}│`,
+    "a long link": `\x1b]8;;https://example.com/a\x07${"link text ".repeat(600)}\x1b]8;;\x07 after`,
+    "tabs and styling": "\t\x1b[31mred\x1b[0m word ".repeat(800),
+    "marks, prepend and emoji": "é ؀a 👨‍👩‍👧 🇺🇸 ｱ ".repeat(500),
+    "a framed table with long cells": [
+      rule("┌", "┬", "┐", [12, 12]),
+      `│ ${longCell("alpha")} │ short │`,
+      rule("├", "┼", "┤", [12, 12]),
+      `│ two │ ${longCell("beta")} │`,
+      `│ fragment │ more │`,
+      rule("├", "┼", "┤", [12, 12]),
+      `│ ${longCell("gamma")} │ ${longCell("delta")} │`,
+      rule("└", "┴", "┘", [12, 12]),
+    ].join("\n"),
+    "a borderless table": [
+      " Name          Description",
+      "━━━━━━━━━━━━  ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━",
+      " first         a description long enough that the pane has to wrap it",
+      "────────────  ────────────────────────────────────────────────────────────",
+      " second        another description that runs past a narrow pane's edge",
+    ].join("\n"),
+    "many short lines": Array.from({ length: 3000 }, (_, i) => `line ${i}`).join("\n"),
+  };
+
+  test("a yield at every report gives the rows the synchronous wrap gives", () => {
+    const expected: Record<string, string[]> = {};
+    const actual: Record<string, string[]> = {};
+    for (const [name, text] of Object.entries(corpus)) {
+      for (const width of [1, 17, 40, 80]) {
+        expected[`${name} at ${width}`] = wordWrapLines(text, width);
+        actual[`${name} at ${width}`] = stepped(text, width).rows;
+      }
+    }
+    expect(actual).toEqual(expected);
+  });
+
+  test("a long line, a long table and many short lines each yield more than once", () => {
+    for (const name of ["long words", "a long token", "long CJK", "a framed table with long cells", "many short lines"]) {
+      expect({ name, many: stepped(corpus[name]!, 17).yields > 1 }).toEqual({ name, many: true });
+    }
+  });
+
+  test("widthUpTo is visibleWidth up to cap + 1, and truncateToWidthUpTo is truncateToWidth with no ellipsis, on long and short text", () => {
+    const texts = [...Object.values(corpus), "short", "日本", "", "x".repeat(4095), "x".repeat(4096), `${"x".repeat(5000)}日`, `日${"x".repeat(5000)}`];
+    for (const text of texts) {
+      for (const cap of [0, 1, 17, 80, 1000, 20000]) {
+        expect(widthUpTo(text, cap)).toBe(Math.min(visibleWidth(text), cap + 1));
+        expect(truncateToWidthUpTo(text, cap)).toBe(truncateToWidth(text, cap, ""));
+      }
+    }
   });
 });

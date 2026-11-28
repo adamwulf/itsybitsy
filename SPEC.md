@@ -1521,7 +1521,7 @@ The decoded signal or status, together with `~/.itsybitsy/watch-stderr.log`, tel
 
 Teeing stderr does not change `ib watch`:
 - `ib watch` reads `process.stderr.isTTY` only in the remote-start caller check (§20.4), and that check also accepts a TTY stdout.
-- pi-tui draws only to stdout.
+- pi-tui draws only to the terminal stdout is on (through its own `/dev/tty` fd, §8.16), never to stderr.
 - No long-lived helper inherits `ib watch`'s stderr. Watchdogs start through the tmux server, the tmux server detaches its stdio, and the sandbox collector and proxy get explicit descriptors.
 - Short-lived children that inherit stderr still print to the terminal through `tee`.
 - The process substitution keeps `./ib watch` a direct child of `bounce.sh`, which `ib bounce` requires.
@@ -1549,6 +1549,29 @@ Source: one helper process, `osascript -l JavaScript` running a JXA script throu
 | `pmset: <entry>` | after each wake, the `Sleep`, `Wake` and `DarkWake` entries `pmset -g log` gained since start or the last read, with their own local timestamps: the sleep reason (`'Idle Sleep'`, `'Clamshell Sleep'`, `'Low Power Sleep'`, maintenance), each dark wake, and the wake cause. At most 40: past that, the first entry (the `Sleep` with the real reason; after a dark wake every later `Sleep` says maintenance), then `pmset: N entries not shown`, then the newest 39. The read takes about 3 s (a 2 MB log). |
 
 Not captured: login (`ib watch` is not running yet; its `[startup]` lines show when it came up), dark wakes as they happen (they appear only in the `pmset:` lines after the next full wake), and keychain access failures in other processes (only `log stream` sees them). Two `ib watch` processes on one machine each run a helper, so each event is logged twice. Off macOS nothing starts.
+
+### 8.16 Non-blocking Terminal Output
+
+`ib watch` never blocks on its terminal. In Bun, `process.stdout.write` to a TTY blocks the whole JS event loop while the pty buffer is full, and everything else in `ib watch` shares that loop: peering (§20) answers, the poller, every timer. Ghostty stops reading its pty while the display is off, so on a locked Mac the dashboard froze until the display woke. On the CI Mac a 1 s timer ran 384 s late (`peering: 1 s timer ran 383.9 s late`, logged just before `system: screen unlocked`), and the peer dropped the link because its agents poll got no answer within 15/30 s. `Bun.stdout.writer()` blocks the same way.
+
+So the dashboard draws through `src/tui/terminal-writer.ts`:
+- **Its own fd.** At startup it opens `/dev/tty` with `O_WRONLY | O_NONBLOCK | O_NOCTTY`. fd 1 is not touched: its open file description is shared with the user's shell, and `O_NONBLOCK` set there would outlive `ib watch` and break the shell. When stdout is not a TTY, or `/dev/tty` does not open (no controlling terminal), it falls back to `process.stdout.write`, which still blocks.
+- **No write blocks.** Bytes the terminal cannot take yet (EAGAIN, a partial write) stay queued, exactly and in order, so an escape sequence is never cut. They are retried on the next event-loop turn while the terminal took bytes in the last 3 ms, else every 10 ms (100 ms during a stall). The next-turn retries are needed for speed: a macOS pty takes at most 1 KB per write, and with output processing about a third of writes meet a full buffer even while the terminal keeps reading. Waiting 10 ms after each capped a reading terminal near 200 KB/s, where a blocking write delivered 320 KB/s.
+- **Stalls.** A queue that has not drained for 500 ms, or holds over 1 MB, is a stall. During a stall, screen writes (frames) are dropped, and control writes (terminal modes, the title, restore sequences) are still queued. When the queue drains after frames were dropped, the dashboard does one full redraw (`tui.requestRender(true)`), so pi-tui's differential renderer is back in step with the screen.
+- **Exit.** Stopping the TUI (a quit, a crash, a handled signal) first waits at most 1 s in total for what is queued. Every write after that (the restore sequences, the cleared screen, `Quitting ib watch…`) also waits within that same second. A terminal that is still not reading cannot hang the exit, and its restores are lost.
+
+The watch.log lines, prefixed `terminal: `:
+
+| Line | Meaning |
+|---|---|
+| `drawing through /dev/tty without blocking` | startup: the non-blocking writer is in use |
+| `cannot open /dev/tty (<code>); drawing through process.stdout, which blocks when the terminal stops reading` or `stdout is not a TTY; drawing through process.stdout` | startup: the fallback is in use |
+| `stopped reading (<size> unwritten for <s> s); dropping frames until it reads again` | a stall started, 0.5 s after the terminal stopped taking bytes |
+| `reading again after <s> s; dropped <n> frame writes (<size>)`, with `, full redraw` when n > 0 | the stall ended. Its length counts from the first byte the terminal did not take. A pi-tui render is two or three frame writes. |
+| `exit flush gave up with <size> unwritten; the terminal is not reading` | the exit wait ran out |
+| `writing to /dev/tty failed (<code>); ib watch stops drawing` | a write failed with something other than EAGAIN: the terminal is gone |
+
+With the writer, a locked screen should log a `stopped reading` / `reading again` pair and no late `peering:` timer. `scripts/tty-stall-check.py` (run it with `python3 -I`) checks the writer on a real pty that stops reading, and `src/tui/terminal-writer-pty.test.ts` is the short suite version.
 
 ---
 

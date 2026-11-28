@@ -140,7 +140,7 @@ import { setUserHome, resetUserHome } from "./home";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import type { AgentState } from "./parse-state";
 import type { SpawnFn, SpawnResult } from "./types";
-import { canonicalizeSandboxPath, sandboxProfileTag, SEAL_HELPER_RESULT_PREFIX, SEAL_HELPER_RESULT_ROOT } from "./sandbox";
+import { canonicalizeSandboxPath, sandboxProfileTag, SEAL_HELPER_RESULT_PREFIX } from "./sandbox";
 import { sandboxProfilePath } from "./sandbox-log-paths";
 
 /** A profile with its per-launch tag replaced, to compare the rules of two launches. */
@@ -9747,7 +9747,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
         .rejects.toThrow("tmux run-shell failed with exit 1");
       expect(scripts).toHaveLength(2);
       const resultDir = sealHelperResultDir(scripts[0]!);
-      expect(dirname(resultDir)).toBe(SEAL_HELPER_RESULT_ROOT);
+      expect(dirname(resultDir)).toBe("/private/tmp");
       expect(scripts[1]).toContain(`rm -rf -- '${resultDir}'`);
     } finally {
       setSealDeleteForTesting(null);

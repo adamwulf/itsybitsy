@@ -115,6 +115,27 @@ export async function snapshotTextsPaced(state: string, reason: string, capture:
   return snapshotTextsFrom(state, reason, capture, paneWidth, runs.join("\n"));
 }
 
+/** How many UTF-16 units of a capture one step of {@link expandTabsPaced} expands. */
+export const EXPAND_TABS_UNITS = 65_536;
+
+/**
+ * `expandTabs(capture)`, a slice of {@link EXPAND_TABS_UNITS} units at a time
+ * under `pacer`, which gives the event loop back between slices and whose
+ * check, after each yield, can stop it there. `expandTabs` turns each tab
+ * into three spaces wherever it is, and a tab is one UTF-16 unit, so cutting
+ * the capture anywhere, a long line included, gives the same text.
+ */
+export async function expandTabsPaced(capture: string, pacer: Pacer): Promise<string> {
+  if (!capture.includes("\t")) return capture;
+  const parts: string[] = [];
+  for (let start = 0; start < capture.length; start += EXPAND_TABS_UNITS) {
+    const slice = capture.slice(start, start + EXPAND_TABS_UNITS);
+    parts.push(expandTabs(slice));
+    await pacer.spent(slice.length);
+  }
+  return parts.join("");
+}
+
 /** What a snapshot's processing makes of a capture: what state detection found, the capture with tabs expanded, and both bodies. */
 export interface SnapshotBodies {
   state: AgentState;
@@ -142,9 +163,9 @@ export async function snapshotBodies(capture: string, cli: AgentCli, paneWidth: 
   // what the pane actually renders: otherwise a capture containing literal
   // tabs (e.g. codex editing a .pbxproj) would wrap differently on disk than
   // on screen. The unwrapped body keeps the logical lines (display-parity
-  // input), the wrapped body the on-screen wrapping (display debugging).
-  const expanded = expandTabs(capture);
-  await pacer.spent(capture.length);
+  // input), the wrapped body the on-screen wrapping (display debugging). The
+  // expansion is paced a slice at a time, with the same result.
+  const expanded = await expandTabsPaced(capture, pacer);
   const { unwrapped, wrapped } = await snapshotTextsPaced(result.state, result.reason, expanded, paneWidth, pacer);
   return { state: result.state, reason: result.reason, capture: expanded, unwrapped, wrapped };
 }

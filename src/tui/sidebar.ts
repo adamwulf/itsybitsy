@@ -121,6 +121,14 @@ export class SidebarComponent implements Component {
    *  Used in TREE mode where the full tree is rendered in the main area, so the
    *  sidebar tree would just duplicate it. */
   hideTree = false;
+  /**
+   * Whether the last render drew the info panel: it had at least one row,
+   * in the split with the tree or (hideTree) the whole sidebar. True before
+   * any render. The dashboard probes a remote agent's lights only while it
+   * is (SPEC §20.5); it sets this false itself when its render draws no
+   * sidebar at all (terminal too small).
+   */
+  infoPanelDrawn = true;
 
   constructor(agentTree: AgentTreeComponent, infoPanel: InfoPanelComponent, teamsTree?: TeamsTreeComponent) {
     this.agentTree = agentTree;
@@ -173,6 +181,7 @@ export class SidebarComponent implements Component {
       // Info panel takes the whole sidebar (header + content).
       lines.push(buildFocusSeparator("Info", w, this.focusTarget === "info"));
       const infoHeight = Math.max(0, this.displayHeight - 1);
+      this.infoPanelDrawn = infoHeight > 0;
       this.infoPanel.displayHeight = infoHeight;
       lines.push(...this.infoPanel.render(w));
       while (lines.length < this.displayHeight) lines.push("");
@@ -239,6 +248,7 @@ export class SidebarComponent implements Component {
     }
 
     // Info separator + info panel
+    this.infoPanelDrawn = infoHeight > 0;
     if (infoHeight > 0) {
       lines.push(buildFocusSeparator("Info", w, this.focusTarget === "info"));
       this.infoPanel.displayHeight = infoHeight;

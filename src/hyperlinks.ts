@@ -7,6 +7,8 @@
  * the same one closeOsc8 and pi-tui's per-line reset use.
  */
 
+import { NEVER_YIELD, ROW_UNITS, runSteps, type Steps, type WorkMeter } from "./cooperative";
+
 export const OSC8_OPEN = "\x1b]8;;";
 export const OSC8_CLOSE = "\x1b]8;;\x07";
 
@@ -103,12 +105,20 @@ const OSC8_SEQUENCE = /\x1b\]8;;([^\x07\x1b]*)\x07/g;
  * the right of the pane.
  */
 export function balanceLinkRows(rows: string[]): string[] {
+  return runSteps(balanceLinkRowsSteps(rows, NEVER_YIELD));
+}
+
+/** {@link balanceLinkRows} as resumable steps, reporting each row to `meter` (src/cooperative.ts). */
+export function* balanceLinkRowsSteps(rows: string[], meter: WorkMeter): Steps<string[]> {
   let open: string | null = null;
-  return rows.map((row) => {
+  const balanced: string[] = [];
+  for (const row of rows) {
     const prefix = open ? `${OSC8_OPEN}${open}\x07` : "";
     for (const match of row.matchAll(OSC8_SEQUENCE)) {
       open = match[1] || null;
     }
-    return prefix + row + (open ? OSC8_CLOSE : "");
-  });
+    balanced.push(prefix + row + (open ? OSC8_CLOSE : ""));
+    if (meter.spend(row.length + ROW_UNITS)) yield;
+  }
+  return balanced;
 }

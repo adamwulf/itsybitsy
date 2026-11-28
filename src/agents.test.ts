@@ -13,6 +13,7 @@ import {
   subtreeHasRunning,
   isVisibleUnderRunningFilter,
   subtreeHasNonStopped,
+  nonStoppedSubtrees,
   readRepoAgents,
   readPendingQuestions,
   readAllAgents,
@@ -54,6 +55,13 @@ import {
   isPidIdentityCurrentCtx,
   processStartEpochSecondsCtx,
   resetProcessStartEpochSecondsCache,
+  readCachedProcessStart,
+  writeCachedProcessStart,
+  pidAliveSincePrecheck,
+  pidStartAllows,
+  processStartCommand,
+  processStartEnv,
+  parseProcessStart,
   primeProcessStartCache,
   batchProcessStartRawCtx,
   CLAUDE_PID_START_MARGIN_SECONDS,
@@ -79,7 +87,7 @@ import {
   statAgentFileSize,
   statAgentLogSize,
 } from "./agents";
-import type { TransientState, AgentOperation } from "./agents";
+import type { TransientState, AgentOperation, StateTree } from "./agents";
 import { stripAnsi } from "./parse-state";
 import { spawnCtx as tmuxPollerSpawnCtx } from "./tmux-poller";
 import type { Agent, AgentMeta, FlatEntry, SpawnedBy } from "./agents";
@@ -874,6 +882,245 @@ describe("V-filter state predicates", () => {
     // Archived subtrees never count, matching subtreeHasRunning.
     const archived = makeAgent({ id: "p3", state: "waiting", archived: true });
     expect(subtreeHasNonStopped(archived)).toBe(false);
+  });
+});
+
+// Plan Phase 11: local agents follow SPEC §20.5's one nesting rule
+// (nestByManager): a manager cycle is entered at its first agent, a
+// self-managed agent is a root, and a repo coordinator's children sit at the
+// root of the drawn tree. buildAgentTree keeps the coordinator's edges.
+describe("buildAgentTree and flattenAgentTree: manager cycles, self managers and repo coordinators", () => {
+  function agentOf(id: string, manager: string | null, epoch: number, opts: { state?: string; type?: string; repo?: string } = {}): Agent {
+    const repo = opts.repo ?? "app";
+    const agent = makeAgent({ id, repoName: repo, repoPath: `/repos/${repo}` });
+    agent.state = (opts.state ?? "running") as Agent["state"];
+    agent.meta = { ...agent.meta, manager, created_epoch: epoch, ...(opts.type ? { agentType: opts.type } : {}) };
+    return agent;
+  }
+  const coordinator = (id: string, manager: string | null, epoch: number, state = "running") =>
+    agentOf(id, manager, epoch, { state, type: REPO_COORDINATOR_TYPE });
+
+  /** The multi-repo layout: `app` among two registered repos, so under headers. */
+  const withHeaders = (agents: Agent[]) =>
+    flattenAgentTree(buildAgentTree(agents), [{ name: "app", path: "/repos/app" }, { name: "zzz", path: "/repos/zzz" }]);
+  /** The headerless single-repo layout. */
+  const headerless = (agents: Agent[]) => flattenAgentTree(buildAgentTree(agents), [{ name: "app", path: "/repos/app" }]);
+
+  const flags = (f: Extract<FlatEntry, { kind: "repo-header" }>) =>
+    [f.hasAgents && "agents", f.hasRunningAgents && "running", f.hasNonStoppedAgents && "non-stopped"].filter(Boolean).join(" ");
+  /** Each row as `<connector><id> @<depth>`, a header as `[<name>: <flags>]`. */
+  const drawn = (flat: FlatEntry[]) =>
+    flat.map((f) => (f.kind === "agent" ? `${f.connector}${f.agent.id} @${f.depth}` : f.kind === "repo-header" ? `[${f.repoName}: ${flags(f)}]` : f.kind));
+
+  /** The ids `children` reaches from `roots`, each once; throws when one is reached twice (a cycle, or two parents). */
+  function walkOnce(roots: readonly Agent[]): string[] {
+    const seen = new Set<Agent>();
+    const stack = [...roots];
+    while (stack.length > 0) {
+      const agent = stack.pop()!;
+      if (seen.has(agent)) throw new Error(`${agent.id} is reached twice`);
+      seen.add(agent);
+      stack.push(...agent.children);
+    }
+    return [...seen].map((agent) => agent.id).sort();
+  }
+  const orphans = (agents: readonly Agent[]) => Object.fromEntries(agents.map((agent) => [agent.id, agent.orphaned]));
+  const ids = (agents: readonly Agent[]) => agents.map((agent) => agent.id);
+
+  test("a two-agent cycle is entered at its first agent: both rows show, neither is an orphan, and children has no cycle", () => {
+    const fixture = () => [agentOf("a", "b", 1), agentOf("b", "a", 2), agentOf("solo", null, 3)];
+    const agents = fixture();
+    const roots = buildAgentTree(agents);
+    expect(ids(roots)).toEqual(["a", "solo"]);
+    expect(ids(agents[0]!.children)).toEqual(["b"]);
+    expect(agents[1]!.children).toEqual([]);
+    expect(walkOnce(roots)).toEqual(["a", "b", "solo"]);
+    expect(orphans(agents)).toEqual({ a: false, b: false, solo: false });
+
+    expect(drawn(withHeaders(fixture()))).toEqual(["[app: agents running non-stopped]", "├── a @0", "│   └── b @1", "└── solo @0", "[zzz: ]"]);
+    expect(drawn(headerless(fixture()))).toEqual(["├── a @0", "│   └── b @1", "└── solo @0"]);
+    // A lone cycle is a lone root: no branch in the headerless layout.
+    expect(drawn(headerless(fixture().slice(0, 2)))).toEqual(["a @0", "└── b @1"]);
+  });
+
+  test("the three-agent cycle A→B→C→A is drawn A→C→B, every member once and none an orphan", () => {
+    // A.manager = B, B.manager = C, C.manager = A.
+    const fixture = () => [agentOf("A", "B", 1), agentOf("B", "C", 2), agentOf("C", "A", 3)];
+    const agents = fixture();
+    const roots = buildAgentTree(agents);
+    expect(ids(roots)).toEqual(["A"]);
+    expect(ids(agents[0]!.children)).toEqual(["C"]);
+    expect(ids(agents[2]!.children)).toEqual(["B"]);
+    expect(agents[1]!.children).toEqual([]);
+    expect(walkOnce(roots)).toEqual(["A", "B", "C"]);
+    expect(orphans(agents)).toEqual({ A: false, B: false, C: false });
+
+    expect(drawn(withHeaders(fixture()))).toEqual(["[app: agents running non-stopped]", "└── A @0", "    └── C @1", "        └── B @2", "[zzz: ]"]);
+    expect(drawn(headerless(fixture()))).toEqual(["A @0", "└── C @1", "    └── B @2"]);
+  });
+
+  test("a self-managed agent is a root and not its own child, its workers beneath it, and it is not an orphan", () => {
+    const fixture = () => [agentOf("self", "self", 1), agentOf("kid", "self", 2), agentOf("other", null, 3)];
+    const agents = fixture();
+    const roots = buildAgentTree(agents);
+    expect(ids(roots)).toEqual(["self", "other"]);
+    expect(ids(agents[0]!.children)).toEqual(["kid"]);
+    expect(walkOnce(roots)).toEqual(["kid", "other", "self"]);
+    expect(orphans(agents)).toEqual({ self: false, kid: false, other: false });
+
+    expect(drawn(withHeaders(fixture()))).toEqual(["[app: agents running non-stopped]", "├── self @0", "│   └── kid @1", "└── other @0", "[zzz: ]"]);
+    expect(drawn(headerless(fixture()))).toEqual(["├── self @0", "│   └── kid @1", "└── other @0"]);
+  });
+
+  test("a repo coordinator keeps its children in buildAgentTree; flattenAgentTree leaves it out and draws its children at the root with their grandchildren", () => {
+    const fixture = () => [agentOf("early", null, 0), coordinator("coord", null, 1), agentOf("k1", "coord", 2),
+      agentOf("g1", "k1", 3), agentOf("gg1", "g1", 5), agentOf("k2", "coord", 4)];
+    const agents = fixture();
+    const roots = buildAgentTree(agents);
+    // The CLI (`ib list`) shows the coordinator with its children.
+    expect(ids(roots)).toEqual(["early", "coord"]);
+    expect(ids(agents[1]!.children)).toEqual(["k1", "k2"]);
+    expect(ids(agents[2]!.children)).toEqual(["g1"]);
+    expect(walkOnce(roots)).toEqual(["coord", "early", "g1", "gg1", "k1", "k2"]);
+    // A coordinator's child is not an orphan: its manager is found.
+    expect(orphans(agents)).toEqual({ early: false, coord: false, k1: false, g1: false, gg1: false, k2: false });
+
+    expect(drawn(withHeaders(fixture()))).toEqual([
+      "[app: agents running non-stopped]", "├── early @0", "├── k1 @0", "│   └── g1 @1", "│       └── gg1 @2", "└── k2 @0", "[zzz: ]",
+    ]);
+    expect(drawn(headerless(fixture()))).toEqual(["├── early @0", "├── k1 @0", "│   └── g1 @1", "│       └── gg1 @2", "└── k2 @0"]);
+    // The coordinator's only child is a lone root: no branch in the headerless layout.
+    expect(drawn(headerless([coordinator("coord", null, 1), agentOf("k1", "coord", 2), agentOf("g1", "k1", 3)]))).toEqual(["k1 @0", "└── g1 @1"]);
+  });
+
+  test("a repo coordinator nested under an agent leaves no row; the agent keeps no child for it, and the coordinator's children sit at the root", () => {
+    const fixture = () => [agentOf("x", null, 1), coordinator("coord", "x", 2), agentOf("y", "coord", 3), agentOf("y-kid", "y", 4)];
+    const agents = fixture();
+    const roots = buildAgentTree(agents);
+    expect(ids(roots)).toEqual(["x"]);
+    expect(ids(agents[0]!.children)).toEqual(["coord"]);
+    expect(ids(agents[1]!.children)).toEqual(["y"]);
+    expect(walkOnce(roots)).toEqual(["coord", "x", "y", "y-kid"]);
+    expect(orphans(agents)).toEqual({ x: false, coord: false, y: false, "y-kid": false });
+
+    expect(drawn(withHeaders(fixture()))).toEqual(["[app: agents running non-stopped]", "├── x @0", "└── y @0", "    └── y-kid @1", "[zzz: ]"]);
+    expect(drawn(headerless(fixture()))).toEqual(["├── x @0", "└── y @0", "    └── y-kid @1"]);
+  });
+
+  test("a missing or archived manager makes an orphan root, beside cycle members, self managers and coordinators' children that are not", () => {
+    const agents = [agentOf("lost", "gone", 1), { ...agentOf("old-mgr", null, 2), archived: true }, agentOf("left", "old-mgr", 3),
+      agentOf("a", "b", 4), agentOf("b", "a", 5), agentOf("self", "self", 6), coordinator("coord", null, 7), agentOf("k", "coord", 8)];
+    buildAgentTree(agents);
+    expect(orphans(agents)).toEqual({ lost: true, "old-mgr": false, left: true, a: false, b: false, self: false, coord: false, k: false });
+    expect(drawn(withHeaders(agents))).toEqual([
+      "[app: agents running non-stopped]", "├── lost @0", "├── left @0", "├── a @0", "│   └── b @1", "├── self @0", "└── k @0", "[zzz: ]",
+    ]);
+  });
+
+  test("header flags count the agents the tree draws: cycle members and a coordinator's children, never the hidden coordinator", () => {
+    const repos = ["cycle", "coord-kids", "coord-only", "self"].map((name) => ({ name, path: `/repos/${name}` }));
+    const agents = [
+      // Only a cycle member runs: before Phase 11 the cycle was lost and the header had no agents.
+      agentOf("a", "b", 1, { repo: "cycle", state: "stopped" }), agentOf("b", "a", 2, { repo: "cycle" }),
+      // A running coordinator over a stopped child and a waiting grandchild.
+      agentOf("c", null, 1, { repo: "coord-kids", type: REPO_COORDINATOR_TYPE }),
+      agentOf("k", "c", 2, { repo: "coord-kids", state: "stopped" }), agentOf("g", "k", 3, { repo: "coord-kids", state: "waiting" }),
+      // A coordinator alone draws nothing.
+      agentOf("lonely", null, 1, { repo: "coord-only", type: REPO_COORDINATOR_TYPE }),
+      agentOf("me", "me", 1, { repo: "self", state: "waiting" }),
+    ];
+    expect(drawn(flattenAgentTree(buildAgentTree(agents), repos)).filter((row) => row.startsWith("["))).toEqual([
+      "[coord-kids: agents non-stopped]", "[coord-only: ]", "[cycle: agents running non-stopped]", "[self: agents non-stopped]",
+    ]);
+  });
+
+  test("subtreeHasRunning and subtreeHasNonStopped end on these trees and see a live agent anywhere beneath", () => {
+    const fixture = (live: string | null) => {
+      const all = [agentOf("A", "B", 1), agentOf("B", "C", 2), agentOf("C", "A", 3), agentOf("kid", "B", 4),
+        agentOf("self", "self", 5), agentOf("self-kid", "self", 6), coordinator("coord", null, 7), agentOf("k", "coord", 8), agentOf("g", "k", 9)];
+      for (const agent of all) agent.state = (agent.id === live ? "running" : "stopped") as Agent["state"];
+      return all;
+    };
+    const answers = (live: string | null) => {
+      const agents = fixture(live);
+      const roots = buildAgentTree(agents);
+      expect(walkOnce(roots)).toEqual(ids(agents).sort());
+      return Object.fromEntries(agents.map((agent) => [agent.id, [subtreeHasRunning(agent), subtreeHasNonStopped(agent)]]));
+    };
+    const none = { A: [false, false], B: [false, false], C: [false, false], kid: [false, false], self: [false, false],
+      "self-kid": [false, false], coord: [false, false], k: [false, false], g: [false, false] };
+    expect(answers(null)).toEqual(none);
+    // A, C, B, kid is the drawn chain: everything above kid sees it.
+    expect(answers("kid")).toEqual({ ...none, A: [true, true], C: [true, true], B: [true, true], kid: [true, true] });
+    expect(answers("self-kid")).toEqual({ ...none, self: [true, true], "self-kid": [true, true] });
+    expect(answers("g")).toEqual({ ...none, coord: [true, true], k: [true, true], g: [true, true] });
+  });
+});
+
+describe("nonStoppedSubtrees", () => {
+  interface Node extends StateTree { id: string; state: string; archived?: boolean; children: Node[] }
+  const node = (id: string, state: string, children: Node[] = [], archived = false): Node => ({ id, state, children, archived });
+
+  /** Every node under `roots` that no archived node is above, with its subtreeHasNonStopped answer. */
+  function expected(roots: readonly Node[]): Map<Node, boolean> {
+    const answers = new Map<Node, boolean>();
+    const stack = [...roots];
+    while (stack.length > 0) {
+      const next = stack.pop()!;
+      answers.set(next, subtreeHasNonStopped(next));
+      if (!next.archived) stack.push(...next.children);
+    }
+    return answers;
+  }
+  const agrees = (roots: readonly Node[]): void => {
+    const kept = nonStoppedSubtrees(roots);
+    for (const [n, answer] of expected(roots)) expect({ id: n.id, kept: kept.has(n) }).toEqual({ id: n.id, kept: answer });
+  };
+
+  test("agrees with subtreeHasNonStopped on every node of a mixed forest: stopped managers over live leaves, archived nodes", () => {
+    const roots = [
+      node("stopped-mgr", "stopped", [node("stopped-mid", "stopped", [node("live-leaf", "waiting")]), node("stopped-leaf", "stopped")]),
+      node("live-mgr", "running", [node("stopped-under-live", "stopped")]),
+      node("over-archived", "stopped", [node("archived-live", "running", [node("under-archived", "running")], true)]),
+      node("archived-root", "waiting", [], true),
+      node("all-stopped", "stopped", [node("stopped-kid", "stopped")]),
+    ];
+    agrees(roots);
+    const kept = [...nonStoppedSubtrees(roots)].map((n) => n.id).sort();
+    expect(kept).toEqual(["live-leaf", "live-mgr", "stopped-mgr", "stopped-mid"]);
+  });
+
+  test("agrees with subtreeHasNonStopped on seeded random forests", () => {
+    const states = ["stopped", "stopped", "stopped", "running", "waiting", "complete"];
+    for (let seed = 1; seed <= 20; seed++) {
+      let state = seed;
+      const random = (): number => (state = (state * 1103515245 + 12345) % 2147483648) / 2147483648;
+      const nodes: Node[] = [];
+      const roots: Node[] = [];
+      for (let i = 0; i < 200; i++) {
+        const n = node(`n${i}`, states[Math.floor(random() * states.length)]!, [], random() < 0.08);
+        const parent = nodes.length > 0 && random() < 0.8 ? nodes[Math.floor(random() * nodes.length)]! : null;
+        (parent ? parent.children : roots).push(n);
+        nodes.push(n);
+      }
+      agrees(roots);
+    }
+  });
+
+  test("a 5,000-deep stopped chain is decided in a few steps per node", () => {
+    const depth = 5000;
+    for (const leafState of ["running", "stopped"]) {
+      let reads = 0;
+      const chain: Node[] = Array.from({ length: depth }, (_, i) => node(`n${i}`, i === depth - 1 ? leafState : "stopped"));
+      chain.forEach((n, i) => {
+        const children = i + 1 < depth ? [chain[i + 1]!] : [];
+        Object.defineProperty(n, "children", { get: () => (reads++, children) });
+      });
+      const kept = nonStoppedSubtrees([chain[0]!]);
+      expect({ leafState, kept: kept.size }).toEqual({ leafState, kept: leafState === "running" ? depth : 0 });
+      // One pass down and one back up: never a walk per node.
+      expect({ leafState, linear: reads <= 3 * depth }).toEqual({ leafState, linear: true });
+    }
   });
 });
 
@@ -7626,6 +7873,82 @@ describe("isPidAliveSinceCtx — recycled PID guard", () => {
 
     expect(isPidAliveSinceCtx.fn(18825, pidWriteEpoch)).toBe(false);
     expect(startTimeCalls).toBe(0);
+  });
+});
+
+// The pieces of the isPidAliveSince rule that a paired machine's probe
+// (agent-probe.ts, SPEC §20.4 "Agent probe") applies with its own bounded
+// start-time read.
+describe("isPidAliveSince's shared pieces", () => {
+  const pidWriteEpoch = 1_700_000_000;
+
+  afterEach(() => {
+    isPidAliveCtx.reset();
+  });
+
+  test("the precheck: a dead PID is not alive, a record with no positive finite PID-write epoch is, else the epoch decides", () => {
+    isPidAliveCtx.set((pid) => pid === 1);
+    expect(pidAliveSincePrecheck(2, pidWriteEpoch)).toEqual({ alive: false });
+    expect(pidAliveSincePrecheck(2, undefined)).toEqual({ alive: false });
+    for (const epoch of [undefined, 0, -1, NaN, Infinity, -Infinity]) {
+      expect(pidAliveSincePrecheck(1, epoch)).toEqual({ alive: true });
+    }
+    expect(pidAliveSincePrecheck(1, pidWriteEpoch)).toEqual({ epoch: pidWriteEpoch });
+  });
+
+  test("a start time allows the PID within the margin either way, and when it is unknown", () => {
+    expect(pidStartAllows(null, pidWriteEpoch)).toBe(true);
+    for (const offset of [-CLAUDE_PID_START_MARGIN_SECONDS, 0, CLAUDE_PID_START_MARGIN_SECONDS]) {
+      expect(pidStartAllows(pidWriteEpoch + offset, pidWriteEpoch)).toBe(true);
+    }
+    for (const offset of [-CLAUDE_PID_START_MARGIN_SECONDS - 1, CLAUDE_PID_START_MARGIN_SECONDS + 1]) {
+      expect(pidStartAllows(pidWriteEpoch + offset, pidWriteEpoch)).toBe(false);
+    }
+  });
+
+  test("a cached start is fresh for PROCESS_START_CACHE_TTL_MS from its write, an unknown one included", () => {
+    const now = 1_000_000;
+    expect(readCachedProcessStart(7, now)).toBeUndefined();
+    writeCachedProcessStart(7, pidWriteEpoch, now);
+    writeCachedProcessStart(8, null, now);
+    expect(readCachedProcessStart(7, now)).toEqual({ value: pidWriteEpoch });
+    expect(readCachedProcessStart(8, now + PROCESS_START_CACHE_TTL_MS - 1)).toEqual({ value: null });
+    expect(readCachedProcessStart(7, now + PROCESS_START_CACHE_TTL_MS)).toBeUndefined();
+  });
+
+  test("isPidAliveSince reads what writeCachedProcessStart writes, without a read of its own", () => {
+    isPidAliveSinceCtx.reset();
+    isPidAliveCtx.set(() => true);
+    let startTimeCalls = 0;
+    processStartEpochSecondsCtx.set(() => {
+      startTimeCalls++;
+      return pidWriteEpoch;
+    });
+    writeCachedProcessStart(18825, pidWriteEpoch + CLAUDE_PID_START_MARGIN_SECONDS + 1);
+    expect(isPidAliveSinceCtx.fn(18825, pidWriteEpoch)).toBe(false);
+    expect(startTimeCalls).toBe(0);
+  });
+
+  test("the ps command, its C locale and the parse of its output", () => {
+    expect(processStartCommand(42)).toEqual(["ps", "-o", "lstart=", "-p", "42"]);
+    expect(processStartEnv()).toEqual({ ...process.env, LC_ALL: "C", LC_TIME: "C" });
+    const at = "Fri Nov 27 10:00:00 2026";
+    expect(parseProcessStart(0, at)).toBe(Math.floor(Date.parse(at) / 1000));
+    expect(parseProcessStart(0, ` ${at}\n`)).toBe(Math.floor(Date.parse(at) / 1000));
+    expect(parseProcessStart(0, "2026-11-27T10:00:00.900Z")).toBe(Math.floor(Date.parse("2026-11-27T10:00:00Z") / 1000));
+    expect(parseProcessStart(1, at)).toBeNull();
+    expect(parseProcessStart(0, "")).toBeNull();
+    expect(parseProcessStart(0, " \n")).toBeNull();
+    expect(parseProcessStart(0, "not a date")).toBeNull();
+  });
+
+  test("the pieces read this process's real start time as the local read does", async () => {
+    processStartEpochSecondsCtx.reset();
+    const local = processStartEpochSecondsCtx.fn(process.pid);
+    expect(local).not.toBeNull();
+    const proc = Bun.spawn(processStartCommand(process.pid), { stdout: "pipe", stderr: "ignore", env: processStartEnv() });
+    const stdout = await new Response(proc.stdout).text();
+    expect(parseProcessStart(await proc.exited, stdout)).toBe(local);
   });
 });
 

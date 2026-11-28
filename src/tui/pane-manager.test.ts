@@ -17,6 +17,7 @@ import { visibleWidth } from "@mariozechner/pi-tui";
 import { parseDenials } from "../agents";
 import { CYAN, YELLOW, RESET } from "./colors";
 import { localAgentKey } from "./row-keys";
+import { FOREST_REPO, FOREST_ROWS, managerForest } from "./test-manager-forest";
 
 /** Build a mock PaneCtx with a real RightPaneComponent */
 function makePaneCtx(overrides?: {
@@ -753,7 +754,7 @@ describe("REPO mode with coordinator", () => {
     const width = 30;
 
     // Reach into the shared cache (private) to observe the memoized array length.
-    const cache = (rp as any).repoCoordinatorWrapCache as { get(raw: string, w: number): string[] };
+    const cache = (rp as any).repoCoordinatorView.wrapCache as { get(raw: string, w: number): string[] };
 
     rp.renderRepoCoordinatorSection(width, 12, false);
     const cachedAfterFirst = cache.get(rp.repoCoordinatorOutput!, width);
@@ -845,6 +846,43 @@ describe("formatAgentRow favorite star", () => {
       expect(text.some((l) => l.includes("◆ plain-1"))).toBe(true);
       expect(text.some((l) => l.includes("★ plain-1"))).toBe(false);
     }
+  });
+});
+
+describe("TREE and REPO panes over the tree pipeline's cycle, self-managed and coordinator rows (plan Phase 11)", () => {
+  // rightPane.allAgents is the watcher's flat list (buildAgentTree →
+  // flattenAgentTree), which now holds the agents it used to drop.
+  /** The agent rows a rendered pane shows: id and depth (after the pane's one-column margin, four columns per level before the branch). */
+  function paneRows(lines: string[]): { id: string; depth: number }[] {
+    return lines.map(stripAnsi).flatMap((line) => {
+      const match = /^ ([│ ]*)[├└]── \S+ (agent-[\w-]+)/.exec(line);
+      return match ? [{ id: match[2]!, depth: match[1]!.length / 4 }] : [];
+    });
+  }
+
+  function paneWith(mode: "TREE" | "REPO"): RightPaneComponent {
+    const rp = new RightPaneComponent();
+    rp.displayHeight = 30;
+    rp.allAgents = managerForest().flatList;
+    rp.selectedRepo = { kind: "repo-header", repoName: FOREST_REPO, repoPath: "/repos/forest" };
+    rp.setMode(mode);
+    return rp;
+  }
+
+  const FOREST_DEPTHS = [0, 1, 2, 0, 0, 1];
+
+  test("TREE lists the cycle from its entry, the self-managed agent, and a hidden coordinator's children at the root", () => {
+    const rows = paneRows(paneWith("TREE").render(100));
+    expect(rows).toEqual([
+      ...FOREST_ROWS.map((id, i) => ({ id, depth: FOREST_DEPTHS[i]! })),
+      { id: "agent-other", depth: 0 },
+    ]);
+  });
+
+  test("REPO lists the repo's cycle, self-managed agent and coordinator's children, and not the coordinator", () => {
+    const lines = paneWith("REPO").render(100);
+    expect(paneRows(lines)).toEqual(FOREST_ROWS.map((id, i) => ({ id, depth: FOREST_DEPTHS[i]! })));
+    expect(lines.map(stripAnsi).join("\n")).not.toContain("agent-hub");
   });
 });
 

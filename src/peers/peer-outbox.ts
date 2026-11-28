@@ -1,4 +1,4 @@
-import { parseLifecycleRequest, lifecycleTimeout, lifecyclePast, type RemoteLifecycleRequest } from "./remote-lifecycle";
+import { parseHandoffLifecycleRequest, lifecycleTimeout, lifecyclePast, type HandoffLifecycleAction, type RemoteLifecycleRequest } from "./remote-lifecycle";
 import { requestLookup } from "../request-lookup";
 import { transferOwnerState, type TransferOwner, finishRecovery, inspectTransferDirectory, reclaimTransfer, safeTransferParent, sweepEntries, sweepTransferDirectory, transferDirectoryBatch, writeTransferOwner, stagingOwnerStart } from "./transfer-owner";
 import { cancellationPoll, cancellationMarkerExists, trackSendCleanup, warnSendCleanup } from "../send-cleanup";
@@ -101,7 +101,7 @@ export async function handoffRemoteMessage(peer: string, header: SendHeader, sig
   });
 }
 
-export function handoffRemoteLifecycle(peer: string, machine: string, lifecycle: RemoteLifecycleRequest, signal: AbortSignal): Promise<IbCommandResult> {
+export function handoffRemoteLifecycle(peer: string, machine: string, lifecycle: RemoteLifecycleRequest & { action: HandoffLifecycleAction }, signal: AbortSignal): Promise<IbCommandResult> {
   return handoffPeerRequest({
     signal, id: randomUUID(),
     success: output => lifecycle.keep
@@ -434,7 +434,7 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
                 result = { ok: true, id, output: await fetchWatchLog(peer, { signal: controller.signal }) };
               } else {
                 if (!runLifecycle) throw new Error("Remote lifecycle commands are unavailable");
-                result = { ok: true, id, output: await runLifecycle(peer, parseLifecycleRequest(lifecycle), { verifyClient, signal: controller.signal }) };
+                result = { ok: true, id, output: await runLifecycle(peer, parseHandoffLifecycleRequest(lifecycle), { verifyClient, signal: controller.signal }) };
               }
               tick();
             } finally { clearInterval(timer); }

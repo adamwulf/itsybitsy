@@ -49,6 +49,8 @@ export async function resolveHookLogAgentDir(cwd: string, agentId?: string): Pro
 /**
  * Collect non-archived agents for display, optionally filtered by manager.
  * Recursively walks children, pushing { agent, depth } into the result array.
+ * This draws the tree (`ib list`, `ib state`); `--manager` lists the agents
+ * a manager manages by metadata instead (collectManagedAgents in agents.ts).
  */
 export function collectAgents(
   agent: Agent,
@@ -63,26 +65,6 @@ export function collectAgents(
   result.push({ agent, depth });
   for (const child of agent.children) {
     collectAgents(child, depth + 1, managerFilter, result);
-  }
-}
-
-/**
- * Recursively search for a manager by ID in the agent tree.
- * When found, collects that manager's children using collectAgents.
- */
-export function findManagerInTree(
-  agent: Agent,
-  managerId: string,
-  result: { agent: Agent; depth: number }[],
-): void {
-  if (agent.id === managerId) {
-    for (const child of agent.children) {
-      collectAgents(child, 1, null, result);
-    }
-  } else {
-    for (const child of agent.children) {
-      findManagerInTree(child, managerId, result);
-    }
   }
 }
 
@@ -1360,7 +1342,7 @@ export async function main() {
     }
     case "list":
     case "ls": {
-      const { readAllAgents, buildAgentTree, detectAgentStates } = await import("./agents");
+      const { readAllAgents, buildAgentTree, collectManagedAgents, detectAgentStates } = await import("./agents");
       const repos = await listRepos();
       // Filter by --manager flag if provided
       const managerIdx = args.indexOf("--manager");
@@ -1383,22 +1365,9 @@ export async function main() {
       const roots = buildAgentTree(agents);
 
       if (jsonOutput) {
-        // Collect agents matching the manager filter (reuse extracted helpers)
-        const agentsToShow: { agent: Agent; depth: number }[] = [];
-        for (const root of roots) {
-          if (manager) {
-            if (!sameRepoPath(root.repoPath, manager.repoPath)) continue;
-            if (root.id === manager.id) {
-              for (const child of root.children) {
-                collectAgents(child, 1, null, agentsToShow);
-              }
-            } else {
-              findManagerInTree(root, manager.id, agentsToShow);
-            }
-          } else {
-            collectAgents(root, 0, null, agentsToShow);
-          }
-        }
+        // With --manager, the agents it manages by meta.manager (SPEC §9.3), not the drawn tree.
+        const agentsToShow: { agent: Agent; depth: number }[] = manager ? collectManagedAgents(agents, manager) : [];
+        if (!manager) for (const root of roots) collectAgents(root, 0, null, agentsToShow);
         const jsonData = agentsToShow.map(({ agent: a }) => ({
           id: a.id,
           nickname: a.meta.nickname ?? null,
@@ -1433,22 +1402,13 @@ export async function main() {
         isFirst = false;
         console.log(`${BOLD}${name}${RESET}  ${DIM}→  ${repo.path}${RESET}`);
 
-        // Collect agents to display (flat list with indentation for children)
+        // Collect agents to display (flat list with indentation for children).
+        // With --manager: the agents it manages by meta.manager (SPEC §9.3), in its repo only.
         const agentsToShow: { agent: Agent; depth: number }[] = [];
-        for (const root of repoRoots) {
-          if (manager) {
-            if (!sameRepoPath(root.repoPath, manager.repoPath)) continue;
-            // When filtering by manager, show direct children of the manager
-            if (root.id === manager.id) {
-              for (const child of root.children) {
-                collectAgents(child, 1, null, agentsToShow);
-              }
-            } else {
-              findManagerInTree(root, manager.id, agentsToShow);
-            }
-          } else {
-            collectAgents(root, 0, null, agentsToShow);
-          }
+        if (manager) {
+          if (sameRepoPath(repo.path, manager.repoPath)) agentsToShow.push(...collectManagedAgents(agents, manager));
+        } else {
+          for (const root of repoRoots) collectAgents(root, 0, null, agentsToShow);
         }
 
         if (agentsToShow.length === 0) {
@@ -1472,7 +1432,7 @@ export async function main() {
       break;
     }
     case "state": {
-      const { readAllAgents, buildAgentTree, detectAgentStates } = await import("./agents");
+      const { readAllAgents, buildAgentTree, collectManagedAgents, detectAgentStates } = await import("./agents");
       const {
         gatherAgentState,
         formatPidComponent,
@@ -1517,20 +1477,12 @@ export async function main() {
       for (const repo of repos) {
         const name = repoDisplayName(repo);
         const repoRoots = roots.filter((a) => a.repoName === name && !a.archived);
+        // With --manager: the agents it manages by meta.manager (SPEC §9.3), in its repo only.
         const rows: { agent: Agent; depth: number }[] = [];
-        for (const root of repoRoots) {
-          if (manager) {
-            if (!sameRepoPath(root.repoPath, manager.repoPath)) continue;
-            if (root.id === manager.id) {
-              for (const child of root.children) {
-                collectAgents(child, 1, null, rows);
-              }
-            } else {
-              findManagerInTree(root, manager.id, rows);
-            }
-          } else {
-            collectAgents(root, 0, null, rows);
-          }
+        if (manager) {
+          if (sameRepoPath(repo.path, manager.repoPath)) rows.push(...collectManagedAgents(agents, manager));
+        } else {
+          for (const root of repoRoots) collectAgents(root, 0, null, rows);
         }
         perRepo.push({ repoName: name, repoPath: repo.path, rows });
       }

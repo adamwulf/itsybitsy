@@ -10,7 +10,8 @@ import { afterEach, expect, mock, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { Agent } from "../agents";
+import { parseDenials, type Agent } from "../agents";
+import { readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText } from "./agent-reads";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { resetUserHome, setUserHome } from "../home";
 import { makeAgent, waitFor } from "../test-utils";
@@ -33,7 +34,7 @@ import { makeSpawnResult } from "../test-utils";
 import { PeerService } from "./service";
 import { addPeer, readPeers, removePeer, shortPeerId } from "./store";
 
-const ALLOWED_KEYS = ["agentIcon", "agentType", "createdEpoch", "id", "manager", "model", "nickname", "repoName", "repoPath", "repoRegistryName", "state"];
+const ALLOWED_KEYS = ["agentType", "createdEpoch", "icon", "id", "manager", "model", "nickname", "repoName", "repoPath", "repoRegistryName", "sandbox", "state", "summary"];
 
 const homes: string[] = [];
 const services: PeerService[] = [];
@@ -66,7 +67,8 @@ function inHome<T>(home: string, fn: () => Promise<T>): Promise<T> {
 /** A local agent with fields that must never cross the wire. */
 function localAgent(id: string, meta: Partial<Agent["meta"]> = {}): Agent {
   const agent = makeAgent({ id, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running" });
-  Object.assign(agent.meta, { prompt: "SECRET PROMPT", summary: "SECRET SUMMARY", agentType: "worker", ...meta });
+  // The summary's excerpt crosses the link (SPEC §20.4); with a summary set, no part of the prompt does.
+  Object.assign(agent.meta, { prompt: "SECRET PROMPT", summary: "Builds the app", agentType: "worker", ...meta });
   return agent;
 }
 
@@ -98,8 +100,12 @@ function makeNetwork(iroh: Iroh) {
 
       captureAgent: (repo, id, lines) => captureAgentPane(agents, repo, id, lines),
       captureCoordinator: async () => ({ state: "running", text: label + " coordinator" }),
-      captureDiff: (repo, id) => captureAgentDiff(agents, repo, id),
+      captureDiff: (repo, id, base, signal) => captureAgentDiff(agents, repo, id, base, { signal }),
       readPrompt: (repo, id) => readAgentPromptText(agents, repo, id),
+      readDiffText: (repo, id, signal) => readAgentDiffText(agents, repo, id, { signal }),
+      readStatus: (repo, id, signal) => readAgentStatusText(agents, repo, id, { signal }),
+      readLog: (repo, id, file, window, signal) => readAgentLogWindow(agents, repo, id, file, window, { signal }),
+      readDenials: (repo, id, signal) => readAgentDenials(agents, repo, id, { signal }),
       acquireLock: async () => ({ acquired: true }),
       releaseLock: async () => true,
       loadIdentity: () => inHome(home, loadOrCreateIdentity),
@@ -168,8 +174,8 @@ test("each side binds at boot and its poller fetches the other's snapshot, with 
   const seenByA = link(a)!.agents!;
   expect(seenByA).toEqual(toRemoteAgents(bAgents));
   expect(seenByA).toEqual([
-    { id: "agent-b1", nickname: "builder", repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", agentIcon: "◆", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: "claude:sonnet" },
-    { id: "agent-b2", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", agentIcon: "◆", state: "running", agentType: "worker", manager: "agent-b1", createdEpoch: 1_700_000_060, model: "claude:sonnet" },
+    { id: "agent-b1", nickname: "builder", repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: "claude:sonnet", icon: "◆", summary: "Builds the app", sandbox: "enabled" as const },
+    { id: "agent-b2", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: "agent-b1", createdEpoch: 1_700_000_060, model: "claude:sonnet", icon: "◆", summary: "Builds the app", sandbox: "enabled" as const },
   ]);
   for (const entry of seenByA) expect(Object.keys(entry).sort()).toEqual(ALLOWED_KEYS);
   // B sees A's agents without A's system coordinator.
@@ -364,7 +370,7 @@ test("opens an agent diff larger than the JSON reply limit over a paired loopbac
   await pairBoth(a, b);
   await bootPair(a, b);
   await waitFor(() => !!link(a)?.connected);
-  const reply = await a.service.fetchAgentDiff(b.id, "app", "worker");
+  const reply = await a.service.fetchAgentDiff(b.id, "app", "worker", "main");
   expect(reply.base).toBe(base);
   expect(reply.patch.length).toBeGreaterThan(1_048_576);
   expect(reply.patch.equals((await Bun.$`git diff --binary ${base}`.cwd(b.home).quiet()).stdout)).toBe(true);
@@ -383,6 +389,28 @@ test("reads a registered agent's prompt.txt over a paired loopback connection", 
   await waitFor(() => !!link(a)?.connected);
   expect(await a.service.fetchAgentPrompt(b.id, "app", "worker")).toBe("Build it\nthen test it");
   await expect(a.service.fetchAgentPrompt(b.id, "app", "missing")).rejects.toThrow("Agent not found");
+});
+
+test("reads a registered agent's log window and denials over a paired loopback connection", async () => {
+  const net = makeNetwork(await loadIroh());
+  const agent = localAgent("worker");
+  const a = await net.makeSide("a", []);
+  const b = await net.makeSide("b", [agent]);
+  agent.storageDir = join(b.home, "worker");
+  const denial = "[2026-11-27 09:00:00] [PreToolUse] Permission denied: Write /etc/hosts";
+  const log = `started\n${denial}\n\tdone\n`;
+  await Bun.write(join(agent.storageDir, "agent.log"), log);
+  await pairBoth(a, b);
+  await bootPair(a, b);
+  await waitFor(() => !!link(a)?.connected);
+  const size = Buffer.byteLength(log);
+  expect(await a.service.fetchAgentLog(b.id, "app", "worker", "agent-log", null)).toEqual({ size, window: null });
+  expect(await a.service.fetchAgentLog(b.id, "app", "worker", "agent-log", { rows: 10, scrollOffset: 0, bufferRows: 20 })).toEqual({
+    size,
+    window: { lines: ["started", denial, "   done", ""], fileSize: size, atTop: true, isPlaceholder: false, fileState: null },
+  });
+  expect(await a.service.fetchAgentDenials(b.id, "app", "worker")).toEqual({ total: 1, alerts: 0, denials: parseDenials([denial]) });
+  await expect(a.service.fetchAgentLog(b.id, "app", "missing", "agent-log", null)).rejects.toThrow("Agent not found");
 });
 
 test("agents send text and two files in both directions over real paired endpoints", async () => {

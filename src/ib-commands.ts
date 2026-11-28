@@ -8539,29 +8539,69 @@ export function resetDiffStatusSpawnRunner(): void {
 }
 
 /**
+ * Runs one git command of `diffAgent` or `statusAgent` and returns its
+ * trimmed output and exit code. A paired machine's read passes a bounded one
+ * (agent-reads.ts); everything else uses {@link runDiffStatusGit}.
+ */
+export type DiffStatusRunner = (cmd: string[]) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+
+/** The default runner: the whole output of each command, through {@link diffStatusSpawnCtx}. */
+const runDiffStatusGit: DiffStatusRunner = cmd => diffStatusSpawnCtx.run(cmd);
+
+/**
+ * Whether the agent's worktree is there: a directory at its path. One stat,
+ * never a listing, so a worktree with a huge top level costs nothing here (a
+ * paired machine's read runs this too, SPEC §20.4 "Agent right-pane reads").
+ */
+async function hasWorktreeDir(worktreePath: string): Promise<boolean> {
+  return (await stat(worktreePath).catch(() => null))?.isDirectory() ?? false;
+}
+
+/**
+ * The options a paired machine's DIFF and STATUS reads put right after
+ * `diff` in each `git diff`: git's own patch, with no external diff program
+ * (`diff.external`, `GIT_EXTERNAL_DIFF`, a `diff.<driver>.command`) and no
+ * textconv filter, so a peer's request never runs a program the host's git
+ * config names (SPEC §20.4 "Agent right-pane reads").
+ */
+export const BUILTIN_DIFF_OPTIONS: readonly string[] = ["--no-ext-diff", "--no-textconv"];
+
+/** What `diffAgent` and `statusAgent` take besides the agent. */
+export interface DiffStatusOptions {
+  /** Runs each git command: {@link runDiffStatusGit} when unset. */
+  run?: DiffStatusRunner;
+  /** Every `git diff` gets {@link BUILTIN_DIFF_OPTIONS}: a paired machine's read sets it. */
+  builtinDiff?: boolean;
+}
+
+/** `git diff` in `worktreePath` with `args`, after {@link BUILTIN_DIFF_OPTIONS} when `opts` asks for them. */
+function gitDiffCmd(worktreePath: string, opts: DiffStatusOptions | undefined, ...args: string[]): string[] {
+  return ["git", "-C", worktreePath, "diff", ...(opts?.builtinDiff ? BUILTIN_DIFF_OPTIONS : []), ...args];
+}
+
+/**
  * Native diff implementation — replaces `ib diff <id>`.
  * Runs git merge-base HEAD main, then git diff <merge-base> in the agent worktree.
  */
-export async function diffAgent(agent: Agent, opts?: { stat?: boolean }): Promise<IbCommandResult> {
+export async function diffAgent(agent: Agent, opts?: DiffStatusOptions & { stat?: boolean }): Promise<IbCommandResult> {
+  const run = opts?.run ?? runDiffStatusGit;
   const worktreePath = runtimeNames.agentWorktree(agent.repoPath, agent.id);
-  try {
-    await readdir(worktreePath);
-  } catch {
+  if (!(await hasWorktreeDir(worktreePath))) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' has no worktree` };
   }
 
   const parentBranch = agent.meta.manager ? `agent/${agent.meta.manager}` : "main";
   const agentBranch = `agent/${agent.id}`;
 
-  const mergeBase = await diffStatusSpawnCtx.run(["git", "-C", worktreePath, "merge-base", parentBranch, agentBranch]);
+  const mergeBase = await run(["git", "-C", worktreePath, "merge-base", parentBranch, agentBranch]);
   if (mergeBase.exitCode !== 0) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Failed to find merge-base between ${parentBranch} and ${agentBranch}: ${mergeBase.stderr}` };
   }
 
   const diffCmd = opts?.stat
-    ? ["git", "-C", worktreePath, "diff", "--stat", `${mergeBase.stdout}..${agentBranch}`]
-    : ["git", "-C", worktreePath, "diff", `${mergeBase.stdout}..${agentBranch}`];
-  const diff = await diffStatusSpawnCtx.run(diffCmd);
+    ? gitDiffCmd(worktreePath, opts, "--stat", `${mergeBase.stdout}..${agentBranch}`)
+    : gitDiffCmd(worktreePath, opts, `${mergeBase.stdout}..${agentBranch}`);
+  const diff = await run(diffCmd);
   return { ok: diff.exitCode === 0, exitCode: diff.exitCode, stdout: diff.stdout, stderr: diff.stderr };
 }
 
@@ -8605,11 +8645,10 @@ export async function diffCwd(opts?: { stat?: boolean }): Promise<IbCommandResul
  * Native status implementation — replaces `ib status <id>`.
  * Shows header, commits vs parent branch, uncommitted changes, and file change summary.
  */
-export async function statusAgent(agent: Agent): Promise<IbCommandResult> {
+export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promise<IbCommandResult> {
+  const run = opts?.run ?? runDiffStatusGit;
   const worktreePath = runtimeNames.agentWorktree(agent.repoPath, agent.id);
-  try {
-    await readdir(worktreePath);
-  } catch {
+  if (!(await hasWorktreeDir(worktreePath))) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' has no worktree` };
   }
 
@@ -8624,15 +8663,15 @@ export async function statusAgent(agent: Agent): Promise<IbCommandResult> {
   parts.push("");
 
   // Get merge-base
-  const mb = await diffStatusSpawnCtx.run(["git", "-C", worktreePath, "merge-base", parentBranch, agentBranch]);
+  const mb = await run(["git", "-C", worktreePath, "merge-base", parentBranch, agentBranch]);
   if (mb.exitCode === 0 && mb.stdout) {
     // Commits
-    const log = await diffStatusSpawnCtx.run(["git", "-C", worktreePath, "log", "--oneline", `${mb.stdout}..${agentBranch}`]);
+    const log = await run(["git", "-C", worktreePath, "log", "--oneline", `${mb.stdout}..${agentBranch}`]);
     const commitLines = log.stdout ? log.stdout.split("\n") : [];
     const commitCount = commitLines.length;
     if (commitCount > 0) {
       parts.push(`═══ Commits (${commitCount}) vs ${parentBranch} ═══`);
-      const formatted = await diffStatusSpawnCtx.run(["git", "-C", worktreePath, "log", "--format=  %h %s", `${mb.stdout}..${agentBranch}`]);
+      const formatted = await run(["git", "-C", worktreePath, "log", "--format=  %h %s", `${mb.stdout}..${agentBranch}`]);
       if (formatted.stdout) parts.push(formatted.stdout);
       parts.push("");
     } else {
@@ -8642,17 +8681,17 @@ export async function statusAgent(agent: Agent): Promise<IbCommandResult> {
   }
 
   // Uncommitted changes
-  const porcelain = await diffStatusSpawnCtx.run(["git", "-C", worktreePath, "status", "--porcelain"]);
+  const porcelain = await run(["git", "-C", worktreePath, "status", "--porcelain"]);
   if (porcelain.stdout) {
     parts.push("═══ Uncommitted Changes ═══");
-    const short = await diffStatusSpawnCtx.run(["git", "-C", worktreePath, "status", "--short"]);
+    const short = await run(["git", "-C", worktreePath, "status", "--short"]);
     if (short.stdout) parts.push(short.stdout);
     parts.push("");
   }
 
   // File change summary
   if (mb.exitCode === 0 && mb.stdout) {
-    const stat = await diffStatusSpawnCtx.run(["git", "-C", worktreePath, "diff", "--stat", `${mb.stdout}..${agentBranch}`]);
+    const stat = await run(gitDiffCmd(worktreePath, opts, "--stat", `${mb.stdout}..${agentBranch}`));
     if (stat.stdout) {
       const statLines = stat.stdout.split("\n");
       const summaryLine = statLines[statLines.length - 1]?.trim() ?? "";
@@ -8662,7 +8701,7 @@ export async function statusAgent(agent: Agent): Promise<IbCommandResult> {
 
         // Per-file details: numstat for line counts, name-status for status labels
         // Use a single combined call isn't possible, so run both with consistent filters
-        const numstatResult = await diffStatusSpawnCtx.run(["git", "-C", worktreePath, "diff", "--numstat", "-M", `${mb.stdout}..${agentBranch}`]);
+        const numstatResult = await run(gitDiffCmd(worktreePath, opts, "--numstat", "-M", `${mb.stdout}..${agentBranch}`));
         const fileStats = new Map<string, { added: string; deleted: string }>();
         if (numstatResult.stdout) {
           for (const line of numstatResult.stdout.split("\n")) {
@@ -8682,7 +8721,7 @@ export async function statusAgent(agent: Agent): Promise<IbCommandResult> {
           }
         }
 
-        const nameStatusResult = await diffStatusSpawnCtx.run(["git", "-C", worktreePath, "diff", "--name-status", "-M", `${mb.stdout}..${agentBranch}`]);
+        const nameStatusResult = await run(gitDiffCmd(worktreePath, opts, "--name-status", "-M", `${mb.stdout}..${agentBranch}`));
         const statusLabels = new Map<string, string>();
         if (nameStatusResult.stdout) {
           for (const line of nameStatusResult.stdout.split("\n")) {

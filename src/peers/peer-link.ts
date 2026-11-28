@@ -1,7 +1,17 @@
 import { suggestedAddress } from "../resolve-target";
 import { AmbiguousRemoteRehire, lifecycleTimeout, parseLifecycleRequest, type RemoteLifecycleOutcome, type RemoteLifecycleRequest } from "./remote-lifecycle";
 import { parsePermissionRequest, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
+import { parseEscRequest, type RemoteEscRequest } from "./remote-esc";
+import {
+  isRemoteManagerId, MAX_REASSIGN_CANDIDATES, parseReassignCandidatesRequest, REMOTE_MANAGER_ID_MAX_CHARS, type ReassignCandidatesRequest,
+} from "./remote-reassign";
+import {
+  clampSnapshotWidth, parseSnapshotNoteRequest, parseSnapshotRequest, PEER_SNAPSHOT_TIMEOUT_MS,
+  type HostSnapshot, type RemoteSnapshotNoteRequest, type RemoteSnapshotReply, type RemoteSnapshotRequest,
+} from "./remote-snapshot";
+import { snapshotHead } from "../agent-snapshot";
 import { trackSendCleanup } from "../send-cleanup";
+import { cleanField, cleanLines } from "./peer-text";
 import { singleLine } from "./single-line";
 /**
  * The trusted link between paired installs (docs/plans/iroh-peering.md,
@@ -24,14 +34,16 @@ import { singleLine } from "./single-line";
  * A stream whose first byte is 1 is a long-lived remote terminal, served by
  * terminal-host.ts (SPEC §20.4 "Remote terminal").
  *
- * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, new-agent, lifecycle, acknowledge, permissions and send.
+ * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads and the agent probe (agent-reads.ts), new-agent, lifecycle, reassign-candidates, acknowledge, permissions, agent-esc, the snapshot ops (remote-snapshot.ts) and send.
  * A `watch-log` reply (`ib export-logs`, "Watch log copies") is framed like `agent-diff`.
  *
  * A request over its op-specific cap, or one that is not UTF-8, not JSON, not an object
  * or has no op, closes the connection with {@link PEER_CLOSE.error} and the
- * reason. The agent list carries only the fields of {@link RemoteAgent} (SPEC §20.4), never
- * prompts, logs or tmux output, and never the system coordinator. A prompt is read
- * on its own request, only while the other side shows it.
+ * reason. The agent list carries only the fields of {@link RemoteAgent} (SPEC §20.4):
+ * a one-line excerpt of at most 160 characters of each summary or prompt (all of
+ * a prompt that short, when there is no summary), never logs or tmux output, and
+ * never the system coordinator. The rest of a longer prompt is read on its own
+ * request, only while the other side shows it.
  *
  * The transport is the pair protocol's seam ({@link PairConnection}):
  * service.ts adapts the iroh wrapper with `toPairConnection`, and the tests use
@@ -39,10 +51,11 @@ import { singleLine } from "./single-line";
  * throws {@link PairProtocolError} when the stream is over its limit.
  */
 
-import { CHUNK_BYTES, IDLE_TIMEOUT_MS } from "./transfer-limits";
+import { CHUNK_BYTES, IDLE_TIMEOUT_MS, PEER_MAX_REPLY_BYTES } from "./transfer-limits";
 import type { TransferActivity } from "./transfer-activity";
 import { createHash } from "node:crypto";
-import { MAX_AGENT_DIFF_BYTES, type AgentDiff } from "./agent-diff";
+import { Pacer, type PaceOptions } from "../cooperative";
+import { isAgentDiffBase, isManagerRef, MAX_AGENT_DIFF_BYTES, type AgentDiff, type AgentDiffBase, type ManagerDiff } from "./agent-diff";
 import { describeWatchLogFiles, isWatchLogFileName, totalWatchLogBytes, WATCH_LOG_FILE_NAMES, WATCH_LOG_MAX_BYTES, type PeerWatchLog, type WatchLogFile } from "./watch-log-files";
 import { join } from "node:path";
 import { openStagedFile } from "./remote-attachments";
@@ -52,8 +65,15 @@ import {
 } from "./send-frame";
 import { isStoredRepoName, repoDisplayName, type RepoEntry } from "../registry";
 import { isValidAgentId } from "../validation";
-import { resolveAgentIcon, type Agent, type PendingQuestion } from "../agents";
-import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
+import { resolveAgentIcon, type Agent, type AgentMeta, type DenialEntry, type PendingQuestion } from "../agents";
+import { KERNEL_SANDBOX_STATES, kernelSandboxStatus, type KernelSandboxState } from "../agent-cli";
+import type { PathsConfig } from "../sandbox";
+import { truncateToWidth } from "@mariozechner/pi-tui";
+import {
+  isSharedAgent, MAX_PEER_DENIALS, PEER_LOG_FILE_NAMES, PEER_LOG_WINDOW_LIMITS,
+  type AgentLogRead, type AgentTextRead, type PeerDenials, type PeerLogFile, type PeerLogReply, type PeerLogWindow, type PeerLogWindowRequest,
+} from "./agent-reads";
+import { MAX_GIT_HEAD_CHARS, pathsProjection, type AgentProbe, type GitStatusProbe, type ProbeLights } from "../agent-probe";
 import { isSafeCloneRelPath } from "../clone-repo";
 import { PairProtocolError, type PairCloseInfo, type PairConnection, type PairStream } from "./pairing";
 import { shortPeerId } from "./store";
@@ -94,8 +114,10 @@ export interface RemoteNewAgentRequest {
   /** Staged attachments, numbered in `OutgoingTransfer.filesDir`. With any, the request is framed like `send`. */
   files?: AttachmentEntry[];
 }
-/** Longest reply the dialer reads (`readToEnd` limit), and the cap on the agent list. */
-export const PEER_MAX_REPLY_BYTES = 1_048_576;
+// Longest reply the dialer reads (`readToEnd` limit), and the cap on the agent
+// list. It lives in transfer-limits.ts so the host's right-pane readers
+// (agent-reads.ts) can bound their work by it without importing this module.
+export { PEER_MAX_REPLY_BYTES };
 
 /**
  * The send priority of a request stream that carries attachment bodies (a
@@ -132,14 +154,52 @@ export interface RemoteAgent {
   /** The agent's state on the other install (an AgentState there; kept as text here). */
   state: string;
   agentType: string | null;
-  /** The symbol shown in the sending install's agent tree. */
-  agentIcon: string;
   /** The id of the agent's manager, so the receiving side can nest it. */
   manager: string | null;
   /** The agent's `meta.created_epoch` (seconds), so the receiving side can sort it in spawn order. */
   createdEpoch: number;
   /** The agent's `meta.model` (`<cli>:<model>`), so the receiving side slices the right CLI's input box off its capture and shows it as the info panel's `Model:` row. */
   model: string | null;
+  /** The agent's type icon on the other install (`resolveAgentIcon`); at most two cells once received. */
+  icon: string;
+  /**
+   * A one-line excerpt of the agent's `meta.summary`, else its `meta.prompt`,
+   * of at most {@link REMOTE_SUMMARY_MAX_CHARS} characters: what the receiving
+   * row and info panel show. A prompt that short crosses whole (newlines as
+   * spaces); the full text of a longer one is read on its own request.
+   */
+  summary: string;
+  /**
+   * The info panel's `Sandbox:` text on the other install (`kernelSandboxStatus`): one of {@link KERNEL_SANDBOX_STATES}.
+   * Its path lists cross only in the `agent-probe` reply, for the selected agent.
+   */
+  sandbox: KernelSandboxState;
+}
+
+/** The longest summary excerpt in an agent entry, in characters (code points), its `…` included. */
+export const REMOTE_SUMMARY_MAX_CHARS = 160;
+/** The widest agent icon drawn from the other side, in terminal cells. */
+const REMOTE_ICON_MAX_CELLS = 2;
+
+/** `text` cut to `max` code points, the last one `…` when it is cut. */
+function capChars(text: string, max: number): string {
+  if (text.length <= max) return text;
+  // Each code point is one or two UTF-16 units, so a text of more than
+  // 2 * max units has more than max code points: only its head is split.
+  const head = Array.from(text.slice(0, 2 * max));
+  if (head.length <= max && text.length <= 2 * max) return text;
+  return `${head.slice(0, max - 1).join("")}…`;
+}
+
+/**
+ * The summary excerpt of an agent entry: the summary, else the prompt, with
+ * newlines as spaces, as the local row shows it, cut to
+ * {@link REMOTE_SUMMARY_MAX_CHARS}. It is cut first, so a long prompt costs
+ * only its head on every poll; a newline and a space are one unit each, so
+ * the cut falls in the same place.
+ */
+export function summaryExcerpt(meta: Pick<AgentMeta, "summary" | "prompt">): string {
+  return capChars(meta.summary ?? meta.prompt, REMOTE_SUMMARY_MAX_CHARS).replace(/\n/g, " ");
 }
 
 export interface RemoteRepo {
@@ -176,18 +236,33 @@ export function clampPaneLines(lines: number): number {
   return Math.min(5000, Math.max(200, Math.trunc(lines)));
 }
 
+/**
+ * A pane reply. `text` is null only on an `agent-pane` reply, when the
+ * agent's tmux session is unavailable (SPEC §20.4): the viewer then shows
+ * the local no-session panel with `state`.
+ */
 export interface PeerPane {
   state: string;
-  text: string;
+  text: string | null;
 }
 
 function sanitizePane(text: string): string {
   return linkifyMessageUrls(keepAllowedLinks(expandTabs(text)));
 }
 
-/** Budget the encoded JSON (including escaped newlines, link escapes and UTF-8). */
+/**
+ * Budget the encoded JSON (including escaped newlines, link escapes and UTF-8).
+ * The reply shape is checked here, not only by the providers' types: `text`
+ * is a string, or null on an `agent-pane` reply (no live session). Anything
+ * else throws, and the handler answers with an error reply, as for a failed
+ * capture.
+ */
 function encodePane(op: PeerPaneTarget["op"], pane: PeerPane): Uint8Array {
+  if (typeof pane.text !== "string" && !(pane.text === null && op === "agent-pane")) {
+    throw new Error(op === "coordinator-pane" ? "Coordinator capture failed" : "Agent capture failed");
+  }
   const state = cleanRemoteText(pane.state);
+  if (pane.text === null) return encodeJson({ op, state, text: null });
   const encode = (text: string) => encodeJson({ op, state, text });
   const text = sanitizePane(pane.text);
   const reply = encode(text);
@@ -217,6 +292,167 @@ function encodePane(op: PeerPaneTarget["op"], pane: PeerPane): Uint8Array {
     start--;
   }
   return encode(chars.slice(start).join("") + (first < lines.length ? "\n" : "") + tail);
+}
+
+/** The last line of a DIFF or STATUS reply that the reply cap cut. */
+export const PEER_TEXT_CUT_LINE = `── cut at the ${PEER_MAX_REPLY_BYTES}-byte reply limit ──`;
+
+/** The bytes `value` adds inside a JSON reply: its encoded JSON, quotes included for a string. */
+const jsonBytes = (value: unknown): number => Buffer.byteLength(JSON.stringify(value));
+
+/**
+ * A DIFF or STATUS reply (SPEC §20.4 "Agent right-pane reads"): the text
+ * cleaned with {@link cleanLines}, then measured. Both panes are top-anchored,
+ * so a text over the reply cap keeps the leading whole lines that fit and
+ * ends with {@link PEER_TEXT_CUT_LINE}. A text the host cut while it
+ * collected git's output (each cut output already ends on a whole line)
+ * ends with that line too, even when it would fit.
+ */
+function encodeTopText(op: "agent-diff-text" | "agent-status", { text, cut }: AgentTextRead): Uint8Array {
+  const clean = cleanLines(text);
+  if (!cut) {
+    const reply = encodeJson({ op, text: clean });
+    if (reply.length <= PEER_MAX_REPLY_BYTES) return reply;
+  }
+  // Each kept line costs its JSON text and the escaped line break after it
+  // (`\n`, 2 bytes): as many bytes as its quoted JSON string.
+  let remaining = PEER_MAX_REPLY_BYTES - encodeJson({ op, text: PEER_TEXT_CUT_LINE }).length;
+  const lines = clean.split("\n");
+  let kept = 0;
+  while (kept < lines.length) {
+    const cost = jsonBytes(lines[kept]);
+    if (cost > remaining) break;
+    remaining -= cost;
+    kept++;
+  }
+  return encodeJson({ op, text: [...lines.slice(0, kept), PEER_TEXT_CUT_LINE].join("\n") });
+}
+
+/** A log or denial line as it crosses: tabs expanded, every control and format character dropped (one line). */
+const cleanLine = (text: string): string => cleanField(expandTabs(text));
+
+/**
+ * An `agent-log` reply. Each window line is cleaned before it is measured. A
+ * window is bottom-anchored, so one over the reply cap keeps the newest lines
+ * that fit and reports `atTop: false`; when even the newest line does not
+ * fit, the window is the local `<file> line too long to window` placeholder.
+ */
+function encodeLogReply({ size, window }: AgentLogRead, fileName: string): Uint8Array {
+  if (window === null) return encodeJson({ op: "agent-log", size, window: null });
+  const fileState = window.fileState ?? null;
+  const encode = (lines: string[], atTop: boolean, isPlaceholder: boolean, state: PeerLogWindow["fileState"]) =>
+    encodeJson({ op: "agent-log", size, window: { lines, fileSize: window.fileSize, atTop, isPlaceholder, fileState: state } });
+  const lines = window.lines.map(cleanLine);
+  const reply = encode(lines, window.atTop, window.isPlaceholder, fileState);
+  if (reply.length <= PEER_MAX_REPLY_BYTES) return reply;
+  // Each kept line costs its JSON string and a comma, one comma fewer than lines.
+  let remaining = PEER_MAX_REPLY_BYTES - encode([], false, window.isPlaceholder, fileState).length + 1;
+  let first = lines.length;
+  while (first > 0) {
+    const cost = jsonBytes(lines[first - 1]) + 1;
+    if (cost > remaining) break;
+    remaining -= cost;
+    first--;
+  }
+  const newest = lines.findLastIndex(line => line !== "");
+  if (newest >= 0 && first > newest) return encode([`${fileName} line too long to window`], false, true, null);
+  return encode(lines.slice(first), false, window.isPlaceholder, fileState);
+}
+
+/**
+ * An `agent-denials` reply: `total` and `alerts` as the host's scan counted
+ * them over the whole log, and `denials` the newest {@link MAX_PEER_DENIALS}
+ * of the entries it kept, each cleaned, less the oldest until the reply fits
+ * its cap.
+ */
+function encodeDenialsReply({ total, alerts, denials: entries }: PeerDenials): Uint8Array {
+  const denials = entries.slice(-MAX_PEER_DENIALS).map(({ timestamp, epoch, line }) => ({ timestamp: cleanLine(timestamp), epoch, line: cleanLine(line) }));
+  const encode = (list: DenialEntry[]) => encodeJson({ op: "agent-denials", total, alerts, denials: list });
+  const reply = encode(denials);
+  if (reply.length <= PEER_MAX_REPLY_BYTES) return reply;
+  let remaining = PEER_MAX_REPLY_BYTES - encode([]).length + 1;
+  let first = denials.length;
+  while (first > 0) {
+    const cost = jsonBytes(denials[first - 1]) + 1;
+    if (cost > remaining) break;
+    remaining -= cost;
+    first--;
+  }
+  return encode(denials.slice(first));
+}
+
+/** A HEAD hash as an `agent-probe` reply carries it: 1 to {@link MAX_GIT_HEAD_CHARS} hex digits. */
+const isProbeHead = (value: unknown): value is string =>
+  typeof value === "string" && value.length >= 1 && value.length <= MAX_GIT_HEAD_CHARS && /^[0-9a-f]+$/i.test(value);
+
+/** A commit count as an `agent-probe` reply carries it: a safe integer from 0. */
+const isProbeCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * An `agent-probe` reply: the three lights (the CLI's null while unknown),
+ * the three Git Status fields and the three path lists, nothing else. A
+ * field the dialer would refuse is sent as null: a head that is not 1 to
+ * {@link MAX_GIT_HEAD_CHARS} hex digits, a count that is not a safe integer
+ * from 0. The path lists are the reader's cut by {@link pathsProjection}:
+ * no more than the panel shows.
+ */
+function encodeProbeReply({ lights, git, paths }: AgentProbe): Uint8Array {
+  const shown = pathsProjection(paths);
+  return encodeJson({
+    op: "agent-probe",
+    lights: { cli: typeof lights.cli === "boolean" ? lights.cli : null, watchdog: lights.watchdog, tmux: lights.tmux },
+    git: {
+      cleanliness: git.cleanliness === "clean" || git.cleanliness === "dirty" ? git.cleanliness : null,
+      head: isProbeHead(git.head) ? git.head : null,
+      commits: isProbeCount(git.commits) ? git.commits : null,
+    },
+    paths: { allowRead: shown.allowRead, allowWrite: shown.allowWrite, deny: shown.deny },
+  });
+}
+
+/** The bytes of a patch one `update` of an `agent-diff` reply's SHA-256 hashes: the pacing's unit of work. */
+export const DIFF_HASH_CHUNK_BYTES = 1024 * 1024;
+
+/**
+ * The SHA-256 of `body` in hex, hashed {@link DIFF_HASH_CHUNK_BYTES} at a
+ * time under `pacer`: it gives the event loop back between two chunks once a
+ * slice is spent, and its check after each yield stops the hashing there.
+ * The digest is the one-shot digest of `body`.
+ */
+async function pacedSha256(body: Uint8Array, pacer: Pacer): Promise<string> {
+  const hash = createHash("sha256");
+  for (let offset = 0; offset < body.length; offset += DIFF_HASH_CHUNK_BYTES) {
+    const chunk = body.subarray(offset, offset + DIFF_HASH_CHUNK_BYTES);
+    hash.update(chunk);
+    await pacer.spent(chunk.length);
+  }
+  return hash.digest("hex");
+}
+
+/**
+ * An `agent-diff` reply (SPEC §20.4 "Remote agent diffs"): the frame header
+ * `{op, base, size, sha256, manager}`, then the worktree patch, then for the
+ * `manager` base the manager's patch. `manager` is null for the `main` base,
+ * and for the `manager` base the branch with its patch's size and SHA-256.
+ * Each body is at most {@link MAX_AGENT_DIFF_BYTES}, and a capture whose
+ * shape is not its base's fails. Both patches are hashed under `pacer`
+ * ({@link pacedSha256}), so up to 128 MiB of hashing shares the event loop;
+ * the bytes are the same as at once.
+ */
+async function encodeDiffReply({ base: mergeBase, patch, manager }: AgentDiff, base: AgentDiffBase, pacer: Pacer): Promise<Uint8Array[]> {
+  if (patch.length > MAX_AGENT_DIFF_BYTES) throw new Error("Agent diff exceeds 64 MiB");
+  if (manager && manager.patch.length > MAX_AGENT_DIFF_BYTES) throw new Error("Manager branch diff exceeds 64 MiB");
+  if ((manager === null) !== (base === "main") || (manager && !isManagerRef(manager.ref))) throw new Error("Agent diff capture failed");
+  const sha256 = await pacedSha256(patch, pacer);
+  const managerSha256 = manager && await pacedSha256(manager.patch, pacer);
+  return [
+    encodeFrameHeader({
+      op: "agent-diff", base: mergeBase, size: patch.length, sha256,
+      manager: manager && { ref: manager.ref, size: manager.patch.length, sha256: managerSha256 },
+    }),
+    patch,
+    ...(manager ? [manager.patch] : []),
+  ];
 }
 
 /**
@@ -285,14 +521,15 @@ function sendDiagnostic(text: string) {
 
 /**
  * The reply's agent list, from the watcher's last fully detected snapshot
- * (`AgentWatcher.lastDetectedAgents` in `ib watch`): the
+ * (`AgentWatcher.lastDetectedAgents` in `ib watch`): the thirteen
  * allowed fields of each agent, and no system coordinator. (The system
  * coordinator has no agent directory, so the watcher never lists it; the
- * filter keeps it out even if that changes.)
+ * filter keeps it out even if that changes.) The right-pane reads serve the
+ * same agents (`isSharedAgent`).
  */
 export function toRemoteAgents(agents: readonly Agent[]): RemoteAgent[] {
   return agents
-    .filter((a) => !a.metadataError && a.meta.agentType !== SYSTEM_COORDINATOR_TYPE)
+    .filter(isSharedAgent)
     .map((a) => ({
       id: a.id,
       nickname: a.meta.nickname ?? null,
@@ -301,10 +538,12 @@ export function toRemoteAgents(agents: readonly Agent[]): RemoteAgent[] {
       repoPath: a.repoPath,
       state: a.state,
       agentType: a.meta.agentType ?? null,
-      agentIcon: resolveAgentIcon(a.meta),
       manager: a.meta.manager ?? null,
       createdEpoch: a.meta.created_epoch,
       model: a.meta.model ?? null,
+      icon: resolveAgentIcon(a.meta),
+      summary: summaryExcerpt(a.meta),
+      sandbox: kernelSandboxStatus(a.meta),
     }));
 }
 
@@ -356,31 +595,37 @@ export function decodePeerRequest(bytes: Uint8Array): Record<string, unknown> & 
 }
 
 /**
- * Strip control and format characters from a field the other side sent, so it
- * is safe to draw in the TUI: \p{Cc} (escape sequences, newlines, tabs) and
- * \p{Cf} (bidi overrides that reorder the rest of the row, zero-width marks).
+ * A received icon: {@link cleanField}, then cut to {@link REMOTE_ICON_MAX_CELLS}
+ * cells as the tree measures them, so it cannot widen the name column.
+ * (`truncateToWidth` adds a reset when it cuts; the cleaned text has no other escape.)
  */
-const cleanField = (text: string): string => text.replace(/[\p{Cc}\p{Cf}]/gu, "");
-/** {@link cleanField} for multi-line text: newlines are kept and tabs become spaces. */
-const cleanLines = (text: string): string => expandTabs(text).replace(/[^\P{Cc}\n]|\p{Cf}/gu, "");
+const cleanIcon = (text: string): string => truncateToWidth(cleanField(text), REMOTE_ICON_MAX_CELLS, "").replaceAll("\x1b[0m", "");
+/**
+ * A received summary excerpt: one line, control characters as spaces and
+ * format characters dropped, cut to {@link REMOTE_SUMMARY_MAX_CHARS}.
+ */
+const cleanExcerpt = (text: string): string =>
+  capChars(text.replace(/\p{Cc}/gu, " ").replace(/\p{Cf}/gu, ""), REMOTE_SUMMARY_MAX_CHARS);
 
 function parseRemoteAgent(entry: unknown, index: number): RemoteAgent {
   const malformed = () => new PeerProtocolError(`agent ${index} in the reply is malformed`);
   if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw malformed();
   const e = entry as Record<string, unknown>;
-  const required = (key: string): string => {
+  const text = (key: string): string => {
     const value = e[key];
     if (typeof value !== "string") throw malformed();
-    return cleanField(value);
+    return value;
   };
+  const required = (key: string): string => cleanField(text(key));
   const optional = (key: string): string | null => {
     const value = e[key];
     if (value === undefined || value === null) return null;
     if (typeof value !== "string") throw malformed();
     return cleanField(value);
   };
-  const { createdEpoch } = e;
+  const { createdEpoch, sandbox } = e;
   if (typeof createdEpoch !== "number" || !Number.isFinite(createdEpoch)) throw malformed();
+  if (typeof sandbox !== "string" || !(KERNEL_SANDBOX_STATES as readonly string[]).includes(sandbox)) throw malformed();
   // A new object with only the allowed fields: anything else the other side
   // sent is dropped here.
   return {
@@ -391,10 +636,12 @@ function parseRemoteAgent(entry: unknown, index: number): RemoteAgent {
     repoPath: required("repoPath"),
     state: required("state"),
     agentType: optional("agentType"),
-    agentIcon: required("agentIcon"),
     manager: optional("manager"),
     createdEpoch,
     model: optional("model"),
+    icon: cleanIcon(text("icon")),
+    summary: cleanExcerpt(text("summary")),
+    sandbox: sandbox as KernelSandboxState,
   };
 }
 
@@ -534,6 +781,57 @@ function errorDetail(err: unknown): string {
 // Dialer
 // ---------------------------------------------------------------------------
 
+/** What {@link ReplyRules.success} returns for a reply that is not the op's success. */
+export const NOT_SUCCESS: unique symbol = Symbol("not a success reply");
+
+/**
+ * How {@link decodeReply} reads one op's JSON reply. Each op keeps its own
+ * cleaning of the other side's text and its own malformed-reply message.
+ */
+export interface ReplyRules<T> {
+  /** The result, its text cleaned, when `reply` is this op's success; else {@link NOT_SUCCESS}. */
+  success(reply: Record<string, unknown>): T | typeof NOT_SUCCESS;
+  /**
+   * The message of the {@link PeerErrorReply} for `{"op":"error","reason":<string>}`:
+   * `reason` cleaned this op's way (`cleanRemoteText`, `sendDiagnostic` or `lifecycleText`).
+   */
+  refusal(reason: string, reply: Record<string, unknown>): string;
+  /** The message of the {@link PeerProtocolError} for any other reply. */
+  malformed: string;
+  /**
+   * Read the success before the error reply. A reply that is both is then a
+   * success: acknowledge, new-agent and send read `ok` first; the other ops
+   * read an error reply first.
+   */
+  successFirst?: boolean;
+  /**
+   * An error reply whose cleaned reason is `busy, try again` is a
+   * {@link PeerBusyReply}: the right-pane reads and the prompt read, which
+   * the dashboard skips and reads again at the mode's next load, and the
+   * agent probe, the diff, the snapshot ops and the reassign candidates,
+   * which share the right-pane reads' slots.
+   */
+  busy?: true;
+}
+
+/**
+ * One JSON reply, read by its op's `rules`: the op's result, a
+ * {@link PeerErrorReply} for an error reply, or a {@link PeerProtocolError}
+ * for anything else, including bytes that are not a JSON object.
+ */
+export function decodeReply<T>(bytes: Uint8Array, rules: ReplyRules<T>): T {
+  const reply = decodeObject(bytes, "reply");
+  let result = rules.successFirst ? rules.success(reply) : NOT_SUCCESS;
+  if (result !== NOT_SUCCESS) return result;
+  if (reply.op === "error" && typeof reply.reason === "string") {
+    const reason = rules.refusal(reply.reason, reply);
+    throw rules.busy && reason === "busy, try again" ? new PeerBusyReply(reason) : new PeerErrorReply(reason);
+  }
+  if (!rules.successFirst) result = rules.success(reply);
+  if (result === NOT_SUCCESS) throw new PeerProtocolError(rules.malformed);
+  return result;
+}
+
 /**
  * Ask for the other install's agents on its own bi stream. Throws on any
  * failure: the transport's error, a {@link PeerErrorReply}, or a
@@ -547,31 +845,232 @@ export function requestAgents(conn: PairConnection, setTimer = realTimer, timeou
 }
 
 export function requestPane(conn: PairConnection, target: PeerPaneTarget, lines: number, setTimer = realTimer, keepOpenOnTimeout?: () => boolean): Promise<PeerPane> {
-  return clientExchange(conn, encodeJson({ ...target, lines: clampPaneLines(lines) }), bytes => {
-    const reply = decodeObject(bytes, "reply");
-    if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(cleanRemoteText(reply.reason));
-    if (reply.op !== target.op || typeof reply.state !== "string" || typeof reply.text !== "string") {
-      throw new PeerProtocolError(`malformed ${target.op} reply`);
-    }
-    return { state: cleanRemoteText(reply.state), text: sanitizePane(reply.text) };
-  }, { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error(target.op === "agent-pane" ? "Agent pane request timed out" : "Coordinator pane request timed out")], keepOpenOnTimeout });
+  return clientExchange(conn, encodeJson({ ...target, lines: clampPaneLines(lines) }), bytes => decodeReply(bytes, {
+    success: reply => {
+      // `text: null` (no live session) is an agent-pane reply only; the key is required.
+      const noSession = reply.text === null && target.op === "agent-pane";
+      if (reply.op !== target.op || typeof reply.state !== "string" || (typeof reply.text !== "string" && !noSession)) return NOT_SUCCESS;
+      return { state: cleanRemoteText(reply.state), text: typeof reply.text === "string" ? sanitizePane(reply.text) : null };
+    },
+    refusal: cleanRemoteText,
+    malformed: `malformed ${target.op} reply`,
+  }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error(target.op === "agent-pane" ? "Agent pane request timed out" : "Coordinator pane request timed out")], keepOpenOnTimeout });
 }
 
 /** The agent's prompt as its own INITIAL PROMPT pane shows it, safe to draw. */
 export function requestAgentPrompt(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<string> {
-  return clientExchange(conn, encodeJson({ op: "agent-prompt", repo, id }), bytes => {
-    const reply = decodeObject(bytes, "reply");
-    if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(cleanRemoteText(reply.reason));
-    if (reply.op !== "agent-prompt" || typeof reply.prompt !== "string") throw new PeerProtocolError("malformed agent-prompt reply");
-    return cleanLines(reply.prompt);
-  }, { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Agent prompt request timed out")] });
+  return clientExchange(conn, encodeJson({ op: "agent-prompt", repo, id }), bytes => decodeReply(bytes, {
+    success: reply => reply.op !== "agent-prompt" || typeof reply.prompt !== "string" ? NOT_SUCCESS : cleanLines(reply.prompt),
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-prompt reply",
+    busy: true,
+  }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Agent prompt request timed out")] });
 }
 
-export function requestAgentDiff(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<AgentDiff> {
-  return clientExchange(conn, encodeJson({ op: "agent-diff", repo, id }), { read: readDiffReply }, { setTimer });
+/** DIFF and STATUS run git on the other side. */
+const AGENT_TEXT_TIMEOUT_MS = 30_000;
+/** The log and denials reads read one file. */
+const AGENT_FILE_TIMEOUT_MS = 15_000;
+
+/** A DIFF or STATUS read: the text its own pane shows, safe to draw (line breaks kept). */
+function requestAgentText(conn: PairConnection, op: "agent-diff-text" | "agent-status", repo: string, id: string, setTimer: Timer, timedOut: string): Promise<string> {
+  return clientExchange(conn, encodeJson({ op, repo, id }), bytes => decodeReply(bytes, {
+    success: reply => reply.op !== op || typeof reply.text !== "string" ? NOT_SUCCESS : cleanLines(reply.text),
+    refusal: cleanRemoteText,
+    malformed: `malformed ${op} reply`,
+    busy: true,
+  }), { setTimer, timeout: [AGENT_TEXT_TIMEOUT_MS, new Error(timedOut)] });
 }
 
-async function readDiffReply(stream: Pick<PairStream, "read">, options: FileBodyOptions): Promise<AgentDiff> {
+/** The agent's DIFF pane text on its own machine: its branch's committed diff against its parent, cleaned and capped. */
+export function requestAgentDiffText(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<string> {
+  return requestAgentText(conn, "agent-diff-text", repo, id, setTimer, "Agent diff request timed out");
+}
+
+/** The agent's STATUS pane text on its own machine, cleaned and capped. */
+export function requestAgentStatus(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<string> {
+  return requestAgentText(conn, "agent-status", repo, id, setTimer, "Agent status request timed out");
+}
+
+/** A size or count from the other side: a safe integer from 0. */
+const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/** A received log window, every field required with its type; null when it is not one. */
+function parseLogWindow(value: unknown): PeerLogWindow | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const { lines, fileSize, atTop, isPlaceholder, fileState } = value as Record<string, unknown>;
+  if (!Array.isArray(lines) || !lines.every(line => typeof line === "string") || !isCount(fileSize)
+    || typeof atTop !== "boolean" || typeof isPlaceholder !== "boolean"
+    || !(fileState === null || fileState === "missing" || fileState === "empty")) return null;
+  return { lines: lines.map(cleanLine), fileSize, atTop, isPlaceholder, fileState };
+}
+
+/** `value` clamped into `limit`: the dialer asks only for what the other side accepts. */
+const clampWindowInput = (value: number, { min, max }: { min: number; max: number }): number =>
+  Number.isFinite(value) ? Math.min(max, Math.max(min, Math.trunc(value))) : min;
+
+/**
+ * One of the agent's logs on its own machine: the file's size, and with
+ * `window` the window its local tail-log pane reads, each line safe to draw.
+ * The window's inputs are clamped into {@link PEER_LOG_WINDOW_LIMITS}.
+ */
+export function requestAgentLog(conn: PairConnection, repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null,
+  setTimer = realTimer): Promise<PeerLogReply> {
+  const asked = window && {
+    rows: clampWindowInput(window.rows, PEER_LOG_WINDOW_LIMITS.rows),
+    scrollOffset: clampWindowInput(window.scrollOffset, PEER_LOG_WINDOW_LIMITS.scrollOffset),
+    bufferRows: clampWindowInput(window.bufferRows, PEER_LOG_WINDOW_LIMITS.bufferRows),
+  };
+  return clientExchange(conn, encodeJson({ op: "agent-log", repo, id, file, window: asked }), bytes => decodeReply(bytes, {
+    success: reply => {
+      if (reply.op !== "agent-log" || !(reply.size === null || isCount(reply.size))) return NOT_SUCCESS;
+      // A window exactly when this side asked for one.
+      if (asked === null) return reply.window === null ? { size: reply.size, window: null } : NOT_SUCCESS;
+      const parsed = parseLogWindow(reply.window);
+      return parsed === null ? NOT_SUCCESS : { size: reply.size, window: parsed };
+    },
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-log reply",
+    busy: true,
+  }), { setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent log request timed out")] });
+}
+
+/** A received denial entry, every field required with its type; null when it is not one. */
+function parseDenialEntry(value: unknown): DenialEntry | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
+  const { timestamp, epoch, line } = value as Record<string, unknown>;
+  if (typeof timestamp !== "string" || typeof epoch !== "number" || !Number.isFinite(epoch) || typeof line !== "string") return null;
+  return { timestamp: cleanLine(timestamp), epoch, line: cleanLine(line) };
+}
+
+/**
+ * The denials in the agent's whole `agent.log` on its own machine: the
+ * totals, and the newest entries, each safe to draw.
+ */
+export function requestAgentDenials(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<PeerDenials> {
+  return clientExchange(conn, encodeJson({ op: "agent-denials", repo, id }), bytes => decodeReply(bytes, {
+    success: reply => {
+      const { op, total, alerts, denials } = reply;
+      if (op !== "agent-denials" || !isCount(total) || !isCount(alerts) || alerts > total
+        || !Array.isArray(denials) || denials.length > Math.min(total, MAX_PEER_DENIALS)) return NOT_SUCCESS;
+      const entries = denials.map(parseDenialEntry);
+      return entries.includes(null) ? NOT_SUCCESS : { total, alerts, denials: entries as DenialEntry[] };
+    },
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-denials reply",
+    busy: true,
+  }), { setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent denials request timed out")] });
+}
+
+/** The probe runs three short git commands on the other side, whose deadline is 12 s. */
+const AGENT_PROBE_TIMEOUT_MS = 15_000;
+
+/** A plain JSON object: not null, not an array. */
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Received process lights: three required booleans, the CLI's also null
+ * (unknown); null when they are not. Other keys are dropped.
+ */
+function parseProbeLights(value: unknown): ProbeLights | null {
+  if (!isObject(value)) return null;
+  const { cli, watchdog, tmux } = value;
+  if (!(cli === null || typeof cli === "boolean") || typeof watchdog !== "boolean" || typeof tmux !== "boolean") return null;
+  return { cli, watchdog, tmux };
+}
+
+/** A received Git Status line: each of its three fields required, null or one the host may send; null when it is not one. Other keys are dropped. */
+function parseProbeGit(value: unknown): GitStatusProbe | null {
+  if (!isObject(value)) return null;
+  const { cleanliness, head, commits } = value;
+  if (!(cleanliness === null || cleanliness === "clean" || cleanliness === "dirty")
+    || !(head === null || isProbeHead(head)) || !(commits === null || isProbeCount(commits))) return null;
+  return { cleanliness, head, commits };
+}
+
+/**
+ * Received path lists: an object of the three lists, each an array of
+ * strings; null when it is not. Other keys are dropped, and the lists are
+ * cleaned and cut again by {@link pathsProjection}: no more than the panel shows.
+ */
+function parseProbePaths(value: unknown): PathsConfig | null {
+  if (!isObject(value)) return null;
+  const { allowRead, allowWrite, deny } = value;
+  const isList = (list: unknown): list is string[] => Array.isArray(list) && list.every((item) => typeof item === "string");
+  if (!isList(allowRead) || !isList(allowWrite) || !isList(deny)) return null;
+  return pathsProjection({ allowRead, allowWrite, deny });
+}
+
+/**
+ * The agent's info-panel process lights, Git Status line and path lists, as
+ * its own machine computes them (SPEC §20.4 "Agent probe"). A busy refusal
+ * is a {@link PeerBusyReply}.
+ */
+export function requestAgentProbe(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<AgentProbe> {
+  return clientExchange(conn, encodeJson({ op: "agent-probe", repo, id }), bytes => decodeReply(bytes, {
+    success: reply => {
+      if (reply.op !== "agent-probe") return NOT_SUCCESS;
+      const lights = parseProbeLights(reply.lights);
+      const git = parseProbeGit(reply.git);
+      const paths = parseProbePaths(reply.paths);
+      return lights === null || git === null || paths === null ? NOT_SUCCESS : { lights, git, paths };
+    },
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-probe reply",
+    busy: true,
+  }), { setTimer, timeout: [AGENT_PROBE_TIMEOUT_MS, new Error("Agent probe request timed out")] });
+}
+
+/**
+ * The agent's diff from its own machine (SPEC §20.4 "Remote agent diffs"):
+ * against its merge base with main for `base` `main` (`o`), and with its
+ * manager's branch for `manager` (`O`). A busy refusal is a
+ * {@link PeerBusyReply}. There is no overall deadline: each read has the
+ * transfer idle timeout, so a large patch on a slow link still arrives.
+ */
+export function requestAgentDiff(conn: PairConnection, repo: string, id: string, base: AgentDiffBase, setTimer = realTimer): Promise<AgentDiff> {
+  return clientExchange(conn, encodeJson({ op: "agent-diff", repo, id, base }), { read: (stream, options) => readDiffReply(stream, options, base) }, { setTimer });
+}
+
+/** A frame header's body entry: a size from `min` to {@link MAX_AGENT_DIFF_BYTES} and a SHA-256, or null. */
+function diffBody(value: Record<string, unknown>, min: number): { size: number; sha256: string } | null {
+  const { size, sha256 } = value;
+  return typeof sha256 === "string" && /^[0-9a-f]{64}$/.test(sha256) &&
+    typeof size === "number" && Number.isSafeInteger(size) && size >= min && size <= MAX_AGENT_DIFF_BYTES ? { size, sha256 } : null;
+}
+
+/**
+ * An `agent-diff` header for `base`, or null when any field is malformed:
+ * `base` a full commit id, the worktree patch's `size` and `sha256`, and
+ * `manager`, required: null for the `main` base, and for the `manager` base
+ * the manager's branch (`agent/<valid agent id>`) with its patch's `size` and
+ * `sha256`. The `main` base's patch is never empty (the host refuses an
+ * empty diff); either of the `manager` base's patches can be.
+ */
+function parseDiffHeader(header: unknown, base: AgentDiffBase): { base: string; patch: { size: number; sha256: string }; manager: { ref: string; size: number; sha256: string } | null } | null {
+  if (!isObject(header) || header.op !== "agent-diff" || typeof header.base !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(header.base)) return null;
+  const patch = diffBody(header, base === "main" ? 1 : 0);
+  if (!patch || !("manager" in header)) return null;
+  if (base === "main") return header.manager === null ? { base: header.base, patch, manager: null } : null;
+  if (!isObject(header.manager) || !isManagerRef(header.manager.ref)) return null;
+  const manager = diffBody(header.manager, 0);
+  return manager && { base: header.base, patch, manager: { ref: header.manager.ref, ...manager } };
+}
+
+/** One body of `size` bytes, checked against `sha256`; a mismatch is `mismatch`. */
+async function readDiffBody(stream: Pick<PairStream, "read">, { size, sha256 }: { size: number; sha256: string }, mismatch: string,
+  options: FileBodyOptions): Promise<Buffer> {
+  const body = Buffer.allocUnsafe(size);
+  let offset = 0;
+  const digest = await streamFileBody(stream, size, chunk => {
+    body.set(chunk, offset);
+    offset += chunk.length;
+  }, options);
+  if (digest !== sha256) throw new PeerProtocolError(mismatch);
+  return body;
+}
+
+async function readDiffReply(stream: Pick<PairStream, "read">, options: FileBodyOptions, base: AgentDiffBase): Promise<AgentDiff> {
   const prefix = await readHeaderBytes(stream, 4, options);
   if (prefix[0] !== 0) {
     // Standard JSON refusal, including a busy or older peer.
@@ -581,7 +1080,10 @@ async function readDiffReply(stream: Pick<PairStream, "read">, options: FileBody
       const chunk = await waitForIO(options, () => stream.read(PEER_MAX_REQUEST_BYTES + 1 - length));
       if (!chunk.length) {
         const reply = decodeObject(Buffer.concat(parts), "reply");
-        if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(sendDiagnostic(reply.reason));
+        if (reply.op === "error" && typeof reply.reason === "string") {
+          const reason = sendDiagnostic(reply.reason);
+          throw reason === "busy, try again" ? new PeerBusyReply(reason) : new PeerErrorReply(reason);
+        }
         break;
       }
       parts.push(Buffer.from(chunk));
@@ -589,21 +1091,13 @@ async function readDiffReply(stream: Pick<PairStream, "read">, options: FileBody
     }
     throw new PeerProtocolError("Malformed agent-diff reply");
   }
-  const header = await decodeFrameHeader(stream, prefix, options);
-  if (!header || typeof header !== "object" || !("op" in header) || header.op !== "agent-diff" ||
-      !("base" in header) || typeof header.base !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(header.base) ||
-      !("sha256" in header) || typeof header.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(header.sha256) ||
-      !("size" in header) || typeof header.size !== "number" || !Number.isSafeInteger(header.size) ||
-      header.size < 1 || header.size > MAX_AGENT_DIFF_BYTES) throw new PeerProtocolError("Malformed agent-diff header");
-  const patch = Buffer.allocUnsafe(header.size);
-  let offset = 0;
-  const digest = await streamFileBody(stream, header.size, chunk => {
-    patch.set(chunk, offset);
-    offset += chunk.length;
-  }, options);
-  if (digest !== header.sha256) throw new PeerProtocolError("Agent diff hash mismatch");
+  const header = parseDiffHeader(await decodeFrameHeader(stream, prefix, options), base);
+  if (!header) throw new PeerProtocolError("Malformed agent-diff header");
+  const patch = await readDiffBody(stream, header.patch, "Agent diff hash mismatch", options);
+  let manager: ManagerDiff | null = null;
+  if (header.manager) manager = { ref: header.manager.ref, patch: await readDiffBody(stream, header.manager, "Manager branch diff hash mismatch", options) };
   await requireSendFin(stream, options);
-  return { base: header.base, patch };
+  return { base: header.base, patch, manager };
 }
 
 /**
@@ -713,12 +1207,12 @@ export async function requestNewAgent(conn: PairConnection, { repo, type, name, 
     // The frame header has the same 256 KiB cap.
     try { bytes = encodeFrameHeader(header); } catch { throw tooLong; }
   }
-  return clientExchange(conn, bytes, payload => {
-    const reply = decodeObject(payload, "reply");
-    if (reply.ok === true && typeof reply.id === "string" && isValidAgentId(reply.id)) return reply.id;
-    if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(framed ? sendDiagnostic(reply.reason) : cleanRemoteText(reply.reason));
-    throw new PeerProtocolError("malformed new-agent reply");
-  }, {
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    successFirst: true,
+    success: reply => reply.ok === true && typeof reply.id === "string" && isValidAgentId(reply.id) ? reply.id : NOT_SUCCESS,
+    refusal: framed ? sendDiagnostic : cleanRemoteText,
+    malformed: "malformed new-agent reply",
+  }), {
     setTimer, timeout: [NEW_AGENT_TIMEOUT_MS, new Error("Remote agent request timed out after 30 s. Check the peer for the agent.")],
     // Both forms can be aborted (dashboard shutdown); the file transfer is framed-only.
     signal: transfer.signal, onSent: transfer.onSent,
@@ -734,34 +1228,73 @@ export async function requestNewAgent(conn: PairConnection, { repo, type, name, 
 export async function requestLifecycle(conn: PairConnection, request: RemoteLifecycleRequest, machine: string, setTimer: Timer, transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient">): Promise<RemoteLifecycleOutcome> {
   const bytes = encodeJson({ ...request, op: "lifecycle" });
   if (bytes.length > PEER_MAX_REQUEST_BYTES) throw new Error("Lifecycle request exceeds the request limit");
-  const unknown = new Error(`outcome unknown — check ${machine}`);
-  try {
-    return await clientExchange(conn, bytes, payload => {
-      const reply = decodeObject(payload, "reply");
-      if (reply.op === "error" && typeof reply.reason === "string") {
-        const reason = lifecycleText(reply.reason);
-        if (!Array.isArray(reply.candidates)) throw new PeerErrorReply(reason);
-        const addresses = reply.candidates.map(candidate => {
-          if (!isStoredRepoName(candidate?.repo) || typeof candidate.id !== "string" || !isValidAgentId(candidate.id)) {
-            throw new PeerProtocolError("Malformed rehire candidate");
-          }
-          return suggestedAddress(`${machine}/${candidate.repo}/${candidate.id}`);
-        }).sort();
-        throw new PeerErrorReply(`${reason}; use ${addresses.join(" or ")}`);
-      }
+  return exchangeChange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => {
       if (reply.ok !== true || typeof reply.output !== "string" ||
           (reply.pushFailure !== undefined && typeof reply.pushFailure !== "string") ||
-          (reply.warnings !== undefined && typeof reply.warnings !== "string")) throw new PeerProtocolError("Malformed lifecycle reply");
+          (reply.warnings !== undefined && typeof reply.warnings !== "string")) return NOT_SUCCESS;
       return {
         output: lifecycleText(reply.output),
         ...(reply.pushFailure ? { pushFailure: lifecycleText(reply.pushFailure) } : {}),
         ...(reply.warnings ? { warnings: lifecycleText(reply.warnings) } : {}),
       };
-    }, { ...transfer, setTimer, unknownAfterFin: unknown.message, timeout: [lifecycleTimeout(request.action), unknown] });
+    },
+    refusal: (text, reply) => {
+      const reason = lifecycleText(text);
+      if (!Array.isArray(reply.candidates)) return reason;
+      const addresses = reply.candidates.map(candidate => {
+        if (!isStoredRepoName(candidate?.repo) || typeof candidate.id !== "string" || !isValidAgentId(candidate.id)) {
+          throw new PeerProtocolError("Malformed rehire candidate");
+        }
+        return suggestedAddress(`${machine}/${candidate.repo}/${candidate.id}`);
+      }).sort();
+      return `${reason}; use ${addresses.join(" or ")}`;
+    },
+    malformed: "Malformed lifecycle reply",
+  }), machine, lifecycleTimeout(request.action), { ...transfer, setTimer });
+}
+
+/**
+ * The exchange of a change on `machine` (a lifecycle command, a permissions
+ * change), whose outcome a lost reply leaves unknown: its timeout, a failure
+ * after FIN (a dropped link, a malformed reply) and a stream operation past
+ * its idle deadline all report `outcome unknown — check <machine>` (SPEC
+ * §20.4 "Remote lifecycle commands", "Remote permissions"). An error reply is
+ * the other side's refusal and stays one.
+ */
+async function exchangeChange<T>(conn: PairConnection, bytes: Uint8Array, decode: (bytes: Uint8Array) => T, machine: string, timeoutMs: number,
+  options: Omit<ClientOptions, "timeout" | "unknownAfterFin">): Promise<T> {
+  const unknown = new Error(`outcome unknown — check ${machine}`);
+  try {
+    return await clientExchange(conn, bytes, decode, { ...options, unknownAfterFin: unknown.message, timeout: [timeoutMs, unknown] });
   } catch (err) {
     if (err instanceof TransferIdleError) throw unknown;
     throw err;
   }
+}
+
+/**
+ * The managers `r` offers one of the other install's agents, in its picker's
+ * order (SPEC §20.4 "Remote nickname, nuke and reassign"). A read: a timeout
+ * or a lost reply just fails, and `busy, try again` (it shares the right-pane
+ * reads' slots) is a {@link PeerBusyReply}. A reply with more than
+ * {@link MAX_REASSIGN_CANDIDATES} ids, or an id that is not a valid agent id
+ * of at most {@link REMOTE_MANAGER_ID_MAX_CHARS} characters, is malformed.
+ */
+export function requestReassignCandidates(conn: PairConnection, repo: string, id: string, setTimer: Timer): Promise<string[]> {
+  const bytes = encodeJson({ op: "reassign-candidates", repo, id });
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) return Promise.reject(new Error("Reassign candidates request exceeds the request limit"));
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => {
+      const { candidates } = reply;
+      if (reply.op !== "reassign-candidates" || !Array.isArray(candidates) || candidates.length > MAX_REASSIGN_CANDIDATES ||
+          !candidates.every(isRemoteManagerId)) return NOT_SUCCESS;
+      return [...candidates];
+    },
+    refusal: cleanRemoteText,
+    malformed: "malformed reassign-candidates reply",
+    busy: true,
+  }), { setTimer, timeout: [15_000, new Error("Reassign candidates request timed out")] });
 }
 
 function lifecycleText(text: string): string {
@@ -770,12 +1303,12 @@ function lifecycleText(text: string): string {
 
 /** Acknowledge one of the other install's pending questions (SPEC §20.4). */
 export function requestAcknowledge(conn: PairConnection, repo: string, id: string, setTimer: Timer): Promise<void> {
-  return clientExchange(conn, encodeJson({ op: "acknowledge", repo, id }), payload => {
-    const reply = decodeObject(payload, "reply");
-    if (reply.ok === true) return;
-    if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(cleanRemoteText(reply.reason));
-    throw new PeerProtocolError("malformed acknowledge reply");
-  }, { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Acknowledge request timed out")] });
+  return clientExchange(conn, encodeJson({ op: "acknowledge", repo, id }), payload => decodeReply(payload, {
+    successFirst: true,
+    success: reply => reply.ok === true ? undefined : NOT_SUCCESS,
+    refusal: cleanRemoteText,
+    malformed: "malformed acknowledge reply",
+  }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Acknowledge request timed out")] });
 }
 
 /** A change re-seals a sandboxed agent and enqueues a message to it before the reply. */
@@ -789,25 +1322,89 @@ const PERMISSIONS_TIMEOUT_MS = 30_000;
 export async function requestPermissions(conn: PairConnection, request: RemotePermissionRequest, machine: string, setTimer: Timer): Promise<RemotePermissionOutcome> {
   const bytes = encodeJson({ ...request, op: "permissions" });
   if (bytes.length > PEER_MAX_REQUEST_BYTES) throw new Error("Permission request exceeds the request limit");
-  const change = request.allow !== undefined || request.canSpawnChildren !== undefined;
-  const unknown = new Error(`outcome unknown — check ${machine}`);
-  try {
-    return await clientExchange(conn, bytes, payload => {
-      const reply = decodeObject(payload, "reply");
-      if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(sendDiagnostic(reply.reason));
+  const decode = (payload: Uint8Array) => decodeReply(payload, {
+    success: reply => {
       if (reply.ok !== true || typeof reply.canSpawnChildren !== "boolean" ||
-          (reply.notifyError !== undefined && typeof reply.notifyError !== "string")) throw new PeerProtocolError("Malformed permissions reply");
+          (reply.notifyError !== undefined && typeof reply.notifyError !== "string")) return NOT_SUCCESS;
       return {
         canSpawnChildren: reply.canSpawnChildren,
         ...(typeof reply.notifyError === "string" && { notifyError: sendDiagnostic(reply.notifyError) }),
       };
-    }, change
-      ? { setTimer, unknownAfterFin: unknown.message, timeout: [PERMISSIONS_TIMEOUT_MS, unknown] }
-      : { setTimer, timeout: [PERMISSIONS_TIMEOUT_MS, new Error("Permission request timed out")] });
-  } catch (err) {
-    if (change && err instanceof TransferIdleError) throw unknown;
-    throw err;
+    },
+    refusal: sendDiagnostic,
+    malformed: "Malformed permissions reply",
+  });
+  if (request.allow !== undefined || request.canSpawnChildren !== undefined) {
+    return exchangeChange(conn, bytes, decode, machine, PERMISSIONS_TIMEOUT_MS, { setTimer });
   }
+  return clientExchange(conn, bytes, decode, { setTimer, timeout: [PERMISSIONS_TIMEOUT_MS, new Error("Permission request timed out")] });
+}
+
+/**
+ * Send Escape to one of the other install's agents ([Send Esc], SPEC §20.4
+ * "Remote Esc"). A lost reply just fails: Esc changes nothing to check.
+ */
+export function requestAgentEsc(conn: PairConnection, repo: string, id: string, setTimer: Timer): Promise<void> {
+  const bytes = encodeJson({ op: "agent-esc", repo, id });
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) return Promise.reject(new Error("Esc request exceeds the request limit"));
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => reply.ok === true ? undefined : NOT_SUCCESS,
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-esc reply",
+  }), { setTimer, timeout: [15_000, new Error("Esc request timed out")] });
+}
+
+/** The longest name, state and reason an `agent-snapshot` reply may carry, cleaned (the host's are under 50, 14 and 70). */
+const SNAPSHOT_FIELD_CHARS = { name: 128, state: 64, reason: 256 } as const;
+
+/**
+ * `S` on one of the other install's agents (SPEC §20.4 "Remote snapshots"):
+ * its machine takes and saves the snapshot, its wrapped body at `width`
+ * (clamped by `clampSnapshotWidth`), and answers with its name,
+ * state, reason and capture, each cleaned again here. The reply's `text` must
+ * start with the header its state and reason make. A busy refusal is a
+ * {@link PeerBusyReply}. A timeout or a lost reply is a failure.
+ */
+export function requestAgentSnapshot(conn: PairConnection, repo: string, id: string, width: number, setTimer: Timer): Promise<RemoteSnapshotReply> {
+  const bytes = encodeJson({ op: "agent-snapshot", repo, id, width: clampSnapshotWidth(width) });
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) return Promise.reject(new Error("Snapshot request exceeds the request limit"));
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => {
+      if (reply.op !== "agent-snapshot") return NOT_SUCCESS;
+      const field = (key: keyof typeof SNAPSHOT_FIELD_CHARS) => {
+        const value = reply[key];
+        if (typeof value !== "string") return null;
+        const clean = cleanField(value);
+        return clean.length <= SNAPSHOT_FIELD_CHARS[key] ? clean : null;
+      };
+      const name = field("name"), state = field("state"), reason = field("reason");
+      if (name === null || state === null || reason === null || typeof reply.text !== "string") return NOT_SUCCESS;
+      const head = snapshotHead(state, reason);
+      const text = cleanLines(reply.text);
+      return text.startsWith(head) ? { name, state, reason, capture: text.slice(head.length) } : NOT_SUCCESS;
+    },
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-snapshot reply",
+    busy: true,
+  }), { setTimer, timeout: [PEER_SNAPSHOT_TIMEOUT_MS, new Error("Agent snapshot request timed out")] });
+}
+
+/**
+ * `S`'s note on a snapshot `requestAgentSnapshot` saved: its machine writes
+ * `note` next to snapshot `name` of the agent. The request is JSON under the
+ * 4096-byte cap, so a longer one is refused here before anything is written.
+ */
+export function requestAgentSnapshotNote(conn: PairConnection, repo: string, id: string, name: string, note: string, setTimer: Timer): Promise<void> {
+  const bytes = encodeJson({ op: "agent-snapshot-note", repo, id, name, note });
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) {
+    return Promise.reject(new Error(`Note too long: its request is over ${PEER_MAX_REQUEST_BYTES} bytes`));
+  }
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => reply.ok === true ? undefined : NOT_SUCCESS,
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-snapshot-note reply",
+    busy: true,
+  }), { setTimer, timeout: [PEER_SNAPSHOT_TIMEOUT_MS, new Error("Snapshot note request timed out")] });
 }
 
 export const SEND_UNKNOWN = "outcome unknown — check the agent";
@@ -1002,12 +1599,12 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array, decode
 
 export async function requestSend(conn: PairConnection, header: SendHeader, setTimer: Timer, transfer: OutgoingTransfer = {}): Promise<string> {
   if (header.files.length && !transfer.filesDir) throw new Error("Missing staged attachments");
-  return clientExchange(conn, encodeSendHeader(header), bytes => {
-    const reply = decodeObject(bytes, "reply");
-    if (reply.ok === true && reply.id === header.id) return header.id;
-    if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(sendDiagnostic(reply.reason));
-    throw new PeerProtocolError("Malformed send acknowledgement");
-  }, { ...transfer, setTimer, files: header.files, unknownAfterFin: SEND_UNKNOWN });
+  return clientExchange(conn, encodeSendHeader(header), bytes => decodeReply(bytes, {
+    successFirst: true,
+    success: reply => reply.ok === true && reply.id === header.id ? header.id : NOT_SUCCESS,
+    refusal: sendDiagnostic,
+    malformed: "Malformed send acknowledgement",
+  }), { ...transfer, setTimer, files: header.files, unknownAfterFin: SEND_UNKNOWN });
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,16 +1618,104 @@ export interface StartReceiptOptions extends ReceiptOptions {
   filesReceived(): Promise<void>;
 }
 
+/** The right-pane reads one paired machine may have running here at once, across its connections. */
+export const RIGHT_PANE_READS_PER_PEER = 2;
+/** The right-pane reads running here at once, from every peer. */
+export const RIGHT_PANE_READS_TOTAL = 4;
+
+/**
+ * The admission rule of the right-pane reads (SPEC §20.4 "Agent right-pane
+ * reads"), modelled on the attachment receiver's busy rule: at most
+ * `perPeer` reads per authenticated peer and `total` in all, counted across
+ * every connection that shares this object. A read past either cap is
+ * refused, never queued.
+ *
+ * The dashboard sends one read at a time per agent. The second slot per peer
+ * covers the moment its read has its reply while this side has not yet
+ * released the slot, so the dashboard's next read is not refused.
+ */
+export class RightPaneReadSlots {
+  private readonly perPeerHeld = new Map<string, number>();
+  private held = 0;
+
+  constructor(readonly perPeer = RIGHT_PANE_READS_PER_PEER, readonly total = RIGHT_PANE_READS_TOTAL) {}
+
+  /** The reads holding a slot now. */
+  get size(): number { return this.held; }
+
+  /** A slot for a read from `peerId`: its release (later calls do nothing), or null when the peer or this machine is at its cap. */
+  acquire(peerId: string): (() => void) | null {
+    const peerHeld = this.perPeerHeld.get(peerId) ?? 0;
+    if (peerHeld >= this.perPeer || this.held >= this.total) return null;
+    this.perPeerHeld.set(peerId, peerHeld + 1);
+    this.held++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.held--;
+      const left = this.perPeerHeld.get(peerId)! - 1;
+      if (left) this.perPeerHeld.set(peerId, left);
+      else this.perPeerHeld.delete(peerId);
+    };
+  }
+}
+
 export interface PeerResponderDeps {
   /** Paired name for this id, re-read on every call. A failed read returns null. */
   peerName(id: string): Promise<string | null>;
   /** The agent list to send: built from the watcher's last fully detected snapshot, with no IO. */
   snapshot(): PeerSnapshot;
   receiveMessage?(header: SendHeader, peerId: string, readPeerName: () => Promise<string | null>, body?: Pick<PairStream, "read">, options?: ReceiptOptions): Promise<void>;
-  captureCoordinator?(lines: number): Promise<PeerPane | null>;
+  /** The system coordinator's capture, or null when there is none. Never a null `text`. */
+  captureCoordinator?(lines: number): Promise<{ state: string; text: string } | null>;
+  /** An agent's capture, with a null `text` when its session is unavailable. Throws for an unknown agent. */
   captureAgent?(repo: string, id: string, lines: number): Promise<PeerPane>;
-  captureDiff?(repo: string, id: string): Promise<AgentDiff>;
+  /**
+   * The `agent-diff` capture of an agent the `agents` reply lists, not a
+   * coordinator (agent-diff.ts `captureAgentDiff`: its git bounded, under one
+   * deadline). It throws for any other agent, and once `signal` (the
+   * connection's) aborts, after stopping its git; nothing is sent then. It
+   * shares the right-pane reads' slots.
+   */
+  captureDiff?(repo: string, id: string, base: AgentDiffBase, signal: AbortSignal): Promise<AgentDiff>;
+  /**
+   * Test seam: the pacing of an `agent-diff` reply's hashing (its slice and a
+   * call at each yield); `PACE_SLICE_MS` (cooperative.ts) slices when unset.
+   */
+  diffPace?: Pick<PaceOptions, "sliceMs" | "atYield">;
   readPrompt?(repo: string, id: string): Promise<string>;
+  /**
+   * The right-pane reads of an agent the `agents` reply lists (agent-reads.ts):
+   * what the local DIFF and STATUS panes show (with whether git's output was
+   * cut), one log's size and window, and the denials in `agent.log` (the
+   * whole log's totals and the newest entries), as the local loaders read
+   * them. Each throws for any other agent. The op cleans and caps the result.
+   * `signal` is the connection's: it aborts when the requester disconnects,
+   * and the read then stops its work on this machine (git killed, no other
+   * started, the scan stopped) and throws; nothing is sent.
+   */
+  readDiffText?(repo: string, id: string, signal: AbortSignal): Promise<AgentTextRead>;
+  readStatus?(repo: string, id: string, signal: AbortSignal): Promise<AgentTextRead>;
+  readLog?(repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null, signal: AbortSignal): Promise<AgentLogRead>;
+  readDenials?(repo: string, id: string, signal: AbortSignal): Promise<PeerDenials>;
+  /**
+   * The info panel's process lights, Git Status line and path lists of an
+   * agent the `agents` reply lists, as the local panel computes them
+   * (`readAgentProbe`: its git and its `ps` bounded, a deadline answering the
+   * fields that finished; the path lists whole, which the op cuts). It
+   * throws for any other agent, and once `signal` aborts, after stopping its
+   * git; nothing is sent then. It shares the right-pane reads' slots.
+   */
+  readProbe?(repo: string, id: string, signal: AbortSignal): Promise<AgentProbe>;
+  /**
+   * The ids of the managers this machine's `r` picker offers agent `id` of
+   * the registered repo `repo`, in its order (`listReassignCandidates`,
+   * remote-reassign.ts): memory only and linear in the agents, under one of
+   * the right-pane reads' slots. It throws for an unknown agent, a repo not
+   * registered once and a coordinator.
+   */
+  reassignCandidates?(request: ReassignCandidatesRequest): string[];
   /** This machine's name, `ib` version and watch log files, for a `watch-log` request. Without it the request is refused. */
   readWatchLog?(): Promise<{ name: string; version: string; files: WatchLogFile[] }>;
   /** Transfers per peer (transfer-activity.ts): a `watch-log` reply's write is one. */
@@ -1038,6 +1723,8 @@ export interface PeerResponderDeps {
   /** Shared by all connections served by this ib watch. */
   paneReaders?: Set<string>;
   headerReaders?: Set<PairStream>;
+  /** The right-pane reads' slots, shared by all connections served by this ib watch. Without it each connection counts its own. */
+  rightPaneReads?: RightPaneReadSlots;
   setTimer(ms: number, fn: () => void): () => void;
   /** Epoch ms, for the disconnect line's uptime and slow-answer lines. Defaults to Date.now. */
   now?(): number;
@@ -1045,6 +1732,20 @@ export interface PeerResponderDeps {
   /** The request's `repo` and `id` as received: the handler validates them. */
   acknowledgeQuestion?(repo: unknown, id: unknown, readPeerName: () => Promise<string | null>): Promise<void>;
   permissions?(request: RemotePermissionRequest, readPeerName: () => Promise<string | null>): Promise<RemotePermissionOutcome>;
+  /** [Send Esc] on one of this machine's agents (remote-esc.ts). Without it the request is refused. */
+  sendAgentEsc?(request: RemoteEscRequest, readPeerName: () => Promise<string | null>): Promise<void>;
+  /**
+   * `S` on one of this machine's agents (`takeRemoteSnapshot` in
+   * remote-snapshot.ts): a bounded fresh capture, then the local snapshot
+   * code and its four files, with the pairing (`readPeerName`) re-checked
+   * before they are written. Throws for an agent the `agents` reply does not
+   * list or a coordinator, and once `signal` aborts, with its capture's
+   * process group gone and nothing written; nothing is sent then. Without it
+   * the request is refused.
+   */
+  takeSnapshot?(request: RemoteSnapshotRequest, signal: AbortSignal, readPeerName: () => Promise<string | null>): Promise<HostSnapshot>;
+  /** `S`'s note on a snapshot `takeSnapshot` saved (`saveRemoteSnapshotNote`), the pairing re-checked before it is written. */
+  saveSnapshotNote?(request: RemoteSnapshotNoteRequest, signal: AbortSignal, readPeerName: () => Promise<string | null>): Promise<void>;
   startAgent?(request: Record<string, unknown>, readPeerName: () => Promise<string | null>): Promise<string>;
   /** A framed new-agent request: validate, receive the bodies, then spawn within {@link withStartDeadline}. */
   startAgentWithFiles?(header: NewAgentHeader, peerId: string, readPeerName: () => Promise<string | null>, body: Pick<PairStream, "read">, options: StartReceiptOptions): Promise<string>;
@@ -1078,7 +1779,7 @@ export async function serveTrustedConnection(conn: PairConnection, deps: PeerRes
   const readPeerName = deps.peerName.bind(deps);
   /** The pairing lookup, bounded by the IO deadline and the connection's life. Throws when it did not finish. */
   const lookup = (id = conn.remoteId) => waitForIO({ setTimer: deps.setTimer, signal: lifetime.signal }, () => readPeerName(id));
-  deps = { ...deps, peerName: async id => {
+  const served: ServedDeps = { ...deps, rightPaneReads: deps.rightPaneReads ?? new RightPaneReadSlots(), peerName: async id => {
     try { return await lookup(id); }
     catch (err) {
       // A lookup cut short by the close adds nothing to the disconnect line.
@@ -1142,7 +1843,7 @@ export async function serveTrustedConnection(conn: PairConnection, deps: PeerRes
       continue;
     }
     headerReaders.add(stream);
-    void serveRequest(conn, stream, from, deps, lifetime.signal, acceptedAt, stillPaired);
+    void serveRequest(conn, stream, from, served, lifetime.signal, acceptedAt, stillPaired);
   }
 }
 
@@ -1224,17 +1925,350 @@ async function sendReply(conn: PairConnection, stream: PairStream, deps: PeerRes
   return delivered;
 }
 
-/** Plain request/reply ops whose answer is timed: one taking {@link SLOW_ANSWER_MS} or more is logged. */
-const TIMED_OPS = new Set(["agents", "coordinator-pane", "agent-pane", "agent-prompt", "agent-diff", "lifecycle", "acknowledge", "permissions"]);
+/** An answer this slow or slower, from the stream's accept to the written reply, is logged (unless its op is `untimed`). */
 const SLOW_ANSWER_MS = 5_000;
+
+/** A JSON request as {@link decodePeerRequest} left it: every field but `op` is still unchecked. */
+type PeerRequest = ReturnType<typeof decodePeerRequest>;
+/** A reply: one JSON object, or a frame header and its body. */
+type PeerReply = Uint8Array | Uint8Array[];
+
+/** What an op in {@link PEER_OPS} answers with. Pairing held at the check right before the answer. */
+interface PeerOpContext {
+  conn: PairConnection;
+  stream: PairStream;
+  deps: PeerResponderDeps;
+  /** The requester's short id, as `watch.log` names it. */
+  from: string;
+  /** The requester's paired name, from that check. */
+  peerName: string;
+  /** The connection's own pairing re-check: when it fails it logs the refusal and closes with code 1 or 3. */
+  stillPaired: () => Promise<string | null>;
+  /** A handler's own pairing check (`deps.peerName` of the requester): null once it no longer holds. It closes nothing. */
+  readPeerName: () => Promise<string | null>;
+  /** The connection's life: aborted once it closes. The right-pane reads stop their work on it. */
+  signal: AbortSignal;
+}
+
+/** An op answered with one reply, or with an error reply when its answer throws. */
+interface AnsweredOp {
+  /** The reply. A throw is answered with an error reply instead. */
+  answer(request: PeerRequest, context: PeerOpContext): PeerReply | Promise<PeerReply>;
+  /** The error reply's reason, from the failure's message: this op's own cleaning (`cleanRemoteText`, `sendDiagnostic`, `lifecycleText`). */
+  errorReason(detail: string): string;
+  /** The error reply for a failed answer, when it is not `{"op":"error","reason":<reason>}`. */
+  errorReply?(reason: string, err: unknown): Uint8Array;
+  /** The `watch.log` line for a failed answer. Without it a failure is not logged. */
+  failureLine?(reason: string, context: PeerOpContext, err: unknown): string;
+  /**
+   * The answer is asynchronous work on this machine (a capture, a file read),
+   * and the pairing can end during it. After it, whether it succeeded or
+   * failed, `deps.peerName` is read once more: when the requester is no longer
+   * a peer, or that read fails, the connection closes with code 1 and the
+   * reply is not sent (SPEC §20.4 "Allowlist").
+   */
+  recheckPairing?: true;
+  /** Not timed (a start): every other op's answer of {@link SLOW_ANSWER_MS} or more is logged. */
+  untimed?: true;
+  /**
+   * A right-pane read: it runs only while it holds one of the shared
+   * {@link RightPaneReadSlots}, from right before its answer until its reply
+   * is written or the pairing re-check after it closed the connection. With
+   * none free it is refused at once with `busy, try again` and nothing runs.
+   */
+  rightPaneRead?: true;
+  /** Runs once a successful answer's reply is written. */
+  delivered?(context: PeerOpContext): void;
+}
+
+/** An op that writes its own reply (`watch-log`: a framed reply at the body priority, counted as a transfer). */
+interface StreamingOp {
+  serve(context: PeerOpContext): Promise<void>;
+}
+
+type PeerOp = AnsweredOp | StreamingOp;
+
+/** A pane request's line count, clamped (SPEC §20.4 "Agent pane"); `fallback` when the request has none. */
+function paneLines(request: PeerRequest, fallback?: number): number {
+  const count = request.lines === undefined ? fallback : request.lines;
+  if (typeof count !== "number" || !Number.isInteger(count)) throw new Error("Expected an integer line count");
+  return clampPaneLines(count);
+}
+
+/** A read's `repo` and `id`, which must be strings. */
+function agentTarget(request: PeerRequest): { repo: string; id: string } {
+  if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Expected repo and agent id");
+  return { repo: request.repo, id: request.id };
+}
+
+/** An `agent-log` read's `file`: one of the closed set, by own key, so no path or inherited name (`constructor`) is one. */
+function logFile(request: PeerRequest): PeerLogFile {
+  const { file } = request;
+  if (typeof file !== "string" || !Object.hasOwn(PEER_LOG_FILE_NAMES, file)) throw new Error("Unknown log file");
+  return file as PeerLogFile;
+}
+
+/** An `agent-log` read's `window`: null for a size-only read, else the three integers inside {@link PEER_LOG_WINDOW_LIMITS}. */
+function logWindow(request: PeerRequest): PeerLogWindowRequest | null {
+  const { window } = request;
+  if (window === null) return null;
+  if (typeof window !== "object" || Array.isArray(window)) throw new Error("Expected a log window or null");
+  const input = (key: keyof PeerLogWindowRequest): number => {
+    const value = (window as Record<string, unknown>)[key];
+    const { min, max } = PEER_LOG_WINDOW_LIMITS[key];
+    if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
+      throw new Error(`Log window ${key} must be an integer from ${min} to ${max}`);
+    }
+    return value;
+  };
+  return { rows: input("rows"), scrollOffset: input("scrollOffset"), bufferRows: input("bufferRows") };
+}
+
+/**
+ * Every JSON op the responder answers (SPEC §20.4 "Requests"), by its `op`.
+ * Any other op gets `unknown op "<op>"` and the connection stays open.
+ * `serveRequest` reads, decodes and re-checks the pairing before an entry
+ * runs, then does what the entry asks: the error reply, the pairing re-check
+ * after an asynchronous answer, the slow-answer line. To add an op, add its
+ * entry here and its provider to {@link PeerResponderDeps}.
+ */
+const PEER_OPS: Readonly<Record<string, PeerOp>> = {
+  agents: {
+    answer: (_request, { deps }) => encodeAgentsReply(deps.snapshot()),
+    errorReason: () => "internal error",
+    failureLine: (_reason, { from }, err) => `peer link: could not build the agent list for ${from}: ${errorDetail(err)}`,
+  },
+  "coordinator-pane": {
+    answer: async (request, { deps }) => {
+      const lines = paneLines(request, 200);
+      const pane = await deps.captureCoordinator?.(lines);
+      if (!pane) throw new Error("No system coordinator");
+      return encodePane("coordinator-pane", pane);
+    },
+    errorReason: cleanRemoteText,
+    // A tmux capture is asynchronous. Pairing must still hold before sending
+    // either the capture or the reason it failed.
+    recheckPairing: true,
+    delivered: ({ conn, deps, peerName, from }) => {
+      if (!deps.paneReaders || deps.paneReaders.has(conn.remoteId)) return;
+      deps.paneReaders.add(conn.remoteId);
+      deps.log(`peer link: ${peerName} (${from}) read the system coordinator pane`);
+    },
+  },
+  "agent-pane": {
+    answer: async (request, { deps }) => {
+      const lines = paneLines(request);
+      if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Expected repo and agent id");
+      const pane = await deps.captureAgent?.(request.repo, request.id, lines);
+      if (!pane) throw new Error("Agent pane unavailable");
+      return encodePane("agent-pane", pane);
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+  },
+  // `o` and `O` (SPEC §20.4 "Remote agent diffs"): bounded git, as the
+  // right-pane reads run it, under the same shared slots. The reply's hashing
+  // comes after the capture, its git all gone and its deadline disarmed: it
+  // is paced, and its stop is the connection's signal, checked after each
+  // yield. A deadline would add nothing there: the work is bounded by the
+  // patches' caps and starts no process.
+  "agent-diff": {
+    answer: async (request, { deps, signal }) => {
+      if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Malformed agent-diff request");
+      if (!isAgentDiffBase(request.base)) throw new Error("Unknown diff base");
+      if (!deps.captureDiff) throw new Error("Remote diffs are unavailable");
+      const diff = await deps.captureDiff(request.repo, request.id, request.base, signal);
+      return encodeDiffReply(diff, request.base, new Pacer({ ...deps.diffPace, check: () => signal.throwIfAborted() }));
+    },
+    errorReason: sendDiagnostic,
+    recheckPairing: true,
+    rightPaneRead: true,
+  },
+  "watch-log": {
+    serve: ({ conn, stream, from, peerName, deps, stillPaired }) => serveWatchLog(conn, stream, from, peerName, deps, stillPaired),
+  },
+  "agent-prompt": {
+    answer: async (request, { deps }) => {
+      if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Expected repo and agent id");
+      if (!deps.readPrompt) throw new Error("Remote prompts are unavailable");
+      const reply = encodeJson({ op: "agent-prompt", prompt: await deps.readPrompt(request.repo, request.id) });
+      if (reply.length > PEER_MAX_REPLY_BYTES) throw new Error(`The prompt is over ${PEER_MAX_REPLY_BYTES} bytes`);
+      return reply;
+    },
+    errorReason: cleanRemoteText,
+    // Reading prompt.txt is asynchronous, as a capture is.
+    recheckPairing: true,
+  },
+  // The right-pane reads (SPEC §20.4 "Agent right-pane reads"). Each runs git
+  // or reads a file, asynchronously, as a capture does, and stops that work
+  // when the connection closes. Each holds a shared slot while it runs.
+  "agent-diff-text": {
+    answer: async (request, { deps, signal }) => {
+      const { repo, id } = agentTarget(request);
+      if (!deps.readDiffText) throw new Error("Remote diff text is unavailable");
+      return encodeTopText("agent-diff-text", await deps.readDiffText(repo, id, signal));
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+    rightPaneRead: true,
+  },
+  "agent-status": {
+    answer: async (request, { deps, signal }) => {
+      const { repo, id } = agentTarget(request);
+      if (!deps.readStatus) throw new Error("Remote status is unavailable");
+      return encodeTopText("agent-status", await deps.readStatus(repo, id, signal));
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+    rightPaneRead: true,
+  },
+  "agent-log": {
+    answer: async (request, { deps, signal }) => {
+      const { repo, id } = agentTarget(request);
+      const file = logFile(request);
+      const window = logWindow(request);
+      if (!deps.readLog) throw new Error("Remote logs are unavailable");
+      const read = await deps.readLog(repo, id, file, window, signal);
+      // The dialer requires a window exactly when it asked for one.
+      if ((read.window === null) !== (window === null)) throw new Error("Log read failed");
+      return encodeLogReply(read, PEER_LOG_FILE_NAMES[file]);
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+    rightPaneRead: true,
+  },
+  "agent-denials": {
+    answer: async (request, { deps, signal }) => {
+      const { repo, id } = agentTarget(request);
+      if (!deps.readDenials) throw new Error("Remote denials are unavailable");
+      return encodeDenialsReply(await deps.readDenials(repo, id, signal));
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+    rightPaneRead: true,
+  },
+  // The info panel's probe (SPEC §20.4 "Agent probe"): bounded git, as the
+  // right-pane reads run it, under the same shared slots.
+  "agent-probe": {
+    answer: async (request, { deps, signal }) => {
+      const { repo, id } = agentTarget(request);
+      if (!deps.readProbe) throw new Error("Remote probes are unavailable");
+      return encodeProbeReply(await deps.readProbe(repo, id, signal));
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+    rightPaneRead: true,
+  },
+  "new-agent": {
+    answer: async (request, { conn, deps }) => encodeJson({ ok: true, id: await startAgentWithDeadline(deps, request, conn.remoteId) }),
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: new-agent from ${from} failed: ${reason}`,
+    untimed: true,
+  },
+  // `r`'s picker on a paired dashboard (SPEC §20.4 "Remote nickname, nuke and
+  // reassign"): this machine's own picker rule over the watcher's last
+  // refresh, in memory and linear in its agents. It holds one of the
+  // right-pane reads' slots, so a burst of them is refused as busy, and needs
+  // no pairing re-check after its synchronous answer (the one before it
+  // covers it).
+  "reassign-candidates": {
+    answer: (request, { deps }) => {
+      const target = parseReassignCandidatesRequest(request);
+      if (!deps.reassignCandidates) throw new Error("Remote reassign is unavailable");
+      const candidates = deps.reassignCandidates(target);
+      if (candidates.length > MAX_REASSIGN_CANDIDATES || !candidates.every(isRemoteManagerId)) throw new Error("Reassign candidates are malformed");
+      return encodeJson({ op: "reassign-candidates", candidates });
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: reassign-candidates from ${from} failed: ${reason}`,
+    rightPaneRead: true,
+  },
+  lifecycle: {
+    answer: async (request, { deps, readPeerName }) => {
+      if (!deps.lifecycle) throw new Error("Remote lifecycle commands are unavailable");
+      const { output, pushFailure, warnings } = await deps.lifecycle(parseLifecycleRequest(request), readPeerName);
+      return encodeJson({
+        ok: true, output: lifecycleText(output),
+        ...(pushFailure ? { pushFailure: lifecycleText(pushFailure) } : {}),
+        ...(warnings ? { warnings: lifecycleText(warnings) } : {}),
+      });
+    },
+    errorReason: lifecycleText,
+    errorReply: (reason, err) => err instanceof AmbiguousRemoteRehire
+      ? encodeJson({ op: "error", reason, candidates: err.candidates }) : encodeErrorReply(reason),
+    failureLine: (reason, { from }) => `peer link: lifecycle request from ${from} failed: ${singleLine(reason)}`,
+  },
+  acknowledge: {
+    answer: async (request, { deps, readPeerName }) => {
+      if (!deps.acknowledgeQuestion) throw new Error("Remote acknowledgements are unavailable");
+      await deps.acknowledgeQuestion(request.repo, request.id, readPeerName);
+      return encodeJson({ ok: true });
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: acknowledge from ${from} failed: ${reason}`,
+  },
+  permissions: {
+    answer: async (request, { deps, readPeerName }) => {
+      if (!deps.permissions) throw new Error("Remote permissions are unavailable");
+      const { canSpawnChildren, notifyError } = await deps.permissions(parsePermissionRequest(request), readPeerName);
+      return encodeJson({ ok: true, canSpawnChildren, ...(notifyError !== undefined && { notifyError: sendDiagnostic(notifyError) }) });
+    },
+    errorReason: sendDiagnostic,
+    failureLine: (reason, { from }) => `peer link: permissions request from ${from} failed: ${reason}`,
+  },
+  "agent-esc": {
+    answer: async (request, { deps, readPeerName }) => {
+      if (!deps.sendAgentEsc) throw new Error("Remote Esc is unavailable");
+      await deps.sendAgentEsc(parseEscRequest(request), readPeerName);
+      return encodeJson({ ok: true });
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: agent-esc from ${from} failed: ${reason}`,
+  },
+  // `S` (SPEC §20.4 "Remote snapshots"): a bounded tmux capture, paced
+  // processing and staged file writes under one deadline, asynchronously,
+  // under the right-pane reads' shared slots. The host builds the reply
+  // (`snapshotReply` in remote-snapshot.ts) under that deadline too.
+  "agent-snapshot": {
+    answer: async (request, { deps, signal, readPeerName }) => {
+      const parsed = parseSnapshotRequest(request);
+      if (!deps.takeSnapshot) throw new Error("Remote snapshots are unavailable");
+      return (await deps.takeSnapshot(parsed, signal, readPeerName)).reply;
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: agent-snapshot from ${from} failed: ${reason}`,
+    recheckPairing: true,
+    rightPaneRead: true,
+  },
+  "agent-snapshot-note": {
+    answer: async (request, { deps, signal, readPeerName }) => {
+      const parsed = parseSnapshotNoteRequest(request);
+      if (!deps.saveSnapshotNote) throw new Error("Remote snapshot notes are unavailable");
+      await deps.saveSnapshotNote(parsed, signal, readPeerName);
+      return encodeJson({ ok: true });
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: agent-snapshot-note from ${from} failed: ${reason}`,
+    recheckPairing: true,
+    rightPaneRead: true,
+  },
+};
+
+/** The deps a request is served with: the connection's bounded pairing lookup, and the right-pane reads' slots. */
+type ServedDeps = PeerResponderDeps & { rightPaneReads: RightPaneReadSlots };
+
+/** The table's entry for `op`, by own property only, so `constructor` or `__proto__` is no op. */
+function peerOp(op: string): PeerOp | undefined {
+  return Object.hasOwn(PEER_OPS, op) ? PEER_OPS[op] : undefined;
+}
 
 /**
  * One request on its own stream. Every error stays here. `acceptedAt` is when
  * its stream was accepted; `stillPaired` is the connection's pairing re-check.
  */
-async function serveRequest(conn: PairConnection, stream: PairStream, from: string, deps: PeerResponderDeps, signal: AbortSignal,
+async function serveRequest(conn: PairConnection, stream: PairStream, from: string, deps: ServedDeps, signal: AbortSignal,
   acceptedAt: number, stillPaired: () => Promise<string | null>): Promise<void> {
-  let request: ReturnType<typeof decodePeerRequest>;
+  let request: PeerRequest;
   let reading: Promise<Uint8Array> | undefined;
   async function read(limit: number) {
     reading = stream.read(limit);
@@ -1348,128 +2382,49 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
   const peerName = await stillPaired();
   if (peerName === null) return;
 
-  let reply: Uint8Array | Uint8Array[];
-  let capturedCoordinator = false;
-  if (request.op === "agents") {
+  const op = peerOp(request.op);
+  if (op === undefined) {
+    await sendReply(conn, stream, deps, encodeErrorReply(`unknown op ${JSON.stringify(cleanRemoteText(request.op))}`));
+    return;
+  }
+  const context: PeerOpContext = { conn, stream, deps, from, peerName, stillPaired, readPeerName: () => deps.peerName(conn.remoteId), signal };
+  if ("serve" in op) return op.serve(context);
+  // A right-pane read past its peer's or this machine's cap is refused before
+  // anything runs, and waits for nothing.
+  const release = op.rightPaneRead ? deps.rightPaneReads.acquire(conn.remoteId) : undefined;
+  if (release === null) {
+    await sendReply(conn, stream, deps, encodeErrorReply("busy, try again"));
+    return;
+  }
+  // The slot is held until the reply is written or nothing is to be sent; a
+  // disconnect ends the read (it stops on `signal`) and so frees the slot.
+  try {
+    let reply: PeerReply;
+    let answered = false;
     try {
-      reply = encodeAgentsReply(deps.snapshot());
+      reply = await op.answer(request, context);
+      answered = true;
     } catch (err) {
-      deps.log(`peer link: could not build the agent list for ${from}: ${errorDetail(err)}`);
-      reply = encodeErrorReply("internal error");
+      const reason = op.errorReason(errorDetail(err));
+      const line = op.failureLine?.(reason, context, err);
+      if (line !== undefined) deps.log(line);
+      reply = op.errorReply?.(reason, err) ?? encodeErrorReply(reason);
     }
-  } else if (request.op === "coordinator-pane" || request.op === "agent-pane") {
-    try {
-      const count = request.lines === undefined && request.op === "coordinator-pane" ? 200 : request.lines;
-      if (typeof count !== "number" || !Number.isInteger(count)) throw new Error("Expected an integer line count");
-      const lines = clampPaneLines(count);
-      let pane;
-      if (request.op === "agent-pane") {
-        if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Expected repo and agent id");
-        pane = await deps.captureAgent?.(request.repo, request.id, lines);
-        if (!pane) throw new Error("Agent pane unavailable");
-      } else {
-        pane = await deps.captureCoordinator?.(lines);
-        if (!pane) throw new Error("No system coordinator");
-      }
-      reply = encodePane(request.op, pane);
-      capturedCoordinator = request.op === "coordinator-pane";
-    } catch (err) {
-      reply = encodeErrorReply(cleanRemoteText(errorDetail(err)));
-    }
-    // A tmux capture is asynchronous. Pairing must still hold before sending
-    // either the capture or the reason it failed.
-    if (await deps.peerName(conn.remoteId) === null) {
+    // The lookup is bound to the connection's life, so once it closed this
+    // check fails too and nothing is written: an answer cut short by the
+    // disconnect, as a right-pane read stopped by `signal` is, sends nothing.
+    if (op.recheckPairing && await deps.peerName(conn.remoteId) === null) {
       closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
       return;
     }
-  } else if (request.op === "agent-diff") {
-    try {
-      if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Malformed agent-diff request");
-      if (!deps.captureDiff) throw new Error("Remote diffs are unavailable");
-      const { base, patch } = await deps.captureDiff(request.repo, request.id);
-      if (patch.length > MAX_AGENT_DIFF_BYTES) throw new Error("Agent diff exceeds 64 MiB");
-      const sha256 = createHash("sha256").update(patch).digest("hex");
-      reply = [encodeFrameHeader({ op: "agent-diff", base, size: patch.length, sha256 }), patch];
-    } catch (err) {
-      reply = encodeErrorReply(sendDiagnostic(errorDetail(err)));
+    const delivered = await sendReply(conn, stream, deps, reply);
+    // From the stream's accept until the reply was written, or its write failed.
+    const tookMs = (deps.now ?? Date.now)() - acceptedAt;
+    if (!op.untimed && tookMs >= SLOW_ANSWER_MS) {
+      deps.log(`peer link: answered ${request.op} for ${peerName} (${from}) in ${(tookMs / 1000).toFixed(1)} s${delivered ? "" : "; writing the reply failed"}`);
     }
-    if (await deps.peerName(conn.remoteId) === null) {
-      closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
-      return;
-    }
-  } else if (request.op === "watch-log") {
-    return serveWatchLog(conn, stream, from, peerName, deps, stillPaired);
-  } else if (request.op === "agent-prompt") {
-    try {
-      if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Expected repo and agent id");
-      if (!deps.readPrompt) throw new Error("Remote prompts are unavailable");
-      reply = encodeJson({ op: "agent-prompt", prompt: await deps.readPrompt(request.repo, request.id) });
-      if (reply.length > PEER_MAX_REPLY_BYTES) throw new Error(`The prompt is over ${PEER_MAX_REPLY_BYTES} bytes`);
-    } catch (err) {
-      reply = encodeErrorReply(cleanRemoteText(errorDetail(err)));
-    }
-    // Reading prompt.txt is asynchronous, as a capture is.
-    if (await deps.peerName(conn.remoteId) === null) {
-      closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
-      return;
-    }
-  } else if (request.op === "new-agent") {
-    try {
-      const id = await startAgentWithDeadline(deps, request, conn.remoteId);
-      reply = encodeJson({ ok: true, id });
-    } catch (err) {
-      const error = cleanRemoteText(errorDetail(err));
-      deps.log(`peer link: new-agent from ${from} failed: ${error}`);
-      reply = encodeErrorReply(error);
-    }
-  } else if (request.op === "lifecycle") {
-    try {
-      if (!deps.lifecycle) throw new Error("Remote lifecycle commands are unavailable");
-      const { output, pushFailure, warnings } = await deps.lifecycle(parseLifecycleRequest(request), () => deps.peerName(conn.remoteId));
-      reply = encodeJson({
-        ok: true, output: lifecycleText(output),
-        ...(pushFailure ? { pushFailure: lifecycleText(pushFailure) } : {}),
-        ...(warnings ? { warnings: lifecycleText(warnings) } : {}),
-      });
-    } catch (err) {
-      const error = lifecycleText(errorDetail(err));
-      deps.log(`peer link: lifecycle request from ${from} failed: ${singleLine(error)}`);
-      reply = err instanceof AmbiguousRemoteRehire
-        ? encodeJson({ op: "error", reason: error, candidates: err.candidates }) : encodeErrorReply(error);
-    }
-  } else if (request.op === "acknowledge") {
-    try {
-      if (!deps.acknowledgeQuestion) throw new Error("Remote acknowledgements are unavailable");
-      await deps.acknowledgeQuestion(request.repo, request.id, () => deps.peerName(conn.remoteId));
-      reply = encodeJson({ ok: true });
-    } catch (err) {
-      const error = cleanRemoteText(errorDetail(err));
-      deps.log(`peer link: acknowledge from ${from} failed: ${error}`);
-      reply = encodeErrorReply(error);
-    }
-  } else if (request.op === "permissions") {
-    try {
-      if (!deps.permissions) throw new Error("Remote permissions are unavailable");
-      const { canSpawnChildren, notifyError } = await deps.permissions(parsePermissionRequest(request), () => deps.peerName(conn.remoteId));
-      reply = encodeJson({ ok: true, canSpawnChildren, ...(notifyError !== undefined && { notifyError: sendDiagnostic(notifyError) }) });
-    } catch (err) {
-      const error = sendDiagnostic(errorDetail(err));
-      deps.log(`peer link: permissions request from ${from} failed: ${error}`);
-      reply = encodeErrorReply(error);
-    }
-  } else {
-    reply = encodeErrorReply(`unknown op ${JSON.stringify(cleanRemoteText(request.op))}`);
-  }
-  const delivered = await sendReply(conn, stream, deps, reply);
-  // From the stream's accept until the reply was written, or its write failed.
-  const tookMs = (deps.now ?? Date.now)() - acceptedAt;
-  if (TIMED_OPS.has(request.op) && tookMs >= SLOW_ANSWER_MS) {
-    deps.log(`peer link: answered ${request.op} for ${peerName} (${from}) in ${(tookMs / 1000).toFixed(1)} s${delivered ? "" : "; writing the reply failed"}`);
-  }
-  if (delivered && capturedCoordinator && deps.paneReaders && !deps.paneReaders.has(conn.remoteId)) {
-    deps.paneReaders.add(conn.remoteId);
-    deps.log(`peer link: ${peerName} (${from}) read the system coordinator pane`);
-  }
+    if (delivered && answered) op.delivered?.(context);
+  } finally { release?.(); }
 }
 
 /**

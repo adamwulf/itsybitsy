@@ -3,6 +3,8 @@ export const MAX_HEADER_BYTES = 256 * 1024;
 export const CHUNK_BYTES = 64 * 1024;
 export const IDLE_TIMEOUT_MS = 60_000;
 export const DISK_MARGIN_BYTES = 1024 * MIB;
+/** Longest reply the dialer reads on the trusted link (`readToEnd` limit); peer-link.ts re-exports it. */
+export const PEER_MAX_REPLY_BYTES = 1_048_576;
 
 export const DEFAULT_ATTACHMENT_SETTINGS = { maxFileMB: 1024, maxMessageMB: 2048, maxFiles: 20 } as const;
 export const TRANSFER_SETTING_BOUNDS = {

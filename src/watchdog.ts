@@ -46,26 +46,10 @@ import { readConfig } from "./config";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
 import { listRepos } from "./registry";
 import { OUTBOX_FILENAME, agentOutboxDir } from "./outbox";
-import { parseModel } from "./agent-cli";
-import type { AgentCli } from "./agent-cli";
+import { metadataCliOrClaude } from "./agent-cli";
 import { AGY_HEARTBEAT_FILENAME } from "./hooks/agy-pre-invocation";
 import { classifyClaudeStartupPrompt } from "./coordinator";
 import { isSandboxProxyHealthy, launchSandboxProxyDetached } from "./sandbox-proxy";
-
-/**
- * Phase 6: classify an agent's CLI for watchdog branching.
- * Legacy/malformed `meta.model` (bare names, empty strings, unknown prefixes)
- * default to "claude" — preserves pre-Phase-1 behavior for agents whose meta
- * was written before the `<cli>:<model>` requirement landed.
- */
-function classifyAgentCli(model: string | undefined | null): AgentCli {
-  if (!model) return "claude";
-  try {
-    return parseModel(model).cli;
-  } catch {
-    return "claude";
-  }
-}
 
 /** Per-agent tracking state managed by the watchdog */
 export interface AgentTracker {
@@ -1243,7 +1227,7 @@ async function handleRateLimited(agent: Agent, tracker: AgentTracker, _getAllAge
   // for non-claude agents. agy (SPEC-ANTIGRAVITY-CLI.md D10) is covered by the
   // same `!== "claude"` gate — its rate-limit strings aren't captured yet, so
   // rate_limited stays `unknown` for agy and this recovery path is a no-op.
-  if (classifyAgentCli(agent.meta.model) !== "claude") return;
+  if (metadataCliOrClaude(agent.meta.model) !== "claude") return;
 
   const tmuxSession = agent.meta.tmux_session;
 
@@ -1383,7 +1367,7 @@ async function handleApiError(agent: Agent, tracker: AgentTracker, _getAllAgents
   // agents. agy (D10) is covered by the same `!== "claude"`
   // gate — its api_error strings aren't captured yet, so api_error stays
   // `unknown` for agy and this retry path is a no-op.
-  if (classifyAgentCli(agent.meta.model) !== "claude") return;
+  if (metadataCliOrClaude(agent.meta.model) !== "claude") return;
 
   const now = nowFn();
 
@@ -2001,7 +1985,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   // pre-resolve permission decisions, so they never surface "Enter to confirm"
   // prompts; gating on cli makes the intent explicit and avoids a per-tick
   // regex pass. Falls back to "claude" for legacy/malformed meta.
-  const agentCli = classifyAgentCli(meta.model);
+  const agentCli = metadataCliOrClaude(meta.model);
 
   const tracker = createTracker();
   let tmuxGoneSince: number | null = null;

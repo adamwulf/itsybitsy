@@ -2,10 +2,11 @@ import {
   peerAttachmentCandidates, stagePeerAttachments, type PeerAttachmentCandidate, type StagedPeerAttachments,
 } from "../peers/dashboard-attachments";
 import { repoRowKey } from "./row-keys";
-import { lifecyclePast, type RemoteLifecycleRequest } from "../peers/remote-lifecycle";
+import { lifecyclePast, type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteRowChange } from "../peers/remote-lifecycle";
 import type { RemotePermissionOutcome, RemotePermissionRequest } from "../peers/remote-permissions";
 import { pushFailedNotice } from "../push-failure";
-import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial } from "../peers/remote-start-caller";
+import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial, remoteSnapshotDenial } from "../peers/remote-start-caller";
+import { saveRemoteSnapshotNote, takeRemoteSnapshot, type RemoteSnapshotReply } from "../peers/remote-snapshot";
 /**
  * Main TUI dashboard — agent tree + live tmux pane + all keybindings.
  * Composes AgentTree, TmuxPane, RightPane, StatusBar, and dialog system.
@@ -41,7 +42,7 @@ import type { RepoEntry } from "../registry";
 import { readRepoCloneInfo, resolveCloneRoot, type RepoCloneInfo } from "../clone-repo";
 import { AgentWatcher } from "../watcher";
 import { TmuxPoller, hasAttachedClient, resizeTmuxWindow, expandTabs } from "../tmux-poller";
-import { isCodexBackedCli, parseModel } from "../agent-cli";
+import { metadataCliOrClaude } from "../agent-cli";
 import {
   BOUNCE_QUIT_DELAY_MS,
   BOUNCE_SIGNAL,
@@ -57,16 +58,19 @@ import {
 import type { Agent, FlatEntry, RemoteEntry, PendingQuestion } from "../agents";
 import { agentWorktreePath } from "../agents";
 import { captureAgentDiff } from "../peers/agent-diff";
-import { checkWorktreeCleanliness, getCommitsSinceParent, getWorktreeHead } from "../git-status";
+import { GIT_STATUS_PROBE_MS, probeWorktreeGitStatus, type WorktreeCleanliness } from "../git-status";
+import { agentParentBranch } from "../agent-probe";
 import { SplitPane } from "./split-pane";
 import { TypePickerKeyboard } from "./type-picker-keyboard";
 import { installTerminalCleanup } from "./terminal-cleanup";
 import { installWatchCrashHandlers, type WatchCrashHandlers } from "./watch-crash";
-import { wrapSingleLine, wordWrapLines, wordWrapSingleLine, padLines, WordWrapCache, computeChromeSlice } from "./wrap";
+import { wrapSingleLine, wordWrapLines, wordWrapSingleLine, padLines } from "./wrap";
+import { CaptureView, captureBudget, noSessionPanel, openedInTerminalPanel } from "./capture-view";
 import { RemotePane } from "./remote-pane";
+import { PeerPanePoller, type PeerPaneSource } from "./peer-pane-poller";
 import { RemotePrompt } from "./remote-prompt";
+import { RemoteInfoProbe, sameAgentProbe } from "./remote-info-probe";
 import { closeOsc8 } from "../hyperlinks";
-import type { ChromeSlice } from "./wrap";
 import { codexUsageResult, fetchGeminiUsage, newerCodexReading, passedCodexResets, readCodexLogUsage } from "../usage";
 import type { CodexUsageReading, UsageData } from "../usage";
 import { fetchCodexLiveUsage } from "../codex-live-usage";
@@ -75,7 +79,7 @@ import { InjectionContext } from "../types";
 import { getStateColors, setupColorSchemeDetection } from "./color-scheme";
 import { installExitDrain, openTerminalOutput, sameTerminalAsStdout } from "./terminal-writer";
 import { WatchTerminal } from "./watch-terminal";
-import { AgentTreeComponent, nextRepoFilter, agentDisplayName } from "./agent-tree";
+import { AgentTreeComponent, nextRepoFilter } from "./agent-tree";
 import { TeamsTreeComponent, flattenTeamsTree } from "./teams-tree";
 import { ChannelPaneComponent } from "./channel-pane";
 import { TeamLogPaneComponent } from "./team-log-pane";
@@ -88,15 +92,18 @@ import type { DialogState } from "./dialog-handler";
 import {
   wrapTextareaLines, TEXTAREA_VISIBLE_HEIGHT, DIALOG_WIDTH, MULTI_SELECT_WIDTH, dialogTitleMaxWidth,
   handleDialogInput, syncNewAgentMachine, renderTextareaBlock, buildFolderBrowserContent, buildNewAgentFormContent,
-  PEERS_TAB, buildSetupContent, buildPermissionsEditorContent, buildMultiSelectContent,
+  buildSetupContent, buildPermissionsEditorContent, buildMultiSelectContent,
 } from "./dialog-handler";
+import { renderSendTargetLines } from "./send-target";
+import type { PendingFanOut } from "./send-fanout";
 import {
   RightPaneComponent, colorizeDiff, colorizeLog,
   PANE_MODES, FULL_WIDTH_MODES, DEFAULT_MODE_INDEX,
   cyclePaneMode, jumpToMode, triggerAsyncLoadIfNeeded,
-  loadAgentLog, loadTailLog, isTailLogMode, loadAgentPrompt,
+  loadAgentLog, loadTailLogFrom, isTailLogMode, loadAgentPrompt, localPaneReader,
 } from "./pane-manager";
-import type { PaneMode, TailLogMode } from "./pane-manager";
+import type { PaneMode, PaneReader, TailLogMode } from "./pane-manager";
+import { INFO_PANEL, RemotePaneReaders } from "./remote-pane-reader";
 import * as agentActions from "./agent-actions";
 import { RESET, BOLD, DIM, RED, GREEN, YELLOW, DIM_GRAY, REVERSE } from "./colors";
 import { FocusManager } from "./focus";
@@ -130,10 +137,15 @@ import { telegramLight, type TelegramConnectionView } from "../channels/connecti
 import { syncPeersDialog, type PeersDialogService } from "./peers-dialog";
 import { buildScheduledTaskFormContent } from "./scheduled-dialog";
 import { captureAgentPane, readAgentPromptText } from "../peers/agent-pane";
+import { readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentProbe, readAgentStatusText } from "../peers/agent-reads";
+import { listReassignCandidates } from "../peers/remote-reassign";
 import { PeerService, defaultPeerServiceDeps, type PeerServiceView } from "../peers/service";
 import { localTerminalHost } from "../peers/terminal-host";
+import { remoteTerminalSessionFor } from "../peers/terminal-window";
 import { peerLinkStatus, type PeerLinkState } from "../peers/poller";
-import { peerEntryKey, remoteDisplayName, remoteMessageTarget, remoteTitle, type RemoteMessageEntry } from "./peer-repos";
+import { peerEntryKey, remoteMessageTarget, remoteTitle, type RemoteMessageEntry } from "./peer-repos";
+import { actionCapability, footerHints, footerShows, paletteActions, resolveKeyAction, type FooterLayout, type KeyAction } from "./action-table";
+import { localAgentHandle, selectedAgentHandle, selectedRowAccess } from "./agent-handle";
 
 // Re-export for test compatibility
 export { AgentTreeComponent, formatAgentRow } from "./agent-tree";
@@ -145,6 +157,7 @@ export type { FocusTarget } from "./focus";
 export { InputFieldComponent } from "./input-field";
 export { SystemDashboardComponent } from "./system-dashboard";
 export type { Selection } from "./selection";
+export { REMOTE_READ_ONLY_NOTICE } from "./row-access";
 
 const LEFT_WIDTH_STEP = 5;
 
@@ -169,10 +182,11 @@ export { findLastTwoSeparators } from "./wrap";
 /**
  * Tmux output pane — shows live tmux capture for the selected agent.
  * Wraps long lines to pane width, supports scroll-back from bottom.
+ * The capture, its chrome slice and its wrap live in a CaptureView
+ * (capture-view.ts), shared with the per-repo coordinator and remote panes.
  */
 export class TmuxPaneComponent implements Component {
   agent: Agent | null = null;
-  rawOutput: string = "";
   /** Whether at least one poll has completed for the current agent */
   hasPolled = false;
   /** Lines scrolled back from the bottom. 0 = following newest output. */
@@ -194,63 +208,47 @@ export class TmuxPaneComponent implements Component {
    */
   onReset?: () => void;
   /**
-   * Memoized word-wrap keyed on (raw identity, width). The raw we wrap is the
-   * chrome-SLICED transcript (input-box chrome removed on the UNWRAPPED logical
-   * lines first — see chromeSlice), not the full capture, so wrapping never sees
-   * the input separators. Both render() and parseStatusLines() run several times
-   * between polls (input-field height, status-line count, then the actual
-   * render), so caching keeps repeated renders O(1). onOutput assigns a fresh
-   * string every poll, so an identity check invalidates correctly.
+   * The capture and its memoized chrome slice and word-wrap. The wrap is of
+   * the chrome-SLICED transcript when trimInputSeparator is set (input-box
+   * chrome removed on the UNWRAPPED logical lines first), so wrapping never
+   * sees the input separators. render() and parseStatusLines() run several
+   * times between polls (input-field height, status-line count, then the
+   * actual render); the caches keep repeated renders O(1).
    */
-  private wrapCache = new WordWrapCache();
-  /**
-   * Memoized chrome slice of rawOutput. Chrome detection now runs on the
-   * UNWRAPPED logical lines (rawOutput.split("\n")), NOT on wrapped rows: at the
-   * pinned tmux width an input-box separator is a single ~1000-col logical line,
-   * but after word-wrapping to a narrow pane it becomes many consecutive
-   * full-width separator rows, which made findLastTwoSeparators / findCodexInput-
-   * Chrome mis-slice. Detecting on logical lines is width-independent, so this
-   * memo keys on rawOutput identity alone.
-   */
-  private chromeCache: { raw: string; slice: ChromeSlice } | null = null;
+  private view = new CaptureView();
+
+  /** The poller's last capture ("" for none or a missing session). */
+  get rawOutput(): string {
+    return this.view.raw ?? "";
+  }
+
+  set rawOutput(raw: string) {
+    this.view.raw = raw;
+  }
 
   invalidate(): void {}
 
-  /**
-   * Split rawOutput into logical lines, detect the CLI's input-box chrome there,
-   * and return the transcript (everything above the chrome) plus the status
-   * lines (chrome below the input separator). Width-independent — memoized on
-   * rawOutput identity. See ChromeSlice / computeChromeSlice.
-   */
-  private chromeSlice(): ChromeSlice {
-    const cached = this.chromeCache;
-    if (cached && cached.raw === this.rawOutput) return cached.slice;
-    const slice = computeChromeSlice(this.rawOutput, isCodexAgent(this.agent), isAgyAgent(this.agent));
-    this.chromeCache = { raw: this.rawOutput, slice };
-    return slice;
+  /** The capture as the agent's CLI draws it, so the view slices the right input box. */
+  private syncCli(): void {
+    this.view.cli = metadataCliOrClaude(this.agent?.meta.model);
   }
 
   /**
-   * Word-wrap the transcript to `width`. When trimInputSeparator is set we wrap
-   * the chrome-sliced transcript (input box removed on the logical lines first);
-   * otherwise we wrap the full capture. Reuses the memoized result when neither
-   * the (sliced) raw nor the width changed. Word-wrap (break at spaces,
-   * hard-wrap over-width tokens) renders the whole buffer at one consistent
-   * width.
+   * Word-wrap the transcript to `width`: the chrome-sliced transcript when
+   * trimInputSeparator is set, else the full capture. Reuses the memoized
+   * result when neither the (sliced) raw nor the width changed.
    */
   getWrapped(width: number): string[] {
-    const raw = this.trimInputSeparator ? this.chromeSlice().transcriptRaw : this.rawOutput;
-    return this.wrapCache.get(raw, width);
+    this.syncCli();
+    return this.view.wrapped(width, this.trimInputSeparator);
   }
 
   /** Reset state when switching agents */
   resetForAgent() {
-    this.rawOutput = "";
+    this.view.reset("");
     this.hasPolled = false;
     this.scrollBack = 0;
     this.clientAttached = false;
-    this.wrapCache.reset();
-    this.chromeCache = null;
     this.onReset?.();
   }
 
@@ -263,23 +261,17 @@ export class TmuxPaneComponent implements Component {
   }
 
   /**
-   * Pre-compute status lines from rawOutput without rendering.
-   * Extracts lines after the last ────────── separator in tmux output.
-   * Call before render() so the dashboard can account for statusLines height.
+   * Pre-compute status lines from rawOutput without rendering: the CLI's
+   * chrome below its input separator (Claude's status bar, or codex's status
+   * bar + prompt), each truncated to width, never wrapped (a wrapped status
+   * bar would spill onto rows the overlay didn't reserve). Call before
+   * render() so the dashboard can account for statusLines height.
    */
   parseStatusLines(width: number): void {
     this.statusLines = [];
     if (!this.trimInputSeparator || !this.rawOutput) return;
-
-    // Status lines are the CLI's chrome below the input separator (Claude's
-    // status bar, or codex's status bar + prompt). They are detected on the
-    // UNWRAPPED logical lines (chromeSlice) so a pinned-width separator doesn't
-    // wrap into many rows and mis-slice. Status lines are chrome: TRUNCATE each
-    // logical line to width — never word-wrap them (a wrapped status bar would
-    // spill onto extra rows the overlay didn't reserve).
-    this.statusLines = this.chromeSlice().statusLines.map(
-      (line) => closeOsc8(truncateToWidth(line, width, ""))
-    );
+    this.syncCli();
+    this.statusLines = this.view.statusLines(width);
   }
 
   render(width: number): string[] {
@@ -305,43 +297,17 @@ export class TmuxPaneComponent implements Component {
 
     // Show centered message when agent's tmux session is opened in an external terminal
     if (this.clientAttached && this.agent) {
-      const lines: string[] = [];
-      const midLine = Math.floor(this.displayHeight / 2);
-      const idText = `${DIM}${this.agent.id}${RESET}`;
-      const sessionText = `${DIM}${this.agent.meta.tmux_session}${RESET}`;
-      const msgText = `${DIM}[opened in terminal]${RESET}`;
-      for (let i = 0; i < this.displayHeight; i++) {
-        if (i === midLine - 1) {
-          const pad = Math.max(0, Math.floor((width - visibleWidth(idText)) / 2));
-          lines.push(truncateToWidth(" ".repeat(pad) + idText, width, ""));
-        } else if (i === midLine) {
-          const pad = Math.max(0, Math.floor((width - visibleWidth(sessionText)) / 2));
-          lines.push(truncateToWidth(" ".repeat(pad) + sessionText, width, ""));
-        } else if (i === midLine + 1) {
-          const pad = Math.max(0, Math.floor((width - visibleWidth(msgText)) / 2));
-          lines.push(truncateToWidth(" ".repeat(pad) + msgText, width, ""));
-        } else {
-          lines.push("");
-        }
-      }
-      return lines;
+      return openedInTerminalPanel(width, this.displayHeight, this.agent.id, this.agent.meta.tmux_session);
     }
 
     // Graceful display for stopped/orphaned agents (no tmux session)
     if (this.hasPolled && !this.rawOutput && this.agent) {
-      const stateColor = getStateColors()[this.agent.state] ?? getStateColors().unknown;
-      const lines = [
-        truncateToWidth(`${BOLD}${this.agent.id}${RESET}`, width, ""),
-        truncateToWidth(`${stateColor}${this.agent.state}${RESET}`, width, ""),
-        "",
-        truncateToWidth(`${DIM}No active tmux session${RESET}`, width, ""),
-      ];
-      if (this.agent.state === "stopped") {
-        lines.push(truncateToWidth(`${DIM}Agent has stopped or been archived.${RESET}`, width, ""));
-      } else {
-        lines.push(truncateToWidth(`${DIM}Session: ${this.agent.meta.tmux_session}${RESET}`, width, ""));
-      }
-      return padLines(lines, this.displayHeight);
+      return noSessionPanel(width, this.displayHeight, {
+        id: this.agent.id,
+        state: this.agent.state,
+        stateColor: getStateColors()[this.agent.state] ?? getStateColors().unknown!,
+        detail: `Session: ${this.agent.meta.tmux_session}`,
+      });
     }
 
     if (!this.rawOutput && this.agent) {
@@ -351,58 +317,16 @@ export class TmuxPaneComponent implements Component {
       ], this.displayHeight);
     }
 
-    // Word-wrap the transcript to pane width (memoized). getWrapped already
-    // returns the chrome-SLICED transcript when trimInputSeparator is set — the
-    // CLI's input box is removed on the UNWRAPPED logical lines first
-    // (chromeSlice), so wrapping never sees the input separators and there is no
-    // per-width re-slice to do here. rawOutput is tmux -J output (soft-wrapped
-    // continuation rows already rejoined), so this is the single place the whole
-    // transcript gets word-wrapped to the current width.
-    const wrapped = this.getWrapped(width);
-
-    // Clamp scrollBack to valid range
-    const maxScrollBack = Math.max(0, wrapped.length - this.displayHeight);
-    if (this.scrollBack > maxScrollBack) {
-      this.scrollBack = maxScrollBack;
-    }
-
-    // Slice visible window from the bottom.
-    const contentHeight = this.scrollBack > 0 ? this.displayHeight - 1 : this.displayHeight;
-    const end = wrapped.length - this.scrollBack;
-    const start = Math.max(0, end - contentHeight);
-    const visible = wrapped.slice(start, end);
-
-    const lines = visible.map((line) => truncateToWidth(line, width, ""));
-
-    // Append scroll indicator when scrolled back
-    if (this.scrollBack > 0) {
-      lines.push(truncateToWidth(
-        `${DIM}── ↓ ${this.scrollBack} lines below ──${RESET}`,
-        width,
-        ""
-      ));
-    }
-
-    return padLines(lines, this.displayHeight);
-  }
-}
-
-function isCodexAgent(agent: Agent | null): boolean {
-  if (!agent) return false;
-  try {
-    return isCodexBackedCli(parseModel(agent.meta.model).cli);
-  } catch {
-    return false;
-  }
-}
-
-/** Whether the agent is an Antigravity CLI (`agy`) agent (for chrome detection). */
-function isAgyAgent(agent: Agent | null): boolean {
-  if (!agent) return false;
-  try {
-    return parseModel(agent.meta.model).cli === "agy";
-  } catch {
-    return false;
+    // rawOutput is tmux -J output (soft-wrapped continuation rows already
+    // rejoined), so the view's wrap is the single place the whole transcript
+    // gets word-wrapped to the current width. The stored offset is clamped to
+    // what this output can show.
+    this.syncCli();
+    const body = this.view.body({
+      width, height: this.displayHeight, scrollBack: this.scrollBack, trimChrome: this.trimInputSeparator,
+    });
+    this.scrollBack = body.offset;
+    return body.lines;
   }
 }
 
@@ -411,7 +335,7 @@ function isAgyAgent(agent: Agent | null): boolean {
  * only case in which the status bar polls `agy -p /usage`.
  */
 function isLiveAgyAgent(agent: Agent): boolean {
-  return !agent.archived && agent.state !== "stopped" && isAgyAgent(agent);
+  return !agent.archived && agent.state !== "stopped" && metadataCliOrClaude(agent.meta.model) === "agy";
 }
 // Codex input-chrome detection moved to wrap.ts (findCodexInputChromeLogical,
 // used by computeChromeSlice) — it now runs on UNWRAPPED logical lines.
@@ -443,8 +367,16 @@ function padToWidth(str: string, width: number): string {
   return str + (needsReset ? RESET : "") + " ".repeat(width - vw);
 }
 
-/** The right pane's text for a selected remote row, in every mode but INITIAL PROMPT on an agent (SPEC §20.5). */
+/** The right pane's text for a selected remote-only repo header, in every mode but TREE (SPEC §20.5). */
 export const REMOTE_RIGHT_PANE_TEXT = "Not available for remote agents";
+
+/** How long quitting waits for its peer step (`shutdownPeerTransfers`): the 2 s its Telegram and scheduler steps get too. */
+export const PEER_QUIT_BOUND_MS = 2_000;
+
+function quitBoundTimer(ms: number, fn: () => void): () => void {
+  const timer = setTimeout(fn, ms);
+  return () => clearTimeout(timer);
+}
 
 /**
  * A pending peer request's header status after its `…` (SPEC §20.5): the
@@ -463,27 +395,27 @@ function remoteAgentKey(row: Extract<RemoteEntry, { kind: "remote-agent" }>): st
 
 /**
  * The selected remote agent's capture (or a repo header's placeholder)
- * and the right pane's "not available" placeholder, side by side
- * on the split layout's seam, `height` rows. Each is word-wrapped to its pane
+ * and the right pane, side by side on the split layout's seam, `height` rows.
+ * `center` is the center column's width and the rows above the editor
+ * (DashboardComponent.remoteCaptureSize). `input` renders the message editor
+ * and the CLI's status lines at that width; they sit at the bottom of the
+ * center pane, as on a local agent's tmux pane. `rightPane`, given for a
+ * remote agent, renders its split mode; without it the right pane is the
+ * "not available" placeholder. Each placeholder is word-wrapped to its pane
  * (the right pane is often narrow), and a word longer than the pane is broken.
- * `input` renders the message editor and the CLI's status lines at the center
- * pane's width; they sit at the bottom of the center pane, as on a local
- * agent's tmux pane. `rightPane`, when given, renders the right pane in place
- * of the placeholder.
  */
-function renderRemotePanes(entry: RemoteEntry, pane: RemotePane, mainWidth: number, leftPaneW: number, height: number, input?: (width: number) => string[], rightPane?: (width: number, rows: number) => string[]): string[] {
-  const lw = Math.max(1, Math.min(leftPaneW, mainWidth - 2));
+function renderRemotePanes(entry: RemoteEntry, pane: RemotePane, mainWidth: number, center: { width: number; height: number }, height: number, input?: (width: number) => string[], rightPane?: (width: number, rows: number) => string[]): string[] {
+  const lw = center.width;
   const rw = Math.max(1, mainWidth - lw - 1);
   const editor = input?.(lw) ?? [];
   const placeholder = (text: string, width: number, rows: number) =>
     padLines(wordWrapSingleLine(text, width).map((line) => `${DIM}${truncateToWidth(line, width, "")}${RESET}`), rows);
-  const bodyHeight = Math.max(0, height - editor.length);
-  const body = entry.kind === "remote-repo-header" ? placeholder(`Remote repo on ${entry.peerName} (read-only)`, lw, bodyHeight) : pane.render(lw, bodyHeight);
+  const body = entry.kind === "remote-repo-header" ? placeholder(`Remote repo on ${entry.peerName} (read-only)`, lw, center.height) : pane.render(lw, center.height);
   // Clamped like the coordinator's view: the peer's status lines can be long (a `/` menu).
-  const center = [...body, ...editor].slice(0, height);
+  const column = [...body, ...editor].slice(0, height);
   const right = rightPane?.(rw, height) ?? placeholder(REMOTE_RIGHT_PANE_TEXT, rw, height);
   const sep = `${DIM_GRAY}│${RESET}`;
-  return center.map((line, i) => closeOsc8(padToWidth(line, lw)) + sep + (right[i] ?? ""));
+  return column.map((line, i) => closeOsc8(padToWidth(line, lw)) + sep + (right[i] ?? ""));
 }
 
 /**
@@ -524,24 +456,19 @@ class StatusBarComponent implements Component {
   codexUsage: UsageData | null = null;
   codexUsageError = false;
   version = "";
-  repoHeaderSelected = false;
+  /** The footer layout of the effective selection: "header" on a local or remote-only repo header. */
+  layout: FooterLayout = "agent";
   /**
-   * A remote row is selected (SPEC §20.5): the footer lists only keys
-   * the read-only guard allows (isRemoteAllowedKey), not the agent actions it
-   * would refuse.
+   * The test for whether the footer lists an action's hint (footerShows),
+   * taken once per render. The dashboard sets it, so the footer filters by
+   * the same capabilities the read-only guard checks (SPEC §20.5).
    */
-  remoteSelected = false;
-  remoteCoordinatorVisible = false;
-  remoteRepoSelected = false;
-  remoteAgentSelected = false;
+  hintFilter: () => (action: KeyAction) => boolean = () => () => true;
   hasResolvableWarnings = false;
 
   invalidate(): void {}
 
   render(width: number): string[] {
-    const qLabel = this.pendingQuestions > 0
-      ? `q: questions (${this.pendingQuestions})`
-      : "q: questions";
     const errBadge = this.errorCount > 0
       ? `  ${BOLD}${RED}[${this.errorCount} errors]${RESET}${DIM}`
       : "";
@@ -555,32 +482,12 @@ class StatusBarComponent implements Component {
     const rightUsage = this.composeRight(geminiUsageStr, codexUsageStr);
     const row2Right = this.composeRight(rightUsage, versionStr ? `${DIM}${versionStr}${RESET}` : "");
 
-    let row1Left: string;
-    let row2Left: string;
-    if (this.remoteSelected) {
-      const markHint = this.remoteRepoSelected ? "    .: pin" : this.remoteAgentSelected ? "    .: favorite" : "";
-      // `q` works on every remote agent row, whatever its type (isRemoteAllowedKey).
-      const questionsHint = this.remoteRepoSelected || this.remoteCoordinatorVisible ? "" : `${qLabel}    `;
-      row1Left = `${DIM}j/k: select    J/K: repo    ${this.remoteRepoSelected ? "" : ";/l: scroll    "}${this.remoteCoordinatorVisible ? "" : "p/n: pane    "}${questionsHint}1/2/3: tab    V: filter${this.remoteCoordinatorVisible ? "" : "    [ ] { }: resize"}${this.remoteAgentSelected ? "    C: terminal" : ""}${errBadge}${RESET}`;
-      let row2 = `${DIM}${timeStr}  @: jump    /: commands    ?: help    I: peers tab${this.remoteAgentSelected ? "    o: diff    m: merge    x: retire    R/P: resume/pause" : ""}${this.remoteRepoSelected ? "    c: clone here" : "    s: send"}${markHint}`;
-      // `a` and `h` come last, and only whole: on a narrow terminal the row's
-      // own actions and the usage/version on the right matter more than the
-      // two global dialogs, and a hint cut in half is noise. The room kept
-      // for the right text is composeLine's minimum: a 2-column gap plus 1.
-      const rightRoom = row2Right ? visibleWidth(row2Right) + 3 : 0;
-      for (const hint of ["a: new agent", "h: setup"]) {
-        if (visibleWidth(`${row2}    ${hint}`) + rightRoom > width) break;
-        row2 += `    ${hint}`;
-      }
-      row2Left = `${row2}${RESET}`;
-    } else if (this.repoHeaderSelected) {
-      const fixHint = this.hasResolvableWarnings ? "    f: fix" : "";
-      row1Left = `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    ${qLabel}${errBadge}${RESET}`;
-      row2Left = `${DIM}${timeStr}  @: jump    /: commands    a: new agent    ?: help    h: setup    A: add repo${fixHint}${RESET}`;
-    } else {
-      row1Left = `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    ${qLabel}    s: send    m: merge${errBadge}${RESET}`;
-      row2Left = `${DIM}${timeStr}  @: jump    /: commands    a: new agent    ?: help    h: setup    x: retire${RESET}`;
-    }
+    // The hints come from the action table, filtered by the selected row's
+    // capabilities: a remote row's footer is the local footer of its layout
+    // without the keys it refuses (SPEC §20.5).
+    const [hints1, hints2] = footerHints(this.layout, this.hintFilter(), this);
+    const row1Left = `${DIM}${hints1.join("    ")}${errBadge}${RESET}`;
+    const row2Left = `${DIM}${timeStr}  ${hints2.join("    ")}${RESET}`;
 
     const row1 = this.composeLine(row1Left, claudeUsageStr, width);
     const row2 = this.composeLine(row2Left, row2Right, width);
@@ -742,12 +649,8 @@ class DialogOverlayComponent implements Component {
       }
       case "textarea": {
         const lines: string[] = [];
-        if (dialog.sendAll !== undefined) {
-          const allIndicator = dialog.sendAll
-            ? `${BOLD}${GREEN}[ALL]${RESET} ${DIM}Ctrl-A: toggle${RESET}`
-            : `${DIM}[ALL] Ctrl-A: send to all${RESET}`;
-          lines.push(allIndicator);
-        }
+        // The `To:` field; a frozen dialog draws its list closed.
+        if (dialog.target) lines.push(...renderSendTargetLines(dialog.target, dialog.focusedButton === "target", innerWidth, dialog.target.open && !dialog.inFlight));
         const { outputLines, hasScrollIndicator } = renderTextareaBlock(dialog.buffer, innerWidth, dialog.focusedButton === "text");
         lines.push(...outputLines);
         if (hasScrollIndicator) { lines.push(`${DIM}↑${RESET}`); }
@@ -783,55 +686,6 @@ class DialogOverlayComponent implements Component {
       }
     }
   }
-}
-
-/** The notice for a key refused on a remote row (SPEC §20.5). */
-export const REMOTE_READ_ONLY_NOTICE = "Read-only remote agent";
-
-/**
- * The read-only guard's allowlist (SPEC §20.5): the only keys that work while
- * the effective selection is a remote row. Every other key, including
- * any key added to the dashboard later, is refused, so no action can reach a
- * remote row by default.
- *
- * - navigation and focus: j/k, J/K, the arrows, Tab and Shift+Tab, `[` `]` `{` `}`;
- * - the sidebar tabs 1, 2 and 3 and the tree filter V;
- * - pane cycling: p and n (and ←/→, their arrow forms), and the direct
- *   jumps d, e and g to modes that cycling reaches (the palette's mode jumps
- *   pass as `p`);
- * - the `@` jump: it lists only local rows (handleFuzzyAgent keeps only local
- *   kinds), so it is the quick way back from a remote row;
- * - help `?`, the command palette `/` (whose commands pass this same guard) and Peers `I`;
- * - the dialogs and actions that do not act on the selected row: new agent `a`
- *   (handleNewAgent picks the remote row's repo), setup `h`, add repo `A`,
- *   create team `T`, cross-repo send `E` and the repo health re-check `H`;
- * - quit (Ctrl+C, which the TUI's input listener handles before the dashboard);
- * - on a remote agent, `q` for its questions (refuseOnRemoteRow then allows
- *   Enter, Esc and `g` while they are shown).
- *
- * The footer's remote hints (StatusBarComponent.remoteSelected) list these keys.
- */
-export function isRemoteAllowedKey(data: string, row?: RemoteEntry): boolean {
-  if (data === ".") return row?.kind === "remote-agent" || row?.kind === "remote-repo-header" || row?.kind === "remote-coordinator";
-  if (data === "q") return row?.kind === "remote-agent";
-  if (data === "o" || data === "m" || data === "x" || data === "R" || data === "P" || data === "b") return row?.kind === "remote-agent" && row.remote.agentType !== REPO_COORDINATOR_TYPE;
-  // A terminal on the agent's tmux session (SPEC §20.4 "Remote terminal").
-  if (data === "C") return row?.kind === "remote-agent";
-  switch (data) {
-    case "j": case "k": case "J": case "K":
-    case "\t": case "\x1b[Z":
-    case "[": case "]": case "{": case "}":
-    case "1": case "2": case "3": case "V":
-    case "p": case "n": case "d": case "e": case "g":
-    case "@":
-    case "?": case "/": case "I":
-    case "a": case "h": case "A": case "T": case "E": case "H":
-      return true;
-  }
-  return matchesKey(data, Key.up) || matchesKey(data, Key.down)
-    || matchesKey(data, Key.left) || matchesKey(data, Key.right)
-    || matchesKey(data, Key.tab) || matchesKey(data, Key.shift("tab"))
-    || matchesKey(data, Key.ctrl("c"));
 }
 
 /**
@@ -946,12 +800,19 @@ export class DashboardComponent implements Component {
    * snapshot lists it.
    */
   private readonly acknowledgedPeerQuestions = new Set<string>();
-  private readonly remotePane = new RemotePane(
+  /** The selected remote agent's or peer coordinator's capture, fed by remotePanePoller as tmuxPane is by tmuxPoller. */
+  private readonly remotePane = new RemotePane();
+  private readonly remotePanePoller = new PeerPanePoller(
     (peerId, target, lines) => this.peerService!.fetchPane(peerId, target, lines),
-    () => this.tui?.requestRender(),
+    {
+      onOutput: (pane) => { this.remotePane.setPane(pane); this.tui?.requestRender(); },
+      onError: (message) => { this.remotePane.setError(message); this.tui?.requestRender(); },
+    },
   );
   private readonly remotePrompt = new RemotePrompt(
-    (peerId, repo, id) => this.peerService!.fetchAgentPrompt(peerId, repo, id),
+    // In the agent's right-pane queue, with its start check (mode INITIAL
+    // PROMPT): one request at a time per agent, whatever mode asks.
+    (target) => this.remotePaneReaders.prompt(target),
     (key, lines) => {
       // As in loadAgentPrompt: a read for an agent no longer selected is only cached.
       if (key !== this.currentAgentKey) return;
@@ -961,16 +822,103 @@ export class DashboardComponent implements Component {
     },
   );
 
+  /**
+   * The selected remote agent's info-panel lights, Git Status and Paths
+   * (remote-info-probe.ts), polled while syncRemotePane selects it. Each
+   * probe goes through the agent's right-pane queue and starts only while
+   * the agent is still selected with no dialog and the sidebar draws its
+   * info panel.
+   */
+  private readonly remoteInfoProbe = new RemoteInfoProbe(
+    (target) => this.remotePaneReaders.probe(target),
+    (key, probe) => {
+      // As in refreshGitStatus: a probe for an agent no longer selected is dropped.
+      if (key !== this.currentAgentKey || sameAgentProbe(this.infoPanel.remoteProbe, probe)) return;
+      this.infoPanel.remoteProbe = probe;
+      this.tui?.requestRender();
+    },
+  );
+
+  /**
+   * Remote agents' right-pane readers (remote-pane-reader.ts): one request at
+   * a time per agent, the info panel's probes included. Each request starts
+   * only if its agent may still read and the right pane still shows the mode
+   * it serves, or for a probe the sidebar still draws the info panel; this is
+   * checked as it starts, also after it waited in the queue or followed a
+   * size read.
+   */
+  private readonly remotePaneReaders = new RemotePaneReaders(
+    () => this.peerService,
+    (key, serves) => serves === INFO_PANEL
+      ? this.selectedRemoteAgent?.key === key && this.sidebar.infoPanelDrawn
+      : this.readableRemoteAgent?.key === key && this.rightPane.mode === serves,
+  );
+
+  /**
+   * The selected remote agent while its machine may be read: polling runs,
+   * no dialog is open, and the selection has switched to it
+   * (`currentAgentKey`). Null otherwise. The info panel's probe needs only
+   * this; the right pane also needs the expanded tree hidden
+   * (readableRemoteAgent), since in TREE the info panel still shows.
+   */
+  private get selectedRemoteAgent(): { row: Extract<RemoteEntry, { kind: "remote-agent" }>; key: string } | null {
+    const remote = this.remoteSelection;
+    if (remote?.kind !== "remote-agent" || !this.peerService || !this.tmuxPoller.isRunning()) return null;
+    const key = remoteAgentKey(remote);
+    if (this._dialog !== null || key !== this.currentAgentKey) return null;
+    return { row: remote, key };
+  }
+
+  /**
+   * The selected remote agent while its right pane may read its machine:
+   * polling runs, no dialog is open, the expanded tree is not showing, and the
+   * selection has switched to it (`currentAgentKey`). Null otherwise.
+   */
+  private get readableRemoteAgent(): { row: Extract<RemoteEntry, { kind: "remote-agent" }>; key: string } | null {
+    const selected = this.selectedRemoteAgent;
+    return selected && !this.expandedAgentsTreeVisible ? selected : null;
+  }
+
+  /**
+   * The selection's right-pane reader (PaneCtx.paneReader): the selected local
+   * agent's, or the remote agent's. A remote agent has none while a dialog is
+   * open, the expanded tree shows, or before the selection has switched to it
+   * (`currentAgentKey`), so then nothing is read from its machine; closing the
+   * dialog loads again (closeDialog).
+   */
+  get paneReader(): PaneReader | null {
+    const remote = this.remoteSelection;
+    if (!remote) {
+      const agent = this.agentTree.selectedAgent;
+      return agent ? localPaneReader(agent, this.agentTree.agentKey(agent)) : null;
+    }
+    const readable = this.readableRemoteAgent;
+    if (!readable) return null;
+    const { row, key } = readable;
+    return this.remotePaneReaders.reader({ key, peerId: row.peerId, repo: row.remote.repoRegistryName, id: row.remote.id });
+  }
+
   private syncRemotePane(): void {
     const row = this.remoteSelection;
     const visible = this._dialog === null && !this.expandedAgentsTreeVisible;
     if (row && row.kind !== "remote-repo-header" && this.tmuxPoller.isRunning() && this.peerService) {
-      this.remotePane.displayHeight = Math.max(0, this.availableMainHeight() - this.inputField.getHeight(this.getMainWidth()));
-      this.remotePane.select(row.kind === "remote-agent"
-        ? { peerId: row.peerId, target: { op: "agent-pane", repo: row.remote.repoRegistryName, id: row.remote.id }, model: row.remote.model }
-        : { peerId: row.peerId, target: { op: "coordinator-pane" } },
-      this.peerService.remoteStartDenial, visible && !this.remoteQuestionsVisible);
+      const source: PeerPaneSource = row.kind === "remote-agent"
+        ? { peerId: row.peerId, target: { op: "agent-pane", repo: row.remote.repoRegistryName, id: row.remote.id } }
+        : { peerId: row.peerId, target: { op: "coordinator-pane" } };
+      const denial = this.peerService.remoteStartDenial;
+      const dropped = this.remotePane.select({ ...source, model: row.kind === "remote-agent" ? row.remote.model : null }, denial);
+      // The height render() gives the capture, so re-syncing the same
+      // selection asks for the lines it already reads.
+      this.remotePane.displayHeight = this.remoteCaptureSize(row).height;
+      // One change: the target, whether it is read, and how much. A denial
+      // sends no request. A dialog, the expanded tree or a full-width mode
+      // (the agent's questions, DIFF, DENIALS, ERRORS) cover the pane: reads
+      // pause, and a late result is discarded.
+      this.remotePanePoller.setTarget(denial === null && visible && !this.remoteFullWidthVisible ? source : null, this.remotePane.captureLines());
+      // A new model on the same source: the pane dropped its capture, so read again now.
+      if (dropped) this.remotePanePoller.refresh();
     } else {
+      this.remotePanePoller.setTarget(null, this.remotePane.captureLines());
       this.remotePane.select(null);
     }
     // Read a remote agent's prompt only while INITIAL PROMPT shows it.
@@ -978,6 +926,29 @@ export class DashboardComponent implements Component {
       && this.tmuxPoller.isRunning() && this.peerService
       ? { key: remoteAgentKey(row), peerId: row.peerId, repo: row.remote.repoRegistryName, id: row.remote.id }
       : null);
+    // Probe a remote agent's lights, Git Status and Paths while it is selected with
+    // no dialog open; a denial sends no request. The expanded tree does not
+    // stop it: there the info panel takes the whole sidebar. Each probe's
+    // start check also needs the sidebar to have drawn the info panel.
+    this.remoteInfoProbe.select(row?.kind === "remote-agent" && this._dialog === null
+      && this.tmuxPoller.isRunning() && this.peerService && this.peerService.remoteStartDenial === null
+      ? { key: remoteAgentKey(row), peerId: row.peerId, repo: row.remote.repoRegistryName, id: row.remote.id }
+      : null);
+  }
+
+  /**
+   * The remote pane's capture width and body height, as render() lays them
+   * out: a peer coordinator at the main width, a remote agent (or a header's
+   * placeholder) in the split's center column. The rows are what is left above
+   * the message editor and the CLI's status lines; a header has neither.
+   * `termWidth` is render()'s width; without it, the terminal's.
+   */
+  private remoteCaptureSize(row: RemoteEntry, termWidth?: number): { width: number; height: number } {
+    const layout = this.liveLayout(termWidth);
+    const mainWidth = getLiveMainWidth(layout);
+    const width = row.kind === "remote-coordinator" ? mainWidth : Math.max(1, Math.min(getLiveLeftPaneWidth(layout), mainWidth - 2));
+    const editor = row.kind === "remote-repo-header" ? 0 : this.inputField.getHeight(width) + this.remotePane.statusLines(width).length;
+    return { width, height: Math.max(0, this.availableMainHeight() - editor) };
   }
   watcher: AgentWatcher | null = null;
   repos: RepoEntry[] = [];
@@ -1005,6 +976,8 @@ export class DashboardComponent implements Component {
   private selectedReceipt: string | undefined;
   private pendingLifecycle = new Map<string, string>();
   private pendingRemoteSends = new Map<string, agentActions.TransferProgress & { id: string; peerId: string; target: SendTarget; label: string; controller: AbortController; done: Promise<void> }>();
+  /** The pending fan-outs with remote recipients (plan Phase 12), oldest first: one header entry each. */
+  private pendingFanOuts: PendingFanOut[] = [];
   private lastSentNotice: string | null = null;
   private lastSentNoticeKind: "info" | "error" = "info";
   private usageTimer: ReturnType<typeof setInterval> | null = null;
@@ -1157,6 +1130,16 @@ export class DashboardComponent implements Component {
   /** Cache of which agents have an attached tmux client, by fully qualified id (SPEC §17.1) */
   private _clientAttached: Map<string, boolean> = new Map();
   private clientCheckTimer: ReturnType<typeof setInterval> | null = null;
+  /** The selected agent's client re-check interval; tests shorten it. */
+  clientCheckIntervalMs = 3_000;
+  /** Bumped by each watchClientAttached, so a check from an earlier watch cannot stop a later watch's timer. */
+  private clientWatchGeneration = 0;
+  /**
+   * `C` opened the system coordinator's session while its row is selected:
+   * its client check runs even when its pane is not shown (DASHBOARD view),
+   * until the row is left.
+   */
+  private systemCoordinatorTerminalOpened = false;
   /**
    * Coordinator-session attach cache (session name → attached), separate from the
    * agent cache. Coordinators (system + per-repo) can be opened in Ghostty too;
@@ -1269,6 +1252,10 @@ export class DashboardComponent implements Component {
     this.tmuxPane = new TmuxPaneComponent();
     this.infoPanel = new InfoPanelComponent();
     this.statusBar = new StatusBarComponent();
+    this.statusBar.hintFilter = () => {
+      const access = selectedRowAccess(this);
+      return (action) => footerShows(this, access, action);
+    };
     this.dialogOverlay = new DialogOverlayComponent(() => this._dialog, () => new Set(this.repos.map((r) => r.path)));
 
     this.coordinatorPane = new TmuxPaneComponent();
@@ -1285,21 +1272,7 @@ export class DashboardComponent implements Component {
         return this.submitRemoteMessage(remote, trimmed);
       }
       if (!agent || !trimmed) return;
-      return promptAndStageAttachmentsIfNeeded({
-        text: trimmed,
-        baseDir: agent.repoPath,
-        showDialog: (d) => this.showDialog(d),
-        closeDialog: () => this.closeDialog(),
-        setNotice: (msg, kind) => this.setNotice(msg, kind),
-        onConfirm: (processedText) => {
-          return this.executeSendAndRefresh(async () => {
-            const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
-            if (result.ok) { this.setNotice(`Sent to ${agent.id}`, "info"); return true; }
-            this.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
-            return false;
-          });
-        },
-      });
+      return this.sendToLocalAgent(agent, trimmed);
     };
     this.inputField.onCancel = () => {
       // clear() already called by InputFieldComponent before firing onCancel
@@ -1361,21 +1334,7 @@ export class DashboardComponent implements Component {
       const agent = this.rightPane.repoCoordinatorAgent;
       const trimmed = text.trim();
       if (!agent || !trimmed) return;
-      return promptAndStageAttachmentsIfNeeded({
-        text: trimmed,
-        baseDir: agent.repoPath,
-        showDialog: (d) => this.showDialog(d),
-        closeDialog: () => this.closeDialog(),
-        setNotice: (msg, kind) => this.setNotice(msg, kind),
-        onConfirm: (processedText) => {
-          return this.executeSendAndRefresh(async () => {
-            const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
-            if (result.ok) { this.setNotice(`Sent to ${agent.id}`, "info"); return true; }
-            this.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
-            return false;
-          });
-        },
-      });
+      return this.sendToLocalAgent(agent, trimmed);
     };
     this.repoCoordinatorInputField.onCancel = () => {
       this.focusManager.setFocus("agent-tree");
@@ -1556,7 +1515,7 @@ export class DashboardComponent implements Component {
     // and selection changes probe immediately.
     this.gitStatusTimer = setInterval(() => {
       void this.refreshGitStatus();
-    }, 3000);
+    }, GIT_STATUS_PROBE_MS);
     this.scheduleClockRender();
   }
 
@@ -1576,8 +1535,10 @@ export class DashboardComponent implements Component {
 
   stopPolling() {
     this.tmuxPoller.stop();
+    this.remotePanePoller.setTarget(null, this.remotePane.captureLines());
     this.remotePane.select(null);
     this.remotePrompt.select(null);
+    this.remoteInfoProbe.select(null);
     this.coordinatorPoller.stop();
     this.repoCoordinatorPoller.stop();
     if (this.usageTimer) {
@@ -1604,6 +1565,9 @@ export class DashboardComponent implements Component {
       clearInterval(this.clientCheckTimer);
       this.clientCheckTimer = null;
     }
+    // A client check still waiting on tmux belongs to a watch that has ended:
+    // its answer must not restart the timer or change a pane.
+    this.clientWatchGeneration++;
     if (this.coordClientCheckTimer) {
       clearInterval(this.coordClientCheckTimer);
       this.coordClientCheckTimer = null;
@@ -1637,7 +1601,6 @@ export class DashboardComponent implements Component {
   private updatePaneVisibility() {
     this.syncRemotePane();
     const peerCoordinator = this.remoteSelection?.kind === "remote-coordinator";
-    this.statusBar.remoteCoordinatorVisible = peerCoordinator;
     if (peerCoordinator) {
       this.focusManager.skipTargets.add("right-pane");
       const focus = this.focusManager.current();
@@ -1671,10 +1634,25 @@ export class DashboardComponent implements Component {
 
     // Coordinator windows can be opened in Ghostty (handleOpenGhosttyTmux covers
     // IB_COORDINATOR_SESSION + the per-repo coordinator). Run a client-attach
-    // check for whichever coordinator session is currently displayed so we re-pin
-    // it to PINNED_TMUX_WIDTH on the attached→detached transition — the agent
-    // checkClientAttached path never covers coordinators.
-    this.updateCoordinatorClientCheck(coordinatorVisible, repoCoordinatorVisible);
+    // check for whichever coordinator session is currently displayed (or, for
+    // the system coordinator, opened with `C` from its selected row) so we
+    // re-pin it to PINNED_TMUX_WIDTH on the attached→detached transition — the
+    // agent checkClientAttached path never covers coordinators.
+    this.updateCoordinatorClientCheck(this.systemCoordinatorClientChecked(), repoCoordinatorVisible);
+  }
+
+  /**
+   * Whether the system coordinator's session gets the 3 s client check: its
+   * TMUX view shows, or `C` opened it and its row is still selected.
+   */
+  private systemCoordinatorClientChecked(): boolean {
+    const selected = this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected;
+    return selected && (this.coordinatorViewMode === "TMUX" || this.systemCoordinatorTerminalOpened);
+  }
+
+  /** Whether the per-repo coordinator's session gets the 3 s client check: its REPO-mode section shows. */
+  private repoCoordinatorClientChecked(): boolean {
+    return this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent != null;
   }
 
   /**
@@ -1724,13 +1702,7 @@ export class DashboardComponent implements Component {
    * between ticks is handled. Public for testing (drive one tick directly).
    */
   async checkCoordinatorClients(): Promise<void> {
-    const coordinatorVisible =
-      this.activeSelectionSource === "agents"
-      && this.agentTree.isSystemCoordinatorSelected
-      && this.coordinatorViewMode === "TMUX";
-    const repoCoordinatorVisible =
-      this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent != null;
-    const sessions = this.visibleCoordinatorSessions(coordinatorVisible, repoCoordinatorVisible);
+    const sessions = this.visibleCoordinatorSessions(this.systemCoordinatorClientChecked(), this.repoCoordinatorClientChecked());
     // Do NOT drop attach state for sessions that are momentarily not visible.
     // The last-observed state must persist across visibility changes, exactly
     // like the agent path (_clientAttached is never deleted on switch-away).
@@ -2105,9 +2077,10 @@ export class DashboardComponent implements Component {
     this.agentTree.setPeerLinks(links, peers);
     const questionsChanged = this.syncQuestions();
     const selected = this.remoteSelection;
-    // The connector can change when another root appears. Only the tree displays it.
+    // The connector can change when another root appears. Only the tree displays
+    // it. The orphan flag shows in the info panel too, so it counts.
     const details = (entry: RemoteEntry | null) => entry?.kind === "remote-agent"
-      ? [entry.peerName, entry.remote, entry.linkStatus] : entry;
+      ? [entry.peerName, entry.remote, entry.linkStatus, entry.orphaned] : entry;
     const selectionChanged = JSON.stringify(details(previous)) !== JSON.stringify(details(selected));
     if (selectionChanged) this.syncSelectedAgent();
     else if (questionsChanged) this.rightPane.updateContent();
@@ -2153,9 +2126,19 @@ export class DashboardComponent implements Component {
     return changed;
   }
 
-  /** A remote agent's QUESTIONS replace its split view with the normal full-width pane (SPEC §20.5). */
-  private get remoteQuestionsVisible(): boolean {
+  /** A remote agent's QUESTIONS show: its questions list, not the tree, takes j/k, g, Enter and Esc (SPEC §20.5). */
+  get remoteQuestionsVisible(): boolean {
     return this.remoteSelection?.kind === "remote-agent" && this.rightPane.mode === "QUESTIONS";
+  }
+
+  /**
+   * A remote agent in a full-width mode (FULL_WIDTH_MODES: DIFF, DENIALS,
+   * ERRORS, QUESTIONS): as on a local agent, the normal full-width pane
+   * replaces its split view, its capture is not read, and `;`/`l` scroll the
+   * right pane (SPEC §20.5).
+   */
+  get remoteFullWidthVisible(): boolean {
+    return this.remoteSelection?.kind === "remote-agent" && FULL_WIDTH_MODES.has(this.rightPane.mode);
   }
 
   /** Acknowledge a peer question on the machine that owns it. It leaves the list and the red name at once. */
@@ -2196,33 +2179,109 @@ export class DashboardComponent implements Component {
       send.peerId === selected.peerId && JSON.stringify(send.target) === JSON.stringify(target));
   }
 
-  async stopRemoteSends() {
-    const sends = [...this.pendingRemoteSends.values(), ...this.remoteStart ? [this.remoteStart] : []];
-    for (const { controller } of sends) controller.abort(new Error("Dashboard shutting down"));
-    await Promise.allSettled(sends.map(send => send.done));
+  /**
+   * The fan-out Esc acts on (SPEC §20.5), on any row, once neither a selected
+   * receipt nor a single send for the selected row takes it: the newest
+   * visible one, when it has an unwritten remainder to cancel or, for the
+   * notice, a written request waiting for its peer to confirm. Esc never
+   * reaches past it to an older one: when the newest has neither (only a
+   * local send in flight), Esc acts on no fan-out. No dialog may be open.
+   */
+  private escapeFanOut() {
+    if (!this.pendingFanOuts.length || this._dialog) return;
+    if (this.selectedReceipt && this.peerService?.view().incoming?.some(row => row.id === this.selectedReceipt)) return;
+    if (this.escapeSend()) return;
+    const newest = this.pendingFanOuts.findLast(fanOut => fanOut.visible);
+    return newest && (newest.cancellable || newest.waitingFor !== null) ? newest : undefined;
   }
 
-  async shutdownPeerTransfers(service: Pick<PeerService, "shutdown">) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * Hold a fan-out from Send until it is done, shown or not, so shutdown
+   * stops it (`stopRemoteSends`) and waits for it up to the quit bound
+   * (`shutdownPeerTransfers`). The header alert and Esc look only at the
+   * visible ones.
+   */
+  trackFanOut(fanOut: PendingFanOut): void {
+    this.pendingFanOuts.push(fanOut);
+    void fanOut.done.finally(() => {
+      this.pendingFanOuts = this.pendingFanOuts.filter(entry => entry !== fanOut);
+      this.invalidate();
+      this.tui?.requestRender();
+    });
+    this.invalidate();
+    this.tui?.requestRender();
+  }
+
+  /**
+   * Abort every pending single send and remote start, stop every fan-out, and
+   * resolve once all of them are done, cleanup included. This wait has no
+   * bound of its own: the quit path bounds it (`shutdownPeerTransfers`).
+   */
+  async stopRemoteSends() {
+    const sends = [...this.pendingRemoteSends.values(), ...this.remoteStart ? [this.remoteStart] : []];
+    const reason = new Error("Dashboard shutting down");
+    for (const { controller } of sends) controller.abort(reason);
+    // Every fan-out, shown or not: one still looking for attachments, and a local-only one.
+    const fanOuts = [...this.pendingFanOuts];
+    for (const fanOut of fanOuts) fanOut.stop(reason);
+    await Promise.allSettled([...sends.map(send => send.done), ...fanOuts.map(fanOut => fanOut.done)]);
+  }
+
+  /**
+   * The quit path's peer step: `stopRemoteSends()` and the service's shutdown,
+   * waited for up to {@link PEER_QUIT_BOUND_MS}, after which `quitDashboard`
+   * exits. A send or fan-out still delivering or cleaning up then is cut off:
+   * the remote staging it leaves (owned by this process) is removed by the
+   * next startup's transfer recovery (`sweepOutgoingDirectories`), and a
+   * fan-out's unaccepted local copy under /tmp is left to OS cleanup, as a
+   * published snapshot is (SPEC §4.1.2). `setTimer` is a test seam.
+   */
+  async shutdownPeerTransfers(service: Pick<PeerService, "shutdown">, setTimer = quitBoundTimer) {
+    let clear: (() => void) | undefined;
     try {
       await Promise.race([
         Promise.allSettled([this.stopRemoteSends(), service.shutdown()]),
-        new Promise<void>(resolve => { timer = setTimeout(resolve, 2000); }),
+        new Promise<void>(resolve => { clear = setTimer(PEER_QUIT_BOUND_MS, resolve); }),
       ]);
-    } finally { clearTimeout(timer); }
+    } finally { clear?.(); }
   }
 
-  async runRemoteRowCommand(row: Extract<RemoteEntry, { kind: "remote-agent" }>, options: Pick<RemoteLifecycleRequest, "action" | "checkOnly" | "keep">) {
+  /**
+   * Run `run` as the pending command on remote agent `row` (SPEC §20.5). It
+   * refuses, by throwing, without a peer service (`command.unavailable`),
+   * under the startup caller's denial (`command.denial`), and while another
+   * command is pending for the same agent. Until `run` settles the header
+   * alert shows `<command.action> <peer>/<repo>/<id>…`.
+   */
+  private async withPendingCommand<T>(
+    row: Extract<RemoteEntry, { kind: "remote-agent" }>,
+    command: { unavailable: string; denial: (reason: string) => string; action: string },
+    run: (service: PeersDialogService, agent: { id: string; repo: string; label: string }) => Promise<T>,
+  ): Promise<T> {
     const service = this.peerService;
-    if (!service) throw new Error("Remote lifecycle commands are unavailable");
-    if (service.remoteStartDenial !== null) throw new Error(remoteLifecycleDenial(service.remoteStartDenial, options.action));
+    if (!service) throw new Error(command.unavailable);
+    if (service.remoteStartDenial !== null) throw new Error(command.denial(service.remoteStartDenial));
     const { id, repoRegistryName: repo } = row.remote;
     const label = `${row.peerName}/${repo}/${id}`;
     if (this.pendingLifecycle.has(label)) throw new Error(`A remote command is already pending for ${label}`);
-    this.pendingLifecycle.set(label, `${options.checkOnly ? "merge-check" : options.action} ${label}…`);
+    this.pendingLifecycle.set(label, `${command.action} ${label}…`);
     this.invalidate();
     this.tui?.requestRender();
     try {
+      return await run(service, { id, repo, label });
+    } finally {
+      this.pendingLifecycle.delete(label);
+      this.invalidate();
+      this.tui?.requestRender();
+    }
+  }
+
+  runRemoteRowCommand(row: Extract<RemoteEntry, { kind: "remote-agent" }>, options: Pick<RemoteLifecycleRequest, "action" | "checkOnly" | "keep">): Promise<string> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote lifecycle commands are unavailable",
+      denial: reason => remoteLifecycleDenial(reason, options.action),
+      action: options.checkOnly ? "merge-check" : options.action,
+    }, async (service, { id, repo, label }) => {
       const { output, pushFailure, warnings } = await service.runRemoteLifecycle(row.peerId, { ...options, id, repo });
       if (!options.checkOnly) {
         const verb = lifecyclePast[options.action];
@@ -2247,11 +2306,7 @@ export class DashboardComponent implements Component {
         }
       }
       return output;
-    } finally {
-      this.pendingLifecycle.delete(label);
-      this.invalidate();
-      this.tui?.requestRender();
-    }
+    });
   }
 
   /**
@@ -2293,23 +2348,94 @@ export class DashboardComponent implements Component {
    * `b` on a remote agent (SPEC §20.4 "Remote permissions"): with no change,
    * read its spawn capability for the dialog. Pending like a lifecycle command.
    */
-  async runRemotePermissions(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: Pick<RemotePermissionRequest, "allow" | "canSpawnChildren">): Promise<RemotePermissionOutcome> {
-    const service = this.peerService;
-    if (!service) throw new Error("Remote permissions are unavailable");
-    if (service.remoteStartDenial !== null) throw new Error(remotePermissionDenial(service.remoteStartDenial));
-    const { id, repoRegistryName: repo } = row.remote;
-    const label = `${row.peerName}/${repo}/${id}`;
-    if (this.pendingLifecycle.has(label)) throw new Error(`A remote command is already pending for ${label}`);
-    this.pendingLifecycle.set(label, `permissions ${label}…`);
-    this.invalidate();
-    this.tui?.requestRender();
-    try {
-      return await service.remotePermissions(row.peerId, { ...change, repo, id });
-    } finally {
-      this.pendingLifecycle.delete(label);
-      this.invalidate();
-      this.tui?.requestRender();
-    }
+  runRemotePermissions(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: Pick<RemotePermissionRequest, "allow" | "canSpawnChildren">): Promise<RemotePermissionOutcome> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote permissions are unavailable",
+      denial: remotePermissionDenial,
+      action: "permissions",
+    }, (service, { id, repo }) => service.remotePermissions(row.peerId, { ...change, repo, id }));
+  }
+
+  /**
+   * [Send Esc] on a remote agent (SPEC §20.4 "Remote Esc"): Escape to its
+   * session on its machine. Pending like a lifecycle command, and refused
+   * under the startup caller's denial as a remote send is.
+   */
+  runRemoteEsc(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<void> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote Esc is unavailable",
+      denial: remoteSendDenial,
+      action: "send-esc",
+    }, (service, { id, repo }) => service.sendRemoteEsc(row.peerId, repo, id));
+  }
+
+  /**
+   * `N`, `!` or `r` on a remote agent (plan Phase 10, SPEC §20.4 "Remote
+   * nickname, nuke and reassign"): the change on its machine, pending like a
+   * lifecycle command. It shows no notice: the handle shows the local ones.
+   */
+  runRemoteRowChange(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: RemoteRowChange): Promise<RemoteLifecycleOutcome> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote lifecycle commands are unavailable",
+      denial: reason => remoteLifecycleDenial(reason, change.action),
+      action: change.action,
+    }, (service, { id, repo }) => service.runRemoteLifecycle(row.peerId, { ...change, id, repo }));
+  }
+
+  /** `r` on a remote agent: the managers its machine's picker offers, pending as `reassign` like the change itself. */
+  readRemoteReassignCandidates(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<string[]> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote lifecycle commands are unavailable",
+      denial: reason => remoteLifecycleDenial(reason, "reassign"),
+      action: "reassign",
+    }, (service, { id, repo }) => service.fetchReassignCandidates(row.peerId, repo, id));
+  }
+
+  /**
+   * `S` on a remote agent (SPEC §20.4 "Remote snapshots"): its machine saves
+   * the snapshot, wrapped at `width`, and answers with what the viewer's copy
+   * needs. Pending like a lifecycle command.
+   */
+  runRemoteSnapshot(row: Extract<RemoteEntry, { kind: "remote-agent" }>, width: number): Promise<RemoteSnapshotReply> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote snapshots are unavailable",
+      denial: remoteSnapshotDenial,
+      action: "snapshot",
+    }, (service, { id, repo }) => service.takeRemoteSnapshot(row.peerId, repo, id, width));
+  }
+
+  /** `S`'s note on a remote agent's snapshot `name`, written on its machine. Pending like a lifecycle command. */
+  runRemoteSnapshotNote(row: Extract<RemoteEntry, { kind: "remote-agent" }>, name: string, note: string): Promise<void> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote snapshots are unavailable",
+      denial: remoteSnapshotDenial,
+      action: "snapshot-note",
+    }, (service, { id, repo }) => service.saveRemoteSnapshotNote(row.peerId, repo, id, name, note));
+  }
+
+  /**
+   * Send `text` from an inline input field to a local agent: when `text` names
+   * files, the path dialog asks which to copy as attachments first; then
+   * `sendStagedMessage` sends it and the result shows as a notice. Resolves
+   * true on acceptance, so the field clears its draft, and false on failure or
+   * when the path dialog is cancelled, so the field keeps it.
+   */
+  private sendToLocalAgent(agent: Agent, text: string): Promise<boolean> {
+    return promptAndStageAttachmentsIfNeeded({
+      text,
+      baseDir: agent.repoPath,
+      showDialog: (d) => this.showDialog(d),
+      closeDialog: () => this.closeDialog(),
+      setNotice: (msg, kind) => this.setNotice(msg, kind),
+      onConfirm: (processedText) => {
+        return this.executeSendAndRefresh(async () => {
+          const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
+          if (result.ok) { this.setNotice(`Sent to ${agent.id}`, "info"); return true; }
+          this.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
+          return false;
+        });
+      },
+    });
   }
 
   /**
@@ -2402,41 +2528,42 @@ export class DashboardComponent implements Component {
   }
 
   /**
-   * The read-only guard (SPEC §20.5): while the effective selection is a
-   * remote row, refuse `key` with a notice unless isRemoteAllowedKey
-   * allows it. Returns true when it refused. The key dispatch (handleInput)
-   * and the command palette both go through it.
+   * The read-only guard (SPEC §20.5): refuse `action` unless the effective
+   * selection's capabilities (selectedRowAccess) have its capability, `input`
+   * for a key that names no action. A refused action shows the row's refusal
+   * notice. Returns true when it refused. A local row has every capability, so
+   * only a remote row ever refuses. The key dispatch (handleInput) and the
+   * command palette both go through it, ahead of the action.
    */
-  refuseOnRemoteRow(key: string): boolean {
-    const remote = this.remoteSelection;
-    if (remote?.kind === "remote-coordinator" && ["[", "]", "{", "}"].includes(key)) {
-      this.setNotice("resize from a local row", "info");
-      return true;
-    }
-    if (remote?.kind === "remote-coordinator" && (["p", "n", "d", "e", "g"].includes(key) || matchesKey(key, Key.left) || matchesKey(key, Key.right))) {
-      this.setNotice("view mode is fixed for remote coordinators", "info");
-      return true;
-    }
-    if (key === "s" && remoteMessageTarget(remote)) return false;
-    // A remote agent's QUESTIONS: answer, acknowledge, go to the agent.
-    if (this.remoteQuestionsVisible && (key === "g" || matchesKey(key, Key.enter) || matchesKey(key, Key.escape))) return false;
-    if (remote === null || isRemoteAllowedKey(key, remote)) return false;
-    if (remote.kind !== "remote-repo-header" && (key === ";" || key === "l")) return false;
-    // A remote-only header also takes Clone here.
-    if (remote.kind === "remote-repo-header" && key === "c") return false;
-    this.setNotice(REMOTE_READ_ONLY_NOTICE, "error");
+  refuseAction(action: KeyAction | null): boolean {
+    const capability = actionCapability(action);
+    const access = selectedRowAccess(this);
+    if (access.capabilities.has(capability)) return false;
+    const notice = access.refusal(capability);
+    if (notice) this.setNotice(notice.text, notice.kind);
     return true;
   }
 
-  private scrollOutput(up: boolean): void {
-    // A remote agent's QUESTIONS hide its capture: scroll the list, as for a local agent.
-    if (remoteMessageTarget(this.remoteSelection) && !this.remoteQuestionsVisible) {
+  /** The read-only guard for a key: refuseAction of the action `key` runs now (resolveKeyAction). */
+  refuseKey(key: string): boolean {
+    return this.refuseAction(resolveKeyAction(this, key));
+  }
+
+  scrollOutput(up: boolean): void {
+    // A remote agent's full-width modes hide its capture: scroll the right pane, as for a local agent.
+    if (remoteMessageTarget(this.remoteSelection) && !this.remoteFullWidthVisible) {
       this.remotePane.scroll(up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP);
-      // As on a local agent, a remote agent's right pane (INITIAL PROMPT) scrolls
-      // with the output. A peer coordinator has no right pane.
+      this.remotePanePoller.setLines(this.remotePane.captureLines());
+      // As on a local agent, a remote agent's right pane scrolls with the
+      // output, and a tail log reads the lines the scroll needs
+      // (handleScrollUp). A peer coordinator has no right pane.
       if (this.remoteSelection?.kind === "remote-agent") {
         this.rightPane.scrollOffset = Math.max(0, this.rightPane.scrollOffset + (up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP));
+        this.rightPane.updateContent();
+        const mode = this.rightPane.mode;
+        if (isTailLogMode(mode)) this.loadTailLogIfNeeded(mode);
       }
+      this.tui?.requestRender();
     } else if (up) agentActions.handleScrollUp(this);
     else agentActions.handleScrollDown(this);
   }
@@ -2487,6 +2614,12 @@ export class DashboardComponent implements Component {
     const previous = this._dialog;
     this._dialog = null;
     this.syncRemotePane();
+    // A remote agent's right pane read nothing under the dialog: load it now.
+    // A dialog can hand off to another as it closes, so this waits a
+    // microtask, when the reader is null again if one opened.
+    queueMicrotask(() => {
+      if (this.remoteSelection?.kind === "remote-agent") triggerAsyncLoadIfNeeded(this);
+    });
     this.updatePeersTabVisibility(previous);
     this.overlayHandle?.hide();
     this.overlayHandle = null;
@@ -2577,11 +2710,11 @@ export class DashboardComponent implements Component {
     this.updatePaneVisibility();
   }
 
-  /** Reload a tail-log mode's window (or skip via cache) — called from scroll/resize handlers. */
+  /** Reload a tail-log mode's window (or skip via cache) through the selection's reader — called from scroll/resize handlers. */
   loadTailLogIfNeeded(mode: TailLogMode) {
-    const agent = this.agentTree.selectedAgent;
-    if (!agent) return;
-    void loadTailLog(this, agent, mode);
+    const reader = this.paneReader;
+    if (!reader) return;
+    void loadTailLogFrom(this, reader, mode);
   }
 
   private cyclePaneMode(delta: number) {
@@ -2594,51 +2727,13 @@ export class DashboardComponent implements Component {
 
   // --- Command palette ---
 
-  private handleCommandPalette() {
-    // `key` is the key the read-only guard checks: the command's own key, and
-    // for a mode jump `p`, the pane cycling that reaches the same modes, so a
-    // jump works wherever `p`/`n` do (QUESTIONS carries `q`, which a remote
-    // agent row allows). A command without a key is refused on a remote row.
-    type Command = { label: string; key?: string; action: () => void };
-    const modeJump = (label: string, mode: PaneMode, forceRefresh = false): Command =>
-      ({ label, key: "p", action: () => this.jumpToMode(mode, forceRefresh) });
-    const commands: Command[] = [
-      modeJump("AGENT LOG — show agent log", "AGENT LOG"),
-      modeJump("WATCHDOG LOG — show watchdog log", "WATCHDOG LOG"),
-      modeJump("PROXY LOG — show sandbox proxy log", "PROXY LOG"),
-      modeJump("INITIAL PROMPT — show initial prompt", "INITIAL PROMPT"),
-      modeJump("DENIALS — show tool denials", "DENIALS"),
-      modeJump("TREE — show full agent tree", "TREE"),
-      modeJump("ERRORS — show errors", "ERRORS"),
-      modeJump("DIFF — run ib diff", "DIFF", true),
-      modeJump("STATUS — run ib status", "STATUS", true),
-      { label: "QUESTIONS — show pending questions", key: "q", action: () => this.jumpToMode("QUESTIONS") },
-      { label: "send message — s", key: "s", action: () => agentActions.handleSend(this) },
-      { label: "merge agent — m", key: "m", action: () => agentActions.handleMerge(this) },
-      { label: "retire agent — x", key: "x", action: () => agentActions.handleRetire(this) },
-      { label: "force kill agent — !", key: "!", action: () => agentActions.handleNuke(this) },
-      { label: "resume agent — R", key: "R", action: () => agentActions.handleResume(this) },
-      { label: "pause agent — P", key: "P", action: () => agentActions.handlePause(this) },
-      { label: "reassign manager — r", key: "r", action: () => agentActions.handleReassign(this) },
-      { label: "nickname agent — N", key: "N", action: () => agentActions.handleRename(this) },
-      { label: "new agent — a", key: "a", action: () => agentActions.handleNewAgent(this) },
-      { label: "clone repo here (peer-only repo) — c", key: "c", action: () => void agentActions.handleCloneHere(this) },
-      { label: "open worktree — w", key: "w", action: () => agentActions.handleOpenWorktree(this) },
-      { label: "open diff in tool — o", key: "o", action: () => agentActions.handleOpenDiffTool(this) },
-      { label: "open diff vs manager in tool — O", key: "O", action: () => agentActions.handleOpenDiffToolVsManager(this) },
-      { label: "open in Ghostty (repo/worktree) — G", key: "G", action: () => agentActions.handleOpenGhostty(this) },
-      { label: "open in Ghostty (Claude tmux) — C", key: "C", action: () => agentActions.handleOpenGhosttyTmux(this) },
-      { label: "debug snapshot — S", key: "S", action: () => agentActions.handleSnapshot(this) },
-      { label: "fuzzy jump to agent/repo/coordinator — @", key: "@", action: () => agentActions.handleFuzzyAgent(this) },
-      { label: "add repo — A", key: "A", action: () => agentActions.handleAddRepo(this) },
-      { label: "remove repo — D", key: "D", action: () => this.executeAndRefresh(() => agentActions.handleRemoveRepoSafe(this)) },
-      { label: "help — ?", key: "?", action: () => agentActions.handleHelp(this) },
-      { label: "setup (Hooks, Config, Peers, Scheduled) — h", key: "h", action: () => agentActions.handleSetup(this) },
-      { label: "setup: Peers tab — I", key: "I", action: () => agentActions.handleSetup(this, PEERS_TAB) },
-      { label: "scroll up — ;", key: ";", action: () => this.scrollOutput(true) },
-      { label: "scroll down — l", key: "l", action: () => this.scrollOutput(false) },
-    ];
-
+  /**
+   * `/`: the command palette, the action table's palette entries in
+   * PALETTE_ORDER (action-table.ts). A command runs its action directly, with
+   * no key resolution, after the same read-only guard as its key.
+   */
+  handleCommandPalette() {
+    const commands = paletteActions();
     const allItems = commands.map((c) => c.label);
     this.showDialog({
       type: "fuzzy",
@@ -2650,10 +2745,10 @@ export class DashboardComponent implements Component {
       selectedIndex: 0,
       onSelect: (originalIndex: number) => {
         this.closeDialog();
-        const command = commands[originalIndex]!;
+        const { action } = commands[originalIndex]!;
         // The palette is a second way to press a key: the same read-only guard.
-        if (this.refuseOnRemoteRow(command.key ?? "")) return;
-        command.action();
+        if (this.refuseAction(action)) return;
+        action.run(this);
         this.tui?.requestRender();
       },
     });
@@ -2816,9 +2911,10 @@ export class DashboardComponent implements Component {
     const selectedRepoPath = repo?.repoPath ?? null;
     // A remote row (SPEC §20.5). It is none of the above: `selected`,
     // `isCoordinator` and the repo header are all empty for it, so every local
-    // path below (tmux pollers, git probe, right-pane loaders, the per-repo
-    // coordinator) sees no selection. Only the info panel, render() and the
-    // remote pane and prompt readers (syncRemotePane) use it.
+    // path below (tmux pollers, git probe, the local loaders, the per-repo
+    // coordinator) sees no selection. Only the info panel, render(), the
+    // remote pane, prompt and info-panel probe readers (syncRemotePane) and
+    // the right pane's remote reader (paneReader) use it.
     const remote = this.remoteSelection;
     const peerCoordinator = remote?.kind === "remote-coordinator";
     const leftPeerCoordinator = !peerCoordinator && this.infoPanel.remote?.kind === "remote-coordinator";
@@ -2831,6 +2927,8 @@ export class DashboardComponent implements Component {
 
     // Update focus cycling for coordinator mode
     this.focusManager.coordinatorMode = isCoordinator;
+    // A `C` on the system coordinator watches its session only while its row stays selected.
+    if (!isCoordinator) this.systemCoordinatorTerminalOpened = false;
 
     // When entering coordinator mode (transition, not every tick), reset view and focus
     const wasCoordinator = this.currentAgentKey === "__coordinator__";
@@ -2854,10 +2952,8 @@ export class DashboardComponent implements Component {
     this.rightPane.remoteAgent = remote?.kind === "remote-agent" ? remote : null;
     this.rightPane.selectedRepo = repo;
     this.tmuxPane.agent = selected;
-    this.statusBar.repoHeaderSelected = !selected && !isCoordinator && selectedRepoHeader !== null;
-    this.statusBar.remoteSelected = remote !== null;
-    this.statusBar.remoteAgentSelected = remote?.kind === "remote-agent" && remote.remote.agentType !== REPO_COORDINATOR_TYPE;
-    this.statusBar.remoteRepoSelected = remote?.kind === "remote-repo-header";
+    this.statusBar.layout = (!selected && !isCoordinator && selectedRepoHeader !== null) || remote?.kind === "remote-repo-header"
+      ? "header" : "agent";
 
     // Wire info panel
     this.infoPanel.agent = selected;
@@ -3016,6 +3112,8 @@ export class DashboardComponent implements Component {
       this.rightPane.resetTailLogs();
       this.rightPane.promptContent = null;
       this.rightPane.denialsContent = null;
+      this.rightPane.denialsCounts = null;
+      this.rightPane.denialsError = null;
       this.rightPane.loadedDenialsLog = null;
       this.rightPane.denialsLoading = false;
       this.rightPane.diffContent = null;
@@ -3039,6 +3137,8 @@ export class DashboardComponent implements Component {
       this.infoPanel.gitCleanliness = null;
       this.infoPanel.gitHead = null;
       this.infoPanel.gitCommitCount = null;
+      // A remote agent's lights the same way: grey until its first probe answers (syncRemotePane).
+      this.infoPanel.remoteProbe = null;
       void this.refreshGitStatus();
 
       // Client detection: clear previous timer, check new agent
@@ -3046,7 +3146,9 @@ export class DashboardComponent implements Component {
         clearInterval(this.clientCheckTimer);
         this.clientCheckTimer = null;
       }
-      if (selected?.meta.tmux_session) {
+      if (remote?.kind === "remote-agent" && newKey !== null) {
+        this.checkRemoteClientAttached(remote, newKey);
+      } else if (selected?.meta.tmux_session) {
         this.checkClientAttached(selected);
         // No resize on selection: the agent's tmux window stays pinned to
         // PINNED_TMUX_WIDTH regardless of which agent is selected or how wide the
@@ -3056,8 +3158,8 @@ export class DashboardComponent implements Component {
       }
     }
 
-    // On a remote row the right pane is a placeholder, so j/k must move the
-    // tree, never a hidden QUESTIONS cursor. A remote agent's QUESTIONS are shown.
+    // On a remote row outside its QUESTIONS no questions list shows, so j/k
+    // must move the tree, never a hidden QUESTIONS cursor.
     if (remote && !this.remoteQuestionsVisible) this.setQuestionsFocused(false);
 
     this.rightPane.updateContent();
@@ -3185,7 +3287,7 @@ export class DashboardComponent implements Component {
    * tree has selected (same id AND repo). Otherwise this returns null and `x`
    * acts on the Agents-tree selection, as it did before the picker existed.
    */
-  private teamMemberRowForX(): { teamName: string; agent: Agent } | null {
+  teamMemberRowForX(): { teamName: string; agent: Agent } | null {
     if (this.sidebarMode !== "teams") return null;
     const row = this.teamsTree.selectedMember;
     if (!row || this.activeSelectionSource === "teams") return row;
@@ -3304,18 +3406,12 @@ export class DashboardComponent implements Component {
     const agent = this.infoPanel.agent;
     if (!agent || this.gitStatusInFlight) return;
     this.gitStatusInFlight = true;
-    let cleanliness: Awaited<ReturnType<typeof checkWorktreeCleanliness>>;
+    let cleanliness: WorktreeCleanliness;
     let head: string | null;
     let commitCount: number | null;
     try {
-      const worktreePath = agentWorktreePath(agent);
       // Same parent rule as `ib status` / `ib diff`.
-      const parentBranch = agent.meta.manager ? `agent/${agent.meta.manager}` : "main";
-      [cleanliness, head, commitCount] = await Promise.all([
-        checkWorktreeCleanliness(worktreePath),
-        getWorktreeHead(worktreePath),
-        getCommitsSinceParent(worktreePath, parentBranch),
-      ]);
+      ({ cleanliness, head, commits: commitCount } = await probeWorktreeGitStatus(agentWorktreePath(agent), agentParentBranch(agent)));
     } finally {
       this.gitStatusInFlight = false;
     }
@@ -3330,41 +3426,70 @@ export class DashboardComponent implements Component {
     this.tui?.requestRender();
   }
 
-  /** Check if the selected agent's tmux session has an attached client, start/stop polling accordingly */
-  private checkClientAttached(agent: Agent) {
-    // By fully qualified id: the same bare id in another repo is another agent.
-    const agentKey = this.agentTree.agentKey(agent);
-    const session = agent.meta.tmux_session;
-
-    const doCheck = async () => {
-      const attached = await hasAttachedClient(session);
-
-      // Discard result if the agent changed while we were awaiting
-      const current = this.agentTree.selectedAgent;
-      if (!current || this.agentTree.agentKey(current) !== agentKey) return;
-
-      const wasAttached = this._clientAttached.get(agentKey) ?? false;
-      this._clientAttached.set(agentKey, attached);
-
-      if (attached && !this.clientCheckTimer) {
-        // Start polling every 3s to detect disconnect
-        this.clientCheckTimer = setInterval(() => {
-          const sel = this.agentTree.selectedAgent;
-          if (!sel || this.agentTree.agentKey(sel) !== agentKey) {
-            // Agent switched away, stop polling
-            if (this.clientCheckTimer) {
-              clearInterval(this.clientCheckTimer);
-              this.clientCheckTimer = null;
-            }
-            return;
-          }
-          doCheck();
-        }, 3000);
-      } else if (!attached && this.clientCheckTimer) {
-        // Client disconnected, stop polling
+  /**
+   * Check whether `session` has an attached client now, then every 3s while
+   * it has one, for as long as `isCurrent()` says its row is still selected.
+   * Each result for the current row goes to `onResult`. One timer
+   * (clientCheckTimer) serves the selected row, local or remote.
+   */
+  private watchClientAttached(session: string, isCurrent: () => boolean, onResult: (attached: boolean) => void, untilDeselected = false) {
+    const generation = ++this.clientWatchGeneration;
+    const stop = () => {
+      if (this.clientCheckTimer) {
         clearInterval(this.clientCheckTimer);
         this.clientCheckTimer = null;
       }
+    };
+    const start = () => {
+      this.clientCheckTimer = setInterval(() => {
+        if (!isCurrent()) {
+          // Agent switched away, stop polling
+          stop();
+          return;
+        }
+        doCheck();
+      }, this.clientCheckIntervalMs);
+    };
+    const doCheck = async () => {
+      const attached = await hasAttachedClient(session);
+
+      // Discard result if the agent changed while we were awaiting, or a later
+      // watch (a new selection, or `C`) owns the timer now.
+      if (generation !== this.clientWatchGeneration || !isCurrent()) return;
+
+      if (attached && !this.clientCheckTimer) {
+        // Start polling every 3s to detect disconnect
+        start();
+      } else if (!attached && this.clientCheckTimer && !untilDeselected) {
+        // Client disconnected, stop polling
+        stop();
+      }
+
+      onResult(attached);
+    };
+
+    // After `C`, poll from now on, attached or not, so the client is seen
+    // when it attaches.
+    if (untilDeselected) {
+      stop();
+      start();
+    }
+    doCheck();
+  }
+
+  /** Check if the selected agent's tmux session has an attached client, start/stop polling accordingly */
+  private checkClientAttached(agent: Agent, untilDeselected = false) {
+    // By fully qualified id: the same bare id in another repo is another agent.
+    const agentKey = this.agentTree.agentKey(agent);
+    const session = agent.meta.tmux_session;
+    const isCurrent = () => {
+      const current = this.agentTree.selectedAgent;
+      return !!current && this.agentTree.agentKey(current) === agentKey;
+    };
+
+    this.watchClientAttached(session, isCurrent, (attached) => {
+      const wasAttached = this._clientAttached.get(agentKey) ?? false;
+      this._clientAttached.set(agentKey, attached);
 
       if (attached !== wasAttached) {
         this.tmuxPane.clientAttached = attached;
@@ -3380,9 +3505,50 @@ export class DashboardComponent implements Component {
         }
         this.tui?.requestRender();
       }
-    };
+    }, untilDeselected);
+  }
 
-    doCheck();
+  /**
+   * The remote agent's counterpart (SPEC §20.5): while this machine's
+   * `ib-remote-…` session for it (`C`) has an attached client, its pane
+   * shows the local `[opened in terminal]` panel, since the remote window
+   * keeps that client's size. That session is not an agent's, so it is not
+   * re-pinned on detach.
+   */
+  private checkRemoteClientAttached(row: Extract<RemoteEntry, { kind: "remote-agent" }>, key: string, untilDeselected = false) {
+    const session = remoteTerminalSessionFor({ peerId: row.peerId, repo: row.remote.repoRegistryName, agent: row.remote.id });
+    if (session === null) return;
+    this.watchClientAttached(session, () => this.currentAgentKey === key, (attached) => {
+      // The pane may not have taken the new selection yet; it does before the next check.
+      if (this.remotePane.terminalSession !== session || this.remotePane.clientAttached === attached) return;
+      this.remotePane.clientAttached = attached;
+      this.tui?.requestRender();
+    }, untilDeselected);
+  }
+
+  /**
+   * `C` opened the selected row's tmux session in a terminal (agentActions
+   * handleOpenGhosttyTmux). Its client attaches after Ghostty starts, so poll
+   * the attach state every 3 s while the row stays selected, attached or not:
+   * a local or remote agent's pane then shows `[opened in terminal]` once the
+   * client attaches, without the row being selected again. The system
+   * coordinator's re-pin check runs even outside its TMUX view meanwhile. The
+   * per-repo coordinator's `C` acts from its repo header in REPO mode, where its
+   * check already runs.
+   */
+  watchOpenedTerminal(): void {
+    const remote = this.remoteSelection;
+    if (remote?.kind === "remote-agent") {
+      this.checkRemoteClientAttached(remote, remoteAgentKey(remote), true);
+      return;
+    }
+    if (this.agentTree.isSystemCoordinatorSelected) {
+      this.systemCoordinatorTerminalOpened = true;
+      this.updateCoordinatorClientCheck(this.systemCoordinatorClientChecked(), this.repoCoordinatorClientChecked());
+      return;
+    }
+    const agent = this.agentTree.selectedAgent;
+    if (agent?.meta.tmux_session) this.checkClientAttached(agent, true);
   }
 
   /** Persist a new default-agent-type for the currently selected repo header. */
@@ -3482,6 +3648,14 @@ export class DashboardComponent implements Component {
         else send.controller.abort(new Error("Send cancelled"));
         return;
       }
+      const fanOut = this.escapeFanOut();
+      if (fanOut) {
+        // Its written requests run to their outcome; only the unwritten remainder stops.
+        if (fanOut.cancellable) fanOut.cancel();
+        else this.setNotice(`Cannot cancel: waiting for ${fanOut.waitingFor} to confirm`, "info");
+        this.tui?.requestRender();
+        return;
+      }
     }
 
     // When active-agent panel is focused, use three-level sub-focus: pane → input → send.
@@ -3551,7 +3725,10 @@ export class DashboardComponent implements Component {
 
     // Editor keystrokes above are consumed as text. Every action, including the
     // fallthrough from Send sub-focus, must still pass the remote-row guard.
-    if (this.refuseOnRemoteRow(data)) return;
+    // The key resolves once, here: the guard checks the very action the
+    // dispatch at the end runs (the editors in between only consume keys).
+    const action = resolveKeyAction(this, data);
+    if (this.refuseAction(action)) return;
 
     // The coordinator editor belongs only to the effective local coordinator selection.
     if (this.focusManager.current() === "coordinator" && this.activeSelectionSource === "agents"
@@ -3709,17 +3886,9 @@ export class DashboardComponent implements Component {
       }
     }
 
-    // Tab / Shift-Tab: cycle focus between panels
-    if (data === "\t" || matchesKey(data, Key.tab)) {
-      this.focusManager.cycle(1);
-      this.tui?.requestRender();
-      return;
-    }
-    if (data === "\x1b[Z" || matchesKey(data, Key.shift("tab"))) {
-      this.focusManager.cycle(-1);
-      this.tui?.requestRender();
-      return;
-    }
+    // Tab / Shift-Tab past the sub-focus editors cycle focus between panels:
+    // the table's focus-next / focus-prev, dispatched below. The notes editor
+    // never sees them: the info-panel Tab handling above takes them first.
 
     // Info panel: Default Agent Type cycle/clear when the row is the focused
     // sub-field. selectedRepoHeader != null implies neither agent nor
@@ -3755,366 +3924,228 @@ export class DashboardComponent implements Component {
       }
     }
 
-    // §17.1 (Phase 3 three-axis model): '1' / '2' / '3' switch the sidebar
-    // tab (`sidebarMode`: Agents / Teams / Favorites). They do NOT change the
-    // GLOBAL selection (`activeSelectionSource`, set by j/k navigation). Focus
-    // moves only when the current focus target would not exist in the new
-    // cycle: entering teams moves `agent-tree` and `repo-coordinator`
-    // (agents-only) to `teams-tree`; entering agents or favorites (both use
-    // the agents cycle) moves `teams-tree` to `agent-tree`. Other targets
-    // (`info` / `active-agent` / `right-pane`) are present in BOTH orders, so
-    // focus stays where it is. We also mirror the active selection into the
-    // newly-visible tree (visual only — `activeSelectionSource` is unchanged)
-    // and re-run selection sync so the info / main / right panes update
-    // immediately instead of waiting a tmux-poll tick. Gated by the
-    // dialog/input-field returns above AND placed after the info-panel notes
-    // editor, so digits typed into repo notes reach the editor first.
-    const tabMode: SidebarMode | null =
-      data === "1" ? "agents" : data === "2" ? "teams" : data === "3" ? "favorites" : null;
-    if (tabMode !== null) {
-      this.setSidebarMode(tabMode);
-      const focus = this.focusManager.current();
-      if (focus === "agent-tree" || focus === "teams-tree" || (focus === "repo-coordinator" && tabMode === "teams")) {
-        this.focusManager.setFocus(this.visibleNavigationTree);
-      }
-      // syncSelectedAgent() runs the inactive-tree mirror at its top.
-      this.syncSelectedAgent();
-      this.tui?.requestRender();
-      return;
-    }
+    // Every other key runs the action it resolved to above (action-table.ts).
+    // It runs after the editors, so digits typed into repo notes reach the
+    // notes editor before `1` / `2` / `3` switch the sidebar tab.
+    action?.run(this);
+  }
 
-    // Navigation. §17.1 (Phase 2 three-axis model): j/k and shift+j/k navigate
-    // whichever tree is currently VISIBLE in the sidebar (`sidebarMode`; the
-    // Favorites tab shows the Agents tree). After any navigation, the
-    // navigated tree becomes the active selection source — the user just
-    // declared what they are selecting by moving the cursor in this tree.
-    // QUESTIONS-mode j/k retains its agent-tree-only special case below and
-    // does NOT touch activeSelectionSource (it's a right-pane question
-    // selector, not a sidebar-tree navigation).
+  // --- Key actions: the bodies the action table (action-table.ts) runs ---
+
+  /**
+   * `1` / `2` / `3` (§17.1, Phase 3 three-axis model): switch the sidebar tab
+   * (`sidebarMode`: Agents / Teams / Favorites). They do NOT change the GLOBAL
+   * selection (`activeSelectionSource`, set by j/k navigation). Focus moves
+   * only when the current focus target would not exist in the new cycle:
+   * entering teams moves `agent-tree` and `repo-coordinator` (agents-only) to
+   * `teams-tree`; entering agents or favorites (both use the agents cycle)
+   * moves `teams-tree` to `agent-tree`. Other targets (`info` /
+   * `active-agent` / `right-pane`) are present in BOTH orders, so focus stays
+   * where it is. We also mirror the active selection into the newly-visible
+   * tree (visual only — `activeSelectionSource` is unchanged) and re-run
+   * selection sync so the info / main / right panes update immediately
+   * instead of waiting a tmux-poll tick.
+   */
+  switchSidebarTab(tabMode: SidebarMode): void {
+    this.setSidebarMode(tabMode);
+    const focus = this.focusManager.current();
+    if (focus === "agent-tree" || focus === "teams-tree" || (focus === "repo-coordinator" && tabMode === "teams")) {
+      this.focusManager.setFocus(this.visibleNavigationTree);
+    }
+    // syncSelectedAgent() runs the inactive-tree mirror at its top.
+    this.syncSelectedAgent();
+    this.tui?.requestRender();
+  }
+
+  /**
+   * Navigation. §17.1 (Phase 2 three-axis model): j/k and shift+j/k navigate
+   * whichever tree is currently VISIBLE in the sidebar (`sidebarMode`; the
+   * Favorites tab shows the Agents tree). After any navigation, the
+   * navigated tree becomes the active selection source — the user just
+   * declared what they are selecting by moving the cursor in this tree.
+   * QUESTIONS-mode j/k retains its agent-tree-only special case in
+   * navigateRow and does NOT touch activeSelectionSource (it's a right-pane
+   * question selector, not a sidebar-tree navigation).
+   *
+   * `J` / `K`: the next or previous repo (team anchor in the Teams tree).
+   */
+  navigateRepo(delta: 1 | -1): void {
     const navigatesTeams = this.visibleNavigationTree === "teams-tree";
-    const navigatedSource: SelectionSource = navigatesTeams ? "teams" : "agents";
-    if (data === "J") {
-      if (navigatesTeams) {
-        this.teamsTree.navigateAnchor(1);
-      } else {
-        this.agentTree.moveToRepo(1);
-      }
-      this.activeSelectionSource = navigatedSource;
-      this.syncSelectedAgent();
-      this.tui?.requestRender();
-    } else if (data === "K") {
-      if (navigatesTeams) {
-        this.teamsTree.navigateAnchor(-1);
-      } else {
-        this.agentTree.moveToRepo(-1);
-      }
-      this.activeSelectionSource = navigatedSource;
-      this.syncSelectedAgent();
-      this.tui?.requestRender();
-    } else if (matchesKey(data, Key.down) || data === "j") {
-      if (this.rightPane.mode === "QUESTIONS" && this._questionsFocused && this.rightPane.filteredQuestions.length > 0) {
-        this.rightPane.questionsSelectedIndex = Math.min(
-          this.rightPane.filteredQuestions.length - 1,
-          this.rightPane.questionsSelectedIndex + 1
-        );
-        this.rightPane.updateContent();
-        this.tui?.requestRender();
-      } else {
-        if (navigatesTeams) {
-          this.teamsTree.navigate(1);
-        } else {
-          this.agentTree.moveSelection(1);
-        }
-        this.activeSelectionSource = navigatedSource;
-        this.syncSelectedAgent();
-        this.tui?.requestRender();
-      }
-    } else if (matchesKey(data, Key.up) || data === "k") {
-      if (this.rightPane.mode === "QUESTIONS" && this._questionsFocused && this.rightPane.filteredQuestions.length > 0) {
-        this.rightPane.questionsSelectedIndex = Math.max(0, this.rightPane.questionsSelectedIndex - 1);
-        this.rightPane.updateContent();
-        this.tui?.requestRender();
-      } else {
-        if (navigatesTeams) {
-          this.teamsTree.navigate(-1);
-        } else {
-          this.agentTree.moveSelection(-1);
-        }
-        this.activeSelectionSource = navigatedSource;
-        this.syncSelectedAgent();
-        this.tui?.requestRender();
-      }
+    if (navigatesTeams) {
+      this.teamsTree.navigateAnchor(delta);
+    } else {
+      this.agentTree.moveToRepo(delta);
     }
-    // Right pane cycling. Suppressed entirely when a team is the GLOBAL
-    // selection (`activeSelectionSource === "teams"` + a team in channelPane)
-    // — the team view fixes the right pane to the team log, and cycling here
-    // would silently mutate the underlying right-pane mode that re-appears
-    // when the active selection returns to an agent. Phase 2 (§17.1): keyed
-    // on the active source, not on sidebar visibility.
-    else if (data === "p" || matchesKey(data, Key.left)) {
-      if (this.activeSelectionSource === "teams" && this.channelPane.teamName !== null) {
-        // no-op in teams view
-      } else if (this.agentTree.isSystemCoordinatorSelected) {
-        this.coordinatorViewMode = this.coordinatorViewMode === "TMUX" ? "DASHBOARD" : "TMUX";
-        // Switching to DASHBOARD hides the coordinator tmux output; switching
-        // back to TMUX shows it again. Pause/resume the poller to match.
-        this.updatePaneVisibility();
-      } else {
-        this.cyclePaneMode(1);
-      }
+    this.activeSelectionSource = navigatesTeams ? "teams" : "agents";
+    this.syncSelectedAgent();
+    this.tui?.requestRender();
+  }
+
+  /** `j` / `k` and the arrows: the next or previous row, or question in QUESTIONS (see navigateRepo). */
+  navigateRow(delta: 1 | -1): void {
+    if (this.rightPane.mode === "QUESTIONS" && this._questionsFocused && this.rightPane.filteredQuestions.length > 0) {
+      this.rightPane.questionsSelectedIndex = delta > 0
+        ? Math.min(this.rightPane.filteredQuestions.length - 1, this.rightPane.questionsSelectedIndex + 1)
+        : Math.max(0, this.rightPane.questionsSelectedIndex - 1);
+      this.rightPane.updateContent();
       this.tui?.requestRender();
-    } else if (data === "n" || matchesKey(data, Key.right)) {
-      if (this.activeSelectionSource === "teams" && this.channelPane.teamName !== null) {
-        // no-op in teams view (see "p" branch above)
-      } else if (this.agentTree.isSystemCoordinatorSelected) {
-        this.coordinatorViewMode = this.coordinatorViewMode === "TMUX" ? "DASHBOARD" : "TMUX";
-        this.updatePaneVisibility();
-      } else {
-        this.cyclePaneMode(-1);
-      }
-      this.tui?.requestRender();
-    }
-    // Direct pane jumps
-    else if (data === "d") {
-      this.jumpToMode("DIFF", true);
-      this.tui?.requestRender();
-    } else if (data === "g") {
-      // Only a list on screen: a remote-only header in QUESTIONS hides it (SPEC §20.5).
-      if (this.rightPane.mode === "QUESTIONS" && (!this.remoteSelection || this.remoteQuestionsVisible)) {
-        agentActions.handleGoToQuestionAgent(this);
-      } else {
-        this.jumpToMode("STATUS", true);
-        this.tui?.requestRender();
-      }
-    } else if (data === "e") {
-      this.jumpToMode("ERRORS");
-      this.tui?.requestRender();
-    } else if (data === "q") {
-      this.jumpToMode("QUESTIONS");
-      this.tui?.requestRender();
-    }
-    // Clone here (on a remote-only repo header), else clear errors
-    else if (data === "c") {
-      if (this.remoteSelection?.kind === "remote-repo-header") { void agentActions.handleCloneHere(this); }
-      else if (this.rightPane.mode === "ERRORS") { this.clearErrors(); }
-    }
-    // Kill orphaned tmux session (Enter in ERRORS mode)
-    else if (matchesKey(data, Key.enter) && this.rightPane.mode === "ERRORS" && this.rightPane.orphanedTmuxSessions.length > 0) {
-      agentActions.handleKillOrphanedSessions(this);
       return;
     }
-    // Enter: answer question
-    else if (matchesKey(data, Key.enter)) {
-      if (this.rightPane.mode === "QUESTIONS" && this.rightPane.filteredQuestions.length > 0) {
-        agentActions.handleAnswerQuestion(this);
+    const navigatesTeams = this.visibleNavigationTree === "teams-tree";
+    if (navigatesTeams) {
+      this.teamsTree.navigate(delta);
+    } else {
+      this.agentTree.moveSelection(delta);
+    }
+    this.activeSelectionSource = navigatesTeams ? "teams" : "agents";
+    this.syncSelectedAgent();
+    this.tui?.requestRender();
+  }
+
+  /** Tab / Shift-Tab: cycle focus between panels (the sub-focus editors in handleInput take it first). */
+  cycleFocus(delta: 1 | -1): void {
+    this.focusManager.cycle(delta);
+    this.tui?.requestRender();
+  }
+
+  /**
+   * `p` / `n` and ←/→: cycle the right pane, or the system coordinator's view.
+   * Suppressed entirely when a team is the GLOBAL selection
+   * (`activeSelectionSource === "teams"` + a team in channelPane) — the team
+   * view fixes the right pane to the team log, and cycling here would silently
+   * mutate the underlying right-pane mode that re-appears when the active
+   * selection returns to an agent. Phase 2 (§17.1): keyed on the active
+   * source, not on sidebar visibility.
+   */
+  cyclePane(delta: 1 | -1): void {
+    if (this.activeSelectionSource === "teams" && this.channelPane.teamName !== null) {
+      // no-op in teams view
+    } else if (this.agentTree.isSystemCoordinatorSelected) {
+      this.coordinatorViewMode = this.coordinatorViewMode === "TMUX" ? "DASHBOARD" : "TMUX";
+      // Switching to DASHBOARD hides the coordinator tmux output; switching
+      // back to TMUX shows it again. Pause/resume the poller to match.
+      this.updatePaneVisibility();
+    } else {
+      this.cyclePaneMode(delta);
+    }
+    this.tui?.requestRender();
+  }
+
+  /** `[` / `]`: width resize, focus-aware (SPEC §13.3.1). `]` is +1. */
+  resizeWidth(direction: 1 | -1): void {
+    const delta = direction * LEFT_WIDTH_STEP;
+    const focus = this.focusManager.current();
+    if (focus === "agent-tree" || focus === "teams-tree" || focus === "info" || focus === "coordinator") {
+      // Sidebar panel focused: adjust sidebar width.
+      // teams-tree shares the sidebar region with agent-tree (§17.3), so width
+      // changes apply to the sidebar exactly as they do when agent-tree is focused.
+      this.sidebarWidth = clampSidebarWidth(this.sidebarWidth + delta);
+      // No tmux resize on sidebar-width change: both the system coordinator and
+      // per-repo coordinator windows stay pinned to PINNED_TMUX_WIDTH. Their
+      // panes reflow to the new mainWidth at display time via WordWrapCache, so
+      // resizing the sidebar never repaints a coordinator TUI at a new width.
+      this.tui?.requestRender();
+
+    } else if (focus === "right-pane") {
+      // Right pane focused: ] grows right (shrinks middle) = negative delta to handleResizeLeft
+      agentActions.handleResizeLeft(this, -delta);
+    } else {
+      // active-agent: ] grows middle (shrinks right) = positive delta
+      agentActions.handleResizeLeft(this, delta);
+    }
+    this.persistLayout();
+  }
+
+  /** `{` / `}`: height resize, sidebar panels only (SPEC §13.3.1). `}` is +1. */
+  resizeHeight(delta: 1 | -1): void {
+    const focus = this.focusManager.current();
+    if (focus === "agent-tree" || focus === "teams-tree" || focus === "info") {
+      // `}` grows the focused panel by one row taken from the other, `{`
+      // gives one back. teams-tree shares the sidebar tree region (and
+      // heightOffsets.tree) with agent-tree (§17.3).
+      const treeDelta = focus === "info" ? -delta : delta;
+      // Guards and the stored result use the clamped copy the render lays
+      // out from, so a keypress always moves the rendered height, and a key
+      // the guard stops leaves the stored offsets alone.
+      const { base, offsets } = this.sidebar.clampedHeights(this.sidebarMode);
+      // §7.7 guard: the donor (info when the tree grows, else the tree) must stay ≥ 1.
+      const donorHeight = treeDelta > 0 ? base.infoHeight + offsets.info : base.treeHeight + offsets.tree;
+      if (donorHeight > 1) {
+        this.sidebar.heightOffsets = { ...offsets, tree: offsets.tree + treeDelta, info: offsets.info - treeDelta };
       }
-    }
-    // Escape: acknowledge question
-    else if (matchesKey(data, Key.escape)) {
-      if (this.rightPane.mode === "QUESTIONS" && this.rightPane.filteredQuestions.length > 0) {
-        agentActions.handleAcknowledgeQuestion(this);
-      }
-    }
-    // Scroll
-    else if (data === ";") { this.scrollOutput(true); }
-    else if (data === "l") { this.scrollOutput(false); }
-    // Agent/repo actions — context-sensitive on whether a repo header is selected
-    else if (data === "x") {
-      // §17.3 manage-team: when a team ANCHOR is the GLOBAL selection
-      // (active source = teams), `x` opens the manage-team picker (disband or
-      // remove a single member, each gated by a second confirm dialog).
-      // Phase 2 (§17.1) keys this off `activeSelectionSource` — the same
-      // source of truth as syncSelectedAgent — so the effective selection
-      // stays consistent.
-      //
-      // §17.3 team-member picker: when the Teams tab is SHOWING and a team
-      // MEMBER row is selected in it, `x` opens a picker (remove the agent
-      // from that row's team, or retire it) instead of the retire confirm.
-      // This one is keyed off the visible tab, not the active source: it
-      // exists so that `x` on a row the user sees under a team never goes
-      // straight to retire, and the row is highlighted the same way whether
-      // j/k selected it or the mirror did (§17.1). With the Agents or
-      // Favorites tab showing, `x` on an agent is the retire confirm as ever.
-      const teamsActive = this.activeSelectionSource === "teams";
-      const teamSel = teamsActive ? this.teamsTree.selection : null;
-      const memberRow = this.teamMemberRowForX();
-      if (this.remoteSelection?.kind === "remote-agent") {
-        agentActions.handleRetire(this);
-      } else if (teamSel?.kind === "team") {
-        agentActions.handleManageTeam(this, teamSel.teamName);
-      } else if (memberRow) {
-        agentActions.handleManageTeamMember(this, memberRow.teamName, memberRow.agent);
-      } else if (this.agentTree.isSystemCoordinatorSelected) {
-        agentActions.handleKillSystemCoordinator(this);
-      } else if (!this.agentTree.selectedAgent && this.agentTree.selectedRepoHeader) {
-        this.executeAndRefresh(() => agentActions.handleRemoveRepoSafe(this));
-      } else {
-        agentActions.handleRetire(this);
-      }
-    }
-    else if (data === "!") { agentActions.handleNuke(this); }
-    else if (data === "R") { agentActions.handleResume(this); }
-    else if (data === "P") { agentActions.handlePause(this); }
-    else if (data === "r") {
-      if (!this.agentTree.selectedAgent && this.agentTree.selectedRepoHeader) {
-        agentActions.handleRenameRepo(this);
-      } else {
-        agentActions.handleReassign(this);
-      }
-    }
-    // Nickname the selected agent (distinct from `r`=reassign and `n`=pane-cycle)
-    else if (data === "N") { agentActions.handleRename(this); }
-    else if (data === "m") { agentActions.handleMerge(this); }
-    else if (data === "s") { agentActions.handleSend(this); }
-    // Team actions: T = create a new team, t = add the selected agent to a
-    // team or remove it from one (or manage roster when a team anchor in the
-    // Teams tree is the active selection). Phase 2 (§17.1): keyed off
-    // `activeSelectionSource` — the same source-of-truth the
-    // `x`-on-team-anchor dispatch uses — so a visible-but-not-active Teams
-    // panel doesn't mis-fire the roster path. The Teams panel must own the
-    // global selection for `t` to route to the manage-roster dialog. A team
-    // MEMBER row that owns the selection hands its own agent to the picker,
-    // so the picker does not depend on the Agents tree having a row for it.
-    else if (data === "T") { agentActions.handleCreateTeam(this); }
-    else if (data === "t") {
-      const teamSel = this.activeSelectionSource === "teams" ? this.teamsTree.selection : null;
-      if (teamSel?.kind === "team") {
-        agentActions.handleManageRoster(this, teamSel.teamName);
-      } else {
-        agentActions.handleAddAgentToTeam(this, teamSel?.kind === "agent" ? teamSel.agent : undefined);
-      }
-    }
-    // Add permission to selected agent's settings.local.json allow list
-    else if (data === "b") { agentActions.handleAddPermission(this); }
-    // New agent
-    else if (data === "a") { agentActions.handleNewAgent(this); }
-    // Fuzzy jump
-    else if (data === "@") { agentActions.handleFuzzyAgent(this); }
-    // Command palette
-    else if (data === "/") { this.handleCommandPalette(); }
-    // Open worktree
-    else if (data === "w") { agentActions.handleOpenWorktree(this); }
-    // Open diff in external tool
-    else if (data === "o") { agentActions.handleOpenDiffTool(this); }
-    // Open diff vs manager's branch in external tool
-    else if (data === "O") { agentActions.handleOpenDiffToolVsManager(this); }
-    // Help dialog
-    else if (data === "?") { agentActions.handleHelp(this); }
-    // Peers tab: this install's id, paired peers, pairing
-    else if (data === "I") { agentActions.handleSetup(this, PEERS_TAB); }
-    // Setup dialog
-    else if (data === "h") { agentActions.handleSetup(this); }
-    // Re-check repo health
-    else if (data === "H") {
-      this.setNotice("Re-checking repo health...", "info");
-      this.watcher?.recheckHealth();
-    }
-    // V — cycle repo filter: all → non-empty → running-only → all
-    else if (data === "V") {
-      const next = nextRepoFilter(this.agentTree.repoFilter);
-      this.agentTree.setRepoFilter(next);
-      const notice =
-        next === "all" ? "Showing all repos"
-        : next === "non-empty" ? "Hiding empty repos"
-        : "Hiding stopped agents";
-      this.setNotice(notice, "info");
       this.tui?.requestRender();
     }
-    // . — on an agent, toggle it as a favorite (★, Favorites tab); on a repo
-    // header, toggle its pin (pinned repos stay visible under V). Acts on the
-    // EFFECTIVE selection (`activeSelectionSource`), so a team member selected
-    // in the Teams tree is favorited too.
-    else if (data === ".") {
-      const selection = this.activeSelectionSource === "teams"
-        ? this.teamsTree.selection
-        : this.agentTree.selection;
-      const sel = selection?.kind === "remote" ? selection.entry : selection;
-      if (sel?.kind === "agent" || sel?.kind === "remote-agent") {
-        const key = sel.kind === "agent" ? this.agentTree.agentKey(sel.agent) : peerEntryKey(sel);
-        const name = sel.kind === "agent" ? agentDisplayName(sel.agent) : remoteDisplayName(sel.remote);
-        const nowFavorite = this.agentTree.toggleFavorite(key);
-        this.setNotice(nowFavorite ? `Favorited ${name}` : `Unfavorited ${name}`, "info");
-        this.favoritesChanged();
-      } else if (sel?.kind === "repo-header" || sel?.kind === "remote-repo-header") {
-        const nowPinned = sel.kind === "repo-header"
-          ? this.agentTree.togglePinnedRepo(sel.repoPath)
-          : this.agentTree.togglePinnedRemoteRepo(sel.repoRegistryName);
-        this.setNotice(nowPinned ? `Pinned ${sel.repoName}` : `Unpinned ${sel.repoName}`, "info");
-        // Persist the pin change so it survives an `ib watch` restart.
-        this.persistLayout();
-        this.tui?.requestRender();
-      } else {
-        this.setNotice("Select an agent or repo header", "info");
-      }
+    else if ((focus === "right-pane" || focus === "repo-coordinator") && this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent) {
+      // Resize repo coordinator split: } grows coordinator, { shrinks it.
+      // computeRepoCoordinatorSplit() normalizes the offset in-place to the clamped value (BUG-10),
+      // so no separate revert check is needed — the render path enforces valid bounds.
+      this.rightPane.repoCoordinatorHeightOffset += delta;
+      this.rightPane.computeRepoCoordinatorSplit();
+      this.tui?.requestRender();
     }
-    // Fix resolvable health warnings (REPO mode only)
-    else if (data === "f") { agentActions.handleResolveHealth(this); }
-    // Ghostty — repo/worktree
-    else if (data === "G") { agentActions.handleOpenGhostty(this); }
-    // Ghostty — Claude tmux session
-    else if (data === "C") { agentActions.handleOpenGhosttyTmux(this); }
-    // Cross-repo send
-    else if (data === "E") { agentActions.handleCrossRepoSend(this); }
-    // Snapshot
-    else if (data === "S") { agentActions.handleSnapshot(this); }
-    // Width resize — focus-aware (SPEC §13.3.1)
-    else if (data === "[" || data === "]") {
-      const delta = data === "]" ? LEFT_WIDTH_STEP : -LEFT_WIDTH_STEP;
-      const focus = this.focusManager.current();
-      if (focus === "agent-tree" || focus === "teams-tree" || focus === "info" || focus === "coordinator") {
-        // Sidebar panel focused: adjust sidebar width.
-        // teams-tree shares the sidebar region with agent-tree (§17.3), so width
-        // changes apply to the sidebar exactly as they do when agent-tree is focused.
-        this.sidebarWidth = clampSidebarWidth(this.sidebarWidth + delta);
-        // No tmux resize on sidebar-width change: both the system coordinator and
-        // per-repo coordinator windows stay pinned to PINNED_TMUX_WIDTH. Their
-        // panes reflow to the new mainWidth at display time via WordWrapCache, so
-        // resizing the sidebar never repaints a coordinator TUI at a new width.
-        this.tui?.requestRender();
+    this.persistLayout();
+  }
 
-      } else if (focus === "right-pane") {
-        // Right pane focused: ] grows right (shrinks middle) = negative delta to handleResizeLeft
-        agentActions.handleResizeLeft(this, -delta);
-      } else {
-        // active-agent: ] grows middle (shrinks right) = positive delta
-        agentActions.handleResizeLeft(this, delta);
-      }
-      this.persistLayout();
+  /** `V`: cycle the repo filter: all → non-empty → running-only → all. */
+  cycleRepoFilter(): void {
+    const next = nextRepoFilter(this.agentTree.repoFilter);
+    this.agentTree.setRepoFilter(next);
+    const notice =
+      next === "all" ? "Showing all repos"
+      : next === "non-empty" ? "Hiding empty repos"
+      : "Hiding stopped agents";
+    this.setNotice(notice, "info");
+    this.tui?.requestRender();
+  }
+
+  /** `H`: re-check repo health. */
+  recheckHealth(): void {
+    this.setNotice("Re-checking repo health...", "info");
+    this.watcher?.recheckHealth();
+  }
+
+  /**
+   * The repo header `.` pins: the EFFECTIVE selection's (`activeSelectionSource`)
+   * local or remote-only header, or null. The Teams tree has no headers.
+   */
+  get pinTarget() {
+    const selection = this.activeSelectionSource === "teams"
+      ? this.teamsTree.selection
+      : this.agentTree.selection;
+    const sel = selection?.kind === "remote" ? selection.entry : selection;
+    return sel?.kind === "repo-header" || sel?.kind === "remote-repo-header" ? sel : null;
+  }
+
+  /** `.` on a repo header: toggle its pin (pinned repos stay visible under V). */
+  togglePin(): void {
+    const sel = this.pinTarget;
+    if (!sel) return;
+    const nowPinned = sel.kind === "repo-header"
+      ? this.agentTree.togglePinnedRepo(sel.repoPath)
+      : this.agentTree.togglePinnedRemoteRepo(sel.repoRegistryName);
+    this.setNotice(nowPinned ? `Pinned ${sel.repoName}` : `Unpinned ${sel.repoName}`, "info");
+    // Persist the pin change so it survives an `ib watch` restart.
+    this.persistLayout();
+    this.tui?.requestRender();
+  }
+
+  /**
+   * `.` on an agent: toggle it as a favorite (★, Favorites tab). Acts on the
+   * EFFECTIVE selection (`activeSelectionSource`), so a team member selected
+   * in the Teams tree is favorited too.
+   */
+  toggleFavorite(): void {
+    const team = this.activeSelectionSource === "teams" ? this.teamsTree.selection : null;
+    const handle = this.activeSelectionSource === "teams"
+      ? team?.kind === "agent" ? localAgentHandle(this, team.agent) : null
+      : selectedAgentHandle(this);
+    if (!handle) {
+      this.setNotice("Select an agent or repo header", "info");
+      return;
     }
-    // Height resize — sidebar panels only (SPEC §13.3.1)
-    else if (data === "{" || data === "}") {
-      const delta = data === "}" ? 1 : -1;
-      const focus = this.focusManager.current();
-      if (focus === "agent-tree" || focus === "teams-tree" || focus === "info") {
-        // `}` grows the focused panel by one row taken from the other, `{`
-        // gives one back. teams-tree shares the sidebar tree region (and
-        // heightOffsets.tree) with agent-tree (§17.3).
-        const treeDelta = focus === "info" ? -delta : delta;
-        // Guards and the stored result use the clamped copy the render lays
-        // out from, so a keypress always moves the rendered height, and a key
-        // the guard stops leaves the stored offsets alone.
-        const { base, offsets } = this.sidebar.clampedHeights(this.sidebarMode);
-        // §7.7 guard: the donor (info when the tree grows, else the tree) must stay ≥ 1.
-        const donorHeight = treeDelta > 0 ? base.infoHeight + offsets.info : base.treeHeight + offsets.tree;
-        if (donorHeight > 1) {
-          this.sidebar.heightOffsets = { ...offsets, tree: offsets.tree + treeDelta, info: offsets.info - treeDelta };
-        }
-        this.tui?.requestRender();
-      }
-      else if ((focus === "right-pane" || focus === "repo-coordinator") && this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent) {
-        // Resize repo coordinator split: } grows coordinator, { shrinks it.
-        // computeRepoCoordinatorSplit() normalizes the offset in-place to the clamped value (BUG-10),
-        // so no separate revert check is needed — the render path enforces valid bounds.
-        this.rightPane.repoCoordinatorHeightOffset += delta;
-        this.rightPane.computeRepoCoordinatorSplit();
-        this.tui?.requestRender();
-      }
-      this.persistLayout();
-    }
-    // Folder browser / add repo
-    else if (data === "A") { agentActions.handleAddRepo(this); }
-    // Remove repo (safe — requires repo header selected and zero agents)
-    else if (data === "D") { this.executeAndRefresh(() => agentActions.handleRemoveRepoSafe(this)); }
+    const nowFavorite = this.agentTree.toggleFavorite(handle.key);
+    this.setNotice(nowFavorite ? `Favorited ${handle.name}` : `Unfavorited ${handle.name}`, "info");
+    this.favoritesChanged();
   }
 
   // --- Rendering ---
@@ -4135,6 +4166,8 @@ export class DashboardComponent implements Component {
     // Minimum terminal size check
     const termRows = process.stdout.rows || 24;
     if (termRows < MIN_TERMINAL_HEIGHT || width < MIN_TERMINAL_WIDTH) {
+      // No sidebar is drawn, so no info panel shows: a remote agent's probe waits.
+      this.sidebar.infoPanelDrawn = false;
       return [`${BOLD}${YELLOW}[Terminal too small — resize to at least ${MIN_TERMINAL_WIDTH}×${MIN_TERMINAL_HEIGHT}]${RESET}`];
     }
 
@@ -4152,9 +4185,10 @@ export class DashboardComponent implements Component {
     // split layout, whatever the right-pane mode, except TREE: that mode draws
     // the tree itself in the main area (the sidebar hides its own), and it must
     // stay on screen while j/k move through the tree. A remote agent's
-    // QUESTIONS use the normal full-width pane too.
+    // full-width modes (DIFF, DENIALS, ERRORS, QUESTIONS) use the normal
+    // full-width pane, as a local agent's do.
     const remote = this.remoteSelection;
-    const remoteView = remote !== null && !isTreeMode && !this.remoteQuestionsVisible;
+    const remoteView = remote !== null && !isTreeMode && !this.remoteFullWidthVisible;
     const remoteCoordinator = remoteView && remote.kind === "remote-coordinator" ? remote : null;
     const isFullWidth = remoteCoordinator !== null || (!remoteView && (isCoordinatorView || FULL_WIDTH_MODES.has(this.rightPane.mode)));
 
@@ -4163,12 +4197,18 @@ export class DashboardComponent implements Component {
     // of them adds a row and shifts the layout. The transfer Esc acts on goes
     // first, so its hint survives a cut header.
     const cancellableSend = this.escapeSend();
+    const escFanOut = this.escapeFanOut();
     const incoming = this.peerService?.view().incoming ?? [];
     const start = this.remoteStart?.progress;
     const transfers = [
       ...[...this.pendingRemoteSends.values()].map((send) => {
         const esc = send === cancellableSend;
         return { esc, text: `sending to ${send.label}…${transferStatus(send)}${esc && !send.sent ? "  Esc: cancel" : ""}` };
+      }),
+      // A fan-out is one entry, whatever its recipients (plan Phase 12); a local-only one never shows.
+      ...this.pendingFanOuts.filter((fanOut) => fanOut.visible).map((fanOut) => {
+        const esc = fanOut === escFanOut;
+        return { esc, text: fanOut.entry(esc) };
       }),
       ...start ? [{ esc: false, text: `starting agent on ${start.peerName}…${transferStatus(start)}` }] : [],
       ...incoming.map((row) => {
@@ -4330,9 +4370,7 @@ export class DashboardComponent implements Component {
       const inputFieldHeight = showCoordInput ? this.coordinatorInputField.getHeight(mainWidth) + statusLinesCount : 0;
       this.coordinatorPane.displayHeight = Math.max(0, availableHeight - inputFieldHeight);
       // Match tmuxPane: only capture as much scrollback as the pane will actually render.
-      this.coordinatorPoller.setLines(
-        Math.max(200, this.coordinatorPane.displayHeight + this.coordinatorPane.scrollBack + 10)
-      );
+      this.coordinatorPoller.setLines(captureBudget(this.coordinatorPane.displayHeight, this.coordinatorPane.scrollBack));
 
       const tmuxLines = this.coordinatorPane.render(mainWidth);
 
@@ -4355,26 +4393,32 @@ export class DashboardComponent implements Component {
       const focused = this.focusManager.current() === "active-agent";
       this.inputField.active = acceptsText && focused && this.focusManager.subFocus !== "pane";
       this.inputField.setFocusState(this.focusManager.subFocus === "send" ? "send" : "text");
+      // The geometry syncRemotePane sizes the reads from.
+      const captureSize = this.remoteCaptureSize(remote, width);
       if (remoteCoordinator) {
         // Full width, like the local coordinator's TMUX view: the capture with
         // its input box sliced off, this input field, then the CLI's status lines.
         // Clamped like the local view: the peer's status lines can be long (a `/` menu).
         const input = [...this.inputField.render(mainWidth), ...this.remotePane.statusLines(mainWidth)];
-        const body = this.remotePane.render(mainWidth, Math.max(0, availableHeight - input.length));
+        const body = this.remotePane.render(captureSize.width, captureSize.height);
         mainLines = [mainTitleSep, ...[...body, ...input].slice(0, availableHeight)];
       } else {
         // As on a local agent: the input field, then the CLI's status lines sliced off the capture.
         const input = acceptsText
           ? (width: number) => [...this.inputField.render(width), ...this.remotePane.statusLines(width)]
           : undefined;
-        const prompt = remote.kind === "remote-agent" && this.rightPane.mode === "INITIAL PROMPT"
+        // A remote agent's split mode (the three logs, INITIAL PROMPT, STATUS)
+        // beside its capture, as a local agent's beside its tmux pane.
+        const rightPane = remote.kind === "remote-agent"
           ? (width: number, rows: number) => {
             this.rightPane.displayHeight = rows;
             return this.rightPane.render(width);
           }
           : undefined;
-        mainLines = [mainTitleSep, ...renderRemotePanes(remote, this.remotePane, mainWidth, leftPaneW, availableHeight, input, prompt)];
+        mainLines = [mainTitleSep, ...renderRemotePanes(remote, this.remotePane, mainWidth, captureSize, availableHeight, input, rightPane)];
       }
+      // As tmuxPoller.setLines: capture what the pane shows at its scroll offset.
+      this.remotePanePoller.setLines(this.remotePane.captureLines());
     } else if (isTreeMode) {
       // TREE mode: full-height tree in the main area. The sidebar hides its
       // tree in this mode (sidebar.hideTree), so this tall maxHeight stays set
@@ -4410,21 +4454,17 @@ export class DashboardComponent implements Component {
       const inputFieldHeight = showInputField ? this.inputField.getHeight(leftW) + statusLinesCount : 0;
       this.tmuxPane.displayHeight = showInputField ? availableHeight - inputFieldHeight : availableHeight;
       this.rightPane.displayHeight = availableHeight;
-      // Cap tmux capture-pane scrollback to what's actually visible (+10 padding
-      // for trimInputSeparator). Keeps a 200-line floor so parseStatusLines
-      // separator detection always has plenty of context.
-      this.tmuxPoller.setLines(
-        Math.max(200, this.tmuxPane.displayHeight + this.tmuxPane.scrollBack + 10)
-      );
+      // Cap tmux capture-pane scrollback to what's actually visible (captureBudget:
+      // +10 for trimInputSeparator, and a 200-line floor so parseStatusLines
+      // separator detection always has plenty of context).
+      this.tmuxPoller.setLines(captureBudget(this.tmuxPane.displayHeight, this.tmuxPane.scrollBack));
       // Per-repo coordinator capture: size scrollback to the coordinator
       // section's height in REPO mode. The section renders within the
       // full-main-width REPO view (vertical split: repo info on top,
       // coordinator tmux on bottom).
       if (this.rightPane.repoCoordinatorAgent) {
         const { coordinatorHeight } = this.rightPane.computeRepoCoordinatorSplit();
-        this.repoCoordinatorPoller.setLines(
-          Math.max(200, coordinatorHeight + this.rightPane.repoCoordinatorScrollBack + 10)
-        );
+        this.repoCoordinatorPoller.setLines(captureBudget(coordinatorHeight, this.rightPane.repoCoordinatorScrollBack));
       }
       this.splitPane.fullWidth = isFullWidth;
       const splitLines = this.splitPane.render(mainWidth);
@@ -4545,7 +4585,13 @@ export class DashboardComponent implements Component {
     const selAgent = this.agentTree.selectedAgent;
     const repoHeader = this.agentTree.selectedRepoHeader;
     const isRepoMode = this.rightPane.mode === "REPO";
-    const leftTitle = isRepoMode ? ` ${repoHeader ?? ""} ` : (selAgent ? ` ${selAgent.id} ` : "");
+    // A remote agent (its full-width modes, TREE) is named as a local agent's
+    // id is, by the split title's text and cut (SPEC §20.5).
+    const remote = this.remoteSelection;
+    const agentTitle = selAgent ? ` ${selAgent.id} `
+      : remote?.kind === "remote-agent" ? ` ${truncateToWidth(remoteTitle(remote), Math.max(1, leftPaneW - 8), "…")} `
+      : "";
+    const leftTitle = isRepoMode ? ` ${repoHeader ?? ""} ` : agentTitle;
     const rightTitle = isRepoMode ? " REPO "
       : isTreeMode ? " TREE "
       : repoHeader ? ` ${repoHeader} `
@@ -4851,8 +4897,30 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
       dashboard.agentTree.flatList.find(row => row.kind === "system-coordinator")?.state, dashboard.repoCloneInfo),
     (message, kind) => dashboard.remoteAgentStarted(message, kind));
   peerDeps.captureAgent = (repo, id, lines) => captureAgentPane(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, lines);
-  peerDeps.captureDiff = (repo, id) => captureAgentDiff(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
+  // `o` and `O` (SPEC §20.4 "Remote agent diffs"): bounded git, stopped by the connection's signal.
+  peerDeps.captureDiff = (repo, id, base, signal) => captureAgentDiff(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, base, { signal });
   peerDeps.readPrompt = (repo, id) => readAgentPromptText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
+  // The right-pane reads (SPEC §20.4 "Agent right-pane reads") serve the agents the link reports.
+  peerDeps.readDiffText = (repo, id, signal) => readAgentDiffText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
+  peerDeps.readStatus = (repo, id, signal) => readAgentStatusText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
+  peerDeps.readLog = (repo, id, file, window, signal) => readAgentLogWindow(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, file, window, { signal });
+  peerDeps.readDenials = (repo, id, signal) => readAgentDenials(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
+  // The info panel's probe (SPEC §20.4 "Agent probe"): its Tmux light from the live sessions the local info panel reads,
+  // read when the light is computed, since each refresh replaces the watcher's set.
+  peerDeps.readProbe = (repo, id, signal) =>
+    readAgentProbe(dashboard.watcher?.lastDetectedAgents ?? [], () => dashboard.watcher?.lastLiveTmuxSessions ?? new Set(), repo, id, { signal });
+  // `r` on a paired dashboard (SPEC §20.4 "Remote nickname, nuke and reassign"):
+  // this machine's own picker, over the tree's rows of the same refresh as
+  // the agents the link reports, in memory.
+  peerDeps.reassignCandidates = (request) => listReassignCandidates(dashboard.watcher?.lastDetectedAgents ?? [],
+    dashboard.agentTree.flatList.flatMap((row) => row.kind === "agent" ? [row.agent] : []), dashboard.repos, request);
+  // `S` from a paired dashboard (SPEC §20.4 "Remote snapshots") on the agents the link reports: logged and shown here.
+  const snapshotOptions = (signal: AbortSignal, readPeerName: () => Promise<string | null>) =>
+    ({ signal, readPeerName, log: logToWatchLog, notice: (message: string) => dashboard.setNotice(message, "info") });
+  peerDeps.takeSnapshot = (request, signal, readPeerName) =>
+    takeRemoteSnapshot(dashboard.watcher?.lastDetectedAgents ?? [], request, snapshotOptions(signal, readPeerName));
+  peerDeps.saveSnapshotNote = (request, signal, readPeerName) =>
+    saveRemoteSnapshotNote(dashboard.watcher?.lastDetectedAgents ?? [], request, snapshotOptions(signal, readPeerName));
   // Remote terminals (SPEC §20.4) attach to the same agents the link reports.
   peerDeps.terminal = localTerminalHost(() => dashboard.watcher?.lastDetectedAgents ?? []);
   const peerService = new PeerService(peerDeps);
@@ -5065,9 +5133,11 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
       new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
     ]);
     // Stop the peer poller, close the iroh endpoint (if boot or the Peers
-    // dialog bound it) and release the endpoint lock. Raced like Telegram:
-    // under the n0 preset close() can take about a second, and a stuck one
-    // must not hold up the exit.
+    // dialog bound it) and release the endpoint lock, and stop every pending
+    // send and fan-out. Raced like Telegram: under the n0 preset
+    // close() can take about a second, and a stuck one must not hold up the
+    // exit. What a send or fan-out cut off at the bound leaves behind is
+    // described at shutdownPeerTransfers.
     const stopPeers = dashboard.shutdownPeerTransfers(peerService);
     // Flush layout save to disk before exiting, then release coordinator
     Promise.all([

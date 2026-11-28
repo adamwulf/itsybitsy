@@ -5,7 +5,7 @@ import { mkdirSync } from "fs";
 import { mkdtemp, rm, mkdir, readdir, realpath, symlink, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { readAgentLog, readAgentFileWindow, readAgentPrompt, parseDenials } from "../agents";
-import type { Agent, AgentMeta, FlatEntry, PendingQuestion } from "../agents";
+import type { Agent, AgentMeta, DenialEntry, FlatEntry, PendingQuestion } from "../agents";
 import { stripAnsi } from "../parse-state";
 import { makeAgent as _makeAgent, makeFlatAgent, makeFlatRepoHeader, makeFlatSystemCoordinator, setAgentState, makeSpawnResult, waitFor, waitForValue } from "../test-utils";
 import { TmuxPaneComponent, RightPaneComponent, DashboardComponent, AgentTreeComponent, colorizeDiff, colorizeLog, formatAgentRow, formatFooterClock, usageFetchCtx, CODEX_LIVE_PROBE_INTERVAL_MS } from "./dashboard";
@@ -15,6 +15,8 @@ import { TUI, visibleWidth } from "@mariozechner/pi-tui";
 import type { CollectorHealth } from "../sandbox-collector-light";
 import type { RemoteControlStatus } from "../remote-control-light";
 import { setSendSpawnRunner, resetSendSpawnRunner, setKillPauseSpawnRunner, resetKillPauseSpawnRunner, setNukeResumeSpawnRunner, resetNukeResumeSpawnRunner, setNewAgentSpawnRunner, resetNewAgentSpawnRunner, setNewAgentCallerMetaReader, resetNewAgentCallerMetaReader, setDiffStatusSpawnRunner, resetDiffStatusSpawnRunner, setMergeSpawnRunner, resetMergeSpawnRunner, sealAgentRecord, pullSpawnCtx } from "../ib-commands";
+import * as ibCommands from "../ib-commands";
+import { sanitizeAgentNameInput } from "../validation";
 import { spawnCtx as lifecycleSpawnCtx } from "../agent-lifecycle";
 import { spawnCtx as tmuxPollerSpawnCtx } from "../tmux-poller";
 import { gitStatusSpawnCtx } from "../git-status";
@@ -36,16 +38,22 @@ import { setLayoutPath, loadLayout, flushPendingSave, cancelPendingSave } from "
 import type { PeersDialogService } from "./peers-dialog";
 import type { PeerServiceView } from "../peers/service";
 import { parsePairTarget, type PairStage } from "../peers/pairing";
-import type { RemoteAgent, RemoteQuestion } from "../peers/peer-link";
+import { PeerBusyReply, PeerErrorReply, SEND_UNKNOWN, type RemoteAgent, type RemoteQuestion } from "../peers/peer-link";
+import type { SendHeader } from "../peers/send-frame";
 import type { RemotePermissionOutcome } from "../peers/remote-permissions";
 import type { RemoteLifecycleOutcome } from "../peers/remote-lifecycle";
 import { setWatchLogPath, resetWatchLogPath } from "../watch-log";
+import { remoteLifecycleDenial, remotePermissionDenial } from "../peers/remote-start-caller";
 import type { PeerLinkState } from "../peers/poller";
-import { remoteTerminalSession, terminalWindowCtx } from "../peers/terminal-window";
+import type { PeerLogFile } from "../peers/agent-reads";
+import { remoteTerminalSession, remoteTerminalSessionFor, terminalWindowCtx } from "../peers/terminal-window";
 import { peerEntryKey } from "./peer-repos";
 import { keyOf as treeKeyOf, selectById } from "./test-tree-keys";
-import { MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT, isRemoteAllowedKey } from "./dashboard";
-import { BOLD, DIM, GREEN, ITALIC, RED, RESET, REVERSE, YELLOW } from "./colors";
+import { MIN_TERMINAL_WIDTH, REMOTE_READ_ONLY_NOTICE, REMOTE_RIGHT_PANE_TEXT } from "./dashboard";
+import { footerHints, footerShows, rowAllowsKey } from "./action-table";
+import { remoteAgentHandle } from "./agent-handle";
+import { remoteRowAccess } from "./row-access";
+import { BOLD, DIM, DIM_GRAY, GREEN, ITALIC, RED, RESET, REVERSE, YELLOW } from "./colors";
 import { setSandboxedProcessOverride } from "../sandbox-detect";
 import { getStateColors } from "./color-scheme";
 import * as settings from "../config";
@@ -53,7 +61,9 @@ import * as agentActions from "./agent-actions";
 import * as ghostty from "../ghostty";
 import * as paneManager from "./pane-manager";
 import * as runtimeNames from "../runtime-names";
+import * as dashboardAttachments from "../peers/dashboard-attachments";
 import { sweepDiffCopies } from "../peers/transfer-owner";
+import { FOREST_ROWS, managerForest, writeForestMeta, type ManagerForest } from "./test-manager-forest";
 
 // Many tests below simulate resize keystrokes, which call persistLayout() and
 // schedule debounced layout saves. Route them to a temp file so a test run can
@@ -894,8 +904,8 @@ describe("TmuxPaneComponent word-wrap + memoization", () => {
     const bigDivider = "─".repeat(1000); // codex content divider, NOT the input box
     const codexStatus = "gpt-5-codex · ~/proj · Context 42% · 3h left";
     const pane = new TmuxPaneComponent();
-    // makeAgent defaults to a claude model; force a codex model so isCodexAgent()
-    // routes through the codex chrome detector.
+    // makeAgent defaults to a claude model; force a codex model so
+    // metadataCliOrClaude() routes through the codex chrome detector.
     const agent = makeAgent("agent-codex", "/tmp/test");
     agent.meta.model = "codex:gpt-5-codex";
     pane.agent = agent;
@@ -1737,7 +1747,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.handleInput("\x7f"); // backspace
     for (const ch of "o") dashboard.handleInput(ch);
     expect(assertDialog(dashboard.dialog, 'textarea').buffer.getText()).toBe("hello");
-    // Tab to cancel, then tab to send button, then Enter to submit
+    // Tab to the To: field, then cancel, then the send button, then Enter to submit
+    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\r");
@@ -1746,11 +1757,13 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(sentMessages[0]!.message).toBe("[sent by user]: hello");
   });
 
-  test("send textarea: Tab cycles forward through text → cancel → send → esc → text", async () => {
+  test("send textarea: Tab cycles forward through text → target → cancel → send → esc → text", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
     expect(d.focusedButton).toBe("text");
+    dashboard.handleInput("\t");
+    expect(d.focusedButton).toBe("target");
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("cancel");
     dashboard.handleInput("\t");
@@ -1761,7 +1774,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(d.focusedButton).toBe("text");
   });
 
-  test("send textarea: Shift+Tab cycles backward through text → esc → send → cancel → text", async () => {
+  test("send textarea: Shift+Tab cycles backward through text → esc → send → cancel → target → text", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
@@ -1773,6 +1786,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("cancel");
+    dashboard.handleInput("\x1b[Z");
+    expect(d.focusedButton).toBe("target");
     dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("text");
   });
@@ -1790,6 +1805,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("cancel");
     dashboard.handleInput("\x1b[9;2u");
+    expect(d.focusedButton).toBe("target");
+    dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("text");
   });
 
@@ -1803,7 +1820,8 @@ describe("DashboardComponent dialog and action handlers", () => {
     let invoked = false;
     d.onSendEsc = () => { invoked = true; dashboard.closeDialog(); };
 
-    // Tab to esc focus: text → cancel → send → esc
+    // Tab to esc focus: text → target → cancel → send → esc
+    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
@@ -1813,21 +1831,22 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(dashboard.dialog).toBeNull();
   });
 
-  test("send textarea: sendAll defaults to false", async () => {
+  test("send textarea: the To: field starts on this agent, closed", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
-    expect(assertDialog(dashboard.dialog, 'textarea').sendAll).toBe(false);
+    expect(assertDialog(dashboard.dialog, 'textarea').target).toEqual({ choice: "agent", open: false, highlighted: 0 });
   });
 
-  test("send textarea: Ctrl+A toggles sendAll", async () => {
+  test("send textarea: Ctrl+A cycles the To: choice and wraps", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
-    expect(d.sendAll).toBe(false);
-    dashboard.handleInput("\x01"); // Ctrl+A
-    expect(d.sendAll).toBe(true);
-    dashboard.handleInput("\x01"); // Ctrl+A again
-    expect(d.sendAll).toBe(false);
+    const choices: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      dashboard.handleInput("\x01"); // Ctrl+A
+      choices.push(d.target!.choice);
+    }
+    expect(choices).toEqual(["all", "local", "remote", "agent"]);
   });
 
   test("send textarea: Ctrl+A works from any focus position", async () => {
@@ -1837,20 +1856,32 @@ describe("DashboardComponent dialog and action handlers", () => {
     const d = assertDialog(dashboard.dialog, 'textarea');
     expect(d.focusedButton).toBe("text");
     dashboard.handleInput("\x01");
-    expect(d.sendAll).toBe(true);
+    expect(d.target!.choice).toBe("all");
+    // Tab to the To: field
+    dashboard.handleInput("\t");
+    expect(d.focusedButton).toBe("target");
+    dashboard.handleInput("\x01");
+    expect(d.target!.choice).toBe("local");
     // Tab to cancel
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("cancel");
     dashboard.handleInput("\x01");
-    expect(d.sendAll).toBe(false);
+    expect(d.target!.choice).toBe("remote");
     // Tab to send
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\x01");
-    expect(d.sendAll).toBe(true);
+    expect(d.target!.choice).toBe("agent");
+    // Tab to [Send Esc]
+    dashboard.handleInput("\t");
+    expect(d.focusedButton).toBe("esc");
+    dashboard.handleInput("\x01");
+    expect(d.target!.choice).toBe("all");
+    expect(d.buffer.getText()).toBe("");
+    expect(dashboard.dialog).toBe(d);
   });
 
-  test("send textarea: sendAll sends to all active non-archived agents", async () => {
+  test("send textarea: the all-agents choice sends to all active non-archived agents", async () => {
     dashboard = makeDashboard();
     setupSendMock();
 
@@ -1871,10 +1902,11 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.onUpdate([agent1, agent2, agent3, agent4], flatList, []);
 
     dashboard.handleInput("s");
-    dashboard.handleInput("\x01"); // Ctrl+A to toggle sendAll
-    expect(assertDialog(dashboard.dialog, 'textarea').sendAll).toBe(true);
+    dashboard.handleInput("\x01"); // Ctrl+A: To: all agents
+    expect(assertDialog(dashboard.dialog, 'textarea').target!.choice).toBe("all");
     for (const ch of "hi") dashboard.handleInput(ch);
-    // Tab to cancel, tab to send, enter to submit
+    // Tab to the To: field, tab to cancel, tab to send, enter to submit
+    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\r");
@@ -1885,7 +1917,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(sentMessages[1]!.message).toBe("[sent by user]: hi");
   });
 
-  test("send textarea: sendAll=false sends to selected agent only", async () => {
+  test("send textarea: the this-agent choice sends to selected agent only", async () => {
     dashboard = makeDashboard();
     setupSendMock();
 
@@ -1900,8 +1932,9 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.onUpdate([agent1, agent2], flatList, []);
 
     dashboard.handleInput("s");
-    expect(assertDialog(dashboard.dialog, 'textarea').sendAll).toBe(false);
+    expect(assertDialog(dashboard.dialog, 'textarea').target!.choice).toBe("agent");
     for (const ch of "hi") dashboard.handleInput(ch);
+    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\r");
@@ -1910,20 +1943,77 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(sentMessages[0]!.message).toBe("[sent by user]: hi");
   });
 
-  test("send textarea: sendAll state is reflected in dialog", async () => {
+  test("send textarea: the To: choice is reflected in dialog", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
-    // sendAll starts as false
     const d = assertDialog(dashboard.dialog, 'textarea');
-    expect(d.sendAll).toBe(false);
-    // Toggle sendAll on
+    const overlay = () => ((dashboard as any).dialogOverlay.render(80) as string[]).map(stripAnsi);
+    // The To: line replaces the old [ALL] line, above the text.
+    expect(overlay()[1]!).toContain("To: this agent ▾");
+    expect(overlay().join("\n")).not.toContain("[ALL]");
     dashboard.handleInput("\x01");
-    expect(d.sendAll).toBe(true);
+    expect(d.target!.choice).toBe("all");
+    expect(overlay()[1]!).toContain("To: all agents ▾");
     // Dialog prompt remains the same (title unchanged)
     expect(d.prompt).toContain("Send message");
   });
 
-  test("send textarea: answer question dialog does NOT have sendAll", () => {
+  test("send textarea: the open To: list is drawn under the field, and a frozen dialog draws it closed", async () => {
+    await setupDashboardWithAgent();
+    dashboard.handleInput("s");
+    const d = assertDialog(dashboard.dialog, 'textarea');
+    const content = (width: number) => ((dashboard as any).dialogOverlay.render(width) as string[]).slice(1, -1).map(row => stripAnsi(row).slice(3, -1).trimEnd());
+    for (const ch of "hi") dashboard.handleInput(ch);
+    dashboard.handleInput("\t"); // To: field
+    dashboard.handleInput("\r"); // open
+    dashboard.handleInput("j");
+    expect(content(80).slice(0, 6)).toEqual([
+      "To: this agent ▾",
+      "    ✓ this agent",
+      "  >   all agents",
+      "      local agents",
+      "      remote agents",
+      "hi",
+    ]);
+    // Narrow: the field's rows are cut to the box.
+    const narrow = (dashboard as any).dialogOverlay.render(20) as string[];
+    expect(narrow.slice(1, 6).map(row => visibleWidth(row))).toEqual([20, 20, 20, 20, 20]);
+    // 16 columns inside the box.
+    expect(content(20).slice(0, 5)).toEqual(["To: this agent ▾", "    ✓ this agent", "  >   all agents", "      local agen", "      remote age"]);
+    // Enter commits; the list closes and the text follows the field again.
+    dashboard.handleInput("\r");
+    expect(content(80).slice(0, 2)).toEqual(["To: all agents ▾", "hi"]);
+    // A list left open while a send is in flight is drawn closed.
+    d.target!.open = true;
+    d.inFlight = true;
+    expect(content(80).slice(0, 2)).toEqual(["To: all agents ▾", "hi"]);
+    d.inFlight = false;
+  });
+
+  test("send textarea: a choice committed from the open list is what Send uses", async () => {
+    dashboard = makeDashboard();
+    setupSendMock();
+    const agent1 = makeAgent("agent-a", sendRepoDir);
+    agent1.state = "running";
+    const agent2 = makeAgent("agent-b", sendRepoDir);
+    agent2.state = "running";
+    dashboard.onUpdate([agent1, agent2], [makeFlatAgent(agent1), makeFlatAgent(agent2)], []);
+
+    dashboard.handleInput("s");
+    for (const ch of "hi") dashboard.handleInput(ch);
+    dashboard.handleInput("\t"); // To: field
+    dashboard.handleInput(" ");  // open
+    dashboard.handleInput("j");  // all agents
+    dashboard.handleInput("\r"); // commit
+    expect(assertDialog(dashboard.dialog, 'textarea').target!.choice).toBe("all");
+    dashboard.handleInput("\t"); // cancel
+    dashboard.handleInput("\t"); // send
+    dashboard.handleInput("\r");
+    await dashboard.flushPendingActions();
+    expect(sentMessages.length).toBe(2);
+  });
+
+  test("send textarea: answer question dialog does NOT have the To: field", () => {
     dashboard = makeDashboard();
     const agent = makeAgent("agent-test", "/repos/test");
     agent.state = "running";
@@ -1933,7 +2023,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.jumpToMode("QUESTIONS");
     dashboard.handleInput("\r"); // Enter to answer
     const d = assertDialog(dashboard.dialog, 'textarea');
-    expect(d.sendAll).toBeUndefined();
+    expect(d.target).toBeUndefined();
   });
 
   test("m key runs merge-check then shows confirm", async () => {
@@ -3490,6 +3580,47 @@ describe("DashboardComponent right pane and navigation features", () => {
       expect(dashboard.repoCoordinatorInputField.getText()).toBe("to the first");
     } finally {
       tmuxPollerSpawnCtx.reset();
+    }
+  });
+
+  test("the per-repo coordinator field sends to its coordinator and resolves whether the send was accepted", async () => {
+    const sends: Array<[string, string]> = [];
+    let accept = true;
+    setStagedSenderForTests(async (agent, message) => {
+      sends.push([agent.repoPath, message]);
+      return accept
+        ? { ok: true, exitCode: 0, stdout: "", stderr: "" }
+        : { ok: false, exitCode: 1, stdout: "", stderr: "no tmux session" };
+    });
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult(1));
+    try {
+      dashboard = makeDashboard();
+      const coord = _makeAgent({ id: "app", repoPath: "/x/app", repoName: "app" });
+      coord.meta.agentType = "repo-coordinator";
+      dashboard.watcher = {
+        lastAgents: [coord],
+        lastLiveTmuxSessions: new Set<string>(),
+        healthReports: new Map(),
+        refresh: () => {},
+        updateRepos: () => {},
+        recheckHealth: () => {},
+      } as unknown as DashboardComponent["watcher"];
+      dashboard.onUpdate([coord], [makeFlatRepoHeader("app", "/x/app")], []);
+      dashboard.agentTree.selectByRepoPath("/x/app");
+      dashboard.syncSelectedAgent();
+      expect(dashboard.rightPane.repoCoordinatorAgent).toBe(coord);
+
+      expect(await dashboard.repoCoordinatorInputField.onSubmit!("  hello  ")).toBe(true);
+      expect(sends).toEqual([["/x/app", "hello"]]);
+      expect(dashboard.notice).toBe("Sent to app");
+
+      accept = false;
+      expect(await dashboard.repoCoordinatorInputField.onSubmit!("again")).toBe(false);
+      expect(sends).toEqual([["/x/app", "hello"], ["/x/app", "again"]]);
+      expect(dashboard.notice).toBe("Send failed: no tmux session");
+    } finally {
+      tmuxPollerSpawnCtx.reset();
+      resetStagedSenderForTests();
     }
   });
 
@@ -8515,6 +8646,156 @@ describe("DashboardComponent — §17 Teams panel wiring", () => {
   });
 });
 
+describe("C watches the opened session's attach state while its row stays selected", () => {
+  /** tmux answering `list-clients` from `live`, recording every command. */
+  function fakeTmux() {
+    const live = { attached: false };
+    const calls: string[][] = [];
+    tmuxPollerSpawnCtx.set((cmd: string[]) => {
+      calls.push(cmd);
+      if (cmd[1] === "list-clients") return makeSpawnResult(0, live.attached ? "client-0\n" : "");
+      return makeSpawnResult(0);
+    });
+    return { live, calls };
+  }
+  afterEach(() => {
+    tmuxPollerSpawnCtx.reset();
+  });
+
+  test("C on a detached local agent shows [opened in terminal] once the client attaches, without selecting the row again", async () => {
+    const { live } = fakeTmux();
+    const open = spyOn(ghostty, "openInGhostty").mockResolvedValue({ ok: true, message: "Opened in Ghostty" });
+    try {
+      const dashboard = makeDashboard();
+      dashboard.clientCheckIntervalMs = 10;
+      const agent = makeAgent("agent-c", "/repos/local");
+      dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+      dashboard.tmuxPane.rawOutput = "agent output";
+      dashboard.tmuxPane.hasPolled = true;
+      const screen = () => stripAnsi(dashboard.render(160).join("\n"));
+      // Detached on selection: that check does not keep polling.
+      await Bun.sleep(30);
+      expect(screen()).toContain("agent output");
+      dashboard.handleInput("C");
+      expect(open).toHaveBeenCalledWith(agent.meta.tmux_session);
+      await Bun.sleep(30);
+      expect(screen()).not.toContain("[opened in terminal]");
+      live.attached = true;
+      await waitFor(() => screen().includes("[opened in terminal]"));
+      expect(dashboard.selectedAgent).toBe(agent);
+      live.attached = false;
+      await waitFor(() => screen().includes("agent output"));
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  test.each([
+    ["the selection's check", false],
+    ["the watch C starts", true],
+  ] as const)("an attach reply that arrives after stopPolling, for %s, neither restarts the timer nor changes the pane", async (_name, pressC) => {
+    // Every list-clients answers "attached", but only when the test releases it.
+    const replies: ((code: number) => void)[] = [];
+    tmuxPollerSpawnCtx.set((cmd: string[]) => {
+      if (cmd[1] !== "list-clients") return makeSpawnResult(0);
+      const exited = Promise.withResolvers<number>();
+      replies.push(exited.resolve);
+      return { stdout: new Response("client-0\n").body, stderr: new Response("").body, exited: exited.promise };
+    });
+    const open = spyOn(ghostty, "openInGhostty").mockResolvedValue({ ok: true, message: "Opened in Ghostty" });
+    try {
+      const dashboard = makeDashboard();
+      dashboard.clientCheckIntervalMs = 10;
+      const agent = makeAgent("agent-late", "/repos/local");
+      dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+      await waitFor(() => replies.length === 1);
+      if (pressC) {
+        dashboard.handleInput("C");
+        await waitFor(() => replies.length === 2);
+        expect((dashboard as any).clientCheckTimer).not.toBeNull();
+      }
+      dashboard.stopPolling();
+      expect((dashboard as any).clientCheckTimer).toBeNull();
+      for (const reply of replies) reply(0);
+      await Bun.sleep(30);
+      expect((dashboard as any).clientCheckTimer).toBeNull();
+      expect(dashboard.tmuxPane.clientAttached).toBe(false);
+      // Nothing polls tmux after the stop.
+      const asked = replies.length;
+      await Bun.sleep(30);
+      expect(replies).toHaveLength(asked);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  test("C on the system coordinator outside its TMUX view checks its session until the row is left, so a detach re-pins it", async () => {
+    const { live, calls } = fakeTmux();
+    const open = spyOn(ghostty, "openInGhostty").mockResolvedValue({ ok: true, message: "Opened in Ghostty" });
+    const local = makeAgent("agent-1", "/repos/local");
+    try {
+      const dashboard = makeDashboard();
+      dashboard.onUpdate([local], [makeFlatSystemCoordinator(), makeFlatAgent(local)], []);
+      expect(dashboard.agentTree.isSystemCoordinatorSelected).toBe(true);
+      (dashboard as any).coordinatorViewMode = "DASHBOARD";
+      (dashboard as any).updatePaneVisibility();
+      expect((dashboard as any).coordClientCheckTimer).toBeNull();
+      const checked = () => calls.filter((cmd) => cmd[1] === "list-clients" && cmd[3] === `=${IB_COORDINATOR_SESSION}:`).length;
+      const before = checked();
+      dashboard.handleInput("C");
+      expect(open).toHaveBeenCalledWith(IB_COORDINATOR_SESSION);
+      expect((dashboard as any).coordClientCheckTimer).not.toBeNull();
+      await waitFor(() => checked() > before);
+      live.attached = true;
+      await dashboard.checkCoordinatorClients();
+      live.attached = false;
+      await dashboard.checkCoordinatorClients();
+      expect(calls.filter((cmd) => cmd[1] === "resize-window" && cmd.includes(`=${IB_COORDINATOR_SESSION}:`))).toHaveLength(1);
+      // Leaving the row ends the watch.
+      dashboard.handleInput("j");
+      expect(dashboard.agentTree.isSystemCoordinatorSelected).toBe(false);
+      const after = checked();
+      await dashboard.checkCoordinatorClients();
+      expect(checked()).toBe(after);
+    } finally {
+      open.mockRestore();
+    }
+  });
+});
+
+describe("a center pane with more status lines than rows", () => {
+  test("renders the screen the dashboard drew before the capture view (base output)", async () => {
+    // The CLI's 60 status lines (a `/` menu) outnumber the 24-row terminal,
+    // so render() gives the center pane a negative height. The rows that
+    // still come out are what SplitPane and the input overlay place. The
+    // fixture is this render from agent/peer-and-local-share at 75ccca40, the
+    // commit before CaptureView, with the footer clock as HH:MM.
+    const expected = (await Bun.file(new URL("../fixtures/center-pane-long-menu.txt", import.meta.url)).text()).replace(/\n$/, "").split("\n");
+    const origRows = process.stdout.rows;
+    Object.defineProperty(process.stdout, "rows", { value: 24, writable: true, configurable: true });
+    try {
+      const dashboard = makeDashboard();
+      const agent = _makeAgent({ id: "agent-menu", repoPath: "/repos/local" });
+      agent.meta.tmux_session = "itsybitsy-abcdef01-agent-menu";
+      dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+      const sep = "─".repeat(1000);
+      dashboard.tmuxPane.rawOutput = [
+        ...Array.from({ length: 200 }, (_, i) => `transcript ${i + 1}`),
+        sep, "❯ /", sep,
+        ...Array.from({ length: 60 }, (_, i) => `/command-${i}`),
+      ].join("\n");
+      dashboard.tmuxPane.hasPolled = true;
+      dashboard.tmuxPane.scrollBack = 500;
+      const lines = dashboard.render(180).map((line) => stripAnsi(line).trimEnd().replace(/^\d\d:\d\d(?=  )/, "HH:MM"));
+      expect(lines).toEqual(expected);
+      expect(dashboard.tmuxPane.displayHeight).toBe(-44);
+      expect(dashboard.tmuxPane.scrollBack).toBe(244);
+    } finally {
+      Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+    }
+  });
+});
+
 describe("pinned-width resize side-effects", () => {
   /**
    * Install a tmux mock that records `tmux resize-window -t <target> -x <width>`
@@ -9285,10 +9566,25 @@ class FakePeerService implements PeersDialogService {
   fetchPane = mock(async (_peerId: string, _target: import("../peers/peer-link").PeerPaneTarget, _lines: number) => ({ state: "running", text: "peer capture" }));
   fetchAgentDiff = mock<PeersDialogService["fetchAgentDiff"]>(async () => { throw new Error("No changes to show — diff is empty"); });
   fetchAgentPrompt = mock<PeersDialogService["fetchAgentPrompt"]>(async (_peerId, _repo, id) => `Prompt for ${id}\nsecond line`);
+  fetchAgentDiffText = mock<PeersDialogService["fetchAgentDiffText"]>(async (_peerId, _repo, id) => `diff --git a/${id} b/${id}\n+added by ${id}`);
+  // Short: STATUS cuts its lines at the narrow right pane's width.
+  fetchAgentStatus = mock<PeersDialogService["fetchAgentStatus"]>(async (_peerId, _repo, id) => `${id} ok`);
+  fetchAgentLog = mock<PeersDialogService["fetchAgentLog"]>(async (_peerId, _repo, id, file, window) => ({
+    size: 100,
+    window: window && { lines: [`${file} of ${id}`], fileSize: 100, atTop: true, isPlaceholder: false, fileState: null },
+  }));
+  fetchAgentDenials = mock<PeersDialogService["fetchAgentDenials"]>(async () => ({ total: 0, alerts: 0, denials: [] }));
+  fetchAgentProbe = mock<PeersDialogService["fetchAgentProbe"]>(async () => ({
+    lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: "abc1234", commits: 0 }, paths: { allowRead: [], allowWrite: [], deny: [] },
+  }));
   remoteStartDenial: string | null = null;
   runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
+  fetchReassignCandidates = mock<PeersDialogService["fetchReassignCandidates"]>(async () => { throw new Error("Unexpected reassign candidates request"); });
   acknowledgeRemoteQuestion = mock<PeersDialogService["acknowledgeRemoteQuestion"]>(async () => {});
   remotePermissions = mock<PeersDialogService["remotePermissions"]>(async () => { throw new Error("Unexpected permissions request"); });
+  sendRemoteEsc = mock<PeersDialogService["sendRemoteEsc"]>(async () => { throw new Error("Unexpected Esc request"); });
+  takeRemoteSnapshot = mock<PeersDialogService["takeRemoteSnapshot"]>(async () => { throw new Error("Unexpected snapshot request"); });
+  saveRemoteSnapshotNote = mock<PeersDialogService["saveRemoteSnapshotNote"]>(async () => { throw new Error("Unexpected snapshot note request"); });
   startRemoteAgent: PeersDialogService["startRemoteAgent"] = async () => { throw new Error("Unexpected remote start"); };
   state: PeerServiceView = {
     status: { kind: "listening" },
@@ -10419,7 +10715,7 @@ describe("Unified peer repos in the Agents tree", () => {
   });
 
   function remote(id: string, repoName: string, overrides: Partial<RemoteAgent> = {}): RemoteAgent {
-    return { id, nickname: null, repoName, repoRegistryName: repoName, repoPath: `/remote/${repoName}`, agentIcon: "⚙", state: "running", agentType: "worker", manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, ...overrides };
+    return { id, nickname: null, repoName, repoRegistryName: repoName, repoPath: `/remote/${repoName}`, state: "running", agentType: "worker", manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, ...overrides };
   }
 
   /** Laptop B connected; Laptop C unreachable, offline; Laptop D never answered. */
@@ -10431,7 +10727,7 @@ describe("Unified peer repos in the Agents tree", () => {
         repos: repos("itsybitsy", "other-repo"),
         agents: [
           remote("worker-abc", "itsybitsy", { manager: "manager-def", nickname: "abc-nick", model: "codex:gpt-5-codex" }),
-          remote("manager-def", "itsybitsy", { state: "waiting", agentType: "manager", agentIcon: "棋" }),
+          remote("manager-def", "itsybitsy", { state: "waiting", agentType: "manager", icon: "棋" }),
           remote("agent-1", "other-repo", { state: "complete" }),
         ],
         questions: [],
@@ -10653,7 +10949,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
     const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
     const timers = new Set<() => void>();
-    (dashboard as any).remotePane.every = (_ms: number, tick: () => void) => {
+    (dashboard as any).remotePanePoller.every = (_ms: number, tick: () => void) => {
       timers.add(tick);
       return () => timers.delete(tick);
     };
@@ -10703,11 +10999,75 @@ describe("Unified peer repos in the Agents tree", () => {
     }
   });
 
+  /** A peer's capture of `lines` numbered history lines, then a Claude input box and three status lines. */
+  const peerHistory = (lines: number) => [
+    ...Array.from({ length: lines }, (_, i) => "history " + (lines - i)),
+    "─".repeat(300), "❯ ", "─".repeat(300), "  status one", "  status two", "  status three",
+  ].join("\n");
+
+  test("leaving a scrolled-back remote agent reads only the row it moves to, with that row's budget", async () => {
+    const { dashboard, service } = setup();
+    const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+    service.fetchPane.mockImplementation(async (_peer, _target, lines) => ({ state: "running", text: peerHistory(lines) }));
+    try {
+      selectByKey(dashboard, WORKER_KEY);
+      const screen = () => stripAnsi(dashboard.render(180).join("\n"));
+      await waitFor(() => screen().includes("history 1"));
+      for (let i = 0; i < 80; i++) { dashboard.handleInput(";"); screen(); }
+      await waitFor(() => /history [2-9]\d\d/.test(screen()));
+      const worker = service.fetchPane.mock.calls.at(-1)!;
+      expect(worker[1]).toEqual({ op: "agent-pane", repo: "itsybitsy", id: "worker-abc" });
+      expect(worker[2]).toBeGreaterThan(200);
+      // The worker's reads have settled; move to the manager above it.
+      await Bun.sleep(0);
+      const before = service.fetchPane.mock.calls.length;
+      dashboard.handleInput("k");
+      expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
+      screen();
+      await Bun.sleep(0);
+      expect(service.fetchPane.mock.calls.slice(before)).toEqual([
+        [PEER_B, { op: "agent-pane", repo: "itsybitsy", id: "manager-def" }, 200],
+      ]);
+    } finally {
+      running.mockRestore();
+      dashboard.stopPolling();
+    }
+  });
+
+  test("re-syncing an unchanged remote selection while scrolled back, or opening a dialog, starts no read", async () => {
+    const { dashboard, service } = setup();
+    const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+    service.fetchPane.mockImplementation(async (_peer, _target, lines) => ({ state: "running", text: peerHistory(lines) }));
+    try {
+      // The manager reports no model, so its capture is sliced by Claude's detector.
+      selectByKey(dashboard, agentKey(PEER_B, "itsybitsy", "manager-def"));
+      const screen = () => stripAnsi(dashboard.render(180).join("\n"));
+      await waitFor(() => screen().includes("status one"));
+      expect((dashboard as any).remotePane.statusLines(80)).toHaveLength(3);
+      for (let i = 0; i < 80; i++) { dashboard.handleInput(";"); screen(); }
+      await waitFor(() => /history [2-9]\d\d/.test(screen()));
+      expect(service.fetchPane.mock.calls.at(-1)![2]).toBeGreaterThan(200);
+      await Bun.sleep(0);
+      const before = service.fetchPane.mock.calls.length;
+      // The three status lines sit under the editor; the re-sync sizes the pane as render() does.
+      for (let i = 0; i < 3; i++) { (dashboard as any).syncRemotePane(); screen(); }
+      await Bun.sleep(0);
+      expect(service.fetchPane.mock.calls.length).toBe(before);
+      dashboard.handleInput("?");
+      expect(dashboard.dialog).not.toBeNull();
+      await Bun.sleep(0);
+      expect(service.fetchPane.mock.calls.length).toBe(before);
+    } finally {
+      running.mockRestore();
+      dashboard.stopPolling();
+    }
+  });
+
   test("scrolling a remote agent requests older history on the next poll", async () => {
     const { dashboard, service } = setup();
     const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
     let poll: () => void = () => {};
-    (dashboard as any).remotePane.every = (_ms: number, tick: () => void) => { poll = tick; return () => {}; };
+    (dashboard as any).remotePanePoller.every = (_ms: number, tick: () => void) => { poll = tick; return () => {}; };
     service.fetchPane.mockImplementation(async (_peer, _target, lines) => ({
       state: "running", text: Array.from({ length: lines }, (_, i) => "history " + (lines - i)).join("\n"),
     }));
@@ -10723,6 +11083,73 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(screen()).toMatch(/history [2-9]\d\d/);
       dashboard.handleInput("s");
       expect(assertDialog(dashboard.dialog, "textarea").prompt).toBe("Send message to Laptop B/abc-nick:");
+    } finally {
+      running.mockRestore();
+      dashboard.stopPolling();
+    }
+  });
+
+  test("C on a detached remote agent shows [opened in terminal] once the client attaches, without selecting the row again", async () => {
+    const { dashboard, service } = setup();
+    dashboard.clientCheckIntervalMs = 10;
+    const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+    const session = remoteTerminalSessionFor({ peerId: PEER_B, repo: "itsybitsy", agent: "worker-abc" })!;
+    const live = { attached: false };
+    tmuxPollerSpawnCtx.set((cmd: string[]) => {
+      if (cmd[1] !== "list-clients") return makeSpawnResult(1);
+      return makeSpawnResult(0, live.attached && cmd[3] === `=${session}:` ? "client-0\n" : "");
+    });
+    terminalWindowCtx.set({ runTmux: async () => 0, openInGhostty: async () => ({ ok: true, message: "Opened in Ghostty" }) });
+    service.fetchPane.mockResolvedValue({ state: "running", text: "peer capture" });
+    try {
+      selectByKey(dashboard, WORKER_KEY);
+      const screen = () => stripAnsi(dashboard.render(180).join("\n"));
+      await waitFor(() => screen().includes("peer capture"));
+      // Detached on selection, so the selection's own check stopped.
+      await Bun.sleep(30);
+      expect(screen()).not.toContain("[opened in terminal]");
+      dashboard.handleInput("C");
+      await Bun.sleep(30);
+      expect(screen()).not.toContain("[opened in terminal]");
+      live.attached = true;
+      await waitFor(() => screen().includes("[opened in terminal]"));
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+      // Detaching brings the capture back on a later check, still with no reselection.
+      live.attached = false;
+      await waitFor(() => screen().includes("peer capture"));
+    } finally {
+      terminalWindowCtx.reset();
+      running.mockRestore();
+      dashboard.stopPolling();
+    }
+  });
+
+  test("while this machine's ib-remote session for a remote agent has a client, its pane shows the local [opened in terminal] panel", async () => {
+    const { dashboard, service } = setup();
+    const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+    const session = remoteTerminalSessionFor({ peerId: PEER_B, repo: "itsybitsy", agent: "worker-abc" })!;
+    const live = { attached: true };
+    const asked: string[] = [];
+    tmuxPollerSpawnCtx.set((cmd: string[]) => {
+      if (cmd[1] !== "list-clients") return makeSpawnResult(1);
+      asked.push(cmd[3]!);
+      return makeSpawnResult(0, live.attached ? "client-0\n" : "");
+    });
+    service.fetchPane.mockResolvedValue({ state: "running", text: "peer capture" });
+    try {
+      selectByKey(dashboard, WORKER_KEY);
+      const screen = () => stripAnsi(dashboard.render(180).join("\n"));
+      await waitFor(() => screen().includes("[opened in terminal]"));
+      // Each remote row passed on the way was checked as it was selected.
+      expect(asked.at(-1)).toBe(`=${session}:`);
+      expect(screen()).toContain(session);
+      expect(screen()).not.toContain("peer capture");
+      // Detached and selected again: the capture is back.
+      live.attached = false;
+      dashboard.handleInput("k");
+      selectByKey(dashboard, WORKER_KEY);
+      await waitFor(() => screen().includes("peer capture"));
+      expect(screen()).not.toContain("[opened in terminal]");
     } finally {
       running.mockRestore();
       dashboard.stopPolling();
@@ -10754,8 +11181,8 @@ describe("Unified peer repos in the Agents tree", () => {
       // still fill the terminal exactly, with the editor kept on screen.
       const menu = Array.from({ length: 60 }, (_, i) => `  /command-${i}`);
       service.fetchPane.mockResolvedValue({ state: "running", text: ["peer reply", sep, "❯ /", sep, ...menu].join("\n") });
-      const pane = (dashboard as any).remotePane;
-      pane.poll(pane.active);
+      const poller = (dashboard as any).remotePanePoller;
+      poller.poll(poller.source);
       await waitFor(() => stripAnsi(dashboard.render(180).join("\n")).includes("/command-0"));
       const lines = dashboard.render(180);
       expect(lines).toHaveLength(process.stdout.rows);
@@ -10833,7 +11260,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
     const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
     const cancel = mock(() => {});
-    (dashboard as any).remotePane.every = () => cancel;
+    (dashboard as any).remotePanePoller.every = () => cancel;
     try {
       selectByKey(dashboard, PEER_B + "/@system");
       const remaining = [{ id: PEER_C, name: "Renamed machine", pairedAt: "now" }];
@@ -10881,7 +11308,7 @@ describe("Unified peer repos in the Agents tree", () => {
     expect(stripAnsi(dashboard.infoPanel.render(60).join("\n"))).toContain("Machine: Laptop C · offline");
     const permittedAscii = new Set([..."jkJK123V@?/I;ls.ahATEH", "\t", "\x03"]);
     const ascii = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
-    for (const key of permittedAscii) expect(dashboard.refuseOnRemoteRow(key)).toBe(false);
+    for (const key of permittedAscii) expect(dashboard.refuseKey(key)).toBe(false);
     const refused = new Set([
       ...ascii.filter(key => !permittedAscii.has(key)),
       "i", " ", "\r", "edit these notes", "x", "!", "R", "P", "r", "m", "N",
@@ -10972,10 +11399,10 @@ describe("Unified peer repos in the Agents tree", () => {
   test("remote-only repos follow local rows in display order, with italic agents and dim stale rows", () => {
     const { dashboard } = setup();
     const raw = treeRows(dashboard);
-    expect(raw.map(stripAnsi).slice(1).map((r) => r.trimEnd().replace(/  +(waiting|running|complete)/, " $1"))).toEqual([
-      "▾ app", "└── ⚙ agent-1 running",
-      "▾ itsybitsy", "└── 棋 manager-def waiting", "    └── ⚙ abc-nick running",
-      "▾ other-repo", "└── ⚙ agent-1 complete",
+    expect(raw.map(stripAnsi).slice(1).map((r) => r.trimEnd().replace(/  +(waiting|running|complete) +\d+s$/, " $1 <age>"))).toEqual([
+      "▾ app", "└── ⚙ agent-1 running <age>",
+      "▾ itsybitsy", "└── 棋 manager-def waiting <age>", "    └── ⚙ abc-nick running <age>",
+      "▾ other-repo", "└── ⚙ agent-1 complete <age>",
     ]);
     expect(raw.map((r) => r.includes(ITALIC))).toEqual([false, false, true, false, true, true, false, true]);
     expect(raw[2]).toContain(DIM);
@@ -11139,11 +11566,16 @@ describe("Unified peer repos in the Agents tree", () => {
     for (const state of odd) expect(stripAnsi(rows)).toContain(state);
     expect(rows).not.toContain("function");
     expect(rows).not.toContain("[object");
-    selectByKey(dashboard, agentKey(PEER_B, "app", "odd-0"));
+    // The info panel shows a local agent's fields, which have no state line:
+    // none of the odd states draws anything inherited there either.
     dashboard.infoPanel.displayHeight = 20;
-    const info = dashboard.infoPanel.render(60).join("\n");
-    expect(stripAnsi(info)).toContain("State: constructor");
-    expect(info).not.toContain("function");
+    odd.forEach((_, i) => {
+      selectByKey(dashboard, agentKey(PEER_B, "app", `odd-${i}`));
+      const info = dashboard.infoPanel.render(60).join("\n");
+      expect(stripAnsi(info)).toContain(`Full id: laptop-b/app/odd-${i}`);
+      expect(info).not.toContain("function");
+      expect(info).not.toContain("[object");
+    });
   });
 
   test("running-only hides stopped remote agents and their empty header", () => {
@@ -11229,11 +11661,12 @@ describe("Unified peer repos in the Agents tree", () => {
       const rows = treeRows(dashboard, width);
       expect(rows.filter((r) => visibleWidth(r) > width)).toEqual([]);
       // The long name widens the shared name column, so the local and the
-      // short remote row lose their state off the right edge together.
+      // short remote row lose their state off the right edge together. The
+      // long one's manager is not among the peer's agents, so it is marked ⚠.
       expect(rows.map((r) => stripAnsi(r).trimEnd())).toEqual([
         "◆ agent-1",
         `▾ ${"r".repeat(width - 3)}…`,
-        `├── ⚙ ${"n".repeat(width - 6)}`,
+        `├── ⚠ ⚙ ${"n".repeat(width - 8)}`,
         "└── ⚙ short",
       ]);
       // The info panel and the whole screen fit too, with the long row selected.
@@ -11249,7 +11682,30 @@ describe("Unified peer repos in the Agents tree", () => {
     const { dashboard, service } = setup();
     service.set({ links: [{ ...links()[0]!, repos: repos("app"), agents: [remote("worker", "app", { state: "s".repeat(50) })] }] });
     const row = treeRows(dashboard, WIDTH).map(stripAnsi).find((r) => r.includes("worker"))!;
-    expect(row.trimEnd()).toMatch(new RegExp(`worker +${"s".repeat(15)}…$`));
+    // A full-width row: the age, then the model (none sent) and the empty summary.
+    expect(row.trimEnd()).toMatch(new RegExp(`worker +${"s".repeat(15)}… +\\d+s  —$`));
+  });
+
+  test("the selected remote agent's orphan warning follows its manager leaving and coming back, with no local refresh", () => {
+    const { dashboard, service } = setup();
+    selectByKey(dashboard, WORKER_KEY);
+    dashboard.infoPanel.displayHeight = 20;
+    const warned = () => dashboard.infoPanel.render(60).map(stripAnsi).some((line) => line.startsWith("⚠ Manager not found: manager-def"));
+    const row = () => treeRows(dashboard).map(stripAnsi).find((r) => r.includes("abc-nick"))!;
+    const peers = () => {
+      const [first, ...rest] = links();
+      return { first: first!, rest };
+    };
+    expect(warned()).toBe(false);
+    const gone = peers();
+    service.set({ links: [{ ...gone.first, agents: gone.first.agents!.filter((agent) => agent.id !== "manager-def") }, ...gone.rest] });
+    expect(keyOf(dashboard)).toBe(WORKER_KEY);
+    expect(row()).toContain("⚠ ⚙ abc-nick");
+    expect(warned()).toBe(true);
+    const back = peers();
+    service.set({ links: [back.first, ...back.rest] });
+    expect(row()).not.toContain("⚠");
+    expect(warned()).toBe(false);
   });
 
   test("same-id agents in a shared repo keep their own highlight and info when peer rows move or disconnect", () => {
@@ -11292,12 +11748,39 @@ describe("Unified peer repos in the Agents tree", () => {
     checkSelection("offline");
   });
 
-  test("the @ jump lists only local rows", () => {
+  test("the @ jump lists the remote agents with the local one, in tree order, and no remote-only header or peer coordinator", () => {
     const { dashboard } = setup();
     dashboard.handleInput("@");
     const items = assertDialog(dashboard.dialog, "fuzzy").allItems.map(stripAnsi);
-    expect(items.filter((item) => item.includes("agent-1"))).toHaveLength(1);
-    expect(items.some((item) => /Laptop|worker-abc|manager-def|itsybitsy|other-repo/.test(item))).toBe(false);
+    const names = items.map((item) => item.split("  ")[0]);
+    // One item per agent row, as `<repo>/<id>` here and `<peer>/<repo>/<id>` on a peer (SPEC §20.5 "The `@` jump").
+    expect(names).toEqual([
+      "test/agent-1", "Laptop C/app/agent-1", "Laptop B/itsybitsy/manager-def", "Laptop B/itsybitsy/worker-abc", "Laptop B/other-repo/agent-1",
+    ]);
+    const shown = dashboard.agentTree.visibleList.flatMap((row) => row.kind === "agent" ? [`${row.agent.repoName}/${row.agent.id}`]
+      : row.kind === "remote-agent" ? [`${row.peerName}/${row.remote.repoRegistryName}/${row.remote.id}`] : []);
+    expect(names).toEqual(shown);
+    expect(items[names.indexOf("Laptop B/itsybitsy/worker-abc")]).toContain("  abc-nick  ");
+  });
+
+  test("the @ jump finds a remote agent by its id or nickname when long machine and repo names cut them from its item", () => {
+    // 40 characters each, with no `s` or `w`: only the id or the nickname can match.
+    const machine = "Laptop-A-in-the-back-lab-next-to-the-hub";
+    const repo = "alpha-monorepo-for-the-billing-platform1";
+    for (const query of ["Scout", "worker"]) {
+      const { dashboard, service } = setup();
+      const [first] = links();
+      service.set({ links: [{ ...first!, name: machine, repos: repos(repo), agents: [remote("worker", repo, { nickname: "Scout" })] }] });
+      dashboard.handleInput("@");
+      const jump = assertDialog(dashboard.dialog, "fuzzy");
+      const item = jump.allItems.find((i) => i.startsWith(`${machine}/`))!;
+      expect(item.split("  ")[0]).toBe(`${`${machine}/${repo}`.slice(0, 79)}…`);
+      for (const key of query) dashboard.handleInput(key);
+      expect(jump.filteredItems).toEqual([item]);
+      dashboard.handleInput("\r");
+      expect(dashboard.dialog).toBeNull();
+      expect(keyOf(dashboard)).toBe(`${machine}/${repo}/worker`);
+    }
   });
 
   test("a selected remote agent shows its capture in the center and its fields in the info panel", async () => {
@@ -11307,18 +11790,24 @@ describe("Unified peer repos in the Agents tree", () => {
       selectByKey(dashboard, WORKER_KEY);
       await waitFor(() => paneText(dashboard.render(WIDTH), 2).startsWith("peer capture"));
       expect(service.fetchPane.mock.calls.at(-1)).toEqual([PEER_B, { op: "agent-pane", repo: "itsybitsy", id: "worker-abc" }, 200]);
-      // TREE draws the tree, and QUESTIONS the agent's questions full-width.
-      for (const mode of PANE_MODES.filter((m) => m !== "TREE" && m !== "QUESTIONS")) {
+      // TREE draws the tree, and the full-width modes (DIFF, DENIALS, ERRORS,
+      // QUESTIONS) the normal full-width pane. Since plan Phase 8 each split
+      // mode shows the agent's own content, read from the peer, where it
+      // showed `Not available for remote agents`.
+      const splitText: Partial<Record<PaneMode, string>> = {
+        "PROXY LOG": "proxy-log of worker-abc",
+        "WATCHDOG LOG": "watchdog-log of worker-abc",
+        "AGENT LOG": "agent-log of worker-abc",
+        "INITIAL PROMPT": "Prompt: Prompt for worker-abc second line",
+        "STATUS": "worker-abc ok",
+      };
+      for (const mode of PANE_MODES.filter((m) => m !== "TREE" && !FULL_WIDTH_MODES.has(m))) {
         dashboard.jumpToMode(mode);
-        // INITIAL PROMPT shows the agent's prompt, read from the peer, instead of the placeholder.
-        const prompt = mode === "INITIAL PROMPT";
-        if (prompt) await waitFor(() => paneText(dashboard.render(WIDTH), 1).startsWith("Prompt:"));
+        await waitFor(() => paneText(dashboard.render(WIDTH), 1) === splitText[mode], { message: `${mode}'s content` });
         const lines = dashboard.render(WIDTH);
         // The message editor sits at the bottom of the center pane, under the
         // capture, as on a local agent's tmux pane, and never spans the right pane.
         expect(paneText(lines, 2)).toMatch(/^peer capture ─+ ❯ ─+ \[Send\] ─+$/);
-        // The right pane is narrow at this width: the placeholder wraps rather than being cut.
-        expect(paneText(lines, 1)).toBe(prompt ? "Prompt: Prompt for worker-abc second line" : REMOTE_RIGHT_PANE_TEXT);
         expect(stripAnsi(lines[1]!)).toContain(` Laptop B/abc-nick ─`);
         expect(stripAnsi(lines[1]!)).toContain(` ${mode} `);
       }
@@ -11326,18 +11815,17 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(service.fetchAgentPrompt.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
       dashboard.infoPanel.displayHeight = 20;
       const info = dashboard.infoPanel.render(60).map((r) => stripAnsi(r).trimEnd()).filter((r) => r !== "");
+      // The local panel's fields, under the Machine line: the lights, Git
+      // Status and Paths from the agent's probe, Sandbox from the snapshot.
       expect(info).toEqual([
-        "Remote agent (read-only)",
         "Machine: Laptop B · connected",
-        "Id: worker-abc",
-        "Full id: laptop-b/itsybitsy/worker-abc",
-        "Nickname: abc-nick",
-        "Repo: itsybitsy",
-        "Path: /remote/itsybitsy",
-        "State: running",
+        "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 0 commits)",
         "Type: worker",
+        "Sandbox: disabled",
+        "Paths: runtime roots only",
+        "Full id: laptop-b/itsybitsy/worker-abc",
+        "abc-nick (id: worker-abc)",
         "Model: codex:gpt-5-codex",
-        "Manager: manager-def",
       ]);
 
       // Cycling to TREE is still available. Selecting the manager opens its own capture.
@@ -11373,6 +11861,8 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(ids()).toEqual([]);
       dashboard.jumpToMode("INITIAL PROMPT");
       expect(right()).toBe("Loading prompt.txt...");
+      // The read waits for the AGENT LOG read the selection started: one request at a time per agent.
+      await waitFor(() => ids().length === 1);
       const long = Array.from({ length: 100 }, (_, i) => `line ${i + 1}`).join("\n");
       replies.get("worker-abc")!.resolve(long);
       // Anchored at the bottom, as a local agent's prompt is.
@@ -11420,6 +11910,985 @@ describe("Unified peer repos in the Agents tree", () => {
       running.mockRestore();
       dashboard.stopPolling();
     }
+  });
+
+  // Plan Phase 9: a remote agent's info panel shows its lights and Git Status
+  // from its machine's `agent-probe`, polled only while the agent is selected
+  // and its info panel shows it.
+  describe("a remote agent's info-panel probe", () => {
+    const cleanups: (() => void)[] = [];
+    afterEach(() => {
+      for (const cleanup of cleanups.splice(0)) cleanup();
+    });
+
+    /** setup() with polling running and the probe's interval held: `tick()` runs it, `timers` lists the live ones. */
+    function setupProbe() {
+      const { dashboard, service, local } = setup();
+      const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+      const timers = new Set<{ ms: number; tick: () => void }>();
+      (dashboard as any).remoteInfoProbe.every = (ms: number, tick: () => void) => {
+        const timer = { ms, tick };
+        timers.add(timer);
+        return () => timers.delete(timer);
+      };
+      cleanups.push(() => {
+        running.mockRestore();
+        dashboard.stopPolling();
+      });
+      const tick = () => {
+        for (const timer of [...timers]) timer.tick();
+      };
+      return { dashboard, service, local, timers, tick };
+    }
+    /** The probes sent for `id` so far. */
+    const probes = (service: FakePeerService, id = "worker-abc") => service.fetchAgentProbe.mock.calls.filter((call) => call[2] === id).length;
+    /** Let every queued read finish. */
+    const settle = () => Bun.sleep(1);
+    const probeWith = (head: string, lights = { cli: true, watchdog: false, tmux: true },
+      paths: { allowRead: string[]; allowWrite: string[]; deny: string[] } = { allowRead: [], allowWrite: [], deny: [] }) =>
+      ({ lights, git: { cleanliness: "dirty" as const, head, commits: 1 }, paths });
+    /** The panel's Paths lines, each with its value's color when it has one. */
+    const pathLines = (dashboard: DashboardComponent) => {
+      dashboard.infoPanel.displayHeight = 20;
+      return dashboard.infoPanel.render(60).filter((line) => stripAnsi(line).startsWith("Paths"))
+        .map((line) => `${line.includes(`${DIM_GRAY}unknown`) ? "grey " : ""}${stripAnsi(line).trimEnd()}`);
+    };
+    /** The CLI, Watchdog, Tmux and Git Status lines as the panel draws them, each with its light's color. */
+    const lights = (dashboard: DashboardComponent) => {
+      dashboard.infoPanel.displayHeight = 20;
+      const colors: [string, string][] = [[GREEN, "green"], [RED, "red"], [YELLOW, "yellow"], [DIM_GRAY, "grey"]];
+      return dashboard.infoPanel.render(60).slice(1, 5)
+        .map((line) => `${colors.find(([code]) => line.startsWith(`${code}●`))?.[1]} ${stripAnsi(line).trimEnd()}`);
+    };
+    const GREY = ["grey ● Codex", "grey ● Watchdog", "grey ● Tmux", "grey ● Git Status"];
+    const LIT = ["green ● Codex", "green ● Watchdog", "green ● Tmux", "green ● Git Status (abc1234, 0 commits)"];
+    /** Press k until the selection is no longer a remote agent. */
+    const leaveRemoteAgents = (dashboard: DashboardComponent) => {
+      for (let i = 0; i < 30 && dashboard.agentTree.selectedRemote?.kind === "remote-agent"; i++) dashboard.handleInput("k");
+      expect(dashboard.agentTree.selectedRemote?.kind).not.toBe("remote-agent");
+    };
+
+    test("selecting a remote agent probes at once and then every 3 s, and the panel shows each answer; moving off stops it", async () => {
+      const { dashboard, service, timers, tick } = setupProbe();
+      const counter = countingTui();
+      dashboard.setTui(counter.tui);
+      selectByKey(dashboard, WORKER_KEY);
+      expect(lights(dashboard)).toEqual(GREY);
+      expect(pathLines(dashboard)).toEqual(["grey Paths: unknown"]);
+      // At once: no tick has run.
+      await waitFor(() => probes(service) === 1);
+      expect(service.fetchAgentProbe.mock.calls.at(-1)).toEqual([PEER_B, "itsybitsy", "worker-abc"]);
+      expect([...timers].map((timer) => timer.ms)).toEqual([3000]);
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      expect(lights(dashboard)).toEqual(LIT);
+      expect(pathLines(dashboard)).toEqual(["Paths: runtime roots only"]);
+      // Each tick probes again. The same answer changes nothing and draws nothing.
+      const shown = dashboard.infoPanel.remoteProbe;
+      await settle();
+      const renders = counter.renders();
+      tick();
+      await waitFor(() => probes(service) === 2);
+      await settle();
+      expect(dashboard.infoPanel.remoteProbe).toBe(shown);
+      expect(counter.renders()).toBe(renders);
+      // A changed one is drawn.
+      service.fetchAgentProbe.mockImplementationOnce(async () => probeWith("fed4321"));
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe?.git.head === "fed4321");
+      expect(counter.renders()).toBeGreaterThan(renders);
+      expect(lights(dashboard)).toEqual(["green ● Codex", "red ● Watchdog", "green ● Tmux", "yellow ● Git Status (fed4321, 1 commit)"]);
+      expect(probes(service)).toBe(3);
+      // A change in the path lists alone is drawn too.
+      const beforePaths = counter.renders();
+      service.fetchAgentProbe.mockImplementationOnce(async () => probeWith("fed4321", undefined, { allowRead: ["/data"], allowWrite: [], deny: [] }));
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe?.paths.allowRead.length === 1);
+      expect(counter.renders()).toBeGreaterThan(beforePaths);
+      expect(pathLines(dashboard)).toEqual(["Paths ro: /data"]);
+      expect(probes(service)).toBe(4);
+      // Moving to the manager probes it instead, its lights grey and its Paths unknown until it answers.
+      dashboard.handleInput("k");
+      expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
+      expect(dashboard.infoPanel.remoteProbe).toBeNull();
+      expect(stripAnsi(dashboard.infoPanel.render(60)[1]!)).toBe("● Claude");
+      expect(pathLines(dashboard)).toEqual(["grey Paths: unknown"]);
+      const managerProbes = probes(service, "manager-def");
+      await waitFor(() => probes(service, "manager-def") === managerProbes + 1);
+      tick();
+      await settle();
+      expect(probes(service)).toBe(4);
+      // Off the remote agents: no timer, and nothing probed.
+      leaveRemoteAgents(dashboard);
+      expect(timers.size).toBe(0);
+      expect(dashboard.infoPanel.remoteProbe).toBeNull();
+      const total = service.fetchAgentProbe.mock.calls.length;
+      tick();
+      await settle();
+      expect(service.fetchAgentProbe.mock.calls.length).toBe(total);
+    });
+
+    test("a dialog pauses it, also a probe already waiting in the agent's queue, and closing the dialog probes at once", async () => {
+      const { dashboard, service, timers, tick } = setupProbe();
+      // The worker's AGENT LOG read, which its selection starts, is held: the probe waits behind it.
+      const gate = Promise.withResolvers<void>();
+      service.fetchAgentLog.mockImplementation(async (_peerId, _repo, id, file, window) => {
+        if (id === "worker-abc") await gate.promise;
+        return { size: 100, window: window && { lines: [`${file} of ${id}`], fileSize: 100, atTop: true, isPlaceholder: false, fileState: null } };
+      });
+      selectByKey(dashboard, WORKER_KEY);
+      await settle();
+      expect(probes(service)).toBe(0);
+      dashboard.handleInput("?");
+      expect(dashboard.dialog).not.toBeNull();
+      expect(timers.size).toBe(0);
+      // The queued probe starts under the dialog: its start check stops it.
+      gate.resolve();
+      await settle();
+      tick();
+      await settle();
+      expect(probes(service)).toBe(0);
+      expect(dashboard.infoPanel.remoteProbe).toBeNull();
+      dashboard.handleInput("\x1b");
+      expect(dashboard.dialog).toBeNull();
+      expect(timers.size).toBe(1);
+      await waitFor(() => probes(service) === 1);
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      expect(lights(dashboard)).toEqual(LIT);
+    });
+
+    test("an info panel the sidebar did not draw is not probed, and showing it again probes; TREE, where it takes the whole sidebar, still probes", async () => {
+      const { dashboard, service, tick } = setupProbe();
+      /** Wait for the `n`th probe and its answer, so the next tick is not held by the in-flight guard. */
+      const probed = async (n: number) => {
+        await waitFor(() => probes(service) === n);
+        await settle();
+      };
+      selectByKey(dashboard, WORKER_KEY);
+      await probed(1);
+      // An Info section of 0 rows. At a legal terminal size the sidebar
+      // always keeps one row for it (MAX_TREE_HEIGHT), so its heights are forced here.
+      const heights = spyOn(dashboard.sidebar, "clampedHeights").mockReturnValue({
+        base: { treeHeight: 40, infoHeight: 0, coordinatorHeight: 0 }, offsets: { tree: 0, info: 0, coordinator: 0 },
+      });
+      try {
+        expect(stripAnsi(dashboard.render(WIDTH).join("\n"))).not.toContain("Info");
+        expect(dashboard.sidebar.infoPanelDrawn).toBe(false);
+        tick();
+        await settle();
+        expect(probes(service)).toBe(1);
+      } finally {
+        heights.mockRestore();
+      }
+      // Shown again: the next tick probes.
+      expect(stripAnsi(dashboard.render(WIDTH).join("\n"))).toContain("Info");
+      tick();
+      await probed(2);
+      // A terminal too small draws no sidebar at all.
+      dashboard.render(MIN_TERMINAL_WIDTH - 1);
+      tick();
+      await settle();
+      expect(probes(service)).toBe(2);
+      dashboard.render(WIDTH);
+      tick();
+      await probed(3);
+      // TREE: the expanded tree in the main area, the info panel the whole sidebar.
+      dashboard.jumpToMode("TREE");
+      const screen = stripAnsi(dashboard.render(WIDTH).join("\n"));
+      expect(screen).toContain("Info");
+      expect(screen).toContain("Machine: Laptop B");
+      tick();
+      await probed(4);
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+      expect(dashboard.rightPane.mode).toBe("TREE");
+    });
+
+    test("a denied caller decision sends no probe", async () => {
+      const { dashboard, service, timers, tick } = setupProbe();
+      service.remoteStartDenial = "the human caller check failed";
+      selectByKey(dashboard, WORKER_KEY);
+      await settle();
+      tick();
+      await settle();
+      expect(timers.size).toBe(0);
+      expect(service.fetchAgentProbe).not.toHaveBeenCalled();
+      expect(lights(dashboard)).toEqual(GREY);
+    });
+
+    test("a busy probe keeps the lights and Paths as they are and the next tick reads; a failed one turns them grey and unknown and the next tick reads", async () => {
+      const { dashboard, service, tick } = setupProbe();
+      const PATHS = { allowRead: ["/data"], allowWrite: [], deny: ["/secrets"] };
+      service.fetchAgentProbe.mockImplementation(async () => ({
+        lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: "abc1234", commits: 0 }, paths: PATHS,
+      }));
+      selectByKey(dashboard, WORKER_KEY);
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      const shown = dashboard.infoPanel.remoteProbe;
+      expect(pathLines(dashboard)).toEqual(["Paths ro: /data", "Paths deny: /secrets"]);
+      // Busy: skipped, not failed.
+      service.fetchAgentProbe.mockImplementationOnce(async () => { throw new PeerBusyReply("busy, try again"); });
+      tick();
+      await waitFor(() => probes(service) === 2);
+      await settle();
+      expect(dashboard.infoPanel.remoteProbe).toBe(shown);
+      expect(lights(dashboard)).toEqual(LIT);
+      expect(pathLines(dashboard)).toEqual(["Paths ro: /data", "Paths deny: /secrets"]);
+      service.fetchAgentProbe.mockImplementationOnce(async () => probeWith("fed4321"));
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe?.git.head === "fed4321");
+      // Failed: unknown, grey, as after a failed local git probe.
+      service.fetchAgentProbe.mockImplementationOnce(async () => { throw new Error("Machine is disconnected"); });
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe === null);
+      expect(lights(dashboard)).toEqual(GREY);
+      expect(pathLines(dashboard)).toEqual(["grey Paths: unknown"]);
+      expect(stripAnsi(dashboard.render(WIDTH).join("\n"))).not.toContain("disconnected");
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      expect(lights(dashboard)).toEqual(LIT);
+      expect(pathLines(dashboard)).toEqual(["Paths ro: /data", "Paths deny: /secrets"]);
+      expect(probes(service)).toBe(5);
+    });
+
+    test("an answer that arrives after another row is selected is dropped", async () => {
+      const { dashboard, service } = setupProbe();
+      const held = Promise.withResolvers<ReturnType<typeof probeWith>>();
+      service.fetchAgentProbe.mockImplementation(async (_peerId, _repo, id) => id === "worker-abc" ? held.promise : probeWith("abc1234", { cli: true, watchdog: true, tmux: true }));
+      selectByKey(dashboard, WORKER_KEY);
+      await waitFor(() => probes(service) === 1);
+      dashboard.handleInput("k");
+      expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      held.resolve(probeWith("dead111"));
+      await settle();
+      expect(dashboard.infoPanel.remoteProbe?.git.head).toBe("abc1234");
+      // On a local row too.
+      leaveRemoteAgents(dashboard);
+      expect(dashboard.infoPanel.remoteProbe).toBeNull();
+    });
+
+    test("the rendered remote panel shows every field of the local panel", async () => {
+      const { dashboard, service } = setupProbe();
+      const [b, ...rest] = links();
+      service.set({ links: [{ ...b!, agents: b!.agents!.map((agent) => agent.id === "worker-abc"
+        ? { ...agent, summary: "Builds the parser", sandbox: "enabled" as const }
+        : agent) }, ...rest] });
+      service.fetchAgentProbe.mockImplementation(async () => ({
+        lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "dirty", head: "abc1234", commits: 1 },
+        paths: { allowRead: ["/data"], allowWrite: [], deny: ["/secrets", "/keys"] },
+      }));
+      selectByKey(dashboard, WORKER_KEY);
+      await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
+      // The sidebar's Info section, as the dashboard draws it: each row's part left of the seam.
+      const info = dashboard.render(WIDTH).map((line) => stripAnsi(line).split("│")[0]!.trimEnd());
+      const start = info.findIndex((line) => line.startsWith("Machine:"));
+      expect(info.slice(start, start + 15)).toEqual([
+        "Machine: Laptop B · connected",
+        "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 1 commit)",
+        "Type: worker", "Sandbox: enabled", "Paths ro: /data", "Paths deny: /secrets, /keys",
+        "Full id: laptop-b/itsybitsy/worker-abc", "abc-nick (id: worker-abc)",
+        "Model: codex:gpt-5-codex", "Summary:", "Builds the parser", "",
+      ]);
+      expect(lights(dashboard)).toEqual(["green ● Codex", "red ● Watchdog", "green ● Tmux", "yellow ● Git Status (abc1234, 1 commit)"]);
+    });
+  });
+
+  // Plan Phase 8b: the right pane draws a remote agent's modes through the
+  // local mode code, reading through the fake peer service.
+  describe("right-pane modes on a remote agent", () => {
+    const cleanups: (() => void)[] = [];
+    afterEach(() => {
+      for (const cleanup of cleanups.splice(0)) cleanup();
+    });
+
+    /**
+     * setup() with polling running, the capture poller's timer held in
+     * `timers` (one while the capture is read), and the worker selected.
+     */
+    function setupModes() {
+      const { dashboard, service, local } = setup();
+      const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+      const timers = new Set<() => void>();
+      (dashboard as any).remotePanePoller.every = (_ms: number, tick: () => void) => {
+        timers.add(tick);
+        return () => timers.delete(tick);
+      };
+      cleanups.push(() => {
+        running.mockRestore();
+        dashboard.stopPolling();
+      });
+      selectByKey(dashboard, WORKER_KEY);
+      return { dashboard, service, local, timers };
+    }
+
+    const right = (dashboard: DashboardComponent) => paneText(dashboard.render(WIDTH), 1);
+    const screen = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH).join("\n"));
+    /** A watcher update, which syncs the selection and its loads as every 2 s in ib watch. */
+    const watcherUpdate = (dashboard: DashboardComponent, local: Agent) => dashboard.onUpdate([local], [makeFlatAgent(local)], []);
+    /** Let every queued read and loader step finish. */
+    const settle = () => Bun.sleep(1);
+    const denial = (n: number, collector = false): DenialEntry => ({
+      timestamp: "2026-11-27 10:00:00",
+      epoch: 1_795_000_000 + n,
+      line: collector
+        ? `[2026-11-27 10:00:00] [SandboxCollector] ERROR: alert ${n}`
+        : `[2026-11-27 10:00:00] [PreToolUse] Permission denied: tool ${n}`,
+    });
+    /**
+     * The `agent-log` reads of `id` so far (selectByKey passes other agents),
+     * as `<file> size` or `<file> window <rows>/<scrollOffset>/<bufferRows>`.
+     */
+    const logReads = (service: FakePeerService, id = "worker-abc") => service.fetchAgentLog.mock.calls
+      .filter((call) => call[2] === id)
+      .map(([, , , file, window]) => window ? `${file} window ${window.rows}/${window.scrollOffset}/${window.bufferRows}` : `${file} size`);
+
+    test("DIFF, DENIALS and ERRORS use the normal full-width pane, pause the capture read, and ; and l scroll the right pane", async () => {
+      const { dashboard, service, timers } = setupModes();
+      const pane = (dashboard as any).remotePane;
+      service.fetchAgentDiffText.mockImplementation(async () => Array.from({ length: 120 }, (_, i) => `+line ${i + 1}`).join("\n"));
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 1, alerts: 0, denials: [denial(1)] }));
+      dashboard.addError("disk full");
+      expect(timers.size).toBe(1);
+      const modes: [PaneMode, () => void, string][] = [
+        ["DIFF", () => dashboard.handleInput("d"), "+line 1"],
+        ["DENIALS", () => dashboard.jumpToMode("DENIALS"), "1 denial(s)"],
+        ["ERRORS", () => dashboard.handleInput("e"), "disk full"],
+      ];
+      for (const [mode, enter, text] of modes) {
+        enter();
+        expect(dashboard.currentMode).toBe(mode);
+        await waitFor(() => screen(dashboard).includes(text), { message: `${mode}'s content` });
+        const title = stripAnsi(dashboard.render(WIDTH)[1]!);
+        // No seam under the title and no capture: the capture is not read either.
+        expect(title).toContain(` ${mode} `);
+        expect(title).not.toContain("┬");
+        expect(screen(dashboard)).not.toContain("peer capture");
+        expect(timers.size).toBe(0);
+        dashboard.handleInput(";");
+        expect(pane.scrollBack).toBe(0);
+        expect(dashboard.rightPane.scrollOffset).toBe(10);
+        dashboard.handleInput("l");
+        expect(dashboard.rightPane.scrollOffset).toBe(0);
+      }
+      // Tab reaches the right pane, whose title shows the focus, as on a local agent.
+      for (let i = 0; i < 10 && dashboard.focus !== "right-pane"; i++) dashboard.handleInput("\t");
+      expect(dashboard.focus).toBe("right-pane");
+      expect(dashboard.render(WIDTH)[1]).toContain(`${REVERSE}${BOLD} ERRORS `);
+      // A split mode reads the capture again.
+      dashboard.jumpToMode("AGENT LOG");
+      expect(timers.size).toBe(1);
+    });
+
+    test("a full-width mode's title names the remote agent as the split title does, as a local agent's names its id; QUESTIONS's too", () => {
+      const { dashboard, service, local } = setupModes();
+      // The main area's part of the title row.
+      const title = () => stripAnsi(dashboard.render(WIDTH)[1]!).split("│").at(-1)!;
+      // A long nickname, so the split title cuts it.
+      const [b, ...rest] = links();
+      service.set({ links: [{ ...b!, agents: b!.agents!.map((agent) => agent.id === "worker-abc" ? { ...agent, nickname: "n".repeat(200) } : agent) }, ...rest] });
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+      const split = /^─+ (.+?) ─+┬ AGENT LOG ─+$/.exec(title())?.[1];
+      expect(split).toStartWith("Laptop B/nnn");
+      expect(split).toEndWith("…");
+      for (const [key, mode] of [["d", "DIFF"], ["q", "QUESTIONS"]] as const) {
+        dashboard.handleInput(key);
+        expect(dashboard.currentMode).toBe(mode);
+        expect(title()).toMatch(/^─── .+  [A-Z]+ ─+$/);
+        expect(title()).toStartWith(`─── ${split}  ${mode} ─`);
+      }
+      // A local agent's full-width title, the same shape with its id.
+      dashboard.agentTree.selectAgent(local);
+      dashboard.syncSelectedAgent();
+      dashboard.handleInput("d");
+      expect(title()).toMatch(/^─── agent-1  DIFF ─+$/);
+    });
+
+    test("the logs, INITIAL PROMPT and STATUS draw beside the capture, ; and l scroll both, and d and g read again", async () => {
+      const { dashboard, service } = setupModes();
+      const pane = (dashboard as any).remotePane;
+      for (const mode of ["AGENT LOG", "WATCHDOG LOG", "PROXY LOG", "INITIAL PROMPT", "STATUS"] as const) {
+        dashboard.jumpToMode(mode);
+        await waitFor(() => !right(dashboard).startsWith("Loading"), { message: `${mode}'s content` });
+        const lines = dashboard.render(WIDTH);
+        expect(stripAnsi(lines[1]!)).toContain("┬");
+        expect(paneText(lines, 2)).toStartWith("peer capture");
+        dashboard.handleInput(";");
+        expect(pane.scrollBack).toBeGreaterThan(0);
+        expect(dashboard.rightPane.scrollOffset).toBe(10);
+        dashboard.handleInput("l");
+        expect(pane.scrollBack).toBe(0);
+        expect(dashboard.rightPane.scrollOffset).toBe(0);
+      }
+      expect(right(dashboard)).toBe("worker-abc ok");
+      // A jump that does not force keeps what STATUS shows; g reads it again, as locally.
+      dashboard.jumpToMode("STATUS");
+      expect(service.fetchAgentStatus).toHaveBeenCalledTimes(1);
+      dashboard.handleInput("g");
+      await waitFor(() => service.fetchAgentStatus.mock.calls.length === 2);
+      expect(service.fetchAgentDiffText).not.toHaveBeenCalled();
+      dashboard.handleInput("d");
+      await waitFor(() => screen(dashboard).includes("+added by worker-abc"));
+      dashboard.handleInput("d");
+      await waitFor(() => service.fetchAgentDiffText.mock.calls.length === 2);
+      expect(service.fetchAgentDiffText.mock.calls[0]).toEqual([PEER_B, "itsybitsy", "worker-abc"]);
+    });
+
+    test("a tail log reads only its size while its window covers the view, and a window when the size changes, the pane resizes or a scroll needs more lines", async () => {
+      const { dashboard, service, local } = setupModes();
+      let size = 1000;
+      service.fetchAgentLog.mockImplementation(async (_peerId, _repo, _id, file, window) => ({
+        size,
+        window: window && {
+          lines: Array.from({ length: window.rows + window.scrollOffset + window.bufferRows }, (_, i) => `${file} ${i}`),
+          fileSize: size, atTop: false, isPlaceholder: false, fileState: null,
+        },
+      }));
+      await settle();
+      dashboard.render(WIDTH);
+      const rows = dashboard.rightPane.displayHeight;
+      service.fetchAgentLog.mockClear();
+
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await waitFor(() => right(dashboard).endsWith("watchdog-log " + (3 * rows - 1)));
+      expect(logReads(service)).toEqual(["watchdog-log size", `watchdog-log window ${rows}/0/${2 * rows}`]);
+      // Unchanged and covered: each watcher update reads the size alone.
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(logReads(service).slice(2)).toEqual(["watchdog-log size"]);
+      // The file grew: the window is read again.
+      size = 2000;
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(logReads(service).slice(3)).toEqual(["watchdog-log size", `watchdog-log window ${rows}/0/${2 * rows}`]);
+
+      // A resize, as startDashboard's handler does it: the window for the new height.
+      Object.defineProperty(process.stdout, "rows", { value: 30, writable: true, configurable: true });
+      dashboard.render(WIDTH);
+      const shorter = dashboard.rightPane.displayHeight;
+      expect(shorter).toBeLessThan(rows);
+      dashboard.rightPane.invalidateTailLogWindow("WATCHDOG LOG");
+      dashboard.loadTailLogIfNeeded("WATCHDOG LOG");
+      await settle();
+      expect(logReads(service).slice(5)).toEqual(["watchdog-log size", `watchdog-log window ${shorter}/0/${2 * shorter}`]);
+
+      // Scrolling within the window reads the size alone; past it, a window that covers the new offset.
+      service.fetchAgentLog.mockClear();
+      let offset = 0;
+      while (offset + shorter <= 3 * shorter) {
+        dashboard.handleInput(";");
+        offset += 10;
+        await settle();
+      }
+      const reads = logReads(service);
+      expect(reads.slice(0, -2).every((read) => read === "watchdog-log size")).toBe(true);
+      expect(reads.slice(-2)).toEqual(["watchdog-log size", `watchdog-log window ${shorter}/${offset}/${2 * shorter}`]);
+      // Each read asked for this agent's file, never another mode's.
+      expect(service.fetchAgentLog.mock.calls.every(([peer, repo, id]) => peer === PEER_B && repo === "itsybitsy" && id === "worker-abc")).toBe(true);
+    });
+
+    test("DENIALS counts the whole log from the reply, says how many of the newest show, and reads them again only when agent.log changes size", async () => {
+      const { dashboard, service, local } = setupModes();
+      let size = 500;
+      service.fetchAgentLog.mockImplementation(async () => ({ size, window: null }));
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 5000, alerts: 3, denials: [denial(1), denial(2, true)] }));
+      await settle();
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("4997 denial(s), 3 collector alert(s)"));
+      const text = screen(dashboard);
+      expect(text).toContain("Showing the newest 2 of 5000");
+      expect(text).toContain("[2026-11-27 10:00:00] [PreToolUse] Permission denied: tool 1");
+      expect(service.fetchAgentDenials).toHaveBeenCalledTimes(1);
+      const sizeReads = () => logReads(service).filter((read) => read === "agent-log size").length;
+      const before = sizeReads();
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(sizeReads()).toBe(before + 1);
+      expect(service.fetchAgentDenials).toHaveBeenCalledTimes(1);
+      // agent.log changed size: the denials are read again. All of them came, so no "newest" line.
+      size = 600;
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 2, alerts: 1, denials: [denial(1), denial(2, true)] }));
+      watcherUpdate(dashboard, local);
+      await waitFor(() => screen(dashboard).includes("1 denial(s), 1 collector alert(s)"));
+      expect(service.fetchAgentDenials).toHaveBeenCalledTimes(2);
+      expect(screen(dashboard)).not.toContain("Showing the newest");
+    });
+
+    test("reads only what the shown mode needs: none under a dialog, one after it closes, none in TREE", async () => {
+      const { dashboard, service, local } = setupModes();
+      await waitFor(() => right(dashboard) === "agent-log of worker-abc");
+      const others = () => service.fetchAgentDiffText.mock.calls.length + service.fetchAgentStatus.mock.calls.length + service.fetchAgentDenials.mock.calls.length;
+      // AGENT LOG was read when it showed for the selection, and does not follow growth.
+      expect(logReads(service)).toEqual(["agent-log size", expect.stringMatching(/^agent-log window /)]);
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(logReads(service)).toHaveLength(2);
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await waitFor(() => right(dashboard) === "watchdog-log of worker-abc");
+      expect(logReads(service)).toHaveLength(4);
+      // Under a dialog nothing is read: not on a watcher update, nor from the
+      // scroll and resize handlers' reload. Closing it reads once.
+      dashboard.handleInput("?");
+      expect(dashboard.dialog).not.toBeNull();
+      watcherUpdate(dashboard, local);
+      dashboard.loadTailLogIfNeeded("WATCHDOG LOG");
+      await settle();
+      expect(logReads(service)).toHaveLength(4);
+      dashboard.handleInput("\x1b");
+      expect(dashboard.dialog).toBeNull();
+      await settle();
+      expect(logReads(service).slice(4)).toEqual(["watchdog-log size"]);
+      // The expanded tree reads nothing.
+      dashboard.jumpToMode("TREE");
+      watcherUpdate(dashboard, local);
+      dashboard.handleInput(";");
+      await settle();
+      expect(logReads(service)).toHaveLength(5);
+      expect(others()).toBe(0);
+    });
+
+    test("one read at a time per agent: a load waits for the outstanding one, and a late result for another selection is dropped", async () => {
+      const { dashboard, service } = setupModes();
+      await settle();
+      const diff = Promise.withResolvers<string>();
+      service.fetchAgentDiffText.mockImplementation(() => diff.promise);
+      dashboard.handleInput("d");
+      expect(service.fetchAgentDiffText).toHaveBeenCalledTimes(1);
+      // STATUS, asked for while the diff is outstanding, waits for it.
+      dashboard.handleInput("g");
+      await settle();
+      expect(service.fetchAgentStatus).not.toHaveBeenCalled();
+      expect(right(dashboard)).toBe("Loading status...");
+      diff.resolve("+late diff");
+      await waitFor(() => right(dashboard) === "worker-abc ok");
+      expect(service.fetchAgentStatus).toHaveBeenCalledTimes(1);
+
+      // The worker's next STATUS read finishes after the manager was selected: it is dropped.
+      const late = Promise.withResolvers<string>();
+      service.fetchAgentStatus.mockImplementation((_peerId, _repo, id) => id === "worker-abc" ? late.promise : Promise.resolve(`${id} ok`));
+      dashboard.handleInput("g");
+      dashboard.handleInput("k");
+      expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
+      // The manager's read is its own: it does not wait for the worker's.
+      await waitFor(() => right(dashboard) === "manager-def ok");
+      late.resolve("worker late");
+      await settle();
+      expect(right(dashboard)).toBe("manager-def ok");
+      expect(dashboard.rightPane.statusContent).toEqual(["manager-def ok"]);
+    });
+
+    /** The fake's log reply, each `file` size read first waiting for a gate pushed to `gates`. */
+    const gateSizeReads = (service: FakePeerService, file: PeerLogFile, gates: PromiseWithResolvers<void>[]) =>
+      service.fetchAgentLog.mockImplementation(async (_peerId, _repo, id, asked, window) => {
+        if (asked === file && window === null) {
+          const gate = Promise.withResolvers<void>();
+          gates.push(gate);
+          await gate.promise;
+        }
+        return { size: 100, window: window && { lines: [`${asked} of ${id}`], fileSize: 100, atTop: true, isPlaceholder: false, fileState: null } };
+      });
+
+    test("a request starts only while its mode shows: a queued STATUS read after STATUS is left, and a log window after its size read once TREE or another mode shows, read nothing", async () => {
+      const { dashboard, service } = setupModes();
+      await settle();
+      // g asks for STATUS while DIFF's read is outstanding, then STATUS is left.
+      const diff = Promise.withResolvers<string>();
+      service.fetchAgentDiffText.mockImplementation(() => diff.promise);
+      dashboard.handleInput("d");
+      dashboard.handleInput("g");
+      expect(dashboard.currentMode).toBe("STATUS");
+      dashboard.jumpToMode("ERRORS");
+      diff.resolve("+late diff");
+      await settle();
+      expect(service.fetchAgentStatus).not.toHaveBeenCalled();
+      // Skipped, not failed: no error text and nothing loading, so showing STATUS again reads.
+      expect(dashboard.rightPane.statusContent).toBeNull();
+      expect(dashboard.rightPane.statusLoading).toBe(false);
+      dashboard.jumpToMode("STATUS");
+      await waitFor(() => right(dashboard) === "worker-abc ok");
+      expect(service.fetchAgentStatus).toHaveBeenCalledTimes(1);
+
+      const gates: PromiseWithResolvers<void>[] = [];
+      gateSizeReads(service, "watchdog-log", gates);
+      service.fetchAgentLog.mockClear();
+      // TREE shows while WATCHDOG LOG's size read is outstanding: its window is not read.
+      dashboard.jumpToMode("WATCHDOG LOG");
+      expect(logReads(service)).toEqual(["watchdog-log size"]);
+      dashboard.jumpToMode("TREE");
+      gates.shift()!.resolve();
+      await settle();
+      expect(logReads(service)).toEqual(["watchdog-log size"]);
+      expect(dashboard.rightPane.watchdogLogContent).toBeNull();
+      expect(dashboard.rightPane.watchdogLogLoading).toBe(false);
+      // PROXY LOG shows instead: its own reads run, WATCHDOG LOG's window does not.
+      service.fetchAgentLog.mockClear();
+      dashboard.jumpToMode("WATCHDOG LOG");
+      dashboard.jumpToMode("PROXY LOG");
+      expect(logReads(service)).toEqual(["watchdog-log size"]);
+      gates.shift()!.resolve();
+      await waitFor(() => right(dashboard) === "proxy-log of worker-abc");
+      expect(logReads(service)).toEqual(["watchdog-log size", "proxy-log size", expect.stringMatching(/^proxy-log window /)]);
+      expect(dashboard.rightPane.watchdogLogContent).toBeNull();
+      // Showing WATCHDOG LOG again reads it.
+      dashboard.jumpToMode("WATCHDOG LOG");
+      gates.shift()!.resolve();
+      await waitFor(() => right(dashboard) === "watchdog-log of worker-abc");
+      expect(logReads(service).slice(3)).toEqual(["watchdog-log size", expect.stringMatching(/^watchdog-log window /)]);
+    });
+
+    test("a dialog opened while a request is pending: nothing starts under it, a queued read nor a size read's next read, and closing it reads", async () => {
+      const { dashboard, service } = setupModes();
+      await settle();
+      // A STATUS read queued behind DIFF's.
+      const diff = Promise.withResolvers<string>();
+      service.fetchAgentDiffText.mockImplementation(() => diff.promise);
+      dashboard.handleInput("d");
+      dashboard.handleInput("g");
+      dashboard.handleInput("?");
+      expect(dashboard.dialog).not.toBeNull();
+      diff.resolve("+late diff");
+      await settle();
+      expect(service.fetchAgentStatus).not.toHaveBeenCalled();
+      expect(dashboard.rightPane.statusContent).toBeNull();
+      dashboard.handleInput("\x1b");
+      expect(dashboard.dialog).toBeNull();
+      await waitFor(() => right(dashboard) === "worker-abc ok");
+      expect(service.fetchAgentStatus).toHaveBeenCalledTimes(1);
+
+      // DENIALS' read after its agent.log size read.
+      const gates: PromiseWithResolvers<void>[] = [];
+      gateSizeReads(service, "agent-log", gates);
+      service.fetchAgentLog.mockClear();
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 1, alerts: 0, denials: [denial(1)] }));
+      dashboard.jumpToMode("DENIALS");
+      expect(logReads(service)).toEqual(["agent-log size"]);
+      dashboard.handleInput("?");
+      expect(dashboard.dialog).not.toBeNull();
+      gates.shift()!.resolve();
+      await settle();
+      expect(service.fetchAgentDenials).not.toHaveBeenCalled();
+      expect(dashboard.rightPane.denialsError).toBeNull();
+      expect(dashboard.rightPane.denialsLoading).toBe(false);
+      dashboard.handleInput("\x1b");
+      await waitFor(() => gates.length === 1);
+      gates.shift()!.resolve();
+      await waitFor(() => screen(dashboard).includes("1 denial(s)"));
+      expect(service.fetchAgentDenials).toHaveBeenCalledTimes(1);
+      expect(logReads(service)).toEqual(["agent-log size", "agent-log size"]);
+    });
+
+    test("INITIAL PROMPT's reads share the agent's queue: STATUS waits for a pending prompt read, and a refresh tick once the prompt is hidden reads nothing", async () => {
+      const { dashboard, service } = setupModes();
+      await settle();
+      // The prompt's refresh timer, held: its cancel leaves the tick callable.
+      const ticks: (() => void)[] = [];
+      (dashboard as any).remotePrompt.every = (_ms: number, tick: () => void) => {
+        ticks.push(tick);
+        return () => {};
+      };
+      const prompt = Promise.withResolvers<string>();
+      service.fetchAgentPrompt.mockImplementation(() => prompt.promise);
+      dashboard.jumpToMode("INITIAL PROMPT");
+      expect(service.fetchAgentPrompt).toHaveBeenCalledTimes(1);
+      // STATUS, shown while the prompt read is outstanding, waits for it.
+      dashboard.jumpToMode("STATUS");
+      await settle();
+      expect(service.fetchAgentStatus).not.toHaveBeenCalled();
+      expect(right(dashboard)).toBe("Loading status...");
+      prompt.resolve("the prompt");
+      await waitFor(() => right(dashboard) === "worker-abc ok");
+      expect(service.fetchAgentStatus).toHaveBeenCalledTimes(1);
+      // INITIAL PROMPT is hidden: a refresh tick starts no read.
+      expect(ticks).toHaveLength(1);
+      ticks[0]!();
+      await settle();
+      expect(service.fetchAgentPrompt).toHaveBeenCalledTimes(1);
+      // Shown again: the cached prompt at once, and a new read.
+      dashboard.jumpToMode("INITIAL PROMPT");
+      expect(right(dashboard)).toBe("Prompt: the prompt");
+      expect(service.fetchAgentPrompt).toHaveBeenCalledTimes(2);
+    });
+
+    test("a failed read shows its reason in red where the mode had nothing, keeps what it shows otherwise, and DIFF and STATUS keep the local error text", async () => {
+      const { dashboard, service, local } = setupModes();
+      await waitFor(() => right(dashboard) === "agent-log of worker-abc");
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 1, alerts: 0, denials: [denial(1)] }));
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("1 denial(s)"));
+      const disconnected = async (): Promise<never> => {
+        throw new Error("Machine is disconnected");
+      };
+      service.fetchAgentLog.mockImplementation(disconnected);
+      service.fetchAgentDenials.mockImplementation(disconnected);
+      service.fetchAgentDiffText.mockImplementation(disconnected);
+      service.fetchAgentStatus.mockImplementation(disconnected);
+      // Kept: DENIALS' list and AGENT LOG's lines.
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(screen(dashboard)).toContain("1 denial(s)");
+      dashboard.jumpToMode("AGENT LOG");
+      dashboard.handleInput(";");
+      await settle();
+      expect(service.fetchAgentLog.mock.calls.length).toBeGreaterThan(2);
+      dashboard.handleInput("l");
+      expect(right(dashboard)).toBe("agent-log of worker-abc");
+      // Nothing shown yet: the reason, in red.
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await waitFor(() => right(dashboard) === "Machine is disconnected");
+      expect(dashboard.rightPane.watchdogLogContent).toEqual([`${RED}Machine is disconnected${RESET}`]);
+      dashboard.handleInput("k");
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("Machine is disconnected"));
+      expect(dashboard.rightPane.denialsError).toEqual([`${RED}Machine is disconnected${RESET}`]);
+      // DIFF and STATUS: the local `Error loading …` text.
+      dashboard.handleInput("d");
+      await waitFor(() => screen(dashboard).includes("Error loading diff: Error: Machine is disconnected"));
+      dashboard.handleInput("g");
+      await waitFor(() => dashboard.rightPane.statusContent !== null);
+      expect(dashboard.rightPane.statusContent).toEqual(["Error loading status: Error: Machine is disconnected"]);
+    });
+
+    test("a read the agent's machine refuses as busy shows no error and caches nothing: DIFF and STATUS stay loading, a log and DENIALS keep what they show, and the next load reads and shows it", async () => {
+      const { dashboard, service, local } = setupModes();
+      await waitFor(() => right(dashboard) === "agent-log of worker-abc");
+      const busy = async (): Promise<never> => {
+        throw new PeerBusyReply("busy, try again");
+      };
+      const noError = () => {
+        expect(screen(dashboard)).not.toContain("busy");
+        expect(screen(dashboard)).not.toContain("Error loading");
+      };
+      // DIFF and STATUS: `Loading …`, nothing cached, and the next watcher update reads.
+      for (const [key, fetch, loading, shown] of [
+        ["d", service.fetchAgentDiffText, "Loading diff...", "+added by worker-abc"],
+        ["g", service.fetchAgentStatus, "Loading status...", "worker-abc ok"],
+      ] as const) {
+        fetch.mockImplementationOnce(busy);
+        dashboard.handleInput(key);
+        await waitFor(() => fetch.mock.calls.length === 1);
+        await settle();
+        expect(screen(dashboard)).toContain(loading);
+        noError();
+        watcherUpdate(dashboard, local);
+        await waitFor(() => screen(dashboard).includes(shown), { message: `${key}'s content after the busy read` });
+        expect(fetch).toHaveBeenCalledTimes(2);
+      }
+      expect(dashboard.rightPane.diffContent).not.toBeNull();
+
+      // A log: a busy first read shows `Loading …`; once it shows, a busy read keeps its lines; each next update reads.
+      service.fetchAgentLog.mockClear();
+      service.fetchAgentLog.mockImplementationOnce(busy);
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await settle();
+      expect(right(dashboard)).toBe("Loading watchdog.log...");
+      expect(dashboard.rightPane.tailLogFailures.has("WATCHDOG LOG")).toBe(false);
+      watcherUpdate(dashboard, local);
+      await waitFor(() => right(dashboard) === "watchdog-log of worker-abc");
+      service.fetchAgentLog.mockImplementationOnce(busy);
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(right(dashboard)).toBe("watchdog-log of worker-abc");
+      expect(dashboard.rightPane.tailLogFailures.has("WATCHDOG LOG")).toBe(false);
+      const before = logReads(service).length;
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(logReads(service).length).toBe(before + 1);
+
+      // DENIALS: the same, with no error list.
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 1, alerts: 0, denials: [denial(1)] }));
+      service.fetchAgentDenials.mockImplementationOnce(busy);
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => service.fetchAgentDenials.mock.calls.length === 1);
+      await settle();
+      expect(screen(dashboard)).toContain("Loading denials...");
+      expect(dashboard.rightPane.denialsError).toBeNull();
+      noError();
+      watcherUpdate(dashboard, local);
+      await waitFor(() => screen(dashboard).includes("1 denial(s)"));
+      expect(service.fetchAgentDenials).toHaveBeenCalledTimes(2);
+
+      // INITIAL PROMPT: a busy read shows nothing, and the next refresh tick reads and shows the prompt.
+      const ticks: (() => void)[] = [];
+      (dashboard as any).remotePrompt.every = (_ms: number, tick: () => void) => {
+        ticks.push(tick);
+        return () => {};
+      };
+      service.fetchAgentPrompt.mockImplementationOnce(busy);
+      dashboard.jumpToMode("INITIAL PROMPT");
+      await waitFor(() => service.fetchAgentPrompt.mock.calls.length === 1);
+      await settle();
+      expect(right(dashboard)).toBe("Loading prompt.txt...");
+      expect(ticks).toHaveLength(1);
+      ticks[0]!();
+      await waitFor(() => right(dashboard) === "Prompt: Prompt for worker-abc second line");
+      expect(service.fetchAgentPrompt).toHaveBeenCalledTimes(2);
+    });
+
+    test("a read that fails on the agent's machine, answered with an error reply, keeps a populated log and DENIALS, and shows the reply's reason in red in an empty one", async () => {
+      const { dashboard, service, local } = setupModes();
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 1, alerts: 0, denials: [denial(1)] }));
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await waitFor(() => right(dashboard) === "watchdog-log of worker-abc");
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("1 denial(s)"));
+      // The host's file reads fail (EACCES): its error reply carries the reason,
+      // which the dialer throws as a PeerErrorReply. Each file grew, so each mode reads again.
+      const reason = "EACCES: permission denied, open 'agent.log'";
+      service.fetchAgentLog.mockImplementation(async (_peerId, _repo, _id, _file, window) => {
+        if (window === null) return { size: 200, window: null };
+        throw new PeerErrorReply(reason);
+      });
+      service.fetchAgentDenials.mockImplementation(async () => {
+        throw new PeerErrorReply(reason);
+      });
+      // Kept: DENIALS' list, then WATCHDOG LOG's lines.
+      watcherUpdate(dashboard, local);
+      await waitFor(() => service.fetchAgentDenials.mock.calls.length === 2);
+      await settle();
+      expect(screen(dashboard)).toContain("1 denial(s)");
+      expect(dashboard.rightPane.denialsError).toBeNull();
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await waitFor(() => logReads(service).at(-1)?.startsWith("watchdog-log window ") === true);
+      await settle();
+      expect(right(dashboard)).toBe("watchdog-log of worker-abc");
+      // Nothing shown yet: the reply's reason, in red.
+      dashboard.jumpToMode("PROXY LOG");
+      await waitFor(() => right(dashboard) === reason);
+      expect(dashboard.rightPane.proxyLogContent).toEqual([`${RED}${reason}${RESET}`]);
+      dashboard.handleInput("k");
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes(reason));
+      expect(dashboard.rightPane.denialsError).toEqual([`${RED}${reason}${RESET}`]);
+    });
+
+    test("a first read that failed is read again once the link is back: leaving and returning shows each log and the denials", async () => {
+      const { dashboard, service } = setupModes();
+      await waitFor(() => right(dashboard) === "agent-log of worker-abc");
+      let linkUp = false;
+      service.fetchAgentLog.mockImplementation(async (_peerId, _repo, id, file, window) => {
+        if (!linkUp) throw new Error("Machine is disconnected");
+        return { size: 100, window: window && { lines: [`${file} of ${id}`], fileSize: 100, atTop: true, isPlaceholder: false, fileState: null } };
+      });
+      service.fetchAgentDenials.mockImplementation(async () => {
+        if (!linkUp) throw new Error("Machine is disconnected");
+        return { total: 1, alerts: 0, denials: [denial(1)] };
+      });
+      // The manager has loaded nothing yet, so each mode's first read fails and shows the reason.
+      dashboard.handleInput("k");
+      expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
+      await waitFor(() => right(dashboard) === "Machine is disconnected");
+      expect(dashboard.rightPane.tailLogFailures.has("AGENT LOG")).toBe(true);
+      for (const mode of ["WATCHDOG LOG", "PROXY LOG"] as const) {
+        dashboard.jumpToMode(mode);
+        await waitFor(() => right(dashboard) === "Machine is disconnected");
+      }
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("Machine is disconnected"));
+
+      // The link is back. Leaving each mode and returning reads it again and shows it.
+      linkUp = true;
+      for (const [mode, file] of [["AGENT LOG", "agent-log"], ["WATCHDOG LOG", "watchdog-log"], ["PROXY LOG", "proxy-log"]] as const) {
+        dashboard.jumpToMode("STATUS");
+        const before = logReads(service, "manager-def").length;
+        dashboard.jumpToMode(mode);
+        await waitFor(() => right(dashboard) === `${file} of manager-def`);
+        expect(logReads(service, "manager-def").slice(before)).toEqual([`${file} size`, expect.stringMatching(new RegExp(`^${file} window `))]);
+      }
+      expect(dashboard.rightPane.tailLogFailures.size).toBe(0);
+      dashboard.jumpToMode("STATUS");
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => screen(dashboard).includes("1 denial(s)"));
+      expect(dashboard.rightPane.denialsError).toBeNull();
+
+      // A log that loaded keeps AGENT LOG's rule: returning to it reads nothing.
+      const loaded = logReads(service, "manager-def").length;
+      dashboard.jumpToMode("AGENT LOG");
+      await settle();
+      expect(right(dashboard)).toBe("agent-log of manager-def");
+      expect(logReads(service, "manager-def")).toHaveLength(loaded);
+    });
+
+    test("the startup caller decision's denial is a failed read: shown in red, and as the local error text", async () => {
+      const { dashboard, service } = setupModes();
+      await settle();
+      const reason = "Only a human can start an agent on another machine";
+      // As PeerService.fetch…: the caller decision is applied first, and no request is sent.
+      const denied = async (): Promise<never> => {
+        throw new Error(service.remoteStartDenial!);
+      };
+      service.fetchAgentLog.mockImplementation(denied);
+      service.fetchAgentDiffText.mockImplementation(denied);
+      service.remoteStartDenial = reason;
+      dashboard.handleInput("k");
+      dashboard.handleInput("j");
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+      await waitFor(() => dashboard.rightPane.agentLogContent !== null);
+      expect(dashboard.rightPane.agentLogContent).toEqual([`${RED}${reason}${RESET}`]);
+      dashboard.handleInput("d");
+      await waitFor(() => screen(dashboard).includes(`Error loading diff: Error: ${reason}`));
+    });
+
+    test("ERRORS on a remote agent lists this dashboard's errors and orphans; c clears the errors and Enter offers to kill the orphan", () => {
+      const { dashboard, local } = setupModes();
+      dashboard.onUpdate([local], [makeFlatAgent(local)], [], ["ib-orphan-1"]);
+      dashboard.addError("disk full");
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+      dashboard.handleInput("e");
+      const text = screen(dashboard);
+      expect(text).toContain("2 error(s) — 'c' to clear, Enter to kill orphan");
+      expect(text).toContain("disk full");
+      expect(text).toContain("⚠ ib-orphan-1 (no matching agent)");
+      resetNotice(dashboard);
+      dashboard.handleInput("c");
+      expect(dashboard.notice).toBeNull();
+      expect(dashboard.rightPane.errors).toEqual([]);
+      expect(screen(dashboard)).not.toContain("disk full");
+      dashboard.handleInput("\r");
+      expect(assertDialog(dashboard.dialog, "confirm").prompt).toBe('Kill orphaned tmux session "ib-orphan-1"?');
+      expect(keyOf(dashboard)).toBe(WORKER_KEY);
+    });
+
+    test("no mode shows `Not available for remote agents` on a remote agent; a remote-only header keeps it", async () => {
+      const { dashboard } = setupModes();
+      for (const mode of PANE_MODES.filter((m) => m !== "REPO")) {
+        dashboard.jumpToMode(mode);
+        await settle();
+        const lines = dashboard.render(WIDTH);
+        // The right pane's wrapped text, and the whole screen for the full-width modes.
+        expect(paneText(lines, 1)).not.toContain(REMOTE_RIGHT_PANE_TEXT);
+        expect(stripAnsi(lines.join("\n"))).not.toContain(REMOTE_RIGHT_PANE_TEXT);
+      }
+      dashboard.jumpToMode("AGENT LOG");
+      selectByKey(dashboard, repoKey("other-repo"));
+      expect(right(dashboard)).toBe(REMOTE_RIGHT_PANE_TEXT);
+    });
+
+    test("a peer coordinator keeps its fixed view and reads no right-pane mode", async () => {
+      const { dashboard, service } = setupModes();
+      // The local coordinator's row: a peer coordinator's row shows with it.
+      const update = () => dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
+      update();
+      const [b] = links();
+      service.set({ peers: [{ ...b!, pairedAt: "x" }], links: [b!] });
+      selectByKey(dashboard, PEER_B + "/@system");
+      await settle();
+      for (const mock of [service.fetchAgentDiffText, service.fetchAgentStatus, service.fetchAgentLog, service.fetchAgentDenials]) mock.mockClear();
+      const mode = dashboard.currentMode;
+      for (const key of ["d", "g", "e", "p"]) {
+        resetNotice(dashboard);
+        dashboard.handleInput(key);
+        expect(dashboard.notice).toBe("view mode is fixed for remote coordinators");
+      }
+      dashboard.jumpToMode("DIFF");
+      update();
+      dashboard.handleInput(";");
+      await settle();
+      expect(dashboard.currentMode).toBe(mode);
+      expect(dashboard.paneReader).toBeNull();
+      const lines = dashboard.render(WIDTH);
+      expect(stripAnsi(lines[1]!)).toContain(" Laptop B/@system ");
+      expect(stripAnsi(lines[1]!)).toContain(" TMUX ");
+      expect(service.fetchAgentDiffText.mock.calls.length + service.fetchAgentStatus.mock.calls.length
+        + service.fetchAgentLog.mock.calls.length + service.fetchAgentDenials.mock.calls.length).toBe(0);
+    });
   });
 
   test("a remote-only header keeps the repo placeholder, and a stale agent shows its last contact", () => {
@@ -11472,7 +12941,9 @@ describe("Unified peer repos in the Agents tree", () => {
       for (const loader of loaders) expect(loader).not.toHaveBeenCalled();
       expect(triggeredWith.length).toBeGreaterThan(0);
       expect(triggeredWith.every((agent) => agent === null)).toBe(true);
-      expect(spawns).toEqual([]);
+      // The one local tmux call is the client check on this machine's own
+      // `ib-remote-…` session for the row (`C`), for [opened in terminal].
+      expect(spawns.filter((cmd) => !(cmd[1] === "list-clients" && cmd[3]?.startsWith("=ib-remote-")))).toEqual([]);
       expect(dashboard.rightPane.agent).toBeNull();
       expect(dashboard.tmuxPane.agent).toBeNull();
       expect(dashboard.infoPanel.agent).toBeNull();
@@ -11525,10 +12996,14 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("s");
     const send = assertDialog(dashboard.dialog, "textarea");
     expect(send.prompt).toBe("Send message to Laptop B/abc-nick:");
-    expect(send.sendAll).toBeUndefined();
-    expect(send.onSendEsc).toBeUndefined();
+    // Plan Phase 12: a remote agent's dialog has the `To:` field, on this agent.
+    expect(send.target).toMatchObject({ choice: "agent", open: false });
+    // [Send Esc] reaches the agent through its machine (SPEC §20.4 "Remote Esc").
+    expect(send.onSendEsc).toBeFunction();
     expect(dashboard.focusManager.subFocus).toBe("pane");
     for (const ch of "/compact") dashboard.handleInput(ch);
+    // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
+    dashboard.handleInput("\x1b[Z");
     dashboard.handleInput("\x1b[Z");
     expect(send.focusedButton).toBe("send");
     // Enter on [ Send ]; focus stays there for the retry.
@@ -11586,6 +13061,8 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("s");
     const send = assertDialog(dashboard.dialog, "textarea");
     for (const ch of "hello") dashboard.handleInput(ch);
+    // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
+    dashboard.handleInput("\x1b[Z");
     dashboard.handleInput("\x1b[Z");
     dashboard.handleInput("\r");
     await waitFor(() => service.sendRemoteMessage.mock.calls.length === 1);
@@ -11864,6 +13341,8 @@ describe("Unified peer repos in the Agents tree", () => {
       const send = assertDialog(dashboard.dialog, "textarea");
       const draft = `Read ${file}`;
       for (const ch of draft) dashboard.handleInput(ch);
+      // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
+      dashboard.handleInput("\x1b[Z");
       dashboard.handleInput("\x1b[Z");
       const submit = async () => {
         dashboard.handleInput("\r");
@@ -11915,6 +13394,8 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.handleInput("s");
       const send = assertDialog(dashboard.dialog, "textarea");
       for (const ch of `Read ${file}`) dashboard.handleInput(ch);
+      // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
+      dashboard.handleInput("\x1b[Z");
       dashboard.handleInput("\x1b[Z");
       dashboard.handleInput("\r");
       dashboard.handleInput("\x1b");
@@ -12123,6 +13604,390 @@ describe("Unified peer repos in the Agents tree", () => {
     await waitFor(() => dashboard.notice === "Sent to Laptop B/abc-nick");
   });
 
+  describe("the s dialog's fan-out (plan Phase 12)", () => {
+    afterEach(() => {
+      resetStagedSenderForTests();
+    });
+
+    interface ScriptedSend { peer: string; header: SendHeader; signal: AbortSignal; written(): void; resolve(): void }
+
+    /** Remote sends that wait for the test; an abort rejects one, with SEND_UNKNOWN once it is written, as requestSend does. */
+    function scriptSends(service: FakePeerService): ScriptedSend[] {
+      const calls: ScriptedSend[] = [];
+      service.sendRemoteMessage.mockImplementation((peer, header, _source, transfer) => {
+        const reply = Promise.withResolvers<string>();
+        const signal = transfer!.signal!;
+        let sent = false;
+        signal.addEventListener("abort", () => reply.reject(sent ? new Error(SEND_UNKNOWN) : signal.reason), { once: true });
+        calls.push({ peer, header, signal, written: () => { sent = true; transfer?.onSent?.(); }, resolve: () => reply.resolve(header.id) });
+        return reply.promise;
+      });
+      return calls;
+    }
+
+    /** `s` on the selected row, Ctrl-A `cycles` times (this agent → all → local → remote), then Send `text`. */
+    function fanOut(dashboard: DashboardComponent, cycles: number, text: string) {
+      dashboard.handleInput("s");
+      const send = assertDialog(dashboard.dialog, "textarea");
+      for (let i = 0; i < cycles; i++) dashboard.handleInput("\x01");
+      send.onSubmit(text);
+      return send;
+    }
+
+    const header = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH)[0]!);
+
+    test("from a local row: one pending entry, k/N, no single-send entries, and Esc on any row cancels the unwritten remainder", async () => {
+      const { dashboard, service, local } = setup();
+      setStagedSenderForTests(async () => ({ ok: true, exitCode: 0, stdout: "", stderr: "" }));
+      const calls = scriptSends(service);
+      expect(dashboard.agentTree.selectedAgent).toBe(local);
+      const send = fanOut(dashboard, 1, "hello all");
+      expect(send.target!.choice).toBe("all");
+      // Laptop B's three non-stopped agents, one at a time; Laptop C is offline.
+      await waitFor(() => calls.length === 1, { message: "the first remote send" });
+      expect(dashboard.dialog).toBeNull();
+      await waitFor(() => header(dashboard).startsWith("ib — sending to 4 agents… 1/4  Esc: cancel"), { message: "the entry after the local send" });
+      expect(header(dashboard)).not.toContain("sending to Laptop B/");
+      // In tree order: worker-abc's manager first.
+      expect(calls[0]!.header).toMatchObject({ message: "hello all", target: { kind: "agent", repo: "itsybitsy", agent: "manager-def" } });
+
+      // Esc on another row: the in-flight one is aborted and the queued ones never start.
+      selectByKey(dashboard, agentKey(PEER_B, "other-repo", "agent-1"));
+      dashboard.handleInput("\x1b");
+      expect(calls[0]!.signal.aborted).toBe(true);
+      await waitFor(() => dashboard.notice === "Sent to 1 agents (1 local, 0 remote), 3 cancelled", { message: "the fan-out's notice" });
+      expect(calls.length).toBe(1);
+      expect(header(dashboard)).not.toContain("sending to");
+      // Cancelled recipients bring the dialog back with its draft's choice.
+      expect(dashboard.dialog).toBe(send);
+      expect(send.target!.choice).toBe("all");
+    });
+
+    test("from a remote row: after a write Esc cancels only the rest, then says it is waiting for the peer", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      selectByKey(dashboard, WORKER_KEY);
+      fanOut(dashboard, 3, "hello remote");
+      await waitFor(() => calls.length === 1, { message: "the first remote send" });
+      calls[0]!.written();
+      expect(header(dashboard)).toStartWith("ib — sending to 3 agents… 0/3  Esc: cancel");
+      dashboard.handleInput("\x1b");
+      expect(calls[0]!.signal.aborted).toBe(false);
+      // Nothing left to cancel: the hint goes, and Esc says why.
+      expect(header(dashboard)).toStartWith("ib — sending to 3 agents… 2/3");
+      expect(header(dashboard)).not.toContain("Esc: cancel");
+      dashboard.handleInput("\x1b");
+      expect(dashboard.notice).toBe("Cannot cancel: waiting for Laptop B to confirm");
+      calls[0]!.resolve();
+      await waitFor(() => dashboard.notice === "Sent to 1 agents (0 local, 1 remote), 2 cancelled", { message: "the fan-out's notice" });
+      expect(calls.length).toBe(1);
+    });
+
+    test("Esc order: a selected receipt, then a single send for the selected row, then the newest fan-out", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      fanOut(dashboard, 3, "fan");
+      await waitFor(() => calls.length === 1, { message: "the fan-out's first send" });
+      selectByKey(dashboard, WORKER_KEY);
+      dashboard.handleInput("s");
+      assertDialog(dashboard.dialog, "textarea").onSubmit("single");
+      await waitFor(() => calls.length === 2, { message: "the single send" });
+      const [fan, single] = calls as [ScriptedSend, ScriptedSend];
+      expect(single.header.message).toBe("single");
+      service.set({ incoming: [{ id: "first", label: "Laptop → worker", bytes: 3, total: 12 }] });
+      // The fan-out's entry keeps its hint off while Esc would reach the single send.
+      expect(header(dashboard)).toContain("sending to 3 agents… 0/3");
+      expect(header(dashboard).match(/Esc: cancel/g)).toHaveLength(1);
+
+      dashboard.handleInput("\x14");
+      dashboard.handleInput("\x1b");
+      expect(service.cancelReceipt.mock.calls).toEqual([["first"]]);
+      expect([fan.signal.aborted, single.signal.aborted]).toEqual([false, false]);
+      service.set({ incoming: [] });
+
+      dashboard.handleInput("\x1b");
+      expect([fan.signal.aborted, single.signal.aborted]).toEqual([false, true]);
+      // The cancelled single send brings back its own dialog; close it.
+      await waitFor(() => dashboard.dialog !== null, { message: "the single send's dialog back" });
+      dashboard.closeDialog();
+
+      dashboard.handleInput("\x1b");
+      expect(fan.signal.aborted).toBe(true);
+      await waitFor(() => dashboard.notice === "Sent to 0 agents (0 local, 0 remote), 3 cancelled", { message: "the fan-out's notice" });
+    });
+
+    /** Laptop B with every agent but worker-abc stopped, so a fan-out to remote agents reaches it alone. */
+    function onlyWorker(service: FakePeerService) {
+      const [b, ...rest] = links();
+      service.set({ links: [{ ...b!, agents: b!.agents!.map(agent => agent.id === "worker-abc" ? agent : { ...agent, state: "stopped" }) }, ...rest] });
+    }
+
+    test("Esc acts on the newest fan-out only: one waiting for its peer says so, and an older one keeps its recipients", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      // The older fan-out: Laptop B's three agents, one at a time; the first is in flight, unwritten.
+      fanOut(dashboard, 3, "older");
+      await waitFor(() => calls.length === 1, { message: "the older fan-out's first send" });
+      // The newest reaches worker-abc alone, and its one request is written.
+      onlyWorker(service);
+      fanOut(dashboard, 3, "newest");
+      await waitFor(() => calls.length === 2, { message: "the newest fan-out's send" });
+      const [older, newest] = calls as [ScriptedSend, ScriptedSend];
+      expect([older.header.message, newest.header.message]).toEqual(["older", "newest"]);
+      newest.written();
+      // Esc would reach neither's unwritten remainder: no hint on either entry.
+      expect(header(dashboard)).toContain("sending to 3 agents… 0/3");
+      expect(header(dashboard)).toContain("sending to 1 agents… 0/1");
+      expect(header(dashboard)).not.toContain("Esc: cancel");
+      dashboard.handleInput("\x1b");
+      expect(dashboard.notice).toBe("Cannot cancel: waiting for Laptop B to confirm");
+      expect(older.signal.aborted).toBe(false);
+
+      // Once the newest is done, the older one is the newest, still cancellable.
+      newest.resolve();
+      await waitFor(() => header(dashboard).includes("sending to 3 agents… 0/3  Esc: cancel") && !header(dashboard).includes("sending to 1 agents"),
+        { message: "the older fan-out alone, with its hint" });
+      expect(dashboard.notice).toBe("Sent to 1 agents (0 local, 1 remote)");
+      dashboard.handleInput("\x1b");
+      expect(older.signal.aborted).toBe(true);
+      await waitFor(() => dashboard.notice === "Sent to 0 agents (0 local, 0 remote), 3 cancelled", { message: "the older fan-out's notice" });
+      expect(calls.length).toBe(2);
+    });
+
+    test("Esc cancels the newest fan-out's unwritten remainder, not an older one waiting for its peer", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      // The older fan-out reaches worker-abc alone, and its request is written.
+      onlyWorker(service);
+      fanOut(dashboard, 3, "older");
+      await waitFor(() => calls.length === 1, { message: "the older fan-out's send" });
+      calls[0]!.written();
+      // The newest: Laptop B's three agents again; the first is in flight, unwritten.
+      service.set({ links: links() });
+      fanOut(dashboard, 3, "newest");
+      await waitFor(() => calls.length === 2, { message: "the newest fan-out's first send" });
+      const [older, newest] = calls as [ScriptedSend, ScriptedSend];
+      expect(header(dashboard)).toContain("sending to 3 agents… 0/3  Esc: cancel");
+      expect(header(dashboard).match(/Esc: cancel/g)).toHaveLength(1);
+      dashboard.handleInput("\x1b");
+      expect([older.signal.aborted, newest.signal.aborted]).toEqual([false, true]);
+      await waitFor(() => dashboard.notice === "Sent to 0 agents (0 local, 0 remote), 3 cancelled", { message: "the newest fan-out's notice" });
+      // Its cancelled recipients bring its dialog back; close it. Esc then reaches the older one, which is written.
+      await waitFor(() => dashboard.dialog !== null && !header(dashboard).includes("sending to 3 agents"), { message: "the newest fan-out's dialog back" });
+      dashboard.closeDialog();
+      dashboard.handleInput("\x1b");
+      expect(dashboard.notice).toBe("Cannot cancel: waiting for Laptop B to confirm");
+      expect(older.signal.aborted).toBe(false);
+      older.resolve();
+      await waitFor(() => dashboard.notice === "Sent to 1 agents (0 local, 1 remote)", { message: "the older fan-out's notice" });
+    });
+
+    test("Esc acts on no fan-out while the newest has only a local send in flight", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      const held = Promise.withResolvers<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>();
+      const sent: string[] = [];
+      setStagedSenderForTests(async (agent) => { sent.push(agent.id); return held.promise; });
+      // The older fan-out: Laptop B's three agents; the first is in flight, unwritten.
+      fanOut(dashboard, 3, "older");
+      await waitFor(() => calls.length === 1, { message: "the older fan-out's first send" });
+      // The newest: this machine's agent-1 and worker-abc; worker-abc accepts, agent-1's send is held.
+      onlyWorker(service);
+      fanOut(dashboard, 1, "newest");
+      await waitFor(() => calls.length === 2 && sent.length === 1, { message: "the newest fan-out's sends" });
+      calls[1]!.resolve();
+      await waitFor(() => header(dashboard).includes("sending to 2 agents… 1/2"), { message: "the newest fan-out's progress" });
+      expect(header(dashboard)).not.toContain("Esc: cancel");
+      const before = dashboard.notice;
+      dashboard.handleInput("\x1b");
+      expect(calls[0]!.signal.aborted).toBe(false);
+      expect(dashboard.notice).toBe(before);
+
+      held.resolve({ ok: true, exitCode: 0, stdout: "", stderr: "" });
+      await waitFor(() => header(dashboard).includes("sending to 3 agents… 0/3  Esc: cancel") && !header(dashboard).includes("sending to 2 agents"),
+        { message: "the older fan-out alone, with its hint" });
+      expect(dashboard.notice).toBe("Sent to 2 agents (1 local, 1 remote)");
+      dashboard.handleInput("\x1b");
+      expect(calls[0]!.signal.aborted).toBe(true);
+      await waitFor(() => dashboard.notice === "Sent to 0 agents (0 local, 0 remote), 3 cancelled", { message: "the older fan-out's notice" });
+    });
+
+    test("shutdown stops a pending fan-out, written sends included, and waits for it", async () => {
+      const { dashboard, service } = setup();
+      const calls = scriptSends(service);
+      selectByKey(dashboard, WORKER_KEY);
+      fanOut(dashboard, 3, "bye");
+      await waitFor(() => calls.length === 1, { message: "the first remote send" });
+      calls[0]!.written();
+      await dashboard.stopRemoteSends();
+      expect(calls[0]!.signal.aborted).toBe(true);
+      expect(calls.length).toBe(1);
+      expect(header(dashboard)).not.toContain("sending to");
+      expect(dashboard.notice).toBe("Sent to 0 agents (0 local, 0 remote), 2 cancelled, 1 unknown — check Laptop B/itsybitsy/manager-def…");
+    });
+
+    /** Let pending callbacks run: a held promise stays held, anything else gets to settle. */
+    const turns = async (n = 5) => { for (let i = 0; i < n; i++) await new Promise<void>((resolve) => setImmediate(resolve)); };
+
+    /** Start `stopRemoteSends()` and report whether it has resolved. */
+    function startStopping(dashboard: DashboardComponent) {
+      let resolved = false;
+      const done = dashboard.stopRemoteSends().then(() => { resolved = true; });
+      return { done, resolved: () => resolved };
+    }
+
+    test("shutdown during the attachment search waits for it, and nobody is sent to after it", async () => {
+      const { dashboard, service } = setup();
+      const sent: string[] = [];
+      setStagedSenderForTests(async (agent) => { sent.push(agent.id); return { ok: true, exitCode: 0, stdout: "", stderr: "" }; });
+      const calls = scriptSends(service);
+      const search = Promise.withResolvers<Awaited<ReturnType<typeof dashboardAttachments.peerAttachmentCandidates>>>();
+      const held = spyOn(dashboardAttachments, "peerAttachmentCandidates").mockImplementation(() => search.promise);
+      try {
+        const send = fanOut(dashboard, 1, "hello all");
+        await waitFor(() => held.mock.calls.length === 1, { message: "the candidate search" });
+        // Not shown yet: the frozen dialog is still open.
+        expect(dashboard.dialog).toBe(send);
+        expect(header(dashboard)).not.toContain("sending to");
+        const stopping = startStopping(dashboard);
+        await turns();
+        expect(stopping.resolved()).toBe(false);
+        search.resolve({ candidates: [], noPassthrough: false });
+        await stopping.done;
+        expect({ local: sent, remote: calls.length }).toEqual({ local: [], remote: 0 });
+        await turns();
+        expect({ local: sent, remote: calls.length }).toEqual({ local: [], remote: 0 });
+        expect(header(dashboard)).not.toContain("sending to");
+      } finally {
+        held.mockRestore();
+      }
+    });
+
+    test("shutdown with the picker open closes it, and nobody is sent to", async () => {
+      const dir = await mkdtemp(join(tmpdir(), "dash-fanout-"));
+      try {
+        const file = join(dir, "notes.txt");
+        await Bun.write(file, "notes");
+        const { dashboard, service } = setup();
+        const calls = scriptSends(service);
+        fanOut(dashboard, 3, `see ${file}`);
+        await waitFor(() => dashboard.dialog?.type === "multi-select", { message: "the picker" });
+        expect(assertDialog(dashboard.dialog, "multi-select").prompt).toBe("Send as attachments to 3 remote agents (0 bytes):");
+        await dashboard.stopRemoteSends();
+        expect(dashboard.dialog?.type).not.toBe("multi-select");
+        await turns();
+        expect(calls.length).toBe(0);
+        expect(header(dashboard)).not.toContain("sending to");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
+
+    test("shutdown during a local-only fan-out waits for the local send in flight and starts no other", async () => {
+      const { dashboard, local } = setup();
+      const others = ["agent-2", "agent-3"].map((id) => makeAgent(id, "/repos/local"));
+      dashboard.onUpdate([local, ...others], [local, ...others].map((agent) => makeFlatAgent(agent)), []);
+      expect(dashboard.agentTree.selectedAgent).toBe(local);
+      const first = Promise.withResolvers<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>();
+      const sent: string[] = [];
+      setStagedSenderForTests(async (agent) => {
+        sent.push(agent.id);
+        return agent.id === local.id ? first.promise : { ok: true, exitCode: 0, stdout: "", stderr: "" };
+      });
+      const send = fanOut(dashboard, 2, "hold on");
+      expect(send.target!.choice).toBe("local");
+      await waitFor(() => sent.length === 1, { message: "the first local send" });
+      const stopping = startStopping(dashboard);
+      await turns();
+      expect(stopping.resolved()).toBe(false);
+      first.resolve({ ok: true, exitCode: 0, stdout: "", stderr: "" });
+      await stopping.done;
+      expect(sent).toEqual([local.id]);
+      expect(dashboard.notice).toBe("Sent to 1 agents (1 local, 0 remote), 2 cancelled");
+      await turns();
+      expect(sent).toEqual([local.id]);
+    });
+
+    test("quit returns at the 2 s bound while a fan-out's local send is held, and the next startup removes the staging it left", async () => {
+      const { PeerService, defaultPeerServiceDeps } = await import("../peers/service");
+      const owners = await import("../peers/transfer-owner");
+      const { processStartEpochSecondsCtx } = await import("../agents");
+      const root = await mkdtemp(join(tmpdir(), "dash-fanout-quit-"));
+      setUserHome(root);
+      const restoreTemp = useAttachmentTemp(root);
+      processStartEpochSecondsCtx.set(() => 123);
+      const create = owners.makeOutgoingDirectory;
+      let staged = "";
+      const make = spyOn(owners, "makeOutgoingDirectory").mockImplementation(async () => staged = await create(join(root, "staging")));
+      const delivery = Promise.withResolvers<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>();
+      // The next ib watch's peer service: its startup runs the real transfer recovery over the same root.
+      const next = new PeerService({
+        ...defaultPeerServiceDeps("local", () => {}, () => ({ agents: [], repos: [], coordinator: null, questions: [] }), () => {}, null, join(root, "staging")),
+        readPeers: async () => [],
+      });
+      const copies = async () => (await readdir(root)).filter(name => name.startsWith("itsybitsy-attachments-"));
+      try {
+        await Bun.write(join(root, ".itsybitsy/machine-name"), "local");
+        const file = join(root, "notes.txt");
+        await Bun.write(file, "notes");
+        const { dashboard, service, local } = setup();
+        const calls = scriptSends(service);
+        // A local send in flight cannot be aborted: held, it keeps the fan-out going past the bound.
+        const sent: string[] = [];
+        setStagedSenderForTests(async (agent) => { sent.push(agent.id); return delivery.promise; });
+        selectByKey(dashboard, WORKER_KEY);
+        const send = fanOut(dashboard, 1, `see ${file}`);
+        expect(send.target!.choice).toBe("all");
+        await waitFor(() => dashboard.dialog?.type === "multi-select", { message: "the picker" });
+        dashboard.handleInput(" ");
+        dashboard.handleInput("\r");
+        await waitFor(() => calls.length === 1 && sent.length === 1, { message: "the first remote send and the local send" });
+        const [copy] = await copies();
+        expect(copy).toBeDefined();
+        expect(await Bun.file(join(staged, "owner.json")).json()).toEqual({ pid: process.pid, start: 123 });
+
+        const bounds: number[] = [];
+        let expire = () => {};
+        let returned = false;
+        const quitting = dashboard.shutdownPeerTransfers({ shutdown: async () => {} }, (ms, fn) => {
+          bounds.push(ms);
+          expire = fn;
+          return () => {};
+        }).then(() => { returned = true; });
+        await turns();
+        // Stopped: the remote send in flight is aborted; the held local send keeps the quit waiting.
+        expect(bounds).toEqual([2000]);
+        expect(calls[0]!.signal.aborted).toBe(true);
+        expect(returned).toBe(false);
+        expire();
+        await quitting;
+        // No recipient started after the stop: Laptop B's two queued agents never did.
+        expect({ remote: calls.length, local: sent }).toEqual({ remote: 1, local: [local.id] });
+        // Its cleanup has not run: the staging this process owns and the local copy are both still there.
+        expect(await Bun.file(join(staged, "owner.json")).json()).toEqual({ pid: process.pid, start: 123 });
+        expect(await copies()).toEqual([copy!]);
+
+        // The next startup, once the PID names a process with another start time (ib watch exited, the PID was reused).
+        processStartEpochSecondsCtx.set(() => 124);
+        await next.bootIfPaired();
+        expect(await readdir(join(root, "staging", "outgoing"))).toEqual([]);
+        // No sweep reads the local copy: it is left to OS cleanup.
+        expect(await copies()).toEqual([copy!]);
+
+        // Settle the held send. In this process the fan-out then ends, and it removes the copy no local agent accepted.
+        delivery.resolve({ ok: false, exitCode: 1, stdout: "", stderr: "" });
+        await waitFor(() => dashboard.notice === "Sent to 0 agents (0 local, 0 remote), 1 failed, 3 cancelled", { message: "the fan-out's notice" });
+        expect(await copies()).toEqual([]);
+        expect(calls.length).toBe(1);
+      } finally {
+        delivery.resolve({ ok: false, exitCode: 1, stdout: "", stderr: "" });
+        await next.shutdown();
+        make.mockRestore(); restoreTemp(); processStartEpochSecondsCtx.reset(); resetUserHome();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  });
+
   test("incoming notices and overlapping completions leave each pending send visible", async () => {
     const { dashboard, service } = setup();
     dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
@@ -12309,8 +14174,8 @@ describe("Unified peer repos in the Agents tree", () => {
 
     // A remote coordinator stays read-only.
     const row = dashboard.agentTree.selectedRemote!;
-    expect(isRemoteAllowedKey("b", row)).toBe(true);
-    expect(row.kind === "remote-agent" && isRemoteAllowedKey("b", { ...row, remote: { ...row.remote, agentType: "repo-coordinator" } })).toBe(false);
+    expect(rowAllowsKey(dashboard, "b")).toBe(true);
+    expect(row.kind === "remote-agent" && rowAllowsKey(dashboard, "b", remoteAgentHandle(dashboard, { ...row, remote: { ...row.remote, agentType: "repo-coordinator" } }))).toBe(false);
   });
 
   test("P on a remote agent its peer reports stopped is refused without asking the peer", () => {
@@ -12594,9 +14459,9 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.repos = [{ name: "ITSYBITSY", path: "/local/app" }];
     dashboard.handleInput("o");
     await waitFor(() => dashboard.notice === "No changes to show — diff is empty");
-    expect(service.fetchAgentDiff.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
+    expect(service.fetchAgentDiff.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc", "main"]]);
     selectByKey(dashboard, repoKey("other-repo"));
-    expect(dashboard.refuseOnRemoteRow("o")).toBe(true);
+    expect(dashboard.refuseKey("o")).toBe(true);
   });
 
   test("remote o passes the merge base to the tool and retains its fresh checkout after the launcher exits", async () => {
@@ -12616,7 +14481,7 @@ describe("Unified peer repos in the Agents tree", () => {
       await Bun.write(join(repo, "tracked"), "after\n");
       const patch = (await Bun.$`git diff --binary HEAD`.cwd(repo).quiet()).stdout;
       await Bun.$`git restore tracked`.cwd(repo).quiet();
-      service.fetchAgentDiff.mockResolvedValue({ base, patch });
+      service.fetchAgentDiff.mockResolvedValue({ base, patch, manager: null });
       dashboard.repos = [{ name: "itsybitsy", path: repo }];
       const tool = join(root, "tool");
       await writeFile(tool, '#!/bin/bash\nprintf "%s\\n" "$1" > ../launched\n', { mode: 0o700 });
@@ -12639,6 +14504,79 @@ describe("Unified peer repos in the Agents tree", () => {
     }
   });
 
+  test("O asks for the manager base under o's checks, and shows the agent machine's refusal or busy reply as its notice", async () => {
+    const { dashboard, service } = setup();
+    selectByKey(dashboard, WORKER_KEY);
+    dashboard.diffTool = undefined;
+    dashboard.handleInput("O");
+    expect(dashboard.notice).toContain("No diff tool configured");
+    dashboard.diffTool = "diff-tool";
+    service.remoteStartDenial = "Human caller required";
+    dashboard.handleInput("O");
+    expect(dashboard.notice).toBe("Human caller required");
+    service.remoteStartDenial = null;
+    dashboard.handleInput("O");
+    expect(dashboard.notice).toBe("Open diff needs itsybitsy on this machine");
+    expect(service.fetchAgentDiff).not.toHaveBeenCalled();
+    dashboard.repos = [{ name: "ITSYBITSY", path: "/local/app" }];
+    service.fetchAgentDiff.mockRejectedValueOnce(new PeerErrorReply("Manager branch agent/manager-def not found — manager may have been merged or retired"));
+    dashboard.handleInput("O");
+    await waitFor(() => dashboard.notice === "Manager branch agent/manager-def not found — manager may have been merged or retired" && !agentActions.getDiffToolLaunching());
+    service.fetchAgentDiff.mockRejectedValueOnce(new PeerBusyReply("busy, try again"));
+    dashboard.handleInput("O");
+    await waitFor(() => dashboard.notice === "busy, try again" && !agentActions.getDiffToolLaunching());
+    expect(service.fetchAgentDiff.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc", "manager"], [PEER_B, "itsybitsy", "worker-abc", "manager"]]);
+    selectByKey(dashboard, repoKey("other-repo"));
+    expect(dashboard.refuseKey("O")).toBe(true);
+  });
+
+  test("remote O passes the manager's branch to the tool, in a fresh checkout that has the agent machine's tip", async () => {
+    const { dashboard, service } = setup();
+    selectByKey(dashboard, WORKER_KEY);
+    const root = await mkdtemp(join(tmpdir(), "remote-tool-"));
+    const staging = join(root, "staging");
+    const stage = spyOn(runtimeNames, "transferStagingRoot").mockReturnValue(staging);
+    try {
+      const repo = join(root, "local");
+      await mkdir(repo);
+      await Bun.$`git init -qb main`.cwd(repo).quiet();
+      await Bun.write(join(repo, "tracked"), "before\n");
+      await Bun.$`git add tracked`.cwd(repo).quiet();
+      await Bun.$`git -c user.name=test -c user.email=test@example.org commit -qm base`.cwd(repo).quiet();
+      const base = (await Bun.$`git rev-parse HEAD`.cwd(repo).text()).trim();
+      // What the agent's machine sends: the patches from the merge base to its manager's tip and to its worktree.
+      await Bun.write(join(repo, "tracked"), "the manager's tip\n");
+      const managerPatch = (await Bun.$`git diff --binary HEAD`.cwd(repo).quiet()).stdout;
+      await Bun.write(join(repo, "tracked"), "the worker's edit\n");
+      const patch = (await Bun.$`git diff --binary HEAD`.cwd(repo).quiet()).stdout;
+      await Bun.$`git restore tracked`.cwd(repo).quiet();
+      service.fetchAgentDiff.mockResolvedValue({ base, patch, manager: { ref: "agent/manager-def", patch: managerPatch } });
+      dashboard.repos = [{ name: "itsybitsy", path: repo }];
+      const tool = join(root, "tool");
+      await writeFile(tool, '#!/bin/bash\nprintf "%s\\n" "$1" > ../launched\n', { mode: 0o700 });
+      dashboard.diffTool = tool;
+      dashboard.handleInput("O");
+      // The local O's notice, naming the manager's branch as the agent's machine does.
+      await waitFor(() => dashboard.notice === `Opened diff vs agent/manager-def in ${tool}` && !agentActions.getDiffToolLaunching());
+      expect(service.fetchAgentDiff.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc", "manager"]]);
+      const [name] = await readdir(join(staging, "diffs"));
+      const dir = join(staging, "diffs", name!);
+      await waitFor(() => agentActions.getActiveDiffProc() === null);
+      expect((await Bun.file(join(dir, "launched")).text()).trim()).toBe("agent/manager-def");
+      expect(await Bun.file(join(dir, "repo/tracked")).text()).toBe("the worker's edit\n");
+      expect(await Bun.$`git show agent/manager-def:tracked`.cwd(join(dir, "repo")).text()).toBe("the manager's tip\n");
+      // This machine's repo is untouched: no manager branch, its file as it was.
+      expect((await Bun.$`git branch --list agent/manager-def`.cwd(repo).text()).trim()).toBe("");
+      expect(await Bun.file(join(repo, "tracked")).text()).toBe("before\n");
+    } finally {
+      const active = agentActions.getActiveDiffProc();
+      agentActions.killActiveDiffProc();
+      await active?.proc.exited;
+      stage.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   test("the guard refuses action keys on a remote row with the notice, and none of their handlers run", () => {
     const { dashboard } = setup();
     selectByKey(dashboard, WORKER_KEY);
@@ -12647,7 +14585,10 @@ describe("Unified peer repos in the Agents tree", () => {
       .filter((name) => typeof (agentActions as Record<string, unknown>)[name] === "function")
       .map((name) => spyOn(agentActions as Record<string, any>, name).mockImplementation(() => undefined));
     try {
-      for (const key of ["c", "t", "!", "S", "O", "N"]) {
+      // `c` left this list in plan Phase 8: on a remote agent it is ERRORS' "clear errors" key, as on a local one.
+      // `!`, `N`, `O` and `S` left it in plan Phase 10 (`O` diffs a remote agent against its manager's branch,
+      // `S` saves a snapshot on its machine); `w` and `G` open this machine's files and stay local.
+      for (const key of ["t", "w", "G"]) {
         resetNotice(dashboard);
         dashboard.handleInput(key);
         expect(dashboard.notice).toBe(REMOTE_READ_ONLY_NOTICE);
@@ -13144,11 +15085,12 @@ describe("Unified peer repos in the Agents tree", () => {
     const { dashboard, local } = setup();
     const clone = spyOn(agentActions, "handleCloneHere");
     try {
-      // A remote agent row: refused by the guard.
+      // A remote agent row: c is ERRORS' "clear errors" key, as on a local row
+      // (plan Phase 8), so outside ERRORS it does nothing.
       selectByKey(dashboard, WORKER_KEY);
       resetNotice(dashboard);
       dashboard.handleInput("c");
-      expect(dashboard.notice).toBe(REMOTE_READ_ONLY_NOTICE);
+      expect(dashboard.notice).toBeNull();
       expect(clone).not.toHaveBeenCalled();
 
       // A remote-only header whose peer reports no remote.
@@ -13436,8 +15378,7 @@ describe("Unified peer repos in the Agents tree", () => {
       .filter((name) => typeof (agentActions as Record<string, unknown>)[name] === "function")
       .map((name) => spyOn(agentActions as Record<string, any>, name).mockImplementation(() => undefined));
     try {
-      const header = dashboard.agentTree.selectedRemote!;
-      for (const k of Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)).filter((k) => k !== "c" && !isRemoteAllowedKey(k, header))) {
+      for (const k of Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)).filter((k) => k !== "c" && !rowAllowsKey(dashboard, k))) {
         resetNotice(dashboard);
         dashboard.handleInput(k);
         expect(dashboard.notice).toBe(REMOTE_READ_ONLY_NOTICE);
@@ -13463,7 +15404,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("j");
     expect(keyOf(dashboard)).toBe(beta);
     expect(dashboard.infoPanel.remote).toMatchObject({ kind: "remote-agent", remote: { repoPath: "/remote/beta", state: "waiting" } });
-    expect(treeRows(dashboard).filter((r) => r.includes("\x1b[7m")).map((r) => stripAnsi(r).trim())).toEqual([expect.stringMatching(/^└── ⚙ dup +waiting$/)]);
+    expect(treeRows(dashboard).filter((r) => r.includes("\x1b[7m")).map((r) => stripAnsi(r).trim())).toEqual([expect.stringMatching(/^└── ⚙ dup +waiting +\d+s$/)]);
     dashboard.handleInput("j");
     dashboard.handleInput("j");
     expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "gamma", "after"));
@@ -13477,7 +15418,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("3");
     expect(treeRows(dashboard).map((r) => stripAnsi(r).trim()).filter((r) => /▾|└──/.test(r))).toEqual([
       "▾ beta",
-      expect.stringMatching(/^└── ⚙ dup +waiting$/),
+      expect.stringMatching(/^└── ⚙ dup +waiting +\d+s$/),
     ]);
   });
 
@@ -13506,20 +15447,24 @@ describe("Unified peer repos in the Agents tree", () => {
 
     selectByKey(dashboard, WORKER_KEY);
     const text = footer();
-    const shown = [";/l: scroll", "j/k: select", "J/K: repo", "p/n: pane", "1/2/3: tab", "V: filter", "[ ] { }: resize", "@: jump", "/: commands", "?: help", "I: peers tab", "C: terminal"];
+    const shown = [";/l: scroll", "j/k: select", "J/K: repo", "p/n: pane", "@: jump", "/: commands", "?: help"];
     for (const hint of shown) expect(text).toContain(hint);
     // Nothing is cut at the narrowest width the dashboard draws.
     const narrow = ((dashboard as any).statusBar.render(MIN_TERMINAL_WIDTH) as string[]).map(stripAnsi).join("\n");
-    for (const hint of ["C: terminal", ".: favorite", "s: send"]) expect(narrow).toContain(hint);
+    for (const hint of ["s: send", "x: retire"]) expect(narrow).toContain(hint);
     expect(text).toContain("s: send");
-    for (const hint of [".: favorite", "o: diff", "m: merge", "x: retire", "R/P: resume/pause", "q: questions"]) expect(text).toContain(hint);
-    // The global dialogs come last on the row, after the row's own actions.
+    for (const hint of ["m: merge", "x: retire", "q: questions"]) expect(text).toContain(hint);
+    // The remote footer is the local footer filtered by capability, in the
+    // local order. The keys the local footer does not list stay in `?` help.
     const wide = ((dashboard as any).statusBar.render(240) as string[]).map(stripAnsi).join("\n");
-    expect(wide).toMatch(/\.: favorite +a: new agent +h: setup/);
-    // A global hint that does not fit whole is left out, never cut in half.
+    expect(wide).toMatch(/a: new agent +\?: help +h: setup +x: retire/);
+    for (const hint of ["1/2/3: tab", "V: filter", "[ ] { }: resize", "I: peers tab", "C: terminal", "o: diff", "R/P: resume/pause", ".: favorite"]) {
+      expect(wide).not.toContain(hint);
+    }
+    // The row ends with the row's own action, as a local agent's does.
     for (const cols of [MIN_TERMINAL_WIDTH, 150, 158]) {
       const row2 = stripAnsi(((dashboard as any).statusBar.render(cols) as string[])[1]!).trimEnd();
-      expect(row2).toMatch(/(\.: favorite|a: new agent|h: setup)$/);
+      expect(row2).toMatch(/x: retire$/);
     }
     // Nor does one push the version on the right out of the row.
     (dashboard as any).statusBar.version = "0.1.0";
@@ -13538,21 +15483,51 @@ describe("Unified peer repos in the Agents tree", () => {
     }
     // Every key the remote footer names is one the guard allows.
     for (const key of ["j", "k", "J", "K", "p", "n", "1", "2", "3", "[", "]", "{", "}", "@", "/", "?", "I", "a", "h"]) {
-      expect(isRemoteAllowedKey(key)).toBe(true);
+      expect(rowAllowsKey(dashboard, key, remoteRowAccess([]))).toBe(true);
     }
-    expect(isRemoteAllowedKey("q", dashboard.agentTree.selectedRemote!)).toBe(true);
+    expect(rowAllowsKey(dashboard, "q")).toBe(true);
 
     selectByKey(dashboard, repoKey("itsybitsy"));
-    expect(footer()).toContain(".: pin");
+    expect(footer()).not.toContain(".: pin");
     expect(footer()).not.toContain("q: questions");
-    expect(isRemoteAllowedKey("q", dashboard.agentTree.selectedRemote!)).toBe(false);
-    // A remote-only header adds the two keys it alone takes.
+    expect(rowAllowsKey(dashboard, "q")).toBe(false);
+    // A remote-only header has the header layout, with Clone here, the key it alone takes.
     for (const hint of ["a: new agent", "c: clone here"]) expect(footer()).toContain(hint);
     expect(footer()).not.toContain("s: send");
     for (let i = 0; i < 20 && dashboard.selectedAgent !== local; i++) dashboard.handleInput("k");
     expect(footer()).toContain("s: send");
     expect(footer()).not.toContain("C: terminal");
     expect(footer()).not.toContain("c: clone here");
+  });
+
+  test("each remote row's footer is the local footer of its layout without the keys the row refuses", () => {
+    const { dashboard } = setup();
+    dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
+    const footer = () => ((dashboard as any).statusBar.render(WIDTH) as string[]).map((row) => stripAnsi(row).replace(/^\d{2}:\d{2}  /, "HH:MM  "));
+    selectByKey(dashboard, PEER_B + "/@system");
+    expect(footer()).toEqual([
+      "j/k: select    J/K: repo    ;/l: scroll    s: send",
+      "HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup",
+    ]);
+    selectByKey(dashboard, WORKER_KEY);
+    expect(footer()).toEqual([
+      "j/k: select    J/K: repo    ;/l: scroll    p/n: pane    q: questions    s: send    m: merge",
+      "HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    x: retire",
+    ]);
+    // A remote repo coordinator has no merge or retire.
+    const worker = dashboard.agentTree.selectedRemote!;
+    if (worker.kind !== "remote-agent") throw new Error("expected a remote agent");
+    const repoCoordinator = remoteAgentHandle(dashboard, { ...worker, remote: { ...worker.remote, agentType: "repo-coordinator" } });
+    expect(footerHints("agent", (action) => footerShows(dashboard, repoCoordinator, action), { pendingQuestions: 0, hasResolvableWarnings: true })).toEqual([
+      ["j/k: select", "J/K: repo", ";/l: scroll", "p/n: pane", "q: questions", "s: send"],
+      ["@: jump", "/: commands", "a: new agent", "?: help", "h: setup"],
+    ]);
+    selectByKey(dashboard, repoKey("itsybitsy"));
+    (dashboard as any).statusBar.hasResolvableWarnings = true;
+    expect(footer()).toEqual([
+      "j/k: select    J/K: repo    p/n: pane",
+      "HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    A: add repo    c: clone here",
+    ]);
   });
 
   test("C on a remote agent opens a local tmux session running ib peer attach on it; a remote repo header refuses C", async () => {
@@ -13605,20 +15580,29 @@ describe("Unified peer repos in the Agents tree", () => {
     }
   });
 
-  test("@ works on a remote row: it lists only local rows and lands on one", () => {
+  test("@ works on a remote row and lands on a local agent, and from a local row lands on a remote one", () => {
     const { dashboard, local } = setup();
     selectByKey(dashboard, WORKER_KEY);
     resetNotice(dashboard);
     dashboard.handleInput("@");
     expect(dashboard.notice).not.toBe(REMOTE_READ_ONLY_NOTICE);
-    const jump = assertDialog(dashboard.dialog, "fuzzy");
-    const items = jump.allItems.map(stripAnsi);
-    expect(items.some((item) => /Laptop|worker-abc|manager-def|itsybitsy/.test(item))).toBe(false);
-    jump.onSelect(items.findIndex((item) => item.includes("agent-1")));
+    let jump = assertDialog(dashboard.dialog, "fuzzy");
+    jump.onSelect(jump.allItems.map(stripAnsi).findIndex((item) => item.startsWith("test/agent-1  ")));
     expect(dashboard.selectedAgent).toBe(local);
     expect(keyOf(dashboard)).toBeNull();
     expect(dashboard.infoPanel.remote).toBeNull();
     expect(dashboard.infoPanel.agent).toBe(local);
+
+    // The same id on an offline peer, in another repo: its own row, through the shared selection.
+    dashboard.handleInput("@");
+    jump = assertDialog(dashboard.dialog, "fuzzy");
+    jump.onSelect(jump.allItems.map(stripAnsi).findIndex((item) => item.startsWith("Laptop C/app/agent-1  ")));
+    expect(dashboard.dialog).toBeNull();
+    expect(keyOf(dashboard)).toBe(agentKey(PEER_C, "app", "agent-1"));
+    expect(dashboard.selectedAgent).toBeNull();
+    expect(dashboard.infoPanel.remote).toMatchObject({ peerId: PEER_C });
+    expect(dashboard.rightPane.mode).toBe("AGENT LOG");
+    expect(dashboard.focus).toBe("agent-tree");
   });
 
   test("every allowlisted key still works on a remote row", () => {
@@ -13840,7 +15824,7 @@ describe("Unified peer repos in the Agents tree", () => {
       pick("retire agent — x");
       expect(retire).toHaveBeenCalledTimes(1);
       resetNotice(dashboard);
-      pick("force kill agent — !");
+      pick("open worktree — w");
       expect(dashboard.notice).toBe(REMOTE_READ_ONLY_NOTICE);
       expect(dashboard.dialog).toBeNull();
       // Clone here is a remote-only header's key, not a remote agent's.
@@ -13995,7 +15979,7 @@ describe("Unified peer repos in the Agents tree", () => {
     const rows = treeRows(dashboard).map((r) => stripAnsi(r).trimEnd());
     expect(rows.filter((r) => /Laptop|▾|└──/.test(r))).toEqual([
       "▾ itsybitsy",
-      "└── ⚙ abc-nick  running",
+      expect.stringMatching(/^└── ⚙ abc-nick  running +\d+s$/),
     ]);
     expect(keyOf(dashboard)).toBe(WORKER_KEY);
   });
@@ -14137,7 +16121,7 @@ describe("Unified peer repos in the Agents tree", () => {
       const { dashboard } = setupQuestions();
       const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
       const timers = new Set<() => void>();
-      (dashboard as any).remotePane.every = (_ms: number, tick: () => void) => {
+      (dashboard as any).remotePanePoller.every = (_ms: number, tick: () => void) => {
         timers.add(tick);
         return () => timers.delete(tick);
       };
@@ -14154,11 +16138,13 @@ describe("Unified peer repos in the Agents tree", () => {
         expect(text).not.toContain("Local asks?");
         expect(text).not.toContain(REMOTE_RIGHT_PANE_TEXT);
         expect(text).not.toContain("peer capture");
-        // p/n cycle out to the split view and its read, and back to the same questions.
-        dashboard.handleInput("n");
+        // p/n cycle out to the split view and its read, and back to the same
+        // questions. `p` reaches STATUS: `n` reaches DIFF, which is full width
+        // since plan Phase 8.
+        dashboard.handleInput("p");
         expect(dashboard.currentMode).not.toBe("QUESTIONS");
         expect(timers.size).toBe(1);
-        dashboard.handleInput("p");
+        dashboard.handleInput("n");
         expect(dashboard.currentMode).toBe("QUESTIONS");
         expect(timers.size).toBe(0);
         expect(screen(dashboard)).toContain("Laptop B/worker-abc: worker-abc asks?");
@@ -14400,8 +16386,9 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(dashboard.rightPane.scrollOffset).toBeGreaterThan(0);
       dashboard.handleInput("l");
       expect(dashboard.rightPane.scrollOffset).toBe(0);
-      // In the split view `;` scrolls the capture again.
-      dashboard.handleInput("n");
+      // In the split view `;` scrolls the capture again. `p` reaches STATUS:
+      // `n` reaches DIFF, which is full width since plan Phase 8.
+      dashboard.handleInput("p");
       dashboard.handleInput(";");
       expect(pane.scrollBack).toBeGreaterThan(0);
     });
@@ -14445,6 +16432,551 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.handleInput("\x1b");
       expect(dashboard.dialog).toBeNull();
       expect(dashboard.notice).toBeNull();
+    });
+  });
+
+  // Plan Phase 5: runRemoteRowCommand and runRemotePermissions share one
+  // helper for the pending-command bookkeeping (withPendingCommand).
+  describe("pending commands on a remote agent", () => {
+    const MANAGER_KEY = agentKey(PEER_B, "itsybitsy", "manager-def");
+    const rowOf = (dashboard: DashboardComponent, id: string) => dashboard.agentTree.remoteAgentRow(PEER_B, "itsybitsy", id)!;
+    const header = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH)[0]!);
+    const pendingCount = (dashboard: DashboardComponent) => (dashboard as any).pendingLifecycle.size as number;
+
+    test("without a peer service each command refuses with its own text and leaves nothing pending", async () => {
+      const { dashboard } = setup();
+      const worker = rowOf(dashboard, "worker-abc");
+      dashboard.peerService = null;
+      await expect(dashboard.runRemoteRowCommand(worker, { action: "retire" })).rejects.toThrow("Remote lifecycle commands are unavailable");
+      await expect(dashboard.runRemotePermissions(worker, {})).rejects.toThrow("Remote permissions are unavailable");
+      expect(pendingCount(dashboard)).toBe(0);
+    });
+
+    test("under the startup caller's denial each command refuses in its own words and never asks the peer", async () => {
+      const { dashboard, service } = setup();
+      const worker = rowOf(dashboard, "worker-abc");
+      const reason = "Remote starts require a human caller";
+      service.remoteStartDenial = reason;
+      const run = spyOn(service, "runRemoteLifecycle");
+      await expect(dashboard.runRemoteRowCommand(worker, { action: "merge", checkOnly: true })).rejects.toThrow(remoteLifecycleDenial(reason, "merge"));
+      await expect(dashboard.runRemoteRowCommand(worker, { action: "pause" })).rejects.toThrow(remoteLifecycleDenial(reason, "pause"));
+      await expect(dashboard.runRemotePermissions(worker, {})).rejects.toThrow(remotePermissionDenial(reason));
+      expect(run).not.toHaveBeenCalled();
+      expect(service.remotePermissions).not.toHaveBeenCalled();
+      expect(pendingCount(dashboard)).toBe(0);
+    });
+
+    test("one command at a time per agent, across both kinds, each shown in the header until it settles, a failure included", async () => {
+      const { dashboard, service } = setup();
+      const worker = rowOf(dashboard, "worker-abc");
+      const read = Promise.withResolvers<RemotePermissionOutcome>();
+      service.remotePermissions.mockImplementationOnce(() => read.promise);
+      const reading = dashboard.runRemotePermissions(worker, {});
+      expect(header(dashboard)).toContain(`permissions ${WORKER_KEY}…`);
+
+      // A request that got through would settle at once, so a missing refusal fails here, not by a timeout.
+      const run = spyOn(service, "runRemoteLifecycle").mockResolvedValue({ output: "" });
+      const refusal = `A remote command is already pending for ${WORKER_KEY}`;
+      await expect(dashboard.runRemoteRowCommand(worker, { action: "retire" })).rejects.toThrow(refusal);
+      await expect(dashboard.runRemotePermissions(worker, { canSpawnChildren: true })).rejects.toThrow(refusal);
+      expect(run).not.toHaveBeenCalled();
+      expect(service.remotePermissions).toHaveBeenCalledTimes(1);
+
+      // Another agent on the same peer is not held up.
+      const check = Promise.withResolvers<{ output: string }>();
+      run.mockImplementationOnce(() => check.promise);
+      const managerCheck = dashboard.runRemoteRowCommand(rowOf(dashboard, "manager-def"), { action: "merge", checkOnly: true });
+      expect(run.mock.calls).toEqual([[PEER_B, { id: "manager-def", repo: "itsybitsy", action: "merge", checkOnly: true }]]);
+      expect(header(dashboard)).toContain(`merge-check ${MANAGER_KEY}…`);
+
+      read.resolve({ canSpawnChildren: false });
+      expect(await reading).toEqual({ canSpawnChildren: false });
+      expect(header(dashboard)).not.toContain(`permissions ${WORKER_KEY}…`);
+
+      check.reject(new Error("Laptop B is disconnected"));
+      await expect(managerCheck).rejects.toThrow("Laptop B is disconnected");
+      expect(header(dashboard)).not.toContain("merge-check");
+      expect(pendingCount(dashboard)).toBe(0);
+
+      // Settled, the agent takes a new command.
+      run.mockResolvedValueOnce({ output: "" });
+      expect(await dashboard.runRemoteRowCommand(worker, { action: "pause" })).toBe("");
+      expect(dashboard.notice).toBe(`${WORKER_KEY} paused`);
+    });
+
+    // Review round 1 of Phase 6: the handle's answer and the handler's dialog
+    // are two steps with promise boundaries between them, so the "still
+    // wanted" check must sit right before the dialog opens. Each case lets
+    // the peer answer, then, after `depth` microtasks, selects another row or
+    // opens another dialog: whenever that happens before the dialog opened,
+    // the dialog must never open (SPEC §20.5: "a read answered once another
+    // dialog is open or another row is selected opens nothing").
+    const DEPTHS = Array.from({ length: 24 }, (_, depth) => depth);
+    const isOpen = (dashboard: DashboardComponent, type: "confirm" | "add-permission" | "fuzzy") => dashboard.dialog?.type === type;
+    // `r`'s candidates read too (plan Phase 10).
+    for (const [key, type] of [["m", "confirm"], ["b", "add-permission"], ["r", "fuzzy"]] as const) {
+      for (const meanwhile of ["selects another row", "opens another dialog"] as const) {
+        test(`${key}: a peer answer that arrives just as the user ${meanwhile} opens nothing, at every microtask depth`, async () => {
+          let reachedBeforeOpen = 0;
+          for (const depth of DEPTHS) {
+            const { dashboard, service } = setup();
+            selectByKey(dashboard, WORKER_KEY);
+            const answer = Promise.withResolvers<void>();
+            if (key === "m") spyOn(service, "runRemoteLifecycle").mockImplementation(() => answer.promise.then(() => ({ output: "Ready to merge" })));
+            else if (key === "b") service.remotePermissions.mockImplementationOnce(() => answer.promise.then(() => ({ canSpawnChildren: true })));
+            else service.fetchReassignCandidates.mockImplementationOnce(() => answer.promise.then(() => ["manager-def"]));
+            dashboard.handleInput(key);
+            answer.resolve();
+            for (let i = 0; i < depth; i++) await Promise.resolve();
+            if (isOpen(dashboard, type)) continue;
+            reachedBeforeOpen++;
+            if (meanwhile === "selects another row") selectByKey(dashboard, agentKey(PEER_B, "itsybitsy", "manager-def"));
+            else dashboard.showDialog({ type: "help", lines: ["help"] });
+            await Bun.sleep(0);
+            await dashboard.flushPendingActions();
+            expect({ depth, dialog: dashboard.dialog?.type ?? null }).toEqual({ depth, dialog: meanwhile === "opens another dialog" ? "help" : null });
+          }
+          // The early depths reach the gap the review found, before the dialog opens.
+          expect(reachedBeforeOpen).toBeGreaterThan(2);
+        });
+      }
+    }
+  });
+  // Plan Phase 12 item 7: [Send Esc] in a remote agent's `s` dialog reaches
+  // the agent through its machine (SPEC §20.4 "Remote Esc").
+  describe("[Send Esc] on a remote agent", () => {
+    const header = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH)[0]!);
+    const pendingCount = (dashboard: DashboardComponent) => (dashboard as any).pendingLifecycle.size as number;
+    const sendKeys = () => spawns.filter(cmd => cmd[0] === "tmux" && cmd[1] === "send-keys");
+
+    /** `s`, then Shift+Tab from the editor to [Send Esc] (the dialog's last control), then Enter. */
+    function pressSendEsc(dashboard: DashboardComponent) {
+      dashboard.handleInput("s");
+      const send = assertDialog(dashboard.dialog, "textarea");
+      expect(send.onSendEsc).toBeFunction();
+      dashboard.handleInput("\x1b[Z");
+      expect(send.focusedButton).toBe("esc");
+      dashboard.handleInput("\r");
+    }
+
+    test("closes the dialog, is pending in the header, asks the row's peer for its repo and id, then shows the outcome", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const sent = Promise.withResolvers<void>();
+      service.sendRemoteEsc.mockImplementationOnce(() => sent.promise);
+      pressSendEsc(dashboard);
+      expect(dashboard.dialog).toBeNull();
+      expect(header(dashboard)).toContain(`send-esc ${WORKER_KEY}…`);
+      expect(service.sendRemoteEsc.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
+
+      // One command per agent: a second press while it is pending asks nothing.
+      pressSendEsc(dashboard);
+      await waitFor(() => dashboard.notice === `Failed to send Esc to Laptop B/abc-nick: A remote command is already pending for ${WORKER_KEY}`,
+        { message: "the pending refusal" });
+      expect(service.sendRemoteEsc).toHaveBeenCalledTimes(1);
+
+      sent.resolve();
+      await waitFor(() => dashboard.notice === "Sent Esc to Laptop B/abc-nick", { message: "the sent notice" });
+      expect(header(dashboard)).not.toContain("send-esc");
+      expect(pendingCount(dashboard)).toBe(0);
+
+      service.sendRemoteEsc.mockRejectedValueOnce(new Error("No active tmux session"));
+      pressSendEsc(dashboard);
+      await waitFor(() => dashboard.notice === "Failed to send Esc to Laptop B/abc-nick: No active tmux session", { message: "the failure notice" });
+      expect(pendingCount(dashboard)).toBe(0);
+      expect(sendKeys()).toEqual([]);
+    });
+
+    test("the startup caller's denial and a missing peer service refuse without asking the peer", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      service.remoteStartDenial = "Remote starts are disabled inside tmux";
+      pressSendEsc(dashboard);
+      await waitFor(() => dashboard.notice === "Failed to send Esc to Laptop B/abc-nick: Remote sends are disabled while ib watch runs inside tmux; restart ib watch from a terminal outside tmux",
+        { message: "the caller denial" });
+      expect(service.sendRemoteEsc).not.toHaveBeenCalled();
+      expect(pendingCount(dashboard)).toBe(0);
+
+      const worker = dashboard.agentTree.remoteAgentRow(PEER_B, "itsybitsy", "worker-abc")!;
+      dashboard.peerService = null;
+      await expect(dashboard.runRemoteEsc(worker)).rejects.toThrow("Remote Esc is unavailable");
+      expect(pendingCount(dashboard)).toBe(0);
+    });
+
+    test("a local and a remote agent with the same id each reach only their own Esc", async () => {
+      const { dashboard, service } = setup();
+      // The local agent-1 is selected: its Esc is this machine's send-keys, never the peer.
+      expect(dashboard.agentTree.selectedAgent?.id).toBe("agent-1");
+      dashboard.handleInput("s");
+      assertDialog(dashboard.dialog, "textarea").onSendEsc!();
+      await dashboard.flushPendingActions();
+      await waitFor(() => sendKeys().length === 1, { message: "the local send-keys" });
+      expect(sendKeys()[0]).toEqual(["tmux", "send-keys", "-t", expect.stringContaining("itsybitsy-abcdef01-agent-1"), "Escape"]);
+      expect(service.sendRemoteEsc).not.toHaveBeenCalled();
+
+      // Laptop B's agent-1: its machine, by its own repo, and no local send-keys.
+      service.sendRemoteEsc.mockResolvedValueOnce(undefined);
+      selectByKey(dashboard, agentKey(PEER_B, "other-repo", "agent-1"));
+      pressSendEsc(dashboard);
+      await waitFor(() => dashboard.notice === "Sent Esc to Laptop B/agent-1", { message: "the remote notice" });
+      expect(service.sendRemoteEsc.mock.calls).toEqual([[PEER_B, "other-repo", "agent-1"]]);
+      expect(sendKeys()).toHaveLength(1);
+    });
+
+    test("a peer coordinator's s dialog has no [Send Esc]", () => {
+      const { dashboard } = setup();
+      dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
+      const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+      try {
+        selectByKey(dashboard, PEER_B + "/@system");
+        dashboard.handleInput("s");
+        const send = assertDialog(dashboard.dialog, "textarea");
+        expect(send.prompt).toBe("Send message to Laptop B/@system:");
+        expect(send.onSendEsc).toBeUndefined();
+      } finally {
+        running.mockRestore();
+        dashboard.stopPolling();
+      }
+    });
+  });
+
+  // Plan Phase 10: `N`, `!` and `r` on a remote agent, with the local
+  // dialogs and notices, naming the agent by <peer>/<repo>/<id>, each request
+  // a pending command through its machine (SPEC §20.4 "Remote nickname, nuke
+  // and reassign").
+  describe("N, ! and r on a remote agent", () => {
+    const header = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH)[0]!);
+    const NO_PARENT = "(No parent - make root)";
+    const target = { id: "worker-abc", repo: "itsybitsy" };
+
+    test("N opens the local nickname dialog pre-filled with the peer's nickname, then sets and clears it on the peer", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const run = spyOn(service, "runRemoteLifecycle");
+      dashboard.handleInput("N");
+      const input = assertDialog(dashboard.dialog, "input");
+      expect(input.prompt).toBe(`Nickname for ${WORKER_KEY} (empty to clear):`);
+      expect(input.value).toBe("abc-nick");
+      expect(input.sanitize).toBe(sanitizeAgentNameInput);
+      expect(run).not.toHaveBeenCalled();
+      const pending = Promise.withResolvers<{ output: string }>();
+      run.mockReturnValueOnce(pending.promise);
+      input.onSubmit("  scout ");
+      expect(dashboard.dialog).toBeNull();
+      expect(run.mock.calls).toEqual([[PEER_B, { ...target, action: "nickname", nickname: "scout" }]]);
+      expect(header(dashboard)).toContain(`nickname ${WORKER_KEY}…`);
+      pending.resolve({ output: "" });
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nicknamed ${WORKER_KEY} "scout"`);
+      expect(header(dashboard)).not.toContain(`nickname ${WORKER_KEY}…`);
+
+      // Empty clears.
+      run.mockResolvedValueOnce({ output: "" });
+      dashboard.handleInput("N");
+      assertDialog(dashboard.dialog, "input").onSubmit("");
+      await dashboard.flushPendingActions();
+      expect(run.mock.calls.at(-1)).toEqual([PEER_B, { ...target, action: "nickname", nickname: null }]);
+      expect(dashboard.notice).toBe(`Cleared nickname for ${WORKER_KEY}`);
+
+      // A collision the peer finds is the local failure notice.
+      run.mockRejectedValueOnce(new Error('Error: nickname "scout" is already used by agent other-1'));
+      dashboard.handleInput("N");
+      assertDialog(dashboard.dialog, "input").onSubmit("scout");
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nickname failed: Error: nickname "scout" is already used by agent other-1`);
+    });
+
+    test("N on a remote agent without a nickname pre-fills empty", () => {
+      const { dashboard } = setup();
+      selectByKey(dashboard, agentKey(PEER_B, "itsybitsy", "manager-def"));
+      dashboard.handleInput("N");
+      expect(assertDialog(dashboard.dialog, "input").value).toBe("");
+    });
+
+    test("! opens the local FORCE KILL confirm, then nukes on the peer and shows its teardown warnings in their own dialog", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const run = spyOn(service, "runRemoteLifecycle");
+      dashboard.handleInput("!");
+      const confirm = assertDialog(dashboard.dialog, "confirm");
+      expect(confirm.prompt).toBe(`${RED}FORCE KILL ${WORKER_KEY}? This cannot be undone.${RESET}`);
+      expect(confirm.confirmLabel).toBe("Nuke");
+      expect(confirm.focusedButton).toBe("cancel");
+      dashboard.closeDialog();
+      expect(run).not.toHaveBeenCalled();
+
+      dashboard.handleInput("!");
+      const pending = Promise.withResolvers<{ output: string }>();
+      run.mockReturnValueOnce(pending.promise);
+      assertDialog(dashboard.dialog, "confirm").onYes();
+      expect(run.mock.calls).toEqual([[PEER_B, { ...target, action: "nuke" }]]);
+      expect(header(dashboard)).toContain(`nuke ${WORKER_KEY}…`);
+      pending.resolve({ output: "Could not remove the worktree" });
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nuked ${WORKER_KEY}`);
+      expect(assertDialog(dashboard.dialog, "cleanup-warnings").text).toBe(`Nuked ${WORKER_KEY}\n\nCould not remove the worktree`);
+      dashboard.closeDialog();
+
+      // Without warnings, only the notice.
+      run.mockResolvedValueOnce({ output: "" });
+      dashboard.handleInput("!");
+      assertDialog(dashboard.dialog, "confirm").onYes();
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nuked ${WORKER_KEY}`);
+      expect(dashboard.dialog).toBeNull();
+
+      run.mockRejectedValueOnce(new Error("outcome unknown — check Laptop B"));
+      dashboard.handleInput("!");
+      assertDialog(dashboard.dialog, "confirm").onYes();
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe("Nuke failed: outcome unknown — check Laptop B");
+      expect(dashboard.dialog).toBeNull();
+    });
+
+    test("! on a remote agent never offers this machine's nuke-all", () => {
+      const { dashboard } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      agentActions.handleNuke(dashboard);
+      expect(assertDialog(dashboard.dialog, "confirm").prompt).not.toContain("NUKE ALL");
+      dashboard.closeDialog();
+      // A remote-only header has no agent: the handler does nothing, though the guard refuses `!` there first.
+      selectByKey(dashboard, repoKey("other-repo"));
+      expect(dashboard.refuseKey("!")).toBe(true);
+      agentActions.handleNuke(dashboard);
+      expect(dashboard.dialog).toBeNull();
+    });
+
+    test("r reads the peer's candidates as a pending command, then opens the local picker and reassigns on the peer", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const read = Promise.withResolvers<string[]>();
+      service.fetchReassignCandidates.mockImplementationOnce(() => read.promise);
+      dashboard.handleInput("r");
+      expect(service.fetchReassignCandidates.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
+      expect(header(dashboard)).toContain(`reassign ${WORKER_KEY}…`);
+      expect(dashboard.dialog).toBeNull();
+      read.resolve(["manager-def", "lead"]);
+      await waitFor(() => dashboard.dialog !== null, { message: "the reassign picker" });
+      const picker = assertDialog(dashboard.dialog, "fuzzy");
+      expect(picker.prompt).toBe(`Reassign ${WORKER_KEY} to:`);
+      expect(picker.allItems).toEqual([NO_PARENT, "manager-def", "lead"]);
+      expect(picker.selectedIndex).toBe(0);
+      expect(header(dashboard)).not.toContain(`reassign ${WORKER_KEY}…`);
+
+      const run = spyOn(service, "runRemoteLifecycle");
+      const change = Promise.withResolvers<{ output: string }>();
+      run.mockReturnValueOnce(change.promise);
+      picker.onSelect(2);
+      expect(dashboard.dialog).toBeNull();
+      expect(run.mock.calls).toEqual([[PEER_B, { ...target, action: "reassign", manager: "lead" }]]);
+      expect(header(dashboard)).toContain(`reassign ${WORKER_KEY}…`);
+      change.resolve({ output: "" });
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Reassigned ${WORKER_KEY} → lead`);
+
+      // "(No parent)" makes it a root.
+      service.fetchReassignCandidates.mockResolvedValueOnce(["manager-def"]);
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.dialog !== null, { message: "the reassign picker" });
+      run.mockResolvedValueOnce({ output: "" });
+      assertDialog(dashboard.dialog, "fuzzy").onSelect(0);
+      await dashboard.flushPendingActions();
+      expect(run.mock.calls.at(-1)).toEqual([PEER_B, { ...target, action: "reassign", manager: null }]);
+      expect(dashboard.notice).toBe(`Reassigned ${WORKER_KEY} → root`);
+
+      // The peer's revalidation refuses a parent that changed meanwhile.
+      service.fetchReassignCandidates.mockResolvedValueOnce(["manager-def"]);
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.dialog !== null, { message: "the reassign picker" });
+      run.mockRejectedValueOnce(new Error("Circular dependency: 'manager-def' is a descendant of 'worker-abc'"));
+      assertDialog(dashboard.dialog, "fuzzy").onSelect(1);
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe("Reassign failed: Circular dependency: 'manager-def' is a descendant of 'worker-abc'");
+    });
+
+    test("r with a failed candidates read shows its reason and opens nothing; one answered after the selection moved opens nothing", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      service.fetchReassignCandidates.mockRejectedValueOnce(new Error("Laptop B is disconnected"));
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.notice === "Laptop B is disconnected", { message: "the read failure" });
+      expect(dashboard.dialog).toBeNull();
+      const late = Promise.withResolvers<string[]>();
+      service.fetchReassignCandidates.mockImplementationOnce(() => late.promise);
+      dashboard.handleInput("r");
+      dashboard.handleInput("j");
+      late.resolve(["manager-def"]);
+      await Bun.sleep(0);
+      expect(dashboard.dialog).toBeNull();
+    });
+
+    test("r refused as busy shows busy, try again as o and O show it, opens nothing, and the next r reads again", async () => {
+      // Review round 2: the candidates read takes one of the right-pane reads' slots on the agent's machine.
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      service.fetchReassignCandidates.mockRejectedValueOnce(new PeerBusyReply("busy, try again"));
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.notice === "busy, try again", { message: "the busy notice" });
+      expect(dashboard.dialog).toBeNull();
+      expect(header(dashboard)).not.toContain(`reassign ${WORKER_KEY}…`);
+      service.fetchReassignCandidates.mockResolvedValueOnce(["manager-def"]);
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.dialog?.type === "fuzzy", { message: "the reassign picker" });
+      expect(service.fetchReassignCandidates.mock.calls).toEqual(Array(2).fill([PEER_B, "itsybitsy", "worker-abc"]));
+    });
+
+    test("under the startup caller's denial N, ! and r refuse in their own words and never ask the peer", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const reason = "Remote starts require a human caller";
+      service.remoteStartDenial = reason;
+      const run = spyOn(service, "runRemoteLifecycle");
+      dashboard.handleInput("N");
+      assertDialog(dashboard.dialog, "input").onSubmit("scout");
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nickname failed: ${remoteLifecycleDenial(reason, "nickname")}`);
+      dashboard.handleInput("!");
+      assertDialog(dashboard.dialog, "confirm").onYes();
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nuke failed: ${remoteLifecycleDenial(reason, "nuke")}`);
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.notice === remoteLifecycleDenial(reason, "reassign"), { message: "the reassign denial" });
+      expect(dashboard.dialog).toBeNull();
+      expect(run).not.toHaveBeenCalled();
+      expect(service.fetchReassignCandidates).not.toHaveBeenCalled();
+      expect(remoteLifecycleDenial(reason, "reassign")).toBe("Remote reassign requires a human caller");
+    });
+
+    test("one command at a time per agent: a pending read holds the others back", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const read = Promise.withResolvers<string[]>();
+      service.fetchReassignCandidates.mockImplementationOnce(() => read.promise);
+      dashboard.handleInput("r");
+      const run = spyOn(service, "runRemoteLifecycle").mockResolvedValue({ output: "" });
+      dashboard.handleInput("!");
+      assertDialog(dashboard.dialog, "confirm").onYes();
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nuke failed: A remote command is already pending for ${WORKER_KEY}`);
+      expect(run).not.toHaveBeenCalled();
+      read.resolve([]);
+      await waitFor(() => dashboard.dialog?.type === "fuzzy", { message: "the reassign picker" });
+      expect(assertDialog(dashboard.dialog, "fuzzy").allItems).toEqual([NO_PARENT]);
+    });
+
+    test("the same id on another machine, in another repo of the same peer, and locally each reach only their own agent", async () => {
+      const { dashboard, service, local } = setup();
+      const [b, ...rest] = links();
+      service.set({ links: [{ ...b!, agents: [...b!.agents!, remote("agent-1", "itsybitsy")] }, ...rest] });
+      const run = spyOn(service, "runRemoteLifecycle").mockResolvedValue({ output: "" });
+      const rename = spyOn(ibCommands, "renameAgent").mockResolvedValue({ ok: true, exitCode: 0, stdout: "", stderr: "" });
+      const reassign = spyOn(ibCommands, "reassignAgent");
+      try {
+        for (const [peer, repo] of [[PEER_B, "other-repo"], [PEER_B, "itsybitsy"], [PEER_C, "app"]] as const) {
+          selectByKey(dashboard, agentKey(peer, repo, "agent-1"));
+          service.fetchReassignCandidates.mockResolvedValueOnce([]);
+          dashboard.handleInput("r");
+          await waitFor(() => dashboard.dialog?.type === "fuzzy", { message: "the reassign picker" });
+          dashboard.closeDialog();
+          dashboard.handleInput("N");
+          assertDialog(dashboard.dialog, "input").onSubmit("twin");
+          await dashboard.flushPendingActions();
+          expect(service.fetchReassignCandidates.mock.calls.at(-1)).toEqual([peer, repo, "agent-1"]);
+          expect(run.mock.calls.at(-1)).toEqual([peer, { id: "agent-1", repo, action: "nickname", nickname: "twin" }]);
+          expect(dashboard.notice).toBe(`Nicknamed ${agentKey(peer, repo, "agent-1")} "twin"`);
+        }
+        // The local agent-1: the local picker and renameAgent, no peer call.
+        const reads = service.fetchReassignCandidates.mock.calls.length;
+        const changes = run.mock.calls.length;
+        for (let i = 0; i < 30 && dashboard.agentTree.selectedAgent !== local; i++) dashboard.handleInput("k");
+        expect(dashboard.agentTree.selectedAgent).toBe(local);
+        dashboard.handleInput("r");
+        expect(assertDialog(dashboard.dialog, "fuzzy").prompt).toBe("Reassign agent-1 to:");
+        dashboard.closeDialog();
+        dashboard.handleInput("N");
+        assertDialog(dashboard.dialog, "input").onSubmit("twin");
+        await dashboard.flushPendingActions();
+        expect(rename.mock.calls).toEqual([[local, "twin"]]);
+        expect(dashboard.notice).toBe(`Nicknamed agent-1 "twin"`);
+        expect(service.fetchReassignCandidates.mock.calls.length).toBe(reads);
+        expect(run.mock.calls.length).toBe(changes);
+        expect(reassign).not.toHaveBeenCalled();
+      } finally {
+        rename.mockRestore();
+        reassign.mockRestore();
+      }
+    });
+
+    test("a remote repo coordinator refuses N, ! and r as read-only", () => {
+      const { dashboard } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const row = dashboard.agentTree.selectedRemote!;
+      for (const key of ["N", "!", "r"]) {
+        expect(rowAllowsKey(dashboard, key)).toBe(true);
+        expect(row.kind === "remote-agent" && rowAllowsKey(dashboard, key, remoteAgentHandle(dashboard, { ...row, remote: { ...row.remote, agentType: "repo-coordinator" } }))).toBe(false);
+      }
+    });
+  });
+
+  // Plan Phase 10: `S` on a remote agent asks its machine for the snapshot
+  // (SPEC §20.4 "Remote snapshots"). Every answer here is a refusal, so the
+  // viewer writes no copy; snapshot-handle.test.ts covers the copy.
+  describe("S on a remote agent", () => {
+    const header = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH)[0]!);
+    const pendingCount = (dashboard: DashboardComponent) => (dashboard as any).pendingLifecycle.size as number;
+    const captures = () => spawns.filter(cmd => cmd[0] === "tmux" && cmd[1] === "capture-pane" && cmd[3]?.includes("worker-abc"));
+
+    test("is pending in the header, asks the row's peer for its repo, id and the center pane's width, one at a time, and captures nothing here", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const answered = Promise.withResolvers<never>();
+      service.takeRemoteSnapshot.mockImplementationOnce(() => answered.promise);
+      dashboard.handleInput("S");
+      expect(header(dashboard)).toContain(`snapshot ${WORKER_KEY}…`);
+      expect(service.takeRemoteSnapshot.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc", dashboard.getSnapshotPaneWidth()]]);
+
+      // One command per agent: a second S while it is pending asks nothing.
+      dashboard.handleInput("S");
+      await waitFor(() => dashboard.notice === `Snapshot error: A remote command is already pending for ${WORKER_KEY}`, { message: "the pending refusal" });
+      expect(service.takeRemoteSnapshot).toHaveBeenCalledTimes(1);
+
+      answered.reject(new PeerErrorReply("No tmux output captured"));
+      await waitFor(() => dashboard.notice === "No tmux output captured", { message: "the local no-output notice" });
+      expect(header(dashboard)).not.toContain("snapshot ");
+      expect(pendingCount(dashboard)).toBe(0);
+      expect(dashboard.dialog).toBeNull();
+      expect(captures()).toEqual([]);
+    });
+
+    test("the startup caller's denial and a missing peer service refuse without asking the peer", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      service.remoteStartDenial = "Remote starts are disabled inside tmux";
+      dashboard.handleInput("S");
+      await waitFor(() => dashboard.notice === "Snapshot error: Remote snapshots are disabled while ib watch runs inside tmux; restart ib watch from a terminal outside tmux",
+        { message: "the caller denial" });
+      expect(service.takeRemoteSnapshot).not.toHaveBeenCalled();
+      expect(pendingCount(dashboard)).toBe(0);
+
+      const worker = dashboard.agentTree.remoteAgentRow(PEER_B, "itsybitsy", "worker-abc")!;
+      await expect(dashboard.runRemoteSnapshotNote(worker, "snapshot-2026-11-27T10-11-12-345Z-waiting", "n"))
+        .rejects.toThrow("Remote snapshots are disabled while ib watch runs inside tmux; restart ib watch from a terminal outside tmux");
+      expect(service.saveRemoteSnapshotNote).not.toHaveBeenCalled();
+      dashboard.peerService = null;
+      await expect(dashboard.runRemoteSnapshot(worker, 40)).rejects.toThrow("Remote snapshots are unavailable");
+      await expect(dashboard.runRemoteSnapshotNote(worker, "snapshot-2026-11-27T10-11-12-345Z-waiting", "n")).rejects.toThrow("Remote snapshots are unavailable");
+      expect(pendingCount(dashboard)).toBe(0);
+    });
+
+    test("a local agent's S stays local: it captures this machine's tmux and never asks the peer", async () => {
+      const { dashboard, service } = setup();
+      // The local agent-1 is selected: its S captures this machine's tmux, never the peer.
+      expect(dashboard.agentTree.selectedAgent?.id).toBe("agent-1");
+      dashboard.handleInput("S");
+      await waitFor(() => spawns.some(cmd => cmd[0] === "tmux" && cmd[1] === "capture-pane" && cmd[3]?.includes("agent-1")), { message: "the local capture" });
+      // The stub tmux fails, as locally: nothing is captured.
+      await waitFor(() => dashboard.notice === "No tmux output captured", { message: "the local notice" });
+      expect(service.takeRemoteSnapshot).not.toHaveBeenCalled();
     });
   });
 });
@@ -14500,5 +17032,249 @@ describe("the peer snapshot's clone-info cache", () => {
     gates.get("/repos/old")!();
     await older;
     expect([...dashboard.repoCloneInfo]).toEqual([["/repos/new", { remoteUrl: "git@github.com:owner/new.git", relPath: null }]]);
+  });
+});
+
+describe("footer and palette regressions (plan Phase 6)", () => {
+  function setupLocalRows() {
+    const dashboard = makeDashboard();
+    Object.defineProperty(process.stdout, "rows", { value: 40, writable: true, configurable: true });
+    const agent = _makeAgent({ id: "agent-a", repoPath: "/repos/alpha", repoName: "alpha" });
+    agent.state = "running";
+    dashboard.setRepos([{ path: "/repos/alpha", name: "alpha" }]);
+    dashboard.onUpdate([agent], [makeFlatRepoHeader("alpha", "/repos/alpha", true), makeFlatAgent(agent, { connector: "└── " })], []);
+    return dashboard;
+  }
+  const footerRows = (dashboard: DashboardComponent) =>
+    ((dashboard as any).statusBar.render(200) as string[]).map((row) => row.replace(/\d{2}:\d{2}  /, "HH:MM  "));
+
+  test("a local agent's and a local repo header's footers are pinned byte for byte", () => {
+    const dashboard = setupLocalRows();
+    const statusBar = (dashboard as any).statusBar;
+    expect(dashboard.agentTree.selectedRepoHeader).toBe("alpha");
+    expect(footerRows(dashboard)).toEqual([
+      `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    q: questions${RESET}`,
+      `${DIM}HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    A: add repo${RESET}`,
+    ]);
+    statusBar.hasResolvableWarnings = true;
+    statusBar.pendingQuestions = 2;
+    statusBar.errorCount = 3;
+    expect(footerRows(dashboard)).toEqual([
+      `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    q: questions (2)  ${BOLD}${RED}[3 errors]${RESET}${DIM}${RESET}`,
+      `${DIM}HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    A: add repo    f: fix${RESET}`,
+    ]);
+
+    dashboard.handleInput("j");
+    expect(dashboard.selectedAgent?.id).toBe("agent-a");
+    expect(footerRows(dashboard)).toEqual([
+      `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    q: questions (2)    s: send    m: merge  ${BOLD}${RED}[3 errors]${RESET}${DIM}${RESET}`,
+      `${DIM}HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    x: retire${RESET}`,
+    ]);
+    statusBar.pendingQuestions = 0;
+    statusBar.errorCount = 0;
+    expect(footerRows(dashboard)).toEqual([
+      `${DIM}j/k: select    J/K: repo    ;/l: scroll    p/n: pane    q: questions    s: send    m: merge${RESET}`,
+      `${DIM}HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    x: retire${RESET}`,
+    ]);
+  });
+
+  test("the command palette lists its commands in order", () => {
+    const dashboard = setupLocalRows();
+    dashboard.handleInput("/");
+    expect(assertDialog(dashboard.dialog!, "fuzzy").allItems).toEqual([
+      "AGENT LOG — show agent log",
+      "WATCHDOG LOG — show watchdog log",
+      "PROXY LOG — show sandbox proxy log",
+      "INITIAL PROMPT — show initial prompt",
+      "DENIALS — show tool denials",
+      "TREE — show full agent tree",
+      "ERRORS — show errors",
+      "DIFF — run ib diff",
+      "STATUS — run ib status",
+      "QUESTIONS — show pending questions",
+      "send message — s",
+      "merge agent — m",
+      "retire agent — x",
+      "force kill agent — !",
+      "resume agent — R",
+      "pause agent — P",
+      "reassign manager — r",
+      "nickname agent — N",
+      "new agent — a",
+      "clone repo here (peer-only repo) — c",
+      "open worktree — w",
+      "open diff in tool — o",
+      "open diff vs manager in tool — O",
+      "open in Ghostty (repo/worktree) — G",
+      "open in Ghostty (Claude tmux) — C",
+      "debug snapshot — S",
+      "fuzzy jump to agent/repo/coordinator — @",
+      "add repo — A",
+      "remove repo — D",
+      "help — ?",
+      "setup (Hooks, Config, Peers, Scheduled) — h",
+      "setup: Peers tab — I",
+      "scroll up — ;",
+      "scroll down — l",
+    ]);
+  });
+});
+
+describe("dashboard over the tree pipeline's cycle, self-managed and coordinator rows (plan Phase 11)", () => {
+  // The watcher's flat list (buildAgentTree → flattenAgentTree) now holds the
+  // agents it used to drop: a manager cycle, a self-managed agent and a hidden
+  // repo coordinator's children (src/tui/test-manager-forest.ts).
+  const WIDTH = 160;
+  const NO_PARENT = "(No parent - make root)";
+  let origRows: number;
+  let home: string;
+
+  beforeEach(async () => {
+    origRows = process.stdout.rows;
+    Object.defineProperty(process.stdout, "rows", { value: 40, writable: true, configurable: true });
+    home = await mkdtemp(join(tmpdir(), "dashboard-forest-"));
+    // Teams, outboxes and config resolve inside the fixture, not the developer's home.
+    setUserHome(home);
+    setCoordinatorHome(join(home, "coord-home"));
+    setUserConfigPath(join(home, "config.json"));
+    await Bun.write(join(home, ".itsybitsy", "machine-name"), "studio");
+    setSendSpawnRunner((cmd: string[]) => makeSpawnResult(cmd.includes("has-session") ? 1 : 0));
+  });
+
+  afterEach(async () => {
+    Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+    resetSendSpawnRunner();
+    resetUserConfigPath();
+    resetCoordinatorHome();
+    resetUserHome();
+    await rm(home, { recursive: true, force: true });
+  });
+
+  function forestDashboard(forest = managerForest()): { dashboard: DashboardComponent; forest: ManagerForest } {
+    const dashboard = makeDashboard();
+    dashboard.onUpdate(forest.agents, forest.flatList, []);
+    return { dashboard, forest };
+  }
+
+  /** The ids of the tree rows a rendered screen draws, in order. */
+  const drawnRows = (lines: string[]): string[] => lines.map(stripAnsi).flatMap((line) => {
+    const match = /[├└]── \S+ (agent-[\w-]+)/.exec(line);
+    return match ? [match[1]!] : [];
+  });
+
+  test("the Agents tree, the right pane and the system dashboard share a flat list holding every one of them", () => {
+    const { dashboard, forest } = forestDashboard();
+    const ids = (list: FlatEntry[]) => list.flatMap((f) => f.kind === "agent" ? [f.agent.id] : []);
+    expect(ids(dashboard.agentTree.visibleList)).toEqual([...FOREST_ROWS, "agent-other"]);
+    expect(dashboard.rightPane.allAgents).toBe(forest.flatList);
+    expect(dashboard.systemDashboard.flatList).toBe(forest.flatList);
+  });
+
+  test("TREE draws the cycle from its entry, the self-managed agent and a hidden coordinator's children in the main area", () => {
+    const { dashboard } = forestDashboard();
+    dashboard.jumpToMode("TREE");
+    const screen = dashboard.render(WIDTH);
+    expect(drawnRows(screen)).toEqual([...FOREST_ROWS, "agent-other"]);
+    expect(drawnRows(screen)).not.toContain("agent-hub");
+  });
+
+  test("REPO lists the selected repo's cycle, self-managed agent and coordinator's children", () => {
+    const { dashboard } = forestDashboard();
+    expect(dashboard.agentTree.selectByRepoPath("/repos/forest")).toBe(true);
+    dashboard.syncSelectedAgent();
+    dashboard.jumpToMode("REPO");
+    // The sidebar draws the Agents tree beside it; read the REPO pane alone.
+    expect(drawnRows(dashboard.rightPane.render(100))).toEqual(FOREST_ROWS);
+  });
+
+  /** Open the reassign picker on the fixture agent `id` and return its items. */
+  function reassignItems(dashboard: DashboardComponent, id: string): string[] {
+    expect(selectById(dashboard.agentTree, id)).toBe(true);
+    dashboard.handleInput("r");
+    const items = assertDialog(dashboard.dialog, "fuzzy").allItems;
+    dashboard.handleInput("\x1b");
+    expect(dashboard.dialog).toBeNull();
+    return items;
+  }
+
+  test("r on a cycle's entry offers neither the other members nor itself; on a self-managed agent, all but itself", () => {
+    const { dashboard } = forestDashboard();
+    // agent-rim is a worker; agent-hub has no row; agent-other is another repo's.
+    expect(reassignItems(dashboard, "agent-cyc-a")).toEqual([NO_PARENT, "agent-self", "agent-spoke"]);
+    expect(reassignItems(dashboard, "agent-self")).toEqual([NO_PARENT, "agent-cyc-a", "agent-cyc-c", "agent-cyc-b", "agent-spoke"]);
+    expect(reassignItems(dashboard, "agent-spoke")).toEqual([NO_PARENT, "agent-cyc-a", "agent-cyc-c", "agent-cyc-b", "agent-self"]);
+  });
+
+  test.each(["agent-cyc-a", "agent-self"])("r on %s to a coordinator's child writes the new manager and ends", async (id) => {
+    const repo = join(home, "forest");
+    const forest = managerForest(repo);
+    await writeForestMeta(forest, repo);
+    const { dashboard } = forestDashboard(forest);
+    expect(selectById(dashboard.agentTree, id)).toBe(true);
+    dashboard.handleInput("r");
+    const d = assertDialog(dashboard.dialog, "fuzzy");
+    d.onSelect(d.allItems.indexOf("agent-spoke"));
+    await dashboard.flushPendingActions();
+    expect(dashboard.notice).toBe(`Reassigned ${id} → agent-spoke`);
+    const meta = await Bun.file(join(runtimeNames.agentDir(repo, id), "meta.json")).json();
+    expect(meta.manager).toBe("agent-spoke");
+  });
+
+  test("@ lists them, and picking one selects its row", () => {
+    const { dashboard, forest } = forestDashboard();
+    dashboard.handleInput("@");
+    const items = assertDialog(dashboard.dialog, "fuzzy").allItems;
+    expect(items.filter((item) => !item.endsWith("(repo)")).map((item) => item.split("  ")[0]))
+      .toEqual([...FOREST_ROWS.map((id) => `forest/${id}`), "other/agent-other"]);
+    dashboard.handleInput("\x1b");
+
+    for (const id of ["agent-cyc-b", "agent-self", "agent-rim"]) {
+      dashboard.handleInput("@");
+      const d = assertDialog(dashboard.dialog, "fuzzy");
+      d.onSelect(d.allItems.findIndex((item) => item.startsWith(`forest/${id}  `)));
+      expect(dashboard.dialog).toBeNull();
+      expect(dashboard.agentTree.selectedAgent).toBe(forest.agent(id));
+      expect(dashboard.selectedAgent).toBe(forest.agent(id));
+    }
+  });
+
+  test("a team member that is a cycle member or a coordinator's child mirrors between the Agents and Teams trees", async () => {
+    const { createTeam, addMember } = await import("../teams");
+    await createTeam("crew", "user", 1700000000);
+    for (const id of ["agent-cyc-b", "agent-spoke", "agent-hub"]) await addMember("crew", id);
+    const { dashboard, forest } = forestDashboard();
+    // The Teams tree is built from the complete agent list, the hidden coordinator included.
+    await waitFor(() => dashboard.teamsTree.flatList.length === 4, {
+      timeoutMs: WAIT_TIMEOUT_MS,
+      message: "the Teams tree to list @crew's three members",
+    });
+    const members = dashboard.teamsTree.flatList.flatMap((row) => row.kind === "team-member" ? [row.agent] : []);
+    expect(members).toEqual([forest.agent("agent-cyc-b"), forest.agent("agent-spoke"), forest.agent("agent-hub")]);
+
+    // Selected in Teams, each member with an Agents row mirrors into the Agents tree.
+    dashboard.handleInput("2");
+    dashboard.handleInput("j"); // @crew
+    for (const id of ["agent-cyc-b", "agent-spoke"]) {
+      dashboard.handleInput("j");
+      expect(dashboard.activeSelectionSource).toBe("teams");
+      expect(dashboard.teamsTree.selectedMember).toEqual({ teamName: "crew", agent: forest.agent(id) });
+      expect(dashboard.agentTree.selectedAgent).toBe(forest.agent(id));
+    }
+    // The coordinator has no Agents row: the Agents tree holds no selection for it.
+    dashboard.handleInput("j");
+    expect(dashboard.teamsTree.selectedMember).toEqual({ teamName: "crew", agent: forest.agent("agent-hub") });
+    expect(dashboard.agentTree.selection).toBeNull();
+
+    // Selected in Agents, each mirrors into the Teams tree.
+    dashboard.handleInput("1");
+    for (const id of ["agent-cyc-b", "agent-spoke"]) {
+      dashboard.handleInput("@");
+      const d = assertDialog(dashboard.dialog, "fuzzy");
+      d.onSelect(d.allItems.findIndex((item) => item.startsWith(`forest/${id}  `)));
+      expect(dashboard.activeSelectionSource).toBe("agents");
+      dashboard.handleInput("2");
+      expect(dashboard.teamsTree.selectedMember).toEqual({ teamName: "crew", agent: forest.agent(id) });
+      dashboard.handleInput("1");
+    }
   });
 });

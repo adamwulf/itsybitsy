@@ -4,13 +4,13 @@
 
 import type { Component } from "@mariozechner/pi-tui";
 import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
-import { computeAge, resolveAgentIcon, isRunningState, isVisibleUnderRunningFilter, subtreeHasNonStopped, type Agent, type FlatEntry, type RemoteEntry } from "../agents";
+import { computeAge, resolveAgentIcon, isRunningState, isVisibleUnderRunningFilter, nonStoppedSubtrees, type Agent, type FlatEntry, type RemoteEntry } from "../agents";
 import type { RepoHealthReport } from "../health-check";
 import type { Selection } from "./selection";
 import { getStateColors } from "./color-scheme";
 import { RESET, BOLD, DIM, ITALIC, REVERSE, RED, UNDERLINE, YELLOW } from "./colors";
-import { collectPeerRepos, favoriteRemoteAgents, peerEntryKey, remoteDisplayName, rootSpawnEpochs, truncatePeerField, visibleRemoteAgents, type PeerRepo } from "./peer-repos";
-import type { RemoteAgent } from "../peers/peer-link";
+import { collectPeerRepos, peerEntryKey, remoteDisplayName, truncatePeerField, type PeerRepo } from "./peer-repos";
+import { drawForest, favoriteNodes, inSpawnOrder, localForest, type ForestNode, type LocalAgentRow, type TreeAgentRow } from "./agent-forest";
 import { repoDisplayName, type RepoEntry } from "../registry";
 import { peerLinkStatus, type PeerLinkState } from "../peers/poller";
 import { localAgentKey, repoRowKey } from "./row-keys";
@@ -114,11 +114,43 @@ export function favoriteStar(isFavorite: boolean, selected: boolean = false): st
   return selected ? "★ " : `${YELLOW}★${RESET} `;
 }
 
+/**
+ * What an agent row shows, as plain data. A local `Agent` (formatAgentRow)
+ * and a peer's agent (formatRemoteAgentRow) each map onto it, so both kinds
+ * share one row layout and neither is ever built as the other's type.
+ */
+export interface AgentRowFields {
+  /** The agent names a manager that is not found: drawn as a `⚠ ` prefix. */
+  orphaned: boolean;
+  icon: string;
+  /** The nickname, else the id (agentDisplayName, remoteDisplayName). */
+  name: string;
+  /** The agent's state, shown through displayState. */
+  state: string;
+  age: string;
+  model: string;
+  /** One line of the summary, else the prompt; shown in full-width rows only. */
+  summary: string;
+}
+
+/**
+ * A peer's row: the remote marker, plus the guards for the other install's
+ * text that formatAgentFieldsRow keeps for it. Italic, and italic plus dim
+ * with an uncolored state while the peer is not connected.
+ */
+export interface PeerRowMarker {
+  offline: boolean;
+}
+
+/** The visible width of a row's name prefix (connector + ⚠ + icon + star + name). */
+function rowNamePrefixWidth(row: Pick<AgentRowFields, "orphaned" | "icon" | "name">, connector: string, isFavorite: boolean): number {
+  const orphanedPrefix = row.orphaned ? "⚠ " : "";
+  return visibleWidth(`${connector}${orphanedPrefix}${row.icon} ${favoriteStar(isFavorite)}${row.name}`);
+}
+
 /** Compute the visible width of the name prefix (connector + icon + star + repo/id) for an agent row */
 function agentNamePrefixWidth(agent: Agent, connector: string, isFavorite: boolean): number {
-  const orphanedPrefix = agent.orphaned ? "⚠ " : "";
-  const icon = agentIcon(agent);
-  return visibleWidth(`${connector}${orphanedPrefix}${icon} ${favoriteStar(isFavorite)}${agentDisplayName(agent)}`);
+  return rowNamePrefixWidth({ orphaned: !!agent.orphaned, icon: agentIcon(agent), name: agentDisplayName(agent) }, connector, isFavorite);
 }
 
 /** Width threshold at or below which compact mode is used */
@@ -140,34 +172,69 @@ export function formatAgentRow(
   hasQuestion: boolean = false,
   isFavorite: boolean = false,
 ): string {
+  const row: AgentRowFields = {
+    orphaned: !!agent.orphaned,
+    icon: agentIcon(agent),
+    name: agentDisplayName(agent),
+    state: agent.state,
+    age: agent.age,
+    model: agent.meta.model,
+    summary: (agent.meta.summary ?? agent.meta.prompt).replace(/\n/g, " "),
+  };
+  return formatAgentFieldsRow(row, connector, selected, width, nameColWidth, stateColWidth, hasQuestion, isFavorite);
+}
+
+/**
+ * The agent row layout, local and remote: `<connector>[⚠ ]<icon> [★ ]<name>
+ * <state>  <age>`, plus `  <model>  <summary>` above COMPACT_WIDTH_THRESHOLD.
+ * The name is red while the agent has a pending question. A row wider than
+ * `width` is cut at its right edge, never by moving its state column.
+ *
+ * The state color is looked up as an own property (remoteStateColor), so a
+ * state such as `constructor` never picks an inherited function. A peer's row
+ * (`peer`) also keeps the remote marker and cuts its state to the state
+ * column, since both are the other install's text.
+ */
+export function formatAgentFieldsRow(
+  row: AgentRowFields,
+  connector: string,
+  selected: boolean,
+  width: number,
+  nameColWidth: number,
+  stateColWidth: number,
+  hasQuestion: boolean,
+  isFavorite: boolean,
+  peer?: PeerRowMarker,
+): string {
   const compact = width <= COMPACT_WIDTH_THRESHOLD;
-  const orphanedPrefix = agent.orphaned ? "⚠ " : "";
-  const icon = agentIcon(agent);
-  const state = displayState(agent.state);
-  const stateColor = getStateColors()[state] ?? getStateColors().unknown;
+  const orphanedPrefix = row.orphaned ? "⚠ " : "";
+  const fullState = displayState(row.state);
+  const state = peer ? truncatePeerField(fullState, stateColWidth) : fullState;
+  const stateColor = peer?.offline ? "" : remoteStateColor(fullState);
 
   const nameColor = hasQuestion ? RED : "";
   const nameEnd = hasQuestion ? RESET : "";
-  const namePrefix = `${connector}${orphanedPrefix}${icon} ${favoriteStar(isFavorite, selected)}${nameColor}${agentDisplayName(agent)}${nameEnd}`;
+  const namePrefix = `${connector}${orphanedPrefix}${row.icon} ${favoriteStar(isFavorite, selected)}${nameColor}${row.name}${nameEnd}`;
   const namePad = Math.max(0, nameColWidth - visibleWidth(namePrefix));
-  const coloredState = `${stateColor}${state}${RESET}${" ".repeat(Math.max(0, stateColWidth - state.length))}`;
-  const paddedAge = agent.age.padStart(AGE_COL_WIDTH);
+  // The color ends at the state word, before its padding: under a selected
+  // row's REVERSE the state color becomes the background, so a color left on
+  // through the padding would paint past the word.
+  const coloredState = `${stateColor}${state}${RESET}${" ".repeat(Math.max(0, stateColWidth - visibleWidth(state)))}`;
+  const paddedAge = row.age.padStart(AGE_COL_WIDTH);
 
   let line: string;
   if (compact) {
     line = `${namePrefix}${" ".repeat(namePad)}  ${coloredState}  ${paddedAge}`;
   } else {
-    const promptText = (agent.meta.summary ?? agent.meta.prompt).replace(/\n/g, " ");
-    line = `${namePrefix}${" ".repeat(namePad)}  ${coloredState}  ${paddedAge}  ${agent.meta.model}  ${promptText}`;
+    line = `${namePrefix}${" ".repeat(namePad)}  ${coloredState}  ${paddedAge}  ${row.model}  ${row.summary}`;
+  }
+  if (peer) {
+    // The remote marker runs the whole row: re-applied after every reset.
+    const style = peer.offline ? ITALIC + DIM : ITALIC;
+    line = `${style}${line.replaceAll(RESET, RESET + style)}${RESET}`;
   }
 
-  const truncated = truncateToWidth(line, width, "");
-  if (selected) {
-    const pad = Math.max(0, width - visibleWidth(truncated));
-    const highlighted = truncated.replaceAll(RESET, RESET + REVERSE);
-    return `${REVERSE}${highlighted}${" ".repeat(pad)}${RESET}`;
-  }
-  return truncated;
+  return highlightRow(truncateToWidth(line, width, ""), selected, width);
 }
 
 /** Format system coordinator row for the tree */
@@ -187,13 +254,7 @@ export function formatCoordinatorRow(
   const paddedAge = age.padStart(AGE_COL_WIDTH);
 
   const line = `${namePrefix}${" ".repeat(namePad)}  ${coloredState}  ${paddedAge}`;
-  const truncated = truncateToWidth(line, width, "");
-  if (selected) {
-    const pad = Math.max(0, width - visibleWidth(truncated));
-    const highlighted = truncated.replaceAll(RESET, RESET + REVERSE);
-    return `${REVERSE}${highlighted}${" ".repeat(pad)}${RESET}`;
-  }
-  return truncated;
+  return highlightRow(truncateToWidth(line, width, ""), selected, width);
 }
 
 /** Sentinel ID used to persist selection on the system coordinator */
@@ -234,7 +295,7 @@ export function remoteStateColor(state: string): string {
   return Object.hasOwn(colors, state) ? colors[state]! : colors.unknown!;
 }
 
-/** Reverse-video a selected row across its full width, as the local rows do. */
+/** Reverse-video a selected row across its full width. Every selectable tree row uses it. */
 function highlightRow(truncated: string, selected: boolean, width: number): string {
   if (!selected) return truncated;
   const pad = Math.max(0, width - visibleWidth(truncated));
@@ -254,13 +315,30 @@ export function formatRemoteRepoRow(
 }
 
 /**
- * A remote agent row: `<connector><icon> [★] <name>  <state>`, indented under its repo
- * header. nameColWidth and stateColWidth are the tree's shared columns, so
- * the state lines up with the local rows' state; as on a local row, a row
- * wider than the pane is cut at its right edge. The state is cut to its
- * column, since it is the other install's text. Dimmed while the peer is not
- * connected. The name is red while the agent has a pending question, as on a
- * local row.
+ * A remote agent's row fields. Age is counted from the peer's `createdEpoch`,
+ * clamped to between 0 and now and floored to whole seconds, so a skewed or
+ * hostile clock, or a fractional epoch, cannot draw a negative,
+ * exponent-length or fractional age.
+ */
+export function remoteRowFields(entry: Extract<RemoteEntry, { kind: "remote-agent" }>): AgentRowFields {
+  const { remote } = entry;
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    orphaned: entry.orphaned,
+    icon: remote.icon,
+    name: remoteDisplayName(remote),
+    state: remote.state,
+    age: computeAge(Math.floor(Math.min(now, Math.max(0, remote.createdEpoch)))),
+    model: remote.model ?? "—",
+    summary: remote.summary,
+  };
+}
+
+/**
+ * A remote agent row, in the local row layout (formatAgentFieldsRow) with
+ * the remote marker: italic, and dimmed while the peer is not connected.
+ * nameColWidth and stateColWidth are the tree's shared columns, so its
+ * columns line up with the local rows'.
  */
 export function formatRemoteAgentRow(
   entry: Extract<RemoteEntry, { kind: "remote-agent" }>,
@@ -271,21 +349,8 @@ export function formatRemoteAgentRow(
   isFavorite = false,
   hasQuestion = false,
 ): string {
-  const offline = entry.linkStatus !== "connected";
-  const style = offline ? ITALIC + DIM : ITALIC;
-  const prefix = entry.connector + entry.remote.agentIcon + " " + favoriteStar(isFavorite, selected).replace(RESET, RESET + style);
-  const name = remoteDisplayName(entry.remote);
-  const namePad = " ".repeat(Math.max(0, nameColWidth - visibleWidth(prefix) - visibleWidth(name)));
-  const fullState = displayState(entry.remote.state);
-  const state = truncatePeerField(fullState, stateColWidth);
-  const statePad = " ".repeat(Math.max(0, stateColWidth - visibleWidth(state)));
-  // The styling ends at the state word, before its padding, as on a local row:
-  // under a selected row's REVERSE the state color becomes the background, so
-  // a color left on through the padding would paint past the word.
-  const stateColor = offline ? "" : remoteStateColor(fullState);
-  const coloredName = hasQuestion ? `${RED}${name}${RESET}${style}` : name;
-  const line = `${style}${prefix}${coloredName}${namePad}  ${stateColor}${state}${RESET}${statePad}`;
-  return highlightRow(truncateToWidth(line, width, ""), selected, width);
+  return formatAgentFieldsRow(remoteRowFields(entry), entry.connector, selected, width, nameColWidth, stateColWidth,
+    hasQuestion, isFavorite, { offline: entry.linkStatus !== "connected" });
 }
 
 /**
@@ -317,146 +382,6 @@ export function formatPeerCoordinatorRow(
   const dim = entry.linkStatus === "offline" ? DIM : "";
   const line = `${dim}${branch}${ITALIC}${name}${RESET}${dim}${namePad}  ${peerLinkStateText(entry.linkStatus)}${dim}${tail}${RESET}`;
   return highlightRow(truncateToWidth(line, width, ""), selected, width);
-}
-
-/**
- * Rebuild box-drawing connectors (├──, └──, │) for the visible agents in
- * `entries`. Used when a filter hides intermediate agents — the connectors
- * computed at flatten time reference now-hidden ancestors, so each visible
- * agent's effective parent is the nearest visible ancestor in its
- * meta.manager chain, and "is last sibling" is recomputed against the
- * visible siblings only. Repo headers and the system coordinator pass
- * through untouched; order of entries is preserved. `allAgents` maps every
- * agent's fully qualified id (on the machine named `machine`) to the agent,
- * so the chain can walk past hidden ancestors. Every map here is keyed by
- * fully qualified id, so the same agent id in two repos never mixes.
- */
-function recomputeConnectorsForVisible(entries: FlatEntry[], allAgents: Map<string, Agent>, machine: string): FlatEntry[] {
-  const hasRepoHeaders = entries.some((e) => e.kind === "repo-header");
-  // Visible agent keys — to decide which managers in the chain are kept.
-  const visibleKeys = new Set<string>();
-  for (const e of entries) {
-    if (e.kind === "agent") visibleKeys.add(localAgentKey(machine, e.agent));
-  }
-
-  // For each visible agent, compute its effective parent (nearest visible
-  // ancestor in its meta.manager chain) and its visible-ancestor chain (root
-  // → A's parent), preserving the original meta.manager order. A manager is
-  // always in its agent's own repo (`ib new-agent` resolves it in that repo's
-  // agents dir), so each manager is looked up under the agent's repo; one the
-  // lookup does not find ends the chain, and the agent is an effective root
-  // of its repo. A visited set guards against meta.manager cycles
-  // (self-reference, A→B→A); without it the loop would hang the TUI on every
-  // render.
-  const effectiveParentKey = new Map<string, string | null>();
-  const ancestorChain = new Map<string, string[]>();
-  for (const e of entries) {
-    if (e.kind !== "agent") continue;
-    const chain: string[] = [];
-    const visited = new Set<string>([e.agent.id]);
-    let mgr = e.agent.meta.manager;
-    while (mgr) {
-      if (visited.has(mgr)) break;
-      visited.add(mgr);
-      const mgrKey = localAgentKey(machine, { repoRegistryName: e.agent.repoRegistryName, id: mgr });
-      const parentAgent = allAgents.get(mgrKey);
-      if (!parentAgent) break;
-      // Only include managers that are visible.
-      if (visibleKeys.has(mgrKey)) chain.push(mgrKey);
-      mgr = parentAgent.meta.manager;
-    }
-    chain.reverse();
-    const key = localAgentKey(machine, e.agent);
-    ancestorChain.set(key, chain);
-    effectiveParentKey.set(key, chain.length > 0 ? chain[chain.length - 1]! : null);
-  }
-
-  // Per repo group, determine each visible agent's "is last visible sibling"
-  // bit. Siblings share an effective parent id (null for visible roots).
-  // Repo group boundaries: each repo-header starts a new group; absent any
-  // repo headers, the whole `entries` list is one group.
-  const isLastSibling = new Map<string, boolean>();
-  let groupStart = 0;
-  for (let i = 0; i <= entries.length; i++) {
-    const atBoundary = i === entries.length || entries[i]!.kind === "repo-header";
-    if (!atBoundary) continue;
-    // Process the previous group [groupStart, i).
-    const lastByParent = new Map<string | null, string>();
-    for (let j = groupStart; j < i; j++) {
-      const e = entries[j]!;
-      if (e.kind !== "agent") continue;
-      const key = localAgentKey(machine, e.agent);
-      lastByParent.set(effectiveParentKey.get(key) ?? null, key);
-    }
-    for (let j = groupStart; j < i; j++) {
-      const e = entries[j]!;
-      if (e.kind !== "agent") continue;
-      const key = localAgentKey(machine, e.agent);
-      isLastSibling.set(key, lastByParent.get(effectiveParentKey.get(key) ?? null) === key);
-    }
-    groupStart = i + 1;
-  }
-
-  // Count visible roots once — used by the single-repo no-header carve-out
-  // below (a sole visible root gets an empty connector, matching
-  // flattenAgentTree's `multiRoot ? [isLast] : []`). Hoisted out of the
-  // per-agent loop to keep this O(N) instead of O(N²).
-  let visibleRootCount = 0;
-  for (const p of effectiveParentKey.values()) if (p === null) visibleRootCount++;
-
-  // Build connector strings from the ancestor chain + per-node last-sibling
-  // bits. Matches flattenAgentTree's connector format exactly.
-  const result: FlatEntry[] = [];
-  for (const e of entries) {
-    if (e.kind !== "agent") {
-      result.push(e);
-      continue;
-    }
-    const key = localAgentKey(machine, e.agent);
-    const chain = ancestorChain.get(key) ?? [];
-    const ancestorIsLast: boolean[] = [];
-    for (const ancestorKey of chain) ancestorIsLast.push(isLastSibling.get(ancestorKey) ?? true);
-    ancestorIsLast.push(isLastSibling.get(key) ?? true);
-    // Roots: when there's no repo header (single-repo mode), a sole visible
-    // root gets no connector — matches flattenAgentTree's `multiRoot ? [isLast] : []`.
-    if (chain.length === 0 && !hasRepoHeaders && visibleRootCount <= 1) {
-      result.push({ ...e, connector: "" });
-      continue;
-    }
-    let connector = "";
-    for (let k = 0; k < ancestorIsLast.length - 1; k++) {
-      connector += ancestorIsLast[k] ? "    " : "│   ";
-    }
-    connector += ancestorIsLast[ancestorIsLast.length - 1] ? "└── " : "├── ";
-    result.push({ ...e, connector });
-  }
-  return result;
-}
-
-/** A root's connector is its own branch; a nested row's starts with an ancestor's "│   " or "    ". */
-function isRootConnector(connector: string): boolean {
-  return !/^[│ ]/.test(connector);
-}
-
-/**
- * Local and remote agents under one header, each root's subtree whole, in the
- * spawn order of the tree root it descends from (oldest first). The local rows
- * are not filtered yet, so each starts at its tree root. The remote rows are,
- * so a row moved up past a hidden manager sorts by `remoteRootEpochs`. Each
- * source is then already in that order and the sort is stable: each keeps its
- * last root last, and local agents stay ahead of remote agents spawned in the
- * same second.
- */
-function inSpawnOrder(rows: FlatEntry[], remoteRootEpochs: ReadonlyMap<RemoteAgent, number>): FlatEntry[] {
-  const subtrees: { epoch: number; rows: FlatEntry[] }[] = [];
-  for (const row of rows) {
-    if (row.kind !== "agent" && row.kind !== "remote-agent") continue;
-    if (subtrees.length === 0 || isRootConnector(row.connector)) {
-      subtrees.push({ epoch: row.kind === "agent" ? row.agent.meta.created_epoch : remoteRootEpochs.get(row.remote)!, rows: [] });
-    }
-    subtrees.at(-1)!.rows.push(row);
-  }
-  return subtrees.sort((a, b) => a.epoch - b.epoch).flatMap((subtree) => subtree.rows);
 }
 
 /** Agent tree component with height constraint and scrolling */
@@ -654,65 +579,53 @@ export class AgentTreeComponent implements Component {
     this.resyncAfterFilterChange();
   }
 
-  private localRows(): FlatEntry[] {
+  /**
+   * The flat list without archived agents (the watcher never sends one: it
+   * reads only the active agents dirs, and flattenAgentTree leaves archived
+   * agents and their subtrees out; only a hand-built list can hold one,
+   * whose rows then pass no favorite down). flattenAgentTree draws a single
+   * repo without a header; when one repo is registered, the tree adds its
+   * header while peer repos show (so peers' agents can join it) or while
+   * that header is the selection. `addedHeader` says the tree added it.
+   */
+  private localRows(): { rows: FlatEntry[]; addedHeader: boolean } {
     const rows = this.flatList.filter((f) => f.kind !== "agent" || !f.agent.archived);
     const repo = this.registeredRepos.length === 1 ? this.registeredRepos[0] : undefined;
     if (!repo || (!this.peerRepos.size && this.selectedId !== repoRowKey(repo.name))
-        || rows.some((row) => row.kind === "repo-header")) return rows;
+        || rows.some((row) => row.kind === "repo-header")) return { rows, addedHeader: false };
     const agents = rows.filter((row) => row.kind === "agent");
     const header: FlatEntry = { kind: "repo-header", repoName: repoDisplayName(repo), repoRegistryName: repo.name,
       repoPath: repo.path, hasAgents: agents.length > 0, hasRunningAgents: agents.some((r) => isRunningState(r.agent.state)),
       hasNonStoppedAgents: agents.some((r) => isVisibleUnderRunningFilter(r.agent.state)) };
     const coordinator = rows.filter((r) => r.kind === "system-coordinator");
-    // A single root in the headerless layout has no leading connector.
-    const oneRoot = agents.filter((r) => r.depth === 0).length === 1;
-    return [...coordinator, header, ...agents.map((r) => oneRoot
-      ? { ...r, connector: r.depth === 0 ? "└── " : "    " + r.connector } : r)];
+    return { rows: [...coordinator, header, ...agents], addedHeader: true };
   }
 
   /**
-   * Interleave each peer forest with its local agents by spawn time. Unmatched
-   * repos follow in display order, under a "Peer Only" parent-header when the
-   * local repos are grouped by parent directory.
+   * One repo's agent rows: the local agents beneath its header and its peers'
+   * agents as one forest, each tree placed by its root's spawn time, with the
+   * rows that `shows` accepts and their connectors (src/tui/agent-forest.ts).
    */
-  private unifiedRows(local: FlatEntry[]): FlatEntry[] {
-    if (!this.peerRepos.size && !this.peerCoordinators.length) return local;
-    const remaining = new Map(this.peerRepos);
-    const rows: FlatEntry[] = [];
-    const agentsFor = (repo: PeerRepo) => {
-      const favorites = this.favoritesOnly ? favoriteRemoteAgents(repo, this.favoriteAgentIds) : null;
-      return visibleRemoteAgents(repo, row => this.isSelectedRow(row) || (
-        (favorites === null || favorites.has(row))
-        && (this.repoFilter !== "running-only" || isVisibleUnderRunningFilter(row.remote.state))
-      ));
-    };
-    for (let i = 0; i < local.length; i++) {
-      const header = local[i]!;
-      const repo = header.kind === "repo-header" ? remaining.get(repoRowKey(header.repoRegistryName)) : undefined;
-      if (header.kind !== "repo-header" || !repo) {
-        rows.push(header);
-        if (header.kind === "system-coordinator") {
-          for (const row of this.peerCoordinators) {
-            if (!this.favoritesOnly || this.isSelectedRow(row)) rows.push(row);
-          }
-        }
-        continue;
-      }
-      remaining.delete(repoRowKey(header.repoRegistryName));
-      const agents = agentsFor(repo);
-      rows.push(agents.length > 0 && !header.hasAgents ? { ...header, hasAgents: true } : header);
-      const localAgents: FlatEntry[] = [];
-      while (local[i + 1]?.kind === "agent") localAgents.push(local[++i]!);
-      for (const row of inSpawnOrder([...localAgents, ...agents], rootSpawnEpochs(repo))) rows.push(row);
-    }
-    if (remaining.size > 0 && local.some((row) => row.kind === "parent-header")) {
-      rows.push({ kind: "parent-header", parentDir: "", displayName: PEER_ONLY_GROUP_NAME });
-    }
-    for (const repo of remaining.values()) {
-      rows.push(repo.header);
-      for (const agent of agentsFor(repo)) rows.push(agent);
-    }
-    return rows;
+  private repoRows(local: readonly LocalAgentRow[], peer: PeerRepo | undefined, bareLoneRoot = false): TreeAgentRow[] {
+    const localRoots = localForest(local, this.machineName);
+    const roots = peer ? inSpawnOrder(localRoots, peer.roots) : localRoots;
+    const favorites = this.favoritesOnly ? favoriteNodes(roots, this.favoriteAgentIds) : null;
+    const running = this.repoFilter === "running-only" ? nonStoppedSubtrees(roots) : null;
+    return drawForest(roots, (node) => this.shows(node, favorites, running), bareLoneRoot);
+  }
+
+  /**
+   * The filter predicate for agent rows, local and remote (SPEC §17.1,
+   * §20.5). The selected row always shows. Any other must pass the Favorites
+   * view (`favorites`, from favoriteNodes, while it is on) and the V filter's
+   * running-only rule (`running`, from nonStoppedSubtrees, while it is on):
+   * a stopped manager that has a live descendant in its forest stays, for
+   * context, whether it is local or remote.
+   */
+  private shows(node: ForestNode, favorites: ReadonlySet<ForestNode> | null, running: ReadonlySet<ForestNode> | null): boolean {
+    if (this.isSelectedRow(node.row)) return true;
+    if (favorites !== null && !favorites.has(node)) return false;
+    return running === null || running.has(node);
   }
 
   get visibleList(): FlatEntry[] {
@@ -743,90 +656,63 @@ export class AgentTreeComponent implements Component {
     return rows;
   }
 
+  /**
+   * The rows the tree shows (SPEC §17.1, §20.5). Each repo's agents, local
+   * and remote, come from repoRows. Repos only on peers follow the local
+   * rows in display order, under a "Peer Only" parent-header when the local
+   * repos are grouped by parent directory. The V filter and the Favorites
+   * view then drop the headers they leave empty, and pruneEmptyParentHeaders
+   * the parent-headers left without a repo.
+   *
+   * flattenAgentTree already drew the local connectors. The forest draws them
+   * again only when an agent can hide (running-only, Favorites), when peer
+   * repos show, or when the tree added the single repo's header; otherwise
+   * the flat list's rows pass through as they are.
+   */
   private buildVisibleList(): FlatEntry[] {
-    const base = this.unifiedRows(this.localRows());
-    if (!this.peerRepos.size && this.repoFilter === "all" && !this.favoritesOnly) return base;
-    // Running-only and the Favorites view can hide intermediate agents, so
-    // they need a key → agent lookup over the whole flat list (the favorites
-    // ancestor walk and the connector rebuild). Build it once per read —
-    // visibleList is read many times per render.
-    const needsLookup = this.favoritesOnly || this.repoFilter === "running-only";
-    const allAgents = needsLookup ? this.buildAgentLookup() : new Map<string, Agent>();
-    // Favorites first, then the V filter (they compose).
-    let entries = this.favoritesOnly ? this.applyFavoritesFilter(base, allAgents) : base;
-    if (this.repoFilter !== "all") entries = this.applyRepoFilter(entries);
-    if (this.favoritesOnly) entries = this.dropAgentlessRepoHeaders(entries);
-    entries = this.pruneEmptyParentHeaders(entries);
-
-    // The precomputed connectors reference hidden ancestors, so rebuild them
-    // against only the visible subset.
-    if (needsLookup) entries = recomputeConnectorsForVisible(entries, allAgents, this.machineName);
-    if (this.peerRepos.size > 0) {
-      // Local and remote roots share one outermost branch under a header:
-      // each subtree before the last root continues it.
-      let rootFollows = false;
-      for (let i = entries.length - 1; i >= 0; i--) {
-        const row = entries[i]!;
-        if (row.kind !== "agent" && row.kind !== "remote-agent") {
-          rootFollows = false;
+    const { rows: local, addedHeader } = this.localRows();
+    const hides = this.favoritesOnly || this.repoFilter === "running-only";
+    const peered = this.peerRepos.size > 0;
+    const redraw = hides || peered || addedHeader;
+    const headerless = !local.some((row) => row.kind === "repo-header");
+    const remaining = new Map(this.peerRepos);
+    const rows: FlatEntry[] = [];
+    for (let i = 0; i < local.length; i++) {
+      const row = local[i]!;
+      if (row.kind === "agent" || row.kind === "repo-header") {
+        const run: LocalAgentRow[] = row.kind === "agent" ? [row] : [];
+        for (let next = local[i + 1]; next?.kind === "agent"; next = local[i + 1]) {
+          run.push(next);
+          i++;
+        }
+        if (row.kind === "agent") {
+          // Agents above every header: the headerless single-repo layout,
+          // which no peer joins. A lone root there draws no branch.
+          rows.push(...(hides ? this.repoRows(run, undefined, headerless) : run));
           continue;
         }
-        if (rootFollows) entries[i] = { ...row, connector: row.connector.replace(/^└/, "├").replace(/^    /, "│   ") };
-        if (isRootConnector(row.connector)) rootFollows = true;
+        const key = repoRowKey(row.repoRegistryName);
+        const peer = remaining.get(key);
+        remaining.delete(key);
+        const agents = redraw ? this.repoRows(run, peer) : run;
+        rows.push(withShownRemoteRows(row, agents), ...agents);
+        continue;
+      }
+      rows.push(row);
+      if (row.kind === "system-coordinator") {
+        for (const peer of this.peerCoordinators) {
+          if (!this.favoritesOnly || this.isSelectedRow(peer)) rows.push(peer);
+        }
       }
     }
-    return entries;
-  }
-
-  /** Map every agent's fully qualified id in the flat list to the agent. */
-  private buildAgentLookup(): Map<string, Agent> {
-    const byKey = new Map<string, Agent>();
-    for (const e of this._flatList) {
-      if (e.kind === "agent") byKey.set(this.agentKey(e.agent), e.agent);
+    if (remaining.size > 0 && local.some((row) => row.kind === "parent-header")) {
+      rows.push({ kind: "parent-header", parentDir: "", displayName: PEER_ONLY_GROUP_NAME });
     }
-    return byKey;
-  }
-
-  /**
-   * Favorites view, first pass: keep an agent iff it is a favorite, has a
-   * favorite ancestor, or is the selected row. The system coordinator and the
-   * headers pass through — dropAgentlessRepoHeaders and
-   * pruneEmptyParentHeaders remove the empty headers after the V filter ran.
-   * `byKey` maps every agent's fully qualified id in the flat list to it.
-   */
-  private applyFavoritesFilter(entries: FlatEntry[], byKey: Map<string, Agent>): FlatEntry[] {
-    return entries.filter((f) => {
-      if (f.kind !== "agent") return true;
-      return this.isSelectedRow(f) || this.hasFavoriteInChain(f.agent, byKey);
-    });
-  }
-
-  /**
-   * True if `agent` or any ancestor in its meta.manager chain is a favorite.
-   * A manager is always in its agent's own repo (`ib new-agent` resolves it in
-   * that repo's agents dir), so each one is looked up, and checked, under the
-   * agent's repo: the same id in another repo is another agent. A manager that
-   * is gone from the flat list (retired/merged — ib does not cascade) still
-   * counts if it is a favorite, so the orphans of a gone favorite manager keep
-   * showing; the walk ends there because the gone manager's own manager is
-   * unknown. Agents a favorite spawns in other repos record only
-   * meta.spawned_by, never meta.manager, and are not followed. A visited set
-   * guards against meta.manager cycles.
-   */
-  private hasFavoriteInChain(agent: Agent, byKey: Map<string, Agent>): boolean {
-    if (this.isFavorite(agent)) return true;
-    const visited = new Set<string>([agent.id]);
-    let mgr = agent.meta.manager;
-    while (mgr) {
-      if (visited.has(mgr)) return false;
-      visited.add(mgr);
-      const mgrKey = localAgentKey(this.machineName, { repoRegistryName: agent.repoRegistryName, id: mgr });
-      if (this.favoriteAgentIds.has(mgrKey)) return true;
-      const parent = byKey.get(mgrKey);
-      if (!parent) return false;
-      mgr = parent.meta.manager;
-    }
-    return false;
+    for (const repo of remaining.values()) rows.push(repo.header, ...this.repoRows([], repo));
+    if (!peered && this.repoFilter === "all" && !this.favoritesOnly) return rows;
+    let entries = this.repoFilter === "all" ? rows : this.applyRepoFilter(rows);
+    if (this.favoritesOnly) entries = this.dropAgentlessRepoHeaders(entries);
+    return this.pruneEmptyParentHeaders(entries);
   }
 
   /**
@@ -846,20 +732,16 @@ export class AgentTreeComponent implements Component {
   }
 
   /**
-   * The V filter (repoFilter "non-empty" / "running-only") over `entries`.
-   * Callers skip it for "all". Parent-header pruning and connector rebuilds
-   * happen in visibleList after every filter pass.
+   * The V filter's header rule (repoFilter "non-empty" / "running-only") over
+   * `entries`, whose agent rows repoRows already filtered. Callers skip it
+   * for "all". A header with no shown agent stays when it is selected,
+   * pinned, sticky-revealed, or (local) passes the mode's repo test.
    */
   private applyRepoFilter(entries: FlatEntry[]): FlatEntry[] {
     const sticky = this._stickyRevealedRepoPath;
-    const agentsVisible = entries.filter((f) => {
-      if (f.kind !== "agent" || this.repoFilter !== "running-only") return true;
-      // Keep local managers that provide context for a non-stopped descendant.
-      return isVisibleUnderRunningFilter(f.agent.state) || subtreeHasNonStopped(f.agent) || this.isSelectedRow(f);
-    });
-    return agentsVisible.filter((f, i) => {
+    return entries.filter((f, i) => {
       if (f.kind !== "repo-header" && f.kind !== "remote-repo-header") return true;
-      const next = agentsVisible[i + 1];
+      const next = entries[i + 1];
       if (next?.kind === "agent" || next?.kind === "remote-agent" || this.isSelectedRow(f)) return true;
       if (f.kind === "remote-repo-header") return this.pinnedRemoteRepoNames.has(f.repoRegistryName.toLowerCase());
       const passes = this.repoFilter === "non-empty" ? f.hasAgents : f.hasNonStoppedAgents;
@@ -917,7 +799,7 @@ export class AgentTreeComponent implements Component {
     // Only stick if the matching repo-header would otherwise be filtered
     // out by the active filter — otherwise it's already visible on its own
     // merits and sticky would just hide stale state on the next toggle.
-    const header = this.localRows().find(
+    const header = this.localRows().rows.find(
       (f) => f.kind === "repo-header" && f.repoPath === repoPath
     );
     if (!header || header.kind !== "repo-header") {
@@ -1101,6 +983,15 @@ export class AgentTreeComponent implements Component {
     return null;
   }
 
+  /**
+   * Every remote agent row of every peer repo, shown or not (SPEC §20.5), in
+   * repo order: the remote side of the `s` dialog's fan-out (send-fanout.ts),
+   * which V and Favorites must not narrow.
+   */
+  remoteAgentRows(): Extract<RemoteEntry, { kind: "remote-agent" }>[] {
+    return [...this.peerRepos.values()].flatMap((peerRepo) => peerRepo.nodes.map(({ row }) => row));
+  }
+
   /** Select this local agent's row (its fully qualified id, in its own repo). Returns true if found. */
   selectAgent(agent: Agent): boolean {
     return this.selectAgentRow(this.agentKey(agent), agent.repoPath);
@@ -1130,7 +1021,7 @@ export class AgentTreeComponent implements Component {
     // Repo headers may be filtered out by repoFilter; set selectedId first
     // so updateStickyReveal can decide whether to keep the header visible,
     // then re-find selectedIndex in the post-sticky visibleList.
-    const header = this.localRows().find(
+    const header = this.localRows().rows.find(
       (f) => f.kind === "repo-header" && f.repoPath === repoPath
     );
     if (!header) return false;
@@ -1558,8 +1449,8 @@ export class AgentTreeComponent implements Component {
       } else if (item.kind === "remote-coordinator") {
         maxNameWidth = Math.max(maxNameWidth, visibleWidth(PEER_BRANCH_LAST + item.peerName));
       } else if (item.kind === "remote-agent") {
-        const star = favoriteStar(this.favoriteAgentIds.has(peerEntryKey(item)));
-        maxNameWidth = Math.max(maxNameWidth, visibleWidth(repoIndent + item.connector + item.remote.agentIcon + " " + star + remoteDisplayName(item.remote)));
+        const isFavorite = this.favoriteAgentIds.has(peerEntryKey(item));
+        maxNameWidth = Math.max(maxNameWidth, rowNamePrefixWidth(remoteRowFields(item), repoIndent + item.connector, isFavorite));
       }
     }
     const stateColWidth = computeStateColWidth(visible);
@@ -1610,13 +1501,7 @@ export class AgentTreeComponent implements Component {
           healthIndicator = hasError ? " 🔴" : " ⚠️";
         }
         const truncated = truncateToWidth(`${repoIndent}${BOLD}${triangle} ${item.repoName}${healthIndicator}${RESET}`, width, "");
-        if (selected) {
-          const pad = Math.max(0, width - visibleWidth(truncated));
-          const highlighted = truncated.replaceAll(RESET, RESET + REVERSE);
-          lines.push(`${REVERSE}${highlighted}${" ".repeat(pad)}${RESET}`);
-        } else {
-          lines.push(truncated);
-        }
+        lines.push(highlightRow(truncated, selected, width));
       } else {
         const hasQ = this.questionAgentKeys.has(this.agentKey(item.agent));
         // Indent the whole agent row with its repo subtree when grouping is
@@ -1660,17 +1545,52 @@ export class AgentTreeComponent implements Component {
 
   /**
    * The hint for a Favorites view with no agent row. Same rule as the
-   * favorites pass (hasFavoriteInChain over the non-archived agents): if any
-   * agent passes it, only the V filter can have hidden it; otherwise the
-   * favorites pass has nothing to show (no favorites, or only ids of gone
-   * agents with no orphans left here).
+   * Favorites view (favoriteNodes over every repo's forest, local and
+   * remote): if any agent passes it, only the V filter can have hidden it;
+   * otherwise the Favorites view has nothing to show (no favorites, or only
+   * ids of gone agents with no orphans left here).
    */
   private favoritesEmptyHint(): string {
-    const byKey = this.buildAgentLookup();
-    const hasFavoriteRow = this._flatList.some(
-      (f) => f.kind === "agent" && !f.agent.archived && this.hasFavoriteInChain(f.agent, byKey),
-    );
-    const hasPeerFavorite = [...this.peerRepos.values()].some(repo => favoriteRemoteAgents(repo, this.favoriteAgentIds).size > 0);
+    const hasFavorite = (roots: readonly ForestNode[]): boolean => favoriteNodes(roots, this.favoriteAgentIds).size > 0;
+    const hasFavoriteRow = agentRuns(this.localRows().rows).some((run) => hasFavorite(localForest(run, this.machineName)));
+    const hasPeerFavorite = [...this.peerRepos.values()].some((repo) => hasFavorite(repo.roots));
     return hasFavoriteRow || hasPeerFavorite ? "No favorites match the V filter" : "No favorites — press . on an agent";
   }
+}
+
+/**
+ * A shared repo header whose agent, running and non-stopped flags also count
+ * the remote rows that show beneath it (SPEC §20.5), as the local rows
+ * already do; the header itself when no shown remote row changes a flag.
+ * These flags feed the V filter's empty-repo rule.
+ */
+function withShownRemoteRows(
+  header: Extract<FlatEntry, { kind: "repo-header" }>,
+  rows: readonly TreeAgentRow[],
+): Extract<FlatEntry, { kind: "repo-header" }> {
+  const states = rows.flatMap((row) => (row.kind === "remote-agent" ? [row.remote.state] : []));
+  if (states.length === 0) return header;
+  const flags = {
+    hasAgents: true,
+    hasRunningAgents: header.hasRunningAgents || states.some(isRunningState),
+    hasNonStoppedAgents: header.hasNonStoppedAgents || states.some(isVisibleUnderRunningFilter),
+  };
+  const changed = flags.hasAgents !== header.hasAgents || flags.hasRunningAgents !== header.hasRunningAgents
+    || flags.hasNonStoppedAgents !== header.hasNonStoppedAgents;
+  return changed ? { ...header, ...flags } : header;
+}
+
+/** The runs of consecutive local agent rows in `rows`: each repo's agents, beneath its header. */
+function agentRuns(rows: readonly FlatEntry[]): LocalAgentRow[][] {
+  const runs: LocalAgentRow[][] = [];
+  let run: LocalAgentRow[] | null = null;
+  for (const row of rows) {
+    if (row.kind !== "agent") {
+      run = null;
+      continue;
+    }
+    if (run === null) runs.push(run = []);
+    run.push(row);
+  }
+  return runs;
 }

@@ -113,6 +113,16 @@ export function metadataCli(model: unknown): AgentCli | undefined {
 }
 
 /**
+ * The CLI to treat an agent as when its behavior depends on the CLI: which
+ * input box the dashboard slices off a capture, which state parser reads a
+ * snapshot, and whether the watchdog runs its Claude-only recovery. Absent,
+ * bare and unparseable models are Claude.
+ */
+export function metadataCliOrClaude(model: unknown): AgentCli {
+  return metadataCli(model) ?? "claude";
+}
+
+/**
  * Human-readable name of the CLI program an agent runs, for display (the info
  * panel's process stoplight). `fugu` is Codex-backed, so its process is Codex.
  */
@@ -126,11 +136,19 @@ export function cliDisplayName(cli: AgentCli): string {
 }
 
 /**
+ * Every text {@link kernelSandboxStatus} returns: what the info panel's
+ * `Sandbox:` line shows, and the closed set a paired machine's agent entry
+ * may carry (SPEC §20.4).
+ */
+export const KERNEL_SANDBOX_STATES = ["enabled", "disabled", "unavailable (unknown CLI)"] as const;
+export type KernelSandboxState = (typeof KERNEL_SANDBOX_STATES)[number];
+
+/**
  * Describe the frozen itsybitsy kernel-sandbox toggle for display. Every known
  * CLI supports either state; disabled agents retain their CLI's native
  * protections plus itsybitsy's hooks. An unknown CLI has no wrapper.
  */
-export function kernelSandboxStatus(meta: { id?: string; model?: unknown; sandbox?: { enabled?: boolean } }): string {
+export function kernelSandboxStatus(meta: { id?: string; model?: unknown; sandbox?: { enabled?: boolean } }): KernelSandboxState {
   const cli = metadataCli(meta.model);
   if (!cli) return "unavailable (unknown CLI)";
   return meta.id !== "@system" && resolveSandboxEnabled(meta.sandbox?.enabled) ? "enabled" : "disabled";

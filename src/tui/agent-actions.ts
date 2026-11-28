@@ -5,9 +5,8 @@ import * as runtimeNames from "../runtime-names";
  * Each function takes a context object that provides access to dashboard state.
  */
 
-import { existsSync } from "node:fs";
 import { stat, readdir } from "node:fs/promises";
-import { dirname, join, basename } from "node:path";
+import { basename } from "node:path";
 import { agentWorktreePath } from "../agents";
 import type { Agent, FlatEntry, PendingQuestion, RemoteEntry } from "../agents";
 import type { RepoEntry } from "../registry";
@@ -17,31 +16,22 @@ import { createRepo } from "../create-repo";
 import { checkCloneUrl, cloneDestination, cloneRepo, resolveCloneRoot } from "../clone-repo";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import {
-  retireAgent, nukeAgent, nukeAllAgents, resumeAgent, pauseAgent, reassignAgent, renameAgent,
-  mergeCheckAgent, mergeAgent, newAgent,
-  acknowledgeQuestion, hooksStatus, interceptHooksStatus,
+  nukeAllAgents, resumeAgent,
+  newAgent,
+  hooksStatus, interceptHooksStatus,
   installSafetyHooks, uninstallSafetyHooks,
   installInterceptHook, uninstallInterceptHook,
   teamCreate, teamAdd, teamDelete, teamRemove, teamRemoveStoredMember,
 } from "../ib-commands";
-import {
-  effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, INVALID_PERMISSION_ENTRY, type PermissionChangeResult,
-} from "../agent-permissions";
+import { INVALID_PERMISSION_ENTRY, type PermissionChangeResult } from "../agent-permissions";
 import { repoNameFromFolder, sanitizeAgentNameInput } from "../validation";
 import type { NewAgentOptions, IbCommandResult } from "../ib-commands";
-import { pushFailedNotice } from "../push-failure";
-import { captureTmuxOutput, killTmuxSession, sendTmuxEscape, expandTabs } from "../tmux-poller";
-import { parseStateForCli } from "../parse-state";
-import { parseModel } from "../agent-cli";
-import type { AgentCli } from "../agent-cli";
+import { killTmuxSession, sendTmuxEscape } from "../tmux-poller";
 import { openInGhostty, openPathInGhostty } from "../ghostty";
-import { openRemoteTerminal } from "../peers/terminal-window";
-import { remoteTerminalDenial } from "../peers/remote-start-caller";
 import { buildFolderItems } from "./folder-browser";
 import { truncatePeerField } from "./peer-repos";
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
-import { EMPTY_DIFF, prepareDiffCopy } from "../peers/agent-diff";
 import { resolveDefaultAgentType } from "./default-agent-type";
 import type { DialogState, SetupItem, ConfigDialogItem } from "./dialog-handler";
 import { cleanRemoteText } from "../peers/peer-link";
@@ -51,28 +41,31 @@ import type { StagedTeamSendOptions, TeamSendResult } from "./message-send";
 import { choosePaths, peerAttachmentPrompt, promptAndStageAttachmentsIfNeeded } from "./attachment-prompt";
 import { peerAttachmentCandidates, stagePeerAttachments, type PeerAttachmentCandidate, type StagedPeerAttachments } from "../peers/dashboard-attachments";
 import { TextBuffer } from "./text-buffer";
+import { newSendTargetField } from "./send-target";
+import {
+  FanOutLedger, fanOutNotice, fanOutRecipients, noRecipientsNotice, PendingFanOut, startFanOut,
+  type FanOutChoice, type FanOutRecipient,
+} from "./send-fanout";
+import { prepareFanOutAttachments, type FanOutAttachments, type FanOutPicker } from "./fanout-attachments";
+import { remoteMessageTarget } from "./peer-repos";
+import { textHeader } from "../peers/peer-outbox";
+import { remoteSendDenial } from "../peers/remote-start-caller";
 import { readConfig, writeConfig, CONFIG_KEYS, defaultUserConfigPath } from "../config";
 import { attachmentSettingKey, TRANSFER_SETTING_BOUNDS } from "../peers/transfer-limits";
 import type { ConfigResult } from "../config";
 import { PEERS_TAB, SCHEDULED_TAB, syncNewAgentMachine, fuzzyFilterIndices, dialogTitleMaxWidth, elideLeft } from "./dialog-handler";
 import { openScheduledTab, type ScheduledTabOptions } from "./scheduled-dialog";
-import { displayState, computeStateColWidth, AGE_COL_WIDTH } from "./agent-tree";
-import { peerEntryKey, remoteTitle, type RemoteMessageEntry } from "./peer-repos";
+import { displayState, computeStateColWidth, remoteRowFields, AGE_COL_WIDTH } from "./agent-tree";
+import type { RemoteMessageEntry } from "./peer-repos";
+import {
+  localAgentHandle, questionAsker, remoteAgentHandle, selectedAgentHandle, selectedRemoteRow, showCoordinatorResetResult, showTeardownResult,
+  type AgentHandle, type RemoteAgentEntry, type SendControls, type SendDialogControls,
+} from "./agent-handle";
 import { fullyQualifiedAgentId } from "./row-keys";
 import type { PaneMode, TailLogMode } from "./pane-manager";
 import { isTailLogMode } from "./pane-manager";
 import { RESET, BOLD, DIM, RED } from "./colors";
-
-function classifyAgentCli(model: string | undefined | null): AgentCli {
-  if (!model) return "claude";
-  try {
-    return parseModel(model).cli;
-  } catch {
-    return "claude";
-  }
-}
 import { clampLeftWidthAbsolute } from "./widths";
-import { wordWrapLines } from "./wrap";
 import type { RepoHealthReport } from "../health-check";
 import { getResolvableWarnings, resolveHealthWarnings } from "../health-check";
 import { IB_COORDINATOR_SESSION, sanitizeTmuxInput, restartSystemCoordinator, restartSystemCoordinatorFresh, isCoordinatorRestartCommand, checkCoordinatorExists, getLastCoordinatorSpawnMode, discardSystemCoordinator } from "../coordinator";
@@ -82,6 +75,8 @@ import type { Team } from "../teams";
 import { collectorHealthDetail, type CollectorHealth } from "../sandbox-collector-light";
 import { remoteControlDetail, type RemoteControlStatus } from "../remote-control-light";
 import { telegramHelpDetail, type TelegramConnectionView } from "../channels/connection-view";
+// An import cycle: action-table.ts calls the handlers here. Neither module reads the other at load time.
+import { helpSections } from "./action-table";
 
 export const SCROLL_STEP = 10;
 
@@ -144,6 +139,11 @@ export interface RemoteSendHooks {
 /** Context interface — DashboardComponent satisfies this structurally */
 export interface ActionCtx {
   readonly dialog: DialogState;
+  /**
+   * `C` opened the selected row's tmux session in a terminal: poll its
+   * attach state every 3 s while the row stays selected (SPEC §13.8, §20.5).
+   */
+  watchOpenedTerminal?(): void;
   /** Send to a remote row (SPEC §20.5); true once the peer accepts. Aborting `controller` cancels. */
   submitRemoteMessage(remote: RemoteMessageEntry, text: string, controller?: AbortController, hooks?: RemoteSendHooks): Promise<boolean>;
   remoteStartPending: boolean;
@@ -160,6 +160,16 @@ export interface ActionCtx {
   runRemoteRowCommand(row: Extract<RemoteEntry, { kind: "remote-agent" }>, options: Pick<import("../peers/remote-lifecycle").RemoteLifecycleRequest, "action" | "checkOnly" | "keep">): Promise<string>;
   /** `b` on a remote agent: read (no change) or change its permissions on its machine (SPEC §20.4). */
   runRemotePermissions(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: Pick<import("../peers/remote-permissions").RemotePermissionRequest, "allow" | "canSpawnChildren">): Promise<import("../peers/remote-permissions").RemotePermissionOutcome>;
+  /** [Send Esc] on a remote agent: send Escape to its session on its machine (SPEC §20.4 "Remote Esc"). */
+  runRemoteEsc(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<void>;
+  /** `N`, `!` or `r` on a remote agent: the change on its machine, with no notice (SPEC §20.4 "Remote nickname, nuke and reassign"). */
+  runRemoteRowChange(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: import("../peers/remote-lifecycle").RemoteRowChange): Promise<import("../peers/remote-lifecycle").RemoteLifecycleOutcome>;
+  /** `r` on a remote agent: the managers its machine's picker offers, in its order. */
+  readRemoteReassignCandidates(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<string[]>;
+  /** `S` on a remote agent: its machine saves the snapshot, wrapped at `width` (SPEC §20.4 "Remote snapshots"). */
+  runRemoteSnapshot(row: Extract<RemoteEntry, { kind: "remote-agent" }>, width: number): Promise<import("../peers/remote-snapshot").RemoteSnapshotReply>;
+  /** `S`'s note on a remote agent's snapshot `name`, written on its machine. */
+  runRemoteSnapshotNote(row: Extract<RemoteEntry, { kind: "remote-agent" }>, name: string, note: string): Promise<void>;
   /** Acknowledge a peer question on its machine (SPEC §20.5); it leaves the list at once. */
   acknowledgePeerQuestion(peer: NonNullable<PendingQuestion["peer"]>, id: string): Promise<void>;
   agentTree: {
@@ -176,7 +186,17 @@ export interface ActionCtx {
     selectByRepoPath(repoPath: string): boolean;
     selectSystemCoordinator(): boolean;
     remoteAgentRow(peerId: string, repo: string, id: string): Extract<RemoteEntry, { kind: "remote-agent" }> | null;
+    /** Every remote agent row, shown or not: the remote side of the `s` dialog's fan-out (send-fanout.ts). */
+    remoteAgentRows(): Extract<RemoteEntry, { kind: "remote-agent" }>[];
   };
+  /**
+   * Hold a fan-out (plan Phase 12, SPEC §20.5) from Send until its `done`
+   * settles, shown or not: dashboard shutdown stops it and waits for it up to
+   * the 2 s quit bound (`shutdownPeerTransfers`). Once it is `visible`, it is
+   * one pending entry in the header alert, and Esc acts on the newest visible
+   * one.
+   */
+  trackFanOut(fanOut: PendingFanOut): void;
   /**
    * §17.3a / §17.3: handlers that need to gate on the FOCUSED PANEL (the
    * team-send branch, the `@`-jump's "always force-select in Agents" rule) read
@@ -322,67 +342,27 @@ export interface ActionCtx {
   getSnapshotPaneWidth(): number;
 }
 
+/** `x` on an agent, local or remote: the retire confirm. */
 export function handleRetire(ctx: ActionCtx) {
-  const row = ctx.remoteSelection;
-  if (row?.kind === "remote-agent") {
-    retireDialog(ctx, remoteAgentLabel(row), () => ctx.runRemoteRowCommand(row, { action: "retire" }));
-    return;
-  }
-  if (ctx.agentTree.isSystemCoordinatorSelected) return;
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
-  confirmRetire(ctx, agent);
-}
-
-function showTeardownResult(ctx: ActionCtx, summary: string, warnings: string, kind: "info" | "error" = "info") {
-  ctx.setNotice(summary, kind);
-  if (warnings) ctx.showDialog({ type: "cleanup-warnings", text: `${summary}\n\n${warnings}`, offset: 0 });
-}
-
-function showCoordinatorResetResult(ctx: ActionCtx, agent: Agent, result: IbCommandResult) {
-  if (result.ok) {
-    showTeardownResult(ctx, `Reset coordinator ${agent.id}`, result.stderr);
-  } else if (result.cleanupWarnings) {
-    showTeardownResult(ctx, `Could not reset coordinator ${agent.id}`, result.stderr, "error");
-  } else {
-    ctx.setNotice(`Reset failed: ${result.stderr || result.stdout}`, "error");
-  }
+  const handle = selectedAgentHandle(ctx);
+  if (handle) retireDialog(ctx, handle);
 }
 
 /**
- * The retire flow for one agent: a confirm dialog, then `retireAgent`. Shared
- * by `x` on an agent (`handleRetire`) and the "Retire" row of the team-member
- * picker (`handleManageTeamMember`).
+ * The retire flow for one agent: a confirm dialog, then the handle's retire.
+ * Shared by `x` on an agent (`handleRetire`) and the "Retire" row of the
+ * team-member picker (`handleManageTeamMember`).
  */
-function remoteAgentLabel(row: Extract<RemoteEntry, { kind: "remote-agent" }>) {
-  return `${row.peerName}/${row.remote.repoRegistryName}/${row.remote.id}`;
-}
-
-/** Whether `row` is still the selection, after a peer request it waited on. */
-function isRemoteRowSelected(ctx: ActionCtx, row: Extract<RemoteEntry, { kind: "remote-agent" }>) {
-  const selected = ctx.remoteSelection;
-  return selected?.kind === "remote-agent" && row.peerId === selected.peerId &&
-    row.remote.id === selected.remote.id && row.remote.repoRegistryName === selected.remote.repoRegistryName;
-}
-
-function confirmRetire(ctx: ActionCtx, agent: Agent) {
-  retireDialog(ctx, agent.id, async () => {
-    const result = await retireAgent(agent);
-    if (result.ok) showTeardownResult(ctx, `Retired ${agent.id}`, result.stderr);
-    else ctx.setNotice(`Retire failed: ${result.stderr || result.stdout}`, "error");
-  });
-}
-
-function retireDialog(ctx: ActionCtx, label: string, retire: () => Promise<unknown>) {
+function retireDialog(ctx: ActionCtx, handle: AgentHandle) {
   ctx.showDialog({
     type: "confirm",
-    prompt: `Retire agent ${label}?`,
+    prompt: `Retire agent ${handle.label}?`,
     confirmLabel: "Retire",
     focusedButton: "cancel",
     confirmColor: RED,
     onYes: () => {
       ctx.closeDialog();
-      ctx.executeAndRefresh(async () => { await retire(); });
+      ctx.executeAndRefresh(() => handle.retire());
     },
   });
 }
@@ -446,24 +426,23 @@ export function handleRestartSystemCoordinator(ctx: ActionCtx) {
 
 export function handleNuke(ctx: ActionCtx) {
   if (ctx.agentTree.isSystemCoordinatorSelected) return;
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) {
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) {
+    // A remote row without an agent (a remote-only header, a peer
+    // coordinator) has no `!` (the guard refuses it): never this machine's nuke-all.
+    if (selectedRemoteRow(ctx)) return;
     // No agent selected — offer nuke-all (emergency stop for entire repo)
     handleNukeAll(ctx);
     return;
   }
   ctx.showDialog({
     type: "confirm",
-    prompt: `${RED}FORCE KILL ${agent.id}? This cannot be undone.${RESET}`,
+    prompt: `${RED}FORCE KILL ${handle.label}? This cannot be undone.${RESET}`,
     confirmLabel: "Nuke",
     focusedButton: "cancel",
     onYes: () => {
       ctx.closeDialog();
-      ctx.executeAndRefresh(async () => {
-        const result = await nukeAgent(agent);
-        if (result.ok) showTeardownResult(ctx, `Nuked ${agent.id}`, result.stderr);
-        else ctx.setNotice(`Nuke failed: ${result.stderr || result.stdout}`, "error");
-      });
+      ctx.executeAndRefresh(() => handle.nuke());
     },
   });
 }
@@ -517,9 +496,9 @@ export function handleNukeAll(ctx: ActionCtx) {
 }
 
 export function handleResume(ctx: ActionCtx) {
-  const row = ctx.remoteSelection;
-  if (row?.kind === "remote-agent") {
-    ctx.executeAndRefresh(async () => { await ctx.runRemoteRowCommand(row, { action: "resume" }); });
+  const handle = selectedAgentHandle(ctx);
+  if (handle) {
+    ctx.executeAndRefresh(() => handle.resume());
     return;
   }
   if (ctx.agentTree.isSystemCoordinatorSelected) {
@@ -575,166 +554,91 @@ export function handleResume(ctx: ActionCtx) {
         coordinatorSpawnsInFlight.delete(spawnKey);
       }
     });
-    return;
   }
-
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
-
-  // No state gate here: we defer to resumeAgent()'s authoritative tmux-liveness
-  // check (src/ib-commands.ts) rather than the racy 2s agent.state snapshot from
-  // detectAgentStates(). A genuinely-finished agent reads "stopped" (a "complete"
-  // agent only shows "complete" while its tmux session is alive), and a live
-  // agent's resume is correctly refused by resumeAgent()'s `tmux has-session`
-  // guard. That liveness check is the single source of truth for refusing.
-  //
-  // Concurrent-press protection is now durable, not in-memory: resumeAgent()
-  // takes the cross-process op-guard (kind `restarting`) at its top, so a
-  // mashed 'R' (or a shell `ib resume`, or a second `ib watch`) gets a refusal
-  // whose stderr ("Agent is currently restarting…") we surface verbatim below.
-
-  // Immediate feedback — resumeAgent() can block for several seconds.
-  ctx.setNotice(`Resuming ${agent.id}…`, "info");
-  ctx.executeAndRefresh(async () => {
-    const result = await resumeAgent(agent);
-    if (agent.meta.agentType === REPO_COORDINATOR_TYPE) showCoordinatorResetResult(ctx, agent, result);
-    else if (result.ok) ctx.setNotice(`Resumed ${agent.id}`, "info");
-    else ctx.setNotice(`Resume failed: ${result.stderr || result.stdout}`, "error");
-  });
 }
 
 const PAUSE_STOPPED_NOTICE = "Can only pause running, waiting, or complete agents";
 
 export function handlePause(ctx: ActionCtx) {
-  const row = ctx.remoteSelection;
-  if (row?.kind === "remote-agent") {
-    // The state the peer last reported; the peer checks it again.
-    if (row.remote.state === "stopped") { ctx.setNotice(PAUSE_STOPPED_NOTICE, "error"); return; }
-    pauseDialog(ctx, remoteAgentLabel(row), () => ctx.runRemoteRowCommand(row, { action: "pause" }));
-    return;
-  }
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
-  if (agent.state === "stopped" || agent.archived) {
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) return;
+  if (!handle.canPause) {
     ctx.setNotice(PAUSE_STOPPED_NOTICE, "error");
     return;
   }
-  pauseDialog(ctx, agent.id, async () => {
-    const result = await pauseAgent(agent);
-    if (result.ok) ctx.setNotice(`Paused ${agent.id}`, "info");
-    else ctx.setNotice(`Pause failed: ${result.stderr || result.stdout}`, "error");
-  });
-}
-
-function pauseDialog(ctx: ActionCtx, label: string, pause: () => Promise<unknown>) {
   ctx.showDialog({
     type: "confirm",
-    prompt: `Pause agent ${label}?`,
+    prompt: `Pause agent ${handle.label}?`,
     confirmLabel: "Pause",
     focusedButton: "cancel",
     onYes: () => {
       ctx.closeDialog();
-      ctx.executeAndRefresh(async () => { await pause(); });
+      ctx.executeAndRefresh(() => handle.pause());
     },
   });
-}
-
-/** Collect all descendant IDs of an agent (recursive). */
-function getDescendantIds(agent: Agent): Set<string> {
-  const ids = new Set<string>();
-  function walk(a: Agent) {
-    for (const child of a.children) {
-      ids.add(child.id);
-      walk(child);
-    }
-  }
-  walk(agent);
-  return ids;
 }
 
 const NO_PARENT_LABEL = "(No parent - make root)";
 
+/**
+ * 'r' — pick the selected agent's new manager, local or remote (SPEC §8.7):
+ * "(No parent)" first, then the candidates its handle reads (the local
+ * picker's rule, on this machine or the agent's own), in their order.
+ */
 export function handleReassign(ctx: ActionCtx) {
   if (ctx.agentTree.isSystemCoordinatorSelected) return;
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
-
-  // Collect all agents in the same repo, excluding:
-  // - the agent being reassigned
-  // - its descendants (circular dependency prevention)
-  // - worker agents (can't be managers)
-  // - archived agents
-  const descendantIds = getDescendantIds(agent);
-  const candidates = ctx.agentTree.flatList
-    .filter((f): f is Extract<FlatEntry, { kind: "agent" }> =>
-      f.kind === "agent" &&
-      f.agent.repoPath === agent.repoPath &&
-      f.agent.id !== agent.id &&
-      !descendantIds.has(f.agent.id) &&
-      !f.agent.meta.worker &&
-      !f.agent.archived
-    );
-
-  // Build display items: "(No parent)" first, then candidate agents
-  const allItems = [
-    NO_PARENT_LABEL,
-    ...candidates.map((f) => f.agent.id),
-  ];
-
-  ctx.showDialog({
-    type: "fuzzy",
-    prompt: `Reassign ${agent.id} to:`,
-    query: "",
-    allItems,
-    filteredIndices: allItems.map((_, i) => i),
-    filteredItems: [...allItems],
-    selectedIndex: 0,
-    onSelect: (originalIndex: number) => {
-      ctx.closeDialog();
-      const newManager = originalIndex === 0 ? null : candidates[originalIndex - 1]!.agent.id;
-      const desc = newManager ?? "root";
-      ctx.executeAndRefresh(async () => {
-        const result = await reassignAgent(agent, newManager);
-        if (result.ok) ctx.setNotice(`Reassigned ${agent.id} → ${desc}`, "info");
-        else ctx.setNotice(`Reassign failed: ${result.stderr || result.stdout}`, "error");
-      });
-    },
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) return;
+  handle.reassignCandidates((candidates) => {
+    // Asked here, with nothing between it and showDialog: a peer's answer
+    // opens nothing once another dialog is open or another row is selected.
+    if (!handle.canOpenResult()) return;
+    // Build display items: "(No parent)" first, then candidate agents
+    const allItems = [NO_PARENT_LABEL, ...candidates];
+    ctx.showDialog({
+      type: "fuzzy",
+      prompt: `Reassign ${handle.label} to:`,
+      query: "",
+      allItems,
+      filteredIndices: allItems.map((_, i) => i),
+      filteredItems: [...allItems],
+      selectedIndex: 0,
+      onSelect: (originalIndex: number) => {
+        ctx.closeDialog();
+        const newManager = originalIndex === 0 ? null : candidates[originalIndex - 1]!;
+        ctx.executeAndRefresh(() => handle.reassign(newManager));
+      },
+    });
   });
 }
 
 /**
- * 'N' — set or clear the selected agent's nickname. Mirrors handleRenameRepo:
- * an input dialog pre-filled with the current nickname (or the id when none is
- * set). Submitting empty clears the nickname; a value sets it. Selection is
- * id-keyed and unaffected by the nickname change, so no re-selection is needed.
+ * 'N' — set or clear the selected agent's nickname, local or remote. Mirrors
+ * handleRenameRepo: an input dialog pre-filled with the current nickname (or
+ * empty when none is set). Submitting empty clears the nickname; a value sets
+ * it. Selection is id-keyed and unaffected by the nickname change, so no
+ * re-selection is needed.
  */
 export function handleRename(ctx: ActionCtx) {
   if (ctx.agentTree.isSystemCoordinatorSelected) return;
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) return;
   ctx.showDialog({
     type: "input",
-    prompt: `Nickname for ${agent.id} (empty to clear):`,
+    prompt: `Nickname for ${handle.label} (empty to clear):`,
     // Pre-fill the current nickname (so it can be edited), or EMPTY when none
     // is set. Empty is deliberate: the field is for a NEW nickname, and an
     // empty Enter already means "clear" (a no-op when none exists) — pre-filling
     // the id would make Enter-unchanged submit nickname==id, which is rejected.
-    value: agent.meta.nickname ?? "",
+    value: handle.nickname ?? "",
     sanitize: sanitizeAgentNameInput,
     onSubmit: (value: string) => {
       ctx.closeDialog();
       const trimmed = value.trim();
-      // Empty submission clears; a value sets. renameAgent runs the full
-      // validation + global collision checks.
+      // Empty submission clears; a value sets. The agent's machine runs the
+      // full validation + global collision checks (renameAgent).
       const nickname: string | null = trimmed.length === 0 ? null : trimmed;
-      ctx.executeAndRefresh(async () => {
-        const result = await renameAgent(agent, nickname);
-        if (result.ok) {
-          ctx.setNotice(nickname === null ? `Cleared nickname for ${agent.id}` : `Nicknamed ${agent.id} "${nickname}"`, "info");
-        } else {
-          ctx.setNotice(`Nickname failed: ${result.stderr || result.stdout}`, "error");
-        }
-      });
+      ctx.executeAndRefresh(() => handle.setNickname(nickname));
     },
   });
 }
@@ -1255,7 +1159,7 @@ export function handleManageTeamMember(ctx: ActionCtx, teamName: string, agent: 
     onSelect: (index: number) => {
       ctx.closeDialog();
       if (index === 0) confirmRemoveMember(ctx, teamName, agent, label);
-      else if (index === 1 && canRetire) confirmRetire(ctx, agent);
+      else if (index === 1 && canRetire) retireDialog(ctx, localAgentHandle(ctx, agent));
     },
   });
 }
@@ -1320,67 +1224,284 @@ export function handleDisbandTeam(ctx: ActionCtx, teamName: string) {
   });
 }
 
+/** `m` on an agent, local or remote: the merge check, then the merge confirm with its keep checkbox. */
 export function handleMerge(ctx: ActionCtx) {
-  const row = ctx.remoteSelection;
-  if (row?.kind === "remote-agent") {
-    ctx.executeAndRefresh(async () => {
-      const output = await ctx.runRemoteRowCommand(row, { action: "merge", checkOnly: true });
-      if (ctx.dialog || !isRemoteRowSelected(ctx, row)) return;
-      mergeDialog(ctx, remoteAgentLabel(row), output, keep => ctx.runRemoteRowCommand(row, { action: "merge", keep }));
-    });
-    return;
-  }
-  if (ctx.agentTree.isSystemCoordinatorSelected) return;
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
-  ctx.setNotice(`Running merge-check for ${agent.id}...`, "info");
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) return;
   ctx.executeAndRefresh(async () => {
-    let checkResult;
-    try {
-      checkResult = await mergeCheckAgent(agent);
-    } catch (err) {
-      ctx.setNotice(`Merge-check error: ${err}`, "error");
-      return;
-    }
-    const checkOutput = checkResult.stdout || checkResult.stderr || "(no output)";
-    if (!checkResult.ok) {
-      ctx.setNotice(`Merge-check failed for ${agent.id}: ${checkOutput}`, "error");
-      return;
-    }
-    mergeDialog(ctx, agent.id, checkOutput, async keep => {
-      const result = await mergeAgent(agent, agent.repoPath, { keep });
-      if (result.ok) {
-        const notice = keep
-          ? `${agent.id} kept running: ${result.stdout.startsWith("Nothing to merge:") ? "nothing to merge" : "merge complete"}`
-          : `Merged ${agent.id}`;
-        // A failed push after the merge (merge.pushAfterMerge) leaves the
-        // merge done, but it is an alert, not an info notice. The one-row
-        // notice drops git's `To <url>` and `hint:` lines.
-        if (result.pushFailure) showTeardownResult(ctx, pushFailedNotice(notice, result.pushFailure), result.stderr, "error");
-        else showTeardownResult(ctx, notice, result.stderr);
-      } else ctx.setNotice(`Merge failed: ${result.stderr || result.stdout}`, "error");
+    const output = await handle.mergeCheck();
+    // Asked here, with no await before showDialog: a peer's check opens
+    // nothing once another dialog is open or another row is selected.
+    if (output === null || !handle.canOpenResult()) return;
+    const checkbox = { label: "Keep agent after merge", checked: false };
+    ctx.showDialog({
+      type: "confirm",
+      prompt: `Merge ${handle.label}?\n${output}`,
+      confirmLabel: "Merge",
+      focusedButton: "cancel",
+      checkbox,
+      onYes: () => {
+        ctx.closeDialog();
+        ctx.executeAndRefresh(() => handle.merge(checkbox.checked));
+      },
     });
   });
 }
 
-function mergeDialog(ctx: ActionCtx, label: string, output: string, merge: (keep: boolean) => Promise<unknown>) {
-  const checkbox = { label: "Keep agent after merge", checked: false };
-  ctx.showDialog({
-    type: "confirm",
-    prompt: `Merge ${label}?\n${output}`,
-    confirmLabel: "Merge",
-    focusedButton: "cancel",
-    checkbox,
-    onYes: () => {
+/**
+ * What the send dialog sends to (plan Phases 5 and 12): a local agent, a
+ * per-repo coordinator, or a remote agent or peer coordinator, and for an
+ * agent the fan-out its `To:` field can pick instead.
+ */
+interface SendDialogTarget {
+  /** The dialog's title: `Send message to <target>:`. */
+  title: string;
+  /**
+   * Send the trimmed draft and show the outcome as a notice, calling
+   * `controls.accepted()` once the recipient accepts it. The dialog stays
+   * frozen until the returned promise settles; returning nothing means the
+   * send ended at once.
+   */
+  send(text: string, controls: SendDialogControls): Promise<unknown> | void;
+  /**
+   * When set, the dialog has the `To:` field (send-target.ts), and a choice
+   * other than this agent sends with this instead of `send`, under the same
+   * contract.
+   */
+  fanOut?(choice: FanOutChoice, text: string, controls: SendDialogControls): Promise<unknown> | void;
+  /** When set, the dialog has [Send Esc], which runs this. */
+  sendEsc?: () => void;
+}
+
+/**
+ * The one send dialog, local and remote. Send with an empty draft closes it
+ * with `Send cancelled`, so no attachment is copied. While a send is in
+ * flight the dialog is frozen: a second Send is ignored, the `To:` field does
+ * not move, and Esc does only what the send set. It closes when the
+ * recipients accept and keeps the draft otherwise. A send that is pending in
+ * the header alert (a remote one, or a fan-out with remote recipients, SPEC
+ * §20.5) closes it at once instead, since it waits on whole transfers; when
+ * that send then fails or is cancelled, the dialog comes back with its draft,
+ * its `To:` choice and its fan-out ledger, unless another dialog is open by
+ * then.
+ */
+function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
+  const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
+    type: "textarea",
+    prompt: target.title,
+    buffer: new TextBuffer(),
+    focusedButton: "text",
+    ...(target.fanOut ? { target: newSendTargetField() } : {}),
+    ...(target.sendEsc ? { onSendEsc: target.sendEsc } : {}),
+    onSubmit: (message: string) => {
+      if (dialog.inFlight) return;
+      const trimmed = message.trim();
+      if (!trimmed) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
+      let pending = false;
+      let accepted = false;
+      const controls: SendDialogControls = {
+        setCancel: (cancel) => { dialog.onCancelInFlight = cancel; },
+        setNote: (note) => { dialog.inFlightNote = note; },
+        pending: () => {
+          pending = true;
+          if (ctx.dialog === dialog) ctx.closeDialog();
+        },
+        accepted: () => {
+          accepted = true;
+          // A pending send's dialog has closed already, and another may be open now.
+          if (!pending) ctx.closeDialog();
+        },
+      };
+      const choice = dialog.target?.choice ?? "agent";
+      dialog.inFlight = true;
+      const running = choice !== "agent" && target.fanOut ? target.fanOut(choice, trimmed, controls) : target.send(trimmed, controls);
+      if (!running) { dialog.inFlight = false; return; }
+      void running.finally(() => {
+        dialog.inFlight = false;
+        dialog.onCancelInFlight = undefined;
+        dialog.inFlightNote = undefined;
+        if (pending && !accepted && !ctx.dialog) ctx.showDialog(dialog);
+        ctx.tui?.requestRender();
+      });
+    },
+  };
+  ctx.showDialog(dialog);
+}
+
+/** The busy pause's timer (send-fanout.ts); tests replace it with setFanOutTimerForTests. */
+let fanOutTimer = (ms: number, fn: () => void) => {
+  const timer = setTimeout(fn, ms);
+  return () => clearTimeout(timer);
+};
+
+/** Replace the fan-out's busy-pause timer; returns a function that restores it. */
+export function setFanOutTimerForTests(timer: typeof fanOutTimer): () => void {
+  const previous = fanOutTimer;
+  fanOutTimer = timer;
+  return () => { fanOutTimer = previous; };
+}
+
+/**
+ * The one picker of a fan-out (fanout-attachments.ts) in place of the frozen
+ * `s` dialog, which comes back when it closes, as a remote send's path dialog
+ * does. Aborting `signal` closes it.
+ */
+function chooseFanOutPaths(ctx: ActionCtx, picker: FanOutPicker, signal: AbortSignal): Promise<Set<string> | null> {
+  const previous = ctx.dialog;
+  return choosePaths({
+    ...picker, signal, openDialog: () => ctx.dialog,
+    showDialog: (dialog) => ctx.showDialog(dialog),
+    closeDialog: () => {
       ctx.closeDialog();
-      ctx.executeAndRefresh(async () => { await merge(checkbox.checked); });
+      if (previous) ctx.showDialog(previous);
     },
   });
 }
 
+/**
+ * An `s` dialog's fan-out (plan Phase 12, SPEC §20.5): a send to all, local
+ * or remote agents, with the ledger of the dialog's draft. `checkout` is the
+ * selected agent's repo on this machine, which attachment paths resolve
+ * against; undefined for a remote agent whose repo is not registered here.
+ *
+ * - The startup caller decision refuses All and Remote before anything else,
+ *   local recipients included, and the dialog keeps its draft.
+ * - A choice that reaches nobody closes the dialog with its notice.
+ * - A Send that finds every recipient already in the ledger (accepted or
+ *   unknown) sends nothing, closes the dialog and shows the notice.
+ */
+function fanOutSend(ctx: ActionCtx, checkout: string | undefined): NonNullable<SendDialogTarget["fanOut"]> {
+  const ledger = new FanOutLedger();
+  return (choice, text, controls) => {
+    const denial = choice === "local" ? null : ctx.peerService?.remoteStartDenial ?? null;
+    if (denial !== null) { ctx.setNotice(remoteSendDenial(denial), "error"); return; }
+    ledger.useDraft(text);
+    const recipients = fanOutRecipients(choice, {
+      flatList: ctx.agentTree.flatList, machineName: ctx.agentTree.machineName, remoteRows: ctx.agentTree.remoteAgentRows(),
+    });
+    if (!recipients.length) { ctx.closeDialog(); ctx.setNotice(noRecipientsNotice(choice), "error"); return; }
+    const unsent = ledger.unsent(recipients);
+    if (!unsent.length) {
+      controls.accepted();
+      const notice = fanOutNotice(ledger);
+      ctx.setNotice(notice.text, notice.kind);
+      return;
+    }
+    return ctx.executeAndRefresh(() => runFanOut(ctx, { text, checkout, recipients: unsent, ledger, controls }));
+  };
+}
+
+/**
+ * One Send of a fan-out: the one attachment decision, then the round, then
+ * its notice. It is registered with the dashboard at once (`trackFanOut`),
+ * so shutdown stops it from Send on and waits for its cleanup up to the 2 s
+ * quit bound (`shutdownPeerTransfers`); past the bound the process exits, the
+ * remote staging is left to the next startup's sweep and an unaccepted local
+ * copy to OS cleanup. With remote recipients it shows as one pending entry in
+ * the header alert from when the picker closes (the dialog closes then, as a
+ * remote send's does); a local-only one never shows and keeps the dialog
+ * frozen, where Esc cancels its remainder. Every recipient accepted closes
+ * the dialog. The remote staging is released once, after the round, and on
+ * every early return. The local copy stays once a local recipient of this
+ * round has accepted a message that refers to it; otherwise it is removed
+ * after the round's last delivery has ended, or on an early return after
+ * preparation, since each Send copies for itself.
+ */
+async function runFanOut(ctx: ActionCtx, send: {
+  text: string; checkout: string | undefined; recipients: FanOutRecipient[]; ledger: FanOutLedger; controls: SendDialogControls;
+}) {
+  const { text, checkout, recipients, ledger, controls } = send;
+  const remoteCount = recipients.filter((r) => r.kind === "remote").length;
+  const fanOut = new PendingFanOut(recipients.length);
+  ctx.trackFanOut(fanOut);
+  const staging = fanOut.controller;
+  const showPending = () => {
+    if (!remoteCount || fanOut.visible) return;
+    fanOut.show();
+    controls.pending();
+    ctx.tui?.requestRender();
+  };
+  // Esc in the frozen dialog cancels, once, and its hint goes: every fan-out while
+  // it looks for attachments (as a single remote send does), and a local-only one
+  // until it ends. One with remote recipients closes the dialog once its entry shows.
+  const cancelOnce = (cancel: () => void) => controls.setCancel(() => {
+    cancel();
+    controls.setCancel(undefined);
+    ctx.tui?.requestRender();
+  });
+  cancelOnce(() => staging.abort(new Error("Send cancelled")));
+  let attachments: FanOutAttachments | null = null;
+  try {
+    try {
+      attachments = await prepareFanOutAttachments({
+        text, checkout, localCount: recipients.length - remoteCount, remoteCount, signal: staging.signal,
+        choose: async (picker) => {
+          const selected = await chooseFanOutPaths(ctx, picker, staging.signal);
+          // Staging what was checked can take a while: show it as pending meanwhile.
+          if (selected?.size) showPending();
+          return selected;
+        },
+        onCleanupError: (err) => ctx.addError?.(`Outgoing attachment cleanup failed: ${err}`),
+      });
+    } catch (err) {
+      if (staging.signal.aborted) ctx.setNotice("Send cancelled", "info");
+      else ctx.setNotice(err instanceof Error ? err.message : String(err), "error");
+      return;
+    }
+    if (!attachments || staging.signal.aborted) { ctx.setNotice("Send cancelled", "info"); return; }
+    showPending();
+    const { localText, remote } = attachments;
+    const round = startFanOut(recipients, ledger, {
+      sendLocal: async (r) => (await sendStagedMessage(r.agent, localText, { cwd: "/", attachmentBaseDir: r.agent.repoPath })).ok,
+      sendRemote: (r, transfer) => {
+        const service = ctx.peerService;
+        if (!service) throw new Error("Remote messaging is unavailable");
+        // A fresh header (a new UUID) per recipient, all streaming from the one staging.
+        const header = textHeader(remoteMessageTarget(r.row), remote.text, { kind: "user" });
+        header.files = remote.files;
+        if (remote.noPassthrough) header.noPassthrough = true;
+        return service.sendRemoteMessage(r.peerId, header, "dashboard", { filesDir: remote.filesDir, ...transfer });
+      },
+      setTimer: fanOutTimer,
+      onChange: () => ctx.tui?.requestRender(),
+    }, remote.totalBytes);
+    fanOut.round = round;
+    if (!remoteCount) cancelOnce(() => round.cancel());
+    const summary = await round.done;
+    const notice = fanOutNotice(ledger, summary);
+    ctx.setNotice(notice.text, notice.kind);
+    // The dialog closes only once no recipient is failed or cancelled.
+    if (!summary.failed && !summary.cancelled) controls.accepted();
+  } finally {
+    // Once the round is done (it never rejects), its last local delivery has ended.
+    if (fanOut.round) await fanOut.round.done;
+    if (!fanOut.round?.acceptedCount("local")) await attachments?.discardLocalCopy();
+    await attachments?.release();
+    fanOut.finish();
+  }
+}
+
+/** The repo of this machine with `registryName`, which matches across machines ignoring case (SPEC §20.5). */
+function localRepoNamed(ctx: ActionCtx, registryName: string): RepoEntry | undefined {
+  return ctx.repos.find((r) => r.name.toLowerCase() === registryName.toLowerCase());
+}
+
 export function handleSend(ctx: ActionCtx) {
-  if (ctx.remoteSelection) {
-    if (ctx.remoteSelection.kind !== "remote-repo-header") handleSendToRemote(ctx, ctx.remoteSelection);
+  // A remote agent or peer coordinator (SPEC §20.5); a remote-only header takes no message.
+  const remote = selectedRemoteRow(ctx);
+  if (remote) {
+    if (!remote.recipient) return;
+    // [Send Esc] on a remote agent (SPEC §20.4 "Remote Esc"); a peer coordinator's recipient has none.
+    const { sendLabel, send, sendEsc } = remote.recipient;
+    // A remote agent's dialog has the `To:` field; a peer coordinator's does not.
+    const row = ctx.remoteSelection?.kind === "remote-agent" && remote.agent && ctx.remoteSelection.remote.agentType !== REPO_COORDINATOR_TYPE
+      ? ctx.remoteSelection : null;
+    showSendDialog(ctx, {
+      title: `Send message to ${sendLabel}:`,
+      send,
+      sendEsc,
+      ...(row ? { fanOut: fanOutSend(ctx, localRepoNamed(ctx, row.remote.repoRegistryName)?.path) } : {}),
+    });
     return;
   }
   // §17.3a: team-target branch — when the Teams tree OWNS THE ACTIVE
@@ -1422,120 +1543,20 @@ export function handleSend(ctx: ActionCtx) {
   // send target is correct without going through the agentTree.
   const agent = teamSel?.kind === "agent" ? teamSel.agent : ctx.agentTree.selectedAgent;
   if (!agent) return;
-  // Per-dialog send state, kept across failed submits so the draft stays editable.
-  // While a send is in flight the dialog itself is frozen (`dialog.inFlight`), so
-  // it cannot be re-submitted or cancelled out from under the send. `acceptedAll`
-  // remembers the send-all recipients already accepted so an identical-draft
-  // retry after a partial failure resends only the remainder; it is scoped to
-  // `acceptedAllKey` (the exact message) and reset the moment the draft text
-  // changes, so an EDITED message is sent afresh to everyone.
-  const acceptedAll = new Set<string>();
-  let acceptedAllKey = "";
-  const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
-    type: "textarea",
-    prompt: `Send message to ${agent.id}:`,
-    buffer: new TextBuffer(),
-    focusedButton: "text",
-    sendAll: false,
-    onSendEsc: () => {
-      ctx.closeDialog();
-      const session = agent.meta.tmux_session;
-      if (!session) { ctx.setNotice("No active tmux session", "error"); return; }
-      ctx.executeAndRefresh(async () => {
-        const ok = await sendTmuxEscape(session);
-        if (ok) ctx.setNotice(`Sent Esc to ${agent.id}`, "info");
-        else ctx.setNotice(`Failed to send Esc to ${agent.id}`, "error");
-      });
-    },
-    onSubmit: (message: string) => {
-      // Duplicate-submit guard: ignore a Send press while a send is in flight.
-      if (dialog.inFlight) return;
-      // Cancellation-by-empty closes without sending — no attachment is copied.
-      if (!message.trim()) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
-      const trimmed = message.trim();
-      if (dialog.sendAll) {
-        // The accepted set only applies to the SAME message. If the draft text
-        // changed since it was populated, this is a new message — reset so it is
-        // sent to everyone, not silently skipped for earlier recipients.
-        if (trimmed !== acceptedAllKey) { acceptedAll.clear(); acceptedAllKey = trimmed; }
-        // Send to all non-archived agents with active tmux sessions, skipping any
-        // already accepted on a prior identical-draft retry (never resend those).
-        const targets = ctx.agentTree.flatList.filter(
-          (f): f is Extract<FlatEntry, { kind: "agent" }> => f.kind === "agent" && !f.agent.archived && !!f.agent.meta.tmux_session
-        );
-        if (targets.length === 0) { ctx.closeDialog(); ctx.setNotice("No active agents to send to", "error"); return; }
-        const pending = targets.filter((f) => !acceptedAll.has(f.agent.id));
-        if (pending.length === 0) {
-          // Everything already accepted on an earlier attempt — nothing to resend.
-          ctx.closeDialog();
-          ctx.setNotice(`Sent to ${acceptedAll.size} agents`, "info");
-          return;
-        }
-        dialog.inFlight = true;
-        void ctx.executeAndRefresh(async () => {
-          await promptAndStageAttachmentsIfNeeded({
-            text: trimmed,
-            baseDir: agent.repoPath,
-            showDialog: (dialog) => ctx.showDialog(dialog),
-            closeDialog: () => ctx.closeDialog(),
-            setNotice: (text, kind) => ctx.setNotice(text, kind),
-            onConfirm: async (processedText) => {
-              let failed = 0;
-              for (const f of pending) {
-                const result = await sendStagedMessage(f.agent, processedText, { cwd: "/", attachmentBaseDir: f.agent.repoPath });
-                if (result.ok) acceptedAll.add(f.agent.id); else failed++;
-              }
-              if (failed === 0) {
-                // Close only once every recipient has accepted.
-                ctx.closeDialog();
-                ctx.setNotice(`Sent to ${acceptedAll.size} agents`, "info");
-              } else {
-                // Keep the draft open; the accepted set makes a retry resend only the
-                // remaining agents.
-                ctx.setNotice(`Sent to ${acceptedAll.size} agents, ${failed} failed — press Send to retry`, "error");
-              }
-            },
-            onCancel: () => {
-              ctx.setNotice("Send cancelled", "info");
-            },
-          });
-        }).finally(() => { dialog.inFlight = false; });
-      } else {
-        dialog.inFlight = true;
-        void ctx.executeAndRefresh(async () => {
-          await promptAndStageAttachmentsIfNeeded({
-            text: trimmed,
-            baseDir: agent.repoPath,
-            showDialog: (dialog) => ctx.showDialog(dialog),
-            closeDialog: () => ctx.closeDialog(),
-            setNotice: (text, kind) => ctx.setNotice(text, kind),
-            onConfirm: async (processedText) => {
-              const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
-              if (result.ok) {
-                // Close/clear only on acceptance.
-                ctx.closeDialog();
-                ctx.setNotice(`Sent to ${agent.id}`, "info");
-              } else {
-                // Keep the editable draft so the user can fix a bad path and resubmit.
-                ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
-              }
-            },
-            onCancel: () => {
-              ctx.setNotice("Send cancelled", "info");
-            },
-          });
-        }).finally(() => { dialog.inFlight = false; });
-      }
-    },
-  };
-  ctx.showDialog(dialog);
+  const handle = localAgentHandle(ctx, agent);
+  showSendDialog(ctx, {
+    title: `Send message to ${handle.sendLabel}:`,
+    send: handle.send,
+    fanOut: fanOutSend(ctx, agent.repoPath),
+    sendEsc: handle.sendEsc,
+  });
 }
 
 /**
  * §17.3a: open a `Send message to @<team>:` dialog. On submit, resolve the
  * team's members from the dashboard's `lastAgents` (the same source the
  * Teams tree already uses) and call `ctx.teamSend` (the fan-out path, §16.4).
- * The `sendAll`/`Ctrl-A` toggle is intentionally omitted — a team send already
+ * The `To:` target field is intentionally omitted — a team send already
  * fans out, so the all-agents broadcast is a separate, repo-wide concern.
  *
  * fromAgent is left undefined: a `s`-key send from the dashboard is a CLI/
@@ -1585,49 +1606,6 @@ function handleSendToTeam(ctx: ActionCtx, teamName: string) {
           ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
         }
       }).finally(() => { dialog.inFlight = false; });
-    },
-  };
-  ctx.showDialog(dialog);
-}
-
-/**
- * SPEC §20.5: open a `Send message to <peer>/<target>:` dialog for a remote
- * agent or peer coordinator, sent through the same peer path as the inline
- * editor. It is frozen while the send looks for attachments, and Esc then
- * cancels. It closes once the send is pending, since a remote send waits on
- * the whole transfer: the header alert carries it from there, and Esc on the
- * row cancels it until it is written. A send that fails before it is pending
- * keeps the draft in the open dialog; one that fails or is cancelled after
- * that reopens the dialog with the draft, unless another dialog is open by
- * then.
- * There is no send-to-all toggle and no [Send Esc]: neither reaches a peer.
- */
-function handleSendToRemote(ctx: ActionCtx, remote: RemoteMessageEntry) {
-  const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
-    type: "textarea",
-    prompt: `Send message to ${remoteTitle(remote)}:`,
-    buffer: new TextBuffer(),
-    focusedButton: "text",
-    onSubmit: async (message: string) => {
-      if (dialog.inFlight) return;
-      const trimmed = message.trim();
-      if (!trimmed) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
-      const controller = new AbortController();
-      dialog.onCancelInFlight = () => controller.abort(new Error("Send cancelled"));
-      dialog.inFlight = true;
-      let pending = false;
-      let ok = false;
-      try {
-        ok = await ctx.submitRemoteMessage(remote, trimmed, controller, { onPending: () => {
-          pending = true;
-          if (ctx.dialog === dialog) ctx.closeDialog();
-        } });
-      } finally {
-        dialog.inFlight = false;
-        dialog.onCancelInFlight = undefined;
-        if (!ok && pending && !ctx.dialog) ctx.showDialog(dialog);
-        ctx.tui?.requestRender();
-      }
     },
   };
   ctx.showDialog(dialog);
@@ -1685,55 +1663,19 @@ function handleSendToCoordinator(ctx: ActionCtx) {
   });
 }
 
+/**
+ * The send dialog for a per-repo coordinator, `Send message to <id>
+ * (coordinator):`. A repo coordinator is a normal repository agent (not the
+ * global @system coordinator), so its human sends stage like any other. It has
+ * [Send Esc] but no `To:` target field.
+ */
 function handleSendToRepoCoordinator(ctx: ActionCtx, agent: Agent) {
-  // A repo coordinator is a normal repository agent (not the global @system
-  // coordinator), so its human sends stage like any other. The dialog is frozen
-  // while a send is in flight (no re-submit, no cancel) and the draft is kept on
-  // failure.
-  const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
-    type: "textarea",
-    prompt: `Send message to ${agent.id} (coordinator):`,
-    buffer: new TextBuffer(),
-    focusedButton: "text",
-    onSendEsc: () => {
-      ctx.closeDialog();
-      const session = agent.meta.tmux_session;
-      if (!session) { ctx.setNotice("No active tmux session", "error"); return; }
-      ctx.executeAndRefresh(async () => {
-        const ok = await sendTmuxEscape(session);
-        if (ok) ctx.setNotice(`Sent Esc to ${agent.id}`, "info");
-        else ctx.setNotice(`Failed to send Esc to ${agent.id}`, "error");
-      });
-    },
-    onSubmit: (message: string) => {
-      if (dialog.inFlight) return;
-      if (!message.trim()) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
-      const trimmed = message.trim();
-      dialog.inFlight = true;
-      void ctx.executeAndRefresh(async () => {
-        await promptAndStageAttachmentsIfNeeded({
-          text: trimmed,
-          baseDir: agent.repoPath,
-          showDialog: (dialog) => ctx.showDialog(dialog),
-          closeDialog: () => ctx.closeDialog(),
-          setNotice: (text, kind) => ctx.setNotice(text, kind),
-          onConfirm: async (processedText) => {
-            const result = await sendStagedMessage(agent, processedText, { cwd: "/", attachmentBaseDir: agent.repoPath });
-            if (result.ok) {
-              ctx.closeDialog();
-              ctx.setNotice(`Sent to ${agent.id}`, "info");
-            } else {
-              ctx.setNotice(`Send failed: ${result.stderr || result.stdout}`, "error");
-            }
-          },
-          onCancel: () => {
-            ctx.setNotice("Send cancelled", "info");
-          },
-        });
-      }).finally(() => { dialog.inFlight = false; });
-    },
-  };
-  ctx.showDialog(dialog);
+  const handle = localAgentHandle(ctx, agent);
+  showSendDialog(ctx, {
+    title: `Send message to ${handle.sendLabel} (coordinator):`,
+    send: handle.send,
+    sendEsc: handle.sendEsc,
+  });
 }
 
 /**
@@ -1742,49 +1684,32 @@ function handleSendToRepoCoordinator(ctx: ActionCtx, agent: Agent) {
  * and its machine makes the change (SPEC §20.4 "Remote permissions").
  */
 export function handleAddPermission(ctx: ActionCtx) {
-  const row = ctx.remoteSelection;
-  if (row?.kind === "remote-agent") {
-    const label = remoteAgentLabel(row);
-    ctx.runRemotePermissions(row, {}).then(({ canSpawnChildren }) => {
-      if (ctx.dialog || !isRemoteRowSelected(ctx, row)) return;
-      showAddPermissionDialog(ctx, label, canSpawnChildren, change => ctx.runRemotePermissions(row, change).then(
-        ({ notifyError }) => ({ ok: true, ...(notifyError !== undefined && { notifyError }) }),
-        (err) => ({ ok: false, error: (err as Error).message }),
-      ));
-    }, (err) => ctx.setNotice((err as Error).message, "error"));
-    return;
-  }
-  if (ctx.agentTree.isSystemCoordinatorSelected) return;
-
-  // Resolve target agent: if a repo header is selected with a coordinator,
-  // route to the coordinator; otherwise use the selected agent.
-  let target: Agent | null = null;
-  if (ctx.agentTree.selectedRepoHeader && !ctx.agentTree.selectedAgent) {
-    if (ctx.rightPane.repoCoordinatorAgent) {
-      target = ctx.rightPane.repoCoordinatorAgent;
-    } else {
-      ctx.setNotice("No coordinator for this repo", "error");
-      return;
-    }
-  } else {
-    target = ctx.agentTree.selectedAgent;
-  }
-  if (!target) return;
-  if (target.archived) {
-    ctx.setNotice("Cannot modify archived agent", "error");
-    return;
-  }
-  const agent = target;
-
-  // Compute the target's current effective spawn capability for the toggle label,
+  const handle = permissionTarget(ctx);
+  if (!handle) return;
+  // Read the target's current effective spawn capability for the toggle label,
   // then open the dialog with the text input focused by default.
-  effectiveSpawnCapability(agent).then((canSpawn) => {
-    showAddPermissionDialog(ctx, agent.id, canSpawn, change => "allow" in change
-      ? grantAgentPermission(agent, change.allow)
-      : setAgentSpawnCapability(agent, change.canSpawnChildren));
-  }).catch((err) => {
-    ctx.setNotice(`Failed: ${(err as Error).message}`, "error");
+  void handle.readSpawnCapability().then((canSpawn) => {
+    // Asked here, in the continuation that opens the dialog: a peer's read
+    // opens nothing once another dialog is open or another row is selected.
+    if (canSpawn === null || !handle.canOpenResult()) return;
+    showAddPermissionDialog(ctx, handle.label, canSpawn, (change) => handle.changePermission(change));
   });
+}
+
+/**
+ * Whose permissions `b` changes: the selected agent, local or remote, or the
+ * coordinator of a selected local repo header (`No coordinator for this repo`
+ * without one). Null for anything else.
+ */
+function permissionTarget(ctx: ActionCtx): AgentHandle | null {
+  const handle = selectedAgentHandle(ctx);
+  if (handle || ctx.agentTree.isSystemCoordinatorSelected || !ctx.agentTree.selectedRepoHeader) return handle;
+  const coordinator = ctx.rightPane.repoCoordinatorAgent;
+  if (!coordinator) {
+    ctx.setNotice("No coordinator for this repo", "error");
+    return null;
+  }
+  return localAgentHandle(ctx, coordinator);
 }
 
 /**
@@ -1836,20 +1761,14 @@ function showAddPermissionDialog(
   });
 }
 
-/** 'a' — infer repo from current selection, fallback to first repo */
+/**
+ * 'a' — infer repo from current selection, fallback to first repo. A remote
+ * agent or a remote-only header opens the form for its repo (SPEC §20.5).
+ */
 export function handleNewAgent(ctx: ActionCtx) {
-  const remote = ctx.remoteSelection;
-  if (remote?.kind === "remote-repo-header") {
-    showNewAgentFormDialog(ctx, null, remote.repoRegistryName, remote.repoName);
-    return;
-  }
-  // A remote agent: its repo, as for a local agent. Registry names match
-  // across machines ignoring case (SPEC §20.5), so the form offers this
-  // machine too when the repo is registered here.
-  if (remote?.kind === "remote-agent") {
-    const registryName = remote.remote.repoRegistryName;
-    const local = ctx.repos.find(r => r.name.toLowerCase() === registryName.toLowerCase()) ?? null;
-    showNewAgentFormDialog(ctx, local, registryName, local ? repoDisplayName(local) : remote.remote.repoName);
+  const remote = selectedRemoteRow(ctx)?.newAgentRepo;
+  if (remote) {
+    showNewAgentFormDialog(ctx, remote.local, remote.registryName, remote.displayName);
     return;
   }
   const path = ctx.agentTree.selectedAgent?.repoPath ?? ctx.agentTree.selectedRepoPath;
@@ -2044,66 +1963,81 @@ function choosePeerStartPaths(ctx: ActionCtx, candidates: readonly PeerAttachmen
 }
 
 /**
- * The local agent that asked `q`: the tree's agent with the question's id in
- * the question's repo (an id is unique only per repo, SPEC §17.1), or null. A
- * peer's question has none, even when this machine has the same path and id.
+ * What the answer dialog needs from the machine that asked (plan Phase 5):
+ * the asking agent on this machine or on a paired one (SPEC §20.5).
  */
-function questionAgent(ctx: ActionCtx, q: PendingQuestion): Agent | null {
-  if (q.peer) return null;
-  const entry = ctx.agentTree.flatList.find(
-    (f) => f.kind === "agent" && f.agent.id === q.agent && f.agent.repoPath === q.repoPath,
-  );
-  return entry?.kind === "agent" ? entry.agent : null;
+interface AnswerTarget {
+  /** The asker as the dialog and its notices name it: `<id>`, or `<machine>/<id>` for a peer's question. */
+  label: string;
+  /**
+   * Run on every submit, a retry that only acknowledges included: get the
+   * draft ready, then run `answer` with the text to send. A local question's
+   * path dialog opens here, and cancelling it shows `Answer cancelled` and
+   * runs nothing. A peer's question runs `answer` at once, since its `send`
+   * asks for attachments itself.
+   */
+  prepare(text: string, answer: (text: string) => Promise<void>): Promise<unknown>;
+  /** Send the prepared answer and show why it failed; resolves true once the recipient accepts it. */
+  send(text: string, controls: SendControls): Promise<boolean>;
+  /** Acknowledge the question where it was asked; resolves to the failure's reason, or undefined. */
+  acknowledge(): Promise<string | undefined>;
 }
 
 /**
- * SPEC §20.5: answer a paired machine's question with the remote send
- * (submitRemoteMessage: the caller gate, attachments, the pending-send entry,
- * the notice), then acknowledge it on that machine. As for a local question
- * the dialog is frozen while in flight, keeps the draft when the send fails
- * and never resends an accepted answer, so a retry after a failed acknowledge
- * only acknowledges. As for a remote send, Esc cancels the send until it is
- * written; after that the dialog shows `Waiting for <peer> to confirm…`, and
- * Esc only says it cannot cancel.
+ * The answer dialog for a local or a peer question, `Answer <label>'s
+ * question:`. An empty answer closes it with `Answer cancelled`. The dialog is
+ * frozen while in flight (no re-submit; Esc does only what the send set) and
+ * keeps the draft on failure. The answer is delivered BEFORE the question is
+ * acknowledged: acknowledging first would permanently remove the question even
+ * when a missing or cancelled attachment meant the answer never went out.
+ * `answered` records that the answer was ACCEPTED for delivery, so it is never
+ * resent: when the acknowledge fails, by its result or by throwing, the dialog
+ * stays open with `Answered <label>, but acknowledge failed: <reason>`, and a
+ * retry only acknowledges. `answered` guards the delivery alone: a retry still
+ * runs `prepare`, so a local draft edited to name a file opens the path dialog.
  */
-function answerPeerQuestion(ctx: ActionCtx, q: PendingQuestion, peer: NonNullable<PendingQuestion["peer"]>) {
-  const label = `${peer.name}/${q.agent}`;
-  const row = ctx.agentTree.remoteAgentRow(peer.id, peer.repo, q.agent);
-  if (!row) { ctx.setNotice(`Agent ${label} not found`, "error"); return; }
+function showAnswerDialog(ctx: ActionCtx, target: AnswerTarget) {
   let answered = false;
   const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
     type: "textarea",
-    prompt: `Answer ${label}'s question:`,
+    prompt: `Answer ${target.label}'s question:`,
     buffer: new TextBuffer(),
     focusedButton: "text",
     onSubmit: (answer: string) => {
       if (dialog.inFlight) return;
       const trimmed = answer.trim();
       if (!trimmed) { ctx.closeDialog(); ctx.setNotice("Answer cancelled", "info"); return; }
+      const controls: SendControls = {
+        setCancel: (cancel) => { dialog.onCancelInFlight = cancel; },
+        setNote: (note) => { dialog.inFlightNote = note; },
+        // The answer dialog stays frozen while a remote send waits (SPEC §20.5).
+        pending: () => {},
+      };
       dialog.inFlight = true;
       void ctx.executeAndRefresh(async () => {
-        if (!answered) {
-          const controller = new AbortController();
-          dialog.onCancelInFlight = () => controller.abort(new Error("Send cancelled"));
-          const onSent = () => {
-            // Aborting a written answer would only leave its outcome unknown.
-            dialog.inFlightNote = `Waiting for ${peer.name} to confirm…`;
-            dialog.onCancelInFlight = () => ctx.setNotice(`Cannot cancel: waiting for ${peer.name} to confirm`, "info");
-            ctx.tui?.requestRender();
-          };
-          if (!await ctx.submitRemoteMessage(row, trimmed, controller, { onSent })) return;
-          answered = true;
-          dialog.onCancelInFlight = undefined;
-          dialog.inFlightNote = undefined;
-        }
-        try {
-          await ctx.acknowledgePeerQuestion(peer, q.id);
-        } catch (err) {
-          ctx.setNotice(`Answered ${label}, but acknowledge failed: ${err instanceof Error ? err.message : String(err)}`, "error");
-          return;
-        }
-        ctx.closeDialog();
-        ctx.setNotice(`Answered ${label}`, "info");
+        await target.prepare(trimmed, async (text) => {
+          if (!answered) {
+            // On failure keep the draft and DO NOT acknowledge: the question must
+            // remain until the answer is accepted.
+            if (!await target.send(text, controls)) return;
+            answered = true;
+            dialog.onCancelInFlight = undefined;
+            dialog.inFlightNote = undefined;
+          }
+          let failure: string | undefined;
+          try {
+            failure = await target.acknowledge();
+          } catch (err) {
+            // A thrown acknowledge (an unwritable questions file) is a failed one.
+            failure = err instanceof Error ? err.message : String(err);
+          }
+          if (failure !== undefined) {
+            ctx.setNotice(`Answered ${target.label}, but acknowledge failed: ${failure}`, "error");
+            return;
+          }
+          ctx.closeDialog();
+          ctx.setNotice(`Answered ${target.label}`, "info");
+        });
       }).finally(() => {
         dialog.inFlight = false;
         dialog.onCancelInFlight = undefined;
@@ -2115,62 +2049,24 @@ function answerPeerQuestion(ctx: ActionCtx, q: PendingQuestion, peer: NonNullabl
   ctx.showDialog(dialog);
 }
 
+/**
+ * Where `q` is answered: the asking agent on this machine, or on the paired
+ * machine that asked (SPEC §20.5), whose answer goes out as `s` sends (the
+ * caller gate, attachments, the pending entry, Esc to cancel until written).
+ * Null, with a notice, when the asker is not in the tree.
+ */
+function answerTarget(ctx: ActionCtx, q: PendingQuestion): AnswerTarget | null {
+  const { label, handle, acknowledge } = questionAsker(ctx, q);
+  if (!handle || !acknowledge) { ctx.setNotice(`Agent ${label} not found`, "error"); return null; }
+  return { label, prepare: handle.prepareAnswer, send: handle.sendAnswer, acknowledge };
+}
+
 export function handleAnswerQuestion(ctx: ActionCtx) {
   const questions = ctx.rightPane.filteredQuestions;
   const idx = ctx.rightPane.questionsSelectedIndex;
   if (idx < 0 || idx >= questions.length) return;
-  const q = questions[idx]!;
-  if (q.peer) { answerPeerQuestion(ctx, q, q.peer); return; }
-  const answerAgent = questionAgent(ctx, q);
-  if (!answerAgent) { ctx.setNotice(`Agent ${q.agent} not found`, "error"); return; }
-  // The dialog is frozen while a send is in flight (no re-submit, no cancel) and
-  // the draft is kept on failure. `answered` records that the answer was ACCEPTED
-  // for delivery so it is never resent — the acknowledge is what may still be
-  // retried. Critically, the answer is delivered BEFORE the question is
-  // acknowledged: acknowledging first would permanently remove the question even
-  // when a missing/cancelled attachment meant the answer never went out.
-  let answered = false;
-  const dialog: Extract<NonNullable<DialogState>, { type: "textarea" }> = {
-    type: "textarea",
-    prompt: `Answer ${q.agent}'s question:`,
-    buffer: new TextBuffer(),
-    focusedButton: "text",
-    onSubmit: (answer: string) => {
-      if (dialog.inFlight) return;
-      if (!answer.trim()) { ctx.closeDialog(); ctx.setNotice("Answer cancelled", "info"); return; }
-      const trimmed = answer.trim();
-      dialog.inFlight = true;
-      void ctx.executeAndRefresh(async () => {
-        await promptAndStageAttachmentsIfNeeded({
-          text: trimmed,
-          baseDir: answerAgent.repoPath,
-          showDialog: (dialog) => ctx.showDialog(dialog),
-          closeDialog: () => ctx.closeDialog(),
-          setNotice: (text, kind) => ctx.setNotice(text, kind),
-          onConfirm: async (processedAnswer) => {
-            // 1) Deliver the answer FIRST. On failure keep the draft and DO NOT
-            //    acknowledge — the question must remain until the answer is queued.
-            if (!answered) {
-              const sendResult = await sendStagedMessage(answerAgent, processedAnswer, { cwd: "/", attachmentBaseDir: answerAgent.repoPath });
-              if (!sendResult.ok) { ctx.setNotice(`Send failed: ${sendResult.stderr || sendResult.stdout}`, "error"); return; }
-              answered = true;
-            }
-            // 2) The answer is accepted (never resend it). Now acknowledge. If the
-            //    acknowledge fails, keep the dialog open — a retry re-acks only,
-            //    never re-sends the already-delivered answer.
-            const ackResult = await acknowledgeQuestion(answerAgent.repoPath, q.id);
-            if (!ackResult.ok) { ctx.setNotice(`Answered ${q.agent}, but acknowledge failed: ${ackResult.stderr || ackResult.stdout}`, "error"); return; }
-            ctx.closeDialog();
-            ctx.setNotice(`Answered ${q.agent}`, "info");
-          },
-          onCancel: () => {
-            ctx.setNotice("Answer cancelled", "info");
-          },
-        });
-      }).finally(() => { dialog.inFlight = false; });
-    },
-  };
-  ctx.showDialog(dialog);
+  const target = answerTarget(ctx, questions[idx]!);
+  if (target) showAnswerDialog(ctx, target);
 }
 
 export function handleAcknowledgeQuestion(ctx: ActionCtx) {
@@ -2178,25 +2074,13 @@ export function handleAcknowledgeQuestion(ctx: ActionCtx) {
   const idx = ctx.rightPane.questionsSelectedIndex;
   if (idx < 0 || idx >= questions.length) return;
   const q = questions[idx]!;
-  const peer = q.peer;
-  if (peer) {
-    // On the machine that owns the question (SPEC §20.5).
-    ctx.executeAndRefresh(async () => {
-      try {
-        await ctx.acknowledgePeerQuestion(peer, q.id);
-        ctx.setNotice(`Acknowledged ${q.id}`, "info");
-      } catch (err) {
-        ctx.setNotice(`Acknowledge failed: ${err instanceof Error ? err.message : String(err)}`, "error");
-      }
-    });
-    return;
-  }
-  const asker = questionAgent(ctx, q);
-  if (!asker) { ctx.setNotice(`Agent ${q.agent} not found`, "error"); return; }
+  // Where it was asked: a peer's on its machine (SPEC §20.5).
+  const { label, acknowledge } = questionAsker(ctx, q);
+  if (!acknowledge) { ctx.setNotice(`Agent ${label} not found`, "error"); return; }
   ctx.executeAndRefresh(async () => {
-    const result = await acknowledgeQuestion(asker.repoPath, q.id);
-    if (result.ok) ctx.setNotice(`Acknowledged ${q.id}`, "info");
-    else ctx.setNotice(`Acknowledge failed: ${result.stderr || result.stdout}`, "error");
+    const failure = await acknowledge();
+    if (failure === undefined) ctx.setNotice(`Acknowledged ${q.id}`, "info");
+    else ctx.setNotice(`Acknowledge failed: ${failure}`, "error");
   });
 }
 
@@ -2204,11 +2088,9 @@ export function handleGoToQuestionAgent(ctx: ActionCtx) {
   const questions = ctx.rightPane.filteredQuestions;
   const idx = ctx.rightPane.questionsSelectedIndex;
   if (idx < 0 || idx >= questions.length) return;
-  const q = questions[idx]!;
-  const asker = questionAgent(ctx, q);
   // A peer's question goes to its remote agent row (SPEC §20.5).
-  const remote = q.peer && ctx.agentTree.remoteAgentRow(q.peer.id, q.peer.repo, q.agent);
-  if (remote ? ctx.agentTree.selectAgentByKey(peerEntryKey(remote)) : asker && ctx.agentTree.selectAgent(asker)) {
+  const { label, handle } = questionAsker(ctx, questions[idx]!);
+  if (handle?.select()) {
     // §17.1 Phase 2: jumping from the QUESTIONS pane to an agent is an
     // Agents-panel operation — make the Agents tree the active source and
     // ensure the sidebar shows it (parallel to the @-fuzzy jump). The
@@ -2220,16 +2102,62 @@ export function handleGoToQuestionAgent(ctx: ActionCtx) {
     ctx.jumpToMode("AGENT LOG");
     ctx.tui?.requestRender();
   } else {
-    ctx.setNotice(`Agent ${q.peer ? `${q.peer.name}/${q.agent}` : q.agent} not found in tree`, "error");
+    ctx.setNotice(`Agent ${label} not found in tree`, "error");
   }
 }
 
+/**
+ * The widest name a remote agent's `@` item shows, in cells: its
+ * `<peer>/<repo>/<id>` and nickname. The wire cleans the repo, id and
+ * nickname but does not cap them (SPEC §20.4), so this does. It caps the
+ * drawn item only: the query is matched against the uncut fields.
+ */
+const JUMP_REMOTE_NAME_MAX_CELLS = 80;
+
+/**
+ * A remote agent as the `@` jump names it: `<peer>/<repo>/<id>`, as the other
+ * remote dialogs name it (the repo by its registry name), so a local and a
+ * remote agent with the same id read differently.
+ */
+function remoteJumpLabel(row: RemoteAgentEntry): string {
+  return fullyQualifiedAgentId(row.peerName, row.remote.repoRegistryName, row.remote.id);
+}
+
+/** One `@` item: the line drawn, and the text the query is matched against. */
+interface JumpItem { label: string; search: string }
+
+/**
+ * A remote agent's `@` item, in the local item's columns, from the tree's own
+ * row fields (remoteRowFields). The label draws the name and nickname cut
+ * together to JUMP_REMOTE_NAME_MAX_CELLS, the state cut to the shared state
+ * column and padded by cells (the column is at most 16 cells for a remote
+ * state, computeStateColWidth), the age and the one-line summary the wire
+ * capped. The search text has the same fields as the wire cleaned them,
+ * uncut: the `<peer>/<repo>/<id>`, the nickname, the state and the summary,
+ * so a cut name is still found by its id or nickname.
+ */
+function remoteJumpItem(row: RemoteAgentEntry, stateColWidth: number): JumpItem {
+  const fields = remoteRowFields(row);
+  const nick = row.remote.nickname ? `  ${row.remote.nickname}` : "";
+  const fullName = `${remoteJumpLabel(row)}${nick}`;
+  const fullState = displayState(fields.state);
+  const name = truncatePeerField(fullName, JUMP_REMOTE_NAME_MAX_CELLS);
+  const state = truncatePeerField(fullState, stateColWidth);
+  const statePad = " ".repeat(Math.max(0, stateColWidth - visibleWidth(state)));
+  return {
+    label: `${name}  ${state}${statePad}  ${fields.age.padStart(AGE_COL_WIDTH)}  ${fields.summary}`,
+    search: `${fullName}  ${fullState}  ${fields.summary}`,
+  };
+}
+
 export function handleFuzzyAgent(ctx: ActionCtx) {
-  // visibleList includes remote rows (SPEC §20.5). The jump lists
-  // only local rows because the filters below keep just the agent,
-  // repo-header and system-coordinator kinds: do not widen them to peer kinds.
+  // visibleList includes remote rows (SPEC §20.5). The jump lists the
+  // agents of both kinds, in tree order, but only the local repo headers and
+  // the local system coordinator: not the remote-only headers or the peer
+  // coordinators.
   const visible = ctx.agentTree.visibleList;
-  const agentEntries = visible.filter((f): f is Extract<FlatEntry, { kind: "agent" }> => f.kind === "agent");
+  const agentEntries = visible.filter((f): f is Extract<FlatEntry, { kind: "agent" }> | RemoteAgentEntry =>
+    f.kind === "agent" || f.kind === "remote-agent");
   const repoEntries = visible.filter((f): f is Extract<FlatEntry, { kind: "repo-header" }> => f.kind === "repo-header");
   const coordEntries = visible.filter((f): f is Extract<FlatEntry, { kind: "system-coordinator" }> => f.kind === "system-coordinator");
   if (agentEntries.length === 0 && repoEntries.length === 0 && coordEntries.length === 0) { ctx.setNotice("No agents to search", "error"); return; }
@@ -2237,39 +2165,56 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
   // Build a mixed list: the system coordinator first (the tree's top row), then repo headers, then agents
   type FuzzyEntry =
     | { kind: "agent"; entry: Extract<FlatEntry, { kind: "agent" }> }
+    | { kind: "remote-agent"; entry: RemoteAgentEntry }
     | { kind: "repo"; entry: Extract<FlatEntry, { kind: "repo-header" }> }
     | { kind: "coordinator"; entry: Extract<FlatEntry, { kind: "system-coordinator" }> };
   const entries: FuzzyEntry[] = [
     ...coordEntries.map((e) => ({ kind: "coordinator" as const, entry: e })),
     ...repoEntries.map((e) => ({ kind: "repo" as const, entry: e })),
-    ...agentEntries.map((e) => ({ kind: "agent" as const, entry: e })),
+    ...agentEntries.map((e): FuzzyEntry => e.kind === "agent" ? { kind: "agent", entry: e } : { kind: "remote-agent", entry: e }),
   ];
-  const allItems = entries.map((e) => {
+  /** A local item is drawn uncut, so it is searched as drawn. */
+  const asDrawn = (label: string): JumpItem => ({ label, search: label });
+  const items = entries.map((e): JumpItem => {
     if (e.kind === "repo") {
-      return `${e.entry.repoName}/  (repo)`;
+      return asDrawn(`${e.entry.repoName}/  (repo)`);
     }
     if (e.kind === "coordinator") {
       const state = displayState(e.entry.state);
-      return `coordinator  ${state.padEnd(fuzzyStateColWidth)}  ${e.entry.age.padStart(AGE_COL_WIDTH)}  (system coordinator)`;
+      return asDrawn(`coordinator  ${state.padEnd(fuzzyStateColWidth)}  ${e.entry.age.padStart(AGE_COL_WIDTH)}  (system coordinator)`);
     }
+    if (e.kind === "remote-agent") return remoteJumpItem(e.entry, fuzzyStateColWidth);
     const promptText = (e.entry.agent.meta.summary ?? e.entry.agent.meta.prompt).replace(/\n/g, " ");
     const state = displayState(e.entry.agent.state);
     // Include the nickname in the searchable string so `@` can jump by it —
     // otherwise nicknames would be un-findable in the very place they help.
     const nick = e.entry.agent.meta.nickname ? `  ${e.entry.agent.meta.nickname}` : "";
-    return `${e.entry.agent.repoName}/${e.entry.agent.id}${nick}  ${state.padEnd(fuzzyStateColWidth)}  ${e.entry.agent.age.padStart(AGE_COL_WIDTH)}  ${promptText}`;
+    return asDrawn(`${e.entry.agent.repoName}/${e.entry.agent.id}${nick}  ${state.padEnd(fuzzyStateColWidth)}  ${e.entry.agent.age.padStart(AGE_COL_WIDTH)}  ${promptText}`);
   });
+  const allItems = items.map((item) => item.label);
   ctx.showDialog({
     type: "fuzzy",
     prompt: "Jump to agent, repo, or coordinator",
     query: "",
     allItems,
+    searchItems: items.map((item) => item.search),
     filteredIndices: allItems.map((_, i) => i),
     filteredItems: [...allItems],
     selectedIndex: 0,
     onSelect: (originalIndex: number) => {
       ctx.closeDialog();
       const selected = entries[originalIndex]!;
+      if (selected.kind === "remote-agent") {
+        // Polls replace the remote rows while the dialog is open: select the
+        // agent's current row, through its handle (SPEC §20.5), or say it is
+        // gone and change nothing, as `g` does for a question's agent.
+        const { peerId, remote } = selected.entry;
+        const row = ctx.agentTree.remoteAgentRow(peerId, remote.repoRegistryName, remote.id);
+        if (!row || !remoteAgentHandle(ctx, row).select()) {
+          ctx.setNotice(`Agent ${remoteJumpLabel(selected.entry)} not found in tree`, "error");
+          return;
+        }
+      }
       // §17.3: the @-jump ALWAYS lands in the Agents panel — even when the
       // user is currently focused on the Teams panel and the agent they jump
       // to happens to be a team member. This is the ONLY thing that force-
@@ -2292,6 +2237,11 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
         ctx.agentTree.selectByRepoPath(selected.entry.repoPath);
         ctx.syncSelectedAgent();
         ctx.jumpToMode("REPO");
+        ctx.tui?.requestRender();
+      } else if (selected.kind === "remote-agent") {
+        // Selected above, before the Agents panel took focus.
+        ctx.syncSelectedAgent();
+        ctx.jumpToMode("AGENT LOG");
         ctx.tui?.requestRender();
       } else {
         ctx.agentTree.selectAgent(selected.entry.agent);
@@ -2379,9 +2329,13 @@ export function handleOpenWorktree(ctx: ActionCtx) {
   })();
 }
 
-/** 'o' — diff the agent's worktree against its merge-base with main. */
+/**
+ * 'o' — diff the agent's worktree against its merge-base with main. A remote
+ * agent's diff comes from its machine (SPEC §20.4).
+ */
 export async function handleOpenDiffTool(ctx: ActionCtx) {
-  await openDiffTool(ctx);
+  const handle = selectedAgentHandle(ctx);
+  await openDiffTool(ctx, handle && { id: handle.id, prepare: () => handle.diffDirectory().then((cwd) => ({ cwd })) });
 }
 
 /**
@@ -2389,71 +2343,43 @@ export async function handleOpenDiffTool(ctx: ActionCtx) {
  * merge-base). Shows the worker's changes alongside the inverse of whatever
  * the manager's branch has accumulated since the worker was spawned, so you
  * can compare the worker's in-flight work with the manager's current state.
+ * A remote agent's worktree and manager's branch come from its machine
+ * (SPEC §20.4).
  */
 export async function handleOpenDiffToolVsManager(ctx: ActionCtx) {
-  await openDiffTool(ctx, async (cwd, agent) => {
-    const manager = agent.meta.manager;
-    if (!manager) return { error: "Agent has no manager — use 'o' to diff against main" };
-    const managerBranch = `agent/${manager}`;
-    const verifyProc = Bun.spawn(
-      ["git", "rev-parse", "--verify", "--quiet", managerBranch],
-      { cwd, stdout: "ignore", stderr: "ignore" },
-    );
-    if ((await verifyProc.exited) !== 0) {
-      return { error: `Manager branch ${managerBranch} not found — manager may have been merged or retired` };
-    }
-    return { ref: managerBranch };
+  const handle = selectedAgentHandle(ctx);
+  await openDiffTool(ctx, handle && {
+    id: handle.id,
+    prepare: () => handle.diffVsManager().then(({ cwd, ref }) => ({ cwd, managerRef: ref })),
   });
 }
 
 /**
- * Shared launcher for the external diff tool. `resolveBase` produces the git
- * ref the worktree is diffed against (or an error message shown as a notice).
+ * What the diff tool opens: the agent's id, and `prepare`, which gets the
+ * directory ready (with the manager's branch for `O`). When there is nothing
+ * to diff, `prepare` throws or rejects with the notice to show; a throw shows
+ * it before the key returns, as before any await.
  */
-async function openDiffTool(
-  ctx: ActionCtx,
-  resolveBase?: (cwd: string, agent: Agent) => Promise<{ ref: string } | { error: string }>,
-) {
+interface DiffTarget {
+  id: string;
+  prepare(): Promise<{ cwd: string; managerRef?: string }>;
+}
+
+/** Shared launcher for the external diff tool; `target` is null when no agent is selected. */
+async function openDiffTool(ctx: ActionCtx, target: DiffTarget | null) {
   // Kill previous diff process before doing anything else
   killActiveDiffProc();
 
   if (diffToolLaunching) { ctx.setNotice("Diff tool is already launching", "error"); return; }
 
-  const agent = ctx.agentTree.selectedAgent;
-  const remote = !resolveBase && ctx.remoteSelection?.kind === "remote-agent" ? ctx.remoteSelection : null;
-  if (!agent && !remote) { ctx.setNotice("No agent selected", "error"); return; }
+  if (!target) { ctx.setNotice("No agent selected", "error"); return; }
   if (!ctx.diffTool) { ctx.setNotice("No diff tool configured — set externalDiffTool in ~/.itsybitsy/config.json", "error"); return; }
   const tool = ctx.diffTool;
 
   diffToolLaunching = true;
   try {
-    if (remote) {
-      const service = ctx.peerService;
-      if (!service) throw new Error("Remote diffs are unavailable");
-      if (service.remoteStartDenial !== null) throw new Error(service.remoteStartDenial);
-      const { repoRegistryName: repo, id } = remote.remote;
-      const local = ctx.repos.find(r => r.name.toLowerCase() === repo.toLowerCase());
-      if (!local) throw new Error(`Open diff needs ${repo} on this machine`);
-      const diff = await service.fetchAgentDiff(remote.peerId, repo, id);
-      const cwd = await prepareDiffCopy(local.path, repo, remote.peerName, diff);
-      launchDiffTool(ctx, cwd, tool, id);
-      return;
-    }
-    const cwd = agentWorktreePath(agent!);
-    if (!existsSync(cwd)) throw new Error("Worktree no longer exists — agent may have been merged");
-    let ref: string;
-    if (resolveBase) {
-      const base = await resolveBase(cwd, agent!);
-      if ("error" in base) throw new Error(base.error);
-      ref = base.ref;
-    } else {
-      const base = await Bun.$`git merge-base HEAD main`.cwd(cwd).quiet().nothrow();
-      if (base.exitCode) throw new Error("Could not determine merge-base with main");
-      ref = base.text().trim();
-    }
-    const check = await Bun.$`git diff --quiet ${ref}`.cwd(cwd).quiet().nothrow();
-    if (check.exitCode === 0) throw new Error(EMPTY_DIFF);
-    launchDiffTool(ctx, cwd, tool, agent!.id, resolveBase ? ref : undefined);
+    const { cwd, managerRef } = await target.prepare();
+    launchDiffTool(ctx, cwd, tool, target.id, managerRef);
   } catch (err) {
     ctx.setNotice(err instanceof Error ? err.message : String(err), "error");
   } finally { diffToolLaunching = false; }
@@ -2512,64 +2438,8 @@ export function handleHelp(ctx: ActionCtx) {
     type: "help",
     lines: [
       ...(statusRows.length > 0 ? [header("Status"), ...statusRows, ""] : []),
-      header("Navigation"),
-      row("j / k / ↑↓", "select agent"),
-      row("1 / 2 / 3", "switch sidebar (Agents / Teams / Favorites)"),
-      row("@", "fuzzy jump to agent/repo/coordinator"),
-      row("/", "fuzzy mode picker"),
-      "",
-      header("Panes"),
-      row("p / n / ←→", "cycle pane left/right"),
-      row("[ / ]", "resize tmux/right split"),
-      row("d / g / e / q", "diff / status / errors / questions"),
-      "",
-      header("Scroll"),
-      row(";", "scroll up"),
-      row("l", "scroll down"),
-      "",
-      header("Actions"),
-      row("s", "send message"),
-      row("E", "cross-repo send"),
-      row("T", "create team"),
-      row("t", "add agent to team / remove from team"),
-      row("b", "add permission / toggle sub-agent spawning (Tab)"),
-      row("m", "merge"),
-      row("x / !", "retire / nuke (all if none selected)"),
-      row("R", "resume"),
-      row("P", "pause"),
-      row("r", "reassign"),
-      row("N", "nickname agent"),
-      row(".", "favorite/unfavorite agent (★, Favorites tab)"),
-      row("a", "new agent"),
-      "",
-      header("Team (Teams tab)"),
-      row("t", "edit roster (on a team)"),
-      row("x", "disband / remove a member (on a team)"),
-      row("x", "remove from team / retire (on a member)"),
-      "",
-      header("Repo"),
-      row("+ / A", "add repo"),
-      row("x / D", "remove repo (on header)"),
-      row("r", "rename repo (on header)"),
-      row("c", "clone here (on a repo only a peer has)"),
-      row("f", "fix resolvable health warnings"),
-      row("V", "cycle filter: all / non-empty / running-only"),
-      row(".", "pin/unpin repo (on header; stays visible under V)"),
-      "",
-      header("Open"),
-      row("w", "worktree"),
-      row("o", "diff tool"),
-      row("O", "diff tool vs manager"),
-      row("G", "Ghostty (repo/worktree)"),
-      row("C", "Ghostty (Claude tmux; remote agent: its terminal)"),
-      row("S", "snapshot"),
-      "",
-      header("App"),
-      row("?", "help"),
-      row("h", "setup (Hooks, Config, Peers, Scheduled)"),
-      row("I", "setup: Peers tab (id and pairing)"),
-      row("Ctrl-C", "quit"),
-      "",
+      // The key sections come from the action table (action-table.ts).
+      ...helpSections().flatMap(({ section, rows }) => [header(section), ...rows.map((r) => row(r.key, r.text)), ""]),
       `${DIM}Press any key to dismiss${RESET}`,
     ],
   });
@@ -2897,40 +2767,24 @@ export function handleOpenGhostty(ctx: ActionCtx) {
 }
 
 export function handleOpenGhosttyTmux(ctx: ActionCtx) {
-  const remote = ctx.remoteSelection;
-  if (remote?.kind === "remote-agent") {
-    // A local tmux session running `ib peer attach` (SPEC §20.5), under the
-    // startup decision the dashboard's other peer requests use.
-    const denial = ctx.peerService ? ctx.peerService.remoteStartDenial : "Remote terminals are unavailable";
-    if (denial !== null) { ctx.setNotice(remoteTerminalDenial(denial), "error"); return; }
-    void openRemoteTerminal({
-      peerId: remote.peerId, peerName: remote.peerName, repo: remote.remote.repoRegistryName, agent: remote.remote.id,
-    }).then((result) => ctx.setNotice(result.message, result.ok ? "info" : "error"));
+  // An agent, local or remote: its session in a terminal, watched while the row
+  // stays selected (a remote agent's is a local `ib peer attach` session, SPEC §20.5).
+  const handle = selectedAgentHandle(ctx);
+  if (handle) {
+    if (handle.openTerminal()) ctx.watchOpenedTerminal?.();
     return;
   }
   if (ctx.agentTree.isSystemCoordinatorSelected) {
     openSystemCoordinatorInGhostty(ctx);
-    return;
-  }
-  const agent = ctx.agentTree.selectedAgent;
-  if (agent) {
-    if (!agent.meta.tmux_session) { ctx.setNotice("No active tmux session", "error"); return; }
-    openInGhostty(agent.meta.tmux_session).then((result) => {
-      ctx.setNotice(result.message, result.ok ? "info" : "error");
-    }).catch((err) => {
-      ctx.setNotice(`Ghostty error: ${err}`, "error");
-    });
+    ctx.watchOpenedTerminal?.();
     return;
   }
   // No agent selected — for repo header, open the per-repo coordinator's tmux
-  // (parallel to G opening the repo's directory).
+  // (parallel to G opening the repo's directory). Its REPO-mode section's
+  // client check is already running, so there is nothing to watch.
   const coordAgent = ctx.rightPane.repoCoordinatorAgent;
   if (coordAgent && coordAgent.meta.tmux_session) {
-    openInGhostty(coordAgent.meta.tmux_session).then((result) => {
-      ctx.setNotice(result.message, result.ok ? "info" : "error");
-    }).catch((err) => {
-      ctx.setNotice(`Ghostty error: ${err}`, "error");
-    });
+    localAgentHandle(ctx, coordAgent).openTerminal();
     return;
   }
   if (ctx.agentTree.selectedRepoHeader) {
@@ -2940,79 +2794,43 @@ export function handleOpenGhosttyTmux(ctx: ActionCtx) {
   ctx.setNotice("No agent selected", "error");
 }
 
+/**
+ * `S` on an agent, local or remote: the handle saves the snapshot (the local
+ * snapshot code, src/agent-snapshot.ts, on whichever machine runs the agent),
+ * then this shows the saved notice and the note dialog. A remote agent's
+ * answer opens the dialog only while nothing else did and its row is still
+ * selected (`canOpenResult`); its files are written either way.
+ */
 export function handleSnapshot(ctx: ActionCtx) {
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) { ctx.setNotice("No agent selected", "error"); return; }
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) { ctx.setNotice("No agent selected", "error"); return; }
   // Capture the pane width up front (synchronously, before the async capture)
   // so the wrapped snapshot matches exactly what the center pane renders now.
   const paneWidth = Math.max(1, ctx.getSnapshotPaneWidth());
-  captureTmuxOutput(agent.meta.tmux_session).then(async (strippedOutput) => {
+  void handle.snapshot(paneWidth).then((saved) => {
+    if (!saved) return;
     try {
-      if (!strippedOutput) { ctx.setNotice("No tmux output captured", "error"); return; }
-      // Run state detection on the raw capture (NOT tab-expanded) so it matches
-      // the live detectAgentStates path exactly — captureTmuxOutput feeds both.
-      const result = parseStateForCli(strippedOutput, classifyAgentCli(agent.meta.model));
-      // The live display poller tab-expands its output (TmuxPoller.onOutput), but
-      // captureTmuxOutput does not. Expand tabs here so both saved bodies match
-      // what the pane actually renders — otherwise a capture containing literal
-      // tabs (e.g. codex editing a .pbxproj) would wrap differently on disk than
-      // on screen. Applied to BOTH the unwrapped body and the wrapped body.
-      const expandedOutput = expandTabs(strippedOutput);
-      // expandedOutput is the UNWRAPPED logical capture (tmux -J, ANSI-stripped,
-      // tabs expanded). The wrapped form is that same buffer word-wrapped to the
-      // current center-pane width — matching what the user sees on screen. We
-      // persist both so the snapshot preserves the logical lines (display-parity
-      // input) AND the on-screen wrapping (display debugging).
-      const wrappedOutput = wordWrapLines(expandedOutput, paneWidth).join("\n");
-      const header = `State: ${result.state}\nReason: ${result.reason}\n`;
-      const unwrappedBody = `${header}\n${expandedOutput}`;
-      const wrappedBody = `${header}Pane width: ${paneWidth}\n\n${wrappedOutput}`;
-      const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-      const baseName = `snapshot-${timestamp}-${result.state}`;
-      const unwrappedFile = `${baseName}-unwrapped.txt`;
-      const wrappedFile = `${baseName}-wrapped.txt`;
-      const dir = agent.archived ? "archive" : "agents";
-      const debugDir = join(runtimeNames.runtimeDir(agent.repoPath), dir, agent.id, "debug-logs");
-      const unwrappedPath = `${debugDir}/${unwrappedFile}`;
-      const wrappedPath = `${debugDir}/${wrappedFile}`;
-      const notePath = `${debugDir}/${baseName}-note.txt`;
-      const snapshotsDir = join(dirname(defaultUserConfigPath()), "snapshots");
-      const mirrorBaseName = `${agent.id}-${baseName}`;
-      const mirrorUnwrappedPath = join(snapshotsDir, `${mirrorBaseName}-unwrapped.txt`);
-      const mirrorWrappedPath = join(snapshotsDir, `${mirrorBaseName}-wrapped.txt`);
-      const mirrorNotePath = join(snapshotsDir, `${mirrorBaseName}-note.txt`);
-      await Bun.$`mkdir -p ${debugDir}`.quiet();
-      await Bun.$`mkdir -p ${snapshotsDir}`.quiet();
-      await Bun.write(unwrappedPath, unwrappedBody);
-      await Bun.write(wrappedPath, wrappedBody);
-      await Bun.write(mirrorUnwrappedPath, unwrappedBody);
-      await Bun.write(mirrorWrappedPath, wrappedBody);
-      ctx.setNotice(`Snapshot saved: ${baseName} (state: ${result.state})`, "info");
+      ctx.setNotice(`Snapshot saved: ${saved.name} (state: ${saved.state})`, "info");
+      if (!handle.canOpenResult()) return;
       ctx.showDialog({
         type: "textarea",
-        prompt: `Note for ${baseName} (empty to skip):`,
+        prompt: `Note for ${saved.name} (empty to skip):`,
         buffer: new TextBuffer(),
         focusedButton: "text",
         onSubmit: (note: string) => {
           ctx.closeDialog();
           const trimmed = note.trim();
-          if (!trimmed) { ctx.setNotice(`Snapshot saved: ${baseName} (no note)`, "info"); return; }
+          if (!trimmed) { ctx.setNotice(`Snapshot saved: ${saved.name} (no note)`, "info"); return; }
           ctx.executeAndRefresh(async () => {
-            try {
-              await Bun.write(notePath, `${trimmed}\n`);
-              await Bun.write(mirrorNotePath, `${trimmed}\n`);
-              ctx.setNotice(`Snapshot + note saved: ${baseName}`, "info");
-            } catch (err) {
-              ctx.setNotice(`Note save error: ${err}`, "error");
-            }
+            const failure = await saved.saveNote(trimmed);
+            if (failure === null) ctx.setNotice(`Snapshot + note saved: ${saved.name}`, "info");
+            else ctx.setNotice(failure, "error");
           });
         },
       });
     } catch (err) {
       ctx.setNotice(`Snapshot error: ${err}`, "error");
     }
-  }).catch((err) => {
-    ctx.setNotice(`Snapshot error: ${err}`, "error");
   });
 }
 
@@ -3370,8 +3188,8 @@ const clonesInFlight = new Set<string>();
  * itself runs after submit.
  */
 export async function handleCloneHere(ctx: ActionCtx): Promise<void> {
-  const header = ctx.remoteSelection;
-  if (header?.kind !== "remote-repo-header") {
+  const header = selectedRemoteRow(ctx)?.cloneSource;
+  if (!header) {
     ctx.setNotice("Clone here works on a repo header that only a peer has", "error");
     return;
   }

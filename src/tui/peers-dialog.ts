@@ -37,10 +37,23 @@ export interface PeersDialogService {
   sendRemoteMessage: import("../peers/service").PeerService["sendRemoteMessage"];
   fetchPane(peerId: string, target: PeerPaneTarget, lines: number): Promise<PeerPane>;
   runRemoteLifecycle(peerId: string, request: import("../peers/remote-lifecycle").RemoteLifecycleRequest): Promise<import("../peers/remote-lifecycle").RemoteLifecycleOutcome>;
+  /** The managers `r` offers a remote agent, from its machine (`reassign-candidates`, plan Phase 10). */
+  fetchReassignCandidates: import("../peers/service").PeerService["fetchReassignCandidates"];
   acknowledgeRemoteQuestion(peerId: string, repo: string, questionId: string): Promise<void>;
   remotePermissions: import("../peers/service").PeerService["remotePermissions"];
+  sendRemoteEsc: import("../peers/service").PeerService["sendRemoteEsc"];
+  /** `S` on a remote agent and its note (`agent-snapshot`, plan Phase 10). */
+  takeRemoteSnapshot: import("../peers/service").PeerService["takeRemoteSnapshot"];
+  saveRemoteSnapshotNote: import("../peers/service").PeerService["saveRemoteSnapshotNote"];
   fetchAgentDiff: import("../peers/service").PeerService["fetchAgentDiff"];
   fetchAgentPrompt: import("../peers/service").PeerService["fetchAgentPrompt"];
+  /** The right pane's reads of a remote agent (remote-pane-reader.ts, plan Phase 8). */
+  fetchAgentDiffText: import("../peers/service").PeerService["fetchAgentDiffText"];
+  fetchAgentStatus: import("../peers/service").PeerService["fetchAgentStatus"];
+  fetchAgentLog: import("../peers/service").PeerService["fetchAgentLog"];
+  fetchAgentDenials: import("../peers/service").PeerService["fetchAgentDenials"];
+  /** A remote agent's info-panel lights, Git Status and Paths (`agent-probe`, plan Phase 9). */
+  fetchAgentProbe: import("../peers/service").PeerService["fetchAgentProbe"];
   startRemoteAgent(peerId: string, request: RemoteNewAgentRequest, transfer?: OutgoingTransfer): Promise<string>;
   openDialog(): void;
   closeDialog(): void;

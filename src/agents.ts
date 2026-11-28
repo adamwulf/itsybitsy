@@ -24,6 +24,7 @@ import { resolveSandboxEnabled, type PathsConfig, type SandboxConfig } from "./s
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import type { PeerLinkStatus } from "./peers/poller";
 import type { RemoteAgent } from "./peers/peer-link";
+import { nestByManager, treeConnectors, type BareLoneRoot } from "./tui/agent-forest";
 
 /** States that can be written to meta.json */
 export type MetaState = "creating" | "running" | "waiting" | "complete" | "stopped";
@@ -207,7 +208,20 @@ export interface Agent {
   /** Actual agents/<id> or timestamped archive directory backing this record. */
   storageDir?: string;
   orphaned?: boolean;
+  /**
+   * The agents drawn beneath this one by buildAgentTree, which breaks a
+   * manager cycle to draw it. For "who manages whom" read `managerAgent`.
+   */
   children: Agent[];
+  /**
+   * The manager relation by metadata, as buildAgentTree resolved it: the
+   * agent `meta.manager` names in this agent's repo, a hidden repo
+   * coordinator or a cycle member included. Null when it names none, names
+   * itself, or names an agent that is missing or archived. Undefined until
+   * buildAgentTree runs. Unlike `children`, it is never cut to draw a cycle,
+   * so the Favorites chain, `ib list --manager` and reassign's picker read it.
+   */
+  managerAgent?: Agent | null;
 }
 
 export interface PendingQuestion {
@@ -2093,15 +2107,24 @@ export async function readAllQuestions(repoPath: string): Promise<PendingQuestio
   return readQuestionsInternal(repoPath, false);
 }
 
-/** Compare agents by created_epoch (chronological — oldest first) */
-function byCreatedEpoch(a: Agent, b: Agent): number {
-  return a.meta.created_epoch - b.meta.created_epoch;
-}
+/** An agent's spawn time, which orders roots and siblings (oldest first). */
+const createdEpochOf = (agent: Agent): number => agent.meta.created_epoch;
 
 /**
- * Build agent tree: set children arrays based on manager field.
- * Returns only root agents (those with no manager, or whose manager isn't in the list).
- * Siblings at each level are sorted by created_epoch (oldest first).
+ * Build agent tree: set children arrays based on manager field, by the one
+ * nesting rule local and remote agents share (nestByManager, SPEC §20.5).
+ * Returns the root agents: those with no manager, whose manager isn't in the
+ * list or is archived, who manage themselves, and one entry per manager
+ * cycle. Siblings at each level are sorted by created_epoch (oldest first).
+ *
+ * Every agent is a root or the child of exactly one agent, so `children` has
+ * no cycle and every walk over it ends: a cycle's entry keeps its manager
+ * (`meta.manager`), but is not that manager's child. Repo coordinators keep
+ * their children here (the CLI lists them); flattenAgentTree hides them.
+ *
+ * `orphaned` is set when the agent names a manager that is not found or is
+ * archived. A cycle member and a self-managed agent are not orphans: their
+ * manager is found.
  *
  * A manager is always in its agent's own repo (`ib new-agent` resolves it in
  * that repo's agents dir), so it is looked up per repo: the same id in two
@@ -2111,8 +2134,6 @@ export function buildAgentTree(agents: Agent[]): Agent[] {
   const keyOf = (repoPath: string, id: string): string => `${repoPath}\0${id}`;
   const byKey = new Map<string, Agent>();
   for (const agent of agents) {
-    agent.children = [];
-    agent.orphaned = false;
     // Non-archived agents take priority over archived ones with the same ID
     const key = keyOf(agent.repoPath, agent.id);
     const existing = byKey.get(key);
@@ -2120,30 +2141,68 @@ export function buildAgentTree(agents: Agent[]): Agent[] {
       byKey.set(key, agent);
     }
   }
-
-  const roots: Agent[] = [];
-  for (const agent of agents) {
+  const managerOf = (agent: Agent): Agent | undefined => {
     const manager = agent.meta.manager ? byKey.get(keyOf(agent.repoPath, agent.meta.manager)) : undefined;
-    if (manager && !manager.archived) {
-      manager.children.push(agent);
-    } else {
-      // If manager is set but not found or is archived, mark as orphaned
-      if (agent.meta.manager) {
-        agent.orphaned = true;
-      }
-      roots.push(agent);
-    }
-  }
+    return manager && !manager.archived ? manager : undefined;
+  };
 
-  // Sort siblings at each level by creation date (oldest first)
-  roots.sort(byCreatedEpoch);
-  for (const agent of agents) {
-    if (agent.children.length > 1) {
-      agent.children.sort(byCreatedEpoch);
-    }
-  }
-
+  const { roots, children } = nestByManager(agents, { managerOf, createdEpoch: createdEpochOf });
+  agents.forEach((agent, index) => {
+    agent.children = children.get(agent) ?? [];
+    const manager = managerOf(agent);
+    agent.managerAgent = manager === undefined || manager === agent ? null : manager;
+    // If manager is set but not found or is archived, mark as orphaned
+    agent.orphaned = !!agent.meta.manager && manager === undefined;
+    listOrder.set(agent, index);
+  });
   return roots;
+}
+
+/**
+ * Each agent's place in the list buildAgentTree was given (its machine's
+ * order, readAllAgents'): the order a peer's snapshot keeps, which decides a
+ * manager cycle's entry. flattenAgentTree draws the display forest in it, so
+ * the same agents give the same tree here and on a paired machine.
+ */
+const listOrder = new WeakMap<Agent, number>();
+
+/**
+ * The agents `manager` manages, by metadata (SPEC §9.3 `ib list --manager`):
+ * those whose `meta.manager` names it, then those theirs name, and so on,
+ * each once and depth first, siblings oldest first, with their depth below
+ * `manager` (1 for its own). Read from `managerAgent`, not from the drawn
+ * tree, so a manager cycle broken to draw it still lists every agent each
+ * member manages; the walk stops at an agent it has listed. Archived agents
+ * are left out, with what only they manage. `agents` must have gone through
+ * buildAgentTree; `manager` is matched by id and repo.
+ */
+export function collectManagedAgents(agents: readonly Agent[], manager: { id: string; repoPath: string }): { agent: Agent; depth: number }[] {
+  const managed = new Map<Agent, Agent[]>();
+  const tops: Agent[] = [];
+  for (const agent of agents) {
+    if (agent.archived) continue;
+    const m = agent.managerAgent;
+    if (!m) continue;
+    if (m.id === manager.id && sameRepoPath(m.repoPath, manager.repoPath)) tops.push(agent);
+    else {
+      const list = managed.get(m);
+      if (list) list.push(agent);
+      else managed.set(m, [agent]);
+    }
+  }
+  const bySpawn = (a: Agent, b: Agent): number => createdEpochOf(a) - createdEpochOf(b);
+  const result: { agent: Agent; depth: number }[] = [];
+  const listed = new Set<Agent>();
+  const stack = [...tops].sort(bySpawn).reverse().map((agent) => ({ agent, depth: 1 }));
+  while (stack.length > 0) {
+    const { agent, depth } = stack.pop()!;
+    if (listed.has(agent) || (agent.id === manager.id && sameRepoPath(agent.repoPath, manager.repoPath))) continue;
+    listed.add(agent);
+    result.push({ agent, depth });
+    const kids = [...(managed.get(agent) ?? [])].sort(bySpawn);
+    for (let i = kids.length - 1; i >= 0; i--) stack.push({ agent: kids[i]!, depth: depth + 1 });
+  }
+  return result;
 }
 
 export type FlatEntry =
@@ -2165,7 +2224,11 @@ export type RemoteEntry =
       linkStatus: import("./peers/poller").PeerLinkStatus; connectedAt: number | null; lastOkAt: number | null }
   | { kind: "remote-repo-header"; peerName: string; repoName: string; repoRegistryName: string; agentCount: number;
       remoteUrl: string | null; relPath: string | null; remoteUrlPeer: string | null }
-  | { kind: "remote-agent"; peerId: string; peerName: string; remote: RemoteAgent; connector: string; linkStatus: PeerLinkStatus };
+  /**
+   * `orphaned`: the agent names a manager that is not among its peer's agents
+   * in that repo, as `Agent.orphaned` is for a local agent (SPEC §20.5).
+   */
+  | { kind: "remote-agent"; peerId: string; peerName: string; remote: RemoteAgent; connector: string; linkStatus: PeerLinkStatus; orphaned: boolean };
 
 /**
  * Whether an agent's render state should count as "actively working" for the
@@ -2178,11 +2241,23 @@ export function isRunningState(state: string): boolean {
   return state === "running" || state === "creating" || state === "compacting";
 }
 
-/** True if `agent` or any non-archived descendant has a running-ish state. */
-export function subtreeHasRunning(agent: Agent): boolean {
-  if (agent.archived) return false;
-  if (isRunningState(agent.state)) return true;
-  for (const child of agent.children) {
+/**
+ * A node of a manager tree as the subtree predicates walk it: an `Agent`
+ * (its `children` from buildAgentTree), flattenAgentTree's display node, or
+ * the Agents tab's `ForestNode` (local or remote). Every one of these trees
+ * is acyclic (nestByManager), so the walks end.
+ */
+export interface StateTree {
+  readonly state: string;
+  readonly archived?: boolean;
+  readonly children: readonly StateTree[];
+}
+
+/** True if `node` or any non-archived descendant has a running-ish state. */
+export function subtreeHasRunning(node: StateTree): boolean {
+  if (node.archived) return false;
+  if (isRunningState(node.state)) return true;
+  for (const child of node.children) {
     if (subtreeHasRunning(child)) return true;
   }
   return false;
@@ -2201,18 +2276,47 @@ export function isVisibleUnderRunningFilter(state: string): boolean {
 }
 
 /**
- * True if `agent` or any non-archived descendant is NOT stopped — the subtree
+ * True if `node` or any non-archived descendant is NOT stopped — the subtree
  * analogue of `isVisibleUnderRunningFilter`. Used by the "running-only" filter
  * to keep a manager visible when any descendant survives the filter, so
- * non-stopped children are never orphaned under a hidden parent.
+ * non-stopped children are never orphaned under a hidden parent: the
+ * dashboard's header flags ask it of flattenAgentTree's display trees, and
+ * the Agents tab asks it of every local and remote forest node at once
+ * through nonStoppedSubtrees (SPEC §20.5).
  */
-export function subtreeHasNonStopped(agent: Agent): boolean {
-  if (agent.archived) return false;
-  if (isVisibleUnderRunningFilter(agent.state)) return true;
-  for (const child of agent.children) {
+export function subtreeHasNonStopped(node: StateTree): boolean {
+  if (node.archived) return false;
+  if (isVisibleUnderRunningFilter(node.state)) return true;
+  for (const child of node.children) {
     if (subtreeHasNonStopped(child)) return true;
   }
   return false;
+}
+
+/**
+ * The nodes under `roots` for which subtreeHasNonStopped holds, found in one
+ * pass instead of one walk per node: what the Agents tab's running-only view
+ * keeps, local and remote alike (SPEC §20.5), so a long chain from a peer
+ * costs one step per node. Like subtreeHasNonStopped it never looks beneath
+ * an archived node, so a node below one is left out even when it is live
+ * (the Agents tab's forests hold no archived node).
+ */
+export function nonStoppedSubtrees<T extends StateTree>(roots: readonly T[]): Set<T> {
+  const kept = new Set<T>();
+  // Parents before children; read backwards, children before parents.
+  const order: T[] = [];
+  const stack: T[] = [...roots];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.archived) continue;
+    order.push(node);
+    for (const child of node.children) stack.push(child as T);
+  }
+  for (let i = order.length - 1; i >= 0; i--) {
+    const node = order[i]!;
+    if (isVisibleUnderRunningFilter(node.state) || node.children.some((child) => kept.has(child as T))) kept.add(node);
+  }
+  return kept;
 }
 
 /**
@@ -2270,7 +2374,7 @@ export function buildParentDisplayNames(parentDirs: string[]): Map<string, strin
 
 /**
  * Flatten agent tree into display order (depth-first), with indentation level.
- * Computes box-drawing connector strings (├──, └──, │) for tree display.
+ * Box-drawing connectors (├──, └──, │) come from treeConnectors (src/tui/agent-forest.ts).
  * When repos has > 1 entry, inserts repo header rows and groups agents under them.
  * Empty repos (in repos but with no agents) get a header with repoHasAgents=false.
  *
@@ -2312,25 +2416,17 @@ export function flattenAgentTree(
     result.push({ kind: "system-coordinator", state: coordinator.state, age: coordinator.age });
   }
 
-  function walk(agent: Agent, depth: number, ancestorIsLast: boolean[]) {
-    if (agent.archived) return;
-
-    let connector = "";
-    if (ancestorIsLast.length > 0) {
-      // Build prefix from ancestors: "│   " if ancestor has more siblings, "    " if last
-      for (let i = 0; i < ancestorIsLast.length - 1; i++) {
-        connector += ancestorIsLast[i] ? "    " : "│   ";
-      }
-      // Current level connector
-      connector += ancestorIsLast[ancestorIsLast.length - 1] ? "└── " : "├── ";
-    }
-
-    result.push({ kind: "agent", agent, depth, connector });
-    const nonArchivedChildren = agent.children.filter((c) => !c.archived);
-    for (let i = 0; i < nonArchivedChildren.length; i++) {
-      const isLast = i === nonArchivedChildren.length - 1;
-      walk(nonArchivedChildren[i]!, depth + 1, [...ancestorIsLast, isLast]);
-    }
+  // Emit `trees` (depth first) with connectors from the one connector
+  // routine (src/tui/agent-forest.ts).
+  function emitTrees(trees: readonly DisplayNode[], bareLoneRoot?: BareLoneRoot) {
+    const rows: { agent: Agent; depth: number; parent: number }[] = [];
+    const visit = (node: DisplayNode, depth: number, parent: number): void => {
+      const index = rows.push({ agent: node.agent, depth, parent }) - 1;
+      for (const child of node.children) visit(child, depth + 1, index);
+    };
+    for (const root of trees) visit(root, 0, -1);
+    const connectors = treeConnectors(rows.map((row) => row.parent), bareLoneRoot ? { bareLoneRoot } : {});
+    rows.forEach(({ agent, depth }, i) => result.push({ kind: "agent", agent, depth, connector: connectors[i]! }));
   }
 
   const nonArchivedRoots = roots.filter((r) => !r.archived);
@@ -2360,16 +2456,13 @@ export function flattenAgentTree(
       // A repo known only from its agents takes its registry name from them.
       const repoRegistryName = registryNameByName.get(repoName) ?? agents?.[0]?.repoRegistryName ?? repoName;
       if (agents && agents.length > 0) {
-        // Filter out per-repo coordinators — they don't appear in the agent tree
-        const nonCoordinators = agents.filter(a => a.meta.agentType !== REPO_COORDINATOR_TYPE);
-        const hasRunningAgents = nonCoordinators.some(subtreeHasRunning);
-        const hasNonStoppedAgents = nonCoordinators.some(subtreeHasNonStopped);
+        // Per-repo coordinators don't appear in the agent tree; their children sit at the root.
+        const trees = displayForest(agents);
+        const hasRunningAgents = trees.some(subtreeHasRunning);
+        const hasNonStoppedAgents = trees.some(subtreeHasNonStopped);
         // Repo with agents — emit repo header then walk agents
-        result.push({ kind: "repo-header", repoName, repoRegistryName, repoPath, hasAgents: nonCoordinators.length > 0, hasRunningAgents, hasNonStoppedAgents });
-        for (let i = 0; i < nonCoordinators.length; i++) {
-          const isLast = i === nonCoordinators.length - 1;
-          walk(nonCoordinators[i]!, 0, [isLast]);
-        }
+        result.push({ kind: "repo-header", repoName, repoRegistryName, repoPath, hasAgents: trees.length > 0, hasRunningAgents, hasNonStoppedAgents });
+        emitTrees(trees);
       } else {
         // Empty repo — just a header
         result.push({ kind: "repo-header", repoName, repoRegistryName, repoPath, hasAgents: false, hasRunningAgents: false, hasNonStoppedAgents: false });
@@ -2415,15 +2508,57 @@ export function flattenAgentTree(
       for (const repoName of sortedNames) emitRepo(repoName);
     }
   } else {
-    // Filter out per-repo coordinators — they don't appear in the agent tree
-    const nonCoordRoots = nonArchivedRoots.filter(a => a.meta.agentType !== REPO_COORDINATOR_TYPE);
-    const multiRoot = nonCoordRoots.length > 1;
-    for (let ri = 0; ri < nonCoordRoots.length; ri++) {
-      const isLast = ri === nonCoordRoots.length - 1;
-      walk(nonCoordRoots[ri]!, 0, multiRoot ? [isLast] : []);
-    }
+    // Per-repo coordinators don't appear in the agent tree; their children sit at the root.
+    // Headerless: a lone root draws no branch, and its children are the top level.
+    emitTrees(displayForest(nonArchivedRoots), "flush");
   }
   return result;
+}
+
+/** flattenAgentTree's view of one agent: the agent and the agents drawn beneath it. */
+interface DisplayNode extends StateTree {
+  readonly agent: Agent;
+  readonly children: DisplayNode[];
+}
+
+/**
+ * The trees under `roots` (buildAgentTree's) as the Agents tree draws them,
+ * by the one nesting rule (nestByManager, SPEC §20.5) with every repo
+ * coordinator hidden, wherever it sits: its children sit at the root, as a
+ * peer's do. Archived agents are left out (nobody nests beneath one).
+ *
+ * It nests from the manager relation itself (`managerAgent`) in the order
+ * buildAgentTree was given the agents, as a peer's tree nests from its
+ * snapshot, not from buildAgentTree's drawing: that drawing breaks a cycle
+ * through a coordinator before the coordinator is hidden, which would cut
+ * another edge. Hand-built agents that never went through buildAgentTree
+ * keep their `children`. The walk over `children` ends: they are acyclic.
+ */
+function displayForest(roots: readonly Agent[]): DisplayNode[] {
+  const agents: Agent[] = [];
+  const parentOf = new Map<Agent, Agent>();
+  const stack = [...roots].reverse();
+  while (stack.length > 0) {
+    const agent = stack.pop()!;
+    if (agent.archived) continue;
+    agents.push(agent);
+    for (let i = agent.children.length - 1; i >= 0; i--) {
+      const child = agent.children[i]!;
+      parentOf.set(child, agent);
+      stack.push(child);
+    }
+  }
+  const resolved = agents.every((agent) => agent.managerAgent !== undefined && listOrder.has(agent));
+  if (resolved) agents.sort((a, b) => listOrder.get(a)! - listOrder.get(b)!);
+  const forest = nestByManager(agents, {
+    managerOf: (agent) => (resolved ? agent.managerAgent ?? undefined : parentOf.get(agent)),
+    createdEpoch: createdEpochOf,
+    hidden: (agent) => agent.meta.agentType === REPO_COORDINATOR_TYPE,
+  });
+  const toNode = (agent: Agent): DisplayNode => ({
+    agent, state: agent.state, children: (forest.children.get(agent) ?? []).map(toNode),
+  });
+  return forest.roots.map(toNode);
 }
 
 /** TTL (ms) for the listTmuxSessions() cache used by readAllAgents(). */
@@ -2980,26 +3115,36 @@ export const CLAUDE_PID_START_MARGIN_SECONDS = 60;
  *
  * DERIVE IT, DO NOT REASON ABOUT IT. The list below is mechanical, and it has
  * been wrong every time someone reconstructed it from memory instead. One read
- * of the cache map exists (getProcessStartEpochSeconds), one caller of that
- * (_isPidAliveSince, exposed as isPidAliveSinceCtx), so the readers are exactly
- * the production `isPidAliveSinceCtx.fn(` sites minus the one inside
- * isPidAliveSinceUncached, which evicts first:
+ * of a cached value exists (readCachedProcessStart), with two callers:
+ * getProcessStartEpochSeconds, whose one caller is _isPidAliveSince (exposed
+ * as isPidAliveSinceCtx), and probeProcessLights in agent-probe.ts. So the
+ * readers are the production `isPidAliveSinceCtx.fn(` sites minus the one
+ * inside isPidAliveSinceUncached, which evicts first, plus that probe:
  *
  *   grep -rn "processStartEpochSecondsCache" src --include=*.ts
+ *   grep -rn "readCachedProcessStart(" src --include=*.ts
  *   grep -rn "getProcessStartEpochSeconds(" src --include=*.ts
  *   grep -rn "isPidAliveSinceCtx" src --include=*.ts | grep -v "\.test\.ts"
  *
- * Reads the cache (via getProcessStartEpochSeconds ← isPidAliveSince), all
- * of them RENDERING decisions that are wrong for at most one window:
+ * Reads the cache (via getProcessStartEpochSeconds ← isPidAliveSince, or
+ * probeProcessLights), all of them RENDERING decisions that are wrong for at
+ * most one window:
  *  - detectAgentStates, the claude_pid gate: labels a recycled PID `running`
  *    for one extra window. It may not ACT on the opposite verdict from a
  *    cached read — see the bypass list.
  *  - detectAgentStates, the transient fast-path: a recycled watchdog PID lets
  *    a stale snapshot be trusted, bounded independently by TRANSIENT_FRESH_MS.
- *  - tui/info-panel, the Claude stoplight: paints one dot green or red. It is
- *    the only reader outside this module, and it decides nothing — which is
- *    why a stale entry there costs a wrong-coloured dot for one window and
- *    nothing else.
+ *  - tui/info-panel, the Claude stoplight: paints one dot green or red. It
+ *    decides nothing — which is why a stale entry there costs a
+ *    wrong-coloured dot for one window and nothing else.
+ *  - agent-probe's probeProcessLights, the same stoplight as a paired
+ *    machine's info panel draws it (the `agent-probe` op, SPEC §20.4). It
+ *    decides nothing either. On a miss it reads the start time with its own
+ *    bounded `ps`, parsed as _processStartEpochSeconds parses it, for that
+ *    reply only: it NEVER writes the cache. Its `ps` can finish after a local
+ *    check cached a newer start time for the same PID, and writing then would
+ *    put the older one back, so this machine's own detection and lights
+ *    would take a recycled PID for the live agent. Only local code writes it.
  *
  * BYPASSES the cache — every decision that destroys something. Each deletes
  * the entry and probes fresh at the moment of use, so no teardown, signal, or
@@ -3078,19 +3223,52 @@ const processStartEpochSecondsCache = new Map<
   { value: number | null; expiresAt: number }
 >();
 
+/**
+ * The cached start time of `pid` while its entry is fresh, else undefined.
+ * The value is null when the start time was unavailable, which fails open.
+ */
+export function readCachedProcessStart(pid: number, now = Date.now()): { value: number | null } | undefined {
+  const cached = processStartEpochSecondsCache.get(pid);
+  return cached && cached.expiresAt > now ? { value: cached.value } : undefined;
+}
+
+/** Cache `value` as the start time of `pid` for {@link PROCESS_START_CACHE_TTL_MS} from `now`. */
+export function writeCachedProcessStart(pid: number, value: number | null, now = Date.now()): void {
+  processStartEpochSecondsCache.set(pid, { value, expiresAt: now + PROCESS_START_CACHE_TTL_MS });
+}
+
+/** The command that reads the start time of `pid`: portable `ps` lstart output. */
+export function processStartCommand(pid: number): string[] {
+  return ["ps", "-o", "lstart=", "-p", String(pid)];
+}
+
+/** The environment {@link processStartCommand} runs in: the C locale, so `Date.parse` reads its date. */
+export function processStartEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, LC_ALL: "C", LC_TIME: "C" };
+}
+
+/**
+ * The start time, in whole seconds, that {@link processStartCommand}'s
+ * output gives: null when it failed (a non-zero exit, as for a gone PID),
+ * printed nothing or printed no date.
+ */
+export function parseProcessStart(exitCode: number, stdout: string): number | null {
+  if (exitCode !== 0) return null;
+  const raw = stdout.trim();
+  if (!raw) return null;
+  const epochMs = Date.parse(raw);
+  return Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
+}
+
 /** Read a process start time via portable ps lstart output. */
 function _processStartEpochSeconds(pid: number): number | null {
   try {
-    const result = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], {
+    const result = Bun.spawnSync(processStartCommand(pid), {
       stdout: "pipe",
       stderr: "ignore",
-      env: { ...process.env, LC_ALL: "C", LC_TIME: "C" },
+      env: processStartEnv(),
     });
-    if (result.exitCode !== 0) return null;
-    const raw = new TextDecoder().decode(result.stdout).trim();
-    if (!raw) return null;
-    const epochMs = Date.parse(raw);
-    return Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
+    return parseProcessStart(result.exitCode, new TextDecoder().decode(result.stdout));
   } catch {
     return null;
   }
@@ -3130,16 +3308,13 @@ export function resetProcessStartEpochSecondsCache(): void {
   selfProcessStartEpochSecondsResolved = false;
 }
 
-/** Return a cached process start timestamp, refreshing each PID every 5s. */
+/** Return a cached process start timestamp, refreshing each PID every PROCESS_START_CACHE_TTL_MS. */
 function getProcessStartEpochSeconds(pid: number): number | null {
   const now = Date.now();
-  const cached = processStartEpochSecondsCache.get(pid);
-  if (cached && cached.expiresAt > now) return cached.value;
+  const cached = readCachedProcessStart(pid, now);
+  if (cached) return cached.value;
   const value = processStartEpochSecondsCtx.fn(pid);
-  processStartEpochSecondsCache.set(pid, {
-    value,
-    expiresAt: now + PROCESS_START_CACHE_TTL_MS,
-  });
+  writeCachedProcessStart(pid, value, now);
   return value;
 }
 
@@ -3237,7 +3412,24 @@ function isProcessStartCurrent(
  * is denied; treating that combination as dead reaps live agents.
  */
 function _isPidAliveSince(pid: number, pidWriteEpochSeconds: number | undefined): boolean {
-  if (!isPidAliveCtx.fn(pid)) return false;
+  const check = pidAliveSincePrecheck(pid, pidWriteEpochSeconds);
+  if ("alive" in check) return check.alive;
+  return pidStartAllows(getProcessStartEpochSeconds(pid), check.epoch);
+}
+
+/**
+ * The part of the isPidAliveSince rule that needs no process-start read.
+ * `{ alive }` settles it: false when signal 0 says the PID is gone, true for
+ * a record with no PID-write epoch. Otherwise `{ epoch }`: the PID is alive,
+ * and {@link pidStartAllows} decides with its start time and this epoch.
+ * Exported so a paired machine's probe (agent-probe.ts) applies the same rule
+ * with its own bounded start-time read.
+ */
+export function pidAliveSincePrecheck(
+  pid: number,
+  pidWriteEpochSeconds: number | undefined,
+): { alive: boolean } | { epoch: number } {
+  if (!isPidAliveCtx.fn(pid)) return { alive: false };
   // Existing agents predate claude_pid_epoch. Preserve the prior PID-only
   // behavior for those records; never substitute the original created_epoch,
   // because a resumed agent's current process is intentionally much newer.
@@ -3245,8 +3437,16 @@ function _isPidAliveSince(pid: number, pidWriteEpochSeconds: number | undefined)
     typeof pidWriteEpochSeconds !== "number" ||
     !Number.isFinite(pidWriteEpochSeconds) ||
     pidWriteEpochSeconds <= 0
-  ) return true;
-  const processStartEpochSeconds = getProcessStartEpochSeconds(pid);
+  ) return { alive: true };
+  return { epoch: pidWriteEpochSeconds };
+}
+
+/**
+ * The isPidAliveSince verdict for a live PID with a PID-write epoch: its
+ * process start is within the margin of the write, or unknown (null), which
+ * fails open as alive.
+ */
+export function pidStartAllows(processStartEpochSeconds: number | null, pidWriteEpochSeconds: number): boolean {
   return processStartEpochSeconds === null ||
     isProcessStartCurrent(processStartEpochSeconds, pidWriteEpochSeconds);
 }
@@ -4276,6 +4476,22 @@ export interface DenialEntry {
   line: string;
 }
 
+const HOOK_DENIAL_PATTERN = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[PreToolUse\] Permission denied:/;
+const SANDBOX_DENIAL_PATTERN = /^\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)\] (?:\[Sandbox\] [a-z][a-z0-9*-]* process=|\[SandboxProxy\] denied |\[SandboxCollector\] (?:ERROR|WARNING):)/;
+
+/**
+ * One agent.log line as a denial, or null when it is not one: the rule
+ * {@link parseDenials} applies to each line. Both patterns are anchored at
+ * the line's start, so a line's prefix matches as the whole line does.
+ */
+export function matchDenial(line: string): DenialEntry | null {
+  const match = HOOK_DENIAL_PATTERN.exec(line) ?? SANDBOX_DENIAL_PATTERN.exec(line);
+  if (!match) return null;
+  const timestamp = match[1]!;
+  const epoch = new Date(timestamp.replace(" ", "T").replace(/([+-]\d{2})(\d{2})$/, "$1:$2")).getTime() / 1000;
+  return Number.isFinite(epoch) ? { timestamp, epoch, line } : null;
+}
+
 /**
  * Parse agent.log for tool denial lines.
  * Format: [YYYY-MM-DD HH:MM:SS] [PreToolUse] Permission denied: ...
@@ -4284,15 +4500,9 @@ export interface DenialEntry {
  */
 export function parseDenials(logLines: string[]): DenialEntry[] {
   const denials: DenialEntry[] = [];
-  const pattern = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[PreToolUse\] Permission denied:/;
-  const sandboxPattern = /^\[(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?)\] (?:\[Sandbox\] [a-z][a-z0-9*-]* process=|\[SandboxProxy\] denied |\[SandboxCollector\] (?:ERROR|WARNING):)/;
   for (const line of logLines) {
-    const match = pattern.exec(line) ?? sandboxPattern.exec(line);
-    if (match) {
-      const timestamp = match[1]!;
-      const epoch = new Date(timestamp.replace(" ", "T").replace(/([+-]\d{2})(\d{2})$/, "$1:$2")).getTime() / 1000;
-      if (Number.isFinite(epoch)) denials.push({ timestamp, epoch, line });
-    }
+    const entry = matchDenial(line);
+    if (entry) denials.push(entry);
   }
   return denials;
 }
@@ -4382,7 +4592,8 @@ const MIN_TAIL_BYTES = 8192;
 /**
  * Read only the tail of a log file in the agent's storage dir (e.g.
  * "agent.log", "watchdog.log") needed to display the requested window.
- * Placeholder lines name `fileName`.
+ * Placeholder lines name `fileName`. A failure to read the file is the
+ * `Failed to read <file>` placeholder.
  *
  * The window covers `rows + scrollOffset + bufferRows` lines back from the end
  * of the file. To guarantee we land on a line boundary, the first (potentially
@@ -4393,42 +4604,58 @@ export async function readAgentFileWindow(
   fileName: string,
   opts: ReadLogWindowOpts,
 ): Promise<LogWindow> {
-  const logPath = join(agentStorageDir(agent), fileName);
   try {
-    const file = Bun.file(logPath);
-    if (!(await file.exists())) {
-      return { lines: [`No ${fileName} found`], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "missing" };
-    }
-    const fileSize = file.size;
-    if (fileSize === 0) {
-      return { lines: [`${fileName} is empty`], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "empty" };
-    }
-
-    const rows = Math.max(1, opts.rows);
-    const bufferRows = opts.bufferRows ?? rows * 2;
-    const desiredLines = rows + Math.max(0, opts.scrollOffset) + bufferRows;
-    const desiredBytes = Math.max(MIN_TAIL_BYTES, desiredLines * BYTES_PER_LINE_ESTIMATE);
-    const start = Math.max(0, fileSize - desiredBytes);
-    const text = await file.slice(start, fileSize).text();
-    if (!text) {
-      return { lines: [`${fileName} is empty`], fileSize, atTop: true, isPlaceholder: true };
-    }
-
-    let lines = text.split("\n");
-    // If we started past BOF, the first "line" is almost certainly a partial line —
-    // drop it so callers always see whole lines.
-    const atTop = start === 0;
-    if (!atTop && lines.length > 0) {
-      lines = lines.slice(1);
-    }
-    if (lines.length === 0) {
-      // The tail window covered exactly one partial line, which we then dropped.
-      // The file is non-empty but the last line is longer than the read window —
-      // surface that explicitly rather than claiming the file is empty.
-      return { lines: [`${fileName} line too long to window`], fileSize, atTop, isPlaceholder: true };
-    }
-    return { lines, fileSize, atTop, isPlaceholder: false };
+    const file = Bun.file(join(agentStorageDir(agent), fileName));
+    return await readLogTail(fileName, opts, (await file.exists()) ? file.size : null, (start, end) => file.slice(start, end).text());
   } catch {
     return { lines: [`Failed to read ${fileName}`], fileSize: 0, atTop: true, isPlaceholder: true };
   }
+}
+
+/**
+ * The window {@link readAgentFileWindow} reads from the log `fileName`, given
+ * the file's size as its caller found it (null when the file does not exist)
+ * and `readRange`, which reads bytes [start, end) of it as UTF-8 text. The
+ * local read reads by path; a paired machine's read (SPEC §20.4 "Agent
+ * right-pane reads") reads through the descriptor it opened. A failure to
+ * read the file throws: the remote read reports it as an error, where the
+ * local pane shows the placeholder.
+ */
+export async function readLogTail(
+  fileName: string,
+  opts: ReadLogWindowOpts,
+  fileSize: number | null,
+  readRange: (start: number, end: number) => Promise<string>,
+): Promise<LogWindow> {
+  if (fileSize === null) {
+    return { lines: [`No ${fileName} found`], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "missing" };
+  }
+  if (fileSize === 0) {
+    return { lines: [`${fileName} is empty`], fileSize: 0, atTop: true, isPlaceholder: true, fileState: "empty" };
+  }
+
+  const rows = Math.max(1, opts.rows);
+  const bufferRows = opts.bufferRows ?? rows * 2;
+  const desiredLines = rows + Math.max(0, opts.scrollOffset) + bufferRows;
+  const desiredBytes = Math.max(MIN_TAIL_BYTES, desiredLines * BYTES_PER_LINE_ESTIMATE);
+  const start = Math.max(0, fileSize - desiredBytes);
+  const text = await readRange(start, fileSize);
+  if (!text) {
+    return { lines: [`${fileName} is empty`], fileSize, atTop: true, isPlaceholder: true };
+  }
+
+  let lines = text.split("\n");
+  // If we started past BOF, the first "line" is almost certainly a partial line —
+  // drop it so callers always see whole lines.
+  const atTop = start === 0;
+  if (!atTop && lines.length > 0) {
+    lines = lines.slice(1);
+  }
+  if (lines.length === 0) {
+    // The tail window covered exactly one partial line, which we then dropped.
+    // The file is non-empty but the last line is longer than the read window —
+    // surface that explicitly rather than claiming the file is empty.
+    return { lines: [`${fileName} line too long to window`], fileSize, atTop, isPlaceholder: true };
+  }
+  return { lines, fileSize, atTop, isPlaceholder: false };
 }

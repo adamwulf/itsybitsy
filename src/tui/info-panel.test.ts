@@ -2,7 +2,11 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { InfoPanelComponent } from "./info-panel";
 import { makeAgent, makeFlatAgent, makeFlatRepoHeader, setAgentState } from "../test-utils";
 import { stripAnsi } from "../parse-state";
-import type { FlatEntry } from "../agents";
+import type { FlatEntry, RemoteEntry } from "../agents";
+import type { RemoteAgent } from "../peers/peer-link";
+import { INFO_PANEL_MAX_CELLS, PATHS_LINE_LABELS, pathsProjection, type GitStatusProbe } from "../agent-probe";
+import type { PathsConfig } from "../sandbox";
+import { visibleWidth } from "@mariozechner/pi-tui";
 import {
   CLAUDE_PID_START_MARGIN_SECONDS,
   isPidAliveCtx,
@@ -777,6 +781,290 @@ describe("InfoPanelComponent", () => {
       panel.selectedTeam = null;
       const text = panel.render(60).map(stripAnsi).join("\n");
       expect(text).toContain("No selection");
+    });
+  });
+});
+
+// Phase 3 of docs/plans/local-remote-agent-sharing-plan.md: one agent panel
+// renderer, fed plain fields by a local agent and by a peer's agent.
+describe("agent panel, local and remote", () => {
+  type RemoteRow = Extract<RemoteEntry, { kind: "remote-agent" }>;
+  const remoteRow = (remote: Partial<RemoteAgent> = {}, row: Partial<RemoteRow> = {}): RemoteRow => ({
+    kind: "remote-agent", peerId: "a1".repeat(32), peerName: "Laptop", connector: "", linkStatus: "connected", orphaned: false,
+    remote: { id: "agent-1", nickname: null, repoName: "App", repoRegistryName: "app", repoPath: "/peer/app", state: "running",
+      agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: "claude:sonnet", icon: "⚙", summary: "Builds the parser", sandbox: "disabled" as const, ...remote },
+    ...row,
+  });
+  const lines = (panel: InfoPanelComponent, width = 60) => panel.render(width).map((line) => stripAnsi(line).trimEnd()).filter(Boolean);
+  /** A probe's path lists for an agent with no paths block. */
+  const NO_PATHS: PathsConfig = { allowRead: [], allowWrite: [], deny: [] };
+  const panelFor = (setup: (panel: InfoPanelComponent) => void) => {
+    const panel = new InfoPanelComponent();
+    panel.displayHeight = 20;
+    setup(panel);
+    return panel;
+  };
+  /** A local agent with every field the shared part of the panel draws. */
+  const localAgent = () => {
+    const agent = makeAgent({ id: "agent-1", repoPath: "/repos/app", repoName: "app" });
+    Object.assign(agent.meta, { agentType: "worker", nickname: "nick", manager: "gone", summary: "Builds\nthe parser",
+      paths: { allowRead: ["/a"], allowWrite: ["/b"], deny: [] } });
+    agent.orphaned = true;
+    return agent;
+  };
+
+  afterEach(() => {
+    isPidAliveCtx.reset();
+    isPidAliveSinceCtx.reset();
+  });
+
+  test("a local agent's panel keeps its lines and their order", () => {
+    isPidAliveCtx.set(() => false);
+    isPidAliveSinceCtx.set(() => false);
+    const agent = localAgent();
+    const panel = panelFor((p) => {
+      p.machineName = "studio";
+      p.agent = agent;
+      p.allAgents = [makeFlatAgent(agent)];
+    });
+    expect(lines(panel)).toEqual([
+      "● Claude", "● Watchdog", "● Tmux", "● Git Status",
+      "Type: worker", "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
+      "Full id: studio/app/agent-1", "nick (id: agent-1)", "⚠ Manager not found: gone",
+      "Model: claude:sonnet", "Summary:", "Builds the parser",
+    ]);
+  });
+
+  test("a remote agent shows every line of the local panel, colors included, under its Machine line", () => {
+    isPidAliveCtx.set(() => false);
+    isPidAliveSinceCtx.set(() => false);
+    const agent = localAgent();
+    const localPanel = panelFor((p) => {
+      p.machineName = "laptop"; // A machine name is read in clean form.
+      p.agent = agent;
+      p.allAgents = [makeFlatAgent(agent)];
+      p.gitCleanliness = "dirty";
+      p.gitHead = "abc1234";
+      p.gitCommitCount = 2;
+    });
+    const remotePanel = panelFor((p) => {
+      p.remote = remoteRow({ id: "agent-1", nickname: "nick", manager: "gone", sandbox: "enabled" }, { orphaned: true });
+      p.remoteProbe = { lights: { cli: false, watchdog: false, tmux: false }, git: { cleanliness: "dirty", head: "abc1234", commits: 2 },
+        paths: { allowRead: ["/a"], allowWrite: ["/b"], deny: [] } };
+    });
+    expect(lines(remotePanel)).toEqual([
+      "Machine: Laptop · connected",
+      "● Claude", "● Watchdog", "● Tmux", "● Git Status (abc1234, 2 commits)",
+      "Type: worker", "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
+      "Full id: laptop/app/agent-1", "nick (id: agent-1)", "⚠ Manager not found: gone",
+      "Model: claude:sonnet", "Summary:", "Builds the parser",
+    ]);
+    // The local panel's lines drawn byte for byte, below the Machine line.
+    const drawn = (panel: InfoPanelComponent) => panel.render(60).filter((line) => stripAnsi(line).trim() !== "");
+    expect(drawn(remotePanel).slice(1)).toEqual(drawn(localPanel));
+  });
+
+  test("a remote agent's panel draws the Machine line's link word in color and leaves out lines it has no value for", () => {
+    for (const [linkStatus, color] of [["connected", GREEN], ["connecting", YELLOW], ["offline", RED]] as const) {
+      const panel = panelFor((p) => { p.remote = remoteRow({ agentType: null, model: null, summary: "" }, { linkStatus }); });
+      expect(lines(panel)).toEqual([
+        `Machine: Laptop · ${linkStatus}`, "● Claude", "● Watchdog", "● Tmux", "● Git Status",
+        "Type: —", "Sandbox: disabled", "Paths: unknown", "Full id: laptop/app/agent-1", "Model: —",
+      ]);
+      expect(panel.render(60)[0]).toContain(`${color}${linkStatus}`);
+    }
+    // A manager its peer lists is not an orphan.
+    const found = panelFor((p) => { p.remote = remoteRow({ manager: "mgr" }); });
+    expect(lines(found).some((line) => line.includes("Manager"))).toBe(false);
+  });
+
+  test("a remote state named after an inherited property draws nothing inherited", () => {
+    for (const state of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      const text = panelFor((p) => { p.remote = remoteRow({ state }); }).render(60).join("\n");
+      expect(text).not.toContain("function");
+      expect(text).not.toContain("[object");
+      expect(stripAnsi(text)).toContain("Full id: laptop/app/agent-1");
+    }
+  });
+
+  test("every remote line is cut to the panel's width, the summary wrapped", () => {
+    const long = (c: string) => c.repeat(200);
+    const panel = panelFor((p) => {
+      p.remote = remoteRow({ id: long("i"), nickname: long("n"), agentType: long("t"), manager: long("m"), model: long("x"), summary: long("s "),
+        sandbox: "unavailable (unknown CLI)" }, { orphaned: true, peerName: long("P") });
+      p.remoteProbe = { lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "dirty", head: "f".repeat(64), commits: 123456 },
+        paths: { allowRead: [long("r")], allowWrite: [long("w")], deny: [long("d")] } };
+    });
+    for (const width of [10, 20, 40, 60]) {
+      const drawn = panel.render(width);
+      expect(drawn.filter((line) => visibleWidth(line) > width)).toEqual([]);
+      expect(drawn.map(stripAnsi).filter((line) => line.startsWith("s s")).length).toBeGreaterThan(1);
+      // Every field is drawn, each cut to the width.
+      const text = drawn.map(stripAnsi);
+      // A bare model name is a legacy Claude one.
+      for (const head of ["Machine", "● Claude", "● Watchdog", "● Tmux", "● Git Status", "Type", "Sandbox", "Paths ro", "Paths rw", "Paths deny", "Full id", "⚠ Manager", "Model", "Summary"]) {
+        expect(text.some((line) => line.startsWith(head.slice(0, width)))).toBe(true);
+      }
+    }
+  });
+
+  describe("a remote agent's live and policy lines", () => {
+    const colorOf = (line: string) => [GREEN, RED, YELLOW, DIM_GRAY].find((color) => line.startsWith(`${color}●`));
+    /** The four light lines (CLI, Watchdog, Tmux, Git Status) as drawn, under the Machine line. */
+    const lights = (panel: InfoPanelComponent) => panel.render(60).slice(1, 5);
+
+    test("before a probe answers, every light and Git Status is grey, with no parentheses", () => {
+      const panel = panelFor((p) => { p.remote = remoteRow(); });
+      const drawn = lights(panel);
+      expect(drawn.map(stripAnsi)).toEqual(["● Claude", "● Watchdog", "● Tmux", "● Git Status"]);
+      expect(drawn.map(colorOf)).toEqual([DIM_GRAY, DIM_GRAY, DIM_GRAY, DIM_GRAY]);
+    });
+
+    test("after a probe, each light is green for true and red for false; a failed probe (null) is grey again", () => {
+      const panel = panelFor((p) => {
+        p.remote = remoteRow();
+        p.remoteProbe = { lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: null, head: null, commits: null }, paths: NO_PATHS };
+      });
+      expect(lights(panel).map(colorOf)).toEqual([GREEN, RED, GREEN, DIM_GRAY]);
+      panel.remoteProbe = { lights: { cli: false, watchdog: true, tmux: false }, git: { cleanliness: "clean", head: null, commits: null }, paths: NO_PATHS };
+      expect(lights(panel).map(colorOf)).toEqual([RED, GREEN, RED, GREEN]);
+      panel.remoteProbe = null;
+      expect(lights(panel).map(colorOf)).toEqual([DIM_GRAY, DIM_GRAY, DIM_GRAY, DIM_GRAY]);
+      expect(lights(panel).map(stripAnsi)).toEqual(["● Claude", "● Watchdog", "● Tmux", "● Git Status"]);
+    });
+
+    test("a CLI light its machine could not read in time (null) is grey, the other lights as answered", () => {
+      const panel = panelFor((p) => {
+        p.remote = remoteRow();
+        p.remoteProbe = { lights: { cli: null, watchdog: true, tmux: false }, git: { cleanliness: "clean", head: null, commits: null }, paths: NO_PATHS };
+      });
+      expect(lights(panel).map(colorOf)).toEqual([DIM_GRAY, GREEN, RED, GREEN]);
+      expect(lights(panel).map(stripAnsi)).toEqual(["● Claude", "● Watchdog", "● Tmux", "● Git Status"]);
+    });
+
+    test("Git Status takes every local form", () => {
+      const cases: [GitStatusProbe, string, string][] = [
+        [{ cleanliness: "clean", head: "abc1234", commits: 3 }, "● Git Status (abc1234, 3 commits)", GREEN],
+        [{ cleanliness: "dirty", head: "abc1234", commits: 1 }, "● Git Status (abc1234, 1 commit)", YELLOW],
+        [{ cleanliness: "clean", head: "abc1234", commits: 0 }, "● Git Status (abc1234, 0 commits)", GREEN],
+        [{ cleanliness: "dirty", head: "abc1234", commits: null }, "● Git Status (abc1234)", YELLOW],
+        // No HEAD (an unborn branch): no parentheses, the count with it.
+        [{ cleanliness: "clean", head: null, commits: 4 }, "● Git Status", GREEN],
+        [{ cleanliness: null, head: "abc1234", commits: 2 }, "● Git Status (abc1234, 2 commits)", DIM_GRAY],
+      ];
+      for (const [git, text, color] of cases) {
+        const remote = panelFor((p) => {
+          p.remote = remoteRow();
+          p.remoteProbe = { lights: { cli: true, watchdog: true, tmux: true }, git, paths: NO_PATHS };
+        });
+        const line = remote.render(60)[4]!;
+        expect(stripAnsi(line)).toBe(text);
+        expect(colorOf(line)).toBe(color);
+        // The same line a local agent draws from the same values.
+        const local = panelFor((p) => {
+          p.agent = localAgent();
+          p.gitCleanliness = git.cleanliness;
+          p.gitHead = git.head;
+          p.gitCommitCount = git.commits;
+        });
+        expect(local.render(60)[3]).toBe(line);
+      }
+    });
+
+    test("Sandbox shows each of the host's three texts", () => {
+      for (const sandbox of ["enabled", "disabled", "unavailable (unknown CLI)"] as const) {
+        const panel = panelFor((p) => { p.remote = remoteRow({ sandbox }); });
+        expect(lines(panel)).toContain(`Sandbox: ${sandbox}`);
+        expect(lines(panel).indexOf(`Sandbox: ${sandbox}`)).toBe(lines(panel).indexOf("Type: worker") + 1);
+      }
+    });
+
+    test("Paths is one grey `Paths: unknown` line before a probe answers and after a failed one", () => {
+      const panel = panelFor((p) => { p.remote = remoteRow(); });
+      const pathsLines = () => panel.render(60).filter((line) => stripAnsi(line).startsWith("Paths"));
+      expect(pathsLines().map(stripAnsi).map((line) => line.trimEnd())).toEqual(["Paths: unknown"]);
+      expect(pathsLines()[0]).toContain(`${DIM_GRAY}unknown`);
+      expect(lines(panel).indexOf("Paths: unknown")).toBe(lines(panel).indexOf("Sandbox: disabled") + 1);
+      panel.remoteProbe = { lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: null, commits: null }, paths: { allowRead: ["/a"], allowWrite: [], deny: [] } };
+      expect(pathsLines().map(stripAnsi).map((line) => line.trimEnd())).toEqual(["Paths ro: /a"]);
+      panel.remoteProbe = null;
+      expect(pathsLines().map(stripAnsi).map((line) => line.trimEnd())).toEqual(["Paths: unknown"]);
+    });
+
+    test("Paths draws one line per non-empty list, else runtime roots only, as locally", () => {
+      const cases: [PathsConfig, string[]][] = [
+        [{ allowRead: [], allowWrite: [], deny: [] }, ["Paths: runtime roots only"]],
+        [{ allowRead: ["/a", "/b"], allowWrite: [], deny: [] }, ["Paths ro: /a, /b"]],
+        [{ allowRead: [], allowWrite: ["/w"], deny: ["/d", "/e"] }, ["Paths rw: /w", "Paths deny: /d, /e"]],
+        [{ allowRead: ["/r"], allowWrite: ["/w"], deny: ["/d"] }, ["Paths ro: /r", "Paths rw: /w", "Paths deny: /d"]],
+      ];
+      for (const [paths, expected] of cases) {
+        const remote = lines(panelFor((p) => {
+          p.remote = remoteRow();
+          p.remoteProbe = { lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: null, commits: null }, paths };
+        }));
+        const sandboxAt = remote.indexOf("Sandbox: disabled");
+        expect(remote.slice(sandboxAt + 1, sandboxAt + 1 + expected.length)).toEqual(expected);
+        expect(remote[sandboxAt + 1 + expected.length]).toBe("Full id: laptop/app/agent-1");
+        // The local panel draws the same lines from the same lists.
+        const agent = localAgent();
+        agent.meta.paths = paths;
+        expect(lines(panelFor((p) => { p.agent = agent; })).filter((line) => line.startsWith("Paths"))).toEqual(expected);
+      }
+    });
+
+    test("drawn from the probe's projection, each Paths line is the local line drawn from the whole lists, at every width up to the widest panel", () => {
+      const cases: [string, PathsConfig][] = [
+        ["ASCII", {
+          allowRead: [`/${"a".repeat(108)}/SECRETTAIL`],
+          allowWrite: ["/repos/one", "/repos/two", `/${"w".repeat(150)}`],
+          deny: ["x".repeat(107), "y"],
+        }],
+        ["wide", { allowRead: [`x${"漢".repeat(100)}`], allowWrite: ["漢".repeat(54), "y"], deny: ["路径/".repeat(60)] }],
+        ["combining", { allowRead: ["é".repeat(200)], allowWrite: ["x".repeat(108), "́abc"], deny: ["/café/".repeat(30)] }],
+      ];
+      /**
+       * The Paths lines as drawn. A line truncateToWidth cut ends in the reset
+       * it appends, which draws nothing: the label's own reset came before it.
+       */
+      const drawnPaths = (panel: InfoPanelComponent, width: number) => panel.render(width)
+        .filter((line) => stripAnsi(line).startsWith("Paths")).map((line) => line.replace(/\x1b\[0m$/, ""));
+      for (const [kind, paths] of cases) {
+        const projected = pathsProjection(paths);
+        const agent = localAgent();
+        agent.meta.paths = paths;
+        const local = panelFor((p) => { p.agent = agent; });
+        const remote = panelFor((p) => {
+          p.remote = remoteRow();
+          p.remoteProbe = { lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: null, commits: null }, paths: projected };
+        });
+        for (const width of [INFO_PANEL_MAX_CELLS, 110, 100, 80, 60, 45, 30, 20, 12, 8]) {
+          const drawn = drawnPaths(local, width);
+          expect(drawn).toHaveLength(3);
+          expect(drawnPaths(remote, width), `${kind} at ${width}`).toEqual(drawn);
+        }
+        // At the widest panel the projection is exactly what shows after each label, and nothing past it.
+        const widest = drawnPaths(local, INFO_PANEL_MAX_CELLS).map(stripAnsi);
+        for (const [i, key] of (["allowRead", "allowWrite", "deny"] as const).entries()) {
+          const head = `${PATHS_LINE_LABELS[key]}: `;
+          expect(widest[i]!.startsWith(head)).toBe(true);
+          expect(projected[key].join(", "), `${kind} ${key}`).toBe(widest[i]!.slice(head.length));
+        }
+        // Every case is cut somewhere, so it shows less than the whole lists.
+        expect(JSON.stringify(projected)).not.toBe(JSON.stringify(paths));
+      }
+      expect(JSON.stringify(pathsProjection(cases[0]![1]))).not.toContain("SECRETTAIL");
+      expect(pathsProjection(cases[0]![1]).allowRead).toEqual([`/${"a".repeat(108)}/`]);
+    });
+
+    test("the CLI light's label follows the remote model, as locally", () => {
+      for (const [model, label] of [
+        ["claude:opus", "Claude"], ["codex:gpt-5.5", "Codex"], ["fugu:fugu", "Codex"], ["agy:default", "Antigravity"],
+        ["sonnet", "Claude"], ["gemini:pro", "Agent"], [null, "Claude"],
+      ] as const) {
+        const panel = panelFor((p) => { p.remote = remoteRow({ model }); });
+        expect(stripAnsi(panel.render(60)[1]!)).toBe(`● ${label}`);
+      }
     });
   });
 });

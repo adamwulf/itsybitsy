@@ -20,6 +20,12 @@ export type SpawnResult = {
    * The `codex app-server` usage probe writes its JSON-RPC requests here.
    */
   stdin?: SpawnStdin | null;
+  /**
+   * The child's pid. Optional for the same reason as `kill`. A paired
+   * machine's bounded git read (src/peers/agent-reads.ts) spawns `detached`
+   * and kills the process group this pid leads.
+   */
+  pid?: number;
 };
 
 /** The subset of Bun's `FileSink` (a piped stdin) that callers use. */
@@ -41,10 +47,14 @@ export type SpawnStdin = {
  * `env` is optional too and, as with Bun.spawn, replaces the child's whole
  * environment: `git clone` from a peer's repo (src/clone-repo.ts) passes
  * process.env plus the variables that stop git and ssh from prompting.
+ *
+ * `detached`, as with Bun.spawn, starts the child in its own session and
+ * process group (setsid), so everything it starts can be killed together: a
+ * paired machine's bounded git read passes it.
  */
 export type SpawnFn = (
   cmd: string[],
-  opts?: { stdout: "pipe"; stderr: "pipe"; env?: NodeJS.ProcessEnv; stdin?: "ignore" | "inherit" | "pipe" | null },
+  opts?: { stdout: "pipe"; stderr: "pipe"; env?: NodeJS.ProcessEnv; stdin?: "ignore" | "inherit" | "pipe" | null; detached?: boolean },
 ) => SpawnResult;
 
 /** Injectable fetch function signature. */

@@ -156,7 +156,11 @@ Agents ask you questions with `ib ask`; `ib questions` lists what is pending and
 
 Run `ib watch` on both machines. For human remote sends, launch the dashboard or run `ib send` from a terminal outside tmux. Local text sends work inside tmux. Use `ib send <machine>/<agent> "message"` for a running agent, or `<machine>/<repo>/<agent>` to choose its registered repo. A bare ID or nickname searches your local repo first. If there’s no match there, it must identify one agent across local repos and connected peers. Use `<machine>/@system` for the peer’s system coordinator and `<machine>/@<repo>` for a registered repo’s coordinator.
 
-In `ib watch`, highlight a paired machine’s agent or its `@system` row to see its live, read-only screen. Press `;` to scroll back through up to 5,000 lines of history and `l` to return toward the latest output. Press `s` to message the selected agent or coordinator.
+In `ib watch`, highlight a paired machine’s agent or its `@system` row to see its live, read-only screen, drawn as a local agent’s is. Press `;` to scroll back through up to 5,000 lines of history and `l` to return toward the latest output; older history is fetched as soon as you scroll into it. An agent whose tmux session is gone shows `No active tmux session`, as a local one does. Press `s` to message the selected agent or coordinator.
+
+A paired machine’s agents sit in the Agents tab beside yours, in italic, in the same row as a local agent: type icon, name, state and age, plus the model and the start of the summary in a wide tree. `⚠` marks one whose manager that machine does not list. Its info panel shows the machine and link status, then every line a local agent’s shows: the CLI, watchdog and tmux lights and Git Status, the type, sandbox and path lists, full id, nickname, model and summary. The lights, Git Status and path lists are read from that machine every 3 seconds, only while the agent is selected, no dialog is open and its info panel shows; the lights stay grey and the paths read `Paths: unknown` until the first answer and after a failed read. Pairing shares each agent’s icon, its sandbox state and up to the first 160 characters of its summary, or of its prompt when it has no summary, so a prompt that short is shared whole, in the agent list. An agent’s path lists cross only for the selected agent’s info panel, cut to what the widest panel shows. A longer prompt is read in full only while the INITIAL PROMPT pane shows it.
+
+The right pane shows a paired machine’s agent as it shows yours: AGENT LOG, WATCHDOG LOG, PROXY LOG, INITIAL PROMPT and STATUS beside its screen, and DIFF, DENIALS, ERRORS and QUESTIONS at full width. While one of these modes shows a paired machine’s agent, that machine sends what its own dashboard shows there: for DIFF, the agent’s committed diff; for STATUS, its `ib status` output, which includes the agent’s worktree path on that machine; for the three log modes, tail windows of its `agent.log`, `watchdog.log` and `sandbox-proxy.log`; and for DENIALS, its denial lines. Nothing is read for a mode that isn’t showing or while a dialog is open. ERRORS is this dashboard’s own list, so `c` and Enter act on it as on a local row.
 
 A paired machine’s agent with a pending `ib ask` question shows its name in red. Select it and press `q` to see its questions; Enter answers one and Esc acknowledges it on that machine.
 
@@ -172,21 +176,29 @@ In the dashboard, press `s` on a remote agent or coordinator row, drop a file fr
 
 Press `h` → **Config** to edit the integer limits under `peering.attachments`. Defaults are `maxFileMB` 1024 (0–65536), `maxMessageMB` 2048 (0–131072), and `maxFiles` 20 (0–100). MB means MiB. When both sizes are positive, the message limit must cover at least one maximum-size file. Zero in any field rejects every attachment, even an empty file. The receiver enforces its own limits and each refusal names the machine, limit and value.
 
+The `s` dialog of a local or remote agent has a **To:** field: this agent (the default), all agents, local agents or remote agents. Tab to it and press Enter or Space to open the list, or press Ctrl-A to cycle it. Local agents are every agent with a live tmux session on this machine, remote agents every agent of a connected paired machine that is not stopped, whatever the tree's filter or Favorites show. Files the message names are offered once, in one picker, and each remote agent gets its own copy. A send with remote recipients shows one `sending to N agents… k/N` entry in the header, and Esc there cancels whatever is not written yet. The notice counts the agents that got it. Send the same draft again to retry only the agents that failed or were cancelled; an agent whose outcome is unknown is never sent it twice, so check it first.
+
 Press Ctrl-C during a CLI send, or Esc on the dashboard’s transfer row. `cancelled before sending` means nothing was queued. With `outcome unknown`, the full message may already be queued. Check the recipient before sending again.
 
 ### Managing agents on paired machines
 
 In `ib watch`, press `.` to favorite a remote agent or pin a remote-only repo header. Both preferences are saved on this machine.
 
-Start the dashboard from a human terminal outside tmux. Select a remote agent and press `m` for its merge check and confirmation, `x` to confirm retirement, `P` to confirm pausing it, or `R` to resume a stopped agent. The merge dialog includes the usual **Keep agent after merge** checkbox.
+Press `@` to jump to a remote agent as you would to a local one. The list names it `<machine>/<repo>/<agent>`, so you can type any of those parts, its nickname or its summary, even when long names cut them from the list's line. It lists the agents the tree shows, so the `V` filter and the Favorites tab narrow it. Repos only a peer has and the peers' coordinators are not listed; select them with `j`/`k`.
+
+Start the dashboard from a human terminal outside tmux. Select a remote agent and press `m` for its merge check and confirmation, `x` to confirm retirement, `P` to confirm pausing it, or `R` to resume a stopped agent. The merge dialog includes the usual **Keep agent after merge** checkbox. In a remote agent's `s` dialog, **Send Esc** sends Escape to its tmux session on that machine, as it does for a local agent.
+
+Press `N` to give a remote agent a nickname (empty clears it), `!` to force-kill it and its agents after the usual confirmation, or `r` to pick its new manager. The `r` picker lists the managers that machine's own picker offers, and that machine checks the choice again before it writes it, so a manager that became one of the agent's descendants or a worker in the meantime is refused. A per-repo coordinator on a paired machine stays read-only. These three are dashboard-only: the CLI has no remote form of them, and `ib nuke` stays local.
 
 From a human terminal outside tmux, `ib merge`, `ib retire`, `ib resume` and `ib rehire` accept `<machine>/<agent>` or `<machine>/<repo>/<agent>`. After retirement the row disappears. Run `ib rehire <machine>/<agent>` to restore it from the receiving machine’s archive. Both machines need a connected `ib watch`. A merge waits up to two minutes and the other commands wait up to 30 seconds. If the outcome is unknown, check the receiving machine before trying again.
 
-To inspect a remote agent’s changes in your configured `externalDiffTool`, select its row in `ib watch` and press `o`. Register the repo under the same name on both machines and fetch or pull if your copy lacks the remote merge base. The tool opens in a temporary local checkout and shows committed and uncommitted tracked changes, including binary changes. The patch limit is 64 MiB.
+To inspect a remote agent’s changes in your configured `externalDiffTool`, select its row in `ib watch` and press `o`, or `O` to diff it against its manager’s branch as you would a local agent. Register the repo under the same name on both machines and fetch or pull if your copy lacks the remote merge base. The tool opens in a temporary local checkout and shows committed and uncommitted tracked changes, including binary changes. For `O` that checkout also has the manager’s branch, `agent/<manager>`, as it stands on the remote machine, even when its newest commits exist only there. Each patch is limited to 64 MiB, and the remote machine stops preparing a diff after 50 seconds. While its reads are busy it answers `busy, try again`.
+
+Press `S` on a remote agent to save a debug snapshot of its pane, as for a local agent. Its machine takes a fresh capture and saves the snapshot in that agent's `debug-logs` and its own `~/.itsybitsy/snapshots`, and your dashboard saves a copy in your `~/.itsybitsy/snapshots` as `<peer id>-<repo>-<agent>-snapshot-<time>-<state>-unwrapped.txt` and `-wrapped.txt`. The note you type then goes next to both machines' copies. A note longer than about 4 KB is refused. Snapshots are written only into real folders: when an agent's directory, its `debug-logs` or a `~/.itsybitsy/snapshots` folder is a symlink, on either machine, `S` (local `S` too) is refused with `Snapshot directory is not a plain directory` and nothing is written through the link.
 
 ### Remote terminals on paired machines
 
-Press `C` on a remote agent in `ib watch` to open its tmux session in a new Ghostty window, attached over the peer link with full input. Start the dashboard from a human terminal outside tmux, as for remote sends. The dashboard starts a local tmux session, `ib-remote-<peer id>-<repo>-<agent>-<hash>`, running `ib peer attach <machine>/[<repo>/]<agent>`; you can also run that command in any terminal while `ib watch` owns this machine’s peer endpoint. The remote window takes your window’s size while attached and goes back to its fixed width when you leave. Leave with the remote tmux’s detach key: inside the local tmux window, press the prefix twice so it reaches the remote one. Closing the Ghostty window leaves the local session, and the remote attach, running, so the remote agent’s window keeps your size; `C` reopens it, and detaching ends it.
+Press `C` on a remote agent in `ib watch` to open its tmux session in a new Ghostty window, attached over the peer link with full input. Start the dashboard from a human terminal outside tmux, as for remote sends. The dashboard starts a local tmux session, `ib-remote-<peer id>-<repo>-<agent>-<hash>`, running `ib peer attach <machine>/[<repo>/]<agent>`; you can also run that command in any terminal while `ib watch` owns this machine’s peer endpoint. The remote window takes your window’s size while attached and goes back to its fixed width when you leave. Leave with the remote tmux’s detach key: inside the local tmux window, press the prefix twice so it reaches the remote one. Closing the Ghostty window leaves the local session, and the remote attach, running, so the remote agent’s window keeps your size; `C` reopens it, and detaching ends it. While the window is open, the dashboard’s pane for that agent shows `[opened in terminal]`, as it does for a local agent.
 
 A paired machine gets a full tmux client on your agents’ sessions, and tmux commands can open a shell outside the agent sandbox. Pair only installs you control. The reverse also holds: a local agent that can reach your tmux server (a spawning type, or an unsandboxed agent allowed to run `tmux`) can type into an open remote terminal or start one, and so reach the peer’s shell. `ib peer remove` ends that peer’s live terminals within 5 s.
 
@@ -202,6 +214,8 @@ Set a bot token (`ib config set channels.telegram.bot_token <token>`) and allow 
 
 `ib watch` is a full-screen TUI: a sidebar tree of every repo and agent (with Agents / Teams / Favorites tabs on `1`/`2`/`3`), a live view of the selected agent's terminal, an info panel, a chat pane for the system coordinator, and a right pane that cycles between diff, git status, errors, and pending questions.
 
+The tree nests each agent beneath its manager, oldest first, by the same rule for your agents and a paired machine's, and leaves none out. A loop of managers is drawn from its first member, an agent that names itself as its manager is a top-level row, and the agents of a per-repo coordinator sit at the top of their repo; the coordinator itself is reached from the repo header. `ib list`, `ib state` and `ib agents` list these agents too. The Favorites tab shows each favorite and every agent whose chain of managers leads to one. The `V` filter's running-only view hides stopped agents, but keeps a stopped manager while one of its agents is live, on either machine.
+
 ### Keybindings
 
 Press `?` in the dashboard for this list.
@@ -216,7 +230,7 @@ Press `?` in the dashboard for this list.
 | | `d` / `g` / `e` / `q` | Diff / status / errors / questions |
 | | `[` / `]` | Resize split |
 | | `;` / `l` | Scroll up / down |
-| Actions | `s` / `E` | Send message / cross-repo send |
+| Actions | `s` / `E` | Send message (its **To:** field, Ctrl-A, picks this agent, all, local or remote agents) / cross-repo send |
 | | `a` | New agent |
 | | `m` | Merge (runs merge-check first) |
 | | `x` / `!` | Retire / nuke |
@@ -237,7 +251,7 @@ Press `?` in the dashboard for this list.
 | | `.` | Pin repo (on a repo header; stays visible under `V`) |
 | Open | `w` / `o` / `O` | Worktree in Finder / external diff / diff vs manager |
 | | `G` / `C` | Ghostty: repo worktree / agent's tmux session (on a remote agent, `C` attaches over the peer link) |
-| | `S` | Save debug snapshot |
+| | `S` | Save debug snapshot (on a remote agent, its machine saves it and you keep a copy) |
 | App | `h` | Open setup (Hooks, Config, Peers, Scheduled) |
 | | `I` | Open setup on Peers to see this install's id, check link states, or pair with another install |
 | | `?` / `Ctrl-C` | Help / quit |

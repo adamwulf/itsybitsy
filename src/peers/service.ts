@@ -75,10 +75,11 @@ import { finishRecovery, sweepDiffCopies, sweepOutgoingDirectories } from "./tra
 
 import { createPeerOutboxPoll, type pollPeerOutbox } from "./peer-outbox";
 import type { AttachmentEntry, SendHeader } from "./send-frame";
-import { cleanRemoteText, requestAcknowledge, requestLifecycle, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
+import { cleanRemoteText, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
+import type { RemoteSnapshotReply } from "./remote-snapshot";
 import { createMessageReceiver, targetLabel } from "./receive-message";
 import { createAttachmentReceiver, totalBytes } from "./receive-attachments";
-import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial, remoteStartDenialAtStartup, remoteTerminalDenial } from "./remote-start-caller";
+import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial, remoteSnapshotDenial, remoteStartDenialAtStartup, remoteTerminalDenial } from "./remote-start-caller";
 import { acquireEndpointLock, releaseEndpointLock, renewEndpointLease, type EndpointLockResult } from "./endpoint-lock";
 import { loadOrCreateIdentity, type PeerIdentity } from "./identity";
 import { isIrohTooLong, loadIroh, type IrohCloseInfo, type IrohPath } from "./iroh";
@@ -100,16 +101,22 @@ import {
   type PairStream,
 } from "./pairing";
 import { acceptRemoteAgent, acceptRemoteAgentWithFiles, type RemoteSpawnDeps } from "./new-agent";
-import { acceptRemoteLifecycle, type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteLifecycleDeps } from "./remote-lifecycle";
+import {
+  acceptRemoteLifecycle, DASHBOARD_ONLY_LIFECYCLE_ACTIONS, dashboardOnlyRefusal,
+  type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteLifecycleDeps,
+} from "./remote-lifecycle";
 import { acceptRemoteAcknowledge, type RemoteQuestionDeps } from "./remote-questions";
 import { acceptRemotePermission, type RemotePermissionDeps, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
+import { acceptRemoteEsc, type RemoteEscDeps } from "./remote-esc";
 import { effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability } from "../agent-permissions";
-import { detectAgentStates } from "../agents";
-import { acknowledgeQuestion, newAgent, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent } from "../ib-commands";
+import { detectAgentStates, readRepoAgents } from "../agents";
+import {
+  acknowledgeQuestion, newAgent, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent, renameAgent, nukeAgent, reassignAgent,
+} from "../ib-commands";
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { listRepos } from "../registry";
-import { PEER_ALPN, requestAgentDiff, requestAgentPrompt, requestNewAgent, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
-import { captureMarkedCoordinatorPane } from "../tmux-poller";
+import { PEER_ALPN, requestAgentDenials, requestAgentDiff, requestAgentProbe, requestAgentDiffText, requestAgentLog, requestAgentPrompt, requestAgentStatus, requestNewAgent, requestReassignCandidates, RightPaneReadSlots, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
+import { captureMarkedCoordinatorPane, sendTmuxEscape } from "../tmux-poller";
 import { classifyCoordinatorState, IB_COORDINATOR_SESSION } from "../coordinator";
 import { stripAnsi } from "../parse-state";
 import { writeRemoteAgents } from "./remote-agents";
@@ -118,6 +125,9 @@ import { addPeer, cleanPeerName, normalizePeerId, readPeers, removePeer, shortPe
 import { cleanMachineName } from "../machine-name";
 import { TransferActivity, type ActiveTransfer } from "./transfer-activity";
 import { requestWatchLog } from "./peer-link";
+import type { PeerDenials, PeerLogFile, PeerLogReply, PeerLogWindowRequest } from "./agent-reads";
+import type { AgentDiff, AgentDiffBase } from "./agent-diff";
+import type { AgentProbe } from "../agent-probe";
 import { encodeWatchLogOutput, readWatchLogFiles, type PeerWatchLog } from "./watch-log-files";
 import { IB_VERSION } from "../ib-version";
 
@@ -172,12 +182,26 @@ export interface PeerServiceDeps {
   captureAgent?: PeerResponderDeps["captureAgent"];
   captureDiff?: PeerResponderDeps["captureDiff"];
   readPrompt?: PeerResponderDeps["readPrompt"];
+  /** The right-pane reads a peer may make of this machine's agents (agent-reads.ts). */
+  readDiffText?: PeerResponderDeps["readDiffText"];
+  readStatus?: PeerResponderDeps["readStatus"];
+  readLog?: PeerResponderDeps["readLog"];
+  readDenials?: PeerResponderDeps["readDenials"];
+  /** The info panel's probe a peer may make of this machine's agents (`readAgentProbe`, agent-reads.ts). */
+  readProbe?: PeerResponderDeps["readProbe"];
+  /** The managers this machine's `r` picker offers one of its agents (`listReassignCandidates`, remote-reassign.ts). */
+  reassignCandidates?: PeerResponderDeps["reassignCandidates"];
   /** This machine's watch log files for a peer's `watch-log` request (`ib export-logs`). */
   readWatchLog?: PeerResponderDeps["readWatchLog"];
+  /** `S` from a paired dashboard on this machine's agents, and its note (`takeRemoteSnapshot`, `saveRemoteSnapshotNote` in remote-snapshot.ts). */
+  takeSnapshot?: PeerResponderDeps["takeSnapshot"];
+  saveSnapshotNote?: PeerResponderDeps["saveSnapshotNote"];
   remoteStartDenial: string | null | Promise<string | null>;
   remoteLifecycle?: RemoteLifecycleDeps;
   remoteQuestions?: RemoteQuestionDeps;
   remotePermissions?: RemotePermissionDeps;
+  /** [Send Esc] from a paired dashboard on this machine's agents (SPEC §20.4 "Remote Esc"). */
+  remoteEsc?: RemoteEscDeps;
   remoteSpawn?: RemoteSpawnDeps;
   writeRemoteAgents?(states: PeerLinkState[], generation: string): void;
   renewLease?(): Promise<void>;
@@ -229,9 +253,13 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
       const text = await captureMarkedCoordinatorPane(IB_COORDINATOR_SESSION, machine, { log, lines });
       return text === null ? null : { text, state: classifyCoordinatorState(stripAnsi(text)) };
     },
-    remoteLifecycle: { listRepos, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent, detectAgentStates, machine, notice },
+    remoteLifecycle: {
+      listRepos, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent, renameAgent, nukeAgent, reassignAgent,
+      readRepoAgents, detectAgentStates, machine, notice,
+    },
     remoteQuestions: { listRepos, acknowledgeQuestion, notice },
     remotePermissions: { listRepos, effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, notice },
+    remoteEsc: { listRepos, sendTmuxEscape, notice },
     remoteSpawn: { listRepos, listSpawnableTypes: listSpawnableTypeNamesSync, newAgent, notice, attachments },
     readWatchLog: async () => ({ name: machine, version: IB_VERSION, files: await readWatchLogFiles() }),
     writeRemoteAgents,
@@ -467,6 +495,8 @@ export class PeerService {
   /** The `ib peer attach` socket, from a successful bind until closeEndpoint. */
   private terminalRelay: Promise<TerminalRelay | null> | null = null;
   private readonly paneReaders = new Set<string>();
+  /** The right-pane reads running for every peer, across their connections (SPEC §20.4 "Agent right-pane reads"). */
+  private readonly rightPaneReads = new RightPaneReadSlots();
   /** Cancels the late-timer's next tick (startLateTimer); null while no endpoint is bound. */
   private cancelLateTimer: (() => void) | null = null;
   /** The accept loop's promise, for tests. */
@@ -857,12 +887,13 @@ export class PeerService {
     return this.poller.fetchPane(peerId, target, lines);
   }
 
-  async fetchAgentDiff(peerId: string, repo: string, id: string) {
-    if (this.remoteStartDenial !== null) throw new Error(this.remoteStartDenial);
-    if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
-    const conn = this.poller.connectedConnection(peerId);
-    if (!conn) throw new Error("Machine is disconnected");
-    return requestAgentDiff(conn, repo, id, this.deps.setTimer);
+  /**
+   * The agent's diff from its machine for `o` (`main`) or `O` (`manager`),
+   * under the caller decision, the pairing and the connected link, as a
+   * right-pane read (`readLink`).
+   */
+  async fetchAgentDiff(peerId: string, repo: string, id: string, base: AgentDiffBase): Promise<AgentDiff> {
+    return requestAgentDiff(await this.readLink(peerId), repo, id, base, this.deps.setTimer);
   }
 
   async fetchAgentPrompt(peerId: string, repo: string, id: string): Promise<string> {
@@ -871,6 +902,47 @@ export class PeerService {
     const conn = this.poller.connectedConnection(peerId);
     if (!conn) throw new Error("Machine is disconnected");
     return requestAgentPrompt(conn, repo, id, this.deps.setTimer);
+  }
+
+  // The right-pane reads (plan Phase 8, SPEC §20.4 "Agent right-pane reads").
+  // Each applies the startup caller decision, checks the pairing and needs
+  // the connected link, as fetchAgentPrompt does.
+
+  /** The connected link for a dashboard read of `peerId`'s agents; throws the read's refusal. */
+  private async readLink(peerId: string): Promise<PairConnection> {
+    if (this.remoteStartDenial !== null) throw new Error(this.remoteStartDenial);
+    if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error("Machine is disconnected");
+    return conn;
+  }
+
+  /** The agent's DIFF pane text as its own machine shows it: `diffAgent`'s output, cleaned and capped. */
+  async fetchAgentDiffText(peerId: string, repo: string, id: string): Promise<string> {
+    return requestAgentDiffText(await this.readLink(peerId), repo, id, this.deps.setTimer);
+  }
+
+  /** The agent's STATUS pane text as its own machine shows it: `statusAgent`'s output, cleaned and capped. */
+  async fetchAgentStatus(peerId: string, repo: string, id: string): Promise<string> {
+    return requestAgentStatus(await this.readLink(peerId), repo, id, this.deps.setTimer);
+  }
+
+  /** One of the agent's logs: its size, and with `window` the window `readAgentFileWindow` reads. */
+  async fetchAgentLog(peerId: string, repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null): Promise<PeerLogReply> {
+    return requestAgentLog(await this.readLink(peerId), repo, id, file, window, this.deps.setTimer);
+  }
+
+  /** The denials `parseDenials` finds in the agent's whole `agent.log`, capped. */
+  async fetchAgentDenials(peerId: string, repo: string, id: string): Promise<PeerDenials> {
+    return requestAgentDenials(await this.readLink(peerId), repo, id, this.deps.setTimer);
+  }
+
+  /**
+   * The agent's info-panel process lights, Git Status and path lists as its
+   * own machine computes them (`agent-probe`, plan Phase 9, SPEC §20.4 "Agent probe").
+   */
+  async fetchAgentProbe(peerId: string, repo: string, id: string): Promise<AgentProbe> {
+    return requestAgentProbe(await this.readLink(peerId), repo, id, this.deps.setTimer);
   }
 
   /**
@@ -980,6 +1052,8 @@ export class PeerService {
 
   async runRemoteLifecycle(peerId: string, request: RemoteLifecycleRequest, source: "dashboard" | "handoff" = "dashboard", transfer?: import("./peer-link").OutgoingTransfer): Promise<RemoteLifecycleOutcome> {
     if (source === "dashboard" && this.remoteStartDenial !== null) throw new Error(remoteLifecycleDenial(this.remoteStartDenial, request.action));
+    // The handoff skips the caller decision above, so it carries only the CLI's actions (the outbox poll refuses the others first).
+    if (source === "handoff" && DASHBOARD_ONLY_LIFECYCLE_ACTIONS.has(request.action)) throw new Error(dashboardOnlyRefusal(request.action));
     const name = await this.peerName(peerId);
     if (name === null) throw new Error("Machine is no longer paired");
     // A CLI handoff's errors, and the rehire suggestions it builds, are
@@ -989,6 +1063,20 @@ export class PeerService {
     const conn = this.poller.connectedConnection(peerId);
     if (!conn) throw new Error(`${machine} is disconnected`);
     return requestLifecycle(conn, request, machine, this.deps.setTimer, transfer);
+  }
+
+  /**
+   * The managers `r` offers a paired machine's agent, as that machine's own
+   * picker computes them (`reassign-candidates`, SPEC §20.4 "Remote nickname,
+   * nuke and reassign"), gated like {@link runRemoteLifecycle}'s reassign.
+   */
+  async fetchReassignCandidates(peerId: string, repo: string, id: string): Promise<string[]> {
+    if (this.remoteStartDenial !== null) throw new Error(remoteLifecycleDenial(this.remoteStartDenial, "reassign"));
+    const machine = await this.peerName(peerId);
+    if (machine === null) throw new Error("Machine is no longer paired");
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error(`${machine} is disconnected`);
+    return requestReassignCandidates(conn, repo, id, this.deps.setTimer);
   }
 
   /** Acknowledge a pending question on the paired machine that owns it, gated like {@link runRemoteLifecycle}. */
@@ -1009,6 +1097,44 @@ export class PeerService {
     const conn = this.poller.connectedConnection(peerId);
     if (!conn) throw new Error(`${machine} is disconnected`);
     return requestPermissions(conn, request, machine, this.deps.setTimer);
+  }
+
+  /**
+   * [Send Esc] on a paired machine's agent (SPEC §20.4 "Remote Esc"): the
+   * startup caller decision worded as for a send, since the button sits in
+   * the send dialog, then the pairing and the connected link.
+   */
+  async sendRemoteEsc(peerId: string, repo: string, id: string): Promise<void> {
+    if (this.remoteStartDenial !== null) throw new Error(remoteSendDenial(this.remoteStartDenial));
+    const machine = await this.peerName(peerId);
+    if (machine === null) throw new Error("Machine is no longer paired");
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error(`${machine} is disconnected`);
+    await requestAgentEsc(conn, repo, id, this.deps.setTimer);
+  }
+
+  /** The connected link for `S` on `peerId`'s agent: the startup caller decision worded for snapshots, the pairing, the link. */
+  private async snapshotLink(peerId: string): Promise<PairConnection> {
+    if (this.remoteStartDenial !== null) throw new Error(remoteSnapshotDenial(this.remoteStartDenial));
+    const machine = await this.peerName(peerId);
+    if (machine === null) throw new Error("Machine is no longer paired");
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error(`${machine} is disconnected`);
+    return conn;
+  }
+
+  /**
+   * `S` on a paired machine's agent (SPEC §20.4 "Remote snapshots"): its
+   * machine saves the snapshot, wrapped at `width`, and answers with what
+   * the viewer's copy needs.
+   */
+  async takeRemoteSnapshot(peerId: string, repo: string, id: string, width: number): Promise<RemoteSnapshotReply> {
+    return requestAgentSnapshot(await this.snapshotLink(peerId), repo, id, width, this.deps.setTimer);
+  }
+
+  /** `S`'s note on snapshot `name` that {@link takeRemoteSnapshot} saved on `peerId`. */
+  async saveRemoteSnapshotNote(peerId: string, repo: string, id: string, name: string, note: string): Promise<void> {
+    await requestAgentSnapshotNote(await this.snapshotLink(peerId), repo, id, name, note, this.deps.setTimer);
   }
 
   /** With `request.files`, `transfer.filesDir` holds the staged bodies, numbered as in {@link sendRemoteMessage}. */
@@ -1329,6 +1455,8 @@ export class PeerService {
             acceptRemoteAcknowledge(repo, id, readPeerName, this.deps.remoteQuestions!, this.deps.log)),
           permissions: this.deps.remotePermissions && ((request, readPeerName) =>
             acceptRemotePermission(request, readPeerName, this.deps.remotePermissions!, this.deps.log)),
+          sendAgentEsc: this.deps.remoteEsc && ((request, readPeerName) =>
+            acceptRemoteEsc(request, readPeerName, this.deps.remoteEsc!, this.deps.log)),
           startAgent: remoteSpawn && ((request, readPeerName) =>
             acceptRemoteAgent(request, readPeerName, remoteSpawn, this.deps.log)),
           startAgentWithFiles: remoteSpawn && ((header, peer, readPeerName, body, options) =>
@@ -1340,10 +1468,18 @@ export class PeerService {
           captureAgent: this.deps.captureAgent,
           captureDiff: this.deps.captureDiff,
           readPrompt: this.deps.readPrompt,
+          readDiffText: this.deps.readDiffText,
+          readStatus: this.deps.readStatus,
+          readLog: this.deps.readLog,
+          readDenials: this.deps.readDenials,
+          readProbe: this.deps.readProbe,
+          reassignCandidates: this.deps.reassignCandidates,
+          takeSnapshot: this.deps.takeSnapshot,
+          saveSnapshotNote: this.deps.saveSnapshotNote,
           readWatchLog: this.deps.readWatchLog,
           transfers: this.transfers,
           terminal: this.deps.terminal,
-          paneReaders: this.paneReaders, headerReaders: this.headerReaders,
+          paneReaders: this.paneReaders, headerReaders: this.headerReaders, rightPaneReads: this.rightPaneReads,
           // Only a connection that passed the allowlist gets a path line and a path watch.
           trusted: () => this.logPath(conn, conn.remoteId().toString(), "accepted"),
           log: this.deps.log,

@@ -1,5 +1,5 @@
 import { test, expect, describe, afterEach } from "bun:test";
-import { checkWorktreeCleanliness, getCommitsSinceParent, gitStatusSpawnCtx } from "./git-status";
+import { checkWorktreeCleanliness, getCommitsSinceParent, gitStatusSpawnCtx, probeWorktreeGitStatus, type GitStatusRunner } from "./git-status";
 import type { SpawnFn, SpawnResult } from "./types";
 
 function streamOf(text: string): ReadableStream<Uint8Array> {
@@ -128,5 +128,33 @@ describe("getCommitsSinceParent", () => {
       throw new Error("ENOENT: no such file or directory");
     }) as SpawnFn);
     expect(await getCommitsSinceParent("/gone", "main")).toBeNull();
+  });
+});
+
+describe("probeWorktreeGitStatus", () => {
+  afterEach(() => {
+    gitStatusSpawnCtx.reset();
+  });
+
+  test("runs the three probe commands through gitStatusSpawnCtx and returns the Git Status line", async () => {
+    const { fn, calls } = fakeSpawn(cmd => ({ stdout: cmd[3] === "rev-parse" ? "abc1234\n" : cmd[3] === "rev-list" ? "2\n" : "?? new.txt\n" }));
+    gitStatusSpawnCtx.set(fn);
+    expect(await probeWorktreeGitStatus("/wt", "agent/mgr")).toEqual({ cleanliness: "dirty", head: "abc1234", commits: 2 });
+    expect(calls).toEqual([
+      ["git", "-C", "/wt", "--no-optional-locks", "status", "--porcelain"],
+      ["git", "-C", "/wt", "rev-parse", "--short", "HEAD"],
+      ["git", "-C", "/wt", "rev-list", "--count", "agent/mgr..HEAD"],
+    ]);
+  });
+
+  test("a given runner replaces the context, and a failing command leaves only its own field null", async () => {
+    const { fn, calls } = fakeSpawn(() => ({ stdout: "" }));
+    gitStatusSpawnCtx.set(fn);
+    const run: GitStatusRunner = async cmd => {
+      if (cmd[3] === "rev-list") throw new Error("stopped");
+      return cmd[3] === "rev-parse" ? { stdout: "def5678", stderr: "", exitCode: 0 } : { stdout: "", stderr: "", exitCode: 0 };
+    };
+    expect(await probeWorktreeGitStatus("/wt", "main", run)).toEqual({ cleanliness: "clean", head: "def5678", commits: null });
+    expect(calls).toEqual([]);
   });
 });

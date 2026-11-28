@@ -1,0 +1,117 @@
+ib — agent dashboard
+──── Agents ─ Teams ─ Favorites ────────────────────────────│─── agent-menu ─────────────────────────────────────────────────────────────────┬ AGENT LOG ───────────────────────────
+◆ agent-menu  running    1m                                 │transcript 2                                                                    │ Loading agent.log...
+──── Info ──────────────────────────────────────────────────│transcript 3                                                                    │
+● Claude                                                    │transcript 4                                                                    │
+● Watchdog                                                  │transcript 5                                                                    │
+● Tmux                                                      │transcript 6                                                                    │
+● Git Status                                                │transcript 7                                                                    │
+Type: manager                                               │transcript 8                                                                    │
+Sandbox: enabled                                            │transcript 9                                                                    │
+Paths: runtime roots only                                   │transcript 10                                                                   │
+Full id: local/local/agent-menu                             │transcript 11                                                                   │
+Model: claude:sonnet                                        │transcript 12                                                                   │
+Summary:                                                    │transcript 13                                                                   │
+test prompt                                                 │transcript 14                                                                   │
+                                                            │transcript 15                                                                   │
+                                                            │transcript 16                                                                   │
+                                                            │transcript 17                                                                   │
+                                                            │transcript 18                                                                   │
+                                                            │transcript 19                                                                   │
+                                                            │transcript 20                                                                   │
+                                                            │transcript 21                                                                   │
+                                                            │transcript 22                                                                   │
+                                                            │transcript 23                                                                   │
+                                                            │transcript 24                                                                   │
+                                                            │transcript 25                                                                   │
+                                                            │transcript 26                                                                   │
+                                                            │transcript 27                                                                   │
+                                                            │transcript 28                                                                   │
+                                                            │transcript 29                                                                   │
+                                                            │transcript 30                                                                   │
+                                                            │transcript 31                                                                   │
+                                                            │transcript 32                                                                   │
+                                                            │transcript 33                                                                   │
+                                                            │transcript 34                                                                   │
+                                                            │transcript 35                                                                   │
+                                                            │transcript 36                                                                   │
+                                                            │transcript 37                                                                   │
+                                                            │transcript 38                                                                   │
+                                                            │transcript 39                                                                   │
+                                                            │transcript 40                                                                   │
+                                                            │transcript 41                                                                   │
+                                                            │transcript 42                                                                   │
+                                                            │transcript 43                                                                   │
+                                                            │transcript 44                                                                   │
+                                                            │transcript 45                                                                   │
+                                                            │transcript 46                                                                   │
+                                                            │transcript 47                                                                   │
+                                                            │transcript 48                                                                   │
+                                                            │transcript 49                                                                   │
+                                                            │transcript 50                                                                   │
+                                                            │────────────────────────────────────────────────────────────────────────────────│
+                                                            │❯                                                                               │
+                                                            │──────────────────────────────────── [Send] ────────────────────────────────────│
+                                                            │/command-0                                                                      │
+                                                            │/command-1                                                                      │
+                                                            │/command-2                                                                      │
+                                                            │/command-3                                                                      │
+                                                            │/command-4                                                                      │
+                                                            │/command-5                                                                      │
+                                                            │/command-6                                                                      │
+                                                            │/command-7                                                                      │
+                                                            │/command-8                                                                      │
+                                                            │/command-9                                                                      │
+                                                            │/command-10                                                                     │
+                                                            │/command-11                                                                     │
+                                                            │/command-12                                                                     │
+                                                            │/command-13                                                                     │
+                                                            │/command-14                                                                     │
+                                                            │/command-15                                                                     │
+                                                            │/command-16                                                                     │
+                                                            │/command-17                                                                     │
+                                                            │/command-18                                                                     │
+                                                            │/command-19                                                                     │
+                                                            │/command-20                                                                     │
+                                                            │/command-21                                                                     │
+                                                            │/command-22                                                                     │
+                                                            │/command-23                                                                     │
+                                                            │/command-24                                                                     │
+                                                            │/command-25                                                                     │
+                                                            │/command-26                                                                     │
+                                                            │/command-27                                                                     │
+                                                            │/command-28                                                                     │
+                                                            │/command-29                                                                     │
+                                                            │/command-30                                                                     │
+                                                            │/command-31                                                                     │
+                                                            │/command-32                                                                     │
+                                                            │/command-33                                                                     │
+                                                            │/command-34                                                                     │
+                                                            │/command-35                                                                     │
+                                                            │/command-36                                                                     │
+                                                            │/command-37                                                                     │
+                                                            │/command-38                                                                     │
+                                                            │/command-39                                                                     │
+                                                            │/command-40                                                                     │
+                                                            │/command-41                                                                     │ Loading agent.log...
+                                                            │/command-42                                                                     │
+                                                            │/command-43                                                                     │
+                                                            │/command-44                                                                     │
+                                                            │/command-45                                                                     │
+                                                            │/command-46                                                                     │
+                                                            │/command-47                                                                     │
+                                                            │/command-48                                                                     │
+                                                            │/command-49                                                                     │
+                                                            │/command-50                                                                     │
+                                                            │/command-51                                                                     │
+                                                            │/command-52                                                                     │
+                                                            │/command-53                                                                     │
+                                                            │/command-54                                                                     │
+                                                            │/command-55                                                                     │
+                                                            │/command-56                                                                     │
+                                                            │/command-57                                                                     │
+                                                            │/command-58                                                                     │
+                                                            │/command-59                                                                     │
+────────────────────────────────────────────────────────────┴────────────────────────────────────────────────────────────────────────────────┴──────────────────────────────────────
+j/k: select    J/K: repo    ;/l: scroll    p/n: pane    q: questions    s: send    m: merge
+HH:MM  @: jump    /: commands    a: new agent    ?: help    h: setup    x: retire

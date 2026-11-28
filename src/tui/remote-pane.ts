@@ -1,135 +1,136 @@
 import { truncateToWidth } from "@mariozechner/pi-tui";
-import { isCodexBackedCli, metadataCli, type AgentCli } from "../agent-cli";
-import { closeOsc8 } from "../hyperlinks";
-import { clampPaneLines, cleanRemoteText, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
-import { DIM, RED, RESET } from "./colors";
-import { computeChromeSlice, padLines, WordWrapCache, wordWrapSingleLine, type ChromeSlice } from "./wrap";
+import { metadataCliOrClaude } from "../agent-cli";
+import type { PeerPane, PeerPaneTarget } from "../peers/peer-link";
+import { remoteTerminalSessionFor } from "../peers/terminal-window";
+import { remoteStateColor } from "./agent-tree";
+import { CaptureView, captureBudget, captureErrorLine, noSessionPanel, openedInTerminalPanel } from "./capture-view";
+import { DIM, RESET } from "./colors";
+import { padLines, wordWrapSingleLine } from "./wrap";
 
 /** `model` is the agent's `<cli>:<model>` as its peer reported it; a coordinator runs Claude. */
 type Selection = { peerId: string; target: PeerPaneTarget; model?: string | null };
 
-/** Only the selected peer is polled. In-flight reads survive deselection until
- * the service settles them, so returning to a peer cannot start a second read.
- * The CLI's own input box is sliced off the capture, as for a local agent,
- * with the detector for the CLI its model names (Claude when unknown):
- * render() draws the transcript above it, and statusLines() the CLI's status
- * lines, which the dashboard draws below its own input field. */
+/**
+ * Draws the selected remote agent's or peer coordinator's capture (SPEC
+ * §20.5); a PeerPanePoller feeds it. The CLI's own input box is sliced off
+ * the capture, as for a local agent, with the detector for the CLI its model
+ * names (Claude when unknown): render() draws the transcript above it, and
+ * statusLines() the CLI's status lines, which the dashboard draws below its
+ * own input field.
+ *
+ * Scrolling back holds the requested offset, so the next read can ask the
+ * peer for more history; what is shown is clamped to the capture at hand.
+ */
 export class RemotePane {
   private selectedKey: string | null = null;
-  private active: Selection | null = null;
-  private cli: AgentCli = "claude";
-  private visible = true;
   private denial: string | null = null;
-  private cancel: (() => void) | null = null;
-  private inFlight = new Set<string>();
-  private scrollBack = 0;
-  displayHeight = 0;
-  private maxVisibleOffset = 0;
-  private text: string | null = null;
+  /** The selected remote agent's id; null for a peer coordinator. */
+  private agentId: string | null = null;
+  /** The local `ib-remote-…` session `C` opens for the selected agent (terminal-window.ts), or null. */
+  terminalSession: string | null = null;
+  /**
+   * Whether terminalSession has an attached client. As on a local agent's
+   * pane, the capture is then hidden: the remote window keeps that client's
+   * size (SPEC §20.5). The dashboard sets it; select() clears it.
+   */
+  clientAttached = false;
+  private view = new CaptureView();
+  /** The agent's state from a reply saying it has no live session; null otherwise. */
+  private noSessionState: string | null = null;
   private error: string | null = null;
-  private wrap = new WordWrapCache();
-  private sliced: { text: string; slice: ChromeSlice } | null = null;
+  private scrollBack = 0;
+  /** The largest offset the last drawn capture allowed. */
+  private maxOffset = 0;
+  /** The body's height at the last render: with the offset, it sizes the next read (captureLines). */
+  displayHeight = 0;
 
-  constructor(
-    private fetch: (peerId: string, target: PeerPaneTarget, lines: number) => Promise<PeerPane>,
-    private redraw: () => void,
-    private every = (ms: number, tick: () => void) => {
-      const timer = setInterval(tick, ms);
-      return () => clearInterval(timer);
-    },
-  ) {}
-
-  select(selection: Selection | null, denial: string | null = null, visible = true): void {
+  /**
+   * A changed selection, model or denial drops the capture, the error and the
+   * scroll offset. Returns whether it did, so the caller can have the poller
+   * read again even when its source is unchanged (PeerPanePoller.refresh).
+   */
+  select(selection: Selection | null, denial: string | null = null): boolean {
     const key = selection && JSON.stringify([selection.peerId, selection.target, selection.model ?? null]);
-    const sameSelection = key === this.selectedKey && denial === this.denial;
-    if (sameSelection && visible === this.visible) return;
-    this.cancel?.();
-    this.cancel = null;
+    if (key === this.selectedKey && denial === this.denial) return false;
     this.selectedKey = key;
-    this.active = null;
-    this.cli = metadataCli(selection?.model) ?? "claude";
     this.denial = denial;
-    this.visible = visible;
-    if (!sameSelection) {
-      this.text = null;
-      this.error = null;
-      this.wrap.reset();
-      this.sliced = null;
-      this.scrollBack = 0;
-      this.maxVisibleOffset = 0;
-    }
-    if (!visible || selection === null || denial !== null) return;
-    // A resumed view gets a fresh identity even when the caller reuses its target.
-    const active = { ...selection };
-    this.active = active;
-    const tick = () => this.poll(active);
-    this.cancel = this.every(2_000, tick);
-    void tick();
+    const target = selection?.target;
+    this.agentId = target?.op === "agent-pane" ? target.id : null;
+    this.terminalSession = target?.op === "agent-pane"
+      ? remoteTerminalSessionFor({ peerId: selection!.peerId, repo: target.repo, agent: target.id })
+      : null;
+    this.clientAttached = false;
+    this.view.reset();
+    this.view.cli = metadataCliOrClaude(selection?.model);
+    this.noSessionState = null;
+    this.error = null;
+    this.scrollBack = 0;
+    this.maxOffset = 0;
+    return true;
   }
 
-  private async poll(selection: Selection): Promise<void> {
-    const { peerId: id, target } = selection;
-    if (this.active !== selection || this.inFlight.has(id)) return;
-    this.inFlight.add(id);
-    try {
-      const lines = clampPaneLines(this.displayHeight + this.scrollBack + 10);
-      const { text } = await this.fetch(id, target, lines);
-      if (selection !== this.active) return;
-      if (this.text === text && this.error === null) return;
-      this.text = text;
-      this.error = null;
-    } catch (err) {
-      const message = cleanRemoteText(err instanceof Error ? err.message : String(err)) || "Pane read failed";
-      if (selection !== this.active || message === this.error) return;
-      this.error = message;
-    } finally {
-      this.inFlight.delete(id);
-      // Selection may have changed to another pane on this peer while it held the slot.
-      if (this.active?.peerId === id && this.active !== selection) void this.poll(this.active);
+  /**
+   * A reply for the selected pane: it replaces the capture and clears the
+   * error. A null `text` says the agent has no live session (SPEC §20.4).
+   */
+  setPane(pane: PeerPane): void {
+    if (pane.text === null) {
+      this.view.reset();
+      this.noSessionState = pane.state;
+    } else {
+      this.view.raw = pane.text;
+      this.noSessionState = null;
     }
-    this.redraw();
+    this.error = null;
+  }
+
+  /** A failed read: the last capture stays, with this below it. */
+  setError(message: string): void {
+    this.error = message;
   }
 
   scroll(lines: number): void {
     // Scrolling up may ask beyond this capture. Scroll down from the top
     // actually displayed even if the peer has less history than requested.
-    const from = lines < 0 ? Math.min(this.scrollBack, this.maxVisibleOffset) : this.scrollBack;
+    const from = lines < 0 ? Math.min(this.scrollBack, this.maxOffset) : this.scrollBack;
     this.scrollBack = Math.max(0, from + lines);
-    this.redraw();
   }
 
-  /** The capture split at its CLI's input box. */
-  private slice(): ChromeSlice | null {
-    if (this.text === null) return null;
-    if (this.sliced?.text !== this.text) {
-      this.sliced = { text: this.text, slice: computeChromeSlice(this.text, isCodexBackedCli(this.cli), this.cli === "agy") };
-    }
-    return this.sliced.slice;
+  /** Lines of history for the next read: the capture budget for the requested offset. */
+  captureLines(): number {
+    return captureBudget(this.displayHeight, this.scrollBack);
   }
 
   /** The CLI's status lines from below its input box, each truncated to `width`, never wrapped. */
   statusLines(width: number): string[] {
     if (this.denial !== null) return [];
-    return (this.slice()?.statusLines ?? []).map((line) => closeOsc8(truncateToWidth(line, width, "")));
+    return this.view.statusLines(width);
   }
 
   render(width: number, height: number): string[] {
     this.displayHeight = height;
     if (height <= 0) return [];
     if (this.denial !== null) return padLines(wordWrapSingleLine(this.denial, width), height);
-    const slice = this.slice();
-    const output = slice !== null ? this.wrap.get(slice.transcriptRaw, width)
-      : this.error === null ? [`${DIM}Waiting for output…${RESET}`] : [];
-    const room = height - (this.error === null ? 0 : 1);
-    this.maxVisibleOffset = Math.max(0, output.length - room);
-    // As on a local agent's tmux pane (TmuxPaneComponent): scrolled back, the
-    // last row above the error line says how many lines are below.
-    const offset = room > 0 ? Math.min(this.scrollBack, this.maxVisibleOffset) : 0;
-    const rows = offset > 0 ? room - 1 : room;
-    const end = output.length - offset;
-    const lines = padLines(output.slice(Math.max(0, end - rows), end), rows);
-    if (offset > 0) lines.push(truncateToWidth(`${DIM}── ↓ ${offset} lines below ──${RESET}`, width, ""));
-    if (this.error !== null) lines.push(truncateToWidth(`${RED}${this.error}${RESET}`, width, "…"));
-    return lines;
+    if (this.clientAttached && this.agentId !== null && this.terminalSession !== null) {
+      return openedInTerminalPanel(width, height, this.agentId, this.terminalSession);
+    }
+    if (this.noSessionState !== null && this.agentId !== null) {
+      // The local no-session panel, without the `Session:` line: the session
+      // name stays on the agent's machine. The state is the peer's text, so
+      // its color comes from the own-property lookup.
+      const state = this.noSessionState;
+      const panel = noSessionPanel(width, height - (this.error === null ? 0 : 1), { id: this.agentId, state, stateColor: remoteStateColor(state) });
+      return this.error === null ? panel : [...panel, captureErrorLine(this.error, width)];
+    }
+    if (this.view.raw === null && this.error === null) {
+      // The local panes' text: an agent's tmux pane, or the system coordinator's.
+      const waiting = this.agentId !== null ? "Waiting for tmux output..." : "Waiting for output...";
+      return padLines([truncateToWidth(`${DIM}${waiting}${RESET}`, width, "")], height);
+    }
+    // As on a local agent's tmux pane: scrolled back, the last row above the
+    // error line says how many lines are below.
+    const body = this.view.body({ width, height, scrollBack: this.scrollBack, trimChrome: true, error: this.error });
+    this.maxOffset = body.maxOffset;
+    return body.lines;
   }
 }

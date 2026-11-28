@@ -3,10 +3,13 @@ import type { DialogState, DialogCtx } from "./dialog-handler";
 import {
   handleDialogInput, fuzzyFilterIndices, wrapTextareaLines,
   buildMultiSelectContent, MULTI_SELECT_MAX_VISIBLE, buildFolderBrowserContent, elideLeft,
+  dialogTitleMaxWidth, MULTI_SELECT_WIDTH,
 } from "./dialog-handler";
+import { visibleWidth } from "@mariozechner/pi-tui";
 import type { FolderItem } from "./folder-browser";
 import { DIM, RESET } from "./colors";
 import { TextBuffer, deleteWord } from "./text-buffer";
+import { newSendTargetField } from "./send-target";
 import { assertDialog } from "./test-helpers";
 import { setClipboardReaderForTests, resetClipboardReaderForTests } from "./clipboard";
 
@@ -417,6 +420,27 @@ describe("multi-select dialog", () => {
     // No "N more" indicators when everything fits.
     expect(joined).not.toContain("more");
   });
+
+  test("a promptFor title follows the checked rows and is cut to the border", () => {
+    const dialog: Extract<NonNullable<DialogState>, { type: "multi-select" }> = {
+      type: "multi-select", prompt: "Pick:",
+      promptFor: checked => `${checked.filter(Boolean).length} checked`,
+      items: ["a", "b"], checked: [false, false], selectedIndex: 0,
+      onSubmit: () => {},
+    };
+    const innerWidth = MULTI_SELECT_WIDTH - 4;
+    expect(buildMultiSelectContent(dialog, innerWidth).title).toBe("0 checked");
+    const ctx = makeDialogCtx(dialog);
+    handleDialogInput(ctx, " ");
+    expect(buildMultiSelectContent(dialog, innerWidth).title).toBe("1 checked");
+    dialog.promptFor = () => "x".repeat(200);
+    const long = buildMultiSelectContent(dialog, innerWidth).title;
+    expect(long).toEndWith("…");
+    expect(visibleWidth(long)).toBe(dialogTitleMaxWidth(MULTI_SELECT_WIDTH));
+    // Without promptFor the static prompt is the title, unchanged.
+    delete dialog.promptFor;
+    expect(buildMultiSelectContent(dialog, innerWidth).title).toBe("Pick:");
+  });
 });
 
 // ─── textarea dialog onCancel wiring ──────────────────────
@@ -473,6 +497,218 @@ describe("textarea dialog onCancel", () => {
   });
 });
 
+// ─── textarea dialog: the `s` dialog's To: field (plan Phase 12) ─────
+
+describe("textarea dialog To: field", () => {
+  type Textarea = Extract<NonNullable<DialogState>, { type: "textarea" }>;
+  const TAB = "\t";
+  const SHIFT_TAB = "\x1b[Z";
+  const ENTER = "\r";
+  const ESC = "\x1b";
+  const CTRL_A = "\x01";
+  const LEFT = "\x1b[D";
+  const RIGHT = "\x1b[C";
+  const DOWN = "\x1b[B";
+
+  function makeSendDialog(opts: { target?: boolean; esc?: boolean } = {}) {
+    const submitted: string[] = [];
+    const escs: number[] = [];
+    const dialog: Textarea = {
+      type: "textarea",
+      prompt: "Send message to agent-1:",
+      buffer: new TextBuffer(),
+      focusedButton: "text",
+      ...(opts.target === false ? {} : { target: newSendTargetField() }),
+      ...(opts.esc ? { onSendEsc: () => { escs.push(1); } } : {}),
+      onSubmit: (v: string) => { submitted.push(v); },
+    };
+    const ctx = makeDialogCtx(dialog);
+    return { ctx, dialog, submitted, escs };
+  }
+
+  function focusTrail(ctx: DialogCtx, dialog: Textarea, key: string, presses: number): string[] {
+    const trail: string[] = [];
+    for (let i = 0; i < presses; i++) {
+      expect(handleDialogInput(ctx, key)).toBe(true);
+      trail.push(dialog.focusedButton);
+    }
+    return trail;
+  }
+
+  /** Tab from the text to the field and open its list. */
+  function openList(ctx: DialogCtx, dialog: Textarea) {
+    handleDialogInput(ctx, TAB);
+    expect(dialog.focusedButton).toBe("target");
+    handleDialogInput(ctx, ENTER);
+    expect(dialog.target!.open).toBe(true);
+  }
+
+  test.each<{ target: boolean; esc: boolean; forward: string[]; backward: string[] }>([
+    { target: true, esc: true, forward: ["target", "cancel", "send", "esc", "text"], backward: ["esc", "send", "cancel", "target", "text"] },
+    { target: true, esc: false, forward: ["target", "cancel", "send", "text"], backward: ["send", "cancel", "target", "text"] },
+    { target: false, esc: true, forward: ["cancel", "send", "esc", "text"], backward: ["esc", "send", "cancel", "text"] },
+    { target: false, esc: false, forward: ["cancel", "send", "text"], backward: ["send", "cancel", "text"] },
+  ])("focus order with target=$target, [Send Esc]=$esc", ({ target, esc, forward, backward }) => {
+    const a = makeSendDialog({ target, esc });
+    expect(focusTrail(a.ctx, a.dialog, TAB, forward.length)).toEqual(forward);
+    const b = makeSendDialog({ target, esc });
+    expect(focusTrail(b.ctx, b.dialog, SHIFT_TAB, backward.length)).toEqual(backward);
+  });
+
+  test("Left and Right move focus off the closed field, as on the buttons", () => {
+    const { ctx, dialog } = makeSendDialog({ esc: true });
+    handleDialogInput(ctx, TAB);
+    handleDialogInput(ctx, RIGHT);
+    expect(dialog.focusedButton).toBe("cancel");
+    handleDialogInput(ctx, LEFT);
+    expect(dialog.focusedButton).toBe("target");
+    handleDialogInput(ctx, LEFT);
+    expect(dialog.focusedButton).toBe("text");
+  });
+
+  test.each([["Enter", ENTER], ["Space", " "]])("%s on the field opens the list on the current choice", (_name, key) => {
+    const { ctx, dialog } = makeSendDialog();
+    dialog.target!.choice = "local";
+    handleDialogInput(ctx, TAB);
+    expect(handleDialogInput(ctx, key)).toBe(true);
+    expect(dialog.target).toEqual({ choice: "local", open: true, highlighted: 2 });
+    expect(dialog.buffer.getText()).toBe("");
+    expect(dialog.focusedButton).toBe("target");
+  });
+
+  test("a typed key on the closed field moves focus to the text and is typed there", () => {
+    const { ctx, dialog } = makeSendDialog();
+    for (const ch of "hi") handleDialogInput(ctx, ch);
+    handleDialogInput(ctx, TAB);
+    handleDialogInput(ctx, "j");
+    expect(dialog.focusedButton).toBe("text");
+    expect(dialog.buffer.getText()).toBe("hij");
+    expect(dialog.target!.open).toBe(false);
+  });
+
+  test("in the open list j/k and the arrows move, clamped, and Enter commits without sending", () => {
+    const { ctx, dialog, submitted } = makeSendDialog();
+    openList(ctx, dialog);
+    handleDialogInput(ctx, "k");
+    expect(dialog.target!.highlighted).toBe(0);
+    for (const key of ["j", DOWN, "j", "j", "j"]) handleDialogInput(ctx, key);
+    expect(dialog.target!.highlighted).toBe(3);
+    handleDialogInput(ctx, "k");
+    handleDialogInput(ctx, ENTER);
+    expect(dialog.target).toEqual({ choice: "local", open: false, highlighted: 2 });
+    expect(dialog.focusedButton).toBe("target");
+    expect(submitted).toEqual([]);
+    expect(ctx.closed).toHaveLength(0);
+  });
+
+  test("Esc collapses the open list and leaves the dialog open with its draft; a second Esc closes it", () => {
+    let cancels = 0;
+    const { ctx, dialog } = makeSendDialog();
+    dialog.onCancel = () => { cancels++; };
+    for (const ch of "draft") handleDialogInput(ctx, ch);
+    openList(ctx, dialog);
+    handleDialogInput(ctx, "j");
+    expect(handleDialogInput(ctx, ESC)).toBe(true);
+    expect(dialog.target).toMatchObject({ choice: "agent", open: false });
+    expect(dialog.focusedButton).toBe("target");
+    expect(dialog.buffer.getText()).toBe("draft");
+    expect(ctx.closed).toHaveLength(0);
+    expect(cancels).toBe(0);
+    handleDialogInput(ctx, ESC);
+    expect(ctx.closed).toHaveLength(1);
+    expect(cancels).toBe(1);
+  });
+
+  test("Tab and Shift-Tab collapse the open list, keep the choice, and move focus", () => {
+    const { ctx, dialog } = makeSendDialog({ esc: true });
+    openList(ctx, dialog);
+    handleDialogInput(ctx, "j");
+    handleDialogInput(ctx, TAB);
+    expect(dialog.target).toMatchObject({ choice: "agent", open: false });
+    expect(dialog.focusedButton).toBe("cancel");
+    handleDialogInput(ctx, SHIFT_TAB);
+    expect(dialog.focusedButton).toBe("target");
+    handleDialogInput(ctx, ENTER);
+    handleDialogInput(ctx, "j");
+    handleDialogInput(ctx, SHIFT_TAB);
+    expect(dialog.target).toMatchObject({ choice: "agent", open: false });
+    expect(dialog.focusedButton).toBe("text");
+  });
+
+  test("the open list swallows other keys: no typing, no focus move", () => {
+    const { ctx, dialog } = makeSendDialog();
+    openList(ctx, dialog);
+    for (const key of ["x", " ", LEFT, RIGHT, "\x7f"]) expect(handleDialogInput(ctx, key)).toBe(true);
+    expect(dialog.target).toEqual({ choice: "agent", open: true, highlighted: 0 });
+    expect(dialog.focusedButton).toBe("target");
+    expect(dialog.buffer.getText()).toBe("");
+  });
+
+  test("Ctrl-A cycles the choice from every focus, the open list included, and types nothing", () => {
+    const { ctx, dialog, escs, submitted } = makeSendDialog({ esc: true });
+    const seen: Array<[string, string]> = [];
+    const press = () => { handleDialogInput(ctx, CTRL_A); seen.push([dialog.focusedButton, dialog.target!.choice]); };
+    press(); // text
+    handleDialogInput(ctx, TAB);
+    press(); // target, closed
+    handleDialogInput(ctx, ENTER);
+    press(); // target, open
+    expect(dialog.target).toEqual({ choice: "remote", open: true, highlighted: 3 });
+    handleDialogInput(ctx, ESC);
+    handleDialogInput(ctx, TAB);
+    press(); // cancel
+    handleDialogInput(ctx, TAB);
+    press(); // send
+    handleDialogInput(ctx, TAB);
+    press(); // esc
+    expect(seen).toEqual([
+      ["text", "all"], ["target", "local"], ["target", "remote"],
+      ["cancel", "agent"], ["send", "all"], ["esc", "local"],
+    ]);
+    expect(dialog.buffer.getText()).toBe("");
+    expect(ctx.closed).toHaveLength(0);
+    expect(submitted).toEqual([]);
+    expect(escs).toEqual([]);
+  });
+
+  test("while in flight the field cannot change, open or closed", () => {
+    let cancelled = 0;
+    const { ctx, dialog } = makeSendDialog();
+    dialog.focusedButton = "target";
+    dialog.inFlight = true;
+    dialog.onCancelInFlight = () => { cancelled++; };
+    for (const key of [ENTER, " ", CTRL_A, "j", TAB]) expect(handleDialogInput(ctx, key)).toBe(true);
+    expect(dialog.target).toEqual(newSendTargetField());
+    expect(dialog.focusedButton).toBe("target");
+    dialog.target!.open = true;
+    for (const key of ["j", ENTER, CTRL_A, TAB]) expect(handleDialogInput(ctx, key)).toBe(true);
+    expect(dialog.target).toEqual({ choice: "agent", open: true, highlighted: 0 });
+    // Esc is the send's cancel, as before: the freeze comes first.
+    handleDialogInput(ctx, ESC);
+    expect(cancelled).toBe(1);
+    expect(dialog.target!.open).toBe(true);
+    expect(ctx.closed).toHaveLength(0);
+  });
+
+  test("a textarea without the field is unchanged: Ctrl-A reaches the text buffer from any focus", () => {
+    const { ctx, dialog } = makeSendDialog({ target: false, esc: true });
+    const seen: string[] = [];
+    const handleInput = dialog.buffer.handleInput.bind(dialog.buffer);
+    dialog.buffer.handleInput = (data, onAsyncRender) => { seen.push(data); return handleInput(data, onAsyncRender); };
+    for (const focus of ["text", "cancel", "send", "esc"] as const) {
+      dialog.focusedButton = focus;
+      expect(handleDialogInput(ctx, CTRL_A)).toBe(true);
+      expect(dialog.focusedButton).toBe(focus);
+    }
+    expect(seen).toEqual([CTRL_A, CTRL_A, CTRL_A, CTRL_A]);
+    expect(dialog.buffer.getText()).toBe("");
+    expect(dialog.target).toBeUndefined();
+    // Esc still closes it at once.
+    handleDialogInput(ctx, ESC);
+    expect(ctx.closed).toHaveLength(1);
+  });
+});
+
 // ─── fuzzy dialog ───────────────────────────────────────
 
 describe("fuzzy dialog", () => {
@@ -524,6 +760,30 @@ describe("fuzzy dialog", () => {
     expect(d.query).toBe("ap");
     handleDialogInput(ctx, "\x7f");
     expect(d.query).toBe("a");
+  });
+
+  test("with searchItems, the query matches them, and the drawn items are listed and chosen", () => {
+    let selectedOriginal = -1;
+    const allItems = ["zeta (drawn)", "kappa (drawn)", "theta (drawn)"];
+    const dialog: NonNullable<DialogState> = {
+      type: "fuzzy", prompt: "Search:", query: "",
+      allItems, searchItems: ["zeta", "kappa hidden", "theta"],
+      filteredIndices: [0, 1, 2], filteredItems: [...allItems], selectedIndex: 0,
+      onSelect: (origIdx: number) => { selectedOriginal = origIdx; },
+    };
+    const ctx = makeDialogCtx(dialog);
+    const d = assertDialog(dialog, "fuzzy");
+    // Text only drawn matches nothing.
+    for (const ch of "drawn") handleDialogInput(ctx, ch);
+    expect(d.filteredItems).toEqual([]);
+    for (const _ of "drawn") handleDialogInput(ctx, "\x7f");
+    expect(d.filteredItems).toEqual(allItems);
+    // Text only searched lists the drawn item, and Enter chooses it by its index.
+    for (const ch of "hidden") handleDialogInput(ctx, ch);
+    expect(d.filteredIndices).toEqual([1]);
+    expect(d.filteredItems).toEqual(["kappa (drawn)"]);
+    handleDialogInput(ctx, "\r");
+    expect(selectedOriginal).toBe(1);
   });
 });
 

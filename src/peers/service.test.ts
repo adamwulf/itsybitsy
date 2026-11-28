@@ -9,7 +9,10 @@ import { isPidAliveCtx, processStartEpochSecondsCtx, resetProcessStartEpochSecon
 import { resetUserHome, setUserHome } from "../home";
 import { agentsDir, peerDir, peerEndpointLockFile, peersFile } from "../runtime-names";
 import { effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability } from "../agent-permissions";
+import type { AgentProbe } from "../agent-probe";
 import type { RemotePermissionDeps } from "./remote-permissions";
+import type { RemoteEscDeps } from "./remote-esc";
+import { sendTmuxEscape } from "../tmux-poller";
 import { makeAgent, waitFor } from "../test-utils";
 import { acquireEndpointLock, releaseEndpointLock } from "./endpoint-lock";
 import { readConnectedPeers } from "./remote-agents";
@@ -22,6 +25,7 @@ import {
   NEW_AGENT_MAX_REQUEST_BYTES,
   encodeAgentsReply,
   encodePeerRequest,
+  requestAgentEsc,
   requestAgents,
   requestPermissions,
   requestWatchLog,
@@ -50,6 +54,7 @@ import { TerminalFrameReader, encodeTerminalOpen, parseTerminalExit } from "./te
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import type { RemoteSpawnDeps } from "./new-agent";
 import { createAttachmentReceiver } from "./receive-attachments";
+import { encodeSnapshotReply } from "./remote-snapshot";
 import { encodeFrameHeader } from "./send-frame";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
 import { connect } from "node:net";
@@ -638,7 +643,7 @@ function answerDials(endpoint: FakeEndpoint, agents: RemoteAgent[], events: stri
 }
 
 const REMOTE_AGENTS: RemoteAgent[] = [
-  { id: "agent-r1", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", agentIcon: "⚙", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: null },
+  { id: "agent-r1", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const },
 ];
 
 // The Peers tab's Enter and remove prompt on a paired peer (SPEC §20.1).
@@ -901,6 +906,134 @@ describe("PeerService at boot", () => {
     }
   });
 
+  // The right-pane reads (plan Phase 8a), each with the replies of the responder below.
+  const PROBE: AgentProbe = {
+    lights: { cli: true, watchdog: true, tmux: false }, git: { cleanliness: "clean", head: "0123abc", commits: 2 },
+    paths: { allowRead: ["/data"], allowWrite: [], deny: [] },
+  };
+  const CAPTURED = {
+    main: { base: "a".repeat(40), patch: Buffer.from("the patch"), manager: null },
+    manager: { base: "a".repeat(40), patch: Buffer.from("the patch"), manager: { ref: "agent/mgr", patch: Buffer.from("the manager's") } },
+  };
+  const rightPaneReads: Record<string, [(service: PeerService) => Promise<unknown>, unknown]> = {
+    fetchAgentDiffText: [service => service.fetchAgentDiffText(ID_REMOTE, "app", "worker"), "the diff"],
+    fetchAgentStatus: [service => service.fetchAgentStatus(ID_REMOTE, "app", "worker"), "the status"],
+    fetchAgentLog: [service => service.fetchAgentLog(ID_REMOTE, "app", "worker", "proxy-log", null), { size: 12, window: null }],
+    fetchAgentDenials: [service => service.fetchAgentDenials(ID_REMOTE, "app", "worker"), { total: 0, alerts: 0, denials: [] }],
+    // The info panel's probe (plan Phase 9) has the same caller, pairing and link rules.
+    fetchAgentProbe: [service => service.fetchAgentProbe(ID_REMOTE, "app", "worker"), PROBE],
+    // So do `o` and `O` (plan Phase 10), both bases.
+    "fetchAgentDiff main": [service => service.fetchAgentDiff(ID_REMOTE, "app", "worker", "main"), CAPTURED.main],
+    "fetchAgentDiff manager": [service => service.fetchAgentDiff(ID_REMOTE, "app", "worker", "manager"), CAPTURED.manager],
+  };
+  const rightPaneReadNames = Object.keys(rightPaneReads);
+  /** Dials reach a responder that answers each read. */
+  function answerReads(endpoint: FakeEndpoint): void {
+    endpoint.connectImpl = async id => {
+      const link = createMemoryLink("00".repeat(32), id);
+      void serveTrustedConnection(link.b, {
+        setTimer: createFakeClock().setTimer, peerName: async () => "paired",
+        snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }), log() {},
+        readDiffText: async () => ({ text: "the diff", cut: false }), readStatus: async () => ({ text: "the status", cut: false }),
+        readLog: async () => ({ size: 12, window: null }), readDenials: async () => ({ total: 0, alerts: 0, denials: [] }),
+        readProbe: async () => PROBE, captureDiff: async (_repo, _id, base) => CAPTURED[base],
+      });
+      return serviceConnection(link.a, PEER_ALPN);
+    };
+  }
+
+  test.each(rightPaneReadNames.flatMap(read => (["caller denied", "local removal"] as const).map(scenario => [read, scenario] as const)))(
+    "%s opens no stream while the caller decision is pending or after %s", async (read, scenario) => {
+      await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+      const decision = gate<string | null>();
+      const { service, endpoint } = makeService({ remoteStartDenial: decision.promise });
+      const connections = answerDials(endpoint, []);
+      const [fetch] = rightPaneReads[read]!;
+      try {
+        await service.bootIfPaired();
+        await waitFor(() => service.view().links[0]?.connected === true);
+        const open = spyOn(connections[0]!.peer, "openBi");
+        await expect(fetch(service)).rejects.toThrow("checking whether remote starts are allowed");
+        decision.resolve(scenario === "caller denied" ? "Dashboard inside tmux" : null);
+        await flushMicrotasks();
+        if (scenario === "local removal") await writeFile(peersFile(), "[]");
+        await expect(fetch(service)).rejects.toThrow(scenario === "caller denied" ? "Dashboard inside tmux" : "Machine is no longer paired");
+        expect(open).not.toHaveBeenCalled();
+      } finally {
+        await service.shutdown();
+      }
+    });
+
+  test.each(rightPaneReadNames)("%s needs the connected link, then reads the other side's answer", async read => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service, endpoint } = makeService();
+    answerReads(endpoint);
+    const [fetch, answer] = rightPaneReads[read]!;
+    try {
+      await expect(fetch(service)).rejects.toThrow("Machine is disconnected");
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      expect(await fetch(service)).toEqual(answer);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  test("one ib watch counts a peer's right-pane reads across its connections: past 2 the read is refused with busy", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const held = gate<void>();
+    let started = 0;
+    // The first two reads run until `held` resolves; a third, if admitted, answers at once.
+    const { service, endpoint } = makeService({ readStatus: async () => {
+      if (++started <= 2) await held.promise;
+      return { text: "the status", cut: false };
+    } });
+    endpoint.connectImpl = () => new Promise(() => {}); // the poller's own dial to ID_REMOTE stays pending
+    await service.bootIfPaired();
+    const conns = [0, 1, 2].map(() => incomingFrom(endpoint, service.view().selfId!, PEER_ALPN));
+    const status = new TextEncoder().encode(JSON.stringify({ op: "agent-status", repo: "app", id: "worker" }));
+    const shown = (reply: Uint8Array | Error) => reply instanceof Error ? `Error: ${reply.message}` : new TextDecoder().decode(reply);
+    try {
+      const admitted = [rawRequest(conns[0]!, status), rawRequest(conns[1]!, status)];
+      await waitFor(() => started === 2, { message: "a read running on each of two connections" });
+      expect(shown(await rawRequest(conns[2]!, status))).toBe(JSON.stringify({ op: "error", reason: "busy, try again" }));
+      held.resolve();
+      expect((await Promise.all(admitted)).map(reply => JSON.parse(shown(reply)).op)).toEqual(["agent-status", "agent-status"]);
+      expect(started).toBe(2);
+    } finally {
+      for (const conn of conns) conn.close(PEER_CLOSE.done, "done");
+      await service.shutdown();
+    }
+  });
+
+  test("ib watch answers a peer's agent-probe with its readProbe, under the same slots: a third concurrent read is busy", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const held = gate<void>();
+    const asked: [string, string][] = [];
+    const { service, endpoint } = makeService({ readProbe: async (repo, id) => {
+      asked.push([repo, id]);
+      await held.promise;
+      return PROBE;
+    }, readStatus: async () => ({ text: "the status", cut: false }) });
+    endpoint.connectImpl = () => new Promise(() => {}); // the poller's own dial to ID_REMOTE stays pending
+    await service.bootIfPaired();
+    const conn = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    const encode = (request: unknown) => new TextEncoder().encode(JSON.stringify(request));
+    const shown = (reply: Uint8Array | Error) => reply instanceof Error ? `Error: ${reply.message}` : new TextDecoder().decode(reply);
+    try {
+      const probes = [rawRequest(conn, encode({ op: "agent-probe", repo: "app", id: "worker" })), rawRequest(conn, encode({ op: "agent-probe", repo: "app", id: "other" }))];
+      await waitFor(() => asked.length === 2, { message: "two probes running" });
+      expect(shown(await rawRequest(conn, encode({ op: "agent-status", repo: "app", id: "worker" })))).toBe(JSON.stringify({ op: "error", reason: "busy, try again" }));
+      held.resolve();
+      expect((await Promise.all(probes)).map(reply => JSON.parse(shown(reply)))).toEqual([{ op: "agent-probe", ...PROBE }, { op: "agent-probe", ...PROBE }]);
+      // Both probes reached the reader; two concurrent requests can arrive in either order.
+      expect([...asked].sort()).toEqual([["app", "other"], ["app", "worker"]]);
+    } finally {
+      conn.close(PEER_CLOSE.done, "done");
+      await service.shutdown();
+    }
+  });
+
   test("dashboard lifecycle commands require the startup human decision before opening a stream", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop C" });
     const decision = gate<string | null>();
@@ -942,6 +1075,53 @@ describe("PeerService at boot", () => {
       await waitFor(() => service.view().links[0]?.connected === true);
       await expect(service.runRemoteLifecycle(ID_REMOTE, request, "handoff"))
         .rejects.toThrow("'former' matches several agents; use laptop-c/app/a-1 or laptop-c/web/w-1");
+    } finally { await service.shutdown(); }
+  });
+
+  // Plan Phase 10: `N`, `!` and `r` on a remote agent, in the dashboard's
+  // words for each, and the candidates read under the reassign's.
+  test("nickname, nuke, reassign and the reassign candidates read require the startup human decision before opening a stream", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service, endpoint } = makeService({ remoteStartDenial: "Only a human can start an agent on another machine" });
+    const connections = answerDials(endpoint, []);
+    try {
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      const open = spyOn(connections[0]!.peer, "openBi");
+      const target = { repo: "app", id: "worker" };
+      await expect(service.runRemoteLifecycle(ID_REMOTE, { ...target, action: "nickname", nickname: "scout" }))
+        .rejects.toThrow("Only a human can nickname an agent on another machine");
+      await expect(service.runRemoteLifecycle(ID_REMOTE, { ...target, action: "nuke" })).rejects.toThrow("Only a human can nuke an agent on another machine");
+      await expect(service.runRemoteLifecycle(ID_REMOTE, { ...target, action: "reassign", manager: null }))
+        .rejects.toThrow("Only a human can reassign an agent on another machine");
+      await expect(service.fetchReassignCandidates(ID_REMOTE, "app", "worker")).rejects.toThrow("Only a human can reassign an agent on another machine");
+      expect(open).not.toHaveBeenCalled();
+    } finally { await service.shutdown(); }
+  });
+
+  test("a CLI handoff of nickname, nuke or reassign is refused before a stream opens, though handoffs skip the caller decision", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service, endpoint } = makeService({ remoteStartDenial: "inside tmux" });
+    const connections = answerDials(endpoint, []);
+    try {
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      const open = spyOn(connections[0]!.peer, "openBi");
+      const target = { repo: "app", id: "worker" };
+      for (const request of [{ ...target, action: "nickname" as const, nickname: null }, { ...target, action: "nuke" as const }, { ...target, action: "reassign" as const, manager: "lead" }]) {
+        await expect(service.runRemoteLifecycle(ID_REMOTE, request, "handoff")).rejects.toThrow(`Remote ${request.action} runs only from the ib watch dashboard`);
+      }
+      expect(open).not.toHaveBeenCalled();
+    } finally { await service.shutdown(); }
+  });
+
+  test("the reassign candidates read needs the pairing and the connected link", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service } = makeService();
+    try {
+      await expect(service.fetchReassignCandidates(ID_REMOTE, "app", "worker")).rejects.toThrow("Laptop C is disconnected");
+      await writeFile(peersFile(), "[]");
+      await expect(service.fetchReassignCandidates(ID_REMOTE, "app", "worker")).rejects.toThrow("Machine is no longer paired");
     } finally { await service.shutdown(); }
   });
 
@@ -1134,6 +1314,130 @@ describe("PeerService at boot", () => {
       const open = spyOn(connections[0]!.peer, "openBi");
       await expect(service.remotePermissions(ID_REMOTE, { repo: "app", id: "worker", canSpawnChildren: true }))
         .rejects.toThrow("Only a human can change an agent's permissions on another machine");
+      expect(open).not.toHaveBeenCalled();
+    } finally { await service.shutdown(); }
+  });
+
+  test("sendRemoteEsc waits for the startup human decision, needs the pairing and the connected link, then asks the peer", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const decision = gate<string | null>();
+    const { service, endpoint } = makeService({ remoteStartDenial: decision.promise });
+    const requests: unknown[] = [];
+    endpoint.connectImpl = async id => {
+      const link = createMemoryLink("00".repeat(32), id);
+      void serveTrustedConnection(link.b, {
+        setTimer: createFakeClock().setTimer,
+        peerName: async () => "paired", snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }), log: () => {},
+        sendAgentEsc: async request => { requests.push(request); },
+      });
+      return serviceConnection(link.a, PEER_ALPN);
+    };
+    try {
+      await expect(service.sendRemoteEsc(ID_REMOTE, "app", "worker")).rejects.toThrow("checking whether remote sends are allowed");
+      decision.resolve(null);
+      await flushMicrotasks();
+      await expect(service.sendRemoteEsc("cd".repeat(32), "app", "worker")).rejects.toThrow("Machine is no longer paired");
+      await expect(service.sendRemoteEsc(ID_REMOTE, "app", "worker")).rejects.toThrow("Laptop C is disconnected");
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      await service.sendRemoteEsc(ID_REMOTE, "app", "worker");
+      expect(requests).toEqual([{ repo: "app", id: "worker" }]);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  test("takeRemoteSnapshot and its note wait for the startup human decision, need the pairing and the connected link, then ask the peer", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const decision = gate<string | null>();
+    const { service, endpoint } = makeService({ remoteStartDenial: decision.promise });
+    const requests: unknown[] = [];
+    const reply = { name: "snapshot-2026-11-27T10-11-12-345Z-waiting", state: "waiting", reason: "WAITING in last 15 lines", capture: "pane\n" };
+    endpoint.connectImpl = async id => {
+      const link = createMemoryLink("00".repeat(32), id);
+      void serveTrustedConnection(link.b, {
+        setTimer: createFakeClock().setTimer,
+        peerName: async () => "paired", snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }), log: () => {},
+        takeSnapshot: async request => { requests.push(request); return { ...reply, reply: encodeSnapshotReply(reply, reply.capture) }; },
+        saveSnapshotNote: async request => { requests.push(request); },
+      });
+      return serviceConnection(link.a, PEER_ALPN);
+    };
+    try {
+      await expect(service.takeRemoteSnapshot(ID_REMOTE, "app", "worker", 80)).rejects.toThrow("checking whether remote snapshots are allowed");
+      await expect(service.saveRemoteSnapshotNote(ID_REMOTE, "app", "worker", reply.name, "n")).rejects.toThrow("checking whether remote snapshots are allowed");
+      decision.resolve(null);
+      await flushMicrotasks();
+      await expect(service.takeRemoteSnapshot("cd".repeat(32), "app", "worker", 80)).rejects.toThrow("Machine is no longer paired");
+      await expect(service.takeRemoteSnapshot(ID_REMOTE, "app", "worker", 80)).rejects.toThrow("Laptop C is disconnected");
+      await expect(service.saveRemoteSnapshotNote(ID_REMOTE, "app", "worker", reply.name, "n")).rejects.toThrow("Laptop C is disconnected");
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      expect(await service.takeRemoteSnapshot(ID_REMOTE, "app", "worker", 80)).toEqual(reply);
+      await service.saveRemoteSnapshotNote(ID_REMOTE, "app", "worker", reply.name, "a note");
+      expect(requests).toEqual([{ repo: "app", id: "worker", width: 80 }, { repo: "app", id: "worker", name: reply.name, note: "a note" }]);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  test("a denied dashboard opens no stream for takeRemoteSnapshot or its note", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service, endpoint } = makeService({ remoteStartDenial: "Only a human can start an agent on another machine" });
+    const connections = answerDials(endpoint, []);
+    try {
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      const open = spyOn(connections[0]!.peer, "openBi");
+      const denial = "Only a human can save a snapshot of an agent on another machine";
+      await expect(service.takeRemoteSnapshot(ID_REMOTE, "app", "worker", 80)).rejects.toThrow(denial);
+      await expect(service.saveRemoteSnapshotNote(ID_REMOTE, "app", "worker", "snapshot-2026-11-27T10-11-12-345Z-waiting", "n")).rejects.toThrow(denial);
+      expect(open).not.toHaveBeenCalled();
+    } finally { await service.shutdown(); }
+  });
+
+  test("ib watch answers a peer's agent-snapshot and its note with its providers, under the right-pane reads' slots", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const held = gate<void>();
+    const asked: unknown[] = [];
+    const reply = { name: "snapshot-2026-11-27T10-11-12-345Z-waiting", state: "waiting", reason: "r", capture: "pane\n" };
+    const { service, endpoint } = makeService({
+      takeSnapshot: async request => { asked.push(request); await held.promise; return { ...reply, reply: encodeSnapshotReply(reply, reply.capture) }; },
+      saveSnapshotNote: async request => { asked.push(request); },
+    });
+    endpoint.connectImpl = () => new Promise(() => {}); // the poller's own dial to ID_REMOTE stays pending
+    await service.bootIfPaired();
+    const conn = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    const encode = (request: unknown) => new TextEncoder().encode(JSON.stringify(request));
+    const shown = (bytes: Uint8Array | Error) => bytes instanceof Error ? `Error: ${bytes.message}` : new TextDecoder().decode(bytes);
+    try {
+      const snapshots = [rawRequest(conn, encode({ op: "agent-snapshot", repo: "app", id: "worker", width: 80 })), rawRequest(conn, encode({ op: "agent-snapshot", repo: "app", id: "other", width: 80 }))];
+      await waitFor(() => asked.length === 2, { message: "two snapshots running" });
+      expect(shown(await rawRequest(conn, encode({ op: "agent-snapshot-note", repo: "app", id: "worker", name: reply.name, note: "n" }))))
+        .toBe(JSON.stringify({ op: "error", reason: "busy, try again" }));
+      held.resolve();
+      expect((await Promise.all(snapshots)).map(bytes => JSON.parse(shown(bytes)))).toEqual([0, 1].map(() =>
+        ({ op: "agent-snapshot", name: reply.name, state: "waiting", reason: "r", text: "State: waiting\nReason: r\n\npane\n" })));
+      expect(JSON.parse(shown(await rawRequest(conn, encode({ op: "agent-snapshot-note", repo: "app", id: "worker", name: reply.name, note: "n" }))))).toEqual({ ok: true });
+      // Both snapshots reached the provider, in either order (two concurrent requests), then the note.
+      const byId = (a: unknown, b: unknown) => String((a as { id: string }).id).localeCompare(String((b as { id: string }).id));
+      expect(asked.slice(0, 2).sort(byId)).toEqual([{ repo: "app", id: "other", width: 80 }, { repo: "app", id: "worker", width: 80 }]);
+      expect(asked.slice(2)).toEqual([{ repo: "app", id: "worker", name: reply.name, note: "n" }]);
+    } finally {
+      conn.close(PEER_CLOSE.done, "done");
+      await service.shutdown();
+    }
+  });
+
+  test("a denied dashboard opens no stream for sendRemoteEsc", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service, endpoint } = makeService({ remoteStartDenial: "Only a human can start an agent on another machine" });
+    const connections = answerDials(endpoint, []);
+    try {
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      const open = spyOn(connections[0]!.peer, "openBi");
+      await expect(service.sendRemoteEsc(ID_REMOTE, "app", "worker")).rejects.toThrow("Only a human can send to another machine");
       expect(open).not.toHaveBeenCalled();
     } finally { await service.shutdown(); }
   });
@@ -2112,6 +2416,11 @@ test("defaultPeerServiceDeps answers permissions requests with the local b's own
   expect(deps.remotePermissions).toMatchObject({ effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability });
 });
 
+test("defaultPeerServiceDeps answers agent-esc requests with the local [Send Esc]'s own send-keys", () => {
+  const deps = defaultPeerServiceDeps("local", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null, join(home, "staging"));
+  expect(deps.remoteEsc).toMatchObject({ sendTmuxEscape });
+});
+
 test("defaultPeerServiceDeps gives message sends and remote starts one attachment receiver", async () => {
   const deps = defaultPeerServiceDeps("local", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null, join(home, "staging"));
   const file = { name: "a.txt", size: 1, sha256: "0".repeat(64), spellings: ["./a.txt"] };
@@ -2302,7 +2611,8 @@ describe("PeerService trusted ALPN", () => {
   test("answers a listed peer from agents(), projected to the allowed fields, and closes anyone else unread", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop C" });
     const local = makeAgent({ id: "agent-1", repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "waiting" });
-    Object.assign(local.meta, { prompt: "SECRET PROMPT", agentType: "worker", manager: "agent-0", nickname: "nick" });
+    // Only the prompt's 160-character excerpt crosses (SPEC §20.4): the secret sits past it.
+    Object.assign(local.meta, { prompt: `${"Plan the release. ".repeat(10)}SECRET PROMPT`, agentType: "worker", manager: "agent-0", nickname: "nick" });
     let snapshots = 0;
     const { service, endpoint } = makeService({
       snapshot: () => {
@@ -2352,6 +2662,31 @@ describe("PeerService trusted ALPN", () => {
       expect(remotePermissions.grantAgentPermission).toHaveBeenCalledWith(expect.objectContaining({ id: "worker", repoPath: repo }), "Read");
       expect(notices).toEqual([["Laptop C added Read to worker allow list in App", "info"]]);
       expect(logs).toContain("Laptop C added Read to worker allow list in App");
+    } finally {
+      conn.close(PEER_CLOSE.done, "done");
+      await service.shutdown();
+    }
+  });
+
+  test("an agent-esc request reaches remoteEsc on this machine's agent, as the paired peer", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const repo = join(home, "app");
+    await Bun.write(join(agentsDir(repo), "worker", "meta.json"), JSON.stringify(makeAgent({ id: "worker" }).meta));
+    const notices: unknown[][] = [];
+    const remoteEsc: RemoteEscDeps = {
+      listRepos: async () => [{ name: "App", path: repo }],
+      sendTmuxEscape: mock<RemoteEscDeps["sendTmuxEscape"]>(async () => true),
+      notice: (...args) => { notices.push(args); },
+    };
+    const { service, endpoint, logs } = makeService({ remoteEsc });
+    endpoint.connectImpl = () => new Promise(() => {}); // the poller's own dial to ID_REMOTE stays pending
+    await service.bootIfPaired();
+    const conn = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    try {
+      await requestAgentEsc(conn, "app", "worker", createFakeClock().setTimer);
+      expect(remoteEsc.sendTmuxEscape).toHaveBeenCalledWith("tmux-worker");
+      expect(notices).toEqual([["Laptop C sent Esc to worker in App"]]);
+      expect(logs).toContain("Laptop C sent Esc to worker in App");
     } finally {
       conn.close(PEER_CLOSE.done, "done");
       await service.shutdown();

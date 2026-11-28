@@ -1174,11 +1174,16 @@ export async function scanAndKillOrphans(): Promise<number> {
 /**
  * Depth-first descendant collection.
  * Returns all descendants including the manager itself as first element.
+ * Each agent is listed once: `meta.manager` can form a cycle (or name the
+ * agent itself), which the Agents tab draws (SPEC §20.5) and so lets `!` and
+ * `r` reach; the walk stops at an agent it already listed.
  */
 export async function getDescendantsRecursive(
   agentsDir: string,
-  managerId: string
+  managerId: string,
+  listed: Set<string> = new Set(),
 ): Promise<string[]> {
+  listed.add(managerId);
   const result: string[] = [managerId];
 
   let entries: string[];
@@ -1195,8 +1200,8 @@ export async function getDescendantsRecursive(
       const file = Bun.file(metaPath);
       if (!(await file.exists())) continue;
       const meta = await file.json();
-      if (meta.manager === managerId) {
-        const children = await getDescendantsRecursive(agentsDir, entry);
+      if (meta.manager === managerId && !listed.has(entry)) {
+        const children = await getDescendantsRecursive(agentsDir, entry, listed);
         result.push(...children);
       }
     } catch { /* skip malformed meta */ }

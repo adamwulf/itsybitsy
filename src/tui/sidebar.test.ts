@@ -119,6 +119,29 @@ describe("SidebarComponent", () => {
     expect(text).not.toContain("agent-hidden");
   });
 
+  test("infoPanelDrawn records whether the last render drew the info panel, true before any render", () => {
+    const sidebar = makeSidebar();
+    expect(sidebar.infoPanelDrawn).toBe(true);
+    const flatList: FlatEntry[] = Array.from({ length: 12 }, (_, i) => makeFlatAgent(makeAgent({ id: `agent-${i}` })));
+    sidebar.agentTree.setFlatList(flatList);
+    // The tree takes every row: no Info section.
+    sidebar.displayHeight = 6;
+    let text = sidebar.render(SIDEBAR_WIDTH).map(stripAnsi).join("\n");
+    expect(text).not.toContain("Info");
+    expect(sidebar.infoPanelDrawn).toBe(false);
+    // Room for it again.
+    sidebar.displayHeight = 30;
+    text = sidebar.render(SIDEBAR_WIDTH).map(stripAnsi).join("\n");
+    expect(text).toContain("Info");
+    expect(sidebar.infoPanelDrawn).toBe(true);
+    // TREE mode's hideTree: the info panel takes the whole sidebar.
+    sidebar.displayHeight = 6;
+    sidebar.hideTree = true;
+    text = sidebar.render(SIDEBAR_WIDTH).map(stripAnsi).join("\n");
+    expect(text).toContain("Info");
+    expect(sidebar.infoPanelDrawn).toBe(true);
+  });
+
   test("output is exactly displayHeight lines", () => {
     const sidebar = makeSidebar();
     sidebar.displayHeight = 20;

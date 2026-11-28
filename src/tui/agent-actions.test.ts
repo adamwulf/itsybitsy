@@ -1,13 +1,24 @@
 import { useAttachmentTemp } from "../test-attachment-temp";
-import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
-import { chmod, mkdtemp, readdir, rm } from "fs/promises";
+import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout, spyOn } from "bun:test";
+import { chmod, mkdtemp, readdir, rename, rm, symlink } from "fs/promises";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 import { makeAgent, makeFlatAgent, makeFlatRepoHeader, makeFlatSystemCoordinator, makeSpawnResult, waitFor, waitForValue } from "../test-utils";
 import type { Agent, FlatEntry, PendingQuestion } from "../agents";
 import type { RepoEntry } from "../registry";
-import type { ActionCtx } from "./agent-actions";
+import type { ActionCtx, RemoteSendHooks } from "./agent-actions";
+import type { RemoteEntry } from "../agents";
+import type { RemoteMessageEntry } from "./peer-repos";
 import { fuzzyFilterIndices, handleDialogInput, type DialogCtx, type DialogState } from "./dialog-handler";
+import { newSendTargetField } from "./send-target";
+import type { PendingFanOut } from "./send-fanout";
+import { PeerErrorReply, SEND_UNKNOWN, type OutgoingTransfer } from "../peers/peer-link";
+import type { SendHeader } from "../peers/send-frame";
+import type { PeersDialogService } from "./peers-dialog";
+import { remoteSendDenial } from "../peers/remote-start-caller";
+import * as runtimeNames from "../runtime-names";
+import * as dashboardAttachments from "../peers/dashboard-attachments";
+import * as fanoutAttachments from "./fanout-attachments";
 import { buildFolderItems } from "./folder-browser";
 import { createRepoSpawnCtx } from "../create-repo";
 import { makeGitIdentity } from "../test-git-identity";
@@ -25,19 +36,21 @@ import {
   handleAddPermission, handleAnswerQuestion, handleAcknowledgeQuestion,
   getCoordinatorSpawnsInFlight, clearCoordinatorSpawnsInFlight,
   handleCreateTeam, handleAddAgentToTeam, handleDisbandTeam, handleManageRoster, handleManageTeam, handleManageTeamMember,
-  handleFolderBrowser, newRepoPrompt, newAgentFormTypeOrder,
+  handleFolderBrowser, newRepoPrompt, newAgentFormTypeOrder, handleReassign,
 } from "./agent-actions";
+import { FOREST_REPO, FOREST_ROWS, managerForest } from "./test-manager-forest";
 import { addPermissionToSettings, agentSettingsLocalPath, effectiveSpawnCapability } from "../agent-permissions";
 import { setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { readTeams, createTeam, addMember, removeMember, deleteTeam } from "../teams";
 import { teamLogPath, channelPath, appendChannelMessage, appendTeamLog } from "../team-channel";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { saveRegistry, loadRegistry } from "../registry";
 import {
   writeAgentTransient,
   isPidAliveCtx,
   resetReadAgentMetaCache,
+  processStartEpochSecondsCtx,
 } from "../agents";
 import { setUserConfigPath, resetUserConfigPath } from "../config";
 import { mkdir } from "fs/promises";
@@ -118,8 +131,14 @@ function makeMockCtx(overrides?: {
    *  that look up live Agent records by id (e.g. handleManageTeam for the
    *  <repo>/<id> member labels). Defaults to []. */
   lastAgents?: Agent[];
+  /** Every remote agent row (agentTree.remoteAgentRows), shown or not. Defaults to []. */
+  remoteRows?: Extract<RemoteEntry, { kind: "remote-agent" }>[];
 }): {
   ctx: ActionCtx;
+  /** The fan-outs the handler showed as pending (registered with ctx.trackFanOut and visible), in order. */
+  readonly fanOuts: PendingFanOut[];
+  /** Every fan-out registered with ctx.trackFanOut, shown or not, in order. */
+  tracked: PendingFanOut[];
   dialogs: NonNullable<DialogState>[];
   notices: string[];
   refreshCalls: number[];
@@ -141,6 +160,7 @@ function makeMockCtx(overrides?: {
 } {
   const dialogs: NonNullable<DialogState>[] = [];
   const notices: string[] = [];
+  const tracked: PendingFanOut[] = [];
   const refreshCalls: number[] = [];
   const scrollUpCalls: number[] = [];
   const scrollDownCalls: number[] = [];
@@ -162,6 +182,11 @@ function makeMockCtx(overrides?: {
     submitRemoteMessage: async () => true,
     runRemoteRowCommand: async () => { throw new Error("Unexpected remote command"); },
     runRemotePermissions: async () => { throw new Error("Unexpected remote permissions request"); },
+    runRemoteEsc: async () => { throw new Error("Unexpected remote Esc"); },
+    runRemoteRowChange: async () => { throw new Error("Unexpected remote change"); },
+    readRemoteReassignCandidates: async () => { throw new Error("Unexpected remote reassign candidates read"); },
+    runRemoteSnapshot: async () => { throw new Error("Unexpected remote snapshot"); },
+    runRemoteSnapshotNote: async () => { throw new Error("Unexpected remote snapshot note"); },
     acknowledgePeerQuestion: async () => { throw new Error("Unexpected peer acknowledge"); },
     get dialog() { return currentDialog; },
     peerService: null,
@@ -179,7 +204,9 @@ function makeMockCtx(overrides?: {
       selectByRepoPath: () => true,
       selectSystemCoordinator: () => true,
       remoteAgentRow: () => null,
+      remoteAgentRows: () => overrides?.remoteRows ?? [],
     },
+    trackFanOut: (fanOut) => { tracked.push(fanOut); },
     // §17 ActionCtx additions: a focus handle, a teams-tree selection handle,
     // and a teamSend ctx field. Defaults: focus on agent-tree, no teams
     // selection, teamSend stub that returns OK.
@@ -277,7 +304,7 @@ function makeMockCtx(overrides?: {
     getSnapshotPaneWidth: () => leftWidth,
   };
   const flushActions = async () => { await Promise.all(pendingActions); };
-  return { ctx, dialogs, notices, refreshCalls, scrollUpCalls, scrollDownCalls, loadTailLogIfNeededCalls, setFocusCalls, teamSendCalls, setActiveSelectionSourceCalls, setSidebarModeCalls, flushActions };
+  return { ctx, dialogs, notices, get fanOuts() { return tracked.filter((f) => f.visible); }, tracked, refreshCalls, scrollUpCalls, scrollDownCalls, loadTailLogIfNeededCalls, setFocusCalls, teamSendCalls, setActiveSelectionSourceCalls, setSidebarModeCalls, flushActions };
 }
 
 // Per-test isolated repo root + coordinator home. sendMessage now writes a
@@ -460,6 +487,64 @@ describe("handleSnapshot", () => {
     } finally {
       resetUserConfigPath();
       await rm(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  /** A local agent of a temp repo, its home's snapshots folder and a directory outside both, for the symlink cases. */
+  async function linkFixture(prefix: string) {
+    const baseDir = await mkdtemp(join(tmpdir(), prefix));
+    const repoDir = join(baseDir, "repo");
+    const homeDir = join(baseDir, "home");
+    const target = join(baseDir, "elsewhere");
+    const debugDir = join(repoDir, ".itsybitsy", "agents", "agent-link", "debug-logs");
+    await mkdir(join(homeDir, ".itsybitsy"), { recursive: true });
+    setUserConfigPath(join(homeDir, ".itsybitsy", "config.json"));
+    tmuxSpawnCtx.set(() => makeSpawnResult(0, "WAITING\n"));
+    const agent = makeAgent({ id: "agent-link", repoPath: repoDir });
+    agent.meta.tmux_session = "tmux-agent-link";
+    const snapshots = () => readdir(join(homeDir, ".itsybitsy", "snapshots")).catch(() => [] as string[]);
+    return { baseDir, target, debugDir, agent, snapshots };
+  }
+
+  test("a symlinked debug-logs refuses the snapshot as a Snapshot error: no dialog, and nothing written in the link's target", async () => {
+    const fx = await linkFixture("agent-actions-snapshot-link-");
+    try {
+      await mkdir(dirname(fx.debugDir), { recursive: true });
+      await mkdir(fx.target);
+      await symlink(fx.target, fx.debugDir);
+      const { ctx, dialogs, notices } = makeMockCtx({ agent: fx.agent, leftWidth: 40 });
+      handleSnapshot(ctx);
+      await waitFor(() => notices.length > 0, { message: "the snapshot's notice", timeoutMs: WAIT_MS });
+      expect(notices).toEqual(["Snapshot error: Error: Snapshot directory is not a plain directory"]);
+      expect(dialogs).toHaveLength(0);
+      expect(await readdir(fx.target)).toEqual([]);
+      // Both folders are checked before either is written in: no copy under the snapshots folder either.
+      expect(await fx.snapshots()).toEqual([]);
+    } finally {
+      resetUserConfigPath();
+      await rm(fx.baseDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a debug-logs swapped for a symlink before the note refuses it as a Note save error, with nothing written in the link's target", async () => {
+    const fx = await linkFixture("agent-actions-snapshot-note-link-");
+    try {
+      const { ctx, dialogs, notices, flushActions } = makeMockCtx({ agent: fx.agent, leftWidth: 40 });
+      handleSnapshot(ctx);
+      await waitForDialog(dialogs, "handleSnapshot to open its note dialog");
+      await rename(fx.debugDir, fx.target);
+      await symlink(fx.target, fx.debugDir);
+      const moved = (await readdir(fx.target)).sort();
+      expect(moved).toHaveLength(2);
+      assertDialog(dialogs[0]!, "textarea").onSubmit("remember this capture");
+      await flushActions();
+      expect(notices.at(-1)).toBe("Note save error: Error: Snapshot directory is not a plain directory");
+      expect((await readdir(fx.target)).sort()).toEqual(moved);
+      // Neither note is written: both folders are checked first.
+      expect((await fx.snapshots()).some((name) => name.endsWith("-note.txt"))).toBe(false);
+    } finally {
+      resetUserConfigPath();
+      await rm(fx.baseDir, { recursive: true, force: true });
     }
   });
 });
@@ -1182,6 +1267,76 @@ describe("handleHelp", () => {
     expect(lines[4]!.startsWith(row("", ""))).toBe(true);
     expect(lines[4]!.trim()).not.toBe("");
   });
+
+  test("help lists every key section and row, byte for byte", () => {
+    const { ctx, dialogs } = makeMockCtx();
+    handleHelp(ctx);
+    const bold = "\x1b[1m";
+    const reset = "\x1b[0m";
+    const header = (title: string) => `${bold}${title}${reset}`;
+    const row = (key: string, desc: string) => `  ${bold}${key.padEnd(18)}${reset}${desc}`;
+    expect(assertDialog(dialogs[0]!, "help").lines).toEqual([
+      header("Navigation"),
+      row("j / k / ↑↓", "select agent"),
+      row("1 / 2 / 3", "switch sidebar (Agents / Teams / Favorites)"),
+      row("@", "fuzzy jump to agent/repo/coordinator"),
+      row("/", "fuzzy mode picker"),
+      "",
+      header("Panes"),
+      row("p / n / ←→", "cycle pane left/right"),
+      row("[ / ]", "resize tmux/right split"),
+      row("d / g / e / q", "diff / status / errors / questions"),
+      "",
+      header("Scroll"),
+      row(";", "scroll up"),
+      row("l", "scroll down"),
+      "",
+      header("Actions"),
+      row("s", "send message"),
+      row("E", "cross-repo send"),
+      row("T", "create team"),
+      row("t", "add agent to team / remove from team"),
+      row("b", "add permission / toggle sub-agent spawning (Tab)"),
+      row("m", "merge"),
+      row("x / !", "retire / nuke (all if none selected)"),
+      row("R", "resume"),
+      row("P", "pause"),
+      row("r", "reassign"),
+      row("N", "nickname agent"),
+      row(".", "favorite/unfavorite agent (★, Favorites tab)"),
+      row("a", "new agent"),
+      "",
+      header("Team (Teams tab)"),
+      row("t", "edit roster (on a team)"),
+      row("x", "disband / remove a member (on a team)"),
+      row("x", "remove from team / retire (on a member)"),
+      "",
+      header("Repo"),
+      row("+ / A", "add repo"),
+      row("x / D", "remove repo (on header)"),
+      row("r", "rename repo (on header)"),
+      row("c", "clone here (on a repo only a peer has)"),
+      row("f", "fix resolvable health warnings"),
+      row("V", "cycle filter: all / non-empty / running-only"),
+      row(".", "pin/unpin repo (on header; stays visible under V)"),
+      "",
+      header("Open"),
+      row("w", "worktree"),
+      row("o", "diff tool"),
+      row("O", "diff tool vs manager"),
+      row("G", "Ghostty (repo/worktree)"),
+      row("C", "Ghostty (Claude tmux; remote agent: its terminal)"),
+      row("S", "snapshot"),
+      "",
+      header("App"),
+      row("?", "help"),
+      row("h", "setup (Hooks, Config, Peers, Scheduled)"),
+      row("I", "setup: Peers tab (id and pairing)"),
+      row("Ctrl-C", "quit"),
+      "",
+      "\x1b[2mPress any key to dismiss\x1b[0m",
+    ]);
+  });
 });
 
 describe("handleFuzzyAgent nickname search", () => {
@@ -1204,6 +1359,70 @@ describe("handleFuzzyAgent nickname search", () => {
     handleFuzzyAgent(ctx);
     const d = assertDialog(dialogs[0]!, "fuzzy");
     expect(d.allItems.some((s) => s.includes("agent-fuzz2"))).toBe(true);
+  });
+});
+
+describe("reassign picker and @ jump over the tree pipeline's cycle, self-managed and coordinator rows (plan Phase 11)", () => {
+  // The flat list is the watcher's (buildAgentTree → flattenAgentTree); the
+  // selected agent's `children` are buildAgentTree's, which have no cycle.
+  const NO_PARENT = "(No parent - make root)";
+
+  /** The reassign picker's items for the fixture agent `id`; the handler returns with the dialog open. */
+  function reassignItems(id: string): string[] {
+    const forest = managerForest();
+    const { ctx, dialogs } = makeMockCtx({ agent: forest.agent(id), flatList: forest.flatList });
+    handleReassign(ctx);
+    expect(dialogs).toHaveLength(1);
+    const d = assertDialog(dialogs[0]!, "fuzzy");
+    expect(d.prompt).toBe(`Reassign ${id} to:`);
+    return d.allItems;
+  }
+
+  test("reassign on a cycle's entry excludes the other members, its descendants", () => {
+    // agent-rim is a worker; agent-hub has no row; agent-other is another repo's.
+    expect(reassignItems("agent-cyc-a")).toEqual([NO_PARENT, "agent-self", "agent-spoke"]);
+  });
+
+  test("reassign on a cycle member past the entry excludes every other member: each manages it by meta.manager", () => {
+    // Review round 1: the drawn tree cuts the cycle at the entry, but
+    // reassignAgent refuses every member as circular, so the picker offers none.
+    expect(reassignItems("agent-cyc-c")).toEqual([NO_PARENT, "agent-self", "agent-spoke"]);
+    expect(reassignItems("agent-cyc-b")).toEqual([NO_PARENT, "agent-self", "agent-spoke"]);
+  });
+
+  test("reassign on a self-managed agent excludes only itself, and offers a coordinator's child", () => {
+    expect(reassignItems("agent-self")).toEqual([NO_PARENT, "agent-cyc-a", "agent-cyc-c", "agent-cyc-b", "agent-spoke"]);
+  });
+
+  test("reassign on a coordinator's child offers the cycle members and the self-managed agent", () => {
+    expect(reassignItems("agent-spoke")).toEqual([NO_PARENT, "agent-cyc-a", "agent-cyc-c", "agent-cyc-b", "agent-self"]);
+  });
+
+  // Plan Phase 10: the rule reads `meta.worker`, so a custom type counts by what its record says.
+  test("reassign leaves out an agent of a custom worker type and offers one of a custom non-worker type", () => {
+    const make = (id: string, agentType: string, worker: boolean) =>
+      makeAgent({ id, repoPath: "/repos/forest", repoName: FOREST_REPO, meta: { agentType, worker } as Agent["meta"] });
+    const agent = make("agent-x", "worker", true);
+    const flatList = [agent, make("agent-researcher", "researcher", true), make("agent-planner", "planner", false)].map((a) => makeFlatAgent(a));
+    const { ctx, dialogs } = makeMockCtx({ agent, flatList });
+    handleReassign(ctx);
+    expect(assertDialog(dialogs[0]!, "fuzzy").allItems).toEqual([NO_PARENT, "agent-planner"]);
+  });
+
+  test("@ lists the cycle members, the self-managed agent and a coordinator's children, and selecting one selects it", () => {
+    const forest = managerForest();
+    const { ctx, dialogs } = makeMockCtx({ flatList: forest.flatList });
+    const selected: Agent[] = [];
+    ctx.agentTree.selectAgent = (agent) => { selected.push(agent); return true; };
+    handleFuzzyAgent(ctx);
+    const d = assertDialog(dialogs[0]!, "fuzzy");
+    const agentItems = d.allItems.filter((item) => !item.endsWith("(repo)")).map((item) => item.split("  ")[0]);
+    expect(agentItems).toEqual([...FOREST_ROWS.map((id) => `${FOREST_REPO}/${id}`), "other/agent-other"]);
+    for (const id of ["agent-cyc-b", "agent-self", "agent-spoke", "agent-rim"]) {
+      d.onSelect(d.allItems.findIndex((item) => item.startsWith(`${FOREST_REPO}/${id}  `)));
+      expect(selected.at(-1)).toBe(forest.agent(id));
+    }
+    expect(selected).toHaveLength(4);
   });
 });
 
@@ -2060,10 +2279,10 @@ describe("handleSend — §17.3a team-target branch", () => {
     expect(dialogs).toHaveLength(1);
     const d = assertDialog(dialogs[0]!, "textarea");
     expect(d.prompt).toContain("@backend");
-    // Team send dialog must NOT show a "send to all" toggle (a team send
-    // already fans out). The textarea dialog has no sendAll field for team
+    // Team send dialog must NOT show the `To:` target field (a team send
+    // already fans out). The textarea dialog has no target field for team
     // sends — only the agent-send branch sets that.
-    expect(("sendAll" in d) ? d.sendAll : undefined).toBeUndefined();
+    expect(d.target).toBeUndefined();
   });
 
   test("onSubmit routes through ctx.teamSend (not sendMessage)", async () => {
@@ -3719,7 +3938,7 @@ describe("handleSend — attachment staging + acceptance-gated draft", () => {
     ctx.closeDialog = () => { closeCalls++; };
     handleSend(ctx);
     const d = assertDialog(dialogs[0]!, "textarea");
-    d.sendAll = true;
+    d.target!.choice = "all";
     d.onSubmit("broadcast"); // round 1: agent-1 accepts, agent-2 fails
     await flushActions();
     expect(closeCalls).toBe(0); // partial failure → dialog stays open
@@ -3778,7 +3997,7 @@ describe("handleSend — attachment staging + acceptance-gated draft", () => {
     const { ctx, dialogs, flushActions } = makeMockCtx({ agent: a1, flatList });
     handleSend(ctx);
     const d = assertDialog(dialogs[0]!, "textarea");
-    d.sendAll = true;
+    d.target!.choice = "all";
     d.onSubmit("msg1"); // round 1: agent-1 accepts, agent-2 fails
     await flushActions();
     d.onSubmit("msg2"); // EDITED draft → a new message goes to EVERYONE
@@ -3979,6 +4198,600 @@ describe("handleSend — attachment staging + acceptance-gated draft", () => {
   });
 });
 
+// Plan Phase 12: the `s` dialog's `To:` field sends to all, local or remote
+// agents through the fan-out (send-fanout.ts). Local recipients go through the
+// staged sender; remote ones through a scripted peerService.sendRemoteMessage.
+describe("handleSend — the To: field's fan-out (plan Phase 12)", () => {
+  const okResult = { ok: true, exitCode: 0, stdout: "", stderr: "" };
+  const failResult = { ok: false, exitCode: 1, stdout: "", stderr: "queue refused" };
+  const PEER_B = "0b".repeat(32);
+  const PEER_C = "0c".repeat(32);
+  const PEER_D = "0d".repeat(32);
+  type RemoteAgentRow = Extract<RemoteEntry, { kind: "remote-agent" }>;
+
+  afterEach(() => {
+    resetStagedSenderForTests();
+  });
+
+  function row(peerId: string, peerName: string, id: string, opts: { repo?: string; state?: string; linkStatus?: "connected" | "offline" } = {}): RemoteAgentRow {
+    const repo = opts.repo ?? "itsybitsy";
+    return {
+      kind: "remote-agent", peerId, peerName, connector: "", linkStatus: opts.linkStatus ?? "connected", orphaned: false,
+      remote: { id, nickname: null, repoName: repo, repoRegistryName: repo, repoPath: `/remote/${repo}`, state: opts.state ?? "running",
+        agentType: "worker", manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const },
+    };
+  }
+
+  interface PeerCall { peerId: string; header: SendHeader; transfer: OutgoingTransfer | undefined }
+
+  /** A peer service whose sends `reply` answers (accepted by default), recording each call. */
+  function fakePeers(ctx: ActionCtx, reply: (call: PeerCall) => Promise<string> = async ({ header }) => header.id) {
+    const calls: PeerCall[] = [];
+    const service = {
+      remoteStartDenial: null as string | null,
+      sendRemoteMessage: (peerId: string, header: SendHeader, _source?: string, transfer?: OutgoingTransfer) => {
+        const call = { peerId, header, transfer };
+        calls.push(call);
+        return reply(call);
+      },
+    };
+    ctx.peerService = service as unknown as PeersDialogService;
+    return { service, calls };
+  }
+
+  /** Where the local sends went: `<repo>/<id>` each. */
+  function recordLocal(fail: (agent: Agent, message: string) => boolean = () => false) {
+    const sent: { to: string; message: string }[] = [];
+    setStagedSenderForTests(async (agent, message) => {
+      sent.push({ to: `${agent.repoName}/${agent.id}`, message });
+      return fail(agent, message) ? failResult : okResult;
+    });
+    return sent;
+  }
+
+  /** Open the `s` dialog on the selection, pick `choice` and submit `text`. */
+  function submitTo(m: ReturnType<typeof makeMockCtx>, choice: "agent" | "all" | "local" | "remote", text: string) {
+    handleSend(m.ctx);
+    const d = assertDialog(m.dialogs.at(-1)!, "textarea");
+    d.target!.choice = choice;
+    d.onSubmit(text);
+    return d;
+  }
+
+  const remoteLabel = (c: PeerCall) => `${c.peerId.slice(0, 2)}/${c.header.target.kind === "agent" ? c.header.target.agent : "@system"}`;
+
+  test("each choice, from a local and from a remote row, reaches its set, rows hidden by V and Favorites included", async () => {
+    const mine = makeAgent({ id: "mine", repoPath: "/repos/alpha", repoName: "alpha" });
+    const other = makeAgent({ id: "other", repoPath: "/repos/beta", repoName: "beta" });
+    const old = makeAgent({ id: "old", repoPath: "/repos/alpha", repoName: "alpha", archived: true });
+    const rows = [row(PEER_B, "Laptop B", "theirs"), row(PEER_B, "Laptop B", "done", { state: "stopped" }),
+      row(PEER_C, "Laptop C", "away", { linkStatus: "offline" }), row(PEER_B, "Laptop B", "elsewhere", { repo: "other-repo" })];
+    const expected = {
+      all: { local: ["alpha/mine", "beta/other"], remote: ["0b/theirs", "0b/elsewhere"], notice: "Sent to 4 agents (2 local, 2 remote)" },
+      local: { local: ["alpha/mine", "beta/other"], remote: [], notice: "Sent to 2 agents (2 local, 0 remote)" },
+      remote: { local: [], remote: ["0b/theirs", "0b/elsewhere"], notice: "Sent to 2 agents (0 local, 2 remote)" },
+    };
+    for (const from of ["local", "remote"] as const) {
+      for (const choice of ["agent", "all", "local", "remote"] as const) {
+        const local = recordLocal();
+        const m = makeMockCtx({ agent: mine, flatList: [mine, other, old].map((a) => makeFlatAgent(a)), remoteRows: rows });
+        // V and Favorites hide every row: recipients come from the unfiltered lists.
+        m.ctx.agentTree.visibleList = [];
+        if (from === "remote") m.ctx.remoteSelection = rows[0]!;
+        const single: string[] = [];
+        m.ctx.submitRemoteMessage = async (remote) => { single.push(remote.kind === "remote-agent" ? remote.remote.id : "?"); return true; };
+        const peers = fakePeers(m.ctx);
+        submitTo(m, choice, "hello");
+        await m.flushActions();
+        const where = `${choice} from a ${from} row`;
+        if (choice === "agent") {
+          // This agent: today's single-target send.
+          expect({ where, local: local.map((s) => s.to), single, fanOuts: m.fanOuts.length })
+            .toEqual({ where, local: from === "local" ? ["alpha/mine"] : [], single: from === "remote" ? ["theirs"] : [], fanOuts: 0 });
+          continue;
+        }
+        expect({ where, local: local.map((s) => s.to), remote: peers.calls.map(remoteLabel), notice: m.notices.at(-1) })
+          .toEqual({ where, ...expected[choice] });
+        expect(single).toEqual([]);
+        // One pending entry for a fan-out with remote recipients; the dialog closed on success.
+        expect(m.fanOuts.length).toBe(expected[choice].remote.length ? 1 : 0);
+        expect(m.ctx.dialog).toBeNull();
+      }
+    }
+  });
+
+  test("the same bare id in two repos, on two peers and on a peer named like this machine: distinct recipients, and a retry resends only the failed ones", async () => {
+    const dupAlpha = makeAgent({ id: "dup", repoPath: "/repos/alpha", repoName: "alpha" });
+    const dupBeta = makeAgent({ id: "dup", repoPath: "/repos/beta", repoName: "beta" });
+    const rows = [row(PEER_B, "Laptop B", "dup"), row(PEER_C, "Laptop C", "dup"), row(PEER_D, "studio", "dup")];
+    let round = 1;
+    const local = recordLocal((agent) => round === 1 && agent.repoName === "beta");
+    const m = makeMockCtx({ agent: dupAlpha, flatList: [makeFlatAgent(dupAlpha), makeFlatAgent(dupBeta)], remoteRows: rows });
+    const peers = fakePeers(m.ctx, async ({ peerId, header }) => {
+      if (round === 1 && peerId === PEER_C) throw new PeerErrorReply("agent not found");
+      return header.id;
+    });
+    const d = submitTo(m, "all", "hi");
+    await m.flushActions();
+    expect(local.map((s) => s.to)).toEqual(["alpha/dup", "beta/dup"]);
+    expect(peers.calls.map((c) => c.peerId)).toEqual([PEER_B, PEER_C, PEER_D]);
+    expect(m.notices.at(-1)).toBe("Sent to 3 agents (1 local, 2 remote), 2 failed");
+    // A failed recipient brings the dialog back with its draft and choice.
+    expect(m.ctx.dialog).toBe(d);
+    expect(d.target!.choice).toBe("all");
+
+    round = 2;
+    d.onSubmit("hi");
+    await m.flushActions();
+    expect(local.map((s) => s.to)).toEqual(["alpha/dup", "beta/dup", "beta/dup"]);
+    expect(peers.calls.map((c) => c.peerId)).toEqual([PEER_B, PEER_C, PEER_D, PEER_C]);
+    expect(m.notices.at(-1)).toBe("Sent to 5 agents (2 local, 3 remote)");
+    expect(m.ctx.dialog).toBeNull();
+  });
+
+  test("a choice with nobody to send to sends nothing, says so and closes the dialog", async () => {
+    for (const choice of ["all", "local", "remote"] as const) {
+      const local = recordLocal();
+      const archived = makeAgent({ id: "old", archived: true });
+      const m = makeMockCtx({ agent: makeAgent({ id: "mine" }), flatList: [makeFlatAgent(archived)],
+        remoteRows: [row(PEER_B, "Laptop B", "done", { state: "stopped" })] });
+      const peers = fakePeers(m.ctx);
+      submitTo(m, choice, "hello");
+      await m.flushActions();
+      expect({ choice, sends: local.length + peers.calls.length, notice: m.notices.at(-1), dialog: m.ctx.dialog })
+        .toEqual({ choice, sends: 0, notice: choice === "remote" ? "No remote agents to send to" : "No active agents to send to", dialog: null });
+    }
+  });
+
+  test("under the startup caller's denial, All and Remote are refused before any path dialog or send, while Local still works", async () => {
+    const dir = await mkdtemp(join(process.cwd(), ".test-aa-fanout-"));
+    const restoreTemp = useAttachmentTemp(dir);
+    try {
+      const file = join(dir, "notes.txt");
+      await Bun.write(file, "notes");
+      const mine = makeAgent({ id: "mine", repoPath: dir });
+      const local = recordLocal();
+      const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)], remoteRows: [row(PEER_B, "Laptop B", "theirs")] });
+      const peers = fakePeers(m.ctx);
+      peers.service.remoteStartDenial = "Remote starts need a person at the keyboard";
+      handleSend(m.ctx);
+      const d = assertDialog(m.dialogs[0]!, "textarea");
+      for (const choice of ["all", "remote"] as const) {
+        d.target!.choice = choice;
+        d.onSubmit(`See ${file}`);
+        await m.flushActions();
+        expect(m.notices.at(-1)).toBe(remoteSendDenial("Remote starts need a person at the keyboard"));
+        expect(m.dialogs.length).toBe(1);
+        expect(m.ctx.dialog).toBe(d);
+        expect(d.inFlight).toBe(false);
+      }
+      expect(local.length + peers.calls.length).toBe(0);
+
+      d.target!.choice = "local";
+      d.onSubmit(`See ${file}`);
+      const picker = assertDialog(await waitForValue(() => m.ctx.dialog?.type === "multi-select" ? m.ctx.dialog : undefined,
+        { message: "the path dialog", timeoutMs: WAIT_MS }), "multi-select");
+      expect(picker.prompt).toBe("Copy paths to /tmp:");
+      await picker.onSubmit([0]);
+      await m.flushActions();
+      expect(local.map((s) => s.to)).toEqual(["test/mine"]);
+      expect(local[0]!.message).toContain(join(dir, "itsybitsy-attachments-"));
+      expect(m.notices.at(-1)).toBe("Sent to 1 agents (1 local, 0 remote)");
+      expect(m.ctx.dialog).toBeNull();
+    } finally {
+      restoreTemp();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("the outcomes together: the dialog comes back, a retry resends only the failed one, an edited draft goes to everyone", async () => {
+    const mine = makeAgent({ id: "mine" });
+    const local = recordLocal();
+    const refused = row(PEER_B, "Laptop B", "refused");
+    const lost = row(PEER_C, "Laptop C", "lost");
+    const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)], remoteRows: [refused, lost] });
+    let refuse = true;
+    const peers = fakePeers(m.ctx, async ({ header, transfer }) => {
+      const target = header.target.kind === "agent" ? header.target.agent : "";
+      if (target === "refused" && refuse) throw new PeerErrorReply("agent not found");
+      if (target === "lost") {
+        // The acknowledgement is lost after FIN.
+        transfer?.onSent?.();
+        throw new Error(SEND_UNKNOWN);
+      }
+      return header.id;
+    });
+    const d = submitTo(m, "all", "ship it");
+    await m.flushActions();
+    expect(local.length).toBe(1);
+    expect(peers.calls.map(remoteLabel)).toEqual(["0b/refused", "0c/lost"]);
+    expect(m.notices.at(-1)).toBe("Sent to 1 agents (1 local, 0 remote), 1 failed, 1 unknown — check Laptop C/itsybitsy/lost…");
+    expect(m.ctx.dialog).toBe(d);
+
+    // The same draft: only the failed one, never the unknown one; it fails again.
+    d.onSubmit("ship it");
+    await m.flushActions();
+    expect(local.length).toBe(1);
+    expect(peers.calls.map(remoteLabel)).toEqual(["0b/refused", "0c/lost", "0b/refused"]);
+    expect(m.ctx.dialog).toBe(d);
+
+    // An edited draft goes to everyone.
+    refuse = false;
+    d.onSubmit("ship it now");
+    await m.flushActions();
+    expect(local.map((s) => s.message)).toEqual(["ship it", "ship it now"]);
+    expect(peers.calls.map(remoteLabel)).toEqual(["0b/refused", "0c/lost", "0b/refused", "0b/refused", "0c/lost"]);
+    // Each remote recipient got a header of its own.
+    expect(new Set(peers.calls.map((c) => c.header.id)).size).toBe(5);
+    expect(m.notices.at(-1)).toBe("Sent to 2 agents (1 local, 1 remote), 1 unknown — check Laptop C/itsybitsy/lost…");
+    expect(m.ctx.dialog).toBeNull();
+  });
+
+  test("a Send that finds every recipient in the ledger sends nothing and closes the dialog", async () => {
+    const mine = makeAgent({ id: "mine" });
+    const local = recordLocal();
+    const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)], remoteRows: [row(PEER_C, "Laptop C", "lost")] });
+    const peers = fakePeers(m.ctx, async () => { throw new Error(SEND_UNKNOWN); });
+    const d = submitTo(m, "all", "once");
+    await m.flushActions();
+    // Unknown is not failed: the dialog does not come back on its own.
+    expect(m.ctx.dialog).toBeNull();
+    m.ctx.showDialog(d);
+    d.onSubmit("once");
+    await m.flushActions();
+    expect(local.length + peers.calls.length).toBe(2);
+    expect(m.notices.at(-1)).toBe("Sent to 1 agents (1 local, 0 remote), 1 unknown — check Laptop C/itsybitsy/lost…");
+    expect(m.ctx.dialog).toBeNull();
+  });
+
+  test("a local-only fan-out keeps the dialog frozen, the To: field included, and Esc there cancels its remainder", async () => {
+    const agents = ["one", "two", "three"].map((id) => makeAgent({ id }));
+    const first = Promise.withResolvers<typeof okResult>();
+    const sent: string[] = [];
+    setStagedSenderForTests(async (agent) => {
+      sent.push(agent.id);
+      return agent.id === "one" ? first.promise : okResult;
+    });
+    const m = makeMockCtx({ agent: agents[0]!, flatList: agents.map((a) => makeFlatAgent(a)) });
+    const d = submitTo(m, "local", "hold on");
+    await waitFor(() => sent.length === 1, { message: "the first local send", timeoutMs: WAIT_MS });
+    expect(d.inFlight).toBe(true);
+    expect(m.fanOuts.length).toBe(0);
+    const dialogCtx: DialogCtx = { _dialog: d, repos: [], tui: null, closeDialog: () => {} };
+    // Ctrl-A, Tab and Enter do nothing while it is in flight.
+    for (const key of ["\x01", "\t", "\r"]) handleDialogInput(dialogCtx, key);
+    expect(d.target!.choice).toBe("local");
+    expect(d.onCancelInFlight).toBeFunction();
+    handleDialogInput(dialogCtx, "\x1b");
+    // Nothing left to cancel: the dialog's `Esc: cancel` hint goes.
+    expect(d.onCancelInFlight).toBeUndefined();
+    first.resolve(okResult);
+    await m.flushActions();
+    expect(sent).toEqual(["one"]);
+    expect(m.notices.at(-1)).toBe("Sent to 1 agents (1 local, 0 remote), 2 cancelled");
+    // Cancelled recipients keep the dialog, unfrozen, with its choice.
+    expect(m.ctx.dialog).toBe(d);
+    expect(d.inFlight).toBe(false);
+    expect(d.target!.choice).toBe("local");
+    d.onSubmit("hold on");
+    await m.flushActions();
+    expect(sent).toEqual(["one", "two", "three"]);
+    expect(m.ctx.dialog).toBeNull();
+  });
+
+  test("every Send registers its fan-out at once, for shutdown; only one with remote recipients shows, once its search ends", async () => {
+    const mine = makeAgent({ id: "mine" });
+    recordLocal();
+    const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)], remoteRows: [row(PEER_B, "Laptop B", "theirs")] });
+    fakePeers(m.ctx);
+    submitTo(m, "local", "hello");
+    // Registered on Send, before the attachment search; a local-only one never shows.
+    expect(m.tracked.map((f) => f.visible)).toEqual([false]);
+    await m.flushActions();
+    await m.tracked[0]!.done;
+    expect(m.tracked.map((f) => f.visible)).toEqual([false]);
+
+    submitTo(m, "all", "hello");
+    expect(m.tracked.map((f) => f.visible)).toEqual([false, false]);
+    await m.flushActions();
+    await m.tracked[1]!.done;
+    expect(m.tracked.map((f) => f.visible)).toEqual([false, true]);
+    expect(m.notices.at(-1)).toBe("Sent to 2 agents (1 local, 1 remote)");
+  });
+
+  test("Esc in the frozen dialog while a fan-out with remote recipients looks for attachments sends to nobody and keeps the draft", async () => {
+    const mine = makeAgent({ id: "mine" });
+    const local = recordLocal();
+    const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)], remoteRows: [row(PEER_B, "Laptop B", "theirs")] });
+    const peers = fakePeers(m.ctx);
+    const search = Promise.withResolvers<Awaited<ReturnType<typeof dashboardAttachments.peerAttachmentCandidates>>>();
+    const held = spyOn(dashboardAttachments, "peerAttachmentCandidates").mockImplementation(() => search.promise);
+    try {
+      handleSend(m.ctx);
+      const d = assertDialog(m.dialogs[0]!, "textarea");
+      typeDraft(d, "see ./notes.txt");
+      d.target!.choice = "all";
+      d.onSubmit(d.buffer.getText());
+      await waitFor(() => held.mock.calls.length === 1, { message: "the candidate search", timeoutMs: WAIT_MS });
+      expect(d.inFlight).toBe(true);
+      expect(m.ctx.dialog).toBe(d);
+      expect(d.onCancelInFlight).toBeFunction();
+      handleDialogInput({ _dialog: d, repos: [], tui: null, closeDialog: () => {} }, "\x1b");
+      expect(d.onCancelInFlight).toBeUndefined();
+      search.resolve({ candidates: [], noPassthrough: false });
+      await m.flushActions();
+      expect(local.length + peers.calls.length).toBe(0);
+      expect(m.fanOuts.length).toBe(0);
+      expect(m.notices.at(-1)).toBe("Send cancelled");
+      expect(m.ctx.dialog).toBe(d);
+      expect(d.inFlight).toBe(false);
+      expect(d.buffer.getText()).toBe("see ./notes.txt");
+    } finally {
+      held.mockRestore();
+    }
+  });
+
+  test("a failed local fan-out behind the path dialog brings the dialog back with its draft", async () => {
+    const dir = await mkdtemp(join(process.cwd(), ".test-aa-fanout-"));
+    const restoreTemp = useAttachmentTemp(dir);
+    try {
+      const file = join(dir, "notes.txt");
+      await Bun.write(file, "notes");
+      const mine = makeAgent({ id: "mine", repoPath: dir });
+      const other = makeAgent({ id: "other", repoPath: dir });
+      const local = recordLocal((agent) => agent.id === "other");
+      const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine), makeFlatAgent(other)] });
+      handleSend(m.ctx);
+      const d = assertDialog(m.dialogs[0]!, "textarea");
+      typeDraft(d, `See ${file}`);
+      d.target!.choice = "local";
+      d.onSubmit(d.buffer.getText());
+      const picker = assertDialog(await waitForValue(() => m.ctx.dialog?.type === "multi-select" ? m.ctx.dialog : undefined,
+        { message: "the path dialog", timeoutMs: WAIT_MS }), "multi-select");
+      // Cancel: nobody gets it, and the dialog is back with its draft.
+      picker.onCancel!();
+      await m.flushActions();
+      expect(local.length).toBe(0);
+      expect(m.notices.at(-1)).toBe("Send cancelled");
+      expect(m.ctx.dialog).toBe(d);
+      expect(d.buffer.getText()).toBe(`See ${file}`);
+
+      d.onSubmit(d.buffer.getText());
+      const again = assertDialog(await waitForValue(() => m.ctx.dialog?.type === "multi-select" ? m.ctx.dialog : undefined,
+        { message: "the path dialog", timeoutMs: WAIT_MS }), "multi-select");
+      await again.onSubmit([0]);
+      await m.flushActions();
+      expect(local.map((s) => s.to)).toEqual(["test/mine", "test/other"]);
+      expect(m.notices.at(-1)).toBe("Sent to 1 agents (1 local, 0 remote), 1 failed");
+      expect(m.ctx.dialog).toBe(d);
+      expect(d.inFlight).toBe(false);
+    } finally {
+      restoreTemp();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a single local send behind the path dialog: a cancel or a failure brings the dialog back with its draft", async () => {
+    const dir = await mkdtemp(join(process.cwd(), ".test-aa-fanout-"));
+    const restoreTemp = useAttachmentTemp(dir);
+    try {
+      const file = join(dir, "notes.txt");
+      await Bun.write(file, "notes");
+      const mine = makeAgent({ id: "mine", repoPath: dir });
+      let fail = true;
+      const local = recordLocal(() => fail);
+      const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)] });
+      handleSend(m.ctx);
+      const d = assertDialog(m.dialogs[0]!, "textarea");
+      typeDraft(d, `See ${file}`);
+      const picker = async () => assertDialog(await waitForValue(() => m.ctx.dialog?.type === "multi-select" ? m.ctx.dialog : undefined,
+        { message: "the path dialog", timeoutMs: WAIT_MS }), "multi-select");
+
+      d.onSubmit(d.buffer.getText());
+      (await picker()).onCancel!();
+      await m.flushActions();
+      expect(local.length).toBe(0);
+      expect(m.notices.at(-1)).toBe("Send cancelled");
+      expect(m.ctx.dialog).toBe(d);
+      expect(d.inFlight).toBe(false);
+
+      d.onSubmit(d.buffer.getText());
+      await (await picker()).onSubmit([0]);
+      await m.flushActions();
+      expect(local.length).toBe(1);
+      expect(m.notices.at(-1)).toBe("Send failed: queue refused");
+      expect(m.ctx.dialog).toBe(d);
+      expect(d.buffer.getText()).toBe(`See ${file}`);
+
+      fail = false;
+      d.onSubmit(d.buffer.getText());
+      await (await picker()).onSubmit([0]);
+      await m.flushActions();
+      expect(m.notices.at(-1)).toBe("Sent to mine");
+      expect(m.ctx.dialog).toBeNull();
+    } finally {
+      restoreTemp();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  function typeDraft(dialog: { buffer: { handleInput(data: string): boolean } }, draft: string) {
+    for (const ch of draft) dialog.buffer.handleInput(ch);
+  }
+
+  describe("attachments", () => {
+    let dir: string;
+    let staging: string;
+    let restoreTemp: () => void;
+    let stagingSpy: ReturnType<typeof spyOn<typeof runtimeNames, "transferStagingRoot">>;
+    beforeEach(async () => {
+      // Outside /tmp, where the local rules offer files.
+      dir = await mkdtemp(join(process.cwd(), ".test-aa-fanout-"));
+      restoreTemp = useAttachmentTemp(dir);
+      staging = await mkdtemp(join(tmpdir(), "aa-fanout-staging-"));
+      stagingSpy = spyOn(runtimeNames, "transferStagingRoot").mockReturnValue(join(staging, "root"));
+      processStartEpochSecondsCtx.set(() => 123);
+    });
+    afterEach(async () => {
+      restoreTemp();
+      stagingSpy.mockRestore();
+      processStartEpochSecondsCtx.reset();
+      await rm(dir, { recursive: true, force: true });
+      await rm(staging, { recursive: true, force: true });
+    });
+
+    const outgoing = () => Array.fromAsync(new Bun.Glob("root/outgoing/*").scan({ cwd: staging, onlyFiles: false }));
+    /** The local copy directories that exist now (the redirected /tmp/itsybitsy-attachments-XXXX). */
+    const localCopies = () => readdirSync(dir).filter((name) => name.startsWith("itsybitsy-attachments-"));
+
+    /** Open the `s` dialog, pick `choice`, send `text` and check every row of the one picker. */
+    async function sendChecked(m: ReturnType<typeof makeMockCtx>, choice: "all" | "local", text: string) {
+      handleSend(m.ctx);
+      const d = assertDialog(m.dialogs[0]!, "textarea");
+      d.target!.choice = choice;
+      d.onSubmit(text);
+      const picker = assertDialog(await waitForValue(() => m.ctx.dialog?.type === "multi-select" ? m.ctx.dialog : undefined,
+        { message: "the picker", timeoutMs: WAIT_MS }), "multi-select");
+      await picker.onSubmit(picker.items.map((_, i) => i));
+      await m.flushActions();
+    }
+
+    test("no local recipient accepting removes the local copy after the last local send, while a remote one accepts", async () => {
+      const file = join(dir, "notes.txt");
+      await Bun.write(file, "notes");
+      const agents = ["mine", "other"].map((id) => makeAgent({ id, repoPath: dir }));
+      const copiesAtSend: number[] = [];
+      const local = recordLocal(() => { copiesAtSend.push(localCopies().length); return true; });
+      const m = makeMockCtx({ agent: agents[0]!, flatList: agents.map((a) => makeFlatAgent(a)), remoteRows: [row(PEER_B, "Laptop B", "theirs")] });
+      const peers = fakePeers(m.ctx);
+      await sendChecked(m, "all", `See ${file}`);
+      expect(local.map((s) => s.to)).toEqual(["test/mine", "test/other"]);
+      expect(local[0]!.message).toContain(join(dir, "itsybitsy-attachments-"));
+      expect(peers.calls.length).toBe(1);
+      expect(m.notices.at(-1)).toBe("Sent to 1 agents (0 local, 1 remote), 2 failed");
+      // The copy was there for each local send; nothing refers to it now.
+      expect(copiesAtSend).toEqual([1, 1]);
+      expect(localCopies()).toEqual([]);
+      expect(await outgoing()).toEqual([]);
+    });
+
+    test("a cancel as preparation ends sends to nobody and removes the local copy and the staging", async () => {
+      const file = join(dir, "notes.txt");
+      await Bun.write(file, "notes");
+      const mine = makeAgent({ id: "mine", repoPath: dir });
+      const local = recordLocal();
+      const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)], remoteRows: [row(PEER_B, "Laptop B", "theirs")] });
+      const peers = fakePeers(m.ctx);
+      const prepare = fanoutAttachments.prepareFanOutAttachments;
+      const copiesWhenCancelled: number[] = [];
+      const spy = spyOn(fanoutAttachments, "prepareFanOutAttachments").mockImplementation(async (req) => {
+        const prepared = await prepare(req);
+        // Esc, or shutdown, once everything is staged and before the round starts.
+        copiesWhenCancelled.push(localCopies().length);
+        m.tracked.at(-1)!.cancel();
+        return prepared;
+      });
+      try {
+        await sendChecked(m, "all", `See ${file}`);
+        expect(copiesWhenCancelled).toEqual([1]);
+        expect(local.length + peers.calls.length).toBe(0);
+        expect(m.notices.at(-1)).toBe("Send cancelled");
+        expect(localCopies()).toEqual([]);
+        expect(await outgoing()).toEqual([]);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    test("a local recipient accepting keeps the local copy its message refers to", async () => {
+      const file = join(dir, "notes.txt");
+      await Bun.write(file, "notes");
+      const agents = ["mine", "other"].map((id) => makeAgent({ id, repoPath: dir }));
+      const local = recordLocal((agent) => agent.id === "other");
+      const m = makeMockCtx({ agent: agents[0]!, flatList: agents.map((a) => makeFlatAgent(a)) });
+      await sendChecked(m, "local", `See ${file}`);
+      expect(m.notices.at(-1)).toBe("Sent to 1 agents (1 local, 0 remote), 1 failed");
+      const copies = localCopies();
+      expect(copies).toHaveLength(1);
+      expect(local[0]!.message).toContain(join(dir, copies[0]!));
+      expect(await Bun.file(join(dir, copies[0]!, "0", "notes.txt")).text()).toBe("notes");
+    });
+
+    test("cancelling the one picker sends to nobody and brings the dialog back with its draft", async () => {
+      const file = join(dir, "notes.txt");
+      await Bun.write(file, "notes");
+      const mine = makeAgent({ id: "mine", repoPath: dir });
+      const local = recordLocal();
+      const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)], remoteRows: [row(PEER_B, "Laptop B", "theirs")] });
+      const peers = fakePeers(m.ctx);
+      handleSend(m.ctx);
+      const d = assertDialog(m.dialogs[0]!, "textarea");
+      d.target!.choice = "all";
+      d.onSubmit(`See ${file}`);
+      const picker = assertDialog(await waitForValue(() => m.ctx.dialog?.type === "multi-select" ? m.ctx.dialog : undefined,
+        { message: "the picker", timeoutMs: WAIT_MS }), "multi-select");
+      expect(picker.prompt).toBe("Send as attachments to 1 remote agent (0 bytes):");
+      expect(picker.items).toEqual([file]);
+      picker.onCancel!();
+      await m.flushActions();
+      expect(local.length + peers.calls.length).toBe(0);
+      expect(m.fanOuts.length).toBe(0);
+      expect(m.notices.at(-1)).toBe("Send cancelled");
+      expect(m.ctx.dialog).toBe(d);
+      expect(d.inFlight).toBe(false);
+    });
+
+    test("mixed recipients: local ones get the local copy, remote ones one staging, released after the last", async () => {
+      const file = join(dir, "notes.txt");
+      await Bun.write(file, "12345");
+      const mine = makeAgent({ id: "mine", repoPath: dir });
+      const local = recordLocal();
+      const rows = [row(PEER_B, "Laptop B", "b1"), row(PEER_B, "Laptop B", "b2")];
+      const m = makeMockCtx({ agent: mine, flatList: [makeFlatAgent(mine)], remoteRows: rows });
+      const replies: PromiseWithResolvers<string>[] = [];
+      const peers = fakePeers(m.ctx, ({ transfer }) => {
+        transfer?.onProgress?.(5);
+        transfer?.onSent?.();
+        const reply = Promise.withResolvers<string>();
+        replies.push(reply);
+        return reply.promise;
+      });
+      handleSend(m.ctx);
+      const d = assertDialog(m.dialogs[0]!, "textarea");
+      d.target!.choice = "all";
+      d.onSubmit(`See ${file}`);
+      const picker = assertDialog(await waitForValue(() => m.ctx.dialog?.type === "multi-select" ? m.ctx.dialog : undefined,
+        { message: "the picker", timeoutMs: WAIT_MS }), "multi-select");
+      expect(picker.promptFor!([true])).toBe("Send as attachments to 2 remote agents (10 bytes):");
+      await picker.onSubmit([0]);
+      await waitFor(() => peers.calls.length === 1, { message: "the first remote send", timeoutMs: WAIT_MS });
+      // Pending in the header alert: the dialog closed.
+      expect(m.fanOuts.length).toBe(1);
+      expect(m.ctx.dialog).toBeNull();
+      // The local one is done, b1 is written, and b2 waits its turn for Laptop B.
+      await waitFor(() => m.fanOuts[0]!.entry(true) === "sending to 3 agents… 1/3 5 / 10 bytes  Esc: cancel",
+        { message: "the entry's progress", timeoutMs: WAIT_MS });
+      expect(local.length).toBe(1);
+      expect(local[0]!.message).toContain(join(dir, "itsybitsy-attachments-"));
+      expect(local[0]!.message).not.toContain(file);
+      replies[0]!.resolve(peers.calls[0]!.header.id);
+      await waitFor(() => peers.calls.length === 2, { message: "the second remote send", timeoutMs: WAIT_MS });
+      const [first, second] = peers.calls as [PeerCall, PeerCall];
+      expect(first.header.message).toBe(`See ${file}`);
+      expect(first.header.files).toHaveLength(1);
+      expect(second.header.files).toEqual(first.header.files);
+      expect(second.transfer?.filesDir).toBe(first.transfer!.filesDir!);
+      expect(second.header.id).not.toBe(first.header.id);
+      expect(await outgoing()).toHaveLength(1);
+      replies[1]!.resolve(second.header.id);
+      await m.flushActions();
+      expect(await outgoing()).toEqual([]);
+      expect(m.notices.at(-1)).toBe("Sent to 3 agents (1 local, 2 remote)");
+      expect(m.ctx.dialog).toBeNull();
+    });
+  });
+});
+
 describe("handleAnswerQuestion — deliver the answer before acknowledging", () => {
   afterEach(() => {
     resetStagedSenderForTests();
@@ -4114,5 +4927,539 @@ describe("handleAnswerQuestion — deliver the answer before acknowledging", () 
     } finally {
       await rm(repoDir, { recursive: true, force: true });
     }
+  });
+});
+
+// Plan Phase 5 (docs/plans/local-remote-agent-sharing-plan.md): one send
+// dialog and one answer flow serve local and remote targets. Each test drives
+// the shared flow through a local endpoint (the staged sender, the repo's
+// user-questions.json) and a remote one (a scripted ctx.submitRemoteMessage
+// and ctx.acknowledgePeerQuestion), as the dashboard wires them.
+describe("shared send dialog and answer flow, local and remote (plan Phase 5)", () => {
+  const okResult = { ok: true, exitCode: 0, stdout: "", stderr: "" };
+  const failResult = { ok: false, exitCode: 1, stdout: "", stderr: "cannot stage attachment /tmp/missing.png" };
+
+  afterEach(() => {
+    resetStagedSenderForTests();
+  });
+
+  function remoteRow(id = "worker-abc"): Extract<RemoteEntry, { kind: "remote-agent" }> {
+    return {
+      kind: "remote-agent", peerId: "peer-b", peerName: "Laptop B", connector: "", linkStatus: "connected", orphaned: false,
+      remote: {
+        id, nickname: null, repoName: "itsybitsy", repoRegistryName: "itsybitsy", repoPath: "/remote/itsybitsy", state: "running",
+        agentType: "worker", manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const,
+      },
+    };
+  }
+
+  /** One call of the scripted remote send: settle it, or abort it through its controller. */
+  interface RemoteCall {
+    remote: RemoteMessageEntry;
+    text: string;
+    controller: AbortController;
+    hooks: RemoteSendHooks;
+    settle(accepted: boolean): void;
+  }
+
+  /** Replace ctx.submitRemoteMessage with one the test settles; an abort fails it, as the dashboard's does. */
+  function scriptRemoteSends(ctx: ActionCtx): RemoteCall[] {
+    const calls: RemoteCall[] = [];
+    ctx.submitRemoteMessage = (remote, text, controller = new AbortController(), hooks = {}) => {
+      const { promise, resolve } = Promise.withResolvers<boolean>();
+      controller.signal.addEventListener("abort", () => resolve(false));
+      calls.push({ remote, text, controller, hooks, settle: resolve });
+      return promise;
+    };
+    return calls;
+  }
+
+  function typeDraft(dialog: { buffer: { handleInput(data: string): boolean } }, draft: string) {
+    for (const ch of draft) dialog.buffer.handleInput(ch);
+  }
+
+  const helpDialog = (): NonNullable<DialogState> => ({ type: "help", lines: ["help"] });
+
+  describe("the send dialog", () => {
+    test("each single-target dialog has its title and only its own optional parts", () => {
+      const agent = makeAgent({ id: "agent-1" });
+      const local = makeMockCtx({ agent });
+      handleSend(local.ctx);
+      const toAgent = assertDialog(local.dialogs[0]!, "textarea");
+      expect(toAgent.prompt).toBe("Send message to agent-1:");
+      expect(toAgent.target).toEqual(newSendTargetField());
+      expect(toAgent.onSendEsc).toBeFunction();
+
+      const coordinator = makeMockCtx({ repoHeader: "repo" });
+      coordinator.ctx.rightPane.repoCoordinatorAgent = makeAgent({ id: "coord-1", state: "running" });
+      handleSend(coordinator.ctx);
+      const toCoordinator = assertDialog(coordinator.dialogs[0]!, "textarea");
+      expect(toCoordinator.prompt).toBe("Send message to coord-1 (coordinator):");
+      expect(toCoordinator.target).toBeUndefined();
+      expect(toCoordinator.onSendEsc).toBeFunction();
+
+      const remote = makeMockCtx();
+      remote.ctx.remoteSelection = remoteRow();
+      handleSend(remote.ctx);
+      const toRemote = assertDialog(remote.dialogs[0]!, "textarea");
+      expect(toRemote.prompt).toBe("Send message to Laptop B/worker-abc:");
+      // Plan Phase 12: a remote agent's dialog has the `To:` field too; a peer coordinator's does not.
+      expect(toRemote.target).toEqual(newSendTargetField());
+      // [Send Esc] reaches a remote agent through its machine (SPEC §20.4 "Remote Esc").
+      expect(toRemote.onSendEsc).toBeFunction();
+      remote.ctx.remoteSelection = { kind: "remote-coordinator", peerId: "peer-b", peerName: "Laptop B", state: "running", linkStatus: "connected", connectedAt: null, lastOkAt: null };
+      handleSend(remote.ctx);
+      const toPeerCoordinator = assertDialog(remote.dialogs[1]!, "textarea");
+      expect(toPeerCoordinator.prompt).toBe("Send message to Laptop B/@system:");
+      expect(toPeerCoordinator.target).toBeUndefined();
+      expect(toPeerCoordinator.onSendEsc).toBeUndefined();
+    });
+
+    test("[Send Esc] on a remote agent's dialog closes it, asks its machine for that row, and shows the outcome", async () => {
+      const remote = makeMockCtx();
+      const row = remoteRow();
+      remote.ctx.remoteSelection = row;
+      const asked: unknown[] = [];
+      const sent = Promise.withResolvers<void>();
+      remote.ctx.runRemoteEsc = (r) => { asked.push(r); return sent.promise; };
+      handleSend(remote.ctx);
+      assertDialog(remote.dialogs[0]!, "textarea").onSendEsc!();
+      expect(remote.ctx.dialog).toBeNull();
+      expect(asked).toEqual([row]);
+      sent.resolve();
+      await Bun.sleep(0);
+      expect(remote.notices.at(-1)).toBe("Sent Esc to Laptop B/worker-abc");
+    });
+
+    test("an empty draft closes a local and a remote dialog alike with Send cancelled, sending nothing", () => {
+      let sends = 0;
+      setStagedSenderForTests(async () => { sends++; return okResult; });
+      const local = makeMockCtx({ agent: makeAgent({ id: "agent-1" }) });
+      const remote = makeMockCtx();
+      remote.ctx.remoteSelection = remoteRow();
+      const remoteCalls = scriptRemoteSends(remote.ctx);
+      for (const { ctx, dialogs, notices } of [local, remote]) {
+        handleSend(ctx);
+        assertDialog(dialogs[0]!, "textarea").onSubmit("  \n ");
+        expect(ctx.dialog).toBeNull();
+        expect(notices).toEqual(["Send cancelled"]);
+      }
+      expect(sends).toBe(0);
+      expect(remoteCalls).toEqual([]);
+    });
+
+    test("local: frozen while in flight with no Esc cancel, the draft kept on failure, and closed on acceptance", async () => {
+      const results = [Promise.withResolvers<typeof okResult>(), Promise.withResolvers<typeof okResult>()];
+      const sent: string[] = [];
+      setStagedSenderForTests(async (_agent, message) => { sent.push(message); return results[sent.length - 1]!.promise; });
+      const { ctx, dialogs, notices, flushActions } = makeMockCtx({ agent: makeAgent({ id: "agent-1" }) });
+      handleSend(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      typeDraft(d, "hello");
+      d.onSubmit("hello");
+      expect(d.inFlight).toBe(true);
+      expect(d.onCancelInFlight).toBeUndefined();
+      d.onSubmit("hello");
+      expect(sent).toEqual(["hello"]);
+
+      results[0]!.resolve(failResult);
+      await flushActions();
+      expect(d.inFlight).toBe(false);
+      expect(ctx.dialog).toBe(d);
+      expect(d.buffer.getText()).toBe("hello");
+      expect(notices).toEqual(["Send failed: cannot stage attachment /tmp/missing.png"]);
+
+      d.onSubmit("hello");
+      results[1]!.resolve(okResult);
+      await flushActions();
+      expect(sent).toEqual(["hello", "hello"]);
+      expect(ctx.dialog).toBeNull();
+      expect(notices.at(-1)).toBe("Sent to agent-1");
+    });
+
+    test("remote: open while it looks for attachments, closed once pending, and back with the draft when it then fails", async () => {
+      const { ctx, dialogs, notices } = makeMockCtx();
+      const row = remoteRow();
+      ctx.remoteSelection = row;
+      const calls = scriptRemoteSends(ctx);
+      handleSend(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      typeDraft(d, "hello");
+      d.onSubmit("hello");
+      expect(calls.map(call => [call.remote, call.text])).toEqual([[row, "hello"]]);
+      expect(d.inFlight).toBe(true);
+      expect(ctx.dialog).toBe(d);
+      d.onSubmit("hello");
+      expect(calls).toHaveLength(1);
+
+      calls[0]!.hooks.onPending!();
+      expect(ctx.dialog).toBeNull();
+      calls[0]!.settle(false);
+      await waitFor(() => ctx.dialog === d, { message: "the dialog to come back" });
+      expect(d.inFlight).toBe(false);
+      expect(d.onCancelInFlight).toBeUndefined();
+      expect(d.buffer.getText()).toBe("hello");
+      // The remote send shows its own notices; the dialog adds none.
+      expect(notices).toEqual([]);
+    });
+
+    test("remote: a failure before pending keeps the open dialog, and one after pending leaves a dialog opened meanwhile", async () => {
+      const { ctx, dialogs } = makeMockCtx();
+      ctx.remoteSelection = remoteRow();
+      const calls = scriptRemoteSends(ctx);
+      handleSend(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      d.onSubmit("hello");
+      calls[0]!.settle(false);
+      await waitFor(() => !d.inFlight);
+      expect(ctx.dialog).toBe(d);
+
+      d.onSubmit("hello");
+      calls[1]!.hooks.onPending!();
+      const help = helpDialog();
+      ctx.showDialog(help);
+      calls[1]!.settle(false);
+      await waitFor(() => !d.inFlight);
+      await Bun.sleep(0);
+      expect(ctx.dialog).toBe(help);
+    });
+
+    test("remote: accepted after pending, it closes nothing, so a dialog opened meanwhile stays", async () => {
+      const { ctx, dialogs } = makeMockCtx();
+      ctx.remoteSelection = remoteRow();
+      const calls = scriptRemoteSends(ctx);
+      handleSend(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      d.onSubmit("hello");
+      calls[0]!.hooks.onPending!();
+      const help = helpDialog();
+      ctx.showDialog(help);
+      calls[0]!.settle(true);
+      await waitFor(() => !d.inFlight);
+      await Bun.sleep(0);
+      expect(ctx.dialog).toBe(help);
+    });
+
+    test("remote: Esc cancels until the request is written, then the dialog waits for the peer and Esc cannot cancel", async () => {
+      const { ctx, dialogs, notices } = makeMockCtx();
+      ctx.remoteSelection = remoteRow();
+      const calls = scriptRemoteSends(ctx);
+      handleSend(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      typeDraft(d, "hello");
+      d.onSubmit("hello");
+      d.onCancelInFlight!();
+      expect(calls[0]!.controller.signal.aborted).toBe(true);
+      expect(calls[0]!.controller.signal.reason).toEqual(new Error("Send cancelled"));
+      await waitFor(() => !d.inFlight);
+      expect(ctx.dialog).toBe(d);
+      expect(d.buffer.getText()).toBe("hello");
+
+      d.onSubmit("hello");
+      calls[1]!.hooks.onPending!();
+      calls[1]!.hooks.onSent!();
+      expect(d.inFlightNote).toBe("Waiting for Laptop B to confirm…");
+      d.onCancelInFlight!();
+      expect(calls[1]!.controller.signal.aborted).toBe(false);
+      expect(notices).toEqual(["Cannot cancel: waiting for Laptop B to confirm"]);
+      calls[1]!.settle(true);
+      await waitFor(() => !d.inFlight);
+      expect(d.inFlightNote).toBeUndefined();
+      expect(d.onCancelInFlight).toBeUndefined();
+      expect(ctx.dialog).toBeNull();
+    });
+  });
+
+  describe("the answer flow", () => {
+    let repoDir: string;
+    beforeEach(async () => {
+      repoDir = await mkdtemp(join(tmpdir(), "aa-shared-answer-"));
+      await mkdir(join(repoDir, ".itsybitsy"), { recursive: true });
+    });
+    afterEach(async () => {
+      await rm(repoDir, { recursive: true, force: true });
+    });
+
+    const questionsFile = () => join(repoDir, ".itsybitsy", "user-questions.json");
+    const writeQuestion = () => Bun.write(questionsFile(), JSON.stringify({
+      questions: [{ id: "q1", agent: "agent-1", question: "?", status: "pending", timestamp: "2026-01-01T00:00:00Z" }],
+    }));
+    const questionStatus = async () => (await Bun.file(questionsFile()).json()).questions[0].status;
+
+    function localQuestion() {
+      const agent = makeAgent({ id: "agent-1", repoPath: repoDir });
+      const question: PendingQuestion = { id: "q1", agent: "agent-1", question: "?", timestamp: "2026-01-01T00:00:00Z", status: "pending", repoPath: repoDir };
+      return makeMockCtx({ agent, flatList: [makeFlatAgent(agent)], questions: [question] });
+    }
+
+    /** A paired machine's question, with its agent row in the tree and a recording acknowledge. */
+    function peerQuestion() {
+      const question: PendingQuestion = {
+        id: "q-peer", agent: "worker-abc", question: "?", timestamp: "2026-01-01T00:00:00Z", status: "pending",
+        repoPath: "/remote/itsybitsy", peer: { id: "peer-b", name: "Laptop B", repo: "itsybitsy" },
+      };
+      const mock = makeMockCtx({ questions: [question] });
+      const row = remoteRow();
+      mock.ctx.agentTree.remoteAgentRow = (peerId, repo, id) => peerId === "peer-b" && repo === "itsybitsy" && id === "worker-abc" ? row : null;
+      const acks: Array<[NonNullable<PendingQuestion["peer"]>, string]> = [];
+      const ackFailures: string[] = [];
+      mock.ctx.acknowledgePeerQuestion = async (peer, id) => {
+        acks.push([peer, id]);
+        const failure = ackFailures.shift();
+        if (failure) throw new Error(failure);
+      };
+      return { ...mock, row, acks, ackFailures, calls: scriptRemoteSends(mock.ctx) };
+    }
+
+    test("an empty answer closes a local and a peer question's dialog alike with Answer cancelled", () => {
+      for (const { ctx, dialogs, notices } of [localQuestion(), peerQuestion()]) {
+        handleAnswerQuestion(ctx);
+        assertDialog(dialogs[0]!, "textarea").onSubmit("   ");
+        expect(ctx.dialog).toBeNull();
+        expect(notices).toEqual(["Answer cancelled"]);
+      }
+    });
+
+    test("local: frozen while in flight; a failed send keeps the draft and acknowledges nothing; then answers, acknowledges and closes", async () => {
+      await writeQuestion();
+      const results = [Promise.withResolvers<typeof okResult>(), Promise.withResolvers<typeof okResult>()];
+      let sends = 0;
+      setStagedSenderForTests(async () => results[sends++]!.promise);
+      const { ctx, dialogs, notices, flushActions } = localQuestion();
+      handleAnswerQuestion(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      expect(d.prompt).toBe("Answer agent-1's question:");
+      typeDraft(d, "yes");
+      d.onSubmit("yes");
+      expect(d.inFlight).toBe(true);
+      expect(d.onCancelInFlight).toBeUndefined();
+      d.onSubmit("yes");
+      expect(sends).toBe(1);
+      results[0]!.resolve(failResult);
+      await flushActions();
+      expect(d.inFlight).toBe(false);
+      expect(ctx.dialog).toBe(d);
+      expect(d.buffer.getText()).toBe("yes");
+      expect(notices).toEqual(["Send failed: cannot stage attachment /tmp/missing.png"]);
+      expect(await questionStatus()).toBe("pending");
+
+      d.onSubmit("yes");
+      results[1]!.resolve(okResult);
+      await flushActions();
+      expect(await questionStatus()).toBe("acknowledged");
+      expect(ctx.dialog).toBeNull();
+      expect(notices.at(-1)).toBe("Answered agent-1");
+    });
+
+    test("local: a failed acknowledge keeps the dialog with its reason, and the retry only acknowledges", async () => {
+      let sends = 0;
+      setStagedSenderForTests(async () => { sends++; return okResult; });
+      const { ctx, dialogs, notices, flushActions } = localQuestion();
+      handleAnswerQuestion(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      d.onSubmit("yes");
+      await flushActions();
+      expect(sends).toBe(1);
+      expect(ctx.dialog).toBe(d);
+      expect(notices).toEqual(["Answered agent-1, but acknowledge failed: No questions file found"]);
+
+      await writeQuestion();
+      d.onSubmit("yes");
+      await flushActions();
+      expect(sends).toBe(1);
+      expect(await questionStatus()).toBe("acknowledged");
+      expect(ctx.dialog).toBeNull();
+      expect(notices.at(-1)).toBe("Answered agent-1");
+    });
+
+    /** A file outside the question's repo for a draft to name, its staged copies kept in the same folder. */
+    async function withAttachableFile(run: (file: string) => Promise<void>) {
+      const fileDir = await mkdtemp(join(process.cwd(), ".test-aa-answer-"));
+      const restoreTemp = useAttachmentTemp(fileDir);
+      try {
+        const file = join(fileDir, "notes.txt");
+        await Bun.write(file, "notes");
+        await run(file);
+      } finally {
+        restoreTemp();
+        await rm(fileDir, { recursive: true, force: true });
+      }
+    }
+
+    /** After a submit: the local path dialog, once it opens (or null if the flow settled without it). */
+    async function pathDialogAfterSubmit(ctx: ActionCtx, d: { inFlight?: boolean }) {
+      await waitFor(() => ctx.dialog?.type === "multi-select" || !d.inFlight, { message: "the path dialog or the end of the flow", timeoutMs: WAIT_MS });
+      return ctx.dialog?.type === "multi-select" ? ctx.dialog : null;
+    }
+
+    test("local: a retry whose draft now names a file opens the path dialog; cancelling it acknowledges nothing, and the answer is never resent", async () => {
+      await withAttachableFile(async (file) => {
+        let sends = 0;
+        setStagedSenderForTests(async () => { sends++; return okResult; });
+        const { ctx, dialogs, notices, flushActions } = localQuestion();
+        handleAnswerQuestion(ctx);
+        const d = assertDialog(dialogs[0]!, "textarea");
+        d.onSubmit("yes");
+        await flushActions();
+        expect(sends).toBe(1);
+        expect(ctx.dialog).toBe(d);
+        expect(notices).toEqual(["Answered agent-1, but acknowledge failed: No questions file found"]);
+
+        // The draft is edited to name a file; an acknowledge would now succeed.
+        await writeQuestion();
+        const edited = `Read ${file}`;
+        d.onSubmit(edited);
+        const picker = assertDialog(await pathDialogAfterSubmit(ctx, d), "multi-select");
+        expect(picker.prompt).toBe("Copy paths to /tmp:");
+        expect(picker.items).toEqual([file]);
+        picker.onCancel!();
+        await flushActions();
+        expect(notices.at(-1)).toBe("Answer cancelled");
+        expect(await questionStatus()).toBe("pending");
+
+        d.onSubmit(edited);
+        await assertDialog(await pathDialogAfterSubmit(ctx, d), "multi-select").onSubmit([0]);
+        await flushActions();
+        expect(sends).toBe(1);
+        expect(await questionStatus()).toBe("acknowledged");
+        expect(notices.at(-1)).toBe("Answered agent-1");
+      });
+    });
+
+    // Plan Phase 5's one deliberate notice change: a thrown local acknowledge
+    // was `Failed to copy attachments: <reason>` after a confirmed path dialog
+    // (and `Error: …` without one); it now reads as a failed acknowledge.
+    test.skipIf(process.getuid?.() === 0)("local: an acknowledge that throws after the path dialog is confirmed reads as a failed acknowledge, for the retry too", async () => {
+      await withAttachableFile(async (file) => {
+        await writeQuestion();
+        // Readable, so the question is found, but not writable: acknowledgeQuestion's write throws.
+        await chmod(questionsFile(), 0o444);
+        let sends = 0;
+        setStagedSenderForTests(async () => { sends++; return okResult; });
+        const { ctx, dialogs, notices, flushActions } = localQuestion();
+        handleAnswerQuestion(ctx);
+        const d = assertDialog(dialogs[0]!, "textarea");
+        const answer = `See ${file}`;
+        const submitConfirmingPaths = async () => {
+          d.onSubmit(answer);
+          await assertDialog(await pathDialogAfterSubmit(ctx, d), "multi-select").onSubmit([0]);
+          await flushActions();
+        };
+
+        await submitConfirmingPaths();
+        expect(sends).toBe(1);
+        const failed = notices.at(-1)!;
+        expect(failed).toStartWith("Answered agent-1, but acknowledge failed: ");
+        expect(failed).toContain("EACCES");
+        expect(await questionStatus()).toBe("pending");
+
+        await submitConfirmingPaths();
+        expect(sends).toBe(1);
+        expect(notices.at(-1)).toBe(failed);
+
+        await chmod(questionsFile(), 0o644);
+        await submitConfirmingPaths();
+        expect(sends).toBe(1);
+        expect(await questionStatus()).toBe("acknowledged");
+        expect(notices.at(-1)).toBe("Answered agent-1");
+        expect(notices.filter((n) => n.startsWith("Failed to copy attachments") || n.startsWith("Error:"))).toEqual([]);
+      });
+    });
+
+    test("peer: Esc cancels the answer until it is written; a failed send keeps the draft and acknowledges nothing", async () => {
+      const { ctx, dialogs, notices, row, calls, acks, flushActions } = peerQuestion();
+      handleAnswerQuestion(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      expect(d.prompt).toBe("Answer Laptop B/worker-abc's question:");
+      typeDraft(d, "yes");
+      d.onSubmit("yes");
+      expect(calls.map(call => [call.remote, call.text])).toEqual([[row, "yes"]]);
+      expect(d.inFlight).toBe(true);
+      d.onSubmit("yes");
+      expect(calls).toHaveLength(1);
+      // The answer dialog stays frozen while the send is pending.
+      calls[0]!.hooks.onPending!();
+      expect(ctx.dialog).toBe(d);
+      d.onCancelInFlight!();
+      expect(calls[0]!.controller.signal.aborted).toBe(true);
+      await flushActions();
+      expect(d.inFlight).toBe(false);
+      expect(d.onCancelInFlight).toBeUndefined();
+      expect(ctx.dialog).toBe(d);
+      expect(d.buffer.getText()).toBe("yes");
+      expect(acks).toEqual([]);
+
+      d.onSubmit("yes");
+      calls[1]!.settle(false);
+      await flushActions();
+      expect(ctx.dialog).toBe(d);
+      expect(acks).toEqual([]);
+      expect(notices).toEqual([]);
+    });
+
+    test("peer: once written it waits for the peer and cannot be cancelled; accepted, it is acknowledged there and never resent", async () => {
+      const { ctx, dialogs, notices, calls, acks, ackFailures, flushActions } = peerQuestion();
+      handleAnswerQuestion(ctx);
+      const d = assertDialog(dialogs[0]!, "textarea");
+      d.onSubmit("yes");
+      calls[0]!.hooks.onSent!();
+      expect(d.inFlightNote).toBe("Waiting for Laptop B to confirm…");
+      d.onCancelInFlight!();
+      expect(calls[0]!.controller.signal.aborted).toBe(false);
+      expect(notices).toEqual(["Cannot cancel: waiting for Laptop B to confirm"]);
+
+      ackFailures.push("Laptop B is disconnected");
+      calls[0]!.settle(true);
+      await flushActions();
+      expect(d.inFlight).toBe(false);
+      expect(d.inFlightNote).toBeUndefined();
+      expect(d.onCancelInFlight).toBeUndefined();
+      expect(ctx.dialog).toBe(d);
+      expect(notices.at(-1)).toBe("Answered Laptop B/worker-abc, but acknowledge failed: Laptop B is disconnected");
+
+      // A resend would start at once, and wait on a send nobody settles: check before waiting.
+      d.onSubmit("yes");
+      expect(calls).toHaveLength(1);
+      await flushActions();
+      expect(acks).toEqual([[{ id: "peer-b", name: "Laptop B", repo: "itsybitsy" }, "q-peer"], [{ id: "peer-b", name: "Laptop B", repo: "itsybitsy" }, "q-peer"]]);
+      expect(ctx.dialog).toBeNull();
+      expect(notices.at(-1)).toBe("Answered Laptop B/worker-abc");
+    });
+
+    test("an asker missing from the tree opens no dialog, local or peer", () => {
+      const local = makeMockCtx({ questions: [{ id: "q1", agent: "agent-1", question: "?", timestamp: "2026-01-01T00:00:00Z", status: "pending", repoPath: repoDir }] });
+      handleAnswerQuestion(local.ctx);
+      expect(local.dialogs).toEqual([]);
+      expect(local.notices).toEqual(["Agent agent-1 not found"]);
+
+      const peer = peerQuestion();
+      peer.ctx.agentTree.remoteAgentRow = () => null;
+      handleAnswerQuestion(peer.ctx);
+      expect(peer.dialogs).toEqual([]);
+      expect(peer.notices).toEqual(["Agent Laptop B/worker-abc not found"]);
+    });
+
+    test("A acknowledges a local and a peer question through the same acknowledge, with the same notices", async () => {
+      const local = localQuestion();
+      handleAcknowledgeQuestion(local.ctx);
+      await local.flushActions();
+      expect(local.notices).toEqual(["Acknowledge failed: No questions file found"]);
+      await writeQuestion();
+      handleAcknowledgeQuestion(local.ctx);
+      await local.flushActions();
+      expect(local.notices.at(-1)).toBe("Acknowledged q1");
+      expect(await questionStatus()).toBe("acknowledged");
+
+      const peer = peerQuestion();
+      peer.ackFailures.push("Laptop B is disconnected");
+      handleAcknowledgeQuestion(peer.ctx);
+      await peer.flushActions();
+      expect(peer.notices).toEqual(["Acknowledge failed: Laptop B is disconnected"]);
+      handleAcknowledgeQuestion(peer.ctx);
+      await peer.flushActions();
+      expect(peer.notices.at(-1)).toBe("Acknowledged q-peer");
+      expect(peer.acks.map(([, id]) => id)).toEqual(["q-peer", "q-peer"]);
+      expect(peer.calls).toEqual([]);
+    });
   });
 });

@@ -14,13 +14,29 @@
  * All subprocess calls go through `gitStatusSpawnCtx` so tests can inject a
  * fake runner. The global `bun test` preload (test-preload.ts) replaces its
  * reset baseline with the safe no-op stub, so a dashboard test that reaches
- * this probe never launches a real `git`.
+ * this probe never launches a real `git`. A paired machine's `agent-probe`
+ * read (SPEC §20.4) runs the same commands through its own bounded runner,
+ * passed as each probe's `run`.
  */
 
+import type { GitStatusProbe } from "./agent-probe";
 import { SpawnContext } from "./types";
 
 /** Injectable spawn context for the git status probe. */
 export const gitStatusSpawnCtx = new SpawnContext();
+
+/** Runs one probe command: its whole stdout, stderr and exit code. */
+export type GitStatusRunner = (cmd: string[]) => Promise<{ stdout: string; stderr: string; exitCode: number }>;
+
+/** The default runner: each command through {@link gitStatusSpawnCtx}, as it is set when the command runs. */
+const runGitStatus: GitStatusRunner = cmd => gitStatusSpawnCtx.run(cmd);
+
+/**
+ * How often the dashboard probes the selected agent's Git Status (SPEC §11.4),
+ * and polls a selected remote agent's lights, Git Status and Paths (`agent-probe`,
+ * SPEC §20.5) while its info panel shows it.
+ */
+export const GIT_STATUS_PROBE_MS = 3000;
 
 /**
  * Result of a cleanliness probe. `null` means "unknown": the path is not a git
@@ -30,9 +46,9 @@ export const gitStatusSpawnCtx = new SpawnContext();
 export type WorktreeCleanliness = "clean" | "dirty" | null;
 
 /** Resolve the worktree's current HEAD, including detached HEAD; omit unavailable HEADs. */
-export async function getWorktreeHead(cwd: string): Promise<string | null> {
+export async function getWorktreeHead(cwd: string, run: GitStatusRunner = runGitStatus): Promise<string | null> {
   try {
-    const { stdout, exitCode } = await gitStatusSpawnCtx.run([
+    const { stdout, exitCode } = await run([
       "git", "-C", cwd, "rev-parse", "--short", "HEAD",
     ]);
     const hash = stdout.trim();
@@ -47,9 +63,9 @@ export async function getWorktreeHead(cwd: string): Promise<string | null> {
  * `parentBranch` — the commits HEAD has that the parent does not. `null` when
  * git fails, e.g. the parent branch no longer exists.
  */
-export async function getCommitsSinceParent(cwd: string, parentBranch: string): Promise<number | null> {
+export async function getCommitsSinceParent(cwd: string, parentBranch: string, run: GitStatusRunner = runGitStatus): Promise<number | null> {
   try {
-    const { stdout, exitCode } = await gitStatusSpawnCtx.run([
+    const { stdout, exitCode } = await run([
       "git", "-C", cwd, "rev-list", "--count", `${parentBranch}..HEAD`,
     ]);
     const count = stdout.trim();
@@ -64,9 +80,9 @@ export async function getCommitsSinceParent(cwd: string, parentBranch: string): 
  * archived agent whose worktree is gone), a non-git directory, or a failing
  * `git` all resolve to `null`.
  */
-export async function checkWorktreeCleanliness(cwd: string): Promise<WorktreeCleanliness> {
+export async function checkWorktreeCleanliness(cwd: string, run: GitStatusRunner = runGitStatus): Promise<WorktreeCleanliness> {
   try {
-    const { stdout, exitCode } = await gitStatusSpawnCtx.run([
+    const { stdout, exitCode } = await run([
       "git", "-C", cwd, "--no-optional-locks", "status", "--porcelain",
     ]);
     if (exitCode !== 0) return null;
@@ -74,4 +90,20 @@ export async function checkWorktreeCleanliness(cwd: string): Promise<WorktreeCle
   } catch {
     return null;
   }
+}
+
+/**
+ * The Git Status line of the worktree at `worktreePath` (SPEC §11.4): its
+ * cleanliness, its short HEAD hash and its commits since `parentBranch`,
+ * the three commands run at once through `run`. Never throws: each field a
+ * command could not give is null.
+ */
+export async function probeWorktreeGitStatus(worktreePath: string, parentBranch: string,
+  run: GitStatusRunner = runGitStatus): Promise<GitStatusProbe> {
+  const [cleanliness, head, commits] = await Promise.all([
+    checkWorktreeCleanliness(worktreePath, run),
+    getWorktreeHead(worktreePath, run),
+    getCommitsSinceParent(worktreePath, parentBranch, run),
+  ]);
+  return { cleanliness, head, commits };
 }

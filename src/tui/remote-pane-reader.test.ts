@@ -1,7 +1,8 @@
 import { test, expect, describe, mock } from "bun:test";
 import type { PeerLogReply } from "../peers/agent-reads";
+import { PeerBusyReply } from "../peers/peer-link";
 import { PaneReadSkipped, type PaneMode } from "./pane-manager";
-import { RemotePaneReaders, type RemotePaneReads } from "./remote-pane-reader";
+import { PaneReadBusy, RemotePaneReaders, type RemotePaneReads } from "./remote-pane-reader";
 
 const PEER = "0b".repeat(32);
 const target = (id: string) => ({ key: `${PEER}/app/${id}`, peerId: PEER, repo: "app", id });
@@ -54,6 +55,22 @@ describe("RemotePaneReaders", () => {
     expect(String(failure)).toBe("Error: Machine is disconnected");
     const none = await new RemotePaneReaders(() => null, () => true).reader(target("worker")).status().catch((err: unknown) => String(err));
     expect(none).toBe("Error: Remote reads are unavailable");
+  });
+
+  test("a read the agent's machine refused as busy rejects as skipped, not failed: every read and the prompt", async () => {
+    const busy = mock(async (): Promise<never> => { throw new PeerBusyReply("busy, try again"); });
+    const reads = fakeReads({ fetchAgentDiffText: busy, fetchAgentStatus: busy, fetchAgentLog: busy, fetchAgentDenials: busy, fetchAgentPrompt: busy });
+    const readers = new RemotePaneReaders(() => reads, () => true);
+    const reader = readers.reader(target("worker"));
+    const window = { rows: 5, scrollOffset: 0, bufferRows: 10 };
+    const all = [reader.diff(), reader.status(), reader.fileSize("AGENT LOG"), reader.readWindow("WATCHDOG LOG", window),
+      reader.denialsLogSize(), reader.denials(), readers.prompt(target("worker"))];
+    for (const read of all) {
+      const err = await read.catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PaneReadBusy);
+      expect(err).toBeInstanceOf(PaneReadSkipped);
+    }
+    expect(busy).toHaveBeenCalledTimes(7);
   });
 
   test("each request is checked against the mode it serves as it starts, also after waiting; one the check stops is not sent and rejects as skipped", async () => {

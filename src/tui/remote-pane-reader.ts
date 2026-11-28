@@ -9,7 +9,7 @@
 
 import type { LogWindow } from "../agents";
 import type { PeerLogFile, PeerLogWindow } from "../peers/agent-reads";
-import { cleanRemoteText } from "../peers/peer-link";
+import { cleanRemoteText, PeerBusyReply } from "../peers/peer-link";
 import { PaneReadSkipped, type PaneMode, type PaneReader, type TailLogMode } from "./pane-manager";
 import type { PeersDialogService } from "./peers-dialog";
 import type { RemotePromptTarget } from "./remote-prompt";
@@ -31,6 +31,20 @@ const PEER_LOG_FILE: Readonly<Record<TailLogMode, PeerLogFile>> = {
   "PROXY LOG": "proxy-log",
 };
 
+/**
+ * A request the agent's machine refused as busy (`busy, try again`, SPEC
+ * §20.4 "Agent right-pane reads"): nothing was read there. It is skipped like
+ * one this reader did not start, so the loaders show no error, cache nothing
+ * and read again at the mode's next load.
+ */
+export class PaneReadBusy extends PaneReadSkipped {
+  constructor() {
+    super();
+    this.name = "PaneReadBusy";
+    this.message = "busy, try again";
+  }
+}
+
 /** A peer's window as `readAgentFileWindow` returns one: its null `fileState` is unset. */
 function logWindow(window: PeerLogWindow): LogWindow {
   const { fileState, ...rest } = window;
@@ -42,7 +56,8 @@ function logWindow(window: PeerLogWindow): LogWindow {
  * a read that arrives while another for the same agent is outstanding waits
  * for it to settle. Each request serves one mode and checks `canStart` as it
  * starts, also after waiting: one it stops is not sent and rejects with
- * {@link PaneReadSkipped}. A failure is rethrown as a plain `Error` carrying
+ * {@link PaneReadSkipped}, and one the agent's machine refused as busy
+ * rejects with {@link PaneReadBusy}. Any other failure is rethrown as a plain `Error` carrying
  * the reason, cleaned like other peer text, so the loaders show it as they
  * show a local error.
  */
@@ -99,6 +114,7 @@ export class RemotePaneReaders {
     // With nothing outstanding the request goes out at once.
     const result = (previous ? previous.then(start) : (async () => start())()).catch((err: unknown) => {
       if (err instanceof PaneReadSkipped) throw err;
+      if (err instanceof PeerBusyReply) throw new PaneReadBusy();
       throw new Error(cleanRemoteText(err instanceof Error ? err.message : String(err)));
     });
     const settled = result.then(() => {}, () => {});

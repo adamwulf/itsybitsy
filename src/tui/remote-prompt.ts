@@ -16,8 +16,9 @@ export const REMOTE_PROMPT_REFRESH_MS = 5_000;
  * failed read keeps it. `show` receives the lines for `key`; the dashboard
  * drops them when that agent is no longer selected. The dashboard's `fetch`
  * is the agent's right-pane queue (RemotePaneReaders.prompt), which may skip
- * a read whose pane is hidden by the time it starts ({@link PaneReadSkipped}):
- * that read shows nothing and keeps the cache.
+ * a read whose pane is hidden by the time it starts, or one the agent's
+ * machine refused as busy ({@link PaneReadSkipped}): that read shows nothing
+ * and keeps the cache, and the next tick reads again.
  */
 export class RemotePrompt {
   private readonly cache = new Map<string, string[]>();

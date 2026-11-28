@@ -36,7 +36,7 @@ import { setLayoutPath, loadLayout, flushPendingSave, cancelPendingSave } from "
 import type { PeersDialogService } from "./peers-dialog";
 import type { PeerServiceView } from "../peers/service";
 import { parsePairTarget, type PairStage } from "../peers/pairing";
-import { PeerErrorReply, SEND_UNKNOWN, type RemoteAgent, type RemoteQuestion } from "../peers/peer-link";
+import { PeerBusyReply, PeerErrorReply, SEND_UNKNOWN, type RemoteAgent, type RemoteQuestion } from "../peers/peer-link";
 import type { SendHeader } from "../peers/send-frame";
 import type { RemotePermissionOutcome } from "../peers/remote-permissions";
 import type { RemoteLifecycleOutcome } from "../peers/remote-lifecycle";
@@ -12325,6 +12325,82 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.handleInput("g");
       await waitFor(() => dashboard.rightPane.statusContent !== null);
       expect(dashboard.rightPane.statusContent).toEqual(["Error loading status: Error: Machine is disconnected"]);
+    });
+
+    test("a read the agent's machine refuses as busy shows no error and caches nothing: DIFF and STATUS stay loading, a log and DENIALS keep what they show, and the next load reads and shows it", async () => {
+      const { dashboard, service, local } = setupModes();
+      await waitFor(() => right(dashboard) === "agent-log of worker-abc");
+      const busy = async (): Promise<never> => {
+        throw new PeerBusyReply("busy, try again");
+      };
+      const noError = () => {
+        expect(screen(dashboard)).not.toContain("busy");
+        expect(screen(dashboard)).not.toContain("Error loading");
+      };
+      // DIFF and STATUS: `Loading …`, nothing cached, and the next watcher update reads.
+      for (const [key, fetch, loading, shown] of [
+        ["d", service.fetchAgentDiffText, "Loading diff...", "+added by worker-abc"],
+        ["g", service.fetchAgentStatus, "Loading status...", "worker-abc ok"],
+      ] as const) {
+        fetch.mockImplementationOnce(busy);
+        dashboard.handleInput(key);
+        await waitFor(() => fetch.mock.calls.length === 1);
+        await settle();
+        expect(screen(dashboard)).toContain(loading);
+        noError();
+        watcherUpdate(dashboard, local);
+        await waitFor(() => screen(dashboard).includes(shown), { message: `${key}'s content after the busy read` });
+        expect(fetch).toHaveBeenCalledTimes(2);
+      }
+      expect(dashboard.rightPane.diffContent).not.toBeNull();
+
+      // A log: a busy first read shows `Loading …`; once it shows, a busy read keeps its lines; each next update reads.
+      service.fetchAgentLog.mockClear();
+      service.fetchAgentLog.mockImplementationOnce(busy);
+      dashboard.jumpToMode("WATCHDOG LOG");
+      await settle();
+      expect(right(dashboard)).toBe("Loading watchdog.log...");
+      expect(dashboard.rightPane.tailLogFailures.has("WATCHDOG LOG")).toBe(false);
+      watcherUpdate(dashboard, local);
+      await waitFor(() => right(dashboard) === "watchdog-log of worker-abc");
+      service.fetchAgentLog.mockImplementationOnce(busy);
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(right(dashboard)).toBe("watchdog-log of worker-abc");
+      expect(dashboard.rightPane.tailLogFailures.has("WATCHDOG LOG")).toBe(false);
+      const before = logReads(service).length;
+      watcherUpdate(dashboard, local);
+      await settle();
+      expect(logReads(service).length).toBe(before + 1);
+
+      // DENIALS: the same, with no error list.
+      service.fetchAgentDenials.mockImplementation(async () => ({ total: 1, alerts: 0, denials: [denial(1)] }));
+      service.fetchAgentDenials.mockImplementationOnce(busy);
+      dashboard.jumpToMode("DENIALS");
+      await waitFor(() => service.fetchAgentDenials.mock.calls.length === 1);
+      await settle();
+      expect(screen(dashboard)).toContain("Loading denials...");
+      expect(dashboard.rightPane.denialsError).toBeNull();
+      noError();
+      watcherUpdate(dashboard, local);
+      await waitFor(() => screen(dashboard).includes("1 denial(s)"));
+      expect(service.fetchAgentDenials).toHaveBeenCalledTimes(2);
+
+      // INITIAL PROMPT: a busy read shows nothing, and the next refresh tick reads and shows the prompt.
+      const ticks: (() => void)[] = [];
+      (dashboard as any).remotePrompt.every = (_ms: number, tick: () => void) => {
+        ticks.push(tick);
+        return () => {};
+      };
+      service.fetchAgentPrompt.mockImplementationOnce(busy);
+      dashboard.jumpToMode("INITIAL PROMPT");
+      await waitFor(() => service.fetchAgentPrompt.mock.calls.length === 1);
+      await settle();
+      expect(right(dashboard)).toBe("Loading prompt.txt...");
+      expect(ticks).toHaveLength(1);
+      ticks[0]!();
+      await waitFor(() => right(dashboard) === "Prompt: Prompt for worker-abc second line");
+      expect(service.fetchAgentPrompt).toHaveBeenCalledTimes(2);
     });
 
     test("a read that fails on the agent's machine, answered with an error reply, keeps a populated log and DENIALS, and shows the reply's reason in red in an empty one", async () => {

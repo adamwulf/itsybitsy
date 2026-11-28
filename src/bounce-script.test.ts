@@ -19,7 +19,7 @@ const DEADLINE_MS = 15_000;
  *  the deadline (whole group) rather than by bun (which skips cleanup). */
 const TEST_TIMEOUT_MS = 30_000;
 
-interface RunResult { exitCode: number | null; signalCode: string | null; stdout: string; stderr: string }
+interface RunResult { pid: number; exitCode: number | null; signalCode: string | null; stdout: string; stderr: string }
 
 /**
  * Start argv as the leader of a new process group; bash, the stand-in ib and
@@ -40,7 +40,7 @@ function startGroup(argv: string[], env: Record<string, string>, cwd: string): {
       // The pipes close only when tee, which bounce.sh starts per launch, is done too.
       const [stdout, stderr] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]);
       await child.exited;
-      return { exitCode: child.exitCode, signalCode: child.signalCode, stdout, stderr };
+      return { pid: child.pid, exitCode: child.exitCode, signalCode: child.signalCode, stdout, stderr };
     } finally {
       settled = true;
       clearTimeout(deadline);
@@ -101,7 +101,7 @@ describe("bounce.sh loop", () => {
     await copyFile(BOUNCE, join(checkout, "bounce.sh"));
     await writeFile(join(checkout, "build.sh"), "#!/bin/bash\nexit 0\n");
     // The stand-in ib: `pull` succeeds; each `watch` launch is numbered,
-    // records its parent's command line, writes to stderr and ends as below.
+    // records its parent's PID, writes to stderr and ends as below.
     // The third asks bounce.sh itself to stop, ending the loop.
     await writeFile(join(checkout, "ib"), `#!/bin/bash
 dir="$(dirname "$0")"
@@ -110,7 +110,7 @@ case "$1" in
   watch)
     n=$(( $(cat "$dir/launches" 2>/dev/null || echo 0) + 1 ))
     echo "$n" > "$dir/launches"
-    ps -o command= -p "$PPID" > "$dir/parent-$n"
+    echo "$PPID" > "$dir/parent-$n"
     echo "fake ib watch stderr, launch $n" >&2
     case "$n" in
       1) kill -KILL $$ ;;
@@ -136,16 +136,17 @@ esac
     await mkdir(join(home, ".itsybitsy"));
     await writeFile(stderrLog, "x".repeat(STDERR_LOG_MAX_BYTES + 1));
 
-    const result = await run(["/bin/bash", join(checkout, "bounce.sh")], env, root);
+    const command = ["/bin/bash", join(checkout, "bounce.sh")];
+    const result = await run(command, env, root);
 
     // The loop ran until the third launch stopped it.
     expect(result.signalCode).toBe("SIGTERM");
     expect(readFileSync(join(checkout, "launches"), "utf8").trim()).toBe("3");
-    // Every launch is still a direct child of bounce.sh: its parent passes
-    // the check `ib bounce` makes.
+    // Every launch reports the PID of the bounce.sh process the harness started.
+    expect(isBounceScriptProcess(command.join(" "))).toBe(true);
     for (const n of [1, 2, 3]) {
       const parent = readFileSync(join(checkout, `parent-${n}`), "utf8").trim();
-      expect(isBounceScriptProcess(parent)).toBe(true);
+      expect(parent).toBe(String(result.pid));
     }
 
     const watchLog = readFileSync(join(home, ".itsybitsy", "watch.log"), "utf8");
@@ -234,8 +235,9 @@ esac
   test("writes the exit line where IB_WATCH_LOG_PATH points, as ib watch does", async () => {
     const redirected = join(root, "elsewhere", "watch.log");
 
-    await run(["/bin/bash", join(checkout, "bounce.sh")], { ...env, IB_WATCH_LOG_PATH: redirected }, root);
+    const result = await run(["/bin/bash", join(checkout, "bounce.sh")], { ...env, IB_WATCH_LOG_PATH: redirected }, root);
 
+    expect(result.signalCode).toBe("SIGTERM");
     expect(readFileSync(redirected, "utf8")).toContain("[bounce.sh] ib watch exited with status 137 (signal 9, SIGKILL)");
     expect(existsSync(join(home, ".itsybitsy", "watch.log"))).toBe(false);
   }, TEST_TIMEOUT_MS);

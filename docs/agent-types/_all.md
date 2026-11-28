@@ -117,11 +117,9 @@ sandbox:
     - (allow network-outbound (literal "/private/var/run/mDNSResponder"))
     - (allow network-outbound (remote unix-socket))
     - (allow mach-lookup (global-name "com.apple.FileCoordination"))
-    # Terminal programs allocate PTYs and send interrupt or shutdown signals to their children.
+    # Terminal programs allocate PTYs and signal their process groups during interrupt and shutdown.
     - (allow pseudo-tty)
-    - (allow signal (require-all (target children) (require-any (signal-number 2) (signal-number 9) (signal-number 15))))
-    # Killing a process group also reaches grandchildren that inherited this sandbox.
-    - (allow signal (require-all (target same-sandbox) (signal-number 9)))
+    - (allow signal (require-all (require-any (target children) (target same-sandbox)) (require-any (signal-number 2) (signal-number 9) (signal-number 15))))
     # Xcode workspace detection
     - (allow mach-lookup (global-name "com.apple.lsd.mapdb"))
     # iOS Simulator tests and Instruments profiling

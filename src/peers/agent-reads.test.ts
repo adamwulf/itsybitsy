@@ -27,7 +27,7 @@ import { runCmd, type SpawnFn, type SpawnResult } from "../types";
 import {
   isCollectorAlert, MAX_PEER_DENIALS, PEER_DENIALS_DEADLINE_MS, PEER_GIT_DEADLINE_MS, PEER_LOG_FILE_NAMES, PEER_LOG_FILES, PEER_LOG_WINDOW_LIMITS,
   PEER_PROBE_DEADLINE_MS, PEER_PROBE_OUTPUT_BYTES, readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentProbe, readAgentStatusText,
-  type AgentLogRead, type AgentTextRead, type GitReadBounds, type PeerDenials, type PeerLogFile, type PeerLogWindowRequest,
+  type AgentLogRead, type AgentTextRead, type DeadlineTimer, type GitReadBounds, type PeerDenials, type PeerLogFile, type PeerLogWindowRequest,
 } from "./agent-reads";
 import { irohAddonLoaderCtx } from "./iroh";
 import {
@@ -127,6 +127,33 @@ function alive(pid: number): boolean {
 
 /** The helper's pid, from its `pidFile`. */
 const helperPid = async (pidFile: string) => Number((await Bun.file(pidFile).text()).trim());
+
+/** Whether the helper has written its pid to `pidFile`. */
+const helperReady = async (pidFile: string) => await Bun.file(pidFile).exists() && (await Bun.file(pidFile).text()).trim() !== "";
+
+/**
+ * A read's deadline that only the test fires: `deadlineTimer` is the bounds'
+ * seam, and `fire()` fires every deadline armed and not yet cancelled. A test
+ * fires it once the read has reached the point it tests, so load can only
+ * make the test slower, never fire the deadline early.
+ */
+function testDeadline() {
+  const armed: { fire: () => void; over: boolean }[] = [];
+  const deadlineTimer: DeadlineTimer = (_ms, fire) => {
+    const deadline = { fire, over: false };
+    armed.push(deadline);
+    return () => { deadline.over = true; };
+  };
+  const fire = () => {
+    const due = armed.filter(deadline => !deadline.over);
+    if (due.length === 0) throw new Error("no read's deadline is armed");
+    for (const deadline of due) {
+      deadline.over = true;
+      deadline.fire();
+    }
+  };
+  return { deadlineTimer, fire };
+}
 
 describe("DIFF and STATUS over real git repos", () => {
   let root: string;
@@ -264,9 +291,14 @@ describe("DIFF and STATUS over real git repos", () => {
     "%s past the host deadline: the running git and the helper it started are killed and gone, nothing more runs, and the read is refused", async (op, sub, what) => {
       const pidFile = join(root, `${op}-deadline.pid`);
       const { spawn, spawned, procs } = standIn(sub, helperGit(pidFile, "sleep 60"));
-      const side = serve(boundedReaders({ deadlineMs: 300, maxBytes: PEER_MAX_REPLY_BYTES, spawn }));
+      const deadline = testDeadline();
+      const side = serve(boundedReaders({ deadlineMs: 300, maxBytes: PEER_MAX_REPLY_BYTES, spawn, deadlineTimer: deadline.deadlineTimer }));
       try {
-        expect(decode(await rawRequest(side.a, { op, repo: "app", id: "worker" }))).toEqual({ op: "error", reason: `${what} took longer than 0.3 s` });
+        const reply = rawRequest(side.a, { op, repo: "app", id: "worker" });
+        // The deadline passes once merge-base is done and git hangs in the command under test, its helper started.
+        await waitFor(async () => procs.length === 1 && await helperReady(pidFile), { message: "the stand-in git and its helper" });
+        deadline.fire();
+        expect(decode(await reply)).toEqual({ op: "error", reason: `${what} took longer than 0.3 s` });
         // Reaped before the reply went out: its exit is already known, and its helper is gone.
         expect(procs).toHaveLength(1);
         expect(procs[0]!.signalCode).toBe("SIGKILL");
@@ -277,16 +309,34 @@ describe("DIFF and STATUS over real git repos", () => {
       } finally { await side.close(); }
     });
 
+  test("without a deadline timer in its bounds, the host deadline is a real one of deadlineMs", async () => {
+    // merge-base, the first command, hangs: the refusal is the deadline's however late the read starts.
+    const { spawn, procs } = standIn("merge-base", ["sleep", "60"]);
+    const side = serve(boundedReaders({ deadlineMs: 300, maxBytes: PEER_MAX_REPLY_BYTES, spawn }));
+    try {
+      expect(decode(await rawRequest(side.a, { op: "agent-diff-text", repo: "app", id: "worker" }))).toEqual({ op: "error", reason: "Agent diff took longer than 0.3 s" });
+      expect(procs.every(proc => proc.signalCode === "SIGKILL")).toBe(true);
+    } finally { await side.close(); }
+  });
+
   test("a DIFF read refused at the host deadline frees its slot: the peer's next read is admitted and runs git again", async () => {
-    const { spawn, spawned } = standIn("diff", ["sleep", "60"]);
+    const { spawn, spawned, procs } = standIn("diff", ["sleep", "60"]);
     // One slot, so a slot the refused read kept would refuse the next read as busy.
     const slots = new RightPaneReadSlots(1, 1);
-    const side = serve({ ...boundedReaders({ deadlineMs: 300, maxBytes: PEER_MAX_REPLY_BYTES, spawn }), rightPaneReads: slots });
+    const deadline = testDeadline();
+    const side = serve({ ...boundedReaders({ deadlineMs: 300, maxBytes: PEER_MAX_REPLY_BYTES, spawn, deadlineTimer: deadline.deadlineTimer }), rightPaneReads: slots });
     try {
       const refused = { op: "error", reason: "Agent diff took longer than 0.3 s" };
-      expect(decode(await rawRequest(side.a, { op: "agent-diff-text", repo: "app", id: "worker" }))).toEqual(refused);
+      // Each read's deadline passes once its merge-base is done and its `git diff` hangs.
+      let reply = rawRequest(side.a, { op: "agent-diff-text", repo: "app", id: "worker" });
+      await waitFor(() => procs.length === 1, { message: "the first read's stand-in git diff" });
+      deadline.fire();
+      expect(decode(await reply)).toEqual(refused);
       await waitFor(() => slots.size === 0, { message: "the slot released" });
-      expect(decode(await rawRequest(side.a, { op: "agent-diff-text", repo: "app", id: "worker" }))).toEqual(refused);
+      reply = rawRequest(side.a, { op: "agent-diff-text", repo: "app", id: "worker" });
+      await waitFor(() => procs.length === 2, { message: "the second read's stand-in git diff" });
+      deadline.fire();
+      expect(decode(await reply)).toEqual(refused);
       expect(spawned.map(cmd => cmd[3])).toEqual(["merge-base", "diff", "merge-base", "diff"]);
     } finally { await side.close(); }
   });
@@ -352,10 +402,14 @@ describe("DIFF and STATUS over real git repos", () => {
     await Bun.write(hook, `#!/bin/sh\nsleep 60 &\necho $! > '${pidFile}'\nsleep 60\n`);
     await chmod(hook, 0o755);
     const spawn = gitWithConfig({ "core.fsmonitor": hook });
-    const side = serve(boundedReaders({ deadlineMs: 2000, maxBytes: PEER_MAX_REPLY_BYTES, spawn }));
+    const deadline = testDeadline();
+    const side = serve(boundedReaders({ deadlineMs: 2000, maxBytes: PEER_MAX_REPLY_BYTES, spawn, deadlineTimer: deadline.deadlineTimer }));
     try {
-      expect(decode(await rawRequest(side.a, { op: "agent-status", repo: "app", id: "worker" })))
-        .toEqual({ op: "error", reason: "Agent status took longer than 2 s" });
+      const reply = rawRequest(side.a, { op: "agent-status", repo: "app", id: "worker" });
+      // The deadline passes once git status runs the hook and the hook has started its child.
+      await waitFor(() => helperReady(pidFile), { message: "the fsmonitor hook and its child" });
+      deadline.fire();
+      expect(decode(await reply)).toEqual({ op: "error", reason: "Agent status took longer than 2 s" });
       expect(alive(await helperPid(pidFile))).toBe(false);
     } finally { await side.close(); }
   });
@@ -539,20 +593,56 @@ describe("agent-probe over real git repos", () => {
   const subcommand = (cmd: string[]) => cmd[3] === "--no-optional-locks" ? cmd[4] : cmd[3];
 
   /**
+   * `proc` as the read sees it, calling `over` once the read's run of it is
+   * over: its result is then the read's, and a halt cannot fail it. Its
+   * process having exited is not enough, since the read may still be reading
+   * its outputs. The read awaits `exited` only once it has read both outputs
+   * to their end (or to stop the command, which these tests never do before
+   * `over`), and on that await notes whether it was halted. So `over` runs
+   * once the read has read `exited` and the process has exited. The read's
+   * reaction to that exit is then queued already (exited first: at its
+   * await; read first: next to this one's, after it), so whatever a test
+   * does on seeing `over` runs after it.
+   */
+  function watchedRun(proc: SpawnResult, over: () => void): SpawnResult {
+    const exited = proc.exited;
+    let awaited = false;
+    let done = false;
+    void exited.then(() => {
+      done = true;
+      if (awaited) over();
+    });
+    return {
+      stdout: proc.stdout, stderr: proc.stderr, pid: proc.pid,
+      kill: signal => proc.kill?.(signal),
+      get exited() {
+        if (!awaited) {
+          awaited = true;
+          if (done) over();
+        }
+        return exited;
+      },
+    };
+  }
+
+  /**
    * Real git, except that the `sub` subcommand runs `stand_in` instead, with
-   * the options the read gives. It records every command and every stand-in.
+   * the options the read gives. It records every command and every stand-in,
+   * and in `over` the subcommand of each real git whose run is over
+   * ({@link watchedRun}).
    */
   function probeStandIn(sub: string, stand_in: string[]) {
     const spawned: string[][] = [];
     const procs: Subprocess[] = [];
+    const over: string[] = [];
     const spawn: SpawnFn = (cmd, opts) => {
       spawned.push(cmd);
-      if (subcommand(cmd) !== sub) return realGit(cmd, opts);
+      if (subcommand(cmd) !== sub) return watchedRun(realGit(cmd, opts), () => over.push(subcommand(cmd)!));
       const proc = Bun.spawn(stand_in, { stdout: "pipe", stderr: "pipe", ...opts });
       procs.push(proc);
       return proc as SpawnResult;
     };
-    return { spawn, spawned, procs };
+    return { spawn, spawned, procs, over };
   }
 
   const NO_LIGHTS = { cli: false, watchdog: false, tmux: false };
@@ -748,11 +838,17 @@ describe("agent-probe over real git repos", () => {
     isPidAliveCtx.set(pid => pid === 1111);
     const { spawn, procs } = psStandIn(() => helperGit(pidFile, "sleep 60"));
     live.add(clean.meta.tmux_session);
-    // Room for the real git to finish first, under load too.
-    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, deadlineMs: 1500, spawn }));
+    const deadline = testDeadline();
+    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, deadlineMs: 1500, spawn, deadlineTimer: deadline.deadlineTimer }));
     try {
-      expect(await requestAgentProbe(side.a, "app", "clean"))
-        .toEqual({ lights: { cli: null, watchdog: false, tmux: true }, git: { cleanliness: "clean", head: await headOf("clean"), commits: 2 }, paths: NO_PATHS });
+      const head = await headOf("clean");
+      const probe = requestAgentProbe(side.a, "app", "clean");
+      // The deadline passes once ps hangs with its helper started. The lights
+      // come after the three gits, so by then each of their fields is final.
+      await waitFor(async () => procs.length === 1 && await helperReady(pidFile), { message: "the stand-in ps and its helper" });
+      deadline.fire();
+      expect(await probe)
+        .toEqual({ lights: { cli: null, watchdog: false, tmux: true }, git: { cleanliness: "clean", head, commits: 2 }, paths: NO_PATHS });
       expect(procs).toHaveLength(1);
       expect(procs[0]!.signalCode).toBe("SIGKILL");
       expect(alive(await helperPid(pidFile))).toBe(false);
@@ -897,13 +993,20 @@ describe("agent-probe over real git repos", () => {
 
   test("past the deadline: the hanging git's group and helper are gone, and the reply is the lights with the finished fields, the rest null", async () => {
     const pidFile = join(root, "probe-deadline.pid");
-    const { spawn, spawned, procs } = probeStandIn("status", helperGit(pidFile, "sleep 60"));
+    const { spawn, spawned, procs, over } = probeStandIn("status", helperGit(pidFile, "sleep 60"));
     live.add(clean.meta.tmux_session);
-    // Room for the real rev-parse and rev-list to finish first, under load too.
-    const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 1500, spawn }));
+    const deadline = testDeadline();
+    const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 1500, spawn, deadlineTimer: deadline.deadlineTimer }));
     try {
-      expect(await requestAgentProbe(side.a, "app", "clean"))
-        .toEqual({ lights: { cli: false, watchdog: false, tmux: true }, git: { cleanliness: null, head: await headOf("clean"), commits: 2 }, paths: NO_PATHS });
+      const head = await headOf("clean");
+      const probe = requestAgentProbe(side.a, "app", "clean");
+      // The deadline passes once the real rev-parse and rev-list are over and status hangs with its helper started.
+      await waitFor(async () => over.length === 2 && procs.length === 1 && await helperReady(pidFile),
+        { message: "rev-parse and rev-list over, and the stand-in git status and its helper" });
+      expect(over.toSorted()).toEqual(["rev-list", "rev-parse"]);
+      deadline.fire();
+      expect(await probe)
+        .toEqual({ lights: { cli: false, watchdog: false, tmux: true }, git: { cleanliness: null, head, commits: 2 }, paths: NO_PATHS });
       // Reaped before the reply went out: its exit is already known, and its helper is gone.
       expect(procs).toHaveLength(1);
       expect(procs[0]!.signalCode).toBe("SIGKILL");
@@ -923,9 +1026,15 @@ describe("agent-probe over real git repos", () => {
       procs.push(proc);
       return proc as SpawnResult;
     };
-    const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 300, spawn }));
+    const deadline = testDeadline();
+    const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 300, spawn, deadlineTimer: deadline.deadlineTimer }));
     try {
-      expect(await requestAgentProbe(side.a, "app", "clean")).toEqual({ lights: NO_LIGHTS, git: { cleanliness: null, head: null, commits: null }, paths: NO_PATHS });
+      const probe = requestAgentProbe(side.a, "app", "clean");
+      // The deadline passes once all three hang, each with its helper started.
+      await waitFor(async () => pidFiles.length === 3 && (await Promise.all(pidFiles.map(helperReady))).every(Boolean),
+        { message: "the three stand-in gits and their helpers" });
+      deadline.fire();
+      expect(await probe).toEqual({ lights: NO_LIGHTS, git: { cleanliness: null, head: null, commits: null }, paths: NO_PATHS });
       expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL", "SIGKILL", "SIGKILL"]);
       for (const pidFile of pidFiles) expect(alive(await helperPid(pidFile))).toBe(false);
     } finally { await side.close(); }

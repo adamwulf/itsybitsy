@@ -14566,9 +14566,9 @@ describe("Unified peer repos in the Agents tree", () => {
       .map((name) => spyOn(agentActions as Record<string, any>, name).mockImplementation(() => undefined));
     try {
       // `c` left this list in plan Phase 8: on a remote agent it is ERRORS' "clear errors" key, as on a local one.
-      // `!`, `N` and `O` left it in plan Phase 10 (`O` diffs a remote agent against its manager's branch);
-      // `w` and `G` open this machine's files and stay local.
-      for (const key of ["t", "S", "w", "G"]) {
+      // `!`, `N`, `O` and `S` left it in plan Phase 10 (`O` diffs a remote agent against its manager's branch,
+      // `S` saves a snapshot on its machine); `w` and `G` open this machine's files and stay local.
+      for (const key of ["t", "w", "G"]) {
         resetNotice(dashboard);
         dashboard.handleInput(key);
         expect(dashboard.notice).toBe(REMOTE_READ_ONLY_NOTICE);

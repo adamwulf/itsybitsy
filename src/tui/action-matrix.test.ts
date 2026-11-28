@@ -949,6 +949,8 @@ function spyBoundary(d: DashboardComponent, service: FakePeerService) {
     spyOn(agentPermissions, "grantAgentPermission").mockImplementation(recorded("grantAgentPermission", async () => ({ ok: true as const }))),
     spyOn(ghostty, "openInGhostty").mockImplementation(recorded("openInGhostty", async () => ({ ok: true, message: "Opened in Ghostty" }))),
     spyOn(tmuxPoller, "sendTmuxEscape").mockImplementation(recorded("sendTmuxEscape", async () => true)),
+    // Nothing captured, so `S` writes no file.
+    spyOn(tmuxPoller, "captureTmuxOutput").mockImplementation(recorded("captureTmuxOutput", async () => null)),
     // A remote handle's side.
     spyOn(d, "runRemoteRowCommand").mockImplementation(recorded("runRemoteRowCommand",
       async (_row: unknown, options: { checkOnly?: boolean }) => options.checkOnly ? "ready to merge" : "")),
@@ -956,6 +958,8 @@ function spyBoundary(d: DashboardComponent, service: FakePeerService) {
     spyOn(d, "runRemoteEsc").mockImplementation(recorded("runRemoteEsc", async () => {})),
     spyOn(d, "runRemoteRowChange").mockImplementation(recorded("runRemoteRowChange", async () => ({ output: "" }))),
     spyOn(d, "readRemoteReassignCandidates").mockImplementation(recorded("readRemoteReassignCandidates", async () => ["lead-remote"])),
+    // Its machine captured nothing, so `S` writes no copy.
+    spyOn(d, "runRemoteSnapshot").mockImplementation(recorded("runRemoteSnapshot", async () => { throw new Error("No tmux output captured"); })),
     spyOn(d, "submitRemoteMessage").mockImplementation(recorded("submitRemoteMessage", async () => true)),
     spyOn(d, "acknowledgePeerQuestion").mockImplementation(recorded("acknowledgePeerQuestion", async () => {})),
     spyOn(service, "fetchAgentDiff").mockImplementation(recorded("fetchAgentDiff", async () => {
@@ -995,7 +999,7 @@ describe("action matrix: a local and a remote agent with the same id never reach
     const who = local ? LOCAL : ROW;
     const label = local ? "worker-abc" : "Laptop B/itsybitsy/worker-abc";
 
-    test(`the ${where} worker-abc: x m P R b s o O C . reach only its ${local ? "ib-commands and local paths" : "peer calls"}, named ${label}`, async () => {
+    test(`the ${where} worker-abc: x m P R b s o O C S . reach only its ${local ? "ib-commands and local paths" : "peer calls"}, named ${label}`, async () => {
       const f = twinsFixture();
       const d = f.d;
       if (local) f.selectLocal();
@@ -1080,6 +1084,13 @@ describe("action matrix: a local and a remote agent with the same id never reach
         expect(boundary.take()).toEqual(local
           ? [["openInGhostty", ["itsybitsy-abcdef01-worker-abc"]]]
           : [["openRemoteTerminal", [{ peerId: PEER_B, peerName: "Laptop B", repo: "itsybitsy", agent: "worker-abc" }]]]);
+
+        // S: its own session's capture, or a snapshot from Laptop B at the center pane's width (plan Phase 10).
+        d.handleInput("S");
+        await noticed(d, "No tmux output captured");
+        expect(boundary.take()).toEqual(local
+          ? [["captureTmuxOutput", ["itsybitsy-abcdef01-worker-abc"]]]
+          : [["runRemoteSnapshot", [ROW, Math.min(1000, Math.max(1, d.getSnapshotPaneWidth()))]]]);
 
         // .: favorite it by its own fully qualified id.
         d.handleInput(".");

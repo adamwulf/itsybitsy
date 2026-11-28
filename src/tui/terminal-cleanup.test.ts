@@ -72,3 +72,52 @@ for (const termination of ["SIGTERM", "SIGHUP", "SIGINT", "normal", "graceful"] 
     }
   });
 }
+
+/**
+ * The window between the cleanup and the exit: the dashboard's quit runs its
+ * shutdown there. A SIGTERM or SIGHUP then must still exit through the
+ * "exit" listeners (where the exit drain delivers the restores and the
+ * terminal mode), not by a bare default kill.
+ */
+for (const [signal, code] of [["SIGTERM", 143], ["SIGHUP", 129], ["SIGINT", null]] as const) {
+  test(code === null
+    ? "after the cleanup ran, SIGINT is left to the caller (the dashboard ignores it while it shuts down)"
+    : `after the cleanup ran, ${signal} still exits through the exit listeners (code ${code})`, async () => {
+    const script = `
+      import { installTerminalCleanup } from ${JSON.stringify(`${import.meta.dir}/terminal-cleanup.ts`)};
+      const cleanup = installTerminalCleanup(() => process.stdout.write("STOPPED;"));
+      process.on("exit", (code) => process.stdout.write("EXIT " + code + ";"));
+      cleanup();
+      process.stdout.write("CLEANED;");
+      // A shutdown still running.
+      setInterval(() => {}, 1000);
+    `;
+    const child = Bun.spawn([process.execPath, "--eval", script], {
+      cwd: import.meta.dir,
+      stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    let output = "";
+    const readOutput = (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of child.stdout) output += decoder.decode(chunk, { stream: true });
+    })();
+    try {
+      await waitFor(() => output.includes("CLEANED;"), { message: "the cleanup" });
+      child.kill(signal);
+      await Promise.race([child.exited, Bun.sleep(5_000).then(() => { throw new Error(`no exit 5 s after ${signal}`); })]);
+      await readOutput;
+      if (code === null) {
+        expect(child.signalCode).toBe("SIGINT");
+        expect(output).toBe("STOPPED;CLEANED;");
+      } else {
+        expect(child.signalCode).toBeNull();
+        expect(child.exitCode).toBe(code);
+        // The cleanup ran once; the exit listeners ran on the signal.
+        expect(output).toBe(`STOPPED;CLEANED;EXIT ${code};`);
+      }
+    } finally {
+      child.kill("SIGKILL");
+      await child.exited;
+    }
+  });
+}

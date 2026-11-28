@@ -73,7 +73,7 @@ import { fetchCodexLiveUsage } from "../codex-live-usage";
 import { readClaudeUsage } from "../claude-rate-limits";
 import { InjectionContext } from "../types";
 import { getStateColors, setupColorSchemeDetection } from "./color-scheme";
-import { installExitDrain, openTerminalOutput } from "./terminal-writer";
+import { installExitDrain, openTerminalOutput, sameTerminalAsStdout } from "./terminal-writer";
 import { WatchTerminal } from "./watch-terminal";
 import { AgentTreeComponent, nextRepoFilter, agentDisplayName } from "./agent-tree";
 import { TeamsTreeComponent, flattenTeamsTree } from "./teams-tree";
@@ -4688,9 +4688,9 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   }
 
   // Every byte ib watch draws goes through terminalOutput: a non-blocking fd
-  // on /dev/tty, so a terminal that stops reading cannot freeze the event
-  // loop that peering shares (SPEC §8.16). After a stall that dropped frames
-  // it asks for one full redraw.
+  // of its own on stdout's device node, so a terminal that stops reading
+  // cannot freeze the event loop that peering shares (SPEC §8.16). After a
+  // stall that dropped frames it asks for one full redraw.
   const terminalOutput = openTerminalOutput();
   const terminal = new WatchTerminal(terminalOutput);
   const tui = new TUI(terminal);
@@ -4965,7 +4965,10 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   const stopTerminal = installTerminalCleanup(() => {
     colorDetection.cleanup();
     typePickerKeyboard.stop();
-    tui.stop();
+    // pi-tui's width-exception crash has already stopped the TUI before the
+    // crash teardown gets here; a second TUI.stop() would move the cursor
+    // and write its frames again. WatchTerminal.stop() itself runs once.
+    if (!terminal.isStopped) tui.stop();
     dashboard.setTerminalTitle("");
   });
   // A crash's terminal teardown: the synchronous terminal steps of
@@ -5144,6 +5147,13 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   // terminal-cleanup's restores and the mouse-off above, all of them after
   // the quit's shutdown or the [crash] record (SPEC §8.16).
   installExitDrain(terminalOutput);
+  // A crash's text goes to stderr. When stderr is this same terminal, queue
+  // it behind the restores instead: a direct write could block before
+  // [exit] or land inside a part-written escape sequence. bounce.sh tees
+  // stderr, so under it the text still goes straight to stderr.
+  if (terminalOutput.kind === "tty" && sameTerminalAsStdout(2)) {
+    crashHandlers.setCrashOutput((text) => terminalOutput.writeControl(text));
+  }
 
   // From here on, any stderr/console.error write would corrupt the TUI.
   // logWarning() consults this flag to route warnings to watch.log instead.

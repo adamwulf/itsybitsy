@@ -81,6 +81,21 @@ describe("installWatchCrashHandlers", () => {
     handlers.uninstall();
   });
 
+  test("with a crash output set, the crash text goes there after the restore, not to stderr", () => {
+    const handlers = installWatchCrashHandlers(deps);
+    handlers.setRestoreTerminal(() => { calls.push("restore"); });
+    handlers.setCrashOutput((text) => { calls.push(`terminal output:${text}`); });
+
+    target.emit("uncaughtException", thrown());
+
+    expect(calls[0]).toBe("restore");
+    expect(calls[1]).toStartWith("terminal output:ib watch crashed (uncaughtException); the error is also in ");
+    expect(calls[1]).toContain("TypeError: attachment frame out of range");
+    expect(calls[2]).toBe("exit:1");
+    expect(calls.some((call) => call.startsWith("stderr:"))).toBe(false);
+    handlers.uninstall();
+  });
+
   test("an unhandled rejection with an Error is recorded the same way and exits 1", () => {
     const handlers = installWatchCrashHandlers(deps);
     const err = thrown();

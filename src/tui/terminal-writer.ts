@@ -13,8 +13,8 @@
  * node of the terminal fd 1 is on. fd 1 itself is never made non-blocking:
  * its open file description is shared with the user's shell, and
  * `O_NONBLOCK` set there would outlive `ib watch` and break the shell. The
- * node is found by matching fd 1's `st_rdev` in /dev, and the opened fd's
- * `st_rdev` must match again. `/dev/tty` is not used: it is the controlling
+ * node is found by matching fd 1's identity (st_dev, st_ino, st_rdev) in
+ * /dev, and the opened fd's identity must match again. `/dev/tty` is not used: it is the controlling
  * terminal, which need not be fd 1's (a launcher using openpty() without a
  * new session), and fstat on a `/dev/tty` fd reports `/dev/tty`'s own device
  * (2,0 on macOS), so it cannot be checked against fd 1. When stdout is not a
@@ -57,8 +57,10 @@
  *   the pty keeps the order of writes across its fds, so these bytes land
  *   after what the non-blocking fd wrote. A closed terminal fails such a
  *   write at once (EIO). Restoring the terminal mode waits for the drain
- *   too (atExitDrain): setRawMode is tcsetattr with TCSADRAIN, which waits
- *   for the terminal to read what is queued.
+ *   too (atExitDrain) when output is backlogged: setRawMode is tcsetattr
+ *   with TCSADRAIN, which waits for the terminal to read what is queued.
+ *   With nothing backlogged the terminal is reading, and WatchTerminal
+ *   restores it at once.
  */
 
 import { closeSync, constants, fstatSync, openSync, readdirSync, statSync, writeSync } from "node:fs";
@@ -89,6 +91,8 @@ export const EXIT_DRAIN_SIGNALS = ["SIGHUP", "SIGTERM", "SIGINT"] as const;
 export interface TerminalOutput {
   /** `tty`: the non-blocking writer. `stdout`: the blocking `process.stdout.write` fallback. */
   readonly kind: "tty" | "stdout";
+  /** Bytes are queued that the terminal has not taken, or a stall is on. Always false for the fallback. */
+  readonly backlogged: boolean;
   /** Screen content. Dropped while the terminal is stalled; one full redraw replaces it. */
   writeFrame(data: string): void;
   /** Mode changes, the title, restore sequences. Never dropped. */
@@ -124,6 +128,7 @@ function runQuietly(fn: () => void): void {
 /** The blocking fallback: exactly the old `process.stdout.write` behaviour. */
 export class StdoutTerminalOutput implements TerminalOutput {
   readonly kind = "stdout";
+  readonly backlogged = false;
   constructor(private readonly write: (data: string) => void = (data) => { process.stdout.write(data); }) {}
   writeFrame(data: string): void { this.write(data); }
   writeControl(data: string): void { this.write(data); }
@@ -203,6 +208,7 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
   /** Bytes accepted but not yet taken by the terminal. */
   get pendingBytes(): number { return this.queuedBytes; }
   get isStalled(): boolean { return this.stalled; }
+  get backlogged(): boolean { return this.queue.length > 0 || this.stalled; }
 
   setRedrawHandler(handler: () => void): void {
     this.redrawHandler = handler;
@@ -418,10 +424,11 @@ function ignoreSignal(): void {
 /**
  * Run `output.drainForExit()` as the process exits, from an "exit" listener.
  * Install it after every other "exit" listener (EventEmitter runs them in
- * order), so the [exit] record and the restores they write come first; in
- * `ib watch` the [crash] record and the whole quit (peers, Telegram, the
- * coordinator release) are over before process.exit runs the listeners.
- * The listener ignores EXIT_DRAIN_SIGNALS before it drains.
+ * order), so the [exit] record and the restores they write come first. In
+ * `ib watch` the [crash] record and the quit's awaited shutdown come before
+ * process.exit runs the listeners; a step the quit raced against a deadline
+ * (the peer endpoint close and lock release) can still be in flight. The
+ * listener ignores EXIT_DRAIN_SIGNALS before it drains.
  */
 export function installExitDrain(output: TerminalOutput, target: ExitDrainTarget = process): void {
   target.on("exit", () => {
@@ -430,22 +437,52 @@ export function installExitDrain(output: TerminalOutput, target: ExitDrainTarget
   });
 }
 
+/**
+ * Which terminal a fd or node is: the device (st_rdev) and the node that
+ * names it (st_dev, st_ino). st_rdev alone could collide across Linux devpts
+ * mounts, so all three must match. On macOS, fstat on a pty fd, stat on its
+ * /dev/ttysNNN node and fstat on a fd opened there agree on all three
+ * (measured, for ptys from Python's pty.fork and from Bun.Terminal).
+ */
+export interface TerminalIdentity {
+  dev: number;
+  ino: number;
+  rdev: number;
+}
+
+export function sameTerminal(a: TerminalIdentity, b: TerminalIdentity): boolean {
+  return a.dev === b.dev && a.ino === b.ino && a.rdev === b.rdev;
+}
+
+function identityOf(stat: TerminalIdentity): TerminalIdentity {
+  return { dev: stat.dev, ino: stat.ino, rdev: stat.rdev };
+}
+
+/** fd is a TTY and the same terminal as fd 1 (launchDashboard asks it of stderr). */
+export function sameTerminalAsStdout(fd: number): boolean {
+  try {
+    return isatty(fd) && isatty(1) && sameTerminal(fstatSync(fd), fstatSync(1));
+  } catch {
+    return false;
+  }
+}
+
 export interface OpenTerminalOutputDeps {
-  /** fd 1's st_rdev, or null when fd 1 is not a TTY. */
-  stdoutDevice(): number | null;
-  /** The character device under /dev (or /dev/pts) with this st_rdev; null if none. */
-  findDevice(rdev: number): string | null;
+  /** fd 1's identity, or null when fd 1 is not a TTY. */
+  stdoutTerminal(): TerminalIdentity | null;
+  /** The character device under /dev (or /dev/pts) with this identity; null if none. */
+  findDevice(identity: TerminalIdentity): string | null;
   /** Open a terminal device for non-blocking writes. */
   openDevice(path: string): number;
-  /** st_rdev of an open fd. */
-  fdDevice(fd: number): number;
+  /** The identity of an open fd. */
+  fdTerminal(fd: number): TerminalIdentity;
   closeFd(fd: number): void;
   writeFd(fd: number, bytes: Uint8Array): number;
   log(line: string): void;
 }
 
-/** Scan /dev (tty*) and /dev/pts for the character device with this st_rdev (about 0.6 ms on macOS). */
-export function findDeviceNode(rdev: number): string | null {
+/** Scan /dev (tty*) and /dev/pts for the character device with this identity (about 0.6 ms on macOS). */
+export function findDeviceNode(identity: TerminalIdentity): string | null {
   for (const dir of ["/dev", "/dev/pts"]) {
     let names: string[];
     try {
@@ -458,7 +495,7 @@ export function findDeviceNode(rdev: number): string | null {
       const path = `${dir}/${name}`;
       try {
         const stat = statSync(path);
-        if (stat.isCharacterDevice() && stat.rdev === rdev) return path;
+        if (stat.isCharacterDevice() && sameTerminal(stat, identity)) return path;
       } catch {
         /* a node that went away or cannot be read: not ours */
       }
@@ -469,10 +506,10 @@ export function findDeviceNode(rdev: number): string | null {
 
 function defaultOpenDeps(): OpenTerminalOutputDeps {
   return {
-    stdoutDevice: () => (isatty(1) ? fstatSync(1).rdev : null),
+    stdoutTerminal: () => (isatty(1) ? identityOf(fstatSync(1)) : null),
     findDevice: findDeviceNode,
     openDevice: (path) => openSync(path, constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOCTTY),
-    fdDevice: (fd) => fstatSync(fd).rdev,
+    fdTerminal: (fd) => identityOf(fstatSync(fd)),
     closeFd: (fd) => closeSync(fd),
     writeFd: (fd, bytes) => writeSync(fd, bytes),
     log: logToWatchLog,
@@ -488,12 +525,12 @@ const FALLBACK = "drawing through process.stdout, which blocks when the terminal
  */
 export function openTerminalOutput(overrides: Partial<OpenTerminalOutputDeps> = {}): TerminalOutput {
   const deps = { ...defaultOpenDeps(), ...overrides };
-  const rdev = deps.stdoutDevice();
-  if (rdev === null) {
+  const stdout = deps.stdoutTerminal();
+  if (stdout === null) {
     deps.log("terminal: stdout is not a TTY; drawing through process.stdout");
     return new StdoutTerminalOutput();
   }
-  const path = deps.findDevice(rdev);
+  const path = deps.findDevice(stdout);
   if (path === null) {
     deps.log(`terminal: no device node under /dev for stdout's terminal; ${FALLBACK}`);
     return new StdoutTerminalOutput();
@@ -506,7 +543,7 @@ export function openTerminalOutput(overrides: Partial<OpenTerminalOutputDeps> = 
     return new StdoutTerminalOutput();
   }
   // The same terminal as fd 1, checked on the open fd itself.
-  if (deps.fdDevice(fd) !== rdev) {
+  if (!sameTerminal(deps.fdTerminal(fd), stdout)) {
     try { deps.closeFd(fd); } catch { /* nothing more to do with it */ }
     deps.log(`terminal: ${path} is not stdout's terminal; ${FALLBACK}`);
     return new StdoutTerminalOutput();

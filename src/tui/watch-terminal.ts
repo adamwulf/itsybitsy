@@ -15,16 +15,30 @@
  * Screen writes (write, cursor moves, cursor visibility, clears) are frames:
  * a stalled terminal drops them and gets one full redraw later. Mode changes,
  * the title and everything stop() writes are control writes and never
- * dropped. stop() only queues them, without blocking: the exit drain
- * (installExitDrain) delivers what is still queued as the process exits, and
- * only then restores the terminal mode, which waits for the terminal. With
- * the non-blocking output, the drain must be installed, or raw mode is never
- * restored. stop() also shows the cursor: TUI.stop()'s own showCursor() is a
- * frame write that a stall may have dropped.
+ * dropped. stop() only queues them, without blocking; the exit drain
+ * (installExitDrain) delivers what is still queued as the process exits.
+ * stop() restores the terminal mode at once when the output has nothing
+ * backlogged, and otherwise leaves it to the end of the exit drain (see
+ * stop()). With the non-blocking output, the drain must be installed, or a
+ * deferred raw mode is never restored. stop() also shows the cursor:
+ * TUI.stop()'s own showCursor() is a frame write that a stall may have
+ * dropped. stop() runs once: pi-tui's width-exception crash stops the TUI
+ * itself before the crash teardown stops it again.
  */
 
 import { setKittyProtocolActive, StdinBuffer, type Terminal } from "@mariozechner/pi-tui";
 import type { TerminalOutput } from "./terminal-writer";
+
+/** The part of process.stdin the terminal uses (tests pass a fake). */
+export interface TerminalInput {
+  isRaw?: boolean;
+  setRawMode?(mode: boolean): unknown;
+  setEncoding(encoding: BufferEncoding): unknown;
+  resume(): unknown;
+  pause(): unknown;
+  on(event: "data", listener: (data: string) => void): unknown;
+  removeListener(event: "data", listener: (data: string) => void): unknown;
+}
 
 export class WatchTerminal implements Terminal {
   private wasRaw = false;
@@ -33,11 +47,17 @@ export class WatchTerminal implements Terminal {
   private kittyActive = false;
   private stdinBuffer?: StdinBuffer;
   private stdinDataHandler?: (data: string) => void;
+  private hasStopped = false;
 
-  constructor(readonly output: TerminalOutput) {}
+  constructor(readonly output: TerminalOutput, private readonly input: TerminalInput = process.stdin) {}
 
   get kittyProtocolActive(): boolean {
     return this.kittyActive;
+  }
+
+  /** stop() has run (pi-tui's width-exception crash stops the TUI before throwing). */
+  get isStopped(): boolean {
+    return this.hasStopped;
   }
 
   /**
@@ -54,12 +74,13 @@ export class WatchTerminal implements Terminal {
   }
 
   start(onInput: (data: string) => void, onResize: () => void): void {
+    this.hasStopped = false;
     this.inputHandler = onInput;
     this.resizeHandler = onResize;
-    this.wasRaw = process.stdin.isRaw || false;
-    if (process.stdin.setRawMode) process.stdin.setRawMode(true);
-    process.stdin.setEncoding("utf8");
-    process.stdin.resume();
+    this.wasRaw = this.input.isRaw || false;
+    if (this.input.setRawMode) this.input.setRawMode(true);
+    this.input.setEncoding("utf8");
+    this.input.resume();
     // Bracketed paste: the terminal wraps a paste in \x1b[200~ ... \x1b[201~.
     this.output.writeControl("\x1b[?2004h");
     process.stdout.on("resize", this.resizeHandler);
@@ -97,7 +118,7 @@ export class WatchTerminal implements Terminal {
 
   private queryAndEnableKittyProtocol(): void {
     this.setupStdinBuffer();
-    process.stdin.on("data", this.stdinDataHandler!);
+    this.input.on("data", this.stdinDataHandler!);
     this.output.writeControl("\x1b[?u");
   }
 
@@ -112,7 +133,7 @@ export class WatchTerminal implements Terminal {
     this.inputHandler = undefined;
     let lastDataTime = Date.now();
     const onData = () => { lastDataTime = Date.now(); };
-    process.stdin.on("data", onData);
+    this.input.on("data", onData);
     const endTime = Date.now() + maxMs;
     try {
       while (true) {
@@ -123,12 +144,14 @@ export class WatchTerminal implements Terminal {
         await new Promise((resolve) => setTimeout(resolve, Math.min(idleMs, timeLeft)));
       }
     } finally {
-      process.stdin.removeListener("data", onData);
+      this.input.removeListener("data", onData);
       this.inputHandler = previousHandler;
     }
   }
 
   stop(): void {
+    if (this.hasStopped) return;
+    this.hasStopped = true;
     // Queued behind whatever is pending, never blocking here (SPEC §8.16).
     this.output.writeControl("\x1b[?2004l");
     if (this.kittyActive) {
@@ -142,7 +165,7 @@ export class WatchTerminal implements Terminal {
       this.stdinBuffer = undefined;
     }
     if (this.stdinDataHandler) {
-      process.stdin.removeListener("data", this.stdinDataHandler);
+      this.input.removeListener("data", this.stdinDataHandler);
       this.stdinDataHandler = undefined;
     }
     this.inputHandler = undefined;
@@ -151,16 +174,29 @@ export class WatchTerminal implements Terminal {
       this.resizeHandler = undefined;
     }
     // Pause stdin so buffered input (a Ctrl+D) is not read after raw mode is off.
-    process.stdin.pause();
+    this.input.pause();
     // setRawMode is tcsetattr with TCSADRAIN: it waits until the terminal
-    // has read what is queued, and blocked 3 s on a full pty (measured). So
-    // it is a step of the exit drain, after the restores are written, not
-    // of the shutdown (SPEC §8.16). Until then the terminal stays raw, and
-    // a Ctrl-C during the shutdown is input, not SIGINT.
+    // has read what is queued, and blocked 3 s on a full pty (measured).
+    // With nothing backlogged the terminal is reading (it took the restores
+    // above at once), so the wait is nil and cooked mode comes back now, as
+    // it always did: a SIGKILL during the shutdown cannot leave the shell
+    // raw. Backlogged, it is the exit drain's last step instead, so the
+    // shutdown never waits for the terminal; until then the terminal stays
+    // raw and a Ctrl-C is input, not SIGINT.
+    const input = this.input;
     const wasRaw = this.wasRaw;
-    this.output.atExitDrain(() => {
-      if (process.stdin.setRawMode) process.stdin.setRawMode(wasRaw);
-    });
+    const restoreMode = (): void => {
+      if (input.setRawMode) input.setRawMode(wasRaw);
+    };
+    if (this.output.backlogged) {
+      this.output.atExitDrain(restoreMode);
+    } else {
+      try {
+        restoreMode();
+      } catch {
+        /* a closed terminal: nothing to restore */
+      }
+    }
   }
 
   write(data: string): void {

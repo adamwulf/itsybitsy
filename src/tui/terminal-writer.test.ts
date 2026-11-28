@@ -12,6 +12,8 @@ import {
   findDeviceNode,
   installExitDrain,
   openTerminalOutput,
+  sameTerminal,
+  sameTerminalAsStdout,
   type OpenTerminalOutputDeps,
 } from "./terminal-writer";
 import { FAKE_TURN_MS, FakeTty } from "./test-fake-tty";
@@ -361,6 +363,9 @@ describe("installExitDrain", () => {
 });
 
 describe("openTerminalOutput", () => {
+  /** fd 1's terminal in these tests: its node's st_dev and st_ino, and its st_rdev. */
+  const STDOUT = { dev: 864263966, ino: 7147, rdev: 268435465 };
+
   function deps(overrides: Partial<OpenTerminalOutputDeps> = {}): { deps: Partial<OpenTerminalOutputDeps>; logs: string[]; writes: { fd: number; text: string }[]; closed: number[] } {
     const logs: string[] = [];
     const writes: { fd: number; text: string }[] = [];
@@ -368,10 +373,10 @@ describe("openTerminalOutput", () => {
     return {
       logs, writes, closed,
       deps: {
-        stdoutDevice: () => 7,
-        findDevice: (rdev) => (rdev === 7 ? "/dev/ttys007" : null),
+        stdoutTerminal: () => STDOUT,
+        findDevice: (identity) => (sameTerminal(identity, STDOUT) ? "/dev/ttys007" : null),
         openDevice: () => 42,
-        fdDevice: () => 7,
+        fdTerminal: () => STDOUT,
         closeFd: (fd) => { closed.push(fd); },
         writeFd: (fd, bytes) => { writes.push({ fd, text: Buffer.from(bytes).toString() }); return bytes.length; },
         log: (line) => { logs.push(line); },
@@ -390,15 +395,22 @@ describe("openTerminalOutput", () => {
     expect(run.logs).toEqual(["terminal: drawing through /dev/ttys007 without blocking"]);
   });
 
-  test("falls back to process.stdout, closing the fd, when the opened node is not stdout's terminal", () => {
-    const run = deps({ fdDevice: () => 8 });
-    const output = openTerminalOutput(run.deps);
-    expect(output).toBeInstanceOf(StdoutTerminalOutput);
-    expect(run.closed).toEqual([42]);
-    expect(run.logs).toEqual([
-      "terminal: /dev/ttys007 is not stdout's terminal; drawing through process.stdout, which blocks when the terminal stops reading",
-    ]);
-  });
+  for (const [what, other] of [
+    ["another device (st_rdev)", { ...STDOUT, rdev: STDOUT.rdev + 1 }],
+    // The same st_rdev on another node: separate Linux devpts mounts can do that.
+    ["the same st_rdev on another node (st_ino)", { ...STDOUT, ino: STDOUT.ino + 1 }],
+    ["the same st_rdev on another filesystem (st_dev)", { ...STDOUT, dev: STDOUT.dev + 1 }],
+  ] as const) {
+    test(`falls back to process.stdout, closing the fd, when the opened node is ${what}`, () => {
+      const run = deps({ fdTerminal: () => other });
+      const output = openTerminalOutput(run.deps);
+      expect(output).toBeInstanceOf(StdoutTerminalOutput);
+      expect(run.closed).toEqual([42]);
+      expect(run.logs).toEqual([
+        "terminal: /dev/ttys007 is not stdout's terminal; drawing through process.stdout, which blocks when the terminal stops reading",
+      ]);
+    });
+  }
 
   test("falls back to process.stdout when stdout's device node is not found", () => {
     const run = deps({ findDevice: () => null });
@@ -418,7 +430,7 @@ describe("openTerminalOutput", () => {
 
   test("falls back to process.stdout without looking further when stdout is not a TTY", () => {
     let looked = false;
-    const run = deps({ stdoutDevice: () => null, findDevice: () => { looked = true; return "/dev/ttys007"; } });
+    const run = deps({ stdoutTerminal: () => null, findDevice: () => { looked = true; return "/dev/ttys007"; } });
     expect(openTerminalOutput(run.deps).kind).toBe("stdout");
     expect(looked).toBe(false);
     expect(run.logs).toEqual(["terminal: stdout is not a TTY; drawing through process.stdout"]);
@@ -454,8 +466,18 @@ describe("openTerminalOutput", () => {
 });
 
 describe("findDeviceNode", () => {
-  test("finds a tty device node in /dev by its st_rdev, and nothing for an unknown one", () => {
-    expect(findDeviceNode(statSync("/dev/tty").rdev)).toBe("/dev/tty");
-    expect(findDeviceNode(-1)).toBeNull();
+  test("finds a tty device node in /dev by its identity, and nothing when st_dev or st_ino differ", () => {
+    const stat = statSync("/dev/tty");
+    const identity = { dev: stat.dev, ino: stat.ino, rdev: stat.rdev };
+    expect(findDeviceNode(identity)).toBe("/dev/tty");
+    // The same device under another node is not it.
+    expect(findDeviceNode({ ...identity, ino: identity.ino + 1_000_000 })).toBeNull();
+    expect(findDeviceNode({ ...identity, dev: identity.dev + 1 })).toBeNull();
+    expect(findDeviceNode({ ...identity, rdev: -1 })).toBeNull();
+  });
+
+  test("sameTerminalAsStdout is false for a fd that is not a TTY", () => {
+    // fd 999 is not open, so not a TTY. The true case runs on a real pty in terminal-writer-pty.test.ts.
+    expect(sameTerminalAsStdout(999)).toBe(false);
   });
 });

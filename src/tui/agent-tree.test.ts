@@ -1,15 +1,20 @@
 import { test, expect, describe } from "bun:test";
 import {
   AgentTreeComponent,
+  COMPACT_WIDTH_THRESHOLD,
   formatAgentRow,
+  formatRemoteAgentRow,
   displayState,
   computeStateColWidth,
   MAX_TREE_HEIGHT,
   nextRepoFilter,
+  remoteRowFields,
   remoteStateColor,
 } from "./agent-tree";
-import { isRunningState, isVisibleUnderRunningFilter, buildAgentTree, flattenAgentTree, type Agent, type FlatEntry } from "../agents";
-import { RED, RESET, REVERSE, YELLOW } from "./colors";
+import { isRunningState, isVisibleUnderRunningFilter, buildAgentTree, flattenAgentTree, type Agent, type FlatEntry, type RemoteEntry } from "../agents";
+import type { RemoteAgent } from "../peers/peer-link";
+import { getStateColors } from "./color-scheme";
+import { DIM, ITALIC, RED, RESET, REVERSE, YELLOW } from "./colors";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { keyOf, selectById } from "./test-tree-keys";
 import { localAgentKey } from "./row-keys";
@@ -1722,7 +1727,7 @@ describe("fully qualified row keys", () => {
 
   test("the same agent id locally, on a peer, and on two peers is a row of its own each", () => {
     const { tree } = twoRepos();
-    const remote = { id: "dup", nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/repos/alpha", agentIcon: "⚙", state: "running", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null };
+    const remote = { id: "dup", nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/repos/alpha", state: "running", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "" };
     const link = (id: string, name: string) => ({ id, name, connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, repos: [{ registryName: remote.repoRegistryName, displayName: remote.repoName, remoteUrl: null, relPath: null }], agents: [remote], questions: [] });
     tree.setPeerLinks([link("a1".repeat(32), "Laptop"), link("b2".repeat(32), "Desk")]);
     const keys: string[] = [];
@@ -1743,7 +1748,7 @@ describe("fully qualified row keys", () => {
       return agent;
     };
     const remote = (id: string, manager: string | null, createdEpoch: number) =>
-      ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", agentIcon: "⚙", state: "running", agentType: "worker", manager, createdEpoch, model: null });
+      ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state: "running", agentType: "worker", manager, createdEpoch, model: null, icon: "⚙", summary: "" });
     const peer = (agents: ReturnType<typeof remote>[]) => [{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1,
       coordinator: null, lastError: null, repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }], agents, questions: [] }];
     const tree = new AgentTreeComponent();
@@ -1781,7 +1786,7 @@ describe("fully qualified row keys", () => {
     old.meta = { ...old.meta, created_epoch: 50 };
     tree.setFlatList(flattenAgentTree(buildAgentTree([old]), ["alpha", "beta"].map((name) => ({ name, path: `/repos/${name}` }))));
     const remote = (id: string, manager: string | null, createdEpoch: number, state = "running") =>
-      ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", agentIcon: "⚙", state, agentType: "worker", manager, createdEpoch, model: null });
+      ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state, agentType: "worker", manager, createdEpoch, model: null, icon: "⚙", summary: "" });
     // The manager is older than "other"; its worker is newer.
     tree.setPeerLinks([{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null,
       repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }], questions: [],
@@ -1803,7 +1808,7 @@ describe("fully qualified row keys", () => {
     const { tree } = twoRepos();
     tree.setFlatList([{ kind: "parent-header", parentDir: "/repos", displayName: "repos" }, ...tree.flatList]);
     const remote = (id: string, repo: string, nickname: string | null = null) =>
-      ({ id, nickname, repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, agentIcon: "⚙", state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null });
+      ({ id, nickname, repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "" });
     tree.setPeerLinks([{
       id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null,
       repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }, { registryName: "zeta", displayName: "zeta", remoteUrl: null, relPath: null }],
@@ -1821,7 +1826,7 @@ describe("fully qualified row keys", () => {
 
   test("under parent grouping, repos only on peers sit under a Peer Only header styled like a parent-directory header", () => {
     const remote = (id: string, repo: string, state = "running") =>
-      ({ id, nickname: null, repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, agentIcon: "⚙", state, agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null });
+      ({ id, nickname: null, repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, state, agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "" });
     const link = (zetaState = "running") => ({
       id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null,
       repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }, { registryName: "zeta", displayName: "zeta", remoteUrl: null, relPath: null }],
@@ -1849,7 +1854,7 @@ describe("fully qualified row keys", () => {
     const at = plain.indexOf("Peer Only");
     expect(lines[at]).toBe(lines[0]!.replace("repos", "Peer Only"));
     expect(plain[at + 1]).toBe("  ▾ zeta");
-    expect(plain[at + 2]).toMatch(/^  └── ⚙ r2 +running$/);
+    expect(plain[at + 2]).toMatch(/^  └── ⚙ r2 +running +\d+[smhd]$/);
 
     // The header is inert: j/k step over it between the last local row and zeta.
     expect(tree.selectAgentByKey("studio/beta/dup")).toBe(true);
@@ -1876,7 +1881,7 @@ describe("fully qualified row keys", () => {
       return rest.slice(0, rest.indexOf("\x1b"));
     };
     const { tree } = twoRepos();
-    const remote = { id: "remote-x", nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", agentIcon: "⚙", state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null };
+    const remote = { id: "remote-x", nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "" };
     tree.setPeerLinks([{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }], agents: [remote], questions: [] }]);
     tree.maxHeight = 100;
     expect(computeStateColWidth(tree.visibleList)).toBeGreaterThan("waiting".length);
@@ -1895,7 +1900,7 @@ describe("fully qualified row keys", () => {
 
   test("a remote row in questionAgentKeys renders its name red, and selectAgentByKey selects it", () => {
     const { tree } = twoRepos();
-    const remote = (id: string) => ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", agentIcon: "⚙", state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null });
+    const remote = (id: string) => ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "" });
     tree.setPeerLinks([{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null,
       repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }], agents: [remote("asker"), remote("quiet")], questions: [] }]);
     tree.questionAgentKeys = new Set(["Laptop/alpha/asker"]);
@@ -1914,7 +1919,7 @@ describe("fully qualified row keys", () => {
 
   test("a vanished local row clamps within the local rows (local keys start with this machine's name)", () => {
     const { tree, betaDup } = twoRepos();
-    const remote = { id: "x", nickname: null, repoName: "r", repoRegistryName: "r", repoPath: "/r", agentIcon: "⚙", state: "running", agentType: null, manager: null, createdEpoch: 1_800_000_000, model: null };
+    const remote = { id: "x", nickname: null, repoName: "r", repoRegistryName: "r", repoPath: "/r", state: "running", agentType: null, manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "" };
     tree.setPeerLinks([{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, repos: [{ registryName: remote.repoRegistryName, displayName: remote.repoName, remoteUrl: null, relPath: null }], agents: [remote], questions: [] }]);
     tree.selectAgent(betaDup);
     tree.setFlatList(tree.flatList.filter((f) => !(f.kind === "agent" && f.agent === betaDup)));
@@ -2050,5 +2055,106 @@ describe("AgentTreeComponent agent keys", () => {
     expect(renamed?.kind === "agent" && tree.isFavorite(renamed.agent)).toBe(true);
     tree.setFavoritesOnly(true);
     expect(tree.visibleList.filter((f) => f.kind === "agent").map((f) => f.kind === "agent" && f.agent.repoName)).toEqual(["zweb"]);
+  });
+});
+
+// Phase 3 of docs/plans/local-remote-agent-sharing-plan.md: a remote agent
+// row is drawn by the local row's presenter, from plain fields, with the
+// remote marker and the guards for the other install's text.
+describe("one row layout for local and remote agents", () => {
+  type RemoteRow = Extract<RemoteEntry, { kind: "remote-agent" }>;
+  const now = () => Math.floor(Date.now() / 1000);
+  const remoteAgent = (overrides: Partial<RemoteAgent> = {}): RemoteAgent => ({
+    id: "twin", nickname: null, repoName: "myrepo", repoRegistryName: "myrepo", repoPath: "/r/myrepo", state: "waiting",
+    agentType: "worker", manager: null, createdEpoch: now() - 120, model: "sonnet", icon: "◆", summary: "Builds the parser", ...overrides,
+  });
+  const remoteRow = (remote: RemoteAgent, overrides: Partial<RemoteRow> = {}): RemoteRow => ({
+    kind: "remote-agent", peerId: "a1".repeat(32), peerName: "Laptop", remote, connector: "└── ", linkStatus: "connected", orphaned: false, ...overrides,
+  });
+  /** Every reset but the row's last re-applies `style`, so the marker runs the whole row. */
+  const styledThroughout = (line: string, style: string): boolean =>
+    line.startsWith(style) && line.split(RESET).slice(1, -1).every((part) => part.startsWith(style));
+
+  test("a remote row draws the local row's text: ⚠, icon, star, name, state, age, model and summary", () => {
+    const local = makeAgent("twin", "waiting", { age: "2m", orphaned: true });
+    local.meta = { ...local.meta, manager: "gone", summary: "Builds\nthe parser" };
+    const remote = remoteRow(remoteAgent({ manager: "gone" }), { orphaned: true });
+    for (const width of [COMPACT_WIDTH_THRESHOLD, 120]) {
+      for (const [selected, favorite, question] of [[false, false, false], [true, true, true], [false, true, false]] as const) {
+        const localLine = formatAgentRow(local, "└── ", selected, width, 20, 10, question, favorite);
+        const remoteLine = formatRemoteAgentRow(remote, selected, width, 20, 10, favorite, question);
+        expect(stripAnsi(remoteLine)).toBe(stripAnsi(localLine));
+        expect(localLine).not.toContain(ITALIC);
+        if (selected) expect(remoteLine.startsWith(REVERSE + ITALIC)).toBe(true);
+        else expect(styledThroughout(remoteLine, ITALIC)).toBe(true);
+      }
+    }
+    expect(stripAnsi(formatRemoteAgentRow(remote, false, 120, 20, 10)).trimEnd())
+      .toBe("└── ⚠ ◆ twin          waiting      2m  sonnet  Builds the parser");
+    expect(stripAnsi(formatRemoteAgentRow(remote, false, COMPACT_WIDTH_THRESHOLD, 20, 10)).trimEnd())
+      .toBe("└── ⚠ ◆ twin          waiting      2m");
+  });
+
+  test("an offline peer's row is italic and dim throughout, its state uncolored; a connected one's state takes the local color", () => {
+    const connected = formatRemoteAgentRow(remoteRow(remoteAgent()), false, 120, 20, 10, true, true);
+    expect(connected).toContain(`${getStateColors().waiting}waiting${RESET}`);
+    expect(connected).toContain(`${RED}twin${RESET}`);
+    for (const linkStatus of ["offline", "connecting"] as const) {
+      const offline = formatRemoteAgentRow(remoteRow(remoteAgent(), { linkStatus }), false, 120, 20, 10, true, true);
+      expect(styledThroughout(offline, ITALIC + DIM)).toBe(true);
+      expect(offline).toContain(`${ITALIC}${DIM}          waiting${RESET}`);
+    }
+  });
+
+  test("a state named after an inherited property is drawn as text in the unknown color, on a peer's row and a local one", () => {
+    const colors = getStateColors();
+    for (const state of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      const lines = [
+        formatRemoteAgentRow(remoteRow(remoteAgent({ state })), false, 120, 20, 16),
+        formatAgentRow(makeAgent("twin", state), "", false, 120, 20, 16),
+      ];
+      for (const line of lines) {
+        expect(stripAnsi(line)).toContain(` ${state} `);
+        expect(line).toContain(`${colors.unknown}${state}${RESET}`);
+        expect(line).not.toContain("function");
+        expect(line).not.toContain("[object");
+      }
+    }
+  });
+
+  test("a peer's state is cut to the state column; a local state is not", () => {
+    const remote = formatRemoteAgentRow(remoteRow(remoteAgent({ state: "s".repeat(50) })), false, 120, 20, 16);
+    expect(stripAnsi(remote)).toContain(`  ${"s".repeat(15)}…  `);
+    const local = formatAgentRow(makeAgent("twin", "rate_limited"), "", false, 120, 20, 8);
+    expect(stripAnsi(local)).toContain("  rate_limited  ");
+  });
+
+  test("a remote age counts from createdEpoch, clamped to between 0 and now; a missing model shows —", () => {
+    const age = (createdEpoch: number) => remoteRowFields(remoteRow(remoteAgent({ createdEpoch }))).age;
+    expect(age(now() - 3 * 3600)).toBe("3h");
+    expect(age(now() + 3600)).toBe("0s");
+    expect(age(Number.MAX_VALUE)).toBe("0s");
+    expect(age(-Number.MAX_VALUE)).toBe(`${Math.floor(now() / 86400)}d`);
+    expect(remoteRowFields(remoteRow(remoteAgent({ model: null }))).model).toBe("—");
+  });
+
+  test("the ⚠ and a two-cell icon count in the shared name column, so every state starts at one column", () => {
+    const tree = new AgentTreeComponent();
+    tree.machineName = "studio";
+    const local = makeAgent("local-a", "running", { repoName: "alpha", repoPath: "/repos/alpha" });
+    tree.setFlatList(flattenAgentTree(buildAgentTree([local]), ["alpha", "beta"].map((name) => ({ name, path: `/repos/${name}` }))));
+    tree.setPeerLinks([{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null,
+      repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }], questions: [],
+      agents: [
+        remoteAgent({ id: "bot", repoName: "alpha", repoRegistryName: "alpha", icon: "🤖", state: "running" }),
+        remoteAgent({ id: "lost", repoName: "alpha", repoRegistryName: "alpha", manager: "nobody", state: "running" }),
+      ] }]);
+    tree.maxHeight = 100;
+    const rows = tree.render(60).map(stripAnsi).filter((row) => row.includes(" running "));
+    expect(rows.map((row) => row.trim().replace(/ +/g, " "))).toEqual([
+      "├── ◆ local-a running 5m", "├── 🤖 bot running 2m", "└── ⚠ ◆ lost running 2m",
+    ]);
+    const stateColumns = rows.map((row) => visibleWidth(row.slice(0, row.indexOf(" running ") + 1)));
+    expect(new Set(stateColumns).size).toBe(1);
   });
 });

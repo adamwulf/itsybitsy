@@ -11,7 +11,7 @@ import { peerLinkStateText } from "./peers-dialog";
 import { isPidAliveCtx, isPidAliveSinceCtx } from "../agents";
 import type { RepoHealthReport } from "../health-check";
 import { getStateColors } from "./color-scheme";
-import { displayState, remoteStateColor } from "./agent-tree";
+import { displayState } from "./agent-tree";
 import { wrapLines, padLines } from "./wrap";
 import { RESET, BOLD, DIM, DIM_GRAY, GREEN, RED, YELLOW } from "./colors";
 import type { WorktreeCleanliness } from "../git-status";
@@ -45,6 +45,27 @@ export interface SelectedTeamInfo {
 
 /** Sub-field within the Info panel that has focus when the panel is focused. */
 export type InfoSubField = "default-type" | "notes";
+
+/**
+ * What the agent panel shows, as plain data. A local `Agent` and a peer's
+ * agent each build one, so both share one renderer and neither is ever built
+ * as the other's type.
+ */
+interface AgentInfoFields {
+  /** Drawn lines above Type: the process lights and Git Status locally, the Machine line for a remote agent. */
+  status: string[];
+  type: string;
+  /** Drawn lines between Type and Full id: Sandbox and Paths locally, none yet for a remote agent. */
+  policy: string[];
+  fullId: string;
+  id: string;
+  nickname: string | null;
+  /** The manager the agent names but its tree does not have, and why; null when it has none or it is found. */
+  orphan: { manager: string; reason: "archived" | "not found" } | null;
+  model: string;
+  /** The summary, else the prompt; empty shows no Summary section. */
+  summary: string;
+}
 
 export class InfoPanelComponent implements Component {
   agent: Agent | null = null;
@@ -154,6 +175,49 @@ export class InfoPanelComponent implements Component {
     return lines;
   }
 
+  /**
+   * The agent panel, local and remote, from plain fields: the status lines,
+   * Type, the policy lines, Full id, the nickname line, the orphan warning,
+   * Model and Summary. Every line is cut to the panel's width, so a long
+   * value, a peer's included, cannot break the layout.
+   */
+  private renderAgentFields(fields: AgentInfoFields, width: number): string[] {
+    const lines = [...fields.status];
+
+    lines.push(truncateToWidth(`${DIM}Type:${RESET} ${fields.type}`, width, ""));
+    lines.push(...fields.policy);
+
+    // The agent's fully qualified id (SPEC §17.1): the machine's clean name
+    // and the repo's registry name it belongs to. A local agent's is its row
+    // key; a remote agent's row key keeps the peer's display name instead.
+    // The tree shows only the name.
+    lines.push(truncateToWidth(`${DIM}Full id:${RESET} ${fields.fullId}`, width, ""));
+
+    // Identity line — only shown when a nickname is set, so the canonical id
+    // stays visible/copyable: `nickname (id: <id>)`. The sidebar tree shows the
+    // nickname ALONE, so without this the real id would be hidden. When there's
+    // no nickname the id is already the tree label, so we omit the line to
+    // avoid duplicating it in the sidebar.
+    if (fields.nickname) {
+      lines.push(truncateToWidth(`${BOLD}${fields.nickname}${RESET} ${DIM}(id: ${fields.id})${RESET}`, width, ""));
+    }
+
+    if (fields.orphan) {
+      lines.push(truncateToWidth(`${YELLOW}⚠ Manager ${fields.orphan.reason}: ${fields.orphan.manager}${RESET}`, width, ""));
+    }
+
+    lines.push(truncateToWidth(`${DIM}Model:${RESET} ${fields.model}`, width, ""));
+
+    if (fields.summary) {
+      lines.push(truncateToWidth(`${DIM}Summary:${RESET}`, width, ""));
+      for (const wl of wrapLines(fields.summary.replace(/\n/g, " "), width)) {
+        lines.push(truncateToWidth(wl, width, ""));
+      }
+    }
+
+    return padLines(lines, this.displayHeight);
+  }
+
   private renderAgentInfo(width: number): string[] {
     const agent = this.agent!;
     const lines: string[] = [];
@@ -179,12 +243,12 @@ export class InfoPanelComponent implements Component {
     // Agent type, directly under the stoplights. Legacy agents with no
     // `agentType` fall back to the `worker` boolean, same as `ib info`.
     const agentType = agent.meta.agentType ?? (agent.meta.worker ? "worker" : "manager");
-    lines.push(truncateToWidth(`${DIM}Type:${RESET} ${agentType}`, width, ""));
 
     // Keep the explicit sandbox state in the width-safe detail panel rather
     // than the tightly packed sidebar row. A missing legacy block is disabled.
+    const policy: string[] = [];
     const sandboxState = kernelSandboxStatus(agent.meta);
-    lines.push(truncateToWidth(`${DIM}Sandbox:${RESET} ${sandboxState}`, width, ""));
+    policy.push(truncateToWidth(`${DIM}Sandbox:${RESET} ${sandboxState}`, width, ""));
 
     // Resolved path policy (SPEC-PATH-ALLOWLIST §6.11), frozen in meta.paths.
     // Each non-empty list is shown compact on one truncated line so the operator
@@ -195,30 +259,17 @@ export class InfoPanelComponent implements Component {
     if (paths && paths.allowRead.length + paths.allowWrite.length + paths.deny.length > 0) {
       const summarizePaths = (label: string, entries: string[]): void => {
         if (entries.length === 0) return;
-        lines.push(truncateToWidth(`${DIM}${label}:${RESET} ${entries.join(", ")}`, width, ""));
+        policy.push(truncateToWidth(`${DIM}${label}:${RESET} ${entries.join(", ")}`, width, ""));
       };
       summarizePaths("Paths ro", paths.allowRead);
       summarizePaths("Paths rw", paths.allowWrite);
       summarizePaths("Paths deny", paths.deny);
     } else {
-      lines.push(truncateToWidth(`${DIM}Paths:${RESET} runtime roots only`, width, ""));
+      policy.push(truncateToWidth(`${DIM}Paths:${RESET} runtime roots only`, width, ""));
     }
 
-    // The agent's fully qualified id, its row key (SPEC §17.1): this machine's
-    // clean name and the repo's registry name it belongs to. The tree shows
-    // only the name.
-    lines.push(truncateToWidth(`${DIM}Full id:${RESET} ${localAgentKey(this.machineName, agent)}`, width, ""));
-
-    // Identity line — only shown when a nickname is set, so the canonical id
-    // stays visible/copyable: `nickname (id: <id>)`. The sidebar tree shows the
-    // nickname ALONE, so without this the real id would be hidden. When there's
-    // no nickname the id is already the tree label, so we omit the line to
-    // avoid duplicating it in the sidebar.
-    if (agent.meta.nickname) {
-      lines.push(truncateToWidth(`${BOLD}${agent.meta.nickname}${RESET} ${DIM}(id: ${agent.id})${RESET}`, width, ""));
-    }
-
-    // Orphan warning
+    // Orphan warning: an archived manager is still listed, a missing one is not.
+    let orphan: AgentInfoFields["orphan"] = null;
     if (agent.orphaned && agent.meta.manager) {
       const managerId = agent.meta.manager;
       const managerEntry = this.allAgents.find(
@@ -228,36 +279,31 @@ export class InfoPanelComponent implements Component {
         managerEntry && managerEntry.kind === "agent" && managerEntry.agent.archived
           ? "archived"
           : "not found";
-      lines.push(truncateToWidth(`${YELLOW}⚠ Manager ${reason}: ${managerId}${RESET}`, width, ""));
+      orphan = { manager: managerId, reason };
     }
 
-    // Model
-    lines.push(truncateToWidth(`${DIM}Model:${RESET} ${agent.meta.model}`, width, ""));
-
-    // Summary or prompt
-    const text = agent.meta.summary ?? agent.meta.prompt;
-    if (text) {
-      lines.push(truncateToWidth(`${DIM}Summary:${RESET}`, width, ""));
-      const wrapped = wrapLines(text.replace(/\n/g, " "), width);
-      for (const wl of wrapped) {
-        lines.push(truncateToWidth(wl, width, ""));
-      }
-    }
-
-    return padLines(lines, this.displayHeight);
+    return this.renderAgentFields({
+      status: lines,
+      type: agentType,
+      policy,
+      fullId: localAgentKey(this.machineName, agent),
+      id: agent.id,
+      nickname: agent.meta.nickname ?? null,
+      orphan,
+      model: agent.meta.model,
+      summary: agent.meta.summary ?? agent.meta.prompt,
+    }, width);
   }
 
   /**
-   * A selected remote row (SPEC §20.5), read-only. A remote agent shows
-   * the fields its install sent: id, nickname, repo, state, type, model and manager,
-   * with the peer's name. Every value is cut to the panel's width, so a long
-   * remote value cannot break the layout.
+   * A selected remote row (SPEC §20.5), read-only. A remote agent shows the
+   * local agent panel's fields its install sends (renderAgentFields), under
+   * a `Machine: <peer> · <link>` line in place of the local status lights.
    */
   private renderRemoteInfo(entry: RemoteEntry, width: number): string[] {
     const lines: string[] = [];
     const title = (text: string) => lines.push(truncateToWidth(`${BOLD}${text}${RESET} ${DIM}(read-only)${RESET}`, width, ""));
     const field = (label: string, value: string) => lines.push(truncateToWidth(`${DIM}${label}:${RESET} ${value}`, width, ""));
-    const notConnected = `${DIM}(peer not connected)${RESET}`;
     switch (entry.kind) {
       case "remote-coordinator": {
         const connection = peerLinkStateText(entry.linkStatus);
@@ -269,26 +315,23 @@ export class InfoPanelComponent implements Component {
       }
       case "remote-agent": {
         const agent = entry.remote;
-        const state = displayState(agent.state);
-        const stateText = entry.linkStatus !== "connected"
-          ? `${DIM}${state}${RESET} ${notConnected}`
-          : `${remoteStateColor(state)}${state}${RESET}`;
-        title("Remote agent");
         const connection = peerLinkStateText(entry.linkStatus);
         const nameWidth = width - visibleWidth(`Machine:  · ${connection}`);
         field("Machine", `${truncatePeerField(entry.peerName, nameWidth)} · ${connection}`);
-        field("Id", agent.id);
-        // The address commands take: the peer's clean name, not the display
-        // name its row key (peerEntryKey) and the Machine row use.
-        field("Full id", fullyQualifiedAgentId(cleanPeerName({ id: entry.peerId, name: entry.peerName }), agent.repoRegistryName, agent.id));
-        field("Nickname", agent.nickname ?? "—");
-        field("Repo", agent.repoName);
-        field("Path", agent.repoPath);
-        field("State", stateText);
-        field("Type", agent.agentType ?? "—");
-        field("Model", agent.model ?? "—");
-        field("Manager", agent.manager ?? "—");
-        break;
+        // Its install sends only active agents, so a manager it does not list is not found.
+        return this.renderAgentFields({
+          status: lines,
+          type: agent.agentType ?? "—",
+          policy: [],
+          // The address commands take: the peer's clean name, not the display
+          // name its row key (peerEntryKey) and the Machine row use.
+          fullId: fullyQualifiedAgentId(cleanPeerName({ id: entry.peerId, name: entry.peerName }), agent.repoRegistryName, agent.id),
+          id: agent.id,
+          nickname: agent.nickname,
+          orphan: entry.orphaned && agent.manager !== null ? { manager: agent.manager, reason: "not found" } : null,
+          model: agent.model ?? "—",
+          summary: agent.summary,
+        }, width);
       }
       case "remote-repo-header":
         title("Remote repo");

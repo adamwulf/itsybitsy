@@ -10460,7 +10460,7 @@ describe("Unified peer repos in the Agents tree", () => {
   });
 
   function remote(id: string, repoName: string, overrides: Partial<RemoteAgent> = {}): RemoteAgent {
-    return { id, nickname: null, repoName, repoRegistryName: repoName, repoPath: `/remote/${repoName}`, agentIcon: "⚙", state: "running", agentType: "worker", manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, ...overrides };
+    return { id, nickname: null, repoName, repoRegistryName: repoName, repoPath: `/remote/${repoName}`, state: "running", agentType: "worker", manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, icon: "⚙", summary: "", ...overrides };
   }
 
   /** Laptop B connected; Laptop C unreachable, offline; Laptop D never answered. */
@@ -10472,7 +10472,7 @@ describe("Unified peer repos in the Agents tree", () => {
         repos: repos("itsybitsy", "other-repo"),
         agents: [
           remote("worker-abc", "itsybitsy", { manager: "manager-def", nickname: "abc-nick", model: "codex:gpt-5-codex" }),
-          remote("manager-def", "itsybitsy", { state: "waiting", agentType: "manager", agentIcon: "棋" }),
+          remote("manager-def", "itsybitsy", { state: "waiting", agentType: "manager", icon: "棋" }),
           remote("agent-1", "other-repo", { state: "complete" }),
         ],
         questions: [],
@@ -11013,10 +11013,10 @@ describe("Unified peer repos in the Agents tree", () => {
   test("remote-only repos follow local rows in display order, with italic agents and dim stale rows", () => {
     const { dashboard } = setup();
     const raw = treeRows(dashboard);
-    expect(raw.map(stripAnsi).slice(1).map((r) => r.trimEnd().replace(/  +(waiting|running|complete)/, " $1"))).toEqual([
-      "▾ app", "└── ⚙ agent-1 running",
-      "▾ itsybitsy", "└── 棋 manager-def waiting", "    └── ⚙ abc-nick running",
-      "▾ other-repo", "└── ⚙ agent-1 complete",
+    expect(raw.map(stripAnsi).slice(1).map((r) => r.trimEnd().replace(/  +(waiting|running|complete) +\d+s$/, " $1 <age>"))).toEqual([
+      "▾ app", "└── ⚙ agent-1 running <age>",
+      "▾ itsybitsy", "└── 棋 manager-def waiting <age>", "    └── ⚙ abc-nick running <age>",
+      "▾ other-repo", "└── ⚙ agent-1 complete <age>",
     ]);
     expect(raw.map((r) => r.includes(ITALIC))).toEqual([false, false, true, false, true, true, false, true]);
     expect(raw[2]).toContain(DIM);
@@ -11180,11 +11180,16 @@ describe("Unified peer repos in the Agents tree", () => {
     for (const state of odd) expect(stripAnsi(rows)).toContain(state);
     expect(rows).not.toContain("function");
     expect(rows).not.toContain("[object");
-    selectByKey(dashboard, agentKey(PEER_B, "app", "odd-0"));
+    // The info panel shows a local agent's fields, which have no state line:
+    // none of the odd states draws anything inherited there either.
     dashboard.infoPanel.displayHeight = 20;
-    const info = dashboard.infoPanel.render(60).join("\n");
-    expect(stripAnsi(info)).toContain("State: constructor");
-    expect(info).not.toContain("function");
+    odd.forEach((_, i) => {
+      selectByKey(dashboard, agentKey(PEER_B, "app", `odd-${i}`));
+      const info = dashboard.infoPanel.render(60).join("\n");
+      expect(stripAnsi(info)).toContain(`Full id: laptop-b/app/odd-${i}`);
+      expect(info).not.toContain("function");
+      expect(info).not.toContain("[object");
+    });
   });
 
   test("running-only hides stopped remote agents and their empty header", () => {
@@ -11270,11 +11275,12 @@ describe("Unified peer repos in the Agents tree", () => {
       const rows = treeRows(dashboard, width);
       expect(rows.filter((r) => visibleWidth(r) > width)).toEqual([]);
       // The long name widens the shared name column, so the local and the
-      // short remote row lose their state off the right edge together.
+      // short remote row lose their state off the right edge together. The
+      // long one's manager is not among the peer's agents, so it is marked ⚠.
       expect(rows.map((r) => stripAnsi(r).trimEnd())).toEqual([
         "◆ agent-1",
         `▾ ${"r".repeat(width - 3)}…`,
-        `├── ⚙ ${"n".repeat(width - 6)}`,
+        `├── ⚠ ⚙ ${"n".repeat(width - 8)}`,
         "└── ⚙ short",
       ]);
       // The info panel and the whole screen fit too, with the long row selected.
@@ -11290,7 +11296,8 @@ describe("Unified peer repos in the Agents tree", () => {
     const { dashboard, service } = setup();
     service.set({ links: [{ ...links()[0]!, repos: repos("app"), agents: [remote("worker", "app", { state: "s".repeat(50) })] }] });
     const row = treeRows(dashboard, WIDTH).map(stripAnsi).find((r) => r.includes("worker"))!;
-    expect(row.trimEnd()).toMatch(new RegExp(`worker +${"s".repeat(15)}…$`));
+    // A full-width row: the age, then the model (none sent) and the empty summary.
+    expect(row.trimEnd()).toMatch(new RegExp(`worker +${"s".repeat(15)}… +\\d+s  —$`));
   });
 
   test("same-id agents in a shared repo keep their own highlight and info when peer rows move or disconnect", () => {
@@ -11367,18 +11374,13 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(service.fetchAgentPrompt.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
       dashboard.infoPanel.displayHeight = 20;
       const info = dashboard.infoPanel.render(60).map((r) => stripAnsi(r).trimEnd()).filter((r) => r !== "");
+      // The local panel's fields, with the Machine line for the local status lights.
       expect(info).toEqual([
-        "Remote agent (read-only)",
         "Machine: Laptop B · connected",
-        "Id: worker-abc",
-        "Full id: laptop-b/itsybitsy/worker-abc",
-        "Nickname: abc-nick",
-        "Repo: itsybitsy",
-        "Path: /remote/itsybitsy",
-        "State: running",
         "Type: worker",
+        "Full id: laptop-b/itsybitsy/worker-abc",
+        "abc-nick (id: worker-abc)",
         "Model: codex:gpt-5-codex",
-        "Manager: manager-def",
       ]);
 
       // Cycling to TREE is still available. Selecting the manager opens its own capture.
@@ -13504,7 +13506,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("j");
     expect(keyOf(dashboard)).toBe(beta);
     expect(dashboard.infoPanel.remote).toMatchObject({ kind: "remote-agent", remote: { repoPath: "/remote/beta", state: "waiting" } });
-    expect(treeRows(dashboard).filter((r) => r.includes("\x1b[7m")).map((r) => stripAnsi(r).trim())).toEqual([expect.stringMatching(/^└── ⚙ dup +waiting$/)]);
+    expect(treeRows(dashboard).filter((r) => r.includes("\x1b[7m")).map((r) => stripAnsi(r).trim())).toEqual([expect.stringMatching(/^└── ⚙ dup +waiting +\d+s$/)]);
     dashboard.handleInput("j");
     dashboard.handleInput("j");
     expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "gamma", "after"));
@@ -13518,7 +13520,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("3");
     expect(treeRows(dashboard).map((r) => stripAnsi(r).trim()).filter((r) => /▾|└──/.test(r))).toEqual([
       "▾ beta",
-      expect.stringMatching(/^└── ⚙ dup +waiting$/),
+      expect.stringMatching(/^└── ⚙ dup +waiting +\d+s$/),
     ]);
   });
 
@@ -14036,7 +14038,7 @@ describe("Unified peer repos in the Agents tree", () => {
     const rows = treeRows(dashboard).map((r) => stripAnsi(r).trimEnd());
     expect(rows.filter((r) => /Laptop|▾|└──/.test(r))).toEqual([
       "▾ itsybitsy",
-      "└── ⚙ abc-nick  running",
+      expect.stringMatching(/^└── ⚙ abc-nick  running +\d+s$/),
     ]);
     expect(keyOf(dashboard)).toBe(WORKER_KEY);
   });

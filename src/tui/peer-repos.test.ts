@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import type { RemoteAgent } from "../peers/peer-link";
 import type { PeerLinkState } from "../peers/poller";
 import { collectPeerRepos, visibleRemoteAgents, MAX_REMOTE_DEPTH } from "./peer-repos";
+import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 
 function agent(id: string, manager: string | null = null, createdEpoch = 0): RemoteAgent {
-  return { id, manager, state: "running", agentType: "worker", agentIcon: "⚙", nickname: null,
-    repoRegistryName: "App", repoName: "App", repoPath: "/peer/app", createdEpoch, model: null };
+  return { id, manager, state: "running", agentType: "worker", nickname: null,
+    repoRegistryName: "App", repoName: "App", repoPath: "/peer/app", createdEpoch, model: null, icon: "⚙", summary: "" };
 }
 
 function link(id: string, name: string, agents: RemoteAgent[]): PeerLinkState {
@@ -74,4 +75,25 @@ test("deep manager chains keep bounded connectors", () => {
   const drawn = rows(agents);
   expect(drawn).toHaveLength(40);
   expect(Math.max(...drawn.map((r) => r.connector.length))).toBe(MAX_REMOTE_DEPTH * 4);
+});
+
+test("an agent whose manager its peer does not list in that repo is orphaned, as a local agent is", () => {
+  const coordinator = { ...agent("App", null, 1), agentType: REPO_COORDINATOR_TYPE };
+  const other = { ...agent("other-mgr", null, 1), repoRegistryName: "Lib", repoName: "Lib", repoPath: "/peer/lib" };
+  const desk = link("a", "Desk", [
+    agent("mgr", null, 10), agent("kid", "mgr", 20), agent("root", null, 30),
+    // The hidden repo coordinator is still its children's manager.
+    coordinator, agent("coordinated", "App", 40),
+    agent("lost", "gone", 50),
+    // A manager in another repo, or on another peer, is not this agent's.
+    other, agent("cross-repo", "other-mgr", 60), agent("cross-peer", "laptop-mgr", 70),
+  ]);
+  const laptop = link("b", "Laptop", [agent("laptop-mgr", null, 5)]);
+  const repo = collectPeerRepos([desk, laptop]).get("/app")!;
+  const orphaned = Object.fromEntries(repo.nodes.map(({ row }) => [`${row.peerName}/${row.remote.id}`, row.orphaned]));
+  expect(orphaned).toEqual({
+    "Laptop/laptop-mgr": false,
+    "Desk/mgr": false, "Desk/kid": false, "Desk/root": false, "Desk/coordinated": false,
+    "Desk/lost": true, "Desk/cross-repo": true, "Desk/cross-peer": true,
+  });
 });

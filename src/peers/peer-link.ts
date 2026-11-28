@@ -29,8 +29,9 @@ import { singleLine } from "./single-line";
  *
  * A request over its op-specific cap, or one that is not UTF-8, not JSON, not an object
  * or has no op, closes the connection with {@link PEER_CLOSE.error} and the
- * reason. The agent list carries only the fields of {@link RemoteAgent} (SPEC §20.4), never
- * prompts, logs or tmux output, and never the system coordinator. A prompt is read
+ * reason. The agent list carries only the fields of {@link RemoteAgent} (SPEC §20.4): a
+ * 160-character one-line excerpt of each summary or prompt, never a whole prompt,
+ * logs or tmux output, and never the system coordinator. A prompt is read
  * on its own request, only while the other side shows it.
  *
  * The transport is the pair protocol's seam ({@link PairConnection}):
@@ -52,7 +53,8 @@ import {
 } from "./send-frame";
 import { isStoredRepoName, repoDisplayName, type RepoEntry } from "../registry";
 import { isValidAgentId } from "../validation";
-import { resolveAgentIcon, type Agent, type PendingQuestion } from "../agents";
+import { resolveAgentIcon, type Agent, type AgentMeta, type PendingQuestion } from "../agents";
+import { truncateToWidth } from "@mariozechner/pi-tui";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { isSafeCloneRelPath } from "../clone-repo";
 import { PairProtocolError, type PairCloseInfo, type PairConnection, type PairStream } from "./pairing";
@@ -132,14 +134,46 @@ export interface RemoteAgent {
   /** The agent's state on the other install (an AgentState there; kept as text here). */
   state: string;
   agentType: string | null;
-  /** The symbol shown in the sending install's agent tree. */
-  agentIcon: string;
   /** The id of the agent's manager, so the receiving side can nest it. */
   manager: string | null;
   /** The agent's `meta.created_epoch` (seconds), so the receiving side can sort it in spawn order. */
   createdEpoch: number;
   /** The agent's `meta.model` (`<cli>:<model>`), so the receiving side slices the right CLI's input box off its capture and shows it as the info panel's `Model:` row. */
   model: string | null;
+  /** The agent's type icon on the other install (`resolveAgentIcon`); at most two cells once received. */
+  icon: string;
+  /**
+   * A one-line excerpt of the agent's `meta.summary`, else its `meta.prompt`,
+   * of at most {@link REMOTE_SUMMARY_MAX_CHARS} characters: what the receiving
+   * row and info panel show. The full prompt is read on its own request.
+   */
+  summary: string;
+}
+
+/** The longest summary excerpt in an agent entry, in characters (code points), its `…` included. */
+export const REMOTE_SUMMARY_MAX_CHARS = 160;
+/** The widest agent icon drawn from the other side, in terminal cells. */
+const REMOTE_ICON_MAX_CELLS = 2;
+
+/** `text` cut to `max` code points, the last one `…` when it is cut. */
+function capChars(text: string, max: number): string {
+  if (text.length <= max) return text;
+  // Each code point is one or two UTF-16 units, so a text of more than
+  // 2 * max units has more than max code points: only its head is split.
+  const head = Array.from(text.slice(0, 2 * max));
+  if (head.length <= max && text.length <= 2 * max) return text;
+  return `${head.slice(0, max - 1).join("")}…`;
+}
+
+/**
+ * The summary excerpt of an agent entry: the summary, else the prompt, with
+ * newlines as spaces, as the local row shows it, cut to
+ * {@link REMOTE_SUMMARY_MAX_CHARS}. It is cut first, so a long prompt costs
+ * only its head on every poll; a newline and a space are one unit each, so
+ * the cut falls in the same place.
+ */
+export function summaryExcerpt(meta: Pick<AgentMeta, "summary" | "prompt">): string {
+  return capChars(meta.summary ?? meta.prompt, REMOTE_SUMMARY_MAX_CHARS).replace(/\n/g, " ");
 }
 
 export interface RemoteRepo {
@@ -285,7 +319,7 @@ function sendDiagnostic(text: string) {
 
 /**
  * The reply's agent list, from the watcher's last fully detected snapshot
- * (`AgentWatcher.lastDetectedAgents` in `ib watch`): the
+ * (`AgentWatcher.lastDetectedAgents` in `ib watch`): the twelve
  * allowed fields of each agent, and no system coordinator. (The system
  * coordinator has no agent directory, so the watcher never lists it; the
  * filter keeps it out even if that changes.)
@@ -301,10 +335,11 @@ export function toRemoteAgents(agents: readonly Agent[]): RemoteAgent[] {
       repoPath: a.repoPath,
       state: a.state,
       agentType: a.meta.agentType ?? null,
-      agentIcon: resolveAgentIcon(a.meta),
       manager: a.meta.manager ?? null,
       createdEpoch: a.meta.created_epoch,
       model: a.meta.model ?? null,
+      icon: resolveAgentIcon(a.meta),
+      summary: summaryExcerpt(a.meta),
     }));
 }
 
@@ -363,16 +398,29 @@ export function decodePeerRequest(bytes: Uint8Array): Record<string, unknown> & 
 const cleanField = (text: string): string => text.replace(/[\p{Cc}\p{Cf}]/gu, "");
 /** {@link cleanField} for multi-line text: newlines are kept and tabs become spaces. */
 const cleanLines = (text: string): string => expandTabs(text).replace(/[^\P{Cc}\n]|\p{Cf}/gu, "");
+/**
+ * A received icon: {@link cleanField}, then cut to {@link REMOTE_ICON_MAX_CELLS}
+ * cells as the tree measures them, so it cannot widen the name column.
+ * (`truncateToWidth` adds a reset when it cuts; the cleaned text has no other escape.)
+ */
+const cleanIcon = (text: string): string => truncateToWidth(cleanField(text), REMOTE_ICON_MAX_CELLS, "").replaceAll("\x1b[0m", "");
+/**
+ * A received summary excerpt: one line, control characters as spaces and
+ * format characters dropped, cut to {@link REMOTE_SUMMARY_MAX_CHARS}.
+ */
+const cleanExcerpt = (text: string): string =>
+  capChars(text.replace(/\p{Cc}/gu, " ").replace(/\p{Cf}/gu, ""), REMOTE_SUMMARY_MAX_CHARS);
 
 function parseRemoteAgent(entry: unknown, index: number): RemoteAgent {
   const malformed = () => new PeerProtocolError(`agent ${index} in the reply is malformed`);
   if (typeof entry !== "object" || entry === null || Array.isArray(entry)) throw malformed();
   const e = entry as Record<string, unknown>;
-  const required = (key: string): string => {
+  const text = (key: string): string => {
     const value = e[key];
     if (typeof value !== "string") throw malformed();
-    return cleanField(value);
+    return value;
   };
+  const required = (key: string): string => cleanField(text(key));
   const optional = (key: string): string | null => {
     const value = e[key];
     if (value === undefined || value === null) return null;
@@ -391,10 +439,11 @@ function parseRemoteAgent(entry: unknown, index: number): RemoteAgent {
     repoPath: required("repoPath"),
     state: required("state"),
     agentType: optional("agentType"),
-    agentIcon: required("agentIcon"),
     manager: optional("manager"),
     createdEpoch,
     model: optional("model"),
+    icon: cleanIcon(text("icon")),
+    summary: cleanExcerpt(text("summary")),
   };
 }
 

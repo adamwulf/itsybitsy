@@ -60,6 +60,8 @@ interface MachineRoot {
   root: RemoteAgent;
   children: Map<RemoteAgent, RemoteAgent[]>;
   visited: Set<RemoteAgent>;
+  /** The ids of every agent the machine reports in the repo, its repo coordinator included: a manager among them is found. */
+  ids: ReadonlySet<string>;
 }
 
 /**
@@ -85,14 +87,21 @@ export function collectPeerRepos(links: readonly PeerLinkState[]): Map<string, P
         Object.assign(known.header, { remoteUrl, relPath, remoteUrlPeer: link.name });
       }
     }
+    // A hidden repo coordinator still counts as its children's manager, as it does locally.
+    const idsByRepo = new Map<string, Set<string>>();
     for (const agent of link.agents ?? []) {
-      if (agent.agentType !== REPO_COORDINATOR_TYPE) byRepo.get(repoRowKey(agent.repoRegistryName))?.push(agent);
+      const key = repoRowKey(agent.repoRegistryName);
+      const ids = idsByRepo.get(key);
+      if (ids) ids.add(agent.id);
+      else idsByRepo.set(key, new Set([agent.id]));
+      if (agent.agentType !== REPO_COORDINATOR_TYPE) byRepo.get(key)?.push(agent);
     }
     for (const [key, agents] of byRepo) {
       const { roots: machineRoots, children } = machineForest(agents);
       const visited = new Set<RemoteAgent>();
+      const ids = idsByRepo.get(key) ?? new Set<string>();
       const list = roots.get(key) ?? [];
-      for (const root of machineRoots) list.push({ link, root, children, visited });
+      for (const root of machineRoots) list.push({ link, root, children, visited, ids });
       roots.set(key, list);
     }
   }
@@ -207,7 +216,7 @@ function machineForest(agents: RemoteAgent[]): { roots: RemoteAgent[]; children:
 
 function appendTrees(repo: PeerRepo, roots: readonly MachineRoot[]): void {
   // A cycle can revisit a node, but the parent always precedes its child.
-  for (const { link, root, children, visited } of roots) {
+  for (const { link, root, children, visited, ids } of roots) {
     const stack = [{ agent: root, parent: -1 }];
     while (stack.length > 0) {
       const { agent, parent } = stack.pop()!;
@@ -217,7 +226,7 @@ function appendTrees(repo: PeerRepo, roots: readonly MachineRoot[]): void {
       repo.nodes.push({
         parent,
         row: { kind: "remote-agent", peerId: link.id, peerName: link.name, remote: agent,
-          connector: "", linkStatus: peerLinkStatus(link) },
+          connector: "", linkStatus: peerLinkStatus(link), orphaned: agent.manager !== null && !ids.has(agent.manager) },
       });
       const kids = children.get(agent) ?? [];
       for (let i = kids.length - 1; i >= 0; i--) stack.push({ agent: kids[i]!, parent: index });

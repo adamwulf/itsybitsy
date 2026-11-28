@@ -2165,7 +2165,11 @@ export type RemoteEntry =
       linkStatus: import("./peers/poller").PeerLinkStatus; connectedAt: number | null; lastOkAt: number | null }
   | { kind: "remote-repo-header"; peerName: string; repoName: string; repoRegistryName: string; agentCount: number;
       remoteUrl: string | null; relPath: string | null; remoteUrlPeer: string | null }
-  | { kind: "remote-agent"; peerId: string; peerName: string; remote: RemoteAgent; connector: string; linkStatus: PeerLinkStatus };
+  /**
+   * `orphaned`: the agent names a manager that is not among its peer's agents
+   * in that repo, as `Agent.orphaned` is for a local agent (SPEC §20.5).
+   */
+  | { kind: "remote-agent"; peerId: string; peerName: string; remote: RemoteAgent; connector: string; linkStatus: PeerLinkStatus; orphaned: boolean };
 
 /**
  * Whether an agent's render state should count as "actively working" for the

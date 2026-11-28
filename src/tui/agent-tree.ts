@@ -114,11 +114,43 @@ export function favoriteStar(isFavorite: boolean, selected: boolean = false): st
   return selected ? "★ " : `${YELLOW}★${RESET} `;
 }
 
+/**
+ * What an agent row shows, as plain data. A local `Agent` (formatAgentRow)
+ * and a peer's agent (formatRemoteAgentRow) each map onto it, so both kinds
+ * share one row layout and neither is ever built as the other's type.
+ */
+export interface AgentRowFields {
+  /** The agent names a manager that is not found: drawn as a `⚠ ` prefix. */
+  orphaned: boolean;
+  icon: string;
+  /** The nickname, else the id (agentDisplayName, remoteDisplayName). */
+  name: string;
+  /** The agent's state, shown through displayState. */
+  state: string;
+  age: string;
+  model: string;
+  /** One line of the summary, else the prompt; shown in full-width rows only. */
+  summary: string;
+}
+
+/**
+ * A peer's row: the remote marker, plus the guards for the other install's
+ * text that formatAgentFieldsRow keeps for it. Italic, and italic plus dim
+ * with an uncolored state while the peer is not connected.
+ */
+export interface PeerRowMarker {
+  offline: boolean;
+}
+
+/** The visible width of a row's name prefix (connector + ⚠ + icon + star + name). */
+function rowNamePrefixWidth(row: Pick<AgentRowFields, "orphaned" | "icon" | "name">, connector: string, isFavorite: boolean): number {
+  const orphanedPrefix = row.orphaned ? "⚠ " : "";
+  return visibleWidth(`${connector}${orphanedPrefix}${row.icon} ${favoriteStar(isFavorite)}${row.name}`);
+}
+
 /** Compute the visible width of the name prefix (connector + icon + star + repo/id) for an agent row */
 function agentNamePrefixWidth(agent: Agent, connector: string, isFavorite: boolean): number {
-  const orphanedPrefix = agent.orphaned ? "⚠ " : "";
-  const icon = agentIcon(agent);
-  return visibleWidth(`${connector}${orphanedPrefix}${icon} ${favoriteStar(isFavorite)}${agentDisplayName(agent)}`);
+  return rowNamePrefixWidth({ orphaned: !!agent.orphaned, icon: agentIcon(agent), name: agentDisplayName(agent) }, connector, isFavorite);
 }
 
 /** Width threshold at or below which compact mode is used */
@@ -140,25 +172,66 @@ export function formatAgentRow(
   hasQuestion: boolean = false,
   isFavorite: boolean = false,
 ): string {
+  const row: AgentRowFields = {
+    orphaned: !!agent.orphaned,
+    icon: agentIcon(agent),
+    name: agentDisplayName(agent),
+    state: agent.state,
+    age: agent.age,
+    model: agent.meta.model,
+    summary: (agent.meta.summary ?? agent.meta.prompt).replace(/\n/g, " "),
+  };
+  return formatAgentFieldsRow(row, connector, selected, width, nameColWidth, stateColWidth, hasQuestion, isFavorite);
+}
+
+/**
+ * The agent row layout, local and remote: `<connector>[⚠ ]<icon> [★ ]<name>
+ * <state>  <age>`, plus `  <model>  <summary>` above COMPACT_WIDTH_THRESHOLD.
+ * The name is red while the agent has a pending question. A row wider than
+ * `width` is cut at its right edge, never by moving its state column.
+ *
+ * The state color is looked up as an own property (remoteStateColor), so a
+ * state such as `constructor` never picks an inherited function. A peer's row
+ * (`peer`) also keeps the remote marker and cuts its state to the state
+ * column, since both are the other install's text.
+ */
+export function formatAgentFieldsRow(
+  row: AgentRowFields,
+  connector: string,
+  selected: boolean,
+  width: number,
+  nameColWidth: number,
+  stateColWidth: number,
+  hasQuestion: boolean,
+  isFavorite: boolean,
+  peer?: PeerRowMarker,
+): string {
   const compact = width <= COMPACT_WIDTH_THRESHOLD;
-  const orphanedPrefix = agent.orphaned ? "⚠ " : "";
-  const icon = agentIcon(agent);
-  const state = displayState(agent.state);
-  const stateColor = getStateColors()[state] ?? getStateColors().unknown;
+  const orphanedPrefix = row.orphaned ? "⚠ " : "";
+  const fullState = displayState(row.state);
+  const state = peer ? truncatePeerField(fullState, stateColWidth) : fullState;
+  const stateColor = peer?.offline ? "" : remoteStateColor(fullState);
 
   const nameColor = hasQuestion ? RED : "";
   const nameEnd = hasQuestion ? RESET : "";
-  const namePrefix = `${connector}${orphanedPrefix}${icon} ${favoriteStar(isFavorite, selected)}${nameColor}${agentDisplayName(agent)}${nameEnd}`;
+  const namePrefix = `${connector}${orphanedPrefix}${row.icon} ${favoriteStar(isFavorite, selected)}${nameColor}${row.name}${nameEnd}`;
   const namePad = Math.max(0, nameColWidth - visibleWidth(namePrefix));
-  const coloredState = `${stateColor}${state}${RESET}${" ".repeat(Math.max(0, stateColWidth - state.length))}`;
-  const paddedAge = agent.age.padStart(AGE_COL_WIDTH);
+  // The color ends at the state word, before its padding: under a selected
+  // row's REVERSE the state color becomes the background, so a color left on
+  // through the padding would paint past the word.
+  const coloredState = `${stateColor}${state}${RESET}${" ".repeat(Math.max(0, stateColWidth - visibleWidth(state)))}`;
+  const paddedAge = row.age.padStart(AGE_COL_WIDTH);
 
   let line: string;
   if (compact) {
     line = `${namePrefix}${" ".repeat(namePad)}  ${coloredState}  ${paddedAge}`;
   } else {
-    const promptText = (agent.meta.summary ?? agent.meta.prompt).replace(/\n/g, " ");
-    line = `${namePrefix}${" ".repeat(namePad)}  ${coloredState}  ${paddedAge}  ${agent.meta.model}  ${promptText}`;
+    line = `${namePrefix}${" ".repeat(namePad)}  ${coloredState}  ${paddedAge}  ${row.model}  ${row.summary}`;
+  }
+  if (peer) {
+    // The remote marker runs the whole row: re-applied after every reset.
+    const style = peer.offline ? ITALIC + DIM : ITALIC;
+    line = `${style}${line.replaceAll(RESET, RESET + style)}${RESET}`;
   }
 
   return highlightRow(truncateToWidth(line, width, ""), selected, width);
@@ -242,13 +315,29 @@ export function formatRemoteRepoRow(
 }
 
 /**
- * A remote agent row: `<connector><icon> [★] <name>  <state>`, indented under its repo
- * header. nameColWidth and stateColWidth are the tree's shared columns, so
- * the state lines up with the local rows' state; as on a local row, a row
- * wider than the pane is cut at its right edge. The state is cut to its
- * column, since it is the other install's text. Dimmed while the peer is not
- * connected. The name is red while the agent has a pending question, as on a
- * local row.
+ * A remote agent's row fields. Age is counted from the peer's `createdEpoch`,
+ * clamped to between 0 and now, so a skewed or hostile clock cannot draw a
+ * negative or exponent-length age.
+ */
+export function remoteRowFields(entry: Extract<RemoteEntry, { kind: "remote-agent" }>): AgentRowFields {
+  const { remote } = entry;
+  const now = Math.floor(Date.now() / 1000);
+  return {
+    orphaned: entry.orphaned,
+    icon: remote.icon,
+    name: remoteDisplayName(remote),
+    state: remote.state,
+    age: computeAge(Math.min(now, Math.max(0, remote.createdEpoch))),
+    model: remote.model ?? "—",
+    summary: remote.summary,
+  };
+}
+
+/**
+ * A remote agent row, in the local row layout (formatAgentFieldsRow) with
+ * the remote marker: italic, and dimmed while the peer is not connected.
+ * nameColWidth and stateColWidth are the tree's shared columns, so its
+ * columns line up with the local rows'.
  */
 export function formatRemoteAgentRow(
   entry: Extract<RemoteEntry, { kind: "remote-agent" }>,
@@ -259,21 +348,8 @@ export function formatRemoteAgentRow(
   isFavorite = false,
   hasQuestion = false,
 ): string {
-  const offline = entry.linkStatus !== "connected";
-  const style = offline ? ITALIC + DIM : ITALIC;
-  const prefix = entry.connector + entry.remote.agentIcon + " " + favoriteStar(isFavorite, selected).replace(RESET, RESET + style);
-  const name = remoteDisplayName(entry.remote);
-  const namePad = " ".repeat(Math.max(0, nameColWidth - visibleWidth(prefix) - visibleWidth(name)));
-  const fullState = displayState(entry.remote.state);
-  const state = truncatePeerField(fullState, stateColWidth);
-  const statePad = " ".repeat(Math.max(0, stateColWidth - visibleWidth(state)));
-  // The styling ends at the state word, before its padding, as on a local row:
-  // under a selected row's REVERSE the state color becomes the background, so
-  // a color left on through the padding would paint past the word.
-  const stateColor = offline ? "" : remoteStateColor(fullState);
-  const coloredName = hasQuestion ? `${RED}${name}${RESET}${style}` : name;
-  const line = `${style}${prefix}${coloredName}${namePad}  ${stateColor}${state}${RESET}${statePad}`;
-  return highlightRow(truncateToWidth(line, width, ""), selected, width);
+  return formatAgentFieldsRow(remoteRowFields(entry), entry.connector, selected, width, nameColWidth, stateColWidth,
+    hasQuestion, isFavorite, { offline: entry.linkStatus !== "connected" });
 }
 
 /**
@@ -1546,8 +1622,8 @@ export class AgentTreeComponent implements Component {
       } else if (item.kind === "remote-coordinator") {
         maxNameWidth = Math.max(maxNameWidth, visibleWidth(PEER_BRANCH_LAST + item.peerName));
       } else if (item.kind === "remote-agent") {
-        const star = favoriteStar(this.favoriteAgentIds.has(peerEntryKey(item)));
-        maxNameWidth = Math.max(maxNameWidth, visibleWidth(repoIndent + item.connector + item.remote.agentIcon + " " + star + remoteDisplayName(item.remote)));
+        const isFavorite = this.favoriteAgentIds.has(peerEntryKey(item));
+        maxNameWidth = Math.max(maxNameWidth, rowNamePrefixWidth(remoteRowFields(item), repoIndent + item.connector, isFavorite));
       }
     }
     const stateColWidth = computeStateColWidth(visible);

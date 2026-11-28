@@ -2,7 +2,9 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { InfoPanelComponent } from "./info-panel";
 import { makeAgent, makeFlatAgent, makeFlatRepoHeader, setAgentState } from "../test-utils";
 import { stripAnsi } from "../parse-state";
-import type { FlatEntry } from "../agents";
+import type { FlatEntry, RemoteEntry } from "../agents";
+import type { RemoteAgent } from "../peers/peer-link";
+import { visibleWidth } from "@mariozechner/pi-tui";
 import {
   CLAUDE_PID_START_MARGIN_SECONDS,
   isPidAliveCtx,
@@ -778,5 +780,106 @@ describe("InfoPanelComponent", () => {
       const text = panel.render(60).map(stripAnsi).join("\n");
       expect(text).toContain("No selection");
     });
+  });
+});
+
+// Phase 3 of docs/plans/local-remote-agent-sharing-plan.md: one agent panel
+// renderer, fed plain fields by a local agent and by a peer's agent.
+describe("agent panel, local and remote", () => {
+  type RemoteRow = Extract<RemoteEntry, { kind: "remote-agent" }>;
+  const remoteRow = (remote: Partial<RemoteAgent> = {}, row: Partial<RemoteRow> = {}): RemoteRow => ({
+    kind: "remote-agent", peerId: "a1".repeat(32), peerName: "Laptop", connector: "", linkStatus: "connected", orphaned: false,
+    remote: { id: "agent-1", nickname: null, repoName: "App", repoRegistryName: "app", repoPath: "/peer/app", state: "running",
+      agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: "claude:sonnet", icon: "⚙", summary: "Builds the parser", ...remote },
+    ...row,
+  });
+  const lines = (panel: InfoPanelComponent, width = 60) => panel.render(width).map((line) => stripAnsi(line).trimEnd()).filter(Boolean);
+  const panelFor = (setup: (panel: InfoPanelComponent) => void) => {
+    const panel = new InfoPanelComponent();
+    panel.displayHeight = 20;
+    setup(panel);
+    return panel;
+  };
+  /** A local agent with every field the shared part of the panel draws. */
+  const localAgent = () => {
+    const agent = makeAgent({ id: "agent-1", repoPath: "/repos/app", repoName: "app" });
+    Object.assign(agent.meta, { agentType: "worker", nickname: "nick", manager: "gone", summary: "Builds\nthe parser",
+      paths: { allowRead: ["/a"], allowWrite: ["/b"], deny: [] } });
+    agent.orphaned = true;
+    return agent;
+  };
+
+  afterEach(() => {
+    isPidAliveCtx.reset();
+    isPidAliveSinceCtx.reset();
+  });
+
+  test("a local agent's panel keeps its lines and their order", () => {
+    isPidAliveCtx.set(() => false);
+    isPidAliveSinceCtx.set(() => false);
+    const agent = localAgent();
+    const panel = panelFor((p) => {
+      p.machineName = "studio";
+      p.agent = agent;
+      p.allAgents = [makeFlatAgent(agent)];
+    });
+    expect(lines(panel)).toEqual([
+      "● Claude", "● Watchdog", "● Tmux", "● Git Status",
+      "Type: worker", "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
+      "Full id: studio/app/agent-1", "nick (id: agent-1)", "⚠ Manager not found: gone",
+      "Model: claude:sonnet", "Summary:", "Builds the parser",
+    ]);
+  });
+
+  test("a remote agent shows the local panel's lines it has, under its Machine line", () => {
+    isPidAliveCtx.set(() => false);
+    isPidAliveSinceCtx.set(() => false);
+    const agent = localAgent();
+    const local = lines(panelFor((p) => {
+      p.machineName = "laptop"; // A machine name is read in clean form.
+      p.agent = agent;
+      p.allAgents = [makeFlatAgent(agent)];
+    }));
+    const remote = lines(panelFor((p) => {
+      p.remote = remoteRow({ id: "agent-1", nickname: "nick", manager: "gone" }, { orphaned: true });
+    }));
+    expect(remote).toEqual([
+      "Machine: Laptop · connected", "Type: worker", "Full id: laptop/app/agent-1", "nick (id: agent-1)",
+      "⚠ Manager not found: gone", "Model: claude:sonnet", "Summary:", "Builds the parser",
+    ]);
+    // The same lines as the local panel, without the process lights, Git Status, Sandbox and Paths.
+    expect(local.filter((line) => !/^(● |Sandbox:|Paths)/.test(line))).toEqual(remote.slice(1));
+  });
+
+  test("a remote agent's panel draws the Machine line's link word in color and leaves out lines it has no value for", () => {
+    for (const [linkStatus, color] of [["connected", GREEN], ["connecting", YELLOW], ["offline", RED]] as const) {
+      const panel = panelFor((p) => { p.remote = remoteRow({ agentType: null, model: null, summary: "" }, { linkStatus }); });
+      expect(lines(panel)).toEqual([`Machine: Laptop · ${linkStatus}`, "Type: —", "Full id: laptop/app/agent-1", "Model: —"]);
+      expect(panel.render(60)[0]).toContain(`${color}${linkStatus}`);
+    }
+    // A manager its peer lists is not an orphan.
+    const found = panelFor((p) => { p.remote = remoteRow({ manager: "mgr" }); });
+    expect(lines(found).some((line) => line.includes("Manager"))).toBe(false);
+  });
+
+  test("a remote state named after an inherited property draws nothing inherited", () => {
+    for (const state of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      const text = panelFor((p) => { p.remote = remoteRow({ state }); }).render(60).join("\n");
+      expect(text).not.toContain("function");
+      expect(text).not.toContain("[object");
+      expect(stripAnsi(text)).toContain("Full id: laptop/app/agent-1");
+    }
+  });
+
+  test("every remote line is cut to the panel's width, the summary wrapped", () => {
+    const long = (c: string) => c.repeat(200);
+    const panel = panelFor((p) => {
+      p.remote = remoteRow({ id: long("i"), nickname: long("n"), agentType: long("t"), manager: long("m"), model: long("x"), summary: long("s ") }, { orphaned: true, peerName: long("P") });
+    });
+    for (const width of [20, 40, 60]) {
+      const drawn = panel.render(width);
+      expect(drawn.filter((line) => visibleWidth(line) > width)).toEqual([]);
+      expect(drawn.map(stripAnsi).filter((line) => line.startsWith("s s")).length).toBeGreaterThan(1);
+    }
   });
 });

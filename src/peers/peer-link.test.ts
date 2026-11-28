@@ -39,6 +39,8 @@ import {
   requestAgents,
   serveTrustedConnection,
   formatLinkUptime,
+  REMOTE_SUMMARY_MAX_CHARS,
+  summaryExcerpt,
   toRemoteAgents,
   peerSnapshot,
   type PeerSnapshot,
@@ -46,10 +48,11 @@ import {
   type RemoteAgent,
 } from "./peer-link";
 import { createFakeClock, createMemoryLink, type MemoryConnection, type MemoryStream } from "./test-pair-transport";
+import { visibleWidth } from "@mariozechner/pi-tui";
 
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
-const ALLOWED_KEYS = ["agentIcon", "agentType", "createdEpoch", "id", "manager", "model", "nickname", "repoName", "repoPath", "repoRegistryName", "state"];
+const ALLOWED_KEYS = ["agentType", "createdEpoch", "icon", "id", "manager", "model", "nickname", "repoName", "repoPath", "repoRegistryName", "state", "summary"];
 
 beforeEach(() => {
   irohAddonLoaderCtx.set(async () => {
@@ -63,7 +66,7 @@ function fullAgent(id: string, extra: Partial<Agent["meta"]> = {}): Agent {
   const agent = makeAgent({ id, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running" });
   Object.assign(agent.meta, {
     prompt: "SECRET PROMPT",
-    summary: "secret summary",
+    summary: "Builds the app",
     session_id: "secret-session",
     tmux_session: "secret-tmux",
     claude_pid: "4242",
@@ -168,16 +171,17 @@ describe("toRemoteAgents", () => {
     }
   });
 
-  test("keeps exactly the allowed fields and leaves out the system coordinator", () => {
-    const worker = fullAgent("agent-1", { agentIcon: "✎", created_epoch: 1_700_000_000, model: "codex:gpt-5.1" });
+  test("keeps exactly the twelve allowed fields and leaves out the system coordinator", () => {
+    const worker = fullAgent("agent-1", { created_epoch: 1_700_000_000, model: "codex:gpt-5.1" });
     // A nicknamed repo: shown as "library", keyed by its registry name "lib".
     const bare = makeAgent({ id: "agent-2", repoName: "library", repoRegistryName: "lib", repoPath: "/repos/lib", state: "waiting" });
     bare.meta.created_epoch = 1_700_000_060;
     const system = fullAgent("agent-sys", { agentType: SYSTEM_COORDINATOR_TYPE });
     const out = toRemoteAgents([worker, system, bare]);
     expect(out).toEqual([
-      { id: "agent-1", nickname: "builder", repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", agentIcon: "✎", state: "running", agentType: "worker", manager: "agent-mgr", createdEpoch: 1_700_000_000, model: "codex:gpt-5.1" },
-      { id: "agent-2", nickname: null, repoName: "library", repoRegistryName: "lib", repoPath: "/repos/lib", agentIcon: "◆", state: "waiting", agentType: null, manager: null, createdEpoch: 1_700_000_060, model: "claude:sonnet" },
+      { id: "agent-1", nickname: "builder", repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: "agent-mgr", createdEpoch: 1_700_000_000, model: "codex:gpt-5.1", icon: "◆", summary: "Builds the app" },
+      // No summary: the prompt's excerpt.
+      { id: "agent-2", nickname: null, repoName: "library", repoRegistryName: "lib", repoPath: "/repos/lib", state: "waiting", agentType: null, manager: null, createdEpoch: 1_700_000_060, model: "claude:sonnet", icon: "◆", summary: "test prompt" },
     ]);
     for (const entry of out) expect(Object.keys(entry).sort()).toEqual(ALLOWED_KEYS);
     expect(JSON.stringify(out)).not.toContain("SECRET");
@@ -191,29 +195,26 @@ describe("decodeAgentsReply", () => {
       encode({
         op: "agents", coordinator: { state: "running" }, questions: [],
         repos: [{ registryName: "ap\u202ep", displayName: "App\n", path: "/private" }],
-        agents: [{ id: "agent-1", repoName: "app\x1b[31m", repoRegistryName: "app\x1b[31m", repoPath: "/r", agentIcon: "◆", state: "running", createdEpoch: 1_700_000_000, prompt: "leak", extra: { x: 1 } }],
+        agents: [{ id: "agent-1", repoName: "app\x1b[31m", repoRegistryName: "app\x1b[31m", repoPath: "/r", state: "running", createdEpoch: 1_700_000_000, icon: "⚙", summary: "Builds the app", prompt: "leak", extra: { x: 1 } }],
       }),
     );
     expect(repos).toEqual([{ registryName: "app", displayName: "App", remoteUrl: null, relPath: null }]);
-    expect(agents).toEqual([{ id: "agent-1", nickname: null, repoName: "app[31m", repoRegistryName: "app[31m", repoPath: "/r", agentIcon: "◆", state: "running", agentType: null, manager: null, createdEpoch: 1_700_000_000, model: null }]);
+    expect(agents).toEqual([{ id: "agent-1", nickname: null, repoName: "app[31m", repoRegistryName: "app[31m", repoPath: "/r", state: "running", agentType: null, manager: null, createdEpoch: 1_700_000_000, model: null, icon: "⚙", summary: "Builds the app" }]);
     expect(Object.keys(agents[0]!).sort()).toEqual(ALLOWED_KEYS);
   });
 
-  test("the tree requires a numeric createdEpoch and a string agentIcon", () => {
+  test("createdEpoch is required and must be a number: the tree sorts by it", () => {
     const reply = (extra: Record<string, unknown>) => encode({ op: "agents", coordinator: null, questions: [], repos: [],
-      agents: [{ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", createdEpoch: 1_700_000_000, agentIcon: "◆", ...extra }] });
-    expect(decodeAgentsReply(reply({})).agents[0]).toMatchObject({ createdEpoch: 1_700_000_000, agentIcon: "◆" });
-    for (const bad of [
-      { createdEpoch: undefined }, { createdEpoch: null }, { createdEpoch: "1700000000" }, { createdEpoch: true },
-      { agentIcon: undefined }, { agentIcon: null }, { agentIcon: 7 },
-    ]) {
+      agents: [{ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", icon: "⚙", summary: "", ...extra }] });
+    expect(decodeAgentsReply(reply({ createdEpoch: 1_700_000_000 })).agents[0]!.createdEpoch).toBe(1_700_000_000);
+    for (const bad of [{}, { createdEpoch: null }, { createdEpoch: "1700000000" }, { createdEpoch: true }]) {
       expect(() => decodeAgentsReply(reply(bad))).toThrow(new PeerProtocolError("agent 0 in the reply is malformed"));
     }
   });
 
   test("model is optional: omission or null decode as null, and any other type fails the reply", () => {
     const reply = (extra: Record<string, unknown>) => encode({ op: "agents", coordinator: null, questions: [], repos: [],
-      agents: [{ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", agentIcon: "◆", state: "running", createdEpoch: 0, ...extra }] });
+      agents: [{ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", createdEpoch: 0, icon: "⚙", summary: "", ...extra }] });
     expect(decodeAgentsReply(reply({ model: "codex:gpt-5.1" })).agents[0]!.model).toBe("codex:gpt-5.1");
     expect(decodeAgentsReply(reply({})).agents[0]!.model).toBeNull();
     expect(decodeAgentsReply(reply({ model: null })).agents[0]!.model).toBeNull();
@@ -273,10 +274,10 @@ describe("decodeAgentsReply", () => {
       encode({
         op: "agents", coordinator: { state: "running" }, questions: [],
         repos: [{ registryName: "ap\u202ep", displayName: "App\n", path: "/private" }],
-        agents: [{ id: `agent${cf}-1`, nickname: `nick${cf}`, repoName: `app${cf}`, repoRegistryName: `app${cf}`, repoPath: `/r${cf}`, agentIcon: `◆${cf}\n`, state: `run${cf}ning`, agentType: `w${cf}`, manager: `m${cf}`, createdEpoch: 1_700_000_000, model: `codex:${cf}gpt` }],
+        agents: [{ id: `agent${cf}-1`, nickname: `nick${cf}`, repoName: `app${cf}`, repoRegistryName: `app${cf}`, repoPath: `/r${cf}`, state: `run${cf}ning`, agentType: `w${cf}`, manager: `m${cf}`, createdEpoch: 1_700_000_000, model: `codex:${cf}gpt`, icon: `⚙${cf}`, summary: `Builds${cf} the app` }],
       }),
     );
-    expect(agent).toEqual({ id: "agent-1", nickname: "nick", repoName: "app", repoRegistryName: "app", repoPath: "/r", agentIcon: "◆", state: "running", agentType: "w", manager: "m", createdEpoch: 1_700_000_000, model: "codex:gpt" });
+    expect(agent).toEqual({ id: "agent-1", nickname: "nick", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", agentType: "w", manager: "m", createdEpoch: 1_700_000_000, model: "codex:gpt", icon: "⚙", summary: "Builds the app" });
     for (const value of Object.values(agent!)) if (typeof value === "string") expect(value).not.toMatch(/\p{Cf}/u);
     // An error reply's reason is cleaned the same way.
     expect(() => decodeAgentsReply(encode({ op: "error", reason: `bad‮reason` }))).toThrow(
@@ -307,7 +308,7 @@ describe("decodeAgentsReply", () => {
   });
 
   test("a list over 1 MB is sent as an error reply", () => {
-    const big: RemoteAgent[] = [{ id: "x".repeat(PEER_MAX_REPLY_BYTES), nickname: null, repoName: "r", repoRegistryName: "r", repoPath: "/r", agentIcon: "◆", state: "running", agentType: null, manager: null, createdEpoch: 0, model: null }];
+    const big: RemoteAgent[] = [{ id: "x".repeat(PEER_MAX_REPLY_BYTES), nickname: null, repoName: "r", repoRegistryName: "r", repoPath: "/r", state: "running", agentType: null, manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "" }];
     expect(() => decodeAgentsReply(encodeAgentsReply({ coordinator: null, repos: [], agents: big, questions: [] }))).toThrow(
       new PeerErrorReply(`the other side reported: the agent list is over ${PEER_MAX_REPLY_BYTES} bytes`),
     );
@@ -321,7 +322,7 @@ describe("questions in the agents reply", () => {
     ({ id: `q-${agent}`, agent, repoRegistryName: "app", question: "Proceed?", timestamp: "2026-11-24T10:00:00Z", ...extra });
   const reply = (questions: unknown) => encode({
     op: "agents", coordinator: null, repos: [{ registryName: "app", displayName: "App" }], questions,
-    agents: [{ id: "agent-1", repoName: "App", repoRegistryName: "app", repoPath: "/repos/app", agentIcon: "◆", state: "waiting", createdEpoch: 1_700_000_000 }],
+    agents: [{ id: "agent-1", repoName: "App", repoRegistryName: "app", repoPath: "/repos/app", state: "waiting", createdEpoch: 1_700_000_000, icon: "⚙", summary: "" }],
   });
 
   test("peerSnapshot sends only the questions of agents it sends, named by their repo registry name", () => {
@@ -1705,4 +1706,93 @@ test("a client that exits while openBi is pending writes nothing and resets", as
   expect(String(await send)).toContain("sender exited");
   expect(writes).toBe(0);
   a.close(0, "done");
+});
+
+// Phase 3 of docs/plans/local-remote-agent-sharing-plan.md: each agent entry
+// carries the host's icon and a one-line excerpt of its summary or prompt.
+describe("icon and summary in the agents reply", () => {
+  const entry = (extra: Record<string, unknown>) =>
+    ({ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", createdEpoch: 0, icon: "⚙", summary: "", ...extra });
+  const decodeOne = (extra: Record<string, unknown>) =>
+    decodeAgentsReply(encode({ op: "agents", coordinator: null, questions: [], repos: [], agents: [entry(extra)] })).agents[0]!;
+
+  test("the excerpt is the summary, else the prompt, on one line and at most 160 characters", () => {
+    expect(REMOTE_SUMMARY_MAX_CHARS).toBe(160);
+    expect(summaryExcerpt({ summary: "Builds\nthe parser", prompt: "SECRET" })).toBe("Builds the parser");
+    expect(summaryExcerpt({ prompt: "Fix\nthe bug" })).toBe("Fix the bug");
+    // An empty summary is still the summary, as on the local row.
+    expect(summaryExcerpt({ summary: "", prompt: "SECRET" })).toBe("");
+    expect(summaryExcerpt({ prompt: "x".repeat(160) })).toBe("x".repeat(160));
+    expect(summaryExcerpt({ prompt: "x".repeat(161) })).toBe(`${"x".repeat(159)}…`);
+    expect(summaryExcerpt({ prompt: `${"x".repeat(158)}\n\nSECRET` })).toBe(`${"x".repeat(158)} …`);
+    // A character is a code point: an astral one counts once and is never split.
+    expect(summaryExcerpt({ prompt: "😀".repeat(160) })).toBe("😀".repeat(160));
+    expect(summaryExcerpt({ prompt: "😀".repeat(161) })).toBe(`${"😀".repeat(159)}…`);
+    expect(summaryExcerpt({ prompt: `${"x".repeat(158)}😀😀😀` })).toBe(`${"x".repeat(158)}😀…`);
+    expect(summaryExcerpt({ prompt: "y".repeat(5_000_000) })).toHaveLength(160);
+  });
+
+  test("toRemoteAgents sends the icon the host's own row shows", () => {
+    const icon = (meta: Partial<Agent["meta"]>) => {
+      const agent = makeAgent({ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running" });
+      Object.assign(agent.meta, meta);
+      return toRemoteAgents([agent])[0]!.icon;
+    };
+    expect(icon({})).toBe("◆");
+    expect(icon({ worker: true })).toBe("⚙");
+    expect(icon({ agentIcon: "🔬", worker: true })).toBe("🔬");
+  });
+
+  test("icon and summary are required strings: missing, null or another type fails the reply", () => {
+    expect(decodeOne({}).icon).toBe("⚙");
+    for (const bad of [{ icon: undefined }, { icon: null }, { icon: 1 }, { summary: undefined }, { summary: null }, { summary: ["x"] }]) {
+      expect(() => decodeOne(bad)).toThrow(new PeerProtocolError("agent 0 in the reply is malformed"));
+    }
+  });
+
+  test("a received icon is sanitized, then cut to two cells as the tree measures them", () => {
+    for (const [sent, received] of [
+      ["⚙", "⚙"], ["🤖", "🤖"], ["ab", "ab"], ["abc", "ab"], ["🤖x", "🤖"], ["a🤖", "a"], ["日本", "日"],
+      ["‮⚙​", "⚙"], ["\x1b[31m⚙", "[3"], ["\n", ""],
+      // One grapheme the tree measures at 51 cells: nothing of it fits.
+      [`ｶ${"ﾞ".repeat(50)}`, ""],
+    ]) {
+      const icon = decodeOne({ icon: sent }).icon;
+      expect(icon).toBe(received!);
+      expect(visibleWidth(icon)).toBeLessThanOrEqual(2);
+    }
+  });
+
+  test("a received summary is one line, its control characters spaces and format characters dropped, cut to 160 characters", () => {
+    expect(decodeOne({ summary: "a\nb\tc\x1b[31md" }).summary).toBe("a b c [31md");
+    expect(decodeOne({ summary: "bi‮di​" }).summary).toBe("bidi");
+    expect(decodeOne({ summary: "z".repeat(500) }).summary).toBe(`${"z".repeat(159)}…`);
+    expect(decodeOne({ summary: `${"​".repeat(500)}ok` }).summary).toBe("ok");
+  });
+
+  test("the 1 MB cap with many agents at the maximum excerpt length: as many as fit go out whole, more is the error reply", () => {
+    // 4-byte characters, and characters JSON escapes in 6 bytes: the most an excerpt can cost.
+    for (const prompt of ["😀".repeat(1_000), "\u0001".repeat(1_000)]) {
+      const snapshot = (count: number): PeerSnapshot => ({
+        coordinator: null, repos: [], questions: [],
+        agents: toRemoteAgents(Array.from({ length: count }, (_, i) => {
+          const agent = makeAgent({ id: `agent-${String(i).padStart(5, "0")}`, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running" });
+          agent.meta.prompt = prompt;
+          agent.meta.created_epoch = 1_700_000_000;
+          return agent;
+        })),
+      });
+      const one = snapshot(1).agents[0]!;
+      expect(Array.from(one.summary)).toHaveLength(REMOTE_SUMMARY_MAX_CHARS);
+      // Every entry encodes to the same size, so this many fit with room for the envelope.
+      const fits = Math.floor((PEER_MAX_REPLY_BYTES - 256) / (encode(one).length + 1));
+      expect(fits).toBeGreaterThan(800);
+      const { agents } = decodeAgentsReply(encodeAgentsReply(snapshot(fits)));
+      expect(agents).toHaveLength(fits);
+      expect(agents.every((agent) => Array.from(agent.summary).length === REMOTE_SUMMARY_MAX_CHARS)).toBe(true);
+      expect(() => decodeAgentsReply(encodeAgentsReply(snapshot(2 * fits)))).toThrow(
+        new PeerErrorReply(`the other side reported: the agent list is over ${PEER_MAX_REPLY_BYTES} bytes`),
+      );
+    }
+  });
 });

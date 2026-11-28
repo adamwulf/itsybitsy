@@ -638,7 +638,7 @@ function answerDials(endpoint: FakeEndpoint, agents: RemoteAgent[], events: stri
 }
 
 const REMOTE_AGENTS: RemoteAgent[] = [
-  { id: "agent-r1", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", agentIcon: "⚙", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: null },
+  { id: "agent-r1", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: null, icon: "⚙", summary: "" },
 ];
 
 // The Peers tab's Enter and remove prompt on a paired peer (SPEC §20.1).
@@ -2302,7 +2302,8 @@ describe("PeerService trusted ALPN", () => {
   test("answers a listed peer from agents(), projected to the allowed fields, and closes anyone else unread", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop C" });
     const local = makeAgent({ id: "agent-1", repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "waiting" });
-    Object.assign(local.meta, { prompt: "SECRET PROMPT", agentType: "worker", manager: "agent-0", nickname: "nick" });
+    // Only the prompt's 160-character excerpt crosses (SPEC §20.4): the secret sits past it.
+    Object.assign(local.meta, { prompt: `${"Plan the release. ".repeat(10)}SECRET PROMPT`, agentType: "worker", manager: "agent-0", nickname: "nick" });
     let snapshots = 0;
     const { service, endpoint } = makeService({
       snapshot: () => {

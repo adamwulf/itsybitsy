@@ -6,7 +6,7 @@ import * as runtimeNames from "./runtime-names";
 
 import { sameRepoPath } from "./repo-identity";
 import { join, dirname, basename } from "path";
-import { readdir, link, rename, stat, unlink, open, writeFile } from "fs/promises";
+import { opendir, readdir, link, rename, stat, unlink, open, writeFile } from "fs/promises";
 import { randomUUID } from "crypto";
 import type { AgentState } from "./parse-state";
 import { parseState, stripAnsi, stripTrailingBlanks, STARTUP_MARKERS, hasAgyBackgroundTasks, hasClaudeLimitBanner, isCodexApiError } from "./parse-state";
@@ -299,13 +299,13 @@ export type SpawnLogStatus =
  * Looks for the most recent `[spawn] start` line and checks that no
  * `spawn OK` or `spawn FAILED` line appears after it within the window.
  */
-async function _classifySpawnLog(agentDir: string, pinned = false): Promise<SpawnLogStatus> {
+async function _classifySpawnLog(agentDir: string, pinned = false, budget?: BrokerLookupBudget): Promise<SpawnLogStatus> {
   const logPath = join(agentDir, "agent.log");
   let text: string;
   try {
     if (pinned) {
       text = await withPinnedDirectory(agentDir, false, async dir =>
-        (await readBoundedRegularFile(join(dir, "agent.log"), 64 * 1024, true)).text);
+        (await readBoundedRegularFile(join(dir, "agent.log"), 64 * 1024, true, budget?.reserve)).text);
     } else {
       const file = Bun.file(logPath);
       if (!(await file.exists())) return { kind: "orphan" };
@@ -1798,7 +1798,7 @@ function invalidateAgentMetaCache(agentDir: string): void {
 /** Read a single agent's meta.json. Returns meta or an error description.
  * Uses an mtime-keyed cache to avoid re-parsing on every refresh tick when
  * meta.json hasn't changed. */
-export async function readAgentMeta(agentDir: string, pinned = false): Promise<{ meta: AgentMeta | null; error?: string; missing?: true; identityError?: string }> {
+export async function readAgentMeta(agentDir: string, pinned = false, budget?: BrokerLookupBudget): Promise<{ meta: AgentMeta | null; error?: string; missing?: true; identityError?: string }> {
   const metaPath = join(agentDir, "meta.json");
 
   // Single syscall: stat() returns mtimeMs and confirms existence.
@@ -1814,7 +1814,7 @@ export async function readAgentMeta(agentDir: string, pinned = false): Promise<{
     }
     const data = pinned
       ? await withPinnedDirectory(agentDir, false, async dir =>
-        JSON.parse((await readBoundedRegularFile(join(dir, "meta.json"), 8 * 1024 * 1024)).text))
+        JSON.parse((await readBoundedRegularFile(join(dir, "meta.json"), 8 * 1024 * 1024, false, budget?.reserve)).text))
       : await Bun.file(metaPath).json();
     // Basic validation: id is required
     if (!data || typeof data.id !== "string") {
@@ -1925,6 +1925,12 @@ export interface RepoReadInput {
   registryName?: string;
 }
 
+export interface BrokerLookupBudget {
+  check(): void;
+  countEntry(): void;
+  reserve(bytes: number): void;
+}
+
 /** Read agents from a single directory (agents/ or archive/) */
 async function readAgentsFromDir(
   dir: string,
@@ -1933,20 +1939,30 @@ async function readAgentsFromDir(
   archived: boolean,
   repoRegistryName: string,
   pinned = false,
+  budget?: BrokerLookupBudget,
 ): Promise<ReadAgentsResult> {
   const agents: Agent[] = [];
   const errors: AgentReadError[] = [];
   try {
     const entries = pinned
-      ? await withPinnedDirectory(dir, false, path => readdir(path, { withFileTypes: true }))
+      ? await withPinnedDirectory(dir, false, async path => {
+        const entries = [];
+        for await (const entry of await opendir(path)) {
+          budget?.countEntry();
+          entries.push(entry);
+        }
+        return entries;
+      })
       : await readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
+      budget?.check();
       if (!entry.isDirectory()) continue;
       const agentDir = join(dir, entry.name);
       const [{ meta, error, identityError }, transient] = await Promise.all([
-        readAgentMeta(agentDir, pinned),
+        readAgentMeta(agentDir, pinned, budget),
         archived || pinned ? Promise.resolve(null) : readAgentTransient(agentDir),
       ]);
+      budget?.check();
       if (error) {
         // Defense-in-depth: when meta.json is missing on a non-archived dir,
         // check agent.log for an in-progress [spawn] start line. A slow
@@ -1954,7 +1970,8 @@ async function readAgentsFromDir(
         // meta.json briefly. After Fix 1 (early meta.json write) this is
         // rare, but still possible if the early write itself failed.
         if (!archived) {
-          const status = pinned ? await _classifySpawnLog(agentDir, true) : await classifySpawnLogCtx.fn(agentDir);
+          const status = pinned ? await _classifySpawnLog(agentDir, true, budget) : await classifySpawnLogCtx.fn(agentDir);
+          budget?.check();
           if (status.kind === "in_progress") {
             // Synthesize a placeholder agent in the "creating" state so the
             // dashboard renders the in-progress spawn instead of treating
@@ -2015,6 +2032,7 @@ async function readAgentsFromDir(
       });
     }
   } catch (err: unknown) {
+    budget?.check();
     // ENOENT is expected — archive/ or agents/ may not exist yet
     if (err instanceof Error && "code" in err && (err as NodeJS.ErrnoException).code !== "ENOENT") {
       errors.push({ agentDir: dir, error: `Failed to read directory: ${err.message}` });
@@ -2990,10 +3008,11 @@ export async function readAgentsOfRepos(
 
 /** Metadata and spawn markers only, read through no-follow, bounded files
  * for privileged target resolution. As for ordinary look, active agents only. */
-export async function readBrokerTargetAgents(repos: RepoReadInput[]): Promise<{ agents: Agent[]; errors: AgentReadError[] }> {
+export async function readBrokerTargetAgents(repos: RepoReadInput[], budget?: BrokerLookupBudget): Promise<{ agents: Agent[]; errors: AgentReadError[] }> {
   const results: ReadAgentsResult[] = [];
   for (const repo of repos) {
-    results.push(await readAgentsFromDir(runtimeNames.agentsDir(repo.path), repo.path, repo.name, false, repo.registryName ?? repo.name, true));
+    budget?.check();
+    results.push(await readAgentsFromDir(runtimeNames.agentsDir(repo.path), repo.path, repo.name, false, repo.registryName ?? repo.name, true, budget));
   }
   return { agents: results.flatMap(r => r.agents), errors: results.flatMap(r => r.errors) };
 }

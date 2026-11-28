@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { resetUserHome, setUserHome } from "./home";
 import { handleLookRequest } from "./look-broker";
-import { machineNameFile, repoIdFile, tmuxSessionName } from "./runtime-names";
+import { agentsDir, machineNameFile, repoIdFile, tmuxSessionName } from "./runtime-names";
 import { processSpawnRequests, spawnRequestDir, spawnResultDir } from "./spawn-broker";
 import { createCliFixture, withFixtureWatchdog, type CliFixture } from "./test-cli-runner";
 import { spawnCtx } from "./tmux-poller";
@@ -16,11 +16,30 @@ const requestId = "0".repeat(32);
 describe("ib look watchdog broker", () => {
   let cli: CliFixture;
   let captures: string[][];
+  let probes: string[][];
+  let panes: Map<string, string>;
 
-  function tmux(output: (index: number) => string, code = 0) {
+  const paneFormat = "#{pane_id}\t#{session_name}\t#{pane_start_command}";
+  const expectedCapture = (lines: number) => [
+    "tmux", "display-message", "-p", "-t", "%15", paneFormat, ";",
+    "capture-pane", "-t", "%15", "-p", "-J", "-S", `-${lines}`, "-E", "-",
+  ];
+
+  function tmux(output: (index: number) => string, changedProof?: string) {
+    let proof: string | undefined;
     spawnCtx.set(cmd => {
+      if (cmd[1] === "list-panes") {
+        probes.push(cmd);
+        const session = cmd[4]!.slice(1, -1);
+        const launch = panes.get(session);
+        proof = launch && `%15\t${session}\t${join(launch, "start.sh")}\n`;
+        return {
+          stdout: new Response((proof ?? "") + `%42\t${session}\toperator shell\n`).body,
+          stderr: null, exited: Promise.resolve(0),
+        };
+      }
       captures.push(cmd);
-      return { stdout: new Response(output(captures.length)).body, stderr: null, exited: Promise.resolve(code) };
+      return { stdout: new Response((changedProof ?? proof) + output(captures.length)).body, stderr: null, exited: Promise.resolve(0) };
     });
   }
 
@@ -28,7 +47,9 @@ describe("ib look watchdog broker", () => {
     cli = await createCliFixture();
     setUserHome(cli.home);
     captures = [];
-    tmux(() => "", 1);
+    probes = [];
+    panes = new Map();
+    tmux(() => "");
   });
   afterEach(async () => {
     spawnCtx.reset();
@@ -41,20 +62,22 @@ describe("ib look watchdog broker", () => {
     const other = await cli.addRepo("other", { nickname: "elsewhere" });
     const session = tmuxSessionName(repoId, "worker");
     await Bun.write(repoIdFile(other), `${repoId}\n`);
-    await cli.addAgent(other, "worker", { nickname: "alias", tmux_session: session });
+    const target = await cli.addAgent(other, "worker", { nickname: "alias", tmux_session: session });
+    panes.set(session, target.agentDir);
     const history = "older output still retained\n".repeat(3000);
     tmux(index => index === 3 ? history : "\x1b[32mcurrent output\x1b[0m\n");
 
     await withFixtureWatchdog(caller, requester, async () => {
       // No registry or launch marker in the client, only its own worktree.
       const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
-      for (const [flags, stdout] of [[[], "current output\n"], [["--lines", "7"], "current output\n"], [["--all"], history]] as const) {
+      for (const [flags, stdout] of [[[], "current output\n"], [["--lines", "7"], "current output\n"], [["--all", "--lines", "bad"], history]] as const) {
         const result = await cli.run(["look", "@elsewhere/alias", ...flags], options);
         expect(result).toMatchObject({ exitCode: 0, stdout, stderr: "", violations: [] });
       }
     }, { heartbeat: false });
-    expect(captures).toEqual([100, 7, 10000].map(lines =>
-      ["tmux", "capture-pane", "-t", `=${session}:`, "-p", "-J", "-S", `-${lines}`, "-E", "-"]));
+    expect(probes).toEqual([100, 7, 10000].map(() =>
+      ["tmux", "list-panes", "-s", "-t", `=${session}:`, "-F", paneFormat]));
+    expect(captures).toEqual([100, 7, 10000].map(expectedCapture));
   });
 
   test("the verified own repo wins bare names and coordinator and machine addresses keep their scope", async () => {
@@ -88,7 +111,8 @@ describe("ib look watchdog broker", () => {
     const other = await cli.addRepo("other");
     const session = tmuxSessionName(repoId, "worker");
     await Bun.write(repoIdFile(other), `${repoId}\n`);
-    await cli.addAgent(other, "worker", { nickname: "alias", tmux_session: session });
+    const target = await cli.addAgent(other, "worker", { nickname: "alias", tmux_session: session });
+    panes.set(session, target.agentDir);
     await cli.addAgent(other, "next", { tmux_session: tmuxSessionName(repoId, "next") });
     tmux(index => index === 1 ? "first\nshared\nshared\n\n" : "shared\nshared\nsecond\n\n");
     let snapshots = 0;
@@ -109,8 +133,7 @@ describe("ib look watchdog broker", () => {
       exitCode: 1, stdout: "first\nshared\nshared\n\nsecond\n", violations: [],
       stderr: "Error: the look address now resolves to a different agent\n",
     });
-    const capture = ["tmux", "capture-pane", "-t", `=${session}:`, "-p", "-J", "-S", "-5", "-E", "-"];
-    expect(captures).toEqual([capture, capture]);
+    expect(captures).toEqual([expectedCapture(5), expectedCapture(5)]);
   });
 
   test("an established coordinator with a dotted ID is reachable and retains its exact log", async () => {
@@ -130,10 +153,80 @@ describe("ib look watchdog broker", () => {
     expect(captures).toEqual([]);
   });
 
+  test("the watchdog follows a registry checkout alias but refuses a linked runtime directory", async () => {
+    const own = await cli.addRepo("own");
+    const caller = await cli.addAgent(own, "caller");
+    const other = await cli.addRepo("other");
+    const target = await cli.addAgent(other, "target");
+    const alias = join(cli.root, "checkout-alias");
+    await symlink(other, alias);
+    await cli.writeRegistry({ repos: [{ path: own, name: "own" }, { path: alias, name: "other" }] });
+    await Bun.write(join(target.agentDir, "agent.log"), "aliased checkout log\n");
+    await symlink(target.agentDir, join(agentsDir(other), "redirect"));
+    await withFixtureWatchdog(caller, requester, async () => {
+      const run = (address: string) => cli.run(["look", address], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
+      expect(await run("@other/target")).toMatchObject({ exitCode: 0, stdout: "aliased checkout log\n" });
+      expect(await run("@other/redirect")).toMatchObject({ exitCode: 1, stdout: "" });
+    });
+  });
+
+  test("the watchdog refuses unregistered requesters and never creates a repository ID during a read", async () => {
+    const own = await cli.addRepo("own");
+    const caller = await cli.addAgent(own, "caller");
+    const run = () => cli.run(["look", caller.id], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
+    const missing = await withFixtureWatchdog(caller, {}, run);
+    expect(missing).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(missing.stderr).toContain("could not verify the sealed record");
+    expect(await Bun.file(repoIdFile(own)).exists()).toBe(false);
+    await cli.writeRegistry({ repos: [] });
+    const unregistered = await withFixtureWatchdog(caller, requester, run);
+    expect(unregistered).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(unregistered.stderr).toContain("requires a registered requester repository");
+  });
+
+  test("a changed launch pane proof falls back to the agent log", async () => {
+    const own = await cli.addRepo("own");
+    const caller = await cli.addAgent(own, "caller");
+    const session = tmuxSessionName(repoId, "target");
+    const target = await cli.addAgent(own, "target", { tmux_session: session });
+    panes.set(session, target.agentDir);
+    await Bun.write(repoIdFile(own), `${repoId}\n`);
+    await Bun.write(join(target.agentDir, "agent.log"), "exact agent log\n");
+    tmux(() => "unrelated pane\n", `%15\t${session}\toperator shell\n`);
+    const result = await withFixtureWatchdog(caller, requester, () => cli.run(["look", target.id], {
+      cwd: caller.sessionCwd, sandboxed: true,
+    }));
+    expect(result).toMatchObject({ exitCode: 0, stdout: "exact agent log\n", stderr: "" });
+    expect(captures).toEqual([expectedCapture(100)]);
+  });
+
+  test("an oversized directory scan stops before capturing or reading the selected target log", async () => {
+    const own = await cli.addRepo("own");
+    const caller = await cli.addAgent(own, "caller");
+    for (let i = 0; i < 5000; i++) await mkdir(join(agentsDir(own), `unused-${i}`));
+    const result = await withFixtureWatchdog(caller, requester, () => cli.run(["look", caller.id], {
+      cwd: caller.sessionCwd, sandboxed: true,
+    }));
+    expect(result).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(result.stderr).toContain("exceeds 5000 directory entries");
+    expect(probes).toEqual([]);
+  });
+
+  test("invalid --lines tokens report a CLI error before opening the broker queue", async () => {
+    const caller = await cli.addAgent(await cli.addRepo("own"), "caller");
+    for (const args of [[], ["0"], ["1.5"], ["other"], ["10garbage"]]) {
+      const result = await cli.run(["look", caller.id, "--lines", ...args], { cwd: caller.sessionCwd, sandboxed: true });
+      expect(result).toMatchObject({ exitCode: 1, stdout: "", stderr: "Error: --lines requires a positive integer\n" });
+    }
+    expect((await readdir(caller.agentDir)).includes("spawn-requests")).toBe(false);
+  });
+
   test("follow stops on SIGINT", async () => {
     const own = await cli.addRepo("own");
     const caller = await cli.addAgent(own, "caller");
-    const target = await cli.addAgent(own, "target", { tmux_session: tmuxSessionName(repoId, "target") });
+    const session = tmuxSessionName(repoId, "target");
+    const target = await cli.addAgent(own, "target", { tmux_session: session });
+    panes.set(session, target.agentDir);
     await Bun.write(repoIdFile(own), `${repoId}\n`);
     const interrupt = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -182,7 +275,7 @@ describe("ib look watchdog broker", () => {
     const foreignSession = tmuxSessionName(repoId, caller.id);
     const target = await cli.addAgent(own, "target", { tmux_session: foreignSession, logPath: join(cli.root, "outside") });
     await Bun.write(repoIdFile(own), `${repoId}\n`);
-    await Bun.write(join(target.agentDir, "agent.log"), `${"ignored content\n".repeat(80_000)}newest line\n`);
+    await Bun.write(join(target.agentDir, "agent.log"), `${"ignored content\n".repeat(80_000)}${"\x1b]bad".repeat(40_000)}\nnewest line\n`);
     await Bun.write(join(cli.root, "outside"), "outside content\n");
 
     const result = await withFixtureWatchdog(caller, requester, () => cli.run(["look", target.id, "--lines", "1"], {
@@ -206,8 +299,8 @@ describe("ib look watchdog broker", () => {
       cwd: caller.sessionCwd, sandboxed: true,
     }));
     expect(result).toMatchObject({ exitCode: 1, stdout: "", stderr: "Error: Failed to safely read agent.log\n" });
-    expect(captures).toHaveLength(1);
-    expect(captures[0]?.slice(0, 4)).toEqual(["tmux", "capture-pane", "-t", `=${tmuxSessionName(repoId, "target")}:`]);
+    expect(captures).toEqual([]);
+    expect(probes[0]?.slice(0, 5)).toEqual(["tmux", "list-panes", "-s", "-t", `=${tmuxSessionName(repoId, "target")}:`]);
     expect(await Bun.file(outside).text()).toBe("external data\n");
   });
 
@@ -236,7 +329,9 @@ describe("ib look watchdog broker", () => {
   test("an oversized pane capture is refused before publication", async () => {
     const own = await cli.addRepo("own");
     const caller = await cli.addAgent(own, "caller");
-    const target = await cli.addAgent(own, "target", { tmux_session: tmuxSessionName(repoId, "target") });
+    const session = tmuxSessionName(repoId, "target");
+    const target = await cli.addAgent(own, "target", { tmux_session: session });
+    panes.set(session, target.agentDir);
     await Bun.write(repoIdFile(own), `${repoId}\n`);
     tmux(() => "x".repeat(8 * 1024 * 1024 + 1));
     const result = await withFixtureWatchdog(caller, requester, () => cli.run(["look", target.id, "--all"], {
@@ -276,5 +371,41 @@ describe("ib look watchdog broker", () => {
     }));
     expect(await processSpawnRequests(caller.id, caller.repoPath, requester)).toBe(1);
     expect(await readdir(outside)).toEqual([]);
+  });
+
+  test("a slow look occupies one read slot without blocking other queued operations", async () => {
+    const caller = await cli.addAgent(await cli.addRepo("own"), "caller");
+    const second = "1".repeat(32);
+    const list = "2".repeat(32);
+    const hold = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const jobs = new Map<string, Promise<void>>();
+    const dir = spawnRequestDir(caller.agentDir);
+    const results = spawnResultDir(caller.agentDir);
+    const writeLook = (id: string) => Bun.write(join(dir, `${id}.json`), JSON.stringify({ id, v: 1, op: "look", target: caller.id, lines: 100, follow: false }));
+    let checks = 0;
+    const process = () => processSpawnRequests(caller.id, caller.repoPath, {
+      transferJobs: jobs,
+      verifySeal: async () => {
+        if (++checks === 1) { entered.resolve(); await hold.promise; }
+        return { ok: true };
+      },
+      listAgents: async () => ({ ok: true, exitCode: 0, stdout: "listed", stderr: "" }),
+    });
+    try {
+      await writeLook(requestId);
+      expect(await process()).toBe(1);
+      await entered.promise;
+      await writeLook(second);
+      await Bun.write(join(dir, `${list}.json`), JSON.stringify({ id: list, v: 1, op: "list", json: true, verbose: false }));
+      expect(await process()).toBe(2);
+      expect(jobs.size).toBe(1);
+      expect(await Bun.file(join(results, `${second}.json`)).json()).toMatchObject({ ok: false, stderr: "busy, try again" });
+      expect(await Bun.file(join(results, `${list}.json`)).json()).toMatchObject({ ok: true, stdout: "listed" });
+    } finally {
+      hold.resolve();
+      await Promise.all(jobs.values());
+    }
+    expect(await Bun.file(join(results, `${requestId}.json`)).json()).toMatchObject({ ok: true, stdout: "No agent.log found\n" });
   });
 });

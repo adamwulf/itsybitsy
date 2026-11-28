@@ -508,7 +508,7 @@ const COMMAND_HELP: Record<string, string> = {
     "Usage: ib look <agent-id> [--lines N] [--all] [--follow]\n" +
     "  Show an agent's live tmux pane contents.\n" +
     "  --lines N       Capture the last N lines (default 100)\n" +
-    "  --all           Capture up to 10000 lines\n" +
+    "  --all           Capture up to 10000 lines (takes precedence over --lines)\n" +
     "  --follow        Follow output read-only (Ctrl+b d for tmux, Ctrl+C for watchdog snapshots)",
   status:
     "Usage: ib status [<agent-id>]\n" +
@@ -1866,7 +1866,12 @@ export async function main() {
       const hasAll = args.includes("--all");
       const hasFollow = args.includes("--follow");
       const linesIdx = args.indexOf("--lines");
-      const lines = hasAll ? 10000 : linesIdx !== -1 ? parseInt(args[linesIdx + 1]!, 10) || 100 : 100;
+      const linesToken = linesIdx < 0 ? "100" : args[linesIdx + 1] ?? "";
+      const lines = hasAll ? 10_000 : Number(linesToken);
+      if (!hasAll && (!/^\d+$/.test(linesToken) || !Number.isSafeInteger(lines) || lines < 1)) {
+        console.error("Error: --lines requires a positive integer");
+        process.exit(1);
+      }
 
       const { routeLookThroughWatchdog } = await import("./look-broker");
       const routed = await routeLookThroughWatchdog({ target, lines, follow: hasFollow });

@@ -1,0 +1,116 @@
+import { realpath } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { verifyMetaAgainstSealStrict } from "./agent-seal";
+import { readAgentMeta, readBrokerTargetAgents, type BrokerLookupBudget, type RepoReadInput } from "./agents";
+import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
+import { readRegistryStrict } from "./registry";
+import { isRepoId } from "./repo-id";
+import { resolveAgentTarget } from "./resolve-target";
+import * as runtimeNames from "./runtime-names";
+import { brokerFail, verifyBrokerRequester, type SpawnServerDeps } from "./spawn-broker";
+
+export interface ReadBrokerContext {
+  agentId: string;
+  repoPath: string;
+  agentDir: string;
+  id: string;
+  text: string;
+}
+
+const LOOKUP_DEADLINE_MS = 5_000;
+const MAX_REPOS = 512;
+const MAX_AGENT_ENTRIES = 5_000;
+const MAX_METADATA_BYTES = 32 * 1024 * 1024;
+
+export function validBrokerAddress(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\p{Cc}\p{Cf}]/u.test(value);
+}
+
+/** Resolve aliases from the trusted registry once. Every runtime component
+ * beneath these physical checkout roots is still opened without symlinks. */
+async function registeredRepos(signal: AbortSignal) {
+  const { repos } = await readRegistryStrict();
+  if (repos.length > MAX_REPOS) throw new Error(`Agent lookup is limited to ${MAX_REPOS} registered repositories`);
+  const resolved: typeof repos = [];
+  for (const repo of repos) {
+    signal.throwIfAborted();
+    const path = await realpath(repo.path).catch(() => repo.path);
+    resolved.push({ ...repo, path });
+  }
+  return resolved;
+}
+
+export async function readBrokerRepoId(repoPath: string): Promise<string> {
+  return withPinnedDirectory(runtimeNames.runtimeDir(repoPath), false, async dir => {
+    const { text } = await readBoundedRegularFile(join(dir, basename(runtimeNames.repoIdFile(repoPath))), 64);
+    const id = text.trim();
+    if (!isRepoId(id)) throw new Error("Repository id is invalid");
+    return id;
+  });
+}
+
+function lookupBudget(signal: AbortSignal): BrokerLookupBudget {
+  let entries = 0;
+  let bytes = 0;
+  let exhausted: Error | undefined;
+  const check = () => {
+    signal.throwIfAborted();
+    if (exhausted) throw exhausted;
+  };
+  return {
+    check,
+    countEntry() {
+      if (++entries > MAX_AGENT_ENTRIES) exhausted = new Error(`Agent lookup exceeds ${MAX_AGENT_ENTRIES} directory entries`);
+      check();
+    },
+    reserve(size) {
+      bytes += size;
+      if (bytes > MAX_METADATA_BYTES) exhausted = new Error(`Agent lookup exceeds ${MAX_METADATA_BYTES} bytes of metadata`);
+      check();
+    },
+  };
+}
+
+/** Bound the verified requester and target lookup as a whole. Directory walks
+ * also check the signal and budget, so a late read starts no further work. */
+export async function withReadBrokerLookup<T>(lifetime: AbortSignal | undefined, lookup: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const deadline = AbortSignal.timeout(LOOKUP_DEADLINE_MS);
+  const signal = lifetime ? AbortSignal.any([deadline, lifetime]) : deadline;
+  signal.throwIfAborted();
+  const aborted = Promise.withResolvers<never>();
+  const stop = () => aborted.reject(deadline.aborted ? new Error("Agent lookup timed out") : signal.reason);
+  signal.addEventListener("abort", stop, { once: true });
+  try { return await Promise.race([lookup(signal), aborted.promise]); }
+  finally { signal.removeEventListener("abort", stop); }
+}
+
+export async function verifyReadBrokerContext(ctx: ReadBrokerContext, command: "look", deps: SpawnServerDeps, signal: AbortSignal) {
+  const repos = await registeredRepos(signal);
+  const repoPath = await realpath(ctx.repoPath);
+  if (!repos.some(repo => repo.path === repoPath)) {
+    return { ok: false as const, result: brokerFail(`Error: 'ib ${command}' requires a registered requester repository`) };
+  }
+  const agentDir = runtimeNames.agentDir(repoPath, ctx.agentId);
+  const budget = lookupBudget(signal);
+  const requester = await verifyBrokerRequester(ctx.agentId, repoPath, agentDir, command, {
+    readMeta: deps.readMeta ?? (dir => readAgentMeta(dir, true, budget)),
+    verifySeal: deps.verifySeal ?? (async (path, id, meta) => verifyMetaAgainstSealStrict(await readBrokerRepoId(path), id, meta)),
+  });
+  budget.check();
+  if (!requester.ok) return requester;
+  if (!requester.meta.worktree) return { ok: false as const, result: brokerFail(`Error: watchdog ${command} requests require a worktree agent`) };
+  const readTargets = (inputs: RepoReadInput[]) => readBrokerTargetAgents(inputs, budget);
+  return { ok: true as const, repoPath, agentDir, repos, readTargets, budget };
+}
+
+export async function resolveReadBrokerTarget(context: Extract<Awaited<ReturnType<typeof verifyReadBrokerContext>>, { ok: true }>, target: string) {
+  const { agentDir, repos, readTargets, budget } = context;
+  // The verified worktree supplies own-repository precedence even when the
+  // CLI launched outside that worktree.
+  const resolved = await resolveAgentTarget(target, repos, join(agentDir, "repo"), "agent", false, false, readTargets);
+  budget.check();
+  if (resolved.agent && !repos.some(repo => repo.path === resolved.agent!.repoPath)) {
+    return { agent: null, error: "Error: the target agent must be in a registered repository" };
+  }
+  return resolved;
+}

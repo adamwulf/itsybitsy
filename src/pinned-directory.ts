@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { mkdir, open, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
@@ -49,20 +49,24 @@ export const openBrokerRequests = (agentDir: string) => openBrokerDirectory(agen
 
 /** Read a single-link regular file through its descriptor. The caller pins
  * the parent for privileged reads. Nonblocking open also refuses FIFOs safely. */
-export async function readBoundedRegularFile(path: string, maxBytes: number, tail = false) {
+export async function readBoundedRegularFile(path: string, maxBytes: number, tail = false, reserve?: (bytes: number) => void) {
   const file = await open(path, regularFileFlags);
   try {
-    const info = await file.stat();
-    if (!info.isFile() || info.nlink !== 1) throw new Error("Expected a single-link regular file");
-    if (!tail && info.size > maxBytes) throw new Error("File exceeds the read limit");
-    const start = tail ? Math.max(0, info.size - maxBytes) : 0;
-    const buffer = Buffer.alloc(info.size - start);
+    const info = await file.stat({ bigint: true });
+    const entry = await lstat(path, { bigint: true });
+    if (!info.isFile() || info.nlink !== 1n || !entry.isFile() || entry.nlink !== 1n ||
+        entry.dev !== info.dev || entry.ino !== info.ino) throw new Error("Expected the same single-link regular file");
+    const size = Number(info.size);
+    if (!Number.isSafeInteger(size) || (!tail && size > maxBytes)) throw new Error("File exceeds the read limit");
+    const start = tail ? Math.max(0, size - maxBytes) : 0;
+    reserve?.(size - start);
+    const buffer = Buffer.alloc(size - start);
     let offset = 0;
     while (offset < buffer.length) {
       const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, start + offset);
       if (!bytesRead) break;
       offset += bytesRead;
     }
-    return { text: buffer.toString("utf8", 0, offset), truncated: start > 0, birthtimeMs: info.birthtimeMs };
+    return { text: buffer.toString("utf8", 0, offset), truncated: start > 0, birthtimeMs: Number(info.birthtimeNs) / 1e6 };
   } finally { await file.close(); }
 }

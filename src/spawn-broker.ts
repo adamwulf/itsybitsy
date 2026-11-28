@@ -445,7 +445,7 @@ export async function resolveRoutedCaller(
 
 export interface SpawnServerDeps {
   listAgents?: typeof import("./list-command").listAgents;
-  /** In-flight transfer jobs owned by this watchdog, keyed by agent directory. */
+  /** In-flight transfer and read jobs owned by this watchdog. */
   transferSignal?: AbortSignal;
   transferJobs?: Map<string, Promise<void>>;
   newAgent?: (repoPath: string, prompt: string, opts: NewAgentOptions) => Promise<IbCommandResult>;
@@ -684,9 +684,11 @@ async function processBrokerDirectory(agentId: string, repoPath: string, agentDi
     }
     const jobs = deps.transferJobs;
     if (deps.transferSignal?.aborted) break;
-    if (jobs && (op === "remote-send" || op === "local-attachment-send")) {
-      if (jobs.has(agentDir)) await writeResult(agentDir, id, brokerFail("busy, try again"), deps.transferSignal);
-      else jobs.set(agentDir, dispatch().finally(() => jobs.delete(agentDir)));
+    const jobKey = op === "look" ? `read:${agentDir}`
+      : op === "remote-send" || op === "local-attachment-send" ? agentDir : null;
+    if (jobs && jobKey !== null) {
+      if (jobs.has(jobKey)) await writeResult(agentDir, id, brokerFail("busy, try again"), deps.transferSignal);
+      else jobs.set(jobKey, dispatch().finally(() => jobs.delete(jobKey)));
     } else await dispatch();
   }
   return handled;

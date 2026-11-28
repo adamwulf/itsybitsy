@@ -1419,7 +1419,10 @@ describe("PeerService at boot", () => {
       expect((await Promise.all(snapshots)).map(bytes => JSON.parse(shown(bytes)))).toEqual([0, 1].map(() =>
         ({ op: "agent-snapshot", name: reply.name, state: "waiting", reason: "r", text: "State: waiting\nReason: r\n\npane\n" })));
       expect(JSON.parse(shown(await rawRequest(conn, encode({ op: "agent-snapshot-note", repo: "app", id: "worker", name: reply.name, note: "n" }))))).toEqual({ ok: true });
-      expect(asked).toEqual([{ repo: "app", id: "worker", width: 80 }, { repo: "app", id: "other", width: 80 }, { repo: "app", id: "worker", name: reply.name, note: "n" }]);
+      // Both snapshots reached the provider, in either order (two concurrent requests), then the note.
+      const byId = (a: unknown, b: unknown) => String((a as { id: string }).id).localeCompare(String((b as { id: string }).id));
+      expect(asked.slice(0, 2).sort(byId)).toEqual([{ repo: "app", id: "other", width: 80 }, { repo: "app", id: "worker", width: 80 }]);
+      expect(asked.slice(2)).toEqual([{ repo: "app", id: "worker", name: reply.name, note: "n" }]);
     } finally {
       conn.close(PEER_CLOSE.done, "done");
       await service.shutdown();

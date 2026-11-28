@@ -140,7 +140,7 @@ import { setUserHome, resetUserHome } from "./home";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import type { AgentState } from "./parse-state";
 import type { SpawnFn, SpawnResult } from "./types";
-import { canonicalizeSandboxPath, sandboxProfileTag, SEAL_HELPER_RESULT_PREFIX } from "./sandbox";
+import { canonicalizeSandboxPath, sandboxProfileTag, SEAL_HELPER_RESULT_PREFIX, SEAL_HELPER_RESULT_ROOT } from "./sandbox";
 import { sandboxProfilePath } from "./sandbox-log-paths";
 
 /** A profile with its per-launch tag replaced, to compare the rules of two launches. */
@@ -175,9 +175,9 @@ afterAll(async () => {
 });
 
 function sealHelperResultDir(script: string): string {
-  const name = script.match(/\.ib-seal-helper-[0-9a-f-]+/)?.[0];
-  if (!name) throw new Error("Missing seal helper result directory in shell script");
-  return join(sealHelperFixtureRoot, name);
+  const path = script.match(/'(\/[^']+\/\.ib-seal-helper-[0-9a-f-]+)'/)?.[1];
+  if (!path) throw new Error("Missing seal helper result directory in shell script");
+  return path;
 }
 
 /** Register the fixture's repo under a throwaway user home for real queue operations. */
@@ -9729,6 +9729,30 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(helper!.at(-1)).toContain("IB_SEAL_CAP=");
     expect(helper!.at(-1)).toContain("rc=$?");
     expect(helper!.at(-1)).toContain("result.tmp");
+  });
+
+  test("the default seal helper publishes and cleans up in the protected result directory", async () => {
+    setSealHelperResultRootForTesting();
+    setSealDeleteForTesting(async () => {
+      throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+    });
+    const scripts: string[] = [];
+    setNukeResumeSpawnRunner((cmd) => {
+      expect(cmd.slice(0, 2)).toEqual(["tmux", "run-shell"]);
+      scripts.push(cmd.at(-1)!);
+      return makeSpawnResult("", scripts.length === 1 ? 1 : 0);
+    });
+    try {
+      await expect(deleteAgentSealChecked(tempDir, "seal-default-result-root", tempDir))
+        .rejects.toThrow("tmux run-shell failed with exit 1");
+      expect(scripts).toHaveLength(2);
+      const resultDir = sealHelperResultDir(scripts[0]!);
+      expect(dirname(resultDir)).toBe(SEAL_HELPER_RESULT_ROOT);
+      expect(scripts[1]).toContain(`rm -rf -- '${resultDir}'`);
+    } finally {
+      setSealDeleteForTesting(null);
+      setSealHelperResultRootForTesting(sealHelperFixtureRoot);
+    }
   });
 
   test("checked helper completion uses a separate result directory when repo and agent paths are read-only", async () => {

@@ -883,6 +883,11 @@ Required in the baseline:
   diagnostics tied to registered agents. Machine-wide orphan diagnostics
   belong to the direct operator view. The inspection request accepts display
   options only. `state --cleanup` uses its existing direct route.
+- **`ib status <agent>`, `ib diff <agent>`, and `ib merge-check <agent>`**
+  resolve the target in the watchdog. Git inspection uses the target's verified
+  worktree and object data with private Git configuration. Merge preflight
+  uses scratch object storage and retains its operation lock and conflict
+  reporting. A plain diff of the caller's current checkout runs locally.
 - **`ib new-agent` from a sandboxed manager** needs parent-repo `.itsybitsy/`
   mkdir + `.claude/settings.local.json` write — exactly what
   `deriveCodexParentRepoRoots` grants codex today (`ib-commands.ts:4708-4724`).

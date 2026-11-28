@@ -16810,6 +16810,21 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(dashboard.dialog).toBeNull();
     });
 
+    test("r refused as busy shows busy, try again as o and O show it, opens nothing, and the next r reads again", async () => {
+      // Review round 2: the candidates read takes one of the right-pane reads' slots on the agent's machine.
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      service.fetchReassignCandidates.mockRejectedValueOnce(new PeerBusyReply("busy, try again"));
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.notice === "busy, try again", { message: "the busy notice" });
+      expect(dashboard.dialog).toBeNull();
+      expect(header(dashboard)).not.toContain(`reassign ${WORKER_KEY}…`);
+      service.fetchReassignCandidates.mockResolvedValueOnce(["manager-def"]);
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.dialog?.type === "fuzzy", { message: "the reassign picker" });
+      expect(service.fetchReassignCandidates.mock.calls).toEqual(Array(2).fill([PEER_B, "itsybitsy", "worker-abc"]));
+    });
+
     test("under the startup caller's denial N, ! and r refuse in their own words and never ask the peer", async () => {
       const { dashboard, service } = setup();
       selectByKey(dashboard, WORKER_KEY);

@@ -34,6 +34,7 @@ import {
   requestNewAgent,
   requestPane,
   requestPermissions,
+  requestReassignCandidates,
   requestSend,
   serveTrustedConnection,
   type PeerResponderDeps,
@@ -161,6 +162,7 @@ describe("each request reads its reply with its own rules", () => {
     "agent-esc": (conn: PairConnection) => requestAgentEsc(conn, "app", "worker", createFakeClock().setTimer),
     "agent-snapshot": (conn: PairConnection) => requestAgentSnapshot(conn, "app", "worker", 80, createFakeClock().setTimer),
     "agent-snapshot-note": (conn: PairConnection) => requestAgentSnapshotNote(conn, "app", "worker", SNAPSHOT.name, "n", createFakeClock().setTimer),
+    "reassign-candidates": (conn: PairConnection) => requestReassignCandidates(conn, "app", "worker", createFakeClock().setTimer),
     "new-agent": (conn: PairConnection) => requestNewAgent(conn, { repo: "app", type: "worker", prompt: "hi" }, createFakeClock().setTimer),
     send: (conn: PairConnection) => requestSend(conn, {
       op: "send", id: SEND_ID, from: { kind: "user" }, target: { kind: "system" }, files: [], message: "hi",
@@ -192,7 +194,8 @@ describe("each request reads its reply with its own rules", () => {
     expect(err).toHaveProperty("message", message);
   });
 
-  test.each(["agent-diff-text", "agent-status", "agent-log", "agent-denials", "agent-probe", "agent-prompt", "agent-snapshot", "agent-snapshot-note"] as const)(
+  test.each(["agent-diff-text", "agent-status", "agent-log", "agent-denials", "agent-probe", "agent-prompt", "agent-snapshot", "agent-snapshot-note",
+    "reassign-candidates"] as const)(
     "%s reads `busy, try again` as a PeerBusyReply, which the dashboard skips and reads again", async (request: Request) => {
       const err = await requests[request](answeringOnce({ op: "error", reason: "busy, try again" })).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(PeerBusyReply);
@@ -487,10 +490,11 @@ describe("the responder's op table", () => {
     "agent-esc": [{ sendAgentEsc: async () => {} }, { op: "agent-esc", repo: "app", id: "worker" }],
     "agent-snapshot": [{ takeSnapshot: async () => ({ ...SNAPSHOT, reply: encodeSnapshotReply(SNAPSHOT, SNAPSHOT.capture) }) }, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 }],
     "agent-snapshot-note": [{ saveSnapshotNote: async () => {} }, { op: "agent-snapshot-note", repo: "app", id: "worker", name: SNAPSHOT.name, note: "n" }],
+    "reassign-candidates": [{ reassignCandidates: () => ["lead"] }, { op: "reassign-candidates", repo: "app", id: "worker" }],
   };
 
   test.each([
-    ["agents", 3], ["new-agent", 3], ["lifecycle", 3], ["acknowledge", 3], ["permissions", 3], ["agent-esc", 3],
+    ["agents", 3], ["new-agent", 3], ["lifecycle", 3], ["acknowledge", 3], ["permissions", 3], ["agent-esc", 3], ["reassign-candidates", 3],
     ["coordinator-pane", 4], ["agent-pane", 4], ["agent-diff", 4], ["agent-prompt", 4],
     ["agent-diff-text", 4], ["agent-status", 4], ["agent-log", 4], ["agent-denials", 4], ["agent-probe", 4],
     ["agent-snapshot", 4], ["agent-snapshot-note", 4],
@@ -972,6 +976,52 @@ describe("the right-pane reads' admission (SPEC §20.4 \"Agent right-pane reads\
       probe.finish();
       await answering.close();
     }
+  });
+
+  // Plan Phase 10 review round 2: `r`'s candidates read is in memory, but it
+  // takes a slot as the other reads do, so a burst of them is refused too.
+  const CANDIDATES_REQUEST = { op: "reassign-candidates", repo: "app", id: "worker" };
+
+  test("reassign-candidates takes the right-pane reads' slots: with every slot taken it is refused with busy at once and lists nothing", async () => {
+    const ID_D = "d4".repeat(32);
+    const slots = new RightPaneReadSlots();
+    const { deps, started, finish } = heldReaders();
+    let lists = 0;
+    const reassignCandidates = () => { lists++; return ["lead"]; };
+    // Carol's two reads and Dave's two take every slot of this machine.
+    const carol = connect(ID_C, { ...deps, rightPaneReads: slots, reassignCandidates });
+    const dave = connect(ID_D, { ...deps, rightPaneReads: slots, reassignCandidates });
+    const alice = connect(ID_A, { rightPaneReads: slots, reassignCandidates });
+    try {
+      const admitted = [carol, dave].flatMap(side => [ask(side.a, READS["agent-diff-text"]), ask(side.a, READS["agent-status"])]);
+      await waitFor(() => started.length === 4, { message: "four reads running" });
+      expect(slots.size).toBe(4);
+      // At Carol's own cap and at this machine's, and at this machine's cap only for Alice, who holds none.
+      for (const side of [carol, alice]) expect(await ask(side.a, CANDIDATES_REQUEST)).toBe(BUSY);
+      expect(lists).toBe(0);
+      finish();
+      await Promise.all(admitted);
+      await released(slots);
+      expect(JSON.parse(await ask(alice.a, CANDIDATES_REQUEST))).toEqual({ op: "reassign-candidates", candidates: ["lead"] });
+      expect(lists).toBe(1);
+      // Its slot is freed once the reply is written, after a refusal too.
+      await released(slots);
+      expect(await ask(alice.a, { ...CANDIDATES_REQUEST, id: "../worker" })).toBe(JSON.stringify({ op: "error", reason: "Invalid agent id" }));
+      await released(slots);
+    } finally {
+      await Promise.all([carol, dave, alice].map(side => side.close()));
+    }
+  });
+
+  test("a reassign-candidates answer holds its slot until its reply is written", async () => {
+    const slots = new RightPaneReadSlots(1, 1);
+    let held = 0;
+    const side = connect(ID_A, { rightPaneReads: slots, reassignCandidates: () => { held = slots.size; return ["lead"]; } });
+    try {
+      expect(opOf(await ask(side.a, CANDIDATES_REQUEST))).toBe("reassign-candidates");
+      expect(held).toBe(1);
+      await released(slots);
+    } finally { await side.close(); }
   });
 });
 

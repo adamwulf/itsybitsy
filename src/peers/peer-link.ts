@@ -785,7 +785,8 @@ export interface ReplyRules<T> {
    * An error reply whose cleaned reason is `busy, try again` is a
    * {@link PeerBusyReply}: the right-pane reads and the prompt read, which
    * the dashboard skips and reads again at the mode's next load, and the
-   * agent probe, which shares the right-pane reads' slots.
+   * agent probe, the diff, the snapshot ops and the reassign candidates,
+   * which share the right-pane reads' slots.
    */
   busy?: true;
 }
@@ -1252,7 +1253,8 @@ async function exchangeChange<T>(conn: PairConnection, bytes: Uint8Array, decode
 /**
  * The managers `r` offers one of the other install's agents, in its picker's
  * order (SPEC §20.4 "Remote nickname, nuke and reassign"). A read: a timeout
- * or a lost reply just fails. A reply with more than
+ * or a lost reply just fails, and `busy, try again` (it shares the right-pane
+ * reads' slots) is a {@link PeerBusyReply}. A reply with more than
  * {@link MAX_REASSIGN_CANDIDATES} ids, or an id that is not a valid agent id
  * of at most {@link REMOTE_MANAGER_ID_MAX_CHARS} characters, is malformed.
  */
@@ -1268,6 +1270,7 @@ export function requestReassignCandidates(conn: PairConnection, repo: string, id
     },
     refusal: cleanRemoteText,
     malformed: "malformed reassign-candidates reply",
+    busy: true,
   }), { setTimer, timeout: [15_000, new Error("Reassign candidates request timed out")] });
 }
 
@@ -1680,8 +1683,9 @@ export interface PeerResponderDeps {
   /**
    * The ids of the managers this machine's `r` picker offers agent `id` of
    * the registered repo `repo`, in its order (`listReassignCandidates`,
-   * remote-reassign.ts): memory only, so it holds no right-pane slot. It
-   * throws for an unknown agent, a repo not registered once and a coordinator.
+   * remote-reassign.ts): memory only and linear in the agents, under one of
+   * the right-pane reads' slots. It throws for an unknown agent, a repo not
+   * registered once and a coordinator.
    */
   reassignCandidates?(request: ReassignCandidatesRequest): string[];
   /** This machine's name, `ib` version and watch log files, for a `watch-log` request. Without it the request is refused. */
@@ -2130,8 +2134,10 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
   },
   // `r`'s picker on a paired dashboard (SPEC §20.4 "Remote nickname, nuke and
   // reassign"): this machine's own picker rule over the watcher's last
-  // refresh, in memory, so it holds no right-pane slot and needs no pairing
-  // re-check after its synchronous answer (the one before it covers it).
+  // refresh, in memory and linear in its agents. It holds one of the
+  // right-pane reads' slots, so a burst of them is refused as busy, and needs
+  // no pairing re-check after its synchronous answer (the one before it
+  // covers it).
   "reassign-candidates": {
     answer: (request, { deps }) => {
       const target = parseReassignCandidatesRequest(request);
@@ -2142,6 +2148,7 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     },
     errorReason: cleanRemoteText,
     failureLine: (reason, { from }) => `peer link: reassign-candidates from ${from} failed: ${reason}`,
+    rightPaneRead: true,
   },
   lifecycle: {
     answer: async (request, { deps, readPeerName }) => {

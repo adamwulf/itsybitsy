@@ -431,9 +431,10 @@ const isProbeHead = (value: unknown): value is string =>
 const isProbeCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 /**
- * An `agent-probe` reply: the three lights, and the Git Status fields, each
- * null unless it is one the dialer accepts (a head that is not 1 to
- * {@link MAX_GIT_HEAD_CHARS} hex digits, a count that is no safe integer).
+ * An `agent-probe` reply: the three lights and the three Git Status fields,
+ * nothing else. A field the dialer would refuse is sent as null: a head that
+ * is not 1 to {@link MAX_GIT_HEAD_CHARS} hex digits, a count that is not a
+ * safe integer from 0.
  */
 function encodeProbeReply({ lights, git }: AgentProbe): Uint8Array {
   return encodeJson({

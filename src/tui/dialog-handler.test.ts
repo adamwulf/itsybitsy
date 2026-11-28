@@ -535,17 +535,17 @@ describe("textarea dialog To: field", () => {
     return trail;
   }
 
-  /** Tab from the text to the field and open its list. */
+  /** Open the recipient list from the editor. */
   function openList(ctx: DialogCtx, dialog: Textarea) {
-    handleDialogInput(ctx, TAB);
+    handleDialogInput(ctx, SHIFT_TAB);
     expect(dialog.focusedButton).toBe("target");
     handleDialogInput(ctx, ENTER);
     expect(dialog.target!.open).toBe(true);
   }
 
   test.each<{ target: boolean; esc: boolean; forward: string[]; backward: string[] }>([
-    { target: true, esc: true, forward: ["target", "cancel", "send", "esc", "text"], backward: ["esc", "send", "cancel", "target", "text"] },
-    { target: true, esc: false, forward: ["target", "cancel", "send", "text"], backward: ["send", "cancel", "target", "text"] },
+    { target: true, esc: true, forward: ["cancel", "send", "esc", "target", "text"], backward: ["target", "esc", "send", "cancel", "text"] },
+    { target: true, esc: false, forward: ["cancel", "send", "target", "text"], backward: ["target", "send", "cancel", "text"] },
     { target: false, esc: true, forward: ["cancel", "send", "esc", "text"], backward: ["esc", "send", "cancel", "text"] },
     { target: false, esc: false, forward: ["cancel", "send", "text"], backward: ["send", "cancel", "text"] },
   ])("focus order with target=$target, [Send Esc]=$esc", ({ target, esc, forward, backward }) => {
@@ -557,19 +557,19 @@ describe("textarea dialog To: field", () => {
 
   test("Left and Right move focus off the closed field, as on the buttons", () => {
     const { ctx, dialog } = makeSendDialog({ esc: true });
-    handleDialogInput(ctx, TAB);
+    handleDialogInput(ctx, SHIFT_TAB);
+    handleDialogInput(ctx, LEFT);
+    expect(dialog.focusedButton).toBe("esc");
     handleDialogInput(ctx, RIGHT);
-    expect(dialog.focusedButton).toBe("cancel");
-    handleDialogInput(ctx, LEFT);
     expect(dialog.focusedButton).toBe("target");
-    handleDialogInput(ctx, LEFT);
+    handleDialogInput(ctx, RIGHT);
     expect(dialog.focusedButton).toBe("text");
   });
 
   test.each([["Enter", ENTER], ["Space", " "]])("%s on the field opens the list on the current choice", (_name, key) => {
     const { ctx, dialog } = makeSendDialog();
     dialog.target!.choice = "local";
-    handleDialogInput(ctx, TAB);
+    handleDialogInput(ctx, SHIFT_TAB);
     expect(handleDialogInput(ctx, key)).toBe(true);
     expect(dialog.target).toEqual({ choice: "local", open: true, highlighted: 2 });
     expect(dialog.buffer.getText()).toBe("");
@@ -579,7 +579,7 @@ describe("textarea dialog To: field", () => {
   test("a typed key on the closed field moves focus to the text and is typed there", () => {
     const { ctx, dialog } = makeSendDialog();
     for (const ch of "hi") handleDialogInput(ctx, ch);
-    handleDialogInput(ctx, TAB);
+    handleDialogInput(ctx, SHIFT_TAB);
     handleDialogInput(ctx, "j");
     expect(dialog.focusedButton).toBe("text");
     expect(dialog.buffer.getText()).toBe("hij");
@@ -625,14 +625,14 @@ describe("textarea dialog To: field", () => {
     handleDialogInput(ctx, "j");
     handleDialogInput(ctx, TAB);
     expect(dialog.target).toMatchObject({ choice: "agent", open: false });
-    expect(dialog.focusedButton).toBe("cancel");
+    expect(dialog.focusedButton).toBe("text");
     handleDialogInput(ctx, SHIFT_TAB);
     expect(dialog.focusedButton).toBe("target");
     handleDialogInput(ctx, ENTER);
     handleDialogInput(ctx, "j");
     handleDialogInput(ctx, SHIFT_TAB);
     expect(dialog.target).toMatchObject({ choice: "agent", open: false });
-    expect(dialog.focusedButton).toBe("text");
+    expect(dialog.focusedButton).toBe("esc");
   });
 
   test("the open list swallows other keys: no typing, no focus move", () => {
@@ -650,20 +650,19 @@ describe("textarea dialog To: field", () => {
     const press = () => { handleDialogInput(ctx, CTRL_A); seen.push([dialog.focusedButton, dialog.target!.choice]); };
     press(); // text
     handleDialogInput(ctx, TAB);
-    press(); // target, closed
-    handleDialogInput(ctx, ENTER);
-    press(); // target, open
-    expect(dialog.target).toEqual({ choice: "remote", open: true, highlighted: 3 });
-    handleDialogInput(ctx, ESC);
-    handleDialogInput(ctx, TAB);
     press(); // cancel
     handleDialogInput(ctx, TAB);
     press(); // send
     handleDialogInput(ctx, TAB);
     press(); // esc
+    handleDialogInput(ctx, TAB);
+    press(); // target, closed
+    handleDialogInput(ctx, ENTER);
+    press(); // target, open
+    expect(dialog.target).toEqual({ choice: "local", open: true, highlighted: 2 });
     expect(seen).toEqual([
-      ["text", "all"], ["target", "local"], ["target", "remote"],
-      ["cancel", "agent"], ["send", "all"], ["esc", "local"],
+      ["text", "all"], ["cancel", "local"], ["send", "remote"],
+      ["esc", "agent"], ["target", "all"], ["target", "local"],
     ]);
     expect(dialog.buffer.getText()).toBe("");
     expect(ctx.closed).toHaveLength(0);

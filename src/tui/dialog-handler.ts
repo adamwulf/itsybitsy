@@ -116,7 +116,7 @@ export type DialogState =
       buffer: TextBuffer;
       focusedButton: "text" | "target" | "send" | "cancel" | "esc";
       /** Optional: the `s` dialog's `To:` field (plan Phase 12,
-       *  `src/tui/send-target.ts`). It joins the focus order after the text. */
+       *  `src/tui/send-target.ts`). It joins the focus order after the action buttons. */
       target?: SendTargetField;
       onSubmit: (value: string) => void;
       /** Optional: when set, an extra right-aligned "[ Send Esc ]" button is
@@ -527,14 +527,12 @@ function handleTextareaDialog(
 
   const onAsyncRender = () => ctx.tui?.requestRender();
 
-  // Forward cycle: text → (target if set) → cancel → send → (esc if enabled) → text
-  // Reverse cycle: text → (esc if enabled) → send → cancel → (target if set) → text
   const cycleForward: Array<typeof d.focusedButton> = [
     "text",
-    ...(d.target ? ["target" as const] : []),
     "cancel",
     "send",
     ...(d.onSendEsc ? ["esc" as const] : []),
+    ...(d.target ? ["target" as const] : []),
   ];
   const nextFocus = (current: typeof d.focusedButton, dir: 1 | -1): typeof d.focusedButton => {
     const idx = cycleForward.indexOf(current);

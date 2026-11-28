@@ -1747,8 +1747,6 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.handleInput("\x7f"); // backspace
     for (const ch of "o") dashboard.handleInput(ch);
     expect(assertDialog(dashboard.dialog, 'textarea').buffer.getText()).toBe("hello");
-    // Tab to the To: field, then cancel, then the send button, then Enter to submit
-    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\r");
@@ -1757,13 +1755,11 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(sentMessages[0]!.message).toBe("[sent by user]: hello");
   });
 
-  test("send textarea: Tab cycles forward through text → target → cancel → send → esc → text", async () => {
+  test("send textarea: Tab cycles forward through text → cancel → send → esc → target → text", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
     expect(d.focusedButton).toBe("text");
-    dashboard.handleInput("\t");
-    expect(d.focusedButton).toBe("target");
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("cancel");
     dashboard.handleInput("\t");
@@ -1771,23 +1767,25 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("esc");
     dashboard.handleInput("\t");
+    expect(d.focusedButton).toBe("target");
+    dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("text");
   });
 
-  test("send textarea: Shift+Tab cycles backward through text → esc → send → cancel → target → text", async () => {
+  test("send textarea: Shift+Tab cycles backward through text → target → esc → send → cancel → text", async () => {
     await setupDashboardWithAgent();
     dashboard.handleInput("s");
     const d = assertDialog(dashboard.dialog, 'textarea');
     expect(d.focusedButton).toBe("text");
     // Legacy Shift+Tab sequence
     dashboard.handleInput("\x1b[Z");
+    expect(d.focusedButton).toBe("target");
+    dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("esc");
     dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("cancel");
-    dashboard.handleInput("\x1b[Z");
-    expect(d.focusedButton).toBe("target");
     dashboard.handleInput("\x1b[Z");
     expect(d.focusedButton).toBe("text");
   });
@@ -1799,13 +1797,13 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(d.focusedButton).toBe("text");
     // Kitty protocol Shift+Tab: CSI 9;2u (tab=9, shift modifier=2)
     dashboard.handleInput("\x1b[9;2u");
+    expect(d.focusedButton).toBe("target");
+    dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("esc");
     dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("cancel");
-    dashboard.handleInput("\x1b[9;2u");
-    expect(d.focusedButton).toBe("target");
     dashboard.handleInput("\x1b[9;2u");
     expect(d.focusedButton).toBe("text");
   });
@@ -1820,8 +1818,6 @@ describe("DashboardComponent dialog and action handlers", () => {
     let invoked = false;
     d.onSendEsc = () => { invoked = true; dashboard.closeDialog(); };
 
-    // Tab to esc focus: text → target → cancel → send → esc
-    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
@@ -1857,24 +1853,20 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(d.focusedButton).toBe("text");
     dashboard.handleInput("\x01");
     expect(d.target!.choice).toBe("all");
-    // Tab to the To: field
-    dashboard.handleInput("\t");
-    expect(d.focusedButton).toBe("target");
-    dashboard.handleInput("\x01");
-    expect(d.target!.choice).toBe("local");
-    // Tab to cancel
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("cancel");
     dashboard.handleInput("\x01");
-    expect(d.target!.choice).toBe("remote");
-    // Tab to send
+    expect(d.target!.choice).toBe("local");
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("send");
     dashboard.handleInput("\x01");
-    expect(d.target!.choice).toBe("agent");
-    // Tab to [Send Esc]
+    expect(d.target!.choice).toBe("remote");
     dashboard.handleInput("\t");
     expect(d.focusedButton).toBe("esc");
+    dashboard.handleInput("\x01");
+    expect(d.target!.choice).toBe("agent");
+    dashboard.handleInput("\t");
+    expect(d.focusedButton).toBe("target");
     dashboard.handleInput("\x01");
     expect(d.target!.choice).toBe("all");
     expect(d.buffer.getText()).toBe("");
@@ -1905,8 +1897,6 @@ describe("DashboardComponent dialog and action handlers", () => {
     dashboard.handleInput("\x01"); // Ctrl+A: To: all agents
     expect(assertDialog(dashboard.dialog, 'textarea').target!.choice).toBe("all");
     for (const ch of "hi") dashboard.handleInput(ch);
-    // Tab to the To: field, tab to cancel, tab to send, enter to submit
-    dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
     dashboard.handleInput("\r");
@@ -1936,7 +1926,6 @@ describe("DashboardComponent dialog and action handlers", () => {
     for (const ch of "hi") dashboard.handleInput(ch);
     dashboard.handleInput("\t");
     dashboard.handleInput("\t");
-    dashboard.handleInput("\t");
     dashboard.handleInput("\r");
     await dashboard.flushPendingActions();
     expect(sentMessages.length).toBe(1);
@@ -1964,7 +1953,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     const d = assertDialog(dashboard.dialog, 'textarea');
     const content = (width: number) => ((dashboard as any).dialogOverlay.render(width) as string[]).slice(1, -1).map(row => stripAnsi(row).slice(3, -1).trimEnd());
     for (const ch of "hi") dashboard.handleInput(ch);
-    dashboard.handleInput("\t"); // To: field
+    dashboard.handleInput("\x1b[Z"); // To: field
     dashboard.handleInput("\r"); // open
     dashboard.handleInput("j");
     expect(content(80).slice(0, 6)).toEqual([
@@ -2001,11 +1990,12 @@ describe("DashboardComponent dialog and action handlers", () => {
 
     dashboard.handleInput("s");
     for (const ch of "hi") dashboard.handleInput(ch);
-    dashboard.handleInput("\t"); // To: field
+    dashboard.handleInput("\x1b[Z"); // To: field
     dashboard.handleInput(" ");  // open
     dashboard.handleInput("j");  // all agents
     dashboard.handleInput("\r"); // commit
     expect(assertDialog(dashboard.dialog, 'textarea').target!.choice).toBe("all");
+    dashboard.handleInput("\t"); // text
     dashboard.handleInput("\t"); // cancel
     dashboard.handleInput("\t"); // send
     dashboard.handleInput("\r");
@@ -13002,9 +12992,9 @@ describe("Unified peer repos in the Agents tree", () => {
     expect(send.onSendEsc).toBeFunction();
     expect(dashboard.focusManager.subFocus).toBe("pane");
     for (const ch of "/compact") dashboard.handleInput(ch);
-    // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
-    dashboard.handleInput("\x1b[Z");
-    dashboard.handleInput("\x1b[Z");
+    // Tab through Cancel to Send.
+    dashboard.handleInput("\t");
+    dashboard.handleInput("\t");
     expect(send.focusedButton).toBe("send");
     // Enter on [ Send ]; focus stays there for the retry.
     const submit = () => dashboard.handleInput("\r");
@@ -13061,9 +13051,9 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("s");
     const send = assertDialog(dashboard.dialog, "textarea");
     for (const ch of "hello") dashboard.handleInput(ch);
-    // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
-    dashboard.handleInput("\x1b[Z");
-    dashboard.handleInput("\x1b[Z");
+    // Tab through Cancel to Send.
+    dashboard.handleInput("\t");
+    dashboard.handleInput("\t");
     dashboard.handleInput("\r");
     await waitFor(() => service.sendRemoteMessage.mock.calls.length === 1);
     expect(dashboard.dialog).toBeNull();
@@ -13341,9 +13331,9 @@ describe("Unified peer repos in the Agents tree", () => {
       const send = assertDialog(dashboard.dialog, "textarea");
       const draft = `Read ${file}`;
       for (const ch of draft) dashboard.handleInput(ch);
-      // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
-      dashboard.handleInput("\x1b[Z");
-      dashboard.handleInput("\x1b[Z");
+      // Tab through Cancel to Send.
+      dashboard.handleInput("\t");
+      dashboard.handleInput("\t");
       const submit = async () => {
         dashboard.handleInput("\r");
         await waitFor(() => dashboard.dialog?.type === "multi-select");
@@ -13394,9 +13384,9 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.handleInput("s");
       const send = assertDialog(dashboard.dialog, "textarea");
       for (const ch of `Read ${file}`) dashboard.handleInput(ch);
-      // Shift+Tab twice: past [Send Esc], the dialog's last control, to [ Send ].
-      dashboard.handleInput("\x1b[Z");
-      dashboard.handleInput("\x1b[Z");
+      // Tab through Cancel to Send.
+      dashboard.handleInput("\t");
+      dashboard.handleInput("\t");
       dashboard.handleInput("\r");
       dashboard.handleInput("\x1b");
       await waitFor(() => !send.inFlight);
@@ -16549,11 +16539,12 @@ describe("Unified peer repos in the Agents tree", () => {
     const pendingCount = (dashboard: DashboardComponent) => (dashboard as any).pendingLifecycle.size as number;
     const sendKeys = () => spawns.filter(cmd => cmd[0] === "tmux" && cmd[1] === "send-keys");
 
-    /** `s`, then Shift+Tab from the editor to [Send Esc] (the dialog's last control), then Enter. */
+    /** `s`, then Shift+Tab twice from the editor to [Send Esc], then Enter. */
     function pressSendEsc(dashboard: DashboardComponent) {
       dashboard.handleInput("s");
       const send = assertDialog(dashboard.dialog, "textarea");
       expect(send.onSendEsc).toBeFunction();
+      dashboard.handleInput("\x1b[Z");
       dashboard.handleInput("\x1b[Z");
       expect(send.focusedButton).toBe("esc");
       dashboard.handleInput("\r");

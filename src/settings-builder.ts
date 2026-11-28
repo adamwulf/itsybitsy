@@ -10,6 +10,7 @@ import { join } from "path";
 import { ensureAgentTypesDir, loadAgentType } from "./agent-types";
 import { userHome } from "./home";
 import { ensureSlashCommands } from "./slash-commands";
+import { logWarning } from "./watch-log";
 
 export interface PermissionLayer {
   allow: string[];
@@ -34,9 +35,10 @@ export const REGULAR_AGENT_DEFAULT_DENY = ["EnterPlanMode", "ExitPlanMode"];
 
 /**
  * Load a single agent-type layer file's permissions block. Missing layers
- * are reported on stderr and treated as empty — this matches the previous
- * inline behavior in coordinator.ts and ib-commands.ts so failures are
- * never silent but also never fatal.
+ * are reported (logWarning: watch.log while ib watch runs, stderr otherwise)
+ * and treated as empty — this matches the previous inline behavior in
+ * coordinator.ts and ib-commands.ts so failures are never silent but also
+ * never fatal.
  */
 export async function loadLayerPermissions(layerName: string): Promise<PermissionLayer> {
   try {
@@ -46,7 +48,7 @@ export async function loadLayerPermissions(layerName: string): Promise<Permissio
       deny: layer.permissions?.deny ?? [],
     };
   } catch (err) {
-    console.error(`Warning: failed to load ${layerName} agent type layer: ${err instanceof Error ? err.message : String(err)}`);
+    logWarning(`Warning: failed to load ${layerName} agent type layer: ${err instanceof Error ? err.message : String(err)}`);
     return { allow: [], deny: [] };
   }
 }
@@ -79,7 +81,7 @@ export async function buildLayeredPermissions(opts: {
   try {
     await ensureSlashCommands();
   } catch (err) {
-    console.error(`Warning: failed to ensure slash commands: ${err instanceof Error ? err.message : String(err)}`);
+    logWarning(`Warning: failed to ensure slash commands: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   const layerPerms = await Promise.all(opts.layerNames.map(loadLayerPermissions));

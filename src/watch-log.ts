@@ -45,6 +45,11 @@ export function setWatchRunning(v: boolean): void {
   watchRunning = v;
 }
 
+/** `ib watch` is drawing its TUI: stderr is its terminal, so a direct write there could cut into a frame or block (SPEC §8.16). */
+export function isWatchRunning(): boolean {
+  return watchRunning;
+}
+
 /**
  * Emit a warning line. If `ib watch` is currently running its TUI, the line
  * is appended to ~/.itsybitsy/watch.log. Otherwise it is written to stderr.

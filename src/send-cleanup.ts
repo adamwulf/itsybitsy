@@ -1,4 +1,5 @@
 import { access } from "node:fs/promises";
+import { isWatchRunning, logToWatchLog } from "./watch-log";
 /** The CLI prints the delivery result immediately, then gives its own cleanup
  * operations a chance to report filesystem errors before it exits. */
 const pending = new Set<Promise<void>>();
@@ -11,6 +12,8 @@ export function collectSendCleanupDiagnostics() {
 
 export function warnSendCleanup(message: string) {
   if (diagnostics) diagnostics.push(message);
+  // In ib watch (its peer link and outbox use this), stderr is the dashboard's terminal.
+  else if (isWatchRunning()) logToWatchLog(message);
   else console.error(message);
 }
 

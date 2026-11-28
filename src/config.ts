@@ -2,6 +2,7 @@ import { join } from "path";
 import { accountHome, userHome } from "./home";
 import { chmod, stat } from "fs/promises";
 import { DEFAULT_ATTACHMENT_SETTINGS, resolveTransferLimits, attachmentCompanion, attachmentSettingKey, attachmentSettings, validateAttachmentSetting } from "./peers/transfer-limits";
+import { logWarning } from "./watch-log";
 
 export type ConfigSource = "user" | "default";
 export type ConfigType = "number" | "boolean" | "string" | "string[]";
@@ -128,7 +129,8 @@ export async function readTransferLimits() {
     throw new Error(`Cannot read attachment limits from ${path}: ${error.message}`, { cause: error });
   });
   const { limits, warnings } = resolveTransferLimits(rawAttachmentSettings(data));
-  for (const warning of warnings) console.warn(warning);
+  // ib watch reads these per peer attachment: watch.log there, stderr for the CLI.
+  for (const warning of warnings) logWarning(warning);
   return limits;
 }
 

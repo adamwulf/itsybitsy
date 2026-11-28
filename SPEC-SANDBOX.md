@@ -891,7 +891,12 @@ Required in the baseline:
   If inspection requires repository settings or object storage the watchdog
   cannot safely reproduce, it reports an error and directs the caller to an
   operator terminal. Examples include custom merge drivers for `merge-check`
-  and alternate object directories.
+  and alternate object directories. Split indexes and hard-linked object
+  stores also require a direct invocation. Inspections share a locked scratch
+  slot. Each request has a 15-second response deadline, a 25,000-entry limit,
+  and a 256 MiB budget for copied or cloned objects and the index. A
+  single index may occupy up to 64 MiB. Merge preflight monitors its
+  generated scratch objects against a separate 64 MiB budget.
 - **`ib roster <team>` and `ib nickname <agent>`** use the same read path.
   The watchdog resolves active roster members across registered repos without
   rewriting team membership and returns the stored nickname for a resolved

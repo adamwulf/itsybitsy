@@ -3046,7 +3046,12 @@ Membership is stored by agent ID, and agent IDs are **ephemeral** — they retir
 
 **Paused members retain membership** (the `ib pause` row): a paused agent is dormant, not gone, so it stays in the team. Two consequences are specified: (a) it is **not** lazy-pruned, because its agent directory still exists (lazy prune keys on dir-existence, not run state); (b) a team message sent while it is paused is **enqueued to its outbox** and delivered on resume, exactly as a point-to-point `ib send` to a paused agent would be (§4.1.1) — the fan-out does not skip a paused member or treat its missing tmux session as an error. [^needs review] If product intent is that a paused agent should appear "absent" to the room, that is a separate feature (a per-member dormant flag) and is out of scope here — flagged so it is a conscious choice.
 
-**Lazy prune — on team send and roster read.** Any member whose agent directory no longer exists is pruned lazily (skip-and-prune) during `ib send @<team>` and `ib roster`. This is the safety net for the two "no" rows above (manual deletion, crash) where no teardown ran. **Lazy pruning is silent — it fires no leave notice** (there is no reliable moment-of-departure to attribute it to, and a notice on every read would be noisy and possibly duplicated). The eager teardown path is the *only* path that emits leave notices; the lazy path only keeps the roster honest. This cleanly separates the two and removes any risk of a **duplicated** leave notice (eager fires once at teardown; lazy never fires one).
+**Lazy pruning.** When a member's agent directory no longer exists,
+`ib send @<team>` and a direct `ib roster` remove that member from the
+stored roster. This repairs membership after a manual deletion or a crash.
+A worktree agent's watchdog filters stale members from its read-only roster
+snapshot and leaves the stored team intact. Only teardown emits leave
+notices, so later roster reads cannot send a duplicate notice.
 
 **Pruning never errors a send:** a fan-out that encounters dead members prunes them (under the lock, §16.2) and delivers to the rest.
 

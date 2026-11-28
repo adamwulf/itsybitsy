@@ -43,7 +43,10 @@ export async function localCliActor(cwd = process.cwd(), options: { forSpawn?: b
   try {
     // A sandboxed spawn only selects the watchdog. It verifies the requester and spawn permission.
     const allowSessionFallback = !options.forSpawn || isSandboxedProcess();
-    caller = await resolveCallerAgentContext(cwd, { includeWorktreePids: true, allowSessionFallback });
+    caller = await resolveCallerAgentContext(cwd, {
+      includeWorktreePids: true, allowSessionFallback, includeVerifiedWorktree: options.forSpawn,
+      worktreeLaunchDir: options.forSpawn ? process.env.IB_AGENT_DIR : undefined,
+    });
   } catch (error) {
     if (options.forSpawn) throw error;
     // A restricted process table can still leave the caller's own worktree

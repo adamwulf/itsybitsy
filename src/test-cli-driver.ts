@@ -61,6 +61,7 @@ export interface CliDriverConfig {
   logDir: string;
   /** What isSandboxedProcess() answers. */
   sandboxed: boolean;
+  deniedRepoRoot?: string;
   /** Handlers the test expects to be reached. Any other handler refuses. */
   actions: Partial<Record<CliActionName, CliActionMode>>;
   /** Argv prefixes that may really run. Empty unless a test owns the command. */
@@ -146,7 +147,7 @@ async function installFixtureCallerEvidence(config: CliDriverConfig, block: (vio
     processStartEpochSecondsCtx.set(pid => pid === process.pid ? fixtureProcessStart(pid) : null);
   }
   const ancestry = (): CliAncestry => config.ancestry ?? block({ kind: "process-ancestry", detail: {} });
-  const resolver = (cwd: string, options?: { coordinatorId?: string; roots?: string[] }) => resolveNoWorktreeCaller(cwd, {
+  const resolver: Parameters<typeof setNewAgentNoWorktreeCallerResolver>[0] = (cwd, options) => resolveNoWorktreeCaller(cwd, {
     ...options,
     registryHome: config.accountHome ?? config.home,
     pid: config.ancestry?.pid,
@@ -224,6 +225,15 @@ async function runDriver(): Promise<void> {
 
   const { setSandboxedProcessOverride } = await import("./sandbox-detect");
   setSandboxedProcessOverride(() => config.sandboxed);
+  if (config.deniedRepoRoot) {
+    const fs = await import("fs/promises");
+    const { spyOn } = await import("bun:test");
+    const realpath = fs.realpath;
+    spyOn(fs, "realpath").mockImplementation((async (path: string) => {
+      if (path === config.deniedRepoRoot) throw Object.assign(new Error("fixture denied repo root"), { code: "EPERM" });
+      return realpath(path);
+    }) as typeof realpath);
+  }
   await installFixtureCallerEvidence(config, block);
 
   const { cliActions: actions, main } = await import("./index");

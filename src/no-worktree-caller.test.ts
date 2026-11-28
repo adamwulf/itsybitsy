@@ -138,6 +138,42 @@ describe("trusted no-worktree caller attribution", () => {
     // it does not grant spawn permission to a worker.
   });
 
+  test.each(["verified worktree", "mismatched backlink", "unregistered checkout"])("worktree lookup with an inaccessible repo root: %s", async (checkout) => {
+    const other = join(repo, "other");
+    await record(other, "unrelated-shared-agent");
+    const { cwd, gitDir } = await worktree();
+    const nestedCwd = join(cwd, "src");
+    await mkdir(nestedCwd);
+    await Bun.write(join(repo, "home", ".itsybitsy", "repos.json"), JSON.stringify({
+      repos: (checkout === "unregistered checkout" ? [other] : [repo, other]).map(path => ({ path })),
+    }));
+    if (checkout === "mismatched backlink") {
+      const { cwd: wrongCwd } = await worktree(repo, "wrong-agent");
+      await Bun.write(join(gitDir, "gitdir"), `${join(wrongCwd, ".git")}\n`);
+    }
+    const original = fsPromises.realpath;
+    const probe = spyOn(fsPromises, "realpath").mockImplementation((async (path: string) => {
+      if (path === repo) throw Object.assign(new Error("Operation not permitted"), { code: "EPERM" });
+      return original(path);
+    }) as typeof original);
+    try {
+      const lookup = {
+        ...deps(), includeVerifiedWorktree: true,
+        readParents: () => { throw new Error("EPERM: posix_spawn /bin/ps"); },
+      };
+      if (checkout === "verified worktree") {
+        await expect(resolveNoWorktreeCaller(nestedCwd, lookup)).resolves.toMatchObject({
+          repoPath: repo, agentDir: join(cwd, ".."), meta: { id: "worktree-manager" },
+        });
+        expect(probe).toHaveBeenCalledWith(repo);
+      } else {
+        await expect(resolveNoWorktreeCaller(nestedCwd, lookup)).rejects.toThrow("EPERM: posix_spawn /bin/ps");
+      }
+    } finally {
+      probe.mockRestore();
+    }
+  });
+
   test("a worktree-shaped directory without Git registration still resolves the shared leaf", async () => {
     await record(repo, "leaf", { canSpawnChildren: false });
     const dir = await record(repo, "fake-worktree", { worktree: true });

@@ -1114,7 +1114,11 @@ tmux-socket access from the requester.
   field (`model`, `repo`, `spawnedBy`, `_trustedCaller`, ...) is rejected.
   `--repo` and `--spawned-by*` are refused client-side inside a sandbox.
 - **Client** — `requestSpawnViaWatchdog`. It identifies the caller
-  (`resolveCallerAgentContext`), refuses `--model` and oversize prompts, then
+  (`resolveCallerAgentContext`) and refuses `--model` and oversize prompts. If
+  Seatbelt denies `realpath` of the repo root, an exact account registry match
+  for the canonical checkout's repo prefix can still select its own watchdog.
+  The CLI requires matching worktree metadata and Git's reciprocal pointers.
+  A conflicting launch directory hint fails verification. The client then
   checks `hasLiveWatchdog(agentDir)` (a fresh `meta.transient.json` heartbeat,
   under 15s old, with a live `watchdog_pid`) and, if the watchdog is not live,
   FAILS AT ONCE with a clear message instead of waiting. Otherwise it writes the

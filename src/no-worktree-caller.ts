@@ -17,6 +17,10 @@ export interface NoWorktreeCaller {
 
 export interface CallerLookupOptions {
   includeWorktreePids?: boolean;
+  /** Return the verified worktree record to callers that need its authority. */
+  includeVerifiedWorktree?: boolean;
+  /** A conflicting launch hint disqualifies the inaccessible-root worktree fallback. */
+  worktreeLaunchDir?: string;
   /** Session hints are for local attribution when ps is unavailable. */
   allowSessionFallback?: boolean;
 }
@@ -86,21 +90,25 @@ export function matchesLiveLaunch(caller: Pick<NoWorktreeCaller, "agentDir" | "m
     isPidAliveSinceUncached(owner, meta.claude_pid_epoch);
 }
 
-async function registeredRoots(registryHome: string, strict: boolean): Promise<string[]> {
+async function registeredRoots(registryHome: string, strict: boolean, worktreeRoot?: string): Promise<{
+  roots: string[];
+  deniedWorktreeRoot?: string;
+}> {
   // Unlike the display-oriented registry reader, malformed/unreadable policy
   // must not silently become an empty registry and misclassify an agent as a
   // human. Missing registry is the ordinary pre-registration human case.
   const file = Bun.file(join(registryHome, ".itsybitsy", "repos.json"));
-  if (!strict && !(await file.exists())) return [];
+  if (!strict && !(await file.exists())) return { roots: [] };
   let registry;
   try {
     registry = await file.json();
   } catch (err) {
-    if (strict && (err as NodeJS.ErrnoException).code === "ENOENT") return [];
+    if (strict && (err as NodeJS.ErrnoException).code === "ENOENT") return { roots: [] };
     throw err;
   }
   if (!registry || !Array.isArray(registry.repos)) throw new Error("Cannot verify caller: invalid repository registry");
   const roots = new Set<string>();
+  let deniedWorktreeRoot: string | undefined;
   for (const entry of registry.repos) {
     if (!entry || typeof entry.path !== "string" || !isAbsolute(entry.path)) {
       throw new Error("Cannot verify caller: invalid registered repository path");
@@ -109,10 +117,16 @@ async function registeredRoots(registryHome: string, strict: boolean): Promise<s
       roots.add(await realpath(entry.path));
     } catch (error) {
       if (!isSkippableRepoError(error)) throw error;
-      if (strict) logCallerSkip(entry.path, error);
+      // Seatbelt can deny realpath of the exact repo root even when the agent
+      // checkout and Git admin paths are readable. Retain an exact registry
+      // match to the root of the canonical checkout for the Git proof only.
+      const code = (error as NodeJS.ErrnoException).code;
+      if (entry.path === worktreeRoot && (code === "EPERM" || code === "EACCES")) {
+        deniedWorktreeRoot = worktreeRoot;
+      } else if (strict) logCallerSkip(entry.path, error);
     }
   }
-  return [...roots];
+  return { roots: [...roots], deniedWorktreeRoot };
 }
 
 /**
@@ -120,9 +134,8 @@ async function registeredRoots(registryHome: string, strict: boolean): Promise<s
  * is skipped rather than failing the whole lookup. ENOENT covers a repo that was
  * moved or deleted; EPERM/EACCES cover a repo outside the caller's reach — a
  * sandboxed agent (kernel Seatbelt profile) can only read its own repo, so
- * every other registered repo fails `realpath`/`readdir` with EPERM. Skipping
- * is safe for caller attribution: a caller's own agent record lives in a repo
- * it can read, so the record that identifies it is never the one skipped.
+ * other registered repos can fail `realpath`/`readdir` with EPERM. An exact
+ * registered worktree match may still go through the separate Git proof above.
  * Malformed registry data and every other I/O error still throw (fail closed).
  */
 function isSkippableRepoError(error: unknown): boolean {
@@ -233,8 +246,12 @@ export async function hasGitWorktreeBacklink(
 
 export async function isRegisteredAgentWorktree(cwd: string, roots: string[], allowParentGitFile = false): Promise<boolean> {
   const path = await realpath(cwd).catch(() => null);
-  const caller = path && await registeredWorktreeRecord(path, roots);
-  return caller ? hasGitWorktreeBacklink(caller, allowParentGitFile) : false;
+  return path !== null && (await verifiedWorktreeRecord(path, roots, allowParentGitFile)) !== null;
+}
+
+async function verifiedWorktreeRecord(canonicalCwd: string, roots: string[], allowParentGitFile = false): Promise<NoWorktreeCaller | null> {
+  const caller = await registeredWorktreeRecord(canonicalCwd, roots);
+  return caller && await hasGitWorktreeBacklink(caller, allowParentGitFile) ? caller : null;
 }
 
 /**
@@ -258,8 +275,20 @@ export async function resolveNoWorktreeCaller(
   const candidates: NoWorktreeCaller[] = [];
   // HOME is model-controlled. Resolve the operator home from the OS account.
   const strict = deps.coordinatorId !== undefined || deps.dashboardAncestry !== undefined;
-  const roots = deps.roots ?? await registeredRoots(deps.registryHome ?? userInfo().homedir, strict);
-  if (!deps.dashboardAncestry && await isRegisteredAgentWorktree(cwd, roots)) return null;
+  const canonicalCwd = deps.dashboardAncestry ? null : await realpath(cwd).catch(() => null);
+  const worktreeRoot = canonicalCwd ? runtimeNames.matchWorktreeCaller(canonicalCwd)?.[1] : undefined;
+  const { roots, deniedWorktreeRoot } = deps.roots ? { roots: deps.roots, deniedWorktreeRoot: undefined }
+    : await registeredRoots(deps.registryHome ?? userInfo().homedir, strict,
+      deps.includeVerifiedWorktree ? worktreeRoot : undefined);
+  if (canonicalCwd && worktreeRoot) {
+    const worktree = await verifiedWorktreeRecord(canonicalCwd, deniedWorktreeRoot ? [deniedWorktreeRoot] : roots);
+    if (worktree) {
+      if (deniedWorktreeRoot && deps.worktreeLaunchDir !== undefined && deps.worktreeLaunchDir !== worktree.agentDir) {
+        throw new Error("Cannot verify worktree caller: checkout conflicts with the agent launch directory");
+      }
+      return deps.includeVerifiedWorktree ? worktree : null;
+    }
+  }
   for (const repoPath of roots) {
     const agentsDir = runtimeNames.agentsDir(repoPath);
     const entries = await readdir(agentsDir, { withFileTypes: true }).catch((error) => {
@@ -334,7 +363,7 @@ export async function resolveDashboardCaller(
       if (!deps.humanSend) return "agent";
       // A human terminal can open a running agent's checkout. For sends,
       // attribute the process tree first, preserving the stricter start gate.
-      roots = await registeredRoots(deps.registryHome ?? userInfo().homedir, true);
+      ({ roots } = await registeredRoots(deps.registryHome ?? userInfo().homedir, true));
       if (!roots.includes(worktree[1]!)) return "unverifiable";
       // The local override concerns this checkout. An unrelated repo may be unreadable.
       if (deps.localCheckout) roots = [worktree[1]!];

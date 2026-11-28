@@ -21,7 +21,12 @@ without inspecting process ancestry. Validate the canonical worktree path,
 matching metadata ID, Git administration directory, and worktree backlink
 before skipping the no-worktree resolver. Unrelated `worktree: false` agents
 must not cause a worktree caller to invoke `/bin/ps`. Other callers retain the
-ancestry checks. CLI spawn attribution includes worktree PIDs when the caller has changed directories. Every resolved agent still passes the same
+ancestry checks. When Seatbelt denies resolving the parent repo root itself,
+`ib new-agent` can use an exact match between the canonical checkout's repo
+prefix and the account registry, with the same metadata and reciprocal Git
+checks. A conflicting launch directory hint makes that lookup fail. CLI spawn
+attribution includes worktree PIDs when the caller has changed directories.
+Every resolved agent still passes the same
 `metaCanSpawnChildren` gate. Codex's native sandbox stays enabled when the
 itsybitsy wrapper is disabled (the `itsybitsy_agent` permission profile, §18.4);
 no escalation or hook execution bypass is used.

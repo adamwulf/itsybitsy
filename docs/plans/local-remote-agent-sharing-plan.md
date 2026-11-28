@@ -305,7 +305,7 @@ Adam's decision 4. Today the only way to send to everyone is a dim `[ALL] Ctrl-A
    - remote agents.
 
    It works like a dropdown. The textarea dialog gains a `target` focus and an open-list state:
-   - **Focus order:** text → target → Cancel → Send → [Send Esc].
+   - **Focus order:** text → Cancel → Send → [Send Esc] → target.
    - **On the field:** Enter or Space opens the list.
    - **In the open list:** j/k or the arrows move, Enter commits, and Esc collapses the list without closing the dialog. Tab and Shift-Tab collapse it and move focus. This Esc is handled before the dialog's own Esc.
    - **Ctrl-A** cycles the choices from any focus, as it toggled `[ALL]`.

@@ -18,6 +18,7 @@ import {
 import { checkIbCommandAccess } from "./hooks/agent-path";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
 import { processSpawnRequests, spawnRequestDir, spawnResultDir, type SpawnServerDeps } from "./spawn-broker";
+import { createCliFixture, withFixtureWatchdog } from "./test-cli-runner";
 import { runPerAgentWatchdog } from "./watchdog";
 
 const MANAGER_ID = "agent-manager";
@@ -134,6 +135,14 @@ describe("lifecycle broker", () => {
         ok: true,
         request: { v: 1, id: ID_A, op: "merge", target: CHILD_ID },
       });
+    });
+
+    test("an address request is explicit, bounded and limited to merge or retire", () => {
+      const request = retireRequest(ID_A, { resolveAddress: true, target: "Test Machine/repo/alias" });
+      expect(parseLifecycleRequest(JSON.stringify(request), ID_A)).toMatchObject({ ok: true, request });
+      for (const fields of [{ resolveAddress: "yes" }, { op: "rehire" }, { target: "../alias" }, { target: "x".repeat(257) }]) {
+        expect(parseLifecycleRequest(JSON.stringify({ ...request, ...fields }), ID_A).ok).toBe(false);
+      }
     });
 
     test.each([
@@ -781,5 +790,47 @@ describe("lifecycle broker", () => {
     await runPerAgentWatchdog(MANAGER_ID, repo);
     expect(Date.now() - started).toBeLessThan(2000);
     expect(await hasLiveWatchdog(agentDir)).toBe(false);
+  });
+});
+
+describe("early lifecycle CLI routing", () => {
+  test("merge and retire resolve a local qualified alias on the watchdog", async () => {
+    const cli = await createCliFixture();
+    setUserHome(cli.home);
+    try {
+      const own = await cli.addRepo("own");
+      const caller = await cli.addAgent(own, MANAGER_ID, { canSpawnChildren: true, sandbox: { enabled: true } });
+      const child = await cli.addAgent(own, CHILD_ID, { nickname: "alias", manager: MANAGER_ID });
+      const other = await cli.addRepo("other");
+      await cli.addAgent(other, CHILD_ID, { nickname: "alias", manager: MANAGER_ID });
+      const calls: Array<{ op: string; id: string; path: string; keep?: boolean }> = [];
+      const deps: SpawnServerDeps = {
+        verifySeal: async () => ({ ok: true }),
+        lifecycle: {
+          retire: async target => {
+            calls.push({ op: "retire", id: target.id, path: target.storageDir! });
+            return { ok: true, exitCode: 0, stdout: "retired", stderr: "" };
+          },
+          merge: async (target, targetDir, options) => {
+            calls.push({ op: "merge", id: target.id, path: targetDir, keep: options.keep });
+            return { ok: true, exitCode: 0, stdout: "merged", stderr: "" };
+          },
+        },
+      };
+      const results = await withFixtureWatchdog(caller, deps, async () => {
+        const run = (...args: string[]) => cli.run(args, { cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd });
+        return [await run("merge", "@own/alias", "--keep"), await run("retire", "@own/alias"), await run("retire", "@other/alias")];
+      });
+      expect(results[0]).toMatchObject({ exitCode: 0, stdout: "merged\n", violations: [] });
+      expect(results[1]).toMatchObject({ exitCode: 0, stdout: "retired\n", violations: [] });
+      expect(results[2]).toMatchObject({ exitCode: 1, stdout: "", stderr: "A sandboxed agent can retire only agents in its own repo\n" });
+      expect(calls).toEqual([
+        { op: "merge", id: CHILD_ID, path: caller.sessionCwd, keep: true },
+        { op: "retire", id: CHILD_ID, path: child.agentDir },
+      ]);
+    } finally {
+      resetUserHome();
+      await cli.cleanup();
+    }
   });
 });

@@ -71,6 +71,11 @@ function lookupBudget(signal: AbortSignal): BrokerLookupBudget {
   };
 }
 
+export function boundedBrokerTargetReader(signal: AbortSignal) {
+  const budget = lookupBudget(signal);
+  return (inputs: RepoReadInput[]) => readBrokerTargetAgents(inputs, budget);
+}
+
 /** Bound the verified requester and target lookup as a whole. Directory walks
  * also check the signal and budget, so a late read starts no further work. */
 export async function withReadBrokerLookup<T>(lifetime: AbortSignal | undefined, lookup: (signal: AbortSignal) => Promise<T>): Promise<T> {

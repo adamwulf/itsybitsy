@@ -2177,8 +2177,8 @@ export async function main() {
       break;
     }
     case "retire": {
-      const repos = await listRepos();
-      const agent = await requireAgent(args[1], repos);
+      const target = args[1];
+      if (!target) { console.error("Usage: ib <command> <agent-id>"); process.exit(1); }
       const extraArgs = args.slice(2).filter((a) => a !== "--force");
       if (extraArgs.length > 0) {
         console.error(`Warning: unknown arguments ignored: ${extraArgs.join(" ")}`);
@@ -2189,9 +2189,10 @@ export async function main() {
       // retires directly as before. See routeLifecycleThroughWatchdog.
       {
         const { routeLifecycleThroughWatchdog } = await import("./lifecycle-broker");
-        const brokered = await routeLifecycleThroughWatchdog({ op: "retire", target: agent.id, targetRepoPath: agent.repoPath });
+        const brokered = await routeLifecycleThroughWatchdog({ op: "retire", target, resolveAddress: true });
         if (brokered) await printAndExit(brokered);
       }
+      const agent = await requireAgent(target, await listRepos());
       await printAndExit(await cliActions.retireAgent(agent));
       break;
     }
@@ -2249,9 +2250,9 @@ export async function main() {
       break;
     }
     case "merge": {
-      const repos = await listRepos();
       const parsedMerge = parseMergeArgs(args.slice(1));
-      const agent = await requireAgent(parsedMerge.agentId, repos);
+      const target = parsedMerge.agentId;
+      if (!target) { console.error("Usage: ib <command> <agent-id>"); process.exit(1); }
       if (parsedMerge.unknown.length > 0) {
         console.error(`Warning: unknown arguments ignored: ${parsedMerge.unknown.join(" ")}`);
       }
@@ -2262,9 +2263,10 @@ export async function main() {
       // as before. See routeLifecycleThroughWatchdog.
       {
         const { routeLifecycleThroughWatchdog } = await import("./lifecycle-broker");
-        const brokered = await routeLifecycleThroughWatchdog({ op: "merge", target: agent.id, targetRepoPath: agent.repoPath, keep: parsedMerge.keep });
+        const brokered = await routeLifecycleThroughWatchdog({ op: "merge", target, resolveAddress: true, keep: parsedMerge.keep });
         if (brokered) await printAndExit(brokered);
       }
+      const agent = await requireAgent(target, await listRepos());
       const resolved = resolveMergeTargetDir(agent, process.cwd());
       if (!resolved.ok) {
         console.error(resolved.error);

@@ -11,11 +11,14 @@
  *   {@link BoundedGit} runner (its own process group, an output bound); the
  *   processing and the reply ({@link snapshotReply}) are paced so they share
  *   the event loop ({@link Pacer}); the four files are written to staging
- *   names and published by rename ({@link StagedFiles}) once the pairing and
- *   the stop are checked a last time. A stop anywhere before that removes the
- *   staging files. `saveRemoteSnapshotNote` writes a note next to a snapshot
- *   that exists in that agent's debug-logs, named by the exact grammar the
- *   host gives its snapshots, under its own deadline and the same writer.
+ *   names in folders walked one component at a time (a symlink or a
+ *   non-directory refused) and published by rename ({@link StagedFiles}) once
+ *   the pairing and the stop are checked a last time and the folders again.
+ *   Each pairing check is raced against the stop. A stop anywhere before the
+ *   publish removes the staging files. `saveRemoteSnapshotNote` writes a
+ *   note next to a snapshot that exists in that agent's debug-logs, named by
+ *   the exact grammar the host gives its snapshots, under its own deadline
+ *   and the same writer.
  * - **Viewer.** `saveRemoteSnapshotCopy` writes the viewer's own copy of both
  *   bodies into its snapshots folder, and `saveRemoteSnapshotCopyNote` its
  *   note, with the same writer, under a name built only from validated
@@ -28,11 +31,11 @@
  */
 
 import { lstat } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { metadataCliOrClaude } from "../agent-cli";
 import {
-  agentSnapshotDir, isAgentState, isSnapshotName, NO_TMUX_OUTPUT, saveSnapshotNote, snapshotBodies, snapshotHead, snapshotName,
-  snapshotNotePaths, snapshotsDir, snapshotTextsPaced, snapshotTimestamp, writeAgentSnapshot, writeStaged,
+  agentSnapshotDir, isAgentState, isSnapshotName, NO_TMUX_OUTPUT, saveSnapshotNote, snapshotBodies, snapshotFolderPath, snapshotHead,
+  snapshotName, snapshotNoteFiles, snapshotsFolder, snapshotTextsPaced, snapshotTimestamp, writeAgentSnapshot, writeStaged,
 } from "../agent-snapshot";
 import type { Agent } from "../agents";
 import { NEVER_YIELD, Pacer, ROW_UNITS, runSteps, STEP_UNITS, type PaceOptions, type Steps, type WorkMeter } from "../cooperative";
@@ -179,10 +182,20 @@ export interface RemoteSnapshotOptions {
   now?: () => Date;
 }
 
-/** One host op's stop: a signal that aborts at its deadline or a disconnect, a check that throws once it did, and the end that disarms both. */
+/**
+ * One host op's stop: a signal that aborts at its deadline or a disconnect, a
+ * check that throws once it did, a race of other work against it, and the end
+ * that disarms both.
+ */
 interface OpStop {
   readonly signal: AbortSignal;
   check(): void;
+  /**
+   * `work`'s result, unless the op is stopped first: then the stop's reason
+   * at once, with `work` still pending. Its later result is dropped, so
+   * nothing that waited on it goes on.
+   */
+  race<T>(work: Promise<T>): Promise<T>;
   end(): void;
 }
 
@@ -190,8 +203,8 @@ interface OpStop {
  * The stop of one host op (SPEC §20.4 "Remote snapshots"): its deadline,
  * `bounds.deadlineMs` from now, armed through `bounds.deadlineTimer` (a
  * `setTimeout` when unset), and the connection's `signal`. Its `signal` aborts
- * at whichever comes first, with `timedOut()` or the connection's reason, and
- * `check` throws that reason. `end` disarms both.
+ * at whichever comes first, with `timedOut()` or the connection's reason;
+ * `check` throws that reason and `race` rejects with it. `end` disarms both.
  */
 function startOpStop(bounds: Pick<GitReadBounds, "deadlineMs" | "deadlineTimer">, connection: AbortSignal | undefined,
   timedOut: () => Error): OpStop {
@@ -201,9 +214,17 @@ function startOpStop(bounds: Pick<GitReadBounds, "deadlineMs" | "deadlineTimer">
   const cancelDeadline = (bounds.deadlineTimer ?? realDeadlineTimer)(bounds.deadlineMs, () => stop(timedOut()));
   const disconnected = () => stop(connection!.reason);
   connection?.addEventListener("abort", disconnected, { once: true });
+  const { signal } = controller;
   return {
-    signal: controller.signal,
-    check: () => controller.signal.throwIfAborted(),
+    signal,
+    check: () => signal.throwIfAborted(),
+    race: work => new Promise((resolve, reject) => {
+      const stopped = () => reject(signal.reason);
+      if (signal.aborted) stopped();
+      else signal.addEventListener("abort", stopped, { once: true });
+      // Settling a promise the stop already rejected does nothing; a late rejection is handled here.
+      void work.then(resolve, reject).finally(() => signal.removeEventListener("abort", stopped));
+    }),
     end: () => {
       cancelDeadline();
       connection?.removeEventListener("abort", disconnected);
@@ -248,10 +269,15 @@ function snapshotAgent(agents: readonly Agent[], repo: string, id: string): Agen
   return agent;
 }
 
-/** The requester's paired name, with the op not stopped; refused once the pairing no longer holds. */
+/**
+ * The requester's paired name, with the op not stopped; refused once the
+ * pairing no longer holds. The lookup (peers.json, which the responder allows
+ * 60 s) is raced against the op's stop, so a deadline or a disconnect during
+ * it refuses at once, and the lookup's later answer is dropped.
+ */
 async function pairedBeforeWrite(options: RemoteSnapshotOptions, stop: OpStop): Promise<string> {
   stop.check();
-  const peer = await options.readPeerName();
+  const peer = await stop.race(options.readPeerName());
   if (peer === null) throw new Error("Machine is no longer paired");
   stop.check();
   return peer;
@@ -422,7 +448,7 @@ export async function saveRemoteSnapshotNote(agents: readonly Agent[], request: 
     stop.check();
     if (!body?.isFile()) throw new Error("Snapshot not found");
     let peer = await pairedBeforeWrite(options, stop);
-    await writeStaged(files => saveSnapshotNote(snapshotNotePaths(agent, request.name), request.note, files),
+    await writeStaged(files => saveSnapshotNote(snapshotNoteFiles(agent, request.name), request.note, files),
       { check: stop.check, afterWrite: () => options.at?.("staged") }, async () => { peer = await pairedBeforeWrite(options, stop); });
     const line = `${peer} saved a note on snapshot ${request.name} of ${agent.id} in ${agent.repoRegistryName}`;
     options.log(line);
@@ -472,8 +498,9 @@ export interface SnapshotCopy {
  * `<prefix>-snapshot-<timestamp>-<state>-unwrapped.txt` and `-wrapped.txt`
  * from {@link remoteSnapshotPrefix}, the viewer's own timestamp and the
  * checked state: never from the reply's name. Written with the host's
- * writer (`StagedFiles`), so a FIFO or a link at a copy's path is replaced,
- * never opened.
+ * writer (`StagedFiles`), in this machine's snapshots folder walked by the
+ * host's rule (a symlinked `snapshots` refused), so a FIFO or a link at a
+ * copy's path is replaced, never opened.
  */
 export async function saveRemoteSnapshotCopy(source: RemoteSnapshotSource, reply: RemoteSnapshotReply, paneWidth: number,
   now: () => Date = () => new Date()): Promise<SnapshotCopy> {
@@ -481,16 +508,25 @@ export async function saveRemoteSnapshotCopy(source: RemoteSnapshotSource, reply
   const state = isAgentState(reply.state) ? reply.state : "unknown";
   const { unwrapped, wrapped } = await snapshotTextsPaced(reply.state, reply.reason, reply.capture, paneWidth, new Pacer());
   const name = snapshotName(snapshotTimestamp(now()), state);
-  const dir = snapshotsDir();
+  const folder = snapshotsFolder();
   await writeStaged(async files => {
-    await files.makeDirectory(dir);
-    await files.write(join(dir, `${prefix}-${name}-unwrapped.txt`), unwrapped);
-    await files.write(join(dir, `${prefix}-${name}-wrapped.txt`), wrapped);
+    await files.makeDirectory(folder);
+    await files.write({ folder, name: `${prefix}-${name}-unwrapped.txt` }, unwrapped);
+    await files.write({ folder, name: `${prefix}-${name}-wrapped.txt` }, wrapped);
   });
-  return { name, state, notePaths: [join(dir, `${prefix}-${name}-note.txt`)] };
+  return { name, state, notePaths: [join(snapshotFolderPath(folder), `${prefix}-${name}-note.txt`)] };
 }
 
-/** The viewer's note next to its copy, `<note>\n` as the local note is, with the copy's writer. */
+/**
+ * The viewer's note next to its copy, `<note>\n` as the local note is, with
+ * the copy's writer: each of `paths` (a {@link SnapshotCopy}'s) a file
+ * directly in this machine's snapshots folder, walked as the copy's is.
+ */
 export function saveRemoteSnapshotCopyNote(paths: readonly string[], note: string): Promise<void> {
-  return writeStaged(files => saveSnapshotNote(paths, note, files));
+  const folder = snapshotsFolder();
+  const files = paths.map(path => {
+    if (dirname(path) !== snapshotFolderPath(folder)) throw new Error("A copy's note goes in the snapshots folder");
+    return { folder, name: basename(path) };
+  });
+  return writeStaged(staged => saveSnapshotNote(files, note, staged));
 }

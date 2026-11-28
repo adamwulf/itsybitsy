@@ -16,14 +16,17 @@
  *
  * The processing ({@link snapshotBodies}) shares the event loop through a
  * {@link Pacer} (src/cooperative.ts): an 8 MiB capture's wrap would otherwise
- * hold it for most of a second. The local `S` writes its files as it always
- * has ({@link LOCAL_SNAPSHOT_IO}); a remote snapshot's files, on the host and
- * the viewer, go through {@link StagedFiles}.
+ * hold it for most of a second. Every folder a snapshot writes in, local or
+ * remote, is walked one component at a time and refused when a component is
+ * a symlink or not a directory ({@link openSnapshotFolder}). The local `S`
+ * then writes its files as it always has ({@link LOCAL_SNAPSHOT_IO}); a
+ * remote snapshot's files, on the host and the viewer, go through
+ * {@link StagedFiles}.
  */
 
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir, open, rename, unlink } from "node:fs/promises";
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { metadataCliOrClaude, type AgentCli } from "./agent-cli";
 import type { Agent } from "./agents";
@@ -146,31 +149,142 @@ export async function snapshotBodies(capture: string, cli: AgentCli, paneWidth: 
   return { state: result.state, reason: result.reason, capture: expanded, unwrapped, wrapped };
 }
 
-/** The agent's `debug-logs` folder, where its snapshots go. */
-export function agentSnapshotDir(agent: Pick<SnapshotAgent, "id" | "repoPath" | "archived">): string {
-  return join(runtimeNames.runtimeDir(agent.repoPath), agent.archived ? "archive" : "agents", agent.id, "debug-logs");
+/**
+ * A folder a snapshot writes into (SPEC §20.4 "Remote snapshots", Folders):
+ * `root`, trusted as the system resolves it, and `parts`, the components
+ * below it, each of which must be a plain directory, never a symlink
+ * ({@link openSnapshotFolder}).
+ */
+export interface SnapshotFolder {
+  readonly root: string;
+  readonly parts: readonly string[];
 }
 
-/** `~/.itsybitsy/snapshots`, where every snapshot's second copy goes. */
+/** A file a snapshot writes: its folder, and its name there. */
+export interface SnapshotFile {
+  readonly folder: SnapshotFolder;
+  readonly name: string;
+}
+
+export const snapshotFolderPath = (folder: SnapshotFolder): string => join(folder.root, ...folder.parts);
+export const snapshotFilePath = (file: SnapshotFile): string => join(snapshotFolderPath(file.folder), file.name);
+
+/**
+ * The agent's `debug-logs` folder, where its snapshots go. Its walk starts at
+ * the agent's own directory: that directory and `debug-logs` are checked, and
+ * `agents` (or `archive`) above them is trusted.
+ */
+export function agentSnapshotFolder(agent: Pick<SnapshotAgent, "id" | "repoPath" | "archived">): SnapshotFolder {
+  return { root: join(runtimeNames.runtimeDir(agent.repoPath), agent.archived ? "archive" : "agents"), parts: [agent.id, "debug-logs"] };
+}
+
+/** The agent's `debug-logs` folder's path. */
+export function agentSnapshotDir(agent: Pick<SnapshotAgent, "id" | "repoPath" | "archived">): string {
+  return snapshotFolderPath(agentSnapshotFolder(agent));
+}
+
+/**
+ * `~/.itsybitsy/snapshots`, where every snapshot's second copy goes. Its walk
+ * starts below `~/.itsybitsy`, which is trusted as the user's own: it holds
+ * the pairing itself (peers.json, the secret key), and a dotfiles manager may
+ * make it a symlink. `snapshots` is checked.
+ */
+export function snapshotsFolder(): SnapshotFolder {
+  return { root: dirname(defaultUserConfigPath()), parts: ["snapshots"] };
+}
+
+/** `~/.itsybitsy/snapshots`'s path. */
 export function snapshotsDir(): string {
-  return join(dirname(defaultUserConfigPath()), "snapshots");
+  return snapshotFolderPath(snapshotsFolder());
+}
+
+/** The refusal of a snapshot folder with a component that is a symlink or not a directory. It names no path. */
+export const NOT_A_PLAIN_DIRECTORY = "Snapshot directory is not a plain directory";
+
+/** A checked component of a snapshot folder: its path and the identity `lstat` gave it. */
+interface FolderEntry {
+  readonly path: string;
+  readonly dev: bigint;
+  readonly ino: bigint;
+}
+
+const errorCode = (err: unknown): unknown => (err as NodeJS.ErrnoException | null)?.code;
+
+/** `name` as one path component: no `/`, not `.`, `..` or empty. A folder's part and a file's name are built here, never by a peer. */
+function component(name: string): string {
+  if (!name || name === "." || name === ".." || name.includes("/")) throw new Error(`Invalid snapshot path component ${JSON.stringify(name)}`);
+  return name;
+}
+
+/** The entry at `path`, not followed: null when there is none. */
+async function entryAt(path: string): Promise<BigIntStats | null> {
+  try {
+    return await lstat(path, { bigint: true });
+  } catch (err) {
+    if (errorCode(err) === "ENOENT") return null;
+    throw writeFailure("create", path, err);
+  }
+}
+
+/**
+ * Make `folder` where it is missing and check it, before anything is written
+ * in it (SPEC §20.4 "Remote snapshots", Folders): its root as `mkdir -p` makes
+ * it, then each part below, one component at a time, made with one `mkdir`
+ * (never recursive) when missing and checked with `lstat` once it is there.
+ * A part that is a symlink, or anything but a directory, refuses the folder
+ * ({@link NOT_A_PLAIN_DIRECTORY}) before anything is made inside it. It starts
+ * no process. Returns each part's identity, for {@link recheckSnapshotFolder}.
+ */
+export async function openSnapshotFolder(folder: SnapshotFolder): Promise<readonly FolderEntry[]> {
+  await mkdir(folder.root, { recursive: true }).catch((err: unknown) => { throw writeFailure("create", folder.root, err); });
+  const entries: FolderEntry[] = [];
+  let path = folder.root;
+  for (const part of folder.parts) {
+    path = join(path, component(part));
+    let entry = await entryAt(path);
+    if (entry === null) {
+      const made = path;
+      await mkdir(made).catch((err: unknown) => { if (errorCode(err) !== "EEXIST") throw writeFailure("create", made, err); });
+      entry = await entryAt(path);
+    }
+    // lstat does not follow a symlink, so one is never a directory here.
+    if (!entry?.isDirectory()) throw new Error(NOT_A_PLAIN_DIRECTORY);
+    entries.push({ path, dev: entry.dev, ino: entry.ino });
+  }
+  return entries;
+}
+
+/**
+ * The same rule again, making nothing: each part is still a plain directory,
+ * and the same one (device and inode) that {@link openSnapshotFolder} checked.
+ * A part swapped since, for a symlink or for another directory, refuses it.
+ */
+export async function recheckSnapshotFolder(entries: readonly FolderEntry[]): Promise<void> {
+  for (const { path, dev, ino } of entries) {
+    const entry = await lstat(path, { bigint: true }).catch(() => null);
+    if (!entry?.isDirectory() || entry.dev !== dev || entry.ino !== ino) throw new Error(NOT_A_PLAIN_DIRECTORY);
+  }
 }
 
 /** How a snapshot makes its folders and writes its files. */
 export interface SnapshotIO {
-  makeDirectory(dir: string): Promise<unknown>;
-  write(path: string, text: string): Promise<unknown>;
+  /** Make `folder` and check it ({@link openSnapshotFolder}), before any file in it is written. */
+  makeDirectory(folder: SnapshotFolder): Promise<unknown>;
+  write(file: SnapshotFile, text: string): Promise<unknown>;
 }
 
-/** The local `S`'s: `mkdir -p` and `Bun.write`, as it has always written. */
+/**
+ * The local `S`'s: each folder made and checked by the same walk as a
+ * remote snapshot's, then `Bun.write`, as it has always written its files.
+ */
 export const LOCAL_SNAPSHOT_IO: SnapshotIO = {
-  makeDirectory: dir => Bun.$`mkdir -p ${dir}`.quiet(),
-  write: (path, text) => Bun.write(path, text),
+  makeDirectory: folder => openSnapshotFolder(folder),
+  write: (file, text) => Bun.write(snapshotFilePath(file), text),
 };
 
 /** A failed write as a peer sees it: the file's name and the error's code, never this machine's path, which Node's message carries. */
 function writeFailure(what: string, path: string, err: unknown): Error {
-  const code = (err as NodeJS.ErrnoException | null)?.code;
+  const code = errorCode(err);
   return new Error(`Could not ${what} ${basename(path)}: ${typeof code === "string" ? code : err instanceof Error ? err.message : String(err)}`);
 }
 
@@ -198,31 +312,42 @@ export interface StagedFilesOptions {
  * A remote snapshot's writer (SPEC §20.4 "Remote snapshots"), on the host and
  * for the viewer's copy: it starts no process (the host's request path runs
  * none outside a bounded runner) and never opens a file that exists.
- * `write` creates each file at a staging name next to it
- * ({@link stagingPath}) with `O_CREAT | O_EXCL | O_NOFOLLOW`, so a FIFO, a
- * symlink or anything else at a file's path is never opened or followed.
- * {@link publish} then renames each into place, which replaces whatever entry
- * is at that path without opening it, and {@link discard} removes every staging
- * file not yet published. A failure names the file and the error code, never
- * this machine's path, which Node's message carries.
+ * {@link makeDirectory} walks each folder ({@link openSnapshotFolder}) and
+ * keeps the identity of each part it checked; `write` stages a file only in
+ * a folder it walked, with that folder checked again
+ * ({@link recheckSnapshotFolder}) right before. It creates each file at a
+ * staging name next to it ({@link stagingPath}) with
+ * `O_CREAT | O_EXCL | O_NOFOLLOW`, so a FIFO, a symlink or anything else at a
+ * file's path is never opened or followed. {@link publish} then checks every
+ * folder once more and renames each file into place, which replaces whatever
+ * entry is at that path without opening it, and {@link discard} removes every
+ * staging file not yet published. A failure names the file and the error
+ * code, never this machine's path, which Node's message carries.
  */
 export class StagedFiles implements SnapshotIO {
-  private staged: { staging: string; path: string }[] = [];
+  /** Each folder walked, by its path: the identities of its parts. */
+  private readonly folders = new Map<string, readonly FolderEntry[]>();
+  private staged: { staging: string; path: string; folder: readonly FolderEntry[] }[] = [];
 
   constructor(private readonly options: StagedFilesOptions = {}) {}
 
-  async makeDirectory(dir: string): Promise<void> {
+  async makeDirectory(folder: SnapshotFolder): Promise<void> {
     this.options.check?.();
-    await mkdir(dir, { recursive: true }).catch((err: unknown) => { throw writeFailure("create", dir, err); });
+    this.folders.set(snapshotFolderPath(folder), await openSnapshotFolder(folder));
     this.options.check?.();
   }
 
-  async write(path: string, text: string): Promise<void> {
+  async write(file: SnapshotFile, text: string): Promise<void> {
     this.options.check?.();
+    const dir = snapshotFolderPath(file.folder);
+    const folder = this.folders.get(dir);
+    if (folder === undefined) throw new Error(`Snapshot folder ${basename(dir)} was not checked before a write`);
+    await recheckSnapshotFolder(folder);
+    const path = join(dir, component(file.name));
     const staging = stagingPath(path);
     const handle = await open(staging, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o666)
       .catch((err: unknown) => { throw writeFailure("write", path, err); });
-    this.staged.push({ staging, path });
+    this.staged.push({ staging, path, folder });
     try {
       await handle.writeFile(text).catch((err: unknown) => { throw writeFailure("write", path, err); });
     } finally { await handle.close(); }
@@ -233,8 +358,10 @@ export class StagedFiles implements SnapshotIO {
   /**
    * Rename every staged file into place. A directory at a file's path, which
    * a rename cannot replace, refuses them all before any is renamed. Then
-   * `commit` runs, the last check (a host's pairing and stop): once it
-   * passes, the renames are the commit point, so nothing stops them.
+   * `commit` runs, the last check (a host's pairing and stop), and right
+   * after it every folder is checked again ({@link recheckSnapshotFolder}): a
+   * part swapped since its walk refuses them all, still before any rename.
+   * Once both pass, the renames are the commit point, so nothing stops them.
    */
   async publish(commit?: () => Promise<unknown>): Promise<void> {
     this.options.check?.();
@@ -244,6 +371,7 @@ export class StagedFiles implements SnapshotIO {
     }
     this.options.check?.();
     await commit?.();
+    for (const folder of new Set(this.staged.map(({ folder }) => folder))) await recheckSnapshotFolder(folder);
     while (this.staged.length > 0) {
       const { staging, path } = this.staged[0]!;
       await rename(staging, path).catch((err: unknown) => { throw writeFailure("write", path, err); });
@@ -251,7 +379,11 @@ export class StagedFiles implements SnapshotIO {
     }
   }
 
-  /** Remove every staging file not yet published: what a stop or a failure leaves. */
+  /**
+   * Remove every staging file not yet published, at its path: what a stop or
+   * a failure leaves. A folder moved away since takes its staging files with
+   * it, out of reach of their paths.
+   */
   async discard(): Promise<void> {
     const staged = this.staged;
     this.staged = [];
@@ -278,8 +410,8 @@ export async function writeStaged<T>(write: (files: StagedFiles) => Promise<T>, 
 }
 
 /** The note's two files for snapshot `name` of `agent`: next to its debug-logs copy and its snapshots copy. */
-export function snapshotNotePaths(agent: Pick<SnapshotAgent, "id" | "repoPath" | "archived">, name: string): string[] {
-  return [`${agentSnapshotDir(agent)}/${name}-note.txt`, join(snapshotsDir(), `${agent.id}-${name}-note.txt`)];
+export function snapshotNoteFiles(agent: Pick<SnapshotAgent, "id" | "repoPath" | "archived">, name: string): SnapshotFile[] {
+  return [{ folder: agentSnapshotFolder(agent), name: `${name}-note.txt` }, { folder: snapshotsFolder(), name: `${agent.id}-${name}-note.txt` }];
 }
 
 /** A written snapshot: its name, what state detection found, its two bodies, and where its note goes. */
@@ -289,15 +421,15 @@ export interface SavedSnapshot {
   reason: string;
   unwrapped: string;
   wrapped: string;
-  notePaths: string[];
+  notes: SnapshotFile[];
 }
 
 /**
  * Save the snapshot of `agent` whose raw capture is `capture` (tmux -J, ANSI
  * stripped, not empty), its wrapped body at `paneWidth`: both bodies under
  * its debug-logs and under the snapshots folder. The local `S`: its
- * processing paced by a {@link Pacer} that nothing stops, its files written
- * with {@link LOCAL_SNAPSHOT_IO}.
+ * processing paced by a {@link Pacer} that nothing stops, its folders checked
+ * and its files written with {@link LOCAL_SNAPSHOT_IO}.
  */
 export async function saveAgentSnapshot(agent: SnapshotAgent, capture: string, paneWidth: number,
   io: SnapshotIO = LOCAL_SNAPSHOT_IO, now: () => Date = () => new Date()): Promise<SavedSnapshot> {
@@ -314,19 +446,21 @@ export async function writeAgentSnapshot(agent: SnapshotAgent, bodies: SnapshotB
   now: () => Date = () => new Date()): Promise<SavedSnapshot> {
   const { state, reason, unwrapped, wrapped } = bodies;
   const name = snapshotName(snapshotTimestamp(now()), state);
-  const debugDir = agentSnapshotDir(agent);
-  const mirrorDir = snapshotsDir();
-  const mirror = `${agent.id}-${name}`;
-  await io.makeDirectory(debugDir);
-  await io.makeDirectory(mirrorDir);
-  await io.write(`${debugDir}/${name}-unwrapped.txt`, unwrapped);
-  await io.write(`${debugDir}/${name}-wrapped.txt`, wrapped);
-  await io.write(join(mirrorDir, `${mirror}-unwrapped.txt`), unwrapped);
-  await io.write(join(mirrorDir, `${mirror}-wrapped.txt`), wrapped);
-  return { name, state, reason, unwrapped, wrapped, notePaths: snapshotNotePaths(agent, name) };
+  const debug = agentSnapshotFolder(agent);
+  const mirror = snapshotsFolder();
+  const mirrorName = `${agent.id}-${name}`;
+  // Both folders are checked before either is written in.
+  await io.makeDirectory(debug);
+  await io.makeDirectory(mirror);
+  await io.write({ folder: debug, name: `${name}-unwrapped.txt` }, unwrapped);
+  await io.write({ folder: debug, name: `${name}-wrapped.txt` }, wrapped);
+  await io.write({ folder: mirror, name: `${mirrorName}-unwrapped.txt` }, unwrapped);
+  await io.write({ folder: mirror, name: `${mirrorName}-wrapped.txt` }, wrapped);
+  return { name, state, reason, unwrapped, wrapped, notes: snapshotNoteFiles(agent, name) };
 }
 
-/** Write `note` (trimmed, not empty) to each of `paths`, in order, as `<note>\n`. */
-export async function saveSnapshotNote(paths: readonly string[], note: string, io: SnapshotIO = LOCAL_SNAPSHOT_IO): Promise<void> {
-  for (const path of paths) await io.write(path, `${note}\n`);
+/** Write `note` (trimmed, not empty) to each of `files`, in order, as `<note>\n`, once every folder is checked. */
+export async function saveSnapshotNote(files: readonly SnapshotFile[], note: string, io: SnapshotIO = LOCAL_SNAPSHOT_IO): Promise<void> {
+  for (const file of files) await io.makeDirectory(file.folder);
+  for (const file of files) await io.write(file, `${note}\n`);
 }

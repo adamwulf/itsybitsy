@@ -540,7 +540,7 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
         return {
           name: saved.name,
           state: saved.state,
-          saveNote: (note) => saveSnapshotNote(saved.notePaths, note).then(() => null, (err) => `Note save error: ${err}`),
+          saveNote: (note) => saveSnapshotNote(saved.notes, note).then(() => null, (err) => `Note save error: ${err}`),
         };
       } catch (err) {
         ctx.setNotice(`Snapshot error: ${err}`, "error");

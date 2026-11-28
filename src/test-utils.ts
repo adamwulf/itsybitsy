@@ -99,6 +99,49 @@ export function mockFetch(data: unknown, ok = true, status = 200): FetchLike {
 }
 
 /**
+ * End a test's child process without depending on signals, which a sandboxed
+ * agent may not send (kill fails with EPERM). First close its stdin pipe, if
+ * it has one: EOF ends a child that reads it. Then, if it is still running,
+ * SIGKILL it (EPERM ignored). Each step waits up to `ms` for the exit. A
+ * child that neither reads a pipe from the test nor can be signalled should
+ * also have its own exit deadline; a pty child ends when the test closes the
+ * pty. This never waits past 2 × `ms`.
+ */
+export async function reapChild(
+  child: { stdin?: unknown; kill(signal?: NodeJS.Signals): void; exited: Promise<unknown> },
+  ms = 2_000,
+): Promise<void> {
+  let exited = false;
+  child.exited.then(() => { exited = true; }, () => { exited = true; });
+  const waitForExit = async (): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([child.exited.catch(() => {}), new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const stdin = child.stdin as { end?: () => unknown } | null | undefined;
+  if (stdin && typeof stdin.end === "function") {
+    // Not awaited: end() flushes first, and hangs when the child has stopped
+    // reading a full pipe. The exit wait starts as the close begins.
+    try {
+      Promise.resolve(stdin.end()).catch(() => { /* already closed */ });
+    } catch {
+      /* already closed */
+    }
+    await waitForExit();
+    if (exited) return;
+  }
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    /* EPERM in a sandbox: the child's own deadline ends it */
+  }
+  await waitForExit();
+}
+
+/**
  * Poll `condition` until it returns true, then resolve. Throws if it never
  * becomes true within `timeoutMs`.
  *

@@ -20,7 +20,6 @@ import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial } from 
 
 import {
   TUI,
-  ProcessTerminal,
   matchesKey,
   Key,
   truncateToWidth,
@@ -74,6 +73,8 @@ import { fetchCodexLiveUsage } from "../codex-live-usage";
 import { readClaudeUsage } from "../claude-rate-limits";
 import { InjectionContext } from "../types";
 import { getStateColors, setupColorSchemeDetection } from "./color-scheme";
+import { installExitDrain, openTerminalOutput, sameTerminalAsStdout } from "./terminal-writer";
+import { WatchTerminal } from "./watch-terminal";
 import { AgentTreeComponent, nextRepoFilter, agentDisplayName } from "./agent-tree";
 import { TeamsTreeComponent, flattenTeamsTree } from "./teams-tree";
 import { ChannelPaneComponent } from "./channel-pane";
@@ -1514,9 +1515,15 @@ export class DashboardComponent implements Component {
     });
   }
 
+  /**
+   * Where the title's control sequence goes. launchDashboard points it at the
+   * non-blocking terminal output (terminal-writer.ts, SPEC §8.16).
+   */
+  writeTerminalControl: (data: string) => void = (data) => { process.stdout.write(data); };
+
   /** Set the terminal window title via OSC 0. Extracted for testability. */
   setTerminalTitle(title: string) {
-    process.stdout.write(`\x1b]0;${title}\x07`);
+    this.writeTerminalControl(`\x1b]0;${title}\x07`);
   }
 
   startPolling() {
@@ -4680,8 +4687,14 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     process.exit(1);
   }
 
-  const terminal = new ProcessTerminal();
+  // Every byte ib watch draws goes through terminalOutput: a non-blocking fd
+  // of its own on stdout's device node, so a terminal that stops reading
+  // cannot freeze the event loop that peering shares (SPEC §8.16). After a
+  // stall that dropped frames it asks for one full redraw.
+  const terminalOutput = openTerminalOutput();
+  const terminal = new WatchTerminal(terminalOutput);
   const tui = new TUI(terminal);
+  terminalOutput.setRedrawHandler(() => tui.requestRender(true));
 
   let version = "";
   try {
@@ -4697,6 +4710,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   await ensureAgentTypesDir();
   // Kept so the Remote Control light can re-read the settings file this launch writes.
   const dashboard = new DashboardComponent();
+  dashboard.writeTerminalControl = (data) => terminalOutput.writeControl(data);
   const coordinatorStartup = ensureSystemCoordinator().catch((err) => {
     // Fires asynchronously — may resolve after the TUI has mounted, so
     // route through logWarning to avoid corrupting the dashboard.
@@ -4937,25 +4951,34 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
 
   const colorDetection = setupColorSchemeDetection(() => {
     tui.requestRender();
-  });
+  }, (data) => terminalOutput.writeControl(data));
 
-  const typePickerKeyboard = new TypePickerKeyboard(terminal, () =>
+  // Its writes set Kitty flags, so they go as control writes: never dropped.
+  const typePickerKeyboard = new TypePickerKeyboard(terminal.controlView(), () =>
     (dashboard.dialog?.type === "new-agent-form" && (dashboard.dialog.focused === "agentType" || dashboard.dialog.focused === "machine"))
     || (dashboard.dialog?.type === "scheduled-task-form" && ["machine", "repo", "agentType"].includes(dashboard.dialog.focused)));
+  // Every exit runs this once (a quit, a crash, a handled signal, any
+  // process.exit), so each restore is in it: color-scheme notifications off,
+  // the Type picker's Kitty flags, pi-tui's stop (cursor, bracketed paste,
+  // the Kitty pop) and the title. They are only queued here; the exit drain
+  // installed at the end of this function delivers them (SPEC §8.16).
   const stopTerminal = installTerminalCleanup(() => {
+    colorDetection.cleanup();
     typePickerKeyboard.stop();
-    tui.stop();
+    // pi-tui's width-exception crash has already stopped the TUI before the
+    // crash teardown gets here; a second TUI.stop() would move the cursor
+    // and write its frames again. WatchTerminal.stop() itself runs once.
+    if (!terminal.isStopped) tui.stop();
+    dashboard.setTerminalTitle("");
   });
   // A crash's terminal teardown: the synchronous terminal steps of
   // quitDashboard below, in its order. The async rest (Telegram, peers, the
   // coordinator release) is skipped, as it was when Bun killed the process.
   crashHandlers.setRestoreTerminal(() => {
-    setWatchRunning(false);
+    // Warnings keep going to watch.log until the exit drain is done (below).
     agentActions.killActiveDiffProc();
-    colorDetection.cleanup();
     stopTerminal();
-    dashboard.setTerminalTitle("");
-    process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J\x1b[H");
+    terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J\x1b[H");
   });
   // Ctrl+C and `ib bounce` (BOUNCE_SIGNAL) both quit through here. bounce.sh
   // relaunches ib watch within seconds, so a bounce leaves per-repo
@@ -4971,10 +4994,10 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     quitting = true;
     // The [exit] line process.exit(0) writes below says this was a quit.
     crashHandlers.noteQuit(pauseRepoCoordinators ? "Ctrl+C" : "ib bounce");
-    // Re-enable stderr-bound warnings — TUI is going down.
-    setWatchRunning(false);
+    // Warnings stay on watch.log through the whole shutdown: stderr is this
+    // terminal, which may not be reading, and a direct write there could
+    // block before the exit drain. The flag clears after the drain (below).
     agentActions.killActiveDiffProc();
-    colorDetection.cleanup();
     dashboard.stopPolling();
     watcher.stop();
     // No orphan scan starts from here on; one already running is not waited out.
@@ -4985,15 +5008,19 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
       ? Promise.race([scheduler.stop(), new Promise<void>((resolve) => setTimeout(resolve, 2_000))])
       : Promise.resolve();
     stopTerminal();
-    // stopTerminal() restored cooked mode and dropped the SIGINT handler, so
-    // another Ctrl-C now arrives as SIGINT. Under bounce.sh that is the
-    // natural way to stop the loop, but dying here would skip the release
-    // below and orphan the coordinator. Ignore it; bounce.sh stops at its
-    // countdown, and SIGTERM still ends a stuck shutdown.
+    // stopTerminal() dropped the SIGINT handler. The terminal stays raw until
+    // the exit drain restores it (SPEC §8.16), so a Ctrl-C is input until
+    // then, but a SIGINT can still arrive (`kill -INT`, a Ctrl-C after a
+    // fallback output's restore). Under bounce.sh that is the natural way to
+    // stop the loop, but dying here would skip the release below and orphan
+    // the coordinator. Ignore it; bounce.sh stops at its countdown, and
+    // SIGTERM still ends a stuck shutdown.
     process.on("SIGINT", () => {});
-    dashboard.setTerminalTitle("");
-    process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J\x1b[H");
-    process.stdout.write("Quitting ib watch…\n");
+    // Queued, never blocking: the event loop writes them while the shutdown
+    // below runs, and the exit drain delivers any left (SPEC §8.16). The
+    // title was reset by stopTerminal().
+    terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J\x1b[H");
+    terminalOutput.writeControl("Quitting ib watch…\n");
     // Telegram connection: a boot still retrying gives up, the wake detector
     // stops, and the monitor stops listening and publishing BEFORE the
     // dispatcher stops, so the stop's → down transition neither logs nor
@@ -5110,12 +5137,25 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   // Without this, a previously-running program can leave Ghostty in a legacy
   // mouse mode that streams \x1b[D (left-arrow) floods on every click.
   // Sequences: ?1000 (X10), ?1002 (button-event), ?1003 (any-event), ?1006 (SGR).
-  process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+  terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
   // Re-assert on exit in case anything inside the session re-enabled mouse mode.
   process.on("exit", () => {
-    setWatchRunning(false);
-    process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+    terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
   });
+  // The exit drain: the only terminal write through the writer that may
+  // block, after every terminal "exit" listener. It runs after the [exit]
+  // record (watch-crash.ts), terminal-cleanup's restores and the mouse-off
+  // above, all of them after the quit's shutdown or the [crash] record, and
+  // only then clears the watch-running flag, so warnings stay on watch.log
+  // until the drain is done (SPEC §8.16). Nothing else here clears it.
+  installExitDrain(terminalOutput);
+  // A crash's text goes to stderr. When stderr is this same terminal, queue
+  // it behind the restores instead: a direct write could block before
+  // [exit] or land inside a part-written escape sequence. bounce.sh tees
+  // stderr, so under it the text still goes straight to stderr.
+  if (terminalOutput.kind === "tty" && sameTerminalAsStdout(2)) {
+    crashHandlers.setCrashOutput((text) => terminalOutput.writeControl(text));
+  }
 
   // From here on, any stderr/console.error write would corrupt the TUI.
   // logWarning() consults this flag to route warnings to watch.log instead.

@@ -66,9 +66,13 @@ export function computeLuminance(r: number, g: number, b: number): number {
  * - inputFilter: call before other key handling; returns true if data was consumed
  * - queryColorScheme: send OSC 11 query (call after tui.start() when stdin is raw)
  * - cleanup: disable notifications
+ *
+ * `write` sends the escape sequences; `ib watch` passes its non-blocking
+ * terminal output (terminal-writer.ts). Without it they go to process.stdout.
  */
 export function setupColorSchemeDetection(
-  onSchemeChange: () => void
+  onSchemeChange: () => void,
+  write: (data: string) => void = writeStdout,
 ): { inputFilter: (data: string) => boolean; queryColorScheme: () => void; cleanup: () => void } {
   let pendingDetection = false;
   let detectionTimer: ReturnType<typeof setTimeout> | null = null;
@@ -88,10 +92,10 @@ export function setupColorSchemeDetection(
         pendingDetection = false;
       }
     }, 500);
-    writeStdout("\x1b]11;?\x07");
+    write("\x1b]11;?\x07");
   }
 
-  writeStdout(GHOSTTY_ENABLE);
+  write(GHOSTTY_ENABLE);
 
   const inputFilter = (data: string): boolean => {
     // OSC 11 response
@@ -125,7 +129,7 @@ export function setupColorSchemeDetection(
     if (cleaned) return;
     cleaned = true;
     if (detectionTimer) clearTimeout(detectionTimer);
-    writeStdout(GHOSTTY_DISABLE);
+    write(GHOSTTY_DISABLE);
   };
 
   return { inputFilter, queryColorScheme, cleanup };

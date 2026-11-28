@@ -2226,7 +2226,7 @@ describe("DashboardComponent dialog and action handlers", () => {
   test("new-agent form: negotiates text-key reporting and restores it after Type loses focus", () => {
     dashboard = makeDashboard();
     dashboard.setRepos([{ path: "/repos/only", name: "only-repo" }]);
-    let flags = 7; // ProcessTerminal's initial Kitty flags
+    let flags = 7; // WatchTerminal's initial Kitty flags
     const keyboard = new TypePickerKeyboard({
       kittyProtocolActive: true,
       write(sequence) {

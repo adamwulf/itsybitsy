@@ -8,18 +8,23 @@
  * watch.log. Each handler here writes ONE `[crash]` entry to watch.log
  * synchronously (the process is about to die), restores the terminal the way
  * a quit does, prints the same text to stderr where Bun would have printed
- * the error, and exits 1. The text is the util.inspect form with bot tokens
- * redacted (describeFatalReason), not Bun's own error printer. A
- * crash is never turned into keep-running: registering an unhandledRejection
- * listener stops Bun from exiting on its own, so the handler must exit. A
- * startup failure (launchDashboard rejects) never reaches these handlers:
- * launchDashboard writes its `[crash] ... startup` entry with recordFatal and
- * rethrows it to main().catch.
+ * the error, and exits 1. When the terminal output is the non-blocking
+ * writer and stderr is that same terminal, setCrashOutput queues the text on
+ * the writer after the teardown's writes instead. The text is the
+ * util.inspect form with bot tokens redacted (describeFatalReason), not
+ * Bun's own error printer. A crash is never turned into keep-running:
+ * registering an unhandledRejection listener stops Bun from exiting on its
+ * own, so the handler must exit. A startup failure (launchDashboard rejects)
+ * never reaches these handlers: launchDashboard writes its
+ * `[crash] ... startup` entry with recordFatal and rethrows it to
+ * main().catch, which prints straight to stderr, even after tui.start().
  *
  * Every JS-level exit (a quit, a crash above, a signal handled by
  * terminal-cleanup.ts, a `process.exit` anywhere) also writes one `[exit]`
- * line from the process "exit" event. A run that ends with no `[exit]` line
- * ran no JS exit handlers: a Bun panic (SIGTRAP on Apple Silicon, SIGILL
+ * line from the process "exit" event. A run with no `[exit]` line in
+ * watch.log or the rotated watch.log.1 and watch.log.2 (check those first)
+ * most likely ran no JS exit handlers; appends to watch.log ignore errors, so
+ * the missing line is evidence, not proof. Such an end: a Bun panic (SIGTRAP on Apple Silicon, SIGILL
  * expected on Intel; including a native segfault Bun catches, as in the
  * iroh napi addon; its stderr, kept in
  * watch-stderr.log, holds "panic(main thread): ..." or, on another thread,
@@ -61,6 +66,16 @@ export interface WatchCrashHandlers {
    * nothing, since nothing has taken over the terminal.
    */
   setRestoreTerminal(restore: () => void): void;
+  /**
+   * Where the crash text goes instead of stderr. launchDashboard points it
+   * at the terminal output (a control write) when stderr is that same
+   * terminal, so the text is queued behind the restores. Written straight
+   * to stderr, it could block before the `[exit]` record on a terminal that
+   * is not reading, or land inside an escape sequence the terminal had
+   * taken only part of (SPEC §8.16). stderr elsewhere (bounce.sh's tee)
+   * keeps the direct write.
+   */
+  setCrashOutput(write: (text: string) => void): void;
   /** Called as an orderly quit begins, so the `[exit]` line says how it was asked to quit. */
   noteQuit(how: string): void;
   /**
@@ -147,6 +162,7 @@ export function formatCrashEntry(event: FatalEvent, reason: unknown, info: strin
 export function installWatchCrashHandlers(overrides: Partial<WatchCrashDeps> = {}): WatchCrashHandlers {
   const deps: WatchCrashDeps = { ...defaultDeps(), ...overrides };
   let restoreTerminal: () => void = () => {};
+  let writeCrashText: (text: string) => void = deps.writeStderr;
   /** How this run is ending, for the `[exit]` line; null for any other exit (a signal, a process.exit). */
   let ending: string | null = null;
   let crashed = false;
@@ -170,7 +186,7 @@ export function installWatchCrashHandlers(overrides: Partial<WatchCrashDeps> = {
     // The record is written: everything after it is best effort.
     try { restoreTerminal(); } catch { /* still exit */ }
     try {
-      deps.writeStderr(`ib watch crashed (${event}); the error is also in ${getWatchLogPath()}\n${describeFatalReason(reason)}\n`);
+      writeCrashText(`ib watch crashed (${event}); the error is also in ${getWatchLogPath()}\n${describeFatalReason(reason)}\n`);
     } catch { /* a closed stderr must not stop the exit */ }
     deps.exit(1);
   };
@@ -190,6 +206,7 @@ export function installWatchCrashHandlers(overrides: Partial<WatchCrashDeps> = {
 
   return {
     setRestoreTerminal(restore) { restoreTerminal = restore; },
+    setCrashOutput(write) { writeCrashText = write; },
     noteQuit(how) { if (!crashed) ending = `quit via ${how}`; },
     recordFatal(event, reason) { record(event, reason); },
     uninstall() {

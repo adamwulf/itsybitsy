@@ -24,6 +24,7 @@ import { isValidAgentId } from "./validation";
 import { isCodexSafeBinaryPath } from "./codex-config";
 import type { SessionContext } from "./hooks/session-start";
 import { buildAgentRoleBody } from "./agent-instructions-shared";
+import { logWarning } from "./watch-log";
 
 /** Default hook timeout in seconds — matches the codex default and D3's value. */
 export const DEFAULT_AGY_HOOK_TIMEOUT_SECS = 30;
@@ -281,7 +282,8 @@ export async function removeAgyTrustedWorkspace(realWorktree: string): Promise<v
     try {
       settings = await readAgySettings();
     } catch (err) {
-      console.warn(`[agy] untrust skipped — ${(err as Error).message}`);
+      // Teardown also runs inside ib watch (a retire from the dashboard or a peer).
+      logWarning(`[agy] untrust skipped — ${(err as Error).message}`);
       return;
     }
     const trusted = readTrustedWorkspaces(settings);

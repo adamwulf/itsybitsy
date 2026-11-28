@@ -111,9 +111,15 @@ sandbox:
     - (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.opendirectoryd.membership") (global-name "com.apple.securityd") (global-name "com.apple.security.agent") (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.system.notification_center") (global-name "com.apple.system.logger") (global-name "com.apple.diagnosticd") (global-name "com.apple.logd") (global-name "com.apple.logd.events") (global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.cfprefsd.agent") (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.system.DirectoryService.libinfo_v1") (global-name "com.apple.dnssd.service") (global-name "com.apple.mDNSResponder"))
     - (deny network*)
     - (allow network-outbound (remote ip "localhost:*"))
+    # Local servers can listen on loopback and on Unix sockets in the macOS user temp directory.
+    - (allow network-bind network-inbound (local ip "localhost:*"))
+    - '(allow network-bind network-inbound (local unix-socket (regex #"^/private/var/folders/[^/]+/[^/]+/T/")))'
     - (allow network-outbound (literal "/private/var/run/mDNSResponder"))
     - (allow network-outbound (remote unix-socket))
     - (allow mach-lookup (global-name "com.apple.FileCoordination"))
+    # Terminal programs allocate PTYs and send interrupt or shutdown signals to their children.
+    - (allow pseudo-tty)
+    - (allow signal (require-all (target children) (require-any (signal-number 2) (signal-number 9) (signal-number 15))))
     # Xcode workspace detection
     - (allow mach-lookup (global-name "com.apple.lsd.mapdb"))
     # iOS Simulator tests and Instruments profiling

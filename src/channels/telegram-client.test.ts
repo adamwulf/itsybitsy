@@ -1336,7 +1336,11 @@ describe("classifyError", () => {
   test("a real fetch timeout is errno:ETIMEDOUT, not its DOMException code (errno:23)", async () => {
     // Bun rejects a timed-out fetch with a TimeoutError whose legacy `code`
     // is 23. Checking `code` first once labelled a 15 s hang `errno:23`.
-    const server = Bun.serve({ port: 0, fetch: () => new Promise<Response>(() => {}) });
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Promise<Response>(() => {}),
+    });
     try {
       let caught: unknown = null;
       try {

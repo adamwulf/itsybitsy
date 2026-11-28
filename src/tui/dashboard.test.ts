@@ -9573,7 +9573,7 @@ class FakePeerService implements PeersDialogService {
   }));
   fetchAgentDenials = mock<PeersDialogService["fetchAgentDenials"]>(async () => ({ total: 0, alerts: 0, denials: [] }));
   fetchAgentProbe = mock<PeersDialogService["fetchAgentProbe"]>(async () => ({
-    lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: "abc1234", commits: 0 },
+    lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: "abc1234", commits: 0 }, paths: { allowRead: [], allowWrite: [], deny: [] },
   }));
   remoteStartDenial: string | null = null;
   runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
@@ -10710,7 +10710,7 @@ describe("Unified peer repos in the Agents tree", () => {
   });
 
   function remote(id: string, repoName: string, overrides: Partial<RemoteAgent> = {}): RemoteAgent {
-    return { id, nickname: null, repoName, repoRegistryName: repoName, repoPath: `/remote/${repoName}`, state: "running", agentType: "worker", manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] }, ...overrides };
+    return { id, nickname: null, repoName, repoRegistryName: repoName, repoPath: `/remote/${repoName}`, state: "running", agentType: "worker", manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, ...overrides };
   }
 
   /** Laptop B connected; Laptop C unreachable, offline; Laptop D never answered. */
@@ -11783,8 +11783,8 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(service.fetchAgentPrompt.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
       dashboard.infoPanel.displayHeight = 20;
       const info = dashboard.infoPanel.render(60).map((r) => stripAnsi(r).trimEnd()).filter((r) => r !== "");
-      // The local panel's fields, under the Machine line: the lights and Git
-      // Status from the agent's probe, Sandbox and Paths from the snapshot.
+      // The local panel's fields, under the Machine line: the lights, Git
+      // Status and Paths from the agent's probe, Sandbox from the snapshot.
       expect(info).toEqual([
         "Machine: Laptop B · connected",
         "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 0 commits)",
@@ -11912,8 +11912,15 @@ describe("Unified peer repos in the Agents tree", () => {
     const probes = (service: FakePeerService, id = "worker-abc") => service.fetchAgentProbe.mock.calls.filter((call) => call[2] === id).length;
     /** Let every queued read finish. */
     const settle = () => Bun.sleep(1);
-    const probeWith = (head: string, lights = { cli: true, watchdog: false, tmux: true }) =>
-      ({ lights, git: { cleanliness: "dirty" as const, head, commits: 1 } });
+    const probeWith = (head: string, lights = { cli: true, watchdog: false, tmux: true },
+      paths: { allowRead: string[]; allowWrite: string[]; deny: string[] } = { allowRead: [], allowWrite: [], deny: [] }) =>
+      ({ lights, git: { cleanliness: "dirty" as const, head, commits: 1 }, paths });
+    /** The panel's Paths lines, each with its value's color when it has one. */
+    const pathLines = (dashboard: DashboardComponent) => {
+      dashboard.infoPanel.displayHeight = 20;
+      return dashboard.infoPanel.render(60).filter((line) => stripAnsi(line).startsWith("Paths"))
+        .map((line) => `${line.includes(`${DIM_GRAY}unknown`) ? "grey " : ""}${stripAnsi(line).trimEnd()}`);
+    };
     /** The CLI, Watchdog, Tmux and Git Status lines as the panel draws them, each with its light's color. */
     const lights = (dashboard: DashboardComponent) => {
       dashboard.infoPanel.displayHeight = 20;
@@ -11935,12 +11942,14 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.setTui(counter.tui);
       selectByKey(dashboard, WORKER_KEY);
       expect(lights(dashboard)).toEqual(GREY);
+      expect(pathLines(dashboard)).toEqual(["grey Paths: unknown"]);
       // At once: no tick has run.
       await waitFor(() => probes(service) === 1);
       expect(service.fetchAgentProbe.mock.calls.at(-1)).toEqual([PEER_B, "itsybitsy", "worker-abc"]);
       expect([...timers].map((timer) => timer.ms)).toEqual([3000]);
       await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
       expect(lights(dashboard)).toEqual(LIT);
+      expect(pathLines(dashboard)).toEqual(["Paths: runtime roots only"]);
       // Each tick probes again. The same answer changes nothing and draws nothing.
       const shown = dashboard.infoPanel.remoteProbe;
       await settle();
@@ -11957,16 +11966,25 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(counter.renders()).toBeGreaterThan(renders);
       expect(lights(dashboard)).toEqual(["green ● Codex", "red ● Watchdog", "green ● Tmux", "yellow ● Git Status (fed4321, 1 commit)"]);
       expect(probes(service)).toBe(3);
-      // Moving to the manager probes it instead, its lights grey until it answers.
+      // A change in the path lists alone is drawn too.
+      const beforePaths = counter.renders();
+      service.fetchAgentProbe.mockImplementationOnce(async () => probeWith("fed4321", undefined, { allowRead: ["/data"], allowWrite: [], deny: [] }));
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe?.paths.allowRead.length === 1);
+      expect(counter.renders()).toBeGreaterThan(beforePaths);
+      expect(pathLines(dashboard)).toEqual(["Paths ro: /data"]);
+      expect(probes(service)).toBe(4);
+      // Moving to the manager probes it instead, its lights grey and its Paths unknown until it answers.
       dashboard.handleInput("k");
       expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
       expect(dashboard.infoPanel.remoteProbe).toBeNull();
       expect(stripAnsi(dashboard.infoPanel.render(60)[1]!)).toBe("● Claude");
+      expect(pathLines(dashboard)).toEqual(["grey Paths: unknown"]);
       const managerProbes = probes(service, "manager-def");
       await waitFor(() => probes(service, "manager-def") === managerProbes + 1);
       tick();
       await settle();
-      expect(probes(service)).toBe(3);
+      expect(probes(service)).toBe(4);
       // Off the remote agents: no timer, and nothing probed.
       leaveRemoteAgents(dashboard);
       expect(timers.size).toBe(0);
@@ -12064,11 +12082,16 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(lights(dashboard)).toEqual(GREY);
     });
 
-    test("a busy probe keeps the lights as they are and the next tick reads; a failed one turns them grey and the next tick reads", async () => {
+    test("a busy probe keeps the lights and Paths as they are and the next tick reads; a failed one turns them grey and unknown and the next tick reads", async () => {
       const { dashboard, service, tick } = setupProbe();
+      const PATHS = { allowRead: ["/data"], allowWrite: [], deny: ["/secrets"] };
+      service.fetchAgentProbe.mockImplementation(async () => ({
+        lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: "abc1234", commits: 0 }, paths: PATHS,
+      }));
       selectByKey(dashboard, WORKER_KEY);
       await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
       const shown = dashboard.infoPanel.remoteProbe;
+      expect(pathLines(dashboard)).toEqual(["Paths ro: /data", "Paths deny: /secrets"]);
       // Busy: skipped, not failed.
       service.fetchAgentProbe.mockImplementationOnce(async () => { throw new PeerBusyReply("busy, try again"); });
       tick();
@@ -12076,6 +12099,7 @@ describe("Unified peer repos in the Agents tree", () => {
       await settle();
       expect(dashboard.infoPanel.remoteProbe).toBe(shown);
       expect(lights(dashboard)).toEqual(LIT);
+      expect(pathLines(dashboard)).toEqual(["Paths ro: /data", "Paths deny: /secrets"]);
       service.fetchAgentProbe.mockImplementationOnce(async () => probeWith("fed4321"));
       tick();
       await waitFor(() => dashboard.infoPanel.remoteProbe?.git.head === "fed4321");
@@ -12084,10 +12108,12 @@ describe("Unified peer repos in the Agents tree", () => {
       tick();
       await waitFor(() => dashboard.infoPanel.remoteProbe === null);
       expect(lights(dashboard)).toEqual(GREY);
+      expect(pathLines(dashboard)).toEqual(["grey Paths: unknown"]);
       expect(stripAnsi(dashboard.render(WIDTH).join("\n"))).not.toContain("disconnected");
       tick();
       await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
       expect(lights(dashboard)).toEqual(LIT);
+      expect(pathLines(dashboard)).toEqual(["Paths ro: /data", "Paths deny: /secrets"]);
       expect(probes(service)).toBe(5);
     });
 
@@ -12112,9 +12138,12 @@ describe("Unified peer repos in the Agents tree", () => {
       const { dashboard, service } = setupProbe();
       const [b, ...rest] = links();
       service.set({ links: [{ ...b!, agents: b!.agents!.map((agent) => agent.id === "worker-abc"
-        ? { ...agent, summary: "Builds the parser", sandbox: "enabled" as const, paths: { allowRead: ["/data"], allowWrite: [], deny: ["/secrets", "/keys"] } }
+        ? { ...agent, summary: "Builds the parser", sandbox: "enabled" as const }
         : agent) }, ...rest] });
-      service.fetchAgentProbe.mockImplementation(async () => ({ lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "dirty", head: "abc1234", commits: 1 } }));
+      service.fetchAgentProbe.mockImplementation(async () => ({
+        lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "dirty", head: "abc1234", commits: 1 },
+        paths: { allowRead: ["/data"], allowWrite: [], deny: ["/secrets", "/keys"] },
+      }));
       selectByKey(dashboard, WORKER_KEY);
       await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
       // The sidebar's Info section, as the dashboard draws it: each row's part left of the seam.

@@ -159,14 +159,11 @@ export interface RemoteAgent {
    * spaces); the full text of a longer one is read on its own request.
    */
   summary: string;
-  /** The info panel's `Sandbox:` text on the other install (`kernelSandboxStatus`): one of {@link KERNEL_SANDBOX_STATES}. */
-  sandbox: KernelSandboxState;
   /**
-   * The info panel's three path lists on the other install (the agent's
-   * resolved `meta.paths`), as {@link pathsProjection} cuts them: what its
-   * `Paths ro:`, `Paths rw:` and `Paths deny:` lines can show.
+   * The info panel's `Sandbox:` text on the other install (`kernelSandboxStatus`): one of {@link KERNEL_SANDBOX_STATES}.
+   * Its path lists cross only in the `agent-probe` reply, for the selected agent.
    */
-  paths: PathsConfig;
+  sandbox: KernelSandboxState;
 }
 
 /** The longest summary excerpt in an agent entry, in characters (code points), its `…` included. */
@@ -431,12 +428,15 @@ const isProbeHead = (value: unknown): value is string =>
 const isProbeCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 /**
- * An `agent-probe` reply: the three lights (the CLI's null while unknown)
- * and the three Git Status fields, nothing else. A field the dialer would
- * refuse is sent as null: a head that is not 1 to {@link MAX_GIT_HEAD_CHARS}
- * hex digits, a count that is not a safe integer from 0.
+ * An `agent-probe` reply: the three lights (the CLI's null while unknown),
+ * the three Git Status fields and the three path lists, nothing else. A
+ * field the dialer would refuse is sent as null: a head that is not 1 to
+ * {@link MAX_GIT_HEAD_CHARS} hex digits, a count that is not a safe integer
+ * from 0. The path lists are the reader's cut by {@link pathsProjection}:
+ * no more than the panel shows.
  */
-function encodeProbeReply({ lights, git }: AgentProbe): Uint8Array {
+function encodeProbeReply({ lights, git, paths }: AgentProbe): Uint8Array {
+  const shown = pathsProjection(paths);
   return encodeJson({
     op: "agent-probe",
     lights: { cli: typeof lights.cli === "boolean" ? lights.cli : null, watchdog: lights.watchdog, tmux: lights.tmux },
@@ -445,6 +445,7 @@ function encodeProbeReply({ lights, git }: AgentProbe): Uint8Array {
       head: isProbeHead(git.head) ? git.head : null,
       commits: isProbeCount(git.commits) ? git.commits : null,
     },
+    paths: { allowRead: shown.allowRead, allowWrite: shown.allowWrite, deny: shown.deny },
   });
 }
 
@@ -514,7 +515,7 @@ function sendDiagnostic(text: string) {
 
 /**
  * The reply's agent list, from the watcher's last fully detected snapshot
- * (`AgentWatcher.lastDetectedAgents` in `ib watch`): the fourteen
+ * (`AgentWatcher.lastDetectedAgents` in `ib watch`): the thirteen
  * allowed fields of each agent, and no system coordinator. (The system
  * coordinator has no agent directory, so the watcher never lists it; the
  * filter keeps it out even if that changes.) The right-pane reads serve the
@@ -537,7 +538,6 @@ export function toRemoteAgents(agents: readonly Agent[]): RemoteAgent[] {
       icon: resolveAgentIcon(a.meta),
       summary: summaryExcerpt(a.meta),
       sandbox: kernelSandboxStatus(a.meta),
-      paths: pathsProjection(resolvePathsConfig(a.meta.paths)),
     }));
 }
 
@@ -628,14 +628,6 @@ function parseRemoteAgent(entry: unknown, index: number): RemoteAgent {
   const { createdEpoch, sandbox } = e;
   if (typeof createdEpoch !== "number" || !Number.isFinite(createdEpoch)) throw malformed();
   if (typeof sandbox !== "string" || !(KERNEL_SANDBOX_STATES as readonly string[]).includes(sandbox)) throw malformed();
-  const list = (paths: Record<string, unknown>, key: keyof PathsConfig): string[] => {
-    const value = paths[key];
-    if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) throw malformed();
-    return value;
-  };
-  const paths = e.paths;
-  if (typeof paths !== "object" || paths === null || Array.isArray(paths)) throw malformed();
-  const received = paths as Record<string, unknown>;
   // A new object with only the allowed fields: anything else the other side
   // sent is dropped here.
   return {
@@ -652,8 +644,6 @@ function parseRemoteAgent(entry: unknown, index: number): RemoteAgent {
     icon: cleanIcon(text("icon")),
     summary: cleanExcerpt(text("summary")),
     sandbox: sandbox as KernelSandboxState,
-    // Cleaned and cut again: no more than the panel shows.
-    paths: pathsProjection({ allowRead: list(received, "allowRead"), allowWrite: list(received, "allowWrite"), deny: list(received, "deny") }),
   };
 }
 
@@ -1000,9 +990,22 @@ function parseProbeGit(value: unknown): GitStatusProbe | null {
 }
 
 /**
- * The agent's info-panel process lights and Git Status line, as its own
- * machine computes them (SPEC §20.4 "Agent probe"). A busy refusal is a
- * {@link PeerBusyReply}.
+ * Received path lists: an object of the three lists, each an array of
+ * strings; null when it is not. Other keys are dropped, and the lists are
+ * cleaned and cut again by {@link pathsProjection}: no more than the panel shows.
+ */
+function parseProbePaths(value: unknown): PathsConfig | null {
+  if (!isObject(value)) return null;
+  const { allowRead, allowWrite, deny } = value;
+  const isList = (list: unknown): list is string[] => Array.isArray(list) && list.every((item) => typeof item === "string");
+  if (!isList(allowRead) || !isList(allowWrite) || !isList(deny)) return null;
+  return pathsProjection({ allowRead, allowWrite, deny });
+}
+
+/**
+ * The agent's info-panel process lights, Git Status line and path lists, as
+ * its own machine computes them (SPEC §20.4 "Agent probe"). A busy refusal
+ * is a {@link PeerBusyReply}.
  */
 export function requestAgentProbe(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<AgentProbe> {
   return clientExchange(conn, encodeJson({ op: "agent-probe", repo, id }), bytes => decodeReply(bytes, {
@@ -1010,7 +1013,8 @@ export function requestAgentProbe(conn: PairConnection, repo: string, id: string
       if (reply.op !== "agent-probe") return NOT_SUCCESS;
       const lights = parseProbeLights(reply.lights);
       const git = parseProbeGit(reply.git);
-      return lights === null || git === null ? NOT_SUCCESS : { lights, git };
+      const paths = parseProbePaths(reply.paths);
+      return lights === null || git === null || paths === null ? NOT_SUCCESS : { lights, git, paths };
     },
     refusal: cleanRemoteText,
     malformed: "malformed agent-probe reply",
@@ -1568,9 +1572,10 @@ export interface PeerResponderDeps {
   readLog?(repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null, signal: AbortSignal): Promise<AgentLogRead>;
   readDenials?(repo: string, id: string, signal: AbortSignal): Promise<PeerDenials>;
   /**
-   * The info panel's process lights and Git Status line of an agent the
-   * `agents` reply lists, as the local panel computes them (`readAgentProbe`:
-   * its git bounded, a deadline answering the fields that finished). It
+   * The info panel's process lights, Git Status line and path lists of an
+   * agent the `agents` reply lists, as the local panel computes them
+   * (`readAgentProbe`: its git and its `ps` bounded, a deadline answering the
+   * fields that finished; the path lists whole, which the op cuts). It
    * throws for any other agent, and once `signal` aborts, after stopping its
    * git; nothing is sent then. It shares the right-pane reads' slots.
    */

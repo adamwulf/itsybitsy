@@ -922,8 +922,8 @@ export class PeerService {
   }
 
   /**
-   * The agent's info-panel process lights and Git Status as its own machine
-   * computes them (`agent-probe`, plan Phase 9, SPEC §20.4 "Agent probe").
+   * The agent's info-panel process lights, Git Status and path lists as its
+   * own machine computes them (`agent-probe`, plan Phase 9, SPEC §20.4 "Agent probe").
    */
   async fetchAgentProbe(peerId: string, repo: string, id: string): Promise<AgentProbe> {
     return requestAgentProbe(await this.readLink(peerId), repo, id, this.deps.setTimer);

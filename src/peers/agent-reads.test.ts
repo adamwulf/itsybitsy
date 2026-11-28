@@ -21,6 +21,7 @@ import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { gitStatusSpawnCtx, probeWorktreeGitStatus } from "../git-status";
 import { diffAgent, diffStatusSpawnCtx, statusAgent } from "../ib-commands";
 import { agentWorktree } from "../runtime-names";
+import { resolvePathsConfig, type PathsConfig } from "../sandbox";
 import { makeAgent, waitFor } from "../test-utils";
 import { runCmd, type SpawnFn, type SpawnResult } from "../types";
 import {
@@ -30,7 +31,7 @@ import {
 } from "./agent-reads";
 import { irohAddonLoaderCtx } from "./iroh";
 import {
-  PEER_CLOSE, PEER_MAX_REPLY_BYTES, PEER_TEXT_CUT_LINE, PeerErrorReply, requestAgentDenials, requestAgentDiffText,
+  PEER_CLOSE, PEER_MAX_REPLY_BYTES, PEER_TEXT_CUT_LINE, PeerErrorReply, pathsProjection, requestAgentDenials, requestAgentDiffText,
   requestAgentLog, requestAgentProbe, requestAgentStatus, RightPaneReadSlots, serveTrustedConnection, toRemoteAgents, type PeerResponderDeps,
 } from "./peer-link";
 import { createFakeClock, createMemoryLink, type MemoryConnection } from "./test-pair-transport";
@@ -555,6 +556,8 @@ describe("agent-probe over real git repos", () => {
   }
 
   const NO_LIGHTS = { cli: false, watchdog: false, tmux: false };
+  /** An agent with no paths block: the three empty lists, `Paths: runtime roots only` on the panel. */
+  const NO_PATHS = { allowRead: [], allowWrite: [], deny: [] };
 
   /** A CLI PID-write epoch: the CLI light then needs the process's start time. */
   const EPOCH = 1_795_000_000;
@@ -591,20 +594,39 @@ describe("agent-probe over real git repos", () => {
         [managed, { cleanliness: "clean", head: await headOf("managed"), commits: 1 }],
       ] as const;
       for (const [agent, git] of cases) {
-        expect(await requestAgentProbe(side.a, "app", agent.id)).toEqual({ lights: NO_LIGHTS, git });
+        expect(await requestAgentProbe(side.a, "app", agent.id)).toEqual({ lights: NO_LIGHTS, git, paths: NO_PATHS });
         // What the local info panel's probe gives for the same agent.
         expect(await probeWorktreeGitStatus(agentWorktreePath(agent), agentParentBranch(agent), cmd => runCmd(realGit, cmd))).toEqual(git);
       }
     } finally { await side.close(); }
   });
 
+  test("the path lists are the agent's resolved meta.paths, as its local panel reads them, cut for the wire", async () => {
+    const withPaths = (paths: Agent["meta"]["paths"]): Agent => ({ ...clean, meta: { ...clean.meta, paths } });
+    const long = `/${"x".repeat(5_000)}`;
+    const cases: [Agent, PathsConfig][] = [
+      [withPaths(undefined), NO_PATHS],
+      [withPaths({ allowRead: ["/data", "/shared"], allowWrite: ["/out"], deny: ["/secrets"] }), { allowRead: ["/data", "/shared"], allowWrite: ["/out"], deny: ["/secrets"] }],
+      [withPaths({ allowRead: [long, "/never"], allowWrite: [], deny: [] }), pathsProjection({ allowRead: [long, "/never"], allowWrite: [], deny: [] })],
+    ];
+    for (const [agent, paths] of cases) {
+      // The host's reader has the whole lists; the reply carries what the panel can show.
+      expect((await readAgentProbe([agent], () => live, "app", "clean", { bounds: BOUNDS })).paths).toEqual(resolvePathsConfig(agent.meta.paths));
+      const side = serve(probeReaders([agent]));
+      try {
+        expect((await requestAgentProbe(side.a, "app", "clean")).paths).toEqual(paths);
+      } finally { await side.close(); }
+    }
+    expect(pathsProjection({ allowRead: [long, "/never"], allowWrite: [], deny: [] }).allowRead).not.toContain("/never");
+  });
+
   test("a missing parent branch leaves the commits null; a missing worktree leaves every git field null", async () => {
     const side = serve(probeReaders([orphan, unmade]));
     try {
       expect(await requestAgentProbe(side.a, "App", "orphan"))
-        .toEqual({ lights: NO_LIGHTS, git: { cleanliness: "clean", head: await headOf("orphan"), commits: null } });
+        .toEqual({ lights: NO_LIGHTS, git: { cleanliness: "clean", head: await headOf("orphan"), commits: null }, paths: NO_PATHS });
       expect(await requestAgentProbe(side.a, "App", "unmade"))
-        .toEqual({ lights: NO_LIGHTS, git: { cleanliness: null, head: null, commits: null } });
+        .toEqual({ lights: NO_LIGHTS, git: { cleanliness: null, head: null, commits: null }, paths: NO_PATHS });
     } finally { await side.close(); }
   });
 
@@ -726,7 +748,7 @@ describe("agent-probe over real git repos", () => {
     const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, deadlineMs: 1500, spawn }));
     try {
       expect(await requestAgentProbe(side.a, "app", "clean"))
-        .toEqual({ lights: { cli: null, watchdog: false, tmux: true }, git: { cleanliness: "clean", head: await headOf("clean"), commits: 2 } });
+        .toEqual({ lights: { cli: null, watchdog: false, tmux: true }, git: { cleanliness: "clean", head: await headOf("clean"), commits: 2 }, paths: NO_PATHS });
       expect(procs).toHaveLength(1);
       expect(procs[0]!.signalCode).toBe("SIGKILL");
       expect(alive(await helperPid(pidFile))).toBe(false);
@@ -805,13 +827,13 @@ describe("agent-probe over real git repos", () => {
       let probe = requestAgentProbe(side.a, "app", "clean");
       await Bun.sleep(100);
       live = new Set([clean.meta.tmux_session]);
-      expect(await probe).toEqual({ lights: { cli: false, watchdog: false, tmux: true }, git });
+      expect(await probe).toEqual({ lights: { cli: false, watchdog: false, tmux: true }, git, paths: NO_PATHS });
       expect(before.size).toBe(0);
       // The session ended: the replacing set no longer has it.
       probe = requestAgentProbe(side.a, "app", "clean");
       await Bun.sleep(100);
       live = new Set();
-      expect(await probe).toEqual({ lights: NO_LIGHTS, git });
+      expect(await probe).toEqual({ lights: NO_LIGHTS, git, paths: NO_PATHS });
     } finally { await side.close(); }
   });
 
@@ -821,7 +843,7 @@ describe("agent-probe over real git repos", () => {
     const side = serve(probeReaders([clean], { ...BOUNDS, maxBytes: 1000, spawn }));
     try {
       expect(await requestAgentProbe(side.a, "app", "clean"))
-        .toEqual({ lights: NO_LIGHTS, git: { cleanliness: "dirty", head: await headOf("clean"), commits: 2 } });
+        .toEqual({ lights: NO_LIGHTS, git: { cleanliness: "dirty", head: await headOf("clean"), commits: 2 }, paths: NO_PATHS });
       expect(procs).toHaveLength(1);
       expect(procs[0]!.signalCode).toBe("SIGKILL");
       expect(alive(await helperPid(pidFile))).toBe(false);
@@ -837,7 +859,7 @@ describe("agent-probe over real git repos", () => {
     const side = serve(probeReaders([clean], { ...BOUNDS, maxBytes: 1000, spawn }));
     try {
       const git: GitStatusProbe = { cleanliness: "clean", head: await headOf("clean"), commits: 2, [field]: null };
-      expect(await requestAgentProbe(side.a, "app", "clean")).toEqual({ lights: NO_LIGHTS, git });
+      expect(await requestAgentProbe(side.a, "app", "clean")).toEqual({ lights: NO_LIGHTS, git, paths: NO_PATHS });
       expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL"]);
     } finally { await side.close(); }
   });
@@ -850,7 +872,7 @@ describe("agent-probe over real git repos", () => {
     const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 1500, spawn }));
     try {
       expect(await requestAgentProbe(side.a, "app", "clean"))
-        .toEqual({ lights: { cli: false, watchdog: false, tmux: true }, git: { cleanliness: null, head: await headOf("clean"), commits: 2 } });
+        .toEqual({ lights: { cli: false, watchdog: false, tmux: true }, git: { cleanliness: null, head: await headOf("clean"), commits: 2 }, paths: NO_PATHS });
       // Reaped before the reply went out: its exit is already known, and its helper is gone.
       expect(procs).toHaveLength(1);
       expect(procs[0]!.signalCode).toBe("SIGKILL");
@@ -872,7 +894,7 @@ describe("agent-probe over real git repos", () => {
     };
     const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 300, spawn }));
     try {
-      expect(await requestAgentProbe(side.a, "app", "clean")).toEqual({ lights: NO_LIGHTS, git: { cleanliness: null, head: null, commits: null } });
+      expect(await requestAgentProbe(side.a, "app", "clean")).toEqual({ lights: NO_LIGHTS, git: { cleanliness: null, head: null, commits: null }, paths: NO_PATHS });
       expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL", "SIGKILL", "SIGKILL"]);
       for (const pidFile of pidFiles) expect(alive(await helperPid(pidFile))).toBe(false);
     } finally { await side.close(); }

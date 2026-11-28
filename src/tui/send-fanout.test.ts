@@ -18,7 +18,7 @@ const PEER_C = "c3".repeat(32);
 
 function remoteAgent(id: string, overrides: Partial<RemoteAgent> = {}): RemoteAgent {
   return { id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state: "running",
-    agentType: "worker", manager: null, createdEpoch: 1, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] }, ...overrides };
+    agentType: "worker", manager: null, createdEpoch: 1, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, ...overrides };
 }
 
 function link(id: string, name: string, agents: RemoteAgent[], connected = true): PeerLinkState {

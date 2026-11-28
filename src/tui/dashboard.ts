@@ -821,7 +821,7 @@ export class DashboardComponent implements Component {
   );
 
   /**
-   * The selected remote agent's info-panel lights and Git Status
+   * The selected remote agent's info-panel lights, Git Status and Paths
    * (remote-info-probe.ts), polled while syncRemotePane selects it. Each
    * probe goes through the agent's right-pane queue and starts only while
    * the agent is still selected with no dialog and the sidebar draws its
@@ -924,7 +924,7 @@ export class DashboardComponent implements Component {
       && this.tmuxPoller.isRunning() && this.peerService
       ? { key: remoteAgentKey(row), peerId: row.peerId, repo: row.remote.repoRegistryName, id: row.remote.id }
       : null);
-    // Probe a remote agent's lights and Git Status while it is selected with
+    // Probe a remote agent's lights, Git Status and Paths while it is selected with
     // no dialog open; a denial sends no request. The expanded tree does not
     // stop it: there the info panel takes the whole sidebar. Each probe's
     // start check also needs the sidebar to have drawn the info panel.

@@ -2,7 +2,7 @@
  * The right-pane reads of a paired machine's agent (plan Phase 8, SPEC §20.4):
  * DIFF, STATUS, the three tail logs and DENIALS, each computed on the host by
  * the code its own local pane mode uses; and the info panel's probe (plan
- * Phase 9): the process lights and the Git Status line.
+ * Phase 9): the process lights, the Git Status line and the path lists.
  *
  * This module holds the shapes both ends share, and the host's readers: what
  * `ib watch` gives the responder, each returning what the local loader has.
@@ -26,6 +26,7 @@ import {
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { checkWorktreeCleanliness, getCommitsSinceParent, getWorktreeHead, gitStatusSpawnCtx, type GitStatusRunner } from "../git-status";
 import { diffAgent, diffStatusSpawnCtx, statusAgent, type DiffStatusRunner, type IbCommandResult } from "../ib-commands";
+import { resolvePathsConfig } from "../sandbox";
 import type { SpawnFn, SpawnResult } from "../types";
 import { PEER_MAX_REPLY_BYTES } from "./transfer-limits";
 
@@ -411,8 +412,9 @@ function boundedStartRead(git: BoundedGit): ProcessStartRead {
 
 /**
  * The `agent-probe` read (SPEC §20.4 "Agent probe"): the agent's process
- * lights and Git Status line, as its local info panel computes them (SPEC
- * §11.4). Its three git commands are the local probe's, in the host's own
+ * lights, Git Status line and path lists, as its local info panel computes
+ * them (SPEC §11.4). The path lists are its resolved `meta.paths`, whole:
+ * the op entry cuts them for the wire. Its three git commands are the local probe's, in the host's own
  * worktree path for the agent, run at once through a {@link BoundedGit}
  * under `options.bounds`:
  * - A command whose stdout or stderr goes past the bound is stopped there,
@@ -468,6 +470,7 @@ export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions:
     return {
       lights,
       git: { cleanliness: porcelainPastBound ? "dirty" : cleanliness, head, commits },
+      paths: resolvePathsConfig(agent.meta.paths),
     };
   } finally {
     clearTimeout(timer);

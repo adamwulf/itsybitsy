@@ -642,7 +642,7 @@ function answerDials(endpoint: FakeEndpoint, agents: RemoteAgent[], events: stri
 }
 
 const REMOTE_AGENTS: RemoteAgent[] = [
-  { id: "agent-r1", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } },
+  { id: "agent-r1", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const },
 ];
 
 // The Peers tab's Enter and remove prompt on a paired peer (SPEC §20.1).
@@ -906,7 +906,10 @@ describe("PeerService at boot", () => {
   });
 
   // The right-pane reads (plan Phase 8a), each with the replies of the responder below.
-  const PROBE: AgentProbe = { lights: { cli: true, watchdog: true, tmux: false }, git: { cleanliness: "clean", head: "0123abc", commits: 2 } };
+  const PROBE: AgentProbe = {
+    lights: { cli: true, watchdog: true, tmux: false }, git: { cleanliness: "clean", head: "0123abc", commits: 2 },
+    paths: { allowRead: ["/data"], allowWrite: [], deny: [] },
+  };
   const rightPaneReads: Record<string, [(service: PeerService) => Promise<unknown>, unknown]> = {
     fetchAgentDiffText: [service => service.fetchAgentDiffText(ID_REMOTE, "app", "worker"), "the diff"],
     fetchAgentStatus: [service => service.fetchAgentStatus(ID_REMOTE, "app", "worker"), "the status"],

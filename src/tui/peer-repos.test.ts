@@ -9,7 +9,7 @@ import { makeAgent } from "../test-utils";
 
 function agent(id: string, manager: string | null = null, createdEpoch = 0): RemoteAgent {
   return { id, manager, state: "running", agentType: "worker", nickname: null,
-    repoRegistryName: "App", repoName: "App", repoPath: "/peer/app", createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } };
+    repoRegistryName: "App", repoName: "App", repoPath: "/peer/app", createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const };
 }
 
 function link(id: string, name: string, agents: RemoteAgent[]): PeerLinkState {

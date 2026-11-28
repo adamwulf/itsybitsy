@@ -3,12 +3,41 @@ import type { AgentProbe } from "../agent-probe";
 import { GIT_STATUS_PROBE_MS } from "../git-status";
 import { createFakeClock } from "../peers/test-pair-transport";
 import { PaneReadSkipped } from "./pane-manager";
-import { RemoteInfoProbe } from "./remote-info-probe";
+import { RemoteInfoProbe, sameAgentProbe } from "./remote-info-probe";
 import { PaneReadBusy } from "./remote-pane-reader";
 import type { RemotePromptTarget } from "./remote-prompt";
 
 const target = (id: string): RemotePromptTarget => ({ key: `peer/app/${id}`, peerId: "peer", repo: "app", id });
-const probeOf = (head: string): AgentProbe => ({ lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "clean", head, commits: 1 } });
+const probeOf = (head: string): AgentProbe => ({
+  lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "clean", head, commits: 1 },
+  paths: { allowRead: ["/data"], allowWrite: [], deny: ["/secrets"] },
+});
+
+test("sameAgentProbe: equal answers draw the same panel; any light, Git Status field or path list differing does not", () => {
+  const base = probeOf("h1");
+  expect(sameAgentProbe(null, null)).toBe(true);
+  expect(sameAgentProbe(base, null)).toBe(false);
+  expect(sameAgentProbe(null, base)).toBe(false);
+  expect(sameAgentProbe(base, probeOf("h1"))).toBe(true);
+  const changed: AgentProbe[] = [
+    { ...base, lights: { ...base.lights, cli: null } },
+    { ...base, lights: { ...base.lights, watchdog: true } },
+    { ...base, lights: { ...base.lights, tmux: false } },
+    { ...base, git: { ...base.git, cleanliness: "dirty" } },
+    { ...base, git: { ...base.git, head: "h2" } },
+    { ...base, git: { ...base.git, commits: 2 } },
+    { ...base, paths: { ...base.paths, allowRead: ["/data", "/more"] } },
+    { ...base, paths: { ...base.paths, allowRead: ["/other"] } },
+    { ...base, paths: { ...base.paths, allowWrite: ["/data"] } },
+    { ...base, paths: { ...base.paths, deny: [] } },
+    // The same entries in another list draw another line.
+    { ...base, paths: { allowRead: ["/secrets"], allowWrite: [], deny: ["/data"] } },
+  ];
+  for (const other of changed) {
+    expect(sameAgentProbe(base, other)).toBe(false);
+    expect(sameAgentProbe(other, base)).toBe(false);
+  }
+});
 
 function setup() {
   const clock = createFakeClock();

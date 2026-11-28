@@ -33,7 +33,7 @@ const runGitStatus: GitStatusRunner = cmd => gitStatusSpawnCtx.run(cmd);
 
 /**
  * How often the dashboard probes the selected agent's Git Status (SPEC §11.4),
- * and polls a selected remote agent's lights and Git Status (`agent-probe`,
+ * and polls a selected remote agent's lights, Git Status and Paths (`agent-probe`,
  * SPEC §20.5) while its info panel shows it.
  */
 export const GIT_STATUS_PROBE_MS = 3000;

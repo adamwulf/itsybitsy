@@ -58,7 +58,7 @@ import { MAX_SIDEBAR } from "../tui/sidebar";
 
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
-const ALLOWED_KEYS = ["agentType", "createdEpoch", "icon", "id", "manager", "model", "nickname", "paths", "repoName", "repoPath", "repoRegistryName", "sandbox", "state", "summary"];
+const ALLOWED_KEYS = ["agentType", "createdEpoch", "icon", "id", "manager", "model", "nickname", "repoName", "repoPath", "repoRegistryName", "sandbox", "state", "summary"];
 
 beforeEach(() => {
   irohAddonLoaderCtx.set(async () => {
@@ -177,7 +177,7 @@ describe("toRemoteAgents", () => {
     }
   });
 
-  test("keeps exactly the fourteen allowed fields and leaves out the system coordinator", () => {
+  test("keeps exactly the thirteen allowed fields and leaves out the system coordinator", () => {
     const worker = fullAgent("agent-1", {
       created_epoch: 1_700_000_000, model: "codex:gpt-5.1", sandbox: { enabled: false, rawAllow: [], domains: [] },
       paths: { allowRead: ["/repos/shared", "/opt/tools"], allowWrite: ["/tmp/out"], deny: [] },
@@ -189,13 +189,15 @@ describe("toRemoteAgents", () => {
     const out = toRemoteAgents([worker, system, bare]);
     expect(out).toEqual([
       { id: "agent-1", nickname: "builder", repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: "agent-mgr", createdEpoch: 1_700_000_000, model: "codex:gpt-5.1", icon: "◆", summary: "Builds the app",
-        sandbox: "disabled", paths: { allowRead: ["/repos/shared", "/opt/tools"], allowWrite: ["/tmp/out"], deny: [] } },
-      // No summary: the prompt's excerpt. No sandbox block is enabled, and no paths block is three empty lists, as on the local panel.
-      { id: "agent-2", nickname: null, repoName: "library", repoRegistryName: "lib", repoPath: "/repos/lib", state: "waiting", agentType: null, manager: null, createdEpoch: 1_700_000_060, model: "claude:sonnet", icon: "◆", summary: "test prompt", sandbox: "enabled", paths: { allowRead: [], allowWrite: [], deny: [] } },
+        sandbox: "disabled" },
+      // No summary: the prompt's excerpt. No sandbox block is enabled, as on the local panel.
+      { id: "agent-2", nickname: null, repoName: "library", repoRegistryName: "lib", repoPath: "/repos/lib", state: "waiting", agentType: null, manager: null, createdEpoch: 1_700_000_060, model: "claude:sonnet", icon: "◆", summary: "test prompt", sandbox: "enabled" },
     ]);
     for (const entry of out) expect(Object.keys(entry).sort()).toEqual(ALLOWED_KEYS);
     expect(JSON.stringify(out)).not.toContain("SECRET");
     expect(JSON.stringify(out)).not.toContain("secret");
+    // The path lists cross only in the selected agent's agent-probe reply.
+    for (const path of ["/repos/shared", "/opt/tools", "/tmp/out"]) expect(JSON.stringify(out)).not.toContain(path);
   });
 });
 
@@ -205,17 +207,17 @@ describe("decodeAgentsReply", () => {
       encode({
         op: "agents", coordinator: { state: "running" }, questions: [],
         repos: [{ registryName: "ap\u202ep", displayName: "App\n", path: "/private" }],
-        agents: [{ id: "agent-1", repoName: "app\x1b[31m", repoRegistryName: "app\x1b[31m", repoPath: "/r", state: "running", createdEpoch: 1_700_000_000, icon: "⚙", summary: "Builds the app", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] }, prompt: "leak", extra: { x: 1 } }],
+        agents: [{ id: "agent-1", repoName: "app\x1b[31m", repoRegistryName: "app\x1b[31m", repoPath: "/r", state: "running", createdEpoch: 1_700_000_000, icon: "⚙", summary: "Builds the app", sandbox: "disabled" as const, prompt: "leak", extra: { x: 1 } }],
       }),
     );
     expect(repos).toEqual([{ registryName: "app", displayName: "App", remoteUrl: null, relPath: null }]);
-    expect(agents).toEqual([{ id: "agent-1", nickname: null, repoName: "app[31m", repoRegistryName: "app[31m", repoPath: "/r", state: "running", agentType: null, manager: null, createdEpoch: 1_700_000_000, model: null, icon: "⚙", summary: "Builds the app", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } }]);
+    expect(agents).toEqual([{ id: "agent-1", nickname: null, repoName: "app[31m", repoRegistryName: "app[31m", repoPath: "/r", state: "running", agentType: null, manager: null, createdEpoch: 1_700_000_000, model: null, icon: "⚙", summary: "Builds the app", sandbox: "disabled" as const }]);
     expect(Object.keys(agents[0]!).sort()).toEqual(ALLOWED_KEYS);
   });
 
   test("createdEpoch is required and must be a number: the tree sorts by it", () => {
     const reply = (extra: Record<string, unknown>) => encode({ op: "agents", coordinator: null, questions: [], repos: [],
-      agents: [{ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] }, ...extra }] });
+      agents: [{ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", icon: "⚙", summary: "", sandbox: "disabled" as const, ...extra }] });
     expect(decodeAgentsReply(reply({ createdEpoch: 1_700_000_000 })).agents[0]!.createdEpoch).toBe(1_700_000_000);
     for (const bad of [{}, { createdEpoch: null }, { createdEpoch: "1700000000" }, { createdEpoch: true }]) {
       expect(() => decodeAgentsReply(reply(bad))).toThrow(new PeerProtocolError("agent 0 in the reply is malformed"));
@@ -224,7 +226,7 @@ describe("decodeAgentsReply", () => {
 
   test("model is optional: omission or null decode as null, and any other type fails the reply", () => {
     const reply = (extra: Record<string, unknown>) => encode({ op: "agents", coordinator: null, questions: [], repos: [],
-      agents: [{ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", createdEpoch: 0, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] }, ...extra }] });
+      agents: [{ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", createdEpoch: 0, icon: "⚙", summary: "", sandbox: "disabled" as const, ...extra }] });
     expect(decodeAgentsReply(reply({ model: "codex:gpt-5.1" })).agents[0]!.model).toBe("codex:gpt-5.1");
     expect(decodeAgentsReply(reply({})).agents[0]!.model).toBeNull();
     expect(decodeAgentsReply(reply({ model: null })).agents[0]!.model).toBeNull();
@@ -285,12 +287,11 @@ describe("decodeAgentsReply", () => {
         op: "agents", coordinator: { state: "running" }, questions: [],
         repos: [{ registryName: "ap\u202ep", displayName: "App\n", path: "/private" }],
         agents: [{ id: `agent${cf}-1`, nickname: `nick${cf}`, repoName: `app${cf}`, repoRegistryName: `app${cf}`, repoPath: `/r${cf}`, state: `run${cf}ning`, agentType: `w${cf}`, manager: `m${cf}`, createdEpoch: 1_700_000_000, model: `codex:${cf}gpt`, icon: `⚙${cf}`, summary: `Builds${cf} the app`,
-          sandbox: "disabled", paths: { allowRead: [`/a${cf}`], allowWrite: [`/b${cf}`], deny: [`/c${cf}`] } }],
+          sandbox: "disabled" }],
       }),
     );
-    expect(agent).toEqual({ id: "agent-1", nickname: "nick", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", agentType: "w", manager: "m", createdEpoch: 1_700_000_000, model: "codex:gpt", icon: "⚙", summary: "Builds the app", sandbox: "disabled" as const, paths: { allowRead: ["/a"], allowWrite: ["/b"], deny: ["/c"] } });
+    expect(agent).toEqual({ id: "agent-1", nickname: "nick", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", agentType: "w", manager: "m", createdEpoch: 1_700_000_000, model: "codex:gpt", icon: "⚙", summary: "Builds the app", sandbox: "disabled" as const });
     for (const value of Object.values(agent!)) if (typeof value === "string") expect(value).not.toMatch(/\p{Cf}/u);
-    for (const list of Object.values(agent!.paths)) for (const entry of list) expect(entry).not.toMatch(/\p{Cf}/u);
     // An error reply's reason is cleaned the same way.
     expect(() => decodeAgentsReply(encode({ op: "error", reason: `bad‮reason` }))).toThrow(
       new PeerErrorReply("the other side reported: badreason"),
@@ -320,7 +321,7 @@ describe("decodeAgentsReply", () => {
   });
 
   test("a list over 1 MB is sent as an error reply", () => {
-    const big: RemoteAgent[] = [{ id: "x".repeat(PEER_MAX_REPLY_BYTES), nickname: null, repoName: "r", repoRegistryName: "r", repoPath: "/r", state: "running", agentType: null, manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } }];
+    const big: RemoteAgent[] = [{ id: "x".repeat(PEER_MAX_REPLY_BYTES), nickname: null, repoName: "r", repoRegistryName: "r", repoPath: "/r", state: "running", agentType: null, manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const }];
     expect(() => decodeAgentsReply(encodeAgentsReply({ coordinator: null, repos: [], agents: big, questions: [] }))).toThrow(
       new PeerErrorReply(`the other side reported: the agent list is over ${PEER_MAX_REPLY_BYTES} bytes`),
     );
@@ -334,7 +335,7 @@ describe("questions in the agents reply", () => {
     ({ id: `q-${agent}`, agent, repoRegistryName: "app", question: "Proceed?", timestamp: "2026-11-24T10:00:00Z", ...extra });
   const reply = (questions: unknown) => encode({
     op: "agents", coordinator: null, repos: [{ registryName: "app", displayName: "App" }], questions,
-    agents: [{ id: "agent-1", repoName: "App", repoRegistryName: "app", repoPath: "/repos/app", state: "waiting", createdEpoch: 1_700_000_000, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } }],
+    agents: [{ id: "agent-1", repoName: "App", repoRegistryName: "app", repoPath: "/repos/app", state: "waiting", createdEpoch: 1_700_000_000, icon: "⚙", summary: "", sandbox: "disabled" as const }],
   });
 
   test("peerSnapshot sends only the questions of agents it sends, named by their repo registry name", () => {
@@ -1774,7 +1775,7 @@ test("a client that exits while openBi is pending writes nothing and resets", as
 // carries the host's icon and a one-line excerpt of its summary or prompt.
 describe("icon and summary in the agents reply", () => {
   const entry = (extra: Record<string, unknown>) =>
-    ({ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", createdEpoch: 0, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] }, ...extra });
+    ({ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", createdEpoch: 0, icon: "⚙", summary: "", sandbox: "disabled" as const, ...extra });
   const decodeOne = (extra: Record<string, unknown>) =>
     decodeAgentsReply(encode({ op: "agents", coordinator: null, questions: [], repos: [], agents: [entry(extra)] })).agents[0]!;
 
@@ -1833,10 +1834,8 @@ describe("icon and summary in the agents reply", () => {
   });
 
   test("the 1 MB cap with many agents at the maximum sizes: as many as fit go out whole, more is the error reply", () => {
-    // 4-byte characters, and characters JSON escapes in 6 bytes: the most an
-    // excerpt or a path list can cost. The host drops a path's control
-    // characters before it measures, so a lone surrogate is the 6-byte one there.
-    for (const [prompt, path] of [["😀".repeat(1_000), "😀".repeat(1_000)], ["\u0001".repeat(1_000), "\ud800".repeat(1_000)]] as const) {
+    // 4-byte characters, and characters JSON escapes in 6 bytes: the most an excerpt can cost.
+    for (const prompt of ["😀".repeat(1_000), "\u0001".repeat(1_000)]) {
       const snapshot = (count: number): PeerSnapshot => ({
         coordinator: null, repos: [], questions: [],
         agents: toRemoteAgents(Array.from({ length: count }, (_, i) => {
@@ -1845,22 +1844,21 @@ describe("icon and summary in the agents reply", () => {
           agent.meta.created_epoch = 1_700_000_000;
           // An unknown CLI: the longest Sandbox text.
           agent.meta.model = "bogus:model";
-          agent.meta.paths = { allowRead: [path, path], allowWrite: [path], deny: [path] };
+          // Path lists cost the snapshot nothing: they cross only in the selected agent's agent-probe reply.
+          agent.meta.paths = { allowRead: [prompt, prompt], allowWrite: [prompt], deny: [prompt] };
           return agent;
         })),
       });
       const one = snapshot(1).agents[0]!;
       expect(Array.from(one.summary)).toHaveLength(REMOTE_SUMMARY_MAX_CHARS);
       expect(one.sandbox).toBe("unavailable (unknown CLI)");
-      for (const list of Object.values(one.paths)) expect(Array.from(list.join(", "))).toHaveLength(PEER_PATHS_MAX_CHARS);
       // Every entry encodes to the same size, so this many fit with room for the envelope.
       const fits = Math.floor((PEER_MAX_REPLY_BYTES - 256) / (encode(one).length + 1));
-      expect(fits).toBeGreaterThan(300);
+      expect(fits).toBeGreaterThan(800);
       const { agents } = decodeAgentsReply(encodeAgentsReply(snapshot(fits)));
       expect(agents).toHaveLength(fits);
       expect(agents.every((agent) => Array.from(agent.summary).length === REMOTE_SUMMARY_MAX_CHARS)).toBe(true);
       expect(agents.every((agent) => agent.sandbox === "unavailable (unknown CLI)")).toBe(true);
-      expect(agents.every((agent) => Object.values(agent.paths).every((list) => list.length === 1))).toBe(true);
       expect(() => decodeAgentsReply(encodeAgentsReply(snapshot(2 * fits)))).toThrow(
         new PeerErrorReply(`the other side reported: the agent list is over ${PEER_MAX_REPLY_BYTES} bytes`),
       );
@@ -1869,10 +1867,11 @@ describe("icon and summary in the agents reply", () => {
 });
 
 // Phase 9 of docs/plans/local-remote-agent-sharing-plan.md: each agent entry
-// carries the host's Sandbox text and its info panel's path lists.
-describe("sandbox and paths in the agents reply", () => {
+// carries the host's Sandbox text. Its path lists cross only in the
+// agent-probe reply (peer-link-helpers.test.ts).
+describe("sandbox in the agents reply", () => {
   const entry = (extra: Record<string, unknown>) =>
-    ({ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", createdEpoch: 0, icon: "⚙", summary: "", sandbox: "disabled", paths: { allowRead: [], allowWrite: [], deny: [] }, ...extra });
+    ({ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", createdEpoch: 0, icon: "⚙", summary: "", sandbox: "disabled", ...extra });
   const decodeOne = (extra: Record<string, unknown>) =>
     decodeAgentsReply(encode({ op: "agents", coordinator: null, questions: [], repos: [], agents: [entry(extra)] })).agents[0]!;
   const malformed = new PeerProtocolError("agent 0 in the reply is malformed");
@@ -1882,14 +1881,10 @@ describe("sandbox and paths in the agents reply", () => {
     return decodeAgentsReply(encodeAgentsReply(peerSnapshot([], [agent], [], undefined, new Map()))).agents[0]!;
   };
 
-  test("toRemoteAgents sends the host's own Sandbox text and resolved path lists, as its local panel reads them", () => {
+  test("toRemoteAgents sends the host's own Sandbox text, as its local panel reads it", () => {
     expect(sent({}).sandbox).toBe("enabled");
     expect(sent({ sandbox: { enabled: false, rawAllow: [], domains: [] } }).sandbox).toBe("disabled");
     expect(sent({ model: "bogus:model" }).sandbox).toBe("unavailable (unknown CLI)");
-    // No paths block: the three empty lists, which the panel shows as `Paths: runtime roots only`.
-    expect(sent({}).paths).toEqual({ allowRead: [], allowWrite: [], deny: [] });
-    expect(sent({ paths: { allowRead: ["/a", "/b"], allowWrite: ["/c"], deny: ["/d"] } }).paths)
-      .toEqual({ allowRead: ["/a", "/b"], allowWrite: ["/c"], deny: ["/d"] });
   });
 
   test("sandbox is required and one of the panel's three texts: anything else fails the reply", () => {
@@ -1899,18 +1894,15 @@ describe("sandbox and paths in the agents reply", () => {
     }
   });
 
-  test("paths is required: an object of three lists of strings; anything else fails the reply, and other keys are dropped", () => {
-    expect(decodeOne({ paths: { allowRead: ["/a"], allowWrite: [], deny: ["/d"], secret: ["/x"] } }).paths)
-      .toEqual({ allowRead: ["/a"], allowWrite: [], deny: ["/d"] });
-    for (const bad of [
-      undefined, null, "/a", ["/a"], {}, { allowRead: [], allowWrite: [] }, { allowRead: [], allowWrite: [], deny: null },
-      { allowRead: "/a", allowWrite: [], deny: [] }, { allowRead: [1], allowWrite: [], deny: [] }, { allowRead: [], allowWrite: [null], deny: [] },
-      { allowRead: [], allowWrite: [], deny: [["/a"]] },
-    ]) {
-      expect(() => decodeOne({ paths: bad })).toThrow(malformed);
-    }
+  test("an entry carries no path lists: the host sends none, and the receiver drops any it is sent", () => {
+    const agent = sent({ paths: { allowRead: ["/a"], allowWrite: ["/b"], deny: ["/c"] } });
+    expect(Object.keys(agent).sort()).toEqual(ALLOWED_KEYS);
+    expect(Object.keys(decodeOne({ paths: { allowRead: ["/a"], allowWrite: [], deny: [] } })).sort()).toEqual(ALLOWED_KEYS);
   });
+});
 
+// The agent-probe reply's path lists (SPEC §20.4 "Agent probe"), as both ends cut them.
+describe("pathsProjection", () => {
   test("each list keeps at most 32 entries and 120 characters joined as the panel joins them, the entry that crosses cut", () => {
     expect(PEER_PATHS_MAX_ENTRIES).toBe(32);
     expect(PEER_PATHS_MAX_CHARS).toBe(120);
@@ -1940,31 +1932,9 @@ describe("sandbox and paths in the agents reply", () => {
     expect(PEER_PATHS_MAX_CHARS).toBeGreaterThanOrEqual(MAX_SIDEBAR);
   });
 
-  test("both ends clean and cut: the host before it measures, the receiver again on receipt", () => {
-    // The host: control and format characters dropped, then cut.
-    expect(sent({ paths: { allowRead: [`/a\x1b[31m\n${"x".repeat(200)}`], allowWrite: ["/b‮​"], deny: ["\x07/c"] } }).paths)
+  test("control and format characters are dropped before it measures", () => {
+    expect(pathsProjection({ allowRead: [`/a\x1b[31m\n${"x".repeat(200)}`], allowWrite: ["/b‮​"], deny: ["\x07/c"] }))
       .toEqual({ allowRead: [`/a[31m${"x".repeat(114)}`], allowWrite: ["/b"], deny: ["/c"] });
-    // The receiver, given what a hostile host sends.
-    expect(decodeOne({ paths: { allowRead: ["/a\x1b[31m\t", "/b‮"], allowWrite: [`​${"y".repeat(500)}`], deny: ["\u0000"] } }).paths)
-      .toEqual({ allowRead: ["/a[31m", "/b"], allowWrite: ["y".repeat(120)], deny: [""] });
-  });
-
-  test("a hostile snapshot: lists far over the caps come back as the panel shows them, and the rest of the reply is untouched", () => {
-    const huge = Array.from({ length: 20_000 }, (_, i) => `/p${i}`);
-    const reply = decodeAgentsReply(encode({ op: "agents", coordinator: null, questions: [], repos: [], agents: [
-      entry({ id: "a", paths: { allowRead: huge, allowWrite: ["z".repeat(200_000)], deny: huge.map((p) => `‮${p}\x1b`) } }),
-      entry({ id: "b", sandbox: "enabled" }),
-    ] }));
-    const [a, b] = reply.agents;
-    for (const list of Object.values(a!.paths)) {
-      expect(list.length).toBeLessThanOrEqual(PEER_PATHS_MAX_ENTRIES);
-      expect(Array.from(list.join(", ")).length).toBeLessThanOrEqual(PEER_PATHS_MAX_CHARS);
-      for (const item of list) expect(item).not.toMatch(/[\p{Cc}\p{Cf}]/u);
-    }
-    expect(a!.paths.allowRead.slice(0, 3)).toEqual(["/p0", "/p1", "/p2"]);
-    expect(a!.paths.allowWrite).toEqual(["z".repeat(120)]);
-    expect(a!.paths.deny.slice(0, 2)).toEqual(["/p0", "/p1"]);
-    expect(b).toMatchObject({ id: "b", sandbox: "enabled", paths: { allowRead: [], allowWrite: [], deny: [] } });
   });
 });
 

@@ -18,7 +18,7 @@ import type { RemotePromptTarget } from "./remote-prompt";
 /** The peer service requests a remote reader makes. */
 export type RemotePaneReads = Pick<PeersDialogService, "fetchAgentDiffText" | "fetchAgentStatus" | "fetchAgentLog" | "fetchAgentDenials" | "fetchAgentPrompt" | "fetchAgentProbe">;
 
-/** What the info panel's probe (`agent-probe`, its lights and Git Status) serves: the panel, not a right-pane mode. */
+/** What the info panel's probe (`agent-probe`, its lights, Git Status and Paths) serves: the panel, not a right-pane mode. */
 export const INFO_PANEL = "INFO PANEL";
 
 /** What a request serves: a right-pane mode, or the info panel. */
@@ -110,7 +110,7 @@ export class RemotePaneReaders {
     return this.run(key, "INITIAL PROMPT", (service) => service.fetchAgentPrompt(peerId, repo, id));
   }
 
-  /** `target`'s lights and Git Status for the info panel (RemoteInfoProbe's read), in its agent's queue. */
+  /** `target`'s lights, Git Status and Paths for the info panel (RemoteInfoProbe's read), in its agent's queue. */
   probe(target: RemotePromptTarget): Promise<AgentProbe> {
     const { key, peerId, repo, id } = target;
     return this.run(key, INFO_PANEL, (service) => service.fetchAgentProbe(peerId, repo, id));

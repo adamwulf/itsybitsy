@@ -97,7 +97,7 @@ function makeDashboard(): DashboardComponent {
 function remote(id: string, repo: string, overrides: Partial<RemoteAgent> = {}): RemoteAgent {
   return {
     id, nickname: null, repoName: repo, repoRegistryName: repo, repoPath: `/remote/${repo}`, state: "running", agentType: "worker",
-    manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] }, ...overrides,
+    manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, ...overrides,
   };
 }
 
@@ -128,7 +128,7 @@ class FakePeerService implements PeersDialogService {
   });
   fetchAgentDenials: PeersDialogService["fetchAgentDenials"] = async () => ({ total: 0, alerts: 0, denials: [] });
   fetchAgentProbe: PeersDialogService["fetchAgentProbe"] = async () => ({
-    lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: "abc1234", commits: 0 },
+    lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: "abc1234", commits: 0 }, paths: { allowRead: [], allowWrite: [], deny: [] },
   });
   runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
   acknowledgeRemoteQuestion: PeersDialogService["acknowledgeRemoteQuestion"] = async () => {};

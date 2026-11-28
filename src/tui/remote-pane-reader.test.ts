@@ -5,7 +5,10 @@ import type { AgentProbe } from "../agent-probe";
 import { PaneReadSkipped, type PaneMode } from "./pane-manager";
 import { INFO_PANEL, PaneReadBusy, RemotePaneReaders, type RemotePaneReads, type RemoteReadServes } from "./remote-pane-reader";
 
-const PROBE: AgentProbe = { lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "dirty", head: "abc1234", commits: 2 } };
+const PROBE: AgentProbe = {
+  lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "dirty", head: "abc1234", commits: 2 },
+  paths: { allowRead: [], allowWrite: [], deny: [] },
+};
 
 const PEER = "0b".repeat(32);
 const target = (id: string) => ({ key: `${PEER}/app/${id}`, peerId: PEER, repo: "app", id });

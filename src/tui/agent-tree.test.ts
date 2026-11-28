@@ -1729,7 +1729,7 @@ describe("fully qualified row keys", () => {
 
   test("the same agent id locally, on a peer, and on two peers is a row of its own each", () => {
     const { tree } = twoRepos();
-    const remote = { id: "dup", nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/repos/alpha", state: "running", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } };
+    const remote = { id: "dup", nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/repos/alpha", state: "running", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const };
     const link = (id: string, name: string) => ({ id, name, connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, repos: [{ registryName: remote.repoRegistryName, displayName: remote.repoName, remoteUrl: null, relPath: null }], agents: [remote], questions: [] });
     tree.setPeerLinks([link("a1".repeat(32), "Laptop"), link("b2".repeat(32), "Desk")]);
     const keys: string[] = [];
@@ -1750,7 +1750,7 @@ describe("fully qualified row keys", () => {
       return agent;
     };
     const remote = (id: string, manager: string | null, createdEpoch: number) =>
-      ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state: "running", agentType: "worker", manager, createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } });
+      ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state: "running", agentType: "worker", manager, createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const });
     const peer = (agents: ReturnType<typeof remote>[]) => [{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1,
       coordinator: null, lastError: null, repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }], agents, questions: [] }];
     const tree = new AgentTreeComponent();
@@ -1788,7 +1788,7 @@ describe("fully qualified row keys", () => {
     old.meta = { ...old.meta, created_epoch: 50 };
     tree.setFlatList(flattenAgentTree(buildAgentTree([old]), ["alpha", "beta"].map((name) => ({ name, path: `/repos/${name}` }))));
     const remote = (id: string, manager: string | null, createdEpoch: number, state = "running") =>
-      ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state, agentType: "worker", manager, createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } });
+      ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state, agentType: "worker", manager, createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const });
     // The manager is older than "other"; its worker is newer.
     tree.setPeerLinks([{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null,
       repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }], questions: [],
@@ -1813,7 +1813,7 @@ describe("fully qualified row keys", () => {
     const { tree } = twoRepos();
     tree.setFlatList([{ kind: "parent-header", parentDir: "/repos", displayName: "repos" }, ...tree.flatList]);
     const remote = (id: string, repo: string, nickname: string | null = null) =>
-      ({ id, nickname, repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } });
+      ({ id, nickname, repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const });
     tree.setPeerLinks([{
       id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null,
       repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }, { registryName: "zeta", displayName: "zeta", remoteUrl: null, relPath: null }],
@@ -1831,7 +1831,7 @@ describe("fully qualified row keys", () => {
 
   test("under parent grouping, repos only on peers sit under a Peer Only header styled like a parent-directory header", () => {
     const remote = (id: string, repo: string, state = "running") =>
-      ({ id, nickname: null, repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, state, agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } });
+      ({ id, nickname: null, repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, state, agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const });
     const link = (zetaState = "running") => ({
       id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null,
       repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }, { registryName: "zeta", displayName: "zeta", remoteUrl: null, relPath: null }],
@@ -1886,7 +1886,7 @@ describe("fully qualified row keys", () => {
       return rest.slice(0, rest.indexOf("\x1b"));
     };
     const { tree } = twoRepos();
-    const remote = { id: "remote-x", nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } };
+    const remote = { id: "remote-x", nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const };
     tree.setPeerLinks([{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }], agents: [remote], questions: [] }]);
     tree.maxHeight = 100;
     expect(computeStateColWidth(tree.visibleList)).toBeGreaterThan("waiting".length);
@@ -1905,7 +1905,7 @@ describe("fully qualified row keys", () => {
 
   test("a remote row in questionAgentKeys renders its name red, and selectAgentByKey selects it", () => {
     const { tree } = twoRepos();
-    const remote = (id: string) => ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } });
+    const remote = (id: string) => ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha", state: "waiting", agentType: "worker", manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const });
     tree.setPeerLinks([{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null,
       repos: [{ registryName: "alpha", displayName: "alpha", remoteUrl: null, relPath: null }], agents: [remote("asker"), remote("quiet")], questions: [] }]);
     tree.questionAgentKeys = new Set(["Laptop/alpha/asker"]);
@@ -1925,7 +1925,7 @@ describe("fully qualified row keys", () => {
   test("remoteAgentRows lists every peer's agent rows in every repo, shown or not, without repo coordinators", () => {
     const { tree } = twoRepos();
     const remote = (id: string, repo: string, state = "running", agentType = "worker") => ({ id, nickname: null, repoName: repo, repoRegistryName: repo,
-      repoPath: `/r/${repo}`, state, agentType, manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } });
+      repoPath: `/r/${repo}`, state, agentType, manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const });
     const repos = ["alpha", "gamma"].map((registryName) => ({ registryName, displayName: registryName, remoteUrl: null, relPath: null }));
     tree.setPeerLinks([
       { id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, repos, questions: [],
@@ -1941,7 +1941,7 @@ describe("fully qualified row keys", () => {
 
   test("a vanished local row clamps within the local rows (local keys start with this machine's name)", () => {
     const { tree, betaDup } = twoRepos();
-    const remote = { id: "x", nickname: null, repoName: "r", repoRegistryName: "r", repoPath: "/r", state: "running", agentType: null, manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } };
+    const remote = { id: "x", nickname: null, repoName: "r", repoRegistryName: "r", repoPath: "/r", state: "running", agentType: null, manager: null, createdEpoch: 1_800_000_000, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const };
     tree.setPeerLinks([{ id: "a1".repeat(32), name: "Laptop", connected: true, connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, repos: [{ registryName: remote.repoRegistryName, displayName: remote.repoName, remoteUrl: null, relPath: null }], agents: [remote], questions: [] }]);
     tree.selectAgent(betaDup);
     tree.setFlatList(tree.flatList.filter((f) => !(f.kind === "agent" && f.agent === betaDup)));
@@ -2088,7 +2088,7 @@ describe("one row layout for local and remote agents", () => {
   const now = () => Math.floor(Date.now() / 1000);
   const remoteAgent = (overrides: Partial<RemoteAgent> = {}): RemoteAgent => ({
     id: "twin", nickname: null, repoName: "myrepo", repoRegistryName: "myrepo", repoPath: "/r/myrepo", state: "waiting",
-    agentType: "worker", manager: null, createdEpoch: now() - 120, model: "sonnet", icon: "◆", summary: "Builds the parser", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] }, ...overrides,
+    agentType: "worker", manager: null, createdEpoch: now() - 120, model: "sonnet", icon: "◆", summary: "Builds the parser", sandbox: "disabled" as const, ...overrides,
   });
   const remoteRow = (remote: RemoteAgent, overrides: Partial<RemoteRow> = {}): RemoteRow => ({
     kind: "remote-agent", peerId: "a1".repeat(32), peerName: "Laptop", remote, connector: "└── ", linkStatus: "connected", orphaned: false, ...overrides,
@@ -2184,7 +2184,7 @@ describe("one row layout for local and remote agents", () => {
 test("a fractional createdEpoch from the wire draws a whole-second age, and the model and summary keep their place", () => {
   const now = Math.floor(Date.now() / 1000);
   const entry = (id: string, createdEpoch: number) => ({ id, nickname: null, repoName: "alpha", repoRegistryName: "alpha", repoPath: "/r/alpha",
-    state: "running", agentType: "worker", manager: null, createdEpoch, model: "sonnet", icon: "⚙", summary: "Builds the parser", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } });
+    state: "running", agentType: "worker", manager: null, createdEpoch, model: "sonnet", icon: "⚙", summary: "Builds the parser", sandbox: "disabled" as const });
   const { agents } = decodeAgentsReply(new TextEncoder().encode(JSON.stringify({
     op: "agents", coordinator: null, questions: [], repos: [{ registryName: "alpha", displayName: "alpha" }],
     // Just under now (2.4e-7 s is the step between doubles here): it once drew `2.384185791015625e-7s`.
@@ -2344,7 +2344,7 @@ describe("manager cycles, self managers and repo coordinators through the produc
     [...[...SHAPES, ...extra].map((shape, i) => localOf(shape, 1 + i)), localOf({ id: "solo", manager: null, state: "running" }, 50, "beta")];
   const remoteOf = (shape: Shape, createdEpoch: number, repo = "alpha"): RemoteAgent => ({ id: shape.id, nickname: null,
     repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, state: shape.state, agentType: shape.type ?? "worker",
-    manager: shape.manager, createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } });
+    manager: shape.manager, createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const });
   /** Fresh remote agents: the same shapes (and `extra`) in alpha, spawned after every local agent. */
   const remoteAgents = (extra: Shape[] = []): RemoteAgent[] => [...SHAPES, ...extra].map((shape, i) => remoteOf(shape, 101 + i));
   const peer = (agents: RemoteAgent[], repos = ["alpha"]): PeerLinkState => ({ id: PEER_ID, name: "Laptop", connected: true,
@@ -2724,7 +2724,7 @@ describe("the manager relation, not the drawn tree (review round 1)", () => {
   };
   const remoteOf = (shape: Shape, createdEpoch: number, repo: string): RemoteAgent => ({ id: shape.id, nickname: null,
     repoName: repo, repoRegistryName: repo, repoPath: `/r/${repo}`, state: shape.state, agentType: shape.type ?? "worker",
-    manager: shape.manager, createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } });
+    manager: shape.manager, createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const });
   const peer = (agents: RemoteAgent[], repo: string): PeerLinkState => ({ id: PEER_ID, name: "Laptop", connected: true,
     connectedAt: 1, lastOkAt: 1, coordinator: null, lastError: null, agents, questions: [],
     repos: [{ registryName: repo, displayName: repo, remoteUrl: null, relPath: null }] });
@@ -2889,7 +2889,7 @@ describe("a long chain of hidden coordinators costs linear work, and none with F
     repos: [{ registryName: "zeta", displayName: "zeta", remoteUrl: null, relPath: null }],
     agents: chain().map(({ id, manager, coordinator }, i) => ({ id, nickname: null, repoName: "zeta", repoRegistryName: "zeta",
       repoPath: "/r/zeta", state: "running", agentType: coordinator ? REPO_COORDINATOR_TYPE : "worker", manager, createdEpoch: i,
-      model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } })),
+      model: null, icon: "⚙", summary: "", sandbox: "disabled" as const })),
   }];
   type Internals = { peerRepos: Map<string, { nodes: { relation: import("./agent-forest").ManagerRelation }[] }> };
 

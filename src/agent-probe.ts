@@ -10,6 +10,7 @@ import {
   isPidAliveCtx, isPidAliveSinceCtx, pidAliveSincePrecheck, pidStartAllows, readCachedProcessStart, type Agent,
 } from "./agents";
 import type { WorktreeCleanliness } from "./git-status";
+import type { PathsConfig } from "./sandbox";
 
 /** Whether each of an agent's processes is alive: the info panel's green or red lights. */
 export interface ProcessLights {
@@ -43,10 +44,17 @@ export interface GitStatusProbe {
   commits: number | null;
 }
 
-/** An `agent-probe` reply: the lights and the Git Status line its machine computed. */
+/** An `agent-probe` reply: the lights, the Git Status line and the path lists its machine computed. */
 export interface AgentProbe {
   lights: ProbeLights;
   git: GitStatusProbe;
+  /**
+   * The info panel's three path lists: from the host's reader, the agent's
+   * resolved `meta.paths` (`resolvePathsConfig`); as the reply carries them,
+   * cut to what the panel's `Paths ro:`, `Paths rw:` and `Paths deny:` lines
+   * can show (`pathsProjection`).
+   */
+  paths: PathsConfig;
 }
 
 /** The longest HEAD hash an `agent-probe` reply may carry: a SHA-256 object name in full. */

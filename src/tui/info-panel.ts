@@ -90,15 +90,16 @@ export class InfoPanelComponent implements Component {
    * The selected remote row (SPEC §20.5): a remote agent or a remote-only repo header.
    * The dashboard's selection sync sets it, and
    * clears it on any local or empty selection. It is never an `Agent`: a
-   * remote agent's lights and Git Status come from `remoteProbe`, its
-   * Sandbox and Paths from the row.
+   * remote agent's lights, Git Status and Paths come from `remoteProbe`,
+   * its Sandbox from the row.
    */
   remote: RemoteEntry | null = null;
   /**
-   * The selected remote agent's lights and Git Status from its machine's
-   * last `agent-probe` answer (SPEC §20.5). Null, every light grey, before
-   * the first answer and after a failed probe. The dashboard resets it on
-   * every selection change, as it resets the local git fields.
+   * The selected remote agent's lights, Git Status and path lists from its
+   * machine's last `agent-probe` answer (SPEC §20.5). Null, every light grey
+   * and `Paths: unknown`, before the first answer and after a failed probe.
+   * The dashboard resets it on every selection change, as it resets the
+   * local git fields.
    */
   remoteProbe: AgentProbe | null = null;
   isSystemCoordinatorSelected = false;
@@ -210,9 +211,11 @@ export class InfoPanelComponent implements Component {
   /**
    * The Sandbox and Paths lines, local and remote: the sandbox text, then
    * one compact line per non-empty path list, or one line stating the
-   * deny-by-default meaning when all three are empty.
+   * deny-by-default meaning when all three are empty. Null paths are a
+   * remote agent's before its first probe answers and after a failed one:
+   * one `Paths: unknown` line, the value grey like an unknown light.
    */
-  private renderPolicy(sandbox: string, paths: PathsConfig, width: number): string[] {
+  private renderPolicy(sandbox: string, paths: PathsConfig | null, width: number): string[] {
     // Keep the explicit sandbox state in the width-safe detail panel rather
     // than the tightly packed sidebar row.
     const policy = [truncateToWidth(`${DIM}Sandbox:${RESET} ${sandbox}`, width, "")];
@@ -220,7 +223,9 @@ export class InfoPanelComponent implements Component {
     // shown compact on one truncated line so the operator sees an agent's
     // fenced paths without leaving the dashboard; `ib info <id>` prints the
     // full untruncated lists.
-    if (paths.allowRead.length + paths.allowWrite.length + paths.deny.length > 0) {
+    if (paths === null) {
+      policy.push(truncateToWidth(`${DIM}Paths:${RESET} ${DIM_GRAY}unknown${RESET}`, width, ""));
+    } else if (paths.allowRead.length + paths.allowWrite.length + paths.deny.length > 0) {
       const summarizePaths = (label: string, entries: string[]): void => {
         if (entries.length === 0) return;
         policy.push(truncateToWidth(`${DIM}${label}:${RESET} ${entries.join(", ")}`, width, ""));
@@ -322,8 +327,9 @@ export class InfoPanelComponent implements Component {
   /**
    * A selected remote row (SPEC §20.5), read-only. A remote agent shows
    * every field of the local agent panel (renderAgentFields) under a
-   * `Machine: <peer> · <link>` line: the lights and Git Status from
-   * `remoteProbe` (grey while it is null), Sandbox and Paths from the row.
+   * `Machine: <peer> · <link>` line: the lights, Git Status and Paths from
+   * `remoteProbe` (grey, and `Paths: unknown`, while it is null), Sandbox
+   * from the row.
    */
   private renderRemoteInfo(entry: RemoteEntry, width: number): string[] {
     const lines: string[] = [];
@@ -350,7 +356,7 @@ export class InfoPanelComponent implements Component {
         return this.renderAgentFields({
           status: lines,
           type: agent.agentType ?? "—",
-          policy: this.renderPolicy(agent.sandbox, agent.paths, width),
+          policy: this.renderPolicy(agent.sandbox, probe?.paths ?? null, width),
           // The address commands take: the peer's clean name, not the display
           // name its row key (peerEntryKey) and the Machine row use.
           fullId: fullyQualifiedAgentId(cleanPeerName({ id: entry.peerId, name: entry.peerName }), agent.repoRegistryName, agent.id),

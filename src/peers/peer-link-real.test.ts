@@ -34,7 +34,7 @@ import { makeSpawnResult } from "../test-utils";
 import { PeerService } from "./service";
 import { addPeer, readPeers, removePeer, shortPeerId } from "./store";
 
-const ALLOWED_KEYS = ["agentType", "createdEpoch", "icon", "id", "manager", "model", "nickname", "paths", "repoName", "repoPath", "repoRegistryName", "sandbox", "state", "summary"];
+const ALLOWED_KEYS = ["agentType", "createdEpoch", "icon", "id", "manager", "model", "nickname", "repoName", "repoPath", "repoRegistryName", "sandbox", "state", "summary"];
 
 const homes: string[] = [];
 const services: PeerService[] = [];
@@ -174,8 +174,8 @@ test("each side binds at boot and its poller fetches the other's snapshot, with 
   const seenByA = link(a)!.agents!;
   expect(seenByA).toEqual(toRemoteAgents(bAgents));
   expect(seenByA).toEqual([
-    { id: "agent-b1", nickname: "builder", repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: "claude:sonnet", icon: "◆", summary: "Builds the app", sandbox: "enabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } },
-    { id: "agent-b2", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: "agent-b1", createdEpoch: 1_700_000_060, model: "claude:sonnet", icon: "◆", summary: "Builds the app", sandbox: "enabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } },
+    { id: "agent-b1", nickname: "builder", repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: "claude:sonnet", icon: "◆", summary: "Builds the app", sandbox: "enabled" as const },
+    { id: "agent-b2", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: "agent-b1", createdEpoch: 1_700_000_060, model: "claude:sonnet", icon: "◆", summary: "Builds the app", sandbox: "enabled" as const },
   ]);
   for (const entry of seenByA) expect(Object.keys(entry).sort()).toEqual(ALLOWED_KEYS);
   // B sees A's agents without A's system coordinator.

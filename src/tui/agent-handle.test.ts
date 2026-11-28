@@ -20,7 +20,7 @@ function remoteRow(overrides: Partial<RemoteAgentEntry["remote"]> = {}): RemoteA
     kind: "remote-agent", peerId: "peer-b", peerName: "Laptop B", connector: "", linkStatus: "connected", orphaned: false,
     remote: {
       id: "worker-abc", nickname: null, repoName: "ItsyBitsy", repoRegistryName: "itsybitsy", repoPath: "/remote/itsybitsy",
-      state: "running", agentType: "worker", manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] },
+      state: "running", agentType: "worker", manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const,
       ...overrides,
     },
   };

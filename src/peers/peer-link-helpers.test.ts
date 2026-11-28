@@ -14,11 +14,14 @@ import {
   PEER_CLOSE,
   PEER_MAX_REPLY_BYTES,
   PEER_MAX_REQUEST_BYTES,
+  PEER_PATHS_MAX_CHARS,
+  PEER_PATHS_MAX_ENTRIES,
   PeerBusyReply,
   PeerErrorReply,
   PeerProtocolError,
   RightPaneReadSlots,
   decodeReply,
+  pathsProjection,
   requestAcknowledge,
   requestAgentDenials,
   requestAgentDiffText,
@@ -82,7 +85,10 @@ const SHORT = `first second ${"y".repeat(66)}…`;
 const DIAGNOSTIC = `first second ${"y".repeat(86)}…${"y".repeat(196)} end`;
 
 /** An `agent-probe` answer, as the host's reader gives it and the dialer reads it back. */
-const PROBE: AgentProbe = { lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "dirty", head: "0123abc", commits: 3 } };
+const PROBE: AgentProbe = {
+  lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "dirty", head: "0123abc", commits: 3 },
+  paths: { allowRead: ["/data"], allowWrite: [], deny: ["/secrets", "/keys"] },
+};
 
 describe("decodeReply", () => {
   const rules: ReplyRules<string> = {
@@ -925,7 +931,7 @@ describe("the agent-probe op's rules (SPEC §20.4 \"Agent probe\")", () => {
 
   test("the reply carries only the typed fields, and nulls a head or count the dialer would refuse", async () => {
     const answers: unknown[] = [
-      { ...PROBE, extra: "x", lights: { ...PROBE.lights, pid: 7 }, git: { ...PROBE.git, branch: "agent/worker" } },
+      { ...PROBE, extra: "x", lights: { ...PROBE.lights, pid: 7 }, git: { ...PROBE.git, branch: "agent/worker" }, paths: { ...PROBE.paths, rawAllow: ["/x"] } },
       { ...PROBE, git: { cleanliness: "clean", head: "zz", commits: -1 } },
       { ...PROBE, git: { cleanliness: "clean", head: "a".repeat(MAX_GIT_HEAD_CHARS + 1), commits: 1.5 } },
       { ...PROBE, git: { cleanliness: "clean", head: "", commits: Number.MAX_SAFE_INTEGER + 1 } },
@@ -935,7 +941,8 @@ describe("the agent-probe op's rules (SPEC §20.4 \"Agent probe\")", () => {
     const request = { op: "agent-probe", repo: "app", id: "worker" };
     expect(text(await rawRequest(side.a, request))).toBe(JSON.stringify({ op: "agent-probe", ...PROBE }));
     for (let i = 1; i < answers.length; i++) {
-      expect(JSON.parse(text(await rawRequest(side.a, request)))).toEqual({ op: "agent-probe", lights: PROBE.lights, git: { cleanliness: "clean", head: null, commits: null } });
+      expect(JSON.parse(text(await rawRequest(side.a, request))))
+        .toEqual({ op: "agent-probe", lights: PROBE.lights, git: { cleanliness: "clean", head: null, commits: null }, paths: PROBE.paths });
     }
     side.a.close(PEER_CLOSE.done, "done");
     await side.done;
@@ -947,8 +954,24 @@ describe("the agent-probe op's rules (SPEC §20.4 \"Agent probe\")", () => {
     const side = serve({ readProbe: async () => answers[next++] as AgentProbe });
     const request = { op: "agent-probe", repo: "app", id: "worker" };
     for (let i = 0; i < answers.length; i++) {
-      expect(JSON.parse(text(await rawRequest(side.a, request)))).toEqual({ op: "agent-probe", lights: { ...PROBE.lights, cli: null }, git: PROBE.git });
+      expect(JSON.parse(text(await rawRequest(side.a, request))))
+        .toEqual({ op: "agent-probe", lights: { ...PROBE.lights, cli: null }, git: PROBE.git, paths: PROBE.paths });
     }
+    side.a.close(PEER_CLOSE.done, "done");
+    await side.done;
+  });
+
+  test("the reply's path lists are the reader's as pathsProjection cuts them: the reader's whole lists never cross", async () => {
+    const huge = Array.from({ length: 20_000 }, (_, i) => `/p${i}`);
+    const lists = { allowRead: huge, allowWrite: [`/w\x1b[31m‮${"z".repeat(200_000)}`], deny: [] };
+    const side = serve({ readProbe: async () => ({ ...PROBE, paths: lists }) });
+    const reply = await rawRequest(side.a, { op: "agent-probe", repo: "app", id: "worker" });
+    expect(text(reply).length).toBeLessThan(10_000);
+    const sent = JSON.parse(text(reply)).paths;
+    expect(sent).toEqual(pathsProjection(lists));
+    expect(Object.keys(sent)).toEqual(["allowRead", "allowWrite", "deny"]);
+    expect(sent.allowRead.slice(0, 2)).toEqual(["/p0", "/p1"]);
+    expect(sent.allowWrite[0]).toStartWith("/w[31mzzz");
     side.a.close(PEER_CLOSE.done, "done");
     await side.done;
   });
@@ -957,63 +980,99 @@ describe("the agent-probe op's rules (SPEC §20.4 \"Agent probe\")", () => {
 describe("the agent-probe reply's parser", () => {
   const lights = PROBE.lights;
   const git = PROBE.git;
+  const paths = PROBE.paths;
   const probe = (reply: unknown) => requestAgentProbe(answeringOnce(reply), "app", "worker");
 
+  // Each case is a well-formed reply but for the one field it names.
   test.each([
-    ["the other op's", { op: "agent-status", lights, git }],
-    ["no lights", { op: "agent-probe", git }],
-    ["null lights", { op: "agent-probe", lights: null, git }],
-    ["lights as an array", { op: "agent-probe", lights: [true, false, true], git }],
-    ["a missing light", { op: "agent-probe", lights: { cli: true, watchdog: false }, git }],
-    ["a light that is a string", { op: "agent-probe", lights: { ...lights, cli: "true" }, git }],
-    ["a light that is a number", { op: "agent-probe", lights: { ...lights, tmux: 1 }, git }],
-    ["a null light", { op: "agent-probe", lights: { ...lights, watchdog: null }, git }],
-    ["no git", { op: "agent-probe", lights }],
-    ["null git", { op: "agent-probe", lights, git: null }],
-    ["git as an array", { op: "agent-probe", lights, git: ["dirty", "abc", 1] }],
-    ["no cleanliness", { op: "agent-probe", lights, git: { head: "abc", commits: 1 } }],
-    ["an unknown cleanliness", { op: "agent-probe", lights, git: { ...git, cleanliness: "unknown" } }],
-    ["a boolean cleanliness", { op: "agent-probe", lights, git: { ...git, cleanliness: true } }],
-    ["no head", { op: "agent-probe", lights, git: { cleanliness: "clean", commits: 1 } }],
-    ["a numeric head", { op: "agent-probe", lights, git: { ...git, head: 123 } }],
-    ["an empty head", { op: "agent-probe", lights, git: { ...git, head: "" } }],
-    ["a non-hex head", { op: "agent-probe", lights, git: { ...git, head: "abcxyz" } }],
-    ["a head with a line break", { op: "agent-probe", lights, git: { ...git, head: "abc\n" } }],
-    ["a head with an escape", { op: "agent-probe", lights, git: { ...git, head: "\x1b[2Jabc" } }],
-    ["an over-long head", { op: "agent-probe", lights, git: { ...git, head: "a".repeat(MAX_GIT_HEAD_CHARS + 1) } }],
-    ["no commits", { op: "agent-probe", lights, git: { cleanliness: "clean", head: "abc" } }],
-    ["negative commits", { op: "agent-probe", lights, git: { ...git, commits: -1 } }],
-    ["fractional commits", { op: "agent-probe", lights, git: { ...git, commits: 1.5 } }],
-    ["commits as a string", { op: "agent-probe", lights, git: { ...git, commits: "3" } }],
-    ["commits past the safe integers", { op: "agent-probe", lights, git: { ...git, commits: Number.MAX_SAFE_INTEGER + 1 } }],
+    ["the other op's", { op: "agent-status", lights, git, paths }],
+    ["no lights", { op: "agent-probe", git, paths }],
+    ["null lights", { op: "agent-probe", lights: null, git, paths }],
+    ["lights as an array", { op: "agent-probe", lights: [true, false, true], git, paths }],
+    ["a missing light", { op: "agent-probe", lights: { cli: true, watchdog: false }, git, paths }],
+    ["a light that is a string", { op: "agent-probe", lights: { ...lights, cli: "true" }, git, paths }],
+    ["a light that is a number", { op: "agent-probe", lights: { ...lights, tmux: 1 }, git, paths }],
+    ["a null light", { op: "agent-probe", lights: { ...lights, watchdog: null }, git, paths }],
+    ["no git", { op: "agent-probe", lights, paths }],
+    ["null git", { op: "agent-probe", lights, git: null, paths }],
+    ["git as an array", { op: "agent-probe", lights, git: ["dirty", "abc", 1], paths }],
+    ["no cleanliness", { op: "agent-probe", lights, git: { head: "abc", commits: 1 }, paths }],
+    ["an unknown cleanliness", { op: "agent-probe", lights, git: { ...git, cleanliness: "unknown" }, paths }],
+    ["a boolean cleanliness", { op: "agent-probe", lights, git: { ...git, cleanliness: true }, paths }],
+    ["no head", { op: "agent-probe", lights, git: { cleanliness: "clean", commits: 1 }, paths }],
+    ["a numeric head", { op: "agent-probe", lights, git: { ...git, head: 123 }, paths }],
+    ["an empty head", { op: "agent-probe", lights, git: { ...git, head: "" }, paths }],
+    ["a non-hex head", { op: "agent-probe", lights, git: { ...git, head: "abcxyz" }, paths }],
+    ["a head with a line break", { op: "agent-probe", lights, git: { ...git, head: "abc\n" }, paths }],
+    ["a head with an escape", { op: "agent-probe", lights, git: { ...git, head: "\x1b[2Jabc" }, paths }],
+    ["an over-long head", { op: "agent-probe", lights, git: { ...git, head: "a".repeat(MAX_GIT_HEAD_CHARS + 1) }, paths }],
+    ["no commits", { op: "agent-probe", lights, git: { cleanliness: "clean", head: "abc" }, paths }],
+    ["negative commits", { op: "agent-probe", lights, git: { ...git, commits: -1 }, paths }],
+    ["fractional commits", { op: "agent-probe", lights, git: { ...git, commits: 1.5 }, paths }],
+    ["commits as a string", { op: "agent-probe", lights, git: { ...git, commits: "3" }, paths }],
+    ["commits past the safe integers", { op: "agent-probe", lights, git: { ...git, commits: Number.MAX_SAFE_INTEGER + 1 }, paths }],
+    ["no paths", { op: "agent-probe", lights, git }],
+    ["null paths", { op: "agent-probe", lights, git, paths: null }],
+    ["paths as a string", { op: "agent-probe", lights, git, paths: "/a" }],
+    ["paths as an array", { op: "agent-probe", lights, git, paths: [["/a"], [], []] }],
+    ["empty paths", { op: "agent-probe", lights, git, paths: {} }],
+    ["a missing path list", { op: "agent-probe", lights, git, paths: { allowRead: [], allowWrite: [] } }],
+    ["a null path list", { op: "agent-probe", lights, git, paths: { ...paths, deny: null } }],
+    ["a path list that is a string", { op: "agent-probe", lights, git, paths: { ...paths, allowRead: "/a" } }],
+    ["a path list that is an object", { op: "agent-probe", lights, git, paths: { ...paths, allowWrite: { 0: "/a" } } }],
+    ["a numeric path", { op: "agent-probe", lights, git, paths: { ...paths, allowRead: [1] } }],
+    ["a null path", { op: "agent-probe", lights, git, paths: { ...paths, allowWrite: [null] } }],
+    ["a nested path list", { op: "agent-probe", lights, git, paths: { ...paths, deny: [["/a"]] } }],
   ])("a reply with %s is malformed", async (_name, reply) => {
     const err = await probe(reply).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(PeerProtocolError);
     expect(err).toHaveProperty("message", "malformed agent-probe reply");
   });
 
-  test("a well-formed reply is read; every field may be null but the lights, and extra keys are dropped at every level", async () => {
+  test("a well-formed reply is read; every field may be null but the lights and paths, and extra keys are dropped at every level", async () => {
     expect(await probe({ op: "agent-probe", ...PROBE })).toEqual(PROBE);
     const unknown = { cleanliness: null, head: null, commits: null };
-    expect(await probe({ op: "agent-probe", lights, git: unknown })).toEqual({ lights, git: unknown });
+    expect(await probe({ op: "agent-probe", lights, git: unknown, paths })).toEqual({ lights, git: unknown, paths });
     const fullHash = "AbCdEf0123456789".repeat(MAX_GIT_HEAD_CHARS / 16);
-    expect(await probe({ op: "agent-probe", lights, git: { cleanliness: "clean", head: fullHash, commits: 0 } }))
-      .toEqual({ lights, git: { cleanliness: "clean", head: fullHash, commits: 0 } });
+    expect(await probe({ op: "agent-probe", lights, git: { cleanliness: "clean", head: fullHash, commits: 0 }, paths }))
+      .toEqual({ lights, git: { cleanliness: "clean", head: fullHash, commits: 0 }, paths });
+    const none = { allowRead: [], allowWrite: [], deny: [] };
+    expect(await probe({ op: "agent-probe", lights, git, paths: none })).toEqual({ lights, git, paths: none });
     // Raw JSON, so `__proto__` arrives as a key of its own.
     const hostile = '{"op":"agent-probe","path":"/etc/passwd","lights":{"cli":true,"watchdog":false,"tmux":true,"pid":4242,"constructor":"x"},'
-      + '"git":{"cleanliness":"dirty","head":"0123abc","commits":3,"files":["secret.txt"],"__proto__":{"polluted":true}}}';
+      + '"git":{"cleanliness":"dirty","head":"0123abc","commits":3,"files":["secret.txt"],"__proto__":{"polluted":true}},'
+      + '"paths":{"allowRead":["/data"],"allowWrite":[],"deny":["/secrets","/keys"],"rawAllow":["/etc"],"__proto__":{"polluted":true}}}';
     const read = await probe(hostile);
     expect(read).toEqual(PROBE);
-    expect(Object.keys(read)).toEqual(["lights", "git"]);
+    expect(Object.keys(read)).toEqual(["lights", "git", "paths"]);
     expect(Object.keys(read.lights)).toEqual(["cli", "watchdog", "tmux"]);
     expect(Object.keys(read.git)).toEqual(["cleanliness", "head", "commits"]);
+    expect(Object.keys(read.paths)).toEqual(["allowRead", "allowWrite", "deny"]);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+  });
+
+  test("the received lists are cleaned and cut again: a hostile reply far over the caps comes back as the panel shows it", async () => {
+    const huge = Array.from({ length: 20_000 }, (_, i) => `/p${i}`);
+    const sent = { allowRead: huge, allowWrite: [`​${"z".repeat(200_000)}`], deny: huge.map((p) => `‮${p}\x1b[2J`) };
+    const read = await probe({ op: "agent-probe", lights, git, paths: sent });
+    expect(read.paths).toEqual(pathsProjection(sent));
+    for (const list of Object.values(read.paths)) {
+      expect(list.length).toBeLessThanOrEqual(PEER_PATHS_MAX_ENTRIES);
+      expect(Array.from(list.join(", ")).length).toBeLessThanOrEqual(PEER_PATHS_MAX_CHARS);
+      for (const item of list) expect(item).not.toMatch(/[\p{Cc}\p{Cf}]/u);
+    }
+    expect(read.paths.allowRead.slice(0, 3)).toEqual(["/p0", "/p1", "/p2"]);
+    expect(read.paths.allowWrite[0]).toStartWith("zzz");
+    expect(read.paths.deny.slice(0, 2)).toEqual(["/p0[2J", "/p1[2J"]);
+    expect(read.lights).toEqual(lights);
+    expect(read.git).toEqual(git);
   });
 
   test("the CLI light alone may be null: unknown, when its machine could not read the CLI's start time in time", async () => {
     const unknownCli = { ...lights, cli: null };
-    expect(await probe({ op: "agent-probe", lights: unknownCli, git })).toEqual({ lights: unknownCli, git });
+    expect(await probe({ op: "agent-probe", lights: unknownCli, git, paths })).toEqual({ lights: unknownCli, git, paths });
     for (const bad of [{ ...lights, tmux: null }, { ...lights, cli: null, watchdog: null }, { ...lights, cli: "null" }, { ...lights, cli: 0 }]) {
-      const err = await probe({ op: "agent-probe", lights: bad, git }).catch((e: unknown) => e);
+      const err = await probe({ op: "agent-probe", lights: bad, git, paths }).catch((e: unknown) => e);
       expect(err).toHaveProperty("message", "malformed agent-probe reply");
     }
   });

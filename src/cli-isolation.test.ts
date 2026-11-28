@@ -313,7 +313,24 @@ describe("CLI routing cannot reach a live agent", () => {
 
   const deniedProcessProbe = { pid: 500, parents: [], identityCurrent: false, denyProcessProbe: true };
 
-  test("sandboxed new-agent reaches its watchdog when Seatbelt denies realpath of the registered root and ps", async () => {
+  test.each(["directory", "file"])("sandboxed new-agent reaches its watchdog when Seatbelt denies realpath of the registered root and ps (parent .git %s)", async (parentGit) => {
+    if (parentGit === "file") {
+      // Replace the standard fixture's stub with Git's actual separate admin
+      // directory and reciprocal pointers. Git also uses this layout for submodules.
+      await rm(join(repo, ".git"), { recursive: true });
+      await rm(join(caller.sessionCwd, ".git"));
+      const runGit = (...args: string[]) => {
+        const result = Bun.spawnSync(["git", ...args], {
+          cwd: repo, env: { PATH: process.env.PATH, HOME: cli.home, GIT_CONFIG_NOSYSTEM: "1" },
+          stdout: "pipe", stderr: "pipe",
+        });
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+      };
+      runGit("init", "-q", "--separate-git-dir", join(cli.root, "git-admin"));
+      runGit("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture");
+      runGit("worktree", "add", "--detach", caller.sessionCwd);
+      expect((await stat(join(repo, ".git"))).isFile()).toBe(true);
+    }
     // A readable unrelated record would make the old caller lookup invoke ps
     // after it dropped the inaccessible registered root.
     const other = await cli.addRepo("other-repo");

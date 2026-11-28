@@ -1122,9 +1122,12 @@ tmux-socket access from the requester.
   canonical checkout's repo prefix against the account registry by path or
   verify a registered alias by directory identity.
   The CLI requires matching worktree metadata and Git's reciprocal pointers.
-  A conflicting launch directory hint fails verification. From an apparent
-  worktree checkout with failed Git or registration proof, the client requires
-  independently verified process ancestry and refuses hint-only attribution.
+  The parent `.git` can be a directory or a Gitfile pointing to a separate
+  Git directory, as in a submodule. If the CLI recovers the registered root
+  after a `realpath` denial, a conflicting launch directory hint fails
+  verification. From an apparent worktree checkout with failed worktree proof,
+  the client requires independently verified process ancestry. Shared
+  checkouts and scratch directories retain the existing session fallback.
   The client then checks `hasLiveWatchdog(agentDir)` (a fresh `meta.transient.json` heartbeat,
   under 15s old, with a live `watchdog_pid`) and, if the watchdog is not live,
   FAILS AT ONCE with a clear message instead of waiting. Otherwise it writes the

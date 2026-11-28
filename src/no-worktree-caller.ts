@@ -303,7 +303,9 @@ export async function resolveNoWorktreeCaller(
     : await registeredRoots(deps.registryHome ?? userInfo().homedir, strict,
       deps.includeVerifiedWorktree ? worktreeRoot : undefined);
   if (canonicalCwd && worktreeRoot) {
-    const worktree = await verifiedWorktreeRecord(canonicalCwd, deniedWorktreeRoot ? [deniedWorktreeRoot] : roots);
+    const worktree = await verifiedWorktreeRecord(
+      canonicalCwd, deniedWorktreeRoot ? [deniedWorktreeRoot] : roots, deps.includeVerifiedWorktree,
+    );
     if (worktree) {
       if (deniedWorktreeRoot && deps.worktreeLaunchDir !== undefined && deps.worktreeLaunchDir !== worktree.agentDir) {
         throw new Error("Cannot verify worktree caller: checkout conflicts with the agent launch directory");

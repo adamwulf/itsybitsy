@@ -28,6 +28,7 @@ import {
   type PeerResponderDeps,
 } from "./peer-link";
 import { encodeFrameHeader } from "./send-frame";
+import { catchDefaultDeadline } from "./test-default-deadline";
 import { createFakeClock, createMemoryLink, type MemoryConnection } from "./test-pair-transport";
 import { IDLE_TIMEOUT_MS } from "./transfer-limits";
 import { stagingArea, sweepDiffCopies } from "./transfer-owner";
@@ -466,14 +467,28 @@ describe("the manager base (O) over real git repos", () => {
     } finally { await side.close(); }
   });
 
-  test("without a deadline timer in its bounds, the host deadline is a real one of deadlineMs", async () => {
-    const { spawn, procs } = standIn("merge-base", ["sleep", "60"]);
-    const side = serve(capturing(agents, bounded(spawn)));
+  test("without a deadline timer in its bounds, the host deadline is a setTimeout of deadlineMs, cleared once the capture is refused", async () => {
+    // merge-base, the main base's first command, hangs until the test fires the deadline.
+    const { spawn, spawned, procs } = standIn("merge-base", ["sleep", "60"]);
+    // A length nothing else in the test arms.
+    const deadlineMs = 4321;
+    const side = serve(capturing(agents, bounded(spawn, undefined, deadlineMs)));
+    const timeouts = catchDefaultDeadline(deadlineMs);
     try {
-      expect(decode(await rawRequest(side.a, { op: "agent-diff", repo: "app", id: "worker", base: "main" })))
-        .toEqual({ op: "error", reason: "Agent diff took longer than 0.3 s" });
-      expect(procs.every(proc => proc.signalCode === "SIGKILL")).toBe(true);
-    } finally { await side.close(); }
+      const reply = rawRequest(side.a, { op: "agent-diff", repo: "app", id: "worker", base: "main" });
+      await waitFor(() => procs.length === 1, { message: "the stand-in git merge-base" });
+      // Armed once, with the bounds' deadlineMs, before the capture's first git.
+      expect(timeouts.caught.map(t => [t.fired, t.cleared])).toEqual([[false, false]]);
+      timeouts.fire();
+      expect(decode(await reply)).toEqual({ op: "error", reason: "Agent diff took longer than 4.321 s" });
+      expect(procs[0]!.signalCode).toBe("SIGKILL");
+      expect(spawned).toEqual(["merge-base"]);
+      // The capture's finally cleared it.
+      expect(timeouts.caught.map(t => [t.fired, t.cleared])).toEqual([[true, true]]);
+    } finally {
+      timeouts.restore();
+      await side.close();
+    }
   });
 
   test("the default deadline is under the dialer's 60 s wait for the reply's first bytes", () => {

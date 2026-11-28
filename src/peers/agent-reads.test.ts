@@ -34,6 +34,7 @@ import {
   PEER_CLOSE, PEER_MAX_REPLY_BYTES, PEER_TEXT_CUT_LINE, PeerErrorReply, requestAgentDenials, requestAgentDiffText,
   requestAgentLog, requestAgentProbe, requestAgentStatus, RightPaneReadSlots, serveTrustedConnection, toRemoteAgents, type PeerResponderDeps,
 } from "./peer-link";
+import { catchDefaultDeadline } from "./test-default-deadline";
 import { createFakeClock, createMemoryLink, type MemoryConnection } from "./test-pair-transport";
 
 const ID_A = "a1".repeat(32);
@@ -309,14 +310,28 @@ describe("DIFF and STATUS over real git repos", () => {
       } finally { await side.close(); }
     });
 
-  test("without a deadline timer in its bounds, the host deadline is a real one of deadlineMs", async () => {
-    // merge-base, the first command, hangs: the refusal is the deadline's however late the read starts.
-    const { spawn, procs } = standIn("merge-base", ["sleep", "60"]);
-    const side = serve(boundedReaders({ deadlineMs: 300, maxBytes: PEER_MAX_REPLY_BYTES, spawn }));
+  test("without a deadline timer in its bounds, the host deadline is a setTimeout of deadlineMs, cleared once the read is refused", async () => {
+    // merge-base, the first command, hangs until the test fires the deadline.
+    const { spawn, spawned, procs } = standIn("merge-base", ["sleep", "60"]);
+    // A length nothing else in the test arms.
+    const deadlineMs = 4321;
+    const side = serve(boundedReaders({ deadlineMs, maxBytes: PEER_MAX_REPLY_BYTES, spawn }));
+    const timeouts = catchDefaultDeadline(deadlineMs);
     try {
-      expect(decode(await rawRequest(side.a, { op: "agent-diff-text", repo: "app", id: "worker" }))).toEqual({ op: "error", reason: "Agent diff took longer than 0.3 s" });
-      expect(procs.every(proc => proc.signalCode === "SIGKILL")).toBe(true);
-    } finally { await side.close(); }
+      const reply = rawRequest(side.a, { op: "agent-diff-text", repo: "app", id: "worker" });
+      await waitFor(() => procs.length === 1, { message: "the stand-in git merge-base" });
+      // Armed once, with the bounds' deadlineMs, before the read's first git.
+      expect(timeouts.caught.map(t => [t.fired, t.cleared])).toEqual([[false, false]]);
+      timeouts.fire();
+      expect(decode(await reply)).toEqual({ op: "error", reason: "Agent diff took longer than 4.321 s" });
+      expect(procs[0]!.signalCode).toBe("SIGKILL");
+      expect(spawned.map(cmd => cmd[3])).toEqual(["merge-base"]);
+      // The read's finally cleared it.
+      expect(timeouts.caught.map(t => [t.fired, t.cleared])).toEqual([[true, true]]);
+    } finally {
+      timeouts.restore();
+      await side.close();
+    }
   });
 
   test("a DIFF read refused at the host deadline frees its slot: the peer's next read is admitted and runs git again", async () => {
@@ -884,6 +899,9 @@ describe("agent-probe over real git repos", () => {
       if (cmd[0] === "ps") return Bun.spawn(["echo", lstart(EPOCH)], { stdout: "pipe", stderr: "pipe", ...opts }) as SpawnResult;
       return realGit(cmd, opts);
     };
+    // A real deadline, which cannot race: only it ends the held `git status`,
+    // so the lights (and any ps) come after it, and whichever real gits it
+    // cuts short, the CLI light and the ps list asserted are the same.
     const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, deadlineMs: 300, spawn }));
     try {
       expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBeNull();

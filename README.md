@@ -192,7 +192,7 @@ Press `N` to give a remote agent a nickname (empty clears it), `!` to force-kill
 
 From a human terminal outside tmux, `ib merge`, `ib retire`, `ib resume` and `ib rehire` accept `<machine>/<agent>` or `<machine>/<repo>/<agent>`. After retirement the row disappears. Run `ib rehire <machine>/<agent>` to restore it from the receiving machine’s archive. Both machines need a connected `ib watch`. A merge waits up to two minutes and the other commands wait up to 30 seconds. If the outcome is unknown, check the receiving machine before trying again.
 
-To inspect a remote agent’s changes in your configured `externalDiffTool`, select its row in `ib watch` and press `o`. Register the repo under the same name on both machines and fetch or pull if your copy lacks the remote merge base. The tool opens in a temporary local checkout and shows committed and uncommitted tracked changes, including binary changes. The patch limit is 64 MiB.
+To inspect a remote agent’s changes in your configured `externalDiffTool`, select its row in `ib watch` and press `o`, or `O` to diff it against its manager’s branch as you would a local agent. Register the repo under the same name on both machines and fetch or pull if your copy lacks the remote merge base. The tool opens in a temporary local checkout and shows committed and uncommitted tracked changes, including binary changes. For `O` that checkout also has the manager’s branch, `agent/<manager>`, as it stands on the remote machine, even when its newest commits exist only there. Each patch is limited to 64 MiB, and the remote machine stops preparing a diff after 50 seconds. While its reads are busy it answers `busy, try again`.
 
 ### Remote terminals on paired machines
 

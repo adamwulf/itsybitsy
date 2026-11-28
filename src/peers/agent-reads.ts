@@ -159,7 +159,7 @@ export interface GitReadBounds {
 export type DeadlineTimer = (ms: number, fire: () => void) => () => void;
 
 /** The deadline every read uses outside tests: a `setTimeout`. */
-export const realDeadlineTimer: DeadlineTimer = (ms, fire) => {
+const realDeadlineTimer: DeadlineTimer = (ms, fire) => {
   const timer = setTimeout(fire, ms);
   return () => clearTimeout(timer);
 };

@@ -69,7 +69,7 @@ function processIdentityCurrent(pid: number, epoch: number | undefined): boolean
 
 /** The launch environment identifies one registered agent directory across all CLIs.
  * Older launches may have only their CLI's own session ID. */
-export function matchesLiveLaunch(caller: NoWorktreeCaller): boolean {
+export function matchesLiveLaunch(caller: Pick<NoWorktreeCaller, "agentDir" | "meta">): boolean {
   const { IB_AGENT_DIR, CODEX_THREAD_ID, CLAUDE_SESSION_ID } = process.env;
   const { meta } = caller;
   if (IB_AGENT_DIR !== undefined) {

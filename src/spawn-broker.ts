@@ -426,6 +426,7 @@ export async function resolveRoutedCaller(
 // ── Server (runs in the unsandboxed watchdog) ────────────────────────────────
 
 export interface SpawnServerDeps {
+  listAgents?: typeof import("./list-command").listAgents;
   /** In-flight transfer jobs owned by this watchdog, keyed by agent directory. */
   transferSignal?: AbortSignal;
   transferJobs?: Map<string, Promise<void>>;
@@ -507,14 +508,15 @@ function clip(text: string): string {
   return text.length > SPAWN_MAX_OUTPUT_CHARS ? `${text.slice(0, SPAWN_MAX_OUTPUT_CHARS)}\n…(truncated)` : text;
 }
 
-async function writeResult(agentDir: string, id: string, result: IbCommandResult, signal?: AbortSignal): Promise<void> {
+async function writeResult(agentDir: string, id: string, result: IbCommandResult, signal?: AbortSignal, fullListing = false): Promise<void> {
   const payload: SpawnResult = {
     v: 1,
     id,
     ok: result.ok,
     exitCode: result.exitCode,
-    stdout: clip(result.stdout),
-    stderr: clip(result.stderr),
+    // A list is the requested data. Clipping it can break JSON mid-record.
+    stdout: fullListing ? result.stdout : clip(result.stdout),
+    stderr: fullListing ? result.stderr : clip(result.stderr),
   };
   signal?.throwIfAborted();
   const dir = await openBrokerResults(agentDir, true);
@@ -655,15 +657,15 @@ export async function processSpawnRequests(
     } finally { await rm(claimed, { force: true }); }
     handled++;
 
+    const named = requestOp(text);
     async function dispatch() {
       let result: IbCommandResult;
       try { result = await handleOneRequest(agentId, repoPath, agentDir, id, text, deps, createdMs); }
       catch (err) { result = brokerFail(`Error: spawn failed: ${err instanceof Error ? err.message : String(err)}`); }
-      try { await writeResult(agentDir, id, result, deps.transferSignal); }
+      try { await writeResult(agentDir, id, result, deps.transferSignal, named.present && named.op === "list"); }
       catch { /* The client deadline handles an unavailable result channel. */ }
     }
     const jobs = deps.transferJobs;
-    const named = jobs && requestOp(text);
     if (deps.transferSignal?.aborted) break;
     if (jobs && named?.present && (named.op === "remote-send" || named.op === "local-attachment-send")) {
       if (jobs.has(agentDir)) await writeResult(agentDir, id, brokerFail("busy, try again"), deps.transferSignal);
@@ -675,9 +677,8 @@ export async function processSpawnRequests(
 
 /**
  * Establish WHO a request is from. Identity comes from the agent's own record,
- * never from the request. Enabled agents must match their seal. A spawn from
- * an explicitly sandbox-disabled agent may have no seal (Codex still needs
- * the broker under its native sandbox). `verb` names the action ("spawn", ...).
+ * never from the request. Enabled agents must match their seal. An explicitly
+ * sandbox-disabled agent may have no seal for a spawn, list or remote send.
  */
 export async function verifyBrokerRequester(
   agentId: string,
@@ -708,15 +709,14 @@ export async function verifyBrokerRequester(
   }
   // Disabled agents deliberately have no seal. Like resume, accept only a
   // genuine missing-record result in that mode; mismatches, corruption and
-  // read failures still fail closed. Other broker operations keep their
-  // existing seal requirement (disabled callers use their direct paths).
-  const unsealedDisabledSpawn = verb === "spawn"
+  // read failures still fail closed.
+  const unsealedDisabledRequest = (verb === "spawn" || verb === "list")
     && meta.sandbox?.enabled === false
     && !verification.ok
     && verification.field === "(missing)";
   const unsealedDisabledSend = verb === "send remotely" && meta.worktree === true
     && meta.sandbox?.enabled === false && !verification.ok && verification.field === "(missing)";
-  if (!verification.ok && !unsealedDisabledSpawn && !unsealedDisabledSend) {
+  if (!verification.ok && !unsealedDisabledRequest && !unsealedDisabledSend) {
     return {
       ok: false,
       result: brokerFail(
@@ -741,9 +741,8 @@ export async function verifyBrokerRequester(
 
 /**
  * The `op` field of a request. A request that names an `op` is not a spawn:
- * `"ask"` is a question (ask-broker.ts), `"send"` is a message (send-broker.ts),
- * and every other value is left to the lifecycle broker (lifecycle-broker.ts),
- * which refuses the ones it does not know.
+ * list, ask and send requests have dedicated handlers. The lifecycle broker
+ * receives the remaining operations and refuses the ones it does not know.
  */
 function requestOp(text: string): { present: false } | { present: true; op: unknown } {
   try {
@@ -767,6 +766,10 @@ async function handleOneRequest(
   const named = requestOp(text);
   if (named.present) {
     // Lazy imports: these modules import this one.
+    if (named.op === "list") {
+      const { handleListRequest } = await import("./list-broker");
+      return handleListRequest({ agentId, repoPath, agentDir, id, text }, deps);
+    }
     if (named.op === "ask") {
       const { handleAskRequest } = await import("./ask-broker");
       return handleAskRequest({ agentId, repoPath, agentDir, id, text }, deps);

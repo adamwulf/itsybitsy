@@ -860,12 +860,13 @@ Required in the baseline:
   `--add-dir`). The exact same lesson transfers 1:1 to seatbelt. (This is the
   second lesson in the codex-roots code; the plan previously used it only for the
   gitdir computation.)
-- **`ib list`/`ib look`** read every registered repo's `.itsybitsy/agents/*/meta.json`
-  (cross-repo reads). Decision: allow-read those trees in the `_all.md` baseline,
-  or accept `ib list` degrading inside sandboxed agents. (Recommend read-allow.)
-  `ib send` resolves its target with the same cross-repo read; for a sandboxed
-  worktree agent it now goes through the watchdog instead (§4C.9). `ib list` and
-  `ib look` are unchanged.
+- **`ib list` / `ib ls`** use the worktree agent's own watchdog for cross-repo
+  reads. A list request carries only the manager address and display flags.
+  The watchdog verifies its requester, resolves the manager, and reads the
+  registered agent trees with reaping disabled (SPEC.md §9.3). As with the
+  other broker operations, the queue requires the real agent directories
+  created by `ib`. The watchdog refuses symlinks in the result path. `ib look`
+  still uses direct reads. Sandboxed sends use their own broker (§4C.9).
 - **`ib new-agent` from a sandboxed manager** needs parent-repo `.itsybitsy/`
   mkdir + `.claude/settings.local.json` write — exactly what
   `deriveCodexParentRepoRoots` grants codex today (`ib-commands.ts:4708-4724`).

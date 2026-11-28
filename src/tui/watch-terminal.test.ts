@@ -9,7 +9,8 @@ class RecordingOutput implements TerminalOutput {
   calls: string[] = [];
   writeFrame(data: string): void { this.calls.push(`frame ${JSON.stringify(data)}`); }
   writeControl(data: string): void { this.calls.push(`control ${JSON.stringify(data)}`); }
-  beginShutdown(): void { this.calls.push("shutdown"); }
+  drainForExit(): void { this.calls.push("drain"); }
+  atExitDrain(fn: () => void): void { fn(); }
   setRedrawHandler(): void {}
 }
 

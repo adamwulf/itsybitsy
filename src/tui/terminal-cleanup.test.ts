@@ -8,14 +8,16 @@ for (const termination of ["SIGTERM", "SIGHUP", "SIGINT", "normal", "graceful"] 
     // Wired as launchDashboard wires it; stdout is a pipe here, so the output
     // is the process.stdout fallback (terminal-writer.ts).
     const script = `
-      import { openTerminalOutput } from ${JSON.stringify(`${import.meta.dir}/terminal-writer.ts`)};
+      import { installExitDrain, openTerminalOutput } from ${JSON.stringify(`${import.meta.dir}/terminal-writer.ts`)};
       import { WatchTerminal } from ${JSON.stringify(`${import.meta.dir}/watch-terminal.ts`)};
       import { TypePickerKeyboard } from ${JSON.stringify(`${import.meta.dir}/type-picker-keyboard.ts`)};
       import { installTerminalCleanup } from ${JSON.stringify(`${import.meta.dir}/terminal-cleanup.ts`)};
-      const terminal = new WatchTerminal(openTerminalOutput());
+      const output = openTerminalOutput();
+      const terminal = new WatchTerminal(output);
       let focused = false;
       const keyboard = new TypePickerKeyboard(terminal.controlView(), () => focused);
       const cleanup = installTerminalCleanup(() => { keyboard.stop(); terminal.stop(); });
+      installExitDrain(output);
       terminal.start(data => keyboard.handleInput(data, input => {
         if (input === "t") focused = true;
         if (input === "n") process.exit(0);

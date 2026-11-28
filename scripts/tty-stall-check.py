@@ -7,11 +7,11 @@ renderer measured (how late its 1 s timer ran, the writer's watch.log lines)
 and what came through the pty (when the full redraw arrived after the stall).
 --stall 0 is the throughput run: the reader never stops. A stall that lasts
 past the end of the run (say --stop-at 4 --stall 5 --duration 6) checks the
-exit instead: the 1 s exit wait runs out and the restores wait for the
-reader. In --mode writer it exits 1 when the timer ran more than 50 ms late,
-when a --stall 0 run saw a stall, when the restore marker (a control write
-after the exit wait) never arrived, or when the full redraw or the final
-frame never arrived.
+exit instead: the exit drain's 1 s wait runs out and the restores wait for
+the reader. In --mode writer it exits 1 when the timer ran more than 50 ms
+late, when a --stall 0 run saw a stall, when the restore marker (a control
+write queued before the exit drain) never arrived, or when the full redraw
+or the final frame never arrived.
 
     python3 -I scripts/tty-stall-check.py [--stall 10] [--stop-at 3]
         [--duration 16] [--mode writer|stdout]
@@ -117,7 +117,7 @@ def main() -> int:
     print(f"pty: {received} bytes received ({received / 1024 / max(total, 0.001):.1f} KB/s over the run)")
     marker = stream.find(RESTORE_MARKER)
     if marker >= 0:
-        print(f"restore marker (a control write after the exit wait) arrived at +{arrival(marker):.2f} s")
+        print(f"restore marker (a control write queued before the exit drain) arrived at +{arrival(marker):.2f} s")
     else:
         print("restore marker: MISSING")
     if results["mode"] == "writer":

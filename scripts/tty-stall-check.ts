@@ -90,11 +90,14 @@ setTimeout(() => {
   screen.final = true;
   tui.requestRender();
   process.nextTick(() => {
-    const flushStart = performance.now();
-    output.beginShutdown();
-    // Stands in for the restore sequences: it must reach the terminal even
-    // when the exit wait runs out (then it blocks until the reader is back).
+    // Stands in for the restore sequences: queued like them, it must reach
+    // the terminal even when the exit drain's wait runs out (then the drain
+    // blocks until the reader is back). The drain is ib watch's last step
+    // before exiting (installExitDrain); here it is called directly so its
+    // time can go in the results.
     output.writeControl(`\r\n${RESTORE_MARKER}\r\n`);
+    const flushStart = performance.now();
+    output.drainForExit();
     const exitFlushMs = Math.round(performance.now() - flushStart);
     const cpu = process.cpuUsage();
     const results = {

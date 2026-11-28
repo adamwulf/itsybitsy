@@ -1,6 +1,6 @@
 /**
- * `ib watch`'s terminal output, written without blocking until the exit
- * (SPEC §8.16).
+ * `ib watch`'s terminal output, written without blocking until the process
+ * exits (SPEC §8.16).
  *
  * In Bun, `process.stdout.write` on a TTY blocks the whole JS event loop once
  * the pty buffer is full. A terminal that stops reading (Ghostty while the
@@ -9,18 +9,24 @@
  * timer ran 384 s late and the peer link dropped. `Bun.stdout.writer()`
  * blocks the same way.
  *
- * So the dashboard writes to its own fd on `/dev/tty`, opened `O_NONBLOCK`.
- * fd 1 is never made non-blocking: its open file description is shared with
- * the user's shell, and `O_NONBLOCK` set there would outlive `ib watch` and
- * break the shell. Without a usable `/dev/tty` (stdout not a TTY, no
- * controlling terminal: tests, pipes) the output falls back to
+ * So the dashboard writes to its own fd, opened `O_NONBLOCK` on the device
+ * node of the terminal fd 1 is on. fd 1 itself is never made non-blocking:
+ * its open file description is shared with the user's shell, and
+ * `O_NONBLOCK` set there would outlive `ib watch` and break the shell. The
+ * node is found by matching fd 1's `st_rdev` in /dev, and the opened fd's
+ * `st_rdev` must match again. `/dev/tty` is not used: it is the controlling
+ * terminal, which need not be fd 1's (a launcher using openpty() without a
+ * new session), and fstat on a `/dev/tty` fd reports `/dev/tty`'s own device
+ * (2,0 on macOS), so it cannot be checked against fd 1. When stdout is not a
+ * TTY, or its node is not found or does not open, the output falls back to
  * `process.stdout.write`.
  *
  * The writer:
- * - never blocks while ib watch runs: a write the terminal cannot take now
- *   (EAGAIN, or a partial write) leaves its exact unwritten bytes queued, in
- *   order, and a retry is scheduled. Bytes are only ever trimmed off the head
- *   of the queue, so an escape sequence is never cut or reordered.
+ * - never blocks while ib watch runs, shutdown included: a write the
+ *   terminal cannot take now (EAGAIN, or a partial write) leaves its exact
+ *   unwritten bytes queued, in order, and a retry is scheduled. Bytes are
+ *   only ever trimmed off the head of the queue, so an escape sequence is
+ *   never cut or reordered.
  * - retries on the next event-loop turn while the terminal is taking bytes
  *   (it took some in the last SPIN_MS), and on a timer once it is not. A
  *   macOS pty takes at most 1 KB per write(2), and with output processing
@@ -37,20 +43,25 @@
  *   step with the screen.
  * - logs one watch.log line when a stall starts and one when it ends, with
  *   its length and the frames dropped. Single EAGAINs are not logged.
- * - on exit, beginShutdown() waits up to EXIT_FLUSH_MS for what is pending.
- *   If the terminal still has not taken it, the queued frames are dropped
- *   (the one write the terminal already took part of is finished, so no
- *   sequence is cut) and the control writes, then every later write, go out
- *   with a blocking write on fd 1: the exit waits for the terminal, as it
- *   did before. A lost restore is worse than a slow exit. The Kitty keyboard
- *   flags are a stack, so a lost pop leaves an entry pushed, the next
- *   `ib watch` pops only its own, and the shell then gets Ctrl-C as
- *   `\x1b[99;5u`. fd 1 is still blocking, and the pty keeps the order of
- *   writes across its fds, so these bytes land after what the `/dev/tty` fd
- *   wrote. A closed terminal fails such a write at once (EIO).
+ * - delivers the restores at exit. stop() and the quit path only queue them,
+ *   so the shutdown (peers, Telegram, the coordinator release, the [crash]
+ *   and [exit] records) never waits on the terminal. drainForExit(), from the
+ *   last "exit" listener (installExitDrain), waits up to EXIT_FLUSH_MS for the
+ *   queue without blocking. If the terminal still has not taken it, the
+ *   queued frames are dropped (one the terminal took part of is finished, so
+ *   no sequence is cut) and the rest goes out with blocking writes on fd 1:
+ *   the exit waits for the terminal, as it did before. A lost restore is
+ *   worse than a slow exit. The Kitty keyboard flags are a stack, so a lost
+ *   pop leaves an entry pushed, the next `ib watch` pops only its own, and
+ *   the shell then gets Ctrl-C as `\x1b[99;5u`. fd 1 is still blocking, and
+ *   the pty keeps the order of writes across its fds, so these bytes land
+ *   after what the non-blocking fd wrote. A closed terminal fails such a
+ *   write at once (EIO). Restoring the terminal mode waits for the drain
+ *   too (atExitDrain): setRawMode is tcsetattr with TCSADRAIN, which waits
+ *   for the terminal to read what is queued.
  */
 
-import { constants, openSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readdirSync, statSync, writeSync } from "node:fs";
 import { isatty } from "node:tty";
 import { logToWatchLog } from "../watch-log";
 
@@ -64,28 +75,50 @@ export const STALLED_RETRY_MS = 100;
 export const STALL_AFTER_MS = 500;
 /** A queue over this many bytes is a stall at once, however young. */
 export const MAX_BACKLOG_BYTES = 1024 * 1024;
-/** The exit's non-blocking wait for the terminal; after it, writes block. */
+/** The exit drain's non-blocking wait for the terminal; after it, writes block. */
 export const EXIT_FLUSH_MS = 1000;
 /** Poll step of that wait, after an attempt the terminal took nothing more of. */
 const EXIT_POLL_MS = 1;
+/**
+ * Ignored from the start of the exit drain: their default action would kill
+ * the process in the middle of the blocking write. Closing the window then
+ * gets that write EIO instead, and the exit goes on.
+ */
+export const EXIT_DRAIN_SIGNALS = ["SIGHUP", "SIGTERM", "SIGINT"] as const;
 
 export interface TerminalOutput {
-  /** `tty`: the non-blocking `/dev/tty` writer. `stdout`: the blocking `process.stdout.write` fallback. */
+  /** `tty`: the non-blocking writer. `stdout`: the blocking `process.stdout.write` fallback. */
   readonly kind: "tty" | "stdout";
   /** Screen content. Dropped while the terminal is stalled; one full redraw replaces it. */
   writeFrame(data: string): void;
   /** Mode changes, the title, restore sequences. Never dropped. */
   writeControl(data: string): void;
   /**
-   * Start the exit: wait up to `maxWaitMs` for what is pending, writing
-   * without blocking. Each later write waits within the same deadline. Once
-   * it has passed with bytes still pending, queued frames are dropped and
-   * control writes block until the terminal takes them. Idempotent: a second
-   * call keeps the first deadline.
+   * The last step before the process exits (installExitDrain calls it):
+   * wait up to `maxWaitMs` for the terminal to take what is queued, without
+   * blocking. If it has not, drop the queued frames (finishing one it took
+   * part of) and write the rest with blocking writes on fd 1. Every later
+   * write waits within the same deadline, then blocks.
    */
-  beginShutdown(maxWaitMs?: number): void;
+  drainForExit(maxWaitMs?: number): void;
+  /**
+   * Run `fn` at the end of the exit drain, once everything queued is
+   * written (or the terminal failed); at once if the drain is over. For a
+   * step that waits for the terminal to read: restoring the terminal mode
+   * (setRawMode) is tcsetattr with TCSADRAIN, which blocked 3 s on a full
+   * pty (measured). Exceptions from `fn` are swallowed.
+   */
+  atExitDrain(fn: () => void): void;
   /** Called when a stall that dropped frames has drained. */
   setRedrawHandler(handler: () => void): void;
+}
+
+function runQuietly(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    /* an exit step must not stop the exit */
+  }
 }
 
 /** The blocking fallback: exactly the old `process.stdout.write` behaviour. */
@@ -94,19 +127,21 @@ export class StdoutTerminalOutput implements TerminalOutput {
   constructor(private readonly write: (data: string) => void = (data) => { process.stdout.write(data); }) {}
   writeFrame(data: string): void { this.write(data); }
   writeControl(data: string): void { this.write(data); }
-  beginShutdown(): void { /* process.stdout.write has already written everything */ }
+  drainForExit(): void { /* process.stdout.write has already written everything */ }
+  /** At once: writes here block anyway, as they always did. */
+  atExitDrain(fn: () => void): void { runQuietly(fn); }
   setRedrawHandler(): void { /* never drops a frame */ }
 }
 
 export interface NonBlockingWriterDeps {
   /** Write some of `bytes` now and return how many were taken. Throws an `EAGAIN` error when none can be. */
   write(bytes: Uint8Array): number;
-  /** The exit's last resort: a blocking write to the same terminal (fd 1). Returns how many were taken. */
+  /** The exit drain's last resort: a blocking write to the same terminal (fd 1). Returns how many were taken. */
   writeBlocking(bytes: Uint8Array): number;
   now(): number;
   /** Run `fn` after `ms` (0: on the next event-loop turn). Returns a cancel function. */
   schedule(fn: () => void, ms: number): () => void;
-  /** Synchronous sleep, used only on the exit path. */
+  /** Synchronous sleep, used only by the exit drain. */
   sleepSync(ms: number): void;
   log(line: string): void;
 }
@@ -133,8 +168,9 @@ function seconds(ms: number): string {
 }
 
 function size(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export class NonBlockingTerminalWriter implements TerminalOutput {
@@ -152,9 +188,13 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
   /** When the terminal last took bytes. */
   private lastProgressAt = -Infinity;
   private cancelRetry: (() => void) | null = null;
-  private shutdownDeadline: number | null = null;
-  /** The exit's non-blocking wait ran out: writes now block (see the file comment). */
+  /** Set by drainForExit: the end of its non-blocking wait. */
+  private exitDeadline: number | null = null;
+  /** The exit drain's wait ran out: writes now block (see the file comment). */
   private blockingExit = false;
+  /** drainForExit has finished; atExitDrain runs its step at once. */
+  private exitDrained = false;
+  private afterExitDrain: (() => void)[] = [];
   private failed = false;
   private redrawHandler: (() => void) | null = null;
 
@@ -170,7 +210,7 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
 
   writeFrame(data: string): void {
     if (this.failed) return;
-    // After the exit wait ran out, the screen is about to be cleared: no frame is worth blocking for.
+    // Once writes block at exit, no frame is worth waiting for.
     if (this.stalled || this.blockingExit) {
       this.droppedWrites += 1;
       this.droppedBytes += Buffer.byteLength(data, "utf8");
@@ -184,9 +224,18 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
     this.enqueue(data, true);
   }
 
-  beginShutdown(maxWaitMs = EXIT_FLUSH_MS): void {
-    if (this.shutdownDeadline === null) this.shutdownDeadline = this.deps.now() + maxWaitMs;
+  drainForExit(maxWaitMs = EXIT_FLUSH_MS): void {
+    if (this.exitDeadline === null) this.exitDeadline = this.deps.now() + maxWaitMs;
     this.flush(true);
+    this.exitDrained = true;
+    const steps = this.afterExitDrain;
+    this.afterExitDrain = [];
+    for (const step of steps) runQuietly(step);
+  }
+
+  atExitDrain(fn: () => void): void {
+    if (this.exitDrained) runQuietly(fn);
+    else this.afterExitDrain.push(fn);
   }
 
   private enqueue(data: string, control: boolean): void {
@@ -194,19 +243,19 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
     if (bytes.length === 0) return;
     this.queue.push({ bytes, control });
     this.queuedBytes += bytes.length;
-    this.flush(this.shutdownDeadline !== null);
+    this.flush(this.exitDeadline !== null);
   }
 
-  /** Write what the terminal takes now; during shutdown, keep trying until the deadline, then block. */
+  /** Write what the terminal takes now; in the exit drain, keep trying until the deadline, then block. */
   private flush(waitForDeadline: boolean): void {
     if (this.blockingExit) {
       this.writeAllBlocking();
       return;
     }
     this.writeAvailable();
-    if (waitForDeadline && this.shutdownDeadline !== null) {
+    if (waitForDeadline && this.exitDeadline !== null) {
       while (this.queue.length > 0 && !this.failed) {
-        const left = this.shutdownDeadline - this.deps.now();
+        const left = this.exitDeadline - this.deps.now();
         if (left <= 0) {
           this.startBlockingExit();
           return;
@@ -251,9 +300,9 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
   }
 
   /**
-   * The exit wait ran out with bytes pending. Drop the queued frames (but
-   * finish the head if the terminal took part of it) and write the rest,
-   * blocking until the terminal takes it.
+   * The exit drain's wait ran out with bytes pending. Drop the queued frames
+   * (but finish the head if the terminal took part of it) and write the
+   * rest, blocking until the terminal takes it.
    */
   private startBlockingExit(): void {
     this.blockingExit = true;
@@ -265,12 +314,17 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
       return false;
     });
     this.queuedBytes -= framesDropped;
+    const remaining = this.queuedBytes;
+    const head = `terminal: still not reading after the exit wait; dropped ${size(framesDropped)} of queued frames`;
+    if (remaining === 0) {
+      this.deps.log(`${head}, nothing else to write`);
+      return;
+    }
+    this.deps.log(`${head}, blocking until it takes the remaining ${size(remaining)}`);
     const startedAt = this.deps.now();
-    this.deps.log(
-      `terminal: still not reading after the exit wait; dropped ${size(framesDropped)} of queued frames, now blocking until it takes the remaining ${size(this.queuedBytes)}, the restores among them`,
-    );
     this.writeAllBlocking();
-    if (!this.failed) this.deps.log(`terminal: took the restores after ${seconds(this.deps.now() - startedAt)} more`);
+    // Only once every one of those bytes is written.
+    if (!this.failed) this.deps.log(`terminal: it took the remaining ${size(remaining)} after ${seconds(this.deps.now() - startedAt)}`);
   }
 
   /** Write the whole queue with blocking writes. A closed terminal fails at once. */
@@ -280,7 +334,8 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
       try {
         written = this.deps.writeBlocking(this.queue[0]!.bytes);
       } catch (err) {
-        // fd 1 shares its file description with the parent; should someone have made it non-blocking, keep waiting.
+        // fd 1 shares its file description with the parent; should someone
+        // have made it non-blocking, keep waiting. EINTR: a signal arrived.
         if (isWouldBlock(err)) {
           this.deps.sleepSync(EXIT_POLL_MS);
           continue;
@@ -351,42 +406,112 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
   }
 }
 
+/** The process surface installExitDrain attaches to. Tests pass an EventEmitter. */
+export interface ExitDrainTarget {
+  on(event: string, listener: (...args: any[]) => void): unknown;
+}
+
+function ignoreSignal(): void {
+  /* EXIT_DRAIN_SIGNALS: ignored while the exit drain runs */
+}
+
+/**
+ * Run `output.drainForExit()` as the process exits, from an "exit" listener.
+ * Install it after every other "exit" listener (EventEmitter runs them in
+ * order), so the [exit] record and the restores they write come first; in
+ * `ib watch` the [crash] record and the whole quit (peers, Telegram, the
+ * coordinator release) are over before process.exit runs the listeners.
+ * The listener ignores EXIT_DRAIN_SIGNALS before it drains.
+ */
+export function installExitDrain(output: TerminalOutput, target: ExitDrainTarget = process): void {
+  target.on("exit", () => {
+    for (const signal of EXIT_DRAIN_SIGNALS) target.on(signal, ignoreSignal);
+    output.drainForExit();
+  });
+}
+
 export interface OpenTerminalOutputDeps {
-  stdoutIsTTY(): boolean;
-  /** Open `/dev/tty` for non-blocking writes; throws without a controlling terminal. */
-  openTty(): number;
+  /** fd 1's st_rdev, or null when fd 1 is not a TTY. */
+  stdoutDevice(): number | null;
+  /** The character device under /dev (or /dev/pts) with this st_rdev; null if none. */
+  findDevice(rdev: number): string | null;
+  /** Open a terminal device for non-blocking writes. */
+  openDevice(path: string): number;
+  /** st_rdev of an open fd. */
+  fdDevice(fd: number): number;
+  closeFd(fd: number): void;
   writeFd(fd: number, bytes: Uint8Array): number;
   log(line: string): void;
 }
 
+/** Scan /dev (tty*) and /dev/pts for the character device with this st_rdev (about 0.6 ms on macOS). */
+export function findDeviceNode(rdev: number): string | null {
+  for (const dir of ["/dev", "/dev/pts"]) {
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (dir === "/dev" && !name.startsWith("tty")) continue;
+      const path = `${dir}/${name}`;
+      try {
+        const stat = statSync(path);
+        if (stat.isCharacterDevice() && stat.rdev === rdev) return path;
+      } catch {
+        /* a node that went away or cannot be read: not ours */
+      }
+    }
+  }
+  return null;
+}
+
 function defaultOpenDeps(): OpenTerminalOutputDeps {
   return {
-    stdoutIsTTY: () => isatty(1),
-    openTty: () => openSync("/dev/tty", constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOCTTY),
+    stdoutDevice: () => (isatty(1) ? fstatSync(1).rdev : null),
+    findDevice: findDeviceNode,
+    openDevice: (path) => openSync(path, constants.O_WRONLY | constants.O_NONBLOCK | constants.O_NOCTTY),
+    fdDevice: (fd) => fstatSync(fd).rdev,
+    closeFd: (fd) => closeSync(fd),
     writeFd: (fd, bytes) => writeSync(fd, bytes),
     log: logToWatchLog,
   };
 }
 
+const FALLBACK = "drawing through process.stdout, which blocks when the terminal stops reading";
+
 /**
- * The output `ib watch` draws through: the non-blocking `/dev/tty` writer when
- * stdout is a TTY and `/dev/tty` opens, else the `process.stdout.write`
- * fallback. Logs which one, once.
+ * The output `ib watch` draws through: the non-blocking writer on a fd of
+ * its own for fd 1's terminal, else the `process.stdout.write` fallback.
+ * Logs which one, once.
  */
 export function openTerminalOutput(overrides: Partial<OpenTerminalOutputDeps> = {}): TerminalOutput {
   const deps = { ...defaultOpenDeps(), ...overrides };
-  if (!deps.stdoutIsTTY()) {
+  const rdev = deps.stdoutDevice();
+  if (rdev === null) {
     deps.log("terminal: stdout is not a TTY; drawing through process.stdout");
+    return new StdoutTerminalOutput();
+  }
+  const path = deps.findDevice(rdev);
+  if (path === null) {
+    deps.log(`terminal: no device node under /dev for stdout's terminal; ${FALLBACK}`);
     return new StdoutTerminalOutput();
   }
   let fd: number;
   try {
-    fd = deps.openTty();
+    fd = deps.openDevice(path);
   } catch (err) {
-    deps.log(`terminal: cannot open /dev/tty (${errorCode(err)}); drawing through process.stdout, which blocks when the terminal stops reading`);
+    deps.log(`terminal: cannot open ${path} (${errorCode(err)}); ${FALLBACK}`);
     return new StdoutTerminalOutput();
   }
-  deps.log("terminal: drawing through /dev/tty without blocking");
+  // The same terminal as fd 1, checked on the open fd itself.
+  if (deps.fdDevice(fd) !== rdev) {
+    try { deps.closeFd(fd); } catch { /* nothing more to do with it */ }
+    deps.log(`terminal: ${path} is not stdout's terminal; ${FALLBACK}`);
+    return new StdoutTerminalOutput();
+  }
+  deps.log(`terminal: drawing through ${path} without blocking`);
   return new NonBlockingTerminalWriter({
     write: (bytes) => deps.writeFd(fd, bytes),
     // fd 1 itself, not process.stdout, which keeps a buffer of its own.

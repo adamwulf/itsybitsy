@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { statSync } from "node:fs";
 import {
   EXIT_FLUSH_MS,
   MAX_BACKLOG_BYTES,
@@ -7,9 +9,14 @@ import {
   STALL_AFTER_MS,
   STALLED_RETRY_MS,
   StdoutTerminalOutput,
+  findDeviceNode,
+  installExitDrain,
   openTerminalOutput,
+  type OpenTerminalOutputDeps,
 } from "./terminal-writer";
 import { FAKE_TURN_MS, FakeTty } from "./test-fake-tty";
+
+const EIO = () => Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
 
 describe("NonBlockingTerminalWriter", () => {
   test("a terminal that keeps up takes every write at once, in order, with no timer and no log", () => {
@@ -97,8 +104,7 @@ describe("NonBlockingTerminalWriter", () => {
     expect(tty.writer.isStalled).toBe(false);
     tty.advance(STALL_AFTER_MS);
     expect(tty.writer.isStalled).toBe(true);
-    expect(tty.logs).toHaveLength(1);
-    expect(tty.logs[0]).toMatch(/^terminal: stopped reading \(0\.0 KB unwritten for 0\.5 s\); dropping frames until it reads again$/);
+    expect(tty.logs).toEqual(["terminal: stopped reading (21 B unwritten for 0.5 s); dropping frames until it reads again"]);
     const queued = tty.writer.pendingBytes;
     // While stalled, frames are dropped instead of queued: the queue stays bounded.
     for (let i = 0; i < 1000; i++) tty.writer.writeFrame(`stale frame ${i} `.repeat(20));
@@ -117,7 +123,7 @@ describe("NonBlockingTerminalWriter", () => {
     expect(tty.writer.isStalled).toBe(false);
     expect(redraws).toBe(1);
     expect(tty.logs).toHaveLength(2);
-    expect(tty.logs[1]).toMatch(/^terminal: reading again after 60\.7 s; dropped 1000 frame writes \(\d+\.\d KB\), full redraw$/);
+    expect(tty.logs[1]).toBe("terminal: reading again after 60.7 s; dropped 1000 frame writes (310.4 KB), full redraw");
     // Back to normal: the next frame (the full redraw) is written at once.
     tty.writer.writeFrame("full redraw");
     expect(tty.text.endsWith("full redraw")).toBe(true);
@@ -138,7 +144,7 @@ describe("NonBlockingTerminalWriter", () => {
     tty.advance(STALLED_RETRY_MS);
     expect(tty.text).toBe("only frame");
     expect(redraws).toBe(0);
-    expect(tty.logs[1]).toMatch(/^terminal: reading again after 0\.\d s; dropped 0 frame writes \(0\.0 KB\)$/);
+    expect(tty.logs[1]).toBe("terminal: reading again after 0.6 s; dropped 0 frame writes (0 B)");
   });
 
   test("a backlog over the cap is a stall at once", () => {
@@ -151,36 +157,39 @@ describe("NonBlockingTerminalWriter", () => {
     tty.writer.writeFrame("dropped");
     expect(tty.writer.pendingBytes).toBe(MAX_BACKLOG_BYTES + 1);
   });
+});
 
-  test("the exit wait flushes what is pending, then the restore writes go straight out", () => {
+describe("NonBlockingTerminalWriter exit drain", () => {
+  test("a drain that succeeds within its wait makes no blocking write, and later writes go straight out", () => {
     const tty = new FakeTty();
     tty.room = 0;
     tty.writer.writeFrame("last frame|");
     tty.advance(STALL_AFTER_MS + RETRY_MS);
     tty.writer.writeFrame("dropped frame|");
-    // The reader comes back 40 ms into the exit wait.
+    // The reader comes back 40 ms into the drain's wait.
     tty.onSleep = () => { if (tty.slept >= 40) tty.room = Infinity; };
-    tty.writer.beginShutdown();
+    tty.writer.drainForExit();
     expect(tty.text).toBe("last frame|");
     expect(tty.slept).toBe(40);
     tty.writer.writeControl("\x1b[?2004l");
     tty.writer.writeControl("\x1b[?25h");
     expect(tty.text).toBe("last frame|\x1b[?2004l\x1b[?25h");
     expect(tty.slept).toBe(40);
-    expect(tty.logs.some((line) => line.startsWith("terminal: exit flush gave up"))).toBe(false);
+    expect(tty.blockingCalls).toEqual([]);
   });
 
-  test("during the exit wait, a write that meets a full buffer waits for the reader", () => {
+  test("after the drain, a write that meets a full buffer waits for the reader, without blocking writes", () => {
     const tty = new FakeTty();
-    tty.writer.beginShutdown();
+    tty.writer.drainForExit();
     tty.room = 3;
     tty.onSleep = () => { if (tty.slept >= 10) tty.room = Infinity; };
     tty.writer.writeControl("Quitting ib watch…\n");
     expect(tty.text).toBe("Quitting ib watch…\n");
     expect(tty.slept).toBe(10);
+    expect(tty.blockingCalls).toEqual([]);
   });
 
-  test("when the exit wait runs out, queued frames are dropped and the restores block until the terminal takes them", () => {
+  test("when the wait runs out, queued frames are dropped and the rest blocks until the terminal takes it", () => {
     const tty = new FakeTty();
     tty.room = 5;
     tty.writer.writeFrame("FRAME-ONE|");
@@ -189,7 +198,7 @@ describe("NonBlockingTerminalWriter", () => {
     tty.writer.writeControl("\x1b[=24;3u");
     // Each blocking write waits 4 s for the reader to come back.
     tty.blockingWaitMs = 4000;
-    tty.writer.beginShutdown();
+    tty.writer.drainForExit();
     expect(tty.slept).toBe(EXIT_FLUSH_MS);
     // The frame the terminal took part of is finished (no cut sequence), the
     // untouched frame is dropped, and the control write is kept.
@@ -198,66 +207,115 @@ describe("NonBlockingTerminalWriter", () => {
     expect(tty.writer.pendingBytes).toBe(0);
     expect(tty.pendingTimers).toBe(0);
     expect(tty.logs).toEqual([
-      "terminal: still not reading after the exit wait; dropped 0.0 KB of queued frames, now blocking until it takes the remaining 0.0 KB, the restores among them",
-      "terminal: took the restores after 8.0 s more",
+      "terminal: still not reading after the exit wait; dropped 10 B of queued frames, blocking until it takes the remaining 13 B",
+      "terminal: it took the remaining 13 B after 8.0 s",
     ]);
     // Every later write blocks too, with no new wait; a frame is dropped.
     tty.blockingWaitMs = 0;
     tty.writer.writeControl("\x1b[?2004l");
     tty.writer.writeControl("\x1b[<u");
     tty.writer.writeFrame("\x1b[2K late frame");
-    tty.writer.beginShutdown();
+    tty.writer.drainForExit();
     expect(tty.text).toBe("FRAME-ONE|\x1b[=24;3u\x1b[?2004l\x1b[<u");
     expect(tty.slept).toBe(EXIT_FLUSH_MS);
     expect(tty.logs).toHaveLength(2);
     expect(tty.pendingTimers).toBe(0);
   });
 
-  test("a blocking exit write that meets EAGAIN keeps waiting", () => {
+  test("when only untouched frames were pending, the log says nothing else was written", () => {
+    const tty = new FakeTty();
+    tty.room = 0;
+    tty.writer.writeFrame("untouched frame");
+    tty.writer.drainForExit();
+    expect(tty.blockingCalls).toEqual([]);
+    expect(tty.text).toBe("");
+    expect(tty.logs).toEqual([
+      "terminal: still not reading after the exit wait; dropped 15 B of queued frames, nothing else to write",
+    ]);
+    // A restore written after that still blocks until the terminal takes it.
+    tty.writer.writeControl("\x1b[<u");
+    expect(tty.blockingText).toBe("\x1b[<u");
+    expect(tty.logs).toHaveLength(1);
+  });
+
+  test("a short blocking write is followed by one for exactly the bytes it left", () => {
+    const tty = new FakeTty();
+    const restores = "\x1b[?2004l\x1b[<u\x1b[?25h";
+    tty.room = 0;
+    tty.writer.writeControl(restores);
+    tty.blockingChunk = 5;
+    tty.writer.drainForExit();
+    expect(tty.blockingCalls.map((call) => call.toString())).toEqual([
+      restores, restores.slice(5), restores.slice(10), restores.slice(15),
+    ]);
+    expect(tty.blockingText).toBe(restores);
+    expect(tty.writer.pendingBytes).toBe(0);
+  });
+
+  test("a step for the end of the drain (the terminal-mode restore) runs after the last write, and at once after the drain", () => {
+    const tty = new FakeTty();
+    const order: string[] = [];
+    tty.onBlockingWrite = () => order.push("blocking write");
+    tty.room = 0;
+    tty.writer.writeControl("\x1b[?2004l");
+    tty.writer.atExitDrain(() => order.push("restore terminal mode"));
+    tty.writer.atExitDrain(() => { throw new Error("a failing step"); });
+    tty.writer.atExitDrain(() => order.push("next step"));
+    // Nothing runs before the drain: the shutdown never waits for the terminal.
+    tty.advance(5000);
+    expect(order).toEqual([]);
+    tty.writer.drainForExit();
+    expect(order).toEqual(["blocking write", "restore terminal mode", "next step"]);
+    tty.writer.atExitDrain(() => order.push("late step"));
+    expect(order.at(-1)).toBe("late step");
+  });
+
+  test("a blocking write that meets EAGAIN keeps waiting", () => {
     const tty = new FakeTty();
     tty.room = 0;
     tty.writer.writeControl("\x1b[?2004l");
     tty.blockingEagains = 3;
-    tty.writer.beginShutdown();
+    tty.writer.drainForExit();
     expect(tty.text).toBe("\x1b[?2004l");
     expect(tty.slept).toBe(EXIT_FLUSH_MS + 3);
   });
 
-  test("a closed terminal fails at once: no exit wait, no blocking write", () => {
+  test("a closed terminal fails at once: no wait, no blocking write", () => {
     const tty = new FakeTty();
     tty.room = 0;
     tty.writer.writeFrame("frame");
     tty.writer.writeControl("\x1b[?2004l");
-    tty.error = Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
+    tty.error = EIO();
     tty.blockingError = tty.error;
-    tty.writer.beginShutdown();
+    tty.writer.drainForExit();
     tty.writer.writeControl("Quitting ib watch…\n");
     expect(tty.slept).toBe(0);
-    expect(tty.blocking).toEqual([]);
+    expect(tty.blockingCalls).toEqual([]);
     expect(tty.writer.pendingBytes).toBe(0);
     expect(tty.logs).toEqual(["terminal: writing to the terminal failed (EIO); ib watch stops drawing"]);
   });
 
-  test("a terminal closed during the exit wait fails the blocking write at once", () => {
+  test("a terminal closed during the wait fails the blocking write at once", () => {
     const tty = new FakeTty();
     tty.room = 0;
     tty.writer.writeControl("\x1b[?2004l");
-    tty.blockingError = Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
-    tty.writer.beginShutdown();
+    tty.blockingError = EIO();
+    tty.writer.drainForExit();
     tty.writer.writeControl("\x1b[<u");
     expect(tty.slept).toBe(EXIT_FLUSH_MS);
+    expect(tty.blockingCalls).toHaveLength(1);
     expect(tty.text).toBe("");
     expect(tty.writer.pendingBytes).toBe(0);
     expect(tty.logs.at(-1)).toBe("terminal: writing to the terminal failed (EIO); ib watch stops drawing");
-    expect(tty.logs.some((line) => line.startsWith("terminal: took the restores"))).toBe(false);
+    expect(tty.logs.some((line) => line.startsWith("terminal: it took the remaining"))).toBe(false);
   });
 
   test("a write error other than EAGAIN stops the output and logs once", () => {
     const tty = new FakeTty();
-    tty.error = Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
+    tty.error = EIO();
     tty.writer.writeFrame("frame");
     tty.writer.writeControl("control");
-    tty.writer.beginShutdown();
+    tty.writer.drainForExit();
     expect(tty.writeCalls).toBe(1);
     expect(tty.writer.pendingBytes).toBe(0);
     expect(tty.pendingTimers).toBe(0);
@@ -265,77 +323,139 @@ describe("NonBlockingTerminalWriter", () => {
   });
 });
 
+describe("installExitDrain", () => {
+  test("a quit's writes never block; the drain runs last, after the [exit] record, with the exit signals ignored", () => {
+    const tty = new FakeTty();
+    const target = new EventEmitter();
+    const order: string[] = [];
+    // watch-crash.ts's [exit] record is the first "exit" listener; the drain is installed last.
+    target.on("exit", () => order.push("[exit] record"));
+    installExitDrain(tty.writer, target);
+    tty.onBlockingWrite = () => {
+      order.push(`blocking write (SIGHUP ${target.listenerCount("SIGHUP")}, SIGTERM ${target.listenerCount("SIGTERM")}, SIGINT ${target.listenerCount("SIGINT")})`);
+    };
+    // The terminal has stopped reading. The TUI stops (its restores are
+    // queued), the quit writes the title and its message, and its shutdown
+    // runs while retries keep trying: nothing sleeps or blocks.
+    tty.room = 0;
+    tty.writer.writeFrame("last frame");
+    tty.writer.writeControl("\x1b[?2004l\x1b[<u\x1b[?25h");
+    tty.writer.writeControl("\x1b]0;\x07");
+    tty.writer.writeControl("Quitting ib watch…\n");
+    tty.advance(10_000);
+    order.push("peer endpoint closed and lock released");
+    order.push("Telegram stopped, coordinator released");
+    expect(tty.slept).toBe(0);
+    expect(tty.blockingCalls).toEqual([]);
+    // process.exit(0): the "exit" listeners run in order.
+    target.emit("exit", 0);
+    expect(order.slice(0, 4)).toEqual([
+      "peer endpoint closed and lock released",
+      "Telegram stopped, coordinator released",
+      "[exit] record",
+      "blocking write (SIGHUP 1, SIGTERM 1, SIGINT 1)",
+    ]);
+    // The queued frame was dropped; every restore reached the terminal.
+    expect(tty.text).toBe("\x1b[?2004l\x1b[<u\x1b[?25h\x1b]0;\x07Quitting ib watch…\n");
+  });
+});
+
 describe("openTerminalOutput", () => {
-  test("uses the non-blocking /dev/tty writer when stdout is a TTY and /dev/tty opens", () => {
+  function deps(overrides: Partial<OpenTerminalOutputDeps> = {}): { deps: Partial<OpenTerminalOutputDeps>; logs: string[]; writes: { fd: number; text: string }[]; closed: number[] } {
     const logs: string[] = [];
     const writes: { fd: number; text: string }[] = [];
-    const output = openTerminalOutput({
-      stdoutIsTTY: () => true,
-      openTty: () => 42,
-      writeFd: (fd, bytes) => { writes.push({ fd, text: Buffer.from(bytes).toString() }); return bytes.length; },
-      log: (line) => { logs.push(line); },
-    });
+    const closed: number[] = [];
+    return {
+      logs, writes, closed,
+      deps: {
+        stdoutDevice: () => 7,
+        findDevice: (rdev) => (rdev === 7 ? "/dev/ttys007" : null),
+        openDevice: () => 42,
+        fdDevice: () => 7,
+        closeFd: (fd) => { closed.push(fd); },
+        writeFd: (fd, bytes) => { writes.push({ fd, text: Buffer.from(bytes).toString() }); return bytes.length; },
+        log: (line) => { logs.push(line); },
+        ...overrides,
+      },
+    };
+  }
+
+  test("uses a non-blocking fd of its own on stdout's device node when that fd is stdout's terminal", () => {
+    const run = deps();
+    const output = openTerminalOutput(run.deps);
     expect(output.kind).toBe("tty");
     output.writeFrame("frame");
     output.writeControl("control");
-    expect(writes).toEqual([{ fd: 42, text: "frame" }, { fd: 42, text: "control" }]);
-    expect(logs).toEqual(["terminal: drawing through /dev/tty without blocking"]);
+    expect(run.writes).toEqual([{ fd: 42, text: "frame" }, { fd: 42, text: "control" }]);
+    expect(run.logs).toEqual(["terminal: drawing through /dev/ttys007 without blocking"]);
   });
 
-  test("the exit's blocking writes go to fd 1 itself", () => {
-    const writes: { fd: number; text: string }[] = [];
-    let stuck = false;
-    const output = openTerminalOutput({
-      stdoutIsTTY: () => true,
-      openTty: () => 42,
-      writeFd: (fd, bytes) => {
-        if (fd === 42 && stuck) throw Object.assign(new Error("EAGAIN"), { code: "EAGAIN" });
-        writes.push({ fd, text: Buffer.from(bytes).toString() });
-        return bytes.length;
-      },
-      log: () => {},
-    });
-    stuck = true;
-    output.writeControl("\x1b[?2004l");
-    // A zero wait runs out at once.
-    output.beginShutdown(0);
-    output.writeControl("\x1b[<u");
-    expect(writes).toEqual([{ fd: 1, text: "\x1b[?2004l" }, { fd: 1, text: "\x1b[<u" }]);
-  });
-
-  test("falls back to process.stdout when /dev/tty cannot be opened", () => {
-    const logs: string[] = [];
-    const output = openTerminalOutput({
-      stdoutIsTTY: () => true,
-      openTty: () => { throw Object.assign(new Error("ENXIO: no such device or address, open '/dev/tty'"), { code: "ENXIO" }); },
-      log: (line) => { logs.push(line); },
-    });
-    expect(output.kind).toBe("stdout");
+  test("falls back to process.stdout, closing the fd, when the opened node is not stdout's terminal", () => {
+    const run = deps({ fdDevice: () => 8 });
+    const output = openTerminalOutput(run.deps);
     expect(output).toBeInstanceOf(StdoutTerminalOutput);
-    expect(logs).toEqual([
-      "terminal: cannot open /dev/tty (ENXIO); drawing through process.stdout, which blocks when the terminal stops reading",
+    expect(run.closed).toEqual([42]);
+    expect(run.logs).toEqual([
+      "terminal: /dev/ttys007 is not stdout's terminal; drawing through process.stdout, which blocks when the terminal stops reading",
     ]);
   });
 
-  test("falls back to process.stdout without trying /dev/tty when stdout is not a TTY", () => {
-    let opened = false;
-    const logs: string[] = [];
-    const output = openTerminalOutput({
-      stdoutIsTTY: () => false,
-      openTty: () => { opened = true; return 42; },
-      log: (line) => { logs.push(line); },
-    });
-    expect(output.kind).toBe("stdout");
-    expect(opened).toBe(false);
-    expect(logs).toEqual(["terminal: stdout is not a TTY; drawing through process.stdout"]);
+  test("falls back to process.stdout when stdout's device node is not found", () => {
+    const run = deps({ findDevice: () => null });
+    expect(openTerminalOutput(run.deps).kind).toBe("stdout");
+    expect(run.logs).toEqual([
+      "terminal: no device node under /dev for stdout's terminal; drawing through process.stdout, which blocks when the terminal stops reading",
+    ]);
   });
 
-  test("the fallback passes every write through and has nothing to flush", () => {
+  test("falls back to process.stdout when the node cannot be opened", () => {
+    const run = deps({ openDevice: () => { throw Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }); } });
+    expect(openTerminalOutput(run.deps).kind).toBe("stdout");
+    expect(run.logs).toEqual([
+      "terminal: cannot open /dev/ttys007 (EACCES); drawing through process.stdout, which blocks when the terminal stops reading",
+    ]);
+  });
+
+  test("falls back to process.stdout without looking further when stdout is not a TTY", () => {
+    let looked = false;
+    const run = deps({ stdoutDevice: () => null, findDevice: () => { looked = true; return "/dev/ttys007"; } });
+    expect(openTerminalOutput(run.deps).kind).toBe("stdout");
+    expect(looked).toBe(false);
+    expect(run.logs).toEqual(["terminal: stdout is not a TTY; drawing through process.stdout"]);
+  });
+
+  test("the exit drain's blocking writes go to fd 1 itself", () => {
+    let stuck = false;
+    const run = deps({
+      writeFd: (fd, bytes) => {
+        if (fd === 42 && stuck) throw Object.assign(new Error("EAGAIN"), { code: "EAGAIN" });
+        run.writes.push({ fd, text: Buffer.from(bytes).toString() });
+        return bytes.length;
+      },
+    });
+    const output = openTerminalOutput(run.deps);
+    stuck = true;
+    output.writeControl("\x1b[?2004l");
+    // A zero wait runs out at once.
+    output.drainForExit(0);
+    output.writeControl("\x1b[<u");
+    expect(run.writes).toEqual([{ fd: 1, text: "\x1b[?2004l" }, { fd: 1, text: "\x1b[<u" }]);
+  });
+
+  test("the fallback passes every write through, has nothing to drain, and runs exit steps at once", () => {
     const written: string[] = [];
     const output = new StdoutTerminalOutput((data) => { written.push(data); });
     output.writeFrame("frame");
     output.writeControl("control");
-    output.beginShutdown();
-    expect(written).toEqual(["frame", "control"]);
+    output.atExitDrain(() => written.push("restore terminal mode"));
+    output.drainForExit();
+    expect(written).toEqual(["frame", "control", "restore terminal mode"]);
+  });
+});
+
+describe("findDeviceNode", () => {
+  test("finds a tty device node in /dev by its st_rdev, and nothing for an unknown one", () => {
+    expect(findDeviceNode(statSync("/dev/tty").rdev)).toBe("/dev/tty");
+    expect(findDeviceNode(-1)).toBeNull();
   });
 });

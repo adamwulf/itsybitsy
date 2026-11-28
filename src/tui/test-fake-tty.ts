@@ -39,6 +39,12 @@ export class FakeTty {
   blockingEagains = 0;
   /** A blocking write throws this (a closed terminal: EIO). */
   blockingError: Error | null = null;
+  /** The most one blocking write takes (a short write past it). */
+  blockingChunk = Infinity;
+  /** What each blocking write was asked to write, in order. */
+  blockingCalls: Buffer[] = [];
+  /** Called at the start of each blocking write. */
+  onBlockingWrite: (() => void) | null = null;
   private timers: { at: number; fn: () => void; id: number }[] = [];
   private nextId = 1;
 
@@ -53,16 +59,19 @@ export class FakeTty {
       return n;
     },
     writeBlocking: (bytes) => {
+      this.onBlockingWrite?.();
+      this.blockingCalls.push(Buffer.from(bytes));
       if (this.blockingError) throw this.blockingError;
       if (this.blockingEagains > 0) {
         this.blockingEagains -= 1;
         throw eagain();
       }
       this.now += this.blockingWaitMs;
-      const copy = Buffer.from(bytes);
+      const n = Math.min(this.blockingChunk, bytes.length);
+      const copy = Buffer.from(bytes.subarray(0, n));
       this.received.push(copy);
       this.blocking.push(copy);
-      return bytes.length;
+      return n;
     },
     now: () => this.now,
     schedule: (fn, ms) => {

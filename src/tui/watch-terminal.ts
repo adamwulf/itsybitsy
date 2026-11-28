@@ -15,10 +15,12 @@
  * Screen writes (write, cursor moves, cursor visibility, clears) are frames:
  * a stalled terminal drops them and gets one full redraw later. Mode changes,
  * the title and everything stop() writes are control writes and never
- * dropped. stop() first starts the output's exit (beginShutdown: up to 1 s
- * of non-blocking writes, then blocking ones, so the restores below are never
- * lost), and also shows the cursor: TUI.stop()'s own showCursor() is a frame
- * write that a stall may have dropped.
+ * dropped. stop() only queues them, without blocking: the exit drain
+ * (installExitDrain) delivers what is still queued as the process exits, and
+ * only then restores the terminal mode, which waits for the terminal. With
+ * the non-blocking output, the drain must be installed, or raw mode is never
+ * restored. stop() also shows the cursor: TUI.stop()'s own showCursor() is a
+ * frame write that a stall may have dropped.
  */
 
 import { setKittyProtocolActive, StdinBuffer, type Terminal } from "@mariozechner/pi-tui";
@@ -127,9 +129,7 @@ export class WatchTerminal implements Terminal {
   }
 
   stop(): void {
-    // Everything pending first (a bounded wait; then queued frames are
-    // dropped and writes block), then the restore sequences.
-    this.output.beginShutdown();
+    // Queued behind whatever is pending, never blocking here (SPEC §8.16).
     this.output.writeControl("\x1b[?2004l");
     if (this.kittyActive) {
       this.output.writeControl("\x1b[<u");
@@ -152,7 +152,15 @@ export class WatchTerminal implements Terminal {
     }
     // Pause stdin so buffered input (a Ctrl+D) is not read after raw mode is off.
     process.stdin.pause();
-    if (process.stdin.setRawMode) process.stdin.setRawMode(this.wasRaw);
+    // setRawMode is tcsetattr with TCSADRAIN: it waits until the terminal
+    // has read what is queued, and blocked 3 s on a full pty (measured). So
+    // it is a step of the exit drain, after the restores are written, not
+    // of the shutdown (SPEC §8.16). Until then the terminal stays raw, and
+    // a Ctrl-C during the shutdown is input, not SIGINT.
+    const wasRaw = this.wasRaw;
+    this.output.atExitDrain(() => {
+      if (process.stdin.setRawMode) process.stdin.setRawMode(wasRaw);
+    });
   }
 
   write(data: string): void {

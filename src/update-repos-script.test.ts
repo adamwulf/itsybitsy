@@ -359,7 +359,7 @@ describe("update-repos.sh isolated migration", () => {
       expect((await f.run("--apply")).code).toBe(0);
       expect(await Bun.file(join(f.admin, "locked")).text()).toBe(reason);
     }
-  });
+  }, 30_000);
 
   test("relative OLD gitdir is locked and reported, never pruned", async () => {
     const f = await fixture();

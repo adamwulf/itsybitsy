@@ -910,6 +910,10 @@ describe("PeerService at boot", () => {
     lights: { cli: true, watchdog: true, tmux: false }, git: { cleanliness: "clean", head: "0123abc", commits: 2 },
     paths: { allowRead: ["/data"], allowWrite: [], deny: [] },
   };
+  const CAPTURED = {
+    main: { base: "a".repeat(40), patch: Buffer.from("the patch"), manager: null },
+    manager: { base: "a".repeat(40), patch: Buffer.from("the patch"), manager: { ref: "agent/mgr", patch: Buffer.from("the manager's") } },
+  };
   const rightPaneReads: Record<string, [(service: PeerService) => Promise<unknown>, unknown]> = {
     fetchAgentDiffText: [service => service.fetchAgentDiffText(ID_REMOTE, "app", "worker"), "the diff"],
     fetchAgentStatus: [service => service.fetchAgentStatus(ID_REMOTE, "app", "worker"), "the status"],
@@ -917,6 +921,9 @@ describe("PeerService at boot", () => {
     fetchAgentDenials: [service => service.fetchAgentDenials(ID_REMOTE, "app", "worker"), { total: 0, alerts: 0, denials: [] }],
     // The info panel's probe (plan Phase 9) has the same caller, pairing and link rules.
     fetchAgentProbe: [service => service.fetchAgentProbe(ID_REMOTE, "app", "worker"), PROBE],
+    // So do `o` and `O` (plan Phase 10), both bases.
+    "fetchAgentDiff main": [service => service.fetchAgentDiff(ID_REMOTE, "app", "worker", "main"), CAPTURED.main],
+    "fetchAgentDiff manager": [service => service.fetchAgentDiff(ID_REMOTE, "app", "worker", "manager"), CAPTURED.manager],
   };
   const rightPaneReadNames = Object.keys(rightPaneReads);
   /** Dials reach a responder that answers each read. */
@@ -928,7 +935,7 @@ describe("PeerService at boot", () => {
         snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }), log() {},
         readDiffText: async () => ({ text: "the diff", cut: false }), readStatus: async () => ({ text: "the status", cut: false }),
         readLog: async () => ({ size: 12, window: null }), readDenials: async () => ({ total: 0, alerts: 0, denials: [] }),
-        readProbe: async () => PROBE,
+        readProbe: async () => PROBE, captureDiff: async (_repo, _id, base) => CAPTURED[base],
       });
       return serviceConnection(link.a, PEER_ALPN);
     };

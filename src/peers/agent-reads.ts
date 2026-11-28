@@ -111,7 +111,7 @@ export function isSharedAgent(agent: Agent): boolean {
  * this registry name, its case ignored. A wrong repo and an unknown agent get
  * the same refusal.
  */
-function findSharedAgent(agents: readonly Agent[], repo: string, id: string): Agent {
+export function findSharedAgent(agents: readonly Agent[], repo: string, id: string): Agent {
   const registryName = repo.toLowerCase();
   const agent = agents.find(a => a.id === id && a.repoRegistryName.toLowerCase() === registryName && isSharedAgent(a));
   if (!agent) throw new Error("Agent not found");
@@ -159,7 +159,7 @@ export interface GitReadBounds {
 export type DeadlineTimer = (ms: number, fire: () => void) => () => void;
 
 /** The deadline every read uses outside tests: a `setTimeout`. */
-const realDeadlineTimer: DeadlineTimer = (ms, fire) => {
+export const realDeadlineTimer: DeadlineTimer = (ms, fire) => {
   const timer = setTimeout(fire, ms);
   return () => clearTimeout(timer);
 };
@@ -213,6 +213,27 @@ interface BoundedRun {
   halted: boolean;
 }
 
+/** One command run by {@link BoundedGit.runBinary}: a {@link BoundedRun} whose stdout is its raw bytes, kept up to that run's own bound. */
+export interface BinaryRun extends Omit<BoundedRun, "stdout"> {
+  stdout: Buffer;
+}
+
+/** One output stream as {@link BoundedGit} read it: its bytes up to the bound, whether it went past it, and whether it ended after the command was stopped. */
+interface CollectedStream {
+  bytes: Buffer;
+  cut: boolean;
+  afterStop: boolean;
+}
+
+/**
+ * A stream's text for a {@link BoundedRun}, trimmed. A stream cut at the
+ * bound, or one that ended after the command was stopped (the other stream's
+ * bound, a halt), keeps only its whole lines, so a cut command's partial
+ * lines are dropped where they were cut.
+ */
+const streamText = ({ bytes, cut, afterStop }: CollectedStream): string =>
+  (cut || afterStop ? wholeLines(bytes) : new TextDecoder().decode(bytes)).trim();
+
 /**
  * The runner a host DIFF, STATUS or probe read gives its git commands, and
  * the probe its `ps` (SPEC §20.4 "Agent right-pane reads", "Agent probe").
@@ -225,8 +246,10 @@ interface BoundedRun {
  * kills every running command's group and makes every later command fail
  * without starting. Every stop waits for git's exit and then for its group
  * to be gone, the latter at most {@link GIT_GROUP_EXIT_WAIT_MS}.
+ * {@link runBinary} is the same run for a command whose stdout is bytes, not
+ * text (the `agent-diff` patches, agent-diff.ts), with its own stdout bound.
  */
-class BoundedGit {
+export class BoundedGit {
   cut = false;
   halted = false;
   /** Each running command's stop: its group killed, its streams cancelled, git reaped and the group gone. */
@@ -247,6 +270,28 @@ class BoundedGit {
    * output stream fails.
    */
   async runBounded(cmd: string[], env?: NodeJS.ProcessEnv): Promise<BoundedRun> {
+    const { stdout, stderr, exitCode, halted } = await this.exec(cmd, env, this.maxBytes);
+    return {
+      stdout: streamText(stdout), stderr: streamText(stderr), exitCode,
+      stdoutCut: stdout.cut, cut: stdout.cut || stderr.cut, halted,
+    };
+  }
+
+  /**
+   * {@link runBounded} for a command whose stdout is bytes: its stdout raw,
+   * up to `maxStdoutBytes` (one byte more stops the command, as the bound
+   * does), its stderr as text under the read's bound.
+   */
+  async runBinary(cmd: string[], maxStdoutBytes: number): Promise<BinaryRun> {
+    const { stdout, stderr, exitCode, halted } = await this.exec(cmd, undefined, maxStdoutBytes);
+    return {
+      stdout: stdout.bytes, stderr: streamText(stderr), exitCode,
+      stdoutCut: stdout.cut, cut: stdout.cut || stderr.cut, halted,
+    };
+  }
+
+  /** The shared body of {@link runBounded} and {@link runBinary}: both streams collected, stdout up to `maxStdoutBytes`. */
+  private async exec(cmd: string[], env: NodeJS.ProcessEnv | undefined, maxStdoutBytes: number) {
     if (this.halted) throw new Error("The read was stopped");
     const proc = this.spawn(cmd, { stdout: "pipe", stderr: "pipe", detached: true, ...(env ? { env } : {}) });
     const readers = [proc.stdout?.getReader(), proc.stderr?.getReader()];
@@ -259,19 +304,19 @@ class BoundedGit {
     })();
     this.running.add(stop);
     try {
-      const [stdout, stderr] = await Promise.all(readers.map(reader => this.collect(reader, stop, () => stopping !== undefined)))
-        .catch(async (err: unknown) => {
-          // A failed output stream fails the read, with its group stopped and gone all the same.
-          await stop();
-          throw err;
-        });
+      const stopped = () => stopping !== undefined;
+      const [stdout, stderr] = await Promise.all([
+        this.collect(readers[0], maxStdoutBytes, stop, stopped),
+        this.collect(readers[1], this.maxBytes, stop, stopped),
+      ]).catch(async (err: unknown) => {
+        // A failed output stream fails the read, with its group stopped and gone all the same.
+        await stop();
+        throw err;
+      });
       // A command stopped at the cap: its group is gone before the read goes on.
       await stopping;
       const exitCode = await proc.exited;
-      return {
-        stdout: stdout!.text.trim(), stderr: stderr!.text.trim(), exitCode,
-        stdoutCut: stdout!.cut, cut: stdout!.cut || stderr!.cut, halted: this.halted,
-      };
+      return { stdout, stderr, exitCode, halted: this.halted };
     } finally {
       this.running.delete(stop);
     }
@@ -279,26 +324,26 @@ class BoundedGit {
 
   /**
    * One output stream, up to `maxBytes`. One byte more stops the command and
-   * marks the read cut. A stopped command's output is kept only up to its
-   * last line break: the stream that went over the cap, and the other one,
-   * which the stop cancels while it may still be open (the other stream's
-   * cap, a halt). So a cut command's outputs end on a whole line wherever
-   * they sit in the pane's text.
+   * marks the read cut. A text run keeps a stopped command's output only up
+   * to its last line break ({@link streamText}): the stream that went over
+   * the cap, and the other one, which the stop cancels while it may still be
+   * open (the other stream's cap, a halt). So a cut command's outputs end on
+   * a whole line wherever they sit in the pane's text.
    */
-  private async collect(reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> } | undefined, stop: () => unknown,
-    stopped: () => boolean): Promise<{ text: string; cut: boolean }> {
-    if (!reader) return { text: "", cut: false };
+  private async collect(reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> } | undefined, maxBytes: number,
+    stop: () => unknown, stopped: () => boolean): Promise<CollectedStream> {
+    if (!reader) return { bytes: Buffer.alloc(0), cut: false, afterStop: false };
     const chunks: Uint8Array[] = [];
     let size = 0;
     for (;;) {
       const { done, value } = await reader.read();
       if (done || !value) break;
-      const room = this.maxBytes - size;
+      const room = maxBytes - size;
       if (value.length > room) {
         chunks.push(value.subarray(0, room));
         this.cut = true;
         stop();
-        return { text: wholeLines(Buffer.concat(chunks)), cut: true };
+        return { bytes: Buffer.concat(chunks), cut: true, afterStop: true };
       }
       chunks.push(value);
       size += value.length;
@@ -306,8 +351,7 @@ class BoundedGit {
     // A stream that ends after the stop was cancelled, maybe mid-line. One
     // that ended on its own just before it ends on a line break, as git's
     // output does, and loses nothing here.
-    const all = Buffer.concat(chunks);
-    return { text: stopped() ? wholeLines(all) : new TextDecoder().decode(all), cut: false };
+    return { bytes: Buffer.concat(chunks), cut: false, afterStop: stopped() };
   }
 
   /** The deadline or a disconnect: no command starts after this, and every running one's group is killed and gone. */
@@ -330,29 +374,29 @@ export interface GitReadOptions extends HostReadOptions {
 }
 
 /**
- * `read` with a {@link BoundedGit} runner under `bounds`, as the pane's text:
- * the output, else the error, else `(no output)`. At the deadline, and when
- * `signal` aborts (the requester disconnected), the read halts: the running
- * git's group is killed and gone, no other command starts, and the read is
- * refused, whatever it has so far: with the deadline's text, or with the
- * signal's reason, which the responder answers with nothing.
+ * `read` with one {@link BoundedGit} under `bounds` (`spawn` when the bounds
+ * name none), refused at the deadline or a disconnect. At the deadline, and
+ * when `signal` aborts (the requester disconnected), the read halts: every
+ * running git's group is killed and gone, no other command starts, and the
+ * read is refused, whatever it has so far: with `timedOut`, or with the
+ * signal's reason, which the responder answers with nothing. DIFF and STATUS
+ * ({@link readBoundedGitText}) and the `agent-diff` capture (agent-diff.ts)
+ * run their git under it.
  */
-async function readBoundedGitText(what: "diff" | "status", bounds: GitReadBounds, signal: AbortSignal | undefined,
-  read: (run: DiffStatusRunner) => Promise<IbCommandResult>): Promise<AgentTextRead> {
+export async function runBoundedGitRead<T>(bounds: GitReadBounds, spawn: SpawnFn, signal: AbortSignal | undefined,
+  timedOut: () => Error, read: (git: BoundedGit) => Promise<T>): Promise<T> {
   signal?.throwIfAborted();
-  const git = new BoundedGit(bounds.maxBytes, bounds.spawn ?? diffStatusSpawnCtx.runner);
+  const git = new BoundedGit(bounds.maxBytes, bounds.spawn ?? spawn);
   const halted = Promise.withResolvers<never>();
   halted.promise.catch(() => {});
   /** Halt the read, then refuse it with `reason` once the running git's group is gone. The first reason wins. */
   const halt = (reason: unknown) => { void git.halt().catch(() => {}).then(() => halted.reject(reason)); };
-  const cancelDeadline = (bounds.deadlineTimer ?? realDeadlineTimer)(bounds.deadlineMs,
-    () => halt(new Error(`Agent ${what} took longer than ${bounds.deadlineMs / 1000} s`)));
+  const cancelDeadline = (bounds.deadlineTimer ?? realDeadlineTimer)(bounds.deadlineMs, () => halt(timedOut()));
   const disconnected = () => halt(signal!.reason);
   signal?.addEventListener("abort", disconnected, { once: true });
-  const work = read(git.run);
+  const work = read(git);
   try {
-    const result = await Promise.race([work, halted.promise]);
-    return { text: result.stdout || result.stderr || "(no output)", cut: git.cut };
+    return await Promise.race([work, halted.promise]);
   } catch (err) {
     // The command a halt killed fails the read first: the refusal is still
     // the halt's, given once that git's group is gone.
@@ -364,6 +408,21 @@ async function readBoundedGitText(what: "diff" | "status", bounds: GitReadBounds
     // A halted read is abandoned: its own failure is not the reply.
     work.catch(() => {});
   }
+}
+
+/**
+ * `read` with a {@link BoundedGit} runner under `bounds`, as the pane's text:
+ * the output, else the error, else `(no output)`, refused at the deadline
+ * with `Agent <what> took longer than <n> s` ({@link runBoundedGitRead}).
+ */
+function readBoundedGitText(what: "diff" | "status", bounds: GitReadBounds, signal: AbortSignal | undefined,
+  read: (run: DiffStatusRunner) => Promise<IbCommandResult>): Promise<AgentTextRead> {
+  return runBoundedGitRead(bounds, diffStatusSpawnCtx.runner, signal,
+    () => new Error(`Agent ${what} took longer than ${bounds.deadlineMs / 1000} s`),
+    async git => {
+      const result = await read(git.run);
+      return { text: result.stdout || result.stderr || "(no output)", cut: git.cut };
+    });
 }
 
 /**

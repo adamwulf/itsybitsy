@@ -100,7 +100,7 @@ function makeNetwork(iroh: Iroh) {
 
       captureAgent: (repo, id, lines) => captureAgentPane(agents, repo, id, lines),
       captureCoordinator: async () => ({ state: "running", text: label + " coordinator" }),
-      captureDiff: (repo, id) => captureAgentDiff(agents, repo, id),
+      captureDiff: (repo, id, base, signal) => captureAgentDiff(agents, repo, id, base, { signal }),
       readPrompt: (repo, id) => readAgentPromptText(agents, repo, id),
       readDiffText: (repo, id, signal) => readAgentDiffText(agents, repo, id, { signal }),
       readStatus: (repo, id, signal) => readAgentStatusText(agents, repo, id, { signal }),
@@ -370,7 +370,7 @@ test("opens an agent diff larger than the JSON reply limit over a paired loopbac
   await pairBoth(a, b);
   await bootPair(a, b);
   await waitFor(() => !!link(a)?.connected);
-  const reply = await a.service.fetchAgentDiff(b.id, "app", "worker");
+  const reply = await a.service.fetchAgentDiff(b.id, "app", "worker", "main");
   expect(reply.base).toBe(base);
   expect(reply.patch.length).toBeGreaterThan(1_048_576);
   expect(reply.patch.equals((await Bun.$`git diff --binary ${base}`.cwd(b.home).quiet()).stdout)).toBe(true);

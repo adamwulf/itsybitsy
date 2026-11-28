@@ -48,7 +48,7 @@ import { singleLine } from "./single-line";
 import { CHUNK_BYTES, IDLE_TIMEOUT_MS, PEER_MAX_REPLY_BYTES } from "./transfer-limits";
 import type { TransferActivity } from "./transfer-activity";
 import { createHash } from "node:crypto";
-import { MAX_AGENT_DIFF_BYTES, type AgentDiff } from "./agent-diff";
+import { isAgentDiffBase, isManagerRef, MAX_AGENT_DIFF_BYTES, type AgentDiff, type AgentDiffBase, type ManagerDiff } from "./agent-diff";
 import { describeWatchLogFiles, isWatchLogFileName, totalWatchLogBytes, WATCH_LOG_FILE_NAMES, WATCH_LOG_MAX_BYTES, type PeerWatchLog, type WatchLogFile } from "./watch-log-files";
 import { join } from "node:path";
 import { openStagedFile } from "./remote-attachments";
@@ -401,6 +401,29 @@ function encodeProbeReply({ lights, git, paths }: AgentProbe): Uint8Array {
     },
     paths: { allowRead: shown.allowRead, allowWrite: shown.allowWrite, deny: shown.deny },
   });
+}
+
+/**
+ * An `agent-diff` reply (SPEC §20.4 "Remote agent diffs"): the frame header
+ * `{op, base, size, sha256, manager}`, then the worktree patch, then for the
+ * `manager` base the manager's patch. `manager` is null for the `main` base,
+ * and for the `manager` base the branch with its patch's size and SHA-256.
+ * Each body is at most {@link MAX_AGENT_DIFF_BYTES}, and a capture whose
+ * shape is not its base's fails.
+ */
+function encodeDiffReply({ base: mergeBase, patch, manager }: AgentDiff, base: AgentDiffBase): Uint8Array[] {
+  if (patch.length > MAX_AGENT_DIFF_BYTES) throw new Error("Agent diff exceeds 64 MiB");
+  if (manager && manager.patch.length > MAX_AGENT_DIFF_BYTES) throw new Error("Manager branch diff exceeds 64 MiB");
+  if ((manager === null) !== (base === "main") || (manager && !isManagerRef(manager.ref))) throw new Error("Agent diff capture failed");
+  const sha256 = (body: Buffer) => createHash("sha256").update(body).digest("hex");
+  return [
+    encodeFrameHeader({
+      op: "agent-diff", base: mergeBase, size: patch.length, sha256: sha256(patch),
+      manager: manager && { ref: manager.ref, size: manager.patch.length, sha256: sha256(manager.patch) },
+    }),
+    patch,
+    ...(manager ? [manager.patch] : []),
+  ];
 }
 
 /**
@@ -976,11 +999,56 @@ export function requestAgentProbe(conn: PairConnection, repo: string, id: string
   }), { setTimer, timeout: [AGENT_PROBE_TIMEOUT_MS, new Error("Agent probe request timed out")] });
 }
 
-export function requestAgentDiff(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<AgentDiff> {
-  return clientExchange(conn, encodeJson({ op: "agent-diff", repo, id }), { read: readDiffReply }, { setTimer });
+/**
+ * The agent's diff from its own machine (SPEC §20.4 "Remote agent diffs"):
+ * against its merge base with main for `base` `main` (`o`), and with its
+ * manager's branch for `manager` (`O`). A busy refusal is a
+ * {@link PeerBusyReply}. There is no overall deadline: each read has the
+ * transfer idle timeout, so a large patch on a slow link still arrives.
+ */
+export function requestAgentDiff(conn: PairConnection, repo: string, id: string, base: AgentDiffBase, setTimer = realTimer): Promise<AgentDiff> {
+  return clientExchange(conn, encodeJson({ op: "agent-diff", repo, id, base }), { read: (stream, options) => readDiffReply(stream, options, base) }, { setTimer });
 }
 
-async function readDiffReply(stream: Pick<PairStream, "read">, options: FileBodyOptions): Promise<AgentDiff> {
+/** A frame header's body entry: a size from `min` to {@link MAX_AGENT_DIFF_BYTES} and a SHA-256, or null. */
+function diffBody(value: Record<string, unknown>, min: number): { size: number; sha256: string } | null {
+  const { size, sha256 } = value;
+  return typeof sha256 === "string" && /^[0-9a-f]{64}$/.test(sha256) &&
+    typeof size === "number" && Number.isSafeInteger(size) && size >= min && size <= MAX_AGENT_DIFF_BYTES ? { size, sha256 } : null;
+}
+
+/**
+ * An `agent-diff` header for `base`, or null when any field is malformed:
+ * `base` a full commit id, the worktree patch's `size` and `sha256`, and
+ * `manager`, required: null for the `main` base, and for the `manager` base
+ * the manager's branch (`agent/<valid agent id>`) with its patch's `size` and
+ * `sha256`. The `main` base's patch is never empty (the host refuses an
+ * empty diff); either of the `manager` base's patches can be.
+ */
+function parseDiffHeader(header: unknown, base: AgentDiffBase): { base: string; patch: { size: number; sha256: string }; manager: { ref: string; size: number; sha256: string } | null } | null {
+  if (!isObject(header) || header.op !== "agent-diff" || typeof header.base !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(header.base)) return null;
+  const patch = diffBody(header, base === "main" ? 1 : 0);
+  if (!patch || !("manager" in header)) return null;
+  if (base === "main") return header.manager === null ? { base: header.base, patch, manager: null } : null;
+  if (!isObject(header.manager) || !isManagerRef(header.manager.ref)) return null;
+  const manager = diffBody(header.manager, 0);
+  return manager && { base: header.base, patch, manager: { ref: header.manager.ref, ...manager } };
+}
+
+/** One body of `size` bytes, checked against `sha256`; a mismatch is `mismatch`. */
+async function readDiffBody(stream: Pick<PairStream, "read">, { size, sha256 }: { size: number; sha256: string }, mismatch: string,
+  options: FileBodyOptions): Promise<Buffer> {
+  const body = Buffer.allocUnsafe(size);
+  let offset = 0;
+  const digest = await streamFileBody(stream, size, chunk => {
+    body.set(chunk, offset);
+    offset += chunk.length;
+  }, options);
+  if (digest !== sha256) throw new PeerProtocolError(mismatch);
+  return body;
+}
+
+async function readDiffReply(stream: Pick<PairStream, "read">, options: FileBodyOptions, base: AgentDiffBase): Promise<AgentDiff> {
   const prefix = await readHeaderBytes(stream, 4, options);
   if (prefix[0] !== 0) {
     // Standard JSON refusal, including a busy or older peer.
@@ -990,7 +1058,10 @@ async function readDiffReply(stream: Pick<PairStream, "read">, options: FileBody
       const chunk = await waitForIO(options, () => stream.read(PEER_MAX_REQUEST_BYTES + 1 - length));
       if (!chunk.length) {
         const reply = decodeObject(Buffer.concat(parts), "reply");
-        if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(sendDiagnostic(reply.reason));
+        if (reply.op === "error" && typeof reply.reason === "string") {
+          const reason = sendDiagnostic(reply.reason);
+          throw reason === "busy, try again" ? new PeerBusyReply(reason) : new PeerErrorReply(reason);
+        }
         break;
       }
       parts.push(Buffer.from(chunk));
@@ -998,21 +1069,13 @@ async function readDiffReply(stream: Pick<PairStream, "read">, options: FileBody
     }
     throw new PeerProtocolError("Malformed agent-diff reply");
   }
-  const header = await decodeFrameHeader(stream, prefix, options);
-  if (!header || typeof header !== "object" || !("op" in header) || header.op !== "agent-diff" ||
-      !("base" in header) || typeof header.base !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(header.base) ||
-      !("sha256" in header) || typeof header.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(header.sha256) ||
-      !("size" in header) || typeof header.size !== "number" || !Number.isSafeInteger(header.size) ||
-      header.size < 1 || header.size > MAX_AGENT_DIFF_BYTES) throw new PeerProtocolError("Malformed agent-diff header");
-  const patch = Buffer.allocUnsafe(header.size);
-  let offset = 0;
-  const digest = await streamFileBody(stream, header.size, chunk => {
-    patch.set(chunk, offset);
-    offset += chunk.length;
-  }, options);
-  if (digest !== header.sha256) throw new PeerProtocolError("Agent diff hash mismatch");
+  const header = parseDiffHeader(await decodeFrameHeader(stream, prefix, options), base);
+  if (!header) throw new PeerProtocolError("Malformed agent-diff header");
+  const patch = await readDiffBody(stream, header.patch, "Agent diff hash mismatch", options);
+  let manager: ManagerDiff | null = null;
+  if (header.manager) manager = { ref: header.manager.ref, patch: await readDiffBody(stream, header.manager, "Manager branch diff hash mismatch", options) };
   await requireSendFin(stream, options);
-  return { base: header.base, patch };
+  return { base: header.base, patch, manager };
 }
 
 /**
@@ -1531,7 +1594,14 @@ export interface PeerResponderDeps {
   captureCoordinator?(lines: number): Promise<{ state: string; text: string } | null>;
   /** An agent's capture, with a null `text` when its session is unavailable. Throws for an unknown agent. */
   captureAgent?(repo: string, id: string, lines: number): Promise<PeerPane>;
-  captureDiff?(repo: string, id: string): Promise<AgentDiff>;
+  /**
+   * The `agent-diff` capture of an agent the `agents` reply lists, not a
+   * coordinator (agent-diff.ts `captureAgentDiff`: its git bounded, under one
+   * deadline). It throws for any other agent, and once `signal` (the
+   * connection's) aborts, after stopping its git; nothing is sent then. It
+   * shares the right-pane reads' slots.
+   */
+  captureDiff?(repo: string, id: string, base: AgentDiffBase, signal: AbortSignal): Promise<AgentDiff>;
   readPrompt?(repo: string, id: string): Promise<string>;
   /**
    * The right-pane reads of an agent the `agents` reply lists (agent-reads.ts):
@@ -1901,17 +1971,18 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     errorReason: cleanRemoteText,
     recheckPairing: true,
   },
+  // `o` and `O` (SPEC §20.4 "Remote agent diffs"): bounded git, as the
+  // right-pane reads run it, under the same shared slots.
   "agent-diff": {
-    answer: async (request, { deps }) => {
+    answer: async (request, { deps, signal }) => {
       if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Malformed agent-diff request");
+      if (!isAgentDiffBase(request.base)) throw new Error("Unknown diff base");
       if (!deps.captureDiff) throw new Error("Remote diffs are unavailable");
-      const { base, patch } = await deps.captureDiff(request.repo, request.id);
-      if (patch.length > MAX_AGENT_DIFF_BYTES) throw new Error("Agent diff exceeds 64 MiB");
-      const sha256 = createHash("sha256").update(patch).digest("hex");
-      return [encodeFrameHeader({ op: "agent-diff", base, size: patch.length, sha256 }), patch];
+      return encodeDiffReply(await deps.captureDiff(request.repo, request.id, request.base, signal), request.base);
     },
     errorReason: sendDiagnostic,
     recheckPairing: true,
+    rightPaneRead: true,
   },
   "watch-log": {
     serve: ({ conn, stream, from, peerName, deps, stillPaired }) => serveWatchLog(conn, stream, from, peerName, deps, stillPaired),

@@ -14437,7 +14437,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.repos = [{ name: "ITSYBITSY", path: "/local/app" }];
     dashboard.handleInput("o");
     await waitFor(() => dashboard.notice === "No changes to show — diff is empty");
-    expect(service.fetchAgentDiff.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
+    expect(service.fetchAgentDiff.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc", "main"]]);
     selectByKey(dashboard, repoKey("other-repo"));
     expect(dashboard.refuseKey("o")).toBe(true);
   });
@@ -14459,7 +14459,7 @@ describe("Unified peer repos in the Agents tree", () => {
       await Bun.write(join(repo, "tracked"), "after\n");
       const patch = (await Bun.$`git diff --binary HEAD`.cwd(repo).quiet()).stdout;
       await Bun.$`git restore tracked`.cwd(repo).quiet();
-      service.fetchAgentDiff.mockResolvedValue({ base, patch });
+      service.fetchAgentDiff.mockResolvedValue({ base, patch, manager: null });
       dashboard.repos = [{ name: "itsybitsy", path: repo }];
       const tool = join(root, "tool");
       await writeFile(tool, '#!/bin/bash\nprintf "%s\\n" "$1" > ../launched\n', { mode: 0o700 });
@@ -14472,6 +14472,79 @@ describe("Unified peer repos in the Agents tree", () => {
       await sweepDiffCopies(staging);
       expect((await Bun.file(join(dir, "launched")).text()).trim()).toBe(base);
       expect(await Bun.file(join(dir, "repo/tracked")).text()).toBe("after\n");
+      expect(await Bun.file(join(repo, "tracked")).text()).toBe("before\n");
+    } finally {
+      const active = agentActions.getActiveDiffProc();
+      agentActions.killActiveDiffProc();
+      await active?.proc.exited;
+      stage.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("O asks for the manager base under o's checks, and shows the agent machine's refusal or busy reply as its notice", async () => {
+    const { dashboard, service } = setup();
+    selectByKey(dashboard, WORKER_KEY);
+    dashboard.diffTool = undefined;
+    dashboard.handleInput("O");
+    expect(dashboard.notice).toContain("No diff tool configured");
+    dashboard.diffTool = "diff-tool";
+    service.remoteStartDenial = "Human caller required";
+    dashboard.handleInput("O");
+    expect(dashboard.notice).toBe("Human caller required");
+    service.remoteStartDenial = null;
+    dashboard.handleInput("O");
+    expect(dashboard.notice).toBe("Open diff needs itsybitsy on this machine");
+    expect(service.fetchAgentDiff).not.toHaveBeenCalled();
+    dashboard.repos = [{ name: "ITSYBITSY", path: "/local/app" }];
+    service.fetchAgentDiff.mockRejectedValueOnce(new PeerErrorReply("Manager branch agent/manager-def not found — manager may have been merged or retired"));
+    dashboard.handleInput("O");
+    await waitFor(() => dashboard.notice === "Manager branch agent/manager-def not found — manager may have been merged or retired" && !agentActions.getDiffToolLaunching());
+    service.fetchAgentDiff.mockRejectedValueOnce(new PeerBusyReply("busy, try again"));
+    dashboard.handleInput("O");
+    await waitFor(() => dashboard.notice === "busy, try again" && !agentActions.getDiffToolLaunching());
+    expect(service.fetchAgentDiff.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc", "manager"], [PEER_B, "itsybitsy", "worker-abc", "manager"]]);
+    selectByKey(dashboard, repoKey("other-repo"));
+    expect(dashboard.refuseKey("O")).toBe(true);
+  });
+
+  test("remote O passes the manager's branch to the tool, in a fresh checkout that has the agent machine's tip", async () => {
+    const { dashboard, service } = setup();
+    selectByKey(dashboard, WORKER_KEY);
+    const root = await mkdtemp(join(tmpdir(), "remote-tool-"));
+    const staging = join(root, "staging");
+    const stage = spyOn(runtimeNames, "transferStagingRoot").mockReturnValue(staging);
+    try {
+      const repo = join(root, "local");
+      await mkdir(repo);
+      await Bun.$`git init -qb main`.cwd(repo).quiet();
+      await Bun.write(join(repo, "tracked"), "before\n");
+      await Bun.$`git add tracked`.cwd(repo).quiet();
+      await Bun.$`git -c user.name=test -c user.email=test@example.org commit -qm base`.cwd(repo).quiet();
+      const base = (await Bun.$`git rev-parse HEAD`.cwd(repo).text()).trim();
+      // What the agent's machine sends: the patches from the merge base to its manager's tip and to its worktree.
+      await Bun.write(join(repo, "tracked"), "the manager's tip\n");
+      const managerPatch = (await Bun.$`git diff --binary HEAD`.cwd(repo).quiet()).stdout;
+      await Bun.write(join(repo, "tracked"), "the worker's edit\n");
+      const patch = (await Bun.$`git diff --binary HEAD`.cwd(repo).quiet()).stdout;
+      await Bun.$`git restore tracked`.cwd(repo).quiet();
+      service.fetchAgentDiff.mockResolvedValue({ base, patch, manager: { ref: "agent/manager-def", patch: managerPatch } });
+      dashboard.repos = [{ name: "itsybitsy", path: repo }];
+      const tool = join(root, "tool");
+      await writeFile(tool, '#!/bin/bash\nprintf "%s\\n" "$1" > ../launched\n', { mode: 0o700 });
+      dashboard.diffTool = tool;
+      dashboard.handleInput("O");
+      // The local O's notice, naming the manager's branch as the agent's machine does.
+      await waitFor(() => dashboard.notice === `Opened diff vs agent/manager-def in ${tool}` && !agentActions.getDiffToolLaunching());
+      expect(service.fetchAgentDiff.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc", "manager"]]);
+      const [name] = await readdir(join(staging, "diffs"));
+      const dir = join(staging, "diffs", name!);
+      await waitFor(() => agentActions.getActiveDiffProc() === null);
+      expect((await Bun.file(join(dir, "launched")).text()).trim()).toBe("agent/manager-def");
+      expect(await Bun.file(join(dir, "repo/tracked")).text()).toBe("the worker's edit\n");
+      expect(await Bun.$`git show agent/manager-def:tracked`.cwd(join(dir, "repo")).text()).toBe("the manager's tip\n");
+      // This machine's repo is untouched: no manager branch, its file as it was.
+      expect((await Bun.$`git branch --list agent/manager-def`.cwd(repo).text()).trim()).toBe("");
       expect(await Bun.file(join(repo, "tracked")).text()).toBe("before\n");
     } finally {
       const active = agentActions.getActiveDiffProc();

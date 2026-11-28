@@ -4874,7 +4874,8 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
       dashboard.agentTree.flatList.find(row => row.kind === "system-coordinator")?.state, dashboard.repoCloneInfo),
     (message, kind) => dashboard.remoteAgentStarted(message, kind));
   peerDeps.captureAgent = (repo, id, lines) => captureAgentPane(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, lines);
-  peerDeps.captureDiff = (repo, id) => captureAgentDiff(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
+  // `o` and `O` (SPEC §20.4 "Remote agent diffs"): bounded git, stopped by the connection's signal.
+  peerDeps.captureDiff = (repo, id, base, signal) => captureAgentDiff(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, base, { signal });
   peerDeps.readPrompt = (repo, id) => readAgentPromptText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id);
   // The right-pane reads (SPEC §20.4 "Agent right-pane reads") serve the agents the link reports.
   peerDeps.readDiffText = (repo, id, signal) => readAgentDiffText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });

@@ -60,7 +60,7 @@ import { openScheduledTab, type ScheduledTabOptions } from "./scheduled-dialog";
 import { displayState, computeStateColWidth, remoteRowFields, AGE_COL_WIDTH } from "./agent-tree";
 import type { RemoteMessageEntry } from "./peer-repos";
 import {
-  localAgentHandle, questionAsker, remoteAgentHandle, selectedAgentHandle, selectedRemoteRow, showCoordinatorResetResult, showTeardownResult, worktreeDiff,
+  localAgentHandle, questionAsker, remoteAgentHandle, selectedAgentHandle, selectedRemoteRow, showCoordinatorResetResult, showTeardownResult,
   type AgentHandle, type RemoteAgentEntry, type SendControls, type SendDialogControls,
 } from "./agent-handle";
 import { fullyQualifiedAgentId } from "./row-keys";
@@ -2326,25 +2326,14 @@ export async function handleOpenDiffTool(ctx: ActionCtx) {
  * merge-base). Shows the worker's changes alongside the inverse of whatever
  * the manager's branch has accumulated since the worker was spawned, so you
  * can compare the worker's in-flight work with the manager's current state.
- * Local agents only.
+ * A remote agent's worktree and manager's branch come from its machine
+ * (SPEC §20.4).
  */
 export async function handleOpenDiffToolVsManager(ctx: ActionCtx) {
-  const agent = ctx.agentTree.selectedAgent;
-  await openDiffTool(ctx, agent && {
-    id: agent.id,
-    prepare: () => worktreeDiff(agent, async (cwd, agent) => {
-      const manager = agent.meta.manager;
-      if (!manager) return { error: "Agent has no manager — use 'o' to diff against main" };
-      const managerBranch = `agent/${manager}`;
-      const verifyProc = Bun.spawn(
-        ["git", "rev-parse", "--verify", "--quiet", managerBranch],
-        { cwd, stdout: "ignore", stderr: "ignore" },
-      );
-      if ((await verifyProc.exited) !== 0) {
-        return { error: `Manager branch ${managerBranch} not found — manager may have been merged or retired` };
-      }
-      return { ref: managerBranch };
-    }).then(({ cwd, ref }) => ({ cwd, managerRef: ref })),
+  const handle = selectedAgentHandle(ctx);
+  await openDiffTool(ctx, handle && {
+    id: handle.id,
+    prepare: () => handle.diffVsManager().then(({ cwd, ref }) => ({ cwd, managerRef: ref })),
   });
 }
 

@@ -165,9 +165,9 @@ describe("agent handle: capability sets", () => {
     expect(sorted(handle.capabilities)).toEqual([
       ...REMOTE_ROW_CAPABILITIES,
       "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans",
-      "merge", "retire", "pause", "resume", "permissions", "diff", "nickname", "nuke", "reassign",
+      "merge", "retire", "pause", "resume", "permissions", "diff", "nickname", "nuke", "reassign", "diff-vs-manager",
     ].sort() as Capability[]);
-    for (const local of ["input", "diff-vs-manager", "worktree", "ghostty", "snapshot", "clone-here"] as const) {
+    for (const local of ["input", "worktree", "ghostty", "snapshot", "clone-here"] as const) {
       expect(handle.capabilities.has(local)).toBe(false);
       expect(handle.refusal(local)).toEqual(READ_ONLY);
     }
@@ -176,7 +176,7 @@ describe("agent handle: capability sets", () => {
   test("a remote repo coordinator keeps send, scroll, questions, terminal, mark and ERRORS' keys, but no lifecycle action", () => {
     const handle = remoteAgentHandle(makeCtx().ctx, remoteRow({ agentType: "repo-coordinator" }));
     expect(sorted(handle.capabilities)).toEqual([...REMOTE_ROW_CAPABILITIES, "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans"].sort() as Capability[]);
-    for (const action of ["merge", "retire", "pause", "resume", "permissions", "diff", "nickname", "nuke", "reassign"] as const) {
+    for (const action of ["merge", "retire", "pause", "resume", "permissions", "diff", "nickname", "nuke", "reassign", "diff-vs-manager"] as const) {
       expect(handle.capabilities.has(action)).toBe(false);
       expect(handle.refusal(action)).toEqual(READ_ONLY);
     }
@@ -360,10 +360,11 @@ describe("remote agent handle: peer requests", () => {
     expect(fixture.calls.remoteEsc).toEqual([row, row]);
   });
 
-  test("diff and terminal refuse at once without a peer service", () => {
+  test("diff, diff vs manager and terminal refuse at once without a peer service", () => {
     const { ctx, calls } = makeCtx();
     const handle = remoteAgentHandle(ctx, remoteRow());
     expect(() => handle.diffDirectory()).toThrow("Remote diffs are unavailable");
+    expect(() => handle.diffVsManager()).toThrow("Remote diffs are unavailable");
     expect(handle.openTerminal()).toBe(false);
     expect(calls.notices).toHaveLength(1);
   });

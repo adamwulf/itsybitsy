@@ -401,7 +401,7 @@ const KEYS: readonly KeyCase[] = [
   // Open
   k("w", { local: ran("handleOpenWorktree"), remote: "" }),
   k("o", { local: ran("handleOpenDiffTool"), remote: "A" }),
-  k("O", { local: ran("handleOpenDiffToolVsManager"), remote: "" }),
+  k("O", { local: ran("handleOpenDiffToolVsManager"), remote: "A" }),
   k("G", { local: ran("handleOpenGhostty"), remote: "" }),
   k("C", { local: ran("handleOpenGhosttyTmux"), remote: "AC" }),
   k("S", { local: ran("handleSnapshot"), remote: "" }),
@@ -454,7 +454,7 @@ const PALETTE: readonly PaletteCase[] = [
   { label: "clone repo here (peer-only repo) — c", local: ran("handleCloneHere"), remote: "H" },
   { label: "open worktree — w", local: ran("handleOpenWorktree"), remote: "" },
   { label: "open diff in tool — o", local: ran("handleOpenDiffTool"), remote: "A" },
-  { label: "open diff vs manager in tool — O", local: ran("handleOpenDiffToolVsManager"), remote: "" },
+  { label: "open diff vs manager in tool — O", local: ran("handleOpenDiffToolVsManager"), remote: "A" },
   { label: "open in Ghostty (repo/worktree) — G", local: ran("handleOpenGhostty"), remote: "" },
   { label: "open in Ghostty (Claude tmux) — C", local: ran("handleOpenGhosttyTmux"), remote: "AC" },
   { label: "debug snapshot — S", local: ran("handleSnapshot"), remote: "" },
@@ -992,7 +992,7 @@ describe("action matrix: a local and a remote agent with the same id never reach
     const who = local ? LOCAL : ROW;
     const label = local ? "worker-abc" : "Laptop B/itsybitsy/worker-abc";
 
-    test(`the ${where} worker-abc: x m P R b s o C . reach only its ${local ? "ib-commands and local paths" : "peer calls"}, named ${label}`, async () => {
+    test(`the ${where} worker-abc: x m P R b s o O C . reach only its ${local ? "ib-commands and local paths" : "peer calls"}, named ${label}`, async () => {
       const f = twinsFixture();
       const d = f.d;
       if (local) f.selectLocal();
@@ -1063,7 +1063,13 @@ describe("action matrix: a local and a remote agent with the same id never reach
         // o: the worktree, or a copy of the diff from Laptop B.
         d.handleInput("o");
         await noticed(d, local ? "Worktree no longer exists — agent may have been merged" : "No changes to show — diff is empty");
-        expect(boundary.take()).toEqual(local ? [] : [["fetchAgentDiff", [PEER_B, "itsybitsy", "worker-abc"]]]);
+        expect(boundary.take()).toEqual(local ? [] : [["fetchAgentDiff", [PEER_B, "itsybitsy", "worker-abc", "main"]]]);
+
+        // O: the worktree against its manager's branch, or a copy of both from Laptop B.
+        d.setNotice("before O", "info");
+        d.handleInput("O");
+        await noticed(d, local ? "Worktree no longer exists — agent may have been merged" : "No changes to show — diff is empty");
+        expect(boundary.take()).toEqual(local ? [] : [["fetchAgentDiff", [PEER_B, "itsybitsy", "worker-abc", "manager"]]]);
 
         // C: its tmux session in Ghostty, or a terminal on Laptop B's.
         d.handleInput("C");

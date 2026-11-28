@@ -125,6 +125,7 @@ import { cleanMachineName } from "../machine-name";
 import { TransferActivity, type ActiveTransfer } from "./transfer-activity";
 import { requestWatchLog } from "./peer-link";
 import type { PeerDenials, PeerLogFile, PeerLogReply, PeerLogWindowRequest } from "./agent-reads";
+import type { AgentDiff, AgentDiffBase } from "./agent-diff";
 import type { AgentProbe } from "../agent-probe";
 import { encodeWatchLogOutput, readWatchLogFiles, type PeerWatchLog } from "./watch-log-files";
 import { IB_VERSION } from "../ib-version";
@@ -882,12 +883,13 @@ export class PeerService {
     return this.poller.fetchPane(peerId, target, lines);
   }
 
-  async fetchAgentDiff(peerId: string, repo: string, id: string) {
-    if (this.remoteStartDenial !== null) throw new Error(this.remoteStartDenial);
-    if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
-    const conn = this.poller.connectedConnection(peerId);
-    if (!conn) throw new Error("Machine is disconnected");
-    return requestAgentDiff(conn, repo, id, this.deps.setTimer);
+  /**
+   * The agent's diff from its machine for `o` (`main`) or `O` (`manager`),
+   * under the caller decision, the pairing and the connected link, as a
+   * right-pane read (`readLink`).
+   */
+  async fetchAgentDiff(peerId: string, repo: string, id: string, base: AgentDiffBase): Promise<AgentDiff> {
+    return requestAgentDiff(await this.readLink(peerId), repo, id, base, this.deps.setTimer);
   }
 
   async fetchAgentPrompt(peerId: string, repo: string, id: string): Promise<string> {

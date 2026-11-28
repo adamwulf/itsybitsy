@@ -461,7 +461,7 @@ describe("the responder's op table", () => {
     agents: [{}, { op: "agents" }],
     "coordinator-pane": [{ captureCoordinator: async () => ({ state: "running", text: "pane" }) }, { op: "coordinator-pane", lines: 200 }],
     "agent-pane": [{ captureAgent: async () => ({ state: "running", text: "pane" }) }, { op: "agent-pane", repo: "app", id: "worker", lines: 200 }],
-    "agent-diff": [{ captureDiff: async () => ({ base: "0".repeat(40), patch: Buffer.from("diff") }) }, { op: "agent-diff", repo: "app", id: "worker" }],
+    "agent-diff": [{ captureDiff: async () => ({ base: "0".repeat(40), patch: Buffer.from("diff"), manager: null }) }, { op: "agent-diff", repo: "app", id: "worker", base: "main" }],
     "agent-prompt": [{ readPrompt: async () => "the prompt" }, { op: "agent-prompt", repo: "app", id: "worker" }],
     "agent-diff-text": [{ readDiffText: async () => ({ text: "diff", cut: false }) }, { op: "agent-diff-text", repo: "app", id: "worker" }],
     "agent-status": [{ readStatus: async () => ({ text: "status", cut: false }) }, { op: "agent-status", repo: "app", id: "worker" }],
@@ -769,7 +769,7 @@ describe("the right-pane reads' admission (SPEC §20.4 \"Agent right-pane reads\
     }
   });
 
-  test("agent-pane, agent-prompt and the agent-diff patch take no slot: they run with every slot held, and a right-pane read runs beside them", async () => {
+  test("agent-pane and agent-prompt take no slot: they run with every slot held, and a right-pane read runs beside them", async () => {
     const slots = new RightPaneReadSlots(1, 1);
     const gate = Promise.withResolvers<void>();
     let olderRunning = 0;
@@ -782,7 +782,6 @@ describe("the right-pane reads' admission (SPEC §20.4 \"Agent right-pane reads\
       rightPaneReads: slots,
       captureAgent: () => older({ state: "running", text: "pane" }),
       readPrompt: () => older("the prompt"),
-      captureDiff: () => older({ base: "0".repeat(40), patch: Buffer.from("diff") }),
       readStatus: async () => ({ text: "status", cut: false }),
     });
     try {
@@ -791,18 +790,85 @@ describe("the right-pane reads' admission (SPEC §20.4 \"Agent right-pane reads\
       const pending = [
         ask(side.a, { op: "agent-pane", repo: "app", id: "worker", lines: 200 }),
         ask(side.a, { op: "agent-prompt", repo: "app", id: "worker" }),
-        ask(side.a, { op: "agent-diff", repo: "app", id: "worker" }),
       ];
-      await waitFor(() => olderRunning === 3, { message: "the three older reads running with every slot held" });
+      await waitFor(() => olderRunning === 2, { message: "the two older reads running with every slot held" });
       release();
       // The older reads hold no slot, so the freed one admits a right-pane read while they run.
       expect(opOf(await ask(side.a, READS["agent-status"]))).toBe("agent-status");
       gate.resolve();
-      const [pane, prompt, diff] = await Promise.all(pending);
+      const [pane, prompt] = await Promise.all(pending);
       expect(opOf(pane!)).toBe("agent-pane");
       expect(opOf(prompt!)).toBe("agent-prompt");
-      expect(diff).toContain("\"op\":\"agent-diff\"");
     } finally { await side.close(); }
+  });
+
+  const DIFF_REQUESTS = {
+    main: { op: "agent-diff", repo: "app", id: "worker", base: "main" },
+    manager: { op: "agent-diff", repo: "app", id: "worker", base: "manager" },
+  } as const;
+  const CAPTURED = {
+    main: { base: "0".repeat(40), patch: Buffer.from("diff"), manager: null },
+    manager: { base: "0".repeat(40), patch: Buffer.from("diff"), manager: { ref: "agent/mgr", patch: Buffer.from("manager") } },
+  } as const;
+
+  /** A diff capture held open until `finish()`, or until its connection's signal aborts; `bases` lists each call's base. */
+  function heldCapture() {
+    const gate = Promise.withResolvers<void>();
+    const bases: string[] = [];
+    const captureDiff: PeerResponderDeps["captureDiff"] = async (_repo, _id, base, signal) => {
+      bases.push(base);
+      await new Promise<void>((resolve, reject) => {
+        void gate.promise.then(resolve);
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+      return CAPTURED[base];
+    };
+    return { captureDiff, bases, finish: () => gate.resolve() };
+  }
+
+  test.each(["main", "manager"] as const)("the agent-diff patch (%s base) takes the right-pane reads' slots: with them full it is refused with busy at once and captures nothing", async base => {
+    const slots = new RightPaneReadSlots();
+    const { deps, started, finish } = heldReaders();
+    let captures = 0;
+    const side = connect(ID_A, { ...deps, rightPaneReads: slots, captureDiff: async () => { captures++; return CAPTURED[base]; } });
+    try {
+      const admitted = [ask(side.a, READS["agent-diff-text"]), ask(side.a, READS["agent-status"])];
+      await waitFor(() => started.length === 2, { message: "the peer's two reads running" });
+      expect(await ask(side.a, DIFF_REQUESTS[base])).toBe(BUSY);
+      expect(captures).toBe(0);
+      finish();
+      await Promise.all(admitted);
+      await released(slots);
+      expect(await ask(side.a, DIFF_REQUESTS[base])).toContain("\"op\":\"agent-diff\"");
+      expect(captures).toBe(1);
+    } finally { await side.close(); }
+  });
+
+  test("a running agent-diff capture holds a slot that a right-pane read then cannot take, and frees it on success, failure and disconnect", async () => {
+    const slots = new RightPaneReadSlots(1, 1);
+    const held = heldCapture();
+    let failing = false;
+    const answering = connect(ID_A, { rightPaneReads: slots, readStatus: async () => ({ text: "status", cut: false }), captureDiff: async (_repo, _id, base) => {
+      if (failing) throw new Error("git failed");
+      return CAPTURED[base];
+    } });
+    const gone = connect(ID_A, { rightPaneReads: slots, captureDiff: held.captureDiff });
+    try {
+      expect(await ask(answering.a, DIFF_REQUESTS.manager)).toContain("\"op\":\"agent-diff\"");
+      await released(slots);
+      failing = true;
+      expect(await ask(answering.a, DIFF_REQUESTS.main)).toBe(JSON.stringify({ op: "error", reason: "git failed" }));
+      await released(slots);
+      const cut = ask(gone.a, DIFF_REQUESTS.manager);
+      await waitFor(() => held.bases.length === 1, { message: "the held capture running" });
+      expect(await ask(answering.a, READS["agent-status"])).toBe(BUSY);
+      expect(await ask(answering.a, DIFF_REQUESTS.main)).toBe(BUSY);
+      await gone.close();
+      expect(await cut).toStartWith("Error: ");
+      await released(slots);
+      expect(opOf(await ask(answering.a, READS["agent-status"]))).toBe("agent-status");
+      expect(held.bases).toEqual(["manager"]);
+    } finally { await answering.close(); }
   });
 
   const PROBE_REQUEST = { op: "agent-probe", repo: "app", id: "worker" };

@@ -40,7 +40,7 @@ import { sendTmuxEscape } from "../tmux-poller";
 import { openInGhostty } from "../ghostty";
 import { openRemoteTerminal } from "../peers/terminal-window";
 import { remoteTerminalDenial } from "../peers/remote-start-caller";
-import { EMPTY_DIFF, prepareDiffCopy } from "../peers/agent-diff";
+import { EMPTY_DIFF, prepareDiffCopy, type AgentDiff, type AgentDiffBase } from "../peers/agent-diff";
 import type { ActionCtx } from "./agent-actions";
 import { reassignCandidates } from "./agent-forest";
 import { agentDisplayName } from "./agent-tree";
@@ -174,6 +174,14 @@ export interface AgentHandle extends RowAccess, MessageRecipient {
    * otherwise.
    */
   diffDirectory(): Promise<string>;
+  /**
+   * `O`: the directory the diff tool runs in and the manager's branch it
+   * diffs against (`agent/<manager>`): the worktree and its manager's branch
+   * locally, a copy of the worktree and of the manager's branch tip from its
+   * machine remotely (SPEC §20.4). It fails as {@link diffDirectory} does,
+   * with `O`'s notices (no manager, no manager branch, an empty diff).
+   */
+  diffVsManager(): Promise<{ cwd: string; ref: string }>;
   /**
    * `C`: open its session in a terminal. Returns false when it refused, with
    * a notice (no session, or the startup caller's denial for a peer).
@@ -313,6 +321,26 @@ export function worktreeDiff(
 }
 
 /**
+ * `O`'s base for a local agent: its manager's branch TIP (not the merge-base),
+ * so the diff shows the worker's changes alongside the inverse of whatever
+ * the manager's branch has accumulated since the worker was spawned. Or the
+ * notice for why there is none.
+ */
+async function managerBranchBase(cwd: string, agent: Agent): Promise<{ ref: string } | { error: string }> {
+  const manager = agent.meta.manager;
+  if (!manager) return { error: "Agent has no manager — use 'o' to diff against main" };
+  const managerBranch = `agent/${manager}`;
+  const verifyProc = Bun.spawn(
+    ["git", "rev-parse", "--verify", "--quiet", managerBranch],
+    { cwd, stdout: "ignore", stderr: "ignore" },
+  );
+  if ((await verifyProc.exited) !== 0) {
+    return { error: `Manager branch ${managerBranch} not found — manager may have been merged or retired` };
+  }
+  return { ref: managerBranch };
+}
+
+/**
  * The capabilities a remote agent has (SPEC §20.5); a remote repo coordinator
  * stays read-only. ERRORS' keys (`c`, Enter) act on this dashboard's own
  * list, not on the row, so every remote agent has them.
@@ -330,6 +358,7 @@ function remoteAgentCapabilities(row: RemoteAgentEntry): ReadonlySet<Capability>
       "nickname",
       "nuke",
       "reassign",
+      "diff-vs-manager",
     ];
   return new Set([...REMOTE_ROW_CAPABILITIES, "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans", ...actions]);
 }
@@ -465,6 +494,7 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
       ? grantAgentPermission(agent, change.allow)
       : setAgentSpawnCapability(agent, change.canSpawnChildren),
     diffDirectory: () => worktreeDiff(agent).then(({ cwd }) => cwd),
+    diffVsManager: () => worktreeDiff(agent, managerBranchBase),
     openTerminal: () => {
       const session = agent.meta.tmux_session;
       if (!session) { ctx.setNotice("No active tmux session", "error"); return false; }
@@ -502,6 +532,21 @@ function isRemoteRowSelected(ctx: HandleCtx, row: RemoteAgentEntry) {
 export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentHandle {
   const run = (options: Parameters<HandleCtx["runRemoteRowCommand"]>[1]) => ctx.runRemoteRowCommand(row, options);
   const label = `${row.peerName}/${row.remote.repoRegistryName}/${row.remote.id}`;
+  /**
+   * `o` and `O`: the agent's diff for `base` from its machine, in a local
+   * copy (SPEC §20.4). It throws at once without a peer service, under the
+   * caller's denial and without this machine's repo of that registry name.
+   */
+  const diffCopy = (base: AgentDiffBase): Promise<{ cwd: string; diff: AgentDiff }> => {
+    const service = ctx.peerService;
+    if (!service) throw new Error("Remote diffs are unavailable");
+    if (service.remoteStartDenial !== null) throw new Error(service.remoteStartDenial);
+    const { repoRegistryName: repo, id } = row.remote;
+    const local = ctx.repos.find(r => r.name.toLowerCase() === repo.toLowerCase());
+    if (!local) throw new Error(`Open diff needs ${repo} on this machine`);
+    return service.fetchAgentDiff(row.peerId, repo, id, base)
+      .then(async (diff) => ({ cwd: await prepareDiffCopy(local.path, repo, row.peerName, diff), diff }));
+  };
   return {
     where: "remote",
     id: row.remote.id,
@@ -584,15 +629,12 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
       ({ notifyError }) => ({ ok: true, ...(notifyError !== undefined && { notifyError }) }),
       (err) => ({ ok: false, error: (err as Error).message }),
     ),
-    diffDirectory: () => {
-      const service = ctx.peerService;
-      if (!service) throw new Error("Remote diffs are unavailable");
-      if (service.remoteStartDenial !== null) throw new Error(service.remoteStartDenial);
-      const { repoRegistryName: repo, id } = row.remote;
-      const local = ctx.repos.find(r => r.name.toLowerCase() === repo.toLowerCase());
-      if (!local) throw new Error(`Open diff needs ${repo} on this machine`);
-      return service.fetchAgentDiff(row.peerId, repo, id).then((diff) => prepareDiffCopy(local.path, repo, row.peerName, diff));
-    },
+    diffDirectory: () => diffCopy("main").then(({ cwd }) => cwd),
+    // The copy has the manager's branch under the name its machine gave, so the tool and its notice name it as a local O does.
+    diffVsManager: () => diffCopy("manager").then(({ cwd, diff }) => {
+      if (!diff.manager) throw new Error("Malformed agent-diff header");
+      return { cwd, ref: diff.manager.ref };
+    }),
     openTerminal: () => {
       // A local tmux session running `ib peer attach` (SPEC §20.5), under the
       // startup decision the dashboard's other peer requests use.

@@ -875,6 +875,13 @@ Required in the baseline:
   fewer lines. If the pane is unavailable, the watchdog reads up to the last
   1 MiB of the agent log and reports truncation. Brokered `--follow` requests
   fresh snapshots until Ctrl+C. Sandboxed sends use their own broker (§4C.9).
+- **`ib info`, `ib tree` / `ib agents`, `ib questions` / `ib q`, and
+  read-only `ib state`** use the worktree agent's watchdog to inspect
+  registered repos. The watchdog resolves the target for `info` and the
+  manager for `state --manager`. It can read other repos even when their
+  agent directories are invisible to the caller. The inspection request for
+  `state` accepts display options only. `state --cleanup` uses its existing
+  direct route.
 - **`ib new-agent` from a sandboxed manager** needs parent-repo `.itsybitsy/`
   mkdir + `.claude/settings.local.json` write — exactly what
   `deriveCodexParentRepoRoots` grants codex today (`ib-commands.ts:4708-4724`).
@@ -1265,7 +1272,11 @@ broker's. `src/lifecycle-broker.ts` adds:
   the requester's OWN repo only (a sandboxed agent manages agents only in its
   repo, matching the `--repo` refusal for spawns). The order for `retire` and
   `merge` is: parse, verify the requester, resolve the target, refuse a
-  self-target, authorize, run the normal `retireAgent()` / `mergeAgent()`. A
+  self-target, authorize, run the normal `retireAgent()` / `mergeAgent()`.
+  The client sends the original address, so an inaccessible registry entry
+  cannot prevent it from submitting the request. The watchdog resolves that
+  address, checks it belongs to the requester's repo, and applies the
+  relationship rule to the resolved agent. A
   `rehire` has no active target: authorize, then `rehireAgent()`.
 - **Nothing rests on an unsealed field of the requester's meta.** `AGENTDIR` is
   a write root for every agent, so every agent can write its own `meta.json`,

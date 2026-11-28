@@ -429,9 +429,12 @@ function boundedStartRead(git: BoundedGit): ProcessStartRead {
  * are read, so they are as fresh as the answer, by the local panel's rule
  * (`probeProcessLights`). The CLI light's start time comes from the shared
  * process-start cache, and on a miss from `ps` run like the git commands,
- * under the same deadline and signal (see {@link boundedStartRead}).
+ * under the same deadline and signal (see {@link boundedStartRead}). The
+ * Tmux light reads `liveTmuxSessions()` when it is computed: the watcher
+ * replaces its set on each refresh, so a set taken when the request arrived
+ * could be a refresh behind.
  */
-export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions: ReadonlySet<string>, repo: string, id: string,
+export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions: () => ReadonlySet<string>, repo: string, id: string,
   options: GitReadOptions = {}): Promise<AgentProbe> {
   const agent = findSharedAgent(agents, repo, id);
   const { signal } = options;
@@ -458,7 +461,7 @@ export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions:
       getWorktreeHead(worktree, runner()),
       getCommitsSinceParent(worktree, agentParentBranch(agent), runner()),
     ]);
-    const lights = await probeProcessLights(agent, () => liveTmuxSessions, boundedStartRead(git));
+    const lights = await probeProcessLights(agent, liveTmuxSessions, boundedStartRead(git));
     // A halted command's field is already null; its group is gone once the halt is done.
     await halting;
     signal?.throwIfAborted();

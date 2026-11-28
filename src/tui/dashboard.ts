@@ -4858,9 +4858,10 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   peerDeps.readStatus = (repo, id, signal) => readAgentStatusText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
   peerDeps.readLog = (repo, id, file, window, signal) => readAgentLogWindow(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, file, window, { signal });
   peerDeps.readDenials = (repo, id, signal) => readAgentDenials(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
-  // The info panel's probe (SPEC §20.4 "Agent probe"): its Tmux light from the live sessions the local info panel reads.
+  // The info panel's probe (SPEC §20.4 "Agent probe"): its Tmux light from the live sessions the local info panel reads,
+  // read when the light is computed, since each refresh replaces the watcher's set.
   peerDeps.readProbe = (repo, id, signal) =>
-    readAgentProbe(dashboard.watcher?.lastDetectedAgents ?? [], dashboard.watcher?.lastLiveTmuxSessions ?? new Set(), repo, id, { signal });
+    readAgentProbe(dashboard.watcher?.lastDetectedAgents ?? [], () => dashboard.watcher?.lastLiveTmuxSessions ?? new Set(), repo, id, { signal });
   // Remote terminals (SPEC §20.4) attach to the same agents the link reports.
   peerDeps.terminal = localTerminalHost(() => dashboard.watcher?.lastDetectedAgents ?? []);
   const peerService = new PeerService(peerDeps);

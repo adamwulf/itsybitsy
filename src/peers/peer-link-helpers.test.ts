@@ -898,7 +898,7 @@ describe("the agent-probe op's rules (SPEC §20.4 \"Agent probe\")", () => {
 
   test("a wrong repo and an unknown agent get one refusal: Agent not found", async () => {
     const worker = makeAgent({ id: "worker", repoName: "App", repoRegistryName: "App", repoPath: "/repos/app" });
-    const side = serve({ readProbe: (repo, id, signal) => readAgentProbe([worker], new Set(), repo, id, { signal }) });
+    const side = serve({ readProbe: (repo, id, signal) => readAgentProbe([worker], () => new Set(), repo, id, { signal }) });
     const refused = JSON.stringify({ op: "error", reason: "Agent not found" });
     expect(text(await rawRequest(side.a, { op: "agent-probe", repo: "lib", id: "worker" }))).toBe(refused);
     expect(text(await rawRequest(side.a, { op: "agent-probe", repo: "App", id: "missing" }))).toBe(refused);

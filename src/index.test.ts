@@ -1,5 +1,5 @@
 import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
-import { chmod, mkdir, mkdtemp, rm } from "fs/promises";
+import { chmod, mkdir, mkdtemp, rm, utimes } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import { makeAgent, makeSpawnResult } from "./test-utils";
@@ -452,9 +452,79 @@ describe("CLI arg parsing", () => {
   });
 
   test("list with no repos shows message", async () => {
-    const { stdout, exitCode } = await runCli(["list"]);
-    expect(stdout).toContain("No repos registered");
-    expect(exitCode).toBe(0);
+    const result = await runCli(["list", "--json"]);
+    expect(result).toMatchObject({
+      stdout: "No repos registered. Use 'ib add <path>' to add one.\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  });
+
+  test.each([
+    { args: ["--manager"], error: "Usage: ib <command> <agent-id>" },
+    { args: ["--manager", ""], error: "Usage: ib <command> <agent-id>" },
+    { args: ["--manager", "--json"], error: "Agent not found: --json" },
+    { args: ["--manager", "@missing/agent-manager"], error: "Error: no repo or team named: missing" },
+  ])("list preserves the manager error for $args", async ({ args, error }) => {
+    const result = await runCli(["list", ...args]);
+    expect(result).toMatchObject({ stdout: "", stderr: error + "\n", exitCode: 1 });
+  });
+
+  test("list --json uses the caller's repo to resolve a manager and lists all of their descendants", async () => {
+    const otherRepo = await cli.addRepo("other");
+    const repo = await cli.addRepo("project", { nickname: "Project" });
+    await cli.addAgent(otherRepo, "agent-manager", { nickname: "lead" });
+    await cli.addAgent(otherRepo, "agent-other", { manager: "agent-manager" });
+    await cli.addAgent(repo, "agent-root");
+    const manager = await cli.addAgent(repo, "agent-manager", { nickname: "lead", manager: "agent-root" });
+    await cli.addAgent(repo, "agent-child", {
+      manager: manager.id, tmux_session: "", nickname: "child", prompt: "Task", summary: "Summary",
+      worker: true, model: "sonnet", agentType: "worker",
+    });
+    await cli.addAgent(repo, "agent-grandchild", { manager: "agent-child", tmux_session: "" });
+
+    const result = await runCli(["list", "--json", "--manager", "lead"], { cwd: manager.sessionCwd });
+    expect(result).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(JSON.parse(result.stdout)).toEqual([
+      {
+        id: "agent-child", nickname: "child", state: "stopped", age: expect.any(String),
+        model: "sonnet", worker: true, agentType: "worker", manager: manager.id,
+        repo: "Project", repoPath: repo, prompt: "Task", summary: "Summary", orphaned: false,
+      },
+      {
+        id: "agent-grandchild", nickname: null, state: "stopped", age: expect.any(String),
+        model: "unknown", worker: false, agentType: null, manager: "agent-child",
+        repo: "Project", repoPath: repo, prompt: "", summary: null, orphaned: false,
+      },
+    ]);
+  });
+
+  test("ls prints grouped text and verbose warnings on stderr", async () => {
+    const repo = await cli.addRepo("project", { nickname: "Project" });
+    const otherRepo = await cli.addRepo("other");
+    await cli.addAgent(repo, "agent-worker", {
+      nickname: "worker", worker: true, model: "sonnet", manager: "agent-missing", tmux_session: "",
+    });
+    const broken = await cli.addAgent(otherRepo, "agent-broken");
+    const metaPath = join(broken.agentDir, "meta.json");
+    await Bun.write(metaPath, "{}");
+    await utimes(broken.agentDir, 0, 0);
+
+    const result = await runCli(["ls", "-v"]);
+    expect(result.exitCode).toBe(0);
+    expect(Bun.stripANSI(result.stdout).split("\n")).toEqual([
+      `Project  →  ${repo}`,
+      expect.stringMatching(/^⚠ ⚙ worker \(agent-worker\)  stopped  \d+d  sonnet  mgr:-missing$/),
+      "",
+      `other  →  ${otherRepo}`,
+      "  (no agents)",
+      "",
+    ]);
+    expect(result.stderr).toBe(`Warning: Malformed ${metaPath}: missing or invalid 'id'\n`);
+
+    const quiet = await runCli(["list", "--json"]);
+    expect(quiet).toMatchObject({ stderr: "", exitCode: 0 });
+    expect(JSON.parse(quiet.stdout)).toMatchObject([{ id: "agent-worker", orphaned: true }]);
   });
 
   test("send without agent-id exits with error", async () => {

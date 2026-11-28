@@ -18,7 +18,10 @@ import { kernelSandboxStatus } from "./agent-cli";
 import { resolvePathsConfig } from "./sandbox";
 import { isValidAgentId, isValidPeerSenderIdSegment, isValidShellPath, tmuxSessionTarget } from "./validation";
 import { resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./hooks/shared";
+import { collectAgents, listAgents, type ListOptions } from "./list-command";
 import { findOwnRepo, matchAgentById, resolveAgentTarget, resolveTarget } from "./resolve-target";
+
+export { collectAgents };
 
 // `ib send` target resolution lives in resolve-target.ts (the watchdog's send
 // broker uses it too); re-exported here for existing callers.
@@ -44,28 +47,6 @@ export async function resolveHookLogAgentDir(cwd: string, agentId?: string): Pro
     }
   }
   return resolveAgentDir(cwd, agentId);
-}
-
-/**
- * Collect non-archived agents for display, optionally filtered by manager.
- * Recursively walks children, pushing { agent, depth } into the result array.
- * This draws the tree (`ib list`, `ib state`); `--manager` lists the agents
- * a manager manages by metadata instead (collectManagedAgents in agents.ts).
- */
-export function collectAgents(
-  agent: Agent,
-  depth: number,
-  managerFilter: string | null,
-  result: { agent: Agent; depth: number }[],
-): void {
-  if (agent.archived) return;
-  if (managerFilter) {
-    if (agent.meta.manager !== managerFilter && agent.id !== managerFilter) return;
-  }
-  result.push({ agent, depth });
-  for (const child of agent.children) {
-    collectAgents(child, depth + 1, managerFilter, result);
-  }
 }
 
 /** Format the resolved filesystem policy shown by `ib info <id>`. */
@@ -1342,93 +1323,17 @@ export async function main() {
     }
     case "list":
     case "ls": {
-      const { readAllAgents, buildAgentTree, collectManagedAgents, detectAgentStates } = await import("./agents");
-      const repos = await listRepos();
-      // Filter by --manager flag if provided
       const managerIdx = args.indexOf("--manager");
-      const manager = managerIdx !== -1 ? await requireAgent(args[managerIdx + 1], repos) : null;
-      if (repos.length === 0) {
-        console.log("No repos registered. Use 'ib add <path>' to add one.");
-        break;
-      }
-      const jsonOutput = args.includes("--json");
-
-      const verbose = args.includes("--verbose") || args.includes("-v");
-      const { agents, errors } = await readAllAgents(repos.map((r) => ({ path: r.path, name: repoDisplayName(r) })), false);
-      if (verbose) {
-        for (const err of errors) {
-          console.error(`Warning: ${err.error}`);
-        }
-      }
-      // Read-only display: don't reap (ib list never mutates agent state).
-      await detectAgentStates(agents, { reap: false });
-      const roots = buildAgentTree(agents);
-
-      if (jsonOutput) {
-        // With --manager, the agents it manages by meta.manager (SPEC §9.3), not the drawn tree.
-        const agentsToShow: { agent: Agent; depth: number }[] = manager ? collectManagedAgents(agents, manager) : [];
-        if (!manager) for (const root of roots) collectAgents(root, 0, null, agentsToShow);
-        const jsonData = agentsToShow.map(({ agent: a }) => ({
-          id: a.id,
-          nickname: a.meta.nickname ?? null,
-          state: a.state,
-          age: a.age,
-          model: a.meta.model,
-          worker: a.meta.worker,
-          agentType: a.meta.agentType ?? null,
-          manager: a.meta.manager ?? null,
-          repo: a.repoName,
-          repoPath: a.repoPath,
-          prompt: a.meta.prompt,
-          summary: a.meta.summary ?? null,
-          orphaned: a.orphaned ?? false,
-        }));
-        console.log(JSON.stringify(jsonData, null, 2));
-        break;
-      }
-
-      const { BOLD, DIM, RESET } = await import("./tui/colors");
-      const { displayState } = await import("./tui/agent-tree");
-      const { getStateColors } = await import("./tui/color-scheme");
-      const stateColors = getStateColors();
-
-      let isFirst = true;
-      for (const repo of repos) {
-        const name = repoDisplayName(repo);
-        // Find root agents for this repo
-        const repoRoots = roots.filter((a) => a.repoName === name && !a.archived);
-
-        if (!isFirst) console.log("");
-        isFirst = false;
-        console.log(`${BOLD}${name}${RESET}  ${DIM}→  ${repo.path}${RESET}`);
-
-        // Collect agents to display (flat list with indentation for children).
-        // With --manager: the agents it manages by meta.manager (SPEC §9.3), in its repo only.
-        const agentsToShow: { agent: Agent; depth: number }[] = [];
-        if (manager) {
-          if (sameRepoPath(repo.path, manager.repoPath)) agentsToShow.push(...collectManagedAgents(agents, manager));
-        } else {
-          for (const root of repoRoots) collectAgents(root, 0, null, agentsToShow);
-        }
-
-        if (agentsToShow.length === 0) {
-          console.log(`  ${DIM}(no agents)${RESET}`);
-        } else {
-          for (const { agent, depth } of agentsToShow) {
-            const indent = "  ".repeat(depth);
-            const icon = resolveAgentIcon(agent.meta);
-            const state = displayState(agent.state);
-            const colorCode = stateColors[state] ?? DIM;
-            const orphanMark = agent.orphaned ? "⚠ " : "";
-            const mgr = agent.meta.manager ? `  ${DIM}mgr:${agent.meta.manager.slice(-8)}${RESET}` : "";
-            // Show `nickname (id)` when a nickname is set, else just the id.
-            const nameLabel = agent.meta.nickname
-              ? `${agent.meta.nickname} ${DIM}(${agent.id})${RESET}`
-              : agent.id;
-            console.log(`${indent}${orphanMark}${icon} ${nameLabel}  ${colorCode}${state}${RESET}  ${agent.age}  ${DIM}${agent.meta.model}${RESET}${mgr}`);
-          }
-        }
-      }
+      const options: ListOptions = {
+        manager: managerIdx === -1 ? undefined : args[managerIdx + 1] ?? "",
+        json: args.includes("--json"),
+        verbose: args.includes("--verbose") || args.includes("-v"),
+      };
+      const { routeListThroughWatchdog } = await import("./list-broker");
+      const result = await routeListThroughWatchdog(options) ?? await listAgents(options, process.cwd());
+      if (result.stderr) console.error(result.stderr);
+      if (result.stdout) console.log(result.stdout);
+      if (result.exitCode !== 0) process.exit(result.exitCode);
       break;
     }
     case "state": {

@@ -945,23 +945,33 @@ describe("agent-probe over real git repos", () => {
   });
 
   test("the lights are read once git is done, from the watcher's set as it is then: a refresh that replaced it while git ran is followed", async () => {
-    const { spawn } = probeStandIn("status", ["sh", "-c", "sleep 0.3"]);
-    const side = serve(probeReaders([clean], { ...BOUNDS, spawn }));
+    const gate = join(root, "probe-status-gate");
+    await rm(gate, { force: true });
+    // git status prints nothing (clean), but only once the gate is opened.
+    const { spawn, procs } = probeStandIn("status", ["sh", "-c", `while [ ! -e "$1" ]; do sleep 0.02; done`, "status", gate]);
+    const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 60_000, spawn }));
     const git = { cleanliness: "clean", head: await headOf("clean"), commits: 2 } as const;
     try {
-      // The session went live: a refresh replaces the set, leaving the one the request started with as it was.
+      // The session went live: a refresh replaces the set while the probe's git
+      // status is held, leaving the one the request started with as it was.
       const before = live;
       let probe = requestAgentProbe(side.a, "app", "clean");
-      await Bun.sleep(100);
+      await waitFor(() => procs.length === 1, { message: "the first probe's held git status" });
       live = new Set([clean.meta.tmux_session]);
+      await Bun.write(gate, "");
       expect(await probe).toEqual({ lights: { cli: false, watchdog: false, tmux: true }, git, paths: NO_PATHS });
       expect(before.size).toBe(0);
       // The session ended: the replacing set no longer has it.
+      await rm(gate);
       probe = requestAgentProbe(side.a, "app", "clean");
-      await Bun.sleep(100);
+      await waitFor(() => procs.length === 2, { message: "the second probe's held git status" });
       live = new Set();
+      await Bun.write(gate, "");
       expect(await probe).toEqual({ lights: NO_LIGHTS, git, paths: NO_PATHS });
-    } finally { await side.close(); }
+    } finally {
+      await rm(gate, { force: true });
+      await side.close();
+    }
   });
 
   test("porcelain output past the bound is dirty: that git's group and helper are gone, and the other fields are git's", async () => {

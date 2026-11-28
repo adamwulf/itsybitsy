@@ -606,3 +606,39 @@ test("a malformed watch log request is refused without fetching", async () => {
     .toEqual({ ok: false, error: "Invalid peer-outbox request" });
   expect(fetches).toBe(0);
 });
+
+// Plan Phase 10: nickname, nuke and reassign are dashboard-only. The handoff
+// skips the dashboard's caller decision, and nuke is a user-only command
+// (SPEC §1.8), so a crafted outbox entry with one is refused unsent.
+test.each([
+  ["nickname", { nickname: "scout" }],
+  ["nickname", { nickname: null }],
+  ["nuke", {}],
+  ["reassign", { manager: "lead" }],
+  ["reassign", { manager: null }],
+] as const)("a crafted %s handoff %j is refused without asking the peer", async (action, fields) => {
+  const id = crypto.randomUUID();
+  const dir = join(base, id);
+  await mkdir(dir, { recursive: true });
+  await writeTransferOwner(dir, { pid: process.pid, start: 100 });
+  await Bun.write(join(dir, "request.json"), JSON.stringify({ peer: "peer", lifecycle: { action, repo: "App", id: "worker", ...fields } }));
+  const requests: unknown[] = [];
+  await createPeerOutboxPoll()(async () => { throw new Error("Unexpected send"); }, () => {}, undefined, undefined,
+    async (peer, request) => { requests.push([peer, request]); return ""; });
+  expect(await Bun.file(join(base, ".claimed", id + `@${process.pid}-100`, "result.json")).json())
+    .toEqual({ ok: false, error: `Remote ${action} runs only from the ib watch dashboard` });
+  expect(requests).toEqual([]);
+});
+
+test("a CLI lifecycle handoff still reaches the peer", async () => {
+  const id = crypto.randomUUID();
+  const dir = join(base, id);
+  await mkdir(dir, { recursive: true });
+  await writeTransferOwner(dir, { pid: process.pid, start: 100 });
+  await Bun.write(join(dir, "request.json"), JSON.stringify({ peer: "peer", lifecycle: { action: "retire", repo: "App", id: "worker" } }));
+  const requests: unknown[] = [];
+  await createPeerOutboxPoll()(async () => { throw new Error("Unexpected send"); }, () => {}, undefined, undefined,
+    async (peer, request) => { requests.push([peer, request]); return ""; });
+  expect(await Bun.file(join(base, ".claimed", id + `@${process.pid}-100`, "result.json")).json()).toEqual({ ok: true, id, output: "" });
+  expect(requests).toEqual([["peer", expect.objectContaining({ action: "retire", repo: "App", id: "worker" })]]);
+});

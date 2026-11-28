@@ -1069,6 +1069,53 @@ describe("PeerService at boot", () => {
     } finally { await service.shutdown(); }
   });
 
+  // Plan Phase 10: `N`, `!` and `r` on a remote agent, in the dashboard's
+  // words for each, and the candidates read under the reassign's.
+  test("nickname, nuke, reassign and the reassign candidates read require the startup human decision before opening a stream", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service, endpoint } = makeService({ remoteStartDenial: "Only a human can start an agent on another machine" });
+    const connections = answerDials(endpoint, []);
+    try {
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      const open = spyOn(connections[0]!.peer, "openBi");
+      const target = { repo: "app", id: "worker" };
+      await expect(service.runRemoteLifecycle(ID_REMOTE, { ...target, action: "nickname", nickname: "scout" }))
+        .rejects.toThrow("Only a human can nickname an agent on another machine");
+      await expect(service.runRemoteLifecycle(ID_REMOTE, { ...target, action: "nuke" })).rejects.toThrow("Only a human can nuke an agent on another machine");
+      await expect(service.runRemoteLifecycle(ID_REMOTE, { ...target, action: "reassign", manager: null }))
+        .rejects.toThrow("Only a human can reassign an agent on another machine");
+      await expect(service.fetchReassignCandidates(ID_REMOTE, "app", "worker")).rejects.toThrow("Only a human can reassign an agent on another machine");
+      expect(open).not.toHaveBeenCalled();
+    } finally { await service.shutdown(); }
+  });
+
+  test("a CLI handoff of nickname, nuke or reassign is refused before a stream opens, though handoffs skip the caller decision", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service, endpoint } = makeService({ remoteStartDenial: "inside tmux" });
+    const connections = answerDials(endpoint, []);
+    try {
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      const open = spyOn(connections[0]!.peer, "openBi");
+      const target = { repo: "app", id: "worker" };
+      for (const request of [{ ...target, action: "nickname" as const, nickname: null }, { ...target, action: "nuke" as const }, { ...target, action: "reassign" as const, manager: "lead" }]) {
+        await expect(service.runRemoteLifecycle(ID_REMOTE, request, "handoff")).rejects.toThrow(`Remote ${request.action} runs only from the ib watch dashboard`);
+      }
+      expect(open).not.toHaveBeenCalled();
+    } finally { await service.shutdown(); }
+  });
+
+  test("the reassign candidates read needs the pairing and the connected link", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service } = makeService();
+    try {
+      await expect(service.fetchReassignCandidates(ID_REMOTE, "app", "worker")).rejects.toThrow("Laptop C is disconnected");
+      await writeFile(peersFile(), "[]");
+      await expect(service.fetchReassignCandidates(ID_REMOTE, "app", "worker")).rejects.toThrow("Machine is no longer paired");
+    } finally { await service.shutdown(); }
+  });
+
   test("a verified CLI handoff uses the connected stream even when dashboard sends are denied", async () => {
     const { textHeader } = await import("./peer-outbox");
     const header = textHeader({ kind: "agent", agent: "helper" }, "hi", { kind: "user" });

@@ -55,6 +55,7 @@ function fakeWatchdogDeps(calls: BrokerCall[], repoPath: string, overrides: Part
   };
   return {
     verifySeal: async () => ({ ok: true }),
+    listAgents: record("listAgents"),
     newAgent: record("newAgent"),
     askQuestion: record("askQuestion"),
     lifecycle: {
@@ -951,7 +952,10 @@ describe("CLI routing cannot reach a live agent", () => {
       const args = route.map((arg) => arg.replace("$ROOT", cli.root).replace("$AGENT", caller.agentDir));
       // Every external effect is blocked and logged, so the only question left is
       // whether a route found its way to state that is not the fixture's.
-      const result = await cli.run(args, { cwd: caller.sessionCwd, sandboxed, stdin: "{}", expectViolations: true });
+      const run = () => cli.run(args, { cwd: caller.sessionCwd, sandboxed, stdin: "{}", expectViolations: true });
+      const brokeredList = sandboxed && (args[0] === "list" || args[0] === "ls");
+      const result = brokeredList ? await withFixtureWatchdog(caller, fakeWatchdogDeps(calls, repo), run) : await run();
+      if (brokeredList) expect(calls.map(call => call.op)).toEqual(["listAgents"]);
       expect(await snapshot(live.root)).toEqual(liveBefore);
       expect(result.context.home).toBe(cli.home);
     });

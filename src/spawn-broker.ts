@@ -426,6 +426,7 @@ export async function resolveRoutedCaller(
 // ── Server (runs in the unsandboxed watchdog) ────────────────────────────────
 
 export interface SpawnServerDeps {
+  listAgents?: typeof import("./list-command").listAgents;
   /** In-flight transfer jobs owned by this watchdog, keyed by agent directory. */
   transferSignal?: AbortSignal;
   transferJobs?: Map<string, Promise<void>>;

@@ -64,11 +64,11 @@ export async function handleListRequest(
   if (request.v !== 1 || request.id !== ctx.id || request.op !== "list" ||
       Object.keys(request).some(key => !listFields.has(key)) ||
       typeof request.json !== "boolean" || typeof request.verbose !== "boolean" ||
-      (request.manager !== undefined && typeof request.manager !== "string")) {
+      (request.manager !== undefined && (typeof request.manager !== "string" || !request.manager))) {
     return brokerFail("Error: invalid list request");
   }
   const requester = await verifyBrokerRequester(ctx.agentId, ctx.repoPath, ctx.agentDir, "list", deps);
   if (!requester.ok) return requester.result;
   const { listAgents } = await import("./list-command");
-  return listAgents({ json: request.json, verbose: request.verbose, manager: request.manager }, ctx.repoPath);
+  return (deps.listAgents ?? listAgents)({ json: request.json, verbose: request.verbose, manager: request.manager }, ctx.repoPath);
 }

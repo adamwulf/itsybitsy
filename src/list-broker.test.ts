@@ -72,6 +72,12 @@ describe("ib list watchdog broker", () => {
     expect(result.stdout).toContain("No repos registered");
   });
 
+  test("a missing manager argument reports usage without contacting a watchdog", async () => {
+    const caller = await cli.addAgent(await cli.addRepo("own"), "caller");
+    const result = await cli.run(["list", "--manager"], { cwd: caller.sessionCwd, sandboxed: true });
+    expect(result).toMatchObject({ exitCode: 1, stdout: "", stderr: "Usage: ib <command> <agent-id>\n" });
+  });
+
   test("an unsandboxed agent with its CLI session but no launch marker uses its watchdog", async () => {
     const session = "fixture-session";
     const caller = await cli.addAgent(await cli.addRepo("own"), "caller", {

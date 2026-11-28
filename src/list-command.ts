@@ -5,7 +5,6 @@ import { sameRepoPath } from "./repo-identity";
 import { resolveAgentTarget } from "./resolve-target";
 
 export interface ListOptions {
-  /** An empty string represents a supplied manager flag with no address. */
   manager?: string;
   json: boolean;
   verbose: boolean;
@@ -32,9 +31,6 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
   const repos = await listRepos();
   let manager: Agent | null = null;
   if (options.manager !== undefined) {
-    if (options.manager === "") {
-      return { ok: false, exitCode: 1, stdout: "", stderr: "Usage: ib <command> <agent-id>" };
-    }
     const resolved = await resolveAgentTarget(options.manager, repos, cwd);
     if (!resolved.agent) {
       return { ok: false, exitCode: 1, stdout: "", stderr: resolved.error ?? `Agent not found: ${options.manager}` };

@@ -1324,8 +1324,13 @@ export async function main() {
     case "list":
     case "ls": {
       const managerIdx = args.indexOf("--manager");
+      const manager = managerIdx === -1 ? undefined : args[managerIdx + 1];
+      if (managerIdx !== -1 && !manager) {
+        console.error("Usage: ib <command> <agent-id>");
+        process.exit(1);
+      }
       const options: ListOptions = {
-        manager: managerIdx === -1 ? undefined : args[managerIdx + 1] ?? "",
+        manager,
         json: args.includes("--json"),
         verbose: args.includes("--verbose") || args.includes("-v"),
       };

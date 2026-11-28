@@ -865,8 +865,13 @@ Required in the baseline:
   The watchdog verifies its requester, resolves the manager, and reads the
   registered agent trees with reaping disabled (SPEC.md §9.3). As with the
   other broker operations, the queue requires the real agent directories
-  created by `ib`. The watchdog refuses symlinks in the result path. `ib look`
-  still uses direct reads. Sandboxed sends use their own broker (§4C.9).
+  created by `ib`. The watchdog refuses symlinks in the result path.
+- **`ib look <agent>`** also resolves its target in the worktree agent's
+  watchdog. The caller supplies an agent address and display options. The
+  watchdog verifies the requester, finds the target among registered agents,
+  and returns its terminal output or agent log. This lets a manager inspect
+  another repo's agent without filesystem access to that repo. Sandboxed
+  sends use their own broker (§4C.9).
 - **`ib new-agent` from a sandboxed manager** needs parent-repo `.itsybitsy/`
   mkdir + `.claude/settings.local.json` write — exactly what
   `deriveCodexParentRepoRoots` grants codex today (`ib-commands.ts:4708-4724`).

@@ -1646,6 +1646,10 @@ Only new entries are checked: duplicates registered before this rule stay as the
 
 ### 9.3 Registry Commands
 
+When a worktree agent runs `ib look <id>` or `ib look @<repo>/<id>`, its
+watchdog resolves the address and reads the output. The same command works
+when the target's repo is outside the caller's sandbox.
+
 | Command | Description |
 |---------|-------------|
 | `ib add [path] [name]` | Add a repo to the registry. `path` defaults to the current working directory (`process.cwd()`) and is stored as an absolute path, even for a subdirectory, a non-Git folder, or a path that does not exist. The optional `name` overrides the registry name. Registration fails for `$HOME`, an invalid name (allowed characters are `[A-Za-z0-9_-]`, length 1–64), the reserved name `coordinator` (§12.3.1), a team's name, or an already registered path. It also fails if the coordinator ID from the resolved repo root's basename, or the registry name, clashes under §9.2. For example, with the repo root `/a/app` registered, `ib add /b/app second` fails for another repo rooted at `/b/app`, and with `/a/site.me` registered, `ib add /b/site_me second` fails too. A `path` or `name` that starts with `-` (such as `ib add --name app-two`, which would otherwise register a nonexistent `<cwd>/--name`), or more than two arguments, is refused with the usage text on stderr (exit 1) and nothing is registered. |

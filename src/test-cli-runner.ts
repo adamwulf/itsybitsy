@@ -55,6 +55,8 @@ export interface IsolatedCliOptions {
   env?: Record<string, string>;
   /** What isSandboxedProcess() answers in the child. Default false. */
   sandboxed?: boolean;
+  /** Simulate Seatbelt denying realpath of this exact fixture repo root. */
+  deniedRepoRoot?: string;
   /** Handlers this test expects to reach; every other handler refuses. */
   actions?: Partial<Record<CliActionName, CliActionMode>>;
   /** Argv prefixes that may really run, for a command the test owns. */
@@ -155,6 +157,7 @@ export async function runIsolatedCli(cliArgs: string[], options: IsolatedCliOpti
       accountHome: options.accountHome && await assertIsolatedPath(options.accountHome, "account home"),
       logDir,
       sandboxed: options.sandboxed ?? false,
+      deniedRepoRoot: options.deniedRepoRoot && await assertIsolatedPath(options.deniedRepoRoot, "denied repo root"),
       actions: options.actions ?? {},
       allowedProcesses: options.allowedProcesses ?? [],
       ...(options.ancestry ? { ancestry: options.ancestry } : {}),

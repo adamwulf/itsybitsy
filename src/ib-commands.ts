@@ -6519,13 +6519,14 @@ async function readCallerMetaFromCwd(cwd: string, options?: CallerLookupOptions)
     return { meta, agentDir: "", repoPath: "" };
   }
 
-  // The resolver skips process inspection for a registered Git agent worktree;
-  // its metadata below already identifies the caller. Other cwd shapes still
-  // need ancestry verification so a forged worktree cannot upgrade a leaf.
+  // The resolver skips process inspection for a verified Git agent worktree.
+  // Sandboxed CLI spawning takes that verified record directly. Direct spawn
+  // gates and other consumers retain their structural metadata fallback.
   const noWorktreeCaller = await (
     noWorktreeCallerResolverOverride ?? resolveNoWorktreeCaller
   )(cwd, options);
-  return noWorktreeCaller ?? readWorktreeCaller(cwd);
+  if (noWorktreeCaller || options?.includeVerifiedWorktree) return noWorktreeCaller;
+  return readWorktreeCaller(cwd);
 }
 
 export async function readWorktreeCaller(cwd: string): Promise<ResolvedCallerContext | null> {

@@ -311,6 +311,112 @@ describe("CLI routing cannot reach a live agent", () => {
     expect(await snapshot(live.root)).toEqual(liveBefore);
   });
 
+  const deniedProcessProbe = { pid: 500, parents: [], identityCurrent: false, denyProcessProbe: true };
+
+  test.each(["directory", "file"])("sandboxed new-agent reaches its watchdog when Seatbelt denies realpath of the registered root and ps (parent .git %s)", async (parentGit) => {
+    if (parentGit === "file") {
+      // Replace the standard fixture's stub with Git's actual separate admin
+      // directory and reciprocal pointers. Git also uses this layout for submodules.
+      await rm(join(repo, ".git"), { recursive: true });
+      await rm(join(caller.sessionCwd, ".git"));
+      const runGit = (...args: string[]) => {
+        const result = Bun.spawnSync(["git", ...args], {
+          cwd: repo, env: { PATH: process.env.PATH, HOME: cli.home, GIT_CONFIG_NOSYSTEM: "1" },
+          stdout: "pipe", stderr: "pipe",
+        });
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+      };
+      runGit("init", "-q", "--separate-git-dir", join(cli.root, "git-admin"));
+      runGit("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "fixture");
+      runGit("worktree", "add", "--detach", caller.sessionCwd);
+      expect((await stat(join(repo, ".git"))).isFile()).toBe(true);
+    }
+    // A readable unrelated record would make the old caller lookup invoke ps
+    // after it dropped the inaccessible registered root.
+    const other = await cli.addRepo("other-repo");
+    await cli.addAgent(other, "agent-shared", { worktree: false, claude_pid: "300" });
+    const cwd = join(caller.sessionCwd, "src");
+    await mkdir(cwd);
+    const result = await withFixtureWatchdog(caller, fakeWatchdogDeps(calls, repo), () =>
+      cli.run(["new-agent", "--spawned-by", caller.id, "nested task"], {
+        cwd, sandboxed: true, deniedRepoRoot: repo, ancestry: deniedProcessProbe,
+      }));
+
+    expect(result).toMatchObject({ exitCode: 0, stdout: "fake newAgent done\n", stderr: "", actions: [] });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({
+      op: "newAgent", args: [repo, "nested task", {
+        _cwd: caller.sessionCwd,
+        _trustedCaller: { agentDir: caller.agentDir, repoPath: repo, meta: { id: caller.id } },
+      }],
+    });
+    expect(await queueEntries(caller)).toEqual([]);
+    expect(await snapshot(live.root)).toEqual(liveBefore);
+  });
+
+  test("a direct spawn keeps its agent attribution when the Git backlink is unavailable", async () => {
+    await rm(join(repo, ".git", "worktrees", caller.id, "gitdir"));
+    const result = await cli.run(["new-agent", "direct task"], {
+      cwd: caller.sessionCwd, actions: { newAgent: "record" },
+    });
+    expect(result).toMatchObject({ exitCode: 0, actions: [
+      { name: "newAgent", args: [repo, "direct task", { _trustedCaller: { agentDir: caller.agentDir } }] },
+    ] });
+  });
+
+  test.each([
+    { damage: "mismatched backlink", error: "no registered Git worktree or verified process ancestry" },
+    { damage: "unregistered checkout", error: "no registered Git worktree or verified process ancestry" },
+    { damage: "conflicting launch hint", error: "checkout conflicts with the agent launch directory" },
+  ])("an unreadable repo root with $damage gives new-agent no watchdog authority", async ({ damage, error }) => {
+    if (damage === "mismatched backlink") {
+      await Bun.write(join(repo, ".git", "worktrees", caller.id, "gitdir"), `${join(peer.sessionCwd, ".git")}\n`);
+    } else if (damage === "unregistered checkout") {
+      await cli.writeRegistry({ repos: [] });
+    }
+    // Leave both destinations live, so accidentally picking either would
+    // complete the request and be recorded instead of failing at a heartbeat.
+    const deps = fakeWatchdogDeps(calls, repo);
+    const result = await withFixtureWatchdog(peer, deps, () => withFixtureWatchdog(caller, deps, () =>
+      cli.run(["new-agent", "must not spawn"], {
+        cwd: caller.sessionCwd, sandboxed: true, deniedRepoRoot: repo, ancestry: deniedProcessProbe,
+        env: { IB_AGENT_DIR: damage === "conflicting launch hint" ? peer.agentDir : caller.agentDir },
+      })));
+
+    expect(result).toMatchObject({ exitCode: 1, actions: [] });
+    expect(result.stderr).toContain(error);
+    expect(calls).toEqual([]);
+    expect(await queueEntries(caller)).toEqual([]);
+    expect(await queueEntries(peer)).toEqual([]);
+  });
+
+  test.each([
+    { hint: "IB_AGENT_DIR", denyRoot: true },
+    { hint: "CODEX_THREAD_ID", denyRoot: true },
+    { hint: "IB_AGENT_DIR", denyRoot: false },
+  ])("ps denial from an unverified worktree cannot select a different live watchdog with $hint (root denied=$denyRoot)", async ({ hint, denyRoot }) => {
+    const otherRepo = await cli.addRepo("other-repo");
+    const session = crypto.randomUUID();
+    const alternate = await cli.addAgent(otherRepo, "agent-alternate", {
+      model: "codex:test", codex_session_id: session, canSpawnChildren: true,
+      claude_pid: String(process.pid), claude_pid_epoch: Math.floor(Date.now() / 1000),
+    });
+    await Bun.write(join(repo, ".git", "worktrees", caller.id, "gitdir"), `${join(peer.sessionCwd, ".git")}\n`);
+    const deps = fakeWatchdogDeps(calls, otherRepo);
+    const result = await withFixtureWatchdog(alternate, deps, () => withFixtureWatchdog(caller, deps, () =>
+      cli.run(["new-agent", "must not spawn"], {
+        cwd: caller.sessionCwd, sandboxed: true, deniedRepoRoot: denyRoot ? repo : undefined, ancestry: deniedProcessProbe,
+        env: { [hint]: hint === "IB_AGENT_DIR" ? alternate.agentDir : session },
+      })));
+
+    expect(result).toMatchObject({ exitCode: 1, actions: [] });
+    expect(result.stderr).toContain("no registered Git worktree or verified process ancestry");
+    expect(result.stderr).toContain("fixture denied ps");
+    expect(calls).toEqual([]);
+    expect(await queueEntries(caller)).toEqual([]);
+    expect(await queueEntries(alternate)).toEqual([]);
+  });
+
   const directRoutes: { args: string[]; action: CliActionName }[] = [
     { args: ["new-agent", "spawn this"], action: "newAgent" },
     { args: ["send", "agent-peer", "hello peer"], action: "sendMessage" },
@@ -330,12 +436,14 @@ describe("CLI routing cannot reach a live agent", () => {
     expect(await snapshot(live.root)).toEqual(liveBefore);
   });
 
-  test("the observed failure, on sentinel data: the route follows the cwd, whatever HOME says", async () => {
+  test("the observed failure, on sentinel data: the route follows the account registry, whatever HOME says", async () => {
     // What the old helper did: launch from the agent's worktree and override HOME.
     // The sentinel really does receive the request, which is why a temporary HOME
     // was never enough, and why the assertions above can be trusted.
     const result = await withFixtureWatchdog(liveAgent, fakeWatchdogDeps(calls, liveAgent.repoPath), () =>
-      cli.run(["new-agent", "accidental spawn"], { cwd: liveAgent.sessionCwd, sandboxed: true, env: inheritedContext }));
+      cli.run(["new-agent", "accidental spawn"], {
+        cwd: liveAgent.sessionCwd, accountHome: live.home, sandboxed: true, env: inheritedContext,
+      }));
 
     expect(result.exitCode).toBe(0);
     expect(calls.map((call) => call.op)).toEqual(["newAgent"]);

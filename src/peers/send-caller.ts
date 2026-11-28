@@ -1,11 +1,11 @@
-import { realpath, stat } from "node:fs/promises";
+import { realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { accountHome } from "../home";
 import { registeredRepoRoots } from "../hooks/agent-context";
 import { readWorktreeCaller, resolveCallerAgentContext, resolveRemoteSharedCaller, type ResolvedCallerContext } from "../ib-commands";
 import { checkCoordinatorExists, IB_COORDINATOR_SESSION } from "../coordinator";
 import { isCoordinatorType } from "../coordinator-type-names";
-import { hasGitWorktreeBacklink, matchesLiveLaunch, registeredWorktreeRecord } from "../no-worktree-caller";
+import { directoryIdentity, hasGitWorktreeBacklink, matchesLiveLaunch, registeredWorktreeRecord } from "../no-worktree-caller";
 import { metadataRealpath, orderedEntryMatches, prepareAccessTable, resolvePathsConfig, type PathsConfig } from "../sandbox";
 import { isSandboxedProcess } from "../sandbox-detect";
 import { isAgentLaunchCommand, isAgentTmuxSession, matchWorktreeCaller } from "../runtime-names";
@@ -42,8 +42,12 @@ export async function localCliActor(cwd = process.cwd(), options: { forSpawn?: b
   let caller: ResolvedCallerContext | null;
   try {
     // A sandboxed spawn only selects the watchdog. It verifies the requester and spawn permission.
-    const allowSessionFallback = !options.forSpawn || isSandboxedProcess();
-    caller = await resolveCallerAgentContext(cwd, { includeWorktreePids: true, allowSessionFallback });
+    const sandboxedSpawn = options.forSpawn === true && isSandboxedProcess();
+    caller = await resolveCallerAgentContext(cwd, {
+      includeWorktreePids: true, allowSessionFallback: !options.forSpawn || sandboxedSpawn,
+      includeVerifiedWorktree: sandboxedSpawn,
+      worktreeLaunchDir: sandboxedSpawn ? process.env.IB_AGENT_DIR : undefined,
+    });
   } catch (error) {
     if (options.forSpawn) throw error;
     // A restricted process table can still leave the caller's own worktree
@@ -69,15 +73,6 @@ export function cliActorId(actor: VerifiedSendCaller, explicit?: string, flag = 
     return id;
   }
   return explicit ?? (actor.kind === "system" ? "@system" : "");
-}
-
-async function directoryIdentity(path: string): Promise<string | undefined> {
-  try {
-    const dir = await stat(path, { bigint: true });
-    if (dir.isDirectory()) return `${dir.dev}:${dir.ino}`;
-  } catch (error) {
-    if (!["ENOENT", "ENOTDIR", "EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-  }
 }
 
 /** Match the closest registered directory by metadata, including APFS case aliases. */

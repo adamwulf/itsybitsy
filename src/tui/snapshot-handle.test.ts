@@ -12,11 +12,15 @@ import { join } from "node:path";
 import { snapshotsDir, snapshotTexts } from "../agent-snapshot";
 import type { RemoteEntry } from "../agents";
 import { resetUserConfigPath, setUserConfigPath } from "../config";
-import type { RemoteSnapshotReply } from "../peers/remote-snapshot";
+import { SNAPSHOT_WIDTH_LIMITS, type RemoteSnapshotReply } from "../peers/remote-snapshot";
 import { waitFor } from "../test-utils";
 import { handleSnapshot, type ActionCtx } from "./agent-actions";
+import { MIN_TERMINAL_WIDTH } from "./dashboard";
 import type { DialogState } from "./dialog-handler";
+import { MAX_SIDEBAR } from "./sidebar";
+import { MIN_LEFT_WIDTH } from "./split-pane";
 import { assertDialog } from "./test-helpers";
+import { leftPaneWidth, mainWidth, PINNED_TMUX_WIDTH } from "./widths";
 
 const PEER_B = "b2".repeat(32);
 const SHORT = PEER_B.slice(0, 10);
@@ -103,10 +107,10 @@ const until = (check: () => boolean | Promise<boolean>, what: string) => waitFor
 describe("S on a remote agent", () => {
   test("asks the row's machine at the center pane's width, writes this machine's copy, then shows the local notice and note dialog naming the copy", async () => {
     const row = remoteRow();
-    const side = remoteCtx(row, 12);
+    const side = remoteCtx(row, 20);
     handleSnapshot(side.ctx);
     // One request, for that row, at the pane's width; nothing is shown or written until it answers.
-    expect(side.snapshots.map(({ row: r, width }) => [r, width])).toEqual([[row, 12]]);
+    expect(side.snapshots.map(({ row: r, width }) => [r, width])).toEqual([[row, 20]]);
     expect(side.notices).toEqual([]);
     side.snapshots[0]!.reply.resolve(REPLY);
     await until(() => side.dialog !== null, "the note dialog");
@@ -117,7 +121,7 @@ describe("S on a remote agent", () => {
     expect(dialog.prompt).toBe(`Note for ${copy} (empty to skip):`);
     const prefix = `${SHORT}-itsybitsy-worker-abc-${copy}`;
     expect(await copies()).toEqual([`${prefix}-unwrapped.txt`, `${prefix}-wrapped.txt`]);
-    const bodies = snapshotTexts(REPLY.state, REPLY.reason, REPLY.capture, 12);
+    const bodies = snapshotTexts(REPLY.state, REPLY.reason, REPLY.capture, 20);
     expect(await Bun.file(join(snapshotsDir(), `${prefix}-unwrapped.txt`)).text()).toBe(bodies.unwrapped);
     expect(await Bun.file(join(snapshotsDir(), `${prefix}-wrapped.txt`)).text()).toBe(bodies.wrapped);
 
@@ -133,14 +137,20 @@ describe("S on a remote agent", () => {
     expect(side.notices.at(-1)).toEqual([`Snapshot + note saved: ${copy}`, "info"]);
   });
 
-  test("the width sent and wrapped at is clamped into 1–1000", async () => {
-    const side = remoteCtx(remoteRow(), 5000);
+  test.each([[5000, 1000], [10, 17]])("the width sent and wrapped at is clamped into 17–1000: a %i-column pane is %i", async (pane, sent) => {
+    const side = remoteCtx(remoteRow(), pane);
     handleSnapshot(side.ctx);
-    expect(side.snapshots[0]!.width).toBe(1000);
+    expect(side.snapshots[0]!.width).toBe(sent);
     side.snapshots[0]!.reply.resolve(REPLY);
     await until(() => side.dialog !== null, "the note dialog");
     const wrapped = (await copies()).find(name => name.endsWith("-wrapped.txt"))!;
-    expect(await Bun.file(join(snapshotsDir(), wrapped)).text()).toContain("Pane width: 1000\n");
+    expect(await Bun.file(join(snapshotsDir(), wrapped)).text()).toContain(`Pane width: ${sent}\n`);
+  });
+
+  test("the width's floor is the narrowest center pane a dashboard draws: its minimum terminal with the widest sidebar", () => {
+    const narrowest = leftPaneWidth(mainWidth(MIN_TERMINAL_WIDTH, MAX_SIDEBAR), MIN_LEFT_WIDTH);
+    expect<{ min: number; max: number }>(SNAPSHOT_WIDTH_LIMITS).toEqual({ min: narrowest, max: PINNED_TMUX_WIDTH });
+    expect(narrowest).toBe(17);
   });
 
   test("an empty note sends nothing: Snapshot saved, no note", async () => {

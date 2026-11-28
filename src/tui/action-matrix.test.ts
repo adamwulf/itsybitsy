@@ -1090,7 +1090,7 @@ describe("action matrix: a local and a remote agent with the same id never reach
         await noticed(d, "No tmux output captured");
         expect(boundary.take()).toEqual(local
           ? [["captureTmuxOutput", ["itsybitsy-abcdef01-worker-abc"]]]
-          : [["runRemoteSnapshot", [ROW, Math.min(1000, Math.max(1, d.getSnapshotPaneWidth()))]]]);
+          : [["runRemoteSnapshot", [ROW, Math.min(1000, Math.max(17, d.getSnapshotPaneWidth()))]]]);
 
         // .: favorite it by its own fully qualified id.
         d.handleInput(".");

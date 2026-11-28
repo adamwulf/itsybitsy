@@ -37,8 +37,8 @@ import {
 import { pushFailedNotice } from "../push-failure";
 import { repoDisplayName, type RepoEntry } from "../registry";
 import { captureTmuxOutput, sendTmuxEscape } from "../tmux-poller";
-import { NO_TMUX_OUTPUT, PEER_SNAPSHOT_IO, saveAgentSnapshot, saveSnapshotNote } from "../agent-snapshot";
-import { clampSnapshotWidth, remoteSnapshotPrefix, saveRemoteSnapshotCopy } from "../peers/remote-snapshot";
+import { NO_TMUX_OUTPUT, saveAgentSnapshot, saveSnapshotNote } from "../agent-snapshot";
+import { clampSnapshotWidth, remoteSnapshotPrefix, saveRemoteSnapshotCopy, saveRemoteSnapshotCopyNote } from "../peers/remote-snapshot";
 import { openInGhostty } from "../ghostty";
 import { openRemoteTerminal } from "../peers/terminal-window";
 import { remoteTerminalDenial } from "../peers/remote-start-caller";
@@ -704,7 +704,7 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
             try {
               // On its machine first, as the local note writes the debug-logs copy first.
               await ctx.runRemoteSnapshotNote(row, reply.name, note);
-              await saveSnapshotNote(copy.notePaths, note, PEER_SNAPSHOT_IO);
+              await saveRemoteSnapshotCopyNote(copy.notePaths, note);
               return null;
             } catch (err) {
               return `Note save error: ${err instanceof Error ? err.message : String(err)}`;

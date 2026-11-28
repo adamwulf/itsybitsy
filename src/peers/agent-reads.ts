@@ -159,8 +159,8 @@ export interface GitReadBounds {
 /** Arms a deadline of `ms`, calling `fire` when it passes; returns its cancel. */
 export type DeadlineTimer = (ms: number, fire: () => void) => () => void;
 
-/** The deadline every read uses outside tests: a `setTimeout`. */
-const realDeadlineTimer: DeadlineTimer = (ms, fire) => {
+/** The deadline every read uses outside tests: a `setTimeout`. A remote snapshot's whole-op deadline uses it too (remote-snapshot.ts). */
+export const realDeadlineTimer: DeadlineTimer = (ms, fire) => {
   const timer = setTimeout(fire, ms);
   return () => clearTimeout(timer);
 };

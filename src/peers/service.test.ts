@@ -54,6 +54,7 @@ import { TerminalFrameReader, encodeTerminalOpen, parseTerminalExit } from "./te
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import type { RemoteSpawnDeps } from "./new-agent";
 import { createAttachmentReceiver } from "./receive-attachments";
+import { encodeSnapshotReply } from "./remote-snapshot";
 import { encodeFrameHeader } from "./send-frame";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
 import { connect } from "node:net";
@@ -1356,7 +1357,7 @@ describe("PeerService at boot", () => {
       void serveTrustedConnection(link.b, {
         setTimer: createFakeClock().setTimer,
         peerName: async () => "paired", snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }), log: () => {},
-        takeSnapshot: async request => { requests.push(request); return reply; },
+        takeSnapshot: async request => { requests.push(request); return { ...reply, reply: encodeSnapshotReply(reply, reply.capture) }; },
         saveSnapshotNote: async request => { requests.push(request); },
       });
       return serviceConnection(link.a, PEER_ALPN);
@@ -1400,7 +1401,7 @@ describe("PeerService at boot", () => {
     const asked: unknown[] = [];
     const reply = { name: "snapshot-2026-11-27T10-11-12-345Z-waiting", state: "waiting", reason: "r", capture: "pane\n" };
     const { service, endpoint } = makeService({
-      takeSnapshot: async request => { asked.push(request); await held.promise; return reply; },
+      takeSnapshot: async request => { asked.push(request); await held.promise; return { ...reply, reply: encodeSnapshotReply(reply, reply.capture) }; },
       saveSnapshotNote: async request => { asked.push(request); },
     });
     endpoint.connectImpl = () => new Promise(() => {}); // the poller's own dial to ID_REMOTE stays pending

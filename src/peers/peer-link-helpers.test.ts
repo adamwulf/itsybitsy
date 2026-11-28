@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { irohAddonLoaderCtx } from "./iroh";
 import type { PairConnection } from "./pairing";
 import { AmbiguousRemoteRehire } from "./remote-lifecycle";
+import { encodeSnapshotReply } from "./remote-snapshot";
 import {
   NOT_SUCCESS,
   PEER_CLOSE,
@@ -484,7 +485,7 @@ describe("the responder's op table", () => {
     acknowledge: [{ acknowledgeQuestion: async () => {} }, { op: "acknowledge", repo: "app", id: "q-1" }],
     permissions: [{ permissions: async () => ({ canSpawnChildren: true }) }, { op: "permissions", repo: "app", id: "worker" }],
     "agent-esc": [{ sendAgentEsc: async () => {} }, { op: "agent-esc", repo: "app", id: "worker" }],
-    "agent-snapshot": [{ takeSnapshot: async () => SNAPSHOT }, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 }],
+    "agent-snapshot": [{ takeSnapshot: async () => ({ ...SNAPSHOT, reply: encodeSnapshotReply(SNAPSHOT, SNAPSHOT.capture) }) }, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 }],
     "agent-snapshot-note": [{ saveSnapshotNote: async () => {} }, { op: "agent-snapshot-note", repo: "app", id: "worker", name: SNAPSHOT.name, note: "n" }],
   };
 

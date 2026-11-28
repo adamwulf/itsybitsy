@@ -11,6 +11,7 @@ import {
 } from "./remote-snapshot";
 import { snapshotHead } from "../agent-snapshot";
 import { trackSendCleanup } from "../send-cleanup";
+import { cleanField, cleanLines } from "./peer-text";
 import { singleLine } from "./single-line";
 /**
  * The trusted link between paired installs (docs/plans/iroh-peering.md,
@@ -432,57 +433,6 @@ function encodeDiffReply({ base: mergeBase, patch, manager }: AgentDiff, base: A
 }
 
 /**
- * The newest part of `text` whose bytes inside a JSON string fit `budget`:
- * its newest whole lines that fit, as a pane read keeps them; or, when no
- * line with text fits whole, as much of the end of the newest one as fits,
- * cut on a code point.
- */
-function newestFitting(text: string, budget: number): string {
-  const lines = text.split("\n");
-  let remaining = budget;
-  let first = lines.length;
-  // Each kept line costs its JSON text, and the escaped line break after it but for the last.
-  while (first > 0) {
-    const cost = jsonBytes(lines[first - 1]) - 2 + (first < lines.length ? 2 : 0);
-    if (cost > remaining) break;
-    remaining -= cost;
-    first--;
-  }
-  const tail = lines.slice(first).join("\n");
-  if (first === 0 || tail.trim()) return tail;
-  if (first < lines.length) remaining -= 2;
-  const chars = Array.from(lines[first - 1]!);
-  let start = chars.length;
-  while (start > 0) {
-    const cost = jsonBytes(chars[start - 1]) - 2;
-    if (cost > remaining) break;
-    remaining -= cost;
-    start--;
-  }
-  if (start === chars.length) return tail;
-  return chars.slice(start).join("") + (first < lines.length ? "\n" : "") + tail;
-}
-
-/**
- * An `agent-snapshot` reply (SPEC §20.4 "Remote snapshots"): the snapshot's
- * name, state and reason, each one line with its control and format
- * characters dropped, and `text`, the unwrapped body: the State and Reason
- * header the two fields make, then the capture, cleaned with
- * {@link cleanLines}. A capture whose reply is over the cap keeps its newest
- * lines that fit, as a pane read does, under the whole header
- * ({@link newestFitting}).
- */
-function encodeSnapshotReply({ name, state, reason, capture }: HostSnapshot): Uint8Array {
-  const fields = { op: "agent-snapshot", name: cleanField(name), state: cleanField(state), reason: cleanField(reason) };
-  const head = snapshotHead(fields.state, fields.reason);
-  const encode = (kept: string) => encodeJson({ ...fields, text: head + kept });
-  const body = cleanLines(capture);
-  const reply = encode(body);
-  if (reply.length <= PEER_MAX_REPLY_BYTES) return reply;
-  return encode(newestFitting(body, PEER_MAX_REPLY_BYTES - encode("").length));
-}
-
-/**
  * The `agents` reply. `questions` are the watcher's pending questions from the
  * same refresh as `agents`: only those of an agent the reply sends, each named
  * by that agent's repo registry name. `cloneInfo` is the dashboard's cache of
@@ -621,14 +571,6 @@ export function decodePeerRequest(bytes: Uint8Array): Record<string, unknown> & 
   return { ...message, op: message.op };
 }
 
-/**
- * Strip control and format characters from a field the other side sent, so it
- * is safe to draw in the TUI: \p{Cc} (escape sequences, newlines, tabs) and
- * \p{Cf} (bidi overrides that reorder the rest of the row, zero-width marks).
- */
-const cleanField = (text: string): string => text.replace(/[\p{Cc}\p{Cf}]/gu, "");
-/** {@link cleanField} for multi-line text: newlines are kept and tabs become spaces. */
-const cleanLines = (text: string): string => expandTabs(text).replace(/[^\P{Cc}\n]|\p{Cf}/gu, "");
 /**
  * A received icon: {@link cleanField}, then cut to {@link REMOTE_ICON_MAX_CELLS}
  * cells as the tree measures them, so it cannot widen the name column.
@@ -2243,13 +2185,15 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     errorReason: cleanRemoteText,
     failureLine: (reason, { from }) => `peer link: agent-esc from ${from} failed: ${reason}`,
   },
-  // `S` (SPEC §20.4 "Remote snapshots"): a bounded tmux capture and file
-  // writes, asynchronously, under the right-pane reads' shared slots.
+  // `S` (SPEC §20.4 "Remote snapshots"): a bounded tmux capture, paced
+  // processing and staged file writes under one deadline, asynchronously,
+  // under the right-pane reads' shared slots. The host builds the reply
+  // (`snapshotReply` in remote-snapshot.ts) under that deadline too.
   "agent-snapshot": {
     answer: async (request, { deps, signal, readPeerName }) => {
       const parsed = parseSnapshotRequest(request);
       if (!deps.takeSnapshot) throw new Error("Remote snapshots are unavailable");
-      return encodeSnapshotReply(await deps.takeSnapshot(parsed, signal, readPeerName));
+      return (await deps.takeSnapshot(parsed, signal, readPeerName)).reply;
     },
     errorReason: cleanRemoteText,
     failureLine: (reason, { from }) => `peer link: agent-snapshot from ${from} failed: ${reason}`,

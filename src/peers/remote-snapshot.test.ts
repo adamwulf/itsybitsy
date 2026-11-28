@@ -8,10 +8,10 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Subprocess } from "bun";
-import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readlink, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentSnapshotDir, isSnapshotName, snapshotsDir, snapshotTexts, type SnapshotIO } from "../agent-snapshot";
+import { agentSnapshotDir, isSnapshotName, snapshotName, snapshotsDir, snapshotTexts, snapshotTimestamp } from "../agent-snapshot";
 import type { Agent } from "../agents";
 import { resetUserConfigPath, setUserConfigPath } from "../config";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
@@ -27,7 +27,8 @@ import {
 } from "./peer-link";
 import {
   PEER_SNAPSHOT_CAPTURE_BYTES, PEER_SNAPSHOT_DEADLINE_MS, PEER_SNAPSHOT_TIMEOUT_MS, remoteSnapshotPrefix, saveRemoteSnapshotCopy,
-  saveRemoteSnapshotNote, takeRemoteSnapshot, type HostSnapshot, type RemoteSnapshotOptions,
+  saveRemoteSnapshotCopyNote, saveRemoteSnapshotNote, takeRemoteSnapshot, type HostSnapshot, type RemoteSnapshotOptions,
+  type RemoteSnapshotReply,
 } from "./remote-snapshot";
 import { createFakeClock, createMemoryLink, type MemoryConnection } from "./test-pair-transport";
 
@@ -113,7 +114,9 @@ function testDeadline() {
       deadline.fire();
     }
   };
-  return { deadlineTimer, fire };
+  /** How many deadlines are armed and not cancelled or fired. */
+  const live = () => armed.filter(deadline => !deadline.over).length;
+  return { deadlineTimer, fire, armed: live };
 }
 
 interface ServeOptions {
@@ -125,7 +128,8 @@ interface ServeOptions {
   paired?: Set<string>;
   /** Runs right before the host's note function (a test revokes the pairing there). */
   beforeNote?(): void;
-  io?: SnapshotIO;
+  /** The host functions' test seams: the pacing, the points a test holds the op at, the clock of the snapshot's name. */
+  seams?: Pick<RemoteSnapshotOptions, "pace" | "at" | "now">;
   deps?: Partial<PeerResponderDeps>;
 }
 
@@ -154,8 +158,9 @@ function serve(options: ServeOptions = {}) {
   const host = (signal: AbortSignal, readPeerName: () => Promise<string | null>): RemoteSnapshotOptions => ({
     signal, readPeerName, log: line => logs.push(line), notice: message => notices.push(message),
     bounds: { deadlineMs: PEER_SNAPSHOT_DEADLINE_MS, maxBytes: PEER_SNAPSHOT_CAPTURE_BYTES, spawn: options.spawn, ...options.bounds },
-    io: options.io,
+    ...options.seams,
   });
+  const notes: Promise<void>[] = [];
   const done = serveTrustedConnection(link.b, {
     setTimer: timer,
     snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
@@ -168,13 +173,15 @@ function serve(options: ServeOptions = {}) {
     },
     saveSnapshotNote: (request, signal, readPeerName) => {
       options.beforeNote?.();
-      return saveRemoteSnapshotNote(agents, request, host(signal, readPeerName));
+      const note = saveRemoteSnapshotNote(agents, request, host(signal, readPeerName));
+      notes.push(note);
+      return note;
     },
     ...options.slots && { rightPaneReads: options.slots },
     ...options.deps,
   });
   return {
-    a: link.a, agents, paired, logs, notices, written, takes,
+    a: link.a, agents, paired, logs, notices, written, takes, notes,
     snapshot: (id = "worker", width = 40, repoName = "app") => requestAgentSnapshot(link.a, repoName, id, width, timer),
     note: (name: string, note: string, id = "worker") => requestAgentSnapshotNote(link.a, "app", id, name, note, timer),
     close: async () => { link.a.close(PEER_CLOSE.done, "done"); await done; },
@@ -204,6 +211,13 @@ async function everyFile(): Promise<string[]> {
   const debug = (await Promise.all(ids.map(async id => (await files(debugDir(id))).map(name => `${id}/${name}`)))).flat();
   return [...debug, ...(await files(snapshotsDir())).map(name => `snapshots/${name}`)];
 }
+/** Every staging file the host has left: none once an op ends, published or stopped. */
+const stagingFiles = async () => (await everyFile()).filter(name => name.endsWith(".staging"));
+
+/** A FIFO at `path`: an open of it for writing waits for a reader. */
+async function mkfifo(path: string): Promise<void> {
+  await Bun.$`mkfifo ${path}`.quiet();
+}
 
 const refusal = (reason: string) => ({ op: "error", reason });
 
@@ -216,7 +230,7 @@ describe("agent-snapshot on the host", () => {
     const tmux = prints(capture);
     const side = serve({ spawn: tmux.spawn });
     try {
-      const reply = await side.snapshot("worker", 12);
+      const reply = await side.snapshot("worker", 17);
       // The local capture's tmux command, detached: its own process group.
       expect(tmux.spawned).toEqual([{ cmd: tmuxCaptureCommand("tmux-worker"), detached: true }]);
       const detected = parseStateForCli(capture, "claude");
@@ -225,8 +239,8 @@ describe("agent-snapshot on the host", () => {
       expect(reply.name).toEndWith(`-${detected.state}`);
 
       // The local snapshot code's bodies, the wrapped one at the requested width.
-      const bodies = snapshotTexts(detected.state, detected.reason, expandTabs(capture), 12);
-      expect(bodies.wrapped).toContain("Pane width: 12\n");
+      const bodies = snapshotTexts(detected.state, detected.reason, expandTabs(capture), 17);
+      expect(bodies.wrapped).toContain("Pane width: 17\n");
       expect(await files(debugDir())).toEqual([`${reply.name}-unwrapped.txt`, `${reply.name}-wrapped.txt`]);
       expect(await Bun.file(join(debugDir(), `${reply.name}-unwrapped.txt`)).text()).toBe(bodies.unwrapped);
       expect(await Bun.file(join(debugDir(), `${reply.name}-wrapped.txt`)).text()).toBe(bodies.wrapped);
@@ -251,7 +265,7 @@ describe("agent-snapshot on the host", () => {
     } finally { await side.close(); }
   });
 
-  test("the capture's deadline, fired once the capture runs: its whole group is killed and gone, the snapshot refused, nothing written", async () => {
+  test("the snapshot's deadline, fired once the capture runs: its whole group is killed and gone, the snapshot refused, nothing written", async () => {
     const pidFile = join(root, "capture-deadline.pid");
     const tmux = tmuxStandIn(() => helperTmux(pidFile, "sleep 60"));
     const deadline = testDeadline();
@@ -259,8 +273,10 @@ describe("agent-snapshot on the host", () => {
     try {
       const reply = rawRequest(side.a, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 });
       await waitFor(async () => tmux.procs.length === 1 && await helperReady(pidFile), { message: "the stand-in capture and its helper" });
+      // One deadline for the whole op: the capture arms none of its own.
+      expect(deadline.armed()).toBe(1);
       deadline.fire();
-      expect(await reply).toEqual(refusal("Agent capture took longer than 10 s"));
+      expect(await reply).toEqual(refusal("Agent snapshot took longer than 10 s"));
       // Killed and reaped before the refusal went out, and its helper is gone with it.
       expect(tmux.procs[0]!.signalCode).toBe("SIGKILL");
       expect(alive(await helperPid(pidFile))).toBe(false);
@@ -269,13 +285,48 @@ describe("agent-snapshot on the host", () => {
     } finally { await side.close(); }
   });
 
-  test("without a deadline timer in its bounds, the capture's deadline is a real one of deadlineMs", async () => {
-    const tmux = tmuxStandIn(() => ["sleep", "60"]);
-    const side = serve({ spawn: tmux.spawn, bounds: { deadlineMs: 300 } });
+  test("without a deadline timer in its bounds, each op arms a setTimeout of deadlineMs: cleared once it answers, refusing it when it fires", async () => {
+    // setTimeout and clearTimeout spied on, so the default timer's wiring is
+    // checked with no clock: a timer of deadlineMs is recorded, never scheduled.
+    const DEADLINE_MS = 4321;
+    const armed: { fire: () => void }[] = [];
+    const cleared: unknown[] = [];
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    globalThis.setTimeout = ((fire: () => void, ms?: number, ...rest: unknown[]) => {
+      if (ms !== DEADLINE_MS) return realSetTimeout(fire, ms, ...rest);
+      const handle = { fire };
+      armed.push(handle);
+      return handle;
+    }) as unknown as typeof setTimeout;
+    globalThis.clearTimeout = ((handle: unknown) => {
+      if (armed.includes(handle as { fire: () => void })) cleared.push(handle);
+      else realClearTimeout(handle as Parameters<typeof clearTimeout>[0]);
+    }) as typeof clearTimeout;
     try {
-      expect(await rawRequest(side.a, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 })).toEqual(refusal("Agent capture took longer than 0.3 s"));
-      expect(tmux.procs[0]!.signalCode).toBe("SIGKILL");
-    } finally { await side.close(); }
+      const answered = serve({ spawn: prints("WAITING\n").spawn, bounds: { deadlineMs: DEADLINE_MS } });
+      try {
+        const { name } = await answered.snapshot();
+        await answered.note(name, "n");
+        // One deadline for each op, each cleared once it answered.
+        expect(armed).toHaveLength(2);
+        expect(cleared).toEqual(armed);
+      } finally { await answered.close(); }
+
+      const tmux = tmuxStandIn(() => ["sleep", "60"]);
+      const hanging = serve({ spawn: tmux.spawn, bounds: { deadlineMs: DEADLINE_MS } });
+      try {
+        const reply = rawRequest(hanging.a, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 });
+        await waitFor(() => tmux.procs.length === 1, { message: "the stand-in capture" });
+        expect(armed).toHaveLength(3);
+        armed[2]!.fire();
+        expect(await reply).toEqual(refusal("Agent snapshot took longer than 4.321 s"));
+        expect(tmux.procs[0]!.signalCode).toBe("SIGKILL");
+      } finally { await hanging.close(); }
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    }
   });
 
   test("a requester that disconnects mid-capture: the group is killed and gone, nothing is written and nothing is sent", async () => {
@@ -339,8 +390,8 @@ describe("agent-snapshot on the host", () => {
     const tmux = prints("WAITING\n");
     const side = serve({ spawn: tmux.spawn });
     try {
-      const widthRefusal = refusal("Snapshot width must be an integer from 1 to 1000");
-      for (const width of [0, 1001, 1.5, -3, "80", null, undefined]) {
+      const widthRefusal = refusal("Snapshot width must be an integer from 17 to 1000");
+      for (const width of [0, 1, 16, 1001, 17.5, -3, "80", null, undefined]) {
         // An unknown agent with a bad width: the width is the refusal, as fields come first.
         expect(await rawRequest(side.a, { op: "agent-snapshot", repo: "app", id: "nobody", width })).toEqual(widthRefusal);
       }
@@ -412,6 +463,21 @@ describe("agent-snapshot on the host", () => {
       const host = await Bun.file(join(debugDir(), `${raw.name}-unwrapped.txt`)).text();
       expect(host).toContain("capture line 0\n");
       expect(host).toEndWith("capture line 119999\n");
+    } finally { await side.close(); }
+  });
+
+  test("the reply is cleaned in runs that never split a code point: an astral format character across a run's end is dropped", async () => {
+    // U+E0001 (a format character, two UTF-16 units) at units 65,535 and 65,536: across the first run's end.
+    const capture = `${"a".repeat(65_535)}\u{E0001}b\nWAITING\n`;
+    const side = serve({ spawn: prints(capture).spawn });
+    try {
+      // Read raw, before the dialer cleans it again.
+      const raw = await rawRequest(side.a, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 }) as SnapshotReplyJson;
+      expect(raw.text).toEndWith(`${"a".repeat(65_535)}b\nWAITING\n`);
+      expect(raw.text).not.toContain("\u{E0001}");
+      expect(raw.text).not.toMatch(/[\ud800-\udfff]/);
+      // The host's files keep the capture as tmux wrote it.
+      expect(await Bun.file(join(debugDir(), `${raw.name}-unwrapped.txt`)).text()).toContain("\u{E0001}b\n");
     } finally { await side.close(); }
   });
 
@@ -532,15 +598,222 @@ describe("agent-snapshot-note on the host", () => {
     } finally { await side.close(); }
   });
 
-  test("a symlink planted at the note's path is not followed: the write is refused by name and code, and its target is untouched", async () => {
+  test("a FIFO and a symlink planted at the note's paths are never opened: the note replaces both, and the link's target is untouched", async () => {
     const side = serve({ spawn: prints("WAITING\n").spawn });
     try {
       const name = await snapshotOf(side);
       const target = join(root, "outside.txt");
       await Bun.write(target, "keep me\n");
-      await symlink(target, join(debugDir(), `${name}-note.txt`));
-      await expect(side.note(name, "n")).rejects.toThrow(new PeerErrorReply(`Could not write ${name}-note.txt: ELOOP`));
+      // An open of the FIFO for writing would wait for a reader forever.
+      await mkfifo(join(debugDir(), `${name}-note.txt`));
+      await symlink(target, join(snapshotsDir(), `worker-${name}-note.txt`));
+      await side.note(name, "remember");
+      for (const path of [join(debugDir(), `${name}-note.txt`), join(snapshotsDir(), `worker-${name}-note.txt`)]) {
+        expect((await lstat(path)).isFile()).toBe(true);
+        expect(await Bun.file(path).text()).toBe("remember\n");
+      }
       expect(await Bun.file(target).text()).toBe("keep me\n");
+      expect(await stagingFiles()).toEqual([]);
+    } finally { await side.close(); }
+  });
+
+  test("a directory at a note's path refuses the note by name and code before either file is published, and leaves no staging file", async () => {
+    const side = serve({ spawn: prints("WAITING\n").spawn });
+    try {
+      const name = await snapshotOf(side);
+      await mkdir(join(snapshotsDir(), `worker-${name}-note.txt`));
+      // The refusal crosses capped to the reply's reason length; the host's own error is whole.
+      await expect(side.note(name, "n")).rejects.toBeInstanceOf(PeerErrorReply);
+      await expect(side.notes[0]!).rejects.toThrow(`Could not write worker-${name}-note.txt: EISDIR`);
+      expect(await Bun.file(join(debugDir(), `${name}-note.txt`)).exists()).toBe(false);
+      expect(await stagingFiles()).toEqual([]);
+    } finally { await side.close(); }
+  });
+});
+
+describe("a remote snapshot's processing (review round 1)", () => {
+  /** A capture of `lines` numbered lines: enough work for many yields at a slice of 0. */
+  const numbered = (lines: number) => tmuxStandIn(() => ["seq", "-f", "a line of the agent's capture, number %.0f", "1", String(lines)]);
+
+  test("a timer scheduled when processing starts fires before a large snapshot completes", async () => {
+    const order: string[] = [];
+    let yields = 0;
+    const side = serve({
+      spawn: numbered(1000).spawn,
+      seams: {
+        pace: { sliceMs: 0, atYield: () => { yields++; } },
+        at: point => { if (point === "processing") setTimeout(() => order.push("timer"), 0); },
+      },
+    });
+    try {
+      const reply = await side.snapshot("worker", 17);
+      order.push("snapshot");
+      expect(order).toEqual(["timer", "snapshot"]);
+      expect(yields).toBeGreaterThan(10);
+      // The paced processing wrote what the local code writes.
+      const bodies = snapshotTexts(reply.state, reply.reason, reply.capture, 17);
+      expect(await Bun.file(join(debugDir(), `${reply.name}-wrapped.txt`)).text()).toBe(bodies.wrapped);
+      expect(await Bun.file(join(snapshotsDir(), `worker-${reply.name}-unwrapped.txt`)).text()).toBe(bodies.unwrapped);
+    } finally { await side.close(); }
+  });
+
+  test("its deadline, fired during processing, stops it at its next yield: refused, nothing written", async () => {
+    const deadline = testDeadline();
+    let yields = 0;
+    const side = serve({
+      spawn: numbered(1000).spawn,
+      bounds: { deadlineTimer: deadline.deadlineTimer },
+      seams: { pace: { sliceMs: 0, atYield: () => { if (++yields === 3) deadline.fire(); } } },
+    });
+    try {
+      expect(await rawRequest(side.a, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 })).toEqual(refusal("Agent snapshot took longer than 10 s"));
+      // The check after the third yield stopped it: no fourth.
+      expect(yields).toBe(3);
+      expect(await everyFile()).toEqual([]);
+      expect(side.notices).toEqual([]);
+    } finally { await side.close(); }
+  });
+
+  test("a disconnect during processing stops it at its next yield: nothing written, nothing sent", async () => {
+    let yields = 0;
+    const box: { side?: ReturnType<typeof serve> } = {};
+    const side = serve({
+      spawn: numbered(1000).spawn,
+      seams: { pace: { sliceMs: 0, atYield: () => { if (++yields === 3) box.side!.a.close(PEER_CLOSE.done, "requester gone"); } } },
+    });
+    box.side = side;
+    try {
+      await sendRequest(side.a, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 });
+      await expect(waitFor(() => side.takes.length === 1, { message: "the snapshot started" }).then(() => side.takes[0]!)).rejects.toThrow("Peer connection closed");
+      expect(yields).toBe(3);
+      expect(side.written).toEqual([]);
+      expect(await everyFile()).toEqual([]);
+    } finally { await side.close(); }
+  });
+});
+
+describe("a remote snapshot's writes (review round 1)", () => {
+  const at = new Date("2026-11-28T01:02:03.456Z");
+  const state = parseStateForCli("WAITING\n", "claude").state;
+  const name = snapshotName(snapshotTimestamp(at), state);
+
+  test("each file is staged under a hidden name that is no snapshot's, and none is published until the last check passes", async () => {
+    const held = Promise.withResolvers<void>();
+    const seen: string[][] = [];
+    let staged = 0;
+    const side = serve({
+      spawn: prints("WAITING\n").spawn,
+      seams: {
+        now: () => at,
+        at: async point => {
+          if (point !== "staged" || ++staged !== 4) return;
+          seen.push(await everyFile());
+          await held.promise;
+        },
+      },
+    });
+    try {
+      const snapshot = side.snapshot();
+      await waitFor(() => seen.length === 1, { message: "the four files staged" });
+      const stagingName = /^\.(?:worker-)?snapshot-[0-9TZ-]+-[a-z_]+-(?:unwrapped|wrapped)\.txt\.[0-9a-f]{12}\.staging$/;
+      expect(seen[0]!.map(path => path.replace(/^[a-z]+\//, "")).every(file => stagingName.test(file))).toBe(true);
+      expect(seen[0]!.map(path => path.split("/")[0])).toEqual(["worker", "worker", "snapshots", "snapshots"]);
+      for (const path of seen[0]!) {
+        const file = path.split("/")[1]!;
+        expect(isSnapshotName(file)).toBe(false);
+        expect(isSnapshotName(file.replace(/-(?:unwrapped|wrapped)\.txt.*$/, ""))).toBe(false);
+      }
+      held.resolve();
+      expect((await snapshot).name).toBe(name);
+      expect(await everyFile()).toEqual([`worker/${name}-unwrapped.txt`, `worker/${name}-wrapped.txt`,
+        `snapshots/worker-${name}-unwrapped.txt`, `snapshots/worker-${name}-wrapped.txt`]);
+    } finally {
+      held.resolve();
+      await side.close();
+    }
+  });
+
+  const STOPS = ["deadline", "disconnect", "revoked pairing"] as const;
+  const REASONS = {
+    snapshot: { deadline: "Agent snapshot took longer than 10 s", disconnect: "Peer connection closed", "revoked pairing": "Machine is no longer paired" },
+    note: { deadline: "Snapshot note took longer than 10 s", disconnect: "Peer connection closed", "revoked pairing": "Machine is no longer paired" },
+  } as const;
+  const cases = (["snapshot", "note"] as const).flatMap(op => STOPS.flatMap(stop =>
+    (op === "snapshot" ? [1, 4] : [1, 2]).map(after => [op, stop, after] as const)));
+
+  test.each(cases)("a %s stopped by its %s after %i staged files writes nothing and releases its slot", async (op, stop, after) => {
+    const deadline = testDeadline();
+    const slots = new RightPaneReadSlots(2, 4);
+    const box: { side?: ReturnType<typeof serve>; stopAt: number | null } = { stopAt: null };
+    let staged = 0;
+    const side = serve({
+      spawn: prints("WAITING\n").spawn, slots,
+      bounds: { deadlineTimer: deadline.deadlineTimer },
+      seams: {
+        now: () => at,
+        at: point => {
+          if (point !== "staged" || box.stopAt === null || ++staged !== box.stopAt) return;
+          if (stop === "deadline") deadline.fire();
+          else if (stop === "disconnect") box.side!.a.close(PEER_CLOSE.done, "requester gone");
+          else box.side!.paired.delete(ID_A);
+        },
+      },
+    });
+    box.side = side;
+    try {
+      // The note's snapshot, taken before the stop is armed.
+      if (op === "note") await side.snapshot();
+      const before = await everyFile();
+      const writtenBefore = side.written.length;
+      box.stopAt = after;
+      const request = op === "snapshot"
+        ? { op: "agent-snapshot", repo: "app", id: "worker", width: 80 }
+        : { op: "agent-snapshot-note", repo: "app", id: "worker", name, note: "n" };
+      await sendRequest(side.a, request);
+      // The note's snapshot was takes[0]; the stopped op is the first of its kind.
+      const running: Promise<unknown>[] = op === "snapshot" ? side.takes : side.notes;
+      await expect(waitFor(() => running.length === 1, { message: "the op started" }).then(() => running[0]!)).rejects.toThrow(REASONS[op][stop]);
+      expect(staged).toBe(stop === "revoked pairing" ? (op === "snapshot" ? 4 : 2) : after);
+      expect(await everyFile()).toEqual(before);
+      await waitFor(() => slots.size === 0, { message: "the op's slot released" });
+      if (stop === "deadline") {
+        expect(side.written.slice(writtenBefore).join("")).toContain(REASONS[op].deadline);
+      } else {
+        // A disconnect, or the pairing re-check after the answer, sends nothing.
+        await side.a.closed();
+        expect(side.written.length).toBe(writtenBefore);
+      }
+    } finally { await side.close(); }
+  });
+
+  test("a FIFO and a symlink at the snapshot's paths are never opened: the files replace both, and the link's target is untouched", async () => {
+    const side = serve({ spawn: prints("WAITING\n").spawn, seams: { now: () => at } });
+    try {
+      const target = join(root, "outside.txt");
+      await Bun.write(target, "keep me\n");
+      await mkdir(debugDir(), { recursive: true });
+      await mkdir(snapshotsDir(), { recursive: true });
+      await mkfifo(join(debugDir(), `${name}-unwrapped.txt`));
+      await symlink(target, join(snapshotsDir(), `worker-${name}-wrapped.txt`));
+      const reply = await side.snapshot("worker", 40);
+      expect(reply.name).toBe(name);
+      const bodies = snapshotTexts(reply.state, reply.reason, reply.capture, 40);
+      for (const [path, body] of [[join(debugDir(), `${name}-unwrapped.txt`), bodies.unwrapped], [join(snapshotsDir(), `worker-${name}-wrapped.txt`), bodies.wrapped]] as const) {
+        expect((await lstat(path)).isFile()).toBe(true);
+        expect(await Bun.file(path).text()).toBe(body);
+      }
+      expect(await Bun.file(target).text()).toBe("keep me\n");
+      expect(await stagingFiles()).toEqual([]);
+    } finally { await side.close(); }
+  });
+
+  test("a directory at a snapshot file's path refuses it by name and code before any file is published, and leaves no staging file", async () => {
+    const side = serve({ spawn: prints("WAITING\n").spawn, seams: { now: () => at } });
+    try {
+      await mkdir(join(debugDir(), `${name}-wrapped.txt`), { recursive: true });
+      await expect(side.snapshot()).rejects.toThrow(new PeerErrorReply(`Could not write ${name}-wrapped.txt: EISDIR`));
+      expect(await everyFile()).toEqual([`worker/${name}-wrapped.txt`]);
+      expect(side.notices).toEqual([]);
     } finally { await side.close(); }
   });
 });
@@ -564,11 +837,11 @@ describe("the agent-snapshot reply's parser", () => {
 
   const good = { op: "agent-snapshot", name: "snapshot-2026-11-27T10-11-12-345Z-waiting", state: "waiting", reason: "WAITING in last 15 lines", text: "State: waiting\nReason: WAITING in last 15 lines\n\nthe capture\n" };
 
-  test("the width is clamped into 1–1000 and sent as an integer", async () => {
+  test("the width is clamped into 17–1000 and sent as an integer", async () => {
     const side = answering(good);
     try {
-      for (const width of [5000, 0, 37.9, Number.NaN]) await requestAgentSnapshot(side.a, "app", "worker", width, timer);
-      expect(side.requests).toEqual([1000, 1, 37, 1].map(width => ({ op: "agent-snapshot", repo: "app", id: "worker", width })));
+      for (const width of [5000, 0, 16, 37.9, Number.NaN]) await requestAgentSnapshot(side.a, "app", "worker", width, timer);
+      expect(side.requests).toEqual([1000, 17, 17, 37, 17].map(width => ({ op: "agent-snapshot", repo: "app", id: "worker", width })));
     } finally { side.close(); }
   });
 
@@ -610,12 +883,12 @@ describe("the agent-snapshot reply's parser", () => {
 
 describe("the viewer's copy", () => {
   const source = { peerId: ID_B, repo: "App", id: "worker" };
-  const reply: HostSnapshot = { name: "snapshot-2026-11-27T10-11-12-345Z-waiting", state: "waiting", reason: "WAITING in last 15 lines", capture: "a capture line that wraps\nWAITING\n" };
+  const reply: RemoteSnapshotReply = { name: "snapshot-2026-11-27T10-11-12-345Z-waiting", state: "waiting", reason: "WAITING in last 15 lines", capture: "a capture line that wraps\nWAITING\n" };
   const at = () => new Date("2026-11-28T01:02:03.456Z");
   const short = ID_B.slice(0, 10);
 
   test("both bodies under a name of validated values: the peer's short id, the repo, the id, the viewer's own time and the state", async () => {
-    const copy = await saveRemoteSnapshotCopy(source, reply, 12, undefined, at);
+    const copy = await saveRemoteSnapshotCopy(source, reply, 12, at);
     const name = "snapshot-2026-11-28T01-02-03-456Z-waiting";
     expect(copy).toEqual({ name, state: "waiting", notePaths: [join(snapshotsDir(), `${short}-App-worker-${name}-note.txt`)] });
     expect(await files(snapshotsDir())).toEqual([`${short}-App-worker-${name}-unwrapped.txt`, `${short}-App-worker-${name}-wrapped.txt`]);
@@ -628,7 +901,7 @@ describe("the viewer's copy", () => {
 
   test("a hostile reply's name and state are never part of a path: the copy lands in the snapshots folder, its state unknown", async () => {
     const hostile = { ...reply, name: "../../../../tmp/evil", state: "../../../x" };
-    const copy = await saveRemoteSnapshotCopy({ ...source, repo: "my repo/../.ssh" }, hostile, 40, undefined, at);
+    const copy = await saveRemoteSnapshotCopy({ ...source, repo: "my repo/../.ssh" }, hostile, 40, at);
     expect(copy.name).toBe("snapshot-2026-11-28T01-02-03-456Z-unknown");
     expect(copy.state).toBe("unknown");
     // `/`, `.`, `.`, `/` and `.` are each `_`.
@@ -641,7 +914,30 @@ describe("the viewer's copy", () => {
     // The body is the host's text, which is content, not a path.
     expect(await Bun.file(join(snapshotsDir(), `${prefix}-${copy.name}-unwrapped.txt`)).text()).toStartWith("State: ../../../x\n");
     // An inherited name is no state either.
-    expect((await saveRemoteSnapshotCopy(source, { ...reply, state: "constructor" }, 40, undefined, at)).state).toBe("unknown");
+    expect((await saveRemoteSnapshotCopy(source, { ...reply, state: "constructor" }, 40, at)).state).toBe("unknown");
+  });
+
+  test("a FIFO and a symlink at the copy's and its note's paths are never opened: the files replace them, the link's target untouched", async () => {
+    const name = "snapshot-2026-11-28T01-02-03-456Z-waiting";
+    const prefix = `${short}-App-worker-${name}`;
+    const target = join(root, "outside.txt");
+    await Bun.write(target, "keep me\n");
+    await mkdir(snapshotsDir(), { recursive: true });
+    await mkfifo(join(snapshotsDir(), `${prefix}-unwrapped.txt`));
+    await symlink(target, join(snapshotsDir(), `${prefix}-wrapped.txt`));
+    await mkfifo(join(snapshotsDir(), `${prefix}-note.txt`));
+    const copy = await saveRemoteSnapshotCopy(source, reply, 40, at);
+    await saveRemoteSnapshotCopyNote(copy.notePaths, "remember");
+    const bodies = snapshotTexts(reply.state, reply.reason, reply.capture, 40);
+    const expected: Record<string, string> = { unwrapped: bodies.unwrapped, wrapped: bodies.wrapped, note: "remember\n" };
+    for (const [kind, text] of Object.entries(expected)) {
+      const path = join(snapshotsDir(), `${prefix}-${kind}.txt`);
+      expect((await lstat(path)).isFile()).toBe(true);
+      expect(await Bun.file(path).text()).toBe(text);
+    }
+    expect(await Bun.file(target).text()).toBe("keep me\n");
+    expect(await files(snapshotsDir())).toEqual([`${prefix}-note.txt`, `${prefix}-unwrapped.txt`, `${prefix}-wrapped.txt`]);
+    await expect(readlink(join(snapshotsDir(), `${prefix}-wrapped.txt`))).rejects.toThrow();
   });
 
   test("the prefix refuses an id that is not an agent id and a peer id that is not one; long parts are cut to 64", () => {

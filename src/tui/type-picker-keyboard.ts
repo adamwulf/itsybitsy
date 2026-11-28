@@ -2,7 +2,7 @@ import { isKeyRelease, type Terminal } from "@mariozechner/pi-tui";
 
 /** Request text-key modifiers only while the Type picker needs them.
  * pi-tui enables Kitty flags 1|2|4, which still send Shift+Space as text.
- * Add flags 8|16 to its existing stack entry; ProcessTerminal.stop() restores
+ * Add flags 8|16 to its existing stack entry; WatchTerminal.stop() restores
  * the original terminal mode by popping that entry, even if Type has focus.
  */
 export class TypePickerKeyboard {
@@ -15,7 +15,7 @@ export class TypePickerKeyboard {
     private isTypeFocused: () => boolean,
   ) {}
 
-  /** Attach AFTER ProcessTerminal.start(), so its stdin listener handles the
+  /** Attach AFTER WatchTerminal.start(), so its stdin listener handles the
    * otherwise-hidden Kitty response before we check the negotiated capability.
    */
   start(inputEvents: Pick<NodeJS.ReadStream, "on" | "off"> = process.stdin): void {

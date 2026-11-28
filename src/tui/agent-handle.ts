@@ -28,7 +28,8 @@ import { agentWorktreePath } from "../agents";
 import type { Agent, PendingQuestion, RemoteEntry } from "../agents";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import {
-  acknowledgeQuestion, mergeAgent, mergeCheckAgent, pauseAgent, resumeAgent, retireAgent, type IbCommandResult,
+  acknowledgeQuestion, mergeAgent, mergeCheckAgent, nukeAgent, pauseAgent, reassignAgent, renameAgent, resumeAgent, retireAgent,
+  type IbCommandResult,
 } from "../ib-commands";
 import {
   effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, type PermissionChangeResult,
@@ -41,6 +42,7 @@ import { openRemoteTerminal } from "../peers/terminal-window";
 import { remoteTerminalDenial } from "../peers/remote-start-caller";
 import { EMPTY_DIFF, prepareDiffCopy } from "../peers/agent-diff";
 import type { ActionCtx } from "./agent-actions";
+import { reassignCandidates } from "./agent-forest";
 import { agentDisplayName } from "./agent-tree";
 import { promptAndStageAttachmentsIfNeeded } from "./attachment-prompt";
 import { sendStagedMessage } from "./message-send";
@@ -58,7 +60,8 @@ export type RemoteRepoHeaderEntry = Extract<RemoteEntry, { kind: "remote-repo-he
 export type HandleCtx = Pick<ActionCtx,
   | "agentTree" | "remoteSelection" | "repos" | "peerService" | "dialog" | "tui"
   | "setNotice" | "showDialog" | "closeDialog" | "executeAndRefresh"
-  | "submitRemoteMessage" | "runRemoteRowCommand" | "runRemotePermissions" | "runRemoteEsc" | "acknowledgePeerQuestion">;
+  | "submitRemoteMessage" | "runRemoteRowCommand" | "runRemotePermissions" | "runRemoteEsc" | "runRemoteRowChange"
+  | "readRemoteReassignCandidates" | "acknowledgePeerQuestion">;
 
 /**
  * How a send drives the frozen dialog that started it (plan Phase 5). A local
@@ -121,6 +124,21 @@ export interface AgentHandle extends RowAccess, MessageRecipient {
   pause(): Promise<void>;
   /** `R`: resume it (a repo coordinator is reset) and show the outcome. */
   resume(): Promise<void>;
+  /** Its nickname, or null: what `N` pre-fills (for a remote agent, as its machine last reported it). */
+  readonly nickname: string | null;
+  /** `N`, once submitted: set its nickname, or clear it with null, and show the outcome. */
+  setNickname(nickname: string | null): Promise<void>;
+  /** `!`, once confirmed: nuke it (and its descendants) and show the outcome, its teardown warnings in their own dialog. */
+  nuke(): Promise<void>;
+  /**
+   * `r`: hand `open` the ids of the managers its picker offers, in order:
+   * locally the Agents tree's rows, at once; remotely its machine's, once it
+   * answers (SPEC §8.7). A failed read shows its reason and calls nothing.
+   * `open` asks {@link canOpenResult} right before it opens the picker.
+   */
+  reassignCandidates(open: (candidates: readonly string[]) => void): void;
+  /** `r`, once a parent is picked: reassign it to `manager`, or with null make it a root, and show the outcome. */
+  reassign(manager: string | null): Promise<void>;
   /**
    * Whether a dialog built from an answer this handle waited for may open now.
    * Always locally. On a remote agent, only while no dialog is open and its
@@ -309,6 +327,9 @@ function remoteAgentCapabilities(row: RemoteAgentEntry): ReadonlySet<Capability>
       "resume",
       "permissions",
       "diff",
+      "nickname",
+      "nuke",
+      "reassign",
     ];
   return new Set([...REMOTE_ROW_CAPABILITIES, "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans", ...actions]);
 }
@@ -373,6 +394,32 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
       else if (result.ok) ctx.setNotice(`Resumed ${agent.id}`, "info");
       else ctx.setNotice(`Resume failed: ${result.stderr || result.stdout}`, "error");
     },
+    nickname: agent.meta.nickname ?? null,
+    setNickname: async (nickname) => {
+      // renameAgent runs the full validation + global collision checks.
+      const result = await renameAgent(agent, nickname);
+      if (result.ok) {
+        ctx.setNotice(nickname === null ? `Cleared nickname for ${agent.id}` : `Nicknamed ${agent.id} "${nickname}"`, "info");
+      } else {
+        ctx.setNotice(`Nickname failed: ${result.stderr || result.stdout}`, "error");
+      }
+    },
+    nuke: async () => {
+      const result = await nukeAgent(agent);
+      if (result.ok) showTeardownResult(ctx, `Nuked ${agent.id}`, result.stderr);
+      else ctx.setNotice(`Nuke failed: ${result.stderr || result.stdout}`, "error");
+    },
+    // The picker's rows are the Agents tree's own (SPEC §8.7): every agent
+    // row, so the rule sees the same list whatever V shows.
+    reassignCandidates: (open) => {
+      const rows = ctx.agentTree.flatList.flatMap((f) => f.kind === "agent" ? [f.agent] : []);
+      open(reassignCandidates(agent, rows).map((candidate) => candidate.id));
+    },
+    reassign: async (manager) => {
+      const result = await reassignAgent(agent, manager);
+      if (result.ok) ctx.setNotice(`Reassigned ${agent.id} → ${manager ?? "root"}`, "info");
+      else ctx.setNotice(`Reassign failed: ${result.stderr || result.stdout}`, "error");
+    },
     // A local check or read opens its dialog whatever happened meanwhile, as it always has.
     canOpenResult: () => true,
     mergeCheck: async () => {
@@ -434,6 +481,9 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
   };
 }
 
+/** A failure's reason, as a notice shows it. */
+const errorMessage = (err: unknown): string => err instanceof Error ? err.message : String(err);
+
 /** Whether `row` is still the selection, after a peer request it waited on. */
 function isRemoteRowSelected(ctx: HandleCtx, row: RemoteAgentEntry) {
   const selected = ctx.remoteSelection;
@@ -443,18 +493,19 @@ function isRemoteRowSelected(ctx: HandleCtx, row: RemoteAgentEntry) {
 
 /**
  * A remote agent's handle (SPEC §20.5). Each lifecycle, permission and Esc
- * request goes through the dashboard (runRemoteRowCommand,
- * runRemotePermissions, runRemoteEsc), which shows it as a pending command in
+ * request goes through the dashboard (runRemoteRowCommand, runRemoteRowChange,
+ * readRemoteReassignCandidates, runRemotePermissions, runRemoteEsc), which shows it as a pending command in
  * the header alert and refuses it without a peer service, under the startup
  * caller's denial, or while another command for the agent is pending, by
  * throwing.
  */
 export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentHandle {
   const run = (options: Parameters<HandleCtx["runRemoteRowCommand"]>[1]) => ctx.runRemoteRowCommand(row, options);
+  const label = `${row.peerName}/${row.remote.repoRegistryName}/${row.remote.id}`;
   return {
     where: "remote",
     id: row.remote.id,
-    label: `${row.peerName}/${row.remote.repoRegistryName}/${row.remote.id}`,
+    label,
     key: peerEntryKey(row),
     name: remoteDisplayName(row.remote),
     capabilities: remoteAgentCapabilities(row),
@@ -477,6 +528,47 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
     canPause: row.remote.state !== "stopped",
     pause: async () => { await run({ action: "pause" }); },
     resume: async () => { await run({ action: "resume" }); },
+    // `N`, `!` and `r` (plan Phase 10): the local notices, naming the agent by
+    // its label; a refusal or failure, the peer's included, is the local
+    // `… failed: <reason>` notice.
+    nickname: row.remote.nickname,
+    setNickname: async (nickname) => {
+      try {
+        await ctx.runRemoteRowChange(row, { action: "nickname", nickname });
+      } catch (err) {
+        ctx.setNotice(`Nickname failed: ${errorMessage(err)}`, "error");
+        return;
+      }
+      ctx.setNotice(nickname === null ? `Cleared nickname for ${label}` : `Nicknamed ${label} "${nickname}"`, "info");
+    },
+    nuke: async () => {
+      let warnings: string;
+      try {
+        ({ output: warnings } = await ctx.runRemoteRowChange(row, { action: "nuke" }));
+      } catch (err) {
+        ctx.setNotice(`Nuke failed: ${errorMessage(err)}`, "error");
+        return;
+      }
+      // The peer's reply output is the teardown's warnings, as a retire's is.
+      showTeardownResult(ctx, `Nuked ${label}`, warnings);
+    },
+    // The peer computes the candidates with its own picker's rule and order;
+    // the reassign revalidates the pick there (SPEC §20.4).
+    reassignCandidates: (open) => {
+      ctx.readRemoteReassignCandidates(row).then(
+        (candidates) => open(candidates),
+        (err) => ctx.setNotice(errorMessage(err), "error"),
+      );
+    },
+    reassign: async (manager) => {
+      try {
+        await ctx.runRemoteRowChange(row, { action: "reassign", manager });
+      } catch (err) {
+        ctx.setNotice(`Reassign failed: ${errorMessage(err)}`, "error");
+        return;
+      }
+      ctx.setNotice(`Reassigned ${label} → ${manager ?? "root"}`, "info");
+    },
     // A peer's answer opens its dialog only if nothing else did meanwhile and the row is still selected.
     canOpenResult: () => !ctx.dialog && isRemoteRowSelected(ctx, row),
     mergeCheck: () => run({ action: "merge", checkOnly: true }),

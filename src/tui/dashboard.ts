@@ -2,7 +2,7 @@ import {
   peerAttachmentCandidates, stagePeerAttachments, type PeerAttachmentCandidate, type StagedPeerAttachments,
 } from "../peers/dashboard-attachments";
 import { repoRowKey } from "./row-keys";
-import { lifecyclePast, type RemoteLifecycleRequest } from "../peers/remote-lifecycle";
+import { lifecyclePast, type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteRowChange } from "../peers/remote-lifecycle";
 import type { RemotePermissionOutcome, RemotePermissionRequest } from "../peers/remote-permissions";
 import { pushFailedNotice } from "../push-failure";
 import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial } from "../peers/remote-start-caller";
@@ -137,6 +137,7 @@ import { syncPeersDialog, type PeersDialogService } from "./peers-dialog";
 import { buildScheduledTaskFormContent } from "./scheduled-dialog";
 import { captureAgentPane, readAgentPromptText } from "../peers/agent-pane";
 import { readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentProbe, readAgentStatusText } from "../peers/agent-reads";
+import { listReassignCandidates } from "../peers/remote-reassign";
 import { PeerService, defaultPeerServiceDeps, type PeerServiceView } from "../peers/service";
 import { localTerminalHost } from "../peers/terminal-host";
 import { remoteTerminalSessionFor } from "../peers/terminal-window";
@@ -2365,6 +2366,28 @@ export class DashboardComponent implements Component {
       denial: remoteSendDenial,
       action: "send-esc",
     }, (service, { id, repo }) => service.sendRemoteEsc(row.peerId, repo, id));
+  }
+
+  /**
+   * `N`, `!` or `r` on a remote agent (plan Phase 10, SPEC §20.4 "Remote
+   * nickname, nuke and reassign"): the change on its machine, pending like a
+   * lifecycle command. It shows no notice: the handle shows the local ones.
+   */
+  runRemoteRowChange(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: RemoteRowChange): Promise<RemoteLifecycleOutcome> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote lifecycle commands are unavailable",
+      denial: reason => remoteLifecycleDenial(reason, change.action),
+      action: change.action,
+    }, (service, { id, repo }) => service.runRemoteLifecycle(row.peerId, { ...change, id, repo }));
+  }
+
+  /** `r` on a remote agent: the managers its machine's picker offers, pending as `reassign` like the change itself. */
+  readRemoteReassignCandidates(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<string[]> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote lifecycle commands are unavailable",
+      denial: reason => remoteLifecycleDenial(reason, "reassign"),
+      action: "reassign",
+    }, (service, { id, repo }) => service.fetchReassignCandidates(row.peerId, repo, id));
   }
 
   /**
@@ -4862,6 +4885,11 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   // read when the light is computed, since each refresh replaces the watcher's set.
   peerDeps.readProbe = (repo, id, signal) =>
     readAgentProbe(dashboard.watcher?.lastDetectedAgents ?? [], () => dashboard.watcher?.lastLiveTmuxSessions ?? new Set(), repo, id, { signal });
+  // `r` on a paired dashboard (SPEC §20.4 "Remote nickname, nuke and reassign"):
+  // this machine's own picker, over the tree's rows of the same refresh as
+  // the agents the link reports, in memory.
+  peerDeps.reassignCandidates = (request) => listReassignCandidates(dashboard.watcher?.lastDetectedAgents ?? [],
+    dashboard.agentTree.flatList.flatMap((row) => row.kind === "agent" ? [row.agent] : []), dashboard.repos, request);
   // Remote terminals (SPEC §20.4) attach to the same agents the link reports.
   peerDeps.terminal = localTerminalHost(() => dashboard.watcher?.lastDetectedAgents ?? []);
   const peerService = new PeerService(peerDeps);

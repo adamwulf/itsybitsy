@@ -9577,6 +9577,7 @@ class FakePeerService implements PeersDialogService {
   }));
   remoteStartDenial: string | null = null;
   runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
+  fetchReassignCandidates = mock<PeersDialogService["fetchReassignCandidates"]>(async () => { throw new Error("Unexpected reassign candidates request"); });
   acknowledgeRemoteQuestion = mock<PeersDialogService["acknowledgeRemoteQuestion"]>(async () => {});
   remotePermissions = mock<PeersDialogService["remotePermissions"]>(async () => { throw new Error("Unexpected permissions request"); });
   sendRemoteEsc = mock<PeersDialogService["sendRemoteEsc"]>(async () => { throw new Error("Unexpected Esc request"); });

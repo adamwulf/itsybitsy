@@ -100,16 +100,21 @@ import {
   type PairStream,
 } from "./pairing";
 import { acceptRemoteAgent, acceptRemoteAgentWithFiles, type RemoteSpawnDeps } from "./new-agent";
-import { acceptRemoteLifecycle, type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteLifecycleDeps } from "./remote-lifecycle";
+import {
+  acceptRemoteLifecycle, DASHBOARD_ONLY_LIFECYCLE_ACTIONS, dashboardOnlyRefusal,
+  type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteLifecycleDeps,
+} from "./remote-lifecycle";
 import { acceptRemoteAcknowledge, type RemoteQuestionDeps } from "./remote-questions";
 import { acceptRemotePermission, type RemotePermissionDeps, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
 import { acceptRemoteEsc, type RemoteEscDeps } from "./remote-esc";
 import { effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability } from "../agent-permissions";
-import { detectAgentStates } from "../agents";
-import { acknowledgeQuestion, newAgent, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent } from "../ib-commands";
+import { detectAgentStates, readRepoAgents } from "../agents";
+import {
+  acknowledgeQuestion, newAgent, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent, renameAgent, nukeAgent, reassignAgent,
+} from "../ib-commands";
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { listRepos } from "../registry";
-import { PEER_ALPN, requestAgentDenials, requestAgentDiff, requestAgentProbe, requestAgentDiffText, requestAgentLog, requestAgentPrompt, requestAgentStatus, requestNewAgent, RightPaneReadSlots, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
+import { PEER_ALPN, requestAgentDenials, requestAgentDiff, requestAgentProbe, requestAgentDiffText, requestAgentLog, requestAgentPrompt, requestAgentStatus, requestNewAgent, requestReassignCandidates, RightPaneReadSlots, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
 import { captureMarkedCoordinatorPane, sendTmuxEscape } from "../tmux-poller";
 import { classifyCoordinatorState, IB_COORDINATOR_SESSION } from "../coordinator";
 import { stripAnsi } from "../parse-state";
@@ -182,6 +187,8 @@ export interface PeerServiceDeps {
   readDenials?: PeerResponderDeps["readDenials"];
   /** The info panel's probe a peer may make of this machine's agents (`readAgentProbe`, agent-reads.ts). */
   readProbe?: PeerResponderDeps["readProbe"];
+  /** The managers this machine's `r` picker offers one of its agents (`listReassignCandidates`, remote-reassign.ts). */
+  reassignCandidates?: PeerResponderDeps["reassignCandidates"];
   /** This machine's watch log files for a peer's `watch-log` request (`ib export-logs`). */
   readWatchLog?: PeerResponderDeps["readWatchLog"];
   remoteStartDenial: string | null | Promise<string | null>;
@@ -241,7 +248,10 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
       const text = await captureMarkedCoordinatorPane(IB_COORDINATOR_SESSION, machine, { log, lines });
       return text === null ? null : { text, state: classifyCoordinatorState(stripAnsi(text)) };
     },
-    remoteLifecycle: { listRepos, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent, detectAgentStates, machine, notice },
+    remoteLifecycle: {
+      listRepos, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent, renameAgent, nukeAgent, reassignAgent,
+      readRepoAgents, detectAgentStates, machine, notice,
+    },
     remoteQuestions: { listRepos, acknowledgeQuestion, notice },
     remotePermissions: { listRepos, effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, notice },
     remoteEsc: { listRepos, sendTmuxEscape, notice },
@@ -1036,6 +1046,8 @@ export class PeerService {
 
   async runRemoteLifecycle(peerId: string, request: RemoteLifecycleRequest, source: "dashboard" | "handoff" = "dashboard", transfer?: import("./peer-link").OutgoingTransfer): Promise<RemoteLifecycleOutcome> {
     if (source === "dashboard" && this.remoteStartDenial !== null) throw new Error(remoteLifecycleDenial(this.remoteStartDenial, request.action));
+    // The handoff skips the caller decision above, so it carries only the CLI's actions (the outbox poll refuses the others first).
+    if (source === "handoff" && DASHBOARD_ONLY_LIFECYCLE_ACTIONS.has(request.action)) throw new Error(dashboardOnlyRefusal(request.action));
     const name = await this.peerName(peerId);
     if (name === null) throw new Error("Machine is no longer paired");
     // A CLI handoff's errors, and the rehire suggestions it builds, are
@@ -1045,6 +1057,20 @@ export class PeerService {
     const conn = this.poller.connectedConnection(peerId);
     if (!conn) throw new Error(`${machine} is disconnected`);
     return requestLifecycle(conn, request, machine, this.deps.setTimer, transfer);
+  }
+
+  /**
+   * The managers `r` offers a paired machine's agent, as that machine's own
+   * picker computes them (`reassign-candidates`, SPEC §20.4 "Remote nickname,
+   * nuke and reassign"), gated like {@link runRemoteLifecycle}'s reassign.
+   */
+  async fetchReassignCandidates(peerId: string, repo: string, id: string): Promise<string[]> {
+    if (this.remoteStartDenial !== null) throw new Error(remoteLifecycleDenial(this.remoteStartDenial, "reassign"));
+    const machine = await this.peerName(peerId);
+    if (machine === null) throw new Error("Machine is no longer paired");
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error(`${machine} is disconnected`);
+    return requestReassignCandidates(conn, repo, id, this.deps.setTimer);
   }
 
   /** Acknowledge a pending question on the paired machine that owns it, gated like {@link runRemoteLifecycle}. */
@@ -1417,6 +1443,7 @@ export class PeerService {
           readLog: this.deps.readLog,
           readDenials: this.deps.readDenials,
           readProbe: this.deps.readProbe,
+          reassignCandidates: this.deps.reassignCandidates,
           readWatchLog: this.deps.readWatchLog,
           transfers: this.transfers,
           terminal: this.deps.terminal,

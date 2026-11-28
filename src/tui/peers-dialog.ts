@@ -37,6 +37,8 @@ export interface PeersDialogService {
   sendRemoteMessage: import("../peers/service").PeerService["sendRemoteMessage"];
   fetchPane(peerId: string, target: PeerPaneTarget, lines: number): Promise<PeerPane>;
   runRemoteLifecycle(peerId: string, request: import("../peers/remote-lifecycle").RemoteLifecycleRequest): Promise<import("../peers/remote-lifecycle").RemoteLifecycleOutcome>;
+  /** The managers `r` offers a remote agent, from its machine (`reassign-candidates`, plan Phase 10). */
+  fetchReassignCandidates: import("../peers/service").PeerService["fetchReassignCandidates"];
   acknowledgeRemoteQuestion(peerId: string, repo: string, questionId: string): Promise<void>;
   remotePermissions: import("../peers/service").PeerService["remotePermissions"];
   sendRemoteEsc: import("../peers/service").PeerService["sendRemoteEsc"];

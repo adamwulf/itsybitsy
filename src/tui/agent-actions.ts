@@ -16,7 +16,7 @@ import { createRepo } from "../create-repo";
 import { checkCloneUrl, cloneDestination, cloneRepo, resolveCloneRoot } from "../clone-repo";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import {
-  nukeAgent, nukeAllAgents, resumeAgent, reassignAgent, renameAgent,
+  nukeAllAgents, resumeAgent,
   newAgent,
   hooksStatus, interceptHooksStatus,
   installSafetyHooks, uninstallSafetyHooks,
@@ -31,7 +31,6 @@ import { parseStateForCli } from "../parse-state";
 import { metadataCliOrClaude } from "../agent-cli";
 import { openInGhostty, openPathInGhostty } from "../ghostty";
 import { buildFolderItems } from "./folder-browser";
-import { managerByMetadata } from "./agent-forest";
 import { truncatePeerField } from "./peer-repos";
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
@@ -166,6 +165,10 @@ export interface ActionCtx {
   runRemotePermissions(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: Pick<import("../peers/remote-permissions").RemotePermissionRequest, "allow" | "canSpawnChildren">): Promise<import("../peers/remote-permissions").RemotePermissionOutcome>;
   /** [Send Esc] on a remote agent: send Escape to its session on its machine (SPEC §20.4 "Remote Esc"). */
   runRemoteEsc(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<void>;
+  /** `N`, `!` or `r` on a remote agent: the change on its machine, with no notice (SPEC §20.4 "Remote nickname, nuke and reassign"). */
+  runRemoteRowChange(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: import("../peers/remote-lifecycle").RemoteRowChange): Promise<import("../peers/remote-lifecycle").RemoteLifecycleOutcome>;
+  /** `r` on a remote agent: the managers its machine's picker offers, in its order. */
+  readRemoteReassignCandidates(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<string[]>;
   /** Acknowledge a peer question on its machine (SPEC §20.5); it leaves the list at once. */
   acknowledgePeerQuestion(peer: NonNullable<PendingQuestion["peer"]>, id: string): Promise<void>;
   agentTree: {
@@ -422,24 +425,23 @@ export function handleRestartSystemCoordinator(ctx: ActionCtx) {
 
 export function handleNuke(ctx: ActionCtx) {
   if (ctx.agentTree.isSystemCoordinatorSelected) return;
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) {
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) {
+    // A remote row without an agent (a remote-only header, a peer
+    // coordinator) has no `!` (the guard refuses it): never this machine's nuke-all.
+    if (selectedRemoteRow(ctx)) return;
     // No agent selected — offer nuke-all (emergency stop for entire repo)
     handleNukeAll(ctx);
     return;
   }
   ctx.showDialog({
     type: "confirm",
-    prompt: `${RED}FORCE KILL ${agent.id}? This cannot be undone.${RESET}`,
+    prompt: `${RED}FORCE KILL ${handle.label}? This cannot be undone.${RESET}`,
     confirmLabel: "Nuke",
     focusedButton: "cancel",
     onYes: () => {
       ctx.closeDialog();
-      ctx.executeAndRefresh(async () => {
-        const result = await nukeAgent(agent);
-        if (result.ok) showTeardownResult(ctx, `Nuked ${agent.id}`, result.stderr);
-        else ctx.setNotice(`Nuke failed: ${result.stderr || result.stdout}`, "error");
-      });
+      ctx.executeAndRefresh(() => handle.nuke());
     },
   });
 }
@@ -575,106 +577,67 @@ export function handlePause(ctx: ActionCtx) {
   });
 }
 
-/**
- * Whether `candidate` is managed by `agent`, directly or further down: its
- * manager chain by metadata (managerByMetadata, which passes hidden repo
- * coordinators and never the drawn tree's cut) reaches `agent`. These are
- * the managers reassignAgent refuses as circular (getDescendantsRecursive
- * walks the same `meta.manager` relation on disk). The walk stops at a repeat.
- */
-function isManagedBy(candidate: Agent, agent: Agent, agents: readonly Agent[]): boolean {
-  const same = (a: Agent): boolean => a.id === agent.id && a.repoPath === agent.repoPath;
-  const seen = new Set<Agent>([candidate]);
-  for (let m = managerByMetadata(candidate, agents); m !== null; m = managerByMetadata(m, agents)) {
-    if (same(m)) return true;
-    if (seen.has(m)) return false;
-    seen.add(m);
-  }
-  return false;
-}
-
 const NO_PARENT_LABEL = "(No parent - make root)";
 
+/**
+ * 'r' — pick the selected agent's new manager, local or remote (SPEC §8.7):
+ * "(No parent)" first, then the candidates its handle reads (the local
+ * picker's rule, on this machine or the agent's own), in their order.
+ */
 export function handleReassign(ctx: ActionCtx) {
   if (ctx.agentTree.isSystemCoordinatorSelected) return;
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
-
-  // Collect all agents in the same repo, excluding:
-  // - the agent being reassigned
-  // - its descendants by meta.manager (circular dependency prevention)
-  // - worker agents (can't be managers)
-  // - archived agents
-  const rows = ctx.agentTree.flatList.filter((f): f is Extract<FlatEntry, { kind: "agent" }> => f.kind === "agent");
-  const rowAgents = rows.map((f) => f.agent);
-  const candidates = rows.filter((f) =>
-    f.agent.repoPath === agent.repoPath &&
-    f.agent.id !== agent.id &&
-    !isManagedBy(f.agent, agent, rowAgents) &&
-    !f.agent.meta.worker &&
-    !f.agent.archived
-  );
-
-  // Build display items: "(No parent)" first, then candidate agents
-  const allItems = [
-    NO_PARENT_LABEL,
-    ...candidates.map((f) => f.agent.id),
-  ];
-
-  ctx.showDialog({
-    type: "fuzzy",
-    prompt: `Reassign ${agent.id} to:`,
-    query: "",
-    allItems,
-    filteredIndices: allItems.map((_, i) => i),
-    filteredItems: [...allItems],
-    selectedIndex: 0,
-    onSelect: (originalIndex: number) => {
-      ctx.closeDialog();
-      const newManager = originalIndex === 0 ? null : candidates[originalIndex - 1]!.agent.id;
-      const desc = newManager ?? "root";
-      ctx.executeAndRefresh(async () => {
-        const result = await reassignAgent(agent, newManager);
-        if (result.ok) ctx.setNotice(`Reassigned ${agent.id} → ${desc}`, "info");
-        else ctx.setNotice(`Reassign failed: ${result.stderr || result.stdout}`, "error");
-      });
-    },
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) return;
+  handle.reassignCandidates((candidates) => {
+    // Asked here, with nothing between it and showDialog: a peer's answer
+    // opens nothing once another dialog is open or another row is selected.
+    if (!handle.canOpenResult()) return;
+    // Build display items: "(No parent)" first, then candidate agents
+    const allItems = [NO_PARENT_LABEL, ...candidates];
+    ctx.showDialog({
+      type: "fuzzy",
+      prompt: `Reassign ${handle.label} to:`,
+      query: "",
+      allItems,
+      filteredIndices: allItems.map((_, i) => i),
+      filteredItems: [...allItems],
+      selectedIndex: 0,
+      onSelect: (originalIndex: number) => {
+        ctx.closeDialog();
+        const newManager = originalIndex === 0 ? null : candidates[originalIndex - 1]!;
+        ctx.executeAndRefresh(() => handle.reassign(newManager));
+      },
+    });
   });
 }
 
 /**
- * 'N' — set or clear the selected agent's nickname. Mirrors handleRenameRepo:
- * an input dialog pre-filled with the current nickname (or the id when none is
- * set). Submitting empty clears the nickname; a value sets it. Selection is
- * id-keyed and unaffected by the nickname change, so no re-selection is needed.
+ * 'N' — set or clear the selected agent's nickname, local or remote. Mirrors
+ * handleRenameRepo: an input dialog pre-filled with the current nickname (or
+ * empty when none is set). Submitting empty clears the nickname; a value sets
+ * it. Selection is id-keyed and unaffected by the nickname change, so no
+ * re-selection is needed.
  */
 export function handleRename(ctx: ActionCtx) {
   if (ctx.agentTree.isSystemCoordinatorSelected) return;
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) return;
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) return;
   ctx.showDialog({
     type: "input",
-    prompt: `Nickname for ${agent.id} (empty to clear):`,
+    prompt: `Nickname for ${handle.label} (empty to clear):`,
     // Pre-fill the current nickname (so it can be edited), or EMPTY when none
     // is set. Empty is deliberate: the field is for a NEW nickname, and an
     // empty Enter already means "clear" (a no-op when none exists) — pre-filling
     // the id would make Enter-unchanged submit nickname==id, which is rejected.
-    value: agent.meta.nickname ?? "",
+    value: handle.nickname ?? "",
     sanitize: sanitizeAgentNameInput,
     onSubmit: (value: string) => {
       ctx.closeDialog();
       const trimmed = value.trim();
-      // Empty submission clears; a value sets. renameAgent runs the full
-      // validation + global collision checks.
+      // Empty submission clears; a value sets. The agent's machine runs the
+      // full validation + global collision checks (renameAgent).
       const nickname: string | null = trimmed.length === 0 ? null : trimmed;
-      ctx.executeAndRefresh(async () => {
-        const result = await renameAgent(agent, nickname);
-        if (result.ok) {
-          ctx.setNotice(nickname === null ? `Cleared nickname for ${agent.id}` : `Nicknamed ${agent.id} "${nickname}"`, "info");
-        } else {
-          ctx.setNotice(`Nickname failed: ${result.stderr || result.stdout}`, "error");
-        }
-      });
+      ctx.executeAndRefresh(() => handle.setNickname(nickname));
     },
   });
 }

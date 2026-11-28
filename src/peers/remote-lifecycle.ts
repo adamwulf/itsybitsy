@@ -1,13 +1,31 @@
-import type { detectAgentStates } from "../agents";
+import type { detectAgentStates, readRepoAgents } from "../agents";
 import { isCoordinatorType } from "../coordinator-type-names";
-import type { mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent } from "../ib-commands";
+import type {
+  mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent, renameAgent, nukeAgent, reassignAgent,
+} from "../ib-commands";
 import { isStoredRepoName, type listRepos } from "../registry";
 import { resolveAgentTarget } from "../resolve-target";
 import { isValidAgentId } from "../validation";
 import { pushFailedNotice } from "../push-failure";
+import { isRemoteManagerId, revalidateReassign } from "./remote-reassign";
 import { singleLine } from "./single-line";
 
-export type RemoteLifecycleAction = "merge" | "retire" | "rehire" | "resume" | "pause";
+export type RemoteLifecycleAction = "merge" | "retire" | "rehire" | "resume" | "pause" | "nickname" | "nuke" | "reassign";
+
+/**
+ * The actions only a paired dashboard sends (`N`, `!`, `r`; plan Phase 10).
+ * The CLI has no remote form of them, and the peer-outbox handoff refuses
+ * them: `nuke` is a user-only command (SPEC §1.8), and the handoff skips the
+ * dashboard's caller decision.
+ */
+export const DASHBOARD_ONLY_LIFECYCLE_ACTIONS: ReadonlySet<RemoteLifecycleAction> = new Set(["nickname", "nuke", "reassign"] satisfies RemoteLifecycleAction[]);
+
+/** The actions the CLI's peer-outbox handoff carries: every one but {@link DASHBOARD_ONLY_LIFECYCLE_ACTIONS}. */
+export type HandoffLifecycleAction = Exclude<RemoteLifecycleAction, "nickname" | "nuke" | "reassign">;
+
+/** The longest `nickname` a request may carry; the receiver's renameAgent validates the rest. */
+export const REMOTE_NICKNAME_MAX_CHARS = 128;
+
 export interface RemoteLifecycleRequest {
   action: RemoteLifecycleAction;
   id: string;
@@ -16,7 +34,17 @@ export interface RemoteLifecycleRequest {
   force?: boolean;
   keep?: boolean;
   checkOnly?: boolean;
+  /** `nickname` only, and required there: the nickname to set, or null to clear it. */
+  nickname?: string | null;
+  /** `reassign` only, and required there: the new manager's id, or null to make the agent a root. */
+  manager?: string | null;
 }
+
+/** A change `N`, `!` or `r` makes on a remote agent: the dashboard-only action and its own field. */
+export type RemoteRowChange =
+  | { action: "nickname"; nickname: string | null }
+  | { action: "nuke" }
+  | { action: "reassign"; manager: string | null };
 
 /** What a lifecycle command reports to the machine that asked for it (SPEC §20.4). */
 export interface RemoteLifecycleOutcome {
@@ -35,12 +63,17 @@ export interface RemoteLifecycleOutcome {
   warnings?: string;
 }
 
-export const lifecyclePast = { merge: "merged", retire: "retired", rehire: "rehired", resume: "resumed", pause: "paused" } as const;
+export const lifecyclePast = {
+  merge: "merged", retire: "retired", rehire: "rehired", resume: "resumed", pause: "paused",
+  nickname: "nicknamed", nuke: "nuked", reassign: "reassigned",
+} as const satisfies Record<RemoteLifecycleAction, string>;
 export const lifecycleTimeout = (action: RemoteLifecycleAction) => action === "merge" ? 120_000 : 30_000;
 
+const isLifecycleAction = (action: unknown): action is RemoteLifecycleAction => typeof action === "string" && Object.hasOwn(lifecyclePast, action);
+
 export function parseLifecycleRequest(raw: Record<string, unknown>): RemoteLifecycleRequest {
-  const { action, id, repo, keep, checkOnly, force } = raw;
-  if (action !== "merge" && action !== "retire" && action !== "rehire" && action !== "resume" && action !== "pause") throw new Error("Unknown lifecycle action");
+  const { action, id, repo, keep, checkOnly, force, nickname, manager } = raw;
+  if (!isLifecycleAction(action)) throw new Error("Unknown lifecycle action");
   if (typeof id !== "string" || !id.trim() || id.includes("/") || id.startsWith("@") || /[\p{Cc}\p{Cf}]/u.test(id) ||
       (action !== "rehire" && !isValidAgentId(id))) throw new Error("Invalid agent id");
   if (repo !== undefined && (!isStoredRepoName(repo) || repo.includes("\0"))) throw new Error("Invalid repo registry name");
@@ -49,8 +82,36 @@ export function parseLifecycleRequest(raw: Record<string, unknown>): RemoteLifec
       (keep !== undefined && typeof keep !== "boolean") ||
       (checkOnly !== undefined && typeof checkOnly !== "boolean")) throw new Error("Invalid lifecycle options");
   if (action !== "merge" && (keep !== undefined || checkOnly !== undefined)) throw new Error("Keep and checkOnly apply only to merge");
-  return { action, id, repo, keep, checkOnly, force };
+  // The dashboard-only actions carry only their own field; force is the CLI's.
+  if (DASHBOARD_ONLY_LIFECYCLE_ACTIONS.has(action) && force !== undefined) throw new Error(`Force does not apply to ${action}`);
+  if (action === "nickname") {
+    if (nickname !== null && (typeof nickname !== "string" || nickname.length > REMOTE_NICKNAME_MAX_CHARS || /[\p{Cc}\p{Cf}]/u.test(nickname))) {
+      throw new Error("Invalid nickname: a string or null is required");
+    }
+  } else if (nickname !== undefined) throw new Error("Nickname applies only to nickname");
+  if (action === "reassign") {
+    if (manager !== null && !isRemoteManagerId(manager)) throw new Error("Invalid manager: an agent id or null is required");
+  } else if (manager !== undefined) throw new Error("Manager applies only to reassign");
+  return {
+    action, id, repo, keep, checkOnly, force,
+    ...(action === "nickname" && { nickname: nickname as string | null }),
+    ...(action === "reassign" && { manager: manager as string | null }),
+  };
 }
+
+/**
+ * A lifecycle request read from the peer outbox (the CLI's handoff): one of
+ * the CLI's actions. The dashboard-only ones are refused before anything is
+ * sent, since the handoff skips the dashboard's caller decision.
+ */
+export function parseHandoffLifecycleRequest(raw: Record<string, unknown>): RemoteLifecycleRequest & { action: HandoffLifecycleAction } {
+  const request = parseLifecycleRequest(raw);
+  if (DASHBOARD_ONLY_LIFECYCLE_ACTIONS.has(request.action)) throw new Error(dashboardOnlyRefusal(request.action));
+  return request as RemoteLifecycleRequest & { action: HandoffLifecycleAction };
+}
+
+/** The handoff's refusal of a dashboard-only action. */
+export const dashboardOnlyRefusal = (action: RemoteLifecycleAction) => `Remote ${action} runs only from the ib watch dashboard`;
 
 export class AmbiguousRemoteRehire extends Error {
   constructor(reason: string, readonly candidates: { repo: string; id: string }[]) { super(reason); }
@@ -64,6 +125,11 @@ export interface RemoteLifecycleDeps {
   rehireAgent: typeof rehireAgent;
   resumeAgent: typeof resumeAgent;
   pauseAgent: typeof pauseAgent;
+  renameAgent: typeof renameAgent;
+  nukeAgent: typeof nukeAgent;
+  reassignAgent: typeof reassignAgent;
+  /** One repo's agents, read from its agents directory without starting a process: a reassign's revalidation reads them. */
+  readRepoAgents: typeof readRepoAgents;
   detectAgentStates: typeof detectAgentStates;
   /** This machine's name, as its peers know it: a failed push's retry hint names it. */
   machine: string;
@@ -81,6 +147,9 @@ export async function acceptRemoteLifecycle(request: RemoteLifecycleRequest, rea
   if (candidates && error) throw new AmbiguousRemoteRehire(error, candidates);
   if (!agent) throw new Error(error ?? `Agent not found: ${id}`);
   if (isCoordinatorType(agent.meta.agentType)) throw new Error("Remote coordinators are read-only");
+  // The manager the requester's picker offered may have changed since: check
+  // it against the repo as it is on disk now, right before the write.
+  if (action === "reassign") await revalidateReassign(agent, request.manager ?? null, deps.readRepoAgents);
   const peer = await readPeerName();
   if (peer === null) throw new Error("Machine is no longer paired");
   // --force is accepted by the local commands. None of their native operations prompts.
@@ -103,6 +172,10 @@ export async function acceptRemoteLifecycle(request: RemoteLifecycleRequest, rea
       await deps.detectAgentStates([agent]);
       result = await deps.pauseAgent(agent);
       break;
+    // The local `N`, `!` and `r` commands (src/tui/agent-handle.ts), with their own validation.
+    case "nickname": result = await deps.renameAgent(agent, request.nickname ?? null); break;
+    case "nuke": result = await deps.nukeAgent(agent); break;
+    case "reassign": result = await deps.reassignAgent(agent, request.manager ?? null); break;
   }
   if (!result.ok) throw new Error(result.stderr || result.stdout || `Remote ${action} failed`);
   if (request.checkOnly) return { output: result.stdout || result.stderr || "(no output)" };

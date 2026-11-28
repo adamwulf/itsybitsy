@@ -14,6 +14,7 @@ import {
   type Capability,
 } from "./row-access";
 import type { DialogState } from "./dialog-handler";
+import type { RemoteLifecycleOutcome, RemoteRowChange } from "../peers/remote-lifecycle";
 
 function remoteRow(overrides: Partial<RemoteAgentEntry["remote"]> = {}): RemoteAgentEntry {
   return {
@@ -49,6 +50,8 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
     remoteCommands: [] as Array<[RemoteAgentEntry, unknown]>,
     remotePermissions: [] as Array<[RemoteAgentEntry, unknown]>,
     remoteEsc: [] as RemoteAgentEntry[],
+    remoteChanges: [] as Array<[RemoteAgentEntry, RemoteRowChange]>,
+    remoteCandidateReads: [] as RemoteAgentEntry[],
     remoteSends: [] as Array<[RemoteEntry, string]>,
     peerAcks: [] as Array<[NonNullable<PendingQuestion["peer"]>, string]>,
     notices: [] as string[],
@@ -60,6 +63,8 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
   let commandOutput = Promise.resolve("check output");
   let permissionRead = Promise.resolve({ canSpawnChildren: true });
   let escSent = Promise.resolve();
+  let changeOutcome: Promise<RemoteLifecycleOutcome> = Promise.resolve({ output: "" });
+  let candidates: Promise<string[]> = Promise.resolve([]);
   const ctx: HandleCtx = {
     agentTree: {
       selectedAgent: options.agent ?? null,
@@ -90,6 +95,8 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
     runRemoteRowCommand: (row, command) => { calls.remoteCommands.push([row, command]); return commandOutput; },
     runRemotePermissions: (row, change) => { calls.remotePermissions.push([row, change]); return permissionRead; },
     runRemoteEsc: (row) => { calls.remoteEsc.push(row); return escSent; },
+    runRemoteRowChange: (row, change) => { calls.remoteChanges.push([row, change]); return changeOutcome; },
+    readRemoteReassignCandidates: (row) => { calls.remoteCandidateReads.push(row); return candidates; },
     acknowledgePeerQuestion: async (peer, id) => { calls.peerAcks.push([peer, id]); },
   };
   return {
@@ -100,6 +107,8 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
     scriptCommand(output: Promise<string>) { commandOutput = output; },
     scriptPermissionRead(read: Promise<{ canSpawnChildren: boolean }>) { permissionRead = read; },
     scriptEsc(sent: Promise<void>) { escSent = sent; },
+    scriptChange(outcome: Promise<RemoteLifecycleOutcome>) { changeOutcome = outcome; },
+    scriptCandidates(read: Promise<string[]>) { candidates = read; },
   };
 }
 
@@ -156,9 +165,9 @@ describe("agent handle: capability sets", () => {
     expect(sorted(handle.capabilities)).toEqual([
       ...REMOTE_ROW_CAPABILITIES,
       "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans",
-      "merge", "retire", "pause", "resume", "permissions", "diff",
+      "merge", "retire", "pause", "resume", "permissions", "diff", "nickname", "nuke", "reassign",
     ].sort() as Capability[]);
-    for (const local of ["input", "nuke", "reassign", "nickname", "diff-vs-manager", "worktree", "ghostty", "snapshot", "clone-here"] as const) {
+    for (const local of ["input", "diff-vs-manager", "worktree", "ghostty", "snapshot", "clone-here"] as const) {
       expect(handle.capabilities.has(local)).toBe(false);
       expect(handle.refusal(local)).toEqual(READ_ONLY);
     }
@@ -167,7 +176,7 @@ describe("agent handle: capability sets", () => {
   test("a remote repo coordinator keeps send, scroll, questions, terminal, mark and ERRORS' keys, but no lifecycle action", () => {
     const handle = remoteAgentHandle(makeCtx().ctx, remoteRow({ agentType: "repo-coordinator" }));
     expect(sorted(handle.capabilities)).toEqual([...REMOTE_ROW_CAPABILITIES, "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans"].sort() as Capability[]);
-    for (const action of ["merge", "retire", "pause", "resume", "permissions", "diff"] as const) {
+    for (const action of ["merge", "retire", "pause", "resume", "permissions", "diff", "nickname", "nuke", "reassign"] as const) {
       expect(handle.capabilities.has(action)).toBe(false);
       expect(handle.refusal(action)).toEqual(READ_ONLY);
     }

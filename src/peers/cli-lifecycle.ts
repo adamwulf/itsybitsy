@@ -4,14 +4,14 @@ import { cleanMachineName, readMachineName } from "../machine-name";
 import { listRepos } from "../registry";
 import { resolveAgentTarget } from "../resolve-target";
 import { handoffRemoteLifecycle } from "./peer-outbox";
-import { parseLifecycleRequest, type RemoteLifecycleRequest } from "./remote-lifecycle";
+import { parseHandoffLifecycleRequest, type HandoffLifecycleAction, type RemoteLifecycleRequest } from "./remote-lifecycle";
 import { remoteLifecycleDenial, remoteStartDenialAtStartup } from "./remote-start-caller";
 import { cleanPeerName, readPeers } from "./store";
 
 export const lifecycleCliCaller = { denial: remoteStartDenialAtStartup };
 
 /** Local qualified addresses continue through the ordinary CLI and its watchdog routing. */
-export async function routeQualifiedLifecycle(address: string, options: Pick<RemoteLifecycleRequest, "action" | "keep" | "force">): Promise<IbCommandResult | null> {
+export async function routeQualifiedLifecycle(address: string, options: Pick<RemoteLifecycleRequest, "keep" | "force"> & { action: HandoffLifecycleAction }): Promise<IbCommandResult | null> {
   const parts = address.split("/");
   // Compared, and reported, in clean form: `"MacBook Pro/repo/agent"` names
   // the machine `macbook-pro` (cleanMachineName, cleanPeerName).
@@ -29,7 +29,7 @@ export async function routeQualifiedLifecycle(address: string, options: Pick<Rem
       // paired machine here and let its own registry resolve the id or nickname.
       const peers = (await readPeers()).filter(p => cleanPeerName(p) === machine);
       if (peers.length !== 1) throw new Error(`${peers.length ? "Ambiguous" : "Unknown"} machine: ${parts[0]}`);
-      return await handoffRemoteLifecycle(peers[0]!.id, machine, parseLifecycleRequest({
+      return await handoffRemoteLifecycle(peers[0]!.id, machine, parseHandoffLifecycleRequest({
         ...options, id: parts.at(-1), repo: parts.length === 3 ? parts[1] : undefined,
       }), controller.signal);
     }

@@ -52,6 +52,9 @@ export const ALL_CAPABILITIES = [
   "resume",           // R
   "permissions",      // b
   "diff",             // o
+  "nickname",         // N
+  "nuke",             // !
+  "reassign",         // r
   "terminal",         // C
   "mark",             // . (favorite an agent, pin a header)
   "clone-here",       // c on a remote-only header
@@ -59,9 +62,6 @@ export const ALL_CAPABILITIES = [
   "clear-errors",     // c in ERRORS
   "kill-orphans",     // Enter in ERRORS
   // Row actions only local rows have today.
-  "nuke",             // !
-  "reassign",         // r
-  "nickname",         // N
   "diff-vs-manager",  // O
   "worktree",         // w
   "ghostty",          // G

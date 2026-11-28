@@ -1,11 +1,12 @@
 import { mock } from "bun:test";
 import { mkdir, rename } from "node:fs/promises";
 import { join } from "node:path";
+import { readRepoAgents } from "../agents";
 import { agentsDir, archiveDir } from "../runtime-names";
 import { makeAgent } from "../test-utils";
 import type { RemoteLifecycleDeps } from "./remote-lifecycle";
 
-/** Real registry lookup and archive layout, with mutations confined to fixture metadata. */
+/** Real registry lookup, archive layout and agents-directory read, with mutations confined to fixture metadata. */
 export async function lifecycleFixture(repo: string) {
   const active = join(agentsDir(repo), "worker");
   const archive = join(archiveDir(repo), "20261123-120000-worker");
@@ -20,6 +21,10 @@ export async function lifecycleFixture(repo: string) {
     rehireAgent: mock<RemoteLifecycleDeps["rehireAgent"]>(async () => { await rename(archive, active); return ok; }),
     resumeAgent: mock<RemoteLifecycleDeps["resumeAgent"]>(async () => ok),
     pauseAgent: mock<RemoteLifecycleDeps["pauseAgent"]>(async () => ok),
+    renameAgent: mock<RemoteLifecycleDeps["renameAgent"]>(async () => ok),
+    nukeAgent: mock<RemoteLifecycleDeps["nukeAgent"]>(async () => ok),
+    reassignAgent: mock<RemoteLifecycleDeps["reassignAgent"]>(async () => ok),
+    readRepoAgents: mock<RemoteLifecycleDeps["readRepoAgents"]>(readRepoAgents),
     detectAgentStates: mock<RemoteLifecycleDeps["detectAgentStates"]>(async () => {}),
     machine: "Studio",
     notice: mock((_line: string, _kind: "info" | "error") => {}),

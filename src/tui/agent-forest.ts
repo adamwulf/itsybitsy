@@ -18,6 +18,7 @@
  *   drawForest and for flattenAgentTree in src/agents.ts.
  */
 import type { Agent, FlatEntry } from "../agents";
+import { isCoordinatorType } from "../coordinator-type-names";
 import type { RemoteAgent } from "../peers/peer-link";
 import { localAgentKey } from "./row-keys";
 
@@ -209,6 +210,59 @@ export function managerByMetadata(agent: Agent, agents: readonly Agent[]): Agent
   if (!id) return null;
   const manager = agents.find((other) => other.id === id && other.repoPath === agent.repoPath && !other.archived);
   return manager === undefined || manager === agent ? null : manager;
+}
+
+/**
+ * Whether `candidate` is managed by `agent`, directly or further down: its
+ * manager chain by metadata (managerByMetadata, which passes hidden repo
+ * coordinators and never the drawn tree's cut) reaches `agent`. These are
+ * the managers reassignAgent refuses as circular (getDescendantsRecursive
+ * walks the same `meta.manager` relation on disk). The walk stops at a repeat.
+ */
+function isManagedBy(candidate: Agent, agent: Agent, agents: readonly Agent[]): boolean {
+  const same = (a: Agent): boolean => a.id === agent.id && a.repoPath === agent.repoPath;
+  const seen = new Set<Agent>([candidate]);
+  for (let m = managerByMetadata(candidate, agents); m !== null; m = managerByMetadata(m, agents)) {
+    if (same(m)) return true;
+    if (seen.has(m)) return false;
+    seen.add(m);
+  }
+  return false;
+}
+
+/** Why the `r` picker does not offer an agent as another's manager (SPEC §8.7). */
+export type ReassignExclusion = "other-repo" | "self" | "archived" | "worker" | "coordinator" | "descendant";
+
+/**
+ * Why the `r` picker leaves `candidate` out of `agent`'s managers, or null
+ * when it offers it (SPEC §8.7): another repo's agent, the agent itself, an
+ * archived agent, a worker (`meta.worker`), a coordinator, or one of its
+ * descendants by the `meta.manager` chain (through hidden repo coordinators,
+ * with the cycle guard). `agents` is where the chain is looked up for an
+ * agent that did not go through buildAgentTree (one read from disk).
+ *
+ * The local picker's rows never hold a coordinator (the tree hides repo
+ * coordinators, and the system coordinator is no agent row), so that case
+ * only decides for a list read from disk, which holds them: the agent's
+ * machine revalidates a remote pick against such a list (SPEC §20.4).
+ */
+export function reassignExclusion(agent: Agent, candidate: Agent, agents: readonly Agent[]): ReassignExclusion | null {
+  if (candidate.repoPath !== agent.repoPath) return "other-repo";
+  if (candidate.id === agent.id) return "self";
+  if (candidate.archived) return "archived";
+  if (candidate.meta.worker) return "worker";
+  if (isCoordinatorType(candidate.meta.agentType)) return "coordinator";
+  if (isManagedBy(candidate, agent, agents)) return "descendant";
+  return null;
+}
+
+/**
+ * The managers the `r` picker offers `agent`, in `agents` order: the one rule
+ * for the local picker (over the Agents tree's rows) and for the agent's
+ * machine when a paired dashboard asks (`reassign-candidates`, SPEC §20.4).
+ */
+export function reassignCandidates(agent: Agent, agents: readonly Agent[]): Agent[] {
+  return agents.filter((candidate) => reassignExclusion(agent, candidate, agents) === null);
 }
 
 /**

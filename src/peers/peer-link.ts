@@ -2,6 +2,9 @@ import { suggestedAddress } from "../resolve-target";
 import { AmbiguousRemoteRehire, lifecycleTimeout, parseLifecycleRequest, type RemoteLifecycleOutcome, type RemoteLifecycleRequest } from "./remote-lifecycle";
 import { parsePermissionRequest, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
 import { parseEscRequest, type RemoteEscRequest } from "./remote-esc";
+import {
+  isRemoteManagerId, MAX_REASSIGN_CANDIDATES, parseReassignCandidatesRequest, REMOTE_MANAGER_ID_MAX_CHARS, type ReassignCandidatesRequest,
+} from "./remote-reassign";
 import { trackSendCleanup } from "../send-cleanup";
 import { singleLine } from "./single-line";
 /**
@@ -25,7 +28,7 @@ import { singleLine } from "./single-line";
  * A stream whose first byte is 1 is a long-lived remote terminal, served by
  * terminal-host.ts (SPEC §20.4 "Remote terminal").
  *
- * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads and the agent probe (agent-reads.ts), new-agent, lifecycle, acknowledge, permissions, agent-esc and send.
+ * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads and the agent probe (agent-reads.ts), new-agent, lifecycle, reassign-candidates, acknowledge, permissions, agent-esc and send.
  * A `watch-log` reply (`ib export-logs`, "Watch log copies") is framed like `agent-diff`.
  *
  * A request over its op-specific cap, or one that is not UTF-8, not JSON, not an object
@@ -1185,6 +1188,28 @@ async function exchangeChange<T>(conn: PairConnection, bytes: Uint8Array, decode
   }
 }
 
+/**
+ * The managers `r` offers one of the other install's agents, in its picker's
+ * order (SPEC §20.4 "Remote nickname, nuke and reassign"). A read: a timeout
+ * or a lost reply just fails. A reply with more than
+ * {@link MAX_REASSIGN_CANDIDATES} ids, or an id that is not a valid agent id
+ * of at most {@link REMOTE_MANAGER_ID_MAX_CHARS} characters, is malformed.
+ */
+export function requestReassignCandidates(conn: PairConnection, repo: string, id: string, setTimer: Timer): Promise<string[]> {
+  const bytes = encodeJson({ op: "reassign-candidates", repo, id });
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) return Promise.reject(new Error("Reassign candidates request exceeds the request limit"));
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => {
+      const { candidates } = reply;
+      if (reply.op !== "reassign-candidates" || !Array.isArray(candidates) || candidates.length > MAX_REASSIGN_CANDIDATES ||
+          !candidates.every(isRemoteManagerId)) return NOT_SUCCESS;
+      return [...candidates];
+    },
+    refusal: cleanRemoteText,
+    malformed: "malformed reassign-candidates reply",
+  }), { setTimer, timeout: [15_000, new Error("Reassign candidates request timed out")] });
+}
+
 function lifecycleText(text: string): string {
   return stripAnsi(text).split("\n").map(line => line.replace(/[\p{Cc}\p{Cf}]/gu, " ")).join("\n").slice(0, 32_768);
 }
@@ -1531,6 +1556,13 @@ export interface PeerResponderDeps {
    * git; nothing is sent then. It shares the right-pane reads' slots.
    */
   readProbe?(repo: string, id: string, signal: AbortSignal): Promise<AgentProbe>;
+  /**
+   * The ids of the managers this machine's `r` picker offers agent `id` of
+   * the registered repo `repo`, in its order (`listReassignCandidates`,
+   * remote-reassign.ts): memory only, so it holds no right-pane slot. It
+   * throws for an unknown agent, a repo not registered once and a coordinator.
+   */
+  reassignCandidates?(request: ReassignCandidatesRequest): string[];
   /** This machine's name, `ib` version and watch log files, for a `watch-log` request. Without it the request is refused. */
   readWatchLog?(): Promise<{ name: string; version: string; files: WatchLogFile[] }>;
   /** Transfers per peer (transfer-activity.ts): a `watch-log` reply's write is one. */
@@ -1961,6 +1993,21 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     errorReason: cleanRemoteText,
     failureLine: (reason, { from }) => `peer link: new-agent from ${from} failed: ${reason}`,
     untimed: true,
+  },
+  // `r`'s picker on a paired dashboard (SPEC §20.4 "Remote nickname, nuke and
+  // reassign"): this machine's own picker rule over the watcher's last
+  // refresh, in memory, so it holds no right-pane slot and needs no pairing
+  // re-check after its synchronous answer (the one before it covers it).
+  "reassign-candidates": {
+    answer: (request, { deps }) => {
+      const target = parseReassignCandidatesRequest(request);
+      if (!deps.reassignCandidates) throw new Error("Remote reassign is unavailable");
+      const candidates = deps.reassignCandidates(target);
+      if (candidates.length > MAX_REASSIGN_CANDIDATES || !candidates.every(isRemoteManagerId)) throw new Error("Reassign candidates are malformed");
+      return encodeJson({ op: "reassign-candidates", candidates });
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: reassign-candidates from ${from} failed: ${reason}`,
   },
   lifecycle: {
     answer: async (request, { deps, readPeerName }) => {

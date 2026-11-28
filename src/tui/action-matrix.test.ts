@@ -131,6 +131,7 @@ class FakePeerService implements PeersDialogService {
     lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: "abc1234", commits: 0 }, paths: { allowRead: [], allowWrite: [], deny: [] },
   });
   runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
+  fetchReassignCandidates: PeersDialogService["fetchReassignCandidates"] = async () => { throw new Error("Unexpected reassign candidates request"); };
   acknowledgeRemoteQuestion: PeersDialogService["acknowledgeRemoteQuestion"] = async () => {};
   remotePermissions: PeersDialogService["remotePermissions"] = async () => { throw new Error("Unexpected permissions request"); };
   sendRemoteEsc: PeersDialogService["sendRemoteEsc"] = async () => { throw new Error("Unexpected Esc request"); };
@@ -378,11 +379,12 @@ const KEYS: readonly KeyCase[] = [
       "team-anchor": ran("handleManageTeam", "east"), "team-member": ran("handleManageTeamMember", "east", TEAM_AGENT),
     },
   }),
-  k("!", { local: ran("handleNuke"), remote: "" }),
+  // A remote agent takes `!`, `r` and `N` since plan Phase 10, through its machine.
+  k("!", { local: ran("handleNuke"), remote: "A" }),
   k("R", { local: ran("handleResume"), remote: "A" }),
   k("P", { local: ran("handlePause"), remote: "A" }),
-  k("r", { local: ran("handleReassign"), remote: "", on: { "local-header": ran("handleRenameRepo") } }),
-  k("N", { local: ran("handleRename"), remote: "" }),
+  k("r", { local: ran("handleReassign"), remote: "A", on: { "local-header": ran("handleRenameRepo") } }),
+  k("N", { local: ran("handleRename"), remote: "A" }),
   // Favorite an agent; pin a header. Elsewhere `.` says "Select an agent or repo header" (toggleFavorite).
   k(".", { local: ran("d.toggleFavorite"), remote: ALL, on: { "local-header": ran("d.togglePin"), "remote-header": ran("d.togglePin") } }),
   k("a", { local: ran("handleNewAgent"), remote: ALL }),
@@ -442,11 +444,11 @@ const PALETTE: readonly PaletteCase[] = [
   { label: "send message — s", local: ran("handleSend"), remote: "ACP" },
   { label: "merge agent — m", local: ran("handleMerge"), remote: "A" },
   { label: "retire agent — x", local: ran("handleRetire"), remote: "A" },
-  { label: "force kill agent — !", local: ran("handleNuke"), remote: "" },
+  { label: "force kill agent — !", local: ran("handleNuke"), remote: "A" },
   { label: "resume agent — R", local: ran("handleResume"), remote: "A" },
   { label: "pause agent — P", local: ran("handlePause"), remote: "A" },
-  { label: "reassign manager — r", local: ran("handleReassign"), remote: "" },
-  { label: "nickname agent — N", local: ran("handleRename"), remote: "" },
+  { label: "reassign manager — r", local: ran("handleReassign"), remote: "A" },
+  { label: "nickname agent — N", local: ran("handleRename"), remote: "A" },
   { label: "new agent — a", local: ran("handleNewAgent"), remote: ALL },
   { label: "clone repo here (peer-only repo) — c", local: ran("handleCloneHere"), remote: "H" },
   { label: "open worktree — w", local: ran("handleOpenWorktree"), remote: "" },

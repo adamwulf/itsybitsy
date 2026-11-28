@@ -8,7 +8,7 @@ import type { Component } from "@mariozechner/pi-tui";
 import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import type { Agent, FlatEntry, RemoteEntry } from "../agents";
 import { peerLinkStateText } from "./peers-dialog";
-import { isPidAliveCtx, isPidAliveSinceCtx } from "../agents";
+import { agentProcessLights, type AgentProbe, type GitStatusProbe, type ProcessLights } from "../agent-probe";
 import type { RepoHealthReport } from "../health-check";
 import { getStateColors } from "./color-scheme";
 import { displayState } from "./agent-tree";
@@ -19,7 +19,7 @@ import { resolveDefaultAgentType } from "./default-agent-type";
 import { NotesEditorComponent } from "./notes-editor";
 import { _formatTimestamp } from "../agent-lifecycle";
 import { cliDisplayName, kernelSandboxStatus, metadataCli } from "../agent-cli";
-import { resolvePathsConfig } from "../sandbox";
+import { resolvePathsConfig, type PathsConfig } from "../sandbox";
 import { FALLBACK_MACHINE_NAME } from "../machine-name";
 import { fullyQualifiedAgentId, localAgentKey } from "./row-keys";
 import { truncatePeerField } from "./peer-repos";
@@ -46,16 +46,31 @@ export interface SelectedTeamInfo {
 /** Sub-field within the Info panel that has focus when the panel is focused. */
 export type InfoSubField = "default-type" | "notes";
 
+/** The process lights as the panel draws them: each true (green), false (red) or null (unknown, grey). */
+type LightValues = { [light in keyof ProcessLights]: boolean | null };
+
+/** Every light unknown: a remote agent's before its first probe answers, and after a failed one. */
+const UNKNOWN_LIGHTS: LightValues = { cli: null, watchdog: null, tmux: null };
+
+/** The CLI light's label for an agent's model: its CLI's name, or `Agent` when the model names no known CLI. */
+function cliLightLabel(model: unknown): string {
+  // `claude_pid` holds the agent CLI's PID whichever CLI it is (codex and agy
+  // spawns write it too), so only the label follows the model's CLI. An
+  // unparseable model has no known CLI and gets a generic label.
+  const cli = metadataCli(model);
+  return cli ? cliDisplayName(cli) : "Agent";
+}
+
 /**
  * What the agent panel shows, as plain data. A local `Agent` and a peer's
  * agent each build one, so both share one renderer and neither is ever built
  * as the other's type.
  */
 interface AgentInfoFields {
-  /** Drawn lines above Type: the process lights and Git Status locally, the Machine line for a remote agent. */
+  /** Drawn lines above Type: the process lights and Git Status, under the Machine line for a remote agent. */
   status: string[];
   type: string;
-  /** Drawn lines between Type and Full id: Sandbox and Paths locally, none yet for a remote agent. */
+  /** Drawn lines between Type and Full id: Sandbox and Paths. */
   policy: string[];
   fullId: string;
   id: string;
@@ -74,10 +89,18 @@ export class InfoPanelComponent implements Component {
   /**
    * The selected remote row (SPEC §20.5): a remote agent or a remote-only repo header.
    * The dashboard's selection sync sets it, and
-   * clears it on any local or empty selection. It is never an `Agent`, so
-   * none of the local agent rows below (stoplights, git, paths) can show for it.
+   * clears it on any local or empty selection. It is never an `Agent`: a
+   * remote agent's lights and Git Status come from `remoteProbe`, its
+   * Sandbox and Paths from the row.
    */
   remote: RemoteEntry | null = null;
+  /**
+   * The selected remote agent's lights and Git Status from its machine's
+   * last `agent-probe` answer (SPEC §20.5). Null, every light grey, before
+   * the first answer and after a failed probe. The dashboard resets it on
+   * every selection change, as it resets the local git fields.
+   */
+  remoteProbe: AgentProbe | null = null;
   isSystemCoordinatorSelected = false;
   /**
    * Team mode (§17.3c): when set, the render branch shows team metadata. The
@@ -144,35 +167,71 @@ export class InfoPanelComponent implements Component {
     return padLines([truncateToWidth(`${DIM}No selection${RESET}`, width, "")], this.displayHeight);
   }
 
+  /** A local agent's process lights, computed on this machine (agentProcessLights). */
   private renderStoplights(agent: Agent, width: number, labelPrefix = ""): string[] {
-    const lines: string[] = [];
+    return this.renderLights(agentProcessLights(agent, this.liveTmuxSessions), cliLightLabel(agent.meta.model), width, labelPrefix);
+  }
 
-    const claudePid = agent.meta.claude_pid ? parseInt(agent.meta.claude_pid, 10) : NaN;
-    const claudeAlive = !isNaN(claudePid) &&
-      isPidAliveSinceCtx.fn(claudePid, agent.meta.claude_pid_epoch);
-    const claudeColor = claudeAlive ? GREEN : RED;
-    // `claude_pid` holds the agent CLI's PID whichever CLI it is (codex and agy
-    // spawns write it too), so only the label follows the model's CLI. An
-    // unparseable model has no known CLI and gets a generic label.
-    const cli = metadataCli(agent.meta.model);
-    const cliLabel = cli ? cliDisplayName(cli) : "Agent";
-    lines.push(truncateToWidth(`${claudeColor}●${RESET} ${labelPrefix}${cliLabel}`, width, ""));
+  /**
+   * The CLI, Watchdog and Tmux lights, one per line, local and remote: green
+   * for true, red for false, grey for null (unknown). `labelPrefix` is the
+   * repo header's `Coord `.
+   */
+  private renderLights(lights: LightValues, cliLabel: string, width: number, labelPrefix = ""): string[] {
+    const color = (alive: boolean | null) => alive === null ? DIM_GRAY : alive ? GREEN : RED;
+    return [
+      truncateToWidth(`${color(lights.cli)}●${RESET} ${labelPrefix}${cliLabel}`, width, ""),
+      truncateToWidth(`${color(lights.watchdog)}●${RESET} ${labelPrefix}Watchdog`, width, ""),
+      truncateToWidth(`${color(lights.tmux)}●${RESET} ${labelPrefix}Tmux`, width, ""),
+    ];
+  }
 
-    // Watchdogs launched through the unsandboxed tmux server do not expose an
-    // immediate child PID to the invoking process. Their self-written
-    // transient PID is authoritative for liveness everywhere else; retain the
-    // durable field only as a compatibility fallback for older agents/tests.
-    const watchdogPid = agent.meta.watchdog_pid ?? agent.transient?.watchdog_pid;
-    const watchdogAlive = typeof watchdogPid === "number" && isPidAliveCtx.fn(watchdogPid);
-    const watchdogColor = watchdogAlive ? GREEN : RED;
-    lines.push(truncateToWidth(`${watchdogColor}●${RESET} ${labelPrefix}Watchdog`, width, ""));
+  /**
+   * The Git Status light, local and remote — green when the worktree has no
+   * uncommitted work, yellow when it does, grey while unknown (not probed
+   * yet, worktree gone, or not a git directory; null for a remote agent not
+   * probed yet). The short HEAD hash and the commit count follow in
+   * parentheses when known. Agent mode only: the repo-info coordinator
+   * stoplights don't carry it because the dashboard only probes the
+   * selected agent's worktree.
+   */
+  private renderGitStatus(git: GitStatusProbe | null, width: number): string {
+    const gitColor = git?.cleanliness === "clean"
+      ? GREEN
+      : git?.cleanliness === "dirty"
+        ? YELLOW
+        : DIM_GRAY;
+    const count = git?.commits ?? null;
+    const commits = count === null ? "" : `, ${count} commit${count === 1 ? "" : "s"}`;
+    const gitHead = git?.head ? ` (${git.head}${commits})` : "";
+    return truncateToWidth(`${gitColor}●${RESET} Git Status${gitHead}`, width, "");
+  }
 
-    const tmuxSession = agent.meta.tmux_session;
-    const tmuxAlive = !!tmuxSession && this.liveTmuxSessions.has(tmuxSession);
-    const tmuxColor = tmuxAlive ? GREEN : RED;
-    lines.push(truncateToWidth(`${tmuxColor}●${RESET} ${labelPrefix}Tmux`, width, ""));
-
-    return lines;
+  /**
+   * The Sandbox and Paths lines, local and remote: the sandbox text, then
+   * one compact line per non-empty path list, or one line stating the
+   * deny-by-default meaning when all three are empty.
+   */
+  private renderPolicy(sandbox: string, paths: PathsConfig, width: number): string[] {
+    // Keep the explicit sandbox state in the width-safe detail panel rather
+    // than the tightly packed sidebar row.
+    const policy = [truncateToWidth(`${DIM}Sandbox:${RESET} ${sandbox}`, width, "")];
+    // Resolved path policy (SPEC-PATH-ALLOWLIST §6.11). Each non-empty list is
+    // shown compact on one truncated line so the operator sees an agent's
+    // fenced paths without leaving the dashboard; `ib info <id>` prints the
+    // full untruncated lists.
+    if (paths.allowRead.length + paths.allowWrite.length + paths.deny.length > 0) {
+      const summarizePaths = (label: string, entries: string[]): void => {
+        if (entries.length === 0) return;
+        policy.push(truncateToWidth(`${DIM}${label}:${RESET} ${entries.join(", ")}`, width, ""));
+      };
+      summarizePaths("Paths ro", paths.allowRead);
+      summarizePaths("Paths rw", paths.allowWrite);
+      summarizePaths("Paths deny", paths.deny);
+    } else {
+      policy.push(truncateToWidth(`${DIM}Paths:${RESET} runtime roots only`, width, ""));
+    }
+    return policy;
   }
 
   /**
@@ -223,50 +282,15 @@ export class InfoPanelComponent implements Component {
     const lines: string[] = [];
 
     lines.push(...this.renderStoplights(agent, width));
-
-    // Git Status stoplight — green when the worktree has no uncommitted work,
-    // yellow when it does, grey while unknown (not probed yet, worktree gone,
-    // or not a git directory). Agent mode only: the repo-info coordinator
-    // stoplights don't carry it because the dashboard only probes the
-    // selected agent's worktree.
-    const gitColor = this.gitCleanliness === "clean"
-      ? GREEN
-      : this.gitCleanliness === "dirty"
-        ? YELLOW
-        : DIM_GRAY;
-    const commits = this.gitCommitCount === null
-      ? ""
-      : `, ${this.gitCommitCount} commit${this.gitCommitCount === 1 ? "" : "s"}`;
-    const gitHead = this.gitHead ? ` (${this.gitHead}${commits})` : "";
-    lines.push(truncateToWidth(`${gitColor}●${RESET} Git Status${gitHead}`, width, ""));
+    lines.push(this.renderGitStatus({ cleanliness: this.gitCleanliness, head: this.gitHead, commits: this.gitCommitCount }, width));
 
     // Agent type, directly under the stoplights. Legacy agents with no
     // `agentType` fall back to the `worker` boolean, same as `ib info`.
     const agentType = agent.meta.agentType ?? (agent.meta.worker ? "worker" : "manager");
 
-    // Keep the explicit sandbox state in the width-safe detail panel rather
-    // than the tightly packed sidebar row. A missing legacy block is disabled.
-    const policy: string[] = [];
-    const sandboxState = kernelSandboxStatus(agent.meta);
-    policy.push(truncateToWidth(`${DIM}Sandbox:${RESET} ${sandboxState}`, width, ""));
-
-    // Resolved path policy (SPEC-PATH-ALLOWLIST §6.11), frozen in meta.paths.
-    // Each non-empty list is shown compact on one truncated line so the operator
-    // sees an agent's fenced paths without leaving the dashboard; `ib info <id>`
-    // prints the full untruncated lists. Absent/empty lists get one compact row
-    // that states their deny-by-default meaning.
-    const paths = resolvePathsConfig(agent.meta.paths);
-    if (paths && paths.allowRead.length + paths.allowWrite.length + paths.deny.length > 0) {
-      const summarizePaths = (label: string, entries: string[]): void => {
-        if (entries.length === 0) return;
-        policy.push(truncateToWidth(`${DIM}${label}:${RESET} ${entries.join(", ")}`, width, ""));
-      };
-      summarizePaths("Paths ro", paths.allowRead);
-      summarizePaths("Paths rw", paths.allowWrite);
-      summarizePaths("Paths deny", paths.deny);
-    } else {
-      policy.push(truncateToWidth(`${DIM}Paths:${RESET} runtime roots only`, width, ""));
-    }
+    // A missing legacy sandbox block is disabled; the path policy is the one
+    // frozen in meta.paths, and an absent block is three empty lists.
+    const policy = this.renderPolicy(kernelSandboxStatus(agent.meta), resolvePathsConfig(agent.meta.paths), width);
 
     // Orphan warning: an archived manager is still listed, a missing one is not.
     let orphan: AgentInfoFields["orphan"] = null;
@@ -296,9 +320,10 @@ export class InfoPanelComponent implements Component {
   }
 
   /**
-   * A selected remote row (SPEC §20.5), read-only. A remote agent shows the
-   * local agent panel's fields its install sends (renderAgentFields), under
-   * a `Machine: <peer> · <link>` line in place of the local status lights.
+   * A selected remote row (SPEC §20.5), read-only. A remote agent shows
+   * every field of the local agent panel (renderAgentFields) under a
+   * `Machine: <peer> · <link>` line: the lights and Git Status from
+   * `remoteProbe` (grey while it is null), Sandbox and Paths from the row.
    */
   private renderRemoteInfo(entry: RemoteEntry, width: number): string[] {
     const lines: string[] = [];
@@ -318,11 +343,14 @@ export class InfoPanelComponent implements Component {
         const connection = peerLinkStateText(entry.linkStatus);
         const nameWidth = width - visibleWidth(`Machine:  · ${connection}`);
         field("Machine", `${truncatePeerField(entry.peerName, nameWidth)} · ${connection}`);
+        const probe = this.remoteProbe;
+        lines.push(...this.renderLights(probe?.lights ?? UNKNOWN_LIGHTS, cliLightLabel(agent.model), width));
+        lines.push(this.renderGitStatus(probe?.git ?? null, width));
         // Its install sends only active agents, so a manager it does not list is not found.
         return this.renderAgentFields({
           status: lines,
           type: agent.agentType ?? "—",
-          policy: [],
+          policy: this.renderPolicy(agent.sandbox, agent.paths, width),
           // The address commands take: the peer's clean name, not the display
           // name its row key (peerEntryKey) and the Machine row use.
           fullId: fullyQualifiedAgentId(cleanPeerName({ id: entry.peerId, name: entry.peerName }), agent.repoRegistryName, agent.id),

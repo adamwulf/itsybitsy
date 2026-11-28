@@ -11783,10 +11783,13 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(service.fetchAgentPrompt.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
       dashboard.infoPanel.displayHeight = 20;
       const info = dashboard.infoPanel.render(60).map((r) => stripAnsi(r).trimEnd()).filter((r) => r !== "");
-      // The local panel's fields, with the Machine line for the local status lights.
+      // The local panel's fields, under the Machine line.
       expect(info).toEqual([
         "Machine: Laptop B · connected",
+        "● Codex", "● Watchdog", "● Tmux", "● Git Status",
         "Type: worker",
+        "Sandbox: disabled",
+        "Paths: runtime roots only",
         "Full id: laptop-b/itsybitsy/worker-abc",
         "abc-nick (id: worker-abc)",
         "Model: codex:gpt-5-codex",

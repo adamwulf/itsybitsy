@@ -146,7 +146,23 @@ export interface GitReadBounds {
    * `gitStatusSpawnCtx`'s for the probe.
    */
   spawn?: SpawnFn;
+  /**
+   * Test seam: arms the read's deadline, calling `fire` once `ms`
+   * (`deadlineMs`) have passed, and returns its cancel. A test that needs the
+   * read to reach a given point first fires it itself once it has. When unset,
+   * a `setTimeout` of `ms`.
+   */
+  deadlineTimer?: DeadlineTimer;
 }
+
+/** Arms a deadline of `ms`, calling `fire` when it passes; returns its cancel. */
+export type DeadlineTimer = (ms: number, fire: () => void) => () => void;
+
+/** The deadline every read uses outside tests: a `setTimeout`. */
+const realDeadlineTimer: DeadlineTimer = (ms, fire) => {
+  const timer = setTimeout(fire, ms);
+  return () => clearTimeout(timer);
+};
 
 const GIT_READ_BOUNDS: GitReadBounds = { deadlineMs: PEER_GIT_DEADLINE_MS, maxBytes: PEER_MAX_REPLY_BYTES };
 
@@ -329,7 +345,8 @@ async function readBoundedGitText(what: "diff" | "status", bounds: GitReadBounds
   halted.promise.catch(() => {});
   /** Halt the read, then refuse it with `reason` once the running git's group is gone. The first reason wins. */
   const halt = (reason: unknown) => { void git.halt().catch(() => {}).then(() => halted.reject(reason)); };
-  const timer = setTimeout(() => halt(new Error(`Agent ${what} took longer than ${bounds.deadlineMs / 1000} s`)), bounds.deadlineMs);
+  const cancelDeadline = (bounds.deadlineTimer ?? realDeadlineTimer)(bounds.deadlineMs,
+    () => halt(new Error(`Agent ${what} took longer than ${bounds.deadlineMs / 1000} s`)));
   const disconnected = () => halt(signal!.reason);
   signal?.addEventListener("abort", disconnected, { once: true });
   const work = read(git.run);
@@ -342,7 +359,7 @@ async function readBoundedGitText(what: "diff" | "status", bounds: GitReadBounds
     if (git.halted) await halted.promise;
     throw err;
   } finally {
-    clearTimeout(timer);
+    cancelDeadline();
     signal?.removeEventListener("abort", disconnected);
     // A halted read is abandoned: its own failure is not the reply.
     work.catch(() => {});
@@ -445,7 +462,7 @@ export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions:
   let halting: Promise<void> | undefined;
   /** The deadline or a disconnect: every running git stopped, the first call's stops awaited by the answer. */
   const halt = () => { halting ??= git.halt().catch(() => {}); };
-  const timer = setTimeout(halt, bounds.deadlineMs);
+  const cancelDeadline = (bounds.deadlineTimer ?? realDeadlineTimer)(bounds.deadlineMs, halt);
   signal?.addEventListener("abort", halt, { once: true });
   /** One probe command's runner: a command stopped at the bound or by a halt fails. `stdoutCut` hears that its stdout went past the bound. */
   const runner = (stdoutCut?: () => void): GitStatusRunner => async cmd => {
@@ -472,7 +489,7 @@ export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions:
       paths: resolvePathsConfig(agent.meta.paths),
     };
   } finally {
-    clearTimeout(timer);
+    cancelDeadline();
     signal?.removeEventListener("abort", halt);
   }
 }

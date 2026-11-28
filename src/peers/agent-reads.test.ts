@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentParentBranch, agentProcessLights, pathsProjection, type AgentProbe, type GitStatusProbe } from "../agent-probe";
 import {
-  agentWorktreePath, isPidAliveCtx, isPidAliveSinceCtx, parseDenials, processStartCommand, processStartEpochSecondsCtx, readAgentFileWindow,
+  agentWorktreePath, isPidAliveCtx, isPidAliveSinceCtx, isPidAliveSinceUncached, parseDenials, processStartCommand, processStartEpochSecondsCtx, readAgentFileWindow,
   readAgentLog, readCachedProcessStart, resetProcessStartEpochSecondsCache, statAgentFileSize, writeCachedProcessStart,
   type Agent, type DenialEntry, type LogWindow,
 } from "../agents";
@@ -676,10 +676,13 @@ describe("agent-probe over real git repos", () => {
       expect((await requestAgentProbe(side.a, "app", "half")).lights).toEqual({ cli: false, watchdog: true, tmux: false });
       // Only a live PID with a PID-write epoch needs its start time.
       expect(ps.map(({ cmd }) => cmd[4])).toEqual(["1111", "5555"]);
-      // The local panel's rule over the same process-start cache draws the same lights, and reads nothing itself.
-      processStartEpochSecondsCtx.set(() => { throw new Error("the cache is warm"); });
+      // The probe cached nothing. The local panel's rule, reading the same start
+      // times itself, draws the same lights, and the probe then reads what it cached.
+      expect(readCachedProcessStart(1111)).toBeUndefined();
+      processStartEpochSecondsCtx.set(pid => starts[pid] ?? null);
       for (const agent of all) {
-        expect((await requestAgentProbe(side.a, "app", agent.id)).lights).toEqual(agentProcessLights(agent, live));
+        const local = agentProcessLights(agent, live);
+        expect((await requestAgentProbe(side.a, "app", agent.id)).lights).toEqual(local);
       }
       expect(ps).toHaveLength(2);
     } finally { await side.close(); }
@@ -698,7 +701,7 @@ describe("agent-probe over real git repos", () => {
     } finally { await side.close(); }
   });
 
-  test("on a miss, the local read's ps runs through the probe's runner in its own process group, and its value is cached; nothing runs synchronously", async () => {
+  test("on a miss, the local read's ps runs through the probe's runner in its own process group, for that reply only: the cache stays empty and nothing runs synchronously", async () => {
     isPidAliveCtx.set(pid => pid === 1111);
     let syncReads = 0;
     processStartEpochSecondsCtx.set(() => { syncReads++; return null; });
@@ -711,12 +714,13 @@ describe("agent-probe over real git repos", () => {
       expect(ps[0]!.cmd).toEqual(processStartCommand(1111));
       expect(ps[0]!.detached).toBe(true);
       expect(ps[0]!.env).toEqual({ ...process.env, LC_ALL: "C", LC_TIME: "C" });
-      expect(readCachedProcessStart(1111)).toEqual({ value: EPOCH + 5 });
+      expect(readCachedProcessStart(1111)).toBeUndefined();
       expect(syncReads).toBe(0);
       expect(spawnSync).not.toHaveBeenCalled();
-      // The next probe reads the cache.
-      await requestAgentProbe(side.a, "app", "clean");
-      expect(ps).toHaveLength(1);
+      // The probe wrote nothing, so the next one reads the start time again.
+      expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBe(true);
+      expect(ps).toHaveLength(2);
+      expect(readCachedProcessStart(1111)).toBeUndefined();
     } finally {
       spawnSync.mockRestore();
       await side.close();
@@ -735,7 +739,7 @@ describe("agent-probe over real git repos", () => {
     for (const [epoch, cli] of [[start, true], [start + 3600, false]] as const) {
       resetProcessStartEpochSecondsCache();
       expect((await readAgentProbe([self(epoch)], () => live, "app", "clean", { bounds: BOUNDS })).lights.cli).toBe(cli);
-      expect(readCachedProcessStart(process.pid)).toEqual({ value: start });
+      expect(readCachedProcessStart(process.pid)).toBeUndefined();
     }
   });
 
@@ -807,14 +811,41 @@ describe("agent-probe over real git repos", () => {
   test.each([
     ["cannot be started", (): SpawnResult => { throw new Error("posix_spawn denied"); }],
     ["exits non-zero", (opts: Parameters<SpawnFn>[1]) => Bun.spawn(["sh", "-c", "exit 1"], { stdout: "pipe", stderr: "pipe", ...opts }) as SpawnResult],
-  ] as const)("a ps that %s fails open as the local read does: the CLI light is lit, and the unknown start is cached", async (_name, psSpawn) => {
+  ] as const)("a ps that %s fails open as the local read does: the CLI light is lit, and nothing is cached", async (_name, psSpawn) => {
     isPidAliveCtx.set(pid => pid === 1111);
     const spawn: SpawnFn = (cmd, opts) => cmd[0] === "ps" ? psSpawn(opts) : realGit(cmd, opts);
     const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, spawn }));
     try {
       expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBe(true);
-      expect(readCachedProcessStart(1111)).toEqual({ value: null });
+      expect(readCachedProcessStart(1111)).toBeUndefined();
     } finally { await side.close(); }
+  });
+
+  test("a probe's ps that finishes after a newer local observation leaves that observation in the cache, and the next local verdict unchanged", async () => {
+    isPidAliveCtx.set(pid => pid === 1111);
+    const release = join(root, "probe-ps-release");
+    await rm(release, { force: true });
+    // The probe's ps answers the old start time, but only once released.
+    const { spawn, ps } = psStandIn(() => ["sh", "-c", `while [ ! -e "$1" ]; do sleep 0.02; done; echo "$2"`, "ps", release, lstart(EPOCH)]);
+    const reads: Promise<AgentProbe>[] = [];
+    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, deadlineMs: 60_000, spawn }, reads));
+    try {
+      await sendRequest(side.a, { op: "agent-probe", repo: "app", id: "clean" });
+      await waitFor(() => ps.length === 1, { message: "the probe's held ps" });
+      // Meanwhile a local check sees PID 1111 start an hour after its write: a recycled PID.
+      processStartEpochSecondsCtx.set(() => EPOCH + 3600);
+      expect(isPidAliveSinceUncached(1111, EPOCH)).toBe(false);
+      expect(readCachedProcessStart(1111)).toEqual({ value: EPOCH + 3600 });
+      // Release the probe: its reply uses its own start time, and the cache keeps the local one.
+      await Bun.write(release, "");
+      expect((await reads[0]!).lights.cli).toBe(true);
+      expect(readCachedProcessStart(1111)).toEqual({ value: EPOCH + 3600 });
+      processStartEpochSecondsCtx.set(() => { throw new Error("the local verdict comes from the cache"); });
+      expect(isPidAliveSinceCtx.fn(1111, EPOCH)).toBe(false);
+    } finally {
+      await rm(release, { force: true });
+      await side.close();
+    }
   });
 
   test("the lights are read once git is done, from the watcher's set as it is then: a refresh that replaced it while git ran is followed", async () => {

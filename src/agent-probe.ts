@@ -221,7 +221,8 @@ export type ProcessStartRead = (pid: number) => Promise<{ value: number | null }
  * spawn. The CLI light follows the same rule (isPidAliveSince in agents.ts):
  * the PID alive, and with a PID-write epoch, a start time within its margin
  * or unknown. The start time comes from the shared process-start cache while
- * it is fresh, and only on a miss from `readStart`, which the host bounds.
+ * it is fresh, and only on a miss from `readStart`, which the host bounds and
+ * whose value serves this reply only: the probe never writes the cache.
  * When that read was stopped, the light is null (unknown). The Watchdog and
  * Tmux lights are read after it, the latter from `liveTmuxSessions()` as it
  * is then.

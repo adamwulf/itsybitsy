@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { agentParentBranch, probeProcessLights, type AgentProbe, type ProcessStartRead } from "../agent-probe";
 import {
   agentStorageDir, agentWorktreePath, matchDenial, parseProcessStart, processStartCommand, processStartEnv, readLogTail,
-  writeCachedProcessStart, type Agent, type DenialEntry, type LogWindow,
+  type Agent, type DenialEntry, type LogWindow,
 } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { checkWorktreeCleanliness, getCommitsSinceParent, getWorktreeHead, gitStatusSpawnCtx, type GitStatusRunner } from "../git-status";
@@ -387,26 +387,25 @@ const PROBE_BOUNDS: GitReadBounds = { deadlineMs: PEER_PROBE_DEADLINE_MS, maxByt
  * read's `ps` command and environment, run through the probe's `git` as its
  * git commands are: in its own process group, under the probe's deadline and
  * the connection's signal, its whole group killed when either stops it.
- * - Stopped that way, or cut at the output bound: null (unknown), and the
- *   shared cache is not written.
- * - Otherwise its output is parsed as the local read parses it, and the value
- *   is written to the shared cache, as a local read's is.
+ * - Stopped that way, or cut at the output bound: null (unknown).
+ * - Otherwise its output is parsed as the local read parses it.
  * - A spawn that fails while the probe is not halted is the local read's
- *   failure: a null value, cached, which fails open as alive.
+ *   failure: a null value, which fails open as alive.
+ * The value serves this reply only. The probe reads the shared process-start
+ * cache (probeProcessLights) but never writes it: a `ps` that finishes late
+ * could otherwise replace a newer start time a local check cached meanwhile,
+ * and make this machine's own state detection and lights take a recycled PID
+ * for the live agent. The cache stays owned by the local code.
  */
 function boundedStartRead(git: BoundedGit): ProcessStartRead {
   return async pid => {
-    let value: number | null;
     try {
       const run = await git.runBounded(processStartCommand(pid), processStartEnv());
       if (run.halted || run.cut) return null;
-      value = parseProcessStart(run.exitCode, run.stdout);
+      return { value: parseProcessStart(run.exitCode, run.stdout) };
     } catch {
-      if (git.halted) return null;
-      value = null;
+      return git.halted ? null : { value: null };
     }
-    writeCachedProcessStart(pid, value);
-    return { value };
   };
 }
 

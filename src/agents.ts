@@ -3140,8 +3140,11 @@ export const CLAUDE_PID_START_MARGIN_SECONDS = 60;
  *  - agent-probe's probeProcessLights, the same stoplight as a paired
  *    machine's info panel draws it (the `agent-probe` op, SPEC §20.4). It
  *    decides nothing either. On a miss it reads the start time with its own
- *    bounded `ps` and writes the entry with this TTL, the value parsed as
- *    _processStartEpochSeconds parses it; a read it stopped writes nothing.
+ *    bounded `ps`, parsed as _processStartEpochSeconds parses it, for that
+ *    reply only: it NEVER writes the cache. Its `ps` can finish after a local
+ *    check cached a newer start time for the same PID, and writing then would
+ *    put the older one back, so this machine's own detection and lights
+ *    would take a recycled PID for the live agent. Only local code writes it.
  *
  * BYPASSES the cache — every decision that destroys something. Each deletes
  * the entry and probes fresh at the moment of use, so no teardown, signal, or

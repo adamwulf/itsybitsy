@@ -522,7 +522,7 @@ export async function saveRemoteSnapshotCopy(source: RemoteSnapshotSource, reply
  * the copy's writer: each of `paths` (a {@link SnapshotCopy}'s) a file
  * directly in this machine's snapshots folder, walked as the copy's is.
  */
-export function saveRemoteSnapshotCopyNote(paths: readonly string[], note: string): Promise<void> {
+export async function saveRemoteSnapshotCopyNote(paths: readonly string[], note: string): Promise<void> {
   const folder = snapshotsFolder();
   const files = paths.map(path => {
     if (dirname(path) !== snapshotFolderPath(folder)) throw new Error("A copy's note goes in the snapshots folder");

@@ -8,7 +8,9 @@ import type { Component } from "@mariozechner/pi-tui";
 import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import type { Agent, FlatEntry, RemoteEntry } from "../agents";
 import { peerLinkStateText } from "./peers-dialog";
-import { agentProcessLights, type AgentProbe, type GitStatusProbe, type ProcessLights } from "../agent-probe";
+import {
+  agentProcessLights, PATHS_ENTRY_SEPARATOR, PATHS_LINE_LABELS, type AgentProbe, type GitStatusProbe, type ProcessLights,
+} from "../agent-probe";
 import type { RepoHealthReport } from "../health-check";
 import { getStateColors } from "./color-scheme";
 import { displayState } from "./agent-tree";
@@ -226,13 +228,15 @@ export class InfoPanelComponent implements Component {
     if (paths === null) {
       policy.push(truncateToWidth(`${DIM}Paths:${RESET} ${DIM_GRAY}unknown${RESET}`, width, ""));
     } else if (paths.allowRead.length + paths.allowWrite.length + paths.deny.length > 0) {
+      // The labels and separator are shared with the agent-probe reply's
+      // projection (pathsProjection), which cuts each list where this line ends.
       const summarizePaths = (label: string, entries: string[]): void => {
         if (entries.length === 0) return;
-        policy.push(truncateToWidth(`${DIM}${label}:${RESET} ${entries.join(", ")}`, width, ""));
+        policy.push(truncateToWidth(`${DIM}${label}:${RESET} ${entries.join(PATHS_ENTRY_SEPARATOR)}`, width, ""));
       };
-      summarizePaths("Paths ro", paths.allowRead);
-      summarizePaths("Paths rw", paths.allowWrite);
-      summarizePaths("Paths deny", paths.deny);
+      summarizePaths(PATHS_LINE_LABELS.allowRead, paths.allowRead);
+      summarizePaths(PATHS_LINE_LABELS.allowWrite, paths.allowWrite);
+      summarizePaths(PATHS_LINE_LABELS.deny, paths.deny);
     } else {
       policy.push(truncateToWidth(`${DIM}Paths:${RESET} runtime roots only`, width, ""));
     }

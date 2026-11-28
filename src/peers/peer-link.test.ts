@@ -40,9 +40,6 @@ import {
   serveTrustedConnection,
   formatLinkUptime,
   REMOTE_SUMMARY_MAX_CHARS,
-  PEER_PATHS_MAX_CHARS,
-  PEER_PATHS_MAX_ENTRIES,
-  pathsProjection,
   summaryExcerpt,
   toRemoteAgents,
   peerSnapshot,
@@ -54,7 +51,6 @@ import {
 import { createFakeClock, createMemoryLink, type MemoryConnection, type MemoryStream } from "./test-pair-transport";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { KERNEL_SANDBOX_STATES } from "../agent-cli";
-import { MAX_SIDEBAR } from "../tui/sidebar";
 
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
@@ -1898,43 +1894,6 @@ describe("sandbox in the agents reply", () => {
     const agent = sent({ paths: { allowRead: ["/a"], allowWrite: ["/b"], deny: ["/c"] } });
     expect(Object.keys(agent).sort()).toEqual(ALLOWED_KEYS);
     expect(Object.keys(decodeOne({ paths: { allowRead: ["/a"], allowWrite: [], deny: [] } })).sort()).toEqual(ALLOWED_KEYS);
-  });
-});
-
-// The agent-probe reply's path lists (SPEC §20.4 "Agent probe"), as both ends cut them.
-describe("pathsProjection", () => {
-  test("each list keeps at most 32 entries and 120 characters joined as the panel joins them, the entry that crosses cut", () => {
-    expect(PEER_PATHS_MAX_ENTRIES).toBe(32);
-    expect(PEER_PATHS_MAX_CHARS).toBe(120);
-    const cut = (list: string[]) => pathsProjection({ allowRead: list, allowWrite: [], deny: [] }).allowRead;
-    expect(cut([])).toEqual([]);
-    expect(cut(["/a", "/b"])).toEqual(["/a", "/b"]);
-    expect(cut(["x".repeat(120)])).toEqual(["x".repeat(120)]);
-    expect(cut(["x".repeat(121)])).toEqual(["x".repeat(120)]);
-    // "x" * 58 + ", " + "y" * 60 is 120: the third entry has no room.
-    expect(cut(["x".repeat(58), "y".repeat(70), "z"])).toEqual(["x".repeat(58), "y".repeat(60)]);
-    expect(cut(["x".repeat(118), "y"])).toEqual(["x".repeat(118)]);
-    expect(cut(["x".repeat(117), "y"])).toEqual(["x".repeat(117), "y"]);
-    // A character is a code point: an astral one counts once and is never split.
-    expect(cut(["😀".repeat(200)])).toEqual(["😀".repeat(120)]);
-    expect(cut([`${"x".repeat(119)}😀😀`])).toEqual([`${"x".repeat(119)}😀`]);
-    // One-character entries: the count cap comes first.
-    const many = Array.from({ length: 50 }, (_, i) => String.fromCharCode(97 + (i % 26)));
-    expect(cut(many)).toEqual(many.slice(0, 32));
-    for (const list of [many, ["x".repeat(58), "y".repeat(70)], ["😀".repeat(200)]]) {
-      const kept = cut(list);
-      expect(kept.length).toBeLessThanOrEqual(PEER_PATHS_MAX_ENTRIES);
-      expect(Array.from(kept.join(", ")).length).toBeLessThanOrEqual(PEER_PATHS_MAX_CHARS);
-    }
-  });
-
-  test("the panel never shows more of a list than the cap: it is never wider than the widest sidebar", () => {
-    expect(PEER_PATHS_MAX_CHARS).toBeGreaterThanOrEqual(MAX_SIDEBAR);
-  });
-
-  test("control and format characters are dropped before it measures", () => {
-    expect(pathsProjection({ allowRead: [`/a\x1b[31m\n${"x".repeat(200)}`], allowWrite: ["/b‮​"], deny: ["\x07/c"] }))
-      .toEqual({ allowRead: [`/a[31m${"x".repeat(114)}`], allowWrite: ["/b"], deny: ["/c"] });
   });
 });
 

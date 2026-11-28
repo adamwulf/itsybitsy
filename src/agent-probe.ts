@@ -1,16 +1,133 @@
 /**
  * The info panel's live fields of one agent (SPEC §11.4): its process lights
- * (CLI, Watchdog, Tmux) and its Git Status line. A local agent's panel
- * computes them on this machine; a paired machine's agent gets them from the
- * `agent-probe` op, which its own machine answers with this same code
- * (plan Phase 9, SPEC §20.4).
+ * (CLI, Watchdog, Tmux), its Git Status line and its Paths lines. A local
+ * agent's panel computes them on this machine; a paired machine's agent gets
+ * them from the `agent-probe` op, which its own machine answers with this
+ * same code (plan Phase 9, SPEC §20.4).
  */
 
+import { truncateToWidth } from "@mariozechner/pi-tui";
 import {
   isPidAliveCtx, isPidAliveSinceCtx, pidAliveSincePrecheck, pidStartAllows, readCachedProcessStart, type Agent,
 } from "./agents";
 import type { WorktreeCleanliness } from "./git-status";
 import type { PathsConfig } from "./sandbox";
+
+/**
+ * The label of each of the info panel's Paths lines, which draws a non-empty
+ * list as `<label>: <entries joined with PATHS_ENTRY_SEPARATOR>`.
+ */
+export const PATHS_LINE_LABELS: Readonly<Record<keyof PathsConfig, string>> = {
+  allowRead: "Paths ro",
+  allowWrite: "Paths rw",
+  deny: "Paths deny",
+};
+
+/** What the info panel draws between the entries of a Paths line. */
+export const PATHS_ENTRY_SEPARATOR = ", ";
+
+/**
+ * The widest the info panel is drawn, in terminal cells: the widest sidebar
+ * (MAX_SIDEBAR in src/tui/sidebar.ts; a test keeps the two equal).
+ */
+export const INFO_PANEL_MAX_CELLS = 120;
+/** The most entries of each list a path projection measures. */
+export const PEER_PATHS_MAX_ENTRIES = 32;
+/** The most code points of each list's entries (separators not counted) a path projection measures. */
+export const PEER_PATHS_MAX_CODE_POINTS = 1024;
+
+/** An entry with its control and format characters (`\p{Cc}`, `\p{Cf}`) dropped, as text from a peer is drawn. */
+const cleanEntry = (text: string): string => text.replace(/[\p{Cc}\p{Cf}]/gu, "");
+
+/** The first `max` code points of `text`, how many that is, and whether any were left out. */
+function codePointPrefix(text: string, max: number): { text: string; length: number; cut: boolean } {
+  // Each code point is one or two UTF-16 units, so only the head can hold the
+  // first `max` of them; a pair split at its end is past them.
+  const points = Array.from(text.slice(0, 2 * max));
+  if (points.length <= max && text.length <= 2 * max) return { text, length: points.length, cut: false };
+  const kept = points.slice(0, max);
+  return { text: kept.join(""), length: kept.length, cut: true };
+}
+
+/** `truncateToWidth`'s reset, which it appends to a line it cuts. */
+const TRUNCATE_RESET = "\x1b[0m";
+
+/**
+ * One Paths line's list as the `agent-probe` reply carries it: what the
+ * widest panel shows of `label`'s line, split back into its entries (see
+ * {@link pathsProjection}). `truncate` is the renderer's `truncateToWidth`;
+ * tests replace it.
+ */
+export function projectPathList(label: string, list: readonly string[],
+  truncate: (text: string, width: number, ellipsis: string) => string = truncateToWidth): string[] {
+  // 1–2. Clean each entry, then bound the work before measuring.
+  const entries: string[] = [];
+  let room = PEER_PATHS_MAX_CODE_POINTS;
+  for (const entry of list) {
+    if (entries.length === PEER_PATHS_MAX_ENTRIES || (room === 0 && entries.length > 0)) break;
+    const prefix = codePointPrefix(cleanEntry(entry), room);
+    entries.push(prefix.text);
+    room -= prefix.length;
+    if (prefix.cut) break;
+  }
+  if (entries.length === 0) return [];
+  // 3. The line the widest panel draws, cut where the renderer cuts it.
+  const head = `${label}: `;
+  const line = head + entries.join(PATHS_ENTRY_SEPARATOR);
+  const cut = truncate(line, INFO_PANEL_MAX_CELLS, "");
+  const shown = cut.endsWith(TRUNCATE_RESET) && cut !== line ? cut.slice(0, -TRUNCATE_RESET.length) : cut;
+  // The cleaned line has no escape of its own, so the cut is a prefix of it.
+  // Should pi-tui ever return anything else, send nothing that may not show.
+  if (!line.startsWith(shown)) return [""];
+  // 4–5. Split what shows after the label back on the entries' own boundaries.
+  const body = shown.slice(head.length);
+  const kept: string[] = [];
+  let at = 0;
+  for (const entry of entries) {
+    if (kept.length > 0) {
+      const separator = body.slice(at, at + PATHS_ENTRY_SEPARATOR.length);
+      if (separator.length < PATHS_ENTRY_SEPARATOR.length) {
+        // The cut falls inside the separator: what shows of it ends the previous entry.
+        kept[kept.length - 1] += separator;
+        break;
+      }
+      at += separator.length;
+    }
+    const shownOfEntry = body.slice(at, at + entry.length);
+    kept.push(shownOfEntry);
+    at += shownOfEntry.length;
+    if (shownOfEntry.length < entry.length) break;
+  }
+  // 6. A non-empty list stays non-empty, so the panel draws its line.
+  return kept.length > 0 ? kept : [""];
+}
+
+/**
+ * The info panel's path lists as the `agent-probe` reply carries them (SPEC
+ * §20.4): no more than the widest panel shows. For each list:
+ * 1. each entry's control and format characters are dropped;
+ * 2. at most {@link PEER_PATHS_MAX_ENTRIES} entries and
+ *    {@link PEER_PATHS_MAX_CODE_POINTS} code points are kept, a work and size
+ *    bound before measuring (the entry that crosses it is cut);
+ * 3. the panel's line, `<label>: <entries>`, is cut to
+ *    {@link INFO_PANEL_MAX_CELLS} terminal cells with the renderer's own
+ *    `truncateToWidth`;
+ * 4. what shows after the label is split back on the entries' boundaries:
+ *    each entry that shows whole, then the one the cut falls in as its shown
+ *    part, which may be empty;
+ * 5. a cut inside a separator ends the previous entry with what shows of it
+ *    (`,`), so the joined lists are exactly the shown text;
+ * 6. a non-empty list keeps at least one entry, even one that shows as "".
+ * The host applies it to the agent's resolved `meta.paths`, and the receiver
+ * again to what it received; applying it twice changes nothing.
+ */
+export function pathsProjection(paths: PathsConfig): PathsConfig {
+  return {
+    allowRead: projectPathList(PATHS_LINE_LABELS.allowRead, paths.allowRead),
+    allowWrite: projectPathList(PATHS_LINE_LABELS.allowWrite, paths.allowWrite),
+    deny: projectPathList(PATHS_LINE_LABELS.deny, paths.deny),
+  };
+}
 
 /** Whether each of an agent's processes is alive: the info panel's green or red lights. */
 export interface ProcessLights {

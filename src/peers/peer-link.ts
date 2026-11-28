@@ -57,13 +57,13 @@ import { isStoredRepoName, repoDisplayName, type RepoEntry } from "../registry";
 import { isValidAgentId } from "../validation";
 import { resolveAgentIcon, type Agent, type AgentMeta, type DenialEntry, type PendingQuestion } from "../agents";
 import { KERNEL_SANDBOX_STATES, kernelSandboxStatus, type KernelSandboxState } from "../agent-cli";
-import { resolvePathsConfig, type PathsConfig } from "../sandbox";
+import type { PathsConfig } from "../sandbox";
 import { truncateToWidth } from "@mariozechner/pi-tui";
 import {
   isSharedAgent, MAX_PEER_DENIALS, PEER_LOG_FILE_NAMES, PEER_LOG_WINDOW_LIMITS,
   type AgentLogRead, type AgentTextRead, type PeerDenials, type PeerLogFile, type PeerLogReply, type PeerLogWindow, type PeerLogWindowRequest,
 } from "./agent-reads";
-import { MAX_GIT_HEAD_CHARS, type AgentProbe, type GitStatusProbe, type ProbeLights } from "../agent-probe";
+import { MAX_GIT_HEAD_CHARS, pathsProjection, type AgentProbe, type GitStatusProbe, type ProbeLights } from "../agent-probe";
 import { isSafeCloneRelPath } from "../clone-repo";
 import { PairProtocolError, type PairCloseInfo, type PairConnection, type PairStream } from "./pairing";
 import { shortPeerId } from "./store";
@@ -168,15 +168,6 @@ export interface RemoteAgent {
 
 /** The longest summary excerpt in an agent entry, in characters (code points), its `…` included. */
 export const REMOTE_SUMMARY_MAX_CHARS = 160;
-/**
- * The most characters (code points) of each path list an agent entry
- * carries, its `, ` separators included. The info panel shows each list on
- * one line cut to its width, and the panel is never wider than the sidebar's
- * widest (MAX_SIDEBAR, 120 cells), so the panel shows no more of a list than this.
- */
-export const PEER_PATHS_MAX_CHARS = 120;
-/** The most entries of each path list an agent entry carries. */
-export const PEER_PATHS_MAX_ENTRIES = 32;
 /** The widest agent icon drawn from the other side, in terminal cells. */
 const REMOTE_ICON_MAX_CELLS = 2;
 
@@ -199,46 +190,6 @@ function capChars(text: string, max: number): string {
  */
 export function summaryExcerpt(meta: Pick<AgentMeta, "summary" | "prompt">): string {
   return capChars(meta.summary ?? meta.prompt, REMOTE_SUMMARY_MAX_CHARS).replace(/\n/g, " ");
-}
-
-/** The first `max` code points of `text`, how many that is, and whether any were left out. */
-function codePointPrefix(text: string, max: number): { text: string; length: number; cut: boolean } {
-  // Each code point is one or two UTF-16 units, so only the head can hold the
-  // first `max` of them; a pair split at its end is past them.
-  const points = Array.from(text.slice(0, 2 * max));
-  if (points.length <= max && text.length <= 2 * max) return { text, length: points.length, cut: false };
-  const kept = points.slice(0, max);
-  return { text: kept.join(""), length: kept.length, cut: true };
-}
-
-/** One path list as an agent entry carries it: see {@link pathsProjection}. */
-function pathList(entries: readonly string[]): string[] {
-  const kept: string[] = [];
-  let room = PEER_PATHS_MAX_CHARS;
-  for (const entry of entries) {
-    if (kept.length === PEER_PATHS_MAX_ENTRIES) break;
-    // The panel joins the entries with ", ".
-    if (kept.length > 0) room -= 2;
-    if (room <= 0) break;
-    const prefix = codePointPrefix(cleanField(entry), room);
-    kept.push(prefix.text);
-    room -= prefix.length;
-    if (prefix.cut) break;
-  }
-  return kept;
-}
-
-/**
- * The info panel's path lists as an agent entry carries them (SPEC §20.4):
- * each entry's control and format characters dropped, then each list cut to
- * {@link PEER_PATHS_MAX_ENTRIES} entries and to {@link PEER_PATHS_MAX_CHARS}
- * characters joined as the panel joins them, the entry that crosses cut to
- * fit. The sending side applies it to the agent's resolved `meta.paths`, and
- * the receiving side to what it received, so neither keeps more than the
- * panel shows.
- */
-export function pathsProjection(paths: PathsConfig): PathsConfig {
-  return { allowRead: pathList(paths.allowRead), allowWrite: pathList(paths.allowWrite), deny: pathList(paths.deny) };
 }
 
 export interface RemoteRepo {

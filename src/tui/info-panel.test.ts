@@ -4,7 +4,7 @@ import { makeAgent, makeFlatAgent, makeFlatRepoHeader, setAgentState } from "../
 import { stripAnsi } from "../parse-state";
 import type { FlatEntry, RemoteEntry } from "../agents";
 import type { RemoteAgent } from "../peers/peer-link";
-import type { GitStatusProbe } from "../agent-probe";
+import { INFO_PANEL_MAX_CELLS, PATHS_LINE_LABELS, pathsProjection, type GitStatusProbe } from "../agent-probe";
 import type { PathsConfig } from "../sandbox";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import {
@@ -1011,6 +1011,50 @@ describe("agent panel, local and remote", () => {
         agent.meta.paths = paths;
         expect(lines(panelFor((p) => { p.agent = agent; })).filter((line) => line.startsWith("Paths"))).toEqual(expected);
       }
+    });
+
+    test("drawn from the probe's projection, each Paths line is the local line drawn from the whole lists, at every width up to the widest panel", () => {
+      const cases: [string, PathsConfig][] = [
+        ["ASCII", {
+          allowRead: [`/${"a".repeat(108)}/SECRETTAIL`],
+          allowWrite: ["/repos/one", "/repos/two", `/${"w".repeat(150)}`],
+          deny: ["x".repeat(107), "y"],
+        }],
+        ["wide", { allowRead: [`x${"漢".repeat(100)}`], allowWrite: ["漢".repeat(54), "y"], deny: ["路径/".repeat(60)] }],
+        ["combining", { allowRead: ["é".repeat(200)], allowWrite: ["x".repeat(108), "́abc"], deny: ["/café/".repeat(30)] }],
+      ];
+      /**
+       * The Paths lines as drawn. A line truncateToWidth cut ends in the reset
+       * it appends, which draws nothing: the label's own reset came before it.
+       */
+      const drawnPaths = (panel: InfoPanelComponent, width: number) => panel.render(width)
+        .filter((line) => stripAnsi(line).startsWith("Paths")).map((line) => line.replace(/\x1b\[0m$/, ""));
+      for (const [kind, paths] of cases) {
+        const projected = pathsProjection(paths);
+        const agent = localAgent();
+        agent.meta.paths = paths;
+        const local = panelFor((p) => { p.agent = agent; });
+        const remote = panelFor((p) => {
+          p.remote = remoteRow();
+          p.remoteProbe = { lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: null, commits: null }, paths: projected };
+        });
+        for (const width of [INFO_PANEL_MAX_CELLS, 110, 100, 80, 60, 45, 30, 20, 12, 8]) {
+          const drawn = drawnPaths(local, width);
+          expect(drawn).toHaveLength(3);
+          expect(drawnPaths(remote, width), `${kind} at ${width}`).toEqual(drawn);
+        }
+        // At the widest panel the projection is exactly what shows after each label, and nothing past it.
+        const widest = drawnPaths(local, INFO_PANEL_MAX_CELLS).map(stripAnsi);
+        for (const [i, key] of (["allowRead", "allowWrite", "deny"] as const).entries()) {
+          const head = `${PATHS_LINE_LABELS[key]}: `;
+          expect(widest[i]!.startsWith(head)).toBe(true);
+          expect(projected[key].join(", "), `${kind} ${key}`).toBe(widest[i]!.slice(head.length));
+        }
+        // Every case is cut somewhere, so it shows less than the whole lists.
+        expect(JSON.stringify(projected)).not.toBe(JSON.stringify(paths));
+      }
+      expect(JSON.stringify(pathsProjection(cases[0]![1]))).not.toContain("SECRETTAIL");
+      expect(pathsProjection(cases[0]![1]).allowRead).toEqual([`/${"a".repeat(108)}/`]);
     });
 
     test("the CLI light's label follows the remote model, as locally", () => {

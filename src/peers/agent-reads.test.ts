@@ -11,7 +11,7 @@ import type { Subprocess } from "bun";
 import { chmod, mkdir, mkdtemp, rm, symlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentParentBranch, agentProcessLights, type AgentProbe, type GitStatusProbe } from "../agent-probe";
+import { agentParentBranch, agentProcessLights, pathsProjection, type AgentProbe, type GitStatusProbe } from "../agent-probe";
 import {
   agentWorktreePath, isPidAliveCtx, isPidAliveSinceCtx, parseDenials, processStartCommand, processStartEpochSecondsCtx, readAgentFileWindow,
   readAgentLog, readCachedProcessStart, resetProcessStartEpochSecondsCache, statAgentFileSize, writeCachedProcessStart,
@@ -31,7 +31,7 @@ import {
 } from "./agent-reads";
 import { irohAddonLoaderCtx } from "./iroh";
 import {
-  PEER_CLOSE, PEER_MAX_REPLY_BYTES, PEER_TEXT_CUT_LINE, PeerErrorReply, pathsProjection, requestAgentDenials, requestAgentDiffText,
+  PEER_CLOSE, PEER_MAX_REPLY_BYTES, PEER_TEXT_CUT_LINE, PeerErrorReply, requestAgentDenials, requestAgentDiffText,
   requestAgentLog, requestAgentProbe, requestAgentStatus, RightPaneReadSlots, serveTrustedConnection, toRemoteAgents, type PeerResponderDeps,
 } from "./peer-link";
 import { createFakeClock, createMemoryLink, type MemoryConnection } from "./test-pair-transport";

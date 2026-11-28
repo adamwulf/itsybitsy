@@ -14,14 +14,11 @@ import {
   PEER_CLOSE,
   PEER_MAX_REPLY_BYTES,
   PEER_MAX_REQUEST_BYTES,
-  PEER_PATHS_MAX_CHARS,
-  PEER_PATHS_MAX_ENTRIES,
   PeerBusyReply,
   PeerErrorReply,
   PeerProtocolError,
   RightPaneReadSlots,
   decodeReply,
-  pathsProjection,
   requestAcknowledge,
   requestAgentDenials,
   requestAgentDiffText,
@@ -41,7 +38,10 @@ import {
 } from "./peer-link";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
 import { makeAgent, waitFor } from "../test-utils";
-import { MAX_GIT_HEAD_CHARS, type AgentProbe } from "../agent-probe";
+import {
+  INFO_PANEL_MAX_CELLS, MAX_GIT_HEAD_CHARS, PATHS_LINE_LABELS, PEER_PATHS_MAX_CODE_POINTS, PEER_PATHS_MAX_ENTRIES, pathsProjection, type AgentProbe,
+} from "../agent-probe";
+import { visibleWidth } from "@mariozechner/pi-tui";
 import { MAX_PEER_DENIALS, readAgentProbe } from "./agent-reads";
 
 const ID_A = "a1".repeat(32);
@@ -1056,9 +1056,12 @@ describe("the agent-probe reply's parser", () => {
     const sent = { allowRead: huge, allowWrite: [`​${"z".repeat(200_000)}`], deny: huge.map((p) => `‮${p}\x1b[2J`) };
     const read = await probe({ op: "agent-probe", lights, git, paths: sent });
     expect(read.paths).toEqual(pathsProjection(sent));
-    for (const list of Object.values(read.paths)) {
+    for (const key of ["allowRead", "allowWrite", "deny"] as const) {
+      const list = read.paths[key];
       expect(list.length).toBeLessThanOrEqual(PEER_PATHS_MAX_ENTRIES);
-      expect(Array.from(list.join(", ")).length).toBeLessThanOrEqual(PEER_PATHS_MAX_CHARS);
+      expect(Array.from(list.join("")).length).toBeLessThanOrEqual(PEER_PATHS_MAX_CODE_POINTS);
+      // No more than the widest panel's line shows, its label included.
+      expect(visibleWidth(`${PATHS_LINE_LABELS[key]}: ${list.join(", ")}`)).toBeLessThanOrEqual(INFO_PANEL_MAX_CELLS);
       for (const item of list) expect(item).not.toMatch(/[\p{Cc}\p{Cf}]/u);
     }
     expect(read.paths.allowRead.slice(0, 3)).toEqual(["/p0", "/p1", "/p2"]);

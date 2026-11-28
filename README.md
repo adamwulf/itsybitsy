@@ -184,6 +184,8 @@ Press Ctrl-C during a CLI send, or Esc on the dashboard’s transfer row. `cance
 
 In `ib watch`, press `.` to favorite a remote agent or pin a remote-only repo header. Both preferences are saved on this machine.
 
+Press `@` to jump to a remote agent as you would to a local one. The list names it `<machine>/<repo>/<agent>`, so you can type any of those parts, its nickname or its summary. It lists the agents the tree shows, so the `V` filter and the Favorites tab narrow it. Repos only a peer has and the peers' coordinators are not listed; select them with `j`/`k`.
+
 Start the dashboard from a human terminal outside tmux. Select a remote agent and press `m` for its merge check and confirmation, `x` to confirm retirement, `P` to confirm pausing it, or `R` to resume a stopped agent. The merge dialog includes the usual **Keep agent after merge** checkbox. In a remote agent's `s` dialog, **Send Esc** sends Escape to its tmux session on that machine, as it does for a local agent.
 
 From a human terminal outside tmux, `ib merge`, `ib retire`, `ib resume` and `ib rehire` accept `<machine>/<agent>` or `<machine>/<repo>/<agent>`. After retirement the row disappears. Run `ib rehire <machine>/<agent>` to restore it from the receiving machine’s archive. Both machines need a connected `ib watch`. A merge waits up to two minutes and the other commands wait up to 30 seconds. If the outcome is unknown, check the receiving machine before trying again.

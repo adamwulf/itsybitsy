@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { collectManagedAgents, detectAgentStates, type Agent, type BrokerLookupBudget, type PendingQuestion } from "./agents";
 import { spawnCtx as stateSpawnCtx } from "./agent-lifecycle";
 import { brokerGitInspection } from "./broker-git-read";
@@ -9,12 +9,13 @@ import { runBoundedGitRead } from "./peers/agent-reads";
 import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
 import { brokerAgentDirectory, brokerTmuxSession, readBrokerRepoId, resolveReadBrokerTarget, validBrokerAddress,
   verifyReadBrokerContext, withReadBrokerLookup, type ReadBrokerContext } from "./read-broker-context";
-import { formatAgentInfo, formatAgentTree, formatQuestions } from "./read-command-format";
+import { formatAgentInfo, formatAgentTree, formatQuestions, formatTeamRoster } from "./read-command-format";
 import { repoDisplayName } from "./registry";
 import { formatStateView, gatherStateRows } from "./state-command";
 import * as runtimeNames from "./runtime-names";
 import { brokerFail, SPAWN_CLIENT_TIMEOUT_MS, submitWatchdogRequest, type ReadBrokerOp, type SpawnServerDeps } from "./spawn-broker";
 import { spawnCtx } from "./tmux-poller";
+import { isValidTeamName, normalizeTeamName, parseTeamsRegistry, teamsPath } from "./teams";
 
 const MAX_REQUEST_BYTES = 4096;
 const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
@@ -45,31 +46,37 @@ function cleanAgentDisplay(agent: Agent, promptLimit: number): Agent {
 
 export type ReadCommandOptions =
   | { op: "info"; target: string }
+  | { op: "nickname"; target: string }
   | { op: "status"; target: string }
   | { op: "merge-check"; target: string }
   | { op: "diff"; target: string; stat: boolean }
   | { op: "tree"; verbose: boolean; width: number }
   | { op: "questions"; all: boolean }
+  | { op: "roster"; team: string }
   | { op: "state"; json: boolean; verbose: boolean; manager?: string };
 
 const fields = {
   info: ["target"],
+  nickname: ["target"],
   status: ["target"],
   "merge-check": ["target"],
   diff: ["target", "stat"],
   tree: ["verbose", "width"],
   questions: ["all"],
+  roster: ["team"],
   state: ["json", "verbose", "manager"],
 } satisfies Record<ReadBrokerOp, string[]>;
 
 function validOptions(options: ReadCommandOptions): boolean {
   switch (options.op) {
     case "info":
+    case "nickname":
     case "merge-check":
     case "status": return validBrokerAddress(options.target);
     case "diff": return validBrokerAddress(options.target) && typeof options.stat === "boolean";
     case "tree": return typeof options.verbose === "boolean" && Number.isInteger(options.width) && options.width >= 1 && options.width <= 1000;
     case "questions": return typeof options.all === "boolean";
+    case "roster": return typeof options.team === "string" && options.team.length <= 65 && isValidTeamName(normalizeTeamName(options.team));
     case "state": return typeof options.json === "boolean" && typeof options.verbose === "boolean" &&
       (options.manager === undefined || validBrokerAddress(options.manager));
   }
@@ -152,6 +159,15 @@ async function readBrokerQuestions(repoPath: string, all: boolean, active: Set<s
   });
 }
 
+async function readBrokerTeam(name: string, budget: BrokerLookupBudget) {
+  const path = teamsPath();
+  const content = await withPinnedDirectory(dirname(path), false, dir => readBoundedRegularFile(join(dir, basename(path)), 4 * 1024 * 1024, false, budget.reserve))
+    .catch(err => { if ((err as NodeJS.ErrnoException).code === "ENOENT") return null; throw err; });
+  budget.check();
+  const teams = content ? parseTeamsRegistry(content.text).teams : {};
+  return Object.hasOwn(teams, name) ? teams[name] : undefined;
+}
+
 function readSuccess(stdout: string, stderr = "") {
   return Buffer.byteLength(stdout) <= MAX_STDOUT_BYTES
     ? { ok: true, exitCode: 0, stdout, stderr }
@@ -186,10 +202,13 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
     const context = await verifyReadBrokerContext(ctx, op, deps, signal);
     if (!context.ok) return context.result;
     const { repos, budget } = context;
-    if (request.op === "info") {
+    if (request.op === "info" || request.op === "nickname") {
       const { agent, error } = await resolveReadBrokerTarget(context, request.target);
       if (!agent) return brokerFail(error ?? `Agent not found: ${request.target}`);
       if (!brokerAgentDirectory(agent)) return brokerFail("Error: cannot verify the resolved agent directory");
+      if (request.op === "nickname") {
+        return readSuccess(agent.meta.nickname === undefined ? "(no nickname set)" : cleanField(agent.meta.nickname, 256));
+      }
       await observeAgentStates([agent], budget, signal, context.launchAliases);
       const prompt = agent.meta.prompt;
       const formattedPromptBytes = Buffer.byteLength(prompt) + (prompt.length - prompt.replaceAll("\n", "").length) * 14;
@@ -218,6 +237,20 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
     }
 
     const visible = agents.filter(brokerAgentDirectory);
+    if (request.op === "roster") {
+      const name = normalizeTeamName(request.team);
+      const team = await readBrokerTeam(name, budget);
+      if (!team) return brokerFail(`Error: team @${name} not found`);
+      const byId = new Map(visible.map(agent => [agent.id, agent]));
+      // The direct command may lazily prune. The broker filters a snapshot
+      // for display and never mutates the team registry.
+      const members = team.members.filter(id => byId.has(id));
+      if (members.length > MAX_TREE_AGENTS) return brokerFail(`Error: roster output is limited to ${MAX_TREE_AGENTS} members`);
+      const rosterAgents = members.map(id => byId.get(id)!);
+      await observeAgentStates(rosterAgents, budget, signal, context.launchAliases);
+      const display = new Map(rosterAgents.map(agent => [agent.id, { ...agent, repoName: cleanField(agent.repoName, 256) }]));
+      return readSuccess(formatTeamRoster(name, members, display));
+    }
     if (visible.length > MAX_TREE_AGENTS) return brokerFail(`Error: ${op} output is limited to ${MAX_TREE_AGENTS} agents`);
     const observed = manager ? collectManagedAgents(visible, manager).map(({ agent }) => agent) : visible;
     const observations = await observeAgentStates(observed, budget, signal, context.launchAliases);

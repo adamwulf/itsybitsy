@@ -5485,20 +5485,8 @@ export async function roster(name: string, repos: RepoEntry[]): Promise<IbComman
     // Deleted between the existence check and the prune.
     return teamErr(`Error: team @${n} not found`);
   }
-  const survivors = pruneRes.team.members;
-  if (survivors.length === 0) {
-    return teamOk(`@${n} (0 members)`);
-  }
-  const lines = [`@${n} (${survivors.length} members):`];
-  for (const id of survivors) {
-    const agent = byId.get(id);
-    if (agent) {
-      lines.push(`  ${id}  ${agent.repoName}  ${agent.state}`);
-    } else {
-      lines.push(`  ${id}`);
-    }
-  }
-  return teamOk(lines.join("\n"));
+  const { formatTeamRoster } = await import("./read-command-format");
+  return teamOk(formatTeamRoster(n, pruneRes.team.members, byId));
 }
 
 export interface NewAgentOptions {

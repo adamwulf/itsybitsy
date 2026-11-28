@@ -81,7 +81,7 @@ export const SPAWN_MAX_OUTPUT_CHARS = 64 * 1024;
 /** Results the client never collected (it timed out or died) are pruned after this. */
 export const SPAWN_STALE_RESULT_MS = 10 * 60_000;
 
-const READ_OPS = ["info", "tree", "questions", "state", "status", "diff", "merge-check"] as const;
+const READ_OPS = ["info", "tree", "questions", "state", "status", "diff", "merge-check", "roster", "nickname"] as const;
 export type ReadBrokerOp = (typeof READ_OPS)[number];
 const isReadOp = (op: unknown): op is ReadBrokerOp => (READ_OPS as readonly unknown[]).includes(op);
 

@@ -97,6 +97,10 @@ export async function readTeams(): Promise<TeamsRegistry> {
   } catch {
     return { teams: {} }; // missing file → no teams yet
   }
+  return parseTeamsRegistry(content);
+}
+
+export function parseTeamsRegistry(content: string): TeamsRegistry {
   let parsed: unknown;
   try {
     parsed = JSON.parse(content);

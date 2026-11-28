@@ -5,6 +5,7 @@ import { spawnCtx as stateSpawnCtx } from "./agent-lifecycle";
 import { resetUserHome, setUserHome } from "./home";
 import { handleReadRequest } from "./read-broker";
 import { userQuestionsFile } from "./runtime-names";
+import { teamsPath, writeTeams } from "./teams";
 import { createCliFixture, withFixtureWatchdog, type CliFixture } from "./test-cli-runner";
 
 describe("typed watchdog views", () => {
@@ -61,6 +62,26 @@ describe("typed watchdog views", () => {
     });
   });
 
+  test("roster and nickname inspect cross-repo agents without mutating team membership", async () => {
+    const own = await cli.addRepo("own");
+    const other = await cli.addRepo("other");
+    const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
+    const target = await cli.addAgent(other, "target", { nickname: "alias", tmux_session: "" });
+    await writeTeams({ teams: { team: { created_by: target.id, created_epoch: 1, members: [target.id, caller.id, "gone"] } } });
+    const before = await Bun.file(teamsPath()).text();
+    const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
+    await withFixtureWatchdog(caller, deps, async () => {
+      const roster = await cli.run(["roster", "@team"], options);
+      expect(roster).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+      expect(roster.stdout).toContain("target  other");
+      expect(roster.stdout).toContain("caller  own");
+      expect(roster.stdout).not.toContain("gone");
+      expect(await Bun.file(teamsPath()).text()).toBe(before);
+      expect(await cli.run(["nickname", "@other/alias"], options)).toMatchObject({ exitCode: 0, stdout: "alias\n", violations: [] });
+      expect(await cli.run(["nickname", "@own/caller"], options)).toMatchObject({ exitCode: 0, stdout: "(no nickname set)\n", violations: [] });
+    });
+  });
+
   test("an external questions file cannot be read through a link", async () => {
     const repo = await cli.addRepo("own");
     const caller = await cli.addAgent(repo, "caller");
@@ -94,6 +115,8 @@ describe("typed watchdog views", () => {
       { op: "questions", all: true, file: "/etc/hosts" },
       { op: "tree", verbose: true, width: 1e10 },
       { op: "info", target: caller.id, command: "git" },
+      { op: "nickname", target: caller.id, clear: true },
+      { op: "roster", team: "team", prune: true },
       { op: "state", json: true, verbose: false, cleanup: true },
     ] as const) {
       const ctx = { ...caller, id, agentId: caller.id, text: JSON.stringify({ id, v: 1, ...request }) };

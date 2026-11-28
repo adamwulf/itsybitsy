@@ -1858,11 +1858,16 @@ export async function main() {
       break;
     }
     case "nickname": {
-      const repos = await listRepos();
-      const agent = await requireAgent(args[1], repos);   // resolves by id OR nickname
+      const target = args[1];
       const rest = args.slice(2);
       const clear = rest.includes("--clear");
       const nickname = clear ? "" : rest[0];
+      if (target && !clear && !nickname) {
+        const { routeReadThroughWatchdog } = await import("./read-broker");
+        const brokered = await routeReadThroughWatchdog({ op: "nickname", target });
+        if (brokered) await printAndExit(brokered);
+      }
+      const agent = await requireAgent(target, await listRepos());
       if (!clear && !nickname) {
         // no-arg: show current nickname
         console.log(agent.meta.nickname ?? "(no nickname set)");
@@ -2979,6 +2984,9 @@ export async function main() {
         console.error("Usage: ib roster <name>");
         process.exit(1);
       }
+      const { routeReadThroughWatchdog } = await import("./read-broker");
+      const brokered = await routeReadThroughWatchdog({ op: "roster", team: name });
+      if (brokered) await printAndExit(brokered);
       const repos = await listRepos();
       const { roster } = await import("./ib-commands");
       await printAndExit(await roster(name, repos));

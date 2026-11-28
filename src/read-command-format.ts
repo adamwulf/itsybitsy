@@ -96,3 +96,13 @@ export async function formatQuestions(repos: RepoEntry[], all: boolean, read: (r
   }
   return lines.length ? lines.join("\n") : all ? "No questions yet." : "No pending questions";
 }
+
+export function formatTeamRoster(name: string, members: string[], agents: Map<string, Agent>): string {
+  if (!members.length) return `@${name} (0 members)`;
+  const lines = [`@${name} (${members.length} members):`];
+  for (const id of members) {
+    const agent = agents.get(id);
+    lines.push(agent ? `  ${id}  ${agent.repoName}  ${agent.state}` : `  ${id}`);
+  }
+  return lines.join("\n");
+}

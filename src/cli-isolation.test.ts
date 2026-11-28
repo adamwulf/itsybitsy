@@ -1029,7 +1029,7 @@ describe("CLI routing cannot reach a live agent", () => {
       ["write-proxy-pid", SELF, "1234", "4321"], ["write-pid", SELF, "1234"],
       ["look", PEER], ["info", PEER], ["diff", PEER], ["status", PEER],
       ["send", PEER, "x"], ["send", "@system", "x"], ["send", "@coordinator", "x"],
-      ["nickname", PEER, "nick"],
+      ["nickname", PEER], ["nickname", PEER, "nick"],
       ["retire", PEER], ["rehire", PEER], ["nuke", PEER], ["merge-check", PEER], ["merge", PEER],
       ["sandbox", "refresh", PEER], ["sandbox", "refresh", "--all"],
       ["resume", PEER], ["respawn", PEER], ["restart", PEER], ["respawn-self", SELF],
@@ -1067,9 +1067,13 @@ describe("CLI routing cannot reach a live agent", () => {
       const run = () => cli.run(args, { cwd: caller.sessionCwd, sandboxed, stdin: "{}", expectViolations: true });
       const brokeredList = sandboxed && (args[0] === "list" || args[0] === "ls");
       const brokeredLook = sandboxed && args[0] === "look";
-      const brokeredView = sandboxed && ["info", "agents", "tree", "questions", "q", "state"].includes(args[0]!) && !args.includes("--cleanup");
+      const brokeredView = sandboxed && (["info", "agents", "tree", "questions", "q", "state", "roster"].includes(args[0]!) ||
+        (args[0] === "nickname" && args.length === 2)) && !args.includes("--cleanup");
       const brokeredGit = sandboxed && ["diff", "status", "merge-check"].includes(args[0]!);
       if (brokeredLook) await Bun.write(join(peer.agentDir, "agent.log"), "fixture look output\n");
+      if (brokeredView && args[0] === "roster") {
+        await Bun.write(join(cli.home, ".itsybitsy", "teams.json"), JSON.stringify({ teams: { t1: { members: [peer.id] } } }));
+      }
       if (brokeredLook || brokeredView || brokeredGit) setUserHome(cli.home);
       const result = await (brokeredList || brokeredLook || brokeredView || brokeredGit ? withFixtureWatchdog(caller, fakeWatchdogDeps(calls, repo), run) : run())
         .finally(() => { if (brokeredLook || brokeredView || brokeredGit) resetUserHome(); });

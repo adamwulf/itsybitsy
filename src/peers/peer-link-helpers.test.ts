@@ -14,8 +14,10 @@ import {
   PEER_CLOSE,
   PEER_MAX_REPLY_BYTES,
   PEER_MAX_REQUEST_BYTES,
+  PeerBusyReply,
   PeerErrorReply,
   PeerProtocolError,
+  RightPaneReadSlots,
   decodeReply,
   requestAcknowledge,
   requestAgentDenials,
@@ -163,8 +165,16 @@ describe("each request reads its reply with its own rules", () => {
   ] as const)("%s cleans an error reply's reason its own way", async (request: Request, message) => {
     const err = await requests[request](answeringOnce({ op: "error", reason: DETAIL })).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(PeerErrorReply);
+    expect(err).not.toBeInstanceOf(PeerBusyReply);
     expect(err).toHaveProperty("message", message);
   });
+
+  test.each(["agent-diff-text", "agent-status", "agent-log", "agent-denials", "agent-prompt"] as const)(
+    "%s reads `busy, try again` as a PeerBusyReply, which the dashboard skips and reads again", async (request: Request) => {
+      const err = await requests[request](answeringOnce({ op: "error", reason: "busy, try again" })).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(PeerBusyReply);
+      expect(err).toHaveProperty("message", "busy, try again");
+    });
 
   test.each([
     ["agent-pane", "malformed agent-pane reply"],
@@ -527,5 +537,254 @@ describe("the responder's op table", () => {
     expect(side.logs).toContain(`peer link: lifecycle request from ${SHORT_A} failed: Ambiguous nickname`);
     side.a.close(PEER_CLOSE.done, "done");
     await side.done;
+  });
+});
+
+describe("the right-pane reads' admission (SPEC §20.4 \"Agent right-pane reads\")", () => {
+  const ID_C = "c3".repeat(32);
+  const BUSY = JSON.stringify({ op: "error", reason: "busy, try again" });
+  const READS = {
+    "agent-diff-text": { op: "agent-diff-text", repo: "app", id: "worker" },
+    "agent-status": { op: "agent-status", repo: "app", id: "worker" },
+    "agent-log": { op: "agent-log", repo: "app", id: "worker", file: "agent-log", window: null },
+    "agent-denials": { op: "agent-denials", repo: "app", id: "worker" },
+  } as const;
+  type Read = keyof typeof READS;
+
+  /**
+   * The four readers, each holding its read open until `finish()`, or until
+   * its connection's signal aborts, as the host's readers stop on it.
+   * `started` lists each reader call's op.
+   */
+  function heldReaders() {
+    const gate = Promise.withResolvers<void>();
+    const started: Read[] = [];
+    const hold = async <T>(op: Read, signal: AbortSignal, value: T): Promise<T> => {
+      started.push(op);
+      await new Promise<void>((resolve, reject) => {
+        void gate.promise.then(resolve);
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+      return value;
+    };
+    const deps: Partial<PeerResponderDeps> = {
+      readDiffText: (_repo, _id, signal) => hold("agent-diff-text", signal, { text: "diff", cut: false }),
+      readStatus: (_repo, _id, signal) => hold("agent-status", signal, { text: "status", cut: false }),
+      readLog: (_repo, _id, _file, _window, signal) => hold("agent-log", signal, { size: 1, window: null }),
+      readDenials: (_repo, _id, signal) => hold("agent-denials", signal, { total: 0, alerts: 0, denials: [] }),
+    };
+    return { deps, started, finish: () => gate.resolve() };
+  }
+
+  /** B serves one connection from `peer` with `deps`; every pairing check passes unless `deps` says otherwise. */
+  function connect(peer: string, deps: Partial<PeerResponderDeps>, onStream?: (stream: Awaited<ReturnType<MemoryConnection["acceptBi"]>>) => void) {
+    const link = createMemoryLink(peer, ID_B);
+    if (onStream) {
+      const acceptBi = link.b.acceptBi.bind(link.b);
+      link.b.acceptBi = async () => {
+        const stream = await acceptBi();
+        onStream(stream);
+        return stream;
+      };
+    }
+    const done = serveTrustedConnection(link.b, {
+      setTimer: createFakeClock().setTimer,
+      snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+      peerName: async () => "Alice",
+      log: () => {},
+      ...deps,
+    });
+    return { a: link.a, close: async () => { link.a.close(PEER_CLOSE.done, "done"); await done; } };
+  }
+
+  /** `request`'s reply on `conn` as text, also pushed to `replies` once it arrives. */
+  const ask = (conn: MemoryConnection, request: unknown, replies: string[] = []) => rawRequest(conn, request).then(reply => {
+    const shown = reply instanceof Error ? `Error: ${reply.message}` : text(reply);
+    replies.push(shown);
+    return shown;
+  });
+  const opOf = (reply: string) => JSON.parse(reply).op;
+  const released = (slots: RightPaneReadSlots) => waitFor(() => slots.size === 0, { message: "every slot released" });
+
+  test("a burst on one connection: the peer's 2 reads run, the rest are refused with busy at once, and their readers never start", async () => {
+    const slots = new RightPaneReadSlots();
+    expect([slots.perPeer, slots.total]).toEqual([2, 4]);
+    const { deps, started, finish } = heldReaders();
+    const side = connect(ID_A, { ...deps, rightPaneReads: slots });
+    try {
+      const replies: string[] = [];
+      const ops = Object.keys(READS) as Read[];
+      const burst = [...ops, ...ops.slice(0, 2)].map(op => ask(side.a, READS[op], replies));
+      // The four refusals arrive while the two admitted reads still run: none waited for a slot.
+      await waitFor(() => replies.length === 4, { message: "the refusals" });
+      expect(replies).toEqual(Array(4).fill(BUSY));
+      expect(started).toHaveLength(2);
+      expect(slots.size).toBe(2);
+      finish();
+      const all = await Promise.all(burst);
+      expect(all.filter(reply => reply === BUSY)).toHaveLength(4);
+      expect(all.filter(reply => reply !== BUSY).map(opOf).sort()).toEqual([...started].sort());
+      expect(started).toHaveLength(2);
+      await released(slots);
+    } finally { await side.close(); }
+  });
+
+  test("the peer's cap counts its reads on every one of its connections", async () => {
+    const slots = new RightPaneReadSlots();
+    const { deps, started, finish } = heldReaders();
+    const sides = [0, 1, 2].map(() => connect(ID_A, { ...deps, rightPaneReads: slots }));
+    try {
+      const first = ask(sides[0]!.a, READS["agent-diff-text"]);
+      await waitFor(() => started.length === 1, { message: "the first read running" });
+      const second = ask(sides[1]!.a, READS["agent-status"]);
+      await waitFor(() => started.length === 2, { message: "the second read running" });
+      // The third connection's read: the peer holds both its slots, with 2 of the machine's 4 in use.
+      expect(await ask(sides[2]!.a, READS["agent-log"])).toBe(BUSY);
+      expect(started).toEqual(["agent-diff-text", "agent-status"]);
+      finish();
+      expect(opOf(await first)).toBe("agent-diff-text");
+      expect(opOf(await second)).toBe("agent-status");
+      await released(slots);
+      expect(opOf(await ask(sides[2]!.a, READS["agent-log"]))).toBe("agent-log");
+    } finally { await Promise.all(sides.map(side => side.close())); }
+  });
+
+  test("two peers share the machine's cap: past it a read is refused, whatever its own peer holds", async () => {
+    // Caps injected so that two peers exceed the total: 2 per peer, 3 in all.
+    const slots = new RightPaneReadSlots(2, 3);
+    const { deps, started, finish } = heldReaders();
+    const alice = connect(ID_A, { ...deps, rightPaneReads: slots });
+    const carol = connect(ID_C, { ...deps, rightPaneReads: slots });
+    try {
+      const admitted = [ask(alice.a, READS["agent-diff-text"]), ask(alice.a, READS["agent-status"])];
+      await waitFor(() => started.length === 2, { message: "Alice's reads running" });
+      admitted.push(ask(carol.a, READS["agent-log"]));
+      await waitFor(() => started.length === 3, { message: "Carol's read running" });
+      // Carol holds one of her two slots, but the machine is at its 3.
+      expect(await ask(carol.a, READS["agent-denials"])).toBe(BUSY);
+      expect(await ask(alice.a, READS["agent-denials"])).toBe(BUSY);
+      expect(started).toHaveLength(3);
+      finish();
+      expect((await Promise.all(admitted)).map(opOf)).toEqual(["agent-diff-text", "agent-status", "agent-log"]);
+      await released(slots);
+      expect(opOf(await ask(carol.a, READS["agent-denials"]))).toBe("agent-denials");
+    } finally {
+      await alice.close();
+      await carol.close();
+    }
+  });
+
+  test("a read holds its slot until its reply is written, not only until its answer", async () => {
+    const slots = new RightPaneReadSlots(1, 1);
+    const write = Promise.withResolvers<void>();
+    let writing = false;
+    const held = connect(ID_A, { rightPaneReads: slots, readStatus: async () => ({ text: "status", cut: false }) }, stream => {
+      const original = stream.write.bind(stream);
+      stream.write = async bytes => {
+        writing = true;
+        await write.promise;
+        return original(bytes);
+      };
+    });
+    const other = connect(ID_A, { rightPaneReads: slots, readStatus: async () => ({ text: "status", cut: false }) });
+    try {
+      const reply = ask(held.a, READS["agent-status"]);
+      await waitFor(() => writing, { message: "the reply's write" });
+      expect(slots.size).toBe(1);
+      expect(await ask(other.a, READS["agent-status"])).toBe(BUSY);
+      write.resolve();
+      expect(opOf(await reply)).toBe("agent-status");
+      await released(slots);
+    } finally {
+      await held.close();
+      await other.close();
+    }
+  });
+
+  test("a read whose reader fails frees its slot with its error reply: the next read runs", async () => {
+    const slots = new RightPaneReadSlots(1, 1);
+    let calls = 0;
+    const side = connect(ID_A, { rightPaneReads: slots, readStatus: async () => {
+      if (++calls === 1) throw new Error("git failed");
+      return { text: "status", cut: false };
+    } });
+    try {
+      expect(await ask(side.a, READS["agent-status"])).toBe(JSON.stringify({ op: "error", reason: "git failed" }));
+      await released(slots);
+      expect(opOf(await ask(side.a, READS["agent-status"]))).toBe("agent-status");
+      expect(calls).toBe(2);
+    } finally { await side.close(); }
+  });
+
+  test("a read whose requester disconnects frees its slot once the read stops: the peer's other connection reads", async () => {
+    const slots = new RightPaneReadSlots(1, 1);
+    const { deps, started, finish } = heldReaders();
+    const gone = connect(ID_A, { ...deps, rightPaneReads: slots });
+    const other = connect(ID_A, { ...deps, rightPaneReads: slots });
+    try {
+      const cut = ask(gone.a, READS["agent-denials"]);
+      await waitFor(() => started.length === 1, { message: "the read running" });
+      expect(await ask(other.a, READS["agent-denials"])).toBe(BUSY);
+      await gone.close();
+      expect(await cut).toStartWith("Error: ");
+      await released(slots);
+      finish();
+      expect(opOf(await ask(other.a, READS["agent-denials"]))).toBe("agent-denials");
+      expect(started).toHaveLength(2);
+    } finally { await other.close(); }
+  });
+
+  test("a read refused at the pairing re-check after it frees its slot as that check closes the connection", async () => {
+    const slots = new RightPaneReadSlots(1, 1);
+    let checks = 0;
+    const status = async () => ({ text: "status", cut: false });
+    // Checks 1-3 pass (the accept, the stream, right before the answer); the one after the answer says not a peer.
+    const removed = connect(ID_A, { rightPaneReads: slots, readStatus: status, peerName: async () => ++checks === 4 ? null : "Alice" });
+    const other = connect(ID_A, { rightPaneReads: slots, readStatus: status });
+    try {
+      expect(await ask(removed.a, READS["agent-status"])).toStartWith("Error: ");
+      expect(removed.a.closeInfo()).toEqual({ byPeer: true, code: PEER_CLOSE.notPeer, reason: "not a peer" });
+      await released(slots);
+      expect(opOf(await ask(other.a, READS["agent-status"]))).toBe("agent-status");
+    } finally {
+      await removed.close();
+      await other.close();
+    }
+  });
+
+  test("agent-pane, agent-prompt and the agent-diff patch take no slot: they run with every slot held, and a right-pane read runs beside them", async () => {
+    const slots = new RightPaneReadSlots(1, 1);
+    const gate = Promise.withResolvers<void>();
+    let olderRunning = 0;
+    const older = async <T>(value: T): Promise<T> => {
+      olderRunning++;
+      await gate.promise;
+      return value;
+    };
+    const side = connect(ID_A, {
+      rightPaneReads: slots,
+      captureAgent: () => older({ state: "running", text: "pane" }),
+      readPrompt: () => older("the prompt"),
+      captureDiff: () => older({ base: "0".repeat(40), patch: Buffer.from("diff") }),
+      readStatus: async () => ({ text: "status", cut: false }),
+    });
+    try {
+      const release = slots.acquire(ID_A)!;
+      expect(await ask(side.a, READS["agent-status"])).toBe(BUSY);
+      const pending = [
+        ask(side.a, { op: "agent-pane", repo: "app", id: "worker", lines: 200 }),
+        ask(side.a, { op: "agent-prompt", repo: "app", id: "worker" }),
+        ask(side.a, { op: "agent-diff", repo: "app", id: "worker" }),
+      ];
+      await waitFor(() => olderRunning === 3, { message: "the three older reads running with every slot held" });
+      release();
+      // The older reads hold no slot, so the freed one admits a right-pane read while they run.
+      expect(opOf(await ask(side.a, READS["agent-status"]))).toBe("agent-status");
+      gate.resolve();
+      const [pane, prompt, diff] = await Promise.all(pending);
+      expect(opOf(pane!)).toBe("agent-pane");
+      expect(opOf(prompt!)).toBe("agent-prompt");
+      expect(diff).toContain("\"op\":\"agent-diff\"");
+    } finally { await side.close(); }
   });
 });

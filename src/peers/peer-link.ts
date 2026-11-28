@@ -717,6 +717,12 @@ export interface ReplyRules<T> {
    * read an error reply first.
    */
   successFirst?: boolean;
+  /**
+   * An error reply whose cleaned reason is `busy, try again` is a
+   * {@link PeerBusyReply}: the right-pane reads and the prompt read, which
+   * the dashboard skips and reads again at the mode's next load.
+   */
+  busy?: true;
 }
 
 /**
@@ -728,7 +734,10 @@ export function decodeReply<T>(bytes: Uint8Array, rules: ReplyRules<T>): T {
   const reply = decodeObject(bytes, "reply");
   let result = rules.successFirst ? rules.success(reply) : NOT_SUCCESS;
   if (result !== NOT_SUCCESS) return result;
-  if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(rules.refusal(reply.reason, reply));
+  if (reply.op === "error" && typeof reply.reason === "string") {
+    const reason = rules.refusal(reply.reason, reply);
+    throw rules.busy && reason === "busy, try again" ? new PeerBusyReply(reason) : new PeerErrorReply(reason);
+  }
   if (!rules.successFirst) result = rules.success(reply);
   if (result === NOT_SUCCESS) throw new PeerProtocolError(rules.malformed);
   return result;
@@ -765,7 +774,8 @@ export function requestAgentPrompt(conn: PairConnection, repo: string, id: strin
     success: reply => reply.op !== "agent-prompt" || typeof reply.prompt !== "string" ? NOT_SUCCESS : cleanLines(reply.prompt),
     refusal: cleanRemoteText,
     malformed: "malformed agent-prompt reply",
-  }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Agent prompt request timed out")] });
+    busy: true,
+  }),{ setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Agent prompt request timed out")] });
 }
 
 /** DIFF and STATUS run git on the other side. */
@@ -779,7 +789,8 @@ function requestAgentText(conn: PairConnection, op: "agent-diff-text" | "agent-s
     success: reply => reply.op !== op || typeof reply.text !== "string" ? NOT_SUCCESS : cleanLines(reply.text),
     refusal: cleanRemoteText,
     malformed: `malformed ${op} reply`,
-  }), { setTimer, timeout: [AGENT_TEXT_TIMEOUT_MS, new Error(timedOut)] });
+    busy: true,
+  }),{ setTimer, timeout: [AGENT_TEXT_TIMEOUT_MS, new Error(timedOut)] });
 }
 
 /** The agent's DIFF pane text on its own machine: its branch's committed diff against its parent, cleaned and capped. */
@@ -831,7 +842,8 @@ export function requestAgentLog(conn: PairConnection, repo: string, id: string, 
     },
     refusal: cleanRemoteText,
     malformed: "malformed agent-log reply",
-  }), { setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent log request timed out")] });
+    busy: true,
+  }),{ setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent log request timed out")] });
 }
 
 /** A received denial entry, every field required with its type; null when it is not one. */
@@ -857,7 +869,8 @@ export function requestAgentDenials(conn: PairConnection, repo: string, id: stri
     },
     refusal: cleanRemoteText,
     malformed: "malformed agent-denials reply",
-  }), { setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent denials request timed out")] });
+    busy: true,
+  }),{ setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent denials request timed out")] });
 }
 
 export function requestAgentDiff(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<AgentDiff> {
@@ -1340,6 +1353,49 @@ export interface StartReceiptOptions extends ReceiptOptions {
   filesReceived(): Promise<void>;
 }
 
+/** The right-pane reads one paired machine may have running here at once, across its connections. */
+export const RIGHT_PANE_READS_PER_PEER = 2;
+/** The right-pane reads running here at once, from every peer. */
+export const RIGHT_PANE_READS_TOTAL = 4;
+
+/**
+ * The admission rule of the right-pane reads (SPEC §20.4 "Agent right-pane
+ * reads"), modelled on the attachment receiver's busy rule: at most
+ * `perPeer` reads per authenticated peer and `total` in all, counted across
+ * every connection that shares this object. A read past either cap is
+ * refused, never queued.
+ *
+ * The dashboard sends one read at a time per agent. The second slot per peer
+ * covers the moment its read has its reply while this side has not yet
+ * released the slot, so the dashboard's next read is not refused.
+ */
+export class RightPaneReadSlots {
+  private readonly perPeerHeld = new Map<string, number>();
+  private held = 0;
+
+  constructor(readonly perPeer = RIGHT_PANE_READS_PER_PEER, readonly total = RIGHT_PANE_READS_TOTAL) {}
+
+  /** The reads holding a slot now. */
+  get size(): number { return this.held; }
+
+  /** A slot for a read from `peerId`: its release (later calls do nothing), or null when the peer or this machine is at its cap. */
+  acquire(peerId: string): (() => void) | null {
+    const peerHeld = this.perPeerHeld.get(peerId) ?? 0;
+    if (peerHeld >= this.perPeer || this.held >= this.total) return null;
+    this.perPeerHeld.set(peerId, peerHeld + 1);
+    this.held++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.held--;
+      const left = this.perPeerHeld.get(peerId)! - 1;
+      if (left) this.perPeerHeld.set(peerId, left);
+      else this.perPeerHeld.delete(peerId);
+    };
+  }
+}
+
 export interface PeerResponderDeps {
   /** Paired name for this id, re-read on every call. A failed read returns null. */
   peerName(id: string): Promise<string | null>;
@@ -1373,6 +1429,8 @@ export interface PeerResponderDeps {
   /** Shared by all connections served by this ib watch. */
   paneReaders?: Set<string>;
   headerReaders?: Set<PairStream>;
+  /** The right-pane reads' slots, shared by all connections served by this ib watch. Without it each connection counts its own. */
+  rightPaneReads?: RightPaneReadSlots;
   setTimer(ms: number, fn: () => void): () => void;
   /** Epoch ms, for the disconnect line's uptime and slow-answer lines. Defaults to Date.now. */
   now?(): number;
@@ -1415,7 +1473,7 @@ export async function serveTrustedConnection(conn: PairConnection, deps: PeerRes
   const readPeerName = deps.peerName.bind(deps);
   /** The pairing lookup, bounded by the IO deadline and the connection's life. Throws when it did not finish. */
   const lookup = (id = conn.remoteId) => waitForIO({ setTimer: deps.setTimer, signal: lifetime.signal }, () => readPeerName(id));
-  deps = { ...deps, peerName: async id => {
+  const served: ServedDeps = { ...deps, rightPaneReads: deps.rightPaneReads ?? new RightPaneReadSlots(), peerName: async id => {
     try { return await lookup(id); }
     catch (err) {
       // A lookup cut short by the close adds nothing to the disconnect line.
@@ -1479,7 +1537,7 @@ export async function serveTrustedConnection(conn: PairConnection, deps: PeerRes
       continue;
     }
     headerReaders.add(stream);
-    void serveRequest(conn, stream, from, deps, lifetime.signal, acceptedAt, stillPaired);
+    void serveRequest(conn, stream, from, served, lifetime.signal, acceptedAt, stillPaired);
   }
 }
 
@@ -1606,6 +1664,13 @@ interface AnsweredOp {
   recheckPairing?: true;
   /** Not timed (a start): every other op's answer of {@link SLOW_ANSWER_MS} or more is logged. */
   untimed?: true;
+  /**
+   * A right-pane read: it runs only while it holds one of the shared
+   * {@link RightPaneReadSlots}, from right before its answer until its reply
+   * is written or the pairing re-check after it closed the connection. With
+   * none free it is refused at once with `busy, try again` and nothing runs.
+   */
+  rightPaneRead?: true;
   /** Runs once a successful answer's reply is written. */
   delivered?(context: PeerOpContext): void;
 }
@@ -1724,7 +1789,7 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
   },
   // The right-pane reads (SPEC §20.4 "Agent right-pane reads"). Each runs git
   // or reads a file, asynchronously, as a capture does, and stops that work
-  // when the connection closes.
+  // when the connection closes. Each holds a shared slot while it runs.
   "agent-diff-text": {
     answer: async (request, { deps, signal }) => {
       const { repo, id } = agentTarget(request);
@@ -1733,6 +1798,7 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     },
     errorReason: cleanRemoteText,
     recheckPairing: true,
+    rightPaneRead: true,
   },
   "agent-status": {
     answer: async (request, { deps, signal }) => {
@@ -1742,6 +1808,7 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     },
     errorReason: cleanRemoteText,
     recheckPairing: true,
+    rightPaneRead: true,
   },
   "agent-log": {
     answer: async (request, { deps, signal }) => {
@@ -1756,6 +1823,7 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     },
     errorReason: cleanRemoteText,
     recheckPairing: true,
+    rightPaneRead: true,
   },
   "agent-denials": {
     answer: async (request, { deps, signal }) => {
@@ -1765,6 +1833,7 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     },
     errorReason: cleanRemoteText,
     recheckPairing: true,
+    rightPaneRead: true,
   },
   "new-agent": {
     answer: async (request, { conn, deps }) => encodeJson({ ok: true, id: await startAgentWithDeadline(deps, request, conn.remoteId) }),
@@ -1816,6 +1885,9 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
   },
 };
 
+/** The deps a request is served with: the connection's bounded pairing lookup, and the right-pane reads' slots. */
+type ServedDeps = PeerResponderDeps & { rightPaneReads: RightPaneReadSlots };
+
 /** The table's entry for `op`, by own property only, so `constructor` or `__proto__` is no op. */
 function peerOp(op: string): PeerOp | undefined {
   return Object.hasOwn(PEER_OPS, op) ? PEER_OPS[op] : undefined;
@@ -1825,7 +1897,7 @@ function peerOp(op: string): PeerOp | undefined {
  * One request on its own stream. Every error stays here. `acceptedAt` is when
  * its stream was accepted; `stillPaired` is the connection's pairing re-check.
  */
-async function serveRequest(conn: PairConnection, stream: PairStream, from: string, deps: PeerResponderDeps, signal: AbortSignal,
+async function serveRequest(conn: PairConnection, stream: PairStream, from: string, deps: ServedDeps, signal: AbortSignal,
   acceptedAt: number, stillPaired: () => Promise<string | null>): Promise<void> {
   let request: PeerRequest;
   let reading: Promise<Uint8Array> | undefined;
@@ -1948,31 +2020,42 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
   }
   const context: PeerOpContext = { conn, stream, deps, from, peerName, stillPaired, readPeerName: () => deps.peerName(conn.remoteId), signal };
   if ("serve" in op) return op.serve(context);
-  let reply: PeerReply;
-  let answered = false;
-  try {
-    reply = await op.answer(request, context);
-    answered = true;
-  } catch (err) {
-    const reason = op.errorReason(errorDetail(err));
-    const line = op.failureLine?.(reason, context, err);
-    if (line !== undefined) deps.log(line);
-    reply = op.errorReply?.(reason, err) ?? encodeErrorReply(reason);
-  }
-  // The lookup is bound to the connection's life, so once it closed this
-  // check fails too and nothing is written: an answer cut short by the
-  // disconnect, as a right-pane read stopped by `signal` is, sends nothing.
-  if (op.recheckPairing && await deps.peerName(conn.remoteId) === null) {
-    closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
+  // A right-pane read past its peer's or this machine's cap is refused before
+  // anything runs, and waits for nothing.
+  const release = op.rightPaneRead ? deps.rightPaneReads.acquire(conn.remoteId) : undefined;
+  if (release === null) {
+    await sendReply(conn, stream, deps, encodeErrorReply("busy, try again"));
     return;
   }
-  const delivered = await sendReply(conn, stream, deps, reply);
-  // From the stream's accept until the reply was written, or its write failed.
-  const tookMs = (deps.now ?? Date.now)() - acceptedAt;
-  if (!op.untimed && tookMs >= SLOW_ANSWER_MS) {
-    deps.log(`peer link: answered ${request.op} for ${peerName} (${from}) in ${(tookMs / 1000).toFixed(1)} s${delivered ? "" : "; writing the reply failed"}`);
-  }
-  if (delivered && answered) op.delivered?.(context);
+  // The slot is held until the reply is written or nothing is to be sent; a
+  // disconnect ends the read (it stops on `signal`) and so frees the slot.
+  try {
+    let reply: PeerReply;
+    let answered = false;
+    try {
+      reply = await op.answer(request, context);
+      answered = true;
+    } catch (err) {
+      const reason = op.errorReason(errorDetail(err));
+      const line = op.failureLine?.(reason, context, err);
+      if (line !== undefined) deps.log(line);
+      reply = op.errorReply?.(reason, err) ?? encodeErrorReply(reason);
+    }
+    // The lookup is bound to the connection's life, so once it closed this
+    // check fails too and nothing is written: an answer cut short by the
+    // disconnect, as a right-pane read stopped by `signal` is, sends nothing.
+    if (op.recheckPairing && await deps.peerName(conn.remoteId) === null) {
+      closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
+      return;
+    }
+    const delivered = await sendReply(conn, stream, deps, reply);
+    // From the stream's accept until the reply was written, or its write failed.
+    const tookMs = (deps.now ?? Date.now)() - acceptedAt;
+    if (!op.untimed && tookMs >= SLOW_ANSWER_MS) {
+      deps.log(`peer link: answered ${request.op} for ${peerName} (${from}) in ${(tookMs / 1000).toFixed(1)} s${delivered ? "" : "; writing the reply failed"}`);
+    }
+    if (delivered && answered) op.delivered?.(context);
+  } finally { release?.(); }
 }
 
 /**

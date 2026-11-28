@@ -109,7 +109,7 @@ import { detectAgentStates } from "../agents";
 import { acknowledgeQuestion, newAgent, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent } from "../ib-commands";
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { listRepos } from "../registry";
-import { PEER_ALPN, requestAgentDenials, requestAgentDiff, requestAgentDiffText, requestAgentLog, requestAgentPrompt, requestAgentStatus, requestNewAgent, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
+import { PEER_ALPN, requestAgentDenials, requestAgentDiff, requestAgentDiffText, requestAgentLog, requestAgentPrompt, requestAgentStatus, requestNewAgent, RightPaneReadSlots, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
 import { captureMarkedCoordinatorPane, sendTmuxEscape } from "../tmux-poller";
 import { classifyCoordinatorState, IB_COORDINATOR_SESSION } from "../coordinator";
 import { stripAnsi } from "../parse-state";
@@ -477,6 +477,8 @@ export class PeerService {
   /** The `ib peer attach` socket, from a successful bind until closeEndpoint. */
   private terminalRelay: Promise<TerminalRelay | null> | null = null;
   private readonly paneReaders = new Set<string>();
+  /** The right-pane reads running for every peer, across their connections (SPEC §20.4 "Agent right-pane reads"). */
+  private readonly rightPaneReads = new RightPaneReadSlots();
   /** Cancels the late-timer's next tick (startLateTimer); null while no endpoint is bound. */
   private cancelLateTimer: (() => void) | null = null;
   /** The accept loop's promise, for tests. */
@@ -1406,7 +1408,7 @@ export class PeerService {
           readWatchLog: this.deps.readWatchLog,
           transfers: this.transfers,
           terminal: this.deps.terminal,
-          paneReaders: this.paneReaders, headerReaders: this.headerReaders,
+          paneReaders: this.paneReaders, headerReaders: this.headerReaders, rightPaneReads: this.rightPaneReads,
           // Only a connection that passed the allowlist gets a path line and a path watch.
           trusted: () => this.logPath(conn, conn.remoteId().toString(), "accepted"),
           log: this.deps.log,

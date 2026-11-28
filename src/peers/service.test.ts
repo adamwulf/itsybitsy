@@ -963,6 +963,33 @@ describe("PeerService at boot", () => {
     }
   });
 
+  test("one ib watch counts a peer's right-pane reads across its connections: past 2 the read is refused with busy", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const held = gate<void>();
+    let started = 0;
+    // The first two reads run until `held` resolves; a third, if admitted, answers at once.
+    const { service, endpoint } = makeService({ readStatus: async () => {
+      if (++started <= 2) await held.promise;
+      return { text: "the status", cut: false };
+    } });
+    endpoint.connectImpl = () => new Promise(() => {}); // the poller's own dial to ID_REMOTE stays pending
+    await service.bootIfPaired();
+    const conns = [0, 1, 2].map(() => incomingFrom(endpoint, service.view().selfId!, PEER_ALPN));
+    const status = new TextEncoder().encode(JSON.stringify({ op: "agent-status", repo: "app", id: "worker" }));
+    const shown = (reply: Uint8Array | Error) => reply instanceof Error ? `Error: ${reply.message}` : new TextDecoder().decode(reply);
+    try {
+      const admitted = [rawRequest(conns[0]!, status), rawRequest(conns[1]!, status)];
+      await waitFor(() => started === 2, { message: "a read running on each of two connections" });
+      expect(shown(await rawRequest(conns[2]!, status))).toBe(JSON.stringify({ op: "error", reason: "busy, try again" }));
+      held.resolve();
+      expect((await Promise.all(admitted)).map(reply => JSON.parse(shown(reply)).op)).toEqual(["agent-status", "agent-status"]);
+      expect(started).toBe(2);
+    } finally {
+      for (const conn of conns) conn.close(PEER_CLOSE.done, "done");
+      await service.shutdown();
+    }
+  });
+
   test("dashboard lifecycle commands require the startup human decision before opening a stream", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop C" });
     const decision = gate<string | null>();

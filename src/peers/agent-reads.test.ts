@@ -25,7 +25,7 @@ import {
 import { irohAddonLoaderCtx } from "./iroh";
 import {
   PEER_CLOSE, PEER_MAX_REPLY_BYTES, PEER_TEXT_CUT_LINE, PeerErrorReply, requestAgentDenials, requestAgentDiffText,
-  requestAgentLog, requestAgentStatus, serveTrustedConnection, toRemoteAgents, type PeerResponderDeps,
+  requestAgentLog, requestAgentStatus, RightPaneReadSlots, serveTrustedConnection, toRemoteAgents, type PeerResponderDeps,
 } from "./peer-link";
 import { createFakeClock, createMemoryLink, type MemoryConnection } from "./test-pair-transport";
 
@@ -268,6 +268,37 @@ describe("DIFF and STATUS over real git repos", () => {
         expect(spawned).toHaveLength(2);
       } finally { await side.close(); }
     });
+
+  test("a DIFF read refused at the host deadline frees its slot: the peer's next read is admitted and runs git again", async () => {
+    const { spawn, spawned } = standIn("diff", ["sleep", "60"]);
+    // One slot, so a slot the refused read kept would refuse the next read as busy.
+    const slots = new RightPaneReadSlots(1, 1);
+    const side = serve({ ...boundedReaders({ deadlineMs: 300, maxBytes: PEER_MAX_REPLY_BYTES, spawn }), rightPaneReads: slots });
+    try {
+      const refused = { op: "error", reason: "Agent diff took longer than 0.3 s" };
+      expect(decode(await rawRequest(side.a, { op: "agent-diff-text", repo: "app", id: "worker" }))).toEqual(refused);
+      await waitFor(() => slots.size === 0, { message: "the slot released" });
+      expect(decode(await rawRequest(side.a, { op: "agent-diff-text", repo: "app", id: "worker" }))).toEqual(refused);
+      expect(spawned.map(cmd => cmd[3])).toEqual(["merge-base", "diff", "merge-base", "diff"]);
+    } finally { await side.close(); }
+  });
+
+  test("a read refused as busy runs no git", async () => {
+    const { spawn, spawned } = standIn("diff", ["sleep", "60"]);
+    const slots = new RightPaneReadSlots(1, 1);
+    const side = serve({ ...boundedReaders({ deadlineMs: 300, maxBytes: PEER_MAX_REPLY_BYTES, spawn }), rightPaneReads: slots });
+    const release = slots.acquire(ID_A)!;
+    try {
+      for (const op of ["agent-diff-text", "agent-status"]) {
+        expect(decode(await rawRequest(side.a, { op, repo: "app", id: "worker" }))).toEqual({ op: "error", reason: "busy, try again" });
+      }
+      await Bun.sleep(50);
+      expect(spawned).toEqual([]);
+    } finally {
+      release();
+      await side.close();
+    }
+  });
 
   test.each([["agent-diff-text", "diff"], ["agent-status", "log"]] as const)(
     "%s whose requester disconnects mid-read: git and its helper are stopped and gone, nothing more runs, and nothing is sent", async (op, sub) => {

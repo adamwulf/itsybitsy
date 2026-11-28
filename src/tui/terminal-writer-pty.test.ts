@@ -20,10 +20,13 @@ import { reapChild, waitFor } from "../test-utils";
  * The child runs pi-tui's TUI on WatchTerminal and the real output, wired as
  * launchDashboard wires them: the crash handlers first (their [exit] record
  * is the first "exit" listener), the terminal cleanup, the crash teardown,
- * the exit drain, and the crash text routed through the output when stderr
- * is the same terminal. It draws about 4 KB every 20 ms. TTY_CHECK_FINISH:
- * - `after-stall`: quit (the cleanup, then process.exit(0)) five frames after a stall ended;
- * - `during-stall`: quit as soon as a stall started;
+ * the exit drain (which clears the watch-running flag after it), the crash
+ * text routed through the output when stderr is the same terminal, and the
+ * flag set before tui.start(). watch.log is IB_WATCH_LOG_PATH in its temp
+ * dir. It draws about 4 KB every 20 ms. TTY_CHECK_FINISH:
+ * - `after-stall`: quit five frames after a stall ended: the cleanup, then
+ *   50 ms later (an async shutdown step) a logWarning and process.exit(0);
+ * - `during-stall`: quit the same way as soon as a stall started;
  * - `crash-during-stall`: as soon as a stall started, draw a line wider than
  *   the terminal: pi-tui's width exception stops the TUI and throws;
  * - `stop-and-linger`: after a few frames, stop drawing, write `IDLE-MARK`,
@@ -31,8 +34,10 @@ import { reapChild, waitFor } from "../test-utils";
  * Marks (one per line in TTY_CHECK_MARKS): `stall`, `tick <ms late>` for
  * each 100 ms timer tick during a stall, `stopped`, the first line of each
  * crash-handler record (`[crash] ...`, `[exit] ...`), `blocking` (logged
- * just before the drain's first blocking write), `failed ...`, and
- * `drained <Date.now()>` (an "exit" listener after the drain).
+ * just before the drain's first blocking write), `failed ...`,
+ * `drained <Date.now()>` and `flag during the drain <bool>` (an atExitDrain
+ * step, so they prove the drain ran), and `flag after the drain <bool>` (an
+ * "exit" listener after it).
  */
 const script = `
   import { appendFileSync } from "node:fs";
@@ -41,6 +46,7 @@ const script = `
   import { installTerminalCleanup } from ${JSON.stringify(`${import.meta.dir}/terminal-cleanup.ts`)};
   import { installExitDrain, openTerminalOutput, sameTerminalAsStdout } from ${JSON.stringify(`${import.meta.dir}/terminal-writer.ts`)};
   import { WatchTerminal } from ${JSON.stringify(`${import.meta.dir}/watch-terminal.ts`)};
+  import { isWatchRunning, logWarning, setWatchRunning } from ${JSON.stringify(`${import.meta.dir}/../watch-log.ts`)};
   const finishWhen = process.env.TTY_CHECK_FINISH;
   // Its own deadline: in a sandboxed agent the test cannot kill it.
   setTimeout(() => process.exit(97), 30000).unref();
@@ -61,7 +67,12 @@ const script = `
   crash.setRestoreTerminal(() => { stopTerminal(); output.writeControl("\\x1b[2J\\x1b[H"); });
   installExitDrain(output);
   if (output.kind === "tty" && sameTerminalAsStdout(2)) crash.setCrashOutput((text) => output.writeControl(text));
-  process.on("exit", () => mark("drained " + Date.now()));
+  // Through the drain itself, so the mark proves the drain ran.
+  output.atExitDrain(() => {
+    mark("drained " + Date.now());
+    mark("flag during the drain " + isWatchRunning());
+  });
+  process.on("exit", () => mark("flag after the drain " + isWatchRunning()));
   let frame = 0;
   let final = false;
   let tooWide = false;
@@ -72,6 +83,7 @@ const script = `
       ((final && i === 0 ? "FINAL " : "") + "frame=" + frame + " line=" + i + " ").padEnd(tooWide && i === 0 ? width + 5 : width - 1, "#")),
     invalidate() {},
   });
+  setWatchRunning(true);
   tui.start();
   let due = performance.now() + 100;
   const tick = () => {
@@ -127,7 +139,13 @@ const script = `
       stopTerminal();
       const result = { kind: output.kind, logs, redrawFrame, frames: frame };
       output.writeControl("\\r\\nRESULT " + JSON.stringify(result) + "\\r\\n");
-      process.exit(0);
+      // A later step of the shutdown warns, as a failed transfer cancel would.
+      // On stderr (this terminal, maybe not reading) it could block; it must
+      // go to watch.log.
+      setTimeout(() => {
+        logWarning("[tty-check] warning during the shutdown");
+        process.exit(0);
+      }, 50);
     });
   }
 `;
@@ -168,7 +186,7 @@ async function startChild(finish: Finish) {
   const child = Bun.spawn([process.execPath, "--eval", script], {
     cwd: import.meta.dir,
     // HOME: pi-tui's width exception writes ~/.pi/agent/pi-crash.log.
-    env: { ...process.env, HOME: dir, TTY_CHECK_FINISH: finish, TTY_CHECK_MARKS: marksPath },
+    env: { ...process.env, HOME: dir, IB_WATCH_LOG_PATH: join(dir, "watch.log"), TTY_CHECK_FINISH: finish, TTY_CHECK_MARKS: marksPath },
     terminal: {
       cols: 100,
       rows: 50,
@@ -180,6 +198,13 @@ async function startChild(finish: Finish) {
       return readFileSync(marksPath, "utf8").split("\n").filter(Boolean);
     } catch {
       return [];
+    }
+  };
+  const watchLog = (): string => {
+    try {
+      return readFileSync(join(dir, "watch.log"), "utf8");
+    } catch {
+      return "";
     }
   };
   const cleanup = async (): Promise<void> => {
@@ -204,6 +229,7 @@ async function startChild(finish: Finish) {
     child,
     screen: () => screen,
     marks,
+    watchLog,
     /**
      * Stop reading the pty until the marks satisfy `done` (a synchronous
      * wait: no event-loop turn reads the pty meanwhile). A generous deadline,
@@ -280,6 +306,13 @@ test("on a real pty, quitting while the reader is stopped records the exit first
     expect(at(marks, "[exit] ib watch exiting with code 0")).toBeLessThan(at(marks, "blocking"));
     const drained = marks.find((line) => line.startsWith("drained "));
     expect(Number(drained!.slice("drained ".length))).toBeGreaterThanOrEqual(resumedAt - 5);
+    // The warning raised during the shutdown went to watch.log, not to this
+    // terminal (where it would have blocked before [exit]). The flag was
+    // still set during the drain and clear after it.
+    expect(run.watchLog()).toContain("[tty-check] warning during the shutdown");
+    expect(run.screen()).not.toContain("[tty-check] warning during the shutdown");
+    expect(marks).toContain("flag during the drain true");
+    expect(marks).toContain("flag after the drain false");
     // Exactly one Kitty push and one pop reached the terminal, the pop after the stall.
     const afterStall = run.screen().slice(stalledAt);
     expect(count(run.screen(), "\x1b[>7u")).toBe(1);

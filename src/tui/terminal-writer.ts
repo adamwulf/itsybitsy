@@ -48,10 +48,12 @@
  * - logs one watch.log line when a stall starts and one when it ends, with
  *   its length and the frames dropped. Single EAGAINs are not logged.
  * - delivers the restores at exit. stop() and the quit path only queue them,
- *   so the shutdown (peers, Telegram, the coordinator release, the [crash]
- *   and [exit] records) never waits on the terminal. drainForExit(), from the
- *   last "exit" listener (installExitDrain), waits up to EXIT_FLUSH_MS for the
- *   queue without blocking. If the terminal still has not taken it, the
+ *   so the shutdown (peers, Telegram, the coordinator release) never waits on
+ *   a write to the terminal through this fd, and the [exit] record comes
+ *   before the exit drain. The early setRawMode restore and the stdout
+ *   fallback can still wait (WatchTerminal). drainForExit(), from the
+ *   listener installExitDrain adds after every terminal-writing "exit"
+ *   listener, waits up to EXIT_FLUSH_MS for the queue without blocking. If the terminal still has not taken it, the
  *   queued frames are dropped (one the terminal took part of is finished, so
  *   no sequence is cut) and the rest goes out with blocking writes on fd 1:
  *   the exit waits for the terminal, as it did before. A lost restore is
@@ -69,7 +71,7 @@
 
 import { closeSync, constants, fstatSync, openSync, readdirSync, statSync, writeSync } from "node:fs";
 import { isatty } from "node:tty";
-import { logToWatchLog } from "../watch-log";
+import { logToWatchLog, setWatchRunning } from "../watch-log";
 
 /** After the terminal last took bytes, retry on the next event-loop turn for this long. */
 export const SPIN_MS = 3;
@@ -431,18 +433,22 @@ function ignoreSignal(): void {
 }
 
 /**
- * Run `output.drainForExit()` as the process exits, from an "exit" listener.
- * Install it after every other "exit" listener (EventEmitter runs them in
- * order), so the [exit] record and the restores they write come first. In
- * `ib watch` the [crash] record and the quit's awaited shutdown come before
- * process.exit runs the listeners; a step the quit raced against a deadline
- * (the peer endpoint close and lock release) can still be in flight. The
- * listener ignores EXIT_DRAIN_SIGNALS before it drains.
+ * Run `output.drainForExit()` as the process exits, from an "exit" listener,
+ * then clear the watch-running flag (watch-log.ts): until the drain is done,
+ * stderr is a terminal that may not be reading, so warnings stay on
+ * watch.log. Install it after every "exit" listener that writes to the
+ * terminal (terminal-cleanup's, the dashboard's mouse-off one; EventEmitter
+ * runs them in order), so the [exit] record and those restores come first.
+ * In `ib watch` the [crash] record and the quit's awaited shutdown come
+ * before process.exit runs the listeners; a step the quit raced against a
+ * deadline (the peer endpoint close and lock release) can still be in
+ * flight. The listener ignores EXIT_DRAIN_SIGNALS before it drains.
  */
 export function installExitDrain(output: TerminalOutput, target: ExitDrainTarget = process): void {
   target.on("exit", () => {
     for (const signal of EXIT_DRAIN_SIGNALS) target.on(signal, ignoreSignal);
     output.drainForExit();
+    setWatchRunning(false);
   });
 }
 

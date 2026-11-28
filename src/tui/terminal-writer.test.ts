@@ -1,6 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { EventEmitter } from "node:events";
 import { statSync } from "node:fs";
+import { join } from "node:path";
+import { isWatchRunning, setWatchRunning } from "../watch-log";
 import {
   EXIT_FLUSH_MS,
   MAX_BACKLOG_BYTES,
@@ -342,6 +344,30 @@ describe("NonBlockingTerminalWriter exit drain", () => {
 });
 
 describe("installExitDrain", () => {
+  afterEach(() => setWatchRunning(false));
+
+  test("clears the watch-running flag only after the drain, so warnings stay on watch.log until then", () => {
+    const tty = new FakeTty();
+    const target = new EventEmitter();
+    installExitDrain(tty.writer, target);
+    const during: boolean[] = [];
+    tty.writer.atExitDrain(() => during.push(isWatchRunning()));
+    setWatchRunning(true);
+    tty.writer.writeControl("\x1b[?2004l");
+    target.emit("exit", 0);
+    expect(during).toEqual([true]);
+    expect(isWatchRunning()).toBe(false);
+  });
+
+  test("the dashboard never clears the watch-running flag itself; its exit drain does", async () => {
+    // An early reset in quitDashboard or the crash teardown would send a
+    // shutdown warning to stderr, this terminal, where it can block.
+    const source = await Bun.file(join(import.meta.dir, "dashboard.ts")).text();
+    expect(source).not.toContain("setWatchRunning(false)");
+    expect(source).toContain("setWatchRunning(true)");
+    expect(source).toContain("installExitDrain(terminalOutput)");
+  });
+
   test("a quit's writes never block; the drain runs last, after the [exit] record, with the exit signals ignored", () => {
     const tty = new FakeTty();
     const target = new EventEmitter();

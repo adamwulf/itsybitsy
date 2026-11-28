@@ -5142,14 +5142,13 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   process.on("exit", () => {
     terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
   });
-  // The exit drain: the only terminal write that may block, so the last
-  // terminal "exit" listener. It runs after the [exit] record
-  // (watch-crash.ts), terminal-cleanup's restores and the mouse-off above,
-  // all of them after the quit's shutdown or the [crash] record (SPEC §8.16).
+  // The exit drain: the only terminal write through the writer that may
+  // block, after every terminal "exit" listener. It runs after the [exit]
+  // record (watch-crash.ts), terminal-cleanup's restores and the mouse-off
+  // above, all of them after the quit's shutdown or the [crash] record, and
+  // only then clears the watch-running flag, so warnings stay on watch.log
+  // until the drain is done (SPEC §8.16). Nothing else here clears it.
   installExitDrain(terminalOutput);
-  // Only now may warnings go to stderr again: until the drain is done, stderr
-  // is a terminal that may not be reading (SPEC §8.16).
-  process.on("exit", () => setWatchRunning(false));
   // A crash's text goes to stderr. When stderr is this same terminal, queue
   // it behind the restores instead: a direct write could block before
   // [exit] or land inside a part-written escape sequence. bounce.sh tees

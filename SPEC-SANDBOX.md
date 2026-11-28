@@ -1143,6 +1143,12 @@ tmux-socket access from the requester.
   withdraws the request if the watchdog has not taken it. A spawn the watchdog
   already started may still complete after a timeout; this is accepted and the
   message says to check `ib list`.
+- **Worktree identification** — A sandbox may allow the agent checkout and its
+  Git worktree records while denying `realpath` on the registered repo root.
+  In that case a worktree caller can still reach its watchdog when its canonical
+  checkout matches the registered location, its agent record identifies it,
+  and Git's worktree pointer and backlink agree. The client can establish this
+  from disk even when the sandbox also denies process enumeration.
 - **Server** — `processSpawnRequests`, run by `runPerAgentWatchdog` every tick and
   on an `fs.watch` of the request directory, NOT awaited by the loop (a spawn
   takes seconds and must not stall state detection or the outbox drain), at most

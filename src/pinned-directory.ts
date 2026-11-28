@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, type BigIntStats } from "node:fs";
 import { lstat, mkdir, open, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -47,15 +47,22 @@ async function openBrokerDirectory(agentDir: string, name: string, create: boole
 export const openBrokerResults = (agentDir: string, create: boolean) => openBrokerDirectory(agentDir, "spawn-results", create);
 export const openBrokerRequests = (agentDir: string) => openBrokerDirectory(agentDir, "spawn-requests", false);
 
-/** Read a single-link regular file through its descriptor. The caller pins
+/** Open a single-link regular file through its descriptor. The caller pins
  * the parent for privileged reads. Nonblocking open also refuses FIFOs safely. */
-export async function readBoundedRegularFile(path: string, maxBytes: number, tail = false, reserve?: (bytes: number) => void) {
-  const file = await open(path, regularFileFlags);
+export async function withPinnedRegularFile<T>(path: string, use: (file: FileHandle, info: BigIntStats) => Promise<T>, append = false): Promise<T> {
+  const flags = append ? constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK : regularFileFlags;
+  const file = await open(path, flags, 0o600);
   try {
     const info = await file.stat({ bigint: true });
     const entry = await lstat(path, { bigint: true });
     if (!info.isFile() || info.nlink !== 1n || !entry.isFile() || entry.nlink !== 1n ||
         entry.dev !== info.dev || entry.ino !== info.ino) throw new Error("Expected the same single-link regular file");
+    return await use(file, info);
+  } finally { await file.close(); }
+}
+
+export async function readBoundedRegularFile(path: string, maxBytes: number, tail = false, reserve?: (bytes: number) => void) {
+  return withPinnedRegularFile(path, async (file, info) => {
     const size = Number(info.size);
     if (!Number.isSafeInteger(size) || (!tail && size > maxBytes)) throw new Error("File exceeds the read limit");
     const start = tail ? Math.max(0, size - maxBytes) : 0;
@@ -67,6 +74,7 @@ export async function readBoundedRegularFile(path: string, maxBytes: number, tai
       if (!bytesRead) break;
       offset += bytesRead;
     }
-    return { text: buffer.toString("utf8", 0, offset), truncated: start > 0, birthtimeMs: Number(info.birthtimeNs) / 1e6 };
-  } finally { await file.close(); }
+    return { text: buffer.toString("utf8", 0, offset), truncated: start > 0, size,
+      birthtimeMs: Number(info.birthtimeNs) / 1e6, mtimeMs: Number(info.mtimeNs) / 1e6 };
+  });
 }

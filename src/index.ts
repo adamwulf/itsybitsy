@@ -477,7 +477,7 @@ const COMMAND_HELP: Record<string, string> = {
   look:
     "Usage: ib look <agent-id> [--lines N] [--all] [--follow]\n" +
     "  Show an agent's live tmux pane contents.\n" +
-    "  --lines N       Capture the last N lines (default 100)\n" +
+    "  --lines N       Capture the last N lines (default 100, watchdog range 1..10000)\n" +
     "  --all           Capture up to 10000 lines (takes precedence over --lines)\n" +
     "  --follow        Follow output read-only (Ctrl+b d for tmux, Ctrl+C for watchdog snapshots)",
   status:
@@ -1663,10 +1663,14 @@ export async function main() {
       break;
     }
     case "diff": {
-      const repos = await listRepos();
       const statOnly = args.includes("--stat");
       const diffArgs = args.slice(1).filter((a) => a !== "--stat");
       let diffAgentId: string | undefined = diffArgs[0];
+      if (diffAgentId) {
+        const { routeReadThroughWatchdog } = await import("./read-broker");
+        const routed = await routeReadThroughWatchdog({ op: "diff", target: diffAgentId, stat: statOnly });
+        if (routed) await printAndExit(routed);
+      }
 
       // Auto-detect agent ID from CWD if not provided
       if (!diffAgentId) {
@@ -1678,7 +1682,7 @@ export async function main() {
       }
 
       if (diffAgentId) {
-        const agent = await requireAgent(diffAgentId, repos);
+        const agent = await requireAgent(diffAgentId, await listRepos());
         const { diffAgent } = await import("./ib-commands");
         await printAndExit(await diffAgent(agent, { stat: statOnly }));
       } else {
@@ -1689,8 +1693,12 @@ export async function main() {
       break;
     }
     case "status": {
-      const repos = await listRepos();
       let statusAgentId: string | undefined = args[1];
+      if (statusAgentId) {
+        const { routeReadThroughWatchdog } = await import("./read-broker");
+        const routed = await routeReadThroughWatchdog({ op: "status", target: statusAgentId });
+        if (routed) await printAndExit(routed);
+      }
 
       // Auto-detect agent ID from CWD if not provided
       if (!statusAgentId) {
@@ -1701,7 +1709,7 @@ export async function main() {
         }
       }
 
-      const agent = await requireAgent(statusAgentId, repos);
+      const agent = await requireAgent(statusAgentId, await listRepos());
       const { statusAgent } = await import("./ib-commands");
       await printAndExit(await statusAgent(agent));
       break;
@@ -1931,8 +1939,13 @@ export async function main() {
       break;
     }
     case "merge-check": {
-      const repos = await listRepos();
-      const agent = await requireAgent(args[1], repos);
+      const target = args[1];
+      if (target) {
+        const { routeReadThroughWatchdog } = await import("./read-broker");
+        const routed = await routeReadThroughWatchdog({ op: "merge-check", target });
+        if (routed) await printAndExit(routed);
+      }
+      const agent = await requireAgent(target, await listRepos());
       const { mergeCheckAgent } = await import("./ib-commands");
       await printAndExit(await mergeCheckAgent(agent));
       break;

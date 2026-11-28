@@ -72,7 +72,19 @@ describe("typed watchdog views", () => {
     const result = await withFixtureWatchdog(caller, deps, () => cli.run(["questions"], {
       cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
     }));
-    expect(result).toMatchObject({ exitCode: 0, stdout: "No pending questions\n", stderr: "" });
+    expect(result).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(result.stderr).toContain("Could not safely read questions");
+  });
+
+  test("oversized questions are reported as a read failure", async () => {
+    const repo = await cli.addRepo("own");
+    const caller = await cli.addAgent(repo, "caller");
+    await Bun.write(userQuestionsFile(repo), "x".repeat(4 * 1024 * 1024 + 1));
+    const result = await withFixtureWatchdog(caller, deps, () => cli.run(["questions"], {
+      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
+    }));
+    expect(result).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(result.stderr).toContain("File exceeds the read limit");
   });
 
   test("untrusted request fields are rejected before requester or target lookup", async () => {
@@ -95,7 +107,7 @@ describe("typed watchdog views", () => {
     const other = await cli.addRepo("other");
     const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
     await cli.addAgent(other, "manager", { nickname: "boss", tmux_session: "" });
-    await cli.addAgent(other, "child", { manager: "manager", tmux_session: "" });
+    await cli.addAgent(other, "child", { manager: "manager", tmux_session: "", claude_pid: "42", watchdog_pid: 42 });
     await cli.addAgent(other, "other-worker", { tmux_session: "" });
     const calls: string[][] = [];
     stateSpawnCtx.set(args => {
@@ -108,11 +120,11 @@ describe("typed watchdog views", () => {
       }));
       expect(result).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
       expect(JSON.parse(result.stdout)).toMatchObject({
-        agents: [{ id: "child", repo: "other" }],
-        orphans: { watchdog_processes: [{ pid: 42, command: "ib watchdog agent-orphan" }] },
+        agents: [{ id: "child", repo: "other", claude_pid: null, watchdog_pid: null, unexpected_children: [] }],
       });
+      expect(JSON.parse(result.stdout)).not.toHaveProperty("orphans");
       expect(JSON.parse(result.stdout)).not.toHaveProperty("cleanup_actions");
-      expect(calls).toEqual([["ps", "-o", "pid=,command=", "-A"]]);
+      expect(calls).toEqual([]);
       const cleanup = await cli.run(["state", "--cleanup", "--dry-run"], { cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd });
       expect(cleanup).toMatchObject({ exitCode: 0, stdout: "No repos registered. Use 'ib add <path>' to add one.\n" });
     } finally { stateSpawnCtx.reset(); }

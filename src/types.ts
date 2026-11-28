@@ -54,7 +54,7 @@ export type SpawnStdin = {
  */
 export type SpawnFn = (
   cmd: string[],
-  opts?: { stdout: "pipe"; stderr: "pipe"; env?: NodeJS.ProcessEnv; stdin?: "ignore" | "inherit" | "pipe" | null; detached?: boolean },
+  opts?: { stdout: "pipe"; stderr: "pipe"; cwd?: string; env?: NodeJS.ProcessEnv; stdin?: "ignore" | "inherit" | "pipe" | null; detached?: boolean },
 ) => SpawnResult;
 
 /** Injectable fetch function signature. */

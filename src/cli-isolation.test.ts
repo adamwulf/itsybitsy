@@ -1065,13 +1065,15 @@ describe("CLI routing cannot reach a live agent", () => {
       const brokeredList = sandboxed && (args[0] === "list" || args[0] === "ls");
       const brokeredLook = sandboxed && args[0] === "look";
       const brokeredView = sandboxed && ["info", "agents", "tree", "questions", "q", "state"].includes(args[0]!) && !args.includes("--cleanup");
+      const brokeredGit = sandboxed && ["diff", "status", "merge-check"].includes(args[0]!);
       if (brokeredLook) await Bun.write(join(peer.agentDir, "agent.log"), "fixture look output\n");
-      if (brokeredLook || brokeredView) setUserHome(cli.home);
-      const result = await (brokeredList || brokeredLook || brokeredView ? withFixtureWatchdog(caller, fakeWatchdogDeps(calls, repo), run) : run())
-        .finally(() => { if (brokeredLook || brokeredView) resetUserHome(); });
+      if (brokeredLook || brokeredView || brokeredGit) setUserHome(cli.home);
+      const result = await (brokeredList || brokeredLook || brokeredView || brokeredGit ? withFixtureWatchdog(caller, fakeWatchdogDeps(calls, repo), run) : run())
+        .finally(() => { if (brokeredLook || brokeredView || brokeredGit) resetUserHome(); });
       if (brokeredList) expect(calls.map(call => call.op)).toEqual(["listAgents"]);
       if (brokeredLook) expect(result).toMatchObject({ exitCode: 0, stdout: "fixture look output\n", violations: [] });
       if (brokeredView) expect(result).toMatchObject({ exitCode: 0, violations: [] });
+      if (brokeredGit) expect(result.stderr).toContain(`could not safely run 'ib ${args[0]}'`);
       expect(await snapshot(live.root)).toEqual(liveBefore);
       expect(result.context.home).toBe(cli.home);
     });

@@ -1,4 +1,4 @@
-import { realpath } from "node:fs/promises";
+import { lstat, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { verifyMetaAgainstSealStrict } from "./agent-seal";
 import { readAgentMeta, readBrokerTargetAgents, type Agent, type BrokerLookupBudget, type RepoReadInput } from "./agents";
@@ -54,12 +54,26 @@ async function registeredRepos(signal: AbortSignal) {
   const { repos } = await readRegistryStrict();
   if (repos.length > MAX_REPOS) throw new Error(`Agent lookup is limited to ${MAX_REPOS} registered repositories`);
   const resolved: typeof repos = [];
+  const aliases = new Map<string, string[]>();
   for (const repo of repos) {
     signal.throwIfAborted();
-    const path = await realpath(repo.path).catch(() => repo.path);
+    const path = await realpath(repo.path).catch(() => null);
+    if (!path || !await lstat(path).then(info => info.isDirectory()).catch(() => false)) continue;
     resolved.push({ ...repo, path });
+    if (path !== repo.path) {
+      const spellings = aliases.get(path) ?? [];
+      spellings.push(repo.path);
+      aliases.set(path, spellings);
+    }
   }
-  return resolved;
+  return { repos: resolved, aliases };
+}
+
+export async function readBrokerDirectoryIdentity(directory: string): Promise<string> {
+  return withPinnedDirectory(directory, false, async (_, handle) => {
+    const info = await handle.stat({ bigint: true });
+    return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+  });
 }
 
 export async function readBrokerRepoId(repoPath: string): Promise<string> {
@@ -112,7 +126,7 @@ export async function withReadBrokerLookup<T>(lifetime: AbortSignal | undefined,
 }
 
 export async function verifyReadBrokerContext(ctx: ReadBrokerContext, command: "look" | ReadBrokerOp, deps: SpawnServerDeps, signal: AbortSignal) {
-  const repos = await registeredRepos(signal);
+  const { repos, aliases } = await registeredRepos(signal);
   const repoPath = await realpath(ctx.repoPath);
   if (!repos.some(repo => repo.path === repoPath)) {
     return { ok: false as const, result: brokerFail(`Error: 'ib ${command}' requires a registered requester repository`) };
@@ -126,15 +140,21 @@ export async function verifyReadBrokerContext(ctx: ReadBrokerContext, command: "
   budget.check();
   if (!requester.ok) return requester;
   if (!requester.meta.worktree) return { ok: false as const, result: brokerFail(`Error: watchdog ${command} requests require a worktree agent`) };
-  const readTargets = (inputs: RepoReadInput[], includeArchived = false) => readBrokerTargetAgents(inputs, budget, includeArchived);
-  return { ok: true as const, repoPath, agentDir, repos, readTargets, budget };
+  const physicalRoots = new Set(repos.map(repo => repo.path));
+  const readTargets = (inputs: RepoReadInput[]) => {
+    budget.check();
+    if (inputs.some(input => !physicalRoots.has(input.path))) throw new Error("Refusing to read an unverified repository root");
+    return readBrokerTargetAgents(inputs, budget);
+  };
+  const launchAliases = (agent: Agent) => (aliases.get(agent.repoPath) ?? []).map(path => runtimeNames.agentDir(path, agent.id));
+  return { ok: true as const, repoPath, agentDir, repos, readTargets, budget, launchAliases };
 }
 
 export async function resolveReadBrokerTarget(context: Extract<Awaited<ReturnType<typeof verifyReadBrokerContext>>, { ok: true }>, target: string) {
-  const { agentDir, repos, readTargets, budget } = context;
+  const { repoPath, repos, readTargets, budget } = context;
   // The verified worktree supplies own-repository precedence even when the
   // CLI launched outside that worktree.
-  const resolved = await resolveAgentTarget(target, repos, join(agentDir, "repo"), "agent", false, false, readTargets);
+  const resolved = await resolveAgentTarget(target, repos, repoPath, "agent", false, false, readTargets);
   budget.check();
   if (resolved.agent && !repos.some(repo => repo.path === resolved.agent!.repoPath)) {
     return { agent: null, error: "Error: the target agent must be in a registered repository" };

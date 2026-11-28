@@ -588,13 +588,12 @@ function parseAgentOperation(raw: unknown): AgentOperation | undefined {
 /**
  * Read meta.transient.json for an agent. Returns null if missing or malformed.
  */
-export async function readAgentTransient(agentDir: string, broker?: BrokerLookupBudget): Promise<TransientState | null> {
+export async function readAgentTransient(agentDir: string, pinned = false): Promise<TransientState | null> {
   const path = join(agentDir, "meta.transient.json");
   try {
-    const data = broker
-      ? await withPinnedDirectory(agentDir, false, async dir =>
-        JSON.parse((await readBoundedRegularFile(join(dir, "meta.transient.json"), 64 * 1024, false, broker.reserve)).text))
-      : await Bun.file(path).json();
+    const file = Bun.file(path);
+    if (!pinned && !await file.exists()) return null;
+    const data = pinned ? JSON.parse((await readBoundedRegularFile(path, 64 * 1024)).text) : await file.json();
     if (
       !data ||
       typeof data !== "object" ||
@@ -831,7 +830,7 @@ async function claimStaleLifecycleLock(
       // affirmatively gone. An unreadable claim is unavailable evidence.
       let claim: any;
       try {
-        claim = await Bun.file(claimPath).json();
+        claim = JSON.parse((await readBoundedRegularFile(claimPath, 4096)).text);
       } catch {
         return null;
       }
@@ -965,21 +964,9 @@ interface LifecycleLockGeneration {
 async function readLifecycleLockGeneration(
   path: string,
 ): Promise<LifecycleLockGeneration | null> {
-  let mtimeMs: number;
-  let size: number;
-  try {
-    const info = await stat(path);
-    mtimeMs = info.mtimeMs;
-    size = info.size;
-  } catch {
-    return null;
-  }
-  let body: string;
-  try {
-    body = await Bun.file(path).text();
-  } catch {
-    return null;
-  }
+  const file = await readBoundedRegularFile(path, 4096).catch(() => null);
+  if (!file) return null;
+  const { mtimeMs, size, text: body } = file;
   let parsed: any = null;
   try {
     parsed = JSON.parse(body);
@@ -991,7 +978,7 @@ async function readLifecycleLockGeneration(
   const createdAtMs = Number(parsed?.created_at_ms);
   if (
     typeof token === "string" &&
-    token.length > 0 &&
+    /^[a-zA-Z0-9_.-]{1,128}$/.test(token) &&
     Number.isFinite(pid) &&
     pid > 0 &&
     Number.isFinite(createdAtMs)
@@ -1111,8 +1098,9 @@ async function reclaimStaleLifecycleLock(lockPath: string): Promise<boolean> {
 export async function acquireAgentLifecycleLock(
   agentDir: string,
   waitMs = 2_000,
+  lockBase = agentDir,
 ): Promise<AgentLifecycleLock | null> {
-  const lockPath = `${agentDir}.lifecycle.lock`;
+  const lockPath = `${lockBase}.lifecycle.lock`;
   const deadline = Date.now() + Math.max(0, waitMs);
   const token = randomUUID();
 
@@ -1139,7 +1127,7 @@ export async function acquireAgentLifecycleLock(
       return {
         release: async () => {
           try {
-            const current = await Bun.file(lockPath).json();
+            const current = JSON.parse((await readBoundedRegularFile(lockPath, 4096)).text);
             if (current?.token === token) await unlink(lockPath);
           } catch {
             // Best-effort. A missing/replaced lock is no longer ours.
@@ -1189,22 +1177,25 @@ export const acquireAgentLifecycleLockCtx = new InjectionContext<
 async function updateAgentTransientUnlocked(
   agentDir: string,
   fn: (cur: TransientState) => TransientState,
+  pinned = false,
 ): Promise<boolean> {
   const path = join(agentDir, "meta.transient.json");
   try {
     // Skip the mutator after teardown. If teardown races this check, writeFile
     // also requires the parent to exist when it opens the temporary file.
     await stat(agentDir);
-    const cur = (await readAgentTransient(agentDir)) ?? emptyTransient();
+    const cur = (await readAgentTransient(agentDir, pinned)) ?? emptyTransient();
     const next = fn(cur);
     // Per-process tmp name: multiple writers (the watchdog + a merge/resume op)
     // can run concurrently, and a shared ".tmp" lets their writes interleave
     // bytes into the same file before the rename publishes it. A pid-suffixed
     // tmp gives each writer its own scratch file so the atomic rename only ever
     // publishes complete content.
-    const tmpPath = `${path}.tmp.${process.pid}`;
-    await writeFile(tmpPath, JSON.stringify(next, null, 2));
-    await rename(tmpPath, path);
+    const tmpPath = `${path}.tmp.${process.pid}.${randomUUID()}`;
+    try {
+      await writeFile(tmpPath, JSON.stringify(next, null, 2), { flag: "wx", mode: 0o600 });
+      await rename(tmpPath, path);
+    } finally { await unlink(tmpPath).catch(() => {}); }
     return true;
   } catch {
     /* best-effort — ENOENT-safe, mirrors writeAgentTransient */
@@ -1215,8 +1206,9 @@ async function updateAgentTransientUnlocked(
 export async function updateAgentTransient(
   agentDir: string,
   fn: (cur: TransientState) => TransientState,
+  lockBase?: string,
 ): Promise<void> {
-  const lock = await acquireAgentLifecycleLock(agentDir);
+  const lock = await acquireAgentLifecycleLock(agentDir, undefined, lockBase);
   if (!lock) {
     // Dropping this write is not free: clearAgentOperation routes through
     // here, so a lock timeout leaves a stale operation marker behind and the
@@ -1232,7 +1224,7 @@ export async function updateAgentTransient(
     return;
   }
   try {
-    await updateAgentTransientUnlocked(agentDir, fn);
+    await updateAgentTransientUnlocked(agentDir, fn, lockBase !== undefined);
   } finally {
     await lock.release();
   }
@@ -1249,16 +1241,17 @@ export type ClaimAgentOperationResult =
 export async function claimAgentOperation(
   agentDir: string,
   kind: AgentOperationKind,
+  lockBase?: string,
 ): Promise<ClaimAgentOperationResult> {
   try {
     await stat(agentDir);
   } catch {
     return { ok: false, reason: "missing" };
   }
-  const lock = await acquireAgentLifecycleLock(agentDir);
+  const lock = await acquireAgentLifecycleLock(agentDir, undefined, lockBase);
   if (!lock) return { ok: false, reason: "busy" };
   try {
-    const current = await readAgentTransient(agentDir);
+    const current = await readAgentTransient(agentDir, lockBase !== undefined);
     const op = current?.operation;
     if (op && op.pid > 0 && isPidAliveCtx.fn(op.pid)) {
       const tooOld = nowMsCtx.fn() - op.started_at_ms > OP_STUCK_TIMEOUT_MS;
@@ -1272,6 +1265,7 @@ export async function claimAgentOperation(
     const wrote = await updateAgentTransientUnlocked(
       agentDir,
       (cur) => ({ ...cur, operation: next }),
+      lockBase !== undefined,
     );
     return wrote ? { ok: true } : { ok: false, reason: "busy" };
   } finally {
@@ -1302,9 +1296,9 @@ export async function setAgentOperation(agentDir: string, op: AgentOperation): P
  * By clearing only when the marker is still ours, A's late clear no-ops and B's
  * marker survives. When the marker isn't ours, return `cur` unchanged.
  */
-export async function clearAgentOperation(agentDir: string): Promise<void> {
+export async function clearAgentOperation(agentDir: string, lockBase?: string): Promise<void> {
   await updateAgentTransient(agentDir, (cur) =>
-    cur.operation?.pid === process.pid ? { ...cur, operation: null } : cur,
+    cur.operation?.pid === process.pid ? { ...cur, operation: null } : cur, lockBase,
   );
 }
 
@@ -1834,6 +1828,7 @@ export async function readAgentMeta(agentDir: string, pinned = false, budget?: B
     if (typeof data.worker !== "boolean") data.worker = false;
     if (typeof data.model !== "string") data.model = "unknown";
     if (typeof data.claude_pid !== "string") data.claude_pid = "";
+    if (pinned && !["creating", "running", "waiting", "complete", "stopped"].includes(data.state)) delete data.state;
     if (data.claude_pid_epoch !== undefined && typeof data.claude_pid_epoch !== "number") {
       delete data.claude_pid_epoch;
     }
@@ -3009,12 +3004,11 @@ export async function readAgentsOfRepos(
 
 /** Metadata and spawn markers only, read through no-follow, bounded files
  * for privileged target resolution. As for ordinary look, active agents only. */
-export async function readBrokerTargetAgents(repos: RepoReadInput[], budget?: BrokerLookupBudget, includeArchived = false): Promise<{ agents: Agent[]; errors: AgentReadError[] }> {
+export async function readBrokerTargetAgents(repos: RepoReadInput[], budget?: BrokerLookupBudget): Promise<{ agents: Agent[]; errors: AgentReadError[] }> {
   const results: ReadAgentsResult[] = [];
   for (const repo of repos) {
     budget?.check();
     results.push(await readAgentsFromDir(runtimeNames.agentsDir(repo.path), repo.path, repo.name, false, repo.registryName ?? repo.name, true, budget));
-    if (includeArchived) results.push(await readAgentsFromDir(runtimeNames.archiveDir(repo.path), repo.path, repo.name, true, repo.registryName ?? repo.name, true, budget));
   }
   return { agents: results.flatMap(r => r.agents), errors: results.flatMap(r => r.errors) };
 }
@@ -4120,7 +4114,7 @@ export async function detectAgentStates(
   const primeNow = Date.now();
   const pidsToPrime: number[] = [];
   const primeSeen = new Set<number>();
-  for (const agent of active) {
+  for (const agent of opts.broker ? [] : active) {
     const claudePid = parseInt(agent.meta.claude_pid, 10);
     if (!Number.isFinite(claudePid) || claudePid <= 0) continue;
     if (primeSeen.has(claudePid)) continue;
@@ -4170,7 +4164,9 @@ export async function detectAgentStates(
       // the gate a stuck merge would resolve to `stopped` and stuck-detection
       // would never fire. The freshness-gated compacting/rate-limited
       // fast-path further down reuses this same `transient` (no second read).
-      const transient = await readAgentTransient(agentDir, opts.broker?.budget);
+      // The broker never interprets stored PIDs as process identities. Use
+      // its verified pane observation rather than an agent-writable heartbeat.
+      const transient = opts.broker ? null : await readAgentTransient(agentDir);
       opts.broker?.budget.check();
 
       // Op-branch: an in-flight long-running op (merge-check/merge/restart)
@@ -4228,7 +4224,7 @@ export async function detectAgentStates(
         observedTransient: transient,
       };
       if (
-        claudePid > 0 &&
+        !opts.broker && claudePid > 0 &&
         !isPidAliveSinceCtx.fn(claudePid, agent.meta.claude_pid_epoch) &&
         !isRecentlyCreated(agent.meta.created_epoch) &&
         (

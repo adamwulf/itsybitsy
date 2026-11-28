@@ -304,8 +304,9 @@ type AcquireOpResult = { ok: true } | { ok: false; stderr: string };
 async function acquireAgentOperation(
   agentDir: string,
   kind: AgentOperationKind,
+  lockBase?: string,
 ): Promise<AcquireOpResult> {
-  const claim = await claimAgentOperation(agentDir, kind);
+  const claim = await claimAgentOperation(agentDir, kind, lockBase);
   if (!claim.ok) {
     if (claim.reason === "missing") {
       return {
@@ -3471,14 +3472,19 @@ export async function renameAgent(agent: Agent, nickname: string | null): Promis
  * 4. Check agent branch exists
  * 5. Run checkRebaseConflicts for conflict detection
  */
-export async function mergeCheckAgent(agent: Agent): Promise<IbCommandResult> {
-  const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
-  const worktreePath = join(agentDir, "repo");
+export async function mergeCheckAgent(agent: Agent, options?: {
+  run: DiffStatusRunner;
+  operationFiles: { directory: string; lockBase: string };
+}): Promise<IbCommandResult> {
+  const worktreePath = runtimeNames.agentWorktree(agent.repoPath, agent.id);
+  const agentDir = options?.operationFiles.directory ?? runtimeNames.agentDir(agent.repoPath, agent.id);
+  const lockBase = options?.operationFiles.lockBase;
+  const run = options?.run ?? ((cmd: string[]) => mergeSpawnCtx.run(cmd));
   const branchName = `agent/${agent.id}`;
 
   // Long-running-op guard: refuse if another op (check/merge/restart) is in
   // flight with a live holder; reclaim on a dead holder. Cleared in `finally`.
-  const acquired = await acquireAgentOperation(agentDir, "merge_check");
+  const acquired = await acquireAgentOperation(agentDir, "merge_check", lockBase);
   if (!acquired.ok) {
     return { ok: false, exitCode: 1, stdout: "", stderr: acquired.stderr };
   }
@@ -3487,11 +3493,11 @@ export async function mergeCheckAgent(agent: Agent): Promise<IbCommandResult> {
     // 1. Check worktree exists + no uncommitted changes
     const worktreeCheck = await timed("merge-check", "worktree-check", async () => {
       try {
-        await readdir(worktreePath);
+        if (!options) await readdir(worktreePath);
       } catch {
         return { ok: false as const, stderr: `Agent '${agent.id}' has no worktree` };
       }
-      const worktreeStatus = await mergeSpawnCtx.run(["git", "-C", worktreePath, "status", "--porcelain"]);
+      const worktreeStatus = await run(["git", "-C", worktreePath, "status", "--porcelain"]);
       if (worktreeStatus.exitCode === 0 && worktreeStatus.stdout.trim()) {
         return { ok: false as const, stderr: `Agent '${agent.id}' has uncommitted changes` };
       }
@@ -3503,11 +3509,11 @@ export async function mergeCheckAgent(agent: Agent): Promise<IbCommandResult> {
 
     // 2. Check main + agent branches exist
     const branchCheck = await timed("merge-check", "branch-resolve", async () => {
-      const mainRef = await mergeSpawnCtx.run(["git", "-C", agent.repoPath, "show-ref", "--verify", "refs/heads/main"]);
+      const mainRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", "refs/heads/main"]);
       if (mainRef.exitCode !== 0) {
         return { ok: false as const, stderr: "Main branch not found" };
       }
-      const branchRef = await mergeSpawnCtx.run(["git", "-C", agent.repoPath, "show-ref", "--verify", `refs/heads/${branchName}`]);
+      const branchRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", `refs/heads/${branchName}`]);
       if (branchRef.exitCode !== 0) {
         return { ok: false as const, stderr: `Branch '${branchName}' does not exist` };
       }
@@ -3519,17 +3525,17 @@ export async function mergeCheckAgent(agent: Agent): Promise<IbCommandResult> {
 
     // 3. Pre-rebase conflict check
     const conflictResult = await timed("merge-check", "conflict-detect", () =>
-      checkRebaseConflicts(agent.repoPath, "main", branchName)
+      checkRebaseConflicts(agent.repoPath, "main", branchName, run)
     );
     if (!conflictResult.ok) {
       const message = describeConflictCheckFailure(conflictResult, branchName, "main");
-      await logAgent(agentDir, `Merge check: pre-rebase conflict check failed:\n${message}`);
+      await logAgent(agentDir, `Merge check: pre-rebase conflict check failed:\n${message}`, !!options);
       return { ok: false, exitCode: 1, stdout: "", stderr: message };
     }
 
     // 4. Count commits
     const commitCount = await timed("merge-check", "commit-count", () =>
-      countCommitsAhead(agent.repoPath, "main", branchName)
+      countCommitsAhead(agent.repoPath, "main", branchName, run)
     );
 
     return {
@@ -3538,7 +3544,7 @@ export async function mergeCheckAgent(agent: Agent): Promise<IbCommandResult> {
       stderr: "",
     };
   } finally {
-    await clearAgentOperation(agentDir);
+    await clearAgentOperation(agentDir, lockBase);
   }
 }
 
@@ -3608,9 +3614,10 @@ interface ConflictCheckFailure {
 async function checkRebaseConflicts(
   repoPath: string,
   targetBranch: string,
-  sourceBranch: string
+  sourceBranch: string,
+  run: DiffStatusRunner = cmd => mergeSpawnCtx.run(cmd),
 ): Promise<{ ok: true } | ConflictCheckFailure> {
-  const git = (args: string[]) => mergeSpawnCtx.run(["git", "-C", repoPath, ...args]);
+  const git = (args: string[]) => run(["git", "-C", repoPath, ...args]);
   const failed = (
     step: ConflictCheckFailure["step"],
     args: string[],
@@ -3691,8 +3698,9 @@ function describeConflictCheckFailure(failure: ConflictCheckFailure, sourceBranc
  * merge-check and the merge (with or without `--keep`) so both count the same
  * way.
  */
-async function countCommitsAhead(repoPath: string, targetBranch: string, sourceBranch: string): Promise<number> {
-  const logResult = await mergeSpawnCtx.run(["git", "-C", repoPath, "log", `${targetBranch}..${sourceBranch}`, "--oneline"]);
+async function countCommitsAhead(repoPath: string, targetBranch: string, sourceBranch: string,
+  run: DiffStatusRunner = cmd => mergeSpawnCtx.run(cmd)): Promise<number> {
+  const logResult = await run(["git", "-C", repoPath, "log", `${targetBranch}..${sourceBranch}`, "--oneline"]);
   const lines = logResult.stdout.trim();
   return lines ? lines.split("\n").length : 0;
 }

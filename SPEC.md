@@ -1339,6 +1339,11 @@ After retires, merges and nukes, the system scans for orphaned Claude and `bun t
 4. `bun test` rule, for a `bun test` candidate the claude rule did not kill: if the CWD directory no longer exists, anywhere on disk → orphan (`reason=bun-test-cwd-deleted`). A CWD path that exists but is not the same directory (a different inode than the one lsof reports, as for an agent re-created under the same name, or not a directory at all) counts as no longer existing (`reason=bun-test-cwd-replaced`). Any other failure to stat the path leaves the process alone.
 5. Kill orphans through `terminateProcess` (`label=lifecycle-orphan`): SIGTERM → wait 2s → SIGKILL, since a process spinning in native code may ignore SIGTERM
 
+Once retirement teardown succeeds, `ib retire` reports the agent closed and
+exits successfully. If the subsequent orphan scan fails, for example because
+the sandbox denies `ps`, the command reports a warning and continues the
+team departure notifications and retirement logging.
+
 > [^note] **TypeScript only:** the `bun test` rule. Two `bun test` runs an agent started outlived its teardown and spun at ~98% CPU for days in its deleted worktree; the claude-only listing never saw them.
 
 **Periodic scan in `ib watch`.** [^note] **TypeScript only.** `ib watch` also runs the scan once 5 s after startup (a short buffer so it does not compete with the rest of startup) and then once an hour (`startOrphanScanTimer`, `src/orphan-scan-timer.ts`, started at the end of `startDashboard`), so an orphan no teardown scan saw does not live until the next one. The scan is process-wide, so it runs once per tick, not once per repo. It runs from a timer, never from render; a scan still running when the next is due is skipped; each scan writes one `[orphan-scan] <startup|hourly> scan killed N orphan(s)` line to watch.log, and a failure is logged as `[orphan-scan] ... scan failed: <message>` and never thrown. Both timers are unref'd, so they never keep the process alive, and quitting `ib watch` clears them.

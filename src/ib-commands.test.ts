@@ -132,6 +132,7 @@ import {
 import { sealPath, readSealRecord, computeSealInputs, computeSealRecord, verifyMetaAgainstSeal, writeSealRecordDirect } from "./agent-seal";
 import {
   spawnCtx as lifecycleSpawnCtx,
+  orphanScanSpawnCtx,
   setSandboxProxyKillForTesting,
   resetSandboxProxyKillForTesting,
   isRunningAsAgent,
@@ -18108,7 +18109,7 @@ describe("teams: teardown leave-notices (retire / merge / nuke)", () => {
     }
   });
 
-  test("retireAgent fires a per-agent leave notice to survivors, stamped to the departed id", async () => {
+  test.each([false, true])("retireAgent sends its leave notice even when the process table is unavailable (%s)", async scanDenied => {
     const { createTeam, addMember, getTeam } = await import("./teams");
     const { readOutbox } = await import("./outbox");
     const { readChannel } = await import("./team-channel");
@@ -18119,8 +18120,14 @@ describe("teams: teardown leave-notices (retire / merge / nuke)", () => {
     await addMember("backend", "agent-leaver");
     resetReadAgentMetaCache();
 
-    const res = await retireAgent(agentOf("agent-leaver"));
+    if (scanDenied) orphanScanSpawnCtx.set(() => {
+      throw Object.assign(new Error("spawn ps: Operation not permitted"), { code: "EPERM" });
+    });
+    const res = await retireAgent(agentOf("agent-leaver")).finally(() => orphanScanSpawnCtx.reset());
     expect(res.ok).toBe(true);
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout).toBe("Closed agent: agent-leaver");
+    if (scanDenied) expect(res.stderr).toContain("Warning: could not scan for orphaned processes after retirement: spawn ps: Operation not permitted");
 
     // The departed id is pruned from the roster.
     const team = await getTeam("backend");

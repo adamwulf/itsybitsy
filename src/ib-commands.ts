@@ -563,9 +563,14 @@ export async function retireAgent(agent: Agent): Promise<IbCommandResult> {
     };
   }
   const { prunedTeams } = teardown;
+  const warnings = [...teardown.warnings];
 
-  // Scan for orphaned Claude and `bun test` processes
-  await scanAndKillOrphans();
+  // Teardown has committed. An unavailable process table is a cleanup
+  // warning and must not prevent the departure notices or success result.
+  try { await scanAndKillOrphans(); }
+  catch (err) {
+    warnings.push(`Warning: could not scan for orphaned processes after retirement: ${err instanceof Error ? err.message : String(err)}`);
+  }
 
   // retire = single-agent departure → per-agent leave notice to surviving
   // teammates, `fromAgent` = the departed id (§16.5). Best-effort.
@@ -576,7 +581,7 @@ export async function retireAgent(agent: Agent): Promise<IbCommandResult> {
     `tmux=${tmuxSession || "<none>"} pid=${agent.meta.claude_pid || "<none>"}`
   );
 
-  return { ok: true, exitCode: 0, stdout: `Closed agent: ${agent.id}`, stderr: teardown.warnings.join("\n") };
+  return { ok: true, exitCode: 0, stdout: `Closed agent: ${agent.id}`, stderr: warnings.join("\n") };
 }
 
 /** Spawn context for git/tmux operations performed while reconstructing an agent. */

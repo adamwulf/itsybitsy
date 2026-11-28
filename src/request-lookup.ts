@@ -3,7 +3,9 @@
 export function requestLookup<T>(read: () => Promise<T>, diagnostic: (err: unknown) => void) {
   let flight: Promise<T | undefined> | undefined;
   return async (budgetMs: number, signal?: AbortSignal): Promise<T | undefined> => {
-    if (signal?.aborted) return;
+    // An expired poll leaves any existing lookup for the final check. Starting
+    // one here could make that check reuse a miss from before publication.
+    if (signal?.aborted || budgetMs <= 0) return;
     const pending = flight ??= read().catch(err => { diagnostic(err); return undefined; });
     const interrupted = Symbol();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -12,7 +14,7 @@ export function requestLookup<T>(read: () => Promise<T>, diagnostic: (err: unkno
     signal?.addEventListener("abort", abort, { once: true });
     try {
       if (signal?.aborted) return;
-      timer = setTimeout(abort, Math.max(0, budgetMs));
+      timer = setTimeout(abort, budgetMs);
       const result = await Promise.race([pending, end.promise]);
       if (result === interrupted) return;
       flight = undefined;

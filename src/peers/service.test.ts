@@ -1026,7 +1026,8 @@ describe("PeerService at boot", () => {
       expect(shown(await rawRequest(conn, encode({ op: "agent-status", repo: "app", id: "worker" })))).toBe(JSON.stringify({ op: "error", reason: "busy, try again" }));
       held.resolve();
       expect((await Promise.all(probes)).map(reply => JSON.parse(shown(reply)))).toEqual([{ op: "agent-probe", ...PROBE }, { op: "agent-probe", ...PROBE }]);
-      expect(asked).toEqual([["app", "worker"], ["app", "other"]]);
+      // Both probes reached the reader; two concurrent requests can arrive in either order.
+      expect([...asked].sort()).toEqual([["app", "other"], ["app", "worker"]]);
     } finally {
       conn.close(PEER_CLOSE.done, "done");
       await service.shutdown();

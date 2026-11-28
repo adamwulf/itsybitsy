@@ -120,6 +120,7 @@ sandbox:
     # Terminal programs allocate PTYs and signal their process groups during interrupt and shutdown.
     - (allow pseudo-tty)
     - (allow signal (require-all (require-any (target children) (target same-sandbox)) (require-any (signal-number 2) (signal-number 9) (signal-number 15))))
+    - (allow signal (require-all (target children) (signal-number 1)))
     # Xcode workspace detection
     - (allow mach-lookup (global-name "com.apple.lsd.mapdb"))
     # iOS Simulator tests and Instruments profiling

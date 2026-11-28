@@ -3,11 +3,12 @@
  * the three tail logs and DENIALS, read through the PeerService requests
  * (SPEC §20.4) in the shapes the local loaders take (pane-manager.ts
  * PaneReader). The loaders are the local ones; only this reader knows the
- * agent is on another machine. INITIAL PROMPT's reads (RemotePrompt) go
- * through the same per-agent queue.
+ * agent is on another machine. INITIAL PROMPT's reads (RemotePrompt) and the
+ * info panel's probes (RemoteInfoProbe) go through the same per-agent queue.
  */
 
 import type { LogWindow } from "../agents";
+import type { AgentProbe } from "../agent-probe";
 import type { PeerLogFile, PeerLogWindow } from "../peers/agent-reads";
 import { cleanRemoteText, PeerBusyReply } from "../peers/peer-link";
 import { PaneReadSkipped, type PaneMode, type PaneReader, type TailLogMode } from "./pane-manager";
@@ -15,14 +16,22 @@ import type { PeersDialogService } from "./peers-dialog";
 import type { RemotePromptTarget } from "./remote-prompt";
 
 /** The peer service requests a remote reader makes. */
-export type RemotePaneReads = Pick<PeersDialogService, "fetchAgentDiffText" | "fetchAgentStatus" | "fetchAgentLog" | "fetchAgentDenials" | "fetchAgentPrompt">;
+export type RemotePaneReads = Pick<PeersDialogService, "fetchAgentDiffText" | "fetchAgentStatus" | "fetchAgentLog" | "fetchAgentDenials" | "fetchAgentPrompt" | "fetchAgentProbe">;
+
+/** What the info panel's probe (`agent-probe`, its lights and Git Status) serves: the panel, not a right-pane mode. */
+export const INFO_PANEL = "INFO PANEL";
+
+/** What a request serves: a right-pane mode, or the info panel. */
+export type RemoteReadServes = PaneMode | typeof INFO_PANEL;
 
 /**
- * Whether a request for the agent with dashboard key `key`, serving `mode`,
- * may start now: that agent is selected and current, the right pane shows
- * `mode`, no dialog is open and the expanded tree is not showing.
+ * Whether a request for the agent with dashboard key `key`, serving
+ * `serves`, may start now. For a right-pane mode: that agent is selected and
+ * current, the right pane shows the mode, no dialog is open and the expanded
+ * tree is not showing. For the info panel: that agent is selected and
+ * current, no dialog is open and the sidebar draws the info panel.
  */
-export type RemoteReadStartCheck = (key: string, mode: PaneMode) => boolean;
+export type RemoteReadStartCheck = (key: string, serves: RemoteReadServes) => boolean;
 
 /** The `agent-log` op's file for each tail-log mode. */
 const PEER_LOG_FILE: Readonly<Record<TailLogMode, PeerLogFile>> = {
@@ -54,8 +63,8 @@ function logWindow(window: PeerLogWindow): LogWindow {
 /**
  * Hands out remote agents' readers. Each agent's requests run one at a time:
  * a read that arrives while another for the same agent is outstanding waits
- * for it to settle. Each request serves one mode and checks `canStart` as it
- * starts, also after waiting: one it stops is not sent and rejects with
+ * for it to settle. Each request serves one mode, or the info panel, and
+ * checks `canStart` as it starts, also after waiting: one it stops is not sent and rejects with
  * {@link PaneReadSkipped}, and one the agent's machine refused as busy
  * rejects with {@link PaneReadBusy}. Any other failure is rethrown as a
  * plain `Error` carrying the reason, cleaned like other peer text, so the
@@ -101,11 +110,18 @@ export class RemotePaneReaders {
     return this.run(key, "INITIAL PROMPT", (service) => service.fetchAgentPrompt(peerId, repo, id));
   }
 
-  private run<T>(key: string, mode: PaneMode, read: (service: RemotePaneReads) => Promise<T>): Promise<T> {
+  /** `target`'s lights and Git Status for the info panel (RemoteInfoProbe's read), in its agent's queue. */
+  probe(target: RemotePromptTarget): Promise<AgentProbe> {
+    const { key, peerId, repo, id } = target;
+    return this.run(key, INFO_PANEL, (service) => service.fetchAgentProbe(peerId, repo, id));
+  }
+
+  private run<T>(key: string, serves: RemoteReadServes, read: (service: RemotePaneReads) => Promise<T>): Promise<T> {
     const start = () => {
       // Checked here, as the request starts: one that waited in the queue, or
-      // follows its loader's size read, reads nothing for a mode hidden since.
-      if (!this.canStart(key, mode)) throw new PaneReadSkipped();
+      // follows its loader's size read, reads nothing for a mode (or an info
+      // panel) hidden since.
+      if (!this.canStart(key, serves)) throw new PaneReadSkipped();
       const service = this.service();
       if (!service) throw new Error("Remote reads are unavailable");
       return read(service);

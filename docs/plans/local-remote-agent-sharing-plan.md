@@ -400,7 +400,13 @@ These gaps came up while phases ran. Each is outside its phase's scope, so it is
 - **`O` and `S` share the slots but not the agent's read queue (Phase 10).** Like `o`, they are not in the per-agent queue that orders a remote agent's right-pane reads and probe (`S` is a pending command, `O` is not). While one runs, that agent's next read or probe can get `busy, try again` and is skipped as such a refusal is; a snapshot sent while two reads of the same machine run can be refused the same way, and pressing `S` again works.
 - **The `@` jump lists remote agents only (Phase 10).** Remote-only repo headers and peer coordinators are not in its list, since the plan named agents; select them with `j`/`k`.
 - **A remote snapshot note over the request cap is lost (Phase 10).** The note dialog closes on submit, as locally, and a note whose request is over 4,096 bytes is refused before anything is sent (`Note save error: Note too long: its request is over 4096 bytes`), so its text is gone.
-- **What a remote snapshot still holds the event loop for (Phase 10 review round 1).** The snapshot's processing is paced (Fixed above), but a few stretches stay single: state detection on one 8 MiB line (about 30 ms), garbage-collection pauses, and a borderless-table line hundreds of thousands of columns wide (about 140 ms, which no CLI renders, since Codex sizes its tables to the 1000-column window).
+- **What a remote snapshot still holds the event loop for (Phase 10 review rounds 1 and 2).** The snapshot's processing is paced (Fixed above) between lines, table rows and slices of long lines, but some units are processed whole:
+  - state detection, about 30 ms on one 8 MiB line;
+  - one grapheme, however many combining marks it has: about 100–175 ms for "a" plus four million marks (round 2);
+  - a table's structure scan, one pass per row: about 140 ms for a borderless-table line hundreds of thousands of columns wide, and about 245 ms for a 7 MB borderless table (round 2);
+  - garbage-collection pauses.
+
+  Such content comes from the host's own agent's pane, not from the peer, which can only ask for a snapshot of what is there; the host's own live pane pays the same cost wrapping it. Round 2 declined splitting these units, and SPEC §20.4 "Remote snapshots" states the limit.
 - **A file-system call that hangs holds the snapshot's slot (Phase 10 review round 1).** The staged writes cannot block on a FIFO, but a file-system call that hangs for another reason holds its right-pane slot until it returns.
 - **A snapshot publish can stop partway (Phase 10 review round 1).** The renames start only after the final pairing and cancellation check, and a stop no longer interrupts them. A rename that fails after that check (a directory created at a file's path between the check and the rename) leaves the files renamed before it in place.
 

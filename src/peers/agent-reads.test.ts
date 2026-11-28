@@ -22,6 +22,7 @@ import { gitStatusSpawnCtx, probeWorktreeGitStatus } from "../git-status";
 import { diffAgent, diffStatusSpawnCtx, statusAgent } from "../ib-commands";
 import { agentWorktree } from "../runtime-names";
 import { resolvePathsConfig, type PathsConfig } from "../sandbox";
+import { isSandboxedProcess } from "../sandbox-detect";
 import { makeAgent, waitFor } from "../test-utils";
 import { runCmd, type SpawnFn, type SpawnResult } from "../types";
 import {
@@ -832,18 +833,19 @@ describe("agent-probe over real git repos", () => {
     }
   });
 
-  test("a real ps through the probe reads this process's start as the local read does", async () => {
+  test("the real probe agrees with the local start-time reader, including when ps is unavailable", async () => {
     processStartEpochSecondsCtx.reset();
-    const start = processStartEpochSecondsCtx.fn(process.pid)!;
-    expect(start).not.toBeNull();
+    const start = processStartEpochSecondsCtx.fn(process.pid);
+    if (start === null) expect(isSandboxedProcess()).toBe(true);
     const self = (epoch: number) => {
       const a = withCli(clean);
       Object.assign(a.meta, { claude_pid: String(process.pid), claude_pid_epoch: epoch });
       return a;
     };
-    for (const [epoch, cli] of [[start, true], [start + 3600, false]] as const) {
+    const epoch = start ?? EPOCH;
+    for (const [recorded, cli] of [[epoch, true], [epoch + 3600, start === null]] as const) {
       resetProcessStartEpochSecondsCache();
-      expect((await readAgentProbe([self(epoch)], () => live, "app", "clean", { bounds: BOUNDS })).lights.cli).toBe(cli);
+      expect((await readAgentProbe([self(recorded)], () => live, "app", "clean", { bounds: BOUNDS })).lights.cli).toBe(cli);
       expect(readCachedProcessStart(process.pid)).toBeUndefined();
     }
   });

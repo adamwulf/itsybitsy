@@ -99,6 +99,26 @@ export function mockFetch(data: unknown, ok = true, status = 200): FetchLike {
 }
 
 /**
+ * End a test's child process: SIGKILL it, then wait up to `ms` for it to
+ * exit. A sandboxed agent may not send signals (kill fails with EPERM), so a
+ * child a test spawns should also end on its own (its own exit deadline, or
+ * EOF on a pipe or pty it reads); this never waits past `ms` either way.
+ */
+export async function reapChild(child: { kill(signal?: NodeJS.Signals): void; exited: Promise<unknown> }, ms = 2_000): Promise<void> {
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    /* EPERM in a sandbox: the child ends on its own */
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([child.exited, new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Poll `condition` until it returns true, then resolve. Throws if it never
  * becomes true within `timeoutMs`.
  *

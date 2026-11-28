@@ -106,7 +106,7 @@ describe("NonBlockingTerminalWriter", () => {
     expect(tty.writer.isStalled).toBe(false);
     tty.advance(STALL_AFTER_MS);
     expect(tty.writer.isStalled).toBe(true);
-    expect(tty.logs).toEqual(["terminal: stopped reading (21 B unwritten for 0.5 s); dropping frames until it reads again"]);
+    expect(tty.logs).toEqual(["terminal: output backlog of 21 B (not drained for 0.5 s); dropping frames until it drains"]);
     const queued = tty.writer.pendingBytes;
     // While stalled, frames are dropped instead of queued: the queue stays bounded.
     for (let i = 0; i < 1000; i++) tty.writer.writeFrame(`stale frame ${i} `.repeat(20));
@@ -125,7 +125,7 @@ describe("NonBlockingTerminalWriter", () => {
     expect(tty.writer.isStalled).toBe(false);
     expect(redraws).toBe(1);
     expect(tty.logs).toHaveLength(2);
-    expect(tty.logs[1]).toBe("terminal: reading again after 60.7 s; dropped 1000 frame writes (310.4 KB), full redraw");
+    expect(tty.logs[1]).toBe("terminal: output backlog drained after 60.7 s; dropped 1000 frame writes (310.4 KB), full redraw");
     // Back to normal: the next frame (the full redraw) is written at once.
     tty.writer.writeFrame("full redraw");
     expect(tty.text.endsWith("full redraw")).toBe(true);
@@ -146,7 +146,7 @@ describe("NonBlockingTerminalWriter", () => {
     tty.advance(STALLED_RETRY_MS);
     expect(tty.text).toBe("only frame");
     expect(redraws).toBe(0);
-    expect(tty.logs[1]).toBe("terminal: reading again after 0.6 s; dropped 0 frame writes (0 B)");
+    expect(tty.logs[1]).toBe("terminal: output backlog drained after 0.6 s; dropped 0 frame writes (0 B)");
   });
 
   test("a backlog over the cap is a stall at once", () => {
@@ -154,10 +154,26 @@ describe("NonBlockingTerminalWriter", () => {
     tty.room = 0;
     tty.writer.writeFrame("x".repeat(MAX_BACKLOG_BYTES + 1));
     expect(tty.writer.isStalled).toBe(true);
-    expect(tty.logs).toHaveLength(1);
-    expect(tty.logs[0]).toContain("1.0 MB unwritten for 0.0 s");
+    expect(tty.logs).toEqual(["terminal: output backlog of 1.0 MB (over the 1.0 MB cap after 0.0 s); dropping frames until it drains"]);
     tty.writer.writeFrame("dropped");
     expect(tty.writer.pendingBytes).toBe(MAX_BACKLOG_BYTES + 1);
+  });
+
+  test("a terminal that keeps taking bytes but never empties the queue is a stall too", () => {
+    const tty = new FakeTty();
+    // A slow reader: 1 KB a 10 ms retry, while 4 KB frames come every 20 ms.
+    for (let t = 0; t < 2 * STALL_AFTER_MS && !tty.writer.isStalled; t += 20) {
+      tty.writer.writeFrame("f".repeat(4096));
+      for (let i = 0; i < 2; i++) {
+        tty.room = 1024;
+        tty.advance(RETRY_MS);
+      }
+    }
+    // Bytes kept moving the whole time, but the queue never emptied.
+    expect(tty.received.length).toBeGreaterThan(20);
+    expect(tty.writer.isStalled).toBe(true);
+    expect(tty.logs).toHaveLength(1);
+    expect(tty.logs[0]).toMatch(/^terminal: output backlog of \d+\.\d KB \(not drained for 0\.5 s\); dropping frames until it drains$/);
   });
 });
 
@@ -209,7 +225,7 @@ describe("NonBlockingTerminalWriter exit drain", () => {
     expect(tty.writer.pendingBytes).toBe(0);
     expect(tty.pendingTimers).toBe(0);
     expect(tty.logs).toEqual([
-      "terminal: still not reading after the exit wait; dropped 10 B of queued frames, blocking until it takes the remaining 13 B",
+      "terminal: output still backlogged after the exit wait; dropped 10 B of queued frames, blocking until it takes the remaining 13 B",
       "terminal: it took the remaining 13 B after 8.0 s",
     ]);
     // Every later write blocks too, with no new wait; a frame is dropped.
@@ -232,7 +248,7 @@ describe("NonBlockingTerminalWriter exit drain", () => {
     expect(tty.blockingCalls).toEqual([]);
     expect(tty.text).toBe("");
     expect(tty.logs).toEqual([
-      "terminal: still not reading after the exit wait; dropped 15 B of queued frames, nothing else to write",
+      "terminal: output still backlogged after the exit wait; dropped 15 B of queued frames, nothing else to write",
     ]);
     // A restore written after that still blocks until the terminal takes it.
     tty.writer.writeControl("\x1b[<u");

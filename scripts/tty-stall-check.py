@@ -124,7 +124,7 @@ def main() -> int:
         if results["maxLateMs"] > MAX_LATE_MS:
             print(f"FAIL: the 1 s timer ran {results['maxLateMs']} ms late (limit {MAX_LATE_MS} ms)")
             return 1
-        if resumed_at is None and any("stopped reading" in event["event"] for event in results["events"]):
+        if resumed_at is None and any(event["event"].startswith("terminal: output backlog of") for event in results["events"]):
             print("FAIL: the writer saw a stall while the reader kept reading")
             return 1
         if marker < 0:
@@ -142,7 +142,7 @@ def main() -> int:
         # The blocking path never drops a frame, so there is no redraw to look for.
         print(f"final frame on screen: {final.group(1).decode() if final else 'MISSING'} of {results['frames']}")
         return 0 if final else 1
-    if any(event["event"].startswith("terminal: still not reading after the exit wait") for event in results["events"]):
+    if any(event["event"].startswith("terminal: output still backlogged after the exit wait") for event in results["events"]):
         # The renderer finished while the reader was stopped: the exit wait ran
         # out, frames were dropped, and the restores waited for the reader.
         if marker < resume_offset:

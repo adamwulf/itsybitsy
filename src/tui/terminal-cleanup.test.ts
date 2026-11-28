@@ -1,13 +1,37 @@
 import { expect, test } from "bun:test";
-import { waitFor } from "../test-utils";
+import { isSandboxedProcess } from "../sandbox-detect";
+import { reapChild, waitFor } from "../test-utils";
+
+/**
+ * A sandboxed agent may not send signals: kill() fails with EPERM. Tests
+ * that signal their child skip there, and every child also exits on its own
+ * after CHILD_DEADLINE, so no test can leave one running when kill fails.
+ */
+const canSignal = !isSandboxedProcess();
+const CHILD_DEADLINE = `setTimeout(() => process.exit(97), 20000).unref();`;
+
+/** Resolve when the child exits; fail, rather than hang, past `ms`. */
+async function exitWithin(child: { exited: Promise<number> }, ms: number, what: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      child.exited,
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`the child did not exit within ${ms} ms (${what})`)), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 for (const termination of ["SIGTERM", "SIGHUP", "SIGINT", "normal", "graceful"] as const) {
-  test(`late Kitty negotiation and ${termination} cleanup use the real WatchTerminal`, async () => {
+  const signals = termination !== "normal" && termination !== "graceful";
+  test.skipIf(signals && !canSignal)(`late Kitty negotiation and ${termination} cleanup use the real WatchTerminal`, async () => {
     // A subprocess isolates WatchTerminal's real stdin listeners, signal
     // handlers, raw-mode setup, and global Kitty state from the test runner.
     // Wired as launchDashboard wires it; stdout is a pipe here, so the output
     // is the process.stdout fallback (terminal-writer.ts).
     const script = `
+      ${CHILD_DEADLINE}
       import { installExitDrain, openTerminalOutput } from ${JSON.stringify(`${import.meta.dir}/terminal-writer.ts`)};
       import { WatchTerminal } from ${JSON.stringify(`${import.meta.dir}/watch-terminal.ts`)};
       import { TypePickerKeyboard } from ${JSON.stringify(`${import.meta.dir}/type-picker-keyboard.ts`)};
@@ -58,7 +82,7 @@ for (const termination of ["SIGTERM", "SIGHUP", "SIGINT", "normal", "graceful"] 
       } else {
         child.kill(termination);
       }
-      await child.exited;
+      await exitWithin(child, 5_000, `after ${termination}`);
       await readOutput;
       expect(output.match(/\x1b\[<u/g)).toHaveLength(1);
       expect(output.match(/\x1b\[=24;3u/g)).toHaveLength(1);
@@ -67,8 +91,7 @@ for (const termination of ["SIGTERM", "SIGHUP", "SIGINT", "normal", "graceful"] 
       expect(output).toContain("\x1b[=24;3u\x1b[?2004l\x1b[<u\x1b[?25h");
       expect(await new Response(child.stderr).text()).toBe("");
     } finally {
-      child.kill();
-      await child.exited;
+      await reapChild(child);
     }
   });
 }
@@ -80,10 +103,11 @@ for (const termination of ["SIGTERM", "SIGHUP", "SIGINT", "normal", "graceful"] 
  * terminal mode), not by a bare default kill.
  */
 for (const [signal, code] of [["SIGTERM", 143], ["SIGHUP", 129], ["SIGINT", null]] as const) {
-  test(code === null
+  test.skipIf(!canSignal)(code === null
     ? "after the cleanup ran, SIGINT is left to the caller (the dashboard ignores it while it shuts down)"
     : `after the cleanup ran, ${signal} still exits through the exit listeners (code ${code})`, async () => {
     const script = `
+      ${CHILD_DEADLINE}
       import { installTerminalCleanup } from ${JSON.stringify(`${import.meta.dir}/terminal-cleanup.ts`)};
       const cleanup = installTerminalCleanup(() => process.stdout.write("STOPPED;"));
       process.on("exit", (code) => process.stdout.write("EXIT " + code + ";"));
@@ -104,7 +128,7 @@ for (const [signal, code] of [["SIGTERM", 143], ["SIGHUP", 129], ["SIGINT", null
     try {
       await waitFor(() => output.includes("CLEANED;"), { message: "the cleanup" });
       child.kill(signal);
-      await Promise.race([child.exited, Bun.sleep(5_000).then(() => { throw new Error(`no exit 5 s after ${signal}`); })]);
+      await exitWithin(child, 5_000, `after ${signal}`);
       await readOutput;
       if (code === null) {
         expect(child.signalCode).toBe("SIGINT");
@@ -116,8 +140,7 @@ for (const [signal, code] of [["SIGTERM", 143], ["SIGHUP", 129], ["SIGINT", null
         expect(output).toBe(`STOPPED;CLEANED;EXIT ${code};`);
       }
     } finally {
-      child.kill("SIGKILL");
-      await child.exited;
+      await reapChild(child);
     }
   });
 }

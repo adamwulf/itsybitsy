@@ -321,7 +321,7 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
     });
     this.queuedBytes -= framesDropped;
     const remaining = this.queuedBytes;
-    const head = `terminal: still not reading after the exit wait; dropped ${size(framesDropped)} of queued frames`;
+    const head = `terminal: output still backlogged after the exit wait; dropped ${size(framesDropped)} of queued frames`;
     if (remaining === 0) {
       this.deps.log(`${head}, nothing else to write`);
       return;
@@ -373,18 +373,23 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
       this.droppedWrites = 0;
       this.droppedBytes = 0;
       this.deps.log(
-        `terminal: reading again after ${seconds(now - since)}; dropped ${dropped} frame writes (${size(droppedBytes)})`
+        `terminal: output backlog drained after ${seconds(now - since)}; dropped ${dropped} frame writes (${size(droppedBytes)})`
         + (dropped > 0 ? ", full redraw" : ""),
       );
       if (dropped > 0) this.redrawHandler?.();
       return;
     }
     if (this.backlogSince === null) this.backlogSince = now;
-    if (!this.stalled && (now - this.backlogSince >= STALL_AFTER_MS || this.queuedBytes > MAX_BACKLOG_BYTES)) {
+    // Two triggers: the queue has not emptied for STALL_AFTER_MS (a terminal
+    // that stopped reading, or one that reads slower than ib watch draws:
+    // bytes may still be moving), or it holds over MAX_BACKLOG_BYTES, at once.
+    const age = now - this.backlogSince;
+    const trigger = this.queuedBytes > MAX_BACKLOG_BYTES
+      ? `over the ${size(MAX_BACKLOG_BYTES)} cap after ${seconds(age)}`
+      : age >= STALL_AFTER_MS ? `not drained for ${seconds(age)}` : null;
+    if (!this.stalled && trigger !== null) {
       this.stalled = true;
-      this.deps.log(
-        `terminal: stopped reading (${size(this.queuedBytes)} unwritten for ${seconds(now - this.backlogSince)}); dropping frames until it reads again`,
-      );
+      this.deps.log(`terminal: output backlog of ${size(this.queuedBytes)} (${trigger}); dropping frames until it drains`);
     }
     // Rescheduled after every attempt, so a slow timer left from a stuck
     // moment never delays a terminal that is taking bytes again.

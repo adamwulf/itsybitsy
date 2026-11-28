@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { waitFor } from "../test-utils";
+import { isSandboxedProcess } from "../sandbox-detect";
+import { reapChild, waitFor } from "../test-utils";
 
 /**
  * The writer on a real pty, with no Python: Bun.spawn's `terminal` option
@@ -40,15 +41,17 @@ const script = `
   import { installExitDrain, openTerminalOutput, sameTerminalAsStdout } from ${JSON.stringify(`${import.meta.dir}/terminal-writer.ts`)};
   import { WatchTerminal } from ${JSON.stringify(`${import.meta.dir}/watch-terminal.ts`)};
   const finishWhen = process.env.TTY_CHECK_FINISH;
+  // Its own deadline: in a sandboxed agent the test cannot kill it.
+  setTimeout(() => process.exit(97), 30000).unref();
   const mark = (text) => appendFileSync(process.env.TTY_CHECK_MARKS, text + "\\n");
   const crash = installWatchCrashHandlers({ log: (entry) => mark(entry.split("\\n")[0]) });
   const logs = [];
   let inStall = false;
   const output = openTerminalOutput({ log: (line) => {
     logs.push(line);
-    if (line.startsWith("terminal: stopped reading")) { inStall = true; mark("stall"); }
-    if (line.startsWith("terminal: reading again")) inStall = false;
-    if (line.startsWith("terminal: still not reading after the exit wait")) mark("blocking");
+    if (line.startsWith("terminal: output backlog of")) { inStall = true; mark("stall"); }
+    if (line.startsWith("terminal: output backlog drained")) inStall = false;
+    if (line.startsWith("terminal: output still backlogged after the exit wait")) mark("blocking");
     if (line.startsWith("terminal: writing to the terminal failed")) mark("failed " + line);
   } });
   const terminal = new WatchTerminal(output);
@@ -79,14 +82,20 @@ const script = `
   let tickTimer = setTimeout(tick, 100);
   const render = setInterval(() => { frame += 1; tui.requestRender(); }, 20);
   let lastFrame = -1;
+  let idleSince = null;
   const check = setInterval(() => {
     if (finishWhen === "stop-and-linger") {
-      if (frame >= 5) {
-        clearInterval(check);
-        clearInterval(render);
-        stopTerminal();
-        mark("stopped");
-      }
+      // Not before the Kitty negotiation is done: the parent answers the
+      // query, then waits for the push. Then stop drawing, and stop the TUI
+      // once nothing has been queued for 200 ms (the reader has caught up):
+      // the case where stop() restores cooked mode at once.
+      if (!terminal.kittyProtocolActive || frame < 5) return;
+      if (idleSince === null) { clearInterval(render); idleSince = performance.now(); }
+      if (output.backlogged) { idleSince = performance.now(); return; }
+      if (performance.now() - idleSince < 200) return;
+      clearInterval(check);
+      stopTerminal();
+      mark("stopped backlogged=" + output.backlogged);
       return;
     }
     if (finishWhen === "crash-during-stall") {
@@ -96,7 +105,7 @@ const script = `
     if (finishWhen === "during-stall") {
       if (inStall) finish();
     } else {
-      if (lastFrame < 0 && logs.some((line) => line.startsWith("terminal: reading again"))) lastFrame = frame + 5;
+      if (lastFrame < 0 && logs.some((line) => line.startsWith("terminal: output backlog drained"))) lastFrame = frame + 5;
       if (lastFrame >= 0 && frame >= lastFrame) finish();
     }
   }, 20);
@@ -169,12 +178,12 @@ async function startChild(finish: Finish) {
     }
   };
   const cleanup = async (): Promise<void> => {
-    // Bun keeps a pty's fds open until GC unless it is closed. SIGKILL: the
-    // child ignores SIGTERM and SIGHUP while it drains, so a child stuck
-    // there would outlive a plain kill.
+    // Closing the pty hangs the child up without a signal from us (Bun also
+    // keeps a pty's fds open until GC unless it is closed). Then SIGKILL,
+    // which a sandboxed agent may not send; the child's own deadline covers
+    // that. SIGKILL rather than SIGTERM: the child ignores SIGTERM while it drains.
     if (child.terminal && !child.terminal.closed) child.terminal.close();
-    child.kill("SIGKILL");
-    await child.exited;
+    await reapChild(child);
     rmSync(dir, { recursive: true, force: true });
   };
   try {
@@ -229,8 +238,8 @@ test("on a real pty, a reader that stops does not hold the event loop, and one f
     const result = await run.result();
     const afterStall = run.screen().slice(stalledAt);
     expect(result.kind).toBe("tty");
-    expect(result.logs.filter((line) => line.startsWith("terminal: stopped reading"))).toHaveLength(1);
-    const ends = result.logs.filter((line) => line.startsWith("terminal: reading again"));
+    expect(result.logs.filter((line) => line.startsWith("terminal: output backlog of"))).toHaveLength(1);
+    const ends = result.logs.filter((line) => line.startsWith("terminal: output backlog drained"));
     expect(ends).toHaveLength(1);
     expect(ends[0]).toEndWith(", full redraw");
     // After the stall: the queued bytes, then one full redraw (a cleared
@@ -338,10 +347,13 @@ test("on a real pty, closing the window during the exit's blocking write fails i
   }
 }, 40_000);
 
-test("on a real pty, stopping with nothing backlogged gives cooked mode back at once, and a SIGTERM during the shutdown still runs the exit drain", async () => {
+// It sends SIGTERM, which a sandboxed agent may not do.
+test.skipIf(isSandboxedProcess())("on a real pty, stopping with nothing backlogged gives cooked mode back at once, and a SIGTERM during the shutdown still runs the exit drain", async () => {
   const run = await startChild("stop-and-linger");
   try {
     await waitFor(() => has(run.marks(), "stopped"), { message: "the child's stop" });
+    // The case under test: the restores went straight out.
+    expect(run.marks()).toContain("stopped backlogged=false");
     // Cooked mode: the tty echoes what is typed, though nothing reads it.
     run.child.terminal!.write("echo-check");
     await waitFor(() => run.screen().includes("echo-check"), { message: "the echo of typed input" });

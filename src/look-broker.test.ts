@@ -90,7 +90,7 @@ describe("ib look watchdog broker", () => {
     await Bun.write(repoIdFile(other), `${repoId}\n`);
     await cli.addAgent(other, "worker", { nickname: "alias", tmux_session: session });
     await cli.addAgent(other, "next", { tmux_session: tmuxSessionName(repoId, "next") });
-    tmux(index => `snapshot ${index}\n`);
+    tmux(index => index === 1 ? "first\nshared\nshared\n\n" : "shared\nshared\nsecond\n\n");
     let snapshots = 0;
 
     const result = await withFixtureWatchdog(caller, {
@@ -106,11 +106,28 @@ describe("ib look watchdog broker", () => {
     }));
 
     expect(result).toMatchObject({
-      exitCode: 1, stdout: "snapshot 1\nsnapshot 2\n", violations: [],
+      exitCode: 1, stdout: "first\nshared\nshared\n\nsecond\n", violations: [],
       stderr: "Error: the look address now resolves to a different agent\n",
     });
     const capture = ["tmux", "capture-pane", "-t", `=${session}:`, "-p", "-J", "-S", "-5", "-E", "-"];
     expect(captures).toEqual([capture, capture]);
+  });
+
+  test("an established coordinator with a dotted ID is reachable and retains its exact log", async () => {
+    const caller = await cli.addAgent(await cli.addRepo("own"), "caller");
+    const other = await cli.addRepo("legacy.site");
+    const coordinator = await cli.addAgent(other, "legacy.site", {
+      agentType: REPO_COORDINATOR_TYPE,
+      worktree: false,
+      tmux_session: tmuxSessionName(repoId, "legacy_site"),
+    });
+    await Bun.write(repoIdFile(other), `${repoId}\n`);
+    await Bun.write(join(coordinator.agentDir, "agent.log"), "coordinator log\n");
+    const result = await withFixtureWatchdog(caller, requester, () => cli.run(["look", "@legacy.site"], {
+      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
+    }));
+    expect(result).toMatchObject({ exitCode: 0, stdout: "coordinator log\n", stderr: "" });
+    expect(captures).toEqual([]);
   });
 
   test("follow stops on SIGINT", async () => {

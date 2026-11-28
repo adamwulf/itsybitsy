@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import { basename, join } from "node:path";
 import { readAgentMeta, readBrokerTargetAgents } from "./agents";
+import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import type { IbCommandResult } from "./ib-commands";
 import { resolveReadBrokerCaller } from "./list-broker";
-import { stripAnsi } from "./parse-state";
+import { stripAnsi, stripTrailingBlanks } from "./parse-state";
 import { runBoundedGitRead } from "./peers/agent-reads";
 import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
 import { listRepos } from "./registry";
@@ -13,7 +14,7 @@ import { resolveAgentTarget } from "./resolve-target";
 import * as runtimeNames from "./runtime-names";
 import { brokerFail, SPAWN_CLIENT_TIMEOUT_MS, submitWatchdogRequest, verifyBrokerRequester, type SpawnServerDeps } from "./spawn-broker";
 import { spawnCtx, tmuxCaptureCommand } from "./tmux-poller";
-import { isValidAgentId, isValidTmuxSession } from "./validation";
+import { isValidAgentId, isValidPeerSenderIdSegment, isValidTmuxSession } from "./validation";
 
 const MAX_LINES = 10_000;
 const MAX_TARGET_CHARS = 256;
@@ -92,9 +93,11 @@ export async function routeLookThroughWatchdog(options: LookOptions): Promise<Ib
       if (result.stderr && result.stderr !== previousWarning) console.error(result.stderr);
       previousWarning = result.stderr;
       if (snapshot.output !== previous) {
-        const output = snapshot.output;
-        previous = output;
-        await new Promise<void>((resolve, reject) => process.stdout.write(output, err => err ? reject(err) : resolve()));
+        const output = process.stdout.isTTY
+          ? `\x1b[H\x1b[J${tailLines(snapshot.output, process.stdout.rows || 24).replace(/\n$/, "")}`
+          : followDelta(previous, snapshot.output);
+        previous = snapshot.output;
+        if (output) await new Promise<void>((resolve, reject) => process.stdout.write(output, err => err ? reject(err) : resolve()));
       }
       if (!controller.signal.aborted) await Bun.sleep(FOLLOW_INTERVAL_MS);
     }
@@ -118,12 +121,29 @@ function cleanOutput(text: string): string {
   return stripAnsi(text).replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/g, "");
 }
 
-function logTail(text: string, lines: number): string {
-  if (!text.trim()) return "agent.log is empty\n";
+function tailLines(text: string, lines: number): string {
   let start = text.endsWith("\n") ? text.length - 1 : text.length;
   for (let i = 0; i < lines && start >= 0; i++) start = start === 0 ? -1 : text.lastIndexOf("\n", start - 1);
-  const output = text.slice(start + 1);
-  return output.endsWith("\n") ? output : output + "\n";
+  return text.slice(start + 1);
+}
+
+/** Match the next snapshot's longest leading run of lines that was already at
+ * the end of the last snapshot. A prefix table keeps repeated lines linear. */
+function followDelta(previous: string | undefined, next: string): string {
+  if (previous === undefined) return next;
+  const nextLines = stripTrailingBlanks(next.split("\n"));
+  const failure = new Uint32Array(nextLines.length);
+  for (let i = 1, matched = 0; i < nextLines.length; i++) {
+    while (matched && nextLines[i] !== nextLines[matched]) matched = failure[matched - 1]!;
+    if (nextLines[i] === nextLines[matched]) matched++;
+    failure[i] = matched;
+  }
+  let overlap = 0;
+  for (const line of stripTrailingBlanks(previous.split("\n"))) {
+    while (overlap && line !== nextLines[overlap]) overlap = failure[overlap - 1]!;
+    if (line === nextLines[overlap]) overlap++;
+  }
+  return overlap < nextLines.length ? `${nextLines.slice(overlap).join("\n")}\n` : "";
 }
 
 async function readLog(agentDir: string, lines: number): Promise<{ stdout: string; stderr: string }> {
@@ -131,8 +151,10 @@ async function readLog(agentDir: string, lines: number): Promise<{ stdout: strin
     return await withPinnedDirectory(agentDir, false, async dir => {
       const { text, truncated } = await readBoundedRegularFile(join(dir, "agent.log"), MAX_LOG_BYTES, true);
       const firstBreak = truncated ? text.indexOf("\n") : -1;
+      const content = cleanOutput(firstBreak < 0 ? text : text.slice(firstBreak + 1));
+      const output = content.trim() ? tailLines(content, lines) : "agent.log is empty";
       return {
-        stdout: logTail(cleanOutput(firstBreak < 0 ? text : text.slice(firstBreak + 1)), lines),
+        stdout: output.endsWith("\n") ? output : `${output}\n`,
         stderr: truncated ? `Warning: agent.log snapshot limited to the last ${MAX_LOG_BYTES} bytes` : "",
       };
     });
@@ -166,7 +188,9 @@ export async function handleLookRequest(
     "agent", false, false, readBrokerTargetAgents);
   if (!agent) return brokerFail(error ?? `Agent not found: ${request.target}`);
   const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
-  if (agent.archived || !isValidAgentId(agent.id) || (agent.storageDir && agent.storageDir !== agentDir)) {
+  const legacyCoordinator = agent.meta.worktree === false && agent.meta.agentType === REPO_COORDINATOR_TYPE &&
+    isValidPeerSenderIdSegment(agent.id);
+  if (agent.archived || (!isValidAgentId(agent.id) && !legacyCoordinator) || (agent.storageDir && agent.storageDir !== agentDir)) {
     return brokerFail("Error: cannot verify the resolved agent directory");
   }
   const repoPath = canonicalRepoPath(agent.repoPath);

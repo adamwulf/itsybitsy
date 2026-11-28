@@ -775,7 +775,7 @@ export function requestAgentPrompt(conn: PairConnection, repo: string, id: strin
     refusal: cleanRemoteText,
     malformed: "malformed agent-prompt reply",
     busy: true,
-  }),{ setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Agent prompt request timed out")] });
+  }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Agent prompt request timed out")] });
 }
 
 /** DIFF and STATUS run git on the other side. */
@@ -790,7 +790,7 @@ function requestAgentText(conn: PairConnection, op: "agent-diff-text" | "agent-s
     refusal: cleanRemoteText,
     malformed: `malformed ${op} reply`,
     busy: true,
-  }),{ setTimer, timeout: [AGENT_TEXT_TIMEOUT_MS, new Error(timedOut)] });
+  }), { setTimer, timeout: [AGENT_TEXT_TIMEOUT_MS, new Error(timedOut)] });
 }
 
 /** The agent's DIFF pane text on its own machine: its branch's committed diff against its parent, cleaned and capped. */
@@ -843,7 +843,7 @@ export function requestAgentLog(conn: PairConnection, repo: string, id: string, 
     refusal: cleanRemoteText,
     malformed: "malformed agent-log reply",
     busy: true,
-  }),{ setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent log request timed out")] });
+  }), { setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent log request timed out")] });
 }
 
 /** A received denial entry, every field required with its type; null when it is not one. */
@@ -870,7 +870,7 @@ export function requestAgentDenials(conn: PairConnection, repo: string, id: stri
     refusal: cleanRemoteText,
     malformed: "malformed agent-denials reply",
     busy: true,
-  }),{ setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent denials request timed out")] });
+  }), { setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent denials request timed out")] });
 }
 
 export function requestAgentDiff(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<AgentDiff> {

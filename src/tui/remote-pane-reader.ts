@@ -57,9 +57,9 @@ function logWindow(window: PeerLogWindow): LogWindow {
  * for it to settle. Each request serves one mode and checks `canStart` as it
  * starts, also after waiting: one it stops is not sent and rejects with
  * {@link PaneReadSkipped}, and one the agent's machine refused as busy
- * rejects with {@link PaneReadBusy}. Any other failure is rethrown as a plain `Error` carrying
- * the reason, cleaned like other peer text, so the loaders show it as they
- * show a local error.
+ * rejects with {@link PaneReadBusy}. Any other failure is rethrown as a
+ * plain `Error` carrying the reason, cleaned like other peer text, so the
+ * loaders show it as they show a local error.
  */
 export class RemotePaneReaders {
   /** Each agent's newest read, settled either way, by key: the next one starts after it. */

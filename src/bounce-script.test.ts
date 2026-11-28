@@ -94,10 +94,8 @@ describe("bounce.sh loop", () => {
     root = await mkdtemp(join(tmpdir(), "bounce-sh-"));
     checkout = join(root, "checkout");
     home = join(root, "home");
-    const bin = join(root, "bin");
     await mkdir(checkout);
     await mkdir(home);
-    await mkdir(bin);
     await copyFile(BOUNCE, join(checkout, "bounce.sh"));
     await writeFile(join(checkout, "build.sh"), "#!/bin/bash\nexit 0\n");
     // The stand-in ib: `pull` succeeds; each `watch` launch is numbered,
@@ -120,10 +118,27 @@ case "$1" in
     ;;
 esac
 `);
-    // The 5-second countdown, without the wait.
-    await writeFile(join(bin, "sleep"), "#!/bin/sh\nexit 0\n");
-    for (const file of [join(checkout, "build.sh"), join(checkout, "ib"), join(bin, "sleep")]) await chmod(file, 0o755);
-    env = { HOME: home, PATH: `${bin}:/usr/bin:/bin`, TMPDIR: root };
+    // Replace the countdown delay with a bounded shell function. It can stop
+    // the fixture itself if the sandbox refuses the intended shutdown signal.
+    const shellEnv = join(root, "bounce-fixture-shell");
+    await writeFile(shellEnv, `fixture_sleeps=0
+sleep() {
+  case "$0" in
+    */bounce.sh)
+      fixture_sleeps=$((fixture_sleeps + 1))
+      if [ "$fixture_sleeps" -gt "$((5 * (IB_BOUNCE_FIXTURE_MAX_LAUNCHES - 1)))" ]; then
+        echo "bounce fixture exceeded its launch limit" >&2
+        exit 125
+      fi
+      ;;
+    *) command sleep "$@" ;;
+  esac
+}
+`);
+    for (const file of [join(checkout, "build.sh"), join(checkout, "ib")]) await chmod(file, 0o755);
+    env = {
+      HOME: home, PATH: "/usr/bin:/bin", TMPDIR: root, BASH_ENV: shellEnv, IB_BOUNCE_FIXTURE_MAX_LAUNCHES: "3",
+    };
   });
 
   afterEach(async () => {
@@ -140,7 +155,7 @@ esac
     const result = await run(command, env, root);
 
     // The loop ran until the third launch stopped it.
-    expect(result.signalCode).toBe("SIGTERM");
+    expect(result.signalCode, result.stderr).toBe("SIGTERM");
     expect(readFileSync(join(checkout, "launches"), "utf8").trim()).toBe("3");
     // Every launch reports the PID of the bounce.sh process the harness started.
     expect(isBounceScriptProcess(command.join(" "))).toBe(true);
@@ -211,7 +226,9 @@ esac
 `);
     // bounce.sh leads its own process group, as the foreground job of a
     // terminal does, so the group kill below is a terminal Ctrl-C.
-    const group = startGroup(["/bin/bash", join(checkout, "bounce.sh")], env, root);
+    const group = startGroup(["/bin/bash", join(checkout, "bounce.sh")], {
+      ...env, IB_BOUNCE_FIXTURE_MAX_LAUNCHES: "2",
+    }, root);
     try {
       await waitFor(() => existsSync(join(checkout, "ready")), { timeoutMs: 10_000, message: "first launch ready" });
       process.kill(-group.pid, "SIGINT");
@@ -222,7 +239,7 @@ esac
 
       // The loop went on to a second launch, which stopped it.
       expect(readFileSync(join(checkout, "launches"), "utf8").trim()).toBe("2");
-      expect(result.signalCode).toBe("SIGTERM");
+      expect(result.signalCode, result.stderr).toBe("SIGTERM");
       expect(result.stderr).toContain("late stderr line, written after the Ctrl-C\n");
       expect(readFileSync(join(home, ".itsybitsy", "watch-stderr.log"), "utf8")).toContain("late stderr line, written after the Ctrl-C\n");
       // The first launch exited normally, not by SIGPIPE.
@@ -237,7 +254,7 @@ esac
 
     const result = await run(["/bin/bash", join(checkout, "bounce.sh")], { ...env, IB_WATCH_LOG_PATH: redirected }, root);
 
-    expect(result.signalCode).toBe("SIGTERM");
+    expect(result.signalCode, result.stderr).toBe("SIGTERM");
     expect(readFileSync(redirected, "utf8")).toContain("[bounce.sh] ib watch exited with status 137 (signal 9, SIGKILL)");
     expect(existsSync(join(home, ".itsybitsy", "watch.log"))).toBe(false);
   }, TEST_TIMEOUT_MS);

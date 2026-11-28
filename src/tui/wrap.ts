@@ -290,10 +290,13 @@ function* wordWrapSingleLineSteps(line: string, width: number, meter: WorkMeter)
   if (meter.spend(line.length)) yield;
 
   const chunks: string[] = [];
-  // Split into tokens: sequences of non-space chars and individual spaces,
-  // over the line's code points (its own iterator, as Array.from has them).
+  // Split into tokens: sequences of non-space chars and individual spaces.
+  // A run of non-space chars is the line's slice between two spaces, not a
+  // string built a char at a time, which for one long token is millions of
+  // rope nodes and a long flatten on first use.
   const tokens: string[] = [];
-  let current = "";
+  let tokenStart = 0;
+  let index = 0;
   let units = 0;
   for (const ch of line) {
     if (++units >= STEP_UNITS) {
@@ -301,13 +304,13 @@ function* wordWrapSingleLineSteps(line: string, width: number, meter: WorkMeter)
       if (meter.spend(STEP_UNITS)) yield;
     }
     if (ch === " ") {
-      if (current) { tokens.push(current); current = ""; }
+      if (index > tokenStart) tokens.push(line.slice(tokenStart, index));
       tokens.push(" ");
-    } else {
-      current += ch;
+      tokenStart = index + 1;
     }
+    index += ch.length;
   }
-  if (current) tokens.push(current);
+  if (index > tokenStart) tokens.push(line.slice(tokenStart, index));
 
   let lineStr = "";
   let lineWidth = 0;
@@ -894,9 +897,25 @@ function* reflowBorderlessTableSteps(block: BorderlessTableBlock, width: number,
   const output = [...(yield* renderRow(block.rows[0]!)), rule("━")];
   for (let i = 1; i < block.rows.length; i++) {
     if (block.dividerBefore[i]) output.push(rule("─"));
-    output.push(...(yield* renderRow(block.rows[i]!)));
+    yield* appendSteps(output, yield* renderRow(block.rows[i]!), meter);
   }
   return output;
+}
+
+/**
+ * `result.push(...rows)`, as steps: a run of rows at a time past
+ * STEP_UNITS rows, since one spread of hundreds of thousands of rows (an
+ * 8 MiB line or table wrapped narrow) overflows the call stack.
+ */
+function* appendSteps(result: string[], rows: readonly string[], meter: WorkMeter): Steps<void> {
+  if (rows.length <= STEP_UNITS) {
+    result.push(...rows);
+    return;
+  }
+  for (let start = 0; start < rows.length; start += STEP_UNITS) {
+    result.push(...rows.slice(start, start + STEP_UNITS));
+    if (meter.spend(STEP_UNITS)) yield;
+  }
 }
 
 /**
@@ -937,17 +956,17 @@ export function* wordWrapLinesSteps(text: string, width: number, meter: WorkMete
     if (borderless) {
       const block = lines.slice(i, borderless.end + 1);
       if (yield* allFitSteps(block, width, meter)) {
-        result.push(...block);
+        yield* appendSteps(result, block, meter);
       } else {
         const reflowed = yield* reflowBorderlessTableSteps(borderless, width, meter);
         if (reflowed) {
           // Reflow is geometry-first. Parsing above already strips ANSI, so an
           // overflowing styled table becomes plain text instead of attempting
           // to reconstruct terminal state across newly-created physical rows.
-          result.push(...reflowed);
+          yield* appendSteps(result, reflowed, meter);
         } else {
           for (const candidate of block) {
-            result.push(...(yield* wordWrapSingleLineSteps(candidate, width, meter)));
+            yield* appendSteps(result, yield* wordWrapSingleLineSteps(candidate, width, meter), meter);
           }
         }
       }
@@ -961,20 +980,20 @@ export function* wordWrapLinesSteps(text: string, width: number, meter: WorkMete
         const block = lines.slice(i, end + 1);
         if (yield* allFitSteps(block, width, meter)) {
           // The whole table fits — pass it through untouched (colors intact).
-          result.push(...block);
+          yield* appendSteps(result, block, meter);
         } else {
           const reflowed = yield* reflowTableSteps(block, width, meter);
           if (reflowed) {
-            result.push(...reflowed);
+            yield* appendSteps(result, reflowed, meter);
           } else {
-            for (const l of block) result.push(...(yield* wordWrapSingleLineSteps(l, width, meter)));
+            for (const l of block) yield* appendSteps(result, yield* wordWrapSingleLineSteps(l, width, meter), meter);
           }
         }
         i = end + 1;
         continue;
       }
     }
-    result.push(...(yield* wordWrapSingleLineSteps(line, width, meter)));
+    yield* appendSteps(result, yield* wordWrapSingleLineSteps(line, width, meter), meter);
     i++;
   }
   return result;

@@ -385,6 +385,7 @@ These gaps came up while phases ran. Each is outside its phase's scope, so it is
 **Open: observed, not changed**
 - **AGENT LOG does not follow growth (Phase 8).** Locally it loads on selection change, scroll and resize, not on watcher updates; WATCHDOG LOG and PROXY LOG reload on each update. A remote agent's AGENT LOG follows the same rule, so it loads when the mode first shows for the selection.
 - **Broken records on the older peer reads (Phase 8a).** `findAgent` in `src/peers/agent-pane.ts`, which the `agent-pane` and `agent-prompt` ops use, does not skip an agent whose record failed to read, though the `agents` reply does not list one. The Phase 8 reads and the terminal host skip it.
+- **No shared admission limit on the older peer reads (Phase 8 review round 4).** The four right-pane reads now run at most 2 per peer and 4 in total on the host, and the excess gets `busy, try again` (SPEC §20.4 "Agent right-pane reads"). The older reads, `agent-pane`, `agent-prompt` and the `agent-diff` patch, have no such limit: `serveRequest` frees the header-reader slot before the answer, so the eight header reads bound only the requests being read, not the captures, prompt reads and patches running. A peer sending requests directly can have any number of them running at once.
 
 **Open: local behavior that contradicts SPEC §20.5**
 - **Single-repo header.** A single registered repo gets its header only when a peer reports at least one repo; peer coordinator rows alone do not trigger it (Phase 4 report).

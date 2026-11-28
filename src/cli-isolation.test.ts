@@ -790,14 +790,17 @@ describe("CLI routing cannot reach a live agent", () => {
       expect(result.actions.map((recorded) => recorded.name)).toEqual(["retireAgent"]);
     });
 
-    test("an agent with its itsybitsy sandbox off runs lifecycle commands directly but still spawns through the broker", async () => {
-      const disabled = await cli.addAgent(repo, "agent-disabled", { sandbox: { enabled: false } });
-      const retire = await cli.run(["retire", "agent-peer"], {
+    test("an authorized native Codex manager runs lifecycle commands directly but still spawns through the broker", async () => {
+      const disabled = await cli.addAgent(repo, "agent-disabled", {
+        model: "codex:gpt-5.1-codex", sandbox: { enabled: false },
+      });
+      const child = await cli.addAgent(repo, "agent-native-child", { manager: disabled.id });
+      const retire = await cli.run(["retire", child.id], {
         cwd: disabled.sessionCwd,
         sandboxed: true,
         actions: { retireAgent: "record" },
       });
-      expect(retire.actions.map((recorded) => recorded.name)).toEqual(["retireAgent"]);
+      expect(retire.actions).toMatchObject([{ name: "retireAgent", args: [{ id: child.id }] }]);
 
       const spawn = await withFixtureWatchdog(disabled, fakeWatchdogDeps(calls, repo), () =>
         cli.run(["new-agent", "x"], { cwd: disabled.sessionCwd, sandboxed: true }));

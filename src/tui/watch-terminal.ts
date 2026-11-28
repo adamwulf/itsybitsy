@@ -175,14 +175,15 @@ export class WatchTerminal implements Terminal {
     }
     // Pause stdin so buffered input (a Ctrl+D) is not read after raw mode is off.
     this.input.pause();
-    // setRawMode is tcsetattr with TCSADRAIN: it waits until the terminal
-    // has read what is queued, and blocked 3 s on a full pty (measured).
-    // With nothing backlogged the terminal is reading (it took the restores
-    // above at once), so the wait is nil and cooked mode comes back now, as
-    // it always did: a SIGKILL during the shutdown cannot leave the shell
-    // raw. Backlogged, it is the exit drain's last step instead, so the
-    // shutdown never waits for the terminal; until then the terminal stays
-    // raw and a Ctrl-C is input, not SIGINT.
+    // setRawMode is tcsetattr with TCSADRAIN: it waits until the kernel's
+    // pty queue has been read, and blocked 3 s on a full pty (measured).
+    // With nothing in the writer's queue (it took the restores above at
+    // once), the saved mode (normally cooked) comes back now, as it always
+    // did, so a SIGKILL during the shutdown cannot leave the shell raw. That
+    // usually returns at once, but the kernel can still hold bytes a terminal
+    // that just stopped reading has not read, and then it waits (accepted;
+    // SPEC §8.16). Backlogged, it is the exit drain's last step instead;
+    // until then the terminal stays raw and a Ctrl-C is input, not SIGINT.
     const input = this.input;
     const wasRaw = this.wasRaw;
     const restoreMode = (): void => {

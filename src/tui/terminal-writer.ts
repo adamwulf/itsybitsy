@@ -17,16 +17,20 @@
  * /dev, and the opened fd's identity must match again. `/dev/tty` is not used: it is the controlling
  * terminal, which need not be fd 1's (a launcher using openpty() without a
  * new session), and fstat on a `/dev/tty` fd reports `/dev/tty`'s own device
- * (2,0 on macOS), so it cannot be checked against fd 1. When stdout is not a
- * TTY, or its node is not found or does not open, the output falls back to
- * `process.stdout.write`.
+ * (2,0 on macOS), so it cannot be checked against fd 1. The one exception:
+ * when stdout is itself redirected to `/dev/tty`, fd 1's identity is the
+ * alias's, so the scan matches that node; it is never a generic fallback.
+ * When stdout is not a TTY, or its node is not found or does not open, the
+ * output falls back to `process.stdout.write`, which blocks.
  *
  * The writer:
- * - never blocks while ib watch runs, shutdown included: a write the
- *   terminal cannot take now (EAGAIN, or a partial write) leaves its exact
- *   unwritten bytes queued, in order, and a retry is scheduled. Bytes are
- *   only ever trimmed off the head of the queue, so an escape sequence is
- *   never cut or reordered.
+ * - never blocks on its own fd while ib watch runs, shutdown included (the
+ *   stdout fallback does, and setRawMode can wait: see WatchTerminal): a
+ *   write the terminal cannot take now (EAGAIN, EWOULDBLOCK, EINTR, or a
+ *   partial write) leaves its exact unwritten bytes queued, in order, and a
+ *   retry is scheduled. Any other write error (EIO on a hangup) turns the
+ *   output off. Bytes are only ever trimmed off the head of the queue, so an
+ *   escape sequence is never cut or reordered.
  * - retries on the next event-loop turn while the terminal is taking bytes
  *   (it took some in the last SPIN_MS), and on a timer once it is not. A
  *   macOS pty takes at most 1 KB per write(2), and with output processing

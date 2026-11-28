@@ -8,18 +8,21 @@
  * watch.log. Each handler here writes ONE `[crash]` entry to watch.log
  * synchronously (the process is about to die), restores the terminal the way
  * a quit does, prints the same text to stderr where Bun would have printed
- * the error (queued on the terminal output instead when stderr is that
- * terminal: setCrashOutput), and exits 1. The text is the util.inspect form with bot tokens
- * redacted (describeFatalReason), not Bun's own error printer. A
- * crash is never turned into keep-running: registering an unhandledRejection
- * listener stops Bun from exiting on its own, so the handler must exit. A
- * startup failure (launchDashboard rejects) never reaches these handlers:
- * launchDashboard writes its `[crash] ... startup` entry with recordFatal and
- * rethrows it to main().catch.
+ * the error, and exits 1. When the terminal output is the non-blocking
+ * writer and stderr is that same terminal, setCrashOutput queues the text on
+ * the writer after the teardown's writes instead. The text is the
+ * util.inspect form with bot tokens redacted (describeFatalReason), not
+ * Bun's own error printer. A crash is never turned into keep-running:
+ * registering an unhandledRejection listener stops Bun from exiting on its
+ * own, so the handler must exit. A startup failure (launchDashboard rejects)
+ * never reaches these handlers: launchDashboard writes its
+ * `[crash] ... startup` entry with recordFatal and rethrows it to
+ * main().catch, which prints straight to stderr, even after tui.start().
  *
  * Every JS-level exit (a quit, a crash above, a signal handled by
  * terminal-cleanup.ts, a `process.exit` anywhere) also writes one `[exit]`
- * line from the process "exit" event. A run that ends with no `[exit]` line
+ * line from the process "exit" event. A run with no `[exit]` line in
+ * watch.log or the rotated watch.log.1 and watch.log.2 (check those first)
  * ran no JS exit handlers: a Bun panic (SIGTRAP on Apple Silicon, SIGILL
  * expected on Intel; including a native segfault Bun catches, as in the
  * iroh napi addon; its stderr, kept in

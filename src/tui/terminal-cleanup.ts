@@ -1,10 +1,12 @@
 /** Restore terminal modes on normal exit and catchable termination signals.
  * Return the same idempotent cleanup for the dashboard's graceful Ctrl+C path.
- * SIGTERM and SIGHUP stay handled after the cleanup has run: a second one
- * during a slow shutdown still ends it, but through process.exit, so the
- * "exit" listeners run (the [exit] record, and the exit drain that delivers
- * the queued restores and restores the terminal mode; SPEC §8.16). A bare
- * default kill would skip them and could leave the shell raw. SIGINT's
+ * SIGTERM and SIGHUP stay handled after the cleanup has run. That window is
+ * the dashboard quit's shutdown, which starts with the cleanup: a SIGTERM or
+ * SIGHUP there still ends the process, but through process.exit (143, 129),
+ * so the "exit" listeners run (the [exit] record, which keeps the quit's
+ * reason, and the exit drain that delivers the queued restores and the
+ * terminal mode; SPEC §8.16). A bare default kill would skip them and could
+ * leave the shell raw. SIGINT's
  * handler is dropped: the dashboard ignores SIGINT during its shutdown, so
  * that a second Ctrl-C cannot skip releasing the coordinator.
  */

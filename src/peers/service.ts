@@ -120,6 +120,7 @@ import { cleanMachineName } from "../machine-name";
 import { TransferActivity, type ActiveTransfer } from "./transfer-activity";
 import { requestWatchLog } from "./peer-link";
 import type { PeerDenials, PeerLogFile, PeerLogReply, PeerLogWindowRequest } from "./agent-reads";
+import type { AgentProbe } from "../agent-probe";
 import { encodeWatchLogOutput, readWatchLogFiles, type PeerWatchLog } from "./watch-log-files";
 import { IB_VERSION } from "../ib-version";
 
@@ -916,6 +917,15 @@ export class PeerService {
   /** The denials `parseDenials` finds in the agent's whole `agent.log`, capped. */
   async fetchAgentDenials(peerId: string, repo: string, id: string): Promise<PeerDenials> {
     return requestAgentDenials(await this.readLink(peerId), repo, id, this.deps.setTimer);
+  }
+
+  /**
+   * The agent's info-panel process lights and Git Status as its own machine
+   * computes them (`agent-probe`, plan Phase 9). Placeholder until the op exists.
+   */
+  async fetchAgentProbe(peerId: string, _repo: string, _id: string): Promise<AgentProbe> {
+    await this.readLink(peerId);
+    throw new Error("Remote probes are unavailable");
   }
 
   /**

@@ -127,6 +127,9 @@ class FakePeerService implements PeersDialogService {
     window: window && { lines: [`${file} of ${id}`], fileSize: 1, atTop: true, isPlaceholder: false, fileState: null },
   });
   fetchAgentDenials: PeersDialogService["fetchAgentDenials"] = async () => ({ total: 0, alerts: 0, denials: [] });
+  fetchAgentProbe: PeersDialogService["fetchAgentProbe"] = async () => ({
+    lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: "abc1234", commits: 0 },
+  });
   runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
   acknowledgeRemoteQuestion: PeersDialogService["acknowledgeRemoteQuestion"] = async () => {};
   remotePermissions: PeersDialogService["remotePermissions"] = async () => { throw new Error("Unexpected permissions request"); };

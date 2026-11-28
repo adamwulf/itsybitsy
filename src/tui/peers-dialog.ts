@@ -47,6 +47,8 @@ export interface PeersDialogService {
   fetchAgentStatus: import("../peers/service").PeerService["fetchAgentStatus"];
   fetchAgentLog: import("../peers/service").PeerService["fetchAgentLog"];
   fetchAgentDenials: import("../peers/service").PeerService["fetchAgentDenials"];
+  /** A remote agent's info-panel lights and Git Status (`agent-probe`, plan Phase 9). */
+  fetchAgentProbe: import("../peers/service").PeerService["fetchAgentProbe"];
   startRemoteAgent(peerId: string, request: RemoteNewAgentRequest, transfer?: OutgoingTransfer): Promise<string>;
   openDialog(): void;
   closeDialog(): void;

@@ -13,7 +13,7 @@ import { makeAgent } from "../test-utils";
 import { handleFuzzyAgent, type ActionCtx } from "./agent-actions";
 import { selectedAgentHandle } from "./agent-handle";
 import { AgentTreeComponent } from "./agent-tree";
-import type { DialogState } from "./dialog-handler";
+import { handleDialogInput, type DialogState } from "./dialog-handler";
 import type { FocusTarget } from "./focus";
 import type { SelectionSource, SidebarMode } from "./sidebar";
 import { assertDialog } from "./test-helpers";
@@ -126,6 +126,11 @@ function jumpCtx(tree: AgentTreeComponent, start: { sidebarMode?: SidebarMode; s
       handleFuzzyAgent(ctx as unknown as ActionCtx);
       return assertDialog(dialog!, "fuzzy");
     },
+    /** Type `keys` into the open dialog, as the dashboard hands it its keys. */
+    type(keys: string) {
+      const dialogCtx = { _dialog: dialog, repos: [], tui: null, closeDialog: () => { dialog = null; } };
+      for (const key of keys) handleDialogInput(dialogCtx, key);
+    },
   };
 }
 
@@ -221,6 +226,58 @@ describe("@ jump: the list (SPEC §20.5)", () => {
   });
 });
 
+describe("@ jump: the query reads a remote item's uncut fields, the list draws the cut ones (SPEC §20.5)", () => {
+  // 40 characters each, and neither has an `s` or a `w`: only the id
+  // `worker` or the nickname `Scout` can match those queries.
+  const MACHINE = "Laptop-A-in-the-back-lab-next-to-the-hub";
+  const REPO = "alpha-monorepo-for-the-billing-platform1";
+  const longNames = () => link(PEER_A, MACHINE, [
+    remoteAgent("worker", REPO, NOW - 150, { nickname: "Scout", summary: "fixing the invoice job" }),
+  ]);
+
+  test("long machine and repo names: the drawn name is cut before the id and nickname, and both still find the agent", () => {
+    expect([MACHINE.length, REPO.length]).toEqual([40, 40]);
+    for (const query of ["Scout", "worker"]) {
+      const j = jumpCtx(treeOf([], [longNames()]));
+      const d = j.open();
+      const index = d.allItems.findIndex((item) => item.startsWith(`${MACHINE}/`));
+      const label = d.allItems[index]!;
+      // Drawn as before: the name and nickname cut together to 80 cells.
+      expect(label).toBe(`${`${MACHINE}/${REPO}`.slice(0, 79)}…  running    2m  fixing the invoice job`);
+      expect(visibleWidth(nameOf(label))).toBe(80);
+      // Searched uncut: the `<peer>/<repo>/<id>`, nickname, state and summary.
+      expect(d.searchItems?.[index]).toBe(`${MACHINE}/${REPO}/worker  Scout  running  fixing the invoice job`);
+
+      j.type(query);
+      expect(d.filteredItems).toEqual([label]);
+      j.type("\r");
+      expect(j.notices).toEqual([]);
+      const remote = j.ctx.remoteSelection;
+      expect(remote?.kind === "remote-agent" && [remote.peerName, remote.remote.repoRegistryName, remote.remote.id])
+        .toEqual([MACHINE, REPO, "worker"]);
+    }
+  });
+
+  test("a state cut to the column is searched whole", () => {
+    const j = jumpCtx(treeOf([], [link(PEER_A, "Laptop A", [remoteAgent("r-1", "alpha", NOW - 150, { state: "rate-limited-hard" })])]));
+    const d = j.open();
+    // Not a subsequence of the drawn item, whose state ends `-ha…`.
+    j.type("limited-hard");
+    expect(d.filteredItems).toEqual([`Laptop A/alpha/r-1  ${"rate-limited-ha…"}   2m  `]);
+  });
+
+  test("the coordinator, the repo headers and the local agents are searched as they are drawn", () => {
+    const { locals, links } = fixture();
+    const tree = treeOf(Object.values(locals), links);
+    const d = jumpCtx(tree).open();
+    const localIndices = d.allItems.flatMap((item, i) => item.startsWith("Laptop ") ? [] : [i]);
+    expect(localIndices.map((i) => nameOf(d.allItems[i]!))).toEqual([
+      "coordinator", "alpha/", "beta/", "alpha/worker-1", "alpha/local-2", "beta/beta-1",
+    ]);
+    expect(localIndices.map((i) => d.searchItems?.[i])).toEqual(localIndices.map((i) => d.allItems[i]));
+  });
+});
+
 describe("@ jump: hostile peer text stays one capped line (SPEC §20.4, §20.5)", () => {
   /** A remote agent as the wire parser (decodeAgentsReply) hands it over. */
   function fromWire(fields: Record<string, unknown>): RemoteAgent {
@@ -248,6 +305,11 @@ describe("@ jump: hostile peer text stays one capped line (SPEC §20.4, §20.5)"
     expect(item).toContain("  constructor  ");
     expect(item).toContain("line one line two");
     expect(visibleWidth(item)).toBeLessThanOrEqual(80 + 2 + 16 + 2 + 3 + 2 + 160);
+    // Its search text is the wire's cleaned fields, uncut: one line, no control or format characters.
+    const search = d.searchItems?.[d.allItems.indexOf(item)];
+    expect(search).toBe(`Laptop A/alpha/${hostile.id}  ${hostile.nickname}  constructor  ${hostile.summary}`);
+    expect(/[\p{Cc}\p{Cf}]/u.test(search!)).toBe(false);
+    expect(search).toContain("x".repeat(5000));
 
     // Choosing it still lands on its own row.
     d.onSelect(d.allItems.indexOf(item));

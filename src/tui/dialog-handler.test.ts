@@ -761,6 +761,30 @@ describe("fuzzy dialog", () => {
     handleDialogInput(ctx, "\x7f");
     expect(d.query).toBe("a");
   });
+
+  test("with searchItems, the query matches them, and the drawn items are listed and chosen", () => {
+    let selectedOriginal = -1;
+    const allItems = ["zeta (drawn)", "kappa (drawn)", "theta (drawn)"];
+    const dialog: NonNullable<DialogState> = {
+      type: "fuzzy", prompt: "Search:", query: "",
+      allItems, searchItems: ["zeta", "kappa hidden", "theta"],
+      filteredIndices: [0, 1, 2], filteredItems: [...allItems], selectedIndex: 0,
+      onSelect: (origIdx: number) => { selectedOriginal = origIdx; },
+    };
+    const ctx = makeDialogCtx(dialog);
+    const d = assertDialog(dialog, "fuzzy");
+    // Text only drawn matches nothing.
+    for (const ch of "drawn") handleDialogInput(ctx, ch);
+    expect(d.filteredItems).toEqual([]);
+    for (const _ of "drawn") handleDialogInput(ctx, "\x7f");
+    expect(d.filteredItems).toEqual(allItems);
+    // Text only searched lists the drawn item, and Enter chooses it by its index.
+    for (const ch of "hidden") handleDialogInput(ctx, ch);
+    expect(d.filteredIndices).toEqual([1]);
+    expect(d.filteredItems).toEqual(["kappa (drawn)"]);
+    handleDialogInput(ctx, "\r");
+    expect(selectedOriginal).toBe(1);
+  });
 });
 
 // ─── elideLeft ──────────────────────────────────────────

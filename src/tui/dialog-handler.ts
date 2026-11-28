@@ -99,7 +99,15 @@ export type DialogState =
        *  roll back side effects already committed by an earlier wizard step). */
       onCancel?: () => void;
     } & DialogCommon)
-  | ({ type: "fuzzy"; prompt: string; query: string; allItems: string[]; filteredIndices: number[]; filteredItems: string[]; selectedIndex: number; onSelect: (originalIndex: number) => void } & DialogCommon)
+  | ({
+      type: "fuzzy"; prompt: string; query: string; allItems: string[];
+      /** Optional: parallel to `allItems`, same length. The text the query
+       *  is matched against, in place of the drawn item; unset, the drawn
+       *  items are searched. The `@` jump sets it so a remote agent's
+       *  uncapped name stays searchable when its drawn item is cut. */
+      searchItems?: string[];
+      filteredIndices: number[]; filteredItems: string[]; selectedIndex: number; onSelect: (originalIndex: number) => void;
+    } & DialogCommon)
   | ({ type: "cleanup-warnings"; text: string; offset: number } & DialogCommon)
   | ({ type: "help"; lines: string[] } & DialogCommon)
   | ({
@@ -912,7 +920,7 @@ function handleFuzzyDialog(
   data: string
 ): boolean {
   const refilter = () => {
-    const indices = fuzzyFilterIndices(d.allItems, d.query);
+    const indices = fuzzyFilterIndices(d.searchItems ?? d.allItems, d.query);
     d.filteredIndices = indices;
     d.filteredItems = indices.map((i) => d.allItems[i]!);
     d.selectedIndex = 0;

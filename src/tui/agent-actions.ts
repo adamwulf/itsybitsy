@@ -2109,7 +2109,8 @@ export function handleGoToQuestionAgent(ctx: ActionCtx) {
 /**
  * The widest name a remote agent's `@` item shows, in cells: its
  * `<peer>/<repo>/<id>` and nickname. The wire cleans the repo, id and
- * nickname but does not cap them (SPEC §20.4), so this does.
+ * nickname but does not cap them (SPEC §20.4), so this does. It caps the
+ * drawn item only: the query is matched against the uncut fields.
  */
 const JUMP_REMOTE_NAME_MAX_CELLS = 80;
 
@@ -2122,20 +2123,31 @@ function remoteJumpLabel(row: RemoteAgentEntry): string {
   return fullyQualifiedAgentId(row.peerName, row.remote.repoRegistryName, row.remote.id);
 }
 
+/** One `@` item: the line drawn, and the text the query is matched against. */
+interface JumpItem { label: string; search: string }
+
 /**
  * A remote agent's `@` item, in the local item's columns, from the tree's own
- * row fields (remoteRowFields): the name, the nickname for searching, the
- * state cut to the shared state column and padded by cells (the column is at
- * most 16 cells for a remote state, computeStateColWidth), the age and the
- * one-line summary the wire capped.
+ * row fields (remoteRowFields). The label draws the name and nickname cut
+ * together to JUMP_REMOTE_NAME_MAX_CELLS, the state cut to the shared state
+ * column and padded by cells (the column is at most 16 cells for a remote
+ * state, computeStateColWidth), the age and the one-line summary the wire
+ * capped. The search text has the same fields as the wire cleaned them,
+ * uncut: the `<peer>/<repo>/<id>`, the nickname, the state and the summary,
+ * so a cut name is still found by its id or nickname.
  */
-function remoteJumpItem(row: RemoteAgentEntry, stateColWidth: number): string {
+function remoteJumpItem(row: RemoteAgentEntry, stateColWidth: number): JumpItem {
   const fields = remoteRowFields(row);
   const nick = row.remote.nickname ? `  ${row.remote.nickname}` : "";
-  const name = truncatePeerField(`${remoteJumpLabel(row)}${nick}`, JUMP_REMOTE_NAME_MAX_CELLS);
-  const state = truncatePeerField(displayState(fields.state), stateColWidth);
+  const fullName = `${remoteJumpLabel(row)}${nick}`;
+  const fullState = displayState(fields.state);
+  const name = truncatePeerField(fullName, JUMP_REMOTE_NAME_MAX_CELLS);
+  const state = truncatePeerField(fullState, stateColWidth);
   const statePad = " ".repeat(Math.max(0, stateColWidth - visibleWidth(state)));
-  return `${name}  ${state}${statePad}  ${fields.age.padStart(AGE_COL_WIDTH)}  ${fields.summary}`;
+  return {
+    label: `${name}  ${state}${statePad}  ${fields.age.padStart(AGE_COL_WIDTH)}  ${fields.summary}`,
+    search: `${fullName}  ${fullState}  ${fields.summary}`,
+  };
 }
 
 export function handleFuzzyAgent(ctx: ActionCtx) {
@@ -2161,13 +2173,15 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
     ...repoEntries.map((e) => ({ kind: "repo" as const, entry: e })),
     ...agentEntries.map((e): FuzzyEntry => e.kind === "agent" ? { kind: "agent", entry: e } : { kind: "remote-agent", entry: e }),
   ];
-  const allItems = entries.map((e) => {
+  /** A local item is drawn uncut, so it is searched as drawn. */
+  const asDrawn = (label: string): JumpItem => ({ label, search: label });
+  const items = entries.map((e): JumpItem => {
     if (e.kind === "repo") {
-      return `${e.entry.repoName}/  (repo)`;
+      return asDrawn(`${e.entry.repoName}/  (repo)`);
     }
     if (e.kind === "coordinator") {
       const state = displayState(e.entry.state);
-      return `coordinator  ${state.padEnd(fuzzyStateColWidth)}  ${e.entry.age.padStart(AGE_COL_WIDTH)}  (system coordinator)`;
+      return asDrawn(`coordinator  ${state.padEnd(fuzzyStateColWidth)}  ${e.entry.age.padStart(AGE_COL_WIDTH)}  (system coordinator)`);
     }
     if (e.kind === "remote-agent") return remoteJumpItem(e.entry, fuzzyStateColWidth);
     const promptText = (e.entry.agent.meta.summary ?? e.entry.agent.meta.prompt).replace(/\n/g, " ");
@@ -2175,13 +2189,15 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
     // Include the nickname in the searchable string so `@` can jump by it —
     // otherwise nicknames would be un-findable in the very place they help.
     const nick = e.entry.agent.meta.nickname ? `  ${e.entry.agent.meta.nickname}` : "";
-    return `${e.entry.agent.repoName}/${e.entry.agent.id}${nick}  ${state.padEnd(fuzzyStateColWidth)}  ${e.entry.agent.age.padStart(AGE_COL_WIDTH)}  ${promptText}`;
+    return asDrawn(`${e.entry.agent.repoName}/${e.entry.agent.id}${nick}  ${state.padEnd(fuzzyStateColWidth)}  ${e.entry.agent.age.padStart(AGE_COL_WIDTH)}  ${promptText}`);
   });
+  const allItems = items.map((item) => item.label);
   ctx.showDialog({
     type: "fuzzy",
     prompt: "Jump to agent, repo, or coordinator",
     query: "",
     allItems,
+    searchItems: items.map((item) => item.search),
     filteredIndices: allItems.map((_, i) => i),
     filteredItems: [...allItems],
     selectedIndex: 0,

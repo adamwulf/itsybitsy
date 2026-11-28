@@ -11763,6 +11763,26 @@ describe("Unified peer repos in the Agents tree", () => {
     expect(items[names.indexOf("Laptop B/itsybitsy/worker-abc")]).toContain("  abc-nick  ");
   });
 
+  test("the @ jump finds a remote agent by its id or nickname when long machine and repo names cut them from its item", () => {
+    // 40 characters each, with no `s` or `w`: only the id or the nickname can match.
+    const machine = "Laptop-A-in-the-back-lab-next-to-the-hub";
+    const repo = "alpha-monorepo-for-the-billing-platform1";
+    for (const query of ["Scout", "worker"]) {
+      const { dashboard, service } = setup();
+      const [first] = links();
+      service.set({ links: [{ ...first!, name: machine, repos: repos(repo), agents: [remote("worker", repo, { nickname: "Scout" })] }] });
+      dashboard.handleInput("@");
+      const jump = assertDialog(dashboard.dialog, "fuzzy");
+      const item = jump.allItems.find((i) => i.startsWith(`${machine}/`))!;
+      expect(item.split("  ")[0]).toBe(`${`${machine}/${repo}`.slice(0, 79)}…`);
+      for (const key of query) dashboard.handleInput(key);
+      expect(jump.filteredItems).toEqual([item]);
+      dashboard.handleInput("\r");
+      expect(dashboard.dialog).toBeNull();
+      expect(keyOf(dashboard)).toBe(`${machine}/${repo}/worker`);
+    }
+  });
+
   test("a selected remote agent shows its capture in the center and its fields in the info panel", async () => {
     const { dashboard, service } = setup();
     const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);

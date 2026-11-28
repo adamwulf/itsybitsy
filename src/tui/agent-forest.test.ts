@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { buildAgentTree, flattenAgentTree, type Agent } from "../agents";
+import { isCoordinatorType, REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import type { RemoteAgent } from "../peers/peer-link";
 import type { PeerLinkState } from "../peers/poller";
 import { makeAgent, setAgentState } from "../test-utils";
-import { drawForest, favoriteNodes, inSpawnOrder, localForest, MAX_REMOTE_DEPTH, nestByManager, treeConnectors, type ForestNode, type LocalAgentRow, type ManagerForest, type ManagerRelation, type TreeAgentRow } from "./agent-forest";
+import {
+  drawForest, favoriteNodes, inSpawnOrder, localForest, MAX_REMOTE_DEPTH, nestByManager, reassignCandidates, reassignExclusion, reassignRuleStepCtx,
+  treeConnectors, type ForestNode, type LocalAgentRow, type ManagerForest, type ManagerRelation, type ReassignExclusion, type TreeAgentRow,
+} from "./agent-forest";
 import { collectPeerRepos } from "./peer-repos";
 
 function local(id: string, manager: string | null, epoch: number, state = "running"): Agent {
@@ -402,5 +406,148 @@ describe("favoriteNodes", () => {
       expect({ favorite, shown: favoriteNodes(roots, new Set([`studio/app/${favorite}`])).size }).toEqual({ favorite, shown: count });
       expect({ favorite, linear: counter.reads <= 3 * length }).toEqual({ favorite, linear: true });
     }
+  });
+});
+
+describe("the reassign rule's descendant walks (plan Phase 10 review round 2)", () => {
+  // The rule as it stood before: one walk up the chain per candidate, each
+  // manager found with `find`. The linear rule must decide exactly as it did.
+  function referenceManager(agent: Agent, agents: readonly Agent[]): Agent | null {
+    if (agent.managerAgent !== undefined) return agent.managerAgent;
+    const id = agent.meta.manager;
+    if (!id) return null;
+    const manager = agents.find((other) => other.id === id && other.repoPath === agent.repoPath && !other.archived);
+    return manager === undefined || manager === agent ? null : manager;
+  }
+  function referenceManagedBy(candidate: Agent, agent: Agent, agents: readonly Agent[]): boolean {
+    const same = (a: Agent): boolean => a.id === agent.id && a.repoPath === agent.repoPath;
+    const seen = new Set<Agent>([candidate]);
+    for (let m = referenceManager(candidate, agents); m !== null; m = referenceManager(m, agents)) {
+      if (same(m)) return true;
+      if (seen.has(m)) return false;
+      seen.add(m);
+    }
+    return false;
+  }
+  function referenceExclusion(agent: Agent, candidate: Agent, agents: readonly Agent[]): ReassignExclusion | null {
+    if (candidate.repoPath !== agent.repoPath) return "other-repo";
+    if (candidate.id === agent.id) return "self";
+    if (candidate.archived) return "archived";
+    if (candidate.meta.worker) return "worker";
+    if (isCoordinatorType(candidate.meta.agentType)) return "coordinator";
+    if (referenceManagedBy(candidate, agent, agents)) return "descendant";
+    return null;
+  }
+
+  /**
+   * `count` agents from a seeded generator, over two repos: ids repeat (one
+   * id twice in a repo too), and each names no manager, itself, an id no
+   * agent has, or another agent's id (so chains, cycles and chains into
+   * cycles); some are archived, workers or repo coordinators.
+   */
+  function randomAgents(seed: number, count: number): Agent[] {
+    let state = seed;
+    const next = (): number => {
+      state = (state * 1103515245 + 12345) % 2147483648;
+      return state / 2147483648;
+    };
+    const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+    const ids = Array.from({ length: Math.ceil(count * 0.8) }, (_, i) => `agent-${i}`);
+    return Array.from({ length: count }, (_, i) => {
+      const repo = next() < 0.8 ? "app" : "web";
+      const id = i < ids.length ? ids[i]! : pick(ids);
+      const agent = makeAgent({ id, repoPath: `/repos/${repo}`, repoName: repo, archived: next() < 0.1 });
+      const roll = next();
+      agent.meta.manager = roll < 0.15 ? null : roll < 0.2 ? id : roll < 0.25 ? "agent-gone" : pick(ids);
+      agent.meta.worker = next() < 0.15;
+      if (next() < 0.1) agent.meta.agentType = REPO_COORDINATOR_TYPE;
+      agent.meta.created_epoch = i;
+      return agent;
+    });
+  }
+
+  test("on random manager graphs it decides every candidate as the walk per candidate did, by metadata and through buildAgentTree", () => {
+    const mismatches: unknown[] = [];
+    for (let seed = 1; seed <= 150; seed++) {
+      for (const tree of [false, true]) {
+        const agents = randomAgents(seed, 24);
+        if (tree) buildAgentTree(agents);
+        // Through buildAgentTree, as the tree's rows: no repo coordinator, though chains pass through them.
+        const rows = tree ? agents.filter((a) => !isCoordinatorType(a.meta.agentType)) : agents;
+        for (const agent of agents) {
+          // The agent as the host resolves it in another list: another object with its id and repo.
+          for (const selected of [agent, { ...agent }]) {
+            const candidates = reassignCandidates(selected, rows);
+            const expected = rows.filter((c) => referenceExclusion(selected, c, rows) === null);
+            if (candidates.length !== expected.length || candidates.some((c, i) => c !== expected[i])) {
+              mismatches.push({ seed, tree, agent: agent.id, candidates: candidates.map((c) => c.id), expected: expected.map((c) => c.id) });
+            }
+            for (const candidate of rows) {
+              const exclusion = reassignExclusion(selected, candidate, rows);
+              const reference = referenceExclusion(selected, candidate, rows);
+              if (exclusion !== reference) mismatches.push({ seed, tree, agent: agent.id, candidate: candidate.id, exclusion, reference });
+            }
+          }
+        }
+      }
+    }
+    expect(mismatches).toEqual([]);
+  });
+
+  /** `length` agents of one repo, each managed by the one before it: by metadata only, or through buildAgentTree. */
+  function managerChain(length: number, tree: boolean): Agent[] {
+    const chain = Array.from({ length }, (_, i) => {
+      const agent = makeAgent({ id: `agent-${i}`, repoPath: "/repos/app", repoName: "app" });
+      agent.meta.manager = i === 0 ? null : `agent-${i - 1}`;
+      agent.meta.created_epoch = i;
+      return agent;
+    });
+    if (tree) buildAgentTree(chain);
+    return chain;
+  }
+
+  test("a 4,096-agent manager chain takes one step per agent, never a walk per candidate, from either end and the middle", () => {
+    const length = 4096;
+    let steps = 0;
+    reassignRuleStepCtx.set(() => { steps++; });
+    try {
+      for (const tree of [false, true]) {
+        const chain = managerChain(length, tree);
+        // The root has every other agent beneath it; the last agent none; the middle one the second half.
+        for (const [at, offered] of [[0, 0], [length - 1, length - 1], [2048, 2048]] as const) {
+          steps = 0;
+          expect(reassignCandidates(chain[at]!, chain)).toHaveLength(offered);
+          // The walk per candidate took about length² / 2 steps (8.4 million) for the last agent.
+          expect({ tree, at, steps: steps <= length }).toEqual({ tree, at, steps: true });
+        }
+        // One candidate, as the host's revalidation asks: one walk up its chain.
+        steps = 0;
+        expect(reassignExclusion(chain[0]!, chain[length - 1]!, chain)).toBe("descendant");
+        expect({ tree, steps: steps <= length }).toEqual({ tree, steps: true });
+      }
+    } finally { reassignRuleStepCtx.reset(); }
+  });
+
+  test("a 4,096-agent manager cycle takes one step per agent, its members sharing one answer", () => {
+    const length = 4096;
+    let steps = 0;
+    reassignRuleStepCtx.set(() => { steps++; });
+    try {
+      for (const tree of [false, true]) {
+        const cycle = managerChain(length, false);
+        cycle[0]!.meta.manager = `agent-${length - 1}`;
+        if (tree) buildAgentTree(cycle);
+        // Every member manages every other one.
+        expect(reassignCandidates(cycle[1234]!, cycle)).toEqual([]);
+        expect({ tree, steps: steps <= length }).toEqual({ tree, steps: true });
+        steps = 0;
+        // An agent beneath one of its members manages none of them: all are offered, after one walk round the cycle.
+        const tail = makeAgent({ id: "agent-tail", repoPath: "/repos/app", repoName: "app" });
+        tail.meta.manager = "agent-7";
+        expect(reassignCandidates(tail, [...cycle, tail])).toHaveLength(length);
+        expect({ tree, steps: steps <= length }).toEqual({ tree, steps: true });
+        steps = 0;
+      }
+    } finally { reassignRuleStepCtx.reset(); }
   });
 });

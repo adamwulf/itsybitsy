@@ -14,7 +14,7 @@ import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "../coordinator-t
 import { agentsDir, archiveDir } from "../runtime-names";
 import { makeAgent } from "../test-utils";
 import { localAgentHandle, type HandleCtx } from "../tui/agent-handle";
-import { reassignCandidates } from "../tui/agent-forest";
+import { reassignCandidates, reassignRuleStepCtx } from "../tui/agent-forest";
 import { managerForest } from "../tui/test-manager-forest";
 import {
   PEER_CLOSE, PEER_MAX_REPLY_BYTES, PeerErrorReply, PeerProtocolError, requestLifecycle, requestReassignCandidates, serveTrustedConnection,
@@ -176,6 +176,31 @@ describe("listReassignCandidates", () => {
     broken.metadataError = "meta.json id mismatch";
     expect(() => listReassignCandidates(agents, rows, REPOS(), { repo: "App", id: "solo" })).toThrow("Agent not found: solo");
     expect(listReassignCandidates(agents, rows, REPOS(), { repo: "App", id: "worker" })).not.toContain("solo");
+  });
+
+  test(`a ${MAX_REASSIGN_CANDIDATES}-agent manager chain is listed, and a pick from it revalidated, in one step per agent`, async () => {
+    // As the host holds them: read from disk (no managerAgent) and the tree's rows (through buildAgentTree).
+    const chainOf = () => Array.from({ length: MAX_REASSIGN_CANDIDATES }, (_, i) => {
+      const agent = makeAgent({ id: `agent-${i}`, repoPath: app, repoName: "App", repoRegistryName: "App" });
+      agent.meta.manager = i === 0 ? null : `agent-${i - 1}`;
+      agent.meta.created_epoch = i;
+      return agent;
+    });
+    const agents = chainOf();
+    const rows = chainOf();
+    buildAgentTree(rows);
+    let steps = 0;
+    reassignRuleStepCtx.set(() => { steps++; });
+    try {
+      const last = `agent-${MAX_REASSIGN_CANDIDATES - 1}`;
+      expect(listReassignCandidates(agents, rows, REPOS(), { repo: "App", id: last })).toHaveLength(MAX_REASSIGN_CANDIDATES - 1);
+      expect(steps).toBeLessThanOrEqual(MAX_REASSIGN_CANDIDATES);
+      steps = 0;
+      const read = mock<typeof readRepoAgents>(async () => ({ agents, errors: [], orphanedTmuxSessions: [], liveTmuxSessions: new Set<string>() }));
+      await expect(revalidateReassign(agents[0]!, last, read)).rejects.toThrow(`Circular dependency: '${last}' is a descendant of 'agent-0'`);
+      await revalidateReassign(agents.at(-1)!, "agent-0", read);
+      expect(steps).toBeLessThanOrEqual(2 * MAX_REASSIGN_CANDIDATES);
+    } finally { reassignRuleStepCtx.reset(); }
   });
 
   test(`more than ${MAX_REASSIGN_CANDIDATES} candidates are refused`, () => {

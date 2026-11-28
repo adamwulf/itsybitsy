@@ -44,7 +44,8 @@ export function parseReassignCandidatesRequest(raw: Record<string, unknown>): Re
 /**
  * The ids of the managers this machine's own `r` picker offers agent `id` in
  * the registered repo `repo` (ignoring case), in the picker's order. Memory
- * only, no IO:
+ * only, no IO, and linear in the agents (the rule looks up each manager at
+ * most once), so the cap applies to work already bounded:
  *
  * - `agents` is the watcher's last fully detected list (`lastDetectedAgents`,
  *   what the `agents` reply lists): the agent is resolved there, by its exact
@@ -77,7 +78,8 @@ export function listReassignCandidates(agents: readonly Agent[], rows: readonly 
  * the picker would offer now. So a parent that changed while the requesting
  * dashboard's picker was open (it became a descendant, a worker, or left) is
  * refused, never written. A null `manager` (make it a root) is always offered.
- * The refusals are reassignAgent's own words where it has them.
+ * The refusals are reassignAgent's own words where it has them. The check is
+ * linear in the repo's agents: one walk up the chosen manager's chain.
  */
 export async function revalidateReassign(agent: Agent, manager: string | null, read: typeof readRepoAgents): Promise<void> {
   const { agents } = await read(agent.repoPath, agent.repoName, false, agent.repoRegistryName);

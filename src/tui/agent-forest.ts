@@ -20,6 +20,7 @@
 import type { Agent, FlatEntry } from "../agents";
 import { isCoordinatorType } from "../coordinator-type-names";
 import type { RemoteAgent } from "../peers/peer-link";
+import { InjectionContext } from "../types";
 import { localAgentKey } from "./row-keys";
 
 /** What nestByManager needs to know about the items it nests. */
@@ -199,35 +200,76 @@ export function chainAgentOf(node: ForestNode): ChainAgent {
 }
 
 /**
- * The manager relation by metadata (`Agent.managerAgent`) for an agent that
- * went through buildAgentTree; for one that did not (a hand-built agent),
- * the agent in `agents` with its `meta.manager` id in its own repo, not
- * archived. Null when it names none, names itself, or names no such agent.
+ * The manager relation by metadata over `agents`, as a lookup answering each
+ * agent in O(1): `Agent.managerAgent` for an agent that went through
+ * buildAgentTree; for one that did not (a hand-built agent, one read from
+ * disk), the first agent of `agents` with its `meta.manager` id in its own
+ * repo, not archived, from an index built on the first such question only.
+ * Null when it names none, names itself, or names no such agent.
  */
-export function managerByMetadata(agent: Agent, agents: readonly Agent[]): Agent | null {
-  if (agent.managerAgent !== undefined) return agent.managerAgent;
-  const id = agent.meta.manager;
-  if (!id) return null;
-  const manager = agents.find((other) => other.id === id && other.repoPath === agent.repoPath && !other.archived);
-  return manager === undefined || manager === agent ? null : manager;
+function managerByMetadata(agents: readonly Agent[]): (agent: Agent) => Agent | null {
+  let byRepoAndId: Map<string, Agent> | null = null;
+  const lookupKey = (repoPath: string, id: string): string => `${repoPath}\0${id}`;
+  return (agent) => {
+    if (agent.managerAgent !== undefined) return agent.managerAgent;
+    const id = agent.meta.manager;
+    if (!id) return null;
+    if (byRepoAndId === null) {
+      byRepoAndId = new Map();
+      for (const other of agents) {
+        const key = lookupKey(other.repoPath, other.id);
+        if (!other.archived && !byRepoAndId.has(key)) byRepoAndId.set(key, other);
+      }
+    }
+    const manager = byRepoAndId.get(lookupKey(agent.repoPath, id));
+    return manager === undefined || manager === agent ? null : manager;
+  };
 }
 
 /**
- * Whether `candidate` is managed by `agent`, directly or further down: its
- * manager chain by metadata (managerByMetadata, which passes hidden repo
- * coordinators and never the drawn tree's cut) reaches `agent`. These are
- * the managers reassignAgent refuses as circular (getDescendantsRecursive
- * walks the same `meta.manager` relation on disk). The walk stops at a repeat.
+ * Test seam: called with each agent whose manager the reassign rule looks up
+ * (managedBy's walks), so a test counts the rule's steps instead of timing
+ * it. Does nothing outside tests.
  */
-function isManagedBy(candidate: Agent, agent: Agent, agents: readonly Agent[]): boolean {
+export const reassignRuleStepCtx = new InjectionContext<(agent: Agent) => void>(() => {});
+
+/**
+ * Whether a candidate is managed by `agent`, directly or further down: its
+ * manager chain by metadata (managerByMetadata, which passes hidden repo
+ * coordinators and never the drawn tree's cut) reaches an agent with
+ * `agent`'s id in its repo. These are the managers reassignAgent refuses as
+ * circular (getDescendantsRecursive walks the same `meta.manager` relation
+ * on disk).
+ *
+ * A walk goes up a candidate's chain and stops at a repeat (a cycle), at
+ * `agent`, at the chain's end, or at an agent an earlier walk answered.
+ * Every agent a walk passed has that walk's answer (each one's chain is the
+ * rest of the walk), so it is kept: over all of `agents` the walks look up
+ * each manager at most once, however deep the chains are.
+ */
+function managedBy(agent: Agent, agents: readonly Agent[]): (candidate: Agent) => boolean {
+  const managerOf = managerByMetadata(agents);
   const same = (a: Agent): boolean => a.id === agent.id && a.repoPath === agent.repoPath;
-  const seen = new Set<Agent>([candidate]);
-  for (let m = managerByMetadata(candidate, agents); m !== null; m = managerByMetadata(m, agents)) {
-    if (same(m)) return true;
-    if (seen.has(m)) return false;
-    seen.add(m);
-  }
-  return false;
+  const answered = new Map<Agent, boolean>();
+  return (candidate) => {
+    const known = answered.get(candidate);
+    if (known !== undefined) return known;
+    const walked = new Set<Agent>([candidate]);
+    let managed = false;
+    for (let at = candidate; ;) {
+      reassignRuleStepCtx.fn(at);
+      const m = managerOf(at);
+      if (m === null) break;
+      if (same(m)) { managed = true; break; }
+      const earlier = answered.get(m);
+      if (earlier !== undefined) { managed = earlier; break; }
+      if (walked.has(m)) break;
+      walked.add(m);
+      at = m;
+    }
+    for (const a of walked) answered.set(a, managed);
+    return managed;
+  };
 }
 
 /** Why the `r` picker does not offer an agent as another's manager (SPEC §8.7). */
@@ -245,14 +287,22 @@ export type ReassignExclusion = "other-repo" | "self" | "archived" | "worker" | 
  * coordinators, and the system coordinator is no agent row), so that case
  * only decides for a list read from disk, which holds them: the agent's
  * machine revalidates a remote pick against such a list (SPEC §20.4).
+ *
+ * Linear in `agents`: one walk up the candidate's chain, each manager looked
+ * up in O(1).
  */
 export function reassignExclusion(agent: Agent, candidate: Agent, agents: readonly Agent[]): ReassignExclusion | null {
+  return exclusion(agent, candidate, managedBy(agent, agents));
+}
+
+/** {@link reassignExclusion}'s rules, in order, with the descendant rule's answers from `managed`. */
+function exclusion(agent: Agent, candidate: Agent, managed: (candidate: Agent) => boolean): ReassignExclusion | null {
   if (candidate.repoPath !== agent.repoPath) return "other-repo";
   if (candidate.id === agent.id) return "self";
   if (candidate.archived) return "archived";
   if (candidate.meta.worker) return "worker";
   if (isCoordinatorType(candidate.meta.agentType)) return "coordinator";
-  if (isManagedBy(candidate, agent, agents)) return "descendant";
+  if (managed(candidate)) return "descendant";
   return null;
 }
 
@@ -260,9 +310,12 @@ export function reassignExclusion(agent: Agent, candidate: Agent, agents: readon
  * The managers the `r` picker offers `agent`, in `agents` order: the one rule
  * for the local picker (over the Agents tree's rows) and for the agent's
  * machine when a paired dashboard asks (`reassign-candidates`, SPEC §20.4).
+ * Linear in `agents`: one run of the descendant rule answers every
+ * candidate, each manager looked up at most once (managedBy).
  */
 export function reassignCandidates(agent: Agent, agents: readonly Agent[]): Agent[] {
-  return agents.filter((candidate) => reassignExclusion(agent, candidate, agents) === null);
+  const managed = managedBy(agent, agents);
+  return agents.filter((candidate) => exclusion(agent, candidate, managed) === null);
 }
 
 /**

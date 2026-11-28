@@ -11743,12 +11743,19 @@ describe("Unified peer repos in the Agents tree", () => {
     checkSelection("offline");
   });
 
-  test("the @ jump lists only local rows", () => {
+  test("the @ jump lists the remote agents with the local one, in tree order, and no remote-only header or peer coordinator", () => {
     const { dashboard } = setup();
     dashboard.handleInput("@");
     const items = assertDialog(dashboard.dialog, "fuzzy").allItems.map(stripAnsi);
-    expect(items.filter((item) => item.includes("agent-1"))).toHaveLength(1);
-    expect(items.some((item) => /Laptop|worker-abc|manager-def|itsybitsy|other-repo/.test(item))).toBe(false);
+    const names = items.map((item) => item.split("  ")[0]);
+    // One item per agent row, as `<repo>/<id>` here and `<peer>/<repo>/<id>` on a peer (SPEC §20.5 "The `@` jump").
+    expect(names).toEqual([
+      "test/agent-1", "Laptop C/app/agent-1", "Laptop B/itsybitsy/manager-def", "Laptop B/itsybitsy/worker-abc", "Laptop B/other-repo/agent-1",
+    ]);
+    const shown = dashboard.agentTree.visibleList.flatMap((row) => row.kind === "agent" ? [`${row.agent.repoName}/${row.agent.id}`]
+      : row.kind === "remote-agent" ? [`${row.peerName}/${row.remote.repoRegistryName}/${row.remote.id}`] : []);
+    expect(names).toEqual(shown);
+    expect(items[names.indexOf("Laptop B/itsybitsy/worker-abc")]).toContain("  abc-nick  ");
   });
 
   test("a selected remote agent shows its capture in the center and its fields in the info panel", async () => {
@@ -15473,20 +15480,29 @@ describe("Unified peer repos in the Agents tree", () => {
     }
   });
 
-  test("@ works on a remote row: it lists only local rows and lands on one", () => {
+  test("@ works on a remote row and lands on a local agent, and from a local row lands on a remote one", () => {
     const { dashboard, local } = setup();
     selectByKey(dashboard, WORKER_KEY);
     resetNotice(dashboard);
     dashboard.handleInput("@");
     expect(dashboard.notice).not.toBe(REMOTE_READ_ONLY_NOTICE);
-    const jump = assertDialog(dashboard.dialog, "fuzzy");
-    const items = jump.allItems.map(stripAnsi);
-    expect(items.some((item) => /Laptop|worker-abc|manager-def|itsybitsy/.test(item))).toBe(false);
-    jump.onSelect(items.findIndex((item) => item.includes("agent-1")));
+    let jump = assertDialog(dashboard.dialog, "fuzzy");
+    jump.onSelect(jump.allItems.map(stripAnsi).findIndex((item) => item.startsWith("test/agent-1  ")));
     expect(dashboard.selectedAgent).toBe(local);
     expect(keyOf(dashboard)).toBeNull();
     expect(dashboard.infoPanel.remote).toBeNull();
     expect(dashboard.infoPanel.agent).toBe(local);
+
+    // The same id on an offline peer, in another repo: its own row, through the shared selection.
+    dashboard.handleInput("@");
+    jump = assertDialog(dashboard.dialog, "fuzzy");
+    jump.onSelect(jump.allItems.map(stripAnsi).findIndex((item) => item.startsWith("Laptop C/app/agent-1  ")));
+    expect(dashboard.dialog).toBeNull();
+    expect(keyOf(dashboard)).toBe(agentKey(PEER_C, "app", "agent-1"));
+    expect(dashboard.selectedAgent).toBeNull();
+    expect(dashboard.infoPanel.remote).toMatchObject({ peerId: PEER_C });
+    expect(dashboard.rightPane.mode).toBe("AGENT LOG");
+    expect(dashboard.focus).toBe("agent-tree");
   });
 
   test("every allowlisted key still works on a remote row", () => {

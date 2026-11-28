@@ -675,9 +675,8 @@ export async function processSpawnRequests(
 
 /**
  * Establish WHO a request is from. Identity comes from the agent's own record,
- * never from the request. Enabled agents must match their seal. A spawn from
- * an explicitly sandbox-disabled agent may have no seal (Codex still needs
- * the broker under its native sandbox). `verb` names the action ("spawn", ...).
+ * never from the request. Enabled agents must match their seal. An explicitly
+ * sandbox-disabled agent may have no seal for a spawn, list or remote send.
  */
 export async function verifyBrokerRequester(
   agentId: string,
@@ -708,15 +707,14 @@ export async function verifyBrokerRequester(
   }
   // Disabled agents deliberately have no seal. Like resume, accept only a
   // genuine missing-record result in that mode; mismatches, corruption and
-  // read failures still fail closed. Other broker operations keep their
-  // existing seal requirement (disabled callers use their direct paths).
-  const unsealedDisabledSpawn = verb === "spawn"
+  // read failures still fail closed.
+  const unsealedDisabledRequest = (verb === "spawn" || verb === "list")
     && meta.sandbox?.enabled === false
     && !verification.ok
     && verification.field === "(missing)";
   const unsealedDisabledSend = verb === "send remotely" && meta.worktree === true
     && meta.sandbox?.enabled === false && !verification.ok && verification.field === "(missing)";
-  if (!verification.ok && !unsealedDisabledSpawn && !unsealedDisabledSend) {
+  if (!verification.ok && !unsealedDisabledRequest && !unsealedDisabledSend) {
     return {
       ok: false,
       result: brokerFail(
@@ -741,9 +739,8 @@ export async function verifyBrokerRequester(
 
 /**
  * The `op` field of a request. A request that names an `op` is not a spawn:
- * `"ask"` is a question (ask-broker.ts), `"send"` is a message (send-broker.ts),
- * and every other value is left to the lifecycle broker (lifecycle-broker.ts),
- * which refuses the ones it does not know.
+ * list, ask and send requests have dedicated handlers. The lifecycle broker
+ * receives the remaining operations and refuses the ones it does not know.
  */
 function requestOp(text: string): { present: false } | { present: true; op: unknown } {
   try {
@@ -767,6 +764,10 @@ async function handleOneRequest(
   const named = requestOp(text);
   if (named.present) {
     // Lazy imports: these modules import this one.
+    if (named.op === "list") {
+      const { handleListRequest } = await import("./list-broker");
+      return handleListRequest({ agentId, repoPath, agentDir, id, text }, deps);
+    }
     if (named.op === "ask") {
       const { handleAskRequest } = await import("./ask-broker");
       return handleAskRequest({ agentId, repoPath, agentDir, id, text }, deps);

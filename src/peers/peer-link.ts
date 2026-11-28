@@ -5,6 +5,11 @@ import { parseEscRequest, type RemoteEscRequest } from "./remote-esc";
 import {
   isRemoteManagerId, MAX_REASSIGN_CANDIDATES, parseReassignCandidatesRequest, REMOTE_MANAGER_ID_MAX_CHARS, type ReassignCandidatesRequest,
 } from "./remote-reassign";
+import {
+  clampSnapshotWidth, parseSnapshotNoteRequest, parseSnapshotRequest, PEER_SNAPSHOT_TIMEOUT_MS,
+  type HostSnapshot, type RemoteSnapshotNoteRequest, type RemoteSnapshotReply, type RemoteSnapshotRequest,
+} from "./remote-snapshot";
+import { snapshotHead } from "../agent-snapshot";
 import { trackSendCleanup } from "../send-cleanup";
 import { singleLine } from "./single-line";
 /**
@@ -28,7 +33,7 @@ import { singleLine } from "./single-line";
  * A stream whose first byte is 1 is a long-lived remote terminal, served by
  * terminal-host.ts (SPEC §20.4 "Remote terminal").
  *
- * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads and the agent probe (agent-reads.ts), new-agent, lifecycle, reassign-candidates, acknowledge, permissions, agent-esc and send.
+ * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads and the agent probe (agent-reads.ts), new-agent, lifecycle, reassign-candidates, acknowledge, permissions, agent-esc, the snapshot ops (remote-snapshot.ts) and send.
  * A `watch-log` reply (`ib export-logs`, "Watch log copies") is framed like `agent-diff`.
  *
  * A request over its op-specific cap, or one that is not UTF-8, not JSON, not an object
@@ -424,6 +429,55 @@ function encodeDiffReply({ base: mergeBase, patch, manager }: AgentDiff, base: A
     patch,
     ...(manager ? [manager.patch] : []),
   ];
+}
+
+/**
+ * The newest part of `text` whose bytes inside a JSON string fit `budget`:
+ * its newest whole lines, then as much of the end of the line before them as
+ * fits, cut on a code point.
+ */
+function newestFitting(text: string, budget: number): string {
+  const lines = text.split("\n");
+  let remaining = budget;
+  let first = lines.length;
+  // Each kept line costs its JSON text, and the escaped line break after it but for the last.
+  while (first > 0) {
+    const cost = jsonBytes(lines[first - 1]) - 2 + (first < lines.length ? 2 : 0);
+    if (cost > remaining) break;
+    remaining -= cost;
+    first--;
+  }
+  const tail = lines.slice(first).join("\n");
+  if (first === 0) return tail;
+  if (first < lines.length) remaining -= 2;
+  const chars = Array.from(lines[first - 1]!);
+  let start = chars.length;
+  while (start > 0) {
+    const cost = jsonBytes(chars[start - 1]) - 2;
+    if (cost > remaining) break;
+    remaining -= cost;
+    start--;
+  }
+  if (start === chars.length) return tail;
+  return chars.slice(start).join("") + (first < lines.length ? "\n" : "") + tail;
+}
+
+/**
+ * An `agent-snapshot` reply (SPEC §20.4 "Remote snapshots"): the snapshot's
+ * name, state and reason, each one line with its control and format
+ * characters dropped, and `text`, the unwrapped body: the State and Reason
+ * header the two fields make, then the capture, cleaned with
+ * {@link cleanLines}. A capture whose reply is over the cap keeps its newest
+ * lines that fit, as a pane read does, under the whole header.
+ */
+function encodeSnapshotReply({ name, state, reason, capture }: HostSnapshot): Uint8Array {
+  const fields = { op: "agent-snapshot", name: cleanField(name), state: cleanField(state), reason: cleanField(reason) };
+  const head = snapshotHead(fields.state, fields.reason);
+  const encode = (kept: string) => encodeJson({ ...fields, text: head + kept });
+  const body = cleanLines(capture);
+  const reply = encode(body);
+  if (reply.length <= PEER_MAX_REPLY_BYTES) return reply;
+  return encode(newestFitting(body, PEER_MAX_REPLY_BYTES - encode("").length));
 }
 
 /**
@@ -1330,6 +1384,59 @@ export function requestAgentEsc(conn: PairConnection, repo: string, id: string, 
   }), { setTimer, timeout: [15_000, new Error("Esc request timed out")] });
 }
 
+/** The longest name, state and reason an `agent-snapshot` reply may carry, cleaned (the host's are under 50, 14 and 70). */
+const SNAPSHOT_FIELD_CHARS = { name: 128, state: 64, reason: 256 } as const;
+
+/**
+ * `S` on one of the other install's agents (SPEC §20.4 "Remote snapshots"):
+ * its machine takes and saves the snapshot, its wrapped body at `width`
+ * (clamped by `clampSnapshotWidth`), and answers with its name,
+ * state, reason and capture, each cleaned again here. The reply's `text` must
+ * start with the header its state and reason make. A busy refusal is a
+ * {@link PeerBusyReply}. A timeout or a lost reply is a failure.
+ */
+export function requestAgentSnapshot(conn: PairConnection, repo: string, id: string, width: number, setTimer: Timer): Promise<RemoteSnapshotReply> {
+  const bytes = encodeJson({ op: "agent-snapshot", repo, id, width: clampSnapshotWidth(width) });
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) return Promise.reject(new Error("Snapshot request exceeds the request limit"));
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => {
+      if (reply.op !== "agent-snapshot") return NOT_SUCCESS;
+      const field = (key: keyof typeof SNAPSHOT_FIELD_CHARS) => {
+        const value = reply[key];
+        if (typeof value !== "string") return null;
+        const clean = cleanField(value);
+        return clean.length <= SNAPSHOT_FIELD_CHARS[key] ? clean : null;
+      };
+      const name = field("name"), state = field("state"), reason = field("reason");
+      if (name === null || state === null || reason === null || typeof reply.text !== "string") return NOT_SUCCESS;
+      const head = snapshotHead(state, reason);
+      const text = cleanLines(reply.text);
+      return text.startsWith(head) ? { name, state, reason, capture: text.slice(head.length) } : NOT_SUCCESS;
+    },
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-snapshot reply",
+    busy: true,
+  }), { setTimer, timeout: [PEER_SNAPSHOT_TIMEOUT_MS, new Error("Agent snapshot request timed out")] });
+}
+
+/**
+ * `S`'s note on a snapshot `requestAgentSnapshot` saved: its machine writes
+ * `note` next to snapshot `name` of the agent. The request is JSON under the
+ * 4096-byte cap, so a longer one is refused here before anything is written.
+ */
+export function requestAgentSnapshotNote(conn: PairConnection, repo: string, id: string, name: string, note: string, setTimer: Timer): Promise<void> {
+  const bytes = encodeJson({ op: "agent-snapshot-note", repo, id, name, note });
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) {
+    return Promise.reject(new Error(`Note too long: its request is over ${PEER_MAX_REQUEST_BYTES} bytes`));
+  }
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => reply.ok === true ? undefined : NOT_SUCCESS,
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-snapshot-note reply",
+    busy: true,
+  }), { setTimer, timeout: [PEER_SNAPSHOT_TIMEOUT_MS, new Error("Snapshot note request timed out")] });
+}
+
 export const SEND_UNKNOWN = "outcome unknown — check the agent";
 
 /** `milestone` gets the bytes of `bytes` written so far, after each write. */
@@ -1651,6 +1758,18 @@ export interface PeerResponderDeps {
   permissions?(request: RemotePermissionRequest, readPeerName: () => Promise<string | null>): Promise<RemotePermissionOutcome>;
   /** [Send Esc] on one of this machine's agents (remote-esc.ts). Without it the request is refused. */
   sendAgentEsc?(request: RemoteEscRequest, readPeerName: () => Promise<string | null>): Promise<void>;
+  /**
+   * `S` on one of this machine's agents (`takeRemoteSnapshot` in
+   * remote-snapshot.ts): a bounded fresh capture, then the local snapshot
+   * code and its four files, with the pairing (`readPeerName`) re-checked
+   * before they are written. Throws for an agent the `agents` reply does not
+   * list or a coordinator, and once `signal` aborts, with its capture's
+   * process group gone and nothing written; nothing is sent then. Without it
+   * the request is refused.
+   */
+  takeSnapshot?(request: RemoteSnapshotRequest, signal: AbortSignal, readPeerName: () => Promise<string | null>): Promise<HostSnapshot>;
+  /** `S`'s note on a snapshot `takeSnapshot` saved (`saveRemoteSnapshotNote`), the pairing re-checked before it is written. */
+  saveSnapshotNote?(request: RemoteSnapshotNoteRequest, signal: AbortSignal, readPeerName: () => Promise<string | null>): Promise<void>;
   startAgent?(request: Record<string, unknown>, readPeerName: () => Promise<string | null>): Promise<string>;
   /** A framed new-agent request: validate, receive the bodies, then spawn within {@link withStartDeadline}. */
   startAgentWithFiles?(header: NewAgentHeader, peerId: string, readPeerName: () => Promise<string | null>, body: Pick<PairStream, "read">, options: StartReceiptOptions): Promise<string>;
@@ -2121,6 +2240,31 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     },
     errorReason: cleanRemoteText,
     failureLine: (reason, { from }) => `peer link: agent-esc from ${from} failed: ${reason}`,
+  },
+  // `S` (SPEC §20.4 "Remote snapshots"): a bounded tmux capture and file
+  // writes, asynchronously, under the right-pane reads' shared slots.
+  "agent-snapshot": {
+    answer: async (request, { deps, signal, readPeerName }) => {
+      const parsed = parseSnapshotRequest(request);
+      if (!deps.takeSnapshot) throw new Error("Remote snapshots are unavailable");
+      return encodeSnapshotReply(await deps.takeSnapshot(parsed, signal, readPeerName));
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: agent-snapshot from ${from} failed: ${reason}`,
+    recheckPairing: true,
+    rightPaneRead: true,
+  },
+  "agent-snapshot-note": {
+    answer: async (request, { deps, signal, readPeerName }) => {
+      const parsed = parseSnapshotNoteRequest(request);
+      if (!deps.saveSnapshotNote) throw new Error("Remote snapshot notes are unavailable");
+      await deps.saveSnapshotNote(parsed, signal, readPeerName);
+      return encodeJson({ ok: true });
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: agent-snapshot-note from ${from} failed: ${reason}`,
+    recheckPairing: true,
+    rightPaneRead: true,
   },
 };
 

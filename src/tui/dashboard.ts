@@ -5,7 +5,8 @@ import { repoRowKey } from "./row-keys";
 import { lifecyclePast, type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteRowChange } from "../peers/remote-lifecycle";
 import type { RemotePermissionOutcome, RemotePermissionRequest } from "../peers/remote-permissions";
 import { pushFailedNotice } from "../push-failure";
-import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial } from "../peers/remote-start-caller";
+import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial, remoteSnapshotDenial } from "../peers/remote-start-caller";
+import { saveRemoteSnapshotNote, takeRemoteSnapshot, type RemoteSnapshotReply } from "../peers/remote-snapshot";
 /**
  * Main TUI dashboard — agent tree + live tmux pane + all keybindings.
  * Composes AgentTree, TmuxPane, RightPane, StatusBar, and dialog system.
@@ -2388,6 +2389,28 @@ export class DashboardComponent implements Component {
       denial: reason => remoteLifecycleDenial(reason, "reassign"),
       action: "reassign",
     }, (service, { id, repo }) => service.fetchReassignCandidates(row.peerId, repo, id));
+  }
+
+  /**
+   * `S` on a remote agent (SPEC §20.4 "Remote snapshots"): its machine saves
+   * the snapshot, wrapped at `width`, and answers with what the viewer's copy
+   * needs. Pending like a lifecycle command.
+   */
+  runRemoteSnapshot(row: Extract<RemoteEntry, { kind: "remote-agent" }>, width: number): Promise<RemoteSnapshotReply> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote snapshots are unavailable",
+      denial: remoteSnapshotDenial,
+      action: "snapshot",
+    }, (service, { id, repo }) => service.takeRemoteSnapshot(row.peerId, repo, id, width));
+  }
+
+  /** `S`'s note on a remote agent's snapshot `name`, written on its machine. Pending like a lifecycle command. */
+  runRemoteSnapshotNote(row: Extract<RemoteEntry, { kind: "remote-agent" }>, name: string, note: string): Promise<void> {
+    return this.withPendingCommand(row, {
+      unavailable: "Remote snapshots are unavailable",
+      denial: remoteSnapshotDenial,
+      action: "snapshot-note",
+    }, (service, { id, repo }) => service.saveRemoteSnapshotNote(row.peerId, repo, id, name, note));
   }
 
   /**
@@ -4891,6 +4914,13 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   // the agents the link reports, in memory.
   peerDeps.reassignCandidates = (request) => listReassignCandidates(dashboard.watcher?.lastDetectedAgents ?? [],
     dashboard.agentTree.flatList.flatMap((row) => row.kind === "agent" ? [row.agent] : []), dashboard.repos, request);
+  // `S` from a paired dashboard (SPEC §20.4 "Remote snapshots") on the agents the link reports: logged and shown here.
+  const snapshotOptions = (signal: AbortSignal, readPeerName: () => Promise<string | null>) =>
+    ({ signal, readPeerName, log: logToWatchLog, notice: (message: string) => dashboard.setNotice(message, "info") });
+  peerDeps.takeSnapshot = (request, signal, readPeerName) =>
+    takeRemoteSnapshot(dashboard.watcher?.lastDetectedAgents ?? [], request, snapshotOptions(signal, readPeerName));
+  peerDeps.saveSnapshotNote = (request, signal, readPeerName) =>
+    saveRemoteSnapshotNote(dashboard.watcher?.lastDetectedAgents ?? [], request, snapshotOptions(signal, readPeerName));
   // Remote terminals (SPEC §20.4) attach to the same agents the link reports.
   peerDeps.terminal = localTerminalHost(() => dashboard.watcher?.lastDetectedAgents ?? []);
   const peerService = new PeerService(peerDeps);

@@ -443,6 +443,21 @@ export async function captureTmuxOutput(tmuxSession: string, lines = 5000): Prom
 }
 
 /**
+ * The command {@link captureTmuxOutputResult} runs: the last `lines` logical
+ * lines of the session's pane. A peer's `S` runs the same command on its host
+ * (src/peers/remote-snapshot.ts), through a bounded runner.
+ *
+ * -J joins tmux's soft-wrapped continuation lines back into single logical
+ * lines (program-emitted \n are preserved). State detection consumes these
+ * UNWRAPPED logical lines so a marker never straddles a physical wrap
+ * boundary and the last-N-line windows measure real content, not the pane's
+ * former wrap width. See parse-state.ts windows (RECENT/STANDARD/BROAD).
+ */
+export function tmuxCaptureCommand(tmuxSession: string, lines = 5000): string[] {
+  return ["tmux", "capture-pane", "-t", tmuxSessionTarget(tmuxSession), "-p", "-J", `-S`, `-${lines}`, "-E", "-"];
+}
+
+/**
  * Capture tmux output without collapsing every failure into "session missing".
  *
  * A failed capture is an unavailable observation, not proof that the session
@@ -455,15 +470,7 @@ export async function captureTmuxOutputResult(
   lines = 5000
 ): Promise<TmuxCaptureResult> {
   try {
-    // -J joins tmux's soft-wrapped continuation lines back into single logical
-    // lines (program-emitted \n are preserved). State detection consumes these
-    // UNWRAPPED logical lines so a marker never straddles a physical wrap
-    // boundary and the last-N-line windows measure real content, not the pane's
-    // former wrap width. See parse-state.ts windows (RECENT/STANDARD/BROAD).
-    const proc = spawnCtx.runner(
-      ["tmux", "capture-pane", "-t", tmuxSessionTarget(tmuxSession), "-p", "-J", `-S`, `-${lines}`, "-E", "-"],
-      { stdout: "pipe", stderr: "pipe" }
-    );
+    const proc = spawnCtx.runner(tmuxCaptureCommand(tmuxSession, lines), { stdout: "pipe", stderr: "pipe" });
     const [raw, stderr, exitCode] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),

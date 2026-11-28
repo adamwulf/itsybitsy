@@ -36,7 +36,9 @@ import {
 } from "../agent-permissions";
 import { pushFailedNotice } from "../push-failure";
 import { repoDisplayName, type RepoEntry } from "../registry";
-import { sendTmuxEscape } from "../tmux-poller";
+import { captureTmuxOutput, sendTmuxEscape } from "../tmux-poller";
+import { NO_TMUX_OUTPUT, PEER_SNAPSHOT_IO, saveAgentSnapshot, saveSnapshotNote } from "../agent-snapshot";
+import { clampSnapshotWidth, remoteSnapshotPrefix, saveRemoteSnapshotCopy } from "../peers/remote-snapshot";
 import { openInGhostty } from "../ghostty";
 import { openRemoteTerminal } from "../peers/terminal-window";
 import { remoteTerminalDenial } from "../peers/remote-start-caller";
@@ -61,7 +63,21 @@ export type HandleCtx = Pick<ActionCtx,
   | "agentTree" | "remoteSelection" | "repos" | "peerService" | "dialog" | "tui"
   | "setNotice" | "showDialog" | "closeDialog" | "executeAndRefresh"
   | "submitRemoteMessage" | "runRemoteRowCommand" | "runRemotePermissions" | "runRemoteEsc" | "runRemoteRowChange"
-  | "readRemoteReassignCandidates" | "acknowledgePeerQuestion">;
+  | "readRemoteReassignCandidates" | "runRemoteSnapshot" | "runRemoteSnapshotNote" | "acknowledgePeerQuestion">;
+
+/** A snapshot `S` saved, as its notice and note dialog name it (SPEC §20.4 "Remote snapshots"). */
+export interface AgentSnapshotResult {
+  /**
+   * `snapshot-<timestamp>-<state>`: a local agent's snapshot, in its
+   * debug-logs; for a remote agent, this machine's copy of it, in its
+   * snapshots folder after the copy's `<peer>-<repo>-<id>-` prefix.
+   */
+  readonly name: string;
+  /** What state detection found (a remote agent's, `unknown` unless it is one of the states). */
+  readonly state: string;
+  /** Save the trimmed, non-empty note with it; resolves to the failure's notice, or null once it is saved. */
+  saveNote(note: string): Promise<string | null>;
+}
 
 /**
  * How a send drives the frozen dialog that started it (plan Phase 5). A local
@@ -187,6 +203,16 @@ export interface AgentHandle extends RowAccess, MessageRecipient {
    * a notice (no session, or the startup caller's denial for a peer).
    */
   openTerminal(): boolean;
+  /**
+   * `S`: save a snapshot of its pane, the wrapped body at `width` (the center
+   * pane's). Locally the local snapshot code writes it; remotely its machine
+   * does, and this machine writes its own copy (SPEC §20.4 "Remote
+   * snapshots"). Resolves to the snapshot, or to null when it failed, with
+   * its notice: `No tmux output captured` when there was nothing to capture,
+   * else `Snapshot error: …`. The handler shows the saved notice, then asks
+   * {@link canOpenResult} before it opens the note dialog.
+   */
+  snapshot(width: number): Promise<AgentSnapshotResult | null>;
   /**
    * Get an answer to its question ready, then run `answer` with the text to
    * send. A local agent's path dialog opens here, and cancelling it shows
@@ -359,6 +385,7 @@ function remoteAgentCapabilities(row: RemoteAgentEntry): ReadonlySet<Capability>
       "nuke",
       "reassign",
       "diff-vs-manager",
+      "snapshot",
     ];
   return new Set([...REMOTE_ROW_CAPABILITIES, "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans", ...actions]);
 }
@@ -505,6 +532,21 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
       });
       return true;
     },
+    snapshot: async (width) => {
+      try {
+        const capture = await captureTmuxOutput(agent.meta.tmux_session);
+        if (!capture) { ctx.setNotice(NO_TMUX_OUTPUT, "error"); return null; }
+        const saved = await saveAgentSnapshot(agent, capture, width);
+        return {
+          name: saved.name,
+          state: saved.state,
+          saveNote: (note) => saveSnapshotNote(saved.notePaths, note).then(() => null, (err) => `Note save error: ${err}`),
+        };
+      } catch (err) {
+        ctx.setNotice(`Snapshot error: ${err}`, "error");
+        return null;
+      }
+    },
     prepareAnswer: (text, answer) => stageLocal(ctx, agent, text, "Answer cancelled", answer),
     sendAnswer: (text) => deliverLocal(ctx, agent, text),
     select: () => ctx.agentTree.selectAgent(agent),
@@ -644,6 +686,36 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
         peerId: row.peerId, peerName: row.peerName, repo: row.remote.repoRegistryName, agent: row.remote.id,
       }).then((result) => ctx.setNotice(result.message, result.ok ? "info" : "error"));
       return true;
+    },
+    snapshot: async (width) => {
+      // Its machine saves the snapshot; this machine's copy is named from
+      // validated values only, never from the reply (remote-snapshot.ts).
+      const source = { peerId: row.peerId, repo: row.remote.repoRegistryName, id: row.remote.id };
+      const sent = clampSnapshotWidth(width);
+      try {
+        // Refused before any request: a copy could not be named.
+        remoteSnapshotPrefix(source);
+        const reply = await ctx.runRemoteSnapshot(row, sent);
+        const copy = await saveRemoteSnapshotCopy(source, reply, sent);
+        return {
+          name: copy.name,
+          state: copy.state,
+          saveNote: async (note) => {
+            try {
+              // On its machine first, as the local note writes the debug-logs copy first.
+              await ctx.runRemoteSnapshotNote(row, reply.name, note);
+              await saveSnapshotNote(copy.notePaths, note, PEER_SNAPSHOT_IO);
+              return null;
+            } catch (err) {
+              return `Note save error: ${err instanceof Error ? err.message : String(err)}`;
+            }
+          },
+        };
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        ctx.setNotice(reason === NO_TMUX_OUTPUT ? reason : `Snapshot error: ${reason}`, "error");
+        return null;
+      }
     },
     prepareAnswer: (text, answer) => answer(text),
     sendAnswer: (text, controls) => sendRemote(ctx, row, text, controls),

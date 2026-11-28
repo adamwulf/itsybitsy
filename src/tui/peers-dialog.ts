@@ -42,6 +42,9 @@ export interface PeersDialogService {
   acknowledgeRemoteQuestion(peerId: string, repo: string, questionId: string): Promise<void>;
   remotePermissions: import("../peers/service").PeerService["remotePermissions"];
   sendRemoteEsc: import("../peers/service").PeerService["sendRemoteEsc"];
+  /** `S` on a remote agent and its note (`agent-snapshot`, plan Phase 10). */
+  takeRemoteSnapshot: import("../peers/service").PeerService["takeRemoteSnapshot"];
+  saveRemoteSnapshotNote: import("../peers/service").PeerService["saveRemoteSnapshotNote"];
   fetchAgentDiff: import("../peers/service").PeerService["fetchAgentDiff"];
   fetchAgentPrompt: import("../peers/service").PeerService["fetchAgentPrompt"];
   /** The right pane's reads of a remote agent (remote-pane-reader.ts, plan Phase 8). */

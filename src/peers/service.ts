@@ -75,10 +75,11 @@ import { finishRecovery, sweepDiffCopies, sweepOutgoingDirectories } from "./tra
 
 import { createPeerOutboxPoll, type pollPeerOutbox } from "./peer-outbox";
 import type { AttachmentEntry, SendHeader } from "./send-frame";
-import { cleanRemoteText, requestAcknowledge, requestAgentEsc, requestLifecycle, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
+import { cleanRemoteText, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
+import type { RemoteSnapshotReply } from "./remote-snapshot";
 import { createMessageReceiver, targetLabel } from "./receive-message";
 import { createAttachmentReceiver, totalBytes } from "./receive-attachments";
-import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial, remoteStartDenialAtStartup, remoteTerminalDenial } from "./remote-start-caller";
+import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial, remoteSnapshotDenial, remoteStartDenialAtStartup, remoteTerminalDenial } from "./remote-start-caller";
 import { acquireEndpointLock, releaseEndpointLock, renewEndpointLease, type EndpointLockResult } from "./endpoint-lock";
 import { loadOrCreateIdentity, type PeerIdentity } from "./identity";
 import { isIrohTooLong, loadIroh, type IrohCloseInfo, type IrohPath } from "./iroh";
@@ -192,6 +193,9 @@ export interface PeerServiceDeps {
   reassignCandidates?: PeerResponderDeps["reassignCandidates"];
   /** This machine's watch log files for a peer's `watch-log` request (`ib export-logs`). */
   readWatchLog?: PeerResponderDeps["readWatchLog"];
+  /** `S` from a paired dashboard on this machine's agents, and its note (`takeRemoteSnapshot`, `saveRemoteSnapshotNote` in remote-snapshot.ts). */
+  takeSnapshot?: PeerResponderDeps["takeSnapshot"];
+  saveSnapshotNote?: PeerResponderDeps["saveSnapshotNote"];
   remoteStartDenial: string | null | Promise<string | null>;
   remoteLifecycle?: RemoteLifecycleDeps;
   remoteQuestions?: RemoteQuestionDeps;
@@ -1109,6 +1113,30 @@ export class PeerService {
     await requestAgentEsc(conn, repo, id, this.deps.setTimer);
   }
 
+  /** The connected link for `S` on `peerId`'s agent: the startup caller decision worded for snapshots, the pairing, the link. */
+  private async snapshotLink(peerId: string): Promise<PairConnection> {
+    if (this.remoteStartDenial !== null) throw new Error(remoteSnapshotDenial(this.remoteStartDenial));
+    const machine = await this.peerName(peerId);
+    if (machine === null) throw new Error("Machine is no longer paired");
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error(`${machine} is disconnected`);
+    return conn;
+  }
+
+  /**
+   * `S` on a paired machine's agent (SPEC §20.4 "Remote snapshots"): its
+   * machine saves the snapshot, wrapped at `width`, and answers with what
+   * the viewer's copy needs.
+   */
+  async takeRemoteSnapshot(peerId: string, repo: string, id: string, width: number): Promise<RemoteSnapshotReply> {
+    return requestAgentSnapshot(await this.snapshotLink(peerId), repo, id, width, this.deps.setTimer);
+  }
+
+  /** `S`'s note on snapshot `name` that {@link takeRemoteSnapshot} saved on `peerId`. */
+  async saveRemoteSnapshotNote(peerId: string, repo: string, id: string, name: string, note: string): Promise<void> {
+    await requestAgentSnapshotNote(await this.snapshotLink(peerId), repo, id, name, note, this.deps.setTimer);
+  }
+
   /** With `request.files`, `transfer.filesDir` holds the staged bodies, numbered as in {@link sendRemoteMessage}. */
   async startRemoteAgent(peerId: string, request: RemoteNewAgentRequest, transfer?: OutgoingTransfer): Promise<string> {
     if (this.remoteStartDenial !== null) throw new Error(this.remoteStartDenial);
@@ -1446,6 +1474,8 @@ export class PeerService {
           readDenials: this.deps.readDenials,
           readProbe: this.deps.readProbe,
           reassignCandidates: this.deps.reassignCandidates,
+          takeSnapshot: this.deps.takeSnapshot,
+          saveSnapshotNote: this.deps.saveSnapshotNote,
           readWatchLog: this.deps.readWatchLog,
           transfers: this.transfers,
           terminal: this.deps.terminal,

@@ -136,6 +136,8 @@ class FakePeerService implements PeersDialogService {
   acknowledgeRemoteQuestion: PeersDialogService["acknowledgeRemoteQuestion"] = async () => {};
   remotePermissions: PeersDialogService["remotePermissions"] = async () => { throw new Error("Unexpected permissions request"); };
   sendRemoteEsc: PeersDialogService["sendRemoteEsc"] = async () => { throw new Error("Unexpected Esc request"); };
+  takeRemoteSnapshot: PeersDialogService["takeRemoteSnapshot"] = async () => { throw new Error("Unexpected snapshot request"); };
+  saveRemoteSnapshotNote: PeersDialogService["saveRemoteSnapshotNote"] = async () => { throw new Error("Unexpected snapshot note request"); };
   startRemoteAgent: PeersDialogService["startRemoteAgent"] = async () => { throw new Error("Unexpected remote start"); };
   state: PeerServiceView;
   constructor(links: PeerLinkState[]) {
@@ -404,7 +406,8 @@ const KEYS: readonly KeyCase[] = [
   k("O", { local: ran("handleOpenDiffToolVsManager"), remote: "A" }),
   k("G", { local: ran("handleOpenGhostty"), remote: "" }),
   k("C", { local: ran("handleOpenGhosttyTmux"), remote: "AC" }),
-  k("S", { local: ran("handleSnapshot"), remote: "" }),
+  // Plan Phase 10: a remote agent's machine saves the snapshot.
+  k("S", { local: ran("handleSnapshot"), remote: "A" }),
   // App
   k("?", { local: ran("handleHelp"), remote: ALL }),
   k("h", { local: ran("handleSetup"), remote: ALL }),
@@ -457,7 +460,7 @@ const PALETTE: readonly PaletteCase[] = [
   { label: "open diff vs manager in tool — O", local: ran("handleOpenDiffToolVsManager"), remote: "A" },
   { label: "open in Ghostty (repo/worktree) — G", local: ran("handleOpenGhostty"), remote: "" },
   { label: "open in Ghostty (Claude tmux) — C", local: ran("handleOpenGhosttyTmux"), remote: "AC" },
-  { label: "debug snapshot — S", local: ran("handleSnapshot"), remote: "" },
+  { label: "debug snapshot — S", local: ran("handleSnapshot"), remote: "A" },
   { label: "fuzzy jump to agent/repo/coordinator — @", local: ran("handleFuzzyAgent"), remote: ALL },
   { label: "add repo — A", local: ran("handleAddRepo"), remote: ALL },
   { label: "remove repo — D", local: REMOVE_REPO, remote: "" },

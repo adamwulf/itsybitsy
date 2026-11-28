@@ -97,6 +97,8 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
     runRemoteEsc: (row) => { calls.remoteEsc.push(row); return escSent; },
     runRemoteRowChange: (row, change) => { calls.remoteChanges.push([row, change]); return changeOutcome; },
     readRemoteReassignCandidates: (row) => { calls.remoteCandidateReads.push(row); return candidates; },
+    runRemoteSnapshot: async () => { throw new Error("Unexpected remote snapshot"); },
+    runRemoteSnapshotNote: async () => { throw new Error("Unexpected remote snapshot note"); },
     acknowledgePeerQuestion: async (peer, id) => { calls.peerAcks.push([peer, id]); },
   };
   return {
@@ -166,8 +168,9 @@ describe("agent handle: capability sets", () => {
       ...REMOTE_ROW_CAPABILITIES,
       "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans",
       "merge", "retire", "pause", "resume", "permissions", "diff", "nickname", "nuke", "reassign", "diff-vs-manager",
+      "snapshot",
     ].sort() as Capability[]);
-    for (const local of ["input", "worktree", "ghostty", "snapshot", "clone-here"] as const) {
+    for (const local of ["input", "worktree", "ghostty", "clone-here"] as const) {
       expect(handle.capabilities.has(local)).toBe(false);
       expect(handle.refusal(local)).toEqual(READ_ONLY);
     }
@@ -176,7 +179,7 @@ describe("agent handle: capability sets", () => {
   test("a remote repo coordinator keeps send, scroll, questions, terminal, mark and ERRORS' keys, but no lifecycle action", () => {
     const handle = remoteAgentHandle(makeCtx().ctx, remoteRow({ agentType: "repo-coordinator" }));
     expect(sorted(handle.capabilities)).toEqual([...REMOTE_ROW_CAPABILITIES, "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans"].sort() as Capability[]);
-    for (const action of ["merge", "retire", "pause", "resume", "permissions", "diff", "nickname", "nuke", "reassign", "diff-vs-manager"] as const) {
+    for (const action of ["merge", "retire", "pause", "resume", "permissions", "diff", "nickname", "nuke", "reassign", "diff-vs-manager", "snapshot"] as const) {
       expect(handle.capabilities.has(action)).toBe(false);
       expect(handle.refusal(action)).toEqual(READ_ONLY);
     }

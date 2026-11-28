@@ -6,7 +6,7 @@ import * as runtimeNames from "../runtime-names";
  */
 
 import { stat, readdir } from "node:fs/promises";
-import { dirname, join, basename } from "node:path";
+import { basename } from "node:path";
 import { agentWorktreePath } from "../agents";
 import type { Agent, FlatEntry, PendingQuestion, RemoteEntry } from "../agents";
 import type { RepoEntry } from "../registry";
@@ -26,9 +26,7 @@ import {
 import { INVALID_PERMISSION_ENTRY, type PermissionChangeResult } from "../agent-permissions";
 import { repoNameFromFolder, sanitizeAgentNameInput } from "../validation";
 import type { NewAgentOptions, IbCommandResult } from "../ib-commands";
-import { captureTmuxOutput, killTmuxSession, sendTmuxEscape, expandTabs } from "../tmux-poller";
-import { parseStateForCli } from "../parse-state";
-import { metadataCliOrClaude } from "../agent-cli";
+import { killTmuxSession, sendTmuxEscape } from "../tmux-poller";
 import { openInGhostty, openPathInGhostty } from "../ghostty";
 import { buildFolderItems } from "./folder-browser";
 import { truncatePeerField } from "./peer-repos";
@@ -68,7 +66,6 @@ import type { PaneMode, TailLogMode } from "./pane-manager";
 import { isTailLogMode } from "./pane-manager";
 import { RESET, BOLD, DIM, RED } from "./colors";
 import { clampLeftWidthAbsolute } from "./widths";
-import { wordWrapLines } from "./wrap";
 import type { RepoHealthReport } from "../health-check";
 import { getResolvableWarnings, resolveHealthWarnings } from "../health-check";
 import { IB_COORDINATOR_SESSION, sanitizeTmuxInput, restartSystemCoordinator, restartSystemCoordinatorFresh, isCoordinatorRestartCommand, checkCoordinatorExists, getLastCoordinatorSpawnMode, discardSystemCoordinator } from "../coordinator";
@@ -169,6 +166,10 @@ export interface ActionCtx {
   runRemoteRowChange(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: import("../peers/remote-lifecycle").RemoteRowChange): Promise<import("../peers/remote-lifecycle").RemoteLifecycleOutcome>;
   /** `r` on a remote agent: the managers its machine's picker offers, in its order. */
   readRemoteReassignCandidates(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<string[]>;
+  /** `S` on a remote agent: its machine saves the snapshot, wrapped at `width` (SPEC §20.4 "Remote snapshots"). */
+  runRemoteSnapshot(row: Extract<RemoteEntry, { kind: "remote-agent" }>, width: number): Promise<import("../peers/remote-snapshot").RemoteSnapshotReply>;
+  /** `S`'s note on a remote agent's snapshot `name`, written on its machine. */
+  runRemoteSnapshotNote(row: Extract<RemoteEntry, { kind: "remote-agent" }>, name: string, note: string): Promise<void>;
   /** Acknowledge a peer question on its machine (SPEC §20.5); it leaves the list at once. */
   acknowledgePeerQuestion(peer: NonNullable<PendingQuestion["peer"]>, id: string): Promise<void>;
   agentTree: {
@@ -2777,79 +2778,43 @@ export function handleOpenGhosttyTmux(ctx: ActionCtx) {
   ctx.setNotice("No agent selected", "error");
 }
 
+/**
+ * `S` on an agent, local or remote: the handle saves the snapshot (the local
+ * snapshot code, src/agent-snapshot.ts, on whichever machine runs the agent),
+ * then this shows the saved notice and the note dialog. A remote agent's
+ * answer opens the dialog only while nothing else did and its row is still
+ * selected (`canOpenResult`); its files are written either way.
+ */
 export function handleSnapshot(ctx: ActionCtx) {
-  const agent = ctx.agentTree.selectedAgent;
-  if (!agent) { ctx.setNotice("No agent selected", "error"); return; }
+  const handle = selectedAgentHandle(ctx);
+  if (!handle) { ctx.setNotice("No agent selected", "error"); return; }
   // Capture the pane width up front (synchronously, before the async capture)
   // so the wrapped snapshot matches exactly what the center pane renders now.
   const paneWidth = Math.max(1, ctx.getSnapshotPaneWidth());
-  captureTmuxOutput(agent.meta.tmux_session).then(async (strippedOutput) => {
+  void handle.snapshot(paneWidth).then((saved) => {
+    if (!saved) return;
     try {
-      if (!strippedOutput) { ctx.setNotice("No tmux output captured", "error"); return; }
-      // Run state detection on the raw capture (NOT tab-expanded) so it matches
-      // the live detectAgentStates path exactly — captureTmuxOutput feeds both.
-      const result = parseStateForCli(strippedOutput, metadataCliOrClaude(agent.meta.model));
-      // The live display poller tab-expands its output (TmuxPoller.onOutput), but
-      // captureTmuxOutput does not. Expand tabs here so both saved bodies match
-      // what the pane actually renders — otherwise a capture containing literal
-      // tabs (e.g. codex editing a .pbxproj) would wrap differently on disk than
-      // on screen. Applied to BOTH the unwrapped body and the wrapped body.
-      const expandedOutput = expandTabs(strippedOutput);
-      // expandedOutput is the UNWRAPPED logical capture (tmux -J, ANSI-stripped,
-      // tabs expanded). The wrapped form is that same buffer word-wrapped to the
-      // current center-pane width — matching what the user sees on screen. We
-      // persist both so the snapshot preserves the logical lines (display-parity
-      // input) AND the on-screen wrapping (display debugging).
-      const wrappedOutput = wordWrapLines(expandedOutput, paneWidth).join("\n");
-      const header = `State: ${result.state}\nReason: ${result.reason}\n`;
-      const unwrappedBody = `${header}\n${expandedOutput}`;
-      const wrappedBody = `${header}Pane width: ${paneWidth}\n\n${wrappedOutput}`;
-      const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-      const baseName = `snapshot-${timestamp}-${result.state}`;
-      const unwrappedFile = `${baseName}-unwrapped.txt`;
-      const wrappedFile = `${baseName}-wrapped.txt`;
-      const dir = agent.archived ? "archive" : "agents";
-      const debugDir = join(runtimeNames.runtimeDir(agent.repoPath), dir, agent.id, "debug-logs");
-      const unwrappedPath = `${debugDir}/${unwrappedFile}`;
-      const wrappedPath = `${debugDir}/${wrappedFile}`;
-      const notePath = `${debugDir}/${baseName}-note.txt`;
-      const snapshotsDir = join(dirname(defaultUserConfigPath()), "snapshots");
-      const mirrorBaseName = `${agent.id}-${baseName}`;
-      const mirrorUnwrappedPath = join(snapshotsDir, `${mirrorBaseName}-unwrapped.txt`);
-      const mirrorWrappedPath = join(snapshotsDir, `${mirrorBaseName}-wrapped.txt`);
-      const mirrorNotePath = join(snapshotsDir, `${mirrorBaseName}-note.txt`);
-      await Bun.$`mkdir -p ${debugDir}`.quiet();
-      await Bun.$`mkdir -p ${snapshotsDir}`.quiet();
-      await Bun.write(unwrappedPath, unwrappedBody);
-      await Bun.write(wrappedPath, wrappedBody);
-      await Bun.write(mirrorUnwrappedPath, unwrappedBody);
-      await Bun.write(mirrorWrappedPath, wrappedBody);
-      ctx.setNotice(`Snapshot saved: ${baseName} (state: ${result.state})`, "info");
+      ctx.setNotice(`Snapshot saved: ${saved.name} (state: ${saved.state})`, "info");
+      if (!handle.canOpenResult()) return;
       ctx.showDialog({
         type: "textarea",
-        prompt: `Note for ${baseName} (empty to skip):`,
+        prompt: `Note for ${saved.name} (empty to skip):`,
         buffer: new TextBuffer(),
         focusedButton: "text",
         onSubmit: (note: string) => {
           ctx.closeDialog();
           const trimmed = note.trim();
-          if (!trimmed) { ctx.setNotice(`Snapshot saved: ${baseName} (no note)`, "info"); return; }
+          if (!trimmed) { ctx.setNotice(`Snapshot saved: ${saved.name} (no note)`, "info"); return; }
           ctx.executeAndRefresh(async () => {
-            try {
-              await Bun.write(notePath, `${trimmed}\n`);
-              await Bun.write(mirrorNotePath, `${trimmed}\n`);
-              ctx.setNotice(`Snapshot + note saved: ${baseName}`, "info");
-            } catch (err) {
-              ctx.setNotice(`Note save error: ${err}`, "error");
-            }
+            const failure = await saved.saveNote(trimmed);
+            if (failure === null) ctx.setNotice(`Snapshot + note saved: ${saved.name}`, "info");
+            else ctx.setNotice(failure, "error");
           });
         },
       });
     } catch (err) {
       ctx.setNotice(`Snapshot error: ${err}`, "error");
     }
-  }).catch((err) => {
-    ctx.setNotice(`Snapshot error: ${err}`, "error");
   });
 }
 

@@ -9583,6 +9583,8 @@ class FakePeerService implements PeersDialogService {
   acknowledgeRemoteQuestion = mock<PeersDialogService["acknowledgeRemoteQuestion"]>(async () => {});
   remotePermissions = mock<PeersDialogService["remotePermissions"]>(async () => { throw new Error("Unexpected permissions request"); });
   sendRemoteEsc = mock<PeersDialogService["sendRemoteEsc"]>(async () => { throw new Error("Unexpected Esc request"); });
+  takeRemoteSnapshot = mock<PeersDialogService["takeRemoteSnapshot"]>(async () => { throw new Error("Unexpected snapshot request"); });
+  saveRemoteSnapshotNote = mock<PeersDialogService["saveRemoteSnapshotNote"]>(async () => { throw new Error("Unexpected snapshot note request"); });
   startRemoteAgent: PeersDialogService["startRemoteAgent"] = async () => { throw new Error("Unexpected remote start"); };
   state: PeerServiceView = {
     status: { kind: "listening" },

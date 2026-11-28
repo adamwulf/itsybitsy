@@ -185,6 +185,8 @@ function makeMockCtx(overrides?: {
     runRemoteEsc: async () => { throw new Error("Unexpected remote Esc"); },
     runRemoteRowChange: async () => { throw new Error("Unexpected remote change"); },
     readRemoteReassignCandidates: async () => { throw new Error("Unexpected remote reassign candidates read"); },
+    runRemoteSnapshot: async () => { throw new Error("Unexpected remote snapshot"); },
+    runRemoteSnapshotNote: async () => { throw new Error("Unexpected remote snapshot note"); },
     acknowledgePeerQuestion: async () => { throw new Error("Unexpected peer acknowledge"); },
     get dialog() { return currentDialog; },
     peerService: null,

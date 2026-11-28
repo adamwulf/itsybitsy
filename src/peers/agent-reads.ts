@@ -109,7 +109,8 @@ export function isSharedAgent(agent: Agent): boolean {
 /**
  * The agent a read names: a shared agent with exactly this id in the repo of
  * this registry name, its case ignored. A wrong repo and an unknown agent get
- * the same refusal.
+ * the same refusal. A peer's snapshot (remote-snapshot.ts) resolves its agent
+ * the same way.
  */
 export function findSharedAgent(agents: readonly Agent[], repo: string, id: string): Agent {
   const registryName = repo.toLowerCase();
@@ -198,10 +199,10 @@ async function processGroupGone(pgid: number, ms: number): Promise<void> {
 
 /**
  * One command run by {@link BoundedGit.runBounded}: its outputs (each kept
- * up to the bound, trimmed), its exit code, which of its streams went past
- * the bound, and whether the read was halted while it ran.
+ * up to the bound, trimmed unless asked raw), its exit code, which of its
+ * streams went past the bound, and whether the read was halted while it ran.
  */
-interface BoundedRun {
+export interface BoundedRun {
   stdout: string;
   stderr: string;
   exitCode: number;
@@ -226,13 +227,15 @@ interface CollectedStream {
 }
 
 /**
- * A stream's text for a {@link BoundedRun}, trimmed. A stream cut at the
- * bound, or one that ended after the command was stopped (the other stream's
- * bound, a halt), keeps only its whole lines, so a cut command's partial
- * lines are dropped where they were cut.
+ * A stream's text for a {@link BoundedRun}, trimmed unless `raw`. A stream
+ * cut at the bound, or one that ended after the command was stopped (the
+ * other stream's bound, a halt), keeps only its whole lines, so a cut
+ * command's partial lines are dropped where they were cut.
  */
-const streamText = ({ bytes, cut, afterStop }: CollectedStream): string =>
-  (cut || afterStop ? wholeLines(bytes) : new TextDecoder().decode(bytes)).trim();
+function streamText({ bytes, cut, afterStop }: CollectedStream, raw = false): string {
+  const text = cut || afterStop ? wholeLines(bytes) : new TextDecoder().decode(bytes);
+  return raw ? text : text.trim();
+}
 
 /**
  * The runner a host DIFF, STATUS or probe read gives its git commands, and
@@ -248,6 +251,8 @@ const streamText = ({ bytes, cut, afterStop }: CollectedStream): string =>
  * to be gone, the latter at most {@link GIT_GROUP_EXIT_WAIT_MS}.
  * {@link runBinary} is the same run for a command whose stdout is bytes, not
  * text (the `agent-diff` patches, agent-diff.ts), with its own stdout bound.
+ * A peer's snapshot runs its tmux capture through one too, its output raw
+ * (remote-snapshot.ts).
  */
 export class BoundedGit {
   cut = false;
@@ -266,13 +271,13 @@ export class BoundedGit {
 
   /**
    * Run `cmd` under the bounds, with `env` as its whole environment when
-   * given. Throws, starting nothing, once the read is halted, and when an
-   * output stream fails.
+   * given. Its outputs are trimmed unless `raw`. Throws, starting nothing,
+   * once the read is halted, and when an output stream fails.
    */
-  async runBounded(cmd: string[], env?: NodeJS.ProcessEnv): Promise<BoundedRun> {
+  async runBounded(cmd: string[], env?: NodeJS.ProcessEnv, raw = false): Promise<BoundedRun> {
     const { stdout, stderr, exitCode, halted } = await this.exec(cmd, env, this.maxBytes);
     return {
-      stdout: streamText(stdout), stderr: streamText(stderr), exitCode,
+      stdout: streamText(stdout, raw), stderr: streamText(stderr, raw), exitCode,
       stdoutCut: stdout.cut, cut: stdout.cut || stderr.cut, halted,
     };
   }

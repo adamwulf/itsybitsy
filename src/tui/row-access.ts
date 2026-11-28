@@ -56,6 +56,7 @@ export const ALL_CAPABILITIES = [
   "nuke",             // !
   "reassign",         // r
   "terminal",         // C
+  "snapshot",         // S
   "mark",             // . (favorite an agent, pin a header)
   "clone-here",       // c on a remote-only header
   // ERRORS' keys: they act on this dashboard's own list, not on the row, so remote agents have them.
@@ -65,8 +66,7 @@ export const ALL_CAPABILITIES = [
   "diff-vs-manager",  // O
   "worktree",         // w
   "ghostty",          // G
-  "snapshot",         // S
-  "team",             // t, and x on a team or a team member
+  "team",            // t, and x on a team or a team member
   "kill-coordinator", // x on the system coordinator
   "remove-repo",      // D, and x on a repo header
   "rename-repo",      // r on a repo header

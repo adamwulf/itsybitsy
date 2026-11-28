@@ -202,6 +202,13 @@ export function remotePermissionDenial(reason: string): string {
     .replace("start an agent on another machine", "change an agent's permissions on another machine");
 }
 
+/** The startup decision worded for `S` on a remote agent (SPEC §20.4 "Remote snapshots"). */
+export function remoteSnapshotDenial(reason: string): string {
+  if (reason === TMUX_START_DENIAL) return "Remote snapshots are disabled while ib watch runs inside tmux; restart ib watch from a terminal outside tmux";
+  return reason.replace(/remote starts/gi, match => match === "Remote starts" ? "Remote snapshots" : "remote snapshots")
+    .replace("start an agent on another machine", "save a snapshot of an agent on another machine");
+}
+
 export function remoteLifecycleDenial(reason: string, action: RemoteLifecycleAction | "acknowledge"): string {
   if (reason === TMUX_START_DENIAL) return `Remote ${action} is disabled inside tmux. Use a terminal outside tmux.`;
   return reason.replace("Remote starts are", `Remote ${action} is`)

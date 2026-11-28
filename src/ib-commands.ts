@@ -1680,7 +1680,7 @@ async function resetCoordinator(agent: Agent): Promise<IbCommandResult> {
  */
 export async function resumeAgent(
   agent: Agent,
-  opts?: { resetCoordinator?: boolean },
+  opts?: { resetCoordinator?: boolean; resumeNotice?: string },
 ): Promise<IbCommandResult> {
   const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
 
@@ -2441,7 +2441,8 @@ ${qAbsExitScript}
     // spawned yet, so `sendMessage` drains the outbox inline (synchronous
     // delivery, same ordering as the old direct send).
     const nudgePrompt = "Resume your work, or end with 'WAITING' or 'I HAVE COMPLETED THE GOAL' as your final line.";
-    const nudgeResult = await sendMessage(agent, nudgePrompt, { fromAgent: WATCHDOG_SENTINEL });
+    const message = opts?.resumeNotice ? `${opts.resumeNotice} ${nudgePrompt}` : nudgePrompt;
+    const nudgeResult = await sendMessage(agent, message, { fromAgent: WATCHDOG_SENTINEL });
     if (!nudgeResult.ok) {
       await logAgent(agentDir, `[resume] nudge delivery failed: ${nudgeResult.stderr}`);
     }
@@ -3001,7 +3002,7 @@ export async function refreshAgentSandbox(agent: Agent): Promise<IbCommandResult
     if (!removedOldSeal) await deleteAgentSealChecked(agent.repoPath, agent.id, agentDir);
   }
 
-  const resumeResult = await resumeAgent(agent);
+  const resumeResult = await resumeAgent(agent, { resumeNotice: "Your sandbox permissions have been updated." });
   if (!resumeResult.ok) {
     await logAgent(agentDir, `[sandbox refresh] resume failed: ${resumeResult.stderr}`);
     return { ok: false, exitCode: 1, stdout: "", stderr: `sandbox refresh: resume failed: ${resumeResult.stderr}` };

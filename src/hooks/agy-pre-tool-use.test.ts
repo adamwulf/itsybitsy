@@ -140,6 +140,14 @@ describe("checkAgyPreToolUse — path isolation", () => {
     expect(d.decision).toBe("allow");
   });
 
+  test("allow list denials use the invoked agy name and full shell command", () => {
+    const ctx = makeCtx({ allowList: [] });
+    const shell = checkAgyPreToolUse({ toolName: "run_command", toolArgs: { CommandLine: "git status --short" } }, ctx);
+    expect(shell.reason).toBe('Tool not in allow list: run_command("git status --short")');
+    const web = checkAgyPreToolUse({ toolName: "read_url_content", toolArgs: {} }, ctx);
+    expect(web.reason).toBe("Tool not in allow list: read_url_content");
+  });
+
   test("write_to_file under a type's paths.allowWrite is allowed", () => {
     const ctx = makeCtx({ access: makeAccess({ allowWrite: ["/private/tmp/agy-shared"] }) });
     const d = checkAgyPreToolUse(

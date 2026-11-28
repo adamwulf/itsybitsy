@@ -139,7 +139,7 @@ export function translateAgyTool(
   if (allowList.includes(name)) {
     return { action: "check", toolName: name, toolInput: {} };
   }
-  return { action: "deny", reason: `Unknown agy tool '${name}' not in allow list` };
+  return { action: "deny", reason: `Tool not in allow list: ${name}` };
 }
 
 // ── Output contract (SPEC §4.4) ──────────────────────────────────────────────

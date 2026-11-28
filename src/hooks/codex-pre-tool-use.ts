@@ -40,9 +40,11 @@ import {
   REGULAR_AGENT_DEFAULT_DENY,
 } from "../settings-builder";
 import {
+  allowListDenialReason,
   buildCodexAllowOutput,
   buildCodexDenyOutput,
   extractApplyPatchPaths,
+  formatDenialLog,
   loadMergedAgentTypePermissions,
 } from "./shared";
 import {
@@ -56,18 +58,6 @@ import {
   type PathCheckContext,
 } from "./agent-path";
 import { buildAgentAccessTable } from "./paths-table";
-
-/** Format tool input params for denial logs, matching the Claude hook style. */
-function formatToolInput(toolInput: Record<string, unknown>): string {
-  const parts: string[] = [];
-  for (const [key, value] of Object.entries(toolInput)) {
-    if (typeof value === "string") {
-      const truncated = value.length > 60 ? value.slice(0, 57) + "..." : value;
-      parts.push(`${key}=${truncated}`);
-    }
-  }
-  return parts.join(", ");
-}
 
 /** Read a value from data, accepting both snake_case and camelCase spellings. */
 function readDefensive(
@@ -125,7 +115,7 @@ export function checkCodexPreToolUse(
     if (!ctx.allowList.some((pattern) => policyTools.some(
       (name) => toolMatchesPattern(name, toolInput, pattern),
     ))) {
-      return { decision: "deny", reason: `Tool not in allow list: ${toolName}` };
+      return { decision: "deny", reason: allowListDenialReason(toolName) };
     }
     if (typeof toolInput.command !== "string") {
       return {
@@ -371,9 +361,7 @@ export async function hookCodexPreToolUse(
     if (decision.decision === "allow") {
       write(buildCodexAllowOutput(toolInput));
     } else {
-      const params = formatToolInput(toolInput);
-      const suffix = params ? ` (${params})` : "";
-      await logAgent(ctxResolved.agentDir, `[PreToolUse] Permission denied: ${toolName}${suffix} — ${decision.reason}`);
+      await logAgent(ctxResolved.agentDir, formatDenialLog(toolName, toolInput, decision.reason));
       write(buildCodexDenyOutput(decision.reason));
     }
   } catch (err) {

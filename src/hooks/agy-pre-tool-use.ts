@@ -35,7 +35,7 @@ import {
   REGULAR_AGENT_DEFAULT_ALLOW,
   REGULAR_AGENT_DEFAULT_DENY,
 } from "../settings-builder";
-import { loadMergedAgentTypePermissions } from "./shared";
+import { formatDenialLog, loadMergedAgentTypePermissions } from "./shared";
 import { resolveAgentContext } from "./agent-context";
 import {
   accessTableDenyReason,
@@ -66,18 +66,6 @@ async function resolveRunCommandCwd(path: string): Promise<string | undefined> {
   } catch {
     return undefined;
   }
-}
-
-/** Format tool args for denial logs, matching the Claude/codex hook style. */
-function formatToolArgs(toolArgs: Record<string, unknown>): string {
-  const parts: string[] = [];
-  for (const [key, value] of Object.entries(toolArgs)) {
-    if (typeof value === "string") {
-      const truncated = value.length > 60 ? value.slice(0, 57) + "..." : value;
-      parts.push(`${key}=${truncated}`);
-    }
-  }
-  return parts.join(", ");
 }
 
 /**
@@ -157,7 +145,7 @@ export function checkAgyPreToolUse(
 
   const cwd = t.cwd ?? ctx.worktreePath;
   return checkPathAccess(
-    { toolName: t.toolName, toolInput: t.toolInput, cwd },
+    { toolName: t.toolName, invokedToolName: input.toolName, toolInput: t.toolInput, cwd },
     ctx,
   );
 }
@@ -362,10 +350,9 @@ export async function hookAgyPreToolUse(
     } else {
       const argsForLog =
         toolArgs && typeof toolArgs === "object" && !Array.isArray(toolArgs)
-          ? formatToolArgs(toolArgs as Record<string, unknown>)
-          : "";
-      const suffix = argsForLog ? ` (${argsForLog})` : "";
-      await logAgent(ctxResolved.agentDir, `[PreToolUse] Permission denied: ${toolName}${suffix} — ${decision.reason}`);
+          ? toolArgs as Record<string, unknown>
+          : {};
+      await logAgent(ctxResolved.agentDir, formatDenialLog(toolName, argsForLog, decision.reason));
       write(buildAgyDenyOutput(decision.reason));
     }
   } catch (err) {

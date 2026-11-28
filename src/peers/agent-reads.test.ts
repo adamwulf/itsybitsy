@@ -11,21 +11,26 @@ import type { Subprocess } from "bun";
 import { chmod, mkdir, mkdtemp, rm, symlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseDenials, readAgentFileWindow, readAgentLog, statAgentFileSize, type Agent, type DenialEntry, type LogWindow } from "../agents";
+import { agentParentBranch, agentProcessLights, type AgentProbe, type GitStatusProbe } from "../agent-probe";
+import {
+  agentWorktreePath, isPidAliveCtx, isPidAliveSinceCtx, parseDenials, readAgentFileWindow, readAgentLog, statAgentFileSize,
+  type Agent, type DenialEntry, type LogWindow,
+} from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
+import { gitStatusSpawnCtx, probeWorktreeGitStatus } from "../git-status";
 import { diffAgent, diffStatusSpawnCtx, statusAgent } from "../ib-commands";
 import { agentWorktree } from "../runtime-names";
 import { makeAgent, waitFor } from "../test-utils";
 import { runCmd, type SpawnFn, type SpawnResult } from "../types";
 import {
   isCollectorAlert, MAX_PEER_DENIALS, PEER_DENIALS_DEADLINE_MS, PEER_GIT_DEADLINE_MS, PEER_LOG_FILE_NAMES, PEER_LOG_FILES, PEER_LOG_WINDOW_LIMITS,
-  readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText,
+  PEER_PROBE_DEADLINE_MS, PEER_PROBE_OUTPUT_BYTES, readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentProbe, readAgentStatusText,
   type AgentLogRead, type AgentTextRead, type GitReadBounds, type PeerDenials, type PeerLogFile, type PeerLogWindowRequest,
 } from "./agent-reads";
 import { irohAddonLoaderCtx } from "./iroh";
 import {
   PEER_CLOSE, PEER_MAX_REPLY_BYTES, PEER_TEXT_CUT_LINE, PeerErrorReply, requestAgentDenials, requestAgentDiffText,
-  requestAgentLog, requestAgentStatus, RightPaneReadSlots, serveTrustedConnection, toRemoteAgents, type PeerResponderDeps,
+  requestAgentLog, requestAgentProbe, requestAgentStatus, RightPaneReadSlots, serveTrustedConnection, toRemoteAgents, type PeerResponderDeps,
 } from "./peer-link";
 import { createFakeClock, createMemoryLink, type MemoryConnection } from "./test-pair-transport";
 
@@ -77,13 +82,14 @@ async function sendRequest(conn: MemoryConnection, request: unknown): Promise<vo
   await stream.finish();
 }
 
-/** The four readers over `agents`, as `startDashboard` gives them to the responder. */
+/** The four readers and the probe over `agents`, as `startDashboard` gives them to the responder. */
 function readers(agents: Agent[]): Partial<PeerResponderDeps> {
   return {
     readDiffText: (repo, id, signal) => readAgentDiffText(agents, repo, id, { signal }),
     readStatus: (repo, id, signal) => readAgentStatusText(agents, repo, id, { signal }),
     readLog: (repo, id, file, window, signal) => readAgentLogWindow(agents, repo, id, file, window, { signal }),
     readDenials: (repo, id, signal) => readAgentDenials(agents, repo, id, { signal }),
+    readProbe: (repo, id, signal) => readAgentProbe(agents, new Set(), repo, id, { signal }),
   };
 }
 
@@ -99,6 +105,26 @@ const decode = (bytes: Uint8Array) => JSON.parse(new TextDecoder().decode(bytes)
 
 const commit = (cwd: string, message: string) =>
   Bun.$`git -c user.name=test -c user.email=test@example.org -c commit.gpgsign=false commit -qm ${message}`.cwd(cwd).quiet();
+
+/**
+ * A git that starts a helper which outlives it, as an external diff or a
+ * textconv filter that starts a long-lived child would: `sleep 60` in the
+ * background, its pid written to `pidFile`, then `then`.
+ */
+const helperGit = (pidFile: string, then: string) => ["sh", "-c", `sleep 60 & echo $! > '${pidFile}'; ${then}`];
+
+/** Whether process `pid` still exists. */
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The helper's pid, from its `pidFile`. */
+const helperPid = async (pidFile: string) => Number((await Bun.file(pidFile).text()).trim());
 
 describe("DIFF and STATUS over real git repos", () => {
   let root: string;
@@ -211,26 +237,6 @@ describe("DIFF and STATUS over real git repos", () => {
     };
     return { spawn, spawned, procs };
   }
-
-  /**
-   * A git that starts a helper which outlives it, as an external diff or a
-   * textconv filter that starts a long-lived child would: `sleep 60` in the
-   * background, its pid written to `pidFile`, then `then`.
-   */
-  const helperGit = (pidFile: string, then: string) => ["sh", "-c", `sleep 60 & echo $! > '${pidFile}'; ${then}`];
-
-  /** Whether process `pid` still exists. */
-  function alive(pid: number): boolean {
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /** The helper's pid, from its `pidFile`. */
-  const helperPid = async (pidFile: string) => Number((await Bun.file(pidFile).text()).trim());
 
   /** Real git with `config` added through GIT_CONFIG_COUNT, with the options the read gives. */
   function gitWithConfig(config: Record<string, string>): SpawnFn {
@@ -440,6 +446,291 @@ describe("DIFF and STATUS over real git repos", () => {
     });
 });
 
+describe("agent-probe over real git repos", () => {
+  let root: string;
+  let repo: string;
+  let clean: Agent;
+  let dirty: Agent;
+  let managed: Agent;
+  let orphan: Agent;
+  let unmade: Agent;
+  /** The responder's live tmux sessions. */
+  const live = new Set<string>();
+
+  /** Real git, with the options the read gives (its own process group). */
+  const realGit: SpawnFn = (cmd, opts) => Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", ...opts }) as SpawnResult;
+  const BOUNDS: GitReadBounds = { deadlineMs: 10_000, maxBytes: PEER_PROBE_OUTPUT_BYTES, spawn: realGit };
+
+  /**
+   * A repo on `main` whose manager branch `agent/mgr` is one commit ahead.
+   * `clean` (no manager) commits twice and leaves nothing uncommitted;
+   * `dirty` (no manager) commits nothing and has an untracked file;
+   * `managed` (manager `mgr`) commits once on `agent/mgr`; `orphan`'s
+   * manager `gone` has no branch; `unmade` has no worktree.
+   */
+  beforeAll(async () => {
+    root = await mkdtemp(join(tmpdir(), "ib-agent-probe-git-"));
+    repo = join(root, "app");
+    await mkdir(repo);
+    await Bun.$`git init -qb main`.cwd(repo).quiet();
+    await Bun.write(join(repo, "base.txt"), "base\n");
+    await Bun.$`git add base.txt`.cwd(repo).quiet();
+    await commit(repo, "base");
+    await Bun.$`git checkout -qb agent/mgr`.cwd(repo).quiet();
+    await Bun.write(join(repo, "manager.txt"), "manager work\n");
+    await Bun.$`git add manager.txt`.cwd(repo).quiet();
+    await commit(repo, "manager work");
+    await Bun.$`git checkout -q main`.cwd(repo).quiet();
+
+    const agent = (id: string, manager: string | null) => {
+      const a = makeAgent({ id, repoName: "App", repoRegistryName: "App", repoPath: repo, state: "running" });
+      a.meta.manager = manager;
+      return a;
+    };
+    clean = agent("clean", null);
+    dirty = agent("dirty", null);
+    managed = agent("managed", "mgr");
+    orphan = agent("orphan", "gone");
+    unmade = agent("unmade", null);
+    for (const [id, base] of [["clean", "main"], ["dirty", "main"], ["managed", "agent/mgr"], ["orphan", "main"]]) {
+      await Bun.$`git worktree add -qb agent/${id} ${agentWorktree(repo, id!)} ${base}`.cwd(repo).quiet();
+    }
+    const work = async (id: string, files: string[]) => {
+      const tree = agentWorktree(repo, id);
+      for (const file of files) {
+        await Bun.write(join(tree, file), `${file}\n`);
+        await Bun.$`git add ${file}`.cwd(tree).quiet();
+        await commit(tree, file);
+      }
+    };
+    await work("clean", ["one.txt", "two.txt"]);
+    await work("managed", ["worker.txt"]);
+    await work("orphan", ["orphan.txt"]);
+    await Bun.write(join(agentWorktree(repo, "dirty"), "untracked.txt"), "never added\n");
+  });
+  afterAll(() => rm(root, { recursive: true, force: true }));
+  afterEach(() => {
+    isPidAliveCtx.reset();
+    isPidAliveSinceCtx.reset();
+    live.clear();
+  });
+
+  /** The probe over `agents`, as `startDashboard` gives it to the responder, under `bounds`; `reads` gets each read's promise. */
+  function probeReaders(agents: Agent[], bounds: GitReadBounds = BOUNDS, reads: Promise<AgentProbe>[] = []): Partial<PeerResponderDeps> {
+    return {
+      readProbe: (repo, id, signal) => {
+        const read = readAgentProbe(agents, live, repo, id, { signal, bounds });
+        reads.push(read);
+        return read;
+      },
+    };
+  }
+
+  /** The worktree's short HEAD hash, as git prints it. */
+  const headOf = async (id: string) => (await Bun.$`git rev-parse --short HEAD`.cwd(agentWorktree(repo, id)).text()).trim();
+
+  /** The subcommand of a probe command: `git -C <tree> [--no-optional-locks] <sub> …`. */
+  const subcommand = (cmd: string[]) => cmd[3] === "--no-optional-locks" ? cmd[4] : cmd[3];
+
+  /**
+   * Real git, except that the `sub` subcommand runs `stand_in` instead, with
+   * the options the read gives. It records every command and every stand-in.
+   */
+  function probeStandIn(sub: string, stand_in: string[]) {
+    const spawned: string[][] = [];
+    const procs: Subprocess[] = [];
+    const spawn: SpawnFn = (cmd, opts) => {
+      spawned.push(cmd);
+      if (subcommand(cmd) !== sub) return realGit(cmd, opts);
+      const proc = Bun.spawn(stand_in, { stdout: "pipe", stderr: "pipe", ...opts });
+      procs.push(proc);
+      return proc as SpawnResult;
+    };
+    return { spawn, spawned, procs };
+  }
+
+  const NO_LIGHTS = { cli: false, watchdog: false, tmux: false };
+
+  test("the Git Status line is the local probe's: clean, dirty through an untracked file, the head, and the commits since main or the manager's branch", async () => {
+    const side = serve(probeReaders([clean, dirty, managed]));
+    try {
+      const cases = [
+        [clean, { cleanliness: "clean", head: await headOf("clean"), commits: 2 }],
+        [dirty, { cleanliness: "dirty", head: await headOf("dirty"), commits: 0 }],
+        // One commit since agent/mgr; it is two since main.
+        [managed, { cleanliness: "clean", head: await headOf("managed"), commits: 1 }],
+      ] as const;
+      for (const [agent, git] of cases) {
+        expect(await requestAgentProbe(side.a, "app", agent.id)).toEqual({ lights: NO_LIGHTS, git });
+        // What the local info panel's probe gives for the same agent.
+        expect(await probeWorktreeGitStatus(agentWorktreePath(agent), agentParentBranch(agent), cmd => runCmd(realGit, cmd))).toEqual(git);
+      }
+    } finally { await side.close(); }
+  });
+
+  test("a missing parent branch leaves the commits null; a missing worktree leaves every git field null", async () => {
+    const side = serve(probeReaders([orphan, unmade]));
+    try {
+      expect(await requestAgentProbe(side.a, "App", "orphan"))
+        .toEqual({ lights: NO_LIGHTS, git: { cleanliness: "clean", head: await headOf("orphan"), commits: null } });
+      expect(await requestAgentProbe(side.a, "App", "unmade"))
+        .toEqual({ lights: NO_LIGHTS, git: { cleanliness: null, head: null, commits: null } });
+    } finally { await side.close(); }
+  });
+
+  test("without bounds the probe spawns through gitStatusSpawnCtx, the local probe's context, each command in its own process group", async () => {
+    const seen: { cmd: string[]; detached?: boolean }[] = [];
+    gitStatusSpawnCtx.set((cmd, opts) => {
+      seen.push({ cmd, detached: opts?.detached });
+      return realGit(cmd, opts);
+    });
+    try {
+      expect((await readAgentProbe([clean], live, "app", "clean")).git).toEqual({ cleanliness: "clean", head: await headOf("clean"), commits: 2 });
+      const tree = agentWorktreePath(clean);
+      expect(seen).toEqual([
+        { cmd: ["git", "-C", tree, "--no-optional-locks", "status", "--porcelain"], detached: true },
+        { cmd: ["git", "-C", tree, "rev-parse", "--short", "HEAD"], detached: true },
+        { cmd: ["git", "-C", tree, "rev-list", "--count", "main..HEAD"], detached: true },
+      ]);
+    } finally { gitStatusSpawnCtx.reset(); }
+  });
+
+  test("the lights are the local panel's: the CLI's PID alive since its write, the watchdog's PID alive, the tmux session live", async () => {
+    const agent = (id: string, meta: Partial<Agent["meta"]>) => {
+      const a = makeAgent({ id, repoRegistryName: "App", repoPath: repo });
+      Object.assign(a.meta, meta);
+      return a;
+    };
+    const lit = agent("lit", { claude_pid: "1111", claude_pid_epoch: 1_795_000_000, watchdog_pid: 2222, tmux_session: "ib-lit" });
+    const dark = agent("dark", { claude_pid: "3333", watchdog_pid: 4444, tmux_session: "ib-dark" });
+    const halfLit = agent("half", { claude_pid: "", tmux_session: "" });
+    halfLit.transient = { watchdog_pid: 2222 } as Agent["transient"];
+    const checked: [number, number | undefined][] = [];
+    isPidAliveSinceCtx.set((pid, epoch) => { checked.push([pid, epoch]); return pid === 1111; });
+    isPidAliveCtx.set(pid => pid === 2222);
+    live.add("ib-lit");
+    const side = serve(probeReaders([lit, dark, halfLit]));
+    try {
+      expect((await requestAgentProbe(side.a, "app", "lit")).lights).toEqual({ cli: true, watchdog: true, tmux: true });
+      expect((await requestAgentProbe(side.a, "app", "dark")).lights).toEqual(NO_LIGHTS);
+      // No CLI PID and no session; the watchdog's self-written transient PID counts, as locally.
+      expect((await requestAgentProbe(side.a, "app", "half")).lights).toEqual({ cli: false, watchdog: true, tmux: false });
+      expect(checked).toEqual([[1111, 1_795_000_000], [3333, undefined]]);
+      for (const agent of [lit, dark, halfLit]) {
+        expect((await requestAgentProbe(side.a, "app", agent.id)).lights).toEqual(agentProcessLights(agent, live));
+      }
+    } finally { await side.close(); }
+  });
+
+  test("the lights are read once git is done: a session that went live while git ran is lit", async () => {
+    const { spawn } = probeStandIn("status", ["sh", "-c", "sleep 0.3"]);
+    const side = serve(probeReaders([clean], { ...BOUNDS, spawn }));
+    try {
+      const probe = requestAgentProbe(side.a, "app", "clean");
+      await Bun.sleep(100);
+      live.add(clean.meta.tmux_session);
+      expect(await probe).toEqual({ lights: { cli: false, watchdog: false, tmux: true }, git: { cleanliness: "clean", head: await headOf("clean"), commits: 2 } });
+    } finally { await side.close(); }
+  });
+
+  test("porcelain output past the bound is dirty: that git's group and helper are gone, and the other fields are git's", async () => {
+    const pidFile = join(root, "probe-cap.pid");
+    const { spawn, procs } = probeStandIn("status", helperGit(pidFile, "yes '?? untracked.txt'"));
+    const side = serve(probeReaders([clean], { ...BOUNDS, maxBytes: 1000, spawn }));
+    try {
+      expect(await requestAgentProbe(side.a, "app", "clean"))
+        .toEqual({ lights: NO_LIGHTS, git: { cleanliness: "dirty", head: await headOf("clean"), commits: 2 } });
+      expect(procs).toHaveLength(1);
+      expect(procs[0]!.signalCode).toBe("SIGKILL");
+      expect(alive(await helperPid(pidFile))).toBe(false);
+    } finally { await side.close(); }
+  });
+
+  test.each([
+    ["porcelain error output", "status", ["sh", "-c", "yes err >&2"], "cleanliness"],
+    ["rev-parse output", "rev-parse", ["yes", "abc"], "head"],
+    ["rev-list output", "rev-list", ["yes", "7"], "commits"],
+  ] as const)("%s past the bound is stopped there and leaves its field null", async (_name, sub, stand_in, field) => {
+    const { spawn, procs } = probeStandIn(sub, [...stand_in]);
+    const side = serve(probeReaders([clean], { ...BOUNDS, maxBytes: 1000, spawn }));
+    try {
+      const git: GitStatusProbe = { cleanliness: "clean", head: await headOf("clean"), commits: 2, [field]: null };
+      expect(await requestAgentProbe(side.a, "app", "clean")).toEqual({ lights: NO_LIGHTS, git });
+      expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL"]);
+    } finally { await side.close(); }
+  });
+
+  test("past the deadline: the hanging git's group and helper are gone, and the reply is the lights with the finished fields, the rest null", async () => {
+    const pidFile = join(root, "probe-deadline.pid");
+    const { spawn, spawned, procs } = probeStandIn("status", helperGit(pidFile, "sleep 60"));
+    live.add(clean.meta.tmux_session);
+    // Room for the real rev-parse and rev-list to finish first, under load too.
+    const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 1500, spawn }));
+    try {
+      expect(await requestAgentProbe(side.a, "app", "clean"))
+        .toEqual({ lights: { cli: false, watchdog: false, tmux: true }, git: { cleanliness: null, head: await headOf("clean"), commits: 2 } });
+      // Reaped before the reply went out: its exit is already known, and its helper is gone.
+      expect(procs).toHaveLength(1);
+      expect(procs[0]!.signalCode).toBe("SIGKILL");
+      expect(alive(await helperPid(pidFile))).toBe(false);
+      await Bun.sleep(100);
+      expect(spawned.map(subcommand)).toEqual(["status", "rev-parse", "rev-list"]);
+    } finally { await side.close(); }
+  });
+
+  test("every hanging git is stopped at the deadline, not only one: each group and helper is gone, and every field is null", async () => {
+    const procs: Subprocess[] = [];
+    const pidFiles: string[] = [];
+    const spawn: SpawnFn = (_cmd, opts) => {
+      const pidFile = join(root, `probe-all-${pidFiles.length}.pid`);
+      pidFiles.push(pidFile);
+      const proc = Bun.spawn(helperGit(pidFile, "sleep 60"), { stdout: "pipe", stderr: "pipe", ...opts });
+      procs.push(proc);
+      return proc as SpawnResult;
+    };
+    const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 300, spawn }));
+    try {
+      expect(await requestAgentProbe(side.a, "app", "clean")).toEqual({ lights: NO_LIGHTS, git: { cleanliness: null, head: null, commits: null } });
+      expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL", "SIGKILL", "SIGKILL"]);
+      for (const pidFile of pidFiles) expect(alive(await helperPid(pidFile))).toBe(false);
+    } finally { await side.close(); }
+  });
+
+  test("a probe whose requester disconnects mid-read: git and its helper are stopped and gone, and nothing is sent", async () => {
+    const pidFile = join(root, "probe-disconnect.pid");
+    const { spawn, spawned, procs } = probeStandIn("status", helperGit(pidFile, "sleep 60"));
+    const reads: Promise<AgentProbe>[] = [];
+    // A deadline far past the test's: only the disconnect stops this read.
+    const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 60_000, spawn }, reads));
+    try {
+      await sendRequest(side.a, { op: "agent-probe", repo: "app", id: "clean" });
+      await waitFor(async () => procs.length === 1 && await Bun.file(pidFile).exists() && (await Bun.file(pidFile).text()).trim() !== "",
+        { message: "the stand-in git and its helper" });
+      side.a.close(PEER_CLOSE.done, "requester gone");
+      // The read gives up only once git and its helper are gone.
+      await expect(reads[0]!).rejects.toThrow("Peer connection closed");
+      expect(procs[0]!.signalCode).toBe("SIGKILL");
+      expect(alive(await helperPid(pidFile))).toBe(false);
+      await Bun.sleep(100);
+      expect(spawned.map(subcommand)).toEqual(["status", "rev-parse", "rev-list"]);
+      expect(side.written).toEqual([]);
+    } finally { await side.close(); }
+  });
+
+  test("a probe already disconnected runs no git", async () => {
+    const { spawn, spawned } = probeStandIn("status", ["sleep", "60"]);
+    const gone = new AbortController();
+    gone.abort(new Error("Peer connection closed"));
+    await expect(readAgentProbe([clean], live, "app", "clean", { signal: gone.signal, bounds: { ...BOUNDS, spawn } })).rejects.toThrow("Peer connection closed");
+    expect(spawned).toEqual([]);
+  });
+
+  test("the default probe bounds: 12 s, under the requester's 15 s, and 64 KiB of each stream", () => {
+    expect(PEER_PROBE_DEADLINE_MS).toBe(12_000);
+    expect(PEER_PROBE_OUTPUT_BYTES).toBe(64 * 1024);
+  });
+});
+
 describe("which agent a read names", () => {
   const listed = makeAgent({ id: "worker", repoName: "app nickname", repoRegistryName: "App", repoPath: "/repos/app" });
   const elsewhere = makeAgent({ id: "other", repoName: "lib", repoRegistryName: "lib", repoPath: "/repos/lib" });
@@ -457,6 +748,7 @@ describe("which agent a read names", () => {
     "agent-status": (conn: MemoryConnection, repo: string, id: string) => requestAgentStatus(conn, repo, id),
     "agent-log": (conn: MemoryConnection, repo: string, id: string) => requestAgentLog(conn, repo, id, "agent-log", null),
     "agent-denials": (conn: MemoryConnection, repo: string, id: string) => requestAgentDenials(conn, repo, id),
+    "agent-probe": (conn: MemoryConnection, repo: string, id: string) => requestAgentProbe(conn, repo, id),
   };
   const refused = [
     ["a wrong repo", "lib", "worker"],

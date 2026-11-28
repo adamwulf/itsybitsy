@@ -9,6 +9,7 @@ import { isPidAliveCtx, processStartEpochSecondsCtx, resetProcessStartEpochSecon
 import { resetUserHome, setUserHome } from "../home";
 import { agentsDir, peerDir, peerEndpointLockFile, peersFile } from "../runtime-names";
 import { effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability } from "../agent-permissions";
+import type { AgentProbe } from "../agent-probe";
 import type { RemotePermissionDeps } from "./remote-permissions";
 import type { RemoteEscDeps } from "./remote-esc";
 import { sendTmuxEscape } from "../tmux-poller";
@@ -905,11 +906,14 @@ describe("PeerService at boot", () => {
   });
 
   // The right-pane reads (plan Phase 8a), each with the replies of the responder below.
+  const PROBE: AgentProbe = { lights: { cli: true, watchdog: true, tmux: false }, git: { cleanliness: "clean", head: "0123abc", commits: 2 } };
   const rightPaneReads: Record<string, [(service: PeerService) => Promise<unknown>, unknown]> = {
     fetchAgentDiffText: [service => service.fetchAgentDiffText(ID_REMOTE, "app", "worker"), "the diff"],
     fetchAgentStatus: [service => service.fetchAgentStatus(ID_REMOTE, "app", "worker"), "the status"],
     fetchAgentLog: [service => service.fetchAgentLog(ID_REMOTE, "app", "worker", "proxy-log", null), { size: 12, window: null }],
     fetchAgentDenials: [service => service.fetchAgentDenials(ID_REMOTE, "app", "worker"), { total: 0, alerts: 0, denials: [] }],
+    // The info panel's probe (plan Phase 9) has the same caller, pairing and link rules.
+    fetchAgentProbe: [service => service.fetchAgentProbe(ID_REMOTE, "app", "worker"), PROBE],
   };
   const rightPaneReadNames = Object.keys(rightPaneReads);
   /** Dials reach a responder that answers each read. */
@@ -921,6 +925,7 @@ describe("PeerService at boot", () => {
         snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }), log() {},
         readDiffText: async () => ({ text: "the diff", cut: false }), readStatus: async () => ({ text: "the status", cut: false }),
         readLog: async () => ({ size: 12, window: null }), readDenials: async () => ({ total: 0, alerts: 0, denials: [] }),
+        readProbe: async () => PROBE,
       });
       return serviceConnection(link.a, PEER_ALPN);
     };
@@ -986,6 +991,33 @@ describe("PeerService at boot", () => {
       expect(started).toBe(2);
     } finally {
       for (const conn of conns) conn.close(PEER_CLOSE.done, "done");
+      await service.shutdown();
+    }
+  });
+
+  test("ib watch answers a peer's agent-probe with its readProbe, under the same slots: a third concurrent read is busy", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const held = gate<void>();
+    const asked: [string, string][] = [];
+    const { service, endpoint } = makeService({ readProbe: async (repo, id) => {
+      asked.push([repo, id]);
+      await held.promise;
+      return PROBE;
+    }, readStatus: async () => ({ text: "the status", cut: false }) });
+    endpoint.connectImpl = () => new Promise(() => {}); // the poller's own dial to ID_REMOTE stays pending
+    await service.bootIfPaired();
+    const conn = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    const encode = (request: unknown) => new TextEncoder().encode(JSON.stringify(request));
+    const shown = (reply: Uint8Array | Error) => reply instanceof Error ? `Error: ${reply.message}` : new TextDecoder().decode(reply);
+    try {
+      const probes = [rawRequest(conn, encode({ op: "agent-probe", repo: "app", id: "worker" })), rawRequest(conn, encode({ op: "agent-probe", repo: "app", id: "other" }))];
+      await waitFor(() => asked.length === 2, { message: "two probes running" });
+      expect(shown(await rawRequest(conn, encode({ op: "agent-status", repo: "app", id: "worker" })))).toBe(JSON.stringify({ op: "error", reason: "busy, try again" }));
+      held.resolve();
+      expect((await Promise.all(probes)).map(reply => JSON.parse(shown(reply)))).toEqual([{ op: "agent-probe", ...PROBE }, { op: "agent-probe", ...PROBE }]);
+      expect(asked).toEqual([["app", "worker"], ["app", "other"]]);
+    } finally {
+      conn.close(PEER_CLOSE.done, "done");
       await service.shutdown();
     }
   });

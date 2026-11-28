@@ -24,6 +24,7 @@ import {
   requestAgentDiffText,
   requestAgentEsc,
   requestAgentLog,
+  requestAgentProbe,
   requestAgentPrompt,
   requestAgentStatus,
   requestLifecycle,
@@ -36,8 +37,9 @@ import {
   type ReplyRules,
 } from "./peer-link";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
-import { waitFor } from "../test-utils";
-import { MAX_PEER_DENIALS } from "./agent-reads";
+import { makeAgent, waitFor } from "../test-utils";
+import { MAX_GIT_HEAD_CHARS, type AgentProbe } from "../agent-probe";
+import { MAX_PEER_DENIALS, readAgentProbe } from "./agent-reads";
 
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
@@ -78,6 +80,9 @@ const FLAT = `first second ${"y".repeat(300)} end`;
 const SHORT = `first second ${"y".repeat(66)}…`;
 /** `sendDiagnostic(DETAIL)`: one line, its head and its 200-character tail. */
 const DIAGNOSTIC = `first second ${"y".repeat(86)}…${"y".repeat(196)} end`;
+
+/** An `agent-probe` answer, as the host's reader gives it and the dialer reads it back. */
+const PROBE: AgentProbe = { lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "dirty", head: "0123abc", commits: 3 } };
 
 describe("decodeReply", () => {
   const rules: ReplyRules<string> = {
@@ -137,6 +142,7 @@ describe("each request reads its reply with its own rules", () => {
     "agent-status": (conn: PairConnection) => requestAgentStatus(conn, "app", "worker"),
     "agent-log": (conn: PairConnection) => requestAgentLog(conn, "app", "worker", "agent-log", null),
     "agent-denials": (conn: PairConnection) => requestAgentDenials(conn, "app", "worker"),
+    "agent-probe": (conn: PairConnection) => requestAgentProbe(conn, "app", "worker"),
     lifecycle: (conn: PairConnection) => requestLifecycle(conn, { action: "retire", repo: "app", id: "worker" }, "Laptop B", createFakeClock().setTimer),
     acknowledge: (conn: PairConnection) => requestAcknowledge(conn, "app", "q-1", createFakeClock().setTimer),
     "permissions read": (conn: PairConnection) => requestPermissions(conn, { repo: "app", id: "worker" }, "Laptop B", createFakeClock().setTimer),
@@ -156,6 +162,7 @@ describe("each request reads its reply with its own rules", () => {
     ["agent-status", SHORT],
     ["agent-log", SHORT],
     ["agent-denials", SHORT],
+    ["agent-probe", SHORT],
     ["acknowledge", SHORT],
     ["agent-esc", SHORT],
     ["new-agent", SHORT],
@@ -169,7 +176,7 @@ describe("each request reads its reply with its own rules", () => {
     expect(err).toHaveProperty("message", message);
   });
 
-  test.each(["agent-diff-text", "agent-status", "agent-log", "agent-denials", "agent-prompt"] as const)(
+  test.each(["agent-diff-text", "agent-status", "agent-log", "agent-denials", "agent-probe", "agent-prompt"] as const)(
     "%s reads `busy, try again` as a PeerBusyReply, which the dashboard skips and reads again", async (request: Request) => {
       const err = await requests[request](answeringOnce({ op: "error", reason: "busy, try again" })).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(PeerBusyReply);
@@ -184,6 +191,7 @@ describe("each request reads its reply with its own rules", () => {
     ["agent-status", "malformed agent-status reply"],
     ["agent-log", "malformed agent-log reply"],
     ["agent-denials", "malformed agent-denials reply"],
+    ["agent-probe", "malformed agent-probe reply"],
     ["acknowledge", "malformed acknowledge reply"],
     ["agent-esc", "malformed agent-esc reply"],
     ["new-agent", "malformed new-agent reply"],
@@ -453,6 +461,7 @@ describe("the responder's op table", () => {
     "agent-status": [{ readStatus: async () => ({ text: "status", cut: false }) }, { op: "agent-status", repo: "app", id: "worker" }],
     "agent-log": [{ readLog: async () => ({ size: 1, window: null }) }, { op: "agent-log", repo: "app", id: "worker", file: "agent-log", window: null }],
     "agent-denials": [{ readDenials: async () => ({ total: 0, alerts: 0, denials: [] }) }, { op: "agent-denials", repo: "app", id: "worker" }],
+    "agent-probe": [{ readProbe: async () => PROBE }, { op: "agent-probe", repo: "app", id: "worker" }],
     "new-agent": [{ startAgent: async () => "worker-1" }, { op: "new-agent", repo: "app", type: "worker", prompt: "hi" }],
     lifecycle: [{ lifecycle: async () => ({ output: "retired" }) }, { op: "lifecycle", action: "retire", repo: "app", id: "worker" }],
     acknowledge: [{ acknowledgeQuestion: async () => {} }, { op: "acknowledge", repo: "app", id: "q-1" }],
@@ -463,7 +472,7 @@ describe("the responder's op table", () => {
   test.each([
     ["agents", 3], ["new-agent", 3], ["lifecycle", 3], ["acknowledge", 3], ["permissions", 3], ["agent-esc", 3],
     ["coordinator-pane", 4], ["agent-pane", 4], ["agent-diff", 4], ["agent-prompt", 4],
-    ["agent-diff-text", 4], ["agent-status", 4], ["agent-log", 4], ["agent-denials", 4],
+    ["agent-diff-text", 4], ["agent-status", 4], ["agent-log", 4], ["agent-denials", 4], ["agent-probe", 4],
   ] as const)("%s is answered after %i pairing checks: only the reads check again after their asynchronous answer", async (op, checks) => {
     const [deps, request] = succeeding[op]!;
     const side = serve(deps);
@@ -482,8 +491,9 @@ describe("the responder's op table", () => {
     "agent-status": { readStatus: async () => { throw new Error("Agent not found"); } },
     "agent-log": { readLog: async () => { throw new Error("Agent not found"); } },
     "agent-denials": { readDenials: async () => { throw new Error("Agent not found"); } },
+    "agent-probe": { readProbe: async () => { throw new Error("Agent not found"); } },
   };
-  const recheckCases = (["coordinator-pane", "agent-pane", "agent-diff", "agent-prompt", "agent-diff-text", "agent-status", "agent-log", "agent-denials"] as const).flatMap(op =>
+  const recheckCases = (["coordinator-pane", "agent-pane", "agent-diff", "agent-prompt", "agent-diff-text", "agent-status", "agent-log", "agent-denials", "agent-probe"] as const).flatMap(op =>
     (["succeeds", "fails"] as const).flatMap(answer => (["says not a peer", "throws"] as const).map(recheck => [op, answer, recheck] as const)));
 
   test.each(recheckCases)("%s: when its answer %s and the pairing check after it %s, nothing is sent and the connection closes with code 1", async (op, answer, recheck) => {
@@ -516,6 +526,7 @@ describe("the responder's op table", () => {
     ["agent-status", { readStatus: boom }, SHORT, null],
     ["agent-log", { readLog: boom }, SHORT, null],
     ["agent-denials", { readDenials: boom }, SHORT, null],
+    ["agent-probe", { readProbe: boom }, SHORT, null],
     ["new-agent", { startAgent: boom }, SHORT, `peer link: new-agent from ${SHORT_A} failed: ${SHORT}`],
     ["lifecycle", { lifecycle: boom }, DETAIL, `peer link: lifecycle request from ${SHORT_A} failed: ${FLAT}`],
     ["acknowledge", { acknowledgeQuestion: boom }, SHORT, `peer link: acknowledge from ${SHORT_A} failed: ${SHORT}`],
@@ -786,5 +797,224 @@ describe("the right-pane reads' admission (SPEC §20.4 \"Agent right-pane reads\
       expect(opOf(prompt!)).toBe("agent-prompt");
       expect(diff).toContain("\"op\":\"agent-diff\"");
     } finally { await side.close(); }
+  });
+
+  const PROBE_REQUEST = { op: "agent-probe", repo: "app", id: "worker" };
+
+  /** A probe reader held open until `finish()`, or until its connection's signal aborts; `calls` counts its calls. */
+  function heldProbe() {
+    const gate = Promise.withResolvers<void>();
+    let calls = 0;
+    const readProbe: PeerResponderDeps["readProbe"] = async (_repo, _id, signal) => {
+      calls++;
+      await new Promise<void>((resolve, reject) => {
+        void gate.promise.then(resolve);
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+      return PROBE;
+    };
+    return { readProbe, calls: () => calls, finish: () => gate.resolve() };
+  }
+
+  test("the probe takes the right-pane reads' slots: with them full it is refused with busy at once and its reader never runs", async () => {
+    const slots = new RightPaneReadSlots();
+    const { deps, started, finish } = heldReaders();
+    let probes = 0;
+    const side = connect(ID_A, { ...deps, rightPaneReads: slots, readProbe: async () => { probes++; return PROBE; } });
+    try {
+      const admitted = [ask(side.a, READS["agent-diff-text"]), ask(side.a, READS["agent-status"])];
+      await waitFor(() => started.length === 2, { message: "the peer's two reads running" });
+      expect(await ask(side.a, PROBE_REQUEST)).toBe(BUSY);
+      expect(probes).toBe(0);
+      finish();
+      await Promise.all(admitted);
+      await released(slots);
+      expect(opOf(await ask(side.a, PROBE_REQUEST))).toBe("agent-probe");
+      expect(probes).toBe(1);
+    } finally { await side.close(); }
+  });
+
+  test("a running probe holds a slot that a right-pane read then cannot take", async () => {
+    const slots = new RightPaneReadSlots(1, 1);
+    const probe = heldProbe();
+    const side = connect(ID_A, { rightPaneReads: slots, readProbe: probe.readProbe, readStatus: async () => ({ text: "status", cut: false }) });
+    try {
+      const pending = ask(side.a, PROBE_REQUEST);
+      await waitFor(() => probe.calls() === 1, { message: "the probe running" });
+      expect(await ask(side.a, READS["agent-status"])).toBe(BUSY);
+      expect(await ask(side.a, PROBE_REQUEST)).toBe(BUSY);
+      expect(probe.calls()).toBe(1);
+      probe.finish();
+      expect(JSON.parse(await pending)).toEqual({ op: "agent-probe", ...PROBE });
+      await released(slots);
+      expect(opOf(await ask(side.a, READS["agent-status"]))).toBe("agent-status");
+    } finally { await side.close(); }
+  });
+
+  test("a probe frees its slot when it succeeds, when its reader fails, and when its requester disconnects", async () => {
+    const slots = new RightPaneReadSlots(1, 1);
+    let calls = 0;
+    const answering = connect(ID_A, { rightPaneReads: slots, readProbe: async () => {
+      if (++calls === 2) throw new Error("git failed");
+      return PROBE;
+    } });
+    const probe = heldProbe();
+    const gone = connect(ID_A, { rightPaneReads: slots, readProbe: probe.readProbe });
+    try {
+      expect(opOf(await ask(answering.a, PROBE_REQUEST))).toBe("agent-probe");
+      await released(slots);
+      expect(await ask(answering.a, PROBE_REQUEST)).toBe(JSON.stringify({ op: "error", reason: "git failed" }));
+      await released(slots);
+      const cut = ask(gone.a, PROBE_REQUEST);
+      await waitFor(() => probe.calls() === 1, { message: "the held probe running" });
+      expect(await ask(answering.a, PROBE_REQUEST)).toBe(BUSY);
+      await gone.close();
+      expect(await cut).toStartWith("Error: ");
+      await released(slots);
+      expect(opOf(await ask(answering.a, PROBE_REQUEST))).toBe("agent-probe");
+      expect(calls).toBe(3);
+    } finally {
+      probe.finish();
+      await answering.close();
+    }
+  });
+});
+
+describe("the agent-probe op's rules (SPEC §20.4 \"Agent probe\")", () => {
+  test.each([
+    ["no repo", { id: "worker" }],
+    ["no id", { repo: "app" }],
+    ["a numeric repo", { repo: 7, id: "worker" }],
+    ["an id that is an array", { repo: "app", id: ["worker"] }],
+    ["a null id", { repo: "app", id: null }],
+  ])("a request with %s is refused before the reader runs", async (_name, fields) => {
+    let calls = 0;
+    const side = serve({ readProbe: async () => { calls++; return PROBE; } });
+    expect(text(await rawRequest(side.a, { op: "agent-probe", ...fields }))).toBe(JSON.stringify({ op: "error", reason: "Expected repo and agent id" }));
+    expect(calls).toBe(0);
+    side.a.close(PEER_CLOSE.done, "done");
+    await side.done;
+  });
+
+  test("a wrong repo and an unknown agent get one refusal: Agent not found", async () => {
+    const worker = makeAgent({ id: "worker", repoName: "App", repoRegistryName: "App", repoPath: "/repos/app" });
+    const side = serve({ readProbe: (repo, id, signal) => readAgentProbe([worker], new Set(), repo, id, { signal }) });
+    const refused = JSON.stringify({ op: "error", reason: "Agent not found" });
+    expect(text(await rawRequest(side.a, { op: "agent-probe", repo: "lib", id: "worker" }))).toBe(refused);
+    expect(text(await rawRequest(side.a, { op: "agent-probe", repo: "App", id: "missing" }))).toBe(refused);
+    side.a.close(PEER_CLOSE.done, "done");
+    await side.done;
+  });
+
+  test("without a reader the probe is refused as unavailable", async () => {
+    const side = serve({});
+    expect(text(await rawRequest(side.a, { op: "agent-probe", repo: "app", id: "worker" })))
+      .toBe(JSON.stringify({ op: "error", reason: "Remote probes are unavailable" }));
+    side.a.close(PEER_CLOSE.done, "done");
+    await side.done;
+  });
+
+  test("a pairing revoked right before the answer closes with code 1: no reply, and the reader never runs", async () => {
+    let calls = 0;
+    const side = serve({ readProbe: async () => { calls++; return PROBE; } }, async check => check === 3 ? null : "Alice");
+    expect(await rawRequest(side.a, { op: "agent-probe", repo: "app", id: "worker" })).toBeInstanceOf(Error);
+    expect(side.a.closeInfo()).toEqual({ byPeer: true, code: PEER_CLOSE.notPeer, reason: "not a peer" });
+    expect(calls).toBe(0);
+    await side.done;
+  });
+
+  test("the reply carries only the typed fields, and nulls a head or count the dialer would refuse", async () => {
+    const answers: unknown[] = [
+      { ...PROBE, extra: "x", lights: { ...PROBE.lights, pid: 7 }, git: { ...PROBE.git, branch: "agent/worker" } },
+      { ...PROBE, git: { cleanliness: "clean", head: "zz", commits: -1 } },
+      { ...PROBE, git: { cleanliness: "clean", head: "a".repeat(MAX_GIT_HEAD_CHARS + 1), commits: 1.5 } },
+      { ...PROBE, git: { cleanliness: "clean", head: "", commits: Number.MAX_SAFE_INTEGER + 1 } },
+    ];
+    let next = 0;
+    const side = serve({ readProbe: async () => answers[next++] as AgentProbe });
+    const request = { op: "agent-probe", repo: "app", id: "worker" };
+    expect(text(await rawRequest(side.a, request))).toBe(JSON.stringify({ op: "agent-probe", ...PROBE }));
+    for (let i = 1; i < answers.length; i++) {
+      expect(JSON.parse(text(await rawRequest(side.a, request)))).toEqual({ op: "agent-probe", lights: PROBE.lights, git: { cleanliness: "clean", head: null, commits: null } });
+    }
+    side.a.close(PEER_CLOSE.done, "done");
+    await side.done;
+  });
+});
+
+describe("the agent-probe reply's parser", () => {
+  const lights = PROBE.lights;
+  const git = PROBE.git;
+  const probe = (reply: unknown) => requestAgentProbe(answeringOnce(reply), "app", "worker");
+
+  test.each([
+    ["the other op's", { op: "agent-status", lights, git }],
+    ["no lights", { op: "agent-probe", git }],
+    ["null lights", { op: "agent-probe", lights: null, git }],
+    ["lights as an array", { op: "agent-probe", lights: [true, false, true], git }],
+    ["a missing light", { op: "agent-probe", lights: { cli: true, watchdog: false }, git }],
+    ["a light that is a string", { op: "agent-probe", lights: { ...lights, cli: "true" }, git }],
+    ["a light that is a number", { op: "agent-probe", lights: { ...lights, tmux: 1 }, git }],
+    ["a null light", { op: "agent-probe", lights: { ...lights, watchdog: null }, git }],
+    ["no git", { op: "agent-probe", lights }],
+    ["null git", { op: "agent-probe", lights, git: null }],
+    ["git as an array", { op: "agent-probe", lights, git: ["dirty", "abc", 1] }],
+    ["no cleanliness", { op: "agent-probe", lights, git: { head: "abc", commits: 1 } }],
+    ["an unknown cleanliness", { op: "agent-probe", lights, git: { ...git, cleanliness: "unknown" } }],
+    ["a boolean cleanliness", { op: "agent-probe", lights, git: { ...git, cleanliness: true } }],
+    ["no head", { op: "agent-probe", lights, git: { cleanliness: "clean", commits: 1 } }],
+    ["a numeric head", { op: "agent-probe", lights, git: { ...git, head: 123 } }],
+    ["an empty head", { op: "agent-probe", lights, git: { ...git, head: "" } }],
+    ["a non-hex head", { op: "agent-probe", lights, git: { ...git, head: "abcxyz" } }],
+    ["a head with a line break", { op: "agent-probe", lights, git: { ...git, head: "abc\n" } }],
+    ["a head with an escape", { op: "agent-probe", lights, git: { ...git, head: "\x1b[2Jabc" } }],
+    ["an over-long head", { op: "agent-probe", lights, git: { ...git, head: "a".repeat(MAX_GIT_HEAD_CHARS + 1) } }],
+    ["no commits", { op: "agent-probe", lights, git: { cleanliness: "clean", head: "abc" } }],
+    ["negative commits", { op: "agent-probe", lights, git: { ...git, commits: -1 } }],
+    ["fractional commits", { op: "agent-probe", lights, git: { ...git, commits: 1.5 } }],
+    ["commits as a string", { op: "agent-probe", lights, git: { ...git, commits: "3" } }],
+    ["commits past the safe integers", { op: "agent-probe", lights, git: { ...git, commits: Number.MAX_SAFE_INTEGER + 1 } }],
+  ])("a reply with %s is malformed", async (_name, reply) => {
+    const err = await probe(reply).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PeerProtocolError);
+    expect(err).toHaveProperty("message", "malformed agent-probe reply");
+  });
+
+  test("a well-formed reply is read; every field may be null but the lights, and extra keys are dropped at every level", async () => {
+    expect(await probe({ op: "agent-probe", ...PROBE })).toEqual(PROBE);
+    const unknown = { cleanliness: null, head: null, commits: null };
+    expect(await probe({ op: "agent-probe", lights, git: unknown })).toEqual({ lights, git: unknown });
+    const fullHash = "AbCdEf0123456789".repeat(MAX_GIT_HEAD_CHARS / 16);
+    expect(await probe({ op: "agent-probe", lights, git: { cleanliness: "clean", head: fullHash, commits: 0 } }))
+      .toEqual({ lights, git: { cleanliness: "clean", head: fullHash, commits: 0 } });
+    // Raw JSON, so `__proto__` arrives as a key of its own.
+    const hostile = '{"op":"agent-probe","path":"/etc/passwd","lights":{"cli":true,"watchdog":false,"tmux":true,"pid":4242,"constructor":"x"},'
+      + '"git":{"cleanliness":"dirty","head":"0123abc","commits":3,"files":["secret.txt"],"__proto__":{"polluted":true}}}';
+    const read = await probe(hostile);
+    expect(read).toEqual(PROBE);
+    expect(Object.keys(read)).toEqual(["lights", "git"]);
+    expect(Object.keys(read.lights)).toEqual(["cli", "watchdog", "tmux"]);
+    expect(Object.keys(read.git)).toEqual(["cleanliness", "head", "commits"]);
+  });
+
+  test("`busy, try again` is a PeerBusyReply", async () => {
+    const err = await probe({ op: "error", reason: "busy, try again" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(PeerBusyReply);
+  });
+
+  test("the probe gives up after 15 s with its own text", async () => {
+    const link = createMemoryLink(ID_A, ID_B);
+    const clock = createFakeClock();
+    let settled = false;
+    const result = requestAgentProbe(link.a, "app", "worker", clock.setTimer).catch((err: Error) => err).finally(() => { settled = true; });
+    await (await link.b.acceptBi()).readToEnd(PEER_MAX_REQUEST_BYTES);
+    await Bun.sleep(0);
+    clock.advance(14_999);
+    await Bun.sleep(0);
+    expect(settled).toBe(false);
+    clock.advance(1);
+    await Bun.sleep(0);
+    clock.advance(750); // the stalled teardown's grace
+    expect(await result).toHaveProperty("message", "Agent probe request timed out");
   });
 });

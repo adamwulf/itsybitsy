@@ -110,7 +110,7 @@ describe("checkAgyPreToolUse — path isolation", () => {
     );
     expect(d.decision).toBe("deny");
     expect(d.reason).toContain("other agents");
-    expect(d.reason).not.toBe("Tool not in allow list");
+    expect(d.reason).not.toContain("Tool not in allow list");
   });
 
   test("in-worktree view_file (Read) is allowed", () => {
@@ -138,6 +138,14 @@ describe("checkAgyPreToolUse — path isolation", () => {
       ctx,
     );
     expect(d.decision).toBe("allow");
+  });
+
+  test("allow list denials use the invoked agy name and full shell command", () => {
+    const ctx = makeCtx({ allowList: [] });
+    const shell = checkAgyPreToolUse({ toolName: "run_command", toolArgs: { CommandLine: "git status --short" } }, ctx);
+    expect(shell.reason).toBe('Tool not in allow list: run_command("git status --short")');
+    const web = checkAgyPreToolUse({ toolName: "read_url_content", toolArgs: {} }, ctx);
+    expect(web.reason).toBe("Tool not in allow list: read_url_content");
   });
 
   test("write_to_file under a type's paths.allowWrite is allowed", () => {
@@ -669,7 +677,7 @@ describe("hookAgyPreToolUse — {decision,reason} contract", () => {
     });
     const log = await readFile(join(agentDir, "agent.log"), "utf-8");
     expect(log).toContain("[PreToolUse] Permission denied: run_command");
-    expect(log).toContain("CommandLine=curl https://evil");
+    expect(log).toContain('Tool not in allow list: run_command("curl https://evil")');
   });
 
   test("in-worktree write_to_file (Write) is allowed", async () => {

@@ -347,6 +347,20 @@ describe("RightPaneComponent", () => {
     }
   });
 
+  test("DENIALS preserves spaces inside shell arguments across wrapped rows", () => {
+    const command = `printf 'a${" ".repeat(24)}b ❤️'`;
+    const line = `[2026-09-05 23:01:34] [PreToolUse] Permission denied: Bash — Tool not in allow list: Bash(${JSON.stringify(command)})`;
+    const rp = new RightPaneComponent();
+    rp.agent = makeAgent({ id: "agent-denial-wrap" });
+    rp.denialsContent = parseDenials([line]);
+    rp.displayHeight = 20;
+    rp.setMode("DENIALS");
+    for (let width = 24; width <= 64; width++) {
+      const rows = rp.render(width).map(stripAnsi).slice(1).filter(row => row !== " ");
+      expect(rows.map((row, i) => row.slice(i === 0 ? 1 : 3)).join("")).toBe(line);
+    }
+  });
+
   test("DENIALS shows the newest proxy denial after wrapped sandbox entries and scrolls by rows", () => {
     const rp = new RightPaneComponent();
     rp.agent = makeAgent({ id: "agent-denial-scroll" });

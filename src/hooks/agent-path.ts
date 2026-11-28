@@ -16,7 +16,7 @@ import { logAgent } from "../agent-lifecycle";
 import { isSandboxedProcess } from "../sandbox-detect";
 import { writeAgentState } from "../agents";
 import { isValidAgentId } from "../validation";
-import { checkGitDirectoryFlags, resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./shared";
+import { allowListDenialReason, checkGitDirectoryFlags, formatDenialLog, resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./shared";
 import { AGY_WORKTREE_FILES } from "../agy-worktree-files";
 import { heredocBodyRanges } from "./shell-metachar";
 import {
@@ -69,6 +69,8 @@ export const TRAVERSAL_NOISE_DENY_REASON =
 
 export interface PathCheckInput {
   toolName: string;
+  /** Original tool name when an adapter uses a different name for permission matching. */
+  invokedToolName?: string;
   toolInput: Record<string, unknown>;
   cwd: string;
 }
@@ -482,7 +484,8 @@ export function checkPathAccess(
   }
 
   if (!inAllowList) {
-    return { decision: "deny", reason: "Tool not in allow list" };
+    const command = toolName === "Bash" || toolName === "Monitor" ? toolInput.command : undefined;
+    return { decision: "deny", reason: allowListDenialReason(input.invokedToolName ?? toolName, command) };
   }
 
   // 2. Special handling for Bash tool — check cd commands
@@ -2219,9 +2222,7 @@ async function emitPathDecision(
 ): Promise<void> {
   let reason = decision.reason;
   if (decision.decision === "deny") {
-    const params = formatToolInput(toolInput);
-    const suffix = params ? ` (${params})` : "";
-    await logAgent(agentDir, `[PreToolUse] Permission denied: ${toolName}${suffix} — ${decision.reason}`);
+    await logAgent(agentDir, formatDenialLog(toolName, toolInput, decision.reason));
     reason = withWaitHint(decision.reason, toolName, toolInput, coordinator);
   }
   console.log(JSON.stringify({
@@ -2231,16 +2232,4 @@ async function emitPathDecision(
       permissionDecisionReason: reason,
     },
   }));
-}
-
-/** Format tool input params for logging (compact key=value pairs) */
-function formatToolInput(toolInput: Record<string, unknown>): string {
-  const parts: string[] = [];
-  for (const [key, value] of Object.entries(toolInput)) {
-    if (typeof value === "string") {
-      const truncated = value.length > 60 ? value.slice(0, 57) + "..." : value;
-      parts.push(`${key}=${truncated}`);
-    }
-  }
-  return parts.join(", ");
 }

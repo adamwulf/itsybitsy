@@ -143,7 +143,7 @@ describe("translateAgyTool — unknown tools", () => {
   test("unknown tool NOT in the allow list is denied", () => {
     const t = translateAgyTool("some_new_tool", { x: 1 }, ["Read", "Write"]);
     expect(t.action).toBe("deny");
-    if (t.action === "deny") expect(t.reason).toContain("not in allow list");
+    if (t.action === "deny") expect(t.reason).toBe("Tool not in allow list: some_new_tool");
   });
 
   test("unknown tool present verbatim in the allow list is routed through under its raw name", () => {

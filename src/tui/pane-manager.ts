@@ -673,8 +673,13 @@ export class RightPaneComponent implements Component {
       // screen with older entries and permanently hide the newest denials.
       const content = this.content.join("\n");
       if (this.denialsRowsCache?.content !== content || this.denialsRowsCache.width !== width) {
-        const rows = this.content.flatMap(line => wordWrapLines(line, Math.max(1, width - 3))
-          .map((row, index) => closeOsc8(truncateToWidth((index === 0 ? " " : "   ") + row, Math.max(1, width), ""))));
+        const rows = this.content.flatMap(line => {
+          // Shell arguments can contain significant spaces at the wrap boundary.
+          const wrap = / — Tool not in allow list: (?:Bash|Monitor|run_command)\("/.test(line)
+            ? wrapLines : wordWrapLines;
+          return wrap(line, Math.max(1, width - 3))
+            .map((row, index) => closeOsc8(truncateToWidth((index === 0 ? " " : "   ") + row, Math.max(1, width), "")));
+        });
         this.denialsRowsCache = { content, width, rows };
       }
       const rows = this.denialsRowsCache.rows;

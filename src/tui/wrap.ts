@@ -104,21 +104,20 @@ export function wrapSingleLine(line: string, width: number): string[] {
   let current = "";
   let visWidth = 0;
 
-  // Use Array.from to split into Unicode codepoints (not UTF-16 code units),
-  // so surrogate pairs and multi-codepoint emoji are kept intact.
-  const codepoints = Array.from(line);
+  // Measure whole graphemes so a variation selector or joiner stays with its emoji.
+  const segments = Array.from(GRAPHEME_SEGMENTER.segment(line), part => part.segment);
   let i = 0;
 
-  while (i < codepoints.length) {
+  while (i < segments.length) {
     // Check for ANSI escape sequence: ESC [ ... terminator
-    // ANSI sequences are pure ASCII, so codepoint indexing works fine here.
-    if (codepoints[i] === "\x1b" && i + 1 < codepoints.length && codepoints[i + 1] === "[") {
+    // ANSI sequences are pure ASCII, so each byte is a separate segment.
+    if (segments[i] === "\x1b" && i + 1 < segments.length && segments[i + 1] === "[") {
       let j = i + 2;
-      while (j < codepoints.length && !isCsiTerminator(codepoints[j]!.codePointAt(0)!)) {
+      while (j < segments.length && !isCsiTerminator(segments[j]!.codePointAt(0)!)) {
         j++;
       }
-      if (j < codepoints.length) j++; // include terminating byte
-      current += codepoints.slice(i, j).join("");
+      if (j < segments.length) j++; // include terminating byte
+      current += segments.slice(i, j).join("");
       i = j;
       continue;
     }
@@ -126,21 +125,21 @@ export function wrapSingleLine(line: string, width: number): string[] {
     // OSC sequence (hyperlinks): ESC ] ... BEL or ESC ] ... ESC \. Zero width and
     // never split. An unterminated one falls through and is measured as text,
     // which is how visibleWidth treats it too.
-    if (codepoints[i] === "\x1b" && codepoints[i + 1] === "]") {
+    if (segments[i] === "\x1b" && segments[i + 1] === "]") {
       let j = i + 2;
-      while (j < codepoints.length && codepoints[j] !== "\x07" && !(codepoints[j] === "\x1b" && codepoints[j + 1] === "\\")) {
+      while (j < segments.length && segments[j] !== "\x07" && !(segments[j] === "\x1b" && segments[j + 1] === "\\")) {
         j++;
       }
-      if (j < codepoints.length) {
-        j += codepoints[j] === "\x07" ? 1 : 2;
-        current += codepoints.slice(i, j).join("");
+      if (j < segments.length) {
+        j += segments[j] === "\x07" ? 1 : 2;
+        current += segments.slice(i, j).join("");
         i = j;
         continue;
       }
     }
 
-    // Measure the visible width of this character (full codepoint)
-    const char = codepoints[i]!;
+    // Measure the visible width of this grapheme
+    const char = segments[i]!;
     const charWidth = visibleWidth(char);
 
     // Check if adding this character would exceed the width

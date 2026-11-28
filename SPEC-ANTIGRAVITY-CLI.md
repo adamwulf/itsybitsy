@@ -135,7 +135,7 @@ kernel boundary.
 
 ### 4.4 Hook handlers (`src/hooks/agy-*.ts`)
 
-- `agy-pre-tool-use.ts`: read stdin JSON; resolve the agent from `<agentId>` argv (agent dir, worktree, agents dir, root repo, agent type — copy `resolveAgentContext` from the codex handler into a shared helper); load merged permissions the same way; translate; decide; on allow write `{"decision":"allow","reason":"…"}`; on deny log `[PreToolUse] Permission denied: <tool> (<args>)` to `agent.log` and write `{"decision":"deny","reason":"…"}`. Capture `conversationId` into `meta.agy_conversation_id` if empty (defensive fallback).
+- `agy-pre-tool-use.ts`: read stdin JSON and resolve the agent from `<agentId>` argv with the shared `resolveAgentContext` helper. Load merged permissions, translate the tool call, and write `{"decision":"allow","reason":"…"}` or `{"decision":"deny","reason":"…"}`. Log denials to `agent.log` using the shared hook format in SPEC.md §6.1. A `run_command` allow-list miss includes the full command in the reason. Capture `conversationId` into `meta.agy_conversation_id` if empty (defensive fallback).
 - `agy-pre-invocation.ts`: `writeAgentState("running")`; capture `agy_conversation_id`; touch `<agentDir>/agy-hook-heartbeat` (the liveness marker); output `{}`.
 - `agy-stop.ts`: state per D9; read the tail of `transcriptPath` (last `PLANNER_RESPONSE` with `content`) and run `detectStateFromMessage`; if `complete` and `git status --porcelain` is non-empty, write `running` back and return the continue payload; else `{}`.
 - `agy-dispatcher.ts`: mirrors `codex-dispatcher.ts` (validate agentId first, dynamic import, try/catch, always exit 0 in production, `--dry-run` may exit non-zero and exercises the real handler with a synthetic payload).

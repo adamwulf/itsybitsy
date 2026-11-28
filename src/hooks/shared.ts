@@ -23,6 +23,29 @@ export const AGENT_CWD_PATTERN = runtimeNames.AGENT_CWD_PATTERN;
  */
 export const SYSTEM_AGENT_ID = "@system";
 
+export function allowListDenialReason(toolName: string, command?: unknown): string {
+  const call = typeof command === "string" ? `${toolName}(${JSON.stringify(command)})` : toolName;
+  return `Tool not in allow list: ${call}`;
+}
+
+/** Keep each denial on one log line so the Denials tab can display it in full. */
+export function formatDenialLog(toolName: string, input: Record<string, unknown>, reason: string): string {
+  const parts: string[] = [];
+  for (const [key, value] of Object.entries(input)) {
+    if (typeof value !== "string") continue;
+    const isCommand = ((toolName === "Bash" || toolName === "Monitor") && key === "command") ||
+      (toolName === "run_command" && key === "CommandLine");
+    if (isCommand) {
+      if (reason !== allowListDenialReason(toolName, value)) parts.push(`${key}=${JSON.stringify(value)}`);
+    } else {
+      const preview = value.length > 60 ? value.slice(0, 57) + "..." : value;
+      parts.push(`${key}=${JSON.stringify(preview).slice(1, -1)}`);
+    }
+  }
+  const suffix = parts.length ? ` (${parts.join(", ")})` : "";
+  return `[PreToolUse] Permission denied: ${toolName}${suffix} — ${reason}`;
+}
+
 /**
  * Compute the system coordinator's home directory (`~/.itsybitsy/`).
  *

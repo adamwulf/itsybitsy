@@ -888,6 +888,14 @@ Required in the baseline:
   worktree and object data with private Git configuration. Merge preflight
   uses scratch object storage and retains its operation lock and conflict
   reporting. A plain diff of the caller's current checkout runs locally.
+  If inspection requires repository settings or object storage the watchdog
+  cannot safely reproduce, it reports an error and directs the caller to an
+  operator terminal. Examples include custom merge drivers for `merge-check`
+  and alternate object directories.
+- **`ib roster <team>` and `ib nickname <agent>`** use the same read path.
+  The watchdog resolves active roster members across registered repos without
+  rewriting team membership and returns the stored nickname for a resolved
+  agent. Setting or clearing a nickname uses the existing mutation path.
 - **`ib new-agent` from a sandboxed manager** needs parent-repo `.itsybitsy/`
   mkdir + `.claude/settings.local.json` write — exactly what
   `deriveCodexParentRepoRoots` grants codex today (`ib-commands.ts:4708-4724`).

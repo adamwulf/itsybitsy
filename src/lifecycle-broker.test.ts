@@ -857,4 +857,32 @@ describe("early lifecycle CLI routing", () => {
       expect(result.stderr).toContain("cannot verify a sandboxed worktree caller");
     } finally { await cli.cleanup(); }
   });
+
+  test("an authorized native-only Codex retirement stays in the client and refuses unverifiable attribution", async () => {
+    const cli = await createCliFixture();
+    try {
+      const repo = await cli.addRepo("own");
+      const caller = await cli.addAgent(repo, MANAGER_ID, {
+        model: "codex:gpt-5.1-codex", sandbox: { enabled: false }, canSpawnChildren: true,
+      });
+      const child = await cli.addAgent(repo, CHILD_ID, { nickname: "mine", manager: caller.id });
+      await cli.addAgent(repo, "stranger", { manager: "different-manager" });
+      const options = { cwd: caller.sessionCwd, sandboxed: true, actions: { retireAgent: "record" as const },
+        env: { IB_AGENT_DIR: caller.agentDir } };
+      const allowed = await cli.run(["retire", "@own/mine"], options);
+      expect(allowed).toMatchObject({ exitCode: 0, violations: [] });
+      expect(allowed.actions).toMatchObject([{ name: "retireAgent", args: [{ id: child.id, storageDir: child.agentDir }] }]);
+      expect(await Bun.file(spawnRequestDir(caller.agentDir)).exists()).toBe(false);
+
+      const denied = await cli.run(["retire", "stranger"], options);
+      expect(denied).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+      expect(denied.stderr).toContain("only the manager or spawner");
+
+      const frozen = join(caller.agentDir, "meta.json");
+      await chmod(frozen, 0o000);
+      const unreadable = await cli.run(["retire", child.id], options);
+      expect(unreadable).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+      expect(unreadable.stderr).toContain("cannot verify a sandboxed worktree caller");
+    } finally { await cli.cleanup(); }
+  });
 });

@@ -18,8 +18,11 @@
 import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { agentParentBranch, agentProcessLights, type AgentProbe } from "../agent-probe";
-import { agentStorageDir, agentWorktreePath, matchDenial, readLogTail, type Agent, type DenialEntry, type LogWindow } from "../agents";
+import { agentParentBranch, probeProcessLights, type AgentProbe, type ProcessStartRead } from "../agent-probe";
+import {
+  agentStorageDir, agentWorktreePath, matchDenial, parseProcessStart, processStartCommand, processStartEnv, readLogTail,
+  writeCachedProcessStart, type Agent, type DenialEntry, type LogWindow,
+} from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { checkWorktreeCleanliness, getCommitsSinceParent, getWorktreeHead, gitStatusSpawnCtx, type GitStatusRunner } from "../git-status";
 import { diffAgent, diffStatusSpawnCtx, statusAgent, type DiffStatusRunner, type IbCommandResult } from "../ib-commands";
@@ -194,8 +197,9 @@ interface BoundedRun {
 }
 
 /**
- * The runner a host DIFF, STATUS or probe read gives its git commands (SPEC
- * §20.4 "Agent right-pane reads", "Agent probe"). Each command runs in its
+ * The runner a host DIFF, STATUS or probe read gives its git commands, and
+ * the probe its `ps` (SPEC §20.4 "Agent right-pane reads", "Agent probe").
+ * Each command runs in its
  * own process group, so stopping it stops what git started too: an external
  * diff, a textconv filter, an fsmonitor hook, a submodule's git. It keeps at
  * most `maxBytes` of each command's stdout and of its stderr: past that it
@@ -220,10 +224,14 @@ class BoundedGit {
     return { stdout, stderr, exitCode };
   };
 
-  /** Run `cmd` under the bounds. Throws, starting nothing, once the read is halted, and when an output stream fails. */
-  async runBounded(cmd: string[]): Promise<BoundedRun> {
+  /**
+   * Run `cmd` under the bounds, with `env` as its whole environment when
+   * given. Throws, starting nothing, once the read is halted, and when an
+   * output stream fails.
+   */
+  async runBounded(cmd: string[], env?: NodeJS.ProcessEnv): Promise<BoundedRun> {
     if (this.halted) throw new Error("The read was stopped");
-    const proc = this.spawn(cmd, { stdout: "pipe", stderr: "pipe", detached: true });
+    const proc = this.spawn(cmd, { stdout: "pipe", stderr: "pipe", detached: true, ...(env ? { env } : {}) });
     const readers = [proc.stdout?.getReader(), proc.stderr?.getReader()];
     let stopping: Promise<void> | undefined;
     const stop = (): Promise<void> => stopping ??= (async () => {
@@ -374,6 +382,34 @@ export const PEER_PROBE_OUTPUT_BYTES = 64 * 1024;
 const PROBE_BOUNDS: GitReadBounds = { deadlineMs: PEER_PROBE_DEADLINE_MS, maxBytes: PEER_PROBE_OUTPUT_BYTES };
 
 /**
+ * The probe's read of a process's start time, for its CLI light: the local
+ * read's `ps` command and environment, run through the probe's `git` as its
+ * git commands are: in its own process group, under the probe's deadline and
+ * the connection's signal, its whole group killed when either stops it.
+ * - Stopped that way, or cut at the output bound: null (unknown), and the
+ *   shared cache is not written.
+ * - Otherwise its output is parsed as the local read parses it, and the value
+ *   is written to the shared cache, as a local read's is.
+ * - A spawn that fails while the probe is not halted is the local read's
+ *   failure: a null value, cached, which fails open as alive.
+ */
+function boundedStartRead(git: BoundedGit): ProcessStartRead {
+  return async pid => {
+    let value: number | null;
+    try {
+      const run = await git.runBounded(processStartCommand(pid), processStartEnv());
+      if (run.halted || run.cut) return null;
+      value = parseProcessStart(run.exitCode, run.stdout);
+    } catch {
+      if (git.halted) return null;
+      value = null;
+    }
+    writeCachedProcessStart(pid, value);
+    return { value };
+  };
+}
+
+/**
  * The `agent-probe` read (SPEC §20.4 "Agent probe"): the agent's process
  * lights and Git Status line, as its local info panel computes them (SPEC
  * §11.4). Its three git commands are the local probe's, in the host's own
@@ -390,8 +426,10 @@ const PROBE_BOUNDS: GitReadBounds = { deadlineMs: PEER_PROBE_DEADLINE_MS, maxByt
  * - When `options.signal` aborts (the requester disconnected) the read halts
  *   the same way and throws the signal's reason, which gets no reply.
  * Every stop waits until that git's process group is gone. Then the lights
- * are read, so they are as fresh as the answer: `agentProcessLights` over
- * `liveTmuxSessions`, which spawns nothing.
+ * are read, so they are as fresh as the answer, by the local panel's rule
+ * (`probeProcessLights`). The CLI light's start time comes from the shared
+ * process-start cache, and on a miss from `ps` run like the git commands,
+ * under the same deadline and signal (see {@link boundedStartRead}).
  */
 export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions: ReadonlySet<string>, repo: string, id: string,
   options: GitReadOptions = {}): Promise<AgentProbe> {
@@ -420,11 +458,12 @@ export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions:
       getWorktreeHead(worktree, runner()),
       getCommitsSinceParent(worktree, agentParentBranch(agent), runner()),
     ]);
+    const lights = await probeProcessLights(agent, () => liveTmuxSessions, boundedStartRead(git));
     // A halted command's field is already null; its group is gone once the halt is done.
     await halting;
     signal?.throwIfAborted();
     return {
-      lights: agentProcessLights(agent, liveTmuxSessions),
+      lights,
       git: { cleanliness: porcelainPastBound ? "dirty" : cleanliness, head, commits },
     };
   } finally {

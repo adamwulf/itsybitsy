@@ -63,7 +63,7 @@ import {
   isSharedAgent, MAX_PEER_DENIALS, PEER_LOG_FILE_NAMES, PEER_LOG_WINDOW_LIMITS,
   type AgentLogRead, type AgentTextRead, type PeerDenials, type PeerLogFile, type PeerLogReply, type PeerLogWindow, type PeerLogWindowRequest,
 } from "./agent-reads";
-import { MAX_GIT_HEAD_CHARS, type AgentProbe, type GitStatusProbe, type ProcessLights } from "../agent-probe";
+import { MAX_GIT_HEAD_CHARS, type AgentProbe, type GitStatusProbe, type ProbeLights } from "../agent-probe";
 import { isSafeCloneRelPath } from "../clone-repo";
 import { PairProtocolError, type PairCloseInfo, type PairConnection, type PairStream } from "./pairing";
 import { shortPeerId } from "./store";
@@ -431,15 +431,15 @@ const isProbeHead = (value: unknown): value is string =>
 const isProbeCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
 /**
- * An `agent-probe` reply: the three lights and the three Git Status fields,
- * nothing else. A field the dialer would refuse is sent as null: a head that
- * is not 1 to {@link MAX_GIT_HEAD_CHARS} hex digits, a count that is not a
- * safe integer from 0.
+ * An `agent-probe` reply: the three lights (the CLI's null while unknown)
+ * and the three Git Status fields, nothing else. A field the dialer would
+ * refuse is sent as null: a head that is not 1 to {@link MAX_GIT_HEAD_CHARS}
+ * hex digits, a count that is not a safe integer from 0.
  */
 function encodeProbeReply({ lights, git }: AgentProbe): Uint8Array {
   return encodeJson({
     op: "agent-probe",
-    lights: { cli: lights.cli, watchdog: lights.watchdog, tmux: lights.tmux },
+    lights: { cli: typeof lights.cli === "boolean" ? lights.cli : null, watchdog: lights.watchdog, tmux: lights.tmux },
     git: {
       cleanliness: git.cleanliness === "clean" || git.cleanliness === "dirty" ? git.cleanliness : null,
       head: isProbeHead(git.head) ? git.head : null,
@@ -979,11 +979,14 @@ const AGENT_PROBE_TIMEOUT_MS = 15_000;
 /** A plain JSON object: not null, not an array. */
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** Received process lights: three required booleans; null when they are not. Other keys are dropped. */
-function parseProbeLights(value: unknown): ProcessLights | null {
+/**
+ * Received process lights: three required booleans, the CLI's also null
+ * (unknown); null when they are not. Other keys are dropped.
+ */
+function parseProbeLights(value: unknown): ProbeLights | null {
   if (!isObject(value)) return null;
   const { cli, watchdog, tmux } = value;
-  if (typeof cli !== "boolean" || typeof watchdog !== "boolean" || typeof tmux !== "boolean") return null;
+  if (!(cli === null || typeof cli === "boolean") || typeof watchdog !== "boolean" || typeof tmux !== "boolean") return null;
   return { cli, watchdog, tmux };
 }
 

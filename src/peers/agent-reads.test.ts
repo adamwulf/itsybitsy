@@ -13,7 +13,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentParentBranch, agentProcessLights, type AgentProbe, type GitStatusProbe } from "../agent-probe";
 import {
-  agentWorktreePath, isPidAliveCtx, isPidAliveSinceCtx, parseDenials, readAgentFileWindow, readAgentLog, statAgentFileSize,
+  agentWorktreePath, isPidAliveCtx, isPidAliveSinceCtx, parseDenials, processStartCommand, processStartEpochSecondsCtx, readAgentFileWindow,
+  readAgentLog, readCachedProcessStart, resetProcessStartEpochSecondsCache, statAgentFileSize, writeCachedProcessStart,
   type Agent, type DenialEntry, type LogWindow,
 } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
@@ -509,9 +510,13 @@ describe("agent-probe over real git repos", () => {
     await Bun.write(join(agentWorktree(repo, "dirty"), "untracked.txt"), "never added\n");
   });
   afterAll(() => rm(root, { recursive: true, force: true }));
+  // The CLI light reads and writes the shared process-start cache.
+  beforeEach(() => resetProcessStartEpochSecondsCache());
   afterEach(() => {
     isPidAliveCtx.reset();
     isPidAliveSinceCtx.reset();
+    processStartEpochSecondsCtx.reset();
+    resetProcessStartEpochSecondsCache();
     live.clear();
   });
 
@@ -550,6 +555,31 @@ describe("agent-probe over real git repos", () => {
   }
 
   const NO_LIGHTS = { cli: false, watchdog: false, tmux: false };
+
+  /** A CLI PID-write epoch: the CLI light then needs the process's start time. */
+  const EPOCH = 1_795_000_000;
+  /** A start time as `ps -o lstart=` prints one, as far as `Date.parse` is concerned. */
+  const lstart = (epoch: number) => new Date(epoch * 1000).toUTCString();
+
+  /** `agent` with a live-looking CLI PID 1111 written at {@link EPOCH}, its worktree unchanged. */
+  const withCli = (agent: Agent): Agent => ({ ...agent, meta: { ...agent.meta, claude_pid: "1111", claude_pid_epoch: EPOCH } });
+
+  /**
+   * Real git, except that `ps` runs `standIn(pid)` instead, with the options
+   * the read gives. It records every `ps` command with its options.
+   */
+  function psStandIn(standIn: (pid: string) => string[]) {
+    const ps: { cmd: string[]; detached?: boolean; env?: NodeJS.ProcessEnv }[] = [];
+    const procs: Subprocess[] = [];
+    const spawn: SpawnFn = (cmd, opts) => {
+      if (cmd[0] !== "ps") return realGit(cmd, opts);
+      ps.push({ cmd, detached: opts?.detached, env: opts?.env });
+      const proc = Bun.spawn(standIn(cmd[4]!), { stdout: "pipe", stderr: "pipe", ...opts });
+      procs.push(proc);
+      return proc as SpawnResult;
+    };
+    return { spawn, ps, procs };
+  }
 
   test("the Git Status line is the local probe's: clean, dirty through an untracked file, the head, and the commits since main or the manager's branch", async () => {
     const side = serve(probeReaders([clean, dirty, managed]));
@@ -601,24 +631,167 @@ describe("agent-probe over real git repos", () => {
       Object.assign(a.meta, meta);
       return a;
     };
-    const lit = agent("lit", { claude_pid: "1111", claude_pid_epoch: 1_795_000_000, watchdog_pid: 2222, tmux_session: "ib-lit" });
-    const dark = agent("dark", { claude_pid: "3333", watchdog_pid: 4444, tmux_session: "ib-dark" });
+    const lit = agent("lit", { claude_pid: "1111", claude_pid_epoch: EPOCH, watchdog_pid: 2222, tmux_session: "ib-lit" });
+    // A reused PID: the live process started an hour after the PID was written.
+    const reused = agent("reused", { claude_pid: "5555", claude_pid_epoch: EPOCH, tmux_session: "" });
+    // A record from before claude_pid_epoch: its live PID alone lights it.
+    const legacy = agent("legacy", { claude_pid: "6666", tmux_session: "" });
+    const dark = agent("dark", { claude_pid: "3333", claude_pid_epoch: EPOCH, watchdog_pid: 4444, tmux_session: "ib-dark" });
     const halfLit = agent("half", { claude_pid: "", tmux_session: "" });
     halfLit.transient = { watchdog_pid: 2222 } as Agent["transient"];
-    const checked: [number, number | undefined][] = [];
-    isPidAliveSinceCtx.set((pid, epoch) => { checked.push([pid, epoch]); return pid === 1111; });
-    isPidAliveCtx.set(pid => pid === 2222);
+    isPidAliveCtx.set(pid => [1111, 2222, 5555, 6666].includes(pid));
+    const starts: Record<string, number> = { 1111: EPOCH + 5, 5555: EPOCH + 3600 };
+    const { spawn, ps } = psStandIn(pid => ["echo", lstart(starts[pid]!)]);
     live.add("ib-lit");
-    const side = serve(probeReaders([lit, dark, halfLit]));
+    const all = [lit, reused, legacy, dark, halfLit];
+    const side = serve(probeReaders(all, { ...BOUNDS, spawn }));
     try {
       expect((await requestAgentProbe(side.a, "app", "lit")).lights).toEqual({ cli: true, watchdog: true, tmux: true });
+      expect((await requestAgentProbe(side.a, "app", "reused")).lights).toEqual(NO_LIGHTS);
+      expect((await requestAgentProbe(side.a, "app", "legacy")).lights).toEqual({ cli: true, watchdog: false, tmux: false });
       expect((await requestAgentProbe(side.a, "app", "dark")).lights).toEqual(NO_LIGHTS);
       // No CLI PID and no session; the watchdog's self-written transient PID counts, as locally.
       expect((await requestAgentProbe(side.a, "app", "half")).lights).toEqual({ cli: false, watchdog: true, tmux: false });
-      expect(checked).toEqual([[1111, 1_795_000_000], [3333, undefined]]);
-      for (const agent of [lit, dark, halfLit]) {
+      // Only a live PID with a PID-write epoch needs its start time.
+      expect(ps.map(({ cmd }) => cmd[4])).toEqual(["1111", "5555"]);
+      // The local panel's rule over the same process-start cache draws the same lights, and reads nothing itself.
+      processStartEpochSecondsCtx.set(() => { throw new Error("the cache is warm"); });
+      for (const agent of all) {
         expect((await requestAgentProbe(side.a, "app", agent.id)).lights).toEqual(agentProcessLights(agent, live));
       }
+      expect(ps).toHaveLength(2);
+    } finally { await side.close(); }
+  });
+
+  test("a warm process-start cache spawns nothing: the CLI light is read from it", async () => {
+    isPidAliveCtx.set(pid => pid === 1111);
+    const { spawn, ps } = psStandIn(() => ["false"]);
+    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, spawn }));
+    try {
+      for (const [start, cli] of [[EPOCH, true], [EPOCH + 3600, false], [null, true]] as const) {
+        writeCachedProcessStart(1111, start);
+        expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBe(cli);
+      }
+      expect(ps).toEqual([]);
+    } finally { await side.close(); }
+  });
+
+  test("on a miss, the local read's ps runs through the probe's runner in its own process group, and its value is cached; nothing runs synchronously", async () => {
+    isPidAliveCtx.set(pid => pid === 1111);
+    let syncReads = 0;
+    processStartEpochSecondsCtx.set(() => { syncReads++; return null; });
+    const spawnSync = spyOn(Bun, "spawnSync");
+    const { spawn, ps } = psStandIn(() => ["echo", lstart(EPOCH + 5)]);
+    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, spawn }));
+    try {
+      expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBe(true);
+      expect(ps).toHaveLength(1);
+      expect(ps[0]!.cmd).toEqual(processStartCommand(1111));
+      expect(ps[0]!.detached).toBe(true);
+      expect(ps[0]!.env).toEqual({ ...process.env, LC_ALL: "C", LC_TIME: "C" });
+      expect(readCachedProcessStart(1111)).toEqual({ value: EPOCH + 5 });
+      expect(syncReads).toBe(0);
+      expect(spawnSync).not.toHaveBeenCalled();
+      // The next probe reads the cache.
+      await requestAgentProbe(side.a, "app", "clean");
+      expect(ps).toHaveLength(1);
+    } finally {
+      spawnSync.mockRestore();
+      await side.close();
+    }
+  });
+
+  test("a real ps through the probe reads this process's start as the local read does", async () => {
+    processStartEpochSecondsCtx.reset();
+    const start = processStartEpochSecondsCtx.fn(process.pid)!;
+    expect(start).not.toBeNull();
+    const self = (epoch: number) => {
+      const a = withCli(clean);
+      Object.assign(a.meta, { claude_pid: String(process.pid), claude_pid_epoch: epoch });
+      return a;
+    };
+    for (const [epoch, cli] of [[start, true], [start + 3600, false]] as const) {
+      resetProcessStartEpochSecondsCache();
+      expect((await readAgentProbe([self(epoch)], live, "app", "clean", { bounds: BOUNDS })).lights.cli).toBe(cli);
+      expect(readCachedProcessStart(process.pid)).toEqual({ value: start });
+    }
+  });
+
+  test("a ps past the deadline: its group and helper are gone, the CLI light is unknown and nothing is cached, and the reply has git's fields", async () => {
+    const pidFile = join(root, "probe-ps-deadline.pid");
+    isPidAliveCtx.set(pid => pid === 1111);
+    const { spawn, procs } = psStandIn(() => helperGit(pidFile, "sleep 60"));
+    live.add(clean.meta.tmux_session);
+    // Room for the real git to finish first, under load too.
+    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, deadlineMs: 1500, spawn }));
+    try {
+      expect(await requestAgentProbe(side.a, "app", "clean"))
+        .toEqual({ lights: { cli: null, watchdog: false, tmux: true }, git: { cleanliness: "clean", head: await headOf("clean"), commits: 2 } });
+      expect(procs).toHaveLength(1);
+      expect(procs[0]!.signalCode).toBe("SIGKILL");
+      expect(alive(await helperPid(pidFile))).toBe(false);
+      expect(readCachedProcessStart(1111)).toBeUndefined();
+    } finally { await side.close(); }
+  });
+
+  test("a probe whose requester disconnects while ps runs: ps and its helper are stopped and gone, nothing is cached and nothing is sent", async () => {
+    const pidFile = join(root, "probe-ps-disconnect.pid");
+    isPidAliveCtx.set(pid => pid === 1111);
+    const { spawn, procs } = psStandIn(() => helperGit(pidFile, "sleep 60"));
+    const reads: Promise<AgentProbe>[] = [];
+    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, deadlineMs: 60_000, spawn }, reads));
+    try {
+      await sendRequest(side.a, { op: "agent-probe", repo: "app", id: "clean" });
+      await waitFor(async () => procs.length === 1 && await Bun.file(pidFile).exists() && (await Bun.file(pidFile).text()).trim() !== "",
+        { message: "the stand-in ps and its helper" });
+      side.a.close(PEER_CLOSE.done, "requester gone");
+      await expect(reads[0]!).rejects.toThrow("Peer connection closed");
+      expect(procs[0]!.signalCode).toBe("SIGKILL");
+      expect(alive(await helperPid(pidFile))).toBe(false);
+      expect(readCachedProcessStart(1111)).toBeUndefined();
+      expect(side.written).toEqual([]);
+    } finally { await side.close(); }
+  });
+
+  test("a probe stopped before its lights starts no ps: the CLI light is unknown on a cold cache, and the cache's on a warm one", async () => {
+    isPidAliveCtx.set(pid => pid === 1111);
+    const spawned: string[][] = [];
+    const spawn: SpawnFn = (cmd, opts) => {
+      spawned.push(cmd);
+      if (subcommand(cmd) === "status") return Bun.spawn(["sleep", "60"], { stdout: "pipe", stderr: "pipe", ...opts }) as SpawnResult;
+      if (cmd[0] === "ps") return Bun.spawn(["echo", lstart(EPOCH)], { stdout: "pipe", stderr: "pipe", ...opts }) as SpawnResult;
+      return realGit(cmd, opts);
+    };
+    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, deadlineMs: 300, spawn }));
+    try {
+      expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBeNull();
+      writeCachedProcessStart(1111, EPOCH);
+      expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBe(true);
+      expect(spawned.filter(cmd => cmd[0] === "ps")).toEqual([]);
+    } finally { await side.close(); }
+  });
+
+  test("ps output past the bound: stopped there, the CLI light unknown, nothing cached", async () => {
+    isPidAliveCtx.set(pid => pid === 1111);
+    const { spawn, procs } = psStandIn(() => ["yes", lstart(EPOCH)]);
+    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, maxBytes: 1000, spawn }));
+    try {
+      expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBeNull();
+      expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL"]);
+      expect(readCachedProcessStart(1111)).toBeUndefined();
+    } finally { await side.close(); }
+  });
+
+  test.each([
+    ["cannot be started", (): SpawnResult => { throw new Error("posix_spawn denied"); }],
+    ["exits non-zero", (opts: Parameters<SpawnFn>[1]) => Bun.spawn(["sh", "-c", "exit 1"], { stdout: "pipe", stderr: "pipe", ...opts }) as SpawnResult],
+  ] as const)("a ps that %s fails open as the local read does: the CLI light is lit, and the unknown start is cached", async (_name, psSpawn) => {
+    isPidAliveCtx.set(pid => pid === 1111);
+    const spawn: SpawnFn = (cmd, opts) => cmd[0] === "ps" ? psSpawn(opts) : realGit(cmd, opts);
+    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, spawn }));
+    try {
+      expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBe(true);
+      expect(readCachedProcessStart(1111)).toEqual({ value: null });
     } finally { await side.close(); }
   });
 

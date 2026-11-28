@@ -940,6 +940,18 @@ describe("the agent-probe op's rules (SPEC §20.4 \"Agent probe\")", () => {
     side.a.close(PEER_CLOSE.done, "done");
     await side.done;
   });
+
+  test("an unknown CLI light is sent as null, and so is any CLI light that is not a boolean", async () => {
+    const answers: unknown[] = [{ ...PROBE, lights: { ...PROBE.lights, cli: null } }, { ...PROBE, lights: { ...PROBE.lights, cli: "yes" } }];
+    let next = 0;
+    const side = serve({ readProbe: async () => answers[next++] as AgentProbe });
+    const request = { op: "agent-probe", repo: "app", id: "worker" };
+    for (let i = 0; i < answers.length; i++) {
+      expect(JSON.parse(text(await rawRequest(side.a, request)))).toEqual({ op: "agent-probe", lights: { ...PROBE.lights, cli: null }, git: PROBE.git });
+    }
+    side.a.close(PEER_CLOSE.done, "done");
+    await side.done;
+  });
 });
 
 describe("the agent-probe reply's parser", () => {
@@ -995,6 +1007,15 @@ describe("the agent-probe reply's parser", () => {
     expect(Object.keys(read)).toEqual(["lights", "git"]);
     expect(Object.keys(read.lights)).toEqual(["cli", "watchdog", "tmux"]);
     expect(Object.keys(read.git)).toEqual(["cleanliness", "head", "commits"]);
+  });
+
+  test("the CLI light alone may be null: unknown, when its machine could not read the CLI's start time in time", async () => {
+    const unknownCli = { ...lights, cli: null };
+    expect(await probe({ op: "agent-probe", lights: unknownCli, git })).toEqual({ lights: unknownCli, git });
+    for (const bad of [{ ...lights, tmux: null }, { ...lights, cli: null, watchdog: null }, { ...lights, cli: "null" }, { ...lights, cli: 0 }]) {
+      const err = await probe({ op: "agent-probe", lights: bad, git }).catch((e: unknown) => e);
+      expect(err).toHaveProperty("message", "malformed agent-probe reply");
+    }
   });
 
   test("`busy, try again` is a PeerBusyReply", async () => {

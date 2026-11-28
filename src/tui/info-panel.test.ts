@@ -930,6 +930,15 @@ describe("agent panel, local and remote", () => {
       expect(lights(panel).map(stripAnsi)).toEqual(["● Claude", "● Watchdog", "● Tmux", "● Git Status"]);
     });
 
+    test("a CLI light its machine could not read in time (null) is grey, the other lights as answered", () => {
+      const panel = panelFor((p) => {
+        p.remote = remoteRow();
+        p.remoteProbe = { lights: { cli: null, watchdog: true, tmux: false }, git: { cleanliness: "clean", head: null, commits: null } };
+      });
+      expect(lights(panel).map(colorOf)).toEqual([DIM_GRAY, GREEN, RED, GREEN]);
+      expect(lights(panel).map(stripAnsi)).toEqual(["● Claude", "● Watchdog", "● Tmux", "● Git Status"]);
+    });
+
     test("Git Status takes every local form", () => {
       const cases: [GitStatusProbe, string, string][] = [
         [{ cleanliness: "clean", head: "abc1234", commits: 3 }, "● Git Status (abc1234, 3 commits)", GREEN],

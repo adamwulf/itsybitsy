@@ -3115,26 +3115,33 @@ export const CLAUDE_PID_START_MARGIN_SECONDS = 60;
  *
  * DERIVE IT, DO NOT REASON ABOUT IT. The list below is mechanical, and it has
  * been wrong every time someone reconstructed it from memory instead. One read
- * of the cache map exists (getProcessStartEpochSeconds), one caller of that
- * (_isPidAliveSince, exposed as isPidAliveSinceCtx), so the readers are exactly
- * the production `isPidAliveSinceCtx.fn(` sites minus the one inside
- * isPidAliveSinceUncached, which evicts first:
+ * of a cached value exists (readCachedProcessStart), with two callers:
+ * getProcessStartEpochSeconds, whose one caller is _isPidAliveSince (exposed
+ * as isPidAliveSinceCtx), and probeProcessLights in agent-probe.ts. So the
+ * readers are the production `isPidAliveSinceCtx.fn(` sites minus the one
+ * inside isPidAliveSinceUncached, which evicts first, plus that probe:
  *
  *   grep -rn "processStartEpochSecondsCache" src --include=*.ts
+ *   grep -rn "readCachedProcessStart(" src --include=*.ts
  *   grep -rn "getProcessStartEpochSeconds(" src --include=*.ts
  *   grep -rn "isPidAliveSinceCtx" src --include=*.ts | grep -v "\.test\.ts"
  *
- * Reads the cache (via getProcessStartEpochSeconds ← isPidAliveSince), all
- * of them RENDERING decisions that are wrong for at most one window:
+ * Reads the cache (via getProcessStartEpochSeconds ← isPidAliveSince, or
+ * probeProcessLights), all of them RENDERING decisions that are wrong for at
+ * most one window:
  *  - detectAgentStates, the claude_pid gate: labels a recycled PID `running`
  *    for one extra window. It may not ACT on the opposite verdict from a
  *    cached read — see the bypass list.
  *  - detectAgentStates, the transient fast-path: a recycled watchdog PID lets
  *    a stale snapshot be trusted, bounded independently by TRANSIENT_FRESH_MS.
- *  - tui/info-panel, the Claude stoplight: paints one dot green or red. It is
- *    the only reader outside this module, and it decides nothing — which is
- *    why a stale entry there costs a wrong-coloured dot for one window and
- *    nothing else.
+ *  - tui/info-panel, the Claude stoplight: paints one dot green or red. It
+ *    decides nothing — which is why a stale entry there costs a
+ *    wrong-coloured dot for one window and nothing else.
+ *  - agent-probe's probeProcessLights, the same stoplight as a paired
+ *    machine's info panel draws it (the `agent-probe` op, SPEC §20.4). It
+ *    decides nothing either. On a miss it reads the start time with its own
+ *    bounded `ps` and writes the entry with this TTL, the value parsed as
+ *    _processStartEpochSeconds parses it; a read it stopped writes nothing.
  *
  * BYPASSES the cache — every decision that destroys something. Each deletes
  * the entry and probes fresh at the moment of use, so no teardown, signal, or
@@ -3213,19 +3220,52 @@ const processStartEpochSecondsCache = new Map<
   { value: number | null; expiresAt: number }
 >();
 
+/**
+ * The cached start time of `pid` while its entry is fresh, else undefined.
+ * The value is null when the start time was unavailable, which fails open.
+ */
+export function readCachedProcessStart(pid: number, now = Date.now()): { value: number | null } | undefined {
+  const cached = processStartEpochSecondsCache.get(pid);
+  return cached && cached.expiresAt > now ? { value: cached.value } : undefined;
+}
+
+/** Cache `value` as the start time of `pid` for {@link PROCESS_START_CACHE_TTL_MS} from `now`. */
+export function writeCachedProcessStart(pid: number, value: number | null, now = Date.now()): void {
+  processStartEpochSecondsCache.set(pid, { value, expiresAt: now + PROCESS_START_CACHE_TTL_MS });
+}
+
+/** The command that reads the start time of `pid`: portable `ps` lstart output. */
+export function processStartCommand(pid: number): string[] {
+  return ["ps", "-o", "lstart=", "-p", String(pid)];
+}
+
+/** The environment {@link processStartCommand} runs in: the C locale, so `Date.parse` reads its date. */
+export function processStartEnv(): NodeJS.ProcessEnv {
+  return { ...process.env, LC_ALL: "C", LC_TIME: "C" };
+}
+
+/**
+ * The start time, in whole seconds, that {@link processStartCommand}'s
+ * output gives: null when it failed (a non-zero exit, as for a gone PID),
+ * printed nothing or printed no date.
+ */
+export function parseProcessStart(exitCode: number, stdout: string): number | null {
+  if (exitCode !== 0) return null;
+  const raw = stdout.trim();
+  if (!raw) return null;
+  const epochMs = Date.parse(raw);
+  return Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
+}
+
 /** Read a process start time via portable ps lstart output. */
 function _processStartEpochSeconds(pid: number): number | null {
   try {
-    const result = Bun.spawnSync(["ps", "-o", "lstart=", "-p", String(pid)], {
+    const result = Bun.spawnSync(processStartCommand(pid), {
       stdout: "pipe",
       stderr: "ignore",
-      env: { ...process.env, LC_ALL: "C", LC_TIME: "C" },
+      env: processStartEnv(),
     });
-    if (result.exitCode !== 0) return null;
-    const raw = new TextDecoder().decode(result.stdout).trim();
-    if (!raw) return null;
-    const epochMs = Date.parse(raw);
-    return Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
+    return parseProcessStart(result.exitCode, new TextDecoder().decode(result.stdout));
   } catch {
     return null;
   }
@@ -3265,16 +3305,13 @@ export function resetProcessStartEpochSecondsCache(): void {
   selfProcessStartEpochSecondsResolved = false;
 }
 
-/** Return a cached process start timestamp, refreshing each PID every 5s. */
+/** Return a cached process start timestamp, refreshing each PID every PROCESS_START_CACHE_TTL_MS. */
 function getProcessStartEpochSeconds(pid: number): number | null {
   const now = Date.now();
-  const cached = processStartEpochSecondsCache.get(pid);
-  if (cached && cached.expiresAt > now) return cached.value;
+  const cached = readCachedProcessStart(pid, now);
+  if (cached) return cached.value;
   const value = processStartEpochSecondsCtx.fn(pid);
-  processStartEpochSecondsCache.set(pid, {
-    value,
-    expiresAt: now + PROCESS_START_CACHE_TTL_MS,
-  });
+  writeCachedProcessStart(pid, value, now);
   return value;
 }
 
@@ -3372,7 +3409,24 @@ function isProcessStartCurrent(
  * is denied; treating that combination as dead reaps live agents.
  */
 function _isPidAliveSince(pid: number, pidWriteEpochSeconds: number | undefined): boolean {
-  if (!isPidAliveCtx.fn(pid)) return false;
+  const check = pidAliveSincePrecheck(pid, pidWriteEpochSeconds);
+  if ("alive" in check) return check.alive;
+  return pidStartAllows(getProcessStartEpochSeconds(pid), check.epoch);
+}
+
+/**
+ * The part of the isPidAliveSince rule that needs no process-start read.
+ * `{ alive }` settles it: false when signal 0 says the PID is gone, true for
+ * a record with no PID-write epoch. Otherwise `{ epoch }`: the PID is alive,
+ * and {@link pidStartAllows} decides with its start time and this epoch.
+ * Exported so a paired machine's probe (agent-probe.ts) applies the same rule
+ * with its own bounded start-time read.
+ */
+export function pidAliveSincePrecheck(
+  pid: number,
+  pidWriteEpochSeconds: number | undefined,
+): { alive: boolean } | { epoch: number } {
+  if (!isPidAliveCtx.fn(pid)) return { alive: false };
   // Existing agents predate claude_pid_epoch. Preserve the prior PID-only
   // behavior for those records; never substitute the original created_epoch,
   // because a resumed agent's current process is intentionally much newer.
@@ -3380,8 +3434,16 @@ function _isPidAliveSince(pid: number, pidWriteEpochSeconds: number | undefined)
     typeof pidWriteEpochSeconds !== "number" ||
     !Number.isFinite(pidWriteEpochSeconds) ||
     pidWriteEpochSeconds <= 0
-  ) return true;
-  const processStartEpochSeconds = getProcessStartEpochSeconds(pid);
+  ) return { alive: true };
+  return { epoch: pidWriteEpochSeconds };
+}
+
+/**
+ * The isPidAliveSince verdict for a live PID with a PID-write epoch: its
+ * process start is within the margin of the write, or unknown (null), which
+ * fails open as alive.
+ */
+export function pidStartAllows(processStartEpochSeconds: number | null, pidWriteEpochSeconds: number): boolean {
   return processStartEpochSeconds === null ||
     isProcessStartCurrent(processStartEpochSeconds, pidWriteEpochSeconds);
 }

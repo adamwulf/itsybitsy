@@ -55,6 +55,13 @@ import {
   isPidIdentityCurrentCtx,
   processStartEpochSecondsCtx,
   resetProcessStartEpochSecondsCache,
+  readCachedProcessStart,
+  writeCachedProcessStart,
+  pidAliveSincePrecheck,
+  pidStartAllows,
+  processStartCommand,
+  processStartEnv,
+  parseProcessStart,
   primeProcessStartCache,
   batchProcessStartRawCtx,
   CLAUDE_PID_START_MARGIN_SECONDS,
@@ -7866,6 +7873,82 @@ describe("isPidAliveSinceCtx — recycled PID guard", () => {
 
     expect(isPidAliveSinceCtx.fn(18825, pidWriteEpoch)).toBe(false);
     expect(startTimeCalls).toBe(0);
+  });
+});
+
+// The pieces of the isPidAliveSince rule that a paired machine's probe
+// (agent-probe.ts, SPEC §20.4 "Agent probe") applies with its own bounded
+// start-time read.
+describe("isPidAliveSince's shared pieces", () => {
+  const pidWriteEpoch = 1_700_000_000;
+
+  afterEach(() => {
+    isPidAliveCtx.reset();
+  });
+
+  test("the precheck: a dead PID is not alive, a record with no positive finite PID-write epoch is, else the epoch decides", () => {
+    isPidAliveCtx.set((pid) => pid === 1);
+    expect(pidAliveSincePrecheck(2, pidWriteEpoch)).toEqual({ alive: false });
+    expect(pidAliveSincePrecheck(2, undefined)).toEqual({ alive: false });
+    for (const epoch of [undefined, 0, -1, NaN, Infinity, -Infinity]) {
+      expect(pidAliveSincePrecheck(1, epoch)).toEqual({ alive: true });
+    }
+    expect(pidAliveSincePrecheck(1, pidWriteEpoch)).toEqual({ epoch: pidWriteEpoch });
+  });
+
+  test("a start time allows the PID within the margin either way, and when it is unknown", () => {
+    expect(pidStartAllows(null, pidWriteEpoch)).toBe(true);
+    for (const offset of [-CLAUDE_PID_START_MARGIN_SECONDS, 0, CLAUDE_PID_START_MARGIN_SECONDS]) {
+      expect(pidStartAllows(pidWriteEpoch + offset, pidWriteEpoch)).toBe(true);
+    }
+    for (const offset of [-CLAUDE_PID_START_MARGIN_SECONDS - 1, CLAUDE_PID_START_MARGIN_SECONDS + 1]) {
+      expect(pidStartAllows(pidWriteEpoch + offset, pidWriteEpoch)).toBe(false);
+    }
+  });
+
+  test("a cached start is fresh for PROCESS_START_CACHE_TTL_MS from its write, an unknown one included", () => {
+    const now = 1_000_000;
+    expect(readCachedProcessStart(7, now)).toBeUndefined();
+    writeCachedProcessStart(7, pidWriteEpoch, now);
+    writeCachedProcessStart(8, null, now);
+    expect(readCachedProcessStart(7, now)).toEqual({ value: pidWriteEpoch });
+    expect(readCachedProcessStart(8, now + PROCESS_START_CACHE_TTL_MS - 1)).toEqual({ value: null });
+    expect(readCachedProcessStart(7, now + PROCESS_START_CACHE_TTL_MS)).toBeUndefined();
+  });
+
+  test("isPidAliveSince reads what writeCachedProcessStart writes, without a read of its own", () => {
+    isPidAliveSinceCtx.reset();
+    isPidAliveCtx.set(() => true);
+    let startTimeCalls = 0;
+    processStartEpochSecondsCtx.set(() => {
+      startTimeCalls++;
+      return pidWriteEpoch;
+    });
+    writeCachedProcessStart(18825, pidWriteEpoch + CLAUDE_PID_START_MARGIN_SECONDS + 1);
+    expect(isPidAliveSinceCtx.fn(18825, pidWriteEpoch)).toBe(false);
+    expect(startTimeCalls).toBe(0);
+  });
+
+  test("the ps command, its C locale and the parse of its output", () => {
+    expect(processStartCommand(42)).toEqual(["ps", "-o", "lstart=", "-p", "42"]);
+    expect(processStartEnv()).toEqual({ ...process.env, LC_ALL: "C", LC_TIME: "C" });
+    const at = "Fri Nov 27 10:00:00 2026";
+    expect(parseProcessStart(0, at)).toBe(Math.floor(Date.parse(at) / 1000));
+    expect(parseProcessStart(0, ` ${at}\n`)).toBe(Math.floor(Date.parse(at) / 1000));
+    expect(parseProcessStart(0, "2026-11-27T10:00:00.900Z")).toBe(Math.floor(Date.parse("2026-11-27T10:00:00Z") / 1000));
+    expect(parseProcessStart(1, at)).toBeNull();
+    expect(parseProcessStart(0, "")).toBeNull();
+    expect(parseProcessStart(0, " \n")).toBeNull();
+    expect(parseProcessStart(0, "not a date")).toBeNull();
+  });
+
+  test("the pieces read this process's real start time as the local read does", async () => {
+    processStartEpochSecondsCtx.reset();
+    const local = processStartEpochSecondsCtx.fn(process.pid);
+    expect(local).not.toBeNull();
+    const proc = Bun.spawn(processStartCommand(process.pid), { stdout: "pipe", stderr: "ignore", env: processStartEnv() });
+    const stdout = await new Response(proc.stdout).text();
+    expect(parseProcessStart(await proc.exited, stdout)).toBe(local);
   });
 });
 

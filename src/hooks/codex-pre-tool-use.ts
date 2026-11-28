@@ -125,7 +125,7 @@ export function checkCodexPreToolUse(
     if (!ctx.allowList.some((pattern) => policyTools.some(
       (name) => toolMatchesPattern(name, toolInput, pattern),
     ))) {
-      return { decision: "deny", reason: "Tool not in allow list" };
+      return { decision: "deny", reason: `Tool not in allow list: ${toolName}` };
     }
     if (typeof toolInput.command !== "string") {
       return {

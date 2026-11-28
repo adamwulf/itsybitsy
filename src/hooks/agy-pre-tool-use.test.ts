@@ -110,7 +110,7 @@ describe("checkAgyPreToolUse — path isolation", () => {
     );
     expect(d.decision).toBe("deny");
     expect(d.reason).toContain("other agents");
-    expect(d.reason).not.toBe("Tool not in allow list");
+    expect(d.reason).not.toContain("Tool not in allow list");
   });
 
   test("in-worktree view_file (Read) is allowed", () => {

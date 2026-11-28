@@ -482,7 +482,7 @@ export function checkPathAccess(
   }
 
   if (!inAllowList) {
-    return { decision: "deny", reason: "Tool not in allow list" };
+    return { decision: "deny", reason: `Tool not in allow list: ${toolName}` };
   }
 
   // 2. Special handling for Bash tool — check cd commands

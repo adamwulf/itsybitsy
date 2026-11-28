@@ -240,7 +240,7 @@ describe("checkPathAccess", () => {
     const input = makeInput({ toolName: "Bash", toolInput: { command: "ls" } });
     const result = checkPathAccess(input, ctx);
     expect(result.decision).toBe("deny");
-    expect(result.reason).toBe("Tool not in allow list");
+    expect(result.reason).toBe("Tool not in allow list: Bash");
   });
 
   test("deny list wins over a matching allow", () => {
@@ -947,7 +947,7 @@ describe("checkPathAccess — toolsIgnoringPaths", () => {
 
   test("a listed tool missing from permissions.allow is still denied", () => {
     const ctx = makeCtx({ allowList: ["Read"], toolsIgnoringPaths: ["mcp__sosumi__*"] });
-    expect(checkPathAccess(sosumiCall, ctx)).toEqual({ decision: "deny", reason: "Tool not in allow list" });
+    expect(checkPathAccess(sosumiCall, ctx)).toEqual({ decision: "deny", reason: `Tool not in allow list: ${SOSUMI}` });
   });
 
   test("a listed tool that matches permissions.deny is still denied", () => {
@@ -4130,7 +4130,7 @@ describe("hookCheckPath — denied wait attempts point at WAITING", () => {
       command: "until grep -q DONE /tmp/build.log; do sleep 2; done",
     });
     expect(out.permissionDecision).toBe("deny");
-    expect(out.permissionDecisionReason).toStartWith("Tool not in allow list — ");
+    expect(out.permissionDecisionReason).toStartWith("Tool not in allow list: Monitor — ");
     expect(out.permissionDecisionReason).toContain("WAITING");
     // A worker is denied ScheduleWakeup, so its hint must not suggest it.
     expect(out.permissionDecisionReason).not.toContain("ScheduleWakeup");
@@ -4156,14 +4156,14 @@ describe("hookCheckPath — denied wait attempts point at WAITING", () => {
     const denials = parseDenials(logLines);
     expect(denials).toHaveLength(1);
     expect(denials[0]!.line).toContain("Permission denied: Monitor");
-    expect(denials[0]!.line).toEndWith("— Tool not in allow list");
+    expect(denials[0]!.line).toEndWith("— Tool not in allow list: Monitor");
     expect(denials[0]!.line).not.toContain("WAITING");
   });
 
   test("a denial that is not a wait attempt gets no hint", async () => {
     const out = await run("WebFetch", { url: "https://example.com" });
     expect(out.permissionDecision).toBe("deny");
-    expect(out.permissionDecisionReason).toBe("Tool not in allow list");
+    expect(out.permissionDecisionReason).toBe("Tool not in allow list: WebFetch");
   });
 
   test("an allowed call is unchanged", async () => {

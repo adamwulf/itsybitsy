@@ -112,7 +112,7 @@ describe("checkCodexPreToolUse — allow/deny matcher applies to Bash AND apply_
       },
       ctx,
     );
-    expect(decision).toEqual({ decision: "deny", reason: "Tool not in allow list" });
+    expect(decision).toEqual({ decision: "deny", reason: "Tool not in allow list: apply_patch" });
   });
 
   test("Bash: command in allow list is allowed", () => {
@@ -131,7 +131,7 @@ describe("checkCodexPreToolUse — allow/deny matcher applies to Bash AND apply_
       ctx,
     );
     expect(decision.decision).toBe("deny");
-    expect(decision.reason).toBe("Tool not in allow list");
+    expect(decision.reason).toBe("Tool not in allow list: Bash");
   });
 
   test("Bash: cd outside worktree is denied via path isolation", () => {
@@ -667,7 +667,7 @@ describe("hookCodexPreToolUse — codex JSON contract (gate (d))", () => {
       );
       const parsed = await runPayload({ tool_name: SOSUMI, tool_input: sosumiInput, cwd: join(agentDir, "repo") });
       expect(parsed.hookSpecificOutput.permissionDecision).toBe("deny");
-      expect(parsed.hookSpecificOutput.permissionDecisionReason).toBe("Tool not in allow list");
+      expect(parsed.hookSpecificOutput.permissionDecisionReason).toBe(`Tool not in allow list: ${SOSUMI}`);
     });
 
     test("a listed tool in the deny list is still denied", async () => {

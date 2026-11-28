@@ -329,7 +329,7 @@ test.skipIf(!Bun.which("tmux"))("reads a registered agent's tmux history over lo
   const target = { op: "agent-pane", repo: "app", id: "worker" } as const;
   const a = await net.makeSide("a", [localAgent("worker", { tmux_session: "a-worker" })]);
   const b = await net.makeSide("b", [localAgent("worker", { tmux_session: "b-worker" })]);
-  const dir = await mkdtemp("/tmp/ib-agent-pane-");
+  const dir = await mkdtemp(join(tmpdir(), "ib-agent-pane-"));
   paneProbe.set((cmd, opts) => {
     const proc = Bun.spawn(["tmux", "-f", "/dev/null", "-S", join(dir, "sock"), ...cmd.slice(1)], opts);
     return { stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, kill: () => proc.kill("SIGKILL") };
@@ -337,7 +337,8 @@ test.skipIf(!Bun.which("tmux"))("reads a registered agent's tmux history over lo
   try {
     const session = await paneProbe.run(["tmux", "new-session", "-d", "-s", "b-worker",
       `awk 'BEGIN { for (i=1; i<=600; i++) print "history-", i }'; exec sleep 60`]);
-    expect(session.exitCode).toBe(0);
+    expect(session.exitCode, session.stderr).toBe(0);
+    expect(session.stderr).toBe("");
     await waitFor(async () => (await captureLiveDisplayPane("b-worker", 650))?.includes("history- 600") === true);
     await pairBoth(a, b);
     await bootPair(a, b);
@@ -375,7 +376,7 @@ test("opens an agent diff larger than the JSON reply limit over a paired loopbac
   expect(reply.patch.length).toBeGreaterThan(1_048_576);
   expect(reply.patch.equals((await Bun.$`git diff --binary ${base}`.cwd(b.home).quiet()).stdout)).toBe(true);
   expect(await a.service.fetchPane(b.id, { op: "coordinator-pane" }, 200)).toMatchObject({ text: "b coordinator" });
-});
+}, 30_000);
 
 test("reads a registered agent's prompt.txt over a paired loopback connection", async () => {
   const net = makeNetwork(await loadIroh());

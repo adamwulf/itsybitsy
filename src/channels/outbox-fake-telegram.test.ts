@@ -77,6 +77,7 @@ type Handler = (method: string, body: Record<string, unknown>, attempt: number) 
 function startServer(handler: Handler): string {
   const attempts = new Map<string, number>();
   server = Bun.serve({
+    hostname: "127.0.0.1",
     port: 0,
     async fetch(req) {
       const path = new URL(req.url).pathname;

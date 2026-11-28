@@ -321,11 +321,13 @@ test("an ordinary timeout observes a result published during the last poll sleep
   const sleep = Bun.sleep;
   let now = performance.now();
   const clock = spyOn(performance, "now").mockImplementation(() => now);
+  let published = false;
   const poll = spyOn(Bun, "sleep").mockImplementation(async delay => {
-    if (delay !== 50) return sleep(delay);
+    if (delay !== 50 || published) return sleep(delay);
     await mkdir(join(base, ".claimed"), { recursive: true });
     await fs.rename(join(base, header.id), claimed);
     await Bun.write(join(claimed, "result.json"), JSON.stringify({ ok: true, id: header.id }));
+    published = true;
     now += 60_000;
   });
   try { expect(await handoffRemoteMessage("peer", header)).toMatchObject({ ok: true }); }

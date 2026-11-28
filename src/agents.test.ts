@@ -1,4 +1,5 @@
 import { resetUserHome, setUserHome } from "./home";
+import { isSandboxedProcess } from "./sandbox-detect";
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { join } from "path";
 import { rmSync } from "fs";
@@ -7942,12 +7943,22 @@ describe("isPidAliveSince's shared pieces", () => {
     expect(parseProcessStart(0, "not a date")).toBeNull();
   });
 
-  test("the pieces read this process's real start time as the local read does", async () => {
+  test("the direct ps result agrees with the local start-time reader", async () => {
     processStartEpochSecondsCtx.reset();
+    const command = processStartCommand(process.pid);
+    const options = { stdout: "pipe", stderr: "ignore", env: processStartEnv() } as const;
     const local = processStartEpochSecondsCtx.fn(process.pid);
-    expect(local).not.toBeNull();
-    const proc = Bun.spawn(processStartCommand(process.pid), { stdout: "pipe", stderr: "ignore", env: processStartEnv() });
+    let proc;
+    try {
+      proc = Bun.spawn(command, options);
+    } catch (error) {
+      // macOS can refuse to launch the setuid ps binary from Seatbelt.
+      if (!isSandboxedProcess() || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+      expect(local).toBeNull();
+      return;
+    }
     const stdout = await new Response(proc.stdout).text();
+    expect(local).not.toBeNull();
     expect(parseProcessStart(await proc.exited, stdout)).toBe(local);
   });
 });

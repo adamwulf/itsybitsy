@@ -35,6 +35,9 @@ paths:
     - "~/.itsybitsy"
     - "~/.gitconfig"
     - "~/Library/Keychains"
+    - "/Applications/Xcode.app"
+    - "~/Library/Developer/CoreSimulator/RuntimeMap.plist"
+    - "~/Library/Developer/Xcode/SDKToSimulatorIndexMapping.plist"
   allowWrite:
     - "~/.claude"
     # Claude auto-memory (~/.claude/projects/<main-repo>/memory). Redundant with
@@ -53,6 +56,9 @@ paths:
     - "/private/tmp"
     - "/private/var/folders"
     - "/dev"
+    - "~/Library/Caches/org.swift.swiftpm/"
+    - "~/.npm/_cacache"
+    - "~/Library/Application Support/Instruments/Packages/"
   deny:
     - "~/.ssh"
     - "~/.aws"
@@ -105,9 +111,29 @@ sandbox:
     - (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo") (global-name "com.apple.system.opendirectoryd.membership") (global-name "com.apple.securityd") (global-name "com.apple.security.agent") (global-name "com.apple.SecurityServer") (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.system.notification_center") (global-name "com.apple.system.logger") (global-name "com.apple.diagnosticd") (global-name "com.apple.logd") (global-name "com.apple.logd.events") (global-name "com.apple.cfprefsd.daemon") (global-name "com.apple.cfprefsd.agent") (global-name "com.apple.coreservices.launchservicesd") (global-name "com.apple.system.DirectoryService.libinfo_v1") (global-name "com.apple.dnssd.service") (global-name "com.apple.mDNSResponder"))
     - (deny network*)
     - (allow network-outbound (remote ip "localhost:*"))
+    # Local servers can listen on loopback and on Unix sockets in the macOS user temp directory.
+    - (allow network-bind network-inbound (local ip "localhost:*"))
+    - '(allow network-bind network-inbound (local unix-socket (regex #"^/private/var/folders/[^/]+/[^/]+/T/")))'
     - (allow network-outbound (literal "/private/var/run/mDNSResponder"))
     - (allow network-outbound (remote unix-socket))
     - (allow mach-lookup (global-name "com.apple.FileCoordination"))
+    # Terminal programs allocate PTYs and signal their process groups during interrupt and shutdown.
+    - (allow pseudo-tty)
+    - (allow signal (require-all (require-any (target children) (target same-sandbox)) (require-any (signal-number 2) (signal-number 9) (signal-number 15))))
+    - (allow signal (require-all (target children) (signal-number 1)))
+    # Xcode workspace detection
+    - (allow mach-lookup (global-name "com.apple.lsd.mapdb"))
+    # iOS Simulator tests and Instruments profiling
+    - (allow mach-lookup (xpc-service-name "com.apple.CoreSimulator.CoreSimulatorService") (global-name "com.apple.CoreSimulator.CoreSimulatorService"))
+    - (allow mach-lookup (global-name "com.apple.CoreSimulator.simdiskimaged"))
+    - (allow mach-lookup (xpc-service-name "com.apple.CoreSimulator.SimLaunchHost-arm64") (global-name "com.apple.CoreSimulator.SimLaunchHost-arm64"))
+    - (allow mach-lookup (global-name "com.apple.PowerManagement.control"))
+    - (allow signal (signal-number 0))
+    - (allow mach-lookup (xpc-service-name "com.apple.dt.instruments.dtarbiter.xpc") (global-name "com.apple.dt.instruments.dtarbiter.xpc"))
+    - (allow mach-lookup (global-name "com.apple.testmanagerd.control"))
+    - (allow signal (require-all (signal-number 9) (target-signing-identifier "com.apple.xctest")))
+    - (allow mach-lookup (xpc-service-name "com.apple.dt.instruments.dtsecurity.xpc"))
+    - (allow sysctl-write (sysctl-name-prefix "kperf."))
   domains:
     - "api.anthropic.com"
     - "*.anthropic.com"

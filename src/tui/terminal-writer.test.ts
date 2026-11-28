@@ -547,7 +547,7 @@ describe("findDeviceNode", () => {
     expect(findDeviceNode(identity)).toBe("/dev/tty");
     // The same device under another node is not it.
     expect(findDeviceNode({ ...identity, ino: identity.ino + 1_000_000 })).toBeNull();
-    expect(findDeviceNode({ ...identity, dev: identity.dev + 1 })).toBeNull();
+    expect(findDeviceNode({ ...identity, dev: identity.dev === 0 ? 1 : 0 })).toBeNull();
     expect(findDeviceNode({ ...identity, rdev: -1 })).toBeNull();
   });
 

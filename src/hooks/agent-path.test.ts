@@ -4290,7 +4290,7 @@ describe("hook decisions inside the kernel sandbox equal the opening hook's", ()
   const authored: PathsConfig = {
     allowRead: ["~/.claude", "~/.itsybitsy", "/usr"],
     allowWrite: ["~/.claude", "~/.itsybitsy/agents", "/private/tmp", "**/*.ts"],
-    deny: ["~/.ssh", "~/.aws", "**/.env", "~/.itsybitsy/sealed"],
+    deny: ["~/.ssh", "~/.aws", "**/.test-secret", "~/.itsybitsy/sealed"],
   };
 
   beforeEach(async () => {
@@ -4307,7 +4307,7 @@ describe("hook decisions inside the kernel sandbox equal the opening hook's", ()
       join(repo, "src"),
     ]) await mkdir(dir, { recursive: true });
     for (const file of [
-      join(worktreePath, "src", "x.ts"), join(worktreePath, ".env"), join(home, ".ssh", "id_rsa"),
+      join(worktreePath, "src", "x.ts"), join(worktreePath, ".test-secret"), join(home, ".ssh", "id_rsa"),
       join(home, "Downloads", "f"), join(home, ".claude", "x"), join(home, ".itsybitsy", "sealed", "s"),
       join(home, ".itsybitsy", "agent-types", "t.md"), join(repo, "src", "main.ts"),
     ]) await writeFile(file, "x");
@@ -4353,7 +4353,7 @@ describe("hook decisions inside the kernel sandbox equal the opening hook's", ()
     const { inSandbox, opening } = await tables();
     const calls = [
       ...fileCalls([
-        join(worktreePath, "src", "x.ts"), join(worktreePath, ".env"), join(worktreePath, "new", "f"),
+        join(worktreePath, "src", "x.ts"), join(worktreePath, ".test-secret"), join(worktreePath, "new", "f"),
         join(home, ".ssh", "id_rsa"), join(home, ".aws", "credentials"), join(home, "Downloads"),
         join(home, "Downloads", "f"), join(home, ".claude", "x"), join(home, ".itsybitsy", "sealed", "s"),
         join(home, ".itsybitsy", "agent-types", "t.md"), join(home, ".itsybitsy", "agents", "x"),
@@ -4362,7 +4362,7 @@ describe("hook decisions inside the kernel sandbox equal the opening hook's", ()
       ]),
       ...bashCalls([
         "ls ~/Downloads", "cat ~/.ssh/id_rsa", "echo x > ~/.itsybitsy/sealed/s", "ls ~/.claude",
-        "cat /etc/hosts", "cat .env", "touch /tmp/ib-stored-decisions-y", "cd ~", "ls $HOME/.aws",
+        "cat /etc/hosts", "cat .test-secret", "touch /tmp/ib-stored-decisions-y", "cd ~", "ls $HOME/.aws",
       ]),
     ];
     for (const call of calls) {
@@ -4381,7 +4381,7 @@ describe("hook decisions inside the kernel sandbox equal the opening hook's", ()
     if (!(await Bun.file(join(created, "REPO", "SRC", "MAIN.TS")).exists())) return; // case-sensitive volume
     const calls = [
       ...fileCalls([
-        join(worktreePath, "SRC", "X.TS"), join(worktreePath, "SRC", "NEW.ts"), join(worktreePath, ".ENV"),
+        join(worktreePath, "SRC", "X.TS"), join(worktreePath, "SRC", "NEW.ts"), join(worktreePath, ".TEST-SECRET"),
         join(home, ".Claude", "x"), join(home, ".CLAUDE", "new"), join(home, ".ITSYBITSY", "SEALED", "s"),
         join(home, ".itsybitsy", "Sealed", "new.ts"), join(home, ".SSH", "id_rsa"), join(home, "DOWNLOADS", "f"),
         // A new file in a miscased main-repo dir: only the **/*.ts glob matches,

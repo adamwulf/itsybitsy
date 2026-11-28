@@ -13,6 +13,7 @@ import {
   expandTabs,
 } from "./tmux-poller";
 import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { waitFor } from "./test-utils";
 
@@ -1355,7 +1356,7 @@ describe("TmuxPoller tab handling at the boundary", () => {
 });
 
 test.skipIf(!Bun.which("tmux"))("coordinator capture checks the recorded identity against the live foreground in private tmux", async () => {
-  const dir = await mkdtemp("/tmp/ib-pane-");
+  const dir = await mkdtemp(join(tmpdir(), "ib-pane-"));
   const session = "ib-coordinator";
   spawnCtx.set((cmd, opts) => {
     const proc = Bun.spawn(["tmux", "-f", "/dev/null", "-S", join(dir, "sock"), ...cmd.slice(1)], opts);

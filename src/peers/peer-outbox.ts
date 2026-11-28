@@ -226,7 +226,7 @@ async function handoffPeerRequest(options: {
       }
     }
     while (!signal?.aborted) {
-      const result = await readResult(deadline - performance.now(), signal);
+      const result = await readResult.poll(deadline - performance.now(), signal);
       if (result && !signal?.aborted) return consume(result);
       if (signal?.aborted) break;
       if (!claimedSeen && claimed) {
@@ -243,7 +243,7 @@ async function handoffPeerRequest(options: {
       // Reuse an outstanding lookup through the final check. A hung lookup
       // cannot hold Ctrl-C or extend an ordinary timeout indefinitely.
       if (!claimed || !signal?.aborted) {
-        const result = await readResult(150, signal?.aborted ? undefined : signal);
+        const result = await readResult.final(150, signal?.aborted ? undefined : signal);
         if (result && !signal?.aborted) return consume(result);
       }
       if (claimed) await writeFile(join(claimed, signal?.aborted ? "cancel" : "timeout"), "", { mode: 0o600 })
@@ -251,7 +251,7 @@ async function handoffPeerRequest(options: {
       if (signal?.aborted) return interruptedSend("claimed", overall?.machine);
       if (overall) return fail(claimedSeen ? overall.timedOut ?? unknown : unknown);
       if (!signal?.aborted) {
-        const last = await readResult(150, signal);
+        const last = await readResult.final(150, signal);
         if (last && !signal?.aborted) return consume(last);
       }
       if (resultDiagnostic && !signal?.aborted) return fail(`outcome unknown — check the recipient (${resultDiagnostic})`);

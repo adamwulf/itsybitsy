@@ -2078,15 +2078,15 @@ describe("canonicalization without reading what the agent may not read", () => {
       newLeafWrite: "deny" },
     { name: "d", allowRead: (r: string) => [join(r, "proj", "Docs")], allowWrite: (r: string) => [join(r, "proj")],
       deny: () => ["**/docs"], paths: ["proj/docs/new.md", "proj/docs/old.md"], newLeafWrite: "deny" },
-    // The reverse: typed exactly like the deny entry, on disk `.ENV`, which the
+    // The reverse: typed exactly like the deny entry, on disk `.TEST-SECRET`, which the
     // deny does not match: allowed, as with the opening canonicalizer.
-    { name: "e (reverse)", allowRead: () => [], allowWrite: (r: string) => [join(r, "cfg")], deny: () => ["**/.env"],
-      paths: ["cfg/.env"], newLeafWrite: "allow" },
+    { name: "e (reverse)", allowRead: () => [], allowWrite: (r: string) => [join(r, "cfg")], deny: () => ["**/.test-secret"],
+      paths: ["cfg/.test-secret"], newLeafWrite: "allow" },
   ])("kernelSandboxed: a component refused by a typed-case deny gets its on-disk case ($name)", async (c) => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "ib-canon-refused-")));
     try {
       for (const dir of ["work", "proj/Src", "proj/Docs", "cfg"]) await mkdir(join(root, dir), { recursive: true });
-      for (const file of ["work/old.ts", "proj/Src/old.ts", "proj/Docs/old.md", "cfg/.ENV"]) {
+      for (const file of ["work/old.ts", "proj/Src/old.ts", "proj/Docs/old.md", "cfg/.TEST-SECRET"]) {
         await writeFile(join(root, file), "x");
       }
       if (!existsSync(join(root, "WORK"))) return; // case-sensitive volume: no case to correct

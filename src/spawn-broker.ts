@@ -236,7 +236,7 @@ export async function submitWatchdogRequest(
     return result;
   };
   while (!deps.signal?.aborted) {
-    const result = await readResult(deadline - now(), deps.signal);
+    const result = await readResult.poll(deadline - now(), deps.signal);
     if (result && !deps.signal?.aborted) return consume(result);
     if (deps.signal?.aborted) break;
     if (!awaitingClaim && deps.readProgress) {
@@ -262,7 +262,7 @@ export async function submitWatchdogRequest(
   try { stillQueued = await withdrawPublishedRequest(requestFile, join(spawnRequestDir(agentDir), `${request.id}@${process.pid}-0.json.withdrawn`)); }
   catch (err) { deps.onUncertain?.(); return brokerFail(`outcome unknown — check the recipient (could not withdraw request: ${err})`); }
   if (!stillQueued && !deps.signal?.aborted) {
-    const result = await readResult(150, deps.signal);
+    const result = await readResult.final(150, deps.signal);
     if (result && !deps.signal?.aborted) return consume(result);
     if (resultDiagnostic && !deps.signal?.aborted) return brokerFail(`outcome unknown — check the recipient (${resultDiagnostic})`);
   }

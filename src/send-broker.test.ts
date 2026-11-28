@@ -431,9 +431,9 @@ describe("send broker", () => {
       const staged: string[] = [];
       setMessageAttachmentStagerForTesting(async (message) => {
         staged.push(message);
-        return { message: "/tmp/staged/.env", staged: true, cleanup: async () => {} } as any;
+        return { message: "/tmp/staged/.test-secret", staged: true, cleanup: async () => {} } as any;
       });
-      const secret = join(targetRepo, ".env");
+      const secret = join(targetRepo, ".test-secret");
       await Bun.write(secret, "TOKEN=secret");
       const { deps } = server();
       await queue(ID_A, sendRequest(ID_A, { message: `read ${secret}` }));

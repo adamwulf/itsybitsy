@@ -5792,6 +5792,13 @@ async function spawnHelperViaTmuxServer(
   }
 }
 
+let sealHelperResultRootForTesting: string | undefined;
+
+/** Fixture root for tests that run the tmux server's shell in the test process's sandbox. */
+export function setSealHelperResultRootForTesting(root?: string): void {
+  sealHelperResultRootForTesting = root;
+}
+
 /**
  * Run a command SYNCHRONOUSLY as a child of the unsandboxed tmux server and
  * wait for it to finish (`tmux run-shell` WITHOUT `-b` blocks until the command
@@ -5812,7 +5819,7 @@ async function runHelperViaTmuxServerBlocking(
   // beneath OS-owned /private/tmp. Enabled profiles reserve that namespace as
   // read-only, so the sandboxed parent cannot pre-create, replace, truncate,
   // rename, or delete a result (including through an agentDir ancestor swap).
-  const resultDir = join(SEAL_HELPER_RESULT_ROOT, `${SEAL_HELPER_RESULT_PREFIX}${crypto.randomUUID()}`);
+  const resultDir = join(sealHelperResultRootForTesting ?? SEAL_HELPER_RESULT_ROOT, `${SEAL_HELPER_RESULT_PREFIX}${crypto.randomUUID()}`);
   const resultPath = join(resultDir, "result");
   const resultTmpPath = join(resultDir, "result.tmp");
   const outputPath = join(resultDir, "output");

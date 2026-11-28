@@ -3,7 +3,7 @@ import { spyOn } from "bun:test";
 import { useAttachmentTemp } from "./test-attachment-temp";
 import { sandboxDenialExecPrefix, sandboxDenialScriptPreamble } from "./sandbox-log-launch";
 import { resolveNoWorktreeCaller } from "./no-worktree-caller";
-import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
+import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
 import { join, basename, dirname, resolve } from "path";
 import {
   mkdtemp,
@@ -119,6 +119,7 @@ import {
   resetSealDirectVerifyForTesting,
   setSealCapabilityCommandForTesting,
   resetSealCapabilityCommandForTesting,
+  setSealHelperResultRootForTesting,
   setSealDeleteForTesting,
   setSandboxRefreshMetaMutateForTesting,
   setSandboxRefreshSealRestoreForTesting,
@@ -139,7 +140,7 @@ import { setUserHome, resetUserHome } from "./home";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import type { AgentState } from "./parse-state";
 import type { SpawnFn, SpawnResult } from "./types";
-import { canonicalizeSandboxPath, sandboxProfileTag, SEAL_HELPER_RESULT_PREFIX, SEAL_HELPER_RESULT_ROOT } from "./sandbox";
+import { canonicalizeSandboxPath, sandboxProfileTag, SEAL_HELPER_RESULT_PREFIX } from "./sandbox";
 import { sandboxProfilePath } from "./sandbox-log-paths";
 
 /** A profile with its per-launch tag replaced, to compare the rules of two launches. */
@@ -160,6 +161,24 @@ import { claudeProjectDirFor, claudeScratchpadDirFor } from "./hooks/paths-table
 // fast as before — it only changes how long a genuinely stuck spawn takes to
 // be declared stuck.
 setDefaultTimeout(60_000);
+
+// Tests substitute a local shell for the unsandboxed tmux server. Give that
+// shell a fixture directory outside the fake repositories for its results.
+let sealHelperFixtureRoot: string;
+beforeAll(async () => {
+  sealHelperFixtureRoot = await mkdtemp(join(tmpdir(), "ib-seal-helper-fixtures-"));
+  setSealHelperResultRootForTesting(sealHelperFixtureRoot);
+});
+afterAll(async () => {
+  setSealHelperResultRootForTesting();
+  await rm(sealHelperFixtureRoot, { recursive: true, force: true });
+});
+
+function sealHelperResultDir(script: string): string {
+  const path = script.match(/'(\/[^']+\/\.ib-seal-helper-[0-9a-f-]+)'/)?.[1];
+  if (!path) throw new Error("Missing seal helper result directory in shell script");
+  return path;
+}
 
 /** Register the fixture's repo under a throwaway user home for real queue operations. */
 async function useFixtureRepo(repo: string, home = join(repo, ".itsybitsy", "test-home")) {
@@ -9712,7 +9731,31 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(helper!.at(-1)).toContain("result.tmp");
   });
 
-  test("checked helper completion uses protected private tmp when repo and agent paths are read-only", async () => {
+  test("the default seal helper publishes and cleans up in the protected result directory", async () => {
+    setSealHelperResultRootForTesting();
+    setSealDeleteForTesting(async () => {
+      throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
+    });
+    const scripts: string[] = [];
+    setNukeResumeSpawnRunner((cmd) => {
+      expect(cmd.slice(0, 2)).toEqual(["tmux", "run-shell"]);
+      scripts.push(cmd.at(-1)!);
+      return makeSpawnResult("", scripts.length === 1 ? 1 : 0);
+    });
+    try {
+      await expect(deleteAgentSealChecked(tempDir, "seal-default-result-root", tempDir))
+        .rejects.toThrow("tmux run-shell failed with exit 1");
+      expect(scripts).toHaveLength(2);
+      const resultDir = sealHelperResultDir(scripts[0]!);
+      expect(dirname(resultDir)).toBe("/private/tmp");
+      expect(scripts[1]).toContain(`rm -rf -- '${resultDir}'`);
+    } finally {
+      setSealDeleteForTesting(null);
+      setSealHelperResultRootForTesting(sealHelperFixtureRoot);
+    }
+  });
+
+  test("checked helper completion uses a separate result directory when repo and agent paths are read-only", async () => {
     const id = "seal-delete-restricted-parent";
     const agentDir = join(agentsDir, id);
     await mkdir(agentDir, { recursive: true });
@@ -9725,7 +9768,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     );
 
     // Result publication must not depend on a caller-writable repo/agent path.
-    // The trusted tmux child creates the result directly under /private/tmp,
+    // The shell standing in for the trusted tmux child uses the fixture directory,
     // and the parent only reads it before trusted cleanup.
     await chmod(tempDir, 0o555);
     await chmod(agentDir, 0o555);
@@ -9752,8 +9795,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setNukeResumeSpawnRunner((cmd: string[]) => {
       const script = cmd.at(-1)!;
       if (script.includes("mkdir -m 700")) {
-        collisionPath = script.match(/\/private\/tmp\/\.ib-seal-helper-[0-9a-f-]+/)?.[0] ?? "";
-        expect(collisionPath).not.toBe("");
+        collisionPath = sealHelperResultDir(script);
         symlinkSync(victim, collisionPath);
       }
       return Bun.spawn(["sh", "-c", script], { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
@@ -9786,7 +9828,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setNukeResumeSpawnRunner((cmd: string[]) => {
       let script = cmd.at(-1)!;
       if (script.includes("mkdir -m 700")) {
-        resultDir = script.match(/\/private\/tmp\/\.ib-seal-helper-[0-9a-f-]+/)?.[0] ?? "";
+        resultDir = sealHelperResultDir(script);
         script = script.replace(`printf '%s\\n' "$rc"`, `printf 'invalid\\n'`);
       }
       return Bun.spawn(["sh", "-c", script], { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
@@ -9802,7 +9844,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       meta as unknown as Record<string, unknown>,
       tempDir,
     )).rejects.toThrow("tmux seal helper reported an invalid status");
-    expect(resultDir.startsWith(`${SEAL_HELPER_RESULT_ROOT}/${SEAL_HELPER_RESULT_PREFIX}`)).toBe(true);
+    expect(resultDir.startsWith(`${sealHelperFixtureRoot}/${SEAL_HELPER_RESULT_PREFIX}`)).toBe(true);
     expect(await lstat(resultDir).then(() => true).catch(() => false)).toBe(false);
   });
 
@@ -9815,7 +9857,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setNukeResumeSpawnRunner((cmd: string[]) => {
       const script = cmd.at(-1)!;
       if (script.includes("mkdir -m 700")) {
-        resultDir = script.match(/\/private\/tmp\/\.ib-seal-helper-[0-9a-f-]+/)?.[0] ?? "";
+        resultDir = sealHelperResultDir(script);
         return Bun.spawn(["sh", "-c", script], { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
       }
       // Faithfully model tmux accepting cleanup without running the nested rm.
@@ -9848,7 +9890,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setNukeResumeSpawnRunner((cmd: string[]) => {
       const script = cmd.at(-1)!;
       if (script.includes("mkdir -m 700")) {
-        resultDir = script.match(/\/private\/tmp\/\.ib-seal-helper-[0-9a-f-]+/)?.[0] ?? "";
+        resultDir = sealHelperResultDir(script);
         const completed = Bun.spawnSync({ cmd: ["sh", "-c", script], stdout: "pipe", stderr: "pipe" });
         chmodSync(join(resultDir, "result"), 0o000);
         return makeSpawnResult(completed.stderr.toString(), completed.exitCode);

@@ -1377,6 +1377,7 @@ describe("exhausted retries keep the item and hold the queue", () => {
     expect(await waitForFinalResult(b)).toEqual({ ok: true, message: "ok" });
     expect(await waitForFinalResult(c)).toEqual({ ok: true, message: "ok" });
     expect(delivered).toEqual(["text:A", "react:5", "file"]);
+    await waitFor(() => outbox.getHealth().pending === 0);
     expect(outbox.getHealth()).toEqual({ pending: 0, stalled: false, lastError: null, lastErrorAt: null });
     expect(logs.filter((l) => l.includes("send stalled")).length).toBe(1);
     expect(logs.filter((l) => l.includes("send recovered")).length).toBe(1);

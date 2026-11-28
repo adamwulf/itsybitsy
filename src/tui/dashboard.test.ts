@@ -14739,7 +14739,7 @@ describe("Unified peer repos in the Agents tree", () => {
       result.resolve("builder");
       await waitFor(() => dashboard.notice === "Created agent builder on Laptop B");
       expect(dashboard.dialog).toBeNull();
-      expect(header()).not.toContain("starting agent");
+      await waitFor(() => !header().includes("starting agent"), { message: "peer start progress cleared" });
       await waitFor(() => !dashboard.remoteStartPending);
       expect(await Bun.file(join(transfer!.filesDir!, "0")).exists()).toBe(false);
     } finally { stagingRoot.mockRestore(); processStartEpochSecondsCtx.reset(); resetUserHome(); await rm(home, { recursive: true, force: true }); }

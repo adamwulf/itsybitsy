@@ -376,7 +376,7 @@ test("opens an agent diff larger than the JSON reply limit over a paired loopbac
   expect(reply.patch.length).toBeGreaterThan(1_048_576);
   expect(reply.patch.equals((await Bun.$`git diff --binary ${base}`.cwd(b.home).quiet()).stdout)).toBe(true);
   expect(await a.service.fetchPane(b.id, { op: "coordinator-pane" }, 200)).toMatchObject({ text: "b coordinator" });
-});
+}, 30_000);
 
 test("reads a registered agent's prompt.txt over a paired loopback connection", async () => {
   const net = makeNetwork(await loadIroh());

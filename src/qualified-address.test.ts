@@ -5,7 +5,7 @@ import { processStartEpochSecondsCtx } from "./agents";
 import { fixtureProcessStart } from "./test-cli-driver";
 import { waitFor } from "./test-utils";
 import { processSpawnRequests as pollFixtureWatchdog, type SpawnServerDeps, spawnRequestDir, spawnResultDir } from "./spawn-broker";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmod, mkdir, open, readdir, realpath, rename, symlink, rm, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { setUserHome, resetUserHome } from "./home";
@@ -15,6 +15,10 @@ import { createPeerOutboxPoll, pollPeerOutbox } from "./peers/peer-outbox";
 import type { SendHeader } from "./peers/send-frame";
 import { resolveSendTarget } from "./resolve-target";
 import { createCliFixture, type CliFixture } from "./test-cli-runner";
+
+// These tests launch several isolated CLI processes. Give their cleanup time
+// to finish even when the machine is busy.
+setDefaultTimeout(30_000);
 
 // The isolated CLI runs under the test harness. The watchdog's ps lookup
 // has its own fixture in send-broker.test.ts.

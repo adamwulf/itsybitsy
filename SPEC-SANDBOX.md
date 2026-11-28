@@ -1123,11 +1123,13 @@ tmux-socket access from the requester.
   verify a registered alias by directory identity.
   The CLI requires matching worktree metadata and Git's reciprocal pointers.
   The parent `.git` can be a directory or a Gitfile pointing to a separate
-  Git directory, as in a submodule. If the CLI recovers the registered root
-  after a `realpath` denial, a conflicting launch directory hint fails
-  verification. From an apparent worktree checkout with failed worktree proof,
-  the client requires independently verified process ancestry. Shared
-  checkouts and scratch directories retain the existing session fallback.
+  Git directory, as in a submodule. Gitfile verification depends on the
+  existing sandbox allowing reads of the parent pointer and its target admin
+  paths. If the CLI recovers the registered root after a `realpath` denial,
+  a conflicting launch directory hint fails verification. From an apparent
+  worktree checkout, failed or inaccessible worktree proof requires
+  independently verified process ancestry. Shared checkouts and scratch
+  directories retain the existing session fallback.
   The client then checks `hasLiveWatchdog(agentDir)` (a fresh `meta.transient.json` heartbeat,
   under 15s old, with a live `watchdog_pid`) and, if the watchdog is not live,
   FAILS AT ONCE with a clear message instead of waiting. Otherwise it writes the

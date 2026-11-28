@@ -58,11 +58,11 @@ import { attachmentSettingKey, TRANSFER_SETTING_BOUNDS } from "../peers/transfer
 import type { ConfigResult } from "../config";
 import { PEERS_TAB, SCHEDULED_TAB, syncNewAgentMachine, fuzzyFilterIndices, dialogTitleMaxWidth, elideLeft } from "./dialog-handler";
 import { openScheduledTab, type ScheduledTabOptions } from "./scheduled-dialog";
-import { displayState, computeStateColWidth, AGE_COL_WIDTH } from "./agent-tree";
+import { displayState, computeStateColWidth, remoteRowFields, AGE_COL_WIDTH } from "./agent-tree";
 import type { RemoteMessageEntry } from "./peer-repos";
 import {
-  localAgentHandle, questionAsker, selectedAgentHandle, selectedRemoteRow, showCoordinatorResetResult, showTeardownResult, worktreeDiff,
-  type AgentHandle, type SendControls, type SendDialogControls,
+  localAgentHandle, questionAsker, remoteAgentHandle, selectedAgentHandle, selectedRemoteRow, showCoordinatorResetResult, showTeardownResult, worktreeDiff,
+  type AgentHandle, type RemoteAgentEntry, type SendControls, type SendDialogControls,
 } from "./agent-handle";
 import { fullyQualifiedAgentId } from "./row-keys";
 import type { PaneMode, TailLogMode } from "./pane-manager";
@@ -2142,12 +2142,46 @@ export function handleGoToQuestionAgent(ctx: ActionCtx) {
   }
 }
 
+/**
+ * The widest name a remote agent's `@` item shows, in cells: its
+ * `<peer>/<repo>/<id>` and nickname. The wire cleans the repo, id and
+ * nickname but does not cap them (SPEC §20.4), so this does.
+ */
+const JUMP_REMOTE_NAME_MAX_CELLS = 80;
+
+/**
+ * A remote agent as the `@` jump names it: `<peer>/<repo>/<id>`, as the other
+ * remote dialogs name it (the repo by its registry name), so a local and a
+ * remote agent with the same id read differently.
+ */
+function remoteJumpLabel(row: RemoteAgentEntry): string {
+  return fullyQualifiedAgentId(row.peerName, row.remote.repoRegistryName, row.remote.id);
+}
+
+/**
+ * A remote agent's `@` item, in the local item's columns, from the tree's own
+ * row fields (remoteRowFields): the name, the nickname for searching, the
+ * state cut to the shared state column and padded by cells (the column is at
+ * most 16 cells for a remote state, computeStateColWidth), the age and the
+ * one-line summary the wire capped.
+ */
+function remoteJumpItem(row: RemoteAgentEntry, stateColWidth: number): string {
+  const fields = remoteRowFields(row);
+  const nick = row.remote.nickname ? `  ${row.remote.nickname}` : "";
+  const name = truncatePeerField(`${remoteJumpLabel(row)}${nick}`, JUMP_REMOTE_NAME_MAX_CELLS);
+  const state = truncatePeerField(displayState(fields.state), stateColWidth);
+  const statePad = " ".repeat(Math.max(0, stateColWidth - visibleWidth(state)));
+  return `${name}  ${state}${statePad}  ${fields.age.padStart(AGE_COL_WIDTH)}  ${fields.summary}`;
+}
+
 export function handleFuzzyAgent(ctx: ActionCtx) {
-  // visibleList includes remote rows (SPEC §20.5). The jump lists
-  // only local rows because the filters below keep just the agent,
-  // repo-header and system-coordinator kinds: do not widen them to peer kinds.
+  // visibleList includes remote rows (SPEC §20.5). The jump lists the
+  // agents of both kinds, in tree order, but only the local repo headers and
+  // the local system coordinator: not the remote-only headers or the peer
+  // coordinators.
   const visible = ctx.agentTree.visibleList;
-  const agentEntries = visible.filter((f): f is Extract<FlatEntry, { kind: "agent" }> => f.kind === "agent");
+  const agentEntries = visible.filter((f): f is Extract<FlatEntry, { kind: "agent" }> | RemoteAgentEntry =>
+    f.kind === "agent" || f.kind === "remote-agent");
   const repoEntries = visible.filter((f): f is Extract<FlatEntry, { kind: "repo-header" }> => f.kind === "repo-header");
   const coordEntries = visible.filter((f): f is Extract<FlatEntry, { kind: "system-coordinator" }> => f.kind === "system-coordinator");
   if (agentEntries.length === 0 && repoEntries.length === 0 && coordEntries.length === 0) { ctx.setNotice("No agents to search", "error"); return; }
@@ -2155,12 +2189,13 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
   // Build a mixed list: the system coordinator first (the tree's top row), then repo headers, then agents
   type FuzzyEntry =
     | { kind: "agent"; entry: Extract<FlatEntry, { kind: "agent" }> }
+    | { kind: "remote-agent"; entry: RemoteAgentEntry }
     | { kind: "repo"; entry: Extract<FlatEntry, { kind: "repo-header" }> }
     | { kind: "coordinator"; entry: Extract<FlatEntry, { kind: "system-coordinator" }> };
   const entries: FuzzyEntry[] = [
     ...coordEntries.map((e) => ({ kind: "coordinator" as const, entry: e })),
     ...repoEntries.map((e) => ({ kind: "repo" as const, entry: e })),
-    ...agentEntries.map((e) => ({ kind: "agent" as const, entry: e })),
+    ...agentEntries.map((e): FuzzyEntry => e.kind === "agent" ? { kind: "agent", entry: e } : { kind: "remote-agent", entry: e }),
   ];
   const allItems = entries.map((e) => {
     if (e.kind === "repo") {
@@ -2170,6 +2205,7 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
       const state = displayState(e.entry.state);
       return `coordinator  ${state.padEnd(fuzzyStateColWidth)}  ${e.entry.age.padStart(AGE_COL_WIDTH)}  (system coordinator)`;
     }
+    if (e.kind === "remote-agent") return remoteJumpItem(e.entry, fuzzyStateColWidth);
     const promptText = (e.entry.agent.meta.summary ?? e.entry.agent.meta.prompt).replace(/\n/g, " ");
     const state = displayState(e.entry.agent.state);
     // Include the nickname in the searchable string so `@` can jump by it —
@@ -2188,6 +2224,17 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
     onSelect: (originalIndex: number) => {
       ctx.closeDialog();
       const selected = entries[originalIndex]!;
+      if (selected.kind === "remote-agent") {
+        // Polls replace the remote rows while the dialog is open: select the
+        // agent's current row, through its handle (SPEC §20.5), or say it is
+        // gone and change nothing, as `g` does for a question's agent.
+        const { peerId, remote } = selected.entry;
+        const row = ctx.agentTree.remoteAgentRow(peerId, remote.repoRegistryName, remote.id);
+        if (!row || !remoteAgentHandle(ctx, row).select()) {
+          ctx.setNotice(`Agent ${remoteJumpLabel(selected.entry)} not found in tree`, "error");
+          return;
+        }
+      }
       // §17.3: the @-jump ALWAYS lands in the Agents panel — even when the
       // user is currently focused on the Teams panel and the agent they jump
       // to happens to be a team member. This is the ONLY thing that force-
@@ -2210,6 +2257,11 @@ export function handleFuzzyAgent(ctx: ActionCtx) {
         ctx.agentTree.selectByRepoPath(selected.entry.repoPath);
         ctx.syncSelectedAgent();
         ctx.jumpToMode("REPO");
+        ctx.tui?.requestRender();
+      } else if (selected.kind === "remote-agent") {
+        // Selected above, before the Agents panel took focus.
+        ctx.syncSelectedAgent();
+        ctx.jumpToMode("AGENT LOG");
         ctx.tui?.requestRender();
       } else {
         ctx.agentTree.selectAgent(selected.entry.agent);

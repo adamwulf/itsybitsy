@@ -25,7 +25,7 @@ import { singleLine } from "./single-line";
  * A stream whose first byte is 1 is a long-lived remote terminal, served by
  * terminal-host.ts (SPEC §20.4 "Remote terminal").
  *
- * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads (agent-reads.ts), new-agent, lifecycle, acknowledge, permissions, agent-esc and send.
+ * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads and the agent probe (agent-reads.ts), new-agent, lifecycle, acknowledge, permissions, agent-esc and send.
  * A `watch-log` reply (`ib export-logs`, "Watch log copies") is framed like `agent-diff`.
  *
  * A request over its op-specific cap, or one that is not UTF-8, not JSON, not an object
@@ -63,6 +63,7 @@ import {
   isSharedAgent, MAX_PEER_DENIALS, PEER_LOG_FILE_NAMES, PEER_LOG_WINDOW_LIMITS,
   type AgentLogRead, type AgentTextRead, type PeerDenials, type PeerLogFile, type PeerLogReply, type PeerLogWindow, type PeerLogWindowRequest,
 } from "./agent-reads";
+import { MAX_GIT_HEAD_CHARS, type AgentProbe, type GitStatusProbe, type ProcessLights } from "../agent-probe";
 import { isSafeCloneRelPath } from "../clone-repo";
 import { PairProtocolError, type PairCloseInfo, type PairConnection, type PairStream } from "./pairing";
 import { shortPeerId } from "./store";
@@ -420,6 +421,30 @@ function encodeDenialsReply({ total, alerts, denials: entries }: PeerDenials): U
     first--;
   }
   return encode(denials.slice(first));
+}
+
+/** A HEAD hash as an `agent-probe` reply carries it: 1 to {@link MAX_GIT_HEAD_CHARS} hex digits. */
+const isProbeHead = (value: unknown): value is string =>
+  typeof value === "string" && value.length >= 1 && value.length <= MAX_GIT_HEAD_CHARS && /^[0-9a-f]+$/i.test(value);
+
+/** A commit count as an `agent-probe` reply carries it: a safe integer from 0. */
+const isProbeCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+/**
+ * An `agent-probe` reply: the three lights, and the Git Status fields, each
+ * null unless it is one the dialer accepts (a head that is not 1 to
+ * {@link MAX_GIT_HEAD_CHARS} hex digits, a count that is no safe integer).
+ */
+function encodeProbeReply({ lights, git }: AgentProbe): Uint8Array {
+  return encodeJson({
+    op: "agent-probe",
+    lights: { cli: lights.cli, watchdog: lights.watchdog, tmux: lights.tmux },
+    git: {
+      cleanliness: git.cleanliness === "clean" || git.cleanliness === "dirty" ? git.cleanliness : null,
+      head: isProbeHead(git.head) ? git.head : null,
+      commits: isProbeCount(git.commits) ? git.commits : null,
+    },
+  });
 }
 
 /**
@@ -793,7 +818,8 @@ export interface ReplyRules<T> {
   /**
    * An error reply whose cleaned reason is `busy, try again` is a
    * {@link PeerBusyReply}: the right-pane reads and the prompt read, which
-   * the dashboard skips and reads again at the mode's next load.
+   * the dashboard skips and reads again at the mode's next load, and the
+   * agent probe, which shares the right-pane reads' slots.
    */
   busy?: true;
 }
@@ -944,6 +970,48 @@ export function requestAgentDenials(conn: PairConnection, repo: string, id: stri
     malformed: "malformed agent-denials reply",
     busy: true,
   }), { setTimer, timeout: [AGENT_FILE_TIMEOUT_MS, new Error("Agent denials request timed out")] });
+}
+
+/** The probe runs three short git commands on the other side, whose deadline is 12 s. */
+const AGENT_PROBE_TIMEOUT_MS = 15_000;
+
+/** A plain JSON object: not null, not an array. */
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** Received process lights: three required booleans; null when they are not. Other keys are dropped. */
+function parseProbeLights(value: unknown): ProcessLights | null {
+  if (!isObject(value)) return null;
+  const { cli, watchdog, tmux } = value;
+  if (typeof cli !== "boolean" || typeof watchdog !== "boolean" || typeof tmux !== "boolean") return null;
+  return { cli, watchdog, tmux };
+}
+
+/** A received Git Status line: each of its three fields required, null or one the host may send; null when it is not one. Other keys are dropped. */
+function parseProbeGit(value: unknown): GitStatusProbe | null {
+  if (!isObject(value)) return null;
+  const { cleanliness, head, commits } = value;
+  if (!(cleanliness === null || cleanliness === "clean" || cleanliness === "dirty")
+    || !(head === null || isProbeHead(head)) || !(commits === null || isProbeCount(commits))) return null;
+  return { cleanliness, head, commits };
+}
+
+/**
+ * The agent's info-panel process lights and Git Status line, as its own
+ * machine computes them (SPEC §20.4 "Agent probe"). A busy refusal is a
+ * {@link PeerBusyReply}.
+ */
+export function requestAgentProbe(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<AgentProbe> {
+  return clientExchange(conn, encodeJson({ op: "agent-probe", repo, id }), bytes => decodeReply(bytes, {
+    success: reply => {
+      if (reply.op !== "agent-probe") return NOT_SUCCESS;
+      const lights = parseProbeLights(reply.lights);
+      const git = parseProbeGit(reply.git);
+      return lights === null || git === null ? NOT_SUCCESS : { lights, git };
+    },
+    refusal: cleanRemoteText,
+    malformed: "malformed agent-probe reply",
+    busy: true,
+  }), { setTimer, timeout: [AGENT_PROBE_TIMEOUT_MS, new Error("Agent probe request timed out")] });
 }
 
 export function requestAgentDiff(conn: PairConnection, repo: string, id: string, setTimer = realTimer): Promise<AgentDiff> {
@@ -1495,6 +1563,14 @@ export interface PeerResponderDeps {
   readStatus?(repo: string, id: string, signal: AbortSignal): Promise<AgentTextRead>;
   readLog?(repo: string, id: string, file: PeerLogFile, window: PeerLogWindowRequest | null, signal: AbortSignal): Promise<AgentLogRead>;
   readDenials?(repo: string, id: string, signal: AbortSignal): Promise<PeerDenials>;
+  /**
+   * The info panel's process lights and Git Status line of an agent the
+   * `agents` reply lists, as the local panel computes them (`readAgentProbe`:
+   * its git bounded, a deadline answering the fields that finished). It
+   * throws for any other agent, and once `signal` aborts, after stopping its
+   * git; nothing is sent then. It shares the right-pane reads' slots.
+   */
+  readProbe?(repo: string, id: string, signal: AbortSignal): Promise<AgentProbe>;
   /** This machine's name, `ib` version and watch log files, for a `watch-log` request. Without it the request is refused. */
   readWatchLog?(): Promise<{ name: string; version: string; files: WatchLogFile[] }>;
   /** Transfers per peer (transfer-activity.ts): a `watch-log` reply's write is one. */
@@ -1903,6 +1979,18 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
       const { repo, id } = agentTarget(request);
       if (!deps.readDenials) throw new Error("Remote denials are unavailable");
       return encodeDenialsReply(await deps.readDenials(repo, id, signal));
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+    rightPaneRead: true,
+  },
+  // The info panel's probe (SPEC §20.4 "Agent probe"): bounded git, as the
+  // right-pane reads run it, under the same shared slots.
+  "agent-probe": {
+    answer: async (request, { deps, signal }) => {
+      const { repo, id } = agentTarget(request);
+      if (!deps.readProbe) throw new Error("Remote probes are unavailable");
+      return encodeProbeReply(await deps.readProbe(repo, id, signal));
     },
     errorReason: cleanRemoteText,
     recheckPairing: true,

@@ -1,7 +1,8 @@
 /**
  * The right-pane reads of a paired machine's agent (plan Phase 8, SPEC §20.4):
  * DIFF, STATUS, the three tail logs and DENIALS, each computed on the host by
- * the code its own local pane mode uses.
+ * the code its own local pane mode uses; and the info panel's probe (plan
+ * Phase 9): the process lights and the Git Status line.
  *
  * This module holds the shapes both ends share, and the host's readers: what
  * `ib watch` gives the responder, each returning what the local loader has.
@@ -17,8 +18,10 @@
 import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { agentStorageDir, matchDenial, readLogTail, type Agent, type DenialEntry, type LogWindow } from "../agents";
+import { agentParentBranch, agentProcessLights, type AgentProbe } from "../agent-probe";
+import { agentStorageDir, agentWorktreePath, matchDenial, readLogTail, type Agent, type DenialEntry, type LogWindow } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
+import { checkWorktreeCleanliness, getCommitsSinceParent, getWorktreeHead, gitStatusSpawnCtx, type GitStatusRunner } from "../git-status";
 import { diffAgent, diffStatusSpawnCtx, statusAgent, type DiffStatusRunner, type IbCommandResult } from "../ib-commands";
 import type { SpawnFn, SpawnResult } from "../types";
 import { PEER_MAX_REPLY_BYTES } from "./transfer-limits";
@@ -127,13 +130,17 @@ const wholeLines = (bytes: Uint8Array): string => new TextDecoder().decode(bytes
 /** The host's deadline for a whole DIFF or STATUS read: under the requester's 30 s, so its refusal still arrives. */
 export const PEER_GIT_DEADLINE_MS = 25_000;
 
-/** The bounds of a host DIFF or STATUS read. Tests shrink them. */
+/** The bounds of a host DIFF, STATUS or probe read. Tests shrink them. */
 export interface GitReadBounds {
   /** One deadline for the whole read, every git command it runs included. */
   deadlineMs: number;
   /** The most bytes kept of each command's stdout, and of its stderr. */
   maxBytes: number;
-  /** Starts each git command: the local diff/status spawn runner when unset. */
+  /**
+   * Starts each git command. When unset, the spawn runner of the local code
+   * the read matches: `diffStatusSpawnCtx`'s for DIFF and STATUS,
+   * `gitStatusSpawnCtx`'s for the probe.
+   */
   spawn?: SpawnFn;
 }
 
@@ -170,25 +177,51 @@ async function processGroupGone(pgid: number, ms: number): Promise<void> {
 }
 
 /**
- * The runner a host DIFF or STATUS read gives `diffAgent` or `statusAgent`
- * (SPEC §20.4 "Agent right-pane reads"). Each command runs in its own process
- * group, so stopping it stops what git started too: an external diff, a
- * textconv filter, an fsmonitor hook, a submodule's git. It keeps at most
- * `maxBytes` of each command's stdout and of its stderr: past that it stops
- * reading, kills the group and records `cut`. {@link halt} (the deadline, a
- * disconnect) kills the running command's group and makes every later
- * command fail without starting. Every stop waits for git's exit and then
- * for its group to be gone, the latter at most {@link GIT_GROUP_EXIT_WAIT_MS}.
+ * One command run by {@link BoundedGit.runBounded}: its outputs (each kept
+ * up to the bound, trimmed), its exit code, which of its streams went past
+ * the bound, and whether the read was halted while it ran.
+ */
+interface BoundedRun {
+  stdout: string;
+  stderr: string;
+  exitCode: number;
+  /** Its stdout went past the bound, and the command was stopped there. */
+  stdoutCut: boolean;
+  /** Its stdout or its stderr went past the bound, and the command was stopped there. */
+  cut: boolean;
+  /** The read was halted (the deadline, a disconnect) before the command was done. */
+  halted: boolean;
+}
+
+/**
+ * The runner a host DIFF, STATUS or probe read gives its git commands (SPEC
+ * §20.4 "Agent right-pane reads", "Agent probe"). Each command runs in its
+ * own process group, so stopping it stops what git started too: an external
+ * diff, a textconv filter, an fsmonitor hook, a submodule's git. It keeps at
+ * most `maxBytes` of each command's stdout and of its stderr: past that it
+ * stops reading, kills the group and records `cut`. Several commands can run
+ * at once (the probe's three); {@link halt} (the deadline, a disconnect)
+ * kills every running command's group and makes every later command fail
+ * without starting. Every stop waits for git's exit and then for its group
+ * to be gone, the latter at most {@link GIT_GROUP_EXIT_WAIT_MS}.
  */
 class BoundedGit {
   cut = false;
   halted = false;
-  /** Stops the running command: its group killed, its streams cancelled, git reaped and the group gone. */
-  private running: (() => Promise<void>) | null = null;
+  /** Each running command's stop: its group killed, its streams cancelled, git reaped and the group gone. */
+  private readonly running = new Set<() => Promise<void>>();
 
   constructor(private readonly maxBytes: number, private readonly spawn: SpawnFn) {}
 
+  /** DIFF's and STATUS's runner: a command the read's halt stopped fails the read. */
   readonly run: DiffStatusRunner = async cmd => {
+    const { stdout, stderr, exitCode, halted } = await this.runBounded(cmd);
+    if (halted) throw new Error("The read was stopped");
+    return { stdout, stderr, exitCode };
+  };
+
+  /** Run `cmd` under the bounds. Throws, starting nothing, once the read is halted, and when an output stream fails. */
+  async runBounded(cmd: string[]): Promise<BoundedRun> {
     if (this.halted) throw new Error("The read was stopped");
     const proc = this.spawn(cmd, { stdout: "pipe", stderr: "pipe", detached: true });
     const readers = [proc.stdout?.getReader(), proc.stderr?.getReader()];
@@ -199,7 +232,7 @@ class BoundedGit {
       await proc.exited;
       if (proc.pid !== undefined) await processGroupGone(proc.pid, GIT_GROUP_EXIT_WAIT_MS);
     })();
-    this.running = stop;
+    this.running.add(stop);
     try {
       const [stdout, stderr] = await Promise.all(readers.map(reader => this.collect(reader, stop, () => stopping !== undefined)))
         .catch(async (err: unknown) => {
@@ -210,12 +243,14 @@ class BoundedGit {
       // A command stopped at the cap: its group is gone before the read goes on.
       await stopping;
       const exitCode = await proc.exited;
-      if (this.halted) throw new Error("The read was stopped");
-      return { stdout: stdout!.trim(), stderr: stderr!.trim(), exitCode };
+      return {
+        stdout: stdout!.text.trim(), stderr: stderr!.text.trim(), exitCode,
+        stdoutCut: stdout!.cut, cut: stdout!.cut || stderr!.cut, halted: this.halted,
+      };
     } finally {
-      this.running = null;
+      this.running.delete(stop);
     }
-  };
+  }
 
   /**
    * One output stream, up to `maxBytes`. One byte more stops the command and
@@ -226,8 +261,8 @@ class BoundedGit {
    * they sit in the pane's text.
    */
   private async collect(reader: { read(): Promise<{ done: boolean; value?: Uint8Array }> } | undefined, stop: () => unknown,
-    stopped: () => boolean): Promise<string> {
-    if (!reader) return "";
+    stopped: () => boolean): Promise<{ text: string; cut: boolean }> {
+    if (!reader) return { text: "", cut: false };
     const chunks: Uint8Array[] = [];
     let size = 0;
     for (;;) {
@@ -238,7 +273,7 @@ class BoundedGit {
         chunks.push(value.subarray(0, room));
         this.cut = true;
         stop();
-        return wholeLines(Buffer.concat(chunks));
+        return { text: wholeLines(Buffer.concat(chunks)), cut: true };
       }
       chunks.push(value);
       size += value.length;
@@ -247,13 +282,13 @@ class BoundedGit {
     // that ended on its own just before it ends on a line break, as git's
     // output does, and loses nothing here.
     const all = Buffer.concat(chunks);
-    return stopped() ? wholeLines(all) : new TextDecoder().decode(all);
+    return { text: stopped() ? wholeLines(all) : new TextDecoder().decode(all), cut: false };
   }
 
-  /** The deadline or a disconnect: no command starts after this, and the running one's group is killed and gone. */
+  /** The deadline or a disconnect: no command starts after this, and every running one's group is killed and gone. */
   async halt(): Promise<void> {
     this.halted = true;
-    await this.running?.();
+    await Promise.all([...this.running].map(stop => stop()));
   }
 }
 
@@ -263,9 +298,9 @@ export interface HostReadOptions {
   signal?: AbortSignal;
 }
 
-/** What a host DIFF or STATUS read takes besides its target. */
+/** What a host DIFF, STATUS or probe read takes besides its target. */
 export interface GitReadOptions extends HostReadOptions {
-  /** The read's bounds: {@link GIT_READ_BOUNDS} when unset. */
+  /** The read's bounds: {@link GIT_READ_BOUNDS} for DIFF and STATUS, {@link PROBE_BOUNDS} for the probe, when unset. */
   bounds?: GitReadBounds;
 }
 
@@ -329,6 +364,73 @@ export async function readAgentStatusText(agents: readonly Agent[], repo: string
   options: GitReadOptions = {}): Promise<AgentTextRead> {
   const agent = findSharedAgent(agents, repo, id);
   return readBoundedGitText("status", options.bounds ?? GIT_READ_BOUNDS, options.signal, run => statusAgent(agent, { run, builtinDiff: true }));
+}
+
+/** The host's deadline for a whole probe: under the requester's 15 s, so its answer still arrives. */
+export const PEER_PROBE_DEADLINE_MS = 12_000;
+/** The most bytes a probe keeps of each git command's stdout, and of its stderr. */
+export const PEER_PROBE_OUTPUT_BYTES = 64 * 1024;
+
+const PROBE_BOUNDS: GitReadBounds = { deadlineMs: PEER_PROBE_DEADLINE_MS, maxBytes: PEER_PROBE_OUTPUT_BYTES };
+
+/**
+ * The `agent-probe` read (SPEC §20.4 "Agent probe"): the agent's process
+ * lights and Git Status line, as its local info panel computes them (SPEC
+ * §11.4). Its three git commands are the local probe's, in the host's own
+ * worktree path for the agent, run at once through a {@link BoundedGit}
+ * under `options.bounds`:
+ * - A command whose stdout or stderr goes past the bound is stopped there,
+ *   and its field is null. One exception: `status --porcelain` output past
+ *   the bound is `dirty`, since a clean worktree prints nothing. Locally that
+ *   worktree would be dirty too, unless git then failed, which makes it
+ *   unknown.
+ * - At the deadline every running git is stopped and no other starts. The
+ *   probe still answers: the fields that finished, the rest null, as a
+ *   local git that fails leaves its field unknown.
+ * - When `options.signal` aborts (the requester disconnected) the read halts
+ *   the same way and throws the signal's reason, which gets no reply.
+ * Every stop waits until that git's process group is gone. Then the lights
+ * are read, so they are as fresh as the answer: `agentProcessLights` over
+ * `liveTmuxSessions`, which spawns nothing.
+ */
+export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions: ReadonlySet<string>, repo: string, id: string,
+  options: GitReadOptions = {}): Promise<AgentProbe> {
+  const agent = findSharedAgent(agents, repo, id);
+  const { signal } = options;
+  signal?.throwIfAborted();
+  const bounds = options.bounds ?? PROBE_BOUNDS;
+  const git = new BoundedGit(bounds.maxBytes, bounds.spawn ?? gitStatusSpawnCtx.runner);
+  let halting: Promise<void> | undefined;
+  /** The deadline or a disconnect: every running git stopped, the first call's stops awaited by the answer. */
+  const halt = () => { halting ??= git.halt().catch(() => {}); };
+  const timer = setTimeout(halt, bounds.deadlineMs);
+  signal?.addEventListener("abort", halt, { once: true });
+  /** One probe command's runner: a command stopped at the bound or by a halt fails. `stdoutCut` hears that its stdout went past the bound. */
+  const runner = (stdoutCut?: () => void): GitStatusRunner => async cmd => {
+    const run = await git.runBounded(cmd);
+    if (run.stdoutCut) stdoutCut?.();
+    if (run.cut || run.halted) throw new Error("The command was stopped");
+    return run;
+  };
+  let porcelainPastBound = false;
+  const worktree = agentWorktreePath(agent);
+  try {
+    const [cleanliness, head, commits] = await Promise.all([
+      checkWorktreeCleanliness(worktree, runner(() => { porcelainPastBound = true; })),
+      getWorktreeHead(worktree, runner()),
+      getCommitsSinceParent(worktree, agentParentBranch(agent), runner()),
+    ]);
+    // A halted command's field is already null; its group is gone once the halt is done.
+    await halting;
+    signal?.throwIfAborted();
+    return {
+      lights: agentProcessLights(agent, liveTmuxSessions),
+      git: { cleanliness: porcelainPastBound ? "dirty" : cleanliness, head, commits },
+    };
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", halt);
+  }
 }
 
 /** One of the agent's logs as the local tail-log loader reads it: the file's size, and the window when asked for. */

@@ -57,7 +57,8 @@ import {
 import type { Agent, FlatEntry, RemoteEntry, PendingQuestion } from "../agents";
 import { agentWorktreePath } from "../agents";
 import { captureAgentDiff } from "../peers/agent-diff";
-import { checkWorktreeCleanliness, getCommitsSinceParent, getWorktreeHead } from "../git-status";
+import { GIT_STATUS_PROBE_MS, probeWorktreeGitStatus, type WorktreeCleanliness } from "../git-status";
+import { agentParentBranch } from "../agent-probe";
 import { SplitPane } from "./split-pane";
 import { TypePickerKeyboard } from "./type-picker-keyboard";
 import { installTerminalCleanup } from "./terminal-cleanup";
@@ -135,7 +136,7 @@ import { telegramLight, type TelegramConnectionView } from "../channels/connecti
 import { syncPeersDialog, type PeersDialogService } from "./peers-dialog";
 import { buildScheduledTaskFormContent } from "./scheduled-dialog";
 import { captureAgentPane, readAgentPromptText } from "../peers/agent-pane";
-import { readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText } from "../peers/agent-reads";
+import { readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentProbe, readAgentStatusText } from "../peers/agent-reads";
 import { PeerService, defaultPeerServiceDeps, type PeerServiceView } from "../peers/service";
 import { localTerminalHost } from "../peers/terminal-host";
 import { remoteTerminalSessionFor } from "../peers/terminal-window";
@@ -1512,7 +1513,7 @@ export class DashboardComponent implements Component {
     // and selection changes probe immediately.
     this.gitStatusTimer = setInterval(() => {
       void this.refreshGitStatus();
-    }, 3000);
+    }, GIT_STATUS_PROBE_MS);
     this.scheduleClockRender();
   }
 
@@ -3359,18 +3360,12 @@ export class DashboardComponent implements Component {
     const agent = this.infoPanel.agent;
     if (!agent || this.gitStatusInFlight) return;
     this.gitStatusInFlight = true;
-    let cleanliness: Awaited<ReturnType<typeof checkWorktreeCleanliness>>;
+    let cleanliness: WorktreeCleanliness;
     let head: string | null;
     let commitCount: number | null;
     try {
-      const worktreePath = agentWorktreePath(agent);
       // Same parent rule as `ib status` / `ib diff`.
-      const parentBranch = agent.meta.manager ? `agent/${agent.meta.manager}` : "main";
-      [cleanliness, head, commitCount] = await Promise.all([
-        checkWorktreeCleanliness(worktreePath),
-        getWorktreeHead(worktreePath),
-        getCommitsSinceParent(worktreePath, parentBranch),
-      ]);
+      ({ cleanliness, head, commits: commitCount } = await probeWorktreeGitStatus(agentWorktreePath(agent), agentParentBranch(agent)));
     } finally {
       this.gitStatusInFlight = false;
     }
@@ -4863,6 +4858,9 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   peerDeps.readStatus = (repo, id, signal) => readAgentStatusText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
   peerDeps.readLog = (repo, id, file, window, signal) => readAgentLogWindow(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, file, window, { signal });
   peerDeps.readDenials = (repo, id, signal) => readAgentDenials(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
+  // The info panel's probe (SPEC §20.4 "Agent probe"): its lights from the same refresh's live tmux sessions.
+  peerDeps.readProbe = (repo, id, signal) =>
+    readAgentProbe(dashboard.watcher?.lastDetectedAgents ?? [], dashboard.watcher?.lastLiveTmuxSessions ?? new Set(), repo, id, { signal });
   // Remote terminals (SPEC §20.4) attach to the same agents the link reports.
   peerDeps.terminal = localTerminalHost(() => dashboard.watcher?.lastDetectedAgents ?? []);
   const peerService = new PeerService(peerDeps);

@@ -109,7 +109,7 @@ import { detectAgentStates } from "../agents";
 import { acknowledgeQuestion, newAgent, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent } from "../ib-commands";
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { listRepos } from "../registry";
-import { PEER_ALPN, requestAgentDenials, requestAgentDiff, requestAgentDiffText, requestAgentLog, requestAgentPrompt, requestAgentStatus, requestNewAgent, RightPaneReadSlots, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
+import { PEER_ALPN, requestAgentDenials, requestAgentDiff, requestAgentProbe, requestAgentDiffText, requestAgentLog, requestAgentPrompt, requestAgentStatus, requestNewAgent, RightPaneReadSlots, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
 import { captureMarkedCoordinatorPane, sendTmuxEscape } from "../tmux-poller";
 import { classifyCoordinatorState, IB_COORDINATOR_SESSION } from "../coordinator";
 import { stripAnsi } from "../parse-state";
@@ -180,6 +180,8 @@ export interface PeerServiceDeps {
   readStatus?: PeerResponderDeps["readStatus"];
   readLog?: PeerResponderDeps["readLog"];
   readDenials?: PeerResponderDeps["readDenials"];
+  /** The info panel's probe a peer may make of this machine's agents (`readAgentProbe`, agent-reads.ts). */
+  readProbe?: PeerResponderDeps["readProbe"];
   /** This machine's watch log files for a peer's `watch-log` request (`ib export-logs`). */
   readWatchLog?: PeerResponderDeps["readWatchLog"];
   remoteStartDenial: string | null | Promise<string | null>;
@@ -921,11 +923,10 @@ export class PeerService {
 
   /**
    * The agent's info-panel process lights and Git Status as its own machine
-   * computes them (`agent-probe`, plan Phase 9). Placeholder until the op exists.
+   * computes them (`agent-probe`, plan Phase 9, SPEC §20.4 "Agent probe").
    */
-  async fetchAgentProbe(peerId: string, _repo: string, _id: string): Promise<AgentProbe> {
-    await this.readLink(peerId);
-    throw new Error("Remote probes are unavailable");
+  async fetchAgentProbe(peerId: string, repo: string, id: string): Promise<AgentProbe> {
+    return requestAgentProbe(await this.readLink(peerId), repo, id, this.deps.setTimer);
   }
 
   /**
@@ -1415,6 +1416,7 @@ export class PeerService {
           readStatus: this.deps.readStatus,
           readLog: this.deps.readLog,
           readDenials: this.deps.readDenials,
+          readProbe: this.deps.readProbe,
           readWatchLog: this.deps.readWatchLog,
           transfers: this.transfers,
           terminal: this.deps.terminal,

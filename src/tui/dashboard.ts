@@ -2866,8 +2866,8 @@ export class DashboardComponent implements Component {
     // `isCoordinator` and the repo header are all empty for it, so every local
     // path below (tmux pollers, git probe, the local loaders, the per-repo
     // coordinator) sees no selection. Only the info panel, render(), the
-    // remote pane and prompt readers (syncRemotePane) and the right pane's
-    // remote reader (paneReader) use it.
+    // remote pane, prompt and info-panel probe readers (syncRemotePane) and
+    // the right pane's remote reader (paneReader) use it.
     const remote = this.remoteSelection;
     const peerCoordinator = remote?.kind === "remote-coordinator";
     const leftPeerCoordinator = !peerCoordinator && this.infoPanel.remote?.kind === "remote-coordinator";

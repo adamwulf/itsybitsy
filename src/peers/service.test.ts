@@ -638,7 +638,7 @@ function answerDials(endpoint: FakeEndpoint, agents: RemoteAgent[], events: stri
 }
 
 const REMOTE_AGENTS: RemoteAgent[] = [
-  { id: "agent-r1", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: null },
+  { id: "agent-r1", nickname: null, repoName: "app", repoRegistryName: "app", repoPath: "/repos/app", agentIcon: "⚙", state: "running", agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: null },
 ];
 
 // The Peers tab's Enter and remove prompt on a paired peer (SPEC §20.1).

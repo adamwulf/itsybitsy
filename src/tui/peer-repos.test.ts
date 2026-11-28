@@ -4,7 +4,7 @@ import type { PeerLinkState } from "../peers/poller";
 import { collectPeerRepos, visibleRemoteAgents, MAX_REMOTE_DEPTH } from "./peer-repos";
 
 function agent(id: string, manager: string | null = null, createdEpoch = 0): RemoteAgent {
-  return { id, manager, state: "running", agentType: "worker", nickname: null,
+  return { id, manager, state: "running", agentType: "worker", agentIcon: "⚙", nickname: null,
     repoRegistryName: "App", repoName: "App", repoPath: "/peer/app", createdEpoch, model: null };
 }
 

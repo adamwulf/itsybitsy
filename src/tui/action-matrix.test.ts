@@ -97,7 +97,7 @@ function makeDashboard(): DashboardComponent {
 function remote(id: string, repo: string, overrides: Partial<RemoteAgent> = {}): RemoteAgent {
   return {
     id, nickname: null, repoName: repo, repoRegistryName: repo, repoPath: `/remote/${repo}`, state: "running", agentType: "worker",
-    manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, icon: "⚙", summary: "", ...overrides,
+    manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] }, ...overrides,
   };
 }
 

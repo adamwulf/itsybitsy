@@ -136,11 +136,19 @@ export function cliDisplayName(cli: AgentCli): string {
 }
 
 /**
+ * Every text {@link kernelSandboxStatus} returns: what the info panel's
+ * `Sandbox:` line shows, and the closed set a paired machine's agent entry
+ * may carry (SPEC §20.4).
+ */
+export const KERNEL_SANDBOX_STATES = ["enabled", "disabled", "unavailable (unknown CLI)"] as const;
+export type KernelSandboxState = (typeof KERNEL_SANDBOX_STATES)[number];
+
+/**
  * Describe the frozen itsybitsy kernel-sandbox toggle for display. Every known
  * CLI supports either state; disabled agents retain their CLI's native
  * protections plus itsybitsy's hooks. An unknown CLI has no wrapper.
  */
-export function kernelSandboxStatus(meta: { id?: string; model?: unknown; sandbox?: { enabled?: boolean } }): string {
+export function kernelSandboxStatus(meta: { id?: string; model?: unknown; sandbox?: { enabled?: boolean } }): KernelSandboxState {
   const cli = metadataCli(meta.model);
   if (!cli) return "unavailable (unknown CLI)";
   return meta.id !== "@system" && resolveSandboxEnabled(meta.sandbox?.enabled) ? "enabled" : "disabled";

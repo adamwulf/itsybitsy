@@ -4145,7 +4145,7 @@ describe("handleSend — the To: field's fan-out (plan Phase 12)", () => {
     return {
       kind: "remote-agent", peerId, peerName, connector: "", linkStatus: opts.linkStatus ?? "connected", orphaned: false,
       remote: { id, nickname: null, repoName: repo, repoRegistryName: repo, repoPath: `/remote/${repo}`, state: opts.state ?? "running",
-        agentType: "worker", manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "" },
+        agentType: "worker", manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } },
     };
   }
 
@@ -4875,7 +4875,7 @@ describe("shared send dialog and answer flow, local and remote (plan Phase 5)", 
       kind: "remote-agent", peerId: "peer-b", peerName: "Laptop B", connector: "", linkStatus: "connected", orphaned: false,
       remote: {
         id, nickname: null, repoName: "itsybitsy", repoRegistryName: "itsybitsy", repoPath: "/remote/itsybitsy", state: "running",
-        agentType: "worker", manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "",
+        agentType: "worker", manager: null, createdEpoch: 0, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] },
       },
     };
   }

@@ -790,7 +790,7 @@ describe("agent panel, local and remote", () => {
   const remoteRow = (remote: Partial<RemoteAgent> = {}, row: Partial<RemoteRow> = {}): RemoteRow => ({
     kind: "remote-agent", peerId: "a1".repeat(32), peerName: "Laptop", connector: "", linkStatus: "connected", orphaned: false,
     remote: { id: "agent-1", nickname: null, repoName: "App", repoRegistryName: "app", repoPath: "/peer/app", state: "running",
-      agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: "claude:sonnet", icon: "⚙", summary: "Builds the parser", ...remote },
+      agentType: "worker", manager: null, createdEpoch: 1_700_000_000, model: "claude:sonnet", icon: "⚙", summary: "Builds the parser", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] }, ...remote },
     ...row,
   });
   const lines = (panel: InfoPanelComponent, width = 60) => panel.render(width).map((line) => stripAnsi(line).trimEnd()).filter(Boolean);

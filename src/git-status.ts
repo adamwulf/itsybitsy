@@ -23,6 +23,13 @@ import { SpawnContext } from "./types";
 export const gitStatusSpawnCtx = new SpawnContext();
 
 /**
+ * How often the dashboard probes the selected agent's Git Status (SPEC §11.4),
+ * and polls a selected remote agent's lights and Git Status (`agent-probe`,
+ * SPEC §20.5) while its info panel shows it.
+ */
+export const GIT_STATUS_PROBE_MS = 3000;
+
+/**
  * Result of a cleanliness probe. `null` means "unknown": the path is not a git
  * worktree, does not exist, or git failed — the caller should show neither
  * clean nor dirty.

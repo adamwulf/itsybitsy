@@ -1811,7 +1811,7 @@ function remoteAgent(rng: Rng, repo: RemoteRepo, draft: RemoteDraft): RemoteAgen
     id: draft.id, nickname: rng.chance(0.2) ? `nick-${draft.id}` : null, repoName: repo.displayName,
     repoRegistryName: repo.registryName, repoPath: `/peer/${repo.registryName}`, state: draft.state,
     agentType: draft.agentType, manager: draft.manager, createdEpoch: draft.createdEpoch,
-    model: rng.chance(0.5) ? "claude:sonnet" : null, icon: "⚙", summary: "",
+    model: rng.chance(0.5) ? "claude:sonnet" : null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] },
   };
 }
 
@@ -2225,7 +2225,7 @@ function fixtureLink(name: string, repos: readonly string[], agents: readonly Fi
     repos: repos.map((repo) => ({ registryName: repo, displayName: repo, remoteUrl: null, relPath: null })),
     agents: agents.map((a) => ({
       id: a.id, nickname: null, repoName: a.repo, repoRegistryName: a.repo, repoPath: `/peer/${a.repo}`, state: a.state,
-      agentType: "worker", manager: a.manager, createdEpoch: a.createdEpoch, model: null, icon: "⚙", summary: "",
+      agentType: "worker", manager: a.manager, createdEpoch: a.createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] },
     })),
     questions: [],
   };

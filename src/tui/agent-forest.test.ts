@@ -21,7 +21,7 @@ function localRows(agents: Agent[]): LocalAgentRow[] {
 
 function remote(id: string, manager: string | null, createdEpoch: number, state = "running"): RemoteAgent {
   return { id, manager, state, agentType: "worker", nickname: null, repoRegistryName: "app", repoName: "app",
-    repoPath: "/peer/app", createdEpoch, model: null, icon: "⚙", summary: "" };
+    repoPath: "/peer/app", createdEpoch, model: null, icon: "⚙", summary: "", sandbox: "disabled" as const, paths: { allowRead: [], allowWrite: [], deny: [] } };
 }
 
 function peerRoots(agents: RemoteAgent[]): ForestNode[] {

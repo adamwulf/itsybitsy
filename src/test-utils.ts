@@ -123,8 +123,10 @@ export async function reapChild(
   };
   const stdin = child.stdin as { end?: () => unknown } | null | undefined;
   if (stdin && typeof stdin.end === "function") {
+    // Not awaited: end() flushes first, and hangs when the child has stopped
+    // reading a full pipe. The exit wait starts as the close begins.
     try {
-      await stdin.end();
+      Promise.resolve(stdin.end()).catch(() => { /* already closed */ });
     } catch {
       /* already closed */
     }

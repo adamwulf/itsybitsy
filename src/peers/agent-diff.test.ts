@@ -24,7 +24,7 @@ import {
 } from "./agent-diff";
 import { irohAddonLoaderCtx } from "./iroh";
 import {
-  PEER_CLOSE, PEER_MAX_REPLY_BYTES, PeerBusyReply, PeerErrorReply, requestAgentDiff, RightPaneReadSlots, serveTrustedConnection,
+  DIFF_HASH_CHUNK_BYTES, PEER_CLOSE, PEER_MAX_REPLY_BYTES, PeerBusyReply, PeerErrorReply, requestAgentDiff, RightPaneReadSlots, serveTrustedConnection,
   type PeerResponderDeps,
 } from "./peer-link";
 import { encodeFrameHeader } from "./send-frame";
@@ -551,6 +551,88 @@ describe("the manager base (O) over real git repos", () => {
         await waitFor(() => slots.size === 0, { message: "the slot released" });
       }
       expect(spawned).toEqual(["merge-base", "patch", "merge-base", "patch"]);
+    } finally { await side.close(); }
+  });
+});
+
+describe("the agent-diff reply's hashing (plan Phase 10 review round 2)", () => {
+  const sha = (body: Uint8Array) => createHash("sha256").update(body).digest("hex");
+  /** `size` bytes that differ from chunk to chunk, so a chunk hashed twice or skipped changes the digest. */
+  const patchOf = (size: number, seed: number) => Buffer.from(Array.from({ length: size }, (_, i) => (i * 31 + seed + (i >> 20)) & 0xff));
+  // Three whole hash chunks and a few bytes; two and a few more.
+  const PATCH = patchOf(3 * DIFF_HASH_CHUNK_BYTES + 5, 1);
+  const MANAGER = patchOf(2 * DIFF_HASH_CHUNK_BYTES + 7, 2);
+  const CAPTURED: AgentDiff = { base: "c".repeat(40), patch: PATCH, manager: { ref: "agent/mgr", patch: MANAGER } };
+  /** The reply the one-shot hashing built: the header, then both patches. */
+  const ONE_SHOT = Buffer.concat([
+    encodeFrameHeader({
+      op: "agent-diff", base: CAPTURED.base, size: PATCH.length, sha256: sha(PATCH),
+      manager: { ref: "agent/mgr", size: MANAGER.length, sha256: sha(MANAGER) },
+    }),
+    PATCH, MANAGER,
+  ]);
+  const REQUEST = { op: "agent-diff", repo: "app", id: "worker", base: "manager" };
+
+  /** One raw request on A's end: every reply byte, up to both patches' size. */
+  async function rawReply(conn: MemoryConnection): Promise<Uint8Array> {
+    const stream = await conn.openBi();
+    await stream.writeAll(new TextEncoder().encode(JSON.stringify(REQUEST)));
+    await stream.finish();
+    return stream.readToEnd(2 * MAX_AGENT_DIFF_BYTES + PEER_MAX_REPLY_BYTES);
+  }
+
+  test("a timer scheduled when the capture returns fires before the reply's hashing completes, and the reply is the one-shot one", async () => {
+    const order: string[] = [];
+    let yields = 0;
+    const box: { written?: string[] } = {};
+    const side = serve({
+      captureDiff: async () => {
+        setTimeout(() => order.push(`timer after ${box.written!.length} writes`), 0);
+        return CAPTURED;
+      },
+      // A slice of 0 yields after each whole chunk: three for the patch, two for the manager's.
+      diffPace: { sliceMs: 0, atYield: () => { yields++; } },
+    });
+    box.written = side.written;
+    try {
+      const reply = await rawReply(side.a);
+      order.push("reply");
+      expect(order).toEqual(["timer after 0 writes", "reply"]);
+      expect(yields).toBe(5);
+      expect(Buffer.from(reply).equals(ONE_SHOT)).toBe(true);
+      // The dialer checks both digests.
+      const diff = await requestAgentDiff(side.a, "app", "worker", "manager");
+      expect(diff.patch.equals(PATCH)).toBe(true);
+      expect(diff.manager?.patch.equals(MANAGER)).toBe(true);
+    } finally { await side.close(); }
+  });
+
+  test("with the default pacing the reply is the one-shot one too", async () => {
+    const side = serve({ captureDiff: async () => CAPTURED });
+    try {
+      expect(Buffer.from(await rawReply(side.a)).equals(ONE_SHOT)).toBe(true);
+      // `written` records the reply's writes, so the test above saw none before its timer.
+      expect(side.written.length).toBeGreaterThan(1);
+      expect(side.written.at(-1)).toBe("FIN");
+    } finally { await side.close(); }
+  });
+
+  test("a disconnect during the hashing stops it at its next yield: no more hashing, nothing sent, its slot freed", async () => {
+    let yields = 0;
+    const slots = new RightPaneReadSlots(1, 1);
+    const box: { a?: MemoryConnection } = {};
+    const side = serve({
+      captureDiff: async () => CAPTURED,
+      rightPaneReads: slots,
+      diffPace: { sliceMs: 0, atYield: () => { if (++yields === 2) box.a!.close(PEER_CLOSE.done, "requester gone"); } },
+    });
+    box.a = side.a;
+    try {
+      expect(await rawReply(side.a).catch((err: Error) => err)).toBeInstanceOf(Error);
+      await waitFor(() => slots.size === 0, { message: "the slot released" });
+      // The check after the second yield stopped it: no third.
+      expect(yields).toBe(2);
+      expect(side.written).toEqual([]);
     } finally { await side.close(); }
   });
 });

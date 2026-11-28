@@ -54,6 +54,7 @@ import { singleLine } from "./single-line";
 import { CHUNK_BYTES, IDLE_TIMEOUT_MS, PEER_MAX_REPLY_BYTES } from "./transfer-limits";
 import type { TransferActivity } from "./transfer-activity";
 import { createHash } from "node:crypto";
+import { Pacer, type PaceOptions } from "../cooperative";
 import { isAgentDiffBase, isManagerRef, MAX_AGENT_DIFF_BYTES, type AgentDiff, type AgentDiffBase, type ManagerDiff } from "./agent-diff";
 import { describeWatchLogFiles, isWatchLogFileName, totalWatchLogBytes, WATCH_LOG_FILE_NAMES, WATCH_LOG_MAX_BYTES, type PeerWatchLog, type WatchLogFile } from "./watch-log-files";
 import { join } from "node:path";
@@ -409,23 +410,45 @@ function encodeProbeReply({ lights, git, paths }: AgentProbe): Uint8Array {
   });
 }
 
+/** The bytes of a patch one `update` of an `agent-diff` reply's SHA-256 hashes: the pacing's unit of work. */
+export const DIFF_HASH_CHUNK_BYTES = 1024 * 1024;
+
+/**
+ * The SHA-256 of `body` in hex, hashed {@link DIFF_HASH_CHUNK_BYTES} at a
+ * time under `pacer`: it gives the event loop back between two chunks once a
+ * slice is spent, and its check after each yield stops the hashing there.
+ * The digest is the one-shot digest of `body`.
+ */
+async function pacedSha256(body: Uint8Array, pacer: Pacer): Promise<string> {
+  const hash = createHash("sha256");
+  for (let offset = 0; offset < body.length; offset += DIFF_HASH_CHUNK_BYTES) {
+    const chunk = body.subarray(offset, offset + DIFF_HASH_CHUNK_BYTES);
+    hash.update(chunk);
+    await pacer.spent(chunk.length);
+  }
+  return hash.digest("hex");
+}
+
 /**
  * An `agent-diff` reply (SPEC §20.4 "Remote agent diffs"): the frame header
  * `{op, base, size, sha256, manager}`, then the worktree patch, then for the
  * `manager` base the manager's patch. `manager` is null for the `main` base,
  * and for the `manager` base the branch with its patch's size and SHA-256.
  * Each body is at most {@link MAX_AGENT_DIFF_BYTES}, and a capture whose
- * shape is not its base's fails.
+ * shape is not its base's fails. Both patches are hashed under `pacer`
+ * ({@link pacedSha256}), so up to 128 MiB of hashing shares the event loop;
+ * the bytes are the same as at once.
  */
-function encodeDiffReply({ base: mergeBase, patch, manager }: AgentDiff, base: AgentDiffBase): Uint8Array[] {
+async function encodeDiffReply({ base: mergeBase, patch, manager }: AgentDiff, base: AgentDiffBase, pacer: Pacer): Promise<Uint8Array[]> {
   if (patch.length > MAX_AGENT_DIFF_BYTES) throw new Error("Agent diff exceeds 64 MiB");
   if (manager && manager.patch.length > MAX_AGENT_DIFF_BYTES) throw new Error("Manager branch diff exceeds 64 MiB");
   if ((manager === null) !== (base === "main") || (manager && !isManagerRef(manager.ref))) throw new Error("Agent diff capture failed");
-  const sha256 = (body: Buffer) => createHash("sha256").update(body).digest("hex");
+  const sha256 = await pacedSha256(patch, pacer);
+  const managerSha256 = manager && await pacedSha256(manager.patch, pacer);
   return [
     encodeFrameHeader({
-      op: "agent-diff", base: mergeBase, size: patch.length, sha256: sha256(patch),
-      manager: manager && { ref: manager.ref, size: manager.patch.length, sha256: sha256(manager.patch) },
+      op: "agent-diff", base: mergeBase, size: patch.length, sha256,
+      manager: manager && { ref: manager.ref, size: manager.patch.length, sha256: managerSha256 },
     }),
     patch,
     ...(manager ? [manager.patch] : []),
@@ -1656,6 +1679,11 @@ export interface PeerResponderDeps {
    * shares the right-pane reads' slots.
    */
   captureDiff?(repo: string, id: string, base: AgentDiffBase, signal: AbortSignal): Promise<AgentDiff>;
+  /**
+   * Test seam: the pacing of an `agent-diff` reply's hashing (its slice and a
+   * call at each yield); `PACE_SLICE_MS` (cooperative.ts) slices when unset.
+   */
+  diffPace?: Pick<PaceOptions, "sliceMs" | "atYield">;
   readPrompt?(repo: string, id: string): Promise<string>;
   /**
    * The right-pane reads of an agent the `agents` reply lists (agent-reads.ts):
@@ -2039,13 +2067,18 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     recheckPairing: true,
   },
   // `o` and `O` (SPEC §20.4 "Remote agent diffs"): bounded git, as the
-  // right-pane reads run it, under the same shared slots.
+  // right-pane reads run it, under the same shared slots. The reply's hashing
+  // comes after the capture, its git all gone and its deadline disarmed: it
+  // is paced, and its stop is the connection's signal, checked after each
+  // yield. A deadline would add nothing there: the work is bounded by the
+  // patches' caps and starts no process.
   "agent-diff": {
     answer: async (request, { deps, signal }) => {
       if (typeof request.repo !== "string" || typeof request.id !== "string") throw new Error("Malformed agent-diff request");
       if (!isAgentDiffBase(request.base)) throw new Error("Unknown diff base");
       if (!deps.captureDiff) throw new Error("Remote diffs are unavailable");
-      return encodeDiffReply(await deps.captureDiff(request.repo, request.id, request.base, signal), request.base);
+      const diff = await deps.captureDiff(request.repo, request.id, request.base, signal);
+      return encodeDiffReply(diff, request.base, new Pacer({ ...deps.diffPace, check: () => signal.throwIfAborted() }));
     },
     errorReason: sendDiagnostic,
     recheckPairing: true,

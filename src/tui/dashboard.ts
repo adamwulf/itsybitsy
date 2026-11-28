@@ -20,7 +20,6 @@ import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial } from 
 
 import {
   TUI,
-  ProcessTerminal,
   matchesKey,
   Key,
   truncateToWidth,
@@ -74,6 +73,8 @@ import { fetchCodexLiveUsage } from "../codex-live-usage";
 import { readClaudeUsage } from "../claude-rate-limits";
 import { InjectionContext } from "../types";
 import { getStateColors, setupColorSchemeDetection } from "./color-scheme";
+import { openTerminalOutput } from "./terminal-writer";
+import { WatchTerminal } from "./watch-terminal";
 import { AgentTreeComponent, nextRepoFilter, agentDisplayName } from "./agent-tree";
 import { TeamsTreeComponent, flattenTeamsTree } from "./teams-tree";
 import { ChannelPaneComponent } from "./channel-pane";
@@ -1514,9 +1515,15 @@ export class DashboardComponent implements Component {
     });
   }
 
+  /**
+   * Where the title's control sequence goes. launchDashboard points it at the
+   * non-blocking terminal output (terminal-writer.ts, SPEC §8.16).
+   */
+  writeTerminalControl: (data: string) => void = (data) => { process.stdout.write(data); };
+
   /** Set the terminal window title via OSC 0. Extracted for testability. */
   setTerminalTitle(title: string) {
-    process.stdout.write(`\x1b]0;${title}\x07`);
+    this.writeTerminalControl(`\x1b]0;${title}\x07`);
   }
 
   startPolling() {
@@ -4680,8 +4687,14 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     process.exit(1);
   }
 
-  const terminal = new ProcessTerminal();
+  // Every byte ib watch draws goes through terminalOutput: a non-blocking fd
+  // on /dev/tty, so a terminal that stops reading cannot freeze the event
+  // loop that peering shares (SPEC §8.16). After a stall that dropped frames
+  // it asks for one full redraw.
+  const terminalOutput = openTerminalOutput();
+  const terminal = new WatchTerminal(terminalOutput);
   const tui = new TUI(terminal);
+  terminalOutput.setRedrawHandler(() => tui.requestRender(true));
 
   let version = "";
   try {
@@ -4697,6 +4710,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   await ensureAgentTypesDir();
   // Kept so the Remote Control light can re-read the settings file this launch writes.
   const dashboard = new DashboardComponent();
+  dashboard.writeTerminalControl = (data) => terminalOutput.writeControl(data);
   const coordinatorStartup = ensureSystemCoordinator().catch((err) => {
     // Fires asynchronously — may resolve after the TUI has mounted, so
     // route through logWarning to avoid corrupting the dashboard.
@@ -4937,9 +4951,10 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
 
   const colorDetection = setupColorSchemeDetection(() => {
     tui.requestRender();
-  });
+  }, (data) => terminalOutput.writeControl(data));
 
-  const typePickerKeyboard = new TypePickerKeyboard(terminal, () =>
+  // Its writes set Kitty flags, so they go as control writes: never dropped.
+  const typePickerKeyboard = new TypePickerKeyboard(terminal.controlView(), () =>
     (dashboard.dialog?.type === "new-agent-form" && (dashboard.dialog.focused === "agentType" || dashboard.dialog.focused === "machine"))
     || (dashboard.dialog?.type === "scheduled-task-form" && ["machine", "repo", "agentType"].includes(dashboard.dialog.focused)));
   const stopTerminal = installTerminalCleanup(() => {
@@ -4955,7 +4970,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     colorDetection.cleanup();
     stopTerminal();
     dashboard.setTerminalTitle("");
-    process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J\x1b[H");
+    terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J\x1b[H");
   });
   // Ctrl+C and `ib bounce` (BOUNCE_SIGNAL) both quit through here. bounce.sh
   // relaunches ib watch within seconds, so a bounce leaves per-repo
@@ -4991,9 +5006,11 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     // below and orphan the coordinator. Ignore it; bounce.sh stops at its
     // countdown, and SIGTERM still ends a stuck shutdown.
     process.on("SIGINT", () => {});
+    // stopTerminal() began the output's bounded exit wait, so these reach a
+    // reading terminal before the exit, and a stuck one cannot hang it.
     dashboard.setTerminalTitle("");
-    process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J\x1b[H");
-    process.stdout.write("Quitting ib watch…\n");
+    terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J\x1b[H");
+    terminalOutput.writeControl("Quitting ib watch…\n");
     // Telegram connection: a boot still retrying gives up, the wake detector
     // stops, and the monitor stops listening and publishing BEFORE the
     // dispatcher stops, so the stop's → down transition neither logs nor
@@ -5110,11 +5127,13 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   // Without this, a previously-running program can leave Ghostty in a legacy
   // mouse mode that streams \x1b[D (left-arrow) floods on every click.
   // Sequences: ?1000 (X10), ?1002 (button-event), ?1003 (any-event), ?1006 (SGR).
-  process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+  terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
   // Re-assert on exit in case anything inside the session re-enabled mouse mode.
+  // The terminal-cleanup exit listener runs first (registered earlier), so
+  // the output is already in its bounded exit wait.
   process.on("exit", () => {
     setWatchRunning(false);
-    process.stdout.write("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+    terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
   });
 
   // From here on, any stderr/console.error write would corrupt the TUI.

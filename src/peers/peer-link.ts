@@ -52,7 +52,7 @@ import {
 } from "./send-frame";
 import { isStoredRepoName, repoDisplayName, type RepoEntry } from "../registry";
 import { isValidAgentId } from "../validation";
-import type { Agent, PendingQuestion } from "../agents";
+import { resolveAgentIcon, type Agent, type PendingQuestion } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { isSafeCloneRelPath } from "../clone-repo";
 import { PairProtocolError, type PairCloseInfo, type PairConnection, type PairStream } from "./pairing";
@@ -132,6 +132,8 @@ export interface RemoteAgent {
   /** The agent's state on the other install (an AgentState there; kept as text here). */
   state: string;
   agentType: string | null;
+  /** The symbol shown in the sending install's agent tree. */
+  agentIcon: string;
   /** The id of the agent's manager, so the receiving side can nest it. */
   manager: string | null;
   /** The agent's `meta.created_epoch` (seconds), so the receiving side can sort it in spawn order. */
@@ -283,7 +285,7 @@ function sendDiagnostic(text: string) {
 
 /**
  * The reply's agent list, from the watcher's last fully detected snapshot
- * (`AgentWatcher.lastDetectedAgents` in `ib watch`): the ten
+ * (`AgentWatcher.lastDetectedAgents` in `ib watch`): the
  * allowed fields of each agent, and no system coordinator. (The system
  * coordinator has no agent directory, so the watcher never lists it; the
  * filter keeps it out even if that changes.)
@@ -299,6 +301,7 @@ export function toRemoteAgents(agents: readonly Agent[]): RemoteAgent[] {
       repoPath: a.repoPath,
       state: a.state,
       agentType: a.meta.agentType ?? null,
+      agentIcon: resolveAgentIcon(a.meta),
       manager: a.meta.manager ?? null,
       createdEpoch: a.meta.created_epoch,
       model: a.meta.model ?? null,
@@ -388,6 +391,7 @@ function parseRemoteAgent(entry: unknown, index: number): RemoteAgent {
     repoPath: required("repoPath"),
     state: required("state"),
     agentType: optional("agentType"),
+    agentIcon: required("agentIcon"),
     manager: optional("manager"),
     createdEpoch,
     model: optional("model"),

@@ -10419,7 +10419,7 @@ describe("Unified peer repos in the Agents tree", () => {
   });
 
   function remote(id: string, repoName: string, overrides: Partial<RemoteAgent> = {}): RemoteAgent {
-    return { id, nickname: null, repoName, repoRegistryName: repoName, repoPath: `/remote/${repoName}`, state: "running", agentType: "worker", manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, ...overrides };
+    return { id, nickname: null, repoName, repoRegistryName: repoName, repoPath: `/remote/${repoName}`, agentIcon: "⚙", state: "running", agentType: "worker", manager: null, createdEpoch: Math.floor(Date.now() / 1000), model: null, ...overrides };
   }
 
   /** Laptop B connected; Laptop C unreachable, offline; Laptop D never answered. */
@@ -10431,7 +10431,7 @@ describe("Unified peer repos in the Agents tree", () => {
         repos: repos("itsybitsy", "other-repo"),
         agents: [
           remote("worker-abc", "itsybitsy", { manager: "manager-def", nickname: "abc-nick", model: "codex:gpt-5-codex" }),
-          remote("manager-def", "itsybitsy", { state: "waiting", agentType: "manager" }),
+          remote("manager-def", "itsybitsy", { state: "waiting", agentType: "manager", agentIcon: "棋" }),
           remote("agent-1", "other-repo", { state: "complete" }),
         ],
         questions: [],
@@ -10930,9 +10930,10 @@ describe("Unified peer repos in the Agents tree", () => {
     const current = [b!, { ...c!, coordinator: { state: "compacting" } }, { ...d!, lastError: null }];
     service.set({ peers: current.map(link => ({ id: link.id, name: link.name, pairedAt: "x" })), links: current });
     const rows = treeRows(dashboard).map(row => stripAnsi(row).trimEnd());
-    const stateCol =(row: string) => row.search(/ (running|waiting|complete|connected|offline|connecting)\b/) + 1;
+    const stateIndex = (row: string) => row.search(/ (running|waiting|complete|connected|offline|connecting)\b/) + 1;
+    const stateCol = (row: string) => visibleWidth(row.slice(0, stateIndex(row)));
     /** Where the age ends: the state word, its padding, then the age. */
-    const ageEnd = (row: string) => stateCol(row) + row.slice(stateCol(row)).match(/^\S+ +\S+/)![0].length;
+    const ageEnd = (row: string) => stateCol(row) + row.slice(stateIndex(row)).match(/^\S+ +\S+/)![0].length;
     const coordinator = rows.find(row => row.includes("◆ coordinator"))!;
     const peer = (name: string) => rows.find(row => row.includes(name))!;
     const stated = rows.filter(row => stateCol(row) > 0);
@@ -10972,9 +10973,9 @@ describe("Unified peer repos in the Agents tree", () => {
     const { dashboard } = setup();
     const raw = treeRows(dashboard);
     expect(raw.map(stripAnsi).slice(1).map((r) => r.trimEnd().replace(/  +(waiting|running|complete)/, " $1"))).toEqual([
-      "▾ app", "└── agent-1 running",
-      "▾ itsybitsy", "└── manager-def waiting", "    └── abc-nick running",
-      "▾ other-repo", "└── agent-1 complete",
+      "▾ app", "└── ⚙ agent-1 running",
+      "▾ itsybitsy", "└── 棋 manager-def waiting", "    └── ⚙ abc-nick running",
+      "▾ other-repo", "└── ⚙ agent-1 complete",
     ]);
     expect(raw.map((r) => r.includes(ITALIC))).toEqual([false, false, true, false, true, true, false, true]);
     expect(raw[2]).toContain(DIM);
@@ -11232,8 +11233,8 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(rows.map((r) => stripAnsi(r).trimEnd())).toEqual([
         "◆ agent-1",
         `▾ ${"r".repeat(width - 3)}…`,
-        `├── ${"n".repeat(width - 4)}`,
-        "└── short",
+        `├── ⚙ ${"n".repeat(width - 6)}`,
+        "└── ⚙ short",
       ]);
       // The info panel and the whole screen fit too, with the long row selected.
       selectByKey(dashboard, `${"P".repeat(32)}/${"r".repeat(100)}/${"n".repeat(100)}`);
@@ -13462,7 +13463,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("j");
     expect(keyOf(dashboard)).toBe(beta);
     expect(dashboard.infoPanel.remote).toMatchObject({ kind: "remote-agent", remote: { repoPath: "/remote/beta", state: "waiting" } });
-    expect(treeRows(dashboard).filter((r) => r.includes("\x1b[7m")).map((r) => stripAnsi(r).trim())).toEqual([expect.stringMatching(/^└── dup +waiting$/)]);
+    expect(treeRows(dashboard).filter((r) => r.includes("\x1b[7m")).map((r) => stripAnsi(r).trim())).toEqual([expect.stringMatching(/^└── ⚙ dup +waiting$/)]);
     dashboard.handleInput("j");
     dashboard.handleInput("j");
     expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "gamma", "after"));
@@ -13476,7 +13477,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.handleInput("3");
     expect(treeRows(dashboard).map((r) => stripAnsi(r).trim()).filter((r) => /▾|└──/.test(r))).toEqual([
       "▾ beta",
-      expect.stringMatching(/^└── dup +waiting$/),
+      expect.stringMatching(/^└── ⚙ dup +waiting$/),
     ]);
   });
 
@@ -13934,7 +13935,7 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.syncSelectedAgent();
     dashboard.handleInput("3");
     const rows = treeRows(dashboard).map(row => stripAnsi(row).trimEnd());
-    expect(rows).toEqual(["▾ Local label", expect.stringContaining("└── ★ manager-def"), expect.stringContaining("    └── abc-nick")]);
+    expect(rows).toEqual(["▾ Local label", expect.stringContaining("└── 棋 ★ manager-def"), expect.stringContaining("    └── ⚙ abc-nick")]);
   });
 
   test("a remote repo pin follows its registry name across peers under V", async () => {
@@ -13994,7 +13995,7 @@ describe("Unified peer repos in the Agents tree", () => {
     const rows = treeRows(dashboard).map((r) => stripAnsi(r).trimEnd());
     expect(rows.filter((r) => /Laptop|▾|└──/.test(r))).toEqual([
       "▾ itsybitsy",
-      "└── abc-nick  running",
+      "└── ⚙ abc-nick  running",
     ]);
     expect(keyOf(dashboard)).toBe(WORKER_KEY);
   });

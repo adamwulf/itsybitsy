@@ -254,7 +254,7 @@ export function formatRemoteRepoRow(
 }
 
 /**
- * A remote agent row: `<connector><name>  <state>`, indented under its repo
+ * A remote agent row: `<connector><icon> [★] <name>  <state>`, indented under its repo
  * header. nameColWidth and stateColWidth are the tree's shared columns, so
  * the state lines up with the local rows' state; as on a local row, a row
  * wider than the pane is cut at its right edge. The state is cut to its
@@ -273,7 +273,7 @@ export function formatRemoteAgentRow(
 ): string {
   const offline = entry.linkStatus !== "connected";
   const style = offline ? ITALIC + DIM : ITALIC;
-  const prefix = entry.connector + favoriteStar(isFavorite, selected).replace(RESET, RESET + style);
+  const prefix = entry.connector + entry.remote.agentIcon + " " + favoriteStar(isFavorite, selected).replace(RESET, RESET + style);
   const name = remoteDisplayName(entry.remote);
   const namePad = " ".repeat(Math.max(0, nameColWidth - visibleWidth(prefix) - visibleWidth(name)));
   const fullState = displayState(entry.remote.state);
@@ -1559,7 +1559,7 @@ export class AgentTreeComponent implements Component {
         maxNameWidth = Math.max(maxNameWidth, visibleWidth(PEER_BRANCH_LAST + item.peerName));
       } else if (item.kind === "remote-agent") {
         const star = favoriteStar(this.favoriteAgentIds.has(peerEntryKey(item)));
-        maxNameWidth = Math.max(maxNameWidth, visibleWidth(repoIndent + item.connector + star + remoteDisplayName(item.remote)));
+        maxNameWidth = Math.max(maxNameWidth, visibleWidth(repoIndent + item.connector + item.remote.agentIcon + " " + star + remoteDisplayName(item.remote)));
       }
     }
     const stateColWidth = computeStateColWidth(visible);

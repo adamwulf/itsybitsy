@@ -1411,14 +1411,27 @@ describe("agent-denials", () => {
 
   test("a scan whose requester disconnects mid-scan stops at its next chunk, closes the log, and sends nothing", async () => {
     await Bun.write(join(dir, "agent.log"), "[2026-11-27 09:00:00] [PreToolUse] Permission denied: Bash ls\n".repeat(40_000));
-    // 16 bytes at a time, 2.4 MB take seconds; the deadline is far past the test's.
+    // 16 bytes at a time, 2.4 MB are 150,000 chunks; the deadline is far past the test's.
     const bounds = { deadlineMs: 60_000, chunkBytes: 16, maxEntries: MAX_PEER_DENIALS, maxBytes: PEER_MAX_REPLY_BYTES };
-    let readSpy: { mock: { calls: unknown[] } } | undefined;
+    /** The chunk read held until the test releases it. */
+    const HELD_READ = 3;
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let readsStarted = 0;
     let closed = false;
+    let connection: AbortSignal | undefined;
     const reads: Promise<PeerDenials>[] = [];
     const side = serve({ readDenials: (repo, id, signal) => {
+      connection = signal;
       const read = readAgentDenials([agent], repo, id, { signal, bounds, opened: handle => {
-        readSpy = spyOn(handle, "read");
+        const readChunk = handle.read.bind(handle) as (...args: unknown[]) => Promise<unknown>;
+        handle.read = (async (...args: unknown[]) => {
+          if (++readsStarted === HELD_READ) {
+            held.resolve();
+            await release.promise;
+          }
+          return readChunk(...args);
+        }) as unknown as FileHandle["read"];
         const close = handle.close.bind(handle);
         handle.close = async () => { closed = true; return close(); };
       } });
@@ -1427,17 +1440,22 @@ describe("agent-denials", () => {
     } });
     try {
       await sendRequest(side.a, { op: "agent-denials", repo: "app", id: "worker" });
-      await waitFor(() => (readSpy?.mock.calls.length ?? 0) >= 100, { message: "the scan under way" });
+      await held.promise;
+      // The requester leaves while the scan's third chunk read is held; the scan hears of it before that read returns.
       side.a.close(PEER_CLOSE.done, "requester gone");
+      await new Promise<void>(resolve => connection!.aborted ? resolve() : connection!.addEventListener("abort", () => resolve(), { once: true }));
+      release.resolve();
       await expect(reads[0]!).rejects.toThrow("Peer connection closed");
-      // Stopped, not abandoned: the log is closed and no read follows.
+      // Stopped at its next chunk, not abandoned: the log is closed, and no read started after the held one.
       expect(closed).toBe(true);
-      const at = readSpy!.mock.calls.length;
-      expect(at).toBeLessThan(10_000);
-      await Bun.sleep(100);
-      expect(readSpy!.mock.calls.length).toBe(at);
+      expect(readsStarted).toBe(HELD_READ);
+      await Bun.sleep(50);
+      expect(readsStarted).toBe(HELD_READ);
       expect(side.written).toEqual([]);
-    } finally { await side.close(); }
+    } finally {
+      release.resolve();
+      await side.close();
+    }
   });
 
   test("the default scan deadline is 12 s, under the requester's 15 s", () => {

@@ -879,9 +879,10 @@ Required in the baseline:
   read-only `ib state`** use the worktree agent's watchdog to inspect
   registered repos. The watchdog resolves the target for `info` and the
   manager for `state --manager`. It can read other repos even when their
-  agent directories are invisible to the caller. The inspection request for
-  `state` accepts display options only. `state --cleanup` uses its existing
-  direct route.
+  agent directories are invisible to the caller. Brokered `state` returns
+  diagnostics tied to registered agents. Machine-wide orphan diagnostics
+  belong to the direct operator view. The inspection request accepts display
+  options only. `state --cleanup` uses its existing direct route.
 - **`ib new-agent` from a sandboxed manager** needs parent-repo `.itsybitsy/`
   mkdir + `.claude/settings.local.json` write — exactly what
   `deriveCodexParentRepoRoots` grants codex today (`ib-commands.ts:4708-4724`).

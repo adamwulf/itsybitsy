@@ -1654,7 +1654,8 @@ Only new entries are checked: duplicates registered before this rule stay as the
 When a worktree agent runs `ib look <id>` or `ib look @<repo>/<id>`, its
 watchdog resolves the address and reads the output. The same command works
 when the target's repo is outside the caller's sandbox. The default capture
-requests 100 lines, `--lines N` chooses the history depth, and `--all`
+requests 100 lines, `--lines N` chooses a history depth of 1 to 10,000 lines
+for watchdog captures, and `--all`
 requests 10,000 lines. If the tmux pane is unavailable, the watchdog reads
 the target's `agent.log`. With `--follow`, the client requests fresh
 read-only snapshots until interrupted with Ctrl+C. A reassigned nickname

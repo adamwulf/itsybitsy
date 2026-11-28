@@ -237,10 +237,10 @@ describe("checkPathAccess", () => {
 
   test("tool not in allow list", () => {
     const ctx = makeCtx({ allowList: ["Read", "Write"] });
-    const input = makeInput({ toolName: "Bash", toolInput: { command: "ls" } });
+    const input = makeInput({ toolName: "Bash", toolInput: { command: "ls -l && pwd" } });
     const result = checkPathAccess(input, ctx);
     expect(result.decision).toBe("deny");
-    expect(result.reason).toBe("Tool not in allow list: Bash");
+    expect(result.reason).toBe('Tool not in allow list: Bash("ls -l && pwd")');
   });
 
   test("deny list wins over a matching allow", () => {

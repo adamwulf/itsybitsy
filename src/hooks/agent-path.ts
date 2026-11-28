@@ -482,7 +482,10 @@ export function checkPathAccess(
   }
 
   if (!inAllowList) {
-    return { decision: "deny", reason: `Tool not in allow list: ${toolName}` };
+    const call = toolName === "Bash" && typeof toolInput.command === "string"
+      ? `Bash(${JSON.stringify(toolInput.command)})`
+      : toolName;
+    return { decision: "deny", reason: `Tool not in allow list: ${call}` };
   }
 
   // 2. Special handling for Bash tool — check cd commands

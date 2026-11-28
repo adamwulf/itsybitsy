@@ -131,7 +131,7 @@ describe("checkCodexPreToolUse — allow/deny matcher applies to Bash AND apply_
       ctx,
     );
     expect(decision.decision).toBe("deny");
-    expect(decision.reason).toBe("Tool not in allow list: Bash");
+    expect(decision.reason).toBe('Tool not in allow list: Bash("curl https://evil")');
   });
 
   test("Bash: cd outside worktree is denied via path isolation", () => {

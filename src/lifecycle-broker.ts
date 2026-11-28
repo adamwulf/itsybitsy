@@ -63,7 +63,7 @@ import * as runtimeNames from "./runtime-names";
 
 import { sameRepoPath } from "./repo-identity";
 import { randomBytes } from "crypto";
-import { lstat } from "fs/promises";
+import { lstat, realpath } from "fs/promises";
 import { basename, join, resolve } from "path";
 import { readBrokerTargetAgents, type Agent } from "./agents";
 import {
@@ -78,6 +78,7 @@ import {
 } from "./ib-commands";
 import { listRepos, repoDisplayName } from "./registry";
 import { boundedBrokerTargetReader, validBrokerAddress, withReadBrokerLookup } from "./read-broker-context";
+import { isSandboxedProcess } from "./sandbox-detect";
 import {
   brokerFail,
   isSameDirectory,
@@ -262,7 +263,16 @@ export async function routeLifecycleThroughWatchdog(
   deps: SpawnClientDeps = {},
 ): Promise<IbCommandResult | null> {
   const caller = await resolveRoutedCaller(deps);
-  if (!caller) return null;
+  if (!caller) {
+    // A hook may have deferred an address whose registry was hidden. A
+    // sandboxed worktree must not then fall through to direct mutation simply
+    // because its on-disk attribution became unavailable.
+    if (command.op !== "rehire" && command.resolveAddress && isSandboxedProcess() &&
+        runtimeNames.matchWorktreeCaller(deps.cwd ?? process.cwd())) {
+      return brokerFail(`Error: cannot verify a sandboxed worktree caller for 'ib ${command.op}'`);
+    }
+    return null;
+  }
   return requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller });
 }
 
@@ -349,13 +359,29 @@ export async function handleLifecycleRequest(
     const { resolveAgentTarget } = await import("./resolve-target");
     const repos = await listRepos();
     const cwd = join(ctx.agentDir, "repo");
-    const { agent, error } = op === "rehire"
-      ? await resolveAgentTarget(target, repos, cwd, "rehire")
-      : await withReadBrokerLookup(deps.transferSignal, async signal => {
-        const resolved = await resolveAgentTarget(target, repos, cwd, "agent", false, false, boundedBrokerTargetReader(signal));
-        signal.throwIfAborted();
-        return resolved;
-      });
+    const ownOnly = new Error(`A sandboxed agent can ${op} only agents in its own repo`);
+    let resolved;
+    try {
+      resolved = op === "rehire"
+        ? await resolveAgentTarget(target, repos, cwd, "rehire")
+        : await withReadBrokerLookup(deps.transferSignal, async signal => {
+          const root = await realpath(ctx.repoPath);
+          const readTargets = boundedBrokerTargetReader(signal);
+          const registered = repos.find(repo => sameRepoPath(repo.path, root));
+          const own = registered ?? { path: root, name: basename(root) };
+          const match = await resolveAgentTarget(target, registered ? repos : [...repos, own], root, "agent", false, false, inputs => {
+            // Keep ordinary address syntax, but never open runtime paths for
+            // a different repository while processing a lifecycle request.
+            if (inputs.some(input => !sameRepoPath(input.path, root))) throw ownOnly;
+            return readTargets(inputs.map(input => ({ ...input, path: root, name: repoDisplayName(own) })));
+          });
+          signal.throwIfAborted();
+          return match;
+        });
+    } catch (err) {
+      return brokerFail(err === ownOnly ? ownOnly.message : `Error: ${op} lookup failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const { agent, error } = resolved;
     if (!agent) return brokerFail(error ?? `Agent not found: ${target}`);
     if (!sameRepoPath(agent.repoPath, ctx.repoPath)) return brokerFail(`A sandboxed agent can ${op} only agents in its own repo`);
     target = agent.id;

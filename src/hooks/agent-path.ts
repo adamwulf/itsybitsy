@@ -1921,9 +1921,10 @@ export async function checkManagerCommandAccess(
       const repoRoot = dirname(dirname(dir));
       return dir === runtimeNames.archiveDir(repoRoot) && sameRepoPath(repoRoot, callerRepoRoot, callingAgentId);
     }) && await archiveHiddenBySandbox(callerRepoRoot)) return null;
-    if (!agent && !opts.callerMeta && incompleteVisibility && (subcommand === "merge" || subcommand === "retire")) {
-      // Defer an incomplete local view only when this same command will go
-      // through the watchdog, which resolves the address and checks ownership.
+    if (!agent && !opts.callerMeta && (subcommand === "merge" || subcommand === "retire")) {
+      // An unreadable registry may report "no repo" without an incomplete
+      // directory read. A verified sandboxed worktree defers to the watchdog,
+      // and its CLI refuses if attribution becomes unavailable before routing.
       const { resolveRoutedCaller } = await import("../spawn-broker");
       const caller = await resolveRoutedCaller({ cwd: opts.cwd ?? callerRepoRoot });
       if (caller?.meta.id === callingAgentId && sameRepoPath(caller.repoPath, callerRepoRoot, callingAgentId)) return null;

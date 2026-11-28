@@ -801,6 +801,17 @@ describe("early lifecycle CLI routing", () => {
       const own = await cli.addRepo("own");
       const caller = await cli.addAgent(own, MANAGER_ID, { canSpawnChildren: true, sandbox: { enabled: true } });
       const child = await cli.addAgent(own, CHILD_ID, { nickname: "alias", manager: MANAGER_ID });
+      setUserHome(cli.cwd);
+      setSandboxedProcessOverride(() => true);
+      try {
+        for (const op of ["merge", "retire"]) {
+          const hook = await checkIbCommandAccess(`ib ${op} @own/alias`, caller.id, join(own, ".itsybitsy", "agents"), caller.sessionCwd);
+          expect(hook).toBeNull();
+        }
+      } finally {
+        setSandboxedProcessOverride(null);
+        setUserHome(cli.home);
+      }
       const other = await cli.addRepo("other");
       await cli.addAgent(other, CHILD_ID, { nickname: "alias", manager: MANAGER_ID });
       const calls: Array<{ op: string; id: string; path: string; keep?: boolean }> = [];
@@ -832,5 +843,18 @@ describe("early lifecycle CLI routing", () => {
       resetUserHome();
       await cli.cleanup();
     }
+  });
+
+  test("a sandboxed worktree with unreadable caller metadata never falls through to direct mutation", async () => {
+    const cli = await createCliFixture();
+    try {
+      const repo = await cli.addRepo("own");
+      const caller = await cli.addAgent(repo, MANAGER_ID);
+      await cli.addAgent(repo, CHILD_ID, { manager: MANAGER_ID });
+      await rm(join(caller.agentDir, "meta.json"));
+      const result = await cli.run(["retire", CHILD_ID], { cwd: caller.sessionCwd, sandboxed: true });
+      expect(result).toMatchObject({ exitCode: 1, stdout: "", actions: [], violations: [] });
+      expect(result.stderr).toContain("cannot verify a sandboxed worktree caller");
+    } finally { await cli.cleanup(); }
   });
 });

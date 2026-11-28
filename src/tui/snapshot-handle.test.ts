@@ -6,9 +6,9 @@
  * temp snapshots folder; the local `S` is covered in agent-actions.test.ts.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { snapshotsDir, snapshotTexts } from "../agent-snapshot";
 import type { RemoteEntry } from "../agents";
 import { resetUserConfigPath, setUserConfigPath } from "../config";
@@ -207,6 +207,20 @@ describe("S on a remote agent", () => {
       expect(side.dialog?.type ?? null).toBe(meanwhile === "opens another dialog" ? "help" : null);
       expect(await copies()).toHaveLength(2);
     });
+
+  test("a symlinked snapshots folder here refuses the copy as a Snapshot error, with nothing written in the link's target", async () => {
+    const target = join(root, "elsewhere");
+    await mkdir(target);
+    await mkdir(dirname(snapshotsDir()), { recursive: true });
+    await symlink(target, snapshotsDir());
+    const side = remoteCtx(remoteRow());
+    handleSnapshot(side.ctx);
+    side.snapshots[0]!.reply.resolve(REPLY);
+    await until(() => side.notices.length > 0, "the notice");
+    expect(side.notices).toEqual([["Snapshot error: Snapshot directory is not a plain directory", "error"]]);
+    expect(side.dialog).toBeNull();
+    expect(await readdir(target)).toEqual([]);
+  });
 
   test("a row whose id could name no file is refused before any request", async () => {
     const side = remoteCtx(remoteRow("../../etc"));

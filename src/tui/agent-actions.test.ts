@@ -1,8 +1,8 @@
 import { useAttachmentTemp } from "../test-attachment-temp";
 import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout, spyOn } from "bun:test";
-import { chmod, mkdtemp, readdir, rm } from "fs/promises";
+import { chmod, mkdtemp, readdir, rename, rm, symlink } from "fs/promises";
 import { tmpdir } from "os";
-import { join } from "path";
+import { dirname, join } from "path";
 import { makeAgent, makeFlatAgent, makeFlatRepoHeader, makeFlatSystemCoordinator, makeSpawnResult, waitFor, waitForValue } from "../test-utils";
 import type { Agent, FlatEntry, PendingQuestion } from "../agents";
 import type { RepoEntry } from "../registry";
@@ -487,6 +487,64 @@ describe("handleSnapshot", () => {
     } finally {
       resetUserConfigPath();
       await rm(baseDir, { recursive: true, force: true });
+    }
+  });
+
+  /** A local agent of a temp repo, its home's snapshots folder and a directory outside both, for the symlink cases. */
+  async function linkFixture(prefix: string) {
+    const baseDir = await mkdtemp(join(tmpdir(), prefix));
+    const repoDir = join(baseDir, "repo");
+    const homeDir = join(baseDir, "home");
+    const target = join(baseDir, "elsewhere");
+    const debugDir = join(repoDir, ".itsybitsy", "agents", "agent-link", "debug-logs");
+    await mkdir(join(homeDir, ".itsybitsy"), { recursive: true });
+    setUserConfigPath(join(homeDir, ".itsybitsy", "config.json"));
+    tmuxSpawnCtx.set(() => makeSpawnResult(0, "WAITING\n"));
+    const agent = makeAgent({ id: "agent-link", repoPath: repoDir });
+    agent.meta.tmux_session = "tmux-agent-link";
+    const snapshots = () => readdir(join(homeDir, ".itsybitsy", "snapshots")).catch(() => [] as string[]);
+    return { baseDir, target, debugDir, agent, snapshots };
+  }
+
+  test("a symlinked debug-logs refuses the snapshot as a Snapshot error: no dialog, and nothing written in the link's target", async () => {
+    const fx = await linkFixture("agent-actions-snapshot-link-");
+    try {
+      await mkdir(dirname(fx.debugDir), { recursive: true });
+      await mkdir(fx.target);
+      await symlink(fx.target, fx.debugDir);
+      const { ctx, dialogs, notices } = makeMockCtx({ agent: fx.agent, leftWidth: 40 });
+      handleSnapshot(ctx);
+      await waitFor(() => notices.length > 0, { message: "the snapshot's notice", timeoutMs: WAIT_MS });
+      expect(notices).toEqual(["Snapshot error: Error: Snapshot directory is not a plain directory"]);
+      expect(dialogs).toHaveLength(0);
+      expect(await readdir(fx.target)).toEqual([]);
+      // Both folders are checked before either is written in: no copy under the snapshots folder either.
+      expect(await fx.snapshots()).toEqual([]);
+    } finally {
+      resetUserConfigPath();
+      await rm(fx.baseDir, { recursive: true, force: true });
+    }
+  });
+
+  test("a debug-logs swapped for a symlink before the note refuses it as a Note save error, with nothing written in the link's target", async () => {
+    const fx = await linkFixture("agent-actions-snapshot-note-link-");
+    try {
+      const { ctx, dialogs, notices, flushActions } = makeMockCtx({ agent: fx.agent, leftWidth: 40 });
+      handleSnapshot(ctx);
+      await waitForDialog(dialogs, "handleSnapshot to open its note dialog");
+      await rename(fx.debugDir, fx.target);
+      await symlink(fx.target, fx.debugDir);
+      const moved = (await readdir(fx.target)).sort();
+      expect(moved).toHaveLength(2);
+      assertDialog(dialogs[0]!, "textarea").onSubmit("remember this capture");
+      await flushActions();
+      expect(notices.at(-1)).toBe("Note save error: Error: Snapshot directory is not a plain directory");
+      expect((await readdir(fx.target)).sort()).toEqual(moved);
+      // Neither note is written: both folders are checked first.
+      expect((await fx.snapshots()).some((name) => name.endsWith("-note.txt"))).toBe(false);
+    } finally {
+      resetUserConfigPath();
+      await rm(fx.baseDir, { recursive: true, force: true });
     }
   });
 });

@@ -8,12 +8,15 @@
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Subprocess } from "bun";
-import { lstat, mkdir, mkdtemp, readdir, readlink, rm, symlink } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readlink, rename, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { agentSnapshotDir, isSnapshotName, snapshotName, snapshotsDir, snapshotTexts, snapshotTimestamp } from "../agent-snapshot";
+import { dirname, join } from "node:path";
+import {
+  agentSnapshotDir, isSnapshotName, NOT_A_PLAIN_DIRECTORY, snapshotName, snapshotsDir, snapshotTexts, snapshotTimestamp,
+} from "../agent-snapshot";
 import type { Agent } from "../agents";
 import { resetUserConfigPath, setUserConfigPath } from "../config";
+import { yieldToEventLoop } from "../cooperative";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { parseStateForCli } from "../parse-state";
 import { makeAgent, waitFor } from "../test-utils";
@@ -130,8 +133,12 @@ interface ServeOptions {
   beforeNote?(): void;
   /** The host functions' test seams: the pacing, the points a test holds the op at, the clock of the snapshot's name. */
   seams?: Pick<RemoteSnapshotOptions, "pace" | "at" | "now">;
+  /** Wraps the pairing lookup each host op is given (its own checks, not the responder's). */
+  lookup?(op: HostOp, read: () => Promise<string | null>): () => Promise<string | null>;
   deps?: Partial<PeerResponderDeps>;
 }
+
+type HostOp = "snapshot" | "note";
 
 /**
  * B (the host) serves the trusted ALPN with the real snapshot functions on
@@ -155,8 +162,8 @@ function serve(options: ServeOptions = {}) {
     stream.finish = async () => { written.push("FIN"); return finish(); };
     return stream;
   };
-  const host = (signal: AbortSignal, readPeerName: () => Promise<string | null>): RemoteSnapshotOptions => ({
-    signal, readPeerName, log: line => logs.push(line), notice: message => notices.push(message),
+  const host = (op: HostOp, signal: AbortSignal, read: () => Promise<string | null>): RemoteSnapshotOptions => ({
+    signal, readPeerName: options.lookup?.(op, read) ?? read, log: line => logs.push(line), notice: message => notices.push(message),
     bounds: { deadlineMs: PEER_SNAPSHOT_DEADLINE_MS, maxBytes: PEER_SNAPSHOT_CAPTURE_BYTES, spawn: options.spawn, ...options.bounds },
     ...options.seams,
   });
@@ -167,13 +174,13 @@ function serve(options: ServeOptions = {}) {
     peerName: async id => paired.has(id) ? "Alice" : null,
     log: line => logs.push(line),
     takeSnapshot: (request, signal, readPeerName) => {
-      const take = takeRemoteSnapshot(agents, request, host(signal, readPeerName));
+      const take = takeRemoteSnapshot(agents, request, host("snapshot", signal, readPeerName));
       takes.push(take);
       return take;
     },
     saveSnapshotNote: (request, signal, readPeerName) => {
       options.beforeNote?.();
-      const note = saveRemoteSnapshotNote(agents, request, host(signal, readPeerName));
+      const note = saveRemoteSnapshotNote(agents, request, host("note", signal, readPeerName));
       notes.push(note);
       return note;
     },
@@ -213,6 +220,33 @@ async function everyFile(): Promise<string[]> {
 }
 /** Every staging file the host has left: none once an op ends, published or stopped. */
 const stagingFiles = async () => (await everyFile()).filter(name => name.endsWith(".staging"));
+
+/** The folders a host snapshot writes in, by the path a test plants a link at: the debug-logs walk checks the agent's own directory too. */
+const FOLDERS = {
+  "debug-logs": () => debugDir(),
+  "agent's own directory": () => dirname(debugDir()),
+  "snapshots folder": () => snapshotsDir(),
+} as const;
+type SnapshotFolderName = keyof typeof FOLDERS;
+const FOLDER_NAMES = Object.keys(FOLDERS) as SnapshotFolderName[];
+
+/** A directory outside every snapshot folder, where a planted link points. */
+const elsewhere = () => join(root, "elsewhere");
+/** Everything under `dir`, sorted; [] when it is missing. */
+const tree = (dir: string) => readdir(dir, { recursive: true }).then(names => names.sort(), () => [] as string[]);
+
+/** A symlink at `path` to a new, empty directory elsewhere, its parent made first. */
+async function linkElsewhere(path: string): Promise<void> {
+  await mkdir(dirname(path), { recursive: true });
+  await mkdir(elsewhere());
+  await symlink(elsewhere(), path);
+}
+
+/** The directory at `path` moved elsewhere, and a symlink to it left in its place. */
+async function swapForLink(path: string): Promise<void> {
+  await rename(path, elsewhere());
+  await symlink(elsewhere(), path);
+}
 
 /** A FIFO at `path`: an open of it for writing waits for a reader. */
 async function mkfifo(path: string): Promise<void> {
@@ -818,6 +852,193 @@ describe("a remote snapshot's writes (review round 1)", () => {
   });
 });
 
+describe("a remote snapshot's folders (review round 2)", () => {
+  const at = new Date("2026-11-28T01:02:03.456Z");
+  const name = snapshotName(snapshotTimestamp(at), parseStateForCli("WAITING\n", "claude").state);
+  const notPlain = refusal(NOT_A_PLAIN_DIRECTORY);
+  const snapshotRequest = { op: "agent-snapshot", repo: "app", id: "worker", width: 80 };
+  const noteRequest = { op: "agent-snapshot-note", repo: "app", id: "worker", name, note: "n" };
+
+  test.each(FOLDER_NAMES)("a snapshot whose %s is a symlink is refused, and nothing is written in the link's target", async folder => {
+    await linkElsewhere(FOLDERS[folder]());
+    const side = serve({ spawn: prints("WAITING\n").spawn, seams: { now: () => at } });
+    try {
+      expect(await rawRequest(side.a, snapshotRequest)).toEqual(notPlain);
+      // Refused before anything is made inside the link: the agent's directory gets no debug-logs there.
+      expect(await tree(elsewhere())).toEqual([]);
+      // Both folders are checked before either is written in.
+      expect(await everyFile()).toEqual([]);
+      expect(side.notices).toEqual([]);
+      expect(side.logs).toContain(`peer link: agent-snapshot from ${ID_A.slice(0, 10)} failed: ${NOT_A_PLAIN_DIRECTORY}`);
+    } finally { await side.close(); }
+  });
+
+  test.each(FOLDER_NAMES)("a note whose %s was swapped for a symlink is refused, and nothing is written in the link's target", async folder => {
+    const side = serve({ spawn: prints("WAITING\n").spawn, seams: { now: () => at } });
+    try {
+      expect((await side.snapshot()).name).toBe(name);
+      await swapForLink(FOLDERS[folder]());
+      const moved = await tree(elsewhere());
+      const before = await everyFile();
+      // The snapshot is still found through the link; the walk refuses the link.
+      expect(await rawRequest(side.a, noteRequest)).toEqual(notPlain);
+      expect(await tree(elsewhere())).toEqual(moved);
+      // Neither note is written: both folders are checked before either.
+      expect(await everyFile()).toEqual(before);
+      expect(side.notices).toHaveLength(1);
+    } finally { await side.close(); }
+  });
+
+  // After the first staged file a later write's check refuses; after the last, the check right before the renames.
+  const swaps = (["snapshot", "note"] as const).flatMap(op => FOLDER_NAMES.flatMap(folder =>
+    [1, op === "snapshot" ? 4 : 2].map(after => [op, folder, after] as const)));
+
+  test.each(swaps)("a %s whose %s is swapped for a symlink after %i staged files is refused before any rename, its staging files removed", async (op, folder, after) => {
+    const box = { armed: false };
+    let staged = 0;
+    const side = serve({
+      spawn: prints("WAITING\n").spawn,
+      seams: {
+        now: () => at,
+        at: async point => { if (point === "staged" && box.armed && ++staged === after) await swapForLink(FOLDERS[folder]()); },
+      },
+    });
+    try {
+      if (op === "note") await side.snapshot();
+      const before = await everyFile();
+      box.armed = true;
+      expect(await rawRequest(side.a, op === "snapshot" ? snapshotRequest : noteRequest)).toEqual(notPlain);
+      expect(staged).toBeGreaterThanOrEqual(after);
+      // everyFile reads through the link into its target: what was there before, and no staging file.
+      expect(await everyFile()).toEqual(before);
+      expect((await tree(elsewhere())).filter(file => file.endsWith(".staging") || file.endsWith("-note.txt"))).toEqual([]);
+      expect(side.notices).toHaveLength(op === "note" ? 1 : 0);
+    } finally { await side.close(); }
+  });
+
+  test("a folder swapped for another plain directory after staging is refused before any rename: nothing is published at its path", async () => {
+    let staged = 0;
+    const side = serve({
+      spawn: prints("WAITING\n").spawn,
+      seams: {
+        now: () => at,
+        at: async point => {
+          if (point !== "staged" || ++staged !== 4) return;
+          await rename(debugDir(), elsewhere());
+          await mkdir(debugDir());
+        },
+      },
+    });
+    try {
+      // Still a plain directory, but not the one the walk checked (its device and inode).
+      expect(await rawRequest(side.a, snapshotRequest)).toEqual(notPlain);
+      // Nothing at either folder's path, and the snapshots folder's staging files removed.
+      expect(await everyFile()).toEqual([]);
+      // The moved folder took its two staging files with it, out of reach of their paths: nothing was published there either.
+      const moved = await tree(elsewhere());
+      expect(moved).toHaveLength(2);
+      expect(moved.every(file => file.endsWith(".staging"))).toBe(true);
+    } finally { await side.close(); }
+  });
+});
+
+describe("a remote snapshot's pairing checks (review round 2)", () => {
+  const at = new Date("2026-11-28T01:02:03.456Z");
+  const name = snapshotName(snapshotTimestamp(at), parseStateForCli("WAITING\n", "claude").state);
+  const DEADLINES = { snapshot: "Agent snapshot took longer than 10 s", note: "Snapshot note took longer than 10 s" } as const;
+
+  /**
+   * The `call`th pairing lookup a host `op` makes, held until `release`: the
+   * op's own checks only, never the responder's around it.
+   */
+  function holdLookup(op: HostOp, call: number) {
+    const released = Promise.withResolvers<void>();
+    let calls = 0;
+    let held: Promise<string | null> | null = null;
+    let settled = false;
+    return {
+      wrap: (kind: HostOp, read: () => Promise<string | null>) => kind !== op ? read : () => {
+        if (++calls !== call) return read();
+        held = released.promise.then(() => read());
+        void held.finally(() => { settled = true; });
+        return held;
+      },
+      get calls() { return calls; },
+      get held() { return held; },
+      get settled() { return settled; },
+      release: () => released.resolve(),
+    };
+  }
+
+  const CHECKS = { "before its writes": 1, "before its publish": 2 } as const;
+  const cases = (["snapshot", "note"] as const).flatMap(op => (Object.keys(CHECKS) as (keyof typeof CHECKS)[]).flatMap(check =>
+    (["deadline", "disconnect"] as const).map(stop => [op, check, stop] as const)));
+
+  test.each(cases)("a %s whose pairing check %s is held: its %s refuses it at once, nothing is published and the slot is free", async (op, check, stop) => {
+    const deadline = testDeadline();
+    const slots = new RightPaneReadSlots(2, 4);
+    const lookup = holdLookup(op, CHECKS[check]);
+    let staged = 0;
+    const side = serve({
+      spawn: prints("WAITING\n").spawn, slots, lookup: lookup.wrap,
+      bounds: { deadlineTimer: deadline.deadlineTimer },
+      seams: { now: () => at, at: point => { if (point === "staged") staged++; } },
+    });
+    try {
+      // The note's snapshot, its own lookups never held.
+      if (op === "note") await side.snapshot();
+      const before = await everyFile();
+      const stagedBefore = staged;
+      const writtenBefore = side.written.length;
+      const request = op === "snapshot"
+        ? { op: "agent-snapshot", repo: "app", id: "worker", width: 80 }
+        : { op: "agent-snapshot-note", repo: "app", id: "worker", name, note: "n" };
+      let reply: unknown = null;
+      // A reply that never comes is the waitFor's failure below, not an unhandled rejection at close.
+      if (stop === "deadline") void rawRequest(side.a, request).then(json => { reply = json; }, () => {});
+      else await sendRequest(side.a, request);
+      await waitFor(() => lookup.held !== null, { message: "the op's pairing check held" });
+      // Held at that check: every file before it staged, none after.
+      expect(lookup.calls).toBe(CHECKS[check]);
+      const stagedAtHold = check === "before its writes" ? 0 : op === "snapshot" ? 4 : 2;
+      expect(staged - stagedBefore).toBe(stagedAtHold);
+      expect(deadline.armed()).toBe(1);
+      const running = (op === "snapshot" ? side.takes : side.notes)[0]!;
+      const outcome: { refused: string | null } = { refused: null };
+      void running.then(() => { outcome.refused = "answered"; }, (err: Error) => { outcome.refused = err.message; });
+
+      if (stop === "deadline") deadline.fire();
+      else side.a.close(PEER_CLOSE.done, "requester gone");
+      const reason = stop === "deadline" ? DEADLINES[op] : "Peer connection closed";
+      await waitFor(() => outcome.refused !== null, { message: "the op refused with its pairing check still held" });
+      expect(outcome.refused).toBe(reason);
+      expect(lookup.settled).toBe(false);
+      if (stop === "deadline") {
+        await waitFor(() => reply !== null, { message: "the refusal" });
+        expect(reply).toEqual(refusal(reason));
+      } else {
+        await side.a.closed();
+        expect(side.written.length).toBe(writtenBefore);
+      }
+      // Staging files removed, nothing published, and the slot free, all with the lookup still held.
+      expect(await everyFile()).toEqual(before);
+      await waitFor(() => slots.size === 0, { message: "the op's slot released" });
+      expect(lookup.settled).toBe(false);
+
+      // Released, the abandoned lookup answers (paired, or nothing once the link closed): nothing follows from it.
+      lookup.release();
+      await lookup.held;
+      for (let turn = 0; turn < 10; turn++) await yieldToEventLoop();
+      expect(staged - stagedBefore).toBe(stagedAtHold);
+      expect(await everyFile()).toEqual(before);
+      expect(side.notices).toHaveLength(op === "note" ? 1 : 0);
+    } finally {
+      lookup.release();
+      await side.close();
+    }
+  });
+});
+
 describe("the agent-snapshot reply's parser", () => {
   /** A responder that answers every request with `reply`, recording each request. */
   function answering(reply: unknown) {
@@ -938,6 +1159,21 @@ describe("the viewer's copy", () => {
     expect(await Bun.file(target).text()).toBe("keep me\n");
     expect(await files(snapshotsDir())).toEqual([`${prefix}-note.txt`, `${prefix}-unwrapped.txt`, `${prefix}-wrapped.txt`]);
     await expect(readlink(join(snapshotsDir(), `${prefix}-wrapped.txt`))).rejects.toThrow();
+  });
+
+  test("a symlinked snapshots folder refuses the copy, and nothing is written in the link's target", async () => {
+    await linkElsewhere(snapshotsDir());
+    await expect(saveRemoteSnapshotCopy(source, reply, 40, at)).rejects.toThrow(NOT_A_PLAIN_DIRECTORY);
+    expect(await tree(elsewhere())).toEqual([]);
+  });
+
+  test("a snapshots folder swapped for a symlink after the copy refuses its note, and nothing is written in the link's target", async () => {
+    const copy = await saveRemoteSnapshotCopy(source, reply, 40, at);
+    await swapForLink(snapshotsDir());
+    const moved = await tree(elsewhere());
+    expect(moved).toHaveLength(2);
+    await expect(saveRemoteSnapshotCopyNote(copy.notePaths, "remember")).rejects.toThrow(NOT_A_PLAIN_DIRECTORY);
+    expect(await tree(elsewhere())).toEqual(moved);
   });
 
   test("the prefix refuses an id that is not an agent id and a peer id that is not one; long parts are cut to 64", () => {

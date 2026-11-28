@@ -203,14 +203,16 @@ describe("ib look watchdog broker", () => {
   test("an oversized directory scan stops before capturing or reading the selected target log", async () => {
     const own = await cli.addRepo("own");
     const caller = await cli.addAgent(own, "caller");
-    for (let i = 0; i < 5000; i++) await mkdir(join(agentsDir(own), `unused-${i}`));
+    for (let i = 0; i < 5000; i += 100) {
+      await Promise.all(Array.from({ length: 100 }, (_, offset) => mkdir(join(agentsDir(own), `unused-${i + offset}`))));
+    }
     const result = await withFixtureWatchdog(caller, requester, () => cli.run(["look", caller.id], {
       cwd: caller.sessionCwd, sandboxed: true,
     }));
     expect(result).toMatchObject({ exitCode: 1, stdout: "" });
     expect(result.stderr).toContain("exceeds 5000 directory entries");
     expect(probes).toEqual([]);
-  });
+  }, 15_000);
 
   test("invalid --lines tokens report a CLI error before opening the broker queue", async () => {
     const caller = await cli.addAgent(await cli.addRepo("own"), "caller");

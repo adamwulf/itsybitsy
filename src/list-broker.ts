@@ -9,13 +9,13 @@ import { isExactAgentDir, matchWorktreeCaller, worktreeAgentDir } from "./runtim
 import { isSandboxedProcess } from "./sandbox-detect";
 import {
   brokerFail, SPAWN_CLIENT_TIMEOUT_MS, submitWatchdogRequest, verifyBrokerRequester,
-  type SpawnServerDeps,
+  type ReadBrokerOp, type SpawnServerDeps,
 } from "./spawn-broker";
 
 /** Select the request queue before touching the registry or resolving --manager.
  * start.sh/resume.sh set IB_AGENT_DIR even for commands run outside the checkout.
  * A sandboxed shell with a filtered environment can still identify its worktree. */
-export async function resolveReadBrokerCaller(command: "list" | "look"): Promise<{ agentDir: string; agentId: string } | IbCommandResult | null> {
+export async function resolveReadBrokerCaller(command: "list" | "look" | ReadBrokerOp): Promise<{ agentDir: string; agentId: string } | IbCommandResult | null> {
   const launchDir = process.env.IB_AGENT_DIR;
   const cwd = process.cwd();
   if (launchDir === undefined && !matchWorktreeCaller(cwd)) return null;

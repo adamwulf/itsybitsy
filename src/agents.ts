@@ -588,12 +588,13 @@ function parseAgentOperation(raw: unknown): AgentOperation | undefined {
 /**
  * Read meta.transient.json for an agent. Returns null if missing or malformed.
  */
-export async function readAgentTransient(agentDir: string): Promise<TransientState | null> {
+export async function readAgentTransient(agentDir: string, broker?: BrokerLookupBudget): Promise<TransientState | null> {
   const path = join(agentDir, "meta.transient.json");
   try {
-    const file = Bun.file(path);
-    if (!(await file.exists())) return null;
-    const data = await file.json();
+    const data = broker
+      ? await withPinnedDirectory(agentDir, false, async dir =>
+        JSON.parse((await readBoundedRegularFile(join(dir, "meta.transient.json"), 64 * 1024, false, broker.reserve)).text))
+      : await Bun.file(path).json();
     if (
       !data ||
       typeof data !== "object" ||
@@ -3008,11 +3009,12 @@ export async function readAgentsOfRepos(
 
 /** Metadata and spawn markers only, read through no-follow, bounded files
  * for privileged target resolution. As for ordinary look, active agents only. */
-export async function readBrokerTargetAgents(repos: RepoReadInput[], budget?: BrokerLookupBudget): Promise<{ agents: Agent[]; errors: AgentReadError[] }> {
+export async function readBrokerTargetAgents(repos: RepoReadInput[], budget?: BrokerLookupBudget, includeArchived = false): Promise<{ agents: Agent[]; errors: AgentReadError[] }> {
   const results: ReadAgentsResult[] = [];
   for (const repo of repos) {
     budget?.check();
     results.push(await readAgentsFromDir(runtimeNames.agentsDir(repo.path), repo.path, repo.name, false, repo.registryName ?? repo.name, true, budget));
+    if (includeArchived) results.push(await readAgentsFromDir(runtimeNames.archiveDir(repo.path), repo.path, repo.name, true, repo.registryName ?? repo.name, true, budget));
   }
   return { agents: results.flatMap(r => r.agents), errors: results.flatMap(r => r.errors) };
 }
@@ -4055,7 +4057,15 @@ async function reapOrphanedClaude(
  */
 export async function detectAgentStates(
   agents: Agent[],
-  opts: { reap?: boolean; confirmTmuxMissingAcrossPolls?: boolean } = {},
+  opts: {
+    reap?: boolean;
+    confirmTmuxMissingAcrossPolls?: boolean;
+    broker?: {
+      budget: BrokerLookupBudget;
+      observe: (agent: Agent) => Promise<"live" | "missing" | "unknown">;
+      capture: (agent: Agent, lines: number) => Promise<string | null>;
+    };
+  } = {},
 ): Promise<void> {
   // Reaping is OPT-IN: callers must pass {reap: true} to authorize SIGTERM +
   // tmux kill-session side-effects. Default is read-only so accidental reads
@@ -4063,7 +4073,7 @@ export async function detectAgentStates(
   // return EPERM and falsely look like a dead PID) can never tear down
   // external agents. Lifecycle callers — watcher tick, ib resume, ib respawn —
   // explicitly opt in.
-  const shouldReap = opts.reap === true;
+  const shouldReap = opts.reap === true && !opts.broker;
   // Only recurring watcher passes use process-local cross-poll confirmation.
   // One-shot lifecycle commands already perform an exact-session probe but
   // cannot carry an in-memory counter into a later process.
@@ -4089,6 +4099,9 @@ export async function detectAgentStates(
     liveTmuxSessionsPromise ??= liveTmuxSessionsCtx.fn();
     return liveTmuxSessionsPromise;
   };
+  const observe = async (agent: Agent) => opts.broker
+    ? opts.broker.observe(agent)
+    : observeTmuxSession(agent, await getLiveTmuxSessions(), requireConsecutiveTmuxConfirmation);
 
   // Batch-prime the process-start cache with ONE async `ps` spawn before the
   // per-agent Promise.all below. The claude_pid gate in each agent's branch
@@ -4136,7 +4149,8 @@ export async function detectAgentStates(
         // SPAWN_IN_PROGRESS_WINDOW_MS with no terminator, render as
         // 'creating'. Falls back to 'stopped' if the spawn died (no log,
         // stale, or terminated).
-        const status = await classifySpawnLogCtx.fn(agentDir);
+        const status = opts.broker ? await _classifySpawnLog(agentDir, true, opts.broker.budget) : await classifySpawnLogCtx.fn(agentDir);
+        opts.broker?.budget.check();
         if (status.kind === "in_progress") {
           agent.state = "creating";
           return;
@@ -4156,7 +4170,8 @@ export async function detectAgentStates(
       // the gate a stuck merge would resolve to `stopped` and stuck-detection
       // would never fire. The freshness-gated compacting/rate-limited
       // fast-path further down reuses this same `transient` (no second read).
-      const transient = await readAgentTransient(agentDir);
+      const transient = await readAgentTransient(agentDir, opts.broker?.budget);
+      opts.broker?.budget.check();
 
       // Op-branch: an in-flight long-running op (merge-check/merge/restart)
       // owns the rendered state. Read straight from disk, unconditionally —
@@ -4252,12 +4267,7 @@ export async function detectAgentStates(
       // list-sessions result (shared with readAllAgents). The claude_pid
       // liveness check happens above (applies to all states).
       if (agent.meta.state === "complete") {
-        const liveSessions = await getLiveTmuxSessions();
-        const tmuxObservation = await observeTmuxSession(
-          agent,
-          liveSessions,
-          requireConsecutiveTmuxConfirmation
-        );
+        const tmuxObservation = await observe(agent);
         if (tmuxObservation === "unknown") {
           preserveStoredAgentState(agent);
           return;
@@ -4360,12 +4370,7 @@ export async function detectAgentStates(
       // capture-pane. This uses the same cached session set as the complete
       // fast-path and preserves the creating grace + orphan reap behavior of
       // the capture-null path below.
-      const liveSessions = await getLiveTmuxSessions();
-      const tmuxObservation = await observeTmuxSession(
-        agent,
-        liveSessions,
-        requireConsecutiveTmuxConfirmation
-      );
+      const tmuxObservation = await observe(agent);
       if (tmuxObservation === "unknown") {
         preserveStoredAgentState(agent);
         return;
@@ -4386,7 +4391,14 @@ export async function detectAgentStates(
         return;
       }
 
-      const capture = await captureTmuxOutputResultCtx.fn(tmuxSession, 50);
+      let capture;
+      if (opts.broker) {
+        const output = await opts.broker.capture(agent, 50);
+        if (output === null || isDeadPane(output)) { preserveStoredAgentState(agent); return; }
+        capture = { status: "ok" as const, output };
+      } else {
+        capture = await captureTmuxOutputResultCtx.fn(tmuxSession, 50);
+      }
       if (capture.status === "error") {
         logTmuxObservation(agent, "unknown", "capture-pane", capture.error);
         preserveStoredAgentState(agent);

@@ -8,7 +8,7 @@ import { readConnectedPeers } from "./peers/remote-agents";
 import { cleanPeerName } from "./peers/store";
 import type { SendTarget } from "./peers/send-frame";
 import { hasLivePeerWatcher } from "./peers/endpoint-lock";
-import type { Agent, AgentReadError, readBrokerTargetAgents } from "./agents";
+import type { Agent, AgentReadError, RepoReadInput } from "./agents";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { repoDisplayName, resolveRepo, repoResolutionError, type RepoEntry } from "./registry";
 import { normalizeTeamName, getTeam } from "./teams";
@@ -102,7 +102,7 @@ export async function resolveAgentTarget(
   purpose: "send" | "agent" | "rehire" | "lifecycle" = "agent",
   inboundPeer = false,
   requirePeerVisibility = false,
-  readTargets?: typeof readBrokerTargetAgents,
+  readTargets?: (repos: RepoReadInput[]) => Promise<{ agents: Agent[]; errors: AgentReadError[] }>,
 ): Promise<TargetResult> {
   const { readAgentsOfRepos } = await import("./agents");
   const { checkCoordinatorExists } = await import("./coordinator");

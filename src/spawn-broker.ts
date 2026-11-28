@@ -81,6 +81,10 @@ export const SPAWN_MAX_OUTPUT_CHARS = 64 * 1024;
 /** Results the client never collected (it timed out or died) are pruned after this. */
 export const SPAWN_STALE_RESULT_MS = 10 * 60_000;
 
+const READ_OPS = ["info", "tree", "questions", "state"] as const;
+export type ReadBrokerOp = (typeof READ_OPS)[number];
+const isReadOp = (op: unknown): op is ReadBrokerOp => (READ_OPS as readonly unknown[]).includes(op);
+
 const REQUEST_ID = /^[0-9a-f]{32}$/;
 const REQUEST_FILE = /^([0-9a-f]{32})\.json$/;
 const MAX_FIELD_CHARS = 200;
@@ -235,7 +239,8 @@ export async function submitWatchdogRequest(
     }
     if (!result || result.id !== request.id || typeof result.exitCode !== "number" ||
         (resultMaxBytes !== undefined && (result.v !== 1 || typeof result.ok !== "boolean" ||
-          result.exitCode !== (result.ok ? 0 : 1) || typeof result.stdout !== "string" || typeof result.stderr !== "string"))) {
+          !Number.isInteger(result.exitCode) || result.exitCode < 0 || result.exitCode > 255 ||
+          result.ok !== (result.exitCode === 0) || typeof result.stdout !== "string" || typeof result.stderr !== "string"))) {
       deps.onUncertain?.();
       return brokerFail(`Error: the watchdog returned a malformed ${wording.request} result`);
     }
@@ -533,7 +538,7 @@ async function writeResult(agentDir: string, id: string, result: IbCommandResult
     ok: result.ok,
     exitCode: result.exitCode,
     // List supplies complete structured data, and look bounds its own capture.
-    stdout: op === "list" || op === "look" ? result.stdout : clip(result.stdout),
+    stdout: op === "list" || op === "look" || isReadOp(op) ? result.stdout : clip(result.stdout),
     stderr: op === "list" ? result.stderr : clip(result.stderr),
   };
   signal?.throwIfAborted();
@@ -678,13 +683,13 @@ async function processBrokerDirectory(agentId: string, repoPath: string, agentDi
     async function dispatch() {
       let result: IbCommandResult;
       try { result = await handleOneRequest(agentId, repoPath, agentDir, id, text, deps, createdMs); }
-      catch (err) { result = brokerFail(`Error: ${op === "look" ? "look" : "spawn"} failed: ${err instanceof Error ? err.message : String(err)}`); }
+      catch (err) { result = brokerFail(`Error: ${op === "look" || isReadOp(op) ? op : "spawn"} failed: ${err instanceof Error ? err.message : String(err)}`); }
       try { await writeResult(agentDir, id, result, deps.transferSignal, op); }
       catch { /* The client deadline handles an unavailable result channel. */ }
     }
     const jobs = deps.transferJobs;
     if (deps.transferSignal?.aborted) break;
-    const jobKey = op === "look" ? `read:${agentDir}`
+    const jobKey = op === "look" || isReadOp(op) ? `read:${agentDir}`
       : op === "remote-send" || op === "local-attachment-send" ? agentDir : null;
     if (jobs && jobKey !== null) {
       if (jobs.has(jobKey)) await writeResult(agentDir, id, brokerFail("busy, try again"), deps.transferSignal);
@@ -729,7 +734,7 @@ export async function verifyBrokerRequester(
   // Disabled agents deliberately have no seal. Like resume, accept only a
   // genuine missing-record result in that mode; mismatches, corruption and
   // read failures still fail closed.
-  const unsealedDisabledRequest = (verb === "spawn" || verb === "list" || verb === "look")
+  const unsealedDisabledRequest = (verb === "spawn" || verb === "list" || verb === "look" || isReadOp(verb))
     && meta.sandbox?.enabled === false
     && !verification.ok
     && verification.field === "(missing)";
@@ -792,6 +797,10 @@ async function handleOneRequest(
     if (named.op === "look") {
       const { handleLookRequest } = await import("./look-broker");
       return handleLookRequest({ agentId, repoPath, agentDir, id, text }, deps);
+    }
+    if (isReadOp(named.op)) {
+      const { handleReadRequest } = await import("./read-broker");
+      return handleReadRequest({ agentId, repoPath, agentDir, id, text }, named.op, deps);
     }
     if (named.op === "ask") {
       const { handleAskRequest } = await import("./ask-broker");

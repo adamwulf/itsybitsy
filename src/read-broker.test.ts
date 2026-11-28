@@ -1,0 +1,120 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { symlink } from "node:fs/promises";
+import { join } from "node:path";
+import { spawnCtx as stateSpawnCtx } from "./agent-lifecycle";
+import { resetUserHome, setUserHome } from "./home";
+import { handleReadRequest } from "./read-broker";
+import { userQuestionsFile } from "./runtime-names";
+import { createCliFixture, withFixtureWatchdog, type CliFixture } from "./test-cli-runner";
+
+describe("typed watchdog views", () => {
+  let cli: CliFixture;
+  const deps = { verifySeal: async () => ({ ok: true as const }) };
+
+  beforeEach(async () => {
+    cli = await createCliFixture();
+    setUserHome(cli.home);
+  });
+  afterEach(async () => {
+    resetUserHome();
+    await cli.cleanup();
+  });
+
+  test("info and tree use the watchdog's registered scope while preserving direct formatting", async () => {
+    const own = await cli.addRepo("own");
+    const other = await cli.addRepo("other");
+    const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
+    await cli.addAgent(other, "target", { nickname: "alias", tmux_session: "", prompt: "Cross-repo prompt\nSecond line" });
+    const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
+    await withFixtureWatchdog(caller, deps, async () => {
+      const info = await cli.run(["info", "@other/alias"], options);
+      const direct = await cli.run(["info", "@other/alias"]);
+      expect(info).toMatchObject({ exitCode: 0, stdout: direct.stdout, stderr: "", violations: [] });
+      expect(info.stdout).toContain("Prompt:       Cross-repo prompt\n              Second line");
+      for (const command of ["tree", "agents"]) {
+        const view = await cli.run([command, "--verbose"], options);
+        expect(view).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+        expect(view.stdout).toContain("Cross-repo prompt Second line");
+      }
+    });
+  });
+
+  test("questions keeps --all and active-agent filtering across repos", async () => {
+    const own = await cli.addRepo("own");
+    const other = await cli.addRepo("other");
+    const caller = await cli.addAgent(own, "caller");
+    await cli.addAgent(other, "target");
+    const questions = [
+      { id: "q1", agent: "target", question: "pending question", status: "pending", timestamp: "now" },
+      { id: "q2", agent: "target", question: "answered question", status: "acknowledged", timestamp: "earlier" },
+      { id: "q3", agent: "gone", question: "retired question", status: "pending", timestamp: "earliest" },
+    ];
+    await Bun.write(userQuestionsFile(other), JSON.stringify({ questions }));
+    const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
+    await withFixtureWatchdog(caller, deps, async () => {
+      const pending = await cli.run(["questions"], options);
+      expect(pending).toMatchObject({ exitCode: 0, stdout: "[other] target (q1)\n  pending question\n  now\n\n", violations: [] });
+      const all = await cli.run(["q", "-a"], options);
+      expect(all).toMatchObject({ exitCode: 0, violations: [] });
+      expect(all.stdout).toContain("[other] target (q2) [acknowledged]");
+      expect(all.stdout).not.toContain("retired question");
+    });
+  });
+
+  test("an external questions file cannot be read through a link", async () => {
+    const repo = await cli.addRepo("own");
+    const caller = await cli.addAgent(repo, "caller");
+    const outside = join(cli.root, "outside.json");
+    await Bun.write(outside, JSON.stringify({ questions: [
+      { id: "q1", agent: caller.id, status: "pending", timestamp: "now", question: "unrelated file" },
+    ] }));
+    await symlink(outside, userQuestionsFile(repo));
+    const result = await withFixtureWatchdog(caller, deps, () => cli.run(["questions"], {
+      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
+    }));
+    expect(result).toMatchObject({ exitCode: 0, stdout: "No pending questions\n", stderr: "" });
+  });
+
+  test("untrusted request fields are rejected before requester or target lookup", async () => {
+    const caller = await cli.addAgent(await cli.addRepo("own"), "caller");
+    const id = "0".repeat(32);
+    for (const request of [
+      { op: "questions", all: true, file: "/etc/hosts" },
+      { op: "tree", verbose: true, width: 1e10 },
+      { op: "info", target: caller.id, command: "git" },
+      { op: "state", json: true, verbose: false, cleanup: true },
+    ] as const) {
+      const ctx = { ...caller, id, agentId: caller.id, text: JSON.stringify({ id, v: 1, ...request }) };
+      const result = await handleReadRequest(ctx, request.op, { verifySeal: async () => { throw new Error("must not verify"); } });
+      expect(result).toMatchObject({ ok: false, stderr: `Error: invalid ${request.op} request` });
+    }
+  });
+
+  test("read-only state handles a cross-repo manager and leaves cleanup direct", async () => {
+    const own = await cli.addRepo("own");
+    const other = await cli.addRepo("other");
+    const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
+    await cli.addAgent(other, "manager", { nickname: "boss", tmux_session: "" });
+    await cli.addAgent(other, "child", { manager: "manager", tmux_session: "" });
+    await cli.addAgent(other, "other-worker", { tmux_session: "" });
+    const calls: string[][] = [];
+    stateSpawnCtx.set(args => {
+      calls.push(args);
+      return { stdout: new Response("  42 ib watchdog agent-orphan\n").body, stderr: null, exited: Promise.resolve(0) };
+    });
+    try {
+      const result = await withFixtureWatchdog(caller, deps, () => cli.run(["state", "--json", "-v", "--manager", "@other/boss"], {
+        cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd,
+      }));
+      expect(result).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        agents: [{ id: "child", repo: "other" }],
+        orphans: { watchdog_processes: [{ pid: 42, command: "ib watchdog agent-orphan" }] },
+      });
+      expect(JSON.parse(result.stdout)).not.toHaveProperty("cleanup_actions");
+      expect(calls).toEqual([["ps", "-o", "pid=,command=", "-A"]]);
+      const cleanup = await cli.run(["state", "--cleanup", "--dry-run"], { cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd });
+      expect(cleanup).toMatchObject({ exitCode: 0, stdout: "No repos registered. Use 'ib add <path>' to add one.\n" });
+    } finally { stateSpawnCtx.reset(); }
+  });
+});

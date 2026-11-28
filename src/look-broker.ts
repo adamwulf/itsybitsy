@@ -1,16 +1,14 @@
 import { createHash, randomBytes } from "node:crypto";
 import { join } from "node:path";
-import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import type { IbCommandResult } from "./ib-commands";
 import { resolveReadBrokerCaller } from "./list-broker";
 import { stripTrailingBlanks } from "./parse-state";
-import { runBoundedGitRead } from "./peers/agent-reads";
+import { runBoundedGitRead, type BoundedGit } from "./peers/agent-reads";
 import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
-import { readBrokerRepoId, resolveReadBrokerTarget, validBrokerAddress, verifyReadBrokerContext, withReadBrokerLookup, type ReadBrokerContext } from "./read-broker-context";
-import * as runtimeNames from "./runtime-names";
+import { brokerAgentDirectory, brokerTmuxSession, readBrokerRepoId, resolveReadBrokerTarget, validBrokerAddress, verifyReadBrokerContext, withReadBrokerLookup, type ReadBrokerContext } from "./read-broker-context";
 import { brokerFail, SPAWN_CLIENT_TIMEOUT_MS, submitWatchdogRequest, type SpawnServerDeps } from "./spawn-broker";
 import { spawnCtx, tmuxCaptureCommand } from "./tmux-poller";
-import { isValidAgentId, isValidPeerSenderIdSegment, isValidTmuxSession, shellQuote, tmuxSessionTarget } from "./validation";
+import { shellQuote, tmuxSessionTarget } from "./validation";
 
 const MAX_LINES = 10_000;
 const MAX_REQUEST_BYTES = 4096;
@@ -102,24 +100,30 @@ export async function routeLookThroughWatchdog(options: LookOptions): Promise<Ib
 
 const PANE_PROOF_FORMAT = "#{pane_id}\t#{session_name}\t#{pane_start_command}";
 
-async function captureOutput(session: string, agentDir: string, lines: number, signal?: AbortSignal): Promise<string | null> {
+async function findBrokerPane(session: string, agentDir: string, runner: BoundedGit) {
   const commands = new Set(["start.sh", "resume.sh"].flatMap(name => {
     const script = join(agentDir, name);
     const quoted = shellQuote(script);
     return [script, quoted, JSON.stringify(quoted)];
   }));
+  const panes = await runner.runBounded(["tmux", "list-panes", "-s", "-t", tmuxSessionTarget(session), "-F", PANE_PROOF_FORMAT]).catch(() => null);
+  if (panes?.halted || runner.halted) throw new Error("Agent pane lookup stopped");
+  if (panes?.exitCode !== 0 || panes.cut) return null;
+  const candidates = panes.stdout.split("\n").filter(row => {
+    const [id, name, command, extra] = row.split("\t");
+    return !!id && /^%\d+$/.test(id) && name === session && command !== undefined && extra === undefined && commands.has(command);
+  });
+  if (candidates.length !== 1) return null;
+  const proof = candidates[0]!;
+  return { pane: proof.split("\t", 1)[0]!, proof };
+}
+
+export async function captureBrokerAgentPane(session: string, agentDir: string, lines: number, signal?: AbortSignal): Promise<string | null> {
   return runBoundedGitRead({ maxBytes: MAX_CAPTURE_BYTES, deadlineMs: CAPTURE_DEADLINE_MS }, spawnCtx.runner, signal,
     () => new Error("Timed out capturing the agent's tmux pane"), async runner => {
-      const panes = await runner.runBounded(["tmux", "list-panes", "-s", "-t", tmuxSessionTarget(session), "-F", PANE_PROOF_FORMAT]).catch(() => null);
-      if (panes?.halted || runner.halted) throw new Error("Agent capture stopped");
-      if (panes?.exitCode !== 0 || panes.cut) return null;
-      const candidates = panes.stdout.split("\n").filter(row => {
-        const [id, name, command, extra] = row.split("\t");
-        return !!id && /^%\d+$/.test(id) && name === session && command !== undefined && extra === undefined && commands.has(command);
-      });
-      if (candidates.length !== 1) return null;
-      const proof = candidates[0]!;
-      const pane = proof.split("\t", 1)[0]!;
+      const selected = await findBrokerPane(session, agentDir, runner);
+      if (!selected) return null;
+      const { pane, proof } = selected;
       const captureCommand = ["capture-pane", "-t", pane, ...tmuxCaptureCommand(session, lines).slice(4)];
       // Check the pane's identity in the same tmux command queue as capture.
       // Never deliver pane output if the original launch proof has changed.
@@ -129,11 +133,24 @@ async function captureOutput(session: string, agentDir: string, lines: number, s
       if (capture?.halted || runner.halted) throw new Error("Agent capture stopped");
       if (capture?.cut) throw new Error(`Agent capture exceeds ${MAX_CAPTURE_BYTES} bytes. Retry with fewer lines.`);
       return capture?.exitCode === 0 && capture.stdout.startsWith(proof + "\n")
-        ? cleanOutput(capture.stdout.slice(proof.length + 1)) : null;
+        ? cleanBrokerOutput(capture.stdout.slice(proof.length + 1)) : null;
     });
 }
 
-function cleanOutput(text: string): string {
+export async function readBrokerAgentPanePid(session: string, agentDir: string, signal: AbortSignal): Promise<number | null> {
+  return runBoundedGitRead({ maxBytes: 256 * 1024, deadlineMs: 2_000 }, spawnCtx.runner, signal,
+    () => new Error("Timed out identifying the agent's tmux pane"), async runner => {
+      const selected = await findBrokerPane(session, agentDir, runner);
+      if (!selected) return null;
+      const { pane, proof } = selected;
+      const result = await runner.run(["tmux", "display-message", "-p", "-t", pane, `${PANE_PROOF_FORMAT}\t#{pane_pid}`]);
+      if (runner.cut || result.exitCode !== 0 || !result.stdout.startsWith(`${proof}\t`)) return null;
+      const pid = Number(result.stdout.slice(proof.length + 1));
+      return Number.isSafeInteger(pid) && pid > 1 ? pid : null;
+    });
+}
+
+export function cleanBrokerOutput(text: string): string {
   // OSC/DCS payloads cannot cross a line or a second opener. In particular,
   // each dangling opener is consumed once even in a long malformed log.
   return text.replace(/\x1b(?:\[[\x20-\x3f]*[\x40-\x7e]|[\]P_^][^\x07\x1b\n]*(?:\x07|\x1b\\)?|[()][AB012])|[^\P{Cc}\t\n]/gu, "");
@@ -170,7 +187,7 @@ async function readLog(agentDir: string, lines: number): Promise<{ stdout: strin
     return await withPinnedDirectory(agentDir, false, async dir => {
       const { text, truncated } = await readBoundedRegularFile(join(dir, "agent.log"), MAX_LOG_BYTES, true);
       const firstBreak = truncated ? text.indexOf("\n") : -1;
-      const content = cleanOutput(firstBreak < 0 ? text : text.slice(firstBreak + 1));
+      const content = cleanBrokerOutput(firstBreak < 0 ? text : text.slice(firstBreak + 1));
       const output = content.trim() ? tailLines(content, lines) : "agent.log is empty";
       return {
         stdout: output.endsWith("\n") ? output : `${output}\n`,
@@ -201,24 +218,17 @@ export async function handleLookRequest(ctx: ReadBrokerContext, deps: SpawnServe
       if (!requester.ok) return requester.result;
       const { agent, error } = await resolveReadBrokerTarget(requester, target);
       if (!agent) return brokerFail(error ?? `Agent not found: ${target}`);
-      const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
-      const legacyCoordinator = agent.meta.worktree === false && agent.meta.agentType === REPO_COORDINATOR_TYPE &&
-        isValidPeerSenderIdSegment(agent.id);
-      if (agent.archived || (!isValidAgentId(agent.id) && !legacyCoordinator) || (agent.storageDir && agent.storageDir !== agentDir)) {
-        return brokerFail("Error: cannot verify the resolved agent directory");
-      }
+      const agentDir = brokerAgentDirectory(agent);
+      if (!agentDir) return brokerFail("Error: cannot verify the resolved agent directory");
       const source = createHash("sha256").update(JSON.stringify([agent.repoPath, agent.id, agent.meta.created_epoch])).digest("hex");
       if (request.source !== undefined && source !== request.source) return brokerFail("Error: the look address now resolves to a different agent");
       const repoId = await readBrokerRepoId(agent.repoPath).catch(() => null);
-      const rawSession = repoId && runtimeNames.tmuxSessionName(repoId, agent.id);
-      const session = legacyCoordinator ? rawSession?.replaceAll(".", "_") : rawSession;
-      const recorded = agent.meta.tmux_session === session || (legacyCoordinator && agent.meta.tmux_session === rawSession);
       signal.throwIfAborted();
-      return { agentDir, source, session: recorded && session && isValidTmuxSession(session) ? session : null };
+      return { agentDir, source, session: brokerTmuxSession(agent, repoId) };
     });
     if (!("agentDir" in selected)) return selected;
     const { agentDir, source, session } = selected;
-    const capture = session ? await captureOutput(session, agentDir, lines, deps.transferSignal) : null;
+    const capture = session ? await captureBrokerAgentPane(session, agentDir, lines, deps.transferSignal) : null;
     const { stdout, stderr } = capture === null ? await readLog(agentDir, lines) : { stdout: capture, stderr: "" };
     return { ok: true, exitCode: 0, stdout: follow ? JSON.stringify({ source, output: stdout }) : stdout, stderr };
   } catch (err) {

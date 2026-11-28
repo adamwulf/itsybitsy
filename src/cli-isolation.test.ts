@@ -1064,14 +1064,14 @@ describe("CLI routing cannot reach a live agent", () => {
       const run = () => cli.run(args, { cwd: caller.sessionCwd, sandboxed, stdin: "{}", expectViolations: true });
       const brokeredList = sandboxed && (args[0] === "list" || args[0] === "ls");
       const brokeredLook = sandboxed && args[0] === "look";
-      if (brokeredLook) {
-        await Bun.write(join(peer.agentDir, "agent.log"), "fixture look output\n");
-        setUserHome(cli.home);
-      }
-      const result = await (brokeredList || brokeredLook ? withFixtureWatchdog(caller, fakeWatchdogDeps(calls, repo), run) : run())
-        .finally(() => { if (brokeredLook) resetUserHome(); });
+      const brokeredView = sandboxed && ["info", "agents", "tree", "questions", "q", "state"].includes(args[0]!) && !args.includes("--cleanup");
+      if (brokeredLook) await Bun.write(join(peer.agentDir, "agent.log"), "fixture look output\n");
+      if (brokeredLook || brokeredView) setUserHome(cli.home);
+      const result = await (brokeredList || brokeredLook || brokeredView ? withFixtureWatchdog(caller, fakeWatchdogDeps(calls, repo), run) : run())
+        .finally(() => { if (brokeredLook || brokeredView) resetUserHome(); });
       if (brokeredList) expect(calls.map(call => call.op)).toEqual(["listAgents"]);
       if (brokeredLook) expect(result).toMatchObject({ exitCode: 0, stdout: "fixture look output\n", violations: [] });
+      if (brokeredView) expect(result).toMatchObject({ exitCode: 0, violations: [] });
       expect(await snapshot(live.root)).toEqual(liveBefore);
       expect(result.context.home).toBe(cli.home);
     });

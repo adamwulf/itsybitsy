@@ -1,13 +1,15 @@
 import { realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { verifyMetaAgainstSealStrict } from "./agent-seal";
-import { readAgentMeta, readBrokerTargetAgents, type BrokerLookupBudget, type RepoReadInput } from "./agents";
+import { readAgentMeta, readBrokerTargetAgents, type Agent, type BrokerLookupBudget, type RepoReadInput } from "./agents";
+import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
 import { readRegistryStrict } from "./registry";
 import { isRepoId } from "./repo-id";
 import { resolveAgentTarget } from "./resolve-target";
 import * as runtimeNames from "./runtime-names";
-import { brokerFail, verifyBrokerRequester, type SpawnServerDeps } from "./spawn-broker";
+import { brokerFail, verifyBrokerRequester, type ReadBrokerOp, type SpawnServerDeps } from "./spawn-broker";
+import { isValidAgentId, isValidPeerSenderIdSegment, isValidTmuxSession } from "./validation";
 
 export interface ReadBrokerContext {
   agentId: string;
@@ -24,6 +26,26 @@ const MAX_METADATA_BYTES = 32 * 1024 * 1024;
 
 export function validBrokerAddress(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\p{Cc}\p{Cf}]/u.test(value);
+}
+
+function legacyCoordinatorId(agent: Agent): boolean {
+  return agent.meta.worktree === false && agent.meta.agentType === REPO_COORDINATOR_TYPE &&
+    isValidPeerSenderIdSegment(agent.id);
+}
+
+export function brokerAgentDirectory(agent: Agent): string | null {
+  const dir = runtimeNames.agentDir(agent.repoPath, agent.id);
+  return !agent.archived && (isValidAgentId(agent.id) || legacyCoordinatorId(agent)) &&
+    (!agent.storageDir || agent.storageDir === dir) ? dir : null;
+}
+
+export function brokerTmuxSession(agent: Agent, repoId: string | null): string | null {
+  if (!repoId) return null;
+  const expected = runtimeNames.tmuxSessionName(repoId, agent.id);
+  const legacy = legacyCoordinatorId(agent);
+  const session = legacy ? expected.replaceAll(".", "_") : expected;
+  const recorded = agent.meta.tmux_session === session || (legacy && agent.meta.tmux_session === expected);
+  return recorded && isValidTmuxSession(session) ? session : null;
 }
 
 /** Resolve aliases from the trusted registry once. Every runtime component
@@ -89,7 +111,7 @@ export async function withReadBrokerLookup<T>(lifetime: AbortSignal | undefined,
   finally { signal.removeEventListener("abort", stop); }
 }
 
-export async function verifyReadBrokerContext(ctx: ReadBrokerContext, command: "look", deps: SpawnServerDeps, signal: AbortSignal) {
+export async function verifyReadBrokerContext(ctx: ReadBrokerContext, command: "look" | ReadBrokerOp, deps: SpawnServerDeps, signal: AbortSignal) {
   const repos = await registeredRepos(signal);
   const repoPath = await realpath(ctx.repoPath);
   if (!repos.some(repo => repo.path === repoPath)) {
@@ -104,7 +126,7 @@ export async function verifyReadBrokerContext(ctx: ReadBrokerContext, command: "
   budget.check();
   if (!requester.ok) return requester;
   if (!requester.meta.worktree) return { ok: false as const, result: brokerFail(`Error: watchdog ${command} requests require a worktree agent`) };
-  const readTargets = (inputs: RepoReadInput[]) => readBrokerTargetAgents(inputs, budget);
+  const readTargets = (inputs: RepoReadInput[], includeArchived = false) => readBrokerTargetAgents(inputs, budget, includeArchived);
   return { ok: true as const, repoPath, agentDir, repos, readTargets, budget };
 }
 

@@ -5,9 +5,13 @@ Runs scripts/tty-stall-check.ts on a fresh pty, its controlling terminal (so
 pty normally, stops for --stall seconds, then reads again. Prints what the
 renderer measured (how late its 1 s timer ran, the writer's watch.log lines)
 and what came through the pty (when the full redraw arrived after the stall).
---stall 0 is the throughput run: the reader never stops. In --mode writer it
-exits 1 when the timer ran more than 50 ms late, when a --stall 0 run saw a
-stall, or when the full redraw or the final frame never arrived.
+--stall 0 is the throughput run: the reader never stops. A stall that lasts
+past the end of the run (say --stop-at 4 --stall 5 --duration 6) checks the
+exit instead: the 1 s exit wait runs out and the restores wait for the
+reader. In --mode writer it exits 1 when the timer ran more than 50 ms late,
+when a --stall 0 run saw a stall, when the restore marker (a control write
+after the exit wait) never arrived, or when the full redraw or the final
+frame never arrived.
 
     python3 -I scripts/tty-stall-check.py [--stall 10] [--stop-at 3]
         [--duration 16] [--mode writer|stdout]
@@ -31,6 +35,8 @@ import time
 
 ROWS, COLS = 50, 100
 CLEAR = b"\x1b[2J\x1b[H"
+# Must match RESTORE_MARKER in tty-stall-check.ts.
+RESTORE_MARKER = b"[tty-stall-check restore marker]"
 # Writer mode fails when the renderer's 1 s timer runs later than this.
 MAX_LATE_MS = 50
 
@@ -96,8 +102,24 @@ def main() -> int:
     for event in results["events"]:
         print(f"  renderer +{event['t'] / 1000:.2f} s: {event['event']}")
 
-    received = sum(len(data) for _, data in chunks)
+    stream = b"".join(data for _, data in chunks)
+    starts = []  # (offset in stream, arrival time) of each chunk
+    offset = 0
+    for t, data in chunks:
+        starts.append((offset, t))
+        offset += len(data)
+
+    def arrival(at: int) -> float:
+        """When the byte at stream offset `at` came through the pty."""
+        return max(t for start, t in starts if start <= at)
+
+    received = len(stream)
     print(f"pty: {received} bytes received ({received / 1024 / max(total, 0.001):.1f} KB/s over the run)")
+    marker = stream.find(RESTORE_MARKER)
+    if marker >= 0:
+        print(f"restore marker (a control write after the exit wait) arrived at +{arrival(marker):.2f} s")
+    else:
+        print("restore marker: MISSING")
     if results["mode"] == "writer":
         if results["maxLateMs"] > MAX_LATE_MS:
             print(f"FAIL: the 1 s timer ran {results['maxLateMs']} ms late (limit {MAX_LATE_MS} ms)")
@@ -105,35 +127,37 @@ def main() -> int:
         if resumed_at is None and any("stopped reading" in event["event"] for event in results["events"]):
             print("FAIL: the writer saw a stall while the reader kept reading")
             return 1
+        if marker < 0:
+            print("FAIL: the restore marker never reached the terminal")
+            return 1
     if resumed_at is None:
         return 0
 
     print(f"reader stopped at +{stopped_at:.2f} s, read again at +{resumed_at:.2f} s")
-    before = sum(len(data) for t, data in chunks if t < resumed_at)
-    print(f"pty: {before} bytes before the reader resumed, {received - before} after")
-    after = b"".join(data for t, data in chunks if t >= resumed_at)
+    resume_offset = next((start for start, t in starts if t >= resumed_at), received)
+    print(f"pty: {resume_offset} bytes before the reader resumed, {received - resume_offset} after")
+    after = stream[resume_offset:]
     final = re.search(rb"FINAL frame=(\d+)", after)
     if results["mode"] == "stdout":
         # The blocking path never drops a frame, so there is no redraw to look for.
         print(f"final frame on screen: {final.group(1).decode() if final else 'MISSING'} of {results['frames']}")
         return 0 if final else 1
+    if any(event["event"].startswith("terminal: still not reading after the exit wait") for event in results["events"]):
+        # The renderer finished while the reader was stopped: the exit wait ran
+        # out, frames were dropped, and the restores waited for the reader.
+        if marker < resume_offset:
+            print("FAIL: the exit wait ran out, but the restore marker arrived before the reader resumed")
+            return 1
+        print(f"exit: the wait ran out, so the restores blocked until the reader resumed; "
+              f"the renderer exited at +{total:.2f} s, {(total - resumed_at) * 1000:.0f} ms after it")
+        return 0
     clear = after.find(CLEAR)
     if clear < 0:
         print("FAIL: no full redraw (clear screen) after the reader resumed")
         return 1
-    # When the bytes holding the full redraw arrived.
-    offset = 0
-    redraw_at = None
-    for t, data in chunks:
-        if t < resumed_at:
-            continue
-        if offset + len(data) > clear:
-            redraw_at = t
-            break
-        offset += len(data)
+    redraw_at = arrival(resume_offset + clear)
     frame = re.search(rb"frame=(\d+)", after[clear:])
-    stale = len(after[:clear])
-    print(f"catch-up: {stale} stale bytes drained, then the full redraw arrived "
+    print(f"catch-up: {clear} stale bytes drained, then the full redraw arrived "
           f"{(redraw_at - resumed_at) * 1000:.0f} ms after the reader resumed, showing frame {frame.group(1).decode() if frame else '?'}")
     print(f"final frame on screen: {final.group(1).decode() if final else 'MISSING'} of {results['frames']}")
     return 0 if final else 1

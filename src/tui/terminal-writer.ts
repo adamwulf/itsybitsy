@@ -1,5 +1,6 @@
 /**
- * `ib watch`'s terminal output, written without ever blocking (SPEC §8.16).
+ * `ib watch`'s terminal output, written without blocking until the exit
+ * (SPEC §8.16).
  *
  * In Bun, `process.stdout.write` on a TTY blocks the whole JS event loop once
  * the pty buffer is full. A terminal that stops reading (Ghostty while the
@@ -9,16 +10,17 @@
  * blocks the same way.
  *
  * So the dashboard writes to its own fd on `/dev/tty`, opened `O_NONBLOCK`.
- * fd 1 is left alone: its open file description is shared with the user's
- * shell, and `O_NONBLOCK` set there would outlive `ib watch` and break the
- * shell. Without a usable `/dev/tty` (stdout not a TTY, no controlling
- * terminal: tests, pipes) the output falls back to `process.stdout.write`.
+ * fd 1 is never made non-blocking: its open file description is shared with
+ * the user's shell, and `O_NONBLOCK` set there would outlive `ib watch` and
+ * break the shell. Without a usable `/dev/tty` (stdout not a TTY, no
+ * controlling terminal: tests, pipes) the output falls back to
+ * `process.stdout.write`.
  *
  * The writer:
- * - never blocks: a write the terminal cannot take now (EAGAIN, or a partial
- *   write) leaves its exact unwritten bytes queued, in order, and a retry is
- *   scheduled. Bytes are only ever trimmed off the head of the queue, so an
- *   escape sequence is never cut or reordered.
+ * - never blocks while ib watch runs: a write the terminal cannot take now
+ *   (EAGAIN, or a partial write) leaves its exact unwritten bytes queued, in
+ *   order, and a retry is scheduled. Bytes are only ever trimmed off the head
+ *   of the queue, so an escape sequence is never cut or reordered.
  * - retries on the next event-loop turn while the terminal is taking bytes
  *   (it took some in the last SPIN_MS), and on a timer once it is not. A
  *   macOS pty takes at most 1 KB per write(2), and with output processing
@@ -35,9 +37,17 @@
  *   step with the screen.
  * - logs one watch.log line when a stall starts and one when it ends, with
  *   its length and the frames dropped. Single EAGAINs are not logged.
- * - on exit, beginShutdown() waits a bounded time for what is pending, and
- *   every later write (the restore sequences) waits for the terminal within
- *   that same deadline, so a stuck terminal cannot hang the exit.
+ * - on exit, beginShutdown() waits up to EXIT_FLUSH_MS for what is pending.
+ *   If the terminal still has not taken it, the queued frames are dropped
+ *   (the one write the terminal already took part of is finished, so no
+ *   sequence is cut) and the control writes, then every later write, go out
+ *   with a blocking write on fd 1: the exit waits for the terminal, as it
+ *   did before. A lost restore is worse than a slow exit. The Kitty keyboard
+ *   flags are a stack, so a lost pop leaves an entry pushed, the next
+ *   `ib watch` pops only its own, and the shell then gets Ctrl-C as
+ *   `\x1b[99;5u`. fd 1 is still blocking, and the pty keeps the order of
+ *   writes across its fds, so these bytes land after what the `/dev/tty` fd
+ *   wrote. A closed terminal fails such a write at once (EIO).
  */
 
 import { constants, openSync, writeSync } from "node:fs";
@@ -54,7 +64,7 @@ export const STALLED_RETRY_MS = 100;
 export const STALL_AFTER_MS = 500;
 /** A queue over this many bytes is a stall at once, however young. */
 export const MAX_BACKLOG_BYTES = 1024 * 1024;
-/** The exit paths' total wait for the terminal to take what is pending. */
+/** The exit's non-blocking wait for the terminal; after it, writes block. */
 export const EXIT_FLUSH_MS = 1000;
 /** Poll step of that wait, after an attempt the terminal took nothing more of. */
 const EXIT_POLL_MS = 1;
@@ -67,9 +77,11 @@ export interface TerminalOutput {
   /** Mode changes, the title, restore sequences. Never dropped. */
   writeControl(data: string): void;
   /**
-   * Start the exit: wait up to `maxWaitMs` for what is pending. From then on
-   * each write also waits for the terminal to take it, within the same
-   * deadline. Idempotent: a second call keeps the first deadline.
+   * Start the exit: wait up to `maxWaitMs` for what is pending, writing
+   * without blocking. Each later write waits within the same deadline. Once
+   * it has passed with bytes still pending, queued frames are dropped and
+   * control writes block until the terminal takes them. Idempotent: a second
+   * call keeps the first deadline.
    */
   beginShutdown(maxWaitMs?: number): void;
   /** Called when a stall that dropped frames has drained. */
@@ -89,12 +101,20 @@ export class StdoutTerminalOutput implements TerminalOutput {
 export interface NonBlockingWriterDeps {
   /** Write some of `bytes` now and return how many were taken. Throws an `EAGAIN` error when none can be. */
   write(bytes: Uint8Array): number;
+  /** The exit's last resort: a blocking write to the same terminal (fd 1). Returns how many were taken. */
+  writeBlocking(bytes: Uint8Array): number;
   now(): number;
   /** Run `fn` after `ms` (0: on the next event-loop turn). Returns a cancel function. */
   schedule(fn: () => void, ms: number): () => void;
-  /** Synchronous sleep, used only by the bounded exit wait. */
+  /** Synchronous sleep, used only on the exit path. */
   sleepSync(ms: number): void;
   log(line: string): void;
+}
+
+interface QueuedWrite {
+  bytes: Uint8Array;
+  /** A control write is never dropped; a frame may be. */
+  control: boolean;
 }
 
 function errorCode(err: unknown): string {
@@ -119,9 +139,11 @@ function size(bytes: number): string {
 
 export class NonBlockingTerminalWriter implements TerminalOutput {
   readonly kind = "tty";
-  /** Accepted bytes the terminal has not taken yet, oldest first. Only the head is ever trimmed. */
-  private queue: Uint8Array[] = [];
+  /** Accepted writes the terminal has not taken yet, oldest first. Only the head is ever trimmed. */
+  private queue: QueuedWrite[] = [];
   private queuedBytes = 0;
+  /** The terminal has taken part of the head write: it must be finished, never dropped. */
+  private headStarted = false;
   /** When a write first left bytes unwritten since the queue was last empty; null while it is empty. */
   private backlogSince: number | null = null;
   private stalled = false;
@@ -131,7 +153,8 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
   private lastProgressAt = -Infinity;
   private cancelRetry: (() => void) | null = null;
   private shutdownDeadline: number | null = null;
-  private shutdownGaveUp = false;
+  /** The exit's non-blocking wait ran out: writes now block (see the file comment). */
+  private blockingExit = false;
   private failed = false;
   private redrawHandler: (() => void) | null = null;
 
@@ -147,17 +170,18 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
 
   writeFrame(data: string): void {
     if (this.failed) return;
-    if (this.stalled) {
+    // After the exit wait ran out, the screen is about to be cleared: no frame is worth blocking for.
+    if (this.stalled || this.blockingExit) {
       this.droppedWrites += 1;
       this.droppedBytes += Buffer.byteLength(data, "utf8");
       return;
     }
-    this.enqueue(data);
+    this.enqueue(data, false);
   }
 
   writeControl(data: string): void {
     if (this.failed) return;
-    this.enqueue(data);
+    this.enqueue(data, true);
   }
 
   beginShutdown(maxWaitMs = EXIT_FLUSH_MS): void {
@@ -165,26 +189,27 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
     this.flush(true);
   }
 
-  private enqueue(data: string): void {
+  private enqueue(data: string, control: boolean): void {
     const bytes = Buffer.from(data, "utf8");
     if (bytes.length === 0) return;
-    this.queue.push(bytes);
+    this.queue.push({ bytes, control });
     this.queuedBytes += bytes.length;
     this.flush(this.shutdownDeadline !== null);
   }
 
-  /** Write what the terminal takes now; during shutdown, keep trying until the deadline. */
+  /** Write what the terminal takes now; during shutdown, keep trying until the deadline, then block. */
   private flush(waitForDeadline: boolean): void {
+    if (this.blockingExit) {
+      this.writeAllBlocking();
+      return;
+    }
     this.writeAvailable();
     if (waitForDeadline && this.shutdownDeadline !== null) {
       while (this.queue.length > 0 && !this.failed) {
         const left = this.shutdownDeadline - this.deps.now();
         if (left <= 0) {
-          if (!this.shutdownGaveUp) {
-            this.shutdownGaveUp = true;
-            this.deps.log(`terminal: exit flush gave up with ${size(this.queuedBytes)} unwritten; the terminal is not reading`);
-          }
-          break;
+          this.startBlockingExit();
+          return;
         }
         this.deps.sleepSync(Math.min(EXIT_POLL_MS, left));
         this.writeAvailable();
@@ -200,18 +225,76 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
       const head = this.queue[0]!;
       let written: number;
       try {
-        written = this.deps.write(head);
+        written = this.deps.write(head.bytes);
       } catch (err) {
         if (!isWouldBlock(err)) this.fail(err);
         break;
       }
       if (written <= 0) break;
       progressed = true;
-      this.queuedBytes -= written;
-      if (written >= head.length) this.queue.shift();
-      else this.queue[0] = head.subarray(written);
+      this.takeFromHead(written);
     }
     if (progressed) this.lastProgressAt = this.deps.now();
+  }
+
+  /** The terminal took `written` bytes of the head write. */
+  private takeFromHead(written: number): void {
+    const head = this.queue[0]!;
+    this.queuedBytes -= written;
+    if (written >= head.bytes.length) {
+      this.queue.shift();
+      this.headStarted = false;
+    } else {
+      head.bytes = head.bytes.subarray(written);
+      this.headStarted = true;
+    }
+  }
+
+  /**
+   * The exit wait ran out with bytes pending. Drop the queued frames (but
+   * finish the head if the terminal took part of it) and write the rest,
+   * blocking until the terminal takes it.
+   */
+  private startBlockingExit(): void {
+    this.blockingExit = true;
+    this.cancelPendingRetry();
+    let framesDropped = 0;
+    this.queue = this.queue.filter((entry, index) => {
+      if (entry.control || (index === 0 && this.headStarted)) return true;
+      framesDropped += entry.bytes.length;
+      return false;
+    });
+    this.queuedBytes -= framesDropped;
+    const startedAt = this.deps.now();
+    this.deps.log(
+      `terminal: still not reading after the exit wait; dropped ${size(framesDropped)} of queued frames, now blocking until it takes the remaining ${size(this.queuedBytes)}, the restores among them`,
+    );
+    this.writeAllBlocking();
+    if (!this.failed) this.deps.log(`terminal: took the restores after ${seconds(this.deps.now() - startedAt)} more`);
+  }
+
+  /** Write the whole queue with blocking writes. A closed terminal fails at once. */
+  private writeAllBlocking(): void {
+    while (this.queue.length > 0 && !this.failed) {
+      let written: number;
+      try {
+        written = this.deps.writeBlocking(this.queue[0]!.bytes);
+      } catch (err) {
+        // fd 1 shares its file description with the parent; should someone have made it non-blocking, keep waiting.
+        if (isWouldBlock(err)) {
+          this.deps.sleepSync(EXIT_POLL_MS);
+          continue;
+        }
+        this.fail(err);
+        return;
+      }
+      if (written > 0) this.takeFromHead(written);
+      else this.deps.sleepSync(EXIT_POLL_MS);
+    }
+    this.backlogSince = null;
+    this.stalled = false;
+    this.droppedWrites = 0;
+    this.droppedBytes = 0;
   }
 
   /** After a write attempt: end or declare a stall, and keep a retry pending while bytes remain. */
@@ -262,8 +345,9 @@ export class NonBlockingTerminalWriter implements TerminalOutput {
     this.failed = true;
     this.queue = [];
     this.queuedBytes = 0;
+    this.headStarted = false;
     this.cancelPendingRetry();
-    this.deps.log(`terminal: writing to /dev/tty failed (${errorCode(err)}); ib watch stops drawing`);
+    this.deps.log(`terminal: writing to the terminal failed (${errorCode(err)}); ib watch stops drawing`);
   }
 }
 
@@ -305,6 +389,8 @@ export function openTerminalOutput(overrides: Partial<OpenTerminalOutputDeps> = 
   deps.log("terminal: drawing through /dev/tty without blocking");
   return new NonBlockingTerminalWriter({
     write: (bytes) => deps.writeFd(fd, bytes),
+    // fd 1 itself, not process.stdout, which keeps a buffer of its own.
+    writeBlocking: (bytes) => deps.writeFd(1, bytes),
     now: () => Date.now(),
     // A retry must not keep a finished process alive, hence unref.
     schedule: (fn, ms) => {

@@ -31,6 +31,14 @@ export class FakeTty {
   /** Called after each exit-wait sleep (a test can make the reader resume). */
   onSleep: (() => void) | null = null;
   error: Error | null = null;
+  /** Bytes the exit's blocking writes (fd 1) delivered, in order; they are in `received` too. */
+  blocking: Buffer[] = [];
+  /** How long each blocking write waits for the reader. */
+  blockingWaitMs = 0;
+  /** The next this-many blocking writes throw EAGAIN (fd 1 made non-blocking by someone else). */
+  blockingEagains = 0;
+  /** A blocking write throws this (a closed terminal: EIO). */
+  blockingError: Error | null = null;
   private timers: { at: number; fn: () => void; id: number }[] = [];
   private nextId = 1;
 
@@ -43,6 +51,18 @@ export class FakeTty {
       this.room -= n;
       this.received.push(Buffer.from(bytes.subarray(0, n)));
       return n;
+    },
+    writeBlocking: (bytes) => {
+      if (this.blockingError) throw this.blockingError;
+      if (this.blockingEagains > 0) {
+        this.blockingEagains -= 1;
+        throw eagain();
+      }
+      this.now += this.blockingWaitMs;
+      const copy = Buffer.from(bytes);
+      this.received.push(copy);
+      this.blocking.push(copy);
+      return bytes.length;
     },
     now: () => this.now,
     schedule: (fn, ms) => {
@@ -62,6 +82,11 @@ export class FakeTty {
   /** Everything the terminal took, decoded. */
   get text(): string {
     return Buffer.concat(this.received).toString("utf8");
+  }
+
+  /** What the blocking writes delivered, decoded. */
+  get blockingText(): string {
+    return Buffer.concat(this.blocking).toString("utf8");
   }
 
   get pendingTimers(): number {

@@ -28,6 +28,8 @@ const durationMs = Number(arg("duration-ms", "16000"));
 const intervalMs = Number(arg("interval-ms", "100"));
 const lineCount = Number(arg("lines", "40"));
 if (!resultsPath) throw new Error("--results <path> is required");
+/** Written as a control write after the exit wait; tty-stall-check.py looks for it. */
+const RESTORE_MARKER = "[tty-stall-check restore marker]";
 
 const t0 = performance.now();
 const elapsed = (): number => Math.round(performance.now() - t0);
@@ -90,6 +92,9 @@ setTimeout(() => {
   process.nextTick(() => {
     const flushStart = performance.now();
     output.beginShutdown();
+    // Stands in for the restore sequences: it must reach the terminal even
+    // when the exit wait runs out (then it blocks until the reader is back).
+    output.writeControl(`\r\n${RESTORE_MARKER}\r\n`);
     const exitFlushMs = Math.round(performance.now() - flushStart);
     const cpu = process.cpuUsage();
     const results = {

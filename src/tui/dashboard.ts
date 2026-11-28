@@ -5006,8 +5006,9 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     // below and orphan the coordinator. Ignore it; bounce.sh stops at its
     // countdown, and SIGTERM still ends a stuck shutdown.
     process.on("SIGINT", () => {});
-    // stopTerminal() began the output's bounded exit wait, so these reach a
-    // reading terminal before the exit, and a stuck one cannot hang it.
+    // stopTerminal() began the output's exit (SPEC §8.16), so these are not
+    // lost: after a 1 s non-blocking wait they block until the terminal
+    // takes them.
     dashboard.setTerminalTitle("");
     terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[2J\x1b[H");
     terminalOutput.writeControl("Quitting ib watch…\n");
@@ -5130,7 +5131,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
   // Re-assert on exit in case anything inside the session re-enabled mouse mode.
   // The terminal-cleanup exit listener runs first (registered earlier), so
-  // the output is already in its bounded exit wait.
+  // the output has already begun its exit and this write is not lost.
   process.on("exit", () => {
     setWatchRunning(false);
     terminalOutput.writeControl("\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");

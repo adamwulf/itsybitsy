@@ -15,9 +15,10 @@
  * Screen writes (write, cursor moves, cursor visibility, clears) are frames:
  * a stalled terminal drops them and gets one full redraw later. Mode changes,
  * the title and everything stop() writes are control writes and never
- * dropped. stop() first lets the output flush what is pending (bounded), and
- * also shows the cursor: TUI.stop()'s own showCursor() is a frame write that
- * a stall may have dropped.
+ * dropped. stop() first starts the output's exit (beginShutdown: up to 1 s
+ * of non-blocking writes, then blocking ones, so the restores below are never
+ * lost), and also shows the cursor: TUI.stop()'s own showCursor() is a frame
+ * write that a stall may have dropped.
  */
 
 import { setKittyProtocolActive, StdinBuffer, type Terminal } from "@mariozechner/pi-tui";
@@ -126,7 +127,8 @@ export class WatchTerminal implements Terminal {
   }
 
   stop(): void {
-    // Everything pending first (bounded wait), then the restore sequences.
+    // Everything pending first (a bounded wait; then queued frames are
+    // dropped and writes block), then the restore sequences.
     this.output.beginShutdown();
     this.output.writeControl("\x1b[?2004l");
     if (this.kittyActive) {

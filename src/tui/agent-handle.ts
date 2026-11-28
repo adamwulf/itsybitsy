@@ -302,7 +302,14 @@ export function worktreeDiff(
 function remoteAgentCapabilities(row: RemoteAgentEntry): ReadonlySet<Capability> {
   const actions: Capability[] = row.remote.agentType === REPO_COORDINATOR_TYPE
     ? []
-    : ["merge", "retire", "pause", "resume", "permissions", "diff"];
+    : [
+      "merge",
+      "retire",
+      "pause",
+      "resume",
+      "permissions",
+      "diff",
+    ];
   return new Set([...REMOTE_ROW_CAPABILITIES, "scroll", "questions", "send", "terminal", "mark", "clear-errors", "kill-orphans", ...actions]);
 }
 

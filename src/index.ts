@@ -509,7 +509,7 @@ const COMMAND_HELP: Record<string, string> = {
     "  Show an agent's live tmux pane contents.\n" +
     "  --lines N       Capture the last N lines (default 100)\n" +
     "  --all           Capture up to 10000 lines\n" +
-    "  --follow        Attach to the agent's tmux session (Ctrl+b d to detach)",
+    "  --follow        Follow output read-only (Ctrl+b d for tmux, Ctrl+C for watchdog snapshots)",
   status:
     "Usage: ib status [<agent-id>]\n" +
     "  Show an agent's git log and working-tree status. With no id, infers the\n" +
@@ -1858,13 +1858,26 @@ export async function main() {
       break;
     }
     case "look": {
-      const repos = await listRepos();
-      const agent = await requireAgent(args[1], repos);
+      const target = args[1];
+      if (!target) {
+        console.error("Usage: ib <command> <agent-id>");
+        process.exit(1);
+      }
       const hasAll = args.includes("--all");
       const hasFollow = args.includes("--follow");
       const linesIdx = args.indexOf("--lines");
       const lines = hasAll ? 10000 : linesIdx !== -1 ? parseInt(args[linesIdx + 1]!, 10) || 100 : 100;
 
+      const { routeLookThroughWatchdog } = await import("./look-broker");
+      const routed = await routeLookThroughWatchdog({ target, lines, follow: hasFollow });
+      if (routed) {
+        if (routed.stderr) console.error(routed.stderr);
+        if (routed.stdout) process.stdout.write(routed.stdout);
+        if (routed.exitCode !== 0) process.exit(routed.exitCode);
+        break;
+      }
+
+      const agent = await requireAgent(target, await listRepos());
       const tmuxSession = agent.meta.tmux_session;
 
       if (hasFollow) {

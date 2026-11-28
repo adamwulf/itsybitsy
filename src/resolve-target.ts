@@ -8,7 +8,8 @@ import { readConnectedPeers } from "./peers/remote-agents";
 import { cleanPeerName } from "./peers/store";
 import type { SendTarget } from "./peers/send-frame";
 import { hasLivePeerWatcher } from "./peers/endpoint-lock";
-import type { Agent, AgentReadError } from "./agents";
+import type { Agent, AgentReadError, readBrokerTargetAgents } from "./agents";
+import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { repoDisplayName, resolveRepo, repoResolutionError, type RepoEntry } from "./registry";
 import { normalizeTeamName, getTeam } from "./teams";
 
@@ -101,16 +102,33 @@ export async function resolveAgentTarget(
   purpose: "send" | "agent" | "rehire" | "lifecycle" = "agent",
   inboundPeer = false,
   requirePeerVisibility = false,
+  readTargets?: typeof readBrokerTargetAgents,
 ): Promise<TargetResult> {
   const { readAgentsOfRepos } = await import("./agents");
   const { checkCoordinatorExists } = await import("./coordinator");
   async function readAgents(scope: RepoEntry[] = repos) {
-    const { agents, errors } = await readAgentsOfRepos(scope.map((r) => ({
+    const inputs = scope.map((r) => ({
       path: r.path, name: repoDisplayName(r), registryName: r.name,
-    })), purpose === "rehire");
+    }));
+    const { agents, errors } = await (readTargets ? readTargets(inputs) : readAgentsOfRepos(inputs, purpose === "rehire"));
     // The ownership gate and the action must refer to the same directory.
     return { agents: agents.filter((a) => a.archived || !a.storageDir ||
       basename(a.storageDir) === a.id), errors };
+  }
+
+  async function resolveCoordinator(repo: RepoEntry, name: string): Promise<TargetResult> {
+    if (readTargets) {
+      const { agents } = await readAgents([repo]);
+      const agent = agents.find(a => a.meta.agentType === REPO_COORDINATOR_TYPE);
+      if (agent) return local(agent);
+    } else {
+      const coord = await checkCoordinatorExists(repo.path);
+      if (coord.exists && coord.isCoordinator) {
+        const { agents } = await readAgents([repo]);
+        return { agent: agents.find(a => a.id === coord.agentId) ?? null, isSystemCoordinator: false };
+      }
+    }
+    return failure(`Error: no coordinator found for repo ${name}`);
   }
 
   function matchesInRepo(name: string, agents: Agent[]): Agent[] {
@@ -149,13 +167,7 @@ export async function resolveAgentTarget(
     if (!ownRepo) {
       return { agent: null, isSystemCoordinator: false, error: "Error: @coordinator requires running from within a repo" };
     }
-    const coordResult = await checkCoordinatorExists(ownRepo.path);
-    if (coordResult.exists && coordResult.isCoordinator) {
-      const { agents } = await readAgents([ownRepo]);
-      const coordinator = agents.find((a) => a.id === coordResult.agentId);
-      return { agent: coordinator || null, isSystemCoordinator: false };
-    }
-    return { agent: null, isSystemCoordinator: false, error: `Error: no coordinator found for repo ${repoDisplayName(ownRepo)}` };
+    return resolveCoordinator(ownRepo, repoDisplayName(ownRepo));
   }
 
   // @<repo-name> → that repo's coordinator
@@ -211,13 +223,7 @@ export async function resolveAgentTarget(
     }
 
     // @<repo> → that repo's coordinator
-    const coordResult = await checkCoordinatorExists(repo.path);
-    if (coordResult.exists && coordResult.isCoordinator) {
-      const { agents } = await readAgents([repo]);
-      const coordinator = agents.find((a) => a.id === coordResult.agentId);
-      return { agent: coordinator || null, isSystemCoordinator: false };
-    }
-    return { agent: null, isSystemCoordinator: false, error: `Error: no coordinator found for repo ${repoName}` };
+    return resolveCoordinator(repo, repoName);
   }
 
   const parts = target.split("/");

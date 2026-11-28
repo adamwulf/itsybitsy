@@ -1768,7 +1768,7 @@ export function resetPerAgentDrain(): void {
  * directory and this — unsandboxed — watchdog performs the spawn. The same
  * queue carries the lifecycle commands a sandboxed agent cannot run itself
  * (lifecycle-broker.ts), its `ib ask` questions (ask-broker.ts) and its
- * `ib send` messages (send-broker.ts), plus agent listings (list-broker.ts).
+ * `ib send` messages (send-broker.ts), plus `ib list` and `ib look` reads.
  * `process` handles every kind. `setup` makes
  * the queue directories and returns the request directory to watch (null = no
  * watch); `process` handles whatever is queued. Both are lazy imports for the

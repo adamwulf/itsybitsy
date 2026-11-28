@@ -897,14 +897,10 @@ describe("send broker", () => {
         if (!wins && String(to).endsWith(".claimed")) { entered.resolve(); await release.promise; }
         return renameFile(from, to);
       });
-      const file = Bun.file.bind(Bun);
-      const readSpy = spyOn(Bun, "file").mockImplementation((path: string | URL | ArrayBufferLike | Uint8Array<ArrayBuffer> | number, options?: Parameters<typeof Bun.file>[1]) => {
-        const handle: Bun.BunFile = Reflect.apply(file, Bun, [path, options]);
-        if (wins && String(path).startsWith(spawnRequestDir(agentDir) + "/")) {
-          const read = handle.text.bind(handle);
-          handle.text = async () => { const text = await read(); entered.resolve(); await release.promise; return text; };
-        }
-        return handle;
+      const removeFile = fs.rm;
+      const removeSpy = spyOn(fs, "rm").mockImplementation(async (path, options) => {
+        if (wins && String(path).endsWith(".claimed")) { entered.resolve(); await release.promise; }
+        return removeFile(path, options);
       });
       let work: Promise<number> | undefined;
       try {
@@ -929,7 +925,7 @@ describe("send broker", () => {
         release.resolve();
         await work;
         renameSpy.mockRestore();
-        readSpy.mockRestore();
+        removeSpy.mockRestore();
       }
     });
 

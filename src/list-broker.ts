@@ -15,13 +15,13 @@ import {
 /** Select the request queue before touching the registry or resolving --manager.
  * start.sh/resume.sh set IB_AGENT_DIR even for commands run outside the checkout.
  * A sandboxed shell with a filtered environment can still identify its worktree. */
-export async function routeListThroughWatchdog(options: ListOptions): Promise<IbCommandResult | null> {
+export async function resolveReadBrokerCaller(command: "list" | "look"): Promise<{ agentDir: string; agentId: string } | IbCommandResult | null> {
   const launchDir = process.env.IB_AGENT_DIR;
   const cwd = process.cwd();
   if (launchDir === undefined && !matchWorktreeCaller(cwd)) return null;
   const agentDir = launchDir ?? worktreeAgentDir(cwd);
   if (!isExactAgentDir(agentDir) || resolve(agentDir) !== agentDir) {
-    return brokerFail("Error: invalid agent launch directory for 'ib list'");
+    return brokerFail(`Error: invalid agent launch directory for 'ib ${command}'`);
   }
   const agentId = basename(agentDir);
   const { meta, error } = await readAgentMeta(agentDir);
@@ -39,6 +39,13 @@ export async function routeListThroughWatchdog(options: ListOptions): Promise<Ib
       if (!await isAgentSendProcess(origin, meta)) return null;
     }
   }
+  return { agentDir, agentId };
+}
+
+export async function routeListThroughWatchdog(options: ListOptions): Promise<IbCommandResult | null> {
+  const caller = await resolveReadBrokerCaller("list");
+  if (!caller || !("agentDir" in caller)) return caller;
+  const { agentDir, agentId } = caller;
   // The watchdog services requests before its first tmux snapshot, including
   // when tmux observation fails. The queue's deadline also bounds this wait.
   const request = { v: 1, id: randomBytes(16).toString("hex"), op: "list", ...options };

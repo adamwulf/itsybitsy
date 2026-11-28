@@ -25,6 +25,7 @@ import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import type { PeerLinkStatus } from "./peers/poller";
 import type { RemoteAgent } from "./peers/peer-link";
 import { nestByManager, treeConnectors, type BareLoneRoot } from "./tui/agent-forest";
+import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
 
 /** States that can be written to meta.json */
 export type MetaState = "creating" | "running" | "waiting" | "complete" | "stopped";
@@ -298,13 +299,18 @@ export type SpawnLogStatus =
  * Looks for the most recent `[spawn] start` line and checks that no
  * `spawn OK` or `spawn FAILED` line appears after it within the window.
  */
-async function _classifySpawnLog(agentDir: string): Promise<SpawnLogStatus> {
+async function _classifySpawnLog(agentDir: string, pinned = false): Promise<SpawnLogStatus> {
   const logPath = join(agentDir, "agent.log");
   let text: string;
   try {
-    const file = Bun.file(logPath);
-    if (!(await file.exists())) return { kind: "orphan" };
-    text = await file.text();
+    if (pinned) {
+      text = await withPinnedDirectory(agentDir, false, async dir =>
+        (await readBoundedRegularFile(join(dir, "agent.log"), 64 * 1024, true)).text);
+    } else {
+      const file = Bun.file(logPath);
+      if (!(await file.exists())) return { kind: "orphan" };
+      text = await file.text();
+    }
   } catch {
     return { kind: "orphan" };
   }
@@ -1792,36 +1798,27 @@ function invalidateAgentMetaCache(agentDir: string): void {
 /** Read a single agent's meta.json. Returns meta or an error description.
  * Uses an mtime-keyed cache to avoid re-parsing on every refresh tick when
  * meta.json hasn't changed. */
-export async function readAgentMeta(agentDir: string): Promise<{ meta: AgentMeta | null; error?: string; missing?: true; identityError?: string }> {
+export async function readAgentMeta(agentDir: string, pinned = false): Promise<{ meta: AgentMeta | null; error?: string; missing?: true; identityError?: string }> {
   const metaPath = join(agentDir, "meta.json");
 
   // Single syscall: stat() returns mtimeMs and confirms existence.
   // Replaces the previous Bun.file().exists() + file.json() pair.
-  let mtimeMs: number;
-  let mode: number;
+  let info: { mtimeMs: number; mode: number } | undefined;
   try {
-    const st = await stat(metaPath);
-    mtimeMs = st.mtimeMs;
-    mode = st.mode;
-  } catch (err: unknown) {
-    if (err instanceof Error && "code" in err && (err as NodeJS.ErrnoException).code === "ENOENT") {
-      metaCache.delete(metaPath);
-      return { meta: null, missing: true, error: `Missing ${metaPath}` };
+    if (!pinned) {
+      info = await stat(metaPath);
+      const cached = metaCache.get(metaPath);
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.mode === info.mode) {
+        return { meta: copyAgentMeta(cached.meta), identityError: cached.identityError };
+      }
     }
-    return { meta: null, error: `Failed to read ${metaPath}: ${err}` };
-  }
-
-  const cached = metaCache.get(metaPath);
-  if (cached && cached.mtimeMs === mtimeMs && cached.mode === mode) {
-    return { meta: copyAgentMeta(cached.meta), identityError: cached.identityError };
-  }
-
-  try {
-    const file = Bun.file(metaPath);
-    const data = await file.json();
+    const data = pinned
+      ? await withPinnedDirectory(agentDir, false, async dir =>
+        JSON.parse((await readBoundedRegularFile(join(dir, "meta.json"), 8 * 1024 * 1024)).text))
+      : await Bun.file(metaPath).json();
     // Basic validation: id is required
     if (!data || typeof data.id !== "string") {
-      metaCache.delete(metaPath);
+      if (!pinned) metaCache.delete(metaPath);
       return { meta: null, error: `Malformed ${metaPath}: missing or invalid 'id'` };
     }
     const identityError = agentIdentityError(data, basename(agentDir));
@@ -1899,10 +1896,10 @@ export async function readAgentMeta(agentDir: string): Promise<{ meta: AgentMeta
       }
     }
     const meta = data as AgentMeta;
-    metaCache.set(metaPath, { mtimeMs, mode, meta, identityError });
-    return { meta: copyAgentMeta(meta), identityError };
+    if (info) metaCache.set(metaPath, { mtimeMs: info.mtimeMs, mode: info.mode, meta, identityError });
+    return { meta: pinned ? meta : copyAgentMeta(meta), identityError };
   } catch (err) {
-    metaCache.delete(metaPath);
+    if (!pinned) metaCache.delete(metaPath);
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return { meta: null, missing: true, error: `Missing ${metaPath}` };
     return { meta: null, error: `Failed to read ${metaPath}: ${err}` };
   }
@@ -1935,17 +1932,20 @@ async function readAgentsFromDir(
   repoName: string,
   archived: boolean,
   repoRegistryName: string,
+  pinned = false,
 ): Promise<ReadAgentsResult> {
   const agents: Agent[] = [];
   const errors: AgentReadError[] = [];
   try {
-    const entries = await readdir(dir, { withFileTypes: true });
+    const entries = pinned
+      ? await withPinnedDirectory(dir, false, path => readdir(path, { withFileTypes: true }))
+      : await readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       const agentDir = join(dir, entry.name);
       const [{ meta, error, identityError }, transient] = await Promise.all([
-        readAgentMeta(agentDir),
-        archived ? Promise.resolve(null) : readAgentTransient(agentDir),
+        readAgentMeta(agentDir, pinned),
+        archived || pinned ? Promise.resolve(null) : readAgentTransient(agentDir),
       ]);
       if (error) {
         // Defense-in-depth: when meta.json is missing on a non-archived dir,
@@ -1954,7 +1954,7 @@ async function readAgentsFromDir(
         // meta.json briefly. After Fix 1 (early meta.json write) this is
         // rare, but still possible if the early write itself failed.
         if (!archived) {
-          const status = await classifySpawnLogCtx.fn(agentDir);
+          const status = pinned ? await _classifySpawnLog(agentDir, true) : await classifySpawnLogCtx.fn(agentDir);
           if (status.kind === "in_progress") {
             // Synthesize a placeholder agent in the "creating" state so the
             // dashboard renders the in-progress spawn instead of treating
@@ -1992,7 +1992,7 @@ async function readAgentsFromDir(
         }
         // Suppress errors for newly-created agent directories — during creation,
         // the directory exists but meta.json may not be written yet.
-        const isNewDir = await isRecentlyCreatedDirCtx.fn(agentDir);
+        const isNewDir = !pinned && await isRecentlyCreatedDirCtx.fn(agentDir);
         if (!isNewDir) {
           errors.push({ agentDir, error });
         }
@@ -2986,6 +2986,16 @@ export async function readAgentsOfRepos(
     agents: results.flatMap((r) => r.agents),
     errors: results.flatMap((r) => r.errors),
   };
+}
+
+/** Metadata and spawn markers only, read through no-follow, bounded files
+ * for privileged target resolution. As for ordinary look, active agents only. */
+export async function readBrokerTargetAgents(repos: RepoReadInput[]): Promise<{ agents: Agent[]; errors: AgentReadError[] }> {
+  const results: ReadAgentsResult[] = [];
+  for (const repo of repos) {
+    results.push(await readAgentsFromDir(runtimeNames.agentsDir(repo.path), repo.path, repo.name, false, repo.registryName ?? repo.name, true));
+  }
+  return { agents: results.flatMap(r => r.agents), errors: results.flatMap(r => r.errors) };
 }
 
 /**

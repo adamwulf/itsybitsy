@@ -20,6 +20,7 @@ import { realpathSync } from "fs";
 import { tmpdir } from "os";
 import { join, relative } from "path";
 import { writeAgentTransient, type Agent } from "./agents";
+import { resetUserHome, setUserHome } from "./home";
 import { ensureSpawnBrokerDirs, spawnRequestDir, spawnResultDir, type SpawnServerDeps } from "./spawn-broker";
 import { CLI_DRIVER_CONFIG_ENV, type CliActionName, type CliDriverConfig } from "./test-cli-driver";
 import {
@@ -1062,8 +1063,15 @@ describe("CLI routing cannot reach a live agent", () => {
       // whether a route found its way to state that is not the fixture's.
       const run = () => cli.run(args, { cwd: caller.sessionCwd, sandboxed, stdin: "{}", expectViolations: true });
       const brokeredList = sandboxed && (args[0] === "list" || args[0] === "ls");
-      const result = brokeredList ? await withFixtureWatchdog(caller, fakeWatchdogDeps(calls, repo), run) : await run();
+      const brokeredLook = sandboxed && args[0] === "look";
+      if (brokeredLook) {
+        await Bun.write(join(peer.agentDir, "agent.log"), "fixture look output\n");
+        setUserHome(cli.home);
+      }
+      const result = await (brokeredList || brokeredLook ? withFixtureWatchdog(caller, fakeWatchdogDeps(calls, repo), run) : run())
+        .finally(() => { if (brokeredLook) resetUserHome(); });
       if (brokeredList) expect(calls.map(call => call.op)).toEqual(["listAgents"]);
+      if (brokeredLook) expect(result).toMatchObject({ exitCode: 0, stdout: "fixture look output\n", violations: [] });
       expect(await snapshot(live.root)).toEqual(liveBefore);
       expect(result.context.home).toBe(cli.home);
     });

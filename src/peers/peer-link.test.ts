@@ -199,11 +199,14 @@ describe("decodeAgentsReply", () => {
     expect(Object.keys(agents[0]!).sort()).toEqual(ALLOWED_KEYS);
   });
 
-  test("createdEpoch is required and must be a number: the tree sorts by it", () => {
+  test("the tree requires a numeric createdEpoch and a string agentIcon", () => {
     const reply = (extra: Record<string, unknown>) => encode({ op: "agents", coordinator: null, questions: [], repos: [],
-      agents: [{ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", agentIcon: "◆", state: "running", ...extra }] });
-    expect(decodeAgentsReply(reply({ createdEpoch: 1_700_000_000 })).agents[0]!.createdEpoch).toBe(1_700_000_000);
-    for (const bad of [{}, { createdEpoch: null }, { createdEpoch: "1700000000" }, { createdEpoch: true }]) {
+      agents: [{ id: "a", repoName: "app", repoRegistryName: "app", repoPath: "/r", state: "running", createdEpoch: 1_700_000_000, agentIcon: "◆", ...extra }] });
+    expect(decodeAgentsReply(reply({})).agents[0]).toMatchObject({ createdEpoch: 1_700_000_000, agentIcon: "◆" });
+    for (const bad of [
+      { createdEpoch: undefined }, { createdEpoch: null }, { createdEpoch: "1700000000" }, { createdEpoch: true },
+      { agentIcon: undefined }, { agentIcon: null }, { agentIcon: 7 },
+    ]) {
       expect(() => decodeAgentsReply(reply(bad))).toThrow(new PeerProtocolError("agent 0 in the reply is malformed"));
     }
   });

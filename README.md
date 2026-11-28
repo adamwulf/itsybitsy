@@ -194,6 +194,8 @@ From a human terminal outside tmux, `ib merge`, `ib retire`, `ib resume` and `ib
 
 To inspect a remote agent’s changes in your configured `externalDiffTool`, select its row in `ib watch` and press `o`, or `O` to diff it against its manager’s branch as you would a local agent. Register the repo under the same name on both machines and fetch or pull if your copy lacks the remote merge base. The tool opens in a temporary local checkout and shows committed and uncommitted tracked changes, including binary changes. For `O` that checkout also has the manager’s branch, `agent/<manager>`, as it stands on the remote machine, even when its newest commits exist only there. Each patch is limited to 64 MiB, and the remote machine stops preparing a diff after 50 seconds. While its reads are busy it answers `busy, try again`.
 
+Press `S` on a remote agent to save a debug snapshot of its pane, as for a local agent. Its machine takes a fresh capture and saves the snapshot in that agent's `debug-logs` and its own `~/.itsybitsy/snapshots`, and your dashboard saves a copy in your `~/.itsybitsy/snapshots` as `<peer id>-<repo>-<agent>-snapshot-<time>-<state>-unwrapped.txt` and `-wrapped.txt`. The note you type then goes next to both machines' copies. A note longer than about 4 KB is refused.
+
 ### Remote terminals on paired machines
 
 Press `C` on a remote agent in `ib watch` to open its tmux session in a new Ghostty window, attached over the peer link with full input. Start the dashboard from a human terminal outside tmux, as for remote sends. The dashboard starts a local tmux session, `ib-remote-<peer id>-<repo>-<agent>-<hash>`, running `ib peer attach <machine>/[<repo>/]<agent>`; you can also run that command in any terminal while `ib watch` owns this machine’s peer endpoint. The remote window takes your window’s size while attached and goes back to its fixed width when you leave. Leave with the remote tmux’s detach key: inside the local tmux window, press the prefix twice so it reaches the remote one. Closing the Ghostty window leaves the local session, and the remote attach, running, so the remote agent’s window keeps your size; `C` reopens it, and detaching ends it. While the window is open, the dashboard’s pane for that agent shows `[opened in terminal]`, as it does for a local agent.
@@ -249,7 +251,7 @@ Press `?` in the dashboard for this list.
 | | `.` | Pin repo (on a repo header; stays visible under `V`) |
 | Open | `w` / `o` / `O` | Worktree in Finder / external diff / diff vs manager |
 | | `G` / `C` | Ghostty: repo worktree / agent's tmux session (on a remote agent, `C` attaches over the peer link) |
-| | `S` | Save debug snapshot |
+| | `S` | Save debug snapshot (on a remote agent, its machine saves it and you keep a copy) |
 | App | `h` | Open setup (Hooks, Config, Peers, Scheduled) |
 | | `I` | Open setup on Peers to see this install's id, check link states, or pair with another install |
 | | `?` / `Ctrl-C` | Help / quit |

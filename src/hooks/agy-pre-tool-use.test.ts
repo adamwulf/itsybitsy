@@ -677,7 +677,7 @@ describe("hookAgyPreToolUse — {decision,reason} contract", () => {
     });
     const log = await readFile(join(agentDir, "agent.log"), "utf-8");
     expect(log).toContain("[PreToolUse] Permission denied: run_command");
-    expect(log).toContain("CommandLine=curl https://evil");
+    expect(log).toContain('Tool not in allow list: run_command("curl https://evil")');
   });
 
   test("in-worktree write_to_file (Write) is allowed", async () => {

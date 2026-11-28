@@ -477,7 +477,7 @@ describe("hookCodexPreToolUse — codex JSON contract (gate (d))", () => {
 
     const log = await readFile(join(agentDir, "agent.log"), "utf-8");
     expect(log).toContain("[PreToolUse] Permission denied: Bash");
-    expect(log).toContain("command=curl https://evil");
+    expect(log).toContain('Tool not in allow list: Bash("curl https://evil")');
   });
 
   test("allow includes updatedInput echoing the original tool_input verbatim", async () => {

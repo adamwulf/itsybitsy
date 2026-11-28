@@ -16,9 +16,10 @@ import type { SendHeader } from "./peers/send-frame";
 import { resolveSendTarget } from "./resolve-target";
 import { createCliFixture, type CliFixture } from "./test-cli-runner";
 
-// These tests launch several isolated CLI processes. Give their cleanup time
-// to finish even when the machine is busy.
-setDefaultTimeout(30_000);
+// Some cases run five CLI processes in series. Let the per-command timeout
+// stop and reap a slow child before the outer test tears down its fixture.
+const CLI_TIMEOUT_MS = 15_000;
+setDefaultTimeout(90_000);
 
 // The isolated CLI runs under the test harness. The watchdog's ps lookup
 // has its own fixture in send-broker.test.ts.
@@ -43,7 +44,11 @@ describe("qualified agent addresses", () => {
 
   beforeEach(async () => {
     processStartEpochSecondsCtx.set(fixtureProcessStart);
-    cli = await createCliFixture();
+    const fixture = await createCliFixture();
+    cli = {
+      ...fixture,
+      run: (args, options) => fixture.run(args, { timeoutMs: CLI_TIMEOUT_MS, ...options }),
+    };
     setUserHome(cli.home);
     await Bun.write(join(cli.home, ".itsybitsy", "machine-name"), "laptop-a");
     app = await cli.addRepo("App", { nickname: "Application" });

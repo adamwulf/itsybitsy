@@ -113,7 +113,10 @@ case "$1" in
     case "$n" in
       1) kill -KILL $$ ;;
       2) exit 3 ;;
-      *) kill -TERM "$PPID"; exit 0 ;;
+      *)
+        if [ -z "$IB_BOUNCE_FIXTURE_SKIP_TERM" ]; then kill -TERM "$PPID"; fi
+        exit 0
+        ;;
     esac
     ;;
 esac
@@ -174,16 +177,25 @@ sleep() {
     // under one separator per launch.
     for (const n of [1, 2, 3]) expect(result.stderr).toContain(`fake ib watch stderr, launch ${n}\n`);
     const copy = readFileSync(stderrLog, "utf8").split("\n").filter(Boolean);
-    expect(copy).toEqual([
+    expect(copy.filter(line => line.startsWith("====="))).toEqual(Array.from({ length: 3 }, () =>
       expect.stringMatching(/^===== \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z bounce\.sh launching ib watch =====$/),
+    ));
+    expect(copy.filter(line => !line.startsWith("=====")).sort()).toEqual([
       "fake ib watch stderr, launch 1",
-      expect.stringMatching(/^===== .* bounce\.sh launching ib watch =====$/),
       "fake ib watch stderr, launch 2",
-      expect.stringMatching(/^===== .* bounce\.sh launching ib watch =====$/),
       "fake ib watch stderr, launch 3",
     ]);
     // The oversized log was moved aside whole, not appended to.
     expect(statSync(`${stderrLog}.1`).size).toBe(STDERR_LOG_MAX_BYTES + 1);
+  }, TEST_TIMEOUT_MS);
+
+  test("the fixture stops relaunching if the final watch does not signal its parent", async () => {
+    const result = await run(["/bin/bash", join(checkout, "bounce.sh")], {
+      ...env, IB_BOUNCE_FIXTURE_SKIP_TERM: "1",
+    }, root);
+    expect(result.exitCode, result.stderr).toBe(125);
+    expect(result.stderr).toContain("bounce fixture exceeded its launch limit");
+    expect(readFileSync(join(checkout, "launches"), "utf8").trim()).toBe("3");
   }, TEST_TIMEOUT_MS);
 
   // `ib watch` ignores Ctrl-C once its quit has restored the terminal, and a
@@ -245,7 +257,10 @@ esac
       // The first launch exited normally, not by SIGPIPE.
       expect(readFileSync(join(home, ".itsybitsy", "watch.log"), "utf8")).toMatch(/\[bounce\.sh\] ib watch exited with status 0\n$/);
     } finally {
+      // Release the waiting stand-in even when the signal itself was denied.
+      await writeFile(join(checkout, "go"), "");
       group.stop();
+      await group.result;
     }
   }, TEST_TIMEOUT_MS);
 

@@ -1361,9 +1361,12 @@ describe("agent-denials", () => {
     return lines;
   }
 
+  // The small chunks are 1,200 and 1,500 reads of the 1.2 MB log, so the scan
+  // takes as long as the load makes it: its deadline, far past the test's, and
+  // the test's own timeout guard against a hang only.
   test.each([
-    ["the count bound", { deadlineMs: 10_000, chunkBytes: 1000, maxEntries: 40, maxBytes: PEER_MAX_REPLY_BYTES }],
-    ["the byte bound", { deadlineMs: 10_000, chunkBytes: 777, maxEntries: MAX_PEER_DENIALS, maxBytes: 3000 }],
+    ["the count bound", { deadlineMs: 60_000, chunkBytes: 1000, maxEntries: 40, maxBytes: PEER_MAX_REPLY_BYTES }],
+    ["the byte bound", { deadlineMs: 60_000, chunkBytes: 777, maxEntries: MAX_PEER_DENIALS, maxBytes: 3000 }],
     ["the default bounds", undefined],
   ] as const)("the scan counts every denial of a long log, the oldest too, and keeps only the newest within %s", async (_name, bounds) => {
     const lines = longLog();
@@ -1382,7 +1385,7 @@ describe("agent-denials", () => {
     expect(fit).toBeLessThan(all.length);
     if (bounds?.maxBytes === 3000) expect(fit).toBeLessThan(maxEntries);
     else expect(fit).toBe(maxEntries);
-  });
+  }, 30_000);
 
   test("a line longer than the byte bound is matched and counted by its prefix, which is all of it kept", async () => {
     const long = `[2026-11-27 09:00:00] [PreToolUse] Permission denied: Write ${"x".repeat(10_000)}`;

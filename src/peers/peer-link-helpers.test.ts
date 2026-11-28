@@ -26,6 +26,8 @@ import {
   requestAgentLog,
   requestAgentProbe,
   requestAgentPrompt,
+  requestAgentSnapshot,
+  requestAgentSnapshotNote,
   requestAgentStatus,
   requestLifecycle,
   requestNewAgent,
@@ -90,6 +92,9 @@ const PROBE: AgentProbe = {
   paths: { allowRead: ["/data"], allowWrite: [], deny: ["/secrets", "/keys"] },
 };
 
+/** An `agent-snapshot` answer, as the host gives it (plan Phase 10). */
+const SNAPSHOT = { name: "snapshot-2026-11-27T10-11-12-345Z-waiting", state: "waiting", reason: "WAITING in last 15 lines", capture: "pane\n" };
+
 describe("decodeReply", () => {
   const rules: ReplyRules<string> = {
     success: reply => reply.ok === true && typeof reply.value === "string" ? reply.value : NOT_SUCCESS,
@@ -153,6 +158,8 @@ describe("each request reads its reply with its own rules", () => {
     acknowledge: (conn: PairConnection) => requestAcknowledge(conn, "app", "q-1", createFakeClock().setTimer),
     "permissions read": (conn: PairConnection) => requestPermissions(conn, { repo: "app", id: "worker" }, "Laptop B", createFakeClock().setTimer),
     "agent-esc": (conn: PairConnection) => requestAgentEsc(conn, "app", "worker", createFakeClock().setTimer),
+    "agent-snapshot": (conn: PairConnection) => requestAgentSnapshot(conn, "app", "worker", 80, createFakeClock().setTimer),
+    "agent-snapshot-note": (conn: PairConnection) => requestAgentSnapshotNote(conn, "app", "worker", SNAPSHOT.name, "n", createFakeClock().setTimer),
     "new-agent": (conn: PairConnection) => requestNewAgent(conn, { repo: "app", type: "worker", prompt: "hi" }, createFakeClock().setTimer),
     send: (conn: PairConnection) => requestSend(conn, {
       op: "send", id: SEND_ID, from: { kind: "user" }, target: { kind: "system" }, files: [], message: "hi",
@@ -171,6 +178,8 @@ describe("each request reads its reply with its own rules", () => {
     ["agent-probe", SHORT],
     ["acknowledge", SHORT],
     ["agent-esc", SHORT],
+    ["agent-snapshot", SHORT],
+    ["agent-snapshot-note", SHORT],
     ["new-agent", SHORT],
     ["permissions read", DIAGNOSTIC],
     ["send", DIAGNOSTIC],
@@ -182,7 +191,7 @@ describe("each request reads its reply with its own rules", () => {
     expect(err).toHaveProperty("message", message);
   });
 
-  test.each(["agent-diff-text", "agent-status", "agent-log", "agent-denials", "agent-probe", "agent-prompt"] as const)(
+  test.each(["agent-diff-text", "agent-status", "agent-log", "agent-denials", "agent-probe", "agent-prompt", "agent-snapshot", "agent-snapshot-note"] as const)(
     "%s reads `busy, try again` as a PeerBusyReply, which the dashboard skips and reads again", async (request: Request) => {
       const err = await requests[request](answeringOnce({ op: "error", reason: "busy, try again" })).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(PeerBusyReply);
@@ -200,6 +209,8 @@ describe("each request reads its reply with its own rules", () => {
     ["agent-probe", "malformed agent-probe reply"],
     ["acknowledge", "malformed acknowledge reply"],
     ["agent-esc", "malformed agent-esc reply"],
+    ["agent-snapshot", "malformed agent-snapshot reply"],
+    ["agent-snapshot-note", "malformed agent-snapshot-note reply"],
     ["new-agent", "malformed new-agent reply"],
     ["permissions read", "Malformed permissions reply"],
   ] as const)("%s refuses any other reply with its own malformed text", async (request: Request, message) => {
@@ -473,12 +484,15 @@ describe("the responder's op table", () => {
     acknowledge: [{ acknowledgeQuestion: async () => {} }, { op: "acknowledge", repo: "app", id: "q-1" }],
     permissions: [{ permissions: async () => ({ canSpawnChildren: true }) }, { op: "permissions", repo: "app", id: "worker" }],
     "agent-esc": [{ sendAgentEsc: async () => {} }, { op: "agent-esc", repo: "app", id: "worker" }],
+    "agent-snapshot": [{ takeSnapshot: async () => SNAPSHOT }, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 }],
+    "agent-snapshot-note": [{ saveSnapshotNote: async () => {} }, { op: "agent-snapshot-note", repo: "app", id: "worker", name: SNAPSHOT.name, note: "n" }],
   };
 
   test.each([
     ["agents", 3], ["new-agent", 3], ["lifecycle", 3], ["acknowledge", 3], ["permissions", 3], ["agent-esc", 3],
     ["coordinator-pane", 4], ["agent-pane", 4], ["agent-diff", 4], ["agent-prompt", 4],
     ["agent-diff-text", 4], ["agent-status", 4], ["agent-log", 4], ["agent-denials", 4], ["agent-probe", 4],
+    ["agent-snapshot", 4], ["agent-snapshot-note", 4],
   ] as const)("%s is answered after %i pairing checks: only the reads check again after their asynchronous answer", async (op, checks) => {
     const [deps, request] = succeeding[op]!;
     const side = serve(deps);
@@ -498,8 +512,11 @@ describe("the responder's op table", () => {
     "agent-log": { readLog: async () => { throw new Error("Agent not found"); } },
     "agent-denials": { readDenials: async () => { throw new Error("Agent not found"); } },
     "agent-probe": { readProbe: async () => { throw new Error("Agent not found"); } },
+    "agent-snapshot": { takeSnapshot: async () => { throw new Error("Agent not found"); } },
+    "agent-snapshot-note": { saveSnapshotNote: async () => { throw new Error("Agent not found"); } },
   };
-  const recheckCases = (["coordinator-pane", "agent-pane", "agent-diff", "agent-prompt", "agent-diff-text", "agent-status", "agent-log", "agent-denials", "agent-probe"] as const).flatMap(op =>
+  const recheckCases = (["coordinator-pane", "agent-pane", "agent-diff", "agent-prompt", "agent-diff-text", "agent-status", "agent-log", "agent-denials", "agent-probe",
+    "agent-snapshot", "agent-snapshot-note"] as const).flatMap(op =>
     (["succeeds", "fails"] as const).flatMap(answer => (["says not a peer", "throws"] as const).map(recheck => [op, answer, recheck] as const)));
 
   test.each(recheckCases)("%s: when its answer %s and the pairing check after it %s, nothing is sent and the connection closes with code 1", async (op, answer, recheck) => {
@@ -514,8 +531,11 @@ describe("the responder's op table", () => {
     await side.done;
     await waitFor(() => side.logs.some(line => line.includes("disconnected")), { message: "the disconnect line" });
     // No refusal line of the connection's own check, no slow-answer line and no coordinator read line.
+    // The snapshot ops, which write files, log their own failure, as the other mutating ops do.
+    const failureLine = answer === "fails" && (op === "agent-snapshot" || op === "agent-snapshot-note");
     expect(side.logs).toEqual([
       `peer link: ${SHORT_A} connected`,
+      ...failureLine ? [`peer link: ${op} from ${SHORT_A} failed: Agent not found`] : [],
       ...recheck === "throws" ? ["peer link: pairing lookup failed: peers.json: EIO"] : [],
       `peer link: Alice (${SHORT_A}): disconnected (accepted, up 0s): closed`,
     ]);
@@ -538,6 +558,8 @@ describe("the responder's op table", () => {
     ["acknowledge", { acknowledgeQuestion: boom }, SHORT, `peer link: acknowledge from ${SHORT_A} failed: ${SHORT}`],
     ["permissions", { permissions: boom }, DIAGNOSTIC, `peer link: permissions request from ${SHORT_A} failed: ${DIAGNOSTIC}`],
     ["agent-esc", { sendAgentEsc: boom }, SHORT, `peer link: agent-esc from ${SHORT_A} failed: ${SHORT}`],
+    ["agent-snapshot", { takeSnapshot: boom }, SHORT, `peer link: agent-snapshot from ${SHORT_A} failed: ${SHORT}`],
+    ["agent-snapshot-note", { saveSnapshotNote: boom }, SHORT, `peer link: agent-snapshot-note from ${SHORT_A} failed: ${SHORT}`],
   ] as const)("a failed %s answer is its error reply, the reason cleaned and logged its op's way", async (op, deps, reason, line) => {
     const side = serve(deps as Partial<PeerResponderDeps>);
     expect(text(await rawRequest(side.a, succeeding[op]![1]))).toBe(JSON.stringify({ op: "error", reason }));

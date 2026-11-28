@@ -17,7 +17,7 @@
 
 import { open, mkdir } from "node:fs/promises";
 import { constants } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { metadataCliOrClaude } from "./agent-cli";
 import type { Agent } from "./agents";
 import { defaultUserConfigPath } from "./config";
@@ -105,17 +105,26 @@ export const LOCAL_SNAPSHOT_IO: SnapshotIO = {
   write: (path, text) => Bun.write(path, text),
 };
 
+/** A failed write as a peer sees it: the file's name and the error's code, never this machine's path, which Node's message carries. */
+function writeFailure(what: string, path: string, err: unknown): Error {
+  const code = (err as NodeJS.ErrnoException | null)?.code;
+  return new Error(`Could not ${what} ${basename(path)}: ${typeof code === "string" ? code : err instanceof Error ? err.message : String(err)}`);
+}
+
 /**
  * A peer request's: no process (the host's request path runs none outside a
  * bounded runner), and no symlink followed, so a link planted at a file's
  * path, such as a note's, fails the write (ELOOP) instead of writing where it
- * points.
+ * points. A failure names the file and the error code, not the path.
  */
 export const PEER_SNAPSHOT_IO: SnapshotIO = {
-  makeDirectory: dir => mkdir(dir, { recursive: true }),
+  makeDirectory: dir => mkdir(dir, { recursive: true }).catch((err: unknown) => { throw writeFailure("create", dir, err); }),
   write: async (path, text) => {
-    const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o666);
-    try { await handle.writeFile(text); } finally { await handle.close(); }
+    const handle = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o666)
+      .catch((err: unknown) => { throw writeFailure("write", path, err); });
+    try {
+      await handle.writeFile(text).catch((err: unknown) => { throw writeFailure("write", path, err); });
+    } finally { await handle.close(); }
   },
 };
 

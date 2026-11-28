@@ -433,8 +433,9 @@ function encodeDiffReply({ base: mergeBase, patch, manager }: AgentDiff, base: A
 
 /**
  * The newest part of `text` whose bytes inside a JSON string fit `budget`:
- * its newest whole lines, then as much of the end of the line before them as
- * fits, cut on a code point.
+ * its newest whole lines that fit, as a pane read keeps them; or, when no
+ * line with text fits whole, as much of the end of the newest one as fits,
+ * cut on a code point.
  */
 function newestFitting(text: string, budget: number): string {
   const lines = text.split("\n");
@@ -448,7 +449,7 @@ function newestFitting(text: string, budget: number): string {
     first--;
   }
   const tail = lines.slice(first).join("\n");
-  if (first === 0) return tail;
+  if (first === 0 || tail.trim()) return tail;
   if (first < lines.length) remaining -= 2;
   const chars = Array.from(lines[first - 1]!);
   let start = chars.length;
@@ -468,7 +469,8 @@ function newestFitting(text: string, budget: number): string {
  * characters dropped, and `text`, the unwrapped body: the State and Reason
  * header the two fields make, then the capture, cleaned with
  * {@link cleanLines}. A capture whose reply is over the cap keeps its newest
- * lines that fit, as a pane read does, under the whole header.
+ * lines that fit, as a pane read does, under the whole header
+ * ({@link newestFitting}).
  */
 function encodeSnapshotReply({ name, state, reason, capture }: HostSnapshot): Uint8Array {
   const fields = { op: "agent-snapshot", name: cleanField(name), state: cleanField(state), reason: cleanField(reason) };

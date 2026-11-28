@@ -16882,6 +16882,68 @@ describe("Unified peer repos in the Agents tree", () => {
       }
     });
   });
+
+  // Plan Phase 10: `S` on a remote agent asks its machine for the snapshot
+  // (SPEC §20.4 "Remote snapshots"). Every answer here is a refusal, so the
+  // viewer writes no copy; snapshot-handle.test.ts covers the copy.
+  describe("S on a remote agent", () => {
+    const header = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH)[0]!);
+    const pendingCount = (dashboard: DashboardComponent) => (dashboard as any).pendingLifecycle.size as number;
+    const captures = () => spawns.filter(cmd => cmd[0] === "tmux" && cmd[1] === "capture-pane" && cmd[3]?.includes("worker-abc"));
+
+    test("is pending in the header, asks the row's peer for its repo, id and the center pane's width, one at a time, and captures nothing here", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const answered = Promise.withResolvers<never>();
+      service.takeRemoteSnapshot.mockImplementationOnce(() => answered.promise);
+      dashboard.handleInput("S");
+      expect(header(dashboard)).toContain(`snapshot ${WORKER_KEY}…`);
+      expect(service.takeRemoteSnapshot.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc", dashboard.getSnapshotPaneWidth()]]);
+
+      // One command per agent: a second S while it is pending asks nothing.
+      dashboard.handleInput("S");
+      await waitFor(() => dashboard.notice === `Snapshot error: A remote command is already pending for ${WORKER_KEY}`, { message: "the pending refusal" });
+      expect(service.takeRemoteSnapshot).toHaveBeenCalledTimes(1);
+
+      answered.reject(new PeerErrorReply("No tmux output captured"));
+      await waitFor(() => dashboard.notice === "No tmux output captured", { message: "the local no-output notice" });
+      expect(header(dashboard)).not.toContain("snapshot ");
+      expect(pendingCount(dashboard)).toBe(0);
+      expect(dashboard.dialog).toBeNull();
+      expect(captures()).toEqual([]);
+    });
+
+    test("the startup caller's denial and a missing peer service refuse without asking the peer", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      service.remoteStartDenial = "Remote starts are disabled inside tmux";
+      dashboard.handleInput("S");
+      await waitFor(() => dashboard.notice === "Snapshot error: Remote snapshots are disabled while ib watch runs inside tmux; restart ib watch from a terminal outside tmux",
+        { message: "the caller denial" });
+      expect(service.takeRemoteSnapshot).not.toHaveBeenCalled();
+      expect(pendingCount(dashboard)).toBe(0);
+
+      const worker = dashboard.agentTree.remoteAgentRow(PEER_B, "itsybitsy", "worker-abc")!;
+      await expect(dashboard.runRemoteSnapshotNote(worker, "snapshot-2026-11-27T10-11-12-345Z-waiting", "n"))
+        .rejects.toThrow("Remote snapshots are disabled while ib watch runs inside tmux; restart ib watch from a terminal outside tmux");
+      expect(service.saveRemoteSnapshotNote).not.toHaveBeenCalled();
+      dashboard.peerService = null;
+      await expect(dashboard.runRemoteSnapshot(worker, 40)).rejects.toThrow("Remote snapshots are unavailable");
+      await expect(dashboard.runRemoteSnapshotNote(worker, "snapshot-2026-11-27T10-11-12-345Z-waiting", "n")).rejects.toThrow("Remote snapshots are unavailable");
+      expect(pendingCount(dashboard)).toBe(0);
+    });
+
+    test("a local agent's S stays local: it captures this machine's tmux and never asks the peer", async () => {
+      const { dashboard, service } = setup();
+      // The local agent-1 is selected: its S captures this machine's tmux, never the peer.
+      expect(dashboard.agentTree.selectedAgent?.id).toBe("agent-1");
+      dashboard.handleInput("S");
+      await waitFor(() => spawns.some(cmd => cmd[0] === "tmux" && cmd[1] === "capture-pane" && cmd[3]?.includes("agent-1")), { message: "the local capture" });
+      // The stub tmux fails, as locally: nothing is captured.
+      await waitFor(() => dashboard.notice === "No tmux output captured", { message: "the local notice" });
+      expect(service.takeRemoteSnapshot).not.toHaveBeenCalled();
+    });
+  });
 });
 
 // What the peer snapshot sends with each repo (SPEC §20.4): read in the

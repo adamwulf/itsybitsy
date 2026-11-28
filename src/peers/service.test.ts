@@ -1345,6 +1345,85 @@ describe("PeerService at boot", () => {
     }
   });
 
+  test("takeRemoteSnapshot and its note wait for the startup human decision, need the pairing and the connected link, then ask the peer", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const decision = gate<string | null>();
+    const { service, endpoint } = makeService({ remoteStartDenial: decision.promise });
+    const requests: unknown[] = [];
+    const reply = { name: "snapshot-2026-11-27T10-11-12-345Z-waiting", state: "waiting", reason: "WAITING in last 15 lines", capture: "pane\n" };
+    endpoint.connectImpl = async id => {
+      const link = createMemoryLink("00".repeat(32), id);
+      void serveTrustedConnection(link.b, {
+        setTimer: createFakeClock().setTimer,
+        peerName: async () => "paired", snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }), log: () => {},
+        takeSnapshot: async request => { requests.push(request); return reply; },
+        saveSnapshotNote: async request => { requests.push(request); },
+      });
+      return serviceConnection(link.a, PEER_ALPN);
+    };
+    try {
+      await expect(service.takeRemoteSnapshot(ID_REMOTE, "app", "worker", 80)).rejects.toThrow("checking whether remote snapshots are allowed");
+      await expect(service.saveRemoteSnapshotNote(ID_REMOTE, "app", "worker", reply.name, "n")).rejects.toThrow("checking whether remote snapshots are allowed");
+      decision.resolve(null);
+      await flushMicrotasks();
+      await expect(service.takeRemoteSnapshot("cd".repeat(32), "app", "worker", 80)).rejects.toThrow("Machine is no longer paired");
+      await expect(service.takeRemoteSnapshot(ID_REMOTE, "app", "worker", 80)).rejects.toThrow("Laptop C is disconnected");
+      await expect(service.saveRemoteSnapshotNote(ID_REMOTE, "app", "worker", reply.name, "n")).rejects.toThrow("Laptop C is disconnected");
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      expect(await service.takeRemoteSnapshot(ID_REMOTE, "app", "worker", 80)).toEqual(reply);
+      await service.saveRemoteSnapshotNote(ID_REMOTE, "app", "worker", reply.name, "a note");
+      expect(requests).toEqual([{ repo: "app", id: "worker", width: 80 }, { repo: "app", id: "worker", name: reply.name, note: "a note" }]);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  test("a denied dashboard opens no stream for takeRemoteSnapshot or its note", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const { service, endpoint } = makeService({ remoteStartDenial: "Only a human can start an agent on another machine" });
+    const connections = answerDials(endpoint, []);
+    try {
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links[0]?.connected === true);
+      const open = spyOn(connections[0]!.peer, "openBi");
+      const denial = "Only a human can save a snapshot of an agent on another machine";
+      await expect(service.takeRemoteSnapshot(ID_REMOTE, "app", "worker", 80)).rejects.toThrow(denial);
+      await expect(service.saveRemoteSnapshotNote(ID_REMOTE, "app", "worker", "snapshot-2026-11-27T10-11-12-345Z-waiting", "n")).rejects.toThrow(denial);
+      expect(open).not.toHaveBeenCalled();
+    } finally { await service.shutdown(); }
+  });
+
+  test("ib watch answers a peer's agent-snapshot and its note with its providers, under the right-pane reads' slots", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop C" });
+    const held = gate<void>();
+    const asked: unknown[] = [];
+    const reply = { name: "snapshot-2026-11-27T10-11-12-345Z-waiting", state: "waiting", reason: "r", capture: "pane\n" };
+    const { service, endpoint } = makeService({
+      takeSnapshot: async request => { asked.push(request); await held.promise; return reply; },
+      saveSnapshotNote: async request => { asked.push(request); },
+    });
+    endpoint.connectImpl = () => new Promise(() => {}); // the poller's own dial to ID_REMOTE stays pending
+    await service.bootIfPaired();
+    const conn = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    const encode = (request: unknown) => new TextEncoder().encode(JSON.stringify(request));
+    const shown = (bytes: Uint8Array | Error) => bytes instanceof Error ? `Error: ${bytes.message}` : new TextDecoder().decode(bytes);
+    try {
+      const snapshots = [rawRequest(conn, encode({ op: "agent-snapshot", repo: "app", id: "worker", width: 80 })), rawRequest(conn, encode({ op: "agent-snapshot", repo: "app", id: "other", width: 80 }))];
+      await waitFor(() => asked.length === 2, { message: "two snapshots running" });
+      expect(shown(await rawRequest(conn, encode({ op: "agent-snapshot-note", repo: "app", id: "worker", name: reply.name, note: "n" }))))
+        .toBe(JSON.stringify({ op: "error", reason: "busy, try again" }));
+      held.resolve();
+      expect((await Promise.all(snapshots)).map(bytes => JSON.parse(shown(bytes)))).toEqual([0, 1].map(() =>
+        ({ op: "agent-snapshot", name: reply.name, state: "waiting", reason: "r", text: "State: waiting\nReason: r\n\npane\n" })));
+      expect(JSON.parse(shown(await rawRequest(conn, encode({ op: "agent-snapshot-note", repo: "app", id: "worker", name: reply.name, note: "n" }))))).toEqual({ ok: true });
+      expect(asked).toEqual([{ repo: "app", id: "worker", width: 80 }, { repo: "app", id: "other", width: 80 }, { repo: "app", id: "worker", name: reply.name, note: "n" }]);
+    } finally {
+      conn.close(PEER_CLOSE.done, "done");
+      await service.shutdown();
+    }
+  });
+
   test("a denied dashboard opens no stream for sendRemoteEsc", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop C" });
     const { service, endpoint } = makeService({ remoteStartDenial: "Only a human can start an agent on another machine" });

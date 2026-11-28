@@ -22,6 +22,20 @@ import { FAKE_TURN_MS, FakeTty } from "./test-fake-tty";
 
 const EIO = () => Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
 
+/**
+ * Source with block comments and `//` line comments removed. A `//` counts
+ * only at the start of a line or after whitespace, so `"http://…"` stays.
+ */
+function stripComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/(^|\s)\/\/.*$/gm, "$1");
+}
+
+/** Each `setWatchRunning(` call whose argument is not literally `true`, whitespace and comments aside. */
+function watchRunningCallsNotTrue(source: string): string[] {
+  // The whitespace is inside the lookahead: outside it, `\s*` could backtrack to zero.
+  return stripComments(source).match(/setWatchRunning\s*\((?!\s*true\s*\))[^)]*\)?/g) ?? [];
+}
+
 describe("NonBlockingTerminalWriter", () => {
   test("a terminal that keeps up takes every write at once, in order, with no timer and no log", () => {
     const tty = new FakeTty();
@@ -363,9 +377,21 @@ describe("installExitDrain", () => {
     // An early reset in quitDashboard or the crash teardown would send a
     // shutdown warning to stderr, this terminal, where it can block.
     const source = await Bun.file(join(import.meta.dir, "dashboard.ts")).text();
-    expect(source).not.toContain("setWatchRunning(false)");
-    expect(source).toContain("setWatchRunning(true)");
+    expect(watchRunningCallsNotTrue(source)).toEqual([]);
+    expect(stripComments(source)).toMatch(/setWatchRunning\s*\(\s*true\s*\)/);
     expect(source).toContain("installExitDrain(terminalOutput)");
+  });
+
+  test("that check sees past whitespace, line breaks and comments", () => {
+    expect(watchRunningCallsNotTrue("setWatchRunning(\n  false\n);")).toHaveLength(1);
+    expect(watchRunningCallsNotTrue("setWatchRunning (false)")).toHaveLength(1);
+    expect(watchRunningCallsNotTrue("setWatchRunning(/* off */ false)")).toHaveLength(1);
+    expect(watchRunningCallsNotTrue("setWatchRunning(running)")).toHaveLength(1);
+    expect(watchRunningCallsNotTrue("setWatchRunning(true || later)")).toHaveLength(1);
+    expect(watchRunningCallsNotTrue("setWatchRunning( true );\nsetWatchRunning(\n  true\n)")).toEqual([]);
+    expect(watchRunningCallsNotTrue("// setWatchRunning(false)\n/* setWatchRunning(false) */")).toEqual([]);
+    expect(watchRunningCallsNotTrue(`import { setWatchRunning } from "../watch-log";`)).toEqual([]);
+    expect(watchRunningCallsNotTrue(`fetch("http://x"); setWatchRunning(false)`)).toHaveLength(1);
   });
 
   test("a quit's writes never block; the drain runs last, after the [exit] record, with the exit signals ignored", () => {

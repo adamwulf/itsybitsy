@@ -273,6 +273,7 @@ export async function withFixtureWatchdog<T>(
   agent: FixtureAgent,
   deps: SpawnServerDeps,
   run: () => Promise<T>,
+  { heartbeat = true } = {},
 ): Promise<T> {
   const { writeAgentTransient } = await import("./agents");
   const { processSpawnRequests } = await import("./spawn-broker");
@@ -287,11 +288,11 @@ export async function withFixtureWatchdog<T>(
     // The test runner: alive for as long as the heartbeat has to be believed.
     watchdog_pid: process.pid,
   });
-  await beat();
+  if (heartbeat) await beat();
   let stopped = false;
   const loop = (async () => {
     while (!stopped) {
-      await beat();
+      if (heartbeat) await beat();
       await processSpawnRequests(agent.id, agent.repoPath, deps);
       await Bun.sleep(20);
     }

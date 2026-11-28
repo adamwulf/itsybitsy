@@ -28,7 +28,8 @@ describe("ib list watchdog broker", () => {
     const other = await cli.addRepo("other");
     const caller = await cli.addAgent(own, "caller");
     await cli.addAgent(other, "manager", { nickname: "boss" });
-    await cli.addAgent(other, "worker", { manager: "manager", prompt: "visible to the watchdog" });
+    const prompt = "visible to the watchdog ".repeat(4096);
+    await cli.addAgent(other, "worker", { manager: "manager", prompt });
     const unreadable = agentsDir(await cli.addRepo("broken"));
     await rmdir(unreadable);
     await Bun.write(unreadable, "fixture");
@@ -38,9 +39,9 @@ describe("ib list watchdog broker", () => {
         cwd: caller.sessionCwd, sandboxed: true,
         // The CLI sees an empty registry. Only the watchdog can produce these rows.
         home: cli.cwd,
-      }));
+      }), { heartbeat: false });
     expect(result.exitCode).toBe(0);
-    expect(JSON.parse(result.stdout)).toMatchObject([{ id: "worker", prompt: "visible to the watchdog" }]);
+    expect(JSON.parse(result.stdout)).toMatchObject([{ id: "worker", prompt }]);
     expect(result.stderr).toContain("Warning: Failed to read directory");
     expect(result.stderr).toContain(unreadable);
   });
@@ -62,12 +63,24 @@ describe("ib list watchdog broker", () => {
     expect(result.stdout).not.toContain("other-child");
   });
 
-  test("a stopped watchdog reports an error before local manager resolution", async () => {
-    const caller = await cli.addAgent(await cli.addRepo("own"), "caller");
-    const result = await cli.run(["list", "--manager", "missing"], { cwd: caller.sessionCwd, sandboxed: true });
-    expect(result.exitCode).toBe(1);
-    expect(result.stderr).toContain("no fresh heartbeat");
-    expect(result.stdout).toBe("");
+  test("a shared checkout lists directly even with a fresh watchdog heartbeat", async () => {
+    const caller = await cli.addAgent(await cli.addRepo("own"), "caller", { worktree: false });
+    const result = await withFixtureWatchdog(caller, {}, () => cli.run(["list"], {
+      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true, env: { IB_AGENT_DIR: caller.agentDir },
+    }));
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("No repos registered");
+  });
+
+  test("an unsandboxed agent with its CLI session but no launch marker uses its watchdog", async () => {
+    const session = "fixture-session";
+    const caller = await cli.addAgent(await cli.addRepo("own"), "caller", {
+      model: "sonnet", session_id: session, claude_pid: String(process.pid), claude_pid_epoch: Date.now() / 1000,
+    });
+    const result = await withFixtureWatchdog(caller, { verifySeal: async () => ({ ok: true }) }, () =>
+      cli.run(["list"], { cwd: caller.sessionCwd, home: cli.cwd, env: { CLAUDE_SESSION_ID: session } }));
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("caller");
   });
 
   test("the watchdog rejects additional fields and a requester whose seal fails", async () => {

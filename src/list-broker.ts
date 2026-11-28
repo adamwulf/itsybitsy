@@ -1,8 +1,10 @@
 import { randomBytes } from "node:crypto";
 import { basename, resolve } from "node:path";
-import { readAgentMeta } from "./agents";
-import { hasLiveWatchdog, type IbCommandResult } from "./ib-commands";
+import { readAgentMeta, selfProcessStartEpochSeconds } from "./agents";
+import type { IbCommandResult } from "./ib-commands";
 import type { ListOptions } from "./list-command";
+import { matchesLiveLaunch } from "./no-worktree-caller";
+import { isAgentSendProcess } from "./peers/remote-start-caller";
 import { isExactAgentDir, matchWorktreeCaller, worktreeAgentDir } from "./runtime-names";
 import { isSandboxedProcess } from "./sandbox-detect";
 import {
@@ -16,7 +18,7 @@ import {
 export async function routeListThroughWatchdog(options: ListOptions): Promise<IbCommandResult | null> {
   const launchDir = process.env.IB_AGENT_DIR;
   const cwd = process.cwd();
-  if (launchDir === undefined && !(matchWorktreeCaller(cwd) && isSandboxedProcess())) return null;
+  if (launchDir === undefined && !matchWorktreeCaller(cwd)) return null;
   const agentDir = launchDir ?? worktreeAgentDir(cwd);
   if (!isExactAgentDir(agentDir) || resolve(agentDir) !== agentDir) {
     return brokerFail("Error: invalid agent launch directory for 'ib list'");
@@ -24,13 +26,21 @@ export async function routeListThroughWatchdog(options: ListOptions): Promise<Ib
   const agentId = basename(agentDir);
   const { meta, error } = await readAgentMeta(agentDir);
   if (!meta || meta.id !== agentId) {
+    if (!launchDir && !isSandboxedProcess()) return null;
     return brokerFail(error ?? `Error: cannot identify the agent in ${agentDir}`);
   }
-  if (!await hasLiveWatchdog(agentDir)) {
-    // Shared-checkout agents normally have no persistent per-agent watchdog.
-    if (meta.worktree === false) return null;
-    return brokerFail(`Error: the watchdog for '${agentId}' has no fresh heartbeat. Restart the agent and retry 'ib list'.`);
+  if (meta.worktree === false) return null;
+  if (!launchDir && !isSandboxedProcess()) {
+    // A human can also run commands in the worktree. Older launches can
+    // identify themselves by their CLI session or by the agent's process.
+    if (!matchesLiveLaunch({ agentDir, meta: { ...meta } })) {
+      if (!meta.claude_pid_epoch) return null;
+      const origin = { pid: process.pid, start: selfProcessStartEpochSeconds() ?? null };
+      if (!await isAgentSendProcess(origin, meta)) return null;
+    }
   }
+  // The watchdog services requests before its first tmux snapshot, including
+  // when tmux observation fails. The queue's deadline also bounds this wait.
   const request = { v: 1, id: randomBytes(16).toString("hex"), op: "list", ...options };
   const result = await submitWatchdogRequest(agentDir, agentId, request, {
     request: "list", action: "list agents", alreadyStarted: "Retry 'ib list' to request a fresh listing.",

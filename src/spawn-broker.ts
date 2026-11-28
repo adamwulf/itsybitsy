@@ -507,14 +507,15 @@ function clip(text: string): string {
   return text.length > SPAWN_MAX_OUTPUT_CHARS ? `${text.slice(0, SPAWN_MAX_OUTPUT_CHARS)}\n…(truncated)` : text;
 }
 
-async function writeResult(agentDir: string, id: string, result: IbCommandResult, signal?: AbortSignal): Promise<void> {
+async function writeResult(agentDir: string, id: string, result: IbCommandResult, signal?: AbortSignal, fullListing = false): Promise<void> {
   const payload: SpawnResult = {
     v: 1,
     id,
     ok: result.ok,
     exitCode: result.exitCode,
-    stdout: clip(result.stdout),
-    stderr: clip(result.stderr),
+    // A list is the requested data. Clipping it can break JSON mid-record.
+    stdout: fullListing ? result.stdout : clip(result.stdout),
+    stderr: fullListing ? result.stderr : clip(result.stderr),
   };
   signal?.throwIfAborted();
   const dir = await openBrokerResults(agentDir, true);
@@ -655,15 +656,15 @@ export async function processSpawnRequests(
     } finally { await rm(claimed, { force: true }); }
     handled++;
 
+    const named = requestOp(text);
     async function dispatch() {
       let result: IbCommandResult;
       try { result = await handleOneRequest(agentId, repoPath, agentDir, id, text, deps, createdMs); }
       catch (err) { result = brokerFail(`Error: spawn failed: ${err instanceof Error ? err.message : String(err)}`); }
-      try { await writeResult(agentDir, id, result, deps.transferSignal); }
+      try { await writeResult(agentDir, id, result, deps.transferSignal, named.present && named.op === "list"); }
       catch { /* The client deadline handles an unavailable result channel. */ }
     }
     const jobs = deps.transferJobs;
-    const named = jobs && requestOp(text);
     if (deps.transferSignal?.aborted) break;
     if (jobs && named?.present && (named.op === "remote-send" || named.op === "local-attachment-send")) {
       if (jobs.has(agentDir)) await writeResult(agentDir, id, brokerFail("busy, try again"), deps.transferSignal);

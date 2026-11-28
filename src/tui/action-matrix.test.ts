@@ -38,6 +38,7 @@ import type { PeerLinkState } from "../peers/poller";
 import { peerEntryKey } from "./peer-repos";
 import { PEERS_TAB } from "./dialog-handler";
 import { assertDialog } from "./test-helpers";
+import { RED, RESET } from "./colors";
 import { ACTIONS, type KeyAction } from "./action-table";
 import * as actionTable from "./action-table";
 import type { Capability } from "./row-access";
@@ -938,6 +939,9 @@ function spyBoundary(d: DashboardComponent, service: FakePeerService) {
     spyOn(ibCommands, "pauseAgent").mockImplementation(recorded("pauseAgent", async () => OK)),
     spyOn(ibCommands, "resumeAgent").mockImplementation(recorded("resumeAgent", async () => OK)),
     spyOn(ibCommands, "acknowledgeQuestion").mockImplementation(recorded("acknowledgeQuestion", async () => OK)),
+    spyOn(ibCommands, "renameAgent").mockImplementation(recorded("renameAgent", async () => OK)),
+    spyOn(ibCommands, "nukeAgent").mockImplementation(recorded("nukeAgent", async () => OK)),
+    spyOn(ibCommands, "reassignAgent").mockImplementation(recorded("reassignAgent", async () => OK)),
     spyOn(agentPermissions, "effectiveSpawnCapability").mockImplementation(recorded("effectiveSpawnCapability", async () => true)),
     spyOn(agentPermissions, "grantAgentPermission").mockImplementation(recorded("grantAgentPermission", async () => ({ ok: true as const }))),
     spyOn(ghostty, "openInGhostty").mockImplementation(recorded("openInGhostty", async () => ({ ok: true, message: "Opened in Ghostty" }))),
@@ -947,6 +951,8 @@ function spyBoundary(d: DashboardComponent, service: FakePeerService) {
       async (_row: unknown, options: { checkOnly?: boolean }) => options.checkOnly ? "ready to merge" : "")),
     spyOn(d, "runRemotePermissions").mockImplementation(recorded("runRemotePermissions", async () => ({ canSpawnChildren: true }))),
     spyOn(d, "runRemoteEsc").mockImplementation(recorded("runRemoteEsc", async () => {})),
+    spyOn(d, "runRemoteRowChange").mockImplementation(recorded("runRemoteRowChange", async () => ({ output: "" }))),
+    spyOn(d, "readRemoteReassignCandidates").mockImplementation(recorded("readRemoteReassignCandidates", async () => ["lead-remote"])),
     spyOn(d, "submitRemoteMessage").mockImplementation(recorded("submitRemoteMessage", async () => true)),
     spyOn(d, "acknowledgePeerQuestion").mockImplementation(recorded("acknowledgePeerQuestion", async () => {})),
     spyOn(service, "fetchAgentDiff").mockImplementation(recorded("fetchAgentDiff", async () => {
@@ -1071,6 +1077,46 @@ describe("action matrix: a local and a remote agent with the same id never reach
         expect(d.notice).toBe("Favorited worker-abc");
         expect([...d.agentTree.favoriteAgentIds]).toEqual([local ? "studio/itsybitsy/worker-abc" : "Laptop B/itsybitsy/worker-abc"]);
         expect(boundary.take()).toEqual([]);
+      } finally {
+        boundary.restore();
+      }
+    });
+
+    // Plan Phase 10.
+    test(`the ${where} worker-abc: N r ! reach only its ${local ? "ib-commands and the local picker" : "peer calls"}, named ${label}`, async () => {
+      const f = twinsFixture();
+      const d = f.d;
+      if (local) f.selectLocal();
+      else f.selectRemote();
+      const boundary = spyBoundary(d, f.service);
+      try {
+        // N: the nickname dialog, then the change.
+        const nickname = await dialogFor(d, "N", "input");
+        expect(nickname.prompt).toBe(`Nickname for ${label} (empty to clear):`);
+        expect(boundary.take()).toEqual([]);
+        nickname.onSubmit("scout");
+        await noticed(d, `Nicknamed ${label} "scout"`);
+        expect(boundary.take()).toEqual(local
+          ? [["renameAgent", [LOCAL, "scout"]]]
+          : [["runRemoteRowChange", [ROW, { action: "nickname", nickname: "scout" }]]]);
+
+        // r: the candidates (the local tree holds only itself; the peer offers its own), the picker, then the change.
+        const picker = await dialogFor(d, "r", "fuzzy");
+        expect(picker.prompt).toBe(`Reassign ${label} to:`);
+        expect(picker.allItems).toEqual(["(No parent - make root)", ...local ? [] : ["lead-remote"]]);
+        expect(boundary.take()).toEqual(local ? [] : [["readRemoteReassignCandidates", [ROW]]]);
+        picker.onSelect(0);
+        await noticed(d, `Reassigned ${label} → root`);
+        expect(boundary.take()).toEqual(local
+          ? [["reassignAgent", [LOCAL, null]]]
+          : [["runRemoteRowChange", [ROW, { action: "reassign", manager: null }]]]);
+
+        // !: the FORCE KILL confirm, then the nuke.
+        const nuke = await dialogFor(d, "!", "confirm");
+        expect(nuke.prompt).toBe(`${RED}FORCE KILL ${label}? This cannot be undone.${RESET}`);
+        nuke.onYes();
+        await noticed(d, `Nuked ${label}`);
+        expect(boundary.take()).toEqual(local ? [["nukeAgent", [LOCAL]]] : [["runRemoteRowChange", [ROW, { action: "nuke" }]]]);
       } finally {
         boundary.restore();
       }

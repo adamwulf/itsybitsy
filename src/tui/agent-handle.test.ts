@@ -367,6 +367,86 @@ describe("remote agent handle: peer requests", () => {
     expect(handle.openTerminal()).toBe(false);
     expect(calls.notices).toHaveLength(1);
   });
+
+  // Plan Phase 10.
+  test("N, ! and r make their change on the agent's machine and show the local notices, naming it <peer>/<repo>/<id>", async () => {
+    const row = remoteRow({ nickname: "Scout" });
+    const fixture = makeCtx({ remote: row });
+    const handle = remoteAgentHandle(fixture.ctx, row);
+    expect(handle.nickname).toBe("Scout");
+    await handle.setNickname("ranger");
+    await handle.setNickname(null);
+    await handle.reassign("lead");
+    await handle.reassign(null);
+    expect(fixture.calls.remoteChanges).toEqual([
+      [row, { action: "nickname", nickname: "ranger" }],
+      [row, { action: "nickname", nickname: null }],
+      [row, { action: "reassign", manager: "lead" }],
+      [row, { action: "reassign", manager: null }],
+    ]);
+    expect(fixture.calls.notices).toEqual([
+      'Nicknamed Laptop B/itsybitsy/worker-abc "ranger"',
+      "Cleared nickname for Laptop B/itsybitsy/worker-abc",
+      "Reassigned Laptop B/itsybitsy/worker-abc → lead",
+      "Reassigned Laptop B/itsybitsy/worker-abc → root",
+    ]);
+    // A nuke's reply output is its teardown warnings: the local warnings dialog.
+    fixture.scriptChange(Promise.resolve({ output: "Could not remove the worktree" }));
+    await handle.nuke();
+    expect(fixture.calls.remoteChanges.at(-1)).toEqual([row, { action: "nuke" }]);
+    expect(fixture.calls.notices.at(-1)).toBe("Nuked Laptop B/itsybitsy/worker-abc");
+    expect(fixture.ctx.dialog).toEqual({ type: "cleanup-warnings", text: "Nuked Laptop B/itsybitsy/worker-abc\n\nCould not remove the worktree", offset: 0 });
+  });
+
+  test("a refused or failed change is the local `… failed: <reason>` notice", async () => {
+    const row = remoteRow();
+    const fixture = makeCtx({ remote: row });
+    const handle = remoteAgentHandle(fixture.ctx, row);
+    for (const [run, notice] of [
+      [() => handle.setNickname("x"), "Nickname failed: Remote coordinators are read-only"],
+      [() => handle.nuke(), "Nuke failed: Remote coordinators are read-only"],
+      [() => handle.reassign("lead"), "Reassign failed: Remote coordinators are read-only"],
+    ] as const) {
+      fixture.scriptChange(Promise.reject(new Error("Remote coordinators are read-only")));
+      await run();
+      expect(fixture.calls.notices.at(-1)).toBe(notice);
+    }
+    expect(fixture.ctx.dialog).toBeNull();
+  });
+
+  test("r hands the peer's candidates to the picker once it answers; a failed read shows its reason and hands nothing", async () => {
+    const row = remoteRow();
+    const fixture = makeCtx({ remote: row });
+    const handle = remoteAgentHandle(fixture.ctx, row);
+    const opened: (readonly string[])[] = [];
+    const read = Promise.withResolvers<string[]>();
+    fixture.scriptCandidates(read.promise);
+    handle.reassignCandidates((candidates) => opened.push(candidates));
+    expect(fixture.calls.remoteCandidateReads).toEqual([row]);
+    expect(opened).toEqual([]);
+    read.resolve(["lead", "manager-def"]);
+    await Bun.sleep(0);
+    expect(opened).toEqual([["lead", "manager-def"]]);
+
+    fixture.scriptCandidates(Promise.reject(new Error("Laptop B is disconnected")));
+    handle.reassignCandidates((candidates) => opened.push(candidates));
+    await Bun.sleep(0);
+    expect(opened).toHaveLength(1);
+    expect(fixture.calls.notices).toEqual(["Laptop B is disconnected"]);
+  });
+
+  test("a local agent's candidates are the tree's rows by the shared rule, handed over before reassignCandidates returns", () => {
+    const agent = makeAgent({ id: "agent-1", repoPath: "/repos/api", repoName: "api" });
+    const lead = makeAgent({ id: "lead", repoPath: "/repos/api", repoName: "api" });
+    const worker = makeAgent({ id: "helper", repoPath: "/repos/api", repoName: "api", meta: { worker: true } as Agent["meta"] });
+    const other = makeAgent({ id: "elsewhere", repoPath: "/repos/web", repoName: "web" });
+    const { ctx, calls } = makeCtx({ flatList: [agent, lead, worker, other].map((a) => makeFlatAgent(a)) });
+    const handle = localAgentHandle(ctx, agent);
+    let opened: readonly string[] | null = null;
+    handle.reassignCandidates((candidates) => { opened = candidates; });
+    expect(opened as readonly string[] | null).toEqual(["lead"]);
+    expect(calls.remoteCandidateReads).toEqual([]);
+  });
 });
 
 describe("remote row handle", () => {

@@ -15,6 +15,8 @@ import { TUI, visibleWidth } from "@mariozechner/pi-tui";
 import type { CollectorHealth } from "../sandbox-collector-light";
 import type { RemoteControlStatus } from "../remote-control-light";
 import { setSendSpawnRunner, resetSendSpawnRunner, setKillPauseSpawnRunner, resetKillPauseSpawnRunner, setNukeResumeSpawnRunner, resetNukeResumeSpawnRunner, setNewAgentSpawnRunner, resetNewAgentSpawnRunner, setNewAgentCallerMetaReader, resetNewAgentCallerMetaReader, setDiffStatusSpawnRunner, resetDiffStatusSpawnRunner, setMergeSpawnRunner, resetMergeSpawnRunner, sealAgentRecord, pullSpawnCtx } from "../ib-commands";
+import * as ibCommands from "../ib-commands";
+import { sanitizeAgentNameInput } from "../validation";
 import { spawnCtx as lifecycleSpawnCtx } from "../agent-lifecycle";
 import { spawnCtx as tmuxPollerSpawnCtx } from "../tmux-poller";
 import { gitStatusSpawnCtx } from "../git-status";
@@ -16413,8 +16415,9 @@ describe("Unified peer repos in the Agents tree", () => {
     // the dialog must never open (SPEC §20.5: "a read answered once another
     // dialog is open or another row is selected opens nothing").
     const DEPTHS = Array.from({ length: 24 }, (_, depth) => depth);
-    const isOpen = (dashboard: DashboardComponent, type: "confirm" | "add-permission") => dashboard.dialog?.type === type;
-    for (const [key, type] of [["m", "confirm"], ["b", "add-permission"]] as const) {
+    const isOpen = (dashboard: DashboardComponent, type: "confirm" | "add-permission" | "fuzzy") => dashboard.dialog?.type === type;
+    // `r`'s candidates read too (plan Phase 10).
+    for (const [key, type] of [["m", "confirm"], ["b", "add-permission"], ["r", "fuzzy"]] as const) {
       for (const meanwhile of ["selects another row", "opens another dialog"] as const) {
         test(`${key}: a peer answer that arrives just as the user ${meanwhile} opens nothing, at every microtask depth`, async () => {
           let reachedBeforeOpen = 0;
@@ -16423,7 +16426,8 @@ describe("Unified peer repos in the Agents tree", () => {
             selectByKey(dashboard, WORKER_KEY);
             const answer = Promise.withResolvers<void>();
             if (key === "m") spyOn(service, "runRemoteLifecycle").mockImplementation(() => answer.promise.then(() => ({ output: "Ready to merge" })));
-            else service.remotePermissions.mockImplementationOnce(() => answer.promise.then(() => ({ canSpawnChildren: true })));
+            else if (key === "b") service.remotePermissions.mockImplementationOnce(() => answer.promise.then(() => ({ canSpawnChildren: true })));
+            else service.fetchReassignCandidates.mockImplementationOnce(() => answer.promise.then(() => ["manager-def"]));
             dashboard.handleInput(key);
             answer.resolve();
             for (let i = 0; i < depth; i++) await Promise.resolve();
@@ -16535,6 +16539,269 @@ describe("Unified peer repos in the Agents tree", () => {
       } finally {
         running.mockRestore();
         dashboard.stopPolling();
+      }
+    });
+  });
+
+  // Plan Phase 10: `N`, `!` and `r` on a remote agent, with the local
+  // dialogs and notices, naming the agent by <peer>/<repo>/<id>, each request
+  // a pending command through its machine (SPEC §20.4 "Remote nickname, nuke
+  // and reassign").
+  describe("N, ! and r on a remote agent", () => {
+    const header = (dashboard: DashboardComponent) => stripAnsi(dashboard.render(WIDTH)[0]!);
+    const NO_PARENT = "(No parent - make root)";
+    const target = { id: "worker-abc", repo: "itsybitsy" };
+
+    test("N opens the local nickname dialog pre-filled with the peer's nickname, then sets and clears it on the peer", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const run = spyOn(service, "runRemoteLifecycle");
+      dashboard.handleInput("N");
+      const input = assertDialog(dashboard.dialog, "input");
+      expect(input.prompt).toBe(`Nickname for ${WORKER_KEY} (empty to clear):`);
+      expect(input.value).toBe("abc-nick");
+      expect(input.sanitize).toBe(sanitizeAgentNameInput);
+      expect(run).not.toHaveBeenCalled();
+      const pending = Promise.withResolvers<{ output: string }>();
+      run.mockReturnValueOnce(pending.promise);
+      input.onSubmit("  scout ");
+      expect(dashboard.dialog).toBeNull();
+      expect(run.mock.calls).toEqual([[PEER_B, { ...target, action: "nickname", nickname: "scout" }]]);
+      expect(header(dashboard)).toContain(`nickname ${WORKER_KEY}…`);
+      pending.resolve({ output: "" });
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nicknamed ${WORKER_KEY} "scout"`);
+      expect(header(dashboard)).not.toContain(`nickname ${WORKER_KEY}…`);
+
+      // Empty clears.
+      run.mockResolvedValueOnce({ output: "" });
+      dashboard.handleInput("N");
+      assertDialog(dashboard.dialog, "input").onSubmit("");
+      await dashboard.flushPendingActions();
+      expect(run.mock.calls.at(-1)).toEqual([PEER_B, { ...target, action: "nickname", nickname: null }]);
+      expect(dashboard.notice).toBe(`Cleared nickname for ${WORKER_KEY}`);
+
+      // A collision the peer finds is the local failure notice.
+      run.mockRejectedValueOnce(new Error('Error: nickname "scout" is already used by agent other-1'));
+      dashboard.handleInput("N");
+      assertDialog(dashboard.dialog, "input").onSubmit("scout");
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nickname failed: Error: nickname "scout" is already used by agent other-1`);
+    });
+
+    test("N on a remote agent without a nickname pre-fills empty", () => {
+      const { dashboard } = setup();
+      selectByKey(dashboard, agentKey(PEER_B, "itsybitsy", "manager-def"));
+      dashboard.handleInput("N");
+      expect(assertDialog(dashboard.dialog, "input").value).toBe("");
+    });
+
+    test("! opens the local FORCE KILL confirm, then nukes on the peer and shows its teardown warnings in their own dialog", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const run = spyOn(service, "runRemoteLifecycle");
+      dashboard.handleInput("!");
+      const confirm = assertDialog(dashboard.dialog, "confirm");
+      expect(confirm.prompt).toBe(`${RED}FORCE KILL ${WORKER_KEY}? This cannot be undone.${RESET}`);
+      expect(confirm.confirmLabel).toBe("Nuke");
+      expect(confirm.focusedButton).toBe("cancel");
+      dashboard.closeDialog();
+      expect(run).not.toHaveBeenCalled();
+
+      dashboard.handleInput("!");
+      const pending = Promise.withResolvers<{ output: string }>();
+      run.mockReturnValueOnce(pending.promise);
+      assertDialog(dashboard.dialog, "confirm").onYes();
+      expect(run.mock.calls).toEqual([[PEER_B, { ...target, action: "nuke" }]]);
+      expect(header(dashboard)).toContain(`nuke ${WORKER_KEY}…`);
+      pending.resolve({ output: "Could not remove the worktree" });
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nuked ${WORKER_KEY}`);
+      expect(assertDialog(dashboard.dialog, "cleanup-warnings").text).toBe(`Nuked ${WORKER_KEY}\n\nCould not remove the worktree`);
+      dashboard.closeDialog();
+
+      // Without warnings, only the notice.
+      run.mockResolvedValueOnce({ output: "" });
+      dashboard.handleInput("!");
+      assertDialog(dashboard.dialog, "confirm").onYes();
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nuked ${WORKER_KEY}`);
+      expect(dashboard.dialog).toBeNull();
+
+      run.mockRejectedValueOnce(new Error("outcome unknown — check Laptop B"));
+      dashboard.handleInput("!");
+      assertDialog(dashboard.dialog, "confirm").onYes();
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe("Nuke failed: outcome unknown — check Laptop B");
+      expect(dashboard.dialog).toBeNull();
+    });
+
+    test("! on a remote agent never offers this machine's nuke-all", () => {
+      const { dashboard } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      agentActions.handleNuke(dashboard);
+      expect(assertDialog(dashboard.dialog, "confirm").prompt).not.toContain("NUKE ALL");
+      dashboard.closeDialog();
+      // A remote-only header has no agent: the handler does nothing, though the guard refuses `!` there first.
+      selectByKey(dashboard, repoKey("other-repo"));
+      expect(dashboard.refuseKey("!")).toBe(true);
+      agentActions.handleNuke(dashboard);
+      expect(dashboard.dialog).toBeNull();
+    });
+
+    test("r reads the peer's candidates as a pending command, then opens the local picker and reassigns on the peer", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const read = Promise.withResolvers<string[]>();
+      service.fetchReassignCandidates.mockImplementationOnce(() => read.promise);
+      dashboard.handleInput("r");
+      expect(service.fetchReassignCandidates.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
+      expect(header(dashboard)).toContain(`reassign ${WORKER_KEY}…`);
+      expect(dashboard.dialog).toBeNull();
+      read.resolve(["manager-def", "lead"]);
+      await waitFor(() => dashboard.dialog !== null, { message: "the reassign picker" });
+      const picker = assertDialog(dashboard.dialog, "fuzzy");
+      expect(picker.prompt).toBe(`Reassign ${WORKER_KEY} to:`);
+      expect(picker.allItems).toEqual([NO_PARENT, "manager-def", "lead"]);
+      expect(picker.selectedIndex).toBe(0);
+      expect(header(dashboard)).not.toContain(`reassign ${WORKER_KEY}…`);
+
+      const run = spyOn(service, "runRemoteLifecycle");
+      const change = Promise.withResolvers<{ output: string }>();
+      run.mockReturnValueOnce(change.promise);
+      picker.onSelect(2);
+      expect(dashboard.dialog).toBeNull();
+      expect(run.mock.calls).toEqual([[PEER_B, { ...target, action: "reassign", manager: "lead" }]]);
+      expect(header(dashboard)).toContain(`reassign ${WORKER_KEY}…`);
+      change.resolve({ output: "" });
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Reassigned ${WORKER_KEY} → lead`);
+
+      // "(No parent)" makes it a root.
+      service.fetchReassignCandidates.mockResolvedValueOnce(["manager-def"]);
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.dialog !== null, { message: "the reassign picker" });
+      run.mockResolvedValueOnce({ output: "" });
+      assertDialog(dashboard.dialog, "fuzzy").onSelect(0);
+      await dashboard.flushPendingActions();
+      expect(run.mock.calls.at(-1)).toEqual([PEER_B, { ...target, action: "reassign", manager: null }]);
+      expect(dashboard.notice).toBe(`Reassigned ${WORKER_KEY} → root`);
+
+      // The peer's revalidation refuses a parent that changed meanwhile.
+      service.fetchReassignCandidates.mockResolvedValueOnce(["manager-def"]);
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.dialog !== null, { message: "the reassign picker" });
+      run.mockRejectedValueOnce(new Error("Circular dependency: 'manager-def' is a descendant of 'worker-abc'"));
+      assertDialog(dashboard.dialog, "fuzzy").onSelect(1);
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe("Reassign failed: Circular dependency: 'manager-def' is a descendant of 'worker-abc'");
+    });
+
+    test("r with a failed candidates read shows its reason and opens nothing; one answered after the selection moved opens nothing", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      service.fetchReassignCandidates.mockRejectedValueOnce(new Error("Laptop B is disconnected"));
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.notice === "Laptop B is disconnected", { message: "the read failure" });
+      expect(dashboard.dialog).toBeNull();
+      const late = Promise.withResolvers<string[]>();
+      service.fetchReassignCandidates.mockImplementationOnce(() => late.promise);
+      dashboard.handleInput("r");
+      dashboard.handleInput("j");
+      late.resolve(["manager-def"]);
+      await Bun.sleep(0);
+      expect(dashboard.dialog).toBeNull();
+    });
+
+    test("under the startup caller's denial N, ! and r refuse in their own words and never ask the peer", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const reason = "Remote starts require a human caller";
+      service.remoteStartDenial = reason;
+      const run = spyOn(service, "runRemoteLifecycle");
+      dashboard.handleInput("N");
+      assertDialog(dashboard.dialog, "input").onSubmit("scout");
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nickname failed: ${remoteLifecycleDenial(reason, "nickname")}`);
+      dashboard.handleInput("!");
+      assertDialog(dashboard.dialog, "confirm").onYes();
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nuke failed: ${remoteLifecycleDenial(reason, "nuke")}`);
+      dashboard.handleInput("r");
+      await waitFor(() => dashboard.notice === remoteLifecycleDenial(reason, "reassign"), { message: "the reassign denial" });
+      expect(dashboard.dialog).toBeNull();
+      expect(run).not.toHaveBeenCalled();
+      expect(service.fetchReassignCandidates).not.toHaveBeenCalled();
+      expect(remoteLifecycleDenial(reason, "reassign")).toBe("Remote reassign requires a human caller");
+    });
+
+    test("one command at a time per agent: a pending read holds the others back", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const read = Promise.withResolvers<string[]>();
+      service.fetchReassignCandidates.mockImplementationOnce(() => read.promise);
+      dashboard.handleInput("r");
+      const run = spyOn(service, "runRemoteLifecycle").mockResolvedValue({ output: "" });
+      dashboard.handleInput("!");
+      assertDialog(dashboard.dialog, "confirm").onYes();
+      await dashboard.flushPendingActions();
+      expect(dashboard.notice).toBe(`Nuke failed: A remote command is already pending for ${WORKER_KEY}`);
+      expect(run).not.toHaveBeenCalled();
+      read.resolve([]);
+      await waitFor(() => dashboard.dialog?.type === "fuzzy", { message: "the reassign picker" });
+      expect(assertDialog(dashboard.dialog, "fuzzy").allItems).toEqual([NO_PARENT]);
+    });
+
+    test("the same id on another machine, in another repo of the same peer, and locally each reach only their own agent", async () => {
+      const { dashboard, service, local } = setup();
+      const [b, ...rest] = links();
+      service.set({ links: [{ ...b!, agents: [...b!.agents!, remote("agent-1", "itsybitsy")] }, ...rest] });
+      const run = spyOn(service, "runRemoteLifecycle").mockResolvedValue({ output: "" });
+      const rename = spyOn(ibCommands, "renameAgent").mockResolvedValue({ ok: true, exitCode: 0, stdout: "", stderr: "" });
+      const reassign = spyOn(ibCommands, "reassignAgent");
+      try {
+        for (const [peer, repo] of [[PEER_B, "other-repo"], [PEER_B, "itsybitsy"], [PEER_C, "app"]] as const) {
+          selectByKey(dashboard, agentKey(peer, repo, "agent-1"));
+          service.fetchReassignCandidates.mockResolvedValueOnce([]);
+          dashboard.handleInput("r");
+          await waitFor(() => dashboard.dialog?.type === "fuzzy", { message: "the reassign picker" });
+          dashboard.closeDialog();
+          dashboard.handleInput("N");
+          assertDialog(dashboard.dialog, "input").onSubmit("twin");
+          await dashboard.flushPendingActions();
+          expect(service.fetchReassignCandidates.mock.calls.at(-1)).toEqual([peer, repo, "agent-1"]);
+          expect(run.mock.calls.at(-1)).toEqual([peer, { id: "agent-1", repo, action: "nickname", nickname: "twin" }]);
+          expect(dashboard.notice).toBe(`Nicknamed ${agentKey(peer, repo, "agent-1")} "twin"`);
+        }
+        // The local agent-1: the local picker and renameAgent, no peer call.
+        const reads = service.fetchReassignCandidates.mock.calls.length;
+        const changes = run.mock.calls.length;
+        for (let i = 0; i < 30 && dashboard.agentTree.selectedAgent !== local; i++) dashboard.handleInput("k");
+        expect(dashboard.agentTree.selectedAgent).toBe(local);
+        dashboard.handleInput("r");
+        expect(assertDialog(dashboard.dialog, "fuzzy").prompt).toBe("Reassign agent-1 to:");
+        dashboard.closeDialog();
+        dashboard.handleInput("N");
+        assertDialog(dashboard.dialog, "input").onSubmit("twin");
+        await dashboard.flushPendingActions();
+        expect(rename.mock.calls).toEqual([[local, "twin"]]);
+        expect(dashboard.notice).toBe(`Nicknamed agent-1 "twin"`);
+        expect(service.fetchReassignCandidates.mock.calls.length).toBe(reads);
+        expect(run.mock.calls.length).toBe(changes);
+        expect(reassign).not.toHaveBeenCalled();
+      } finally {
+        rename.mockRestore();
+        reassign.mockRestore();
+      }
+    });
+
+    test("a remote repo coordinator refuses N, ! and r as read-only", () => {
+      const { dashboard } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      const row = dashboard.agentTree.selectedRemote!;
+      for (const key of ["N", "!", "r"]) {
+        expect(rowAllowsKey(dashboard, key)).toBe(true);
+        expect(row.kind === "remote-agent" && rowAllowsKey(dashboard, key, remoteAgentHandle(dashboard, { ...row, remote: { ...row.remote, agentType: "repo-coordinator" } }))).toBe(false);
       }
     });
   });

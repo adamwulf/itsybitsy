@@ -1338,6 +1338,17 @@ describe("reassign picker and @ jump over the tree pipeline's cycle, self-manage
     expect(reassignItems("agent-spoke")).toEqual([NO_PARENT, "agent-cyc-a", "agent-cyc-c", "agent-cyc-b", "agent-self"]);
   });
 
+  // Plan Phase 10: the rule reads `meta.worker`, so a custom type counts by what its record says.
+  test("reassign leaves out an agent of a custom worker type and offers one of a custom non-worker type", () => {
+    const make = (id: string, agentType: string, worker: boolean) =>
+      makeAgent({ id, repoPath: "/repos/forest", repoName: FOREST_REPO, meta: { agentType, worker } as Agent["meta"] });
+    const agent = make("agent-x", "worker", true);
+    const flatList = [agent, make("agent-researcher", "researcher", true), make("agent-planner", "planner", false)].map((a) => makeFlatAgent(a));
+    const { ctx, dialogs } = makeMockCtx({ agent, flatList });
+    handleReassign(ctx);
+    expect(assertDialog(dialogs[0]!, "fuzzy").allItems).toEqual([NO_PARENT, "agent-planner"]);
+  });
+
   test("@ lists the cycle members, the self-managed agent and a coordinator's children, and selecting one selects it", () => {
     const forest = managerForest();
     const { ctx, dialogs } = makeMockCtx({ flatList: forest.flatList });

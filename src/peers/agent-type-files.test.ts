@@ -44,7 +44,7 @@ describe("readAgentTypeFiles", () => {
     await Bun.write(join(dir, "README.txt"), "notes");
     await Bun.write(join(dir, "upper.MD"), "unrelated");
     await Bun.write(join(home, "outside.md"), "outside");
-    await symlink(join(home, "outside.md"), join(dir, "alias.md"));
+    await symlink(join(home, "outside.md"), join(dir, "alias.txt"));
     expect(await readAgentTypeFiles()).toEqual([
       { name: "_all.md", content: "instructions\n" },
       { name: "_non_coordinator.md", content: "" },
@@ -52,9 +52,25 @@ describe("readAgentTypeFiles", () => {
     ]);
   });
 
-  test("treats a missing directory as empty and rejects oversized or invalid UTF-8 files", async () => {
-    expect(await readAgentTypeFiles()).toEqual([]);
+  test("rejects a missing directory and accepts a deliberately empty directory", async () => {
+    await expect(readAgentTypeFiles()).rejects.toThrow("Agent type directory is missing");
     expect(await readdir(home)).toEqual([]);
+    await mkdir(root);
+    await expect(readAgentTypeFiles()).rejects.toThrow("Agent type directory is missing");
+    await mkdir(dir);
+    expect(await readAgentTypeFiles()).toEqual([]);
+    expect(await readdir(root)).toEqual(["agent-types"]);
+  });
+
+  test("rejects a top-level Markdown symlink without reading its target", async () => {
+    await mkdir(dir, { recursive: true });
+    await Bun.write(join(dir, "worker.md"), "regular type");
+    await Bun.write(join(home, "outside.md"), "symlinked type");
+    await symlink(join(home, "outside.md"), join(dir, "_all.md"));
+    await expect(readAgentTypeFiles()).rejects.toThrow('Cannot publish symlinked agent type "_all.md"');
+  });
+
+  test("rejects oversized or invalid UTF-8 files", async () => {
     await mkdir(dir, { recursive: true });
     const file = join(dir, "worker.md");
     await Bun.write(file, "x".repeat(AGENT_TYPE_FILE_LIMITS.maxFileBytes + 1));
@@ -90,7 +106,8 @@ describe("replaceAgentTypeFiles", () => {
     ];
     const backup = await replaceAgentTypeFiles(incoming);
 
-    expect(await readAgentTypeFiles()).toEqual(incoming);
+    expect(await Bun.file(join(dir, "_all.md")).text()).toBe("new layer\n");
+    expect(await Bun.file(join(dir, "helper.md")).text()).toBe("");
     expect((await readdir(dir)).sort()).toEqual(["_all.md", "folder.md", "helper.md", "keep.txt", "symlink.md"]);
     expect(await Bun.file(join(dir, "folder.md", "nested.md")).text()).toBe("nested");
     expect(await Bun.file(join(dir, "keep.txt")).text()).toBe("local");

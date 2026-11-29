@@ -80,12 +80,12 @@ async function withAgentTypeLock<T>(root: string, lock: number, action: () => Pr
   }
 }
 
-async function regularMarkdownNames(path: string) {
+async function markdownEntries(path: string) {
   const directory = await openIfPresent(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   if (!directory) return null;
   try {
     const entries = await readdir(path, { withFileTypes: true });
-    return entries.filter(entry => entry.isFile() && entry.name.endsWith(".md")).map(entry => entry.name).sort();
+    return entries.filter(entry => entry.name.endsWith(".md"));
   } finally {
     await directory.close();
   }
@@ -94,8 +94,12 @@ async function regularMarkdownNames(path: string) {
 export async function readAgentTypeFiles(): Promise<AgentTypeFile[]> {
   const root = join(userHome(), ".itsybitsy");
   const dir = join(root, "agent-types");
-  return await withAgentTypeLock(root, LOCK_SH, async () => {
-    const names = await regularMarkdownNames(dir) ?? [];
+  const snapshot = await withAgentTypeLock(root, LOCK_SH, async () => {
+    const entries = await markdownEntries(dir);
+    if (!entries) return null;
+    const symlink = entries.find(entry => entry.isSymbolicLink());
+    if (symlink) throw new Error(`Cannot publish symlinked agent type ${JSON.stringify(symlink.name)}`);
+    const names = entries.filter(entry => entry.isFile()).map(entry => entry.name).sort();
     if (names.length > AGENT_TYPE_FILE_LIMITS.maxFiles) throw new Error("Too many agent type files");
     const seen = new Set<string>();
     const files: AgentTypeFile[] = [];
@@ -124,7 +128,9 @@ export async function readAgentTypeFiles(): Promise<AgentTypeFile[]> {
       }
     }
     return files;
-  }) ?? [];
+  });
+  if (!snapshot) throw new Error("Agent type directory is missing. Run ib init-types before publishing.");
+  return snapshot;
 }
 
 async function cleanStage(path: string) {
@@ -231,7 +237,8 @@ export async function replaceAgentTypeFiles(files: AgentTypeFile[]): Promise<str
   const dir = join(root, "agent-types");
   await mkdir(root, { recursive: true, mode: 0o700 });
   const backup = await withAgentTypeLock(root, LOCK_EX, async () => {
-    const oldNames = await regularMarkdownNames(dir);
+    const entries = await markdownEntries(dir);
+    const oldNames = entries?.filter(entry => entry.isFile()).map(entry => entry.name).sort() ?? null;
     const stage = await mkdtemp(join(oldNames ? dir : root, ".publish-"));
     const previous = join(stage, "previous");
     const next = join(stage, "next");

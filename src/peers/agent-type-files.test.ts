@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, mkdir, readdir, readlink, rename, rm, stat, symlink, truncate } from "node:fs/promises";
+import { chmod, link, mkdtemp, mkdir, readdir, readlink, rename, rm, stat, symlink, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetUserHome, setUserHome } from "../home";
@@ -151,6 +151,15 @@ describe("replaceAgentTypeFiles", () => {
     expect((await unzip(backup, "-p", "Worker.md")).toString()).toBe("old");
   });
 
+  test("backs up both names of an existing hard-linked agent type", async () => {
+    await mkdir(dir, { recursive: true });
+    await Bun.write(join(dir, "first.md"), "old");
+    await link(join(dir, "first.md"), join(dir, "second.md"));
+    const backup = await replaceAgentTypeFiles([]);
+    expect((await unzip(backup, "-Z1")).toString().trim().split("\n").sort()).toEqual(["first.md", "second.md"]);
+    expect(await readAgentTypeFiles()).toEqual([]);
+  });
+
   test("rejects invalid names, duplicates, and UTF-8 limits before touching disk", async () => {
     for (const name of [
       "../outside.md", "/absolute.md", "sub/nested.md", "sub\\nested.md", "C:worker.md", ".md",
@@ -260,13 +269,33 @@ describe("replaceAgentTypeFiles", () => {
     })).rejects.toThrow("Pairing ended");
     expect(await readdir(dir)).toEqual(["old.md"]);
     expect((await stat(dir)).ino).toBe(originalInode);
+    expect(await readdir(backups)).toEqual([]);
 
     await replaceAgentTypeFiles(incoming, async () => {
       expect((await stat(dir)).ino).toBe(originalInode);
-      expect(await readdir(backups)).toHaveLength(2);
+      expect(await readdir(backups)).toHaveLength(1);
     });
     expect((await stat(dir)).ino).not.toBe(originalInode);
     expect(await readAgentTypeFiles()).toEqual(incoming);
+  });
+
+  test("keeps an in-place edit that happens after the backup and removes the unused ZIP", async () => {
+    await mkdir(dir, { recursive: true });
+    const type = join(dir, "worker.md");
+    await Bun.write(type, "old");
+    const originalDirectory = await stat(dir);
+    const originalType = await stat(type);
+
+    await expect(replaceAgentTypeFiles([{ name: "worker.md", content: "published" }], async () => {
+      expect(await readdir(backups)).toHaveLength(1);
+      await writeFile(type, "new");
+      expect((await stat(dir)).ctimeMs).toBe(originalDirectory.ctimeMs);
+      expect((await stat(type)).ino).toBe(originalType.ino);
+    })).rejects.toThrow('Agent type "worker.md" changed while staging the replacement');
+
+    expect(await readAgentTypeFiles()).toEqual([{ name: "worker.md", content: "new" }]);
+    expect(await readdir(backups)).toEqual([]);
+    expect((await readdir(root)).sort()).toEqual(["agent-types", "agent-types-backups"]);
   });
 
   test("serializes concurrent replacements and snapshots into complete sets", async () => {

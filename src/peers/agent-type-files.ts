@@ -1,7 +1,7 @@
 import { dlopen, FFIType } from "bun:ffi";
 import { randomUUID } from "node:crypto";
-import { constants, lstatSync, renameSync } from "node:fs";
-import type { Dirent } from "node:fs";
+import { constants, lstatSync, renameSync, unlinkSync } from "node:fs";
+import type { Dirent, Stats } from "node:fs";
 import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { flock, LOCK_EX, LOCK_NB, LOCK_SH } from "../file-lock";
@@ -9,6 +9,7 @@ import { userHome } from "../home";
 import { logWarning } from "../watch-log";
 
 export type AgentTypeFile = { name: string; content: string };
+type BackupFile = { path: string; stat: Stats };
 
 export const AGENT_TYPE_FILE_LIMITS = {
   maxFiles: 128,
@@ -99,6 +100,15 @@ async function markdownEntries(path: string) {
   }
 }
 
+function sameInode(before: Stats | undefined, after: Stats | undefined) {
+  return before?.ino === after?.ino && before?.dev === after?.dev;
+}
+
+function sameFile(before: Stats | undefined, after: Stats | undefined) {
+  return sameInode(before, after) && before?.size === after?.size &&
+    before?.mtimeMs === after?.mtimeMs && before?.ctimeMs === after?.ctimeMs;
+}
+
 async function readMarkdown(path: string, buffer: Buffer, checkSize: (size: number) => void) {
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
@@ -112,7 +122,8 @@ async function readMarkdown(path: string, buffer: Buffer, checkSize: (size: numb
       size += bytesRead;
     }
     checkSize(size);
-    return { contents: buffer.subarray(0, size), mode: stat.mode & 0o777 };
+    if (!sameFile(stat, await file.stat())) throw new Error("Agent type file changed while being read");
+    return { contents: buffer.subarray(0, size), stat };
   } finally {
     await file.close();
   }
@@ -198,7 +209,7 @@ async function runFileTool(cmd: string[], cwd: string, timeout: number, action: 
   if (status !== 0) throw new Error(`${action} failed (${child.signalCode ?? `exit ${status}`})`);
 }
 
-async function saveBackup(root: string, previous: string, hasFiles: boolean) {
+async function saveBackup(root: string, previous: string, hasFiles: boolean): Promise<BackupFile> {
   const backups = join(root, "agent-types-backups");
   await mkdir(backups, { recursive: true, mode: 0o700 });
   if (!(await lstat(backups)).isDirectory()) throw new Error("Agent type backup path must be a plain directory");
@@ -217,34 +228,43 @@ async function saveBackup(root: string, previous: string, hasFiles: boolean) {
       await writeFile(archive, emptyZip, { flag: "wx", mode: 0o600 });
     }
     // Publish the complete archive without replacing any earlier backup.
+    const stat = await lstat(archive);
     await link(archive, backup);
-    return backup;
+    return { path: backup, stat };
   } finally {
     await cleanStage(staging);
   }
 }
 
-async function stageMarkdown(next: string, previous: string, oldNames: string[], files: AgentTypeFile[]) {
-  const modes = new Map<string, number>();
+function discardBackup(backup: BackupFile) {
+  try {
+    if (sameInode(backup.stat, lstatSync(backup.path, { throwIfNoEntry: false }))) unlinkSync(backup.path);
+  } catch (error) {
+    logWarning(`[peers] Could not remove unused agent type backup ${backup.path}: ${error}`);
+  }
+}
+
+async function stageMarkdown(dir: string, next: string, previous: string, oldNames: string[], files: AgentTypeFile[]) {
+  const originals = new Map<string, Stats>();
   const buffer = Buffer.allocUnsafe(BACKUP_MAX_FILE_BYTES + 1);
   let total = 0;
   if (oldNames.length > BACKUP_MAX_FILES) throw new Error("Too many agent type files to back up");
+  // Detach all staged hard links before reading the originals. Unlink changes
+  // ctime, and several names can share one inode.
+  for (const name of oldNames) await unlink(join(next, name));
   for (const name of oldNames) {
-    const target = join(next, name);
     const limit = Math.min(buffer.length, BACKUP_MAX_TOTAL_BYTES - total + 1);
-    const { contents, mode } = await readMarkdown(target, buffer.subarray(0, limit), size => {
+    const { contents, stat } = await readMarkdown(join(dir, name), buffer.subarray(0, limit), size => {
       if (size > BACKUP_MAX_FILE_BYTES) throw new Error(`Agent type ${JSON.stringify(name)} exceeds the backup per-file byte limit`);
       if (total + size > BACKUP_MAX_TOTAL_BYTES) throw new Error("Agent type files exceed the backup total byte limit");
     });
     await writeFile(join(previous, name), contents, { flag: "wx", mode: 0o600 });
-    modes.set(name, mode);
+    originals.set(name, stat);
     total += contents.length;
-    // Detach the hard link before creating new content, even for the same name.
-    await unlink(target);
   }
   for (const { name, content } of files) {
     const target = join(next, name);
-    const mode = modes.get(name) ?? 0o600;
+    const mode = (originals.get(name)?.mode ?? 0o600) & 0o777;
     try {
       await writeFile(target, content, { flag: "wx", mode: 0o600 });
     } catch (error) {
@@ -255,6 +275,7 @@ async function stageMarkdown(next: string, previous: string, oldNames: string[],
     }
     await chmod(target, mode);
   }
+  return originals;
 }
 
 let exchangeDirectories: ((staged: Buffer, live: Buffer) => number) | undefined;
@@ -295,6 +316,7 @@ export async function replaceAgentTypeFiles(files: AgentTypeFile[], beforeCommit
     const stage = await mkdtemp(join(root, ".agent-types-publish-"));
     const previous = join(stage, "previous");
     const next = join(stage, "next");
+    let unusedBackup: BackupFile | undefined;
     try {
       await mkdir(previous);
       if (oldDirectory) {
@@ -308,13 +330,18 @@ export async function replaceAgentTypeFiles(files: AgentTypeFile[], beforeCommit
       const stagedEntries = (await markdownEntries(next))!;
       rejectMarkdownSymlink(stagedEntries, "replace");
       const oldNames = stagedEntries.filter(entry => entry.isFile()).map(entry => entry.name).sort();
-      await stageMarkdown(next, previous, oldNames, snapshot);
+      const originals = await stageMarkdown(dir, next, previous, oldNames, snapshot);
       const backup = await saveBackup(root, previous, oldNames.length > 0);
+      unusedBackup = backup;
       const swap = oldDirectory && directoryExchange();
       await beforeCommit?.();
-      const current = lstatSync(dir, { throwIfNoEntry: false });
-      if (current?.ino !== oldDirectory?.ino || current?.dev !== oldDirectory?.dev || current?.ctimeMs !== oldDirectory?.ctimeMs) {
+      if (!sameFile(oldDirectory, lstatSync(dir, { throwIfNoEntry: false }))) {
         throw new Error("Agent type directory changed while staging the replacement");
+      }
+      for (const [name, stat] of originals) {
+        if (!sameFile(stat, lstatSync(join(dir, name), { throwIfNoEntry: false }))) {
+          throw new Error(`Agent type ${JSON.stringify(name)} changed while staging the replacement`);
+        }
       }
       if (swap) {
         if (swap(Buffer.from(next + "\0"), Buffer.from(dir + "\0")) !== 0) {
@@ -323,8 +350,10 @@ export async function replaceAgentTypeFiles(files: AgentTypeFile[], beforeCommit
       } else {
         renameSync(next, dir);
       }
-      return backup;
+      unusedBackup = undefined;
+      return backup.path;
     } finally {
+      if (unusedBackup) discardBackup(unusedBackup);
       await cleanStage(stage);
     }
   });

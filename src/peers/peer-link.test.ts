@@ -146,7 +146,7 @@ async function rawRequest(conn: MemoryConnection, bytes: Uint8Array): Promise<Ui
 const decodeText = (bytes: Uint8Array | Error) => JSON.parse(new TextDecoder().decode(bytes as Uint8Array));
 
 describe("agent type publish protocol", () => {
-  test("awaits replacement before acknowledging an empty snapshot", async () => {
+  test("awaits replacement before acknowledging an empty snapshot and refuses overlapping publishes", async () => {
     const saved = Promise.withResolvers<string>();
     const replace = mock(() => saved.promise);
     const host = serve({ replaceAgentTypeFiles: replace });
@@ -157,6 +157,10 @@ describe("agent type publish protocol", () => {
       await waitFor(() => replace.mock.calls.length === 1);
       expect(replace).toHaveBeenCalledWith([]);
       expect(answered).toBe(false);
+      await expect(requestPublishAgentTypes(host.a, encodeAgentTypePublish([]), "Desk", host.clock.setTimer))
+        .rejects.toThrow("busy, try again");
+      expect(await requestAgents(host.a, host.clock.setTimer)).toEqual({ coordinator: null, repos: [], agents: [], questions: [] });
+      expect(replace).toHaveBeenCalledTimes(1);
       saved.resolve("backup");
       await publishing;
       expect(host.logs).toContain("peer link: Alice published 0 agent type files; backup: backup");

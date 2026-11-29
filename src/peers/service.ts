@@ -498,6 +498,7 @@ export class PeerService {
   }
 
   private readonly headerReaders = new Set<import("./pairing").PairStream>();
+  private readonly agentTypePublishSlot = { busy: false };
   /** The `ib peer attach` socket, from a successful bind until closeEndpoint. */
   private terminalRelay: Promise<TerminalRelay | null> | null = null;
   private readonly paneReaders = new Set<string>();
@@ -1486,6 +1487,7 @@ export class PeerService {
           now: this.deps.now,
           peerName: (id) => this.peerName(id),
           replaceAgentTypeFiles: this.deps.replaceAgentTypeFiles,
+          agentTypePublishSlot: this.agentTypePublishSlot,
           lifecycle: this.deps.remoteLifecycle && ((request, readPeerName) =>
             acceptRemoteLifecycle(request, readPeerName, this.deps.remoteLifecycle!, this.deps.log)),
           acknowledgeQuestion: this.deps.remoteQuestions && ((repo, id, readPeerName) =>

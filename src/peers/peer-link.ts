@@ -1738,6 +1738,8 @@ export interface PeerResponderDeps {
   /** Shared by all connections served by this ib watch. */
   paneReaders?: Set<string>;
   headerReaders?: Set<PairStream>;
+  /** One publish body or replacement at a time, shared across the endpoint's connections. */
+  agentTypePublishSlot?: { busy: boolean };
   /** The right-pane reads' slots, shared by all connections served by this ib watch. Without it each connection counts its own. */
   rightPaneReads?: RightPaneReadSlots;
   setTimer(ms: number, fn: () => void): () => void;
@@ -1787,6 +1789,7 @@ export interface PeerResponderDeps {
  */
 export async function serveTrustedConnection(conn: PairConnection, deps: PeerResponderDeps): Promise<void> {
   const headerReaders = deps.headerReaders ??= new Set();
+  const agentTypePublishSlot = deps.agentTypePublishSlot ??= { busy: false };
   const from = shortPeerId(conn.remoteId);
   const now = deps.now ?? Date.now;
   const lifetime = new AbortController();
@@ -1794,7 +1797,7 @@ export async function serveTrustedConnection(conn: PairConnection, deps: PeerRes
   const readPeerName = deps.peerName.bind(deps);
   /** The pairing lookup, bounded by the IO deadline and the connection's life. Throws when it did not finish. */
   const lookup = (id = conn.remoteId) => waitForIO({ setTimer: deps.setTimer, signal: lifetime.signal }, () => readPeerName(id));
-  const served: ServedDeps = { ...deps, rightPaneReads: deps.rightPaneReads ?? new RightPaneReadSlots(), peerName: async id => {
+  const served: ServedDeps = { ...deps, agentTypePublishSlot, rightPaneReads: deps.rightPaneReads ?? new RightPaneReadSlots(), peerName: async id => {
     try { return await lookup(id); }
     catch (err) {
       // A lookup cut short by the close adds nothing to the disconnect line.
@@ -2270,7 +2273,7 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
 };
 
 /** The deps a request is served with: the connection's bounded pairing lookup, and the right-pane reads' slots. */
-type ServedDeps = PeerResponderDeps & { rightPaneReads: RightPaneReadSlots };
+type ServedDeps = PeerResponderDeps & Required<Pick<PeerResponderDeps, "rightPaneReads" | "agentTypePublishSlot">>;
 
 /** The table's entry for `op`, by own property only, so `constructor` or `__proto__` is no op. */
 function peerOp(op: string): PeerOp | undefined {
@@ -2354,15 +2357,21 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
         } else if (op === AGENT_TYPE_PUBLISH_OP) {
           publishing = true;
           if (!deps.replaceAgentTypeFiles) throw new Error(AGENT_TYPE_PUBLISH_UNAVAILABLE);
-          const deadline = new AbortController();
-          const cancel = deps.setTimer(AGENT_TYPE_PUBLISH_TIMEOUT_MS, () =>
-            deadline.abort(new TransferIdleError("Agent type snapshot receipt timed out")));
-          const files = await readAgentTypePublish(frame, reader, { ...options, signal: AbortSignal.any([signal, deadline.signal]) }).finally(cancel);
-          const name = await stillPaired();
-          if (name === null) return;
-          const backup = await deps.replaceAgentTypeFiles(files);
-          deps.log(`peer link: ${singleLine(name)} published ${files.length} agent type files; backup: ${singleLine(backup)}`);
-          reply = encodeJson({ ok: true });
+          const slot = deps.agentTypePublishSlot;
+          if (slot.busy) throw new Error("busy, try again");
+          slot.busy = true;
+          deps.headerReaders?.delete(stream);
+          try {
+            const deadline = new AbortController();
+            const cancel = deps.setTimer(AGENT_TYPE_PUBLISH_TIMEOUT_MS, () =>
+              deadline.abort(new TransferIdleError("Agent type snapshot receipt timed out")));
+            const files = await readAgentTypePublish(frame, reader, { ...options, signal: AbortSignal.any([signal, deadline.signal]) }).finally(cancel);
+            const name = await stillPaired();
+            if (name === null) return;
+            const backup = await deps.replaceAgentTypeFiles(files);
+            deps.log(`peer link: ${singleLine(name)} published ${files.length} agent type files; backup: ${singleLine(backup)}`);
+            reply = encodeJson({ ok: true });
+          } finally { slot.busy = false; }
         } else throw new Error("Malformed frame header");
       } catch (err) {
         if (err instanceof TransferIdleError) stalledRead = reading;

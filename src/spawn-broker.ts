@@ -1,4 +1,4 @@
-import { openBrokerResults, pinnedPath, withPinnedDirectory } from "./pinned-directory";
+import { openBrokerRequests, openBrokerResults, pinnedPath, readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
 import { requestLookup } from "./request-lookup";
 import { trackSendCleanup, warnSendCleanup } from "./send-cleanup";
 import { isCoordinatorType } from "./coordinator-type-names";
@@ -39,8 +39,9 @@ import * as runtimeNames from "./runtime-names";
  *
  * The same queue also carries the other commands a sandboxed agent cannot run
  * itself. A request with an `op` field is not a spawn: `op: "ask"` (`ib ask`)
- * is handed to ask-broker.ts, `op: "send"` (`ib send`) to send-broker.ts, and
- * every other op (the lifecycle commands) to lifecycle-broker.ts. They share
+ * is handed to ask-broker.ts, `op: "send"` (`ib send`) to send-broker.ts,
+ * list and look have their own read handlers, and the lifecycle commands
+ * go to lifecycle-broker.ts. They share
  * the transport, the routing rule and the requester check defined here.
  *
  * Known limitation (SPEC-SANDBOX §4C.6): while a spawner still holds a WRITE
@@ -51,7 +52,7 @@ import * as runtimeNames from "./runtime-names";
 
 import { randomBytes } from "crypto";
 import { lstat, mkdir, readdir, realpath, rename, rm, stat, writeFile } from "fs/promises";
-import { join } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { readAgentMeta, type AgentMeta } from "./agents";
 import {
   hasLiveWatchdog,
@@ -79,6 +80,10 @@ export const SPAWN_MAX_PROMPT_BYTES = 1024 * 1024;
 export const SPAWN_MAX_OUTPUT_CHARS = 64 * 1024;
 /** Results the client never collected (it timed out or died) are pruned after this. */
 export const SPAWN_STALE_RESULT_MS = 10 * 60_000;
+
+const READ_OPS = ["info", "tree", "questions", "state", "status", "diff", "merge-check", "roster", "nickname"] as const;
+export type ReadBrokerOp = (typeof READ_OPS)[number];
+const isReadOp = (op: unknown): op is ReadBrokerOp => (READ_OPS as readonly unknown[]).includes(op);
 
 const REQUEST_ID = /^[0-9a-f]{32}$/;
 const REQUEST_FILE = /^([0-9a-f]{32})\.json$/;
@@ -113,17 +118,55 @@ export function spawnResultDir(agentDir: string): string {
   return join(agentDir, SPAWN_RESULT_DIRNAME);
 }
 
-/** Create both queue directories (the watchdog does this once at start). */
-export async function ensureSpawnBrokerDirs(agentDir: string): Promise<void> {
-  await mkdir(spawnRequestDir(agentDir), { recursive: true });
-  await mkdir(spawnResultDir(agentDir), { recursive: true });
+/** Only canonicalize the checkout itself. Subsequent opens must pin each
+ * runtime component without following links. The client needs only its own
+ * checkout. A watchdog accepting a configured checkout alias verifies it
+ * against the host registry before using that spelling. */
+export async function physicalBrokerAgentDir(agentDir: string, registryRequiredForAlias = false): Promise<string> {
+  if (!runtimeNames.isExactAgentDir(agentDir) || resolve(agentDir) !== agentDir) throw new Error("Invalid agent queue path");
+  const root = dirname(dirname(dirname(agentDir)));
+  const platformPath = process.platform === "darwin" ? root.replace(/^\/(tmp|var)(?=\/|$)/, "/private/$1") : root;
+  const physical = await realpath(root).catch(err => {
+    if (!registryRequiredForAlias && ["EPERM", "EACCES"].includes((err as NodeJS.ErrnoException).code ?? "")) return platformPath;
+    throw err;
+  });
+  if (registryRequiredForAlias && physical !== platformPath) {
+    const { repos } = await (await import("./registry")).readRegistryStrict();
+    if (!repos.some(repo => repo.path === root || repo.path === platformPath)) throw new Error("Unregistered agent checkout alias");
+  }
+  return physical === platformPath ? agentDir : runtimeNames.agentDir(physical, basename(agentDir));
+}
+
+export interface SpawnBrokerBinding {
+  agentDir: string;
+  repoPath: string;
+  requestDir: string;
+  checkoutIdentity: string;
+}
+
+function queueCheckoutIdentity(repoPath: string): Promise<string> {
+  return withPinnedDirectory(repoPath, false, async (_, handle) => {
+    const info = await handle.stat({ bigint: true });
+    return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+  });
+}
+
+/** Bind the watchdog's queue once to its checkout at setup. */
+export async function ensureSpawnBrokerDirs(agentDir: string): Promise<SpawnBrokerBinding> {
+  const physical = await physicalBrokerAgentDir(agentDir, true);
+  const repoPath = dirname(dirname(dirname(physical)));
+  const checkoutIdentity = await queueCheckoutIdentity(repoPath);
+  await (await openBrokerRequests(physical, true)).close();
+  await (await openBrokerResults(physical, true)).close();
+  return { agentDir: physical, repoPath, checkoutIdentity, requestDir: spawnRequestDir(physical) };
 }
 
 /** Write via a temp name in the same directory, then rename, so a reader never sees half a file. */
-async function writeJsonAtomic(dir: string, name: string, value: unknown, signal?: AbortSignal, createParent = true): Promise<void> {
+async function writeJsonAtomic(dir: string, name: string, value: unknown, signal?: AbortSignal, createParent = true,
+  trackOwner = !createParent): Promise<void> {
   signal?.throwIfAborted();
   if (createParent) await mkdir(dir, { recursive: true });
-  const start = createParent ? 0 : (await import("./peers/transfer-owner")).stagingOwnerStart(process.pid) ?? 0;
+  const start = trackOwner ? (await import("./peers/transfer-owner")).stagingOwnerStart(process.pid) ?? 0 : 0;
   const tmp = join(dir, `.${name}.${process.pid}-${start}-${randomBytes(4).toString("hex")}.tmp`);
   try {
     await writeFile(tmp, JSON.stringify(value), { flag: "wx", mode: 0o600 });
@@ -188,21 +231,30 @@ export async function submitWatchdogRequest(
   request: { id: string },
   wording: WatchdogRequestWording,
   timeoutMs: number,
-  deps: Pick<SpawnClientDeps, "pollMs" | "sleep" | "now" | "signal" | "onUncertain" | "claimTimeoutMs" | "readProgress" | "cancelClaimed"> = {},
+  deps: Pick<SpawnClientDeps, "pollMs" | "sleep" | "now" | "signal" | "onUncertain" | "claimTimeoutMs" | "readProgress" | "cancelClaimed" | "resultMaxBytes"> = {},
 ): Promise<IbCommandResult> {
   const sleep = deps.sleep ?? ((ms: number) => Bun.sleep(ms));
   const now = deps.now ?? (() => performance.now());
   const pollMs = deps.pollMs ?? SPAWN_RESULT_POLL_MS;
+  const { resultMaxBytes } = deps;
 
   if (deps.signal?.aborted) return interruptedSend("unpublished");
   try {
-    await writeJsonAtomic(spawnRequestDir(agentDir), `${request.id}.json`, request, deps.signal);
+    if (resultMaxBytes === undefined) {
+      await writeJsonAtomic(spawnRequestDir(agentDir), `${request.id}.json`, request, deps.signal);
+    } else {
+      const dir = await openBrokerRequests(agentDir, true);
+      try { await writeJsonAtomic(await pinnedPath(dir), `${request.id}.json`, request, deps.signal, false, false); }
+      finally { await dir.close(); }
+    }
   } catch (err) {
     if (deps.signal?.aborted) return interruptedSend("unpublished");
     return brokerFail(`Error: could not write the ${wording.request} request: ${err instanceof Error ? err.message : String(err)}`);
   }
 
   const resultFile = join(spawnResultDir(agentDir), `${request.id}.json`);
+  const withResultFile = <T>(use: (path: string) => Promise<T>) =>
+    withPinnedDirectory(spawnResultDir(agentDir), false, parent => use(join(parent, `${request.id}.json`)));
   const requestFile = join(spawnRequestDir(agentDir), `${request.id}.json`);
   let awaitingClaim = deps.claimTimeoutMs !== undefined;
   let deadline = now() + (deps.claimTimeoutMs ?? timeoutMs);
@@ -219,10 +271,20 @@ export async function submitWatchdogRequest(
         deadline = now() + timeoutMs;
       }
     }
-    let result: Partial<SpawnResult>;
-    try { result = await Bun.file(resultFile).json(); }
-    catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return; throw err; }
-    if (result.id !== request.id || typeof result.exitCode !== "number") {
+    let result: Partial<SpawnResult> | null;
+    try {
+      result = resultMaxBytes === undefined ? await Bun.file(resultFile).json()
+        : await withResultFile(async path => JSON.parse((await readBoundedRegularFile(path, resultMaxBytes)).text));
+    }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      if (resultMaxBytes !== undefined) return brokerFail(`Error: could not safely read the ${wording.request} result`);
+      throw err;
+    }
+    if (!result || result.id !== request.id || typeof result.exitCode !== "number" ||
+        (resultMaxBytes !== undefined && (result.v !== 1 || typeof result.ok !== "boolean" ||
+          !Number.isInteger(result.exitCode) || result.exitCode < 0 || result.exitCode > 255 ||
+          result.ok !== (result.exitCode === 0) || typeof result.stdout !== "string" || typeof result.stderr !== "string"))) {
       deps.onUncertain?.();
       return brokerFail(`Error: the watchdog returned a malformed ${wording.request} result`);
     }
@@ -230,6 +292,10 @@ export async function submitWatchdogRequest(
       stdout: typeof result.stdout === "string" ? result.stdout : "", stderr: typeof result.stderr === "string" ? result.stderr : "" };
   }, err => { resultDiagnostic = String(err); });
   const consume = async (result: IbCommandResult) => {
+    if (resultMaxBytes !== undefined) {
+      await withResultFile(path => rm(path, { force: true })).catch(() => {});
+      return result;
+    }
     const cleanup = rm(resultFile, { force: true });
     if (deps.cancelClaimed) trackSendCleanup(cleanup, "Remote broker result cleanup failed");
     else await cleanup;
@@ -282,6 +348,7 @@ export async function submitWatchdogRequest(
 // ── Client (runs inside the sandbox) ─────────────────────────────────────────
 
 export interface SpawnClientDeps {
+  resultMaxBytes?: number;
   cancelClaimed?: () => Promise<void>;
   readProgress?: () => Promise<number>;
   claimTimeoutMs?: number;
@@ -427,7 +494,7 @@ export async function resolveRoutedCaller(
 
 export interface SpawnServerDeps {
   listAgents?: typeof import("./list-command").listAgents;
-  /** In-flight transfer jobs owned by this watchdog, keyed by agent directory. */
+  /** In-flight transfer and read jobs owned by this watchdog. */
   transferSignal?: AbortSignal;
   transferJobs?: Map<string, Promise<void>>;
   newAgent?: (repoPath: string, prompt: string, opts: NewAgentOptions) => Promise<IbCommandResult>;
@@ -508,15 +575,15 @@ function clip(text: string): string {
   return text.length > SPAWN_MAX_OUTPUT_CHARS ? `${text.slice(0, SPAWN_MAX_OUTPUT_CHARS)}\n…(truncated)` : text;
 }
 
-async function writeResult(agentDir: string, id: string, result: IbCommandResult, signal?: AbortSignal, fullListing = false): Promise<void> {
+async function writeResult(agentDir: string, id: string, result: IbCommandResult, signal?: AbortSignal, op?: unknown): Promise<void> {
   const payload: SpawnResult = {
     v: 1,
     id,
     ok: result.ok,
     exitCode: result.exitCode,
-    // A list is the requested data. Clipping it can break JSON mid-record.
-    stdout: fullListing ? result.stdout : clip(result.stdout),
-    stderr: fullListing ? result.stderr : clip(result.stderr),
+    // List supplies complete structured data, and look bounds its own capture.
+    stdout: op === "list" || op === "look" || isReadOp(op) ? result.stdout : clip(result.stdout),
+    stderr: op === "list" ? result.stderr : clip(result.stderr),
   };
   signal?.throwIfAborted();
   const dir = await openBrokerResults(agentDir, true);
@@ -603,8 +670,13 @@ export async function processSpawnRequests(
   agentId: string,
   repoPath: string,
   deps: SpawnServerDeps = {},
+  binding?: SpawnBrokerBinding,
 ): Promise<number> {
-  const agentDir = runtimeNames.agentDir(repoPath, agentId);
+  if (binding && (basename(binding.agentDir) !== agentId ||
+      await queueCheckoutIdentity(binding.repoPath).catch(() => null) !== binding.checkoutIdentity)) return 0;
+  const agentDir = binding?.agentDir ?? await physicalBrokerAgentDir(runtimeNames.agentDir(repoPath, agentId), true).catch(() => null);
+  if (!agentDir) return 0;
+  repoPath = binding?.repoPath ?? dirname(dirname(dirname(agentDir)));
   const nowMs = (deps.now ?? Date.now)();
   await pruneStaleResults(agentDir, nowMs);
 
@@ -613,63 +685,64 @@ export async function processSpawnRequests(
     await sweepStagingRequests(agentDir, performance.now()).catch(err => warnSendCleanup(`Staging cleanup failed: ${err}`));
   }
 
-  let names: string[];
-  try {
-    names = (await readdir(spawnRequestDir(agentDir))).sort();
-  } catch {
-    return 0;
-  }
+  const requests = await openBrokerRequests(agentDir).catch(() => undefined);
+  if (!requests) return 0;
+  try { return await processBrokerDirectory(agentId, repoPath, agentDir, await pinnedPath(requests), deps); }
+  finally { await requests.close(); }
+}
 
+async function processBrokerDirectory(agentId: string, repoPath: string, agentDir: string, directory: string, deps: SpawnServerDeps) {
+  const names = await readdir(directory).catch(() => []);
   let handled = 0;
-  for (const name of names) {
+  for (const name of names.sort()) {
     // File names are agent-controlled: only a plain 32-hex id is ever used as a path.
     if (deps.transferSignal?.aborted) break;
     const match = REQUEST_FILE.exec(name);
     if (!match) {
       if (JSON_TEMP.test(name) || WITHDRAWN.test(name) || LEGACY_TEMP.test(name) || LEGACY_WITHDRAWN.test(name)) {
-        await withPinnedDirectory(spawnRequestDir(agentDir), false, dir => recoverBrokerArtifact(dir, name, true)).catch(() => {});
+        await recoverBrokerArtifact(directory, name, true).catch(() => {});
       }
       continue;
     }
     const id = match[1]!;
-    const requestPath = join(spawnRequestDir(agentDir), name);
+    const requestPath = join(directory, name);
 
     const claimed = requestPath + ".claimed";
-    try { await rename(requestPath, claimed); } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") continue;
+    try { await rename(requestPath, claimed); }
+    catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" || code === "EISDIR" || code === "ENOTDIR" || code === "ENOTEMPTY") continue;
       throw err;
     }
     let text: string;
     let createdMs: number;
     try {
-      const { size, birthtimeMs } = await stat(claimed);
+      const { text: body, birthtimeMs } = await readBoundedRegularFile(claimed, SPAWN_MAX_PROMPT_BYTES * 2);
       createdMs = birthtimeMs;
-      if (size > SPAWN_MAX_PROMPT_BYTES * 2) {
-        await writeResult(agentDir, id, brokerFail("Error: spawn request is too large"), deps.transferSignal);
-        handled++;
-        continue;
-      }
-      text = await Bun.file(claimed).text();
+      text = body;
     } catch (err) {
-      await writeResult(agentDir, id, brokerFail(`Cannot read claimed request: ${err}`), deps.transferSignal);
+      await writeResult(agentDir, id, brokerFail(`Cannot read claimed request: ${err}`), deps.transferSignal).catch(() => {});
       handled++;
       continue;
-    } finally { await rm(claimed, { force: true }); }
+    } finally { await rm(claimed, { force: true }).catch(() => {}); }
     handled++;
 
     const named = requestOp(text);
+    const op = named.present ? named.op : undefined;
     async function dispatch() {
       let result: IbCommandResult;
       try { result = await handleOneRequest(agentId, repoPath, agentDir, id, text, deps, createdMs); }
-      catch (err) { result = brokerFail(`Error: spawn failed: ${err instanceof Error ? err.message : String(err)}`); }
-      try { await writeResult(agentDir, id, result, deps.transferSignal, named.present && named.op === "list"); }
+      catch (err) { result = brokerFail(`Error: ${op === "look" || isReadOp(op) ? op : "spawn"} failed: ${err instanceof Error ? err.message : String(err)}`); }
+      try { await writeResult(agentDir, id, result, deps.transferSignal, op); }
       catch { /* The client deadline handles an unavailable result channel. */ }
     }
     const jobs = deps.transferJobs;
     if (deps.transferSignal?.aborted) break;
-    if (jobs && named?.present && (named.op === "remote-send" || named.op === "local-attachment-send")) {
-      if (jobs.has(agentDir)) await writeResult(agentDir, id, brokerFail("busy, try again"), deps.transferSignal);
-      else jobs.set(agentDir, dispatch().finally(() => jobs.delete(agentDir)));
+    const jobKey = op === "look" || isReadOp(op) ? `read:${agentDir}`
+      : op === "remote-send" || op === "local-attachment-send" ? agentDir : null;
+    if (jobs && jobKey !== null) {
+      if (jobs.has(jobKey)) await writeResult(agentDir, id, brokerFail("busy, try again"), deps.transferSignal);
+      else jobs.set(jobKey, dispatch().finally(() => jobs.delete(jobKey)));
     } else await dispatch();
   }
   return handled;
@@ -678,7 +751,7 @@ export async function processSpawnRequests(
 /**
  * Establish WHO a request is from. Identity comes from the agent's own record,
  * never from the request. Enabled agents must match their seal. An explicitly
- * sandbox-disabled agent may have no seal for a spawn, list or remote send.
+ * sandbox-disabled agent may have no seal for a spawn, list, look or remote send.
  */
 export async function verifyBrokerRequester(
   agentId: string,
@@ -710,7 +783,7 @@ export async function verifyBrokerRequester(
   // Disabled agents deliberately have no seal. Like resume, accept only a
   // genuine missing-record result in that mode; mismatches, corruption and
   // read failures still fail closed.
-  const unsealedDisabledRequest = (verb === "spawn" || verb === "list")
+  const unsealedDisabledRequest = (verb === "spawn" || verb === "list" || verb === "look" || isReadOp(verb))
     && meta.sandbox?.enabled === false
     && !verification.ok
     && verification.field === "(missing)";
@@ -741,7 +814,7 @@ export async function verifyBrokerRequester(
 
 /**
  * The `op` field of a request. A request that names an `op` is not a spawn:
- * list, ask and send requests have dedicated handlers. The lifecycle broker
+ * list, look, ask and send requests have dedicated handlers. The lifecycle broker
  * receives the remaining operations and refuses the ones it does not know.
  */
 function requestOp(text: string): { present: false } | { present: true; op: unknown } {
@@ -769,6 +842,14 @@ async function handleOneRequest(
     if (named.op === "list") {
       const { handleListRequest } = await import("./list-broker");
       return handleListRequest({ agentId, repoPath, agentDir, id, text }, deps);
+    }
+    if (named.op === "look") {
+      const { handleLookRequest } = await import("./look-broker");
+      return handleLookRequest({ agentId, repoPath, agentDir, id, text }, deps);
+    }
+    if (isReadOp(named.op)) {
+      const { handleReadRequest } = await import("./read-broker");
+      return handleReadRequest({ agentId, repoPath, agentDir, id, text }, named.op, deps);
     }
     if (named.op === "ask") {
       const { handleAskRequest } = await import("./ask-broker");

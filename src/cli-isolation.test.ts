@@ -20,6 +20,7 @@ import { realpathSync } from "fs";
 import { tmpdir } from "os";
 import { join, relative } from "path";
 import { writeAgentTransient, type Agent } from "./agents";
+import { resetUserHome, setUserHome } from "./home";
 import { ensureSpawnBrokerDirs, spawnRequestDir, spawnResultDir, type SpawnServerDeps } from "./spawn-broker";
 import { CLI_DRIVER_CONFIG_ENV, type CliActionName, type CliDriverConfig } from "./test-cli-driver";
 import {
@@ -789,14 +790,18 @@ describe("CLI routing cannot reach a live agent", () => {
       expect(result.actions.map((recorded) => recorded.name)).toEqual(["retireAgent"]);
     });
 
-    test("an agent with its itsybitsy sandbox off runs lifecycle commands directly but still spawns through the broker", async () => {
-      const disabled = await cli.addAgent(repo, "agent-disabled", { sandbox: { enabled: false } });
-      const retire = await cli.run(["retire", "agent-peer"], {
+    test("an authorized native Codex manager runs lifecycle commands directly but still spawns through the broker", async () => {
+      const disabled = await cli.addAgent(repo, "agent-disabled", {
+        model: "codex:gpt-5.1-codex", sandbox: { enabled: false },
+      });
+      const child = await cli.addAgent(repo, "agent-native-child", { manager: disabled.id });
+      const retire = await cli.run(["retire", child.id], {
         cwd: disabled.sessionCwd,
         sandboxed: true,
         actions: { retireAgent: "record" },
       });
-      expect(retire.actions.map((recorded) => recorded.name)).toEqual(["retireAgent"]);
+      expect(retire.actions.map(action => action.name)).toEqual(["retireAgent"]);
+      expect(retire.actions[0]?.args[0]).toMatchObject({ id: child.id });
 
       const spawn = await withFixtureWatchdog(disabled, fakeWatchdogDeps(calls, repo), () =>
         cli.run(["new-agent", "x"], { cwd: disabled.sessionCwd, sandboxed: true }));
@@ -855,13 +860,16 @@ describe("CLI routing cannot reach a live agent", () => {
       expect(spawn.exitCode).toBe(0);
       expect(calls.map((call) => call.op)).toEqual(["newAgent"]);
 
-      const retire = await cli.run(["retire", "agent-peer"], {
+      const child = await cli.addAgent(repo, "agent-shared-child", { manager: shared.id });
+      const retire = await cli.run(["retire", child.id], {
         cwd: repo,
         sandboxed: true,
         ancestry: ownAncestry,
         actions: { retireAgent: "record" },
       });
+      expect(retire).toMatchObject({ exitCode: 0, violations: [] });
       expect(retire.actions.map((recorded) => recorded.name)).toEqual(["retireAgent"]);
+      expect(retire.actions[0]?.args[0]).toMatchObject({ id: child.id, storageDir: child.agentDir });
     });
 
     test("an unforeseen ancestry read is a violation, not a guess", async () => {
@@ -1024,8 +1032,9 @@ describe("CLI routing cannot reach a live agent", () => {
       ]),
       ["write-proxy-pid", SELF, "1234", "4321"], ["write-pid", SELF, "1234"],
       ["look", PEER], ["info", PEER], ["diff", PEER], ["status", PEER],
+      ["diff", "--stat"], ["status"],
       ["send", PEER, "x"], ["send", "@system", "x"], ["send", "@coordinator", "x"],
-      ["nickname", PEER, "nick"],
+      ["nickname", PEER], ["nickname", PEER, "nick"],
       ["retire", PEER], ["rehire", PEER], ["nuke", PEER], ["merge-check", PEER], ["merge", PEER],
       ["sandbox", "refresh", PEER], ["sandbox", "refresh", "--all"],
       ["resume", PEER], ["respawn", PEER], ["restart", PEER], ["respawn-self", SELF],
@@ -1062,8 +1071,21 @@ describe("CLI routing cannot reach a live agent", () => {
       // whether a route found its way to state that is not the fixture's.
       const run = () => cli.run(args, { cwd: caller.sessionCwd, sandboxed, stdin: "{}", expectViolations: true });
       const brokeredList = sandboxed && (args[0] === "list" || args[0] === "ls");
-      const result = brokeredList ? await withFixtureWatchdog(caller, fakeWatchdogDeps(calls, repo), run) : await run();
+      const brokeredLook = sandboxed && args[0] === "look";
+      const brokeredView = sandboxed && (["info", "agents", "tree", "questions", "q", "state", "roster"].includes(args[0]!) ||
+        (args[0] === "nickname" && args.length === 2)) && !args.includes("--cleanup");
+      const brokeredGit = sandboxed && ["diff", "status", "merge-check"].includes(args[0]!);
+      if (brokeredLook) await Bun.write(join(peer.agentDir, "agent.log"), "fixture look output\n");
+      if (brokeredView && args[0] === "roster") {
+        await Bun.write(join(cli.home, ".itsybitsy", "teams.json"), JSON.stringify({ teams: { t1: { members: [peer.id] } } }));
+      }
+      if (brokeredLook || brokeredView || brokeredGit) setUserHome(cli.home);
+      const result = await (brokeredList || brokeredLook || brokeredView || brokeredGit ? withFixtureWatchdog(caller, fakeWatchdogDeps(calls, repo), run) : run())
+        .finally(() => { if (brokeredLook || brokeredView || brokeredGit) resetUserHome(); });
       if (brokeredList) expect(calls.map(call => call.op)).toEqual(["listAgents"]);
+      if (brokeredLook) expect(result).toMatchObject({ exitCode: 0, stdout: "fixture look output\n", violations: [] });
+      if (brokeredView) expect(result).toMatchObject({ exitCode: 0, violations: [] });
+      if (brokeredGit) expect(result.stderr).toContain(`could not safely run 'ib ${args[0]}'`);
       expect(await snapshot(live.root)).toEqual(liveBefore);
       expect(result.context.home).toBe(cli.home);
     });

@@ -36,6 +36,7 @@ import { deleteClaudeRateLimits } from "./claude-rate-limits";
 import { pruneAgentFromAllTeams } from "./teams";
 import { logWarning } from "./watch-log";
 import { formatLogTimestamp } from "./log-timestamp";
+import { withPinnedRegularFile } from "./pinned-directory";
 
 /** Spawn context for agent lifecycle operations */
 export const spawnCtx = new SpawnContext();
@@ -424,11 +425,12 @@ export async function findRetiredAgentArchives(
  * Format: [YYYY-MM-DD HH:MM:SS] message
  * Only writes if the agent directory exists.
  */
-export async function logAgent(agentDir: string, message: string): Promise<void> {
+export async function logAgent(agentDir: string, message: string, pinned = false): Promise<void> {
   try {
     const logFile = join(agentDir, "agent.log");
     const line = `[${formatLogTimestamp()}] ${message}\n`;
-    await appendFile(logFile, line);
+    if (pinned) await withPinnedRegularFile(logFile, file => file.appendFile(line), true);
+    else await appendFile(logFile, line);
   } catch { /* agent dir may not exist */ }
 }
 
@@ -1119,7 +1121,8 @@ async function bunTestOrphanReason(cwd: ProcessCwd): Promise<string | null> {
  */
 export async function scanAndKillOrphans(): Promise<number> {
   const listing = await orphanScanSpawnCtx.run(ORPHAN_SCAN_PS_ARGV);
-  if (listing.exitCode !== 0 || !listing.stdout) return 0;
+  if (listing.exitCode !== 0) throw new Error(`ps exited with status ${listing.exitCode}`);
+  if (!listing.stdout) return 0;
 
   const candidates = parsePsCommands(listing.stdout)
     .map(({ pid, command }) => ({ pid, claude: command.includes("claude"), bunTest: isBunTestCommand(command) }))

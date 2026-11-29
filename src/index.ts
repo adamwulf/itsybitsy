@@ -11,10 +11,8 @@ import { isAbsolute, join } from "path";
 import { userHome } from "./home";
 import { addRepo, removeRepo, listRepos, repoDisplayName, resolveRepo, repoResolutionError, setRepoNotes, type RepoEntry } from "./registry";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
-import { resolveAgentIcon } from "./agents";
 import type { PeerEnqueueOptions, ResolvedCallerContext } from "./ib-commands";
-import type { Agent, AgentMeta, FlatEntry } from "./agents";
-import { kernelSandboxStatus } from "./agent-cli";
+import type { Agent, AgentMeta } from "./agents";
 import { resolvePathsConfig } from "./sandbox";
 import { isValidAgentId, isValidPeerSenderIdSegment, isValidShellPath, tmuxSessionTarget } from "./validation";
 import { resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./hooks/shared";
@@ -22,6 +20,7 @@ import { collectAgents, listAgents, type ListOptions } from "./list-command";
 import { findOwnRepo, matchAgentById, resolveAgentTarget, resolveTarget } from "./resolve-target";
 
 export { collectAgents };
+export { formatAgentPathPolicy } from "./read-command-format";
 
 // `ib send` target resolution lives in resolve-target.ts (the watchdog's send
 // broker uses it too); re-exported here for existing callers.
@@ -47,35 +46,6 @@ export async function resolveHookLogAgentDir(cwd: string, agentId?: string): Pro
     }
   }
   return resolveAgentDir(cwd, agentId);
-}
-
-/** Format the resolved filesystem policy shown by `ib info <id>`. */
-export function formatAgentPathPolicy(
-  meta: Pick<AgentMeta, "paths" | "sandbox"> & Partial<Pick<AgentMeta, "model">>,
-): string[] {
-  const lines = [
-    `Sandbox:      ${kernelSandboxStatus(meta)}`,
-  ];
-  if (!meta.paths) {
-    lines.push("Paths:        none (worktree and runtime roots only)");
-    return lines;
-  }
-
-  const renderPaths = (label: string, entries: string[]): void => {
-    lines.push(`  ${label}:`);
-    if (entries.length === 0) {
-      lines.push("    (none)");
-      return;
-    }
-    for (const entry of entries) lines.push(`    - ${entry}`);
-  };
-
-  lines.push("Paths:");
-  const paths = resolvePathsConfig(meta.paths);
-  renderPaths("read-only", paths.allowRead);
-  renderPaths("read+write", paths.allowWrite);
-  renderPaths("deny", paths.deny);
-  return lines;
 }
 
 /** Resolve an exact agent ID inside one already-selected repository only. */
@@ -507,9 +477,9 @@ const COMMAND_HELP: Record<string, string> = {
   look:
     "Usage: ib look <agent-id> [--lines N] [--all] [--follow]\n" +
     "  Show an agent's live tmux pane contents.\n" +
-    "  --lines N       Capture the last N lines (default 100)\n" +
-    "  --all           Capture up to 10000 lines\n" +
-    "  --follow        Attach to the agent's tmux session (Ctrl+b d to detach)",
+    "  --lines N       Capture the last N lines (default 100, watchdog range 1..10000)\n" +
+    "  --all           Capture up to 10000 lines (takes precedence over --lines)\n" +
+    "  --follow        Follow output read-only (Ctrl+b d for tmux, Ctrl+C for watchdog snapshots)",
   status:
     "Usage: ib status [<agent-id>]\n" +
     "  Show an agent's git log and working-tree status. With no id, infers the\n" +
@@ -1342,225 +1312,49 @@ export async function main() {
       break;
     }
     case "state": {
-      const { readAllAgents, buildAgentTree, collectManagedAgents, detectAgentStates } = await import("./agents");
-      const {
-        gatherAgentState,
-        formatPidComponent,
-        gatherOrphans,
-        buildTrackedSets,
-        prepareAndRunCleanup,
-        sanitizeForDisplay,
-      } = await import("./state-command");
-      const repos = await listRepos();
       const managerIdx = args.indexOf("--manager");
-      const manager = managerIdx !== -1 ? await requireAgent(args[managerIdx + 1], repos) : null;
-      if (repos.length === 0) {
-        console.log("No repos registered. Use 'ib add <path>' to add one.");
-        break;
+      const managerAddress = managerIdx < 0 ? undefined : args[managerIdx + 1];
+      if (managerIdx >= 0 && !managerAddress) {
+        console.error("Usage: ib <command> <agent-id>");
+        process.exit(1);
       }
-      const jsonOutput = args.includes("--json");
+      const json = args.includes("--json");
       const verbose = args.includes("--verbose") || args.includes("-v");
-      const cleanupMode = args.includes("--cleanup");
-      const dryRunMode = args.includes("--dry-run");
-      if (dryRunMode && !cleanupMode) {
+      const cleanup = args.includes("--cleanup");
+      const dryRun = args.includes("--dry-run");
+      if (dryRun && !cleanup) {
         console.error("Error: --dry-run only makes sense with --cleanup");
         process.exit(1);
       }
-
-      // `ib state` is the orphan-detection command: include archived agents so
-      // their tmux_session/claude_pid/watchdog_pid metadata enters the tracked
-      // set (buildTrackedSets). A stale-but-archived PID/session must not be
-      // mis-classified as an orphan just because it's archived.
-      const { agents, errors, liveTmuxSessions } = await readAllAgents(repos.map((r) => ({ path: r.path, name: repoDisplayName(r) })), true);
-      if (verbose) {
-        for (const err of errors) {
-          console.error(`Warning: ${err.error}`);
-        }
-      }
-      // Read-only display: don't reap. `ib state --cleanup` has its own
-      // explicit orphan-kill path via prepareAndRunCleanup below.
-      await detectAgentStates(agents, { reap: false });
-      const roots = buildAgentTree(agents);
-
-      // Collect agents per-repo so we can group output (same shape as `ib list`).
-      const perRepo: { repoName: string; repoPath: string; rows: { agent: Agent; depth: number }[] }[] = [];
-      for (const repo of repos) {
-        const name = repoDisplayName(repo);
-        const repoRoots = roots.filter((a) => a.repoName === name && !a.archived);
-        // With --manager: the agents it manages by meta.manager (SPEC §9.3), in its repo only.
-        const rows: { agent: Agent; depth: number }[] = [];
-        if (manager) {
-          if (sameRepoPath(repo.path, manager.repoPath)) rows.push(...collectManagedAgents(agents, manager));
-        } else {
-          for (const root of repoRoots) collectAgents(root, 0, null, rows);
-        }
-        perRepo.push({ repoName: name, repoPath: repo.path, rows });
+      if (!cleanup) {
+        const { routeReadThroughWatchdog } = await import("./read-broker");
+        const routed = await routeReadThroughWatchdog({ op: "state", json, verbose, manager: managerAddress });
+        if (routed) await printAndExit(routed);
       }
 
-      // Gather state for every displayed agent. Repos run sequentially so the
-      // human-readable output stays grouped, but agents within a repo are
-      // gathered in parallel (each spawns up to ~3 short-lived helpers).
-      type GatheredRepo = {
-        repoName: string;
-        repoPath: string;
-        rows: { agent: Agent; depth: number; row: Awaited<ReturnType<typeof gatherAgentState>> }[];
-      };
-      const gathered: GatheredRepo[] = [];
-      for (const r of perRepo) {
-        const gatheredRows = await Promise.all(
-          r.rows.map(async ({ agent, depth }) => ({
-            agent,
-            depth,
-            row: await gatherAgentState(agent),
-          }))
-        );
-        gathered.push({ repoName: r.repoName, repoPath: r.repoPath, rows: gatheredRows });
-      }
-
-      // Always gather orphans across the WHOLE registry (every repo, every
-      // agent — never just the ones matched by --manager). The tracked set
-      // must include all known agents so legitimate work in other repos isn't
-      // mis-flagged. We pass `liveTmuxSessions` from `readAllAgents()` so the
-      // tmux-orphan view is consistent with the rest of the codebase's view
-      // of live sessions (no extra `tmux list-sessions` call). `repoPaths`
-      // is the absolute repo paths from the registry — required so a
-      // claude process whose cwd is inside a stray `.itsybitsy/agents/`
-      // directory NOT under any registered repo isn't classified as ours.
-      const repoPaths = repos.map((r) => r.path);
-      const tracked = await buildTrackedSets(agents);
-      const orphans = await gatherOrphans(tracked, liveTmuxSessions, repoPaths);
-
-      // If --cleanup, kill orphans now and capture the result. To defend
-      // against the race where another agent was spawned between our gather
-      // and now, `prepareAndRunCleanup` re-reads agents FROM DISK (not from
-      // our in-memory snapshot) and rebuilds the tracked set from that fresh
-      // view before delegating to cleanupOrphans. Any target that became
-      // tracked since gather is skipped. With --dry-run, no kills are issued.
-      type CleanupReportT = Awaited<ReturnType<typeof prepareAndRunCleanup>>["cleanupReport"];
-      let cleanupReport: CleanupReportT | null = null;
-      if (cleanupMode) {
-        const repoArgs = repos.map((r) => ({ path: r.path, name: repoDisplayName(r) }));
-        const result = await prepareAndRunCleanup(
-          orphans,
-          // Cleanup re-reads agents from disk to defend against the gather/kill
-          // race (see prepareAndRunCleanup docs). Pass `true` for the same
-          // reason as the initial scan above — buildTrackedSets needs every
-          // archived agent's metadata so post-archive PIDs/sessions aren't
-          // mis-flagged as orphans.
-          () => readAllAgents(repoArgs, true),
-          { dryRun: dryRunMode, repoPaths },
-        );
-        cleanupReport = result.cleanupReport;
-      }
-
-      if (jsonOutput) {
-        const agentRows = gathered.flatMap((g) => g.rows.map(({ row }) => row));
-        const payload: {
-          agents: typeof agentRows;
-          orphans: typeof orphans;
-          cleanup_actions?: NonNullable<typeof cleanupReport>["actions"];
-        } = { agents: agentRows, orphans };
-        if (cleanupReport) payload.cleanup_actions = cleanupReport.actions;
-        console.log(JSON.stringify(payload, null, 2));
+      const { readAllAgents, detectAgentStates } = await import("./agents");
+      const { formatStateView, gatherStateRows, gatherOrphans, buildTrackedSets, prepareAndRunCleanup } = await import("./state-command");
+      const repos = await listRepos();
+      const manager = managerAddress ? await requireAgent(managerAddress, repos) : null;
+      if (!repos.length) {
+        console.log("No repos registered. Use 'ib add <path>' to add one.");
         break;
       }
-
-      const { BOLD, DIM, RESET } = await import("./tui/colors");
-      const { displayState } = await import("./tui/agent-tree");
-      const { getStateColors } = await import("./tui/color-scheme");
-      const stateColors = getStateColors();
-
-      let isFirst = true;
-      for (const g of gathered) {
-        if (!isFirst) console.log("");
-        isFirst = false;
-        console.log(`${BOLD}${g.repoName}${RESET}  ${DIM}→  ${g.repoPath}${RESET}`);
-        if (g.rows.length === 0) {
-          console.log(`  ${DIM}(no agents)${RESET}`);
-          continue;
-        }
-        for (const { agent, depth, row } of g.rows) {
-          const indent = "  ".repeat(depth);
-          const icon = resolveAgentIcon(agent.meta);
-          const stateText = displayState(agent.state);
-          const colorCode = stateColors[stateText] ?? DIM;
-          const orphanMark = agent.orphaned ? "⚠ " : "";
-          const tmux = formatPidComponent("tmux", row.tmux_pane_pid, row.tmux_pane_alive);
-          const claude = formatPidComponent("claude", row.claude_pid, row.claude_alive);
-          const watchdog = formatPidComponent("watchdog", row.watchdog_pid, row.watchdog_alive);
-          const orphanCount = row.unexpected_children.length;
-          const orphansSuffix = orphanCount > 0 ? `  ${DIM}[orphans: ${orphanCount}]${RESET}` : "";
-          console.log(
-            `${indent}${orphanMark}${icon} ${agent.id}  ${colorCode}${stateText}${RESET}  ${agent.age}  ${DIM}${tmux}  ${claude}  ${watchdog}${RESET}${orphansSuffix}`
-          );
-        }
-      }
-
-      // ── ORPHANS section ─────────────────────────────────────────────────
-      // Always rendered (even when everything is clean — explicit "none" lines
-      // make it obvious cleanup ran and found nothing). When --cleanup was
-      // passed, each entry is annotated inline ([killed] / [skipped: …] /
-      // [kill failed: …]). All cleanup result reporting happens here — no
-      // duplicate per-action stderr line so `2>&1` consumers see one record
-      // per orphan, not two.
-      const annotateAction = (kind: string, target: string): string => {
-        if (!cleanupReport) return "";
-        const action = cleanupReport.actions.find(
-          (a) => a.kind === kind && a.target === target
-        );
-        if (!action) return "";
-        if (action.killed) return `  ${DIM}[killed]${RESET}`;
-        if (action.skipped) return `  ${DIM}[skipped: ${action.error ?? "unknown"}]${RESET}`;
-        return `  ${DIM}[kill failed: ${action.error ?? "unknown"}]${RESET}`;
-      };
-
-      console.log("");
-      const orphansHeader = cleanupMode && dryRunMode
-        ? `${BOLD}ORPHANS${RESET} ${DIM}(dry-run — no kills issued)${RESET}`
-        : `${BOLD}ORPHANS${RESET}`;
-      console.log(orphansHeader);
-      const labelWidth = "ib watch processes:".length;
-      const renderHeader = (label: string) => `  ${label.padEnd(labelWidth)}`;
-
-      if (orphans.tmux_sessions.length === 0) {
-        console.log(`${renderHeader("tmux sessions:")} ${DIM}none${RESET}`);
-      } else {
-        console.log(`${renderHeader("tmux sessions:")}`);
-        for (const session of orphans.tmux_sessions) {
-          const ann = annotateAction("tmux_session", session);
-          console.log(`    ${sanitizeForDisplay(session)}${ann}`);
-        }
-      }
-
-      if (orphans.claude_processes.length === 0) {
-        console.log(`${renderHeader("claude processes:")} ${DIM}none${RESET}`);
-      } else {
-        console.log(`${renderHeader("claude processes:")}`);
-        for (const proc of orphans.claude_processes) {
-          const ann = annotateAction("claude_process", String(proc.pid));
-          console.log(`    ${proc.pid}  ${DIM}${sanitizeForDisplay(proc.command)}${RESET}${ann}`);
-        }
-      }
-
-      if (orphans.watchdog_processes.length === 0) {
-        console.log(`${renderHeader("watchdog processes:")} ${DIM}none${RESET}`);
-      } else {
-        console.log(`${renderHeader("watchdog processes:")}`);
-        for (const proc of orphans.watchdog_processes) {
-          const ann = annotateAction("watchdog_process", String(proc.pid));
-          console.log(`    ${proc.pid}  ${DIM}${sanitizeForDisplay(proc.command)}${RESET}${ann}`);
-        }
-      }
-
-      if (orphans.ib_watch_processes.length === 0) {
-        console.log(`${renderHeader("ib watch processes:")} ${DIM}none${RESET}`);
-      } else {
-        console.log(`${renderHeader("ib watch processes:")}`);
-        for (const proc of orphans.ib_watch_processes) {
-          const ann = annotateAction("ib_watch_process", String(proc.pid));
-          console.log(`    ${proc.pid}  ${DIM}${sanitizeForDisplay(proc.command)}${RESET}${ann}`);
-        }
-      }
+      const inputs = repos.map(r => ({ path: r.path, name: repoDisplayName(r) }));
+      // Archived records contribute to the tracked set, so their historical
+      // sessions and PIDs are never misidentified as orphans.
+      const { agents, errors, liveTmuxSessions } = await readAllAgents(inputs, true);
+      if (verbose) for (const { error } of errors) console.error(`Warning: ${error}`);
+      await detectAgentStates(agents, { reap: false });
+      const gathered = await gatherStateRows(repos, agents, manager);
+      const repoPaths = repos.map(r => r.path);
+      const tracked = await buildTrackedSets(agents);
+      const orphans = await gatherOrphans(tracked, liveTmuxSessions, repoPaths);
+      const cleanupResult = cleanup
+        ? await prepareAndRunCleanup(orphans, () => readAllAgents(inputs, true), { dryRun, repoPaths })
+        : null;
+      console.log(formatStateView(gathered, orphans, json,
+        cleanupResult ? { report: cleanupResult.cleanupReport, dryRun } : undefined));
       break;
     }
     case "watchdog": {
@@ -1764,107 +1558,51 @@ export async function main() {
     }
     case "agents":
     case "tree": {
-      const { readAllAgents, buildAgentTree, flattenAgentTree, detectAgentStates } = await import("./agents");
+      const verbose = args.includes("--verbose") || args.includes("-v");
+      const width = process.stdout.columns || 120;
+      const { routeReadThroughWatchdog } = await import("./read-broker");
+      const routed = await routeReadThroughWatchdog({ op: "tree", verbose, width: Math.min(1000, width) });
+      if (routed) await printAndExit(routed);
+
+      const { readAllAgents, detectAgentStates } = await import("./agents");
+      const { formatAgentTree } = await import("./read-command-format");
       const repos = await listRepos();
-      if (repos.length === 0) {
-        console.log("No repos registered. Use 'ib add <path>' to add one.");
+      if (!repos.length) {
+        console.log(formatAgentTree([], repos, width));
         break;
       }
-      const verbose = args.includes("--verbose") || args.includes("-v");
-      const { agents, errors } = await readAllAgents(repos.map((r) => ({ path: r.path, name: repoDisplayName(r) })), false);
-      if (verbose) {
-        for (const err of errors) {
-          console.error(`Warning: ${err.error}`);
-        }
-      }
-      // Read-only display: don't reap (ib tree never mutates agent state).
+      const { agents, errors } = await readAllAgents(repos.map(r => ({ path: r.path, name: repoDisplayName(r) })), false);
+      if (verbose) for (const { error } of errors) console.error(`Warning: ${error}`);
       await detectAgentStates(agents, { reap: false });
-      const roots = buildAgentTree(agents);
-      const flat = flattenAgentTree(roots, repos.map((r) => ({ name: repoDisplayName(r), path: r.path })));
-      if (flat.length === 0) {
-        console.log("No agents found across registered repos.");
-      } else {
-        const { visibleWidth } = await import("@mariozechner/pi-tui");
-        const { displayState, computeStateColWidth } = await import("./tui/agent-tree");
-        const { getStateColors } = await import("./tui/color-scheme");
-        const { BOLD, DIM, RESET } = await import("./tui/colors");
-
-        // Collect real agent rows for column width computation
-        type AgentEntry = Extract<FlatEntry, { kind: "agent" }>;
-        const rowByEntry = new Map<AgentEntry, { prefix: string; state: string; age: string; model: string }>();
-        for (const entry of flat) {
-          if (entry.kind !== "agent") continue;
-          const orphanedPrefix = entry.agent.orphaned ? "⚠ " : "";
-          const icon = resolveAgentIcon(entry.agent.meta);
-          const prefix = `${entry.connector}${orphanedPrefix}${icon} ${entry.agent.id}`;
-          rowByEntry.set(entry, {
-            prefix,
-            state: displayState(entry.agent.state),
-            age: entry.agent.age,
-            model: entry.agent.meta.model,
-          });
-        }
-
-        // Compute max visible widths for alignment
-        const maxState = computeStateColWidth(flat);
-        let maxPrefix = 0, maxAge = 0, maxModel = 0;
-        for (const row of rowByEntry.values()) {
-          const pw = visibleWidth(row.prefix);
-          if (pw > maxPrefix) maxPrefix = pw;
-          if (row.age.length > maxAge) maxAge = row.age.length;
-          if (row.model.length > maxModel) maxModel = row.model.length;
-        }
-
-        // Compute available width for prompt (terminal width minus fixed columns and gaps)
-        const termWidth = process.stdout.columns || 120;
-        // prefix + 2 + state + 2 + age + 2 + model + 2 = fixed portion
-        const fixedWidth = maxPrefix + 2 + maxState + 2 + maxAge + 2 + maxModel + 2;
-        const promptWidth = Math.max(20, termWidth - fixedWidth);
-
-        const stateColors = getStateColors();
-        let isFirst = true;
-        for (const entry of flat) {
-          if (entry.kind === "system-coordinator") continue; // CLI list doesn't show coordinator
-          if (entry.kind === "parent-header") continue; // CLI `ib list` never groups by parent
-          if (entry.kind === "repo-header") {
-            if (!isFirst) console.log(""); // blank line between repos
-            isFirst = false;
-            console.log(`${BOLD}${entry.repoName}${RESET}  ${DIM}→  ${entry.repoPath}${RESET}`);
-            if (!entry.hasAgents) {
-              console.log(`  ${DIM}(no agents)${RESET}`);
-            }
-            continue;
-          }
-          // Only the dashboard adds remote agents and remote-only repo headers.
-          if (entry.kind !== "agent") continue;
-
-          const row = rowByEntry.get(entry)!;
-          // Pad prefix using visibleWidth to account for box-drawing/icon chars
-          const prefixPad = maxPrefix - visibleWidth(row.prefix);
-          const paddedPrefix = row.prefix + " ".repeat(Math.max(0, prefixPad));
-          const colorCode = stateColors[row.state] ?? DIM;
-          const prompt = (entry.agent.meta.summary ?? entry.agent.meta.prompt).slice(0, promptWidth).replace(/\n/g, " ");
-          const archived = entry.agent.archived ? ` ${DIM}[archived]${RESET}` : "";
-          const line = [
-            paddedPrefix,
-            `${colorCode}${row.state.padEnd(maxState)}${RESET}`,
-            row.age.padEnd(maxAge),
-            row.model.padEnd(maxModel),
-            prompt + archived,
-          ].join("  ");
-          console.log(line);
-        }
-      }
+      console.log(formatAgentTree(agents, repos, width));
       break;
     }
     case "look": {
-      const repos = await listRepos();
-      const agent = await requireAgent(args[1], repos);
+      const target = args[1];
+      if (!target) {
+        console.error("Usage: ib <command> <agent-id>");
+        process.exit(1);
+      }
       const hasAll = args.includes("--all");
       const hasFollow = args.includes("--follow");
       const linesIdx = args.indexOf("--lines");
-      const lines = hasAll ? 10000 : linesIdx !== -1 ? parseInt(args[linesIdx + 1]!, 10) || 100 : 100;
+      const linesToken = linesIdx < 0 ? "100" : args[linesIdx + 1] ?? "";
+      const lines = hasAll ? 10_000 : Number(linesToken);
+      if (!hasAll && (!/^\d+$/.test(linesToken) || !Number.isSafeInteger(lines) || lines < 1)) {
+        console.error("Error: --lines requires a positive integer");
+        process.exit(1);
+      }
 
+      const { routeLookThroughWatchdog } = await import("./look-broker");
+      const routed = await routeLookThroughWatchdog({ target, lines, follow: hasFollow });
+      if (routed) {
+        if (routed.stderr) console.error(routed.stderr);
+        if (routed.stdout) process.stdout.write(routed.stdout);
+        if (routed.exitCode !== 0) process.exit(routed.exitCode);
+        break;
+      }
+
+      const agent = await requireAgent(target, await listRepos());
       const tmuxSession = agent.meta.tmux_session;
 
       if (hasFollow) {
@@ -1899,80 +1637,44 @@ export async function main() {
       break;
     }
     case "info": {
+      const target = args[1];
+      if (target) {
+        const { routeReadThroughWatchdog } = await import("./read-broker");
+        const routed = await routeReadThroughWatchdog({ op: "info", target });
+        if (routed) await printAndExit(routed);
+      }
       const { detectAgentStates } = await import("./agents");
-      const repos = await listRepos();
-      const agent = await requireAgent(args[1], repos);
-      // Read-only display: don't reap (ib info never mutates agent state).
+      const { formatAgentInfo } = await import("./read-command-format");
+      const agent = await requireAgent(target, await listRepos());
       await detectAgentStates([agent], { reap: false });
-      const m = agent.meta;
-      console.log(`Agent:        ${agent.id}`);
-      console.log(`Repo:         ${agent.repoName} (${agent.repoPath})`);
-      console.log(`State:        ${agent.state}`);
-      console.log(`Model:        ${m.model}`);
-      console.log(`Agent Type:   ${m.agentType ?? (m.worker ? "worker" : "manager")}`);
-      console.log(`Worker:       ${m.worker}`);
-      console.log(`Manager:      ${m.manager ?? "none"}`);
-      console.log(`Created:      ${m.created}`);
-      console.log(`Age:          ${agent.age}`);
-      console.log(`Tmux session: ${m.tmux_session || "none"}`);
-      console.log(`Worktree:     ${m.worktree}`);
-      console.log(`Archived:     ${agent.archived}`);
-      // Path policy (SPEC-PATH-ALLOWLIST §6.11): the resolved allow/deny lists
-      // and the kernel-sandbox switch, both frozen in meta.json at spawn. An
-      // absent `paths` block is a legacy meta written before the `paths:` split
-      // — deny-by-default at the hook (worktree and runtime roots only).
-      for (const line of formatAgentPathPolicy(m)) console.log(line);
-      // Detail view: show the full prompt. Continuation lines are indented to
-      // stay aligned under the label instead of being truncated (was slice(0, 200)).
-      const promptIndent = " ".repeat("Prompt:       ".length);
-      console.log(`Prompt:       ${m.prompt.replace(/\n/g, "\n" + promptIndent)}`);
+      console.log(formatAgentInfo(agent));
       break;
     }
     case "questions":
     case "q": {
+      const all = args.includes("--all") || args.includes("-a");
+      const { routeReadThroughWatchdog } = await import("./read-broker");
+      const routed = await routeReadThroughWatchdog({ op: "questions", all });
+      if (routed) await printAndExit(routed);
       const { readPendingQuestions, readAllQuestions } = await import("./agents");
-      const repos = await listRepos();
-      const showAll = args.includes("--all") || args.includes("-a");
-      if (repos.length === 0) {
-        console.log("No repos registered.");
-        break;
-      }
-      let found = false;
-      for (const repo of repos) {
-        const questions = showAll
-          ? await readAllQuestions(repo.path)
-          : await readPendingQuestions(repo.path);
-        for (const q of questions) {
-          found = true;
-          const statusTag = showAll && q.status === "acknowledged" ? " [acknowledged]" : "";
-          console.log(`[${repo.name}] ${q.agent} (${q.id})${statusTag}`);
-          console.log(`  ${q.question}`);
-          console.log(`  ${q.timestamp}`);
-          console.log("");
-        }
-      }
-      if (!found) {
-        console.log(showAll ? "No questions yet." : "No pending questions");
-      }
+      const { formatQuestions } = await import("./read-command-format");
+      const read = all ? readAllQuestions : readPendingQuestions;
+      console.log(await formatQuestions(await listRepos(), all, repo => read(repo.path)));
       break;
     }
     case "diff": {
-      const repos = await listRepos();
       const statOnly = args.includes("--stat");
       const diffArgs = args.slice(1).filter((a) => a !== "--stat");
-      let diffAgentId: string | undefined = diffArgs[0];
-
-      // Auto-detect agent ID from CWD if not provided
-      if (!diffAgentId) {
-        const cwd = process.cwd();
-        const worktreeMatch = cwd.match(runtimeNames.AGENT_CWD_PATTERN);
-        if (worktreeMatch) {
-          diffAgentId = worktreeMatch[1];
-        }
+      const explicit = diffArgs[0];
+      const diffAgentId = explicit ?? process.cwd().match(runtimeNames.AGENT_CWD_PATTERN)?.[1];
+      if (diffAgentId) {
+        const { routeReadThroughWatchdog } = await import("./read-broker");
+        const routed = await routeReadThroughWatchdog({ op: "diff", target: explicit, stat: statOnly });
+        if (routed) await printAndExit(routed);
       }
 
       if (diffAgentId) {
-        const agent = await requireAgent(diffAgentId, repos);
+        const agent = await requireAgent(diffAgentId, await listRepos());
         const { diffAgent } = await import("./ib-commands");
         await printAndExit(await diffAgent(agent, { stat: statOnly }));
       } else {
@@ -1983,19 +1685,15 @@ export async function main() {
       break;
     }
     case "status": {
-      const repos = await listRepos();
-      let statusAgentId: string | undefined = args[1];
-
-      // Auto-detect agent ID from CWD if not provided
-      if (!statusAgentId) {
-        const cwd = process.cwd();
-        const worktreeMatch = cwd.match(runtimeNames.AGENT_CWD_PATTERN);
-        if (worktreeMatch) {
-          statusAgentId = worktreeMatch[1];
-        }
+      const explicit = args[1];
+      const statusAgentId = explicit ?? process.cwd().match(runtimeNames.AGENT_CWD_PATTERN)?.[1];
+      if (statusAgentId) {
+        const { routeReadThroughWatchdog } = await import("./read-broker");
+        const routed = await routeReadThroughWatchdog({ op: "status", target: explicit });
+        if (routed) await printAndExit(routed);
       }
 
-      const agent = await requireAgent(statusAgentId, repos);
+      const agent = await requireAgent(statusAgentId, await listRepos());
       const { statusAgent } = await import("./ib-commands");
       await printAndExit(await statusAgent(agent));
       break;
@@ -2144,11 +1842,16 @@ export async function main() {
       break;
     }
     case "nickname": {
-      const repos = await listRepos();
-      const agent = await requireAgent(args[1], repos);   // resolves by id OR nickname
+      const target = args[1];
       const rest = args.slice(2);
       const clear = rest.includes("--clear");
       const nickname = clear ? "" : rest[0];
+      if (target && !clear && !nickname) {
+        const { routeReadThroughWatchdog } = await import("./read-broker");
+        const brokered = await routeReadThroughWatchdog({ op: "nickname", target });
+        if (brokered) await printAndExit(brokered);
+      }
+      const agent = await requireAgent(target, await listRepos());
       if (!clear && !nickname) {
         // no-arg: show current nickname
         console.log(agent.meta.nickname ?? "(no nickname set)");
@@ -2159,8 +1862,8 @@ export async function main() {
       break;
     }
     case "retire": {
-      const repos = await listRepos();
-      const agent = await requireAgent(args[1], repos);
+      const target = args[1];
+      if (!target) { console.error("Usage: ib <command> <agent-id>"); process.exit(1); }
       const extraArgs = args.slice(2).filter((a) => a !== "--force");
       if (extraArgs.length > 0) {
         console.error(`Warning: unknown arguments ignored: ${extraArgs.join(" ")}`);
@@ -2171,9 +1874,10 @@ export async function main() {
       // retires directly as before. See routeLifecycleThroughWatchdog.
       {
         const { routeLifecycleThroughWatchdog } = await import("./lifecycle-broker");
-        const brokered = await routeLifecycleThroughWatchdog({ op: "retire", target: agent.id, targetRepoPath: agent.repoPath });
+        const brokered = await routeLifecycleThroughWatchdog({ op: "retire", target, resolveAddress: true });
         if (brokered) await printAndExit(brokered);
       }
+      const agent = await requireAgent(target, await listRepos());
       await printAndExit(await cliActions.retireAgent(agent));
       break;
     }
@@ -2224,16 +1928,21 @@ export async function main() {
       break;
     }
     case "merge-check": {
-      const repos = await listRepos();
-      const agent = await requireAgent(args[1], repos);
+      const target = args[1];
+      if (target) {
+        const { routeReadThroughWatchdog } = await import("./read-broker");
+        const routed = await routeReadThroughWatchdog({ op: "merge-check", target });
+        if (routed) await printAndExit(routed);
+      }
+      const agent = await requireAgent(target, await listRepos());
       const { mergeCheckAgent } = await import("./ib-commands");
       await printAndExit(await mergeCheckAgent(agent));
       break;
     }
     case "merge": {
-      const repos = await listRepos();
       const parsedMerge = parseMergeArgs(args.slice(1));
-      const agent = await requireAgent(parsedMerge.agentId, repos);
+      const target = parsedMerge.agentId;
+      if (!target) { console.error("Usage: ib <command> <agent-id>"); process.exit(1); }
       if (parsedMerge.unknown.length > 0) {
         console.error(`Warning: unknown arguments ignored: ${parsedMerge.unknown.join(" ")}`);
       }
@@ -2244,9 +1953,10 @@ export async function main() {
       // as before. See routeLifecycleThroughWatchdog.
       {
         const { routeLifecycleThroughWatchdog } = await import("./lifecycle-broker");
-        const brokered = await routeLifecycleThroughWatchdog({ op: "merge", target: agent.id, targetRepoPath: agent.repoPath, keep: parsedMerge.keep });
+        const brokered = await routeLifecycleThroughWatchdog({ op: "merge", target, resolveAddress: true, keep: parsedMerge.keep });
         if (brokered) await printAndExit(brokered);
       }
+      const agent = await requireAgent(target, await listRepos());
       const resolved = resolveMergeTargetDir(agent, process.cwd());
       if (!resolved.ok) {
         console.error(resolved.error);
@@ -3258,6 +2968,9 @@ export async function main() {
         console.error("Usage: ib roster <name>");
         process.exit(1);
       }
+      const { routeReadThroughWatchdog } = await import("./read-broker");
+      const brokered = await routeReadThroughWatchdog({ op: "roster", team: name });
+      if (brokered) await printAndExit(brokered);
       const repos = await listRepos();
       const { roster } = await import("./ib-commands");
       await printAndExit(await roster(name, repos));

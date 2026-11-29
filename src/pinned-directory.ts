@@ -1,8 +1,9 @@
-import { constants } from "node:fs";
-import { mkdir, open, type FileHandle } from "node:fs/promises";
+import { constants, type BigIntStats } from "node:fs";
+import { lstat, mkdir, open, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+const regularFileFlags = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 
 /** A live fd prevents inode recycling. Darwin volfs addresses the vnode by
  * device and inode; Linux procfs addresses the open directory by descriptor. */
@@ -35,10 +36,45 @@ export async function withPinnedDirectory<T>(directory: string, create: boolean,
 }
 
 /** The parent must already exist; an exited agent is never recreated. */
-export async function openBrokerResults(agentDir: string, create: boolean) {
+async function openBrokerDirectory(agentDir: string, name: string, create: boolean) {
   return withPinnedDirectory(agentDir, false, async parent => {
-    const child = join(parent, "spawn-results");
+    const child = join(parent, name);
     if (create) await mkdir(child, { mode: 0o700 }).catch(err => { if (err.code !== "EEXIST") throw err; });
     return open(child, directoryFlags);
+  });
+}
+
+export const openBrokerResults = (agentDir: string, create: boolean) => openBrokerDirectory(agentDir, "spawn-results", create);
+export const openBrokerRequests = (agentDir: string, create = false) => openBrokerDirectory(agentDir, "spawn-requests", create);
+
+/** Open a single-link regular file through its descriptor. The caller pins
+ * the parent for privileged reads. Nonblocking open also refuses FIFOs safely. */
+export async function withPinnedRegularFile<T>(path: string, use: (file: FileHandle, info: BigIntStats) => Promise<T>, append = false): Promise<T> {
+  const flags = append ? constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK : regularFileFlags;
+  const file = await open(path, flags, 0o600);
+  try {
+    const info = await file.stat({ bigint: true });
+    const entry = await lstat(path, { bigint: true });
+    if (!info.isFile() || info.nlink !== 1n || !entry.isFile() || entry.nlink !== 1n ||
+        entry.dev !== info.dev || entry.ino !== info.ino) throw new Error("Expected the same single-link regular file");
+    return await use(file, info);
+  } finally { await file.close(); }
+}
+
+export async function readBoundedRegularFile(path: string, maxBytes: number, tail = false, reserve?: (bytes: number) => void) {
+  return withPinnedRegularFile(path, async (file, info) => {
+    const size = Number(info.size);
+    if (!Number.isSafeInteger(size) || (!tail && size > maxBytes)) throw new Error("File exceeds the read limit");
+    const start = tail ? Math.max(0, size - maxBytes) : 0;
+    reserve?.(size - start);
+    const buffer = Buffer.alloc(size - start);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await file.read(buffer, offset, buffer.length - offset, start + offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    return { text: buffer.toString("utf8", 0, offset), truncated: start > 0, size,
+      birthtimeMs: Number(info.birthtimeNs) / 1e6, mtimeMs: Number(info.mtimeNs) / 1e6 };
   });
 }

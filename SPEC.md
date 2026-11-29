@@ -1339,6 +1339,11 @@ After retires, merges and nukes, the system scans for orphaned Claude and `bun t
 4. `bun test` rule, for a `bun test` candidate the claude rule did not kill: if the CWD directory no longer exists, anywhere on disk → orphan (`reason=bun-test-cwd-deleted`). A CWD path that exists but is not the same directory (a different inode than the one lsof reports, as for an agent re-created under the same name, or not a directory at all) counts as no longer existing (`reason=bun-test-cwd-replaced`). Any other failure to stat the path leaves the process alone.
 5. Kill orphans through `terminateProcess` (`label=lifecycle-orphan`): SIGTERM → wait 2s → SIGKILL, since a process spinning in native code may ignore SIGTERM
 
+Once retirement teardown succeeds, `ib retire` reports the agent closed and
+exits successfully. If the subsequent orphan scan fails, for example because
+the sandbox denies `ps`, the command reports a warning and continues the
+team departure notifications and retirement logging.
+
 > [^note] **TypeScript only:** the `bun test` rule. Two `bun test` runs an agent started outlived its teardown and spun at ~98% CPU for days in its deleted worktree; the claude-only listing never saw them.
 
 **Periodic scan in `ib watch`.** [^note] **TypeScript only.** `ib watch` also runs the scan once 5 s after startup (a short buffer so it does not compete with the rest of startup) and then once an hour (`startOrphanScanTimer`, `src/orphan-scan-timer.ts`, started at the end of `startDashboard`), so an orphan no teardown scan saw does not live until the next one. The scan is process-wide, so it runs once per tick, not once per repo. It runs from a timer, never from render; a scan still running when the next is due is skipped; each scan writes one `[orphan-scan] <startup|hourly> scan killed N orphan(s)` line to watch.log, and a failure is logged as `[orphan-scan] ... scan failed: <message>` and never thrown. Both timers are unref'd, so they never keep the process alive, and quitting `ib watch` clears them.
@@ -1645,6 +1650,17 @@ Coordinators take their IDs from the basename of the resolved Git repository roo
 Only new entries are checked: duplicates registered before this rule stay as they are (no migration). A nickname rename (`r` on a repo header) does not change `name`, so it re-keys no row.
 
 ### 9.3 Registry Commands
+
+When a worktree agent runs `ib look <id>` or `ib look @<repo>/<id>`, its
+watchdog resolves the address and reads the output. The same command works
+when the target's repo is outside the caller's sandbox. The default capture
+requests 100 lines, `--lines N` chooses a history depth of 1 to 10,000 lines
+for watchdog captures, and `--all`
+requests 10,000 lines. If the tmux pane is unavailable, the watchdog reads
+the target's `agent.log`. With `--follow`, the client requests fresh
+read-only snapshots until interrupted with Ctrl+C. A reassigned nickname
+ends the follow so that it cannot silently switch agents. A direct terminal
+invocation still attaches read-only to tmux and detaches with Ctrl+b d.
 
 | Command | Description |
 |---------|-------------|
@@ -2926,9 +2942,9 @@ Reads tolerate a missing file (no teams yet → empty map). Writes are atomic (t
 
 - **Lock file**: `.teams.lock` beside `teams.json` in `~/.itsybitsy/`, an advisory lock acquired via exclusive create (`open(path, "wx")`, O_CREAT|O_EXCL) with backoff-retry and a stale-steal threshold, mirroring `acquireOutboxLock`/`steal` (§4.1.1). Every **unconditionally-mutating** operation (`create`, `add`, `remove`, `delete`, teardown-prune) performs **read → modify → write entirely under the lock**, released in a `finally`.
 - **Three classes of access, not two** (resolving the apparent §16.2↔§16.5 contradiction):
-  1. **Pure reads** — `ib team list`, resolver lookups, session-start scan: never take the lock. They tolerate a concurrently-rewritten file because the atomic rename guarantees they see either the whole pre- or whole post-image, never a torn one.
+  1. **Pure reads** include `ib team list`, watchdog roster snapshots, resolver lookups and the session-start scan. They read without a lock because the writer's atomic rename publishes a complete file.
   2. **Unconditional mutations** — `create`/`add`/`remove`/`delete`/teardown-prune: take the lock for the whole read-modify-write, as above.
-  3. **Conditional mutations (lazy prune)** — `ib roster` and `ib send @<team>` (§16.5): read **unlocked** first; only **if** a dead member is detected do they then acquire the lock, **re-read** inside it (the roster may have changed since the unlocked read), re-compute the prune against the fresh copy, write, and release. The common case (no dead members) never touches the lock; the rare case (a prune is actually needed) is correctly serialized. This is what reconciles "`ib roster`/`ib send` are readers" (§16.2) with "they lazy-prune" (§16.5) — they are readers that *occasionally* upgrade to a locked write.
+  3. **Conditional mutations** include direct `ib roster` and `ib send @<team>` (§16.5). They read unlocked first. When they find a missing member, they acquire the lock, re-read the roster, recompute the removals and write the updated membership.
 - The single global teams lock covers membership mutations. Message **delivery** uses the recipient's queue and serializes under that queue's own lock (§4.1.1).
 
 ### 16.3 Commands
@@ -3030,11 +3046,18 @@ Membership is stored by agent ID, and agent IDs are **ephemeral** — they retir
 
 **Paused members retain membership** (the `ib pause` row): a paused agent is dormant, not gone, so it stays in the team. Two consequences are specified: (a) it is **not** lazy-pruned, because its agent directory still exists (lazy prune keys on dir-existence, not run state); (b) a team message sent while it is paused is **enqueued to its outbox** and delivered on resume, exactly as a point-to-point `ib send` to a paused agent would be (§4.1.1) — the fan-out does not skip a paused member or treat its missing tmux session as an error. [^needs review] If product intent is that a paused agent should appear "absent" to the room, that is a separate feature (a per-member dormant flag) and is out of scope here — flagged so it is a conscious choice.
 
-**Lazy prune — on team send and roster read.** Any member whose agent directory no longer exists is pruned lazily (skip-and-prune) during `ib send @<team>` and `ib roster`. This is the safety net for the two "no" rows above (manual deletion, crash) where no teardown ran. **Lazy pruning is silent — it fires no leave notice** (there is no reliable moment-of-departure to attribute it to, and a notice on every read would be noisy and possibly duplicated). The eager teardown path is the *only* path that emits leave notices; the lazy path only keeps the roster honest. This cleanly separates the two and removes any risk of a **duplicated** leave notice (eager fires once at teardown; lazy never fires one).
+**Lazy pruning.** When a member's agent directory no longer exists,
+`ib send @<team>` and a direct `ib roster` remove that member from the
+stored roster. This repairs membership after a manual deletion or a crash.
+A worktree agent's watchdog filters stale members from its read-only roster
+snapshot and leaves the stored team intact. Only teardown emits leave
+notices, so later roster reads cannot send a duplicate notice.
 
 **Pruning never errors a send:** a fan-out that encounters dead members prunes them (under the lock, §16.2) and delivers to the rest.
 
-**The watchdog has no team role.** [^callout] An earlier draft claimed the watchdog fans out leave notices "via the same `@`-sentinel notify path." That is **incorrect** and has been removed: the watchdog never tears down agents — it only *notifies* a manager/spawner that an agent finished (`notifyManager`/`notifySpawner` in `watchdog.ts`), and the actual teardown is performed later by whoever runs `ib merge`/`ib retire`, which routes through `archiveAgent` (where the eager prune lives). Moreover `notifySpawner` is a single-destination switch, not a reusable N-recipient fan-out primitive. Team leave-notices therefore belong entirely to the `archiveAgent`/CLI path, and the watchdog requires **no** team-specific changes.
+The lifecycle handler that performs a teardown owns the team leave notices,
+including when the watchdog invokes that handler for a brokered command.
+Watchdog roster reads filter the displayed membership without sending notices.
 
 ### 16.6 Session-Start Awareness (Hook Integration)
 

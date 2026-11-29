@@ -1,0 +1,175 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { symlink } from "node:fs/promises";
+import { join } from "node:path";
+import { spawnCtx as stateSpawnCtx } from "./agent-lifecycle";
+import { resetUserHome, setUserHome } from "./home";
+import { handleReadRequest } from "./read-broker";
+import { userQuestionsFile } from "./runtime-names";
+import { teamsPath, writeTeams } from "./teams";
+import { createCliFixture, withFixtureWatchdog, type CliFixture } from "./test-cli-runner";
+
+describe("typed watchdog views", () => {
+  let cli: CliFixture;
+  const deps = { verifySeal: async () => ({ ok: true as const }) };
+
+  beforeEach(async () => {
+    cli = await createCliFixture();
+    setUserHome(cli.home);
+  });
+  afterEach(async () => {
+    resetUserHome();
+    await cli.cleanup();
+  });
+
+  test("info and tree use the watchdog's registered scope while preserving direct formatting", async () => {
+    const own = await cli.addRepo("own");
+    const other = await cli.addRepo("other");
+    const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
+    await cli.addAgent(other, "target", { nickname: "alias", tmux_session: "", prompt: "Cross-repo prompt\nSecond line" });
+    const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
+    await withFixtureWatchdog(caller, deps, async () => {
+      const info = await cli.run(["info", "@other/alias"], options);
+      const direct = await cli.run(["info", "@other/alias"]);
+      expect(info).toMatchObject({ exitCode: 0, stdout: direct.stdout, stderr: "", violations: [] });
+      expect(info.stdout).toContain("Prompt:       Cross-repo prompt\n              Second line");
+      for (const command of ["tree", "agents"]) {
+        const view = await cli.run([command, "--verbose"], options);
+        expect(view).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+        expect(view.stdout).toContain("Cross-repo prompt Second line");
+      }
+    });
+  });
+
+  test("questions keeps --all and active-agent filtering across repos", async () => {
+    const own = await cli.addRepo("own");
+    const other = await cli.addRepo("other");
+    const caller = await cli.addAgent(own, "caller");
+    await cli.addAgent(other, "target");
+    const questions = [
+      { id: "q1", agent: "target", question: "pending question", status: "pending", timestamp: "now" },
+      { id: "q2", agent: "target", question: "answered question", status: "acknowledged", timestamp: "earlier" },
+      { id: "q3", agent: "gone", question: "retired question", status: "pending", timestamp: "earliest" },
+    ];
+    await Bun.write(userQuestionsFile(other), JSON.stringify({ questions }));
+    const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
+    await withFixtureWatchdog(caller, deps, async () => {
+      const pending = await cli.run(["questions"], options);
+      expect(pending).toMatchObject({ exitCode: 0, stdout: "[other] target (q1)\n  pending question\n  now\n\n", violations: [] });
+      const all = await cli.run(["q", "-a"], options);
+      expect(all).toMatchObject({ exitCode: 0, violations: [] });
+      expect(all.stdout).toContain("[other] target (q2) [acknowledged]");
+      expect(all.stdout).not.toContain("retired question");
+    });
+  });
+
+  test("roster and nickname inspect cross-repo agents without mutating team membership", async () => {
+    const own = await cli.addRepo("own");
+    const other = await cli.addRepo("other");
+    const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
+    const target = await cli.addAgent(other, "target", { nickname: "alias", tmux_session: "" });
+    await writeTeams({ teams: { team: { created_by: target.id, created_epoch: 1, members: [target.id, caller.id, "gone"] } } });
+    const before = await Bun.file(teamsPath()).text();
+    const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
+    await withFixtureWatchdog(caller, deps, async () => {
+      const roster = await cli.run(["roster", "@team"], options);
+      expect(roster).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+      expect(roster.stdout).toContain("target  other");
+      expect(roster.stdout).toContain("caller  own");
+      expect(roster.stdout).not.toContain("gone");
+      expect(await Bun.file(teamsPath()).text()).toBe(before);
+      expect(await cli.run(["nickname", "@other/alias"], options)).toMatchObject({ exitCode: 0, stdout: "alias\n", violations: [] });
+      expect(await cli.run(["nickname", "@own/caller"], options)).toMatchObject({ exitCode: 0, stdout: "(no nickname set)\n", violations: [] });
+    });
+  });
+
+  test("an external questions file cannot be read through a link", async () => {
+    const repo = await cli.addRepo("own");
+    const caller = await cli.addAgent(repo, "caller");
+    const outside = join(cli.root, "outside.json");
+    await Bun.write(outside, JSON.stringify({ questions: [
+      { id: "q1", agent: caller.id, status: "pending", timestamp: "now", question: "unrelated file" },
+    ] }));
+    await symlink(outside, userQuestionsFile(repo));
+    const result = await withFixtureWatchdog(caller, deps, () => cli.run(["questions"], {
+      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
+    }));
+    expect(result).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(result.stderr).toContain("Could not safely read questions");
+  });
+
+  test("oversized questions are reported as a read failure", async () => {
+    const repo = await cli.addRepo("own");
+    const caller = await cli.addAgent(repo, "caller");
+    await Bun.write(userQuestionsFile(repo), "x".repeat(4 * 1024 * 1024 + 1));
+    const result = await withFixtureWatchdog(caller, deps, () => cli.run(["questions"], {
+      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
+    }));
+    expect(result).toMatchObject({ exitCode: 1, stdout: "" });
+    expect(result.stderr).toContain("File exceeds the read limit");
+  });
+
+  test("a malformed questions document fails while a missing file is empty", async () => {
+    const repo = await cli.addRepo("own");
+    const caller = await cli.addAgent(repo, "caller");
+    await withFixtureWatchdog(caller, deps, async () => {
+      const run = () => cli.run(["questions"], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
+      expect(await run()).toMatchObject({ exitCode: 0, stdout: "No pending questions\n", violations: [] });
+      await Bun.write(userQuestionsFile(repo), '{"questions":"not an array"}');
+      const result = await run();
+      expect(result).toMatchObject({ exitCode: 1, stdout: "", violations: [] });
+      expect(result.stderr).toContain("expected a questions array");
+      await Bun.write(userQuestionsFile(repo), JSON.stringify({ questions: [
+        { id: "q1", agent: "retired", question: "old question", timestamp: "now", status: "acknowledged" },
+        { id: "q2", agent: caller.id, question: "pending question", timestamp: null, status: "pending" },
+      ] }));
+      const invalidPending = await run();
+      expect(invalidPending).toMatchObject({ exitCode: 1, stdout: "", violations: [] });
+      expect(invalidPending.stderr).toContain(`Malformed questions file in ${repo}: invalid row at index 1`);
+    });
+  });
+
+  test("untrusted request fields are rejected before requester or target lookup", async () => {
+    const caller = await cli.addAgent(await cli.addRepo("own"), "caller");
+    const id = "0".repeat(32);
+    for (const request of [
+      { op: "questions", all: true, file: "/etc/hosts" },
+      { op: "tree", verbose: true, width: 1e10 },
+      { op: "info", target: caller.id, command: "git" },
+      { op: "nickname", target: caller.id, clear: true },
+      { op: "roster", team: "team", prune: true },
+      { op: "state", json: true, verbose: false, cleanup: true },
+    ] as const) {
+      const ctx = { ...caller, id, agentId: caller.id, text: JSON.stringify({ id, v: 1, ...request }) };
+      const result = await handleReadRequest(ctx, request.op, { verifySeal: async () => { throw new Error("must not verify"); } });
+      expect(result).toMatchObject({ ok: false, stderr: `Error: invalid ${request.op} request` });
+    }
+  });
+
+  test("read-only state handles a cross-repo manager and leaves cleanup direct", async () => {
+    const own = await cli.addRepo("own");
+    const other = await cli.addRepo("other");
+    const caller = await cli.addAgent(own, "caller", { tmux_session: "" });
+    await cli.addAgent(other, "manager", { nickname: "boss", tmux_session: "" });
+    await cli.addAgent(other, "child", { manager: "manager", tmux_session: "", claude_pid: "42", watchdog_pid: 42 });
+    await cli.addAgent(other, "other-worker", { tmux_session: "" });
+    const calls: string[][] = [];
+    stateSpawnCtx.set(args => {
+      calls.push(args);
+      return { stdout: new Response("  42 ib watchdog agent-orphan\n").body, stderr: null, exited: Promise.resolve(0) };
+    });
+    try {
+      const result = await withFixtureWatchdog(caller, deps, () => cli.run(["state", "--json", "-v", "--manager", "@other/boss"], {
+        cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd,
+      }));
+      expect(result).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        agents: [{ id: "child", repo: "other", claude_pid: null, watchdog_pid: null, unexpected_children: [] }],
+      });
+      expect(JSON.parse(result.stdout)).not.toHaveProperty("orphans");
+      expect(JSON.parse(result.stdout)).not.toHaveProperty("cleanup_actions");
+      expect(calls).toEqual([]);
+      const cleanup = await cli.run(["state", "--cleanup", "--dry-run"], { cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd });
+      expect(cleanup).toMatchObject({ exitCode: 0, stdout: "No repos registered. Use 'ib add <path>' to add one.\n" });
+    } finally { stateSpawnCtx.reset(); }
+  });
+});

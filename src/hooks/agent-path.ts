@@ -14,8 +14,8 @@ import { lstatSync } from "fs";
 import { readdir, realpath, stat } from "fs/promises";
 import { logAgent } from "../agent-lifecycle";
 import { isSandboxedProcess } from "../sandbox-detect";
-import { writeAgentState } from "../agents";
-import { isValidAgentId } from "../validation";
+import { writeAgentState, type Agent } from "../agents";
+import { isValidAgentId, isValidPeerSenderIdSegment } from "../validation";
 import { allowListDenialReason, checkGitDirectoryFlags, formatDenialLog, resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./shared";
 import { AGY_WORKTREE_FILES } from "../agy-worktree-files";
 import { heredocBodyRanges } from "./shell-metachar";
@@ -1790,6 +1790,8 @@ export interface ManagerCommandAccessOptions {
    * agent swap the file in between.
    */
   callerMeta?: Record<string, unknown>;
+  /** Only the watchdog can supply this exact, verified active target record. */
+  targetAgent?: Agent;
   /**
    * `rehire` only: decide from the archive of the caller's OWN repo and nothing
    * else. An active `agents/<id>/meta.json` and other repos are not consulted.
@@ -1820,7 +1822,10 @@ export async function checkManagerCommandAccess(
   agentsDir: string,
   opts: ManagerCommandAccessOptions = {},
 ): Promise<HookDecision | null> {
-  if (!IB_MANAGER_ONLY_COMMANDS.has(subcommand) || ((opts.callerMeta || opts.ownArchiveOnly) && !isValidAgentId(targetId))) {
+  const legacyCoordinator = opts.targetAgent?.id === targetId && opts.targetAgent.meta.worktree === false &&
+    opts.targetAgent.meta.agentType === REPO_COORDINATOR_TYPE && isValidPeerSenderIdSegment(targetId);
+  if (!IB_MANAGER_ONLY_COMMANDS.has(subcommand) ||
+      ((opts.callerMeta || opts.ownArchiveOnly) && !isValidAgentId(targetId) && !legacyCoordinator)) {
     return {
       decision: "deny",
       reason: `Access denied: 'ib ${subcommand}' on '${targetId}' is not a manager command on an agent id`,
@@ -1896,7 +1901,14 @@ export async function checkManagerCommandAccess(
 
   const denied = (reason: string): HookDecision => ({ decision: "deny", reason: `Access denied: ${reason}` });
   let meta: Record<string, unknown> | undefined;
-  if (opts.ownArchiveOnly) {
+  if (opts.targetAgent) {
+    const agent = opts.targetAgent;
+    if (!opts.callerMeta || agent.id !== targetId || agent.archived || !sameRepoPath(agent.repoPath, callerRepoRoot)) {
+      return denied(`agent '${targetId}' is not a verified active target in the caller's repository`);
+    }
+    targetRepo = agent.repoPath;
+    meta = agent.meta as unknown as Record<string, unknown>;
+  } else if (opts.ownArchiveOnly) {
     if (subcommand !== "rehire") return denied(`'ib ${subcommand}' has no archived target`);
     targetRepo = callerRepoRoot;
   } else {

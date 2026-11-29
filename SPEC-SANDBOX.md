@@ -865,8 +865,50 @@ Required in the baseline:
   The watchdog verifies its requester, resolves the manager, and reads the
   registered agent trees with reaping disabled (SPEC.md §9.3). As with the
   other broker operations, the queue requires the real agent directories
-  created by `ib`. The watchdog refuses symlinks in the result path. `ib look`
-  still uses direct reads. Sandboxed sends use their own broker (§4C.9).
+  created by `ib`. The watchdog refuses symlinks in the result path.
+- **`ib look <agent>`** also resolves its target in the worktree agent's
+  watchdog. The caller supplies an agent address and display options. The
+  watchdog verifies the requester, finds the target among registered agents,
+  and returns its terminal output or agent log. This lets a manager inspect
+  another repo's agent without filesystem access to that repo. A tmux capture
+  is limited to 8 MiB. If it exceeds that limit, the caller can retry with
+  fewer lines. If the pane is unavailable, the watchdog reads up to the last
+  1 MiB of the agent log and reports truncation. Brokered `--follow` requests
+  fresh snapshots until Ctrl+C. After installing a version with new read
+  operations, restart the requesting agent to load its updated watchdog.
+  Sandboxed sends use their own broker (§4C.9).
+- **`ib info`, `ib tree` / `ib agents`, `ib questions` / `ib q`, and
+  read-only `ib state`** use the worktree agent's watchdog to inspect
+  registered repos. The watchdog resolves the target for `info` and the
+  manager for `state --manager`. It can read other repos even when their
+  agent directories are invisible to the caller. Brokered `state` returns
+  diagnostics tied to registered agents. Machine-wide orphan diagnostics
+  belong to the direct operator view. The inspection request accepts display
+  options only. `state --cleanup` uses its existing direct route.
+- **`ib status <agent>`, `ib diff <agent>`, and `ib merge-check <agent>`**
+  resolve the target in the watchdog. Git inspection uses the target's verified
+  worktree and object data with private Git configuration. Merge preflight
+  uses scratch object storage and retains its operation lock and conflict
+  reporting. Inside an agent worktree, bare `status` and `diff` infer the
+  agent and use the watchdog. Outside an agent worktree, a bare `diff` of
+  the current checkout runs locally.
+  If inspection requires repository settings or object storage the watchdog
+  cannot safely reproduce, it reports an error and directs the caller to an
+  operator terminal. Examples include custom merge drivers for `merge-check`
+  and alternate object directories. Split indexes and hard-linked object
+  stores also require a direct invocation. Inspections share a locked scratch
+  slot. The target lookup has a five-second deadline. The subsequent Git
+  inspection has a separate 15-second deadline, a 25,000-entry limit,
+  and a 256 MiB budget for copied or cloned objects and the index. A
+  single index may occupy up to 64 MiB. Merge preflight monitors generated
+  scratch objects against a separate 64 MiB threshold. A single replay may
+  temporarily exceed it between checks. Each replay is limited to 4,096
+  combined tree entries across its three inputs and each output file to at
+  most 512 KiB.
+- **`ib roster <team>` and `ib nickname <agent>`** use the same read path.
+  The watchdog resolves active roster members across registered repos without
+  rewriting team membership and returns the stored nickname for a resolved
+  agent. Setting or clearing a nickname uses the existing mutation path.
 - **`ib new-agent` from a sandboxed manager** needs parent-repo `.itsybitsy/`
   mkdir + `.claude/settings.local.json` write — exactly what
   `deriveCodexParentRepoRoots` grants codex today (`ib-commands.ts:4708-4724`).
@@ -1212,32 +1254,20 @@ request to the caller's own unsandboxed watchdog and waits. Queue, file names,
 atomic writes, at-most-once handling, result clipping and pruning are the spawn
 broker's. `src/lifecycle-broker.ts` adds:
 
-- **Request** — `{v:1, id, op, target, keep?}`, `op` = `retire` | `merge` |
-  `rehire`. A request that has an `op` field is a lifecycle request (except
-  `op: "ask"`, §4C.8, and `op: "send"`, §4C.9); one without is a spawn.
-  `target` must be a plain agent id (it becomes a path segment). `keep` (`ib
-  merge --keep`) is accepted for `merge` only. Any other field is rejected — in
-  particular there is no way to name a directory.
-- **Client** — `routeLifecycleThroughWatchdog`, called from the `retire`,
-  `merge` and `rehire` cases in `src/index.ts` after the target is resolved
-  (`rehire` takes the id as typed and refuses an invalid one before queuing).
-  **Only one kind of caller is routed: a worktree agent inside its own
-  itsybitsy sandbox.** For every other caller it returns null and the command
-  runs directly, exactly as before:
-  - a process that is not sandboxed (`isSandboxedProcess()`);
-  - a sandboxed shell that is not, or cannot be shown to be, an agent;
-  - a `worktree:false` agent (per-repo coordinator, Claude `--no-worktree`).
-    Its profile grants the repo root (its `WORKTREE`), so the direct path works;
-    and its per-agent watchdog leaves its loop at once because there is no
-    `<agentDir>/repo`, so it has no heartbeat and nobody to serve a request.
-    Its profile does not reach the repo's remotes, so its merge into main
-    skips the pull that SPEC.md §3.4 step 0 does first and says so in the
-    result;
-  - an agent whose itsybitsy sandbox is off (`meta.sandbox.enabled === false`).
-    `isSandboxedProcess()` is still true for a codex agent in that mode — it
-    sits in codex's own sandbox (the `itsybitsy_agent` permission profile),
-    which grants the git common dir, the worktree's Git admin dir and
-    `<repo>/.itsybitsy` — and such an agent has no seal to verify.
+- **Request** — `{v:1, id, op, target, keep?, resolveAddress?}`, with
+  `op` set to `retire`, `merge` or `rehire`. For `merge` and `retire`,
+  `resolveAddress: true` supplies the target address as typed. The watchdog
+  must resolve it to an authorized active agent before acting. Older
+  requests identify their target by exact ID. Only `merge` accepts `keep`.
+- **Client** — The CLI attempts the watchdog route before resolving an active
+  target in the sandbox. `rehire` supplies the archived target address.
+  Verified worktree agents with the ItsyBitsy sandbox enabled submit
+  requests to their watchdog. Operators run lifecycle commands directly.
+  Agents running only under Codex's native sandbox and shared-checkout
+  agents use the existing direct path inside their sandbox. The ordinary
+  hook relationship checks apply. For example, a shared-checkout manager
+  can merge its own child into the registered checkout, and a per-repo
+  coordinator can retire a non-coordinator in its repo.
 
   This only routes; it grants nothing. A caller that edits its own `meta.json`
   to get the direct path runs the command inside its real sandbox, where it
@@ -1257,7 +1287,12 @@ broker's. `src/lifecycle-broker.ts` adds:
   the requester's OWN repo only (a sandboxed agent manages agents only in its
   repo, matching the `--repo` refusal for spawns). The order for `retire` and
   `merge` is: parse, verify the requester, resolve the target, refuse a
-  self-target, authorize, run the normal `retireAgent()` / `mergeAgent()`. A
+  self-target, authorize, run the normal `retireAgent()` / `mergeAgent()`.
+  Once the hook authorizes the command, the client sends the original
+  address. The watchdog resolves that address, checks that it belongs to
+  the requester's repo, and applies the relationship rule to the resolved
+  agent. A target the hook cannot identify or authorize is refused at the
+  hook. A
   `rehire` has no active target: authorize, then `rehireAgent()`.
 - **Nothing rests on an unsealed field of the requester's meta.** `AGENTDIR` is
   a write root for every agent, so every agent can write its own `meta.json`,
@@ -1399,9 +1434,8 @@ in place of its worktree) — each against files on disk.
    sandboxed `worktree:false` agent has no watchdog to ask (its watchdog's exit
    is pinned by a test in `src/lifecycle-broker.test.ts`), and an agent with its
    itsybitsy sandbox off has no seal (from the code; not run).
-4. `ib merge-check <child>` is not brokered. From a sandboxed worktree manager
-   its `git -C <main repo> show-ref` cannot run, so it reports `Main branch not
-   found` (from the code; not run).
+4. A worktree agent runs `ib merge-check <child>` through the Git inspection
+   operation in §4C.1. Its limits apply to the preflight.
 5. The merge-directory check is check-then-use. `<agentDir>/repo` is tested
    once with `lstat`; `mergeAgent` then uses the same path in several
    `git -C` calls over some seconds, and `AGENTDIR` is the requester's to

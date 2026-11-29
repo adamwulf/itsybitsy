@@ -1768,7 +1768,7 @@ export function resetPerAgentDrain(): void {
  * directory and this — unsandboxed — watchdog performs the spawn. The same
  * queue carries the lifecycle commands a sandboxed agent cannot run itself
  * (lifecycle-broker.ts), its `ib ask` questions (ask-broker.ts) and its
- * `ib send` messages (send-broker.ts), plus agent listings (list-broker.ts).
+ * `ib send` messages (send-broker.ts), plus `ib list` and `ib look` reads.
  * `process` handles every kind. `setup` makes
  * the queue directories and returns the request directory to watch (null = no
  * watch); `process` handles whatever is queued. Both are lazy imports for the
@@ -1777,8 +1777,9 @@ export function resetPerAgentDrain(): void {
  */
 export interface SpawnBrokerHooks {
   recoverLocal?: (agentDir: string) => Promise<void>;
-  setup: (agentDir: string) => Promise<string | null>;
-  process: (agentId: string, repoPath: string, jobs: Map<string, Promise<void>>, signal: AbortSignal) => Promise<void>;
+  setup: (agentDir: string) => Promise<import("./spawn-broker").SpawnBrokerBinding | null>;
+  process: (agentId: string, repoPath: string, jobs: Map<string, Promise<void>>, signal: AbortSignal,
+    binding?: import("./spawn-broker").SpawnBrokerBinding) => Promise<void>;
 }
 
 const defaultSpawnBrokerHooks: SpawnBrokerHooks = {
@@ -1788,13 +1789,12 @@ const defaultSpawnBrokerHooks: SpawnBrokerHooks = {
     await recoverLocalSnapshots(agentDir, localAttachmentVolume.fn);
   },
   setup: async (agentDir) => {
-    const { ensureSpawnBrokerDirs, spawnRequestDir } = await import("./spawn-broker");
-    await ensureSpawnBrokerDirs(agentDir);
-    return spawnRequestDir(agentDir);
+    const { ensureSpawnBrokerDirs } = await import("./spawn-broker");
+    return ensureSpawnBrokerDirs(agentDir);
   },
-  process: async (agentId, repoPath, transferJobs, transferSignal) => {
+  process: async (agentId, repoPath, transferJobs, transferSignal, binding) => {
     const { processSpawnRequests } = await import("./spawn-broker");
-    await processSpawnRequests(agentId, repoPath, { transferJobs, transferSignal });
+    if (binding) await processSpawnRequests(agentId, repoPath, { transferJobs, transferSignal }, binding);
   },
 };
 
@@ -1961,7 +1961,15 @@ async function captureAndLogDeadPane(agentId: string, agentDir: string, tmuxSess
  * the bash watchdog's per-agent model. Does NOT use lock files.
  */
 export async function runPerAgentWatchdog(agentId: string, repoPath: string): Promise<void> {
-  const agentDir = runtimeNames.agentDir(repoPath, agentId);
+  const launchDir = runtimeNames.agentDir(repoPath, agentId);
+  let brokerBinding: import("./spawn-broker").SpawnBrokerBinding | undefined;
+  let brokerReady = false;
+  try {
+    brokerBinding = (await spawnBrokerHooks.setup(launchDir)) ?? undefined;
+    brokerReady = true;
+  } catch { /* Leave the broker disabled for this watchdog lifetime. */ }
+  const agentDir = brokerBinding?.agentDir ?? launchDir;
+  repoPath = brokerBinding?.repoPath ?? repoPath;
   const worktreeDir = join(agentDir, "repo");
 
   // Read agent meta to get tmux session
@@ -2086,29 +2094,28 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   let brokerPoll: Promise<void> | undefined;
   let nextLocalSweep = -Infinity;
   const spawnNow = (): void => {
-    if (brokerPoll || lifetime.signal.aborted) return;
+    if (!brokerReady || brokerPoll || lifetime.signal.aborted) return;
     const now = performance.now();
     let recovery: Promise<void> | undefined;
     if (now >= nextLocalSweep) {
       nextLocalSweep = now + 30_000;
       recovery = spawnBrokerHooks.recoverLocal?.(agentDir).catch(err => logAgent(agentDir, `Local attachment recovery failed: ${err}`));
     }
-    brokerPoll = Promise.allSettled([recovery, spawnBrokerHooks.process(agentId, repoPath, jobs, lifetime.signal)]).then(() => {})
+    brokerPoll = Promise.allSettled([recovery, spawnBrokerHooks.process(agentId, repoPath, jobs, lifetime.signal, brokerBinding)]).then(() => {})
       .catch(() => { /* never crash the watchdog on a spawn-request error */ })
       .finally(() => { brokerPoll = undefined; });
   };
   let spawnWatcher: FSWatcher | null = null;
   let spawnDebounce: ReturnType<typeof setTimeout> | null = null;
   try {
-    const requestDir = await spawnBrokerHooks.setup(agentDir);
-    if (requestDir) {
-      spawnWatcher = watch(requestDir, () => {
+    if (brokerBinding) {
+      spawnWatcher = watch(brokerBinding.requestDir, () => {
         if (spawnDebounce) clearTimeout(spawnDebounce);
         spawnDebounce = setTimeout(spawnNow, OUTBOX_WATCH_DEBOUNCE_MS);
       });
     }
   } catch {
-    spawnWatcher = null; // no watch — the per-tick pass still handles requests
+    spawnWatcher = null; // A bound queue still gets the per-tick pass.
   }
 
   const stopWatching = (): void => {

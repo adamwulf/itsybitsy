@@ -1176,11 +1176,11 @@ describe("agent-lifecycle", () => {
       expect(await Bun.file(logPath).text()).toContain("[terminate] outcome=not-alive label=lifecycle-orphan agent=agent-gone pid=501");
     });
 
-    test("no ps output, a failed ps, or no candidate returns 0 without spawning lsof", async () => {
+    test("empty ps output returns zero and a failed ps throws without spawning lsof", async () => {
       stubSpawn({ stdout: "", exitCode: 0 }, { stdout: "", exitCode: 0 });
       expect(await scanAndKillOrphans()).toBe(0);
       stubSpawn({ stdout: "  1 /sbin/launchd", exitCode: 1 }, { stdout: "", exitCode: 0 });
-      expect(await scanAndKillOrphans()).toBe(0);
+      await expect(scanAndKillOrphans()).rejects.toThrow("ps exited with status 1");
       stubSpawn(psOutput([[1, "/sbin/launchd"], [2, "bun run test"]]), { stdout: "", exitCode: 0 });
       expect(await scanAndKillOrphans()).toBe(0);
       expect(calls).toEqual([PS_ARGV, PS_ARGV, PS_ARGV]);

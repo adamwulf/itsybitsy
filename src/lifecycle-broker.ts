@@ -22,12 +22,8 @@ import * as runtimeNames from "./runtime-names";
  *        (client, this file)                        (server, this file)
  *                               ◀──result.json───   runs the normal retireAgent()
  *
- * Who uses it: only a WORKTREE agent whose itsybitsy sandbox is enabled. Every
- * other caller runs the command directly, as before — an unsandboxed caller, a
- * shell that is not an agent, a `worktree:false` agent (its profile grants the
- * repo root, and it has no per-agent watchdog to ask), and an agent whose
- * itsybitsy sandbox is off (a codex agent then sits in codex's own sandbox,
- * which grants what these commands need, and it has no seal to verify).
+ * Worktree agents with ItsyBitsy sandboxing use the queue. Shared checkouts
+ * and native-only sandboxes retain the ordinary direct CLI and hook path.
  *
  * Trust model: the request is untrusted DATA and carries only an op and a target
  * id. The watchdog takes the caller's identity from its own agent (verified
@@ -63,12 +59,14 @@ import * as runtimeNames from "./runtime-names";
 
 import { sameRepoPath } from "./repo-identity";
 import { randomBytes } from "crypto";
-import { lstat } from "fs/promises";
+import { lstat, realpath } from "fs/promises";
 import { basename, join, resolve } from "path";
-import { readAllAgents, type Agent } from "./agents";
+import { readBrokerTargetAgents, type Agent } from "./agents";
+import { getCoordinatorAgentId } from "./coordinator";
 import {
   hasLiveWatchdog,
   mergeAgent,
+  readWorktreeCaller,
   rehireAgent,
   resolveCallerAgentContext,
   retireAgent,
@@ -77,6 +75,10 @@ import {
   type ResolvedCallerContext,
 } from "./ib-commands";
 import { listRepos, repoDisplayName } from "./registry";
+import { boundedBrokerTargetReader, brokerAgentDirectory, validBrokerAddress, withReadBrokerLookup } from "./read-broker-context";
+import { isSandboxedProcess } from "./sandbox-detect";
+import { resolveSandboxEnabled } from "./sandbox";
+import { CallerRegistryReadError } from "./no-worktree-caller";
 import {
   brokerFail,
   isSameDirectory,
@@ -100,27 +102,33 @@ export type LifecycleOp = (typeof LIFECYCLE_OPS)[number];
  */
 export const LIFECYCLE_CLIENT_TIMEOUT_MS = 100_000;
 
-const REQUEST_FIELDS = new Set(["v", "id", "op", "target", "keep"]);
+const REQUEST_FIELDS = new Set(["v", "id", "op", "target", "keep", "resolveAddress"]);
 
 export interface LifecycleRequest {
   v: 1;
   id: string;
   op: LifecycleOp;
   target: string;
+  /** Merge and retire can resolve the original local address in the watchdog. */
+  resolveAddress?: true;
   /** `ib merge --keep`; valid for `merge` only. */
   keep?: boolean;
 }
 
 /** What the CLI asks for; the request id is added by the client. */
 export type LifecycleCommand =
-  | { op: "retire"; target: string; targetRepoPath?: string }
-  | { op: "merge"; target: string; targetRepoPath?: string; keep?: boolean }
+  | { op: "retire"; target: string; resolveAddress?: true }
+  | { op: "merge"; target: string; resolveAddress?: true; keep?: boolean }
   | { op: "rehire"; target: string };
 
 type ParsedLifecycleRequest = { ok: true; request: LifecycleRequest } | { ok: false; error: string };
 
 /** Rehire can carry an unresolved archive address. Only the resolved id becomes a path. */
-function validLifecycleTarget(op: unknown, target: string): boolean {
+function validLifecycleTarget(op: unknown, target: string, resolveAddress?: true): boolean {
+  if (resolveAddress) {
+    const parts = target.split("/");
+    return validBrokerAddress(target) && parts.length <= 3 && parts.every(part => part !== "" && part !== "." && part !== "..");
+  }
   if (isValidAgentId(target)) return true;
   if (op !== "rehire" || /[\p{Cc}\p{Cf}]/u.test(target)) return false;
   const parts = target.split("/");
@@ -148,8 +156,10 @@ export function parseLifecycleRequest(text: string, expectedId: string): ParsedL
   if (typeof obj.op !== "string" || !(LIFECYCLE_OPS as readonly string[]).includes(obj.op)) {
     return { ok: false, error: "lifecycle request has an unsupported op" };
   }
-  // Retire and merge carry canonical ids. Rehire resolves its archive address on the watchdog.
-  if (typeof obj.target !== "string" || !validLifecycleTarget(obj.op, obj.target)) {
+  if (obj.resolveAddress !== undefined && (obj.resolveAddress !== true || obj.op === "rehire")) {
+    return { ok: false, error: "lifecycle request has an invalid address mode" };
+  }
+  if (typeof obj.target !== "string" || !validLifecycleTarget(obj.op, obj.target, obj.resolveAddress)) {
     return { ok: false, error: "lifecycle request has an invalid target" };
   }
   if (obj.keep !== undefined && (obj.op !== "merge" || typeof obj.keep !== "boolean")) {
@@ -162,6 +172,7 @@ export function parseLifecycleRequest(text: string, expectedId: string): ParsedL
       id: expectedId,
       op: obj.op as LifecycleOp,
       target: obj.target,
+      ...(obj.resolveAddress && { resolveAddress: true }),
       ...(obj.keep === true ? { keep: true } : {}),
     },
   };
@@ -179,9 +190,10 @@ export async function requestLifecycleViaWatchdog(
   deps: SpawnClientDeps = {},
 ): Promise<IbCommandResult> {
   const { op, target } = command;
+  const resolveAddress = op === "rehire" ? undefined : command.resolveAddress;
   // `ib rehire` takes the id straight from the command line; refuse a bad one
   // here, with the direct path's message, rather than queue it.
-  if (!validLifecycleTarget(op, target)) return brokerFail(`Invalid agent id: ${target}`);
+  if (!validLifecycleTarget(op, target, resolveAddress)) return brokerFail(`Invalid agent id: ${target}`);
 
   let caller: ResolvedCallerContext | null;
   try {
@@ -214,6 +226,7 @@ export async function requestLifecycleViaWatchdog(
     id: randomBytes(16).toString("hex"),
     op,
     target,
+    ...(resolveAddress && { resolveAddress }),
     ...(command.op === "merge" && command.keep ? { keep: true } : {}),
   };
   const result = await submitWatchdogRequest(
@@ -228,7 +241,8 @@ export async function requestLifecycleViaWatchdog(
     deps.timeoutMs ?? LIFECYCLE_CLIENT_TIMEOUT_MS,
     deps,
   );
-  if (!result.ok && result.stderr.includes("spawn request has unsupported field 'op'")) {
+  if (!result.ok && (result.stderr.includes("spawn request has unsupported field 'op'") ||
+      (resolveAddress && result.stderr.includes("lifecycle request has unsupported field 'resolveAddress'")))) {
     return brokerFail(
       `Error: the watchdog for '${callerId}' predates sandboxed 'ib ${op}'. Restart this agent so its ` +
         `watchdog picks up the feature, then retry.`,
@@ -238,21 +252,41 @@ export async function requestLifecycleViaWatchdog(
 }
 
 /**
- * The lifecycle-command entry point. Returns null when the caller must run the
- * command directly, exactly as before this broker existed. Only one kind of
- * caller is routed to the watchdog: a worktree agent inside its own itsybitsy
- * sandbox (`resolveRoutedCaller` in spawn-broker.ts has the rule and the list
- * of callers that keep the direct path).
+ * The lifecycle-command entry point. A worktree agent inside its ItsyBitsy
+ * sandbox routes to the watchdog. Other callers retain the direct path.
  */
 export async function routeLifecycleThroughWatchdog(
   command: LifecycleCommand,
   deps: SpawnClientDeps = {},
 ): Promise<IbCommandResult | null> {
-  const caller = await resolveRoutedCaller(deps);
-  if (!caller) return null;
-  if (command.op !== "rehire" && command.targetRepoPath && !sameRepoPath(command.targetRepoPath, caller.repoPath)) {
-    return brokerFail(`A sandboxed agent can ${command.op} only agents in its own repo`);
+  if (!isSandboxedProcess()) return null;
+  if (command.op === "rehire" || !command.resolveAddress) {
+    const caller = await resolveRoutedCaller(deps);
+    return caller ? requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller }) : null;
   }
+
+  const cwd = deps.cwd ?? process.cwd();
+  const match = runtimeNames.matchWorktreeCaller(cwd);
+  if (!match) return null;
+  const candidate = await readWorktreeCaller(cwd);
+  const enabled = (ctx: ResolvedCallerContext) => resolveSandboxEnabled((ctx.meta.sandbox as { enabled?: unknown } | undefined)?.enabled);
+  if (!candidate || candidate.meta.worktree === false || !enabled(candidate)) return null;
+
+  const unknown = () => brokerFail(`Error: cannot verify a sandboxed worktree caller for 'ib ${command.op}'`);
+  const launchDir = process.env.IB_AGENT_DIR;
+  // The candidate's Git backlink and account registry establish the queue.
+  // Its watchdog verifies the protected seal before resolving any target.
+  let caller: ResolvedCallerContext | null;
+  try {
+    caller = await (deps.resolveCaller ?? resolveCallerAgentContext)(cwd, {
+      includeVerifiedWorktree: true, worktreeLaunchDir: launchDir, requireCompleteLookup: true,
+    });
+  } catch (err) {
+    if (err instanceof CallerRegistryReadError) return brokerFail(`Error: ${err.message}. Retry from an operator terminal if necessary.`);
+    return unknown();
+  }
+  if (!caller || caller.meta.id !== match[2] || caller.meta.worktree !== true || !enabled(caller) ||
+      (launchDir !== undefined && launchDir !== caller.agentDir)) return unknown();
   return requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller });
 }
 
@@ -288,11 +322,13 @@ async function authorizeLifecycle(
   callerId: string,
   agentsDir: string,
   callerMeta: Record<string, unknown>,
+  targetAgent?: Agent,
 ): Promise<string | null> {
   const { checkManagerCommandAccess } = await import("./hooks/agent-path");
   const decision = await checkManagerCommandAccess(op, targetId, callerId, agentsDir, {
     callerMeta,
     ownArchiveOnly: op === "rehire",
+    targetAgent,
   });
   return decision ? decision.reason : null;
 }
@@ -301,7 +337,7 @@ async function authorizeLifecycle(
  * Resolve an exact agent id inside one repository only. The record must be the
  * one stored in the directory ENTRY named exactly `agentId`, and its own
  * `meta.id` must say the same. `meta.id` alone is not an identity: an agent can
- * write its own meta.json. readAllAgents lists real directories under their
+ * write its own meta.json. The reader lists real directories under their
  * on-disk names, so neither a case variant of an id (macOS volumes are
  * case-insensitive), nor a symlink, nor a record that claims another agent's
  * id can match.
@@ -309,9 +345,45 @@ async function authorizeLifecycle(
 async function findAgentInRepo(repoPath: string, agentId: string): Promise<Agent | null> {
   const repo = (await listRepos()).find((entry) => sameRepoPath(entry.path, repoPath));
   const name = repo ? repoDisplayName(repo) : basename(repoPath);
-  const { agents } = await readAllAgents([{ path: repoPath, name }], false);
+  const { agents } = await readBrokerTargetAgents([{ path: repoPath, name }]);
   const directory = runtimeNames.agentDir(repoPath, agentId);
-  return agents.find((agent) => agent.storageDir === directory && agent.id === agentId) ?? null;
+  return agents.find(agent => agent.storageDir === directory && agent.id === agentId && !agent.metadataError) ?? null;
+}
+
+async function resolveActiveLifecycleAddress(op: "merge" | "retire", target: string, repoPath: string, signal?: AbortSignal) {
+  const { resolveAgentTarget } = await import("./resolve-target");
+  const ownOnly = new Error(`A sandboxed agent can ${op} only agents in its own repo`);
+  try {
+    return await withReadBrokerLookup(signal, async stop => {
+      const root = await realpath(repoPath);
+      const repos = await listRepos();
+      const readTargets = boundedBrokerTargetReader(stop);
+      const registered = repos.filter(repo => sameRepoPath(repo.path, root));
+      const visible = registered.length ? repos.map(repo => registered.includes(repo) ? { ...repo, path: root } : repo)
+        : [...repos, { path: root, name: basename(root) }];
+      const coordinatorIds = new Set([root, ...registered.map(repo => repo.path)]
+        .flatMap(path => [getCoordinatorAgentId(path), basename(path)]));
+      const match = await resolveAgentTarget(target, visible, root, "agent", false, false, async inputs => {
+        if (inputs.some(input => input.path !== root)) throw ownOnly;
+        const { agents, errors } = await readTargets(inputs);
+        const verified = agents.filter(agent => {
+          const directory = brokerAgentDirectory(agent);
+          if (directory && agent.storageDir === directory && !agent.metadataError) return true;
+          errors.push({ agentDir: agent.storageDir ?? runtimeNames.agentDir(root, agent.id), error: "Unverifiable agent record" });
+          return false;
+        });
+        return { agents: verified, errors };
+      }, { coordinatorIds });
+      stop.throwIfAborted();
+      const agent = match.agent;
+      if (agent && (agent.repoPath !== root || agent.storageDir !== brokerAgentDirectory(agent))) {
+        return { agent: null, error: "Error: cannot verify the resolved agent directory" };
+      }
+      return match;
+    });
+  } catch (err) {
+    return { agent: null, error: err === ownOnly ? ownOnly.message : `Error: ${op} lookup failed: ${err instanceof Error ? err.message : String(err)}` };
+  }
 }
 
 /**
@@ -327,6 +399,7 @@ export async function handleLifecycleRequest(
   const request = parsed.request;
   const { op } = request;
   let target = request.target;
+  let resolvedAgent: Agent | null = null;
 
   // Identity comes from the agent's own sealed record, never from the request.
   const requester = await verifyBrokerRequester(ctx.agentId, ctx.repoPath, ctx.agentDir, op, deps);
@@ -339,6 +412,11 @@ export async function handleLifecycleRequest(
     if (!agent) return brokerFail(error ?? `Agent not found: ${target}`);
     if (!sameRepoPath(agent.repoPath, ctx.repoPath)) return brokerFail("A sandboxed agent can rehire only agents in its own repo");
     target = agent.id;
+  } else if (request.resolveAddress) {
+    const resolved = await resolveActiveLifecycleAddress(op, target, ctx.repoPath, deps.transferSignal);
+    if (!resolved.agent) return brokerFail(resolved.error ?? `Agent not found: ${target}`);
+    target = resolved.agent.id;
+    resolvedAgent = resolved.agent;
   }
 
   // An agent is never its own target. The rule reads `manager` from the
@@ -350,13 +428,14 @@ export async function handleLifecycleRequest(
 
   const seams = deps.lifecycle ?? {};
   const agentsDir = runtimeNames.agentsDir(ctx.repoPath);
-  const authorize = (): Promise<string | null> =>
+  const authorize = (agent?: Agent): Promise<string | null> =>
     (seams.authorize ?? authorizeLifecycle)(
       op,
       target,
       ctx.agentId,
       agentsDir,
       requester.meta as unknown as Record<string, unknown>,
+      agent,
     );
   try {
     // A rehire target is an archive, not an active agent. Only the requester's
@@ -371,7 +450,7 @@ export async function handleLifecycleRequest(
     // — the rule's read of the target's meta.json and the command itself —
     // then acts on a directory that is known to exist under exactly this name
     // and is known not to be the requester's own.
-    const agent = await (seams.findAgent ?? findAgentInRepo)(ctx.repoPath, target);
+    const agent = resolvedAgent ?? await (seams.findAgent ?? findAgentInRepo)(ctx.repoPath, target);
     if (!agent) {
       return brokerFail(
         `Error: agent '${target}' is not in the repository of '${ctx.agentId}'; a sandboxed agent can ${op} only agents in its own repo`,
@@ -383,7 +462,7 @@ export async function handleLifecycleRequest(
       return brokerFail(`Error: '${ctx.agentId}' cannot ${op} itself`);
     }
 
-    const denied = await authorize();
+    const denied = await authorize(agent);
     if (denied) return brokerFail(denied);
 
     if (op === "merge") {

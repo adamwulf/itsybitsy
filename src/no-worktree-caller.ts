@@ -21,6 +21,8 @@ export interface CallerLookupOptions {
   includeVerifiedWorktree?: boolean;
   /** A conflicting launch hint disqualifies the inaccessible-root worktree fallback. */
   worktreeLaunchDir?: string;
+  /** A destructive command may classify a caller as human only after a complete lookup. */
+  requireCompleteLookup?: boolean;
   /** Session hints are for local attribution when ps is unavailable. */
   allowSessionFallback?: boolean;
 }
@@ -39,6 +41,12 @@ interface CallerDeps extends CallerLookupOptions {
   pid?: number;
   readParents?: () => Map<number, number>;
   identityCurrent?: (pid: number, epoch: number | undefined) => boolean;
+}
+
+export class CallerRegistryReadError extends Error {
+  constructor(cause: unknown) {
+    super("Cannot read the account repository registry for caller verification", { cause });
+  }
 }
 
 function readParentPids(): Map<number, number> {
@@ -93,6 +101,7 @@ export function matchesLiveLaunch(caller: Pick<NoWorktreeCaller, "agentDir" | "m
 async function registeredRoots(registryHome: string, strict: boolean, worktreeRoot?: string): Promise<{
   roots: string[];
   deniedWorktreeRoot?: string;
+  incomplete?: boolean;
 }> {
   // Unlike the display-oriented registry reader, malformed/unreadable policy
   // must not silently become an empty registry and misclassify an agent as a
@@ -104,11 +113,13 @@ async function registeredRoots(registryHome: string, strict: boolean, worktreeRo
     registry = await file.json();
   } catch (err) {
     if (strict && (err as NodeJS.ErrnoException).code === "ENOENT") return { roots: [] };
+    if (strict && ["EACCES", "EPERM"].includes((err as NodeJS.ErrnoException).code ?? "")) throw new CallerRegistryReadError(err);
     throw err;
   }
   if (!registry || !Array.isArray(registry.repos)) throw new Error("Cannot verify caller: invalid repository registry");
   const roots = new Set<string>();
   const deniedRoots: string[] = [];
+  let incomplete = false;
   for (const entry of registry.repos) {
     if (!entry || typeof entry.path !== "string" || !isAbsolute(entry.path)) {
       throw new Error("Cannot verify caller: invalid registered repository path");
@@ -118,6 +129,7 @@ async function registeredRoots(registryHome: string, strict: boolean, worktreeRo
     } catch (error) {
       if (!isSkippableRepoError(error)) throw error;
       const code = (error as NodeJS.ErrnoException).code;
+      if (code !== "ENOENT") incomplete = true;
       if (worktreeRoot && (code === "EPERM" || code === "EACCES")) deniedRoots.push(entry.path);
       if (strict) logCallerSkip(entry.path, error);
     }
@@ -127,7 +139,7 @@ async function registeredRoots(registryHome: string, strict: boolean, worktreeRo
   // Git proof only, without adding denied roots to the ancestry search.
   const deniedWorktreeRoot = worktreeRoot && !roots.has(worktreeRoot) &&
     await matchesDeniedRegistryRoot(worktreeRoot, deniedRoots) ? worktreeRoot : undefined;
-  return { roots: [...roots], deniedWorktreeRoot };
+  return { roots: [...roots], deniedWorktreeRoot, incomplete };
 }
 
 /** Follow registration aliases with metadata-only directory identity. */
@@ -296,10 +308,10 @@ export async function resolveNoWorktreeCaller(
 ): Promise<NoWorktreeCaller | null> {
   const candidates: NoWorktreeCaller[] = [];
   // HOME is model-controlled. Resolve the operator home from the OS account.
-  const strict = deps.coordinatorId !== undefined || deps.dashboardAncestry !== undefined;
+  const strict = deps.coordinatorId !== undefined || deps.dashboardAncestry !== undefined || deps.requireCompleteLookup === true;
   const canonicalCwd = deps.dashboardAncestry ? null : await realpath(cwd).catch(() => null);
   const worktreeRoot = canonicalCwd ? runtimeNames.matchWorktreeCaller(canonicalCwd)?.[1] : undefined;
-  const { roots, deniedWorktreeRoot } = deps.roots ? { roots: deps.roots, deniedWorktreeRoot: undefined }
+  const { roots, deniedWorktreeRoot, incomplete } = deps.roots ? { roots: deps.roots, deniedWorktreeRoot: undefined, incomplete: false }
     : await registeredRoots(deps.registryHome ?? userInfo().homedir, strict,
       deps.includeVerifiedWorktree ? worktreeRoot : undefined);
   if (canonicalCwd && worktreeRoot) {
@@ -318,10 +330,12 @@ export async function resolveNoWorktreeCaller(
   const unverifiedWorktree = deps.includeVerifiedWorktree &&
     (worktreeRoot !== undefined || (canonicalCwd === null && runtimeNames.matchWorktreeCaller(cwd) !== null));
   const worktreeVerificationError = "Cannot verify worktree caller: no registered Git worktree or verified process ancestry";
+  let missingEvidence = incomplete;
   for (const repoPath of roots) {
     const agentsDir = runtimeNames.agentsDir(repoPath);
     const entries = await readdir(agentsDir, { withFileTypes: true }).catch((error) => {
       if ((!strict && error.code === "ENOTDIR") || isSkippableRepoError(error)) {
+        if (error.code !== "ENOENT") missingEvidence = true;
         if (strict) logCallerSkip(agentsDir, error);
         return [];
       }
@@ -333,7 +347,7 @@ export async function resolveNoWorktreeCaller(
       if (!entry.isDirectory() || (!isValidAgentId(entry.name) && !dottedCoordinator)) continue;
       const agentDir = join(agentsDir, entry.name);
       const meta = await readCallerRecord(agentDir, entry.name, strict);
-      if (!meta) continue;
+      if (!meta) { missingEvidence = true; continue; }
       if (dottedCoordinator && (meta.worktree !== false || meta.agentType !== REPO_COORDINATOR_TYPE)) continue;
       if (meta.worktree !== false && !deps.includeWorktreePids) continue;
       if (deps.coordinatorId !== undefined && meta.agentType !== REPO_COORDINATOR_TYPE) continue;
@@ -343,6 +357,7 @@ export async function resolveNoWorktreeCaller(
   }
   if (!candidates.length) {
     if (unverifiedWorktree) throw new Error(worktreeVerificationError);
+    if (deps.requireCompleteLookup && missingEvidence) throw new Error("Cannot verify caller with unreadable agent records");
     return null;
   }
 
@@ -367,6 +382,7 @@ export async function resolveNoWorktreeCaller(
   });
   if (!matches.length) {
     if (unverifiedWorktree) throw new Error(worktreeVerificationError);
+    if (deps.requireCompleteLookup && missingEvidence) throw new Error("Cannot verify caller with unreadable agent records");
     return null;
   }
   if (matches.length !== 1) throw new Error("Cannot verify no-worktree caller: ambiguous agent records");

@@ -1,6 +1,6 @@
 import { localAttachmentVolume } from "./peers/local-attachments";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, mkdir, readdir, rm, symlink } from "fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, rename, rm, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import { basename, join } from "path";
 import type { Agent, AgentMeta } from "./agents";
@@ -18,6 +18,7 @@ import {
 import { checkIbCommandAccess } from "./hooks/agent-path";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
 import { processSpawnRequests, spawnRequestDir, spawnResultDir, type SpawnServerDeps } from "./spawn-broker";
+import { createCliFixture, withFixtureWatchdog } from "./test-cli-runner";
 import { runPerAgentWatchdog } from "./watchdog";
 
 const MANAGER_ID = "agent-manager";
@@ -55,10 +56,10 @@ describe("lifecycle broker", () => {
 
   const caller = (): ResolvedCallerContext => ({ meta: { id: MANAGER_ID }, agentDir, repoPath: repo });
 
-  /** Put an agent's meta.json on disk, where the authorization rule reads it. */
+  /** Put an agent's meta.json on disk for lookup and relationship checks. */
   async function writeAgent(id: string, meta: Record<string, unknown>): Promise<void> {
     await mkdir(join(agentsDir, id), { recursive: true });
-    await Bun.write(join(agentsDir, id, "meta.json"), JSON.stringify({ id, ...meta }));
+    await Bun.write(join(agentsDir, id, "meta.json"), JSON.stringify({ id, worktree: true, claude_pid: "", ...meta }));
   }
 
   const agentRecord = (id: string): Agent =>
@@ -88,7 +89,6 @@ describe("lifecycle broker", () => {
         return { ok: true, exitCode: 0, stdout: "agent-new", stderr: "" };
       },
       lifecycle: {
-        findAgent: async (_repoPath, id) => agentRecord(id),
         retire: async (agent) => {
           retired.push(agent);
           return { ok: true, exitCode: 0, stdout: `Closed agent: ${agent.id}`, stderr: "" };
@@ -136,6 +136,14 @@ describe("lifecycle broker", () => {
       });
     });
 
+    test("an address request is explicit, bounded and limited to merge or retire", () => {
+      const request = retireRequest(ID_A, { resolveAddress: true, target: "Test Machine/repo/alias" });
+      expect(parseLifecycleRequest(JSON.stringify(request), ID_A)).toMatchObject({ ok: true, request });
+      for (const fields of [{ resolveAddress: "yes" }, { op: "rehire" }, { target: "../alias" }, { target: "x".repeat(257) }]) {
+        expect(parseLifecycleRequest(JSON.stringify({ ...request, ...fields }), ID_A).ok).toBe(false);
+      }
+    });
+
     test.each([
       ["repo", { repo: "/somewhere" }],
       ["prompt", { prompt: "do it" }],
@@ -181,6 +189,15 @@ describe("lifecycle broker", () => {
       expect(spawned).toEqual([]);
       expect(await result(ID_A)).toEqual({ v: 1, id: ID_A, ok: true, exitCode: 0, stdout: `Closed agent: ${CHILD_ID}`, stderr: "" });
       expect(await readdir(spawnRequestDir(agentDir))).toEqual([]);
+    });
+
+    test("a legacy exact request rejects a matching id with invalid identity metadata", async () => {
+      await writeAgent(CHILD_ID, { manager: MANAGER_ID, claude_pid: "not a pid" });
+      const { deps, retired } = server();
+      await queue(ID_A, retireRequest(ID_A));
+      await processSpawnRequests(MANAGER_ID, repo, deps);
+      expect(retired).toEqual([]);
+      expect((await result(ID_A)).ok).toBe(false);
     });
 
     test("a spawn request in the same queue still spawns", async () => {
@@ -497,7 +514,7 @@ describe("lifecycle broker", () => {
     test("a target that resolves to the requester's own directory is refused", async () => {
       // Another name for the requester's directory (here a symlink).
       await symlink(agentDir, join(agentsDir, "alias"));
-      const { deps, retired } = server({ authorize: async () => null });
+      const { deps, retired } = server({ authorize: async () => null, findAgent: async () => agentRecord("alias") });
       await queue(ID_A, retireRequest(ID_A, { target: "alias" }));
       await processSpawnRequests(MANAGER_ID, repo, deps);
       expect(retired).toEqual([]);
@@ -533,10 +550,10 @@ describe("lifecycle broker", () => {
       expect(seen).toEqual([{ callerId: MANAGER_ID, callerMeta: managerMeta() as unknown as Record<string, unknown> }]);
     });
 
-    test("meta that no longer matches its sealed record is refused", async () => {
+    test.each([false, true])("a mismatched seal is refused in active address mode %s", async resolveAddress => {
       await writeAgent(CHILD_ID, { manager: MANAGER_ID });
       const { deps, retired } = server({}, { verifySeal: async () => ({ ok: false, field: "agentType" }) as any });
-      await queue(ID_A, retireRequest(ID_A));
+      await queue(ID_A, retireRequest(ID_A, resolveAddress ? { resolveAddress: true } : {}));
       await processSpawnRequests(MANAGER_ID, repo, deps);
       expect(retired).toEqual([]);
       expect((await result(ID_A)).stderr).toContain("does not match its sealed record (agentType); refusing to retire");
@@ -782,4 +799,257 @@ describe("lifecycle broker", () => {
     expect(Date.now() - started).toBeLessThan(2000);
     expect(await hasLiveWatchdog(agentDir)).toBe(false);
   });
+});
+
+describe("early lifecycle CLI routing", () => {
+  test("merge and retire resolve a local qualified alias on the watchdog", async () => {
+    const cli = await createCliFixture();
+    setUserHome(cli.home);
+    try {
+      const own = await cli.addRepo("own");
+      const caller = await cli.addAgent(own, MANAGER_ID, { canSpawnChildren: true, sandbox: { enabled: true } });
+      const child = await cli.addAgent(own, CHILD_ID, { nickname: "alias", manager: MANAGER_ID });
+      setUserHome(cli.cwd);
+      setSandboxedProcessOverride(() => true);
+      try {
+        for (const op of ["merge", "retire"]) {
+          const hook = await checkIbCommandAccess(`ib ${op} @own/alias`, caller.id, join(own, ".itsybitsy", "agents"), caller.sessionCwd);
+          expect(hook).toMatchObject({ decision: "deny" });
+        }
+      } finally {
+        setSandboxedProcessOverride(null);
+        setUserHome(cli.home);
+      }
+      const other = await cli.addRepo("other");
+      await cli.addAgent(other, CHILD_ID, { nickname: "alias", manager: MANAGER_ID });
+      const calls: Array<{ op: string; id: string; path: string; keep?: boolean }> = [];
+      const deps: SpawnServerDeps = {
+        verifySeal: async () => ({ ok: true }),
+        lifecycle: {
+          retire: async target => {
+            calls.push({ op: "retire", id: target.id, path: target.storageDir! });
+            return { ok: true, exitCode: 0, stdout: "retired", stderr: "" };
+          },
+          merge: async (target, targetDir, options) => {
+            calls.push({ op: "merge", id: target.id, path: targetDir, keep: options.keep });
+            return { ok: true, exitCode: 0, stdout: "merged", stderr: "" };
+          },
+        },
+      };
+      const results = await withFixtureWatchdog(caller, deps, async () => {
+        const run = (...args: string[]) => cli.run(args, { cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd, accountHome: cli.home });
+        return [await run("merge", "@own/alias", "--keep"), await run("retire", "@own/alias"), await run("retire", "@other/alias")];
+      });
+      expect(results[0]).toMatchObject({ exitCode: 0, stdout: "merged\n", violations: [] });
+      expect(results[1]).toMatchObject({ exitCode: 0, stdout: "retired\n", violations: [] });
+      expect(results[2]).toMatchObject({ exitCode: 1, stdout: "", stderr: "A sandboxed agent can retire only agents in its own repo\n" });
+      expect(calls).toEqual([
+        { op: "merge", id: CHILD_ID, path: caller.sessionCwd, keep: true },
+        { op: "retire", id: CHILD_ID, path: child.agentDir },
+      ]);
+    } finally {
+      resetUserHome();
+      await cli.cleanup();
+    }
+  });
+
+  test("an enabled worktree candidate with a bad Git backlink refuses early routing", async () => {
+    const cli = await createCliFixture();
+    try {
+      const repo = await cli.addRepo("own");
+      const caller = await cli.addAgent(repo, MANAGER_ID);
+      await cli.addAgent(repo, CHILD_ID, { manager: MANAGER_ID });
+      await Bun.write(join(caller.sessionCwd, ".git"), "invalid Git pointer\n");
+      const result = await cli.run(["retire", CHILD_ID], { cwd: caller.sessionCwd, sandboxed: true });
+      expect(result).toMatchObject({ exitCode: 1, stdout: "", actions: [], violations: [] });
+      expect(result.stderr).toContain("cannot verify a sandboxed worktree caller");
+    } finally { await cli.cleanup(); }
+  });
+
+  test.each(["file", "parent directory"])("an unreadable account registry %s refuses sealed lifecycle routing explicitly", async blocked => {
+    const cli = await createCliFixture();
+    try {
+      const repo = await cli.addRepo("own");
+      const caller = await cli.addAgent(repo, MANAGER_ID, { sandbox: { enabled: true } });
+      const child = await cli.addAgent(repo, CHILD_ID, { manager: caller.id });
+      const registryDir = join(cli.home, ".itsybitsy");
+      const path = blocked === "file" ? join(registryDir, "repos.json") : registryDir;
+      await chmod(path, 0o000);
+      try {
+        for (const op of ["merge", "retire"]) {
+          const result = await cli.run([op, child.id], {
+            cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd, accountHome: cli.home,
+            actions: { mergeAgent: "record", retireAgent: "record" },
+          });
+          expect(result).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+          expect(result.stderr).toContain("Cannot read the account repository registry for caller verification");
+        }
+      } finally { await chmod(path, 0o700); }
+      expect(await Bun.file(spawnRequestDir(caller.agentDir)).exists()).toBe(false);
+    } finally { await cli.cleanup(); }
+  });
+
+  test("the ordinary hook refuses unrelated, missing, and ambiguous targets from a moved checkout", async () => {
+    const cli = await createCliFixture();
+    setUserHome(cli.home);
+    setSandboxedProcessOverride(() => true);
+    try {
+      const repo = await cli.addRepo("own");
+      const other = await cli.addRepo("other");
+      const third = await cli.addRepo("third");
+      const caller = await cli.addAgent(repo, MANAGER_ID, {
+        model: "codex:gpt-5.1-codex", sandbox: { enabled: false }, claude_pid: "4242", claude_pid_epoch: 1_700_000_000,
+      });
+      const stranger = await cli.addAgent(repo, CHILD_ID, { manager: "another-manager" });
+      const foreign = await cli.addAgent(other, "foreign-child", { manager: caller.id, nickname: "ambiguous" });
+      await cli.addAgent(third, "another-child", { manager: caller.id, nickname: "ambiguous" });
+      const metadata = join(caller.agentDir, "meta.json");
+      await Bun.write(metadata, JSON.stringify({ ...await Bun.file(metadata).json(), worktree: false }));
+      const moved = join(repo, "moved-checkout");
+      await rename(caller.sessionCwd, moved);
+      for (const op of ["merge", "retire"]) {
+        const check = (target: string) => checkIbCommandAccess(`ib ${op} ${target}`, caller.id, join(repo, ".itsybitsy", "agents"), moved);
+        for (const target of [stranger.id, `@other/${foreign.id}`]) {
+          expect(await check(target)).toMatchObject({ decision: "deny", reason: expect.stringContaining("only the manager or spawner") });
+        }
+        expect(await check("@own/missing")).toMatchObject({ decision: "deny", reason: expect.stringContaining("Agent not found") });
+        expect(await check("ambiguous")).toMatchObject({ decision: "deny", reason: expect.stringContaining("ambiguous") });
+      }
+    } finally {
+      setSandboxedProcessOverride(null);
+      resetUserHome();
+      await cli.cleanup();
+    }
+  });
+
+  test("native-only Codex retains direct retirement with unreadable caller metadata and its ordinary merge destination", async () => {
+    const cli = await createCliFixture();
+    setUserHome(cli.home);
+    try {
+      const repo = await cli.addRepo("own");
+      const caller = await cli.addAgent(repo, MANAGER_ID, {
+        model: "codex:gpt-5.1-codex", sandbox: { enabled: false }, canSpawnChildren: true,
+      });
+      const child = await cli.addAgent(repo, CHILD_ID, { nickname: "mine", manager: caller.id });
+      await cli.addAgent(repo, "stranger", { manager: "different-manager" });
+      const options = { cwd: caller.sessionCwd, sandboxed: true, actions: { retireAgent: "record" as const, mergeAgent: "record" as const },
+        env: { IB_AGENT_DIR: caller.agentDir } };
+      const hook = (command: string) => checkIbCommandAccess(command, caller.id, join(repo, ".itsybitsy", "agents"), caller.sessionCwd);
+      expect(await hook("ib retire stranger")).toMatchObject({ decision: "deny", reason: expect.stringContaining("only the manager or spawner") });
+      expect(await hook("ib retire @own/mine")).toBeNull();
+      const frozen = join(caller.agentDir, "meta.json");
+      await chmod(frozen, 0o000);
+      const allowed = await cli.run(["retire", "@own/mine"], options).finally(() => chmod(frozen, 0o600));
+      expect(allowed).toMatchObject({ exitCode: 0, violations: [] });
+      expect(allowed.actions.map(action => action.name)).toEqual(["retireAgent"]);
+      expect(allowed.actions[0]?.args[0]).toMatchObject({ id: child.id, storageDir: child.agentDir });
+      expect(await Bun.file(spawnRequestDir(caller.agentDir)).exists()).toBe(false);
+
+      expect(await hook(`ib merge ${child.id} --keep`)).toBeNull();
+      const merge = await cli.run(["merge", child.id, "--keep"], options);
+      expect(merge).toMatchObject({ exitCode: 0, violations: [] });
+      expect(merge.actions[0]?.name).toBe("mergeAgent");
+      expect(merge.actions[0]?.args.slice(1)).toEqual([caller.sessionCwd, { keep: true }]);
+      const outside = await cli.run(["merge", child.id], { ...options, cwd: cli.cwd });
+      expect(outside).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+      expect(outside.stderr).toContain("cwd is not inside agent's repo");
+    } finally {
+      resetUserHome();
+      await cli.cleanup();
+    }
+  });
+
+  test.each(["manager", "repo-coordinator"])("a sandboxed shared %s uses its original hook and direct lifecycle handler", async agentType => {
+    const cli = await createCliFixture();
+    try {
+      const repo = await cli.addRepo("own");
+      const coordinator = agentType === "repo-coordinator";
+      const caller = await cli.addAgent(repo, coordinator ? "own" : MANAGER_ID, {
+        agentType, model: "sonnet", sandbox: { enabled: true }, worktree: false, canSpawnChildren: true,
+        claude_pid: "4242", claude_pid_epoch: 1_700_000_000,
+      });
+      const child = await cli.addAgent(repo, CHILD_ID, { manager: coordinator ? "another-manager" : caller.id });
+      const op = coordinator ? "retire" : "merge";
+      const options = {
+        cwd: repo, sandboxed: true, env: { IB_AGENT_DIR: caller.agentDir },
+        ancestry: { pid: 5000, parents: [[5000, 4242], [4242, 1]] as [number, number][], identityCurrent: true },
+      };
+      await Bun.write(join(caller.agentDir, ".claude", "settings.local.json"), JSON.stringify({ permissions: { allow: ["Bash(ib:*)"] } }));
+      const runHook = (command: string) => cli.run(["hook-check-path", caller.id], {
+        ...options, allowedProcesses: [["git", "worktree", "list", "--porcelain"], ["git", "rev-parse", "--git-common-dir"]],
+        stdin: JSON.stringify({ tool_name: "Bash", tool_input: { command }, cwd: repo }),
+      });
+      const hook = await runHook(`ib ${op} ${child.id}`);
+      expect(JSON.parse(hook.stdout).hookSpecificOutput.permissionDecision).toBe("allow");
+      if (coordinator) {
+        const peer = await cli.addAgent(repo, "another-coordinator", { agentType: "repo-coordinator", worktree: false, manager: "another-manager" });
+        const denied = await runHook(`ib retire ${peer.id}`);
+        expect(JSON.parse(denied.stdout).hookSpecificOutput).toMatchObject({
+          permissionDecision: "deny", permissionDecisionReason: expect.stringContaining("only the manager or spawner"),
+        });
+      }
+
+      const result = await cli.run([op, child.id, ...(coordinator ? [] : ["--keep"])], {
+        ...options, actions: { mergeAgent: "record", retireAgent: "record" },
+      });
+      expect(result).toMatchObject({ exitCode: 0, violations: [] });
+      expect(result.actions.map(action => action.name)).toEqual([coordinator ? "retireAgent" : "mergeAgent"]);
+      expect(result.actions[0]?.args[0]).toMatchObject({ id: child.id, storageDir: child.agentDir });
+      if (!coordinator) expect(result.actions[0]?.args.slice(1)).toEqual([repo, { keep: true }]);
+      expect(await Bun.file(spawnRequestDir(caller.agentDir)).exists()).toBe(false);
+    } finally { await cli.cleanup(); }
+  });
+
+  test("brokered active addresses refuse ambiguity and unreadable exact records", async () => {
+    const cli = await createCliFixture();
+    setUserHome(cli.home);
+    try {
+      const repo = await cli.addRepo("repo.test");
+      const caller = await cli.addAgent(repo, MANAGER_ID, {
+        model: "codex:gpt-5.1-codex", sandbox: { enabled: true }, canSpawnChildren: true,
+      });
+      const first = await cli.addAgent(repo, "first", { manager: caller.id, nickname: "dup" });
+      await cli.addAgent(repo, "second", { manager: caller.id, nickname: "dup" });
+      await cli.addAgent(repo, "spoofed-coordinator", { agentType: "repo-coordinator", worktree: false, manager: caller.id });
+      const calls: string[] = [];
+      await withFixtureWatchdog(caller, { verifySeal: async () => ({ ok: true }), lifecycle: {
+        retire: async agent => { calls.push(agent.id); return { ok: true, exitCode: 0, stdout: "retired", stderr: "" }; },
+      } }, async () => {
+        const run = (target: string) => cli.run(["retire", target], {
+          cwd: caller.sessionCwd, sandboxed: true, actions: { retireAgent: "record" }, env: { IB_AGENT_DIR: caller.agentDir },
+        });
+        const ambiguous = await run("dup");
+        expect(ambiguous).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+        expect(ambiguous.stderr).toContain("matches several agents");
+        const spoofed = await run("@coordinator");
+        expect(spoofed.stderr).toContain("no coordinator found");
+
+        const legacy = await cli.addAgent(repo, "repo.test", { agentType: "repo-coordinator", worktree: false, manager: caller.id });
+        const coordinator = await run("@coordinator");
+        expect(coordinator).toMatchObject({ exitCode: 0, violations: [] });
+        expect(calls.splice(0)).toEqual([legacy.id]);
+
+        const suffix = await cli.addAgent(repo, "repo_test-1a2b", { agentType: "repo-coordinator", worktree: false, manager: caller.id });
+        expect((await run("@coordinator")).stderr).toContain("Cannot verify a unique coordinator");
+        await rm(legacy.agentDir, { recursive: true });
+        const collision = await run("@coordinator");
+        expect(collision).toMatchObject({ exitCode: 0, violations: [] });
+        expect(calls.splice(0)).toEqual([suffix.id]);
+
+        const exact = await cli.addAgent(repo, "dup", { manager: caller.id });
+        await chmod(join(exact.agentDir, "meta.json"), 0o000);
+        const unreadable = await run("dup");
+        expect(unreadable).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+        expect(unreadable.stderr).toContain("Cannot verify the exact agent 'dup'");
+        expect(calls).toEqual([]);
+
+        const directId = await run(first.id);
+        expect(directId).toMatchObject({ exitCode: 0, violations: [] });
+        expect(calls).toEqual([first.id]);
+      });
+    } finally {
+      resetUserHome();
+      await cli.cleanup();
+    }
+  }, 15_000);
 });

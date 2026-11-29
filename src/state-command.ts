@@ -16,11 +16,17 @@ import * as runtimeNames from "./runtime-names";
 
 import { join } from "path";
 import type { Agent } from "./agents";
-import { isPidAliveCtx, killPidCtx, readAgentTransient } from "./agents";
+import { buildAgentTree, collectManagedAgents, isPidAliveCtx, killPidCtx, readAgentTransient, resolveAgentIcon } from "./agents";
 import { spawnCtx } from "./agent-lifecycle";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
 import { IB_COORDINATOR_SESSION } from "./coordinator";
 import { InjectionContext } from "./types";
+import { collectAgents } from "./list-command";
+import { repoDisplayName, type RepoEntry } from "./registry";
+import { sameRepoPath } from "./repo-identity";
+import { displayState } from "./tui/agent-tree";
+import { getStateColors } from "./tui/color-scheme";
+import { BOLD, DIM, RESET } from "./tui/colors";
 
 /** A child process under the tmux pane that is NOT the recorded claude_pid. */
 export interface UnexpectedChild {
@@ -536,6 +542,95 @@ export interface CleanupAction {
 
 export interface CleanupReport {
   actions: CleanupAction[];
+}
+
+interface StateRepoRows {
+  repoName: string;
+  repoPath: string;
+  rows: { agent: Agent; depth: number; row: AgentStateRow }[];
+}
+
+export async function gatherStateRows(
+  repos: RepoEntry[], agents: Agent[], manager: Agent | null,
+  readRow: (agent: Agent) => Promise<AgentStateRow> = gatherAgentState, concurrency = Infinity,
+): Promise<StateRepoRows[]> {
+  const roots = buildAgentTree(agents);
+  const gathered: StateRepoRows[] = [];
+  for (const repo of repos) {
+    const name = repoDisplayName(repo);
+    const rows: { agent: Agent; depth: number }[] = [];
+    if (manager) {
+      if (sameRepoPath(repo.path, manager.repoPath)) rows.push(...collectManagedAgents(agents, manager));
+    } else {
+      for (const root of roots) {
+        if (root.repoName === name && !root.archived) collectAgents(root, 0, null, rows);
+      }
+    }
+    const repoRows: StateRepoRows["rows"] = [];
+    for (let start = 0; start < rows.length; start += concurrency) {
+      repoRows.push(...await Promise.all(rows.slice(start, start + concurrency).map(async ({ agent, depth }) => ({
+        agent, depth, row: await readRow(agent),
+      }))));
+    }
+    gathered.push({ repoName: name, repoPath: repo.path, rows: repoRows });
+  }
+  return gathered;
+}
+
+export function formatStateView(gathered: StateRepoRows[], orphans: OrphanReport | null, json: boolean,
+  cleanup?: { report: CleanupReport; dryRun: boolean }): string {
+  if (json) return JSON.stringify({
+    agents: gathered.flatMap(group => group.rows.map(({ row }) => row)), ...(orphans && { orphans }),
+    ...(cleanup && { cleanup_actions: cleanup.report.actions }),
+  }, null, 2);
+
+  const output: string[] = [];
+  const stateColors = getStateColors();
+  for (const group of gathered) {
+    if (output.length) output.push("");
+    output.push(`${BOLD}${group.repoName}${RESET}  ${DIM}→  ${group.repoPath}${RESET}`);
+    if (!group.rows.length) output.push(`  ${DIM}(no agents)${RESET}`);
+    for (const { agent, depth, row } of group.rows) {
+      const indent = "  ".repeat(depth);
+      const icon = resolveAgentIcon(agent.meta);
+      const state = displayState(agent.state);
+      const color = stateColors[state] ?? DIM;
+      const orphanMark = agent.orphaned ? "⚠ " : "";
+      const tmux = formatPidComponent("tmux", row.tmux_pane_pid, row.tmux_pane_alive);
+      const claude = formatPidComponent("claude", row.claude_pid, row.claude_alive);
+      const watchdog = formatPidComponent("watchdog", row.watchdog_pid, row.watchdog_alive);
+      const count = row.unexpected_children.length;
+      const unexpected = count > 0 ? `  ${DIM}[orphans: ${count}]${RESET}` : "";
+      output.push(`${indent}${orphanMark}${icon} ${agent.id}  ${color}${state}${RESET}  ${agent.age}  ${DIM}${tmux}  ${claude}  ${watchdog}${RESET}${unexpected}`);
+    }
+  }
+
+  if (!orphans) return output.join("\n");
+
+  const annotate = (kind: CleanupAction["kind"], target: string) => {
+    const action = cleanup?.report.actions.find(a => a.kind === kind && a.target === target);
+    if (!action) return "";
+    if (action.killed) return `  ${DIM}[killed]${RESET}`;
+    if (action.skipped) return `  ${DIM}[skipped: ${action.error ?? "unknown"}]${RESET}`;
+    return `  ${DIM}[kill failed: ${action.error ?? "unknown"}]${RESET}`;
+  };
+  output.push("", `${BOLD}ORPHANS${RESET}${cleanup?.dryRun ? ` ${DIM}(dry-run — no kills issued)${RESET}` : ""}`);
+  const width = "ib watch processes:".length;
+  function orphanLines<T>(label: string, entries: T[], render: (entry: T) => string) {
+    const heading = `  ${label.padEnd(width)}`;
+    if (!entries.length) output.push(`${heading} ${DIM}none${RESET}`);
+    else {
+      output.push(heading);
+      for (const entry of entries) output.push(`    ${render(entry)}`);
+    }
+  }
+  const renderProcess = (kind: CleanupAction["kind"], proc: OrphanProcess) =>
+    `${proc.pid}  ${DIM}${sanitizeForDisplay(proc.command)}${RESET}${annotate(kind, String(proc.pid))}`;
+  orphanLines("tmux sessions:", orphans.tmux_sessions, session => sanitizeForDisplay(session) + annotate("tmux_session", session));
+  orphanLines("claude processes:", orphans.claude_processes, proc => renderProcess("claude_process", proc));
+  orphanLines("watchdog processes:", orphans.watchdog_processes, proc => renderProcess("watchdog_process", proc));
+  orphanLines("ib watch processes:", orphans.ib_watch_processes, proc => renderProcess("ib_watch_process", proc));
+  return output.join("\n");
 }
 
 /**

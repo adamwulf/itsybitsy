@@ -6,7 +6,7 @@ import * as runtimeNames from "./runtime-names";
 
 import { sameRepoPath } from "./repo-identity";
 import { join, dirname, basename } from "path";
-import { readdir, link, rename, stat, unlink, open, writeFile } from "fs/promises";
+import { opendir, readdir, link, rename, stat, unlink, open, writeFile } from "fs/promises";
 import { randomUUID } from "crypto";
 import type { AgentState } from "./parse-state";
 import { parseState, stripAnsi, stripTrailingBlanks, STARTUP_MARKERS, hasAgyBackgroundTasks, hasClaudeLimitBanner, isCodexApiError } from "./parse-state";
@@ -25,6 +25,8 @@ import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import type { PeerLinkStatus } from "./peers/poller";
 import type { RemoteAgent } from "./peers/peer-link";
 import { nestByManager, treeConnectors, type BareLoneRoot } from "./tui/agent-forest";
+import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
+import { isValidPeerSenderIdSegment } from "./validation";
 
 /** States that can be written to meta.json */
 export type MetaState = "creating" | "running" | "waiting" | "complete" | "stopped";
@@ -298,13 +300,18 @@ export type SpawnLogStatus =
  * Looks for the most recent `[spawn] start` line and checks that no
  * `spawn OK` or `spawn FAILED` line appears after it within the window.
  */
-async function _classifySpawnLog(agentDir: string): Promise<SpawnLogStatus> {
+async function _classifySpawnLog(agentDir: string, pinned = false, budget?: BrokerLookupBudget): Promise<SpawnLogStatus> {
   const logPath = join(agentDir, "agent.log");
   let text: string;
   try {
-    const file = Bun.file(logPath);
-    if (!(await file.exists())) return { kind: "orphan" };
-    text = await file.text();
+    if (pinned) {
+      text = await withPinnedDirectory(agentDir, false, async dir =>
+        (await readBoundedRegularFile(join(dir, "agent.log"), 64 * 1024, true, budget?.reserve)).text);
+    } else {
+      const file = Bun.file(logPath);
+      if (!(await file.exists())) return { kind: "orphan" };
+      text = await file.text();
+    }
   } catch {
     return { kind: "orphan" };
   }
@@ -582,12 +589,12 @@ function parseAgentOperation(raw: unknown): AgentOperation | undefined {
 /**
  * Read meta.transient.json for an agent. Returns null if missing or malformed.
  */
-export async function readAgentTransient(agentDir: string): Promise<TransientState | null> {
+export async function readAgentTransient(agentDir: string, pinned = false, requireValid = false): Promise<TransientState | null> {
   const path = join(agentDir, "meta.transient.json");
   try {
     const file = Bun.file(path);
-    if (!(await file.exists())) return null;
-    const data = await file.json();
+    if (!pinned && !await file.exists()) return null;
+    const data = pinned ? JSON.parse((await readBoundedRegularFile(path, 64 * 1024)).text) : await file.json();
     if (
       !data ||
       typeof data !== "object" ||
@@ -597,8 +604,11 @@ export async function readAgentTransient(agentDir: string): Promise<TransientSta
       typeof data.updated_at_ms !== "number" ||
       typeof data.watchdog_pid !== "number"
     ) {
+      if (requireValid) throw new Error("Malformed agent transient state");
       return null;
     }
+    const operation = parseAgentOperation(data.operation);
+    if (requireValid && data.operation != null && !operation) throw new Error("Malformed agent operation marker");
     return {
       tmux_compacting: data.tmux_compacting,
       tmux_rate_limited: data.tmux_rate_limited,
@@ -623,9 +633,10 @@ export async function readAgentTransient(agentDir: string): Promise<TransientSta
         : null,
       // Field added later — absent on older files; a malformed value is
       // ignored (treated as absent) rather than rejecting the whole read.
-      operation: parseAgentOperation(data.operation) ?? null,
+      operation: operation ?? null,
     };
-  } catch {
+  } catch (err) {
+    if (requireValid && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     return null;
   }
 }
@@ -824,7 +835,7 @@ async function claimStaleLifecycleLock(
       // affirmatively gone. An unreadable claim is unavailable evidence.
       let claim: any;
       try {
-        claim = await Bun.file(claimPath).json();
+        claim = JSON.parse((await readBoundedRegularFile(claimPath, 4096)).text);
       } catch {
         return null;
       }
@@ -958,21 +969,9 @@ interface LifecycleLockGeneration {
 async function readLifecycleLockGeneration(
   path: string,
 ): Promise<LifecycleLockGeneration | null> {
-  let mtimeMs: number;
-  let size: number;
-  try {
-    const info = await stat(path);
-    mtimeMs = info.mtimeMs;
-    size = info.size;
-  } catch {
-    return null;
-  }
-  let body: string;
-  try {
-    body = await Bun.file(path).text();
-  } catch {
-    return null;
-  }
+  const file = await readBoundedRegularFile(path, 4096).catch(() => null);
+  if (!file) return null;
+  const { mtimeMs, size, text: body } = file;
   let parsed: any = null;
   try {
     parsed = JSON.parse(body);
@@ -984,7 +983,7 @@ async function readLifecycleLockGeneration(
   const createdAtMs = Number(parsed?.created_at_ms);
   if (
     typeof token === "string" &&
-    token.length > 0 &&
+    /^[a-zA-Z0-9_.-]{1,128}$/.test(token) &&
     Number.isFinite(pid) &&
     pid > 0 &&
     Number.isFinite(createdAtMs)
@@ -1104,8 +1103,9 @@ async function reclaimStaleLifecycleLock(lockPath: string): Promise<boolean> {
 export async function acquireAgentLifecycleLock(
   agentDir: string,
   waitMs = 2_000,
+  lockBase?: string,
 ): Promise<AgentLifecycleLock | null> {
-  const lockPath = `${agentDir}.lifecycle.lock`;
+  const lockPath = `${lockBase ?? agentDir}.lifecycle.lock`;
   const deadline = Date.now() + Math.max(0, waitMs);
   const token = randomUUID();
 
@@ -1132,7 +1132,7 @@ export async function acquireAgentLifecycleLock(
       return {
         release: async () => {
           try {
-            const current = await Bun.file(lockPath).json();
+            const current = JSON.parse((await readBoundedRegularFile(lockPath, 4096)).text);
             if (current?.token === token) await unlink(lockPath);
           } catch {
             // Best-effort. A missing/replaced lock is no longer ours.
@@ -1145,7 +1145,7 @@ export async function acquireAgentLifecycleLock(
       // Crash recovery for a lock whose owner is affirmatively gone. The steal
       // is serialized per stale generation so two contenders can never both
       // remove it — see reclaimStaleLifecycleLock.
-      if (await reclaimStaleLifecycleLock(lockPath)) continue;
+      if (lockBase === undefined && await reclaimStaleLifecycleLock(lockPath)) continue;
 
       if (Date.now() >= deadline) return null;
       await Bun.sleep(LIFECYCLE_LOCK_RETRY_MS);
@@ -1182,22 +1182,25 @@ export const acquireAgentLifecycleLockCtx = new InjectionContext<
 async function updateAgentTransientUnlocked(
   agentDir: string,
   fn: (cur: TransientState) => TransientState,
+  pinned = false,
 ): Promise<boolean> {
   const path = join(agentDir, "meta.transient.json");
   try {
     // Skip the mutator after teardown. If teardown races this check, writeFile
     // also requires the parent to exist when it opens the temporary file.
     await stat(agentDir);
-    const cur = (await readAgentTransient(agentDir)) ?? emptyTransient();
+    const cur = (await readAgentTransient(agentDir, pinned)) ?? emptyTransient();
     const next = fn(cur);
     // Per-process tmp name: multiple writers (the watchdog + a merge/resume op)
     // can run concurrently, and a shared ".tmp" lets their writes interleave
     // bytes into the same file before the rename publishes it. A pid-suffixed
     // tmp gives each writer its own scratch file so the atomic rename only ever
     // publishes complete content.
-    const tmpPath = `${path}.tmp.${process.pid}`;
-    await writeFile(tmpPath, JSON.stringify(next, null, 2));
-    await rename(tmpPath, path);
+    const tmpPath = `${path}.tmp.${process.pid}.${randomUUID()}`;
+    try {
+      await writeFile(tmpPath, JSON.stringify(next, null, 2), { flag: "wx", mode: 0o600 });
+      await rename(tmpPath, path);
+    } finally { await unlink(tmpPath).catch(() => {}); }
     return true;
   } catch {
     /* best-effort — ENOENT-safe, mirrors writeAgentTransient */
@@ -1208,8 +1211,9 @@ async function updateAgentTransientUnlocked(
 export async function updateAgentTransient(
   agentDir: string,
   fn: (cur: TransientState) => TransientState,
+  lockBase?: string,
 ): Promise<void> {
-  const lock = await acquireAgentLifecycleLock(agentDir);
+  const lock = await acquireAgentLifecycleLock(agentDir, undefined, lockBase);
   if (!lock) {
     // Dropping this write is not free: clearAgentOperation routes through
     // here, so a lock timeout leaves a stale operation marker behind and the
@@ -1225,7 +1229,7 @@ export async function updateAgentTransient(
     return;
   }
   try {
-    await updateAgentTransientUnlocked(agentDir, fn);
+    await updateAgentTransientUnlocked(agentDir, fn, lockBase !== undefined);
   } finally {
     await lock.release();
   }
@@ -1233,7 +1237,7 @@ export async function updateAgentTransient(
 
 export type ClaimAgentOperationResult =
   | { ok: true }
-  | { ok: false; reason: "busy" | "missing"; operation?: AgentOperation };
+  | { ok: false; reason: "busy" | "missing" | "unverified-operation"; operation?: AgentOperation };
 
 /**
  * Atomically inspect and claim the lifecycle-operation marker under the same
@@ -1242,20 +1246,26 @@ export type ClaimAgentOperationResult =
 export async function claimAgentOperation(
   agentDir: string,
   kind: AgentOperationKind,
+  lockBase?: string,
 ): Promise<ClaimAgentOperationResult> {
   try {
     await stat(agentDir);
   } catch {
     return { ok: false, reason: "missing" };
   }
-  const lock = await acquireAgentLifecycleLock(agentDir);
+  const lock = await acquireAgentLifecycleLock(agentDir, undefined, lockBase);
   if (!lock) return { ok: false, reason: "busy" };
   try {
-    const current = await readAgentTransient(agentDir);
+    const pinned = lockBase !== undefined;
+    let current: TransientState | null;
+    try { current = await readAgentTransient(agentDir, pinned, pinned); }
+    catch { return { ok: false, reason: "unverified-operation" }; }
     const op = current?.operation;
-    if (op && op.pid > 0 && isPidAliveCtx.fn(op.pid)) {
-      const tooOld = nowMsCtx.fn() - op.started_at_ms > OP_STUCK_TIMEOUT_MS;
-      if (!tooOld) return { ok: false, reason: "busy", operation: op };
+    if (op && nowMsCtx.fn() - op.started_at_ms <= OP_STUCK_TIMEOUT_MS) {
+      // The target owns this marker. A broker can respect its exclusion
+      // window without probing or exposing the claimed host PID.
+      if (pinned) return { ok: false, reason: "unverified-operation" };
+      if (op.pid > 0 && isPidAliveCtx.fn(op.pid)) return { ok: false, reason: "busy", operation: op };
     }
     const next: AgentOperation = {
       kind,
@@ -1265,6 +1275,7 @@ export async function claimAgentOperation(
     const wrote = await updateAgentTransientUnlocked(
       agentDir,
       (cur) => ({ ...cur, operation: next }),
+      lockBase !== undefined,
     );
     return wrote ? { ok: true } : { ok: false, reason: "busy" };
   } finally {
@@ -1295,9 +1306,9 @@ export async function setAgentOperation(agentDir: string, op: AgentOperation): P
  * By clearing only when the marker is still ours, A's late clear no-ops and B's
  * marker survives. When the marker isn't ours, return `cur` unchanged.
  */
-export async function clearAgentOperation(agentDir: string): Promise<void> {
+export async function clearAgentOperation(agentDir: string, lockBase?: string): Promise<void> {
   await updateAgentTransient(agentDir, (cur) =>
-    cur.operation?.pid === process.pid ? { ...cur, operation: null } : cur,
+    cur.operation?.pid === process.pid ? { ...cur, operation: null } : cur, lockBase,
   );
 }
 
@@ -1792,36 +1803,27 @@ function invalidateAgentMetaCache(agentDir: string): void {
 /** Read a single agent's meta.json. Returns meta or an error description.
  * Uses an mtime-keyed cache to avoid re-parsing on every refresh tick when
  * meta.json hasn't changed. */
-export async function readAgentMeta(agentDir: string): Promise<{ meta: AgentMeta | null; error?: string; missing?: true; identityError?: string }> {
+export async function readAgentMeta(agentDir: string, pinned = false, budget?: BrokerLookupBudget): Promise<{ meta: AgentMeta | null; error?: string; missing?: true; identityError?: string }> {
   const metaPath = join(agentDir, "meta.json");
 
   // Single syscall: stat() returns mtimeMs and confirms existence.
   // Replaces the previous Bun.file().exists() + file.json() pair.
-  let mtimeMs: number;
-  let mode: number;
+  let info: { mtimeMs: number; mode: number } | undefined;
   try {
-    const st = await stat(metaPath);
-    mtimeMs = st.mtimeMs;
-    mode = st.mode;
-  } catch (err: unknown) {
-    if (err instanceof Error && "code" in err && (err as NodeJS.ErrnoException).code === "ENOENT") {
-      metaCache.delete(metaPath);
-      return { meta: null, missing: true, error: `Missing ${metaPath}` };
+    if (!pinned) {
+      info = await stat(metaPath);
+      const cached = metaCache.get(metaPath);
+      if (cached && cached.mtimeMs === info.mtimeMs && cached.mode === info.mode) {
+        return { meta: copyAgentMeta(cached.meta), identityError: cached.identityError };
+      }
     }
-    return { meta: null, error: `Failed to read ${metaPath}: ${err}` };
-  }
-
-  const cached = metaCache.get(metaPath);
-  if (cached && cached.mtimeMs === mtimeMs && cached.mode === mode) {
-    return { meta: copyAgentMeta(cached.meta), identityError: cached.identityError };
-  }
-
-  try {
-    const file = Bun.file(metaPath);
-    const data = await file.json();
+    const data = pinned
+      ? await withPinnedDirectory(agentDir, false, async dir =>
+        JSON.parse((await readBoundedRegularFile(join(dir, "meta.json"), 8 * 1024 * 1024, false, budget?.reserve)).text))
+      : await Bun.file(metaPath).json();
     // Basic validation: id is required
     if (!data || typeof data.id !== "string") {
-      metaCache.delete(metaPath);
+      if (!pinned) metaCache.delete(metaPath);
       return { meta: null, error: `Malformed ${metaPath}: missing or invalid 'id'` };
     }
     const identityError = agentIdentityError(data, basename(agentDir));
@@ -1836,6 +1838,7 @@ export async function readAgentMeta(agentDir: string): Promise<{ meta: AgentMeta
     if (typeof data.worker !== "boolean") data.worker = false;
     if (typeof data.model !== "string") data.model = "unknown";
     if (typeof data.claude_pid !== "string") data.claude_pid = "";
+    if (pinned && !["creating", "running", "waiting", "complete", "stopped"].includes(data.state)) delete data.state;
     if (data.claude_pid_epoch !== undefined && typeof data.claude_pid_epoch !== "number") {
       delete data.claude_pid_epoch;
     }
@@ -1899,10 +1902,10 @@ export async function readAgentMeta(agentDir: string): Promise<{ meta: AgentMeta
       }
     }
     const meta = data as AgentMeta;
-    metaCache.set(metaPath, { mtimeMs, mode, meta, identityError });
-    return { meta: copyAgentMeta(meta), identityError };
+    if (info) metaCache.set(metaPath, { mtimeMs: info.mtimeMs, mode: info.mode, meta, identityError });
+    return { meta: pinned ? meta : copyAgentMeta(meta), identityError };
   } catch (err) {
-    metaCache.delete(metaPath);
+    if (!pinned) metaCache.delete(metaPath);
     if ((err as NodeJS.ErrnoException).code === "ENOENT") return { meta: null, missing: true, error: `Missing ${metaPath}` };
     return { meta: null, error: `Failed to read ${metaPath}: ${err}` };
   }
@@ -1928,6 +1931,12 @@ export interface RepoReadInput {
   registryName?: string;
 }
 
+export interface BrokerLookupBudget {
+  check(): void;
+  countEntry(): void;
+  reserve(bytes: number): void;
+}
+
 /** Read agents from a single directory (agents/ or archive/) */
 async function readAgentsFromDir(
   dir: string,
@@ -1935,18 +1944,34 @@ async function readAgentsFromDir(
   repoName: string,
   archived: boolean,
   repoRegistryName: string,
+  pinned = false,
+  budget?: BrokerLookupBudget,
 ): Promise<ReadAgentsResult> {
   const agents: Agent[] = [];
   const errors: AgentReadError[] = [];
   try {
-    const entries = await readdir(dir, { withFileTypes: true });
+    const entries = pinned
+      ? await withPinnedDirectory(dir, false, async path => {
+        const entries = [];
+        for await (const entry of await opendir(path)) {
+          budget?.countEntry();
+          entries.push(entry);
+        }
+        return entries;
+      })
+      : await readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
+      budget?.check();
+      if (pinned && entry.isSymbolicLink() && isValidPeerSenderIdSegment(entry.name)) {
+        errors.push({ agentDir: join(dir, entry.name), error: "Agent directory is a symbolic link" });
+      }
       if (!entry.isDirectory()) continue;
       const agentDir = join(dir, entry.name);
       const [{ meta, error, identityError }, transient] = await Promise.all([
-        readAgentMeta(agentDir),
-        archived ? Promise.resolve(null) : readAgentTransient(agentDir),
+        readAgentMeta(agentDir, pinned, budget),
+        archived || pinned ? Promise.resolve(null) : readAgentTransient(agentDir),
       ]);
+      budget?.check();
       if (error) {
         // Defense-in-depth: when meta.json is missing on a non-archived dir,
         // check agent.log for an in-progress [spawn] start line. A slow
@@ -1954,7 +1979,8 @@ async function readAgentsFromDir(
         // meta.json briefly. After Fix 1 (early meta.json write) this is
         // rare, but still possible if the early write itself failed.
         if (!archived) {
-          const status = await classifySpawnLogCtx.fn(agentDir);
+          const status = pinned ? await _classifySpawnLog(agentDir, true, budget) : await classifySpawnLogCtx.fn(agentDir);
+          budget?.check();
           if (status.kind === "in_progress") {
             // Synthesize a placeholder agent in the "creating" state so the
             // dashboard renders the in-progress spawn instead of treating
@@ -1992,7 +2018,7 @@ async function readAgentsFromDir(
         }
         // Suppress errors for newly-created agent directories — during creation,
         // the directory exists but meta.json may not be written yet.
-        const isNewDir = await isRecentlyCreatedDirCtx.fn(agentDir);
+        const isNewDir = !pinned && await isRecentlyCreatedDirCtx.fn(agentDir);
         if (!isNewDir) {
           errors.push({ agentDir, error });
         }
@@ -2015,6 +2041,7 @@ async function readAgentsFromDir(
       });
     }
   } catch (err: unknown) {
+    budget?.check();
     // ENOENT is expected — archive/ or agents/ may not exist yet
     if (err instanceof Error && "code" in err && (err as NodeJS.ErrnoException).code !== "ENOENT") {
       errors.push({ agentDir: dir, error: `Failed to read directory: ${err.message}` });
@@ -2986,6 +3013,17 @@ export async function readAgentsOfRepos(
     agents: results.flatMap((r) => r.agents),
     errors: results.flatMap((r) => r.errors),
   };
+}
+
+/** Metadata and spawn markers only, read through no-follow, bounded files
+ * for privileged target resolution. As for ordinary look, active agents only. */
+export async function readBrokerTargetAgents(repos: RepoReadInput[], budget?: BrokerLookupBudget): Promise<{ agents: Agent[]; errors: AgentReadError[] }> {
+  const results: ReadAgentsResult[] = [];
+  for (const repo of repos) {
+    budget?.check();
+    results.push(await readAgentsFromDir(runtimeNames.agentsDir(repo.path), repo.path, repo.name, false, repo.registryName ?? repo.name, true, budget));
+  }
+  return { agents: results.flatMap(r => r.agents), errors: results.flatMap(r => r.errors) };
 }
 
 /**
@@ -4026,7 +4064,15 @@ async function reapOrphanedClaude(
  */
 export async function detectAgentStates(
   agents: Agent[],
-  opts: { reap?: boolean; confirmTmuxMissingAcrossPolls?: boolean } = {},
+  opts: {
+    reap?: boolean;
+    confirmTmuxMissingAcrossPolls?: boolean;
+    broker?: {
+      budget: BrokerLookupBudget;
+      observe: (agent: Agent) => Promise<"live" | "missing" | "unknown">;
+      capture: (agent: Agent, lines: number) => Promise<string | null>;
+    };
+  } = {},
 ): Promise<void> {
   // Reaping is OPT-IN: callers must pass {reap: true} to authorize SIGTERM +
   // tmux kill-session side-effects. Default is read-only so accidental reads
@@ -4034,7 +4080,7 @@ export async function detectAgentStates(
   // return EPERM and falsely look like a dead PID) can never tear down
   // external agents. Lifecycle callers — watcher tick, ib resume, ib respawn —
   // explicitly opt in.
-  const shouldReap = opts.reap === true;
+  const shouldReap = opts.reap === true && !opts.broker;
   // Only recurring watcher passes use process-local cross-poll confirmation.
   // One-shot lifecycle commands already perform an exact-session probe but
   // cannot carry an in-memory counter into a later process.
@@ -4060,6 +4106,9 @@ export async function detectAgentStates(
     liveTmuxSessionsPromise ??= liveTmuxSessionsCtx.fn();
     return liveTmuxSessionsPromise;
   };
+  const observe = async (agent: Agent) => opts.broker
+    ? opts.broker.observe(agent)
+    : observeTmuxSession(agent, await getLiveTmuxSessions(), requireConsecutiveTmuxConfirmation);
 
   // Batch-prime the process-start cache with ONE async `ps` spawn before the
   // per-agent Promise.all below. The claude_pid gate in each agent's branch
@@ -4078,7 +4127,7 @@ export async function detectAgentStates(
   const primeNow = Date.now();
   const pidsToPrime: number[] = [];
   const primeSeen = new Set<number>();
-  for (const agent of active) {
+  for (const agent of opts.broker ? [] : active) {
     const claudePid = parseInt(agent.meta.claude_pid, 10);
     if (!Number.isFinite(claudePid) || claudePid <= 0) continue;
     if (primeSeen.has(claudePid)) continue;
@@ -4107,7 +4156,8 @@ export async function detectAgentStates(
         // SPAWN_IN_PROGRESS_WINDOW_MS with no terminator, render as
         // 'creating'. Falls back to 'stopped' if the spawn died (no log,
         // stale, or terminated).
-        const status = await classifySpawnLogCtx.fn(agentDir);
+        const status = opts.broker ? await _classifySpawnLog(agentDir, true, opts.broker.budget) : await classifySpawnLogCtx.fn(agentDir);
+        opts.broker?.budget.check();
         if (status.kind === "in_progress") {
           agent.state = "creating";
           return;
@@ -4127,7 +4177,10 @@ export async function detectAgentStates(
       // the gate a stuck merge would resolve to `stopped` and stuck-detection
       // would never fire. The freshness-gated compacting/rate-limited
       // fast-path further down reuses this same `transient` (no second read).
-      const transient = await readAgentTransient(agentDir);
+      // The broker never interprets stored PIDs as process identities. Use
+      // its verified pane observation rather than an agent-writable heartbeat.
+      const transient = opts.broker ? null : await readAgentTransient(agentDir);
+      opts.broker?.budget.check();
 
       // Op-branch: an in-flight long-running op (merge-check/merge/restart)
       // owns the rendered state. Read straight from disk, unconditionally —
@@ -4184,7 +4237,7 @@ export async function detectAgentStates(
         observedTransient: transient,
       };
       if (
-        claudePid > 0 &&
+        !opts.broker && claudePid > 0 &&
         !isPidAliveSinceCtx.fn(claudePid, agent.meta.claude_pid_epoch) &&
         !isRecentlyCreated(agent.meta.created_epoch) &&
         (
@@ -4223,12 +4276,7 @@ export async function detectAgentStates(
       // list-sessions result (shared with readAllAgents). The claude_pid
       // liveness check happens above (applies to all states).
       if (agent.meta.state === "complete") {
-        const liveSessions = await getLiveTmuxSessions();
-        const tmuxObservation = await observeTmuxSession(
-          agent,
-          liveSessions,
-          requireConsecutiveTmuxConfirmation
-        );
+        const tmuxObservation = await observe(agent);
         if (tmuxObservation === "unknown") {
           preserveStoredAgentState(agent);
           return;
@@ -4331,12 +4379,7 @@ export async function detectAgentStates(
       // capture-pane. This uses the same cached session set as the complete
       // fast-path and preserves the creating grace + orphan reap behavior of
       // the capture-null path below.
-      const liveSessions = await getLiveTmuxSessions();
-      const tmuxObservation = await observeTmuxSession(
-        agent,
-        liveSessions,
-        requireConsecutiveTmuxConfirmation
-      );
+      const tmuxObservation = await observe(agent);
       if (tmuxObservation === "unknown") {
         preserveStoredAgentState(agent);
         return;
@@ -4357,7 +4400,14 @@ export async function detectAgentStates(
         return;
       }
 
-      const capture = await captureTmuxOutputResultCtx.fn(tmuxSession, 50);
+      let capture;
+      if (opts.broker) {
+        const output = await opts.broker.capture(agent, 50);
+        if (output === null || isDeadPane(output)) { preserveStoredAgentState(agent); return; }
+        capture = { status: "ok" as const, output };
+      } else {
+        capture = await captureTmuxOutputResultCtx.fn(tmuxSession, 50);
+      }
       if (capture.status === "error") {
         logTmuxObservation(agent, "unknown", "capture-pane", capture.error);
         preserveStoredAgentState(agent);

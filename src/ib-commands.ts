@@ -304,9 +304,13 @@ type AcquireOpResult = { ok: true } | { ok: false; stderr: string };
 async function acquireAgentOperation(
   agentDir: string,
   kind: AgentOperationKind,
+  lockBase?: string,
 ): Promise<AcquireOpResult> {
-  const claim = await claimAgentOperation(agentDir, kind);
+  const claim = await claimAgentOperation(agentDir, kind, lockBase);
   if (!claim.ok) {
+    if (claim.reason === "unverified-operation") {
+      return { ok: false, stderr: "Agent has an operation marker the watchdog cannot verify. Retry later or check from an operator terminal." };
+    }
     if (claim.reason === "missing") {
       return {
         ok: false,
@@ -563,9 +567,11 @@ export async function retireAgent(agent: Agent): Promise<IbCommandResult> {
     };
   }
   const { prunedTeams } = teardown;
+  const warnings = [...teardown.warnings];
 
-  // Scan for orphaned Claude and `bun test` processes
-  await scanAndKillOrphans();
+  // Teardown has committed. An unavailable process table is a cleanup
+  // warning and must not prevent the departure notices or success result.
+  await scanAfterTeardown(warnings, "retirement");
 
   // retire = single-agent departure → per-agent leave notice to surviving
   // teammates, `fromAgent` = the departed id (§16.5). Best-effort.
@@ -576,7 +582,14 @@ export async function retireAgent(agent: Agent): Promise<IbCommandResult> {
     `tmux=${tmuxSession || "<none>"} pid=${agent.meta.claude_pid || "<none>"}`
   );
 
-  return { ok: true, exitCode: 0, stdout: `Closed agent: ${agent.id}`, stderr: teardown.warnings.join("\n") };
+  return { ok: true, exitCode: 0, stdout: `Closed agent: ${agent.id}`, stderr: warnings.join("\n") };
+}
+
+async function scanAfterTeardown(warnings: string[], operation: string): Promise<void> {
+  try { await scanAndKillOrphans(); }
+  catch (err) {
+    warnings.push(`Warning: could not scan for orphaned processes after ${operation}: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 /** Spawn context for git/tmux operations performed while reconstructing an agent. */
@@ -1526,7 +1539,7 @@ async function nukeAgentList(
 
   // Scan for orphaned Claude and `bun test` processes
   if (killed > 0 || orphansKilled > 0) {
-    await scanAndKillOrphans();
+    await scanAfterTeardown(warnings, "nuke");
   }
 
   // nuke = coalesced departure → ONE `N member(s) left @team` notice per team,
@@ -3466,14 +3479,19 @@ export async function renameAgent(agent: Agent, nickname: string | null): Promis
  * 4. Check agent branch exists
  * 5. Run checkRebaseConflicts for conflict detection
  */
-export async function mergeCheckAgent(agent: Agent): Promise<IbCommandResult> {
-  const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
-  const worktreePath = join(agentDir, "repo");
+export async function mergeCheckAgent(agent: Agent, options?: {
+  run: DiffStatusRunner;
+  operationFiles: { directory: string; lockBase: string };
+}): Promise<IbCommandResult> {
+  const worktreePath = runtimeNames.agentWorktree(agent.repoPath, agent.id);
+  const agentDir = options?.operationFiles.directory ?? runtimeNames.agentDir(agent.repoPath, agent.id);
+  const lockBase = options?.operationFiles.lockBase;
+  const run = options?.run ?? ((cmd: string[]) => mergeSpawnCtx.run(cmd));
   const branchName = `agent/${agent.id}`;
 
   // Long-running-op guard: refuse if another op (check/merge/restart) is in
   // flight with a live holder; reclaim on a dead holder. Cleared in `finally`.
-  const acquired = await acquireAgentOperation(agentDir, "merge_check");
+  const acquired = await acquireAgentOperation(agentDir, "merge_check", lockBase);
   if (!acquired.ok) {
     return { ok: false, exitCode: 1, stdout: "", stderr: acquired.stderr };
   }
@@ -3482,11 +3500,11 @@ export async function mergeCheckAgent(agent: Agent): Promise<IbCommandResult> {
     // 1. Check worktree exists + no uncommitted changes
     const worktreeCheck = await timed("merge-check", "worktree-check", async () => {
       try {
-        await readdir(worktreePath);
+        if (!options) await readdir(worktreePath);
       } catch {
         return { ok: false as const, stderr: `Agent '${agent.id}' has no worktree` };
       }
-      const worktreeStatus = await mergeSpawnCtx.run(["git", "-C", worktreePath, "status", "--porcelain"]);
+      const worktreeStatus = await run(["git", "-C", worktreePath, "status", "--porcelain"]);
       if (worktreeStatus.exitCode === 0 && worktreeStatus.stdout.trim()) {
         return { ok: false as const, stderr: `Agent '${agent.id}' has uncommitted changes` };
       }
@@ -3498,11 +3516,11 @@ export async function mergeCheckAgent(agent: Agent): Promise<IbCommandResult> {
 
     // 2. Check main + agent branches exist
     const branchCheck = await timed("merge-check", "branch-resolve", async () => {
-      const mainRef = await mergeSpawnCtx.run(["git", "-C", agent.repoPath, "show-ref", "--verify", "refs/heads/main"]);
+      const mainRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", "refs/heads/main"]);
       if (mainRef.exitCode !== 0) {
         return { ok: false as const, stderr: "Main branch not found" };
       }
-      const branchRef = await mergeSpawnCtx.run(["git", "-C", agent.repoPath, "show-ref", "--verify", `refs/heads/${branchName}`]);
+      const branchRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", `refs/heads/${branchName}`]);
       if (branchRef.exitCode !== 0) {
         return { ok: false as const, stderr: `Branch '${branchName}' does not exist` };
       }
@@ -3514,17 +3532,17 @@ export async function mergeCheckAgent(agent: Agent): Promise<IbCommandResult> {
 
     // 3. Pre-rebase conflict check
     const conflictResult = await timed("merge-check", "conflict-detect", () =>
-      checkRebaseConflicts(agent.repoPath, "main", branchName)
+      checkRebaseConflicts(agent.repoPath, "main", branchName, run)
     );
     if (!conflictResult.ok) {
       const message = describeConflictCheckFailure(conflictResult, branchName, "main");
-      await logAgent(agentDir, `Merge check: pre-rebase conflict check failed:\n${message}`);
+      await logAgent(agentDir, `Merge check: pre-rebase conflict check failed:\n${message}`, !!options);
       return { ok: false, exitCode: 1, stdout: "", stderr: message };
     }
 
     // 4. Count commits
     const commitCount = await timed("merge-check", "commit-count", () =>
-      countCommitsAhead(agent.repoPath, "main", branchName)
+      countCommitsAhead(agent.repoPath, "main", branchName, run)
     );
 
     return {
@@ -3533,7 +3551,7 @@ export async function mergeCheckAgent(agent: Agent): Promise<IbCommandResult> {
       stderr: "",
     };
   } finally {
-    await clearAgentOperation(agentDir);
+    await clearAgentOperation(agentDir, lockBase);
   }
 }
 
@@ -3603,9 +3621,10 @@ interface ConflictCheckFailure {
 async function checkRebaseConflicts(
   repoPath: string,
   targetBranch: string,
-  sourceBranch: string
+  sourceBranch: string,
+  run: DiffStatusRunner = cmd => mergeSpawnCtx.run(cmd),
 ): Promise<{ ok: true } | ConflictCheckFailure> {
-  const git = (args: string[]) => mergeSpawnCtx.run(["git", "-C", repoPath, ...args]);
+  const git = (args: string[]) => run(["git", "-C", repoPath, ...args]);
   const failed = (
     step: ConflictCheckFailure["step"],
     args: string[],
@@ -3686,8 +3705,9 @@ function describeConflictCheckFailure(failure: ConflictCheckFailure, sourceBranc
  * merge-check and the merge (with or without `--keep`) so both count the same
  * way.
  */
-async function countCommitsAhead(repoPath: string, targetBranch: string, sourceBranch: string): Promise<number> {
-  const logResult = await mergeSpawnCtx.run(["git", "-C", repoPath, "log", `${targetBranch}..${sourceBranch}`, "--oneline"]);
+async function countCommitsAhead(repoPath: string, targetBranch: string, sourceBranch: string,
+  run: DiffStatusRunner = cmd => mergeSpawnCtx.run(cmd)): Promise<number> {
+  const logResult = await run(["git", "-C", repoPath, "log", `${targetBranch}..${sourceBranch}`, "--oneline"]);
   const lines = logResult.stdout.trim();
   return lines ? lines.split("\n").length : 0;
 }
@@ -3816,9 +3836,8 @@ export interface MergeAgentOptions {
    */
   keep?: boolean;
   /**
-   * Set ONLY by the watchdog lifecycle broker (lifecycle-broker.ts), which runs
-   * the merge for a sandboxed agent. The watchdog's own cwd and tmux
-   * environment say nothing about that agent, so the broker states where the
+   * Set by the lifecycle broker for a verified agent worktree. The
+   * watchdog may have a different cwd, so the broker states where the
    * requester is: `cwd` stands in for `process.cwd()`, and the caller counts
    * as an agent (a `--ff-only` merge) without the cwd / tmux probe.
    */
@@ -4199,7 +4218,7 @@ export async function mergeAgent(
     });
 
     // 20. Scan for orphaned Claude and `bun test` processes
-    await timed("merge", "orphan-scan", () => scanAndKillOrphans());
+    await timed("merge", "orphan-scan", () => scanAfterTeardown(archived.warnings, "merge"));
 
     // merge = single-agent departure → per-agent leave notice to surviving
     // teammates, `fromAgent` = the departed id (§16.5). Best-effort.
@@ -5472,20 +5491,8 @@ export async function roster(name: string, repos: RepoEntry[]): Promise<IbComman
     // Deleted between the existence check and the prune.
     return teamErr(`Error: team @${n} not found`);
   }
-  const survivors = pruneRes.team.members;
-  if (survivors.length === 0) {
-    return teamOk(`@${n} (0 members)`);
-  }
-  const lines = [`@${n} (${survivors.length} members):`];
-  for (const id of survivors) {
-    const agent = byId.get(id);
-    if (agent) {
-      lines.push(`  ${id}  ${agent.repoName}  ${agent.state}`);
-    } else {
-      lines.push(`  ${id}`);
-    }
-  }
-  return teamOk(lines.join("\n"));
+  const { formatTeamRoster } = await import("./read-command-format");
+  return teamOk(formatTeamRoster(n, pruneRes.team.members, byId));
 }
 
 export interface NewAgentOptions {

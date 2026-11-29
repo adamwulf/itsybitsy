@@ -9717,6 +9717,7 @@ describe("setup Peers tab", () => {
       const prompt = text(dashboard).replace(/[│\s]+/g, " ");
       expect(prompt).toContain("Publish agent types to all paired peers?");
       expect(prompt).toContain("replaces the user-wide agent types on each receiving peer");
+      expect(prompt).toContain("removes Markdown files absent from the copy");
       expect(prompt).toContain("ZIP backup");
       expect(prompt).toContain("~/.itsybitsy/agent-types-backups/");
       dashboard.handleInput("\r"); // An Enter repeat cannot approve the operation.
@@ -9737,17 +9738,20 @@ describe("setup Peers tab", () => {
 
     test("checks caller denial on activation and again before confirming", () => {
       const { dashboard, service } = open();
-      service.remoteStartDenial = "Human caller required";
+      const denial = "Remote starts are disabled inside tmux";
+      const message = "Publishing agent types is disabled while ib watch runs inside tmux.";
+      const read = () => text(dashboard).replace(/[│\s]+/g, " ");
+      service.remoteStartDenial = denial;
       confirm(dashboard);
-      expect(text(dashboard)).toContain("Human caller required");
+      expect(read()).toContain(message);
       expect(text(dashboard)).not.toContain("ZIP backup");
 
       service.remoteStartDenial = null;
       dashboard.handleInput("\r");
       expect(text(dashboard)).toContain("ZIP backup");
-      service.remoteStartDenial = "Human caller required";
+      service.remoteStartDenial = denial;
       dashboard.handleInput("y");
-      expect(text(dashboard)).toContain("Human caller required");
+      expect(read()).toContain(message);
       expect(service.publishAgentTypes).not.toHaveBeenCalled();
     });
 
@@ -9764,6 +9768,7 @@ describe("setup Peers tab", () => {
       expect(service.calls).toEqual(["open"]);
       resolve([{ name: "Laptop", error: null }, { name: "Studio", error: "Peer is offline" }]);
       await waitFor(() => text(dashboard).includes("Published agent types to 1 of 2 paired peers. 1 failed."));
+      expect(rendered(dashboard).some(row => row.includes(`${GREEN}Laptop: Published`))).toBe(true);
       expect(rendered(dashboard).some(row => row.includes(`${RED}Studio: Peer is offline`))).toBe(true);
       dashboard.handleInput("\r");
       expect(text(dashboard)).toContain("Pair with id");
@@ -9801,7 +9806,7 @@ describe("setup Peers tab", () => {
       confirm(dashboard);
       dashboard.handleInput("y");
       await waitFor(() => text(dashboard).includes(summary));
-      if (results[0]?.error) expect(text(dashboard)).toContain("Laptop: Could not save backup");
+      for (const { name, error } of results) expect(text(dashboard)).toContain(`${name}: ${error ?? "Published"}`);
     });
 
     test("renders a publish-wide failure and allows another attempt", async () => {

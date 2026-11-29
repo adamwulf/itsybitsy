@@ -20,6 +20,7 @@ import { describePairFailure } from "../peers/pairing";
 import { formatPairCode, isWellFormedPairCode, normalizePairCode } from "../peers/pair-code";
 import type { OutgoingTransfer, PeerPane, PeerPaneTarget, RemoteNewAgentRequest } from "../peers/peer-link";
 import { peerLinkStatus, type PeerLinkStatus } from "../peers/poller";
+import { remotePublishAgentTypesDenial } from "../peers/remote-start-caller";
 import type { EndpointStatus, PeerServiceView } from "../peers/service";
 import { singleLine } from "../peers/single-line";
 import { peerNameProblem, shortPeerId, SHORT_ID_LENGTH, type Peer } from "../peers/store";
@@ -75,7 +76,7 @@ export interface PeersDialogService {
 type PublishState =
   | { stage: "confirm" }
   | { stage: "pending" }
-  | { stage: "result"; summary: string; color: string; details: string[]; offset: number };
+  | { stage: "result"; summary: string; color: string; details: { text: string; color: string }[]; offset: number };
 
 export type PeersDialogState = {
   service: PeersDialogService;
@@ -232,9 +233,14 @@ function handleRemovePrompt(ctx: DialogCtx, d: PeersDialogState, data: string, e
   });
 }
 
+function publishDenial(service: PeersDialogService): string | null {
+  const reason = service.remoteStartDenial;
+  return reason === null ? null : remotePublishAgentTypesDenial(reason);
+}
+
 async function publishAgentTypes(ctx: DialogCtx, d: PeersDialogState): Promise<void> {
   // Re-check at confirmation in case the service's caller decision changed.
-  d.error = d.service.remoteStartDenial;
+  d.error = publishDenial(d.service);
   if (d.error !== null) {
     d.publish = null;
     return;
@@ -243,19 +249,23 @@ async function publishAgentTypes(ctx: DialogCtx, d: PeersDialogState): Promise<v
   d.publish = { stage: "pending" };
   try {
     const results = await d.service.publishAgentTypes();
-    const details = results.flatMap(({ name, error }) => error === null ? [] : [singleLine(`${name}: ${error}`)]);
-    const succeeded = results.length - details.length;
+    const details = results.map(({ name, error }) => ({
+      text: singleLine(`${name}: ${error ?? "Published"}`),
+      color: error === null ? GREEN : RED,
+    }));
+    const succeeded = results.filter(({ error }) => error === null).length;
+    const failed = results.length - succeeded;
     const peers = `${results.length} paired ${results.length === 1 ? "peer" : "peers"}`;
     let summary: string;
     if (results.length === 0) summary = "No paired peers to publish to.";
-    else if (details.length === 0) summary = `Published agent types to ${peers}.`;
+    else if (failed === 0) summary = `Published agent types to ${peers}.`;
     else if (succeeded === 0) summary = `Could not publish agent types to ${peers}.`;
-    else summary = `Published agent types to ${succeeded} of ${peers}. ${details.length} failed.`;
-    const color = results.length === 0 ? DIM : details.length === 0 ? GREEN : succeeded === 0 ? RED : YELLOW;
+    else summary = `Published agent types to ${succeeded} of ${peers}. ${failed} failed.`;
+    const color = results.length === 0 ? DIM : failed === 0 ? GREEN : succeeded === 0 ? RED : YELLOW;
     d.publish = { stage: "result", summary, color, details, offset: 0 };
   } catch (error) {
-    const detail = singleLine(error instanceof Error ? error.message : String(error));
-    d.publish = { stage: "result", summary: "Could not publish agent types.", color: RED, details: [detail], offset: 0 };
+    const text = singleLine(error instanceof Error ? error.message : String(error));
+    d.publish = { stage: "result", summary: "Could not publish agent types.", color: RED, details: [{ text, color: RED }], offset: 0 };
   }
   ctx.tui?.requestRender();
 }
@@ -300,7 +310,7 @@ export function handlePeersDialogInput(ctx: DialogCtx, d: PeersDialogState, data
         handlePeerRow(d, view, d.selectedPeerId, data, enter);
       } else if (d.publishFocused) {
         if (enter || matchesKey(data, Key.space)) {
-          d.error = d.service.remoteStartDenial;
+          d.error = publishDenial(d.service);
           if (d.error === null) d.publish = { stage: "confirm" };
         }
       } else if (enter) {
@@ -489,7 +499,7 @@ export function buildPeersDialogContent(d: PeersDialogState, innerWidth: number,
 function buildPublishContent(publish: PublishState, innerWidth: number, maxLines: number): string[] {
   if (publish.stage === "confirm") return [
     ...proseLines("Publish agent types to all paired peers?", innerWidth, BOLD),
-    ...proseLines("This replaces the user-wide agent types on each receiving peer with this machine's copy.", innerWidth),
+    ...proseLines("This replaces the user-wide agent types on each receiving peer with this machine's copy and removes Markdown files absent from the copy.", innerWidth),
     ...proseLines("Each receiver saves a ZIP backup of its existing types in ~/.itsybitsy/agent-types-backups/ before replacing them.", innerWidth),
     "",
     ...proseLines("y: publish    Esc or n: cancel", innerWidth, DIM),
@@ -497,7 +507,7 @@ function buildPublishContent(publish: PublishState, innerWidth: number, maxLines
   if (publish.stage === "pending") return proseLines("Publishing agent types…", innerWidth, YELLOW);
 
   const summary = proseLines(publish.summary, innerWidth, publish.color);
-  const details = publish.details.flatMap(detail => proseLines(detail, innerWidth, RED));
+  const details = publish.details.flatMap(({ text, color }) => proseLines(text, innerWidth, color));
   const dismiss = "Enter or Esc: return to Peers";
   const dismissHint = proseLines(dismiss, innerWidth, DIM);
   const scroll = details.length > maxLines - summary.length - dismissHint.length - 1;

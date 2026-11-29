@@ -35,6 +35,10 @@ export HTTP_PROXY="$http_proxy"
 export HTTPS_PROXY="$http_proxy"
 export no_proxy="localhost,127.0.0.1,::1"
 export NO_PROXY="$no_proxy"
+# Tell whoever watches the pane that a CLI announcing its own yolo / full-access
+# mode still runs INSIDE the Seatbelt wrapper below. Pane only, not agent.log.
+echo "itsybitsy sandbox ENABLED: this agent runs inside the itsybitsy macOS Seatbelt sandbox; network goes only through its proxy (pid $(cat "$PROXY_PID_FILE" 2>/dev/null), localhost:$PROXY_PORT)."
+echo "Any yolo, bypass-permissions or full-access mode the CLI reports below is still confined by this sandbox."
 
 # This launch attaches to the shared collector outside Seatbelt, independent of
 # watch/watchdog. Each invocation allocates new artifacts, even on script reuse.

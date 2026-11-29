@@ -151,10 +151,13 @@ async function readBrokerQuestions(repoPath: string, all: boolean, active: Set<s
   budget.check();
   if (data === undefined) return [];
   if (!Array.isArray(data?.questions)) throw new Error(`Malformed questions file in ${repoPath}: expected a questions array`);
-  return data.questions.flatMap((q: Partial<PendingQuestion> | null): PendingQuestion[] => {
-    if (!q || typeof q.id !== "string" || typeof q.agent !== "string" || !active.has(q.agent) ||
+  return data.questions.flatMap((q: Partial<PendingQuestion> | null, index: number): PendingQuestion[] => {
+    if (!q || typeof q.id !== "string" || typeof q.agent !== "string" ||
         typeof q.question !== "string" || typeof q.timestamp !== "string" ||
-        (q.status !== "pending" && (!all || q.status !== "acknowledged"))) return [];
+        (q.status !== "pending" && q.status !== "acknowledged")) {
+      throw new Error(`Malformed questions file in ${repoPath}: invalid row at index ${index}`);
+    }
+    if (!active.has(q.agent) || (!all && q.status !== "pending")) return [];
     return [{ ...q, id: cleanBrokerOutput(q.id), agent: cleanBrokerOutput(q.agent), question: cleanBrokerOutput(q.question),
       timestamp: cleanBrokerOutput(q.timestamp), repoPath, status: q.status }];
   });

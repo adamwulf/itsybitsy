@@ -118,6 +118,13 @@ describe("typed watchdog views", () => {
       const result = await run();
       expect(result).toMatchObject({ exitCode: 1, stdout: "", violations: [] });
       expect(result.stderr).toContain("expected a questions array");
+      await Bun.write(userQuestionsFile(repo), JSON.stringify({ questions: [
+        { id: "q1", agent: "retired", question: "old question", timestamp: "now", status: "acknowledged" },
+        { id: "q2", agent: caller.id, question: "pending question", timestamp: null, status: "pending" },
+      ] }));
+      const invalidPending = await run();
+      expect(invalidPending).toMatchObject({ exitCode: 1, stdout: "", violations: [] });
+      expect(invalidPending.stderr).toContain(`Malformed questions file in ${repo}: invalid row at index 1`);
     });
   });
 

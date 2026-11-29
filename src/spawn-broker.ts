@@ -137,12 +137,28 @@ export async function physicalBrokerAgentDir(agentDir: string, registryRequiredF
   return physical === platformPath ? agentDir : runtimeNames.agentDir(physical, basename(agentDir));
 }
 
-/** Create both queue directories (the watchdog does this once at start). */
-export async function ensureSpawnBrokerDirs(agentDir: string): Promise<string> {
+export interface SpawnBrokerBinding {
+  agentDir: string;
+  repoPath: string;
+  requestDir: string;
+  checkoutIdentity: string;
+}
+
+function queueCheckoutIdentity(repoPath: string): Promise<string> {
+  return withPinnedDirectory(repoPath, false, async (_, handle) => {
+    const info = await handle.stat({ bigint: true });
+    return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+  });
+}
+
+/** Bind the watchdog's queue once to its checkout at setup. */
+export async function ensureSpawnBrokerDirs(agentDir: string): Promise<SpawnBrokerBinding> {
   const physical = await physicalBrokerAgentDir(agentDir, true);
+  const repoPath = dirname(dirname(dirname(physical)));
+  const checkoutIdentity = await queueCheckoutIdentity(repoPath);
   await (await openBrokerRequests(physical, true)).close();
   await (await openBrokerResults(physical, true)).close();
-  return spawnRequestDir(physical);
+  return { agentDir: physical, repoPath, checkoutIdentity, requestDir: spawnRequestDir(physical) };
 }
 
 /** Write via a temp name in the same directory, then rename, so a reader never sees half a file. */
@@ -654,10 +670,13 @@ export async function processSpawnRequests(
   agentId: string,
   repoPath: string,
   deps: SpawnServerDeps = {},
+  binding?: SpawnBrokerBinding,
 ): Promise<number> {
-  const agentDir = await physicalBrokerAgentDir(runtimeNames.agentDir(repoPath, agentId), true).catch(() => null);
+  if (binding && (basename(binding.agentDir) !== agentId ||
+      await queueCheckoutIdentity(binding.repoPath).catch(() => null) !== binding.checkoutIdentity)) return 0;
+  const agentDir = binding?.agentDir ?? await physicalBrokerAgentDir(runtimeNames.agentDir(repoPath, agentId), true).catch(() => null);
   if (!agentDir) return 0;
-  repoPath = dirname(dirname(dirname(agentDir)));
+  repoPath = binding?.repoPath ?? dirname(dirname(dirname(agentDir)));
   const nowMs = (deps.now ?? Date.now)();
   await pruneStaleResults(agentDir, nowMs);
 

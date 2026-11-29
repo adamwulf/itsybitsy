@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, renameSync, writeFileSync } from "node:fs";
-import { chmod, link, mkdir, readdir, symlink } from "node:fs/promises";
+import { chmod, link, mkdir, readdir, symlink, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { resetUserHome, setUserHome } from "./home";
@@ -173,7 +173,7 @@ describe("ib look watchdog broker", () => {
     await Bun.write(join(target.agentDir, "agent.log"), "aliased checkout log\n");
     await symlink(target.agentDir, join(agentsDir(other), "redirect"));
     const agentDir = join(agentsDir(ownAlias), caller.id);
-    expect(await ensureSpawnBrokerDirs(agentDir)).toBe(spawnRequestDir(caller.agentDir));
+    expect((await ensureSpawnBrokerDirs(agentDir)).requestDir).toBe(spawnRequestDir(caller.agentDir));
     await withFixtureWatchdog({ ...caller, repoPath: ownAlias, agentDir }, requester, async () => {
       const run = (address: string) => cli.run(["look", address], {
         cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true, env: { IB_AGENT_DIR: agentDir },
@@ -181,6 +181,29 @@ describe("ib look watchdog broker", () => {
       expect(await run("@other/target")).toMatchObject({ exitCode: 0, stdout: "aliased launch pane\n" });
       expect(await run("@other/redirect")).toMatchObject({ exitCode: 1, stdout: "" });
     });
+  });
+
+  test("a watchdog stays bound to its original queue when a registered checkout alias changes", async () => {
+    const original = await cli.addRepo("original");
+    const replacement = await cli.addRepo("replacement");
+    const caller = await cli.addAgent(original, "caller");
+    const different = await cli.addAgent(replacement, caller.id);
+    const alias = join(cli.root, "registered-alias");
+    await symlink(original, alias);
+    await cli.writeRegistry({ repos: [{ path: original, name: "original" }, { path: alias, name: "alias" }] });
+    const binding = await ensureSpawnBrokerDirs(join(agentsDir(alias), caller.id));
+    await ensureSpawnBrokerDirs(different.agentDir);
+    await unlink(alias);
+    await symlink(replacement, alias);
+    await Bun.write(join(caller.agentDir, "agent.log"), "original queue\n");
+    const id = "9".repeat(32);
+    for (const path of [caller.agentDir, different.agentDir]) {
+      await Bun.write(join(spawnRequestDir(path), `${id}.json`), JSON.stringify({ v: 1, id, op: "look", target: "caller", lines: 1, follow: false }));
+    }
+    expect(await processSpawnRequests(caller.id, alias, requester, binding)).toBe(1);
+    expect(await Bun.file(join(spawnResultDir(caller.agentDir), `${id}.json`)).json()).toMatchObject({ ok: true, stdout: "original queue\n" });
+    expect(await Bun.file(join(spawnRequestDir(different.agentDir), `${id}.json`)).exists()).toBe(true);
+    expect(await Bun.file(join(spawnResultDir(different.agentDir), `${id}.json`)).exists()).toBe(false);
   });
 
   test("interrupt releases a follow frame waiting on stdout backpressure", async () => {

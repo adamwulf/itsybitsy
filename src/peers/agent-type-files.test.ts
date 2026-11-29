@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, mkdir, readdir, readlink, rename, rm, stat, symlink } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, readlink, rename, rm, stat, symlink, truncate } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetUserHome, setUserHome } from "../home";
@@ -98,7 +98,12 @@ describe("replaceAgentTypeFiles", () => {
     await Bun.write(join(dir, "_all.md"), "old layer\r\n");
     const oldBytes = Buffer.from([0xef, 0xbb, 0xbf, 0xff, 0x0a]);
     await Bun.write(join(dir, "obsolete.md"), oldBytes);
-    await symlink("keep.txt", join(dir, "symlink.md"));
+    await symlink("keep.txt", join(dir, "symlink.txt"));
+    await chmod(dir, 0o750);
+    await chmod(join(dir, "folder.md"), 0o511);
+    await chmod(join(dir, "folder.md", "nested.md"), 0o640);
+    await chmod(join(dir, "_all.md"), 0o640);
+    const keepInode = (await stat(join(dir, "keep.txt"))).ino;
 
     const incoming = [
       { name: "_all.md", content: "new layer\n" },
@@ -108,14 +113,22 @@ describe("replaceAgentTypeFiles", () => {
 
     expect(await Bun.file(join(dir, "_all.md")).text()).toBe("new layer\n");
     expect(await Bun.file(join(dir, "helper.md")).text()).toBe("");
-    expect((await readdir(dir)).sort()).toEqual(["_all.md", "folder.md", "helper.md", "keep.txt", "symlink.md"]);
+    expect((await readdir(dir)).sort()).toEqual(["_all.md", "folder.md", "helper.md", "keep.txt", "symlink.txt"]);
     expect(await Bun.file(join(dir, "folder.md", "nested.md")).text()).toBe("nested");
     expect(await Bun.file(join(dir, "keep.txt")).text()).toBe("local");
-    expect(await readlink(join(dir, "symlink.md"))).toBe("keep.txt");
+    expect(await readlink(join(dir, "symlink.txt"))).toBe("keep.txt");
+    expect((await stat(dir)).mode & 0o777).toBe(0o750);
+    const folderMode = (await stat(join(dir, "folder.md"))).mode & 0o777;
+    await chmod(join(dir, "folder.md"), 0o711); // Let fixture teardown remove the nested file.
+    expect(folderMode).toBe(0o511);
+    expect((await stat(join(dir, "folder.md", "nested.md"))).mode & 0o777).toBe(0o640);
+    expect((await stat(join(dir, "_all.md"))).mode & 0o777).toBe(0o640);
+    expect((await stat(join(dir, "keep.txt"))).ino).toBe(keepInode);
     expect((await unzip(backup, "-Z1")).toString().trim().split("\n").sort()).toEqual(["_all.md", "obsolete.md"]);
     expect((await unzip(backup, "-p", "_all.md")).toString()).toBe("old layer\r\n");
     expect(await unzip(backup, "-p", "obsolete.md")).toEqual(oldBytes);
     expect((await stat(backup)).mode & 0o777).toBe(0o600);
+    expect((await readdir(root)).sort()).toEqual(["agent-types", "agent-types-backups"]);
   });
 
   test("writes a valid empty backup on first receive and a distinct backup on an empty replacement", async () => {
@@ -178,7 +191,7 @@ describe("replaceAgentTypeFiles", () => {
     expect(await readAgentTypeFiles()).toEqual([{ name: "new.md", content: "retry" }]);
   });
 
-  test("restores removed and updated files and discards additions after a destination conflict", async () => {
+  test("leaves the live directory untouched after a staged destination conflict", async () => {
     await mkdir(join(dir, "blocked.md"), { recursive: true });
     await Bun.write(join(dir, "other.txt"), "local");
     await Bun.write(join(dir, "old.md"), "old");
@@ -197,8 +210,63 @@ describe("replaceAgentTypeFiles", () => {
     expect(await readAgentTypeFiles()).toEqual([
       { name: "old.md", content: "old" }, { name: "worker.md", content: "original" },
     ]);
-    const [archive] = await readdir(backups);
-    expect((await unzip(join(backups, archive!), "-p", "worker.md")).toString()).toBe("original");
+    expect(await readdir(root)).toEqual(["agent-types"]);
+  });
+
+  test("rejects a receiver Markdown symlink before writing a backup", async () => {
+    await mkdir(dir, { recursive: true });
+    await Bun.write(join(home, "outside.md"), "dotfile");
+    await symlink(join(home, "outside.md"), join(dir, "_all.md"));
+    await expect(replaceAgentTypeFiles([{ name: "_all.md", content: "incoming" }]))
+      .rejects.toThrow('Cannot replace symlinked agent type "_all.md"');
+    expect(await Bun.file(join(home, "outside.md")).text()).toBe("dotfile");
+    expect(await readlink(join(dir, "_all.md"))).toBe(join(home, "outside.md"));
+    expect(await readdir(root)).toEqual(["agent-types"]);
+  });
+
+  test("refuses a backup that exceeds the per-file, total, or count limit", async () => {
+    await mkdir(dir, { recursive: true });
+    const large = join(dir, "large.md");
+    const maxFileBytes = 2 * 1024 * 1024;
+    await Bun.write(large, "");
+    await truncate(large, maxFileBytes + 1);
+    await expect(replaceAgentTypeFiles([])).rejects.toThrow("backup per-file byte limit");
+    expect((await stat(large)).size).toBe(maxFileBytes + 1);
+    await truncate(large, maxFileBytes);
+    for (let i = 0; i < 8; i++) {
+      const path = join(dir, `large-${i}.md`);
+      await Bun.write(path, "");
+      await truncate(path, maxFileBytes);
+    }
+    await expect(replaceAgentTypeFiles([])).rejects.toThrow("backup total byte limit");
+    expect(await readdir(dir)).toHaveLength(9);
+    for (let i = 0; i < 504; i++) await Bun.write(join(dir, `empty-${i}.md`), "");
+    await expect(replaceAgentTypeFiles([])).rejects.toThrow("Too many agent type files to back up");
+    expect(await readdir(dir)).toHaveLength(513);
+    expect(await readdir(root)).toEqual(["agent-types"]);
+  });
+
+  test("checks authorization after the backup while the original directory is still live", async () => {
+    await mkdir(dir, { recursive: true });
+    await Bun.write(join(dir, "old.md"), "old");
+    const originalInode = (await stat(dir)).ino;
+    const incoming = [{ name: "new.md", content: "new" }];
+    await expect(replaceAgentTypeFiles(incoming, async () => {
+      const [archive] = await readdir(backups);
+      expect((await unzip(join(backups, archive!), "-p", "old.md")).toString()).toBe("old");
+      expect(await readdir(dir)).toEqual(["old.md"]);
+      expect((await stat(dir)).ino).toBe(originalInode);
+      throw new Error("Pairing ended");
+    })).rejects.toThrow("Pairing ended");
+    expect(await readdir(dir)).toEqual(["old.md"]);
+    expect((await stat(dir)).ino).toBe(originalInode);
+
+    await replaceAgentTypeFiles(incoming, async () => {
+      expect((await stat(dir)).ino).toBe(originalInode);
+      expect(await readdir(backups)).toHaveLength(2);
+    });
+    expect((await stat(dir)).ino).not.toBe(originalInode);
+    expect(await readAgentTypeFiles()).toEqual(incoming);
   });
 
   test("serializes concurrent replacements and snapshots into complete sets", async () => {

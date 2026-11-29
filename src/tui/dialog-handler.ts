@@ -12,7 +12,7 @@ import { resolvePasteText, isPasteInProgress, cancelPaste, sanitizePasteForSingl
 import { TextBuffer, deleteWord } from "./text-buffer";
 import { sanitizeAgentNameInput } from "../validation";
 import { cycleSendTarget, handleSendTargetKey, type SendTargetField } from "./send-target";
-import { buildPeersDialogContent, handlePeersDialogInput, peersDialogEditing, type PeersDialogState } from "./peers-dialog";
+import { buildPeersDialogContent, handlePeersDialogInput, peersDialogEditing, peersDialogShowingPublish, type PeersDialogState } from "./peers-dialog";
 import {
   buildScheduledTabContent, handleScheduledTabInput, handleScheduledTaskFormInput,
   type ScheduledTabState, type ScheduledTaskFormDialog,
@@ -820,7 +820,7 @@ function handleSetupDialog(
   d: Extract<NonNullable<DialogState>, { type: "setup" }>,
   data: string
 ): boolean {
-  if (d.peers && (d.peers.publish !== null || isPasteInProgress())) return handlePeersDialogInput(ctx, d.peers, data);
+  if (d.peers && (peersDialogShowingPublish(d.peers) || isPasteInProgress())) return handlePeersDialogInput(ctx, d.peers, data);
 
   const count = SETUP_TAB_NAMES.length;
   if (matchesKey(data, Key.tab)) { d.onTabChange((d.tab + 1) % count); return true; }
@@ -1294,7 +1294,9 @@ export function buildSetupContent(
   const hint = dialog.tab === PEERS_TAB ? "Tab/Shift+Tab: switch tabs"
     : dialog.tab === SCHEDULED_TAB ? "1-4/Tab: tabs, j/k: move, a: add, Enter: edit, x: delete"
     : "1-4/Tab: tabs, j/k: move, Enter: toggle/edit, Esc: close";
-  if (!dialog.peers?.publish) lines.push(...wordWrapLines(`(${hint})`, innerWidth).map(line => `${DIM}${line}${RESET}`));
+  if (!dialog.peers || !peersDialogShowingPublish(dialog.peers)) {
+    lines.push(...wordWrapLines(`(${hint})`, innerWidth).map(line => `${DIM}${line}${RESET}`));
+  }
   lines.push("");
 
   if (dialog.settingsMessage) {

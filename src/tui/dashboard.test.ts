@@ -9790,10 +9790,64 @@ describe("setup Peers tab", () => {
       expect(text(dashboard)).toContain("Publish result available after pairing.");
       dashboard.handleInput("\x1b");
       expect(service.calls).toEqual(["open", "cancel"]);
+      dashboard.handleInput("1");
+      expect(assertDialog(dashboard.dialog, "setup").tab).toBe(0);
       service.set({ session: null });
+      dashboard.handleInput("3");
       expect(text(dashboard)).toContain("Published agent types to 1 paired peer.");
       dashboard.handleInput("\x1b");
       expect(text(dashboard)).toContain("> █");
+    });
+
+    test("pending publish survives pairing tab navigation and reopening setup without a duplicate", async () => {
+      const { dashboard, service } = open();
+      const { promise, resolve } = Promise.withResolvers<Awaited<ReturnType<PeersDialogService["publishAgentTypes"]>>>();
+      service.publishAgentTypes.mockReturnValue(promise);
+      confirm(dashboard);
+      dashboard.handleInput("y");
+
+      service.setSession("initiator", { stage: "code-entry" });
+      dashboard.handleInput("4");
+      expect(text(dashboard)).toContain("> 4█");
+      expect(text(dashboard)).toContain("Tab/Shift+Tab: switch tabs");
+      dashboard.handleInput("\t");
+      expect(assertDialog(dashboard.dialog, "setup").tab).toBe(3);
+      service.set({ session: null });
+      dashboard.handleInput("\x1b");
+      expect(dashboard.dialog).toBeNull();
+
+      dashboard.handleInput("I");
+      expect(text(dashboard)).toContain("Publishing agent types…");
+      confirm(dashboard);
+      dashboard.handleInput("y");
+      expect(service.publishAgentTypes).toHaveBeenCalledTimes(1);
+
+      service.setSession("responder", { stage: "incoming" });
+      dashboard.handleInput("\x1b[Z");
+      expect(assertDialog(dashboard.dialog, "setup").tab).toBe(1);
+      service.set({ session: null });
+      resolve([{ name: "Laptop", error: null }]);
+      await promise;
+      dashboard.handleInput("3");
+      expect(text(dashboard)).toContain("Laptop: Published");
+      expect(service.publishAgentTypes).toHaveBeenCalledTimes(1);
+    });
+
+    test("shows unconfirmed replies separately from offline failures and confirmed publishes", async () => {
+      const { dashboard, service } = open();
+      service.publishAgentTypes.mockResolvedValue([
+        { name: "Laptop", error: null },
+        { name: "Studio", error: "Peer is offline" },
+        { name: "Office", error: "The reply was lost after sending the snapshot", unknown: true },
+      ]);
+      confirm(dashboard);
+      dashboard.handleInput("y");
+      await waitFor(() => text(dashboard).includes("1 failed, 1 unconfirmed."));
+      expect(text(dashboard)).toContain("Publishing confirmed on 1 of 3 paired peers.");
+      const rows = rendered(dashboard);
+      expect(rows.some(row => row.includes(`${GREEN}Laptop: Published`))).toBe(true);
+      expect(rows.some(row => row.includes(`${RED}Studio: Peer is offline`))).toBe(true);
+      expect(rows.some(row => row.includes(`${YELLOW}Office: Unconfirmed. The reply was lost`))).toBe(true);
     });
 
     test.each([

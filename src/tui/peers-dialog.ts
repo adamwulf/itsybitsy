@@ -65,7 +65,7 @@ export interface PeersDialogService {
   reconnectPeer(peerId: string): string | null;
   /** Remove a peer from peers.json by its full id; resolves to the inline error, or null once removed. */
   removePeer(peerId: string): Promise<string | null>;
-  publishAgentTypes(): Promise<{ name: string; error: string | null }[]>;
+  publishAgentTypes(): Promise<{ name: string; error: string | null; unknown?: true }[]>;
   submitCode(code: string): void;
   submitName(name: string | null): void;
   cancel(): void;
@@ -73,10 +73,14 @@ export interface PeersDialogService {
   onChange(listener: () => void): () => void;
 }
 
-type PublishState =
-  | { stage: "confirm" }
+type PublishProgress =
   | { stage: "pending" }
   | { stage: "result"; summary: string; color: string; details: { text: string; color: string }[]; offset: number };
+type PublishConfirmation = { stage: "confirm" };
+type PublishState = PublishConfirmation | PublishProgress;
+
+// Following the service keeps a confirmed publish visible across setup tab switches or reopens.
+const publications = new WeakMap<PeersDialogService, PublishProgress>();
 
 export type PeersDialogState = {
   service: PeersDialogService;
@@ -96,7 +100,7 @@ export type PeersDialogState = {
   /** The selected paired peer's id; null while the input or publish button has focus. */
   selectedPeerId: string | null;
   publishFocused: boolean;
-  publish: PublishState | null;
+  publishConfirmation: PublishConfirmation | null;
   /** The remove prompt shown in place of the input: the peer it names, and whether its removal runs. */
   removing: { peer: Peer; pending: boolean } | null;
 };
@@ -107,7 +111,7 @@ const MAX_LISTED_PEERS = 10;
 export function newPeersDialog(service: PeersDialogService, machineName: string): PeersDialogState {
   return {
     service, idValue: "", sessionValue: "", inputKey: null, error: null, machineName,
-    selectedPeerId: null, publishFocused: false, publish: null, removing: null,
+    selectedPeerId: null, publishFocused: false, publishConfirmation: null, removing: null,
   };
 }
 
@@ -132,7 +136,7 @@ export function syncPeersDialog(d: PeersDialogState): void {
     d.error = null;
     d.selectedPeerId = null;
     d.publishFocused = false;
-    if (d.publish?.stage === "confirm") d.publish = null;
+    d.publishConfirmation = null;
     d.removing = null;
   }
   const listed = (id: string) => listedPeers(view).some(peer => peer.id === id);
@@ -147,6 +151,11 @@ export function peersDialogEditing(d: PeersDialogState): boolean {
   const stage = d.service.view().session?.stage.stage;
   if (stage === undefined) return d.selectedPeerId === null && !d.publishFocused && d.removing === null;
   return stage === "code-entry" || stage === "naming";
+}
+
+/** Pairing keeps its usual setup navigation even while a publication is running. */
+export function peersDialogShowingPublish(d: PeersDialogState): boolean {
+  return d.service.view().session === null && (d.publishConfirmation !== null || publications.has(d.service));
 }
 
 /** Single-line editing, the same rules as the plain input dialog. Returns whether `data` edited the field. */
@@ -240,32 +249,43 @@ function publishDenial(service: PeersDialogService): string | null {
 
 async function publishAgentTypes(ctx: DialogCtx, d: PeersDialogState): Promise<void> {
   // Re-check at confirmation in case the service's caller decision changed.
+  d.publishConfirmation = null;
   d.error = publishDenial(d.service);
-  if (d.error !== null) {
-    d.publish = null;
-    return;
-  }
+  if (d.error !== null || publications.has(d.service)) return;
 
-  d.publish = { stage: "pending" };
+  publications.set(d.service, { stage: "pending" });
   try {
     const results = await d.service.publishAgentTypes();
-    const details = results.map(({ name, error }) => ({
-      text: singleLine(`${name}: ${error ?? "Published"}`),
-      color: error === null ? GREEN : RED,
-    }));
-    const succeeded = results.filter(({ error }) => error === null).length;
-    const failed = results.length - succeeded;
+    const details = results.map(({ name, error, unknown }) => {
+      const outcome = unknown ? `Unconfirmed. ${error ?? ""}` : error ?? "Published";
+      return { text: singleLine(`${name}: ${outcome}`), color: unknown ? YELLOW : error === null ? GREEN : RED };
+    });
+    const succeeded = results.filter(({ error, unknown }) => error === null && !unknown).length;
+    const unconfirmed = results.filter(({ unknown }) => unknown).length;
+    const failed = results.length - succeeded - unconfirmed;
     const peers = `${results.length} paired ${results.length === 1 ? "peer" : "peers"}`;
     let summary: string;
-    if (results.length === 0) summary = "No paired peers to publish to.";
-    else if (failed === 0) summary = `Published agent types to ${peers}.`;
-    else if (succeeded === 0) summary = `Could not publish agent types to ${peers}.`;
-    else summary = `Published agent types to ${succeeded} of ${peers}. ${failed} failed.`;
-    const color = results.length === 0 ? DIM : failed === 0 ? GREEN : succeeded === 0 ? RED : YELLOW;
-    d.publish = { stage: "result", summary, color, details, offset: 0 };
+    let color: string;
+    if (unconfirmed > 0) {
+      summary = `Publishing confirmed on ${succeeded} of ${peers}. ${failed} failed, ${unconfirmed} unconfirmed.`;
+      color = YELLOW;
+    } else if (results.length === 0) {
+      summary = "No paired peers to publish to.";
+      color = DIM;
+    } else if (failed === 0) {
+      summary = `Published agent types to ${peers}.`;
+      color = GREEN;
+    } else if (succeeded === 0) {
+      summary = `Could not publish agent types to ${peers}.`;
+      color = RED;
+    } else {
+      summary = `Published agent types to ${succeeded} of ${peers}. ${failed} failed.`;
+      color = YELLOW;
+    }
+    publications.set(d.service, { stage: "result", summary, color, details, offset: 0 });
   } catch (error) {
     const text = singleLine(error instanceof Error ? error.message : String(error));
-    d.publish = { stage: "result", summary: "Could not publish agent types.", color: RED, details: [{ text, color: RED }], offset: 0 };
+    publications.set(d.service, { stage: "result", summary: "Could not publish agent types.", color: RED, details: [{ text, color: RED }], offset: 0 });
   }
   ctx.tui?.requestRender();
 }
@@ -273,10 +293,10 @@ async function publishAgentTypes(ctx: DialogCtx, d: PeersDialogState): Promise<v
 function handlePublishInput(ctx: DialogCtx, d: PeersDialogState, publish: PublishState, data: string, escape: boolean, enter: boolean): void {
   if (publish.stage === "confirm") {
     // Require a separate key so a repeated Enter or Space cannot confirm.
-    if (escape || data === "n" || data === "N") d.publish = null;
+    if (escape || data === "n" || data === "N") d.publishConfirmation = null;
     else if (data === "y" || data === "Y") void publishAgentTypes(ctx, d);
   } else if (publish.stage === "result") {
-    if (escape || enter) d.publish = null;
+    if (escape || enter) publications.delete(d.service);
     else if (data === "j" || matchesKey(data, Key.down)) publish.offset++;
     else if (data === "k" || matchesKey(data, Key.up)) publish.offset = Math.max(0, publish.offset - 1);
   }
@@ -287,9 +307,10 @@ export function handlePeersDialogInput(ctx: DialogCtx, d: PeersDialogState, data
   syncPeersDialog(d);
   const view = d.service.view();
   const session = view.session;
+  const publish = d.publishConfirmation ?? publications.get(d.service);
   const escape = matchesKey(data, Key.escape);
   const enter = matchesKey(data, Key.enter);
-  if (!escape && session === null && (d.publish !== null || d.publishFocused)
+  if (!escape && session === null && (publish || d.publishFocused)
       && (isPasteInProgress() || extractBracketedPaste(data) !== null)) {
     // Discard pasted keys, including a confirmation key delivered in its own chunk.
     resolvePasteText(data, () => {});
@@ -298,8 +319,8 @@ export function handlePeersDialogInput(ctx: DialogCtx, d: PeersDialogState, data
   if (escape || enter) cancelPaste();
 
   if (session === null) {
-    if (d.publish !== null) {
-      handlePublishInput(ctx, d, d.publish, data, escape, enter);
+    if (publish) {
+      handlePublishInput(ctx, d, publish, data, escape, enter);
     } else if (d.removing !== null) {
       handleRemovePrompt(ctx, d, data, escape, enter);
     } else if (escape) {
@@ -311,7 +332,7 @@ export function handlePeersDialogInput(ctx: DialogCtx, d: PeersDialogState, data
       } else if (d.publishFocused) {
         if (enter || matchesKey(data, Key.space)) {
           d.error = publishDenial(d.service);
-          if (d.error === null) d.publish = { stage: "confirm" };
+          if (d.error === null) d.publishConfirmation = { stage: "confirm" };
         }
       } else if (enter) {
         d.error = d.service.pairWith(d.idValue);
@@ -476,7 +497,8 @@ function peerListLines(view: PeerServiceView, innerWidth: number, available: num
 
 export function buildPeersDialogContent(d: PeersDialogState, innerWidth: number, maxLines: number): string[] {
   const view = d.service.view();
-  if (view.session === null && d.publish !== null) return buildPublishContent(d.publish, innerWidth, maxLines);
+  const publish = d.publishConfirmation ?? publications.get(d.service);
+  if (view.session === null && publish) return buildPublishContent(publish, innerWidth, maxLines);
   const header = [`${BOLD}This install's id${RESET}`];
   if (view.selfId !== null) {
     header.push(...wrapSingleLine(view.selfId, innerWidth));
@@ -594,8 +616,9 @@ function buildPairingContent(d: PeersDialogState, view: PeerServiceView, innerWi
         hint = "Enter or Esc: return to Peers";
         break;
     }
-    if (d.publish?.stage === "pending") prose("Publishing agent types…", YELLOW);
-    if (d.publish?.stage === "result") prose("Publish result available after pairing.", DIM);
+    const publish = publications.get(d.service);
+    if (publish?.stage === "pending") prose("Publishing agent types…", YELLOW);
+    if (publish?.stage === "result") prose("Publish result available after pairing.", DIM);
   }
   lines.push("");
   prose(hint, DIM);

@@ -1,10 +1,13 @@
 import { AGENT_TYPE_FILE_LIMITS, validateAgentTypeFiles, type AgentTypeFile } from "./agent-type-files";
 import type { PairStream } from "./pairing";
 import { encodeFrameHeader, readExactBytes, requireSendFin, type FileBodyOptions } from "./send-frame";
+import { IDLE_TIMEOUT_MS } from "./transfer-limits";
 
 export const AGENT_TYPE_PUBLISH_OP = "publish-agent-types";
 export const AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS = 30_000;
 export const AGENT_TYPE_PUBLISH_PROGRESS_INTERVAL_MS = 10_000;
+// The receiver can coalesce its last progress before hitting the read idle deadline.
+export const AGENT_TYPE_PUBLISH_REPLY_IDLE_MS = IDLE_TIMEOUT_MS + AGENT_TYPE_PUBLISH_PROGRESS_INTERVAL_MS;
 export const AGENT_TYPE_PUBLISH_PROGRESS_BYTE = 0x20;
 export const AGENT_TYPE_PUBLISH_UNAVAILABLE = "Peer does not support publishing agent types";
 

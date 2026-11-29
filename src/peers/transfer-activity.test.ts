@@ -94,6 +94,22 @@ test("recent progress: per peer, while a transfer runs and moved bytes within th
   expect(activity.recentProgress(P1)).toBe(false);
 });
 
+test("an extended window ends with its transfer even if a normal transfer still runs", () => {
+  const { clock, activity } = rig();
+  const normal = activity.begin(start());
+  const extended = activity.begin(start({ op: "publish-agent-types", progressWindowMs: 70_000 }));
+  clock.jump(65_000);
+  expect(activity.recentProgress(P1)).toBe(true);
+  clock.jump(5_001);
+  expect(activity.recentProgress(P1)).toBe(false);
+  extended.progress(100);
+  clock.jump(65_000);
+  expect(activity.recentProgress(P1)).toBe(true);
+  extended.ok();
+  expect(activity.recentProgress(P1)).toBe(false);
+  normal.ok();
+});
+
 test("endsAtLastWrite: the end line says written, and an ok end keeps the peer progressing for the window from the end", () => {
   const { clock, logs, activity } = rig();
   const short = P1.slice(0, 10);

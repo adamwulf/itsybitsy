@@ -50,6 +50,8 @@ export interface TransferStart {
   files?: number;
   /** The declared size of every body together. */
   bytes: number;
+  /** An outgoing transfer may allow longer for receiver progress reports. */
+  progressWindowMs?: number;
   /**
    * The transfer ends when QUIC has accepted its last write and FIN, with no
    * reply to say the peer has the bytes: a `watch-log` responder's reply
@@ -78,7 +80,7 @@ export interface TransferActivityDeps {
 
 export class TransferActivity {
   /** Running transfers per peer id and when any of them last moved bytes. */
-  private readonly peers = new Map<string, { running: number; lastProgressAt: number }>();
+  private readonly peers = new Map<string, { running: number; lastProgressAt: number; extended?: Set<{ until: number }> }>();
   /** When the last {@link TransferStart.endsAtLastWrite} transfer with each peer id ended ok. */
   private readonly lastWriteEnds = new Map<string, number>();
 
@@ -92,7 +94,10 @@ export class TransferActivity {
   recentProgress(peerId: string): boolean {
     const now = this.deps.now();
     const peer = this.peers.get(peerId);
-    if (peer !== undefined && now - peer.lastProgressAt <= TRANSFER_PROGRESS_WINDOW_MS) return true;
+    if (peer !== undefined) {
+      if (now - peer.lastProgressAt <= TRANSFER_PROGRESS_WINDOW_MS) return true;
+      for (const { until } of peer.extended ?? []) if (now <= until) return true;
+    }
     const ended = this.lastWriteEnds.get(peerId);
     if (ended === undefined) return false;
     if (now - ended <= TRANSFER_PROGRESS_WINDOW_MS) return true;
@@ -108,10 +113,13 @@ export class TransferActivity {
     const label = `${start.op} ${start.direction} ${name}(${shortPeerId(start.peerId)})`;
     const files = start.files === undefined ? "" : `${start.files} ${start.files === 1 ? "file" : "files"}, `;
     log(`peer link: transfer started: ${label}: ${files}${start.bytes} bytes`);
-    const peer = this.peers.get(start.peerId) ?? { running: 0, lastProgressAt: began };
+    const peer = this.peers.get(start.peerId) ?? { running: 0, lastProgressAt: began, extended: undefined };
     this.peers.set(start.peerId, peer);
     peer.running++;
     peer.lastProgressAt = began;
+    const extraWindow = start.progressWindowMs;
+    const extended = extraWindow === undefined ? null : { until: began + extraWindow };
+    if (extended) (peer.extended ??= new Set()).add(extended);
     let moved = 0;
     let ended = false;
     // Bytes QUIC accepted, not bytes the peer confirmed.
@@ -119,6 +127,7 @@ export class TransferActivity {
     const end = (outcome: string) => {
       if (ended) return;
       ended = true;
+      if (extended) peer.extended?.delete(extended);
       if (--peer.running === 0 && this.peers.get(start.peerId) === peer) this.peers.delete(start.peerId);
       const endedAt = now();
       if (start.endsAtLastWrite && outcome === "ok") {
@@ -133,6 +142,7 @@ export class TransferActivity {
         if (ended) return;
         moved = Math.max(moved, bytes);
         peer.lastProgressAt = now();
+        if (extended && extraWindow !== undefined) extended.until = peer.lastProgressAt + extraWindow;
       },
       ok: () => end("ok"),
       failed: (err) => {

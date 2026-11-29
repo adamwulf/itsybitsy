@@ -83,7 +83,7 @@ import { stripAnsi } from "../parse-state";
 import { TERMINAL_FRAME } from "./terminal-frame";
 import { TERMINALS_UNAVAILABLE, serveTerminal, type TerminalHostDeps } from "./terminal-host";
 import {
-  AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS, AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_PROGRESS_BYTE, AGENT_TYPE_PUBLISH_PROGRESS_INTERVAL_MS,
+  AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS, AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_PROGRESS_BYTE, AGENT_TYPE_PUBLISH_PROGRESS_INTERVAL_MS, AGENT_TYPE_PUBLISH_REPLY_IDLE_MS,
   AGENT_TYPE_PUBLISH_UNAVAILABLE, AgentTypePublishUnconfirmed,
   agentTypePublishSize, readAgentTypePublish, type AgentTypePublishRequest,
 } from "./agent-type-publish";
@@ -1289,7 +1289,7 @@ export function requestPublishAgentTypes(conn: PairConnection, request: AgentTyp
     malformed: "Malformed agent type publish reply",
   }), {
     setTimer, onProgress, timeoutAfterBodyReceived: true,
-    replyProgress: { byte: AGENT_TYPE_PUBLISH_PROGRESS_BYTE, maxCount: request[1].length, intervalMs: AGENT_TYPE_PUBLISH_PROGRESS_INTERVAL_MS },
+    replyProgress: { byte: AGENT_TYPE_PUBLISH_PROGRESS_BYTE, maxCount: request[1].length, idleTimeoutMs: AGENT_TYPE_PUBLISH_REPLY_IDLE_MS },
     timeout: [AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS, new Error("Agent type publish acknowledgement timed out")],
     unknownAfterFin: cause => new AgentTypePublishUnconfirmed(`outcome unknown — check ${machine}`, { cause }),
   });
@@ -1465,7 +1465,7 @@ interface ClientOptions extends OutgoingTransfer {
    */
   timeoutAfterBodyReceived?: boolean;
   /** Optional rate-limited progress prefix before the final reply or body receipt. */
-  replyProgress?: { byte: number; maxCount: number; intervalMs: number };
+  replyProgress?: { byte: number; maxCount: number; idleTimeoutMs: number };
   /**
    * Asked once `timeout` has fired and this exchange's stream could not be torn
    * down within the grace. True leaves the connection open instead of closing
@@ -1525,9 +1525,7 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
   let attemptedFin = false;
   let sendDone = false;
   let cancelIdle: (() => void) | undefined;
-  // The receiver may coalesce progress within its reporting interval. Let
-  // its own per-read idle deadline expire first if the body really stalls.
-  const replyIdleMs = IDLE_TIMEOUT_MS + (replyProgress?.intervalMs ?? 0);
+  const replyIdleMs = replyProgress?.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
   const renewReplyIdle = () => {
     if (!sendDone || typeof decode !== "function") return; // framed readers time each read with waitForIO
     cancelIdle?.();

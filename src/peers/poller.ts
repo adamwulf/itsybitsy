@@ -84,8 +84,8 @@ import {
 import type { PairConnection } from "./pairing";
 import { shortPeerId, type Peer } from "./store";
 import { IrohError } from "./iroh";
-import { TRANSFER_PROGRESS_WINDOW_MS, type TransferActivity } from "./transfer-activity";
-import { AGENT_TYPE_PUBLISH_OP, type AgentTypePublishRequest } from "./agent-type-publish";
+import type { TransferActivity } from "./transfer-activity";
+import { AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_REPLY_IDLE_MS, type AgentTypePublishRequest } from "./agent-type-publish";
 
 export const PEER_POLL_INTERVAL_MS = 5_000;
 // The agents poll's deadline lives with the request in peer-link.ts.
@@ -295,7 +295,7 @@ export class PeerPoller {
       const status = link?.connected ? "offline" : peerLinkStatus(link);
       throw new Error(`Publish was not attempted because the peer is ${status}`);
     }
-    await transfers.track({ peerId, peerName: name, op: AGENT_TYPE_PUBLISH_OP, direction: "to", bytes: request[1].length },
+    await transfers.track({ peerId, peerName: name, op: AGENT_TYPE_PUBLISH_OP, direction: "to", bytes: request[1].length, progressWindowMs: AGENT_TYPE_PUBLISH_REPLY_IDLE_MS },
       progress => requestPublishAgentTypes(conn, request, name, this.deps.setTimer, progress));
   }
 
@@ -323,8 +323,7 @@ export class PeerPoller {
         logged = true;
         const name = this.links.get(peerId)?.name ?? "peer";
         // What `transferProgressing` tests, so the line states that and no more.
-        const window = `${TRANSFER_PROGRESS_WINDOW_MS / 1000} s`;
-        this.deps.log(`peer link: ${name} (${shortPeerId(peerId)}): ${what} timed out within ${window} of a transfer with this peer moving bytes; keeping the connection`);
+        this.deps.log(`peer link: ${name} (${shortPeerId(peerId)}): ${what} timed out while a transfer with this peer had recent progress; keeping the connection`);
       }
       return keep;
     };

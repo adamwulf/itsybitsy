@@ -2439,7 +2439,7 @@ test("defaultPeerServiceDeps gives message sends and remote starts one attachmen
 });
 
 describe("PeerService keeps the link while a transfer moves bytes", () => {
-  const kept = `peer link: Laptop C (${ID_REMOTE.slice(0, 10)}): agents poll timed out within 60 s of a transfer with this peer moving bytes; keeping the connection`;
+  const kept = `peer link: Laptop C (${ID_REMOTE.slice(0, 10)}): agents poll timed out while a transfer with this peer had recent progress; keeping the connection`;
 
   /**
    * A service whose poller dials ID_REMOTE over a memory link whose far end the
@@ -2476,13 +2476,16 @@ describe("PeerService keeps the link while a transfer moves bytes", () => {
     return { ...rig, far: far!, stallPoll };
   }
 
-  test("an agent type publish waiting for its receipt keeps a stalled poll's connection", async () => {
+  test("an agent type publish keeps a stalled poll during the extended receipt progress window", async () => {
     const files = [{ name: "worker.md", content: "Instructions\n" }];
-    const { service, far, logs, stallPoll } = await connectedService({ readAgentTypeFiles: async () => files });
+    const { service, far, clock, logs, stallPoll } = await connectedService({ readAgentTypeFiles: async () => files });
     try {
       const publishing = service.publishAgentTypes();
       const request = await far.acceptBi();
       await request.readToEnd(4096);
+      await Bun.sleep(0);
+      // The stalled poll's keep decision will come 65.75 s after the last write.
+      clock.jump(30_000);
       await stallPoll();
       expect(logs).toContain(kept);
       expect(far.closeInfo()).toBeNull();

@@ -589,7 +589,7 @@ function parseAgentOperation(raw: unknown): AgentOperation | undefined {
 /**
  * Read meta.transient.json for an agent. Returns null if missing or malformed.
  */
-export async function readAgentTransient(agentDir: string, pinned = false): Promise<TransientState | null> {
+export async function readAgentTransient(agentDir: string, pinned = false, requireValid = false): Promise<TransientState | null> {
   const path = join(agentDir, "meta.transient.json");
   try {
     const file = Bun.file(path);
@@ -604,8 +604,11 @@ export async function readAgentTransient(agentDir: string, pinned = false): Prom
       typeof data.updated_at_ms !== "number" ||
       typeof data.watchdog_pid !== "number"
     ) {
+      if (requireValid) throw new Error("Malformed agent transient state");
       return null;
     }
+    const operation = parseAgentOperation(data.operation);
+    if (requireValid && data.operation != null && !operation) throw new Error("Malformed agent operation marker");
     return {
       tmux_compacting: data.tmux_compacting,
       tmux_rate_limited: data.tmux_rate_limited,
@@ -630,9 +633,10 @@ export async function readAgentTransient(agentDir: string, pinned = false): Prom
         : null,
       // Field added later — absent on older files; a malformed value is
       // ignored (treated as absent) rather than rejecting the whole read.
-      operation: parseAgentOperation(data.operation) ?? null,
+      operation: operation ?? null,
     };
-  } catch {
+  } catch (err) {
+    if (requireValid && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
     return null;
   }
 }
@@ -1099,9 +1103,9 @@ async function reclaimStaleLifecycleLock(lockPath: string): Promise<boolean> {
 export async function acquireAgentLifecycleLock(
   agentDir: string,
   waitMs = 2_000,
-  lockBase = agentDir,
+  lockBase?: string,
 ): Promise<AgentLifecycleLock | null> {
-  const lockPath = `${lockBase}.lifecycle.lock`;
+  const lockPath = `${lockBase ?? agentDir}.lifecycle.lock`;
   const deadline = Date.now() + Math.max(0, waitMs);
   const token = randomUUID();
 
@@ -1141,7 +1145,7 @@ export async function acquireAgentLifecycleLock(
       // Crash recovery for a lock whose owner is affirmatively gone. The steal
       // is serialized per stale generation so two contenders can never both
       // remove it — see reclaimStaleLifecycleLock.
-      if (await reclaimStaleLifecycleLock(lockPath)) continue;
+      if (lockBase === undefined && await reclaimStaleLifecycleLock(lockPath)) continue;
 
       if (Date.now() >= deadline) return null;
       await Bun.sleep(LIFECYCLE_LOCK_RETRY_MS);
@@ -1233,7 +1237,7 @@ export async function updateAgentTransient(
 
 export type ClaimAgentOperationResult =
   | { ok: true }
-  | { ok: false; reason: "busy" | "missing"; operation?: AgentOperation };
+  | { ok: false; reason: "busy" | "missing" | "unverified-operation"; operation?: AgentOperation };
 
 /**
  * Atomically inspect and claim the lifecycle-operation marker under the same
@@ -1252,11 +1256,16 @@ export async function claimAgentOperation(
   const lock = await acquireAgentLifecycleLock(agentDir, undefined, lockBase);
   if (!lock) return { ok: false, reason: "busy" };
   try {
-    const current = await readAgentTransient(agentDir, lockBase !== undefined);
+    const pinned = lockBase !== undefined;
+    let current: TransientState | null;
+    try { current = await readAgentTransient(agentDir, pinned, pinned); }
+    catch { return { ok: false, reason: "unverified-operation" }; }
     const op = current?.operation;
-    if (op && op.pid > 0 && isPidAliveCtx.fn(op.pid)) {
-      const tooOld = nowMsCtx.fn() - op.started_at_ms > OP_STUCK_TIMEOUT_MS;
-      if (!tooOld) return { ok: false, reason: "busy", operation: op };
+    if (op && nowMsCtx.fn() - op.started_at_ms <= OP_STUCK_TIMEOUT_MS) {
+      // The target owns this marker. A broker can respect its exclusion
+      // window without probing or exposing the claimed host PID.
+      if (pinned) return { ok: false, reason: "unverified-operation" };
+      if (op.pid > 0 && isPidAliveCtx.fn(op.pid)) return { ok: false, reason: "busy", operation: op };
     }
     const next: AgentOperation = {
       kind,

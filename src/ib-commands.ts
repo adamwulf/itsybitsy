@@ -308,6 +308,9 @@ async function acquireAgentOperation(
 ): Promise<AcquireOpResult> {
   const claim = await claimAgentOperation(agentDir, kind, lockBase);
   if (!claim.ok) {
+    if (claim.reason === "unverified-operation") {
+      return { ok: false, stderr: "Agent has an operation marker the watchdog cannot verify. Retry later or check from an operator terminal." };
+    }
     if (claim.reason === "missing") {
       return {
         ok: false,

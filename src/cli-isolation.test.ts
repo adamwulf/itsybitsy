@@ -1029,6 +1029,7 @@ describe("CLI routing cannot reach a live agent", () => {
       ]),
       ["write-proxy-pid", SELF, "1234", "4321"], ["write-pid", SELF, "1234"],
       ["look", PEER], ["info", PEER], ["diff", PEER], ["status", PEER],
+      ["diff", "--stat"], ["status"],
       ["send", PEER, "x"], ["send", "@system", "x"], ["send", "@coordinator", "x"],
       ["nickname", PEER], ["nickname", PEER, "nick"],
       ["retire", PEER], ["rehire", PEER], ["nuke", PEER], ["merge-check", PEER], ["merge", PEER],

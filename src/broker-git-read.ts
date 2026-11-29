@@ -1,8 +1,9 @@
 import { constants } from "node:fs";
-import { copyFile, mkdir, mkdtemp, opendir, realpath, rm } from "node:fs/promises";
+import { copyFile, lstat, mkdir, open, opendir, realpath, rm, stat } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import { sealDir } from "./agent-seal";
 import type { Agent } from "./agents";
+import { flock, LOCK_EX, LOCK_NB } from "./file-lock";
 import { diffAgent, diffStatusSpawnCtx, mergeCheckAgent, statusAgent, type DiffStatusRunner, type IbCommandResult } from "./ib-commands";
 import { runBoundedGitRead, type BoundedGit } from "./peers/agent-reads";
 import { pinnedPath, readBoundedRegularFile, withPinnedDirectory, withPinnedRegularFile } from "./pinned-directory";
@@ -15,7 +16,8 @@ type GitInspection = { op: "diff"; stat: boolean } | { op: "status" | "merge-che
 
 const MAX_GIT_BYTES = 4 * 1024 * 1024;
 const MAX_OBJECT_FILES = 25_000;
-const MAX_COPIED_BYTES = 512 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024;
+const MAX_GENERATED_BYTES = 64 * 1024 * 1024;
 const GIT_DEADLINE_MS = 15_000;
 const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const REF_COMPONENT = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/;
@@ -37,9 +39,23 @@ function optionalGitFile(path: string, limit: number): Promise<string | undefine
   });
 }
 
-async function resolveGitDirectories(repo: string, worktree: string, gitPointer: string) {
+async function resolveGitDirectories(repo: string, worktree: string, gitPointer: string, registered: readonly string[]) {
   const pointer = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(gitPointer)?.[1];
-  const common = join(repo, ".git");
+  let common = join(repo, ".git");
+  if ((await lstat(common)).isFile()) {
+    // A linked registered parent can only borrow Git storage from another
+    // physical registered checkout, and the admin record must point back.
+    const parentPointer = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(await readGitFile(common, 4096))?.[1];
+    const parentAdmin = parentPointer && resolve(repo, parentPointer);
+    const parentCommon = parentAdmin && registered.map(path => join(path, ".git"))
+      .find(path => dirname(parentAdmin) === join(path, "worktrees"));
+    if (!parentAdmin || !parentCommon ||
+        resolve(parentAdmin, (await readGitFile(join(parentAdmin, "gitdir"), 4096)).trim()) !== common ||
+        resolve(parentAdmin, (await readGitFile(join(parentAdmin, "commondir"), 4096)).trim()) !== parentCommon) {
+      throw new Error("Registered parent Gitfile does not have a verified common directory in a registered checkout");
+    }
+    common = parentCommon;
+  }
   const gitDir = pointer && resolve(worktree, pointer);
   if (!gitDir || dirname(gitDir) !== join(common, "worktrees")) throw new Error("Checkout has no verified Git worktree pointer");
   const backlink = (await readGitFile(join(gitDir, "gitdir"), 4096)).trim();
@@ -50,12 +66,59 @@ async function resolveGitDirectories(repo: string, worktree: string, gitPointer:
   return { gitDir, common };
 }
 
+async function withGitReadScratch<T>(use: (scratch: string, lease: number) => Promise<T>): Promise<T> {
+  const root = sealDir();
+  await withPinnedDirectory(root, true, async () => {});
+  const physical = await realpath(root);
+  return withPinnedRegularFile(join(physical, "git-inspection.lock"), async lease => {
+    if (flock(lease.fd, LOCK_EX | LOCK_NB) !== 0) throw new Error("Watchdog Git inspection is busy; retry after the current inspection finishes");
+    const scratch = join(physical, "git-inspection");
+    // Every Git child also holds this open file description. An abandoned
+    // directory can be removed only after its watchdog and children are gone.
+    await rm(scratch, { recursive: true, force: true });
+    await mkdir(scratch, { mode: 0o700 });
+    try { return await use(scratch, lease.fd); }
+    finally { await rm(scratch, { recursive: true, force: true }); }
+  }, true);
+}
+
+async function snapshotFile(path: string, target: string, signal: AbortSignal, reserve: (size: number) => void, limit = MAX_SNAPSHOT_BYTES) {
+  await withPinnedRegularFile(path, async (file, info) => {
+    signal.throwIfAborted();
+    const size = Number(info.size);
+    if (size > limit) throw new Error("Git snapshot file exceeds the input limit");
+    reserve(size);
+    try {
+      await copyFile(await pinnedPath(file), target, constants.COPYFILE_FICLONE_FORCE | constants.COPYFILE_EXCL);
+      if ((await stat(target)).size !== size) throw new Error("Git snapshot source changed during cloning");
+      return;
+    } catch (err) {
+      if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EINVAL"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
+    }
+    const output = await open(target, "wx", 0o600);
+    try {
+      const bytes = Buffer.allocUnsafe(Math.min(size, 1024 * 1024));
+      let copied = 0;
+      while (copied < size) {
+        signal.throwIfAborted();
+        const { bytesRead } = await file.read(bytes, 0, Math.min(bytes.length, size - copied), copied);
+        if (!bytesRead) throw new Error("Git snapshot source changed during copying");
+        await output.writeFile(bytes.subarray(0, bytesRead));
+        copied += bytesRead;
+      }
+    } finally { await output.close(); }
+  }).catch(err => {
+    if (err instanceof Error && err.message === "Expected the same single-link regular file") {
+      throw new Error("Git snapshot cannot use hard-linked or changed input files");
+    }
+    throw err;
+  });
+}
+
 /** Isolate object reads from alternates, arbitrary Git configuration and
- * live repository writes. Use CoW snapshots where the platform supports
- * them, otherwise charge the copy to the operation's byte budget. */
-async function snapshotObjects(source: string, target: string, signal: AbortSignal) {
+ * live repository writes. Logical bytes count even for copy-on-write files. */
+async function snapshotObjects(source: string, target: string, signal: AbortSignal, reserve: (size: number) => void) {
   let files = 0;
-  let copied = 0;
   await mkdir(target);
   await withPinnedDirectory(source, false, async root => {
     for await (const group of await opendir(root)) {
@@ -70,18 +133,7 @@ async function snapshotObjects(source: string, target: string, signal: AbortSign
           signal.throwIfAborted();
           if (++files > MAX_OBJECT_FILES) throw new Error("Git object snapshot exceeds the entry limit");
           if (!(pack ? /^pack-[a-f0-9]{40,64}\.(?:pack|idx|rev)$/.test(object.name) : /^[a-f0-9]{38,62}$/.test(object.name))) continue;
-          const path = join(dir, object.name);
-          const destFile = join(dest, object.name);
-          await withPinnedRegularFile(path, async (file, info) => {
-            const fdPath = await pinnedPath(file);
-            try { await copyFile(fdPath, destFile, constants.COPYFILE_FICLONE_FORCE | constants.COPYFILE_EXCL); }
-            catch (err) {
-              if (!["ENOSYS", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "EINVAL"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
-              copied += Number(info.size);
-              if (copied > MAX_COPIED_BYTES) throw new Error("Git object snapshot exceeds the copy budget");
-              await copyFile(fdPath, destFile, constants.COPYFILE_EXCL);
-            }
-          });
+          await snapshotFile(join(dir, object.name), join(dest, object.name), signal, reserve);
         }
       });
     }
@@ -127,9 +179,44 @@ function privateGitEnv(scratch: string): NodeJS.ProcessEnv {
 }
 
 async function safeGitRunner(runner: BoundedGit, args: string[], env: NodeJS.ProcessEnv) {
-  const result = await runner.runBounded(["git", "--no-pager", ...args], env);
+  // The fixed merge-tree launcher adds a per-file OS limit while the parent
+  // watches total generated storage. Arguments are the internal Git argv.
+  const command = args[0] === "merge-tree"
+    ? ["/bin/sh", "-c", 'ulimit -f 16384 || exit 1; exec git --no-pager "$@"', "git", ...args]
+    : ["git", "--no-pager", ...args];
+  const result = await runner.runBounded(command, env);
   if (result.cut || result.halted) throw new Error("Git inspection output exceeds its read limit");
   return result;
+}
+
+async function inspectObjectSizes(runner: BoundedGit, env: NodeJS.ProcessEnv) {
+  const result = await safeGitRunner(runner, ["cat-file", "--batch-check=%(objectsize)", "--batch-all-objects", "--unordered"], env);
+  if (result.exitCode !== 0) throw new Error(result.stderr || "Git object sizes could not be verified");
+  let bytes = 0, count = 0;
+  for (const line of result.stdout.split("\n")) {
+    if (!line) continue;
+    if (!/^\d+$/.test(line)) throw new Error("Invalid object size in the Git snapshot");
+    bytes += Number(line);
+    if (++count > MAX_OBJECT_FILES || bytes > MAX_SNAPSHOT_BYTES) throw new Error("Expanded Git objects exceed the input limit");
+  }
+}
+
+async function checkGeneratedObjects(root: string, signal: AbortSignal) {
+  let bytes = 0, entries = 0;
+  for await (const group of await opendir(root)) {
+    signal.throwIfAborted();
+    if (!group.isDirectory()) continue;
+    const directory = join(root, group.name);
+    for await (const entry of await opendir(directory)) {
+      signal.throwIfAborted();
+      const info = await lstat(join(directory, entry.name)).catch(err => {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw err;
+      });
+      bytes += info?.size ?? 0;
+      if (++entries > MAX_OBJECT_FILES || bytes > MAX_GENERATED_BYTES) throw new Error("Git merge preflight exceeds the scratch object limit");
+    }
+  }
 }
 
 async function configureScratch(scratch: string, common: string, gitDir: string, env: NodeJS.ProcessEnv,
@@ -146,6 +233,7 @@ async function configureScratch(scratch: string, common: string, gitDir: string,
     for (const record of parsed.stdout.split("\0")) {
       const [key = "", value] = record.split("\n", 2);
       if (/^(?:include[.A-Z]|extensions\.refstorage|core\.sparsecheckout)/i.test(key) ||
+          key === "core.attributesfile" || (mode !== "diff" && key === "core.excludesfile") ||
           (mode !== "diff" && /^filter\..+\.(?:clean|smudge|process)$/.test(key)) ||
           (mode === "merge-check" && /^merge\./.test(key))) {
         throw new Error(`Git configuration '${key.slice(0, 128)}' cannot be reproduced safely by the watchdog`);
@@ -168,38 +256,60 @@ async function configureScratch(scratch: string, common: string, gitDir: string,
 
 /** Reuse the normal formatters, while only a private Git repository ever
  * loads configuration, discovers refs or writes objects and index files. */
-export async function brokerGitInspection(agent: Agent, request: GitInspection, signal?: AbortSignal): Promise<IbCommandResult> {
+export async function brokerGitInspection(agent: Agent, request: GitInspection, signal?: AbortSignal,
+  registered: readonly string[] = [agent.repoPath]): Promise<IbCommandResult> {
   const agentDir = brokerAgentDirectory(agent);
   if (!agentDir || !agent.meta.worktree) return brokerFail(`Agent '${agent.id}' has no worktree`);
   const worktree = join(agentDir, "repo");
   const deadline = AbortSignal.timeout(GIT_DEADLINE_MS);
   const lifetime = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const stopped = Promise.withResolvers<never>();
+  const stop = () => stopped.reject(deadline.aborted ? new Error("Git inspection timed out") : lifetime.reason);
   try {
-    return await withPinnedDirectory(worktree, false, async (pinned, handle) => {
+    lifetime.throwIfAborted();
+    lifetime.addEventListener("abort", stop, { once: true });
+    const operation = withGitReadScratch((scratch, lease) => withPinnedDirectory(worktree, false, async (pinned, handle) => {
+      lifetime.throwIfAborted();
       const { text } = await readBoundedRegularFile(join(pinned, ".git"), 4096);
-      const { common, gitDir } = await resolveGitDirectories(agent.repoPath, worktree, text);
+      const { common, gitDir } = await resolveGitDirectories(agent.repoPath, worktree, text, registered);
       if (await optionalGitFile(join(common, "objects", "info", "alternates"), 4096)) throw new Error("Alternate Git object storage is unavailable to the watchdog");
-      await withPinnedDirectory(sealDir(), true, async () => {});
-      const scratch = await mkdtemp(join(await realpath(sealDir()), "git-read-"));
       const stableWorktree = process.platform === "darwin" ? pinned : `/proc/${process.pid}/fd/${handle.fd}`;
       const env = privateGitEnv(scratch);
-      const spawn: SpawnFn = (cmd, opts) => diffStatusSpawnCtx.runner(cmd, { ...opts, stdout: "pipe", stderr: "pipe", cwd: stableWorktree });
+      const spawn: SpawnFn = (cmd, opts) => diffStatusSpawnCtx.runner(cmd, { ...opts, stdout: "pipe", stderr: "pipe", cwd: stableWorktree,
+        stdio: ["ignore", "pipe", "pipe", lease] });
+      const generated = join(scratch, "generated");
+      const exceeded = new AbortController();
+      const stopGit = AbortSignal.any([lifetime, exceeded.signal]);
       let preparation: Promise<void> | undefined;
+      let inspection: Promise<IbCommandResult> | undefined;
       try {
-        return await runBoundedGitRead({ maxBytes: MAX_GIT_BYTES, deadlineMs: GIT_DEADLINE_MS }, spawn, lifetime,
+        return await runBoundedGitRead({ maxBytes: MAX_GIT_BYTES, deadlineMs: GIT_DEADLINE_MS }, spawn, stopGit,
           () => new Error("Git inspection timed out"), async runner => {
             const prepare = async () => {
+              let snapshotBytes = 0;
+              const reserve = (size: number) => {
+                snapshotBytes += size;
+                if (snapshotBytes > MAX_SNAPSHOT_BYTES) throw new Error("Git snapshot exceeds the total input limit");
+              };
               await configureScratch(scratch, common, gitDir, env, runner, request.op);
-              await snapshotObjects(join(common, "objects"), join(scratch, "objects"), lifetime);
+              for (const name of ["attributes", "exclude"]) {
+                stopGit.throwIfAborted();
+                const file = await optionalGitFile(join(common, "info", name), 256 * 1024);
+                if (file === undefined) continue;
+                reserve(Buffer.byteLength(file));
+                await Bun.write(join(scratch, "info", name), file);
+              }
+              await snapshotObjects(join(common, "objects"), join(scratch, "objects"), stopGit, reserve);
               await mkdir(join(scratch, "refs", "heads"), { recursive: true });
               await snapshotReferences(agent, common, gitDir, scratch);
+              await inspectObjectSizes(runner, env);
               if (request.op !== "diff") {
-                await withPinnedDirectory(gitDir, false, dir => withPinnedRegularFile(join(dir, "index"), async (file, info) => {
-                  if (info.size > 128n * 1024n * 1024n) throw new Error("Git index exceeds the read limit");
-                  await copyFile(await pinnedPath(file), join(scratch, "index"), constants.COPYFILE_EXCL);
-                }));
+                await withPinnedDirectory(gitDir, false, dir => snapshotFile(join(dir, "index"), join(scratch, "index"), stopGit, reserve, 64 * 1024 * 1024));
                 const indexed = await safeGitRunner(runner, ["ls-files", "--stage"], env);
-                if (indexed.exitCode !== 0) throw new Error(indexed.stderr || "Git index could not be read");
+                if (indexed.exitCode !== 0) {
+                  if (/sharedindex\.[a-f0-9]+/.test(indexed.stderr)) throw new Error("Split Git indexes are unavailable to the watchdog");
+                  throw new Error(indexed.stderr || "Git index could not be read");
+                }
                 if (/^160000 /m.test(indexed.stdout)) throw new Error("Submodule status cannot be inspected safely by the watchdog");
               }
             };
@@ -212,29 +322,50 @@ export async function brokerGitInspection(agent: Agent, request: GitInspection, 
                 throw new Error("Unsupported Git inspection operation");
               }
               await (preparation ??= prepare());
-              lifetime.throwIfAborted();
+              stopGit.throwIfAborted();
               const args = cmd.slice(3);
               if (args[0] === "status") args.splice(1, 0, "--ignore-submodules=all");
               if (args[0] === "diff") args.splice(1, 0, "--submodule=short");
+              if (args[0] === "merge-tree") {
+                await mkdir(generated, { recursive: true });
+                let running = true;
+                const monitor = (async () => {
+                  while (running) {
+                    await checkGeneratedObjects(generated, stopGit);
+                    if (running) await Bun.sleep(100);
+                  }
+                })().catch(err => { if (running) exceeded.abort(err); });
+                try {
+                  const result = await safeGitRunner(runner, args, {
+                    ...env, GIT_OBJECT_DIRECTORY: generated, GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(join(scratch, "objects")),
+                  });
+                  await checkGeneratedObjects(generated, stopGit);
+                  return result;
+                } finally { running = false; await monitor; }
+              }
               const result = await safeGitRunner(runner, args, env);
               if (args[0] === "status" && result.exitCode !== 0) throw new Error(result.stderr || "Git status could not read the checkout");
               return result;
             };
-            if (request.op === "diff") return diffAgent(agent, { run, builtinDiff: true, stat: request.stat });
-            if (request.op === "status") return statusAgent(agent, { run, builtinDiff: true });
-            return withPinnedDirectory(dirname(agentDir), false, parent =>
-              withPinnedDirectory(agentDir, false, directory => mergeCheckAgent(agent, {
-                run, operationFiles: { directory, lockBase: join(parent, basename(agentDir)) },
-              })));
+            inspection = request.op === "diff" ? diffAgent(agent, { run, builtinDiff: true, stat: request.stat })
+              : request.op === "status" ? statusAgent(agent, { run, builtinDiff: true })
+              : withPinnedDirectory(dirname(agentDir), false, parent =>
+                withPinnedDirectory(agentDir, false, directory => mergeCheckAgent(agent, {
+                  run, operationFiles: { directory, lockBase: join(parent, basename(agentDir)) },
+                })));
+            return inspection;
           });
       } finally {
-        // A timed-out Git runner may still be waiting on one in-progress
-        // filesystem copy. Let it settle before removing its private sink.
+        // The reply can time out independently. Keep the exclusive lease
+        // through one last in-progress copy and cleanup of its destination.
         await preparation?.catch(() => {});
-        await rm(scratch, { recursive: true, force: true });
+        await inspection?.catch(() => {});
       }
-    });
+    }));
+    return await Promise.race([operation, stopped.promise]);
   } catch (err) {
     return brokerFail(`Error: could not safely run 'ib ${request.op}' for '${agent.id}': ${err instanceof Error ? err.message : String(err)}. Retry from an operator terminal if necessary.`);
+  } finally {
+    lifetime.removeEventListener("abort", stop);
   }
 }

@@ -47,9 +47,9 @@ function cleanAgentDisplay(agent: Agent, promptLimit: number): Agent {
 export type ReadCommandOptions =
   | { op: "info"; target: string }
   | { op: "nickname"; target: string }
-  | { op: "status"; target: string }
+  | { op: "status"; target?: string }
   | { op: "merge-check"; target: string }
-  | { op: "diff"; target: string; stat: boolean }
+  | { op: "diff"; target?: string; stat: boolean }
   | { op: "tree"; verbose: boolean; width: number }
   | { op: "questions"; all: boolean }
   | { op: "roster"; team: string }
@@ -71,9 +71,9 @@ function validOptions(options: ReadCommandOptions): boolean {
   switch (options.op) {
     case "info":
     case "nickname":
-    case "merge-check":
-    case "status": return validBrokerAddress(options.target);
-    case "diff": return validBrokerAddress(options.target) && typeof options.stat === "boolean";
+    case "merge-check": return validBrokerAddress(options.target);
+    case "status": return options.target === undefined || validBrokerAddress(options.target);
+    case "diff": return (options.target === undefined || validBrokerAddress(options.target)) && typeof options.stat === "boolean";
     case "tree": return typeof options.verbose === "boolean" && Number.isInteger(options.width) && options.width >= 1 && options.width <= 1000;
     case "questions": return typeof options.all === "boolean";
     case "roster": return typeof options.team === "string" && options.team.length <= 65 && isValidTeamName(normalizeTeamName(options.team));
@@ -188,11 +188,17 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
     const selected = await withReadBrokerLookup(deps.transferSignal, async signal => {
       const context = await verifyReadBrokerContext(ctx, op, deps, signal);
       if (!context.ok) return context.result;
+      if (request.target === undefined) {
+        const own = context.repos.find(repo => repo.path === context.repoPath)!;
+        const { agents } = await context.readTargets([{ path: own.path, name: repoDisplayName(own), registryName: own.name }]);
+        const agent = agents.find(record => record.storageDir === context.agentDir && record.id === ctx.agentId);
+        return agent ? { agent, roots: context.repos.map(repo => repo.path) } : brokerFail("Error: cannot resolve the requesting agent's checkout");
+      }
       const { agent, error } = await resolveReadBrokerTarget(context, request.target);
-      return agent ?? brokerFail(error ?? `Agent not found: ${request.target}`);
+      return agent ? { agent, roots: context.repos.map(repo => repo.path) } : brokerFail(error ?? `Agent not found: ${request.target}`);
     });
-    if (!("meta" in selected)) return selected;
-    const result = await brokerGitInspection(selected, request, deps.transferSignal);
+    if (!("agent" in selected)) return selected;
+    const result = await brokerGitInspection(selected.agent, request, deps.transferSignal, selected.roots);
     const stdout = cleanBrokerOutput(result.stdout);
     const stderr = cleanBrokerOutput(result.stderr);
     return Buffer.byteLength(stdout) <= MAX_STDOUT_BYTES ? { ...result, stdout, stderr }

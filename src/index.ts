@@ -1665,20 +1665,12 @@ export async function main() {
     case "diff": {
       const statOnly = args.includes("--stat");
       const diffArgs = args.slice(1).filter((a) => a !== "--stat");
-      let diffAgentId: string | undefined = diffArgs[0];
+      const explicit = diffArgs[0];
+      const diffAgentId = explicit ?? process.cwd().match(runtimeNames.AGENT_CWD_PATTERN)?.[1];
       if (diffAgentId) {
         const { routeReadThroughWatchdog } = await import("./read-broker");
-        const routed = await routeReadThroughWatchdog({ op: "diff", target: diffAgentId, stat: statOnly });
+        const routed = await routeReadThroughWatchdog({ op: "diff", target: explicit, stat: statOnly });
         if (routed) await printAndExit(routed);
-      }
-
-      // Auto-detect agent ID from CWD if not provided
-      if (!diffAgentId) {
-        const cwd = process.cwd();
-        const worktreeMatch = cwd.match(runtimeNames.AGENT_CWD_PATTERN);
-        if (worktreeMatch) {
-          diffAgentId = worktreeMatch[1];
-        }
       }
 
       if (diffAgentId) {
@@ -1693,20 +1685,12 @@ export async function main() {
       break;
     }
     case "status": {
-      let statusAgentId: string | undefined = args[1];
+      const explicit = args[1];
+      const statusAgentId = explicit ?? process.cwd().match(runtimeNames.AGENT_CWD_PATTERN)?.[1];
       if (statusAgentId) {
         const { routeReadThroughWatchdog } = await import("./read-broker");
-        const routed = await routeReadThroughWatchdog({ op: "status", target: statusAgentId });
+        const routed = await routeReadThroughWatchdog({ op: "status", target: explicit });
         if (routed) await printAndExit(routed);
-      }
-
-      // Auto-detect agent ID from CWD if not provided
-      if (!statusAgentId) {
-        const cwd = process.cwd();
-        const worktreeMatch = cwd.match(runtimeNames.AGENT_CWD_PATTERN);
-        if (worktreeMatch) {
-          statusAgentId = worktreeMatch[1];
-        }
       }
 
       const agent = await requireAgent(statusAgentId, await listRepos());

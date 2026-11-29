@@ -16317,6 +16317,16 @@ describe("spawned_by Case 2 coordinator auto-detect", () => {
     expect(meta.spawned_by).toBeNull();
   });
 
+  test("verified primary Claude in a coordinator repo owns its top-level spawn", async () => {
+    process.env.CLAUDE_SESSION_ID = "primary-session";
+    setNewAgentSpawnRunner(mockSpawnRunner());
+    const result = await newAgent(tempDir, "do work", { name: "primary-child", _cwd: tempDir, _trustedCaller: null });
+    expect(result.ok).toBe(true);
+    const meta = await Bun.file(join(agentsDir, "primary-child", "meta.json")).json();
+    expect(meta.spawned_by).toBeNull();
+    expect(meta.manager).toBeNull();
+  });
+
   test("Case 2B fires when CLAUDE_SESSION_ID is set and CWD is repo root with coordinator (uses @<coordinator-id> sentinel)", async () => {
     process.env.CLAUDE_SESSION_ID = "fake-session-id-12345";
     setNewAgentSpawnRunner(mockSpawnRunner());

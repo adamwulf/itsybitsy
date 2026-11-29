@@ -27,6 +27,7 @@ import type { RemoteAgent } from "./peers/peer-link";
 import { nestByManager, treeConnectors, type BareLoneRoot } from "./tui/agent-forest";
 import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
 import { isValidPeerSenderIdSegment } from "./validation";
+import { isCurrentAckOwner, type AckOwner } from "./ack-ownership";
 
 /** States that can be written to meta.json */
 export type MetaState = "creating" | "running" | "waiting" | "complete" | "stopped";
@@ -462,36 +463,32 @@ export async function writeAgentState(agentDir: string, state: MetaState): Promi
 }
 
 /**
- * A manager's acknowledgement of a direct child's current waiting or complete
+ * A manager's or spawner's acknowledgement of a child's current waiting or complete
  * episode, written by `ib ack` to the child's meta.json as `ack` (SPEC §8.5.2).
  * While it is current, the Stop hook and the watchdog send no automatic
  * notices about that episode to the manager.
  */
-export interface AgentAck {
+export interface AgentAck extends AckOwner {
   /** The stored state the ack covers. */
   state: "waiting" | "complete";
-  /** The manager that acknowledged. */
-  by: string;
   /** Epoch seconds when `ib ack` wrote it. */
   at: number;
 }
 
 /**
  * Return the ack in a parsed meta.json when it is current, else null. An ack
- * is current only while it names the stored `state` and the current
- * `manager`: a state change drops it (writeAgentState), and a reassigned child
- * no longer carries its old manager's ack.
+ * is current only while its state and recorded ownership still match.
  */
 export function currentAck(meta: unknown): AgentAck | null {
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
   const record = meta as Record<string, unknown>;
   const ack = record.ack;
   if (!ack || typeof ack !== "object" || Array.isArray(ack)) return null;
-  const { state, by, at } = ack as Record<string, unknown>;
+  const { state, by, at, spawner_repo } = ack as Record<string, unknown>;
   if (state !== "waiting" && state !== "complete") return null;
   if (state !== record.state) return null;
-  if (typeof by !== "string" || by === "" || by !== record.manager) return null;
-  return { state, by, at: typeof at === "number" ? at : 0 };
+  if (typeof by !== "string" || !by || !isCurrentAckOwner(record, by, spawner_repo)) return null;
+  return { state, by, at: typeof at === "number" ? at : 0, ...(typeof spawner_repo === "string" && { spawner_repo }) };
 }
 
 /**

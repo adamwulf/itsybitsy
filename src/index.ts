@@ -594,15 +594,12 @@ const COMMAND_HELP: Record<string, string> = {
     "  command: it acknowledges a sub-agent.)",
   ack:
     "Usage: ib ack [agent-id]\n" +
-    "  Run by a manager on its own direct sub-agent that is waiting or complete.\n" +
-    "  Omit agent-id to acknowledge all such direct sub-agents in its repository;\n" +
-    "  sub-agents in other states are skipped.\n" +
-    "  Stops the automatic 'waiting' / 'completed' notices about that state and\n" +
-    "  keeps the sub-agent open (unmerged) for human review. The sub-agent's state,\n" +
-    "  session and worktree are not changed. Any change of its state ends the\n" +
-    "  acknowledgement, and notices start again. A manager with an acknowledged\n" +
-    "  sub-agent still open cannot complete: stay WAITING. Running it again for the\n" +
-    "  same state does nothing.",
+    "  Acknowledge a waiting or complete agent you manage or spawned. Primary\n" +
+    "  Claude and human shells can acknowledge their top-level agents.\n" +
+    "  Omit agent-id to acknowledge eligible agents in your repository. From\n" +
+    "  @system, this covers its own spawns across all registered repositories.\n" +
+    "  Acknowledgement silences automatic notices for the current state and\n" +
+    "  keeps the agent open for human review. Notices resume when its state changes.",
   ask:
     'Usage: ib ask [--id <agent-id>] "question"\n' +
     "  Ask the user a question from an agent context. The question may be passed\n" +
@@ -1012,7 +1009,7 @@ function printUsage(): void {
   console.log("  nuke <id>           Kill and archive an agent");
   console.log("  merge <id> [--keep] Merge agent's work and close it (--keep: land commits, leave it running)");
   console.log("  merge-check <id>    Check if agent is ready to merge");
-  console.log("  ack [id]            Manager: stop notices about one or all waiting/complete sub-agents, keep them open for review");
+  console.log("  ack [id]            Silence notices for one or all waiting/complete agents you manage or spawned");
   console.log("  resume <id>         Resume a stopped agent");
   console.log("  respawn [id]        Restart an agent's Claude session in-place (alias: restart)");
   console.log("                      No-arg form infers the agent from cwd — used by the /respawn slash command");

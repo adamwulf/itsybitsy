@@ -887,13 +887,16 @@ Required in the baseline:
   resolve the target in the watchdog. Git inspection uses the target's verified
   worktree and object data with private Git configuration. Merge preflight
   uses scratch object storage and retains its operation lock and conflict
-  reporting. A plain diff of the caller's current checkout runs locally.
+  reporting. Inside an agent worktree, bare `status` and `diff` infer the
+  agent and use the watchdog. Outside an agent worktree, a bare `diff` of
+  the current checkout runs locally.
   If inspection requires repository settings or object storage the watchdog
   cannot safely reproduce, it reports an error and directs the caller to an
   operator terminal. Examples include custom merge drivers for `merge-check`
   and alternate object directories. Split indexes and hard-linked object
   stores also require a direct invocation. Inspections share a locked scratch
-  slot. Each request has a 15-second response deadline, a 25,000-entry limit,
+  slot. The target lookup has a five-second deadline. The subsequent Git
+  inspection has a separate 15-second deadline, a 25,000-entry limit,
   and a 256 MiB budget for copied or cloned objects and the index. A
   single index may occupy up to 64 MiB. Merge preflight monitors its
   generated scratch objects against a separate 64 MiB budget.

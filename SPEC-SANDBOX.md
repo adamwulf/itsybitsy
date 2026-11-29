@@ -1261,15 +1261,13 @@ broker's. `src/lifecycle-broker.ts` adds:
   requests identify their target by exact ID. Only `merge` accepts `keep`.
 - **Client** — The CLI attempts the watchdog route before resolving an active
   target in the sandbox. `rehire` supplies the archived target address.
-  Worktree agents with the ItsyBitsy sandbox enabled submit requests to
-  their watchdog. Operators run lifecycle commands directly. For `merge` and
-  `retire`, a worktree agent running only under Codex's native sandbox uses
-  the direct handler inside that sandbox after the CLI verifies the caller,
-  the same-repo target, and the manager or spawner relationship. A direct
-  merge also requires a verified destination checkout. A sandboxed
-  shared-checkout caller identified by process ancestry can retire a target
-  it manages or spawned. When the CLI lacks independent evidence of a merge
-  destination, it directs the caller to an operator terminal.
+  Verified worktree agents with the ItsyBitsy sandbox enabled submit
+  requests to their watchdog. Operators run lifecycle commands directly.
+  Agents running only under Codex's native sandbox and shared-checkout
+  agents use the existing direct path inside their sandbox. The ordinary
+  hook relationship checks apply. For example, a shared-checkout manager
+  can merge its own child into the registered checkout, and a per-repo
+  coordinator can retire a non-coordinator in its repo.
 
   This only routes; it grants nothing. A caller that edits its own `meta.json`
   to get the direct path runs the command inside its real sandbox, where it
@@ -1290,12 +1288,11 @@ broker's. `src/lifecycle-broker.ts` adds:
   repo, matching the `--repo` refusal for spawns). The order for `retire` and
   `merge` is: parse, verify the requester, resolve the target, refuse a
   self-target, authorize, run the normal `retireAgent()` / `mergeAgent()`.
-  The client sends the original address, so an inaccessible registry entry
-  cannot prevent it from submitting the request. The watchdog resolves that
-  address, checks it belongs to the requester's repo, and applies the
-  relationship rule to the resolved agent. If the account registry itself
-  is unreadable and the caller cannot be verified, the CLI reports that
-  failure before requesting a mutation. A
+  Once the hook authorizes the command, the client sends the original
+  address. The watchdog resolves that address, checks that it belongs to
+  the requester's repo, and applies the relationship rule to the resolved
+  agent. A target the hook cannot identify or authorize is refused at the
+  hook. A
   `rehire` has no active target: authorize, then `rehireAgent()`.
 - **Nothing rests on an unsealed field of the requester's meta.** `AGENTDIR` is
   a write root for every agent, so every agent can write its own `meta.json`,

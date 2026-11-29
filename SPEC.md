@@ -2942,9 +2942,9 @@ Reads tolerate a missing file (no teams yet → empty map). Writes are atomic (t
 
 - **Lock file**: `.teams.lock` beside `teams.json` in `~/.itsybitsy/`, an advisory lock acquired via exclusive create (`open(path, "wx")`, O_CREAT|O_EXCL) with backoff-retry and a stale-steal threshold, mirroring `acquireOutboxLock`/`steal` (§4.1.1). Every **unconditionally-mutating** operation (`create`, `add`, `remove`, `delete`, teardown-prune) performs **read → modify → write entirely under the lock**, released in a `finally`.
 - **Three classes of access, not two** (resolving the apparent §16.2↔§16.5 contradiction):
-  1. **Pure reads** — `ib team list`, resolver lookups, session-start scan: never take the lock. They tolerate a concurrently-rewritten file because the atomic rename guarantees they see either the whole pre- or whole post-image, never a torn one.
+  1. **Pure reads** include `ib team list`, watchdog roster snapshots, resolver lookups and the session-start scan. They read without a lock because the writer's atomic rename publishes a complete file.
   2. **Unconditional mutations** — `create`/`add`/`remove`/`delete`/teardown-prune: take the lock for the whole read-modify-write, as above.
-  3. **Conditional mutations (lazy prune)** — `ib roster` and `ib send @<team>` (§16.5): read **unlocked** first; only **if** a dead member is detected do they then acquire the lock, **re-read** inside it (the roster may have changed since the unlocked read), re-compute the prune against the fresh copy, write, and release. The common case (no dead members) never touches the lock; the rare case (a prune is actually needed) is correctly serialized. This is what reconciles "`ib roster`/`ib send` are readers" (§16.2) with "they lazy-prune" (§16.5) — they are readers that *occasionally* upgrade to a locked write.
+  3. **Conditional mutations** include direct `ib roster` and `ib send @<team>` (§16.5). They read unlocked first. When they find a missing member, they acquire the lock, re-read the roster, recompute the removals and write the updated membership.
 - The single global teams lock covers membership mutations. Message **delivery** uses the recipient's queue and serializes under that queue's own lock (§4.1.1).
 
 ### 16.3 Commands
@@ -3055,7 +3055,9 @@ notices, so later roster reads cannot send a duplicate notice.
 
 **Pruning never errors a send:** a fan-out that encounters dead members prunes them (under the lock, §16.2) and delivers to the rest.
 
-**The watchdog has no team role.** [^callout] An earlier draft claimed the watchdog fans out leave notices "via the same `@`-sentinel notify path." That is **incorrect** and has been removed: the watchdog never tears down agents — it only *notifies* a manager/spawner that an agent finished (`notifyManager`/`notifySpawner` in `watchdog.ts`), and the actual teardown is performed later by whoever runs `ib merge`/`ib retire`, which routes through `archiveAgent` (where the eager prune lives). Moreover `notifySpawner` is a single-destination switch, not a reusable N-recipient fan-out primitive. Team leave-notices therefore belong entirely to the `archiveAgent`/CLI path, and the watchdog requires **no** team-specific changes.
+The lifecycle handler that performs a teardown owns the team leave notices,
+including when the watchdog invokes that handler for a brokered command.
+Watchdog roster reads filter the displayed membership without sending notices.
 
 ### 16.6 Session-Start Awareness (Hook Integration)
 

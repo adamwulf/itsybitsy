@@ -310,7 +310,7 @@ export function handleDialogInput(ctx: DialogCtx, data: string): boolean {
     return true;
   }
 
-  // Pairing owns Escape (cancel, keep the name, or dismiss the result).
+  // The Peers tab owns Escape for pairing, removal, and publishing.
   if (matchesKey(data, Key.escape) && dialog.type === "setup" && dialog.peers) {
     return handlePeersDialogInput(ctx, dialog.peers, data);
   }
@@ -820,7 +820,7 @@ function handleSetupDialog(
   d: Extract<NonNullable<DialogState>, { type: "setup" }>,
   data: string
 ): boolean {
-  if (d.peers && isPasteInProgress()) return handlePeersDialogInput(ctx, d.peers, data);
+  if (d.peers && (d.peers.publish !== null || isPasteInProgress())) return handlePeersDialogInput(ctx, d.peers, data);
 
   const count = SETUP_TAB_NAMES.length;
   if (matchesKey(data, Key.tab)) { d.onTabChange((d.tab + 1) % count); return true; }
@@ -1294,7 +1294,7 @@ export function buildSetupContent(
   const hint = dialog.tab === PEERS_TAB ? "Tab/Shift+Tab: switch tabs"
     : dialog.tab === SCHEDULED_TAB ? "1-4/Tab: tabs, j/k: move, a: add, Enter: edit, x: delete"
     : "1-4/Tab: tabs, j/k: move, Enter: toggle/edit, Esc: close";
-  lines.push(...wordWrapLines(`(${hint})`, innerWidth).map(line => `${DIM}${line}${RESET}`));
+  if (!dialog.peers?.publish) lines.push(...wordWrapLines(`(${hint})`, innerWidth).map(line => `${DIM}${line}${RESET}`));
   lines.push("");
 
   if (dialog.settingsMessage) {

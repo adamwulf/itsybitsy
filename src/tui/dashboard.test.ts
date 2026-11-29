@@ -9568,6 +9568,7 @@ class FakePeerService implements PeersDialogService {
     lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: "abc1234", commits: 0 }, paths: { allowRead: [], allowWrite: [], deny: [] },
   }));
   remoteStartDenial: string | null = null;
+  publishAgentTypes = mock<PeersDialogService["publishAgentTypes"]>(async () => { throw new Error("Unexpected agent type publish"); });
   runRemoteLifecycle: PeersDialogService["runRemoteLifecycle"] = async () => { throw new Error("Unexpected lifecycle request"); };
   fetchReassignCandidates = mock<PeersDialogService["fetchReassignCandidates"]>(async () => { throw new Error("Unexpected reassign candidates request"); });
   acknowledgeRemoteQuestion = mock<PeersDialogService["acknowledgeRemoteQuestion"]>(async () => {});
@@ -9692,7 +9693,147 @@ describe("setup Peers tab", () => {
     expect(out).toContain("Paired peers");
     expect(out).toContain("none yet");
     expect(out).toContain("Pair with id");
+    expect(out.split("\n").findIndex(row => row.includes("[ Publish agent types ]")))
+      .toBe(out.split("\n").findIndex(row => row.includes("> █")) + 1);
     expect(out).toContain("Enter: pair    Esc: close");
+  });
+
+  describe("publish agent types", () => {
+    function confirm(dashboard: DashboardComponent) {
+      dashboard.handleInput("\x1b[B");
+      dashboard.handleInput("\r");
+    }
+
+    test("focuses the button below the draft and shows replacement and ZIP backup before sending", () => {
+      const { dashboard, service } = open();
+      service.set({ peers: [{ id: OTHER, name: "Laptop", pairedAt: "x" }] });
+      dashboard.handleInput("abc12");
+      dashboard.handleInput("j");
+      expect(rendered(dashboard).find(row => row.includes("Publish agent types"))).toContain(`${GREEN}[ Publish agent types ]`);
+      expect(text(dashboard)).toContain("> abc12 ");
+      expect(text(dashboard)).not.toContain("█");
+
+      dashboard.handleInput(" ");
+      const prompt = text(dashboard).replace(/[│\s]+/g, " ");
+      expect(prompt).toContain("Publish agent types to all paired peers?");
+      expect(prompt).toContain("replaces the user-wide agent types on each receiving peer");
+      expect(prompt).toContain("ZIP backup");
+      expect(prompt).toContain("~/.itsybitsy/agent-types-backups/");
+      dashboard.handleInput("\r"); // An Enter repeat cannot approve the operation.
+      dashboard.handleInput(" ");
+      for (const chunk of ["\x1b[200~", "y", "\x1b[201~"]) dashboard.handleInput(chunk);
+      expect(service.publishAgentTypes).not.toHaveBeenCalled();
+      dashboard.handleInput("\x1b");
+      expect(text(dashboard)).toContain("[ Publish agent types ]");
+      dashboard.handleInput("k");
+      expect(text(dashboard)).toContain("> abc12█");
+      dashboard.handleInput("k");
+      dashboard.handleInput("\r");
+      expect(service.calls).toEqual(["open", `reconnect:${OTHER}`]);
+      dashboard.handleInput("j");
+      dashboard.handleInput("\r");
+      expect(service.calls.at(-1)).toBe("pair:abc12");
+    });
+
+    test("checks caller denial on activation and again before confirming", () => {
+      const { dashboard, service } = open();
+      service.remoteStartDenial = "Human caller required";
+      confirm(dashboard);
+      expect(text(dashboard)).toContain("Human caller required");
+      expect(text(dashboard)).not.toContain("ZIP backup");
+
+      service.remoteStartDenial = null;
+      dashboard.handleInput("\r");
+      expect(text(dashboard)).toContain("ZIP backup");
+      service.remoteStartDenial = "Human caller required";
+      dashboard.handleInput("y");
+      expect(text(dashboard)).toContain("Human caller required");
+      expect(service.publishAgentTypes).not.toHaveBeenCalled();
+    });
+
+    test("blocks repeat activation and leaving while sending, then shows partial success and the offline peer", async () => {
+      const { dashboard, service } = open();
+      const { promise, resolve } = Promise.withResolvers<Awaited<ReturnType<PeersDialogService["publishAgentTypes"]>>>();
+      service.publishAgentTypes.mockReturnValue(promise);
+      confirm(dashboard);
+      dashboard.handleInput("y");
+      expect(text(dashboard)).toContain("Publishing agent types…");
+      for (const key of ["y", "\r", " ", "\x1b", "\t", "\x1b[Z", "4"]) dashboard.handleInput(key);
+      expect(peersTab(dashboard)).toBeDefined();
+      expect(service.publishAgentTypes).toHaveBeenCalledTimes(1);
+      expect(service.calls).toEqual(["open"]);
+      resolve([{ name: "Laptop", error: null }, { name: "Studio", error: "Peer is offline" }]);
+      await waitFor(() => text(dashboard).includes("Published agent types to 1 of 2 paired peers. 1 failed."));
+      expect(rendered(dashboard).some(row => row.includes(`${RED}Studio: Peer is offline`))).toBe(true);
+      dashboard.handleInput("\r");
+      expect(text(dashboard)).toContain("Pair with id");
+      dashboard.handleInput("4");
+      expect(assertDialog(dashboard.dialog, "setup").tab).toBe(3);
+    });
+
+    test("a pairing session stays interactive while the publish result arrives", async () => {
+      const { dashboard, service } = open();
+      const { promise, resolve } = Promise.withResolvers<Awaited<ReturnType<PeersDialogService["publishAgentTypes"]>>>();
+      service.publishAgentTypes.mockReturnValue(promise);
+      confirm(dashboard);
+      dashboard.handleInput("y");
+      service.setSession("responder", { stage: "code-shown", code: "ABCD1234", expiresAt: 0 });
+      expect(text(dashboard)).toContain("Publishing agent types…");
+      resolve([{ name: "Laptop", error: null }]);
+      await promise;
+      expect(text(dashboard)).toContain("Code: ABCD-1234");
+      expect(text(dashboard)).toContain("Publish result available after pairing.");
+      dashboard.handleInput("\x1b");
+      expect(service.calls).toEqual(["open", "cancel"]);
+      service.set({ session: null });
+      expect(text(dashboard)).toContain("Published agent types to 1 paired peer.");
+      dashboard.handleInput("\x1b");
+      expect(text(dashboard)).toContain("> █");
+    });
+
+    test.each([
+      { results: [], summary: "No paired peers to publish to." },
+      { results: [{ name: "Laptop", error: null }, { name: "Studio", error: null }], summary: "Published agent types to 2 paired peers." },
+      { results: [{ name: "Laptop", error: "Could not save backup" }], summary: "Could not publish agent types to 1 paired peer." },
+    ])("renders $summary from the service result", async ({ results, summary }) => {
+      const { dashboard, service } = open();
+      service.publishAgentTypes.mockResolvedValue([...results]);
+      confirm(dashboard);
+      dashboard.handleInput("y");
+      await waitFor(() => text(dashboard).includes(summary));
+      if (results[0]?.error) expect(text(dashboard)).toContain("Laptop: Could not save backup");
+    });
+
+    test("renders a publish-wide failure and allows another attempt", async () => {
+      const { dashboard, service } = open();
+      service.publishAgentTypes.mockRejectedValue(new Error("Could not read local agent types"));
+      confirm(dashboard);
+      dashboard.handleInput("y");
+      await waitFor(() => text(dashboard).includes("Could not read local agent types"));
+      expect(text(dashboard)).toContain("Could not publish agent types.");
+      dashboard.handleInput("\x1b");
+      dashboard.handleInput("\r");
+      expect(text(dashboard)).toContain("ZIP backup");
+      expect(service.publishAgentTypes).toHaveBeenCalledTimes(1);
+    });
+
+    test("scrolls to additional peer failures when they exceed the overlay height", async () => {
+      const { dashboard, service } = open();
+      service.publishAgentTypes.mockResolvedValue(Array.from({ length: 40 }, (_, i) => ({ name: `peer-${i + 1}`, error: "Offline" })));
+      confirm(dashboard);
+      dashboard.handleInput("y");
+      await waitFor(() => text(dashboard).includes("peer-1: Offline"));
+      expect(text(dashboard)).toContain("↑/↓ or k/j: scroll");
+      expect(text(dashboard)).not.toContain("peer-40: Offline");
+      for (let i = 0; i < 40; i++) {
+        dashboard.handleInput("\x1b[B");
+        rendered(dashboard);
+      }
+      expect(text(dashboard)).toContain("Could not publish agent types to 40 paired peers.");
+      expect(text(dashboard)).toContain("peer-40: Offline");
+      dashboard.handleInput("k");
+      expect(text(dashboard)).not.toContain("peer-40: Offline");
+    });
   });
 
   test("only the visible Peers tab opens the service, including after re-entry", () => {
@@ -10421,7 +10562,7 @@ describe("setup Peers tab", () => {
       expect(text(dashboard)).toContain(INPUT_HINT);
       const walk = (keys: string[]) => keys.map(key => { dashboard.handleInput(key); return dialog.selectedPeerId; });
       expect(walk(["k", "\x1b[A", "k", "k"])).toEqual([C, B, A, A]);
-      expect(walk(["j", "\x1b[B", "j", "j", "\x1b[B"])).toEqual([B, C, null, null, null]);
+      expect(walk(["j", "\x1b[B", "j"])).toEqual([B, C, null]);
       // j and k never typed; the input still types the rest, and a paste keeps them.
       expect(dialog.idValue).toBe("");
       for (const chunk of ["ab", "\x1b[200~c", "k", "j\x1b[201~"]) dashboard.handleInput(chunk);
@@ -10444,12 +10585,15 @@ describe("setup Peers tab", () => {
       expect(out).toContain(ROW_HINT);
     });
 
-    test("with no peers, Up/k and Down/j do nothing, and the hint does not offer them", () => {
+    test("with no peers, Up/k keeps focus in the input and Down/j reaches Publish", () => {
       const { dashboard, dialog } = withPeers();
-      for (const key of ["k", "\x1b[A", "j", "\x1b[B"]) dashboard.handleInput(key);
+      for (const key of ["k", "\x1b[A"]) dashboard.handleInput(key);
       expect(dialog.selectedPeerId).toBeNull();
       expect(dialog.idValue).toBe("");
       expect(text(dashboard)).toContain("Enter: pair    Esc: close");
+      expect(text(dashboard)).not.toContain("select a peer");
+      dashboard.handleInput("j");
+      expect(text(dashboard)).toContain("Enter/Space: continue");
     });
 
     test("Enter on a peer asks the service to reconnect it; its error shows inline, and moving clears it", () => {

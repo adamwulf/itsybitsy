@@ -1,18 +1,18 @@
 /**
  * The Peers tab of setup (`h`, or `I` to open it directly; SPEC.md §20.1): this install's id, the
- * paired peers with each one's connection state, a "Pair with id" input, and
- * the pairing stages on either side. The protocol, the endpoint and the
- * poller live in src/peers/ (pairing.ts, service.ts, poller.ts); this module
- * only renders the service's view and maps keys to its calls. Its inputs are
+ * paired peers with each one's connection state, a "Pair with id" input, a
+ * publish button, and the pairing stages on either side. The protocol, the
+ * endpoint and the poller live in src/peers/ (pairing.ts, service.ts, poller.ts).
+ * This module renders the service's view and maps keys to its calls. Its inputs are
  * the plain dialog input's editing rules, so a pasted id works the same way,
  * bracketed paste included.
  *
- * Esc cancels at every stage, keeps the saved name at the name prompt, leaves
- * a result, and closes the dialog from the idle view.
+ * Esc cancels pairing or a confirmation, keeps the saved name at the name
+ * prompt, dismisses a result, and closes the dialog from the idle view.
  *
- * In the idle view, Up/k and Down/j move between the "Pair with id" input
- * (focused by default) and the listed peers; on a peer, Enter reconnects it
- * and Delete or Backspace asks to remove it, in place of the input.
+ * In the idle view, Up/k and Down/j move between the listed peers, the
+ * "Pair with id" input (focused by default), and the publish button. On a
+ * peer, Enter reconnects it and Delete or Backspace asks to remove it.
  */
 
 import { matchesKey, Key, visibleWidth } from "@mariozechner/pi-tui";
@@ -21,8 +21,9 @@ import { formatPairCode, isWellFormedPairCode, normalizePairCode } from "../peer
 import type { OutgoingTransfer, PeerPane, PeerPaneTarget, RemoteNewAgentRequest } from "../peers/peer-link";
 import { peerLinkStatus, type PeerLinkStatus } from "../peers/poller";
 import type { EndpointStatus, PeerServiceView } from "../peers/service";
+import { singleLine } from "../peers/single-line";
 import { peerNameProblem, shortPeerId, SHORT_ID_LENGTH, type Peer } from "../peers/store";
-import { cancelPaste, isPasteInProgress, resolvePasteText, sanitizePasteForSingleLine } from "./clipboard";
+import { cancelPaste, extractBracketedPaste, isPasteInProgress, resolvePasteText, sanitizePasteForSingleLine } from "./clipboard";
 import { BOLD, DIM, GREEN, RED, RESET, YELLOW } from "./colors";
 import type { DialogCtx } from "./dialog-handler";
 import { truncatePeerField } from "./peer-repos";
@@ -63,12 +64,18 @@ export interface PeersDialogService {
   reconnectPeer(peerId: string): string | null;
   /** Remove a peer from peers.json by its full id; resolves to the inline error, or null once removed. */
   removePeer(peerId: string): Promise<string | null>;
+  publishAgentTypes(): Promise<{ name: string; error: string | null }[]>;
   submitCode(code: string): void;
   submitName(name: string | null): void;
   cancel(): void;
   dismiss(): void;
   onChange(listener: () => void): () => void;
 }
+
+type PublishState =
+  | { stage: "confirm" }
+  | { stage: "pending" }
+  | { stage: "result"; summary: string; color: string; details: string[]; offset: number };
 
 export type PeersDialogState = {
   service: PeersDialogService;
@@ -85,8 +92,10 @@ export type PeersDialogState = {
   error: string | null;
   /** This machine's name (src/machine-name.ts): the name prompt refuses it. */
   machineName: string;
-  /** The selected paired peer's id; null while the "Pair with id" input has focus. */
+  /** The selected paired peer's id; null while the input or publish button has focus. */
   selectedPeerId: string | null;
+  publishFocused: boolean;
+  publish: PublishState | null;
   /** The remove prompt shown in place of the input: the peer it names, and whether its removal runs. */
   removing: { peer: Peer; pending: boolean } | null;
 };
@@ -95,7 +104,10 @@ export type PeersDialogState = {
 const MAX_LISTED_PEERS = 10;
 
 export function newPeersDialog(service: PeersDialogService, machineName: string): PeersDialogState {
-  return { service, idValue: "", sessionValue: "", inputKey: null, error: null, machineName, selectedPeerId: null, removing: null };
+  return {
+    service, idValue: "", sessionValue: "", inputKey: null, error: null, machineName,
+    selectedPeerId: null, publishFocused: false, publish: null, removing: null,
+  };
 }
 
 /** The peers the list shows, which Up and Down move through. */
@@ -118,6 +130,8 @@ export function syncPeersDialog(d: PeersDialogState): void {
     d.sessionValue = "";
     d.error = null;
     d.selectedPeerId = null;
+    d.publishFocused = false;
+    if (d.publish?.stage === "confirm") d.publish = null;
     d.removing = null;
   }
   const listed = (id: string) => listedPeers(view).some(peer => peer.id === id);
@@ -130,7 +144,7 @@ export function syncPeersDialog(d: PeersDialogState): void {
 export function peersDialogEditing(d: PeersDialogState): boolean {
   syncPeersDialog(d);
   const stage = d.service.view().session?.stage.stage;
-  if (stage === undefined) return d.selectedPeerId === null && d.removing === null;
+  if (stage === undefined) return d.selectedPeerId === null && !d.publishFocused && d.removing === null;
   return stage === "code-entry" || stage === "naming";
 }
 
@@ -162,20 +176,20 @@ function editLine(ctx: DialogCtx, d: PeersDialogState, field: "idValue" | "sessi
 }
 
 /**
- * Up/k and Down/j between the input and the listed peers: Up from the input
- * selects the last peer, Down from the last returns to the input. j and k
- * never type, since an id is hex. Returns whether `data` was one of them.
+ * Up/k and Down/j follow the display order: listed peers, pairing input, publish
+ * button. j and k never type, since an id is hex. Returns whether `data` was a navigation key.
  */
 function moveSelection(d: PeersDialogState, listed: Peer[], data: string): boolean {
   if (isPasteInProgress()) return false;
   const up = matchesKey(data, Key.up) || data === "k";
   if (!up && !matchesKey(data, Key.down) && data !== "j") return false;
   const index = listed.findIndex(peer => peer.id === d.selectedPeerId);
-  const next = index === -1
-    ? (up ? listed.at(-1)?.id ?? null : null)
-    : (up ? listed[Math.max(0, index - 1)]!.id : listed[index + 1]?.id ?? null);
-  if (next !== d.selectedPeerId) {
-    d.selectedPeerId = next;
+  const pairIndex = listed.length;
+  const current = index >= 0 ? index : pairIndex + Number(d.publishFocused);
+  const next = Math.min(pairIndex + 1, Math.max(0, current + (up ? -1 : 1)));
+  if (current !== next) {
+    d.selectedPeerId = listed[next]?.id ?? null;
+    d.publishFocused = next > pairIndex;
     d.error = null;
   }
   return true;
@@ -218,6 +232,46 @@ function handleRemovePrompt(ctx: DialogCtx, d: PeersDialogState, data: string, e
   });
 }
 
+async function publishAgentTypes(ctx: DialogCtx, d: PeersDialogState): Promise<void> {
+  // Re-check at confirmation in case the service's caller decision changed.
+  d.error = d.service.remoteStartDenial;
+  if (d.error !== null) {
+    d.publish = null;
+    return;
+  }
+
+  d.publish = { stage: "pending" };
+  try {
+    const results = await d.service.publishAgentTypes();
+    const details = results.flatMap(({ name, error }) => error === null ? [] : [singleLine(`${name}: ${error}`)]);
+    const succeeded = results.length - details.length;
+    const peers = `${results.length} paired ${results.length === 1 ? "peer" : "peers"}`;
+    let summary: string;
+    if (results.length === 0) summary = "No paired peers to publish to.";
+    else if (details.length === 0) summary = `Published agent types to ${peers}.`;
+    else if (succeeded === 0) summary = `Could not publish agent types to ${peers}.`;
+    else summary = `Published agent types to ${succeeded} of ${peers}. ${details.length} failed.`;
+    const color = results.length === 0 ? DIM : details.length === 0 ? GREEN : succeeded === 0 ? RED : YELLOW;
+    d.publish = { stage: "result", summary, color, details, offset: 0 };
+  } catch (error) {
+    const detail = singleLine(error instanceof Error ? error.message : String(error));
+    d.publish = { stage: "result", summary: "Could not publish agent types.", color: RED, details: [detail], offset: 0 };
+  }
+  ctx.tui?.requestRender();
+}
+
+function handlePublishInput(ctx: DialogCtx, d: PeersDialogState, publish: PublishState, data: string, escape: boolean, enter: boolean): void {
+  if (publish.stage === "confirm") {
+    // Require a separate key so a repeated Enter or Space cannot confirm.
+    if (escape || data === "n" || data === "N") d.publish = null;
+    else if (data === "y" || data === "Y") void publishAgentTypes(ctx, d);
+  } else if (publish.stage === "result") {
+    if (escape || enter) d.publish = null;
+    else if (data === "j" || matchesKey(data, Key.down)) publish.offset++;
+    else if (data === "k" || matchesKey(data, Key.up)) publish.offset = Math.max(0, publish.offset - 1);
+  }
+}
+
 /** Handle a key in the Peers tab after setup navigation. */
 export function handlePeersDialogInput(ctx: DialogCtx, d: PeersDialogState, data: string): boolean {
   syncPeersDialog(d);
@@ -225,10 +279,18 @@ export function handlePeersDialogInput(ctx: DialogCtx, d: PeersDialogState, data
   const session = view.session;
   const escape = matchesKey(data, Key.escape);
   const enter = matchesKey(data, Key.enter);
+  if (!escape && session === null && (d.publish !== null || d.publishFocused)
+      && (isPasteInProgress() || extractBracketedPaste(data) !== null)) {
+    // Discard pasted keys, including a confirmation key delivered in its own chunk.
+    resolvePasteText(data, () => {});
+    return true;
+  }
   if (escape || enter) cancelPaste();
 
   if (session === null) {
-    if (d.removing !== null) {
+    if (d.publish !== null) {
+      handlePublishInput(ctx, d, d.publish, data, escape, enter);
+    } else if (d.removing !== null) {
       handleRemovePrompt(ctx, d, data, escape, enter);
     } else if (escape) {
       ctx.closeDialog();
@@ -236,6 +298,11 @@ export function handlePeersDialogInput(ctx: DialogCtx, d: PeersDialogState, data
     } else if (!moveSelection(d, listedPeers(view), data)) {
       if (d.selectedPeerId !== null) {
         handlePeerRow(d, view, d.selectedPeerId, data, enter);
+      } else if (d.publishFocused) {
+        if (enter || matchesKey(data, Key.space)) {
+          d.error = d.service.remoteStartDenial;
+          if (d.error === null) d.publish = { stage: "confirm" };
+        }
       } else if (enter) {
         d.error = d.service.pairWith(d.idValue);
         if (d.error === null) d.idValue = "";
@@ -399,6 +466,7 @@ function peerListLines(view: PeerServiceView, innerWidth: number, available: num
 
 export function buildPeersDialogContent(d: PeersDialogState, innerWidth: number, maxLines: number): string[] {
   const view = d.service.view();
+  if (view.session === null && d.publish !== null) return buildPublishContent(d.publish, innerWidth, maxLines);
   const header = [`${BOLD}This install's id${RESET}`];
   if (view.selfId !== null) {
     header.push(...wrapSingleLine(view.selfId, innerWidth));
@@ -418,6 +486,27 @@ export function buildPeersDialogContent(d: PeersDialogState, innerWidth: number,
   return [...top, `${BOLD}Paired peers${RESET}`, ...peers, "", ...pairing];
 }
 
+function buildPublishContent(publish: PublishState, innerWidth: number, maxLines: number): string[] {
+  if (publish.stage === "confirm") return [
+    ...proseLines("Publish agent types to all paired peers?", innerWidth, BOLD),
+    ...proseLines("This replaces the user-wide agent types on each receiving peer with this machine's copy.", innerWidth),
+    ...proseLines("Each receiver saves a ZIP backup of its existing types in ~/.itsybitsy/agent-types-backups/ before replacing them.", innerWidth),
+    "",
+    ...proseLines("y: publish    Esc or n: cancel", innerWidth, DIM),
+  ];
+  if (publish.stage === "pending") return proseLines("Publishing agent types…", innerWidth, YELLOW);
+
+  const summary = proseLines(publish.summary, innerWidth, publish.color);
+  const details = publish.details.flatMap(detail => proseLines(detail, innerWidth, RED));
+  const dismiss = "Enter or Esc: return to Peers";
+  const dismissHint = proseLines(dismiss, innerWidth, DIM);
+  const scroll = details.length > maxLines - summary.length - dismissHint.length - 1;
+  const hint = scroll ? proseLines(`↑/↓ or k/j: scroll    ${dismiss}`, innerWidth, DIM) : dismissHint;
+  const height = Math.max(1, maxLines - summary.length - hint.length - 1);
+  publish.offset = Math.min(publish.offset, Math.max(0, details.length - height));
+  return [...summary, ...details.slice(publish.offset, publish.offset + height), "", ...hint];
+}
+
 function buildPairingContent(d: PeersDialogState, view: PeerServiceView, innerWidth: number): string[] {
   const lines: string[] = [];
   const prose = (text: string, color = "") => lines.push(...proseLines(text, innerWidth, color));
@@ -433,13 +522,18 @@ function buildPairingContent(d: PeersDialogState, view: PeerServiceView, innerWi
     if (pending) prose("Removing…", DIM);
     hint = pending ? "Esc: close" : "Enter or y: remove    Esc or n: cancel";
   } else if (session === null) {
-    const focused = d.selectedPeerId === null;
+    const focused = d.selectedPeerId === null && !d.publishFocused;
     lines.push(`${BOLD}Pair with id${RESET}`);
     lines.push(inputLine(d.idValue, innerWidth, focused));
+    const publishButton = truncatePeerField("[ Publish agent types ]", innerWidth);
+    lines.push(d.publishFocused ? `${BOLD}${GREEN}${publishButton}${RESET}` : publishButton);
     error();
-    hint = !focused ? "Enter: reconnect    Delete: remove    Esc: close"
-      : listedPeers(view).length > 0 ? "Enter: pair    ↑/k: select a peer    Esc: close"
-      : "Enter: pair    Esc: close";
+    if (d.selectedPeerId !== null) hint = "Enter: reconnect    Delete: remove    Esc: close";
+    else if (d.publishFocused) hint = "Enter/Space: continue    ↑/k: pair input    Esc: close";
+    else {
+      const select = listedPeers(view).length > 0 ? "    ↑/k: select a peer" : "";
+      hint = `Enter: pair${select}    Esc: close    ↓/j: focus Publish`;
+    }
   } else {
     const peer = shortPeerId(session.peerId);
     const stage = session.stage;
@@ -490,6 +584,8 @@ function buildPairingContent(d: PeersDialogState, view: PeerServiceView, innerWi
         hint = "Enter or Esc: return to Peers";
         break;
     }
+    if (d.publish?.stage === "pending") prose("Publishing agent types…", YELLOW);
+    if (d.publish?.stage === "result") prose("Publish result available after pairing.", DIM);
   }
   lines.push("");
   prose(hint, DIM);

@@ -117,6 +117,7 @@ function laptopB(repo: string, agents: RemoteAgent[], questions: RemoteQuestion[
 /** A scripted peer service: the poller's state is fixed, and every peer request is a stub a test can spy on. */
 class FakePeerService implements PeersDialogService {
   remoteStartDenial: string | null = null;
+  publishAgentTypes: PeersDialogService["publishAgentTypes"] = async () => { throw new Error("Unexpected agent type publish"); };
   sendRemoteMessage: PeersDialogService["sendRemoteMessage"] = async (_id, header) => header.id;
   fetchPane: PeersDialogService["fetchPane"] = async () => ({ state: "running", text: "peer capture" });
   fetchAgentDiff: PeersDialogService["fetchAgentDiff"] = async () => { throw new Error("No changes to show — diff is empty"); };

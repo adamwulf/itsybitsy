@@ -79,7 +79,7 @@ import { cleanRemoteText, requestAcknowledge, requestAgentEsc, requestAgentSnaps
 import type { RemoteSnapshotReply } from "./remote-snapshot";
 import { createMessageReceiver, targetLabel } from "./receive-message";
 import { createAttachmentReceiver, totalBytes } from "./receive-attachments";
-import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial, remoteSnapshotDenial, remoteStartDenialAtStartup, remoteTerminalDenial } from "./remote-start-caller";
+import { remoteLifecycleDenial, remotePermissionDenial, remotePublishAgentTypesDenial, remoteSendDenial, remoteSnapshotDenial, remoteStartDenialAtStartup, remoteTerminalDenial } from "./remote-start-caller";
 import { acquireEndpointLock, releaseEndpointLock, renewEndpointLease, type EndpointLockResult } from "./endpoint-lock";
 import { loadOrCreateIdentity, type PeerIdentity } from "./identity";
 import { isIrohTooLong, loadIroh, type IrohCloseInfo, type IrohPath } from "./iroh";
@@ -130,6 +130,8 @@ import type { AgentDiff, AgentDiffBase } from "./agent-diff";
 import type { AgentProbe } from "../agent-probe";
 import { encodeWatchLogOutput, readWatchLogFiles, type PeerWatchLog } from "./watch-log-files";
 import { IB_VERSION } from "../ib-version";
+import { readAgentTypeFiles, replaceAgentTypeFiles, type AgentTypeFile } from "./agent-type-files";
+import { AgentTypePublishUnconfirmed, encodeAgentTypePublish, type AgentTypePublishRequest } from "./agent-type-publish";
 
 // ---------------------------------------------------------------------------
 // What the service needs from a bound endpoint. The wrapper's IrohEndpoint,
@@ -197,6 +199,8 @@ export interface PeerServiceDeps {
   takeSnapshot?: PeerResponderDeps["takeSnapshot"];
   saveSnapshotNote?: PeerResponderDeps["saveSnapshotNote"];
   remoteStartDenial: string | null | Promise<string | null>;
+  readAgentTypeFiles?(): Promise<AgentTypeFile[]>;
+  replaceAgentTypeFiles?: PeerResponderDeps["replaceAgentTypeFiles"];
   remoteLifecycle?: RemoteLifecycleDeps;
   remoteQuestions?: RemoteQuestionDeps;
   remotePermissions?: RemotePermissionDeps;
@@ -249,6 +253,8 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
     },
     receiveMessage: createMessageReceiver(log, notice, () => performance.now(), 4096, attachments),
     remoteStartDenial,
+    readAgentTypeFiles,
+    replaceAgentTypeFiles,
     captureCoordinator: async lines => {
       const text = await captureMarkedCoordinatorPane(IB_COORDINATOR_SESSION, machine, { log, lines });
       return text === null ? null : { text, state: classifyCoordinatorState(stripAnsi(text)) };
@@ -344,6 +350,8 @@ export interface PeerSessionView {
 }
 
 export interface IncomingTransfer { id: string; label: string; bytes: number; total: number }
+
+export interface PeerAgentTypePublishResult { name: string; error: string | null; unknown?: true }
 
 export interface PeerServiceView {
   incoming?: IncomingTransfer[];
@@ -492,6 +500,7 @@ export class PeerService {
   }
 
   private readonly headerReaders = new Set<import("./pairing").PairStream>();
+  private readonly agentTypePublishSlot = { busy: false };
   /** The `ib peer attach` socket, from a successful bind until closeEndpoint. */
   private terminalRelay: Promise<TerminalRelay | null> | null = null;
   private readonly paneReaders = new Set<string>();
@@ -1065,6 +1074,38 @@ export class PeerService {
     return requestLifecycle(conn, request, machine, this.deps.setTimer, transfer);
   }
 
+  /** Publish one snapshot to the peers paired when the dashboard action began. */
+  async publishAgentTypes(): Promise<PeerAgentTypePublishResult[]> {
+    if (this.remoteStartDenial !== null) throw new Error(remotePublishAgentTypesDenial(this.remoteStartDenial));
+    const readCurrentPeers = () => waitForIO({ setTimer: this.deps.setTimer }, () => this.deps.readPeers());
+    const peers = await readCurrentPeers();
+    if (!peers.length) return [];
+    const unavailable = this.unavailable() ?? (this.poller.isRunning ? null : "Peering is not running.");
+    if (unavailable !== null) return peers.map(({ name }) => ({ name, error: unavailable }));
+
+    let request: AgentTypePublishRequest;
+    let stillPaired: Set<string>;
+    const publishError = (err: unknown) => cleanRemoteText(errorDetail(err)) || "Agent type publish failed";
+    try {
+      if (!this.deps.readAgentTypeFiles) throw new Error("Reading local agent types is unavailable");
+      request = encodeAgentTypePublish(await this.deps.readAgentTypeFiles());
+      stillPaired = new Set((await readCurrentPeers()).map(peer => peer.id));
+    } catch (err) {
+      const error = publishError(err);
+      return peers.map(({ name }) => ({ name, error }));
+    }
+
+    return Promise.all(peers.map(async ({ id, name }): Promise<PeerAgentTypePublishResult> => {
+      try {
+        if (!stillPaired.has(id)) throw new Error("Machine is no longer paired");
+        await this.poller.publishAgentTypes(id, request, name, this.transfers);
+        return { name, error: null };
+      } catch (err) {
+        return { name, error: publishError(err), ...(err instanceof AgentTypePublishUnconfirmed && { unknown: true }) };
+      }
+    }));
+  }
+
   /**
    * The managers `r` offers a paired machine's agent, as that machine's own
    * picker computes them (`reassign-candidates`, SPEC §20.4 "Remote nickname,
@@ -1449,6 +1490,8 @@ export class PeerService {
           setTimer: this.deps.setTimer,
           now: this.deps.now,
           peerName: (id) => this.peerName(id),
+          replaceAgentTypeFiles: this.deps.replaceAgentTypeFiles,
+          agentTypePublishSlot: this.agentTypePublishSlot,
           lifecycle: this.deps.remoteLifecycle && ((request, readPeerName) =>
             acceptRemoteLifecycle(request, readPeerName, this.deps.remoteLifecycle!, this.deps.log)),
           acknowledgeQuestion: this.deps.remoteQuestions && ((repo, id, readPeerName) =>

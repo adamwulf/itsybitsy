@@ -52,7 +52,7 @@ import { singleLine } from "./single-line";
  */
 
 import { CHUNK_BYTES, IDLE_TIMEOUT_MS, PEER_MAX_REPLY_BYTES } from "./transfer-limits";
-import type { TransferActivity } from "./transfer-activity";
+import type { ActiveTransfer, TransferActivity } from "./transfer-activity";
 import { createHash } from "node:crypto";
 import { Pacer, type PaceOptions } from "../cooperative";
 import { isAgentDiffBase, isManagerRef, MAX_AGENT_DIFF_BYTES, type AgentDiff, type AgentDiffBase, type ManagerDiff } from "./agent-diff";
@@ -82,6 +82,12 @@ import { expandTabs } from "../tmux-poller";
 import { stripAnsi } from "../parse-state";
 import { TERMINAL_FRAME } from "./terminal-frame";
 import { TERMINALS_UNAVAILABLE, serveTerminal, type TerminalHostDeps } from "./terminal-host";
+import {
+  AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS, AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_PROGRESS_BYTE, AGENT_TYPE_PUBLISH_PROGRESS_INTERVAL_MS, AGENT_TYPE_PUBLISH_REPLY_IDLE_MS,
+  AGENT_TYPE_PUBLISH_UNAVAILABLE, AgentTypePublishUnconfirmed,
+  agentTypePublishSize, readAgentTypePublish, type AgentTypePublishRequest,
+} from "./agent-type-publish";
+import type { AgentTypeFile } from "./agent-type-files";
 
 export const PEER_ALPN = "itsybitsy/peer/1";
 /** Unframed JSON requests except new-agent. */
@@ -96,13 +102,15 @@ export const NEW_AGENT_TIMEOUT_MS = 30_000;
 export const PEER_REQUEST_TIMEOUT_MS = 30_000;
 // Leave the responder time to return an uncertain outcome before the dialer gives up.
 const RESPONDER_START_TIMEOUT_MS = 25_000;
+const BODY_RECEIVED = Uint8Array.of(0x0a);
+const PUBLISH_PROGRESS = Uint8Array.of(AGENT_TYPE_PUBLISH_PROGRESS_BYTE);
 /**
  * "Files received": the first byte of a framed new-agent's reply once the
  * responder has received, verified and committed every body, before it spawns.
  * The dialer starts its {@link NEW_AGENT_TIMEOUT_MS} deadline when it reads it.
  * It is JSON whitespace, so the reply after it parses as before.
  */
-export const NEW_AGENT_FILES_RECEIVED = Uint8Array.of(0x0a);
+export const NEW_AGENT_FILES_RECEIVED = BODY_RECEIVED;
 
 export interface RemoteNewAgentRequest {
   repo: string;
@@ -1216,7 +1224,7 @@ export async function requestNewAgent(conn: PairConnection, { repo, type, name, 
     setTimer, timeout: [NEW_AGENT_TIMEOUT_MS, new Error("Remote agent request timed out after 30 s. Check the peer for the agent.")],
     // Both forms can be aborted (dashboard shutdown); the file transfer is framed-only.
     signal: transfer.signal, onSent: transfer.onSent,
-    ...framed && { ...transfer, files, timeoutAfterFilesReceived: true, unknownAfterFin: NEW_AGENT_UNKNOWN },
+    ...framed && { ...transfer, files, timeoutAfterBodyReceived: true, unknownAfterFin: NEW_AGENT_UNKNOWN },
   });
 }
 
@@ -1271,6 +1279,20 @@ async function exchangeChange<T>(conn: PairConnection, bytes: Uint8Array, decode
     if (err instanceof TransferIdleError) throw unknown;
     throw err;
   }
+}
+
+export function requestPublishAgentTypes(conn: PairConnection, request: AgentTypePublishRequest, machine: string, setTimer: Timer, onProgress?: (bytes: number) => void): Promise<void> {
+  return clientExchange(conn, request, payload => decodeReply(payload, {
+    success: reply => payload[0] === BODY_RECEIVED[0] && reply.ok === true ? undefined : NOT_SUCCESS,
+    // Older receivers reject this framed op before reading its body.
+    refusal: reason => reason === "Malformed frame header" ? AGENT_TYPE_PUBLISH_UNAVAILABLE : sendDiagnostic(reason),
+    malformed: "Malformed agent type publish reply",
+  }), {
+    setTimer, onProgress, timeoutAfterBodyReceived: true,
+    replyProgress: { byte: AGENT_TYPE_PUBLISH_PROGRESS_BYTE, maxCount: request[1].length, idleTimeoutMs: AGENT_TYPE_PUBLISH_REPLY_IDLE_MS },
+    timeout: [AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS, new Error("Agent type publish acknowledgement timed out")],
+    unknownAfterFin: cause => new AgentTypePublishUnconfirmed(`outcome unknown — check ${machine}`, { cause }),
+  });
 }
 
 /**
@@ -1438,10 +1460,12 @@ interface ClientOptions extends OutgoingTransfer {
   setTimer: Timer;
   timeout?: [number, Error];
   /**
-   * Arm `timeout` when the reply begins with {@link NEW_AGENT_FILES_RECEIVED}
+   * Arm `timeout` when the reply begins with the body-received marker
    * instead of at stream open: the transfer before it has idle timeouts only.
    */
-  timeoutAfterFilesReceived?: boolean;
+  timeoutAfterBodyReceived?: boolean;
+  /** Optional rate-limited progress prefix before the final reply or body receipt. */
+  replyProgress?: { byte: number; maxCount: number; idleTimeoutMs: number };
   /**
    * Asked once `timeout` has fired and this exchange's stream could not be torn
    * down within the grace. True leaves the connection open instead of closing
@@ -1457,18 +1481,19 @@ interface ClientOptions extends OutgoingTransfer {
    * `recentProgress`, SPEC §20.4 "Slow links").
    */
   keepOpenOnTimeout?: () => boolean;
-  unknownAfterFin?: string;
+  unknownAfterFin?: string | ((cause: unknown) => Error);
   files?: AttachmentEntry[];
 }
 
 type StreamReply<T> = { read(stream: Pick<PairStream, "read">, options: FileBodyOptions): Promise<T> };
 /** One owner for the request deadline, both halves of the stream, and teardown. */
-async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array, decode: ((bytes: Uint8Array) => T) | StreamReply<T>, options: ClientOptions): Promise<T> {
-  const { setTimer, timeout, files } = options;
+async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [header: Uint8Array, body: Uint8Array], decode: ((bytes: Uint8Array) => T) | StreamReply<T>, options: ClientOptions): Promise<T> {
+  const { setTimer, timeout, files, replyProgress } = options;
+  const bodyExchange = files !== undefined || Array.isArray(bytes);
   const deadline = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
   const armTimeout = () => timeout && setTimer(timeout[0], () => deadline.abort(timeout[1]));
-  let clear = options.timeoutAfterFilesReceived ? undefined : armTimeout();
+  let clear = options.timeoutAfterBodyReceived ? undefined : armTimeout();
   const io = <V>(operation: () => Promise<V>) => waitForIO({ setTimer, signal }, operation);
   /**
    * A teardown (`stalled`) that missed its grace closes the connection, unless
@@ -1500,10 +1525,11 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array, decode
   let attemptedFin = false;
   let sendDone = false;
   let cancelIdle: (() => void) | undefined;
+  const replyIdleMs = replyProgress?.idleTimeoutMs ?? IDLE_TIMEOUT_MS;
   const renewReplyIdle = () => {
     if (!sendDone || typeof decode !== "function") return; // framed readers time each read with waitForIO
     cancelIdle?.();
-    cancelIdle = setTimer(IDLE_TIMEOUT_MS, () => deadline.abort(new TransferIdleError(`No progress for ${IDLE_TIMEOUT_MS} ms`)));
+    cancelIdle = setTimer(replyIdleMs, () => deadline.abort(new TransferIdleError(`No progress for ${replyIdleMs} ms`)));
   };
   let frameStop: Promise<unknown> | undefined;
   async function readReply() {
@@ -1524,14 +1550,27 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array, decode
         throw err;
       }
     }
-    if (!files) return decode(await active.readToEnd(PEER_MAX_REPLY_BYTES));
+    if (!bodyExchange) return decode(await active.readToEnd(PEER_MAX_REPLY_BYTES));
     const parts: Uint8Array[] = [];
     let length = 0;
+    let progressCount = 0;
     for (;;) {
-      const chunk = await active.read(Math.min(CHUNK_BYTES, PEER_MAX_REPLY_BYTES + 1 - length));
+      let chunk = await active.read(Math.min(CHUNK_BYTES, PEER_MAX_REPLY_BYTES + 1 - length));
       if (!chunk.length) return decode(Buffer.concat(parts, length));
+      if (replyProgress && length === 0) {
+        let offset = 0;
+        while (chunk[offset] === replyProgress.byte) offset++;
+        progressCount += offset;
+        if (progressCount > replyProgress.maxCount) throw new Error("Too many agent type publish progress markers");
+        chunk = chunk.subarray(offset);
+        if (!chunk.length) {
+          options.onProgress?.(sent);
+          renewReplyIdle();
+          continue;
+        }
+      }
       // An exchange that is ending has aborted `deadline` first, so this timer cannot outlive it.
-      if (options.timeoutAfterFilesReceived && length === 0 && chunk[0] === NEW_AGENT_FILES_RECEIVED[0] && !signal.aborted) clear = armTimeout();
+      if (options.timeoutAfterBodyReceived && length === 0 && chunk[0] === BODY_RECEIVED[0] && !signal.aborted) clear = armTimeout();
       length += chunk.length;
       if (length > PEER_MAX_REPLY_BYTES) throw new Error("Send acknowledgement exceeds limit");
       parts.push(chunk);
@@ -1541,8 +1580,15 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array, decode
   }
   async function writeRequest() {
     options.verifyClient?.();
-    if (files?.length) await io(() => active.setPriority(ATTACHMENT_BODY_PRIORITY));
-    if (files) await writeWithProgress(active, bytes, setTimer, signal, () => options.onProgress?.(0));
+    if (files?.length || Array.isArray(bytes)) await io(() => active.setPriority(ATTACHMENT_BODY_PRIORITY));
+    if (Array.isArray(bytes)) {
+      const [header, body] = bytes;
+      await writeWithProgress(active, header, setTimer, signal, () => options.onProgress?.(0));
+      await writeWithProgress(active, body, setTimer, signal, n => {
+        sent = n;
+        options.onProgress?.(sent);
+      });
+    } else if (files) await writeWithProgress(active, bytes, setTimer, signal, () => options.onProgress?.(0));
     else await io(() => active.writeAll(bytes));
     for (const [index, file] of (files ?? []).entries()) {
       signal.throwIfAborted();
@@ -1566,7 +1612,7 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array, decode
     await io(() => active.finish());
     sendDone = true;
     options.onSent?.();
-    if (files) renewReplyIdle();
+    if (bodyExchange) renewReplyIdle();
   }
 
   type Outcome = { ok: true; value: T } | { ok: false; error: unknown };
@@ -1589,7 +1635,10 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array, decode
     if (received?.ok) return received.value;
     if (received && received.error instanceof PeerErrorReply) throw received.error;
     if (result.ok) return result.value;
-    if (attemptedFin && options.unknownAfterFin) throw new Error(options.unknownAfterFin, { cause: result.error });
+    if (attemptedFin && options.unknownAfterFin) {
+      if (typeof options.unknownAfterFin === "function") throw options.unknownAfterFin(result.error);
+      throw new Error(options.unknownAfterFin, { cause: result.error });
+    }
     if (result.error instanceof PairProtocolError) throw new PeerProtocolError(`reply longer than ${PEER_MAX_REPLY_BYTES} bytes`);
     throw result.error;
   } finally {
@@ -1666,6 +1715,8 @@ export interface PeerResponderDeps {
   peerName(id: string): Promise<string | null>;
   /** The agent list to send: built from the watcher's last fully detected snapshot, with no IO. */
   snapshot(): PeerSnapshot;
+  /** Replace this install's agent types, checking authorization again immediately before commit. Returns the backup path. */
+  replaceAgentTypeFiles?(files: AgentTypeFile[], beforeCommit: () => Promise<void>): Promise<string>;
   receiveMessage?(header: SendHeader, peerId: string, readPeerName: () => Promise<string | null>, body?: Pick<PairStream, "read">, options?: ReceiptOptions): Promise<void>;
   /** The system coordinator's capture, or null when there is none. Never a null `text`. */
   captureCoordinator?(lines: number): Promise<{ state: string; text: string } | null>;
@@ -1723,6 +1774,8 @@ export interface PeerResponderDeps {
   /** Shared by all connections served by this ib watch. */
   paneReaders?: Set<string>;
   headerReaders?: Set<PairStream>;
+  /** One publish body or replacement at a time, shared across the endpoint's connections. */
+  agentTypePublishSlot?: { busy: boolean };
   /** The right-pane reads' slots, shared by all connections served by this ib watch. Without it each connection counts its own. */
   rightPaneReads?: RightPaneReadSlots;
   setTimer(ms: number, fn: () => void): () => void;
@@ -1772,6 +1825,7 @@ export interface PeerResponderDeps {
  */
 export async function serveTrustedConnection(conn: PairConnection, deps: PeerResponderDeps): Promise<void> {
   const headerReaders = deps.headerReaders ??= new Set();
+  const agentTypePublishSlot = deps.agentTypePublishSlot ??= { busy: false };
   const from = shortPeerId(conn.remoteId);
   const now = deps.now ?? Date.now;
   const lifetime = new AbortController();
@@ -1779,7 +1833,7 @@ export async function serveTrustedConnection(conn: PairConnection, deps: PeerRes
   const readPeerName = deps.peerName.bind(deps);
   /** The pairing lookup, bounded by the IO deadline and the connection's life. Throws when it did not finish. */
   const lookup = (id = conn.remoteId) => waitForIO({ setTimer: deps.setTimer, signal: lifetime.signal }, () => readPeerName(id));
-  const served: ServedDeps = { ...deps, rightPaneReads: deps.rightPaneReads ?? new RightPaneReadSlots(), peerName: async id => {
+  const served: ServedDeps = { ...deps, agentTypePublishSlot, rightPaneReads: deps.rightPaneReads ?? new RightPaneReadSlots(), peerName: async id => {
     try { return await lookup(id); }
     catch (err) {
       // A lookup cut short by the close adds nothing to the disconnect line.
@@ -1837,13 +1891,14 @@ export async function serveTrustedConnection(conn: PairConnection, deps: PeerRes
       return; // the connection closed
     }
     const acceptedAt = now();
-    if ((await stillPaired()) === null) return;
+    const peerName = await stillPaired();
+    if (peerName === null) return;
     if (headerReaders.size >= 8) {
       await sendReply(conn, stream, deps, encodeErrorReply("busy, try again"), stream.stopReceiving());
       continue;
     }
     headerReaders.add(stream);
-    void serveRequest(conn, stream, from, served, lifetime.signal, acceptedAt, stillPaired);
+    void serveRequest(conn, stream, from, served, lifetime.signal, acceptedAt, stillPaired, peerName);
   }
 }
 
@@ -2255,7 +2310,7 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
 };
 
 /** The deps a request is served with: the connection's bounded pairing lookup, and the right-pane reads' slots. */
-type ServedDeps = PeerResponderDeps & { rightPaneReads: RightPaneReadSlots };
+type ServedDeps = PeerResponderDeps & Required<Pick<PeerResponderDeps, "rightPaneReads" | "agentTypePublishSlot">>;
 
 /** The table's entry for `op`, by own property only, so `constructor` or `__proto__` is no op. */
 function peerOp(op: string): PeerOp | undefined {
@@ -2267,7 +2322,7 @@ function peerOp(op: string): PeerOp | undefined {
  * its stream was accepted; `stillPaired` is the connection's pairing re-check.
  */
 async function serveRequest(conn: PairConnection, stream: PairStream, from: string, deps: ServedDeps, signal: AbortSignal,
-  acceptedAt: number, stillPaired: () => Promise<string | null>): Promise<void> {
+  acceptedAt: number, stillPaired: () => Promise<string | null>, acceptedPeerName: string): Promise<void> {
   let request: PeerRequest;
   let reading: Promise<Uint8Array> | undefined;
   async function read(limit: number) {
@@ -2307,6 +2362,8 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
       let reply: Uint8Array;
       let stalledRead: Promise<Uint8Array> | undefined;
       let starting = false;
+      let publishing = false;
+      let publishTransfer: ActiveTransfer | undefined;
       const readPeerName = async () => {
         const name = await deps.peerName(conn.remoteId);
         if (name === null) closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
@@ -2335,14 +2392,53 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           reply = encodeJson({ ok: true, id: await deps.startAgentWithFiles(header, conn.remoteId, readPeerName, reader, {
             ...receipt, filesReceived: () => writeWithProgress(stream, NEW_AGENT_FILES_RECEIVED, deps.setTimer),
           }) });
+        } else if (op === AGENT_TYPE_PUBLISH_OP) {
+          publishing = true;
+          if (!deps.replaceAgentTypeFiles) throw new Error(AGENT_TYPE_PUBLISH_UNAVAILABLE);
+          const slot = deps.agentTypePublishSlot;
+          if (slot.busy) throw new Error("busy, try again");
+          slot.busy = true;
+          deps.headerReaders?.delete(stream);
+          try {
+            const size = agentTypePublishSize(frame);
+            publishTransfer = deps.transfers?.begin({ peerId: conn.remoteId, peerName: acceptedPeerName, op: AGENT_TYPE_PUBLISH_OP, direction: "from", bytes: size });
+            let nextProgressAt = -Infinity;
+            const now = deps.now ?? Date.now;
+            const files = await readAgentTypePublish(size, reader, { ...options, signal }, async bytes => {
+              publishTransfer?.progress(bytes);
+              const at = now();
+              if (at >= nextProgressAt) {
+                nextProgressAt = at + AGENT_TYPE_PUBLISH_PROGRESS_INTERVAL_MS;
+                await writeWithProgress(stream, PUBLISH_PROGRESS, deps.setTimer, signal);
+              }
+            });
+            const name = await stillPaired();
+            if (name === null) {
+              publishTransfer?.failed(new Error("Machine is no longer paired"));
+              return;
+            }
+            // Receipt starts the sender's commit deadline after even a slow body reached FIN.
+            await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal, () => publishTransfer?.progress(size));
+            const backup = await deps.replaceAgentTypeFiles(files, async () => {
+              signal.throwIfAborted();
+              const current = await deps.peerName(conn.remoteId);
+              signal.throwIfAborted();
+              if (current === null) throw new Error("Machine is no longer paired");
+            });
+            deps.log(`peer link: ${singleLine(name)} published ${files.length} agent type files; backup: ${singleLine(backup)}`);
+            reply = encodeJson({ ok: true });
+            publishTransfer?.ok();
+          } finally { slot.busy = false; }
         } else throw new Error("Malformed frame header");
       } catch (err) {
+        publishTransfer?.failed(err);
         if (err instanceof TransferIdleError) stalledRead = reading;
         // STOP_SENDING is independent of the send half. The error ACK can
         // finish even if the native reader is still unwinding a stalled read.
         stopUnreadBody();
         const reason = sendDiagnostic(errorDetail(err));
         if (starting) deps.log(`peer link: new-agent from ${from} failed: ${reason}`);
+        if (publishing) deps.log(`peer link: agent type publish from ${from} failed: ${reason}`);
         reply = encodeErrorReply(reason);
       }
       await sendReply(conn, stream, deps, reply, stopping, stalledRead);

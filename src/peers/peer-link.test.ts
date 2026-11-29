@@ -30,6 +30,7 @@ import {
   requestLifecycle,
   requestAcknowledge,
   requestPermissions,
+  requestPublishAgentTypes,
   PEER_MAX_REQUEST_BYTES,
   PEER_REQUEST_TIMEOUT_MS,
   PeerErrorReply,
@@ -51,6 +52,10 @@ import {
 import { createFakeClock, createMemoryLink, type MemoryConnection, type MemoryStream } from "./test-pair-transport";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { KERNEL_SANDBOX_STATES } from "../agent-cli";
+import { AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS, AGENT_TYPE_PUBLISH_MAX_BYTES, AGENT_TYPE_PUBLISH_OP, AgentTypePublishUnconfirmed, encodeAgentTypePublish } from "./agent-type-publish";
+import { decodeFrameHeader, encodeFrameHeader, readHeaderBytes } from "./send-frame";
+import { CHUNK_BYTES, IDLE_TIMEOUT_MS } from "./transfer-limits";
+import { TransferActivity } from "./transfer-activity";
 
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
@@ -83,7 +88,7 @@ function fullAgent(id: string, extra: Partial<Agent["meta"]> = {}): Agent {
 const encode = (value: unknown) => new TextEncoder().encode(typeof value === "string" ? value : JSON.stringify(value));
 
 /** B serves the trusted ALPN on its end of a memory link; returns A's end and B's counters. */
-function serve(options: { lifecycle?: PeerResponderDeps["lifecycle"]; acknowledgeQuestion?: PeerResponderDeps["acknowledgeQuestion"]; permissions?: PeerResponderDeps["permissions"]; readerId?: string; captureAgent?: PeerResponderDeps["captureAgent"]; captureCoordinator?: PeerResponderDeps["captureCoordinator"]; readPrompt?: PeerResponderDeps["readPrompt"]; paneReaders?: Set<string>; peers?: Set<string>; snapshot?: () => PeerSnapshot; startAgent?: PeerResponderDeps["startAgent"]; captureDiff?: PeerResponderDeps["captureDiff"]; lookup?: (check: number) => Promise<string | null> } = {}) {
+function serve(options: { lifecycle?: PeerResponderDeps["lifecycle"]; acknowledgeQuestion?: PeerResponderDeps["acknowledgeQuestion"]; permissions?: PeerResponderDeps["permissions"]; readerId?: string; captureAgent?: PeerResponderDeps["captureAgent"]; captureCoordinator?: PeerResponderDeps["captureCoordinator"]; readPrompt?: PeerResponderDeps["readPrompt"]; paneReaders?: Set<string>; peers?: Set<string>; snapshot?: () => PeerSnapshot; startAgent?: PeerResponderDeps["startAgent"]; captureDiff?: PeerResponderDeps["captureDiff"]; lookup?: (check: number) => Promise<string | null>; replaceAgentTypeFiles?: PeerResponderDeps["replaceAgentTypeFiles"] } = {}) {
   const readerId = options.readerId ?? ID_A;
   const link = createMemoryLink(readerId, ID_B);
   const peers = options.peers ?? new Set([readerId]);
@@ -94,10 +99,12 @@ function serve(options: { lifecycle?: PeerResponderDeps["lifecycle"]; acknowledg
   const done = serveTrustedConnection(link.b, {
     setTimer: clock.setTimer,
     now: clock.now,
+    transfers: new TransferActivity({ now: clock.now, log: line => logs.push(line) }),
     startAgent: options.startAgent,
     lifecycle: options.lifecycle,
     acknowledgeQuestion: options.acknowledgeQuestion,
     permissions: options.permissions,
+    replaceAgentTypeFiles: options.replaceAgentTypeFiles,
     captureCoordinator: options.captureCoordinator,
     captureAgent: options.captureAgent,
     captureDiff: options.captureDiff,
@@ -140,6 +147,245 @@ async function rawRequest(conn: MemoryConnection, bytes: Uint8Array): Promise<Ui
 }
 
 const decodeText = (bytes: Uint8Array | Error) => JSON.parse(new TextDecoder().decode(bytes as Uint8Array));
+
+describe("agent type publish protocol", () => {
+  test("awaits replacement before acknowledging an empty snapshot and refuses overlapping publishes", async () => {
+    const saved = Promise.withResolvers<string>();
+    const replace = mock(() => saved.promise);
+    const host = serve({ replaceAgentTypeFiles: replace });
+    try {
+      let answered = false;
+      const publishing = requestPublishAgentTypes(host.a, encodeAgentTypePublish([]), "Desk", host.clock.setTimer)
+        .then(() => { answered = true; });
+      await waitFor(() => replace.mock.calls.length === 1);
+      expect(replace).toHaveBeenCalledWith([], expect.any(Function));
+      expect(answered).toBe(false);
+      await expect(requestPublishAgentTypes(host.a, encodeAgentTypePublish([]), "Desk", host.clock.setTimer))
+        .rejects.toThrow("busy, try again");
+      expect(await requestAgents(host.a, host.clock.setTimer)).toEqual({ coordinator: null, repos: [], agents: [], questions: [] });
+      expect(replace).toHaveBeenCalledTimes(1);
+      saved.resolve("backup");
+      await publishing;
+      expect(host.logs).toContain("peer link: Alice published 0 agent type files; backup: backup");
+    } finally {
+      host.a.close(PEER_CLOSE.done, "done");
+      await host.done;
+    }
+  });
+
+  test("refuses oversized, incomplete, invalid and trailing payloads without reaching replacement", async () => {
+    const replace = mock(async () => "backup");
+    const host = serve({ replaceAgentTypeFiles: replace });
+    const frame = (size: number, body = new Uint8Array()) => Buffer.concat([encodeFrameHeader({ op: AGENT_TYPE_PUBLISH_OP, size }), body]);
+    const invalidFiles = encode([{ name: "../worker.md", content: "bad" }]);
+    try {
+      for (const bytes of [
+        frame(AGENT_TYPE_PUBLISH_MAX_BYTES + 1),
+        frame(3, encode("[]")),
+        frame(2, encode("[]!")),
+        frame(2, Uint8Array.of(0xff, 0xfe)),
+        frame(invalidFiles.length, invalidFiles),
+      ]) expect(decodeText(await rawRequest(host.a, bytes))).toEqual({ op: "error", reason: expect.any(String) });
+      expect(replace).not.toHaveBeenCalled();
+      expect(await requestAgents(host.a, host.clock.setTimer)).toEqual({ coordinator: null, repos: [], agents: [], questions: [] });
+    } finally {
+      host.a.close(PEER_CLOSE.done, "done");
+      await host.done;
+    }
+  });
+
+  test("cuts off a stalled inbound body before replacement on the idle deadline", async () => {
+    const replace = mock(async () => "backup");
+    const host = serve({ replaceAgentTypeFiles: replace });
+    try {
+      const stream = await host.a.openBi();
+      await stream.writeAll(encodeFrameHeader({ op: AGENT_TYPE_PUBLISH_OP, size: 3 }));
+      await waitFor(() => host.logs.some(line => line.includes("transfer started: publish-agent-types")));
+      host.clock.advance(IDLE_TIMEOUT_MS);
+      expect(decodeText(await stream.readToEnd(PEER_MAX_REPLY_BYTES))).toEqual({ op: "error", reason: `No progress for ${IDLE_TIMEOUT_MS} ms` });
+      expect(replace).not.toHaveBeenCalled();
+    } finally {
+      host.a.close(PEER_CLOSE.done, "done");
+      await host.done;
+    }
+  });
+
+  test("keeps an active body over multiple idle windows and starts the ACK deadline after receipt", async () => {
+    const saved = Promise.withResolvers<string>();
+    const replace = mock(() => saved.promise);
+    const host = serve({ replaceAgentTypeFiles: replace });
+    const open = host.a.openBi.bind(host.a);
+    const content = "a".repeat(3 * CHUNK_BYTES);
+    const request = encodeAgentTypePublish([{ name: "worker.md", content }]);
+    const pauses = Array.from({ length: 4 }, () => Promise.withResolvers<void>());
+    let openingWrites = 0;
+    const mockOpen = spyOn(host.a, "openBi").mockImplementation(async () => {
+      const stream = await open();
+      const write = stream.write.bind(stream);
+      stream.write = async bytes => {
+        const index = openingWrites++;
+        if (index > 0) await pauses[index - 1]!.promise;
+        return write(bytes);
+      };
+      return stream;
+    });
+    const onProgress = mock((_bytes: number) => {});
+    try {
+      const received = requestPublishAgentTypes(host.a, request, "Desk", host.clock.setTimer, onProgress).catch(error => error);
+      for (const [index, pause] of pauses.entries()) {
+        await waitFor(() => openingWrites === index + 2);
+        host.clock.advance(Math.floor(IDLE_TIMEOUT_MS * 0.75));
+        pause.resolve();
+      }
+      await waitFor(() => replace.mock.calls.length === 1 && host.clock.pending() === 2);
+      expect(onProgress).toHaveBeenCalledWith(request[1].length);
+      expect(host.a.closeInfo()).toBeNull();
+      host.clock.advance(AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS);
+      await Bun.sleep(0);
+      host.clock.advance(750);
+      expect(await received).toBeInstanceOf(AgentTypePublishUnconfirmed);
+    } finally {
+      saved.resolve("backup");
+      mockOpen.mockRestore();
+      host.a.close(PEER_CLOSE.done, "done");
+      await host.done;
+    }
+  });
+
+  test("keeps waiting when local FIN precedes more than one idle window of remote ingress", async () => {
+    const replace = mock(async () => "backup");
+    const host = serve({ replaceAgentTypeFiles: replace });
+    const files = [{ name: "worker.md", content: "a".repeat(2 * CHUNK_BYTES) }];
+    const localFin = Promise.withResolvers<void>();
+    const pauses = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
+    let pendingBodyReads = 0;
+    const open = host.a.openBi.bind(host.a);
+    const accept = host.b.acceptBi.bind(host.b);
+    const mockOpen = spyOn(host.a, "openBi").mockImplementation(async () => {
+      const stream = await open();
+      const finish = stream.finish.bind(stream);
+      stream.finish = async () => {
+        await finish();
+        localFin.resolve();
+      };
+      return stream;
+    });
+    const mockAccept = spyOn(host.b, "acceptBi").mockImplementation(async () => {
+      const stream = await accept();
+      const read = stream.read.bind(stream);
+      let reads = 0;
+      stream.read = async limit => {
+        // The first three reads consume the frame prefix and header.
+        const pause = pauses[reads++ - 3];
+        if (pause) {
+          pendingBodyReads++;
+          await pause.promise;
+        }
+        return read(limit);
+      };
+      return stream;
+    });
+    const progress = mock((_bytes: number) => {});
+    try {
+      const result = requestPublishAgentTypes(host.a, encodeAgentTypePublish(files), "Desk", host.clock.setTimer, progress).catch(error => error);
+      await localFin.promise;
+      for (const [index, pause] of pauses.entries()) {
+        await waitFor(() => pendingBodyReads === index + 1);
+        const reports = progress.mock.calls.length;
+        host.clock.advance(25_000);
+        expect(replace).not.toHaveBeenCalled();
+        pause.resolve();
+        await waitFor(() => progress.mock.calls.length > reports);
+      }
+      expect(await result).toBeUndefined();
+      expect(replace).toHaveBeenCalledWith(files, expect.any(Function));
+    } finally {
+      for (const pause of pauses) pause.resolve();
+      mockOpen.mockRestore();
+      mockAccept.mockRestore();
+      host.a.close(PEER_CLOSE.done, "done");
+      await host.done;
+    }
+  });
+
+  test("rechecks pairing after receiving the snapshot and refuses a removed peer", async () => {
+    const replace = mock(async () => "backup");
+    const host = serve({ replaceAgentTypeFiles: replace, lookup: async check => check < 3 ? "Alice" : null });
+    try {
+      await expect(requestPublishAgentTypes(host.a, encodeAgentTypePublish([]), "Desk", host.clock.setTimer)).rejects.toThrow();
+      expect(host.checks()).toBe(3);
+      expect(replace).not.toHaveBeenCalled();
+      expect(host.a.closeInfo()).toEqual({ byPeer: true, code: PEER_CLOSE.notPeer, reason: "not a peer" });
+    } finally {
+      host.a.close(PEER_CLOSE.done, "done");
+      await host.done;
+    }
+  });
+
+  test("reports an unknown outcome when the reply is lost after replacement", async () => {
+    const replace = mock(async () => { host.b.close(PEER_CLOSE.done, "reply lost"); return "backup"; });
+    const host = serve({ replaceAgentTypeFiles: replace });
+    try {
+      await expect(requestPublishAgentTypes(host.a, encodeAgentTypePublish([]), "Desk", host.clock.setTimer))
+        .rejects.toThrow("outcome unknown — check Desk");
+      expect(replace).toHaveBeenCalledWith([], expect.any(Function));
+    } finally {
+      host.a.close(PEER_CLOSE.done, "done");
+      await host.done;
+    }
+  });
+
+  for (const interruptedBy of ["unpairing", "disconnect"] as const) {
+    test(`checks ${interruptedBy} again while the staged replacement waits to commit`, async () => {
+      const staged = Promise.withResolvers<void>();
+      const commit = Promise.withResolvers<void>();
+      const done = Promise.withResolvers<void>();
+      let installed = false;
+      const host = serve({ replaceAgentTypeFiles: async (_files, beforeCommit) => {
+        staged.resolve();
+        await commit.promise;
+        try {
+          await beforeCommit();
+          installed = true;
+          return "backup";
+        } finally { done.resolve(); }
+      } });
+      try {
+        const result = requestPublishAgentTypes(host.a, encodeAgentTypePublish([]), "Desk", host.clock.setTimer).catch(error => error);
+        await staged.promise;
+        if (interruptedBy === "unpairing") host.peers.clear();
+        else host.a.close(PEER_CLOSE.done, "disconnect before commit");
+        commit.resolve();
+        await done.promise;
+        expect(installed).toBe(false);
+        if (interruptedBy === "unpairing") expect(await result).toEqual(new PeerErrorReply("Machine is no longer paired"));
+        else expect(await result).toBeInstanceOf(AgentTypePublishUnconfirmed);
+      } finally {
+        host.a.close(PEER_CLOSE.done, "done");
+        await host.done;
+      }
+    });
+  }
+
+  test("reports an older receiver's early framed refusal as unsupported", async () => {
+    const { a, b } = createMemoryLink(ID_A, ID_B);
+    const olderReceiver = (async () => {
+      const stream = await b.acceptBi();
+      expect(await decodeFrameHeader(stream, await readHeaderBytes(stream, 4, {}), {})).toMatchObject({ op: AGENT_TYPE_PUBLISH_OP });
+      await stream.stopReceiving();
+      await stream.writeAll(encode({ op: "error", reason: "Malformed frame header" }));
+      await stream.finish();
+    })();
+    try {
+      const request = encodeAgentTypePublish([{ name: "worker.md", content: "\t".repeat(140_000) }]);
+      expect(request[1]!.length).toBeGreaterThan(NEW_AGENT_MAX_REQUEST_BYTES);
+      await expect(requestPublishAgentTypes(a, request, "Desk", createFakeClock().setTimer))
+        .rejects.toThrow("Peer does not support publishing agent types");
+      await olderReceiver;
+      expect(a.closeInfo()).toBeNull();
+    } finally { a.close(PEER_CLOSE.done, "done"); }
+  });
+});
 
 describe("toRemoteAgents", () => {
   test("the agents reply omits broken records and local placeholders, including on a cached refresh", async () => {

@@ -1455,6 +1455,10 @@ describe("listSpawnableTypeNamesSync", () => {
     await Bun.write(join(typesDir, `${name}.md`), content);
   }
 
+  test("an empty published directory offers no types in the picker", () => {
+    expect(listSpawnableTypeNamesSync()).toEqual([]);
+  });
+
   test("excludes layer types (spawnable: false)", async () => {
     await writeType("manager", `---
 name: manager

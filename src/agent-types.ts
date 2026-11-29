@@ -874,11 +874,10 @@ export function listAgentTypeNamesSync(): string[] {
   const home = userHome();
   const typesDir = join(home, ".itsybitsy", "agent-types");
   try {
-    const names = readdirSync(typesDir)
+    return readdirSync(typesDir)
       .filter((f) => f.endsWith(".md"))
       .map((f) => f.replace(/\.md$/, ""))
       .sort();
-    if (names.length > 0) return names;
   } catch {
     // fall through to embedded defaults
   }

@@ -23,7 +23,7 @@
  *   that times out leaves the connection open and keeps waiting for its late
  *   reply, still holding its slot (`inFlight`, `paneReads`), so nothing piles
  *   up behind it on the slow link. It holds while a transfer with the peer (a
- *   send or new-agent with files, or a watch-log copy; either direction,
+ *   send or new-agent with files, a watch-log copy, or an agent type publish; either direction,
  *   either connection) is running and has moved bytes within
  *   TRANSFER_PROGRESS_WINDOW_MS (60 s), or this machine's watch-log reply to
  *   the peer ended ok within that window. The link's state stays as it was
@@ -73,6 +73,7 @@ import {
   PEER_REQUEST_TIMEOUT_MS,
   requestAgents,
   requestPane,
+  requestPublishAgentTypes,
   type PeerPane,
   type PeerPaneTarget,
   type RemoteAgent,
@@ -83,7 +84,8 @@ import {
 import type { PairConnection } from "./pairing";
 import { shortPeerId, type Peer } from "./store";
 import { IrohError } from "./iroh";
-import { TRANSFER_PROGRESS_WINDOW_MS } from "./transfer-activity";
+import type { TransferActivity } from "./transfer-activity";
+import { AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_REPLY_IDLE_MS, type AgentTypePublishRequest } from "./agent-type-publish";
 
 export const PEER_POLL_INTERVAL_MS = 5_000;
 // The agents poll's deadline lives with the request in peer-link.ts.
@@ -286,6 +288,17 @@ export class PeerPoller {
     return link?.connected && link.conn?.closeInfo() === null ? link.conn : null;
   }
 
+  async publishAgentTypes(peerId: string, request: AgentTypePublishRequest, name: string, transfers: TransferActivity): Promise<void> {
+    const conn = this.connectedConnection(peerId);
+    if (!conn) {
+      const link = this.links.get(peerId);
+      const status = link?.connected ? "offline" : peerLinkStatus(link);
+      throw new Error(`Publish was not attempted because the peer is ${status}`);
+    }
+    await transfers.track({ peerId, peerName: name, op: AGENT_TYPE_PUBLISH_OP, direction: "to", bytes: request[1].length, progressWindowMs: AGENT_TYPE_PUBLISH_REPLY_IDLE_MS },
+      progress => requestPublishAgentTypes(conn, request, name, this.deps.setTimer, progress));
+  }
+
   async fetchPane(peerId: string, target: PeerPaneTarget, lines: number): Promise<PeerPane> {
     const conn = this.connectedConnection(peerId);
     if (!conn) throw new Error("Machine is disconnected");
@@ -310,8 +323,7 @@ export class PeerPoller {
         logged = true;
         const name = this.links.get(peerId)?.name ?? "peer";
         // What `transferProgressing` tests, so the line states that and no more.
-        const window = `${TRANSFER_PROGRESS_WINDOW_MS / 1000} s`;
-        this.deps.log(`peer link: ${name} (${shortPeerId(peerId)}): ${what} timed out within ${window} of a transfer with this peer moving bytes; keeping the connection`);
+        this.deps.log(`peer link: ${name} (${shortPeerId(peerId)}): ${what} timed out while a transfer with this peer had recent progress; keeping the connection`);
       }
       return keep;
     };

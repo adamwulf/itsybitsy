@@ -209,6 +209,16 @@ export function remoteSnapshotDenial(reason: string): string {
     .replace("start an agent on another machine", "save a snapshot of an agent on another machine");
 }
 
+/** The startup decision worded for publishing agent types to paired machines. */
+export function remotePublishAgentTypesDenial(reason: string): string {
+  if (reason === TMUX_START_DENIAL) return "Publishing agent types is disabled while ib watch runs inside tmux. Restart ib watch from a terminal outside tmux.";
+  return reason.replace("Remote starts are", "Publishing agent types is")
+    .replace("Remote starts require", "Publishing agent types requires")
+    .replace("remote starts are", "publishing agent types is")
+    .replace("remote starts", "publishing agent types")
+    .replace("start an agent on another machine", "publish agent types to paired machines");
+}
+
 export function remoteLifecycleDenial(reason: string, action: RemoteLifecycleAction | "acknowledge"): string {
   if (reason === TMUX_START_DENIAL) return `Remote ${action} is disabled inside tmux. Use a terminal outside tmux.`;
   return reason.replace("Remote starts are", `Remote ${action} is`)

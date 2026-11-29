@@ -1,6 +1,6 @@
 import { constants } from "node:fs";
 import { copyFile, lstat, mkdir, open, opendir, realpath, rm, stat } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { sealDir } from "./agent-seal";
 import type { Agent } from "./agents";
 import { flock, LOCK_EX, LOCK_NB } from "./file-lock";
@@ -8,6 +8,7 @@ import { diffAgent, diffStatusSpawnCtx, mergeCheckAgent, statusAgent, type DiffS
 import { runBoundedGitRead, type BoundedGit } from "./peers/agent-reads";
 import { pinnedPath, readBoundedRegularFile, withPinnedDirectory, withPinnedRegularFile } from "./pinned-directory";
 import { brokerAgentDirectory } from "./read-broker-context";
+import { matchAgentPrefix } from "./runtime-names";
 import { brokerFail } from "./spawn-broker";
 import type { SpawnFn } from "./types";
 import { isValidPeerSenderIdSegment } from "./validation";
@@ -163,9 +164,23 @@ async function snapshotReferences(agent: Agent, common: string, gitDir: string, 
   if (shallow !== undefined) await Bun.write(join(scratch, "shallow"), shallow);
 }
 
-function privateGitEnv(scratch: string): NodeJS.ProcessEnv {
+async function operatorGit(registered: readonly string[]) {
+  const insideCheckout = (path: string) => registered.some(root => {
+    const suffix = relative(root, path);
+    return suffix === "" || (suffix !== ".." && !suffix.startsWith(`..${sep}`) && !isAbsolute(suffix));
+  });
+  for (const entry of (process.env.PATH ?? "/usr/bin:/bin").split(delimiter)) {
+    if (!isAbsolute(entry) || matchAgentPrefix(entry) || insideCheckout(entry)) continue;
+    const command = Bun.which("git", { PATH: entry });
+    const physical = command && await realpath(command).catch(() => null);
+    if (physical && !matchAgentPrefix(physical) && !insideCheckout(physical)) return physical;
+  }
+  throw new Error("No Git executable found outside the registered worktrees");
+}
+
+function privateGitEnv(scratch: string, git: string): NodeJS.ProcessEnv {
   return {
-    PATH: process.env.PATH,
+    PATH: [dirname(git), "/usr/bin", "/bin"].join(delimiter),
     GIT_DIR: scratch,
     GIT_WORK_TREE: ".",
     GIT_CONFIG_NOSYSTEM: "1",
@@ -178,19 +193,19 @@ function privateGitEnv(scratch: string): NodeJS.ProcessEnv {
   };
 }
 
-async function safeGitRunner(runner: BoundedGit, args: string[], env: NodeJS.ProcessEnv) {
+async function safeGitRunner(runner: BoundedGit, git: string, args: string[], env: NodeJS.ProcessEnv) {
   // The fixed merge-tree launcher adds a per-file OS limit while the parent
   // watches total generated storage. Arguments are the internal Git argv.
   const command = args[0] === "merge-tree"
-    ? ["/bin/sh", "-c", 'ulimit -f 16384 || exit 1; exec git --no-pager "$@"', "git", ...args]
-    : ["git", "--no-pager", ...args];
+    ? ["/bin/sh", "-c", 'ulimit -f 16384 || exit 1; exec "$@"', "git", git, "--no-pager", ...args]
+    : [git, "--no-pager", ...args];
   const result = await runner.runBounded(command, env);
   if (result.cut || result.halted) throw new Error("Git inspection output exceeds its read limit");
   return result;
 }
 
-async function inspectObjectSizes(runner: BoundedGit, env: NodeJS.ProcessEnv) {
-  const result = await safeGitRunner(runner, ["cat-file", "--batch-check=%(objectsize)", "--batch-all-objects", "--unordered"], env);
+async function inspectObjectSizes(runner: BoundedGit, git: string, env: NodeJS.ProcessEnv) {
+  const result = await safeGitRunner(runner, git, ["cat-file", "--batch-check=%(objectsize)", "--batch-all-objects", "--unordered"], env);
   if (result.exitCode !== 0) throw new Error(result.stderr || "Git object sizes could not be verified");
   let bytes = 0, count = 0;
   for (const line of result.stdout.split("\n")) {
@@ -219,7 +234,7 @@ async function checkGeneratedObjects(root: string, signal: AbortSignal) {
   }
 }
 
-async function configureScratch(scratch: string, common: string, gitDir: string, env: NodeJS.ProcessEnv,
+async function configureScratch(scratch: string, common: string, gitDir: string, git: string, env: NodeJS.ProcessEnv,
   runner: BoundedGit, mode: GitInspection["op"]) {
   const configs = [await optionalGitFile(join(common, "config"), 256 * 1024), await optionalGitFile(join(gitDir, "config.worktree"), 256 * 1024)];
   let sha256 = false;
@@ -228,7 +243,7 @@ async function configureScratch(scratch: string, common: string, gitDir: string,
     if (config === undefined) continue;
     const input = join(scratch, "config-to-check");
     await Bun.write(input, config);
-    const parsed = await safeGitRunner(runner, ["config", "--no-includes", "--file", input, "--null", "--list"], env);
+    const parsed = await safeGitRunner(runner, git, ["config", "--no-includes", "--file", input, "--null", "--list"], env);
     if (parsed.exitCode !== 0) throw new Error(`Could not validate Git configuration: ${parsed.stderr || `git exit ${parsed.exitCode}`}`);
     for (const record of parsed.stdout.split("\0")) {
       const [key = "", value] = record.split("\n", 2);
@@ -274,7 +289,8 @@ export async function brokerGitInspection(agent: Agent, request: GitInspection, 
       const { common, gitDir } = await resolveGitDirectories(agent.repoPath, worktree, text, registered);
       if (await optionalGitFile(join(common, "objects", "info", "alternates"), 4096)) throw new Error("Alternate Git object storage is unavailable to the watchdog");
       const stableWorktree = process.platform === "darwin" ? pinned : `/proc/${process.pid}/fd/${handle.fd}`;
-      const env = privateGitEnv(scratch);
+      const git = await operatorGit(registered);
+      const env = privateGitEnv(scratch, git);
       const spawn: SpawnFn = (cmd, opts) => diffStatusSpawnCtx.runner(cmd, { ...opts, stdout: "pipe", stderr: "pipe", cwd: stableWorktree,
         stdio: ["ignore", "pipe", "pipe", lease] });
       const generated = join(scratch, "generated");
@@ -291,7 +307,7 @@ export async function brokerGitInspection(agent: Agent, request: GitInspection, 
                 snapshotBytes += size;
                 if (snapshotBytes > MAX_SNAPSHOT_BYTES) throw new Error("Git snapshot exceeds the total input limit");
               };
-              await configureScratch(scratch, common, gitDir, env, runner, request.op);
+              await configureScratch(scratch, common, gitDir, git, env, runner, request.op);
               for (const name of ["attributes", "exclude"]) {
                 stopGit.throwIfAborted();
                 const file = await optionalGitFile(join(common, "info", name), 256 * 1024);
@@ -302,10 +318,10 @@ export async function brokerGitInspection(agent: Agent, request: GitInspection, 
               await snapshotObjects(join(common, "objects"), join(scratch, "objects"), stopGit, reserve);
               await mkdir(join(scratch, "refs", "heads"), { recursive: true });
               await snapshotReferences(agent, common, gitDir, scratch);
-              await inspectObjectSizes(runner, env);
+              await inspectObjectSizes(runner, git, env);
               if (request.op !== "diff") {
                 await withPinnedDirectory(gitDir, false, dir => snapshotFile(join(dir, "index"), join(scratch, "index"), stopGit, reserve, 64 * 1024 * 1024));
-                const indexed = await safeGitRunner(runner, ["ls-files", "--stage"], env);
+                const indexed = await safeGitRunner(runner, git, ["ls-files", "--stage"], env);
                 if (indexed.exitCode !== 0) {
                   if (/sharedindex\.[a-f0-9]+/.test(indexed.stderr)) throw new Error("Split Git indexes are unavailable to the watchdog");
                   throw new Error(indexed.stderr || "Git index could not be read");
@@ -336,14 +352,14 @@ export async function brokerGitInspection(agent: Agent, request: GitInspection, 
                   }
                 })().catch(err => { if (running) exceeded.abort(err); });
                 try {
-                  const result = await safeGitRunner(runner, args, {
+                  const result = await safeGitRunner(runner, git, args, {
                     ...env, GIT_OBJECT_DIRECTORY: generated, GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(join(scratch, "objects")),
                   });
                   await checkGeneratedObjects(generated, stopGit);
                   return result;
                 } finally { running = false; await monitor; }
               }
-              const result = await safeGitRunner(runner, args, env);
+              const result = await safeGitRunner(runner, git, args, env);
               if (args[0] === "status" && result.exitCode !== 0) throw new Error(result.stderr || "Git status could not read the checkout");
               return result;
             };

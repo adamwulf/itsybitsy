@@ -98,6 +98,27 @@ describe("watchdog Git inspection", () => {
     expect(result.stderr).toContain("no verified Git worktree pointer");
   });
 
+  test("watchdog Git selection ignores executables in the agent checkout", async () => {
+    const { caller, worktree } = await makeCheckout();
+    const marker = join(cli.root, "worktree-git-ran");
+    const fake = join(worktree, "git");
+    await Bun.write(fake, `#!/bin/sh\ntouch ${marker}\n`);
+    await chmod(fake, 0o700);
+    const path = process.env.PATH;
+    process.env.PATH = `.:${worktree}:${path ?? "/usr/bin:/bin"}`;
+    try {
+      const result = await withFixtureWatchdog(caller, deps, () => cli.run(["diff", "@other/alias"], {
+        cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
+      }));
+      expect(result).toMatchObject({ exitCode: 0, violations: [] });
+      expect(result.stdout).toContain("+changed line");
+      expect(await Bun.file(marker).exists()).toBe(false);
+    } finally {
+      if (path === undefined) delete process.env.PATH;
+      else process.env.PATH = path;
+    }
+  });
+
   test("merge-check uses the lifecycle marker and confines its scratch trees to the private repo", async () => {
     const { caller, directory, repo, git } = await makeCheckout();
     const transient = join(directory, "meta.transient.json");

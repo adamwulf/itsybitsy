@@ -568,10 +568,7 @@ export async function retireAgent(agent: Agent): Promise<IbCommandResult> {
 
   // Teardown has committed. An unavailable process table is a cleanup
   // warning and must not prevent the departure notices or success result.
-  try { await scanAndKillOrphans(); }
-  catch (err) {
-    warnings.push(`Warning: could not scan for orphaned processes after retirement: ${err instanceof Error ? err.message : String(err)}`);
-  }
+  await scanAfterTeardown(warnings, "retirement");
 
   // retire = single-agent departure → per-agent leave notice to surviving
   // teammates, `fromAgent` = the departed id (§16.5). Best-effort.
@@ -583,6 +580,13 @@ export async function retireAgent(agent: Agent): Promise<IbCommandResult> {
   );
 
   return { ok: true, exitCode: 0, stdout: `Closed agent: ${agent.id}`, stderr: warnings.join("\n") };
+}
+
+async function scanAfterTeardown(warnings: string[], operation: string): Promise<void> {
+  try { await scanAndKillOrphans(); }
+  catch (err) {
+    warnings.push(`Warning: could not scan for orphaned processes after ${operation}: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 /** Spawn context for git/tmux operations performed while reconstructing an agent. */
@@ -1532,7 +1536,7 @@ async function nukeAgentList(
 
   // Scan for orphaned Claude and `bun test` processes
   if (killed > 0 || orphansKilled > 0) {
-    await scanAndKillOrphans();
+    await scanAfterTeardown(warnings, "nuke");
   }
 
   // nuke = coalesced departure → ONE `N member(s) left @team` notice per team,
@@ -4212,7 +4216,7 @@ export async function mergeAgent(
     });
 
     // 20. Scan for orphaned Claude and `bun test` processes
-    await timed("merge", "orphan-scan", () => scanAndKillOrphans());
+    await timed("merge", "orphan-scan", () => scanAfterTeardown(archived.warnings, "merge"));
 
     // merge = single-agent departure → per-agent leave notice to surviving
     // teammates, `fromAgent` = the departed id (§16.5). Best-effort.

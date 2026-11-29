@@ -1121,7 +1121,8 @@ async function bunTestOrphanReason(cwd: ProcessCwd): Promise<string | null> {
  */
 export async function scanAndKillOrphans(): Promise<number> {
   const listing = await orphanScanSpawnCtx.run(ORPHAN_SCAN_PS_ARGV);
-  if (listing.exitCode !== 0 || !listing.stdout) return 0;
+  if (listing.exitCode !== 0) throw new Error(`ps exited with status ${listing.exitCode}`);
+  if (!listing.stdout) return 0;
 
   const candidates = parsePsCommands(listing.stdout)
     .map(({ pid, command }) => ({ pid, claude: command.includes("claude"), bunTest: isBunTestCommand(command) }))

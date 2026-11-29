@@ -73,6 +73,7 @@ import {
   PEER_REQUEST_TIMEOUT_MS,
   requestAgents,
   requestPane,
+  requestPublishAgentTypes,
   type PeerPane,
   type PeerPaneTarget,
   type RemoteAgent,
@@ -284,6 +285,12 @@ export class PeerPoller {
   connectedConnection(peerId: string): PairConnection | null {
     const link = this.links.get(peerId);
     return link?.connected && link.conn?.closeInfo() === null ? link.conn : null;
+  }
+
+  async publishAgentTypes(peerId: string, request: Uint8Array[], name: string): Promise<void> {
+    const conn = this.connectedConnection(peerId);
+    if (!conn) throw new Error("Machine is disconnected");
+    await requestPublishAgentTypes(conn, request, name, this.deps.setTimer);
   }
 
   async fetchPane(peerId: string, target: PeerPaneTarget, lines: number): Promise<PeerPane> {

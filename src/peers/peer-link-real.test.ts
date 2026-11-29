@@ -33,6 +33,7 @@ import { setSendSpawnRunner, resetSendSpawnRunner } from "../ib-commands";
 import { makeSpawnResult } from "../test-utils";
 import { PeerService } from "./service";
 import { addPeer, readPeers, removePeer, shortPeerId } from "./store";
+import { readAgentTypeFiles, replaceAgentTypeFiles } from "./agent-type-files";
 
 const ALLOWED_KEYS = ["agentType", "createdEpoch", "icon", "id", "manager", "model", "nickname", "repoName", "repoPath", "repoRegistryName", "sandbox", "state", "summary"];
 
@@ -95,6 +96,8 @@ function makeNetwork(iroh: Iroh) {
     const service = new PeerService({
       remoteStartDenial: null,
       remoteSpawn, remoteLifecycle,
+      readAgentTypeFiles: () => inHome(home, readAgentTypeFiles),
+      replaceAgentTypeFiles: files => inHome(home, () => replaceAgentTypeFiles(files)),
       receiveMessage: (header, peerId, _peerName, body, options) => inHome(home, () =>
         receive(header, peerId, async () => (await readPeers()).find(p => p.id === peerId)?.name ?? null, body, options)),
 
@@ -157,6 +160,23 @@ async function bootPair(a: Side, b: Side): Promise<void> {
 }
 
 const link = (side: Side) => side.service.view().links[0];
+
+test("publishes agent types over a live link with a payload larger than the existing JSON request cap", async () => {
+  const net = makeNetwork(await loadIroh());
+  const a = await net.makeSide("a", []);
+  const b = await net.makeSide("b", []);
+  const content = `---\ncanSpawnChildren: false\n---\nKeep the original text. ☃\n${"\t".repeat(140_000)}\n`;
+  const typePath = (side: Side, name: string) => join(side.home, ".itsybitsy", "agent-types", name);
+  await Bun.write(typePath(a, "worker.md"), content);
+  await Bun.write(typePath(b, "old.md"), "Replace these instructions.\n");
+  await pairBoth(a, b);
+  await bootPair(a, b);
+  await waitFor(() => link(a)?.connected === true, { timeoutMs: 10_000 });
+
+  expect(await a.service.publishAgentTypes()).toEqual([{ name: "B", error: null }]);
+  expect(await Bun.file(typePath(b, "worker.md")).text()).toBe(content);
+  expect(await Bun.file(typePath(b, "old.md")).exists()).toBe(false);
+});
 
 test("each side binds at boot and its poller fetches the other's snapshot, with exactly the allowed fields", async () => {
   const net = makeNetwork(await loadIroh());

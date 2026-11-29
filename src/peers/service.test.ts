@@ -28,6 +28,7 @@ import {
   requestAgentEsc,
   requestAgents,
   requestPermissions,
+  requestPublishAgentTypes,
   requestWatchLog,
   serveTrustedConnection,
   toRemoteAgents,
@@ -58,6 +59,7 @@ import { encodeSnapshotReply } from "./remote-snapshot";
 import { encodeFrameHeader } from "./send-frame";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
 import { connect } from "node:net";
+import { encodeAgentTypePublish } from "./agent-type-publish";
 
 const ID_REMOTE = "c3".repeat(32);
 
@@ -2602,6 +2604,113 @@ describe("PeerService keeps the link while a transfer moves bytes", () => {
       expect(String(await copying)).toContain("watch.log hash mismatch");
       expect(logs.find(line => line.startsWith("peer link: transfer failed"))).toStartWith(`peer link: transfer failed (watch.log hash mismatch): watch-log from Laptop C (${short}): 3 of 3 bytes in `);
     } finally {
+      await service.shutdown();
+    }
+  });
+});
+
+describe("PeerService agent type publishing", () => {
+  test("takes one snapshot and reports success, refusal, unsupported and offline, in paired order", async () => {
+    const files = [{ name: "worker.md", content: "Build from this snapshot.\n" }];
+    const readAgentTypeFiles = mock(async () => files);
+    const success = mock(async () => "backup");
+    const refusal = mock(async () => { throw new Error("Could not back up agent types"); });
+    const remote = [
+      { id: ID_REMOTE, name: "Laptop", replaceAgentTypeFiles: success },
+      { id: "ab".repeat(32), name: "Desk", replaceAgentTypeFiles: refusal },
+      { id: "bc".repeat(32), name: "Legacy" },
+      { id: "cd".repeat(32), name: "Away" },
+    ];
+    for (const { id, name } of remote) await addPeer({ id, name });
+    const { service, endpoint, clock } = makeService({ readAgentTypeFiles });
+    endpoint.connectImpl = async id => {
+      const receiver = remote.find(peer => peer.id === id)!;
+      if (receiver.name === "Away") throw new Error("Offline");
+      const link = createMemoryLink("00".repeat(32), id);
+      void serveTrustedConnection(link.b, {
+        setTimer: clock.setTimer, peerName: async () => "paired", log: () => {},
+        snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+        replaceAgentTypeFiles: receiver.replaceAgentTypeFiles,
+      });
+      return serviceConnection(link.a, PEER_ALPN);
+    };
+    try {
+      await service.bootIfPaired();
+      await waitFor(() => service.view().links.filter(link => link.connected).length === 3);
+      expect(await service.publishAgentTypes()).toEqual([
+        { name: "Laptop", error: null },
+        { name: "Desk", error: "Could not back up agent types" },
+        { name: "Legacy", error: "Peer does not support publishing agent types" },
+        { name: "Away", error: "Machine is disconnected" },
+      ]);
+      expect(readAgentTypeFiles).toHaveBeenCalledTimes(1);
+      expect(success).toHaveBeenCalledWith(files);
+      expect(refusal).toHaveBeenCalledWith(files);
+      expect(endpoint.connects).toEqual(remote.map(peer => peer.id));
+    } finally { await service.shutdown(); }
+  });
+
+  test("checks the dashboard caller before reading any files or peers", async () => {
+    const readAgentTypeFiles = mock(async () => []);
+    const caller = gate<string | null>();
+    const { service, calls } = makeService({ remoteStartDenial: caller.promise, readAgentTypeFiles });
+    try {
+      await expect(service.publishAgentTypes()).rejects.toThrow("checking whether publishing agent types is allowed");
+      caller.resolve("Only a human can start an agent on another machine");
+      await flushMicrotasks();
+      await expect(service.publishAgentTypes()).rejects.toThrow("Only a human can publish agent types to paired machines");
+      expect(readAgentTypeFiles).not.toHaveBeenCalled();
+      expect(calls.readPeers).toBe(0);
+    } finally { await service.shutdown(); }
+  });
+
+  test("reports a local snapshot failure for every paired peer", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop" });
+    await addPeer({ id: "ab".repeat(32), name: "Desk" });
+    const readAgentTypeFiles = mock(async () => { throw new Error("Agent type files could not be read"); });
+    const { service, endpoint } = makeService({ readAgentTypeFiles });
+    try {
+      expect(await service.publishAgentTypes()).toEqual([
+        { name: "Laptop", error: "Agent type files could not be read" },
+        { name: "Desk", error: "Agent type files could not be read" },
+      ]);
+      expect(readAgentTypeFiles).toHaveBeenCalledTimes(1);
+      expect(endpoint.connects).toEqual([]);
+    } finally { await service.shutdown(); }
+  });
+
+  test("reports a peer unpaired during the local snapshot", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop" });
+    const { service } = makeService({ readAgentTypeFiles: async () => {
+      await removePeer(ID_REMOTE);
+      return [];
+    } });
+    try {
+      expect(await service.publishAgentTypes()).toEqual([{ name: "Laptop", error: "Machine is no longer paired" }]);
+    } finally { await service.shutdown(); }
+  });
+
+  test("uses the production receiver to replace files for a paired caller without forwarding", async () => {
+    await addPeer({ id: ID_REMOTE, name: "Laptop" });
+    const types = join(home, ".itsybitsy", "agent-types");
+    await Bun.write(join(types, "old.md"), "Old instructions\n");
+    const defaults = defaultPeerServiceDeps("Desk", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null);
+    const readAgentTypeFiles = mock(async () => []);
+    const { service, endpoint } = makeService({
+      remoteStartDenial: "Only a human can start an agent on another machine",
+      readAgentTypeFiles, replaceAgentTypeFiles: defaults.replaceAgentTypeFiles,
+    });
+    endpoint.connectImpl = () => new Promise(() => {});
+    await service.bootIfPaired();
+    const conn = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    try {
+      const files = [{ name: "worker.md", content: "New instructions\n" }];
+      await requestPublishAgentTypes(conn, encodeAgentTypePublish(files), "Desk", createFakeClock().setTimer);
+      expect(await defaults.readAgentTypeFiles!()).toEqual(files);
+      expect(await Bun.file(join(types, "old.md")).exists()).toBe(false);
+      expect(readAgentTypeFiles).not.toHaveBeenCalled();
+    } finally {
+      conn.close(PEER_CLOSE.done, "done");
       await service.shutdown();
     }
   });

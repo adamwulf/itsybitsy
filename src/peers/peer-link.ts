@@ -82,6 +82,8 @@ import { expandTabs } from "../tmux-poller";
 import { stripAnsi } from "../parse-state";
 import { TERMINAL_FRAME } from "./terminal-frame";
 import { TERMINALS_UNAVAILABLE, serveTerminal, type TerminalHostDeps } from "./terminal-host";
+import { AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_TIMEOUT_MS, AGENT_TYPE_PUBLISH_UNAVAILABLE, readAgentTypePublish } from "./agent-type-publish";
+import type { AgentTypeFile } from "./agent-type-files";
 
 export const PEER_ALPN = "itsybitsy/peer/1";
 /** Unframed JSON requests except new-agent. */
@@ -1262,7 +1264,7 @@ export async function requestLifecycle(conn: PairConnection, request: RemoteLife
  * §20.4 "Remote lifecycle commands", "Remote permissions"). An error reply is
  * the other side's refusal and stays one.
  */
-async function exchangeChange<T>(conn: PairConnection, bytes: Uint8Array, decode: (bytes: Uint8Array) => T, machine: string, timeoutMs: number,
+async function exchangeChange<T>(conn: PairConnection, bytes: Uint8Array | Uint8Array[], decode: (bytes: Uint8Array) => T, machine: string, timeoutMs: number,
   options: Omit<ClientOptions, "timeout" | "unknownAfterFin">): Promise<T> {
   const unknown = new Error(`outcome unknown — check ${machine}`);
   try {
@@ -1271,6 +1273,15 @@ async function exchangeChange<T>(conn: PairConnection, bytes: Uint8Array, decode
     if (err instanceof TransferIdleError) throw unknown;
     throw err;
   }
+}
+
+export function requestPublishAgentTypes(conn: PairConnection, request: Uint8Array[], machine: string, setTimer: Timer): Promise<void> {
+  return exchangeChange(conn, request, payload => decodeReply(payload, {
+    success: reply => reply.ok === true ? undefined : NOT_SUCCESS,
+    // Older receivers reject this framed op before reading its body.
+    refusal: reason => reason === "Malformed frame header" ? AGENT_TYPE_PUBLISH_UNAVAILABLE : sendDiagnostic(reason),
+    malformed: "Malformed agent type publish reply",
+  }), machine, AGENT_TYPE_PUBLISH_TIMEOUT_MS, { setTimer });
 }
 
 /**
@@ -1463,7 +1474,7 @@ interface ClientOptions extends OutgoingTransfer {
 
 type StreamReply<T> = { read(stream: Pick<PairStream, "read">, options: FileBodyOptions): Promise<T> };
 /** One owner for the request deadline, both halves of the stream, and teardown. */
-async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array, decode: ((bytes: Uint8Array) => T) | StreamReply<T>, options: ClientOptions): Promise<T> {
+async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | Uint8Array[], decode: ((bytes: Uint8Array) => T) | StreamReply<T>, options: ClientOptions): Promise<T> {
   const { setTimer, timeout, files } = options;
   const deadline = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
@@ -1542,7 +1553,9 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array, decode
   async function writeRequest() {
     options.verifyClient?.();
     if (files?.length) await io(() => active.setPriority(ATTACHMENT_BODY_PRIORITY));
-    if (files) await writeWithProgress(active, bytes, setTimer, signal, () => options.onProgress?.(0));
+    if (Array.isArray(bytes)) {
+      for (const part of bytes) await writeWithProgress(active, part, setTimer, signal);
+    } else if (files) await writeWithProgress(active, bytes, setTimer, signal, () => options.onProgress?.(0));
     else await io(() => active.writeAll(bytes));
     for (const [index, file] of (files ?? []).entries()) {
       signal.throwIfAborted();
@@ -1666,6 +1679,8 @@ export interface PeerResponderDeps {
   peerName(id: string): Promise<string | null>;
   /** The agent list to send: built from the watcher's last fully detected snapshot, with no IO. */
   snapshot(): PeerSnapshot;
+  /** Replace this install's agent types and return the backup path. */
+  replaceAgentTypeFiles?(files: AgentTypeFile[]): Promise<string>;
   receiveMessage?(header: SendHeader, peerId: string, readPeerName: () => Promise<string | null>, body?: Pick<PairStream, "read">, options?: ReceiptOptions): Promise<void>;
   /** The system coordinator's capture, or null when there is none. Never a null `text`. */
   captureCoordinator?(lines: number): Promise<{ state: string; text: string } | null>;
@@ -2307,6 +2322,7 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
       let reply: Uint8Array;
       let stalledRead: Promise<Uint8Array> | undefined;
       let starting = false;
+      let publishing = false;
       const readPeerName = async () => {
         const name = await deps.peerName(conn.remoteId);
         if (name === null) closeQuietly(conn, PEER_CLOSE.notPeer, "not a peer");
@@ -2335,6 +2351,18 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           reply = encodeJson({ ok: true, id: await deps.startAgentWithFiles(header, conn.remoteId, readPeerName, reader, {
             ...receipt, filesReceived: () => writeWithProgress(stream, NEW_AGENT_FILES_RECEIVED, deps.setTimer),
           }) });
+        } else if (op === AGENT_TYPE_PUBLISH_OP) {
+          publishing = true;
+          if (!deps.replaceAgentTypeFiles) throw new Error(AGENT_TYPE_PUBLISH_UNAVAILABLE);
+          const deadline = new AbortController();
+          const cancel = deps.setTimer(AGENT_TYPE_PUBLISH_TIMEOUT_MS, () =>
+            deadline.abort(new TransferIdleError("Agent type snapshot receipt timed out")));
+          const files = await readAgentTypePublish(frame, reader, { ...options, signal: AbortSignal.any([signal, deadline.signal]) }).finally(cancel);
+          const name = await stillPaired();
+          if (name === null) return;
+          const backup = await deps.replaceAgentTypeFiles(files);
+          deps.log(`peer link: ${singleLine(name)} published ${files.length} agent type files; backup: ${singleLine(backup)}`);
+          reply = encodeJson({ ok: true });
         } else throw new Error("Malformed frame header");
       } catch (err) {
         if (err instanceof TransferIdleError) stalledRead = reading;
@@ -2343,6 +2371,7 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
         stopUnreadBody();
         const reason = sendDiagnostic(errorDetail(err));
         if (starting) deps.log(`peer link: new-agent from ${from} failed: ${reason}`);
+        if (publishing) deps.log(`peer link: agent type publish from ${from} failed: ${reason}`);
         reply = encodeErrorReply(reason);
       }
       await sendReply(conn, stream, deps, reply, stopping, stalledRead);

@@ -45,7 +45,7 @@ async function openBrokerDirectory(agentDir: string, name: string, create: boole
 }
 
 export const openBrokerResults = (agentDir: string, create: boolean) => openBrokerDirectory(agentDir, "spawn-results", create);
-export const openBrokerRequests = (agentDir: string) => openBrokerDirectory(agentDir, "spawn-requests", false);
+export const openBrokerRequests = (agentDir: string, create = false) => openBrokerDirectory(agentDir, "spawn-requests", create);
 
 /** Open a single-link regular file through its descriptor. The caller pins
  * the parent for privileged reads. Nonblocking open also refuses FIFOs safely. */

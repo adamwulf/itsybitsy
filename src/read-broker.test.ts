@@ -108,6 +108,19 @@ describe("typed watchdog views", () => {
     expect(result.stderr).toContain("File exceeds the read limit");
   });
 
+  test("a malformed questions document fails while a missing file is empty", async () => {
+    const repo = await cli.addRepo("own");
+    const caller = await cli.addAgent(repo, "caller");
+    await withFixtureWatchdog(caller, deps, async () => {
+      const run = () => cli.run(["questions"], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
+      expect(await run()).toMatchObject({ exitCode: 0, stdout: "No pending questions\n", violations: [] });
+      await Bun.write(userQuestionsFile(repo), '{"questions":"not an array"}');
+      const result = await run();
+      expect(result).toMatchObject({ exitCode: 1, stdout: "", violations: [] });
+      expect(result.stderr).toContain("expected a questions array");
+    });
+  });
+
   test("untrusted request fields are rejected before requester or target lookup", async () => {
     const caller = await cli.addAgent(await cli.addRepo("own"), "caller");
     const id = "0".repeat(32);

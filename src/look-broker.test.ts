@@ -4,9 +4,9 @@ import { chmod, link, mkdir, readdir, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { resetUserHome, setUserHome } from "./home";
-import { handleLookRequest } from "./look-broker";
+import { handleLookRequest, writeLookFrame } from "./look-broker";
 import { agentsDir, machineNameFile, repoIdFile, tmuxSessionName } from "./runtime-names";
-import { processSpawnRequests, spawnRequestDir, spawnResultDir } from "./spawn-broker";
+import { ensureSpawnBrokerDirs, processSpawnRequests, spawnRequestDir, spawnResultDir } from "./spawn-broker";
 import { createCliFixture, withFixtureWatchdog, type CliFixture } from "./test-cli-runner";
 import { spawnCtx } from "./tmux-poller";
 
@@ -156,25 +156,45 @@ describe("ib look watchdog broker", () => {
     expect(captures).toEqual([]);
   });
 
-  test("the watchdog follows a registry checkout alias but refuses a linked runtime directory", async () => {
+  test("registered requester and target checkout aliases preserve the real queue and pane", async () => {
     const own = await cli.addRepo("own");
     const caller = await cli.addAgent(own, "caller");
     const other = await cli.addRepo("other");
     const session = tmuxSessionName(repoId, "target");
     const target = await cli.addAgent(other, "target", { tmux_session: session });
+    const ownAlias = join(cli.root, "requester-alias");
     const alias = join(cli.root, "checkout-alias");
+    await symlink(own, ownAlias);
     await symlink(other, alias);
     await Bun.write(repoIdFile(other), `${repoId}\n`);
     panes.set(session, join(agentsDir(alias), target.id));
     tmux(() => "aliased launch pane\n");
-    await cli.writeRegistry({ repos: [{ path: own, name: "own" }, { path: alias, name: "other" }] });
+    await cli.writeRegistry({ repos: [{ path: ownAlias, name: "own" }, { path: alias, name: "other" }] });
     await Bun.write(join(target.agentDir, "agent.log"), "aliased checkout log\n");
     await symlink(target.agentDir, join(agentsDir(other), "redirect"));
-    await withFixtureWatchdog(caller, requester, async () => {
-      const run = (address: string) => cli.run(["look", address], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
+    const agentDir = join(agentsDir(ownAlias), caller.id);
+    expect(await ensureSpawnBrokerDirs(agentDir)).toBe(spawnRequestDir(caller.agentDir));
+    await withFixtureWatchdog({ ...caller, repoPath: ownAlias, agentDir }, requester, async () => {
+      const run = (address: string) => cli.run(["look", address], {
+        cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true, env: { IB_AGENT_DIR: agentDir },
+      });
       expect(await run("@other/target")).toMatchObject({ exitCode: 0, stdout: "aliased launch pane\n" });
       expect(await run("@other/redirect")).toMatchObject({ exitCode: 1, stdout: "" });
     });
+  });
+
+  test("interrupt releases a follow frame waiting on stdout backpressure", async () => {
+    const interrupt = new AbortController();
+    let complete: ((err?: Error | null) => void) | undefined;
+    const frame = writeLookFrame("output", interrupt.signal, (text, callback) => {
+      expect(text).toBe("output");
+      complete = callback;
+      return false;
+    });
+    expect(complete).toBeDefined();
+    interrupt.abort();
+    await frame;
+    complete?.(new Error("closed pipe"));
   });
 
   test("a replacement target directory cannot publish during a capture", async () => {

@@ -52,7 +52,7 @@ import * as runtimeNames from "./runtime-names";
 
 import { randomBytes } from "crypto";
 import { lstat, mkdir, readdir, realpath, rename, rm, stat, writeFile } from "fs/promises";
-import { join } from "path";
+import { basename, dirname, join, resolve } from "path";
 import { readAgentMeta, type AgentMeta } from "./agents";
 import {
   hasLiveWatchdog,
@@ -118,17 +118,39 @@ export function spawnResultDir(agentDir: string): string {
   return join(agentDir, SPAWN_RESULT_DIRNAME);
 }
 
+/** Only canonicalize the checkout itself. Subsequent opens must pin each
+ * runtime component without following links. The client needs only its own
+ * checkout. A watchdog accepting a configured checkout alias verifies it
+ * against the host registry before using that spelling. */
+export async function physicalBrokerAgentDir(agentDir: string, registryRequiredForAlias = false): Promise<string> {
+  if (!runtimeNames.isExactAgentDir(agentDir) || resolve(agentDir) !== agentDir) throw new Error("Invalid agent queue path");
+  const root = dirname(dirname(dirname(agentDir)));
+  const platformPath = process.platform === "darwin" ? root.replace(/^\/(tmp|var)(?=\/|$)/, "/private/$1") : root;
+  const physical = await realpath(root).catch(err => {
+    if (!registryRequiredForAlias && ["EPERM", "EACCES"].includes((err as NodeJS.ErrnoException).code ?? "")) return platformPath;
+    throw err;
+  });
+  if (registryRequiredForAlias && physical !== platformPath) {
+    const { repos } = await (await import("./registry")).readRegistryStrict();
+    if (!repos.some(repo => repo.path === root || repo.path === platformPath)) throw new Error("Unregistered agent checkout alias");
+  }
+  return physical === platformPath ? agentDir : runtimeNames.agentDir(physical, basename(agentDir));
+}
+
 /** Create both queue directories (the watchdog does this once at start). */
-export async function ensureSpawnBrokerDirs(agentDir: string): Promise<void> {
-  await mkdir(spawnRequestDir(agentDir), { recursive: true });
-  await mkdir(spawnResultDir(agentDir), { recursive: true });
+export async function ensureSpawnBrokerDirs(agentDir: string): Promise<string> {
+  const physical = await physicalBrokerAgentDir(agentDir, true);
+  await (await openBrokerRequests(physical, true)).close();
+  await (await openBrokerResults(physical, true)).close();
+  return spawnRequestDir(physical);
 }
 
 /** Write via a temp name in the same directory, then rename, so a reader never sees half a file. */
-async function writeJsonAtomic(dir: string, name: string, value: unknown, signal?: AbortSignal, createParent = true): Promise<void> {
+async function writeJsonAtomic(dir: string, name: string, value: unknown, signal?: AbortSignal, createParent = true,
+  trackOwner = !createParent): Promise<void> {
   signal?.throwIfAborted();
   if (createParent) await mkdir(dir, { recursive: true });
-  const start = createParent ? 0 : (await import("./peers/transfer-owner")).stagingOwnerStart(process.pid) ?? 0;
+  const start = trackOwner ? (await import("./peers/transfer-owner")).stagingOwnerStart(process.pid) ?? 0 : 0;
   const tmp = join(dir, `.${name}.${process.pid}-${start}-${randomBytes(4).toString("hex")}.tmp`);
   try {
     await writeFile(tmp, JSON.stringify(value), { flag: "wx", mode: 0o600 });
@@ -202,7 +224,13 @@ export async function submitWatchdogRequest(
 
   if (deps.signal?.aborted) return interruptedSend("unpublished");
   try {
-    await writeJsonAtomic(spawnRequestDir(agentDir), `${request.id}.json`, request, deps.signal);
+    if (resultMaxBytes === undefined) {
+      await writeJsonAtomic(spawnRequestDir(agentDir), `${request.id}.json`, request, deps.signal);
+    } else {
+      const dir = await openBrokerRequests(agentDir, true);
+      try { await writeJsonAtomic(await pinnedPath(dir), `${request.id}.json`, request, deps.signal, false, false); }
+      finally { await dir.close(); }
+    }
   } catch (err) {
     if (deps.signal?.aborted) return interruptedSend("unpublished");
     return brokerFail(`Error: could not write the ${wording.request} request: ${err instanceof Error ? err.message : String(err)}`);
@@ -627,7 +655,9 @@ export async function processSpawnRequests(
   repoPath: string,
   deps: SpawnServerDeps = {},
 ): Promise<number> {
-  const agentDir = runtimeNames.agentDir(repoPath, agentId);
+  const agentDir = await physicalBrokerAgentDir(runtimeNames.agentDir(repoPath, agentId), true).catch(() => null);
+  if (!agentDir) return 0;
+  repoPath = dirname(dirname(dirname(agentDir)));
   const nowMs = (deps.now ?? Date.now)();
   await pruneStaleResults(agentDir, nowMs);
 

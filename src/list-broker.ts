@@ -8,7 +8,7 @@ import { isAgentSendProcess } from "./peers/remote-start-caller";
 import { isExactAgentDir, matchWorktreeCaller, worktreeAgentDir } from "./runtime-names";
 import { isSandboxedProcess } from "./sandbox-detect";
 import {
-  brokerFail, SPAWN_CLIENT_TIMEOUT_MS, submitWatchdogRequest, verifyBrokerRequester,
+  brokerFail, physicalBrokerAgentDir, SPAWN_CLIENT_TIMEOUT_MS, submitWatchdogRequest, verifyBrokerRequester,
   type ReadBrokerOp, type SpawnServerDeps,
 } from "./spawn-broker";
 
@@ -19,12 +19,14 @@ export async function resolveReadBrokerCaller(command: "list" | "look" | ReadBro
   const launchDir = process.env.IB_AGENT_DIR;
   const cwd = process.cwd();
   if (launchDir === undefined && !matchWorktreeCaller(cwd)) return null;
-  const agentDir = launchDir ?? worktreeAgentDir(cwd);
-  if (!isExactAgentDir(agentDir) || resolve(agentDir) !== agentDir) {
+  const declared = launchDir ?? worktreeAgentDir(cwd);
+  if (!isExactAgentDir(declared) || resolve(declared) !== declared) {
     return brokerFail(`Error: invalid agent launch directory for 'ib ${command}'`);
   }
+  const agentDir = await physicalBrokerAgentDir(declared).catch(() => null);
+  if (!agentDir) return !launchDir && !isSandboxedProcess() ? null : brokerFail(`Error: cannot identify the agent in ${declared}`);
   const agentId = basename(agentDir);
-  const { meta, error } = await readAgentMeta(agentDir);
+  const { meta, error } = await readAgentMeta(agentDir, true);
   if (!meta || meta.id !== agentId) {
     if (!launchDir && !isSandboxedProcess()) return null;
     return brokerFail(error ?? `Error: cannot identify the agent in ${agentDir}`);

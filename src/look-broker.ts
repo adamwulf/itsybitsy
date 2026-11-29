@@ -93,7 +93,7 @@ export async function routeLookThroughWatchdog(options: LookOptions): Promise<Ib
           ? `\x1b[H\x1b[J${tailLines(snapshot.output, process.stdout.rows || 24).replace(/\n$/, "")}`
           : followDelta(previous, snapshot.output);
         previous = snapshot.output;
-        if (output) await new Promise<void>((resolve, reject) => process.stdout.write(output, err => err ? reject(err) : resolve()));
+        if (output) await writeLookFrame(output, controller.signal);
       }
       if (!controller.signal.aborted) await Bun.sleep(FOLLOW_INTERVAL_MS);
     }
@@ -104,6 +104,22 @@ export async function routeLookThroughWatchdog(options: LookOptions): Promise<Ib
       if (previous !== undefined && process.stdout.isTTY) process.stdout.write("\n");
     }
   }
+}
+
+export function writeLookFrame(output: string, signal: AbortSignal,
+  write: (text: string, callback: (err?: Error | null) => void) => unknown = (text, done) => process.stdout.write(text, done)): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { resolve(); return; }
+    const interrupt = () => resolve();
+    const finish = (err?: Error | null) => {
+      signal.removeEventListener("abort", interrupt);
+      if (err && !signal.aborted) reject(err);
+      else resolve();
+    };
+    signal.addEventListener("abort", interrupt, { once: true });
+    try { write(output, finish); }
+    catch (err) { finish(err instanceof Error ? err : new Error(String(err))); }
+  });
 }
 
 const PANE_PROOF_FORMAT = "#{pane_id}\t#{session_name}\t#{pane_start_command}";

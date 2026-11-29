@@ -1788,9 +1788,8 @@ const defaultSpawnBrokerHooks: SpawnBrokerHooks = {
     await recoverLocalSnapshots(agentDir, localAttachmentVolume.fn);
   },
   setup: async (agentDir) => {
-    const { ensureSpawnBrokerDirs, spawnRequestDir } = await import("./spawn-broker");
-    await ensureSpawnBrokerDirs(agentDir);
-    return spawnRequestDir(agentDir);
+    const { ensureSpawnBrokerDirs } = await import("./spawn-broker");
+    return ensureSpawnBrokerDirs(agentDir);
   },
   process: async (agentId, repoPath, transferJobs, transferSignal) => {
     const { processSpawnRequests } = await import("./spawn-broker");

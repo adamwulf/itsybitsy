@@ -145,11 +145,12 @@ async function readBrokerQuestions(repoPath: string, all: boolean, active: Set<s
   const data = await withPinnedDirectory(runtimeNames.runtimeDir(repoPath), false, async dir =>
     JSON.parse((await readBoundedRegularFile(join(dir, basename(path)), 4 * 1024 * 1024, false, budget.reserve)).text))
     .catch(err => {
-      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw new Error(`Could not safely read questions in ${repoPath}: ${err instanceof Error ? err.message : String(err)}`);
     });
   budget.check();
-  if (!Array.isArray(data?.questions)) return [];
+  if (data === undefined) return [];
+  if (!Array.isArray(data?.questions)) throw new Error(`Malformed questions file in ${repoPath}: expected a questions array`);
   return data.questions.flatMap((q: Partial<PendingQuestion> | null): PendingQuestion[] => {
     if (!q || typeof q.id !== "string" || typeof q.agent !== "string" || !active.has(q.agent) ||
         typeof q.question !== "string" || typeof q.timestamp !== "string" ||

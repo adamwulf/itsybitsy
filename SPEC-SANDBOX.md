@@ -898,8 +898,11 @@ Required in the baseline:
   slot. The target lookup has a five-second deadline. The subsequent Git
   inspection has a separate 15-second deadline, a 25,000-entry limit,
   and a 256 MiB budget for copied or cloned objects and the index. A
-  single index may occupy up to 64 MiB. Merge preflight monitors its
-  generated scratch objects against a separate 64 MiB budget.
+  single index may occupy up to 64 MiB. Merge preflight monitors generated
+  scratch objects against a separate 64 MiB threshold. A single replay may
+  temporarily exceed it between checks. Each replay is limited to 4,096
+  combined tree entries across its three inputs and each output file to at
+  most 512 KiB.
 - **`ib roster <team>` and `ib nickname <agent>`** use the same read path.
   The watchdog resolves active roster members across registered repos without
   rewriting team membership and returns the stored nickname for a resolved
@@ -1296,7 +1299,9 @@ broker's. `src/lifecycle-broker.ts` adds:
   The client sends the original address, so an inaccessible registry entry
   cannot prevent it from submitting the request. The watchdog resolves that
   address, checks it belongs to the requester's repo, and applies the
-  relationship rule to the resolved agent. A
+  relationship rule to the resolved agent. If the account registry itself
+  is unreadable and the caller cannot be verified, the CLI reports that
+  failure before requesting a mutation. A
   `rehire` has no active target: authorize, then `rehireAgent()`.
 - **Nothing rests on an unsealed field of the requester's meta.** `AGENTDIR` is
   a write root for every agent, so every agent can write its own `meta.json`,

@@ -167,6 +167,27 @@ describe("watchdog Git inspection", () => {
     expect(await Bun.file(marker).exists()).toBe(false);
   });
 
+  test("merge preflight bounds the tree entries before starting a scratch replay", async () => {
+    const { caller, repo, git } = await makeCheckout();
+    await Bun.write(join(repo, "file.txt"), "new main line\n");
+    git(repo, "add", "file.txt");
+    git(repo, "commit", "-m", "diverge");
+    let startedMerge = false;
+    diffStatusSpawnCtx.set((cmd, options) => {
+      if (cmd.includes("ls-tree")) {
+        return { stdout: new Response("entry\0".repeat(4097)).body, stderr: null, exited: Promise.resolve(0) };
+      }
+      if (cmd.includes("merge-tree")) startedMerge = true;
+      return (Bun.spawn as SpawnFn)(cmd, options);
+    });
+    const result = await withFixtureWatchdog(caller, deps, () => cli.run(["merge-check", "@other/alias"], {
+      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
+    }));
+    expect(result).toMatchObject({ exitCode: 1, violations: [] });
+    expect(result.stderr).toContain("exceeds 4096 input tree entries per replay");
+    expect(startedMerge).toBe(false);
+  });
+
   test("diff without a target still runs in the current checkout", async () => {
     const { repo } = await makeCheckout();
     const result = await cli.run(["diff", "--stat"], { cwd: repo, sandboxed: true, allowedProcesses: [["git"]] });

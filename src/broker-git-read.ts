@@ -19,6 +19,7 @@ const MAX_GIT_BYTES = 4 * 1024 * 1024;
 const MAX_OBJECT_FILES = 25_000;
 const MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024;
 const MAX_GENERATED_BYTES = 64 * 1024 * 1024;
+const MAX_MERGE_INPUT_ENTRIES = 4_096;
 const GIT_DEADLINE_MS = 15_000;
 const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const REF_COMPONENT = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$/;
@@ -197,7 +198,7 @@ async function safeGitRunner(runner: BoundedGit, git: string, args: string[], en
   // The fixed merge-tree launcher adds a per-file OS limit while the parent
   // watches total generated storage. Arguments are the internal Git argv.
   const command = args[0] === "merge-tree"
-    ? ["/bin/sh", "-c", 'ulimit -f 16384 || exit 1; exec "$@"', "git", git, "--no-pager", ...args]
+    ? ["/bin/sh", "-c", 'ulimit -f 512 || exit 1; exec "$@"', "git", git, "--no-pager", ...args]
     : [git, "--no-pager", ...args];
   const result = await runner.runBounded(command, env);
   if (result.cut || result.halted) throw new Error("Git inspection output exceeds its read limit");
@@ -230,6 +231,24 @@ async function checkGeneratedObjects(root: string, signal: AbortSignal) {
       });
       bytes += info?.size ?? 0;
       if (++entries > MAX_OBJECT_FILES || bytes > MAX_GENERATED_BYTES) throw new Error("Git merge preflight exceeds the scratch object limit");
+    }
+  }
+}
+
+async function boundMergePaths(runner: BoundedGit, git: string, args: string[], env: NodeJS.ProcessEnv) {
+  const base = args[3]?.replace(/^--merge-base=/, "");
+  const sides = args.slice(4);
+  if (!base?.endsWith("^") || !OID.test(base.slice(0, -1)) || sides.length !== 2 || !sides.every(side => OID.test(side))) {
+    throw new Error("Unsupported merge preflight input");
+  }
+  let entries = 0;
+  for (const tree of [base, ...sides]) {
+    const result = await safeGitRunner(runner, git, ["ls-tree", "-r", "-t", "-z", "--full-tree", tree], env);
+    if (result.exitCode !== 0) throw new Error(result.stderr || "Could not inspect merge preflight trees");
+    for (const char of result.stdout) {
+      if (char === "\0" && ++entries > MAX_MERGE_INPUT_ENTRIES) {
+        throw new Error(`Git merge preflight exceeds ${MAX_MERGE_INPUT_ENTRIES} input tree entries per replay`);
+      }
     }
   }
 }
@@ -344,6 +363,12 @@ export async function brokerGitInspection(agent: Agent, request: GitInspection, 
               if (args[0] === "diff") args.splice(1, 0, "--submodule=short");
               if (args[0] === "merge-tree") {
                 await mkdir(generated, { recursive: true });
+                const mergeEnv = { ...env, GIT_OBJECT_DIRECTORY: generated,
+                  GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(join(scratch, "objects")) };
+                // Per-replay path fan-out and the kernel file-size limit
+                // bound writes between samples of the aggregate object store.
+                await boundMergePaths(runner, git, args, mergeEnv);
+                await checkGeneratedObjects(generated, stopGit);
                 let running = true;
                 const monitor = (async () => {
                   while (running) {
@@ -352,9 +377,7 @@ export async function brokerGitInspection(agent: Agent, request: GitInspection, 
                   }
                 })().catch(err => { if (running) exceeded.abort(err); });
                 try {
-                  const result = await safeGitRunner(runner, git, args, {
-                    ...env, GIT_OBJECT_DIRECTORY: generated, GIT_ALTERNATE_OBJECT_DIRECTORIES: JSON.stringify(join(scratch, "objects")),
-                  });
+                  const result = await safeGitRunner(runner, git, args, mergeEnv);
                   await checkGeneratedObjects(generated, stopGit);
                   return result;
                 } finally { running = false; await monitor; }

@@ -1,5 +1,5 @@
 /**
- * Transfers with each peer, of attachments and of watch-log copies (SPEC.md §20.4 "Slow links"): the one
+ * Transfers with each peer (SPEC.md §20.4 "Slow links"): the one
  * place the send and receive paths report to and the poller asks.
  *
  * - {@link TransferActivity.begin} starts one transfer with attachment
@@ -7,7 +7,7 @@
  *   {@link TransferActivity.track}), or the inbound receipt of one once it
  *   owns its body; or a `watch-log` copy (`ib export-logs`): the requester's
  *   receipt of the reply from its header, and the responder's reply write
- *   (service.ts `fetchWatchLog`, peer-link.ts `serveWatchLog`). It logs one
+ *   (service.ts `fetchWatchLog`, peer-link.ts `serveWatchLog`), or an agent type publish. It logs one
  *   watch.log line when the transfer starts and one when it ends: ok or
  *   failed with the reason, bytes moved, elapsed seconds and average KB/s.
  *   Nothing is logged per chunk.
@@ -44,10 +44,10 @@ export interface TransferStart {
   /** The paired name, or null when unknown: the line then names the short id alone. */
   peerName: string | null;
   /** The request that carries the bodies: a watch-log copy's are in its reply. */
-  op: "send" | "new-agent" | "watch-log";
+  op: "send" | "new-agent" | "watch-log" | "publish-agent-types";
   /** Outbound ("to" the peer) or inbound ("from" it). */
   direction: "to" | "from";
-  files: number;
+  files?: number;
   /** The declared size of every body together. */
   bytes: number;
   /**
@@ -106,7 +106,8 @@ export class TransferActivity {
     const began = now();
     const name = start.peerName === null ? "" : `${singleLine(start.peerName)} `;
     const label = `${start.op} ${start.direction} ${name}(${shortPeerId(start.peerId)})`;
-    log(`peer link: transfer started: ${label}: ${start.files} ${start.files === 1 ? "file" : "files"}, ${start.bytes} bytes`);
+    const files = start.files === undefined ? "" : `${start.files} ${start.files === 1 ? "file" : "files"}, `;
+    log(`peer link: transfer started: ${label}: ${files}${start.bytes} bytes`);
     const peer = this.peers.get(start.peerId) ?? { running: 0, lastProgressAt: began };
     this.peers.set(start.peerId, peer);
     peer.running++;

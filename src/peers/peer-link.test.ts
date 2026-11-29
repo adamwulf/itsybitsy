@@ -52,8 +52,10 @@ import {
 import { createFakeClock, createMemoryLink, type MemoryConnection, type MemoryStream } from "./test-pair-transport";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { KERNEL_SANDBOX_STATES } from "../agent-cli";
-import { AGENT_TYPE_PUBLISH_MAX_BYTES, AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_TIMEOUT_MS, encodeAgentTypePublish } from "./agent-type-publish";
+import { AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS, AGENT_TYPE_PUBLISH_MAX_BYTES, AGENT_TYPE_PUBLISH_OP, AgentTypePublishUnconfirmed, encodeAgentTypePublish } from "./agent-type-publish";
 import { decodeFrameHeader, encodeFrameHeader, readHeaderBytes } from "./send-frame";
+import { CHUNK_BYTES, IDLE_TIMEOUT_MS } from "./transfer-limits";
+import { TransferActivity } from "./transfer-activity";
 
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
@@ -97,6 +99,7 @@ function serve(options: { lifecycle?: PeerResponderDeps["lifecycle"]; acknowledg
   const done = serveTrustedConnection(link.b, {
     setTimer: clock.setTimer,
     now: clock.now,
+    transfers: new TransferActivity({ now: clock.now, log: line => logs.push(line) }),
     startAgent: options.startAgent,
     lifecycle: options.lifecycle,
     acknowledgeQuestion: options.acknowledgeQuestion,
@@ -155,7 +158,7 @@ describe("agent type publish protocol", () => {
       const publishing = requestPublishAgentTypes(host.a, encodeAgentTypePublish([]), "Desk", host.clock.setTimer)
         .then(() => { answered = true; });
       await waitFor(() => replace.mock.calls.length === 1);
-      expect(replace).toHaveBeenCalledWith([]);
+      expect(replace).toHaveBeenCalledWith([], expect.any(Function));
       expect(answered).toBe(false);
       await expect(requestPublishAgentTypes(host.a, encodeAgentTypePublish([]), "Desk", host.clock.setTimer))
         .rejects.toThrow("busy, try again");
@@ -191,17 +194,59 @@ describe("agent type publish protocol", () => {
     }
   });
 
-  test("cuts off a stalled body before replacement on the publish-specific deadline", async () => {
+  test("cuts off a stalled inbound body before replacement on the idle deadline", async () => {
     const replace = mock(async () => "backup");
     const host = serve({ replaceAgentTypeFiles: replace });
     try {
       const stream = await host.a.openBi();
       await stream.writeAll(encodeFrameHeader({ op: AGENT_TYPE_PUBLISH_OP, size: 3 }));
-      await waitFor(() => host.clock.pending() === 2);
-      host.clock.advance(AGENT_TYPE_PUBLISH_TIMEOUT_MS);
-      expect(decodeText(await stream.readToEnd(PEER_MAX_REPLY_BYTES))).toEqual({ op: "error", reason: "Agent type snapshot receipt timed out" });
+      await waitFor(() => host.logs.some(line => line.includes("transfer started: publish-agent-types")));
+      host.clock.advance(IDLE_TIMEOUT_MS);
+      expect(decodeText(await stream.readToEnd(PEER_MAX_REPLY_BYTES))).toEqual({ op: "error", reason: `No progress for ${IDLE_TIMEOUT_MS} ms` });
       expect(replace).not.toHaveBeenCalled();
     } finally {
+      host.a.close(PEER_CLOSE.done, "done");
+      await host.done;
+    }
+  });
+
+  test("keeps an active body over multiple idle windows and starts the ACK deadline after receipt", async () => {
+    const saved = Promise.withResolvers<string>();
+    const replace = mock(() => saved.promise);
+    const host = serve({ replaceAgentTypeFiles: replace });
+    const open = host.a.openBi.bind(host.a);
+    const content = "a".repeat(3 * CHUNK_BYTES);
+    const request = encodeAgentTypePublish([{ name: "worker.md", content }]);
+    const pauses = Array.from({ length: 4 }, () => Promise.withResolvers<void>());
+    let openingWrites = 0;
+    const mockOpen = spyOn(host.a, "openBi").mockImplementation(async () => {
+      const stream = await open();
+      const write = stream.write.bind(stream);
+      stream.write = async bytes => {
+        const index = openingWrites++;
+        if (index > 0) await pauses[index - 1]!.promise;
+        return write(bytes);
+      };
+      return stream;
+    });
+    const onProgress = mock((_bytes: number) => {});
+    try {
+      const received = requestPublishAgentTypes(host.a, request, "Desk", host.clock.setTimer, onProgress).catch(error => error);
+      for (const [index, pause] of pauses.entries()) {
+        await waitFor(() => openingWrites === index + 2);
+        host.clock.advance(Math.floor(IDLE_TIMEOUT_MS * 0.75));
+        pause.resolve();
+      }
+      await waitFor(() => replace.mock.calls.length === 1 && host.clock.pending() === 2);
+      expect(onProgress).toHaveBeenCalledWith(request[1].length);
+      expect(host.a.closeInfo()).toBeNull();
+      host.clock.advance(AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS);
+      await Bun.sleep(0);
+      host.clock.advance(750);
+      expect(await received).toBeInstanceOf(AgentTypePublishUnconfirmed);
+    } finally {
+      saved.resolve("backup");
+      mockOpen.mockRestore();
       host.a.close(PEER_CLOSE.done, "done");
       await host.done;
     }
@@ -227,12 +272,44 @@ describe("agent type publish protocol", () => {
     try {
       await expect(requestPublishAgentTypes(host.a, encodeAgentTypePublish([]), "Desk", host.clock.setTimer))
         .rejects.toThrow("outcome unknown — check Desk");
-      expect(replace).toHaveBeenCalledWith([]);
+      expect(replace).toHaveBeenCalledWith([], expect.any(Function));
     } finally {
       host.a.close(PEER_CLOSE.done, "done");
       await host.done;
     }
   });
+
+  for (const interruptedBy of ["unpairing", "disconnect"] as const) {
+    test(`checks ${interruptedBy} again while the staged replacement waits to commit`, async () => {
+      const staged = Promise.withResolvers<void>();
+      const commit = Promise.withResolvers<void>();
+      const done = Promise.withResolvers<void>();
+      let installed = false;
+      const host = serve({ replaceAgentTypeFiles: async (_files, beforeCommit) => {
+        staged.resolve();
+        await commit.promise;
+        try {
+          await beforeCommit();
+          installed = true;
+          return "backup";
+        } finally { done.resolve(); }
+      } });
+      try {
+        const result = requestPublishAgentTypes(host.a, encodeAgentTypePublish([]), "Desk", host.clock.setTimer).catch(error => error);
+        await staged.promise;
+        if (interruptedBy === "unpairing") host.peers.clear();
+        else host.a.close(PEER_CLOSE.done, "disconnect before commit");
+        commit.resolve();
+        await done.promise;
+        expect(installed).toBe(false);
+        if (interruptedBy === "unpairing") expect(await result).toEqual(new PeerErrorReply("Machine is no longer paired"));
+        else expect(await result).toBeInstanceOf(AgentTypePublishUnconfirmed);
+      } finally {
+        host.a.close(PEER_CLOSE.done, "done");
+        await host.done;
+      }
+    });
+  }
 
   test("reports an older receiver's early framed refusal as unsupported", async () => {
     const { a, b } = createMemoryLink(ID_A, ID_B);

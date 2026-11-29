@@ -97,7 +97,12 @@ function makeNetwork(iroh: Iroh) {
       remoteStartDenial: null,
       remoteSpawn, remoteLifecycle,
       readAgentTypeFiles: () => inHome(home, readAgentTypeFiles),
-      replaceAgentTypeFiles: files => inHome(home, () => replaceAgentTypeFiles(files)),
+      replaceAgentTypeFiles: async (files, beforeCommit) => {
+        // The replacement captures its path synchronously. Release the test's
+        // home lock before its pairing callback re-enters it through readPeers.
+        const { replacing } = await inHome(home, async () => ({ replacing: replaceAgentTypeFiles(files, beforeCommit) }));
+        return replacing;
+      },
       receiveMessage: (header, peerId, _peerName, body, options) => inHome(home, () =>
         receive(header, peerId, async () => (await readPeers()).find(p => p.id === peerId)?.name ?? null, body, options)),
 

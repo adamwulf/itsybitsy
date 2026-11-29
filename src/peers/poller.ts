@@ -23,7 +23,7 @@
  *   that times out leaves the connection open and keeps waiting for its late
  *   reply, still holding its slot (`inFlight`, `paneReads`), so nothing piles
  *   up behind it on the slow link. It holds while a transfer with the peer (a
- *   send or new-agent with files, or a watch-log copy; either direction,
+ *   send or new-agent with files, a watch-log copy, or an agent type publish; either direction,
  *   either connection) is running and has moved bytes within
  *   TRANSFER_PROGRESS_WINDOW_MS (60 s), or this machine's watch-log reply to
  *   the peer ended ok within that window. The link's state stays as it was
@@ -84,7 +84,8 @@ import {
 import type { PairConnection } from "./pairing";
 import { shortPeerId, type Peer } from "./store";
 import { IrohError } from "./iroh";
-import { TRANSFER_PROGRESS_WINDOW_MS } from "./transfer-activity";
+import { TRANSFER_PROGRESS_WINDOW_MS, type TransferActivity } from "./transfer-activity";
+import { AGENT_TYPE_PUBLISH_OP, type AgentTypePublishRequest } from "./agent-type-publish";
 
 export const PEER_POLL_INTERVAL_MS = 5_000;
 // The agents poll's deadline lives with the request in peer-link.ts.
@@ -287,10 +288,15 @@ export class PeerPoller {
     return link?.connected && link.conn?.closeInfo() === null ? link.conn : null;
   }
 
-  async publishAgentTypes(peerId: string, request: Uint8Array[], name: string): Promise<void> {
+  async publishAgentTypes(peerId: string, request: AgentTypePublishRequest, name: string, transfers: TransferActivity): Promise<void> {
     const conn = this.connectedConnection(peerId);
-    if (!conn) throw new Error("Machine is disconnected");
-    await requestPublishAgentTypes(conn, request, name, this.deps.setTimer);
+    if (!conn) {
+      const link = this.links.get(peerId);
+      const status = link?.connected ? "offline" : peerLinkStatus(link);
+      throw new Error(`Publish was not attempted because the peer is ${status}`);
+    }
+    await transfers.track({ peerId, peerName: name, op: AGENT_TYPE_PUBLISH_OP, direction: "to", bytes: request[1].length },
+      progress => requestPublishAgentTypes(conn, request, name, this.deps.setTimer, progress));
   }
 
   async fetchPane(peerId: string, target: PeerPaneTarget, lines: number): Promise<PeerPane> {

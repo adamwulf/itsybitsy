@@ -131,7 +131,7 @@ import type { AgentProbe } from "../agent-probe";
 import { encodeWatchLogOutput, readWatchLogFiles, type PeerWatchLog } from "./watch-log-files";
 import { IB_VERSION } from "../ib-version";
 import { readAgentTypeFiles, replaceAgentTypeFiles, type AgentTypeFile } from "./agent-type-files";
-import { encodeAgentTypePublish } from "./agent-type-publish";
+import { AgentTypePublishUnconfirmed, encodeAgentTypePublish, type AgentTypePublishRequest } from "./agent-type-publish";
 
 // ---------------------------------------------------------------------------
 // What the service needs from a bound endpoint. The wrapper's IrohEndpoint,
@@ -350,6 +350,8 @@ export interface PeerSessionView {
 }
 
 export interface IncomingTransfer { id: string; label: string; bytes: number; total: number }
+
+export interface PeerAgentTypePublishResult { name: string; error: string | null; unknown?: true }
 
 export interface PeerServiceView {
   incoming?: IncomingTransfer[];
@@ -1073,13 +1075,15 @@ export class PeerService {
   }
 
   /** Publish one snapshot to the peers paired when the dashboard action began. */
-  async publishAgentTypes(): Promise<{ name: string; error: string | null }[]> {
+  async publishAgentTypes(): Promise<PeerAgentTypePublishResult[]> {
     if (this.remoteStartDenial !== null) throw new Error(remotePublishAgentTypesDenial(this.remoteStartDenial));
     const readCurrentPeers = () => waitForIO({ setTimer: this.deps.setTimer }, () => this.deps.readPeers());
     const peers = await readCurrentPeers();
     if (!peers.length) return [];
+    const unavailable = this.unavailable() ?? (this.poller.isRunning ? null : "Peering is not running.");
+    if (unavailable !== null) return peers.map(({ name }) => ({ name, error: unavailable }));
 
-    let request: Uint8Array[];
+    let request: AgentTypePublishRequest;
     let stillPaired: Set<string>;
     const publishError = (err: unknown) => cleanRemoteText(errorDetail(err)) || "Agent type publish failed";
     try {
@@ -1091,13 +1095,13 @@ export class PeerService {
       return peers.map(({ name }) => ({ name, error }));
     }
 
-    return Promise.all(peers.map(async ({ id, name }) => {
+    return Promise.all(peers.map(async ({ id, name }): Promise<PeerAgentTypePublishResult> => {
       try {
         if (!stillPaired.has(id)) throw new Error("Machine is no longer paired");
-        await this.poller.publishAgentTypes(id, request, name);
+        await this.poller.publishAgentTypes(id, request, name, this.transfers);
         return { name, error: null };
       } catch (err) {
-        return { name, error: publishError(err) };
+        return { name, error: publishError(err), ...(err instanceof AgentTypePublishUnconfirmed && { unknown: true }) };
       }
     }));
   }

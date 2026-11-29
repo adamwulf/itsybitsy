@@ -100,11 +100,11 @@ function validFile(value: unknown): value is AttachmentEntry {
 }
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 
-export async function readHeaderBytes(stream: ReadStream, size: number, options: FileBodyOptions): Promise<Buffer> {
+export function readHeaderBytes(stream: ReadStream, size: number, options: FileBodyOptions): Promise<Buffer> {
   return readExactBytes(stream, size, options, "send header");
 }
 
-export async function readExactBytes(stream: ReadStream, size: number, options: FileBodyOptions, description: string): Promise<Buffer> {
+export async function readExactBytes(stream: ReadStream, size: number, options: FileBodyOptions, description: string, progress?: (bytes: number) => void): Promise<Buffer> {
   const buffer = Buffer.allocUnsafe(size);
   let offset = 0;
   while (offset < size) {
@@ -114,6 +114,7 @@ export async function readExactBytes(stream: ReadStream, size: number, options: 
     if (chunk.length > limit) throw new Error(`Read exceeded requested ${description} size`);
     buffer.set(chunk, offset);
     offset += chunk.length;
+    progress?.(offset);
   }
   return buffer;
 }

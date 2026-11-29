@@ -1261,23 +1261,15 @@ broker's. `src/lifecycle-broker.ts` adds:
   requests identify their target by exact ID. Only `merge` accepts `keep`.
 - **Client** — The CLI attempts the watchdog route before resolving an active
   target in the sandbox. `rehire` supplies the archived target address.
-  **Only one kind of caller is routed: a worktree agent inside its own
-  itsybitsy sandbox.** For every other caller it returns null and the command
-  runs directly, exactly as before:
-  - a process that is not sandboxed (`isSandboxedProcess()`);
-  - a sandboxed shell that is not, or cannot be shown to be, an agent;
-  - a `worktree:false` agent (per-repo coordinator, Claude `--no-worktree`).
-    Its profile grants the repo root (its `WORKTREE`), so the direct path works;
-    and its per-agent watchdog leaves its loop at once because there is no
-    `<agentDir>/repo`, so it has no heartbeat and nobody to serve a request.
-    Its profile does not reach the repo's remotes, so its merge into main
-    skips the pull that SPEC.md §3.4 step 0 does first and says so in the
-    result;
-  - an agent whose itsybitsy sandbox is off (`meta.sandbox.enabled === false`).
-    `isSandboxedProcess()` is still true for a codex agent in that mode — it
-    sits in codex's own sandbox (the `itsybitsy_agent` permission profile),
-    which grants the git common dir, the worktree's Git admin dir and
-    `<repo>/.itsybitsy` — and such an agent has no seal to verify.
+  Worktree agents with the ItsyBitsy sandbox enabled submit requests to
+  their watchdog. Operators run lifecycle commands directly. For `merge` and
+  `retire`, a worktree agent running only under Codex's native sandbox uses
+  the direct handler inside that sandbox after the CLI verifies the caller,
+  the same-repo target, and the manager or spawner relationship. A direct
+  merge also requires a verified destination checkout. A sandboxed
+  shared-checkout caller identified by process ancestry can retire a target
+  it manages or spawned. When the CLI lacks independent evidence of a merge
+  destination, it directs the caller to an operator terminal.
 
   This only routes; it grants nothing. A caller that edits its own `meta.json`
   to get the direct path runs the command inside its real sandbox, where it

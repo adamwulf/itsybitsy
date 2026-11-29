@@ -7,6 +7,9 @@
  */
 
 import { test, expect, describe } from "bun:test";
+import { chmod, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   type SandboxCommandRunner,
   resolveSandboxExecPath,
@@ -165,6 +168,64 @@ describe("sandboxProxyScriptPreamble", () => {
     expect(preamble).not.toContain('PROXY_PID=$(cat "$PROXY_PID_FILE")');
     // The pid still lands in the --pid-file for the coordinator to read.
     expect(preamble).toContain("--pid-file \"$PROXY_PID_FILE\"");
+  });
+
+  test.each([
+    { label: "per-agent", opts: { agentDir: "/agents/x", port: 41999, agentId: "agent-x" } },
+    { label: "@system coordinator", opts: { agentDir: "/coord/home", port: 42000, persistPidToMeta: false } },
+  ])("$label: echoes the sandbox-enabled banner after the proxy exports", ({ opts }) => {
+    const preamble = sandboxProxyScriptPreamble(opts);
+    const banner = 'echo "itsybitsy sandbox ENABLED: this agent runs inside the itsybitsy macOS Seatbelt sandbox; ' +
+      'network goes only through its proxy (pid $(cat "$PROXY_PID_FILE" 2>/dev/null), localhost:$PROXY_PORT)."';
+    const confined = 'echo "Any yolo, bypass-permissions or full-access mode the CLI reports below is still confined by this sandbox."';
+    expect(preamble).toContain(banner);
+    expect(preamble).toContain(confined);
+    // Printed only once the proxy launched (a failed launch exits before it).
+    expect(preamble.indexOf(banner)).toBeGreaterThan(preamble.indexOf('export NO_PROXY="$no_proxy"'));
+  });
+
+  test("the banner renders the proxy pid and port when the preamble runs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sandbox-banner-"));
+    try {
+      await mkdir(join(dir, "bin"));
+      // A stand-in `ib` that writes the pid file as sandbox-proxy-launch does.
+      const fakeIb = join(dir, "bin", "ib");
+      await Bun.write(fakeIb, [
+        "#!/bin/bash",
+        'while [[ $# -gt 0 ]]; do',
+        '  if [[ "$1" == "--pid-file" ]]; then echo 4242 > "$2"; echo 4242; fi',
+        "  shift",
+        "done",
+        "",
+      ].join("\n"));
+      await chmod(fakeIb, 0o755);
+      // `kill() { :; }` + `trap - EXIT`: the preamble's EXIT cleanup must never
+      // signal whatever real process happens to own the fake pid.
+      const script = 'log() { :; }\nkill() { :; }\n' +
+        sandboxProxyScriptPreamble({ agentDir: dir, port: 41999, persistPidToMeta: false }) +
+        "trap - EXIT\n";
+      const proc = Bun.spawn(["/bin/bash", "-c", script], {
+        env: { PATH: `${join(dir, "bin")}:/usr/bin:/bin` },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+      expect(stdout.split("\n")).toEqual([
+        "4242",
+        "itsybitsy sandbox ENABLED: this agent runs inside the itsybitsy macOS Seatbelt sandbox; " +
+          "network goes only through its proxy (pid 4242, localhost:41999).",
+        "Any yolo, bypass-permissions or full-access mode the CLI reports below is still confined by this sandbox.",
+        "",
+      ]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("throws when persistPidToMeta is true but no agentId is supplied", () => {

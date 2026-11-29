@@ -190,6 +190,12 @@ setsid sandbox-exec -f "$AGENT_DIR/sandbox.sb" \
   claude --session-id "$UUID" $ARGS "$(cat $PROMPT)" &
 ```
 
+Once the proxy is up, the shared preamble (`sandboxProxyScriptPreamble` in
+`src/sandbox-launch.ts`) also echoes an "itsybitsy sandbox ENABLED" banner (proxy
+pid + port) into the pane, so a CLI that reports its own yolo / full-access mode
+(codex under `-a never -s danger-full-access`) is not mistaken for an unconfined
+agent. It goes to the pane only, never agent.log.
+
 ✅ **Spike-confirmed (`docs/SANDBOX-SPIKE-FINDINGS.md`):** `sandbox-exec` execs
 in place — `$!` *is* `claude`, PID/watchdog unchanged; the `env`-link drop works
 (proxy vars propagate); claude honors `HTTPS_PROXY` natively (no `NODE_OPTIONS`).

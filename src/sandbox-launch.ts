@@ -145,6 +145,10 @@ export interface SandboxProxyPreambleOptions {
  * `--pid-file` and recorded in meta.json via `ib write-proxy-pid`. With it false
  * the meta write is omitted (the coordinator has no meta.json) and only the
  * `--pid-file` carries the pid.
+ *
+ * Once the proxy is up it echoes a two-line "itsybitsy sandbox ENABLED" banner
+ * to the pane, so a CLI that announces its own yolo / full-access mode is not
+ * mistaken for an unconfined agent.
  */
 export function sandboxProxyScriptPreamble(opts: SandboxProxyPreambleOptions): string {
   const persistPidToMeta = opts.persistPidToMeta ?? true;
@@ -186,5 +190,9 @@ export HTTP_PROXY="$http_proxy"
 export HTTPS_PROXY="$http_proxy"
 export no_proxy="localhost,127.0.0.1,::1"
 export NO_PROXY="$no_proxy"
+# Tell whoever watches the pane that a CLI announcing its own yolo / full-access
+# mode still runs INSIDE the Seatbelt wrapper below. Pane only, not agent.log.
+echo "itsybitsy sandbox ENABLED: this agent runs inside the itsybitsy macOS Seatbelt sandbox; network goes only through its proxy (pid $(cat "$PROXY_PID_FILE" 2>/dev/null), localhost:$PROXY_PORT)."
+echo "Any yolo, bypass-permissions or full-access mode the CLI reports below is still confined by this sandbox."
 `;
 }

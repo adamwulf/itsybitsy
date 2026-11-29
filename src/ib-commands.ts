@@ -3836,9 +3836,8 @@ export interface MergeAgentOptions {
    */
   keep?: boolean;
   /**
-   * Set ONLY by the watchdog lifecycle broker (lifecycle-broker.ts), which runs
-   * the merge for a sandboxed agent. The watchdog's own cwd and tmux
-   * environment say nothing about that agent, so the broker states where the
+   * Set ONLY by lifecycle routing for a verified agent worktree. The
+   * invoking process may have a different cwd, so routing states where the
    * requester is: `cwd` stands in for `process.cwd()`, and the caller counts
    * as an agent (a `--ff-only` merge) without the cwd / tmux probe.
    */

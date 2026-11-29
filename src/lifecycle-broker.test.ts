@@ -59,7 +59,7 @@ describe("lifecycle broker", () => {
   /** Put an agent's meta.json on disk for lookup and relationship checks. */
   async function writeAgent(id: string, meta: Record<string, unknown>): Promise<void> {
     await mkdir(join(agentsDir, id), { recursive: true });
-    await Bun.write(join(agentsDir, id, "meta.json"), JSON.stringify({ id, ...meta }));
+    await Bun.write(join(agentsDir, id, "meta.json"), JSON.stringify({ id, worktree: true, claude_pid: "", ...meta }));
   }
 
   const agentRecord = (id: string): Agent =>
@@ -189,6 +189,15 @@ describe("lifecycle broker", () => {
       expect(spawned).toEqual([]);
       expect(await result(ID_A)).toEqual({ v: 1, id: ID_A, ok: true, exitCode: 0, stdout: `Closed agent: ${CHILD_ID}`, stderr: "" });
       expect(await readdir(spawnRequestDir(agentDir))).toEqual([]);
+    });
+
+    test("a legacy exact request rejects a matching id with invalid identity metadata", async () => {
+      await writeAgent(CHILD_ID, { manager: MANAGER_ID, claude_pid: "not a pid" });
+      const { deps, retired } = server();
+      await queue(ID_A, retireRequest(ID_A));
+      await processSpawnRequests(MANAGER_ID, repo, deps);
+      expect(retired).toEqual([]);
+      expect((await result(ID_A)).ok).toBe(false);
     });
 
     test("a spawn request in the same queue still spawns", async () => {
@@ -857,6 +866,23 @@ describe("early lifecycle CLI routing", () => {
     } finally { await cli.cleanup(); }
   });
 
+  test("an unreadable account registry refuses sealed lifecycle routing explicitly", async () => {
+    const cli = await createCliFixture();
+    try {
+      const repo = await cli.addRepo("own");
+      const caller = await cli.addAgent(repo, MANAGER_ID, { sandbox: { enabled: true } });
+      const child = await cli.addAgent(repo, CHILD_ID, { manager: caller.id });
+      const registry = join(cli.home, ".itsybitsy", "repos.json");
+      await chmod(registry, 0o000);
+      const result = await cli.run(["retire", child.id], {
+        cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd, accountHome: cli.home, actions: { retireAgent: "record" },
+      });
+      expect(result).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+      expect(result.stderr).toContain("Cannot read the account repository registry for caller verification");
+      expect(await Bun.file(spawnRequestDir(caller.agentDir)).exists()).toBe(false);
+    } finally { await cli.cleanup(); }
+  });
+
   test("an authorized native-only Codex retirement stays in the client and refuses unverifiable attribution", async () => {
     const cli = await createCliFixture();
     try {
@@ -877,6 +903,12 @@ describe("early lifecycle CLI routing", () => {
       const denied = await cli.run(["retire", "stranger"], options);
       expect(denied).toMatchObject({ exitCode: 1, actions: [], violations: [] });
       expect(denied.stderr).toContain("only the manager or spawner");
+      const frozen = join(caller.agentDir, "meta.json");
+      const meta = await Bun.file(frozen).json();
+      await Bun.write(frozen, JSON.stringify({ ...meta, agentType: "repo-coordinator" }));
+      const impostor = await cli.run(["retire", "stranger"], options);
+      expect(impostor).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+      expect(impostor.stderr).toContain("only the manager or spawner");
 
       for (const op of ["merge", "retire"]) {
         const outside = await cli.run([op, child.id], { ...options, cwd: cli.cwd });
@@ -884,7 +916,6 @@ describe("early lifecycle CLI routing", () => {
         expect(outside.stderr).toContain("cannot verify a sandboxed worktree caller");
       }
 
-      const frozen = join(caller.agentDir, "meta.json");
       await chmod(frozen, 0o000);
       const unreadable = await cli.run(["retire", child.id], options);
       expect(unreadable).toMatchObject({ exitCode: 1, actions: [], violations: [] });
@@ -892,6 +923,27 @@ describe("early lifecycle CLI routing", () => {
       const filtered = await cli.run(["retire", child.id], { ...options, cwd: cli.cwd, env: {} });
       expect(filtered).toMatchObject({ exitCode: 1, actions: [], violations: [] });
       expect(filtered.stderr).toContain("cannot verify a sandboxed worktree caller");
+    } finally { await cli.cleanup(); }
+  });
+
+  test("an attributed native merge outside the checkout keeps agent fast-forward context", async () => {
+    const cli = await createCliFixture();
+    try {
+      const repo = await cli.addRepo("own");
+      const caller = await cli.addAgent(repo, MANAGER_ID, {
+        model: "codex:gpt-5.1-codex", sandbox: { enabled: false }, claude_pid: "4242", claude_pid_epoch: 1_700_000_000,
+      });
+      const child = await cli.addAgent(repo, CHILD_ID, { manager: caller.id });
+      const result = await cli.run(["merge", child.id, "--keep"], {
+        cwd: cli.cwd, sandboxed: true, actions: { mergeAgent: "record" }, env: { IB_AGENT_DIR: caller.agentDir },
+        ancestry: { pid: 5000, parents: [[5000, 4242], [4242, 1]], identityCurrent: true },
+      });
+      expect(result).toMatchObject({ exitCode: 0, violations: [] });
+      expect(result.actions.map(action => action.name)).toEqual(["mergeAgent"]);
+      const [target, destination, options] = result.actions[0]!.args;
+      expect(target).toMatchObject({ id: child.id });
+      expect(destination).toBe(caller.sessionCwd);
+      expect(options).toMatchObject({ keep: true, _brokeredCaller: { cwd: caller.sessionCwd } });
     } finally { await cli.cleanup(); }
   });
 

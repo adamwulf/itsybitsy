@@ -43,6 +43,12 @@ interface CallerDeps extends CallerLookupOptions {
   identityCurrent?: (pid: number, epoch: number | undefined) => boolean;
 }
 
+export class CallerRegistryReadError extends Error {
+  constructor(cause: unknown) {
+    super("Cannot read the account repository registry for caller verification", { cause });
+  }
+}
+
 function readParentPids(): Map<number, number> {
   const result = Bun.spawnSync(["/bin/ps", "-axo", "pid=,ppid="], {
     stdout: "pipe", stderr: "pipe", timeout: 2_000,
@@ -107,6 +113,7 @@ async function registeredRoots(registryHome: string, strict: boolean, worktreeRo
     registry = await file.json();
   } catch (err) {
     if (strict && (err as NodeJS.ErrnoException).code === "ENOENT") return { roots: [] };
+    if (strict && ["EACCES", "EPERM"].includes((err as NodeJS.ErrnoException).code ?? "")) throw new CallerRegistryReadError(err);
     throw err;
   }
   if (!registry || !Array.isArray(registry.repos)) throw new Error("Cannot verify caller: invalid repository registry");

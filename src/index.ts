@@ -1946,10 +1946,12 @@ export async function main() {
       if (parsedMerge.unknown.length > 0) {
         console.error(`Warning: unknown arguments ignored: ${parsedMerge.unknown.join(" ")}`);
       }
-      const mergeDirect = async (agent: Agent, cwd = process.cwd()) => {
-        const resolved = resolveMergeTargetDir(agent, cwd);
+      const mergeDirect = async (agent: Agent, callerWorktree?: string) => {
+        const resolved = resolveMergeTargetDir(agent, callerWorktree ?? process.cwd());
         if (!resolved.ok) return { ok: false, exitCode: 1, stdout: "", stderr: resolved.error };
-        return cliActions.mergeAgent(agent, resolved.targetDir, { keep: parsedMerge.keep });
+        return cliActions.mergeAgent(agent, resolved.targetDir, {
+          keep: parsedMerge.keep, ...(callerWorktree && { _brokeredCaller: { cwd: callerWorktree } }),
+        });
       };
       // A sandboxed WORKTREE agent cannot merge an agent itself (every git call
       // on the main repo root fails, and the close cannot write the archive),

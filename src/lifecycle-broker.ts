@@ -80,7 +80,7 @@ import {
 import { listRepos, repoDisplayName } from "./registry";
 import { boundedBrokerTargetReader, brokerAgentDirectory, validBrokerAddress, withReadBrokerLookup } from "./read-broker-context";
 import { isSandboxedProcess } from "./sandbox-detect";
-import { hasGitWorktreeBacklink } from "./no-worktree-caller";
+import { CallerRegistryReadError, hasGitWorktreeBacklink } from "./no-worktree-caller";
 import {
   brokerFail,
   isSameDirectory,
@@ -285,7 +285,10 @@ export async function routeLifecycleThroughWatchdog(
       includeVerifiedWorktree: true, includeWorktreePids: true, worktreeLaunchDir: launchDir,
       requireCompleteLookup: true,
     });
-  } catch { return unknown(); }
+  } catch (err) {
+    if (err instanceof CallerRegistryReadError) return brokerFail(`Error: ${err.message}. Retry from an operator terminal if necessary.`);
+    return unknown();
+  }
   if (!caller) return launchDir !== undefined || inWorktree ? unknown() : null;
   if (launchDir !== undefined && launchDir !== caller.agentDir) return unknown();
   if (caller.meta.worktree === false) return null;
@@ -313,7 +316,9 @@ async function runNativeLifecycleDirect(
   if (!resolved.agent) return brokerFail(resolved.error ?? `Agent not found: ${target}`);
   const agent = resolved.agent;
   if (id === agent.id || await isSameDirectory(agent.storageDir!, caller.agentDir)) return brokerFail(`Error: '${id}' cannot ${op} itself`);
-  const denied = await authorizeLifecycle(op, agent.id, id, runtimeNames.agentsDir(caller.repoPath), caller.meta, agent);
+  // Native worktree metadata has no seal. It cannot establish the shared
+  // coordinator role or authority to act as a coordinator sentinel.
+  const denied = await authorizeLifecycle(op, agent.id, id, runtimeNames.agentsDir(caller.repoPath), { ...caller.meta, agentType: undefined }, agent);
   return denied ? brokerFail(denied) : run(agent, join(caller.agentDir, "repo"));
 }
 
@@ -374,7 +379,7 @@ async function findAgentInRepo(repoPath: string, agentId: string): Promise<Agent
   const name = repo ? repoDisplayName(repo) : basename(repoPath);
   const { agents } = await readBrokerTargetAgents([{ path: repoPath, name }]);
   const directory = runtimeNames.agentDir(repoPath, agentId);
-  return agents.find((agent) => agent.storageDir === directory && agent.id === agentId) ?? null;
+  return agents.find(agent => agent.storageDir === directory && agent.id === agentId && !agent.metadataError) ?? null;
 }
 
 async function resolveActiveLifecycleAddress(op: "merge" | "retire", target: string, repoPath: string, signal?: AbortSignal) {

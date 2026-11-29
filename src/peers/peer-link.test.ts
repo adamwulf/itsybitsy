@@ -252,6 +252,62 @@ describe("agent type publish protocol", () => {
     }
   });
 
+  test("keeps waiting when local FIN precedes more than one idle window of remote ingress", async () => {
+    const replace = mock(async () => "backup");
+    const host = serve({ replaceAgentTypeFiles: replace });
+    const files = [{ name: "worker.md", content: "a".repeat(2 * CHUNK_BYTES) }];
+    const localFin = Promise.withResolvers<void>();
+    const pauses = Array.from({ length: 3 }, () => Promise.withResolvers<void>());
+    let pendingBodyReads = 0;
+    const open = host.a.openBi.bind(host.a);
+    const accept = host.b.acceptBi.bind(host.b);
+    const mockOpen = spyOn(host.a, "openBi").mockImplementation(async () => {
+      const stream = await open();
+      const finish = stream.finish.bind(stream);
+      stream.finish = async () => {
+        await finish();
+        localFin.resolve();
+      };
+      return stream;
+    });
+    const mockAccept = spyOn(host.b, "acceptBi").mockImplementation(async () => {
+      const stream = await accept();
+      const read = stream.read.bind(stream);
+      let reads = 0;
+      stream.read = async limit => {
+        // The first three reads consume the frame prefix and header.
+        const pause = pauses[reads++ - 3];
+        if (pause) {
+          pendingBodyReads++;
+          await pause.promise;
+        }
+        return read(limit);
+      };
+      return stream;
+    });
+    const progress = mock((_bytes: number) => {});
+    try {
+      const result = requestPublishAgentTypes(host.a, encodeAgentTypePublish(files), "Desk", host.clock.setTimer, progress).catch(error => error);
+      await localFin.promise;
+      for (const [index, pause] of pauses.entries()) {
+        await waitFor(() => pendingBodyReads === index + 1);
+        const reports = progress.mock.calls.length;
+        host.clock.advance(25_000);
+        expect(replace).not.toHaveBeenCalled();
+        pause.resolve();
+        await waitFor(() => progress.mock.calls.length > reports);
+      }
+      expect(await result).toBeUndefined();
+      expect(replace).toHaveBeenCalledWith(files, expect.any(Function));
+    } finally {
+      for (const pause of pauses) pause.resolve();
+      mockOpen.mockRestore();
+      mockAccept.mockRestore();
+      host.a.close(PEER_CLOSE.done, "done");
+      await host.done;
+    }
+  });
+
   test("rechecks pairing after receiving the snapshot and refuses a removed peer", async () => {
     const replace = mock(async () => "backup");
     const host = serve({ replaceAgentTypeFiles: replace, lookup: async check => check < 3 ? "Alice" : null });

@@ -83,7 +83,8 @@ import { stripAnsi } from "../parse-state";
 import { TERMINAL_FRAME } from "./terminal-frame";
 import { TERMINALS_UNAVAILABLE, serveTerminal, type TerminalHostDeps } from "./terminal-host";
 import {
-  AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS, AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_UNAVAILABLE, AgentTypePublishUnconfirmed,
+  AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS, AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_PROGRESS_BYTE, AGENT_TYPE_PUBLISH_PROGRESS_INTERVAL_MS,
+  AGENT_TYPE_PUBLISH_UNAVAILABLE, AgentTypePublishUnconfirmed,
   agentTypePublishSize, readAgentTypePublish, type AgentTypePublishRequest,
 } from "./agent-type-publish";
 import type { AgentTypeFile } from "./agent-type-files";
@@ -102,6 +103,7 @@ export const PEER_REQUEST_TIMEOUT_MS = 30_000;
 // Leave the responder time to return an uncertain outcome before the dialer gives up.
 const RESPONDER_START_TIMEOUT_MS = 25_000;
 const BODY_RECEIVED = Uint8Array.of(0x0a);
+const PUBLISH_PROGRESS = Uint8Array.of(AGENT_TYPE_PUBLISH_PROGRESS_BYTE);
 /**
  * "Files received": the first byte of a framed new-agent's reply once the
  * responder has received, verified and committed every body, before it spawns.
@@ -1287,6 +1289,7 @@ export function requestPublishAgentTypes(conn: PairConnection, request: AgentTyp
     malformed: "Malformed agent type publish reply",
   }), {
     setTimer, onProgress, timeoutAfterBodyReceived: true,
+    replyProgress: { byte: AGENT_TYPE_PUBLISH_PROGRESS_BYTE, maxCount: request[1].length, intervalMs: AGENT_TYPE_PUBLISH_PROGRESS_INTERVAL_MS },
     timeout: [AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS, new Error("Agent type publish acknowledgement timed out")],
     unknownAfterFin: cause => new AgentTypePublishUnconfirmed(`outcome unknown — check ${machine}`, { cause }),
   });
@@ -1461,6 +1464,8 @@ interface ClientOptions extends OutgoingTransfer {
    * instead of at stream open: the transfer before it has idle timeouts only.
    */
   timeoutAfterBodyReceived?: boolean;
+  /** Optional rate-limited progress prefix before the final reply or body receipt. */
+  replyProgress?: { byte: number; maxCount: number; intervalMs: number };
   /**
    * Asked once `timeout` has fired and this exchange's stream could not be torn
    * down within the grace. True leaves the connection open instead of closing
@@ -1483,7 +1488,7 @@ interface ClientOptions extends OutgoingTransfer {
 type StreamReply<T> = { read(stream: Pick<PairStream, "read">, options: FileBodyOptions): Promise<T> };
 /** One owner for the request deadline, both halves of the stream, and teardown. */
 async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [header: Uint8Array, body: Uint8Array], decode: ((bytes: Uint8Array) => T) | StreamReply<T>, options: ClientOptions): Promise<T> {
-  const { setTimer, timeout, files } = options;
+  const { setTimer, timeout, files, replyProgress } = options;
   const bodyExchange = files !== undefined || Array.isArray(bytes);
   const deadline = new AbortController();
   const signal = options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal;
@@ -1520,10 +1525,13 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
   let attemptedFin = false;
   let sendDone = false;
   let cancelIdle: (() => void) | undefined;
+  // The receiver may coalesce progress within its reporting interval. Let
+  // its own per-read idle deadline expire first if the body really stalls.
+  const replyIdleMs = IDLE_TIMEOUT_MS + (replyProgress?.intervalMs ?? 0);
   const renewReplyIdle = () => {
     if (!sendDone || typeof decode !== "function") return; // framed readers time each read with waitForIO
     cancelIdle?.();
-    cancelIdle = setTimer(IDLE_TIMEOUT_MS, () => deadline.abort(new TransferIdleError(`No progress for ${IDLE_TIMEOUT_MS} ms`)));
+    cancelIdle = setTimer(replyIdleMs, () => deadline.abort(new TransferIdleError(`No progress for ${replyIdleMs} ms`)));
   };
   let frameStop: Promise<unknown> | undefined;
   async function readReply() {
@@ -1547,9 +1555,22 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
     if (!bodyExchange) return decode(await active.readToEnd(PEER_MAX_REPLY_BYTES));
     const parts: Uint8Array[] = [];
     let length = 0;
+    let progressCount = 0;
     for (;;) {
-      const chunk = await active.read(Math.min(CHUNK_BYTES, PEER_MAX_REPLY_BYTES + 1 - length));
+      let chunk = await active.read(Math.min(CHUNK_BYTES, PEER_MAX_REPLY_BYTES + 1 - length));
       if (!chunk.length) return decode(Buffer.concat(parts, length));
+      if (replyProgress && length === 0) {
+        let offset = 0;
+        while (chunk[offset] === replyProgress.byte) offset++;
+        progressCount += offset;
+        if (progressCount > replyProgress.maxCount) throw new Error("Too many agent type publish progress markers");
+        chunk = chunk.subarray(offset);
+        if (!chunk.length) {
+          options.onProgress?.(sent);
+          renewReplyIdle();
+          continue;
+        }
+      }
       // An exchange that is ending has aborted `deadline` first, so this timer cannot outlive it.
       if (options.timeoutAfterBodyReceived && length === 0 && chunk[0] === BODY_RECEIVED[0] && !signal.aborted) clear = armTimeout();
       length += chunk.length;
@@ -2383,7 +2404,16 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           try {
             const size = agentTypePublishSize(frame);
             publishTransfer = deps.transfers?.begin({ peerId: conn.remoteId, peerName: acceptedPeerName, op: AGENT_TYPE_PUBLISH_OP, direction: "from", bytes: size });
-            const files = await readAgentTypePublish(size, reader, { ...options, signal, onProgress: publishTransfer?.progress });
+            let nextProgressAt = -Infinity;
+            const now = deps.now ?? Date.now;
+            const files = await readAgentTypePublish(size, reader, { ...options, signal }, async bytes => {
+              publishTransfer?.progress(bytes);
+              const at = now();
+              if (at >= nextProgressAt) {
+                nextProgressAt = at + AGENT_TYPE_PUBLISH_PROGRESS_INTERVAL_MS;
+                await writeWithProgress(stream, PUBLISH_PROGRESS, deps.setTimer, signal);
+              }
+            });
             const name = await stillPaired();
             if (name === null) {
               publishTransfer?.failed(new Error("Machine is no longer paired"));

@@ -4,6 +4,8 @@ import { encodeFrameHeader, readExactBytes, requireSendFin, type FileBodyOptions
 
 export const AGENT_TYPE_PUBLISH_OP = "publish-agent-types";
 export const AGENT_TYPE_PUBLISH_ACK_TIMEOUT_MS = 30_000;
+export const AGENT_TYPE_PUBLISH_PROGRESS_INTERVAL_MS = 10_000;
+export const AGENT_TYPE_PUBLISH_PROGRESS_BYTE = 0x20;
 export const AGENT_TYPE_PUBLISH_UNAVAILABLE = "Peer does not support publishing agent types";
 
 export type AgentTypePublishRequest = [header: Uint8Array, body: Uint8Array];
@@ -31,8 +33,9 @@ export function agentTypePublishSize(frame: unknown): number {
   return size;
 }
 
-export async function readAgentTypePublish(size: number, stream: Pick<PairStream, "read">, options: FileBodyOptions): Promise<AgentTypeFile[]> {
-  const body = await readExactBytes(stream, size, options, "agent type snapshot", options.onProgress);
+export async function readAgentTypePublish(size: number, stream: Pick<PairStream, "read">, options: FileBodyOptions,
+  reportProgress: (bytes: number) => Promise<void>): Promise<AgentTypeFile[]> {
+  const body = await readExactBytes(stream, size, options, "agent type snapshot", reportProgress);
   await requireSendFin(stream, options);
   let files: unknown;
   try {

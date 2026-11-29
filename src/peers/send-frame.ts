@@ -104,7 +104,7 @@ export function readHeaderBytes(stream: ReadStream, size: number, options: FileB
   return readExactBytes(stream, size, options, "send header");
 }
 
-export async function readExactBytes(stream: ReadStream, size: number, options: FileBodyOptions, description: string, progress?: (bytes: number) => void): Promise<Buffer> {
+export async function readExactBytes(stream: ReadStream, size: number, options: FileBodyOptions, description: string, progress?: (bytes: number) => Promise<void>): Promise<Buffer> {
   const buffer = Buffer.allocUnsafe(size);
   let offset = 0;
   while (offset < size) {
@@ -114,7 +114,7 @@ export async function readExactBytes(stream: ReadStream, size: number, options: 
     if (chunk.length > limit) throw new Error(`Read exceeded requested ${description} size`);
     buffer.set(chunk, offset);
     offset += chunk.length;
-    progress?.(offset);
+    if (progress) await progress(offset);
   }
   return buffer;
 }

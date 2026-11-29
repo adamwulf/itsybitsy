@@ -1,7 +1,7 @@
 import { realpathSync } from "node:fs";
 import { canonicalRepoPath, sameRepoPath } from "./repo-identity";
 import { shellQuote } from "./validation";
-import { basename, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import * as runtimeNames from "./runtime-names";
 import { cleanMachineName, readMachineName } from "./machine-name";
 import { readConnectedPeers } from "./peers/remote-agents";
@@ -103,6 +103,7 @@ export async function resolveAgentTarget(
   inboundPeer = false,
   requirePeerVisibility = false,
   readTargets?: (repos: RepoReadInput[]) => Promise<{ agents: Agent[]; errors: AgentReadError[] }>,
+  activeMutation?: { coordinatorIds: ReadonlySet<string> },
 ): Promise<TargetResult> {
   const { readAgentsOfRepos } = await import("./agents");
   const { checkCoordinatorExists } = await import("./coordinator");
@@ -118,7 +119,15 @@ export async function resolveAgentTarget(
 
   async function resolveCoordinator(repo: RepoEntry, name: string): Promise<TargetResult> {
     if (readTargets) {
-      const { agents } = await readAgents([repo]);
+      const { agents, errors } = await readAgents([repo]);
+      if (activeMutation) {
+        const ids = activeMutation.coordinatorIds;
+        const pending = errors.some(e => e.agentDir === runtimeNames.agentsDir(repo.path) || ids.has(basename(e.agentDir)));
+        const matches = agents.filter(a => ids.has(a.id) && a.meta.agentType === REPO_COORDINATOR_TYPE && !a.meta.worktree && !a.metadataError);
+        if (pending || matches.length > 1) return failure(`Cannot verify a unique coordinator for repo ${name}`);
+        if (matches.length === 1) return local(matches[0]!);
+        return failure(`Error: no coordinator found for repo ${name}`);
+      }
       const agent = agents.find(a => a.meta.agentType === REPO_COORDINATOR_TYPE);
       if (agent) return local(agent);
     } else {
@@ -129,6 +138,20 @@ export async function resolveAgentTarget(
       }
     }
     return failure(`Error: no coordinator found for repo ${name}`);
+  }
+
+  function strictMatch(name: string, agents: Agent[], errors: AgentReadError[], repo: RepoEntry): TargetResult | undefined {
+    const root = runtimeNames.agentsDir(repo.path);
+    const exact = agents.find(a => a.id === name && a.storageDir === runtimeNames.agentDir(repo.path, name));
+    const unreadable = errors.filter(e => e.agentDir === root || dirname(e.agentDir) === root);
+    if (exact && !exact.metadataError) return local(exact);
+    if (exact || unreadable.some(e => e.agentDir === runtimeNames.agentDir(repo.path, name))) {
+      return failure(`Cannot verify the exact agent '${name}'`);
+    }
+    const aliases = agents.filter(a => !a.metadataError && a.meta.nickname === name);
+    if (unreadable.length) return failure(`Cannot verify '${target}' while agent records are unreadable; use a verified exact agent id`);
+    if (aliases.length > 1) return failure(`Nickname '${name}' matches several agents; use an exact agent id`);
+    return aliases.length ? local(aliases[0]!) : undefined;
   }
 
   function matchesInRepo(name: string, agents: Agent[]): Agent[] {
@@ -215,7 +238,8 @@ export async function resolveAgentTarget(
       const { agents, errors } = await readAgents([repo]);
       const matches = matchesInRepo(agentId, agents);
       const unreadable = unreadableRepoDirs(errors, [repo]);
-      const match = incompleteNickname(agentId, matches, unreadable) ?? resolveInRepo(agentId, matches);
+      const match = activeMutation ? strictMatch(agentId, agents, errors, repo)
+        : incompleteNickname(agentId, matches, unreadable) ?? resolveInRepo(agentId, matches);
       if (!match) {
         return failure(`Agent not found: ${agentId} in repo ${repoName}${unreadableAgentsDirsNote(unreadable)}`, unreadable);
       }
@@ -243,8 +267,9 @@ export async function resolveAgentTarget(
   if (ownRepo) {
     const { agents, errors } = await readAgents([ownRepo]);
     const matches = matchesInRepo(name, agents);
-    const match = incompleteNickname(name, matches, unreadableRepoDirs(errors, [ownRepo])) ??
-      resolveInRepo(name, matches, repos.includes(ownRepo));
+    const match = activeMutation ? strictMatch(name, agents, errors, ownRepo)
+      : incompleteNickname(name, matches, unreadableRepoDirs(errors, [ownRepo])) ??
+        resolveInRepo(name, matches, repos.includes(ownRepo));
     if (match) return match;
     ownErrors = errors;
     searched = repos.filter((r) => r !== ownRepo);
@@ -276,7 +301,11 @@ export async function resolveAgentTarget(
   }
   const matches: { machine: string; repo: string; agent?: Agent; remote?: { peer: string; target: SendTarget } }[] = [];
   for (const repo of searched) {
-    for (const agent of matchesInRepo(name, agents.filter((a) => a.repoPath === repo.path))) {
+    const inRepo = agents.filter(a => a.repoPath === repo.path);
+    const strict = activeMutation ? strictMatch(name, inRepo, errors, repo) : undefined;
+    if (strict?.error) return strict;
+    const candidates = activeMutation ? (strict?.agent ? [strict.agent] : []) : matchesInRepo(name, inRepo);
+    for (const agent of candidates) {
       if (!matches.some((m) => m.agent?.id === agent.id && sameRepoPath(m.agent.repoPath, agent.repoPath))) {
         matches.push({ machine: localMachine, repo: repo.name, agent });
       }

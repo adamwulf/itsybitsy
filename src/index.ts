@@ -1962,8 +1962,8 @@ export async function main() {
       if (parsedMerge.unknown.length > 0) {
         console.error(`Warning: unknown arguments ignored: ${parsedMerge.unknown.join(" ")}`);
       }
-      const mergeDirect = async (agent: Agent) => {
-        const resolved = resolveMergeTargetDir(agent, process.cwd());
+      const mergeDirect = async (agent: Agent, cwd = process.cwd()) => {
+        const resolved = resolveMergeTargetDir(agent, cwd);
         if (!resolved.ok) return { ok: false, exitCode: 1, stdout: "", stderr: resolved.error };
         return cliActions.mergeAgent(agent, resolved.targetDir, { keep: parsedMerge.keep });
       };

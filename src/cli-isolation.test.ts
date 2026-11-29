@@ -800,7 +800,8 @@ describe("CLI routing cannot reach a live agent", () => {
         sandboxed: true,
         actions: { retireAgent: "record" },
       });
-      expect(retire.actions).toMatchObject([{ name: "retireAgent", args: [{ id: child.id }] }]);
+      expect(retire.actions.map(action => action.name)).toEqual(["retireAgent"]);
+      expect(retire.actions[0]?.args[0]).toMatchObject({ id: child.id });
 
       const spawn = await withFixtureWatchdog(disabled, fakeWatchdogDeps(calls, repo), () =>
         cli.run(["new-agent", "x"], { cwd: disabled.sessionCwd, sandboxed: true }));

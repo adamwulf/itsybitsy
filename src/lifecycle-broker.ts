@@ -66,6 +66,7 @@ import { lstat, realpath } from "fs/promises";
 import { isCodexBackedCli, metadataCli } from "./agent-cli";
 import { basename, join, resolve } from "path";
 import { readBrokerTargetAgents, type Agent } from "./agents";
+import { getCoordinatorAgentId } from "./coordinator";
 import {
   hasLiveWatchdog,
   mergeAgent,
@@ -77,7 +78,7 @@ import {
   type ResolvedCallerContext,
 } from "./ib-commands";
 import { listRepos, repoDisplayName } from "./registry";
-import { boundedBrokerTargetReader, validBrokerAddress, withReadBrokerLookup } from "./read-broker-context";
+import { boundedBrokerTargetReader, brokerAgentDirectory, validBrokerAddress, withReadBrokerLookup } from "./read-broker-context";
 import { isSandboxedProcess } from "./sandbox-detect";
 import { hasGitWorktreeBacklink } from "./no-worktree-caller";
 import {
@@ -261,51 +262,59 @@ export async function requestLifecycleViaWatchdog(
 export async function routeLifecycleThroughWatchdog(
   command: LifecycleCommand,
   deps: SpawnClientDeps = {},
-  nativeDirect?: (agent: Agent) => Promise<IbCommandResult>,
+  nativeDirect?: (agent: Agent, cwd: string) => Promise<IbCommandResult>,
 ): Promise<IbCommandResult | null> {
-  const caller = await resolveRoutedCaller(deps);
-  if (!caller) {
-    // A hook may have deferred an address whose registry was hidden. A
-    // sandboxed worktree must not then fall through to direct mutation simply
-    // because its on-disk attribution became unavailable.
-    const cwd = deps.cwd ?? process.cwd();
-    if (command.op !== "rehire" && command.resolveAddress && isSandboxedProcess() && runtimeNames.matchWorktreeCaller(cwd)) {
-      if (nativeDirect) return runNativeLifecycleDirect(command, cwd, nativeDirect);
-      return brokerFail(`Error: cannot verify a sandboxed worktree caller for 'ib ${command.op}'`);
-    }
-    return null;
+  if (!isSandboxedProcess()) return null;
+  const cwd = deps.cwd ?? process.cwd();
+  const launchDir = process.env.IB_AGENT_DIR;
+  const inWorktree = runtimeNames.matchWorktreeCaller(cwd);
+  if (command.op === "rehire" || !command.resolveAddress ||
+      (inWorktree && (launchDir === undefined || launchDir === runtimeNames.worktreeAgentDir(cwd)))) {
+    const caller = await resolveRoutedCaller(deps);
+    if (caller) return requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller });
+    if (command.op === "rehire" || !command.resolveAddress) return null;
   }
-  return requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller });
+
+  const unknown = () => brokerFail(`Error: cannot verify a sandboxed worktree caller for 'ib ${command.op}'`);
+  // A hook may have deferred to this gate. From outside an agent checkout,
+  // use ancestry for both shared and worktree actors. A launch hint cannot
+  // supply identity, but it rules out treating an unresolved caller as human.
+  let caller: ResolvedCallerContext | null;
+  try {
+    caller = await (deps.resolveCaller ?? resolveCallerAgentContext)(cwd, {
+      includeVerifiedWorktree: true, includeWorktreePids: true, worktreeLaunchDir: launchDir,
+      requireCompleteLookup: true,
+    });
+  } catch { return unknown(); }
+  if (!caller) return launchDir !== undefined || inWorktree ? unknown() : null;
+  if (launchDir !== undefined && launchDir !== caller.agentDir) return unknown();
+  if (caller.meta.worktree === false) return null;
+  const id = caller.meta.id;
+  if (typeof id !== "string" || !isValidAgentId(id) || caller.agentDir !== runtimeNames.agentDir(caller.repoPath, id) ||
+      caller.meta.worktree !== true || !await hasGitWorktreeBacklink(caller, true)) return unknown();
+  if ((caller.meta.sandbox as { enabled?: unknown } | undefined)?.enabled !== false) {
+    return requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller });
+  }
+  const cli = metadataCli(caller.meta.model);
+  if (!nativeDirect || !cli || !isCodexBackedCli(cli)) return unknown();
+  return runNativeLifecycleDirect(command, caller, id, nativeDirect);
 }
 
 /** A native Codex worktree keeps its original local mutation authority. The
  * direct handler receives the exact approved target, and runs inside the same
  * sandbox. An unavailable caller/target cannot fall through to a human path. */
 async function runNativeLifecycleDirect(
-  command: Extract<LifecycleCommand, { op: "merge" | "retire" }>, cwd: string,
-  run: (agent: Agent) => Promise<IbCommandResult>,
+  command: Extract<LifecycleCommand, { op: "merge" | "retire" }>, caller: ResolvedCallerContext, id: string,
+  run: (agent: Agent, cwd: string) => Promise<IbCommandResult>,
 ): Promise<IbCommandResult> {
   const { op, target } = command;
-  const unknown = () => brokerFail(`Error: cannot verify a sandboxed worktree caller for 'ib ${op}'`);
-  const launchDir = process.env.IB_AGENT_DIR;
-  const caller = await resolveCallerAgentContext(cwd, {
-    includeVerifiedWorktree: true, worktreeLaunchDir: launchDir,
-  }).catch(() => null);
-  const worktree = await realpath(cwd).catch(() => null);
-  const match = worktree && runtimeNames.matchWorktreeCaller(worktree);
-  if (!caller || !match || caller.meta.id !== match[2] || caller.agentDir !== runtimeNames.agentDir(match[1]!, match[2]!) ||
-      (launchDir !== undefined && launchDir !== caller.agentDir) ||
-      caller.meta.worktree !== true || (caller.meta.sandbox as { enabled?: unknown } | undefined)?.enabled !== false) return unknown();
-  const cli = metadataCli(caller.meta.model);
-  if (!cli || !isCodexBackedCli(cli) || !await hasGitWorktreeBacklink(caller, true)) return unknown();
   if (!validLifecycleTarget(op, target, true)) return brokerFail(`Invalid agent id: ${target}`);
   const resolved = await resolveActiveLifecycleAddress(op, target, caller.repoPath);
   if (!resolved.agent) return brokerFail(resolved.error ?? `Agent not found: ${target}`);
   const agent = resolved.agent;
-  const id = String(caller.meta.id);
   if (id === agent.id || await isSameDirectory(agent.storageDir!, caller.agentDir)) return brokerFail(`Error: '${id}' cannot ${op} itself`);
   const denied = await authorizeLifecycle(op, agent.id, id, runtimeNames.agentsDir(caller.repoPath), caller.meta, agent);
-  return denied ? brokerFail(denied) : run(agent);
+  return denied ? brokerFail(denied) : run(agent, join(caller.agentDir, "repo"));
 }
 
 // ── Server (runs in the unsandboxed watchdog) ────────────────────────────────
@@ -376,15 +385,25 @@ async function resolveActiveLifecycleAddress(op: "merge" | "retire", target: str
       const root = await realpath(repoPath);
       const repos = await listRepos();
       const readTargets = boundedBrokerTargetReader(stop);
-      const registered = repos.find(repo => sameRepoPath(repo.path, root));
-      const own = registered ?? { path: root, name: basename(root) };
-      const match = await resolveAgentTarget(target, registered ? repos : [...repos, own], root, "agent", false, false, inputs => {
-        if (inputs.some(input => !sameRepoPath(input.path, root))) throw ownOnly;
-        return readTargets(inputs.map(input => ({ ...input, path: root, name: repoDisplayName(own) })));
-      });
+      const registered = repos.filter(repo => sameRepoPath(repo.path, root));
+      const visible = registered.length ? repos.map(repo => registered.includes(repo) ? { ...repo, path: root } : repo)
+        : [...repos, { path: root, name: basename(root) }];
+      const coordinatorIds = new Set([root, ...registered.map(repo => repo.path)]
+        .flatMap(path => [getCoordinatorAgentId(path), basename(path)]));
+      const match = await resolveAgentTarget(target, visible, root, "agent", false, false, async inputs => {
+        if (inputs.some(input => input.path !== root)) throw ownOnly;
+        const { agents, errors } = await readTargets(inputs);
+        const verified = agents.filter(agent => {
+          const directory = brokerAgentDirectory(agent);
+          if (directory && agent.storageDir === directory && !agent.metadataError) return true;
+          errors.push({ agentDir: agent.storageDir ?? runtimeNames.agentDir(root, agent.id), error: "Unverifiable agent record" });
+          return false;
+        });
+        return { agents: verified, errors };
+      }, { coordinatorIds });
       stop.throwIfAborted();
       const agent = match.agent;
-      if (agent && (!sameRepoPath(agent.repoPath, root) || !isValidAgentId(agent.id) || agent.storageDir !== runtimeNames.agentDir(root, agent.id))) {
+      if (agent && (agent.repoPath !== root || agent.storageDir !== brokerAgentDirectory(agent))) {
         return { agent: null, error: "Error: cannot verify the resolved agent directory" };
       }
       return match;
@@ -436,14 +455,14 @@ export async function handleLifecycleRequest(
 
   const seams = deps.lifecycle ?? {};
   const agentsDir = runtimeNames.agentsDir(ctx.repoPath);
-  const authorize = (): Promise<string | null> =>
+  const authorize = (agent?: Agent): Promise<string | null> =>
     (seams.authorize ?? authorizeLifecycle)(
       op,
       target,
       ctx.agentId,
       agentsDir,
       requester.meta as unknown as Record<string, unknown>,
-      resolvedAgent ?? undefined,
+      agent,
     );
   try {
     // A rehire target is an archive, not an active agent. Only the requester's
@@ -458,7 +477,7 @@ export async function handleLifecycleRequest(
     // — the rule's read of the target's meta.json and the command itself —
     // then acts on a directory that is known to exist under exactly this name
     // and is known not to be the requester's own.
-    const agent = seams.findAgent ? await seams.findAgent(ctx.repoPath, target) : resolvedAgent ?? await findAgentInRepo(ctx.repoPath, target);
+    const agent = resolvedAgent ?? await (seams.findAgent ?? findAgentInRepo)(ctx.repoPath, target);
     if (!agent) {
       return brokerFail(
         `Error: agent '${target}' is not in the repository of '${ctx.agentId}'; a sandboxed agent can ${op} only agents in its own repo`,
@@ -470,7 +489,7 @@ export async function handleLifecycleRequest(
       return brokerFail(`Error: '${ctx.agentId}' cannot ${op} itself`);
     }
 
-    const denied = await authorize();
+    const denied = await authorize(agent);
     if (denied) return brokerFail(denied);
 
     if (op === "merge") {

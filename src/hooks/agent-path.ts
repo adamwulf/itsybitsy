@@ -15,7 +15,7 @@ import { readdir, realpath, stat } from "fs/promises";
 import { logAgent } from "../agent-lifecycle";
 import { isSandboxedProcess } from "../sandbox-detect";
 import { writeAgentState, type Agent } from "../agents";
-import { isValidAgentId } from "../validation";
+import { isValidAgentId, isValidPeerSenderIdSegment } from "../validation";
 import { allowListDenialReason, checkGitDirectoryFlags, formatDenialLog, resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./shared";
 import { AGY_WORKTREE_FILES } from "../agy-worktree-files";
 import { heredocBodyRanges } from "./shell-metachar";
@@ -1822,7 +1822,10 @@ export async function checkManagerCommandAccess(
   agentsDir: string,
   opts: ManagerCommandAccessOptions = {},
 ): Promise<HookDecision | null> {
-  if (!IB_MANAGER_ONLY_COMMANDS.has(subcommand) || ((opts.callerMeta || opts.ownArchiveOnly) && !isValidAgentId(targetId))) {
+  const legacyCoordinator = opts.targetAgent?.id === targetId && opts.targetAgent.meta.worktree === false &&
+    opts.targetAgent.meta.agentType === REPO_COORDINATOR_TYPE && isValidPeerSenderIdSegment(targetId);
+  if (!IB_MANAGER_ONLY_COMMANDS.has(subcommand) ||
+      ((opts.callerMeta || opts.ownArchiveOnly) && !isValidAgentId(targetId) && !legacyCoordinator)) {
     return {
       decision: "deny",
       reason: `Access denied: 'ib ${subcommand}' on '${targetId}' is not a manager command on an agent id`,

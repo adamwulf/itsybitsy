@@ -26,6 +26,7 @@ import type { PeerLinkStatus } from "./peers/poller";
 import type { RemoteAgent } from "./peers/peer-link";
 import { nestByManager, treeConnectors, type BareLoneRoot } from "./tui/agent-forest";
 import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
+import { isValidPeerSenderIdSegment } from "./validation";
 
 /** States that can be written to meta.json */
 export type MetaState = "creating" | "running" | "waiting" | "complete" | "stopped";
@@ -1952,6 +1953,9 @@ async function readAgentsFromDir(
       : await readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
       budget?.check();
+      if (pinned && entry.isSymbolicLink() && isValidPeerSenderIdSegment(entry.name)) {
+        errors.push({ agentDir: join(dir, entry.name), error: "Agent directory is a symbolic link" });
+      }
       if (!entry.isDirectory()) continue;
       const agentDir = join(dir, entry.name);
       const [{ meta, error, identityError }, transient] = await Promise.all([

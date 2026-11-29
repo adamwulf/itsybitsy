@@ -122,8 +122,11 @@ export async function resolveAgentTarget(
       const { agents, errors } = await readAgents([repo]);
       if (activeMutation) {
         const ids = activeMutation.coordinatorIds;
-        const pending = errors.some(e => e.agentDir === runtimeNames.agentsDir(repo.path) || ids.has(basename(e.agentDir)));
-        const matches = agents.filter(a => ids.has(a.id) && a.meta.agentType === REPO_COORDINATOR_TYPE && !a.meta.worktree && !a.metadataError);
+        // newAgent appends four hex digits when the ordinary coordinator ID
+        // is occupied. Keep both that form and the registered base spellings.
+        const coordinatorId = (id: string) => ids.has(id) || (/-[a-f0-9]{4}$/.test(id) && ids.has(id.slice(0, -5)));
+        const pending = errors.some(e => e.agentDir === runtimeNames.agentsDir(repo.path) || coordinatorId(basename(e.agentDir)));
+        const matches = agents.filter(a => coordinatorId(a.id) && a.meta.agentType === REPO_COORDINATOR_TYPE && !a.meta.worktree && !a.metadataError);
         if (pending || matches.length > 1) return failure(`Cannot verify a unique coordinator for repo ${name}`);
         if (matches.length === 1) return local(matches[0]!);
         return failure(`Error: no coordinator found for repo ${name}`);

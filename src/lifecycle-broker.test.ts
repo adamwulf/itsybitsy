@@ -977,6 +977,14 @@ describe("early lifecycle CLI routing", () => {
         if (brokered) expect(calls.splice(0)).toEqual([legacy.id]);
         else expect(coordinator.actions[0]?.args[0]).toMatchObject({ id: legacy.id });
 
+        const suffix = await cli.addAgent(repo, "repo_test-1a2b", { agentType: "repo-coordinator", worktree: false, manager: caller.id });
+        expect((await run("@coordinator")).stderr).toContain("Cannot verify a unique coordinator");
+        await rm(legacy.agentDir, { recursive: true });
+        const collision = await run("@coordinator");
+        expect(collision).toMatchObject({ exitCode: 0, violations: [] });
+        if (brokered) expect(calls.splice(0)).toEqual([suffix.id]);
+        else expect(collision.actions[0]?.args[0]).toMatchObject({ id: suffix.id });
+
         const exact = await cli.addAgent(repo, "dup", { manager: caller.id });
         await chmod(join(exact.agentDir, "meta.json"), 0o000);
         const unreadable = await run("dup");

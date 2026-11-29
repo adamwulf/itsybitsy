@@ -1924,14 +1924,6 @@ export async function checkManagerCommandAccess(
       const repoRoot = dirname(dirname(dir));
       return dir === runtimeNames.archiveDir(repoRoot) && sameRepoPath(repoRoot, callerRepoRoot, callingAgentId);
     }) && await archiveHiddenBySandbox(callerRepoRoot)) return null;
-    if (!agent && !opts.callerMeta && (subcommand === "merge" || subcommand === "retire")) {
-      // An unreadable registry may report "no repo" without an incomplete
-      // directory read. A verified sandboxed worktree defers to the watchdog,
-      // and its CLI refuses if attribution becomes unavailable before routing.
-      const { resolveRoutedCaller } = await import("../spawn-broker");
-      const caller = await resolveRoutedCaller({ cwd: opts.cwd ?? callerRepoRoot });
-      if (caller?.meta.id === callingAgentId && sameRepoPath(caller.repoPath, callerRepoRoot, callingAgentId)) return null;
-    }
     if (!agent) return denied(error ?? `Agent not found: ${targetId}`);
     if (opts.callerMeta && agent.id !== targetId) return denied(`Agent not found: ${targetId}`);
     targetRepo = agent.repoPath;

@@ -1874,7 +1874,7 @@ export async function main() {
       // retires directly as before. See routeLifecycleThroughWatchdog.
       {
         const { routeLifecycleThroughWatchdog } = await import("./lifecycle-broker");
-        const brokered = await routeLifecycleThroughWatchdog({ op: "retire", target, resolveAddress: true }, {}, cliActions.retireAgent);
+        const brokered = await routeLifecycleThroughWatchdog({ op: "retire", target, resolveAddress: true });
         if (brokered) await printAndExit(brokered);
       }
       const agent = await requireAgent(target, await listRepos());
@@ -1946,13 +1946,6 @@ export async function main() {
       if (parsedMerge.unknown.length > 0) {
         console.error(`Warning: unknown arguments ignored: ${parsedMerge.unknown.join(" ")}`);
       }
-      const mergeDirect = async (agent: Agent, callerWorktree?: string) => {
-        const resolved = resolveMergeTargetDir(agent, callerWorktree ?? process.cwd());
-        if (!resolved.ok) return { ok: false, exitCode: 1, stdout: "", stderr: resolved.error };
-        return cliActions.mergeAgent(agent, resolved.targetDir, {
-          keep: parsedMerge.keep, ...(callerWorktree && { _brokeredCaller: { cwd: callerWorktree } }),
-        });
-      };
       // A sandboxed WORKTREE agent cannot merge an agent itself (every git call
       // on the main repo root fails, and the close cannot write the archive),
       // so its own — unsandboxed — watchdog does it and merges into this
@@ -1960,11 +1953,16 @@ export async function main() {
       // as before. See routeLifecycleThroughWatchdog.
       {
         const { routeLifecycleThroughWatchdog } = await import("./lifecycle-broker");
-        const brokered = await routeLifecycleThroughWatchdog({ op: "merge", target, resolveAddress: true, keep: parsedMerge.keep }, {}, mergeDirect);
+        const brokered = await routeLifecycleThroughWatchdog({ op: "merge", target, resolveAddress: true, keep: parsedMerge.keep });
         if (brokered) await printAndExit(brokered);
       }
       const agent = await requireAgent(target, await listRepos());
-      await printAndExit(await mergeDirect(agent));
+      const resolved = resolveMergeTargetDir(agent, process.cwd());
+      if (!resolved.ok) {
+        console.error(resolved.error);
+        process.exit(1);
+      }
+      await printAndExit(await cliActions.mergeAgent(agent, resolved.targetDir, { keep: parsedMerge.keep }));
       break;
     }
     case "sandbox": {

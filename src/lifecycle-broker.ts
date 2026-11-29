@@ -22,9 +22,8 @@ import * as runtimeNames from "./runtime-names";
  *        (client, this file)                        (server, this file)
  *                               ◀──result.json───   runs the normal retireAgent()
  *
- * Worktree agents with ItsyBitsy sandboxing use the queue. Attributed callers
- * using a direct merge or retire handler still need a verified relationship
- * to the target. Direct agent merges also need a verified destination.
+ * Worktree agents with ItsyBitsy sandboxing use the queue. Shared checkouts
+ * and native-only sandboxes retain the ordinary direct CLI and hook path.
  *
  * Trust model: the request is untrusted DATA and carries only an op and a target
  * id. The watchdog takes the caller's identity from its own agent (verified
@@ -61,13 +60,13 @@ import * as runtimeNames from "./runtime-names";
 import { sameRepoPath } from "./repo-identity";
 import { randomBytes } from "crypto";
 import { lstat, realpath } from "fs/promises";
-import { isCodexBackedCli, metadataCli } from "./agent-cli";
 import { basename, join, resolve } from "path";
 import { readBrokerTargetAgents, type Agent } from "./agents";
 import { getCoordinatorAgentId } from "./coordinator";
 import {
   hasLiveWatchdog,
   mergeAgent,
+  readWorktreeCaller,
   rehireAgent,
   resolveCallerAgentContext,
   retireAgent,
@@ -78,7 +77,8 @@ import {
 import { listRepos, repoDisplayName } from "./registry";
 import { boundedBrokerTargetReader, brokerAgentDirectory, validBrokerAddress, withReadBrokerLookup } from "./read-broker-context";
 import { isSandboxedProcess } from "./sandbox-detect";
-import { CallerRegistryReadError, hasGitWorktreeBacklink } from "./no-worktree-caller";
+import { resolveSandboxEnabled } from "./sandbox";
+import { CallerRegistryReadError } from "./no-worktree-caller";
 import {
   brokerFail,
   isSameDirectory,
@@ -88,7 +88,7 @@ import {
   type SpawnClientDeps,
   type SpawnServerDeps,
 } from "./spawn-broker";
-import { isValidAgentId, isValidPeerSenderIdSegment } from "./validation";
+import { isValidAgentId } from "./validation";
 
 /** The commands a sandboxed agent hands to its watchdog. */
 export const LIFECYCLE_OPS = ["retire", "merge", "rehire"] as const;
@@ -253,84 +253,41 @@ export async function requestLifecycleViaWatchdog(
 
 /**
  * The lifecycle-command entry point. A worktree agent inside its ItsyBitsy
- * sandbox routes to the watchdog. Attributed sandboxed callers use the
- * supplied direct handler after authorization. Direct operator callers
- * receive null and resolve their own target.
+ * sandbox routes to the watchdog. Other callers retain the direct path.
  */
 export async function routeLifecycleThroughWatchdog(
   command: LifecycleCommand,
   deps: SpawnClientDeps = {},
-  runDirect?: (agent: Agent, cwd: string) => Promise<IbCommandResult>,
 ): Promise<IbCommandResult | null> {
   if (!isSandboxedProcess()) return null;
-  const cwd = deps.cwd ?? process.cwd();
-  const launchDir = process.env.IB_AGENT_DIR;
-  const inWorktree = runtimeNames.matchWorktreeCaller(cwd);
   if (command.op === "rehire" || !command.resolveAddress) {
     const caller = await resolveRoutedCaller(deps);
     return caller ? requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller }) : null;
   }
 
+  const cwd = deps.cwd ?? process.cwd();
+  const match = runtimeNames.matchWorktreeCaller(cwd);
+  if (!match) return null;
+  const candidate = await readWorktreeCaller(cwd);
+  const enabled = (ctx: ResolvedCallerContext) => resolveSandboxEnabled((ctx.meta.sandbox as { enabled?: unknown } | undefined)?.enabled);
+  if (!candidate || candidate.meta.worktree === false || !enabled(candidate)) return null;
+
   const unknown = () => brokerFail(`Error: cannot verify a sandboxed worktree caller for 'ib ${command.op}'`);
-  // A hook may have deferred to this gate. From outside an agent checkout,
-  // use ancestry for both shared and worktree actors. A launch hint cannot
-  // supply identity, but it rules out treating an unresolved caller as human.
+  const launchDir = process.env.IB_AGENT_DIR;
+  // The candidate's Git backlink and account registry establish the queue.
+  // Its watchdog verifies the protected seal before resolving any target.
   let caller: ResolvedCallerContext | null;
   try {
     caller = await (deps.resolveCaller ?? resolveCallerAgentContext)(cwd, {
-      includeVerifiedWorktree: true, includeWorktreePids: true, worktreeLaunchDir: launchDir,
-      requireCompleteLookup: true,
+      includeVerifiedWorktree: true, worktreeLaunchDir: launchDir, requireCompleteLookup: true,
     });
   } catch (err) {
     if (err instanceof CallerRegistryReadError) return brokerFail(`Error: ${err.message}. Retry from an operator terminal if necessary.`);
     return unknown();
   }
-  if (!caller) return launchDir !== undefined || inWorktree ? unknown() : null;
-  if (launchDir !== undefined && launchDir !== caller.agentDir) return unknown();
-  const id = caller.meta.id;
-  if (typeof id !== "string" || !isValidPeerSenderIdSegment(id) || caller.agentDir !== runtimeNames.agentDir(caller.repoPath, id)) return unknown();
-  if (caller.meta.worktree === false) {
-    // Ancestry identifies the caller, without proving how it was launched.
-    // A checkout may have been moved after launch, so ENOENT cannot grant
-    // operator authority or establish a main-checkout merge destination.
-    if (inWorktree && inWorktree[2] === caller.meta.id && sameRepoPath(inWorktree[1]!, caller.repoPath)) return unknown();
-    try {
-      await lstat(join(caller.agentDir, "repo"));
-      return unknown();
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return unknown();
-    }
-    if (!runDirect) return unknown();
-    return runAuthorizedLifecycleDirect(command, caller, id, runDirect, null);
-  }
-  if (!isValidAgentId(id) || caller.meta.worktree !== true || !await hasGitWorktreeBacklink(caller, true)) return unknown();
-  if ((caller.meta.sandbox as { enabled?: unknown } | undefined)?.enabled !== false) {
-    return requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller });
-  }
-  const cli = metadataCli(caller.meta.model);
-  if (!runDirect || !cli || !isCodexBackedCli(cli)) return unknown();
-  return runAuthorizedLifecycleDirect(command, caller, id, runDirect, join(caller.agentDir, "repo"));
-}
-
-/** The direct handler receives the exact approved target and runs inside
- * the caller's sandbox. A merge also needs a verified destination. */
-async function runAuthorizedLifecycleDirect(
-  command: Extract<LifecycleCommand, { op: "merge" | "retire" }>, caller: ResolvedCallerContext, id: string,
-  run: (agent: Agent, cwd: string) => Promise<IbCommandResult>, worktree: string | null,
-): Promise<IbCommandResult> {
-  const { op, target } = command;
-  if (!validLifecycleTarget(op, target, true)) return brokerFail(`Invalid agent id: ${target}`);
-  const resolved = await resolveActiveLifecycleAddress(op, target, caller.repoPath);
-  if (!resolved.agent) return brokerFail(resolved.error ?? `Agent not found: ${target}`);
-  const agent = resolved.agent;
-  if (id === agent.id || await isSameDirectory(agent.storageDir!, caller.agentDir)) return brokerFail(`Error: '${id}' cannot ${op} itself`);
-  // An attributed caller's mutable role cannot grant coordinator authority.
-  const denied = await authorizeLifecycle(op, agent.id, id, runtimeNames.agentsDir(caller.repoPath), { ...caller.meta, agentType: undefined }, agent);
-  if (denied) return brokerFail(denied);
-  if (op === "merge" && worktree === null) {
-    return brokerFail("Error: cannot verify this agent's merge destination. Run the merge from an operator terminal in the target repository.");
-  }
-  return run(agent, worktree ?? caller.repoPath);
+  if (!caller || caller.meta.id !== match[2] || caller.meta.worktree !== true || !enabled(caller) ||
+      (launchDir !== undefined && launchDir !== caller.agentDir)) return unknown();
+  return requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller });
 }
 
 // ── Server (runs in the unsandboxed watchdog) ────────────────────────────────

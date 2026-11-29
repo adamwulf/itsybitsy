@@ -874,7 +874,9 @@ Required in the baseline:
   is limited to 8 MiB. If it exceeds that limit, the caller can retry with
   fewer lines. If the pane is unavailable, the watchdog reads up to the last
   1 MiB of the agent log and reports truncation. Brokered `--follow` requests
-  fresh snapshots until Ctrl+C. Sandboxed sends use their own broker (§4C.9).
+  fresh snapshots until Ctrl+C. After installing a version with new read
+  operations, restart the requesting agent to load its updated watchdog.
+  Sandboxed sends use their own broker (§4C.9).
 - **`ib info`, `ib tree` / `ib agents`, `ib questions` / `ib q`, and
   read-only `ib state`** use the worktree agent's watchdog to inspect
   registered repos. The watchdog resolves the target for `info` and the

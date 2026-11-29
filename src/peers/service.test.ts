@@ -59,7 +59,8 @@ import { encodeSnapshotReply } from "./remote-snapshot";
 import { encodeFrameHeader } from "./send-frame";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
 import { connect } from "node:net";
-import { encodeAgentTypePublish } from "./agent-type-publish";
+import { AGENT_TYPE_PUBLISH_PROGRESS_BYTE, AGENT_TYPE_PUBLISH_REPLY_IDLE_MS, encodeAgentTypePublish } from "./agent-type-publish";
+import { IDLE_TIMEOUT_MS } from "./transfer-limits";
 
 const ID_REMOTE = "c3".repeat(32);
 
@@ -2484,9 +2485,17 @@ describe("PeerService keeps the link while a transfer moves bytes", () => {
       const request = await far.acceptBi();
       await request.readToEnd(4096);
       await Bun.sleep(0);
-      // The stalled poll's keep decision will come 65.75 s after the last write.
+      const lastLocalWriteAt = clock.now();
+      clock.jump(15_000);
+      const markerAt = clock.now();
+      await request.writeAll(Uint8Array.of(AGENT_TYPE_PUBLISH_PROGRESS_BYTE));
+      await Bun.sleep(0);
+      // The keep decision is 65.75 s after the receiver marker and 80.75 s after local FIN.
       clock.jump(30_000);
       await stallPoll();
+      expect(clock.now() - markerAt).toBeGreaterThan(IDLE_TIMEOUT_MS);
+      expect(clock.now() - markerAt).toBeLessThan(AGENT_TYPE_PUBLISH_REPLY_IDLE_MS);
+      expect(clock.now() - lastLocalWriteAt).toBeGreaterThan(AGENT_TYPE_PUBLISH_REPLY_IDLE_MS);
       expect(logs).toContain(kept);
       expect(far.closeInfo()).toBeNull();
       await request.writeAll(Buffer.from('\n{"ok":true}'));

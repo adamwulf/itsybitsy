@@ -149,13 +149,15 @@ export function syncPeersDialog(d: PeersDialogState): void {
 export function peersDialogEditing(d: PeersDialogState): boolean {
   syncPeersDialog(d);
   const stage = d.service.view().session?.stage.stage;
-  if (stage === undefined) return d.selectedPeerId === null && !d.publishFocused && d.removing === null;
+  if (stage === undefined) {
+    return d.selectedPeerId === null && !d.publishFocused && d.removing === null && !publications.has(d.service);
+  }
   return stage === "code-entry" || stage === "naming";
 }
 
-/** Pairing keeps its usual setup navigation even while a publication is running. */
-export function peersDialogShowingPublish(d: PeersDialogState): boolean {
-  return d.service.view().session === null && (d.publishConfirmation !== null || publications.has(d.service));
+/** Only the confirmation captures setup tab navigation. */
+export function peersDialogConfirmingPublish(d: PeersDialogState): boolean {
+  return d.publishConfirmation !== null && d.service.view().session === null;
 }
 
 /** Single-line editing, the same rules as the plain input dialog. Returns whether `data` edited the field. */
@@ -295,7 +297,9 @@ function handlePublishInput(ctx: DialogCtx, d: PeersDialogState, publish: Publis
     // Require a separate key so a repeated Enter or Space cannot confirm.
     if (escape || data === "n" || data === "N") d.publishConfirmation = null;
     else if (data === "y" || data === "Y") void publishAgentTypes(ctx, d);
-  } else if (publish.stage === "result") {
+  } else if (publish.stage === "pending") {
+    if (escape) ctx.closeDialog();
+  } else {
     if (escape || enter) publications.delete(d.service);
     else if (data === "j" || matchesKey(data, Key.down)) publish.offset++;
     else if (data === "k" || matchesKey(data, Key.up)) publish.offset = Math.max(0, publish.offset - 1);
@@ -526,7 +530,11 @@ function buildPublishContent(publish: PublishState, innerWidth: number, maxLines
     "",
     ...proseLines("y: publish    Esc or n: cancel", innerWidth, DIM),
   ];
-  if (publish.stage === "pending") return proseLines("Publishing agent types…", innerWidth, YELLOW);
+  if (publish.stage === "pending") return [
+    ...proseLines("Publishing agent types…", innerWidth, YELLOW),
+    "",
+    ...proseLines("Esc: close setup", innerWidth, DIM),
+  ];
 
   const summary = proseLines(publish.summary, innerWidth, publish.color);
   const details = publish.details.flatMap(({ text, color }) => proseLines(text, innerWidth, color));

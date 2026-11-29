@@ -9720,8 +9720,9 @@ describe("setup Peers tab", () => {
       expect(prompt).toContain("removes Markdown files absent from the copy");
       expect(prompt).toContain("ZIP backup");
       expect(prompt).toContain("~/.itsybitsy/agent-types-backups/");
-      dashboard.handleInput("\r"); // An Enter repeat cannot approve the operation.
-      dashboard.handleInput(" ");
+      // Repeating activation or trying to switch tabs leaves the confirmation open.
+      for (const key of ["\r", " ", "\t", "\x1b[Z", "4"]) dashboard.handleInput(key);
+      expect(text(dashboard)).toContain("Publish agent types to all paired peers?");
       for (const chunk of ["\x1b[200~", "y", "\x1b[201~"]) dashboard.handleInput(chunk);
       expect(service.publishAgentTypes).not.toHaveBeenCalled();
       dashboard.handleInput("\x1b");
@@ -9755,14 +9756,14 @@ describe("setup Peers tab", () => {
       expect(service.publishAgentTypes).not.toHaveBeenCalled();
     });
 
-    test("blocks repeat activation and leaving while sending, then shows partial success and the offline peer", async () => {
+    test("blocks repeat activation while sending, then shows partial success and the offline peer", async () => {
       const { dashboard, service } = open();
       const { promise, resolve } = Promise.withResolvers<Awaited<ReturnType<PeersDialogService["publishAgentTypes"]>>>();
       service.publishAgentTypes.mockReturnValue(promise);
       confirm(dashboard);
       dashboard.handleInput("y");
       expect(text(dashboard)).toContain("Publishing agent types…");
-      for (const key of ["y", "\r", " ", "\x1b", "\t", "\x1b[Z", "4"]) dashboard.handleInput(key);
+      for (const key of ["y", "\r", " "]) dashboard.handleInput(key);
       expect(peersTab(dashboard)).toBeDefined();
       expect(service.publishAgentTypes).toHaveBeenCalledTimes(1);
       expect(service.calls).toEqual(["open"]);
@@ -9774,6 +9775,38 @@ describe("setup Peers tab", () => {
       expect(text(dashboard)).toContain("Pair with id");
       dashboard.handleInput("4");
       expect(assertDialog(dashboard.dialog, "setup").tab).toBe(3);
+    });
+
+    test("Tab and Shift+Tab leave progress or results, and Esc closes setup during a publish", async () => {
+      const { dashboard, service } = open();
+      const { promise, resolve } = Promise.withResolvers<Awaited<ReturnType<PeersDialogService["publishAgentTypes"]>>>();
+      service.publishAgentTypes.mockReturnValue(promise);
+      confirm(dashboard);
+      dashboard.handleInput("y");
+
+      function switchAwayAndBack(message: string) {
+        dashboard.handleInput("\t");
+        expect(assertDialog(dashboard.dialog, "setup").tab).toBe(3);
+        dashboard.handleInput("\x1b[Z");
+        expect(text(dashboard)).toContain(message);
+        dashboard.handleInput("\x1b[Z");
+        expect(assertDialog(dashboard.dialog, "setup").tab).toBe(1);
+        dashboard.handleInput("\t");
+        expect(text(dashboard)).toContain(message);
+      }
+
+      expect(text(dashboard)).toContain("Esc: close setup");
+      switchAwayAndBack("Publishing agent types…");
+      dashboard.handleInput("\x1b");
+      expect(dashboard.dialog).toBeNull();
+      expect(service.calls.at(-1)).toBe("close");
+      resolve([{ name: "Laptop", error: null }]);
+      await promise;
+
+      dashboard.handleInput("I");
+      expect(text(dashboard)).toContain("Laptop: Published");
+      switchAwayAndBack("Laptop: Published");
+      expect(service.publishAgentTypes).toHaveBeenCalledTimes(1);
     });
 
     test("a pairing session stays interactive while the publish result arrives", async () => {

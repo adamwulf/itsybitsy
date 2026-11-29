@@ -268,11 +268,9 @@ export async function routeLifecycleThroughWatchdog(
   const cwd = deps.cwd ?? process.cwd();
   const launchDir = process.env.IB_AGENT_DIR;
   const inWorktree = runtimeNames.matchWorktreeCaller(cwd);
-  if (command.op === "rehire" || !command.resolveAddress ||
-      (inWorktree && (launchDir === undefined || launchDir === runtimeNames.worktreeAgentDir(cwd)))) {
+  if (command.op === "rehire" || !command.resolveAddress) {
     const caller = await resolveRoutedCaller(deps);
-    if (caller) return requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller });
-    if (command.op === "rehire" || !command.resolveAddress) return null;
+    return caller ? requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller }) : null;
   }
 
   const unknown = () => brokerFail(`Error: cannot verify a sandboxed worktree caller for 'ib ${command.op}'`);
@@ -291,7 +289,17 @@ export async function routeLifecycleThroughWatchdog(
   }
   if (!caller) return launchDir !== undefined || inWorktree ? unknown() : null;
   if (launchDir !== undefined && launchDir !== caller.agentDir) return unknown();
-  if (caller.meta.worktree === false) return null;
+  if (caller.meta.worktree === false) {
+    // Shared callers are attributed by ancestry. A writable worktree flag
+    // cannot turn an existing checkout into a shared caller.
+    if (inWorktree && inWorktree[2] === caller.meta.id && sameRepoPath(inWorktree[1]!, caller.repoPath)) return unknown();
+    try {
+      await lstat(join(caller.agentDir, "repo"));
+      return unknown();
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === "ENOENT" ? null : unknown();
+    }
+  }
   const id = caller.meta.id;
   if (typeof id !== "string" || !isValidAgentId(id) || caller.agentDir !== runtimeNames.agentDir(caller.repoPath, id) ||
       caller.meta.worktree !== true || !await hasGitWorktreeBacklink(caller, true)) return unknown();

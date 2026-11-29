@@ -837,7 +837,7 @@ describe("early lifecycle CLI routing", () => {
         },
       };
       const results = await withFixtureWatchdog(caller, deps, async () => {
-        const run = (...args: string[]) => cli.run(args, { cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd });
+        const run = (...args: string[]) => cli.run(args, { cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd, accountHome: cli.home });
         return [await run("merge", "@own/alias", "--keep"), await run("retire", "@own/alias"), await run("retire", "@other/alias")];
       });
       expect(results[0]).toMatchObject({ exitCode: 0, stdout: "merged\n", violations: [] });
@@ -866,20 +866,47 @@ describe("early lifecycle CLI routing", () => {
     } finally { await cli.cleanup(); }
   });
 
-  test("an unreadable account registry refuses sealed lifecycle routing explicitly", async () => {
+  test.each(["file", "parent directory"])("an unreadable account registry %s refuses sealed lifecycle routing explicitly", async blocked => {
     const cli = await createCliFixture();
     try {
       const repo = await cli.addRepo("own");
       const caller = await cli.addAgent(repo, MANAGER_ID, { sandbox: { enabled: true } });
       const child = await cli.addAgent(repo, CHILD_ID, { manager: caller.id });
-      const registry = join(cli.home, ".itsybitsy", "repos.json");
-      await chmod(registry, 0o000);
-      const result = await cli.run(["retire", child.id], {
-        cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd, accountHome: cli.home, actions: { retireAgent: "record" },
-      });
-      expect(result).toMatchObject({ exitCode: 1, actions: [], violations: [] });
-      expect(result.stderr).toContain("Cannot read the account repository registry for caller verification");
+      const registryDir = join(cli.home, ".itsybitsy");
+      const path = blocked === "file" ? join(registryDir, "repos.json") : registryDir;
+      await chmod(path, 0o000);
+      try {
+        for (const op of ["merge", "retire"]) {
+          const result = await cli.run([op, child.id], {
+            cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd, accountHome: cli.home,
+            actions: { mergeAgent: "record", retireAgent: "record" },
+          });
+          expect(result).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+          expect(result.stderr).toContain("Cannot read the account repository registry for caller verification");
+        }
+      } finally { await chmod(path, 0o700); }
       expect(await Bun.file(spawnRequestDir(caller.agentDir)).exists()).toBe(false);
+    } finally { await cli.cleanup(); }
+  });
+
+  test("an attributed checkout cannot switch to shared authority through a writable worktree flag", async () => {
+    const cli = await createCliFixture();
+    try {
+      const repo = await cli.addRepo("own");
+      const caller = await cli.addAgent(repo, MANAGER_ID, {
+        model: "codex:gpt-5.1-codex", sandbox: { enabled: false }, claude_pid: "4242", claude_pid_epoch: 1_700_000_000,
+      });
+      const child = await cli.addAgent(repo, CHILD_ID, { manager: "another-manager" });
+      const metadata = join(caller.agentDir, "meta.json");
+      await Bun.write(metadata, JSON.stringify({ ...await Bun.file(metadata).json(), worktree: false }));
+      for (const cwd of [caller.sessionCwd, cli.cwd]) {
+        const result = await cli.run(["retire", child.id], {
+          cwd, sandboxed: true, actions: { retireAgent: "record" }, env: { IB_AGENT_DIR: caller.agentDir },
+          ancestry: { pid: 5000, parents: [[5000, 4242], [4242, 1]], identityCurrent: true },
+        });
+        expect(result).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+        expect(result.stderr).toContain("cannot verify a sandboxed worktree caller");
+      }
     } finally { await cli.cleanup(); }
   });
 

@@ -860,13 +860,16 @@ describe("CLI routing cannot reach a live agent", () => {
       expect(spawn.exitCode).toBe(0);
       expect(calls.map((call) => call.op)).toEqual(["newAgent"]);
 
-      const retire = await cli.run(["retire", "agent-peer"], {
+      const child = await cli.addAgent(repo, "agent-shared-child", { manager: shared.id });
+      const retire = await cli.run(["retire", child.id], {
         cwd: repo,
         sandboxed: true,
         ancestry: ownAncestry,
         actions: { retireAgent: "record" },
       });
+      expect(retire).toMatchObject({ exitCode: 0, violations: [] });
       expect(retire.actions.map((recorded) => recorded.name)).toEqual(["retireAgent"]);
+      expect(retire.actions[0]?.args[0]).toMatchObject({ id: child.id, storageDir: child.agentDir });
     });
 
     test("an unforeseen ancestry read is a violation, not a guess", async () => {

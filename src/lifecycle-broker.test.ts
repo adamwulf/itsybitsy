@@ -1,6 +1,6 @@
 import { localAttachmentVolume } from "./peers/local-attachments";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, mkdtemp, mkdir, readdir, rm, symlink } from "fs/promises";
+import { chmod, mkdtemp, mkdir, readdir, rename, rm, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import { basename, join } from "path";
 import type { Agent, AgentMeta } from "./agents";
@@ -907,6 +907,40 @@ describe("early lifecycle CLI routing", () => {
         expect(result).toMatchObject({ exitCode: 1, actions: [], violations: [] });
         expect(result.stderr).toContain("cannot verify a sandboxed worktree caller");
       }
+    } finally { await cli.cleanup(); }
+  });
+
+  test("a moved checkout cannot use a shared flag to bypass target or merge authorization", async () => {
+    const cli = await createCliFixture();
+    try {
+      const repo = await cli.addRepo("own");
+      const other = await cli.addRepo("other");
+      const caller = await cli.addAgent(repo, MANAGER_ID, {
+        model: "codex:gpt-5.1-codex", sandbox: { enabled: false }, claude_pid: "4242", claude_pid_epoch: 1_700_000_000,
+      });
+      const stranger = await cli.addAgent(repo, CHILD_ID, { manager: "another-manager" });
+      const child = await cli.addAgent(repo, "owned-child", { manager: caller.id });
+      const foreign = await cli.addAgent(other, "foreign-child", { manager: caller.id });
+      const metadata = join(caller.agentDir, "meta.json");
+      await Bun.write(metadata, JSON.stringify({ ...await Bun.file(metadata).json(), worktree: false }));
+      await rename(caller.sessionCwd, join(cli.cwd, "moved-checkout"));
+      const run = (op: string, target: string) => cli.run([op, target], {
+        cwd: cli.cwd, sandboxed: true, env: { IB_AGENT_DIR: caller.agentDir },
+        actions: { retireAgent: "record", mergeAgent: "record" },
+        ancestry: { pid: 5000, parents: [[5000, 4242], [4242, 1]], identityCurrent: true },
+      });
+
+      for (const op of ["merge", "retire"]) {
+        const denied = await run(op, stranger.id);
+        expect(denied).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+        expect(denied.stderr).toContain("only the manager or spawner");
+        const crossRepo = await run(op, `@other/${foreign.id}`);
+        expect(crossRepo).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+        expect(crossRepo.stderr).toContain("only agents in its own repo");
+      }
+      const merge = await run("merge", child.id);
+      expect(merge).toMatchObject({ exitCode: 1, actions: [], violations: [] });
+      expect(merge.stderr).toContain("cannot verify this agent's merge destination");
     } finally { await cli.cleanup(); }
   });
 

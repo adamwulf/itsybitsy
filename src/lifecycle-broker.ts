@@ -22,11 +22,9 @@ import * as runtimeNames from "./runtime-names";
  *        (client, this file)                        (server, this file)
  *                               ◀──result.json───   runs the normal retireAgent()
  *
- * Who uses it: only a WORKTREE agent whose itsybitsy sandbox is enabled. Every
- * direct callers include an unsandboxed shell and a `worktree:false` agent
- * (its profile grants the repo root, and it has no per-agent watchdog to ask).
- * A native Codex worktree with the ItsyBitsy wrapper disabled can merge or
- * retire in its own sandbox after local caller and target authorization.
+ * Worktree agents with ItsyBitsy sandboxing use the queue. Attributed callers
+ * using a direct merge or retire handler still need a verified relationship
+ * to the target. Direct agent merges also need a verified destination.
  *
  * Trust model: the request is untrusted DATA and carries only an op and a target
  * id. The watchdog takes the caller's identity from its own agent (verified
@@ -90,7 +88,7 @@ import {
   type SpawnClientDeps,
   type SpawnServerDeps,
 } from "./spawn-broker";
-import { isValidAgentId } from "./validation";
+import { isValidAgentId, isValidPeerSenderIdSegment } from "./validation";
 
 /** The commands a sandboxed agent hands to its watchdog. */
 export const LIFECYCLE_OPS = ["retire", "merge", "rehire"] as const;
@@ -255,14 +253,14 @@ export async function requestLifecycleViaWatchdog(
 
 /**
  * The lifecycle-command entry point. A worktree agent inside its ItsyBitsy
- * sandbox routes to the watchdog. A verified native-only Codex worktree may
- * use the supplied direct handler for merge or retire. Other direct callers
+ * sandbox routes to the watchdog. Attributed sandboxed callers use the
+ * supplied direct handler after authorization. Direct operator callers
  * receive null and resolve their own target.
  */
 export async function routeLifecycleThroughWatchdog(
   command: LifecycleCommand,
   deps: SpawnClientDeps = {},
-  nativeDirect?: (agent: Agent, cwd: string) => Promise<IbCommandResult>,
+  runDirect?: (agent: Agent, cwd: string) => Promise<IbCommandResult>,
 ): Promise<IbCommandResult | null> {
   if (!isSandboxedProcess()) return null;
   const cwd = deps.cwd ?? process.cwd();
@@ -289,34 +287,36 @@ export async function routeLifecycleThroughWatchdog(
   }
   if (!caller) return launchDir !== undefined || inWorktree ? unknown() : null;
   if (launchDir !== undefined && launchDir !== caller.agentDir) return unknown();
+  const id = caller.meta.id;
+  if (typeof id !== "string" || !isValidPeerSenderIdSegment(id) || caller.agentDir !== runtimeNames.agentDir(caller.repoPath, id)) return unknown();
   if (caller.meta.worktree === false) {
-    // Shared callers are attributed by ancestry. A writable worktree flag
-    // cannot turn an existing checkout into a shared caller.
+    // Ancestry identifies the caller, without proving how it was launched.
+    // A checkout may have been moved after launch, so ENOENT cannot grant
+    // operator authority or establish a main-checkout merge destination.
     if (inWorktree && inWorktree[2] === caller.meta.id && sameRepoPath(inWorktree[1]!, caller.repoPath)) return unknown();
     try {
       await lstat(join(caller.agentDir, "repo"));
       return unknown();
     } catch (err) {
-      return (err as NodeJS.ErrnoException).code === "ENOENT" ? null : unknown();
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return unknown();
     }
+    if (!runDirect) return unknown();
+    return runAuthorizedLifecycleDirect(command, caller, id, runDirect, null);
   }
-  const id = caller.meta.id;
-  if (typeof id !== "string" || !isValidAgentId(id) || caller.agentDir !== runtimeNames.agentDir(caller.repoPath, id) ||
-      caller.meta.worktree !== true || !await hasGitWorktreeBacklink(caller, true)) return unknown();
+  if (!isValidAgentId(id) || caller.meta.worktree !== true || !await hasGitWorktreeBacklink(caller, true)) return unknown();
   if ((caller.meta.sandbox as { enabled?: unknown } | undefined)?.enabled !== false) {
     return requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller });
   }
   const cli = metadataCli(caller.meta.model);
-  if (!nativeDirect || !cli || !isCodexBackedCli(cli)) return unknown();
-  return runNativeLifecycleDirect(command, caller, id, nativeDirect);
+  if (!runDirect || !cli || !isCodexBackedCli(cli)) return unknown();
+  return runAuthorizedLifecycleDirect(command, caller, id, runDirect, join(caller.agentDir, "repo"));
 }
 
-/** A native Codex worktree keeps its original local mutation authority. The
- * direct handler receives the exact approved target, and runs inside the same
- * sandbox. An unavailable caller/target cannot fall through to a human path. */
-async function runNativeLifecycleDirect(
+/** The direct handler receives the exact approved target and runs inside
+ * the caller's sandbox. A merge also needs a verified destination. */
+async function runAuthorizedLifecycleDirect(
   command: Extract<LifecycleCommand, { op: "merge" | "retire" }>, caller: ResolvedCallerContext, id: string,
-  run: (agent: Agent, cwd: string) => Promise<IbCommandResult>,
+  run: (agent: Agent, cwd: string) => Promise<IbCommandResult>, worktree: string | null,
 ): Promise<IbCommandResult> {
   const { op, target } = command;
   if (!validLifecycleTarget(op, target, true)) return brokerFail(`Invalid agent id: ${target}`);
@@ -324,10 +324,13 @@ async function runNativeLifecycleDirect(
   if (!resolved.agent) return brokerFail(resolved.error ?? `Agent not found: ${target}`);
   const agent = resolved.agent;
   if (id === agent.id || await isSameDirectory(agent.storageDir!, caller.agentDir)) return brokerFail(`Error: '${id}' cannot ${op} itself`);
-  // Native worktree metadata has no seal. It cannot establish the shared
-  // coordinator role or authority to act as a coordinator sentinel.
+  // An attributed caller's mutable role cannot grant coordinator authority.
   const denied = await authorizeLifecycle(op, agent.id, id, runtimeNames.agentsDir(caller.repoPath), { ...caller.meta, agentType: undefined }, agent);
-  return denied ? brokerFail(denied) : run(agent, join(caller.agentDir, "repo"));
+  if (denied) return brokerFail(denied);
+  if (op === "merge" && worktree === null) {
+    return brokerFail("Error: cannot verify this agent's merge destination. Run the merge from an operator terminal in the target repository.");
+  }
+  return run(agent, worktree ?? caller.repoPath);
 }
 
 // ── Server (runs in the unsandboxed watchdog) ────────────────────────────────

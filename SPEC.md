@@ -444,7 +444,7 @@ When a top-level agent (no manager of its own) with `canSpawnChildren: true` sig
 
 Specifically, it looks for children — agents in `.itsybitsy/agents/` whose `meta.json` `manager` field matches the completing agent's ID. If any exist, the agent receives a nudge message listing them and instructing it to merge or retire each one before completing.
 
-A child the agent acknowledged with `ib ack` (§8.5.2) is still unfinished: it is open on purpose, for human review. When any are listed, the nudge also names them and tells the agent it cannot complete while they are open and must end its turn with `WAITING` instead.
+A child acknowledged with `ib ack` (§8.5.2) is still unfinished: it is open on purpose, for human review. When any are listed, the nudge also names them and tells the agent it cannot complete while they are open and must end its turn with `WAITING` instead.
 
 ### 2.6 Agent Type File Format
 
@@ -1403,7 +1403,7 @@ Per-agent watchdogs do not use a watchdog lock file for state detection, and the
 
 **Quiet mode** (`--quiet`): Allows monitoring agents without managers. All notifications are logged but not sent.
 
-> [^callout] TS has no `--quiet` mode; a managerless agent with a recorded spawner sends watchdog notices to that spawner. Primary Claude and human operators can see top-level state in the primary status context and dashboard. The per-agent TS watchdog adds a tmux session grace period (10s) as an additional exit condition not present in bash.
+> [^callout] TS has no `--quiet` mode; a managerless agent with a recorded spawner sends watchdog notices to that spawner. For a primary or human spawn with neither owner field set, waiting reminders appear in the operator’s `watch.log`. The primary status context and dashboard continue to show the agent’s state. The per-agent TS watchdog adds a tmux session grace period (10s) as an additional exit condition not present in bash.
 
 ### 8.5.1 Work-in-flight suppression
 
@@ -2084,7 +2084,7 @@ Per-repo coordinators are stored in `.itsybitsy/agents/` like regular agents, bu
 
 #### 12.2.4 Permissions
 
-Manager-only command gates use §12.3.1 with the hook caller’s cwd. For an agent in a worktree, the Claude path hook binds the caller to a registered repo before it checks the command. Direct CLI resolution can use an unregistered worktree's repo for a bare address. They check the manager within the selected agent’s repo and the spawner against its recorded repo path. The hook requires a literal manager-only verb and target and honors command help after the unconditional restrictions. Targeted `ack` requires the child’s manager. The system coordinator has system-wide relationship authority for other manager-only commands after target resolution. Ambiguous and remote targets fail for it too.
+Manager-only command gates use §12.3.1 with the hook caller’s cwd. For an agent in a worktree, the Claude path hook binds the caller to a registered repo before it checks the command. Direct CLI resolution can use an unregistered worktree's repo for a bare address. They check the manager within the selected agent’s repo and the spawner against its recorded repo path. The hook requires a literal manager-only verb and target and honors command help after the unconditional restrictions. Targeted `ack` checks the child's manager or recorded spawner (§8.5.2). The system coordinator has system-wide relationship authority for other manager-only commands after target resolution. Ambiguous and remote targets fail for it too.
 
 
 Per-repo coordinators get a restricted permission set — they can read the codebase and run `ib` commands, but cannot write code:

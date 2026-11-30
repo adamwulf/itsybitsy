@@ -21,6 +21,8 @@ import {
   detectSystemCoordinatorState,
   coordinatorSpawnCtx,
   coordinatorSenderPanePid,
+  localCoordinatorLaunchPanePid,
+  localRegisteredCoordinatorPanePid,
   setCoordinatorHome,
   resetCoordinatorHome,
   setCoordinatorSleepFn,
@@ -624,6 +626,71 @@ describe("ensureSystemCoordinator", () => {
       return { stdout: mockStream(out), stderr: emptyStream(), exited: Promise.resolve(0) };
     });
     expect(await coordinatorSenderPanePid()).toBe(200);
+  });
+
+  test("local system caller verifies the launch pane and Claude ancestry without remote registration", async () => {
+    const { isLocalSystemPaneCaller, isSystemPaneCaller } = await import("./peers/remote-start-caller");
+    const socketDir = join(tmpDir, "tmux");
+    await mkdir(socketDir, { mode: 0o700 });
+    const socket = join(socketDir, "default");
+    const server = Bun.listen({ unix: socket, socket: { data() {} } });
+    const executable = "/trusted/bin/tmux";
+    const row = (pane: string, pid: number, cwd = tmpDir, dead = "0") =>
+      ["ib-coordinator", pane, dead, "bash", cwd, pid].join("\t");
+    let panes = [row("%22", 200), row("%23", 210, typesHome), row("%24", 220, tmpDir, "1")];
+    let probes = 0;
+    coordinatorSpawnCtx.set((cmd, opts) => {
+      probes++;
+      expect(cmd.slice(0, 8)).toEqual([executable, "-S", socket, "-u", "list-panes", "-s", "-t", "=ib-coordinator:"]);
+      expect(opts?.env).toEqual({ LC_ALL: "C" });
+      return { stdout: mockStream(panes.join("\n")), stderr: emptyStream(), exited: Promise.resolve(0) };
+    });
+    const ancestry = (claudeParent: number, name = "claude") => async () => [
+      "PID PPID STARTED                  KERNEL COMMAND",
+      "300  250 Sat Nov 21 12:01:00 2026 bash   bash",
+      `250  ${claudeParent} Sat Nov 21 12:01:00 2026 ${name.padEnd(7)}${name}`,
+      `${claudeParent}    1 Sat Nov 21 12:01:00 2026 bash   bash`,
+      "  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd",
+    ].join("\n");
+    const launchPane = () => localCoordinatorLaunchPanePid(executable, socketDir);
+    const localCaller = (claudeParent: number, name?: string) =>
+      isLocalSystemPaneCaller(300, localRegisteredCoordinatorPanePid, launchPane, ancestry(claudeParent, name));
+    try {
+      expect(await isSystemPaneCaller(300, coordinatorSenderPanePid, ancestry(200))).toBe(false);
+      expect(probes).toBe(0);
+      expect(await localCaller(200)).toBe(true);
+      expect(await localCaller(210)).toBe(false);
+      expect(await localCaller(200, "bash")).toBe(false);
+      panes = [row("%22", 200), row("%23", 210)];
+      expect(await localCaller(200)).toBe(false);
+      await chmod(socketDir, 0o755);
+      expect(await launchPane()).toBeNull();
+      expect(probes).toBe(4);
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test.skipIf(!Bun.which("tmux"))("the local launch probe recognizes a real tmux coordinator pane", async () => {
+    const tmux = Bun.which("tmux")!;
+    const socket = join(tmpDir, "default");
+    coordinatorSpawnCtx.set((args, opts) => {
+      expect(args.slice(0, 3)).toEqual([tmux, "-S", socket]);
+      const proc = Bun.spawn(args, opts);
+      return { stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, kill: () => proc.kill("SIGKILL") };
+    });
+    const command = (...args: string[]) => coordinatorSpawnCtx.run([tmux, "-S", socket, ...args]);
+    try {
+      const launch = await command("-f", "/dev/null", "new-session", "-dP", "-F", "#{pane_id}", "-s", IB_COORDINATOR_SESSION, "-c", tmpDir, "bash");
+      expect(launch.exitCode, launch.stderr).toBe(0);
+      const probe = await command("-u", "list-panes", "-s", "-t", "=ib-coordinator:", "-F", "#{pane_id} #{pane_pid} #{pane_start_command} #{pane_start_path}");
+      expect(probe.exitCode, probe.stderr).toBe(0);
+      const expected = Number(probe.stdout.split(" ")[1]);
+      expect(expected, JSON.stringify({ launch, probe })).toBeGreaterThan(1);
+      expect(await localCoordinatorLaunchPanePid(tmux, tmpDir), probe.stdout).toBe(expected);
+    } finally {
+      await command("kill-server");
+    }
   });
 
   test("the visible launch line contains only Claude and preserves its exit status", async () => {

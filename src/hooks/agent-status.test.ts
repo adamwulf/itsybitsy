@@ -1,7 +1,7 @@
-import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
+import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach, spyOn } from "bun:test";
 import { join } from "path";
 import { mkdtemp, rm, mkdir, writeFile, readFile } from "fs/promises";
-import { mkdtempSync, rmSync } from "fs";
+import { closeSync, mkdtempSync, openSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import {
   detectStateFromMessage,
@@ -11,11 +11,13 @@ import {
   hasActiveChildren,
   hookStatus,
 } from "./agent-status";
-import { setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
+import { getCoordinatorAgentId, setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
 import { setSendSpawnRunner, resetSendSpawnRunner } from "../ib-commands";
 import { saveRegistry } from "../registry";
-import { makeSpawnResult } from "../test-utils";
+import { makeSpawnResult, waitFor } from "../test-utils";
 import { WATCHDOG_SENTINEL } from "../watchdog";
+import * as fileLock from "../file-lock";
+import { readOutbox } from "../outbox";
 import { setUserHome, resetUserHome } from "../home";
 import {
   resetBoundNoWorktreeCallerResolver,
@@ -1368,6 +1370,46 @@ describe("executeResultActions — watchdog attribution on delivery", () => {
     expect(note!.startsWith("Your subtask")).toBe(false);
   });
 
+  test("an ack written while the manager queue is locked suppresses the Stop notice and leaves the manager waiting", async () => {
+    const meta = { id: ctx.agentId, manager: "manager-001", tmux_session: "ib-test", state: "waiting" };
+    await writeMeta(ctx.agentDir, meta);
+    const managerDir = join(ctx.agentsDir, meta.manager);
+    await mkdir(managerDir, { recursive: true });
+    await writeMeta(managerDir, { tmux_session: "ib-manager-001", state: "waiting" });
+    const result = await processStopHook(ctx.agentId, "WAITING", ctx.agentDir, ctx.agentsDir, {
+      captureOutput: async () => null,
+    });
+    expect(result.action).toBe("notify_manager");
+
+    const queueDir = join(coordHome, "agents", meta.manager);
+    await mkdir(queueDir, { recursive: true });
+    const fd = openSync(queueDir, "r");
+    const flock = fileLock.flock;
+    let blocked = false;
+    const spy = spyOn(fileLock, "flock").mockImplementation((fd, operation) => {
+      const result = flock(fd, operation);
+      if (result !== 0) blocked = true;
+      return result;
+    });
+    let sending: Promise<string> | undefined;
+    try {
+      expect(flock(fd, fileLock.LOCK_EX | fileLock.LOCK_NB)).toBe(0);
+      sending = executeResultActions(result, ctx.agentDir, ctx.agentsDir);
+      await waitFor(() => blocked, { message: "Stop notice blocked by the manager queue lock" });
+      await writeMeta(ctx.agentDir, { ...meta, ack: { state: "waiting", by: meta.manager, at: 1 } });
+    } finally {
+      closeSync(fd);
+      spy.mockRestore();
+      await sending;
+    }
+
+    expect(await sending).toBe("ok");
+    expect(await readOutbox(queueDir)).toEqual([]);
+    expect(deliveredPayloads()).toEqual([]);
+    expect(JSON.parse(await readFile(join(managerDir, "meta.json"), "utf-8")).state).toBe("waiting");
+    expect(await readFile(join(ctx.agentDir, "agent.log"), "utf-8")).toContain("notification suppressed: acknowledged with ib ack by manager-001");
+  });
+
   test("WATCHDOG_SENTINEL constant is the @watchdog sentinel used for attribution", () => {
     // Guards against the constant drifting away from the value the
     // BARE_RENDERED_SENTINELS allow-list in ib-commands keys on.
@@ -1689,7 +1731,7 @@ describe("processStopHook — ib ack suppression", () => {
     expect(result).toEqual({ state: "waiting", action: "none" });
     expect((await readChildMeta()).ack).toEqual({ state: "waiting", by: "manager-001", at: 1 });
     const log = await readFile(join(ctx.agentDir, "agent.log"), "utf-8");
-    expect(log).toContain("waiting notice to manager-001 suppressed: acknowledged with ib ack");
+    expect(log).toContain("waiting notification suppressed: acknowledged with ib ack by manager-001");
   });
 
   test("a Stop hook that rewrites the acknowledged complete state sends no notice", async () => {
@@ -1698,6 +1740,51 @@ describe("processStopHook — ib ack suppression", () => {
       checkGitStatus: async () => "",
     });
     expect(result).toEqual({ state: "complete", action: "none" });
+  });
+
+  test.each([
+    { role: "spawner with a distinct manager", actor: "spawner-001", manager: "manager-001" },
+    { role: "spawner without a manager", actor: "spawner-001", manager: null },
+    { role: "system coordinator", actor: "@system", manager: null },
+    { role: "primary", actor: "@primary", manager: null },
+  ])("honors a current ack by $role", async ({ actor, manager }) => {
+    const spawnerRepo = join(ctx.agentsDir, "../..");
+    const spawnedBy = actor === "@primary" ? null : {
+      agent_id: actor,
+      repo_path: actor === "@system" ? null : spawnerRepo,
+    };
+    for (const [state, marker] of [["waiting", "WAITING"], ["complete", "I HAVE COMPLETED THE GOAL"]] as const) {
+      const ack = { state, by: actor, at: 1, ...(spawnedBy?.repo_path ? { spawner_repo: spawnerRepo } : {}) };
+      await writeMeta(ctx.agentDir, { tmux_session: "ib-test", manager, state, spawned_by: spawnedBy, ack });
+
+      const result = await processStopHook(ctx.agentId, marker, ctx.agentDir, ctx.agentsDir, {
+        captureOutput: async () => null,
+        checkGitStatus: async () => "",
+      });
+
+      expect(result).toEqual({ state, action: "none" });
+      expect((await readChildMeta()).ack).toEqual(ack);
+      const log = await readFile(join(ctx.agentDir, "agent.log"), "utf-8");
+      expect(log).toContain(`${state} notification suppressed: acknowledged with ib ack by ${actor}`);
+    }
+  });
+
+  test("a primary ack does not suppress the completing agent's own commit and child reminders", async () => {
+    await writeMeta(ctx.agentDir, { state: "complete", ack: { state: "complete", by: "@primary", at: 1 } });
+    const childDir = join(ctx.agentsDir, "child-plain");
+    await mkdir(childDir, { recursive: true });
+    await writeMeta(childDir, { tmux_session: "ib-child", manager: ctx.agentId, state: "complete" });
+
+    const unstaged = await processStopHook(ctx.agentId, "I HAVE COMPLETED THE GOAL", ctx.agentDir, ctx.agentsDir, {
+      checkGitStatus: async () => " M task.txt",
+    });
+    expect(unstaged.action).toBe("remind_commit");
+
+    const unfinished = await processStopHook(ctx.agentId, "I HAVE COMPLETED THE GOAL", ctx.agentDir, ctx.agentsDir, {
+      checkGitStatus: async () => "",
+      getChildState: async () => "complete",
+    });
+    expect(unfinished.action).toBe("remind_children");
   });
 
   test("re-arm: a state change drops the ack, so the next episode notifies again", async () => {
@@ -1760,16 +1847,50 @@ describe("processStopHook — ib ack suppression", () => {
     expect(result.action).toBe("remind_children");
     expect(result.message).toContain("2 unfinished sub-agent(s)");
     expect(result.message).toContain(
-      "You acknowledged child-acked with 'ib ack' to keep it open for human review, so you cannot complete while it is open: end your turn with WAITING instead.",
+      "child-acked is acknowledged with 'ib ack' for human review. You cannot complete while it is open. End your turn with WAITING instead.",
     );
-    expect(result.message).not.toContain("acknowledged child-plain");
+    expect(result.message).not.toContain("child-plain is acknowledged");
   });
 
-  test("without an acknowledged child the remind_children message is unchanged", async () => {
+  test("completion guidance keeps children acknowledged by any authorized caller open for review", async () => {
+    const repoPath = join(ctx.agentsDir, "../..");
+    const sentinel = `@${getCoordinatorAgentId(repoPath)}`;
+    await writeMeta(ctx.agentDir, { tmux_session: "ib-test", agentType: "repo-coordinator" });
+    for (const [id, spawnerId, spawnerRepo] of [
+      ["child-coordinator", sentinel, repoPath],
+      ["child-other", "other-spawner", join(repoPath, "other-repo")],
+    ] as const) {
+      const childDir = join(ctx.agentsDir, id);
+      await mkdir(childDir, { recursive: true });
+      await writeMeta(childDir, {
+        tmux_session: `ib-${id}`,
+        manager: ctx.agentId,
+        state: "complete",
+        spawned_by: { agent_id: spawnerId, repo_path: spawnerRepo },
+        ack: { state: "complete", by: spawnerId, spawner_repo: spawnerRepo, at: 1 },
+      });
+    }
+
+    const result = await processStopHook(ctx.agentId, "I HAVE COMPLETED THE GOAL", ctx.agentDir, ctx.agentsDir, {
+      checkGitStatus: async () => "",
+      getChildState: async () => "complete",
+    });
+    expect(result.action).toBe("remind_children");
+    expect(result.message).toContain("2 unfinished sub-agent(s)");
+    expect(result.message).toMatch(/(?:child-coordinator, child-other|child-other, child-coordinator) are acknowledged with 'ib ack' for human review\./);
+    expect(result.message).toContain("You cannot complete while they are open. End your turn with WAITING instead.");
+  });
+
+  test("a stale child ack leaves the ordinary unfinished-children guidance in place", async () => {
     await writeMeta(ctx.agentDir, { tmux_session: "ib-test" });
     const childDir = join(ctx.agentsDir, "child-plain");
     await mkdir(childDir, { recursive: true });
-    await writeMeta(childDir, { tmux_session: "ib-child-p", manager: ctx.agentId, state: "complete" });
+    await writeMeta(childDir, {
+      tmux_session: "ib-child-p",
+      manager: ctx.agentId,
+      state: "complete",
+      ack: { state: "complete", by: "previous-manager", at: 1 },
+    });
 
     const result = await processStopHook(ctx.agentId, "done\nI HAVE COMPLETED THE GOAL", ctx.agentDir, ctx.agentsDir, {
       checkGitStatus: async () => "",

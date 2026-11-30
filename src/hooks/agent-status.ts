@@ -10,9 +10,9 @@ import { logAgent } from "../agent-lifecycle";
 import { parseState } from "../parse-state";
 import { captureTmuxOutput } from "../tmux-poller";
 import { isValidAgentId, isValidTmuxSession } from "../validation";
-import { writeAgentState, hasBackgroundTasks, isRecentlyCreated, currentAck } from "../agents";
+import { writeAgentState, hasBackgroundTasks, isRecentlyCreated, currentAck, readAgentAck } from "../agents";
 import type { MetaState } from "../agents";
-import { WATCHDOG_SENTINEL } from "../watchdog";
+import { notificationAckGuard, WATCHDOG_SENTINEL } from "../watchdog";
 import { resolveBoundHookAgent } from "./agent-context";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -160,11 +160,11 @@ export async function processStopHook(
       };
     }
 
-    // Read meta.json manager field
     const meta = await readMeta(agentDir);
+    const ack = currentAck(meta);
 
     if (meta?.manager && await isManagerActive(agentsDir, meta.manager)) {
-      if (currentAck(meta)) return await ackSuppressed(agentDir, state, meta.manager);
+      if (ack) return await ackSuppressed(agentDir, state, ack.by);
       return {
         state,
         action: "notify_manager",
@@ -181,28 +181,27 @@ export async function processStopHook(
     if (unfinishedChildren.length > 0) {
       const childCount = unfinishedChildren.length;
       const childList = unfinishedChildren.join(", ");
-      // Children this agent acknowledged with `ib ack` are open on purpose
-      // (kept for human review), so tell it to wait for them, not complete.
       const acked = await findAckedChildren(agentsDir, agentId, unfinishedChildren);
-      const ackedNote = acked.length === 0 ? "" :
-        ` You acknowledged ${acked.join(", ")} with 'ib ack' to keep ${acked.length === 1 ? "it" : "them"} open for human review, so you cannot complete while ${acked.length === 1 ? "it is" : "they are"} open: end your turn with WAITING instead.`;
+      const guidance = acked.length === 0
+        ? "Before you can complete, you must merge or retire each sub-agent using 'ib merge <id>' or 'ib retire <id>'."
+        : `${acked.join(", ")} ${acked.length === 1 ? "is" : "are"} acknowledged with 'ib ack' for human review. You cannot complete while ${acked.length === 1 ? "it is" : "they are"} open. End your turn with WAITING instead.`;
       return {
         state,
         action: "remind_children",
-        message: `You have ${childCount} unfinished sub-agent(s) that need attention: ${childList}. Before you can complete, you must merge or retire each sub-agent using 'ib merge <id>' or 'ib retire <id>'.${ackedNote} Use 'ib list' to check their status, 'ib look <id>' to see their output, 'ib status <id>' for their commits, and 'ib diff <id>' to review their changes.`,
+        message: `You have ${childCount} unfinished sub-agent(s) that need attention: ${childList}. ${guidance} Use 'ib list' to check their status, 'ib look <id>' to see their output, 'ib status <id>' for their commits, and 'ib diff <id>' to review their changes.`,
       };
     }
 
+    if (ack) return await ackSuppressed(agentDir, state, ack.by);
     return { state, action: "none" };
   }
 
   if (state === "waiting") {
     const meta = await readMeta(agentDir);
+    const ack = currentAck(meta);
+    if (ack) return await ackSuppressed(agentDir, state, ack.by);
 
     if (meta?.manager && await isManagerActive(agentsDir, meta.manager)) {
-      // The manager acknowledged this waiting state with `ib ack`. The write
-      // above kept the ack only because the state did not change.
-      if (currentAck(meta)) return await ackSuppressed(agentDir, state, meta.manager);
       // Suppress upward notification if the agent still has work in flight
       // (background shell or an active direct child). See SPEC.md §8.5.1.
       // `waiting` / `complete` children do NOT count as active — see
@@ -283,15 +282,14 @@ async function handleNudge(
 }
 
 /**
- * The manager acknowledged this state with `ib ack` (SPEC §8.5.2), so the
- * notice it would get is dropped. Logged so the silence can be explained.
+ * A current `ib ack` covers automatic notices about this state (§8.5.2).
  */
-async function ackSuppressed(agentDir: string, state: MetaState, managerId: string): Promise<StopHookResult> {
-  await logAgent(agentDir, `[hook] ${state} notice to ${managerId} suppressed: acknowledged with ib ack`);
+async function ackSuppressed(agentDir: string, state: MetaState, acknowledgedBy: string): Promise<StopHookResult> {
+  await logAgent(agentDir, `[hook] ${state} notification suppressed: acknowledged with ib ack by ${acknowledgedBy}`);
   return { state, action: "none" };
 }
 
-/** The ids in `childIds` whose manager `parentId` acknowledged them with `ib ack`. */
+/** The direct children in `childIds` with a current `ib ack`. */
 async function findAckedChildren(agentsDir: string, parentId: string, childIds: string[]): Promise<string[]> {
   const acked: string[] = [];
   for (const id of childIds) {
@@ -585,6 +583,13 @@ export async function executeResultActions(
       await writeAgentState(agentDir, "running");
     }
   } else if (result.action === "notify_manager" && result.message) {
+    // The manager may have acknowledged the state after processStopHook read it.
+    const ack = currentAck(meta);
+    if (ack?.state === result.state) {
+      await ackSuppressed(agentDir, ack.state, ack.by);
+      console.log(result.state);
+      return "ok";
+    }
     const managerId = meta?.manager as string | undefined;
     if (managerId) {
       if (!isValidAgentId(managerId)) {
@@ -612,11 +617,16 @@ export async function executeResultActions(
         // send. Serializes against any concurrent `ib send` to the manager.
         const managerAgent = buildHookAgent(managerId, repoPath, managerSession, managerMeta);
         const { sendMessage } = await import("../ib-commands");
-        await sendMessage(managerAgent, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/" });
-        // Mark the manager as running — it just received a notification and is
-        // about to work on it. Without this, the manager's meta.state stays
-        // stale until its next Stop hook fires.
-        await writeAgentState(join(agentsDir, managerId), "running");
+        const queueGuard = notificationAckGuard(async () => {
+          const ack = await readAgentAck(agentDir);
+          if (ack?.state !== result.state) return false;
+          await ackSuppressed(agentDir, ack.state, ack.by);
+          return true;
+        });
+        await sendMessage(managerAgent, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/", queueGuard });
+        if (!queueGuard.signal.aborted) {
+          await writeAgentState(join(agentsDir, managerId), "running");
+        }
       }
     }
   }

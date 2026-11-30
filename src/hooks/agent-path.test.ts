@@ -1729,8 +1729,8 @@ describe("checkIbCommandAccess", () => {
     await rm(tmpDir, { recursive: true, force: true });
   });
 
-  async function writeAgentMeta(id: string, meta: object): Promise<void> {
-    const agentDir = join(agentsDir, id);
+  async function writeAgentMeta(id: string, meta: object, dir = agentsDir): Promise<void> {
+    const agentDir = join(dir, id);
     await mkdir(agentDir, { recursive: true });
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
   }
@@ -1829,7 +1829,7 @@ describe("checkIbCommandAccess", () => {
     }
   });
 
-  test("ib ack: only the target's manager — not its spawner or the repo coordinator", async () => {
+  test("ib ack admits the target's manager and its ordinary spawner", async () => {
     await writeAgentMeta("agent-target1", {
       manager: "agent-manager1",
       spawned_by: { agent_id: "agent-spawner1", repo_path: tmpDir },
@@ -1837,13 +1837,56 @@ describe("checkIbCommandAccess", () => {
     await writeAgentMeta("itsy", { agentType: "repo-coordinator" });
 
     expect(await checkIbCommandAccess("ib ack agent-target1", "agent-manager1", agentsDir)).toBeNull();
-    for (const caller of ["agent-spawner1", "itsy", "agent-other111"]) {
+    expect(await checkIbCommandAccess("ib ack agent-target1", "agent-spawner1", agentsDir)).toBeNull();
+    for (const caller of ["itsy", "agent-other111"]) {
       const denied = await checkIbCommandAccess("ib ack agent-target1", caller, agentsDir);
       expect(denied?.decision).toBe("deny");
-      expect(denied?.reason).toBe("Access denied: only the manager of 'agent-target1' can run 'ib ack'");
+      expect(denied?.reason).toBe("Access denied: only the manager or spawner of 'agent-target1' can run 'ib ack'");
     }
-    // The spawner keeps its existing rights on the other manager commands.
-    expect(await checkIbCommandAccess("ib retire agent-target1", "agent-spawner1", agentsDir)).toBeNull();
+  });
+
+  test("ib ack scopes manager and ordinary spawner IDs to their respective repos", async () => {
+    const spawnerRepo = join(tmpDir, "spawner");
+    const spawnerAgents = join(spawnerRepo, ".itsybitsy", "agents");
+    await Bun.write(join(tmpDir, "home", ".itsybitsy", "repos.json"), JSON.stringify({
+      version: 1,
+      repos: [{ path: tmpDir, name: "repo" }, { path: spawnerRepo, name: "spawner" }],
+    }));
+    for (const dir of [agentsDir, spawnerAgents]) {
+      await writeAgentMeta("agent-manager1", {}, dir);
+      await writeAgentMeta("agent-spawner1", {}, dir);
+    }
+    await writeAgentMeta("agent-target1", {
+      manager: "agent-manager1",
+      spawned_by: { agent_id: "agent-spawner1", repo_path: spawnerRepo },
+    });
+
+    const command = "ib ack @repo/agent-target1";
+    expect(await checkIbCommandAccess(command, "agent-manager1", agentsDir)).toBeNull();
+    expect(await checkIbCommandAccess(command, "agent-spawner1", spawnerAgents)).toBeNull();
+    expect((await checkIbCommandAccess(command, "agent-manager1", spawnerAgents))?.decision).toBe("deny");
+    expect((await checkIbCommandAccess(command, "agent-spawner1", agentsDir))?.decision).toBe("deny");
+  });
+
+  test("ib ack matches the repo coordinator's stable spawner attribution", async () => {
+    const spawnerRepo = join(tmpDir, "site.me");
+    const spawnerAgents = join(spawnerRepo, ".itsybitsy", "agents");
+    const otherRepo = join(tmpDir, "other", "site.me");
+    const otherAgents = join(otherRepo, ".itsybitsy", "agents");
+    const stableId = getCoordinatorAgentId(spawnerRepo);
+    const coordinatorId = `${stableId}-ab12`;
+    await writeAgentMeta(stableId, { agentType: "worker" }, spawnerAgents);
+    for (const dir of [spawnerAgents, otherAgents]) {
+      await writeAgentMeta(coordinatorId, { agentType: "repo-coordinator", worktree: false }, dir);
+    }
+    await writeAgentMeta("agent-target1", {
+      spawned_by: { agent_id: `@${stableId}`, repo_path: spawnerRepo },
+    });
+
+    const command = "ib ack @repo/agent-target1";
+    expect(await checkIbCommandAccess(command, coordinatorId, spawnerAgents)).toBeNull();
+    expect((await checkIbCommandAccess(command, stableId, spawnerAgents))?.decision).toBe("deny");
+    expect((await checkIbCommandAccess(command, coordinatorId, otherAgents))?.decision).toBe("deny");
   });
 
   test("@<coordinator-id> sentinel: the coordinator of a dotted folder, site_me, passes the ownership gate", async () => {
@@ -1876,9 +1919,10 @@ describe("checkIbCommandAccess", () => {
     }
   });
 
-  test("bare ib ack reaches the CLI's caller and direct-child ownership checks", async () => {
+  test("bare ib ack defers to the CLI", async () => {
     expect(await checkIbCommandAccess("ib ack", "agent-manager1", agentsDir)).toBeNull();
     expect(await checkIbCommandAccess("ib ack ", "agent-manager1", agentsDir)).toBeNull();
+    expect(await checkIbCommandAccess("ib ack", "@system", "", join(tmpDir, "home", ".itsybitsy"))).toBeNull();
   });
 
   test("denies agent-issued sandbox refresh, including refresh all", async () => {
@@ -3315,6 +3359,29 @@ describe("hookCheckPath with @system", () => {
     expect(logged.length).toBe(1);
     const decision = JSON.parse(logged[0]!);
     expect(decision.hookSpecificOutput.permissionDecision).toBe("allow");
+  });
+
+  test("ib ack requires the recorded system spawner attribution for @system", async () => {
+    const repo = join(tempHome, "app");
+    const metaPath = join(repo, ".itsybitsy", "agents", "agent-foo", "meta.json");
+    const stdin = JSON.stringify({
+      tool_name: "Bash",
+      tool_input: { command: "ib ack @app/agent-foo" },
+      cwd: join(tempHome, ".itsybitsy"),
+    });
+    for (const [spawnedBy, expected] of [
+      [{ agent_id: "@system", repo_path: null }, "allow"],
+      [{ agent_id: "@system", repo_path: repo }, "deny"],
+      [null, "deny"],
+    ] as const) {
+      await Bun.write(metaPath, JSON.stringify({ id: "agent-foo", spawned_by: spawnedBy }));
+      logged = [];
+      await hookCheckPath("@system", stdin);
+      expect(logged).toHaveLength(1);
+      const decision = JSON.parse(logged[0]!).hookSpecificOutput;
+      expect(decision.permissionDecision).toBe(expected);
+      if (expected === "deny") expect(decision.permissionDecisionReason).toContain("only the manager or spawner");
+    }
   });
 
   test("denies ib redirects to protected config through tilde and HOME anchors", async () => {

@@ -2,6 +2,7 @@ import { waitForIO, type FileBodyOptions } from "./peers/send-frame";
 import { fullyQualifiedAgentId } from "./tui/row-keys";
 import { initializeMachineName } from "./machine-name";
 import { getRepoId, readRepoId } from "./repo-id";
+import { ackOwner, type AckCaller } from "./ack-ownership";
 import { canonicalRepoPath, sameRepoPath } from "./repo-identity";
 export { getRepoId } from "./repo-id";
 import * as runtimeNames from "./runtime-names";
@@ -40,7 +41,6 @@ import {
   TRANSIENT_FRESH_MS,
   readAllAgents,
   readAgentsOfRepos,
-  readRepoAgents,
   detectAgentStates,
   mutateAgentMeta,
   agentWorktreePath,
@@ -3246,20 +3246,59 @@ export interface AckAgentOptions {
   _cwd?: string;
 }
 
-/** `ib ack` — acknowledge all eligible direct children in the caller's repo. */
-export async function ackAllSubagents(opts: AckAgentOptions = {}): Promise<IbCommandResult> {
-  let caller: ResolvedCallerContext | null;
+/** Use the local agent resolver and the same system-pane proof as `ib new-agent`. */
+async function resolveAckCaller(cwd: string): Promise<AckCaller> {
+  const worktree = runtimeNames.matchWorktreeCaller(cwd);
+  if (!worktree) {
+    const { localCliCaller } = await import("./peers/send-caller");
+    if (await localCliCaller.isSystem()) return { id: "@system", repoPath: null };
+  }
+  const caller = await readCallerMetaFromCwd(cwd, {
+    includeWorktreePids: true, allowSessionFallback: true, requireCompleteLookup: !worktree,
+  });
+  if (caller) {
+    const { meta, repoPath } = caller;
+    if (!repoPath || typeof meta.id !== "string" || !meta.id) throw new Error("missing agent identity");
+    return { id: meta.id, repoPath, repoCoordinator: meta.agentType === REPO_COORDINATOR_TYPE };
+  }
+  if (worktree) throw new Error("missing worktree caller identity");
+  return { id: "@primary", repoPath: null };
+}
+
+export function ackAllSubagents(opts: AckAgentOptions = {}): Promise<IbCommandResult> {
+  return acknowledgeAgents(null, opts);
+}
+
+export function ackAgent(agent: Agent, opts: AckAgentOptions = {}): Promise<IbCommandResult> {
+  return acknowledgeAgents(agent, opts);
+}
+
+async function acknowledgeAgents(target: Agent | null, opts: AckAgentOptions): Promise<IbCommandResult> {
+  const cwd = opts._cwd ?? process.cwd();
+  let caller: AckCaller;
   try {
-    caller = await readCallerMetaFromCwd(opts._cwd ?? process.cwd());
+    caller = await resolveAckCaller(cwd);
   } catch (err) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Error: cannot verify the caller of 'ib ack': ${err instanceof Error ? err.message : String(err)}` };
   }
-  if (!caller?.repoPath || typeof caller.meta.id !== "string" || !caller.meta.id) {
-    return { ok: false, exitCode: 1, stdout: "", stderr: "Error: 'ib ack' without an agent id must run from a manager's own agent session (to acknowledge a question, use: ib acknowledge <question-id>)" };
-  }
+  if (target) return ackAgentForCaller(target, caller);
 
-  const { agents, errors } = await readRepoAgents(caller.repoPath, basename(caller.repoPath), false);
-  const children = agents.filter((agent) => agent.meta.manager === caller.meta.id);
+  let repos: RepoEntry[];
+  if (caller.repoPath) {
+    repos = [{ path: caller.repoPath, name: basename(caller.repoPath) }];
+  } else {
+    repos = await listRepos();
+    if (caller.id === "@primary") {
+      const current = canonicalRepoPath(cwd);
+      const repo = repos.map(repo => ({ repo, path: canonicalRepoPath(repo.path) }))
+        .filter(({ path }) => current === path || current.startsWith(path + "/"))
+        .sort((a, b) => b.path.length - a.path.length)[0]?.repo;
+      if (!repo) return { ok: false, exitCode: 1, stdout: "", stderr: "Run 'ib ack' in a registered repository or specify an agent id. To acknowledge a question, use: ib acknowledge <question-id>" };
+      repos = [repo];
+    }
+  }
+  const { agents, errors } = await readAgentsOfRepos(repos, false);
+  const children = agents.filter(agent => ackOwner(agent.meta, agent.repoPath, caller));
   const stdout: string[] = [];
   const stderr = errors.map(({ agentDir, error }) => `Error: ${agentDir}: ${error}`);
   let skipped = 0;
@@ -3277,43 +3316,12 @@ export async function ackAllSubagents(opts: AckAgentOptions = {}): Promise<IbCom
   return { ok: stderr.length === 0, exitCode: stderr.length ? 1 : 0, stdout: stdout.join("\n"), stderr: stderr.join("\n") };
 }
 
-/**
- * `ib ack <agent-id>` — the child's current manager acknowledges the child's
- * current waiting or complete episode (SPEC §8.5.2). The Stop hook and the
- * watchdog then send no automatic notices about that episode, and the child
- * stays open (unmerged) for human review.
- *
- * Writes only `ack` into the child's meta.json. The child's state, session,
- * tmux pane and worktree are not touched, so a sandboxed manager needs no
- * broker: its profile grants write on `<repo>/.itsybitsy/agents`.
- *
- * The owner gate is checked again inside the meta.json lock, against the
- * record `writeAgentState` also writes under that lock: a child that changed
- * state or manager since it was listed is refused, never acked.
- */
-export async function ackAgent(agent: Agent, opts: AckAgentOptions = {}): Promise<IbCommandResult> {
+/** Share the verified caller across a batch and check ownership again under the child's lock. */
+async function ackAgentForCaller(agent: Agent, caller: AckCaller, skipUnavailable = false): Promise<IbCommandResult> {
   const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
-
-  let caller: ResolvedCallerContext | null;
-  try {
-    caller = await readCallerMetaFromCwd(opts._cwd ?? process.cwd());
-  } catch (err) {
-    return fail(`Error: cannot verify the caller of 'ib ack': ${err instanceof Error ? err.message : String(err)}`);
-  }
-  return ackAgentForCaller(agent, caller);
-}
-
-/** Share the verified caller across a batch; child checks still run under its lock. */
-async function ackAgentForCaller(agent: Agent, caller: ResolvedCallerContext | null, skipUnavailable = false): Promise<IbCommandResult> {
-  const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
-  const callerId = caller && typeof caller.meta.id === "string" ? caller.meta.id : "";
-  const sameRepo = !!caller?.repoPath && sameRepoPath(agent.repoPath, caller.repoPath, callerId);
-  if (!callerId || !sameRepo || agent.archived || agent.meta.manager !== callerId) {
-    return fail(
-      agent.meta.manager
-        ? `Error: only ${agent.id}'s manager (${agent.meta.manager}) can acknowledge it, from its own agent session`
-        : `Error: ${agent.id} has no manager; 'ib ack' is for a manager acknowledging its own sub-agent`,
-    );
+  const listedOwner = ackOwner(agent.meta, agent.repoPath, caller);
+  if (agent.archived || !listedOwner) {
+    return fail(`Error: only the manager or spawner of '${agent.id}' can acknowledge it`);
   }
 
   const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
@@ -3321,11 +3329,17 @@ async function ackAgentForCaller(agent: Agent, caller: ResolvedCallerContext | n
   let ackedState = "";
   let already = false;
   const wrote = await mutateAgentMeta(agentDir, (meta) => {
-    if (meta.manager !== callerId) {
-      refusal = `Error: ${agent.id} is no longer managed by ${callerId}`;
+    const owner = ackOwner(meta, agent.repoPath, caller);
+    if (!owner) {
+      refusal = `Error: ${caller.id} is no longer the manager or spawner of ${agent.id}`;
       return null;
     }
     const state = meta.state;
+    if (skipUnavailable && (state !== agent.meta.state || meta.manager !== agent.meta.manager ||
+        owner.by !== listedOwner.by || owner.spawner_repo !== listedOwner.spawner_repo)) {
+      refusal = `Error: the state or ownership of ${agent.id} changed during 'ib ack'`;
+      return null;
+    }
     if (state !== "waiting" && state !== "complete") {
       refusal =
         `Error: ${agent.id} is ${typeof state === "string" ? state : "running"}; ` +
@@ -3337,7 +3351,7 @@ async function ackAgentForCaller(agent: Agent, caller: ResolvedCallerContext | n
       already = true;
       return null;
     }
-    meta.ack = { state, by: callerId, at: Math.floor(Date.now() / 1000) } satisfies AgentAck;
+    meta.ack = { state, ...owner, at: Math.floor(Date.now() / 1000) } satisfies AgentAck;
   });
   if (refusal) {
     if (skipUnavailable) {
@@ -3350,13 +3364,13 @@ async function ackAgentForCaller(agent: Agent, caller: ResolvedCallerContext | n
   }
   if (!wrote) return fail(`Error: could not update meta.json for '${agent.id}'`);
 
-  await logAgent(agentDir, `[ack] ${callerId} acknowledged the ${ackedState} state; automatic manager notices are off until the state changes`);
+  await logAgent(agentDir, `[ack] ${caller.id} acknowledged the ${ackedState} state; automatic notices are off until the state changes`);
   return {
     ok: true,
     exitCode: 0,
     stdout:
       `Acknowledged ${agent.id} (${ackedState}). No automatic notices about it until its state changes; ` +
-      "it stays open for human review, so stay WAITING rather than completing while it is open.",
+      (caller.id === "@primary" ? "It stays open for human review." : "It stays open for human review, so stay WAITING while it is open."),
     stderr: "",
   };
 }
@@ -6717,7 +6731,9 @@ async function spawnAgent(
 
   // 3.5. Auto-detect spawned_by from CWD (works cross-repo, unlike manager auto-detect)
   let spawnedBy: SpawnedBy | undefined = opts?.spawnedBy;
-  if (!spawnedBy) {
+  // The CLI has already distinguished the primary user from both kinds of
+  // coordinator. A shared checkout and CLAUDE_SESSION_ID alone cannot do so.
+  if (!spawnedBy && opts?._trustedCaller !== null) {
     const cwd = callerCwd;
 
     // Verified worktree and worktree:false callers share one attribution path.
@@ -6753,12 +6769,10 @@ async function spawnAgent(
       } catch { /* ignore */ }
     }
 
-    // Case 2A: System coordinator — CWD is the system coordinator home
-    // (~/.itsybitsy/). The system coordinator is not a registered repo so the
-    // Case 2B per-repo lookup below would never match. Tag with the @system
+    // System coordinator — CWD is the system coordinator home (~/.itsybitsy/). Tag with the @system
     // sentinel so the watchdog can route notifications via
     // sendToSystemCoordinator() (direct tmux delivery to the ib-coordinator
-    // session). Like Case 2B, this is gated on CLAUDE_SESSION_ID so a human
+    // session). This is gated on CLAUDE_SESSION_ID so a human
     // running `ib new-agent` from the system coordinator dir does not get tagged.
     if (!spawnedBy && !worktreeMatch && process.env.CLAUDE_SESSION_ID) {
       let systemHome: string | null = null;
@@ -6781,37 +6795,7 @@ async function spawnAgent(
       }
     }
 
-    // Case 2B: Non-worktree per-repo coordinator — CWD is a registered repo root.
-    // Coordinators run from the repo root, so CWD won't match the worktree pattern.
-    // Detect by checking if CWD is a registered repo with a coordinator agent.
-    // Only fires when CLAUDE_SESSION_ID is set, which means the caller is a Claude agent
-    // session (e.g. a coordinator). Human users running ib watch or ib new-agent from the
-    // command line won't have this variable, so they won't get auto-assigned a coordinator
-    // as spawner.
-    //
-    // The stored agent_id is the `@<coordinator id>` sentinel, built from the
-    // folder name with getCoordinatorAgentId rather than copied from the found
-    // coordinator (which may be a collision-suffixed or pre-sanitizing id). The
-    // `@` marks it as a sentinel, so the watchdog looks up the current
-    // coordinator in repo_path, which is robust to the coordinator being
-    // killed and re-created.
-    if (!spawnedBy && !worktreeMatch && process.env.CLAUDE_SESSION_ID) {
-      try {
-        const repos = await listRepos();
-        const repoMatch = repos.find(r => sameRepoPath(r.path, cwd));
-        if (repoMatch) {
-          const coordStatus = await checkCoordinatorExists(cwd);
-          if (coordStatus.exists && coordStatus.agentId) {
-            // The ownership gate checks the coordinator id in the sentinel.
-            // notifySpawner finds the current coordinator by its recorded repo_path.
-            spawnedBy = {
-              agent_id: `@${getCoordinatorAgentId(cwd)}`,
-              repo_path: cwd,
-            };
-          }
-        }
-      } catch { /* ignore */ }
-    }
+
   }
 
   // 3.7. Caller gate. Step 4 below validates the *target* manager; this gates

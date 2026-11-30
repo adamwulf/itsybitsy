@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { basename } from "node:path";
 import { promisify } from "node:util";
 import { CLAUDE_PID_START_MARGIN_SECONDS } from "../agents";
-import { coordinatorSenderPanePid } from "../coordinator";
+import { coordinatorSenderPanePid, localCoordinatorLaunchPanePid, localRegisteredCoordinatorPanePid } from "../coordinator";
 import { resolveDashboardCaller } from "../no-worktree-caller";
 
 interface DashboardCaller {
@@ -157,12 +157,41 @@ export async function isSystemPaneCaller(
   readPane = coordinatorSenderPanePid,
   readTable = readProcessTable,
 ): Promise<boolean> {
+  return await systemPaneAncestry(pid, async () => ({ pane: await readPane(), requireClaude: false }), readTable);
+}
+
+/** Local attribution can identify the coordinator's launch pane before remote registration. */
+export async function isLocalSystemPaneCaller(
+  pid = process.pid,
+  readRegisteredPane = localRegisteredCoordinatorPanePid,
+  readLaunchPane = localCoordinatorLaunchPanePid,
+  readTable = readProcessTable,
+): Promise<boolean> {
+  return await systemPaneAncestry(pid, async () => {
+    const pane = await readRegisteredPane().catch(() => null);
+    return pane === null
+      ? { pane: await readLaunchPane(), requireClaude: true }
+      : { pane, requireClaude: false };
+  }, readTable);
+}
+
+async function systemPaneAncestry(
+  pid: number,
+  readPane: () => Promise<{ pane: number | null; requireClaude: boolean }>,
+  readTable: typeof readProcessTable,
+): Promise<boolean> {
   const signal = AbortSignal.timeout(2000);
   try {
-    const pane = await readPane();
+    const { pane, requireClaude } = await readPane();
     if (pane === null || signal.aborted) return false;
     const ancestors = await readAncestors(pid, readTable, signal);
-    return !signal.aborted && ancestors?.has(pane) === true;
+    if (signal.aborted || !ancestors) return false;
+    let underClaude = false;
+    for (const [ancestorPid, { names }] of ancestors) {
+      if (ancestorPid === pane) return !requireClaude || underClaude;
+      if (ancestorPid !== pid && names.some(name => name.toLowerCase() === "claude")) underClaude = true;
+    }
+    return false;
   } catch { return false; }
 }
 

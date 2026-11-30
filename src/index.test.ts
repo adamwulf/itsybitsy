@@ -1153,10 +1153,10 @@ describe("CLI arg parsing", () => {
     expect(exitCode).toBe(1);
   });
 
-  test("bare ack requires a manager session", async () => {
+  test("bare ack from a primary shell requires a registered repository", async () => {
     const { stderr, exitCode } = await runCli(["ack"]);
     expect(exitCode).toBe(1);
-    expect(stderr).toContain("manager's own agent session");
+    expect(stderr).toContain("in a registered repository");
     expect(stderr).toContain("ib acknowledge <question-id>");
   });
 

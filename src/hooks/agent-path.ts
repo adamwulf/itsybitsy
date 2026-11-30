@@ -7,6 +7,7 @@ import * as runtimeNames from "../runtime-names";
  * their own agent.log, and general system paths.
  */
 
+import { ackOwner } from "../ack-ownership";
 import { sameRepoPath } from "../repo-identity";
 import { join, resolve, dirname, basename } from "path";
 import { userHome } from "../home";
@@ -1338,9 +1339,8 @@ function checkWorktreeBoundary(
 // ── ib command manager access check ─────────────────────────────────────────
 
 /**
- * ib subcommands that require manager relationship (calling agent must be the
- * target agent's manager). Read-only / communication commands (send, look,
- * diff, status, merge-check) are intentionally excluded and remain unrestricted.
+ * ib subcommands that require a manager or spawner relationship. Read-only
+ * and communication commands (send, look, diff, status, merge-check) remain unrestricted.
  * merge-check is read-only (checks mergeability without mutating) — workers
  * need to run it as a preflight before asking their manager to merge.
  *
@@ -1348,8 +1348,7 @@ function checkWorktreeBoundary(
  * — worker, manager, coordinator, or @system — may run it), enforced by the
  * blanket deny near the top of checkIbCommandAccess.
  *
- * `ack` is narrower than the rest: only the target's MANAGER may run it (no
- * spawner, no coordinator bypass). `ackAgent` enforces the same rule again.
+ * Targeted `ack` and `ackAgent` share the same ownership check.
  */
 const IB_MANAGER_ONLY_COMMANDS = new Set([
   "retire",
@@ -1630,8 +1629,8 @@ async function archiveHiddenBySandbox(repoRoot: string): Promise<boolean> {
 
 /**
  * Check whether a Bash `ib <cmd> <target>` call is permitted for the calling
- * agent. Manager-only commands (retire, merge, nuke, etc.) require that the
- * calling agent is listed as the target's manager in meta.json.
+ * agent. Relationship-gated commands (retire, merge, ack, etc.) check
+ * the target's manager or spawner in meta.json.
  *
  * Returns a deny decision if the check fails, or null to continue normally.
  */
@@ -1807,7 +1806,8 @@ export interface ManagerCommandAccessOptions {
  * The manager-relationship rule behind {@link checkIbCommandAccess}: may
  * `callingAgentId` run the manager-only command `subcommand` on `targetId`?
  * Only the target's manager or spawner may, plus the repo's coordinator for
- * retire / rehire / reassign (SPEC §12.2). `ack` is the manager's only.
+ * retire / rehire / reassign (SPEC §12.2). The system coordinator's
+ * system-wide bypass applies to commands other than `ack`.
  *
  * Returns a deny decision, or null when the command is allowed. Unlike
  * `checkIbCommandAccess`, null here never means "not my concern": a command
@@ -1842,23 +1842,20 @@ export async function checkManagerCommandAccess(
     return callerMetaIsRepoCoordinator(agentsDir, callingAgentId);
   }
 
-  /** Check if a meta.json grants access to the calling agent (manager or spawner).
-   *
-   * `meta.spawned_by.agent_id` may be a real agent ID, or an `@`-prefixed
-   * sentinel. The `@<coordinator id>` sentinel is owned by the per-repo
-   * coordinator of `repo_path` and carries its agent ID
-   * (getCoordinatorAgentId) — so we grant access when the caller's ID matches
-   * it and the caller is a coordinator. The `@system` sentinel is never a same-agent caller (the
-   * system coordinator runs from `~/.itsybitsy/`, outside any registered
-   * repo), so it is ignored here.
-   */
+  /** Check if the target's metadata names the caller as manager or spawner. */
   async function hasAccess(meta: Record<string, unknown>): Promise<boolean> {
+    if (requestedSubcommand === "ack") {
+      const system = callingAgentId === SYSTEM_AGENT_ID;
+      return ackOwner(meta, targetRepo, {
+        id: callingAgentId,
+        repoPath: system ? null : callerRepoRoot,
+        repoCoordinator: !system && await callerIsCoordinator(),
+      }) !== null;
+    }
     // Allow if caller is the manager
     if (sameRepoPath(targetRepo, callerRepoRoot, callingAgentId) && meta.manager === callingAgentId) {
       return true;
     }
-    // `ib ack` is the manager's alone.
-    if (requestedSubcommand === "ack") return false;
     // Allow if caller is the spawner.
     const sb = meta.spawned_by as { agent_id?: string; repo_path?: string | null } | undefined;
     if (!sb || typeof sb.agent_id !== "string") return false;
@@ -1940,8 +1937,7 @@ export async function checkManagerCommandAccess(
   }
   if (sameRepoPath(targetRepo, callerRepoRoot, callingAgentId) && await hasCoordinatorBypass(meta)) return null;
   if (await hasAccess(meta)) return null;
-  const owners = subcommand === "ack" ? "manager" : "manager or spawner";
-  return denied(`only the ${owners} of '${targetId}' can run 'ib ${subcommand}'`);
+  return denied(`only the manager or spawner of '${targetId}' can run 'ib ${subcommand}'`);
 }
 
 // ── CLI entry point ──────────────────────────────────────────────────────────

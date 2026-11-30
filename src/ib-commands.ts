@@ -6763,12 +6763,10 @@ async function spawnAgent(
       } catch { /* ignore */ }
     }
 
-    // Case 2A: System coordinator — CWD is the system coordinator home
-    // (~/.itsybitsy/). The system coordinator is not a registered repo so the
-    // Case 2B per-repo lookup below would never match. Tag with the @system
+    // System coordinator — CWD is the system coordinator home (~/.itsybitsy/). Tag with the @system
     // sentinel so the watchdog can route notifications via
     // sendToSystemCoordinator() (direct tmux delivery to the ib-coordinator
-    // session). Like Case 2B, this is gated on CLAUDE_SESSION_ID so a human
+    // session). This is gated on CLAUDE_SESSION_ID so a human
     // running `ib new-agent` from the system coordinator dir does not get tagged.
     if (!spawnedBy && !worktreeMatch && process.env.CLAUDE_SESSION_ID) {
       let systemHome: string | null = null;
@@ -6791,37 +6789,7 @@ async function spawnAgent(
       }
     }
 
-    // Case 2B: Non-worktree per-repo coordinator — CWD is a registered repo root.
-    // Coordinators run from the repo root, so CWD won't match the worktree pattern.
-    // Detect by checking if CWD is a registered repo with a coordinator agent.
-    // Only fires when CLAUDE_SESSION_ID is set, which means the caller is a Claude agent
-    // session (e.g. a coordinator). Human users running ib watch or ib new-agent from the
-    // command line won't have this variable, so they won't get auto-assigned a coordinator
-    // as spawner.
-    //
-    // The stored agent_id is the `@<coordinator id>` sentinel, built from the
-    // folder name with getCoordinatorAgentId rather than copied from the found
-    // coordinator (which may be a collision-suffixed or pre-sanitizing id). The
-    // `@` marks it as a sentinel, so the watchdog looks up the current
-    // coordinator in repo_path, which is robust to the coordinator being
-    // killed and re-created.
-    if (!spawnedBy && !worktreeMatch && process.env.CLAUDE_SESSION_ID) {
-      try {
-        const repos = await listRepos();
-        const repoMatch = repos.find(r => sameRepoPath(r.path, cwd));
-        if (repoMatch) {
-          const coordStatus = await checkCoordinatorExists(cwd);
-          if (coordStatus.exists && coordStatus.agentId) {
-            // The ownership gate checks the coordinator id in the sentinel.
-            // notifySpawner finds the current coordinator by its recorded repo_path.
-            spawnedBy = {
-              agent_id: `@${getCoordinatorAgentId(cwd)}`,
-              repo_path: cwd,
-            };
-          }
-        }
-      } catch { /* ignore */ }
-    }
+
   }
 
   // 3.7. Caller gate. Step 4 below validates the *target* manager; this gates

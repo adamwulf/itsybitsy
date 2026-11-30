@@ -16327,26 +16327,21 @@ describe("spawned_by Case 2 coordinator auto-detect", () => {
     expect(meta.manager).toBeNull();
   });
 
-  test("Case 2B fires when CLAUDE_SESSION_ID is set and CWD is repo root with coordinator (uses @<coordinator-id> sentinel)", async () => {
-    process.env.CLAUDE_SESSION_ID = "fake-session-id-12345";
+  test("primary Claude Task interception in a coordinator checkout records a primary spawn", async () => {
+    const { processTaskIntercept } = await import("./hooks/intercept-task");
+    process.env.CLAUDE_SESSION_ID = "primary-session";
     setNewAgentSpawnRunner(mockSpawnRunner());
-
-    const result = await newAgent(tempDir, "do work", { name: "test-with-session", _cwd: tempDir });
-    expect(result.ok).toBe(true);
-
-    // Read the meta.json — spawned_by must be `@<coordinator id>`, NOT the
-    // registry name or any nickname. The per-repo coordinator's actual
-    // agent ID is getCoordinatorAgentId(repoPath) (here the basename, which
-    // is already a valid id), and the agent-path ownership gate compares the
-    // sentinel with it. Using a different value silently breaks access.
-    const meta = await Bun.file(join(agentsDir, "test-with-session", "meta.json")).json();
-    const expectedSentinel = `@${require("path").basename(tempDir)}`;
-    expect(meta.spawned_by).not.toBeNull();
-    expect(meta.spawned_by.agent_id).toBe(expectedSentinel);
-    expect(meta.spawned_by.repo_path).toBe(tempDir);
+    const result = await processTaskIntercept(
+      { tool_name: "Agent", tool_input: { prompt: "do work" }, cwd: tempDir },
+      { spawnAgent: (repo, prompt, options) => newAgent(repo, prompt, { ...options, name: "primary-task" }) },
+    );
+    expect(result.action).toBe("intercept");
+    const meta = await Bun.file(join(agentsDir, "primary-task", "meta.json")).json();
+    expect(meta.manager).toBeNull();
+    expect(meta.spawned_by).toBeNull();
   });
 
-  test("Case 2B: nickname-vs-basename regression — sentinel uses the coordinator id even when registry has a custom name", async () => {
+  test("verified repo coordinator uses its stable id even when the registry has a nickname", async () => {
     // Re-seed the registry so this repo has a registry name AND a nickname
     // that both differ from the directory basename. The sentinel must
     // ignore both and stamp @<getCoordinatorAgentId(tempDir)>. This covers the bug-2
@@ -16359,7 +16354,11 @@ describe("spawned_by Case 2 coordinator auto-detect", () => {
     process.env.CLAUDE_SESSION_ID = "fake-session-id-nick";
     setNewAgentSpawnRunner(mockSpawnRunner());
 
-    const result = await newAgent(tempDir, "do work", { name: "test-nickname", _cwd: tempDir });
+    const agentDir = join(agentsDir, require("path").basename(tempDir));
+    const result = await newAgent(tempDir, "do work", {
+      name: "test-nickname", _cwd: tempDir,
+      _trustedCaller: { meta: await Bun.file(join(agentDir, "meta.json")).json(), agentDir, repoPath: tempDir },
+    });
     expect(result.ok).toBe(true);
 
     const meta = await Bun.file(join(agentsDir, "test-nickname", "meta.json")).json();
@@ -16393,22 +16392,6 @@ describe("spawned_by Case 2 coordinator auto-detect", () => {
     }));
     return siteRepo;
   }
-
-  test("Case 2B: a coordinator in a dotted folder stamps its sanitized id, @site_me", async () => {
-    const siteRepo = await makeDottedCoordinatorRepo();
-    process.env.CLAUDE_SESSION_ID = "fake-session-id-dotted";
-    setNewAgentSpawnRunner(mockSpawnRunner());
-    try {
-      // A cross-repo spawn from the site.me coordinator's cwd (its repo root).
-      const result = await newAgent(tempDir, "do work", { name: "test-dotted-2b", _cwd: siteRepo });
-      expect(result.ok).toBe(true);
-
-      const meta = await Bun.file(join(agentsDir, "test-dotted-2b", "meta.json")).json();
-      expect(meta.spawned_by).toEqual({ agent_id: "@site_me", repo_path: siteRepo });
-    } finally {
-      await rm(dirname(siteRepo), { recursive: true, force: true });
-    }
-  });
 
   test("verified coordinator caller in a dotted folder stamps its sanitized id, @site_me", async () => {
     const siteRepo = await makeDottedCoordinatorRepo();

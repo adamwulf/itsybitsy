@@ -276,18 +276,21 @@ describe("qualified agent addresses", () => {
     }
   });
 
-  test("targeted ack requires the child's manager even for the system coordinator", async () => {
+  test("a qualified target does not let the system coordinator ack another owner's agent", async () => {
     const system = join(cli.home, ".itsybitsy");
     for (const kind of hookKinds) {
       // The system coordinator uses Claude. Other dispatchers reject its id
       // before opening an agent session.
-      const reason = kind === "claude" ? /only the manager/ : /invalid agent[- ]id/i;
+      const reason = kind === "claude" ? /only the manager or spawner/ : /invalid agent[- ]id/i;
       expect(await dispatchHook(kind, "@system", "ib ack @App/foo", system)).toMatchObject({
         decision: "deny", reason: expect.stringMatching(reason),
       });
     }
-    const result = await cli.run(["ack", "@App/foo"], { cwd: system });
-    expect(result.stderr).toContain("only foo's manager (mgr)");
+    const result = await cli.run(["ack", "@App/foo"], {
+      cwd: system,
+      ancestry: { pid: 300, parents: [[300, 200], [200, 1]], systemPanePid: 200, identityCurrent: true },
+    });
+    expect(result.stderr).toContain("only the manager or spawner of 'foo'");
     expect(result.exitCode).toBe(1);
   });
 

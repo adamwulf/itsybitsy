@@ -1415,7 +1415,7 @@ We suppress upward notification of a waiting agent when that agent has work in f
 
 ### 8.5.2 Acknowledging an agent (`ib ack`)
 
-`ib ack <agent-id>` lets a manager or spawner keep an agent that is `waiting` or `complete` open for human review, without automatic notices about it. A repo coordinator may also target any agent in its repository. The system coordinator may target any agent in any registered repository.
+`ib ack <agent-id>` lets a manager or spawner silence automatic notices about a `waiting` or `complete` agent while a human reviews it. A repo coordinator may also target any agent in its repository. The system coordinator may target any agent in any registered repository. Scheduled auto-retirement still applies (§21).
 
 With no agent id, `ib ack` resolves the caller once and acknowledges eligible agents the caller manages or spawned in the current repository. The system coordinator searches all registered repositories for its own spawns. Primary Claude and human shells acknowledge unowned top-level agents in the current repository. Each target must be active and have a stored state of `waiting` or `complete`. Bulk acknowledgement rechecks the state and the manager or spawner relationship under the agent’s metadata lock. Other states are skipped, as are children whose state or manager changes before the locked check; no children is a successful no-op. Already acknowledged children remain unchanged. Each eligible child is attempted; read or write failures are reported with a nonzero exit status, while successful acknowledgements are kept.
 

@@ -3378,8 +3378,8 @@ async function ackAgentForCaller(agent: Agent, caller: AckCaller, mode: "targete
     exitCode: 0,
     stdout:
       `Acknowledged ${agent.id} (${ackedState}). No automatic notices about it until its state changes; ` +
-      (caller.id === "@primary" || listedOwner.coordinator_repo !== undefined
-        ? "It stays open for human review."
+      (listedOwner.coordinator_repo !== undefined ? "Scheduled auto-retirement still applies."
+        : caller.id === "@primary" ? "It stays open for human review."
         : "It stays open for human review, so stay WAITING while it is open."),
     stderr: "",
   };

@@ -887,7 +887,7 @@ describe("watchdog", () => {
   // Mutually-exclusive notify precedence (manager wins over spawned_by)
   // =========================================================================
 
-  describe("notify precedence (mutually exclusive)", () => {
+  describe("notification routing by state", () => {
     /** Same matcher used elsewhere — counts the watchdog message that goes
      * over `tmux send-keys -l <text>`. */
     function countSendKeysWithText(
@@ -947,11 +947,13 @@ describe("watchdog", () => {
       throw new Error(`tickUntil: ${what} did not happen within ${MAX_NOTIFY_WAIT_TICKS} ticks`);
     }
 
-    test("waiting: manager wins — spawner is NOT notified when both are set", async () => {
+    test("waiting: notifies both manager and distinct spawner", async () => {
       setWatchdogCaptureTmux(async () => "no shells");
       const mgr = agent("mgr", "running");
       const spawner = agent("spawner", "running");
       const a1 = agent("a1", "waiting", "mgr");
+      spawner.repoPath += "-other";
+      a1.repoRegistryName = "Source";
       a1.meta.spawned_by = { agent_id: "spawner", repo_path: spawner.repoPath };
 
       await tickUntil(
@@ -959,9 +961,36 @@ describe("watchdog", () => {
         () => countSendKeysWithText(spawnMock, "Your subtask a1 recently started waiting") > 0,
         "manager notified that a1 started waiting",
       );
-      // Manager (subtask wording) was notified; spawner (you spawned wording) was NOT.
-      expect(countSendKeysWithText(spawnMock, "Your subtask a1 recently started waiting")).toBeGreaterThan(0);
+      const notices = spawnMock.calls.filter(({ args }) =>
+        args.includes("send-keys") && args.some((arg) => String(arg).includes("(reminder 1/5)"))
+      );
+      expect(notices.map(({ args }) => args[3])).toEqual(["=tmux-mgr:", "=tmux-spawner:"]);
+      expect(countSendKeysWithText(spawnMock, "@Source/a1 you spawned recently started waiting")).toBe(1);
+    });
+
+    test("waiting: one reminder when the same agent is manager and spawner", async () => {
+      setWatchdogCaptureTmux(async () => "no shells");
+      const mgr = agent("mgr", "running");
+      const a1 = agent("a1", "waiting", mgr.id);
+      a1.meta.spawned_by = { agent_id: mgr.id, repo_path: mgr.repoPath };
+
+      await tickUntil([mgr, a1], () => getTracker(a1.id).notifyCount === 1, "first reminder accepted");
+
+      expect(countSendKeysWithText(spawnMock, "Your subtask a1 recently started waiting")).toBe(1);
       expect(countSendKeysWithText(spawnMock, "you spawned recently started waiting")).toBe(0);
+    });
+
+    test("waiting: an unavailable spawner does not interrupt the manager's backoff", async () => {
+      setWatchdogCaptureTmux(async () => "no shells");
+      const mgr = agent("mgr", "running");
+      const a1 = agent("a1", "waiting", mgr.id);
+      a1.meta.spawned_by = { agent_id: "missing-spawner", repo_path: mgr.repoPath };
+
+      await tickUntil([mgr, a1], () => getTracker(a1.id).notifyCount === 1, "first reminder accepted");
+      await tick([mgr, a1]);
+
+      expect(countSendKeysWithText(spawnMock, "Your subtask a1 recently started waiting")).toBe(1);
+      expect(getTracker(a1.id).notifyInterval).toBe(INITIAL_NOTIFY_TICKS * 2);
     });
 
     test("waiting: spawner notified when manager is null", async () => {
@@ -1073,14 +1102,14 @@ describe("watchdog", () => {
       resetSystemCoordinatorHasSessionFn();
     });
 
-    test("@system sentinel routes to system coordinator tmux session with watchdog attribution", async () => {
-      const a1 = agent("a1", "complete", null);
+    test("@system receives waiting reminders with watchdog attribution without a manager", async () => {
+      setWatchdogCaptureTmux(async () => "no shells");
+      const a1 = agent("a1", "waiting", null);
       a1.meta.spawned_by = { agent_id: "@system", repo_path: null };
 
-      const { notifySpawner } = await import("./watchdog");
-      const ok = await notifySpawner(a1, "hello system", []);
+      getTracker(a1.id).waitCounter = INITIAL_NOTIFY_TICKS - 1;
+      await tick([a1]);
 
-      expect(ok).toBe(true);
       // sendMessage delivers via `tmux send-keys -t <session> -l <chunk>` —
       // assert one chunked payload arrived at the coordinator session AND
       // carries the `[sent by watchdog]:` prefix, so a regression dropping
@@ -1092,12 +1121,17 @@ describe("watchdog", () => {
         c.args.includes("-t") &&
         c.args.includes("=" + IB_COORDINATOR_SESSION + ":") &&
         c.args.includes("-l") &&
-        c.args.some((a: any) => typeof a === "string" && a.includes("[sent by watchdog]:"))
+        c.args.some((a: any) => typeof a === "string" &&
+          a.includes("[sent by watchdog]:") && a.includes("you spawned recently started waiting"))
       );
-      expect(matchingCalls.length).toBeGreaterThan(0);
+      expect(matchingCalls).toHaveLength(1);
     });
 
-    test("@<coordinator id> sentinel resolves to that repo's coordinator and sendMessage", async () => {
+    test.each([
+      { role: "spawner only", alsoManager: false },
+      { role: "manager and spawner", alsoManager: true },
+    ])("repo coordinator receives one waiting reminder as $role", async ({ alsoManager }) => {
+      setWatchdogCaptureTmux(async () => "no shells");
       // notifySpawner ignores the id in the sentinel: it finds the registered
       // repo whose path matches spawned_by.repo_path, then that repo's
       // coordinator by agentType. A real tempdir keeps the path match honest.
@@ -1143,19 +1177,20 @@ describe("watchdog", () => {
           { path: repoDir, name: "completely-different-name" },
         ]);
 
-        const a1 = agent("a1", "complete", null);
+        const a1 = agent("a1", "waiting", alsoManager ? repoBasename : null);
+        if (alsoManager) a1.repoPath = repoDir;
         a1.meta.spawned_by = { agent_id: `@${repoBasename}`, repo_path: repoDir };
 
-        const { notifySpawner } = await import("./watchdog");
         const other = { ...coord, repoPath: pjoin(parentDir, "other", "myrepo"), meta: { ...coord.meta, tmux_session: "wrong-session" } };
-        const ok = await notifySpawner(a1, "hello @myrepo", [other, coord]);
+        getTracker(a1.id).waitCounter = INITIAL_NOTIFY_TICKS - 1;
+        await tick([a1, other, coord]);
         expect(spawnMock.calls.some((c) => c.args.includes("=wrong-session:"))).toBe(false);
 
-        expect(ok).toBe(true);
         const sendKeysCalls = spawnMock.calls.filter((c) =>
-          c.args.includes("send-keys") && c.args.includes("-t") && c.args.includes("=tmux-coord:")
+          c.args.includes("send-keys") && c.args.includes("=tmux-coord:") && c.args.includes("-l")
         );
-        expect(sendKeysCalls.length).toBeGreaterThan(0);
+        expect(sendKeysCalls).toHaveLength(1);
+        expect(sendKeysCalls[0]!.args.at(-1)).toContain(alsoManager ? "Your subtask a1" : "you spawned");
       } finally {
         await Bun.$`rm -rf ${parentDir}`.quiet();
         resetWatchdogListRepos();
@@ -1842,23 +1877,32 @@ describe("watchdog", () => {
       expect(sends("recently completed")).toBe(1);
     });
 
-    test("persists on disk: survives a watchdog restart, and a real state write re-arms it", async () => {
+    test.each([
+      { role: "manager", by: "mgr", manager: "mgr", spawned: false, notices: 1 },
+      { role: "spawner with a distinct manager", by: "spawner", manager: "mgr", spawned: true, notices: 2 },
+      { role: "spawner without a manager", by: "spawner", manager: null, spawned: true, notices: 1 },
+      { role: "primary", by: "@primary", manager: null, spawned: false, notices: 0 },
+    ])("ack by $role survives restart and re-arms after a state write", async ({ by, manager, spawned, notices }) => {
       resetWatchdogReadAck(); // the real meta.json reader
       const repo = mkdtempSync(join(tmpdir(), "ib-watchdog-ack-"));
       try {
         const agentDir = join(repo, ".itsybitsy", "agents", "a1");
         mkdirSync(agentDir, { recursive: true });
-        const a1: Agent = { ...agent("a1", "waiting", "mgr"), repoPath: repo };
+        const a1: Agent = { ...agent("a1", "waiting", manager), repoPath: repo };
+        const spawner = { ...agent("spawner", "running"), repoPath: join(repo, "spawner-repo") };
+        if (spawned) a1.meta.spawned_by = { agent_id: spawner.id, repo_path: spawner.repoPath };
         writeFileSync(join(agentDir, "meta.json"), JSON.stringify({
           ...a1.meta,
           state: "waiting",
-          ack: { state: "waiting", by: "mgr", at: 1 },
+          ack: { state: "waiting", by, at: 1, ...(spawned ? { spawner_repo: spawner.repoPath } : {}) },
         }));
-        const agents = [{ ...agent("mgr", "running"), repoPath: repo }, a1];
+        const agents = [{ ...agent("mgr", "running"), repoPath: repo }, spawner, a1];
 
         await eligibleTick(agents, "a1");
         clearTrackers(); // a new watchdog process starts with a fresh tracker
         await eligibleTick(agents, "a1");
+        expect(getTracker(a1.id).acked).toBe(true);
+        expect(getTracker(a1.id).notifyCount).toBe(0);
         expect(sends("recently started waiting")).toBe(0);
 
         // waiting → running → waiting through the shared state writer, all
@@ -1866,8 +1910,10 @@ describe("watchdog", () => {
         await writeAgentState(agentDir, "running");
         await writeAgentState(agentDir, "waiting");
         await tick(agents); // sees the ack gone: new episode
+        expect(getTracker(a1.id).acked).toBe(false);
         await eligibleTick(agents, "a1");
-        expect(sends("(reminder 1/5)")).toBe(1);
+        expect(getTracker(a1.id).notifyCount).toBe(1);
+        expect(sends("(reminder 1/5)")).toBe(notices);
       } finally {
         rmSync(repo, { recursive: true, force: true });
       }
@@ -4587,14 +4633,14 @@ describe("runPerAgentWatchdog — ib ack", () => {
     clearAllAgentsCache();
   });
 
-  test("reads the ack from the agent dir each poll: no fallback while acked, 30s fallback once it is gone", async () => {
+  test("after reassignment invalidates an ack, the delayed fallback goes to the current manager", async () => {
     let poll = 0;
     const ackDirs = new Set<string>();
-    const sendPolls: number[] = [];
+    const deliveries: Array<{ poll: number; target: string }> = [];
     const spawn = mockSpawnRunner();
     setSendSpawnRunner(((args: any[], opts?: any) => {
       if (args.includes("send-keys") && args.some((a: any) => typeof a === "string" && a.includes("recently completed"))) {
-        sendPolls.push(poll);
+        deliveries.push({ poll, target: args[3] });
       }
       return spawn.runner(args, opts);
     }) as any);
@@ -4602,10 +4648,11 @@ describe("runPerAgentWatchdog — ib ack", () => {
     setPerAgentCaptureTmux(async () => { poll++; return "no shells"; });
     setPerAgentVisibleCaptureTmux(async () => "no shells");
     setPerAgentProbeTmuxPane(async () => ({ status: "live" }));
-    setPerAgentReadMeta(async () => ({ meta: { ...agent("agent-test1", "complete", "agent-mgr").meta } }));
+    setPerAgentReadMeta(async () => ({
+      meta: agent("agent-test1", "complete", poll <= 8 ? "agent-mgr" : "new-mgr").meta,
+    }));
     setPerAgentReadState(async () => "complete");
-    // Acked for polls 1-8; from poll 9 the ack is gone (the state changed and
-    // came back to complete between two polls).
+    // Acked for polls 1-8; the new manager invalidates the old manager's ack.
     setWatchdogReadAck(async (dir) => {
       ackDirs.add(dir);
       return poll <= 8 ? { state: "complete", by: "agent-mgr", at: 1 } : null;
@@ -4616,7 +4663,7 @@ describe("runPerAgentWatchdog — ib ack", () => {
     setWatchdogReadConfig(async () => ({} as any));
     setWatchdogListRepos(async () => [{ path: "/tmp/test", name: "test" }]);
     setWatchdogReadAllAgents(async () => ({
-      agents: [agent("agent-mgr", "running")],
+      agents: [agent("agent-mgr", "running"), agent("new-mgr", "running")],
       errors: [],
       orphanedTmuxSessions: [],
       liveTmuxSessions: new Set(),
@@ -4628,7 +4675,7 @@ describe("runPerAgentWatchdog — ib ack", () => {
     expect([...ackDirs]).toEqual(["/tmp/test/.itsybitsy/agents/agent-test1"]);
     // Polls 1-8 are acked (well past the 6-poll delay) and send nothing. Poll 9
     // re-arms the countdown, so the fallback fires on its 6th poll: poll 14.
-    expect(sendPolls).toEqual([14]);
+    expect(deliveries).toEqual([{ poll: 14, target: "=tmux-new-mgr:" }]);
   });
 });
 

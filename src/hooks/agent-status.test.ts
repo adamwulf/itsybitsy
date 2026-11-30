@@ -11,7 +11,7 @@ import {
   hasActiveChildren,
   hookStatus,
 } from "./agent-status";
-import { setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
+import { getCoordinatorAgentId, setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
 import { setSendSpawnRunner, resetSendSpawnRunner } from "../ib-commands";
 import { saveRegistry } from "../registry";
 import { makeSpawnResult } from "../test-utils";
@@ -1368,6 +1368,24 @@ describe("executeResultActions — watchdog attribution on delivery", () => {
     expect(note!.startsWith("Your subtask")).toBe(false);
   });
 
+  test("an ack written between Stop hook processing and delivery suppresses the manager notification", async () => {
+    const meta = { id: ctx.agentId, manager: "manager-001", tmux_session: "ib-test", state: "waiting" };
+    await writeMeta(ctx.agentDir, meta);
+    const managerDir = join(ctx.agentsDir, meta.manager);
+    await mkdir(managerDir, { recursive: true });
+    await writeMeta(managerDir, { tmux_session: "ib-manager-001", state: "waiting" });
+    const result = await processStopHook(ctx.agentId, "WAITING", ctx.agentDir, ctx.agentsDir, {
+      captureOutput: async () => null,
+    });
+    expect(result.action).toBe("notify_manager");
+    await writeMeta(ctx.agentDir, { ...meta, ack: { state: "waiting", by: meta.manager, at: 1 } });
+
+    expect(await executeResultActions(result, ctx.agentDir, ctx.agentsDir)).toBe("ok");
+
+    expect(deliveredPayloads()).toEqual([]);
+    expect(JSON.parse(await readFile(join(managerDir, "meta.json"), "utf-8")).state).toBe("waiting");
+  });
+
   test("WATCHDOG_SENTINEL constant is the @watchdog sentinel used for attribution", () => {
     // Guards against the constant drifting away from the value the
     // BARE_RENDERED_SENTINELS allow-list in ib-commands keys on.
@@ -1689,7 +1707,7 @@ describe("processStopHook — ib ack suppression", () => {
     expect(result).toEqual({ state: "waiting", action: "none" });
     expect((await readChildMeta()).ack).toEqual({ state: "waiting", by: "manager-001", at: 1 });
     const log = await readFile(join(ctx.agentDir, "agent.log"), "utf-8");
-    expect(log).toContain("waiting notice to manager-001 suppressed: acknowledged with ib ack");
+    expect(log).toContain("waiting notification suppressed: acknowledged with ib ack by manager-001");
   });
 
   test("a Stop hook that rewrites the acknowledged complete state sends no notice", async () => {
@@ -1698,6 +1716,51 @@ describe("processStopHook — ib ack suppression", () => {
       checkGitStatus: async () => "",
     });
     expect(result).toEqual({ state: "complete", action: "none" });
+  });
+
+  test.each([
+    { role: "spawner with a distinct manager", actor: "spawner-001", manager: "manager-001" },
+    { role: "spawner without a manager", actor: "spawner-001", manager: null },
+    { role: "system coordinator", actor: "@system", manager: null },
+    { role: "primary", actor: "@primary", manager: null },
+  ])("honors a current ack by $role", async ({ actor, manager }) => {
+    const spawnerRepo = join(ctx.agentsDir, "../..");
+    const spawnedBy = actor === "@primary" ? null : {
+      agent_id: actor,
+      repo_path: actor === "@system" ? null : spawnerRepo,
+    };
+    for (const [state, marker] of [["waiting", "WAITING"], ["complete", "I HAVE COMPLETED THE GOAL"]] as const) {
+      const ack = { state, by: actor, at: 1, ...(spawnedBy?.repo_path ? { spawner_repo: spawnerRepo } : {}) };
+      await writeMeta(ctx.agentDir, { tmux_session: "ib-test", manager, state, spawned_by: spawnedBy, ack });
+
+      const result = await processStopHook(ctx.agentId, marker, ctx.agentDir, ctx.agentsDir, {
+        captureOutput: async () => null,
+        checkGitStatus: async () => "",
+      });
+
+      expect(result).toEqual({ state, action: "none" });
+      expect((await readChildMeta()).ack).toEqual(ack);
+      const log = await readFile(join(ctx.agentDir, "agent.log"), "utf-8");
+      expect(log).toContain(`${state} notification suppressed: acknowledged with ib ack by ${actor}`);
+    }
+  });
+
+  test("a primary ack does not suppress the completing agent's own commit and child reminders", async () => {
+    await writeMeta(ctx.agentDir, { state: "complete", ack: { state: "complete", by: "@primary", at: 1 } });
+    const childDir = join(ctx.agentsDir, "child-plain");
+    await mkdir(childDir, { recursive: true });
+    await writeMeta(childDir, { tmux_session: "ib-child", manager: ctx.agentId, state: "complete" });
+
+    const unstaged = await processStopHook(ctx.agentId, "I HAVE COMPLETED THE GOAL", ctx.agentDir, ctx.agentsDir, {
+      checkGitStatus: async () => " M task.txt",
+    });
+    expect(unstaged.action).toBe("remind_commit");
+
+    const unfinished = await processStopHook(ctx.agentId, "I HAVE COMPLETED THE GOAL", ctx.agentDir, ctx.agentsDir, {
+      checkGitStatus: async () => "",
+      getChildState: async () => "complete",
+    });
+    expect(unfinished.action).toBe("remind_children");
   });
 
   test("re-arm: a state change drops the ack, so the next episode notifies again", async () => {
@@ -1763,6 +1826,34 @@ describe("processStopHook — ib ack suppression", () => {
       "You acknowledged child-acked with 'ib ack' to keep it open for human review, so you cannot complete while it is open: end your turn with WAITING instead.",
     );
     expect(result.message).not.toContain("acknowledged child-plain");
+  });
+
+  test("a repository coordinator's spawner ack counts as its own even when it also manages the child", async () => {
+    const repoPath = join(ctx.agentsDir, "../..");
+    const sentinel = `@${getCoordinatorAgentId(repoPath)}`;
+    await writeMeta(ctx.agentDir, { tmux_session: "ib-test", agentType: "repo-coordinator" });
+    for (const [id, spawnerId, spawnerRepo] of [
+      ["child-coordinator", sentinel, repoPath],
+      ["child-other", ctx.agentId, join(repoPath, "other-repo")],
+    ] as const) {
+      const childDir = join(ctx.agentsDir, id);
+      await mkdir(childDir, { recursive: true });
+      await writeMeta(childDir, {
+        tmux_session: `ib-${id}`,
+        manager: ctx.agentId,
+        state: "complete",
+        spawned_by: { agent_id: spawnerId, repo_path: spawnerRepo },
+        ack: { state: "complete", by: spawnerId, spawner_repo: spawnerRepo, at: 1 },
+      });
+    }
+
+    const result = await processStopHook(ctx.agentId, "I HAVE COMPLETED THE GOAL", ctx.agentDir, ctx.agentsDir, {
+      checkGitStatus: async () => "",
+      getChildState: async () => "complete",
+    });
+    expect(result.action).toBe("remind_children");
+    expect(result.message).toContain("2 unfinished sub-agent(s)");
+    expect(result.message).toContain("You acknowledged child-coordinator with 'ib ack'");
   });
 
   test("without an acknowledged child the remind_children message is unchanged", async () => {

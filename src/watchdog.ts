@@ -57,7 +57,7 @@ export interface AgentTracker {
   waitCounter: number;
   notifyInterval: number; // in ticks (each tick = POLL_INTERVAL_MS)
   /**
-   * Number of manager/spawner reminders already sent for the CURRENT
+   * Number of reminders already counted for the CURRENT
    * waiting/unknown episode. Capped at MAX_MANAGER_NOTIFICATIONS: once the
    * cap is reached the watchdog goes silent for that episode. Reset to 0
    * whenever the agent leaves the backoff states (same reset points as
@@ -446,12 +446,10 @@ function findAgent(agents: Agent[], id: string, repoPath: string | null): Agent 
 /**
  * Send a watchdog notification to the agent's manager.
  *
- * Returns `true` only when a real notification reached the manager.
+ * Returns `true` when the manager's notification was accepted for delivery.
  * Returns `false` if the agent has no manager, the manager cannot be found
- * in the snapshot, or `sendMessage` reported failure. Callers MUST gate
- * any state advance (counter reset, backoff doubling, completionNotified
- * flag-set) on this result so a transient delivery failure does not get
- * silently swallowed.
+ * in the snapshot, or delivery failed. Callers use this result when deciding
+ * whether to advance the notification schedule.
  */
 export async function notifyManager(
   agent: Agent,
@@ -464,8 +462,12 @@ export async function notifyManager(
   const manager = findAgent(allAgents, managerId, agent.repoPath);
   if (!manager) return false;
 
-  const result = await sendMessage(manager, message, { fromAgent: WATCHDOG_SENTINEL });
-  return result.ok;
+  try {
+    const result = await sendMessage(manager, message, { fromAgent: WATCHDOG_SENTINEL });
+    return result.ok;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -479,12 +481,11 @@ export async function notifyManager(
  *     the sentinel is not used)
  *   - real agent_id → findAgent + sendMessage (existing path)
  *
- * Returns `true` only when a real notification was delivered.
- * Returns `false` if the agent has no spawned_by, the spawner === manager,
+ * Returns `true` when the spawner's notification was accepted for delivery.
+ * Returns `false` if the agent has no spawned_by, the spawner is also the manager,
  * the spawner cannot be resolved, the underlying delivery reported failure,
- * or any unexpected error was thrown during routing. Callers MUST gate
- * state advance on this result so a transient delivery failure does not get
- * silently swallowed.
+ * or any unexpected error was thrown during routing. Callers use this result
+ * when deciding whether to advance the notification schedule.
  *
  * Error policy: all three branches behave the same — never throw, always
  * return a boolean. Wrap each branch in try/catch so an unexpected disk
@@ -498,10 +499,7 @@ export async function notifySpawner(
 ): Promise<boolean> {
   const spawner = agent.meta.spawned_by;
   if (!spawner) return false;
-  // Defense-in-depth: callers in handleWaiting/handleUnknown/handleComplete
-  // already enforce mutual exclusivity by skipping notifySpawner when manager
-  // is set. This guard remains so direct callers (and tests) still get the
-  // same dedupe semantics as before.
+  // A real agent ID can name both roles in the same repo.
   if (spawner.agent_id === agent.meta.manager && sameRepoPath(agent.repoPath, spawner.repo_path)) return false;
 
   // @system → deliver via the same direct-tmux path `ib send @system` uses.
@@ -523,6 +521,7 @@ export async function notifySpawner(
       const { checkCoordinatorExists } = await import("./coordinator");
       const coordStatus = await checkCoordinatorExists(repo.path);
       if (!coordStatus.exists) return false;
+      if (coordStatus.agentId === agent.meta.manager && sameRepoPath(agent.repoPath, repo.path)) return false;
       const coordinator = findAgent(allAgents, coordStatus.agentId, spawner.repo_path);
       if (!coordinator) return false;
       const result = await sendMessage(coordinator, message, { fromAgent: WATCHDOG_SENTINEL });
@@ -644,17 +643,13 @@ async function sendTmuxCompactCancel(tmuxSession: string): Promise<boolean> {
 // ---------------------------------------------------------------------------
 
 /**
- * `ib ack` (SPEC §8.5.2): true when the agent's manager acknowledged its
- * current `state`, so the handler must send no notice. The ack is read fresh
- * from meta.json on every waiting/complete tick: this watchdog's `agent.meta`
- * is the copy read at startup, and an ack survives a watchdog restart because
- * it lives on disk.
+ * `ib ack` (SPEC §8.5.2): true when the agent's current `state` has been
+ * acknowledged, so the handler must send no notice to any recipient. Read
+ * from disk so an ack is visible on the next poll and survives a restart.
  *
- * Re-arm: only a state change removes an ack (writeAgentState drops it in the
- * same locked write). So when a tick finds an ack this tracker saw earlier is
- * gone, a new episode began, possibly between two polls (waiting → running →
- * waiting shows here as waiting throughout). Restart that episode's schedule:
- * reminders from 1/5 at the first interval, and the 30s complete fallback.
+ * If a previously seen ack no longer applies, restart the schedule from
+ * reminder 1/5 or the 30s completion delay. A state change can drop the ack
+ * between polls, leaving the same state when the watchdog next reads it.
  */
 async function ackSuppresses(
   agent: Agent,
@@ -679,7 +674,8 @@ async function ackSuppresses(
 
 /**
  * Handler for "waiting" state.
- * Increments wait counter. After threshold, notifies manager with exponential backoff.
+ * Increments wait counter. After threshold, notifies manager and distinct
+ * spawner with exponential backoff.
  * Backoff: 4m -> 8m -> 16m -> 32m -> 64m, then stop.
  *
  * Work-in-flight suppression (SPEC §8.5.1):
@@ -729,8 +725,6 @@ async function handleWaiting(
   // walk or the CLI watchdog path will silently break.
   const allAgents = await getAllAgents();
   if (anyChildActive(agent, allAgents)) return;
-
-  // Acknowledged by the manager: no reminders for this waiting episode.
   if (await ackSuppresses(agent, tracker, "waiting")) return;
 
   tracker.waitCounter++;
@@ -750,38 +744,23 @@ async function handleWaiting(
     // Human-facing reminder number (1-based) for the capped counter.
     const reminderNum = tracker.notifyCount + 1;
 
-    // Mutually-exclusive precedence: manager wins if present; otherwise the
-    // spawner is notified; otherwise nothing. Previously we notified both
-    // when they differed, which led to duplicate noise for cross-repo spawns.
-    let notified = false;
-    if (agent.meta.manager) {
-      notified = await notifyManager(
-        agent,
-        `Your subtask ${agent.id} recently started waiting for input (reminder ${reminderNum}/${MAX_MANAGER_NOTIFICATIONS})`,
-        allAgents,
-      );
-    } else if (agent.meta.spawned_by) {
-      notified = await notifySpawner(
-        agent,
-        `Agent ${spawnerChildAddress(agent, allAgents)} you spawned recently started waiting for input (reminder ${reminderNum}/${MAX_MANAGER_NOTIFICATIONS})`,
-        allAgents,
-      );
-    } else {
-      // No recipient at all — there is no point retrying every tick.
-      // Treat as "fully handled" so the backoff still kicks in.
-      notified = true;
-    }
+    const managerNotified = await notifyManager(
+      agent,
+      `Your subtask ${agent.id} recently started waiting for input (reminder ${reminderNum}/${MAX_MANAGER_NOTIFICATIONS})`,
+      allAgents,
+    );
+    const spawnerNotified = agent.meta.spawned_by && await notifySpawner(
+      agent,
+      `Agent ${spawnerChildAddress(agent, allAgents)} you spawned recently started waiting for input (reminder ${reminderNum}/${MAX_MANAGER_NOTIFICATIONS})`,
+      allAgents,
+    );
 
-    // Only reset counter and advance backoff on successful (or no-op)
-    // delivery. A transient delivery failure must not silently advance
-    // the backoff — we want to keep nagging until delivery succeeds.
-    if (notified) {
+    // Either delivery advances the shared schedule. An unavailable recipient
+    // must not cause the other recipient to get the same reminder every tick.
+    // Retry next tick if there were recipients but none accepted the reminder.
+    if (managerNotified || spawnerNotified || (!agent.meta.manager && !agent.meta.spawned_by)) {
       tracker.waitCounter = 0;
       tracker.notifyInterval = Math.min(tracker.notifyInterval * 2, MAX_NOTIFY_TICKS);
-      // Count this reminder only once it was delivered (or had no recipient).
-      // A failed delivery keeps notifyCount put so the SAME reminder number is
-      // retried next tick — the manager sees up to the configured number of
-      // delivered reminders, not that many attempts.
       tracker.notifyCount++;
     } else {
       // Hold the counter just below the threshold so we retry on the next
@@ -820,7 +799,7 @@ async function handleUnknown(agent: Agent, tracker: AgentTracker, getAllAgents: 
     const allAgents = await getAllAgents();
     // Human-facing reminder number (1-based) for the capped counter.
     const reminderNum = tracker.notifyCount + 1;
-    // Mutually-exclusive precedence — see handleWaiting for rationale.
+    // Notify the manager when assigned, otherwise notify the spawner.
     let notified = false;
     if (agent.meta.manager) {
       notified = await notifyManager(
@@ -1050,7 +1029,7 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
   // Before the ack check, so an ack does not hold back an auto-retire.
   if (await autoRetireIfRequested(agent, tracker)) return;
 
-  // Acknowledged by the manager: no fallback for this complete episode.
+  // An acknowledgement covers the whole completion episode.
   if (await ackSuppresses(agent, tracker, "complete")) return;
 
   if (!tracker.completionNotified) {
@@ -1066,7 +1045,7 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
     // Only resolve allAgents on the one-shot notification — subsequent ticks
     // in complete state hit the early return and never load the snapshot.
     const allAgents = await getAllAgents();
-    // Mutually-exclusive precedence — see handleWaiting for rationale.
+    // Notify the manager when assigned, otherwise notify the spawner.
     let notified = false;
     if (agent.meta.manager) {
       notified = await notifyManager(
@@ -2376,6 +2355,11 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
         resolvedState === "running" &&
         hasBackgroundTasks(output);
 
+      // Route notices using the current ownership even after a reassignment.
+      if (currentMeta) {
+        meta.manager = currentMeta.manager;
+        meta.spawned_by = currentMeta.spawned_by;
+      }
       const agent: Agent = {
         id: agentId,
         repoPath,

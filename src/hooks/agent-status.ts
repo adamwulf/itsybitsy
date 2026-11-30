@@ -12,6 +12,8 @@ import { captureTmuxOutput } from "../tmux-poller";
 import { isValidAgentId, isValidTmuxSession } from "../validation";
 import { writeAgentState, hasBackgroundTasks, isRecentlyCreated, currentAck } from "../agents";
 import type { MetaState } from "../agents";
+import { ackOwner } from "../ack-ownership";
+import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { WATCHDOG_SENTINEL } from "../watchdog";
 import { resolveBoundHookAgent } from "./agent-context";
 
@@ -160,11 +162,11 @@ export async function processStopHook(
       };
     }
 
-    // Read meta.json manager field
     const meta = await readMeta(agentDir);
+    const ack = currentAck(meta);
 
     if (meta?.manager && await isManagerActive(agentsDir, meta.manager)) {
-      if (currentAck(meta)) return await ackSuppressed(agentDir, state, meta.manager);
+      if (ack) return await ackSuppressed(agentDir, state, ack.by);
       return {
         state,
         action: "notify_manager",
@@ -183,7 +185,7 @@ export async function processStopHook(
       const childList = unfinishedChildren.join(", ");
       // Children this agent acknowledged with `ib ack` are open on purpose
       // (kept for human review), so tell it to wait for them, not complete.
-      const acked = await findAckedChildren(agentsDir, agentId, unfinishedChildren);
+      const acked = await findAckedChildren(agentsDir, agentId, unfinishedChildren, meta?.agentType === REPO_COORDINATOR_TYPE);
       const ackedNote = acked.length === 0 ? "" :
         ` You acknowledged ${acked.join(", ")} with 'ib ack' to keep ${acked.length === 1 ? "it" : "them"} open for human review, so you cannot complete while ${acked.length === 1 ? "it is" : "they are"} open: end your turn with WAITING instead.`;
       return {
@@ -193,16 +195,16 @@ export async function processStopHook(
       };
     }
 
+    if (ack) return await ackSuppressed(agentDir, state, ack.by);
     return { state, action: "none" };
   }
 
   if (state === "waiting") {
     const meta = await readMeta(agentDir);
+    const ack = currentAck(meta);
+    if (ack) return await ackSuppressed(agentDir, state, ack.by);
 
     if (meta?.manager && await isManagerActive(agentsDir, meta.manager)) {
-      // The manager acknowledged this waiting state with `ib ack`. The write
-      // above kept the ack only because the state did not change.
-      if (currentAck(meta)) return await ackSuppressed(agentDir, state, meta.manager);
       // Suppress upward notification if the agent still has work in flight
       // (background shell or an active direct child). See SPEC.md §8.5.1.
       // `waiting` / `complete` children do NOT count as active — see
@@ -283,27 +285,38 @@ async function handleNudge(
 }
 
 /**
- * The manager acknowledged this state with `ib ack` (SPEC §8.5.2), so the
- * notice it would get is dropped. Logged so the silence can be explained.
+ * A current `ib ack` covers automatic notices about this state (§8.5.2).
  */
-async function ackSuppressed(agentDir: string, state: MetaState, managerId: string): Promise<StopHookResult> {
-  await logAgent(agentDir, `[hook] ${state} notice to ${managerId} suppressed: acknowledged with ib ack`);
+async function ackSuppressed(agentDir: string, state: MetaState, acknowledgedBy: string): Promise<StopHookResult> {
+  await logAgent(agentDir, `[hook] ${state} notification suppressed: acknowledged with ib ack by ${acknowledgedBy}`);
   return { state, action: "none" };
 }
 
 /** The ids in `childIds` whose manager `parentId` acknowledged them with `ib ack`. */
-async function findAckedChildren(agentsDir: string, parentId: string, childIds: string[]): Promise<string[]> {
+async function findAckedChildren(
+  agentsDir: string,
+  parentId: string,
+  childIds: string[],
+  repoCoordinator: boolean,
+): Promise<string[]> {
   const acked: string[] = [];
+  const repoPath = dirname(dirname(agentsDir));
   for (const id of childIds) {
     const meta = await readMeta(join(agentsDir, id));
-    if (meta?.manager === parentId && currentAck(meta)) acked.push(id);
+    if (meta?.manager !== parentId) continue;
+    const ack = currentAck(meta);
+    if (!ack) continue;
+    const owner = ack.spawner_repo === undefined
+      ? { by: parentId, spawner_repo: undefined }
+      : ackOwner(meta, repoPath, { id: parentId, repoPath, repoCoordinator });
+    if (owner?.by === ack.by && owner.spawner_repo === ack.spawner_repo) acked.push(id);
   }
   return acked;
 }
 
 async function readMeta(
   agentDir: string,
-): Promise<{ manager?: string; tmux_session?: string; queue_key?: string; archived?: boolean } | null> {
+): Promise<{ manager?: string; tmux_session?: string; queue_key?: string; archived?: boolean; agentType?: string } | null> {
   try {
     const metaPath = join(agentDir, "meta.json");
     const raw = await readFile(metaPath, "utf-8");
@@ -585,6 +598,13 @@ export async function executeResultActions(
       await writeAgentState(agentDir, "running");
     }
   } else if (result.action === "notify_manager" && result.message) {
+    // The manager may have acknowledged the state after processStopHook read it.
+    const ack = currentAck(meta);
+    if (ack?.state === result.state) {
+      await ackSuppressed(agentDir, ack.state, ack.by);
+      console.log(result.state);
+      return "ok";
+    }
     const managerId = meta?.manager as string | undefined;
     if (managerId) {
       if (!isValidAgentId(managerId)) {

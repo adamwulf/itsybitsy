@@ -1899,13 +1899,14 @@ describe("watchdog", () => {
       }
     });
 
-    test("re-arm: a waiting → running → waiting flip between polls restarts the reminder schedule at 1/5", async () => {
+    test.each([{ by: "mgr" }, { by: "@system", coordinator_repo: null }])(
+      "a waiting → running → waiting flip after an ack by $by restarts reminders at 1/5", async (owner) => {
       const agents = [agent("mgr", "running"), agent("a1", "waiting", "mgr")];
-      // Two reminders in the first episode, then the manager acks.
+      // Two reminders in the first episode, then the manager or coordinator acks.
       await eligibleTick(agents, "a1");
       await eligibleTick(agents, "a1");
       expect(getTracker("a1").notifyCount).toBe(2);
-      acks.set("a1", { state: "waiting", by: "mgr", at: 1 });
+      acks.set("a1", { state: "waiting", ...owner, at: 1 });
       await eligibleTick(agents, "a1");
 
       // The child ran and parked again between two polls: the watchdog saw

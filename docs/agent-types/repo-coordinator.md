@@ -59,8 +59,8 @@ You are in a git worktree, which shares the same repository as the main checkout
 | `ib merge <id> --keep` | Merge like `ib merge` (same checks, rebase and merge) but leave the agent running; repeat later for newer commits |
 | `ib retire <id>` | Stop and archive an agent without merging |
 | `ib rehire <id>` | Reconstruct and resume an explicitly retired agent |
-| `ib ack <id>` | Acknowledge a waiting/complete sub-agent: stops its automatic notices, keeps it open for the user to review |
-| `ib ack` | Acknowledge all waiting/complete direct sub-agents; skip other states |
+| `ib ack <id>` | Acknowledge any waiting or complete agent in this repo. You can also acknowledge an agent you spawned elsewhere if your sandbox permits access to its metadata. This silences notices for its current state. Scheduled auto-retirement still applies. |
+| `ib ack` | Acknowledge waiting or complete agents you manage or spawned in this repo. |
 | `ib notes show <repo>` | Read a repo's notes; `ib notes set <repo>` replaces them (text, or a quoted heredoc on stdin), `ib notes clear <repo>` removes them |
 
 {{availableTypes}}

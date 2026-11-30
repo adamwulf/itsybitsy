@@ -161,7 +161,7 @@ export async function processStopHook(
     }
 
     const meta = await readMeta(agentDir);
-    const ack = currentAck(meta);
+    const ack = currentAck(meta, dirname(dirname(agentsDir)));
 
     if (meta?.manager && await isManagerActive(agentsDir, meta.manager)) {
       if (ack) return await ackSuppressed(agentDir, state, ack.by);
@@ -198,7 +198,7 @@ export async function processStopHook(
 
   if (state === "waiting") {
     const meta = await readMeta(agentDir);
-    const ack = currentAck(meta);
+    const ack = currentAck(meta, dirname(dirname(agentsDir)));
     if (ack) return await ackSuppressed(agentDir, state, ack.by);
 
     if (meta?.manager && await isManagerActive(agentsDir, meta.manager)) {
@@ -294,7 +294,7 @@ async function findAckedChildren(agentsDir: string, parentId: string, childIds: 
   const acked: string[] = [];
   for (const id of childIds) {
     const meta = await readMeta(join(agentsDir, id));
-    if (meta?.manager === parentId && currentAck(meta)) acked.push(id);
+    if (meta?.manager === parentId && currentAck(meta, dirname(dirname(agentsDir)))) acked.push(id);
   }
   return acked;
 }
@@ -584,7 +584,7 @@ export async function executeResultActions(
     }
   } else if (result.action === "notify_manager" && result.message) {
     // The manager may have acknowledged the state after processStopHook read it.
-    const ack = currentAck(meta);
+    const ack = currentAck(meta, repoPath);
     if (ack?.state === result.state) {
       await ackSuppressed(agentDir, ack.state, ack.by);
       console.log(result.state);

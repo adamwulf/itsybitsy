@@ -7,7 +7,7 @@ import * as runtimeNames from "../runtime-names";
  * their own agent.log, and general system paths.
  */
 
-import { ackOwner } from "../ack-ownership";
+import { ackOwner, coordinatorAckOwner } from "../ack-ownership";
 import { sameRepoPath } from "../repo-identity";
 import { join, resolve, dirname, basename } from "path";
 import { userHome } from "../home";
@@ -1639,6 +1639,7 @@ export async function checkIbCommandAccess(
   callingAgentId: string,
   agentsDir: string,
   cwd = resolve(agentsDir, "..", ".."),
+  hookCallerMeta?: Record<string, unknown>,
 ): Promise<HookDecision | null> {
   // Shell line continuations are removed before execution. Normalize them
   // before authorization so a continued `ib sandbox seal ...` cannot evade
@@ -1776,12 +1777,14 @@ export async function checkIbCommandAccess(
   if (verb === "ack" && !args.length) return null;
   const parsed = parseManagerOperand(rawWords);
   if (!parsed) return invalid;
-  return checkManagerCommandAccess(parsed.subcommand, parsed.targetId, callingAgentId, agentsDir, { cwd });
+  return checkManagerCommandAccess(parsed.subcommand, parsed.targetId, callingAgentId, agentsDir, { cwd, hookCallerMeta });
 }
 
 /** Options for {@link checkManagerCommandAccess}. */
 export interface ManagerCommandAccessOptions {
   cwd?: string;
+  /** Bound hook caller; an explicit address can still resolve in another repo. */
+  hookCallerMeta?: Record<string, unknown>;
   /**
    * The caller's meta.json, already read and verified by whoever calls this.
    * When given, the caller's own file is NOT read again: the watchdog broker
@@ -1807,7 +1810,7 @@ export interface ManagerCommandAccessOptions {
  * `callingAgentId` run the manager-only command `subcommand` on `targetId`?
  * Only the target's manager or spawner may, plus the repo's coordinator for
  * retire / rehire / reassign (SPEC §12.2). The system coordinator's
- * system-wide bypass applies to commands other than `ack`.
+ * targeted ack authority is limited to registered repos (SPEC §8.5.2).
  *
  * Returns a deny decision, or null when the command is allowed. Unlike
  * `checkIbCommandAccess`, null here never means "not my concern": a command
@@ -1846,11 +1849,13 @@ export async function checkManagerCommandAccess(
   async function hasAccess(meta: Record<string, unknown>): Promise<boolean> {
     if (requestedSubcommand === "ack") {
       const system = callingAgentId === SYSTEM_AGENT_ID;
-      return ackOwner(meta, targetRepo, {
+      const caller = {
         id: callingAgentId,
         repoPath: system ? null : callerRepoRoot,
-        repoCoordinator: !system && await callerIsCoordinator(),
-      }) !== null;
+        repoCoordinator: opts.hookCallerMeta ? opts.hookCallerMeta.agentType === REPO_COORDINATOR_TYPE : !system && await callerIsCoordinator(),
+        sharedCheckout: opts.hookCallerMeta?.worktree === false,
+      };
+      return (ackOwner(meta, targetRepo, caller) ?? await coordinatorAckOwner(targetRepo, caller)) !== null;
     }
     // Allow if caller is the manager
     if (sameRepoPath(targetRepo, callerRepoRoot, callingAgentId) && meta.manager === callingAgentId) {
@@ -1937,7 +1942,8 @@ export async function checkManagerCommandAccess(
   }
   if (sameRepoPath(targetRepo, callerRepoRoot, callingAgentId) && await hasCoordinatorBypass(meta)) return null;
   if (await hasAccess(meta)) return null;
-  return denied(`only the manager or spawner of '${targetId}' can run 'ib ${subcommand}'`);
+  const actors = subcommand === "ack" ? "manager, spawner, or responsible coordinator" : "manager or spawner";
+  return denied(`only the ${actors} of '${targetId}' can run 'ib ${subcommand}'`);
 }
 
 // ── CLI entry point ──────────────────────────────────────────────────────────
@@ -2024,6 +2030,7 @@ async function hookCheckPathImpl(agentId: string, rawStdin?: string): Promise<vo
   let worktreePath: string;
   let rootRepo = "";
   let isNoWorktree = false;
+  let hookCallerMeta: Record<string, unknown> | undefined;
   let canSpawnChildren: boolean | undefined;
   // Coordinators get their own wait hint (wait-hint.ts). Same test as
   // intercept-task's coordinator check: @system, or agentType REPO_COORDINATOR_TYPE.
@@ -2090,6 +2097,7 @@ async function hookCheckPathImpl(agentId: string, rawStdin?: string): Promise<vo
       return;
     }
     agentsDir = boundContext.agentsDir;
+    hookCallerMeta = boundContext.meta;
     agentDir = boundContext.agentDir;
     worktreePath = boundContext.worktreePath;
     isNoWorktree = boundContext.meta.worktree === false;
@@ -2202,7 +2210,7 @@ async function hookCheckPathImpl(agentId: string, rawStdin?: string): Promise<vo
   let decision: HookDecision;
   if (toolName === "Bash") {
     const command = String(toolInput.command ?? "");
-    decision = await checkIbCommandAccess(command, agentId, agentsDir, cwd)
+    decision = await checkIbCommandAccess(command, agentId, agentsDir, cwd, hookCallerMeta)
       ?? checkPathAccess({ toolName, toolInput, cwd }, ctx);
   } else {
     decision = checkPathAccess({ toolName, toolInput, cwd }, ctx);

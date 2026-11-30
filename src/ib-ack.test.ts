@@ -3,13 +3,14 @@
  * idempotence, and invalidation of the ack by the shared state writer —
  * including state changes that land between two watchdog polls.
  */
-import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { test, expect, describe, beforeEach, afterEach, spyOn } from "bun:test";
 import { join } from "path";
 import { mkdtemp, mkdir, readFile, rm, writeFile, utimes } from "fs/promises";
 import { homedir, tmpdir } from "os";
 import { makeAgent } from "./test-utils";
 import type { Agent } from "./agents";
 import { currentAck, readAgentAck, writeAgentState } from "./agents";
+import * as agents from "./agents";
 import { parseAgentTypeFile } from "./agent-types";
 import { SANDBOX_EXEC, assertSandboxExecApplies, liveProbes } from "./sandbox-live-probes";
 import {
@@ -201,6 +202,23 @@ describe("ackAllSubagents — manager shortcut", () => {
       expect(result.stderr).toBe("");
       expect((await readMeta("repo", "child")).state).toBe("running");
       expect(await readAgentAck(childDir)).toBeNull();
+    }
+  });
+
+  test("a completion that arrived after the batch listed a waiting child stays unacknowledged", async () => {
+    const read = agents.readAgentsOfRepos;
+    const listed = spyOn(agents, "readAgentsOfRepos").mockImplementationOnce(async (...args) => {
+      const result = await read(...args);
+      await writeAgentState(join(root, "repo", ".itsybitsy", "agents", "child"), "complete");
+      return result;
+    });
+    try {
+      const result = await ackAllSubagents({ _cwd: sessionOf("repo", "mgr") });
+      expect(result.ok).toBe(true);
+      expect(result.stdout).toContain("Skipped child");
+      expect((await readMeta("repo", "child")).ack).toBeUndefined();
+    } finally {
+      listed.mockRestore();
     }
   });
 

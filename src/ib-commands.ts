@@ -3319,7 +3319,8 @@ async function acknowledgeAgents(target: Agent | null, opts: AckAgentOptions): P
 /** Share the verified caller across a batch and check ownership again under the child's lock. */
 async function ackAgentForCaller(agent: Agent, caller: AckCaller, skipUnavailable = false): Promise<IbCommandResult> {
   const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
-  if (agent.archived || !ackOwner(agent.meta, agent.repoPath, caller)) {
+  const listedOwner = ackOwner(agent.meta, agent.repoPath, caller);
+  if (agent.archived || !listedOwner) {
     return fail(`Error: only the manager or spawner of '${agent.id}' can acknowledge it`);
   }
 
@@ -3334,6 +3335,10 @@ async function ackAgentForCaller(agent: Agent, caller: AckCaller, skipUnavailabl
       return null;
     }
     const state = meta.state;
+    if (skipUnavailable && (state !== agent.meta.state || owner.by !== listedOwner.by || owner.spawner_repo !== listedOwner.spawner_repo)) {
+      refusal = `Error: the state or ownership of ${agent.id} changed during 'ib ack'`;
+      return null;
+    }
     if (state !== "waiting" && state !== "complete") {
       refusal =
         `Error: ${agent.id} is ${typeof state === "string" ? state : "running"}; ` +

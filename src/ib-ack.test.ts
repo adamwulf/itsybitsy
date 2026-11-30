@@ -205,11 +205,13 @@ describe("ackAllSubagents — manager shortcut", () => {
     }
   });
 
-  test("a completion that arrived after the batch listed a waiting child stays unacknowledged", async () => {
+  test.each([{ state: "complete" }, { manager: "new-manager" }])("a batch skips a spawned child changed since listing (%j)", async (change) => {
+    const initial = { state: "waiting", manager: "delegate", spawned_by: { agent_id: "mgr", repo_path: join(root, "repo") } };
+    await writeAgent("repo", "child", initial);
     const read = agents.readAgentsOfRepos;
     const listed = spyOn(agents, "readAgentsOfRepos").mockImplementationOnce(async (...args) => {
       const result = await read(...args);
-      await writeAgentState(join(root, "repo", ".itsybitsy", "agents", "child"), "complete");
+      await writeAgent("repo", "child", { ...initial, ...change });
       return result;
     });
     try {

@@ -3335,7 +3335,8 @@ async function ackAgentForCaller(agent: Agent, caller: AckCaller, skipUnavailabl
       return null;
     }
     const state = meta.state;
-    if (skipUnavailable && (state !== agent.meta.state || owner.by !== listedOwner.by || owner.spawner_repo !== listedOwner.spawner_repo)) {
+    if (skipUnavailable && (state !== agent.meta.state || meta.manager !== agent.meta.manager ||
+        owner.by !== listedOwner.by || owner.spawner_repo !== listedOwner.spawner_repo)) {
       refusal = `Error: the state or ownership of ${agent.id} changed during 'ib ack'`;
       return null;
     }

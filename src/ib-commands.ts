@@ -3183,12 +3183,18 @@ export async function reassignAgent(agent: Agent, newManager: string | null): Pr
     }
   }
 
-  // Update meta.json
-  meta.manager = newManager ?? null;
-  try {
-    await Bun.write(metaPath, JSON.stringify(meta, null, 2) + "\n");
-  } catch (err) {
-    return { ok: false, exitCode: 1, stdout: "", stderr: `Failed to write meta.json: ${err}` };
+  // A concurrent acknowledgement or state change during validation must survive.
+  let managerChanged = false;
+  const wrote = await mutateAgentMeta(agentDir, current => {
+    if ((current.manager || null) !== oldManagerNorm) {
+      managerChanged = true;
+      return null;
+    }
+    current.manager = newManager;
+  });
+  if (!wrote) {
+    const stderr = managerChanged ? `Manager of '${agent.id}' changed during reassignment` : `Failed to write meta.json for '${agent.id}'`;
+    return { ok: false, exitCode: 1, stdout: "", stderr };
   }
 
   // Log change
@@ -3259,7 +3265,8 @@ async function resolveAckCaller(cwd: string): Promise<AckCaller> {
   if (caller) {
     const { meta, repoPath } = caller;
     if (!repoPath || typeof meta.id !== "string" || !meta.id) throw new Error("missing agent identity");
-    return { id: meta.id, repoPath, repoCoordinator: meta.agentType === REPO_COORDINATOR_TYPE };
+    return { id: meta.id, repoPath, repoCoordinator: meta.agentType === REPO_COORDINATOR_TYPE,
+      sharedCheckout: caller.verifiedAncestry === true && meta.worktree === false };
   }
   if (worktree) throw new Error("missing worktree caller identity");
   return { id: "@primary", repoPath: null };
@@ -3344,7 +3351,7 @@ async function ackAgentForCaller(agent: Agent, caller: AckCaller, mode: "targete
     if (state !== "waiting" && state !== "complete") {
       refusal =
         `Error: ${agent.id} is ${typeof state === "string" ? state : "running"}; ` +
-        "'ib ack' only acknowledges a sub-agent that is waiting or complete";
+        "'ib ack' only acknowledges an agent that is waiting or complete";
       return null;
     }
     ackedState = state;
@@ -3371,7 +3378,9 @@ async function ackAgentForCaller(agent: Agent, caller: AckCaller, mode: "targete
     exitCode: 0,
     stdout:
       `Acknowledged ${agent.id} (${ackedState}). No automatic notices about it until its state changes; ` +
-      (caller.id === "@primary" ? "It stays open for human review." : "It stays open for human review, so stay WAITING while it is open."),
+      (caller.id === "@primary" || listedOwner.coordinator_repo !== undefined
+        ? "It stays open for human review."
+        : "It stays open for human review, so stay WAITING while it is open."),
     stderr: "",
   };
 }
@@ -6512,11 +6521,7 @@ async function detectManagerFromCwd(cwd: string, rootRepoPath: string): Promise<
  * own worktree. It is also independent of `opts.spawnedBy` so a caller cannot
  * dodge the gate by passing `--spawned-by`.
  */
-export interface ResolvedCallerContext {
-  meta: Record<string, unknown>;
-  agentDir: string;
-  repoPath: string;
-}
+export type ResolvedCallerContext = NoWorktreeCaller;
 
 /**
  * Public caller-identity resolver for CLI command gates (e.g. the user-only

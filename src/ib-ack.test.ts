@@ -5,12 +5,14 @@
  */
 import { test, expect, describe, beforeEach, afterEach, spyOn } from "bun:test";
 import { join } from "path";
-import { mkdtemp, mkdir, readFile, rm, writeFile, utimes } from "fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile, utimes } from "fs/promises";
 import { homedir, tmpdir } from "os";
 import { makeAgent } from "./test-utils";
 import type { Agent } from "./agents";
 import { currentAck, readAgentAck, writeAgentState } from "./agents";
 import * as agents from "./agents";
+import * as lifecycle from "./agent-lifecycle";
+import { processStopHook } from "./hooks/agent-status";
 import { parseAgentTypeFile } from "./agent-types";
 import { SANDBOX_EXEC, assertSandboxExecApplies, liveProbes } from "./sandbox-live-probes";
 import {
@@ -30,6 +32,7 @@ import {
 import {
   ackAgent,
   ackAllSubagents,
+  reassignAgent,
   setNewAgentNoWorktreeCallerResolver,
   resetNewAgentNoWorktreeCallerResolver,
 } from "./ib-commands";
@@ -57,6 +60,15 @@ async function agentFor(repo: string, id: string): Promise<Agent> {
 /** The cwd of agent `id`'s session: its worktree. */
 function sessionOf(repo: string, id: string): string {
   return join(root, repo, ".itsybitsy", "agents", id, "repo");
+}
+
+async function sharedCoordinatorSession() {
+  const dir = await writeAgent("repo", "repo", {
+    agentType: "repo-coordinator", worktree: false, claude_pid: "200", claude_pid_epoch: 1,
+  });
+  await Bun.write(join(dir, ".claude", "settings.local.json"), JSON.stringify({ permissions: { allow: ["Bash(ib:*)"] } }));
+  return { cwd: join(root, "repo"), home: root,
+    ancestry: { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], identityCurrent: true } };
 }
 
 async function readMeta(repo: string, id: string): Promise<Record<string, unknown>> {
@@ -289,22 +301,63 @@ describe("ackAgent — owner gate", () => {
     expect(currentAck(await readMeta("repo", "child"))).toMatchObject({ by: "@other", state: "complete" });
   });
 
+  test("@system's coordinator scope excludes unregistered repos", async () => {
+    localCliCaller.isSystem = async () => true;
+    await writeAgent("unregistered", "child", { manager: "mgr", state: "waiting" });
+    expect((await ackAgent(await agentFor("unregistered", "child"), { _cwd: root })).ok).toBe(false);
+    expect((await readMeta("unregistered", "child")).ack).toBeUndefined();
+  });
+
   test("a repo coordinator can target another manager's child only in its own repo", async () => {
-    await writeAgent("repo", "repo", { agentType: "repo-coordinator" });
-    const opts = { _cwd: sessionOf("repo", "repo") };
+    const opts = await sharedCoordinatorSession();
     for (const repo of ["repo", "other"]) {
       await writeAgent(repo, "child", { manager: "mgr", state: "waiting", spawned_by: { agent_id: "mgr", repo_path: join(root, repo) } });
     }
-    expect((await ackAllSubagents(opts)).ok).toBe(true);
+    expect((await runIsolatedCli(["ack"], opts)).exitCode).toBe(0);
     expect((await readMeta("repo", "child")).ack).toBeUndefined();
-    expect((await ackAgent(await agentFor("other", "child"), opts)).ok).toBe(false);
+    for (const [repo, expected] of [["repo", "allow"], ["other", "deny"]]) {
+      const hook = await runIsolatedCli(["hook-check-path", "repo"], {
+        ...opts, allowedProcesses: [["git", "worktree", "list", "--porcelain"], ["git", "rev-parse", "--git-common-dir"]],
+        stdin: JSON.stringify({ tool_name: "Bash", cwd: opts.cwd, tool_input: { command: `ib ack @${repo}/child` } }),
+      });
+      expect(JSON.parse(hook.stdout).hookSpecificOutput).toMatchObject({ permissionDecision: expected });
+    }
+    expect((await runIsolatedCli(["ack", "@other/child"], opts)).exitCode).toBe(1);
     expect((await readMeta("other", "child")).ack).toBeUndefined();
-    expect((await ackAgent(await agentFor("repo", "child"), opts)).ok).toBe(true);
+    // A worktree-shaped cwd alone cannot establish the coordinator session.
+    expect((await ackAgent(await agentFor("repo", "child"), { _cwd: sessionOf("repo", "repo") })).ok).toBe(false);
+    expect((await runIsolatedCli(["ack", "child"], opts)).exitCode).toBe(0);
     const childDir = join(root, "repo", ".itsybitsy", "agents", "child");
-    expect(await readAgentAck(childDir)).toMatchObject({ by: "@repo", state: "waiting", coordinator_repo: join(root, "repo") });
+    const acknowledged = await readAgentAck(childDir);
+    expect(acknowledged).toMatchObject({ by: "@repo", state: "waiting", coordinator_repo: await realpath(opts.cwd) });
+    const again = await ackAgent(await agentFor("repo", "child"), { _cwd: sessionOf("repo", "mgr") });
+    expect(again.stdout).toContain("already acknowledged");
+    expect(await readAgentAck(childDir)).toEqual(acknowledged);
+    expect(await processStopHook("child", "WAITING", childDir, join(childDir, ".."), {
+      captureOutput: async () => null,
+    })).toEqual({ state: "waiting", action: "none" });
     expect(currentAck(await readMeta("repo", "child"), join(root, "other"))).toBeNull();
     await writeAgentState(childDir, "running");
     expect(await readAgentAck(childDir)).toBeNull();
+  });
+
+  test("reassignment preserves a coordinator ack written during manager validation", async () => {
+    for (const id of ["mgr", "new-mgr"]) await writeAgent("repo", id, { tmux_session: "" });
+    const opts = await sharedCoordinatorSession();
+    const childDir = await writeAgent("repo", "child", { manager: "mgr", state: "waiting", tmux_session: "" });
+    const child = await agentFor("repo", "child");
+    const descendants = lifecycle.getDescendantsRecursive;
+    const validation = spyOn(lifecycle, "getDescendantsRecursive").mockImplementationOnce(async (...args) => {
+      expect((await runIsolatedCli(["ack", "child"], opts)).exitCode).toBe(0);
+      return descendants(...args);
+    });
+    try {
+      expect((await reassignAgent(child, "new-mgr")).ok).toBe(true);
+      expect((await readMeta("repo", "child")).manager).toBe("new-mgr");
+      expect(await readAgentAck(childDir)).toMatchObject({ by: "@repo", state: "waiting" });
+    } finally {
+      validation.mockRestore();
+    }
   });
 
   test("refused for an agent with the manager's id in another repo", async () => {
@@ -345,7 +398,7 @@ describe("ackAgent — state gate and idempotence", () => {
       await writeAgent("repo", "child", { manager: "mgr", ...(state ? { state } : {}) });
       const result = await ackAgent(await agentFor("repo", "child"), { _cwd: sessionOf("repo", "mgr") });
       expect(result.ok).toBe(false);
-      expect(result.stderr).toContain("only acknowledges a sub-agent that is waiting or complete");
+      expect(result.stderr).toContain("only acknowledges an agent that is waiting or complete");
       expect((await readMeta("repo", "child")).ack).toBeUndefined();
     }
   });

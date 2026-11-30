@@ -6,6 +6,7 @@ export interface AckCaller {
   id: string;
   repoPath: string | null;
   repoCoordinator?: boolean;
+  sharedCheckout?: boolean;
 }
 
 interface OwnershipMeta {
@@ -51,7 +52,7 @@ export async function coordinatorAckOwner(targetRepo: string, caller: AckCaller)
     if (caller.id === "@system" && (await listRepos()).some(repo => sameRepoPath(repo.path, targetRepo))) {
       return { by: caller.id, coordinator_repo: null };
     }
-  } else if (caller.repoCoordinator && sameRepoPath(targetRepo, caller.repoPath, caller.id)) {
+  } else if (caller.repoCoordinator && caller.sharedCheckout && sameRepoPath(targetRepo, caller.repoPath, caller.id)) {
     return { by: `@${getCoordinatorAgentId(caller.repoPath)}`, coordinator_repo: caller.repoPath };
   }
   return null;

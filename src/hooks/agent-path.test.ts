@@ -1829,17 +1829,15 @@ describe("checkIbCommandAccess", () => {
     }
   });
 
-  test("ib ack admits the target's manager, spawner, and repo coordinator, and denies an unrelated worker", async () => {
+  test("ib ack admits the target's manager and spawner, and denies an unrelated worker", async () => {
     await writeAgentMeta("agent-target1", {
       manager: "agent-manager1",
       spawned_by: { agent_id: "agent-spawner1", repo_path: tmpDir },
     });
-    await writeAgentMeta("itsy", { agentType: "repo-coordinator" });
     await writeAgentMeta("agent-other111", { agentType: "worker" });
 
     expect(await checkIbCommandAccess("ib ack agent-target1", "agent-manager1", agentsDir)).toBeNull();
     expect(await checkIbCommandAccess("ib ack agent-target1", "agent-spawner1", agentsDir)).toBeNull();
-    expect(await checkIbCommandAccess("ib ack agent-target1", "itsy", agentsDir)).toBeNull();
     const denied = await checkIbCommandAccess("ib ack agent-target1", "agent-other111", agentsDir);
     expect(denied?.decision).toBe("deny");
     expect(denied?.reason).toBe("Access denied: only the manager, spawner, or responsible coordinator of 'agent-target1' can run 'ib ack'");

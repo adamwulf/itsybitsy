@@ -13,6 +13,8 @@ export interface NoWorktreeCaller {
   meta: Record<string, unknown>;
   agentDir: string;
   repoPath: string;
+  /** Set when the running CLI was matched to the caller's process ancestry. */
+  verifiedAncestry?: true;
 }
 
 export interface CallerLookupOptions {
@@ -396,7 +398,7 @@ export async function resolveNoWorktreeCaller(
   if (!after.has(cliPid) || !identityCurrent(cliPid, epoch)) {
     throw new Error("Cannot verify no-worktree caller: process identity changed");
   }
-  return caller;
+  return { ...caller, verifiedAncestry: true };
 }
 
 /** The dashboard distinguishes a clean negative lookup from an unreadable identity. */

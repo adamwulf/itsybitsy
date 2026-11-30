@@ -1639,6 +1639,7 @@ export async function checkIbCommandAccess(
   callingAgentId: string,
   agentsDir: string,
   cwd = resolve(agentsDir, "..", ".."),
+  hookCallerMeta?: Record<string, unknown>,
 ): Promise<HookDecision | null> {
   // Shell line continuations are removed before execution. Normalize them
   // before authorization so a continued `ib sandbox seal ...` cannot evade
@@ -1776,12 +1777,14 @@ export async function checkIbCommandAccess(
   if (verb === "ack" && !args.length) return null;
   const parsed = parseManagerOperand(rawWords);
   if (!parsed) return invalid;
-  return checkManagerCommandAccess(parsed.subcommand, parsed.targetId, callingAgentId, agentsDir, { cwd });
+  return checkManagerCommandAccess(parsed.subcommand, parsed.targetId, callingAgentId, agentsDir, { cwd, hookCallerMeta });
 }
 
 /** Options for {@link checkManagerCommandAccess}. */
 export interface ManagerCommandAccessOptions {
   cwd?: string;
+  /** Bound hook caller; an explicit address can still resolve in another repo. */
+  hookCallerMeta?: Record<string, unknown>;
   /**
    * The caller's meta.json, already read and verified by whoever calls this.
    * When given, the caller's own file is NOT read again: the watchdog broker
@@ -1849,7 +1852,8 @@ export async function checkManagerCommandAccess(
       const caller = {
         id: callingAgentId,
         repoPath: system ? null : callerRepoRoot,
-        repoCoordinator: !system && await callerIsCoordinator(),
+        repoCoordinator: opts.hookCallerMeta ? opts.hookCallerMeta.agentType === REPO_COORDINATOR_TYPE : !system && await callerIsCoordinator(),
+        sharedCheckout: opts.hookCallerMeta?.worktree === false,
       };
       return (ackOwner(meta, targetRepo, caller) ?? await coordinatorAckOwner(targetRepo, caller)) !== null;
     }
@@ -2026,6 +2030,7 @@ async function hookCheckPathImpl(agentId: string, rawStdin?: string): Promise<vo
   let worktreePath: string;
   let rootRepo = "";
   let isNoWorktree = false;
+  let hookCallerMeta: Record<string, unknown> | undefined;
   let canSpawnChildren: boolean | undefined;
   // Coordinators get their own wait hint (wait-hint.ts). Same test as
   // intercept-task's coordinator check: @system, or agentType REPO_COORDINATOR_TYPE.
@@ -2092,6 +2097,7 @@ async function hookCheckPathImpl(agentId: string, rawStdin?: string): Promise<vo
       return;
     }
     agentsDir = boundContext.agentsDir;
+    hookCallerMeta = boundContext.meta;
     agentDir = boundContext.agentDir;
     worktreePath = boundContext.worktreePath;
     isNoWorktree = boundContext.meta.worktree === false;
@@ -2204,7 +2210,7 @@ async function hookCheckPathImpl(agentId: string, rawStdin?: string): Promise<vo
   let decision: HookDecision;
   if (toolName === "Bash") {
     const command = String(toolInput.command ?? "");
-    decision = await checkIbCommandAccess(command, agentId, agentsDir, cwd)
+    decision = await checkIbCommandAccess(command, agentId, agentsDir, cwd, hookCallerMeta)
       ?? checkPathAccess({ toolName, toolInput, cwd }, ctx);
   } else {
     decision = checkPathAccess({ toolName, toolInput, cwd }, ctx);

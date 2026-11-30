@@ -39,6 +39,8 @@ export type CliActionMode = "record" | "real";
 
 export interface CliAncestry {
   systemPanePid?: number;
+  localSystemPanePid?: number;
+  systemClaudePid?: number;
   tmuxSession?: string;
   paneStartCommand?: string;
   denyProcessProbe?: boolean;
@@ -158,7 +160,8 @@ async function installFixtureCallerEvidence(config: CliDriverConfig, block: (vio
     identityCurrent: () => ancestry().identityCurrent,
   });
   const { remoteCliCaller } = await import("./peers/peer-outbox");
-  const { humanSendTerminalDenial, remoteStartDenialAtStartup, isSystemPaneCaller } = await import("./peers/remote-start-caller");
+  const { localCliCaller } = await import("./peers/send-caller");
+  const { humanSendTerminalDenial, remoteStartDenialAtStartup, isLocalSystemPaneCaller, isSystemPaneCaller } = await import("./peers/remote-start-caller");
   const terminalInput = (): NonNullable<Parameters<typeof humanSendTerminalDenial>[0]> => {
     const terminal = config.ancestry?.terminal;
     return {
@@ -178,11 +181,19 @@ async function installFixtureCallerEvidence(config: CliDriverConfig, block: (vio
   remoteCliCaller.humanDenial = (_input, mode) => humanSendTerminalDenial(terminalInput(), mode);
   const { lifecycleCliCaller } = await import("./peers/cli-lifecycle");
   lifecycleCliCaller.denial = () => remoteStartDenialAtStartup(terminalInput());
-  remoteCliCaller.isSystem = async () => !!config.ancestry?.systemPanePid && isSystemPaneCaller(ancestry().pid, async () => ancestry().systemPanePid ?? null, async () => [
+  const readSystemAncestors = async () => [
     "PID PPID STARTED                  KERNEL COMMAND",
-    ...ancestry().parents.map(([pid, parent]) => `${String(pid).padStart(3)} ${String(parent).padStart(4)} Sat Nov 21 12:01:00 2026 bash   bash`),
+    ...ancestry().parents.map(([pid, parent]) => {
+      const name = pid === ancestry().systemClaudePid ? "claude" : "bash";
+      return `${String(pid).padStart(3)} ${String(parent).padStart(4)} Sat Nov 21 12:01:00 2026 ${name.padEnd(7)}${name}`;
+    }),
     "  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd",
-  ].join("\n"));
+  ].join("\n");
+  const registeredSystemPane = async () => config.ancestry?.systemPanePid ?? null;
+  remoteCliCaller.isSystem = async () => !!config.ancestry?.systemPanePid &&
+    isSystemPaneCaller(ancestry().pid, registeredSystemPane, readSystemAncestors);
+  localCliCaller.isSystem = () => isLocalSystemPaneCaller(config.ancestry?.pid ?? 300, registeredSystemPane,
+    async () => config.ancestry?.localSystemPanePid ?? null, readSystemAncestors);
   setNewAgentNoWorktreeCallerResolver(resolver);
   setBoundNoWorktreeCallerResolver(resolver);
   setNoWorktreeRepoRootsLoader(async () => {

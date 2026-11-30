@@ -746,6 +746,27 @@ describe("CLI routing cannot reach a live agent", () => {
       const system = await cli.run(["send", peer.id, "notice"], { actions, ancestry: { pid: 300, parents: [[300, 200], [200, 1]], identityCurrent: true, systemPanePid: 200 } });
       expect(system.actions[0]?.args[2]).toEqual({ fromAgent: "@system" });
     });
+
+    test("local send and spawn recognize the system launch pane without remote registration", async () => {
+      const systemAncestry = {
+        pid: 300,
+        parents: [[300, 250], [250, 200], [200, 1]] as [number, number][],
+        identityCurrent: true,
+        localSystemPanePid: 200,
+        systemClaudePid: 250,
+      };
+      const send = await cli.run(["send", peer.id, "notice"], {
+        actions: { sendMessage: "record" }, ancestry: systemAncestry,
+      });
+      expect(send.exitCode, send.stderr).toBe(0);
+      expect(send.actions[0]?.args[2]).toEqual({ fromAgent: "@system" });
+
+      const spawn = await cli.run(["new-agent", "prompt"], {
+        actions: { newAgent: "record" }, ancestry: systemAncestry,
+      });
+      expect(spawn.exitCode, spawn.stderr).toBe(0);
+      expect(spawn.actions[0]?.args[2]).toMatchObject({ spawnedBy: { agent_id: "@system", repo_path: null } });
+    });
   });
 
   describe("when the watchdog is not live", () => {

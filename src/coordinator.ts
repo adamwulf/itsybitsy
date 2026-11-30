@@ -6,8 +6,9 @@ import * as runtimeNames from "./runtime-names";
  */
 
 import { join, basename, dirname, isAbsolute } from "path";
-import { userHome } from "./home";
+import { accountHome, userHome } from "./home";
 import { readFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
 import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureTmuxOutput, runCoordinatorCommand, spawnCtx as tmuxCaptureCtx } from "./tmux-poller";
 import { isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard } from "./agents";
@@ -861,12 +862,12 @@ interface CoordinatorTmux {
   paneId: string;
 }
 
-function coordinatorTmuxPath(): string {
-  return join(itsybitsyHome(), "peer", "coordinator-tmux.json");
+function coordinatorTmuxPath(home = itsybitsyHome()): string {
+  return join(home, "peer", "coordinator-tmux.json");
 }
 
-export async function coordinatorSenderPanePid(): Promise<number | null> {
-  const binding: CoordinatorTmux = await Bun.file(coordinatorTmuxPath()).json();
+export async function coordinatorSenderPanePid(bindingPath = coordinatorTmuxPath()): Promise<number | null> {
+  const binding: CoordinatorTmux = await Bun.file(bindingPath).json();
   if (!isAbsolute(binding.executable) || !isAbsolute(binding.socket) || !/^%\d+$/.test(binding.paneId)) return null;
   // The scrubbed env leaves tmux without a UTF-8 locale, and such a client gets
   // the tab separators back as `_`. `-u` keeps them.
@@ -878,6 +879,49 @@ export async function coordinatorSenderPanePid(): Promise<number | null> {
   if (result.code !== 0 || session !== IB_COORDINATOR_SESSION || pane !== binding.paneId ||
       dead !== "0" || markedPane !== pane || !pid || !/^[1-9]\d*$/.test(pid)) return null;
   return Number(pid) > 1 ? Number(pid) : null;
+}
+
+function localCoordinatorHome(): string {
+  return overrideHome ?? join(accountHome(), ".itsybitsy");
+}
+
+export function localRegisteredCoordinatorPanePid(): Promise<number | null> {
+  return coordinatorSenderPanePid(coordinatorTmuxPath(localCoordinatorHome()));
+}
+
+const LOCAL_COORDINATOR_PANE_FORMAT = "#{session_name}\t#{pane_id}\t#{pane_dead}\t#{pane_start_command}\t#{pane_start_path}\t#{pane_pid}";
+
+/** Locate the unique original launch pane on the account's standard tmux server. */
+export async function localCoordinatorLaunchPanePid(
+  executable = Bun.which("tmux", { PATH: "/opt/homebrew/bin:/usr/local/bin:/opt/local/bin:/usr/bin:/bin" }),
+  socketDir?: string,
+): Promise<number | null> {
+  const uid = process.getuid?.();
+  if (!executable || uid === undefined) return null;
+  const dirPath = socketDir ?? join("/tmp", `tmux-${uid}`);
+  const socket = join(dirPath, "default");
+  try {
+    const dir = await lstat(dirPath);
+    if (!dir.isDirectory() || dir.uid !== uid || (dir.mode & 0o077) !== 0) return null;
+    const entry = await lstat(socket);
+    if (!entry.isSocket() || entry.uid !== uid) return null;
+    const result = await runCoordinatorCommand([
+      executable, "-S", socket, "-u", "list-panes", "-s", "-t",
+      tmuxSessionTarget(IB_COORDINATOR_SESSION), "-F", LOCAL_COORDINATOR_PANE_FORMAT,
+    ], 2000, cmd => coordinatorSpawnCtx.runner(cmd, { stdout: "pipe", stderr: "pipe", env: { LC_ALL: "C" } }));
+    if (result.code !== 0) return null;
+    const home = localCoordinatorHome();
+    const pids = result.text.trimEnd().split("\n").flatMap(row => {
+      const [session, pane, dead, command, start, rawPid, extra] = row.split("\t");
+      const pid = Number(rawPid);
+      return session === IB_COORDINATOR_SESSION && pane && /^%\d+$/.test(pane) &&
+        dead === "0" && command === "bash" && start === home && rawPid && /^[1-9]\d*$/.test(rawPid) &&
+        Number.isSafeInteger(pid) && pid > 1 && extra === undefined ? [pid] : [];
+    });
+    return pids.length === 1 ? pids[0]! : null;
+  } catch {
+    return null;
+  }
 }
 
 function startCoordinatorPaneRegistration(paneId: string | null, generation: number, provider: CoordinatorTmux | null): void {

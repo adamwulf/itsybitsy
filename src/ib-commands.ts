@@ -3250,8 +3250,8 @@ export interface AckAgentOptions {
 async function resolveAckCaller(cwd: string): Promise<AckCaller> {
   const worktree = runtimeNames.matchWorktreeCaller(cwd);
   if (!worktree) {
-    const { remoteCliCaller } = await import("./peers/send-caller");
-    if (await remoteCliCaller.isSystem()) return { id: "@system", repoPath: null };
+    const { localCliCaller } = await import("./peers/send-caller");
+    if (await localCliCaller.isSystem()) return { id: "@system", repoPath: null };
   }
   const caller = await readCallerMetaFromCwd(cwd, {
     includeWorktreePids: true, allowSessionFallback: true, requireCompleteLookup: !worktree,

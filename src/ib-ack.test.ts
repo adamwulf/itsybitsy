@@ -33,12 +33,12 @@ import {
   setNewAgentNoWorktreeCallerResolver,
   resetNewAgentNoWorktreeCallerResolver,
 } from "./ib-commands";
-import { remoteCliCaller } from "./peers/send-caller";
+import { localCliCaller } from "./peers/send-caller";
 import { resetUserHome, setUserHome } from "./home";
 import { runIsolatedCli } from "./test-cli-runner";
 
 let root: string;
-const systemPane = remoteCliCaller.isSystem;
+const systemPane = localCliCaller.isSystem;
 
 /** `<root>/<repo>/.itsybitsy/agents/<id>` with a meta.json and a worktree dir. */
 async function writeAgent(repo: string, id: string, meta: Record<string, unknown>): Promise<string> {
@@ -66,7 +66,7 @@ async function readMeta(repo: string, id: string): Promise<Record<string, unknow
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), "ib-ack-"));
   setUserHome(root);
-  remoteCliCaller.isSystem = async () => false;
+  localCliCaller.isSystem = async () => false;
   await mkdir(join(root, ".itsybitsy"));
   await Bun.write(join(root, ".itsybitsy", "repos.json"), JSON.stringify({
     repos: ["repo", "other"].map(name => ({ name, path: join(root, name) })),
@@ -80,7 +80,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   resetUserHome();
-  remoteCliCaller.isSystem = systemPane;
+  localCliCaller.isSystem = systemPane;
   resetNewAgentNoWorktreeCallerResolver();
   await rm(root, { recursive: true, force: true });
 });
@@ -152,7 +152,7 @@ describe("ackAllSubagents — manager shortcut", () => {
     await writeAgent("repo", "primary-child", { manager: null, state: "waiting" });
     const fromSystemPane = (...args: string[]) => runIsolatedCli(["ack", ...args], {
       cwd: root, home: root,
-      ancestry: { pid: 300, parents: [[300, 200], [200, 1]], systemPanePid: 200, identityCurrent: true },
+      ancestry: { pid: 300, parents: [[300, 250], [250, 200], [200, 1]], localSystemPanePid: 200, systemClaudePid: 250, identityCurrent: true },
     });
     expect((await fromSystemPane("system-child")).exitCode).toBe(0);
     expect((await fromSystemPane("primary-child")).stderr).toContain("only the manager or spawner");

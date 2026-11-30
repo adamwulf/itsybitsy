@@ -43,7 +43,7 @@ const systemPane = remoteCliCaller.isSystem;
 async function writeAgent(repo: string, id: string, meta: Record<string, unknown>): Promise<string> {
   const agentDir = join(root, repo, ".itsybitsy", "agents", id);
   await mkdir(join(agentDir, "repo"), { recursive: true });
-  await writeFile(join(agentDir, "meta.json"), JSON.stringify({ id, tmux_session: `itsybitsy-r-${id}`, ...meta }, null, 2));
+  await writeFile(join(agentDir, "meta.json"), JSON.stringify({ id, tmux_session: `itsybitsy-r-${id}`, worktree: true, claude_pid: "", ...meta }, null, 2));
   return agentDir;
 }
 
@@ -135,25 +135,27 @@ describe("ackAllSubagents — manager shortcut", () => {
     }
     await writeAgent("repo", "system-child", { state: "complete", manager: null, spawned_by: { agent_id: "@system", repo_path: null } });
     await mkdir(join(root, "repo", "src"));
-    const human = await ackAllSubagents({ _cwd: join(root, "repo", "src") });
-    expect(human.ok).toBe(true);
+    const human = await runIsolatedCli(["ack"], { cwd: join(root, "repo", "src"), home: root });
+    expect(human.exitCode).toBe(0);
     expect(currentAck(await readMeta("repo", "top-level"))?.by).toBe("@primary");
     expect((await readMeta("repo", "system-child")).ack).toBeUndefined();
     expect((await readMeta("repo", "child")).ack).toBeUndefined();
     expect((await readMeta("other", "top-level")).ack).toBeUndefined();
-    expect((await ackAgent(await agentFor("other", "top-level"), { _cwd: root })).ok).toBe(true);
+    expect((await runIsolatedCli(["ack", "@other/top-level"], { cwd: root, home: root })).exitCode).toBe(0);
   });
 
   test("@system acknowledges only its own spawns across registered repos, by id or in bulk", async () => {
-    remoteCliCaller.isSystem = async () => true;
     const systemChild = { manager: null, state: "waiting", spawned_by: { agent_id: "@system", repo_path: null } };
     await writeAgent("repo", "system-child", systemChild);
     await writeAgent("other", "another", { ...systemChild, manager: "delegate" });
     await writeAgent("repo", "primary-child", { manager: null, state: "waiting" });
-    const opts = { _cwd: root };
-    expect((await ackAgent(await agentFor("repo", "system-child"), opts)).ok).toBe(true);
-    expect((await ackAgent(await agentFor("repo", "primary-child"), opts)).ok).toBe(false);
-    expect((await ackAllSubagents(opts)).ok).toBe(true);
+    const fromSystemPane = (...args: string[]) => runIsolatedCli(["ack", ...args], {
+      cwd: root, home: root,
+      ancestry: { pid: 300, parents: [[300, 200], [200, 1]], systemPanePid: 200, identityCurrent: true },
+    });
+    expect((await fromSystemPane("system-child")).exitCode).toBe(0);
+    expect((await fromSystemPane("primary-child")).stderr).toContain("only the manager or spawner");
+    expect((await fromSystemPane()).exitCode).toBe(0);
     expect(currentAck(await readMeta("repo", "system-child"))?.by).toBe("@system");
     expect(currentAck(await readMeta("other", "another"))?.by).toBe("@system");
     expect((await readMeta("repo", "primary-child")).ack).toBeUndefined();

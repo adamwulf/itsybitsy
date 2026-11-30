@@ -474,8 +474,8 @@ export async function notifyManager(
  * Send a watchdog notification to the agent's spawner.
  *
  * Routing:
- *   - `@system` → deliver to the system coordinator's tmux session via
- *     sendToSystemCoordinator (the same direct-tmux path `ib send @system` uses)
+ *   - `@system` with no repository → sendToSystemCoordinator, the same
+ *     system coordinator delivery path `ib send @system` uses
  *   - `@<coordinator id>` → look up the registered repo at `repo_path`, find
  *     its current per-repo coordinator by agentType, sendMessage (the id in
  *     the sentinel is not used)
@@ -502,8 +502,8 @@ export async function notifySpawner(
   // A real agent ID can name both roles in the same repo.
   if (spawner.agent_id === agent.meta.manager && sameRepoPath(agent.repoPath, spawner.repo_path)) return false;
 
-  // @system → deliver via the same direct-tmux path `ib send @system` uses.
-  if (spawner.agent_id === "@system") {
+  // A repo coordinator in a folder named system also uses the @system sentinel.
+  if (spawner.agent_id === "@system" && spawner.repo_path === null) {
     try {
       const { sendToSystemCoordinator } = await import("./index");
       const result = await sendToSystemCoordinator(message, { fromAgent: WATCHDOG_SENTINEL });

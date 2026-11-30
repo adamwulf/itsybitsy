@@ -107,9 +107,8 @@ import {
 import type { SpawnResult } from "./types";
 import type { ConfigResult } from "./config";
 
-// Several tests here spawn REAL subprocesses: `mktemp -d` and `rm -rf` in the
-// `@<coordinator id>` sentinel test, plus the real `tmux capture-pane` that
-// `saveUnknownDebugLog` runs on every transition into `unknown`. A subprocess
+// Some tests here spawn the real `tmux capture-pane` that `saveUnknownDebugLog`
+// runs on every transition into `unknown`. A subprocess
 // spawn is far more load-sensitive than in-process work — one was measured at
 // 156s during a pathologically loaded run (see commit 5c8f254) — and bun's 5s
 // default per-test timeout leaves no headroom for that. This is a FAILURE bound
@@ -1102,7 +1101,7 @@ describe("watchdog", () => {
       resetSystemCoordinatorHasSessionFn();
     });
 
-    test("@system receives waiting reminders with watchdog attribution without a manager", async () => {
+    test("@system with no repository sends waiting reminders to the system coordinator", async () => {
       setWatchdogCaptureTmux(async () => "no shells");
       const a1 = agent("a1", "waiting", null);
       a1.meta.spawned_by = { agent_id: "@system", repo_path: null };
@@ -1130,19 +1129,18 @@ describe("watchdog", () => {
     test.each([
       { role: "spawner only", alsoManager: false },
       { role: "manager and spawner", alsoManager: true },
-    ])("repo coordinator receives one waiting reminder as $role", async ({ alsoManager }) => {
+    ])("@system with a repository sends one waiting reminder to the repo coordinator as $role", async ({ alsoManager }) => {
       setWatchdogCaptureTmux(async () => "no shells");
       // notifySpawner ignores the id in the sentinel: it finds the registered
       // repo whose path matches spawned_by.repo_path, then that repo's
       // coordinator by agentType. A real tempdir keeps the path match honest.
-      const { join: pjoin, basename: pbasename } = await import("path");
-      const parentDir = await Bun.$`mktemp -d`.text().then((s) => s.trim());
-      const repoDir = pjoin(parentDir, "myrepo");
+      const parentDir = mkdtempSync(join(tmpdir(), "ib-watchdog-system-repo-"));
+      const repoBasename = "system";
+      const repoDir = join(parentDir, repoBasename);
+      const otherRepoDir = join(parentDir, "other", repoBasename);
       mkdirSync(repoDir, { recursive: true });
-      const repoBasename = pbasename(repoDir); // "myrepo"
 
       try {
-        // Coordinator agent: id is getCoordinatorAgentId(repoDir), "myrepo".
         const coord = makeAgent({
           repoPath: repoDir,
           id: repoBasename,
@@ -1171,9 +1169,9 @@ describe("watchdog", () => {
           agentType: "repo-coordinator",
         }));
 
-        // Both registered paths end in myrepo. Only the stamped path owns this notification.
+        // Both repositories have the same basename. The stored path selects the coordinator.
         setWatchdogListRepos(async () => [
-          { path: pjoin(parentDir, "other", "myrepo"), name: "other" },
+          { path: otherRepoDir, name: "other" },
           { path: repoDir, name: "completely-different-name" },
         ]);
 
@@ -1181,18 +1179,18 @@ describe("watchdog", () => {
         if (alsoManager) a1.repoPath = repoDir;
         a1.meta.spawned_by = { agent_id: `@${repoBasename}`, repo_path: repoDir };
 
-        const other = { ...coord, repoPath: pjoin(parentDir, "other", "myrepo"), meta: { ...coord.meta, tmux_session: "wrong-session" } };
+        const other = { ...coord, repoPath: otherRepoDir, meta: { ...coord.meta, tmux_session: "wrong-session" } };
         getTracker(a1.id).waitCounter = INITIAL_NOTIFY_TICKS - 1;
         await tick([a1, other, coord]);
-        expect(spawnMock.calls.some((c) => c.args.includes("=wrong-session:"))).toBe(false);
 
         const sendKeysCalls = spawnMock.calls.filter((c) =>
-          c.args.includes("send-keys") && c.args.includes("=tmux-coord:") && c.args.includes("-l")
+          c.args.includes("send-keys") && c.args.includes("-l")
         );
         expect(sendKeysCalls).toHaveLength(1);
+        expect(sendKeysCalls[0]!.args).toContain("=tmux-coord:");
         expect(sendKeysCalls[0]!.args.at(-1)).toContain(alsoManager ? "Your subtask a1" : "you spawned");
       } finally {
-        await Bun.$`rm -rf ${parentDir}`.quiet();
+        rmSync(parentDir, { recursive: true, force: true });
         resetWatchdogListRepos();
       }
     });

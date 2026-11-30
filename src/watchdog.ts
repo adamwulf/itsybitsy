@@ -677,6 +677,17 @@ async function ackSuppresses(
   return covered;
 }
 
+/** Check for an ack after recipient lookup and queue lock acquisition. */
+export function notificationAckGuard(isAcknowledged: () => Promise<boolean>): LocalQueueGuard {
+  const controller = new AbortController();
+  return {
+    signal: controller.signal,
+    async beforeAppend() {
+      if (await isAcknowledged()) controller.abort(new Error("Notification suppressed by ib ack"));
+    },
+  };
+}
+
 /**
  * Handler for "waiting" state.
  * Increments wait counter. After threshold, notifies manager and distinct
@@ -752,15 +763,7 @@ async function handleWaiting(
       logToWatchLog(`[watchdog] Agent ${agent.id} in ${agent.repoPath} ${reminder}`);
       notified = true;
     } else {
-      // Lookup and lock acquisition can both outlast the tick's ack check.
-      const queueGuard: LocalQueueGuard = {
-        signal: new AbortController().signal,
-        async beforeAppend() {
-          if (await ackSuppresses(agent, tracker, "waiting")) {
-            throw new Error("Waiting reminder suppressed by ib ack");
-          }
-        },
-      };
+      const queueGuard = notificationAckGuard(() => ackSuppresses(agent, tracker, "waiting"));
       const managerNotified = await notifyManager(agent, `Your subtask ${agent.id} ${reminder}`, allAgents, queueGuard);
       if (tracker.acked) return;
       const spawnerNotified = !!agent.meta.spawned_by && await notifySpawner(
@@ -1063,6 +1066,7 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
     // Only resolve allAgents on the one-shot notification — subsequent ticks
     // in complete state hit the early return and never load the snapshot.
     const allAgents = await getAllAgents();
+    const queueGuard = notificationAckGuard(() => ackSuppresses(agent, tracker, "complete"));
     // Notify the manager when assigned, otherwise notify the spawner.
     let notified = false;
     if (agent.meta.manager) {
@@ -1070,12 +1074,14 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
         agent,
         `Your subtask ${agent.id} recently completed`,
         allAgents,
+        queueGuard,
       );
     } else if (agent.meta.spawned_by) {
       notified = await notifySpawner(
         agent,
         `Agent ${spawnerChildAddress(agent, allAgents)} you spawned recently completed`,
         allAgents,
+        queueGuard,
       );
     } else {
       // No recipient — flag-set immediately so we don't retry forever.

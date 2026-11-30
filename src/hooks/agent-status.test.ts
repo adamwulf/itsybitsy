@@ -1,7 +1,7 @@
-import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach } from "bun:test";
+import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach, spyOn } from "bun:test";
 import { join } from "path";
 import { mkdtemp, rm, mkdir, writeFile, readFile } from "fs/promises";
-import { mkdtempSync, rmSync } from "fs";
+import { closeSync, mkdtempSync, openSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import {
   detectStateFromMessage,
@@ -14,8 +14,10 @@ import {
 import { getCoordinatorAgentId, setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
 import { setSendSpawnRunner, resetSendSpawnRunner } from "../ib-commands";
 import { saveRegistry } from "../registry";
-import { makeSpawnResult } from "../test-utils";
+import { makeSpawnResult, waitFor } from "../test-utils";
 import { WATCHDOG_SENTINEL } from "../watchdog";
+import * as fileLock from "../file-lock";
+import { readOutbox } from "../outbox";
 import { setUserHome, resetUserHome } from "../home";
 import {
   resetBoundNoWorktreeCallerResolver,
@@ -1368,7 +1370,7 @@ describe("executeResultActions — watchdog attribution on delivery", () => {
     expect(note!.startsWith("Your subtask")).toBe(false);
   });
 
-  test("an ack written between Stop hook processing and delivery suppresses the manager notification", async () => {
+  test("an ack written while the manager queue is locked suppresses the Stop notice and leaves the manager waiting", async () => {
     const meta = { id: ctx.agentId, manager: "manager-001", tmux_session: "ib-test", state: "waiting" };
     await writeMeta(ctx.agentDir, meta);
     const managerDir = join(ctx.agentsDir, meta.manager);
@@ -1378,12 +1380,34 @@ describe("executeResultActions — watchdog attribution on delivery", () => {
       captureOutput: async () => null,
     });
     expect(result.action).toBe("notify_manager");
-    await writeMeta(ctx.agentDir, { ...meta, ack: { state: "waiting", by: meta.manager, at: 1 } });
 
-    expect(await executeResultActions(result, ctx.agentDir, ctx.agentsDir)).toBe("ok");
+    const queueDir = join(coordHome, "agents", meta.manager);
+    await mkdir(queueDir, { recursive: true });
+    const fd = openSync(queueDir, "r");
+    const flock = fileLock.flock;
+    let blocked = false;
+    const spy = spyOn(fileLock, "flock").mockImplementation((fd, operation) => {
+      const result = flock(fd, operation);
+      if (result !== 0) blocked = true;
+      return result;
+    });
+    let sending: Promise<string> | undefined;
+    try {
+      expect(flock(fd, fileLock.LOCK_EX | fileLock.LOCK_NB)).toBe(0);
+      sending = executeResultActions(result, ctx.agentDir, ctx.agentsDir);
+      await waitFor(() => blocked, { message: "Stop notice blocked by the manager queue lock" });
+      await writeMeta(ctx.agentDir, { ...meta, ack: { state: "waiting", by: meta.manager, at: 1 } });
+    } finally {
+      closeSync(fd);
+      spy.mockRestore();
+      await sending;
+    }
 
+    expect(await sending).toBe("ok");
+    expect(await readOutbox(queueDir)).toEqual([]);
     expect(deliveredPayloads()).toEqual([]);
     expect(JSON.parse(await readFile(join(managerDir, "meta.json"), "utf-8")).state).toBe("waiting");
+    expect(await readFile(join(ctx.agentDir, "agent.log"), "utf-8")).toContain("notification suppressed: acknowledged with ib ack by manager-001");
   });
 
   test("WATCHDOG_SENTINEL constant is the @watchdog sentinel used for attribution", () => {

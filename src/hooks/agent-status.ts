@@ -10,9 +10,9 @@ import { logAgent } from "../agent-lifecycle";
 import { parseState } from "../parse-state";
 import { captureTmuxOutput } from "../tmux-poller";
 import { isValidAgentId, isValidTmuxSession } from "../validation";
-import { writeAgentState, hasBackgroundTasks, isRecentlyCreated, currentAck } from "../agents";
+import { writeAgentState, hasBackgroundTasks, isRecentlyCreated, currentAck, readAgentAck } from "../agents";
 import type { MetaState } from "../agents";
-import { WATCHDOG_SENTINEL } from "../watchdog";
+import { notificationAckGuard, WATCHDOG_SENTINEL } from "../watchdog";
 import { resolveBoundHookAgent } from "./agent-context";
 
 // ── Types ────────────────────────────────────────────────────────────────────
@@ -617,11 +617,16 @@ export async function executeResultActions(
         // send. Serializes against any concurrent `ib send` to the manager.
         const managerAgent = buildHookAgent(managerId, repoPath, managerSession, managerMeta);
         const { sendMessage } = await import("../ib-commands");
-        await sendMessage(managerAgent, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/" });
-        // Mark the manager as running — it just received a notification and is
-        // about to work on it. Without this, the manager's meta.state stays
-        // stale until its next Stop hook fires.
-        await writeAgentState(join(agentsDir, managerId), "running");
+        const queueGuard = notificationAckGuard(async () => {
+          const ack = await readAgentAck(agentDir);
+          if (ack?.state !== result.state) return false;
+          await ackSuppressed(agentDir, ack.state, ack.by);
+          return true;
+        });
+        await sendMessage(managerAgent, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/", queueGuard });
+        if (!queueGuard.signal.aborted) {
+          await writeAgentState(join(agentsDir, managerId), "running");
+        }
       }
     }
   }

@@ -1825,9 +1825,13 @@ describe("watchdog", () => {
       expect(getTracker(child.id).acked).toBe(true);
     });
 
-    test("an ack written while the manager outbox is locked prevents the waiting reminder from appending", async () => {
+    test.each([
+      { state: "waiting", message: "recently started waiting" },
+      { state: "complete", message: "recently completed" },
+    ] as const)("an ack written while the manager queue is locked prevents the $state notice from appending", async ({ state, message }) => {
       const manager = agent("mgr", "running");
-      const child = agent("a1", "waiting", manager.id);
+      const child = agent("a1", state, manager.id);
+      const agents = [manager, child];
       const outboxDir = agentOutboxDir(manager);
       mkdirSync(outboxDir, { recursive: true });
       const fd = openSync(outboxDir, "r");
@@ -1841,9 +1845,12 @@ describe("watchdog", () => {
       let sending: Promise<void> | undefined;
       try {
         expect(flock(fd, fileLock.LOCK_EX | fileLock.LOCK_NB)).toBe(0);
-        sending = eligibleTick([manager, child], child.id);
-        await waitFor(() => blocked, { message: "waiting reminder blocked by the manager queue lock" });
-        acks.set(child.id, { state: "waiting", by: manager.id, at: 1 });
+        if (state === "complete") {
+          for (let i = 1; i < COMPLETE_FALLBACK_DELAY_TICKS; i++) await tick(agents);
+        }
+        sending = state === "waiting" ? eligibleTick(agents, child.id) : tick(agents);
+        await waitFor(() => blocked, { message: `${state} notice blocked by the manager queue lock` });
+        acks.set(child.id, { state, by: manager.id, at: 1 });
       } finally {
         closeSync(fd);
         spy.mockRestore();
@@ -1851,7 +1858,7 @@ describe("watchdog", () => {
       }
 
       expect(await readOutbox(outboxDir)).toEqual([]);
-      expect(sends("recently started waiting")).toBe(0);
+      expect(sends(message)).toBe(0);
       expect(getTracker(child.id).acked).toBe(true);
     });
 

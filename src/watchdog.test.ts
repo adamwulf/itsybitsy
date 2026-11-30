@@ -1815,6 +1815,25 @@ describe("watchdog", () => {
       expect(sends("recently started waiting")).toBe(1);
     });
 
+    test("an ack written during manager delivery suppresses the distinct spawner reminder", async () => {
+      const manager = agent("mgr", "running");
+      const spawner = agent("spawner", "running");
+      const child = agent("a1", "waiting", manager.id);
+      child.meta.spawned_by = { agent_id: spawner.id, repo_path: spawner.repoPath };
+      setSendSpawnRunner((args, opts) => {
+        if (args.includes("send-keys") && args.includes("-l") && args.includes("=tmux-mgr:")) {
+          acks.set(child.id, { state: "waiting", by: manager.id, at: 1 });
+        }
+        return spawnMock.runner(args, opts);
+      });
+
+      await eligibleTick([manager, spawner, child], child.id);
+
+      expect(sends("Your subtask a1 recently started waiting")).toBe(1);
+      expect(sends("you spawned recently started waiting")).toBe(0);
+      expect(getTracker(child.id).acked).toBe(true);
+    });
+
     test("re-arm: a waiting → running → waiting flip between polls restarts the reminder schedule at 1/5", async () => {
       const agents = [agent("mgr", "running"), agent("a1", "waiting", "mgr")];
       // Two reminders in the first episode, then the manager acks.

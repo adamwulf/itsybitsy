@@ -12,8 +12,6 @@ import { captureTmuxOutput } from "../tmux-poller";
 import { isValidAgentId, isValidTmuxSession } from "../validation";
 import { writeAgentState, hasBackgroundTasks, isRecentlyCreated, currentAck } from "../agents";
 import type { MetaState } from "../agents";
-import { ackOwner } from "../ack-ownership";
-import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { WATCHDOG_SENTINEL } from "../watchdog";
 import { resolveBoundHookAgent } from "./agent-context";
 
@@ -183,15 +181,14 @@ export async function processStopHook(
     if (unfinishedChildren.length > 0) {
       const childCount = unfinishedChildren.length;
       const childList = unfinishedChildren.join(", ");
-      // Children this agent acknowledged with `ib ack` are open on purpose
-      // (kept for human review), so tell it to wait for them, not complete.
-      const acked = await findAckedChildren(agentsDir, agentId, unfinishedChildren, meta?.agentType === REPO_COORDINATOR_TYPE);
-      const ackedNote = acked.length === 0 ? "" :
-        ` You acknowledged ${acked.join(", ")} with 'ib ack' to keep ${acked.length === 1 ? "it" : "them"} open for human review, so you cannot complete while ${acked.length === 1 ? "it is" : "they are"} open: end your turn with WAITING instead.`;
+      const acked = await findAckedChildren(agentsDir, agentId, unfinishedChildren);
+      const guidance = acked.length === 0
+        ? "Before you can complete, you must merge or retire each sub-agent using 'ib merge <id>' or 'ib retire <id>'."
+        : `${acked.join(", ")} ${acked.length === 1 ? "is" : "are"} acknowledged with 'ib ack' for human review. You cannot complete while ${acked.length === 1 ? "it is" : "they are"} open. End your turn with WAITING instead.`;
       return {
         state,
         action: "remind_children",
-        message: `You have ${childCount} unfinished sub-agent(s) that need attention: ${childList}. Before you can complete, you must merge or retire each sub-agent using 'ib merge <id>' or 'ib retire <id>'.${ackedNote} Use 'ib list' to check their status, 'ib look <id>' to see their output, 'ib status <id>' for their commits, and 'ib diff <id>' to review their changes.`,
+        message: `You have ${childCount} unfinished sub-agent(s) that need attention: ${childList}. ${guidance} Use 'ib list' to check their status, 'ib look <id>' to see their output, 'ib status <id>' for their commits, and 'ib diff <id>' to review their changes.`,
       };
     }
 
@@ -292,31 +289,19 @@ async function ackSuppressed(agentDir: string, state: MetaState, acknowledgedBy:
   return { state, action: "none" };
 }
 
-/** The ids in `childIds` whose manager `parentId` acknowledged them with `ib ack`. */
-async function findAckedChildren(
-  agentsDir: string,
-  parentId: string,
-  childIds: string[],
-  repoCoordinator: boolean,
-): Promise<string[]> {
+/** The direct children in `childIds` with a current `ib ack`. */
+async function findAckedChildren(agentsDir: string, parentId: string, childIds: string[]): Promise<string[]> {
   const acked: string[] = [];
-  const repoPath = dirname(dirname(agentsDir));
   for (const id of childIds) {
     const meta = await readMeta(join(agentsDir, id));
-    if (meta?.manager !== parentId) continue;
-    const ack = currentAck(meta);
-    if (!ack) continue;
-    const owner = ack.spawner_repo === undefined
-      ? { by: parentId, spawner_repo: undefined }
-      : ackOwner(meta, repoPath, { id: parentId, repoPath, repoCoordinator });
-    if (owner?.by === ack.by && owner.spawner_repo === ack.spawner_repo) acked.push(id);
+    if (meta?.manager === parentId && currentAck(meta)) acked.push(id);
   }
   return acked;
 }
 
 async function readMeta(
   agentDir: string,
-): Promise<{ manager?: string; tmux_session?: string; queue_key?: string; archived?: boolean; agentType?: string } | null> {
+): Promise<{ manager?: string; tmux_session?: string; queue_key?: string; archived?: boolean } | null> {
   try {
     const metaPath = join(agentDir, "meta.json");
     const raw = await readFile(metaPath, "utf-8");

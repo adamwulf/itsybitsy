@@ -1823,18 +1823,18 @@ describe("processStopHook — ib ack suppression", () => {
     expect(result.action).toBe("remind_children");
     expect(result.message).toContain("2 unfinished sub-agent(s)");
     expect(result.message).toContain(
-      "You acknowledged child-acked with 'ib ack' to keep it open for human review, so you cannot complete while it is open: end your turn with WAITING instead.",
+      "child-acked is acknowledged with 'ib ack' for human review. You cannot complete while it is open. End your turn with WAITING instead.",
     );
-    expect(result.message).not.toContain("acknowledged child-plain");
+    expect(result.message).not.toContain("child-plain is acknowledged");
   });
 
-  test("a repository coordinator's spawner ack counts as its own even when it also manages the child", async () => {
+  test("completion guidance keeps children acknowledged by any authorized caller open for review", async () => {
     const repoPath = join(ctx.agentsDir, "../..");
     const sentinel = `@${getCoordinatorAgentId(repoPath)}`;
     await writeMeta(ctx.agentDir, { tmux_session: "ib-test", agentType: "repo-coordinator" });
     for (const [id, spawnerId, spawnerRepo] of [
       ["child-coordinator", sentinel, repoPath],
-      ["child-other", ctx.agentId, join(repoPath, "other-repo")],
+      ["child-other", "other-spawner", join(repoPath, "other-repo")],
     ] as const) {
       const childDir = join(ctx.agentsDir, id);
       await mkdir(childDir, { recursive: true });
@@ -1853,14 +1853,20 @@ describe("processStopHook — ib ack suppression", () => {
     });
     expect(result.action).toBe("remind_children");
     expect(result.message).toContain("2 unfinished sub-agent(s)");
-    expect(result.message).toContain("You acknowledged child-coordinator with 'ib ack'");
+    expect(result.message).toMatch(/(?:child-coordinator, child-other|child-other, child-coordinator) are acknowledged with 'ib ack' for human review\./);
+    expect(result.message).toContain("You cannot complete while they are open. End your turn with WAITING instead.");
   });
 
-  test("without an acknowledged child the remind_children message is unchanged", async () => {
+  test("a stale child ack leaves the ordinary unfinished-children guidance in place", async () => {
     await writeMeta(ctx.agentDir, { tmux_session: "ib-test" });
     const childDir = join(ctx.agentsDir, "child-plain");
     await mkdir(childDir, { recursive: true });
-    await writeMeta(childDir, { tmux_session: "ib-child-p", manager: ctx.agentId, state: "complete" });
+    await writeMeta(childDir, {
+      tmux_session: "ib-child-p",
+      manager: ctx.agentId,
+      state: "complete",
+      ack: { state: "complete", by: "previous-manager", at: 1 },
+    });
 
     const result = await processStopHook(ctx.agentId, "done\nI HAVE COMPLETED THE GOAL", ctx.agentDir, ctx.agentsDir, {
       checkGitStatus: async () => "",

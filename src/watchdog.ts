@@ -749,6 +749,8 @@ async function handleWaiting(
       `Your subtask ${agent.id} recently started waiting for input (reminder ${reminderNum}/${MAX_MANAGER_NOTIFICATIONS})`,
       allAgents,
     );
+    // The manager or spawner may acknowledge while manager delivery is in flight.
+    if (agent.meta.manager && agent.meta.spawned_by && await ackSuppresses(agent, tracker, "waiting")) return;
     const spawnerNotified = agent.meta.spawned_by && await notifySpawner(
       agent,
       `Agent ${spawnerChildAddress(agent, allAgents)} you spawned recently started waiting for input (reminder ${reminderNum}/${MAX_MANAGER_NOTIFICATIONS})`,

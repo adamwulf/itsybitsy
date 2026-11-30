@@ -1,13 +1,15 @@
 import { localAttachmentVolume } from "./peers/local-attachments";
 import { test, expect, describe, beforeEach, afterEach, beforeAll, afterAll, mock, spyOn, setDefaultTimeout } from "bun:test";
 import { join } from "path";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, writeSync, existsSync, readFileSync, utimesSync } from "fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync, existsSync, readFileSync, utimesSync } from "fs";
 import { tmpdir } from "os";
 import { setUserHome, resetUserHome } from "./home";
 import { saveRegistry } from "./registry";
 import { setCoordinatorHome, resetCoordinatorHome } from "./coordinator";
 import { claudeUsageFromRecord, readClaudeUsage, recordClaudeRateLimits, type ClaudeRateLimits } from "./claude-rate-limits";
 import { agentOutboxDir, enqueueOutbox, outboxLockPath, OUTBOX_FILENAME, readOutbox } from "./outbox";
+import * as fileLock from "./file-lock";
+import { resetWatchLogPath, setWatchLogPath } from "./watch-log";
 import { makeAgent, makeSpawnResult, waitFor } from "./test-utils";
 import type { Agent } from "./agents";
 import type { AgentState } from "./parse-state";
@@ -149,6 +151,7 @@ beforeAll(async () => {
   outboxHome = mkdtempSync(join(tmpdir(), "ib-watchdog-home-"));
   setCoordinatorHome(outboxHome);
   setUserHome(outboxHome);
+  setWatchLogPath(join(outboxHome, "watch.log"));
   await Bun.write(join(outboxHome, ".itsybitsy", "machine-name"), "studio");
   await saveRegistry({ repos: [{ path: "/tmp/test", name: "test" }] });
 });
@@ -156,6 +159,7 @@ beforeAll(async () => {
 afterAll(() => {
   resetUserHome();
   resetCoordinatorHome();
+  resetWatchLogPath();
   rmSync(outboxHome, { recursive: true, force: true });
 });
 
@@ -1008,19 +1012,6 @@ describe("watchdog", () => {
       expect(countSendKeysWithText(spawnMock, "@Source/a1 you spawned recently started waiting")).toBeGreaterThan(0);
     });
 
-    test("waiting: no notification when neither manager nor spawner is set", async () => {
-      setWatchdogCaptureTmux(async () => "no shells");
-      const a1 = agent("a1", "waiting", null);
-
-      // Fixed tick count on purpose: the assertion is NEGATIVE (nothing was
-      // ever sent), so there is no condition to wait for — ticking past the
-      // threshold is exactly what gives the notification its chance to fire.
-      for (let i = 0; i < INITIAL_NOTIFY_TICKS + 5; i++) {
-        await tick([a1]);
-      }
-      expect(spawnMock.calls.filter((c) => c.args.includes("send-keys")).length).toBe(0);
-    });
-
     test("complete: manager wins — spawner is NOT notified", async () => {
       const mgr = agent("mgr", "running");
       const spawner = agent("spawner", "running");
@@ -1832,6 +1823,73 @@ describe("watchdog", () => {
       expect(sends("Your subtask a1 recently started waiting")).toBe(1);
       expect(sends("you spawned recently started waiting")).toBe(0);
       expect(getTracker(child.id).acked).toBe(true);
+    });
+
+    test("an ack written while the manager outbox is locked prevents the waiting reminder from appending", async () => {
+      const manager = agent("mgr", "running");
+      const child = agent("a1", "waiting", manager.id);
+      const outboxDir = agentOutboxDir(manager);
+      mkdirSync(outboxDir, { recursive: true });
+      const fd = openSync(outboxDir, "r");
+      const flock = fileLock.flock;
+      let blocked = false;
+      const spy = spyOn(fileLock, "flock").mockImplementation((fd, operation) => {
+        const result = flock(fd, operation);
+        if (result !== 0) blocked = true;
+        return result;
+      });
+      let sending: Promise<void> | undefined;
+      try {
+        expect(flock(fd, fileLock.LOCK_EX | fileLock.LOCK_NB)).toBe(0);
+        sending = eligibleTick([manager, child], child.id);
+        await waitFor(() => blocked, { message: "waiting reminder blocked by the manager queue lock" });
+        acks.set(child.id, { state: "waiting", by: manager.id, at: 1 });
+      } finally {
+        closeSync(fd);
+        spy.mockRestore();
+        await sending;
+      }
+
+      expect(await readOutbox(outboxDir)).toEqual([]);
+      expect(sends("recently started waiting")).toBe(0);
+      expect(getTracker(child.id).acked).toBe(true);
+    });
+
+    test("an ack during the system spawner probe prevents the waiting reminder from appending", async () => {
+      const { setSystemCoordinatorHasSessionFn, resetSystemCoordinatorHasSessionFn } = await import("./index");
+      const child = agent("a1", "waiting");
+      child.meta.spawned_by = { agent_id: "@system", repo_path: null };
+      setSystemCoordinatorHasSessionFn(async () => {
+        acks.set(child.id, { state: "waiting", by: "@system", at: 1 });
+        return true;
+      });
+      try {
+        await eligibleTick([child], child.id);
+        expect(await readOutbox(outboxHome)).toEqual([]);
+        expect(sends("recently started waiting")).toBe(0);
+        expect(getTracker(child.id).acked).toBe(true);
+      } finally {
+        resetSystemCoordinatorHasSessionFn();
+      }
+    });
+
+    test("unowned top-level waiting reminders reach the operator watch log until a primary ack", async () => {
+      const child = agent("a1", "waiting");
+      const path = join(outboxHome, "top-level-watch.log");
+      setWatchLogPath(path);
+      try {
+        await eligibleTick([child], child.id);
+        const logged = (await Bun.file(path).text()).trimEnd().split("\n");
+        expect(logged).toHaveLength(1);
+        expect(logged[0]).toContain(`[watchdog] Agent a1 in ${child.repoPath} recently started waiting for input (reminder 1/5)`);
+
+        acks.set(child.id, { state: "waiting", by: "@primary", at: 1 });
+        await eligibleTick([child], child.id);
+        expect((await Bun.file(path).text()).trimEnd().split("\n")).toEqual(logged);
+        expect(sends("recently started waiting")).toBe(0);
+      } finally {
+        setWatchLogPath(join(outboxHome, "watch.log"));
+      }
     });
 
     test("re-arm: a waiting → running → waiting flip between polls restarts the reminder schedule at 1/5", async () => {

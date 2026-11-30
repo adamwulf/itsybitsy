@@ -46,6 +46,8 @@ import { readConfig } from "./config";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
 import { listRepos } from "./registry";
 import { OUTBOX_FILENAME, agentOutboxDir } from "./outbox";
+import type { LocalQueueGuard } from "./outbox";
+import { logToWatchLog } from "./watch-log";
 import { metadataCliOrClaude } from "./agent-cli";
 import { AGY_HEARTBEAT_FILENAME } from "./hooks/agy-pre-invocation";
 import { classifyClaudeStartupPrompt } from "./coordinator";
@@ -455,6 +457,7 @@ export async function notifyManager(
   agent: Agent,
   message: string,
   allAgents: Agent[],
+  queueGuard?: LocalQueueGuard,
 ): Promise<boolean> {
   const managerId = agent.meta.manager;
   if (!managerId) return false;
@@ -463,7 +466,7 @@ export async function notifyManager(
   if (!manager) return false;
 
   try {
-    const result = await sendMessage(manager, message, { fromAgent: WATCHDOG_SENTINEL });
+    const result = await sendMessage(manager, message, { fromAgent: WATCHDOG_SENTINEL, queueGuard });
     return result.ok;
   } catch {
     return false;
@@ -496,17 +499,19 @@ export async function notifySpawner(
   agent: Agent,
   message: string,
   allAgents: Agent[],
+  queueGuard?: LocalQueueGuard,
 ): Promise<boolean> {
   const spawner = agent.meta.spawned_by;
   if (!spawner) return false;
   // A real agent ID can name both roles in the same repo.
   if (spawner.agent_id === agent.meta.manager && sameRepoPath(agent.repoPath, spawner.repo_path)) return false;
+  const sendOptions = { fromAgent: WATCHDOG_SENTINEL, queueGuard };
 
   // A repo coordinator in a folder named system also uses the @system sentinel.
   if (spawner.agent_id === "@system" && spawner.repo_path === null) {
     try {
       const { sendToSystemCoordinator } = await import("./index");
-      const result = await sendToSystemCoordinator(message, { fromAgent: WATCHDOG_SENTINEL });
+      const result = await sendToSystemCoordinator(message, sendOptions);
       return result.ok;
     } catch { /* swallowed unexpected error counts as delivery failure */
       return false;
@@ -524,7 +529,7 @@ export async function notifySpawner(
       if (coordStatus.agentId === agent.meta.manager && sameRepoPath(agent.repoPath, repo.path)) return false;
       const coordinator = findAgent(allAgents, coordStatus.agentId, spawner.repo_path);
       if (!coordinator) return false;
-      const result = await sendMessage(coordinator, message, { fromAgent: WATCHDOG_SENTINEL });
+      const result = await sendMessage(coordinator, message, sendOptions);
       return result.ok;
     } catch { /* swallowed unexpected error counts as delivery failure */
       return false;
@@ -535,7 +540,7 @@ export async function notifySpawner(
   try {
     const spawnerAgent = findAgent(allAgents, spawner.agent_id, spawner.repo_path);
     if (!spawnerAgent) return false;
-    const result = await sendMessage(spawnerAgent, message, { fromAgent: WATCHDOG_SENTINEL });
+    const result = await sendMessage(spawnerAgent, message, sendOptions);
     return result.ok;
   } catch {
     return false;
@@ -675,7 +680,7 @@ async function ackSuppresses(
 /**
  * Handler for "waiting" state.
  * Increments wait counter. After threshold, notifies manager and distinct
- * spawner with exponential backoff.
+ * spawner, or writes to the operator watch log for agents with neither.
  * Backoff: 4m -> 8m -> 16m -> 32m -> 64m, then stop.
  *
  * Work-in-flight suppression (SPEC §8.5.1):
@@ -741,26 +746,37 @@ async function handleWaiting(
       return;
     }
 
-    // Human-facing reminder number (1-based) for the capped counter.
-    const reminderNum = tracker.notifyCount + 1;
-
-    const managerNotified = await notifyManager(
-      agent,
-      `Your subtask ${agent.id} recently started waiting for input (reminder ${reminderNum}/${MAX_MANAGER_NOTIFICATIONS})`,
-      allAgents,
-    );
-    // The manager or spawner may acknowledge while manager delivery is in flight.
-    if (agent.meta.manager && agent.meta.spawned_by && await ackSuppresses(agent, tracker, "waiting")) return;
-    const spawnerNotified = agent.meta.spawned_by && await notifySpawner(
-      agent,
-      `Agent ${spawnerChildAddress(agent, allAgents)} you spawned recently started waiting for input (reminder ${reminderNum}/${MAX_MANAGER_NOTIFICATIONS})`,
-      allAgents,
-    );
+    const reminder = `recently started waiting for input (reminder ${tracker.notifyCount + 1}/${MAX_MANAGER_NOTIFICATIONS})`;
+    let notified: boolean;
+    if (!agent.meta.manager && !agent.meta.spawned_by) {
+      logToWatchLog(`[watchdog] Agent ${agent.id} in ${agent.repoPath} ${reminder}`);
+      notified = true;
+    } else {
+      // Lookup and lock acquisition can both outlast the tick's ack check.
+      const queueGuard: LocalQueueGuard = {
+        signal: new AbortController().signal,
+        async beforeAppend() {
+          if (await ackSuppresses(agent, tracker, "waiting")) {
+            throw new Error("Waiting reminder suppressed by ib ack");
+          }
+        },
+      };
+      const managerNotified = await notifyManager(agent, `Your subtask ${agent.id} ${reminder}`, allAgents, queueGuard);
+      if (tracker.acked) return;
+      const spawnerNotified = !!agent.meta.spawned_by && await notifySpawner(
+        agent,
+        `Agent ${spawnerChildAddress(agent, allAgents)} you spawned ${reminder}`,
+        allAgents,
+        queueGuard,
+      );
+      if (tracker.acked) return;
+      notified = managerNotified || spawnerNotified;
+    }
 
     // Either delivery advances the shared schedule. An unavailable recipient
     // must not cause the other recipient to get the same reminder every tick.
     // Retry next tick if there were recipients but none accepted the reminder.
-    if (managerNotified || spawnerNotified || (!agent.meta.manager && !agent.meta.spawned_by)) {
+    if (notified) {
       tracker.waitCounter = 0;
       tracker.notifyInterval = Math.min(tracker.notifyInterval * 2, MAX_NOTIFY_TICKS);
       tracker.notifyCount++;

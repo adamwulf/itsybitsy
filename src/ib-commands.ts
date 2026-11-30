@@ -2,7 +2,7 @@ import { waitForIO, type FileBodyOptions } from "./peers/send-frame";
 import { fullyQualifiedAgentId } from "./tui/row-keys";
 import { initializeMachineName } from "./machine-name";
 import { getRepoId, readRepoId } from "./repo-id";
-import { ackOwner, type AckCaller } from "./ack-ownership";
+import { ackOwner, coordinatorAckOwner, type AckCaller } from "./ack-ownership";
 import { canonicalRepoPath, sameRepoPath } from "./repo-identity";
 export { getRepoId } from "./repo-id";
 import * as runtimeNames from "./runtime-names";
@@ -3281,7 +3281,7 @@ async function acknowledgeAgents(target: Agent | null, opts: AckAgentOptions): P
   } catch (err) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Error: cannot verify the caller of 'ib ack': ${err instanceof Error ? err.message : String(err)}` };
   }
-  if (target) return ackAgentForCaller(target, caller);
+  if (target) return ackAgentForCaller(target, caller, "targeted");
 
   let repos: RepoEntry[];
   if (caller.repoPath) {
@@ -3307,7 +3307,7 @@ async function acknowledgeAgents(target: Agent | null, opts: AckAgentOptions): P
       skipped++;
       continue;
     }
-    const result = await ackAgentForCaller(child, caller, true);
+    const result = await ackAgentForCaller(child, caller, "bulk");
     if (result.stdout) stdout.push(result.stdout);
     if (result.stderr) stderr.push(result.stderr);
   }
@@ -3317,11 +3317,12 @@ async function acknowledgeAgents(target: Agent | null, opts: AckAgentOptions): P
 }
 
 /** Share the verified caller across a batch and check ownership again under the child's lock. */
-async function ackAgentForCaller(agent: Agent, caller: AckCaller, skipUnavailable = false): Promise<IbCommandResult> {
+async function ackAgentForCaller(agent: Agent, caller: AckCaller, mode: "targeted" | "bulk"): Promise<IbCommandResult> {
   const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
-  const listedOwner = ackOwner(agent.meta, agent.repoPath, caller);
+  const coordinator = mode === "targeted" ? await coordinatorAckOwner(agent.repoPath, caller) : null;
+  const listedOwner = ackOwner(agent.meta, agent.repoPath, caller) ?? coordinator;
   if (agent.archived || !listedOwner) {
-    return fail(`Error: only the manager or spawner of '${agent.id}' can acknowledge it`);
+    return fail(`Error: only the manager, spawner, or responsible coordinator of '${agent.id}' can acknowledge it`);
   }
 
   const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
@@ -3329,13 +3330,13 @@ async function ackAgentForCaller(agent: Agent, caller: AckCaller, skipUnavailabl
   let ackedState = "";
   let already = false;
   const wrote = await mutateAgentMeta(agentDir, (meta) => {
-    const owner = ackOwner(meta, agent.repoPath, caller);
+    const owner = ackOwner(meta, agent.repoPath, caller) ?? coordinator;
     if (!owner) {
-      refusal = `Error: ${caller.id} is no longer the manager or spawner of ${agent.id}`;
+      refusal = `Error: ${caller.id} can no longer acknowledge ${agent.id}`;
       return null;
     }
     const state = meta.state;
-    if (skipUnavailable && (state !== agent.meta.state || meta.manager !== agent.meta.manager ||
+    if (mode === "bulk" && (state !== agent.meta.state || meta.manager !== agent.meta.manager ||
         owner.by !== listedOwner.by || owner.spawner_repo !== listedOwner.spawner_repo)) {
       refusal = `Error: the state or ownership of ${agent.id} changed during 'ib ack'`;
       return null;
@@ -3347,14 +3348,14 @@ async function ackAgentForCaller(agent: Agent, caller: AckCaller, skipUnavailabl
       return null;
     }
     ackedState = state;
-    if (currentAck(meta)) {
+    if (currentAck(meta, agent.repoPath)) {
       already = true;
       return null;
     }
     meta.ack = { state, ...owner, at: Math.floor(Date.now() / 1000) } satisfies AgentAck;
   });
   if (refusal) {
-    if (skipUnavailable) {
+    if (mode === "bulk") {
       return { ok: true, exitCode: 0, stdout: `Skipped ${agent.id}: ${refusal.replace(/^Error: /, "")}`, stderr: "" };
     }
     return fail(refusal);

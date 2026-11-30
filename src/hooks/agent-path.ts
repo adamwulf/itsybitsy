@@ -7,7 +7,7 @@ import * as runtimeNames from "../runtime-names";
  * their own agent.log, and general system paths.
  */
 
-import { ackOwner } from "../ack-ownership";
+import { ackOwner, coordinatorAckOwner } from "../ack-ownership";
 import { sameRepoPath } from "../repo-identity";
 import { join, resolve, dirname, basename } from "path";
 import { userHome } from "../home";
@@ -1807,7 +1807,7 @@ export interface ManagerCommandAccessOptions {
  * `callingAgentId` run the manager-only command `subcommand` on `targetId`?
  * Only the target's manager or spawner may, plus the repo's coordinator for
  * retire / rehire / reassign (SPEC §12.2). The system coordinator's
- * system-wide bypass applies to commands other than `ack`.
+ * targeted ack authority is limited to registered repos (SPEC §8.5.2).
  *
  * Returns a deny decision, or null when the command is allowed. Unlike
  * `checkIbCommandAccess`, null here never means "not my concern": a command
@@ -1846,11 +1846,12 @@ export async function checkManagerCommandAccess(
   async function hasAccess(meta: Record<string, unknown>): Promise<boolean> {
     if (requestedSubcommand === "ack") {
       const system = callingAgentId === SYSTEM_AGENT_ID;
-      return ackOwner(meta, targetRepo, {
+      const caller = {
         id: callingAgentId,
         repoPath: system ? null : callerRepoRoot,
         repoCoordinator: !system && await callerIsCoordinator(),
-      }) !== null;
+      };
+      return (ackOwner(meta, targetRepo, caller) ?? await coordinatorAckOwner(targetRepo, caller)) !== null;
     }
     // Allow if caller is the manager
     if (sameRepoPath(targetRepo, callerRepoRoot, callingAgentId) && meta.manager === callingAgentId) {
@@ -1937,7 +1938,8 @@ export async function checkManagerCommandAccess(
   }
   if (sameRepoPath(targetRepo, callerRepoRoot, callingAgentId) && await hasCoordinatorBypass(meta)) return null;
   if (await hasAccess(meta)) return null;
-  return denied(`only the manager or spawner of '${targetId}' can run 'ib ${subcommand}'`);
+  const actors = subcommand === "ack" ? "manager, spawner, or responsible coordinator" : "manager or spawner";
+  return denied(`only the ${actors} of '${targetId}' can run 'ib ${subcommand}'`);
 }
 
 // ── CLI entry point ──────────────────────────────────────────────────────────

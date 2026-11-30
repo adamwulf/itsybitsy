@@ -463,7 +463,7 @@ export async function writeAgentState(agentDir: string, state: MetaState): Promi
 }
 
 /**
- * A manager's or spawner's acknowledgement of a child's current waiting or complete
+ * An acknowledgement of an agent's current waiting or complete
  * episode, written by `ib ack` to the child's meta.json as `ack` (SPEC §8.5.2).
  * While it is current, the Stop hook and the watchdog send no automatic
  * notices about that episode to the manager.
@@ -479,16 +479,18 @@ export interface AgentAck extends AckOwner {
  * Return the ack in a parsed meta.json when it is current, else null. An ack
  * is current only while its state and recorded ownership still match.
  */
-export function currentAck(meta: unknown): AgentAck | null {
+export function currentAck(meta: unknown, targetRepo?: string): AgentAck | null {
   if (!meta || typeof meta !== "object" || Array.isArray(meta)) return null;
   const record = meta as Record<string, unknown>;
   const ack = record.ack;
   if (!ack || typeof ack !== "object" || Array.isArray(ack)) return null;
-  const { state, by, at, spawner_repo } = ack as Record<string, unknown>;
+  const { state, by, at, spawner_repo, coordinator_repo } = ack as Record<string, unknown>;
   if (state !== "waiting" && state !== "complete") return null;
   if (state !== record.state) return null;
-  if (typeof by !== "string" || !by || !isCurrentAckOwner(record, by, spawner_repo)) return null;
-  return { state, by, at: typeof at === "number" ? at : 0, ...(typeof spawner_repo === "string" && { spawner_repo }) };
+  if (typeof by !== "string" || !by || !isCurrentAckOwner(record, by, spawner_repo, coordinator_repo, targetRepo)) return null;
+  return { state, by, at: typeof at === "number" ? at : 0,
+    ...(typeof spawner_repo === "string" && { spawner_repo }),
+    ...((typeof coordinator_repo === "string" || coordinator_repo === null) && { coordinator_repo }) };
 }
 
 /**
@@ -498,7 +500,7 @@ export function currentAck(meta: unknown): AgentAck | null {
  */
 export async function readAgentAck(agentDir: string): Promise<AgentAck | null> {
   try {
-    return currentAck(await Bun.file(join(agentDir, "meta.json")).json());
+    return currentAck(await Bun.file(join(agentDir, "meta.json")).json(), dirname(dirname(dirname(agentDir))));
   } catch {
     return null;
   }

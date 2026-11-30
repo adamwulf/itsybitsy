@@ -276,22 +276,23 @@ describe("qualified agent addresses", () => {
     }
   });
 
-  test("a qualified target does not let the system coordinator ack another owner's agent", async () => {
+  test("the system coordinator can ack another manager's agent by qualified address", async () => {
     const system = join(cli.home, ".itsybitsy");
-    for (const kind of hookKinds) {
-      // The system coordinator uses Claude. Other dispatchers reject its id
-      // before opening an agent session.
-      const reason = kind === "claude" ? /only the manager or spawner/ : /invalid agent[- ]id/i;
+    await Bun.write(join(system, ".claude", "settings.local.json"), JSON.stringify({ permissions: { allow: ["Bash(ib:*)"] } }));
+    await cli.addAgent(app, "foo", { manager: "mgr", state: "waiting" });
+    expect(await dispatchHook("claude", "@system", "ib ack @App/foo", system)).toMatchObject({ decision: "allow" });
+    // The system coordinator uses Claude. Other dispatchers reject its id.
+    for (const kind of ["codex", "agy"] as const) {
       expect(await dispatchHook(kind, "@system", "ib ack @App/foo", system)).toMatchObject({
-        decision: "deny", reason: expect.stringMatching(reason),
+        decision: "deny", reason: expect.stringMatching(/invalid agent[- ]id/i),
       });
     }
     const result = await cli.run(["ack", "@App/foo"], {
       cwd: system,
       ancestry: { pid: 300, parents: [[300, 200], [200, 1]], systemPanePid: 200, identityCurrent: true },
     });
-    expect(result.stderr).toContain("only the manager or spawner of 'foo'");
-    expect(result.exitCode).toBe(1);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("Acknowledged foo (waiting)");
   });
 
   test("remote sends resolve qualified targets while bare lifecycle targets stay local", async () => {

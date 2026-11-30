@@ -145,22 +145,25 @@ describe("ackAllSubagents — manager shortcut", () => {
     expect((await runIsolatedCli(["ack", "@other/top-level"], { cwd: root, home: root })).exitCode).toBe(0);
   });
 
-  test("@system acknowledges only its own spawns across registered repos, by id or in bulk", async () => {
+  test("@system acknowledges a manager's spawn by id, but only its own spawns in bulk", async () => {
     const systemChild = { manager: null, state: "waiting", spawned_by: { agent_id: "@system", repo_path: null } };
     await writeAgent("repo", "system-child", systemChild);
     await writeAgent("other", "another", { ...systemChild, manager: "delegate" });
     await writeAgent("repo", "primary-child", { manager: null, state: "waiting" });
+    await writeAgent("other", "managed", { manager: "delegate", state: "complete", spawned_by: { agent_id: "delegate", repo_path: join(root, "other") } });
     const fromSystemPane = (...args: string[]) => runIsolatedCli(["ack", ...args], {
       cwd: root, home: root,
       ancestry: { pid: 300, parents: [[300, 250], [250, 200], [200, 1]], localSystemPanePid: 200, systemClaudePid: 250, identityCurrent: true },
     });
     expect((await fromSystemPane("system-child")).exitCode).toBe(0);
-    expect((await fromSystemPane("primary-child")).stderr).toContain("only the manager or spawner");
     expect((await fromSystemPane()).exitCode).toBe(0);
     expect(currentAck(await readMeta("repo", "system-child"))?.by).toBe("@system");
     expect(currentAck(await readMeta("other", "another"))?.by).toBe("@system");
     expect((await readMeta("repo", "primary-child")).ack).toBeUndefined();
     expect((await readMeta("repo", "child")).ack).toBeUndefined();
+    expect((await readMeta("other", "managed")).ack).toBeUndefined();
+    expect((await fromSystemPane("managed")).exitCode).toBe(0);
+    expect(currentAck(await readMeta("other", "managed"))).toMatchObject({ by: "@system", state: "complete", coordinator_repo: null });
   });
 
   test("unverifiable callers are refused", async () => {
@@ -269,7 +272,7 @@ describe("ackAgent — owner gate", () => {
     for (const cwd of [sessionOf("repo", "sib"), sessionOf("other", "spawner"), join(root, "repo")]) {
       const result = await ackAgent(await agentFor("repo", "child"), { _cwd: cwd });
       expect(result.ok).toBe(false);
-      expect(result.stderr).toContain("only the manager or spawner of 'child' can acknowledge it");
+      expect(result.stderr).toContain("only the manager, spawner, or responsible coordinator of 'child' can acknowledge it");
     }
     expect(await readMeta("repo", "child")).toEqual(before);
     expect((await ackAgent(await agentFor("repo", "child"), { _cwd: sessionOf("repo", "spawner") })).ok).toBe(true);
@@ -286,6 +289,24 @@ describe("ackAgent — owner gate", () => {
     expect(currentAck(await readMeta("repo", "child"))).toMatchObject({ by: "@other", state: "complete" });
   });
 
+  test("a repo coordinator can target another manager's child only in its own repo", async () => {
+    await writeAgent("repo", "repo", { agentType: "repo-coordinator" });
+    const opts = { _cwd: sessionOf("repo", "repo") };
+    for (const repo of ["repo", "other"]) {
+      await writeAgent(repo, "child", { manager: "mgr", state: "waiting", spawned_by: { agent_id: "mgr", repo_path: join(root, repo) } });
+    }
+    expect((await ackAllSubagents(opts)).ok).toBe(true);
+    expect((await readMeta("repo", "child")).ack).toBeUndefined();
+    expect((await ackAgent(await agentFor("other", "child"), opts)).ok).toBe(false);
+    expect((await readMeta("other", "child")).ack).toBeUndefined();
+    expect((await ackAgent(await agentFor("repo", "child"), opts)).ok).toBe(true);
+    const childDir = join(root, "repo", ".itsybitsy", "agents", "child");
+    expect(await readAgentAck(childDir)).toMatchObject({ by: "@repo", state: "waiting", coordinator_repo: join(root, "repo") });
+    expect(currentAck(await readMeta("repo", "child"), join(root, "other"))).toBeNull();
+    await writeAgentState(childDir, "running");
+    expect(await readAgentAck(childDir)).toBeNull();
+  });
+
   test("refused for an agent with the manager's id in another repo", async () => {
     await writeAgent("other", "mgr", { manager: null, state: "running" });
     const result = await ackAgent(await agentFor("repo", "child"), { _cwd: sessionOf("other", "mgr") });
@@ -298,7 +319,7 @@ describe("ackAgent — owner gate", () => {
     await writeAgent("repo", "child", { manager: "someone-else", state: "waiting" });
     const result = await ackAgent(listed, { _cwd: sessionOf("repo", "mgr") });
     expect(result.ok).toBe(false);
-    expect(result.stderr).toContain("no longer the manager or spawner");
+    expect(result.stderr).toContain("can no longer acknowledge");
     expect((await readMeta("repo", "child")).ack).toBeUndefined();
   });
 
@@ -306,7 +327,7 @@ describe("ackAgent — owner gate", () => {
     await writeAgent("repo", "child", { manager: null, state: "waiting" });
     const result = await ackAgent(await agentFor("repo", "child"), { _cwd: sessionOf("repo", "mgr") });
     expect(result.ok).toBe(false);
-    expect(result.stderr).toContain("only the manager or spawner");
+    expect(result.stderr).toContain("only the manager, spawner, or responsible coordinator");
   });
 
   test("an unverifiable caller is refused (fail closed)", async () => {

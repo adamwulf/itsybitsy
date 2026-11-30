@@ -594,10 +594,13 @@ const COMMAND_HELP: Record<string, string> = {
     "  command: it acknowledges a sub-agent.)",
   ack:
     "Usage: ib ack [agent-id]\n" +
-    "  Acknowledge a waiting or complete agent you manage or spawned. Primary\n" +
-    "  Claude and human shells can acknowledge their top-level agents.\n" +
-    "  Omit agent-id to acknowledge eligible agents in your repository. From\n" +
-    "  @system, this covers its own spawns across all registered repositories.\n" +
+    "  Acknowledge a waiting or complete agent you manage or spawned. A repo\n" +
+    "  coordinator can also target any agent in its repo. @system can target\n" +
+    "  any agent in any registered repo. Primary Claude and human shells can\n" +
+    "  acknowledge their top-level agents.\n" +
+    "  Omit agent-id to acknowledge eligible agents you manage or spawned in\n" +
+    "  the current repo, or your top-level agents as primary. @system scans\n" +
+    "  all registered repos for its own spawns.\n" +
     "  Acknowledgement silences automatic notices for the current state and\n" +
     "  keeps the agent open for human review. Notices resume when its state changes.",
   ask:

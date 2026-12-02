@@ -240,7 +240,7 @@ function makeMockCtx(overrides?: {
       questionsSelectedIndex: 0,
       scrollOffset: 5,
       scrollBy(delta: number) { this.scrollOffset = Math.max(0, this.scrollOffset + delta); },
-      repoCoordinatorScrollBack: 0,
+      scrollRepoCoordinator() {},
       errors: overrides?.errors ?? [],
       orphanedTmuxSessions: overrides?.orphanedTmuxSessions ?? [],
       updateContent: () => {},

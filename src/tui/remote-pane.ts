@@ -80,7 +80,7 @@ export class RemotePane {
   }
 
   scroll(lines: number): void {
-    this.captureView.scrollBy(lines);
+    this.captureView.scrollBy(lines, true);
   }
 
   /** Lines of history for the next read: the capture budget for the requested offset. */

@@ -146,6 +146,21 @@ test("a history jump supports scrolling before repaint and keeps the newest live
   expect(v.renderBody(geometry).lines).toEqual(["new tail", "", ""]);
 });
 
+test.each([
+  { deltas: [-20, 2], firstRow: "line 8", hasHistory: true },
+  { deltas: [-20], firstRow: "live tail", hasHistory: false },
+])("queued movement clamps at the tail with deltas $deltas", async ({ deltas, firstRow, hasHistory }) => {
+  const v = view("live tail");
+  const geometry = { width: 30, height: 4, trimChrome: false };
+  const reply = Promise.withResolvers<string>();
+  const jump = v.jumpToBeginning(() => reply.promise, () => true);
+  for (const delta of deltas) v.scrollBy(delta);
+  reply.resolve(numbered(12));
+  expect(await jump).toBe(true);
+  expect(v.renderBody(geometry).lines[0]).toBe(firstRow);
+  expect(v.hasHistory).toBe(hasHistory);
+});
+
 test("history keeps its transcript while the status lines and their count come from the live capture", async () => {
   const v = view(claudeCapture);
   const history = claudeCapture.replace("reply", "historical reply").replace("status bar", "historical status");
@@ -167,11 +182,24 @@ test("a missing session cancels a history read already in flight", async () => {
   const v = view("live tail");
   const reply = Promise.withResolvers<string>();
   const jump = v.jumpToBeginning(() => reply.promise, () => true);
+  v.scrollBy(-10);
   v.raw = null;
   v.raw = "new session tail";
   reply.resolve("old session history");
   expect(await jump).toBe(false);
   expect(v.raw).toBe("new session tail");
+});
+
+test("changing capture targets discards the old jump and its queued movement", async () => {
+  const v = view("old tail");
+  const reply = Promise.withResolvers<string>();
+  const jump = v.jumpToBeginning(() => reply.promise, () => true);
+  v.scrollBy(-10);
+  v.reset("new tail");
+  expect(await v.jumpToBeginning(async () => numbered(20), () => true)).toBe(true);
+  reply.resolve("old history");
+  expect(await jump).toBe(false);
+  expect(v.renderBody({ width: 30, height: 4, trimChrome: false }).lines[0]).toBe("line 1");
 });
 
 describe("panels", () => {

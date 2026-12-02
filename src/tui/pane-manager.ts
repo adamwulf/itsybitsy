@@ -320,9 +320,9 @@ export class RightPaneComponent implements Component {
   repoCoordinatorHasPolled = false;
   /** Height offset for the coordinator split in REPO mode (positive = more coordinator). Splits the full main area vertically between repo info and coordinator tmux. */
   repoCoordinatorHeightOffset = 0;
-  /** Lines scrolled back from the bottom of the per-repo coordinator tmux output. 0 = follow newest. */
-  get repoCoordinatorScrollBack(): number { return this.repoCoordinatorView.scrollBack; }
-  set repoCoordinatorScrollBack(offset: number) { this.repoCoordinatorView.scrollBack = offset; }
+  scrollRepoCoordinator(delta: number): void {
+    this.repoCoordinatorView.scrollBy(delta);
+  }
   /** The coordinator agent for the selected repo (if any) */
   repoCoordinatorAgent: Agent | null = null;
   /** Input field for sending messages to the per-repo coordinator */

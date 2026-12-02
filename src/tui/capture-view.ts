@@ -28,12 +28,17 @@ export function captureBudget(height: number, scrollBack: number): number {
   return Math.max(200, height + scrollBack + 10);
 }
 
+interface BeginningScroll {
+  /** Ordinary scroll inputs received while waiting for the oldest rows. */
+  deltas: number[];
+}
+
 export interface CaptureBodyOptions {
   width: number;
   /** Rows to fill, the error line included. */
   height: number;
-  /** Rows scrolled back from the newest output, or the oldest retained row. */
-  scrollBack: number | "beginning";
+  /** Rows back from the live tail, or movement relative to the oldest retained row. */
+  scrollBack: number | BeginningScroll;
   /** Slice the CLI's input box off before wrapping. */
   trimChrome: boolean;
   /**
@@ -60,8 +65,9 @@ export class CaptureView {
   private liveRaw: string | null | undefined;
   /** Retain a large read while browsing it. Regular polls keep the live tail ready. */
   private history: string | null = null;
-  private beginning = false;
-  private jumpToken: object | null = null;
+  /** Use the oldest row as the anchor until the first ordinary movement is drawn. */
+  private beginning: BeginningScroll | null = null;
+  private pendingJump: BeginningScroll | null = null;
   private offset = 0;
   private maxOffset = 0;
   private lastGeometry: Omit<CaptureBodyOptions, "scrollBack"> | null = null;
@@ -91,26 +97,33 @@ export class CaptureView {
 
   get scrollBack(): number {
     if (this.beginning && this.lastGeometry) {
-      return this.body({ ...this.lastGeometry, scrollBack: "beginning" }).offset;
+      return this.body({ ...this.lastGeometry, scrollBack: this.beginning }).offset;
     }
     return this.offset;
   }
 
   set scrollBack(offset: number) {
     this.cancelJump();
-    this.beginning = false;
+    this.beginning = null;
     this.offset = offset;
     if (offset === 0) this.clearHistory();
   }
 
-  scrollBy(lines: number): void {
-    const offset = this.scrollBack;
-    // An edge reply can arrive between paints. Keep its maximum for any
-    // further scroll input before the new viewport is drawn.
-    if (this.beginning) this.maxOffset = offset;
+  scrollBy(lines: number, keepRequestedOffset = false): void {
+    // Resolve these inputs together against the actual wrapped history.
+    const beginning = this.pendingJump ?? this.beginning;
+    if (beginning) {
+      beginning.deltas.push(lines);
+      return;
+    }
+
+    if (this.hasHistory) {
+      this.scrollBack = clampScrollBack(this.offset + lines, this.maxOffset);
+      return;
+    }
     // On a remote pane, up can ask for a larger capture. Down starts from
     // what was actually drawn if the requested offset exceeded that capture.
-    const from = lines < 0 ? Math.min(offset, this.maxOffset) : offset;
+    const from = lines < 0 && keepRequestedOffset ? Math.min(this.offset, this.maxOffset) : this.offset;
     this.scrollBack = Math.max(0, from + lines);
   }
 
@@ -119,30 +132,30 @@ export class CaptureView {
   }
 
   cancelJump(): void {
-    this.jumpToken = null;
+    this.pendingJump = null;
   }
 
   private clearHistory(): void {
     if (!this.hasHistory) return;
     this.history = null;
-    this.beginning = false;
+    this.beginning = null;
     this.wrapCache.reset();
     delete this.chromeCache.history;
   }
 
   async jumpToBeginning(read: (current: () => boolean) => Promise<string | null>, visible: () => boolean): Promise<boolean> {
-    if (this.jumpToken !== null || this.liveRaw === null) return false;
-    const token = {};
-    this.jumpToken = token;
-    const current = () => this.jumpToken === token && visible();
+    if (this.pendingJump !== null || this.liveRaw === null) return false;
+    const jump: BeginningScroll = { deltas: [] };
+    this.pendingJump = jump;
+    const current = () => this.pendingJump === jump && visible();
     try {
       const raw = await read(current);
       if (raw === null || !current()) return false;
       this.history = raw;
-      this.beginning = true;
+      this.beginning = jump;
       return true;
     } finally {
-      if (this.jumpToken === token) this.cancelJump();
+      if (this.pendingJump === jump) this.cancelJump();
     }
   }
   /** Drop the capture and both caches. */
@@ -186,9 +199,17 @@ export class CaptureView {
 
   renderBody(options: Omit<CaptureBodyOptions, "scrollBack">, keepRequestedOffset = false): CaptureBody {
     this.rememberGeometry(options);
-    const body = this.body({ ...options, scrollBack: this.beginning ? "beginning" : this.offset });
+    const beginning = this.beginning;
+    let body = this.body({ ...options, scrollBack: beginning ?? this.offset });
+    if (beginning?.deltas.length) {
+      this.beginning = null;
+      if (body.offset === 0 && this.liveRaw) {
+        this.clearHistory();
+        body = this.body({ ...options, scrollBack: 0 });
+      }
+    }
     this.maxOffset = body.maxOffset;
-    if (!keepRequestedOffset || this.hasHistory) this.offset = body.offset;
+    if (!keepRequestedOffset || this.hasHistory || beginning !== null) this.offset = body.offset;
     if (this.offset === 0) this.clearHistory();
     return body;
   }
@@ -212,7 +233,9 @@ export class CaptureView {
     const room = height - (error === null ? 0 : 1);
     const hasIndicator = room > 1;
     const maxOffset = length <= room ? 0 : length - room + Number(hasIndicator);
-    const offset = scrollBack === "beginning" ? maxOffset : Math.min(scrollBack, maxOffset);
+    const offset = typeof scrollBack === "number"
+      ? Math.min(scrollBack, maxOffset)
+      : scrollBack.deltas.reduce((from, delta) => clampScrollBack(from + delta, maxOffset), maxOffset);
     const showIndicator = offset > 0 && (hasIndicator || room <= 0);
     const shown = showIndicator ? room - 1 : room;
     const end = length - offset;
@@ -225,6 +248,10 @@ export class CaptureView {
     if (error !== null && height > 0) body.push(captureErrorLine(error, width));
     return { lines: body, offset, maxOffset };
   }
+}
+
+function clampScrollBack(offset: number, maxOffset: number): number {
+  return Math.max(0, Math.min(offset, maxOffset));
 }
 
 /** The red line a capture pane shows below its rows for a failed read. */

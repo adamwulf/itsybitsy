@@ -275,7 +275,7 @@ export interface ActionCtx {
     questionsSelectedIndex: number;
     scrollOffset: number;
     scrollBy(delta: number): void;
-    repoCoordinatorScrollBack: number;
+    scrollRepoCoordinator(delta: number): void;
     errors: string[];
     orphanedTmuxSessions: string[];
     updateContent(): void;
@@ -2259,7 +2259,7 @@ export function handleScrollUp(ctx: ActionCtx) {
   ctx.channelPane.scrollUp(SCROLL_STEP);
   ctx.teamLogPane.scrollUp(SCROLL_STEP);
   ctx.rightPane.scrollBy(SCROLL_STEP);
-  ctx.rightPane.repoCoordinatorScrollBack += SCROLL_STEP;
+  ctx.rightPane.scrollRepoCoordinator(SCROLL_STEP);
   ctx.systemDashboard.scrollUp(SCROLL_STEP);
   ctx.rightPane.updateContent();
   // In a tail-log mode, scrolling up may reveal lines beyond the cached window.
@@ -2277,7 +2277,7 @@ export function handleScrollDown(ctx: ActionCtx) {
   ctx.channelPane.scrollDown(SCROLL_STEP);
   ctx.teamLogPane.scrollDown(SCROLL_STEP);
   ctx.rightPane.scrollBy(-SCROLL_STEP);
-  ctx.rightPane.repoCoordinatorScrollBack = Math.max(0, ctx.rightPane.repoCoordinatorScrollBack - SCROLL_STEP);
+  ctx.rightPane.scrollRepoCoordinator(-SCROLL_STEP);
   ctx.systemDashboard.scrollDown(SCROLL_STEP);
   ctx.rightPane.updateContent();
   // Scrolling down typically uses cached content but call for symmetry —

@@ -254,11 +254,11 @@ export class TmuxPaneComponent implements Component {
   }
 
   scrollUp(amount = 1) {
-    this.scrollBack += amount;
+    this.captureView.scrollBy(amount);
   }
 
   scrollDown(amount = 1) {
-    this.scrollBack = Math.max(0, this.scrollBack - amount);
+    this.captureView.scrollBy(-amount);
   }
 
   /**

@@ -8758,11 +8758,14 @@ describe("capture edge jumps", () => {
   test.each(["agent", "system coordinator", "repo coordinator"] as const)("jumps the visible %s capture and resumes live follow", async target => {
     const history = Array.from({ length: 450 }, (_, i) => `capture row ${String(i + 1).padStart(3, "0")}`).join("\n");
     const commands: string[][] = [];
+    const releaseHistory = Promise.withResolvers<number>();
     let tail = "initial live tail";
     tmuxPollerSpawnCtx.set(cmd => {
       if (cmd[1] !== "capture-pane") return makeSpawnResult(0);
       commands.push(cmd);
-      return makeSpawnResult(0, cmd[cmd.indexOf("-S") + 1] === "-" ? history : tail);
+      return cmd[cmd.indexOf("-S") + 1] === "-"
+        ? { ...makeSpawnResult(0, history), exited: releaseHistory.promise }
+        : makeSpawnResult(0, tail);
     });
     const origRows = process.stdout.rows;
     Object.defineProperty(process.stdout, "rows", { value: 40, writable: true, configurable: true });
@@ -8783,16 +8786,29 @@ describe("capture edge jumps", () => {
       const screen = () => stripAnsi(dashboard.render(180).join("\n"));
       await waitFor(() => screen().includes("initial live tail"));
 
-      await dashboard.jumpCaptureToEdge(true);
-      expect(screen()).toContain("capture row 001");
+      const jump = dashboard.jumpCaptureToEdge(true);
       expect(commands.filter(cmd => cmd[cmd.indexOf("-S") + 1] === "-")).toEqual([
         ["tmux", "capture-pane", "-t", `=${session}:`, "-p", "-e", "-J", "-S", "-", "-E", "-"],
       ]);
-      dashboard.scrollOutput(false);
+      dashboard.handleInput("l");
+      expect(screen()).toContain(tail);
+      releaseHistory.resolve(0);
+      await jump;
       expect(screen()).toContain("capture row 011");
-      expect(screen()).not.toContain("capture row 001");
-      dashboard.scrollOutput(true);
+      expect(screen()).not.toContain("capture row 010");
+      dashboard.handleInput(";");
       expect(screen()).toContain("capture row 001");
+      dashboard.handleInput(";");
+      dashboard.handleInput("l");
+      expect(screen()).toContain("capture row 011");
+      expect(screen()).not.toContain("capture row 010");
+
+      // The reply has arrived, but there has been no paint since jumping.
+      await dashboard.jumpCaptureToEdge(true);
+      dashboard.handleInput(";");
+      dashboard.handleInput("l");
+      expect(screen()).toContain("capture row 011");
+      expect(screen()).not.toContain("capture row 010");
 
       tail = "fresh live tail";
       await dashboard.jumpCaptureToEdge(false);
@@ -8815,6 +8831,7 @@ describe("capture edge jumps", () => {
       expect(screen()).toContain(missingText);
       expect(screen()).not.toContain("capture row 001");
     } finally {
+      releaseHistory.resolve(0);
       dashboard.stopPolling();
       tmuxPollerSpawnCtx.reset();
       Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
@@ -8838,6 +8855,7 @@ describe("capture edge jumps", () => {
       dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
       const jump = dashboard.jumpCaptureToEdge(true);
       expect(commands.at(-1)).toContain("-E");
+      dashboard.handleInput("l");
       await dashboard.jumpCaptureToEdge(false);
       release.resolve(0);
       await jump;
@@ -11357,22 +11375,27 @@ describe("Unified peer repos in the Agents tree", () => {
     dashboard.onUpdate([local], [makeFlatSystemCoordinator(), makeFlatAgent(local)], []);
     const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
     const history = Array.from({ length: 300 }, (_, i) => `peer row ${String(i + 1).padStart(3, "0")}`).join("\n");
+    const releaseHistory = Promise.withResolvers<void>();
     let tail = "initial peer tail";
-    service.fetchPane.mockImplementation(async (_peer, _target, lines) => ({
-      state: "running", text: lines === 5_000 ? history : tail,
-    }));
+    service.fetchPane.mockImplementation(async (_peer, _target, lines) => {
+      if (lines === 5_000) await releaseHistory.promise;
+      return { state: "running", text: lines === 5_000 ? history : tail };
+    });
     try {
       const key = kind === "agent" ? WORKER_KEY : PEER_B + "/@system";
       selectByKey(dashboard, key);
       const screen = () => stripAnsi(dashboard.render(180).join("\n"));
       await waitFor(() => screen().includes(tail));
       service.fetchPane.mockClear();
-      await dashboard.jumpCaptureToEdge(true);
+      const jump = dashboard.jumpCaptureToEdge(true);
       expect(service.fetchPane.mock.calls).toEqual([[PEER_B, kind === "agent"
         ? { op: "agent-pane", repo: "itsybitsy", id: "worker-abc" } : { op: "coordinator-pane" }, 5_000]]);
-      // Two ordinary down inputs before the history reply's first repaint.
-      dashboard.scrollOutput(false);
-      dashboard.scrollOutput(false);
+      dashboard.handleInput(";");
+      dashboard.handleInput("l");
+      releaseHistory.resolve();
+      await jump;
+      // A second down input still works before the first paint of the history.
+      dashboard.handleInput("l");
       expect(screen()).toContain("peer row 021");
       expect(screen()).not.toContain("peer row 020");
       dashboard.scrollOutput(true);
@@ -11383,6 +11406,7 @@ describe("Unified peer repos in the Agents tree", () => {
       await waitFor(() => screen().includes(tail));
       expect(service.fetchPane.mock.calls.map(call => call[2])).toEqual([5_000, 200]);
     } finally {
+      releaseHistory.resolve();
       running.mockRestore();
       dashboard.stopPolling();
     }
@@ -11398,6 +11422,7 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.syncSelectedAgent();
       const jump = dashboard.jumpCaptureToEdge(true);
       expect(service.fetchPane.mock.calls.map(call => call[2])).toEqual([200]);
+      dashboard.handleInput("l");
       dashboard.jumpToMode("DENIALS");
       await dashboard.jumpCaptureToEdge(true);
       reply.resolve({ state: "running", text: "late peer capture" });

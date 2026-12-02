@@ -447,7 +447,10 @@ export class RightPaneComponent implements Component {
     }
     const limit = this.scrollStepLimit();
     if (limit !== null) this.scrollOffset = this.resolveScrollOffset(limit);
-    if (this.scrollIntent) this.scrollIntent.position = "steps";
+    const position = this.scrollIntent?.position;
+    if (this.scrollIntent && ((position === "max" && delta < 0) || (position === "min" && delta > 0))) {
+      this.scrollIntent.position = "steps";
+    }
     this.scrollOffset = Math.min(limit ?? Infinity, Math.max(0, this.scrollOffset + delta));
     if (this.scrollOffset === 0) this.browsingLocalLog = false;
   }

@@ -389,7 +389,10 @@ describe("right pane edge jumps", () => {
     expect(stripAnsi(beginning[0]!)).toContain(title);
     expect(beginning.at(-1)).toBe(" oldest-start");
     await pane.jumpToEdge(ctx, upToEnd, width);
-    expect(pane.render(width).at(-1)).toBe(" newest-end");
+    const ending = pane.render(width);
+    expect(ending.at(-1)).toBe(" newest-end");
+    pane.scrollBy(upToEnd ? SCROLL_STEP : -SCROLL_STEP);
+    expect(pane.render(width)).toEqual(ending);
     pane.scrollBy(upToEnd ? -SCROLL_STEP : SCROLL_STEP);
     expect(pane.render(width)).toEqual(beginning);
   });
@@ -410,7 +413,10 @@ describe("right pane edge jumps", () => {
     expect(stripAnsi(beginning[0]!)).toContain("question-start");
 
     await pane.jumpToEdge(ctx, true, width);
-    expect(pane.render(width).map(stripAnsi)).toContain("   question-end");
+    const ending = pane.render(width);
+    expect(ending.map(stripAnsi)).toContain("   question-end");
+    pane.scrollBy(SCROLL_STEP);
+    expect(pane.render(width)).toEqual(ending);
     pane.scrollBy(-SCROLL_STEP);
     expect(pane.render(width)).toEqual(beginning);
   });

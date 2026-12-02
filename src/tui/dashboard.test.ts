@@ -4006,7 +4006,8 @@ describe("focus cycling", () => {
     // '1' and '3' likewise.
     dashboard.handleInput("1");
     dashboard.handleInput("3");
-    expect(dashboard.inputField.getText()).toBe("213");
+    for (const key of [":", "L", "\x1b[59:58;2u", "\x1b[108:76;2u"]) dashboard.handleInput(key);
+    expect(dashboard.inputField.getText()).toBe("213:L:L");
     expect(dashboard.focus).toBe("active-agent");
     expect(dashboard.sidebarMode).toBe("agents");
   });
@@ -4023,7 +4024,8 @@ describe("focus cycling", () => {
     expect(dashboard.infoPanel.subField).toBe("notes");
 
     for (const ch of "x123y") dashboard.handleInput(ch);
-    expect(dashboard.infoPanel.notesEditor.getText()).toBe("x123y");
+    for (const key of [":", "L", "\x1b[59:58;2u", "\x1b[108:76;2u"]) dashboard.handleInput(key);
+    expect(dashboard.infoPanel.notesEditor.getText()).toBe("x123y:L:L");
     expect(dashboard.sidebarMode).toBe("agents");
     expect(dashboard.agentTree.favoritesOnly).toBe(false);
     expect(dashboard.focus).toBe("info");

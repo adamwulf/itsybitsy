@@ -3654,6 +3654,12 @@ export class DashboardComponent implements Component {
   // --- Input handling ---
 
   handleInput(data: string): void {
+    // Text editors and shortcuts should receive the same printable characters
+    // whether the terminal sends them literally or as modified key sequences.
+    if (data.startsWith("\x1b[")) {
+      if (matchesKey(data, Key.shift(";"))) data = ":";
+      else if (matchesKey(data, Key.shift("l"))) data = "L";
+    }
     // Dialog input takes priority
     if (this._dialog && handleDialogInput(this, data)) return;
 

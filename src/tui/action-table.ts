@@ -170,9 +170,9 @@ export const ACTIONS = [
     help: { section: "Scroll", key: ";", text: "scroll up" } },
   { id: "scroll-down", keys: ["l"], capability: "scroll", run: d => d.scrollOutput(false), palette: "scroll down — l",
     help: { section: "Scroll", key: "l", text: "scroll down" } },
-  { id: "scroll-start", keys: [":", named(Key.shift(";"))], capability: "scroll", run: d => d.jumpScrollToEdge(true), palette: "scroll all the way with ; — :",
+  { id: "scroll-start", keys: [":"], capability: "scroll", run: d => d.jumpScrollToEdge(true), palette: "scroll all the way with ; — :",
     help: { section: "Scroll", key: "Shift+; (:)", text: "scroll all the way with ;" } },
-  { id: "scroll-end", keys: ["L", named(Key.shift("l"))], capability: "scroll", run: d => d.jumpScrollToEdge(false), palette: "scroll all the way with l — L",
+  { id: "scroll-end", keys: ["L"], capability: "scroll", run: d => d.jumpScrollToEdge(false), palette: "scroll all the way with l — L",
     help: { section: "Scroll", key: "Shift+L", text: "scroll all the way with l" } },
 
   // Actions

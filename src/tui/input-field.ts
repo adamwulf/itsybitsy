@@ -11,6 +11,7 @@
 import { truncateToWidth, matchesKey, Key } from "@mariozechner/pi-tui";
 import type { Component } from "@mariozechner/pi-tui";
 import { DIM_GRAY, RESET, BOLD, GREEN, DIM } from "./colors";
+import { wrapTextareaLines } from "./wrap";
 import { TextBuffer } from "./text-buffer";
 import { cancelPaste } from "./clipboard";
 
@@ -162,9 +163,7 @@ export class InputFieldComponent implements Component {
 
   /** Get the number of lines this component will render, accounting for text wrapping. */
   getHeight(width: number): number {
-    const wrappedCount = this.computeWrappedLineCount(width);
-    const contentLines = Math.min(Math.max(1, wrappedCount), MAX_VISIBLE_LINES);
-    return 2 + contentLines; // top separator + content + bottom separator
+    return 2 + Math.min(this.wrappedRows(width).length, MAX_VISIBLE_LINES);
   }
 
   /**
@@ -262,24 +261,13 @@ export class InputFieldComponent implements Component {
     const sep = `${sepStyle}${"─".repeat(width)}${RESET}`;
 
     // Build wrapped content lines with scroll if needed
-    const textWidth = Math.max(1, width - 2); // 2-char prefix
-    const allWrapped = this.wrapAllLines(textWidth);
-    const totalWrapped = allWrapped.length;
-    const visibleCount = Math.min(Math.max(1, totalWrapped), MAX_VISIBLE_LINES);
-    const scrollOffset = Math.max(0, totalWrapped - visibleCount);
-
-    const showCursor = this.active && this.focused === "text";
-    const contentLines: string[] = [];
-    for (let vi = 0; vi < visibleCount; vi++) {
-      const entry = allWrapped[scrollOffset + vi];
-      if (!entry) continue;
-      const isLast = (scrollOffset + vi) === totalWrapped - 1;
-      if (isLast && showCursor) {
-        contentLines.push(truncateToWidth(`${entry.prefix}${entry.text}█`, width, ""));
-      } else {
-        contentLines.push(truncateToWidth(`${entry.prefix}${entry.text}`, width, ""));
-      }
-    }
+    const rows = this.wrappedRows(width);
+    const offset = Math.max(0, rows.length - MAX_VISIBLE_LINES);
+    const contentLines = rows.slice(offset).map((text, i) => {
+      const prefix = offset + i === 0 ? "❯ " : "  ";
+      const cursor = this.active && this.focused === "text" && offset + i === rows.length - 1 ? "█" : "";
+      return truncateToWidth(prefix + text + cursor, width, "");
+    });
 
     // Build bottom separator with [Send] button
     const sendLabel = this.focused === "send"
@@ -298,45 +286,8 @@ export class InputFieldComponent implements Component {
     return [sep, ...contentLines, truncateToWidth(bottomSep, width, "")];
   }
 
-  /**
-   * Compute the total number of wrapped physical lines across all logical lines.
-   * Input text is plain text (no ANSI), so string.length is used for width.
-   */
-  private computeWrappedLineCount(width: number): number {
-    const textWidth = Math.max(1, width - 2); // 2-char prefix
-    let count = 0;
-    for (const line of this.buffer.getLines()) {
-      count += Math.max(1, Math.ceil(line.length / textWidth) || 1);
-    }
-    return count;
-  }
-
-  /**
-   * Wrap all logical lines into physical line entries with prefix info.
-   * Each entry has { prefix, text } where prefix is '❯ ' for first logical line's first chunk,
-   * '  ' for continuation lines.
-   */
-  private wrapAllLines(textWidth: number): Array<{ prefix: string; text: string }> {
-    const lines = this.buffer.getLines();
-    const result: Array<{ prefix: string; text: string }> = [];
-    for (let li = 0; li < lines.length; li++) {
-      const lineText = lines[li] ?? "";
-      const firstPrefix = li === 0 ? "❯ " : "  ";
-      if (lineText.length <= textWidth) {
-        result.push({ prefix: firstPrefix, text: lineText });
-      } else {
-        // Split into chunks of textWidth
-        for (let offset = 0; offset < lineText.length; offset += textWidth) {
-          const chunk = lineText.slice(offset, offset + textWidth);
-          const prefix = offset === 0 ? firstPrefix : "  ";
-          result.push({ prefix, text: chunk });
-        }
-      }
-    }
-    if (result.length === 0) {
-      result.push({ prefix: "❯ ", text: "" });
-    }
-    return result;
+  private wrappedRows(width: number): string[] {
+    return wrapTextareaLines(this.buffer.getLines(), width - 2, this.active && this.focused === "text");
   }
 
   /** Save current buffer to the per-agent map. */

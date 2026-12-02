@@ -4,7 +4,7 @@
  */
 
 import { matchesKey, Key, fuzzyFilter, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
-import { wrapSingleLine, wordWrapLines } from "./wrap";
+import { wrapTextareaLines, wordWrapLines } from "./wrap";
 import { buildFolderItems } from "./folder-browser";
 import type { FolderItem } from "./folder-browser";
 import { RESET, BOLD, DIM, REVERSE, GREEN, RED, DIM_GRAY } from "./colors";
@@ -244,20 +244,7 @@ export type ConfigDialogItem = {
   sensitive?: boolean;
 };
 
-/** Wrap logical textarea lines into visual lines using ANSI-aware wrapping.
- *  Adds a trailing empty line when the last visual line fills exactly to the width
- *  boundary, so the cursor block has room to render. */
-export function wrapTextareaLines(lines: string[], width: number): string[] {
-  const result: string[] = [];
-  for (const raw of lines) {
-    result.push(...wrapSingleLine(raw, width));
-  }
-  // Ensure cursor has room on the last visual line
-  if (result.length > 0 && visibleWidth(result[result.length - 1]!) === width) {
-    result.push("");
-  }
-  return result;
-}
+export { wrapTextareaLines } from "./wrap";
 
 /** Wraps items with original indices, filters via pi-tui fuzzyFilter, returns original indices */
 type IndexedItem = { text: string; index: number };

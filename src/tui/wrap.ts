@@ -257,6 +257,52 @@ export function wrapLines(text: string, width: number): string[] {
   return result;
 }
 
+/** Soft-wrap editable text, keeping indentation and the spaces up to the cursor. */
+function wrapDraftLine(line: string, width: number): string[] {
+  if (widthUpTo(line, width) <= width) return [line];
+
+  const rows: string[] = [];
+  let row = "";
+  let rowWidth = 0;
+  let gap = "";
+  for (const match of line.matchAll(/\s+|\S+/gu)) {
+    const token = match[0];
+    const space = /^\s/u.test(token);
+    if (space && match.index > 0 && match.index + token.length < line.length) {
+      // An inter-word gap is displayed only if both words fit on this row.
+      gap = token;
+      continue;
+    }
+    const tokenWidth = widthUpTo(token, width);
+    const nextWidth = rowWidth + visibleWidth(gap) + tokenWidth;
+    if (!space && row && nextWidth > width) {
+      rows.push(row);
+      row = token;
+      rowWidth = tokenWidth;
+    } else {
+      row += gap + token;
+      rowWidth = nextWidth;
+    }
+    gap = "";
+    if (rowWidth > width) {
+      const parts = wrapSingleLine(row, width);
+      row = parts.pop()!;
+      rowWidth = visibleWidth(row);
+      for (const part of parts) rows.push(part);
+    }
+  }
+  rows.push(row);
+  return rows;
+}
+
+/** Physical rows for a multi-line editor, including room for its end cursor. */
+export function wrapTextareaLines(lines: string[], width: number, reserveCursor = true): string[] {
+  const columns = Math.max(1, width);
+  const rows = lines.flatMap(line => wrapDraftLine(line, columns));
+  if (reserveCursor && visibleWidth(rows.at(-1) ?? "") >= columns) rows.push("");
+  return rows;
+}
+
 /**
  * Word-wrap a single line to the given width, breaking at spaces when possible.
  * Falls back to character-level wrapping for words longer than width.

@@ -906,9 +906,12 @@ describe("folder-browser dialog", () => {
 // ─── textarea helpers ───────────────────────────────────
 
 describe("wrapTextareaLines", () => {
-  test("wraps long lines", () => {
-    const result = wrapTextareaLines(["abcdefghij"], 5);
-    expect(result.length).toBeGreaterThanOrEqual(2);
+  test("wraps at spaces and keeps explicit blank lines and trailing spaces", () => {
+    expect(wrapTextareaLines(["  one two", "", "a b   "], 5)).toEqual(["  one", "two", "", "a b  ", " "]);
+  });
+
+  test("hard-wraps long words by terminal cells and reserves room for the cursor", () => {
+    expect(wrapTextareaLines(["go 👩‍💻👩‍💻👩‍💻👩‍💻"], 4)).toEqual(["go", "👩‍💻👩‍💻", "👩‍💻👩‍💻", ""]);
   });
 
   test("preserves short lines", () => {

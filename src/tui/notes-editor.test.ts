@@ -96,6 +96,14 @@ describe("NotesEditorComponent", () => {
     expect(lines.join("\n")).not.toContain("l1");
   });
 
+  test("word-wraps notes and keeps the cursor visible after an exact fit", () => {
+    const editor = new NotesEditorComponent();
+    editor.setText("a hello");
+    editor.active = true;
+    expect(editor.render(7).map(stripAnsi)).toEqual(["│ a", "│ hello", "│ █"]);
+    expect(editor.getHeight(7)).toBe(3);
+  });
+
   test("wraps long lines within width", () => {
     const e = new NotesEditorComponent();
     e.setText("x".repeat(20));

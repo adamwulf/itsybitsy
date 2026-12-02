@@ -139,6 +139,13 @@ function filterHookSpinners(text: string): string {
     .join("\n");
 }
 
+/** Read the selected option from Codex's folder menu, even when its title is offscreen. */
+export function codexFolderTrustSelection(output: string): "trust" | "back" | null {
+  const menu = /(?:^|\n)[ \t]*(› )?1\. Trust and continue[ \t]*\n[ \t]*(› )?2\. Back to Agent Command Center[ \t]*\n\s*enter continue · esc back\s*$/.exec(output);
+  if (!menu || Boolean(menu[1]) === Boolean(menu[2])) return null;
+  return menu[1] ? "trust" : "back";
+}
+
 /**
  * Detect whether the tmux output came from a codex agent rather than a claude agent.
  * Two complementary signals (either is enough):

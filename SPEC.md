@@ -3520,7 +3520,7 @@ Details and residual risks: SPEC-CODEX-MODEL.md, permission-profile addendum.
 - In enabled mode, Codex's own sandbox is off (`-s danger-full-access`), so the itsybitsy Seatbelt profile provides the coarse OS walls plus the network deny/allowlist and the PreToolUse hook supplies fine-grained tool/path isolation. In disabled mode, the `itsybitsy_agent` profile (`:workspace` plus the Git admin dir) is Codex's process boundary, while the same hook still enforces agent-type permissions and finer path rules. Codex's sandbox remains broader than the shared path table on macOS (for example `/private/tmp`, `$TMPDIR`, every `--add-dir` root including the whole common Git dir, and, under the legacy `workspace-write`, `~/.codex/memories`), so it must not be described as equivalent to the hook policy.
 - `--dangerously-bypass-hook-trust` is **mandatory on every spawn** because codex hashes every hook command and the inline-`-c` payload's hash changes per spawn (the `<agentId>` interpolates into it). Without the bypass, a regenerated hook is silently skipped — a permission-bypass disaster. User-approved bypass per D4.
 - The launch line is built by `buildCodexLaunchArgs()` in `src/codex-config.ts`, which reads the SAME merged allow/deny lists used for Claude (`_all.md` + `_non_coordinator.md` + `<type>.md`) via `loadMergedAgentTypePermissions()`.
-- `~/.codex/config.toml` is NEVER modified by itsybitsy. The user's existing trust entries, model defaults, and other codex config are left untouched. Inline-`-c` registration bypasses codex's project-trust gate entirely (Phase 2 spike Q2).
+- ItsyBitsy registers hooks through inline `-c` flags. Codex manages the trust entry in its user config when the watchdog accepts the folder prompt (§18.8).
 
 ### 18.5 Hook Architecture (Codex side)
 
@@ -3598,7 +3598,7 @@ Path policy remains frozen on resume: type edits take effect only after `ib sand
 
 - **`handleRateLimited`** — uses claude's `usage limit reached` / `/upgrade` UI strings and the claude-specific bare-Enter bypass. Skipped for codex agents.
 - **`handleApiError`** — uses claude's API error UI signature. Skipped for codex agents.
-- **Permission auto-accept** — unnecessary for codex (`-a never` + hooks already prevent prompts). Skipped for codex agents.
+- **Folder trust** — when a Codex or Fugu pane shows “Trust and continue” selected, the watchdog rechecks the visible menu and sends Enter. Codex persists trust for the displayed scope, which can be the main repository root. Queued messages wait until the folder menu closes. Tool permissions use the launch policy and hooks.
 
 Everything else stays CLI-agnostic:
 

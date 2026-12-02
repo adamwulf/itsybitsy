@@ -254,7 +254,7 @@ the `itsybitsy_agent` permission-profile `-c` flags instead (see the
 permission-profile addendum at the top). `-a never` and the generated hooks are
 invariant across both modes.
 
-**No on-disk config file is written.** Per Phase 2 spike Q2, the inline-`-c` registration bypasses codex's project-config-walk and trust gate entirely. No `<worktree>/.codex/config.toml` is created and no entry is added to `~/.codex/config.toml`.
+**Hook registration uses launch arguments.** Inline `-c` flags register hooks without writing a project or user config file. Codex itself persists folder trust when the watchdog accepts the startup menu (§5.7).
 
 `-C <worktree>` is OPTIONAL — codex inherits cwd from the parent shell (tmux is already created in the worktree by itsybitsy). Add it only as defensive belt-and-braces if a future codex version changes cwd resolution.
 
@@ -361,7 +361,7 @@ At spawn (Phase 3), `buildCodexLaunchArgs()`:
 4. `model` (`-m`), invariant approval policy (`-a never`), and the enabled-mode sandbox policy (`-s danger-full-access` under the itsybitsy wrapper) are passed as CLI flags. Without the wrapper there is no `-s`; the `itsybitsy_agent` permission profile is defined and selected by inline `-c` flags (permission-profile addendum at the top). Per-spawn fail-open hardening: the `command=` value above invokes `ib` directly with no shell wrapper, so any non-zero exit before our handler runs (binary missing, dispatcher crash, `<agentId>` argv parse failure) results in codex fail-open. Mitigation lives in §5.5 (handler-level try/catch + a spawn-time precheck).
 5. (Phase 4) Adds `<worktree>/.codex/` to the worktree's `.gitignore` to cover any incidental files (hook logs, sentinel files, future per-agent scratch). No `.codex/config.toml` is created by itsybitsy; if codex itself drops anything there it's gitignored. Slid out of Phase 3 — see Phase 4 in §6.
 6. (Phase 4, revised 2026-09-24) Puts NO role text on the launch line. The codex SessionStart hook returns the role/session-start instructions (what `session-start.ts` injects for Claude, built by `buildAgentRoleBody()`) as `additionalContext`. Phase 4 originally wrote them to a per-agent `<worktree>/AGENTS.md`; that clobbered a repo-tracked `AGENTS.md`, so nothing is written into the worktree now (see the instructions addendum at the top).
-7. **`~/.codex/config.toml` is NEVER modified by itsybitsy.** The user's existing trust entries, model defaults, and other config are left untouched. (Closes Risk #10.)
+7. The launcher leaves the user's Codex config in place. Codex owns the trust entry it writes after folder approval (§5.7).
 
 **Trust:** `--dangerously-bypass-hook-trust` is passed on **every** spawn (hash-pinned trust requires this; the inline-`-c` payload's hash changes per spawn because `<agentId>` interpolates into it; see §3.2). User-approved bypass per D4.
 

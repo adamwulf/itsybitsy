@@ -4249,30 +4249,64 @@ describe("runPerAgentWatchdog", () => {
       "› 1. Trust and continue", "  2. Back to Agent Command Center", "",
       "  enter continue · esc back", "", "",
     ].join("\n");
+    const backSelected = prompt.replace("› 1.", "  1.").replace("  2.", "› 2.");
+
+    test("a queued message waits through either menu selection and is delivered once it closes", async () => {
+      const agent = makeAgent({ id, repoPath: outboxHome });
+      agent.meta.model = "codex:gpt-6.2-astra";
+      const dir = agentOutboxDir(agent);
+      await enqueueOutbox(dir, { message: "still queued", fromAgent: "@watchdog", raw: true });
+      const sent: string[][] = [];
+      setSendSpawnRunner(cmd => {
+        if (cmd.includes("send-keys")) sent.push(cmd);
+        return makeSpawnResult();
+      });
+      try {
+        for (const pane of [backSelected, prompt]) {
+          tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, pane));
+          await drainOutbox(agent, dir, { recheckQueue: true });
+          expect(await readOutbox(dir)).toHaveLength(1);
+          expect(sent).toHaveLength(0);
+        }
+        tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, "› Type a message"));
+        await drainOutbox(agent, dir);
+        expect(await readOutbox(dir)).toHaveLength(0);
+        expect(sent.map(cmd => cmd.at(-1))).toEqual(["still queued", "Enter"]);
+      } finally {
+        tmuxPollerSpawnCtx.reset();
+      }
+    });
 
     test.each([
-      ["selected trust option", "codex:gpt-6.2-astra", prompt, true],
-      ["direct worktree trust", "codex:gpt-6.2-astra", prompt.replace(rootNote, ""), true],
-      ["Codex-backed Fugu", "fugu:fugu", prompt, true],
-      ["clipped heading and path", "codex:gpt-6.2-astra", prompt.slice(prompt.indexOf("› 1.")), true],
-      ["focus on Back", "codex:gpt-6.2-astra", prompt.replace("› 1.", "  1.").replace("  2.", "› 2."), false],
-      ["menu in transcript", "codex:gpt-6.2-astra", prompt + "\n› Summarize this dialog", false],
-      ["prompt already dismissed", "codex:gpt-6.2-astra", "› Type a message", false],
-      ["Claude session", "claude:sonnet", prompt, false],
-    ] as const)("%s", async (_scenario, model, visible, accepts) => {
+      ["selected trust option", "codex:gpt-6.2-astra", prompt, true, 0],
+      ["failed Enter", "codex:gpt-6.2-astra", prompt, true, 1],
+      ["direct worktree trust", "codex:gpt-6.2-astra", prompt.replace(rootNote, ""), true, 0],
+      ["Codex-backed Fugu", "fugu:fugu", prompt, true, 0],
+      ["clipped heading and path", "codex:gpt-6.2-astra", prompt.slice(prompt.indexOf("› 1.")), true, 0],
+      ["focus on Back", "codex:gpt-6.2-astra", backSelected, false, 0],
+      ["menu in transcript", "codex:gpt-6.2-astra", prompt + "\n› Summarize this dialog", false, 0],
+      ["prompt already dismissed", "codex:gpt-6.2-astra", "› Type a message", false, 0],
+      ["Claude session", "claude:sonnet", prompt, false, 0],
+    ] as const)("%s", async (_scenario, model, visible, sendsEnter, exitCode) => {
       const { meta } = makeAgent({ id });
       setPerAgentReadMeta(async () => ({ meta: { ...meta, model } }));
       tmuxOutput = prompt;
       setPerAgentVisibleCaptureTmux(async () => visible);
-      setPerAgentSleep(async () => { worktreeExists = false; });
-      setPerAgentReadState(async () => undefined);
+      let ticks = 0;
+      setPerAgentSleep(async () => {
+        tmuxOutput = "› Type a message";
+        worktreeExists = ++ticks < 2;
+      });
+      let stateReads = 0;
+      setPerAgentReadState(async () => { stateReads++; return undefined; });
       const keys: string[][] = [];
       setWatchdogSpawnRunner(cmd => {
         if (cmd.includes("send-keys")) keys.push(cmd.slice(4));
-        return makeSpawnResult();
+        return makeSpawnResult(exitCode);
       });
       await runPerAgentWatchdog(id, repo);
-      expect(keys).toEqual(accepts ? [["Enter"]] : []);
+      expect(keys).toEqual(sendsEnter ? [["Enter"]] : []);
+      expect(stateReads).toBe(sendsEnter && exitCode === 0 ? 1 : 2);
     });
   });
 

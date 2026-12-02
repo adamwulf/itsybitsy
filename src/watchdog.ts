@@ -32,7 +32,7 @@ import type {
   TmuxSessionProbeResult,
 } from "./tmux-poller";
 import { logAgent } from "./agent-lifecycle";
-import { parseState } from "./parse-state";
+import { codexFolderTrustSelection, parseState } from "./parse-state";
 import type { AgentState } from "./parse-state";
 import type { MetaState } from "./agents";
 import { sendMessage } from "./ib-commands";
@@ -48,7 +48,7 @@ import { listRepos } from "./registry";
 import { OUTBOX_FILENAME, agentOutboxDir } from "./outbox";
 import type { LocalQueueGuard } from "./outbox";
 import { logToWatchLog } from "./watch-log";
-import { metadataCliOrClaude } from "./agent-cli";
+import { isCodexBackedCli, metadataCliOrClaude } from "./agent-cli";
 import { AGY_HEARTBEAT_FILENAME } from "./hooks/agy-pre-invocation";
 import { classifyClaudeStartupPrompt } from "./coordinator";
 import { isSandboxProxyHealthy, launchSandboxProxyDetached } from "./sandbox-proxy";
@@ -586,10 +586,6 @@ async function sendTmuxEnter(tmuxSession: string): Promise<boolean> {
     return false;
   }
 }
-
-// The heading and folder can be above the visible pane. The selected option,
-// alternative, and footer identify the active Codex dialog even in a short pane.
-const CODEX_FOLDER_TRUST_MENU = /(?:^|\n)[ \t]*› 1\. Trust and continue[ \t]*\n\s*2\. Back to Agent Command Center[ \t]*\n\s*enter continue · esc back\s*$/;
 
 /**
  * Send a startup-prompt accept sequence (e.g. `Down Enter`, `Up Up Enter`) to a
@@ -1999,7 +1995,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   const agentCli = metadataCliOrClaude(meta.model);
   function classifyStartupPrompt(output: string) {
     if (agentCli === "claude") return classifyClaudeStartupPrompt(output);
-    if ((agentCli === "codex" || agentCli === "fugu") && CODEX_FOLDER_TRUST_MENU.test(output)) {
+    if (isCodexBackedCli(agentCli) && codexFolderTrustSelection(output) === "trust") {
       return { kind: "Codex folder trust", keys: ["Enter"] };
     }
     return null;

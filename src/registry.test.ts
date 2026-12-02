@@ -811,6 +811,12 @@ describe("ib add [path] [name] (CLI)", () => {
 });
 
 describe("ib clone (CLI)", () => {
+  test("the retired command exits with an error naming its replacement", async () => {
+    const run = await runIsolatedCli(["add-repo", "https://fixture.invalid/owner/app"]);
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr.trim()).toBe("ib add-repo was renamed to ib clone.");
+  });
+
   test("clones over SSH into a subfolder and registers the checkout under its URL name", async () => {
     const cli = await createCliFixture();
     try {

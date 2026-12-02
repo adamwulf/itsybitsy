@@ -1091,6 +1091,10 @@ export async function main() {
     printUsage();
     return;
   }
+  if (command === "add-repo") {
+    console.error("ib add-repo was renamed to ib clone.");
+    process.exit(1);
+  }
 
   // Per-command help dispatch: `ib <command> --help` (or -h). Handled BEFORE
   // the switch so each case body doesn't need its own help check. Nested

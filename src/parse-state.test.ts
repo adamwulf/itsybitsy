@@ -1,5 +1,5 @@
 import { test, expect, describe } from "bun:test";
-import { parseState, parseStateForCli, isAgyTmuxOutput, isCodexStatusLine, stripAnsi, STARTUP_MARKERS } from "./parse-state";
+import { claudeLoginCodePrompt, parseState, parseStateForCli, isAgyTmuxOutput, isCodexStatusLine, stripAnsi, STARTUP_MARKERS } from "./parse-state";
 
 describe("Antigravity background tasks", () => {
   test("UI-shaped task quotes without an agy footer do not select the agy parser", () => {
@@ -690,5 +690,43 @@ describe("parseState", () => {
       ].join("\n");
       expect(parseState(input).state).toBe("compacting");
     });
+  });
+});
+
+describe("claudeLoginCodePrompt", () => {
+  const dialog = [
+    "  Login",
+    "",
+    "  Browser didn't open? Use the url below to sign in (c to copy)",
+    "",
+    "https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=y",
+    "",
+    "  Paste code here if prompted",
+    "  ╭────────────╮",
+    "  │            │",
+    "  ╰────────────╯",
+    "",
+    "  Esc to cancel",
+  ];
+
+  test("matches the dialog, with or without an error line or trailing blank lines", () => {
+    expect(claudeLoginCodePrompt(dialog.join("\n"))).toBe(true);
+    const withError = [...dialog.slice(0, 10), "  ✘ That doesn't look like the full code.", "", "  Esc to cancel", "", ""];
+    expect(claudeLoginCodePrompt(withError.join("\n"))).toBe(true);
+  });
+
+  test("matches the older inline label", () => {
+    expect(claudeLoginCodePrompt("  Login\n\n  Paste code here if prompted > \n")).toBe(true);
+  });
+
+  test("does not match once a prompt line is below the label", () => {
+    const quoted = ["⏺ Claude asks: Paste code here if prompted", "  Paste code here if prompted", "", "────", "❯ ", "────"];
+    expect(claudeLoginCodePrompt(quoted.join("\n"))).toBe(false);
+  });
+
+  test("does not match the label mid-sentence or far above the bottom", () => {
+    expect(claudeLoginCodePrompt("⏺ It shows Paste code here if prompted and waits.\n")).toBe(false);
+    const scrolled = ["  Paste code here if prompted", ...Array.from({ length: 12 }, (_, i) => `line ${i}`)];
+    expect(claudeLoginCodePrompt(scrolled.join("\n"))).toBe(false);
   });
 });

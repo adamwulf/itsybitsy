@@ -146,6 +146,22 @@ export function codexFolderTrustSelection(output: string): "trust" | "back" | nu
   return menu[1] ? "trust" : "back";
 }
 
+/** How many of the screen's last non-blank lines may hold the login code label. */
+const LOGIN_CODE_PROMPT_WINDOW = 10;
+
+/**
+ * True when Claude Code's `/login` dialog is waiting for the OAuth code: a line
+ * that begins "Paste code here if prompted" is among the last non-blank lines
+ * of the visible screen, and no `❯` prompt line follows it. The dialog takes
+ * the place of the prompt box, so a transcript that only quotes the label
+ * (with the prompt below it) does not match.
+ */
+export function claudeLoginCodePrompt(screen: string): boolean {
+  const lines = screen.split("\n").map(line => line.trim()).filter(Boolean).slice(-LOGIN_CODE_PROMPT_WINDOW);
+  const label = lines.findLastIndex(line => /^(?:│\s*)?Paste code here if prompted\b/.test(line));
+  return label >= 0 && !lines.slice(label + 1).some(line => line.startsWith("❯"));
+}
+
 /**
  * Detect whether the tmux output came from a codex agent rather than a claude agent.
  * Two complementary signals (either is enough):

@@ -1835,9 +1835,9 @@ describe("sendToSystemCoordinator", () => {
     expect(result.stdout).toBe("Sent to system coordinator");
 
     // Verify sendMessage routed to IB_COORDINATOR_SESSION via the standard
-    // tmux send-keys path: has-session probe + pane-mode probe + literal-paste
-    // + Enter.
-    expect(spawnCalls.length).toBe(4);
+    // tmux send-keys path: has-session probe + pane-mode probe + login-dialog
+    // screen read (a user send) + literal-paste + Enter.
+    expect(spawnCalls.length).toBe(5);
     expect(spawnCalls[0]).toEqual(["tmux", "has-session", "-t", "=" + IB_COORDINATOR_SESSION + ":"]);
     expect(spawnCalls[1]).toEqual([
       "tmux",
@@ -1847,7 +1847,8 @@ describe("sendToSystemCoordinator", () => {
       "=" + IB_COORDINATOR_SESSION + ":",
       "#{pane_in_mode}",
     ]);
-    expect(spawnCalls[2]).toEqual([
+    expect(spawnCalls[2]).toEqual(["tmux", "capture-pane", "-p", "-J", "-t", "=" + IB_COORDINATOR_SESSION + ":"]);
+    expect(spawnCalls[3]).toEqual([
       "tmux",
       "send-keys",
       "-t",
@@ -1856,7 +1857,7 @@ describe("sendToSystemCoordinator", () => {
       "--",
       "[sent by user]: hello world",
     ]);
-    expect(spawnCalls[3]).toEqual(["tmux", "send-keys", "-t", "=" + IB_COORDINATOR_SESSION + ":", "Enter"]);
+    expect(spawnCalls[4]).toEqual(["tmux", "send-keys", "-t", "=" + IB_COORDINATOR_SESSION + ":", "Enter"]);
   });
 
   test("renders [sent by agent <id>]: prefix when fromAgent is supplied", async () => {

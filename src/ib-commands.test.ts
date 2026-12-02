@@ -334,12 +334,14 @@ describe("ib-commands", () => {
       const result = await sendMessage(agent, "hello world", { cwd: "/" });
 
       expect(result.ok).toBe(true);
-      // Should have: has-session, pane-mode probe, send-keys (message), send-keys (Enter)
-      expect(spawnCalls.length).toBe(4);
+      // Should have: has-session, pane-mode probe, login-dialog screen read
+      // (a user send only), send-keys (message), send-keys (Enter)
+      expect(spawnCalls.length).toBe(5);
       expect(spawnCalls[0]).toEqual(["tmux", "has-session", "-t", `=tmux-agent-abc:`]);
       expect(spawnCalls[1]).toEqual(["tmux", "display-message", "-p", "-t", `=tmux-agent-abc:`, "#{pane_in_mode}"]);
-      expect(spawnCalls[2]).toEqual(["tmux", "send-keys", "-t", `=tmux-agent-abc:`, "-l", "--", "[sent by user]: hello world"]);
-      expect(spawnCalls[3]).toEqual(["tmux", "send-keys", "-t", `=tmux-agent-abc:`, "Enter"]);
+      expect(spawnCalls[2]).toEqual(["tmux", "capture-pane", "-p", "-J", "-t", `=tmux-agent-abc:`]);
+      expect(spawnCalls[3]).toEqual(["tmux", "send-keys", "-t", `=tmux-agent-abc:`, "-l", "--", "[sent by user]: hello world"]);
+      expect(spawnCalls[4]).toEqual(["tmux", "send-keys", "-t", `=tmux-agent-abc:`, "Enter"]);
     });
 
     // A pane parked in tmux view-mode / copy-mode swallows send-keys (the keys
@@ -359,6 +361,7 @@ describe("ib-commands", () => {
         ["tmux", "has-session", "-t", `=tmux-agent-abc:`],
         ["tmux", "display-message", "-p", "-t", `=tmux-agent-abc:`, "#{pane_in_mode}"],
         ["tmux", "send-keys", "-t", `=tmux-agent-abc:`, "-X", "cancel"],
+        ["tmux", "capture-pane", "-p", "-J", "-t", `=tmux-agent-abc:`],
         ["tmux", "send-keys", "-t", `=tmux-agent-abc:`, "-l", "--", "[sent by user]: hello world"],
         ["tmux", "send-keys", "-t", `=tmux-agent-abc:`, "Enter"],
       ]);
@@ -379,7 +382,8 @@ describe("ib-commands", () => {
 
       expect(result.ok).toBe(true);
       expect(spawnCalls.some((c) => c.includes("-X"))).toBe(false);
-      expect(spawnCalls.length).toBe(4);
+      // has-session, pane-mode probe, login-dialog screen read, message, Enter
+      expect(spawnCalls.length).toBe(5);
     });
 
     test("a failed pane-mode probe never blocks delivery", async () => {
@@ -815,6 +819,74 @@ describe("ib-commands", () => {
       expect(sendKeysCall![6]).toBe("/");
     });
 
+    describe("Claude /login code prompt", () => {
+      const CODE = "kQ3v_Zp8-xLmN0aBcDeFgHiJkLmNoPqRsTuVwXyZ012345#oXK2WU0q7xTYfPyXMtzpkdFv5Vb8VCrX3onaoLOoWlA";
+      const LOGIN_SCREEN = [
+        "❯ /login",
+        "",
+        "────────────────────────────────────────",
+        "  Login",
+        "",
+        "  Browser didn't open? Use the url below to sign in (c to copy)",
+        "",
+        "https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=y",
+        "",
+        "  Paste code here if prompted",
+        "  ╭──────────────────────────────────────╮",
+        "  │                                      │",
+        "  ╰──────────────────────────────────────╯",
+        "  ✘ That doesn't look like the full code. Copy all of it, including the # in the middle.",
+        "",
+        "  Esc to cancel",
+        "",
+        "",
+      ].join("\n");
+
+      function showScreen(screen: string, exitCode = 0) {
+        setSendSpawnRunner((cmd: string[]) => {
+          spawnCalls.push(cmd);
+          return cmd[1] === "capture-pane" ? makeSpawnResult(exitCode, screen) : makeSpawnResult();
+        });
+      }
+      const typed = () => spawnCalls.find((c) => c[1] === "send-keys" && c[4] === "-l")?.[6];
+      const recipientLog = () => Bun.file(join(tempDir, ".itsybitsy", "agents", "agent-abc", "agent.log")).text();
+
+      test("a user send is typed verbatim and the code stays out of agent.log", async () => {
+        await Bun.write(join(tempDir, "config.json"), JSON.stringify({ user: { name: "Adam" } }, null, 2));
+        showScreen(LOGIN_SCREEN);
+        const result = await sendMessage(makeAgent("agent-abc", tempDir), CODE, { cwd: "/" });
+
+        expect(result.ok).toBe(true);
+        expect(typed()).toBe(CODE);
+        expect(spawnCalls.at(-1)).toEqual(["tmux", "send-keys", "-t", "=tmux-agent-abc:", "Enter"]);
+        const log = await recipientLog();
+        expect(log).toContain("Received login code from user (not logged)");
+        expect(log).not.toContain(CODE);
+      });
+
+      test("an agent's message keeps its prefix, and the pane is not read", async () => {
+        showScreen(LOGIN_SCREEN);
+        await mkdir(join(tempDir, ".itsybitsy", "agents", "agent-sender"), { recursive: true });
+        await sendMessage(makeAgent("agent-abc", tempDir), CODE, { fromAgent: "agent-sender" });
+
+        expect(typed()).toBe(`[sent by agent agent-sender]: ${CODE}`);
+        expect(spawnCalls.some((c) => c[1] === "capture-pane")).toBe(false);
+      });
+
+      test("a user send at the ordinary prompt keeps its prefix", async () => {
+        showScreen("⏺ Done.\n\n────────\n❯ \n────────\n  ? for shortcuts\n");
+        await sendMessage(makeAgent("agent-abc", tempDir), "hello", { cwd: "/" });
+        expect(typed()).toBe("[sent by user]: hello");
+      });
+
+      test("a failed screen read keeps the prefix and still delivers", async () => {
+        showScreen(LOGIN_SCREEN, 1);
+        const result = await sendMessage(makeAgent("agent-abc", tempDir), CODE, { cwd: "/" });
+        expect(result.ok).toBe(true);
+        expect(typed()).toBe(`[sent by user]: ${CODE}`);
+      });
+    });
+
     test("raw=true takes precedence over passthrough (both skip the prefix; raw wins the log line)", async () => {
       // A raw send of a `/`-leading message must be logged as a raw message, not
       // as a user-command passthrough — raw is checked first.
@@ -1114,8 +1186,9 @@ describe("sendMessage outbox integration", () => {
     const result = await sendMessage(agent, "hello", { cwd: "/" });
 
     expect(result.ok).toBe(true);
-    // Delivered inline → has-session + pane-mode probe + send-keys + Enter.
-    expect(spawnCalls.length).toBe(4);
+    // Delivered inline → has-session + pane-mode probe + login-dialog screen
+    // read (a user send) + send-keys + Enter.
+    expect(spawnCalls.length).toBe(5);
     // Outbox drained empty.
     const { readOutbox } = await import("./outbox");
     expect(await readOutbox(queueDir)).toEqual([]);
@@ -1135,8 +1208,8 @@ describe("sendMessage outbox integration", () => {
 
     const agent = _makeAgent({ id: "agent-abc", repoPath: tempDir, repoName: "r", state: "running" as AgentState });
     await sendMessage(agent, "hello", { cwd: "/" });
-    // has-session + pane-mode probe + send-keys + Enter.
-    expect(spawnCalls.length).toBe(4);
+    // has-session + pane-mode probe + login-dialog screen read + send-keys + Enter.
+    expect(spawnCalls.length).toBe(5);
   });
 
   test("failed delivery leaves the message enqueued (no loss)", async () => {

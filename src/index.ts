@@ -425,6 +425,13 @@ const COMMAND_HELP: Record<string, string> = {
     "  Register a repo. Defaults to the current working directory.\n" +
     "  The name defaults to the folder's name. Repo names are unique (ignoring\n" +
     "  case), so give another name when that one is already registered.",
+  "add-repo":
+    "Usage: ib add-repo <git-url> [subfolder]\n" +
+    "  Clone an HTTPS or SSH repo under repos.cloneRoot (default: ~/Developer)\n" +
+    "  and register it. The optional subfolder is relative to that root.\n" +
+    "  The URL's final folder name, minus .git, names the checkout and registry\n" +
+    "  entry. It must be a valid repo name (1-64 letters, digits, hyphens or underscores).\n" +
+    "  For private repos, configure a Git credential helper or SSH key before cloning.",
   remove:
     "Usage: ib remove <path|name>\n" +
     "  Unregister a previously added repo by absolute path or display name.",
@@ -964,6 +971,7 @@ function printUsage(): void {
   console.log("");
   console.log("Registry:");
   console.log("  add [path] [name]   Register a repo (default: cwd; name: the folder's)");
+  console.log("  add-repo <git-url> [subfolder]  Clone under repos.cloneRoot and register the repo");
   console.log("  remove <path>       Unregister a repo");
   console.log("  list, ls            List repos and their agents (--manager <id>, --json)");
   console.log("  list-repos, repos   List registered repos and their notes, no agents (--json, --md)");
@@ -1158,6 +1166,21 @@ export async function main() {
       const result = await addRepo(target, name);
       console.log(result.message);
       process.exit(result.ok ? 0 : 1);
+      break;
+    }
+    case "add-repo": {
+      const [, url, subfolder] = args;
+      if (!url || args.length > 3 || args.slice(1).some(arg => arg.startsWith("-"))) {
+        console.error(COMMAND_HELP["add-repo"]);
+        process.exit(1);
+      }
+      const { addRepoFromUrl } = await import("./clone-repo");
+      const result = await addRepoFromUrl(url, subfolder);
+      if (!result.ok) {
+        console.error(result.message);
+        process.exit(1);
+      }
+      console.log(result.message);
       break;
     }
     case "remove": {

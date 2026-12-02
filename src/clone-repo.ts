@@ -9,7 +9,7 @@
  */
 
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "path";
-import { mkdir, realpath, stat } from "fs/promises";
+import { lstat, mkdir, realpath, stat } from "fs/promises";
 import { isIPv6 } from "node:net";
 import { SpawnContext } from "./types";
 import { readConfig } from "./config";
@@ -280,6 +280,24 @@ export interface CloneRepoResult {
   path?: string;
 }
 
+/** Clone a URL under the configured root, using its folder name for registration just like ib add. */
+export async function addRepoFromUrl(url: string, subfolder?: string): Promise<CloneRepoResult> {
+  // A pasted URL may contain credentials. Print the broken rule without echoing the input.
+  const checked = brokenRule(url);
+  if (typeof checked === "string") return { ok: false, message: `Will not clone: ${checked}` };
+  if (url.startsWith("https://") && /[?#]/.test(url)) {
+    return { ok: false, message: "Use an HTTPS clone URL without a query string or fragment" };
+  }
+  const name = basename(checked.parts.path).replace(/\.git$/, "");
+  if (!isSafeCloneRelPath(name)) return { ok: false, message: "The URL must end in a repo folder name" };
+  const parent = subfolder?.replace(/\/+$/, "");
+  if (parent !== undefined && !isSafeCloneRelPath(parent)) {
+    return { ok: false, message: `Use a relative subfolder inside repos.cloneRoot without empty, ., .., .git or ${RUNTIME_DIR_NAME} segments` };
+  }
+  const root = await resolveCloneRoot();
+  return cloneInto(url, join(root, parent ?? "", name), name, root, "refuse");
+}
+
 /**
  * Clone `url` into `dest` and register it as `registryName`.
  *
@@ -311,20 +329,28 @@ export async function cloneRepo({ url, dest, registryName, cloneRoot }: {
   const checked = checkCloneUrl(url);
   if ("refusal" in checked) return { ok: false, message: checked.refusal };
   if (!dest.trim()) return { ok: false, message: "The destination folder is empty" };
-  const typed = expandHome(dest.trim());
+  return cloneInto(url, expandHome(dest.trim()), registryName, cloneRoot, "register-matching");
+}
+
+async function cloneInto(
+  url: string, typed: string, registryName: string, cloneRoot: string, existing: "refuse" | "register-matching",
+): Promise<CloneRepoResult> {
   const target = await onDiskSpelling(typed);
   const refusal = await cloneRootRefusal(typed, target, resolve(cloneRoot));
   if (refusal) return { ok: false, message: refusal };
 
   let entryError: string | null;
   try {
-    entryError = await checkNewRepoEntry(target, registryName, await readRegistryStrict(), CLONE_NAME_HINT);
+    const hint = existing === "refuse" ? "clone manually and use ib add <path> <name>" : CLONE_NAME_HINT;
+    entryError = await checkNewRepoEntry(target, registryName, await readRegistryStrict(), hint);
   } catch (err) {
     return { ok: false, message: (err as Error).message };
   }
   if (entryError) return { ok: false, message: entryError };
 
-  if (await stat(target).then(() => true, () => false)) {
+  const inspect = existing === "refuse" ? lstat : stat;
+  if (await inspect(target).then(() => true, () => false)) {
+    if (existing === "refuse") return { ok: false, message: `Destination already exists: ${target}` };
     if (!(await hasGitEntry(target))) {
       return { ok: false, message: `${target} already exists and is not a git repo — choose another folder` };
     }

@@ -70,7 +70,7 @@ Rules:
 
 ## Restricting a type to specific repos (`repos:`)
 
-A type can declare a `repos:` list to restrict which registered repos it may be spawned in. The value must be a non-empty YAML list of strings — each entry matches either the repo's basename or its registered nickname (see `ib add-repo --nickname`).
+A type can declare a `repos:` list to restrict which registered repos it may be spawned in. The value must be a non-empty YAML list of strings — each entry matches either the repo's basename or its registered nickname.
 
 Example — a type that can only run in `muse-ios` or `muse-mac`:
 

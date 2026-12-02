@@ -50,6 +50,10 @@ ib watch                    # open the dashboard
 
 Install both hook sets before you start. They are not installed for you. You can also install them from the dashboard with `h`; see [Hooks](#hooks).
 
+To clone and register a repo in one step, run `ib add-repo https://github.com/adamwulf/entr-222-pop-references html`. With the default settings, this creates `~/Developer/html/entr-222-pop-references`. Omit `html` to clone directly under `repos.cloneRoot`. HTTPS and SSH URLs are supported, including `git@host:owner/repo.git`.
+
+For private repos, configure a Git credential helper or SSH key before cloning. Git terminal prompts are disabled. Use a plain HTTPS clone URL without embedded credentials, a query string or a fragment. The folder name from the URL must be a valid registry name (1–64 letters, digits, hyphens or underscores). If the folder name collides with another repo's coordinator ID, clone manually into a differently named folder. For a different registry name, run `ib add <path> <name>` on the manual checkout.
+
 The spawn creates a worktree on branch `agent/<id>`, writes the prompt, and starts an interactive Claude Code session in a detached tmux session. From the dashboard (or the CLI) you can then:
 
 ```sh
@@ -260,7 +264,7 @@ Press `?` in the dashboard for this list.
 
 | Group | Commands |
 |---|---|
-| Repos | `add`, `remove`, `list`, `list-repos` (`repos`), `push`, `pull`, `notes show/set/clear` |
+| Repos | `add`, `add-repo <git-url> [subfolder]`, `remove`, `list`, `list-repos` (`repos`), `push`, `pull`, `notes show/set/clear` |
 | Spawning | `new-agent` (`new`), `list-types`, `show-type`, `init-types`, `list-models` |
 | Monitoring | `watch`, `agents` (`tree`), `look`, `status`, `diff`, `info`, `state`, `questions` |
 | Messaging | `send`, `ask`, `acknowledge`, `log` |
@@ -348,7 +352,7 @@ User-wide config lives in `~/.itsybitsy/config.json`, managed with `ib config li
 | `merge.pushAfterMerge` | `false` | After a merge into `main`/`master`, push it to every remote (as `ib push`); a failed push leaves the merge done and shows a red notice |
 | `notifications.sayOnQuestion` | `true` | Speak when an agent asks a question |
 | `tree.groupByParent` | `false` | Group repos under their parent directory |
-| `repos.cloneRoot` | `~/Developer` | Where the dashboard's `c` (Clone here) puts a repo only a peer has, mirroring the peer's folders under it |
+| `repos.cloneRoot` | `~/Developer` | Root directory for `ib add-repo` and the dashboard's `c` (Clone here), which mirrors the peer's folders under it |
 | `hooks.injectStatus` / `hooks.statusVisible` | `true` | Agents-status injection in the main session |
 | `channels.telegram.bot_token` | — | Telegram bridge |
 

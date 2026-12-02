@@ -8,7 +8,6 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { agentsDir } from "../runtime-names";
-import { IB_COORDINATOR_SESSION } from "../coordinator";
 import { makeAgent } from "../test-utils";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { PEER_CLOSE, PEER_MAX_REPLY_BYTES, PeerErrorReply, PeerProtocolError, requestAgentEsc, serveTrustedConnection } from "./peer-link";
@@ -44,9 +43,11 @@ function serve(options: { repos?: () => { name: string; path: string }[]; paired
   const paired = options.paired ?? new Set([ID_A]);
   const clock = createFakeClock();
   const logs: string[] = [];
+  const coordinatorEsc = mock(async () => true);
   const deps = {
     listRepos: mock(async () => (options.repos ?? (() => [{ name: "App", path: repo }]))()),
     sendTmuxEscape: mock<RemoteEscDeps["sendTmuxEscape"]>(async () => true),
+    prepareCoordinatorEscape: mock(async () => coordinatorEsc),
     notice: mock((_message: string) => {}),
   } satisfies RemoteEscDeps;
   const done = serveTrustedConnection(link.b, {
@@ -58,7 +59,7 @@ function serve(options: { repos?: () => { name: string; path: string }[]; paired
     log: (line) => logs.push(line),
   });
   const esc = (repoName: string, id: string) => requestAgentEsc(link.a, { repo: repoName, id }, clock.setTimer);
-  return { a: link.a, clock, logs, deps, paired, done, esc };
+  return { a: link.a, clock, logs, deps, paired, done, esc, coordinatorEsc };
 }
 
 async function rawRequest(conn: MemoryConnection, request: unknown): Promise<unknown> {
@@ -79,7 +80,8 @@ describe("agent-esc", () => {
     try {
       await requestAgentEsc(side.a, { id: "@system" }, side.clock.setTimer);
       expect(side.deps.listRepos).not.toHaveBeenCalled();
-      expect(side.deps.sendTmuxEscape.mock.calls).toEqual([[IB_COORDINATOR_SESSION]]);
+      expect(side.deps.sendTmuxEscape).not.toHaveBeenCalled();
+      expect(side.coordinatorEsc).toHaveBeenCalledTimes(1);
       expect(side.logs).toContain("Alice sent Esc to @system");
       expect(side.deps.notice.mock.calls).toEqual([["Alice sent Esc to @system"]]);
     } finally { await closed(side); }

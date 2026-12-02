@@ -2842,6 +2842,7 @@ describe("PeerService trusted ALPN", () => {
     await Bun.write(join(agentsDir(repo), "worker", "meta.json"), JSON.stringify(makeAgent({ id: "worker" }).meta));
     const notices: unknown[][] = [];
     const remoteEsc: RemoteEscDeps = {
+      prepareCoordinatorEscape: async () => { throw new Error("Unexpected coordinator Escape"); },
       listRepos: async () => [{ name: "App", path: repo }],
       sendTmuxEscape: mock<RemoteEscDeps["sendTmuxEscape"]>(async () => true),
       notice: (...args) => { notices.push(args); },

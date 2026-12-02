@@ -2271,19 +2271,19 @@ export class DashboardComponent implements Component {
   }
 
   private async withPendingPeerCommand<T>(
-    label: string, command: PendingCommand, run: (service: PeersDialogService) => Promise<T>,
+    label: string, command: PendingCommand, run: (service: PeersDialogService) => Promise<T>, key = label,
   ): Promise<T> {
     const service = this.peerService;
     if (!service) throw new Error(command.unavailable);
     if (service.remoteStartDenial !== null) throw new Error(command.denial(service.remoteStartDenial));
-    if (this.pendingLifecycle.has(label)) throw new Error(`A remote command is already pending for ${label}`);
-    this.pendingLifecycle.set(label, `${command.action} ${label}…`);
+    if (this.pendingLifecycle.has(key)) throw new Error(`A remote command is already pending for ${label}`);
+    this.pendingLifecycle.set(key, `${command.action} ${label}…`);
     this.invalidate();
     this.tui?.requestRender();
     try {
       return await run(service);
     } finally {
-      this.pendingLifecycle.delete(label);
+      this.pendingLifecycle.delete(key);
       this.invalidate();
       this.tui?.requestRender();
     }
@@ -2382,7 +2382,7 @@ export class DashboardComponent implements Component {
       unavailable: "Remote Esc is unavailable",
       denial: remoteSendDenial,
       action: "send-esc",
-    }, service => service.sendRemoteEsc(row.peerId, target));
+    }, service => service.sendRemoteEsc(row.peerId, target), row.kind === "remote-coordinator" ? peerEntryKey(row) : label);
   }
 
   /**

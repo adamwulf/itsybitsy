@@ -16874,6 +16874,21 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(sendKeys()).toHaveLength(1);
     });
 
+    test("pending Escapes to same-named peer coordinators are independent", async () => {
+      const { dashboard, service } = setup();
+      const first = Promise.withResolvers<void>();
+      service.sendRemoteEsc.mockImplementationOnce(() => first.promise).mockResolvedValueOnce(undefined);
+      const host = { kind: "remote-coordinator", peerName: "Laptop", state: "running", linkStatus: "connected", connectedAt: null, lastOkAt: null } as const;
+      const pending = dashboard.runRemoteEsc({ ...host, peerId: PEER_B });
+      try {
+        await dashboard.runRemoteEsc({ ...host, peerId: PEER_C });
+        expect(service.sendRemoteEsc.mock.calls).toEqual([[PEER_B, { id: "@system" }], [PEER_C, { id: "@system" }]]);
+      } finally {
+        first.resolve();
+        await pending;
+      }
+    });
+
     test("the peer coordinator dialog sends Escape to that peer’s @system session", async () => {
       const { dashboard, service } = setup();
       service.sendRemoteEsc.mockResolvedValueOnce(undefined);

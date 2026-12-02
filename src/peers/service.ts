@@ -116,7 +116,7 @@ import {
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { listRepos } from "../registry";
 import { PEER_ALPN, requestAgentDenials, requestAgentDiff, requestAgentProbe, requestAgentDiffText, requestAgentLog, requestAgentPrompt, requestAgentStatus, requestNewAgent, requestReassignCandidates, RightPaneReadSlots, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
-import { captureMarkedCoordinatorPane, sendTmuxEscape } from "../tmux-poller";
+import { captureMarkedCoordinatorPane, prepareCoordinatorEscape, sendTmuxEscape } from "../tmux-poller";
 import { classifyCoordinatorState, IB_COORDINATOR_SESSION } from "../coordinator";
 import { stripAnsi } from "../parse-state";
 import { writeRemoteAgents } from "./remote-agents";
@@ -265,7 +265,7 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
     },
     remoteQuestions: { listRepos, acknowledgeQuestion, notice },
     remotePermissions: { listRepos, effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, notice },
-    remoteEsc: { listRepos, sendTmuxEscape, notice },
+    remoteEsc: { listRepos, sendTmuxEscape, prepareCoordinatorEscape: () => prepareCoordinatorEscape(IB_COORDINATOR_SESSION, machine, log), notice },
     remoteSpawn: { listRepos, listSpawnableTypes: listSpawnableTypeNamesSync, newAgent, notice, attachments },
     readWatchLog: async () => ({ name: machine, version: IB_VERSION, files: await readWatchLogFiles() }),
     writeRemoteAgents,

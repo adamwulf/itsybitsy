@@ -1681,6 +1681,9 @@ describe("loadTailLog (WATCHDOG LOG / PROXY LOG)", () => {
     expect(readContent()).toBe(browsingWindow);
     expect(pane.render(300)).toEqual(firstPage);
 
+    const oldestOffset = pane.scrollOffset;
+    pane.scrollBy(SCROLL_STEP);
+    expect(pane.scrollOffset).toBe(oldestOffset);
     pane.scrollBy(-SCROLL_STEP);
     await loadTailLog(ctx, agent, mode);
     expect(readContent()).toBe(browsingWindow);

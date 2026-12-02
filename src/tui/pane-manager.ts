@@ -442,7 +442,7 @@ export class RightPaneComponent implements Component {
     this.scrollOffset = Math.max(0, this.scrollOffset + delta);
     if (isTailLogMode(this.mode)) {
       const loaded = this[TAIL_LOG_SLOTS[this.mode].windowKey];
-      if (loaded?.atTop || loaded?.oldest) {
+      if (loaded?.oldest) {
         const limit = Math.max(0, loaded.loadedLineCount - Math.max(1, this.displayHeight));
         this.scrollOffset = Math.min(this.scrollOffset, limit);
       }
@@ -1099,8 +1099,9 @@ export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: Ta
     if (!isCurrent()) return;
 
     const loaded = pane[slot.windowKey];
-    if ((!oldest || loaded?.atTop || loaded?.oldest) &&
+    if (loaded && (!oldest || loaded.atTop || loaded.oldest) &&
       logCacheCovers(loaded, reader.key, displayHeight, scrollOffset, bufferRows, currentFileSize)) {
+      if (oldest) loaded.oldest = true;
       return;
     }
 

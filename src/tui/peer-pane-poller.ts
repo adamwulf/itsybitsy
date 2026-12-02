@@ -1,4 +1,5 @@
-import { clampPaneLines, cleanRemoteText, PEER_MAX_PANE_LINES, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
+import { clampPaneLines, cleanRemoteText, PEER_MAX_PANE_LINES, PEER_NO_SYSTEM_COORDINATOR, PeerErrorReply, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
+import type { BeginningCaptureResult } from "../tmux-poller";
 
 /** A pane on a paired machine: a remote agent's or the peer's system coordinator. */
 export interface PeerPaneSource {
@@ -14,7 +15,7 @@ export interface PeerPanePollerEvents {
 }
 
 type Delivery = { kind: "output"; state: string; text: string | null } | { kind: "error"; message: string };
-type BeginningRead = { current: () => boolean; resolve: (text: string | null) => void };
+type BeginningRead = { current: () => boolean; resolve: (text: BeginningCaptureResult) => void };
 
 /**
  * Polls one remote pane over the peer link, the remote counterpart of
@@ -107,10 +108,10 @@ export class PeerPanePoller {
   }
 
   /** One read at the peer's existing line limit, sharing its normal read slot. */
-  captureBeginning(current: () => boolean): Promise<string | null> {
+  captureBeginning(current: () => boolean): Promise<BeginningCaptureResult> {
     if (!this.source || !current()) return Promise.resolve(null);
     this.beginning?.resolve(null);
-    const { promise, resolve } = Promise.withResolvers<string | null>();
+    const { promise, resolve } = Promise.withResolvers<BeginningCaptureResult>();
     this.beginning = { current, resolve };
     void this.poll(this.source);
     return promise;
@@ -138,8 +139,13 @@ export class PeerPanePoller {
       if (!current || this.refreshPending) return;
       this.deliver({ kind: "output", state: pane.state, text: pane.text }, () => this.events.onOutput(pane));
     } catch (err) {
-      beginning?.resolve(null);
-      if (source !== this.source || (beginning ? !beginning.current() : this.refreshPending)) return;
+      if (source !== this.source || (beginning ? !beginning.current() : this.refreshPending)) {
+        beginning?.resolve(null);
+        return;
+      }
+      const coordinatorMissing = source.target.op === "coordinator-pane" && err instanceof PeerErrorReply
+        && err.message === PEER_NO_SYSTEM_COORDINATOR;
+      beginning?.resolve(coordinatorMissing ? null : undefined);
       const message = cleanRemoteText(err instanceof Error ? err.message : String(err)) || "Pane read failed";
       this.deliver({ kind: "error", message }, () => this.events.onError(message));
     } finally {

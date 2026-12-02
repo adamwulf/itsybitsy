@@ -3,7 +3,7 @@ import { RemotePane } from "./remote-pane";
 import { PeerPanePoller } from "./peer-pane-poller";
 import { createFakeClock, createMemoryLink } from "../peers/test-pair-transport";
 import { stripAnsi } from "../parse-state";
-import { requestPane, serveTrustedConnection, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
+import { PEER_NO_SYSTEM_COORDINATOR, PeerErrorReply, requestPane, serveTrustedConnection, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
 import { waitFor } from "../test-utils";
 import { remoteStateColor } from "./agent-tree";
 import { remoteTerminalSessionFor } from "../peers/terminal-window";
@@ -363,6 +363,48 @@ test.each(["live", "history"] as const)("a missing session in the %s reply clear
   }
   expect(pane.captureView.hasHistory).toBe(false);
   expect(screen()).toContain("No active tmux session");
+  select(null);
+});
+
+test("a peer history timeout replays queued down input from the rendered capture boundary", async () => {
+  const text = Array.from({ length: 100 }, (_, i) => `line ${i + 1}`).join("\n");
+  const fetch = mock(async (): Promise<PeerPane> => ({ state: "running", text }));
+  const { pane, poller, select } = remotePane(fetch);
+  select({ peerId: "A", target: { op: "agent-pane", repo: "app", id: "worker" } });
+  await Promise.resolve();
+  pane.scroll(500);
+  expect(pane.render(40, 10)[0]).toBe("line 1");
+
+  const reply = Promise.withResolvers<PeerPane>();
+  fetch.mockImplementationOnce(() => reply.promise);
+  const jump = pane.captureView.jumpToBeginning(current => poller.captureBeginning(current), () => true);
+  pane.scroll(-10);
+  reply.reject(new Error("Peer pane read timed out"));
+
+  expect(await jump).toBe(true);
+  expect(pane.captureView.scrollBack).toBe(81);
+  const rows = pane.render(40, 10).map(stripAnsi);
+  expect(rows[0]).toBe("line 12");
+  expect(rows.at(-1)).toBe("Peer pane read timed out");
+  select(null);
+});
+
+test("a missing peer coordinator discards scroll input queued for its history read", async () => {
+  const fetch = mock(async (): Promise<PeerPane> => ({ state: "running", text: "previous coordinator output" }));
+  const { pane, poller, select } = remotePane(fetch);
+  select({ peerId: "A", target: { op: "coordinator-pane" } });
+  await Promise.resolve();
+  pane.render(40, 10);
+
+  const reply = Promise.withResolvers<PeerPane>();
+  fetch.mockImplementationOnce(() => reply.promise);
+  const jump = pane.captureView.jumpToBeginning(current => poller.captureBeginning(current), () => true);
+  pane.scroll(10);
+  reply.reject(new PeerErrorReply(PEER_NO_SYSTEM_COORDINATOR));
+
+  expect(await jump).toBe(false);
+  expect(pane.captureView.scrollBack).toBe(0);
+  expect(stripAnsi(pane.render(40, 10).at(-1)!)).toBe(PEER_NO_SYSTEM_COORDINATOR);
   select(null);
 });
 

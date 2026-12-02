@@ -161,6 +161,39 @@ test.each([
   expect(v.hasHistory).toBe(hasHistory);
 });
 
+test("a failed beginning read replays queued movement against the current capture", async () => {
+  const v = view(numbered(100));
+  const geometry = { width: 30, height: 10, trimChrome: false };
+  expect(v.renderBody(geometry).lines[0]).toBe("line 91");
+
+  const reply = Promise.withResolvers<undefined>();
+  const jump = v.jumpToBeginning(() => reply.promise, () => true);
+  v.scrollBy(10);
+  reply.resolve(undefined);
+  expect(await jump).toBe(true);
+  expect(v.renderBody(geometry).lines[0]).toBe("line 82");
+  expect(v.hasHistory).toBe(false);
+});
+
+test.each(["hidden", "missing", "tail"] as const)("a failed beginning read discards queued movement once the capture is %s", async canceledBy => {
+  const v = view(numbered(100));
+  const geometry = { width: 30, height: 10, trimChrome: false };
+  let visible = true;
+  const reply = Promise.withResolvers<undefined>();
+  const jump = v.jumpToBeginning(() => reply.promise, () => visible);
+  v.scrollBy(10);
+  if (canceledBy === "hidden") visible = false;
+  if (canceledBy === "missing") {
+    v.raw = null;
+    v.raw = numbered(100);
+  }
+  if (canceledBy === "tail") v.scrollBack = 0;
+
+  reply.resolve(undefined);
+  expect(await jump).toBe(false);
+  expect(v.renderBody(geometry).lines[0]).toBe("line 91");
+});
+
 test("history keeps its transcript while the status lines and their count come from the live capture", async () => {
   const v = view(claudeCapture);
   const history = claudeCapture.replace("reply", "historical reply").replace("status bar", "historical status");

@@ -15,6 +15,7 @@
 import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import { isCodexBackedCli, type AgentCli } from "../agent-cli";
 import { closeOsc8 } from "../hyperlinks";
+import type { BeginningCaptureResult } from "../tmux-poller";
 import { BOLD, DIM, RED, RESET } from "./colors";
 import { computeChromeSlice, padLines, WordWrapCache, type ChromeSlice } from "./wrap";
 
@@ -30,7 +31,7 @@ export function captureBudget(height: number, scrollBack: number): number {
 
 interface BeginningScroll {
   /** Ordinary scroll inputs received while waiting for the oldest rows. */
-  deltas: number[];
+  deltas: { lines: number; keepRequestedOffset: boolean }[];
 }
 
 export interface CaptureBodyOptions {
@@ -113,7 +114,7 @@ export class CaptureView {
     // Resolve these inputs together against the actual wrapped history.
     const beginning = this.pendingJump ?? this.beginning;
     if (beginning) {
-      beginning.deltas.push(lines);
+      beginning.deltas.push({ lines, keepRequestedOffset });
       return;
     }
 
@@ -143,7 +144,8 @@ export class CaptureView {
     delete this.chromeCache.history;
   }
 
-  async jumpToBeginning(read: (current: () => boolean) => Promise<string | null>, visible: () => boolean): Promise<boolean> {
+  /** Report whether the reply applied history or replayed input on the current capture. */
+  async jumpToBeginning(read: (current: () => boolean) => Promise<BeginningCaptureResult>, visible: () => boolean): Promise<boolean> {
     if (this.pendingJump !== null || this.liveRaw === null) return false;
     const jump: BeginningScroll = { deltas: [] };
     this.pendingJump = jump;
@@ -151,6 +153,12 @@ export class CaptureView {
     try {
       const raw = await read(current);
       if (raw === null || !current()) return false;
+      if (raw === undefined) {
+        if (!this.raw || jump.deltas.length === 0) return false;
+        this.cancelJump();
+        for (const { lines, keepRequestedOffset } of jump.deltas) this.scrollBy(lines, keepRequestedOffset);
+        return true;
+      }
       this.history = raw;
       this.beginning = jump;
       return true;
@@ -235,7 +243,7 @@ export class CaptureView {
     const maxOffset = length <= room ? 0 : length - room + Number(hasIndicator);
     const offset = typeof scrollBack === "number"
       ? Math.min(scrollBack, maxOffset)
-      : scrollBack.deltas.reduce((from, delta) => clampScrollBack(from + delta, maxOffset), maxOffset);
+      : scrollBack.deltas.reduce((from, { lines }) => clampScrollBack(from + lines, maxOffset), maxOffset);
     const showIndicator = offset > 0 && (hasIndicator || room <= 0);
     const shown = showIndicator ? room - 1 : room;
     const end = length - offset;

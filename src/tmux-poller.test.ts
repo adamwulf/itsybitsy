@@ -520,6 +520,25 @@ describe("TmuxPoller", () => {
     expect(output).toEqual([""]);
   });
 
+  test.each(["current", "stopped"] as const)("a tmux edge timeout reports failure only while %s", async state => {
+    const reply = Promise.withResolvers<number>();
+    const errors: string[] = [];
+    spawnCtx.set(cmd => ({
+      stdout: emptyStream(),
+      stderr: emptyStream(),
+      exited: cmd[cmd.indexOf("-S") + 1] === "-" ? reply.promise : Promise.resolve(0),
+    }));
+    poller = new TmuxPoller({ onOutput() {}, onError: error => errors.push(error.message) });
+    poller.start();
+    poller.setAgent("test-session");
+    const jump = poller.captureBeginning(() => true);
+    if (state === "stopped") poller.stop();
+    reply.reject(new Error("Agent capture timed out"));
+
+    expect(await jump).toBe(state === "current" ? undefined : null);
+    expect(errors).toEqual(state === "current" ? ["Agent capture timed out"] : []);
+  });
+
   test("setAgent(null) pauses polling — no output emitted", async () => {
     let captureCalls = 0;
     spawnCtx.set((cmd: string[], _opts?: any) => {

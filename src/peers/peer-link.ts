@@ -241,6 +241,7 @@ export interface PeerSnapshot {
 export type PeerPaneTarget = { op: "coordinator-pane" } | { op: "agent-pane"; repo: string; id: string };
 
 export const PEER_MAX_PANE_LINES = 5_000;
+export const PEER_NO_SYSTEM_COORDINATOR = "No system coordinator";
 
 export function clampPaneLines(lines: number): number {
   return Math.min(PEER_MAX_PANE_LINES, Math.max(200, Math.trunc(lines)));
@@ -2099,7 +2100,7 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     answer: async (request, { deps }) => {
       const lines = paneLines(request, 200);
       const pane = await deps.captureCoordinator?.(lines);
-      if (!pane) throw new Error("No system coordinator");
+      if (!pane) throw new Error(PEER_NO_SYSTEM_COORDINATOR);
       return encodePane("coordinator-pane", pane);
     },
     errorReason: cleanRemoteText,

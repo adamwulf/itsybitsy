@@ -28,6 +28,9 @@ export interface TmuxPollerEvents {
   onError?: (error: Error) => void;
 }
 
+/** Capture text, null for an unavailable or stale target, or undefined for a failed read. */
+export type BeginningCaptureResult = string | null | undefined;
+
 export type TmuxCaptureResult =
   | { status: "ok"; output: string }
   | { status: "error"; error: string; exitCode: number | null };
@@ -308,7 +311,7 @@ export class TmuxPoller {
   }
 
   /** A one-time read of retained tmux history, independent of the live tail. */
-  async captureBeginning(current: () => boolean): Promise<string | null> {
+  async captureBeginning(current: () => boolean): Promise<BeginningCaptureResult> {
     if (!this.running || !this.tmuxSession || !current()) return null;
     const target = tmuxSessionTarget(this.tmuxSession);
     const generation = this.generation;
@@ -326,8 +329,9 @@ export class TmuxPoller {
       }
       return linkifyMessageUrls(keepAllowedLinks(expandTabs(capture.text)));
     } catch (err) {
-      if (generation === this.generation && current()) this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
-      return null;
+      if (generation !== this.generation || !current()) return null;
+      this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+      return undefined;
     }
   }
 

@@ -186,9 +186,15 @@ export class SystemDashboardComponent implements Component {
   }
 
   scrollDown(amount = 1) {
-    const rows = buildDashboardRows(this.flatList);
-    const maxOffset = Math.max(0, rows.length - this.displayHeight + 2); // +2 for header + separator
-    this.scrollOffset = Math.min(maxOffset, this.scrollOffset + amount);
+    this.scrollOffset = Math.min(this.maxOffset(), this.scrollOffset + amount);
+  }
+
+  jumpToEdge(up: boolean) {
+    this.scrollOffset = up ? 0 : this.maxOffset();
+  }
+
+  private maxOffset(rowCount = buildDashboardRows(this.flatList).length) {
+    return Math.max(0, rowCount - Math.max(1, this.displayHeight - 2));
   }
 
   render(width: number): string[] {
@@ -202,7 +208,7 @@ export class SystemDashboardComponent implements Component {
 
     // Content rows with scrolling
     const contentHeight = Math.max(1, this.displayHeight - 2); // minus header + separator
-    const maxOffset = Math.max(0, rows.length - contentHeight);
+    const maxOffset = this.maxOffset(rows.length);
     if (this.scrollOffset > maxOffset) {
       this.scrollOffset = maxOffset;
     }

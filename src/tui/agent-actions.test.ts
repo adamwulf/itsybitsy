@@ -1290,6 +1290,8 @@ describe("handleHelp", () => {
       header("Scroll"),
       row(";", "scroll up"),
       row("l", "scroll down"),
+      row("Shift+; (:)", "jump to scroll start"),
+      row("Shift+L", "jump to scroll end"),
       "",
       header("Actions"),
       row("s", "send message"),

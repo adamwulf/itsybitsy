@@ -2565,6 +2565,21 @@ export class DashboardComponent implements Component {
     return this.refuseAction(resolveKeyAction(this, key));
   }
 
+  jumpScrollToEdge(up: boolean): void {
+    if (this.teamChannelVisible) {
+      this.channelPane.jumpToEdge(up);
+      this.teamLogPane.jumpToEdge(up);
+    } else if (!this.expandedAgentsTreeVisible) {
+      void this.jumpCaptureToEdge(up);
+      if (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected) {
+        if (this.coordinatorViewMode === "DASHBOARD") this.systemDashboard.jumpToEdge(up);
+      } else if (!this.remoteSelection || this.remoteSelection.kind === "remote-agent") {
+        void this.jumpRightPaneToEdge(up);
+      }
+    }
+    this.tui?.requestRender();
+  }
+
   scrollOutput(up: boolean): void {
     // A remote agent's full-width modes hide its capture: scroll the right pane, as for a local agent.
     if (remoteMessageTarget(this.remoteSelection) && !this.remoteFullWidthVisible) {

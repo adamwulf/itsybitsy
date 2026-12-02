@@ -17390,6 +17390,8 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "setup: Peers tab — I",
       "scroll up — ;",
       "scroll down — l",
+      "jump to scroll start — :",
+      "jump to scroll end — L",
     ]);
   });
 });

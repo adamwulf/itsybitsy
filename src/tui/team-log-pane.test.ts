@@ -114,13 +114,16 @@ describe("TeamLogPaneComponent", () => {
     expect(atBottom).toContain("event-9");
     expect(atBottom).not.toContain("event-0");
 
-    // 10 lines, displayHeight 4, scrollBack reserves 1 row for the indicator
-    // → max scrollBack = 6 → visible window is lines[1..4) (event-1..event-3).
+    // The scroll indicator leaves three rows for events.
     pane.scrollUp(6);
     const scrolled = pane.render(80).map(stripAnsi).join("\n");
     expect(scrolled).toContain("event-1");
     expect(scrolled).not.toContain("event-9");
     expect(scrolled).toContain("lines below");
+    pane.jumpToEdge(true);
+    expect(stripAnsi(pane.render(80)[0]!)).toContain("event-0");
+    pane.jumpToEdge(false);
+    expect(pane.render(80).map(stripAnsi).join("\n")).toBe(atBottom);
   });
 
   test("timestamp prefix is dimmed in the rendered output", async () => {

@@ -173,6 +173,7 @@ export class ChannelPaneComponent implements Component {
 
   /** Lines scrolled back from the bottom. 0 = following the newest message. */
   scrollBack = 0;
+  private maxScrollBack = 0;
 
   /** Available display height, set by the dashboard before each render. */
   displayHeight = 20;
@@ -183,6 +184,7 @@ export class ChannelPaneComponent implements Component {
   resetForTeam(): void {
     this.messages = [];
     this.scrollBack = 0;
+    this.maxScrollBack = 0;
   }
 
   scrollUp(amount = 1): void {
@@ -191,6 +193,10 @@ export class ChannelPaneComponent implements Component {
 
   scrollDown(amount = 1): void {
     this.scrollBack = Math.max(0, this.scrollBack - amount);
+  }
+
+  jumpToEdge(up: boolean): void {
+    this.scrollBack = up ? this.maxScrollBack : 0;
   }
 
   /**
@@ -269,10 +275,9 @@ export class ChannelPaneComponent implements Component {
     }
 
     // Clamp scrollBack to the valid range (mirrors TmuxPaneComponent).
-    const maxScrollBack = Math.max(0, wrapped.length - this.displayHeight);
-    if (this.scrollBack > maxScrollBack) {
-      this.scrollBack = maxScrollBack;
-    }
+    // A scrolled window spends its last row on the indicator.
+    this.maxScrollBack = wrapped.length > this.displayHeight ? wrapped.length - this.displayHeight + 1 : 0;
+    this.scrollBack = Math.min(this.scrollBack, this.maxScrollBack);
 
     // Slice the visible window from the bottom (scroll-back-from-end), reserving
     // one row for the scroll indicator when scrolled back — identical to the

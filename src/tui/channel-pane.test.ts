@@ -138,15 +138,16 @@ describe("ChannelPaneComponent", () => {
     expect(atBottom).toContain("msg-9");
     expect(atBottom).not.toContain("msg-0");
 
-    // Scroll back to the maximum: the oldest line comes fully into view and the
-    // newest has scrolled off the bottom. With 10 messages each separated by a
-    // blank line (19 wrapped lines) and displayHeight 4, the max scrollBack
-    // (15) brings the oldest messages into view alongside the scroll indicator.
+    // Ten messages and their blank separators occupy 19 display rows.
     pane.scrollUp(15);
     const scrolled = pane.render(80).map(stripAnsi).join("\n");
     expect(scrolled).toContain("msg-1");
     expect(scrolled).not.toContain("msg-9");
     expect(scrolled).toContain("lines below"); // scroll indicator present
+    pane.jumpToEdge(true);
+    expect(stripAnsi(pane.render(80)[0]!)).toContain("msg-0");
+    pane.jumpToEdge(false);
+    expect(pane.render(80).map(stripAnsi).join("\n")).toBe(atBottom);
   });
 
   test("render pads to displayHeight for vertical alignment", async () => {

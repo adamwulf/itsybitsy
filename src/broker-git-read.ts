@@ -273,7 +273,7 @@ export async function brokerGitInspection(agent: Agent, request: GitInspection, 
       if (request.op === "diff") {
         const env = { ...inspectionGitEnv(gitDir, git), GIT_COMMON_DIR: common, GIT_INDEX_FILE: "/dev/null" };
         return runBoundedGitRead({ maxBytes: MAX_GIT_BYTES, deadlineMs: GIT_DEADLINE_MS },
-          (cmd, opts) => diffStatusSpawnCtx.runner(cmd, { ...opts, cwd: stableWorktree }), lifetime,
+          (cmd, opts) => diffStatusSpawnCtx.runner(cmd, { ...opts, stdout: "pipe", stderr: "pipe", cwd: stableWorktree }), lifetime,
           () => new Error("Git inspection timed out"), runner => diffAgent(agent, {
             builtinDiff: true, stat: request.stat, run: cmd => {
               const args = cmd.slice(3);

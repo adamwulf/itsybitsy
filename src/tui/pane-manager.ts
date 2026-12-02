@@ -81,6 +81,10 @@ export function isTailLogMode(mode: PaneMode): mode is TailLogMode {
   return Object.hasOwn(TAIL_LOG_SLOTS, mode);
 }
 
+function wrapsPaneLines(mode: PaneMode): boolean {
+  return isTailLogMode(mode) || mode === "INITIAL PROMPT" || mode === "QUESTIONS" || mode === "ERRORS";
+}
+
 /** The window a tail-log load asks for, with an optional request for the oldest rows. */
 export interface PaneWindowRequest {
   rows: number;
@@ -380,10 +384,10 @@ export class RightPaneComponent implements Component {
    */
   readonly tailLogFailures = new Set<TailLogMode>();
   readonly tailLogLoads = new Map<TailLogMode, Promise<void>>();
-  private pendingOldestJump: { movement: number } | null = null;
+  private pendingLogJump: { oldest: boolean; movement: number } | null = null;
   private browsingLocalLog = false;
-  /** Keep the wrap ending visible after a jump to the newest log rows. */
-  private showNewestLogRows = false;
+  /** Keep the final physical row visible after a jump to the end of wrapped content. */
+  private showWrappedEnd = false;
 
   /** Clear every tail-log mode's content, cached window, loading flag and failure (agent selection changed). */
   resetTailLogs(): void {
@@ -394,9 +398,9 @@ export class RightPaneComponent implements Component {
     }
     this.tailLogFailures.clear();
     this.tailLogLoads.clear();
-    this.pendingOldestJump = null;
+    this.pendingLogJump = null;
     this.browsingLocalLog = false;
-    this.showNewestLogRows = false;
+    this.showWrappedEnd = false;
   }
 
   /** Drop a tail-log mode's cached window when a different viewport may need more rows. */
@@ -420,22 +424,31 @@ export class RightPaneComponent implements Component {
   invalidate(): void {}
 
   setMode(mode: PaneMode) {
-    this.pendingOldestJump = null;
+    this.pendingLogJump = null;
     this.browsingLocalLog = false;
-    this.showNewestLogRows = false;
+    this.showWrappedEnd = false;
     this.mode = mode;
     this.scrollOffset = 0;
     this.updateContent();
   }
 
   scrollBy(delta: number): void {
-    if (this.pendingOldestJump) {
+    if (this.pendingLogJump?.oldest) {
       // Record the step even when the provisional window has no rows to scroll.
-      this.pendingOldestJump.movement = Math.min(0, this.pendingOldestJump.movement + delta);
+      this.pendingLogJump.movement = Math.min(0, this.pendingLogJump.movement + delta);
+    } else if (delta > 0) {
+      this.pendingLogJump = null;
     }
     this.scrollOffset = Math.max(0, this.scrollOffset + delta);
+    if (isTailLogMode(this.mode)) {
+      const loaded = this[TAIL_LOG_SLOTS[this.mode].windowKey];
+      if (loaded?.atTop || loaded?.oldest) {
+        const limit = Math.max(0, loaded.loadedLineCount - Math.max(1, this.displayHeight));
+        this.scrollOffset = Math.min(this.scrollOffset, limit);
+      }
+    }
     if (this.scrollOffset === 0) this.browsingLocalLog = false;
-    if (delta > 0) this.showNewestLogRows = false;
+    if (TOP_ANCHORED_MODES.has(this.mode) ? delta < 0 : delta > 0) this.showWrappedEnd = false;
   }
 
   holdsLocalLogWindow(mode: TailLogMode): boolean {
@@ -444,32 +457,36 @@ export class RightPaneComponent implements Component {
 
   /** Move to the same offset limit as repeated presses of the scroll key. */
   async jumpToEdge(ctx: PaneCtx, up: boolean, width: number): Promise<void> {
-    this.pendingOldestJump = null;
+    this.pendingLogJump = null;
     this.browsingLocalLog = false;
     const mode = this.mode;
     this.updateContent();
-    this.showNewestLogRows = !up && isTailLogMode(mode);
+    this.showWrappedEnd = wrapsPaneLines(mode) && up === TOP_ANCHORED_MODES.has(mode);
     this.scrollOffset = up ? this.maxScrollOffset(width) : 0;
     ctx.tui?.requestRender();
 
     if (!isTailLogMode(mode)) return;
     const reader = selectedPaneReader(ctx);
     if (!reader || reader.key !== ctx.currentAgentKey) return;
+
+    // Finish any outstanding read before checking the file size for this jump.
+    const jump = { oldest: up, movement: 0 };
+    this.pendingLogJump = jump;
+    const current = () => this.pendingLogJump === jump && this.mode === mode && ctx.currentAgentKey === reader.key;
+    let active = this.tailLogLoads.get(mode);
+    while (active && current()) {
+      await active;
+      active = this.tailLogLoads.get(mode);
+    }
+    if (!current()) return;
     if (!up) {
+      this.pendingLogJump = null;
       await loadTailLogFrom(ctx, reader, mode);
       return;
     }
-
-    // Finish any ordinary read already running before asking for the oldest rows.
-    const jump = { movement: 0 };
-    this.pendingOldestJump = jump;
-    const current = () => this.pendingOldestJump === jump && ctx.currentAgentKey === reader.key;
-    const active = this.tailLogLoads.get(mode);
-    if (active) await active;
-    if (!current()) return;
     await loadTailLogFrom(ctx, reader, mode, true);
     if (!current()) return;
-    this.pendingOldestJump = null;
+    this.pendingLogJump = null;
     this.scrollOffset = Math.max(0, this.maxScrollOffset(width) + jump.movement);
     // Keep the local snapshot stable while browsing it, even as the file grows.
     const loaded = this[TAIL_LOG_SLOTS[mode].windowKey];
@@ -787,15 +804,25 @@ export class RightPaneComponent implements Component {
     return this.denialsRowsCache.rows;
   }
 
-  private newestLogRows(visible: readonly string[], innerWidth: number): string[] {
+  private wrappedRows(page: string[], innerWidth: number): string[] {
+    const questions = this.mode === "QUESTIONS";
+    const fromEnd = this.showWrappedEnd;
     const rows: string[] = [];
-    for (let i = visible.length - 1; i >= 0 && rows.length < this.displayHeight; i--) {
-      const wrapped = wordWrapLines(visible[i]!, innerWidth);
-      for (let j = wrapped.length - 1; j >= 0 && rows.length < this.displayHeight; j--) {
-        rows.push(closeOsc8(" " + truncateToWidth(wrapped[j]!, innerWidth, "")));
+    for (const line of fromEnd ? page.toReversed() : page) {
+      if (rows.length >= this.displayHeight) break;
+      // Questions retain character wrapping and a hanging indent. Other prose
+      // word-wraps to match the team log and center TMUX pane.
+      const wrapped = questions ? wrapLines(line, innerWidth - 2) : wordWrapLines(line, innerWidth);
+      const count = Math.min(wrapped.length, this.displayHeight - rows.length);
+      for (let i = 0; i < count; i++) {
+        const index = fromEnd ? wrapped.length - 1 - i : i;
+        const continuation = questions && index > 0;
+        const prefix = continuation ? "   " : " ";
+        const width = continuation ? innerWidth - 2 : innerWidth;
+        rows.push(closeOsc8(prefix + truncateToWidth(wrapped[index]!, width, "")));
       }
     }
-    return rows.reverse();
+    return fromEnd ? rows.reverse() : rows;
   }
 
   render(width: number): string[] {
@@ -819,54 +846,23 @@ export class RightPaneComponent implements Component {
       return visible;
     }
 
-    const lines: string[] = [];
+    const mode = this.mode;
     const innerWidth = width - 1;
     const available = Math.max(1, this.displayHeight);
     const maxOffset = Math.max(0, this.content.length - available);
-    // Check before clamping so an ordinary scroll exits the newest-edge view,
-    // even when a long entry fits in the viewport as one logical line.
-    if (this.scrollOffset > 0) this.showNewestLogRows = false;
+    const topAnchored = TOP_ANCHORED_MODES.has(mode);
+    if (topAnchored ? this.scrollOffset < maxOffset : this.scrollOffset > 0) this.showWrappedEnd = false;
     if (this.scrollOffset > maxOffset) { this.scrollOffset = maxOffset; }
     if (this.scrollOffset === 0) this.browsingLocalLog = false;
-    let start: number;
-    if (TOP_ANCHORED_MODES.has(this.mode)) {
-      start = this.scrollOffset;
-    } else {
-      start = Math.max(0, this.content.length - available - this.scrollOffset);
-    }
+    const start = topAnchored ? this.scrollOffset : Math.max(0, this.content.length - available - this.scrollOffset);
     const page = this.content.slice(start, start + available);
     // Large local snapshots keep raw rows. Colorize only the page being drawn.
-    const mode = this.mode;
     const visible = isTailLogMode(mode) && this.content === this[TAIL_LOG_SLOTS[mode].contentKey]
       ? colorizeLog(page)
       : page;
-    if (this.showNewestLogRows) {
-      lines.push(...this.newestLogRows(visible, innerWidth));
-    } else if (this.mode === "QUESTIONS" || isTailLogMode(this.mode) || this.mode === "INITIAL PROMPT" || this.mode === "ERRORS") {
-      for (const line of visible) {
-        if (lines.length >= this.displayHeight) break;
-        const isQ = this.mode === "QUESTIONS";
-        // QUESTIONS keeps character-wrap (wrapLines): it carries OSC8 hyperlink
-        // handling and a 3-space continuation indent (below). The tail-log
-        // modes (AGENT LOG / WATCHDOG LOG / PROXY LOG) / INITIAL PROMPT /
-        // ERRORS are agent prose — word-wrap them (break at spaces, hard-wrap
-        // only over-width tokens) so words aren't split mid-token, matching
-        // the team-log / center tmux pane.
-        const wrapped = isQ ? wrapLines(line, innerWidth - 2) : wordWrapLines(line, innerWidth);
-        for (let wi = 0; wi < wrapped.length; wi++) {
-          if (lines.length >= this.displayHeight) break;
-          if (isQ && wi > 0) {
-            lines.push(closeOsc8("   " + truncateToWidth(wrapped[wi]!, innerWidth - 2, "")));
-          } else {
-            lines.push(closeOsc8(" " + truncateToWidth(wrapped[wi]!, innerWidth, "")));
-          }
-        }
-      }
-    } else {
-      for (const line of visible) {
-        lines.push(closeOsc8(" " + truncateToWidth(line, innerWidth, "")));
-      }
-    }
+    const lines = wrapsPaneLines(mode)
+      ? this.wrappedRows(visible, innerWidth)
+      : visible.map(line => closeOsc8(" " + truncateToWidth(line, innerWidth, "")));
     while (lines.length < this.displayHeight) { lines.push(" "); }
     return lines;
   }

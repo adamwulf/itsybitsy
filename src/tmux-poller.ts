@@ -103,10 +103,16 @@ export async function captureMarkedCoordinatorPane(
 
 /** Look up the launch pane now. Revalidate its foreground in tmux when the paired caller sends Escape. */
 export async function prepareCoordinatorEscape(session: string, machine: string, log = logToWatchLog): Promise<() => Promise<boolean>> {
-  const send = await prepareMarkedPaneCommand(session, machine, "Escape",
-    id => `send-keys -t ${id} Escape ; display-message -p sent`, 5_000, log);
+  const send = await prepareMarkedPaneCommand(session, machine, "Escape", id => {
+    const sendKey = `send-keys -t ${id} Escape ; display-message -p sent`;
+    return `if-shell -F -t ${id} '#{pane_in_mode}' 'display-message -p in-mode' '${sendKey}'`;
+  }, 5_000, log);
   if (!send) throw new Error("No active coordinator session");
-  return async () => (await send()).trim() === "sent";
+  return async () => {
+    const result = (await send()).trim();
+    if (result === "in-mode") throw new Error("Exit tmux mode on the coordinator pane and retry");
+    return result === "sent";
+  };
 }
 
 async function prepareMarkedPaneCommand(

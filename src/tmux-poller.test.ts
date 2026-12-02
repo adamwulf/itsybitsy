@@ -1381,6 +1381,10 @@ test.skipIf(!Bun.which("tmux"))("coordinator capture checks the recorded identit
     await tmux("set-option", "-t", pane, "@ib-system-coordinator-command", await foreground());
     expect(await capture()).toContain("coordinator-output");
     const sendEscape = await prepareCoordinatorEscape(session, "Desk");
+    await tmux("copy-mode", "-t", pane);
+    await expect(sendEscape()).rejects.toThrow("Exit tmux mode on the coordinator pane and retry");
+    expect(await tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}")).toBe("1");
+    await tmux("send-keys", "-t", pane, "-X", "cancel");
     expect(await sendEscape()).toBe(true);
     await waitFor(async () => await foreground() === "bash");
     expect(await tmux("capture-pane", "-p", "-t", pane)).toMatch(/^\s*1b\s*$/m);

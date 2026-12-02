@@ -8626,10 +8626,7 @@ function gitDiffCmd(worktreePath: string, opts: DiffStatusOptions | undefined, .
   return ["git", "-C", worktreePath, "diff", ...(opts?.builtinDiff ? BUILTIN_DIFF_OPTIONS : []), ...args];
 }
 
-/**
- * Native diff implementation — replaces `ib diff <id>`.
- * Runs git merge-base HEAD main, then git diff <merge-base> in the agent worktree.
- */
+/** Compare the agent's committed branch tip with its merge base with the manager branch or main. */
 export async function diffAgent(agent: Agent, opts?: DiffStatusOptions & { stat?: boolean }): Promise<IbCommandResult> {
   const run = opts?.run ?? runDiffStatusGit;
   const worktreePath = runtimeNames.agentWorktree(agent.repoPath, agent.id);

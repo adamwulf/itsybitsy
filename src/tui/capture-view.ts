@@ -7,8 +7,8 @@
  * It holds the capture's raw text (tmux `-J` logical lines with allowed
  * links), the CLI whose input box is sliced off it, and the chrome-slice and
  * wrap caches. `body()` draws the scroll window with its `── ↓ N lines below
- * ──` indicator; `statusLines()` the CLI's status lines from below its input
- * box. Each pane keeps its own placeholder states. A remote pane can hold
+ * ──` indicator; `statusLines()` reads the current CLI status from the live
+ * tail. Each pane keeps its own placeholder states. A remote pane can hold
  * its requested offset until a larger capture arrives (SPEC §20.5).
  */
 
@@ -56,8 +56,8 @@ export interface CaptureBody {
 }
 
 export class CaptureView {
-  /** The capture, or null when none has arrived. */
-  private liveRaw: string | null = null;
+  /** Undefined before the first live reply, null when the session is unavailable. */
+  private liveRaw: string | null | undefined;
   /** Retain a large read while browsing it. Regular polls keep the live tail ready. */
   private history: string | null = null;
   private beginning = false;
@@ -74,10 +74,18 @@ export class CaptureView {
    * since a pinned-width separator wrapped to a narrow pane becomes many
    * separator rows (SPEC §13.8). Keyed on the raw text and the CLI.
    */
-  private chromeCache: { raw: string; cli: AgentCli; slice: ChromeSlice } | null = null;
+  private chromeCache: Partial<Record<"live" | "history", { raw: string; cli: AgentCli; slice: ChromeSlice }>> = {};
 
-  get raw(): string | null { return this.history ?? this.liveRaw; }
-  set raw(raw: string | null) { this.liveRaw = raw; }
+  get raw(): string | null { return this.history ?? this.liveRaw ?? null; }
+  set raw(raw: string | null) {
+    this.liveRaw = raw;
+    if (raw === null) {
+      this.scrollBack = 0;
+      this.maxOffset = 0;
+      this.wrapCache.reset();
+      delete this.chromeCache.live;
+    }
+  }
 
   get hasHistory(): boolean { return this.history !== null; }
 
@@ -97,9 +105,12 @@ export class CaptureView {
 
   scrollBy(lines: number): void {
     const offset = this.scrollBack;
+    // An edge reply can arrive between paints. Keep its maximum for any
+    // further scroll input before the new viewport is drawn.
+    if (this.beginning) this.maxOffset = offset;
     // On a remote pane, up can ask for a larger capture. Down starts from
     // what was actually drawn if the requested offset exceeded that capture.
-    const from = lines < 0 && !this.beginning ? Math.min(offset, this.maxOffset) : offset;
+    const from = lines < 0 ? Math.min(offset, this.maxOffset) : offset;
     this.scrollBack = Math.max(0, from + lines);
   }
 
@@ -116,11 +127,11 @@ export class CaptureView {
     this.history = null;
     this.beginning = false;
     this.wrapCache.reset();
-    this.chromeCache = null;
+    delete this.chromeCache.history;
   }
 
   async jumpToBeginning(read: (current: () => boolean) => Promise<string | null>, visible: () => boolean): Promise<boolean> {
-    if (this.jumpToken !== null) return false;
+    if (this.jumpToken !== null || this.liveRaw === null) return false;
     const token = {};
     this.jumpToken = token;
     const current = () => this.jumpToken === token && visible();
@@ -139,31 +150,33 @@ export class CaptureView {
     this.scrollBack = 0;
     this.maxOffset = 0;
     this.lastGeometry = null;
-    this.raw = raw;
+    this.liveRaw = raw ?? undefined;
     this.wrapCache.reset();
-    this.chromeCache = null;
+    this.chromeCache = {};
   }
 
-  /** The capture split at its CLI's input box. */
-  chromeSlice(): ChromeSlice {
-    const raw = this.raw ?? "";
-    const cached = this.chromeCache;
+  /** The live capture or history split at its own CLI input box. */
+  chromeSlice(source: "live" | "history" = "live"): ChromeSlice {
+    const raw = (source === "live" ? this.liveRaw : this.history) ?? "";
+    const cached = this.chromeCache[source];
     if (cached && cached.raw === raw && cached.cli === this.cli) return cached.slice;
     const slice = computeChromeSlice(raw, isCodexBackedCli(this.cli), this.cli === "agy");
-    this.chromeCache = { raw, cli: this.cli, slice };
+    this.chromeCache[source] = { raw, cli: this.cli, slice };
     return slice;
   }
 
   /** The CLI's status lines from below its input box, each truncated to `width`, never wrapped. */
   statusLines(width: number): string[] {
-    if (!this.raw) return [];
+    if (!this.liveRaw) return [];
     return this.chromeSlice().statusLines.map((line) => closeOsc8(truncateToWidth(line, width, "")));
   }
 
   /** The transcript (above the input box when `trimChrome`) word-wrapped to `width`. */
   wrapped(width: number, trimChrome: boolean): string[] {
-    if (this.raw === null) return [];
-    return this.wrapCache.get(trimChrome ? this.chromeSlice().transcriptRaw : this.raw, width);
+    const raw = this.raw;
+    if (raw === null) return [];
+    const transcript = trimChrome ? this.chromeSlice(this.hasHistory ? "history" : "live").transcriptRaw : raw;
+    return this.wrapCache.get(transcript, width);
   }
 
   /** Save the viewport even while a placeholder is drawn, for input before the next paint. */

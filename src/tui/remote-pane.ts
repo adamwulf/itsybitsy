@@ -65,8 +65,8 @@ export class RemotePane {
   }
 
   /**
-   * A reply for the selected pane: it replaces the capture and clears the
-   * error. A null `text` says the agent has no live session (SPEC §20.4).
+   * A reply for the selected pane updates the live capture and clears the
+   * error. A null `text` reports a missing session and drops browsed history.
    */
   setPane(pane: PeerPane): void {
     this.captureView.raw = pane.text;
@@ -103,7 +103,7 @@ export class RemotePane {
     }
     const geometry = { width, height, trimChrome: true, error: this.error };
     this.captureView.rememberGeometry(geometry);
-    if (!this.captureView.hasHistory && this.noSessionState !== null && this.agentId !== null) {
+    if (this.noSessionState !== null && this.agentId !== null) {
       // The local no-session panel, without the `Session:` line: the session
       // name stays on the agent's machine. The state is the peer's text, so
       // its color comes from the own-property lookup.

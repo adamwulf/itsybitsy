@@ -339,6 +339,33 @@ test("an agent with no live session shows the local no-session panel; a failed r
   select(null);
 });
 
+test.each(["live", "history"] as const)("a missing session in the %s reply clears the remote history snapshot", async source => {
+  let tick = () => {};
+  const fetch = mock(async (): Promise<PeerPane> => ({ state: "running", text: "live tail" }));
+  const { pane, poller, select } = remotePane(fetch, (_ms, poll) => { tick = poll; return () => {}; });
+  select({ peerId: "A", target: { op: "agent-pane", repo: "app", id: "worker" } });
+  await Promise.resolve();
+  const screen = () => pane.render(40, 6).map(stripAnsi);
+  expect(screen()[0]).toBe("live tail");
+
+  const jump = () => pane.captureView.jumpToBeginning(current => poller.captureBeginning(current), () => true);
+  const text = Array.from({ length: 20 }, (_, i) => `old row ${i}`).join("\n");
+  fetch.mockResolvedValueOnce({ state: "running", text });
+  expect(await jump()).toBe(true);
+  expect(screen()[0]).toBe("old row 0");
+
+  fetch.mockResolvedValueOnce({ state: "stopped", text: null });
+  if (source === "history") {
+    expect(await jump()).toBe(false);
+  } else {
+    tick();
+    await Promise.resolve();
+  }
+  expect(pane.captureView.hasHistory).toBe(false);
+  expect(screen()).toContain("No active tmux session");
+  select(null);
+});
+
 test("the no-session panel colors a peer's state by its own entry only", async () => {
   const { pane, select } = remotePane(async () => ({ state: "constructor", text: null }));
   select({ peerId: "A", target: { op: "agent-pane", repo: "app", id: "worker" } });

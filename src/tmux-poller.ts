@@ -312,10 +312,18 @@ export class TmuxPoller {
     if (!this.running || !this.tmuxSession || !current()) return null;
     const target = tmuxSessionTarget(this.tmuxSession);
     const generation = this.generation;
+    const sequence = ++this.pollSequence;
     try {
       const capture = await runCoordinatorCommand(["tmux", ...displayCaptureArgs(target, "beginning")],
         5_000, spawnCtx.runner, "Agent capture timed out");
-      if (generation !== this.generation || !current() || capture.code !== 0) return null;
+      if (generation !== this.generation || !current()) return null;
+      if (capture.code !== 0) {
+        if (sequence >= this.deliveredSequence && /^can't find session:/i.test(capture.error.trim())) {
+          this.deliveredSequence = sequence;
+          this.deliverMissing();
+        }
+        return null;
+      }
       return linkifyMessageUrls(keepAllowedLinks(expandTabs(capture.text)));
     } catch (err) {
       if (generation === this.generation && current()) this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
@@ -338,10 +346,7 @@ export class TmuxPoller {
       this.deliveredSequence = sequence;
 
       if (raw === null) {
-        // tmux session doesn't exist. Delivered once, like any unchanged output.
-        if (this.lastDelivered === "") return;
-        this.lastDelivered = "";
-        this.events.onOutput("", "");
+        this.deliverMissing();
         return;
       }
 
@@ -360,6 +365,12 @@ export class TmuxPoller {
       if (!current()) return;
       this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
     }
+  }
+
+  private deliverMissing(): void {
+    if (this.lastDelivered === "") return;
+    this.lastDelivered = "";
+    this.events.onOutput("", "");
   }
 }
 

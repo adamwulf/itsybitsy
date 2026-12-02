@@ -301,13 +301,13 @@ export class RightPaneComponent implements Component {
    */
   readonly repoCoordinatorView = new CaptureView();
 
-  /** Per-repo coordinator tmux output (raw) for REPO mode; null before the first poll */
+  /** The REPO pane's displayed capture, including the history snapshot while browsing. */
   get repoCoordinatorOutput(): string | null {
     return this.repoCoordinatorView.raw;
   }
 
   set repoCoordinatorOutput(raw: string | null) {
-    this.repoCoordinatorView.raw = raw;
+    this.repoCoordinatorView.raw = raw || null;
   }
   /**
    * Status lines (the coordinator's chrome below its input separator) surfaced

@@ -146,6 +146,34 @@ test("a history jump supports scrolling before repaint and keeps the newest live
   expect(v.renderBody(geometry).lines).toEqual(["new tail", "", ""]);
 });
 
+test("history keeps its transcript while the status lines and their count come from the live capture", async () => {
+  const v = view(claudeCapture);
+  const history = claudeCapture.replace("reply", "historical reply").replace("status bar", "historical status");
+  expect(await v.jumpToBeginning(async () => history, () => true)).toBe(true);
+  expect(v.wrapped(80, true)).toEqual(["historical reply"]);
+
+  v.raw = claudeCapture.replace("status bar", "current status\n  live detail");
+  expect(v.statusLines(80)).toEqual(["  ⏵⏵ current status", "  live detail"]);
+  expect(v.chromeSlice().statusLines).toHaveLength(2);
+  expect(v.wrapped(80, true)).toEqual(["historical reply"]);
+
+  v.raw = null;
+  expect(v.hasHistory).toBe(false);
+  expect(v.statusLines(80)).toEqual([]);
+  expect(v.wrapped(80, true)).toEqual([]);
+});
+
+test("a missing session cancels a history read already in flight", async () => {
+  const v = view("live tail");
+  const reply = Promise.withResolvers<string>();
+  const jump = v.jumpToBeginning(() => reply.promise, () => true);
+  v.raw = null;
+  v.raw = "new session tail";
+  reply.resolve("old session history");
+  expect(await jump).toBe(false);
+  expect(v.raw).toBe("new session tail");
+});
+
 describe("panels", () => {
   test("opened in terminal: id, session and the notice centered around the middle row", () => {
     const lines = rows(openedInTerminalPanel(30, 6, "worker", "ib-remote-x"));

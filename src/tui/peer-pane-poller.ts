@@ -130,10 +130,10 @@ export class PeerPanePoller {
     const lines = this.lines;
     try {
       const pane = await this.fetch(id, source.target, beginning ? PEER_MAX_PANE_LINES : lines);
-      const current = source === this.source;
+      const current = source === this.source && (!beginning || beginning.current());
       if (beginning) {
-        beginning.resolve(current && beginning.current() ? pane.text : null);
-        return;
+        beginning.resolve(current ? pane.text : null);
+        if (pane.text !== null) return;
       }
       if (!current || this.refreshPending) return;
       this.deliver({ kind: "output", state: pane.state, text: pane.text }, () => this.events.onOutput(pane));

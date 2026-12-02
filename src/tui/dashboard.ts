@@ -219,13 +219,13 @@ export class TmuxPaneComponent implements Component {
    */
   readonly captureView = new CaptureView();
 
-  /** The poller's last capture ("" for none or a missing session). */
+  /** The displayed capture, including the history snapshot while browsing. */
   get rawOutput(): string {
     return this.captureView.raw ?? "";
   }
 
   set rawOutput(raw: string) {
-    this.captureView.raw = raw;
+    this.captureView.raw = raw || null;
   }
 
   invalidate(): void {}

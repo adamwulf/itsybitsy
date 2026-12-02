@@ -8799,6 +8799,21 @@ describe("capture edge jumps", () => {
       await waitFor(() => screen().includes(tail));
       expect(screen()).not.toContain("lines below");
       expect(commands.at(-1)![commands.at(-1)!.indexOf("-S") + 1]).toBe("-200");
+
+      await dashboard.jumpCaptureToEdge(true);
+      expect(screen()).toContain("capture row 001");
+      let missingText = "No active tmux session";
+      if (target === "system coordinator") {
+        dashboard.coordinatorPane.rawOutput = "";
+        missingText = "Session stopped";
+      } else if (target === "repo coordinator") {
+        dashboard.rightPane.repoCoordinatorOutput = "";
+        missingText = "Coordinator stopped";
+      } else {
+        dashboard.tmuxPane.rawOutput = "";
+      }
+      expect(screen()).toContain(missingText);
+      expect(screen()).not.toContain("capture row 001");
     } finally {
       dashboard.stopPolling();
       tmuxPollerSpawnCtx.reset();
@@ -11353,12 +11368,16 @@ describe("Unified peer repos in the Agents tree", () => {
       await waitFor(() => screen().includes(tail));
       service.fetchPane.mockClear();
       await dashboard.jumpCaptureToEdge(true);
-      expect(screen()).toContain("peer row 001");
       expect(service.fetchPane.mock.calls).toEqual([[PEER_B, kind === "agent"
         ? { op: "agent-pane", repo: "itsybitsy", id: "worker-abc" } : { op: "coordinator-pane" }, 5_000]]);
+      // Two ordinary down inputs before the history reply's first repaint.
       dashboard.scrollOutput(false);
-      expect(screen()).toContain("peer row 011");
-      expect(screen()).not.toContain("peer row 001");
+      dashboard.scrollOutput(false);
+      expect(screen()).toContain("peer row 021");
+      expect(screen()).not.toContain("peer row 020");
+      dashboard.scrollOutput(true);
+      dashboard.scrollOutput(true);
+      expect(screen()).toContain("peer row 001");
       tail = "fresh peer tail";
       await dashboard.jumpCaptureToEdge(false);
       await waitFor(() => screen().includes(tail));

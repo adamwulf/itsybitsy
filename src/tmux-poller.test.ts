@@ -498,6 +498,28 @@ describe("TmuxPoller", () => {
     expect(stripped).toBe("line1\nline2\n");
   });
 
+  test("an edge read that finds the session missing supersedes an earlier live read", async () => {
+    const releaseLive = Promise.withResolvers<number>();
+    const output: string[] = [];
+    spawnCtx.set(cmd => {
+      if (cmd[cmd.indexOf("-S") + 1] === "-") {
+        return { stdout: emptyStream(), stderr: streamOf("can't find session: test-session\n"), exited: Promise.resolve(1) };
+      }
+      return { stdout: streamOf("stale live tail\n"), stderr: emptyStream(), exited: releaseLive.promise };
+    });
+    poller = new TmuxPoller({ onOutput(raw) { output.push(raw); } });
+    poller.start();
+    poller.setAgent("test-session");
+    try {
+      expect(await poller.captureBeginning(() => true)).toBeNull();
+      expect(output).toEqual([""]);
+    } finally {
+      releaseLive.resolve(0);
+    }
+    await giveASpuriousPollAChance();
+    expect(output).toEqual([""]);
+  });
+
   test("setAgent(null) pauses polling — no output emitted", async () => {
     let captureCalls = 0;
     spawnCtx.set((cmd: string[], _opts?: any) => {

@@ -4653,7 +4653,7 @@ export async function drainOutbox(
       if (session && isValidTmuxSession(session) && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
         const pane = await captureTmuxOutputResult(session, 0);
         if (pane.status === "error") {
-          return { ok: false, exitCode: 1, stdout: "", stderr: `Cannot inspect the Codex pane for ${agent.id}: ${pane.error}` };
+          return firstResult ?? { ok: false, exitCode: 1, stdout: "", stderr: `Cannot inspect the Codex pane for ${agent.id}: ${pane.error}` };
         }
         if (!pane.output.trim() || codexFolderTrustSelection(pane.output)) break;
       }

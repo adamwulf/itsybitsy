@@ -4272,10 +4272,22 @@ describe("runPerAgentWatchdog", () => {
           expect(await readOutbox(dir)).toHaveLength(1);
           expect(sent).toHaveLength(0);
         }
+        // A concurrent append causes the inline sender to recheck the pane.
+        // A failed recheck must preserve the result of the first delivery.
+        let captures = 0;
+        tmuxPollerSpawnCtx.set(() => {
+          if (++captures === 2) return makeSpawnResult(1, "", "capture failed");
+          return {
+            ...makeSpawnResult(0, "› Type a message"),
+            exited: enqueueOutbox(dir, { message: "next", fromAgent: "@watchdog", raw: true }).then(() => 0),
+          };
+        });
+        expect((await drainOutbox(agent, dir, { recheckQueue: true })).ok).toBe(true);
+        expect((await readOutbox(dir)).map(item => item.message)).toEqual(["next"]);
+        expect(sent.map(cmd => cmd.at(-1))).toEqual(["still queued", "Enter"]);
         tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, "› Type a message"));
         await drainOutbox(agent, dir);
         expect(await readOutbox(dir)).toHaveLength(0);
-        expect(sent.map(cmd => cmd.at(-1))).toEqual(["still queued", "Enter"]);
       } finally {
         tmuxPollerSpawnCtx.reset();
       }

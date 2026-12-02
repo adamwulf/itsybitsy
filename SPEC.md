@@ -3594,15 +3594,15 @@ Path policy remains frozen on resume: type edits take effect only after `ib sand
 
 ### 18.8 Watchdog (Codex side)
 
-`runPerAgentWatchdog` in `src/watchdog.ts` branches Claude-specific behaviors on `metadataCliOrClaude(meta.model)` (`src/agent-cli.ts`): `parseModel(meta.model).cli`, with an absent, bare or unparseable model treated as Claude. Three Claude-only behaviors are gated:
+`runPerAgentWatchdog` selects recovery and startup prompt handling using `metadataCliOrClaude(meta.model)`. An absent, bare or unparseable model uses the Claude behavior.
 
 - **`handleRateLimited`** — uses claude's `usage limit reached` / `/upgrade` UI strings and the claude-specific bare-Enter bypass. Skipped for codex agents.
 - **`handleApiError`** — uses claude's API error UI signature. Skipped for codex agents.
 - **Folder trust** — when a Codex or Fugu pane shows “Trust and continue” selected, the watchdog rechecks the visible menu and sends Enter. Codex persists trust for the displayed scope, which can be the main repository root. Queued messages wait until the folder menu closes. Tool permissions use the launch policy and hooks.
 
-Everything else stays CLI-agnostic:
+The providers share the following watchdog infrastructure.
 
-- Per-agent outbox delivery (`drainOutbox` + `runSessionExclusive` mutex).
+- Per-agent outbox delivery (`drainOutbox` + `runSessionExclusive` mutex). A blank or unreadable Codex pane also leaves messages queued for a later drain.
 - `fs.watch`-driven drain coalescing.
 - Idle/nudge timing (the nudge text itself is claude-tuned but is short and harmless on codex; refining it is part of the future watchdog Phase 6 work on the codex side).
 - Notifications (manager / spawner / coordinator routing through the `@`-sentinel namespace).
@@ -3640,8 +3640,8 @@ The launcher lookup binds the ID to its registered repo and launch cwd. It accep
 Per the mandated `AGENTS.md` Cross-Cutting Review Checklist:
 
 1. **General agent functionality** — **affected.** New spawn (§18.6) and resume (§18.7) paths branch on a new CLI discriminator derived from `meta.model`. Codex agents skip the claude-side `settings.local.json` write entirely and instead get their role instructions from the codex SessionStart hook's `additionalContext`, as Claude does (nothing written into the worktree) + a `.codex/` gitignore entry. One new optional meta field (`codex_session_id`, §18.10). One new mutate-meta-from-shell subcommand (`ib write-pid`, §18.11) used by spawn scripts of BOTH CLIs.
-2. **Hooks** — **affected.** Four codex-side hook handlers (PreToolUse, SessionStart, UserPromptSubmit, Stop) dispatched through a fail-open-safe dispatcher with `--dry-run` support (§18.5). All four are registered via inline `-c` flags at spawn time (no on-disk codex config is written). Claude-side hooks are unchanged.
-3. **Watchdog** — **affected.** Three Claude-specific behaviors (`handleRateLimited`, `handleApiError`, permission auto-accept) are gated behind `metadataCliOrClaude(meta.model)` (§18.8). The outbox drain, `fs.watch` coalescing, `runSessionExclusive` mutex, nudge timing, and notification routing stay CLI-agnostic.
+2. **Hooks** — **affected.** Four codex-side hook handlers (PreToolUse, SessionStart, UserPromptSubmit, Stop) dispatched through a fail-open-safe dispatcher with `--dry-run` support (§18.5). All four are registered via inline `-c` flags at spawn time. Codex handles folder trust separately (§18.8).
+3. **Watchdog** — **affected.** Claude and Codex use provider-specific startup prompt handling (§18.8). Codex and Fugu defer outbox delivery at the folder menu. Providers share the queue, `fs.watch` coalescing, `runSessionExclusive` mutex, nudge timing and notification routing.
 4. **`ib watch` / dashboard** — **largely unaffected.** Info-panel and agent-tree render `meta.model` verbatim (D8), so `codex:<model>` displays correctly with no special split required. No new modes, no new panels, no new layout fields. (State detection in the dashboard for codex's override states is deferred — §18.9.)
 
 ### 18.13 Open Risks

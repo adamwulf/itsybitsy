@@ -439,7 +439,7 @@ All state-detection hooks are registered via the same inline-`-c` pattern as Pre
 `runPerAgentWatchdog` branches on cli:
 - Codex and Fugu can show a folder trust menu before the session starts. When “Trust and continue” is selected, the watchdog rechecks the visible pane under the session-write mutex and sends Enter. Codex saves the approval in the launching account’s `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) under `[projects."<path>"]` with `trust_level = "trusted"`. For a linked worktree Codex can display the main repository root as the scope of that decision. Tool approvals continue to use `-a never` and the configured hooks.
 - Re-derive idle/nudge and rate-limit signatures from codex's UI/output (Phase 6 — formerly Phase 5).
-- Per-agent outbox delivery, fs.watch drains, and `runSessionExclusive` mutex are CLI-agnostic and stay.
+- All providers share the outbox and session-write mutex. For Codex and Fugu, a blank pane, a failed capture or a visible folder menu leaves messages queued for a later drain.
 
 ### 5.8 Resume + lifecycle
 
@@ -495,7 +495,7 @@ Gate met: findings folded into `CODEX-CLI-NOTES.md` (+534 lines) AND this SPEC (
 
 Verified empirically on `codex-cli 0.135.0`, ChatGPT-auth, `gpt-5.4-mini`:
 1. ✅ **THE CRUX (Q1):** `permissionDecision: "deny"` blocks silently in interactive `-a never` mode. No modal, no approval UI. D4 confirmed end-to-end. Two worker reviewers (general + adversarial) both validated the evidence.
-2. ✅ **Q2 (worktree hook fires):** on-disk `<worktree>/.codex/config.toml` is silently ignored without a `~/.codex/config.toml` trust entry. **Inline `-c hooks.PreToolUse=[...]` bypasses the project-trust gate entirely** — this is the chosen registration path. No on-disk codex config and no `~/.codex/config.toml` modification.
+2. ✅ **Q2 (worktree hook fires):** In the Phase 2 spike, inline `-c hooks.PreToolUse=[...]` registered hooks without creating a worktree config or adding user trust entries. Current folder-menu handling is described in §5.7.
 3. ✅ **Q3 (session-id):** captured from PreToolUse stdin (`session_id` field) AND from `SessionStart` stdin (preferred — always fires). Rollout files at `~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<UUID>.jsonl` as fallback. `codex resume <UUID>` re-attaches.
 4. ✅ **Q4 (launch line):** `-C <worktree>` is optional; Codex model availability is server/account-defined, so ib passes the requested model through instead of maintaining a spawn-time allow-list; hook registration moves from on-disk → inline `-c`. See §3.3 for the verified line.
 

@@ -662,6 +662,26 @@ describe("REPO mode with coordinator", () => {
     expect(lines.at(-1)).toContain("[Send]");
   });
 
+  test("keeps the status below an exact-fit draft and gives editing priority at minimum height", () => {
+    const rp = new RightPaneComponent();
+    rp.mode = "REPO";
+    rp.displayHeight = 19;
+    rp.repoCoordinatorAgent = makeAgent({ id: "coord-1" });
+    rp.repoCoordinatorFocused = true;
+    rp.repoCoordinatorHasPolled = true;
+    rp.repoCoordinatorOutput = ["work", "────────", "❯ ", "────────", "accept edits"].join("\n");
+    const field = rp.repoCoordinatorInputField = new InputFieldComponent();
+    field.handleInput("x".repeat(3 * 97));
+    expect(rp.render(100).slice(-3).map(stripAnsi)).toEqual([
+      "  " + "x".repeat(97) + "█", expect.stringContaining("[Send]"), "accept edits",
+    ]);
+
+    rp.repoCoordinatorHeightOffset = -10;
+    expect(rp.render(100).slice(-2).map(stripAnsi)).toEqual([
+      "  " + "x".repeat(97) + "█", expect.stringContaining("[Send]"),
+    ]);
+  });
+
   test("renderRepoCoordinatorSection with trimChrome trims the coordinator input box + surfaces status lines (Claude)", () => {
     // Fix 1: when our input overlay is shown (trimChrome=true), the coordinator's
     // own input box is trimmed on the logical lines and its status bar is surfaced

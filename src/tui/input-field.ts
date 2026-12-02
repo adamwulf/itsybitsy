@@ -287,7 +287,8 @@ export class InputFieldComponent implements Component {
   }
 
   private wrappedRows(width: number): string[] {
-    return wrapTextareaLines(this.buffer.getLines(), width - 2, this.active && this.focused === "text");
+    // Two prefix columns and one for the cursor, even when the last word fits exactly.
+    return wrapTextareaLines(this.buffer.getLines(), width - 3);
   }
 
   /** Save current buffer to the per-agent map. */

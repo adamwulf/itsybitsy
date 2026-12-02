@@ -265,9 +265,10 @@ function wrapDraftLine(line: string, width: number): string[] {
   let row = "";
   let rowWidth = 0;
   let gap = "";
-  for (const match of line.matchAll(/[ \t]+|[^ \t]+/g)) {
+  // Break on whitespace except nonbreaking, figure, and narrow nonbreaking spaces.
+  for (const match of line.matchAll(/([^\S\u00a0\u2007\u202f]+)|[\S\u00a0\u2007\u202f]+/gu)) {
     const token = match[0];
-    const space = token[0] === " " || token[0] === "\t";
+    const space = match[1] !== undefined;
     if (space && match.index > 0 && match.index + token.length < line.length) {
       // An inter-word gap is displayed only if both words fit on this row.
       gap = token;
@@ -285,6 +286,7 @@ function wrapDraftLine(line: string, width: number): string[] {
     }
     gap = "";
     if (rowWidth > width) {
+      // An indented first word shares the first row with its indentation.
       const parts = wrapSingleLine(row, width);
       row = parts.pop()!;
       rowWidth = visibleWidth(row);
@@ -295,12 +297,9 @@ function wrapDraftLine(line: string, width: number): string[] {
   return rows;
 }
 
-/** Physical rows for a multi-line editor, including room for its end cursor. */
-export function wrapTextareaLines(lines: string[], width: number, reserveCursor = true): string[] {
-  const columns = Math.max(1, width);
-  const rows = lines.flatMap(line => wrapDraftLine(line, columns));
-  if (reserveCursor && visibleWidth(rows.at(-1) ?? "") >= columns) rows.push("");
-  return rows;
+/** Physical rows for a multi-line editor at the available text width. */
+export function wrapTextareaLines(lines: string[], width: number): string[] {
+  return lines.flatMap(line => wrapDraftLine(line, Math.max(1, width)));
 }
 
 /**

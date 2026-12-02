@@ -912,11 +912,12 @@ describe("wrapTextareaLines", () => {
 
   test("keeps indentation with an overflowing first word and honors nonbreaking spaces", () => {
     expect(wrapTextareaLines(["  /some/path"], 8)).toEqual(["  /some/", "path"]);
+    expect(wrapTextareaLines(["one\u2003two six"], 6)).toEqual(["one", "two", "six"]);
     expect(wrapTextareaLines(["load 10\u202fms now"], 8)).toEqual(["load", "10\u202fms", "now"]);
   });
 
-  test("hard-wraps long words by terminal cells and reserves room for the cursor", () => {
-    expect(wrapTextareaLines(["go 👩‍💻👩‍💻👩‍💻👩‍💻"], 4)).toEqual(["go", "👩‍💻👩‍💻", "👩‍💻👩‍💻", ""]);
+  test("hard-wraps long words by terminal cells", () => {
+    expect(wrapTextareaLines(["go 👩‍💻👩‍💻👩‍💻👩‍💻"], 4)).toEqual(["go", "👩‍💻👩‍💻", "👩‍💻👩‍💻"]);
   });
 
   test("preserves short lines", () => {

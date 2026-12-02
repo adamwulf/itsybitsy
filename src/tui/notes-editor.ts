@@ -69,6 +69,7 @@ export class NotesEditorComponent implements Component {
   }
 
   private wrappedRows(width: number): string[] {
-    return wrapTextareaLines(this.buffer.getLines(), width - 2, this.active);
+    // Two prefix columns and one for the cursor, even when the last word fits exactly.
+    return wrapTextareaLines(this.buffer.getLines(), width - 3);
   }
 }

@@ -100,15 +100,15 @@ describe("NotesEditorComponent", () => {
     const editor = new NotesEditorComponent();
     editor.setText("a hello");
     editor.active = true;
-    expect(editor.render(7).map(stripAnsi)).toEqual(["│ a", "│ hello", "│ █"]);
-    expect(editor.getHeight(7)).toBe(3);
+    expect(editor.render(8).map(stripAnsi)).toEqual(["│ a", "│ hello█"]);
+    expect(editor.getHeight(8)).toBe(2);
   });
 
   test("wraps long lines within width", () => {
     const e = new NotesEditorComponent();
     e.setText("x".repeat(20));
     e.active = false;
-    // width 10 → text width 8 (2-char prefix), so 20 / 8 = 3 wrapped rows.
+    // width 10 → text width 7 (prefix and cursor), so 20 / 7 = 3 wrapped rows.
     const lines = e.render(10).map(stripAnsi);
     const joined = lines.join("");
     // All 20 characters should appear across the wrapped rows.

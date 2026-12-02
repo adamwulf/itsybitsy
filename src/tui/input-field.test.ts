@@ -247,7 +247,7 @@ describe("InputFieldComponent", () => {
       const draft = "one two six";
       for (const ch of draft) field.handleInput(ch);
 
-      // Six text columns require three word-wrapped rows.
+      // Five text columns require three word-wrapped rows.
       expect(field.render(8).slice(1, -1).map(stripAnsi)).toEqual(["❯ one", "  two", "  six█"]);
       expect(field.getHeight(8)).toBe(5);
       expect(field.render(20).slice(1, -1).map(stripAnsi)).toEqual(["❯ one two six█"]);

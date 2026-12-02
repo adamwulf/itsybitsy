@@ -8637,8 +8637,8 @@ export async function diffAgent(agent: Agent, opts?: DiffStatusOptions & { stat?
     return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' has no worktree` };
   }
 
-  const parentBranch = agent.meta.manager ? `agent/${agent.meta.manager}` : "main";
-  const agentBranch = `agent/${agent.id}`;
+  const parentBranch = agent.meta.manager ? `refs/heads/agent/${agent.meta.manager}` : "refs/heads/main";
+  const agentBranch = `refs/heads/agent/${agent.id}`;
 
   const mergeBase = await run(["git", "-C", worktreePath, "merge-base", parentBranch, agentBranch]);
   if (mergeBase.exitCode !== 0) {

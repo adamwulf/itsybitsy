@@ -70,6 +70,8 @@ describe("watchdog Git inspection", () => {
     await chmod(helper, 0o700);
     git(repo, "config", "core.fsmonitor", helper);
     git(repo, "config", "diff.external", helper);
+    git(repo, "tag", "agent/target", "refs/heads/main");
+    git(repo, "tag", "main", "refs/heads/agent/target");
     await withFixtureWatchdog(caller, deps, async () => {
       const run = (...args: string[]) => cli.run(args, { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
       const diff = await run("diff", "@other/alias");
@@ -96,6 +98,38 @@ describe("watchdog Git inspection", () => {
     }));
     expect(result).toMatchObject({ exitCode: 1, stdout: "", violations: [] });
     expect(result.stderr).toContain("no verified Git worktree pointer");
+  });
+
+  test("the watchdog refuses a patch over its output limit", async () => {
+    const { caller, worktree, git } = await makeCheckout();
+    await Bun.write(join(worktree, "large.txt"), "a line of text\n".repeat(300_000));
+    git(worktree, "add", "large.txt");
+    git(worktree, "commit", "-m", "large patch");
+    const result = await withFixtureWatchdog(caller, deps, () => cli.run(["diff", "@other/alias"], {
+      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
+    }));
+    expect(result).toMatchObject({ exitCode: 1, stdout: "", violations: [] });
+    expect(result.stderr).toContain("Git inspection output exceeds its read limit");
+  });
+
+  test("cancelling a direct diff stops its child process", async () => {
+    const { repo } = await makeCheckout();
+    const { agents } = await readBrokerTargetAgents([{ path: repo, name: "other" }]);
+    const started = Promise.withResolvers<ReturnType<SpawnFn>>();
+    diffStatusSpawnCtx.set((cmd, opts) => {
+      if (!cmd.includes("diff")) return (Bun.spawn as SpawnFn)(cmd, opts);
+      const child = (Bun.spawn as SpawnFn)(["/bin/sleep", "60"], opts);
+      started.resolve(child);
+      return child;
+    });
+    const controller = new AbortController();
+    const inspection = brokerGitInspection(agents[0]!, { op: "diff", stat: false }, controller.signal);
+    const child = await started.promise;
+    try {
+      controller.abort(new Error("fixture diff cancelled"));
+      expect((await inspection).stderr).toContain("fixture diff cancelled");
+      expect(await child.exited).not.toBe(0);
+    } finally { child.kill?.("SIGKILL"); }
   });
 
   test("watchdog Git selection ignores executables in the agent checkout", async () => {

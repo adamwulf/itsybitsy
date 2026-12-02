@@ -43,9 +43,11 @@ function serve(options: { repos?: () => { name: string; path: string }[]; paired
   const paired = options.paired ?? new Set([ID_A]);
   const clock = createFakeClock();
   const logs: string[] = [];
+  const coordinatorEsc = mock(async () => true);
   const deps = {
     listRepos: mock(async () => (options.repos ?? (() => [{ name: "App", path: repo }]))()),
     sendTmuxEscape: mock<RemoteEscDeps["sendTmuxEscape"]>(async () => true),
+    prepareCoordinatorEscape: mock(async () => coordinatorEsc),
     notice: mock((_message: string) => {}),
   } satisfies RemoteEscDeps;
   const done = serveTrustedConnection(link.b, {
@@ -56,8 +58,8 @@ function serve(options: { repos?: () => { name: string; path: string }[]; paired
     ...options.esc !== false && { sendAgentEsc: (request, readPeerName) => acceptRemoteEsc(request, readPeerName, deps, line => logs.push(line)) },
     log: (line) => logs.push(line),
   });
-  const esc = (repoName: string, id: string) => requestAgentEsc(link.a, repoName, id, clock.setTimer);
-  return { a: link.a, clock, logs, deps, paired, done, esc };
+  const esc = (repoName: string, id: string) => requestAgentEsc(link.a, { repo: repoName, id }, clock.setTimer);
+  return { a: link.a, clock, logs, deps, paired, done, esc, coordinatorEsc };
 }
 
 async function rawRequest(conn: MemoryConnection, request: unknown): Promise<unknown> {
@@ -73,6 +75,18 @@ async function closed(side: ReturnType<typeof serve>) {
 }
 
 describe("agent-esc", () => {
+  test("the peer's @system target sends Escape to its coordinator session without a repository", async () => {
+    const side = serve({ repos: () => [] });
+    try {
+      await requestAgentEsc(side.a, { id: "@system" }, side.clock.setTimer);
+      expect(side.deps.listRepos).not.toHaveBeenCalled();
+      expect(side.deps.sendTmuxEscape).not.toHaveBeenCalled();
+      expect(side.coordinatorEsc).toHaveBeenCalledTimes(1);
+      expect(side.logs).toContain("Alice sent Esc to @system");
+      expect(side.deps.notice.mock.calls).toEqual([["Alice sent Esc to @system"]]);
+    } finally { await closed(side); }
+  });
+
   test("sends Escape to the agent's session in the repo matched ignoring case, then logs and notices it", async () => {
     const side = serve();
     try {
@@ -90,7 +104,7 @@ describe("agent-esc", () => {
   test("puts exactly the op, the repo and the agent id on the wire", async () => {
     const link = createMemoryLink(ID_A, ID_B);
     const clock = createFakeClock();
-    const pending = requestAgentEsc(link.a, "App", "worker", clock.setTimer);
+    const pending = requestAgentEsc(link.a, { repo: "App", id: "worker" }, clock.setTimer);
     const stream = await link.b.acceptBi();
     expect(JSON.parse(new TextDecoder().decode(await stream.readToEnd(4096)))).toEqual({ op: "agent-esc", repo: "App", id: "worker" });
     await stream.writeAll(new TextEncoder().encode(JSON.stringify({ ok: true })));
@@ -199,7 +213,7 @@ describe("agent-esc", () => {
     "a malformed reply %j fails as a protocol error", async (reply) => {
       const link = createMemoryLink(ID_A, ID_B);
       const clock = createFakeClock();
-      const pending = requestAgentEsc(link.a, "App", "worker", clock.setTimer).catch((err: Error) => err);
+      const pending = requestAgentEsc(link.a, { repo: "App", id: "worker" }, clock.setTimer).catch((err: Error) => err);
       const stream = await link.b.acceptBi();
       await stream.readToEnd(4096);
       await stream.writeAll(new TextEncoder().encode(JSON.stringify(reply)));
@@ -215,7 +229,7 @@ describe("agent-esc", () => {
     const link = createMemoryLink(ID_A, ID_B);
     const clock = createFakeClock();
     let settled = false;
-    const pending = requestAgentEsc(link.a, "App", "worker", clock.setTimer).catch((err: Error) => err.message).finally(() => { settled = true; });
+    const pending = requestAgentEsc(link.a, { repo: "App", id: "worker" }, clock.setTimer).catch((err: Error) => err.message).finally(() => { settled = true; });
     await (await link.b.acceptBi()).readToEnd(4096);
     await Bun.sleep(0);
     clock.advance(14_999);
@@ -231,7 +245,7 @@ describe("agent-esc", () => {
   test("a request over the request limit is refused before it is written", async () => {
     const link = createMemoryLink(ID_A, ID_B);
     const clock = createFakeClock();
-    await expect(requestAgentEsc(link.a, "x".repeat(5000), "worker", clock.setTimer)).rejects.toThrow("Esc request exceeds the request limit");
+    await expect(requestAgentEsc(link.a, { repo: "x".repeat(5000), id: "worker" }, clock.setTimer)).rejects.toThrow("Esc request exceeds the request limit");
     expect(link.a.closeInfo()).toBeNull();
     link.a.close(0, "done");
   });

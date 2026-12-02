@@ -160,8 +160,8 @@ export interface ActionCtx {
   runRemoteRowCommand(row: Extract<RemoteEntry, { kind: "remote-agent" }>, options: Pick<import("../peers/remote-lifecycle").RemoteLifecycleRequest, "action" | "checkOnly" | "keep">): Promise<string>;
   /** `b` on a remote agent: read (no change) or change its permissions on its machine (SPEC §20.4). */
   runRemotePermissions(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: Pick<import("../peers/remote-permissions").RemotePermissionRequest, "allow" | "canSpawnChildren">): Promise<import("../peers/remote-permissions").RemotePermissionOutcome>;
-  /** [Send Esc] on a remote agent: send Escape to its session on its machine (SPEC §20.4 "Remote Esc"). */
-  runRemoteEsc(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<void>;
+  /** [Send Esc] in the selected peer recipient's dialog (SPEC §20.4 "Remote Esc"). */
+  runRemoteEsc(row: RemoteMessageEntry): Promise<void>;
   /** `N`, `!` or `r` on a remote agent: the change on its machine, with no notice (SPEC §20.4 "Remote nickname, nuke and reassign"). */
   runRemoteRowChange(row: Extract<RemoteEntry, { kind: "remote-agent" }>, change: import("../peers/remote-lifecycle").RemoteRowChange): Promise<import("../peers/remote-lifecycle").RemoteLifecycleOutcome>;
   /** `r` on a remote agent: the managers its machine's picker offers, in its order. */
@@ -1491,7 +1491,6 @@ export function handleSend(ctx: ActionCtx) {
   const remote = selectedRemoteRow(ctx);
   if (remote) {
     if (!remote.recipient) return;
-    // [Send Esc] on a remote agent (SPEC §20.4 "Remote Esc"); a peer coordinator's recipient has none.
     const { sendLabel, send, sendEsc } = remote.recipient;
     // A remote agent's dialog has the `To:` field; a peer coordinator's does not.
     const row = ctx.remoteSelection?.kind === "remote-agent" && remote.agent && ctx.remoteSelection.remote.agentType !== REPO_COORDINATOR_TYPE

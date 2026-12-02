@@ -3,6 +3,7 @@ import {
   TmuxPoller,
   captureTmuxOutput,
   captureMarkedCoordinatorPane,
+  prepareCoordinatorEscape,
   captureTmuxOutputResult,
   captureTmuxWithPaneState,
   probeTmuxSession,
@@ -1372,18 +1373,25 @@ test.skipIf(!Bun.which("tmux"))("coordinator capture checks the recorded identit
   try {
     const pane = await tmux("new-session", "-dP", "-F", "#{pane_id}", "-s", session, "bash --noprofile --norc");
     const foreground = () => tmux("display-message", "-p", "-t", pane, "#{pane_current_command}");
-    await tmux("send-keys", "-t", pane, "echo coordinator-output; sleep 120", "Enter");
-    await waitFor(async () => await foreground() === "sleep");
+    await tmux("send-keys", "-t", pane, "echo coordinator-output; stty -icanon -echo; od -An -tx1 -N1; stty sane", "Enter");
+    await waitFor(async () => await foreground() === "od");
     await tmux("split-window", "-t", pane, "bash --noprofile --norc"); // another shell is active
     await tmux("set-option", "-t", pane, "@ib-system-coordinator-pane-id", pane);
     await expect(capture()).rejects.toThrow(refused); // missing command
     await tmux("set-option", "-t", pane, "@ib-system-coordinator-command", await foreground());
     expect(await capture()).toContain("coordinator-output");
+    const sendEscape = await prepareCoordinatorEscape(session, "Desk");
+    await tmux("copy-mode", "-t", pane);
+    await expect(sendEscape()).rejects.toThrow("Exit tmux mode on the coordinator pane and retry");
+    expect(await tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}")).toBe("1");
+    await tmux("send-keys", "-t", pane, "-X", "cancel");
+    expect(await sendEscape()).toBe(true);
+    await waitFor(async () => await foreground() === "bash");
+    expect(await tmux("capture-pane", "-p", "-t", pane)).toMatch(/^\s*1b\s*$/m);
+    await expect(sendEscape()).rejects.toThrow(refused);
     await tmux("set-option", "-u", "-t", pane, "@ib-system-coordinator-pane-id");
     await expect(capture()).rejects.toThrow(refused); // missing id
     await tmux("set-option", "-t", pane, "@ib-system-coordinator-pane-id", pane);
-    await tmux("send-keys", "-t", pane, "C-c");
-    await waitFor(async () => await foreground() === "bash");
     await expect(capture()).rejects.toThrow(refused); // original shell still alive
     await tmux("respawn-pane", "-k", "-t", pane, "bash --noprofile --norc");
     expect(await tmux("display-message", "-p", "-t", pane, "#{pane_id}")).toBe(pane);

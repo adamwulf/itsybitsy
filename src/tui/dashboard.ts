@@ -3,6 +3,7 @@ import {
 } from "../peers/dashboard-attachments";
 import { repoRowKey } from "./row-keys";
 import { lifecyclePast, type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteRowChange } from "../peers/remote-lifecycle";
+import type { RemoteEscRequest } from "../peers/remote-esc";
 import type { RemotePermissionOutcome, RemotePermissionRequest } from "../peers/remote-permissions";
 import { pushFailedNotice } from "../push-failure";
 import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial, remoteSnapshotDenial } from "../peers/remote-start-caller";
@@ -725,6 +726,12 @@ function pullNoticeReport({ ok, stdout, stderr }: Pick<IbCommandResult, "ok" | "
 export const MIN_TERMINAL_WIDTH = 140;
 /** Minimum terminal height */
 export const MIN_TERMINAL_HEIGHT = 24;
+
+interface PendingCommand {
+  unavailable: string;
+  denial: (reason: string) => string;
+  action: string;
+}
 
 /** Main dashboard component that composes everything */
 export class DashboardComponent implements Component {
@@ -2253,24 +2260,30 @@ export class DashboardComponent implements Component {
    * command is pending for the same agent. Until `run` settles the header
    * alert shows `<command.action> <peer>/<repo>/<id>…`.
    */
-  private async withPendingCommand<T>(
+  private withPendingCommand<T>(
     row: Extract<RemoteEntry, { kind: "remote-agent" }>,
-    command: { unavailable: string; denial: (reason: string) => string; action: string },
+    command: PendingCommand,
     run: (service: PeersDialogService, agent: { id: string; repo: string; label: string }) => Promise<T>,
+  ): Promise<T> {
+    const { id, repoRegistryName: repo } = row.remote;
+    const label = `${row.peerName}/${repo}/${id}`;
+    return this.withPendingPeerCommand(label, command, service => run(service, { id, repo, label }));
+  }
+
+  private async withPendingPeerCommand<T>(
+    label: string, command: PendingCommand, run: (service: PeersDialogService) => Promise<T>, key = label,
   ): Promise<T> {
     const service = this.peerService;
     if (!service) throw new Error(command.unavailable);
     if (service.remoteStartDenial !== null) throw new Error(command.denial(service.remoteStartDenial));
-    const { id, repoRegistryName: repo } = row.remote;
-    const label = `${row.peerName}/${repo}/${id}`;
-    if (this.pendingLifecycle.has(label)) throw new Error(`A remote command is already pending for ${label}`);
-    this.pendingLifecycle.set(label, `${command.action} ${label}…`);
+    if (this.pendingLifecycle.has(key)) throw new Error(`A remote command is already pending for ${label}`);
+    this.pendingLifecycle.set(key, `${command.action} ${label}…`);
     this.invalidate();
     this.tui?.requestRender();
     try {
-      return await run(service, { id, repo, label });
+      return await run(service);
     } finally {
-      this.pendingLifecycle.delete(label);
+      this.pendingLifecycle.delete(key);
       this.invalidate();
       this.tui?.requestRender();
     }
@@ -2357,16 +2370,19 @@ export class DashboardComponent implements Component {
   }
 
   /**
-   * [Send Esc] on a remote agent (SPEC §20.4 "Remote Esc"): Escape to its
+   * [Send Esc] on a remote agent or coordinator (SPEC §20.4 "Remote Esc"): Escape to its
    * session on its machine. Pending like a lifecycle command, and refused
    * under the startup caller's denial as a remote send is.
    */
-  runRemoteEsc(row: Extract<RemoteEntry, { kind: "remote-agent" }>): Promise<void> {
-    return this.withPendingCommand(row, {
+  runRemoteEsc(row: RemoteMessageEntry): Promise<void> {
+    const target: RemoteEscRequest = row.kind === "remote-coordinator"
+      ? { id: "@system" } : { repo: row.remote.repoRegistryName, id: row.remote.id };
+    const label = target.repo === undefined ? remoteTitle(row) : `${row.peerName}/${target.repo}/${target.id}`;
+    return this.withPendingPeerCommand(label, {
       unavailable: "Remote Esc is unavailable",
       denial: remoteSendDenial,
       action: "send-esc",
-    }, (service, { id, repo }) => service.sendRemoteEsc(row.peerId, repo, id));
+    }, service => service.sendRemoteEsc(row.peerId, target), row.kind === "remote-coordinator" ? peerEntryKey(row) : label);
   }
 
   /**

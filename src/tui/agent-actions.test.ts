@@ -5012,7 +5012,7 @@ describe("shared send dialog and answer flow, local and remote (plan Phase 5)", 
       const toPeerCoordinator = assertDialog(remote.dialogs[1]!, "textarea");
       expect(toPeerCoordinator.prompt).toBe("Send message to Laptop B/@system:");
       expect(toPeerCoordinator.target).toBeUndefined();
-      expect(toPeerCoordinator.onSendEsc).toBeUndefined();
+      expect(toPeerCoordinator.onSendEsc).toBeFunction();
     });
 
     test("[Send Esc] on a remote agent's dialog closes it, asks its machine for that row, and shows the outcome", async () => {

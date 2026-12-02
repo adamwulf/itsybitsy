@@ -16818,7 +16818,7 @@ describe("Unified peer repos in the Agents tree", () => {
       pressSendEsc(dashboard);
       expect(dashboard.dialog).toBeNull();
       expect(header(dashboard)).toContain(`send-esc ${WORKER_KEY}…`);
-      expect(service.sendRemoteEsc.mock.calls).toEqual([[PEER_B, "itsybitsy", "worker-abc"]]);
+      expect(service.sendRemoteEsc.mock.calls).toEqual([[PEER_B, { repo: "itsybitsy", id: "worker-abc" }]]);
 
       // One command per agent: a second press while it is pending asks nothing.
       pressSendEsc(dashboard);
@@ -16870,12 +16870,28 @@ describe("Unified peer repos in the Agents tree", () => {
       selectByKey(dashboard, agentKey(PEER_B, "other-repo", "agent-1"));
       pressSendEsc(dashboard);
       await waitFor(() => dashboard.notice === "Sent Esc to Laptop B/agent-1", { message: "the remote notice" });
-      expect(service.sendRemoteEsc.mock.calls).toEqual([[PEER_B, "other-repo", "agent-1"]]);
+      expect(service.sendRemoteEsc.mock.calls).toEqual([[PEER_B, { repo: "other-repo", id: "agent-1" }]]);
       expect(sendKeys()).toHaveLength(1);
     });
 
-    test("a peer coordinator's s dialog has no [Send Esc]", () => {
-      const { dashboard } = setup();
+    test("pending Escapes to same-named peer coordinators are independent", async () => {
+      const { dashboard, service } = setup();
+      const first = Promise.withResolvers<void>();
+      service.sendRemoteEsc.mockImplementationOnce(() => first.promise).mockResolvedValueOnce(undefined);
+      const host = { kind: "remote-coordinator", peerName: "Laptop", state: "running", linkStatus: "connected", connectedAt: null, lastOkAt: null } as const;
+      const pending = dashboard.runRemoteEsc({ ...host, peerId: PEER_B });
+      try {
+        await dashboard.runRemoteEsc({ ...host, peerId: PEER_C });
+        expect(service.sendRemoteEsc.mock.calls).toEqual([[PEER_B, { id: "@system" }], [PEER_C, { id: "@system" }]]);
+      } finally {
+        first.resolve();
+        await pending;
+      }
+    });
+
+    test("the peer coordinator dialog sends Escape to that peer’s @system session", async () => {
+      const { dashboard, service } = setup();
+      service.sendRemoteEsc.mockResolvedValueOnce(undefined);
       dashboard.onUpdate([], [{ kind: "system-coordinator", state: "running", age: "1m" }], []);
       const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
       try {
@@ -16883,7 +16899,14 @@ describe("Unified peer repos in the Agents tree", () => {
         dashboard.handleInput("s");
         const send = assertDialog(dashboard.dialog, "textarea");
         expect(send.prompt).toBe("Send message to Laptop B/@system:");
-        expect(send.onSendEsc).toBeUndefined();
+        expect(stripAnsi((dashboard as any).dialogOverlay.render(80).join("\n"))).toContain("[ Send Esc ]");
+        dashboard.handleInput("\x1b[Z");
+        expect(send.focusedButton).toBe("esc");
+        dashboard.handleInput("\r");
+        expect(dashboard.dialog).toBeNull();
+        expect(service.sendRemoteEsc.mock.calls).toEqual([[PEER_B, { id: "@system" }]]);
+        await waitFor(() => dashboard.notice === "Sent Esc to Laptop B/@system", { message: "the coordinator Esc acknowledgement" });
+        expect(sendKeys()).toEqual([]);
       } finally {
         running.mockRestore();
         dashboard.stopPolling();

@@ -13,6 +13,7 @@ import {
   ALL_CAPABILITIES, LOCAL_ROW_ACCESS, PEER_COORDINATOR_ACCESS, READ_ONLY, REMOTE_REPO_HEADER_ACCESS, REMOTE_ROW_CAPABILITIES,
   type Capability,
 } from "./row-access";
+import type { RemoteMessageEntry } from "./peer-repos";
 import type { DialogState } from "./dialog-handler";
 import type { RemoteLifecycleOutcome, RemoteRowChange } from "../peers/remote-lifecycle";
 
@@ -49,7 +50,7 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
     selectAgentByKey: [] as string[],
     remoteCommands: [] as Array<[RemoteAgentEntry, unknown]>,
     remotePermissions: [] as Array<[RemoteAgentEntry, unknown]>,
-    remoteEsc: [] as RemoteAgentEntry[],
+    remoteEsc: [] as RemoteMessageEntry[],
     remoteChanges: [] as Array<[RemoteAgentEntry, RemoteRowChange]>,
     remoteCandidateReads: [] as RemoteAgentEntry[],
     remoteSends: [] as Array<[RemoteEntry, string]>,
@@ -489,7 +490,7 @@ describe("remote row handle", () => {
     expect(remote.newAgentRepo).toBeNull();
     expect(remote.cloneSource).toBeNull();
     expect(remote.recipient?.sendLabel).toBe("Laptop B/@system");
-    expect(remote.recipient?.sendEsc).toBeUndefined();
+    expect(remote.recipient?.sendEsc).toBeFunction();
     await remote.recipient!.send("status?", controls());
     expect(calls.remoteSends).toEqual([[peerCoordinator, "status?"]]);
   });

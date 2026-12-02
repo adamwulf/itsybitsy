@@ -1336,14 +1336,14 @@ describe("PeerService at boot", () => {
       return serviceConnection(link.a, PEER_ALPN);
     };
     try {
-      await expect(service.sendRemoteEsc(ID_REMOTE, "app", "worker")).rejects.toThrow("checking whether remote sends are allowed");
+      await expect(service.sendRemoteEsc(ID_REMOTE, { repo: "app", id: "worker" })).rejects.toThrow("checking whether remote sends are allowed");
       decision.resolve(null);
       await flushMicrotasks();
-      await expect(service.sendRemoteEsc("cd".repeat(32), "app", "worker")).rejects.toThrow("Machine is no longer paired");
-      await expect(service.sendRemoteEsc(ID_REMOTE, "app", "worker")).rejects.toThrow("Laptop C is disconnected");
+      await expect(service.sendRemoteEsc("cd".repeat(32), { repo: "app", id: "worker" })).rejects.toThrow("Machine is no longer paired");
+      await expect(service.sendRemoteEsc(ID_REMOTE, { repo: "app", id: "worker" })).rejects.toThrow("Laptop C is disconnected");
       await service.bootIfPaired();
       await waitFor(() => service.view().links[0]?.connected === true);
-      await service.sendRemoteEsc(ID_REMOTE, "app", "worker");
+      await service.sendRemoteEsc(ID_REMOTE, { repo: "app", id: "worker" });
       expect(requests).toEqual([{ repo: "app", id: "worker" }]);
     } finally {
       await service.shutdown();
@@ -1440,7 +1440,7 @@ describe("PeerService at boot", () => {
       await service.bootIfPaired();
       await waitFor(() => service.view().links[0]?.connected === true);
       const open = spyOn(connections[0]!.peer, "openBi");
-      await expect(service.sendRemoteEsc(ID_REMOTE, "app", "worker")).rejects.toThrow("Only a human can send to another machine");
+      await expect(service.sendRemoteEsc(ID_REMOTE, { repo: "app", id: "worker" })).rejects.toThrow("Only a human can send to another machine");
       expect(open).not.toHaveBeenCalled();
     } finally { await service.shutdown(); }
   });
@@ -2842,6 +2842,7 @@ describe("PeerService trusted ALPN", () => {
     await Bun.write(join(agentsDir(repo), "worker", "meta.json"), JSON.stringify(makeAgent({ id: "worker" }).meta));
     const notices: unknown[][] = [];
     const remoteEsc: RemoteEscDeps = {
+      prepareCoordinatorEscape: async () => { throw new Error("Unexpected coordinator Escape"); },
       listRepos: async () => [{ name: "App", path: repo }],
       sendTmuxEscape: mock<RemoteEscDeps["sendTmuxEscape"]>(async () => true),
       notice: (...args) => { notices.push(args); },
@@ -2851,7 +2852,7 @@ describe("PeerService trusted ALPN", () => {
     await service.bootIfPaired();
     const conn = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
     try {
-      await requestAgentEsc(conn, "app", "worker", createFakeClock().setTimer);
+      await requestAgentEsc(conn, { repo: "app", id: "worker" }, createFakeClock().setTimer);
       expect(remoteEsc.sendTmuxEscape).toHaveBeenCalledWith("tmux-worker");
       expect(notices).toEqual([["Laptop C sent Esc to worker in App"]]);
       expect(logs).toContain("Laptop C sent Esc to worker in App");

@@ -265,9 +265,9 @@ function wrapDraftLine(line: string, width: number): string[] {
   let row = "";
   let rowWidth = 0;
   let gap = "";
-  for (const match of line.matchAll(/\s+|\S+/gu)) {
+  for (const match of line.matchAll(/[ \t]+|[^ \t]+/g)) {
     const token = match[0];
-    const space = /^\s/u.test(token);
+    const space = token[0] === " " || token[0] === "\t";
     if (space && match.index > 0 && match.index + token.length < line.length) {
       // An inter-word gap is displayed only if both words fit on this row.
       gap = token;
@@ -275,7 +275,7 @@ function wrapDraftLine(line: string, width: number): string[] {
     }
     const tokenWidth = widthUpTo(token, width);
     const nextWidth = rowWidth + visibleWidth(gap) + tokenWidth;
-    if (!space && row && nextWidth > width) {
+    if (gap && nextWidth > width) {
       rows.push(row);
       row = token;
       rowWidth = tokenWidth;

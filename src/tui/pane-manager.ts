@@ -807,7 +807,9 @@ export class RightPaneComponent implements Component {
       lines.push(...coordLines);
       if (showInputField) {
         const inputLines = this.repoCoordinatorInputField!.render(width);
-        lines.push(...inputLines, ...this.repoCoordinatorStatusLines);
+        // Keep the end of the draft and [Send] visible in a short coordinator pane.
+        const availableRows = coordinatorHeight - coordLines.length;
+        lines.push(...inputLines.slice(Math.max(0, inputLines.length - availableRows)), ...this.repoCoordinatorStatusLines);
       }
     }
 

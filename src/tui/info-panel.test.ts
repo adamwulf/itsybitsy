@@ -632,6 +632,16 @@ describe("InfoPanelComponent", () => {
       expect(text).toContain("remember to refactor X");
     });
 
+    test("the end of a word-wrapped note stays visible in a short panel", () => {
+      const panel = new InfoPanelComponent();
+      panel.selectedRepoHeader = "my-repo";
+      panel.displayHeight = 5;
+      panel.focused = true;
+      panel.subField = "notes";
+      panel.notesEditor.setText("one two six");
+      expect(panel.render(8).map(stripAnsi).at(-1)).toBe("│ six█");
+    });
+
     test("Notes section shows BOLD GREEN label and Esc hint when sub-focused", () => {
       const panel = new InfoPanelComponent();
       panel.displayHeight = 12;

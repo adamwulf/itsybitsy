@@ -80,7 +80,7 @@ import {
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
 import { captureTmuxOutputResult, listTmuxSessions } from "./tmux-poller";
-import { codexFolderTrustSelection } from "./parse-state";
+import { claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
 import type { SpawnFn } from "./types";
@@ -4397,6 +4397,27 @@ export async function cancelTmuxPaneModeIfActive(tmuxSession: string): Promise<b
   return (await cancel.exited) === 0;
 }
 
+/**
+ * True when the pane's visible screen shows Claude Code's `/login` dialog
+ * waiting for the OAuth code ({@link claudeLoginCodePrompt}). A failed capture
+ * reads as false, so the message keeps its normal prefix and is still delivered.
+ */
+async function paneAwaitsLoginCode(tmuxSession: string): Promise<boolean> {
+  try {
+    const capture = sendSpawnCtx.runner(
+      ["tmux", "capture-pane", "-p", "-J", "-t", tmuxSessionTarget(tmuxSession)],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const [screen] = await Promise.all([
+      new Response(capture.stdout).text(),
+      new Response(capture.stderr).text(), // drain
+    ]);
+    return (await capture.exited) === 0 && claudeLoginCodePrompt(screen);
+  } catch {
+    return false;
+  }
+}
+
 async function checkSendSession(agent: Agent): Promise<IbCommandResult | null> {
   const tmuxSession = agent.meta.tmux_session;
   if (!tmuxSession) {
@@ -4500,6 +4521,12 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
   // carries no such flag and still passes through verbatim.
   const userPassthrough =
     !raw && !fromId && queued.noPassthrough !== true && (message.startsWith("/") || message.startsWith("!"));
+  // A user message delivered while Claude Code's `/login` dialog waits for the
+  // OAuth code IS the code: the prefix would make Claude reject it ("That
+  // doesn't look like the full code"). Deliver it verbatim. Only user sends
+  // qualify; an agent's or the watchdog's message keeps its prefix. The pane
+  // is read only for a user send that would otherwise be prefixed.
+  const loginCode = !raw && !fromId && !userPassthrough && await paneAwaitsLoginCode(tmuxSession);
   // A team fan-out (§16.4) carries the team name on the queued message; the
   // delivery prefix gains an ` in @<team>` clause so the recipient learns the
   // reply target by example. The stored team name is BARE (no `@`), so we add a
@@ -4514,7 +4541,7 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
     : "";
   let fullMessage = message;
   let userLabel = "";
-  if (!raw && !userPassthrough) {
+  if (!raw && !userPassthrough && !loginCode) {
     if (fromId) {
       let label: string;
       if (queued.peerSender) {
@@ -4588,6 +4615,10 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
   } else if (userPassthrough) {
     // Delivered verbatim (no prefix) — a user slash/bang command passthrough.
     await logAgent(agentDir, `Received command from user: ${message}`);
+  } else if (loginCode) {
+    // Delivered verbatim into the login dialog. The code is a credential, so
+    // the log line leaves it out.
+    await logAgent(agentDir, "Received login code from user (not logged)");
   } else if (fromId) {
     await logAgent(agentDir, `Received message from ${fromId}: ${message}`);
   } else {

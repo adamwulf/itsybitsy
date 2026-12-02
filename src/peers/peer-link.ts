@@ -1363,10 +1363,10 @@ export async function requestPermissions(conn: PairConnection, request: RemotePe
 }
 
 /**
- * Send Escape to one of the other install's agents ([Send Esc], SPEC §20.4
+ * Send Escape to a peer's agent or system coordinator ([Send Esc], SPEC §20.4
  * "Remote Esc"). A lost reply just fails: Esc changes nothing to check.
  */
-export function requestAgentEsc(conn: PairConnection, repo: string, id: string, setTimer: Timer): Promise<void> {
+export function requestAgentEsc(conn: PairConnection, { repo, id }: RemoteEscRequest, setTimer: Timer): Promise<void> {
   const bytes = encodeJson({ op: "agent-esc", repo, id });
   if (bytes.length > PEER_MAX_REQUEST_BYTES) return Promise.reject(new Error("Esc request exceeds the request limit"));
   return clientExchange(conn, bytes, payload => decodeReply(payload, {

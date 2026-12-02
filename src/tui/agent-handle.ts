@@ -109,12 +109,8 @@ export interface MessageRecipient {
    * frozen until the returned promise settles.
    */
   send(text: string, controls: SendDialogControls): Promise<unknown>;
-  /**
-   * [Send Esc]: close the dialog and send Esc to the agent's session, on
-   * this machine or, for a remote agent, on its own (SPEC §20.4 "Remote
-   * Esc"). A peer's system coordinator has none.
-   */
-  readonly sendEsc?: () => void;
+  /** Close the dialog and send Escape to the recipient's session on its own machine. */
+  readonly sendEsc: () => void;
 }
 
 export interface AgentHandle extends RowAccess, MessageRecipient {
@@ -302,15 +298,18 @@ function sendRemote(ctx: HandleCtx, remote: RemoteMessageEntry, text: string, co
   });
 }
 
-/**
- * A remote row the send dialog sends to (SPEC §20.5): `Send message to
- * <peer>/<target>:`. A remote agent's handle adds [Send Esc], and handleSend
- * its `To:` field; a peer coordinator has neither. The remote send shows its
- * own notices.
- */
+/** The send dialog's actions for a remote agent or system coordinator (SPEC §20.5). */
 function remoteRecipient(ctx: HandleCtx, remote: RemoteMessageEntry): MessageRecipient {
+  const name = remoteTitle(remote);
   return {
-    sendLabel: remoteTitle(remote),
+    sendLabel: name,
+    sendEsc: () => {
+      ctx.closeDialog();
+      ctx.runRemoteEsc(remote).then(
+        () => ctx.setNotice(`Sent Esc to ${name}`, "info"),
+        (err) => ctx.setNotice(`Failed to send Esc to ${name}: ${errorMessage(err)}`, "error"),
+      );
+    },
     send: async (text, controls) => {
       if (await sendRemote(ctx, remote, text, controls)) controls.accepted();
     },
@@ -599,16 +598,6 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
     refusal: () => READ_ONLY,
 
     ...remoteRecipient(ctx, row),
-    // As the local [Send Esc]: the dialog closes, then the notice names the
-    // agent as the dialog's title does. The request is a pending command.
-    sendEsc: () => {
-      ctx.closeDialog();
-      const name = remoteTitle(row);
-      ctx.runRemoteEsc(row).then(
-        () => ctx.setNotice(`Sent Esc to ${name}`, "info"),
-        (err) => ctx.setNotice(`Failed to send Esc to ${name}: ${(err as Error).message}`, "error"),
-      );
-    },
 
     retire: async () => { await run({ action: "retire" }); },
     // The state the peer last reported; the peer checks it again.

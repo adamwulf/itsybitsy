@@ -107,7 +107,7 @@ import {
 } from "./remote-lifecycle";
 import { acceptRemoteAcknowledge, type RemoteQuestionDeps } from "./remote-questions";
 import { acceptRemotePermission, type RemotePermissionDeps, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
-import { acceptRemoteEsc, type RemoteEscDeps } from "./remote-esc";
+import { acceptRemoteEsc, type RemoteEscDeps, type RemoteEscRequest } from "./remote-esc";
 import { effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability } from "../agent-permissions";
 import { detectAgentStates, readRepoAgents } from "../agents";
 import {
@@ -1141,17 +1141,17 @@ export class PeerService {
   }
 
   /**
-   * [Send Esc] on a paired machine's agent (SPEC §20.4 "Remote Esc"): the
+   * [Send Esc] on a paired machine's agent or coordinator (SPEC §20.4 "Remote Esc"): the
    * startup caller decision worded as for a send, since the button sits in
    * the send dialog, then the pairing and the connected link.
    */
-  async sendRemoteEsc(peerId: string, repo: string, id: string): Promise<void> {
+  async sendRemoteEsc(peerId: string, target: RemoteEscRequest): Promise<void> {
     if (this.remoteStartDenial !== null) throw new Error(remoteSendDenial(this.remoteStartDenial));
     const machine = await this.peerName(peerId);
     if (machine === null) throw new Error("Machine is no longer paired");
     const conn = this.poller.connectedConnection(peerId);
     if (!conn) throw new Error(`${machine} is disconnected`);
-    await requestAgentEsc(conn, repo, id, this.deps.setTimer);
+    await requestAgentEsc(conn, target, this.deps.setTimer);
   }
 
   /** The connected link for `S` on `peerId`'s agent: the startup caller decision worded for snapshots, the pairing, the link. */

@@ -274,6 +274,7 @@ export interface ActionCtx {
     filteredQuestions: PendingQuestion[];
     questionsSelectedIndex: number;
     scrollOffset: number;
+    scrollBy(delta: number): void;
     repoCoordinatorScrollBack: number;
     errors: string[];
     orphanedTmuxSessions: string[];
@@ -2257,7 +2258,7 @@ export function handleScrollUp(ctx: ActionCtx) {
   ctx.coordinatorPane.scrollUp(SCROLL_STEP);
   ctx.channelPane.scrollUp(SCROLL_STEP);
   ctx.teamLogPane.scrollUp(SCROLL_STEP);
-  ctx.rightPane.scrollOffset += SCROLL_STEP;
+  ctx.rightPane.scrollBy(SCROLL_STEP);
   ctx.rightPane.repoCoordinatorScrollBack += SCROLL_STEP;
   ctx.systemDashboard.scrollUp(SCROLL_STEP);
   ctx.rightPane.updateContent();
@@ -2275,7 +2276,7 @@ export function handleScrollDown(ctx: ActionCtx) {
   ctx.coordinatorPane.scrollDown(SCROLL_STEP);
   ctx.channelPane.scrollDown(SCROLL_STEP);
   ctx.teamLogPane.scrollDown(SCROLL_STEP);
-  ctx.rightPane.scrollOffset = Math.max(0, ctx.rightPane.scrollOffset - SCROLL_STEP);
+  ctx.rightPane.scrollBy(-SCROLL_STEP);
   ctx.rightPane.repoCoordinatorScrollBack = Math.max(0, ctx.rightPane.repoCoordinatorScrollBack - SCROLL_STEP);
   ctx.systemDashboard.scrollDown(SCROLL_STEP);
   ctx.rightPane.updateContent();

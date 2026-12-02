@@ -11556,7 +11556,7 @@ describe("Unified peer repos in the Agents tree", () => {
     service.set({ peers: [c!, b!].map(link => ({ ...link, pairedAt: "x" })), links: [c!, b!] });
     expect(keyOf(dashboard)).toBe(PEER_C + "/@system");
     expect(stripAnsi(dashboard.infoPanel.render(60).join("\n"))).toContain("Machine: Laptop C · offline");
-    const permittedAscii = new Set([..."jkJK123V@?/I;ls.ahATEH", "\t", "\x03"]);
+    const permittedAscii = new Set([..."jkJK123V@?/I;l:Ls.ahATEH", "\t", "\x03"]);
     const ascii = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i));
     for (const key of permittedAscii) expect(dashboard.refuseKey(key)).toBe(false);
     const refused = new Set([
@@ -17390,8 +17390,8 @@ describe("footer and palette regressions (plan Phase 6)", () => {
       "setup: Peers tab — I",
       "scroll up — ;",
       "scroll down — l",
-      "jump to scroll start — :",
-      "jump to scroll end — L",
+      "scroll all the way with ; — :",
+      "scroll all the way with l — L",
     ]);
   });
 });

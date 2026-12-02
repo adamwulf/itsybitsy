@@ -170,10 +170,10 @@ export const ACTIONS = [
     help: { section: "Scroll", key: ";", text: "scroll up" } },
   { id: "scroll-down", keys: ["l"], capability: "scroll", run: d => d.scrollOutput(false), palette: "scroll down — l",
     help: { section: "Scroll", key: "l", text: "scroll down" } },
-  { id: "scroll-start", keys: [":", named(Key.shift(";"))], capability: "scroll", run: d => d.jumpScrollToEdge(true), palette: "jump to scroll start — :",
-    help: { section: "Scroll", key: "Shift+; (:)", text: "jump to scroll start" } },
-  { id: "scroll-end", keys: ["L", named(Key.shift("l"))], capability: "scroll", run: d => d.jumpScrollToEdge(false), palette: "jump to scroll end — L",
-    help: { section: "Scroll", key: "Shift+L", text: "jump to scroll end" } },
+  { id: "scroll-start", keys: [":", named(Key.shift(";"))], capability: "scroll", run: d => d.jumpScrollToEdge(true), palette: "scroll all the way with ; — :",
+    help: { section: "Scroll", key: "Shift+; (:)", text: "scroll all the way with ;" } },
+  { id: "scroll-end", keys: ["L", named(Key.shift("l"))], capability: "scroll", run: d => d.jumpScrollToEdge(false), palette: "scroll all the way with l — L",
+    help: { section: "Scroll", key: "Shift+L", text: "scroll all the way with l" } },
 
   // Actions
   { id: "send", keys: ["s"], capability: "send", run: d => agentActions.handleSend(d), palette: "send message — s", footer: "s: send",

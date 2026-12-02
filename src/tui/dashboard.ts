@@ -2589,7 +2589,7 @@ export class DashboardComponent implements Component {
       // output, and a tail log reads the lines the scroll needs
       // (handleScrollUp). A peer coordinator has no right pane.
       if (this.remoteSelection?.kind === "remote-agent") {
-        this.rightPane.scrollOffset = Math.max(0, this.rightPane.scrollOffset + (up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP));
+        this.rightPane.scrollBy(up ? agentActions.SCROLL_STEP : -agentActions.SCROLL_STEP);
         this.rightPane.updateContent();
         const mode = this.rightPane.mode;
         if (isTailLogMode(mode)) this.loadTailLogIfNeeded(mode);

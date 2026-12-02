@@ -4262,7 +4262,11 @@ describe("runPerAgentWatchdog", () => {
         return makeSpawnResult();
       });
       try {
-        for (const pane of [backSelected, prompt]) {
+        tmuxPollerSpawnCtx.set(() => makeSpawnResult(1, "", "capture failed"));
+        expect((await drainOutbox(agent, dir)).ok).toBe(false);
+        expect(await readOutbox(dir)).toHaveLength(1);
+        expect(sent).toHaveLength(0);
+        for (const pane of ["\n    \n", backSelected, prompt]) {
           tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, pane));
           await drainOutbox(agent, dir, { recheckQueue: true });
           expect(await readOutbox(dir)).toHaveLength(1);

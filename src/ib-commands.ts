@@ -79,7 +79,7 @@ import {
 } from "./agent-lifecycle";
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
-import { captureTmuxOutput, listTmuxSessions } from "./tmux-poller";
+import { captureTmuxOutputResult, listTmuxSessions } from "./tmux-poller";
 import { codexFolderTrustSelection } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
@@ -4651,8 +4651,11 @@ export async function drainOutbox(
       // would be lost. Leave the queue for the watchdog's next drain.
       const session = agent.meta.tmux_session;
       if (session && isValidTmuxSession(session) && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
-        const pane = await captureTmuxOutput(session, 0);
-        if (pane && codexFolderTrustSelection(pane)) break;
+        const pane = await captureTmuxOutputResult(session, 0);
+        if (pane.status === "error") {
+          return { ok: false, exitCode: 1, stdout: "", stderr: `Cannot inspect the Codex pane for ${agent.id}: ${pane.error}` };
+        }
+        if (!pane.output.trim() || codexFolderTrustSelection(pane.output)) break;
       }
       for (const queued of batch) {
         const settleGap = sendDelayOverrideMs ?? DRAIN_SETTLE_GAP_MS;

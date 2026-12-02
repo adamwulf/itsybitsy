@@ -676,6 +676,12 @@ describe("REPO mode with coordinator", () => {
       "  " + "x".repeat(97) + "█", expect.stringContaining("[Send]"), "accept edits",
     ]);
 
+    rp.repoCoordinatorOutput += "\noption two\noption three\noption four";
+    const crowded = rp.render(100).slice(-7).map(stripAnsi);
+    expect(crowded.filter(row => row.includes("x".repeat(97)))).toHaveLength(3);
+    expect(crowded.at(-3)).toContain("[Send]");
+    expect(crowded.slice(-2)).toEqual(["accept edits", "option two"]);
+
     rp.repoCoordinatorHeightOffset = -10;
     expect(rp.render(100).slice(-2).map(stripAnsi)).toEqual([
       "  " + "x".repeat(97) + "█", expect.stringContaining("[Send]"),

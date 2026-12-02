@@ -265,11 +265,12 @@ function wrapDraftLine(line: string, width: number): string[] {
   let row = "";
   let rowWidth = 0;
   let gap = "";
-  // Break on whitespace except nonbreaking, figure, and narrow nonbreaking spaces.
-  for (const match of line.matchAll(/([^\S\u00a0\u2007\u202f]+)|[\S\u00a0\u2007\u202f]+/gu)) {
-    const token = match[0];
-    const space = match[1] !== undefined;
-    if (space && match.index > 0 && match.index + token.length < line.length) {
+  // Unicode whitespace and zero-width space allow breaks, except the three
+  // nonbreaking space characters. Captured gaps alternate with words.
+  const tokens = line.split(/([[\p{White_Space}\u200b]--[\u00a0\u2007\u202f]]+)/v);
+  for (const [i, token] of tokens.entries()) {
+    if (!token) continue;
+    if (i % 2 === 1 && tokens[i - 1] && tokens[i + 1]) {
       // An inter-word gap is displayed only if both words fit on this row.
       gap = token;
       continue;

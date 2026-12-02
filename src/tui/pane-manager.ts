@@ -808,9 +808,12 @@ export class RightPaneComponent implements Component {
       lines.push(...coordLines);
       if (showInputField) {
         const inputLines = this.repoCoordinatorInputField!.render(width);
-        // Keep the end of the draft and [Send] visible in a short coordinator pane.
-        const availableRows = Math.max(2, coordinatorHeight - coordLines.length - this.repoCoordinatorStatusLines.length);
-        lines.push(...inputLines.slice(Math.max(0, inputLines.length - availableRows)), ...this.repoCoordinatorStatusLines);
+        // Drop the input's top divider first, then scroll the draft from the top.
+        // The coordinator status/menu gets the rows left below [Send].
+        const availableRows = coordinatorHeight - coordLines.length;
+        const crowded = inputLines.length + this.repoCoordinatorStatusLines.length > availableRows;
+        const offset = Math.max(crowded ? 1 : 0, inputLines.length - availableRows);
+        lines.push(...inputLines.slice(offset), ...this.repoCoordinatorStatusLines);
       }
     }
 

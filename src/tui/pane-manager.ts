@@ -299,7 +299,7 @@ export class RightPaneComponent implements Component {
    * is shown, to trim the coordinator's own input box and surface its status
    * bar below our input — matching the system coordinator's behavior.
    */
-  private repoCoordinatorView = new CaptureView();
+  readonly repoCoordinatorView = new CaptureView();
 
   /** Per-repo coordinator tmux output (raw) for REPO mode; null before the first poll */
   get repoCoordinatorOutput(): string | null {
@@ -321,7 +321,8 @@ export class RightPaneComponent implements Component {
   /** Height offset for the coordinator split in REPO mode (positive = more coordinator). Splits the full main area vertically between repo info and coordinator tmux. */
   repoCoordinatorHeightOffset = 0;
   /** Lines scrolled back from the bottom of the per-repo coordinator tmux output. 0 = follow newest. */
-  repoCoordinatorScrollBack = 0;
+  get repoCoordinatorScrollBack(): number { return this.repoCoordinatorView.scrollBack; }
+  set repoCoordinatorScrollBack(offset: number) { this.repoCoordinatorView.scrollBack = offset; }
   /** The coordinator agent for the selected repo (if any) */
   repoCoordinatorAgent: Agent | null = null;
   /** Input field for sending messages to the per-repo coordinator */
@@ -362,7 +363,6 @@ export class RightPaneComponent implements Component {
   resetRepoCoordinator(): void {
     this.repoCoordinatorView.reset();
     this.repoCoordinatorHasPolled = false;
-    this.repoCoordinatorScrollBack = 0;
     this.repoCoordinatorStatusLines = [];
   }
 
@@ -634,7 +634,11 @@ export class RightPaneComponent implements Component {
       return lines;
     }
 
-    if (!this.repoCoordinatorHasPolled) {
+    const view = this.repoCoordinatorCapture();
+    const geometry = { width, height: contentHeight, trimChrome, pin: "bottom" } as const;
+    view.rememberGeometry(geometry);
+
+    if (!this.repoCoordinatorHasPolled && !this.repoCoordinatorView.hasHistory) {
       const padLines: string[] = [];
       while (padLines.length < contentHeight - 1) padLines.push(" ");
       padLines.push(truncateToWidth(` ${DIM}Starting coordinator...${RESET}`, width, ""));
@@ -663,11 +667,7 @@ export class RightPaneComponent implements Component {
     // surface its status bar via repoCoordinatorStatusLines; otherwise wrap the
     // full capture (over-width ─ separators/dividers collapse to one row in the
     // wrap path either way). The stored offset is clamped to what it can show.
-    const view = this.repoCoordinatorCapture();
-    const body = view.body({
-      width, height: contentHeight, scrollBack: this.repoCoordinatorScrollBack, trimChrome, pin: "bottom",
-    });
-    this.repoCoordinatorScrollBack = body.offset;
+    const body = view.renderBody(geometry);
     lines.push(...body.lines);
     return lines;
   }

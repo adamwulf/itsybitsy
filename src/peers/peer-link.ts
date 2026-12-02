@@ -240,8 +240,10 @@ export interface PeerSnapshot {
 
 export type PeerPaneTarget = { op: "coordinator-pane" } | { op: "agent-pane"; repo: string; id: string };
 
+export const PEER_MAX_PANE_LINES = 5_000;
+
 export function clampPaneLines(lines: number): number {
-  return Math.min(5000, Math.max(200, Math.trunc(lines)));
+  return Math.min(PEER_MAX_PANE_LINES, Math.max(200, Math.trunc(lines)));
 }
 
 /**

@@ -66,7 +66,7 @@ import { TypePickerKeyboard } from "./type-picker-keyboard";
 import { installTerminalCleanup } from "./terminal-cleanup";
 import { installWatchCrashHandlers, type WatchCrashHandlers } from "./watch-crash";
 import { wrapSingleLine, wordWrapLines, wordWrapSingleLine, padLines } from "./wrap";
-import { CaptureView, captureBudget, noSessionPanel, openedInTerminalPanel } from "./capture-view";
+import { CaptureView, noSessionPanel, openedInTerminalPanel } from "./capture-view";
 import { RemotePane } from "./remote-pane";
 import { PeerPanePoller, type PeerPaneSource } from "./peer-pane-poller";
 import { RemotePrompt } from "./remote-prompt";
@@ -191,7 +191,8 @@ export class TmuxPaneComponent implements Component {
   /** Whether at least one poll has completed for the current agent */
   hasPolled = false;
   /** Lines scrolled back from the bottom. 0 = following newest output. */
-  scrollBack = 0;
+  get scrollBack(): number { return this.captureView.scrollBack; }
+  set scrollBack(offset: number) { this.captureView.scrollBack = offset; }
   /** Available display height, set by dashboard before render */
   displayHeight = 20;
   /** Whether the agent's tmux session has an attached external client */
@@ -216,22 +217,22 @@ export class TmuxPaneComponent implements Component {
    * times between polls (input-field height, status-line count, then the
    * actual render); the caches keep repeated renders O(1).
    */
-  private view = new CaptureView();
+  readonly captureView = new CaptureView();
 
   /** The poller's last capture ("" for none or a missing session). */
   get rawOutput(): string {
-    return this.view.raw ?? "";
+    return this.captureView.raw ?? "";
   }
 
   set rawOutput(raw: string) {
-    this.view.raw = raw;
+    this.captureView.raw = raw;
   }
 
   invalidate(): void {}
 
   /** The capture as the agent's CLI draws it, so the view slices the right input box. */
   private syncCli(): void {
-    this.view.cli = metadataCliOrClaude(this.agent?.meta.model);
+    this.captureView.cli = metadataCliOrClaude(this.agent?.meta.model);
   }
 
   /**
@@ -241,14 +242,13 @@ export class TmuxPaneComponent implements Component {
    */
   getWrapped(width: number): string[] {
     this.syncCli();
-    return this.view.wrapped(width, this.trimInputSeparator);
+    return this.captureView.wrapped(width, this.trimInputSeparator);
   }
 
   /** Reset state when switching agents */
   resetForAgent() {
-    this.view.reset("");
+    this.captureView.reset("");
     this.hasPolled = false;
-    this.scrollBack = 0;
     this.clientAttached = false;
     this.onReset?.();
   }
@@ -272,17 +272,19 @@ export class TmuxPaneComponent implements Component {
     this.statusLines = [];
     if (!this.trimInputSeparator || !this.rawOutput) return;
     this.syncCli();
-    this.statusLines = this.view.statusLines(width);
+    this.statusLines = this.captureView.statusLines(width);
   }
 
   render(width: number): string[] {
     if (!this.agent && !this.agentless) {
       return padLines([truncateToWidth(`${DIM}No agent selected${RESET}`, width, "")], this.displayHeight);
     }
+    const geometry = { width, height: this.displayHeight, trimChrome: this.trimInputSeparator };
+    this.captureView.rememberGeometry(geometry);
 
     // Agentless mode: simplified state handling (no clientAttached/stopped display)
     if (this.agentless) {
-      if (!this.hasPolled) {
+      if (!this.hasPolled && !this.captureView.hasHistory) {
         return padLines([
           truncateToWidth(`${DIM}Waiting for output...${RESET}`, width, ""),
         ], this.displayHeight);
@@ -323,10 +325,7 @@ export class TmuxPaneComponent implements Component {
     // gets word-wrapped to the current width. The stored offset is clamped to
     // what this output can show.
     this.syncCli();
-    const body = this.view.body({
-      width, height: this.displayHeight, scrollBack: this.scrollBack, trimChrome: this.trimInputSeparator,
-    });
-    this.scrollBack = body.offset;
+    const body = this.captureView.renderBody(geometry);
     return body.lines;
   }
 }
@@ -921,13 +920,19 @@ export class DashboardComponent implements Component {
       // sends no request. A dialog, the expanded tree or a full-width mode
       // (the agent's questions, DIFF, DENIALS, ERRORS) cover the pane: reads
       // pause, and a late result is discarded.
-      this.remotePanePoller.setTarget(denial === null && visible && !this.remoteFullWidthVisible ? source : null, this.remotePane.captureLines());
+      this.remotePanePoller.setTarget(
+        denial === null && visible && !this.remoteFullWidthVisible ? source : null, this.remotePane.captureLines());
       // A new model on the same source: the pane dropped its capture, so read again now.
       if (dropped) this.remotePanePoller.refresh();
     } else {
       this.remotePanePoller.setTarget(null, this.remotePane.captureLines());
       this.remotePane.select(null);
     }
+    const capture = this.visibleCapture;
+    if (capture !== "agent") this.tmuxPane.captureView.cancelJump();
+    if (capture !== "system") this.coordinatorPane.captureView.cancelJump();
+    if (capture !== "repo") this.rightPane.repoCoordinatorView.cancelJump();
+    if (capture !== "remote") this.remotePane.captureView.cancelJump();
     // Read a remote agent's prompt only while INITIAL PROMPT shows it.
     this.remotePrompt.select(row?.kind === "remote-agent" && this.rightPane.mode === "INITIAL PROMPT" && visible
       && this.tmuxPoller.isRunning() && this.peerService
@@ -2580,6 +2585,46 @@ export class DashboardComponent implements Component {
     this.tui?.requestRender();
   }
 
+  private get visibleCapture(): "agent" | "system" | "repo" | "remote" | null {
+    if (this._dialog || this.teamChannelVisible || this.expandedAgentsTreeVisible) return null;
+    if ((process.stdout.rows || MIN_TERMINAL_HEIGHT) < MIN_TERMINAL_HEIGHT
+      || (process.stdout.columns || MIN_TERMINAL_WIDTH) < MIN_TERMINAL_WIDTH) return null;
+    if (this.activeSelectionSource === "agents" && this.agentTree.isSystemCoordinatorSelected) {
+      return this.coordinatorViewMode === "TMUX" && this.coordinatorPane.displayHeight > 0 ? "system" : null;
+    }
+    const remote = this.remoteSelection;
+    if (remote) {
+      return remote.kind !== "remote-repo-header" && !this.remoteFullWidthVisible
+        && !this.remotePane.clientAttached && this.remotePane.displayHeight > 0 ? "remote" : null;
+    }
+    if (this.rightPane.mode === "REPO" && this.rightPane.repoCoordinatorAgent) return "repo";
+    return this.tmuxPane.agent && !this.tmuxPane.clientAttached && this.tmuxPane.displayHeight > 0
+      && !FULL_WIDTH_MODES.has(this.rightPane.mode)
+      ? "agent" : null;
+  }
+
+  /** Jump the displayed terminal capture to its oldest available row or the live tail. */
+  async jumpCaptureToEdge(up: boolean): Promise<void> {
+    const target = this.visibleCapture;
+    if (target === null) return;
+    const { view, poller, height } = target === "remote"
+      ? { view: this.remotePane.captureView, poller: this.remotePanePoller, height: this.remotePane.displayHeight }
+      : target === "system"
+        ? { view: this.coordinatorPane.captureView, poller: this.coordinatorPoller, height: this.coordinatorPane.displayHeight }
+        : target === "repo"
+          ? { view: this.rightPane.repoCoordinatorView, poller: this.repoCoordinatorPoller,
+            height: this.rightPane.computeRepoCoordinatorSplit().coordinatorHeight }
+          : { view: this.tmuxPane.captureView, poller: this.tmuxPoller, height: this.tmuxPane.displayHeight };
+    if (up) {
+      const applied = await view.jumpToBeginning(current => poller.captureBeginning(current), () => this.visibleCapture === target);
+      if (!applied) return;
+    } else {
+      view.scrollBack = 0;
+      poller.refresh(view.captureLines(height));
+    }
+    this.tui?.requestRender();
+  }
+
   scrollOutput(up: boolean): void {
     // A remote agent's full-width modes hide its capture: scroll the right pane, as for a local agent.
     if (remoteMessageTarget(this.remoteSelection) && !this.remoteFullWidthVisible) {
@@ -3524,6 +3569,7 @@ export class DashboardComponent implements Component {
 
       if (attached !== wasAttached) {
         this.tmuxPane.clientAttached = attached;
+        if (attached) this.tmuxPane.captureView.cancelJump();
         // When an external client (e.g. Ghostty) DETACHES, re-pin the window to
         // PINNED_TMUX_WIDTH. openInGhostty attaches with `tmux set-option
         // window-size latest` (src/ghostty.ts), so tmux re-fit the window to the
@@ -3553,6 +3599,7 @@ export class DashboardComponent implements Component {
       // The pane may not have taken the new selection yet; it does before the next check.
       if (this.remotePane.terminalSession !== session || this.remotePane.clientAttached === attached) return;
       this.remotePane.clientAttached = attached;
+      if (attached) this.remotePane.captureView.cancelJump();
       this.tui?.requestRender();
     }, untilDeselected);
   }
@@ -4406,8 +4453,7 @@ export class DashboardComponent implements Component {
       const statusLinesCount = this.coordinatorPane.statusLines.length;
       const inputFieldHeight = showCoordInput ? this.coordinatorInputField.getHeight(mainWidth) + statusLinesCount : 0;
       this.coordinatorPane.displayHeight = Math.max(0, availableHeight - inputFieldHeight);
-      // Match tmuxPane: only capture as much scrollback as the pane will actually render.
-      this.coordinatorPoller.setLines(captureBudget(this.coordinatorPane.displayHeight, this.coordinatorPane.scrollBack));
+      this.coordinatorPoller.setLines(this.coordinatorPane.captureView.captureLines(this.coordinatorPane.displayHeight));
 
       const tmuxLines = this.coordinatorPane.render(mainWidth);
 
@@ -4497,17 +4543,14 @@ export class DashboardComponent implements Component {
       const inputFieldHeight = overlayLines.length;
       this.tmuxPane.displayHeight = showInputField ? availableHeight - inputFieldHeight : availableHeight;
       this.rightPane.displayHeight = availableHeight;
-      // Cap tmux capture-pane scrollback to what's actually visible (captureBudget:
-      // +10 for trimInputSeparator, and a 200-line floor so parseStatusLines
-      // separator detection always has plenty of context).
-      this.tmuxPoller.setLines(captureBudget(this.tmuxPane.displayHeight, this.tmuxPane.scrollBack));
+      this.tmuxPoller.setLines(this.tmuxPane.captureView.captureLines(this.tmuxPane.displayHeight));
       // Per-repo coordinator capture: size scrollback to the coordinator
       // section's height in REPO mode. The section renders within the
       // full-main-width REPO view (vertical split: repo info on top,
       // coordinator tmux on bottom).
       if (this.rightPane.repoCoordinatorAgent) {
         const { coordinatorHeight } = this.rightPane.computeRepoCoordinatorSplit();
-        this.repoCoordinatorPoller.setLines(captureBudget(coordinatorHeight, this.rightPane.repoCoordinatorScrollBack));
+        this.repoCoordinatorPoller.setLines(this.rightPane.repoCoordinatorView.captureLines(coordinatorHeight));
       }
       this.splitPane.fullWidth = isFullWidth;
       const splitLines = this.splitPane.render(mainWidth);

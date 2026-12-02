@@ -1,4 +1,4 @@
-import { clampPaneLines, cleanRemoteText, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
+import { clampPaneLines, cleanRemoteText, PEER_MAX_PANE_LINES, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
 
 /** A pane on a paired machine: a remote agent's or the peer's system coordinator. */
 export interface PeerPaneSource {
@@ -14,6 +14,7 @@ export interface PeerPanePollerEvents {
 }
 
 type Delivery = { kind: "output"; state: string; text: string | null } | { kind: "error"; message: string };
+type BeginningRead = { current: () => boolean; resolve: (text: string | null) => void };
 
 /**
  * Polls one remote pane over the peer link, the remote counterpart of
@@ -34,6 +35,8 @@ export class PeerPanePoller {
   private inFlight = new Set<string>();
   private lines = clampPaneLines(200);
   private last: Delivery | null = null;
+  private beginning: BeginningRead | null = null;
+  private refreshPending = false;
 
   constructor(
     private fetch: (peerId: string, target: PeerPaneTarget, lines: number) => Promise<PeerPane>,
@@ -61,6 +64,9 @@ export class PeerPanePoller {
     this.key = key;
     this.source = null;
     this.last = null;
+    this.beginning?.resolve(null);
+    this.beginning = null;
+    this.refreshPending = false;
     this.lines = clampPaneLines(lines);
     if (source === null) return;
     // A fresh identity, so a result for an earlier selection of the same pane is stale.
@@ -88,30 +94,61 @@ export class PeerPanePoller {
    * Read the current source again now (or once the peer's slot frees), and
    * deliver the result even if it equals the last one: the pane dropped its
    * copy without the source changing (a new model for the same agent).
+   * A supplied line budget supersedes any read already out, as on a jump to the tail.
    */
-  refresh(): void {
+  refresh(lines?: number): void {
+    if (lines !== undefined) {
+      this.lines = clampPaneLines(lines);
+      this.refreshPending = true;
+    }
     this.last = null;
-    if (this.source) void this.poll(this.source);
+    if (!this.source) return;
+    void this.poll(this.source);
+  }
+
+  /** One read at the peer's existing line limit, sharing its normal read slot. */
+  captureBeginning(current: () => boolean): Promise<string | null> {
+    if (!this.source || !current()) return Promise.resolve(null);
+    this.beginning?.resolve(null);
+    const { promise, resolve } = Promise.withResolvers<string | null>();
+    this.beginning = { current, resolve };
+    void this.poll(this.source);
+    return promise;
   }
 
   private async poll(source: PeerPaneSource): Promise<void> {
     const id = source.peerId;
     if (this.source !== source || this.inFlight.has(id)) return;
+    let beginning = this.beginning;
+    this.beginning = null;
+    if (beginning && !beginning.current()) {
+      beginning.resolve(null);
+      beginning = null;
+    }
+    if (!beginning) this.refreshPending = false;
     this.inFlight.add(id);
     const lines = this.lines;
     try {
-      const pane = await this.fetch(id, source.target, lines);
-      if (source !== this.source) return;
+      const pane = await this.fetch(id, source.target, beginning ? PEER_MAX_PANE_LINES : lines);
+      const current = source === this.source;
+      if (beginning) {
+        beginning.resolve(current && beginning.current() ? pane.text : null);
+        return;
+      }
+      if (!current || this.refreshPending) return;
       this.deliver({ kind: "output", state: pane.state, text: pane.text }, () => this.events.onOutput(pane));
     } catch (err) {
-      if (source !== this.source) return;
+      beginning?.resolve(null);
+      if (source !== this.source || (beginning ? !beginning.current() : this.refreshPending)) return;
       const message = cleanRemoteText(err instanceof Error ? err.message : String(err)) || "Pane read failed";
       this.deliver({ kind: "error", message }, () => this.events.onError(message));
     } finally {
       this.inFlight.delete(id);
-      // Another pane on this peer, or a new line count, may have waited for the slot.
+      // A changed source or budget, a jump, or a tail refresh can wait for this slot.
       const current = this.source;
-      if (current?.peerId === id && (current !== source || this.lines !== lines)) void this.poll(current);
+      if (current?.peerId === id && (current !== source || this.lines !== lines || this.beginning || this.refreshPending)) {
+        void this.poll(current);
+      }
     }
   }
 

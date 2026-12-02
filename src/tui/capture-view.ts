@@ -8,10 +8,8 @@
  * links), the CLI whose input box is sliced off it, and the chrome-slice and
  * wrap caches. `body()` draws the scroll window with its `── ↓ N lines below
  * ──` indicator; `statusLines()` the CLI's status lines from below its input
- * box. Each pane keeps its own placeholder states and decides what to do with
- * the clamped offset `body()` returns: a local pane stores it, RemotePane
- * holds the offset it was asked for until a larger capture arrives (SPEC
- * §20.5).
+ * box. Each pane keeps its own placeholder states. A remote pane can hold
+ * its requested offset until a larger capture arrives (SPEC §20.5).
  */
 
 import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
@@ -34,8 +32,8 @@ export interface CaptureBodyOptions {
   width: number;
   /** Rows to fill, the error line included. */
   height: number;
-  /** Rows scrolled back from the newest output. */
-  scrollBack: number;
+  /** Rows scrolled back from the newest output, or the oldest retained row. */
+  scrollBack: number | "beginning";
   /** Slice the CLI's input box off before wrapping. */
   trimChrome: boolean;
   /**
@@ -59,7 +57,14 @@ export interface CaptureBody {
 
 export class CaptureView {
   /** The capture, or null when none has arrived. */
-  raw: string | null = null;
+  private liveRaw: string | null = null;
+  /** Retain a large read while browsing it. Regular polls keep the live tail ready. */
+  private history: string | null = null;
+  private beginning = false;
+  private jumpToken: object | null = null;
+  private offset = 0;
+  private maxOffset = 0;
+  private lastGeometry: Omit<CaptureBodyOptions, "scrollBack"> | null = null;
   /** The CLI whose input box `chromeSlice()` looks for. */
   cli: AgentCli = "claude";
   /** Keyed on (raw, width); `get` hands back the array it memoizes. */
@@ -71,8 +76,69 @@ export class CaptureView {
    */
   private chromeCache: { raw: string; cli: AgentCli; slice: ChromeSlice } | null = null;
 
+  get raw(): string | null { return this.history ?? this.liveRaw; }
+  set raw(raw: string | null) { this.liveRaw = raw; }
+
+  get hasHistory(): boolean { return this.history !== null; }
+
+  get scrollBack(): number {
+    if (this.beginning && this.lastGeometry) {
+      return this.body({ ...this.lastGeometry, scrollBack: "beginning" }).offset;
+    }
+    return this.offset;
+  }
+
+  set scrollBack(offset: number) {
+    this.cancelJump();
+    this.beginning = false;
+    this.offset = offset;
+    if (offset === 0) this.clearHistory();
+  }
+
+  scrollBy(lines: number): void {
+    const offset = this.scrollBack;
+    // On a remote pane, up can ask for a larger capture. Down starts from
+    // what was actually drawn if the requested offset exceeded that capture.
+    const from = lines < 0 && !this.beginning ? Math.min(offset, this.maxOffset) : offset;
+    this.scrollBack = Math.max(0, from + lines);
+  }
+
+  captureLines(height: number): number {
+    return captureBudget(height, this.hasHistory ? 0 : this.offset);
+  }
+
+  cancelJump(): void {
+    this.jumpToken = null;
+  }
+
+  private clearHistory(): void {
+    if (!this.hasHistory) return;
+    this.history = null;
+    this.beginning = false;
+    this.wrapCache.reset();
+    this.chromeCache = null;
+  }
+
+  async jumpToBeginning(read: (current: () => boolean) => Promise<string | null>, visible: () => boolean): Promise<boolean> {
+    if (this.jumpToken !== null) return false;
+    const token = {};
+    this.jumpToken = token;
+    const current = () => this.jumpToken === token && visible();
+    try {
+      const raw = await read(current);
+      if (raw === null || !current()) return false;
+      this.history = raw;
+      this.beginning = true;
+      return true;
+    } finally {
+      if (this.jumpToken === token) this.cancelJump();
+    }
+  }
   /** Drop the capture and both caches. */
   reset(raw: string | null = null): void {
+    this.scrollBack = 0;
+    this.maxOffset = 0;
+    this.lastGeometry = null;
     this.raw = raw;
     this.wrapCache.reset();
     this.chromeCache = null;
@@ -100,6 +166,20 @@ export class CaptureView {
     return this.wrapCache.get(trimChrome ? this.chromeSlice().transcriptRaw : this.raw, width);
   }
 
+  /** Save the viewport even while a placeholder is drawn, for input before the next paint. */
+  rememberGeometry(options: Omit<CaptureBodyOptions, "scrollBack">): void {
+    this.lastGeometry = options;
+  }
+
+  renderBody(options: Omit<CaptureBodyOptions, "scrollBack">, keepRequestedOffset = false): CaptureBody {
+    this.rememberGeometry(options);
+    const body = this.body({ ...options, scrollBack: this.beginning ? "beginning" : this.offset });
+    this.maxOffset = body.maxOffset;
+    if (!keepRequestedOffset || this.hasHistory) this.offset = body.offset;
+    if (this.offset === 0) this.clearHistory();
+    return body;
+  }
+
   /**
    * The scroll window: the newest rows, or older ones when scrolled back,
    * with `── ↓ N lines below ──` on the last row above the error line.
@@ -111,20 +191,21 @@ export class CaptureView {
    */
   body(options: CaptureBodyOptions): CaptureBody {
     const { width, height, scrollBack, trimChrome, pin = "top", error = null } = options;
-    let rows = this.wrapped(width, trimChrome);
+    const rows = this.wrapped(width, trimChrome);
+    let length = rows.length;
     if (pin === "bottom") {
-      let end = rows.length;
-      while (end > 0 && rows[end - 1]!.trim() === "") end--;
-      rows = rows.slice(0, end);
+      while (length > 0 && rows[length - 1]!.trim() === "") length--;
     }
     const room = height - (error === null ? 0 : 1);
-    const maxOffset = Math.max(0, rows.length - room);
-    const offset = Math.min(scrollBack, maxOffset);
-    const shown = offset > 0 ? room - 1 : room;
-    const end = rows.length - offset;
+    const hasIndicator = room > 1;
+    const maxOffset = length <= room ? 0 : length - room + Number(hasIndicator);
+    const offset = scrollBack === "beginning" ? maxOffset : Math.min(scrollBack, maxOffset);
+    const showIndicator = offset > 0 && (hasIndicator || room <= 0);
+    const shown = showIndicator ? room - 1 : room;
+    const end = length - offset;
     // Below one row, `end` can be negative, and slice() then counts it from the end.
     const lines = rows.slice(Math.max(0, end - shown), end).map((row) => truncateToWidth(row, width, ""));
-    if (offset > 0) lines.push(truncateToWidth(`${DIM}── ↓ ${offset} lines below ──${RESET}`, width, ""));
+    if (showIndicator) lines.push(truncateToWidth(`${DIM}── ↓ ${offset} lines below ──${RESET}`, width, ""));
     const body = pin === "bottom"
       ? [...Array<string>(Math.max(0, room - lines.length)).fill(" "), ...lines]
       : padLines(lines, room);

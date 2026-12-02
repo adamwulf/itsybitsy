@@ -28,18 +28,18 @@ describe("body", () => {
       .toEqual({ lines: ["a", "b", "", ""], offset: 0, maxOffset: 0 });
     const body = view(numbered(10)).body({ width: 10, height: 3, scrollBack: 0, trimChrome: false });
     expect(rows(body.lines)).toEqual(["line 8", "line 9", "line 10"]);
-    expect(body.maxOffset).toBe(7);
+    expect(body.maxOffset).toBe(8);
   });
 
   test("scrolled back: the last row counts the lines below, and the offset is clamped to the output", () => {
     const v = view(numbered(10));
     const back = v.body({ width: 10, height: 4, scrollBack: 2, trimChrome: false });
     expect(rows(back.lines)).toEqual(["line 6", "line 7", "line 8", "── ↓ 2 lines below ──".slice(0, 10)]);
-    // The offset stops where the rows above it fill the pane; the indicator
-    // then takes the row the oldest line would need, as on every local pane.
+    // Count the indicator's row when clamping so the oldest line stays visible.
     const top = v.body({ width: 30, height: 4, scrollBack: 99, trimChrome: false });
-    expect(top.offset).toBe(6);
-    expect(rows(top.lines)).toEqual(["line 2", "line 3", "line 4", "── ↓ 6 lines below ──"]);
+    expect(top.offset).toBe(7);
+    expect(rows(top.lines)).toEqual(["line 1", "line 2", "line 3", "── ↓ 7 lines below ──"]);
+    expect(v.body({ width: 30, height: 1, scrollBack: 99, trimChrome: false }).lines).toEqual(["line 1"]);
   });
 
   test("bottom-pinned: trailing blank rows are dropped, without touching the cached wrap, and padding goes above", () => {
@@ -59,7 +59,7 @@ describe("body", () => {
       .toEqual(["line 5", "line 6", "down"]);
     const back = v.body({ width: 30, height: 4, scrollBack: 1, trimChrome: false, error: "down" });
     expect(rows(back.lines)).toEqual(["line 4", "line 5", "── ↓ 1 lines below ──", "down"]);
-    expect(back.maxOffset).toBe(3);
+    expect(back.maxOffset).toBe(4);
     // A one-row pane shows only the error; a pane with no rows shows nothing.
     expect(rows(v.body({ width: 30, height: 1, scrollBack: 0, trimChrome: false, error: "down" }).lines)).toEqual(["down"]);
     expect(v.body({ width: 30, height: 0, scrollBack: 0, trimChrome: false, error: "down" }).lines).toEqual([]);
@@ -80,7 +80,7 @@ describe("body", () => {
     const v = view(`first\n${joined}`);
     const body = v.body({ width: 11, height: 2, scrollBack: 1, trimChrome: false });
     expect(v.wrapped(11, false)).toEqual(["first", "word0 word1", "word2 word3", "word4 word5"]);
-    expect(body.maxOffset).toBe(2);
+    expect(body.maxOffset).toBe(3);
     expect(rows(body.lines)).toEqual(["word2 word3", "── ↓ 1 line"]);
   });
 
@@ -131,6 +131,19 @@ test("reset drops the capture and both caches", () => {
   v.raw = claudeCapture;
   expect(v.wrapped(20, true)).not.toBe(before);
   expect(v.wrapped(20, true)).toEqual(before);
+});
+
+test("a history jump supports scrolling before repaint and keeps the newest live tail ready", async () => {
+  const v = view("old tail");
+  const geometry = { width: 30, height: 3, trimChrome: false };
+  v.rememberGeometry(geometry);
+  expect(await v.jumpToBeginning(async () => numbered(300), () => true)).toBe(true);
+  v.raw = "new tail";
+  v.scrollBy(-1);
+  expect(rows(v.renderBody(geometry).lines)).toEqual(["line 2", "line 3", "── ↓ 297 lines below ──"]);
+  expect(v.captureLines(3)).toBe(200);
+  v.scrollBy(-300);
+  expect(v.renderBody(geometry).lines).toEqual(["new tail", "", ""]);
 });
 
 describe("panels", () => {

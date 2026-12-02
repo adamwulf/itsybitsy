@@ -396,11 +396,10 @@ describe("TmuxPaneComponent scroll logic", () => {
     pane.scrollBack = 999;
     const result = pane.render(80);
 
-    // maxScrollBack = max(0, 20 - 10) = 10
-    expect(pane.scrollBack).toBe(10);
+    // Nine rows of output fit above the indicator.
+    expect(pane.scrollBack).toBe(11);
     expect(result.length).toBe(10);
-    // With scroll indicator reserving 1 line, contentHeight=9, so start=1
-    expect(result[0]).toBe("line 2");
+    expect(result[0]).toBe("line 1");
   });
 
   test("scroll indicator shown when scrollBack > 0", () => {
@@ -8755,6 +8754,93 @@ describe("C watches the opened session's attach state while its row stays select
   });
 });
 
+describe("capture edge jumps", () => {
+  test.each(["agent", "system coordinator", "repo coordinator"] as const)("jumps the visible %s capture and resumes live follow", async target => {
+    const history = Array.from({ length: 450 }, (_, i) => `capture row ${String(i + 1).padStart(3, "0")}`).join("\n");
+    const commands: string[][] = [];
+    let tail = "initial live tail";
+    tmuxPollerSpawnCtx.set(cmd => {
+      if (cmd[1] !== "capture-pane") return makeSpawnResult(0);
+      commands.push(cmd);
+      return makeSpawnResult(0, cmd[cmd.indexOf("-S") + 1] === "-" ? history : tail);
+    });
+    const origRows = process.stdout.rows;
+    Object.defineProperty(process.stdout, "rows", { value: 40, writable: true, configurable: true });
+    const dashboard = makeDashboard();
+    const agent = makeAgent("worker", "/repos/capture");
+    const repoCoordinator = makeAgent("repo-capture", agent.repoPath);
+    repoCoordinator.meta.agentType = "repo-coordinator";
+    const session = target === "system coordinator" ? IB_COORDINATOR_SESSION
+      : (target === "repo coordinator" ? repoCoordinator : agent).meta.tmux_session!;
+    try {
+      dashboard.watcher = {
+        lastAgents: [agent, repoCoordinator], lastLiveTmuxSessions: new Set(), healthReports: new Map(),
+      } as unknown as DashboardComponent["watcher"];
+      dashboard.startPolling();
+      const row = target === "system coordinator" ? makeFlatSystemCoordinator()
+        : target === "repo coordinator" ? makeFlatRepoHeader("capture", agent.repoPath) : makeFlatAgent(agent);
+      dashboard.onUpdate([agent, repoCoordinator], [row], []);
+      const screen = () => stripAnsi(dashboard.render(180).join("\n"));
+      await waitFor(() => screen().includes("initial live tail"));
+
+      await dashboard.jumpCaptureToEdge(true);
+      expect(screen()).toContain("capture row 001");
+      expect(commands.filter(cmd => cmd[cmd.indexOf("-S") + 1] === "-")).toEqual([
+        ["tmux", "capture-pane", "-t", `=${session}:`, "-p", "-e", "-J", "-S", "-", "-E", "-"],
+      ]);
+      dashboard.scrollOutput(false);
+      expect(screen()).toContain("capture row 011");
+      expect(screen()).not.toContain("capture row 001");
+      dashboard.scrollOutput(true);
+      expect(screen()).toContain("capture row 001");
+
+      tail = "fresh live tail";
+      await dashboard.jumpCaptureToEdge(false);
+      await waitFor(() => screen().includes(tail));
+      expect(screen()).not.toContain("lines below");
+      expect(commands.at(-1)![commands.at(-1)!.indexOf("-S") + 1]).toBe("-200");
+    } finally {
+      dashboard.stopPolling();
+      tmuxPollerSpawnCtx.reset();
+      Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+    }
+  });
+
+  test("ignores an older jump after jumping to the end and skips a covered capture", async () => {
+    const commands: string[][] = [];
+    const release = Promise.withResolvers<number>();
+    tmuxPollerSpawnCtx.set(cmd => {
+      if (cmd[1] !== "capture-pane") return makeSpawnResult(0);
+      commands.push(cmd);
+      return cmd[cmd.indexOf("-S") + 1] === "-"
+        ? { ...makeSpawnResult(0, "late history"), exited: release.promise }
+        : makeSpawnResult(0, "live tail");
+    });
+    const dashboard = makeDashboard();
+    try {
+      const agent = makeAgent("worker", "/repos/capture");
+      dashboard.startPolling();
+      dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+      const jump = dashboard.jumpCaptureToEdge(true);
+      expect(commands.at(-1)).toContain("-E");
+      await dashboard.jumpCaptureToEdge(false);
+      release.resolve(0);
+      await jump;
+      expect(dashboard.tmuxPane.captureView.hasHistory).toBe(false);
+
+      dashboard.jumpToMode("DENIALS");
+      const before = commands.length;
+      await dashboard.jumpCaptureToEdge(true);
+      await dashboard.jumpCaptureToEdge(false);
+      expect(commands).toHaveLength(before);
+    } finally {
+      release.resolve(0);
+      dashboard.stopPolling();
+      tmuxPollerSpawnCtx.reset();
+    }
+  });
+});
+
 describe("a center pane with more status lines than rows", () => {
   test("keeps the active draft and Send above a long command menu", () => {
     const origRows = process.stdout.rows;
@@ -11251,6 +11337,61 @@ describe("Unified peer repos in the Agents tree", () => {
     }
   });
 
+  test.each(["agent", "coordinator"] as const)("remote %s capture jumps within the peer's history cap", async kind => {
+    const { dashboard, service, local } = setup();
+    dashboard.onUpdate([local], [makeFlatSystemCoordinator(), makeFlatAgent(local)], []);
+    const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+    const history = Array.from({ length: 300 }, (_, i) => `peer row ${String(i + 1).padStart(3, "0")}`).join("\n");
+    let tail = "initial peer tail";
+    service.fetchPane.mockImplementation(async (_peer, _target, lines) => ({
+      state: "running", text: lines === 5_000 ? history : tail,
+    }));
+    try {
+      const key = kind === "agent" ? WORKER_KEY : PEER_B + "/@system";
+      selectByKey(dashboard, key);
+      const screen = () => stripAnsi(dashboard.render(180).join("\n"));
+      await waitFor(() => screen().includes(tail));
+      service.fetchPane.mockClear();
+      await dashboard.jumpCaptureToEdge(true);
+      expect(screen()).toContain("peer row 001");
+      expect(service.fetchPane.mock.calls).toEqual([[PEER_B, kind === "agent"
+        ? { op: "agent-pane", repo: "itsybitsy", id: "worker-abc" } : { op: "coordinator-pane" }, 5_000]]);
+      dashboard.scrollOutput(false);
+      expect(screen()).toContain("peer row 011");
+      expect(screen()).not.toContain("peer row 001");
+      tail = "fresh peer tail";
+      await dashboard.jumpCaptureToEdge(false);
+      await waitFor(() => screen().includes(tail));
+      expect(service.fetchPane.mock.calls.map(call => call[2])).toEqual([5_000, 200]);
+    } finally {
+      running.mockRestore();
+      dashboard.stopPolling();
+    }
+  });
+
+  test("a remote jump waiting on the peer slot does not start after its capture is covered", async () => {
+    const { dashboard, service } = setup();
+    selectByKey(dashboard, WORKER_KEY);
+    const running = spyOn((dashboard as any).tmuxPoller, "isRunning").mockReturnValue(true);
+    const reply = Promise.withResolvers<{ state: string; text: string }>();
+    service.fetchPane.mockImplementationOnce(() => reply.promise);
+    try {
+      dashboard.syncSelectedAgent();
+      const jump = dashboard.jumpCaptureToEdge(true);
+      expect(service.fetchPane.mock.calls.map(call => call[2])).toEqual([200]);
+      dashboard.jumpToMode("DENIALS");
+      await dashboard.jumpCaptureToEdge(true);
+      reply.resolve({ state: "running", text: "late peer capture" });
+      await jump;
+      expect(service.fetchPane.mock.calls.map(call => call[2])).toEqual([200]);
+      expect(dashboard.render(180).join("\n")).not.toContain("late peer capture");
+    } finally {
+      reply.resolve({ state: "running", text: "" });
+      running.mockRestore();
+      dashboard.stopPolling();
+    }
+  });
+
   /** A peer's capture of `lines` numbered history lines, then a Claude input box and three status lines. */
   const peerHistory = (lines: number) => [
     ...Array.from({ length: lines }, (_, i) => "history " + (lines - i)),
@@ -12516,7 +12657,7 @@ describe("Unified peer repos in the Agents tree", () => {
         expect(screen(dashboard)).not.toContain("peer capture");
         expect(timers.size).toBe(0);
         dashboard.handleInput(";");
-        expect(pane.scrollBack).toBe(0);
+        expect(pane.captureView.scrollBack).toBe(0);
         expect(dashboard.rightPane.scrollOffset).toBe(10);
         dashboard.handleInput("l");
         expect(dashboard.rightPane.scrollOffset).toBe(0);
@@ -12564,10 +12705,10 @@ describe("Unified peer repos in the Agents tree", () => {
         expect(stripAnsi(lines[1]!)).toContain("┬");
         expect(paneText(lines, 2)).toStartWith("peer capture");
         dashboard.handleInput(";");
-        expect(pane.scrollBack).toBeGreaterThan(0);
+        expect(pane.captureView.scrollBack).toBeGreaterThan(0);
         expect(dashboard.rightPane.scrollOffset).toBe(10);
         dashboard.handleInput("l");
-        expect(pane.scrollBack).toBe(0);
+        expect(pane.captureView.scrollBack).toBe(0);
         expect(dashboard.rightPane.scrollOffset).toBe(0);
       }
       expect(right(dashboard)).toBe("worker-abc ok");
@@ -16634,7 +16775,7 @@ describe("Unified peer repos in the Agents tree", () => {
       const pane = (dashboard as any).remotePane;
       dashboard.handleInput("q");
       dashboard.handleInput(";");
-      expect(pane.scrollBack).toBe(0);
+      expect(pane.captureView.scrollBack).toBe(0);
       expect(dashboard.rightPane.scrollOffset).toBeGreaterThan(0);
       dashboard.handleInput("l");
       expect(dashboard.rightPane.scrollOffset).toBe(0);
@@ -16642,7 +16783,7 @@ describe("Unified peer repos in the Agents tree", () => {
       // `n` reaches DIFF, which is full width since plan Phase 8.
       dashboard.handleInput("p");
       dashboard.handleInput(";");
-      expect(pane.scrollBack).toBeGreaterThan(0);
+      expect(pane.captureView.scrollBack).toBeGreaterThan(0);
     });
 
     test("the palette's QUESTIONS entry passes the guard as q: allowed on a remote agent, refused on a remote header", () => {

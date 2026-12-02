@@ -3,7 +3,7 @@ import { metadataCliOrClaude } from "../agent-cli";
 import type { PeerPane, PeerPaneTarget } from "../peers/peer-link";
 import { remoteTerminalSessionFor } from "../peers/terminal-window";
 import { remoteStateColor } from "./agent-tree";
-import { CaptureView, captureBudget, captureErrorLine, noSessionPanel, openedInTerminalPanel } from "./capture-view";
+import { CaptureView, captureErrorLine, noSessionPanel, openedInTerminalPanel } from "./capture-view";
 import { DIM, RESET } from "./colors";
 import { padLines, wordWrapSingleLine } from "./wrap";
 
@@ -34,13 +34,10 @@ export class RemotePane {
    * size (SPEC §20.5). The dashboard sets it; select() clears it.
    */
   clientAttached = false;
-  private view = new CaptureView();
+  readonly captureView = new CaptureView();
   /** The agent's state from a reply saying it has no live session; null otherwise. */
   private noSessionState: string | null = null;
   private error: string | null = null;
-  private scrollBack = 0;
-  /** The largest offset the last drawn capture allowed. */
-  private maxOffset = 0;
   /** The body's height at the last render: with the offset, it sizes the next read (captureLines). */
   displayHeight = 0;
 
@@ -60,12 +57,10 @@ export class RemotePane {
       ? remoteTerminalSessionFor({ peerId: selection!.peerId, repo: target.repo, agent: target.id })
       : null;
     this.clientAttached = false;
-    this.view.reset();
-    this.view.cli = metadataCliOrClaude(selection?.model);
+    this.captureView.reset();
+    this.captureView.cli = metadataCliOrClaude(selection?.model);
     this.noSessionState = null;
     this.error = null;
-    this.scrollBack = 0;
-    this.maxOffset = 0;
     return true;
   }
 
@@ -74,13 +69,8 @@ export class RemotePane {
    * error. A null `text` says the agent has no live session (SPEC §20.4).
    */
   setPane(pane: PeerPane): void {
-    if (pane.text === null) {
-      this.view.reset();
-      this.noSessionState = pane.state;
-    } else {
-      this.view.raw = pane.text;
-      this.noSessionState = null;
-    }
+    this.captureView.raw = pane.text;
+    this.noSessionState = pane.text === null ? pane.state : null;
     this.error = null;
   }
 
@@ -90,21 +80,18 @@ export class RemotePane {
   }
 
   scroll(lines: number): void {
-    // Scrolling up may ask beyond this capture. Scroll down from the top
-    // actually displayed even if the peer has less history than requested.
-    const from = lines < 0 ? Math.min(this.scrollBack, this.maxOffset) : this.scrollBack;
-    this.scrollBack = Math.max(0, from + lines);
+    this.captureView.scrollBy(lines);
   }
 
   /** Lines of history for the next read: the capture budget for the requested offset. */
   captureLines(): number {
-    return captureBudget(this.displayHeight, this.scrollBack);
+    return this.captureView.captureLines(this.displayHeight);
   }
 
   /** The CLI's status lines from below its input box, each truncated to `width`, never wrapped. */
   statusLines(width: number): string[] {
     if (this.denial !== null) return [];
-    return this.view.statusLines(width);
+    return this.captureView.statusLines(width);
   }
 
   render(width: number, height: number): string[] {
@@ -114,7 +101,9 @@ export class RemotePane {
     if (this.clientAttached && this.agentId !== null && this.terminalSession !== null) {
       return openedInTerminalPanel(width, height, this.agentId, this.terminalSession);
     }
-    if (this.noSessionState !== null && this.agentId !== null) {
+    const geometry = { width, height, trimChrome: true, error: this.error };
+    this.captureView.rememberGeometry(geometry);
+    if (!this.captureView.hasHistory && this.noSessionState !== null && this.agentId !== null) {
       // The local no-session panel, without the `Session:` line: the session
       // name stays on the agent's machine. The state is the peer's text, so
       // its color comes from the own-property lookup.
@@ -122,15 +111,13 @@ export class RemotePane {
       const panel = noSessionPanel(width, height - (this.error === null ? 0 : 1), { id: this.agentId, state, stateColor: remoteStateColor(state) });
       return this.error === null ? panel : [...panel, captureErrorLine(this.error, width)];
     }
-    if (this.view.raw === null && this.error === null) {
+    if (this.captureView.raw === null && this.error === null) {
       // The local panes' text: an agent's tmux pane, or the system coordinator's.
       const waiting = this.agentId !== null ? "Waiting for tmux output..." : "Waiting for output...";
       return padLines([truncateToWidth(`${DIM}${waiting}${RESET}`, width, "")], height);
     }
     // As on a local agent's tmux pane: scrolled back, the last row above the
     // error line says how many lines are below.
-    const body = this.view.body({ width, height, scrollBack: this.scrollBack, trimChrome: true, error: this.error });
-    this.maxOffset = body.maxOffset;
-    return body.lines;
+    return this.captureView.renderBody(geometry, true).lines;
   }
 }

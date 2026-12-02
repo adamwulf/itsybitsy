@@ -1,17 +1,18 @@
 import { InputFieldComponent } from "./input-field";
-import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { test, expect, describe, beforeEach, afterEach, mock } from "bun:test";
 import { join } from "path";
 import { mkdtemp, rm, mkdir, chmod } from "fs/promises";
 import { tmpdir } from "os";
 import { makeAgent } from "../test-utils";
-import type { Agent, FlatEntry, PendingQuestion } from "../agents";
+import type { Agent, FlatEntry, LogWindow, PendingQuestion } from "../agents";
 import {
   RightPaneComponent, PANE_MODES, FULL_WIDTH_MODES, TOP_ANCHORED_MODES, DEFAULT_MODE_INDEX,
   cyclePaneMode, jumpToMode, triggerAsyncLoadIfNeeded,
   colorizeDiff, colorizeLog,
-  loadAgentLog, loadTailLog, loadDenials,
+  loadAgentLog, loadTailLog, loadTailLogFrom, loadDenials, localPaneReader,
 } from "./pane-manager";
-import type { PaneCtx, PaneMode, TailLogMode } from "./pane-manager";
+import type { PaneCtx, PaneMode, PaneReader, PaneWindowRequest, TailLogMode } from "./pane-manager";
+import { SCROLL_STEP } from "./agent-actions";
 import { closeOsc8, OSC8_OPEN, OSC8_CLOSE } from "../hyperlinks";
 import { stripAnsi } from "../parse-state";
 import { visibleWidth } from "@mariozechner/pi-tui";
@@ -127,6 +128,297 @@ describe("cyclePaneMode", () => {
     setCtxMode(ctx, "PROXY LOG");
     cyclePaneMode(ctx, -1);
     expect(PANE_MODES[ctx.modeIndex]).toBe("STATUS");
+  });
+});
+
+describe("right pane edge jumps", () => {
+  test.each(["DIFF", "STATUS", "QUESTIONS", "ERRORS", "REPO", "INITIAL PROMPT", "TREE", "DENIALS"] as const)(
+    "%s jumps to the same rows as ordinary scrolling",
+    async mode => {
+      const agent = makeAgent({ id: "agent-edges", repoPath: "/repos/app" });
+      const ctx = makePaneCtx({ agent });
+      const pane = ctx.rightPane;
+      const rows = Array.from({ length: 24 }, (_, i) => `row ${i}`);
+      const width = 100;
+      pane.displayHeight = 7;
+      pane.agent = agent;
+      pane.diffContent = rows;
+      pane.statusContent = rows;
+      pane.promptContent = rows;
+      pane.errors = rows;
+      pane.questions = [{
+        id: "q1", agent: agent.id, question: rows.join("\n"), timestamp: "t", status: "pending", repoPath: agent.repoPath,
+      }];
+      pane.denialsContent = [{ line: rows.map(row => `${row} additional denial details`).join(" "), timestamp: "t", epoch: 0 }];
+      pane.allAgents = rows.map(id => ({ kind: "agent", agent: { ...agent, id }, depth: 0, connector: "" }));
+      if (mode === "REPO") {
+        pane.selectedRepo = { kind: "repo-header", repoName: "app", repoPath: agent.repoPath };
+        pane.repoCoordinatorAgent = agent;
+      }
+      pane.setMode(mode);
+      const initial = pane.render(width);
+      let ordinary = initial;
+      for (let i = 0; i < 10; i++) {
+        const previous = pane.scrollOffset;
+        pane.scrollBy(SCROLL_STEP);
+        expect(pane.scrollOffset).toBe(previous + SCROLL_STEP);
+        ordinary = pane.render(width);
+      }
+      const endOffset = pane.scrollOffset;
+      expect(endOffset).toBeGreaterThan(0);
+      expect(ordinary).not.toEqual(initial);
+
+      await pane.jumpToEdge(ctx, false, width);
+      expect(pane.scrollOffset).toBe(0);
+      expect(pane.render(width)).toEqual(initial);
+      await pane.jumpToEdge(ctx, true, width);
+      expect(pane.scrollOffset).toBe(endOffset);
+      expect(pane.render(width)).toEqual(ordinary);
+      pane.scrollBy(SCROLL_STEP);
+      expect(pane.scrollOffset).toBe(endOffset);
+      pane.scrollBy(-SCROLL_STEP);
+      expect(pane.scrollOffset).toBe(Math.max(0, endOffset - SCROLL_STEP));
+    },
+  );
+
+  test.each([
+    [64, [-SCROLL_STEP], SCROLL_STEP],
+    [18, [-SCROLL_STEP, -SCROLL_STEP, SCROLL_STEP], 4],
+  ] as const)("replays the pending scroll steps in a %i-entry peer log", async (entryCount, steps, firstEntry) => {
+    const ctx = makePaneCtx({ agent: makeAgent({ id: "agent-edges" }) });
+    const pane = ctx.rightPane;
+    pane.displayHeight = 4;
+    const firstWindow = Promise.withResolvers<LogWindow>();
+    const entries = Array.from({ length: entryCount }, (_, i) => `entry ${i}`);
+    const readWindow = mock(async (_mode: TailLogMode, request: PaneWindowRequest): Promise<LogWindow> => request.oldest
+      ? { lines: entries, fileSize: 2_000_000, atTop: false, isPlaceholder: false }
+      : firstWindow.promise);
+    const reader: PaneReader = {
+      key: ctx.currentAgentKey!,
+      fileSize: async () => 2_000_000,
+      readWindow,
+      diff: async () => "",
+      status: async () => "",
+      denialsLogSize: async () => null,
+      denials: async () => ({ entries: [], counts: null }),
+    };
+    const sharedCtx = { ...ctx, paneReader: reader };
+    const initialRead = loadTailLogFrom(sharedCtx, reader, "AGENT LOG");
+    const jump = pane.jumpToEdge(sharedCtx, true, 80);
+    for (const step of steps) pane.scrollBy(step);
+    firstWindow.resolve({ lines: entries.slice(-8), fileSize: 2_000_000, atTop: false, isPlaceholder: false });
+    await initialRead;
+    await jump;
+
+    expect(readWindow.mock.calls.map(([, request]) => request.oldest)).toEqual([undefined, true]);
+    expect(pane.render(80)[0]).toBe(` entry ${firstEntry}`);
+    await pane.jumpToEdge(sharedCtx, true, 80);
+    const oldest = entryCount - pane.displayHeight;
+    expect(pane.scrollOffset).toBe(oldest);
+    expect(pane.render(80)[0]).toBe(" entry 0");
+    pane.scrollBy(SCROLL_STEP);
+    expect(pane.scrollOffset).toBe(oldest);
+    pane.scrollBy(-SCROLL_STEP);
+    await loadTailLogFrom(sharedCtx, reader, "AGENT LOG");
+    expect(pane.render(80)[0]).toBe(" entry 10");
+    await pane.jumpToEdge(sharedCtx, false, 80);
+    expect(pane.render(80).at(-1)).toBe(` entry ${entryCount - 1}`);
+    expect(readWindow).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([
+    ["INITIAL PROMPT", "none"],
+    ["DIFF", "none"],
+    ["DIFF", "refresh"],
+    ["DIFF", "scroll"],
+    ["DIFF", "mode change"],
+    ["DIFF", "selection change"],
+  ] as const)("an edge jump before %s loads with %s", async (mode, change) => {
+    const agent = makeAgent({ id: "agent-late-content" });
+    const ctx = makePaneCtx({ agent });
+    const pane = ctx.rightPane;
+    pane.agent = agent;
+    pane.displayHeight = 4;
+    pane.setMode(mode);
+    const ready = Promise.withResolvers<string[]>();
+    const response = ready.promise.then(rows => {
+      if (mode === "INITIAL PROMPT") pane.promptContent = rows;
+      else pane.diffContent = rows;
+      pane.updateContent();
+    });
+
+    await pane.jumpToEdge(ctx, true, 80);
+    expect(stripAnsi(pane.render(80)[0]!)).toContain("Loading");
+    if (change === "scroll") pane.scrollBy(-SCROLL_STEP);
+    if (change === "refresh") pane.setMode(mode);
+    if (change === "mode change") {
+      pane.setMode("STATUS");
+      pane.setMode(mode);
+    }
+    if (change === "selection change") pane.resetTailLogs();
+    const rows = Array.from({ length: 18 }, (_, i) => `row ${i}`);
+    ready.resolve(rows);
+    await response;
+
+    const lines = pane.render(80).map(stripAnsi);
+    if (change === "none" || change === "refresh") {
+      if (mode === "INITIAL PROMPT") expect(lines[0]).toBe(" Prompt:");
+      else expect(lines.at(-1)).toBe(" row 17");
+      expect(pane.scrollOffset).toBe(mode === "INITIAL PROMPT" ? 16 : 14);
+    } else {
+      expect(lines[0]).toBe(" row 0");
+      expect(pane.scrollOffset).toBe(0);
+    }
+  });
+
+  test.each(["QUESTIONS", "ERRORS"] as const)("%s keeps the physical end after resizing", async mode => {
+    const ctx = makePaneCtx();
+    const pane = ctx.rightPane;
+    const rows = Array.from({ length: 24 }, (_, i) => `row ${i}`);
+    rows.push("last line with enough words to wrap and show the last physical row");
+    pane.errors = rows;
+    pane.questions = [{
+      id: "q1", agent: "worker", question: rows.join("\n"), timestamp: "t", status: "pending", repoPath: "/app",
+    }];
+    pane.displayHeight = 8;
+    pane.setMode(mode);
+    await pane.jumpToEdge(ctx, true, 45);
+    const originalOffset = pane.scrollOffset;
+    pane.render(45);
+
+    pane.displayHeight = 4;
+    const resized = pane.render(22);
+    expect(pane.scrollOffset).toBe(originalOffset + 4);
+    await pane.jumpToEdge(ctx, true, 22);
+    expect(resized).toEqual(pane.render(22));
+  });
+
+  test.each([
+    ["the log remains visible", "none"],
+    ["the mode changes", "mode"],
+    ["ordinary scrolling changes the target", "scroll"],
+  ] as const)(
+    "a newest jump waits for an older read when %s",
+    async (_case, change) => {
+      const agent = makeAgent({ id: "agent-tail-after-read" });
+      const ctx = makePaneCtx({ agent });
+      const pane = ctx.rightPane;
+      pane.agent = agent;
+      pane.displayHeight = 2;
+      const oldestRead = Promise.withResolvers<LogWindow>();
+      const started = Promise.withResolvers<void>();
+      let size = 12;
+      const fileSize = mock(async () => size);
+      const readWindow = mock(async (_mode: TailLogMode, request: PaneWindowRequest): Promise<LogWindow> => {
+        if (request.oldest) {
+          started.resolve();
+          return oldestRead.promise;
+        }
+        return { lines: ["old tail", "new tail"], fileSize: size, atTop: true, isPlaceholder: false };
+      });
+      const reader = { ...localPaneReader(agent, ctx.currentAgentKey!), fileSize, readWindow };
+      const sharedCtx = { ...ctx, paneReader: reader };
+      const oldest = pane.jumpToEdge(sharedCtx, true, 80);
+      await started.promise;
+      const newest = pane.jumpToEdge(sharedCtx, false, 80);
+      if (change === "mode") pane.setMode("INITIAL PROMPT");
+      if (change === "scroll") pane.scrollBy(SCROLL_STEP);
+      size = 24;
+      oldestRead.resolve({ lines: ["old head", "old tail"], fileSize: 12, atTop: true, isPlaceholder: false });
+      await Promise.all([oldest, newest]);
+
+      if (change === "none") {
+        expect(fileSize).toHaveBeenCalledTimes(2);
+        expect(readWindow.mock.calls.map(([, request]) => request.oldest)).toEqual([true, undefined]);
+        expect(pane.render(80).at(-1)).toBe(" new tail");
+      } else {
+        expect(fileSize).toHaveBeenCalledTimes(1);
+        expect(readWindow).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
+
+  test("the newest edge shows the final wrapped row and the next ordinary scroll keeps its usual step", async () => {
+    const ctx = makePaneCtx();
+    const pane = ctx.rightPane;
+    const width = 16;
+    pane.displayHeight = 3;
+    pane.agentLogContent = [
+      ...Array.from({ length: 30 }, (_, i) => `entry ${i}`),
+      "newest-start more words and still more words before newest-end",
+    ];
+    pane.updateContent();
+    pane.scrollOffset = SCROLL_STEP;
+    const ordinaryStep = pane.render(width);
+
+    await pane.jumpToEdge(ctx, false, width);
+    expect(pane.render(width).at(-1)).toBe(" newest-end");
+    pane.scrollBy(SCROLL_STEP);
+    expect(pane.render(width)).toEqual(ordinaryStep);
+  });
+
+  test("both edges of one heavily wrapped log entry are reachable", async () => {
+    const ctx = makePaneCtx();
+    const pane = ctx.rightPane;
+    const width = 16;
+    pane.displayHeight = 3;
+    pane.agentLogContent = ["oldest-start long enough to wrap before the final newest-end"];
+    await pane.jumpToEdge(ctx, false, width);
+    expect(pane.render(width).at(-1)).toBe(" newest-end");
+    await pane.jumpToEdge(ctx, true, width);
+    expect(pane.render(width)[0]).toBe(" oldest-start");
+  });
+
+  test.each([
+    ["INITIAL PROMPT", false, "Prompt:"],
+    ["ERRORS", true, "1 error(s)"],
+  ] as const)("%s shows the final physical row of one long final entry", async (mode, upToEnd, title) => {
+    const agent = makeAgent({ id: "agent-wrapped-end" });
+    const ctx = makePaneCtx({ agent });
+    const pane = ctx.rightPane;
+    pane.agent = agent;
+    pane.displayHeight = mode === "ERRORS" ? 4 : 3;
+    const entry = "oldest-start long enough to wrap before the final newest-end";
+    pane.promptContent = [entry];
+    pane.errors = [entry];
+    pane.setMode(mode);
+    const width = 16;
+
+    await pane.jumpToEdge(ctx, !upToEnd, width);
+    const beginning = pane.render(width);
+    expect(stripAnsi(beginning[0]!)).toContain(title);
+    expect(beginning.at(-1)).toBe(" oldest-start");
+    await pane.jumpToEdge(ctx, upToEnd, width);
+    const ending = pane.render(width);
+    expect(ending.at(-1)).toBe(" newest-end");
+    pane.scrollBy(upToEnd ? SCROLL_STEP : -SCROLL_STEP);
+    expect(pane.render(width)).toEqual(ending);
+    pane.scrollBy(upToEnd ? -SCROLL_STEP : SCROLL_STEP);
+    expect(pane.render(width)).toEqual(beginning);
+  });
+
+  test("QUESTIONS keeps the hanging indent when jumping to the last physical rows", async () => {
+    const ctx = makePaneCtx();
+    const pane = ctx.rightPane;
+    const width = 26;
+    const rowWidth = width - 3;
+    const opening = "question-start ";
+    const filler = "x".repeat(rowWidth * 9 - "> a: ".length - opening.length);
+    pane.displayHeight = 7;
+    pane.questions = [{
+      id: "q1", agent: "a", question: `${opening}${filler}question-end`, timestamp: "t", status: "pending", repoPath: "/app",
+    }];
+    pane.setMode("QUESTIONS");
+    const beginning = pane.render(width);
+    expect(stripAnsi(beginning[0]!)).toContain("question-start");
+
+    await pane.jumpToEdge(ctx, true, width);
+    const ending = pane.render(width);
+    expect(ending.map(stripAnsi)).toContain("   question-end");
+    pane.scrollBy(SCROLL_STEP);
+    expect(pane.render(width)).toEqual(ending);
+    pane.scrollBy(-SCROLL_STEP);
+    expect(pane.render(width)).toEqual(beginning);
   });
 });
 
@@ -1412,6 +1704,82 @@ describe("loadTailLog (WATCHDOG LOG / PROXY LOG)", () => {
     await new Promise((r) => setTimeout(r, 50));
     expect(ctx.rightPane.watchdogLogContent).toBeNull();
     expect(ctx.rightPane.proxyLogContent).toBeNull();
+  });
+
+  test.each([
+    ["AGENT LOG", "agent.log"],
+    ["WATCHDOG LOG", "watchdog.log"],
+    ["PROXY LOG", "sandbox-proxy.log"],
+  ] as const)("%s jumps past the cached tail to the local file's first row", async (mode, fileName) => {
+    const [agent, agentDir] = await makeAgentDir("agent-jump");
+    const width = 300;
+    const rows = Array.from({ length: 200 }, (_, i) => `entry ${i} ${"x".repeat(240)}`);
+    await Bun.write(join(agentDir, fileName), rows.join("\n"));
+    const ctx = makePaneCtx({ agent });
+    const pane = ctx.rightPane;
+    pane.displayHeight = 5;
+    pane.agent = agent;
+    pane.setMode(mode);
+    await loadTailLog(ctx, agent, mode);
+    expect(pane.render(width).at(-1)).toBe(` ${rows.at(-1)}`);
+
+    await pane.jumpToEdge(ctx, true, width);
+    expect(pane.render(width)[0]).toBe(` ${rows[0]}`);
+    pane.scrollBy(-SCROLL_STEP);
+    await loadTailLog(ctx, agent, mode);
+    expect(pane.render(width)[0]).toBe(` ${rows[SCROLL_STEP]}`);
+
+    await pane.jumpToEdge(ctx, false, width);
+    expect(pane.render(width).at(-1)).toBe(` ${rows.at(-1)}`);
+    pane.scrollBy(SCROLL_STEP);
+    await loadTailLog(ctx, agent, mode);
+    expect(pane.render(width).at(-1)).toBe(` ${rows.at(-1 - SCROLL_STEP)}`);
+  });
+
+  test.each([
+    ["WATCHDOG LOG", "watchdog.log", ` ${"x".repeat(240)}`],
+    ["PROXY LOG", "sandbox-proxy.log", ""],
+  ] as const)("%s holds the local browsing window until an ordinary scroll reaches the live tail", async (mode, fileName, filler) => {
+    const [agent, agentDir] = await makeAgentDir("agent-browse-log");
+    const path = join(agentDir, fileName);
+    const rows = Array.from({ length: 50 }, (_, i) => `[2026-12-02 10:00:00] [Example] entry ${i}${filler}`);
+    await Bun.write(path, rows.join("\n"));
+    const ctx = makePaneCtx({ agent });
+    const pane = ctx.rightPane;
+    pane.displayHeight = 5;
+    pane.agent = agent;
+    pane.setMode(mode);
+    await loadTailLog(ctx, agent, mode);
+
+    await pane.jumpToEdge(ctx, true, 300);
+    const firstPage = pane.render(300);
+    expect(stripAnsi(firstPage[0]!)).toBe(` ${rows[0]}`);
+    expect(firstPage[0]).toContain(CYAN);
+    const readContent = () => mode === "WATCHDOG LOG" ? pane.watchdogLogContent : pane.proxyLogContent;
+    const browsingWindow = readContent();
+    expect(browsingWindow?.[0]).toBe(rows[0]);
+    await Bun.write(path, [...rows, "new arrival", "latest arrival"].join("\n"));
+    await loadTailLog(ctx, agent, mode);
+    expect(readContent()).toBe(browsingWindow);
+    expect(pane.render(300)).toEqual(firstPage);
+
+    const oldestOffset = pane.scrollOffset;
+    pane.scrollBy(SCROLL_STEP);
+    expect(pane.scrollOffset).toBe(oldestOffset);
+    pane.scrollBy(-SCROLL_STEP);
+    await loadTailLog(ctx, agent, mode);
+    expect(readContent()).toBe(browsingWindow);
+    expect(stripAnsi(pane.render(300)[0]!)).toBe(` ${rows[SCROLL_STEP]}`);
+    while (pane.scrollOffset > 0) pane.scrollBy(-SCROLL_STEP);
+    await loadTailLog(ctx, agent, mode);
+    expect(readContent()).not.toBe(browsingWindow);
+    expect(pane.render(300).at(-1)).toBe(" latest arrival");
+
+    const liveWindow = readContent();
+    pane.scrollBy(SCROLL_STEP);
+    await Bun.write(path, [...rows, "new arrival", "latest arrival", "another arrival"].join("\n"));
+    await loadTailLog(ctx, agent, mode);
+    expect(readContent()).not.toBe(liveWindow);
   });
 
   test("the three log modes keep separate content — switching modes never mixes files", async () => {

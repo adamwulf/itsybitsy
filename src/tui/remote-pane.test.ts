@@ -3,7 +3,7 @@ import { RemotePane } from "./remote-pane";
 import { PeerPanePoller } from "./peer-pane-poller";
 import { createFakeClock, createMemoryLink } from "../peers/test-pair-transport";
 import { stripAnsi } from "../parse-state";
-import { requestPane, serveTrustedConnection, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
+import { PEER_NO_SYSTEM_COORDINATOR, PeerErrorReply, requestPane, serveTrustedConnection, type PeerPane, type PeerPaneTarget } from "../peers/peer-link";
 import { waitFor } from "../test-utils";
 import { remoteStateColor } from "./agent-tree";
 import { remoteTerminalSessionFor } from "../peers/terminal-window";
@@ -134,9 +134,9 @@ test("scrollback clamps at each wrap width, counts the lines below as a local pa
   await Promise.resolve();
   const rows = (w: number) => pane.render(w, 4).map(stripAnsi);
   // Without an error line the indicator is the pane's last row. Six rows at
-  // 22 columns in a 4-row pane clamp the offset at 2.
+  // 22 columns in a 4-row pane clamp the offset at 3.
   pane.scroll(100);
-  expect(rows(22)).toEqual([a, b, b, "── ↓ 2 lines below ──"]);
+  expect(rows(22)).toEqual([a, a, b, "── ↓ 3 lines below ──"]);
   pane.scroll(-100);
   expect(rows(22)).toEqual([b, b, c, c]);
   fetch.mockRejectedValueOnce(new Error("down"));
@@ -146,12 +146,12 @@ test("scrollback clamps at each wrap width, counts the lines below as a local pa
   pane.scroll(100);
   // Everything fits at 44 columns: nothing to scroll, so no indicator.
   expect(rows(44)).toEqual([a + a, b + b, c + c, "down"]);
-  // At 22 columns the three lines wrap into six rows: the offset clamps at 3,
+  // At 22 columns the three lines wrap into six rows: the offset clamps at 4,
   // and the indicator takes the last content row, as on a local agent's tmux pane.
-  expect(rows(22)).toEqual([a, b, "── ↓ 3 lines below ──", "down"]);
+  expect(rows(22)).toEqual([a, a, "── ↓ 4 lines below ──", "down"]);
   pane.scroll(-1);
-  expect(rows(22)).toEqual([b, b, "── ↓ 2 lines below ──", "down"]);
-  pane.scroll(-2);
+  expect(rows(22)).toEqual([a, b, "── ↓ 3 lines below ──", "down"]);
+  pane.scroll(-3);
   expect(rows(22)).toEqual([b, c, c, "down"]);
   select(null);
 });
@@ -229,7 +229,7 @@ describe("larger captures", () => {
     poller.setLines(pane.captureLines());
     expect(replies.map(r => r.lines)).toEqual([200, 520]);
     // Before the larger capture arrives: the top of the 200 lines at hand.
-    expect(screen()).toEqual([...rowsOf(802, 810), "── ↓ 190 lines below ──"]);
+    expect(screen()).toEqual([...rowsOf(801, 809), "── ↓ 191 lines below ──"]);
     replies[1]!.reply.resolve({ state: "running", text: history(1000, 520) });
     await Promise.resolve();
     // After: the offset that was asked for.
@@ -257,8 +257,8 @@ describe("larger captures", () => {
     poller.setLines(pane.captureLines());
     await Bun.sleep(0);
     expect(pane.render(40, 10).map(stripAnsi).at(-1)).toBe("── ↓ 300 lines below ──");
-    // Taller: the 320 lines at hand allow 290 rows below at 30 rows...
-    expect(pane.render(40, 30).map(stripAnsi).slice(-2)).toEqual(["history 710", "── ↓ 290 lines below ──"]);
+    // Taller: the 320 lines at hand allow 291 rows below at 30 rows...
+    expect(pane.render(40, 30).map(stripAnsi).slice(-2)).toEqual(["history 709", "── ↓ 291 lines below ──"]);
     // ...so the new height's budget (30 + 300 + 10) is read at once, and the offset asked for returns.
     poller.setLines(pane.captureLines());
     expect(fetch.mock.calls.at(-1)![2]).toBe(340);
@@ -280,9 +280,9 @@ describe("larger captures", () => {
       await waitFor(() => peer.replies.length === 2);
       // 10 + 6,000 + 10 lines were wanted; both ends clamp the request.
       expect(peer.asked).toEqual([200, 5_000]);
-      expect(pane.render(40, 10).map(stripAnsi)).toEqual([...rowsOf(4_002, 4_010), "── ↓ 4990 lines below ──"]);
+      expect(pane.render(40, 10).map(stripAnsi)).toEqual([...rowsOf(4_001, 4_009), "── ↓ 4991 lines below ──"]);
       pane.scroll(-1);
-      expect(pane.render(40, 10).map(stripAnsi).at(-1)).toBe("── ↓ 4989 lines below ──");
+      expect(pane.render(40, 10).map(stripAnsi).at(-1)).toBe("── ↓ 4990 lines below ──");
       select(null);
     } finally { peer.close(); }
   });
@@ -294,19 +294,20 @@ describe("larger captures", () => {
       const { pane, poller, select } = remotePane(peer.fetch);
       pane.render(400, 10);
       select({ peerId: "A", target: agent });
-      pane.scroll(4_990);
-      poller.setLines(pane.captureLines());
-      await waitFor(() => peer.replies.length === 2);
+      const jumped = await pane.captureView.jumpToBeginning(current => poller.captureBeginning(current), () => true);
+      expect(jumped).toBe(true);
+      expect(peer.asked).toEqual([200, 5_000]);
       const kept = peer.replies[1]!.text!.split("\n");
       expect(kept.length).toBeLessThan(5_000);
       expect(kept.at(-1)).toStartWith("history 5000x");
       const oldest = 5_000 - kept.length + 1;
       expect(kept[0]).toStartWith(`history ${oldest}x`);
       const shown = pane.render(400, 10).map(stripAnsi);
-      expect(shown[0]).toStartWith(`history ${oldest + 1}x`);
-      expect(shown.at(-1)).toBe(`── ↓ ${kept.length - 10} lines below ──`);
+      expect(shown[0]).toStartWith(`history ${oldest}x`);
+      expect(shown.at(-1)).toBe(`── ↓ ${kept.length - 9} lines below ──`);
       pane.scroll(-1);
-      expect(pane.render(400, 10).map(stripAnsi).at(-1)).toBe(`── ↓ ${kept.length - 11} lines below ──`);
+      expect(pane.render(400, 10).map(stripAnsi)[0]).toStartWith(`history ${oldest + 1}x`);
+      expect(pane.captureLines()).toBe(200);
       select(null);
     } finally { peer.close(); }
   });
@@ -335,6 +336,75 @@ test("an agent with no live session shows the local no-session panel; a failed r
   tick();
   await Promise.resolve();
   expect(screen(2)).toEqual(["back again", ""]);
+  select(null);
+});
+
+test.each(["live", "history"] as const)("a missing session in the %s reply clears the remote history snapshot", async source => {
+  let tick = () => {};
+  const fetch = mock(async (): Promise<PeerPane> => ({ state: "running", text: "live tail" }));
+  const { pane, poller, select } = remotePane(fetch, (_ms, poll) => { tick = poll; return () => {}; });
+  select({ peerId: "A", target: { op: "agent-pane", repo: "app", id: "worker" } });
+  await Promise.resolve();
+  const screen = () => pane.render(40, 6).map(stripAnsi);
+  expect(screen()[0]).toBe("live tail");
+
+  const jump = () => pane.captureView.jumpToBeginning(current => poller.captureBeginning(current), () => true);
+  const text = Array.from({ length: 20 }, (_, i) => `old row ${i}`).join("\n");
+  fetch.mockResolvedValueOnce({ state: "running", text });
+  expect(await jump()).toBe(true);
+  expect(screen()[0]).toBe("old row 0");
+
+  fetch.mockResolvedValueOnce({ state: "stopped", text: null });
+  if (source === "history") {
+    expect(await jump()).toBe(false);
+  } else {
+    tick();
+    await Promise.resolve();
+  }
+  expect(pane.captureView.hasHistory).toBe(false);
+  expect(screen()).toContain("No active tmux session");
+  select(null);
+});
+
+test("a peer history timeout replays queued down input from the rendered capture boundary", async () => {
+  const text = Array.from({ length: 100 }, (_, i) => `line ${i + 1}`).join("\n");
+  const fetch = mock(async (): Promise<PeerPane> => ({ state: "running", text }));
+  const { pane, poller, select } = remotePane(fetch);
+  select({ peerId: "A", target: { op: "agent-pane", repo: "app", id: "worker" } });
+  await Promise.resolve();
+  pane.scroll(500);
+  expect(pane.render(40, 10)[0]).toBe("line 1");
+
+  const reply = Promise.withResolvers<PeerPane>();
+  fetch.mockImplementationOnce(() => reply.promise);
+  const jump = pane.captureView.jumpToBeginning(current => poller.captureBeginning(current), () => true);
+  pane.scroll(-10);
+  reply.reject(new Error("Peer pane read timed out"));
+
+  expect(await jump).toBe(true);
+  expect(pane.captureView.scrollBack).toBe(81);
+  const rows = pane.render(40, 10).map(stripAnsi);
+  expect(rows[0]).toBe("line 12");
+  expect(rows.at(-1)).toBe("Peer pane read timed out");
+  select(null);
+});
+
+test("a missing peer coordinator discards scroll input queued for its history read", async () => {
+  const fetch = mock(async (): Promise<PeerPane> => ({ state: "running", text: "previous coordinator output" }));
+  const { pane, poller, select } = remotePane(fetch);
+  select({ peerId: "A", target: { op: "coordinator-pane" } });
+  await Promise.resolve();
+  pane.render(40, 10);
+
+  const reply = Promise.withResolvers<PeerPane>();
+  fetch.mockImplementationOnce(() => reply.promise);
+  const jump = pane.captureView.jumpToBeginning(current => poller.captureBeginning(current), () => true);
+  pane.scroll(10);
+  reply.reject(new PeerErrorReply(PEER_NO_SYSTEM_COORDINATOR));
+
+  expect(await jump).toBe(false);
+  expect(pane.captureView.scrollBack).toBe(0);
+  expect(stripAnsi(pane.render(40, 10).at(-1)!)).toBe(PEER_NO_SYSTEM_COORDINATOR);
   select(null);
 });
 

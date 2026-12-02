@@ -366,6 +366,10 @@ const KEYS: readonly KeyCase[] = [
   // Scroll
   k(";", { local: ran("d.scrollOutput", true), remote: "ACP" }),
   k("l", { local: ran("d.scrollOutput", false), remote: "ACP" }),
+  k(":", { local: ran("d.jumpScrollToEdge", true), remote: "ACP" }),
+  k("L", { local: ran("d.jumpScrollToEdge", false), remote: "ACP" }),
+  k("\x1b[59;2u", { local: ran("d.jumpScrollToEdge", true), remote: "ACP" }),
+  k("\x1b[108;2u", { local: ran("d.jumpScrollToEdge", false), remote: "ACP" }),
   // Actions
   k("s", { local: ran("handleSend"), remote: "ACP" }),
   k("E", { local: ran("handleCrossRepoSend"), remote: ALL }),
@@ -470,6 +474,8 @@ const PALETTE: readonly PaletteCase[] = [
   { label: "setup: Peers tab — I", local: ran("handleSetup", PEERS_TAB), remote: ALL },
   { label: "scroll up — ;", local: ran("d.scrollOutput", true), remote: "ACP" },
   { label: "scroll down — l", local: ran("d.scrollOutput", false), remote: "ACP" },
+  { label: "scroll all the way with ; — :", local: ran("d.jumpScrollToEdge", true), remote: "ACP" },
+  { label: "scroll all the way with l — L", local: ran("d.jumpScrollToEdge", false), remote: "ACP" },
 ];
 
 // --- Spies and observations ---
@@ -477,7 +483,7 @@ const PALETTE: readonly PaletteCase[] = [
 /** The dashboard methods the action table runs. */
 const DASHBOARD_METHODS = [
   "navigateRow", "navigateRepo", "cycleFocus", "switchSidebarTab", "handleCommandPalette", "cyclePane", "resizeWidth",
-  "resizeHeight", "jumpToMode", "scrollOutput", "toggleFavorite", "togglePin", "clearErrors", "cycleRepoFilter", "recheckHealth",
+  "resizeHeight", "jumpToMode", "scrollOutput", "jumpScrollToEdge", "toggleFavorite", "togglePin", "clearErrors", "cycleRepoFilter", "recheckHealth",
 ] as const;
 
 /** What one key or command did: the handlers that ran, the notices, and the state it must leave alone. */

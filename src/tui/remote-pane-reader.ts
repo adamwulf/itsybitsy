@@ -9,7 +9,7 @@
 
 import type { LogWindow } from "../agents";
 import type { AgentProbe } from "../agent-probe";
-import type { PeerLogFile, PeerLogWindow } from "../peers/agent-reads";
+import { PEER_LOG_WINDOW_LIMITS, type PeerLogFile, type PeerLogWindow } from "../peers/agent-reads";
 import { cleanRemoteText, PeerBusyReply } from "../peers/peer-link";
 import { PaneReadSkipped, type PaneMode, type PaneReader, type TailLogMode } from "./pane-manager";
 import type { PeersDialogService } from "./peers-dialog";
@@ -38,6 +38,12 @@ const PEER_LOG_FILE: Readonly<Record<TailLogMode, PeerLogFile>> = {
   "AGENT LOG": "agent-log",
   "WATCHDOG LOG": "watchdog-log",
   "PROXY LOG": "proxy-log",
+};
+
+const OLDEST_PEER_LOG_WINDOW = {
+  rows: PEER_LOG_WINDOW_LIMITS.rows.max,
+  scrollOffset: PEER_LOG_WINDOW_LIMITS.scrollOffset.max,
+  bufferRows: PEER_LOG_WINDOW_LIMITS.bufferRows.max,
 };
 
 /**
@@ -92,7 +98,8 @@ export class RemotePaneReaders {
       fileSize: (mode) => logSize(mode, PEER_LOG_FILE[mode]),
       readWindow: async (mode, request) => {
         // requestAgentLog clamps the window's inputs into PEER_LOG_WINDOW_LIMITS.
-        const reply = await run(mode, (service) => service.fetchAgentLog(peerId, repo, id, PEER_LOG_FILE[mode], request));
+        const window = request.oldest ? OLDEST_PEER_LOG_WINDOW : request;
+        const reply = await run(mode, (service) => service.fetchAgentLog(peerId, repo, id, PEER_LOG_FILE[mode], window));
         if (!reply.window) throw new Error("The reply has no log window");
         return logWindow(reply.window);
       },

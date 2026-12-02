@@ -35,6 +35,8 @@ export class TeamLogPaneComponent implements Component {
 
   /** Lines scrolled back from the bottom. 0 = following newest. */
   scrollBack = 0;
+  private maxScrollBack = 0;
+  private atBeginning = false;
 
   /** Available display height, set by the dashboard before each render. */
   displayHeight = 20;
@@ -45,14 +47,22 @@ export class TeamLogPaneComponent implements Component {
   resetForTeam(): void {
     this.lines = [];
     this.scrollBack = 0;
+    this.maxScrollBack = 0;
+    this.atBeginning = false;
   }
 
   scrollUp(amount = 1): void {
-    this.scrollBack += amount;
+    this.scrollBack = Math.min(this.maxScrollBack, this.scrollBack + amount);
   }
 
   scrollDown(amount = 1): void {
+    this.atBeginning = false;
     this.scrollBack = Math.max(0, this.scrollBack - amount);
+  }
+
+  jumpToEdge(up: boolean): void {
+    this.atBeginning = up;
+    this.scrollBack = up ? this.maxScrollBack : 0;
   }
 
   /**
@@ -87,6 +97,8 @@ export class TeamLogPaneComponent implements Component {
 
   render(width: number): string[] {
     if (!this.teamName) {
+      this.maxScrollBack = 0;
+      this.scrollBack = 0;
       return padLines(
         [truncateToWidth(`${DIM}Select a team to view its log${RESET}`, width, "")],
         this.displayHeight,
@@ -94,6 +106,8 @@ export class TeamLogPaneComponent implements Component {
     }
 
     if (this.lines.length === 0) {
+      this.maxScrollBack = 0;
+      this.scrollBack = 0;
       return padLines(
         [truncateToWidth(`${DIM}No log entries for @${this.teamName} yet${RESET}`, width, "")],
         this.displayHeight,
@@ -110,10 +124,9 @@ export class TeamLogPaneComponent implements Component {
     const wrapped = wordWrapLines(colorized, width);
 
     // Clamp scrollBack to valid range.
-    const maxScrollBack = Math.max(0, wrapped.length - this.displayHeight);
-    if (this.scrollBack > maxScrollBack) {
-      this.scrollBack = maxScrollBack;
-    }
+    // A scrolled window spends its last row on the indicator.
+    this.maxScrollBack = wrapped.length > this.displayHeight ? wrapped.length - this.displayHeight + 1 : 0;
+    this.scrollBack = this.atBeginning ? this.maxScrollBack : Math.min(this.scrollBack, this.maxScrollBack);
 
     // Reserve one row for the scroll indicator when scrolled back.
     const contentHeight = this.scrollBack > 0 ? this.displayHeight - 1 : this.displayHeight;

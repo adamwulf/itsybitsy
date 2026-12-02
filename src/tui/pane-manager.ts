@@ -81,11 +81,17 @@ export function isTailLogMode(mode: PaneMode): mode is TailLogMode {
   return Object.hasOwn(TAIL_LOG_SLOTS, mode);
 }
 
-/** The window a tail-log load asks for: `readAgentFileWindow`'s options, every one set. */
+function wrapsPaneLines(mode: PaneMode): boolean {
+  return isTailLogMode(mode) || mode === "INITIAL PROMPT" || mode === "QUESTIONS" || mode === "ERRORS";
+}
+
+/** The window a tail-log load asks for, with an optional request for the oldest rows. */
 export interface PaneWindowRequest {
   rows: number;
   scrollOffset: number;
   bufferRows: number;
+  /** Read through to the oldest rows the reader can provide. */
+  oldest?: true;
 }
 
 /**
@@ -123,6 +129,8 @@ export class PaneReadSkipped extends Error {
 export interface PaneReader {
   /** The agent's fully qualified id: `currentAgentKey` while it is selected. */
   readonly key: string;
+  /** A local log can be read all the way to its first line. */
+  readonly isLocal?: true;
   /** DIFF's text before colouring: `diffAgent`'s stdout, else its stderr, else `(no output)`. */
   diff(): Promise<string>;
   /** STATUS's text, the same way from `statusAgent`. */
@@ -146,6 +154,7 @@ function commandText(result: { stdout: string; stderr: string }): string {
 export function localPaneReader(agent: Agent, key: string): PaneReader {
   return {
     key,
+    isLocal: true,
     diff: async () => commandText(await diffAgent(agent)),
     status: async () => commandText(await statusAgent(agent)),
     fileSize: (mode) => statAgentFileSize(agent, TAIL_LOG_SLOTS[mode].fileName),
@@ -229,6 +238,8 @@ export interface LoadedLogWindow {
   scrollOffset: number;
   /** bufferRows used at the time of the last read (used to size the safety margin) */
   bufferRows: number;
+  /** This read already reached the reader's oldest available rows. */
+  oldest?: true;
 }
 
 /** Right pane content component */
@@ -299,15 +310,15 @@ export class RightPaneComponent implements Component {
    * is shown, to trim the coordinator's own input box and surface its status
    * bar below our input — matching the system coordinator's behavior.
    */
-  private repoCoordinatorView = new CaptureView();
+  readonly repoCoordinatorView = new CaptureView();
 
-  /** Per-repo coordinator tmux output (raw) for REPO mode; null before the first poll */
+  /** The REPO pane's displayed capture, including the history snapshot while browsing. */
   get repoCoordinatorOutput(): string | null {
     return this.repoCoordinatorView.raw;
   }
 
   set repoCoordinatorOutput(raw: string | null) {
-    this.repoCoordinatorView.raw = raw;
+    this.repoCoordinatorView.raw = raw || null;
   }
   /**
    * Status lines (the coordinator's chrome below its input separator) surfaced
@@ -320,8 +331,9 @@ export class RightPaneComponent implements Component {
   repoCoordinatorHasPolled = false;
   /** Height offset for the coordinator split in REPO mode (positive = more coordinator). Splits the full main area vertically between repo info and coordinator tmux. */
   repoCoordinatorHeightOffset = 0;
-  /** Lines scrolled back from the bottom of the per-repo coordinator tmux output. 0 = follow newest. */
-  repoCoordinatorScrollBack = 0;
+  scrollRepoCoordinator(delta: number): void {
+    this.repoCoordinatorView.scrollBy(delta);
+  }
   /** The coordinator agent for the selected repo (if any) */
   repoCoordinatorAgent: Agent | null = null;
   /** Input field for sending messages to the per-repo coordinator */
@@ -362,7 +374,6 @@ export class RightPaneComponent implements Component {
   resetRepoCoordinator(): void {
     this.repoCoordinatorView.reset();
     this.repoCoordinatorHasPolled = false;
-    this.repoCoordinatorScrollBack = 0;
     this.repoCoordinatorStatusLines = [];
   }
 
@@ -372,6 +383,12 @@ export class RightPaneComponent implements Component {
    * so its next load reads again, AGENT LOG's included.
    */
   readonly tailLogFailures = new Set<TailLogMode>();
+  readonly tailLogLoads = new Map<TailLogMode, Promise<void>>();
+  private pendingLogJump: { oldest: boolean; steps: number[] } | null = null;
+  private browsingLocalLog = false;
+  /** An edge follows content and layout updates. Subsequent steps use known bounds. */
+  private scrollIntent: { position: "min" | "max" | "steps"; repoPath: string | undefined } | null = null;
+  private scrollWidth = 0;
 
   /** Clear every tail-log mode's content, cached window, loading flag and failure (agent selection changed). */
   resetTailLogs(): void {
@@ -381,11 +398,17 @@ export class RightPaneComponent implements Component {
       this[slot.loadingKey] = false;
     }
     this.tailLogFailures.clear();
+    this.tailLogLoads.clear();
+    this.pendingLogJump = null;
+    this.browsingLocalLog = false;
+    this.scrollIntent = null;
   }
 
-  /** Drop a tail-log mode's cached window so its next load re-reads (e.g. after a resize). */
+  /** Drop a tail-log mode's cached window when a different viewport may need more rows. */
   invalidateTailLogWindow(mode: TailLogMode): void {
-    this[TAIL_LOG_SLOTS[mode].windowKey] = null;
+    const slot = TAIL_LOG_SLOTS[mode];
+    // A resize cannot expose older rows once the read reached the reader's limit.
+    if (!this[slot.windowKey]?.oldest && !this.holdsLocalLogWindow(mode)) this[slot.windowKey] = null;
   }
 
   /**
@@ -402,9 +425,102 @@ export class RightPaneComponent implements Component {
   invalidate(): void {}
 
   setMode(mode: PaneMode) {
+    // The dashboard reselects REPO when refreshing the same header. Preserve
+    // the intent there and on a refresh of any other still-selected mode.
+    if (!this.scrollIntent || mode !== this.mode || this.scrollIntent.repoPath !== this.selectedRepo?.repoPath) {
+      this.pendingLogJump = null;
+      this.browsingLocalLog = false;
+      this.scrollIntent = null;
+      this.scrollOffset = 0;
+    }
     this.mode = mode;
-    this.scrollOffset = 0;
     this.updateContent();
+  }
+
+  scrollBy(delta: number): void {
+    if (delta === 0) return;
+    if (this.pendingLogJump?.oldest) {
+      // Replay against the final window, whose bounds may differ from the current one's.
+      this.pendingLogJump.steps.push(delta);
+    } else if (delta > 0) {
+      this.pendingLogJump = null;
+    }
+    const limit = this.scrollStepLimit();
+    if (limit !== null) this.scrollOffset = this.resolveScrollOffset(limit);
+    const position = this.scrollIntent?.position;
+    if (this.scrollIntent && ((position === "max" && delta < 0) || (position === "min" && delta > 0))) {
+      this.scrollIntent.position = "steps";
+    }
+    this.scrollOffset = Math.min(limit ?? Infinity, Math.max(0, this.scrollOffset + delta));
+    if (this.scrollOffset === 0) this.browsingLocalLog = false;
+  }
+
+  private scrollStepLimit(): number | null {
+    if (this.scrollIntent === null) return null;
+    if (isTailLogMode(this.mode)) {
+      const loaded = this[TAIL_LOG_SLOTS[this.mode].windowKey];
+      // Ordinary scrolling can ask the reader for rows beyond a partial tail window.
+      if (!loaded?.atTop && !loaded?.oldest) return null;
+    }
+    return this.maxScrollOffset(this.scrollWidth);
+  }
+
+  private resolveScrollOffset(limit: number): number {
+    if (this.scrollIntent?.position === "max") return limit;
+    if (this.scrollIntent?.position === "min") return 0;
+    return Math.min(this.scrollOffset, limit);
+  }
+
+  holdsLocalLogWindow(mode: TailLogMode): boolean {
+    return this.mode === mode && this.browsingLocalLog && this.scrollOffset > 0;
+  }
+
+  /** Move to the same offset limit as repeated presses of the scroll key. */
+  async jumpToEdge(ctx: PaneCtx, up: boolean, width: number): Promise<void> {
+    this.pendingLogJump = null;
+    this.browsingLocalLog = false;
+    const mode = this.mode;
+    this.updateContent();
+    this.scrollIntent = { position: up ? "max" : "min", repoPath: this.selectedRepo?.repoPath };
+    this.scrollWidth = width;
+    this.scrollOffset = up ? this.maxScrollOffset(width) : 0;
+    ctx.tui?.requestRender();
+
+    if (!isTailLogMode(mode)) return;
+    const reader = selectedPaneReader(ctx);
+    if (!reader || reader.key !== ctx.currentAgentKey) return;
+
+    // Finish any outstanding read before checking the file size for this jump.
+    const jump = { oldest: up, steps: [] as number[] };
+    this.pendingLogJump = jump;
+    const current = () => this.pendingLogJump === jump && this.mode === mode && ctx.currentAgentKey === reader.key;
+    let active = this.tailLogLoads.get(mode);
+    while (active && current()) {
+      await active;
+      active = this.tailLogLoads.get(mode);
+    }
+    if (!current()) return;
+    if (!up) {
+      this.pendingLogJump = null;
+      await loadTailLogFrom(ctx, reader, mode);
+      return;
+    }
+    await loadTailLogFrom(ctx, reader, mode, true);
+    if (!current()) return;
+    this.pendingLogJump = null;
+    const limit = this.maxScrollOffset(this.scrollWidth);
+    this.scrollOffset = jump.steps.reduce((offset, step) => Math.max(0, Math.min(limit, offset + step)), limit);
+    // Keep the local snapshot stable while browsing it, even as the file grows.
+    const loaded = this[TAIL_LOG_SLOTS[mode].windowKey];
+    this.browsingLocalLog = !!(reader.isLocal && loaded?.agentKey === reader.key && loaded.atTop && this.scrollOffset > 0);
+    ctx.tui?.requestRender();
+    if (jump.steps.length > 0 && this.scrollOffset === 0) await loadTailLogFrom(ctx, reader, mode);
+  }
+
+  private maxScrollOffset(width: number): number {
+    const height = this.mode === "REPO" ? this.computeRepoCoordinatorSplit().repoHeight : Math.max(1, this.displayHeight);
+    const rowCount = this.mode === "DENIALS" ? this.denialRows(width).length : this.content.length;
+    return Math.max(0, rowCount - height);
   }
 
   private buildRepoSummary(): string[] {
@@ -634,7 +750,11 @@ export class RightPaneComponent implements Component {
       return lines;
     }
 
-    if (!this.repoCoordinatorHasPolled) {
+    const view = this.repoCoordinatorCapture();
+    const geometry = { width, height: contentHeight, trimChrome, pin: "bottom" } as const;
+    view.rememberGeometry(geometry);
+
+    if (!this.repoCoordinatorHasPolled && !this.repoCoordinatorView.hasHistory) {
       const padLines: string[] = [];
       while (padLines.length < contentHeight - 1) padLines.push(" ");
       padLines.push(truncateToWidth(` ${DIM}Starting coordinator...${RESET}`, width, ""));
@@ -663,11 +783,7 @@ export class RightPaneComponent implements Component {
     // surface its status bar via repoCoordinatorStatusLines; otherwise wrap the
     // full capture (over-width ─ separators/dividers collapse to one row in the
     // wrap path either way). The stored offset is clamped to what it can show.
-    const view = this.repoCoordinatorCapture();
-    const body = view.body({
-      width, height: contentHeight, scrollBack: this.repoCoordinatorScrollBack, trimChrome, pin: "bottom",
-    });
-    this.repoCoordinatorScrollBack = body.offset;
+    const body = view.renderBody(geometry);
     lines.push(...body.lines);
     return lines;
   }
@@ -695,7 +811,43 @@ export class RightPaneComponent implements Component {
     return { repoHeight, coordinatorHeight };
   }
 
+  private denialRows(width: number): string[] {
+    const content = this.content.join("\n");
+    if (this.denialsRowsCache?.content !== content || this.denialsRowsCache.width !== width) {
+      const rows = this.content.flatMap(line => {
+        // Shell arguments can contain significant spaces at the wrap boundary.
+        const wrap = / — Tool not in allow list: (?:Bash|Monitor|run_command)\("/.test(line)
+          ? wrapLines : wordWrapLines;
+        return wrap(line, Math.max(1, width - 3))
+          .map((row, index) => closeOsc8(truncateToWidth((index === 0 ? " " : "   ") + row, Math.max(1, width), "")));
+      });
+      this.denialsRowsCache = { content, width, rows };
+    }
+    return this.denialsRowsCache.rows;
+  }
+
+  private wrappedRows(page: string[], innerWidth: number, fromEnd: boolean): string[] {
+    const questions = this.mode === "QUESTIONS";
+    const rows: string[] = [];
+    for (const line of fromEnd ? page.toReversed() : page) {
+      if (rows.length >= this.displayHeight) break;
+      // Questions retain character wrapping and a hanging indent. Other prose
+      // word-wraps to match the team log and center TMUX pane.
+      const wrapped = questions ? wrapLines(line, innerWidth - 2) : wordWrapLines(line, innerWidth);
+      const count = Math.min(wrapped.length, this.displayHeight - rows.length);
+      for (let i = 0; i < count; i++) {
+        const index = fromEnd ? wrapped.length - 1 - i : i;
+        const continuation = questions && index > 0;
+        const prefix = continuation ? "   " : " ";
+        const width = continuation ? innerWidth - 2 : innerWidth;
+        rows.push(closeOsc8(prefix + truncateToWidth(wrapped[index]!, width, "")));
+      }
+    }
+    return fromEnd ? rows.reverse() : rows;
+  }
+
   render(width: number): string[] {
+    this.scrollWidth = width;
     // In REPO mode with a per-repo coordinator, render the vertical split
     // (repo info on top, coordinator tmux on bottom). REPO is in
     // FULL_WIDTH_MODES, so `width` here is `mainWidth` — the full main area,
@@ -707,63 +859,32 @@ export class RightPaneComponent implements Component {
     if (this.mode === "DENIALS") {
       // Scroll in physical rows: slicing entries before wrapping can fill the
       // screen with older entries and permanently hide the newest denials.
-      const content = this.content.join("\n");
-      if (this.denialsRowsCache?.content !== content || this.denialsRowsCache.width !== width) {
-        const rows = this.content.flatMap(line => {
-          // Shell arguments can contain significant spaces at the wrap boundary.
-          const wrap = / — Tool not in allow list: (?:Bash|Monitor|run_command)\("/.test(line)
-            ? wrapLines : wordWrapLines;
-          return wrap(line, Math.max(1, width - 3))
-            .map((row, index) => closeOsc8(truncateToWidth((index === 0 ? " " : "   ") + row, Math.max(1, width), "")));
-        });
-        this.denialsRowsCache = { content, width, rows };
-      }
-      const rows = this.denialsRowsCache.rows;
+      const rows = this.denialRows(width);
       const available = Math.max(1, this.displayHeight);
-      this.scrollOffset = Math.max(0, Math.min(this.scrollOffset, rows.length - available));
+      this.scrollOffset = Math.max(0, this.resolveScrollOffset(Math.max(0, rows.length - available)));
       const start = Math.max(0, rows.length - available - this.scrollOffset);
       const visible = rows.slice(start, start + available);
       while (visible.length < this.displayHeight) visible.push(" ");
       return visible;
     }
 
-    const lines: string[] = [];
+    const mode = this.mode;
     const innerWidth = width - 1;
     const available = Math.max(1, this.displayHeight);
     const maxOffset = Math.max(0, this.content.length - available);
-    if (this.scrollOffset > maxOffset) { this.scrollOffset = maxOffset; }
-    let start: number;
-    if (TOP_ANCHORED_MODES.has(this.mode)) {
-      start = this.scrollOffset;
-    } else {
-      start = Math.max(0, this.content.length - available - this.scrollOffset);
-    }
-    const visible = this.content.slice(start, start + available);
-    if (this.mode === "QUESTIONS" || isTailLogMode(this.mode) || this.mode === "INITIAL PROMPT" || this.mode === "ERRORS") {
-      for (const line of visible) {
-        if (lines.length >= this.displayHeight) break;
-        const isQ = this.mode === "QUESTIONS";
-        // QUESTIONS keeps character-wrap (wrapLines): it carries OSC8 hyperlink
-        // handling and a 3-space continuation indent (below). The tail-log
-        // modes (AGENT LOG / WATCHDOG LOG / PROXY LOG) / INITIAL PROMPT /
-        // ERRORS are agent prose — word-wrap them (break at spaces, hard-wrap
-        // only over-width tokens) so words aren't split mid-token, matching
-        // the team-log / center tmux pane.
-        const wrapped = isQ ? wrapLines(line, innerWidth - 2) : wordWrapLines(line, innerWidth);
-        for (let wi = 0; wi < wrapped.length; wi++) {
-          if (lines.length >= this.displayHeight) break;
-          if (isQ && wi > 0) {
-            lines.push(closeOsc8("   " + truncateToWidth(wrapped[wi]!, innerWidth - 2, "")));
-          } else {
-            lines.push(closeOsc8(" " + truncateToWidth(wrapped[wi]!, innerWidth, "")));
-          }
-        }
-      }
-    } else {
-      for (const line of visible) {
-        lines.push(closeOsc8(" " + truncateToWidth(line, innerWidth, "")));
-      }
-    }
+    const topAnchored = TOP_ANCHORED_MODES.has(mode);
+    this.scrollOffset = this.resolveScrollOffset(maxOffset);
+    if (this.scrollOffset === 0) this.browsingLocalLog = false;
+    const start = topAnchored ? this.scrollOffset : Math.max(0, this.content.length - available - this.scrollOffset);
+    const page = this.content.slice(start, start + available);
+    // Large local snapshots keep raw rows. Colorize only the page being drawn.
+    const visible = isTailLogMode(mode) && this.content === this[TAIL_LOG_SLOTS[mode].contentKey]
+      ? colorizeLog(page)
+      : page;
+    const fromEnd = this.scrollIntent?.position === (topAnchored ? "max" : "min");
+    const lines = wrapsPaneLines(mode)
+      ? this.wrappedRows(visible, innerWidth, fromEnd)
+      : visible.map(line => closeOsc8(" " + truncateToWidth(line, innerWidth, "")));
     while (lines.length < this.displayHeight) { lines.push(" "); }
     return lines;
   }
@@ -780,7 +901,7 @@ export class RightPaneComponent implements Component {
 
     // Top section: repo info (using this.content from updateContent)
     const maxOffset = Math.max(0, this.content.length - repoHeight);
-    if (this.scrollOffset > maxOffset) { this.scrollOffset = maxOffset; }
+    this.scrollOffset = this.resolveScrollOffset(maxOffset);
     const start = this.scrollOffset;
     const visible = this.content.slice(start, start + repoHeight);
     for (const line of visible) {
@@ -941,8 +1062,9 @@ function logCacheCovers(
   // re-read so active agents see new lines and orphaned-file errors surface
   // promptly.
   if (currentFileSize !== loaded.fileSize) return false;
-  // If we already have the whole file, nothing more to read.
-  if (loaded.atTop) return true;
+  // If we already have the whole file or the reader's largest window, there
+  // are no more rows to fetch, even when a scroll step goes past the limit.
+  if (loaded.atTop || loaded.oldest) return true;
   // Resize → reload (need to compute a different window size)
   if (loaded.displayHeight !== displayHeight) return false;
   // The buffer was sized with the previous bufferRows. If a new caller needs a
@@ -974,69 +1096,76 @@ export function loadTailLog(ctx: PaneCtx, agent: Agent, mode: TailLogMode): Prom
  * cached then, so the next load reads again. A request the reader did not
  * start ({@link PaneReadSkipped}) shows nothing and caches nothing.
  */
-export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: TailLogMode): Promise<void> {
+export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: TailLogMode, oldest = false): Promise<void> {
+  const pane = ctx.rightPane;
   const slot = TAIL_LOG_SLOTS[mode];
-  // Avoid concurrent reads stomping on each other. Set the guard
-  // synchronously BEFORE the stat — otherwise two callers can both pass the
-  // early-exit before either flips it true, and we pay duplicate I/O.
-  if (ctx.rightPane[slot.loadingKey]) return;
-  ctx.rightPane[slot.loadingKey] = true;
-
-  // Capture the agent's full id we started with so a stale finally can detect
-  // that a newer load owns the flag and decline to clear it.
-  const startedForAgentKey = reader.key;
+  if (!oldest && reader.isLocal && pane[slot.windowKey]?.agentKey === reader.key && pane.holdsLocalLogWindow(mode)) return;
+  // Share the in-flight read. An edge jump can then wait for it without racing
+  // a second request for the same mode.
+  const active = pane.tailLogLoads.get(mode);
+  if (active) return active;
+  if (pane[slot.loadingKey]) return;
+  const done = Promise.withResolvers<void>();
+  pane.tailLogLoads.set(mode, done.promise);
+  pane[slot.loadingKey] = true;
+  const isCurrent = () => pane.tailLogLoads.get(mode) === done.promise && ctx.currentAgentKey === reader.key;
 
   try {
-    const displayHeight = Math.max(1, ctx.rightPane.displayHeight);
-    const scrollOffset = Math.max(0, ctx.rightPane.scrollOffset);
+    const displayHeight = Math.max(1, pane.displayHeight);
+    const scrollOffset = Math.max(0, pane.scrollOffset);
     const bufferRows = displayHeight * 2;
 
     // Stat the file before deciding on cache coverage so growing logs from
     // active agents trigger a re-read instead of being served stale forever.
     const currentFileSize = await reader.fileSize(mode);
-    if (ctx.currentAgentKey !== startedForAgentKey) return;
+    if (!isCurrent()) return;
 
-    // Cache hit: the loaded window already covers the visible area for this agent.
-    if (logCacheCovers(ctx.rightPane[slot.windowKey], startedForAgentKey, displayHeight, scrollOffset, bufferRows, currentFileSize)) {
+    const loaded = pane[slot.windowKey];
+    if (loaded && (!oldest || loaded.atTop || loaded.oldest) &&
+      logCacheCovers(loaded, reader.key, displayHeight, scrollOffset, bufferRows, currentFileSize)) {
+      if (oldest) loaded.oldest = true;
       return;
     }
 
+    // An ordinary remote request can be too short for an offset in a capped window.
+    const readOldest = oldest || (!reader.isLocal && scrollOffset > 0 && loaded?.agentKey === reader.key && loaded.oldest);
     const window = await reader.readWindow(mode, {
       rows: displayHeight,
       scrollOffset,
       bufferRows,
+      ...(readOldest && { oldest: true }),
     });
-    if (ctx.currentAgentKey !== startedForAgentKey) return;
-    ctx.rightPane[slot.contentKey] = colorizeLog(window.lines);
-    ctx.rightPane.tailLogFailures.delete(mode);
+    if (!isCurrent()) return;
+    pane[slot.contentKey] = window.lines;
+    pane.tailLogFailures.delete(mode);
     // Cache real content and the missing/empty placeholders (keyed on the
     // stat result null / 0, so the file appearing or growing re-reads). Never
     // cache a read-error or "line too long" placeholder.
-    ctx.rightPane[slot.windowKey] = window.isPlaceholder && !window.fileState ? null : {
-      agentKey: startedForAgentKey,
+    pane[slot.windowKey] = window.isPlaceholder && !window.fileState ? null : {
+      agentKey: reader.key,
       fileSize: window.fileState === "missing" ? null : window.fileSize,
       atTop: window.atTop,
       loadedLineCount: window.lines.length,
       displayHeight,
       scrollOffset,
       bufferRows,
+      ...(readOldest && { oldest: true }),
     };
-    ctx.rightPane.updateContent();
+    pane.updateContent();
     ctx.tui?.requestRender();
   } catch (err) {
-    if (!(err instanceof PaneReadSkipped) && ctx.currentAgentKey === startedForAgentKey && ctx.rightPane[slot.contentKey] === null) {
-      ctx.rightPane[slot.contentKey] = readFailure(err, `${slot.fileName} read failed`);
-      ctx.rightPane.tailLogFailures.add(mode);
-      ctx.rightPane.updateContent();
+    if (!(err instanceof PaneReadSkipped) && isCurrent() && pane[slot.contentKey] === null) {
+      pane[slot.contentKey] = readFailure(err, `${slot.fileName} read failed`);
+      pane.tailLogFailures.add(mode);
+      pane.updateContent();
       ctx.tui?.requestRender();
     }
   } finally {
-    // Only clear the loading flag if this load is still the active one for
-    // the currently-selected agent — otherwise leave it alone so we don't
-    // clobber a newer load's loading=true (mirrors loadDenials).
-    if (ctx.currentAgentKey === startedForAgentKey) {
-      ctx.rightPane[slot.loadingKey] = false;
+    if (pane.tailLogLoads.get(mode) === done.promise) {
+      pane.tailLogLoads.delete(mode);
+      if (ctx.currentAgentKey === reader.key) pane[slot.loadingKey] = false;
     }
+    done.resolve();
   }
 }
 

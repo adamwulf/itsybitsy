@@ -28,6 +28,9 @@ export interface TmuxPollerEvents {
   onError?: (error: Error) => void;
 }
 
+/** Capture text, null for an unavailable or stale target, or undefined for a failed read. */
+export type BeginningCaptureResult = string | null | undefined;
+
 export type TmuxCaptureResult =
   | { status: "ok"; output: string }
   | { status: "error"; error: string; exitCode: number | null };
@@ -68,7 +71,7 @@ export async function captureDisplayPane(session: string, lines = 200): Promise<
   return code === 0 ? text : null;
 }
 
-function displayCaptureArgs(target: string, lines: number): string[] {
+function displayCaptureArgs(target: string, lines: number | "beginning"): string[] {
   // -J joins tmux's soft-wrapped continuation lines back into one logical
   // line (it preserves program-emitted \n, only rejoining lines tmux itself
   // wrapped). We reflow ourselves in the display path (wordWrapLines) so the
@@ -78,7 +81,9 @@ function displayCaptureArgs(target: string, lines: number): string[] {
   // -e is the only way to read a hyperlink's target: without it a Markdown
   // link captures as just its label. keepAllowedLinks removes everything else
   // -e adds.
-  return ["capture-pane", "-t", target, "-p", "-e", "-J", "-S", `-${lines}`, "-E", "-"];
+  // A lone '-' starts at the oldest row tmux still retains in this pane.
+  const start = lines === "beginning" ? "-" : `-${lines}`;
+  return ["capture-pane", "-t", target, "-p", "-e", "-J", "-S", start, "-E", "-"];
 }
 
 /** Read the same exact session as the local dashboard. Check pane_dead in the
@@ -189,6 +194,9 @@ export class TmuxPoller {
   private running = false;
   private events: TmuxPollerEvents;
   private lines: number;
+  private generation = 0;
+  private pollSequence = 0;
+  private deliveredSequence = 0;
   /**
    * Filtered capture last delivered to onOutput for the current session (after
    * keepAllowedLinks, before linkifying), or null when nothing has been delivered
@@ -225,7 +233,7 @@ export class TmuxPoller {
     // when the user hasn't switched agents.
     if (this.tmuxSession === tmuxSession) return;
     this.tmuxSession = tmuxSession;
-    this.lastDelivered = null;
+    this.redeliverNext();
     // Immediately poll on agent change, and query the tmux window width once
     // for this session. Width only changes on terminal resize or our own
     // resizeTmuxWindow() calls, so polling it every tick wastes posix_spawn.
@@ -258,6 +266,7 @@ export class TmuxPoller {
 
   stop(): void {
     this.running = false;
+    this.generation++;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
@@ -289,25 +298,59 @@ export class TmuxPoller {
    * capture would never refill it.
    */
   redeliverNext(): void {
+    this.generation++;
     this.lastDelivered = null;
+  }
+
+  /** Follow the live tail now, disregarding polls that started before the jump. */
+  refresh(lines: number): void {
+    this.lines = lines;
+    if (!this.running || !this.tmuxSession) return;
+    this.redeliverNext();
+    void this.poll();
+  }
+
+  /** A one-time read of retained tmux history, independent of the live tail. */
+  async captureBeginning(current: () => boolean): Promise<BeginningCaptureResult> {
+    if (!this.running || !this.tmuxSession || !current()) return null;
+    const target = tmuxSessionTarget(this.tmuxSession);
+    const generation = this.generation;
+    const sequence = ++this.pollSequence;
+    try {
+      const capture = await runCoordinatorCommand(["tmux", ...displayCaptureArgs(target, "beginning")],
+        5_000, spawnCtx.runner, "Agent capture timed out");
+      if (generation !== this.generation || !current()) return null;
+      if (capture.code !== 0) {
+        if (sequence >= this.deliveredSequence && /^can't find session:/i.test(capture.error.trim())) {
+          this.deliveredSequence = sequence;
+          this.deliverMissing();
+        }
+        return null;
+      }
+      return linkifyMessageUrls(keepAllowedLinks(expandTabs(capture.text)));
+    } catch (err) {
+      if (generation !== this.generation || !current()) return null;
+      this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
+      return undefined;
+    }
   }
 
   private async poll(): Promise<void> {
     // Snapshot the session before async work to detect agent switches
     const targetSession = this.tmuxSession;
     if (!targetSession) return;
+    const generation = this.generation;
+    const sequence = ++this.pollSequence;
+    const current = () => generation === this.generation && sequence >= this.deliveredSequence;
 
     try {
       const raw = await captureDisplayPane(targetSession, this.lines);
 
-      // Discard result if the agent changed while we were awaiting
-      if (this.tmuxSession !== targetSession) return;
+      if (!current()) return;
+      this.deliveredSequence = sequence;
 
       if (raw === null) {
-        // tmux session doesn't exist. Delivered once, like any unchanged output.
-        if (this.lastDelivered === "") return;
-        this.lastDelivered = "";
-        this.events.onOutput("", "");
+        this.deliverMissing();
         return;
       }
 
@@ -323,9 +366,15 @@ export class TmuxPoller {
       // calls, so per-tick polling wasted ~1 posix_spawn/sec.
     } catch (err) {
       // Discard errors for stale polls too
-      if (this.tmuxSession !== targetSession) return;
+      if (!current()) return;
       this.events.onError?.(err instanceof Error ? err : new Error(String(err)));
     }
+  }
+
+  private deliverMissing(): void {
+    if (this.lastDelivered === "") return;
+    this.lastDelivered = "";
+    this.events.onOutput("", "");
   }
 }
 

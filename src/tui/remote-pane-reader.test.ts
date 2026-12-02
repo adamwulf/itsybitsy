@@ -1,5 +1,5 @@
 import { test, expect, describe, mock } from "bun:test";
-import type { PeerLogReply } from "../peers/agent-reads";
+import { PEER_LOG_WINDOW_LIMITS, type PeerLogReply } from "../peers/agent-reads";
 import { PeerBusyReply } from "../peers/peer-link";
 import type { AgentProbe } from "../agent-probe";
 import { PaneReadSkipped, type PaneMode } from "./pane-manager";
@@ -45,6 +45,22 @@ describe("RemotePaneReaders", () => {
       [PEER, "app", "worker", "watchdog-log", { rows: 5, scrollOffset: 0, bufferRows: 10 }],
       [PEER, "app", "worker", "proxy-log", null],
     ]);
+  });
+
+  test("the oldest available log window uses the existing peer request at its limits", async () => {
+    const fetchAgentLog = mock(async () => ({
+      size: 2_000_000,
+      window: { lines: ["first available line"], fileSize: 2_000_000, atTop: false, isPlaceholder: false, fileState: null },
+    }));
+    const reads = fakeReads({ fetchAgentLog });
+    const reader = new RemotePaneReaders(() => reads, () => true).reader(target("worker"));
+    const window = await reader.readWindow("PROXY LOG", { rows: 5, scrollOffset: 100_000, bufferRows: 10, oldest: true });
+    expect(window.lines).toEqual(["first available line"]);
+    expect(fetchAgentLog).toHaveBeenCalledWith(PEER, "app", "worker", "proxy-log", {
+      rows: PEER_LOG_WINDOW_LIMITS.rows.max,
+      scrollOffset: PEER_LOG_WINDOW_LIMITS.scrollOffset.max,
+      bufferRows: PEER_LOG_WINDOW_LIMITS.bufferRows.max,
+    });
   });
 
   test("denials carry the reply's whole-log counts", async () => {

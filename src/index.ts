@@ -425,8 +425,8 @@ const COMMAND_HELP: Record<string, string> = {
     "  Register a repo. Defaults to the current working directory.\n" +
     "  The name defaults to the folder's name. Repo names are unique (ignoring\n" +
     "  case), so give another name when that one is already registered.",
-  "add-repo":
-    "Usage: ib add-repo <git-url> [subfolder]\n" +
+  clone:
+    "Usage: ib clone <git-url> [subfolder]\n" +
     "  Clone an HTTPS or SSH repo under repos.cloneRoot (default: ~/Developer)\n" +
     "  and register it. The optional subfolder is relative to that root.\n" +
     "  The URL's final folder name, minus .git, names the checkout and registry\n" +
@@ -971,7 +971,7 @@ function printUsage(): void {
   console.log("");
   console.log("Registry:");
   console.log("  add [path] [name]   Register a repo (default: cwd; name: the folder's)");
-  console.log("  add-repo <git-url> [subfolder]  Clone under repos.cloneRoot and register the repo");
+  console.log("  clone <git-url> [subfolder]  Clone under repos.cloneRoot and register the repo");
   console.log("  remove <path>       Unregister a repo");
   console.log("  list, ls            List repos and their agents (--manager <id>, --json)");
   console.log("  list-repos, repos   List registered repos and their notes, no agents (--json, --md)");
@@ -1091,6 +1091,10 @@ export async function main() {
     printUsage();
     return;
   }
+  if (command === "add-repo") {
+    console.error("ib add-repo was renamed to ib clone.");
+    process.exit(1);
+  }
 
   // Per-command help dispatch: `ib <command> --help` (or -h). Handled BEFORE
   // the switch so each case body doesn't need its own help check. Nested
@@ -1168,14 +1172,14 @@ export async function main() {
       process.exit(result.ok ? 0 : 1);
       break;
     }
-    case "add-repo": {
+    case "clone": {
       const [, url, subfolder] = args;
       if (!url || args.length > 3 || args.slice(1).some(arg => arg.startsWith("-"))) {
-        console.error(COMMAND_HELP["add-repo"]);
+        console.error(COMMAND_HELP.clone);
         process.exit(1);
       }
-      const { addRepoFromUrl } = await import("./clone-repo");
-      const result = await addRepoFromUrl(url, subfolder);
+      const { cloneRepoFromUrl } = await import("./clone-repo");
+      const result = await cloneRepoFromUrl(url, subfolder);
       if (!result.ok) {
         console.error(result.message);
         process.exit(1);

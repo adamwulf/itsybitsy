@@ -1038,7 +1038,7 @@ describe("CLI routing cannot reach a live agent", () => {
     const SELF = "agent-caller";
     /** `$ROOT` is the fixture root, `$AGENT` the caller's agent directory. */
     const ROUTES: string[][] = [
-      ["add", "$ROOT"], ["add-repo", "https://fixture.invalid/owner/app"], ["remove", "caller-repo"],
+      ["add", "$ROOT"], ["clone", "https://fixture.invalid/owner/app"], ["remove", "caller-repo"],
       ["push", "caller-repo"], ["pull", "caller-repo"],
       ["notes", "show", "caller-repo"], ["notes", "set", "caller-repo", "x"], ["notes", "clear", "caller-repo"],
       ["list"], ["ls"], ["list-repos"], ["repos"], ["agents"], ["tree"], ["questions"], ["q"],

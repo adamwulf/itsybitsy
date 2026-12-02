@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync } from "fs";
 import { chmod, mkdtemp, mkdir, readdir, realpath, rm, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import {
-  addRepoFromUrl,
+  cloneRepoFromUrl,
   checkCloneUrl,
   cloneDestination,
   cloneEnv,
@@ -411,41 +411,41 @@ describe("with a temp home", () => {
     expect(await readRepoCloneInfo(join(baseDir, "elsewhere"), root)).toEqual({ remoteUrl: null, relPath: null });
   });
 
-  test("add-repo derives the name from an HTTPS URL directly under the configured root", async () => {
+  test("clone derives the name from an HTTPS URL directly under the configured root", async () => {
     await writeConfig(defaultUserConfigPath(), "repos.cloneRoot", "~/src");
-    const result = await addRepoFromUrl("https://host/owner/MyApp.git/");
+    const result = await cloneRepoFromUrl("https://host/owner/MyApp.git/");
     const dest = join(baseDir, "src", "MyApp");
     expect(result.path).toBe(dest);
     expect((await loadRegistry()).repos).toEqual([{ path: dest, name: "MyApp" }]);
   });
 
-  test("add-repo refuses existing destinations, including an unregistered matching clone", async () => {
+  test("clone refuses existing destinations, including an unregistered matching clone", async () => {
     const dest = join(root, "Foo");
     const url = "git@host:owner/Foo.git";
     await mkdir(dest);
-    expect(await addRepoFromUrl(url)).toEqual({ ok: false, message: `Destination already exists: ${dest}` });
+    expect(await cloneRepoFromUrl(url)).toEqual({ ok: false, message: `Destination already exists: ${dest}` });
     await mkdir(join(dest, ".git"));
     cloneRepoSpawnCtx.set(workingGit(url));
-    expect(await addRepoFromUrl(url)).toEqual({ ok: false, message: `Destination already exists: ${dest}` });
+    expect(await cloneRepoFromUrl(url)).toEqual({ ok: false, message: `Destination already exists: ${dest}` });
     expect(calls).toEqual([]);
     expect((await loadRegistry()).repos).toEqual([]);
   });
 
-  test("add-repo refuses unsafe destinations and registry name collisions before cloning", async () => {
+  test("clone refuses unsafe destinations and registry name collisions before cloning", async () => {
     const url = "https://host/owner/App";
     for (const parent of ["/elsewhere", "../outside", ".git/hooks", ".itsybitsy"]) {
-      expect((await addRepoFromUrl(url, parent)).message).toContain("relative subfolder");
+      expect((await cloneRepoFromUrl(url, parent)).message).toContain("relative subfolder");
     }
-    expect((await addRepoFromUrl("https://host/owner/..")).ok).toBe(false);
+    expect((await cloneRepoFromUrl("https://host/owner/..")).ok).toBe(false);
     await saveRegistry({ repos: [{ path: join(baseDir, "elsewhere"), name: "APP" }] });
-    expect((await addRepoFromUrl(url)).message).toContain("already the name of a registered repo");
+    expect((await cloneRepoFromUrl(url)).message).toContain("already the name of a registered repo");
     expect(calls).toEqual([]);
     expect(await readdir(root)).toEqual([]);
   });
 
-  test("add-repo reports a failed clone and leaves the registry empty", async () => {
+  test("clone reports a failed clone and leaves the registry empty", async () => {
     cloneRepoSpawnCtx.set(fakeGit(() => ({ exitCode: 128, stderr: "repository unavailable" })));
-    expect(await addRepoFromUrl("ssh://git@host/owner/App")).toEqual({ ok: false, message: "git clone failed: repository unavailable" });
+    expect(await cloneRepoFromUrl("ssh://git@host/owner/App")).toEqual({ ok: false, message: "git clone failed: repository unavailable" });
     expect((await loadRegistry()).repos).toEqual([]);
   });
 

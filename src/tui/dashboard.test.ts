@@ -8762,7 +8762,7 @@ describe("a center pane with more status lines than rows", () => {
       const agent = _makeAgent({ id: "agent-menu", repoPath: "/repos/local" });
       dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
       dashboard.focusManager.setFocus("active-agent");
-      dashboard.focusManager.subFocus = "text";
+      dashboard.focusManager.subFocus = "input";
       const sep = "─".repeat(1000);
       dashboard.tmuxPane.rawOutput = [
         "transcript", sep, "❯ /", sep, ...Array.from({ length: 60 }, (_, i) => `/command-${i}`),

@@ -79,7 +79,8 @@ import {
 } from "./agent-lifecycle";
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
-import { listTmuxSessions } from "./tmux-poller";
+import { captureTmuxOutputResult, listTmuxSessions } from "./tmux-poller";
+import { codexFolderTrustSelection } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
 import type { SpawnFn } from "./types";
@@ -90,7 +91,7 @@ import { loadAgentType, agentTypeExists, metaCanSpawnChildren } from "./agent-ty
 import type { AgentType } from "./agent-types";
 import { unionToolsIgnoringPaths } from "./tools-ignoring-paths";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
-import { isCodexBackedCli, parseModel, mapEffortForCodex, type AgentCli } from "./agent-cli";
+import { isCodexBackedCli, metadataCliOrClaude, parseModel, mapEffortForCodex, type AgentCli } from "./agent-cli";
 import { claudeProjectDirFor, claudeScratchpadDirFor, agyStateDirFor } from "./hooks/paths-table";
 import {
   buildHooksBlock,
@@ -4646,6 +4647,16 @@ export async function drainOutbox(
     do {
       const batch = await readOutbox(dir);
       if (!batch.length) break;
+      // A message's submit key would answer this startup menu and the message
+      // would be lost. Leave the queue for the watchdog's next drain.
+      const session = agent.meta.tmux_session;
+      if (session && isValidTmuxSession(session) && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
+        const pane = await captureTmuxOutputResult(session, 0);
+        if (pane.status === "error") {
+          return firstResult ?? { ok: false, exitCode: 1, stdout: "", stderr: `Cannot inspect the Codex pane for ${agent.id}: ${pane.error}` };
+        }
+        if (!pane.output.trim() || codexFolderTrustSelection(pane.output)) break;
+      }
       for (const queued of batch) {
         const settleGap = sendDelayOverrideMs ?? DRAIN_SETTLE_GAP_MS;
         if (firstResult && settleGap > 0) await Bun.sleep(settleGap);

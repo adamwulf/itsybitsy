@@ -213,7 +213,7 @@ Authoritative reference: `SETTINGS-HOOKS-RESEARCH.md` (every claim evidence-tagg
 - **Hook events match Claude:** `PreToolUse`, `PostToolUse`, `SessionStart`, `UserPromptSubmit`, `Stop`, `PermissionRequest`, `SubagentStart`, `SubagentStop`. [research §B2/B3]
 - **PreToolUse JSON contract ≈ Claude:** identical `hookSpecificOutput.{permissionDecision, permissionDecisionReason}` shape; one field renamed (`modifiedToolInput` → `updatedInput`); exit code 2 = block on both. [research §B3, §C]
 - **Never-prompt VERIFIED (Phase 2 spike Q1):** `-a never` + a PreToolUse hook returning `permissionDecision: "deny"` blocks **silently in interactive tmux** — no modal, no approval UI. TUI shows a one-line `• PreToolUse hook (blocked)` entry with the reason; model receives the deny as tool-output and continues autonomously. D4 confirmed end-to-end.
-- **Inline-`-c` hook registration bypasses the project-trust gate (Phase 2 spike Q2).** Registering hooks entirely via `-c 'hooks.PreToolUse=[{...}]'` on the codex CLI is the chosen path. No on-disk `<worktree>/.codex/config.toml` is required and no entry in `~/.codex/config.toml` is needed. This is the isolation strategy for itsybitsy. (On-disk per-worktree config + `[projects."<abs>"].trust_level = "trusted"` is documented but UNUSED — see §3.2 for why we did not adopt it.) `CODEX_HOME` relocation is also not used (breaks auth — see §3.2).
+- **Hook registration uses inline `-c` flags (Phase 2 spike Q2).** ItsyBitsy passes `-c 'hooks.PreToolUse=[{...}]'` directly to the CLI, so registration works without a per-worktree config or a pre-existing project trust entry. Codex can still request folder trust at startup (§5.7). ItsyBitsy uses the launching account's Codex home for authentication (§3.2).
 - **Native session-start instructions:** Codex reads `AGENTS.md` in the worktree natively. [research §C] That is the REPO's own file; itsybitsy's role instructions come from the SessionStart hook's `additionalContext` (instructions addendum at the top). Codex reads at most one file per directory (`AGENTS.override.md` wins over `AGENTS.md`) and does not expand `@path` imports (confirmed in the 0.154.0 source, `codex-rs/core/src/agents_md.rs`).
 - **PreToolUse fires for `apply_patch` on v0.135.0 (Phase 2 follow-up).** Earlier docs (openai/codex#16732) suggested apply_patch was exempt; empirical verification shows the hook fires with the full patch body in `tool_input.command` (containing `*** Add File:` / `*** Update File:` / `*** Delete File:` directives with target paths). itsybitsy can gate file edits via the same hook handler that gates Bash — see §5.5. **Hook is the primary boundary, not the sandbox.**
 
@@ -254,7 +254,7 @@ the `itsybitsy_agent` permission-profile `-c` flags instead (see the
 permission-profile addendum at the top). `-a never` and the generated hooks are
 invariant across both modes.
 
-**No on-disk config file is written.** Per Phase 2 spike Q2, the inline-`-c` registration bypasses codex's project-config-walk and trust gate entirely. No `<worktree>/.codex/config.toml` is created and no entry is added to `~/.codex/config.toml`.
+**Hook registration uses launch arguments.** Inline `-c` flags register hooks without writing a project or user config file. Codex itself persists folder trust when the watchdog accepts the startup menu (§5.7).
 
 `-C <worktree>` is OPTIONAL — codex inherits cwd from the parent shell (tmux is already created in the worktree by itsybitsy). Add it only as defensive belt-and-braces if a future codex version changes cwd resolution.
 
@@ -348,7 +348,7 @@ Permission mapping reference (for claude callers translating intent):
 
 ### 5.4 Permissions → inline PreToolUse hook handler (D3 + D4)
 
-Codex has no `permissions.allow/deny` array, no `--allowedTools` flag. We express our agent-type allow/deny lists as a **TypeScript PreToolUse handler** (`src/hooks/codex-pre-tool-use.ts`) dispatched from `src/index.ts`, registered with codex via inline `-c` flags at spawn time. **No on-disk codex config is written** (Phase 2 spike Q2 — the on-disk path is silently ignored without a trust entry in `~/.codex/config.toml`, and inline-`-c` registration bypasses the trust gate cleanly).
+Codex has no `permissions.allow/deny` array, no `--allowedTools` flag. We express our agent-type allow/deny lists as a **TypeScript PreToolUse handler** (`src/hooks/codex-pre-tool-use.ts`) dispatched from `src/index.ts`, registered with codex via inline `-c` flags at spawn time. Registering the handler requires no on-disk config changes.
 
 At spawn (Phase 3), `buildCodexLaunchArgs()`:
 1. Reads the SAME merged allow/deny lists (`_all.md` + `_non_coordinator.md` + `<type>.md`).
@@ -361,7 +361,7 @@ At spawn (Phase 3), `buildCodexLaunchArgs()`:
 4. `model` (`-m`), invariant approval policy (`-a never`), and the enabled-mode sandbox policy (`-s danger-full-access` under the itsybitsy wrapper) are passed as CLI flags. Without the wrapper there is no `-s`; the `itsybitsy_agent` permission profile is defined and selected by inline `-c` flags (permission-profile addendum at the top). Per-spawn fail-open hardening: the `command=` value above invokes `ib` directly with no shell wrapper, so any non-zero exit before our handler runs (binary missing, dispatcher crash, `<agentId>` argv parse failure) results in codex fail-open. Mitigation lives in §5.5 (handler-level try/catch + a spawn-time precheck).
 5. (Phase 4) Adds `<worktree>/.codex/` to the worktree's `.gitignore` to cover any incidental files (hook logs, sentinel files, future per-agent scratch). No `.codex/config.toml` is created by itsybitsy; if codex itself drops anything there it's gitignored. Slid out of Phase 3 — see Phase 4 in §6.
 6. (Phase 4, revised 2026-09-24) Puts NO role text on the launch line. The codex SessionStart hook returns the role/session-start instructions (what `session-start.ts` injects for Claude, built by `buildAgentRoleBody()`) as `additionalContext`. Phase 4 originally wrote them to a per-agent `<worktree>/AGENTS.md`; that clobbered a repo-tracked `AGENTS.md`, so nothing is written into the worktree now (see the instructions addendum at the top).
-7. **`~/.codex/config.toml` is NEVER modified by itsybitsy.** The user's existing trust entries, model defaults, and other config are left untouched. (Closes Risk #10.)
+7. The launcher leaves the user's Codex config in place. Codex owns the trust entry it writes after folder approval (§5.7).
 
 **Trust:** `--dangerously-bypass-hook-trust` is passed on **every** spawn (hash-pinned trust requires this; the inline-`-c` payload's hash changes per spawn because `<agentId>` interpolates into it; see §3.2). User-approved bypass per D4.
 
@@ -437,9 +437,9 @@ All state-detection hooks are registered via the same inline-`-c` pattern as Pre
 ### 5.7 Watchdog
 
 `runPerAgentWatchdog` branches on cli:
-- Drop/disable Claude-only behaviors that don't apply (permission auto-accept is unnecessary — `-a never` + hooks already prevent prompts).
+- Codex and Fugu can show a folder trust menu before the session starts. When “Trust and continue” is selected, the watchdog rechecks the visible pane under the session-write mutex and sends Enter. Codex saves the approval in the launching account’s `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) under `[projects."<path>"]` with `trust_level = "trusted"`. For a linked worktree Codex can display the main repository root as the scope of that decision. Tool approvals continue to use `-a never` and the configured hooks.
 - Re-derive idle/nudge and rate-limit signatures from codex's UI/output (Phase 6 — formerly Phase 5).
-- Per-agent outbox delivery, fs.watch drains, and `runSessionExclusive` mutex are CLI-agnostic and stay.
+- All providers share the outbox and session-write mutex. For Codex and Fugu, a blank pane, a failed capture or a visible folder menu leaves messages queued for a later drain.
 
 ### 5.8 Resume + lifecycle
 
@@ -495,7 +495,7 @@ Gate met: findings folded into `CODEX-CLI-NOTES.md` (+534 lines) AND this SPEC (
 
 Verified empirically on `codex-cli 0.135.0`, ChatGPT-auth, `gpt-5.4-mini`:
 1. ✅ **THE CRUX (Q1):** `permissionDecision: "deny"` blocks silently in interactive `-a never` mode. No modal, no approval UI. D4 confirmed end-to-end. Two worker reviewers (general + adversarial) both validated the evidence.
-2. ✅ **Q2 (worktree hook fires):** on-disk `<worktree>/.codex/config.toml` is silently ignored without a `~/.codex/config.toml` trust entry. **Inline `-c hooks.PreToolUse=[...]` bypasses the project-trust gate entirely** — this is the chosen registration path. No on-disk codex config and no `~/.codex/config.toml` modification.
+2. ✅ **Q2 (worktree hook fires):** In the Phase 2 spike, inline `-c hooks.PreToolUse=[...]` registered hooks without creating a worktree config or adding user trust entries. Current folder-menu handling is described in §5.7.
 3. ✅ **Q3 (session-id):** captured from PreToolUse stdin (`session_id` field) AND from `SessionStart` stdin (preferred — always fires). Rollout files at `~/.codex/sessions/YYYY/MM/DD/rollout-<ISO>-<UUID>.jsonl` as fallback. `codex resume <UUID>` re-attaches.
 4. ✅ **Q4 (launch line):** `-C <worktree>` is optional; Codex model availability is server/account-defined, so ib passes the requested model through instead of maintaining a spawn-time allow-list; hook registration moves from on-disk → inline `-c`. See §3.3 for the verified line.
 
@@ -583,7 +583,7 @@ Gate met: SPEC.md §18 present with all 15 subsections; CLAUDE.md mentions codex
 7. **Codex version drift.** All facts pinned to v0.135.0; flags/contracts may change. Add a `codex --version` check at spawn and stamp it in meta.json so we can correlate state-detection failures against version bumps (reviewer #2 #7). Defensively read hook-payload fields (`session_id` AND `sessionId`) to survive snake_case → camelCase renames.
 8. **`PermissionRequest` event.** Codex's docs show `permissionDecision: ask` only on `PermissionRequest`, not `PreToolUse` (research §B3 / §C). With `-a never` + deny-by-default our hook returns only allow/deny; we should never see `PermissionRequest`. **Verified in Phase 2 spike** — never observed during interactive testing.
 9. **No `--allowedTools` / `--disallowedTools` / `permissions.allow/deny`.** The inline-`-c` PreToolUse handler is the only path. (Architecturally fine, but more code than Claude needs.)
-10. ~~**`~/.codex/config.toml` trust list grows per worktree.**~~ **RESOLVED (Phase 2 spike Q2).** Inline `-c hooks.PreToolUse=[...]` registration bypasses the project-trust gate entirely. `~/.codex/config.toml` is never modified by itsybitsy. No per-worktree cleanup needed.
+10. **Persisted folder trust.** Hook registration requires no trust entries. When the watchdog accepts the folder menu, Codex can add an entry for the displayed trust scope. Future sessions can reuse it, including after the agent is retired.
 11. **Codex hook contract is FAIL-OPEN (Phase 2 spike B1).** `permissionDecision: "allow"` requires being paired with `updatedInput` (a no-op echo-back rewrite is the safe expression of explicit allow). Standalone allow / crashes / malformed JSON / unsupported decisions ALL result in the tool call PROCEEDING per the documented behavior at `developers.openai.com/codex/hooks`. Our handler must: (a) wrap all logic in try/catch + emit deny on exception; (b) resolve `<abs ib>` at spawn time (no PATH dependency); (c) validate `<agentId>` argv before any other work; (d) include a spawn-time precheck (`--dry-run`) to verify dispatcher resolves. Monitor hook-fail rate via PostToolUse or external telemetry to detect gating regressions in production.
 12. **Codex model availability is account/server-defined (Phase 2 spike Q4, updated).** ib cannot reliably pre-validate model availability client-side because ChatGPT-plan and API-key accounts can expose different model sets. Validate selector syntax, pass the requested model to Codex, and surface Codex's server-side error in the TUI if the model is rejected.
 13. **`CODEX_HOME` relocation breaks auth (Phase 2 spike B2).** No `auth.json` in the redirected home → first-time-login flow every spawn. Decided **NOT pursued** (per user direction — no symlink workaround either). Global `~/.codex/` is the chosen home; per-agent isolation comes from cwd + inline-`-c` hooks + the path-isolation matcher in the handler.

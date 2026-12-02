@@ -32,7 +32,7 @@ import type {
   TmuxSessionProbeResult,
 } from "./tmux-poller";
 import { logAgent } from "./agent-lifecycle";
-import { parseState } from "./parse-state";
+import { codexFolderTrustSelection, parseState } from "./parse-state";
 import type { AgentState } from "./parse-state";
 import type { MetaState } from "./agents";
 import { sendMessage } from "./ib-commands";
@@ -48,7 +48,7 @@ import { listRepos } from "./registry";
 import { OUTBOX_FILENAME, agentOutboxDir } from "./outbox";
 import type { LocalQueueGuard } from "./outbox";
 import { logToWatchLog } from "./watch-log";
-import { metadataCliOrClaude } from "./agent-cli";
+import { isCodexBackedCli, metadataCliOrClaude } from "./agent-cli";
 import { AGY_HEARTBEAT_FILENAME } from "./hooks/agy-pre-invocation";
 import { classifyClaudeStartupPrompt } from "./coordinator";
 import { isSandboxProxyHealthy, launchSandboxProxyDetached } from "./sandbox-proxy";
@@ -1992,12 +1992,14 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
     return;
   }
 
-  // Phase 6: classify the agent's CLI once. The permission auto-accept block
-  // below is gated on this — codex agents launch with `-a never` + hooks that
-  // pre-resolve permission decisions, so they never surface "Enter to confirm"
-  // prompts; gating on cli makes the intent explicit and avoids a per-tick
-  // regex pass. Falls back to "claude" for legacy/malformed meta.
   const agentCli = metadataCliOrClaude(meta.model);
+  function classifyStartupPrompt(output: string) {
+    if (agentCli === "claude") return classifyClaudeStartupPrompt(output);
+    if (isCodexBackedCli(agentCli) && codexFolderTrustSelection(output) === "trust") {
+      return { kind: "Codex folder trust", keys: ["Enter"] };
+    }
+    return null;
+  }
 
   const tracker = createTracker();
   let tmuxGoneSince: number | null = null;
@@ -2282,16 +2284,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
         }
       }
 
-      // Auto-accept startup permission prompts (workspace trust, external
-      // CLAUDE.md imports, new MCP servers) with the binary-confirmed 2.1.259
-      // sequences (Down,Enter for trust/imports; Up,Up,Enter for a single MCP;
-      // N Downs then Enter for the multi-MCP checklist; a bare Enter for the
-      // legacy layouts) — see classifyClaudeStartupPrompt.
-      // Phase 6: claude-only — codex never surfaces these modals (`-a never` +
-      // hooks pre-resolve every permission decision). agy has its OWN fallback
-      // answers below (trust card + survey) with different strings, so it is
-      // excluded here too. Gating on cli is explicit + skips the classify pass.
-      if (agentCli === "claude" && classifyClaudeStartupPrompt(output)) {
+      if (classifyStartupPrompt(output)) {
         // Hold the session-write mutex around the accept so it can't interleave
         // with a concurrent (e.g. fs.watch-driven) outbox drain — in EITHER
         // direction: a drain in flight blocks us until it finishes, and a drain
@@ -2303,14 +2296,13 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
         // sequence was actually sent.
         const sent = await runSessionExclusive(agentId, async () => {
           const cur = await perAgentVisibleCaptureFn(tmuxSession);
-          const decision = cur === null ? null : classifyClaudeStartupPrompt(cur);
+          const decision = cur === null ? null : classifyStartupPrompt(cur);
           if (!decision) {
             await logAgent(agentDir, "[watchdog] startup permission prompt not present in the live pane (stale history) — sending nothing");
             return false;
           }
           await logAgent(agentDir, `[watchdog] Detected ${decision.kind} startup permission prompt — sending [${decision.keys.join(" ")}] to accept`);
-          await sendTmuxKeys(tmuxSession, decision.keys);
-          return true;
+          return sendTmuxKeys(tmuxSession, decision.keys);
         });
         if (sent) {
           // A prompt was live and we answered it — settle before re-reading.

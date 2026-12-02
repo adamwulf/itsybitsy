@@ -4236,6 +4236,96 @@ describe("runPerAgentWatchdog", () => {
     expect(existsChecks).toBe(4);
   });
 
+  describe("Codex folder access", () => {
+    const repo = "/tmp/test";
+    const id = "agent-test1";
+    const worktree = `${repo}/.itsybitsy/agents/${id}/repo`;
+    const rootNote = `  Note: You’re in a subdirectory of a Git project. Trusting will apply to the repository root:\n  ${repo}\n`;
+    const prompt = [
+      "Folder access", `  ${worktree}`, "", rootNote,
+      "  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings.",
+      "  Folder settings can run code automatically, even without a model request. Continue only if you",
+      "  trust these files. Your trust decision will be saved.", "",
+      "› 1. Trust and continue", "  2. Back to Agent Command Center", "",
+      "  enter continue · esc back", "", "",
+    ].join("\n");
+    const backSelected = prompt.replace("› 1.", "  1.").replace("  2.", "› 2.");
+
+    test("a queued message waits through either menu selection and is delivered once it closes", async () => {
+      const agent = makeAgent({ id, repoPath: outboxHome });
+      agent.meta.model = "codex:gpt-6.2-astra";
+      const dir = agentOutboxDir(agent);
+      await enqueueOutbox(dir, { message: "still queued", fromAgent: "@watchdog", raw: true });
+      const sent: string[][] = [];
+      setSendSpawnRunner(cmd => {
+        if (cmd.includes("send-keys")) sent.push(cmd);
+        return makeSpawnResult();
+      });
+      try {
+        tmuxPollerSpawnCtx.set(() => makeSpawnResult(1, "", "capture failed"));
+        expect((await drainOutbox(agent, dir)).ok).toBe(false);
+        expect(await readOutbox(dir)).toHaveLength(1);
+        expect(sent).toHaveLength(0);
+        for (const pane of ["\n    \n", backSelected, prompt]) {
+          tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, pane));
+          await drainOutbox(agent, dir, { recheckQueue: true });
+          expect(await readOutbox(dir)).toHaveLength(1);
+          expect(sent).toHaveLength(0);
+        }
+        // A concurrent append causes the inline sender to recheck the pane.
+        // A failed recheck must preserve the result of the first delivery.
+        let captures = 0;
+        tmuxPollerSpawnCtx.set(() => {
+          if (++captures === 2) return makeSpawnResult(1, "", "capture failed");
+          return {
+            ...makeSpawnResult(0, "› Type a message"),
+            exited: enqueueOutbox(dir, { message: "next", fromAgent: "@watchdog", raw: true }).then(() => 0),
+          };
+        });
+        expect((await drainOutbox(agent, dir, { recheckQueue: true })).ok).toBe(true);
+        expect((await readOutbox(dir)).map(item => item.message)).toEqual(["next"]);
+        expect(sent.map(cmd => cmd.at(-1))).toEqual(["still queued", "Enter"]);
+        tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, "› Type a message"));
+        await drainOutbox(agent, dir);
+        expect(await readOutbox(dir)).toHaveLength(0);
+      } finally {
+        tmuxPollerSpawnCtx.reset();
+      }
+    });
+
+    test.each([
+      ["selected trust option", "codex:gpt-6.2-astra", prompt, true, 0],
+      ["failed Enter", "codex:gpt-6.2-astra", prompt, true, 1],
+      ["direct worktree trust", "codex:gpt-6.2-astra", prompt.replace(rootNote, ""), true, 0],
+      ["Codex-backed Fugu", "fugu:fugu", prompt, true, 0],
+      ["clipped heading and path", "codex:gpt-6.2-astra", prompt.slice(prompt.indexOf("› 1.")), true, 0],
+      ["focus on Back", "codex:gpt-6.2-astra", backSelected, false, 0],
+      ["menu in transcript", "codex:gpt-6.2-astra", prompt + "\n› Summarize this dialog", false, 0],
+      ["prompt already dismissed", "codex:gpt-6.2-astra", "› Type a message", false, 0],
+      ["Claude session", "claude:sonnet", prompt, false, 0],
+    ] as const)("%s", async (_scenario, model, visible, sendsEnter, exitCode) => {
+      const { meta } = makeAgent({ id });
+      setPerAgentReadMeta(async () => ({ meta: { ...meta, model } }));
+      tmuxOutput = prompt;
+      setPerAgentVisibleCaptureTmux(async () => visible);
+      let ticks = 0;
+      setPerAgentSleep(async () => {
+        tmuxOutput = "› Type a message";
+        worktreeExists = ++ticks < 2;
+      });
+      let stateReads = 0;
+      setPerAgentReadState(async () => { stateReads++; return undefined; });
+      const keys: string[][] = [];
+      setWatchdogSpawnRunner(cmd => {
+        if (cmd.includes("send-keys")) keys.push(cmd.slice(4));
+        return makeSpawnResult(exitCode);
+      });
+      await runPerAgentWatchdog(id, repo);
+      expect(keys).toEqual(sendsEnter ? [["Enter"]] : []);
+      expect(stateReads).toBe(sendsEnter && exitCode === 0 ? 1 : 2);
+    });
+  });
+
   test("auto-accepts a LEGACY workspace trust prompt with a bare Enter", async () => {
     const sentKeys: string[][] = [];
     setWatchdogSpawnRunner((cmd, _opts) => {

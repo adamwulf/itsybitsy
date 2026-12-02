@@ -906,9 +906,20 @@ describe("folder-browser dialog", () => {
 // ─── textarea helpers ───────────────────────────────────
 
 describe("wrapTextareaLines", () => {
-  test("wraps long lines", () => {
-    const result = wrapTextareaLines(["abcdefghij"], 5);
-    expect(result.length).toBeGreaterThanOrEqual(2);
+  test("wraps at spaces and keeps explicit blank lines and trailing spaces", () => {
+    expect(wrapTextareaLines(["  one two", "", "a b   "], 5)).toEqual(["  one", "two", "", "a b  ", " "]);
+  });
+
+  test("keeps indentation with an overflowing first word and honors nonbreaking spaces", () => {
+    expect(wrapTextareaLines(["  /some/path"], 8)).toEqual(["  /some/", "path"]);
+    expect(wrapTextareaLines(["one\u200btwo six"], 5)).toEqual(["one", "two", "six"]);
+    expect(wrapTextareaLines(["load 10\ufeffms now"], 8)).toEqual(["load", "10\ufeffms now"]);
+    expect(wrapTextareaLines(["one\u2003two six"], 6)).toEqual(["one", "two", "six"]);
+    expect(wrapTextareaLines(["load 10\u202fms now"], 8)).toEqual(["load", "10\u202fms", "now"]);
+  });
+
+  test("hard-wraps long words by terminal cells", () => {
+    expect(wrapTextareaLines(["go 👩‍💻👩‍💻👩‍💻👩‍💻"], 4)).toEqual(["go", "👩‍💻👩‍💻", "👩‍💻👩‍💻"]);
   });
 
   test("preserves short lines", () => {

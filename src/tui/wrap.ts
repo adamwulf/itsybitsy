@@ -257,6 +257,52 @@ export function wrapLines(text: string, width: number): string[] {
   return result;
 }
 
+/** Soft-wrap editable text, keeping indentation and the spaces up to the cursor. */
+function wrapDraftLine(line: string, width: number): string[] {
+  if (widthUpTo(line, width) <= width) return [line];
+
+  const rows: string[] = [];
+  let row = "";
+  let rowWidth = 0;
+  let gap = "";
+  // Unicode whitespace and zero-width space allow breaks, except the three
+  // nonbreaking space characters. Captured gaps alternate with words.
+  const tokens = line.split(/([[\p{White_Space}\u200b]--[\u00a0\u2007\u202f]]+)/v);
+  for (const [i, token] of tokens.entries()) {
+    if (!token) continue;
+    if (i % 2 === 1 && tokens[i - 1] && tokens[i + 1]) {
+      // An inter-word gap is displayed only if both words fit on this row.
+      gap = token;
+      continue;
+    }
+    const tokenWidth = widthUpTo(token, width);
+    const nextWidth = rowWidth + visibleWidth(gap) + tokenWidth;
+    if (gap && nextWidth > width) {
+      rows.push(row);
+      row = token;
+      rowWidth = tokenWidth;
+    } else {
+      row += gap + token;
+      rowWidth = nextWidth;
+    }
+    gap = "";
+    if (rowWidth > width) {
+      // An indented first word shares the first row with its indentation.
+      const parts = wrapSingleLine(row, width);
+      row = parts.pop()!;
+      rowWidth = visibleWidth(row);
+      for (const part of parts) rows.push(part);
+    }
+  }
+  rows.push(row);
+  return rows;
+}
+
+/** Physical rows for a multi-line editor at the available text width. */
+export function wrapTextareaLines(lines: string[], width: number): string[] {
+  return lines.flatMap(line => wrapDraftLine(line, Math.max(1, width)));
+}
+
 /**
  * Word-wrap a single line to the given width, breaking at spaces when possible.
  * Falls back to character-level wrapping for words longer than width.

@@ -470,6 +470,10 @@ export class InfoPanelComponent implements Component {
 
     // Notes — focusable multi-line editor
     lines.push(...this.renderNotesSection(width));
+    // Scroll the panel just enough to keep the active notes cursor on screen.
+    if (this.notesEditor.active && lines.length > this.displayHeight) {
+      lines.splice(0, lines.length - this.displayHeight);
+    }
 
     // Count active (non-archived) agents and state breakdown
     const agentsInRepo = this.allAgents.filter(

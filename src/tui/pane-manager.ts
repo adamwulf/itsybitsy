@@ -615,7 +615,9 @@ export class RightPaneComponent implements Component {
     // coordinator. repoCoordinatorStatusLines is consumed by the caller
     // (renderRepoWithCoordinator). Recompute every render so a stale value can't
     // linger once the overlay is hidden.
-    this.repoCoordinatorStatusLines = [];
+    this.repoCoordinatorStatusLines = trimChrome && this.repoCoordinatorHasPolled && this.repoCoordinatorOutput
+      ? this.repoCoordinatorCapture().statusLines(width)
+      : [];
     const lines: string[] = [];
     // Separator
     lines.push(buildFocusSeparator("Coordinator", width, coordinatorFocused));
@@ -662,7 +664,6 @@ export class RightPaneComponent implements Component {
     // full capture (over-width ─ separators/dividers collapse to one row in the
     // wrap path either way). The stored offset is clamped to what it can show.
     const view = this.repoCoordinatorCapture();
-    if (trimChrome) this.repoCoordinatorStatusLines = view.statusLines(width);
     const body = view.body({
       width, height: contentHeight, scrollBack: this.repoCoordinatorScrollBack, trimChrome, pin: "bottom",
     });
@@ -806,8 +807,8 @@ export class RightPaneComponent implements Component {
       const coordLines = this.renderRepoCoordinatorSection(width, coordContentHeight, this.repoCoordinatorFocused, showInputField);
       lines.push(...coordLines);
       if (showInputField) {
-        const inputLines = this.repoCoordinatorInputField!.render(width);
-        lines.push(...inputLines, ...this.repoCoordinatorStatusLines);
+        const availableRows = coordinatorHeight - coordLines.length;
+        lines.push(...this.repoCoordinatorInputField!.renderWithStatus(width, availableRows, this.repoCoordinatorStatusLines));
       }
     }
 

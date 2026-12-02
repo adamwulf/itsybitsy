@@ -242,6 +242,22 @@ describe("InputFieldComponent", () => {
       expect(lines).toHaveLength(3);
     });
 
+    test("reflows words on resize and submits the original draft", () => {
+      const field = makeField();
+      const draft = "one two six";
+      for (const ch of draft) field.handleInput(ch);
+
+      // Five text columns require three word-wrapped rows.
+      expect(field.render(8).slice(1, -1).map(stripAnsi)).toEqual(["❯ one", "  two", "  six█"]);
+      expect(field.getHeight(8)).toBe(5);
+      expect(field.render(20).slice(1, -1).map(stripAnsi)).toEqual(["❯ one two six█"]);
+
+      let sent = "";
+      field.onSubmit = text => { sent = text; };
+      field.submit();
+      expect(sent).toBe(draft);
+    });
+
     test("multi-line increases render height", () => {
       const field = makeField();
       field.handleInput("a");

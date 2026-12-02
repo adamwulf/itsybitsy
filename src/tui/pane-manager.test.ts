@@ -1,3 +1,4 @@
+import { InputFieldComponent } from "./input-field";
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import { join } from "path";
 import { mkdtemp, rm, mkdir, chmod } from "fs/promises";
@@ -646,6 +647,45 @@ describe("REPO mode with coordinator", () => {
     const text = lines.map(stripAnsi).join("\n");
     expect(text).toContain("coordinator output line 1");
     expect(text).toContain("coordinator output line 2");
+  });
+
+  test("a short coordinator pane keeps the end of a wrapped draft and Send visible", () => {
+    const rp = new RightPaneComponent();
+    rp.mode = "REPO";
+    rp.displayHeight = 19;
+    rp.repoCoordinatorAgent = makeAgent({ id: "coord-1" });
+    rp.repoCoordinatorFocused = true;
+    rp.repoCoordinatorInputField = new InputFieldComponent();
+    rp.repoCoordinatorInputField.handleInput("coordination ".repeat(29) + "end");
+    const lines = rp.render(100).map(stripAnsi);
+    expect(lines.at(-2)).toContain("end█");
+    expect(lines.at(-1)).toContain("[Send]");
+  });
+
+  test("keeps the status below an exact-fit draft and gives editing priority at minimum height", () => {
+    const rp = new RightPaneComponent();
+    rp.mode = "REPO";
+    rp.displayHeight = 19;
+    rp.repoCoordinatorAgent = makeAgent({ id: "coord-1" });
+    rp.repoCoordinatorFocused = true;
+    rp.repoCoordinatorHasPolled = true;
+    rp.repoCoordinatorOutput = ["work", "────────", "❯ ", "────────", "accept edits"].join("\n");
+    const field = rp.repoCoordinatorInputField = new InputFieldComponent();
+    field.handleInput("x".repeat(3 * 97));
+    expect(rp.render(100).slice(-3).map(stripAnsi)).toEqual([
+      "  " + "x".repeat(97) + "█", expect.stringContaining("[Send]"), "accept edits",
+    ]);
+
+    rp.repoCoordinatorOutput += "\noption two\noption three\noption four";
+    const crowded = rp.render(100).slice(-7).map(stripAnsi);
+    expect(crowded.filter(row => row.includes("x".repeat(97)))).toHaveLength(3);
+    expect(crowded.at(-3)).toContain("[Send]");
+    expect(crowded.slice(-2)).toEqual(["accept edits", "option two"]);
+
+    rp.repoCoordinatorHeightOffset = -10;
+    expect(rp.render(100).slice(-2).map(stripAnsi)).toEqual([
+      "  " + "x".repeat(97) + "█", expect.stringContaining("[Send]"),
+    ]);
   });
 
   test("renderRepoCoordinatorSection with trimChrome trims the coordinator input box + surfaces status lines (Claude)", () => {

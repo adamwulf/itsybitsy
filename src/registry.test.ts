@@ -845,6 +845,12 @@ describe("ib add-repo (CLI)", () => {
       expect(run.stderr).toContain(usage);
     }
   });
+
+  test("explains a refused URL without echoing pasted credentials", async () => {
+    const run = await runIsolatedCli(["add-repo", "https://user:private-token@host/Repo"]);
+    expect(run.exitCode).toBe(1);
+    expect(run.stderr.trim()).toBe("Will not clone: an https:// URL may not name a user");
+  });
 });
 
 describe("ib notes show|set|clear <repo> (CLI)", () => {

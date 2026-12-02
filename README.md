@@ -52,6 +52,8 @@ Install both hook sets before you start. They are not installed for you. You can
 
 To clone and register a repo in one step, run `ib add-repo https://github.com/adamwulf/entr-222-pop-references html`. With the default settings, this creates `~/Developer/html/entr-222-pop-references`. Omit `html` to clone directly under `repos.cloneRoot`. HTTPS and SSH URLs are supported, including `git@host:owner/repo.git`.
 
+For private repos, configure a Git credential helper or SSH key before cloning. The clone runs noninteractively. The folder name from the URL must be a valid registry name (1–64 letters, digits, hyphens or underscores). For a different registry name, clone manually and run `ib add <path> <name>`.
+
 The spawn creates a worktree on branch `agent/<id>`, writes the prompt, and starts an interactive Claude Code session in a detached tmux session. From the dashboard (or the CLI) you can then:
 
 ```sh

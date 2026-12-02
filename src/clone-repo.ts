@@ -282,13 +282,14 @@ export interface CloneRepoResult {
 
 /** Clone a URL under the configured root, using its folder name for registration just like ib add. */
 export async function addRepoFromUrl(url: string, subfolder?: string): Promise<CloneRepoResult> {
-  const checked = checkCloneUrl(url);
-  if ("refusal" in checked) return { ok: false, message: checked.refusal };
+  // A pasted URL may contain credentials. Print the broken rule without echoing the input.
+  const checked = brokenRule(url);
+  if (typeof checked === "string") return { ok: false, message: `Will not clone: ${checked}` };
   const name = basename(checked.parts.path).replace(/\.git$/, "");
   if (!isSafeCloneRelPath(name)) return { ok: false, message: "The URL must end in a repo folder name" };
   const parent = subfolder?.replace(/\/+$/, "");
   if (parent !== undefined && !isSafeCloneRelPath(parent)) {
-    return { ok: false, message: "Use a relative subfolder inside repos.cloneRoot without empty, ., .., .git or .itsybitsy segments" };
+    return { ok: false, message: `Use a relative subfolder inside repos.cloneRoot without empty, ., .., .git or ${RUNTIME_DIR_NAME} segments` };
   }
   const root = await resolveCloneRoot();
   return cloneInto(url, join(root, parent ?? "", name), name, root, "refuse");
@@ -337,7 +338,7 @@ async function cloneInto(
 
   let entryError: string | null;
   try {
-    const hint = existing === "refuse" ? "ib add-repo uses the folder name from the URL" : CLONE_NAME_HINT;
+    const hint = existing === "refuse" ? "clone manually and use ib add <path> <name>" : CLONE_NAME_HINT;
     entryError = await checkNewRepoEntry(target, registryName, await readRegistryStrict(), hint);
   } catch (err) {
     return { ok: false, message: (err as Error).message };

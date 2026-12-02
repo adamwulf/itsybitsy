@@ -125,6 +125,8 @@ export class PaneReadSkipped extends Error {
 export interface PaneReader {
   /** The agent's fully qualified id: `currentAgentKey` while it is selected. */
   readonly key: string;
+  /** A local log can be read all the way to its first line. */
+  readonly isLocal?: true;
   /** DIFF's text before colouring: `diffAgent`'s stdout, else its stderr, else `(no output)`. */
   diff(): Promise<string>;
   /** STATUS's text, the same way from `statusAgent`. */
@@ -148,6 +150,7 @@ function commandText(result: { stdout: string; stderr: string }): string {
 export function localPaneReader(agent: Agent, key: string): PaneReader {
   return {
     key,
+    isLocal: true,
     diff: async () => commandText(await diffAgent(agent)),
     status: async () => commandText(await statusAgent(agent)),
     fileSize: (mode) => statAgentFileSize(agent, TAIL_LOG_SLOTS[mode].fileName),
@@ -377,7 +380,10 @@ export class RightPaneComponent implements Component {
    */
   readonly tailLogFailures = new Set<TailLogMode>();
   readonly tailLogLoads = new Map<TailLogMode, Promise<void>>();
-  private jumpVersion = 0;
+  private pendingOldestJump: { movement: number } | null = null;
+  private browsingLocalLog = false;
+  /** Keep the wrap ending visible after a jump to the newest log rows. */
+  private showNewestLogRows = false;
 
   /** Clear every tail-log mode's content, cached window, loading flag and failure (agent selection changed). */
   resetTailLogs(): void {
@@ -388,14 +394,16 @@ export class RightPaneComponent implements Component {
     }
     this.tailLogFailures.clear();
     this.tailLogLoads.clear();
-    this.jumpVersion++;
+    this.pendingOldestJump = null;
+    this.browsingLocalLog = false;
+    this.showNewestLogRows = false;
   }
 
   /** Drop a tail-log mode's cached window when a different viewport may need more rows. */
   invalidateTailLogWindow(mode: TailLogMode): void {
     const slot = TAIL_LOG_SLOTS[mode];
     // A resize cannot expose older rows once the read reached the reader's limit.
-    if (!this[slot.windowKey]?.oldest) this[slot.windowKey] = null;
+    if (!this[slot.windowKey]?.oldest && !this.holdsLocalLogWindow(mode)) this[slot.windowKey] = null;
   }
 
   /**
@@ -412,19 +420,36 @@ export class RightPaneComponent implements Component {
   invalidate(): void {}
 
   setMode(mode: PaneMode) {
-    this.jumpVersion++;
+    this.pendingOldestJump = null;
+    this.browsingLocalLog = false;
+    this.showNewestLogRows = false;
     this.mode = mode;
     this.scrollOffset = 0;
     this.updateContent();
   }
 
+  scrollBy(delta: number): void {
+    if (this.pendingOldestJump) {
+      // Record the step even when the provisional window has no rows to scroll.
+      this.pendingOldestJump.movement = Math.min(0, this.pendingOldestJump.movement + delta);
+    }
+    this.scrollOffset = Math.max(0, this.scrollOffset + delta);
+    if (this.scrollOffset === 0) this.browsingLocalLog = false;
+    if (delta > 0) this.showNewestLogRows = false;
+  }
+
+  holdsLocalLogWindow(mode: TailLogMode): boolean {
+    return this.mode === mode && this.browsingLocalLog && this.scrollOffset > 0;
+  }
+
   /** Move to the same offset limit as repeated presses of the scroll key. */
   async jumpToEdge(ctx: PaneCtx, up: boolean, width: number): Promise<void> {
-    const version = ++this.jumpVersion;
+    this.pendingOldestJump = null;
+    this.browsingLocalLog = false;
     const mode = this.mode;
     this.updateContent();
+    this.showNewestLogRows = !up && isTailLogMode(mode);
     this.scrollOffset = up ? this.maxScrollOffset(width) : 0;
-    const initialOffset = this.scrollOffset;
     ctx.tui?.requestRender();
 
     if (!isTailLogMode(mode)) return;
@@ -436,16 +461,21 @@ export class RightPaneComponent implements Component {
     }
 
     // Finish any ordinary read already running before asking for the oldest rows.
-    const current = () => this.jumpVersion === version && this.mode === mode && ctx.currentAgentKey === reader.key;
+    const jump = { movement: 0 };
+    this.pendingOldestJump = jump;
+    const current = () => this.pendingOldestJump === jump && ctx.currentAgentKey === reader.key;
     const active = this.tailLogLoads.get(mode);
     if (active) await active;
     if (!current()) return;
     await loadTailLogFrom(ctx, reader, mode, true);
     if (!current()) return;
-    // Keep any movement toward the newest rows while the older window loaded.
-    const movement = Math.min(0, this.scrollOffset - initialOffset);
-    this.scrollOffset = Math.max(0, this.maxScrollOffset(width) + movement);
+    this.pendingOldestJump = null;
+    this.scrollOffset = Math.max(0, this.maxScrollOffset(width) + jump.movement);
+    // Keep the local snapshot stable while browsing it, even as the file grows.
+    const loaded = this[TAIL_LOG_SLOTS[mode].windowKey];
+    this.browsingLocalLog = !!(reader.isLocal && loaded?.agentKey === reader.key && loaded.atTop && this.scrollOffset > 0);
     ctx.tui?.requestRender();
+    if (jump.movement < 0 && this.scrollOffset === 0) await loadTailLogFrom(ctx, reader, mode);
   }
 
   private maxScrollOffset(width: number): number {
@@ -757,6 +787,17 @@ export class RightPaneComponent implements Component {
     return this.denialsRowsCache.rows;
   }
 
+  private newestLogRows(visible: readonly string[], innerWidth: number): string[] {
+    const rows: string[] = [];
+    for (let i = visible.length - 1; i >= 0 && rows.length < this.displayHeight; i--) {
+      const wrapped = wordWrapLines(visible[i]!, innerWidth);
+      for (let j = wrapped.length - 1; j >= 0 && rows.length < this.displayHeight; j--) {
+        rows.push(closeOsc8(" " + truncateToWidth(wrapped[j]!, innerWidth, "")));
+      }
+    }
+    return rows.reverse();
+  }
+
   render(width: number): string[] {
     // In REPO mode with a per-repo coordinator, render the vertical split
     // (repo info on top, coordinator tmux on bottom). REPO is in
@@ -782,15 +823,26 @@ export class RightPaneComponent implements Component {
     const innerWidth = width - 1;
     const available = Math.max(1, this.displayHeight);
     const maxOffset = Math.max(0, this.content.length - available);
+    // Check before clamping so an ordinary scroll exits the newest-edge view,
+    // even when a long entry fits in the viewport as one logical line.
+    if (this.scrollOffset > 0) this.showNewestLogRows = false;
     if (this.scrollOffset > maxOffset) { this.scrollOffset = maxOffset; }
+    if (this.scrollOffset === 0) this.browsingLocalLog = false;
     let start: number;
     if (TOP_ANCHORED_MODES.has(this.mode)) {
       start = this.scrollOffset;
     } else {
       start = Math.max(0, this.content.length - available - this.scrollOffset);
     }
-    const visible = this.content.slice(start, start + available);
-    if (this.mode === "QUESTIONS" || isTailLogMode(this.mode) || this.mode === "INITIAL PROMPT" || this.mode === "ERRORS") {
+    const page = this.content.slice(start, start + available);
+    // Large local snapshots keep raw rows. Colorize only the page being drawn.
+    const mode = this.mode;
+    const visible = isTailLogMode(mode) && this.content === this[TAIL_LOG_SLOTS[mode].contentKey]
+      ? colorizeLog(page)
+      : page;
+    if (this.showNewestLogRows) {
+      lines.push(...this.newestLogRows(visible, innerWidth));
+    } else if (this.mode === "QUESTIONS" || isTailLogMode(this.mode) || this.mode === "INITIAL PROMPT" || this.mode === "ERRORS") {
       for (const line of visible) {
         if (lines.length >= this.displayHeight) break;
         const isQ = this.mode === "QUESTIONS";
@@ -1029,6 +1081,7 @@ export function loadTailLog(ctx: PaneCtx, agent: Agent, mode: TailLogMode): Prom
 export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: TailLogMode, oldest = false): Promise<void> {
   const pane = ctx.rightPane;
   const slot = TAIL_LOG_SLOTS[mode];
+  if (!oldest && reader.isLocal && pane[slot.windowKey]?.agentKey === reader.key && pane.holdsLocalLogWindow(mode)) return;
   // Share the in-flight read. An edge jump can then wait for it without racing
   // a second request for the same mode.
   const active = pane.tailLogLoads.get(mode);
@@ -1055,9 +1108,8 @@ export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: Ta
       return;
     }
 
-    // Keep using the largest window after log growth if the user is still
-    // browsing it. An ordinary remote request can be too short for that offset.
-    const readOldest = oldest || (scrollOffset > 0 && loaded?.agentKey === reader.key && loaded.oldest);
+    // An ordinary remote request can be too short for an offset in a capped window.
+    const readOldest = oldest || (!reader.isLocal && scrollOffset > 0 && loaded?.agentKey === reader.key && loaded.oldest);
     const window = await reader.readWindow(mode, {
       rows: displayHeight,
       scrollOffset,
@@ -1065,7 +1117,7 @@ export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: Ta
       ...(readOldest && { oldest: true }),
     });
     if (!isCurrent()) return;
-    pane[slot.contentKey] = colorizeLog(window.lines);
+    pane[slot.contentKey] = window.lines;
     pane.tailLogFailures.delete(mode);
     // Cache real content and the missing/empty placeholders (keyed on the
     // stat result null / 0, so the file appearing or growing re-reads). Never

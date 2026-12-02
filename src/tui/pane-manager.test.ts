@@ -196,22 +196,57 @@ describe("right pane edge jumps", () => {
     const sharedCtx = { ...ctx, paneReader: reader };
     const initialRead = loadTailLogFrom(sharedCtx, reader, "AGENT LOG");
     const jump = pane.jumpToEdge(sharedCtx, true, 80);
+    pane.scrollBy(-SCROLL_STEP);
+    expect(pane.scrollOffset).toBe(0);
     firstWindow.resolve({ lines: entries.slice(-8), fileSize: 2_000_000, atTop: false, isPlaceholder: false });
     await initialRead;
     await jump;
 
     expect(readWindow.mock.calls.map(([, request]) => request.oldest)).toEqual([undefined, true]);
+    expect(pane.render(80)[0]).toBe(" entry 10");
+    await pane.jumpToEdge(sharedCtx, true, 80);
     expect(pane.scrollOffset).toBe(60);
     expect(pane.render(80)[0]).toBe(" entry 0");
-    pane.scrollOffset += SCROLL_STEP;
+    pane.scrollBy(SCROLL_STEP);
     await loadTailLogFrom(sharedCtx, reader, "AGENT LOG");
     expect(pane.render(80)[0]).toBe(" entry 0");
-    pane.scrollOffset -= SCROLL_STEP;
+    pane.scrollBy(-SCROLL_STEP);
     await loadTailLogFrom(sharedCtx, reader, "AGENT LOG");
     expect(pane.render(80)[0]).toBe(" entry 10");
     await pane.jumpToEdge(sharedCtx, false, 80);
     expect(pane.render(80).at(-1)).toBe(" entry 63");
     expect(readWindow).toHaveBeenCalledTimes(2);
+  });
+
+  test("the newest edge shows the final wrapped row and the next ordinary scroll keeps its usual step", async () => {
+    const ctx = makePaneCtx();
+    const pane = ctx.rightPane;
+    const width = 16;
+    pane.displayHeight = 3;
+    pane.agentLogContent = [
+      ...Array.from({ length: 30 }, (_, i) => `entry ${i}`),
+      "newest-start more words and still more words before newest-end",
+    ];
+    pane.updateContent();
+    pane.scrollOffset = SCROLL_STEP;
+    const ordinaryStep = pane.render(width);
+
+    await pane.jumpToEdge(ctx, false, width);
+    expect(pane.render(width).at(-1)).toBe(" newest-end");
+    pane.scrollBy(SCROLL_STEP);
+    expect(pane.render(width)).toEqual(ordinaryStep);
+  });
+
+  test("both edges of one heavily wrapped log entry are reachable", async () => {
+    const ctx = makePaneCtx();
+    const pane = ctx.rightPane;
+    const width = 16;
+    pane.displayHeight = 3;
+    pane.agentLogContent = ["oldest-start long enough to wrap before the final newest-end"];
+    await pane.jumpToEdge(ctx, false, width);
+    expect(pane.render(width).at(-1)).toBe(" newest-end");
+    await pane.jumpToEdge(ctx, true, width);
+    expect(pane.render(width)[0]).toBe(" oldest-start");
   });
 });
 
@@ -1527,6 +1562,49 @@ describe("loadTailLog (WATCHDOG LOG / PROXY LOG)", () => {
     pane.scrollOffset += SCROLL_STEP;
     await loadTailLog(ctx, agent, mode);
     expect(pane.render(width).at(-1)).toBe(` ${rows.at(-1 - SCROLL_STEP)}`);
+  });
+
+  test.each([
+    ["WATCHDOG LOG", "watchdog.log", ` ${"x".repeat(240)}`],
+    ["PROXY LOG", "sandbox-proxy.log", ""],
+  ] as const)("%s holds the local browsing window until an ordinary scroll reaches the live tail", async (mode, fileName, filler) => {
+    const [agent, agentDir] = await makeAgentDir("agent-browse-log");
+    const path = join(agentDir, fileName);
+    const rows = Array.from({ length: 50 }, (_, i) => `[2026-12-02 10:00:00] [Example] entry ${i}${filler}`);
+    await Bun.write(path, rows.join("\n"));
+    const ctx = makePaneCtx({ agent });
+    const pane = ctx.rightPane;
+    pane.displayHeight = 5;
+    pane.agent = agent;
+    pane.setMode(mode);
+    await loadTailLog(ctx, agent, mode);
+
+    await pane.jumpToEdge(ctx, true, 300);
+    const firstPage = pane.render(300);
+    expect(stripAnsi(firstPage[0]!)).toBe(` ${rows[0]}`);
+    expect(firstPage[0]).toContain(CYAN);
+    const readContent = () => mode === "WATCHDOG LOG" ? pane.watchdogLogContent : pane.proxyLogContent;
+    const browsingWindow = readContent();
+    expect(browsingWindow?.[0]).toBe(rows[0]);
+    await Bun.write(path, [...rows, "new arrival", "latest arrival"].join("\n"));
+    await loadTailLog(ctx, agent, mode);
+    expect(readContent()).toBe(browsingWindow);
+    expect(pane.render(300)).toEqual(firstPage);
+
+    pane.scrollBy(-SCROLL_STEP);
+    await loadTailLog(ctx, agent, mode);
+    expect(readContent()).toBe(browsingWindow);
+    expect(stripAnsi(pane.render(300)[0]!)).toBe(` ${rows[SCROLL_STEP]}`);
+    while (pane.scrollOffset > 0) pane.scrollBy(-SCROLL_STEP);
+    await loadTailLog(ctx, agent, mode);
+    expect(readContent()).not.toBe(browsingWindow);
+    expect(pane.render(300).at(-1)).toBe(" latest arrival");
+
+    const liveWindow = readContent();
+    pane.scrollBy(SCROLL_STEP);
+    await Bun.write(path, [...rows, "new arrival", "latest arrival", "another arrival"].join("\n"));
+    await loadTailLog(ctx, agent, mode);
+    expect(readContent()).not.toBe(liveWindow);
   });
 
   test("the three log modes keep separate content — switching modes never mixes files", async () => {

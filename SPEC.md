@@ -1485,6 +1485,8 @@ The `ib watch` TUI supports the following keyboard navigation for the agent tree
 
 Where `;` and `l` scroll a pane, their shifted forms jump as far as the pane can scroll in the same direction. In a transcript, `Shift+;` (`:`) shows the oldest available output and `Shift+L` returns to the live tail. In a split view the shortcut moves both scrollable panes, each to its own limit.
 
+Jumping to the oldest local log entry takes a snapshot. New entries appear when scrolling returns to the tail, so appends preserve the reader's place while browsing. On a peer, the oldest-output jump asks for the largest capture or log window allowed by §20.4. Ordinary scrolls continue from the displayed position.
+
 ### 8.11 Repo Info Panel
 
 When a repo header is selected, the dashboard auto-switches the pane mode to **REPO** (a full-width mode in `FULL_WIDTH_MODES` — see §8.13). REPO mode renders across the entire main area at `mainWidth` (the same width the system coordinator and per-repo coordinators use — see §13.8), not just the right pane. The previous pane mode is saved; selecting an agent or coordinator afterward restores it. If the saved mode would render empty content (ERRORS with no errors, QUESTIONS with no questions), it falls back to AGENT LOG instead. REPO mode is skipped during `p`/`n` pane cycling, so the only way to reach it is via repo-header selection.

@@ -810,6 +810,43 @@ describe("ib add [path] [name] (CLI)", () => {
   });
 });
 
+describe("ib add-repo (CLI)", () => {
+  test("clones over SSH into a subfolder and registers the checkout under its URL name", async () => {
+    const cli = await createCliFixture();
+    try {
+      // Serve a real Git repository through a fixture SSH command, entirely offline.
+      const origin = join(cli.root, "origin.git");
+      expect((await Bun.$`git init --bare ${origin}`.quiet()).exitCode).toBe(0);
+      const ssh = join(cli.root, "ssh");
+      await Bun.write(ssh, '#!/bin/sh\nexec git-upload-pack "$FIXTURE_ORIGIN"\n');
+      await chmod(ssh, 0o755);
+      const url = "git@fixture:owner/MyApp.git";
+      const dest = join(cli.home, "Developer", "html", "MyApp");
+      const run = await cli.run(["add-repo", url, "html"], {
+        env: { GIT_SSH_COMMAND: `"${ssh}"`, GIT_SSH_VARIANT: "ssh", FIXTURE_ORIGIN: origin },
+        allowedProcesses: [["git", "-C", "/", "clone", "--quiet", "--", url, dest], ["git", "-C", dest, "rev-parse"]],
+      });
+      expect(run.exitCode).toBe(0);
+      expect(run.stdout).toContain(`Cloned and added: MyApp (${dest})`);
+      expect(await Bun.file(join(dest, ".git", "config")).text()).toContain(url);
+      expect((await Bun.file(join(cli.home, ".itsybitsy", "repos.json")).json()).repos)
+        .toEqual([{ path: dest, name: "MyApp" }]);
+    } finally {
+      await cli.cleanup();
+    }
+  });
+
+  test("explains the syntax and refuses extra arguments", async () => {
+    const usage = "Usage: ib add-repo <git-url> [subfolder]";
+    expect((await runIsolatedCli(["add-repo", "--help"])).stdout).toContain(usage);
+    for (const args of [[], ["https://host/Repo", "html", "extra"]]) {
+      const run = await runIsolatedCli(["add-repo", ...args]);
+      expect(run.exitCode).toBe(1);
+      expect(run.stderr).toContain(usage);
+    }
+  });
+});
+
 describe("ib notes show|set|clear <repo> (CLI)", () => {
   const registryFile = (home: string) => join(home, ".itsybitsy", "repos.json");
   const storedNotes = async (home: string, path: string): Promise<string | undefined> =>

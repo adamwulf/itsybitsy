@@ -810,7 +810,7 @@ describe("ib add [path] [name] (CLI)", () => {
   });
 });
 
-describe("ib add-repo (CLI)", () => {
+describe("ib clone (CLI)", () => {
   test("clones over SSH into a subfolder and registers the checkout under its URL name", async () => {
     const cli = await createCliFixture();
     try {
@@ -822,7 +822,7 @@ describe("ib add-repo (CLI)", () => {
       await chmod(ssh, 0o755);
       const url = "git@fixture:owner/MyApp.git";
       const dest = join(cli.home, "Developer", "html", "MyApp");
-      const run = await cli.run(["add-repo", url, "html"], {
+      const run = await cli.run(["clone", url, "html"], {
         env: { GIT_SSH_COMMAND: `"${ssh}"`, GIT_SSH_VARIANT: "ssh", FIXTURE_ORIGIN: origin },
         allowedProcesses: [["git", "-C", "/", "clone", "--quiet", "--", url, dest], ["git", "-C", dest, "rev-parse"]],
       });
@@ -837,20 +837,20 @@ describe("ib add-repo (CLI)", () => {
   });
 
   test("explains the syntax and refuses extra arguments", async () => {
-    const usage = "Usage: ib add-repo <git-url> [subfolder]";
-    expect((await runIsolatedCli(["add-repo", "--help"])).stdout).toContain(usage);
+    const usage = "Usage: ib clone <git-url> [subfolder]";
+    expect((await runIsolatedCli(["clone", "--help"])).stdout).toContain(usage);
     for (const args of [[], ["https://host/Repo", "html", "extra"]]) {
-      const run = await runIsolatedCli(["add-repo", ...args]);
+      const run = await runIsolatedCli(["clone", ...args]);
       expect(run.exitCode).toBe(1);
       expect(run.stderr).toContain(usage);
     }
   });
 
   test("explains a refused URL without echoing pasted credentials", async () => {
-    const run = await runIsolatedCli(["add-repo", "https://user:private-token@host/Repo"]);
+    const run = await runIsolatedCli(["clone", "https://user:private-token@host/Repo"]);
     expect(run.exitCode).toBe(1);
     expect(run.stderr.trim()).toBe("Will not clone: an https:// URL may not name a user");
-    const query = await runIsolatedCli(["add-repo", "https://host/Repo.git?token=private-token"]);
+    const query = await runIsolatedCli(["clone", "https://host/Repo.git?token=private-token"]);
     expect(query.exitCode).toBe(1);
     expect(query.stderr.trim()).toBe("Use an HTTPS clone URL without a query string or fragment");
   });

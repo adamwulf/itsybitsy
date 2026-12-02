@@ -281,7 +281,7 @@ export interface CloneRepoResult {
 }
 
 /** Clone a URL under the configured root, using its folder name for registration just like ib add. */
-export async function addRepoFromUrl(url: string, subfolder?: string): Promise<CloneRepoResult> {
+export async function cloneRepoFromUrl(url: string, subfolder?: string): Promise<CloneRepoResult> {
   // A pasted URL may contain credentials. Print the broken rule without echoing the input.
   const checked = brokenRule(url);
   if (typeof checked === "string") return { ok: false, message: `Will not clone: ${checked}` };

@@ -122,6 +122,10 @@ describe("TeamLogPaneComponent", () => {
     expect(scrolled).toContain("lines below");
     pane.jumpToEdge(true);
     expect(stripAnsi(pane.render(80)[0]!)).toContain("event-0");
+    const startOffset = pane.scrollBack;
+    pane.scrollUp(3);
+    pane.scrollDown(3);
+    expect(pane.scrollBack).toBe(startOffset - 3);
     pane.jumpToEdge(false);
     expect(pane.render(80).map(stripAnsi).join("\n")).toBe(atBottom);
   });

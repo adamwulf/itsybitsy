@@ -146,6 +146,10 @@ describe("ChannelPaneComponent", () => {
     expect(scrolled).toContain("lines below"); // scroll indicator present
     pane.jumpToEdge(true);
     expect(stripAnsi(pane.render(80)[0]!)).toContain("msg-0");
+    const startOffset = pane.scrollBack;
+    pane.scrollUp(10);
+    pane.scrollDown(10);
+    expect(pane.scrollBack).toBe(startOffset - 10);
     pane.jumpToEdge(false);
     expect(pane.render(80).map(stripAnsi).join("\n")).toBe(atBottom);
   });

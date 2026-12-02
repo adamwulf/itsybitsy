@@ -174,6 +174,7 @@ export class ChannelPaneComponent implements Component {
   /** Lines scrolled back from the bottom. 0 = following the newest message. */
   scrollBack = 0;
   private maxScrollBack = 0;
+  private atBeginning = false;
 
   /** Available display height, set by the dashboard before each render. */
   displayHeight = 20;
@@ -185,17 +186,20 @@ export class ChannelPaneComponent implements Component {
     this.messages = [];
     this.scrollBack = 0;
     this.maxScrollBack = 0;
+    this.atBeginning = false;
   }
 
   scrollUp(amount = 1): void {
-    this.scrollBack += amount;
+    this.scrollBack = Math.min(this.maxScrollBack, this.scrollBack + amount);
   }
 
   scrollDown(amount = 1): void {
+    this.atBeginning = false;
     this.scrollBack = Math.max(0, this.scrollBack - amount);
   }
 
   jumpToEdge(up: boolean): void {
+    this.atBeginning = up;
     this.scrollBack = up ? this.maxScrollBack : 0;
   }
 
@@ -223,6 +227,8 @@ export class ChannelPaneComponent implements Component {
     // No team selected → the §17.3 Teams no-selection main-area placeholder,
     // parallel to the Agents-panel no-selection placeholder.
     if (!this.teamName) {
+      this.maxScrollBack = 0;
+      this.scrollBack = 0;
       return padLines(
         [truncateToWidth(`${DIM}Select a team to view its channel${RESET}`, width, "")],
         this.displayHeight,
@@ -231,6 +237,8 @@ export class ChannelPaneComponent implements Component {
 
     // Team selected but no channel file yet (empty chat box).
     if (this.messages.length === 0) {
+      this.maxScrollBack = 0;
+      this.scrollBack = 0;
       return padLines(
         [truncateToWidth(`${DIM}No messages in @${this.teamName} yet${RESET}`, width, "")],
         this.displayHeight,
@@ -277,7 +285,7 @@ export class ChannelPaneComponent implements Component {
     // Clamp scrollBack to the valid range (mirrors TmuxPaneComponent).
     // A scrolled window spends its last row on the indicator.
     this.maxScrollBack = wrapped.length > this.displayHeight ? wrapped.length - this.displayHeight + 1 : 0;
-    this.scrollBack = Math.min(this.scrollBack, this.maxScrollBack);
+    this.scrollBack = this.atBeginning ? this.maxScrollBack : Math.min(this.scrollBack, this.maxScrollBack);
 
     // Slice the visible window from the bottom (scroll-back-from-end), reserving
     // one row for the scroll indicator when scrolled back — identical to the

@@ -4236,6 +4236,46 @@ describe("runPerAgentWatchdog", () => {
     expect(existsChecks).toBe(4);
   });
 
+  describe("Codex folder access", () => {
+    const repo = "/tmp/test";
+    const id = "agent-test1";
+    const worktree = `${repo}/.itsybitsy/agents/${id}/repo`;
+    const rootNote = `  Note: You’re in a subdirectory of a Git project. Trusting will apply to the repository root:\n  ${repo}\n`;
+    const prompt = [
+      "Folder access", `  ${worktree}`, "", rootNote,
+      "  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings.",
+      "  Folder settings can run code automatically, even without a model request. Continue only if you",
+      "  trust these files. Your trust decision will be saved.", "",
+      "› 1. Trust and continue", "  2. Back to Agent Command Center", "",
+      "  enter continue · esc back", "", "",
+    ].join("\n");
+
+    test.each([
+      ["selected trust option", "codex:gpt-6.2-astra", prompt, true],
+      ["direct worktree trust", "codex:gpt-6.2-astra", prompt.replace(rootNote, ""), true],
+      ["Codex-backed Fugu", "fugu:fugu", prompt, true],
+      ["clipped heading and path", "codex:gpt-6.2-astra", prompt.slice(prompt.indexOf("› 1.")), true],
+      ["focus on Back", "codex:gpt-6.2-astra", prompt.replace("› 1.", "  1.").replace("  2.", "› 2."), false],
+      ["menu in transcript", "codex:gpt-6.2-astra", prompt + "\n› Summarize this dialog", false],
+      ["prompt already dismissed", "codex:gpt-6.2-astra", "› Type a message", false],
+      ["Claude session", "claude:sonnet", prompt, false],
+    ] as const)("%s", async (_scenario, model, visible, accepts) => {
+      const { meta } = makeAgent({ id });
+      setPerAgentReadMeta(async () => ({ meta: { ...meta, model } }));
+      tmuxOutput = prompt;
+      setPerAgentVisibleCaptureTmux(async () => visible);
+      setPerAgentSleep(async () => { worktreeExists = false; });
+      setPerAgentReadState(async () => undefined);
+      const keys: string[][] = [];
+      setWatchdogSpawnRunner(cmd => {
+        if (cmd.includes("send-keys")) keys.push(cmd.slice(4));
+        return makeSpawnResult();
+      });
+      await runPerAgentWatchdog(id, repo);
+      expect(keys).toEqual(accepts ? [["Enter"]] : []);
+    });
+  });
+
   test("auto-accepts a LEGACY workspace trust prompt with a bare Enter", async () => {
     const sentKeys: string[][] = [];
     setWatchdogSpawnRunner((cmd, _opts) => {

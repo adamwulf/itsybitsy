@@ -437,7 +437,7 @@ All state-detection hooks are registered via the same inline-`-c` pattern as Pre
 ### 5.7 Watchdog
 
 `runPerAgentWatchdog` branches on cli:
-- Drop/disable Claude-only behaviors that don't apply (permission auto-accept is unnecessary — `-a never` + hooks already prevent prompts).
+- Codex and Fugu can show a folder trust menu before the session starts. When “Trust and continue” is selected, the watchdog rechecks the visible pane under the session-write mutex and sends Enter. Codex saves the approval in the launching account’s `$CODEX_HOME/config.toml` (default `~/.codex/config.toml`) under `[projects."<path>"]` with `trust_level = "trusted"`. For a linked worktree Codex can display the main repository root as the scope of that decision. Tool approvals continue to use `-a never` and the configured hooks.
 - Re-derive idle/nudge and rate-limit signatures from codex's UI/output (Phase 6 — formerly Phase 5).
 - Per-agent outbox delivery, fs.watch drains, and `runSessionExclusive` mutex are CLI-agnostic and stay.
 

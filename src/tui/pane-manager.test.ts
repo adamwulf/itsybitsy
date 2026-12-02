@@ -159,7 +159,9 @@ describe("right pane edge jumps", () => {
       const initial = pane.render(width);
       let ordinary = initial;
       for (let i = 0; i < 10; i++) {
-        pane.scrollOffset += SCROLL_STEP;
+        const previous = pane.scrollOffset;
+        pane.scrollBy(SCROLL_STEP);
+        expect(pane.scrollOffset).toBe(previous + SCROLL_STEP);
         ordinary = pane.render(width);
       }
       const endOffset = pane.scrollOffset;
@@ -172,15 +174,22 @@ describe("right pane edge jumps", () => {
       await pane.jumpToEdge(ctx, true, width);
       expect(pane.scrollOffset).toBe(endOffset);
       expect(pane.render(width)).toEqual(ordinary);
+      pane.scrollBy(SCROLL_STEP);
+      expect(pane.scrollOffset).toBe(endOffset);
+      pane.scrollBy(-SCROLL_STEP);
+      expect(pane.scrollOffset).toBe(Math.max(0, endOffset - SCROLL_STEP));
     },
   );
 
-  test("waits for a pending tail read and preserves the peer's oldest available window", async () => {
+  test.each([
+    [64, [-SCROLL_STEP], SCROLL_STEP],
+    [18, [-SCROLL_STEP, -SCROLL_STEP, SCROLL_STEP], 4],
+  ] as const)("replays the pending scroll steps in a %i-entry peer log", async (entryCount, steps, firstEntry) => {
     const ctx = makePaneCtx({ agent: makeAgent({ id: "agent-edges" }) });
     const pane = ctx.rightPane;
     pane.displayHeight = 4;
     const firstWindow = Promise.withResolvers<LogWindow>();
-    const entries = Array.from({ length: 64 }, (_, i) => `entry ${i}`);
+    const entries = Array.from({ length: entryCount }, (_, i) => `entry ${i}`);
     const readWindow = mock(async (_mode: TailLogMode, request: PaneWindowRequest): Promise<LogWindow> => request.oldest
       ? { lines: entries, fileSize: 2_000_000, atTop: false, isPlaceholder: false }
       : firstWindow.promise);
@@ -196,25 +205,92 @@ describe("right pane edge jumps", () => {
     const sharedCtx = { ...ctx, paneReader: reader };
     const initialRead = loadTailLogFrom(sharedCtx, reader, "AGENT LOG");
     const jump = pane.jumpToEdge(sharedCtx, true, 80);
-    pane.scrollBy(-SCROLL_STEP);
-    expect(pane.scrollOffset).toBe(0);
+    for (const step of steps) pane.scrollBy(step);
     firstWindow.resolve({ lines: entries.slice(-8), fileSize: 2_000_000, atTop: false, isPlaceholder: false });
     await initialRead;
     await jump;
 
     expect(readWindow.mock.calls.map(([, request]) => request.oldest)).toEqual([undefined, true]);
-    expect(pane.render(80)[0]).toBe(" entry 10");
+    expect(pane.render(80)[0]).toBe(` entry ${firstEntry}`);
     await pane.jumpToEdge(sharedCtx, true, 80);
-    expect(pane.scrollOffset).toBe(60);
+    const oldest = entryCount - pane.displayHeight;
+    expect(pane.scrollOffset).toBe(oldest);
     expect(pane.render(80)[0]).toBe(" entry 0");
     pane.scrollBy(SCROLL_STEP);
-    expect(pane.scrollOffset).toBe(60);
+    expect(pane.scrollOffset).toBe(oldest);
     pane.scrollBy(-SCROLL_STEP);
     await loadTailLogFrom(sharedCtx, reader, "AGENT LOG");
     expect(pane.render(80)[0]).toBe(" entry 10");
     await pane.jumpToEdge(sharedCtx, false, 80);
-    expect(pane.render(80).at(-1)).toBe(" entry 63");
+    expect(pane.render(80).at(-1)).toBe(` entry ${entryCount - 1}`);
     expect(readWindow).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([
+    ["INITIAL PROMPT", "none"],
+    ["DIFF", "none"],
+    ["DIFF", "refresh"],
+    ["DIFF", "scroll"],
+    ["DIFF", "mode change"],
+    ["DIFF", "selection change"],
+  ] as const)("an edge jump before %s loads with %s", async (mode, change) => {
+    const agent = makeAgent({ id: "agent-late-content" });
+    const ctx = makePaneCtx({ agent });
+    const pane = ctx.rightPane;
+    pane.agent = agent;
+    pane.displayHeight = 4;
+    pane.setMode(mode);
+    const ready = Promise.withResolvers<string[]>();
+    const response = ready.promise.then(rows => {
+      if (mode === "INITIAL PROMPT") pane.promptContent = rows;
+      else pane.diffContent = rows;
+      pane.updateContent();
+    });
+
+    await pane.jumpToEdge(ctx, true, 80);
+    expect(stripAnsi(pane.render(80)[0]!)).toContain("Loading");
+    if (change === "scroll") pane.scrollBy(-SCROLL_STEP);
+    if (change === "refresh") pane.setMode(mode);
+    if (change === "mode change") {
+      pane.setMode("STATUS");
+      pane.setMode(mode);
+    }
+    if (change === "selection change") pane.resetTailLogs();
+    const rows = Array.from({ length: 18 }, (_, i) => `row ${i}`);
+    ready.resolve(rows);
+    await response;
+
+    const lines = pane.render(80).map(stripAnsi);
+    if (change === "none" || change === "refresh") {
+      if (mode === "INITIAL PROMPT") expect(lines[0]).toBe(" Prompt:");
+      else expect(lines.at(-1)).toBe(" row 17");
+      expect(pane.scrollOffset).toBe(mode === "INITIAL PROMPT" ? 16 : 14);
+    } else {
+      expect(lines[0]).toBe(" row 0");
+      expect(pane.scrollOffset).toBe(0);
+    }
+  });
+
+  test.each(["QUESTIONS", "ERRORS"] as const)("%s keeps the physical end after resizing", async mode => {
+    const ctx = makePaneCtx();
+    const pane = ctx.rightPane;
+    const rows = Array.from({ length: 24 }, (_, i) => `row ${i}`);
+    rows.push("last line with enough words to wrap and show the last physical row");
+    pane.errors = rows;
+    pane.questions = [{
+      id: "q1", agent: "worker", question: rows.join("\n"), timestamp: "t", status: "pending", repoPath: "/app",
+    }];
+    pane.displayHeight = 8;
+    pane.setMode(mode);
+    await pane.jumpToEdge(ctx, true, 45);
+    const originalOffset = pane.scrollOffset;
+    pane.render(45);
+
+    pane.displayHeight = 4;
+    const resized = pane.render(22);
+    expect(pane.scrollOffset).toBe(originalOffset + 4);
+    await pane.jumpToEdge(ctx, true, 22);
+    expect(resized).toEqual(pane.render(22));
   });
 
   test.each([
@@ -1643,13 +1719,13 @@ describe("loadTailLog (WATCHDOG LOG / PROXY LOG)", () => {
 
     await pane.jumpToEdge(ctx, true, width);
     expect(pane.render(width)[0]).toBe(` ${rows[0]}`);
-    pane.scrollOffset -= SCROLL_STEP;
+    pane.scrollBy(-SCROLL_STEP);
     await loadTailLog(ctx, agent, mode);
     expect(pane.render(width)[0]).toBe(` ${rows[SCROLL_STEP]}`);
 
     await pane.jumpToEdge(ctx, false, width);
     expect(pane.render(width).at(-1)).toBe(` ${rows.at(-1)}`);
-    pane.scrollOffset += SCROLL_STEP;
+    pane.scrollBy(SCROLL_STEP);
     await loadTailLog(ctx, agent, mode);
     expect(pane.render(width).at(-1)).toBe(` ${rows.at(-1 - SCROLL_STEP)}`);
   });

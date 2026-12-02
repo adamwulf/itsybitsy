@@ -384,10 +384,11 @@ export class RightPaneComponent implements Component {
    */
   readonly tailLogFailures = new Set<TailLogMode>();
   readonly tailLogLoads = new Map<TailLogMode, Promise<void>>();
-  private pendingLogJump: { oldest: boolean; movement: number } | null = null;
+  private pendingLogJump: { oldest: boolean; steps: number[] } | null = null;
   private browsingLocalLog = false;
-  /** Keep the final physical row visible after a jump to the end of wrapped content. */
-  private showWrappedEnd = false;
+  /** An edge follows content and layout updates. Subsequent steps use known bounds. */
+  private scrollIntent: { position: "min" | "max" | "steps"; repoPath: string | undefined } | null = null;
+  private scrollWidth = 0;
 
   /** Clear every tail-log mode's content, cached window, loading flag and failure (agent selection changed). */
   resetTailLogs(): void {
@@ -400,7 +401,7 @@ export class RightPaneComponent implements Component {
     this.tailLogLoads.clear();
     this.pendingLogJump = null;
     this.browsingLocalLog = false;
-    this.showWrappedEnd = false;
+    this.scrollIntent = null;
   }
 
   /** Drop a tail-log mode's cached window when a different viewport may need more rows. */
@@ -424,31 +425,47 @@ export class RightPaneComponent implements Component {
   invalidate(): void {}
 
   setMode(mode: PaneMode) {
-    this.pendingLogJump = null;
-    this.browsingLocalLog = false;
-    this.showWrappedEnd = false;
+    // The dashboard reselects REPO when refreshing the same header. Preserve
+    // the intent there and on a refresh of any other still-selected mode.
+    if (!this.scrollIntent || mode !== this.mode || this.scrollIntent.repoPath !== this.selectedRepo?.repoPath) {
+      this.pendingLogJump = null;
+      this.browsingLocalLog = false;
+      this.scrollIntent = null;
+      this.scrollOffset = 0;
+    }
     this.mode = mode;
-    this.scrollOffset = 0;
     this.updateContent();
   }
 
   scrollBy(delta: number): void {
+    if (delta === 0) return;
     if (this.pendingLogJump?.oldest) {
-      // Record the step even when the provisional window has no rows to scroll.
-      this.pendingLogJump.movement = Math.min(0, this.pendingLogJump.movement + delta);
+      // Replay against the final window, whose bounds may differ from the current one's.
+      this.pendingLogJump.steps.push(delta);
     } else if (delta > 0) {
       this.pendingLogJump = null;
     }
-    this.scrollOffset = Math.max(0, this.scrollOffset + delta);
+    const limit = this.scrollStepLimit();
+    if (limit !== null) this.scrollOffset = this.resolveScrollOffset(limit);
+    if (this.scrollIntent) this.scrollIntent.position = "steps";
+    this.scrollOffset = Math.min(limit ?? Infinity, Math.max(0, this.scrollOffset + delta));
+    if (this.scrollOffset === 0) this.browsingLocalLog = false;
+  }
+
+  private scrollStepLimit(): number | null {
+    if (this.scrollIntent === null) return null;
     if (isTailLogMode(this.mode)) {
       const loaded = this[TAIL_LOG_SLOTS[this.mode].windowKey];
-      if (loaded?.oldest) {
-        const limit = Math.max(0, loaded.loadedLineCount - Math.max(1, this.displayHeight));
-        this.scrollOffset = Math.min(this.scrollOffset, limit);
-      }
+      // Ordinary scrolling can ask the reader for rows beyond a partial tail window.
+      if (!loaded?.atTop && !loaded?.oldest) return null;
     }
-    if (this.scrollOffset === 0) this.browsingLocalLog = false;
-    if (TOP_ANCHORED_MODES.has(this.mode) ? delta < 0 : delta > 0) this.showWrappedEnd = false;
+    return this.maxScrollOffset(this.scrollWidth);
+  }
+
+  private resolveScrollOffset(limit: number): number {
+    if (this.scrollIntent?.position === "max") return limit;
+    if (this.scrollIntent?.position === "min") return 0;
+    return Math.min(this.scrollOffset, limit);
   }
 
   holdsLocalLogWindow(mode: TailLogMode): boolean {
@@ -461,7 +478,8 @@ export class RightPaneComponent implements Component {
     this.browsingLocalLog = false;
     const mode = this.mode;
     this.updateContent();
-    this.showWrappedEnd = wrapsPaneLines(mode) && up === TOP_ANCHORED_MODES.has(mode);
+    this.scrollIntent = { position: up ? "max" : "min", repoPath: this.selectedRepo?.repoPath };
+    this.scrollWidth = width;
     this.scrollOffset = up ? this.maxScrollOffset(width) : 0;
     ctx.tui?.requestRender();
 
@@ -470,7 +488,7 @@ export class RightPaneComponent implements Component {
     if (!reader || reader.key !== ctx.currentAgentKey) return;
 
     // Finish any outstanding read before checking the file size for this jump.
-    const jump = { oldest: up, movement: 0 };
+    const jump = { oldest: up, steps: [] as number[] };
     this.pendingLogJump = jump;
     const current = () => this.pendingLogJump === jump && this.mode === mode && ctx.currentAgentKey === reader.key;
     let active = this.tailLogLoads.get(mode);
@@ -487,12 +505,13 @@ export class RightPaneComponent implements Component {
     await loadTailLogFrom(ctx, reader, mode, true);
     if (!current()) return;
     this.pendingLogJump = null;
-    this.scrollOffset = Math.max(0, this.maxScrollOffset(width) + jump.movement);
+    const limit = this.maxScrollOffset(this.scrollWidth);
+    this.scrollOffset = jump.steps.reduce((offset, step) => Math.max(0, Math.min(limit, offset + step)), limit);
     // Keep the local snapshot stable while browsing it, even as the file grows.
     const loaded = this[TAIL_LOG_SLOTS[mode].windowKey];
     this.browsingLocalLog = !!(reader.isLocal && loaded?.agentKey === reader.key && loaded.atTop && this.scrollOffset > 0);
     ctx.tui?.requestRender();
-    if (jump.movement < 0 && this.scrollOffset === 0) await loadTailLogFrom(ctx, reader, mode);
+    if (jump.steps.length > 0 && this.scrollOffset === 0) await loadTailLogFrom(ctx, reader, mode);
   }
 
   private maxScrollOffset(width: number): number {
@@ -804,9 +823,8 @@ export class RightPaneComponent implements Component {
     return this.denialsRowsCache.rows;
   }
 
-  private wrappedRows(page: string[], innerWidth: number): string[] {
+  private wrappedRows(page: string[], innerWidth: number, fromEnd: boolean): string[] {
     const questions = this.mode === "QUESTIONS";
-    const fromEnd = this.showWrappedEnd;
     const rows: string[] = [];
     for (const line of fromEnd ? page.toReversed() : page) {
       if (rows.length >= this.displayHeight) break;
@@ -826,6 +844,7 @@ export class RightPaneComponent implements Component {
   }
 
   render(width: number): string[] {
+    this.scrollWidth = width;
     // In REPO mode with a per-repo coordinator, render the vertical split
     // (repo info on top, coordinator tmux on bottom). REPO is in
     // FULL_WIDTH_MODES, so `width` here is `mainWidth` — the full main area,
@@ -839,7 +858,7 @@ export class RightPaneComponent implements Component {
       // screen with older entries and permanently hide the newest denials.
       const rows = this.denialRows(width);
       const available = Math.max(1, this.displayHeight);
-      this.scrollOffset = Math.max(0, Math.min(this.scrollOffset, rows.length - available));
+      this.scrollOffset = Math.max(0, this.resolveScrollOffset(Math.max(0, rows.length - available)));
       const start = Math.max(0, rows.length - available - this.scrollOffset);
       const visible = rows.slice(start, start + available);
       while (visible.length < this.displayHeight) visible.push(" ");
@@ -851,8 +870,7 @@ export class RightPaneComponent implements Component {
     const available = Math.max(1, this.displayHeight);
     const maxOffset = Math.max(0, this.content.length - available);
     const topAnchored = TOP_ANCHORED_MODES.has(mode);
-    if (topAnchored ? this.scrollOffset < maxOffset : this.scrollOffset > 0) this.showWrappedEnd = false;
-    if (this.scrollOffset > maxOffset) { this.scrollOffset = maxOffset; }
+    this.scrollOffset = this.resolveScrollOffset(maxOffset);
     if (this.scrollOffset === 0) this.browsingLocalLog = false;
     const start = topAnchored ? this.scrollOffset : Math.max(0, this.content.length - available - this.scrollOffset);
     const page = this.content.slice(start, start + available);
@@ -860,8 +878,9 @@ export class RightPaneComponent implements Component {
     const visible = isTailLogMode(mode) && this.content === this[TAIL_LOG_SLOTS[mode].contentKey]
       ? colorizeLog(page)
       : page;
+    const fromEnd = this.scrollIntent?.position === (topAnchored ? "max" : "min");
     const lines = wrapsPaneLines(mode)
-      ? this.wrappedRows(visible, innerWidth)
+      ? this.wrappedRows(visible, innerWidth, fromEnd)
       : visible.map(line => closeOsc8(" " + truncateToWidth(line, innerWidth, "")));
     while (lines.length < this.displayHeight) { lines.push(" "); }
     return lines;
@@ -879,7 +898,7 @@ export class RightPaneComponent implements Component {
 
     // Top section: repo info (using this.content from updateContent)
     const maxOffset = Math.max(0, this.content.length - repoHeight);
-    if (this.scrollOffset > maxOffset) { this.scrollOffset = maxOffset; }
+    this.scrollOffset = this.resolveScrollOffset(maxOffset);
     const start = this.scrollOffset;
     const visible = this.content.slice(start, start + repoHeight);
     for (const line of visible) {

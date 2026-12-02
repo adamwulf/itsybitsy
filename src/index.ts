@@ -430,7 +430,8 @@ const COMMAND_HELP: Record<string, string> = {
     "  Clone an HTTPS or SSH repo under repos.cloneRoot (default: ~/Developer)\n" +
     "  and register it. The optional subfolder is relative to that root.\n" +
     "  The URL's final folder name, minus .git, names the checkout and registry\n" +
-    "  entry. It must be a valid repo name (1-64 letters, digits, hyphens or underscores).",
+    "  entry. It must be a valid repo name (1-64 letters, digits, hyphens or underscores).\n" +
+    "  For private repos, configure a Git credential helper or SSH key before cloning.",
   remove:
     "Usage: ib remove <path|name>\n" +
     "  Unregister a previously added repo by absolute path or display name.",

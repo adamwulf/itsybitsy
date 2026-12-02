@@ -285,6 +285,9 @@ export async function addRepoFromUrl(url: string, subfolder?: string): Promise<C
   // A pasted URL may contain credentials. Print the broken rule without echoing the input.
   const checked = brokenRule(url);
   if (typeof checked === "string") return { ok: false, message: `Will not clone: ${checked}` };
+  if (url.startsWith("https://") && /[?#]/.test(url)) {
+    return { ok: false, message: "Use an HTTPS clone URL without a query string or fragment" };
+  }
   const name = basename(checked.parts.path).replace(/\.git$/, "");
   if (!isSafeCloneRelPath(name)) return { ok: false, message: "The URL must end in a repo folder name" };
   const parent = subfolder?.replace(/\/+$/, "");

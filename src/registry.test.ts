@@ -850,6 +850,9 @@ describe("ib add-repo (CLI)", () => {
     const run = await runIsolatedCli(["add-repo", "https://user:private-token@host/Repo"]);
     expect(run.exitCode).toBe(1);
     expect(run.stderr.trim()).toBe("Will not clone: an https:// URL may not name a user");
+    const query = await runIsolatedCli(["add-repo", "https://host/Repo.git?token=private-token"]);
+    expect(query.exitCode).toBe(1);
+    expect(query.stderr.trim()).toBe("Use an HTTPS clone URL without a query string or fragment");
   });
 });
 

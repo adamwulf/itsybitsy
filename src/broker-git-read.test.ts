@@ -208,7 +208,7 @@ describe("watchdog Git inspection", () => {
     });
   }, 15_000);
 
-  test("split indexes and hard links report unsupported input explicitly", async () => {
+  test("status reports split indexes and diff reads hard-linked Git objects", async () => {
     const { caller, repo, worktree, git } = await makeCheckout();
     const run = (...args: string[]) => cli.run(args, { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
     git(worktree, "update-index", "--split-index");
@@ -217,34 +217,40 @@ describe("watchdog Git inspection", () => {
       git(worktree, "update-index", "--no-split-index");
       const [prefix, suffix] = git(worktree, "rev-parse", "HEAD").trim().match(/^(.{2})(.*)$/)!.slice(1);
       await link(join(repo, ".git", "objects", prefix!, suffix!), join(cli.root, "object-alias"));
-      expect((await run("diff", "@other/alias")).stderr).toContain("hard-linked or changed input files");
+      const diff = await run("diff", "@other/alias");
+      expect(diff).toMatchObject({ exitCode: 0, stderr: "" });
+      expect(diff.stdout).toContain("+changed line");
     });
   });
 
-  test("the scratch lease excludes concurrent reads, reclaims abandoned data and bounds logical input sizes", async () => {
+  test("diff needs no scratch lease and all three inspections ignore unrelated oversized object files", async () => {
     const { caller, repo } = await makeCheckout();
     const path = join(sealDir(), "git-inspection");
     await mkdir(path, { recursive: true });
     const old = join(path, "leftover");
     await Bun.write(old, "abandoned inspection");
-    const run = () => cli.run(["diff", "@other/alias"], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
+    const run = (op: string) => cli.run([op, "@other/alias"], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
+    const object = join(repo, ".git", "objects", "pack", `pack-${"a".repeat(40)}.pack`);
+    await Bun.write(object, "");
+    await truncate(object, 256 * 1024 * 1024 + 1);
     await withFixtureWatchdog(caller, deps, async () => {
       const lease = await open(join(sealDir(), "git-inspection.lock"), "wx", 0o600);
       try {
         expect(flock(lease.fd, LOCK_EX | LOCK_NB)).toBe(0);
-        expect((await run()).stderr).toContain("inspection is busy");
+        const diff = await run("diff");
+        expect(diff).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+        expect(diff.stdout).toContain("+changed line");
+        expect((await run("status")).stderr).toContain("inspection is busy");
         expect(await Bun.file(old).text()).toBe("abandoned inspection");
       } finally { await lease.close(); }
-      const object = join(repo, ".git", "objects", "pack", `pack-${"a".repeat(40)}.pack`);
-      await Bun.write(object, "");
-      await truncate(object, 256 * 1024 * 1024 + 1);
-      expect((await run()).stderr).toContain("snapshot file exceeds the input limit");
+      expect((await run("status")).stdout).toContain("agent change");
+      expect((await run("merge-check")).stdout).toContain("no conflicts");
       expect(await Bun.file(old).exists()).toBe(false);
       expect(await readdir(sealDir())).toEqual(["git-inspection.lock"]);
     });
   });
 
-  test("an aborted inspection replies before a pending clone settles and keeps its scratch lease", async () => {
+  test("an aborted status replies before a pending index copy settles and keeps its scratch lease", async () => {
     const { repo } = await makeCheckout();
     const { agents } = await readBrokerTargetAgents([{ path: repo, name: "other" }]);
     const controller = new AbortController();
@@ -252,18 +258,18 @@ describe("watchdog Git inspection", () => {
     const releaseClone = Promise.withResolvers<void>();
     const clone = fs.copyFile;
     const copy = spyOn(fs, "copyFile").mockImplementation(async (source, destination, flags) => {
-      if (String(destination).includes("/git-inspection/objects/")) {
+      if (String(destination).endsWith("/git-inspection/index")) {
         cloning.resolve();
         await releaseClone.promise;
       }
       return clone(source, destination, flags);
     });
     try {
-      const inspection = brokerGitInspection(agents[0]!, { op: "diff", stat: true }, controller.signal);
+      const inspection = brokerGitInspection(agents[0]!, { op: "status" }, controller.signal);
       await cloning.promise;
       controller.abort(new Error("fixture read cancelled"));
       expect((await inspection).stderr).toContain("fixture read cancelled");
-      const overlapping = await brokerGitInspection(agents[0]!, { op: "diff", stat: true });
+      const overlapping = await brokerGitInspection(agents[0]!, { op: "status" });
       expect(overlapping.stderr).toContain("inspection is busy");
     } finally {
       releaseClone.resolve();

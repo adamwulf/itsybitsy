@@ -892,22 +892,21 @@ Required in the baseline:
   belong to the direct operator view. The inspection request accepts display
   options only. `state --cleanup` uses its existing direct route.
 - **`ib status <agent>`, `ib diff <agent>`, and `ib merge-check <agent>`**
-  resolve the target in the watchdog. Git inspection uses the target's verified
-  worktree and object data with private Git configuration. Merge preflight
-  uses scratch object storage and retains its operation lock and conflict
-  reporting. Inside an agent worktree, bare `status` and `diff` infer the
+  resolve the target in the watchdog and read Git objects directly from the
+  registered repository. Diff runs Git's built-in branch diff in the verified
+  worktree. Status and merge-check use private configuration, refs and index
+  in a locked scratch directory. Merge preflight writes new objects there
+  during conflict detection. Inside an agent worktree, bare `status` and `diff` infer the
   agent and use the watchdog. Outside an agent worktree, a bare `diff` of
   the current checkout runs locally.
   If inspection requires repository settings or object storage the watchdog
   cannot safely reproduce, it reports an error and directs the caller to an
   operator terminal. Examples include custom merge drivers for `merge-check`
-  and alternate object directories. Split indexes and hard-linked object
-  stores also require a direct invocation. Inspections share a locked scratch
-  slot. The target lookup has a five-second deadline. The subsequent Git
-  inspection has a separate 15-second deadline, a 25,000-entry limit,
-  and a 256 MiB budget for copied or cloned objects and the index. A
-  single index may occupy up to 64 MiB. Merge preflight monitors generated
-  scratch objects against a separate 64 MiB threshold. A single replay may
+  and repositories configured with alternate object directories. Status and
+  merge-check also require an unsplit index of at most 64 MiB. The target
+  lookup has a five-second deadline and the subsequent Git inspection has a
+  separate 15-second deadline. Merge preflight monitors generated scratch
+  objects against thresholds of 25,000 files and 64 MiB. A single replay may
   temporarily exceed it between checks. Each replay is limited to 4,096
   combined tree entries across its three inputs and each output file to at
   most 512 KiB.

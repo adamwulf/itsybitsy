@@ -286,6 +286,16 @@ export class InputFieldComponent implements Component {
     return [sep, ...contentLines, truncateToWidth(bottomSep, width, "")];
   }
 
+  /** Fit the draft and Send first, then show as much of the CLI status/menu as fits. */
+  renderWithStatus(width: number, height: number, status: string[]): string[] {
+    const input = this.render(width);
+    const crowded = input.length + status.length > height;
+    // Drop the top divider before scrolling any draft rows off the top.
+    const offset = Math.max(crowded ? 1 : 0, input.length - height);
+    const rows = input.slice(offset);
+    return rows.concat(status.slice(0, Math.max(0, height - rows.length)));
+  }
+
   private wrappedRows(width: number): string[] {
     // Two prefix columns and one for the cursor, even when the last word fits exactly.
     return wrapTextareaLines(this.buffer.getLines(), width - 3);

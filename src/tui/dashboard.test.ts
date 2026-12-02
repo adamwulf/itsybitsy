@@ -8754,6 +8754,30 @@ describe("C watches the opened session's attach state while its row stays select
 });
 
 describe("a center pane with more status lines than rows", () => {
+  test("keeps the active draft and Send above a long command menu", () => {
+    const origRows = process.stdout.rows;
+    Object.defineProperty(process.stdout, "rows", { value: 24, writable: true, configurable: true });
+    try {
+      const dashboard = makeDashboard();
+      const agent = _makeAgent({ id: "agent-menu", repoPath: "/repos/local" });
+      dashboard.onUpdate([agent], [makeFlatAgent(agent)], []);
+      dashboard.focusManager.setFocus("active-agent");
+      dashboard.focusManager.subFocus = "text";
+      const sep = "─".repeat(1000);
+      dashboard.tmuxPane.rawOutput = [
+        "transcript", sep, "❯ /", sep, ...Array.from({ length: 60 }, (_, i) => `/command-${i}`),
+      ].join("\n");
+      dashboard.tmuxPane.hasPolled = true;
+      dashboard.inputField.handleInput("please review the draft ".repeat(5) + "latest");
+      const text = dashboard.render(180).map(stripAnsi).join("\n");
+      expect(text).toContain("latest█");
+      expect(text).toContain("[Send]");
+      expect(text).toContain("/command-0");
+    } finally {
+      Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+    }
+  });
+
   test("renders the screen the dashboard drew before the capture view (base output)", async () => {
     // The CLI's 60 status lines (a `/` menu) outnumber the 24-row terminal,
     // so render() gives the center pane a negative height. The rows that

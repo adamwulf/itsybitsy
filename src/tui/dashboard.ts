@@ -4450,8 +4450,14 @@ export class DashboardComponent implements Component {
         this.tmuxPane.statusLines = [];
       }
 
-      const statusLinesCount = this.tmuxPane.statusLines.length;
-      const inputFieldHeight = showInputField ? this.inputField.getHeight(leftW) + statusLinesCount : 0;
+      let overlayLines: string[] = [];
+      if (showInputField) {
+        // While composing, keep the draft visible above a long CLI menu.
+        overlayLines = this.inputField.active
+          ? this.inputField.renderWithStatus(leftW, availableHeight, this.tmuxPane.statusLines)
+          : [...this.inputField.render(leftW), ...this.tmuxPane.statusLines];
+      }
+      const inputFieldHeight = overlayLines.length;
       this.tmuxPane.displayHeight = showInputField ? availableHeight - inputFieldHeight : availableHeight;
       this.rightPane.displayHeight = availableHeight;
       // Cap tmux capture-pane scrollback to what's actually visible (captureBudget:
@@ -4477,9 +4483,6 @@ export class DashboardComponent implements Component {
         // the right.
         const sepChar = `${DIM_GRAY}│${RESET}`;
         const rw = getLiveRightPaneWidth(renderLayout);
-        const inputLines = this.inputField.render(leftW);
-        // Append status lines below the input field
-        const overlayLines = [...inputLines, ...this.tmuxPane.statusLines];
         // Re-render right pane at the correct width to get the last N lines
         const rightLines = this.rightPane.render(rw);
 

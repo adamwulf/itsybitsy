@@ -175,6 +175,28 @@ test("a failed beginning read replays queued movement against the current captur
   expect(v.hasHistory).toBe(false);
 });
 
+test("a local timeout replay reverses from the displayed oldest row", async () => {
+  const v = view(numbered(300));
+  const geometry = { width: 30, height: 10, trimChrome: false };
+  v.scrollBack = 300;
+  expect(v.renderBody(geometry).lines[0]).toBe("line 1");
+
+  const reply = Promise.withResolvers<undefined>();
+  const jump = v.jumpToBeginning(() => reply.promise, () => true);
+  v.scrollBy(10);
+  v.scrollBy(-10);
+  reply.resolve(undefined);
+  expect(await jump).toBe(true);
+  expect(v.renderBody(geometry).lines[0]).toBe("line 11");
+
+  v.scrollBy(10);
+  expect(v.renderBody(geometry).lines[0]).toBe("line 1");
+  const retry = v.jumpToBeginning(async () => undefined, () => true);
+  v.scrollBy(10);
+  expect(await retry).toBe(true);
+  expect(v.captureLines(geometry.height)).toBe(321);
+});
+
 test.each(["hidden", "missing", "tail"] as const)("a failed beginning read discards queued movement once the capture is %s", async canceledBy => {
   const v = view(numbered(100));
   const geometry = { width: 30, height: 10, trimChrome: false };

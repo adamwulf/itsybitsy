@@ -31,7 +31,7 @@ export function captureBudget(height: number, scrollBack: number): number {
 
 interface BeginningScroll {
   /** Ordinary scroll inputs received while waiting for the oldest rows. */
-  deltas: { lines: number; keepRequestedOffset: boolean }[];
+  deltas: number[];
 }
 
 export interface CaptureBodyOptions {
@@ -110,11 +110,11 @@ export class CaptureView {
     if (offset === 0) this.clearHistory();
   }
 
-  scrollBy(lines: number, keepRequestedOffset = false): void {
+  scrollBy(lines: number, clampDownToDisplayed = false): void {
     // Resolve these inputs together against the actual wrapped history.
     const beginning = this.pendingJump ?? this.beginning;
     if (beginning) {
-      beginning.deltas.push({ lines, keepRequestedOffset });
+      beginning.deltas.push(lines);
       return;
     }
 
@@ -122,9 +122,9 @@ export class CaptureView {
       this.scrollBack = clampScrollBack(this.offset + lines, this.maxOffset);
       return;
     }
-    // On a remote pane, up can ask for a larger capture. Down starts from
-    // what was actually drawn if the requested offset exceeded that capture.
-    const from = lines < 0 && keepRequestedOffset ? Math.min(this.offset, this.maxOffset) : this.offset;
+    // Keep upward requests for more history, but start downward steps from
+    // the visible edge when the requested offset exceeded the capture.
+    const from = lines < 0 && clampDownToDisplayed ? Math.min(this.offset, this.maxOffset) : this.offset;
     this.scrollBack = Math.max(0, from + lines);
   }
 
@@ -156,7 +156,7 @@ export class CaptureView {
       if (raw === undefined) {
         if (!this.raw || jump.deltas.length === 0) return false;
         this.cancelJump();
-        for (const { lines, keepRequestedOffset } of jump.deltas) this.scrollBy(lines, keepRequestedOffset);
+        for (const delta of jump.deltas) this.scrollBy(delta, true);
         return true;
       }
       this.history = raw;
@@ -243,7 +243,7 @@ export class CaptureView {
     const maxOffset = length <= room ? 0 : length - room + Number(hasIndicator);
     const offset = typeof scrollBack === "number"
       ? Math.min(scrollBack, maxOffset)
-      : scrollBack.deltas.reduce((from, { lines }) => clampScrollBack(from + lines, maxOffset), maxOffset);
+      : scrollBack.deltas.reduce((from, delta) => clampScrollBack(from + delta, maxOffset), maxOffset);
     const showIndicator = offset > 0 && (hasIndicator || room <= 0);
     const shown = showIndicator ? room - 1 : room;
     const end = length - offset;

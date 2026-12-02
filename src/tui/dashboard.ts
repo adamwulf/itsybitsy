@@ -2778,6 +2778,10 @@ export class DashboardComponent implements Component {
 
   // --- Pane management (delegates to pane-manager.ts) ---
 
+  jumpRightPaneToEdge(up: boolean): Promise<void> {
+    return this.rightPane.jumpToEdge(this, up, this.getMainWidth());
+  }
+
   jumpToMode(mode: PaneMode, forceRefresh = false) {
     if (this.remoteSelection?.kind === "remote-coordinator") return;
     jumpToMode(this, mode, forceRefresh);

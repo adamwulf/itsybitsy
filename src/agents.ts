@@ -4631,6 +4631,8 @@ export interface ReadLogWindowOpts {
   scrollOffset: number;
   /** Over-fetch factor; default 2 * rows */
   bufferRows?: number;
+  /** Load from byte zero while retaining the tail-relative scroll coordinates. */
+  oldest?: true;
 }
 
 /** Approximate bytes-per-line — used to size the tail read */
@@ -4644,9 +4646,10 @@ const MIN_TAIL_BYTES = 8192;
  * Placeholder lines name `fileName`. A failure to read the file is the
  * `Failed to read <file>` placeholder.
  *
- * The window covers `rows + scrollOffset + bufferRows` lines back from the end
- * of the file. To guarantee we land on a line boundary, the first (potentially
- * partial) line is dropped whenever the read started past byte 0.
+ * The window estimates coverage for `rows + scrollOffset + bufferRows` lines
+ * back from the end of the file, or starts at byte zero for `oldest`. To land
+ * on a line boundary, it drops the first (potentially partial) line when the
+ * read starts past byte zero.
  */
 export async function readAgentFileWindow(
   agent: Agent,
@@ -4687,7 +4690,7 @@ export async function readLogTail(
   const bufferRows = opts.bufferRows ?? rows * 2;
   const desiredLines = rows + Math.max(0, opts.scrollOffset) + bufferRows;
   const desiredBytes = Math.max(MIN_TAIL_BYTES, desiredLines * BYTES_PER_LINE_ESTIMATE);
-  const start = Math.max(0, fileSize - desiredBytes);
+  const start = opts.oldest ? 0 : Math.max(0, fileSize - desiredBytes);
   const text = await readRange(start, fileSize);
   if (!text) {
     return { lines: [`${fileName} is empty`], fileSize, atTop: true, isPlaceholder: true };

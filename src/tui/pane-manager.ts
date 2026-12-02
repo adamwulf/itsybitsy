@@ -81,11 +81,13 @@ export function isTailLogMode(mode: PaneMode): mode is TailLogMode {
   return Object.hasOwn(TAIL_LOG_SLOTS, mode);
 }
 
-/** The window a tail-log load asks for: `readAgentFileWindow`'s options, every one set. */
+/** The window a tail-log load asks for, with an optional request for the oldest rows. */
 export interface PaneWindowRequest {
   rows: number;
   scrollOffset: number;
   bufferRows: number;
+  /** Read through to the oldest rows the reader can provide. */
+  oldest?: true;
 }
 
 /**
@@ -229,6 +231,8 @@ export interface LoadedLogWindow {
   scrollOffset: number;
   /** bufferRows used at the time of the last read (used to size the safety margin) */
   bufferRows: number;
+  /** This read already reached the reader's oldest available rows. */
+  oldest?: true;
 }
 
 /** Right pane content component */
@@ -372,6 +376,8 @@ export class RightPaneComponent implements Component {
    * so its next load reads again, AGENT LOG's included.
    */
   readonly tailLogFailures = new Set<TailLogMode>();
+  readonly tailLogLoads = new Map<TailLogMode, Promise<void>>();
+  private jumpVersion = 0;
 
   /** Clear every tail-log mode's content, cached window, loading flag and failure (agent selection changed). */
   resetTailLogs(): void {
@@ -381,11 +387,15 @@ export class RightPaneComponent implements Component {
       this[slot.loadingKey] = false;
     }
     this.tailLogFailures.clear();
+    this.tailLogLoads.clear();
+    this.jumpVersion++;
   }
 
-  /** Drop a tail-log mode's cached window so its next load re-reads (e.g. after a resize). */
+  /** Drop a tail-log mode's cached window when a different viewport may need more rows. */
   invalidateTailLogWindow(mode: TailLogMode): void {
-    this[TAIL_LOG_SLOTS[mode].windowKey] = null;
+    const slot = TAIL_LOG_SLOTS[mode];
+    // A resize cannot expose older rows once the read reached the reader's limit.
+    if (!this[slot.windowKey]?.oldest) this[slot.windowKey] = null;
   }
 
   /**
@@ -402,9 +412,46 @@ export class RightPaneComponent implements Component {
   invalidate(): void {}
 
   setMode(mode: PaneMode) {
+    this.jumpVersion++;
     this.mode = mode;
     this.scrollOffset = 0;
     this.updateContent();
+  }
+
+  /** Move to the same offset limit as repeated presses of the scroll key. */
+  async jumpToEdge(ctx: PaneCtx, up: boolean, width: number): Promise<void> {
+    const version = ++this.jumpVersion;
+    const mode = this.mode;
+    this.updateContent();
+    this.scrollOffset = up ? this.maxScrollOffset(width) : 0;
+    const initialOffset = this.scrollOffset;
+    ctx.tui?.requestRender();
+
+    if (!isTailLogMode(mode)) return;
+    const reader = selectedPaneReader(ctx);
+    if (!reader || reader.key !== ctx.currentAgentKey) return;
+    if (!up) {
+      await loadTailLogFrom(ctx, reader, mode);
+      return;
+    }
+
+    // Finish any ordinary read already running before asking for the oldest rows.
+    const current = () => this.jumpVersion === version && this.mode === mode && ctx.currentAgentKey === reader.key;
+    const active = this.tailLogLoads.get(mode);
+    if (active) await active;
+    if (!current()) return;
+    await loadTailLogFrom(ctx, reader, mode, true);
+    if (!current()) return;
+    // Keep any movement toward the newest rows while the older window loaded.
+    const movement = Math.min(0, this.scrollOffset - initialOffset);
+    this.scrollOffset = Math.max(0, this.maxScrollOffset(width) + movement);
+    ctx.tui?.requestRender();
+  }
+
+  private maxScrollOffset(width: number): number {
+    const height = this.mode === "REPO" ? this.computeRepoCoordinatorSplit().repoHeight : Math.max(1, this.displayHeight);
+    const rowCount = this.mode === "DENIALS" ? this.denialRows(width).length : this.content.length;
+    return Math.max(0, rowCount - height);
   }
 
   private buildRepoSummary(): string[] {
@@ -695,6 +742,21 @@ export class RightPaneComponent implements Component {
     return { repoHeight, coordinatorHeight };
   }
 
+  private denialRows(width: number): string[] {
+    const content = this.content.join("\n");
+    if (this.denialsRowsCache?.content !== content || this.denialsRowsCache.width !== width) {
+      const rows = this.content.flatMap(line => {
+        // Shell arguments can contain significant spaces at the wrap boundary.
+        const wrap = / — Tool not in allow list: (?:Bash|Monitor|run_command)\("/.test(line)
+          ? wrapLines : wordWrapLines;
+        return wrap(line, Math.max(1, width - 3))
+          .map((row, index) => closeOsc8(truncateToWidth((index === 0 ? " " : "   ") + row, Math.max(1, width), "")));
+      });
+      this.denialsRowsCache = { content, width, rows };
+    }
+    return this.denialsRowsCache.rows;
+  }
+
   render(width: number): string[] {
     // In REPO mode with a per-repo coordinator, render the vertical split
     // (repo info on top, coordinator tmux on bottom). REPO is in
@@ -707,18 +769,7 @@ export class RightPaneComponent implements Component {
     if (this.mode === "DENIALS") {
       // Scroll in physical rows: slicing entries before wrapping can fill the
       // screen with older entries and permanently hide the newest denials.
-      const content = this.content.join("\n");
-      if (this.denialsRowsCache?.content !== content || this.denialsRowsCache.width !== width) {
-        const rows = this.content.flatMap(line => {
-          // Shell arguments can contain significant spaces at the wrap boundary.
-          const wrap = / — Tool not in allow list: (?:Bash|Monitor|run_command)\("/.test(line)
-            ? wrapLines : wordWrapLines;
-          return wrap(line, Math.max(1, width - 3))
-            .map((row, index) => closeOsc8(truncateToWidth((index === 0 ? " " : "   ") + row, Math.max(1, width), "")));
-        });
-        this.denialsRowsCache = { content, width, rows };
-      }
-      const rows = this.denialsRowsCache.rows;
+      const rows = this.denialRows(width);
       const available = Math.max(1, this.displayHeight);
       this.scrollOffset = Math.max(0, Math.min(this.scrollOffset, rows.length - available));
       const start = Math.max(0, rows.length - available - this.scrollOffset);
@@ -941,8 +992,9 @@ function logCacheCovers(
   // re-read so active agents see new lines and orphaned-file errors surface
   // promptly.
   if (currentFileSize !== loaded.fileSize) return false;
-  // If we already have the whole file, nothing more to read.
-  if (loaded.atTop) return true;
+  // If we already have the whole file or the reader's largest window, there
+  // are no more rows to fetch, even when a scroll step goes past the limit.
+  if (loaded.atTop || loaded.oldest) return true;
   // Resize → reload (need to compute a different window size)
   if (loaded.displayHeight !== displayHeight) return false;
   // The buffer was sized with the previous bufferRows. If a new caller needs a
@@ -974,69 +1026,75 @@ export function loadTailLog(ctx: PaneCtx, agent: Agent, mode: TailLogMode): Prom
  * cached then, so the next load reads again. A request the reader did not
  * start ({@link PaneReadSkipped}) shows nothing and caches nothing.
  */
-export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: TailLogMode): Promise<void> {
+export async function loadTailLogFrom(ctx: PaneCtx, reader: PaneReader, mode: TailLogMode, oldest = false): Promise<void> {
+  const pane = ctx.rightPane;
   const slot = TAIL_LOG_SLOTS[mode];
-  // Avoid concurrent reads stomping on each other. Set the guard
-  // synchronously BEFORE the stat — otherwise two callers can both pass the
-  // early-exit before either flips it true, and we pay duplicate I/O.
-  if (ctx.rightPane[slot.loadingKey]) return;
-  ctx.rightPane[slot.loadingKey] = true;
-
-  // Capture the agent's full id we started with so a stale finally can detect
-  // that a newer load owns the flag and decline to clear it.
-  const startedForAgentKey = reader.key;
+  // Share the in-flight read. An edge jump can then wait for it without racing
+  // a second request for the same mode.
+  const active = pane.tailLogLoads.get(mode);
+  if (active) return active;
+  if (pane[slot.loadingKey]) return;
+  const done = Promise.withResolvers<void>();
+  pane.tailLogLoads.set(mode, done.promise);
+  pane[slot.loadingKey] = true;
+  const isCurrent = () => pane.tailLogLoads.get(mode) === done.promise && ctx.currentAgentKey === reader.key;
 
   try {
-    const displayHeight = Math.max(1, ctx.rightPane.displayHeight);
-    const scrollOffset = Math.max(0, ctx.rightPane.scrollOffset);
+    const displayHeight = Math.max(1, pane.displayHeight);
+    const scrollOffset = Math.max(0, pane.scrollOffset);
     const bufferRows = displayHeight * 2;
 
     // Stat the file before deciding on cache coverage so growing logs from
     // active agents trigger a re-read instead of being served stale forever.
     const currentFileSize = await reader.fileSize(mode);
-    if (ctx.currentAgentKey !== startedForAgentKey) return;
+    if (!isCurrent()) return;
 
-    // Cache hit: the loaded window already covers the visible area for this agent.
-    if (logCacheCovers(ctx.rightPane[slot.windowKey], startedForAgentKey, displayHeight, scrollOffset, bufferRows, currentFileSize)) {
+    const loaded = pane[slot.windowKey];
+    if ((!oldest || loaded?.atTop || loaded?.oldest) &&
+      logCacheCovers(loaded, reader.key, displayHeight, scrollOffset, bufferRows, currentFileSize)) {
       return;
     }
 
+    // Keep using the largest window after log growth if the user is still
+    // browsing it. An ordinary remote request can be too short for that offset.
+    const readOldest = oldest || (scrollOffset > 0 && loaded?.agentKey === reader.key && loaded.oldest);
     const window = await reader.readWindow(mode, {
       rows: displayHeight,
       scrollOffset,
       bufferRows,
+      ...(readOldest && { oldest: true }),
     });
-    if (ctx.currentAgentKey !== startedForAgentKey) return;
-    ctx.rightPane[slot.contentKey] = colorizeLog(window.lines);
-    ctx.rightPane.tailLogFailures.delete(mode);
+    if (!isCurrent()) return;
+    pane[slot.contentKey] = colorizeLog(window.lines);
+    pane.tailLogFailures.delete(mode);
     // Cache real content and the missing/empty placeholders (keyed on the
     // stat result null / 0, so the file appearing or growing re-reads). Never
     // cache a read-error or "line too long" placeholder.
-    ctx.rightPane[slot.windowKey] = window.isPlaceholder && !window.fileState ? null : {
-      agentKey: startedForAgentKey,
+    pane[slot.windowKey] = window.isPlaceholder && !window.fileState ? null : {
+      agentKey: reader.key,
       fileSize: window.fileState === "missing" ? null : window.fileSize,
       atTop: window.atTop,
       loadedLineCount: window.lines.length,
       displayHeight,
       scrollOffset,
       bufferRows,
+      ...(readOldest && { oldest: true }),
     };
-    ctx.rightPane.updateContent();
+    pane.updateContent();
     ctx.tui?.requestRender();
   } catch (err) {
-    if (!(err instanceof PaneReadSkipped) && ctx.currentAgentKey === startedForAgentKey && ctx.rightPane[slot.contentKey] === null) {
-      ctx.rightPane[slot.contentKey] = readFailure(err, `${slot.fileName} read failed`);
-      ctx.rightPane.tailLogFailures.add(mode);
-      ctx.rightPane.updateContent();
+    if (!(err instanceof PaneReadSkipped) && isCurrent() && pane[slot.contentKey] === null) {
+      pane[slot.contentKey] = readFailure(err, `${slot.fileName} read failed`);
+      pane.tailLogFailures.add(mode);
+      pane.updateContent();
       ctx.tui?.requestRender();
     }
   } finally {
-    // Only clear the loading flag if this load is still the active one for
-    // the currently-selected agent — otherwise leave it alone so we don't
-    // clobber a newer load's loading=true (mirrors loadDenials).
-    if (ctx.currentAgentKey === startedForAgentKey) {
-      ctx.rightPane[slot.loadingKey] = false;
+    if (pane.tailLogLoads.get(mode) === done.promise) {
+      pane.tailLogLoads.delete(mode);
+      if (ctx.currentAgentKey === reader.key) pane[slot.loadingKey] = false;
     }
+    done.resolve();
   }
 }
 

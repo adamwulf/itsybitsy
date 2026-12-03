@@ -5434,6 +5434,10 @@ describe("mergeAgent (native)", () => {
       const result = command === "merge" ? await mergeAgent(agent, tempDir) : await retireAgent(agent);
       expect(result.ok).toBe(command === "merge");
       expect(result.stderr).toContain(`Warning: could not remove agent directory ${agentDir}: ENOTEMPTY`);
+      const archiveDir = join(tempDir, ".itsybitsy", "archive");
+      const [archive] = await readdir(archiveDir);
+      const archivedLog = join(archiveDir, archive!, "agent.log");
+      expect((await lstat(join(agentDir, "agent.log"))).ino).toBe((await lstat(archivedLog)).ino);
     } finally {
       removal.mockRestore();
     }
@@ -6816,6 +6820,55 @@ describe("mergeAgent (native)", () => {
       expect(log).toContain("Push failed:\n✗ origin: ");
     });
 
+    test("a closing push uses the archived snapshot if the log cannot be hard-linked", async () => {
+      await setPushAfterMerge(true);
+      const agentDir = await makePushAgentDir();
+      useRunner(makePushMock({ rejects: ["origin"] }));
+      const link = fsPromises.link;
+      const archiveLink = spyOn(fsPromises, "link").mockImplementation(async (source, destination) => {
+        if (source === join(agentDir, "agent.log")) throw new Error("cross-device link");
+        return link(source, destination);
+      });
+      try {
+        const result = await mergeAgent(makeAgent("agent-abc", tempDir), tempDir);
+        expect(result.ok).toBe(true);
+        expect(result.pushFailure).toContain("origin:");
+        expect(existsSync(agentDir)).toBe(false);
+        const archiveDir = join(tempDir, ".itsybitsy", "archive");
+        const [archive] = await readdir(archiveDir);
+        const contents = await Bun.file(join(archiveDir, archive!, "agent.log")).text();
+        expect(contents).toContain("Merge complete - archiving and closing agent");
+        expect(contents).toContain("Push failed:\n✗ origin: ");
+      } finally {
+        archiveLink.mockRestore();
+      }
+    });
+
+    const staleRef = (ref: string) => `remote: error: cannot lock ref '${ref}': is at ${"a".repeat(40)} but expected ${"b".repeat(40)}\n ! [remote rejected] main -> main (failed to update ref)`;
+
+    test.each([
+      ["ordinary rejection", REJECTED, 1],
+      ["a different ref", staleRef("refs/heads/other"), 1],
+      ["persistent stale target ref", staleRef("refs/heads/main"), 2],
+    ] as const)("a push fails visibly after %s", async (_label, stderr, attempts) => {
+      await setPushAfterMerge(true);
+      await makePushAgentDir();
+      const run = makePushMock();
+      useRunner((cmd, opts) => {
+        if (cmd[0] === "git" && cmd[3] === "push") {
+          spawnCalls.push(cmd);
+          return makeSpawnResult(1, "", stderr);
+        }
+        return run(cmd, opts);
+      });
+
+      const result = await mergeAgent(makeAgent("agent-abc", tempDir), tempDir, { keep: true });
+
+      expect(result.ok).toBe(true);
+      expect(result.pushFailure).toContain(`origin: ${stderr.split("\n")[0]}`);
+      expect(pushCalls()).toEqual(Array.from({ length: attempts }, () => ["git", "-C", tempDir, "push", "origin", "main"]));
+    });
+
     test("a merge a paired machine asked for names this machine in the retry hint", async () => {
       await setPushAfterMerge(true);
       await makePushAgentDir();
@@ -7514,24 +7567,35 @@ describe("mergeAgent --keep (real git)", () => {
       expect(await git("-C", tempDir, "merge-base", remoteTip, "main")).toBe(remoteTip);
     });
 
-    test("a closing merge finishes while the kept push is held, archives its failure, and pushes next", async () => {
+    test("overlapping pushes retry a real stale target ref using the current branch tip", async () => {
       await Bun.write(join(homeDir, ".itsybitsy", "config.json"), JSON.stringify({ merge: { pushAfterMerge: true } }));
-      const repoAlias = join(remotesDir, "repo-alias");
-      await symlink(tempDir, repoAlias);
-      const release = Promise.withResolvers<number>();
-      let pushCount = 0;
+      const hook = join(origin, "hooks", "pre-receive");
+      // Git has advertised the old ref to the first push by the time this
+      // hook holds it. The second push updates that ref while Git is waiting.
+      await Bun.write(hook, `#!/bin/sh
+if mkdir held-push 2>/dev/null; then
+  while [ ! -f release-push ]; do sleep 0.05; done
+fi
+`);
+      await chmod(hook, 0o755);
+      const pushes: string[][] = [];
+      let firstStderr: Promise<string> | undefined;
       const hybrid: SpawnFn = (cmd, opts) => {
         if (cmd[0] !== "git") return makeSpawnResult(1);
-        if (cmd[3] === "push" && ++pushCount === 1) {
-          return { ...makeSpawnResult(1, "", "held push rejected"), exited: release.promise };
-        }
-        return (Bun.spawn as SpawnFn)(cmd, opts);
+        const proc = (Bun.spawn as SpawnFn)(cmd, opts);
+        if (cmd[3] !== "push") return proc;
+        pushes.push(cmd);
+        if (pushes.length !== 1) return proc;
+        const [stderr, evidence] = proc.stderr!.tee();
+        firstStderr = new Response(evidence).text();
+        return { stdout: proc.stdout, stderr, exited: proc.exited };
       };
       setMergeSpawnRunner(hybrid);
       lifecycleSpawnCtx.set(hybrid);
       let keptPush: Promise<{ report: string | null; failure?: string }> | undefined;
       let closingPush: typeof keptPush;
       let closedLocally = false;
+      let closingPushed = false;
       let closingMerge: ReturnType<typeof mergeAgent> | undefined;
 
       try {
@@ -7540,11 +7604,11 @@ describe("mergeAgent --keep (real git)", () => {
           keep: true, onBackgroundPush: push => { keptPush = push; },
         });
         expect(keep.ok).toBe(true);
-        await waitFor(() => pushCount === 1, { message: "kept push to start" });
+        await waitFor(() => existsSync(join(origin, "held-push")), { message: "first push to reach receive-pack" });
 
         await agentCommit("feature.txt", "two\n", "agent: two");
-        closingMerge = mergeAgent(makeAgent("agent-abc", repoAlias), tempDir, {
-          onBackgroundPush: push => { closingPush = push; },
+        closingMerge = mergeAgent(makeAgent("agent-abc", tempDir), tempDir, {
+          onBackgroundPush: push => { closingPush = push.finally(() => { closingPushed = true; }); },
         }).finally(() => { closedLocally = true; });
         await waitFor(() => closedLocally, { message: "closing merge to finish locally while the first push is held" });
         const close = await closingMerge;
@@ -7556,24 +7620,63 @@ describe("mergeAgent --keep (real git)", () => {
         expect(existsSync(agentDir)).toBe(false);
         expect(await git("-C", tempDir, "branch", "--list", "agent/agent-abc")).toBe("");
         expect(await Bun.file(join(tempDir, "feature.txt")).text()).toBe("two\n");
-        expect(pushCount).toBe(1);
+        await waitFor(() => closingPushed, { message: "closing push to complete while the first is held" });
+        expect(await closingPush).toEqual({ report: expect.stringContaining("✓ origin: pushed main") });
+        expect(pushes).toHaveLength(2);
+        expect(await git("--git-dir", origin, "rev-parse", "main")).toBe(await git("-C", tempDir, "rev-parse", "main"));
       } finally {
-        release.resolve(1);
+        await Bun.write(join(origin, "release-push"), "release");
         await closingMerge;
         await keptPush;
         await closingPush;
       }
 
-      expect(await keptPush).toMatchObject({ failure: "origin: held push rejected" });
-      expect(await closingPush).toEqual({ report: expect.stringContaining("✓ origin: pushed main") });
-      expect(pushCount).toBe(2);
+      expect(await firstStderr).toMatch(/cannot lock ref 'refs\/heads\/main': is at [a-f0-9]+ but expected [a-f0-9]+/);
+      expect(await keptPush).toEqual({ report: expect.stringContaining("✓ origin: pushed main") });
+      expect(pushes).toEqual(Array.from({ length: 3 }, () => ["git", "-C", tempDir, "push", "origin", "main"]));
+      const archiveDir = join(tempDir, ".itsybitsy", "archive");
+      const [archive] = await readdir(archiveDir);
+      const log = await Bun.file(join(archiveDir, archive!, "agent.log")).text();
+      expect(log.match(/Push completed:\n✓ origin: pushed main/g)).toHaveLength(2);
+      expect(existsSync(agentDir)).toBe(false);
+    });
+
+    test("retiring a kept agent archives the pending push's eventual failure", async () => {
+      await Bun.write(join(homeDir, ".itsybitsy", "config.json"), JSON.stringify({ merge: { pushAfterMerge: true } }));
+      await agentCommit("feature.txt", "one\n", "agent: one");
+      const agent = makeAgent("agent-abc", tempDir, "running", { claude_pid: undefined });
+      await Bun.write(join(agentDir, "meta.json"), JSON.stringify(agent.meta));
+      const release = Promise.withResolvers<number>();
+      let pushing = false;
+      const hybrid: SpawnFn = (cmd, opts) => {
+        if (cmd[0] !== "git") return makeSpawnResult(1);
+        if (cmd[3] !== "push") return (Bun.spawn as SpawnFn)(cmd, opts);
+        pushing = true;
+        return { ...makeSpawnResult(1, "", "held push rejected"), exited: release.promise };
+      };
+      setMergeSpawnRunner(hybrid);
+      lifecycleSpawnCtx.set(hybrid);
+      setKillPauseSpawnRunner(hybrid);
+      let pushResult: Promise<{ report: string | null; failure?: string }> | undefined;
+      try {
+        const keep = await mergeAgent(agent, tempDir, {
+          keep: true, onBackgroundPush: push => { pushResult = push; },
+        });
+        expect(keep.ok).toBe(true);
+        await waitFor(() => pushing, { message: "kept push to start" });
+        expect((await retireAgent(agent)).ok).toBe(true);
+        expect(existsSync(agentDir)).toBe(false);
+      } finally {
+        release.resolve(1);
+        await pushResult;
+        resetKillPauseSpawnRunner();
+      }
+      expect(await pushResult).toMatchObject({ failure: "origin: held push rejected" });
       const archiveDir = join(tempDir, ".itsybitsy", "archive");
       const [archive] = await readdir(archiveDir);
       const log = await Bun.file(join(archiveDir, archive!, "agent.log")).text();
       expect(log).toContain("Push failed:\n✗ origin: held push rejected");
-      expect(log).toContain("Push completed:\n✓ origin: pushed main");
       expect(existsSync(agentDir)).toBe(false);
-      expect(await git("--git-dir", origin, "rev-parse", "main")).toBe(await git("-C", tempDir, "rev-parse", "main"));
     });
 
     test("a merge from a detached HEAD (no branch checked out) does not pull", async () => {

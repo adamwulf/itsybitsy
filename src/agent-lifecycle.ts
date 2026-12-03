@@ -14,6 +14,7 @@ import {
   rm,
   rename,
   appendFile,
+  link,
   lstat,
   readlink,
   stat,
@@ -814,23 +815,39 @@ export async function archiveAgent(
 
 // ── teardownAgent ────────────────────────────────────────────────────────────
 
-/** Surface cleanup failures after the agent's artifacts have been archived. */
-export async function removeArchivedAgentDirectory(agentDir: string, archivePath: string | null): Promise<string | undefined> {
-  if (archivePath) {
-    // Replace the archived copy with the original file at final removal. A
-    // pending merge push writes through an open handle to this inode, so its
-    // result will reach the archive even when the agent has already closed.
-    // Keep the archived snapshot if the move fails (e.g. across volumes).
-    const liveLog = join(agentDir, "agent.log");
-    if ((await lstat(liveLog).catch(() => null))?.isFile()) {
-      await rename(liveLog, join(archivePath, "agent.log")).catch(() => {});
+/** Let a pending push's open log handle reach the archive while retaining
+ * the live path until removal. Keep the archive snapshot if linking fails. */
+async function linkArchivedAgentLog(agentDir: string, archivePath: string): Promise<boolean> {
+  const liveLog = join(agentDir, "agent.log");
+  if (!(await lstat(liveLog).catch(() => null))?.isFile()) return false;
+  const staging = join(archivePath, `.agent.log.${crypto.randomUUID()}`);
+  try {
+    await link(liveLog, staging);
+    try {
+      await rename(staging, join(archivePath, "agent.log"));
+      return true;
+    } finally {
+      // rename can be a no-op when both archive names already share an inode.
+      await rm(staging, { force: true }).catch(() => {});
     }
+  } catch {
+    return false;
   }
+}
+
+/** Surface cleanup failures after the agent's artifacts have been archived. */
+export async function removeArchivedAgentDirectory(
+  agentDir: string,
+  archivePath: string | null,
+): Promise<{ logLinked: boolean; warning?: string }> {
+  const logLinked = !!archivePath && await linkArchivedAgentLog(agentDir, archivePath);
   try {
     await rm(agentDir, { recursive: true, force: true });
   } catch (err) {
-    return `Warning: could not remove agent directory ${agentDir}: ${err instanceof Error ? err.message : String(err)}`;
+    const warning = `Warning: could not remove agent directory ${agentDir}: ${err instanceof Error ? err.message : String(err)}`;
+    return { logLinked, warning };
   }
+  return { logLinked };
 }
 
 export interface TeardownMeta {
@@ -973,9 +990,9 @@ export async function teardownAgent(
   if (beforeRemove) await beforeRemove();
 
   // 10. Remove agent directory
-  const removalWarning = await removeArchivedAgentDirectory(agentDir, archivePath);
-  if (removalWarning) warnings.push(removalWarning);
-  return { ok: !removalWarning, prunedTeams, warnings };
+  const { warning } = await removeArchivedAgentDirectory(agentDir, archivePath);
+  if (warning) warnings.push(warning);
+  return { ok: !warning, prunedTeams, warnings };
 }
 
 // ── scanAndKillOrphans ───────────────────────────────────────────────────────

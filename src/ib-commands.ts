@@ -3807,23 +3807,9 @@ interface PendingMergePush {
   log: FileHandle | null;
 }
 
-const mergePushes = new Map<string, Promise<MergePushResult>>();
-
-/** Queue only the push, so a later merge can finish while this branch is
- * already being pushed. Other repos and branches have their own queues. */
-function queueMergePush(repoPath: string, branch: string, run: () => Promise<MergePushResult>): Promise<MergePushResult> {
-  const key = `${canonicalRepoPath(repoPath)}\0${branch}`;
-  const previous = mergePushes.get(key);
-  const current = (previous ? previous.then(run, run) : Promise.resolve().then(run)).finally(() => {
-    if (mergePushes.get(key) === current) mergePushes.delete(key);
-  });
-  mergePushes.set(key, current);
-  return current;
-}
-
 /** Pin the log before releasing the operation. A late push result must not
- * follow the path to a new agent with the same id. Final removal moves the
- * original file into the archive so the open handle still writes there. */
+ * follow the path to a new agent with the same id. Final removal links the
+ * original file in the archive so the open handle still writes there. */
 function openMergePushLog(dir: string): Promise<FileHandle | null> {
   return open(join(dir, "agent.log"),
     constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -3849,8 +3835,9 @@ async function pushAfterMerge(
     await writeLog(`Pushing ${targetBranch} to ${remotes.join(", ")} after merging...`);
     // Fail HTTPS credential prompts in unattended callers. SSH still relies on
     // the same credentials as the pre-merge fetch.
-    const push = await pushBranchToRemotes(mergeSpawnCtx, targetDir, targetBranch, remotes,
-      { ...process.env, GIT_TERMINAL_PROMPT: "0" }).catch(error => {
+    const push = await pushBranchToRemotes(mergeSpawnCtx, targetDir, targetBranch, remotes, {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, retryStaleRef: true,
+    }).catch(error => {
       const failure = pushFailureEntry("git push", String(error));
       return { stdout: `✗ ${failure}`, failures: [failure] };
     });
@@ -4252,8 +4239,15 @@ export async function mergeAgent(
       await logAgent(agentDir, "Merge complete - archiving and closing agent");
       const res = await archiveAgent(agent.repoPath, agent.id, agentDir);
       await removeAgentQuestions(agent.repoPath, agent.id);
-      const warning = await removeArchivedAgentDirectory(agentDir, res.archivePath);
+      const { logLinked, warning } = await removeArchivedAgentDirectory(agentDir, res.archivePath);
       if (warning) res.warnings.push(warning);
+      if (!logLinked && pendingPush && res.archivePath) {
+        const archivedLog = await openMergePushLog(res.archivePath);
+        if (archivedLog) {
+          await pendingPush.log?.close().catch(() => {});
+          pendingPush.log = archivedLog;
+        }
+      }
       return res;
     });
 
@@ -4289,9 +4283,8 @@ export async function mergeAgent(
     await clearAgentOperation(agentDir);
     if (pendingPush) {
       const request = pendingPush;
-      const run = () => timed("merge", "git-push", () =>
+      const push = timed("merge", "git-push", () =>
         pushAfterMerge(request, targetDir, agent.repoRegistryName, options._peerRequest?.machine));
-      const push = request.sandboxed ? run() : queueMergePush(agent.repoPath, request.targetBranch, run);
       if (!request.sandboxed && options.onBackgroundPush) {
         options.onBackgroundPush(push);
       } else {
@@ -9792,20 +9785,28 @@ export async function pushRepo(repoPath: string): Promise<IbCommandResult> {
  * it too, through its own spawn context, after it merges into the main branch
  * with `merge.pushAfterMerge` on (SPEC.md §3.4). `failures` holds one
  * {@link pushFailureEntry} per remote that refused the push. `env`, when
- * given, is each `git push`'s whole environment.
+ * given, is each `git push`'s whole environment. Automatic pushes may retry
+ * a reported stale update of the target ref once, resolving the branch anew.
  */
 async function pushBranchToRemotes(
   ctx: SpawnContext,
   repoPath: string,
   branch: string,
   remotes: string[],
-  env?: NodeJS.ProcessEnv,
+  { env, retryStaleRef = false }: { env?: NodeJS.ProcessEnv; retryStaleRef?: boolean } = {},
 ): Promise<IbCommandResult & { failures: string[] }> {
   const lines: string[] = [];
   const failures: string[] = [];
   let anySucceeded = false;
   for (const remote of remotes) {
-    const push = await ctx.run(["git", "-C", repoPath, "push", remote, branch], env);
+    const cmd = ["git", "-C", repoPath, "push", remote, branch];
+    let push = await ctx.run(cmd, env);
+    if (retryStaleRef && push.exitCode !== 0 && push.stderr.split("\n").some(line => {
+      const lockedRef = line.match(/\bcannot lock ref '([^']+)': is at [0-9a-f]+ but expected [0-9a-f]+\b/)?.[1];
+      return lockedRef === `refs/heads/${branch}`;
+    })) {
+      push = await ctx.run(cmd, env);
+    }
     if (push.exitCode === 0) {
       anySucceeded = true;
       const detail = push.stderr || push.stdout;

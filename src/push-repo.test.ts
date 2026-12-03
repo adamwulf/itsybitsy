@@ -11,7 +11,7 @@ describe("pushRepo", () => {
   const envs: (NodeJS.ProcessEnv | undefined)[] = [];
 
   /** A repo with `main` and the given remotes; `git push` fails for each remote in `rejects`. */
-  function stubRepo(remotes: string[], rejects: string[] = []) {
+  function stubRepo(remotes: string[], rejects: string[] = [], failure = "fatal: could not read from remote repository") {
     calls.length = 0;
     envs.length = 0;
     setPushSpawnRunner((cmd: string[], opts): SpawnResult => {
@@ -24,7 +24,7 @@ describe("pushRepo", () => {
       if (cmd.includes("push")) {
         const remote = cmd[cmd.indexOf("push") + 1]!;
         return rejects.includes(remote)
-          ? makeSpawnResult(1, "", "fatal: could not read from remote repository")
+          ? makeSpawnResult(1, "", failure)
           : makeSpawnResult(0, "", `To /remotes/${remote}.git`);
       }
       return makeSpawnResult(1, "", `unexpected: ${cmd.join(" ")}`);
@@ -71,5 +71,16 @@ describe("pushRepo", () => {
     const result = await pushRepo("/repo");
 
     expect(result).toEqual({ ok: false, exitCode: 1, stdout: "", stderr: "No remotes configured in /repo" });
+  });
+
+  test("reports a stale ref without retrying a manual push", async () => {
+    const failure = `remote: error: cannot lock ref 'refs/heads/main': is at ${"a".repeat(40)} but expected ${"b".repeat(40)}`;
+    stubRepo(["origin"], ["origin"], failure);
+
+    const result = await pushRepo("/repo");
+
+    expect(result.ok).toBe(false);
+    expect(result.stdout).toBe(`✗ origin: ${failure}`);
+    expect(calls.filter(cmd => cmd[3] === "push")).toHaveLength(1);
   });
 });

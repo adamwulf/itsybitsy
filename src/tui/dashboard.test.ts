@@ -2185,6 +2185,39 @@ describe("DashboardComponent dialog and action handlers", () => {
     });
   }
 
+  for (const throws of [false, true]) {
+    test(`a fast push failure preserves a ${throws ? "thrown" : "reported"} post-merge cleanup failure`, async () => {
+      const agent = await setupDashboardWithAgent();
+      await mkdir(join(actionTempDir!, ".itsybitsy", "agents", "agent-test", "repo"), { recursive: true });
+      setWatchLogPath(join(configTempDir, "watch.log"));
+      const cleanupFailure = "Merge completed, but sealed-record cleanup failed";
+      const pushFailure = "origin: push rejected";
+      const merge = spyOn(ibCommands, "mergeAgent").mockImplementation(async (_agent, _cwd, options) => {
+        options!.onBackgroundPush!(Promise.resolve({ report: `✗ ${pushFailure}`, failure: pushFailure }));
+        if (throws) throw new Error(cleanupFailure);
+        return { ok: false, exitCode: 1, stdout: "", stderr: cleanupFailure };
+      });
+      try {
+        dashboard.handleInput("m");
+        await dashboard.flushPendingActions();
+        dashboard.handleInput("\t");
+        dashboard.handleInput("\r");
+        await dashboard.flushPendingActions();
+        const label = `${agent.repoRegistryName}/agent-test`;
+        const cleanupError = `${label} · Merge failed: ${cleanupFailure}`;
+        const pushError = `Merged ${label} · push failed. Run \`ib push ${agent.repoRegistryName}\` to push it. · ${pushFailure}`;
+        expect(dashboard.notice).toBe(pushError);
+        expect(dashboard.errors.map(stripAnsi)).toEqual([
+          expect.stringContaining(cleanupError),
+          expect.stringContaining(pushError),
+        ]);
+      } finally {
+        merge.mockRestore();
+        resetWatchLogPath();
+      }
+    });
+  }
+
   test("keep merge with no new commits reports nothing to merge", async () => {
     await setupDashboardWithAgent();
     const agentDir = join(actionTempDir!, ".itsybitsy", "agents", "agent-test");

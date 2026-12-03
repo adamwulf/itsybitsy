@@ -496,6 +496,7 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
     },
     merge: async (keep) => {
       let backgroundPush: Promise<{ report: string | null; failure?: string }> | undefined;
+      let mergeFailure: string | undefined;
       try {
         const result = await mergeAgent(agent, agent.repoPath, {
           keep,
@@ -513,13 +514,21 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
             ? `${agent.id} kept running: ${result.stdout.startsWith("Nothing to merge:") ? "nothing to merge" : "merge complete"}`
             : `Merged ${agent.id}`;
           showTeardownResult(ctx, notice, result.stderr);
-        } else ctx.setNotice(`Merge failed: ${result.stderr || result.stdout}`, "error");
+        } else mergeFailure = result.stderr || result.stdout;
       } catch (err) {
-        ctx.setNotice(`Error: ${err}`, "error");
+        mergeFailure = errorMessage(err);
+      }
+
+      const label = `${agent.repoRegistryName}/${agent.id}`;
+      if (mergeFailure !== undefined) {
+        const notice = `Merge failed: ${mergeFailure}`;
+        ctx.setNotice(notice, "error");
+        // The branch landed, but local teardown failed. Keep that error in
+        // view even when a fast push failure replaces the header notice.
+        if (backgroundPush) ctx.addError?.(`${label} · ${notice.replace(/\s*\n\s*/g, " · ")}`);
       }
 
       void backgroundPush?.then(({ report, failure }) => {
-        const label = `${agent.repoRegistryName}/${agent.id}`;
         const retry = pushRetryHint(agent.repoRegistryName);
         const details = report ?? (failure ? `${failure}\n${retry}` : null);
         if (details) {

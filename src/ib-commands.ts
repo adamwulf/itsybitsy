@@ -3807,8 +3807,23 @@ interface PendingMergePush {
   log: FileHandle | null;
 }
 
+const mergePushes = new Map<string, Promise<MergePushResult>>();
+
+/** Queue only the push, so a later merge can finish while this branch is
+ * already being pushed. Other repos and branches have their own queues. */
+function queueMergePush(repoPath: string, branch: string, run: () => Promise<MergePushResult>): Promise<MergePushResult> {
+  const key = `${canonicalRepoPath(repoPath)}\0${branch}`;
+  const previous = mergePushes.get(key);
+  const current = (previous ? previous.then(run, run) : Promise.resolve().then(run)).finally(() => {
+    if (mergePushes.get(key) === current) mergePushes.delete(key);
+  });
+  mergePushes.set(key, current);
+  return current;
+}
+
 /** Pin the log before releasing the operation. A late push result must not
- * follow the path to a new agent with the same id. */
+ * follow the path to a new agent with the same id. Final removal moves the
+ * original file into the archive so the open handle still writes there. */
 function openMergePushLog(dir: string): Promise<FileHandle | null> {
   return open(join(dir, "agent.log"),
     constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK,
@@ -3933,6 +3948,7 @@ export async function mergeAgent(
     return { ok: false, exitCode: 1, stdout: "", stderr: acquired.stderr };
   }
 
+  let landed: { targetBranch: string; pullReport: string | null } | undefined;
   let pendingPush: PendingMergePush | undefined;
   const mergeLocally = async (): Promise<IbCommandResult> => {
     // 1-6. Preflight: agent dir, worktree, statuses, target branch, branch existence
@@ -4105,6 +4121,7 @@ export async function mergeAgent(
       }
 
       // The target has moved. Retain the push even if the close later fails.
+      landed = { targetBranch, pullReport: pull.report };
       if (pull.remotes.length > 0 && (await readConfig())["merge.pushAfterMerge"]?.value === true) {
         pendingPush = {
           targetBranch, remotes: pull.remotes, sandboxed: isSandboxedProcess(),
@@ -4234,15 +4251,8 @@ export async function mergeAgent(
     const archived = await timed("merge", "archive", async () => {
       await logAgent(agentDir, "Merge complete - archiving and closing agent");
       const res = await archiveAgent(agent.repoPath, agent.id, agentDir);
-      if (pendingPush && res.archivePath) {
-        const archivedLog = await openMergePushLog(res.archivePath);
-        if (archivedLog) {
-          await pendingPush.log?.close().catch(() => {});
-          pendingPush.log = archivedLog;
-        }
-      }
       await removeAgentQuestions(agent.repoPath, agent.id);
-      const warning = await removeArchivedAgentDirectory(agentDir);
+      const warning = await removeArchivedAgentDirectory(agentDir, res.archivePath);
       if (warning) res.warnings.push(warning);
       return res;
     });
@@ -4266,15 +4276,22 @@ export async function mergeAgent(
   let pushResult: MergePushResult | undefined;
   try {
     result = await mergeLocally();
+  } catch (error) {
+    if (!landed) throw error;
+    const detail = error instanceof Error ? error.message : String(error);
+    result = {
+      ok: false, exitCode: 1, stdout: "",
+      stderr: [`Merge completed on ${landed.targetBranch}, but local cleanup failed: ${detail}`, landed.pullReport].filter(Boolean).join("\n"),
+    };
   } finally {
     // Clear the marker for a kept agent or a failed close. On a successful
     // close the directory is already gone and this is an ENOENT-safe no-op.
     await clearAgentOperation(agentDir);
     if (pendingPush) {
       const request = pendingPush;
-      const push = timed("merge", "git-push", () =>
-        pushAfterMerge(request, targetDir, agent.repoRegistryName, options._peerRequest?.machine)
-      );
+      const run = () => timed("merge", "git-push", () =>
+        pushAfterMerge(request, targetDir, agent.repoRegistryName, options._peerRequest?.machine));
+      const push = request.sandboxed ? run() : queueMergePush(agent.repoPath, request.targetBranch, run);
       if (!request.sandboxed && options.onBackgroundPush) {
         options.onBackgroundPush(push);
       } else {

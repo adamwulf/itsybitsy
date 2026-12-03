@@ -815,7 +815,17 @@ export async function archiveAgent(
 // ── teardownAgent ────────────────────────────────────────────────────────────
 
 /** Surface cleanup failures after the agent's artifacts have been archived. */
-export async function removeArchivedAgentDirectory(agentDir: string): Promise<string | undefined> {
+export async function removeArchivedAgentDirectory(agentDir: string, archivePath: string | null): Promise<string | undefined> {
+  if (archivePath) {
+    // Replace the archived copy with the original file at final removal. A
+    // pending merge push writes through an open handle to this inode, so its
+    // result will reach the archive even when the agent has already closed.
+    // Keep the archived snapshot if the move fails (e.g. across volumes).
+    const liveLog = join(agentDir, "agent.log");
+    if ((await lstat(liveLog).catch(() => null))?.isFile()) {
+      await rename(liveLog, join(archivePath, "agent.log")).catch(() => {});
+    }
+  }
   try {
     await rm(agentDir, { recursive: true, force: true });
   } catch (err) {
@@ -950,7 +960,7 @@ export async function teardownAgent(
   // 8. Archive — also performs the eager team-membership prune (§16.5) and
   // returns the pruned (team, id) pairs, which we thread up to the command
   // layer so it can fan out the leave notice.
-  const { prunedTeams, warnings } = await archiveAgent(
+  const { archivePath, prunedTeams, warnings } = await archiveAgent(
     repoPath,
     agentId,
     agentDir,
@@ -963,7 +973,7 @@ export async function teardownAgent(
   if (beforeRemove) await beforeRemove();
 
   // 10. Remove agent directory
-  const removalWarning = await removeArchivedAgentDirectory(agentDir);
+  const removalWarning = await removeArchivedAgentDirectory(agentDir, archivePath);
   if (removalWarning) warnings.push(removalWarning);
   return { ok: !removalWarning, prunedTeams, warnings };
 }

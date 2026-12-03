@@ -1,5 +1,8 @@
 import { suggestedAddress } from "../resolve-target";
-import { AmbiguousRemoteRehire, lifecycleTimeout, parseLifecycleRequest, type RemoteLifecycleOutcome, type RemoteLifecycleRequest } from "./remote-lifecycle";
+import {
+  AmbiguousRemoteRehire, lifecycleTimeout, parseLifecycleWireRequest, parseMergePushNotification,
+  type AcceptedLifecycleOutcome, type LifecycleWireRequest, type LifecycleWireReply, type MergePushNotification,
+} from "./remote-lifecycle";
 import { parsePermissionRequest, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
 import { parseEscRequest, type RemoteEscRequest } from "./remote-esc";
 import {
@@ -1236,18 +1239,20 @@ export async function requestNewAgent(conn: PairConnection, { repo, type, name, 
  * two minutes. A reply without `pushFailure` or `warnings` (no failed push,
  * or an older install) leaves them undefined.
  */
-export async function requestLifecycle(conn: PairConnection, request: RemoteLifecycleRequest, machine: string, setTimer: Timer, transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient">): Promise<RemoteLifecycleOutcome> {
+export async function requestLifecycle(conn: PairConnection, request: LifecycleWireRequest, machine: string, setTimer: Timer, transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient">): Promise<LifecycleWireReply> {
   const bytes = encodeJson({ ...request, op: "lifecycle" });
   if (bytes.length > PEER_MAX_REQUEST_BYTES) throw new Error("Lifecycle request exceeds the request limit");
   return exchangeChange(conn, bytes, payload => decodeReply(payload, {
     success: reply => {
       if (reply.ok !== true || typeof reply.output !== "string" ||
           (reply.pushFailure !== undefined && typeof reply.pushFailure !== "string") ||
-          (reply.warnings !== undefined && typeof reply.warnings !== "string")) return NOT_SUCCESS;
+          (reply.warnings !== undefined && typeof reply.warnings !== "string") ||
+          (reply.pushPending !== undefined && (reply.pushPending !== true || !request.pushToken || reply.pushFailure !== undefined))) return NOT_SUCCESS;
       return {
         output: lifecycleText(reply.output),
         ...(reply.pushFailure ? { pushFailure: lifecycleText(reply.pushFailure) } : {}),
         ...(reply.warnings ? { warnings: lifecycleText(reply.warnings) } : {}),
+        ...(reply.pushPending === true && { pushPending: true }),
       };
     },
     refusal: (text, reply) => {
@@ -1263,6 +1268,20 @@ export async function requestLifecycle(conn: PairConnection, request: RemoteLife
     },
     malformed: "Malformed lifecycle reply",
   }), machine, lifecycleTimeout(request.action), { ...transfer, setTimer });
+}
+
+/** Deliver one push result on the trusted link. The recipient matches it to its own request. */
+export function requestMergePush(conn: PairConnection, result: MergePushNotification, setTimer: Timer): Promise<void> {
+  let bytes = encodeJson({ op: "merge-push", ...result });
+  if (result.status === "failed" && bytes.length > PEER_MAX_REQUEST_BYTES) {
+    bytes = encodeJson({ op: "merge-push", ...result, failure: result.failure.slice(0, 750) });
+  }
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) return Promise.reject(new Error("Merge push notification exceeds the request limit"));
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => reply.ok === true ? undefined : NOT_SUCCESS,
+    refusal: cleanRemoteText,
+    malformed: "Malformed merge push acknowledgement",
+  }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Merge push notification timed out")] });
 }
 
 /**
@@ -1784,7 +1803,9 @@ export interface PeerResponderDeps {
   setTimer(ms: number, fn: () => void): () => void;
   /** Epoch ms, for the disconnect line's uptime and slow-answer lines. Defaults to Date.now. */
   now?(): number;
-  lifecycle?(request: RemoteLifecycleRequest, readPeerName: () => Promise<string | null>): Promise<RemoteLifecycleOutcome>;
+  lifecycle?(request: LifecycleWireRequest, readPeerName: () => Promise<string | null>): Promise<AcceptedLifecycleOutcome>;
+  notifyMergePush?(peerId: string, result: MergePushNotification): Promise<void>;
+  receiveMergePush?(peerId: string, result: MergePushNotification): void;
   /** The request's `repo` and `id` as received: the handler validates them. */
   acknowledgeQuestion?(repo: unknown, id: unknown, readPeerName: () => Promise<string | null>): Promise<void>;
   permissions?(request: RemotePermissionRequest, readPeerName: () => Promise<string | null>): Promise<RemotePermissionOutcome>;
@@ -2242,19 +2263,42 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     rightPaneRead: true,
   },
   lifecycle: {
-    answer: async (request, { deps, readPeerName }) => {
+    answer: async (request, { conn, deps, from, readPeerName, signal }) => {
       if (!deps.lifecycle) throw new Error("Remote lifecycle commands are unavailable");
-      const { output, pushFailure, warnings } = await deps.lifecycle(parseLifecycleRequest(request), readPeerName);
+      const parsed = parseLifecycleWireRequest(request);
+      const { notifyMergePush } = deps;
+      const { output, pushFailure, warnings, backgroundPush } = await deps.lifecycle(notifyMergePush ? parsed : { ...parsed, pushToken: undefined }, readPeerName);
+      const { pushToken, repo, id } = parsed;
+      const pushPending = !!(pushToken && repo && notifyMergePush && backgroundPush);
+      if (pushPending) {
+        void backgroundPush.then(async result => {
+          if (signal.aborted) return;
+          await notifyMergePush(conn.remoteId, { token: pushToken, repo, id, ...result,
+            ...(result.status === "failed" && { failure: lifecycleText(result.failure).trim() || "Unknown push error" }),
+          });
+        }).catch(err => deps.log(`peer link: merge push notification to ${from} failed: ${singleLine(errorDetail(err))}`));
+      }
       return encodeJson({
         ok: true, output: lifecycleText(output),
         ...(pushFailure ? { pushFailure: lifecycleText(pushFailure) } : {}),
         ...(warnings ? { warnings: lifecycleText(warnings) } : {}),
+        ...(pushPending && { pushPending: true }),
       });
     },
     errorReason: lifecycleText,
     errorReply: (reason, err) => err instanceof AmbiguousRemoteRehire
       ? encodeJson({ op: "error", reason, candidates: err.candidates }) : encodeErrorReply(reason),
     failureLine: (reason, { from }) => `peer link: lifecycle request from ${from} failed: ${singleLine(reason)}`,
+  },
+  "merge-push": {
+    answer: (request, { conn, deps }) => {
+      if (!deps.receiveMergePush) throw new Error("Merge push notifications are unavailable");
+      const result = parseMergePushNotification(request);
+      if (result.status === "failed") result.failure = lifecycleText(result.failure).trim() || "Unknown push error";
+      deps.receiveMergePush(conn.remoteId, result);
+      return encodeJson({ ok: true });
+    },
+    errorReason: cleanRemoteText,
   },
   acknowledge: {
     answer: async (request, { deps, readPeerName }) => {

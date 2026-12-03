@@ -75,7 +75,7 @@ import { finishRecovery, sweepDiffCopies, sweepOutgoingDirectories } from "./tra
 
 import { createPeerOutboxPoll, type pollPeerOutbox } from "./peer-outbox";
 import type { AttachmentEntry, SendHeader } from "./send-frame";
-import { cleanRemoteText, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
+import { PEER_CLOSE, cleanRemoteText, closeQuietly, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestMergePush, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
 import type { RemoteSnapshotReply } from "./remote-snapshot";
 import { createMessageReceiver, targetLabel } from "./receive-message";
 import { createAttachmentReceiver, totalBytes } from "./receive-attachments";
@@ -103,7 +103,7 @@ import {
 import { acceptRemoteAgent, acceptRemoteAgentWithFiles, type RemoteSpawnDeps } from "./new-agent";
 import {
   acceptRemoteLifecycle, DASHBOARD_ONLY_LIFECYCLE_ACTIONS, dashboardOnlyRefusal,
-  type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteLifecycleDeps,
+  type DashboardLifecycleOutcome, type DashboardMergePushResult, type MergePushNotification, type RemoteLifecycleRequest, type RemoteLifecycleDeps,
 } from "./remote-lifecycle";
 import { acceptRemoteAcknowledge, type RemoteQuestionDeps } from "./remote-questions";
 import { acceptRemotePermission, type RemotePermissionDeps, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
@@ -436,6 +436,16 @@ export function toPairConnection(conn: ServiceConnection): PairConnection {
   };
 }
 
+const MERGE_PUSH_RESULT_TIMEOUT_MS = 10 * 60_000;
+
+interface PendingMergePush {
+  peerId: string;
+  connection: PairConnection;
+  repo: string;
+  id: string;
+  finish(result: DashboardMergePushResult): void;
+}
+
 export class PeerService {
   private status: EndpointStatus = { kind: "idle" };
   private endpoint: ServiceEndpoint | null = null;
@@ -481,6 +491,7 @@ export class PeerService {
   private selfId: string | null = null;
   private identityError: string | null = null;
   private peers: Peer[] = [];
+  private readonly pendingMergePushes = new Map<string, PendingMergePush>();
   private peersError: string | null = null;
   private active: { id: number; session: PairSession } | null = null;
   private nextSessionId = 0;
@@ -555,6 +566,9 @@ export class PeerService {
       transferProgressing: (id) => this.transfers.recentProgress(id),
     });
     this.poller.onChange(() => {
+      for (const pending of this.pendingMergePushes.values()) {
+        if (this.poller.connectedConnection(pending.peerId) !== pending.connection) pending.finish({ status: "unavailable" });
+      }
       this.publishRemoteAgents();
       this.notify();
     });
@@ -1059,7 +1073,7 @@ export class PeerService {
     return id;
   }
 
-  async runRemoteLifecycle(peerId: string, request: RemoteLifecycleRequest, source: "dashboard" | "handoff" = "dashboard", transfer?: import("./peer-link").OutgoingTransfer): Promise<RemoteLifecycleOutcome> {
+  async runRemoteLifecycle(peerId: string, request: RemoteLifecycleRequest, source: "dashboard" | "handoff" = "dashboard", transfer?: OutgoingTransfer): Promise<DashboardLifecycleOutcome> {
     if (source === "dashboard" && this.remoteStartDenial !== null) throw new Error(remoteLifecycleDenial(this.remoteStartDenial, request.action));
     // The handoff skips the caller decision above, so it carries only the CLI's actions (the outbox poll refuses the others first).
     if (source === "handoff" && DASHBOARD_ONLY_LIFECYCLE_ACTIONS.has(request.action)) throw new Error(dashboardOnlyRefusal(request.action));
@@ -1071,7 +1085,64 @@ export class PeerService {
     const machine = source === "handoff" ? cleanPeerName({ id: peerId, name }) : name;
     const conn = this.poller.connectedConnection(peerId);
     if (!conn) throw new Error(`${machine} is disconnected`);
-    return requestLifecycle(conn, request, machine, this.deps.setTimer, transfer);
+    const { repo, id } = request;
+    if (source !== "dashboard" || request.action !== "merge" || request.checkOnly || repo === undefined) {
+      return requestLifecycle(conn, request, machine, this.deps.setTimer, transfer);
+    }
+    if (conn.remoteId !== peerId) throw new Error(`Cannot verify the connection to ${machine}`);
+
+    // Separate streams can deliver the notification before the lifecycle reply.
+    // Register first, then expose the result only after a successful reply opts in.
+    const pushToken = crypto.randomUUID();
+    const result = Promise.withResolvers<DashboardMergePushResult>();
+    let cancelTimeout: (() => void) | undefined;
+    const pending: PendingMergePush = {
+      peerId, connection: conn, repo, id,
+      finish: outcome => {
+        if (this.pendingMergePushes.delete(pushToken)) {
+          cancelTimeout?.();
+          result.resolve(outcome);
+        }
+      },
+    };
+    this.pendingMergePushes.set(pushToken, pending);
+    let pushPending: true | undefined;
+    try {
+      const { pushPending: follows, ...reply } = await requestLifecycle(conn, { ...request, pushToken }, machine, this.deps.setTimer, transfer);
+      pushPending = follows;
+      if (!pushPending) return reply;
+      if (this.pendingMergePushes.has(pushToken)) {
+        cancelTimeout = this.deps.setTimer(MERGE_PUSH_RESULT_TIMEOUT_MS, () => pending.finish({ status: "unavailable" }));
+      }
+      return { ...reply, backgroundPush: result.promise };
+    } finally {
+      if (!pushPending) pending.finish({ status: "unavailable" });
+    }
+  }
+
+  private acceptMergePush(peerId: string, { token, repo, id, ...result }: MergePushNotification): void {
+    const pending = this.pendingMergePushes.get(token);
+    if (pending?.peerId !== peerId || pending.repo !== repo || pending.id !== id) return;
+    if (this.poller.connectedConnection(peerId) !== pending.connection) {
+      pending.finish({ status: "unavailable" });
+      return;
+    }
+    pending.finish(result);
+  }
+
+  private async notifyMergePush(peerId: string, result: MergePushNotification): Promise<void> {
+    const { setTimer } = this.deps;
+    if (this.shuttingDown || await waitForIO({ setTimer }, () => this.peerName(peerId)) === null) return;
+    const connected = this.poller.connectedConnection(peerId);
+    const opening = connected ? undefined : this.dialPeer(peerId);
+    try {
+      const conn = opening ? await waitForIO({ setTimer }, () => opening) : connected;
+      if (conn?.remoteId !== peerId) throw new Error("Cannot verify the requesting peer");
+      await requestMergePush(conn, result, setTimer);
+    } finally {
+      // A one-shot dial can finish after its deadline. Close it either way.
+      void opening?.then(opened => closeQuietly(opened, PEER_CLOSE.done, "merge push notification complete"), () => {});
+    }
   }
 
   /** Publish one snapshot to the peers paired when the dashboard action began. */
@@ -1494,6 +1565,8 @@ export class PeerService {
           agentTypePublishSlot: this.agentTypePublishSlot,
           lifecycle: this.deps.remoteLifecycle && ((request, readPeerName) =>
             acceptRemoteLifecycle(request, readPeerName, this.deps.remoteLifecycle!, this.deps.log)),
+          notifyMergePush: (peerId, result) => this.notifyMergePush(peerId, result),
+          receiveMergePush: (peerId, result) => this.acceptMergePush(peerId, result),
           acknowledgeQuestion: this.deps.remoteQuestions && ((repo, id, readPeerName) =>
             acceptRemoteAcknowledge(repo, id, readPeerName, this.deps.remoteQuestions!, this.deps.log)),
           permissions: this.deps.remotePermissions && ((request, readPeerName) =>

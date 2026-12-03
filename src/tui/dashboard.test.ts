@@ -41,7 +41,7 @@ import { parsePairTarget, type PairStage } from "../peers/pairing";
 import { PeerBusyReply, PeerErrorReply, SEND_UNKNOWN, type RemoteAgent, type RemoteQuestion } from "../peers/peer-link";
 import type { SendHeader } from "../peers/send-frame";
 import type { RemotePermissionOutcome } from "../peers/remote-permissions";
-import type { RemoteLifecycleOutcome } from "../peers/remote-lifecycle";
+import type { DashboardLifecycleOutcome, MergePushResult } from "../peers/remote-lifecycle";
 import { setWatchLogPath, resetWatchLogPath } from "../watch-log";
 import { remoteLifecycleDenial, remotePermissionDenial } from "../peers/remote-start-caller";
 import type { PeerLinkState } from "../peers/poller";
@@ -14802,7 +14802,7 @@ describe("Unified peer repos in the Agents tree", () => {
     afterEach(() => pullSpawnCtx.reset());
 
     /** `m`, the merge-check, then Merge (with `keep`) answered by `reply`. */
-    async function remoteMerge(dashboard: DashboardComponent, run: ReturnType<typeof spyOn>, reply: RemoteLifecycleOutcome, keep = false) {
+    async function remoteMerge(dashboard: DashboardComponent, run: ReturnType<typeof spyOn>, reply: DashboardLifecycleOutcome, keep = false) {
       run.mockResolvedValueOnce({ output: "Ready to merge" });
       dashboard.handleInput("m");
       await Bun.sleep(0);
@@ -14810,28 +14810,39 @@ describe("Unified peer repos in the Agents tree", () => {
       merge.checkbox!.checked = keep;
       run.mockResolvedValueOnce(reply);
       merge.onYes();
+      await dashboard.flushPendingActions();
     }
 
-    /** The --keep merge's stdout as a peer sends it: merge line, then its own pull's and push's status lines. */
+    const PUSHED = Promise.resolve({ status: "pushed" } as const);
+
+    /** The --keep merge's stdout includes the receiving machine's pre-merge pull. */
     const KEEP_OUTPUT = `Merged agent worker-abc into main at ${"a".repeat(40)} (1 commit(s), agent kept running)\n` +
-      "✓ origin: pulled main\n  Already up to date.\n✓ origin: pushed main\n  To /remotes/origin.git\n     1111111..2222222  main -> main";
+      "✓ origin: pulled main\n  Already up to date.";
     /** The one-row notice keeps only git's first detail line under a ✓ line; watch.log keeps it all. */
     const PULLED = `${WORKER_KEY} merged · ✓ origin: pulled main · Updating 1111111..2222222`;
 
-    test("pulls this machine's repo of the same name, shown as the row's pending command", async () => {
+    test("the merge completes before a delayed push result pulls only the matching local repo", async () => {
       const { dashboard, service } = setup();
       selectByKey(dashboard, WORKER_KEY);
       // Registry names match ignoring case, as the tree unifies them.
-      dashboard.repos = [{ name: "ITSYBITSY", path: LOCAL }];
+      dashboard.repos = [{ name: "other-repo", path: "/local/other" }, { name: "ITSYBITSY", path: LOCAL }];
       const run = spyOn(service, "runRemoteLifecycle");
       const logDir = await mkdtemp(join(tmpdir(), "ib-pull-after-merge-"));
       setWatchLogPath(join(logDir, "watch.log"));
       try {
         const gate = Promise.withResolvers<void>();
+        const pushed = Promise.withResolvers<MergePushResult>();
         fetchGate = gate.promise;
-        await remoteMerge(dashboard, run, { output: "" });
+        await remoteMerge(dashboard, run, { output: "", backgroundPush: pushed.promise });
+        expect(dashboard.notice).toBe(`${WORKER_KEY} merged`);
+        expect(stripAnsi(dashboard.render(WIDTH)[0]!)).not.toContain(`merge ${WORKER_KEY}…`);
+        expect(gitCalls).toEqual([]);
+        pushed.resolve({ status: "pushed" });
         await waitFor(() => gitCalls.some(cmd => cmd[3] === "fetch"), { message: "the pull's fetch" });
         expect(stripAnsi(dashboard.render(WIDTH)[0]!)).toContain(`${WORKER_KEY} merged  ·  pull ITSYBITSY…`);
+        const row = dashboard.agentTree.remoteAgentRow(PEER_B, "itsybitsy", "worker-abc")!;
+        run.mockResolvedValueOnce({ output: "Ready again" });
+        await expect(dashboard.runRemoteRowCommand(row, { action: "merge", checkOnly: true })).resolves.toBe("Ready again");
         gate.resolve();
         await waitFor(() => dashboard.notice !== `${WORKER_KEY} merged`, { message: "the pull's notice" });
         expect(dashboard.notice).toBe(PULLED);
@@ -14855,25 +14866,37 @@ describe("Unified peer repos in the Agents tree", () => {
       gitCalls = [];
       const keepGate = Promise.withResolvers<void>();
       fetchGate = keepGate.promise;
-      await remoteMerge(dashboard, run, { output: KEEP_OUTPUT }, true);
+      await remoteMerge(dashboard, run, { output: KEEP_OUTPUT, backgroundPush: PUSHED }, true);
       await waitFor(() => gitCalls.some(cmd => cmd[3] === "fetch"), { message: "the --keep pull's fetch" });
       expect(stripAnsi(dashboard.render(WIDTH)[0]!)).toStartWith(`ib — ${WORKER_KEY} merged  ·  pull ITSYBITSY…`);
       keepGate.resolve();
       fetchGate = null;
       await waitFor(() => dashboard.notice === PULLED, { message: "the --keep pull's notice" });
       expect(dashboard.dialog).toBeNull();
-      // A closing merge's teardown warnings open the cleanup-warnings dialog.
-      await remoteMerge(dashboard, run, { output: "Could not remove the agent directory" });
-      await waitFor(() => dashboard.dialog?.type === "cleanup-warnings", { message: "the cleanup-warnings dialog" });
-      // The dialog keeps the notice's lines; the one-row header joins them.
-      expect(assertDialog(dashboard.dialog, "cleanup-warnings").text).toBe(
-        `${WORKER_KEY} merged · ✓ origin: pulled main\n  Updating 1111111..2222222\n\nCould not remove the agent directory`);
-      expect(dashboard.notice).toBe(PULLED);
-      dashboard.closeDialog();
-      // A pull that brought nothing (the peer did not push) says so.
+      // A successful push can still produce an up-to-date pull.
       answers.merge = [0, "Already up to date."];
-      await remoteMerge(dashboard, run, { output: "" });
+      await remoteMerge(dashboard, run, { output: "", backgroundPush: PUSHED });
       await waitFor(() => dashboard.notice === `${WORKER_KEY} merged · ✓ origin: pulled main · Already up to date.`, { message: "the up-to-date notice" });
+    });
+
+    test("shows cleanup warnings at merge completion and a delayed push failure separately", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      dashboard.repos = [{ name: "itsybitsy", path: LOCAL }];
+      const run = spyOn(service, "runRemoteLifecycle");
+      const pushed = Promise.withResolvers<MergePushResult>();
+      const warnings = "Could not remove the agent directory";
+      await remoteMerge(dashboard, run, { output: warnings, warnings, backgroundPush: pushed.promise });
+      const dialog = assertDialog(dashboard.dialog, "cleanup-warnings");
+      expect(dialog.text).toBe(`${WORKER_KEY} merged\n\n${warnings}`);
+      expect(dashboard.notice).toBe(`${WORKER_KEY} merged`);
+      expect(gitCalls).toEqual([]);
+      pushed.resolve({ status: "failed", failure: "origin: ! [rejected] main -> main (fetch first)" });
+      const failed = `${WORKER_KEY} merged · push failed: origin: ! [rejected] main -> main (fetch first)`;
+      await waitFor(() => dashboard.notice === failed, { message: "the push failure notice" });
+      expect(dashboard.dialog).toBe(dialog);
+      expect(dashboard.render(WIDTH)[0]).toContain(`${RED}${failed}`);
+      expect(gitCalls).toEqual([]);
     });
 
     test("a failed pull leaves the merge done and turns its notice into an alert", async () => {
@@ -14882,7 +14905,7 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.repos = [{ name: "itsybitsy", path: LOCAL }];
       const run = spyOn(service, "runRemoteLifecycle");
       answers.status = [0, " M src/index.ts"];
-      await remoteMerge(dashboard, run, { output: "" });
+      await remoteMerge(dashboard, run, { output: "", backgroundPush: PUSHED });
       const notice = `${WORKER_KEY} merged · pull failed: Uncommitted changes in ${LOCAL}; commit or stash them before pulling`;
       await waitFor(() => dashboard.notice === notice, { message: "the failed pull's notice" });
       expect(dashboard.render(WIDTH)[0]).toContain(`${RED}${notice}`);
@@ -14896,14 +14919,14 @@ describe("Unified peer repos in the Agents tree", () => {
         "upstream\t/remotes/upstream.git (fetch)\nupstream\t/remotes/upstream.git (push)"];
       // ssh ends its error lines with \r\n: a plain line end, not a line to erase.
       answers["fetch upstream"] = [128, "", "ssh: Could not resolve hostname git.invalid: nodename nor servname provided, or not known\r\nfatal: Could not read from remote repository."];
-      await remoteMerge(dashboard, run, { output: KEEP_OUTPUT }, true);
+      await remoteMerge(dashboard, run, { output: KEEP_OUTPUT, backgroundPush: PUSHED }, true);
       const fetchFailed = `${WORKER_KEY} merged · pull failed: ✗ upstream: ssh: Could not resolve hostname git.invalid: nodename nor servname provided, or not known · fatal: Could not read from remote repository. · ✓ origin: pulled main`;
       await waitFor(() => dashboard.notice === fetchFailed, { message: "the failed fetch's notice" });
       dashboard.setCollectorStatus(collectorHealth("grey"));
       expect(dashboard.render(MIN_TERMINAL_WIDTH)[0]).toContain(`${RED}${WORKER_KEY} merged · pull failed: ✗ upstream: ssh: Could not resolve hostname`);
       // A pull that throws is a failed pull too.
       pullSpawnCtx.set(() => { throw new Error("git: not found"); });
-      await remoteMerge(dashboard, run, { output: "" });
+      await remoteMerge(dashboard, run, { output: "", backgroundPush: PUSHED });
       const threw = `${WORKER_KEY} merged · pull failed: git: not found`;
       await waitFor(() => dashboard.notice === threw, { message: "the thrown pull's notice" });
       expect(dashboard.render(WIDTH)[0]).toContain(`${RED}${threw}`);
@@ -14922,7 +14945,7 @@ describe("Unified peer repos in the Agents tree", () => {
       const logDir = await mkdtemp(join(tmpdir(), "ib-pull-after-merge-"));
       setWatchLogPath(join(logDir, "watch.log"));
       try {
-        await remoteMerge(dashboard, run, { output: "" });
+        await remoteMerge(dashboard, run, { output: "", backgroundPush: PUSHED });
         const notice = `${WORKER_KEY} merged · ✓ origin: rebased main onto origin/main`;
         await waitFor(() => dashboard.notice === notice, { message: "the rebase pull's notice" });
         expect(dashboard.render(WIDTH)[0]).not.toContain("\r");
@@ -14941,9 +14964,13 @@ describe("Unified peer repos in the Agents tree", () => {
       const run = spyOn(service, "runRemoteLifecycle");
       // No local repo of that name.
       dashboard.repos = [{ name: "other-repo", path: "/local/other-repo" }];
-      await remoteMerge(dashboard, run, { output: "" });
-      await waitFor(() => dashboard.notice === `${WORKER_KEY} merged`, { message: "the merge notice" });
+      await remoteMerge(dashboard, run, { output: "", backgroundPush: PUSHED });
+      await Bun.sleep(0);
+      expect(dashboard.notice).toBe(`${WORKER_KEY} merged`);
       dashboard.repos = [{ name: "itsybitsy", path: LOCAL }];
+      // A bare successful reply when the peer skips pushing.
+      await remoteMerge(dashboard, run, { output: "" });
+      expect(dashboard.notice).toBe(`${WORKER_KEY} merged`);
       // A --keep merge with nothing to merge.
       await remoteMerge(dashboard, run, { output: "Nothing to merge: branch is current" }, true);
       await waitFor(() => dashboard.notice === `${WORKER_KEY}: Nothing to merge: branch is current`, { message: "the nothing-to-merge notice" });
@@ -14959,7 +14986,7 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(gitCalls).toEqual([]);
       // A repo here with no remotes: the remotes check only, and the merge notice stays.
       answers.remote = [0, ""];
-      await remoteMerge(dashboard, run, { output: "" });
+      await remoteMerge(dashboard, run, { output: "", backgroundPush: PUSHED });
       await waitFor(() => gitCalls.length === 1, { message: "the remotes check" });
       await Bun.sleep(0);
       expect(gitCalls.map(cmd => cmd.slice(1, 4))).toEqual([["-C", LOCAL, "remote"]]);

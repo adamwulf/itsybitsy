@@ -1,5 +1,5 @@
 import * as fsPromises from "node:fs/promises";
-import { spyOn } from "bun:test";
+import { mock, spyOn } from "bun:test";
 import { useAttachmentTemp } from "./test-attachment-temp";
 import { sandboxDenialExecPrefix, sandboxDenialScriptPreamble } from "./sandbox-log-launch";
 import { resolveNoWorktreeCaller } from "./no-worktree-caller";
@@ -5439,20 +5439,9 @@ describe("mergeAgent (native)", () => {
     }
   });
 
-  test("merge reports checked seal cleanup failure before removing agent state", async () => {
-    const sealHome = join(tempDir, "seal-home");
-    await useFixtureRepo(tempDir, sealHome);
-    const id = "agent-seal-cleanup-failure";
-    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
-    await mkdir(join(agentDir, "repo"), { recursive: true });
-    const agent = makeAgent(id, tempDir);
-    await Bun.write(join(agentDir, "meta.json"), JSON.stringify(agent.meta));
+  async function refuseMergeSealCleanup(agent: Agent, sealHome: string) {
     const repoId = await getRepoId(tempDir);
-    await writeSealRecordDirect(repoId, id, agent.meta as unknown as Record<string, unknown>, sealHome);
-
-    const runner = makeMergeMock();
-    lifecycleSpawnCtx.set(runner);
-    setMergeSpawnRunner(runner);
+    await writeSealRecordDirect(repoId, agent.id, agent.meta as unknown as Record<string, unknown>, sealHome);
     setSealDeleteForTesting(async () => {
       throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
     });
@@ -5463,6 +5452,19 @@ describe("mergeAgent (native)", () => {
       }
       return makeSpawnResult(0);
     });
+    return repoId;
+  }
+
+  test("merge reports checked seal cleanup failure before removing agent state", async () => {
+    const sealHome = join(tempDir, "seal-home");
+    await useFixtureRepo(tempDir, sealHome);
+    const id = "agent-seal-cleanup-failure";
+    const { agent, agentDir } = await makeFixtureAgent(tempDir, id);
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify(agent.meta));
+    const repoId = await refuseMergeSealCleanup(agent, sealHome);
+    const runner = makeMergeMock();
+    lifecycleSpawnCtx.set(runner);
+    setMergeSpawnRunner(runner);
 
     const result = await mergeAgent(agent, tempDir);
     expect(result.ok).toBe(false);
@@ -6420,6 +6422,17 @@ describe("mergeAgent (native)", () => {
       setMergeSpawnRunner(runner);
     }
 
+    function holdPush(options?: Parameters<typeof makePushMock>[0]) {
+      const run = makePushMock(options);
+      const release = Promise.withResolvers<void>();
+      useRunner((cmd, opts) => {
+        const result = run(cmd, opts);
+        if (cmd[0] !== "git" || cmd[3] !== "push") return result;
+        return { ...result, exited: release.promise.then(() => result.exited) };
+      });
+      return release.resolve;
+    }
+
     const pushCalls = () => spawnCalls.filter((c) => c[0] === "git" && c.includes("push"));
     const remoteListings = () => spawnCalls.filter((c) => c[0] === "git" && c.includes("remote") && c.includes("-v"));
     let gitEnvs: [string, NodeJS.ProcessEnv | undefined][];
@@ -6446,13 +6459,15 @@ describe("mergeAgent (native)", () => {
       await makePushAgentDir();
       useRunner(makePushMock());
 
-      const result = await mergeAgent(makeAgent("agent-abc", tempDir), tempDir, { keep: true });
+      const onBackgroundPush = mock(() => {});
+      const result = await mergeAgent(makeAgent("agent-abc", tempDir), tempDir, { keep: true, onBackgroundPush });
 
       expect(result).toEqual({
         ok: true, exitCode: 0, stderr: "",
         stdout: `Merged agent agent-abc into main at ${MERGE_HEAD_SHA} (1 commit(s), agent kept running)\n✓ origin: pulled main`,
       });
       expect(pushCalls()).toEqual([]);
+      expect(onBackgroundPush).not.toHaveBeenCalled();
       // Only the pre-merge pull lists remotes.
       expect(remoteListings()).toHaveLength(1);
     });
@@ -6504,23 +6519,123 @@ describe("mergeAgent (native)", () => {
       expect(gitEnvs.filter(([sub]) => sub !== "push").every(([, env]) => env === undefined)).toBe(true);
     });
 
-    test("a closing merge pushes before the teardown and reports the push after the close line", async () => {
+    test("a closing merge completes teardown before a held push and reports the push after the close line", async () => {
       await setPushAfterMerge(true);
-      await makePushAgentDir();
-      useRunner(makePushMock());
+      const agentDir = await makePushAgentDir();
+      const releasePush = holdPush();
 
-      const result = await mergeAgent(makeAgent("agent-abc", tempDir), tempDir);
+      const completion = mergeAgent(makeAgent("agent-abc", tempDir), tempDir);
+      try {
+        await waitFor(() => pushCalls().length === 1, { message: "held closing push to start" });
+        const push = spawnCalls.indexOf(pushCalls()[0]!);
+        const teardown = spawnCalls.findIndex((c) => c.includes("has-session"));
+        expect(teardown).toBeGreaterThan(-1);
+        expect(push).toBeGreaterThan(teardown);
+        expect(existsSync(agentDir)).toBe(false);
+        const archiveDir = join(tempDir, ".itsybitsy", "archive");
+        const archives = await readdir(archiveDir);
+        expect(archives).toHaveLength(1);
+        const logFile = Bun.file(join(archiveDir, archives[0]!, "agent.log"));
+        expect(await logFile.text()).toContain("Pushing main to origin after merging...");
+        expect(await logFile.text()).not.toContain("Push completed:");
+      } finally {
+        releasePush();
+        await completion;
+      }
 
+      const result = await completion;
       expect(result.ok).toBe(true);
       expect(result.pushFailure).toBeUndefined();
       expect(result.stdout).toBe(
         `Closed agent: agent-abc (merged to main at ${MERGE_HEAD_SHA})\n✓ origin: pulled main\n✓ origin: pushed main\n  ${PUSHED.replace(/\n/g, "\n  ")}`,
       );
-      const push = spawnCalls.indexOf(pushCalls()[0]!);
-      const teardown = spawnCalls.findIndex((c) => c.includes("has-session"));
-      expect(push).toBeGreaterThan(-1);
-      expect(teardown).toBeGreaterThan(push);
-      expect(await Bun.file(join(tempDir, ".itsybitsy", "agents", "agent-abc", "meta.json")).exists()).toBe(false);
+      expect(existsSync(agentDir)).toBe(false);
+    });
+
+    test("--keep returns locally and releases its marker while the push is held", async () => {
+      await setPushAfterMerge(true);
+      const agentDir = await makePushAgentDir();
+      const releasePush = holdPush({ rejects: ["origin"] });
+      let push: Promise<{ report: string | null; failure?: string }> | undefined;
+      let localFinished = false;
+      const completion = mergeAgent(makeAgent("agent-abc", tempDir), tempDir, {
+        keep: true,
+        onBackgroundPush: result => { push = result; },
+      }).then(result => { localFinished = true; return result; });
+      try {
+        await waitFor(() => pushCalls().length === 1, { message: "held --keep push to start" });
+        expect(await readOperationMarker(agentDir)).toBeNull();
+        await waitFor(() => localFinished, { message: "local merge result while push is held" });
+        expect(await completion).toEqual({
+          ok: true, exitCode: 0, stderr: "",
+          stdout: `Merged agent agent-abc into main at ${MERGE_HEAD_SHA} (1 commit(s), agent kept running)\n✓ origin: pulled main`,
+        });
+        expect(existsSync(join(agentDir, "repo"))).toBe(true);
+        expect(push).toBeDefined();
+
+        // Simulate the same path being assigned to a new generation while
+        // Git is still pushing. The late rejection belongs to the old log.
+        renameSync(agentDir, `${agentDir}-old`);
+        await makePushAgentDir();
+        await Bun.write(join(agentDir, "agent.log"), "rehired\n");
+      } finally {
+        releasePush();
+        await completion;
+        await push;
+      }
+      expect(await push).toMatchObject({ failure: `origin: ${REJECTED.replace(/\n/g, "\n  ")}` });
+      expect(await Bun.file(join(agentDir, "agent.log")).text()).toBe("rehired\n");
+      expect(await Bun.file(join(`${agentDir}-old`, "agent.log")).text()).toContain("Push failed:\n✗ origin: ");
+    });
+
+    test.each([
+      ["default", false],
+      ["background", true],
+    ] as const)("a landed merge still pushes after a seal cleanup error (%s)", async (_mode, background) => {
+      const sealHome = join(tempDir, "seal-home");
+      await useFixtureRepo(tempDir, sealHome);
+      await setPushAfterMerge(true);
+      const { agent, agentDir } = await makeFixtureAgent(tempDir);
+      await Bun.write(join(agentDir, "meta.json"), JSON.stringify(agent.meta));
+      await refuseMergeSealCleanup(agent, sealHome);
+      useRunner(makePushMock({ rejects: ["origin"] }));
+      const onBackgroundPush = mock((_push: Promise<{ report: string | null; failure?: string }>) => {});
+
+      const result = await mergeAgent(agent, tempDir, background ? { onBackgroundPush } : {});
+
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toStartWith("Merge completed, but sealed-record cleanup failed:");
+      expect(result.stderr).toContain("✓ origin: pulled main");
+      expect(await readOperationMarker(agentDir)).toBeNull();
+      const failure = `origin: ${REJECTED.replace(/\n/g, "\n  ")}`;
+      if (background) {
+        expect(onBackgroundPush).toHaveBeenCalledTimes(1);
+        expect(await onBackgroundPush.mock.calls[0]![0]).toMatchObject({ failure });
+        expect(result.stderr).toEndWith("✓ origin: pulled main");
+      } else {
+        expect(result.pushFailure).toBe(failure);
+        expect(result.stderr).toContain(`✓ origin: pulled main\n✗ ${failure}`);
+      }
+      expect(await Bun.file(join(agentDir, "agent.log")).text()).toContain(`Push failed:\n✗ ${failure}`);
+    });
+
+    test("a push that cannot start still resolves the background result with a failure", async () => {
+      await setPushAfterMerge(true);
+      await makePushAgentDir();
+      const run = makePushMock();
+      useRunner((cmd, opts) => {
+        if (cmd[0] === "git" && cmd[3] === "push") throw new Error("could not start git");
+        return run(cmd, opts);
+      });
+      const onBackgroundPush = mock((_push: Promise<{ report: string | null; failure?: string }>) => {});
+      const result = await mergeAgent(makeAgent("agent-abc", tempDir), tempDir, { keep: true, onBackgroundPush });
+
+      expect(result.ok).toBe(true);
+      expect(onBackgroundPush).toHaveBeenCalledTimes(1);
+      expect(await onBackgroundPush.mock.calls[0]![0]).toMatchObject({
+        report: expect.stringContaining("✗ git push: Error: could not start git"),
+        failure: "git push: Error: could not start git",
+      });
     });
 
     test("a merge into master pushes master", async () => {
@@ -6586,7 +6701,8 @@ describe("mergeAgent (native)", () => {
       useRunner(makePushMock());
       const agent = makeAgent("agent-abc", tempDir);
 
-      const result = await mergeAgent(agent, tempDir, { keep: true });
+      const onBackgroundPush = mock(() => {});
+      const result = await mergeAgent(agent, tempDir, { keep: true, onBackgroundPush });
 
       expect(result.ok).toBe(true);
       expect(result.pushFailure).toBeUndefined();
@@ -6594,6 +6710,7 @@ describe("mergeAgent (native)", () => {
         `Did not push main after merging: this process is sandboxed and cannot reach its remotes. Run \`ib push ${agent.repoRegistryName}\` from outside the sandbox to push main.`,
       );
       expect(pushCalls()).toEqual([]);
+      expect(onBackgroundPush).not.toHaveBeenCalled();
       expect(await Bun.file(join(agentDir, "agent.log")).text()).toContain("Did not push main after merging: this process is sandboxed");
     });
 
@@ -6621,6 +6738,9 @@ describe("mergeAgent (native)", () => {
       ].join("\n"));
       expect(result.stdout).toStartWith(`Closed agent: agent-abc (merged to main at ${MERGE_HEAD_SHA})`);
       expect(await Bun.file(join(agentDir, "meta.json")).exists()).toBe(false);
+      const archiveDir = join(tempDir, ".itsybitsy", "archive");
+      const [archive] = await readdir(archiveDir);
+      expect(await Bun.file(join(archiveDir, archive!, "agent.log")).text()).toContain("Push failed:\n✗ origin: ");
     });
 
     test("a failed push on --keep is reported the same way and leaves the agent running", async () => {

@@ -25,8 +25,11 @@ import {
   lstat,
   readlink,
   symlink,
+  open,
+  type FileHandle,
 } from "fs/promises";
-import { existsSync, mkdirSync, realpathSync, writeFileSync } from "fs";
+import { constants, existsSync, mkdirSync, realpathSync, writeFileSync } from "fs";
+import { formatLogTimestamp } from "./log-timestamp";
 import { userHome } from "./home";
 import type { Agent, AgentAck, AgentMeta, SpawnedBy, AgentOperationKind } from "./agents";
 import {
@@ -189,12 +192,11 @@ export interface IbCommandResult {
   /** Teardown diagnostics also included in stderr for command-line callers. */
   cleanupWarnings?: string;
   /**
-   * Set only by a successful `mergeAgent` whose push after the merge
+   * Set by `mergeAgent` when the merge landed and its automatic push
    * (`merge.pushAfterMerge`, SPEC.md §3.4) failed: one `<remote>: <git error>`
    * entry per remote that refused it, later lines indented two spaces
-   * (src/push-failure.ts). stdout already carries the push's status
-   * lines and a warning for command-line callers; this is for callers that
-   * show the failure as an alert.
+   * (src/push-failure.ts). The command output includes the push's status
+   * lines and a warning; this is for callers that show the failure as an alert.
    */
   pushFailure?: string;
 }
@@ -3796,57 +3798,56 @@ async function pullBeforeMerge(
   return { ok: true, report, remotes };
 }
 
-/**
- * After a merge that landed at least one commit on `targetBranch`: push it to
- * `remotes` the way `ib push` does, when `merge.pushAfterMerge` is on in this
- * machine's config (SPEC.md §3.4). `remotes` are the ones
- * {@link pullBeforeMerge} returned, so they are empty unless the target is
- * `main` or `master`, checked out in `targetDir`, in a repo with remotes; and
- * with none this reads no config and runs no git. `report` is the push's
- * status lines (or, for a sandboxed caller, a note that it did not push), or
- * null when there was nothing to push. `failure` is set when the push failed,
- * one {@link pushFailureEntry} per remote that refused it. The merge has
- * already succeeded either way, so this never fails it. `peerMachine` is
- * this machine's name when a paired machine asked for the merge, so the
- * retry hint says where to run `ib push`.
- *
- * The push runs with GIT_TERMINAL_PROMPT=0: inside `ib watch`, or for a
- * paired machine, git's HTTPS credential prompt would wait on a tty nobody
- * answers and hold the merge in `merging`; without stored credentials an
- * HTTPS push fails at once and is reported as a failed push. That variable
- * does not reach ssh, which can still prompt on the tty (a key passphrase
- * that is not in ssh-agent or the keychain, an unknown host key), so ssh
- * remotes rely on ssh-agent / the keychain. The pre-merge fetch reaches the
- * same host with the same key first.
- */
+type MergePushResult = { report: string | null; failure?: string };
+
+interface PendingMergePush {
+  targetBranch: string;
+  remotes: string[];
+  sandboxed: boolean;
+  log: FileHandle | null;
+}
+
+/** Pin the log before releasing the operation. A late push result must not
+ * follow the path to a new agent with the same id. */
+function openMergePushLog(dir: string): Promise<FileHandle | null> {
+  return open(join(dir, "agent.log"),
+    constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch(() => null);
+}
+
+/** Push to the remotes listed by the pre-merge pull, after local lifecycle work
+ * and marker release. A failed push reports how to retry on the merge host. */
 async function pushAfterMerge(
-  agentDir: string,
+  { targetBranch, remotes, sandboxed, log }: PendingMergePush,
   targetDir: string,
-  targetBranch: string,
-  remotes: string[],
   repoName: string,
   peerMachine: string | undefined,
-): Promise<{ report: string | null; failure?: string }> {
-  if (remotes.length === 0) return { report: null };
-  const config = await readConfig();
-  if (config["merge.pushAfterMerge"]?.value !== true) return { report: null };
-  // The same sandboxed caller pullBeforeMerge skips the pull for: it cannot
-  // reach its remotes, so the merge stands on the local main and says so.
-  if (isSandboxedProcess()) {
-    const note = `Did not push ${targetBranch} after merging: this process is sandboxed and cannot reach its remotes. Run \`ib push ${repoName}\` from outside the sandbox to push ${targetBranch}.`;
-    await logAgent(agentDir, note);
-    return { report: note };
-  }
+): Promise<MergePushResult> {
+  const writeLog = (message: string) => log?.appendFile(`[${formatLogTimestamp()}] ${message}\n`).catch(() => {});
+  try {
+    if (sandboxed) {
+      const note = `Did not push ${targetBranch} after merging: this process is sandboxed and cannot reach its remotes. Run \`ib push ${repoName}\` from outside the sandbox to push ${targetBranch}.`;
+      await writeLog(note);
+      return { report: note };
+    }
 
-  await logAgent(agentDir, `Pushing ${targetBranch} to ${remotes.join(", ")} after merging...`);
-  const push = await pushBranchToRemotes(mergeSpawnCtx, targetDir, targetBranch, remotes,
-    { ...process.env, GIT_TERMINAL_PROMPT: "0" });
-  await logAgent(agentDir, `Push ${push.failures.length === 0 ? "completed" : "failed"}:\n${push.stdout}`);
-  if (push.failures.length === 0) return { report: push.stdout };
-  return {
-    report: `${push.stdout}\nWarning: merged, but the push of ${targetBranch} failed. ${pushRetryHint(repoName, peerMachine)}`,
-    failure: push.failures.join("\n"),
-  };
+    await writeLog(`Pushing ${targetBranch} to ${remotes.join(", ")} after merging...`);
+    // Fail HTTPS credential prompts in unattended callers. SSH still relies on
+    // the same credentials as the pre-merge fetch.
+    const push = await pushBranchToRemotes(mergeSpawnCtx, targetDir, targetBranch, remotes,
+      { ...process.env, GIT_TERMINAL_PROMPT: "0" }).catch(error => {
+      const failure = pushFailureEntry("git push", String(error));
+      return { stdout: `✗ ${failure}`, failures: [failure] };
+    });
+    await writeLog(`Push ${push.failures.length === 0 ? "completed" : "failed"}:\n${push.stdout}`);
+    if (push.failures.length === 0) return { report: push.stdout };
+    return {
+      report: `${push.stdout}\nWarning: merged, but the push of ${targetBranch} failed. ${pushRetryHint(repoName, peerMachine)}`,
+      failure: push.failures.join("\n"),
+    };
+  } finally {
+    await log?.close().catch(() => {});
+  }
 }
 
 /** Options for {@link mergeAgent}. */
@@ -3860,6 +3861,10 @@ export interface MergeAgentOptions {
    * memberships, and its later commits can be merged again the same way.
    */
   keep?: boolean;
+  /** Observe an actual automatic push separately from the local merge result.
+   * Called after the lifecycle operation is released, even if a landed merge
+   * encountered a teardown error. Skipped pushes do not call this handler. */
+  onBackgroundPush?: (push: Promise<MergePushResult>) => void;
   /**
    * Set by the lifecycle broker for a verified agent worktree. The
    * watchdog may have a different cwd, so the broker states where the
@@ -3890,9 +3895,6 @@ export interface MergeAgentOptions {
  * 8. Rebase agent branch onto target
  * 9. Checkout target branch
  * 10. Merge (ff-only if agent, --no-ff if user)
- * 10b. Push the target to its remotes when `merge.pushAfterMerge` is on, it is
- *      main/master and the merge landed a commit (pushAfterMerge). A failed
- *      push leaves the merge successful and sets `pushFailure` on the result.
  * 11. Capture tmux output
  * 12. Kill Claude process
  * 13. Kill tmux session
@@ -3903,10 +3905,11 @@ export interface MergeAgentOptions {
  * 18. Remove questions
  * 19. Remove agent directory
  * 20. Scan for orphaned processes
+ * 21. Release the operation marker and start any eligible automatic push
  *
- * With `options.keep` (`ib merge <id> --keep`) steps 1-10 (6b and 10b included) run exactly as
- * above and the function returns — steps 11-20 (the teardown) are skipped,
- * so the agent keeps running on its rebased branch.
+ * With `options.keep` (`ib merge <id> --keep`), skip steps 11-20 so the agent
+ * keeps running on its rebased branch. Without `onBackgroundPush`, append the
+ * push report to the command result after the local result and pull report.
  */
 export async function mergeAgent(
   agent: Agent,
@@ -3930,7 +3933,8 @@ export async function mergeAgent(
     return { ok: false, exitCode: 1, stdout: "", stderr: acquired.stderr };
   }
 
-  try {
+  let pendingPush: PendingMergePush | undefined;
+  const mergeLocally = async (): Promise<IbCommandResult> => {
     // 1-6. Preflight: agent dir, worktree, statuses, target branch, branch existence
     const preflight = await timed("merge", "preflight", async () => {
       // 1. Agent dir must exist
@@ -4010,12 +4014,9 @@ export async function mergeAgent(
     if (!pull.ok) {
       return { ok: false, exitCode: 1, stdout: "", stderr: pull.stderr };
     }
-    // Set by step 10b once the merge has landed; a failed push never fails the merge.
-    let push: { report: string | null; failure?: string } = { report: null };
     // Every result from here on carries the pull's report — a failure too,
-    // since a pull that succeeded has already moved the caller's main — and,
-    // once step 10b has run, the push's.
-    const withReports = (text: string) => [text, pull.report, push.report].filter(Boolean).join("\n");
+    // since a pull that succeeded has already moved the caller's main.
+    const withPullReport = (text: string) => [text, pull.report].filter(Boolean).join("\n");
 
     // Captured after a successful merge (commitCount > 0). Stays null when no
     // merge happens so the success message can omit the SHA in that case.
@@ -4028,7 +4029,7 @@ export async function mergeAgent(
     if (!conflictResult.ok) {
       const message = describeConflictCheckFailure(conflictResult, branchName, targetBranch);
       await logAgent(agentDir, `Pre-rebase conflict check failed:\n${message}`);
-      return { ok: false, exitCode: 1, stdout: "", stderr: withReports(message) };
+      return { ok: false, exitCode: 1, stdout: "", stderr: withPullReport(message) };
     }
 
     // Count commits to merge
@@ -4070,7 +4071,7 @@ export async function mergeAgent(
         return { ok: true as const };
       });
       if (!rebaseOk.ok) {
-        return { ok: false, exitCode: 1, stdout: "", stderr: withReports(rebaseOk.stderr) };
+        return { ok: false, exitCode: 1, stdout: "", stderr: withPullReport(rebaseOk.stderr) };
       }
 
       // 9-10. Checkout target branch + merge
@@ -4100,7 +4101,15 @@ export async function mergeAgent(
         return { ok: true as const };
       });
       if (!mergeOk.ok) {
-        return { ok: false, exitCode: 1, stdout: "", stderr: withReports(mergeOk.stderr) };
+        return { ok: false, exitCode: 1, stdout: "", stderr: withPullReport(mergeOk.stderr) };
+      }
+
+      // The target has moved. Retain the push even if the close later fails.
+      if (pull.remotes.length > 0 && (await readConfig())["merge.pushAfterMerge"]?.value === true) {
+        pendingPush = {
+          targetBranch, remotes: pull.remotes, sandboxed: isSandboxedProcess(),
+          log: await openMergePushLog(agentDir),
+        };
       }
 
       // Capture the target branch's new HEAD (the merge commit) for the success
@@ -4110,26 +4119,16 @@ export async function mergeAgent(
       if (headResult.exitCode === 0 && headResult.stdout.trim()) {
         mergedSha = headResult.stdout.trim();
       }
-
-      // 10b. Push the merged main, before any teardown so --keep pushes too.
-      // Only a merge that landed a commit gets here, so a 0-commit merge
-      // never pushes.
-      push = await timed("merge", "git-push", () =>
-        pushAfterMerge(agentDir, targetDir, targetBranch, pull.remotes, agent.repoRegistryName, options._peerRequest?.machine)
-      );
     }
 
     // --keep: the rebase and merge above are the closing merge's own; stop
     // before the teardown and leave the agent running on its rebased branch.
-    // Returning from inside the try still runs the `finally`, so the op marker
-    // is cleared and the agent's rendered state falls back to whatever it was
-    // (running/waiting/…). Steps 11-20 never run.
     if (keep) {
       if (commitCount === 0) {
         await logAgent(agentDir, `Nothing to merge (--keep): ${branchName} has no commits ahead of ${targetBranch}`);
         return {
           ok: true, exitCode: 0,
-          stdout: withReports(`Nothing to merge: ${branchName} has no commits ahead of ${targetBranch} (agent ${agent.id} kept running)`),
+          stdout: withPullReport(`Nothing to merge: ${branchName} has no commits ahead of ${targetBranch} (agent ${agent.id} kept running)`),
           stderr: "",
         };
       }
@@ -4137,9 +4136,8 @@ export async function mergeAgent(
       await logAgent(agentDir, `Merged ${commitCount} commit(s) into ${targetBranch}${at} (--keep: agent left running on ${branchName})`);
       return {
         ok: true, exitCode: 0,
-        stdout: withReports(`Merged agent ${agent.id} into ${targetBranch}${at} (${commitCount} commit(s), agent kept running)`),
+        stdout: withPullReport(`Merged agent ${agent.id} into ${targetBranch}${at} (${commitCount} commit(s), agent kept running)`),
         stderr: "",
-        ...(push.failure ? { pushFailure: push.failure } : {}),
       };
     }
 
@@ -4191,7 +4189,7 @@ export async function mergeAgent(
         ok: false,
         exitCode: 1,
         stdout: "",
-        stderr: withReports(`Merge completed, but sealed-record cleanup failed: ${err instanceof Error ? err.message : String(err)}`),
+        stderr: withPullReport(`Merge completed, but sealed-record cleanup failed: ${err instanceof Error ? err.message : String(err)}`),
       };
     }
     removeSandboxProfile(agentDir);
@@ -4236,6 +4234,13 @@ export async function mergeAgent(
     const archived = await timed("merge", "archive", async () => {
       await logAgent(agentDir, "Merge complete - archiving and closing agent");
       const res = await archiveAgent(agent.repoPath, agent.id, agentDir);
+      if (pendingPush && res.archivePath) {
+        const archivedLog = await openMergePushLog(res.archivePath);
+        if (archivedLog) {
+          await pendingPush.log?.close().catch(() => {});
+          pendingPush.log = archivedLog;
+        }
+      }
       await removeAgentQuestions(agent.repoPath, agent.id);
       const warning = await removeArchivedAgentDirectory(agentDir);
       if (warning) res.warnings.push(warning);
@@ -4253,17 +4258,37 @@ export async function mergeAgent(
       ? `Closed agent: ${agent.id} (merged to ${targetBranch} at ${mergedSha})`
       : `Closed agent: ${agent.id}`;
     return {
-      ok: true, exitCode: 0, stdout: withReports(successStdout), stderr: archived.warnings.join("\n"),
-      ...(push.failure ? { pushFailure: push.failure } : {}),
+      ok: true, exitCode: 0, stdout: withPullReport(successStdout), stderr: archived.warnings.join("\n"),
     };
+  };
+
+  let result: IbCommandResult;
+  let pushResult: MergePushResult | undefined;
+  try {
+    result = await mergeLocally();
   } finally {
-    // Clear the op marker on every return path. On the SUCCESS path the agent
-    // dir was already removed at step 17-19, so this writes into a now-gone
-    // dir — ENOENT-safe via updateAgentTransient's best-effort try/catch. On a
-    // FAILED merge the dir still exists and the marker is cleared so a retry
-    // (or kill) is not blocked. Single clear point — no double-clear.
+    // Clear the marker for a kept agent or a failed close. On a successful
+    // close the directory is already gone and this is an ENOENT-safe no-op.
     await clearAgentOperation(agentDir);
+    if (pendingPush) {
+      const request = pendingPush;
+      const push = timed("merge", "git-push", () =>
+        pushAfterMerge(request, targetDir, agent.repoRegistryName, options._peerRequest?.machine)
+      );
+      if (!request.sandboxed && options.onBackgroundPush) {
+        options.onBackgroundPush(push);
+      } else {
+        pushResult = await push;
+      }
+    }
   }
+  if (!pushResult?.report) return result;
+  const stream = result.ok ? "stdout" : "stderr";
+  return {
+    ...result,
+    [stream]: [result[stream], pushResult.report].filter(Boolean).join("\n"),
+    ...(pushResult.failure ? { pushFailure: pushResult.failure } : {}),
+  };
 }
 
 /** Spawn context for send operations */

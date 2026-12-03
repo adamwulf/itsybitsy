@@ -932,6 +932,9 @@ function spyBoundary(d: DashboardComponent, service: FakePeerService) {
       const row = arg as unknown as { peerName: string; remote: RemoteAgent };
       return `${row.peerName}'s row ${row.remote.repoRegistryName}/${row.remote.id}`;
     }
+    if ("onBackgroundPush" in arg && typeof arg.onBackgroundPush === "function") {
+      return { ...arg, onBackgroundPush: "callback" };
+    }
     if (Object.values(arg).some((value) => typeof value === "function")) return "callbacks";
     return arg;
   };
@@ -1028,7 +1031,7 @@ describe("action matrix: a local and a remote agent with the same id never reach
         merge.onYes();
         await d.flushPendingActions();
         expect(boundary.take()).toEqual(local
-          ? [["mergeAgent", [LOCAL, "/repos/itsybitsy", { keep: false }]]]
+          ? [["mergeAgent", [LOCAL, "/repos/itsybitsy", { keep: false, onBackgroundPush: "callback" }]]]
           : [["runRemoteRowCommand", [ROW, { action: "merge", keep: false }]]]);
         if (local) expect(d.notice).toBe("Merged worker-abc");
 

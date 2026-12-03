@@ -1147,6 +1147,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     setAgentState(agent, state);
     const flatList: FlatEntry[] = [makeFlatAgent(agent)];
     dashboard.onUpdate([agent], flatList, []);
+    return agent;
   }
 
   afterEach(async () => {
@@ -2072,23 +2073,24 @@ describe("DashboardComponent dialog and action handlers", () => {
     });
   }
 
-  // merge.pushAfterMerge (SPEC.md §3.4): a push that fails after the merge
-  // leaves the merge done, and the header shows the failure as an alert.
   for (const keep of [false, true]) {
-    test(`a ${keep ? "--keep" : "closing"} merge whose push fails shows the failure in red`, async () => {
-      await setupDashboardWithAgent();
+    test(`a ${keep ? "--keep" : "closing"} merge finishes while automatic push is pending`, async () => {
+      const agent = await setupDashboardWithAgent();
       const agentDir = join(actionTempDir!, ".itsybitsy", "agents", "agent-test");
       await mkdir(join(agentDir, "repo"), { recursive: true });
       await Bun.write(join(configTempDir, "config.json"), JSON.stringify({ merge: { pushAfterMerge: true } }));
       setSandboxedProcessOverride(() => false);
+      const watchLog = join(configTempDir, "watch.log");
+      setWatchLogPath(watchLog);
+      const pushExit = Promise.withResolvers<number>();
       const commands: string[][] = [];
-      // Every git call is stubbed; `push` is rejected as git reports it.
       setMergeSpawnRunner((cmd: string[]) => {
         commands.push(cmd);
         if (cmd.includes("--show-current") || cmd.includes("symbolic-ref")) return makeSpawnResult(0, "main");
         if (cmd.includes("remote") && cmd.includes("-v")) return makeSpawnResult(0, "origin\t/remotes/origin.git (fetch)\norigin\t/remotes/origin.git (push)");
         if (cmd.includes("push")) {
-          return makeSpawnResult(1, "", "To /remotes/origin.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to '/remotes/origin.git'\nhint: Updates were rejected because the remote contains work that you do not");
+          const failure = makeSpawnResult(1, "", "To /remotes/origin.git\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to '/remotes/origin.git'\nhint: Updates were rejected because the remote contains work that you do not");
+          return { ...failure, exited: pushExit.promise };
         }
         if (cmd.includes("log") && cmd.includes("--oneline")) return makeSpawnResult(0, "abc123 Agent change\n");
         if (cmd.includes("rev-parse") && cmd.includes("HEAD")) return makeSpawnResult(0, "a".repeat(40) + "\n");
@@ -2105,17 +2107,80 @@ describe("DashboardComponent dialog and action handlers", () => {
           dashboard.handleInput("\t");
         }
         dashboard.handleInput("\r");
-        await dashboard.flushPendingActions();
-        // The one-row notice drops git's `To <url>` and `hint:` lines, so the rejection shows.
-        const notice = `${keep ? "agent-test kept running: merge complete" : "Merged agent-test"} · push failed: origin: ! [rejected]        main -> main (fetch first) · error: failed to push some refs to '/remotes/origin.git'`;
-        expect(dashboard.notice).toBe(notice);
-        expect(dashboard.render(200)[0]).toContain(`${RED}${notice}`);
+        const success = keep ? "agent-test kept running: merge complete" : "Merged agent-test";
+        let actionFinished = false;
+        void dashboard.flushPendingActions().then(() => { actionFinished = true; });
+        await waitFor(() => actionFinished, { message: "local merge action to finish while push is pending" });
+        expect(dashboard.notice).toBe(success);
+        await waitFor(() => commands.some(cmd => cmd[3] === "push"), { message: "automatic git push" });
         expect(dashboard.dialog).toBeNull();
-        expect(commands).toContainEqual(["git", "-C", actionTempDir!, "push", "origin", "main"]);
-        // The merge itself went ahead: a closing merge still closed the agent.
         expect(await Bun.file(join(agentDir, "meta.json")).exists()).toBe(keep);
+        expect(dashboard.errors).toEqual([]);
+
+        pushExit.resolve(1);
+        await waitFor(() => dashboard.errors.length === 1, { message: "automatic push failure" });
+        const label = `${agent.repoRegistryName}/agent-test`;
+        const recovery = `Merged ${label} · push failed. Run \`ib push ${agent.repoRegistryName}\` to push it.`;
+        const notice = `${recovery} · origin: ! [rejected]        main -> main (fetch first) · error: failed to push some refs to '/remotes/origin.git'`;
+        expect(dashboard.notice).toBe(notice);
+        expect(dashboard.render(240)[0]).toContain(`${RED}${recovery}`);
+        expect(dashboard.errors.map(stripAnsi)[0]).toEndWith(notice);
+        expect(dashboard.dialog).toBeNull();
+        const log = await Bun.file(watchLog).text();
+        expect(log).toContain(`[merge] Automatic push after merging ${label} (${agent.repoPath}) failed: ✗ origin: To /remotes/origin.git`);
+        expect(log).toContain("hint: Updates were rejected");
+        expect(log).toContain(`Run \`ib push ${agent.repoRegistryName}\` to push it.`);
       } finally {
+        pushExit.resolve(1);
+        resetWatchLogPath();
         setSandboxedProcessOverride(null);
+      }
+    });
+  }
+
+  for (const rejects of [false, true]) {
+    test(`an immediately ${rejects ? "rejected" : "failed"} push preserves merge success and cleanup warnings`, async () => {
+      const agent = await setupDashboardWithAgent();
+      await mkdir(join(actionTempDir!, ".itsybitsy", "agents", "agent-test", "repo"), { recursive: true });
+      const watchLog = join(configTempDir, "watch.log");
+      setWatchLogPath(watchLog);
+      const mergeCanReturn = Promise.withResolvers<void>();
+      const reason = rejects ? "could not start git push" : "origin: push rejected";
+      const warning = "Could not remove the archived agent directory";
+      const merge = spyOn(ibCommands, "mergeAgent").mockImplementation(async (_agent, _cwd, options) => {
+        const onBackgroundPush = options?.onBackgroundPush;
+        expect(onBackgroundPush).toBeFunction();
+        const push = rejects
+          ? Promise.reject(new Error(reason))
+          : Promise.resolve({ report: `✗ ${reason}`, failure: reason });
+        onBackgroundPush!(push);
+        await mergeCanReturn.promise;
+        return { ok: true, exitCode: 0, stdout: "Closed agent: agent-test", stderr: warning };
+      });
+      const notices = spyOn(dashboard, "setNotice");
+      try {
+        dashboard.handleInput("m");
+        await dashboard.flushPendingActions();
+        dashboard.handleInput("\t");
+        dashboard.handleInput("\r");
+        expect(merge).toHaveBeenCalledTimes(1);
+        // Let the job settle before the local merge result reaches the dashboard.
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(dashboard.errors).toEqual([]);
+        mergeCanReturn.resolve();
+        await dashboard.flushPendingActions();
+        const success = "Merged agent-test";
+        const failure = `Merged ${agent.repoRegistryName}/agent-test · push failed. Run \`ib push ${agent.repoRegistryName}\` to push it. · ${reason}`;
+        expect(notices.mock.calls.slice(-2)).toEqual([[success, "info"], [failure, "error"]]);
+        expect(dashboard.notice).toBe(failure);
+        expect(dashboard.errors.map(stripAnsi)[0]).toEndWith(failure);
+        expect(assertDialog(dashboard.dialog, "cleanup-warnings").text).toBe(`${success}\n\n${warning}`);
+        expect(await Bun.file(watchLog).text()).toContain(reason);
+      } finally {
+        mergeCanReturn.resolve();
+        merge.mockRestore();
+        notices.mockRestore();
+        resetWatchLogPath();
       }
     });
   }

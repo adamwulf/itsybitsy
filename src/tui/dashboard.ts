@@ -5,7 +5,8 @@ import { repoRowKey } from "./row-keys";
 import { lifecyclePast, type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteRowChange } from "../peers/remote-lifecycle";
 import type { RemoteEscRequest } from "../peers/remote-esc";
 import type { RemotePermissionOutcome, RemotePermissionRequest } from "../peers/remote-permissions";
-import { pushFailedNotice } from "../push-failure";
+import { pushFailedNotice, pushRetryHint } from "../push-failure";
+import { singleLine } from "../peers/single-line";
 import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial, remoteSnapshotDenial } from "../peers/remote-start-caller";
 import { saveRemoteSnapshotNote, takeRemoteSnapshot, type RemoteSnapshotReply } from "../peers/remote-snapshot";
 /**
@@ -2043,6 +2044,7 @@ export class DashboardComponent implements Component {
   /** A peer's request ran here; `kind` is "error" for a merge whose push then failed. */
   remoteAgentStarted(message: string, kind: "info" | "error" = "info"): void {
     this.setNotice(message, kind);
+    if (kind === "error") this.addError(singleLine(message));
     void this.watcher?.refresh();
   }
 
@@ -2301,21 +2303,28 @@ export class DashboardComponent implements Component {
       denial: reason => remoteLifecycleDenial(reason, options.action),
       action: options.checkOnly ? "merge-check" : options.action,
     }, async (service, { id, repo, label }) => {
-      const { output, pushFailure, warnings, backgroundPush } = await service.runRemoteLifecycle(row.peerId, { ...options, id, repo });
+      const { output, pushFailure, warnings, cleanupError, backgroundPush } = await service.runRemoteLifecycle(row.peerId, { ...options, id, repo });
       if (options.checkOnly) return { output };
       const done = `${label} ${lifecyclePast[options.action]}`;
-      const notice = pushFailure ? pushFailedNotice(done, pushFailure)
-        : options.keep ? `${label}: ${output}` : `${done}${output && !warnings ? ": " + output : ""}`;
-      this.setNotice(notice, pushFailure ? "error" : "info");
-      if (warnings) this.showDialog({ type: "cleanup-warnings", text: `${notice}\n\n${warnings}`, offset: 0 });
+      const cleanupWarnings = warnings ?? (options.action === "merge" && !options.keep && !pushFailure && !cleanupError ? output : "");
+      const notice = cleanupError ? `${done} · cleanup failed: ${cleanupError}`
+        : pushFailure ? pushFailedNotice(done, pushFailure)
+        : options.keep ? `${label}: ${output}` : `${done}${output && !cleanupWarnings ? ": " + output : ""}`;
+      if (cleanupError) this.recordRemoteMergeError(notice);
+      else this.setNotice(notice, pushFailure ? "error" : "info");
+      if (cleanupWarnings) this.showDialog({ type: "cleanup-warnings", text: `${notice}\n\n${cleanupWarnings}`, offset: 0 });
       if (options.action !== "merge" || pushFailure || !backgroundPush) return { output };
       return {
         output,
         followPush: async () => {
           const result = await backgroundPush;
           if (result.status === "pushed") await this.pullAfterRemoteMerge(label, repo);
-          else if (result.status === "failed") this.setNotice(pushFailedNotice(done, result.failure), "error");
-          else this.setNotice(`${done} · push result unavailable`, "error");
+          else if (result.status === "failed") {
+            this.recordRemoteMergeError(pushFailedNotice(done, result.failure), `${done} · push failed: ${result.failure}\n${pushRetryHint(repo, row.peerName)}`);
+          } else {
+            const unavailable = `${done} · push result unavailable`;
+            this.recordRemoteMergeError(unavailable, `${unavailable}. Check ${row.peerName} for the push result.`);
+          }
         },
       };
     });
@@ -2323,6 +2332,13 @@ export class DashboardComponent implements Component {
     // before handling it, just as when the notification arrives later.
     void followPush?.();
     return output;
+  }
+
+  private recordRemoteMergeError(notice: string, details = notice): void {
+    const message = singleLine(details);
+    logToWatchLog(`[peers] ${message}`);
+    this.addError(message);
+    this.setNotice(notice, "error");
   }
 
   /**

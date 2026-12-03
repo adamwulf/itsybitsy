@@ -1146,7 +1146,7 @@ describe("PeerService at boot", () => {
         if (failure) expect(lifecycle.notice.mock.calls.at(-1)).toEqual([`Requester merged worker in App · push failed: ${failure}`, "error"]);
       }
       lifecycle.mergeAgent.mockResolvedValueOnce(result);
-      expect(await local.service.runRemoteLifecycle(ID_REMOTE, request)).toEqual({ output: result.stderr });
+      expect(await local.service.runRemoteLifecycle(ID_REMOTE, request)).toEqual({ output: result.stderr, warnings: result.stderr });
 
       const failure = "origin: rejected";
       lifecycle.mergeAgent.mockImplementationOnce(async (_agent, _cwd, options) => {
@@ -1157,16 +1157,41 @@ describe("PeerService at boot", () => {
         output: `${result.stderr}\nMerged and could not push\n✗ ${failure}`, pushFailure: failure, warnings: result.stderr,
       });
 
-      const push = gate<{ report: string; failure: string }>();
-      lifecycle.mergeAgent.mockImplementationOnce(async (_agent, _cwd, options) => {
-        options!.onBackgroundPush!(push.promise);
-        return { ...result, ok: false, exitCode: 1, stderr: "Merge completed, but sealed-record cleanup failed" };
-      });
-      await expect(local.service.runRemoteLifecycle(ID_REMOTE, request)).rejects.toThrow("Merge completed, but sealed-record cleanup failed");
-      const noticesBeforePush = lifecycle.notice.mock.calls.length;
-      push.resolve({ report: `✗ ${failure}`, failure });
-      await waitFor(() => lifecycle.notice.mock.calls.length > noticesBeforePush);
-      expect(lifecycle.notice.mock.calls.at(-1)).toEqual([`Requester merged worker in App · push failed: ${failure}`, "error"]);
+      lifecycle.mergeAgent.mockRejectedValueOnce(new Error("Merge failed before landing"));
+      await expect(local.service.runRemoteLifecycle(ID_REMOTE, request)).rejects.toThrow("Merge failed before landing");
+
+      for (const throws of [false, true]) {
+        const cleanupError = "Merge completed, but sealed-record cleanup failed";
+        const push = gate<{ report: string }>();
+        lifecycle.mergeAgent.mockImplementationOnce(async (_agent, _cwd, options) => {
+          options!.onBackgroundPush!(push.promise);
+          if (throws) throw new Error(cleanupError);
+          return { ...result, ok: false, exitCode: 1, stderr: cleanupError };
+        });
+        const reply = await local.service.runRemoteLifecycle(ID_REMOTE, request);
+        expect(reply.cleanupError).toBe(cleanupError);
+        expect(lifecycle.notice.mock.calls.at(-1)).toEqual([`Requester merged worker in App · cleanup failed: ${cleanupError}`, "error"]);
+        if (throws) {
+          // A reverse connection drops during delivery. The merge request's
+          // connection stays up, so a fresh reverse dial can deliver the event.
+          expect(remote.service.reconnectPeer(requesterId)).toBeNull();
+          await waitFor(() => remote.service.view().links[0]?.connected === true);
+          const reverse = dials.at(-1)!;
+          const open = spyOn(reverse, "openBi").mockImplementationOnce(async () => {
+            reverse.close(PEER_CLOSE.done, "reverse link dropped");
+            throw new Error("reverse link dropped");
+          });
+          const count = dials.length;
+          push.resolve({ report: "✓ origin: pushed main" });
+          expect(await reply.backgroundPush).toEqual({ status: "pushed" });
+          expect(open).toHaveBeenCalledTimes(1);
+          expect(dials).toHaveLength(count + 1);
+          expect(dials[0]!.closeInfo()).toBeNull();
+        } else {
+          push.resolve({ report: "✓ origin: pushed main" });
+          expect(await reply.backgroundPush).toEqual({ status: "pushed" });
+        }
+      }
     } finally {
       for (const conn of dials) conn.close(PEER_CLOSE.done, "done");
       await Promise.all([local.service.shutdown(), remote.service.shutdown()]);

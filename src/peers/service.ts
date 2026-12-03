@@ -1130,18 +1130,34 @@ export class PeerService {
     pending.finish(result);
   }
 
-  private async notifyMergePush(peerId: string, result: MergePushNotification): Promise<void> {
+  private async notifyMergePush(peerId: string, result: MergePushNotification, signal: AbortSignal): Promise<void> {
     const { setTimer } = this.deps;
-    if (this.shuttingDown || await waitForIO({ setTimer }, () => this.peerName(peerId)) === null) return;
+    const io = { setTimer, signal };
+    const paired = async () => !this.shuttingDown && await waitForIO(io, () => this.peerName(peerId)) !== null;
+    if (!await paired()) return;
+    const send = (conn: PairConnection) => {
+      if (conn.remoteId !== peerId) throw new Error("Cannot verify the requesting peer");
+      return requestMergePush(conn, result, setTimer, signal);
+    };
     const connected = this.poller.connectedConnection(peerId);
-    const opening = connected ? undefined : this.dialPeer(peerId);
+    if (connected) {
+      try {
+        await send(connected);
+        return;
+      } catch (err) {
+        // The request's own link may still be live after the reverse link
+        // drops. One replay on a fresh link is safe: the token is single-use.
+        if (connected.closeInfo() === null || signal.aborted) throw err;
+        if (!await paired()) return;
+      }
+    }
+    signal.throwIfAborted();
+    const opening = this.dialPeer(peerId);
     try {
-      const conn = opening ? await waitForIO({ setTimer }, () => opening) : connected;
-      if (conn?.remoteId !== peerId) throw new Error("Cannot verify the requesting peer");
-      await requestMergePush(conn, result, setTimer);
+      await send(await waitForIO(io, () => opening));
     } finally {
       // A one-shot dial can finish after its deadline. Close it either way.
-      void opening?.then(opened => closeQuietly(opened, PEER_CLOSE.done, "merge push notification complete"), () => {});
+      void opening.then(opened => closeQuietly(opened, PEER_CLOSE.done, "merge push notification complete"), () => {});
     }
   }
 
@@ -1565,7 +1581,7 @@ export class PeerService {
           agentTypePublishSlot: this.agentTypePublishSlot,
           lifecycle: this.deps.remoteLifecycle && ((request, readPeerName) =>
             acceptRemoteLifecycle(request, readPeerName, this.deps.remoteLifecycle!, this.deps.log)),
-          notifyMergePush: (peerId, result) => this.notifyMergePush(peerId, result),
+          notifyMergePush: (peerId, result, signal) => this.notifyMergePush(peerId, result, signal),
           receiveMergePush: (peerId, result) => this.acceptMergePush(peerId, result),
           acknowledgeQuestion: this.deps.remoteQuestions && ((repo, id, readPeerName) =>
             acceptRemoteAcknowledge(repo, id, readPeerName, this.deps.remoteQuestions!, this.deps.log)),

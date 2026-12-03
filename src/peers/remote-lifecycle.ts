@@ -69,11 +69,10 @@ export interface RemoteLifecycleOutcome {
    * remote (src/push-failure.ts). The merge itself succeeded.
    */
   pushFailure?: string;
-  /**
-   * A closing merge's teardown warnings, sent separately when reporting
-   * push failure in the reply or when a background push is pending.
-   */
+  /** A closing merge's teardown warnings. */
   warnings?: string;
+  /** Teardown failed after an eligible merge landed and a push was scheduled. */
+  cleanupError?: string;
 }
 
 export interface DashboardLifecycleOutcome extends RemoteLifecycleOutcome {
@@ -208,16 +207,21 @@ export async function acceptRemoteLifecycle(request: LifecycleWireRequest, readP
   let result;
   switch (action) {
     case "merge":
-      result = request.checkOnly
-        ? await deps.mergeCheckAgent(agent)
-        : await deps.mergeAgent(agent, agent.repoPath, {
-          keep: !!request.keep, _peerRequest: { machine: deps.machine },
-          ...(request.pushToken && {
-            onBackgroundPush: (push: Promise<PushResult>) => {
-              scheduledPush = push.catch(err => ({ report: null, failure: (err instanceof Error ? err.message : String(err)) || "Unknown push error" }));
-            },
-          }),
-        });
+      try {
+        result = request.checkOnly
+          ? await deps.mergeCheckAgent(agent)
+          : await deps.mergeAgent(agent, agent.repoPath, {
+            keep: !!request.keep, _peerRequest: { machine: deps.machine },
+            ...(request.pushToken && {
+              onBackgroundPush: (push: Promise<PushResult>) => {
+                scheduledPush = push.catch(err => ({ report: null, failure: (err instanceof Error ? err.message : String(err)) || "Unknown push error" }));
+              },
+            }),
+          });
+      } catch (err) {
+        if (!scheduledPush) throw err;
+        result = { ok: false, exitCode: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
+      }
       break;
     case "retire": result = await deps.retireAgent(agent); break;
     case "rehire": result = await deps.rehireAgent(agent.id, { repoPath: agent.repoPath }); break;
@@ -236,10 +240,17 @@ export async function acceptRemoteLifecycle(request: LifecycleWireRequest, readP
     case "nuke": result = await deps.nukeAgent(agent); break;
     case "reassign": result = await deps.reassignAgent(agent, request.manager ?? null); break;
   }
-  // Teardown can fail after the commit lands. Report any later push failure
-  // here, while the requesting machine receives the lifecycle error alone.
+  // A scheduled push proves the commit landed even if cleanup failed. Keep
+  // the error and the later push outcome independently visible.
   const backgroundPush = scheduledPush?.then(recordPush);
-  if (!result.ok) throw new Error(result.stderr || result.stdout || `Remote ${action} failed`);
+  if (!result.ok) {
+    const detail = result.stderr || result.stdout || `Remote ${action} failed`;
+    if (!backgroundPush) throw new Error(detail);
+    const notice = `${merged} · cleanup failed: ${detail}`;
+    log(singleLine(notice));
+    deps.notice(notice, "error");
+    return { output: result.stdout, cleanupError: detail, backgroundPush };
+  }
   if (request.checkOnly) return { output: result.stdout || result.stderr || "(no output)" };
   // This machine's own push after the merge, read from its own config; the
   // requester never says whether to push.
@@ -253,7 +264,8 @@ export async function acceptRemoteLifecycle(request: LifecycleWireRequest, readP
   deps.notice(pushFailure ? pushFailedNotice(done, pushFailure) : done, pushFailure ? "error" : "info");
   if (!pushFailure) return {
     output: request.keep ? result.stdout : result.stderr,
-    ...(backgroundPush && { backgroundPush, ...(!request.keep && result.stderr ? { warnings: result.stderr } : {}) }),
+    ...(action === "merge" && !request.keep && result.stderr && { warnings: result.stderr }),
+    ...(backgroundPush && { backgroundPush }),
   };
   // mergeAgent's stdout ends with the push's status lines and a warning whose
   // retry hint names this machine (_peerRequest). --keep's output is that

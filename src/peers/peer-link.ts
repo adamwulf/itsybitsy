@@ -1247,11 +1247,13 @@ export async function requestLifecycle(conn: PairConnection, request: LifecycleW
       if (reply.ok !== true || typeof reply.output !== "string" ||
           (reply.pushFailure !== undefined && typeof reply.pushFailure !== "string") ||
           (reply.warnings !== undefined && typeof reply.warnings !== "string") ||
+          (reply.cleanupError !== undefined && (typeof reply.cleanupError !== "string" || !reply.cleanupError.trim() || reply.pushPending !== true)) ||
           (reply.pushPending !== undefined && (reply.pushPending !== true || !request.pushToken || reply.pushFailure !== undefined))) return NOT_SUCCESS;
       return {
         output: lifecycleText(reply.output),
         ...(reply.pushFailure ? { pushFailure: lifecycleText(reply.pushFailure) } : {}),
         ...(reply.warnings ? { warnings: lifecycleText(reply.warnings) } : {}),
+        ...(reply.cleanupError ? { cleanupError: lifecycleText(reply.cleanupError) } : {}),
         ...(reply.pushPending === true && { pushPending: true }),
       };
     },
@@ -1271,7 +1273,7 @@ export async function requestLifecycle(conn: PairConnection, request: LifecycleW
 }
 
 /** Deliver one push result on the trusted link. The recipient matches it to its own request. */
-export function requestMergePush(conn: PairConnection, result: MergePushNotification, setTimer: Timer): Promise<void> {
+export function requestMergePush(conn: PairConnection, result: MergePushNotification, setTimer: Timer, signal?: AbortSignal): Promise<void> {
   let bytes = encodeJson({ op: "merge-push", ...result });
   if (result.status === "failed" && bytes.length > PEER_MAX_REQUEST_BYTES) {
     bytes = encodeJson({ op: "merge-push", ...result, failure: result.failure.slice(0, 750) });
@@ -1281,7 +1283,7 @@ export function requestMergePush(conn: PairConnection, result: MergePushNotifica
     success: reply => reply.ok === true ? undefined : NOT_SUCCESS,
     refusal: cleanRemoteText,
     malformed: "Malformed merge push acknowledgement",
-  }), { setTimer, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Merge push notification timed out")] });
+  }), { setTimer, signal, timeout: [PEER_REQUEST_TIMEOUT_MS, new Error("Merge push notification timed out")] });
 }
 
 /**
@@ -1804,7 +1806,7 @@ export interface PeerResponderDeps {
   /** Epoch ms, for the disconnect line's uptime and slow-answer lines. Defaults to Date.now. */
   now?(): number;
   lifecycle?(request: LifecycleWireRequest, readPeerName: () => Promise<string | null>): Promise<AcceptedLifecycleOutcome>;
-  notifyMergePush?(peerId: string, result: MergePushNotification): Promise<void>;
+  notifyMergePush?(peerId: string, result: MergePushNotification, signal: AbortSignal): Promise<void>;
   receiveMergePush?(peerId: string, result: MergePushNotification): void;
   /** The request's `repo` and `id` as received: the handler validates them. */
   acknowledgeQuestion?(repo: unknown, id: unknown, readPeerName: () => Promise<string | null>): Promise<void>;
@@ -2267,7 +2269,7 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
       if (!deps.lifecycle) throw new Error("Remote lifecycle commands are unavailable");
       const parsed = parseLifecycleWireRequest(request);
       const { notifyMergePush } = deps;
-      const { output, pushFailure, warnings, backgroundPush } = await deps.lifecycle(notifyMergePush ? parsed : { ...parsed, pushToken: undefined }, readPeerName);
+      const { output, pushFailure, warnings, cleanupError, backgroundPush } = await deps.lifecycle(notifyMergePush ? parsed : { ...parsed, pushToken: undefined }, readPeerName);
       const { pushToken, repo, id } = parsed;
       const pushPending = !!(pushToken && repo && notifyMergePush && backgroundPush);
       if (pushPending) {
@@ -2275,13 +2277,14 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
           if (signal.aborted) return;
           await notifyMergePush(conn.remoteId, { token: pushToken, repo, id, ...result,
             ...(result.status === "failed" && { failure: lifecycleText(result.failure).trim() || "Unknown push error" }),
-          });
+          }, signal);
         }).catch(err => deps.log(`peer link: merge push notification to ${from} failed: ${singleLine(errorDetail(err))}`));
       }
       return encodeJson({
         ok: true, output: lifecycleText(output),
         ...(pushFailure ? { pushFailure: lifecycleText(pushFailure) } : {}),
         ...(warnings ? { warnings: lifecycleText(warnings) } : {}),
+        ...(cleanupError && { cleanupError: lifecycleText(cleanupError) }),
         ...(pushPending && { pushPending: true }),
       });
     },

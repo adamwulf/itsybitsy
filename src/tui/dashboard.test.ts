@@ -41,7 +41,7 @@ import { parsePairTarget, type PairStage } from "../peers/pairing";
 import { PeerBusyReply, PeerErrorReply, SEND_UNKNOWN, type RemoteAgent, type RemoteQuestion } from "../peers/peer-link";
 import type { SendHeader } from "../peers/send-frame";
 import type { RemotePermissionOutcome } from "../peers/remote-permissions";
-import type { DashboardLifecycleOutcome, MergePushResult } from "../peers/remote-lifecycle";
+import type { DashboardLifecycleOutcome, DashboardMergePushResult, MergePushResult } from "../peers/remote-lifecycle";
 import { setWatchLogPath, resetWatchLogPath } from "../watch-log";
 import { remoteLifecycleDenial, remotePermissionDenial } from "../peers/remote-start-caller";
 import type { PeerLinkState } from "../peers/poller";
@@ -14896,6 +14896,57 @@ describe("Unified peer repos in the Agents tree", () => {
       await waitFor(() => dashboard.notice === failed, { message: "the push failure notice" });
       expect(dashboard.dialog).toBe(dialog);
       expect(dashboard.render(WIDTH)[0]).toContain(`${RED}${failed}`);
+      expect(dashboard.errors[0]).toContain(`${failed} Run \`ib push itsybitsy\` on Laptop B to push it.`);
+      expect(gitCalls).toEqual([]);
+    });
+
+    test("shows cleanup warnings with a bare merge reply and no push", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      dashboard.repos = [{ name: "itsybitsy", path: LOCAL }];
+      const warnings = "Could not remove the agent directory";
+      await remoteMerge(dashboard, spyOn(service, "runRemoteLifecycle"), { output: warnings });
+      expect(assertDialog(dashboard.dialog, "cleanup-warnings").text).toBe(`${WORKER_KEY} merged\n\n${warnings}`);
+      expect(gitCalls).toEqual([]);
+    });
+
+    test("keeps a reported cleanup error visible and pulls the landed merge on confirmed push", async () => {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      dashboard.repos = [{ name: "itsybitsy", path: LOCAL }];
+      const pushed = Promise.withResolvers<MergePushResult>();
+      const cleanupError = "Merge completed, but sealed-record cleanup failed";
+      const failed = `${WORKER_KEY} merged · cleanup failed: ${cleanupError}`;
+      await remoteMerge(dashboard, spyOn(service, "runRemoteLifecycle"), { output: "", cleanupError, backgroundPush: pushed.promise });
+      expect(dashboard.notice).toBe(failed);
+      expect(dashboard.render(WIDTH)[0]).toContain(`${RED}${failed}`);
+      expect(gitCalls).toEqual([]);
+      pushed.resolve({ status: "pushed" });
+      await waitFor(() => dashboard.notice === PULLED, { message: "the landed merge's pull" });
+      expect(dashboard.errors[0]).toContain(failed);
+    });
+
+    test("out-of-order late push errors retain both agents and their recovery details", async () => {
+      const { dashboard, service } = setup();
+      dashboard.repos = [{ name: "itsybitsy", path: LOCAL }];
+      const worker = dashboard.agentTree.remoteAgentRow(PEER_B, "itsybitsy", "worker-abc")!;
+      const manager = dashboard.agentTree.remoteAgentRow(PEER_B, "itsybitsy", "manager-def")!;
+      const first = Promise.withResolvers<DashboardMergePushResult>();
+      const second = Promise.withResolvers<DashboardMergePushResult>();
+      spyOn(service, "runRemoteLifecycle")
+        .mockResolvedValueOnce({ output: "", backgroundPush: first.promise })
+        .mockResolvedValueOnce({ output: "", backgroundPush: second.promise });
+      await Promise.all([dashboard.runRemoteRowCommand(worker, { action: "merge" }), dashboard.runRemoteRowCommand(manager, { action: "merge" })]);
+      const managerNotice = "Laptop B/itsybitsy/manager-def merged · push result unavailable";
+      second.resolve({ status: "unavailable" });
+      await waitFor(() => dashboard.notice === managerNotice);
+      const workerNotice = `${WORKER_KEY} merged · push failed: origin: rejected`;
+      first.resolve({ status: "failed", failure: "origin: rejected" });
+      await waitFor(() => dashboard.notice === workerNotice);
+      expect(dashboard.errors).toEqual([
+        expect.stringContaining(`${managerNotice}. Check Laptop B for the push result.`),
+        expect.stringContaining(`${workerNotice} Run \`ib push itsybitsy\` on Laptop B to push it.`),
+      ]);
       expect(gitCalls).toEqual([]);
     });
 

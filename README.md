@@ -349,7 +349,7 @@ User-wide config lives in `~/.itsybitsy/config.json`, managed with `ib config li
 | `allowAgentQuestions` | `true` | Let agents ask the user questions |
 | `externalDiffTool` | — | Enables `o`/`O` (e.g. `"code --diff"`) |
 | `createPullRequests` | `false` | Tell top-level agents to open a PR when done (needs `gh` + a remote) |
-| `merge.pushAfterMerge` | `false` | After a merge into `main`/`master`, push it to every remote (as `ib push`); a failed push leaves the merge done and shows a red notice |
+| `merge.pushAfterMerge` | `false` | Push a merged `main` or `master` to every remote. In `ib watch`, the agent closes or resumes before the background push finishes. A failed push raises a red notice. |
 | `notifications.sayOnQuestion` | `true` | Speak when an agent asks a question |
 | `tree.groupByParent` | `false` | Group repos under their parent directory |
 | `repos.cloneRoot` | `~/Developer` | Root directory for `ib clone` and the dashboard's `c` (Clone here), which mirrors the peer's folders under it |

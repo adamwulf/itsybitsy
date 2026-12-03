@@ -1088,12 +1088,14 @@ describe("PeerService at boot", () => {
     const requesterId = "a1".repeat(32);
     const repo = join(home, "app");
     const lifecycle = await lifecycleFixture(repo);
+    let requesterPairedOnHost = true;
     function dashboard(id: string, other: string, remoteLifecycle?: typeof lifecycle) {
       return makeService({
         loadIdentity: async () => ({ id, secretKey: new Uint8Array(32) }),
         acquireLock: async () => ({ acquired: true }),
         releaseLock: async () => {},
-        readPeers: async () => [{ id: other, name: other === requesterId ? "Requester" : "Studio", pairedAt: "" }],
+        readPeers: async () => other === requesterId && !requesterPairedOnHost
+          ? [] : [{ id: other, name: other === requesterId ? "Requester" : "Studio", pairedAt: "" }],
         remoteLifecycle,
       });
     }
@@ -1192,6 +1194,34 @@ describe("PeerService at boot", () => {
           expect(await reply.backgroundPush).toEqual({ status: "pushed" });
         }
       }
+
+      // Unpair on the host while a new reverse connection is dialing. The
+      // requester still trusts the host, so only the sender's recheck stops it.
+      const dialing = gate<void>();
+      const unblockDial = gate<void>();
+      const push = gate<{ report: string }>();
+      let openNotification: ReturnType<typeof spyOn> | undefined;
+      remote.endpoint.connectImpl = async id => {
+        dialing.resolve();
+        await unblockDial.promise;
+        const conn = await dialRequester(id);
+        openNotification = spyOn(dials.at(-1)!, "openBi");
+        return conn;
+      };
+      lifecycle.mergeAgent.mockImplementationOnce(async (_agent, _cwd, options) => {
+        options!.onBackgroundPush!(push.promise);
+        return result;
+      });
+      const unpaired = await local.service.runRemoteLifecycle(ID_REMOTE, request);
+      push.resolve({ report: "✓ origin: pushed main" });
+      await dialing.promise;
+      requesterPairedOnHost = false;
+      unblockDial.resolve();
+      await waitFor(() => openNotification !== undefined && dials.at(-1)?.closeInfo() !== null);
+      expect(openNotification).not.toHaveBeenCalled();
+      expect(dials[0]!.closeInfo()).toBeNull();
+      local.clock.advance(10 * 60_000);
+      expect(await unpaired.backgroundPush).toEqual({ status: "unavailable" });
     } finally {
       for (const conn of dials) conn.close(PEER_CLOSE.done, "done");
       await Promise.all([local.service.shutdown(), remote.service.shutdown()]);

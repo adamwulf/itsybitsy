@@ -1154,7 +1154,8 @@ export class PeerService {
     signal.throwIfAborted();
     const opening = this.dialPeer(peerId);
     try {
-      await send(await waitForIO(io, () => opening));
+      const conn = await waitForIO(io, () => opening);
+      if (await paired()) await send(conn);
     } finally {
       // A one-shot dial can finish after its deadline. Close it either way.
       void opening.then(opened => closeQuietly(opened, PEER_CLOSE.done, "merge push notification complete"), () => {});

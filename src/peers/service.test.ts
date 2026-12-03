@@ -27,6 +27,7 @@ import {
   encodePeerRequest,
   requestAgentEsc,
   requestAgents,
+  requestMergePush,
   requestPermissions,
   requestPublishAgentTypes,
   requestWatchLog,
@@ -34,6 +35,8 @@ import {
   toRemoteAgents,
   type RemoteAgent,
 } from "./peer-link";
+import { lifecycleFixture } from "./test-remote-lifecycle";
+import type { MergePushResult } from "./remote-lifecycle";
 import {
   LATE_TIMER_INTERVAL_MS,
   PeerService,
@@ -1079,6 +1082,234 @@ describe("PeerService at boot", () => {
       await expect(service.runRemoteLifecycle(ID_REMOTE, request, "handoff"))
         .rejects.toThrow("'former' matches several agents; use laptop-c/app/a-1 or laptop-c/web/w-1");
     } finally { await service.shutdown(); }
+  });
+
+  test("paired dashboards exchange merge replies before delayed push success or failure, with no event when skipped", async () => {
+    const requesterId = "a1".repeat(32);
+    const repo = join(home, "app");
+    const lifecycle = await lifecycleFixture(repo);
+    let requesterPairedOnHost = true;
+    function dashboard(id: string, other: string, remoteLifecycle?: typeof lifecycle) {
+      return makeService({
+        loadIdentity: async () => ({ id, secretKey: new Uint8Array(32) }),
+        acquireLock: async () => ({ acquired: true }),
+        releaseLock: async () => {},
+        readPeers: async () => other === requesterId && !requesterPairedOnHost
+          ? [] : [{ id: other, name: other === requesterId ? "Requester" : "Studio", pairedAt: "" }],
+        remoteLifecycle,
+      });
+    }
+    const local = dashboard(requesterId, ID_REMOTE);
+    const remote = dashboard(ID_REMOTE, requesterId, lifecycle);
+    const dials: MemoryConnection[] = [];
+    function connectDashboards(dialer: FakeEndpoint, receiver: FakeEndpoint, from: string, to: string) {
+      dialer.connectImpl = async id => {
+        expect(id).toBe(to);
+        const link = createMemoryLink(from, id);
+        dials.push(link.a);
+        receiver.push({ accept: async () => serviceConnection(link.b, PEER_ALPN) });
+        return serviceConnection(link.a, PEER_ALPN);
+      };
+    }
+    connectDashboards(local.endpoint, remote.endpoint, requesterId, ID_REMOTE);
+    connectDashboards(remote.endpoint, local.endpoint, ID_REMOTE, requesterId);
+    const dialRequester = remote.endpoint.connectImpl;
+    // The merge host's poller hasn't connected to the requester. Its push
+    // notification can use a one-shot trusted connection in that direction.
+    remote.endpoint.connectImpl = async id => {
+      remote.endpoint.connectImpl = dialRequester;
+      throw new Error(`No standing link to ${id}`);
+    };
+    const request = { action: "merge", repo: "app", id: "worker" } as const;
+    const result = { ok: true, exitCode: 0, stdout: "Merge committed", stderr: "Could not remove the worktree" };
+    try {
+      await remote.service.bootIfPaired();
+      await local.service.bootIfPaired();
+      await waitFor(() => local.service.view().links[0]?.connected === true);
+      expect(remote.service.view().links[0]?.connected).toBe(false);
+      for (const failure of [undefined, "origin: ! [rejected] main -> main (fetch first)"]) {
+        const push = gate<{ report: string; failure?: string }>();
+        lifecycle.mergeAgent.mockImplementationOnce(async (_agent, cwd, options) => {
+          expect(cwd).toBe(repo);
+          expect(options?.onBackgroundPush).toBeFunction();
+          options!.onBackgroundPush!(push.promise);
+          return result;
+        });
+        const { backgroundPush, ...reply } = await local.service.runRemoteLifecycle(ID_REMOTE, request);
+        expect(reply).toEqual({ output: result.stderr, warnings: result.stderr });
+        expect(lifecycle.notice.mock.calls.at(-1)).toEqual(["Requester merged worker in App", "info"]);
+        expect(backgroundPush).toBeInstanceOf(Promise);
+        let completed = false;
+        void backgroundPush!.then(() => { completed = true; });
+        await flushMicrotasks();
+        expect(completed).toBe(false);
+        push.resolve(failure ? { report: `✗ ${failure}`, failure } : { report: "✓ origin: pushed main" });
+        expect(await backgroundPush).toEqual(failure ? { status: "failed", failure } : { status: "pushed" });
+        if (failure) expect(lifecycle.notice.mock.calls.at(-1)).toEqual([`Requester merged worker in App · push failed: ${failure}`, "error"]);
+      }
+      lifecycle.mergeAgent.mockResolvedValueOnce(result);
+      expect(await local.service.runRemoteLifecycle(ID_REMOTE, request)).toEqual({ output: result.stderr, warnings: result.stderr });
+
+      const failure = "origin: rejected";
+      lifecycle.mergeAgent.mockImplementationOnce(async (_agent, _cwd, options) => {
+        expect(options?.onBackgroundPush).toBeUndefined();
+        return { ...result, stdout: `Merged and could not push\n✗ ${failure}`, pushFailure: failure };
+      });
+      expect(await local.service.runRemoteLifecycle(ID_REMOTE, request, "handoff")).toEqual({
+        output: `${result.stderr}\nMerged and could not push\n✗ ${failure}`, pushFailure: failure, warnings: result.stderr,
+      });
+
+      lifecycle.mergeAgent.mockRejectedValueOnce(new Error("Merge failed before landing"));
+      await expect(local.service.runRemoteLifecycle(ID_REMOTE, request)).rejects.toThrow("Merge failed before landing");
+
+      for (const throws of [false, true]) {
+        const cleanupError = "Merge completed, but sealed-record cleanup failed";
+        const push = gate<{ report: string }>();
+        lifecycle.mergeAgent.mockImplementationOnce(async (_agent, _cwd, options) => {
+          options!.onBackgroundPush!(push.promise);
+          if (throws) throw new Error(cleanupError);
+          return { ...result, ok: false, exitCode: 1, stderr: cleanupError };
+        });
+        const reply = await local.service.runRemoteLifecycle(ID_REMOTE, request);
+        expect(reply.cleanupError).toBe(cleanupError);
+        expect(lifecycle.notice.mock.calls.at(-1)).toEqual([`Requester merged worker in App · cleanup failed: ${cleanupError}`, "error"]);
+        if (throws) {
+          // A reverse connection drops during delivery. The merge request's
+          // connection stays up, so a fresh reverse dial can deliver the event.
+          expect(remote.service.reconnectPeer(requesterId)).toBeNull();
+          await waitFor(() => remote.service.view().links[0]?.connected === true);
+          const reverse = dials.at(-1)!;
+          const open = spyOn(reverse, "openBi").mockImplementationOnce(async () => {
+            reverse.close(PEER_CLOSE.done, "reverse link dropped");
+            throw new Error("reverse link dropped");
+          });
+          const count = dials.length;
+          push.resolve({ report: "✓ origin: pushed main" });
+          expect(await reply.backgroundPush).toEqual({ status: "pushed" });
+          expect(open).toHaveBeenCalledTimes(1);
+          expect(dials).toHaveLength(count + 1);
+          expect(dials[0]!.closeInfo()).toBeNull();
+        } else {
+          push.resolve({ report: "✓ origin: pushed main" });
+          expect(await reply.backgroundPush).toEqual({ status: "pushed" });
+        }
+      }
+
+      // Unpair on the host while a new reverse connection is dialing. The
+      // requester still trusts the host, so only the sender's recheck stops it.
+      const dialing = gate<void>();
+      const unblockDial = gate<void>();
+      const push = gate<{ report: string }>();
+      let openNotification: ReturnType<typeof spyOn> | undefined;
+      remote.endpoint.connectImpl = async id => {
+        dialing.resolve();
+        await unblockDial.promise;
+        const conn = await dialRequester(id);
+        openNotification = spyOn(dials.at(-1)!, "openBi");
+        return conn;
+      };
+      lifecycle.mergeAgent.mockImplementationOnce(async (_agent, _cwd, options) => {
+        options!.onBackgroundPush!(push.promise);
+        return result;
+      });
+      const unpaired = await local.service.runRemoteLifecycle(ID_REMOTE, request);
+      push.resolve({ report: "✓ origin: pushed main" });
+      await dialing.promise;
+      requesterPairedOnHost = false;
+      unblockDial.resolve();
+      await waitFor(() => openNotification !== undefined && dials.at(-1)?.closeInfo() !== null);
+      expect(openNotification).not.toHaveBeenCalled();
+      expect(dials[0]!.closeInfo()).toBeNull();
+      local.clock.advance(10 * 60_000);
+      expect(await unpaired.backgroundPush).toEqual({ status: "unavailable" });
+    } finally {
+      for (const conn of dials) conn.close(PEER_CLOSE.done, "done");
+      await Promise.all([local.service.shutdown(), remote.service.shutdown()]);
+    }
+  });
+
+  test("only a push from the verified peer for the exact request survives early delivery", async () => {
+    const other = "b2".repeat(32);
+    await addPeer({ id: ID_REMOTE, name: "Studio" });
+    await addPeer({ id: other, name: "Other paired machine" });
+    const { service, endpoint, clock } = makeService();
+    const request = { action: "merge", repo: "app", id: "worker" } as const;
+    let dialed: MemoryConnection;
+    let received = gate<string>();
+    let reply = gate<{ output: string; backgroundPush?: Promise<MergePushResult> }>();
+    endpoint.connectImpl = async id => {
+      if (id !== ID_REMOTE) throw new Error("Other machine is not dialing");
+      const link = createMemoryLink(service.view().selfId!, id);
+      dialed = link.a;
+      void serveTrustedConnection(link.b, {
+        setTimer: clock.setTimer, peerName: async () => "Requester", log() {},
+        snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+        lifecycle: async ({ pushToken }) => {
+          received.resolve(pushToken!);
+          return reply.promise;
+        },
+        notifyMergePush: async () => {},
+      });
+      return serviceConnection(link.a, PEER_ALPN);
+    };
+    await service.bootIfPaired();
+    const self = service.view().selfId!;
+    const sender = incomingFrom(endpoint, self, PEER_ALPN);
+    const wrongPeer = createMemoryLink(other, self);
+    endpoint.push({ accept: async () => serviceConnection(wrongPeer.b, PEER_ALPN) });
+    try {
+      await waitFor(() => service.view().links.some(link => link.id === ID_REMOTE && link.connected));
+      const lifecycle = service.runRemoteLifecycle(ID_REMOTE, request);
+      const token = await received.promise;
+      const pushed = { token, repo: request.repo, id: request.id, status: "pushed" } as const;
+      await requestMergePush(wrongPeer.a, pushed, clock.setTimer);
+      await requestMergePush(sender, { ...pushed, repo: "other" }, clock.setTimer);
+      await requestMergePush(sender, { ...pushed, id: "another" }, clock.setTimer);
+      await requestMergePush(sender, { ...pushed, token: crypto.randomUUID() }, clock.setTimer);
+      const failure = { status: "failed", failure: "origin: rejected" } as const;
+      await requestMergePush(sender, { ...pushed, ...failure }, clock.setTimer);
+      const later = gate<MergePushResult>();
+      reply.resolve({ output: "", backgroundPush: later.promise });
+      expect(await (await lifecycle).backgroundPush).toEqual(failure);
+
+      received = gate<string>();
+      reply = gate();
+      const skipped = service.runRemoteLifecycle(ID_REMOTE, request);
+      await requestMergePush(sender, { ...pushed, token: await received.promise }, clock.setTimer);
+      reply.resolve({ output: "" });
+      expect(await skipped).toEqual({ output: "" });
+
+      received = gate<string>();
+      reply = gate();
+      const rejected = service.runRemoteLifecycle(ID_REMOTE, request);
+      await requestMergePush(sender, { ...pushed, token: await received.promise }, clock.setTimer);
+      reply.reject(new Error("Merge refused"));
+      await expect(rejected).rejects.toThrow("Merge refused");
+
+      received = gate<string>();
+      reply = gate();
+      const expires = service.runRemoteLifecycle(ID_REMOTE, request);
+      const expiredToken = await received.promise;
+      reply.resolve({ output: "", backgroundPush: later.promise });
+      const expiredPush = (await expires).backgroundPush;
+      clock.advance(10 * 60_000);
+      expect(await expiredPush).toEqual({ status: "unavailable" });
+      await requestMergePush(sender, { ...pushed, token: expiredToken }, clock.setTimer);
+
+      received = gate<string>();
+      reply = gate();
+      const pending = service.runRemoteLifecycle(ID_REMOTE, request);
+      await received.promise;
+      reply.resolve({ output: "", backgroundPush: later.promise });
+      const pendingPush = (await pending).backgroundPush;
+      dialed!.close(PEER_CLOSE.done, "connection lost");
+      expect(await pendingPush).toEqual({ status: "unavailable" });
+      later.resolve({ status: "pushed" });
+    } finally {
+      sender.close(PEER_CLOSE.done, "done");
+      wrongPeer.a.close(PEER_CLOSE.done, "done");
+      await service.shutdown();
+    }
   });
 
   // Plan Phase 10: `N`, `!` and `r` on a remote agent, in the dashboard's

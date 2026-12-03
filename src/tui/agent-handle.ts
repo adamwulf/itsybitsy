@@ -34,8 +34,9 @@ import {
 import {
   effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, type PermissionChangeResult,
 } from "../agent-permissions";
-import { pushFailedNotice } from "../push-failure";
+import { pushFailureNotice, pushRetryHint } from "../push-failure";
 import { repoDisplayName, type RepoEntry } from "../registry";
+import { logToWatchLog } from "../watch-log";
 import { captureTmuxOutput, sendTmuxEscape } from "../tmux-poller";
 import { NO_TMUX_OUTPUT, saveAgentSnapshot, saveSnapshotNote } from "../agent-snapshot";
 import { clampSnapshotWidth, remoteSnapshotPrefix, saveRemoteSnapshotCopy, saveRemoteSnapshotCopyNote } from "../peers/remote-snapshot";
@@ -61,7 +62,7 @@ export type RemoteRepoHeaderEntry = Extract<RemoteEntry, { kind: "remote-repo-he
 /** What the handles read from and call on the dashboard. */
 export type HandleCtx = Pick<ActionCtx,
   | "agentTree" | "remoteSelection" | "repos" | "peerService" | "dialog" | "tui"
-  | "setNotice" | "showDialog" | "closeDialog" | "executeAndRefresh"
+  | "setNotice" | "showDialog" | "closeDialog" | "executeAndRefresh" | "addError"
   | "submitRemoteMessage" | "runRemoteRowCommand" | "runRemotePermissions" | "runRemoteEsc" | "runRemoteRowChange"
   | "readRemoteReassignCandidates" | "runRemoteSnapshot" | "runRemoteSnapshotNote" | "acknowledgePeerQuestion">;
 
@@ -494,17 +495,52 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
       return checkOutput;
     },
     merge: async (keep) => {
-      const result = await mergeAgent(agent, agent.repoPath, { keep });
-      if (result.ok) {
-        const notice = keep
-          ? `${agent.id} kept running: ${result.stdout.startsWith("Nothing to merge:") ? "nothing to merge" : "merge complete"}`
-          : `Merged ${agent.id}`;
-        // A failed push after the merge (merge.pushAfterMerge) leaves the
-        // merge done, but it is an alert, not an info notice. The one-row
-        // notice drops git's `To <url>` and `hint:` lines.
-        if (result.pushFailure) showTeardownResult(ctx, pushFailedNotice(notice, result.pushFailure), result.stderr, "error");
-        else showTeardownResult(ctx, notice, result.stderr);
-      } else ctx.setNotice(`Merge failed: ${result.stderr || result.stdout}`, "error");
+      let backgroundPush: Promise<{ report: string | null; failure?: string }> | undefined;
+      let mergeFailure: string | undefined;
+      try {
+        const result = await mergeAgent(agent, agent.repoPath, {
+          keep,
+          onBackgroundPush: (push) => {
+            // Observe rejections now, then publish after the local result so
+            // even a settled push failure appears after the merge notice.
+            backgroundPush = push.catch((err: unknown) => ({
+              report: null,
+              failure: errorMessage(err) || "Unknown error",
+            }));
+          },
+        });
+        if (result.ok) {
+          const notice = keep
+            ? `${agent.id} kept running: ${result.stdout.startsWith("Nothing to merge:") ? "nothing to merge" : "merge complete"}`
+            : `Merged ${agent.id}`;
+          showTeardownResult(ctx, notice, result.stderr);
+        } else mergeFailure = result.stderr || result.stdout;
+      } catch (err) {
+        mergeFailure = errorMessage(err);
+      }
+
+      const label = `${agent.repoRegistryName}/${agent.id}`;
+      if (mergeFailure !== undefined) {
+        const notice = `Merge failed: ${mergeFailure}`;
+        ctx.setNotice(notice, "error");
+        // The branch landed, but local teardown failed. Keep that error in
+        // view even when a fast push failure replaces the header notice.
+        if (backgroundPush) ctx.addError?.(`${label} · ${notice.replace(/\s*\n\s*/g, " · ")}`);
+      }
+
+      void backgroundPush?.then(({ report, failure }) => {
+        const retry = pushRetryHint(agent.repoRegistryName);
+        const details = report ?? (failure ? `${failure}\n${retry}` : null);
+        if (details) {
+          logToWatchLog(`[merge] Automatic push after merging ${label} (${agent.repoPath}) ${failure ? "failed" : "completed"}: ${details.replace(/\s*\n\s*/g, " · ")}`);
+        }
+        if (failure) {
+          const reason = pushFailureNotice(failure).replace(/\s*\n\s*/g, " · ");
+          const notice = `Merged ${label} · push failed. ${retry} · ${reason}`;
+          ctx.setNotice(notice, "error");
+          ctx.addError?.(notice);
+        }
+      });
     },
     readSpawnCapability: () => {
       if (agent.archived) {

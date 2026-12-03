@@ -5,7 +5,8 @@ import { repoRowKey } from "./row-keys";
 import { lifecyclePast, type RemoteLifecycleOutcome, type RemoteLifecycleRequest, type RemoteRowChange } from "../peers/remote-lifecycle";
 import type { RemoteEscRequest } from "../peers/remote-esc";
 import type { RemotePermissionOutcome, RemotePermissionRequest } from "../peers/remote-permissions";
-import { pushFailedNotice } from "../push-failure";
+import { pushFailedNotice, pushRetryHint } from "../push-failure";
+import { singleLine } from "../peers/single-line";
 import { remoteLifecycleDenial, remotePermissionDenial, remoteSendDenial, remoteSnapshotDenial } from "../peers/remote-start-caller";
 import { saveRemoteSnapshotNote, takeRemoteSnapshot, type RemoteSnapshotReply } from "../peers/remote-snapshot";
 /**
@@ -986,7 +987,8 @@ export class DashboardComponent implements Component {
     return repoPath && this.watcher ? this.watcher.healthReports.get(repoPath) : undefined;
   }
   private selectedReceipt: string | undefined;
-  private pendingLifecycle = new Map<string, string>();
+  private pendingLifecycle = new Map<string | symbol, string>();
+  private readonly remotePulls = new Map<string, Promise<void>>();
   private pendingRemoteSends = new Map<string, agentActions.TransferProgress & { id: string; peerId: string; target: SendTarget; label: string; controller: AbortController; done: Promise<void> }>();
   /** The pending fan-outs with remote recipients (plan Phase 12), oldest first: one header entry each. */
   private pendingFanOuts: PendingFanOut[] = [];
@@ -2042,6 +2044,7 @@ export class DashboardComponent implements Component {
   /** A peer's request ran here; `kind` is "error" for a merge whose push then failed. */
   remoteAgentStarted(message: string, kind: "info" | "error" = "info"): void {
     this.setNotice(message, kind);
+    if (kind === "error") this.addError(singleLine(message));
     void this.watcher?.refresh();
   }
 
@@ -2294,72 +2297,94 @@ export class DashboardComponent implements Component {
     }
   }
 
-  runRemoteRowCommand(row: Extract<RemoteEntry, { kind: "remote-agent" }>, options: Pick<RemoteLifecycleRequest, "action" | "checkOnly" | "keep">): Promise<string> {
-    return this.withPendingCommand(row, {
+  async runRemoteRowCommand(row: Extract<RemoteEntry, { kind: "remote-agent" }>, options: Pick<RemoteLifecycleRequest, "action" | "checkOnly" | "keep">): Promise<string> {
+    const { output, followPush } = await this.withPendingCommand(row, {
       unavailable: "Remote lifecycle commands are unavailable",
       denial: reason => remoteLifecycleDenial(reason, options.action),
       action: options.checkOnly ? "merge-check" : options.action,
     }, async (service, { id, repo, label }) => {
-      const { output, pushFailure, warnings } = await service.runRemoteLifecycle(row.peerId, { ...options, id, repo });
-      if (!options.checkOnly) {
-        const verb = lifecyclePast[options.action];
-        if (pushFailure) {
-          // The peer merged, then its own push failed (merge.pushAfterMerge,
-          // read from its config). As for a local merge: a red notice that
-          // names the failure, and the teardown warnings, if any, in their
-          // own dialog. The output repeats the merge report in full.
-          const notice = pushFailedNotice(`${label} ${verb}`, pushFailure);
-          this.setNotice(notice, "error");
-          if (warnings) this.showDialog({ type: "cleanup-warnings", text: `${notice}\n\n${warnings}`, offset: 0 });
-        } else {
-          const notice = options.keep ? `${label}: ${output}` : `${label} ${verb}${output ? ": " + output : ""}`;
-          this.setNotice(notice, "info");
-          // A merge that landed: the peer may have pushed it, so pull it into
-          // this machine's clone. After a failed push (above) there is no
-          // pull, even when another of the peer's remotes took the merge.
-          // A closing merge's output is its teardown warnings.
-          if (options.action === "merge" && !(options.keep && output.startsWith("Nothing to merge:"))) {
-            await this.pullAfterRemoteMerge(label, repo, options.keep ? "" : output);
+      const { output, pushFailure, warnings, cleanupError, backgroundPush } = await service.runRemoteLifecycle(row.peerId, { ...options, id, repo });
+      if (options.checkOnly) return { output };
+      const done = `${label} ${lifecyclePast[options.action]}`;
+      const cleanupWarnings = warnings ?? (options.action === "merge" && !options.keep && !pushFailure && !cleanupError ? output : "");
+      const notice = cleanupError ? `${done} · cleanup failed: ${cleanupError}`
+        : pushFailure ? pushFailedNotice(done, pushFailure)
+        : options.keep ? `${label}: ${output}` : `${done}${output && !cleanupWarnings ? ": " + output : ""}`;
+      if (cleanupError) this.recordRemoteMergeError(notice);
+      else this.setNotice(notice, pushFailure ? "error" : "info");
+      if (cleanupWarnings) this.showDialog({ type: "cleanup-warnings", text: `${notice}\n\n${cleanupWarnings}`, offset: 0 });
+      if (options.action !== "merge" || pushFailure || !backgroundPush) return { output };
+      return {
+        output,
+        followPush: async () => {
+          const result = await backgroundPush;
+          if (result.status === "pushed") await this.pullAfterRemoteMerge(label, repo);
+          else if (result.status === "failed") {
+            this.recordRemoteMergeError(pushFailedNotice(done, result.failure), `${done} · push failed: ${result.failure}\n${pushRetryHint(repo, row.peerName)}`);
+          } else {
+            const unavailable = `${done} · push result unavailable`;
+            this.recordRemoteMergeError(unavailable, `${unavailable}. Check ${row.peerName} for the push result.`);
           }
-        }
-      }
-      return output;
+        },
+      };
     });
+    // A fast result can already be buffered. Release the lifecycle command
+    // before handling it, just as when the notification arrives later.
+    void followPush?.();
+    return output;
+  }
+
+  private recordRemoteMergeError(notice: string, details = notice): void {
+    const message = singleLine(details);
+    logToWatchLog(`[peers] ${message}`);
+    this.addError(message);
+    this.setNotice(notice, "error");
   }
 
   /**
-   * After a paired machine merged one of its agents (SPEC §20.4 "Remote
-   * lifecycle commands"), run `ib pull` on this machine's repo registered
+   * After a paired machine confirms a successful push, pull this machine's repo registered
    * under the same name, if there is one with a remote, so it has what that
    * machine pushed. While it runs, the notice is the short `<label> merged`,
    * as for a failed push, and the row's pending command reads
    * `pull <repo>…`: the merge's own notice (a `--keep` merge's output) would
    * push that entry past the header's cut. Then the notice is
    * `<label> merged · <report>` ({@link pullNoticeReport}), an alert when
-   * the pull failed. A closing merge's teardown `warnings` then open the
-   * cleanup-warnings dialog. watch.log gets the whole report.
+   * the pull failed. watch.log gets the whole report.
    */
-  private async pullAfterRemoteMerge(label: string, repo: string, warnings: string): Promise<void> {
-    const local = this.repos.find(entry => repoRowKey(entry.name) === repoRowKey(repo));
-    if (!local) return;
-    let result: IbCommandResult;
+  private async pullAfterRemoteMerge(label: string, repo: string): Promise<void> {
+    const key = repoRowKey(repo);
+    const previous = this.remotePulls.get(key);
+    const pending = Symbol();
+    const pull = (async () => {
+      await previous;
+      const matches = this.repos.filter(entry => repoRowKey(entry.name) === key);
+      const [local] = matches;
+      if (!local || matches.length !== 1) return;
+      let result: IbCommandResult;
+      try {
+        if (!(await repoHasRemotes(local.path))) return;
+        this.pendingLifecycle.set(pending, `pull ${local.name}…`);
+        this.setNotice(`${label} merged`, "info");
+        result = await pullRepo(local.path);
+      } catch (err) {
+        result = { ok: false, exitCode: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
+      } finally {
+        this.pendingLifecycle.delete(pending);
+      }
+      const shown = { ok: result.ok, stdout: lastCarriageReturnLine(result.stdout), stderr: lastCarriageReturnLine(result.stderr) };
+      const report = [shown.stdout, shown.stderr].filter(Boolean).join("\n");
+      logToWatchLog(`[peers] ib pull ${local.path} after ${label} merged ${result.ok ? "succeeded" : "failed"}: ${report.replace(/\s*\n\s*/g, " · ")}`);
+      const notice = `${label} merged · ${result.ok ? "" : "pull failed: "}${pullNoticeReport(shown)}`;
+      this.setNotice(notice, result.ok ? "info" : "error");
+    })();
+    // Two agents can finish pushing into the same repo. Let each pull see
+    // the result of its own push without overlapping git work in the clone.
+    this.remotePulls.set(key, pull);
     try {
-      // No remotes: nothing to pull, as for the merge's own pull (§3.4 step 0).
-      if (!(await repoHasRemotes(local.path))) return;
-      this.setNotice(`${label} merged`, "info");
-      this.pendingLifecycle.set(label, `pull ${local.name}…`);
-      this.invalidate();
-      this.tui?.requestRender();
-      result = await pullRepo(local.path);
-    } catch (err) {
-      result = { ok: false, exitCode: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
+      await pull;
+    } finally {
+      if (this.remotePulls.get(key) === pull) this.remotePulls.delete(key);
     }
-    const shown = { ok: result.ok, stdout: lastCarriageReturnLine(result.stdout), stderr: lastCarriageReturnLine(result.stderr) };
-    const report = [shown.stdout, shown.stderr].filter(Boolean).join("\n");
-    logToWatchLog(`[peers] ib pull ${local.path} after ${label} merged ${result.ok ? "succeeded" : "failed"}: ${report.replace(/\s*\n\s*/g, " · ")}`);
-    const notice = `${label} merged · ${result.ok ? "" : "pull failed: "}${pullNoticeReport(shown)}`;
-    this.setNotice(notice, result.ok ? "info" : "error");
-    if (warnings) this.showDialog({ type: "cleanup-warnings", text: `${notice}\n\n${warnings}`, offset: 0 });
   }
 
   /**

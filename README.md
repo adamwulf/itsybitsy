@@ -273,6 +273,8 @@ Press `?` in the dashboard for this list.
 | Setup | `config`, `hooks install/uninstall/status`, `hooks intercept-*` |
 | Telegram | `tgallow`, `tgdeny`, `tgsend`, `tgreact`, `tgsendfile` |
 
+`ib nickname <id> <name>` sets the nickname of an agent on this machine, with the same checks `N` runs in `ib watch`; `--clear` or `""` removes it, as an empty `N` entry does, and with no name it prints the current one.
+
 `ib state --cleanup` finds and kills orphaned tmux sessions and processes; add `--dry-run` to preview.
 
 `ib pull <repo>` fast-forwards main from each remote, or rebases it with `--rebase-merges` when it has diverged. It never forces, never rebases away commits another remote's main already has, and does nothing with uncommitted changes. A conflicted rebase is aborted; add `--interactive` to leave it in progress, with the conflicted files and next steps printed.

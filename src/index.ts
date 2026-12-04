@@ -532,9 +532,11 @@ const COMMAND_HELP: Record<string, string> = {
     "  <machine>/@<repo>      Repo coordinator on that machine",
   nickname:
     "Usage: ib nickname <agent-id> [<new-nickname> | --clear]\n" +
-    "  Set, clear, or show an agent's nickname. With no third arg, prints the\n" +
-    "  current nickname.\n" +
-    "  --clear         Remove the existing nickname",
+    "  Set, clear, or show the nickname of an agent on this machine. Setting runs\n" +
+    "  the same checks as N in ib watch. With no third arg, prints the current\n" +
+    "  nickname.\n" +
+    "  --clear         Remove the existing nickname (an empty \"\" does the same,\n" +
+    "                  as an empty N entry does)",
   retire:
     "Usage: ib retire <agent-id> [--force]\n" +
     "  For a paired machine use <machine>/<agent> or <machine>/<repo>/<agent>.\n" +
@@ -1014,6 +1016,7 @@ function printUsage(): void {
   console.log("  retire <id>         Stop and archive an agent without merging");
   console.log("  rehire <id>         Reconstruct and resume a retired agent");
   console.log("  nuke <id>           Kill and archive an agent");
+  console.log("  nickname <id> [name]  Set a local agent's nickname (--clear or \"\" clears; no name shows it)");
   console.log("  merge <id> [--keep] Merge agent's work and close it (--keep: land commits, leave it running)");
   console.log("  merge-check <id>    Check if agent is ready to merge");
   console.log("  ack [id]            Silence notices for agents you manage or spawned, or target one you coordinate");
@@ -1865,23 +1868,31 @@ export async function main() {
       break;
     }
     case "nickname": {
+      // One optional operand: none shows the nickname, `--clear` or "" clears
+      // it (as an empty `N` submission in ib watch does), anything else sets
+      // it. A second operand is refused rather than dropped, so an unquoted
+      // `ib nickname <id> my agent` cannot set "my". `--clear` with no id is
+      // a missing id, not an agent named "--clear".
       const target = args[1];
       const rest = args.slice(2);
-      const clear = rest.includes("--clear");
-      const nickname = clear ? "" : rest[0];
-      if (target && !clear && !nickname) {
+      if (!target || target === "--clear" || rest.length > 1) {
+        console.error(COMMAND_HELP.nickname);
+        process.exit(1);
+      }
+      const value = rest[0];
+      if (value === undefined) {
         const { routeReadThroughWatchdog } = await import("./read-broker");
         const brokered = await routeReadThroughWatchdog({ op: "nickname", target });
         if (brokered) await printAndExit(brokered);
       }
       const agent = await requireAgent(target, await listRepos());
-      if (!clear && !nickname) {
-        // no-arg: show current nickname
+      if (value === undefined) {
         console.log(agent.meta.nickname ?? "(no nickname set)");
         process.exit(0);
       }
       const { renameAgent } = await import("./ib-commands");
-      await printAndExit(await renameAgent(agent, clear ? null : nickname!));  // null = clear
+      // null clears: renameAgent deletes the field, never writes "".
+      await printAndExit(await renameAgent(agent, value === "--clear" || value === "" ? null : value));
       break;
     }
     case "retire": {

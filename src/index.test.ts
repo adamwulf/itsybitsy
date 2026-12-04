@@ -1435,6 +1435,47 @@ describe("nickname CLI command", () => {
     expect("nickname" in meta).toBe(false);
   });
 
+  test("an empty nickname clears it, as an empty N submission does", async () => {
+    const { agentDir } = await addAgent("agent-nick6", { nickname: "bulbasaur" });
+    const { stdout, exitCode } = await cli.run(["nickname", "agent-nick6", ""]);
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("Cleared nickname for agent-nick6");
+    const meta = await Bun.file(join(agentDir, "meta.json")).json();
+    expect("nickname" in meta).toBe(false);
+  });
+
+  // The old dispatch set "my" for the first shape and cleared for the other two.
+  test.each([[["my", "agent"]], [["foo", "--clear"]], [["--clear", "foo"]]])(
+    "a second operand (%p) is refused and the nickname is unchanged",
+    async (operands) => {
+      const { agentDir } = await addAgent("agent-nick7", { nickname: "eevee" });
+      const { stderr, exitCode } = await cli.run(["nickname", "agent-nick7", ...operands]);
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("Usage: ib nickname <agent-id>");
+      const meta = await Bun.file(join(agentDir, "meta.json")).json();
+      expect(meta.nickname).toBe("eevee");
+    },
+  );
+
+  test.each([[[]], [["--clear"]]])("a missing agent id (%p) prints the nickname usage", async (operands) => {
+    const { stderr, exitCode } = await cli.run(["nickname", ...operands]);
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("Usage: ib nickname <agent-id>");
+  });
+
+  test("an unknown agent id is refused", async () => {
+    await addAgent("agent-nick8");
+    const { stderr, exitCode } = await cli.run(["nickname", "no-such-agent", "mew"]);
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("Agent not found");
+  });
+
+  test("ib --help lists nickname", async () => {
+    const { stdout, exitCode } = await runIsolatedCli(["--help"]);
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("nickname <id> [name]");
+  });
+
   test("the agent resolves by its nickname (requireAgent)", async () => {
     await addAgent("agent-nick5", { nickname: "snorlax" });
     const result = await cli.run(["retire", "snorlax"], { actions: { retireAgent: "record" } });

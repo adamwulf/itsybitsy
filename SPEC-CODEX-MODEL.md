@@ -533,13 +533,9 @@ changing sandbox flags.
   - Spawn-time precheck *caller*: invoke `ib hooks codex-pre-tool-use --dry-run <agentId>` (and the SessionStart + Stop counterparts) before launching codex; fail the spawn cleanly if any dispatcher doesn't resolve (out-of-process fail-open mitigation; the `--dry-run` flag itself shipped in Phase 3).
 - **Gate:** `ib new-agent --model "codex:<model>" "task"` spawns a codex agent visible in `ib list` / dashboard; `C` opens it in Ghostty as a live interactive session; it performs an allow-listed action; it never prompts. The spawn-time precheck fires (verify by temporarily breaking the dispatcher in a test branch — spawn must refuse). `.gitignore` contains `.codex/`; `AGENTS.md` is generated in the worktree. Claude agents unaffected.
 
-### Phase 5 — State detection for codex (DEFERRED — runs LAST, after Phase 8)
-**Scope-ordering decision (2026-05-31):** Phase 5 is moved to LAST in the implementation order. The hook-driven half (`SessionStart`→`running`, `Stop`→`waiting`/`complete`) already landed in Phase 3 via the `writeAgentState()` calls in the codex hook handlers. What this phase still owes is the codex-specific tmux-overrides parser (`rate_limited`, `api_error`, `compacting`) — which REQUIRES live codex UI strings captured from real interactive sessions. Capturing those strings synthetically risks chasing the wrong regex; capturing them from real agents needs the manual gate from Phases 4/6/7 to have happened. So Phase 5 waits.
-- Implementation order is now: **Phase 6 → Phase 7 → Phase 8 → Phase 5**. Phases 6–8 each branch on `parseModel(meta.model).cli` and degrade gracefully for codex override-states until Phase 5 fills them in (codex agents will surface `unknown` for `rate_limited`/`api_error`/`compacting` in the interim — annoying but not broken; the deterministic `running`/`waiting`/`complete` states from Phase 3 hooks still work).
-- When Phase 5 finally runs:
-  - Branch `detectAgentStates()` on parsed cli.
-  - Add a minimal codex-specific tmux-overrides parser (`src/parse-state-codex.ts` or a codex branch in `parse-state.ts`) matching codex's actual UI strings — gathered empirically by then from real agent transcripts.
-  - **Gate:** a codex agent shows correct override states through induced conditions (synthetic rate-limit, induced api-error) in the dashboard.
+### Phase 5 — State detection for Codex
+
+Phase 3 hooks supply the stored running, waiting and complete states. The terminal parser recognizes captured retry-exhaustion and model-capacity errors (§5.6). The dashboard and watchdog preserve normal operation on credits when Codex displays its usage upsell or `weekly 0% left`. Compaction and additional API-error signatures await captured examples.
 
 ### Phase 6 — Watchdog for codex ✅ MERGED
 Status: complete on `agent/codex-agent`. Two commits:

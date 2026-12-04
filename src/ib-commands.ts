@@ -58,6 +58,7 @@ import {
   registeredQueueRepo,
   queueDirForKey,
   type OutboxMessage,
+  type OutboxLock,
   type WatchdogNotice,
 } from "./outbox";
 import { stageMessageAttachments, type StagedMessage } from "./message-attachments";
@@ -4712,15 +4713,16 @@ const DRAIN_SETTLE_GAP_MS = 250;
 export async function drainOutbox(
   agent: Agent,
   dir: string,
-  opts?: { recheckQueue?: boolean; noticeId?: string },
+  opts?: { recheckQueue?: boolean; inlineNotice?: { lock: OutboxLock; id: string; newRecord: boolean } },
 ): Promise<IbCommandResult> {
-  const lock = await acquireOutboxLock(dir, { steal: true });
+  const lock = opts?.inlineNotice?.lock ?? await acquireOutboxLock(dir, { steal: true });
   if (!lock) {
     // Could not acquire — messages stay enqueued, another drainer will get them.
     return { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
   }
 
   let firstResult: IbCommandResult | null = null;
+  let inlineResult: IbCommandResult | null = null;
   const deferred = new Set<string>();
   try {
     do {
@@ -4747,12 +4749,16 @@ export async function drainOutbox(
           deferred.add(queued.id);
           // An inline producer is still waiting for acceptance of its own
           // notice. Decline it now so it can retry only while still relevant.
-          if (queued.id === opts?.noticeId) await rewriteOutboxRemoving(dir, new Set([queued.id]));
+          if (queued.id === opts?.inlineNotice?.id) {
+            inlineResult = QUOTA_SUPPRESSED;
+            if (opts.inlineNotice.newRecord) await rewriteOutboxRemoving(dir, new Set([queued.id]));
+          }
           continue;
         }
         const result = await deliverMessage(agent, queued);
+        if (queued.id === opts?.inlineNotice?.id) inlineResult = result;
         firstResult ??= result;
-        if (!result.ok) return firstResult;
+        if (!result.ok) return inlineResult ?? (opts?.inlineNotice ? result : firstResult);
         await rewriteOutboxRemoving(dir, new Set([queued.id]));
       }
       // An inline contender may already have timed out waiting for us.
@@ -4762,9 +4768,7 @@ export async function drainOutbox(
     await releaseOutboxLock(lock);
   }
 
-  // Other, previously accepted notices stay queued for their normal drainer.
-  if (opts?.noticeId && deferred.has(opts.noticeId)) return QUOTA_SUPPRESSED;
-  return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
+  return inlineResult ?? firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
 }
 
 /**
@@ -4927,10 +4931,18 @@ export async function sendMessage(
   }
 
   let queueDir: string;
-  let noticeId: string | undefined;
+  let inlineLock: OutboxLock | null = null;
   try {
     queueDir = opts?.outboxDir ?? agentOutboxDir(agent);
     const reservedKey = opts?.outboxDir === undefined ? agent.meta.queue_key : undefined;
+    const notice = opts?.watchdogNotice;
+    const checksGemini = notice && (notice.geminiSession || notice.managerSession || metadataCliOrClaude(agent.meta.model) === "agy");
+    if (checksGemini && !await hasLiveWatchdog(agentDir)) {
+      // Claim inline delivery before publishing this attempt. Another drainer
+      // cannot accept it and then leave it waiting in a queue with no watchdog.
+      inlineLock = await acquireOutboxLock(queueDir, { steal: true, create: reservedKey === undefined, timeoutMs: 0 });
+      if (!inlineLock) return { ok: false, exitCode: 1, stdout: "", stderr: "Watchdog notice delivery is busy" };
+    }
     if (opts?.peerSend) {
       const { isDeliveryPaneLive } = await import("./tmux-poller");
       const probe = () => waitForIO(opts.peerSend!, () => isDeliveryPaneLive(tmuxSession));
@@ -4942,12 +4954,20 @@ export async function sendMessage(
       if (!live) return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' is not running` };
       await opts.peerSend.beforeEnqueue();
     }
+    const attemptId = inlineLock ? crypto.randomUUID() : undefined;
     const queued = await enqueueOutbox(queueDir, {
+      id: attemptId,
       message: outgoing, fromAgent: fromId, peerSender: opts?.peerSend?.senderKind, raw, team: opts?.team, noPassthrough,
       watchdogNotice: opts?.watchdogNotice,
     }, reservedKey, opts?.peerSend?.signal ?? opts?.queueGuard?.signal, opts?.queueGuard);
-    if (opts?.watchdogNotice) noticeId = queued.id;
+    if (inlineLock) {
+      return await drainOutbox(agent, queueDir, {
+        recheckQueue: true,
+        inlineNotice: { lock: inlineLock, id: queued.id, newRecord: queued.id === attemptId },
+      });
+    }
   } catch (err) {
+    if (inlineLock) await releaseOutboxLock(inlineLock);
     // Enqueue failed — nothing is queued. Undo any staged copies so an
     // abandoned attempt leaves no unused attachment behind (no partial copy).
     if (stagedCleanup) await stagedCleanup().catch(() => {});
@@ -4958,7 +4978,7 @@ export async function sendMessage(
 
   async function drainIfNeeded(): Promise<IbCommandResult> {
     if (await hasLiveWatchdog(agentDir)) return { ok: true, exitCode: 0, stdout, stderr: "" };
-    return drainOutbox(agent, queueDir, { recheckQueue: true, noticeId });
+    return drainOutbox(agent, queueDir, { recheckQueue: true });
   }
 
   if (opts?.peerSend) {

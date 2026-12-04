@@ -370,6 +370,8 @@ export interface OutboxLock {
 }
 
 export interface AcquireLockOpts {
+  /** Inline senders can create the queue directory only for unreserved queues. */
+  create?: boolean;
   /** Total time to keep retrying before giving up, in ms. Default 5000. */
   timeoutMs?: number;
   /** Backoff between attempts, in ms. Default 25. */
@@ -424,7 +426,7 @@ export async function acquireOutboxLock(dir: string, opts?: AcquireLockOpts): Pr
   for (;;) {
     const token = `${selfProcessStartEpochSeconds() ?? ""}:${crypto.randomUUID()}`;
     try {
-      const state = await withQueueMutation(dir, false, undefined, async parent => {
+      const state = await withQueueMutation(dir, opts?.create === true, undefined, async parent => {
         const entry = outboxLockPath(parent);
         let file: FileHandle;
         try { file = await open(entry, "wx", 0o600); }

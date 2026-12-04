@@ -7,7 +7,7 @@ import { setUserHome, resetUserHome } from "./home";
 import { saveRegistry } from "./registry";
 import { setCoordinatorHome, resetCoordinatorHome } from "./coordinator";
 import { claudeUsageFromRecord, readClaudeUsage, recordClaudeRateLimits, type ClaudeRateLimits } from "./claude-rate-limits";
-import { agentOutboxDir, enqueueOutbox, outboxLockPath, OUTBOX_FILENAME, readOutbox } from "./outbox";
+import { acquireOutboxLock, releaseOutboxLock, agentOutboxDir, enqueueOutbox, outboxLockPath, OUTBOX_FILENAME, readOutbox } from "./outbox";
 import * as fileLock from "./file-lock";
 import { resetWatchLogPath, setWatchLogPath } from "./watch-log";
 import { makeAgent, makeSpawnResult, waitFor } from "./test-utils";
@@ -1004,21 +1004,38 @@ describe("watchdog", () => {
       expect(await readOutbox(dir)).toEqual([]);
     });
 
-    test("an inline spawner notice is declined if the manager hits quota after enqueue", async () => {
+    test.each([false, true])("an inline decline preserves an already accepted duplicate (pending=%s)", async (pending) => {
       const quota = await Bun.file(import.meta.dir + "/fixtures/agy-individual-quota.txt").text();
       const manager = agent("inline-manager", "waiting");
       manager.meta.model = "agy:gemini";
       const spawner = agent("inline-spawner", "running");
       const child = agent("inline-child", "waiting", manager.id);
       child.meta.spawned_by = { agent_id: spawner.id, repo_path: spawner.repoPath };
+      const dir = agentOutboxDir(spawner);
+      if (pending) await enqueueOutbox(dir, { message: "waiting notice", fromAgent: "@watchdog", raw: false, watchdogNotice: { managerSession: manager.meta.tmux_session! } });
       let captures = 0;
       setSendSpawnRunner((args, opts) => args.includes("capture-pane") && args.includes("=tmux-inline-manager:")
         ? makeSpawnResult(0, ++captures === 2 ? quota : "") : spawnMock.runner(args, opts));
       expect(await notifySpawner(child, "waiting notice", [manager, spawner])).toBe(false);
       expect(countSendKeysWithText(spawnMock, "waiting notice")).toBe(0);
-      expect(await readOutbox(agentOutboxDir(spawner))).toEqual([]);
+      expect((await readOutbox(dir)).length).toBe(pending ? 1 : 0);
       expect(await notifySpawner(child, "waiting notice", [manager, spawner])).toBe(true);
       expect(countSendKeysWithText(spawnMock, "waiting notice")).toBe(1);
+    });
+
+    test("a busy inline recipient declines before publishing a reminder", async () => {
+      const manager = agent("busy-manager", "waiting");
+      manager.meta.model = "agy:gemini";
+      const child = agent("busy-child", "waiting", manager.id);
+      const dir = agentOutboxDir(manager);
+      const lock = await acquireOutboxLock(dir, { create: true });
+      expect(lock).not.toBeNull();
+      try {
+        expect(await notifyManager(child, "waiting notice", [manager])).toBe(false);
+        expect(await readOutbox(dir)).toEqual([]);
+      } finally {
+        await releaseOutboxLock(lock);
+      }
     });
 
     test("waiting: notifies both manager and distinct spawner", async () => {

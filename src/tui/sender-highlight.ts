@@ -4,11 +4,14 @@
  * a person scrolling back through a captured pane can see where each message
  * arrived and who sent it.
  *
- * Only a prefix where a CLI draws the start of a message is colored: at
- * column 0 after the prompt marker a CLI draws on a user turn (Claude `❯`,
- * Codex `›`, agy `>`), or after the two-space indent of a turn's later lines,
- * where a turn that joins several queued messages starts the next one. A
- * CLI's own output is drawn behind other markers (`⏺`, `•`, a diff's `+`)
+ * Only a prefix where a CLI draws the start of a message is colored, in one
+ * of three line starts:
+ *   - at column 0 after the prompt marker of a user turn (Claude `❯`, Codex
+ *     `›`, agy `>`);
+ *   - after the two-space indent of a turn's later lines, where a turn that
+ *     joins several queued messages starts the next one;
+ *   - at column 0 with no marker.
+ * A CLI's own output is drawn behind other markers (`⏺`, `•`, a diff's `+`)
  * or indented further (quotes, code, diffs), so the same words there stay
  * plain. The one exception is a reply paragraph that itself starts with the
  * prefix: CLIs draw those at the same two-space indent.

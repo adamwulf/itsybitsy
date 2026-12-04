@@ -1444,17 +1444,21 @@ describe("nickname CLI command", () => {
     expect("nickname" in meta).toBe(false);
   });
 
-  test("a second operand is refused and the nickname is unchanged", async () => {
-    const { agentDir } = await addAgent("agent-nick7", { nickname: "eevee" });
-    const { stderr, exitCode } = await cli.run(["nickname", "agent-nick7", "my", "agent"]);
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("Usage: ib nickname <agent-id>");
-    const meta = await Bun.file(join(agentDir, "meta.json")).json();
-    expect(meta.nickname).toBe("eevee");
-  });
+  // The old dispatch set "my" for the first shape and cleared for the other two.
+  test.each([[["my", "agent"]], [["foo", "--clear"]], [["--clear", "foo"]]])(
+    "a second operand (%p) is refused and the nickname is unchanged",
+    async (operands) => {
+      const { agentDir } = await addAgent("agent-nick7", { nickname: "eevee" });
+      const { stderr, exitCode } = await cli.run(["nickname", "agent-nick7", ...operands]);
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("Usage: ib nickname <agent-id>");
+      const meta = await Bun.file(join(agentDir, "meta.json")).json();
+      expect(meta.nickname).toBe("eevee");
+    },
+  );
 
-  test("a missing agent id prints the nickname usage", async () => {
-    const { stderr, exitCode } = await cli.run(["nickname"]);
+  test.each([[[]], [["--clear"]]])("a missing agent id (%p) prints the nickname usage", async (operands) => {
+    const { stderr, exitCode } = await cli.run(["nickname", ...operands]);
     expect(exitCode).toBe(1);
     expect(stderr).toContain("Usage: ib nickname <agent-id>");
   });
@@ -1467,7 +1471,7 @@ describe("nickname CLI command", () => {
   });
 
   test("ib --help lists nickname", async () => {
-    const { stdout, exitCode } = await runIsolatedCli([]);
+    const { stdout, exitCode } = await runIsolatedCli(["--help"]);
     expect(exitCode).toBe(0);
     expect(stdout).toContain("nickname <id> [name]");
   });

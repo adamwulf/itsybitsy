@@ -273,7 +273,7 @@ Press `?` in the dashboard for this list.
 | Setup | `config`, `hooks install/uninstall/status`, `hooks intercept-*` |
 | Telegram | `tgallow`, `tgdeny`, `tgsend`, `tgreact`, `tgsendfile` |
 
-`ib nickname <id> <name>` gives a local agent the nickname that `N` gives it in `ib watch`, with the same checks; `--clear` or `""` removes it, and with no name it prints the current one.
+`ib nickname <id> <name>` sets the nickname of an agent on this machine, with the same checks `N` runs in `ib watch`; `--clear` or `""` removes it, as an empty `N` entry does, and with no name it prints the current one.
 
 `ib state --cleanup` finds and kills orphaned tmux sessions and processes; add `--dry-run` to preview.
 

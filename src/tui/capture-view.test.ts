@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { CaptureView, captureBudget, noSessionPanel, openedInTerminalPanel } from "./capture-view";
 import { stripAnsi } from "../parse-state";
+import { BOLD, BRIGHT_BLUE, RESET } from "./colors";
 
 function view(raw: string | null, cli: CaptureView["cli"] = "claude"): CaptureView {
   const v = new CaptureView();
@@ -101,6 +102,15 @@ describe("body", () => {
       expect(visibleWidth(row)).toBeLessThanOrEqual(7);
     }
   });
+});
+
+test("a delivered message's [sent by ...]: prefix is colored in the pane, and the chrome slice still finds the input box", () => {
+  const v = view(["❯ [sent by user Adam]: hello", "reply", sep, "❯ draft", sep, "  ⏵⏵ status bar", ""].join("\n"));
+  const lines = v.body({ width: 40, height: 2, scrollBack: 0, trimChrome: true }).lines;
+  expect(rows(lines)).toEqual(["❯ [sent by user Adam]: hello", "reply"]);
+  expect(lines[0]).toBe(`❯ ${BOLD}${BRIGHT_BLUE}[sent by user Adam]:${RESET} hello`);
+  expect(lines[1]).toBe("reply");
+  expect(v.statusLines(40)).toEqual(["  ⏵⏵ status bar"]);
 });
 
 test("the chrome slice follows the CLI: the same capture re-slices when the CLI changes", () => {

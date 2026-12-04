@@ -9,7 +9,9 @@
  * wrap caches. `body()` draws the scroll window with its `── ↓ N lines below
  * ──` indicator; `statusLines()` reads the current CLI status from the live
  * tail. Each pane keeps its own placeholder states. A remote pane can hold
- * its requested offset until a larger capture arrives (SPEC §20.5).
+ * its requested offset until a larger capture arrives (SPEC §20.5). Each
+ * delivered message's `[sent by ...]:` prefix is colored as it is wrapped
+ * (sender-highlight.ts).
  */
 
 import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
@@ -17,6 +19,7 @@ import { isCodexBackedCli, type AgentCli } from "../agent-cli";
 import { closeOsc8 } from "../hyperlinks";
 import type { BeginningCaptureResult } from "../tmux-poller";
 import { BOLD, DIM, RED, RESET } from "./colors";
+import { highlightSenderPrefixes } from "./sender-highlight";
 import { computeChromeSlice, padLines, WordWrapCache, type ChromeSlice } from "./wrap";
 
 /**
@@ -75,7 +78,7 @@ export class CaptureView {
   /** The CLI whose input box `chromeSlice()` looks for. */
   cli: AgentCli = "claude";
   /** Keyed on (raw, width); `get` hands back the array it memoizes. */
-  private wrapCache = new WordWrapCache();
+  private wrapCache = new WordWrapCache(highlightSenderPrefixes);
   /**
    * Width-independent: chrome is detected on the UNWRAPPED logical lines,
    * since a pinned-width separator wrapped to a narrow pane becomes many

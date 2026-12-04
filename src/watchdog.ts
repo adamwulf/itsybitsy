@@ -445,11 +445,17 @@ function findAgent(agents: Agent[], id: string, repoPath: string | null): Agent 
   return undefined;
 }
 
+function noticeOptions(subject: Agent, queueGuard?: LocalQueueGuard) {
+  const geminiSession = metadataCliOrClaude(subject.meta.model) === "agy" ? subject.meta.tmux_session : undefined;
+  return { fromAgent: WATCHDOG_SENTINEL, queueGuard, watchdogNotice: { geminiSession: geminiSession || undefined } };
+}
+
 /**
  * Send a watchdog notification to the agent's manager.
  *
  * Returns `true` when the manager's notification was accepted for delivery.
- * Returns `false` if the agent has no manager, the manager cannot be found
+ * Returns `"rate_limited"` if the manager's quota screen suppresses it, or
+ * `false` if the agent has no manager, the manager cannot be found
  * in the snapshot, or delivery failed. Callers use this result when deciding
  * whether to advance the notification schedule.
  */
@@ -458,7 +464,7 @@ export async function notifyManager(
   message: string,
   allAgents: Agent[],
   queueGuard?: LocalQueueGuard,
-): Promise<boolean> {
+): Promise<boolean | "rate_limited"> {
   const managerId = agent.meta.manager;
   if (!managerId) return false;
 
@@ -466,8 +472,8 @@ export async function notifyManager(
   if (!manager) return false;
 
   try {
-    const result = await sendMessage(manager, message, { fromAgent: WATCHDOG_SENTINEL, queueGuard });
-    return result.ok;
+    const result = await sendMessage(manager, message, noticeOptions(agent, queueGuard));
+    return result.quotaSuppressed ? "rate_limited" : result.ok;
   } catch {
     return false;
   }
@@ -505,7 +511,7 @@ export async function notifySpawner(
   if (!spawner) return false;
   // A real agent ID can name both roles in the same repo.
   if (spawner.agent_id === agent.meta.manager && sameRepoPath(agent.repoPath, spawner.repo_path)) return false;
-  const sendOptions = { fromAgent: WATCHDOG_SENTINEL, queueGuard };
+  const sendOptions = noticeOptions(agent, queueGuard);
 
   // A repo coordinator in a folder named system also uses the @system sentinel.
   if (spawner.agent_id === "@system" && spawner.repo_path === null) {
@@ -765,7 +771,9 @@ async function handleWaiting(
     } else {
       const queueGuard = notificationAckGuard(() => ackSuppresses(agent, tracker, "waiting"));
       const managerNotified = await notifyManager(agent, `Your subtask ${agent.id} ${reminder}`, allAgents, queueGuard);
-      if (tracker.acked) return;
+      // Pause the shared budget while the manager is blocked. A distinct
+      // spawner cannot use up all five reminders on the manager's behalf.
+      if (tracker.acked || managerNotified === "rate_limited") return;
       const spawnerNotified = !!agent.meta.spawned_by && await notifySpawner(
         agent,
         `Agent ${spawnerChildAddress(agent, allAgents)} you spawned ${reminder}`,
@@ -823,11 +831,11 @@ async function handleUnknown(agent: Agent, tracker: AgentTracker, getAllAgents: 
     // Notify the manager when assigned, otherwise notify the spawner.
     let notified = false;
     if (agent.meta.manager) {
-      notified = await notifyManager(
+      notified = (await notifyManager(
         agent,
         `Your subtask ${agent.id} state is unknown - may need attention (reminder ${reminderNum}/${MAX_MANAGER_NOTIFICATIONS})`,
         allAgents,
-      );
+      )) === true;
     } else if (agent.meta.spawned_by) {
       notified = await notifySpawner(
         agent,
@@ -1070,12 +1078,12 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
     // Notify the manager when assigned, otherwise notify the spawner.
     let notified = false;
     if (agent.meta.manager) {
-      notified = await notifyManager(
+      notified = (await notifyManager(
         agent,
         `Your subtask ${agent.id} recently completed`,
         allAgents,
         queueGuard,
-      );
+      )) === true;
     } else if (agent.meta.spawned_by) {
       notified = await notifySpawner(
         agent,
@@ -2005,7 +2013,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   // API-key auth (issue #893), which silently disables hooks and leaves the
   // agent ungated. We log loudly + notify the manager ONCE (no kill in v1); this
   // one-shot latch keeps it from repeating every tick.
-  let agyHeartbeatWarned = false;
+  let agyHeartbeatWarning: "unchecked" | "quota_blocked" | "done" = "unchecked";
   const watchdogPidEpoch = Math.floor(Date.now() / 1000);
   const observationDetail = (value: unknown): string =>
     String(value ?? "<none>").replace(/\s+/g, " ").slice(0, 500);
@@ -2143,27 +2151,27 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
 
     // agy liveness check (D10 / §5.4). Runs before the tmux capture so it fires
     // even when the pane is a blank, hookless agy screen. One-shot per watchdog.
-    if (agentCli === "agy" && !agyHeartbeatWarned) {
+    if (agentCli === "agy" && agyHeartbeatWarning !== "done") {
       const heartbeatPath = join(agentDir, AGY_HEARTBEAT_FILENAME);
       const createdMs = (meta.created_epoch ?? 0) * 1000;
       const spawnedLongEnough = createdMs > 0 && nowFn() - createdMs >= AGY_HEARTBEAT_GRACE_MS;
       if (spawnedLongEnough && !existsSyncFn(heartbeatPath)) {
-        agyHeartbeatWarned = true;
-        await logAgent(
-          agentDir,
-          "[watchdog] agy hooks never fired — check auth mode (API-key auth disables hooks) and the agy log",
-        );
+        if (agyHeartbeatWarning === "unchecked") {
+          await logAgent(agentDir, "[watchdog] agy hooks never fired — check auth mode (API-key auth disables hooks) and the agy log");
+        }
+        agyHeartbeatWarning = "done";
         // Notify the manager once (no kill in v1). Best-effort — a delivery
         // failure must never crash the watchdog.
         try {
           const allAgents = await makeLazyAllAgents()();
           const self = findAgent(allAgents, agentId, repoPath);
           if (self) {
-            await notifyManager(
+            const notified = await notifyManager(
               self,
               `agy agent ${agentId}: hooks never fired within ${Math.round(AGY_HEARTBEAT_GRACE_MS / 1000)}s of spawn — likely API-key auth (which disables agy hooks) so this agent is UNGATED. Check the agy log and the auth mode.`,
               allAgents,
             );
+            if (notified === "rate_limited") agyHeartbeatWarning = "quota_blocked";
           }
         } catch { /* never crash the watchdog on the notify */ }
       }
@@ -2504,9 +2512,7 @@ async function loadAllAgentsForNotification(): Promise<Agent[]> {
     const { agents } = await readAllAgentsFn(repos.map(r => ({ path: r.path, name: r.name })), false);
     // Note: buildAgentTree() is NOT called here. findAgent() iterates the flat
     // array first (exact ID match) so tree structure is unnecessary for notifications.
-    // Also note: detectAgentStates() is intentionally omitted — sendMessage() sends
-    // tmux keys directly and does not check agent state, so state detection adds
-    // overhead with no benefit on the notification path.
+    // Notification quota checks use current panes at send time, independent of this cached roster.
     // Snapshot is shared by reference — handlers MUST treat it as read-only.
     allAgentsCache = { snapshot: agents, expiresAtMs: now + ALL_AGENTS_TTL_MS };
     return agents;

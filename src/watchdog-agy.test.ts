@@ -14,6 +14,7 @@ import { localAttachmentVolume } from "./peers/local-attachments";
  */
 
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
+import { makeSpawnResult } from "./test-utils";
 import { mkdtemp, mkdir, readFile, writeFile, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -310,8 +311,12 @@ describe("Phase 3 — agy heartbeat liveness", () => {
       ],
     } as any));
 
-    setSendSpawnRunner((cmd: string[]) => {
-      return { stdout: new ReadableStream(), stderr: new ReadableStream(), exited: Promise.resolve(0) } as any;
+    let blocked = true;
+    const quota = await Bun.file(import.meta.dir + "/fixtures/agy-individual-quota.txt").text();
+    setSendSpawnRunner(() => {
+      const screen = blocked ? quota : "";
+      blocked = false;
+      return makeSpawnResult(0, screen);
     });
 
     await runForTicks(3, { heartbeatExists: false });

@@ -58,6 +58,7 @@ import {
   registeredQueueRepo,
   queueDirForKey,
   type OutboxMessage,
+  type WatchdogNotice,
 } from "./outbox";
 import { stageMessageAttachments, type StagedMessage } from "./message-attachments";
 import {
@@ -4451,11 +4452,18 @@ async function visiblePaneMatches(tmuxSession: string, matches: (screen: string)
   }
 }
 
-async function suppressWatchdogNotice(agent: Agent, fromAgent: string | undefined): Promise<boolean> {
-  const session = agent.meta.tmux_session;
-  return fromAgent === WATCHDOG_SENTINEL && metadataCliOrClaude(agent.meta.model) === "agy"
-    && !!session && isValidTmuxSession(session) && await visiblePaneMatches(session, screen => !!agyQuotaScreen(screen));
+async function hasGeminiQuota(session: string | null | undefined): Promise<boolean> {
+  return !!session && isValidTmuxSession(session) && await visiblePaneMatches(session, screen => !!agyQuotaScreen(screen));
 }
+
+async function noticeHasQuota(recipient: Agent, notice: WatchdogNotice): Promise<boolean> {
+  if (metadataCliOrClaude(recipient.meta.model) === "agy" && await hasGeminiQuota(recipient.meta.tmux_session)) return true;
+  return hasGeminiQuota(notice.geminiSession);
+}
+
+const QUOTA_SUPPRESSED: IbCommandResult = {
+  ok: false, exitCode: 1, stdout: "", stderr: "Watchdog notification suppressed by Gemini quota screen", quotaSuppressed: true,
+};
 
 async function checkSendSession(agent: Agent): Promise<IbCommandResult | null> {
   const tmuxSession = agent.meta.tmux_session;
@@ -4704,7 +4712,7 @@ const DRAIN_SETTLE_GAP_MS = 250;
 export async function drainOutbox(
   agent: Agent,
   dir: string,
-  opts?: { recheckQueue?: boolean },
+  opts?: { recheckQueue?: boolean; noticeId?: string },
 ): Promise<IbCommandResult> {
   const lock = await acquireOutboxLock(dir, { steal: true });
   if (!lock) {
@@ -4713,9 +4721,10 @@ export async function drainOutbox(
   }
 
   let firstResult: IbCommandResult | null = null;
+  const deferred = new Set<string>();
   try {
     do {
-      const batch = await readOutbox(dir);
+      const batch = (await readOutbox(dir)).filter(message => !deferred.has(message.id));
       if (!batch.length) break;
       // A message's submit key would answer this startup menu and the message
       // would be lost. Leave the queue for the watchdog's next drain.
@@ -4731,10 +4740,11 @@ export async function drainOutbox(
         const settleGap = sendDelayOverrideMs ?? DRAIN_SETTLE_GAP_MS;
         if (firstResult && settleGap > 0) await Bun.sleep(settleGap);
 
-        // A limit may appear after enqueue. Drop obsolete watchdog notices
-        // individually so user and agent messages behind them still get through.
-        if (!queued.peerSender && await suppressWatchdogNotice(agent, queued.fromAgent)) {
-          await rewriteOutboxRemoving(dir, new Set([queued.id]));
+        // Keep an accepted notice durable if the child or its manager hit
+        // quota while queued. Later ordinary messages can still proceed.
+        if (queued.watchdogNotice && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL
+            && await noticeHasQuota(agent, queued.watchdogNotice)) {
+          deferred.add(queued.id);
           continue;
         }
         const result = await deliverMessage(agent, queued);
@@ -4749,6 +4759,9 @@ export async function drainOutbox(
     await releaseOutboxLock(lock);
   }
 
+  // Inline-only recipients have no watchdog to retry this notice. Let its
+  // producer retry the same (deduplicated) record on the next eligible tick.
+  if (opts?.noticeId && deferred.has(opts.noticeId)) return QUOTA_SUPPRESSED;
   return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
 }
 
@@ -4816,6 +4829,7 @@ export async function sendMessage(
     outboxDir?: string;
     peerSend?: PeerEnqueueOptions;
     queueGuard?: import("./outbox").LocalQueueGuard;
+    watchdogNotice?: WatchdogNotice;
     team?: string;
     noPassthrough?: boolean;
     /**
@@ -4851,9 +4865,10 @@ export async function sendMessage(
   // Resolve sender at ENQUEUE time (depends on the sender process's cwd).
   const fromId = opts?.peerSend ? opts.fromAgent ?? "" : resolveSenderId(agent.repoPath, opts);
   const raw = opts?.raw === true;
-  if (!opts?.peerSend && await suppressWatchdogNotice(agent, fromId)) {
+  if (opts?.watchdogNotice && !opts.peerSend && fromId === WATCHDOG_SENTINEL
+      && await noticeHasQuota(agent, opts.watchdogNotice)) {
     // No enqueue, so a child's watchdog can retry the same reminder after recovery.
-    return { ok: false, exitCode: 1, stdout: "", stderr: "Watchdog notification suppressed by Gemini quota screen", quotaSuppressed: true };
+    return QUOTA_SUPPRESSED;
   }
 
   // ---- Send-time attachment staging (dashboard opt-in only) ----------------
@@ -4910,6 +4925,7 @@ export async function sendMessage(
   }
 
   let queueDir: string;
+  let noticeId: string | undefined;
   try {
     queueDir = opts?.outboxDir ?? agentOutboxDir(agent);
     const reservedKey = opts?.outboxDir === undefined ? agent.meta.queue_key : undefined;
@@ -4924,9 +4940,11 @@ export async function sendMessage(
       if (!live) return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' is not running` };
       await opts.peerSend.beforeEnqueue();
     }
-    await enqueueOutbox(queueDir, {
+    const queued = await enqueueOutbox(queueDir, {
       message: outgoing, fromAgent: fromId, peerSender: opts?.peerSend?.senderKind, raw, team: opts?.team, noPassthrough,
+      watchdogNotice: opts?.watchdogNotice,
     }, reservedKey, opts?.peerSend?.signal ?? opts?.queueGuard?.signal, opts?.queueGuard);
+    if (opts?.watchdogNotice) noticeId = queued.id;
   } catch (err) {
     // Enqueue failed — nothing is queued. Undo any staged copies so an
     // abandoned attempt leaves no unused attachment behind (no partial copy).
@@ -4938,7 +4956,7 @@ export async function sendMessage(
 
   async function drainIfNeeded(): Promise<IbCommandResult> {
     if (await hasLiveWatchdog(agentDir)) return { ok: true, exitCode: 0, stdout, stderr: "" };
-    return drainOutbox(agent, queueDir, { recheckQueue: true });
+    return drainOutbox(agent, queueDir, { recheckQueue: true, noticeId });
   }
 
   if (opts?.peerSend) {

@@ -957,39 +957,49 @@ describe("watchdog", () => {
       manager.meta.model = "agy:gemini";
       const child = agent("quota-child", resolveWatchdogState(quota, "waiting"), manager.id);
       child.meta.model = "agy:gemini";
+      const spawner = agent("quota-spawner", "running");
+      child.meta.spawned_by = { agent_id: spawner.id, repo_path: spawner.repoPath };
       expect(child.state).toBe("rate_limited");
       let recipientPane = quota;
-      setSendSpawnRunner((args, opts) => args.includes("capture-pane")
+      setSendSpawnRunner((args, opts) => args.includes("capture-pane") && args.includes("=tmux-quota-mgr:")
         ? makeSpawnResult(0, recipientPane) : spawnMock.runner(args, opts));
       setWatchdogCaptureTmux(async () => "");
       const tracker = getTracker(child.id);
-      for (let i = 0; i <= INITIAL_NOTIFY_TICKS; i++) await tick([manager, child]);
+      for (let i = 0; i <= INITIAL_NOTIFY_TICKS; i++) await tick([manager, spawner, child]);
       expect(spawnMock.calls.some(c => c.args.includes("send-keys"))).toBe(false);
       expect(tracker.waitCounter).toBe(0);
 
       child.state = resolveWatchdogState("", "waiting");
-      for (let i = 0; i <= INITIAL_NOTIFY_TICKS; i++) await tick([manager, child]);
+      for (let i = 0; i <= INITIAL_NOTIFY_TICKS; i++) await tick([manager, spawner, child]);
       expect(tracker.notifyCount).toBe(0);
       expect(spawnMock.calls.some(c => c.args.includes("send-keys"))).toBe(false);
       expect(await readOutbox(agentOutboxDir(manager))).toEqual([]);
 
       recipientPane = codex;
-      await tick([manager, child]);
-      expect(countSendKeysWithText(spawnMock, "reminder 1/5")).toBe(1);
+      await tick([manager, spawner, child]);
+      expect(countSendKeysWithText(spawnMock, "reminder 1/5")).toBe(2);
     });
 
-    test("a quota screen appearing after enqueue drops the nudge and delivers the next ordinary message", async () => {
+    test.each(["recipient", "subject"])("a queued notice waits for its %s to recover, while other messages pass", async (blocked) => {
       const quota = await Bun.file(import.meta.dir + "/fixtures/agy-individual-quota.txt").text();
       const manager = agent("quota-drain", "waiting");
       manager.meta.model = "agy:gemini";
       const dir = agentOutboxDir(manager);
-      await enqueueOutbox(dir, { message: "stale reminder", fromAgent: "@watchdog", raw: false });
+      await enqueueOutbox(dir, { message: "completion notice", fromAgent: "@watchdog", raw: false, watchdogNotice: { geminiSession: "tmux-child" } });
+      await enqueueOutbox(dir, { message: "reassigned", fromAgent: "@watchdog", raw: false });
       await enqueueOutbox(dir, { message: "manual note", fromAgent: "teammate", raw: false });
-      setSendSpawnRunner((args, opts) => args.includes("capture-pane")
-        ? makeSpawnResult(0, quota) : spawnMock.runner(args, opts));
-      await drainOutbox(manager, dir);
-      expect(countSendKeysWithText(spawnMock, "stale reminder")).toBe(0);
+      let pane = quota;
+      const target = blocked === "recipient" ? "=tmux-quota-drain:" : "=tmux-child:";
+      setSendSpawnRunner((args, opts) => args.includes("capture-pane") && args.includes(target)
+        ? makeSpawnResult(0, pane) : spawnMock.runner(args, opts));
+      await drainOutbox(manager, dir, { recheckQueue: true });
+      expect(countSendKeysWithText(spawnMock, "completion notice")).toBe(0);
+      expect(countSendKeysWithText(spawnMock, "reassigned")).toBe(1);
       expect(countSendKeysWithText(spawnMock, "manual note")).toBe(1);
+      expect((await readOutbox(dir)).map(m => m.message)).toEqual(["completion notice"]);
+      pane = "";
+      await drainOutbox(manager, dir);
+      expect(countSendKeysWithText(spawnMock, "completion notice")).toBe(1);
       expect(await readOutbox(dir)).toEqual([]);
     });
 

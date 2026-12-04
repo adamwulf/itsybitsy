@@ -210,6 +210,7 @@ export function isCodexTmuxOutput(input: string): boolean {
  */
 export function isAgyTmuxOutput(input: string): boolean {
   if (!input) return false;
+  if (agyQuotaScreen(input)) return true;
   const lines = input.split("\n");
 
   // Trust card — agy-unique and unambiguous.
@@ -345,7 +346,9 @@ export function agyQuotaScreen(input: string): ParseStateResult | null {
   if (!input.includes("Individual quota reached.")) return null;
   const lines = stripTrailingBlanks(stripAnsi(input).split("\n")).slice(-15);
   const box = findAgyInputBox(lines);
-  if (!box || !lines.slice(box.lowerIndex + 1).some(line => /^\s*\? for shortcuts\b/.test(line))) return null;
+  if (!box) return null;
+  const footer = lines.slice(box.lowerIndex + 1);
+  if (footer.some(line => /^\s*esc to cancel\b/i.test(line)) || !footer.every(isAgyStatusLine)) return null;
   const transcript = lines.slice(0, box.upperIndex).join("\n").trimEnd();
   const match = /(?:^|\n)[ \t]*⚠\s+Individual quota reached\.\s+Please\s+upgrade\s+your\s+subscription\s+to\s+increase\s+your\s+limits\.(?:\s+Resets\s+in\s+((?:\d+[hms])+)\.)?\s+Error ID: [\w-]+$/.exec(transcript);
   if (!match) return null;

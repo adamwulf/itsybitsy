@@ -58,6 +58,8 @@ import {
   registeredQueueRepo,
   queueDirForKey,
   type OutboxMessage,
+  type OutboxLock,
+  type WatchdogNotice,
 } from "./outbox";
 import { stageMessageAttachments, type StagedMessage } from "./message-attachments";
 import {
@@ -83,7 +85,7 @@ import {
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
 import { captureTmuxOutputResult, listTmuxSessions } from "./tmux-poller";
-import { claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
+import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
 import type { SpawnFn } from "./types";
@@ -189,6 +191,8 @@ export interface IbCommandResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  /** The watchdog notice was skipped because its recipient is on a quota screen. */
+  quotaSuppressed?: boolean;
   /** Teardown diagnostics also included in stderr for command-line callers. */
   cleanupWarnings?: string;
   /**
@@ -4432,12 +4436,8 @@ export async function cancelTmuxPaneModeIfActive(tmuxSession: string): Promise<b
   return (await cancel.exited) === 0;
 }
 
-/**
- * True when the pane's visible screen shows Claude Code's `/login` dialog
- * waiting for the OAuth code ({@link claudeLoginCodePrompt}). A failed capture
- * reads as false, so the message keeps its normal prefix and is still delivered.
- */
-async function paneAwaitsLoginCode(tmuxSession: string): Promise<boolean> {
+/** Check the visible pane only. An unavailable capture leaves delivery unchanged. */
+async function visiblePaneMatches(tmuxSession: string, matches: (screen: string) => boolean): Promise<boolean> {
   try {
     const capture = sendSpawnCtx.runner(
       ["tmux", "capture-pane", "-p", "-J", "-t", tmuxSessionTarget(tmuxSession)],
@@ -4447,11 +4447,24 @@ async function paneAwaitsLoginCode(tmuxSession: string): Promise<boolean> {
       new Response(capture.stdout).text(),
       new Response(capture.stderr).text(), // drain
     ]);
-    return (await capture.exited) === 0 && claudeLoginCodePrompt(screen);
+    return (await capture.exited) === 0 && matches(screen);
   } catch {
     return false;
   }
 }
+
+async function hasGeminiQuota(session: string | null | undefined): Promise<boolean> {
+  return !!session && isValidTmuxSession(session) && await visiblePaneMatches(session, screen => !!agyQuotaScreen(screen));
+}
+
+async function noticeHasQuota(recipient: Agent, notice: WatchdogNotice): Promise<boolean> {
+  if (metadataCliOrClaude(recipient.meta.model) === "agy" && await hasGeminiQuota(recipient.meta.tmux_session)) return true;
+  return await hasGeminiQuota(notice.geminiSession) || await hasGeminiQuota(notice.managerSession);
+}
+
+const QUOTA_SUPPRESSED: IbCommandResult = {
+  ok: false, exitCode: 1, stdout: "", stderr: "Watchdog notification suppressed by Gemini quota screen", quotaSuppressed: true,
+};
 
 async function checkSendSession(agent: Agent): Promise<IbCommandResult | null> {
   const tmuxSession = agent.meta.tmux_session;
@@ -4561,7 +4574,7 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
   // doesn't look like the full code"). Deliver it verbatim. Only user sends
   // qualify; an agent's or the watchdog's message keeps its prefix. The pane
   // is read only for a user send that would otherwise be prefixed.
-  const loginCode = !raw && !fromId && !userPassthrough && await paneAwaitsLoginCode(tmuxSession);
+  const loginCode = !raw && !fromId && !userPassthrough && await visiblePaneMatches(tmuxSession, claudeLoginCodePrompt);
   // A team fan-out (§16.4) carries the team name on the queued message; the
   // delivery prefix gains an ` in @<team>` clause so the recipient learns the
   // reply target by example. The stored team name is BARE (no `@`), so we add a
@@ -4688,8 +4701,8 @@ const DRAIN_SETTLE_GAP_MS = 250;
  *   - A delivered message is removed from the outbox only AFTER its Enter
  *     succeeds and it is logged (the rewrite happens after `deliverMessage`
  *     returns ok), so a crash mid-batch never redelivers an earlier message.
- *   - On delivery failure the message REMAINS in the outbox and the drain
- *     stops (it will be retried on the next tick / call). No message loss.
+ *   - Previously accepted messages remain queued on failure. An inline
+ *     status producer waiting for acceptance can retry a declined attempt.
  *
  * All drainers reclaim a stale lock only when its owner is proven dead.
  * Inline drainers also recheck for appends made while they were typing.
@@ -4700,18 +4713,20 @@ const DRAIN_SETTLE_GAP_MS = 250;
 export async function drainOutbox(
   agent: Agent,
   dir: string,
-  opts?: { recheckQueue?: boolean },
+  opts?: { recheckQueue?: boolean; inlineNotice?: { lock: OutboxLock; id: string; newRecord: boolean } },
 ): Promise<IbCommandResult> {
-  const lock = await acquireOutboxLock(dir, { steal: true });
+  const lock = opts?.inlineNotice?.lock ?? await acquireOutboxLock(dir, { steal: true });
   if (!lock) {
     // Could not acquire — messages stay enqueued, another drainer will get them.
     return { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
   }
 
   let firstResult: IbCommandResult | null = null;
+  let inlineResult: IbCommandResult | null = null;
+  const deferred = new Set<string>();
   try {
     do {
-      const batch = await readOutbox(dir);
+      const batch = (await readOutbox(dir)).filter(message => !deferred.has(message.id));
       if (!batch.length) break;
       // A message's submit key would answer this startup menu and the message
       // would be lost. Leave the queue for the watchdog's next drain.
@@ -4719,7 +4734,8 @@ export async function drainOutbox(
       if (session && isValidTmuxSession(session) && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
         const pane = await captureTmuxOutputResult(session, 0);
         if (pane.status === "error") {
-          return firstResult ?? { ok: false, exitCode: 1, stdout: "", stderr: `Cannot inspect the Codex pane for ${agent.id}: ${pane.error}` };
+          const failure = { ok: false, exitCode: 1, stdout: "", stderr: `Cannot inspect the Codex pane for ${agent.id}: ${pane.error}` };
+          return opts?.inlineNotice ? inlineResult ?? failure : firstResult ?? failure;
         }
         if (!pane.output.trim() || codexFolderTrustSelection(pane.output)) break;
       }
@@ -4727,18 +4743,38 @@ export async function drainOutbox(
         const settleGap = sendDelayOverrideMs ?? DRAIN_SETTLE_GAP_MS;
         if (firstResult && settleGap > 0) await Bun.sleep(settleGap);
 
+        // Keep an accepted notice durable if the child or its manager hit
+        // quota while queued. Later ordinary messages can still proceed.
+        if (queued.watchdogNotice && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL
+            && await noticeHasQuota(agent, queued.watchdogNotice)) {
+          deferred.add(queued.id);
+          // An inline producer is still waiting for acceptance of its own
+          // notice. Decline it now so it can retry only while still relevant.
+          if (queued.id === opts?.inlineNotice?.id) inlineResult = QUOTA_SUPPRESSED;
+          continue;
+        }
         const result = await deliverMessage(agent, queued);
+        if (queued.id === opts?.inlineNotice?.id) inlineResult = result;
         firstResult ??= result;
-        if (!result.ok) return firstResult;
+        if (!result.ok) return inlineResult ?? (opts?.inlineNotice ? result : firstResult);
         await rewriteOutboxRemoving(dir, new Set([queued.id]));
       }
       // An inline contender may already have timed out waiting for us.
       // Watchdogs have a next tick; inline-only queues need us to recheck.
     } while (opts?.recheckQueue);
   } finally {
-    await releaseOutboxLock(lock);
+    try {
+      // An earlier failed message or a startup menu can also stop this
+      // attempt before delivery. Roll back only the inline producer's append.
+      if (opts?.inlineNotice?.newRecord && !inlineResult?.ok) {
+        await rewriteOutboxRemoving(dir, new Set([opts.inlineNotice.id]));
+      }
+    } finally {
+      await releaseOutboxLock(lock);
+    }
   }
 
+  if (opts?.inlineNotice) return inlineResult ?? { ok: false, exitCode: 1, stdout: "", stderr: "Watchdog notice was not delivered" };
   return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
 }
 
@@ -4806,6 +4842,7 @@ export async function sendMessage(
     outboxDir?: string;
     peerSend?: PeerEnqueueOptions;
     queueGuard?: import("./outbox").LocalQueueGuard;
+    watchdogNotice?: WatchdogNotice;
     team?: string;
     noPassthrough?: boolean;
     /**
@@ -4841,6 +4878,11 @@ export async function sendMessage(
   // Resolve sender at ENQUEUE time (depends on the sender process's cwd).
   const fromId = opts?.peerSend ? opts.fromAgent ?? "" : resolveSenderId(agent.repoPath, opts);
   const raw = opts?.raw === true;
+  if (opts?.watchdogNotice && !opts.peerSend && fromId === WATCHDOG_SENTINEL
+      && await noticeHasQuota(agent, opts.watchdogNotice)) {
+    // No enqueue, so a child's watchdog can retry the same reminder after recovery.
+    return QUOTA_SUPPRESSED;
+  }
 
   // ---- Send-time attachment staging (dashboard opt-in only) ----------------
   // Copy any referenced local files into /tmp and rewrite the message to the
@@ -4896,9 +4938,18 @@ export async function sendMessage(
   }
 
   let queueDir: string;
+  let inlineLock: OutboxLock | null = null;
   try {
     queueDir = opts?.outboxDir ?? agentOutboxDir(agent);
     const reservedKey = opts?.outboxDir === undefined ? agent.meta.queue_key : undefined;
+    const notice = opts?.watchdogNotice;
+    const checksGemini = notice && (notice.geminiSession || notice.managerSession || metadataCliOrClaude(agent.meta.model) === "agy");
+    if (checksGemini && !await hasLiveWatchdog(agentDir)) {
+      // Claim inline delivery before publishing this attempt. Another drainer
+      // cannot accept it and then leave it waiting in a queue with no watchdog.
+      inlineLock = await acquireOutboxLock(queueDir, { steal: true, create: reservedKey === undefined, timeoutMs: 0 });
+      if (!inlineLock) return { ok: false, exitCode: 1, stdout: "", stderr: "Watchdog notice delivery is busy" };
+    }
     if (opts?.peerSend) {
       const { isDeliveryPaneLive } = await import("./tmux-poller");
       const probe = () => waitForIO(opts.peerSend!, () => isDeliveryPaneLive(tmuxSession));
@@ -4910,10 +4961,20 @@ export async function sendMessage(
       if (!live) return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' is not running` };
       await opts.peerSend.beforeEnqueue();
     }
-    await enqueueOutbox(queueDir, {
+    const attemptId = inlineLock ? crypto.randomUUID() : undefined;
+    const queued = await enqueueOutbox(queueDir, {
+      id: attemptId,
       message: outgoing, fromAgent: fromId, peerSender: opts?.peerSend?.senderKind, raw, team: opts?.team, noPassthrough,
+      watchdogNotice: opts?.watchdogNotice,
     }, reservedKey, opts?.peerSend?.signal ?? opts?.queueGuard?.signal, opts?.queueGuard);
+    if (inlineLock) {
+      return await drainOutbox(agent, queueDir, {
+        recheckQueue: true,
+        inlineNotice: { lock: inlineLock, id: queued.id, newRecord: queued.id === attemptId },
+      });
+    }
   } catch (err) {
+    if (inlineLock) await releaseOutboxLock(inlineLock);
     // Enqueue failed — nothing is queued. Undo any staged copies so an
     // abandoned attempt leaves no unused attachment behind (no partial copy).
     if (stagedCleanup) await stagedCleanup().catch(() => {});

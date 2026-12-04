@@ -86,6 +86,13 @@ export function agentOutboxDir({ id, meta }: QueueAgent): string {
   return join(getCoordinatorHome(), "agents", id);
 }
 
+export interface WatchdogNotice {
+  /** When the notice is about a Gemini child, also check that child's pane before delivery. */
+  geminiSession?: string;
+  /** A distinct spawner shares the child's reminder schedule with this manager. */
+  managerSession?: string;
+}
+
 /**
  * One queued message awaiting delivery to an agent's tmux session.
  *
@@ -106,6 +113,7 @@ export interface OutboxMessage {
   message: string;
   /** Resolved sender: real agent id, `@`-sentinel, or "" for the human user. */
   fromAgent: string;
+  watchdogNotice?: WatchdogNotice;
   /** Qualified peer labels can start with @, too. Retain their wire kind for the drainer. */
   peerSender?: "agent" | "system";
   /** Mirrors the historical `opts.raw` — suppresses the `[sent by ...]` prefix. */
@@ -196,6 +204,9 @@ export async function enqueueOutbox(
       (m) =>
         m.fromAgent === msg.fromAgent &&
         m.peerSender === msg.peerSender &&
+        !!m.watchdogNotice === !!msg.watchdogNotice &&
+        m.watchdogNotice?.geminiSession === msg.watchdogNotice?.geminiSession &&
+        m.watchdogNotice?.managerSession === msg.watchdogNotice?.managerSession &&
         m.message === msg.message &&
         m.raw === msg.raw &&
         m.team === msg.team &&
@@ -208,6 +219,7 @@ export async function enqueueOutbox(
       message: msg.message,
       fromAgent: msg.fromAgent,
       peerSender: msg.peerSender,
+      watchdogNotice: msg.watchdogNotice,
       raw: msg.raw,
       enqueuedAtMs: msg.enqueuedAtMs ?? Date.now(),
       team: msg.team,
@@ -261,6 +273,12 @@ function parseQueue(content: string) {
           id: obj.id,
           message: obj.message,
           fromAgent: obj.fromAgent,
+          watchdogNotice: obj.watchdogNotice && typeof obj.watchdogNotice === "object"
+            ? {
+              geminiSession: typeof obj.watchdogNotice.geminiSession === "string" ? obj.watchdogNotice.geminiSession : undefined,
+              managerSession: typeof obj.watchdogNotice.managerSession === "string" ? obj.watchdogNotice.managerSession : undefined,
+            }
+            : undefined,
           peerSender: obj.peerSender === "system" || obj.peerSender === "agent" ? obj.peerSender : undefined,
           raw: obj.raw,
           enqueuedAtMs: typeof obj.enqueuedAtMs === "number" ? obj.enqueuedAtMs : 0,
@@ -352,6 +370,8 @@ export interface OutboxLock {
 }
 
 export interface AcquireLockOpts {
+  /** Inline senders can create the queue directory only for unreserved queues. */
+  create?: boolean;
   /** Total time to keep retrying before giving up, in ms. Default 5000. */
   timeoutMs?: number;
   /** Backoff between attempts, in ms. Default 25. */
@@ -406,7 +426,7 @@ export async function acquireOutboxLock(dir: string, opts?: AcquireLockOpts): Pr
   for (;;) {
     const token = `${selfProcessStartEpochSeconds() ?? ""}:${crypto.randomUUID()}`;
     try {
-      const state = await withQueueMutation(dir, false, undefined, async parent => {
+      const state = await withQueueMutation(dir, opts?.create === true, undefined, async parent => {
         const entry = outboxLockPath(parent);
         let file: FileHandle;
         try { file = await open(entry, "wx", 0o600); }

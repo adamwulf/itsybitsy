@@ -950,6 +950,49 @@ describe("watchdog", () => {
       throw new Error(`tickUntil: ${what} did not happen within ${MAX_NOTIFY_WAIT_TICKS} ticks`);
     }
 
+    test("a Gemini quota stop silences child reminders until both panes clear", async () => {
+      const quota = await Bun.file(import.meta.dir + "/fixtures/agy-individual-quota.txt").text();
+      const codex = await Bun.file(import.meta.dir + "/fixtures/codex-working-weekly-zero.txt").text();
+      const manager = agent("quota-mgr", "running");
+      manager.meta.model = "agy:gemini";
+      const child = agent("quota-child", resolveWatchdogState(quota, "waiting"), manager.id);
+      child.meta.model = "agy:gemini";
+      expect(child.state).toBe("rate_limited");
+      let recipientPane = quota;
+      setSendSpawnRunner((args, opts) => args.includes("capture-pane")
+        ? makeSpawnResult(0, recipientPane) : spawnMock.runner(args, opts));
+      setWatchdogCaptureTmux(async () => "");
+      const tracker = getTracker(child.id);
+      for (let i = 0; i <= INITIAL_NOTIFY_TICKS; i++) await tick([manager, child]);
+      expect(spawnMock.calls.some(c => c.args.includes("send-keys"))).toBe(false);
+      expect(tracker.waitCounter).toBe(0);
+
+      child.state = resolveWatchdogState("", "waiting");
+      for (let i = 0; i <= INITIAL_NOTIFY_TICKS; i++) await tick([manager, child]);
+      expect(tracker.notifyCount).toBe(0);
+      expect(spawnMock.calls.some(c => c.args.includes("send-keys"))).toBe(false);
+      expect(await readOutbox(agentOutboxDir(manager))).toEqual([]);
+
+      recipientPane = codex;
+      await tick([manager, child]);
+      expect(countSendKeysWithText(spawnMock, "reminder 1/5")).toBe(1);
+    });
+
+    test("a quota screen appearing after enqueue drops the nudge and delivers the next ordinary message", async () => {
+      const quota = await Bun.file(import.meta.dir + "/fixtures/agy-individual-quota.txt").text();
+      const manager = agent("quota-drain", "waiting");
+      manager.meta.model = "agy:gemini";
+      const dir = agentOutboxDir(manager);
+      await enqueueOutbox(dir, { message: "stale reminder", fromAgent: "@watchdog", raw: false });
+      await enqueueOutbox(dir, { message: "manual note", fromAgent: "teammate", raw: false });
+      setSendSpawnRunner((args, opts) => args.includes("capture-pane")
+        ? makeSpawnResult(0, quota) : spawnMock.runner(args, opts));
+      await drainOutbox(manager, dir);
+      expect(countSendKeysWithText(spawnMock, "stale reminder")).toBe(0);
+      expect(countSendKeysWithText(spawnMock, "manual note")).toBe(1);
+      expect(await readOutbox(dir)).toEqual([]);
+    });
+
     test("waiting: notifies both manager and distinct spawner", async () => {
       setWatchdogCaptureTmux(async () => "no shells");
       const mgr = agent("mgr", "running");

@@ -251,9 +251,7 @@ export function isAgyTmuxOutput(input: string): boolean {
  *      `────` separators) → waiting (defers to the meta state the hooks write).
  *   6. Default → unknown.
  *
- * rate_limited / api_error / compacting are deliberately NOT detected here — agy's
- * strings for those aren't captured yet, so those override states stay `unknown`
- * for agy (D10).
+ * A current individual-quota warning at the idle prompt overrides transcript markers.
  */
 export function parseAgyState(input: string): ParseStateResult {
   if (!input || input.trim() === "") {
@@ -261,6 +259,8 @@ export function parseAgyState(input: string): ParseStateResult {
   }
 
   const last15 = lastNLines(input, STANDARD_WINDOW);
+  const quota = agyQuotaScreen(input);
+  if (quota) return quota;
 
   // 1. Active work. `esc to cancel` is agy's bottom-left hint while a turn runs;
   // the Braille-spinner activity line (⢀-⣿ range, U+2800–U+28FF) leads
@@ -339,6 +339,20 @@ export function findAgyInputBox(lines: string[]): { upperIndex: number; lowerInd
   return { upperIndex: prompt - 1, lowerIndex: prompt + 1 + bottom };
 }
 
+/** Gemini prints the countdown once with the error. A later turn clears the
+ * override as soon as it separates the error from the current idle input box. */
+export function agyQuotaScreen(input: string): ParseStateResult | null {
+  if (!input.includes("Individual quota reached.")) return null;
+  const lines = stripTrailingBlanks(stripAnsi(input).split("\n")).slice(-15);
+  const box = findAgyInputBox(lines);
+  if (!box || !lines.slice(box.lowerIndex + 1).some(line => /^\s*\? for shortcuts\b/.test(line))) return null;
+  const transcript = lines.slice(0, box.upperIndex).join("\n").trimEnd();
+  const match = /(?:^|\n)[ \t]*⚠\s+Individual quota reached\.\s+Please\s+upgrade\s+your\s+subscription\s+to\s+increase\s+your\s+limits\.(?:\s+Resets\s+in\s+((?:\d+[hms])+)\.)?\s+Error ID: [\w-]+$/.exec(transcript);
+  if (!match) return null;
+  const reset = match[1] ? ` (reported reset in ${match[1]})` : "";
+  return { state: "rate_limited", reason: `Gemini individual quota reached${reset}` };
+}
+
 /**
  * Detect agy's live background-task section below its input box. Captured from
  * sub-builder on 2026-09-08; see fixtures/agy-background-task.txt.
@@ -388,10 +402,9 @@ function hasAgyBarePromptBetweenSeparators(input: string): boolean {
  *   2. Queue-message footer ("tab to queue message ...") on the last non-blank line → running.
  *   3. Completion sentinel ("I HAVE COMPLETED THE GOAL") in last 15 lines (excluding quoted) → complete.
  *   4. Standalone WAITING marker in last 15 lines → waiting.
- *   5. Usage-limit message ("hit your usage limit") in last 15 lines → rate_limited.
- *   6. Idle at codex input prompt (a line starting with "›" near the tail AND a status-bar
+ *   5. Idle at codex input prompt (a line starting with "›" near the tail AND a status-bar
  *      line at the very end) → waiting.
- *   7. Default → unknown.
+ *   6. Default → unknown.
  */
 export function parseCodexState(input: string): ParseStateResult {
   if (!input || input.trim() === "") {
@@ -434,28 +447,6 @@ export function parseCodexState(input: string): ParseStateResult {
   const waitingRegex = /(^|\n)\s*WAITING\s*($|\n)/;
   if (waitingRegex.test(last15)) {
     return { state: "waiting", reason: "WAITING in last 15 lines (codex)" };
-  }
-
-  // Out-of-usage — codex renders "■ You've hit your usage limit. …" (real
-  // captured samples across tiers: "Upgrade to Pro … purchase more credits" and
-  // "Upgrade to Plus …" — both carry the stable stem "hit your usage limit").
-  // Anchor on that stem (apostrophe-agnostic; distinct from claude's
-  // "hit your limit"). Mirrors agents.ts isRateLimited.
-  //
-  // Ordered as a FALLBACK — after Working/complete/WAITING but BEFORE the
-  // idle-at-prompt block. Two reasons for this exact slot:
-  //  - It MUST beat idle-at-prompt: codex keeps its "›" input prompt + status
-  //    bar visible even while out of usage, so idle-at-prompt would otherwise
-  //    misread it as `waiting`.
-  //  - It must NOT beat a more-recent Working/complete/WAITING signal: the
-  //    usage-limit line is a scrollback transcript line (not a dismissable
-  //    modal), so a recovered agent can still have a stale copy inside the
-  //    last-15 window after it has moved on. Checking those fresher signals
-  //    first prevents a recovered/completed agent from flickering to
-  //    rate_limited. (The primary path in agents.ts guards the completed case
-  //    via its own complete fast-path before isRateLimited runs.)
-  if (last15.toLowerCase().includes("hit your usage limit")) {
-    return { state: "rate_limited", reason: "codex usage-limit message in last 15 lines" };
   }
 
   // Idle at codex input prompt — walk from the bottom to the last "›" prompt,

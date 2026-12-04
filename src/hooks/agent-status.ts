@@ -301,7 +301,7 @@ async function findAckedChildren(agentsDir: string, parentId: string, childIds: 
 
 async function readMeta(
   agentDir: string,
-): Promise<{ manager?: string; tmux_session?: string; queue_key?: string; archived?: boolean } | null> {
+): Promise<{ manager?: string; tmux_session?: string; queue_key?: string; model?: string; archived?: boolean } | null> {
   try {
     const metaPath = join(agentDir, "meta.json");
     const raw = await readFile(metaPath, "utf-8");
@@ -576,11 +576,11 @@ export async function executeResultActions(
       // historical unconditional state-write behavior of this hook.
       const recipient = buildHookAgent(agentId, repoPath, tmuxSession, meta);
       const { sendMessage } = await import("../ib-commands");
-      await sendMessage(recipient, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/" });
+      const send = await sendMessage(recipient, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/" });
       // Mark the recipient as running — the message has been delivered and the
       // agent is about to start working again. Without this, meta.state stays
       // stale ('waiting'/'complete') until the next Stop hook fires.
-      await writeAgentState(agentDir, "running");
+      if (!send.quotaSuppressed) await writeAgentState(agentDir, "running");
     }
   } else if (result.action === "notify_manager" && result.message) {
     // The manager may have acknowledged the state after processStopHook read it.
@@ -623,8 +623,8 @@ export async function executeResultActions(
           await ackSuppressed(agentDir, ack.state, ack.by);
           return true;
         });
-        await sendMessage(managerAgent, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/", queueGuard });
-        if (!queueGuard.signal.aborted) {
+        const send = await sendMessage(managerAgent, result.message, { fromAgent: WATCHDOG_SENTINEL, cwd: "/", queueGuard });
+        if (!queueGuard.signal.aborted && !send.quotaSuppressed) {
           await writeAgentState(join(agentsDir, managerId), "running");
         }
       }
@@ -645,7 +645,7 @@ function buildHookAgent(
   id: string,
   repoPath: string,
   tmuxSession: string,
-  meta: { manager?: string; queue_key?: string } | null,
+  meta: { manager?: string; queue_key?: string; model?: string } | null,
 ): import("../agents").Agent {
   return {
     id,
@@ -663,7 +663,7 @@ function buildHookAgent(
       created_epoch: 0,
       worktree: true,
       worker: false,
-      model: "",
+      model: meta?.model ?? "",
       claude_pid: "",
     } as import("../agents").AgentMeta,
     state: "running",

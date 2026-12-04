@@ -164,7 +164,7 @@ kernel boundary.
 - Background processes: a live `● [HH:MM:SS] <command> running` row in the separator-bounded task section below the latest `>` input box, followed by a recognized agy status footer, overrides stored `waiting` to derived `running`. The shared detector feeds watchdog resolution, waiting-notification suppression, transient-cache writes, and dashboard reads. It preserves stored `complete`, ignores task rows in transcript/older input boxes, and clears on the next capture after the task row disappears. The agy tmux parser also recognizes this section before WAITING/idle (after the completion sentinel). Evidence: `src/fixtures/agy-background-task.txt`, captured from `sub-builder` on 2026-09-08 with a harmless 120-second background process; trailing spaces removed.
 - `classifyAgentCli` already returns the parsed cli; the three Claude-only branches skip `agy` like codex. Add an `agy` branch: `Enter` when the pane contains `Do you trust the contents of this project?` (fallback), `0` when it contains `How's the CLI experience so far?`.
 - Liveness: `runPerAgentWatchdog` for `agy` agents checks that `agy-hook-heartbeat` appears within 60 s of spawn; if not, log loudly and notify the manager (no kill in v1).
-- `parseStateForCli` gets an `agy` branch: `esc to cancel` bottom-left or a `⣯`/`⢿`-style spinner line → running; `? for shortcuts` with a bare `>` line → idle (defers to meta state); `Do you trust the contents` → creating. `rate_limited`/`api_error` overrides stay `unknown` until strings are captured.
+- `parseStateForCli` gets an `agy` branch: `esc to cancel` bottom-left or a `⣯`/`⢿`-style spinner line → running; `? for shortcuts` with a bare `>` line → idle (defers to meta state); `Do you trust the contents` → creating. The current individual-quota screen resolves to `rate_limited` (SPEC.md §1.3). API errors still await captured examples.
 - Dashboard: model column renders `agy:<slug>` verbatim; `computeChromeSlice` anchors the agy input box on the latest `>` and its surrounding separators, guarded by a recognized agy status footer. Background-task rows and their third separator remain in the status area, outside the transcript. Without recognizable chrome, no trimming occurs.
 - `ib state`: orphan pattern for `agy --conversation <uuid>` / `agy --dangerously-skip-permissions` / disabled `agy --log-file <path>` with cwd inside a worktree.
 
@@ -193,7 +193,7 @@ Watchdog gating + two answers + heartbeat check; `parseStateForCli` agy branch w
 4. **`Stop` never fires on Linux** (issue #770). macOS verified; the tmux fallback covers idle detection.
 5. **Alt-screen capture** shows only the current screen; long transcripts are not scrollable from the dashboard for `agy` agents.
 6. **Repos that track `.agents/hooks.json` or the rules path** cannot host `agy` agents in v1 (spawn refuses).
-7. **Quota / licensing.** The account on this machine shows `Antigravity Starter Quota`; a 403 on the quota endpoint was seen once. Rate-limit strings are not captured yet.
+7. **Quota / licensing.** The account on this machine shows `Antigravity Starter Quota`; a 403 on the quota endpoint was seen once. The individual-quota warning and reset countdown were captured in `src/fixtures/agy-individual-quota.txt`.
 8. **Shared command authorization must retain CLI parity.** Claude, Codex, and
    agy all call `checkIbCommandAccess` for shell tools. Manager-only lifecycle
    commands require the appropriate relationship; internal sandbox helpers and

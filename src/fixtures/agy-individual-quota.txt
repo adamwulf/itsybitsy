@@ -1,0 +1,11 @@
+
+────────────────────────────────────────────────────────────
+> [sent by watchdog]: Your subtask tq-pkg-snapshots recently started waiting for input (reminder 5/5)
+
+⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h42m30s.
+Error ID: bb95a549-9c07-45c1-b4f4-920739282539-229
+
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+? for shortcuts    accept-edits · Gemini 4 Neon · high

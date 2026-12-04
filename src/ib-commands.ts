@@ -83,7 +83,7 @@ import {
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
 import { captureTmuxOutputResult, listTmuxSessions } from "./tmux-poller";
-import { claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
+import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
 import type { SpawnFn } from "./types";
@@ -189,6 +189,8 @@ export interface IbCommandResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  /** The watchdog notice was skipped because its recipient is on a quota screen. */
+  quotaSuppressed?: boolean;
   /** Teardown diagnostics also included in stderr for command-line callers. */
   cleanupWarnings?: string;
   /**
@@ -4432,12 +4434,8 @@ export async function cancelTmuxPaneModeIfActive(tmuxSession: string): Promise<b
   return (await cancel.exited) === 0;
 }
 
-/**
- * True when the pane's visible screen shows Claude Code's `/login` dialog
- * waiting for the OAuth code ({@link claudeLoginCodePrompt}). A failed capture
- * reads as false, so the message keeps its normal prefix and is still delivered.
- */
-async function paneAwaitsLoginCode(tmuxSession: string): Promise<boolean> {
+/** Check the visible pane only. An unavailable capture leaves delivery unchanged. */
+async function visiblePaneMatches(tmuxSession: string, matches: (screen: string) => boolean): Promise<boolean> {
   try {
     const capture = sendSpawnCtx.runner(
       ["tmux", "capture-pane", "-p", "-J", "-t", tmuxSessionTarget(tmuxSession)],
@@ -4447,10 +4445,16 @@ async function paneAwaitsLoginCode(tmuxSession: string): Promise<boolean> {
       new Response(capture.stdout).text(),
       new Response(capture.stderr).text(), // drain
     ]);
-    return (await capture.exited) === 0 && claudeLoginCodePrompt(screen);
+    return (await capture.exited) === 0 && matches(screen);
   } catch {
     return false;
   }
+}
+
+async function suppressWatchdogNotice(agent: Agent, fromAgent: string | undefined): Promise<boolean> {
+  const session = agent.meta.tmux_session;
+  return fromAgent === WATCHDOG_SENTINEL && metadataCliOrClaude(agent.meta.model) === "agy"
+    && !!session && isValidTmuxSession(session) && await visiblePaneMatches(session, screen => !!agyQuotaScreen(screen));
 }
 
 async function checkSendSession(agent: Agent): Promise<IbCommandResult | null> {
@@ -4561,7 +4565,7 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
   // doesn't look like the full code"). Deliver it verbatim. Only user sends
   // qualify; an agent's or the watchdog's message keeps its prefix. The pane
   // is read only for a user send that would otherwise be prefixed.
-  const loginCode = !raw && !fromId && !userPassthrough && await paneAwaitsLoginCode(tmuxSession);
+  const loginCode = !raw && !fromId && !userPassthrough && await visiblePaneMatches(tmuxSession, claudeLoginCodePrompt);
   // A team fan-out (§16.4) carries the team name on the queued message; the
   // delivery prefix gains an ` in @<team>` clause so the recipient learns the
   // reply target by example. The stored team name is BARE (no `@`), so we add a
@@ -4727,6 +4731,12 @@ export async function drainOutbox(
         const settleGap = sendDelayOverrideMs ?? DRAIN_SETTLE_GAP_MS;
         if (firstResult && settleGap > 0) await Bun.sleep(settleGap);
 
+        // A limit may appear after enqueue. Drop obsolete watchdog notices
+        // individually so user and agent messages behind them still get through.
+        if (!queued.peerSender && await suppressWatchdogNotice(agent, queued.fromAgent)) {
+          await rewriteOutboxRemoving(dir, new Set([queued.id]));
+          continue;
+        }
         const result = await deliverMessage(agent, queued);
         firstResult ??= result;
         if (!result.ok) return firstResult;
@@ -4841,6 +4851,10 @@ export async function sendMessage(
   // Resolve sender at ENQUEUE time (depends on the sender process's cwd).
   const fromId = opts?.peerSend ? opts.fromAgent ?? "" : resolveSenderId(agent.repoPath, opts);
   const raw = opts?.raw === true;
+  if (!opts?.peerSend && await suppressWatchdogNotice(agent, fromId)) {
+    // No enqueue, so a child's watchdog can retry the same reminder after recovery.
+    return { ok: false, exitCode: 1, stdout: "", stderr: "Watchdog notification suppressed by Gemini quota screen", quotaSuppressed: true };
+  }
 
   // ---- Send-time attachment staging (dashboard opt-in only) ----------------
   // Copy any referenced local files into /tmp and rewrite the message to the

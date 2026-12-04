@@ -1224,12 +1224,7 @@ function describeUsage(usage: UsageData): string {
  *   away after a reset, or on the backoff schedule when the reading looks clear
  */
 async function handleRateLimited(agent: Agent, tracker: AgentTracker, _getAllAgents: GetAllAgents): Promise<void> {
-  // Phase 6: codex has its own rate-limit UX (no "Esc to dismiss" dialog), and
-  // the Claude plan usage reading comes from Claude statuslines. The bypass
-  // loop's `parseState` matchers and that reading are both claude-specific; skip the handler entirely
-  // for non-claude agents. agy (SPEC-ANTIGRAVITY-CLI.md D10) is covered by the
-  // same `!== "claude"` gate — its rate-limit strings aren't captured yet, so
-  // rate_limited stays `unknown` for agy and this recovery path is a no-op.
+  // Bare Enter and usage-based recovery are specific to Claude. Gemini waits for its screen to clear.
   if (metadataCliOrClaude(agent.meta.model) !== "claude") return;
 
   const tmuxSession = agent.meta.tmux_session;

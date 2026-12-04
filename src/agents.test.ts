@@ -2280,37 +2280,19 @@ describe("isRateLimited", () => {
     });
   });
 
-  test("detects codex out-of-usage (real captured sample, wrapped across two lines)", () => {
-    // Real codex out-of-usage message — wraps in the terminal so the ■ glyph +
-    // "You've hit your usage limit" sit on line 1 and "try again at …" on line 2.
-    // The status bar still shows "5h 0% left" etc, so the message text is the
-    // only reliable signal.
-    const output = [
-      "› Improve documentation in @filename",
-      "",
-      "■ You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit",
-      "https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 4:29 AM.",
-      "",
-      "  gpt-5.5 high · Context 88% left · 5h 0% left · weekly 78% left",
-    ].join("\n");
-    expect(isRateLimited(output)).toBe(true);
+  test("Codex weekly zero and plan upsell screens allow normal delivery on credits", async () => {
+    for (const name of ["codex-working-weekly-zero.txt", "codex-snapshot-input-fail-2.txt"]) {
+      expect(isRateLimited(await Bun.file(import.meta.dir + "/fixtures/" + name).text())).toBe(false);
+    }
   });
 
-  test("codex out-of-usage — apostrophe-agnostic (curly ’ still matches)", () => {
-    // Anchor drops the apostrophe-bearing word ("you've") so a straight vs. curly
-    // apostrophe rendering can't break detection.
-    const output = "■ You’ve hit your usage limit. try again at 4:29 AM.";
-    expect(isRateLimited(output)).toBe(true);
-  });
-
-  test("codex out-of-usage — Plus tier variant (cross-tier stem)", () => {
-    // A different plan tier renders a different upsell ("Upgrade to Plus", no
-    // "purchase more credits") but keeps the stem "hit your usage limit". Locks
-    // in that the anchor is the stable cross-tier stem, not over-fit to the Pro
-    // wording of the original sample. (This variant lives in the repo fixtures:
-    // src/fixtures/codex-snapshot-input-fail-*.txt.)
-    const output = "■ You've hit your usage limit. Upgrade to Plus to continue using Codex\n(https://chatgpt.com/explore/plus), or try again at Jun 6th, 2026 6:01 PM.";
-    expect(isRateLimited(output)).toBe(true);
+  test("only the latest Gemini response at the idle input box indicates a quota stop", async () => {
+    const pane = await Bun.file(import.meta.dir + "/fixtures/agy-individual-quota.txt").text();
+    expect(isRateLimited(pane + "\n".repeat(20))).toBe(true);
+    expect(isRateLimited(pane.replace("? for shortcuts", "esc to cancel"))).toBe(false);
+    const recovered = pane.replace(/(Error ID: [^\n]+)/, "$1\n> retry\nFinished the task.");
+    expect(isRateLimited(recovered)).toBe(false);
+    expect(isRateLimited(pane.split("Error ID:")[0]!)).toBe(false);
   });
 
   test("returns false when no rate limit patterns", () => {

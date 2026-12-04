@@ -15,9 +15,13 @@ describe("senderKind", () => {
     ["user Adam", "user"],
     ["user Adam Wulf", "user"],
     ["user Adam in @crew", "user"],
+    ["user Adam [Work]", "user"],
+    ["user Adam [Work] in @crew", "user"],
     ["agent agent-b5067cab", "agent"],
     ["agent-z in @crew", "agent"],
     ["agent agent-z in @crew", "agent"],
+    // A team send drops the word "agent", and the watchdog never sends to a team.
+    ["watchdog in @crew", "agent"],
     ["watchdog", "system"],
     ["@system", "system"],
     ["@telegram", "system"],
@@ -39,13 +43,22 @@ describe("highlightSenderPrefixes", () => {
       .toBe(`> ${styled("watchdog", BRIGHT_MAGENTA)} Your subtask recently started waiting`);
   });
 
-  test("colors a prefix at the start of a line or after indentation, as in a turn that joins several messages", () => {
+  test("colors a prefix at column 0 or after the two-space indent of a turn that joins several messages", () => {
     const text = ["❯ [sent by agent a1]: first", "  [sent by watchdog]: second", "[sent by @system]: third"].join("\n");
     expect(highlightSenderPrefixes(text)).toBe([
       `❯ ${styled("agent a1", CYAN)} first`,
       `  ${styled("watchdog", BRIGHT_MAGENTA)} second`,
       `${styled("@system", BRIGHT_MAGENTA)} third`,
     ].join("\n"));
+  });
+
+  test("a non-breaking space after the marker counts as the space", () => {
+    expect(highlightSenderPrefixes("❯\u00a0[sent by user]: hi")).toBe(`❯\u00a0${styled("user", BRIGHT_BLUE)} hi`);
+  });
+
+  test("a configured user name may hold brackets: the label ends at the first ]:", () => {
+    expect(highlightSenderPrefixes("❯ [sent by user Adam [Work]]: hi [not a label]: x"))
+      .toBe(`❯ ${styled("user Adam [Work]", BRIGHT_BLUE)} hi [not a label]: x`);
   });
 
   test("team sends are colored by who spoke", () => {
@@ -58,6 +71,17 @@ describe("highlightSenderPrefixes", () => {
   test("leaves the words alone inside prose, code and diffs", () => {
     const text = [
       "⏺ The agent got [sent by user]: hello and replied.",
+      // Output markers: a Claude reply, a Codex bullet, a nested bullet.
+      "⏺ [sent by user]: is the prefix an agent quotes",
+      "• [sent by user Adam]: example from the log",
+      "  ● [sent by watchdog]: example output",
+      // Diff additions, unindented and indented.
+      "+ [sent by watchdog]: an added line",
+      "  + [sent by user]: an added line",
+      // A quote inside a reply, indented code, an indented prompt marker.
+      "  > [sent by @system]: quoted",
+      "    [sent by user]: indented code",
+      "   ❯ [sent by user]: not where a CLI draws its prompt",
       "      fullMessage = `[sent by ${label}${teamClause}]: ${message}`;",
       '+    expect(sent).toBe("[sent by user]: hi");',
       "   12 +  [sent by watchdog]: nudge",
@@ -73,7 +97,7 @@ describe("highlightSenderPrefixes", () => {
   });
 
   test("keeps the text and every line's lead exactly, blank lines included", () => {
-    const text = "\n\n   ❯ [sent by user]: a\n\n  [sent by agent x]: b\n";
+    const text = "\n\n❯ [sent by user]: a\n\n  [sent by agent x]: b\n";
     const out = highlightSenderPrefixes(text);
     expect(out).not.toBe(text);
     expect(stripAnsi(out)).toBe(text);

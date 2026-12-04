@@ -4,10 +4,14 @@
  * a person scrolling back through a captured pane can see where each message
  * arrived and who sent it.
  *
- * Only a prefix that starts a message is colored: at the start of a line,
- * after optional indentation and an optional one- or two-character prompt
- * marker, such as Claude's `❯`, Codex's `›` and agy's `>`. The same words
- * inside an agent's prose, code or a diff are left alone.
+ * Only a prefix where a CLI draws the start of a message is colored: at
+ * column 0 after the prompt marker a CLI draws on a user turn (Claude `❯`,
+ * Codex `›`, agy `>`), or after the two-space indent of a turn's later lines,
+ * where a turn that joins several queued messages starts the next one. A
+ * CLI's own output is drawn behind other markers (`⏺`, `•`, a diff's `+`)
+ * or indented further (quotes, code, diffs), so the same words there stay
+ * plain. The one exception is a reply paragraph that itself starts with the
+ * prefix: CLIs draw those at the same two-space indent.
  *
  * The capture has no other styling (keepAllowedLinks drops it), so a full
  * reset after the prefix restores nothing else. A prefix that wraps keeps its
@@ -31,25 +35,27 @@ const SENDER_COLORS: Record<SenderKind, string> = {
 };
 
 /**
- * Group 1 is the line's lead (indent and prompt marker), group 2 the label.
- * `[^\S\n]` is whitespace other than a newline, so a match never starts on an
- * earlier line.
+ * Group 1 is the line's lead (a prompt marker and its spaces, or a two-space
+ * indent), group 2 the label. The label ends at the first `]:`, so a
+ * configured `user.name` may itself hold brackets (`user Adam [Work]`).
  */
-const SENDER_PREFIX = /^([^\S\n]*(?:[^\w\s[\]]{1,2}[^\S\n]+)?)\[sent by ([^[\]\n]+)\]:/gm;
+const SENDER_PREFIX = /^((?:[❯›>][ \u00a0]+| {2})?)\[sent by ([^\n]+?)\]:/gm;
 
 /**
  * Classify a prefix label by deliverMessage's grammar: `user` or
- * `user <name>` for the person, `agent <id>` for an agent, a bare `<id>` for
- * an agent in a team send (`<id> in @<team>`), and anything else (`watchdog`,
- * `@system`, a peer's system sender) as a system sender.
+ * `user <name>` for the person and `agent <id>` for an agent. A team send
+ * (`<sender> in @<team>`) drops the word `agent`, so there a bare id is an
+ * agent, even one named `watchdog`, and only an `@` sentinel is a system
+ * sender. Outside a team, anything else (`watchdog`, `@system`, a peer's
+ * system sender) is a system sender.
  */
 export function senderKind(label: string): SenderKind {
   const team = label.match(/^(.*) in @\S+$/);
   const sender = team ? team[1]! : label;
   if (sender === "user" || sender.startsWith("user ")) return "user";
   if (sender.startsWith("agent ")) return "agent";
-  if (sender.startsWith("@") || sender === "watchdog") return "system";
-  return team ? "agent" : "system";
+  if (team) return sender.startsWith("@") ? "system" : "agent";
+  return "system";
 }
 
 /** Color each message's `[sent by <sender>]:` prefix in a capture's logical lines. */

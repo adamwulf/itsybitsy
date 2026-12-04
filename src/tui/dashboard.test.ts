@@ -7168,6 +7168,7 @@ describe("coordinator input field (Phase 49)", () => {
     ["inline", "hi", "[sent by user Adam]: hi"],
     ["s dialog", "hi", "[sent by user Adam]: hi"],
     ["inline", "/login", "/login"],
+    ["s dialog", " /login ", "/login"],
     ["s dialog", "!pwd", "!pwd"],
   ])("coordinator %s sends %s through the outbox as %s", async (input, message, delivered) => {
     const { setSystemCoordinatorHasSessionFn, resetSystemCoordinatorHasSessionFn } = await import("../index");
@@ -7196,7 +7197,11 @@ describe("coordinator input field (Phase 49)", () => {
         expect(dashboard.coordinatorInputField.getText()).toBe("");
       } else {
         dashboard.handleInput("s");
-        assertDialog(dashboard.dialog, "textarea").onSubmit(message);
+        for (const character of message) dashboard.handleInput(character);
+        dashboard.handleInput("\t"); // text → cancel
+        dashboard.handleInput("\t"); // cancel → send
+        dashboard.handleInput("\r");
+        expect(dashboard.dialog).toBeNull();
       }
 
       await dashboard.flushPendingActions();

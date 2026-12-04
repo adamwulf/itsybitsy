@@ -2,7 +2,7 @@ import { test, expect, describe } from "bun:test";
 import {
   wrapSingleLine, wrapLines, wordWrapSingleLine, wordWrapLines,
   computeChromeSlice, findCodexInputChromeLogical, findAgyInputChromeLogical, findLastTwoSeparators,
-  matchTableBlockEnd, reflowTable, truncateToWidthUpTo, widthUpTo, wordWrapLinesSteps,
+  matchTableBlockEnd, reflowTable, truncateToWidthUpTo, widthUpTo, wordWrapLinesSteps, balanceStyleRows,
 } from "./wrap";
 import { stripAnsi } from "../parse-state";
 import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
@@ -158,6 +158,30 @@ describe("wrapSingleLine", () => {
   });
 });
 
+describe("balanceStyleRows", () => {
+  const R = "\x1b[0m";
+  test("rows without an open style are unchanged", () => {
+    expect(balanceStyleRows(["plain", `\x1b[31mred${R} plain`, ""])).toEqual(["plain", `\x1b[31mred${R} plain`, ""]);
+  });
+
+  test("replays every sequence set since the last reset, in order", () => {
+    expect(balanceStyleRows(["\x1b[1mbold \x1b[31mred", "more", `end${R} after`])).toEqual([
+      `\x1b[1mbold \x1b[31mred${R}`,
+      `\x1b[1m\x1b[31mmore${R}`,
+      `\x1b[1m\x1b[31mend${R} after`,
+    ]);
+  });
+
+  test("a reset with or without a 0, or one that also sets a style, starts over", () => {
+    expect(balanceStyleRows(["\x1b[1ma\x1b[mb", "c"])).toEqual(["\x1b[1ma\x1b[mb", "c"]);
+    expect(balanceStyleRows(["\x1b[1ma\x1b[0;32mb", "c"])).toEqual([`\x1b[1ma\x1b[0;32mb${R}`, `\x1b[0;32mc${R}`]);
+  });
+
+  test("an empty row stays empty and the style carries past it", () => {
+    expect(balanceStyleRows(["\x1b[33ma", "", "b"])).toEqual([`\x1b[33ma${R}`, "", `\x1b[33mb${R}`]);
+  });
+});
+
 describe("wrapLines", () => {
   test("splits on newlines and wraps each", () => {
     const text = "short\nabcdefghij";
@@ -235,6 +259,19 @@ describe("wordWrapSingleLine", () => {
     const result = wordWrapSingleLine(line, 7);
     expect(result.length).toBe(2);
     expect(result[0]).toContain("\x1b[31m");
+  });
+
+  test("a style that wraps is reset at the end of each row and set again on the next", () => {
+    expect(wordWrapSingleLine("\x1b[1m\x1b[94mbold blue words\x1b[0m plain", 11)).toEqual([
+      "\x1b[1m\x1b[94mbold blue\x1b[0m",
+      "\x1b[1m\x1b[94mwords\x1b[0m plain",
+    ]);
+    // A word wider than the row is cut mid-style.
+    expect(wordWrapSingleLine("\x1b[36mabcdefgh\x1b[0m ij", 4)).toEqual([
+      "\x1b[36mabcd\x1b[0m",
+      "\x1b[36mefgh\x1b[0m",
+      "ij",
+    ]);
   });
 
   test("handles long path-like strings without spaces", () => {

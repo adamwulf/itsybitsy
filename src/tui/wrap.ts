@@ -13,6 +13,7 @@ import { visibleWidth, truncateToWidth } from "@mariozechner/pi-tui";
 import { stripAnsi, isCodexStatusLine, findAgyInputBox } from "../parse-state";
 import { balanceLinkRowsSteps, closeOsc8 } from "../hyperlinks";
 import { NEVER_YIELD, ROW_UNITS, runSteps, STEP_UNITS, type Steps, type WorkMeter } from "../cooperative";
+import { RESET } from "./colors";
 
 /**
  * A "separator" line is a full-width visual divider, not prose — Claude's
@@ -413,8 +414,46 @@ function* wordWrapSingleLineSteps(line: string, width: number, meter: WorkMeter)
     lineWidth += tokenW;
   }
   if (lineStr || chunks.length === 0) chunks.push(lineStr.trimEnd());
-  // Balanced per logical line, so no row can carry a link past its own line.
-  return yield* balanceLinkRowsSteps(chunks, meter);
+  // Balanced per logical line, so no row can carry a style or a link past its own line.
+  return yield* balanceLinkRowsSteps(yield* balanceStyleRowsSteps(chunks, meter), meter);
+}
+
+/** An SGR sequence (CSI parameters ending in `m`); group 1 is its parameters. */
+const SGR_SEQUENCE = /\x1b\[([0-9;:]*)m/g;
+
+/**
+ * Make each wrapped row a self-contained run of styles. A style still set at
+ * the end of a row is reset there and set again at the start of the next, so
+ * a colored span that wraps keeps its color on every row and can't spill into
+ * the column drawn to the right of the pane. An empty row is left empty.
+ */
+export function balanceStyleRows(rows: string[]): string[] {
+  return runSteps(balanceStyleRowsSteps(rows, NEVER_YIELD));
+}
+
+/** {@link balanceStyleRows} as resumable steps, reporting each row to `meter` (src/cooperative.ts). */
+export function* balanceStyleRowsSteps(rows: string[], meter: WorkMeter): Steps<string[]> {
+  // The sequences set since the last reset, replayed in order to restore them.
+  let open: string[] = [];
+  const balanced: string[] = [];
+  for (const row of rows) {
+    if (row === "") {
+      balanced.push(row);
+      continue;
+    }
+    const prefix = open.join("");
+    if (row.includes("\x1b[")) {
+      for (const match of row.matchAll(SGR_SEQUENCE)) {
+        const params = match[1]!;
+        if (params === "" || params === "0") open = [];
+        else if (params.startsWith("0;")) open = [match[0]];
+        else open.push(match[0]);
+      }
+    }
+    balanced.push(prefix + row + (open.length > 0 ? RESET : ""));
+    if (meter.spend(row.length + ROW_UNITS)) yield;
+  }
+  return balanced;
 }
 
 // ── Table reflow ──────────────────────────────────────────────────────────────
@@ -1053,9 +1092,14 @@ export function* wordWrapLinesSteps(text: string, width: number, meter: WorkMete
  * cache the wrapped form keyed on (raw identity, width). Each poll assigns a
  * fresh string to the source, so an identity check on `raw` is a correct
  * cache-invalidation key.
+ *
+ * `prepare` rewrites the raw text before it is wrapped, such as to color it,
+ * and runs only on a cache miss. The cache is still keyed on the raw text.
  */
 export class WordWrapCache {
   private cache: { raw: string; width: number; wrapped: string[] } | null = null;
+
+  constructor(private readonly prepare: (raw: string) => string = (raw) => raw) {}
 
   /**
    * Word-wrap `raw` to `width`, reusing the memoized result when neither the
@@ -1068,7 +1112,7 @@ export class WordWrapCache {
     if (cache && cache.raw === raw && cache.width === width) {
       return cache.wrapped;
     }
-    const wrapped = wordWrapLines(raw, width);
+    const wrapped = wordWrapLines(this.prepare(raw), width);
     this.cache = { raw, width, wrapped };
     return wrapped;
   }

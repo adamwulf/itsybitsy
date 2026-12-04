@@ -1023,6 +1023,17 @@ describe("watchdog", () => {
       expect(countSendKeysWithText(spawnMock, "waiting notice")).toBe(1);
     });
 
+    test("an older delivery failure rolls back only the new inline notice", async () => {
+      const manager = agent("stopped-manager", "stopped");
+      manager.meta.model = "agy:gemini";
+      const child = agent("waiting-child", "waiting", manager.id);
+      const dir = agentOutboxDir(manager);
+      await enqueueOutbox(dir, { message: "ordinary message", fromAgent: "teammate", raw: false });
+      setSendSpawnRunner((args, opts) => args.includes("has-session") ? makeSpawnResult(1) : spawnMock.runner(args, opts));
+      expect(await notifyManager(child, "waiting notice", [manager])).toBe(false);
+      expect((await readOutbox(dir)).map(m => m.message)).toEqual(["ordinary message"]);
+    });
+
     test("a busy inline recipient declines before publishing a reminder", async () => {
       const manager = agent("busy-manager", "waiting");
       manager.meta.model = "agy:gemini";

@@ -4701,8 +4701,8 @@ const DRAIN_SETTLE_GAP_MS = 250;
  *   - A delivered message is removed from the outbox only AFTER its Enter
  *     succeeds and it is logged (the rewrite happens after `deliverMessage`
  *     returns ok), so a crash mid-batch never redelivers an earlier message.
- *   - On delivery failure the message REMAINS in the outbox and the drain
- *     stops (it will be retried on the next tick / call). No message loss.
+ *   - Previously accepted messages remain queued on failure. An inline
+ *     status producer waiting for acceptance can retry a declined attempt.
  *
  * All drainers reclaim a stale lock only when its owner is proven dead.
  * Inline drainers also recheck for appends made while they were typing.
@@ -4734,7 +4734,8 @@ export async function drainOutbox(
       if (session && isValidTmuxSession(session) && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
         const pane = await captureTmuxOutputResult(session, 0);
         if (pane.status === "error") {
-          return firstResult ?? { ok: false, exitCode: 1, stdout: "", stderr: `Cannot inspect the Codex pane for ${agent.id}: ${pane.error}` };
+          const failure = { ok: false, exitCode: 1, stdout: "", stderr: `Cannot inspect the Codex pane for ${agent.id}: ${pane.error}` };
+          return opts?.inlineNotice ? inlineResult ?? failure : firstResult ?? failure;
         }
         if (!pane.output.trim() || codexFolderTrustSelection(pane.output)) break;
       }
@@ -4749,10 +4750,7 @@ export async function drainOutbox(
           deferred.add(queued.id);
           // An inline producer is still waiting for acceptance of its own
           // notice. Decline it now so it can retry only while still relevant.
-          if (queued.id === opts?.inlineNotice?.id) {
-            inlineResult = QUOTA_SUPPRESSED;
-            if (opts.inlineNotice.newRecord) await rewriteOutboxRemoving(dir, new Set([queued.id]));
-          }
+          if (queued.id === opts?.inlineNotice?.id) inlineResult = QUOTA_SUPPRESSED;
           continue;
         }
         const result = await deliverMessage(agent, queued);
@@ -4765,10 +4763,19 @@ export async function drainOutbox(
       // Watchdogs have a next tick; inline-only queues need us to recheck.
     } while (opts?.recheckQueue);
   } finally {
-    await releaseOutboxLock(lock);
+    try {
+      // An earlier failed message or a startup menu can also stop this
+      // attempt before delivery. Roll back only the inline producer's append.
+      if (opts?.inlineNotice?.newRecord && !inlineResult?.ok) {
+        await rewriteOutboxRemoving(dir, new Set([opts.inlineNotice.id]));
+      }
+    } finally {
+      await releaseOutboxLock(lock);
+    }
   }
 
-  return inlineResult ?? firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
+  if (opts?.inlineNotice) return inlineResult ?? { ok: false, exitCode: 1, stdout: "", stderr: "Watchdog notice was not delivered" };
+  return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
 }
 
 /**

@@ -544,7 +544,7 @@ Status: complete on `agent/codex-agent`. Two commits:
 
 What landed: `runPerAgentWatchdog` gates three Claude-specific behaviors (`handleRateLimited`, `handleApiError`, permission auto-accept) behind a `classifyAgentCli(meta)` helper = `parseModel(meta.model).cli`. The outbox drain, `fs.watch` coalescing, `runSessionExclusive` mutex, nudge timing, and notification routing stay CLI-agnostic. Regression tests cover the gating + ensure claude agents still hit the gated paths.
 
-What deferred to Phase 5 (the override-state codex parser is still pending — see §6 Phase 5 ordering note): codex-specific idle/nudge UI signatures and codex-specific rate-limit recovery. Codex agents currently get the deterministic running/waiting/complete states from Phase 3 hooks and degrade to `unknown` for override states — the Phase 6 gating prevents claude-only false positives from corrupting that interim state.
+Codex uses its stored running, waiting and complete states together with the terminal overrides in §5.6. An upsell or exhausted weekly plan gauge permits ordinary watchdog delivery on credits.
 
 ### Phase 7 — Resume + lifecycle ✅ MERGED
 Status: complete on `agent/codex-agent`. Five commits:

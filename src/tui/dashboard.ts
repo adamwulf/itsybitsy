@@ -1321,15 +1321,10 @@ export class DashboardComponent implements Component {
       }
       const sanitized = sanitizeTmuxInput(trimmed);
       this.executeAndRefresh(async () => {
-        // Route the inline coordinator input through sendToSystemCoordinator so
-        // it shares the coordinator-home outbox queue + per-session lock with
-        // `ib send @system`, watchdog @system notifications, and the `s`-key
-        // dialog (handleSendToCoordinator) — concurrent writes to the single
-        // ib-coordinator tmux session can no longer interleave. raw=true keeps
-        // the historical verbatim send (no `[sent by ...]` prefix); cwd:"/" so
-        // the sender isn't auto-stamped.
+        // Share the coordinator outbox and use the standard user attribution
+        // and command passthrough. An empty sender identifies the human user.
         const { sendToSystemCoordinator } = await import("../index");
-        const sendResult = await sendToSystemCoordinator(sanitized, { raw: true, cwd: "/" });
+        const sendResult = await sendToSystemCoordinator(sanitized, { fromAgent: "", cwd: "/" });
         if (sendResult.ok) this.setNotice("Sent to coordinator", "info");
         else this.setNotice("Failed to send to coordinator", "error");
       });

@@ -20,6 +20,7 @@ import {
   createTracker,
   registerStateHandler,
   notifyManager,
+  notifySpawner,
   getAllTrackers,
   resolveWatchdogState,
   INITIAL_NOTIFY_TICKS,
@@ -980,16 +981,16 @@ describe("watchdog", () => {
       expect(countSendKeysWithText(spawnMock, "reminder 1/5")).toBe(2);
     });
 
-    test.each(["recipient", "subject"])("a queued notice waits for its %s to recover, while other messages pass", async (blocked) => {
+    test.each(["recipient", "subject", "manager"] as const)("a queued notice waits for its %s to recover, while other messages pass", async (blocked) => {
       const quota = await Bun.file(import.meta.dir + "/fixtures/agy-individual-quota.txt").text();
       const manager = agent("quota-drain", "waiting");
       manager.meta.model = "agy:gemini";
       const dir = agentOutboxDir(manager);
-      await enqueueOutbox(dir, { message: "completion notice", fromAgent: "@watchdog", raw: false, watchdogNotice: { geminiSession: "tmux-child" } });
+      await enqueueOutbox(dir, { message: "completion notice", fromAgent: "@watchdog", raw: false, watchdogNotice: { geminiSession: "tmux-child", managerSession: "tmux-manager" } });
       await enqueueOutbox(dir, { message: "reassigned", fromAgent: "@watchdog", raw: false });
       await enqueueOutbox(dir, { message: "manual note", fromAgent: "teammate", raw: false });
       let pane = quota;
-      const target = blocked === "recipient" ? "=tmux-quota-drain:" : "=tmux-child:";
+      const target = { recipient: "=tmux-quota-drain:", subject: "=tmux-child:", manager: "=tmux-manager:" }[blocked];
       setSendSpawnRunner((args, opts) => args.includes("capture-pane") && args.includes(target)
         ? makeSpawnResult(0, pane) : spawnMock.runner(args, opts));
       await drainOutbox(manager, dir, { recheckQueue: true });
@@ -1001,6 +1002,23 @@ describe("watchdog", () => {
       await drainOutbox(manager, dir);
       expect(countSendKeysWithText(spawnMock, "completion notice")).toBe(1);
       expect(await readOutbox(dir)).toEqual([]);
+    });
+
+    test("an inline spawner notice is declined if the manager hits quota after enqueue", async () => {
+      const quota = await Bun.file(import.meta.dir + "/fixtures/agy-individual-quota.txt").text();
+      const manager = agent("inline-manager", "waiting");
+      manager.meta.model = "agy:gemini";
+      const spawner = agent("inline-spawner", "running");
+      const child = agent("inline-child", "waiting", manager.id);
+      child.meta.spawned_by = { agent_id: spawner.id, repo_path: spawner.repoPath };
+      let captures = 0;
+      setSendSpawnRunner((args, opts) => args.includes("capture-pane") && args.includes("=tmux-inline-manager:")
+        ? makeSpawnResult(0, ++captures === 2 ? quota : "") : spawnMock.runner(args, opts));
+      expect(await notifySpawner(child, "waiting notice", [manager, spawner])).toBe(false);
+      expect(countSendKeysWithText(spawnMock, "waiting notice")).toBe(0);
+      expect(await readOutbox(agentOutboxDir(spawner))).toEqual([]);
+      expect(await notifySpawner(child, "waiting notice", [manager, spawner])).toBe(true);
+      expect(countSendKeysWithText(spawnMock, "waiting notice")).toBe(1);
     });
 
     test("waiting: notifies both manager and distinct spawner", async () => {

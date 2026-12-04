@@ -89,6 +89,8 @@ export function agentOutboxDir({ id, meta }: QueueAgent): string {
 export interface WatchdogNotice {
   /** When the notice is about a Gemini child, also check that child's pane before delivery. */
   geminiSession?: string;
+  /** A distinct spawner shares the child's reminder schedule with this manager. */
+  managerSession?: string;
 }
 
 /**
@@ -204,6 +206,7 @@ export async function enqueueOutbox(
         m.peerSender === msg.peerSender &&
         !!m.watchdogNotice === !!msg.watchdogNotice &&
         m.watchdogNotice?.geminiSession === msg.watchdogNotice?.geminiSession &&
+        m.watchdogNotice?.managerSession === msg.watchdogNotice?.managerSession &&
         m.message === msg.message &&
         m.raw === msg.raw &&
         m.team === msg.team &&
@@ -271,7 +274,10 @@ function parseQueue(content: string) {
           message: obj.message,
           fromAgent: obj.fromAgent,
           watchdogNotice: obj.watchdogNotice && typeof obj.watchdogNotice === "object"
-            ? { geminiSession: typeof obj.watchdogNotice.geminiSession === "string" ? obj.watchdogNotice.geminiSession : undefined }
+            ? {
+              geminiSession: typeof obj.watchdogNotice.geminiSession === "string" ? obj.watchdogNotice.geminiSession : undefined,
+              managerSession: typeof obj.watchdogNotice.managerSession === "string" ? obj.watchdogNotice.managerSession : undefined,
+            }
             : undefined,
           peerSender: obj.peerSender === "system" || obj.peerSender === "agent" ? obj.peerSender : undefined,
           raw: obj.raw,

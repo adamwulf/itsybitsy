@@ -4458,7 +4458,7 @@ async function hasGeminiQuota(session: string | null | undefined): Promise<boole
 
 async function noticeHasQuota(recipient: Agent, notice: WatchdogNotice): Promise<boolean> {
   if (metadataCliOrClaude(recipient.meta.model) === "agy" && await hasGeminiQuota(recipient.meta.tmux_session)) return true;
-  return hasGeminiQuota(notice.geminiSession);
+  return await hasGeminiQuota(notice.geminiSession) || await hasGeminiQuota(notice.managerSession);
 }
 
 const QUOTA_SUPPRESSED: IbCommandResult = {
@@ -4745,6 +4745,9 @@ export async function drainOutbox(
         if (queued.watchdogNotice && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL
             && await noticeHasQuota(agent, queued.watchdogNotice)) {
           deferred.add(queued.id);
+          // An inline producer is still waiting for acceptance of its own
+          // notice. Decline it now so it can retry only while still relevant.
+          if (queued.id === opts?.noticeId) await rewriteOutboxRemoving(dir, new Set([queued.id]));
           continue;
         }
         const result = await deliverMessage(agent, queued);
@@ -4759,8 +4762,7 @@ export async function drainOutbox(
     await releaseOutboxLock(lock);
   }
 
-  // Inline-only recipients have no watchdog to retry this notice. Let its
-  // producer retry the same (deduplicated) record on the next eligible tick.
+  // Other, previously accepted notices stay queued for their normal drainer.
   if (opts?.noticeId && deferred.has(opts.noticeId)) return QUOTA_SUPPRESSED;
   return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
 }

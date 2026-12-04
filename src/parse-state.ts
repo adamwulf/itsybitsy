@@ -344,12 +344,12 @@ export function findAgyInputBox(lines: string[]): { upperIndex: number; lowerInd
  * override as soon as it separates the error from the current idle input box. */
 export function agyQuotaScreen(input: string): ParseStateResult | null {
   if (!input.includes("Individual quota reached.")) return null;
-  const lines = stripTrailingBlanks(stripAnsi(input).split("\n")).slice(-15);
+  const lines = stripTrailingBlanks(stripAnsi(input).split("\n"));
   const box = findAgyInputBox(lines);
   if (!box) return null;
-  const footer = lines.slice(box.lowerIndex + 1);
-  if (footer.some(line => /^\s*esc to cancel\b/i.test(line)) || !footer.every(isAgyStatusLine)) return null;
-  const transcript = lines.slice(0, box.upperIndex).join("\n").trimEnd();
+  if (lines.slice(-2).some(line => /^\s*esc to cancel\b/i.test(line))) return null;
+  // Task rows can extend below the input box. Measure from the reply boundary.
+  const transcript = lines.slice(Math.max(0, box.upperIndex - 12), box.upperIndex).join("\n").trimEnd();
   const match = /(?:^|\n)[ \t]*⚠\s+Individual quota reached\.\s+Please\s+upgrade\s+your\s+subscription\s+to\s+increase\s+your\s+limits\.(?:\s+Resets\s+in\s+((?:\d+[hms])+)\.)?\s+Error ID: [\w-]+$/.exec(transcript);
   if (!match) return null;
   const reset = match[1] ? ` (reported reset in ${match[1]})` : "";

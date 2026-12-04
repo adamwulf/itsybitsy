@@ -445,9 +445,12 @@ function findAgent(agents: Agent[], id: string, repoPath: string | null): Agent 
   return undefined;
 }
 
-function noticeOptions(subject: Agent, queueGuard?: LocalQueueGuard) {
-  const geminiSession = metadataCliOrClaude(subject.meta.model) === "agy" ? subject.meta.tmux_session : undefined;
-  return { fromAgent: WATCHDOG_SENTINEL, queueGuard, watchdogNotice: { geminiSession: geminiSession || undefined } };
+function geminiSession(agent?: Agent): string | undefined {
+  return agent && metadataCliOrClaude(agent.meta.model) === "agy" ? agent.meta.tmux_session || undefined : undefined;
+}
+
+function noticeOptions(subject: Agent, queueGuard?: LocalQueueGuard, manager?: Agent) {
+  return { fromAgent: WATCHDOG_SENTINEL, queueGuard, watchdogNotice: { geminiSession: geminiSession(subject), managerSession: geminiSession(manager) } };
 }
 
 /**
@@ -511,7 +514,8 @@ export async function notifySpawner(
   if (!spawner) return false;
   // A real agent ID can name both roles in the same repo.
   if (spawner.agent_id === agent.meta.manager && sameRepoPath(agent.repoPath, spawner.repo_path)) return false;
-  const sendOptions = noticeOptions(agent, queueGuard);
+  const manager = agent.meta.manager ? findAgent(allAgents, agent.meta.manager, agent.repoPath) : undefined;
+  const sendOptions = noticeOptions(agent, queueGuard, manager);
 
   // A repo coordinator in a folder named system also uses the @system sentinel.
   if (spawner.agent_id === "@system" && spawner.repo_path === null) {

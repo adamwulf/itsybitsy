@@ -266,6 +266,9 @@ describe("parseState", () => {
       expect(parseState(screen)).toEqual({ state: "rate_limited", reason: "Gemini individual quota reached (reported reset in 2h42m30s)" });
       const custom = screen.replace(/^\? for shortcuts.*$/m, "Gemini 4 Neon | Context: -%");
       expect(parseState(custom).state).toBe("rate_limited");
+      const task = await Bun.file(import.meta.dir + "/fixtures/agy-background-task.txt").text();
+      const withTask = screen.slice(0, screen.lastIndexOf("\n─", screen.lastIndexOf("\n>"))) + task.slice(task.indexOf("\n─"));
+      expect(parseState(withTask).state).toBe("rate_limited");
     });
 
     test("Codex keeps its normal state on usage credits", async () => {

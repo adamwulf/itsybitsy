@@ -7164,14 +7164,13 @@ describe("coordinator input field (Phase 49)", () => {
     expect(dashboard.coordinatorInputField.getText()).toBe("p");
   });
 
-  test("coordinator submit routes through the coordinator outbox (sendToSystemCoordinator)", async () => {
-    // The inline coordinator input field must NOT write straight to the
-    // ib-coordinator tmux session — it must go through sendToSystemCoordinator
-    // so it shares the coordinator-home outbox queue + per-session lock with
-    // `ib send @system` / watchdog notifications / the `s`-key dialog. We prove
-    // routing by isolating the coordinator home, forcing has-session true, and
-    // asserting a send-keys to IB_COORDINATOR_SESSION lands via the outbox
-    // delivery path.
+  test.each([
+    ["inline", "hi", "[sent by user Adam]: hi"],
+    ["s dialog", "hi", "[sent by user Adam]: hi"],
+    ["inline", "/login", "/login"],
+    ["s dialog", " /login ", "/login"],
+    ["s dialog", "!pwd", "!pwd"],
+  ])("coordinator %s sends %s through the outbox as %s", async (input, message, delivered) => {
     const { setSystemCoordinatorHasSessionFn, resetSystemCoordinatorHasSessionFn } = await import("../index");
     const { setCoordinatorHome, resetCoordinatorHome, IB_COORDINATOR_SESSION } = await import("../coordinator");
     const coordHome = await mkdtemp(join(tmpdir(), "dash-coord-home-"));
@@ -7186,27 +7185,31 @@ describe("coordinator input field (Phase 49)", () => {
     });
 
     try {
+      await Bun.write(join(cfgDir, "config.json"), JSON.stringify({ user: { name: "Adam" } }));
       const dashboard = setupCoordinatorDashboard();
-      tabToCoordinator(dashboard);
-      expect(dashboard.focus).toBe("coordinator");
-      dashboard.handleInput("\t"); // pane → input sub-focus
-
-      dashboard.handleInput("h");
-      dashboard.handleInput("i");
-      dashboard.handleInput("\t"); // input → send
-      dashboard.handleInput("\r");
-
-      // Input cleared after submit.
-      expect(dashboard.coordinatorInputField.getText()).toBe("");
+      if (input === "inline") {
+        tabToCoordinator(dashboard);
+        expect(dashboard.focus).toBe("coordinator");
+        dashboard.handleInput("\t"); // pane → input sub-focus
+        for (const character of message) dashboard.handleInput(character);
+        dashboard.handleInput("\t"); // input → send
+        dashboard.handleInput("\r");
+        expect(dashboard.coordinatorInputField.getText()).toBe("");
+      } else {
+        dashboard.handleInput("s");
+        for (const character of message) dashboard.handleInput(character);
+        dashboard.handleInput("\t"); // text → cancel
+        dashboard.handleInput("\t"); // cancel → send
+        dashboard.handleInput("\r");
+        expect(dashboard.dialog).toBeNull();
+      }
 
       await dashboard.flushPendingActions();
 
-      // Delivered to the coordinator session via the outbox drain (raw → no prefix).
       const literal = sendKeys.find(
         (c) => c[0] === "tmux" && c[1] === "send-keys" && c[3] === "=" + IB_COORDINATOR_SESSION + ":" && c[4] === "-l" && c[5] === "--",
       );
-      expect(literal).toBeDefined();
-      expect(literal![6]).toBe("hi");
+      expect(literal?.[6]).toBe(delivered);
       // And an Enter to the same session.
       expect(sendKeys.some((c) => c[3] === "=" + IB_COORDINATOR_SESSION + ":" && c[c.length - 1] === "Enter")).toBe(true);
     } finally {

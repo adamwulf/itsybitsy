@@ -1648,14 +1648,8 @@ function handleSendToCoordinator(ctx: ActionCtx) {
       }
       const sanitized = sanitizeTmuxInput(trimmed);
       ctx.executeAndRefresh(async () => {
-        // Route through sendToSystemCoordinator so this send shares the
-        // coordinator-home outbox queue + per-session lock with `ib send
-        // @system` and watchdog `@system` notifications — concurrent writes to
-        // the single `ib-coordinator` tmux session can no longer interleave.
-        // raw=true preserves the historical verbatim send (no `[sent by ...]`
-        // prefix). cwd:"/" so the sender isn't auto-stamped.
         const { sendToSystemCoordinator } = await import("../index");
-        const sendResult = await sendToSystemCoordinator(sanitized, { raw: true, cwd: "/" });
+        const sendResult = await sendToSystemCoordinator(sanitized, { fromAgent: "", cwd: "/" });
         if (sendResult.ok) ctx.setNotice("Sent to coordinator", "info");
         else ctx.setNotice("Failed to send to coordinator", "error");
       });

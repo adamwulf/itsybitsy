@@ -15292,7 +15292,12 @@ describe("Unified peer repos in the Agents tree", () => {
       // In the Promise.all whose .then releases the coordinator and whose .finally exits.
       const awaited = quit.slice(quit.indexOf("Promise.all(["), quit.indexOf("]).then(() => {"));
       expect(awaited).toContain("stopPulls.catch(");
-      expect(quit.slice(quit.indexOf("]).then(() => {"))).toContain("releaseSystemCoordinator(");
+      const after = quit.slice(quit.indexOf("]).then(() => {"));
+      expect(after).toContain("releaseSystemCoordinator(");
+      expect(after.slice(after.indexOf("}).finally(() => {"))).toContain("process.exit(0);");
+      // The chain's exit is the quit's only one (comments aside).
+      const code = quit.split("\n").filter((line) => !line.trim().startsWith("//")).join("\n");
+      expect(code.match(/process\.exit\(/g)).toHaveLength(1);
     });
 
     test("a pull that does not bring the base says it pulled, and to push it from the agent's machine; the errors list has it whole", async () => {

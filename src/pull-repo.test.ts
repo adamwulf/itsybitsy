@@ -418,64 +418,100 @@ describe("pullRepo", () => {
       await expectSshGone();
     }, 20_000);
 
-    test("is stopped by ib watch's quit, and no fetch starts after it", async () => {
+    test("is stopped by ib watch's quit, and no fetch starts once the quit has begun", async () => {
       const pull = pullRepo(local, false, { background: true, fetchTimeoutMs: 60_000 });
       await waitFor(async () => Bun.file(pidFile).exists(), { message: "the stalled fetch to start" });
-      const stopping = performance.now();
-      await stopBackgroundPulls();
-      expect(performance.now() - stopping).toBeLessThan(STOP_BOUND_MS);
+      const started = performance.now();
+      const stopping = stopBackgroundPulls();
+      // While the stalled fetch is still being stopped (its stand-in ssh
+      // ignores SIGTERM, so that takes the grace period), a new pull fetches nothing.
+      const before = fetches().length;
+      const during = await pullRepo(local, false, { background: true });
+      expect(during.ok).toBe(false);
+      expect(during.stdout).toContain("✗ origin: git fetch origin stopped: ib watch is quitting");
+      expect(fetches()).toHaveLength(before);
+      await stopping;
+      expect(performance.now() - started).toBeLessThan(STOP_BOUND_MS);
       const result = await pull;
       expect(result.stdout).toContain("✗ stalled: git fetch stalled stopped: ib watch is quitting");
       await expectSshGone();
-      const before = fetches().length;
-      const after = await pullRepo(local, false, { background: true });
-      expect(after.ok).toBe(false);
-      expect(after.stdout).toContain("✗ origin: git fetch origin stopped: ib watch is quitting");
-      expect(fetches()).toHaveLength(before);
     }, 20_000);
 
     // A hangup (the terminal closed) or SIGTERM exits ib watch without its quit.
-    test("gets SIGTERM from the exit backstop, which listens only while a fetch runs", async () => {
-      expect(process.listeners("exit")).not.toContain(terminateBackgroundFetchesNow);
-      const pull = pullRepo(local, false, { background: true, fetchTimeoutMs: 60_000 });
-      await waitFor(async () => Bun.file(pidFile).exists(), { message: "the stalled fetch to start" });
-      expect(process.listeners("exit")).toContain(terminateBackgroundFetchesNow);
-      const [fetch] = fetches().filter(({ cmd }) => cmd[4] === "stalled");
-      terminateBackgroundFetchesNow();
-      // git is this process's own child, so this holds in a sandbox too.
-      expect(await fetch!.proc.exited).toBe(143);
-      // The stand-in ssh ignores SIGTERM and keeps git's stderr open; the quit ends the wait.
-      await stopBackgroundPulls();
-      await pull;
-      expect(process.listeners("exit")).not.toContain(terminateBackgroundFetchesNow);
+    test("gets SIGTERM, ssh included, from the exit backstop, the first exit listener while a fetch runs", async () => {
+      // A stand-in ssh that, like ssh itself, ends on SIGTERM.
+      await Bun.write(join(root, "stalled-ssh"), `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\nexec sleep ${SSH_SLEEP_S}\n`);
+      // Registered before any fetch, as the terminal's exit drain is.
+      const earlier = () => {};
+      process.on("exit", earlier);
+      try {
+        expect(process.listeners("exit")).not.toContain(terminateBackgroundFetchesNow);
+        const pull = pullRepo(local, false, { background: true, fetchTimeoutMs: 60_000 });
+        await waitFor(async () => Bun.file(pidFile).exists(), { message: "the stalled fetch to start" });
+        expect(process.listeners("exit")[0]).toBe(terminateBackgroundFetchesNow);
+        const [fetch] = fetches().filter(({ cmd }) => cmd[4] === "stalled");
+        terminateBackgroundFetchesNow();
+        // git is this process's own child, so this holds in a sandbox too.
+        expect(await fetch!.proc.exited).toBe(143);
+        await expectSshGone();
+        // In a sandbox the ssh is out of reach and keeps git's stderr open; the quit ends the wait.
+        await stopBackgroundPulls();
+        await pull;
+        expect(process.listeners("exit")).not.toContain(terminateBackgroundFetchesNow);
+      } finally {
+        process.off("exit", earlier);
+      }
     }, 20_000);
   });
 
   // ib watch's quit lets a pull past its fetch finish, so a conflicted rebase
   // is still aborted before the dashboard exits.
-  test("ib watch's quit waits for a background pull past its fetch to finish its local steps", async () => {
-    const upstream = await commitFile(other, "a.txt", "two\n", "second");
-    await git(other, "push", "-q", "origin", "main");
-    const merges: string[][] = [];
-    const spawn = identity.spawn;
-    pullSpawnCtx.set((cmd, opts) => {
-      if (cmd[3] !== "merge") return spawn(cmd, opts);
-      // The fast-forward, held for a second, as a slow rebase would be.
-      merges.push(cmd);
-      return spawn(["sh", "-c", 'sleep 1; exec "$@"', "sh", ...cmd], opts);
+  describe("ib watch's quit and a background pull past its fetch", () => {
+    let upstream: string;
+    let gate: string;
+    let merges: number;
+    beforeEach(async () => {
+      upstream = await commitFile(other, "a.txt", "two\n", "second");
+      await git(other, "push", "-q", "origin", "main");
+      // The fast-forward, held until the gate file exists, as a slow rebase would be.
+      gate = join(root, "merge-gate");
+      merges = 0;
+      const spawn = identity.spawn;
+      pullSpawnCtx.set((cmd, opts) => {
+        if (cmd[3] !== "merge") return spawn(cmd, opts);
+        merges++;
+        return spawn(["sh", "-c", 'while [ ! -e "$0" ]; do sleep 0.05; done; exec "$@"', gate, ...cmd], opts);
+      });
     });
-    let finished = false;
-    const pull = pullRepo(local, false, { background: true }).then((result) => { finished = true; return result; });
-    try {
-      await waitFor(() => merges.length === 1, { message: "the pull to reach its merge" });
+    afterEach(() => resetBackgroundPullsStopped());
+
+    /** A background pull, held in its merge, and whether it has finished. */
+    async function heldPull() {
+      const state = { finished: false };
+      const pull = pullRepo(local, false, { background: true }).then((result) => { state.finished = true; return result; });
+      await waitFor(() => merges === 1, { message: "the pull to reach its merge" });
+      return { pull, state };
+    }
+
+    test("waits for it to finish its local steps", async () => {
+      const { pull, state } = await heldPull();
+      setTimeout(() => void Bun.write(gate, ""), 300);
       await stopBackgroundPulls();
-      expect(finished).toBe(true);
+      expect(state.finished).toBe(true);
       expect((await pull).ok).toBe(true);
       expect(await git(local, "rev-parse", "main")).toBe(upstream);
-    } finally {
-      resetBackgroundPullsStopped();
-    }
-  }, 20_000);
+    });
+
+    test("waits no longer than its limit", async () => {
+      const { pull, state } = await heldPull();
+      const started = performance.now();
+      await stopBackgroundPulls(300);
+      expect(performance.now() - started).toBeLessThan(2_000);
+      expect(state.finished).toBe(false);
+      await Bun.write(gate, "");
+      expect((await pull).ok).toBe(true);
+    });
+  });
 
   test("a URL-less remote beside a real one is skipped, not reported as failed", async () => {
     const upstream = await commitFile(other, "a.txt", "two\n", "second");

@@ -9967,24 +9967,25 @@ let backgroundFetchesStopped = false;
  * `ib watch`'s quit (Ctrl+C, `ib bounce`): stop every automatic-pull fetch
  * running now, as a timeout would, so nothing it started outlives the
  * dashboard; start no more, so a pull still queued fails at its fetch and
- * changes nothing; and wait, up to {@link PULL_FINISH_WAIT_MS}, for any pull
- * already past its fetch to finish its local steps, so a conflicted rebase
- * is still aborted before the dashboard exits.
+ * changes nothing; and wait, up to `finishWaitMs`, for any pull already past
+ * its fetch to finish its local steps, so a conflicted rebase normally gets
+ * its abort before the dashboard exits. A rebase still running when the wait
+ * ends is left as it is.
  */
-export async function stopBackgroundPulls(): Promise<void> {
+export async function stopBackgroundPulls(finishWaitMs = PULL_FINISH_WAIT_MS): Promise<void> {
   backgroundFetchesStopped = true;
   await Promise.all([...runningFetches].map(({ stop }) => stop()));
   let timer: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([
     Promise.allSettled([...runningPulls]),
-    new Promise<void>((resolve) => { timer = setTimeout(resolve, PULL_FINISH_WAIT_MS); }),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, finishWaitMs); }),
   ]);
   clearTimeout(timer);
 }
 
 /**
- * The exit backstop, a `process.on("exit")` listener while an automatic-pull
- * fetch runs: SIGTERM to each running fetch's process group. A hangup (the
+ * The exit backstop, the first `exit` listener while an automatic-pull fetch
+ * runs: SIGTERM to each running fetch's process group. A hangup (the
  * terminal closed) or a SIGTERM exits `ib watch` without the quit's
  * {@link stopBackgroundPulls}, and a detached fetch would outlive it.
  */
@@ -10013,8 +10014,8 @@ function processGroupAlive(pgid: number): boolean {
  * (`detached`), and a stop takes the whole group: SIGTERM, so git removes its
  * lock files; then, once the group is empty or {@link FETCH_STOP_GRACE_MS}
  * has passed, SIGKILL for any member still there, such as an ssh wrapper that
- * outlived git. While it runs, {@link terminateBackgroundFetchesNow} listens
- * for the process's exit. A timed-out run fails (exit 124) with `<what> timed
+ * outlived git. While it runs, {@link terminateBackgroundFetchesNow} is the
+ * first listener for the process's exit. A timed-out run fails (exit 124) with `<what> timed
  * out after <seconds> s`; a run stopped for the quit, or not started after
  * it, fails with `<what> stopped: ib watch is quitting`.
  */
@@ -10040,7 +10041,8 @@ async function runWithDeadline(spawn: SpawnFn, cmd: string[], env: NodeJS.Proces
   // The quit's stop also ends the wait below: git's pipes can stay open while a helper lingers.
   const quit = Promise.withResolvers<"quit">();
   const running = { stop: () => { quit.resolve("quit"); return kill(); }, signal };
-  if (runningFetches.size === 0) process.on("exit", terminateBackgroundFetchesNow);
+  // First among the exit listeners: the terminal's exit drain can block on a terminal that stopped reading.
+  if (runningFetches.size === 0) process.prependListener("exit", terminateBackgroundFetchesNow);
   runningFetches.add(running);
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {

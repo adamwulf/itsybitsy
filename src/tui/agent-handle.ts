@@ -43,7 +43,7 @@ import { clampSnapshotWidth, remoteSnapshotPrefix, saveRemoteSnapshotCopy, saveR
 import { openInGhostty } from "../ghostty";
 import { openRemoteTerminal } from "../peers/terminal-window";
 import { remoteTerminalDenial } from "../peers/remote-start-caller";
-import { EMPTY_DIFF, prepareDiffCopy, type AgentDiff, type AgentDiffBase } from "../peers/agent-diff";
+import { EMPTY_DIFF, MissingDiffBaseError, prepareDiffCopy, type AgentDiff, type AgentDiffBase } from "../peers/agent-diff";
 import type { ActionCtx } from "./agent-actions";
 import { reassignCandidates } from "./agent-forest";
 import { agentDisplayName } from "./agent-tree";
@@ -64,7 +64,8 @@ export type HandleCtx = Pick<ActionCtx,
   | "agentTree" | "remoteSelection" | "repos" | "peerService" | "dialog" | "tui"
   | "setNotice" | "showDialog" | "closeDialog" | "executeAndRefresh" | "addError"
   | "submitRemoteMessage" | "runRemoteRowCommand" | "runRemotePermissions" | "runRemoteEsc" | "runRemoteRowChange"
-  | "readRemoteReassignCandidates" | "runRemoteSnapshot" | "runRemoteSnapshotNote" | "acknowledgePeerQuestion">;
+  | "readRemoteReassignCandidates" | "runRemoteSnapshot" | "runRemoteSnapshotNote" | "acknowledgePeerQuestion"
+  | "pullForRemoteDiff">;
 
 /** A snapshot `S` saved, as its notice and note dialog name it (SPEC §20.4 "Remote snapshots"). */
 export interface AgentSnapshotResult {
@@ -591,6 +592,9 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
 /** A failure's reason, as a notice shows it. */
 const errorMessage = (err: unknown): string => err instanceof Error ? err.message : String(err);
 
+/** How much of a remote diff's merge base its pull notices show: enough to find the commit, short enough for the one-row header. */
+const SHORT_BASE_CHARS = 10;
+
 /** Whether `row` is still the selection, after a peer request it waited on. */
 function isRemoteRowSelected(ctx: HandleCtx, row: RemoteAgentEntry) {
   const selected = ctx.remoteSelection;
@@ -613,6 +617,12 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
    * `o` and `O`: the agent's diff for `base` from its machine, in a local
    * copy (SPEC §20.4). It throws at once without a peer service, under the
    * caller's denial and without this machine's repo of that registry name.
+   * When this machine's repo lacks the merge base, it pulls that repo and
+   * builds the copy once more from the same reply, without asking the peer
+   * again; it refuses only if the base is still missing, saying what the
+   * pull did. That refusal names the base by its first
+   * {@link SHORT_BASE_CHARS} characters and puts the reason first, so the
+   * one-row header shows them; the errors list gets the whole text.
    */
   const diffCopy = (base: AgentDiffBase): Promise<{ cwd: string; diff: AgentDiff }> => {
     const service = ctx.peerService;
@@ -621,8 +631,30 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
     const { repoRegistryName: repo, id } = row.remote;
     const local = ctx.repos.find(r => r.name.toLowerCase() === repo.toLowerCase());
     if (!local) throw new Error(`Open diff needs ${repo} on this machine`);
-    return service.fetchAgentDiff(row.peerId, repo, id, base)
-      .then(async (diff) => ({ cwd: await prepareDiffCopy(local.path, repo, row.peerName, diff), diff }));
+    const copy = async (diff: AgentDiff) => ({ cwd: await prepareDiffCopy(local.path, repo, row.peerName, diff), diff });
+    return service.fetchAgentDiff(row.peerId, repo, id, base).then(async (diff) => {
+      try {
+        return await copy(diff);
+      } catch (err) {
+        if (!(err instanceof MissingDiffBaseError)) throw err;
+        const machine = row.peerName;
+        const short = diff.base.slice(0, SHORT_BASE_CHARS);
+        const pull = await ctx.pullForRemoteDiff(local);
+        if (!pull) throw err;
+        try {
+          return await copy(diff);
+        } catch (retryErr) {
+          if (!(retryErr instanceof MissingDiffBaseError)) throw retryErr;
+          const [notice, details] = pull.ok
+            ? [`Pulled ${repo} but still missing ${short} from ${machine} — push it from ${machine}`,
+              `Pulled ${repo}, but commit ${diff.base} from ${machine} is still not in your copy — push it from ${machine} first`]
+            : [`Pull of ${repo} failed: ${pull.report} · still missing ${short} from ${machine}`,
+              `${retryErr.message} · pull failed: ${pull.report}`];
+          ctx.addError?.(details.replace(/\s*\n\s*/g, " · "));
+          throw new Error(notice);
+        }
+      }
+    });
   };
   return {
     where: "remote",

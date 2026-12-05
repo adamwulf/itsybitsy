@@ -12,6 +12,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "pat
 import { lstat, mkdir, realpath, stat } from "fs/promises";
 import { isIPv6 } from "node:net";
 import { SpawnContext } from "./types";
+import { batchGitEnv } from "./git-batch-env";
 import { readConfig } from "./config";
 import { userHome } from "./home";
 import { addRepo, checkNewRepoEntry, readRegistryStrict } from "./registry";
@@ -243,31 +244,18 @@ export async function readRepoCloneInfo(repoPath: string, cloneRoot: string): Pr
 }
 
 /**
- * The environment `git clone` runs with: a password prompt, an unknown host
- * key or a missing key fails at once instead of waiting for input nobody can
- * see. `ib watch` is unsandboxed, so the user's SSH agent comes along.
- *
- * It keeps the user's own SSH setup, following git's precedence:
- * `GIT_SSH_COMMAND` gets `-o BatchMode=yes` appended; else a
- * `core.sshCommand` becomes `GIT_SSH_COMMAND` with the option appended; else
- * a `GIT_SSH` is left alone (it may be plink, which takes no `-o`); else ssh
- * runs as `ssh -o BatchMode=yes`. `GIT_TERMINAL_PROMPT=0` is always set.
- * `core.sshCommand` is read from `/`, outside any repo, so only the user's
- * global and system config count, never a repo `ib watch` was started in.
+ * The environment `git clone` runs with: {@link batchGitEnv}, so no prompt
+ * waits for input nobody can see, with `core.sshCommand` read from `/`,
+ * outside any repo, so only the user's global and system config count,
+ * never a repo `ib watch` was started in.
  *
  * `GIT_ALLOW_PROTOCOL=ssh:https` is always set too, so no `insteadOf` rewrite
  * can take the clone to another transport or a remote helper. The cost: a
  * user's rewrite to a helper (such as `codecommit::`) does not work here.
  */
 export async function cloneEnv(base: Record<string, string | undefined> = process.env): Promise<Record<string, string | undefined>> {
-  const env = { ...base, GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "ssh:https" };
-  const batch = (ssh: string) => ({ ...env, GIT_SSH_COMMAND: `${ssh} -o BatchMode=yes` });
-  const own = base.GIT_SSH_COMMAND?.trim();
-  if (own) return batch(own);
-  const configured = (await gitConfigGet("core.sshCommand", "/", base))?.trim();
-  if (configured) return batch(configured);
-  if (base.GIT_SSH?.trim()) return env;
-  return batch("ssh");
+  const env = await batchGitEnv(base, () => gitConfigGet("core.sshCommand", "/", base));
+  return { ...env, GIT_ALLOW_PROTOCOL: "ssh:https" };
 }
 
 /** The way forward from a taken name: the clone must keep the peer's name for its header to join the peer's. */

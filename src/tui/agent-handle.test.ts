@@ -101,6 +101,7 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
     runRemoteSnapshot: async () => { throw new Error("Unexpected remote snapshot"); },
     runRemoteSnapshotNote: async () => { throw new Error("Unexpected remote snapshot note"); },
     acknowledgePeerQuestion: async (peer, id) => { calls.peerAcks.push([peer, id]); },
+    pullForRemoteDiff: async () => { throw new Error("Unexpected pull for a remote diff"); },
   };
   return {
     ctx,

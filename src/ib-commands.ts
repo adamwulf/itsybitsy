@@ -89,6 +89,7 @@ import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection } from
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
 import type { SpawnFn } from "./types";
+import { batchGitEnv } from "./git-batch-env";
 import { isValidModel, isValidEffort, isValidTmuxSession, isValidSessionId, isValidShellPath, isValidAgentId, shellQuote, tmuxSessionTarget } from "./validation";
 import { getTmuxWidthForAgent } from "./tui/widths";
 import { buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId, getCoordinatorHome, classifyClaudeStartupPrompt } from "./coordinator";
@@ -9904,11 +9905,161 @@ export const pullSpawnCtx = new SpawnContext();
  * `interactive`, it is left in progress instead, for the caller to resolve,
  * and no further remote is attempted. Like `ib push`, every remote otherwise
  * gets its own attempt and status line.
+ *
+ * With `background` (`ib watch`'s automatic pulls), nobody can answer a
+ * credential or host-key prompt, so one fails the fetch instead of waiting:
+ * git runs with {@link batchGitEnv}, `core.sshCommand` read in `repoPath`
+ * through `pullSpawnCtx` (so a checkout's own key, set in its config, still
+ * applies), with `GIT_ASKPASS` empty, so git asks no askpass program
+ * (`GIT_ASKPASS`, `core.askPass`, `SSH_ASKPASS`) either, and with
+ * `GCM_INTERACTIVE=false`, so Git Credential Manager uses what it has cached
+ * and fails instead of opening a sign-in. Credential helpers and the SSH
+ * agent still answer. Each `git fetch` is also stopped after
+ * `fetchTimeoutMs` ({@link BACKGROUND_FETCH_TIMEOUT_MS}), so a remote that
+ * stops answering cannot hold the pull, and the dashboard waiting on it,
+ * forever.
  */
-export async function pullRepo(repoPath: string, interactive = false): Promise<IbCommandResult> {
+export async function pullRepo(
+  repoPath: string,
+  interactive = false,
+  { background = false, fetchTimeoutMs = BACKGROUND_FETCH_TIMEOUT_MS } = {},
+): Promise<IbCommandResult> {
   const target = await mainBranchAndRemotes(pullSpawnCtx, repoPath);
   if (!target.ok) return target.result;
-  return pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, target.remotes, interactive);
+  const quiet = background ? {
+    env: {
+      ...await batchGitEnv(process.env, async () => {
+        const configured = await pullSpawnCtx.run(["git", "-C", repoPath, "config", "--get", "core.sshCommand"]);
+        return configured.exitCode === 0 ? configured.stdout : null;
+      }),
+      GIT_ASKPASS: "",
+      GCM_INTERACTIVE: "false",
+    },
+    fetchTimeoutMs,
+  } : undefined;
+  const run = pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, target.remotes, interactive, quiet);
+  if (!quiet) return run;
+  runningPulls.add(run);
+  try {
+    return await run;
+  } finally {
+    runningPulls.delete(run);
+  }
+}
+
+/** How long one `git fetch` of an automatic pull ({@link pullRepo}'s `background`) may run before it is stopped. */
+export const BACKGROUND_FETCH_TIMEOUT_MS = 60_000;
+
+/** How long a stopped fetch's process group gets, after SIGTERM, to exit (git removes its lock files) before SIGKILL. */
+const FETCH_STOP_GRACE_MS = 2_000;
+
+/** How long {@link stopBackgroundPulls} waits for automatic pulls past their fetch to finish their local steps (a rebase and, on conflict, its abort). */
+const PULL_FINISH_WAIT_MS = 5_000;
+
+/** Each {@link runWithDeadline} fetch running now: its stop for the quit, and a signal to its process group for the exit backstop. */
+const runningFetches = new Set<{ stop: () => Promise<void>; signal: (name: NodeJS.Signals) => void }>();
+/** Each automatic pull ({@link pullRepo}'s `background`) running now, for {@link stopBackgroundPulls}. */
+const runningPulls = new Set<Promise<IbCommandResult>>();
+/** Set by {@link stopBackgroundPulls}: no further automatic-pull fetch starts. */
+let backgroundFetchesStopped = false;
+
+/**
+ * `ib watch`'s quit (Ctrl+C, `ib bounce`): stop every automatic-pull fetch
+ * running now, as a timeout would, so nothing it started outlives the
+ * dashboard; start no more, so a pull still queued fails at its fetch and
+ * changes nothing; and wait, up to `finishWaitMs`, for any pull already past
+ * its fetch to finish its local steps, so a conflicted rebase normally gets
+ * its abort before the dashboard exits. A rebase still running when the wait
+ * ends is left as it is.
+ */
+export async function stopBackgroundPulls(finishWaitMs = PULL_FINISH_WAIT_MS): Promise<void> {
+  backgroundFetchesStopped = true;
+  await Promise.all([...runningFetches].map(({ stop }) => stop()));
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    Promise.allSettled([...runningPulls]),
+    new Promise<void>((resolve) => { timer = setTimeout(resolve, finishWaitMs); }),
+  ]);
+  clearTimeout(timer);
+}
+
+/**
+ * The exit backstop, the first `exit` listener while an automatic-pull fetch
+ * runs: SIGTERM to each running fetch's process group. A hangup (the
+ * terminal closed) or a SIGTERM exits `ib watch` without the quit's
+ * {@link stopBackgroundPulls}, and a detached fetch would outlive it.
+ */
+export function terminateBackgroundFetchesNow(): void {
+  for (const { signal } of runningFetches) signal("SIGTERM");
+}
+
+/** Test helper: undo {@link stopBackgroundPulls}. */
+export function resetBackgroundPullsStopped(): void {
+  backgroundFetchesStopped = false;
+}
+
+/** Whether process group `pgid` still has a member (EPERM: one this process may not signal). */
+function processGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
+  }
+}
+
+/**
+ * `cmd` as {@link runCmd} runs it, with `env`, but stopped after `ms`, or by
+ * {@link stopBackgroundPulls}. It runs in its own process group
+ * (`detached`), and a stop takes the whole group: SIGTERM, so git removes its
+ * lock files; then, once the group is empty or {@link FETCH_STOP_GRACE_MS}
+ * has passed, SIGKILL for any member still there, such as an ssh wrapper that
+ * outlived git. While it runs, {@link terminateBackgroundFetchesNow} is the
+ * first listener for the process's exit. A timed-out run fails (exit 124) with `<what> timed
+ * out after <seconds> s`; a run stopped for the quit, or not started after
+ * it, fails with `<what> stopped: ib watch is quitting`.
+ */
+async function runWithDeadline(spawn: SpawnFn, cmd: string[], env: NodeJS.ProcessEnv, ms: number, what: string) {
+  const quitting = { stdout: "", stderr: `${what} stopped: ib watch is quitting`, exitCode: 1 };
+  if (backgroundFetchesStopped) return quitting;
+  const proc = spawn(cmd, { stdout: "pipe", stderr: "pipe", env, detached: true });
+  const signal = (name: NodeJS.Signals) => {
+    if (proc.pid !== undefined) {
+      try { process.kill(-proc.pid, name); } catch { /* the group is gone */ }
+    }
+    proc.kill?.(name);
+  };
+  let killing: Promise<void> | undefined;
+  const kill = () => killing ??= (async () => {
+    signal("SIGTERM");
+    const until = performance.now() + FETCH_STOP_GRACE_MS;
+    await Promise.race([proc.exited, Bun.sleep(FETCH_STOP_GRACE_MS)]);
+    while (proc.pid !== undefined && processGroupAlive(proc.pid) && performance.now() < until) await Bun.sleep(20);
+    signal("SIGKILL");
+    await proc.exited;
+  })();
+  // The quit's stop also ends the wait below: git's pipes can stay open while a helper lingers.
+  const quit = Promise.withResolvers<"quit">();
+  const running = { stop: () => { quit.resolve("quit"); return kill(); }, signal };
+  // First among the exit listeners: the terminal's exit drain can block on a terminal that stopped reading.
+  if (runningFetches.size === 0) process.prependListener("exit", terminateBackgroundFetchesNow);
+  runningFetches.add(running);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const done = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    const expired = new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), ms); });
+    const result = await Promise.race([done, expired, quit.promise]);
+    if (Array.isArray(result)) {
+      const [stdout, stderr, exitCode] = result;
+      return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode };
+    }
+    await kill();
+    return result === "timeout" ? { stdout: "", stderr: `${what} timed out after ${ms / 1000} s`, exitCode: 124 } : quitting;
+  } finally {
+    clearTimeout(timer);
+    runningFetches.delete(running);
+    if (runningFetches.size === 0) process.off("exit", terminateBackgroundFetchesNow);
+  }
 }
 
 /**
@@ -9925,7 +10076,12 @@ export async function repoHasRemotes(repoPath: string): Promise<boolean> {
  * The body of {@link pullRepo}: bring `branch`, which must be checked out in
  * `repoPath`, up to date with each of `remotes`. `ib merge` runs it too,
  * through its own spawn context, before it merges into the main branch
- * (SPEC.md §3.4).
+ * (SPEC.md §3.4). The checkout is checked again after each successful fetch
+ * and before a rebase, so a branch switched to meanwhile is not the one
+ * updated. With
+ * `quiet` (an automatic pull), every git gets its `env` as its whole
+ * environment, and each `git fetch` is stopped after its `fetchTimeoutMs`
+ * ({@link runWithDeadline}).
  */
 async function pullBranchFromRemotes(
   ctx: SpawnContext,
@@ -9933,8 +10089,12 @@ async function pullBranchFromRemotes(
   branch: string,
   remotes: string[],
   interactive: boolean,
+  quiet?: { env: NodeJS.ProcessEnv; fetchTimeoutMs: number },
 ): Promise<IbCommandResult> {
-  const git = (...args: string[]) => ctx.run(["git", "-C", repoPath, ...args]);
+  const git = (...args: string[]) => ctx.run(["git", "-C", repoPath, ...args], quiet?.env);
+  const fetchFrom = (remote: string) => quiet
+    ? runWithDeadline(ctx.fn, ["git", "-C", repoPath, "fetch", remote], quiet.env, quiet.fetchTimeoutMs, `git fetch ${remote}`)
+    : git("fetch", remote);
 
   const head = await git("symbolic-ref", "--quiet", "--short", "HEAD");
   if (head.exitCode !== 0 || head.stdout !== branch) {
@@ -9961,12 +10121,24 @@ async function pullBranchFromRemotes(
     anyFailed = true;
     lines.push(`✗ ${remote}: ${err.replace(/\n/g, "\n  ")}`);
   };
+  const stillCheckedOut = async () => {
+    const current = await git("symbolic-ref", "--quiet", "--short", "HEAD");
+    return current.exitCode === 0 && current.stdout === branch;
+  };
+  const switched = `'${branch}' is no longer checked out in ${repoPath}; not updating it`;
   for (const remote of remotes) {
     const upstream = `${remote}/${branch}`;
-    const fetch = await git("fetch", remote);
+    const fetch = await fetchFrom(remote);
     if (fetch.exitCode !== 0) {
       fail(remote, fetch.stderr || fetch.stdout || `exit ${fetch.exitCode}`);
       continue;
+    }
+    // A fetch can take a while (an automatic pull allows it a minute): if
+    // another branch was checked out meanwhile, the merge or rebase below
+    // would move that branch instead.
+    if (!await stillCheckedOut()) {
+      fail(remote, switched);
+      break;
     }
     const merge = await git("merge", "--ff-only", upstream);
     if (merge.exitCode === 0) {
@@ -9979,8 +10151,9 @@ async function pullBranchFromRemotes(
     // (upstream) does this, as does a remote with unrelated history. In a ref
     // glob `*` matches "/", so the exclude keeps out branches like
     // origin/feature/main. Both counts fail when the remote has no main.
-    const replayed = await git("rev-list", "--count", `${upstream}..HEAD`);
-    const unpublished = await git("rev-list", "--count", `${upstream}..HEAD`,
+    const local = `refs/heads/${branch}`;
+    const replayed = await git("rev-list", "--count", `${upstream}..${local}`);
+    const unpublished = await git("rev-list", "--count", `${upstream}..${local}`,
       "--not", `--exclude=*/*/${branch}`, `--remotes=*/${branch}`);
     if (replayed.exitCode !== 0 || unpublished.exitCode !== 0) {
       fail(remote, merge.stderr || merge.stdout || `exit ${merge.exitCode}`);
@@ -9989,6 +10162,11 @@ async function pullBranchFromRemotes(
     if (replayed.stdout !== unpublished.stdout) {
       fail(remote, `${branch} has diverged from ${upstream}, and rebasing onto it would rewrite commits already on another remote's ${branch}; not rebasing`);
       continue;
+    }
+    // The rebase rewrites whatever is checked out: check once more.
+    if (!await stillCheckedOut()) {
+      fail(remote, switched);
+      break;
     }
     const rebase = await git("rebase", "--rebase-merges", upstream);
     if (rebase.exitCode === 0) {

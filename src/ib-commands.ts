@@ -89,6 +89,7 @@ import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection } from
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
 import type { SpawnFn } from "./types";
+import { batchGitEnv } from "./git-batch-env";
 import { isValidModel, isValidEffort, isValidTmuxSession, isValidSessionId, isValidShellPath, isValidAgentId, shellQuote, tmuxSessionTarget } from "./validation";
 import { getTmuxWidthForAgent } from "./tui/widths";
 import { buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId, getCoordinatorHome, classifyClaudeStartupPrompt } from "./coordinator";
@@ -9904,11 +9905,20 @@ export const pullSpawnCtx = new SpawnContext();
  * `interactive`, it is left in progress instead, for the caller to resolve,
  * and no further remote is attempted. Like `ib push`, every remote otherwise
  * gets its own attempt and status line.
+ *
+ * With `background` (`ib watch`'s automatic pulls), git runs with
+ * {@link batchGitEnv}, `core.sshCommand` read from `/` through
+ * `pullSpawnCtx`: nobody can answer a credential or host-key prompt there,
+ * so one fails the fetch instead of waiting on the dashboard's terminal.
  */
-export async function pullRepo(repoPath: string, interactive = false): Promise<IbCommandResult> {
+export async function pullRepo(repoPath: string, interactive = false, { background = false } = {}): Promise<IbCommandResult> {
   const target = await mainBranchAndRemotes(pullSpawnCtx, repoPath);
   if (!target.ok) return target.result;
-  return pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, target.remotes, interactive);
+  const env = background ? await batchGitEnv(process.env, async () => {
+    const configured = await pullSpawnCtx.run(["git", "-C", "/", "config", "--get", "core.sshCommand"]);
+    return configured.exitCode === 0 ? configured.stdout : null;
+  }) : undefined;
+  return pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, target.remotes, interactive, env);
 }
 
 /**
@@ -9925,7 +9935,7 @@ export async function repoHasRemotes(repoPath: string): Promise<boolean> {
  * The body of {@link pullRepo}: bring `branch`, which must be checked out in
  * `repoPath`, up to date with each of `remotes`. `ib merge` runs it too,
  * through its own spawn context, before it merges into the main branch
- * (SPEC.md §3.4).
+ * (SPEC.md §3.4). Every git gets `env` as its whole environment when given.
  */
 async function pullBranchFromRemotes(
   ctx: SpawnContext,
@@ -9933,8 +9943,9 @@ async function pullBranchFromRemotes(
   branch: string,
   remotes: string[],
   interactive: boolean,
+  env?: NodeJS.ProcessEnv,
 ): Promise<IbCommandResult> {
-  const git = (...args: string[]) => ctx.run(["git", "-C", repoPath, ...args]);
+  const git = (...args: string[]) => ctx.run(["git", "-C", repoPath, ...args], env);
 
   const head = await git("symbolic-ref", "--quiet", "--short", "HEAD");
   if (head.exitCode !== 0 || head.stdout !== branch) {

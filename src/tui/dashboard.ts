@@ -2363,11 +2363,17 @@ export class DashboardComponent implements Component {
    * `o` or `O` on a remote agent whose merge base this machine's `local`
    * lacks (SPEC §20.4 "Remote agent diffs"): `ib pull` it, after any pull
    * already running there, with `pulling <repo>…` in yellow in the header
-   * alert until it ends. Null when `local` has no remote to pull from.
+   * alert until it ends and `notice`, short, as the notice when it starts,
+   * so an older, longer notice does not hide the entry. Null, pulling
+   * nothing, when `local` has no remote or, as for a pull after a peer
+   * merge, its registry name matches more than one repo here.
    */
-  pullForRemoteDiff(local: RepoEntry): Promise<{ ok: boolean; report: string } | null> {
-    return this.serializeRepoPull(repoRowKey(local.name),
-      () => this.pullLocalRepo(local, `pulling ${local.name}…`, "for a remote agent's diff"));
+  pullForRemoteDiff(local: RepoEntry, notice: string): Promise<{ ok: boolean; report: string } | null> {
+    const key = repoRowKey(local.name);
+    return this.serializeRepoPull(key, async () => {
+      if (this.repos.filter(entry => repoRowKey(entry.name) === key).length !== 1) return null;
+      return this.pullLocalRepo(local, `pulling ${local.name}…`, "for a remote agent's diff", () => this.setNotice(notice, "info"));
+    });
   }
 
   /**
@@ -2394,10 +2400,12 @@ export class DashboardComponent implements Component {
   /**
    * `ib pull` in `local`, with `entry` as a pending command in the header
    * alert while it runs, `started` called once it shows; a throw is a failed
-   * pull. Null when `local` has no remote, and then nothing shows. watch.log
-   * gets `ib pull <path> <reason> succeeded|failed: <report>` with git's
-   * whole output; the result's `report` is the one-row notice form
-   * ({@link pullNoticeReport}).
+   * pull. It runs as a background pull ({@link pullRepo}'s `background`), so
+   * a credential or host-key prompt fails it instead of waiting on the
+   * dashboard's terminal. Null when `local` has no remote, and then nothing
+   * shows. watch.log gets `ib pull <path> <reason> succeeded|failed:
+   * <report>` with git's whole output; the result's `report` is the one-row
+   * notice form ({@link pullNoticeReport}).
    */
   private async pullLocalRepo(local: RepoEntry, entry: string, reason: string, started?: () => void): Promise<{ ok: boolean; report: string } | null> {
     const pending = Symbol();
@@ -2408,7 +2416,7 @@ export class DashboardComponent implements Component {
       this.invalidate();
       this.tui?.requestRender();
       started?.();
-      result = await pullRepo(local.path);
+      result = await pullRepo(local.path, false, { background: true });
     } catch (err) {
       result = { ok: false, exitCode: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
     } finally {

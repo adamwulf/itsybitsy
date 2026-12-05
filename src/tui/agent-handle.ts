@@ -592,6 +592,9 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
 /** A failure's reason, as a notice shows it. */
 const errorMessage = (err: unknown): string => err instanceof Error ? err.message : String(err);
 
+/** How much of a remote diff's merge base its pull notices show: enough to find the commit, short enough for the one-row header. */
+const SHORT_BASE_CHARS = 10;
+
 /** Whether `row` is still the selection, after a peer request it waited on. */
 function isRemoteRowSelected(ctx: HandleCtx, row: RemoteAgentEntry) {
   const selected = ctx.remoteSelection;
@@ -617,7 +620,9 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
    * When this machine's repo lacks the merge base, it pulls that repo and
    * builds the copy once more from the same reply, without asking the peer
    * again; it refuses only if the base is still missing, saying what the
-   * pull did.
+   * pull did. That refusal names the base by its first
+   * {@link SHORT_BASE_CHARS} characters and puts the reason first, so the
+   * one-row header shows them; the errors list gets the whole text.
    */
   const diffCopy = (base: AgentDiffBase): Promise<{ cwd: string; diff: AgentDiff }> => {
     const service = ctx.peerService;
@@ -632,15 +637,21 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
         return await copy(diff);
       } catch (err) {
         if (!(err instanceof MissingDiffBaseError)) throw err;
-        const pull = await ctx.pullForRemoteDiff(local);
+        const machine = row.peerName;
+        const short = diff.base.slice(0, SHORT_BASE_CHARS);
+        const pull = await ctx.pullForRemoteDiff(local, `${repo} lacks commit ${short} from ${machine}`);
         if (!pull) throw err;
         try {
           return await copy(diff);
         } catch (retryErr) {
           if (!(retryErr instanceof MissingDiffBaseError)) throw retryErr;
-          throw new Error(pull.ok
-            ? `Pulled ${repo}, but commit ${diff.base} from ${row.peerName} is still not in your copy — push it from ${row.peerName} first`
-            : `${retryErr.message} · pull failed: ${pull.report}`);
+          const [notice, details] = pull.ok
+            ? [`Pulled ${repo} but still missing ${short} from ${machine} — push it from ${machine}`,
+              `Pulled ${repo}, but commit ${diff.base} from ${machine} is still not in your copy — push it from ${machine} first`]
+            : [`Pull of ${repo} failed: ${pull.report} · still missing ${short} from ${machine}`,
+              `${retryErr.message} · pull failed: ${pull.report}`];
+          ctx.addError?.(details.replace(/\s*\n\s*/g, " · "));
+          throw new Error(notice);
         }
       }
     });

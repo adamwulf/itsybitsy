@@ -10076,9 +10076,11 @@ export async function repoHasRemotes(repoPath: string): Promise<boolean> {
  * The body of {@link pullRepo}: bring `branch`, which must be checked out in
  * `repoPath`, up to date with each of `remotes`. `ib merge` runs it too,
  * through its own spawn context, before it merges into the main branch
- * (SPEC.md §3.4). With `quiet` (an automatic pull), every git gets its `env`
- * as its whole environment, and each `git fetch` is stopped after its
- * `fetchTimeoutMs` ({@link runWithDeadline}).
+ * (SPEC.md §3.4). The checkout is checked again after each fetch, so a
+ * branch switched to while a fetch ran is never the one updated. With
+ * `quiet` (an automatic pull), every git gets its `env` as its whole
+ * environment, and each `git fetch` is stopped after its `fetchTimeoutMs`
+ * ({@link runWithDeadline}).
  */
 async function pullBranchFromRemotes(
   ctx: SpawnContext,
@@ -10124,6 +10126,14 @@ async function pullBranchFromRemotes(
     if (fetch.exitCode !== 0) {
       fail(remote, fetch.stderr || fetch.stdout || `exit ${fetch.exitCode}`);
       continue;
+    }
+    // A fetch can take a while (an automatic pull allows it a minute): if
+    // another branch was checked out meanwhile, the merge or rebase below
+    // would move that branch instead.
+    const current = await git("symbolic-ref", "--quiet", "--short", "HEAD");
+    if (current.exitCode !== 0 || current.stdout !== branch) {
+      fail(remote, `'${branch}' is no longer checked out in ${repoPath}; not updating it`);
+      break;
     }
     const merge = await git("merge", "--ff-only", upstream);
     if (merge.exitCode === 0) {

@@ -14858,10 +14858,11 @@ describe("Unified peer repos in the Agents tree", () => {
         expect(dashboard.render(WIDTH)[0]).toContain(`${YELLOW}${PULLED}`);
         expect(stripAnsi(dashboard.render(WIDTH)[0]!)).not.toContain("pull ITSYBITSY…");
         expect(dashboard.dialog).toBeNull();
-        // The remotes check, then ib pull's own calls.
+        // The remotes check, then ib pull's own calls (the checkout checked
+        // again after the fetch).
         expect(gitCalls.filter(cmd => cmd[3] !== "config").map(cmd => cmd.slice(1, 4))).toEqual([
           ["-C", LOCAL, "remote"], ["-C", LOCAL, "show-ref"], ["-C", LOCAL, "remote"], ["-C", LOCAL, "symbolic-ref"],
-          ["-C", LOCAL, "status"], ["-C", LOCAL, "fetch"], ["-C", LOCAL, "merge"],
+          ["-C", LOCAL, "status"], ["-C", LOCAL, "fetch"], ["-C", LOCAL, "symbolic-ref"], ["-C", LOCAL, "merge"],
         ]);
         // The background environment reads core.sshCommand in the checkout,
         // unless the user's GIT_SSH_COMMAND already names the ssh to run.
@@ -15294,8 +15295,9 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(awaited).toContain("stopPulls.catch(");
       const after = quit.slice(quit.indexOf("]).then(() => {"));
       expect(after).toContain("releaseSystemCoordinator(");
-      expect(after.slice(after.indexOf("}).finally(() => {"))).toContain("process.exit(0);");
-      // The chain's exit is the quit's only one (comments aside).
+      // The exit is the body of the chain's .finally callback…
+      expect(after).toMatch(/\}\)\.finally\(\(\) => \{\s*process\.exit\(0\);\s*\}\);/);
+      // …and the quit's only one (comments aside).
       const code = quit.split("\n").filter((line) => !line.trim().startsWith("//")).join("\n");
       expect(code.match(/process\.exit\(/g)).toHaveLength(1);
     });

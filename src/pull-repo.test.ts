@@ -466,29 +466,59 @@ describe("pullRepo", () => {
 
   // ib watch's quit lets a pull past its fetch finish, so a conflicted rebase
   // is still aborted before the dashboard exits.
+  test("a branch checked out while the fetch runs is not updated in main's place", async () => {
+    await commitFile(other, "a.txt", "two\n", "second");
+    await git(other, "push", "-q", "origin", "main");
+    const before = await git(local, "rev-parse", "main");
+    const spawn = identity.spawn;
+    pullSpawnCtx.set((cmd, opts) => cmd[3] === "fetch"
+      // The user switches branches while the fetch is under way.
+      ? spawn(["sh", "-c", 'git -C "$0" checkout -q -b feature && exec "$@"', local, ...cmd], opts)
+      : spawn(cmd, opts));
+
+    const result = await pullRepo(local, false, { background: true });
+
+    expect(result.ok).toBe(false);
+    expect(result.stdout).toBe(`✗ origin: 'main' is no longer checked out in ${local}; not updating it`);
+    expect(await git(local, "rev-parse", "--abbrev-ref", "HEAD")).toBe("feature");
+    expect(await git(local, "rev-parse", "feature")).toBe(before);
+    expect(await git(local, "rev-parse", "main")).toBe(before);
+  });
+
   describe("ib watch's quit and a background pull past its fetch", () => {
     let upstream: string;
     let gate: string;
     let merges: number;
+    /** The held pull, settled or not, so teardown can wait for it. */
+    let held: Promise<unknown> | undefined;
     beforeEach(async () => {
       upstream = await commitFile(other, "a.txt", "two\n", "second");
       await git(other, "push", "-q", "origin", "main");
-      // The fast-forward, held until the gate file exists, as a slow rebase would be.
+      // The fast-forward, held until the gate file exists (10 s at most, so a
+      // failed test cannot leave it polling), as a slow rebase would be.
       gate = join(root, "merge-gate");
       merges = 0;
+      held = undefined;
       const spawn = identity.spawn;
       pullSpawnCtx.set((cmd, opts) => {
         if (cmd[3] !== "merge") return spawn(cmd, opts);
         merges++;
-        return spawn(["sh", "-c", 'while [ ! -e "$0" ]; do sleep 0.05; done; exec "$@"', gate, ...cmd], opts);
+        return spawn(["sh", "-c",
+          'i=0; while [ ! -e "$0" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done; exec "$@"', gate, ...cmd], opts);
       });
     });
-    afterEach(() => resetBackgroundPullsStopped());
+    afterEach(async () => {
+      // Open the gate and let the held pull end before the repos are removed.
+      await Bun.write(gate, "");
+      await held;
+      resetBackgroundPullsStopped();
+    });
 
     /** A background pull, held in its merge, and whether it has finished. */
     async function heldPull() {
       const state = { finished: false };
       const pull = pullRepo(local, false, { background: true }).then((result) => { state.finished = true; return result; });
+      held = pull.catch(() => {});
       await waitFor(() => merges === 1, { message: "the pull to reach its merge" });
       return { pull, state };
     }
@@ -502,11 +532,13 @@ describe("pullRepo", () => {
       expect(await git(local, "rev-parse", "main")).toBe(upstream);
     });
 
-    test("waits no longer than its limit", async () => {
+    test("waits for it until its limit, and no longer", async () => {
       const { pull, state } = await heldPull();
       const started = performance.now();
       await stopBackgroundPulls(300);
-      expect(performance.now() - started).toBeLessThan(2_000);
+      const waited = performance.now() - started;
+      expect(waited).toBeGreaterThanOrEqual(250);
+      expect(waited).toBeLessThan(2_000);
       expect(state.finished).toBe(false);
       await Bun.write(gate, "");
       expect((await pull).ok).toBe(true);

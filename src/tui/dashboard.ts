@@ -5231,7 +5231,8 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     // A diff still getting ready (a remote diff's pull) opens no tool now.
     // An automatic pull's fetch is stopped with what it started (git runs it
     // in its own process group, so nothing else would end it), and a pull
-    // past its fetch gets to finish, so a conflicted rebase is still aborted.
+    // past its fetch gets up to five seconds to finish its local steps, so a
+    // conflicted rebase normally gets its abort.
     agentActions.stopDiffTools();
     const stopPulls = stopBackgroundPulls();
     dashboard.stopPolling();

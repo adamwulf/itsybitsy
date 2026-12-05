@@ -117,6 +117,52 @@ Ordinary agents and per-repository coordinators run inside macOS `sandbox-exec`,
 
 The global `@system` coordinator remains unsandboxed in this staged rollout. Existing running agents do not become sandboxed retroactively: update the live type configuration, install the matching binary and helpers, then refresh/reset repository agents. Start with one worker pilot before migrating the rest. See [the rollout guide](docs/SANDBOX-ROLLOUT.md) for configuration preflight, validation limits, and migration steps.
 
+### Git over SSH from sandboxed agents
+
+A sandboxed agent cannot use `git@github.com:` remotes out of the box. Its proxy forwards only ports 80 and 443, so `github.com:22` is unreachable, and the default `_all.md` denies `~/.ssh`. GitHub also serves SSH on `ssh.github.com:443`, so agents can tunnel through their proxy instead. Your private key stays in `~/.ssh`, which agents still cannot read: macOS's `ssh-agent` holds the key outside the sandbox and signs for the agent's `ssh`. Agents can use the key but cannot read or copy it.
+
+1. Add `ssh.github.com` to `sandbox.domains` in `~/.itsybitsy/agent-types/_all.md`. Entries match exactly, so a `github.com` entry does not cover it.
+
+2. From your own terminal, not an agent, create the files `ssh` needs that are not secret, then point git at the wrapper. Agents can read `~/.itsybitsy/ssh/` but cannot write to it.
+
+   ```sh
+   mkdir -p ~/.itsybitsy/ssh
+   ssh-keygen -F github.com | grep -v '^#' > ~/.itsybitsy/ssh/known_hosts
+
+   cat > ~/.itsybitsy/ssh/config <<'EOF'
+   Host github.com
+       HostName ssh.github.com
+       Port 443
+       User git
+       HostKeyAlias github.com
+       UserKnownHostsFile ~/.itsybitsy/ssh/known_hosts
+       StrictHostKeyChecking yes
+       BatchMode yes
+   EOF
+
+   cat > ~/.itsybitsy/ssh/git-ssh <<'EOF'
+   #!/bin/sh
+   # Inside an itsybitsy sandbox, http_proxy points at the agent's proxy: tunnel through it.
+   case "$http_proxy" in
+     http://localhost:[0-9]*)
+       exec /usr/bin/ssh -F "$HOME/.itsybitsy/ssh/config" \
+         -o "ProxyCommand=/usr/bin/nc -X connect -x ${http_proxy#http://} %h %p" "$@" ;;
+   esac
+   exec /usr/bin/ssh "$@"
+   EOF
+   chmod +x ~/.itsybitsy/ssh/git-ssh
+
+   git config --global core.sshCommand ~/.itsybitsy/ssh/git-ssh
+   ```
+
+   `ssh-keygen -F` does not generate a key. It copies GitHub's public host key out of your own `known_hosts`, so the sandboxed `ssh` can verify it is talking to GitHub. The wrapper tunnels only when `http_proxy` points at a localhost port, which is how a sandboxed agent reaches its proxy. Everywhere else it runs plain `ssh`, so your own git works as before.
+
+3. Load your key into `ssh-agent`: `ssh-add --apple-use-keychain ~/.ssh/id_ed25519` (use your key's file name). `ssh-agent` forgets keys at reboot. To reload yours automatically, add `AddKeysToAgent yes` and `UseKeychain yes` under `Host *` in `~/.ssh/config`.
+
+4. New agents pick up the domain on spawn. For running agents, run `ib sandbox refresh --all` in each repository. To let agents fetch and push without permission prompts, add `Bash(git fetch:*)`, `Bash(git pull:*)` and `Bash(git push:*)` to `permissions.allow`. Check from an agent with `git ls-remote origin`.
+
+While the key is loaded, every agent can push to any repository it can reach. If that is too broad, give agents a separate key with narrower access, such as a per-repository deploy key.
+
 ### The hierarchy
 
 Agents form a management tree: **you** → the **system coordinator** (`@system`, auto-spawned by `ib watch`, coordinates across repos) → per-repo **coordinators** (optional) → **managers** → **workers**. A manager spawns sub-agents branched from its own branch, reviews their diffs, sends feedback, and merges their work upward — the same `ib` commands you use, gated by hooks so leaf agents cannot spawn. Coordinators are deliberately restricted: they orchestrate through `ib` commands but cannot read or write code themselves.

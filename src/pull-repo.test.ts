@@ -497,10 +497,16 @@ describe("pullRepo", () => {
     await commitFile(other, "b.txt", "theirs\n", "theirs");
     await git(other, "push", "-q", "origin", "main");
     const mine = await commitFile(local, "c.txt", "mine\n", "mine");
-    let revLists = 0;
+    // A second remote, after origin, that the pull must not go on to.
+    await git(local, "remote", "add", "upstream", origin);
+    const fetched: string[] = [];
+    const revLists: string[][] = [];
     const spawn = identity.spawn;
     pullSpawnCtx.set((cmd, opts) => {
-      if (cmd[3] !== "rev-list" || ++revLists > 1) return spawn(cmd, opts);
+      if (cmd[3] === "fetch") fetched.push(cmd[4]!);
+      if (cmd[3] !== "rev-list") return spawn(cmd, opts);
+      revLists.push(cmd.slice(3));
+      if (revLists.length > 1) return spawn(cmd, opts);
       // The user switches branches after the merge could not fast-forward.
       return spawn(["sh", "-c", 'git -C "$0" checkout -q -b feature && exec "$@"', local, ...cmd], opts);
     });
@@ -509,6 +515,9 @@ describe("pullRepo", () => {
 
     expect(result.ok).toBe(false);
     expect(result.stdout).toBe(`✗ origin: 'main' is no longer checked out in ${local}; not updating it`);
+    expect(fetched).toEqual(["origin"]);
+    // The history checks count main's own commits, whatever is checked out.
+    expect(revLists.map((cmd) => cmd[2])).toEqual(["origin/main..refs/heads/main", "origin/main..refs/heads/main"]);
     expect(await git(local, "rev-parse", "--abbrev-ref", "HEAD")).toBe("feature");
     expect(await git(local, "rev-parse", "feature")).toBe(mine);
     expect(await git(local, "rev-parse", "main")).toBe(mine);

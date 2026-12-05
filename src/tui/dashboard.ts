@@ -123,7 +123,7 @@ import type { LayoutState } from "./layout";
 import { textHeader } from "../peers/peer-outbox";
 import type { SendTarget } from "../peers/send-frame";
 import { InputFieldComponent } from "./input-field";
-import { newAgent, pauseAgent, pullRepo, repoHasRemotes, stopBackgroundFetches, teamSend as ibTeamSend, type IbCommandResult } from "../ib-commands";
+import { newAgent, pauseAgent, pullRepo, repoHasRemotes, stopBackgroundPulls, teamSend as ibTeamSend, type IbCommandResult } from "../ib-commands";
 import { sendStagedMessage } from "./message-send";
 import type { StagedTeamSendOptions, TeamSendResult } from "./message-send";
 import { choosePaths, peerAttachmentPrompt, promptAndStageAttachmentsIfNeeded } from "./attachment-prompt";
@@ -5228,11 +5228,12 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     // Warnings stay on watch.log through the whole shutdown: stderr is this
     // terminal, which may not be reading, and a direct write there could
     // block before the exit drain. The flag clears after the drain (below).
-    // A diff still getting ready (a remote diff's pull) opens no tool now,
-    // and an automatic pull's fetch is stopped with what it started (git
-    // runs it in its own process group, so nothing else would end it).
+    // A diff still getting ready (a remote diff's pull) opens no tool now.
+    // An automatic pull's fetch is stopped with what it started (git runs it
+    // in its own process group, so nothing else would end it), and a pull
+    // past its fetch gets to finish, so a conflicted rebase is still aborted.
     agentActions.stopDiffTools();
-    const stopFetches = stopBackgroundFetches();
+    const stopPulls = stopBackgroundPulls();
     dashboard.stopPolling();
     watcher.stop();
     // No orphan scan starts from here on; one already running is not waited out.
@@ -5315,7 +5316,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
       disposeTelegramMonitor.catch(() => { /* ignore — already raced */ }),
       stopPeers.catch(() => { /* ignore — already raced */ }),
       stopScheduler.catch(() => { /* ignore — already raced */ }),
-      stopFetches.catch(() => { /* ignore — bounded by FETCH_STOP_GRACE_MS */ }),
+      stopPulls.catch(() => { /* ignore — bounded inside stopBackgroundPulls */ }),
     ]).then(() => {
       // Release coordinator ref — if last ref, kills the tmux session
       // and pauses all per-repo coordinators

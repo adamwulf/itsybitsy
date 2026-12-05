@@ -15280,16 +15280,19 @@ describe("Unified peer repos in the Agents tree", () => {
     });
 
     // startDashboard only runs in a real `ib watch`, so its quit is checked in
-    // the source, as orphan-scan-timer.test.ts does. stopBackgroundFetches
+    // the source, as orphan-scan-timer.test.ts does. stopBackgroundPulls
     // itself is tested in pull-repo.test.ts.
-    test("ib watch's quit stops diff launches and automatic-pull fetches, and waits for the fetches before it exits", async () => {
+    test("ib watch's quit stops diff launches and automatic pulls, and waits for them before it releases the coordinator and exits", async () => {
       const source = await Bun.file(join(import.meta.dir, "dashboard.ts")).text();
       const body = source.slice(source.indexOf("async function startDashboard("));
       const quit = body.slice(body.indexOf("const quitDashboard = "), body.indexOf("process.on(BOUNCE_SIGNAL"));
       expect(quit).toContain("agentActions.stopDiffTools();");
-      expect(quit).toContain("const stopFetches = stopBackgroundFetches();");
-      expect(quit).toContain("stopFetches.catch(");
       expect(quit).not.toContain("killActiveDiffProc");
+      expect(quit).toContain("const stopPulls = stopBackgroundPulls();");
+      // In the Promise.all whose .then releases the coordinator and whose .finally exits.
+      const awaited = quit.slice(quit.indexOf("Promise.all(["), quit.indexOf("]).then(() => {"));
+      expect(awaited).toContain("stopPulls.catch(");
+      expect(quit.slice(quit.indexOf("]).then(() => {"))).toContain("releaseSystemCoordinator(");
     });
 
     test("a pull that does not bring the base says it pulled, and to push it from the agent's machine; the errors list has it whole", async () => {

@@ -19,8 +19,8 @@ import { makeAgent, waitFor } from "../test-utils";
 import type { SpawnFn, SpawnResult } from "../types";
 import type { DeadlineTimer } from "./agent-reads";
 import {
-  captureAgentDiff, EMPTY_DIFF, MAX_AGENT_DIFF_BYTES, MAX_MANAGER_REF_CHARS, PEER_AGENT_DIFF_DEADLINE_MS, PEER_AGENT_DIFF_OUTPUT_BYTES,
-  prepareDiffCopy, type AgentDiff, type AgentDiffBase, type AgentDiffBounds,
+  captureAgentDiff, EMPTY_DIFF, MAX_AGENT_DIFF_BYTES, MAX_MANAGER_REF_CHARS, MissingDiffBaseError, PEER_AGENT_DIFF_DEADLINE_MS,
+  PEER_AGENT_DIFF_OUTPUT_BYTES, prepareDiffCopy, type AgentDiff, type AgentDiffBase, type AgentDiffBounds,
 } from "./agent-diff";
 import { irohAddonLoaderCtx } from "./iroh";
 import {
@@ -143,10 +143,13 @@ test("a remote diff round trip reproduces committed additions, uncommitted text 
     expect(await Bun.file(join(cwd, added)).text()).toBe("committed\n");
     expect(existsSync(join(cwd, "untracked"))).toBe(false);
     const missing = "e".repeat(40);
-    await expect(prepareDiffCopy(repo, "App", "Laptop B", { ...diff, base: missing }, staging))
-      .rejects.toThrow(`Fetch or pull App first: commit ${missing} from Laptop B is not in your copy`);
-    await expect(prepareDiffCopy(repo, "App", "Laptop B", { ...diff, patch: Buffer.from("broken") }, staging))
-      .rejects.toThrow(/^error: No valid patches in input/);
+    const lacking = prepareDiffCopy(repo, "App", "Laptop B", { ...diff, base: missing }, staging);
+    await expect(lacking).rejects.toThrow(`Fetch or pull App first: commit ${missing} from Laptop B is not in your copy`);
+    // Its own class, which the remote handle pulls on (agent-handle.ts diffCopy).
+    await expect(lacking).rejects.toBeInstanceOf(MissingDiffBaseError);
+    const broken = prepareDiffCopy(repo, "App", "Laptop B", { ...diff, patch: Buffer.from("broken") }, staging);
+    await expect(broken).rejects.toThrow(/^error: No valid patches in input/);
+    await expect(broken).rejects.not.toBeInstanceOf(MissingDiffBaseError);
     expect(await readdir(join(staging, "diffs"))).toHaveLength(1);
     await rm(worktree, { recursive: true });
     await expect(read()).rejects.toThrow("Worktree no longer exists");

@@ -15120,6 +15120,147 @@ describe("Unified peer repos in the Agents tree", () => {
     }
   });
 
+  describe("remote o when this machine's repo lacks the merge base", () => {
+    const git = (cwd: string, ...args: string[]) =>
+      Bun.$`git -c user.name=test -c user.email=test@example.org ${args}`.cwd(cwd).quiet();
+    const head = async (cwd: string) => (await git(cwd, "rev-parse", "HEAD")).text().trim();
+    let root: string;
+    let stage: ReturnType<typeof spyOn>;
+    beforeEach(async () => {
+      root = await mkdtemp(join(tmpdir(), "remote-pull-"));
+      stage = spyOn(runtimeNames, "transferStagingRoot").mockReturnValue(join(root, "staging"));
+      // ib pull's git runs for real, in this test's repos only.
+      pullSpawnCtx.set(Bun.spawn as SpawnFn);
+    });
+    afterEach(async () => {
+      const active = agentActions.getActiveDiffProc();
+      agentActions.killActiveDiffProc();
+      await active?.proc.exited;
+      pullSpawnCtx.reset();
+      stage.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    });
+
+    /**
+     * `origin.git`, and `local`, this machine's clone of it, at its first
+     * commit. The agent's machine, cloned from it too, adds a second commit,
+     * pushed to origin when `pushed`: that commit is the merge base it sends,
+     * with the patch of an edit on top of it.
+     */
+    async function scenario(pushed: boolean) {
+      const seed = join(root, "seed");
+      await mkdir(seed);
+      await git(seed, "init", "-qb", "main");
+      await Bun.write(join(seed, "tracked"), "first\n");
+      await git(seed, "add", "tracked");
+      await git(seed, "commit", "-qm", "first");
+      const origin = join(root, "origin.git");
+      const local = join(root, "local");
+      const agentMachine = join(root, "agent-machine");
+      await git(root, "clone", "-q", "--bare", seed, origin);
+      await git(root, "clone", "-q", origin, local);
+      await git(root, "clone", "-q", origin, agentMachine);
+      await Bun.write(join(agentMachine, "tracked"), "second\n");
+      await git(agentMachine, "commit", "-qam", "second");
+      if (pushed) await git(agentMachine, "push", "-q", "origin", "main");
+      const base = await head(agentMachine);
+      await Bun.write(join(agentMachine, "tracked"), "the agent's edit\n");
+      const patch = (await git(agentMachine, "diff", "--binary", "HEAD")).stdout;
+      return { local, base, patch, first: await head(local) };
+    }
+
+    /** `setup()` with WORKER_KEY selected, `local` registered as itsybitsy, the peer's reply scripted, and a tool that records its argument. */
+    async function ready(local: string, base: string, patch: Buffer) {
+      const { dashboard, service } = setup();
+      selectByKey(dashboard, WORKER_KEY);
+      service.fetchAgentDiff.mockResolvedValue({ base, patch, manager: null });
+      dashboard.repos = [{ name: "itsybitsy", path: local }];
+      const tool = join(root, "tool");
+      await writeFile(tool, '#!/bin/bash\nprintf "%s\\n" "$1" > ../launched\n', { mode: 0o700 });
+      dashboard.diffTool = tool;
+      return { dashboard, service, tool };
+    }
+
+    /** Press `o` and wait for its notice once the launch is over. */
+    async function pressO(dashboard: DashboardComponent): Promise<string | null> {
+      dashboard.handleInput("o");
+      await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
+      return dashboard.notice;
+    }
+
+    test("pulls the repo, with `pulling <repo>…` in yellow in the header, then opens the tool on the pulled base from the same reply", async () => {
+      const { local, base, patch } = await scenario(true);
+      const { dashboard, service, tool } = await ready(local, base, patch);
+      // Hold the pull, to see the header while it runs.
+      const gate = Promise.withResolvers<void>();
+      const realPull = ibCommands.pullRepo;
+      const pull = spyOn(ibCommands, "pullRepo").mockImplementation(async (...args) => {
+        await gate.promise;
+        return realPull(...args);
+      });
+      try {
+        dashboard.handleInput("o");
+        await waitFor(() => pull.mock.calls.length === 1, { message: "the pull" });
+        expect(pull.mock.calls).toEqual([[local]]);
+        expect(dashboard.render(WIDTH)[0]).toContain(`${YELLOW}pulling itsybitsy…`);
+        // One o at a time, as before.
+        dashboard.handleInput("o");
+        expect(dashboard.notice).toBe("Diff tool is already launching");
+        gate.resolve();
+        await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
+      } finally { pull.mockRestore(); }
+      expect(dashboard.notice).toBe(`Opened diff vs merge-base with main in ${tool}`);
+      expect(stripAnsi(dashboard.render(WIDTH)[0]!)).not.toContain("pulling itsybitsy…");
+      // The copy came from the first reply: the peer was asked once.
+      expect(service.fetchAgentDiff).toHaveBeenCalledTimes(1);
+      expect(await head(local)).toBe(base);
+      await waitFor(() => agentActions.getActiveDiffProc() === null);
+      const diffs = await readdir(join(root, "staging", "diffs"));
+      expect(diffs).toHaveLength(1);
+      const dir = join(root, "staging", "diffs", diffs[0]!);
+      expect((await Bun.file(join(dir, "launched")).text()).trim()).toBe(base);
+      expect(await Bun.file(join(dir, "repo/tracked")).text()).toBe("the agent's edit\n");
+    });
+
+    test("a pull that does not bring the base says it pulled, and to push it from the agent's machine", async () => {
+      const { local, base, patch, first } = await scenario(false);
+      const { dashboard } = await ready(local, base, patch);
+      const pull = spyOn(ibCommands, "pullRepo");
+      try {
+        expect(await pressO(dashboard)).toBe(`Pulled itsybitsy, but commit ${base} from Laptop B is still not in your copy — push it from Laptop B first`);
+        expect(pull).toHaveBeenCalledTimes(1);
+      } finally { pull.mockRestore(); }
+      expect(dashboard.render(WIDTH)[0]).toContain(RED);
+      expect(stripAnsi(dashboard.render(WIDTH)[0]!)).not.toContain("pulling itsybitsy…");
+      expect(await head(local)).toBe(first);
+      // Both copies were removed.
+      expect(await readdir(join(root, "staging", "diffs"))).toEqual([]);
+    });
+
+    test("a failed pull keeps the refusal and adds the pull's reason", async () => {
+      const { local, base, patch, first } = await scenario(true);
+      const { dashboard } = await ready(local, base, patch);
+      await Bun.write(join(local, "tracked"), "uncommitted\n");
+      expect(await pressO(dashboard)).toBe(
+        `Fetch or pull itsybitsy first: commit ${base} from Laptop B is not in your copy · pull failed: ` +
+        `Uncommitted changes in ${local}; commit or stash them before pulling`);
+      expect(dashboard.render(WIDTH)[0]).toContain(RED);
+      expect(await head(local)).toBe(first);
+      expect(await Bun.file(join(local, "tracked")).text()).toBe("uncommitted\n");
+    });
+
+    test("without a remote to pull from, the refusal stands and nothing is pulled", async () => {
+      const { local, base, patch } = await scenario(true);
+      await git(local, "remote", "remove", "origin");
+      const { dashboard } = await ready(local, base, patch);
+      const pull = spyOn(ibCommands, "pullRepo");
+      try {
+        expect(await pressO(dashboard)).toBe(`Fetch or pull itsybitsy first: commit ${base} from Laptop B is not in your copy`);
+        expect(pull).not.toHaveBeenCalled();
+      } finally { pull.mockRestore(); }
+    });
+  });
+
   test("O asks for the manager base under o's checks, and shows the agent machine's refusal or busy reply as its notice", async () => {
     const { dashboard, service } = setup();
     selectByKey(dashboard, WORKER_KEY);

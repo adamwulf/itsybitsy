@@ -702,9 +702,10 @@ function lastCarriageReturnLine(text: string): string {
 }
 
 /**
- * An `ib pull` result as the one-row header notice after a peer merge shows
- * it. A failed pull lists each `✗` remote's whole entry first, so the reason
- * follows `pull failed:`, then each `✓` remote's status line alone. A pull
+ * An `ib pull` result as a one-row header notice shows it: after a peer
+ * merge, and after a remote diff's failed pull. A failed pull lists each
+ * `✗` remote's whole entry first, so the reason follows `pull failed:`,
+ * then each `✓` remote's status line alone. A pull
  * that worked lists each `✓` status line, and under `pulled <branch>` (a
  * fast-forward) git's first detail line too: `Updating <a>..<b>`, or
  * `Already up to date.` when it brought nothing. The rest (`Fast-forward`,
@@ -2348,38 +2349,78 @@ export class DashboardComponent implements Component {
    */
   private async pullAfterRemoteMerge(label: string, repo: string): Promise<void> {
     const key = repoRowKey(repo);
-    const previous = this.remotePulls.get(key);
-    const pending = Symbol();
-    const pull = (async () => {
-      await previous;
+    await this.serializeRepoPull(key, async () => {
       const matches = this.repos.filter(entry => repoRowKey(entry.name) === key);
       const [local] = matches;
       if (!local || matches.length !== 1) return;
-      let result: IbCommandResult;
-      try {
-        if (!(await repoHasRemotes(local.path))) return;
-        this.pendingLifecycle.set(pending, `pull ${local.name}…`);
-        this.setNotice(`${label} merged`, "info");
-        result = await pullRepo(local.path);
-      } catch (err) {
-        result = { ok: false, exitCode: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
-      } finally {
-        this.pendingLifecycle.delete(pending);
-      }
-      const shown = { ok: result.ok, stdout: lastCarriageReturnLine(result.stdout), stderr: lastCarriageReturnLine(result.stderr) };
-      const report = [shown.stdout, shown.stderr].filter(Boolean).join("\n");
-      logToWatchLog(`[peers] ib pull ${local.path} after ${label} merged ${result.ok ? "succeeded" : "failed"}: ${report.replace(/\s*\n\s*/g, " · ")}`);
-      const notice = `${label} merged · ${result.ok ? "" : "pull failed: "}${pullNoticeReport(shown)}`;
-      this.setNotice(notice, result.ok ? "info" : "error");
+      const pull = await this.pullLocalRepo(local, `pull ${local.name}…`, `after ${label} merged`,
+        () => this.setNotice(`${label} merged`, "info"));
+      if (pull) this.setNotice(`${label} merged · ${pull.ok ? "" : "pull failed: "}${pull.report}`, pull.ok ? "info" : "error");
+    });
+  }
+
+  /**
+   * `o` or `O` on a remote agent whose merge base this machine's `local`
+   * lacks (SPEC §20.4 "Remote agent diffs"): `ib pull` it, after any pull
+   * already running there, with `pulling <repo>…` in yellow in the header
+   * alert until it ends. Null when `local` has no remote to pull from.
+   */
+  pullForRemoteDiff(local: RepoEntry): Promise<{ ok: boolean; report: string } | null> {
+    return this.serializeRepoPull(repoRowKey(local.name),
+      () => this.pullLocalRepo(local, `pulling ${local.name}…`, "for a remote agent's diff"));
+  }
+
+  /**
+   * Run `pull` once every pull already queued for repo row `key` has settled.
+   * Two agents can finish pushing into the same repo, and `o` can pull while
+   * a merge's pull runs: each pull sees the one before it finished, and none
+   * overlaps git work in the clone.
+   */
+  private async serializeRepoPull<T>(key: string, pull: () => Promise<T>): Promise<T> {
+    const previous = this.remotePulls.get(key);
+    const run = (async () => {
+      await previous;
+      return pull();
     })();
-    // Two agents can finish pushing into the same repo. Let each pull see
-    // the result of its own push without overlapping git work in the clone.
-    this.remotePulls.set(key, pull);
+    const settled = run.then(() => {}, () => {});
+    this.remotePulls.set(key, settled);
     try {
-      await pull;
+      return await run;
     } finally {
-      if (this.remotePulls.get(key) === pull) this.remotePulls.delete(key);
+      if (this.remotePulls.get(key) === settled) this.remotePulls.delete(key);
     }
+  }
+
+  /**
+   * `ib pull` in `local`, with `entry` as a pending command in the header
+   * alert while it runs, `started` called once it shows; a throw is a failed
+   * pull. Null when `local` has no remote, and then nothing shows. watch.log
+   * gets `ib pull <path> <reason> succeeded|failed: <report>` with git's
+   * whole output; the result's `report` is the one-row notice form
+   * ({@link pullNoticeReport}).
+   */
+  private async pullLocalRepo(local: RepoEntry, entry: string, reason: string, started?: () => void): Promise<{ ok: boolean; report: string } | null> {
+    const pending = Symbol();
+    let result: IbCommandResult;
+    try {
+      if (!(await repoHasRemotes(local.path))) return null;
+      this.pendingLifecycle.set(pending, entry);
+      this.invalidate();
+      this.tui?.requestRender();
+      started?.();
+      result = await pullRepo(local.path);
+    } catch (err) {
+      result = { ok: false, exitCode: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (this.pendingLifecycle.delete(pending)) {
+        this.invalidate();
+        this.tui?.requestRender();
+      }
+    }
+    const shown = { ok: result.ok, stdout: lastCarriageReturnLine(result.stdout), stderr: lastCarriageReturnLine(result.stderr) };
+    const report = [shown.stdout, shown.stderr].filter(Boolean).join("\n");
+    logToWatchLog(`[peers] ib pull ${local.path} ${reason} ${result.ok ? "succeeded" : "failed"}: ${report.replace(/\s*\n\s*/g, " · ")}`);
+    return { ok: result.ok, report: pullNoticeReport(shown) };
   }
 
   /**

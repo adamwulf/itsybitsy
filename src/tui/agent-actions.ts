@@ -170,6 +170,13 @@ export interface ActionCtx {
   runRemoteSnapshot(row: Extract<RemoteEntry, { kind: "remote-agent" }>, width: number): Promise<import("../peers/remote-snapshot").RemoteSnapshotReply>;
   /** `S`'s note on a remote agent's snapshot `name`, written on its machine. */
   runRemoteSnapshotNote(row: Extract<RemoteEntry, { kind: "remote-agent" }>, name: string, note: string): Promise<void>;
+  /**
+   * `o` or `O` on a remote agent whose merge base this machine's `local` lacks:
+   * `ib pull` it, showing `pulling <repo>…` in the header alert (SPEC §20.4
+   * "Remote agent diffs"). Null when it has no remote to pull from; else
+   * whether the pull worked, and its report.
+   */
+  pullForRemoteDiff(local: RepoEntry): Promise<{ ok: boolean; report: string } | null>;
   /** Acknowledge a peer question on its machine (SPEC §20.5); it leaves the list at once. */
   acknowledgePeerQuestion(peer: NonNullable<PendingQuestion["peer"]>, id: string): Promise<void>;
   agentTree: {

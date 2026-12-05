@@ -188,6 +188,7 @@ function makeMockCtx(overrides?: {
     runRemoteSnapshot: async () => { throw new Error("Unexpected remote snapshot"); },
     runRemoteSnapshotNote: async () => { throw new Error("Unexpected remote snapshot note"); },
     acknowledgePeerQuestion: async () => { throw new Error("Unexpected peer acknowledge"); },
+    pullForRemoteDiff: async () => { throw new Error("Unexpected pull for a remote diff"); },
     get dialog() { return currentDialog; },
     peerService: null,
     remoteSelection: null,

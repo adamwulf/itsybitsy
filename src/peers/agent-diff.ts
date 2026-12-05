@@ -184,6 +184,18 @@ async function runGit(cwd: string, args: string[], options: { stdin?: Buffer; en
   return stdout.trim();
 }
 
+/**
+ * {@link prepareDiffCopy}'s refusal when this machine's repo lacks the merge
+ * base the agent's machine sent: a pull can bring it, so the remote handle
+ * pulls and tries once more (SPEC §20.4 "Remote agent diffs").
+ */
+export class MissingDiffBaseError extends Error {
+  constructor(readonly repo: string, readonly base: string, readonly machine: string) {
+    super(`Fetch or pull ${repo} first: commit ${base} from ${machine} is not in your copy`);
+    this.name = "MissingDiffBaseError";
+  }
+}
+
 /** The identity of the copy's manager-tip commit: `commit-tree` needs one, and the user's may be unset. */
 const COPY_COMMIT_IDENTITY = {
   GIT_AUTHOR_NAME: "itsybitsy", GIT_AUTHOR_EMAIL: "ib@localhost", GIT_COMMITTER_NAME: "itsybitsy", GIT_COMMITTER_EMAIL: "ib@localhost",
@@ -214,7 +226,7 @@ async function branchManagerTip(dir: string, cwd: string, base: string, { ref, p
  * `main` set to it, for the `manager` base the manager's branch built on it
  * ({@link branchManagerTip}), then the worktree patch applied to the index
  * and the working tree. Returns the copy's directory; on any failure the
- * copy is removed.
+ * copy is removed. Without the merge base it throws {@link MissingDiffBaseError}.
  */
 export async function prepareDiffCopy(repoPath: string, repo: string, machine: string, { base, patch, manager }: AgentDiff, root = transferStagingRoot()) {
   const dir = await mkdtemp(join(await stagingArea(root, "diffs"), "copy-"));
@@ -222,7 +234,7 @@ export async function prepareDiffCopy(repoPath: string, repo: string, machine: s
   try {
     await runGit(dir, ["clone", "--shared", "--no-checkout", "--", repoPath, cwd]);
     const check = await Bun.$`git cat-file -e ${base + "^{commit}"}`.cwd(cwd).quiet().nothrow();
-    if (check.exitCode) throw new Error(`Fetch or pull ${repo} first: commit ${base} from ${machine} is not in your copy`);
+    if (check.exitCode) throw new MissingDiffBaseError(repo, base, machine);
     await runGit(cwd, ["checkout", "--detach", base]);
     // The object can exist locally even when this machine's main is behind.
     await runGit(cwd, ["branch", "-f", "main", base]);

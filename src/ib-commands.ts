@@ -9906,18 +9906,24 @@ export const pullSpawnCtx = new SpawnContext();
  * and no further remote is attempted. Like `ib push`, every remote otherwise
  * gets its own attempt and status line.
  *
- * With `background` (`ib watch`'s automatic pulls), git runs with
- * {@link batchGitEnv}, `core.sshCommand` read from `/` through
- * `pullSpawnCtx`: nobody can answer a credential or host-key prompt there,
- * so one fails the fetch instead of waiting on the dashboard's terminal.
+ * With `background` (`ib watch`'s automatic pulls), nobody can answer a
+ * credential or host-key prompt, so one fails the fetch instead of waiting:
+ * git runs with {@link batchGitEnv}, `core.sshCommand` read in `repoPath`
+ * through `pullSpawnCtx` (so a checkout's own key, set in its config, still
+ * applies), and with `GIT_ASKPASS` empty, so git asks no askpass program
+ * (`GIT_ASKPASS`, `core.askPass`, `SSH_ASKPASS`) either. Credential helpers
+ * and the SSH agent still answer.
  */
 export async function pullRepo(repoPath: string, interactive = false, { background = false } = {}): Promise<IbCommandResult> {
   const target = await mainBranchAndRemotes(pullSpawnCtx, repoPath);
   if (!target.ok) return target.result;
-  const env = background ? await batchGitEnv(process.env, async () => {
-    const configured = await pullSpawnCtx.run(["git", "-C", "/", "config", "--get", "core.sshCommand"]);
-    return configured.exitCode === 0 ? configured.stdout : null;
-  }) : undefined;
+  const env = background ? {
+    ...await batchGitEnv(process.env, async () => {
+      const configured = await pullSpawnCtx.run(["git", "-C", repoPath, "config", "--get", "core.sshCommand"]);
+      return configured.exitCode === 0 ? configured.stdout : null;
+    }),
+    GIT_ASKPASS: "",
+  } : undefined;
   return pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, target.remotes, interactive, env);
 }
 

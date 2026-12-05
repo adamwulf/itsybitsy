@@ -14858,15 +14858,18 @@ describe("Unified peer repos in the Agents tree", () => {
         expect(dashboard.render(WIDTH)[0]).toContain(`${YELLOW}${PULLED}`);
         expect(stripAnsi(dashboard.render(WIDTH)[0]!)).not.toContain("pull ITSYBITSY…");
         expect(dashboard.dialog).toBeNull();
-        // The remotes check, then ib pull's own calls, with its read of the
-        // user's core.sshCommand for the background environment.
-        expect(gitCalls.map(cmd => cmd.slice(1, 4))).toEqual([
-          ["-C", LOCAL, "remote"], ["-C", LOCAL, "show-ref"], ["-C", LOCAL, "remote"], ["-C", "/", "config"],
-          ["-C", LOCAL, "symbolic-ref"], ["-C", LOCAL, "status"], ["-C", LOCAL, "fetch"], ["-C", LOCAL, "merge"],
+        // The remotes check, then ib pull's own calls.
+        expect(gitCalls.filter(cmd => cmd[3] !== "config").map(cmd => cmd.slice(1, 4))).toEqual([
+          ["-C", LOCAL, "remote"], ["-C", LOCAL, "show-ref"], ["-C", LOCAL, "remote"], ["-C", LOCAL, "symbolic-ref"],
+          ["-C", LOCAL, "status"], ["-C", LOCAL, "fetch"], ["-C", LOCAL, "merge"],
         ]);
-        // No prompt can wait on the dashboard's terminal: with no core.sshCommand
-        // (the config read failed), ssh runs in batch mode, and git never prompts.
-        expect(fetchEnvs).toEqual([await batchGitEnv(process.env, async () => null)]);
+        // The background environment reads core.sshCommand in the checkout,
+        // unless the user's GIT_SSH_COMMAND already names the ssh to run.
+        expect(gitCalls.filter(cmd => cmd[3] === "config")).toEqual(
+          process.env.GIT_SSH_COMMAND?.trim() ? [] : [["git", "-C", LOCAL, "config", "--get", "core.sshCommand"]]);
+        // No prompt can wait: ssh in batch mode (the config read found none
+        // here), no terminal prompt and no askpass program.
+        expect(fetchEnvs).toEqual([{ ...await batchGitEnv(process.env, async () => null), GIT_ASKPASS: "" }]);
         expect(fetchEnvs[0]!.GIT_TERMINAL_PROMPT).toBe("0");
         expect(await Bun.file(join(logDir, "watch.log")).text()).toMatch(new RegExp(
           `\\[peers\\] ib pull ${LOCAL} after ${WORKER_KEY} merged succeeded: ✓ origin: pulled main · Updating 1111111\\.\\.2222222 · Fast-forward · src/a\\.ts \\| 2 \\+- · 1 file changed, 1 insertion\\(\\+\\), 1 deletion\\(-\\)\\n$`));
@@ -15216,16 +15219,17 @@ describe("Unified peer repos in the Agents tree", () => {
         await gate.promise;
         return realPull(...args);
       });
-      // An older notice too long for the header's row.
+      // An older notice too long for the header's row, and a transfer in flight.
       dashboard.setNotice(`Laptop B/itsybitsy/worker-abc merged · ${"✓ origin: pulled main · Already up to date. · ".repeat(4)}`, "info");
+      service.set({ incoming: [{ id: "first", label: "Laptop B → worker-abc", bytes: 12_345_678, total: 98_765_432 }] });
       try {
         dashboard.handleInput("o");
         await waitFor(() => pull.mock.calls.length === 1, { message: "the pull" });
         expect(pull.mock.calls).toEqual([[local, false, { background: true }]]);
-        // The short notice replaces it, so the entry shows at the narrowest layout.
+        // Listed first, so neither pushes it past the header's cut at the narrowest layout.
         const header = dashboard.render(MIN_TERMINAL_WIDTH)[0]!;
         expect(header).toContain(`${YELLOW}pulling itsybitsy…`);
-        expect(stripAnsi(header)).toStartWith(`ib — itsybitsy lacks commit ${base.slice(0, 10)} from Laptop B  ·  pulling itsybitsy…`);
+        expect(stripAnsi(header)).toStartWith("ib — pulling itsybitsy…  ·  Laptop B/itsybitsy/worker-abc merged · ");
         // One o at a time, as before.
         dashboard.handleInput("o");
         expect(dashboard.notice).toBe("Diff tool is already launching");
@@ -15326,29 +15330,48 @@ describe("Unified peer repos in the Agents tree", () => {
         } finally { running--; }
       });
       const asked = spyOn(dashboard, "pullForRemoteDiff");
+      let merged: Promise<void> | undefined;
       try {
-        const merged = (dashboard as unknown as { pullAfterRemoteMerge(label: string, repo: string): Promise<void> })
+        merged = (dashboard as unknown as { pullAfterRemoteMerge(label: string, repo: string): Promise<void> })
           .pullAfterRemoteMerge(WORKER_KEY, "itsybitsy");
-        await waitFor(() => pull.mock.calls.length === 1, { message: "the merge's pull" });
+        await waitFor(() => started === 1, { message: "the merge's pull" });
         dashboard.handleInput("o");
         await waitFor(() => asked.mock.calls.length === 1, { message: "o's pull request" });
         await Bun.sleep(20);
         // o's pull waits its turn: the merge's entry shows, o's does not yet.
-        expect(pull).toHaveBeenCalledTimes(1);
+        expect(started).toBe(1);
         const waiting = stripAnsi(dashboard.render(WIDTH)[0]!);
         expect(waiting).toContain("pull itsybitsy…");
         expect(waiting).not.toContain("pulling itsybitsy…");
-        gate.resolve();
-        await merged;
-        await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
       } finally {
+        // Both pulls and the launch end before the spies go and the repos are removed.
         gate.resolve();
-        asked.mockRestore();
-        pull.mockRestore();
+        try {
+          await merged;
+          await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
+        } finally {
+          asked.mockRestore();
+          pull.mockRestore();
+        }
       }
       expect(started).toBe(2);
       expect(most).toBe(1);
       expect(dashboard.notice).toBe(`Opened diff vs merge-base with main in ${tool}`);
+    });
+
+    test("the pull keeps the checkout's own core.sshCommand, in batch mode, and asks no askpass program", async () => {
+      const { local, base, patch } = await scenario(true);
+      // A per-checkout key, as for a second GitHub account.
+      await git(local, "config", "core.sshCommand", "ssh -i ~/.ssh/work_key");
+      const { dashboard, tool } = await ready(local, base, patch);
+      const fetchEnvs: (Record<string, string | undefined> | undefined)[] = [];
+      const spawn = Bun.spawn as SpawnFn;
+      pullSpawnCtx.set((cmd, opts) => {
+        if (cmd[3] === "fetch") fetchEnvs.push(opts?.env);
+        return spawn(cmd, opts);
+      });
+      expect(await pressO(dashboard)).toBe(`Opened diff vs merge-base with main in ${tool}`);
+      expect(fetchEnvs).toEqual([{ ...await batchGitEnv(process.env, async () => "ssh -i ~/.ssh/work_key"), GIT_ASKPASS: "" }]);
     });
 
     test("without a remote to pull from, or with the name registered twice here, the refusal stands and nothing is pulled", async () => {

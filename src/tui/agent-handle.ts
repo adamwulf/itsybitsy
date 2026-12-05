@@ -639,7 +639,7 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
         if (!(err instanceof MissingDiffBaseError)) throw err;
         const machine = row.peerName;
         const short = diff.base.slice(0, SHORT_BASE_CHARS);
-        const pull = await ctx.pullForRemoteDiff(local, `${repo} lacks commit ${short} from ${machine}`);
+        const pull = await ctx.pullForRemoteDiff(local);
         if (!pull) throw err;
         try {
           return await copy(diff);

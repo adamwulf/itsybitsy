@@ -989,6 +989,8 @@ export class DashboardComponent implements Component {
   }
   private selectedReceipt: string | undefined;
   private pendingLifecycle = new Map<string | symbol, string>();
+  /** Pending entries the header alert lists first, ahead of the notice and the transfers: a remote diff's `pulling <repo>…`. */
+  private readonly leadingPending = new Map<string | symbol, string>();
   private readonly remotePulls = new Map<string, Promise<void>>();
   private pendingRemoteSends = new Map<string, agentActions.TransferProgress & { id: string; peerId: string; target: SendTarget; label: string; controller: AbortController; done: Promise<void> }>();
   /** The pending fan-outs with remote recipients (plan Phase 12), oldest first: one header entry each. */
@@ -2362,17 +2364,17 @@ export class DashboardComponent implements Component {
   /**
    * `o` or `O` on a remote agent whose merge base this machine's `local`
    * lacks (SPEC §20.4 "Remote agent diffs"): `ib pull` it, after any pull
-   * already running there, with `pulling <repo>…` in yellow in the header
-   * alert until it ends and `notice`, short, as the notice when it starts,
-   * so an older, longer notice does not hide the entry. Null, pulling
-   * nothing, when `local` has no remote or, as for a pull after a peer
-   * merge, its registry name matches more than one repo here.
+   * already running there, with `pulling <repo>…` in yellow first in the
+   * header alert until it ends, so no notice or transfer pushes it past the
+   * header's cut. Null, pulling nothing, when `local` has no remote or, as
+   * for a pull after a peer merge, its registry name matches more than one
+   * repo here.
    */
-  pullForRemoteDiff(local: RepoEntry, notice: string): Promise<{ ok: boolean; report: string } | null> {
+  pullForRemoteDiff(local: RepoEntry): Promise<{ ok: boolean; report: string } | null> {
     const key = repoRowKey(local.name);
     return this.serializeRepoPull(key, async () => {
       if (this.repos.filter(entry => repoRowKey(entry.name) === key).length !== 1) return null;
-      return this.pullLocalRepo(local, `pulling ${local.name}…`, "for a remote agent's diff", () => this.setNotice(notice, "info"));
+      return this.pullLocalRepo(local, `pulling ${local.name}…`, "for a remote agent's diff", undefined, this.leadingPending);
     });
   }
 
@@ -2399,20 +2401,23 @@ export class DashboardComponent implements Component {
 
   /**
    * `ib pull` in `local`, with `entry` as a pending command in the header
-   * alert while it runs, `started` called once it shows; a throw is a failed
-   * pull. It runs as a background pull ({@link pullRepo}'s `background`), so
+   * alert while it runs (in `entries`: `pendingLifecycle`, or
+   * `leadingPending` to list it first), `started` called once it shows; a
+   * throw is a failed pull. It runs as a background pull ({@link pullRepo}'s `background`), so
    * a credential or host-key prompt fails it instead of waiting on the
    * dashboard's terminal. Null when `local` has no remote, and then nothing
    * shows. watch.log gets `ib pull <path> <reason> succeeded|failed:
    * <report>` with git's whole output; the result's `report` is the one-row
    * notice form ({@link pullNoticeReport}).
    */
-  private async pullLocalRepo(local: RepoEntry, entry: string, reason: string, started?: () => void): Promise<{ ok: boolean; report: string } | null> {
+  private async pullLocalRepo(
+    local: RepoEntry, entry: string, reason: string, started?: () => void, entries = this.pendingLifecycle,
+  ): Promise<{ ok: boolean; report: string } | null> {
     const pending = Symbol();
     let result: IbCommandResult;
     try {
       if (!(await repoHasRemotes(local.path))) return null;
-      this.pendingLifecycle.set(pending, entry);
+      entries.set(pending, entry);
       this.invalidate();
       this.tui?.requestRender();
       started?.();
@@ -2420,7 +2425,7 @@ export class DashboardComponent implements Component {
     } catch (err) {
       result = { ok: false, exitCode: 1, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
     } finally {
-      if (this.pendingLifecycle.delete(pending)) {
+      if (entries.delete(pending)) {
         this.invalidate();
         this.tui?.requestRender();
       }
@@ -4349,10 +4354,11 @@ export class DashboardComponent implements Component {
     const remoteCoordinator = remoteView && remote.kind === "remote-coordinator" ? remote : null;
     const isFullWidth = remoteCoordinator !== null || (!remoteView && (isCoordinatorView || FULL_WIDTH_MODES.has(this.rightPane.mode)));
 
-    // Header. Its alert shows the transient notice, then each peer transfer in
-    // flight (SPEC §20.5), then each pending remote lifecycle command, so none
-    // of them adds a row and shifts the layout. The transfer Esc acts on goes
-    // first, so its hint survives a cut header.
+    // Header. Its alert shows a remote diff's pull (leadingPending), the
+    // transient notice, then each peer transfer in flight (SPEC §20.5), then
+    // each pending remote lifecycle command, so none of them adds a row and
+    // shifts the layout. Among the transfers, the one Esc acts on goes first,
+    // so its hint survives a cut header; the pull's short entry leaves room.
     const cancellableSend = this.escapeSend();
     const escFanOut = this.escapeFanOut();
     const incoming = this.peerService?.view().incoming ?? [];
@@ -4375,6 +4381,7 @@ export class DashboardComponent implements Component {
     ].sort((a, b) => Number(b.esc) - Number(a.esc)).map((transfer) => transfer.text);
     const noticeColor = this.lastSentNoticeKind === "error" ? RED : YELLOW;
     const alerts = [
+      ...[...this.leadingPending.values()].map((pending) => `${YELLOW}${pending}${RESET}`),
       ...(this.lastSentNotice ? [`${noticeColor}${this.lastSentNotice}${RESET}`] : []),
       ...transfers.map((transfer) => `${YELLOW}${transfer}${RESET}`),
       ...[...this.pendingLifecycle.values()].map((pending) => `${YELLOW}${pending}${RESET}`),

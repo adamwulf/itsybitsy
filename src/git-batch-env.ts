@@ -12,9 +12,11 @@
  * which takes no `-o`); else ssh runs as `ssh -o BatchMode=yes`.
  * `GIT_TERMINAL_PROMPT=0` is always set.
  *
- * Clone here adds a transport limit on top (`cloneEnv` in clone-repo.ts);
- * the automatic pulls do not, since a registered repo's remotes are the
- * user's own and may be local paths.
+ * Clone here adds a transport limit on top (`cloneEnv` in clone-repo.ts).
+ * The automatic pulls (`pullRepo`'s `background` in ib-commands.ts) do not,
+ * since a registered repo's remotes are the user's own and may be local
+ * paths; they read `core.sshCommand` in the checkout and also turn off
+ * askpass programs.
  */
 export async function batchGitEnv(
   base: Record<string, string | undefined>,

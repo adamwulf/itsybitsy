@@ -10076,8 +10076,9 @@ export async function repoHasRemotes(repoPath: string): Promise<boolean> {
  * The body of {@link pullRepo}: bring `branch`, which must be checked out in
  * `repoPath`, up to date with each of `remotes`. `ib merge` runs it too,
  * through its own spawn context, before it merges into the main branch
- * (SPEC.md §3.4). The checkout is checked again after each fetch, so a
- * branch switched to while a fetch ran is never the one updated. With
+ * (SPEC.md §3.4). The checkout is checked again after each successful fetch
+ * and before a rebase, so a branch switched to meanwhile is not the one
+ * updated. With
  * `quiet` (an automatic pull), every git gets its `env` as its whole
  * environment, and each `git fetch` is stopped after its `fetchTimeoutMs`
  * ({@link runWithDeadline}).
@@ -10120,6 +10121,11 @@ async function pullBranchFromRemotes(
     anyFailed = true;
     lines.push(`✗ ${remote}: ${err.replace(/\n/g, "\n  ")}`);
   };
+  const stillCheckedOut = async () => {
+    const current = await git("symbolic-ref", "--quiet", "--short", "HEAD");
+    return current.exitCode === 0 && current.stdout === branch;
+  };
+  const switched = `'${branch}' is no longer checked out in ${repoPath}; not updating it`;
   for (const remote of remotes) {
     const upstream = `${remote}/${branch}`;
     const fetch = await fetchFrom(remote);
@@ -10130,9 +10136,8 @@ async function pullBranchFromRemotes(
     // A fetch can take a while (an automatic pull allows it a minute): if
     // another branch was checked out meanwhile, the merge or rebase below
     // would move that branch instead.
-    const current = await git("symbolic-ref", "--quiet", "--short", "HEAD");
-    if (current.exitCode !== 0 || current.stdout !== branch) {
-      fail(remote, `'${branch}' is no longer checked out in ${repoPath}; not updating it`);
+    if (!await stillCheckedOut()) {
+      fail(remote, switched);
       break;
     }
     const merge = await git("merge", "--ff-only", upstream);
@@ -10146,8 +10151,9 @@ async function pullBranchFromRemotes(
     // (upstream) does this, as does a remote with unrelated history. In a ref
     // glob `*` matches "/", so the exclude keeps out branches like
     // origin/feature/main. Both counts fail when the remote has no main.
-    const replayed = await git("rev-list", "--count", `${upstream}..HEAD`);
-    const unpublished = await git("rev-list", "--count", `${upstream}..HEAD`,
+    const local = `refs/heads/${branch}`;
+    const replayed = await git("rev-list", "--count", `${upstream}..${local}`);
+    const unpublished = await git("rev-list", "--count", `${upstream}..${local}`,
       "--not", `--exclude=*/*/${branch}`, `--remotes=*/${branch}`);
     if (replayed.exitCode !== 0 || unpublished.exitCode !== 0) {
       fail(remote, merge.stderr || merge.stdout || `exit ${merge.exitCode}`);
@@ -10156,6 +10162,11 @@ async function pullBranchFromRemotes(
     if (replayed.stdout !== unpublished.stdout) {
       fail(remote, `${branch} has diverged from ${upstream}, and rebasing onto it would rewrite commits already on another remote's ${branch}; not rebasing`);
       continue;
+    }
+    // The rebase rewrites whatever is checked out: check once more.
+    if (!await stillCheckedOut()) {
+      fail(remote, switched);
+      break;
     }
     const rebase = await git("rebase", "--rebase-merges", upstream);
     if (rebase.exitCode === 0) {

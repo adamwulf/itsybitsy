@@ -469,20 +469,49 @@ describe("pullRepo", () => {
   test("a branch checked out while the fetch runs is not updated in main's place", async () => {
     await commitFile(other, "a.txt", "two\n", "second");
     await git(other, "push", "-q", "origin", "main");
+    // A second remote, after origin, that the pull must not go on to.
+    await git(local, "remote", "add", "upstream", origin);
     const before = await git(local, "rev-parse", "main");
+    const fetched: string[] = [];
     const spawn = identity.spawn;
-    pullSpawnCtx.set((cmd, opts) => cmd[3] === "fetch"
-      // The user switches branches while the fetch is under way.
-      ? spawn(["sh", "-c", 'git -C "$0" checkout -q -b feature && exec "$@"', local, ...cmd], opts)
-      : spawn(cmd, opts));
+    pullSpawnCtx.set((cmd, opts) => {
+      if (cmd[3] !== "fetch") return spawn(cmd, opts);
+      fetched.push(cmd[4]!);
+      // The user switches branches while the first fetch is under way.
+      return fetched.length === 1
+        ? spawn(["sh", "-c", 'git -C "$0" checkout -q -b feature && exec "$@"', local, ...cmd], opts)
+        : spawn(cmd, opts);
+    });
+
+    const result = await pullRepo(local, false, { background: true });
+
+    expect(result.ok).toBe(false);
+    expect(result.stdout).toBe(`✗ origin: 'main' is no longer checked out in ${local}; not updating it`);
+    expect(fetched).toEqual(["origin"]);
+    expect(await git(local, "rev-parse", "--abbrev-ref", "HEAD")).toBe("feature");
+    expect(await git(local, "rev-parse", "feature")).toBe(before);
+    expect(await git(local, "rev-parse", "main")).toBe(before);
+  });
+
+  test("a branch checked out while a diverged pull weighs its rebase is not rebased", async () => {
+    await commitFile(other, "b.txt", "theirs\n", "theirs");
+    await git(other, "push", "-q", "origin", "main");
+    const mine = await commitFile(local, "c.txt", "mine\n", "mine");
+    let revLists = 0;
+    const spawn = identity.spawn;
+    pullSpawnCtx.set((cmd, opts) => {
+      if (cmd[3] !== "rev-list" || ++revLists > 1) return spawn(cmd, opts);
+      // The user switches branches after the merge could not fast-forward.
+      return spawn(["sh", "-c", 'git -C "$0" checkout -q -b feature && exec "$@"', local, ...cmd], opts);
+    });
 
     const result = await pullRepo(local, false, { background: true });
 
     expect(result.ok).toBe(false);
     expect(result.stdout).toBe(`✗ origin: 'main' is no longer checked out in ${local}; not updating it`);
     expect(await git(local, "rev-parse", "--abbrev-ref", "HEAD")).toBe("feature");
-    expect(await git(local, "rev-parse", "feature")).toBe(before);
-    expect(await git(local, "rev-parse", "main")).toBe(before);
+    expect(await git(local, "rev-parse", "feature")).toBe(mine);
+    expect(await git(local, "rev-parse", "main")).toBe(mine);
   });
 
   describe("ib watch's quit and a background pull past its fetch", () => {

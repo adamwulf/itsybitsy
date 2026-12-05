@@ -5228,7 +5228,8 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     // Warnings stay on watch.log through the whole shutdown: stderr is this
     // terminal, which may not be reading, and a direct write there could
     // block before the exit drain. The flag clears after the drain (below).
-    agentActions.killActiveDiffProc();
+    // A diff still getting ready (a remote diff's pull) opens no tool now.
+    agentActions.stopDiffTools();
     dashboard.stopPolling();
     watcher.stop();
     // No orphan scan starts from here on; one already running is not waited out.

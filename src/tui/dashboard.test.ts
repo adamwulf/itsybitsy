@@ -14868,8 +14868,8 @@ describe("Unified peer repos in the Agents tree", () => {
         expect(gitCalls.filter(cmd => cmd[3] === "config")).toEqual(
           process.env.GIT_SSH_COMMAND?.trim() ? [] : [["git", "-C", LOCAL, "config", "--get", "core.sshCommand"]]);
         // No prompt can wait: ssh in batch mode (the config read found none
-        // here), no terminal prompt and no askpass program.
-        expect(fetchEnvs).toEqual([{ ...await batchGitEnv(process.env, async () => null), GIT_ASKPASS: "" }]);
+        // here), no terminal prompt, no askpass program, no credential manager sign-in.
+        expect(fetchEnvs).toEqual([{ ...await batchGitEnv(process.env, async () => null), GIT_ASKPASS: "", GCM_INTERACTIVE: "false" }]);
         expect(fetchEnvs[0]!.GIT_TERMINAL_PROMPT).toBe("0");
         expect(await Bun.file(join(logDir, "watch.log")).text()).toMatch(new RegExp(
           `\\[peers\\] ib pull ${LOCAL} after ${WORKER_KEY} merged succeeded: ✓ origin: pulled main · Updating 1111111\\.\\.2222222 · Fast-forward · src/a\\.ts \\| 2 \\+- · 1 file changed, 1 insertion\\(\\+\\), 1 deletion\\(-\\)\\n$`));
@@ -15136,7 +15136,7 @@ describe("Unified peer repos in the Agents tree", () => {
 
   describe("remote o when this machine's repo lacks the merge base", () => {
     const git = (cwd: string, ...args: string[]) =>
-      Bun.$`git -c user.name=test -c user.email=test@example.org ${args}`.cwd(cwd).quiet();
+      Bun.$`git -c user.name=test -c user.email=test@example.org -c commit.gpgsign=false ${args}`.cwd(cwd).quiet();
     const head = async (cwd: string) => (await git(cwd, "rev-parse", "HEAD")).text().trim();
     let root: string;
     let stage: ReturnType<typeof spyOn>;
@@ -15150,6 +15150,7 @@ describe("Unified peer repos in the Agents tree", () => {
       const active = agentActions.getActiveDiffProc();
       agentActions.killActiveDiffProc();
       await active?.proc.exited;
+      agentActions.resetDiffToolsStopped();
       pullSpawnCtx.reset();
       stage.mockRestore();
       await rm(root, { recursive: true, force: true });
@@ -15249,6 +15250,33 @@ describe("Unified peer repos in the Agents tree", () => {
       const dir = join(root, "staging", "diffs", diffs[0]!);
       expect((await Bun.file(join(dir, "launched")).text()).trim()).toBe(base);
       expect(await Bun.file(join(dir, "repo/tracked")).text()).toBe("the agent's edit\n");
+    });
+
+    test("a quit while the pull runs opens no tool when the copy gets ready", async () => {
+      const { local, base, patch } = await scenario(true);
+      const { dashboard } = await ready(local, base, patch);
+      const gate = Promise.withResolvers<void>();
+      const realPull = ibCommands.pullRepo;
+      const pull = spyOn(ibCommands, "pullRepo").mockImplementation(async (...args) => {
+        await gate.promise;
+        return realPull(...args);
+      });
+      try {
+        dashboard.handleInput("o");
+        await waitFor(() => pull.mock.calls.length === 1, { message: "the pull" });
+        // What the dashboard's quit does first.
+        agentActions.stopDiffTools();
+      } finally {
+        gate.resolve();
+        await waitFor(() => !agentActions.getDiffToolLaunching(), { message: "o's launch to end" });
+        pull.mockRestore();
+      }
+      expect(await head(local)).toBe(base);
+      expect(agentActions.getActiveDiffProc()).toBeNull();
+      expect(dashboard.notice).not.toStartWith("Opened diff");
+      const diffs = await readdir(join(root, "staging", "diffs"));
+      expect(diffs).toHaveLength(1);
+      expect(await Bun.file(join(root, "staging", "diffs", diffs[0]!, "launched")).exists()).toBe(false);
     });
 
     test("a pull that does not bring the base says it pulled, and to push it from the agent's machine; the errors list has it whole", async () => {
@@ -15359,7 +15387,7 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(dashboard.notice).toBe(`Opened diff vs merge-base with main in ${tool}`);
     });
 
-    test("the pull keeps the checkout's own core.sshCommand, in batch mode, and asks no askpass program", async () => {
+    test("the pull keeps the checkout's own core.sshCommand, in batch mode, and asks no askpass program or credential manager", async () => {
       const { local, base, patch } = await scenario(true);
       // A per-checkout key, as for a second GitHub account.
       await git(local, "config", "core.sshCommand", "ssh -i ~/.ssh/work_key");
@@ -15370,8 +15398,21 @@ describe("Unified peer repos in the Agents tree", () => {
         if (cmd[3] === "fetch") fetchEnvs.push(opts?.env);
         return spawn(cmd, opts);
       });
-      expect(await pressO(dashboard)).toBe(`Opened diff vs merge-base with main in ${tool}`);
-      expect(fetchEnvs).toEqual([{ ...await batchGitEnv(process.env, async () => "ssh -i ~/.ssh/work_key"), GIT_ASKPASS: "" }]);
+      // The user's own GIT_SSH_COMMAND would win over the checkout's setting.
+      const userSsh = process.env.GIT_SSH_COMMAND;
+      delete process.env.GIT_SSH_COMMAND;
+      try {
+        expect(await pressO(dashboard)).toBe(`Opened diff vs merge-base with main in ${tool}`);
+      } finally {
+        if (userSsh !== undefined) process.env.GIT_SSH_COMMAND = userSsh;
+      }
+      expect(fetchEnvs).toHaveLength(1);
+      expect(fetchEnvs[0]).toMatchObject({
+        GIT_SSH_COMMAND: "ssh -i ~/.ssh/work_key -o BatchMode=yes",
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_ASKPASS: "",
+        GCM_INTERACTIVE: "false",
+      });
     });
 
     test("without a remote to pull from, or with the name registered twice here, the refusal stands and nothing is pulled", async () => {

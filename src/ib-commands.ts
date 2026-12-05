@@ -9910,21 +9910,73 @@ export const pullSpawnCtx = new SpawnContext();
  * credential or host-key prompt, so one fails the fetch instead of waiting:
  * git runs with {@link batchGitEnv}, `core.sshCommand` read in `repoPath`
  * through `pullSpawnCtx` (so a checkout's own key, set in its config, still
- * applies), and with `GIT_ASKPASS` empty, so git asks no askpass program
- * (`GIT_ASKPASS`, `core.askPass`, `SSH_ASKPASS`) either. Credential helpers
- * and the SSH agent still answer.
+ * applies), with `GIT_ASKPASS` empty, so git asks no askpass program
+ * (`GIT_ASKPASS`, `core.askPass`, `SSH_ASKPASS`) either, and with
+ * `GCM_INTERACTIVE=false`, so Git Credential Manager uses what it has cached
+ * and fails instead of opening a sign-in. Credential helpers and the SSH
+ * agent still answer. Each `git fetch` is also stopped after
+ * `fetchTimeoutMs` ({@link BACKGROUND_FETCH_TIMEOUT_MS}), so a remote that
+ * stops answering cannot hold the pull, and the dashboard waiting on it,
+ * forever.
  */
-export async function pullRepo(repoPath: string, interactive = false, { background = false } = {}): Promise<IbCommandResult> {
+export async function pullRepo(
+  repoPath: string,
+  interactive = false,
+  { background = false, fetchTimeoutMs = BACKGROUND_FETCH_TIMEOUT_MS } = {},
+): Promise<IbCommandResult> {
   const target = await mainBranchAndRemotes(pullSpawnCtx, repoPath);
   if (!target.ok) return target.result;
-  const env = background ? {
-    ...await batchGitEnv(process.env, async () => {
-      const configured = await pullSpawnCtx.run(["git", "-C", repoPath, "config", "--get", "core.sshCommand"]);
-      return configured.exitCode === 0 ? configured.stdout : null;
-    }),
-    GIT_ASKPASS: "",
+  const quiet = background ? {
+    env: {
+      ...await batchGitEnv(process.env, async () => {
+        const configured = await pullSpawnCtx.run(["git", "-C", repoPath, "config", "--get", "core.sshCommand"]);
+        return configured.exitCode === 0 ? configured.stdout : null;
+      }),
+      GIT_ASKPASS: "",
+      GCM_INTERACTIVE: "false",
+    },
+    fetchTimeoutMs,
   } : undefined;
-  return pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, target.remotes, interactive, env);
+  return pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, target.remotes, interactive, quiet);
+}
+
+/** How long one `git fetch` of an automatic pull ({@link pullRepo}'s `background`) may run before it is stopped. */
+export const BACKGROUND_FETCH_TIMEOUT_MS = 60_000;
+
+/** How long a stopped fetch gets, after SIGTERM, to clean up its lock files before SIGKILL. */
+const FETCH_STOP_GRACE_MS = 2_000;
+
+/**
+ * `cmd` as {@link runCmd} runs it, with `env`, but stopped after `ms`. It runs
+ * in its own process group (`detached`), so the ssh or HTTPS helper git
+ * started is stopped with it: SIGTERM first, so git removes its lock files,
+ * then SIGKILL after {@link FETCH_STOP_GRACE_MS}. A stopped run fails (exit
+ * 124) with `<what> timed out after <seconds> s`.
+ */
+async function runWithDeadline(spawn: SpawnFn, cmd: string[], env: NodeJS.ProcessEnv, ms: number, what: string) {
+  const proc = spawn(cmd, { stdout: "pipe", stderr: "pipe", env, detached: true });
+  const done = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); });
+  const result = await Promise.race([done, expired]);
+  clearTimeout(timer);
+  if (result) {
+    const [stdout, stderr, exitCode] = result;
+    return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode };
+  }
+  const signal = (name: NodeJS.Signals) => {
+    if (proc.pid !== undefined) {
+      try { process.kill(-proc.pid, name); } catch { /* the group is gone */ }
+    }
+    proc.kill?.(name);
+  };
+  signal("SIGTERM");
+  const stopped = await Promise.race([proc.exited.then(() => true), Bun.sleep(FETCH_STOP_GRACE_MS).then(() => false)]);
+  if (!stopped) {
+    signal("SIGKILL");
+    await proc.exited;
+  }
+  return { stdout: "", stderr: `${what} timed out after ${ms / 1000} s`, exitCode: 124 };
 }
 
 /**
@@ -9941,7 +9993,9 @@ export async function repoHasRemotes(repoPath: string): Promise<boolean> {
  * The body of {@link pullRepo}: bring `branch`, which must be checked out in
  * `repoPath`, up to date with each of `remotes`. `ib merge` runs it too,
  * through its own spawn context, before it merges into the main branch
- * (SPEC.md §3.4). Every git gets `env` as its whole environment when given.
+ * (SPEC.md §3.4). With `quiet` (an automatic pull), every git gets its `env`
+ * as its whole environment, and each `git fetch` is stopped after its
+ * `fetchTimeoutMs` ({@link runWithDeadline}).
  */
 async function pullBranchFromRemotes(
   ctx: SpawnContext,
@@ -9949,9 +10003,12 @@ async function pullBranchFromRemotes(
   branch: string,
   remotes: string[],
   interactive: boolean,
-  env?: NodeJS.ProcessEnv,
+  quiet?: { env: NodeJS.ProcessEnv; fetchTimeoutMs: number },
 ): Promise<IbCommandResult> {
-  const git = (...args: string[]) => ctx.run(["git", "-C", repoPath, ...args], env);
+  const git = (...args: string[]) => ctx.run(["git", "-C", repoPath, ...args], quiet?.env);
+  const fetchFrom = (remote: string) => quiet
+    ? runWithDeadline(ctx.fn, ["git", "-C", repoPath, "fetch", remote], quiet.env, quiet.fetchTimeoutMs, `git fetch ${remote}`)
+    : git("fetch", remote);
 
   const head = await git("symbolic-ref", "--quiet", "--short", "HEAD");
   if (head.exitCode !== 0 || head.stdout !== branch) {
@@ -9980,7 +10037,7 @@ async function pullBranchFromRemotes(
   };
   for (const remote of remotes) {
     const upstream = `${remote}/${branch}`;
-    const fetch = await git("fetch", remote);
+    const fetch = await fetchFrom(remote);
     if (fetch.exitCode !== 0) {
       fail(remote, fetch.stderr || fetch.stdout || `exit ${fetch.exitCode}`);
       continue;

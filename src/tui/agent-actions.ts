@@ -116,6 +116,22 @@ export function killActiveDiffProc() {
   }
 }
 
+/** Set once the dashboard is quitting: an `o`/`O` still getting its copy ready (a remote diff's pull) then opens no tool. */
+let diffToolsStopped = false;
+
+/**
+ * Shutdown: kill the active diff process and open no further one, so a diff
+ * whose copy gets ready while the dashboard finishes quitting does not leave
+ * an orphan tool behind.
+ */
+export function stopDiffTools() {
+  diffToolsStopped = true;
+  killActiveDiffProc();
+}
+
+/** Test helper: undo {@link stopDiffTools}. */
+export function resetDiffToolsStopped() { diffToolsStopped = false; }
+
 /**
  * A peer request's header status (SPEC §20.5): the bytes written to the link,
  * then, once `sent`, the wait for the peer's reply. Written bytes can still be
@@ -2388,6 +2404,7 @@ async function openDiffTool(ctx: ActionCtx, target: DiffTarget | null) {
 }
 
 function launchDiffTool(ctx: ActionCtx, cwd: string, tool: string, agentId: string, managerRef?: string) {
+  if (diffToolsStopped) return;
   // Run diff tool in the worktree against the resolved base ref.
   // 'exec' replaces bash so kill signals reach the actual process tree.
   // WEBDIFF_RUN_IN_PROCESS=1 prevents webdiff from forking/detaching, keeping

@@ -9943,40 +9943,87 @@ export async function pullRepo(
 /** How long one `git fetch` of an automatic pull ({@link pullRepo}'s `background`) may run before it is stopped. */
 export const BACKGROUND_FETCH_TIMEOUT_MS = 60_000;
 
-/** How long a stopped fetch gets, after SIGTERM, to clean up its lock files before SIGKILL. */
+/** How long a stopped fetch's process group gets, after SIGTERM, to exit (git removes its lock files) before SIGKILL. */
 const FETCH_STOP_GRACE_MS = 2_000;
 
+/** The stop of each {@link runWithDeadline} fetch running now, for {@link stopBackgroundFetches}. */
+const runningFetches = new Set<() => Promise<void>>();
+/** Set by {@link stopBackgroundFetches}: no further automatic-pull fetch starts. */
+let backgroundFetchesStopped = false;
+
 /**
- * `cmd` as {@link runCmd} runs it, with `env`, but stopped after `ms`. It runs
- * in its own process group (`detached`), so the ssh or HTTPS helper git
- * started is stopped with it: SIGTERM first, so git removes its lock files,
- * then SIGKILL after {@link FETCH_STOP_GRACE_MS}. A stopped run fails (exit
- * 124) with `<what> timed out after <seconds> s`.
+ * `ib watch`'s quit: stop every automatic-pull fetch running now (as a
+ * timeout would, so nothing it started outlives the dashboard) and start no
+ * more; a pull still queued then fails at its fetch.
+ */
+export async function stopBackgroundFetches(): Promise<void> {
+  backgroundFetchesStopped = true;
+  await Promise.all([...runningFetches].map((stop) => stop()));
+}
+
+/** Test helper: undo {@link stopBackgroundFetches}. */
+export function resetBackgroundFetchesStopped(): void {
+  backgroundFetchesStopped = false;
+}
+
+/** Whether process group `pgid` still has a member (EPERM: one this process may not signal). */
+function processGroupAlive(pgid: number): boolean {
+  try {
+    process.kill(-pgid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
+  }
+}
+
+/**
+ * `cmd` as {@link runCmd} runs it, with `env`, but stopped after `ms`, or by
+ * {@link stopBackgroundFetches}. It runs in its own process group
+ * (`detached`), and a stop takes the whole group: SIGTERM, so git removes its
+ * lock files; then, once the group is empty or {@link FETCH_STOP_GRACE_MS}
+ * has passed, SIGKILL for any member still there, such as an ssh wrapper that
+ * outlived git. A timed-out run fails (exit 124) with `<what> timed out after
+ * <seconds> s`; a run stopped for the quit, or not started after it, fails
+ * with `<what> stopped: ib watch is quitting`.
  */
 async function runWithDeadline(spawn: SpawnFn, cmd: string[], env: NodeJS.ProcessEnv, ms: number, what: string) {
+  const quitting = { stdout: "", stderr: `${what} stopped: ib watch is quitting`, exitCode: 1 };
+  if (backgroundFetchesStopped) return quitting;
   const proc = spawn(cmd, { stdout: "pipe", stderr: "pipe", env, detached: true });
-  const done = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), ms); });
-  const result = await Promise.race([done, expired]);
-  clearTimeout(timer);
-  if (result) {
-    const [stdout, stderr, exitCode] = result;
-    return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode };
-  }
   const signal = (name: NodeJS.Signals) => {
     if (proc.pid !== undefined) {
       try { process.kill(-proc.pid, name); } catch { /* the group is gone */ }
     }
     proc.kill?.(name);
   };
-  signal("SIGTERM");
-  const stopped = await Promise.race([proc.exited.then(() => true), Bun.sleep(FETCH_STOP_GRACE_MS).then(() => false)]);
-  if (!stopped) {
+  let killing: Promise<void> | undefined;
+  const kill = () => killing ??= (async () => {
+    signal("SIGTERM");
+    const until = performance.now() + FETCH_STOP_GRACE_MS;
+    await Promise.race([proc.exited, Bun.sleep(FETCH_STOP_GRACE_MS)]);
+    while (proc.pid !== undefined && processGroupAlive(proc.pid) && performance.now() < until) await Bun.sleep(20);
     signal("SIGKILL");
     await proc.exited;
+  })();
+  // The quit's stop also ends the wait below: git's pipes can stay open while a helper lingers.
+  const quit = Promise.withResolvers<"quit">();
+  const stopForQuit = () => { quit.resolve("quit"); return kill(); };
+  runningFetches.add(stopForQuit);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const done = Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+    const expired = new Promise<"timeout">((resolve) => { timer = setTimeout(() => resolve("timeout"), ms); });
+    const result = await Promise.race([done, expired, quit.promise]);
+    if (Array.isArray(result)) {
+      const [stdout, stderr, exitCode] = result;
+      return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode };
+    }
+    await kill();
+    return result === "timeout" ? { stdout: "", stderr: `${what} timed out after ${ms / 1000} s`, exitCode: 124 } : quitting;
+  } finally {
+    clearTimeout(timer);
+    runningFetches.delete(stopForQuit);
   }
-  return { stdout: "", stderr: `${what} timed out after ${ms / 1000} s`, exitCode: 124 };
 }
 
 /**

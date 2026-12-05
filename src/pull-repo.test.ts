@@ -3,7 +3,7 @@ import { existsSync } from "fs";
 import { chmod, mkdtemp, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
-import { pullRepo, pullSpawnCtx, repoHasRemotes } from "./ib-commands";
+import { pullRepo, pullSpawnCtx, repoHasRemotes, resetBackgroundFetchesStopped, stopBackgroundFetches } from "./ib-commands";
 import { runIsolatedCli } from "./test-cli-runner";
 import { makeGitIdentity, type GitIdentity } from "./test-git-identity";
 import { waitFor } from "./test-utils";
@@ -351,42 +351,67 @@ describe("pullRepo", () => {
 
   // ib watch's automatic pulls (SPEC §20.4): a remote that stops answering
   // fails the pull instead of holding it, and ssh goes with the stopped git.
-  test("a background pull stops a fetch that stalls, with the ssh it started, and reports the timeout", async () => {
-    const pidFile = join(root, "ssh.pid");
-    const stalledSsh = join(root, "stalled-ssh");
-    await Bun.write(stalledSsh, `#!/bin/sh\necho $$ > ${JSON.stringify(pidFile)}\nexec sleep 10\n`);
-    await chmod(stalledSsh, 0o755);
-    await git(local, "remote", "add", "stalled", "ssh://example.invalid/repo.git");
-    await git(local, "config", "core.sshCommand", stalledSsh);
-    // The background env's GIT_SSH_COMMAND comes from the checkout's core.sshCommand,
-    // unless the developer's own GIT_SSH_COMMAND is set.
-    const userSsh = process.env.GIT_SSH_COMMAND;
-    delete process.env.GIT_SSH_COMMAND;
-    // identity.spawn would replace the background env; keep it, plus the test identity.
-    const spawn = Bun.spawn as SpawnFn;
-    pullSpawnCtx.set((cmd, opts) => spawn(cmd, {
-      stdout: "pipe", stderr: "pipe", ...opts,
-      env: { ...(opts?.env ?? process.env), GIT_CONFIG_GLOBAL: identity.env.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: "1" },
-    }));
-    const started = performance.now();
-    let result: Awaited<ReturnType<typeof pullRepo>>;
-    try {
-      result = await pullRepo(local, false, { background: true, fetchTimeoutMs: 500 });
-    } finally {
+  describe("a background pull's fetch from a remote that stops answering", () => {
+    let pidFile: string;
+    let userSsh: string | undefined;
+    beforeEach(async () => {
+      // A stand-in ssh that never answers and ignores SIGTERM, as a wrapper
+      // can, so only the SIGKILL after git has gone ends it.
+      pidFile = join(root, "ssh.pid");
+      const stalledSsh = join(root, "stalled-ssh");
+      await Bun.write(stalledSsh, `#!/bin/sh\ntrap '' TERM\necho $$ > ${JSON.stringify(pidFile)}\nexec sleep 10\n`);
+      await chmod(stalledSsh, 0o755);
+      await git(local, "remote", "add", "stalled", "ssh://example.invalid/repo.git");
+      await git(local, "config", "core.sshCommand", stalledSsh);
+      // The background env's GIT_SSH_COMMAND comes from the checkout's
+      // core.sshCommand, unless the developer's own GIT_SSH_COMMAND is set.
+      userSsh = process.env.GIT_SSH_COMMAND;
+      delete process.env.GIT_SSH_COMMAND;
+      // identity.spawn would replace the background env; keep it, plus the test identity.
+      const spawn = Bun.spawn as SpawnFn;
+      pullSpawnCtx.set((cmd, opts) => spawn(cmd, {
+        stdout: "pipe", stderr: "pipe", ...opts,
+        env: { ...(opts?.env ?? process.env), GIT_CONFIG_GLOBAL: identity.env.GIT_CONFIG_GLOBAL, GIT_CONFIG_NOSYSTEM: "1" },
+      }));
+    });
+    afterEach(() => {
       if (userSsh !== undefined) process.env.GIT_SSH_COMMAND = userSsh;
-    }
-    expect(performance.now() - started).toBeLessThan(10_000);
-    expect(result.ok).toBe(false);
-    expect(result.stdout).toContain("✓ origin: pulled main");
-    expect(result.stdout).toContain("✗ stalled: git fetch stalled timed out after 0.5 s");
-    // The stand-in ssh was stopped with git, not left sleeping. A sandboxed
-    // process (an agent running this suite) may signal only its own children,
-    // so git's ssh is out of its reach; ib watch runs unsandboxed.
-    if (canSignalDescendants) {
+      resetBackgroundFetchesStopped();
+    });
+
+    /**
+     * The stand-in ssh is gone once the pull returns: stopped with git, not
+     * left sleeping. A sandboxed process (an agent running this suite) may
+     * signal only its own children, so git's ssh is out of its reach there;
+     * ib watch runs unsandboxed.
+     */
+    async function expectSshGone() {
+      if (!canSignalDescendants) return;
       const pid = Number((await Bun.file(pidFile).text()).trim());
-      await waitFor(() => { try { process.kill(pid, 0); return false; } catch { return true; } }, { message: "the stand-in ssh to be gone" });
+      await waitFor(() => { try { process.kill(pid, 0); return false; } catch { return true; } },
+        { timeoutMs: 1_000, message: "the stand-in ssh to be gone" });
     }
-  }, 20_000);
+
+    test("is stopped at the time limit, with the ssh it started, and reported", async () => {
+      const result = await pullRepo(local, false, { background: true, fetchTimeoutMs: 500 });
+      expect(result.ok).toBe(false);
+      expect(result.stdout).toContain("✓ origin: pulled main");
+      expect(result.stdout).toContain("✗ stalled: git fetch stalled timed out after 0.5 s");
+      await expectSshGone();
+    }, 20_000);
+
+    test("is stopped by ib watch's quit, and no fetch starts after it", async () => {
+      const pull = pullRepo(local, false, { background: true, fetchTimeoutMs: 60_000 });
+      await waitFor(async () => Bun.file(pidFile).exists(), { message: "the stalled fetch to start" });
+      await stopBackgroundFetches();
+      const result = await pull;
+      expect(result.stdout).toContain("✗ stalled: git fetch stalled stopped: ib watch is quitting");
+      await expectSshGone();
+      const after = await pullRepo(local, false, { background: true });
+      expect(after.ok).toBe(false);
+      expect(after.stdout).toContain("✗ origin: git fetch origin stopped: ib watch is quitting");
+    }, 20_000);
+  });
 
   test("a URL-less remote beside a real one is skipped, not reported as failed", async () => {
     const upstream = await commitFile(other, "a.txt", "two\n", "second");

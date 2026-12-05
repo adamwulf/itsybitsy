@@ -15279,6 +15279,19 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(await Bun.file(join(root, "staging", "diffs", diffs[0]!, "launched")).exists()).toBe(false);
     });
 
+    // startDashboard only runs in a real `ib watch`, so its quit is checked in
+    // the source, as orphan-scan-timer.test.ts does. stopBackgroundFetches
+    // itself is tested in pull-repo.test.ts.
+    test("ib watch's quit stops diff launches and automatic-pull fetches, and waits for the fetches before it exits", async () => {
+      const source = await Bun.file(join(import.meta.dir, "dashboard.ts")).text();
+      const body = source.slice(source.indexOf("async function startDashboard("));
+      const quit = body.slice(body.indexOf("const quitDashboard = "), body.indexOf("process.on(BOUNCE_SIGNAL"));
+      expect(quit).toContain("agentActions.stopDiffTools();");
+      expect(quit).toContain("const stopFetches = stopBackgroundFetches();");
+      expect(quit).toContain("stopFetches.catch(");
+      expect(quit).not.toContain("killActiveDiffProc");
+    });
+
     test("a pull that does not bring the base says it pulled, and to push it from the agent's machine; the errors list has it whole", async () => {
       const { local, base, patch, first } = await scenario(false);
       const { dashboard } = await ready(local, base, patch);

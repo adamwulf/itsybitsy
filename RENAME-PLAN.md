@@ -186,8 +186,8 @@ Compact width forces the format (a long id + `(id)` won't fit the ≤60-col side
   Factor a single `agentDisplayName(agent)` → `nickname ?? id` used by **both**
   `agentNamePrefixWidth` (`agent-tree.ts:42-45`) **and** `formatAgentRow`'s `namePrefix`
   (`agent-tree.ts:64-72`) — one function, not two parallel edits, or the columns misalign.
-- **Info panel (always show the real id):** render `nickname (id: <id>)` where there's room
-  (`dashboard.ts:207/222`) so the canonical id is always visible/copyable.
+- **Info panel:** SPEC.md §11.4 supersedes this plan's original format. The ID appears
+  above a separate `Nickname:` row.
 - **`ib list` text (`index.ts:522`):** `nickname (id)` (free-form, fits).
 - **`ib list --json` (`index.ts:462-475`):** always emit `nickname: a.meta.nickname ?? null`
   so consumers don't have to feature-detect.

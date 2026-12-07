@@ -12423,7 +12423,7 @@ describe("Unified peer repos in the Agents tree", () => {
         "Machine: Laptop B · connected",
         "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 0 commits)",
         "Full id: laptop-b/itsybitsy/worker-abc",
-        "Nickname: abc-nick (id: worker-abc)",
+        "Nickname: abc-nick",
         "Type: worker",
         "Model: codex:gpt-5-codex",
         "Sandbox: disabled",
@@ -12786,7 +12786,7 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(info.slice(start, start + 15)).toEqual([
         "Machine: Laptop B · connected",
         "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 1 commit)",
-        "Full id: laptop-b/itsybitsy/worker-abc", "Nickname: abc-nick (id: worker-abc)", "Type: worker", "Model: codex:gpt-5-codex",
+        "Full id: laptop-b/itsybitsy/worker-abc", "Nickname: abc-nick", "Type: worker", "Model: codex:gpt-5-codex",
         "Sandbox: enabled", "Paths ro: /data", "Paths deny: /secrets, /keys",
         "Summary:", "Builds the parser", "",
       ]);

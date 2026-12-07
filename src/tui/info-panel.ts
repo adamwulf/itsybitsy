@@ -76,7 +76,6 @@ interface AgentInfoFields {
   model: string;
   /** Drawn lines below Model: Sandbox and Paths. */
   policy: string[];
-  id: string;
   nickname: string | null;
   /** The manager the agent names but its tree does not have, and why; null when it has none or it is found. */
   orphan: { manager: string; reason: "archived" | "not found" } | null;
@@ -244,8 +243,8 @@ export class InfoPanelComponent implements Component {
   }
 
   /**
-   * Render the local or remote agent panel from plain fields. Every line is
-   * cut to the panel's width, so a long value cannot break the layout.
+   * Render the local or remote agent panel from plain fields. Each line
+   * fits the panel's width.
    */
   private renderAgentFields(fields: AgentInfoFields, width: number): string[] {
     const lines = [...fields.status];
@@ -254,16 +253,24 @@ export class InfoPanelComponent implements Component {
     // and the repo's registry name it belongs to. A local agent's is its row
     // key; a remote agent's row key keeps the peer's display name instead.
     // The tree shows only the name.
-    lines.push(truncateToWidth(`${DIM}Full id:${RESET} ${fields.fullId}`, width, ""));
-    if (fields.nickname) {
-      const nickname = `${DIM}Nickname:${RESET} ${fields.nickname}`;
-      const shortId = `${DIM}(id: ${fields.id})${RESET}`;
-      const row = `${nickname} ${shortId}`;
-      if (visibleWidth(row) <= width) {
-        lines.push(row);
+    const fullIdLabel = `${DIM}Full id:${RESET} `;
+    const fullIdRow = `${fullIdLabel}${fields.fullId}`;
+    if (fields.nickname && visibleWidth(fullIdRow) > width) {
+      // Give the agent ID priority above the nickname without adding a row.
+      const lastSlash = fields.fullId.lastIndexOf("/");
+      const agentId = fields.fullId.slice(lastSlash + 1);
+      const prefixWidth = width - visibleWidth(fullIdLabel) - visibleWidth(agentId) - 1;
+      if (prefixWidth > 0) {
+        const prefix = truncateToWidth(fields.fullId.slice(0, lastSlash), prefixWidth, "…");
+        lines.push(`${fullIdLabel}${prefix}/${agentId}`);
       } else {
-        lines.push(truncateToWidth(nickname, width, ""), truncateToWidth(shortId, width, ""));
+        lines.push(truncateToWidth(`${DIM}Id:${RESET} ${agentId}`, width, "…"));
       }
+    } else {
+      lines.push(truncateToWidth(fullIdRow, width, ""));
+    }
+    if (fields.nickname) {
+      lines.push(truncateToWidth(`${DIM}Nickname:${RESET} ${fields.nickname}`, width, ""));
     }
     lines.push(truncateToWidth(`${DIM}Type:${RESET} ${fields.type}`, width, ""));
     lines.push(truncateToWidth(`${DIM}Model:${RESET} ${fields.model}`, width, ""));
@@ -318,7 +325,6 @@ export class InfoPanelComponent implements Component {
       type: agentType,
       model: agent.meta.model,
       policy,
-      id: agent.id,
       nickname: agent.meta.nickname ?? null,
       orphan,
       summary: agent.meta.summary ?? agent.meta.prompt,
@@ -362,7 +368,6 @@ export class InfoPanelComponent implements Component {
           type: agent.agentType ?? "—",
           model: agent.model ?? "—",
           policy: this.renderPolicy(agent.sandbox, probe?.paths ?? null, width),
-          id: agent.id,
           nickname: agent.nickname,
           orphan: entry.orphaned && agent.manager ? { manager: agent.manager, reason: "not found" } : null,
           summary: agent.summary,

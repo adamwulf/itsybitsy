@@ -349,17 +349,20 @@ describe("InfoPanelComponent", () => {
     panel.agent = agent;
     const lines = panel.render(60);
     const fullId = lines.findIndex((line) => stripAnsi(line).startsWith("Full id:"));
-    expect(lines[fullId + 1]).toBe(`${DIM}Nickname:${RESET} pikachu ${DIM}(id: agent-longid)${RESET}`);
+    expect(lines[fullId + 1]).toBe(`${DIM}Nickname:${RESET} pikachu`);
   });
 
-  test("shows the short id on the next line when it cannot fit beside the nickname", () => {
+  test("keeps a long custom ID and nickname visible in a narrow panel", () => {
     const panel = new InfoPanelComponent();
     panel.displayHeight = 12;
-    panel.agent = makeAgent({ id: "agent-12345678" });
-    panel.agent.meta.nickname = "build-parser";
+    panel.machineName = "adam-wulfs-macbook-pro";
+    panel.agent = makeAgent({ id: "migrate-legacy-billing-imports-v2", repoPath: "/repos/itsybitsy" });
+    panel.agent.meta.nickname = "build-parser-for-legacy-formats";
     const lines = panel.render(30).map(stripAnsi);
-    const fullId = lines.findIndex((line) => line.startsWith("Full id:"));
-    expect(lines.slice(fullId + 1, fullId + 3)).toEqual(["Nickname: build-parser", "(id: agent-12345678)"]);
+    const id = lines.findIndex((line) => line.startsWith("Id:"));
+    expect(lines.slice(id, id + 3)).toEqual([
+      "Id: migrate-legacy-billing-im…", "Nickname: build-parser-for-leg", "Type: manager",
+    ]);
   });
 
   test("omits the Nickname row when no nickname is set", () => {
@@ -850,7 +853,7 @@ describe("agent panel, local and remote", () => {
     });
     expect(lines(panel)).toEqual([
       "● Claude", "● Watchdog", "● Tmux", "● Git Status",
-      "Full id: studio/app/agent-1", "Nickname: nick (id: agent-1)", "Type: worker", "Model: claude:sonnet",
+      "Full id: studio/app/agent-1", "Nickname: nick", "Type: worker", "Model: claude:sonnet",
       "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
       "⚠ Manager not found: gone", "Summary:", "Builds the parser",
     ]);
@@ -876,13 +879,28 @@ describe("agent panel, local and remote", () => {
     expect(lines(remotePanel)).toEqual([
       "Machine: Laptop · connected",
       "● Claude", "● Watchdog", "● Tmux", "● Git Status (abc1234, 2 commits)",
-      "Full id: laptop/app/agent-1", "Nickname: nick (id: agent-1)", "Type: worker", "Model: claude:sonnet",
+      "Full id: laptop/app/agent-1", "Nickname: nick", "Type: worker", "Model: claude:sonnet",
       "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
       "⚠ Manager not found: gone", "Summary:", "Builds the parser",
     ]);
     // The local panel's lines drawn byte for byte, below the Machine line.
     const drawn = (panel: InfoPanelComponent) => panel.render(60).filter((line) => stripAnsi(line).trim() !== "");
     expect(drawn(remotePanel).slice(1)).toEqual(drawn(localPanel));
+  });
+
+  test("a narrow, short remote panel keeps the agent ID and paths visible", () => {
+    const panel = panelFor((p) => {
+      p.displayHeight = 11;
+      p.remote = remoteRow({ id: "worker-abc", nickname: "abc-nick", repoRegistryName: "customer-billing" }, { peerName: "Laptop B" });
+      p.remoteProbe = { lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: null, commits: null },
+        paths: { allowRead: ["/data"], allowWrite: [], deny: [] } };
+    });
+    const rendered = lines(panel, 30);
+    const fullId = rendered.findIndex((line) => line.startsWith("Full id:"));
+    expect(rendered.slice(fullId)).toEqual([
+      "Full id: laptop-b/…/worker-abc", "Nickname: abc-nick", "Type: worker", "Model: claude:sonnet",
+      "Sandbox: disabled", "Paths ro: /data",
+    ]);
   });
 
   test("a remote agent's panel draws the Machine line's link word in color and leaves out lines it has no value for", () => {
@@ -923,7 +941,7 @@ describe("agent panel, local and remote", () => {
       // Every field is drawn, each cut to the width.
       const text = drawn.map(stripAnsi);
       // A bare model name is a legacy Claude one.
-      for (const head of ["Machine", "● Claude", "● Watchdog", "● Tmux", "● Git Status", "Full id", "Type", "Model", "Sandbox", "Paths ro", "Paths rw", "Paths deny", "⚠ Manager", "Summary"]) {
+      for (const head of ["Machine", "● Claude", "● Watchdog", "● Tmux", "● Git Status", "Id", "Type", "Model", "Sandbox", "Paths ro", "Paths rw", "Paths deny", "⚠ Manager", "Summary"]) {
         expect(text.some((line) => line.startsWith(head.slice(0, width)))).toBe(true);
       }
     }

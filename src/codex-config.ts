@@ -175,9 +175,10 @@ export const FUGU_CODEX_CONFIG_OVERRIDES: readonly string[] = [
 
 // Codex reserves the built-in `lmstudio` provider name. A dedicated provider
 // sets the exact URL on launch and resume without `--oss` model downloads.
+const LM_STUDIO_PROVIDER = "itsybitsy_lmstudio";
 const LM_STUDIO_CODEX_CONFIG_OVERRIDES = [
-  'model_provider="itsybitsy_lmstudio"',
-  `model_providers.itsybitsy_lmstudio={name="LM Studio",base_url="${LM_STUDIO_BASE_URL}",wire_api="responses",requires_openai_auth=false}`,
+  `model_provider="${LM_STUDIO_PROVIDER}"`,
+  `model_providers.${LM_STUDIO_PROVIDER}={name="LM Studio",base_url="${LM_STUDIO_BASE_URL}",wire_api="responses",requires_openai_auth=false}`,
   'web_search="disabled"',
   "features.image_generation=false",
 ];

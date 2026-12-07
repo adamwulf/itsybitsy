@@ -9046,12 +9046,13 @@ describe("a center pane with more status lines than rows", () => {
     }
   });
 
-  test("renders the screen the dashboard drew before the capture view (base output)", async () => {
+  test("matches the long-menu screen fixture when the terminal is short", async () => {
     // The CLI's 60 status lines (a `/` menu) outnumber the 24-row terminal,
     // so render() gives the center pane a negative height. The rows that
     // still come out are what SplitPane and the input overlay place. The
-    // fixture is this render from agent/peer-and-local-share at 75ccca40, the
-    // commit before CaptureView, with the footer clock as HH:MM.
+    // fixture comes from agent/peer-and-local-share at 75ccca40, before
+    // CaptureView. The footer clock reads HH:MM and the Info rows use the
+    // current order, with Full id, Type and Model directly after Git Status.
     const expected = (await Bun.file(new URL("../fixtures/center-pane-long-menu.txt", import.meta.url)).text()).replace(/\n$/, "").split("\n");
     const origRows = process.stdout.rows;
     Object.defineProperty(process.stdout, "rows", { value: 24, writable: true, configurable: true });
@@ -12404,12 +12405,12 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(info).toEqual([
         "Machine: Laptop B · connected",
         "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 0 commits)",
+        "Full id: laptop-b/itsybitsy/worker-abc",
         "Type: worker",
+        "Model: codex:gpt-5-codex",
         "Sandbox: disabled",
         "Paths: runtime roots only",
-        "Full id: laptop-b/itsybitsy/worker-abc",
         "abc-nick (id: worker-abc)",
-        "Model: codex:gpt-5-codex",
       ]);
 
       // Cycling to TREE is still available. Selecting the manager opens its own capture.
@@ -12768,9 +12769,9 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(info.slice(start, start + 15)).toEqual([
         "Machine: Laptop B · connected",
         "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 1 commit)",
-        "Type: worker", "Sandbox: enabled", "Paths ro: /data", "Paths deny: /secrets, /keys",
-        "Full id: laptop-b/itsybitsy/worker-abc", "abc-nick (id: worker-abc)",
-        "Model: codex:gpt-5-codex", "Summary:", "Builds the parser", "",
+        "Full id: laptop-b/itsybitsy/worker-abc", "Type: worker", "Model: codex:gpt-5-codex",
+        "Sandbox: enabled", "Paths ro: /data", "Paths deny: /secrets, /keys",
+        "abc-nick (id: worker-abc)", "Summary:", "Builds the parser", "",
       ]);
       expect(lights(dashboard)).toEqual(["green ● Codex", "red ● Watchdog", "green ● Tmux", "yellow ● Git Status (abc1234, 1 commit)"]);
     });

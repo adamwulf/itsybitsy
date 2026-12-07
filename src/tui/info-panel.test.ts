@@ -117,8 +117,10 @@ describe("InfoPanelComponent", () => {
       const tmuxIdx = stripped.findIndex((l) => l === "● Tmux");
       expect(tmuxIdx).toBeGreaterThanOrEqual(0);
       expect(stripped[tmuxIdx + 1]).toBe("● Git Status");
-      expect(stripped[tmuxIdx + 2]).toStartWith("Type:");
-      expect(stripped[tmuxIdx + 3]).toStartWith("Sandbox:");
+      expect(stripped[tmuxIdx + 2]).toStartWith("Full id:");
+      expect(stripped[tmuxIdx + 3]).toStartWith("Type:");
+      expect(stripped[tmuxIdx + 4]).toStartWith("Model:");
+      expect(stripped[tmuxIdx + 5]).toStartWith("Sandbox:");
     });
 
     test("is green when the worktree is clean", () => {
@@ -248,7 +250,7 @@ describe("InfoPanelComponent", () => {
 
   test("renders model name from agent meta", () => {
     const panel = new InfoPanelComponent();
-    // 4 stoplights + Type + Sandbox + Paths + Full id + Model + "Summary:" header + 1 body line
+    // 4 stoplights + Full id + Type + Model + Sandbox + Paths + "Summary:" header + 1 body line
     panel.displayHeight = 11;
     const agent = makeAgent({ id: "agent-xyz" });
     agent.meta.model = "sonnet";
@@ -840,9 +842,9 @@ describe("agent panel, local and remote", () => {
     });
     expect(lines(panel)).toEqual([
       "● Claude", "● Watchdog", "● Tmux", "● Git Status",
-      "Type: worker", "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
-      "Full id: studio/app/agent-1", "nick (id: agent-1)", "⚠ Manager not found: gone",
-      "Model: claude:sonnet", "Summary:", "Builds the parser",
+      "Full id: studio/app/agent-1", "Type: worker", "Model: claude:sonnet",
+      "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
+      "nick (id: agent-1)", "⚠ Manager not found: gone", "Summary:", "Builds the parser",
     ]);
   });
 
@@ -866,9 +868,9 @@ describe("agent panel, local and remote", () => {
     expect(lines(remotePanel)).toEqual([
       "Machine: Laptop · connected",
       "● Claude", "● Watchdog", "● Tmux", "● Git Status (abc1234, 2 commits)",
-      "Type: worker", "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
-      "Full id: laptop/app/agent-1", "nick (id: agent-1)", "⚠ Manager not found: gone",
-      "Model: claude:sonnet", "Summary:", "Builds the parser",
+      "Full id: laptop/app/agent-1", "Type: worker", "Model: claude:sonnet",
+      "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
+      "nick (id: agent-1)", "⚠ Manager not found: gone", "Summary:", "Builds the parser",
     ]);
     // The local panel's lines drawn byte for byte, below the Machine line.
     const drawn = (panel: InfoPanelComponent) => panel.render(60).filter((line) => stripAnsi(line).trim() !== "");
@@ -880,7 +882,7 @@ describe("agent panel, local and remote", () => {
       const panel = panelFor((p) => { p.remote = remoteRow({ agentType: null, model: null, summary: "" }, { linkStatus }); });
       expect(lines(panel)).toEqual([
         `Machine: Laptop · ${linkStatus}`, "● Claude", "● Watchdog", "● Tmux", "● Git Status",
-        "Type: —", "Sandbox: disabled", "Paths: unknown", "Full id: laptop/app/agent-1", "Model: —",
+        "Full id: laptop/app/agent-1", "Type: —", "Model: —", "Sandbox: disabled", "Paths: unknown",
       ]);
       expect(panel.render(60)[0]).toContain(`${color}${linkStatus}`);
     }
@@ -913,7 +915,7 @@ describe("agent panel, local and remote", () => {
       // Every field is drawn, each cut to the width.
       const text = drawn.map(stripAnsi);
       // A bare model name is a legacy Claude one.
-      for (const head of ["Machine", "● Claude", "● Watchdog", "● Tmux", "● Git Status", "Type", "Sandbox", "Paths ro", "Paths rw", "Paths deny", "Full id", "⚠ Manager", "Model", "Summary"]) {
+      for (const head of ["Machine", "● Claude", "● Watchdog", "● Tmux", "● Git Status", "Full id", "Type", "Model", "Sandbox", "Paths ro", "Paths rw", "Paths deny", "⚠ Manager", "Summary"]) {
         expect(text.some((line) => line.startsWith(head.slice(0, width)))).toBe(true);
       }
     }
@@ -986,7 +988,7 @@ describe("agent panel, local and remote", () => {
       for (const sandbox of ["enabled", "disabled", "unavailable (unknown CLI)"] as const) {
         const panel = panelFor((p) => { p.remote = remoteRow({ sandbox }); });
         expect(lines(panel)).toContain(`Sandbox: ${sandbox}`);
-        expect(lines(panel).indexOf(`Sandbox: ${sandbox}`)).toBe(lines(panel).indexOf("Type: worker") + 1);
+        expect(lines(panel).indexOf(`Sandbox: ${sandbox}`)).toBe(lines(panel).indexOf("Model: claude:sonnet") + 1);
       }
     });
 
@@ -1016,7 +1018,6 @@ describe("agent panel, local and remote", () => {
         }));
         const sandboxAt = remote.indexOf("Sandbox: disabled");
         expect(remote.slice(sandboxAt + 1, sandboxAt + 1 + expected.length)).toEqual(expected);
-        expect(remote[sandboxAt + 1 + expected.length]).toBe("Full id: laptop/app/agent-1");
         // The local panel draws the same lines from the same lists.
         const agent = localAgent();
         agent.meta.paths = paths;

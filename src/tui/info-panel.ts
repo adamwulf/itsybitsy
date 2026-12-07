@@ -76,7 +76,6 @@ interface AgentInfoFields {
   model: string;
   /** Drawn lines below Model: Sandbox and Paths. */
   policy: string[];
-  id: string;
   nickname: string | null;
   /** The manager the agent names but its tree does not have, and why; null when it has none or it is found. */
   orphan: { manager: string; reason: "archived" | "not found" } | null;
@@ -256,14 +255,7 @@ export class InfoPanelComponent implements Component {
     // The tree shows only the name.
     lines.push(truncateToWidth(`${DIM}Full id:${RESET} ${fields.fullId}`, width, ""));
     if (fields.nickname) {
-      const nickname = `${DIM}Nickname:${RESET} ${fields.nickname}`;
-      const shortId = `${DIM}(id: ${fields.id})${RESET}`;
-      const row = `${nickname} ${shortId}`;
-      if (visibleWidth(row) <= width) {
-        lines.push(row);
-      } else {
-        lines.push(truncateToWidth(nickname, width, ""), truncateToWidth(shortId, width, ""));
-      }
+      lines.push(truncateToWidth(`${DIM}Nickname:${RESET} ${fields.nickname}`, width, ""));
     }
     lines.push(truncateToWidth(`${DIM}Type:${RESET} ${fields.type}`, width, ""));
     lines.push(truncateToWidth(`${DIM}Model:${RESET} ${fields.model}`, width, ""));
@@ -318,7 +310,6 @@ export class InfoPanelComponent implements Component {
       type: agentType,
       model: agent.meta.model,
       policy,
-      id: agent.id,
       nickname: agent.meta.nickname ?? null,
       orphan,
       summary: agent.meta.summary ?? agent.meta.prompt,
@@ -362,7 +353,6 @@ export class InfoPanelComponent implements Component {
           type: agent.agentType ?? "—",
           model: agent.model ?? "—",
           policy: this.renderPolicy(agent.sandbox, probe?.paths ?? null, width),
-          id: agent.id,
           nickname: agent.nickname,
           orphan: entry.orphaned && agent.manager ? { manager: agent.manager, reason: "not found" } : null,
           summary: agent.summary,

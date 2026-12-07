@@ -349,17 +349,17 @@ describe("InfoPanelComponent", () => {
     panel.agent = agent;
     const lines = panel.render(60);
     const fullId = lines.findIndex((line) => stripAnsi(line).startsWith("Full id:"));
-    expect(lines[fullId + 1]).toBe(`${DIM}Nickname:${RESET} pikachu ${DIM}(id: agent-longid)${RESET}`);
+    expect(lines[fullId + 1]).toBe(`${DIM}Nickname:${RESET} pikachu`);
   });
 
-  test("shows the short id on the next line when it cannot fit beside the nickname", () => {
+  test("truncates a long nickname to one line in a narrow panel", () => {
     const panel = new InfoPanelComponent();
     panel.displayHeight = 12;
     panel.agent = makeAgent({ id: "agent-12345678" });
-    panel.agent.meta.nickname = "build-parser";
+    panel.agent.meta.nickname = "build-parser-for-legacy-formats";
     const lines = panel.render(30).map(stripAnsi);
     const fullId = lines.findIndex((line) => line.startsWith("Full id:"));
-    expect(lines.slice(fullId + 1, fullId + 3)).toEqual(["Nickname: build-parser", "(id: agent-12345678)"]);
+    expect(lines.slice(fullId + 1, fullId + 3)).toEqual(["Nickname: build-parser-for-leg", "Type: manager"]);
   });
 
   test("omits the Nickname row when no nickname is set", () => {
@@ -850,7 +850,7 @@ describe("agent panel, local and remote", () => {
     });
     expect(lines(panel)).toEqual([
       "● Claude", "● Watchdog", "● Tmux", "● Git Status",
-      "Full id: studio/app/agent-1", "Nickname: nick (id: agent-1)", "Type: worker", "Model: claude:sonnet",
+      "Full id: studio/app/agent-1", "Nickname: nick", "Type: worker", "Model: claude:sonnet",
       "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
       "⚠ Manager not found: gone", "Summary:", "Builds the parser",
     ]);
@@ -876,7 +876,7 @@ describe("agent panel, local and remote", () => {
     expect(lines(remotePanel)).toEqual([
       "Machine: Laptop · connected",
       "● Claude", "● Watchdog", "● Tmux", "● Git Status (abc1234, 2 commits)",
-      "Full id: laptop/app/agent-1", "Nickname: nick (id: agent-1)", "Type: worker", "Model: claude:sonnet",
+      "Full id: laptop/app/agent-1", "Nickname: nick", "Type: worker", "Model: claude:sonnet",
       "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
       "⚠ Manager not found: gone", "Summary:", "Builds the parser",
     ]);

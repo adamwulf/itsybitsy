@@ -256,7 +256,14 @@ export class InfoPanelComponent implements Component {
     // The tree shows only the name.
     lines.push(truncateToWidth(`${DIM}Full id:${RESET} ${fields.fullId}`, width, ""));
     if (fields.nickname) {
-      lines.push(truncateToWidth(`${DIM}Nickname:${RESET} ${fields.nickname} ${DIM}(id: ${fields.id})${RESET}`, width, ""));
+      const nickname = `${DIM}Nickname:${RESET} ${fields.nickname}`;
+      const shortId = `${DIM}(id: ${fields.id})${RESET}`;
+      const row = `${nickname} ${shortId}`;
+      if (visibleWidth(row) <= width) {
+        lines.push(row);
+      } else {
+        lines.push(truncateToWidth(nickname, width, ""), truncateToWidth(shortId, width, ""));
+      }
     }
     lines.push(truncateToWidth(`${DIM}Type:${RESET} ${fields.type}`, width, ""));
     lines.push(truncateToWidth(`${DIM}Model:${RESET} ${fields.model}`, width, ""));

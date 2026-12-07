@@ -352,6 +352,16 @@ describe("InfoPanelComponent", () => {
     expect(lines[fullId + 1]).toBe(`${DIM}Nickname:${RESET} pikachu ${DIM}(id: agent-longid)${RESET}`);
   });
 
+  test("shows the short id on the next line when it cannot fit beside the nickname", () => {
+    const panel = new InfoPanelComponent();
+    panel.displayHeight = 12;
+    panel.agent = makeAgent({ id: "agent-12345678" });
+    panel.agent.meta.nickname = "build-parser";
+    const lines = panel.render(30).map(stripAnsi);
+    const fullId = lines.findIndex((line) => line.startsWith("Full id:"));
+    expect(lines.slice(fullId + 1, fullId + 3)).toEqual(["Nickname: build-parser", "(id: agent-12345678)"]);
+  });
+
   test("omits the Nickname row when no nickname is set", () => {
     const panel = new InfoPanelComponent();
     panel.displayHeight = 10;

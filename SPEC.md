@@ -1795,11 +1795,12 @@ The info panel displays details for the currently selected item. It is read-only
    - `● Tmux` — green if the agent's `tmux_session` is among the live tmux sessions, red otherwise
    - `● Git Status (<short HEAD hash>, <N> commits)` — appends the current HEAD of the selected agent’s worktree, refreshed alongside the status; omits the parentheses when HEAD is unavailable (including an unborn branch). `<N>` is the number of commits on the worktree's HEAD since its merge base with the parent agent's branch (`agent/<manager>`), or with `main` when the agent has no manager — the same parent rule as `ib status` (`git rev-list --count <parent>..HEAD`); singular `1 commit`. The count is omitted when git cannot resolve it (e.g. the parent's branch no longer exists). Green if the agent's worktree has no uncommitted work, yellow if it does. "Uncommitted work" is any line of `git status --porcelain` (staged, unstaged, or untracked) — the same rule the `ib new-agent` dirty-worktree gate applies. Grey while unknown: not probed yet, worktree missing (archived agent), or not a git directory. The dashboard probes the SELECTED agent's worktree only, once on selection change and then every ~3s, with `--no-optional-locks` so the probe never takes `index.lock` from under the agent's own git commands. Not shown on the repo header's coordinator stoplights.
 2. **Full id** directly below Git Status. This is the agent's fully qualified address (§17.1).
-3. **Type** directly below Full id. The row shows `meta.agentType`, with the same fallback as `ib info`: `worker` when `meta.worker` is true and `manager` otherwise.
-4. **Model** directly below Type. The row shows the agent's model selector (e.g., `claude:sonnet`).
-5. **Sandbox and Paths** show the kernel sandbox status and one row for each non-empty path list. When all lists are empty, the panel shows `Paths: runtime roots only`.
-6. **Nickname and manager warning** appear when applicable. The nickname row includes the canonical agent ID. The warning names the agent's archived or missing manager.
-7. **Summary/Prompt** shows the agent's summary or falls back to its prompt, wrapped to sidebar width.
+3. **Nickname** directly below Full id when set, styled like the other fields. The row shows `Nickname: <nickname> (id: <id>)`, with the short ID on the next line when the combined text exceeds the sidebar width.
+4. **Type** follows Nickname, or Full id when no nickname is set. The row shows `meta.agentType`, with the same fallback as `ib info`: `worker` when `meta.worker` is true and `manager` otherwise.
+5. **Model** directly below Type. The row shows the agent's model selector (e.g., `claude:sonnet`).
+6. **Sandbox and Paths** show the kernel sandbox status and one row for each non-empty path list. When all lists are empty, the panel shows `Paths: runtime roots only`.
+7. **Manager warning** appears when applicable and names the agent's archived or missing manager.
+8. **Summary/Prompt** shows the agent's summary or falls back to its prompt, wrapped to sidebar width.
 
 **When a repo header is selected**, the info panel shows:
 

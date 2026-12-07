@@ -45,6 +45,7 @@ unavailable. Load the model before opening `ib watch`, or wait for the next
 poll after loading it or changing its context window. A standalone `ib` launch
 or resume checks the model list on demand. Codex applies the window when
 opening a session and may cap it at the maximum allowed by its model catalog.
+For example, Codex 0.165 caps model IDs missing from its catalog at 272,000 tokens.
 
 ## Restoring defaults
 

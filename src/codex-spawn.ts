@@ -33,11 +33,13 @@ import { appendGitignoreEntries, type GitignoreEntryOutcome } from "./worktree-g
 
 // The kernel wrapper already exempts loopback. Native-mode LM Studio launches
 // need the same exemption even when the operator's shell has a proxy set.
+// Codex uses NO_PROXY and matches literal IPs separately from `*`. Keep the
+// lowercase wildcard standalone for curl, which gives lowercase precedence.
 const LM_STUDIO_LOOPBACK_ENV = [
   '',
   'NO_PROXY="${NO_PROXY:-${no_proxy:-}}"',
   'no_proxy="${no_proxy:-$NO_PROXY}"',
-  '[[ "$NO_PROXY" == "*" ]] || NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1"',
+  'NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1"',
   '[[ "$no_proxy" == "*" ]] || no_proxy="${no_proxy:+$no_proxy,}127.0.0.1"',
   'export NO_PROXY no_proxy',
   '',

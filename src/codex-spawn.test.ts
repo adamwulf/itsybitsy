@@ -200,19 +200,29 @@ describe("buildCodexStartContent — launch line", () => {
   });
 
   test.each([
-    ["*", "*", "*", "*"],
+    ["*", "*", "*,127.0.0.1", "*"],
+    ["*", "", "*,127.0.0.1", "*"],
     ["internal.example", "localhost", "internal.example,127.0.0.1", "localhost,127.0.0.1"],
     ["internal.example", "", "internal.example,127.0.0.1", "internal.example,127.0.0.1"],
-  ])("keeps inherited LM Studio proxy exclusions (%s, %s)", (upper, lower, expectedUpper, expectedLower) => {
+  ])("keeps inherited LM Studio proxy exclusions (%s, %s)", async (upper, lower, expectedUpper, expectedLower) => {
     const content = buildCodexStartContent({ ...baseInput(), cli: "lmstudio", ...disabledFields() });
     const begin = content.indexOf('\nNO_PROXY=');
     const end = content.indexOf('\nexport NO_PROXY no_proxy\n', begin) + '\nexport NO_PROXY no_proxy\n'.length;
     expect(begin).toBeGreaterThan(0);
-    const probe = Bun.spawnSync(["/bin/bash", "-c", content.slice(begin, end) + 'printf "%s\\n" "$NO_PROXY" "$no_proxy"'], {
-      env: { NO_PROXY: upper, no_proxy: lower },
-    });
-    expect(probe.exitCode).toBe(0);
-    expect(probe.stdout.toString()).toBe(`${expectedUpper}\n${expectedLower}\n`);
+    const origin = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("direct connection") });
+    const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("proxied connection") });
+    try {
+      const probeScript = content.slice(begin, end) + 'printf "%s\\n" "$NO_PROXY" "$no_proxy"\nexec /usr/bin/curl --disable --fail --silent --max-time 2 "$1"';
+      const probe = Bun.spawn(["/bin/bash", "-c", probeScript, "probe", origin.url.href], {
+        env: { NO_PROXY: upper, no_proxy: lower, HTTP_PROXY: proxy.url.href, http_proxy: proxy.url.href },
+        stdout: "pipe",
+      });
+      expect(await new Response(probe.stdout).text()).toBe(`${expectedUpper}\n${expectedLower}\ndirect connection`);
+      expect(await probe.exited).toBe(0);
+    } finally {
+      origin.stop(true);
+      proxy.stop(true);
+    }
   });
 
   test("disables Codex's API-typed built-in tools for Fugu (Sakana accepts only function/custom)", () => {

@@ -199,6 +199,22 @@ describe("buildCodexStartContent — launch line", () => {
     expect(content).toContain(`log ${shellQuote(`Starting codex -m ${codexModel} -a never (codex agent id=agent-abc12345)`)}`);
   });
 
+  test.each([
+    ["*", "*", "*", "*"],
+    ["internal.example", "localhost", "internal.example,127.0.0.1", "localhost,127.0.0.1"],
+    ["internal.example", "", "internal.example,127.0.0.1", "internal.example,127.0.0.1"],
+  ])("keeps inherited LM Studio proxy exclusions (%s, %s)", (upper, lower, expectedUpper, expectedLower) => {
+    const content = buildCodexStartContent({ ...baseInput(), cli: "lmstudio", ...disabledFields() });
+    const begin = content.indexOf('\nNO_PROXY=');
+    const end = content.indexOf('\nexport NO_PROXY no_proxy\n', begin) + '\nexport NO_PROXY no_proxy\n'.length;
+    expect(begin).toBeGreaterThan(0);
+    const probe = Bun.spawnSync(["/bin/bash", "-c", content.slice(begin, end) + 'printf "%s\\n" "$NO_PROXY" "$no_proxy"'], {
+      env: { NO_PROXY: upper, no_proxy: lower },
+    });
+    expect(probe.exitCode).toBe(0);
+    expect(probe.stdout.toString()).toBe(`${expectedUpper}\n${expectedLower}\n`);
+  });
+
   test("disables Codex's API-typed built-in tools for Fugu (Sakana accepts only function/custom)", () => {
     // Sakana's Responses API rejects any tool whose `type` is not `function`
     // or `custom`. Codex's default `image_generation` and `web_search` tools

@@ -15,7 +15,7 @@ export const lmStudioSpawnCtx = new InjectionContext<(
 ) => Pick<ReturnType<typeof spawnProbe>, "stdout" | "exited">>(spawnProbe);
 
 type LoadedInstance = { id?: unknown; config?: { context_length?: unknown } };
-let lastPoll: { contextWindows: ReadonlyMap<string, number>; checkedAt: number } | undefined;
+let watchModelList: { signal: AbortSignal; result: Promise<ReadonlyMap<string, number> | null> } | undefined;
 
 async function readLoadedContextWindows(signal?: AbortSignal): Promise<Map<string, number> | null> {
   try {
@@ -48,18 +48,15 @@ async function readLoadedContextWindows(signal?: AbortSignal): Promise<Map<strin
 
 /** Check reachability and refresh the context windows of loaded models. */
 export async function pollLmStudioModels(signal: AbortSignal): Promise<boolean> {
-  const contextWindows = await readLoadedContextWindows(signal);
-  if (!signal.aborted) {
-    lastPoll = contextWindows ? { contextWindows, checkedAt: performance.now() } : undefined;
-  }
-  return contextWindows !== null;
+  const result = readLoadedContextWindows(signal);
+  watchModelList = { signal, result };
+  return (await result) !== null;
 }
 
 /** A standalone CLI has no watch cache, so query the same endpoint on demand. */
 export async function detectLmStudioContextWindow(model: string): Promise<number | undefined> {
-  if (lastPoll && performance.now() - lastPoll.checkedAt < LM_STUDIO_POLL_MS) {
-    const cached = lastPoll.contextWindows.get(model);
-    if (cached !== undefined) return cached;
-  }
-  return (await readLoadedContextWindows())?.get(model);
+  const models = watchModelList && !watchModelList.signal.aborted
+    ? await watchModelList.result
+    : await readLoadedContextWindows();
+  return models?.get(model);
 }

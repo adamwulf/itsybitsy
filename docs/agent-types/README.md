@@ -43,7 +43,8 @@ Use a model that supports tool calling for coding tasks.
 `ib watch` fetches LM Studio's native model list at startup and once a minute.
 The header light is green on a successful response and red when the API is
 unavailable. The same poll refreshes context windows for future launches and
-resumes. Codex applies the window when opening a session.
+resumes. Codex applies the window when opening a session and may cap it at the
+maximum allowed by its model catalog.
 
 ## Restoring defaults
 

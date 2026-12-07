@@ -33,7 +33,15 @@ import { appendGitignoreEntries, type GitignoreEntryOutcome } from "./worktree-g
 
 // The kernel wrapper already exempts loopback. Native-mode LM Studio launches
 // need the same exemption even when the operator's shell has a proxy set.
-const LM_STUDIO_LOOPBACK_ENV = '\nNO_PROXY="${no_proxy:-${NO_PROXY:-}}"\nexport NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1"\nexport no_proxy="$NO_PROXY"\n';
+const LM_STUDIO_LOOPBACK_ENV = [
+  '',
+  'NO_PROXY="${NO_PROXY:-${no_proxy:-}}"',
+  'no_proxy="${no_proxy:-$NO_PROXY}"',
+  '[[ "$NO_PROXY" == "*" ]] || NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1"',
+  '[[ "$no_proxy" == "*" ]] || no_proxy="${no_proxy:+$no_proxy,}127.0.0.1"',
+  'export NO_PROXY no_proxy',
+  '',
+].join('\n');
 
 /**
  * Codex's native protection for one start or resume, shared so both select the
@@ -322,8 +330,7 @@ export interface BuildCodexResumeContentInput {
    * Already-mapped codex reasoning-effort value (`low`/`medium`/`high`) from
    * `mapEffortForCodex`, re-derived from the persisted meta.effort. Threaded
    * into `buildCodexLaunchArgs` so a resumed codex session re-applies the
-   * `-c model_reasoning_effort="…"` override (unlike `-m <model>`, which is
-   * bound to the rollout and deliberately dropped). Optional — absent (legacy
+   * `-c model_reasoning_effort="…"` override. Optional — absent (legacy
    * agents) means no override.
    */
   codexEffort?: string;

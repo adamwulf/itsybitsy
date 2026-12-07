@@ -1,11 +1,13 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { detectLmStudioContextWindow, lmStudioSpawnCtx, pollLmStudioModels } from "./lmstudio";
 
 const result = (body: string, exitCode = 0) => () => ({ stdout: new Response(body).body!, exited: Promise.resolve(exitCode) });
 
-afterEach(async () => {
-  lmStudioSpawnCtx.set(result("", 1));
-  await pollLmStudioModels(new AbortController().signal);
+let controller: AbortController;
+beforeEach(() => { controller = new AbortController(); });
+
+afterEach(() => {
+  controller.abort();
   lmStudioSpawnCtx.reset();
 });
 
@@ -16,7 +18,6 @@ test("LM Studio probe connects directly to loopback with a proxy configured", as
     proxyRequests++;
     return new Response(null, { status: 403 });
   } });
-  const controller = new AbortController();
   try {
     lmStudioSpawnCtx.set((command, signal) => {
       expect(command.at(-1)).toBe("http://127.0.0.1:1234/api/v1/models");
@@ -35,7 +36,7 @@ test("LM Studio probe connects directly to loopback with a proxy configured", as
 });
 
 test("LM Studio probe treats an HTTP error, wrong payload, or connection failure as offline", async () => {
-  const { signal } = new AbortController();
+  const { signal } = controller;
   for (const spawn of [result("", 22), result('{"ok":true}'), result("", 28)]) {
     lmStudioSpawnCtx.set(spawn);
     expect(await pollLmStudioModels(signal)).toBe(false);
@@ -43,7 +44,7 @@ test("LM Studio probe treats an HTTP error, wrong payload, or connection failure
 });
 
 test("each LM Studio poll refreshes context by loaded instance ID and shares it with launches", async () => {
-  const { signal } = new AbortController();
+  const { signal } = controller;
   const id = "local @ custom";
   const list = (contextLength: number) => JSON.stringify({
     models: [{ key: "qwen/model", max_context_length: 1_048_576, loaded_instances: [{ id, config: { context_length: contextLength } }] }],
@@ -64,4 +65,25 @@ test("each LM Studio poll refreshes context by loaded instance ID and shares it 
   expect(await detectLmStudioContextWindow(id)).toBe(509_954);
   expect(requests).toBe(2);
   expect(await detectLmStudioContextWindow("qwen/model")).toBeUndefined();
+  expect(requests).toBe(2);
+});
+
+test("LM Studio launches share an in-flight dashboard poll, including an offline result", async () => {
+  const exit = Promise.withResolvers<number>();
+  let requests = 0;
+  lmStudioSpawnCtx.set(() => {
+    requests++;
+    return { stdout: new Response("").body!, exited: exit.promise };
+  });
+  const poll = pollLmStudioModels(controller.signal);
+  const lookup = detectLmStudioContextWindow("model");
+  expect(requests).toBe(1);
+  exit.resolve(28);
+  expect(await poll).toBe(false);
+  expect(await lookup).toBeUndefined();
+  expect(await detectLmStudioContextWindow("model")).toBeUndefined();
+  expect(requests).toBe(1);
+  controller.abort();
+  expect(await detectLmStudioContextWindow("model")).toBeUndefined();
+  expect(requests).toBe(2);
 });

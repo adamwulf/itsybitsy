@@ -418,7 +418,7 @@ export function parseCodexState(input: string): ParseStateResult {
 
   // A failed turn can leave older WAITING/completion text on screen. The
   // shared detector checks ordering, so a current error wins over that text.
-  if (isCodexApiError(input)) {
+  if (isCodexApiError(input, true)) {
     return { state: "api_error", reason: "codex API error in last 15 lines" };
   }
 
@@ -481,13 +481,12 @@ export function parseCodexState(input: string): ParseStateResult {
  * not clear it. Shared with the watchdog/dashboard override in agents.ts so
  * detection does not depend on a Stop hook firing after the failed turn.
  */
-export function isCodexApiError(input: string): boolean {
+export function isCodexApiError(input: string, codexPane = false): boolean {
   const lines = stripTrailingBlanks(stripAnsi(input).split("\n")).slice(-STANDARD_WINDOW);
   const last = lines[lines.length - 1] ?? "";
   // This predicate also runs on Claude panes, where a displayed Codex error
   // sample must not activate Claude's automatic retry handler.
-  const promptIndex = findLastCodexPromptIndex(lines);
-  if (!isCodexStatusLine(last, promptIndex >= 0)) return false;
+  if (!isCodexStatusLine(last, codexPane)) return false;
   let errorIndex = -1;
   for (let i = 0; i < lines.length; i++) {
     if (/^\s*■\s+(?:exceeded retry limit\b|Selected model is at capacity\.)/i.test(lines[i]!)) errorIndex = i;
@@ -498,6 +497,7 @@ export function isCodexApiError(input: string): boolean {
   // The last prompt above the status footer is the composer: it may contain
   // placeholder text or an unsent draft. Only transcript prompts supersede an
   // error. Exclude the composer block, including any wrapped draft lines.
+  const promptIndex = findLastCodexPromptIndex(lines);
   const end = promptIndex > errorIndex ? promptIndex : lines.length;
   return !lines.slice(errorIndex + 1, end).some((line) =>
     // Submitted prompts and assistant/tool output mark a newer turn.

@@ -48,7 +48,7 @@ import { listRepos } from "./registry";
 import { OUTBOX_FILENAME, agentOutboxDir } from "./outbox";
 import type { LocalQueueGuard } from "./outbox";
 import { logToWatchLog } from "./watch-log";
-import { isCodexBackedCli, metadataCliOrClaude } from "./agent-cli";
+import { isCodexBackedCli, metadataCliOrClaude, type AgentCli } from "./agent-cli";
 import { AGY_HEARTBEAT_FILENAME } from "./hooks/agy-pre-invocation";
 import { classifyClaudeStartupPrompt } from "./coordinator";
 import { isSandboxProxyHealthy, launchSandboxProxyDetached } from "./sandbox-proxy";
@@ -1891,7 +1891,7 @@ export async function runSessionExclusive<T>(agentId: string, fn: () => Promise<
  * with tmux overrides for transient states.
  * Resolution: compacting/rate_limited from tmux → meta.json state → fallback to running.
  */
-export function resolveWatchdogState(tmuxOutput: string, metaState: MetaState | undefined): AgentState {
+export function resolveWatchdogState(tmuxOutput: string, metaState: MetaState | undefined, cli?: AgentCli): AgentState {
   // Step 1: transient tmux overrides.
   // Order among compacting / rate_limited / api_error is mostly cosmetic — they are
   // mutually exclusive in practice (an agent showing "Compacting conversation" does
@@ -1906,7 +1906,7 @@ export function resolveWatchdogState(tmuxOutput: string, metaState: MetaState | 
   // before isApiError so a safeguard-flagged episode isn't misclassified as a
   // recoverable transient.
   if (isApiSafeguard(tmuxOutput)) return "api_safeguard";
-  if (isApiError(tmuxOutput)) return "api_error";
+  if (isApiError(tmuxOutput, cli)) return "api_error";
   // Background-shell override: waiting agents with a live background shell
   // are actually still doing work. Scoped strictly to meta.state === "waiting" —
   // we do NOT override "complete" (intentional sign-off) or "running" (already
@@ -2357,7 +2357,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
         ...cur,
         tmux_compacting: isCompacting(output),
         tmux_rate_limited: isRateLimited(output),
-        tmux_api_error: isApiError(output),
+        tmux_api_error: isApiError(output, agentCli),
         tmux_api_terms: isApiTerms(output),
         tmux_api_safeguard: isApiSafeguard(output),
         has_background_tasks: hasBackgroundTasks(output),
@@ -2368,7 +2368,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
 
       // Resolve state from meta.json with tmux overrides
       const metaState = await readAgentStateFn(agentDir);
-      const resolvedState = resolveWatchdogState(output, metaState);
+      const resolvedState = resolveWatchdogState(output, metaState, agentCli);
       // A waiting agent with a live background task is presented as running,
       // but it is still in the same waiting-reminder episode. Preserve the
       // counter, interval, and delivered-reminder budget while work is in

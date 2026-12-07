@@ -1797,7 +1797,9 @@ The info panel displays details for the currently selected item. It is read-only
 2. **Full id** directly below Git Status. This is the agent's fully qualified address (§17.1).
 3. **Type** directly below Full id. The row shows `meta.agentType`, with the same fallback as `ib info`: `worker` when `meta.worker` is true and `manager` otherwise.
 4. **Model** directly below Type. The row shows the agent's model selector (e.g., `claude:sonnet`).
-5. **Summary/Prompt**: The agent's summary (if available) or the first few lines of the prompt, wrapped to sidebar width
+5. **Sandbox and Paths** show the kernel sandbox status and one row for each non-empty path list. When all lists are empty, the panel shows `Paths: runtime roots only`.
+6. **Nickname and manager warning** appear when applicable. The nickname row includes the canonical agent ID. The warning names the agent's archived or missing manager.
+7. **Summary/Prompt** shows the agent's summary or falls back to its prompt, wrapped to sidebar width.
 
 **When a repo header is selected**, the info panel shows:
 

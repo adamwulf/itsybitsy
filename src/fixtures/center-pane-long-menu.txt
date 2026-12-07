@@ -6,11 +6,11 @@ ib — agent dashboard
 ● Watchdog                                                  │transcript 5                                                                    │
 ● Tmux                                                      │transcript 6                                                                    │
 ● Git Status                                                │transcript 7                                                                    │
-Type: manager                                               │transcript 8                                                                    │
-Sandbox: enabled                                            │transcript 9                                                                    │
-Paths: runtime roots only                                   │transcript 10                                                                   │
-Full id: local/local/agent-menu                             │transcript 11                                                                   │
-Model: claude:sonnet                                        │transcript 12                                                                   │
+Full id: local/local/agent-menu                             │transcript 8                                                                    │
+Type: manager                                               │transcript 9                                                                    │
+Model: claude:sonnet                                        │transcript 10                                                                   │
+Sandbox: enabled                                            │transcript 11                                                                   │
+Paths: runtime roots only                                   │transcript 12                                                                   │
 Summary:                                                    │transcript 13                                                                   │
 test prompt                                                 │transcript 14                                                                   │
                                                             │transcript 15                                                                   │

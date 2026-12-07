@@ -20,10 +20,15 @@ To create a custom type, add a new `.md` file (e.g., `~/.itsybitsy/agent-types/r
 
 ### Use LM Studio for an agent type
 
-Start LM Studio's server on `127.0.0.1:1234` with authentication off. Run
-`curl http://127.0.0.1:1234/v1/models` to find the exact model ID, then set it in
-the agent type's frontmatter. For example, a type named `local-worker.md` can
-inherit `worker` and select a local model.
+Start LM Studio's server on `127.0.0.1:1234` with authentication off. Find the
+exact model ID with the model-list request.
+
+```sh
+curl --noproxy 127.0.0.1 http://127.0.0.1:1234/v1/models
+```
+
+Set the ID in the agent type's frontmatter. A type named `local-worker.md`
+can inherit `worker` and select a local model.
 
 ```yaml
 ---

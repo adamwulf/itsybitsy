@@ -5,7 +5,7 @@ import * as runtimeNames from "../runtime-names";
  * Each function takes a context object that provides access to dashboard state.
  */
 
-import { stat, readdir } from "node:fs/promises";
+import { stat, readdir, rm } from "node:fs/promises";
 import { basename } from "node:path";
 import { agentWorktreePath } from "../agents";
 import type { Agent, FlatEntry, PendingQuestion, RemoteEntry } from "../agents";
@@ -1927,17 +1927,19 @@ function showNewAgentFormDialog(ctx: ActionCtx, repo: RepoEntry | null, registry
       const opts: NewAgentOptions = {};
       if (name.trim()) opts.name = name.trim();
       if (agentType) opts.type = agentType;
+      form.error = undefined;
+      form.inFlight = repoDisplayName(repo);
       ctx.executeAndRefresh(async () => {
         await promptAndStageAttachmentsIfNeeded({
           text: prompt,
           baseDir: repo.path,
           showDialog: (dialog) => ctx.showDialog(dialog),
-          closeDialog: () => ctx.closeDialog(),
+          closeDialog: () => ctx.showDialog(form),
           setNotice: (text, kind) => ctx.setNotice(text, kind),
-          onConfirm: async (processedPrompt) => {
+          onConfirm: async (processedPrompt, stagedDirectory) => {
             const result = await newAgent(repo.path, processedPrompt, opts);
             if (result.ok) {
-              ctx.closeDialog();
+              if (ctx.dialog === form) ctx.closeDialog();
               // newAgent's stdout is the new agent's id; its row is keyed by the
               // repo's registry name (SPEC §17.1). A coordinator has no row in
               // the Agents tree, so `.` could never unfavorite it.
@@ -1947,13 +1949,20 @@ function showNewAgentFormDialog(ctx: ActionCtx, repo: RepoEntry | null, registry
               ctx.pendingSelectNewestInRepo = repo.path;
               ctx.setNotice(`Created new agent in ${repoDisplayName(repo)}`, "info");
             } else {
-              ctx.setNotice(`New agent failed: ${result.stderr || result.stdout}`, "error");
+              const failure = `New agent failed: ${result.stderr || result.stdout}`;
+              if (ctx.dialog === form) form.error = failure;
+              else ctx.setNotice(failure, "error");
+              if (stagedDirectory) {
+                await rm(stagedDirectory, { recursive: true, force: true }).catch(err => {
+                  ctx.addError?.(`Could not remove staged attachments: ${err}`);
+                });
+              }
             }
           },
           onCancel: () => {
             ctx.setNotice("New agent cancelled", "info");
           },
-        });
+        }).finally(() => { form.inFlight = undefined; });
       });
     },
   };

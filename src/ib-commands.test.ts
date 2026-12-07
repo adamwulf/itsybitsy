@@ -8727,6 +8727,28 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(settings.disableRemoteControl).toBe(true);
   });
 
+  test.each([
+    { failure: "offline", exitCode: 7, data: [], message: /Start its local server on port 1234/ },
+    { failure: "unavailable model", exitCode: 0, data: [{ id: "qwen/another-model" }], message: /model "qwen\/missing-model" is unavailable/ },
+  ])("LM Studio $failure prevents agent creation", async ({ exitCode, data, message }) => {
+    const name = "lmstudio-unavailable";
+    await writeSandboxType(name, { model: "lmstudio:qwen/missing-model" });
+    setNewAgentSpawnRunner(sandboxSpawnRunner());
+    const modelList = mock((_command: string[]) => ({
+      stdout: Response.json({ data }).body!,
+      exited: Promise.resolve(exitCode),
+    }));
+    lmStudioSpawnCtx.set(modelList);
+    const result = await callNewAgent("LM Studio preflight", { name, type: name })
+      .finally(() => lmStudioSpawnCtx.reset());
+
+    expect(result).toMatchObject({ ok: false, exitCode: 1, stdout: "" });
+    expect(result.stderr).toMatch(message);
+    expect(modelList.mock.calls.map(([command]) => command.at(-1))).toEqual(["http://127.0.0.1:1234/v1/models"]);
+    expect(existsSync(join(agentsDir, name))).toBe(false);
+    expect(spawnCalls.some(call => call.includes("worktree") || call.includes("new-session"))).toBe(false);
+  });
+
   test.each(["codex:gpt-5.4-mini", "lmstudio:qwen/qwen4-35b-a3b"])("sandbox-enabled %s agent type spawns Codex inside our wrapper and proxy", async (model) => {
     // This valid Seatbelt path is deliberately unsafe for inline TOML: an
     // enabled launch must never run the native-profile translator.
@@ -8737,8 +8759,13 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setNewAgentSummaryGenerator(async () => {});
     setWatchdogSpawnFn(() => ({ pid: 99988 }));
 
-    const models = [{ loaded_instances: [{ id: "qwen/qwen4-35b-a3b", config: { context_length: 8192 } }] }];
-    const modelList = mock(() => ({ stdout: Response.json({ models }).body!, exited: Promise.resolve(0) }));
+    const id = "qwen/qwen4-35b-a3b";
+    const modelList = mock((command: string[]) => {
+      const body = command.at(-1)?.endsWith("/api/v1/models")
+        ? { models: [{ loaded_instances: [{ id, config: { context_length: 8192 } }] }] }
+        : { data: [{ id }] };
+      return { stdout: Response.json(body).body!, exited: Promise.resolve(0) };
+    });
     lmStudioSpawnCtx.set(modelList);
     const result = await callNewAgent("sandbox codex", { name: "sandbox-codex", type: "sandbox-codex" })
       .finally(() => lmStudioSpawnCtx.reset());
@@ -8753,7 +8780,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       expect(start).toContain('base_url="http://127.0.0.1:1234/v1"');
       expect(start).toContain('wire_api="responses",requires_openai_auth=false');
       expect(start).not.toContain("SAKANA_API_KEY");
-      expect(modelList).toHaveBeenCalledTimes(1);
+      expect(modelList).toHaveBeenCalledTimes(2);
     } else {
       expect(modelList).not.toHaveBeenCalled();
     }

@@ -125,13 +125,15 @@ export async function stageSelectedAttachments(
   message: string,
   selectedPaths: Set<string>,
   candidates: CandidateAttachment[],
-): Promise<string> {
-  if (selectedPaths.size === 0) return message;
+): Promise<{ text: string; directory?: string }> {
+  if (selectedPaths.size === 0) return { text: message };
 
   const toStage = candidates.filter((c) => selectedPaths.has(c.path));
-  if (toStage.length === 0) return message;
+  if (toStage.length === 0) return { text: message };
 
-  return copySelectedAttachments(message, selectedPaths, candidates, await mkdtemp(LOCAL_ATTACHMENT_PREFIX));
+  const directory = await mkdtemp(LOCAL_ATTACHMENT_PREFIX);
+  const text = await copySelectedAttachments(message, selectedPaths, toStage, directory);
+  return { text, directory };
 }
 
 /**
@@ -180,7 +182,7 @@ export interface AttachmentPromptOptions {
   showDialog: (dialog: NonNullable<DialogState>) => void;
   closeDialog: () => void;
   setNotice?: (text: string, kind: "info" | "error") => void;
-  onConfirm: (processedText: string) => void | boolean | Promise<void | boolean>;
+  onConfirm: (processedText: string, stagedDirectory?: string) => void | boolean | Promise<void | boolean>;
   onCancel?: () => void;
 }
 
@@ -315,8 +317,8 @@ export async function promptAndStageAttachmentsIfNeeded(
       },
       onSubmit: async (selectedPaths) => {
         try {
-          const processedText = await stageSelectedAttachments(text, selectedPaths, candidates);
-          const res = await onConfirm(processedText);
+          const staged = await stageSelectedAttachments(text, selectedPaths, candidates);
+          const res = await onConfirm(staged.text, staged.directory);
           resolvePromise(res ?? true);
         } catch (err) {
           setNotice?.(

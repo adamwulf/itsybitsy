@@ -186,7 +186,7 @@ describe("attachment-prompt", () => {
       const candidates = await findCandidateAttachments(msg);
 
       const result = await stageSelectedAttachments(msg, new Set(), candidates);
-      expect(result).toBe(msg);
+      expect(result).toEqual({ text: msg });
     });
 
     test("copies only selected files and swaps their paths", async () => {
@@ -201,7 +201,7 @@ describe("attachment-prompt", () => {
 
       // Select only file1
       const selected = new Set([file1]);
-      const stagedMsg = await stageSelectedAttachments(msg, selected, candidates);
+      const { text: stagedMsg, directory } = await stageSelectedAttachments(msg, selected, candidates);
 
       expect(stagedMsg).not.toContain(file1);
       expect(stagedMsg).toStartWith(`check ${testDir}/itsybitsy-attachments-`);
@@ -210,9 +210,8 @@ describe("attachment-prompt", () => {
       expect(stagedMsg).toContain(file2);
 
       // Verify copied file content
-      const match = stagedMsg.match(/\/itsybitsy-attachments-[^/]+\/0\/first\.txt/);
-      expect(match).not.toBeNull();
-      expect(await readFile(testDir + match![0], "utf8")).toBe("first");
+      expect(directory).toBeDefined();
+      expect(await readFile(join(directory!, "0", "first.txt"), "utf8")).toBe("first");
     });
   });
 

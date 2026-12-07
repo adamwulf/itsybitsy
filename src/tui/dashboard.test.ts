@@ -2779,11 +2779,14 @@ describe("DashboardComponent dialog and action handlers", () => {
     { prompt: "do stuff", attachment: false },
     { prompt: "read ./input.txt", attachment: true },
   ])("new-agent form: preserves the draft and displays spawn errors (attachment picker: $attachment)", async ({ prompt, attachment }) => {
-    const newAgentTempDir = await mkdtemp(join(tmpdir(), "ib-na-fail-"));
+    const newAgentTempDir = await mkdtemp(join(attachment ? process.cwd() : tmpdir(), ".ib-na-fail-"));
     await mkdir(join(newAgentTempDir, ".itsybitsy"), { recursive: true });
     await Bun.write(join(newAgentTempDir, ".itsybitsy", "repo-id"), "deadbeef\n");
     setUserConfigPath(join(newAgentTempDir, "config.json"));
     await Bun.write(join(newAgentTempDir, "config.json"), JSON.stringify({ model: "claude:sonnet" }));
+    const stagingRoot = join(newAgentTempDir, "staging");
+    await mkdir(stagingRoot);
+    const restoreAttachmentTemp = useAttachmentTemp(stagingRoot);
     if (attachment) await Bun.write(join(newAgentTempDir, "input.txt"), "fixture");
 
     const tempHome = await mkdtemp(join(tmpdir(), "ib-na-fail-home-"));
@@ -2828,7 +2831,9 @@ describe("DashboardComponent dialog and action handlers", () => {
     if (attachment) {
       await waitFor(() => dashboard.dialog?.type === "multi-select");
       expect(assertDialog(dashboard.dialog, "multi-select").items).toEqual(["./input.txt"]);
+      dashboard.handleInput(" "); // select the file
       dashboard.handleInput("\r"); // confirm the attachment picker
+      expect(assertDialog(dashboard.dialog, "new-agent-form").inFlight).toBeTruthy();
     }
     await dashboard.flushPendingActions();
 
@@ -2837,7 +2842,10 @@ describe("DashboardComponent dialog and action handlers", () => {
     const d = assertDialog(dashboard.dialog, 'new-agent-form');
     expect(d.buffer.getText()).toBe(prompt);
     expect(d.error).toContain("New agent failed");
+    expect(d.inFlight).toBeUndefined();
+    expect(await readdir(stagingRoot)).toEqual([]);
 
+    restoreAttachmentTemp();
     resetNewAgentSpawnRunner();
     lifecycleSpawnCtx.reset();
     resetUserConfigPath();

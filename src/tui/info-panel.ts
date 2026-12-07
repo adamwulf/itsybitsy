@@ -255,12 +255,17 @@ export class InfoPanelComponent implements Component {
     // The tree shows only the name.
     const fullIdLabel = `${DIM}Full id:${RESET} `;
     const fullIdRow = `${fullIdLabel}${fields.fullId}`;
-    const idStart = fields.fullId.lastIndexOf("/") + 1;
-    const agentId = fields.fullId.slice(idStart);
-    if (fields.nickname && visibleWidth(fullIdRow) > width && visibleWidth(agentId) <= width) {
-      // Keep the ID visible above the nickname and spend at most one extra row.
-      const prefix = fullIdLabel + fields.fullId.slice(0, idStart);
-      lines.push(truncateToWidth(prefix, width), agentId);
+    if (fields.nickname && visibleWidth(fullIdRow) > width) {
+      // Give the agent ID priority above the nickname without adding a row.
+      const lastSlash = fields.fullId.lastIndexOf("/");
+      const agentId = fields.fullId.slice(lastSlash + 1);
+      const prefixWidth = width - visibleWidth(fullIdLabel) - visibleWidth(agentId) - 1;
+      if (prefixWidth > 0) {
+        const prefix = truncateToWidth(fields.fullId.slice(0, lastSlash), prefixWidth, "…");
+        lines.push(`${fullIdLabel}${prefix}/${agentId}`);
+      } else {
+        lines.push(truncateToWidth(`${DIM}Id:${RESET} ${agentId}`, width, "…"));
+      }
     } else {
       lines.push(truncateToWidth(fullIdRow, width, ""));
     }

@@ -352,16 +352,16 @@ describe("InfoPanelComponent", () => {
     expect(lines[fullId + 1]).toBe(`${DIM}Nickname:${RESET} pikachu`);
   });
 
-  test("wraps the full id and truncates a long nickname to one line in a narrow panel", () => {
+  test("keeps a long custom ID and nickname visible in a narrow panel", () => {
     const panel = new InfoPanelComponent();
     panel.displayHeight = 12;
-    panel.machineName = "studio";
-    panel.agent = makeAgent({ id: "agent-12345678", repoPath: "/repos/itsybitsy" });
+    panel.machineName = "adam-wulfs-macbook-pro";
+    panel.agent = makeAgent({ id: "migrate-legacy-billing-imports-v2", repoPath: "/repos/itsybitsy" });
     panel.agent.meta.nickname = "build-parser-for-legacy-formats";
     const lines = panel.render(30).map(stripAnsi);
-    const fullId = lines.findIndex((line) => line.startsWith("Full id:"));
-    expect(lines.slice(fullId, fullId + 4)).toEqual([
-      "Full id: studio/itsybitsy/", "agent-12345678", "Nickname: build-parser-for-leg", "Type: manager",
+    const id = lines.findIndex((line) => line.startsWith("Id:"));
+    expect(lines.slice(id, id + 3)).toEqual([
+      "Id: migrate-legacy-billing-im…", "Nickname: build-parser-for-leg", "Type: manager",
     ]);
   });
 
@@ -888,14 +888,18 @@ describe("agent panel, local and remote", () => {
     expect(drawn(remotePanel).slice(1)).toEqual(drawn(localPanel));
   });
 
-  test("a remote agent's full id keeps the agent ID readable in a narrow panel", () => {
+  test("a narrow, short remote panel keeps the agent ID and paths visible", () => {
     const panel = panelFor((p) => {
-      p.remote = remoteRow({ id: "worker-abc", nickname: "abc-nick", repoRegistryName: "itsybitsy" }, { peerName: "Laptop B" });
+      p.displayHeight = 11;
+      p.remote = remoteRow({ id: "worker-abc", nickname: "abc-nick", repoRegistryName: "customer-billing" }, { peerName: "Laptop B" });
+      p.remoteProbe = { lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "unknown", head: null, commits: null },
+        paths: { allowRead: ["/data"], allowWrite: [], deny: [] } };
     });
     const rendered = lines(panel, 30);
     const fullId = rendered.findIndex((line) => line.startsWith("Full id:"));
-    expect(rendered.slice(fullId, fullId + 4)).toEqual([
-      "Full id: laptop-b/itsybitsy/", "worker-abc", "Nickname: abc-nick", "Type: worker",
+    expect(rendered.slice(fullId)).toEqual([
+      "Full id: laptop-b/…/worker-abc", "Nickname: abc-nick", "Type: worker", "Model: claude:sonnet",
+      "Sandbox: disabled", "Paths ro: /data",
     ]);
   });
 
@@ -937,7 +941,7 @@ describe("agent panel, local and remote", () => {
       // Every field is drawn, each cut to the width.
       const text = drawn.map(stripAnsi);
       // A bare model name is a legacy Claude one.
-      for (const head of ["Machine", "● Claude", "● Watchdog", "● Tmux", "● Git Status", "Full id", "Type", "Model", "Sandbox", "Paths ro", "Paths rw", "Paths deny", "⚠ Manager", "Summary"]) {
+      for (const head of ["Machine", "● Claude", "● Watchdog", "● Tmux", "● Git Status", "Id", "Type", "Model", "Sandbox", "Paths ro", "Paths rw", "Paths deny", "⚠ Manager", "Summary"]) {
         expect(text.some((line) => line.startsWith(head.slice(0, width)))).toBe(true);
       }
     }

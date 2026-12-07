@@ -892,7 +892,7 @@ describe("agent panel, local and remote", () => {
     const panel = panelFor((p) => {
       p.displayHeight = 11;
       p.remote = remoteRow({ id: "worker-abc", nickname: "abc-nick", repoRegistryName: "customer-billing" }, { peerName: "Laptop B" });
-      p.remoteProbe = { lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "unknown", head: null, commits: null },
+      p.remoteProbe = { lights: { cli: true, watchdog: true, tmux: true }, git: { cleanliness: "clean", head: null, commits: null },
         paths: { allowRead: ["/data"], allowWrite: [], deny: [] } };
     });
     const rendered = lines(panel, 30);

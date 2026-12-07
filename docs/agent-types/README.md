@@ -38,6 +38,10 @@ inference requests to the running server's `/v1/responses` endpoint and keeps
 the same provider on resume. Load the model in LM Studio or enable its
 Just-in-Time loading. Use a model that supports tool calling for coding tasks.
 
+The `ib watch` header shows a green LM Studio light when the model-list API
+responds and a red light when it is unavailable. The check runs at startup
+and repeats once a minute.
+
 ## Restoring defaults
 
 To restore any missing built-in types without overwriting your customizations, run:

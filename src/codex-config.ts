@@ -21,6 +21,7 @@ import { isValidAgentId } from "./validation";
 import { getCoordinatorHome } from "./coordinator";
 import { orderedEntryMatches, prepareAccessTable } from "./sandbox";
 import type { CodexBackedCli } from "./agent-cli";
+import { LM_STUDIO_BASE_URL } from "./lmstudio";
 
 /** Hook events codex fires that itsybitsy registers a handler for. */
 export type CodexHookEvent = "PreToolUse" | "SessionStart" | "UserPromptSubmit" | "Stop";
@@ -174,7 +175,7 @@ export const FUGU_CODEX_CONFIG_OVERRIDES: readonly string[] = [
 // sets the exact URL on launch and resume without `--oss` model downloads.
 const LM_STUDIO_CODEX_CONFIG_OVERRIDES = [
   'model_provider="itsybitsy_lmstudio"',
-  'model_providers.itsybitsy_lmstudio={name="LM Studio",base_url="http://127.0.0.1:1234/v1",wire_api="responses",requires_openai_auth=false}',
+  `model_providers.itsybitsy_lmstudio={name="LM Studio",base_url="${LM_STUDIO_BASE_URL}",wire_api="responses",requires_openai_auth=false}`,
   'web_search="disabled"',
   "features.image_generation=false",
 ];

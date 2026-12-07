@@ -35,16 +35,16 @@ model: lmstudio:openai/gpt-oss-20b
 
 Spawn it with `ib new-agent --type local-worker "your task"`. Codex sends
 inference requests to the running server's `/v1/responses` endpoint and keeps
-the same provider on resume. Load the model in LM Studio before spawning to
-let ItsyBitsy pass its active context window to Codex. A model loaded
-Just-in-Time can first report its context window after LM Studio loads it.
-Use a model that supports tool calling for coding tasks.
+the same provider on resume. Use a model that supports tool calling for coding
+tasks. A model loaded Just-in-Time reports its active context window once LM
+Studio loads it.
 
 `ib watch` fetches LM Studio's native model list at startup and once a minute.
 The header light is green on a successful response and red when the API is
-unavailable. The same poll refreshes context windows for future launches and
-resumes. Codex applies the window when opening a session and may cap it at the
-maximum allowed by its model catalog.
+unavailable. Load the model before opening `ib watch`, or wait for the next
+poll after loading it or changing its context window. A standalone `ib` launch
+or resume checks the model list on demand. Codex applies the window when
+opening a session and may cap it at the maximum allowed by its model catalog.
 
 ## Restoring defaults
 

@@ -23,9 +23,9 @@
 
 import * as runtimeNames from "./runtime-names";
 import { shellQuote } from "./validation";
+import type { CodexBackedCli } from "./agent-cli";
 import {
   buildCodexLaunchArgs,
-  FUGU_CODEX_CONFIG_OVERRIDES,
   isCodexSafeBinaryPath,
   type CodexGitRoots,
 } from "./codex-config";
@@ -112,8 +112,8 @@ export interface BuildCodexStartContentInput {
   gitRoots?: CodexGitRoots;
   /** Translated frozen path policy; used only when our kernel sandbox is off. */
   pathGrants?: Record<string, "read" | "write" | "deny">;
-  /** Configure Codex to use Sakana Fugu and load its key at launch. */
-  fugu?: boolean;
+  /** Model selector prefix, used to select the provider on launch. */
+  cli?: CodexBackedCli;
   /** Whether itsybitsy's kernel sandbox wraps this launch. */
   sandboxEnabled: boolean;
   /**
@@ -150,7 +150,8 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
   }
 
   const nativeProtection = codexNativeProtection(input.sandboxEnabled, input.gitRoots, "launch");
-  const { args: hookFlags } = buildCodexLaunchArgs({
+  const { args } = buildCodexLaunchArgs({
+    cli: input.cli,
     ibBinaryPath: input.ibBinaryPath,
     agentId: input.agentId,
     agentDir: input.agentDir,
@@ -162,13 +163,9 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
 
   // Shell-quote each codex argv element so the resulting `codex ... ` line is
   // robust against an attacker-controlled model string or path component. The
-  // hookFlags array already alternates `-c` then the payload; quote both
-  // halves uniformly.
+  // generated config flags alternate `-c` and the payload; quote both.
   const qModel = shellQuote(input.codexModel);
-  const providerFlags = input.fugu
-    ? FUGU_CODEX_CONFIG_OVERRIDES.flatMap((override) => ["-c", override])
-    : [];
-  const qFlagArgs = [...providerFlags, ...hookFlags].map(shellQuote).join(" ");
+  const qFlagArgs = args.map(shellQuote).join(" ");
   const qAbsPromptFile = shellQuote(input.absPromptFile);
   const qStartMetaJson = shellQuote(input.absMetaJson);
   const qStartExitScript = shellQuote(input.absExitScript);
@@ -198,7 +195,7 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [start.sh] $1" >> "$AGENT_LOG"; }${
 log "Starting codex -m ${input.codexModel}${nativeProtectionOverrides} (codex agent id=${input.agentId})"
 log "PWD=$(pwd) which_codex=$(which codex 2>&1)"
 
-${input.fugu ? `# Read the Fugu key only at launch time. It stays in the owner-only
+${input.cli === "fugu" ? `# Read the Fugu key only at launch time. It stays in the owner-only
 # ~/.itsybitsy/config.json file and this shell environment; it is never written
 # into the agent directory, logs, or Codex argv.
 SAKANA_API_KEY="$( ${shellQuote(input.ibBinaryPath)} config get providers.fugu.api_key )"
@@ -334,8 +331,8 @@ export interface BuildCodexResumeContentInput {
   gitRoots?: CodexGitRoots;
   /** Translated frozen path policy; used only when our kernel sandbox is off. */
   pathGrants?: Record<string, "read" | "write" | "deny">;
-  /** Reconfigure Sakana Fugu for the resumed Codex session. */
-  fugu?: boolean;
+  /** Persisted model selector prefix, used to restore the provider on resume. */
+  cli?: CodexBackedCli;
   /** Whether itsybitsy's kernel sandbox wraps this resume. */
   sandboxEnabled: boolean;
   /**
@@ -386,7 +383,8 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
   }
 
   const nativeProtection = codexNativeProtection(input.sandboxEnabled, input.gitRoots, "resume");
-  const { args: hookFlags } = buildCodexLaunchArgs({
+  const { args } = buildCodexLaunchArgs({
+    cli: input.cli,
     ibBinaryPath: input.ibBinaryPath,
     agentId: input.agentId,
     agentDir: input.agentDir,
@@ -397,10 +395,7 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
   });
 
   const qSessionId = shellQuote(input.codexSessionId);
-  const providerFlags = input.fugu
-    ? FUGU_CODEX_CONFIG_OVERRIDES.flatMap((override) => ["-c", override])
-    : [];
-  const qFlagArgs = [...providerFlags, ...hookFlags].map(shellQuote).join(" ");
+  const qFlagArgs = args.map(shellQuote).join(" ");
   const qResumeMetaJson = shellQuote(input.absMetaJson);
   const qResumeExitScript = shellQuote(input.absExitScript);
   const qResumeAgentLog = shellQuote(input.absAgentLog);
@@ -423,7 +418,7 @@ log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [resume.sh] $1" >> "$AGENT_LOG"; }$
 log "Resuming codex resume ${input.codexSessionId} (codex agent id=${input.agentId})"
 log "PWD=$(pwd) which_codex=$(which codex 2>&1)"
 
-${input.fugu ? `# Read the Fugu key only at resume time. It is not persisted in the
+${input.cli === "fugu" ? `# Read the Fugu key only at resume time. It is not persisted in the
 # agent's files, logs, or command arguments.
 SAKANA_API_KEY="$( ${shellQuote(input.ibBinaryPath)} config get providers.fugu.api_key )"
 if [[ -z "$SAKANA_API_KEY" ]]; then

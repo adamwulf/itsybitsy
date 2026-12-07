@@ -2082,7 +2082,7 @@ export async function resumeAgent(
           extraWritableRoots: codexExtraWritableRoots,
           gitRoots: codexGitRoots.profileGitRoots,
           pathGrants: codexPathGrants,
-          fugu: resumeCli === "fugu",
+          cli: resumeCli,
           sandboxEnabled: frozenConfig.enabled,
           sandboxScriptPreamble: preparedResumeSandbox ? sandboxResumePreamble : undefined,
           sandboxExecPrefix: preparedResumeSandbox ? sandboxResumeLaunchPrefix.trimEnd() : undefined,
@@ -8283,7 +8283,7 @@ echo ""
         // Map itsybitsy's 5-level scale down to codex's low/medium/high set.
         // `effort` is validated + always non-empty (default 'xhigh' → 'high').
         codexEffort: mapEffortForCodex(effort),
-        fugu: agentCli === "fugu",
+        cli: agentCli,
         absPromptFile,
         absMetaJson: join(agentDir, "meta.json"),
         absExitScript,

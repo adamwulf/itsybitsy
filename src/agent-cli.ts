@@ -1,9 +1,10 @@
 import { resolveSandboxEnabled } from "./sandbox";
+import { isValidLmStudioModelId } from "./validation";
 
 /**
  * Model → CLI resolution (SPEC-CODEX-MODEL.md §5.1).
  *
- * itsybitsy launches one of two underlying agent CLIs depending on the agent's
+ * itsybitsy selects the underlying agent CLI from the agent's
  * `model` name. Per Decision D1 the model string is ALWAYS the explicit form
  * `<cli>:<model>` (e.g. `claude:opus`, `claude:claude-opus-4-7`,
  * `codex:gpt-5.1-codex`, `codex:o3-mini`). The CLI is NAMED, never inferred —
@@ -17,19 +18,19 @@ import { resolveSandboxEnabled } from "./sandbox";
  */
 
 /**
- * The selector prefix in an agent model string. `fugu` is Codex-backed, but
- * remains a distinct selector so agent-type files can express the provider
- * explicitly (`fugu:fugu`, `fugu:fugu-ultra`). `agy` launches the Antigravity
- * CLI (`agy`) — see SPEC-ANTIGRAVITY-CLI.md.
+ * The selector prefix in an agent model string. `fugu` and `lmstudio` select
+ * providers for the Codex CLI. `agy` launches the Antigravity CLI.
  */
-export type AgentCli = "claude" | "codex" | "fugu" | "agy";
+export type CodexBackedCli = "codex" | "fugu" | "lmstudio";
+export type AgentCli = "claude" | CodexBackedCli | "agy";
 
 /** The set of CLIs itsybitsy knows how to launch. */
-export const KNOWN_CLIS: ReadonlySet<AgentCli> = new Set<AgentCli>(["claude", "codex", "fugu", "agy"]);
+export const KNOWN_CLIS: ReadonlySet<AgentCli> = new Set<AgentCli>(["claude", "codex", "fugu", "agy", "lmstudio"]);
+const KNOWN_CLI_NAMES = [...KNOWN_CLIS].join(", ");
 
 /** True when the selector is launched by the Codex CLI rather than Claude. */
-export function isCodexBackedCli(cli: AgentCli): boolean {
-  return cli === "codex" || cli === "fugu";
+export function isCodexBackedCli(cli: AgentCli): cli is CodexBackedCli {
+  return cli === "codex" || cli === "fugu" || cli === "lmstudio";
 }
 
 /** A parsed `<cli>:<model>` string: the resolved CLI and the verbatim model half. */
@@ -66,7 +67,7 @@ export function parseModel(input: string): ParsedModel {
   const colon = input.indexOf(":");
   if (colon < 0) {
     throw new Error(
-      `Invalid model '${input}': expected '<cli>:<model>' (e.g. 'claude:opus'); known CLIs: claude, codex, fugu, agy`,
+      `Invalid model '${input}': expected '<cli>:<model>' (e.g. 'claude:opus'); known CLIs: ${KNOWN_CLI_NAMES}`,
     );
   }
 
@@ -83,7 +84,10 @@ export function parseModel(input: string): ParsedModel {
 
   const cli = rawCli.toLowerCase();
   if (!KNOWN_CLIS.has(cli as AgentCli)) {
-    throw new Error(`Unknown CLI '${cli}' in model '${input}'; known: claude, codex, fugu, agy`);
+    throw new Error(`Unknown CLI '${cli}' in model '${input}'; known: ${KNOWN_CLI_NAMES}`);
+  }
+  if (cli === "lmstudio" && !isValidLmStudioModelId(model)) {
+    throw new Error(`Invalid LM Studio model ID '${model}'; use an ID from LM Studio's /v1/models endpoint`);
   }
 
   return { cli: cli as AgentCli, model };
@@ -124,13 +128,14 @@ export function metadataCliOrClaude(model: unknown): AgentCli {
 
 /**
  * Human-readable name of the CLI program an agent runs, for display (the info
- * panel's process stoplight). `fugu` is Codex-backed, so its process is Codex.
+ * panel's process stoplight). Providers backed by Codex share its label.
  */
 export function cliDisplayName(cli: AgentCli): string {
   switch (cli) {
     case "claude": return "Claude";
-    case "codex":
+    case "codex": return "Codex";
     case "fugu": return "Codex";
+    case "lmstudio": return "Codex";
     case "agy": return "Antigravity";
   }
 }

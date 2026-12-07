@@ -5,13 +5,20 @@
 
 /**
  * Validate a model string for shell interpolation: alphanumeric, dots, hyphens,
- * underscores, and colons. The colon is needed for the `<cli>:<model>` form
- * (e.g. `claude:opus`, `codex:gpt-5.1-codex`); it is shell-safe (not a
- * metacharacter inside the already-quoted interpolations). This is a
+ * underscores, and colons. LM Studio additionally uses slash-separated model
+ * IDs. This is a
  * syntactic/shell-safety check only — semantic CLI validation is `parseModel`.
  */
 export function isValidModel(value: string): boolean {
+  if (/^lmstudio:/i.test(value)) {
+    return isValidLmStudioModelId(value.slice("lmstudio:".length));
+  }
   return /^[a-zA-Z0-9._:-]+$/.test(value);
+}
+
+/** LM Studio model IDs may be bare names or include a publisher prefix. */
+export function isValidLmStudioModelId(value: string): boolean {
+  return /^[a-zA-Z0-9_][a-zA-Z0-9._:-]*(?:\/[a-zA-Z0-9._:-]+)*$/.test(value);
 }
 
 /**

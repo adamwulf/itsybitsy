@@ -18,6 +18,26 @@ $EDITOR ~/.itsybitsy/agent-types/worker.md
 
 To create a custom type, add a new `.md` file (e.g., `~/.itsybitsy/agent-types/researcher.md`) and use `--type researcher` when spawning agents.
 
+### Use LM Studio for an agent type
+
+Start LM Studio's server on `127.0.0.1:1234` with authentication off. Run
+`curl http://127.0.0.1:1234/v1/models` to find the exact model ID, then set it in
+the agent type's frontmatter. For example, a type named `local-worker.md` can
+inherit `worker` and select a local model.
+
+```yaml
+---
+name: local-worker
+inherits: worker
+model: lmstudio:openai/gpt-oss-20b
+---
+```
+
+Spawn it with `ib new-agent --type local-worker "your task"`. Codex sends
+inference requests to the running server's `/v1/responses` endpoint and keeps
+the same provider on resume. Load the model in LM Studio or enable its
+Just-in-Time loading. Use a model that supports tool calling for coding tasks.
+
 ## Restoring defaults
 
 To restore any missing built-in types without overwriting your customizations, run:

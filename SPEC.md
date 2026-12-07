@@ -3457,13 +3457,14 @@ cli          := [A-Za-z][A-Za-z0-9-]*          ; alphanumeric+dash, must start w
 model-rest   := <everything after the FIRST ":">  ; greedy to end; preserved verbatim
 ```
 
-Split on the **first** colon; the model half is greedy-to-end (`claude:claude-opus-4-7` → `{cli:"claude", model:"claude-opus-4-7"}`). The `cli` half is compared case-insensitive, whitespace-trimmed, against `KNOWN_CLIS = new Set<AgentCli>(["claude", "codex"])`. The `model` half is preserved verbatim (preserves case for `claude --model`).
+Split on the **first** colon. The prefix is trimmed and compared case-insensitively with `KNOWN_CLIS`. The model ID is preserved verbatim and passed to the chosen CLI.
 
 **Module surface (`src/agent-cli.ts`):**
 
 ```ts
-export type AgentCli = "claude" | "codex";
-export const KNOWN_CLIS = new Set<AgentCli>(["claude", "codex"]);
+export type CodexBackedCli = "codex" | "fugu" | "lmstudio";
+export type AgentCli = "claude" | CodexBackedCli | "agy";
+export const KNOWN_CLIS: ReadonlySet<AgentCli>;
 export interface ParsedModel { cli: AgentCli; model: string; }
 export function parseModel(input: string): ParsedModel;     // throws on missing colon, malformed cli, or unknown cli
 export function resolveCli(model: string): AgentCli;        // thin wrapper over parseModel(m).cli
@@ -3476,6 +3477,8 @@ export function resolveCli(model: string): AgentCli;        // thin wrapper over
 3. Pass `parseModel(input).model` (the model half, e.g. `"opus"`) to the CLI flag; branch the launch on `parseModel(input).cli`.
 
 `meta.json` stores the **raw qualified value** verbatim (e.g. `"claude:opus"`) — never the parsed pieces. `parseModel(meta.model).cli` is computed on demand wherever the discriminator is needed.
+
+**LM Studio.** `lmstudio:<model-id>` uses the Codex worktree, hooks, sandbox, watchdog, and dashboard behavior. It accepts a bare model ID or a slash-separated ID such as `openai/gpt-oss-20b`. Spawn and resume select an inline Codex Responses provider at `http://127.0.0.1:1234/v1` with authentication disabled. The server and model are managed in LM Studio. Provider settings travel in the launch arguments, and Codex reports inference errors from the local endpoint. The Codex worktree and coordinator restrictions apply.
 
 **Reasoning effort (codex side).** The resolved effort level (§2 item 3) is threaded to codex as an inline `-c model_reasoning_effort="<level>"` override alongside the other `-c` flags. Codex's value set is only `low`/`medium`/`high` — it has no `xhigh`/`max` — so `mapEffortForCodex` (`src/agent-cli.ts`) collapses the itsybitsy 5-level scale down: `low→low`, `medium→medium`, `high/xhigh/max→high`. `meta.json` stores the **raw itsybitsy level** verbatim (e.g. `"xhigh"`); the codex mapping happens only at launch-arg build time. Because `model_reasoning_effort` is a `-c` config override (not the rollout-bound `-m <model>`), codex **resume** re-applies it via the same `buildCodexLaunchArgs`, so effort carries over on codex resume — unlike `-m <model>`, which codex resume deliberately drops.
 

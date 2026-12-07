@@ -16,7 +16,7 @@ import { sameRepoPath } from "../repo-identity";
 import { suggestedAddress } from "../resolve-target";
 import { isValidSessionId } from "../validation";
 import { resolveSandboxEnabled, type SandboxConfig } from "../sandbox";
-import { metadataCli } from "../agent-cli";
+import { isCodexBackedCli, metadataCli } from "../agent-cli";
 import { resolveBoundHookAgent } from "./agent-context";
 
 export type SessionRole = "primary" | "manager" | "worker" | "coordinator";
@@ -387,7 +387,7 @@ export function buildPathIsolationSection(ctx: SessionContext): string {
   // Repository policy defaults on; the global coordinator remains unwrapped.
   const sandboxLine = ctx.agentId !== SYSTEM_AGENT_ID && resolveSandboxEnabled(ctx.sandbox?.enabled)
     ? `The kernel sandbox is ON: an access outside your allowed paths fails with EPERM, whatever the spelling. The hook explains the honest command-line attempts in the Denials tab of \`ib watch\`.`
-    : `The itsybitsy kernel sandbox is OFF; hooks enforce tool permissions and path checks without native tool approval prompts.${cli === "codex" || cli === "fugu" ? " Codex's native workspace-write sandbox remains enabled and may further restrict paths." : ""}`;
+    : `The itsybitsy kernel sandbox is OFF; hooks enforce tool permissions and path checks without native tool approval prompts.${cli && isCodexBackedCli(cli) ? " Codex's native workspace-write sandbox remains enabled and may further restrict paths." : ""}`;
 
   const pathSection = `### Path Isolation
 

@@ -515,7 +515,7 @@ function findLastCodexPromptIndex(lines: string[]): number {
 }
 
 /**
- * Recognise codex's bottom footer line. Three real shapes (captured samples):
+ * Recognise codex's bottom footer line. Examples:
  *   - "gpt-6-astra high · Context 66% left · weekly 46% left" — the status line.
  *   - "GPT-6.1-Sol high · Context 48% left · weekly 46% left   ⚠ 5 warnings · f2 to view"
  *     — newer codex display-cases the model name and right-aligns a warnings
@@ -524,11 +524,14 @@ function findLastCodexPromptIndex(lines: string[]): number {
  *     draft in the composer, a key hint replaces the status line and the context
  *     gauge moves to the right edge. There is no model name and no "·" here, so
  *     the right-aligned "<n>% context left" is the anchor.
+ *   - "qwen/qwen4-35b-a3b high · ~/worktree" — the LM Studio launch flags
+ *     include the working directory, even when no context usage is available.
  */
 export function isCodexStatusLine(line: string): boolean {
   const trimmed = line.trim();
   if (/(?:^|\s{2})\d{1,3}%\s+context left$/i.test(trimmed)) return true;
   if (!trimmed.includes("·")) return false;
+  if (/^[A-Za-z0-9._:/-]+(?:\s+\S+)?\s+·\s+(?:~(?:\/|$)|\/)/.test(trimmed)) return true;
   if (!/^(?:gpt|codex)-[A-Za-z0-9._-]+(?:\s+\S+)?\s+·\s+/i.test(trimmed)) return false;
   if (/\s·\s+(?:~|\/)/.test(trimmed)) return true;
   return /\bContext\s+\d+%|\b\d+[hm]\b.*\bleft\b|\bweekly\b.*\bleft\b/.test(trimmed);

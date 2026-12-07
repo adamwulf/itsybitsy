@@ -25,6 +25,18 @@ describe("parseModel", () => {
       expect(parseModel("fugu:fugu-ultra")).toEqual({ cli: "fugu", model: "fugu-ultra" });
     });
 
+    test("LM Studio selects Codex and preserves the server's model ID", () => {
+      const model = "LMStudio:Vendor/Model:2";
+      expect(parseModel(model)).toEqual({ cli: "lmstudio", model: "Vendor/Model:2" });
+      expect(isCodexModel(model)).toBe(true);
+    });
+
+    test.each(["lmstudio:", "lmstudio:-m", "lmstudio:vendor/", "lmstudio:vendor/model$(whoami)"])(
+      "rejects an invalid LM Studio model ID (%s)", (model) => {
+        expect(() => parseModel(model)).toThrow(/Invalid LM Studio model ID/);
+      },
+    );
+
     test("codex prefix variants", () => {
       expect(parseModel("codex:gpt-5-codex")).toEqual({
         cli: "codex",
@@ -157,14 +169,8 @@ describe("parseModel", () => {
   });
 
   describe("KNOWN_CLIS membership", () => {
-    test("contains claude, codex, fugu, and agy", () => {
-      expect(KNOWN_CLIS.has("claude")).toBe(true);
-      expect(KNOWN_CLIS.has("codex")).toBe(true);
-      expect(KNOWN_CLIS.has("fugu")).toBe(true);
-      expect(KNOWN_CLIS.has("agy")).toBe(true);
-    });
-    test("has size 4 (claude + codex + fugu + agy)", () => {
-      expect(KNOWN_CLIS.size).toBe(4);
+    test("contains all model selector prefixes", () => {
+      expect(KNOWN_CLIS).toEqual(new Set(["claude", "codex", "fugu", "agy", "lmstudio"]));
     });
   });
 

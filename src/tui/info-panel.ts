@@ -255,18 +255,12 @@ export class InfoPanelComponent implements Component {
     // key; a remote agent's row key keeps the peer's display name instead.
     // The tree shows only the name.
     lines.push(truncateToWidth(`${DIM}Full id:${RESET} ${fields.fullId}`, width, ""));
+    if (fields.nickname) {
+      lines.push(truncateToWidth(`${DIM}Nickname:${RESET} ${fields.nickname} ${DIM}(id: ${fields.id})${RESET}`, width, ""));
+    }
     lines.push(truncateToWidth(`${DIM}Type:${RESET} ${fields.type}`, width, ""));
     lines.push(truncateToWidth(`${DIM}Model:${RESET} ${fields.model}`, width, ""));
     lines.push(...fields.policy);
-
-    // Identity line — only shown when a nickname is set, so the canonical id
-    // stays visible/copyable: `nickname (id: <id>)`. The sidebar tree shows the
-    // nickname ALONE, so without this the real id would be hidden. When there's
-    // no nickname the id is already the tree label, so we omit the line to
-    // avoid duplicating it in the sidebar.
-    if (fields.nickname) {
-      lines.push(truncateToWidth(`${BOLD}${fields.nickname}${RESET} ${DIM}(id: ${fields.id})${RESET}`, width, ""));
-    }
 
     if (fields.orphan) {
       lines.push(truncateToWidth(`${YELLOW}⚠ Manager ${fields.orphan.reason}: ${fields.orphan.manager}${RESET}`, width, ""));

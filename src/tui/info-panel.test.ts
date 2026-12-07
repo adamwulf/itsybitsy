@@ -14,7 +14,7 @@ import {
   processStartEpochSecondsCtx,
   resetProcessStartEpochSecondsCache,
 } from "../agents";
-import { GREEN, RED, YELLOW, DIM_GRAY } from "./colors";
+import { GREEN, RED, YELLOW, DIM, DIM_GRAY, RESET } from "./colors";
 
 describe("InfoPanelComponent", () => {
   beforeEach(() => {
@@ -342,25 +342,23 @@ describe("InfoPanelComponent", () => {
     expect(panel.render(80).map(stripAnsi).join("\n")).toContain("Paths: runtime roots only");
   });
 
-  test("shows BOTH nickname and id when a nickname is set", () => {
+  test("styles the nickname row like the other fields directly below Full id", () => {
     const panel = new InfoPanelComponent();
     panel.displayHeight = 10;
     const agent = makeAgent({ id: "agent-longid", meta: { nickname: "pikachu" } as any });
     panel.agent = agent;
-    const text = panel.render(60).map(stripAnsi).join("\n");
-    // The nickname AND the canonical id (with an `id:` label) are both shown.
-    expect(text).toContain("pikachu");
-    expect(text).toContain("id: agent-longid");
+    const lines = panel.render(60);
+    const fullId = lines.findIndex((line) => stripAnsi(line).startsWith("Full id:"));
+    expect(lines[fullId + 1]).toBe(`${DIM}Nickname:${RESET} pikachu ${DIM}(id: agent-longid)${RESET}`);
   });
 
-  test("omits the identity line when no nickname is set (id is the tree label)", () => {
+  test("omits the Nickname row when no nickname is set", () => {
     const panel = new InfoPanelComponent();
     panel.displayHeight = 10;
     const agent = makeAgent({ id: "agent-plain" });
     panel.agent = agent;
     const text = panel.render(60).map(stripAnsi).join("\n");
-    // No "(id: ...)" identity line, and the model/summary still render.
-    expect(text).not.toContain("(id: agent-plain)");
+    expect(text).not.toContain("Nickname:");
   });
 
   test("renders repo info when repo header selected", () => {
@@ -842,9 +840,9 @@ describe("agent panel, local and remote", () => {
     });
     expect(lines(panel)).toEqual([
       "● Claude", "● Watchdog", "● Tmux", "● Git Status",
-      "Full id: studio/app/agent-1", "Type: worker", "Model: claude:sonnet",
+      "Full id: studio/app/agent-1", "Nickname: nick (id: agent-1)", "Type: worker", "Model: claude:sonnet",
       "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
-      "nick (id: agent-1)", "⚠ Manager not found: gone", "Summary:", "Builds the parser",
+      "⚠ Manager not found: gone", "Summary:", "Builds the parser",
     ]);
   });
 
@@ -868,9 +866,9 @@ describe("agent panel, local and remote", () => {
     expect(lines(remotePanel)).toEqual([
       "Machine: Laptop · connected",
       "● Claude", "● Watchdog", "● Tmux", "● Git Status (abc1234, 2 commits)",
-      "Full id: laptop/app/agent-1", "Type: worker", "Model: claude:sonnet",
+      "Full id: laptop/app/agent-1", "Nickname: nick (id: agent-1)", "Type: worker", "Model: claude:sonnet",
       "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
-      "nick (id: agent-1)", "⚠ Manager not found: gone", "Summary:", "Builds the parser",
+      "⚠ Manager not found: gone", "Summary:", "Builds the parser",
     ]);
     // The local panel's lines drawn byte for byte, below the Machine line.
     const drawn = (panel: InfoPanelComponent) => panel.render(60).filter((line) => stripAnsi(line).trim() !== "");

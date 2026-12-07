@@ -7594,6 +7594,50 @@ function remoteControl(state: RemoteControlStatus["state"]): RemoteControlStatus
   return { light: lights[state], state };
 }
 
+describe("LM Studio header indicator", () => {
+  test("probes at startup, refreshes after one minute, and aborts on shutdown", async () => {
+    const dashboard = makeDashboard();
+    const pending = Promise.withResolvers<boolean>();
+    const probe = mock<(signal: AbortSignal) => Promise<boolean>>()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(true)
+      .mockReturnValueOnce(pending.promise);
+    const schedule = spyOn(globalThis, "setTimeout");
+    try {
+      const tick = async () => {
+        const index = schedule.mock.calls.findLastIndex(([, ms]) => ms === 60_000);
+        expect(index).toBeGreaterThanOrEqual(0);
+        clearTimeout(schedule.mock.results[index]!.value as ReturnType<typeof setTimeout>);
+        const callback = schedule.mock.calls[index]![0];
+        callback();
+        await Promise.resolve();
+      };
+
+      dashboard.startLmStudioPolling(probe);
+      expect(probe).toHaveBeenCalledTimes(1);
+      await Promise.resolve();
+      expect(dashboard.render(160)[0]).toContain("\x1b[31m●\x1b[0m LM Studio");
+
+      await tick();
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(dashboard.render(160)[0]).toContain("\x1b[32m●\x1b[0m LM Studio");
+
+      await tick();
+      expect(probe).toHaveBeenCalledTimes(3);
+      const scheduledBeforeShutdown = schedule.mock.calls.length;
+      dashboard.stopPolling();
+      expect(probe.mock.calls[2]![0].aborted).toBe(true);
+      pending.resolve(false);
+      await Promise.resolve();
+      expect(schedule.mock.calls).toHaveLength(scheduledBeforeShutdown);
+      expect(dashboard.render(160)[0]).toContain("\x1b[32m●\x1b[0m LM Studio");
+    } finally {
+      dashboard.stopPolling();
+      schedule.mockRestore();
+    }
+  });
+});
+
 describe("Remote Control header indicator", () => {
   let dashboard: DashboardComponent;
   let origRows: number | undefined;

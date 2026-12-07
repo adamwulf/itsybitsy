@@ -4,14 +4,26 @@
  */
 
 /**
- * Validate a model string for shell interpolation: alphanumeric, dots, hyphens,
- * underscores, and colons. The colon is needed for the `<cli>:<model>` form
- * (e.g. `claude:opus`, `codex:gpt-5.1-codex`); it is shell-safe (not a
- * metacharacter inside the already-quoted interpolations). This is a
- * syntactic/shell-safety check only — semantic CLI validation is `parseModel`.
+ * Validate model strings before launch. Most selectors use a shell-safe
+ * allowlist. LM Studio IDs are opaque and their launcher shell-quotes them.
+ * Semantic CLI validation is `parseModel`.
  */
 export function isValidModel(value: string): boolean {
+  const colon = value.indexOf(":");
+  if (colon >= 0 && value.slice(0, colon).trim().toLowerCase() === "lmstudio") {
+    return isValidLmStudioModelId(value.slice(colon + 1));
+  }
   return /^[a-zA-Z0-9._:-]+$/.test(value);
+}
+
+/** LM Studio also accepts user-chosen IDs, so preserve printable aliases. */
+export function isValidLmStudioModelId(value: string): boolean {
+  return value.trim().length > 0 && !/\p{Cc}/u.test(value);
+}
+
+/** A context window is a positive, whole number of tokens. */
+export function isValidContextWindow(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 /**

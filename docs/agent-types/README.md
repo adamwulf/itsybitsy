@@ -18,6 +18,40 @@ $EDITOR ~/.itsybitsy/agent-types/worker.md
 
 To create a custom type, add a new `.md` file (e.g., `~/.itsybitsy/agent-types/researcher.md`) and use `--type researcher` when spawning agents.
 
+### Use LM Studio for an agent type
+
+Start LM Studio's server on `127.0.0.1:1234` with authentication off. Find the
+exact model ID with the model-list request.
+
+```sh
+curl --noproxy 127.0.0.1 http://127.0.0.1:1234/v1/models
+```
+
+Set the ID in the agent type's frontmatter. A type named `local-worker.md`
+can inherit `worker` and select a local model.
+
+```yaml
+---
+name: local-worker
+inherits: worker
+model: lmstudio:openai/gpt-oss-20b
+---
+```
+
+Spawn it with `ib new-agent --type local-worker "your task"`. Codex sends
+inference requests to the running server's `/v1/responses` endpoint and keeps
+the same provider on resume. Use a model that supports tool calling for coding
+tasks. A model loaded Just-in-Time reports its active context window once LM
+Studio loads it.
+
+`ib watch` fetches LM Studio's native model list at startup and once a minute.
+The header light is green on a successful response and red when the API is
+unavailable. Load the model before opening `ib watch`, or wait for the next
+poll after loading it or changing its context window. A standalone `ib` launch
+or resume checks the model list on demand. Codex applies the window when
+opening a session and may cap it at the maximum allowed by its model catalog.
+For example, Codex 0.165 caps model IDs missing from its catalog at 272,000 tokens.
+
 ## Restoring defaults
 
 To restore any missing built-in types without overwriting your customizations, run:

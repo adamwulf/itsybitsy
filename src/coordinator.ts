@@ -654,7 +654,7 @@ function logCoordinatorPaneConditions(output: string): void {
   }
   coordSafeguardConditionLogged = safeguard;
 
-  const apiError = isApiError(output);
+  const apiError = isApiError(output, "claude");
   if (apiError && !coordApiErrorConditionLogged) {
     logToWatchLog("[coordinator] pane shows an API error (api_error)");
   }

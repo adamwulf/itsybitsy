@@ -24,6 +24,7 @@ import { CODEX_REGISTERED_EVENTS } from "./codex-config";
 import { setUserHome, resetUserHome } from "./home";
 import { sandboxDenialExecPrefix, sandboxDenialScriptPreamble } from "./sandbox-log-launch";
 import { AGENT_LAUNCH_HEADER } from "./runtime-names";
+import { shellQuote } from "./validation";
 
 // Enabled-mode wrapper fixtures. Builders require the complete pair only when
 // sandboxEnabled is true and ignore both when it is false.
@@ -42,7 +43,7 @@ const GIT_ROOTS = { gitDir: "/repo/my.app/.git/worktrees/repo4", commonDir: "/re
 const disabledFields = () => ({ sandboxEnabled: false, gitRoots: GIT_ROOTS });
 // The two unwrapped codex launch arms (setsid and bare), not the log lines.
 const unwrappedLaunchLines = (content: string) =>
-  content.split("\n").filter((line) => /^\s*(setsid )?codex (-m|resume) /.test(line));
+  content.split("\n").filter((line) => /^\s*(setsid )?codex (?:-m |resume |'--model=)/.test(line));
 // Every shell-quoted permission-profile `-c` payload, in order.
 const profileFlags = (content: string) =>
   content.match(/'(?:default_permissions|permissions\.itsybitsy_agent)[^']*'/g) ?? [];
@@ -92,13 +93,13 @@ describe("buildCodexStartContent — launch line", () => {
     expect(content).toMatch(/sandbox-exec [^\n]* codex [^\n]* <&0 2> "\$STDERR_LOG" &/);
   });
 
-  test.each([false, true])("start owns collection before both CLI launch arms (fugu=%p)", fugu => {
-    const content = buildCodexStartContent({ ...baseInput(), fugu,
+  test.each(["codex", "fugu", "lmstudio"] as const)("start owns collection before both CLI launch arms (%s)", cli => {
+    const content = buildCodexStartContent({ ...baseInput(), cli,
       sandboxScriptPreamble: SANDBOX_PREAMBLE + sandboxDenialScriptPreamble("/tmp/test", undefined, true),
       sandboxExecPrefix: sandboxDenialExecPrefix(SANDBOX_PREFIX, true) });
     expect(content.indexOf("ib sandbox-collector attach")).toBeGreaterThan(-1);
     expect(content.indexOf("ib sandbox-collector attach")).toBeLessThan(content.indexOf("setsid /bin/sh -c"));
-    expect(content.match(/sandbox-log-gate sandbox-exec[^\n]* codex -m/g)?.length).toBe(2);
+    expect(content.match(/sandbox-log-gate sandbox-exec[^\n]* codex (?:-m |'--model=)/g)?.length).toBe(2);
     expect(content).toContain("trap 'cleanup_sandbox_log; cleanup_sandbox_proxy' EXIT");
   });
 
@@ -113,11 +114,11 @@ describe("buildCodexStartContent — launch line", () => {
       .toThrow(/requires the proxy preamble and sandbox-exec prefix/);
   });
 
-  test.each([false, true])("disabled launch selects the permission profile without -s, keeps hooks, and omits kernel helpers (fugu=%s)", (fugu) => {
+  test.each(["codex", "fugu", "lmstudio"] as const)("disabled launch selects the permission profile without -s, keeps hooks, and omits kernel helpers (%s)", (cli) => {
     const content = buildCodexStartContent({
       ...baseInput(),
       ...disabledFields(),
-      fugu,
+      cli,
     });
     const launches = unwrappedLaunchLines(content);
     expect(launches).toHaveLength(2);
@@ -179,7 +180,7 @@ describe("buildCodexStartContent — launch line", () => {
   });
 
   test("adds the Sakana Responses provider and loads its key only into the child environment for Fugu", () => {
-    const content = buildCodexStartContent({ ...baseInput(), codexModel: "fugu-ultra", fugu: true });
+    const content = buildCodexStartContent({ ...baseInput(), codexModel: "fugu-ultra", cli: "fugu" });
     expect(content).toContain("'model_provider=\"sakana\"'");
     expect(content).toContain("'model_providers.sakana.base_url=\"https://api.sakana.ai/v1\"'");
     expect(content).toContain("'model_providers.sakana.wire_api=\"responses\"'");
@@ -188,13 +189,49 @@ describe("buildCodexStartContent — launch line", () => {
     expect(content).not.toContain("fish_");
   });
 
+  test("keeps a custom LM Studio alias literal in both the argument and startup log", () => {
+    const codexModel = "-Local @ Adam's $(echo alias)";
+    const content = buildCodexStartContent({ ...baseInput(), codexModel, cli: "lmstudio", ...disabledFields() });
+    expect(unwrappedLaunchLines(content)).toHaveLength(2);
+    for (const line of unwrappedLaunchLines(content)) {
+      expect(line).toContain(shellQuote(`--model=${codexModel}`));
+    }
+    expect(content).toContain(`log ${shellQuote(`Starting codex -m ${codexModel} -a never (codex agent id=agent-abc12345)`)}`);
+  });
+
+  test.each([
+    ["*", "*", "*,127.0.0.1", "*"],
+    ["*", "", "*,127.0.0.1", "*"],
+    ["internal.example", "localhost", "internal.example,127.0.0.1", "localhost,127.0.0.1"],
+    ["internal.example", "", "internal.example,127.0.0.1", "internal.example,127.0.0.1"],
+  ])("keeps inherited LM Studio proxy exclusions (%s, %s)", async (upper, lower, expectedUpper, expectedLower) => {
+    const content = buildCodexStartContent({ ...baseInput(), cli: "lmstudio", ...disabledFields() });
+    const begin = content.indexOf('\nNO_PROXY=');
+    const end = content.indexOf('\nexport NO_PROXY no_proxy\n', begin) + '\nexport NO_PROXY no_proxy\n'.length;
+    expect(begin).toBeGreaterThan(0);
+    const origin = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("direct connection") });
+    const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("proxied connection") });
+    try {
+      const probeScript = content.slice(begin, end) + 'printf "%s\\n" "$NO_PROXY" "$no_proxy"\nexec /usr/bin/curl --disable --fail --silent --max-time 2 "$1"';
+      const probe = Bun.spawn(["/bin/bash", "-c", probeScript, "probe", origin.url.href], {
+        env: { NO_PROXY: upper, no_proxy: lower, HTTP_PROXY: proxy.url.href, http_proxy: proxy.url.href },
+        stdout: "pipe",
+      });
+      expect(await new Response(probe.stdout).text()).toBe(`${expectedUpper}\n${expectedLower}\ndirect connection`);
+      expect(await probe.exited).toBe(0);
+    } finally {
+      origin.stop(true);
+      proxy.stop(true);
+    }
+  });
+
   test("disables Codex's API-typed built-in tools for Fugu (Sakana accepts only function/custom)", () => {
     // Sakana's Responses API rejects any tool whose `type` is not `function`
     // or `custom`. Codex's default `image_generation` and `web_search` tools
     // use such API types and abort the whole request, so the Fugu provider
     // overrides must turn both off. Each `-c` payload is shell-quoted, so it
     // appears single-quoted in the launch line.
-    const content = buildCodexStartContent({ ...baseInput(), codexModel: "fugu-ultra", fugu: true });
+    const content = buildCodexStartContent({ ...baseInput(), codexModel: "fugu-ultra", cli: "fugu" });
     expect(content).toContain("'features.image_generation=false'");
     expect(content).toContain("'web_search=\"disabled\"'");
     // multi_agent (the `namespace` tool group) is already disabled for every
@@ -204,13 +241,14 @@ describe("buildCodexStartContent — launch line", () => {
 
   test("does NOT emit the Fugu tool-disabling overrides for a regular codex (OpenAI) agent", () => {
     // The image_generation / web_search overrides are scoped strictly to the
-    // Fugu/Sakana path. A plain `codex:` agent (no `fugu` flag) must keep
+    // custom provider paths. A plain `codex:` agent must keep
     // Codex's default built-in tools, so neither override may appear, and the
     // Sakana provider block must be absent entirely.
     const content = buildCodexStartContent(baseInput());
     expect(content).not.toContain("features.image_generation=false");
     expect(content).not.toContain('web_search="disabled"');
     expect(content).not.toContain("model_provider=\"sakana\"");
+    expect(content).not.toContain("itsybitsy_lmstudio");
   });
 
   test("passes extra writable roots through as --add-dir flags", () => {
@@ -331,7 +369,7 @@ describe("buildCodexStartContent — launch line", () => {
     const content = buildCodexStartContent(baseInput());
     // The log line names the model + sentinel — prompt content is not leaked
     // to agent.log here.
-    expect(content).toContain('log "Starting codex -m gpt-5.4-mini');
+    expect(content).toContain("log 'Starting codex -m gpt-5.4-mini");
     expect(content).toContain("codex agent id=agent-abc12345");
   });
 
@@ -395,6 +433,7 @@ describe("buildCodexResumeContent — launch line (SPEC §5.8 + §6 Phase 7)", (
     ibBinaryPath: "/usr/local/bin/ib",
     agentDir: "/tmp/test",
     codexSessionId: "019e7b21-cb7d-7f23-8674-11036ed141ef",
+    codexModel: "gpt-5.4-mini",
     absMetaJson: "/tmp/test/meta.json",
     absExitScript: "/tmp/test/exit-check.sh",
     absAgentLog: "/tmp/test/agent.log",
@@ -442,8 +481,8 @@ describe("buildCodexResumeContent — launch line (SPEC §5.8 + §6 Phase 7)", (
     expect(content).toMatch(/sandbox-exec [^\n]* codex resume [^\n]* <&0 2> "\$STDERR_LOG" &/);
   });
 
-  test.each([false, true])("resume owns collection before both CLI launch arms (fugu=%p)", fugu => {
-    const content = buildCodexResumeContent({ ...baseInput(), fugu,
+  test.each(["codex", "fugu", "lmstudio"] as const)("resume owns collection before both CLI launch arms (%s)", cli => {
+    const content = buildCodexResumeContent({ ...baseInput(), cli,
       sandboxScriptPreamble: SANDBOX_PREAMBLE + sandboxDenialScriptPreamble("/tmp/test", undefined, true),
       sandboxExecPrefix: sandboxDenialExecPrefix(SANDBOX_PREFIX, true) });
     expect(content.indexOf("ib sandbox-collector attach")).toBeGreaterThan(-1);
@@ -462,11 +501,11 @@ describe("buildCodexResumeContent — launch line (SPEC §5.8 + §6 Phase 7)", (
       .toThrow(/requires the proxy preamble and sandbox-exec prefix/);
   });
 
-  test.each([false, true])("disabled resume selects the permission profile without -s, keeps hooks, and omits kernel helpers (fugu=%s)", (fugu) => {
+  test.each(["codex", "fugu", "lmstudio"] as const)("disabled resume selects the permission profile without -s, keeps hooks, and omits kernel helpers (%s)", (cli) => {
     const content = buildCodexResumeContent({
       ...baseInput(),
       ...disabledFields(),
-      fugu,
+      cli,
     });
     const launches = unwrappedLaunchLines(content);
     expect(launches).toHaveLength(2);
@@ -487,7 +526,7 @@ describe("buildCodexResumeContent — launch line (SPEC §5.8 + §6 Phase 7)", (
     expect(content).not.toContain("export http_proxy=");
   });
 
-  test.each([false, true])("disabled resume re-passes exactly the profile and --add-dir grants start.sh used (fugu=%s)", (fugu) => {
+  test.each(["codex", "fugu", "lmstudio"] as const)("disabled resume re-passes exactly the profile and --add-dir grants start.sh used (%s)", (cli) => {
     // Codex recompiles the rollout's saved profile id from the flags passed on
     // resume, so resume must define the same profile as the original launch.
     const shared = {
@@ -500,7 +539,8 @@ describe("buildCodexResumeContent — launch line (SPEC §5.8 + §6 Phase 7)", (
       absStderrLog: "/tmp/test/claude.stderr.log",
       extraWritableRoots: [GIT_ROOTS.commonDir, "/repo/my.app/.itsybitsy"],
       pathGrants: { "/external/read only": "read", "/external/write": "write", "/external/denied": "deny" } as const,
-      fugu,
+      cli,
+      codexModel: "gpt-5.4-mini",
       ...disabledFields(),
     };
     const start = buildCodexStartContent({ ...shared, codexModel: "gpt-5.4-mini", absPromptFile: "/tmp/test/prompt.txt" });
@@ -680,17 +720,18 @@ describe("buildCodexResumeContent — launch line (SPEC §5.8 + §6 Phase 7)", (
     // resume.sh is the resurrection path: a resumed Fugu agent must keep the
     // image_generation / web_search tools disabled or it would re-trip Sakana's
     // "Supported values are: 'function' and 'custom'" rejection on its first turn.
-    const content = buildCodexResumeContent({ ...baseInput(), fugu: true });
+    const content = buildCodexResumeContent({ ...baseInput(), cli: "fugu" });
     expect(content).toContain("'features.image_generation=false'");
     expect(content).toContain("'web_search=\"disabled\"'");
   });
 
   test("does NOT emit the Fugu tool-disabling overrides on resume for a regular codex agent", () => {
     // Scope guard: the overrides ride on FUGU_CODEX_CONFIG_OVERRIDES, gated on
-    // `fugu === true`. A plain `codex:` resume must keep Codex's defaults.
+    // the provider selector. A plain `codex:` resume keeps Codex's defaults.
     const content = buildCodexResumeContent(baseInput());
     expect(content).not.toContain("features.image_generation=false");
     expect(content).not.toContain('web_search="disabled"');
+    expect(content).not.toContain("itsybitsy_lmstudio");
   });
 
   test("re-passes commit_attribution=\"\" on resume", () => {

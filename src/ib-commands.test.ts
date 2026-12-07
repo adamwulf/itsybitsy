@@ -36,6 +36,7 @@ import {
 import { matchAgentById } from "./index";
 import { saveRegistry } from "./registry";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
+import { lmStudioSpawnCtx } from "./lmstudio";
 import { makeAgent as _makeAgent, makeSpawnResult, waitFor } from "./test-utils";
 import {
   retireAgent,
@@ -4549,13 +4550,13 @@ describe("resumeAgent (native)", () => {
   });
 
   // ── codex resume (SPEC-CODEX-MODEL.md §5.8 + §6 Phase 7) ────────────────────
-  test("resumes codex agent with valid codex_session_id — writes codex-shaped resume.sh + spawns tmux", async () => {
+  test.each(["codex:gpt-5.4-mini", "lmstudio:qwen/qwen4-35b-a3b"])("resumes %s with its saved Codex session and provider", async (model) => {
     const agentDir = join(tempDir, ".itsybitsy", "agents", "agent-codex-ok");
     await mkdir(join(agentDir, "repo"), { recursive: true });
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify({
       id: "agent-codex-ok",
       tmux_session: "tmux-agent-codex-ok",
-      model: "codex:gpt-5.4-mini",
+      model,
       codex_session_id: "019e7b21-cb7d-7f23-8674-11036ed141ef",
     }));
 
@@ -4566,11 +4567,14 @@ describe("resumeAgent (native)", () => {
       state: "stopped",
       meta: {
         tmux_session: "tmux-agent-codex-ok",
-        model: "codex:gpt-5.4-mini",
+        model,
         codex_session_id: "019e7b21-cb7d-7f23-8674-11036ed141ef",
       } as any,
     });
-    const result = await armAndResume(agent);
+    const models = [{ loaded_instances: [{ id: "qwen/qwen4-35b-a3b", config: { context_length: 509_954 } }] }];
+    const modelList = mock(() => ({ stdout: Response.json({ models }).body!, exited: Promise.resolve(0) }));
+    lmStudioSpawnCtx.set(modelList);
+    const result = await armAndResume(agent).finally(() => lmStudioSpawnCtx.reset());
 
     expect(result.ok).toBe(true);
     // resume.sh should be created with codex launch line.
@@ -4584,6 +4588,17 @@ describe("resumeAgent (native)", () => {
     expect(resumeScript).toMatch(/setsid \/bin\/sh -c [^\n]* sandbox-log-gate \S*sandbox-exec\S* .* codex resume/);
     // Must NOT use claude --resume.
     expect(resumeScript).not.toContain("claude --resume");
+    if (model.startsWith("lmstudio:")) {
+      expect(resumeScript).toContain("'--model=qwen/qwen4-35b-a3b'");
+      expect(resumeScript).toContain("'model_context_window=509954'");
+      expect(resumeScript).toContain('model_provider="itsybitsy_lmstudio"');
+      expect(resumeScript).toContain('base_url="http://127.0.0.1:1234/v1"');
+      expect(resumeScript).toContain('wire_api="responses",requires_openai_auth=false');
+      expect(resumeScript).not.toContain("SAKANA_API_KEY");
+      expect(modelList).toHaveBeenCalledTimes(1);
+    } else {
+      expect(modelList).not.toHaveBeenCalled();
+    }
 
     // tmux new-session should have been called with the resume script path.
     const newSessionCall = spawnCalls.find(c => c[0] === "tmux" && c[1] === "new-session");
@@ -8712,20 +8727,36 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(settings.disableRemoteControl).toBe(true);
   });
 
-  test("sandbox-enabled Codex spawn uses danger-full-access inside our wrapper and proxy", async () => {
+  test.each(["codex:gpt-5.4-mini", "lmstudio:qwen/qwen4-35b-a3b"])("sandbox-enabled %s agent type spawns Codex inside our wrapper and proxy", async (model) => {
     // This valid Seatbelt path is deliberately unsafe for inline TOML: an
     // enabled launch must never run the native-profile translator.
-    await writeSandboxType("sandbox-codex", { model: "codex:gpt-5.4-mini", allowRead: [join(tempDir, "quoted'path")] });
+    await writeSandboxType("sandbox-codex", { model, allowRead: [join(tempDir, "quoted'path")] });
     setSandboxPortAllocatorForTesting(() => 43121);
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
     setWatchdogSpawnFn(() => ({ pid: 99988 }));
 
-    const result = await callNewAgent("sandbox codex", { name: "sandbox-codex", type: "sandbox-codex" });
+    const models = [{ loaded_instances: [{ id: "qwen/qwen4-35b-a3b", config: { context_length: 8192 } }] }];
+    const modelList = mock(() => ({ stdout: Response.json({ models }).body!, exited: Promise.resolve(0) }));
+    lmStudioSpawnCtx.set(modelList);
+    const result = await callNewAgent("sandbox codex", { name: "sandbox-codex", type: "sandbox-codex" })
+      .finally(() => lmStudioSpawnCtx.reset());
     expect(result.ok).toBe(true);
     const agentDir = join(agentsDir, "sandbox-codex");
     const start = await Bun.file(join(agentDir, "start.sh")).text();
+    expect((await Bun.file(join(agentDir, "meta.json")).json()).model).toBe(model);
+    if (model.startsWith("lmstudio:")) {
+      expect(start).toContain("codex '--model=qwen/qwen4-35b-a3b'");
+      expect(start).toContain("'model_context_window=8192'");
+      expect(start).toContain('model_provider="itsybitsy_lmstudio"');
+      expect(start).toContain('base_url="http://127.0.0.1:1234/v1"');
+      expect(start).toContain('wire_api="responses",requires_openai_auth=false');
+      expect(start).not.toContain("SAKANA_API_KEY");
+      expect(modelList).toHaveBeenCalledTimes(1);
+    } else {
+      expect(modelList).not.toHaveBeenCalled();
+    }
     expect(profileFlagsIn(start)).toEqual([]);
     const profile = await Bun.file(sandboxProfilePath(agentDir)).text();
     // The role text comes from the SessionStart hook; nothing is written

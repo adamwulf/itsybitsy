@@ -76,6 +76,7 @@ import { closeOsc8 } from "../hyperlinks";
 import { codexUsageResult, fetchGeminiUsage, newerCodexReading, passedCodexResets, readCodexLogUsage } from "../usage";
 import type { CodexUsageReading, UsageData } from "../usage";
 import { fetchCodexLiveUsage } from "../codex-live-usage";
+import { LM_STUDIO_POLL_MS, pollLmStudioModels } from "../lmstudio";
 import { readClaudeUsage } from "../claude-rate-limits";
 import { InjectionContext } from "../types";
 import { getStateColors, setupColorSchemeDetection } from "./color-scheme";
@@ -1014,6 +1015,9 @@ export class DashboardComponent implements Component {
   /** The 8-hour live Codex probe timer; set while polling runs. */
   private codexLiveTimer: ReturnType<typeof setInterval> | null = null;
   private codexLiveProbeInFlight = false;
+  private lmStudioOnline: boolean | null = null;
+  private lmStudioPoll: AbortController | null = null;
+  private lmStudioTimer: ReturnType<typeof setTimeout> | null = null;
   /**
    * Reset times (epoch ms) that already triggered a live probe. A shown reset
    * time that has passed probes once, so a probe that still reports the same
@@ -1561,6 +1565,12 @@ export class DashboardComponent implements Component {
       clearInterval(this.codexLiveTimer);
       this.codexLiveTimer = null;
     }
+    this.lmStudioPoll?.abort();
+    this.lmStudioPoll = null;
+    if (this.lmStudioTimer) {
+      clearTimeout(this.lmStudioTimer);
+      this.lmStudioTimer = null;
+    }
     if (this.channelRefreshTimer) {
       clearInterval(this.channelRefreshTimer);
       this.channelRefreshTimer = null;
@@ -1920,6 +1930,24 @@ export class DashboardComponent implements Component {
 
   setVersion(version: string) {
     this.statusBar.version = version;
+  }
+
+  startLmStudioPolling(probe: (signal: AbortSignal) => Promise<boolean> = pollLmStudioModels): void {
+    if (this.lmStudioPoll) return;
+    const controller = new AbortController();
+    this.lmStudioPoll = controller;
+
+    const refresh = async () => {
+      const online = await probe(controller.signal);
+      if (controller.signal.aborted) return;
+      // Wait until each poll settles before arming the next one.
+      this.lmStudioTimer = setTimeout(() => void refresh(), LM_STUDIO_POLL_MS);
+      if (this.lmStudioOnline !== online) {
+        this.lmStudioOnline = online;
+        this.tui?.requestRender();
+      }
+    };
+    void refresh();
   }
 
   setTelegramStatus(status: "red" | "yellow" | "green" | null): void {
@@ -4391,6 +4419,9 @@ export class DashboardComponent implements Component {
       : `${DIM}— agent dashboard${RESET}`;
     const left = `${BOLD}ib${RESET} ${subtitle}`;
     const indicators: string[] = [];
+    if (this.lmStudioOnline !== null) {
+      indicators.push(`${this.lmStudioOnline ? GREEN : RED}●${RESET} LM Studio`);
+    }
     if (this.collectorStatus) {
       // Shared sandbox denial collector (src/sandbox-collector-light.ts). Grey
       // (off or idle) dims the whole indicator.
@@ -5102,6 +5133,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   dashboard.setCollectorStatus(sandboxCollectorHealth());
   void dashboard.refreshRemoteControlStatus();
   void dashboard.refreshRemoteControlAfterLaunch(coordinatorStartup);
+  dashboard.startLmStudioPolling();
   dashboard.statusLightTimer = setInterval(() => {
     const warning = takeCoordinatorPaneWarning();
     if (warning) dashboard.setNotice(warning, "error");

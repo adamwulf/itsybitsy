@@ -183,7 +183,7 @@ export function isCodexTmuxOutput(input: string): boolean {
   // path-shaped ("<model> default · <path>") or telemetry-shaped
   // ("<model> default · Context ... · ... left").
   const tail = stripTrailingBlanks(lines).slice(-5).join("\n");
-  if (tail.split("\n").some(isCodexStatusLine)) return true;
+  if (tail.split("\n").some((line) => isCodexStatusLine(line))) return true;
 
   return false;
 }
@@ -418,7 +418,7 @@ export function parseCodexState(input: string): ParseStateResult {
 
   // A failed turn can leave older WAITING/completion text on screen. The
   // shared detector checks ordering, so a current error wins over that text.
-  if (isCodexApiError(input)) {
+  if (isCodexApiError(input, true)) {
     return { state: "api_error", reason: "codex API error in last 15 lines" };
   }
 
@@ -456,7 +456,7 @@ export function parseCodexState(input: string): ParseStateResult {
   // then inspect the tail block after it. Codex can wrap long typed prompts
   // across many terminal lines, so fixed "last 5 lines" prompt lookbacks are
   // brittle.
-  const hasStatusBar = isCodexStatusLine(last);
+  const hasStatusBar = isCodexStatusLine(last, true);
   if (hasStatusBar) {
     const promptIndex = findLastCodexPromptIndex(tailLines);
     if (promptIndex >= 0) {
@@ -481,12 +481,12 @@ export function parseCodexState(input: string): ParseStateResult {
  * not clear it. Shared with the watchdog/dashboard override in agents.ts so
  * detection does not depend on a Stop hook firing after the failed turn.
  */
-export function isCodexApiError(input: string): boolean {
+export function isCodexApiError(input: string, codexPane = false): boolean {
   const lines = stripTrailingBlanks(stripAnsi(input).split("\n")).slice(-STANDARD_WINDOW);
   const last = lines[lines.length - 1] ?? "";
   // This predicate also runs on Claude panes, where a displayed Codex error
   // sample must not activate Claude's automatic retry handler.
-  if (!isCodexStatusLine(last)) return false;
+  if (!isCodexStatusLine(last, codexPane)) return false;
   let errorIndex = -1;
   for (let i = 0; i < lines.length; i++) {
     if (/^\s*■\s+(?:exceeded retry limit\b|Selected model is at capacity\.)/i.test(lines[i]!)) errorIndex = i;
@@ -515,7 +515,7 @@ function findLastCodexPromptIndex(lines: string[]): number {
 }
 
 /**
- * Recognise codex's bottom footer line. Three real shapes (captured samples):
+ * Recognise codex's bottom footer line. Examples:
  *   - "gpt-6-astra high · Context 66% left · weekly 46% left" — the status line.
  *   - "GPT-6.1-Sol high · Context 48% left · weekly 46% left   ⚠ 5 warnings · f2 to view"
  *     — newer codex display-cases the model name and right-aligns a warnings
@@ -524,11 +524,15 @@ function findLastCodexPromptIndex(lines: string[]): number {
  *     draft in the composer, a key hint replaces the status line and the context
  *     gauge moves to the right edge. There is no model name and no "·" here, so
  *     the right-aligned "<n>% context left" is the anchor.
+ *   - "qwen/qwen4-35b-a3b high · ~/worktree" — local model aliases can be
+ *     arbitrary, so require independent evidence of a Codex pane before
+ *     accepting that shape. Claude can show a similar custom footer.
  */
-export function isCodexStatusLine(line: string): boolean {
+export function isCodexStatusLine(line: string, codexPane = false): boolean {
   const trimmed = line.trim();
   if (/(?:^|\s{2})\d{1,3}%\s+context left$/i.test(trimmed)) return true;
   if (!trimmed.includes("·")) return false;
+  if (codexPane && /^.+\s+·\s+(?:~(?:\/|\s|$)|\/)/.test(trimmed)) return true;
   if (!/^(?:gpt|codex)-[A-Za-z0-9._-]+(?:\s+\S+)?\s+·\s+/i.test(trimmed)) return false;
   if (/\s·\s+(?:~|\/)/.test(trimmed)) return true;
   return /\bContext\s+\d+%|\b\d+[hm]\b.*\bleft\b|\bweekly\b.*\bleft\b/.test(trimmed);

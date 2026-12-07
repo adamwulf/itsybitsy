@@ -112,6 +112,16 @@ test("an agent's input box is sliced off by the detector for the CLI its model n
   expect(await view("claude:opus")).toEqual({ body: ["codex reply", "› draft", codexStatus], status: [] });
 });
 
+test("an LM Studio agent's Codex footer is recognized before context usage appears", async () => {
+  const status = "qwen/qwen4-35b-a3b high · ~/proj";
+  const text = ["local reply", "› draft", status].join("\n");
+  const { pane, select } = remotePane(async () => ({ state: "running", text }));
+  select({ peerId: "A", target: { op: "agent-pane", repo: "r", id: "a" }, model: "lmstudio:qwen/qwen4-35b-a3b" });
+  await Promise.resolve();
+  expect(pane.render(60, 3).map(stripAnsi)).toEqual(["local reply", "", ""]);
+  expect(pane.statusLines(60).map(stripAnsi)).toEqual([status]);
+});
+
 test("an agy agent's background-task section stays in its status lines, below the input box", async () => {
   const text = await Bun.file(new URL("../fixtures/agy-background-task.txt", import.meta.url)).text();
   const { pane, select } = remotePane(async () => ({ state: "running", text }));

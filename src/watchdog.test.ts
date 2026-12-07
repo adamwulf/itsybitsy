@@ -4743,6 +4743,23 @@ describe("resolveWatchdogState — waiting + background shell override", () => {
     expect(resolveWatchdogState(recovered, "running")).toBe("running");
   });
 
+  test("only a known Codex pane can use a local model footer to identify an API error", () => {
+    const retry = "■ exceeded retry limit, last status: 429 Too Many Requests";
+    const quoted = [
+      "⏺ The Codex capture showed:",
+      `    ${retry}`,
+      "    › Try again",
+      "    qwen/model high · ~/worktree",
+      "─────────────",
+      "❯ ",
+      "─────────────",
+      "Opus high · ~/project",
+    ].join("\n");
+    expect(resolveWatchdogState(quoted, "waiting", "claude")).toBe("waiting");
+    expect(resolveWatchdogState(quoted, "waiting")).toBe("waiting");
+    expect(resolveWatchdogState(`${retry}\n› Try again\nqwen/model high · ~/worktree`, "waiting", "lmstudio")).toBe("api_error");
+  });
+
   test("api_safeguard tmux marker overrides meta state (terminal, before api_error)", () => {
     const output = "narration\n⏺ API Error: Fable 5's safeguards flagged this message (https://www.anthropic.com/legal/aup). Claude Code can't respond to this message with Fable 5.";
     expect(resolveWatchdogState(output, "waiting")).toBe("api_safeguard");

@@ -3457,13 +3457,14 @@ cli          := [A-Za-z][A-Za-z0-9-]*          ; alphanumeric+dash, must start w
 model-rest   := <everything after the FIRST ":">  ; greedy to end; preserved verbatim
 ```
 
-Split on the **first** colon; the model half is greedy-to-end (`claude:claude-opus-4-7` → `{cli:"claude", model:"claude-opus-4-7"}`). The `cli` half is compared case-insensitive, whitespace-trimmed, against `KNOWN_CLIS = new Set<AgentCli>(["claude", "codex"])`. The `model` half is preserved verbatim (preserves case for `claude --model`).
+Split on the **first** colon. The prefix is trimmed and compared case-insensitively with `KNOWN_CLIS`. The model ID is preserved verbatim and passed to the chosen CLI.
 
 **Module surface (`src/agent-cli.ts`):**
 
 ```ts
-export type AgentCli = "claude" | "codex";
-export const KNOWN_CLIS = new Set<AgentCli>(["claude", "codex"]);
+export type CodexBackedCli = "codex" | "fugu" | "lmstudio";
+export type AgentCli = "claude" | CodexBackedCli | "agy";
+export const KNOWN_CLIS: ReadonlySet<AgentCli>;
 export interface ParsedModel { cli: AgentCli; model: string; }
 export function parseModel(input: string): ParsedModel;     // throws on missing colon, malformed cli, or unknown cli
 export function resolveCli(model: string): AgentCli;        // thin wrapper over parseModel(m).cli
@@ -3477,7 +3478,13 @@ export function resolveCli(model: string): AgentCli;        // thin wrapper over
 
 `meta.json` stores the **raw qualified value** verbatim (e.g. `"claude:opus"`) — never the parsed pieces. `parseModel(meta.model).cli` is computed on demand wherever the discriminator is needed.
 
-**Reasoning effort (codex side).** The resolved effort level (§2 item 3) is threaded to codex as an inline `-c model_reasoning_effort="<level>"` override alongside the other `-c` flags. Codex's value set is only `low`/`medium`/`high` — it has no `xhigh`/`max` — so `mapEffortForCodex` (`src/agent-cli.ts`) collapses the itsybitsy 5-level scale down: `low→low`, `medium→medium`, `high/xhigh/max→high`. `meta.json` stores the **raw itsybitsy level** verbatim (e.g. `"xhigh"`); the codex mapping happens only at launch-arg build time. Because `model_reasoning_effort` is a `-c` config override (not the rollout-bound `-m <model>`), codex **resume** re-applies it via the same `buildCodexLaunchArgs`, so effort carries over on codex resume — unlike `-m <model>`, which codex resume deliberately drops.
+**LM Studio.** `lmstudio:<model-id>` uses the Codex worktree, hooks, sandbox, watchdog, and dashboard behavior. It accepts the exact LM Studio ID, including publisher-prefixed IDs such as `openai/gpt-oss-20b` and custom aliases. Spawn and resume pass that ID and select an inline Codex Responses provider at `http://127.0.0.1:1234/v1` with authentication disabled. The server and model are managed in LM Studio. Provider settings travel in the launch arguments, and Codex reports inference errors from the local endpoint. The Codex worktree and coordinator restrictions apply.
+
+`ib watch` fetches `GET /api/v1/models` on the same loopback server at startup and schedules the next fetch one minute after each result. A valid model list, including an empty list, lights the header indicator green. HTTP errors, invalid responses, and timeouts light it red. The direct request times out after two seconds. Quitting the dashboard cancels polling and any in-flight check.
+
+The model list also supplies `loaded_instances[].config.context_length` keyed by the exact loaded model ID. At spawn and resume, ItsyBitsy passes the detected value as Codex's `model_context_window` override, subject to Codex's model catalog limit. For example, Codex 0.165 uses a 272,000-token maximum for model IDs missing from its catalog. An open dashboard shares its running or most recent poll with its launches, including empty or unavailable results. A standalone CLI queries the same endpoint on demand. If the API supplies no loaded context for that ID, Codex uses its own configuration. An already-running session keeps the window it opened with.
+
+**Reasoning effort (codex side).** The resolved effort level (§2 item 3) is threaded to Codex as an inline `-c model_reasoning_effort="<level>"` override. itsybitsy maps `low` to `low`, `medium` to `medium`, and `high`, `xhigh`, and `max` to `high`. `meta.json` stores the raw itsybitsy level, and `buildCodexLaunchArgs` re-applies the mapping on resume. LM Studio resume also passes the exact model ID saved in metadata so local inference uses the selected model when Codex has another default.
 
 ### 18.4 Permission Model (Codex side)
 

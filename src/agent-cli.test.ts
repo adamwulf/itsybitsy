@@ -1,5 +1,6 @@
 import { test, expect, describe } from "bun:test";
 import { kernelSandboxStatus, metadataCliOrClaude, resolveCli, isCodexModel, parseModel, mapEffortForCodex, mapEffortForAgy, agySlugHasEffort, isAgyDefaultModel, AGY_DEFAULT_MODEL, KNOWN_CLIS, type AgentCli } from "./agent-cli";
+import { isValidModel } from "./validation";
 
 describe("parseModel", () => {
   describe("split on first colon, model is greedy-to-end (SPEC §5.1)", () => {
@@ -24,6 +25,19 @@ describe("parseModel", () => {
     test("Fugu selector", () => {
       expect(parseModel("fugu:fugu-ultra")).toEqual({ cli: "fugu", model: "fugu-ultra" });
     });
+
+    test("LM Studio selects Codex and preserves the server's model ID", () => {
+      const model = "LMStudio :Vendor/Model @ local:2";
+      expect(parseModel(model)).toEqual({ cli: "lmstudio", model: "Vendor/Model @ local:2" });
+      expect(isCodexModel(model)).toBe(true);
+      expect(isValidModel(model)).toBe(true);
+    });
+
+    test.each(["lmstudio:", "lmstudio: ", "lmstudio:vendor\nmodel", "lmstudio:bad\u001b[0m"])(
+      "rejects an invalid LM Studio model ID (%s)", (model) => {
+        expect(() => parseModel(model)).toThrow(/Invalid LM Studio model ID/);
+      },
+    );
 
     test("codex prefix variants", () => {
       expect(parseModel("codex:gpt-5-codex")).toEqual({
@@ -157,14 +171,8 @@ describe("parseModel", () => {
   });
 
   describe("KNOWN_CLIS membership", () => {
-    test("contains claude, codex, fugu, and agy", () => {
-      expect(KNOWN_CLIS.has("claude")).toBe(true);
-      expect(KNOWN_CLIS.has("codex")).toBe(true);
-      expect(KNOWN_CLIS.has("fugu")).toBe(true);
-      expect(KNOWN_CLIS.has("agy")).toBe(true);
-    });
-    test("has size 4 (claude + codex + fugu + agy)", () => {
-      expect(KNOWN_CLIS.size).toBe(4);
+    test("contains all model selector prefixes", () => {
+      expect(KNOWN_CLIS).toEqual(new Set(["claude", "codex", "fugu", "agy", "lmstudio"]));
     });
   });
 

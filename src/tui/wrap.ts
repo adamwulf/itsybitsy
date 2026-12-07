@@ -1198,7 +1198,7 @@ export function findCodexInputChromeLogical(
 
   let statusIndex = -1;
   for (let i = endIndex; i > promptIndex; i--) {
-    if (isCodexStatusLine(stripAnsi(lines[i]!))) {
+    if (isCodexStatusLine(stripAnsi(lines[i]!), true)) {
       statusIndex = i;
       break;
     }

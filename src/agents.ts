@@ -28,6 +28,7 @@ import { nestByManager, treeConnectors, type BareLoneRoot } from "./tui/agent-fo
 import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
 import { isValidPeerSenderIdSegment } from "./validation";
 import { isCurrentAckOwner, type AckOwner } from "./ack-ownership";
+import { isCodexBackedCli, metadataCliOrClaude, type AgentCli } from "./agent-cli";
 
 /** States that can be written to meta.json */
 export type MetaState = "creating" | "running" | "waiting" | "complete" | "stopped";
@@ -1443,8 +1444,10 @@ export function isRateLimited(tmuxOutput: string): boolean {
  * watchdog retains its Claude-only recovery gate. Other Codex API errors stay
  * unsupported until captured (SPEC-CODEX-MODEL.md §5.6).
  */
-export function isApiError(tmuxOutput: string): boolean {
-  if (isCodexApiError(tmuxOutput)) return true;
+export function isApiError(tmuxOutput: string, cli?: AgentCli): boolean {
+  if (cli === undefined || isCodexBackedCli(cli)) {
+    if (isCodexApiError(tmuxOutput, cli !== undefined)) return true;
+  }
   const stripped = stripAnsi(tmuxOutput);
   // Strip trailing blank padding rows before slicing (see isCompacting) so the
   // 15-line window measures real content, not the blanks + chrome tmux -E -
@@ -4455,7 +4458,7 @@ export async function detectAgentStates(
         agent.state = "api_safeguard";
         return;
       }
-      if (isApiError(output)) {
+      if (isApiError(output, metadataCliOrClaude(agent.meta.model))) {
         agent.state = "api_error";
         return;
       }

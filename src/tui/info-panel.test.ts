@@ -71,6 +71,7 @@ describe("InfoPanelComponent", () => {
       ["claude:opus", "● Claude"],
       ["codex:gpt-5.5", "● Codex"],
       ["fugu:fugu", "● Codex"],
+      ["lmstudio:qwen/qwen4-35b-a3b", "● Codex"],
       ["agy:default", "● Antigravity"],
       // Legacy bare model names belong to Claude (metadataCli).
       ["sonnet", "● Claude"],

@@ -17,9 +17,11 @@
 
 import { userHome } from "./home";
 import { join } from "path";
-import { isValidAgentId } from "./validation";
+import { isValidAgentId, isValidContextWindow } from "./validation";
 import { getCoordinatorHome } from "./coordinator";
 import { orderedEntryMatches, prepareAccessTable } from "./sandbox";
+import type { CodexBackedCli } from "./agent-cli";
+import { LM_STUDIO_BASE_URL } from "./lmstudio";
 
 /** Hook events codex fires that itsybitsy registers a handler for. */
 export type CodexHookEvent = "PreToolUse" | "SessionStart" | "UserPromptSubmit" | "Stop";
@@ -48,6 +50,10 @@ export const CODEX_REGISTERED_EVENTS: readonly CodexHookEvent[] = [
 ];
 
 export interface BuildCodexLaunchArgsInput {
+  /** Model selector prefix. Omission uses Codex's default provider settings. */
+  cli?: CodexBackedCli;
+  /** Model context window override for an LM Studio agent. */
+  contextWindow?: number;
   /** Absolute path to the `ib` binary used to dispatch hook calls. */
   ibBinaryPath: string;
   /** Agent ID — must satisfy `isValidAgentId`. Interpolated into the hook command. */
@@ -165,6 +171,16 @@ export const FUGU_CODEX_CONFIG_OVERRIDES: readonly string[] = [
   //     tools array that Sakana accepts.
   "features.image_generation=false",
   'web_search="disabled"',
+];
+
+// Codex reserves the built-in `lmstudio` provider name. A dedicated provider
+// sets the exact URL on launch and resume without `--oss` model downloads.
+const LM_STUDIO_PROVIDER = "itsybitsy_lmstudio";
+const LM_STUDIO_CODEX_CONFIG_OVERRIDES = [
+  `model_provider="${LM_STUDIO_PROVIDER}"`,
+  `model_providers.${LM_STUDIO_PROVIDER}={name="LM Studio",base_url="${LM_STUDIO_BASE_URL}",wire_api="responses",requires_openai_auth=false}`,
+  'web_search="disabled"',
+  "features.image_generation=false",
 ];
 
 /**
@@ -326,6 +342,17 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
   }
 
   const args: string[] = [];
+  if (input.cli === "fugu") {
+    for (const override of FUGU_CODEX_CONFIG_OVERRIDES) args.push("-c", override);
+  } else if (input.cli === "lmstudio") {
+    for (const override of LM_STUDIO_CODEX_CONFIG_OVERRIDES) args.push("-c", override);
+    if (input.contextWindow !== undefined) {
+      if (!isValidContextWindow(input.contextWindow)) {
+        throw new Error("LM Studio contextWindow must be a positive whole number of tokens");
+      }
+      args.push("-c", `model_context_window=${input.contextWindow}`);
+    }
+  }
   // Always grant the codex agent write access to the entire coordinator home
   // (`~/.itsybitsy/`). Outside our kernel sandbox Codex's own sandbox only
   // permits writes inside the worktree and explicit `--add-dir` roots — without
@@ -431,9 +458,12 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
   // Suppress codex's onboarding tooltips on the TUI welcome screen — they
   // clutter the pane the watchdog scrapes for state.
   args.push("-c", "tui.show_tooltips=false");
-  // Keep Codex's native status line useful inside the manager pane. Show the
-  // model, context budget, and ChatGPT session/weekly usage limits.
-  args.push("-c", 'tui.status_line=["model-with-reasoning","context-remaining","five-hour-limit","weekly-limit"]');
+  // LM Studio has no ChatGPT limits. The directory also anchors the footer
+  // before the first turn reports any context usage.
+  const statusLine = input.cli === "lmstudio"
+    ? 'tui.status_line=["model-with-reasoning","current-dir","context-remaining"]'
+    : 'tui.status_line=["model-with-reasoning","context-remaining","five-hour-limit","weekly-limit"]';
+  args.push("-c", statusLine);
   // Keep codex on the terminal's normal screen instead of the alternate
   // screen. Since codex 0.158.0 the TUI defaults to the alternate screen, and
   // tmux keeps NO scrollback for an alternate-screen pane (measured:

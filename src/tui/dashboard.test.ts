@@ -12404,12 +12404,12 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(info).toEqual([
         "Machine: Laptop B · connected",
         "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 0 commits)",
+        "Full id: laptop-b/itsybitsy/worker-abc",
         "Type: worker",
+        "Model: codex:gpt-5-codex",
         "Sandbox: disabled",
         "Paths: runtime roots only",
-        "Full id: laptop-b/itsybitsy/worker-abc",
         "abc-nick (id: worker-abc)",
-        "Model: codex:gpt-5-codex",
       ]);
 
       // Cycling to TREE is still available. Selecting the manager opens its own capture.
@@ -12768,9 +12768,9 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(info.slice(start, start + 15)).toEqual([
         "Machine: Laptop B · connected",
         "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 1 commit)",
-        "Type: worker", "Sandbox: enabled", "Paths ro: /data", "Paths deny: /secrets, /keys",
-        "Full id: laptop-b/itsybitsy/worker-abc", "abc-nick (id: worker-abc)",
-        "Model: codex:gpt-5-codex", "Summary:", "Builds the parser", "",
+        "Full id: laptop-b/itsybitsy/worker-abc", "Type: worker", "Model: codex:gpt-5-codex",
+        "Sandbox: enabled", "Paths ro: /data", "Paths deny: /secrets, /keys",
+        "abc-nick (id: worker-abc)", "Summary:", "Builds the parser", "",
       ]);
       expect(lights(dashboard)).toEqual(["green ● Codex", "red ● Watchdog", "green ● Tmux", "yellow ● Git Status (abc1234, 1 commit)"]);
     });

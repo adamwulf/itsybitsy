@@ -69,17 +69,17 @@ function cliLightLabel(model: unknown): string {
  * as the other's type.
  */
 interface AgentInfoFields {
-  /** Drawn lines above Type: the process lights and Git Status, under the Machine line for a remote agent. */
+  /** Drawn lines above Full id: the process lights and Git Status, under the Machine line for a remote agent. */
   status: string[];
-  type: string;
-  /** Drawn lines between Type and Full id: Sandbox and Paths. */
-  policy: string[];
   fullId: string;
+  type: string;
+  model: string;
+  /** Drawn lines below Model: Sandbox and Paths. */
+  policy: string[];
   id: string;
   nickname: string | null;
   /** The manager the agent names but its tree does not have, and why; null when it has none or it is found. */
   orphan: { manager: string; reason: "archived" | "not found" } | null;
-  model: string;
   /** The summary, else the prompt; empty shows no Summary section. */
   summary: string;
 }
@@ -244,22 +244,20 @@ export class InfoPanelComponent implements Component {
   }
 
   /**
-   * The agent panel, local and remote, from plain fields: the status lines,
-   * Type, the policy lines, Full id, the nickname line, the orphan warning,
-   * Model and Summary. Every line is cut to the panel's width, so a long
-   * value, a peer's included, cannot break the layout.
+   * Render the local or remote agent panel from plain fields. Every line is
+   * cut to the panel's width, so a long value cannot break the layout.
    */
   private renderAgentFields(fields: AgentInfoFields, width: number): string[] {
     const lines = [...fields.status];
-
-    lines.push(truncateToWidth(`${DIM}Type:${RESET} ${fields.type}`, width, ""));
-    lines.push(...fields.policy);
 
     // The agent's fully qualified id (SPEC §17.1): the machine's clean name
     // and the repo's registry name it belongs to. A local agent's is its row
     // key; a remote agent's row key keeps the peer's display name instead.
     // The tree shows only the name.
     lines.push(truncateToWidth(`${DIM}Full id:${RESET} ${fields.fullId}`, width, ""));
+    lines.push(truncateToWidth(`${DIM}Type:${RESET} ${fields.type}`, width, ""));
+    lines.push(truncateToWidth(`${DIM}Model:${RESET} ${fields.model}`, width, ""));
+    lines.push(...fields.policy);
 
     // Identity line — only shown when a nickname is set, so the canonical id
     // stays visible/copyable: `nickname (id: <id>)`. The sidebar tree shows the
@@ -273,8 +271,6 @@ export class InfoPanelComponent implements Component {
     if (fields.orphan) {
       lines.push(truncateToWidth(`${YELLOW}⚠ Manager ${fields.orphan.reason}: ${fields.orphan.manager}${RESET}`, width, ""));
     }
-
-    lines.push(truncateToWidth(`${DIM}Model:${RESET} ${fields.model}`, width, ""));
 
     if (fields.summary) {
       lines.push(truncateToWidth(`${DIM}Summary:${RESET}`, width, ""));
@@ -293,8 +289,8 @@ export class InfoPanelComponent implements Component {
     lines.push(...this.renderStoplights(agent, width));
     lines.push(this.renderGitStatus({ cleanliness: this.gitCleanliness, head: this.gitHead, commits: this.gitCommitCount }, width));
 
-    // Agent type, directly under the stoplights. Legacy agents with no
-    // `agentType` fall back to the `worker` boolean, same as `ib info`.
+    // Legacy agents with no `agentType` fall back to the `worker` boolean,
+    // same as `ib info`.
     const agentType = agent.meta.agentType ?? (agent.meta.worker ? "worker" : "manager");
 
     // A missing legacy sandbox block is disabled; the path policy is the one
@@ -317,13 +313,13 @@ export class InfoPanelComponent implements Component {
 
     return this.renderAgentFields({
       status: lines,
-      type: agentType,
-      policy,
       fullId: localAgentKey(this.machineName, agent),
+      type: agentType,
+      model: agent.meta.model,
+      policy,
       id: agent.id,
       nickname: agent.meta.nickname ?? null,
       orphan,
-      model: agent.meta.model,
       summary: agent.meta.summary ?? agent.meta.prompt,
     }, width);
   }
@@ -359,15 +355,15 @@ export class InfoPanelComponent implements Component {
         // Its install sends only active agents, so a manager it does not list is not found.
         return this.renderAgentFields({
           status: lines,
-          type: agent.agentType ?? "—",
-          policy: this.renderPolicy(agent.sandbox, probe?.paths ?? null, width),
           // The address commands take: the peer's clean name, not the display
           // name its row key (peerEntryKey) and the Machine row use.
           fullId: fullyQualifiedAgentId(cleanPeerName({ id: entry.peerId, name: entry.peerName }), agent.repoRegistryName, agent.id),
+          type: agent.agentType ?? "—",
+          model: agent.model ?? "—",
+          policy: this.renderPolicy(agent.sandbox, probe?.paths ?? null, width),
           id: agent.id,
           nickname: agent.nickname,
           orphan: entry.orphaned && agent.manager ? { manager: agent.manager, reason: "not found" } : null,
-          model: agent.model ?? "—",
           summary: agent.summary,
         }, width);
       }

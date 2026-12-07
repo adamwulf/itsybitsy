@@ -1,5 +1,6 @@
 import { test, expect, describe } from "bun:test";
 import { kernelSandboxStatus, metadataCliOrClaude, resolveCli, isCodexModel, parseModel, mapEffortForCodex, mapEffortForAgy, agySlugHasEffort, isAgyDefaultModel, AGY_DEFAULT_MODEL, KNOWN_CLIS, type AgentCli } from "./agent-cli";
+import { isValidModel } from "./validation";
 
 describe("parseModel", () => {
   describe("split on first colon, model is greedy-to-end (SPEC §5.1)", () => {
@@ -26,12 +27,13 @@ describe("parseModel", () => {
     });
 
     test("LM Studio selects Codex and preserves the server's model ID", () => {
-      const model = "LMStudio:Vendor/Model:2";
-      expect(parseModel(model)).toEqual({ cli: "lmstudio", model: "Vendor/Model:2" });
+      const model = "LMStudio :Vendor/Model @ local:2";
+      expect(parseModel(model)).toEqual({ cli: "lmstudio", model: "Vendor/Model @ local:2" });
       expect(isCodexModel(model)).toBe(true);
+      expect(isValidModel(model)).toBe(true);
     });
 
-    test.each(["lmstudio:", "lmstudio:-m", "lmstudio:vendor/", "lmstudio:vendor/model$(whoami)"])(
+    test.each(["lmstudio:", "lmstudio: ", "lmstudio:vendor\nmodel", "lmstudio:bad\u001b[0m"])(
       "rejects an invalid LM Studio model ID (%s)", (model) => {
         expect(() => parseModel(model)).toThrow(/Invalid LM Studio model ID/);
       },

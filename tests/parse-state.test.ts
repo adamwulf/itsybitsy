@@ -1,6 +1,24 @@
 import { describe, test, expect } from "bun:test";
 import { isCodexTmuxOutput, parseCodexState, parseState, parseStateForCli } from "../src/parse-state";
 
+test("a path-shaped Claude footer does not hide the rate-limit banner", () => {
+  const output = [
+    "Claude Usage Limit Reached — your limit will reset at 3pm",
+    "─────────────",
+    "❯ ",
+    "─────────────",
+    "  Opus high · ~/project",
+    "  ⏵⏵ accept edits on (shift+tab to cycle)",
+  ].join("\n");
+  expect(isCodexTmuxOutput(output)).toBe(false);
+  expect(parseState(output).state).toBe("rate_limited");
+});
+
+test("a known LM Studio agent accepts a custom model name in its Codex footer", () => {
+  const output = "› Ask Codex to do anything\n  My Local Model @ home high · ~/project";
+  expect(parseStateForCli(output, "lmstudio").state).toBe("waiting");
+});
+
 // Real codex tmux capture (Codex CLI v0.135.0, gpt-5.5) — abridged from
 // /Users/adamwulf/Developer/muse/muse-ios/.itsybitsy/agents/agent-2a4815af/debug-logs/
 //   snapshot-2026-05-31T19-31-32-456Z-waiting.txt

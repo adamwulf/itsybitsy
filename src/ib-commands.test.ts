@@ -36,6 +36,7 @@ import {
 import { matchAgentById } from "./index";
 import { saveRegistry } from "./registry";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
+import { lmStudioSpawnCtx } from "./lmstudio";
 import { makeAgent as _makeAgent, makeSpawnResult, waitFor } from "./test-utils";
 import {
   retireAgent,
@@ -4570,7 +4571,10 @@ describe("resumeAgent (native)", () => {
         codex_session_id: "019e7b21-cb7d-7f23-8674-11036ed141ef",
       } as any,
     });
-    const result = await armAndResume(agent);
+    const models = [{ loaded_instances: [{ id: "qwen/qwen4-35b-a3b", config: { context_length: 509_954 } }] }];
+    const modelList = mock(() => ({ stdout: Response.json({ models }).body!, exited: Promise.resolve(0) }));
+    lmStudioSpawnCtx.set(modelList);
+    const result = await armAndResume(agent).finally(() => lmStudioSpawnCtx.reset());
 
     expect(result.ok).toBe(true);
     // resume.sh should be created with codex launch line.
@@ -4585,10 +4589,15 @@ describe("resumeAgent (native)", () => {
     // Must NOT use claude --resume.
     expect(resumeScript).not.toContain("claude --resume");
     if (model.startsWith("lmstudio:")) {
+      expect(resumeScript).toContain("'--model=qwen/qwen4-35b-a3b'");
+      expect(resumeScript).toContain("'model_context_window=509954'");
       expect(resumeScript).toContain('model_provider="itsybitsy_lmstudio"');
       expect(resumeScript).toContain('base_url="http://127.0.0.1:1234/v1"');
       expect(resumeScript).toContain('wire_api="responses",requires_openai_auth=false');
       expect(resumeScript).not.toContain("SAKANA_API_KEY");
+      expect(modelList).toHaveBeenCalledTimes(1);
+    } else {
+      expect(modelList).not.toHaveBeenCalled();
     }
 
     // tmux new-session should have been called with the resume script path.
@@ -8728,17 +8737,25 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setNewAgentSummaryGenerator(async () => {});
     setWatchdogSpawnFn(() => ({ pid: 99988 }));
 
-    const result = await callNewAgent("sandbox codex", { name: "sandbox-codex", type: "sandbox-codex" });
+    const models = [{ loaded_instances: [{ id: "qwen/qwen4-35b-a3b", config: { context_length: 8192 } }] }];
+    const modelList = mock(() => ({ stdout: Response.json({ models }).body!, exited: Promise.resolve(0) }));
+    lmStudioSpawnCtx.set(modelList);
+    const result = await callNewAgent("sandbox codex", { name: "sandbox-codex", type: "sandbox-codex" })
+      .finally(() => lmStudioSpawnCtx.reset());
     expect(result.ok).toBe(true);
     const agentDir = join(agentsDir, "sandbox-codex");
     const start = await Bun.file(join(agentDir, "start.sh")).text();
     expect((await Bun.file(join(agentDir, "meta.json")).json()).model).toBe(model);
     if (model.startsWith("lmstudio:")) {
-      expect(start).toContain("codex -m 'qwen/qwen4-35b-a3b'");
+      expect(start).toContain("codex '--model=qwen/qwen4-35b-a3b'");
+      expect(start).toContain("'model_context_window=8192'");
       expect(start).toContain('model_provider="itsybitsy_lmstudio"');
       expect(start).toContain('base_url="http://127.0.0.1:1234/v1"');
       expect(start).toContain('wire_api="responses",requires_openai_auth=false');
       expect(start).not.toContain("SAKANA_API_KEY");
+      expect(modelList).toHaveBeenCalledTimes(1);
+    } else {
+      expect(modelList).not.toHaveBeenCalled();
     }
     expect(profileFlagsIn(start)).toEqual([]);
     const profile = await Bun.file(sandboxProfilePath(agentDir)).text();

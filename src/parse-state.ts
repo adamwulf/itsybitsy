@@ -183,7 +183,7 @@ export function isCodexTmuxOutput(input: string): boolean {
   // path-shaped ("<model> default · <path>") or telemetry-shaped
   // ("<model> default · Context ... · ... left").
   const tail = stripTrailingBlanks(lines).slice(-5).join("\n");
-  if (tail.split("\n").some(isCodexStatusLine)) return true;
+  if (tail.split("\n").some((line) => isCodexStatusLine(line))) return true;
 
   return false;
 }
@@ -456,7 +456,7 @@ export function parseCodexState(input: string): ParseStateResult {
   // then inspect the tail block after it. Codex can wrap long typed prompts
   // across many terminal lines, so fixed "last 5 lines" prompt lookbacks are
   // brittle.
-  const hasStatusBar = isCodexStatusLine(last);
+  const hasStatusBar = isCodexStatusLine(last, true);
   if (hasStatusBar) {
     const promptIndex = findLastCodexPromptIndex(tailLines);
     if (promptIndex >= 0) {
@@ -486,7 +486,8 @@ export function isCodexApiError(input: string): boolean {
   const last = lines[lines.length - 1] ?? "";
   // This predicate also runs on Claude panes, where a displayed Codex error
   // sample must not activate Claude's automatic retry handler.
-  if (!isCodexStatusLine(last)) return false;
+  const promptIndex = findLastCodexPromptIndex(lines);
+  if (!isCodexStatusLine(last, promptIndex >= 0)) return false;
   let errorIndex = -1;
   for (let i = 0; i < lines.length; i++) {
     if (/^\s*■\s+(?:exceeded retry limit\b|Selected model is at capacity\.)/i.test(lines[i]!)) errorIndex = i;
@@ -497,7 +498,6 @@ export function isCodexApiError(input: string): boolean {
   // The last prompt above the status footer is the composer: it may contain
   // placeholder text or an unsent draft. Only transcript prompts supersede an
   // error. Exclude the composer block, including any wrapped draft lines.
-  const promptIndex = findLastCodexPromptIndex(lines);
   const end = promptIndex > errorIndex ? promptIndex : lines.length;
   return !lines.slice(errorIndex + 1, end).some((line) =>
     // Submitted prompts and assistant/tool output mark a newer turn.
@@ -524,14 +524,15 @@ function findLastCodexPromptIndex(lines: string[]): number {
  *     draft in the composer, a key hint replaces the status line and the context
  *     gauge moves to the right edge. There is no model name and no "·" here, so
  *     the right-aligned "<n>% context left" is the anchor.
- *   - "qwen/qwen4-35b-a3b high · ~/worktree" — the LM Studio launch flags
- *     include the working directory, even when no context usage is available.
+ *   - "qwen/qwen4-35b-a3b high · ~/worktree" — local model aliases can be
+ *     arbitrary, so require independent evidence of a Codex pane before
+ *     accepting that shape. Claude can show a similar custom footer.
  */
-export function isCodexStatusLine(line: string): boolean {
+export function isCodexStatusLine(line: string, codexPane = false): boolean {
   const trimmed = line.trim();
   if (/(?:^|\s{2})\d{1,3}%\s+context left$/i.test(trimmed)) return true;
   if (!trimmed.includes("·")) return false;
-  if (/^[A-Za-z0-9._:/-]+(?:\s+\S+)?\s+·\s+(?:~(?:\/|$)|\/)/.test(trimmed)) return true;
+  if (codexPane && /^.+\s+·\s+(?:~(?:\/|\s|$)|\/)/.test(trimmed)) return true;
   if (!/^(?:gpt|codex)-[A-Za-z0-9._-]+(?:\s+\S+)?\s+·\s+/i.test(trimmed)) return false;
   if (/\s·\s+(?:~|\/)/.test(trimmed)) return true;
   return /\bContext\s+\d+%|\b\d+[hm]\b.*\bleft\b|\bweekly\b.*\bleft\b/.test(trimmed);

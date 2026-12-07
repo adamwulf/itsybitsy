@@ -76,7 +76,7 @@ import { closeOsc8 } from "../hyperlinks";
 import { codexUsageResult, fetchGeminiUsage, newerCodexReading, passedCodexResets, readCodexLogUsage } from "../usage";
 import type { CodexUsageReading, UsageData } from "../usage";
 import { fetchCodexLiveUsage } from "../codex-live-usage";
-import { probeLmStudio } from "../lmstudio";
+import { LM_STUDIO_POLL_MS, pollLmStudioModels } from "../lmstudio";
 import { readClaudeUsage } from "../claude-rate-limits";
 import { InjectionContext } from "../types";
 import { getStateColors, setupColorSchemeDetection } from "./color-scheme";
@@ -1932,7 +1932,7 @@ export class DashboardComponent implements Component {
     this.statusBar.version = version;
   }
 
-  startLmStudioPolling(probe: (signal: AbortSignal) => Promise<boolean> = probeLmStudio): void {
+  startLmStudioPolling(probe: (signal: AbortSignal) => Promise<boolean> = pollLmStudioModels): void {
     if (this.lmStudioPoll) return;
     const controller = new AbortController();
     this.lmStudioPoll = controller;
@@ -1940,12 +1940,12 @@ export class DashboardComponent implements Component {
     const refresh = async () => {
       const online = await probe(controller.signal);
       if (controller.signal.aborted) return;
+      // Wait until each poll settles before arming the next one.
+      this.lmStudioTimer = setTimeout(() => void refresh(), LM_STUDIO_POLL_MS);
       if (this.lmStudioOnline !== online) {
         this.lmStudioOnline = online;
         this.tui?.requestRender();
       }
-      // Wait until each probe settles before arming the next one.
-      this.lmStudioTimer = setTimeout(() => void refresh(), 60_000);
     };
     void refresh();
   }

@@ -4,21 +4,26 @@
  */
 
 /**
- * Validate a model string for shell interpolation: alphanumeric, dots, hyphens,
- * underscores, and colons. LM Studio additionally uses slash-separated model
- * IDs. This is a
- * syntactic/shell-safety check only — semantic CLI validation is `parseModel`.
+ * Validate model strings before launch. Most selectors use a shell-safe
+ * allowlist. LM Studio IDs are opaque and their launcher shell-quotes them.
+ * Semantic CLI validation is `parseModel`.
  */
 export function isValidModel(value: string): boolean {
-  if (/^lmstudio:/i.test(value)) {
-    return isValidLmStudioModelId(value.slice("lmstudio:".length));
+  const colon = value.indexOf(":");
+  if (colon >= 0 && value.slice(0, colon).trim().toLowerCase() === "lmstudio") {
+    return isValidLmStudioModelId(value.slice(colon + 1));
   }
   return /^[a-zA-Z0-9._:-]+$/.test(value);
 }
 
-/** LM Studio model IDs may be bare names or include a publisher prefix. */
+/** LM Studio also accepts user-chosen IDs, so preserve printable aliases. */
 export function isValidLmStudioModelId(value: string): boolean {
-  return /^[a-zA-Z0-9_][a-zA-Z0-9._:-]*(?:\/[a-zA-Z0-9._:-]+)*$/.test(value);
+  return value.trim().length > 0 && !/\p{Cc}/u.test(value);
+}
+
+/** A context window is a positive, whole number of tokens. */
+export function isValidContextWindow(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
 /**

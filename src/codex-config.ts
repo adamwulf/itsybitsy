@@ -17,7 +17,7 @@
 
 import { userHome } from "./home";
 import { join } from "path";
-import { isValidAgentId } from "./validation";
+import { isValidAgentId, isValidContextWindow } from "./validation";
 import { getCoordinatorHome } from "./coordinator";
 import { orderedEntryMatches, prepareAccessTable } from "./sandbox";
 import type { CodexBackedCli } from "./agent-cli";
@@ -52,6 +52,8 @@ export const CODEX_REGISTERED_EVENTS: readonly CodexHookEvent[] = [
 export interface BuildCodexLaunchArgsInput {
   /** Model selector prefix. Omission uses Codex's default provider settings. */
   cli?: CodexBackedCli;
+  /** Model context window override for an LM Studio agent. */
+  contextWindow?: number;
   /** Absolute path to the `ib` binary used to dispatch hook calls. */
   ibBinaryPath: string;
   /** Agent ID — must satisfy `isValidAgentId`. Interpolated into the hook command. */
@@ -343,6 +345,12 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
     for (const override of FUGU_CODEX_CONFIG_OVERRIDES) args.push("-c", override);
   } else if (input.cli === "lmstudio") {
     for (const override of LM_STUDIO_CODEX_CONFIG_OVERRIDES) args.push("-c", override);
+    if (input.contextWindow !== undefined) {
+      if (!isValidContextWindow(input.contextWindow)) {
+        throw new Error("LM Studio contextWindow must be a positive whole number of tokens");
+      }
+      args.push("-c", `model_context_window=${input.contextWindow}`);
+    }
   }
   // Always grant the codex agent write access to the entire coordinator home
   // (`~/.itsybitsy/`). Outside our kernel sandbox Codex's own sandbox only

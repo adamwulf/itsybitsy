@@ -24,6 +24,7 @@ import { CODEX_REGISTERED_EVENTS } from "./codex-config";
 import { setUserHome, resetUserHome } from "./home";
 import { sandboxDenialExecPrefix, sandboxDenialScriptPreamble } from "./sandbox-log-launch";
 import { AGENT_LAUNCH_HEADER } from "./runtime-names";
+import { shellQuote } from "./validation";
 
 // Enabled-mode wrapper fixtures. Builders require the complete pair only when
 // sandboxEnabled is true and ignore both when it is false.
@@ -42,7 +43,7 @@ const GIT_ROOTS = { gitDir: "/repo/my.app/.git/worktrees/repo4", commonDir: "/re
 const disabledFields = () => ({ sandboxEnabled: false, gitRoots: GIT_ROOTS });
 // The two unwrapped codex launch arms (setsid and bare), not the log lines.
 const unwrappedLaunchLines = (content: string) =>
-  content.split("\n").filter((line) => /^\s*(setsid )?codex (-m|resume) /.test(line));
+  content.split("\n").filter((line) => /^\s*(setsid )?codex (?:-m |resume |'--model=)/.test(line));
 // Every shell-quoted permission-profile `-c` payload, in order.
 const profileFlags = (content: string) =>
   content.match(/'(?:default_permissions|permissions\.itsybitsy_agent)[^']*'/g) ?? [];
@@ -98,7 +99,7 @@ describe("buildCodexStartContent — launch line", () => {
       sandboxExecPrefix: sandboxDenialExecPrefix(SANDBOX_PREFIX, true) });
     expect(content.indexOf("ib sandbox-collector attach")).toBeGreaterThan(-1);
     expect(content.indexOf("ib sandbox-collector attach")).toBeLessThan(content.indexOf("setsid /bin/sh -c"));
-    expect(content.match(/sandbox-log-gate sandbox-exec[^\n]* codex -m/g)?.length).toBe(2);
+    expect(content.match(/sandbox-log-gate sandbox-exec[^\n]* codex (?:-m |'--model=)/g)?.length).toBe(2);
     expect(content).toContain("trap 'cleanup_sandbox_log; cleanup_sandbox_proxy' EXIT");
   });
 
@@ -186,6 +187,16 @@ describe("buildCodexStartContent — launch line", () => {
     expect(content).toContain("config get providers.fugu.api_key");
     expect(content).toContain("export SAKANA_API_KEY");
     expect(content).not.toContain("fish_");
+  });
+
+  test("keeps a custom LM Studio alias literal in both the argument and startup log", () => {
+    const codexModel = "-Local @ Adam's $(echo alias)";
+    const content = buildCodexStartContent({ ...baseInput(), codexModel, cli: "lmstudio", ...disabledFields() });
+    expect(unwrappedLaunchLines(content)).toHaveLength(2);
+    for (const line of unwrappedLaunchLines(content)) {
+      expect(line).toContain(shellQuote(`--model=${codexModel}`));
+    }
+    expect(content).toContain(`log ${shellQuote(`Starting codex -m ${codexModel} -a never (codex agent id=agent-abc12345)`)}`);
   });
 
   test("disables Codex's API-typed built-in tools for Fugu (Sakana accepts only function/custom)", () => {
@@ -332,7 +343,7 @@ describe("buildCodexStartContent — launch line", () => {
     const content = buildCodexStartContent(baseInput());
     // The log line names the model + sentinel — prompt content is not leaked
     // to agent.log here.
-    expect(content).toContain('log "Starting codex -m gpt-5.4-mini');
+    expect(content).toContain("log 'Starting codex -m gpt-5.4-mini");
     expect(content).toContain("codex agent id=agent-abc12345");
   });
 
@@ -396,6 +407,7 @@ describe("buildCodexResumeContent — launch line (SPEC §5.8 + §6 Phase 7)", (
     ibBinaryPath: "/usr/local/bin/ib",
     agentDir: "/tmp/test",
     codexSessionId: "019e7b21-cb7d-7f23-8674-11036ed141ef",
+    codexModel: "gpt-5.4-mini",
     absMetaJson: "/tmp/test/meta.json",
     absExitScript: "/tmp/test/exit-check.sh",
     absAgentLog: "/tmp/test/agent.log",
@@ -502,6 +514,7 @@ describe("buildCodexResumeContent — launch line (SPEC §5.8 + §6 Phase 7)", (
       extraWritableRoots: [GIT_ROOTS.commonDir, "/repo/my.app/.itsybitsy"],
       pathGrants: { "/external/read only": "read", "/external/write": "write", "/external/denied": "deny" } as const,
       cli,
+      codexModel: "gpt-5.4-mini",
       ...disabledFields(),
     };
     const start = buildCodexStartContent({ ...shared, codexModel: "gpt-5.4-mini", absPromptFile: "/tmp/test/prompt.txt" });

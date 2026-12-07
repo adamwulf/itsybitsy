@@ -1,20 +1,67 @@
-import { expect, test } from "bun:test";
-import { probeLmStudio } from "./lmstudio";
+import { afterEach, expect, test } from "bun:test";
+import { detectLmStudioContextWindow, lmStudioSpawnCtx, pollLmStudioModels } from "./lmstudio";
 
-test("LM Studio probe checks the unauthenticated model list even when it is empty", async () => {
+const result = (body: string, exitCode = 0) => () => ({ stdout: new Response(body).body!, exited: Promise.resolve(exitCode) });
+
+afterEach(async () => {
+  lmStudioSpawnCtx.set(result("", 1));
+  await pollLmStudioModels(new AbortController().signal);
+  lmStudioSpawnCtx.reset();
+});
+
+test("LM Studio probe connects directly to loopback with a proxy configured", async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => Response.json({ models: [] }) });
+  let proxyRequests = 0;
+  const proxy = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => {
+    proxyRequests++;
+    return new Response(null, { status: 403 });
+  } });
   const controller = new AbortController();
-  const online = await probeLmStudio(controller.signal, async (url, init) => {
-    expect(url).toBe("http://127.0.0.1:1234/v1/models");
-    expect(init.redirect).toBe("error");
-    expect(init.headers).toBeUndefined();
-    return Response.json({ object: "list", data: [] });
-  });
-  expect(online).toBe(true);
+  try {
+    lmStudioSpawnCtx.set((command, signal) => {
+      expect(command.at(-1)).toBe("http://127.0.0.1:1234/api/v1/models");
+      expect(signal).toBe(controller.signal);
+      return Bun.spawn([...command.slice(0, -1), new URL("/api/v1/models", server.url).href], {
+        stdout: "pipe", stderr: "ignore", signal,
+        env: { ...process.env, http_proxy: proxy.url.href, HTTP_PROXY: proxy.url.href, no_proxy: "", NO_PROXY: "" },
+      });
+    });
+    expect(await pollLmStudioModels(controller.signal)).toBe(true);
+    expect(proxyRequests).toBe(0);
+  } finally {
+    proxy.stop(true);
+    server.stop(true);
+  }
 });
 
 test("LM Studio probe treats an HTTP error, wrong payload, or connection failure as offline", async () => {
   const { signal } = new AbortController();
-  expect(await probeLmStudio(signal, async () => new Response(null, { status: 401 }))).toBe(false);
-  expect(await probeLmStudio(signal, async () => Response.json({ ok: true }))).toBe(false);
-  expect(await probeLmStudio(signal, async () => { throw new Error("connection refused"); })).toBe(false);
+  for (const spawn of [result("", 22), result('{"ok":true}'), result("", 28)]) {
+    lmStudioSpawnCtx.set(spawn);
+    expect(await pollLmStudioModels(signal)).toBe(false);
+  }
+});
+
+test("each LM Studio poll refreshes context by loaded instance ID and shares it with launches", async () => {
+  const { signal } = new AbortController();
+  const id = "local @ custom";
+  const list = (contextLength: number) => JSON.stringify({
+    models: [{ key: "qwen/model", max_context_length: 1_048_576, loaded_instances: [{ id, config: { context_length: contextLength } }] }],
+  });
+  let contextLength = 8192;
+  let requests = 0;
+  lmStudioSpawnCtx.set(() => {
+    requests++;
+    return result(list(contextLength))();
+  });
+
+  expect(await pollLmStudioModels(signal)).toBe(true);
+  expect(await detectLmStudioContextWindow(id)).toBe(8192);
+  expect(requests).toBe(1);
+
+  contextLength = 509_954;
+  expect(await pollLmStudioModels(signal)).toBe(true);
+  expect(await detectLmStudioContextWindow(id)).toBe(509_954);
+  expect(requests).toBe(2);
+  expect(await detectLmStudioContextWindow("qwen/model")).toBeUndefined();
 });

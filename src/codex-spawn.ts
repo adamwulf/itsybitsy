@@ -31,6 +31,10 @@ import {
 } from "./codex-config";
 import { appendGitignoreEntries, type GitignoreEntryOutcome } from "./worktree-gitignore";
 
+// The kernel wrapper already exempts loopback. Native-mode LM Studio launches
+// need the same exemption even when the operator's shell has a proxy set.
+const LM_STUDIO_LOOPBACK_ENV = '\nNO_PROXY="${no_proxy:-${NO_PROXY:-}}"\nexport NO_PROXY="${NO_PROXY:+$NO_PROXY,}127.0.0.1"\nexport no_proxy="$NO_PROXY"\n';
+
 /**
  * Codex's native protection for one start or resume, shared so both select the
  * same mode. Codex agents run unattended, so `-a never` suppresses native
@@ -114,6 +118,8 @@ export interface BuildCodexStartContentInput {
   pathGrants?: Record<string, "read" | "write" | "deny">;
   /** Model selector prefix, used to select the provider on launch. */
   cli?: CodexBackedCli;
+  /** Model context window in tokens for LM Studio. */
+  contextWindow?: number;
   /** Whether itsybitsy's kernel sandbox wraps this launch. */
   sandboxEnabled: boolean;
   /**
@@ -152,6 +158,7 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
   const nativeProtection = codexNativeProtection(input.sandboxEnabled, input.gitRoots, "launch");
   const { args } = buildCodexLaunchArgs({
     cli: input.cli,
+    contextWindow: input.contextWindow,
     ibBinaryPath: input.ibBinaryPath,
     agentId: input.agentId,
     agentDir: input.agentDir,
@@ -164,7 +171,9 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
   // Shell-quote each codex argv element so the resulting `codex ... ` line is
   // robust against an attacker-controlled model string or path component. The
   // generated config flags alternate `-c` and the payload; quote both.
-  const qModel = shellQuote(input.codexModel);
+  const modelArg = input.cli === "lmstudio"
+    ? shellQuote(`--model=${input.codexModel}`)
+    : `-m ${shellQuote(input.codexModel)}`;
   const qFlagArgs = args.map(shellQuote).join(" ");
   const qAbsPromptFile = shellQuote(input.absPromptFile);
   const qStartMetaJson = shellQuote(input.absMetaJson);
@@ -176,6 +185,7 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
   }
   const nativeProtectionOverrides = nativeProtection.flags;
   const sandboxPreamble = input.sandboxEnabled ? input.sandboxScriptPreamble! : "";
+  const loopbackEnv = !input.sandboxEnabled && input.cli === "lmstudio" ? LM_STUDIO_LOOPBACK_ENV : "";
   const sandboxLaunchPrefix = input.sandboxEnabled ? `${input.sandboxExecPrefix} ` : "";
 
   // The launch line. Per SPEC §3.3:
@@ -190,9 +200,9 @@ unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
 
 AGENT_LOG=${qStartAgentLog}
 STDERR_LOG=${qStartStderrLog}
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [start.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [start.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}${loopbackEnv}
 
-log "Starting codex -m ${input.codexModel}${nativeProtectionOverrides} (codex agent id=${input.agentId})"
+log ${shellQuote(`Starting codex -m ${input.codexModel}${nativeProtectionOverrides} (codex agent id=${input.agentId})`)}
 log "PWD=$(pwd) which_codex=$(which codex 2>&1)"
 
 ${input.cli === "fugu" ? `# Read the Fugu key only at launch time. It stays in the owner-only
@@ -233,9 +243,9 @@ else
     SETSID=none
 fi
 if [[ "$SETSID" == "setsid" ]]; then
-    setsid ${sandboxLaunchPrefix}codex -m ${qModel}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} "$(cat ${qAbsPromptFile})" <&0 2> "$STDERR_LOG" &
+    setsid ${sandboxLaunchPrefix}codex ${modelArg}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} "$(cat ${qAbsPromptFile})" <&0 2> "$STDERR_LOG" &
 else
-    ${sandboxLaunchPrefix}codex -m ${qModel}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} "$(cat ${qAbsPromptFile})" <&0 2> "$STDERR_LOG" &
+    ${sandboxLaunchPrefix}codex ${modelArg}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} "$(cat ${qAbsPromptFile})" <&0 2> "$STDERR_LOG" &
 fi
 CLAUDE_PID=$!
 log "Codex PID: $CLAUDE_PID (setsid=$SETSID)"
@@ -333,6 +343,10 @@ export interface BuildCodexResumeContentInput {
   pathGrants?: Record<string, "read" | "write" | "deny">;
   /** Persisted model selector prefix, used to restore the provider on resume. */
   cli?: CodexBackedCli;
+  /** Exact model ID from metadata, required for LM Studio resume. */
+  codexModel?: string;
+  /** Current LM Studio context window in tokens. */
+  contextWindow?: number;
   /** Whether itsybitsy's kernel sandbox wraps this resume. */
   sandboxEnabled: boolean;
   /**
@@ -352,7 +366,8 @@ export interface BuildCodexResumeContentInput {
  *
  * Differences from start.sh:
  *   - Subcommand form (`codex resume <UUID>`), not the top-level `codex` invocation.
- *   - No `-m <model>` flag — the model is bound to the resumed rollout.
+ *   - LM Studio re-passes its model ID with the provider override. Other
+ *     Codex sessions let Codex pick the resumed model.
  *   - No positional prompt — `codex resume` continues an existing session.
  *   - Re-passes the inline `-c` hook flags and `--dangerously-bypass-hook-trust`
  *     defensively (Q1 in the Phase 7 prompt): we cannot rely on codex
@@ -385,6 +400,7 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
   const nativeProtection = codexNativeProtection(input.sandboxEnabled, input.gitRoots, "resume");
   const { args } = buildCodexLaunchArgs({
     cli: input.cli,
+    contextWindow: input.contextWindow,
     ibBinaryPath: input.ibBinaryPath,
     agentId: input.agentId,
     agentDir: input.agentDir,
@@ -395,6 +411,10 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
   });
 
   const qSessionId = shellQuote(input.codexSessionId);
+  if (input.cli === "lmstudio" && !input.codexModel) {
+    throw new Error("LM Studio resume requires the model ID saved in agent metadata");
+  }
+  const modelOverride = input.cli === "lmstudio" ? ` ${shellQuote(`--model=${input.codexModel}`)}` : "";
   const qFlagArgs = args.map(shellQuote).join(" ");
   const qResumeMetaJson = shellQuote(input.absMetaJson);
   const qResumeExitScript = shellQuote(input.absExitScript);
@@ -405,6 +425,7 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
   }
   const nativeProtectionOverrides = nativeProtection.flags;
   const sandboxPreamble = input.sandboxEnabled ? input.sandboxScriptPreamble! : "";
+  const loopbackEnv = !input.sandboxEnabled && input.cli === "lmstudio" ? LM_STUDIO_LOOPBACK_ENV : "";
   const sandboxLaunchPrefix = input.sandboxEnabled ? `${input.sandboxExecPrefix} ` : "";
 
   return `${runtimeNames.AGENT_LAUNCH_HEADER}
@@ -413,7 +434,7 @@ unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
 
 AGENT_LOG=${qResumeAgentLog}
 STDERR_LOG=${qResumeStderrLog}
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [resume.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [resume.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}${loopbackEnv}
 
 log "Resuming codex resume ${input.codexSessionId} (codex agent id=${input.agentId})"
 log "PWD=$(pwd) which_codex=$(which codex 2>&1)"
@@ -455,9 +476,9 @@ else
     SETSID=none
 fi
 if [[ "$SETSID" == "setsid" ]]; then
-    setsid ${sandboxLaunchPrefix}codex resume ${qSessionId}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} <&0 2> "$STDERR_LOG" &
+    setsid ${sandboxLaunchPrefix}codex resume ${qSessionId}${modelOverride}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} <&0 2> "$STDERR_LOG" &
 else
-    ${sandboxLaunchPrefix}codex resume ${qSessionId}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} <&0 2> "$STDERR_LOG" &
+    ${sandboxLaunchPrefix}codex resume ${qSessionId}${modelOverride}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} <&0 2> "$STDERR_LOG" &
 fi
 CLAUDE_PID=$!
 log "Codex PID: $CLAUDE_PID (setsid=$SETSID)"

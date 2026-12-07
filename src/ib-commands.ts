@@ -98,6 +98,7 @@ import type { AgentType } from "./agent-types";
 import { unionToolsIgnoringPaths } from "./tools-ignoring-paths";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { isCodexBackedCli, metadataCliOrClaude, parseModel, mapEffortForCodex, type AgentCli } from "./agent-cli";
+import { detectLmStudioContextWindow } from "./lmstudio";
 import { claudeProjectDirFor, claudeScratchpadDirFor, agyStateDirFor } from "./hooks/paths-table";
 import {
   buildHooksBlock,
@@ -2069,11 +2070,7 @@ export async function resumeAgent(
           ibBinaryPath: codexIbBinaryPath,
           agentDir,
           codexSessionId,
-          // Re-apply the persisted effort as a `-c model_reasoning_effort` override.
-          // Unlike `-m <model>` (which codex resume drops because the model is
-          // bound to the rollout), `-c` config overrides ARE re-applied on codex
-          // resume via the shared buildCodexLaunchArgs, so effort carries over.
-          // Empty for legacy agents → no override pushed.
+          // Re-apply the launch settings saved in agent metadata.
           codexEffort: resumeEffort ? mapEffortForCodex(resumeEffort) : undefined,
           absMetaJson: join(agentDir, "meta.json"),
           absExitScript,
@@ -2083,6 +2080,8 @@ export async function resumeAgent(
           gitRoots: codexGitRoots.profileGitRoots,
           pathGrants: codexPathGrants,
           cli: resumeCli,
+          codexModel: modelFlagValue,
+          contextWindow: resumeCli === "lmstudio" ? await detectLmStudioContextWindow(modelFlagValue) : undefined,
           sandboxEnabled: frozenConfig.enabled,
           sandboxScriptPreamble: preparedResumeSandbox ? sandboxResumePreamble : undefined,
           sandboxExecPrefix: preparedResumeSandbox ? sandboxResumeLaunchPrefix.trimEnd() : undefined,
@@ -8284,6 +8283,7 @@ echo ""
         // `effort` is validated + always non-empty (default 'xhigh' → 'high').
         codexEffort: mapEffortForCodex(effort),
         cli: agentCli,
+        contextWindow: agentCli === "lmstudio" ? await detectLmStudioContextWindow(modelFlagValue) : undefined,
         absPromptFile,
         absMetaJson: join(agentDir, "meta.json"),
         absExitScript,

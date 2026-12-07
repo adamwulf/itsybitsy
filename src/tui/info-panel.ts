@@ -243,8 +243,8 @@ export class InfoPanelComponent implements Component {
   }
 
   /**
-   * Render the local or remote agent panel from plain fields. Every line is
-   * cut to the panel's width, so a long value cannot break the layout.
+   * Render the local or remote agent panel from plain fields. Each line
+   * fits the panel's width.
    */
   private renderAgentFields(fields: AgentInfoFields, width: number): string[] {
     const lines = [...fields.status];
@@ -253,7 +253,17 @@ export class InfoPanelComponent implements Component {
     // and the repo's registry name it belongs to. A local agent's is its row
     // key; a remote agent's row key keeps the peer's display name instead.
     // The tree shows only the name.
-    lines.push(truncateToWidth(`${DIM}Full id:${RESET} ${fields.fullId}`, width, ""));
+    const fullIdLabel = `${DIM}Full id:${RESET} `;
+    const fullIdRow = `${fullIdLabel}${fields.fullId}`;
+    const idStart = fields.fullId.lastIndexOf("/") + 1;
+    const agentId = fields.fullId.slice(idStart);
+    if (fields.nickname && visibleWidth(fullIdRow) > width && visibleWidth(agentId) <= width) {
+      // Keep the ID visible above the nickname and spend at most one extra row.
+      const prefix = fullIdLabel + fields.fullId.slice(0, idStart);
+      lines.push(truncateToWidth(prefix, width), agentId);
+    } else {
+      lines.push(truncateToWidth(fullIdRow, width, ""));
+    }
     if (fields.nickname) {
       lines.push(truncateToWidth(`${DIM}Nickname:${RESET} ${fields.nickname}`, width, ""));
     }

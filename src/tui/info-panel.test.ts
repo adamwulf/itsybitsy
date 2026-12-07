@@ -352,14 +352,17 @@ describe("InfoPanelComponent", () => {
     expect(lines[fullId + 1]).toBe(`${DIM}Nickname:${RESET} pikachu`);
   });
 
-  test("truncates a long nickname to one line in a narrow panel", () => {
+  test("wraps the full id and truncates a long nickname to one line in a narrow panel", () => {
     const panel = new InfoPanelComponent();
     panel.displayHeight = 12;
-    panel.agent = makeAgent({ id: "agent-12345678" });
+    panel.machineName = "studio";
+    panel.agent = makeAgent({ id: "agent-12345678", repoPath: "/repos/itsybitsy" });
     panel.agent.meta.nickname = "build-parser-for-legacy-formats";
     const lines = panel.render(30).map(stripAnsi);
     const fullId = lines.findIndex((line) => line.startsWith("Full id:"));
-    expect(lines.slice(fullId + 1, fullId + 3)).toEqual(["Nickname: build-parser-for-leg", "Type: manager"]);
+    expect(lines.slice(fullId, fullId + 4)).toEqual([
+      "Full id: studio/itsybitsy/", "agent-12345678", "Nickname: build-parser-for-leg", "Type: manager",
+    ]);
   });
 
   test("omits the Nickname row when no nickname is set", () => {
@@ -883,6 +886,17 @@ describe("agent panel, local and remote", () => {
     // The local panel's lines drawn byte for byte, below the Machine line.
     const drawn = (panel: InfoPanelComponent) => panel.render(60).filter((line) => stripAnsi(line).trim() !== "");
     expect(drawn(remotePanel).slice(1)).toEqual(drawn(localPanel));
+  });
+
+  test("a remote agent's full id keeps the agent ID readable in a narrow panel", () => {
+    const panel = panelFor((p) => {
+      p.remote = remoteRow({ id: "worker-abc", nickname: "abc-nick", repoRegistryName: "itsybitsy" }, { peerName: "Laptop B" });
+    });
+    const rendered = lines(panel, 30);
+    const fullId = rendered.findIndex((line) => line.startsWith("Full id:"));
+    expect(rendered.slice(fullId, fullId + 4)).toEqual([
+      "Full id: laptop-b/itsybitsy/", "worker-abc", "Nickname: abc-nick", "Type: worker",
+    ]);
   });
 
   test("a remote agent's panel draws the Machine line's link word in color and leaves out lines it has no value for", () => {

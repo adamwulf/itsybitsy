@@ -46,15 +46,15 @@ Studio loads it.
 
 Every new LM Studio agent checks `/v1/models` before launch. Start the local
 server on port 1234 with authentication disabled and use the exact model ID from
-that list. Just-in-Time loading makes downloaded models available without
-loading them first.
+that list. Load the model before creating the agent if Just-in-Time loading is
+disabled.
 
 `ib watch` fetches LM Studio's native model list at startup and once a minute.
 The header light is green on a successful response and red when the API is
 unavailable. The poll also refreshes the context windows of loaded models for
-launches in the dashboard. Load the model before opening `ib watch`, or wait
-for the next poll after loading it or changing its context window. A standalone
-`ib` launch or resume queries the native list on demand for the context window.
+launches in the dashboard. If you want Codex to use an updated context window,
+wait for the next poll after changing it. A standalone `ib` launch or resume
+queries the native list on demand for the context window.
 Codex applies the window when opening a session and may cap it at the maximum
 allowed by its model catalog.
 For example, Codex 0.165 caps model IDs missing from its catalog at 272,000 tokens.

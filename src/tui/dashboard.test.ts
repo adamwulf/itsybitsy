@@ -2775,12 +2775,16 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(dashboard.dialog).not.toBeNull();
   });
 
-  test("new-agent form: stays open and displays the error when spawn fails", async () => {
+  test.each([
+    { prompt: "do stuff", attachment: false },
+    { prompt: "read ./input.txt", attachment: true },
+  ])("new-agent form: preserves the draft and displays spawn errors (attachment picker: $attachment)", async ({ prompt, attachment }) => {
     const newAgentTempDir = await mkdtemp(join(tmpdir(), "ib-na-fail-"));
     await mkdir(join(newAgentTempDir, ".itsybitsy"), { recursive: true });
     await Bun.write(join(newAgentTempDir, ".itsybitsy", "repo-id"), "deadbeef\n");
     setUserConfigPath(join(newAgentTempDir, "config.json"));
     await Bun.write(join(newAgentTempDir, "config.json"), JSON.stringify({ model: "claude:sonnet" }));
+    if (attachment) await Bun.write(join(newAgentTempDir, "input.txt"), "fixture");
 
     const tempHome = await mkdtemp(join(tmpdir(), "ib-na-fail-home-"));
     setUserHome(tempHome);
@@ -2816,17 +2820,22 @@ describe("DashboardComponent dialog and action handlers", () => {
     // Tab through name→agentType→prompt, type something, tab to cancel→create, press enter
     dashboard.handleInput("\t"); // name → agentType
     dashboard.handleInput("\t"); // agentType → prompt
-    for (const ch of "do stuff") dashboard.handleInput(ch);
+    for (const ch of prompt) dashboard.handleInput(ch);
     dashboard.handleInput("\t"); // prompt → cancel
     dashboard.handleInput("\t"); // cancel → create
     dashboard.handleInput("\r"); // submit
 
+    if (attachment) {
+      await waitFor(() => dashboard.dialog?.type === "multi-select");
+      expect(assertDialog(dashboard.dialog, "multi-select").items).toEqual(["./input.txt"]);
+      dashboard.handleInput("\r"); // confirm the attachment picker
+    }
     await dashboard.flushPendingActions();
 
     // Dialog must stay open so the user doesn't lose their prompt
     expect(dashboard.dialog).not.toBeNull();
     const d = assertDialog(dashboard.dialog, 'new-agent-form');
-    expect(d.buffer.getText()).toBe("do stuff");
+    expect(d.buffer.getText()).toBe(prompt);
     expect(d.error).toContain("New agent failed");
 
     resetNewAgentSpawnRunner();

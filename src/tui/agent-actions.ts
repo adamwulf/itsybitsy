@@ -1929,10 +1929,14 @@ function showNewAgentFormDialog(ctx: ActionCtx, repo: RepoEntry | null, registry
       if (agentType) opts.type = agentType;
       form.error = undefined;
       ctx.executeAndRefresh(async () => {
+        let showedAttachmentPicker = false;
         await promptAndStageAttachmentsIfNeeded({
           text: prompt,
           baseDir: repo.path,
-          showDialog: (dialog) => ctx.showDialog(dialog),
+          showDialog: (dialog) => {
+            showedAttachmentPicker = true;
+            ctx.showDialog(dialog);
+          },
           closeDialog: () => ctx.closeDialog(),
           setNotice: (text, kind) => ctx.setNotice(text, kind),
           onConfirm: async (processedPrompt) => {
@@ -1950,7 +1954,10 @@ function showNewAgentFormDialog(ctx: ActionCtx, repo: RepoEntry | null, registry
             } else {
               const failure = `New agent failed: ${result.stderr || result.stdout}`;
               if (ctx.dialog === form) form.error = failure;
-              else ctx.setNotice(failure, "error");
+              else if (showedAttachmentPicker && !ctx.dialog) {
+                form.error = failure;
+                ctx.showDialog(form);
+              } else ctx.setNotice(failure, "error");
             }
           },
           onCancel: () => {

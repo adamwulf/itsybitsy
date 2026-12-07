@@ -4549,26 +4549,6 @@ describe("resumeAgent (native)", () => {
     expect(normalised).toBe(expected);
   });
 
-  test("an unavailable LM Studio model prevents resume before rewriting agent files", async () => {
-    const id = "lmstudio-resume-unavailable";
-    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
-    await mkdir(agentDir, { recursive: true });
-    const agent = _makeAgent({ id, repoPath: tempDir, state: "stopped" });
-    agent.meta.model = "lmstudio:qwen/missing-model";
-    agent.meta.codex_session_id = "019e7b21-cb7d-7f23-8674-11036ed141ef";
-    const metaFile = Bun.file(join(agentDir, "meta.json"));
-    const initialMeta = JSON.stringify(agent.meta);
-    await Bun.write(metaFile, initialMeta);
-    lmStudioSpawnCtx.set(() => ({ stdout: Response.json({ data: [] }).body!, exited: Promise.resolve(0) }));
-    const result = await armAndResume(agent).finally(() => lmStudioSpawnCtx.reset());
-
-    expect(result).toMatchObject({ ok: false, exitCode: 1 });
-    expect(result.stderr).toContain('LM Studio model "qwen/missing-model" is unavailable');
-    expect(await metaFile.text()).toBe(initialMeta);
-    expect(await Bun.file(join(agentDir, "resume.sh")).exists()).toBe(false);
-    expect(spawnCalls.some(call => call[0] === "tmux" && call[1] === "new-session")).toBe(false);
-  });
-
   // ── codex resume (SPEC-CODEX-MODEL.md §5.8 + §6 Phase 7) ────────────────────
   test.each(["codex:gpt-5.4-mini", "lmstudio:qwen/qwen4-35b-a3b"])("resumes %s with its saved Codex session and provider", async (model) => {
     const agentDir = join(tempDir, ".itsybitsy", "agents", "agent-codex-ok");
@@ -4591,13 +4571,8 @@ describe("resumeAgent (native)", () => {
         codex_session_id: "019e7b21-cb7d-7f23-8674-11036ed141ef",
       } as any,
     });
-    const id = "qwen/qwen4-35b-a3b";
-    const modelList = mock((command: string[]) => {
-      const body = command.at(-1)?.endsWith("/api/v1/models")
-        ? { models: [{ loaded_instances: [{ id, config: { context_length: 509_954 } }] }] }
-        : { data: [{ id }] };
-      return { stdout: Response.json(body).body!, exited: Promise.resolve(0) };
-    });
+    const models = [{ loaded_instances: [{ id: "qwen/qwen4-35b-a3b", config: { context_length: 509_954 } }] }];
+    const modelList = mock(() => ({ stdout: Response.json({ models }).body!, exited: Promise.resolve(0) }));
     lmStudioSpawnCtx.set(modelList);
     const result = await armAndResume(agent).finally(() => lmStudioSpawnCtx.reset());
 
@@ -4620,7 +4595,7 @@ describe("resumeAgent (native)", () => {
       expect(resumeScript).toContain('base_url="http://127.0.0.1:1234/v1"');
       expect(resumeScript).toContain('wire_api="responses",requires_openai_auth=false');
       expect(resumeScript).not.toContain("SAKANA_API_KEY");
-      expect(modelList).toHaveBeenCalledTimes(2);
+      expect(modelList).toHaveBeenCalledTimes(1);
     } else {
       expect(modelList).not.toHaveBeenCalled();
     }
@@ -8753,7 +8728,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
   });
 
   test.each([
-    { failure: "offline", exitCode: 7, data: [], message: /Make sure the local server is running/ },
+    { failure: "offline", exitCode: 7, data: [], message: /Start its local server on port 1234/ },
     { failure: "unavailable model", exitCode: 0, data: [{ id: "qwen/another-model" }], message: /model "qwen\/missing-model" is unavailable/ },
   ])("LM Studio $failure prevents agent creation", async ({ exitCode, data, message }) => {
     const name = "lmstudio-unavailable";

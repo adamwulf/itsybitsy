@@ -2775,7 +2775,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(dashboard.dialog).not.toBeNull();
   });
 
-  test("new-agent form: stays open and shows notice when spawn fails", async () => {
+  test("new-agent form: stays open and displays the error when spawn fails", async () => {
     const newAgentTempDir = await mkdtemp(join(tmpdir(), "ib-na-fail-"));
     await mkdir(join(newAgentTempDir, ".itsybitsy"), { recursive: true });
     await Bun.write(join(newAgentTempDir, ".itsybitsy", "repo-id"), "deadbeef\n");
@@ -2827,7 +2827,7 @@ describe("DashboardComponent dialog and action handlers", () => {
     expect(dashboard.dialog).not.toBeNull();
     const d = assertDialog(dashboard.dialog, 'new-agent-form');
     expect(d.buffer.getText()).toBe("do stuff");
-    expect(dashboard.notice).toContain("New agent failed");
+    expect(d.error).toContain("New agent failed");
 
     resetNewAgentSpawnRunner();
     lifecycleSpawnCtx.reset();

@@ -3483,7 +3483,7 @@ export function resolveCli(model: string): AgentCli;        // thin wrapper over
 
 **LM Studio.** `lmstudio:<model-id>` uses the Codex worktree, hooks, sandbox, watchdog, and dashboard behavior. It accepts the exact LM Studio ID, including publisher-prefixed IDs such as `openai/gpt-oss-20b` and custom aliases. Spawn and resume pass that ID and select an inline Codex Responses provider at `http://127.0.0.1:1234/v1` with authentication disabled. The server and model are managed in LM Studio. Provider settings travel in the launch arguments, and Codex reports inference errors from the local endpoint. The Codex worktree and coordinator restrictions apply.
 
-Spawn and resume query `GET /v1/models` directly with a two-second timeout before preparing the launch. If the model list is unavailable or the exact ID is absent, the command returns exit code 1 with a message for that failure. LM Studio lists downloaded models when Just-in-Time loading is enabled and loaded models when it is disabled.
+New agent creation queries `GET /v1/models` directly with a two-second timeout before preparing the launch. If the model list is unavailable or the exact ID is absent, the command returns exit code 1 with a message for that failure. LM Studio lists downloaded models when Just-in-Time loading is enabled and loaded models when it is disabled.
 
 `ib watch` fetches `GET /api/v1/models` on the same loopback server at startup and schedules the next fetch one minute after each result. A valid model list, including an empty list, lights the header indicator green. HTTP errors, invalid responses, and timeouts light it red. The direct request times out after two seconds. Quitting the dashboard cancels polling and any in-flight check.
 

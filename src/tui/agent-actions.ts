@@ -1927,6 +1927,7 @@ function showNewAgentFormDialog(ctx: ActionCtx, repo: RepoEntry | null, registry
       const opts: NewAgentOptions = {};
       if (name.trim()) opts.name = name.trim();
       if (agentType) opts.type = agentType;
+      form.error = undefined;
       ctx.executeAndRefresh(async () => {
         await promptAndStageAttachmentsIfNeeded({
           text: prompt,
@@ -1947,7 +1948,9 @@ function showNewAgentFormDialog(ctx: ActionCtx, repo: RepoEntry | null, registry
               ctx.pendingSelectNewestInRepo = repo.path;
               ctx.setNotice(`Created new agent in ${repoDisplayName(repo)}`, "info");
             } else {
-              ctx.setNotice(`New agent failed: ${result.stderr || result.stdout}`, "error");
+              const failure = `New agent failed: ${result.stderr || result.stdout}`;
+              if (ctx.dialog === form) form.error = failure;
+              else ctx.setNotice(failure, "error");
             }
           },
           onCancel: () => {

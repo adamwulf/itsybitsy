@@ -1870,11 +1870,6 @@ export async function resumeAgent(
       return { ok: false, exitCode: 1, stdout: "", stderr: message };
     }
 
-    if (resumeCli === "lmstudio") {
-      const error = await checkLmStudioModel(modelFlagValue);
-      if (error) return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${error}` };
-    }
-
     let preparedResumeSandbox: PreparedSandbox | null = null;
     // Stop leftovers before either mode resumes. This is important when refresh
     // toggles enabled -> disabled for an already-stopped agent whose launcher
@@ -7375,6 +7370,11 @@ async function spawnAgent(
   for (const warning of pathsContainment.warnings) {
     logWarning(`Warning: ${warning}`);
   }
+  if (agentCli === "lmstudio") {
+    const error = await checkLmStudioModel(modelFlagValue);
+    if (error) return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${error}` };
+  }
+
   // 7. Max agents check — coordinators bypass this (SPEC §12.4.3)
   if (!coordinatorMode) {
     const maxAgents = (config.maxAgents?.value as number | undefined) ?? 10;
@@ -7471,11 +7471,6 @@ async function spawnAgent(
     if (nickCollision) {
       return { ok: false, exitCode: 1, stdout: "", stderr: `Error: agent name "${id}" collides with an existing agent nickname (${nickCollision.id})` };
     }
-  }
-
-  if (agentCli === "lmstudio") {
-    const error = await checkLmStudioModel(modelFlagValue);
-    if (error) return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${error}` };
   }
 
   // 10. Allocate lifecycle directories only after the queue identity is valid.

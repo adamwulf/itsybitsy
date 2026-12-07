@@ -57,7 +57,7 @@ export async function checkLmStudioModel(model: string): Promise<string | null> 
   const url = `${LM_STUDIO_BASE_URL}/models`;
   const body = await readModelList(url) as { data?: Array<{ id?: unknown } | null> } | null;
   if (!Array.isArray(body?.data) || body.data.some(entry => typeof entry?.id !== "string")) {
-    return `Could not read the LM Studio model list at ${url}. Make sure the local server is running and accessible.`;
+    return "Could not read the LM Studio model list. Start its local server on port 1234 with authentication disabled.";
   }
   if (!body.data.some(entry => entry?.id === model)) {
     return `LM Studio model ${JSON.stringify(model)} is unavailable. Check its ID in ${url}, or download and load it in LM Studio.`;

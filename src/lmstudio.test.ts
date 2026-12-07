@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { detectLmStudioContextWindow, lmStudioSpawnCtx, pollLmStudioModels } from "./lmstudio";
+import { checkLmStudioModel, detectLmStudioContextWindow, lmStudioSpawnCtx, pollLmStudioModels } from "./lmstudio";
 
 const result = (body: string, exitCode = 0) => () => ({ stdout: new Response(body).body!, exited: Promise.resolve(exitCode) });
 
@@ -41,6 +41,23 @@ test("LM Studio probe treats an HTTP error, wrong payload, or connection failure
     lmStudioSpawnCtx.set(spawn);
     expect(await pollLmStudioModels(signal)).toBe(false);
   }
+});
+
+test("LM Studio launch checks the current advertised IDs independently of loaded context", async () => {
+  const id = "Local @ custom";
+  let available: string[] = [id];
+  lmStudioSpawnCtx.set(command => {
+    if (command.at(-1) === "http://127.0.0.1:1234/api/v1/models") return result('{"models":[]}')();
+    expect(command.at(-1)).toBe("http://127.0.0.1:1234/v1/models");
+    return result(JSON.stringify({ data: available.map(id => ({ id })) }))();
+  });
+
+  expect(await pollLmStudioModels(controller.signal)).toBe(true);
+  expect(await detectLmStudioContextWindow(id)).toBeUndefined();
+  expect(await checkLmStudioModel(id)).toBeNull();
+  expect(await checkLmStudioModel(id.toLowerCase())).toContain("is unavailable");
+  available = [];
+  expect(await checkLmStudioModel(id)).toContain("is unavailable");
 });
 
 test("each LM Studio poll refreshes context by loaded instance ID and shares it with launches", async () => {

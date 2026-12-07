@@ -98,7 +98,7 @@ import type { AgentType } from "./agent-types";
 import { unionToolsIgnoringPaths } from "./tools-ignoring-paths";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { isCodexBackedCli, metadataCliOrClaude, parseModel, mapEffortForCodex, type AgentCli } from "./agent-cli";
-import { detectLmStudioContextWindow } from "./lmstudio";
+import { checkLmStudioModel, detectLmStudioContextWindow } from "./lmstudio";
 import { claudeProjectDirFor, claudeScratchpadDirFor, agyStateDirFor } from "./hooks/paths-table";
 import {
   buildHooksBlock,
@@ -1868,6 +1868,11 @@ export async function resumeAgent(
       const message = `sandbox refused: could not verify sealed record for '${agent.id}': ${err instanceof Error ? err.message : String(err)}`;
       await logAgent(agentDir, message);
       return { ok: false, exitCode: 1, stdout: "", stderr: message };
+    }
+
+    if (resumeCli === "lmstudio") {
+      const error = await checkLmStudioModel(modelFlagValue);
+      if (error) return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${error}` };
     }
 
     let preparedResumeSandbox: PreparedSandbox | null = null;
@@ -7216,10 +7221,6 @@ async function spawnAgent(
         stderr: `codex coordinators not yet implemented (per SPEC D9 stub); the coordinator agent-type file must declare a claude:<model> form. Pending Phase 9 coordinator support.`,
       };
     }
-    // Model availability changes faster than ib releases, and ChatGPT-plan vs
-    // API-key codex accounts can expose different model sets. Validate only
-    // the selector syntax here, then pass the verbatim model half through to
-    // the codex CLI and let codex report any unsupported model.
     const { resolveIbBinaryPath } = await import("./codex-spawn");
     const { isCodexSafeBinaryPath } = await import("./codex-config");
     codexIbBinaryPath = resolveIbBinaryPath();
@@ -7470,6 +7471,11 @@ async function spawnAgent(
     if (nickCollision) {
       return { ok: false, exitCode: 1, stdout: "", stderr: `Error: agent name "${id}" collides with an existing agent nickname (${nickCollision.id})` };
     }
+  }
+
+  if (agentCli === "lmstudio") {
+    const error = await checkLmStudioModel(modelFlagValue);
+    if (error) return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${error}` };
   }
 
   // 10. Allocate lifecycle directories only after the queue identity is valid.

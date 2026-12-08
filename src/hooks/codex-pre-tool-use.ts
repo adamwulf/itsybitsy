@@ -363,7 +363,8 @@ export async function hookCodexPreToolUse(
     } else {
       await logAgent(ctxResolved.agentDir, formatDenialLog(toolName, toolInput, decision.reason));
       const reason = toolName === "request_user_input"
-        ? `${decision.reason}. Use \`ib ask "question"\` to route questions through itsybitsy.`
+        ? `${decision.reason}. If you have an active manager, use \`ib send <manager> "question"\`. ` +
+          'Otherwise, use `ib ask "question"`.'
         : decision.reason;
       write(buildCodexDenyOutput(reason));
     }

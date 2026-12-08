@@ -353,7 +353,11 @@ describe("hookCodexPreToolUse — codex JSON contract (gate (d))", () => {
       cwd: join(agentDir, "repo"),
     });
     expect(parsed.hookSpecificOutput.permissionDecision).toBe("deny");
-    expect(parsed.hookSpecificOutput.permissionDecisionReason).toContain('`ib ask "question"`');
+    expect(parsed.hookSpecificOutput.permissionDecisionReason).toContain('Otherwise, use `ib ask "question"`.');
+    expect(parsed.hookSpecificOutput.permissionDecisionReason).toContain('If you have an active manager, use `ib send <manager> "question"`.');
+    const log = await Bun.file(join(agentDir, "agent.log")).text();
+    expect(log).toContain("Permission denied: request_user_input");
+    expect(log).not.toContain("ib ask");
   });
 
   for (const enabled of [true, false]) {

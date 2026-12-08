@@ -32,11 +32,18 @@ async function writeHook(base: string, body: string) {
   return path;
 }
 
-function launch() {
+function launch(failedTmuxSetting = "") {
   const preamble = worktreeHookPreamble(worktreeHookPaths(repo), repo, worktree, null, "attempt");
-  const script = 'tmux() { :; }\nlog() { echo "$1" >> "$AGENT_LOG"; }\n' + preamble + 'echo cli >> "$AGENT_LOG"';
+  const script = `tmux() {
+    [[ "$5 $6" == "$FAILED_TMUX_SETTING" ]] || return 0
+    printf 'tmux failed to set %s\\n' "$FAILED_TMUX_SETTING" >&2
+    return 1
+}
+log() { echo "$1" >> "$AGENT_LOG"; }
+${preamble}echo cli >> "$AGENT_LOG"`;
   return Bun.spawn(["/bin/bash", "-c", script], {
-    cwd: root, env: { ...process.env, AGENT_LOG: join(root, "agent.log") },
+    cwd: root,
+    env: { ...process.env, AGENT_LOG: join(root, "agent.log"), FAILED_TMUX_SETTING: failedTmuxSetting, LC_ALL: "C" },
   }).exited;
 }
 
@@ -75,6 +82,12 @@ test("a failed worktree setup command writes its stderr to agent.log", async () 
   expect(await launch()).toBe(1);
   expect(await Bun.file(join(root, "agent.log")).text()).toContain(`cd: ${worktree}: No such file or directory`);
   expect(await Bun.file(join(root, "setup-ran")).exists()).toBe(false);
+});
+
+test.each(["remain-on-exit on", "@ib-worktree-setup ready"])("logs a failure to set tmux %s", async (setting) => {
+  await writeHook(home, "true");
+  expect(await launch(setting)).toBe(1);
+  expect(await Bun.file(join(root, "agent.log")).text()).toEndWith(`tmux failed to set ${setting}\n`);
 });
 
 test("a worktree path redirected to the main checkout cannot run setup", async () => {

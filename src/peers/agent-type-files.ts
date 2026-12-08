@@ -2,7 +2,7 @@ import { dlopen, FFIType } from "bun:ffi";
 import { randomUUID } from "node:crypto";
 import { constants, fstatSync, lstatSync, renameSync, unlinkSync } from "node:fs";
 import type { Dirent, Stats } from "node:fs";
-import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { flock, LOCK_EX, LOCK_NB, LOCK_SH } from "../file-lock";
 import { userHome } from "../home";
@@ -90,7 +90,8 @@ async function openIfPresent(path: string, flags: number) {
   }
 }
 
-async function withAgentTypeLock<T>(root: string, lock: number, action: (checkRoot: () => void) => Promise<T>): Promise<T | null> {
+async function withAgentTypeLock<T>(root: string, lock: number,
+  action: (checkRoot: () => void) => Promise<T>): Promise<T | null> {
   // The machine-wide directory has a stable inode even on the first receive,
   // when agent-types itself may not exist.
   const directory = await openIfPresent(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
@@ -183,14 +184,19 @@ async function readMarkdownSet(dir: string): Promise<AgentTypeFile[]> {
 }
 
 async function readPublishFiles(includeSsh: boolean): Promise<AgentTypePublishSnapshot> {
-  const root = join(userHome(), ".itsybitsy");
+  const configuredRoot = join(userHome(), ".itsybitsy");
+  const missing = "Agent type directory is missing. Run ib init-types before publishing.";
+  const root = await realpath(configuredRoot).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(missing);
+    throw error;
+  });
   const snapshot = await withAgentTypeLock(root, LOCK_SH, async checkRoot => {
     const files = await readMarkdownSet(join(root, "agent-types"));
+    const ssh = includeSsh ? readSshDirectorySnapshot(join(root, "ssh"), checkRoot) : null;
     checkRoot();
-    const ssh = includeSsh ? readSshDirectorySnapshot(join(root, "ssh")) : null;
     return { files, ssh };
   });
-  if (!snapshot) throw new Error("Agent type directory is missing. Run ib init-types before publishing.");
+  if (!snapshot) throw new Error(missing);
   return snapshot;
 }
 
@@ -356,10 +362,12 @@ function directoryChange(live: string, staged: string, exists: boolean, install:
 
 async function replacePublishFiles(files: AgentTypeFile[], ssh: SshDirectorySnapshot | null | undefined,
   beforeCommit?: () => Promise<void>): Promise<string> {
-  const root = join(userHome(), ".itsybitsy");
+  const configuredRoot = join(userHome(), ".itsybitsy");
+  await mkdir(configuredRoot, { recursive: true, mode: 0o700 });
+  // A user may symlink their machine-wide state directory into a dotfiles checkout.
+  const root = await realpath(configuredRoot);
   const dir = join(root, "agent-types");
   const sshDir = join(root, "ssh");
-  await mkdir(root, { recursive: true, mode: 0o700 });
   const backup = await withAgentTypeLock(root, LOCK_EX, async checkRoot => {
     const entries = await markdownEntries(dir);
     if (entries) {
@@ -369,11 +377,12 @@ async function replacePublishFiles(files: AgentTypeFile[], ssh: SshDirectorySnap
       }
     }
     const oldDirectory = entries ? await lstat(dir) : undefined;
-    const oldSsh = ssh === undefined ? undefined : readSshDirectoryBackup(sshDir);
+    const oldSsh = ssh === undefined ? undefined : readSshDirectoryBackup(sshDir, checkRoot);
     const stage = await mkdtemp(join(root, ".agent-types-publish-"));
     const previous = join(stage, "previous");
     const next = join(stage, "next");
-    const nextSsh = join(stage, "next-ssh");
+    let nextSsh: string | undefined;
+    let cleanNextSsh = false;
     let unusedBackup: BackupFile | undefined;
     let keepRecoveryStage = false;
     try {
@@ -390,12 +399,29 @@ async function replacePublishFiles(files: AgentTypeFile[], ssh: SshDirectorySnap
       rejectMarkdownSymlink(stagedEntries, "replace");
       const oldNames = stagedEntries.filter(entry => entry.isFile()).map(entry => entry.name).sort();
       const originals = await stageMarkdown(dir, next, previous, oldNames, files);
-      if (oldSsh?.snapshot) await stageSshDirectory(join(previous, "ssh"), oldSsh.snapshot);
-      if (ssh) await stageSshDirectory(nextSsh, ssh);
+      if (oldSsh?.snapshot) {
+        const previousSsh = join(previous, "ssh");
+        await mkdir(previousSsh, { mode: 0o700 });
+        await stageSshDirectory(previousSsh, oldSsh.snapshot);
+      }
+      if (oldSsh?.snapshot || ssh) {
+        // A cross-parent move can require write permission on the directory
+        // being moved. Keep both SSH names in the same parent so mode 0500 works.
+        nextSsh = await mkdtemp(join(root, ".ssh-publish-"));
+        cleanNextSsh = true;
+        if (ssh) {
+          await stageSshDirectory(nextSsh, ssh);
+        } else {
+          // On APFS, renaming a read-only directory over an empty directory can
+          // fail even within one parent. Park a deletion at an unused name.
+          await rmdir(nextSsh);
+          cleanNextSsh = false;
+        }
+      }
       const backup = await saveBackup(root, previous, oldNames.length > 0 || Boolean(oldSsh?.snapshot));
       unusedBackup = backup;
       const typesChange = directoryChange(dir, next, Boolean(oldDirectory), true, "agent types");
-      const sshChange = oldSsh?.snapshot || ssh
+      const sshChange = nextSsh
         ? directoryChange(sshDir, nextSsh, Boolean(oldSsh?.snapshot), Boolean(ssh), "SSH")
         : undefined;
       await beforeCommit?.();
@@ -411,7 +437,10 @@ async function replacePublishFiles(files: AgentTypeFile[], ssh: SshDirectorySnap
       }
       typesChange.apply();
       try {
-        sshChange?.apply();
+        if (sshChange) {
+          sshChange.apply();
+          cleanNextSsh = Boolean(oldSsh?.snapshot);
+        }
       } catch (error) {
         try {
           typesChange.undo();
@@ -428,6 +457,7 @@ async function replacePublishFiles(files: AgentTypeFile[], ssh: SshDirectorySnap
       return backup.path;
     } finally {
       if (unusedBackup) discardBackup(unusedBackup);
+      if (nextSsh && cleanNextSsh) await cleanStage(nextSsh);
       if (!keepRecoveryStage) await cleanStage(stage);
     }
   });

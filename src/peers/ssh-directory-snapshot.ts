@@ -1,8 +1,6 @@
-import { dlopen, FFIType, toArrayBuffer, type Pointer } from "bun:ffi";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, type BigIntStats } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, type BigIntStats } from "node:fs";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { getSystemErrorName } from "node:util";
 
 type SshEntry = { path: string; mode: number } & (
   { kind: "directory" } | { kind: "file"; content: string }
@@ -98,188 +96,130 @@ export function validateSshDirectorySnapshot(snapshot: unknown): asserts snapsho
   }
 }
 
-// Opening children relative to a directory descriptor prevents an ancestor
-// swapped for a symlink during traversal from redirecting a read.
-function loadDirectoryCalls() {
-  const darwin = process.platform === "darwin";
-  if (!darwin && (process.platform !== "linux" || !["arm64", "x64"].includes(process.arch))) {
-    throw new Error("SSH directory snapshots are unsupported on this platform");
-  }
-  const library = darwin ? "/usr/lib/libSystem.B.dylib" : "libc.so.6";
-  const errnoFunction = { args: [], returns: FFIType.ptr } as const;
-  const { symbols } = dlopen(library, {
-    openat: { args: [FFIType.i32, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
-    closedir: { args: [FFIType.ptr], returns: FFIType.i32 },
-  } as const);
-  const errno = darwin
-    ? dlopen(library, { __error: errnoFunction }).symbols.__error()
-    : dlopen(library, { __errno_location: errnoFunction }).symbols.__errno_location();
-  if (!errno) throw new Error("Could not initialize SSH directory snapshots");
-  const fdopendir = { args: [FFIType.i32], returns: FFIType.ptr } as const;
-  const readdir = { args: [FFIType.ptr], returns: FFIType.ptr } as const;
-  const directories = darwin && process.arch === "x64"
-    ? (() => {
-      // Intel macOS exports the 64-bit dirent ABI under these symbol names.
-      const { symbols } = dlopen(library, { "fdopendir$INODE64": fdopendir, "readdir$INODE64": readdir });
-      return { fdopendir: symbols["fdopendir$INODE64"], readdir: symbols["readdir$INODE64"] };
-    })()
-    : dlopen(library, { fdopendir, readdir }).symbols;
-  return {
-    ...symbols,
-    ...directories,
-    errno: new Int32Array(toArrayBuffer(errno, 0, 4)),
-    closeOnExec: darwin ? 0x1000000 : 0x80000,
-    // The 64-bit Darwin dirent has d_namlen before d_type.
-    typeOffset: darwin ? 20 : 18,
-  };
-}
-
-let directoryCalls: ReturnType<typeof loadDirectoryCalls> | undefined;
 const openFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const filenameDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const DT_UNKNOWN = 0;
-const DT_DIR = 4;
-const DT_REG = 8;
 
-function directoryError(path: string, errno: number) {
-  const reason = errno ? `: ${getSystemErrorName(-errno)}` : "";
-  return new Error(`Could not read plain SSH snapshot entry ${JSON.stringify(path)}${reason}`);
-}
-
-function* directoryNames(directory: Pointer, path: string, calls: ReturnType<typeof loadDirectoryCalls>) {
-  for (;;) {
-    calls.errno[0] = 0;
-    const entry = calls.readdir(directory);
-    if (!entry) {
-      if (calls.errno[0]) throw directoryError(path, calls.errno[0]);
-      return;
-    }
-    // d_reclen follows two 8-byte fields and includes the trailing NUL and padding.
-    const recordLength = new Uint16Array(toArrayBuffer(entry, 16, 2))[0]!;
-    if (recordLength <= calls.typeOffset + 1) throw new Error("Invalid SSH directory entry");
-    const typeAndName = new Uint8Array(toArrayBuffer(entry, calls.typeOffset, recordLength - calls.typeOffset));
-    const end = typeAndName.indexOf(0, 1);
-    if (end < 0) throw new Error("Invalid SSH directory entry");
-    const name = filenameDecoder.decode(typeAndName.subarray(1, end));
-    if (name === "." || name === "..") continue;
-    const type = typeAndName[0];
-    if (type !== DT_UNKNOWN && type !== DT_DIR && type !== DT_REG) {
-      throw new Error(`Cannot snapshot non-plain SSH entry ${JSON.stringify(path ? path + "/" + name : name)}`);
-    }
-    yield name;
-  }
-}
-
-function sameStat(a: BigIntStats, b: BigIntStats) {
-  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mode === b.mode &&
+function sameStat(a: BigIntStats, b: BigIntStats | undefined) {
+  return b && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mode === b.mode &&
     a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
 type SshTree = { snapshot: SshDirectorySnapshot; originals: Map<string, BigIntStats> };
 
-function readSshTree(path: string, limits: Limits, previous?: SshTree): SshTree | null {
-  const calls = directoryCalls ??= loadDirectoryCalls();
-  let root: number;
-  try {
-    root = openSync(path, openFlags | constants.O_DIRECTORY);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw new Error("SSH snapshot requires a plain directory", { cause: error });
-  }
+function changedEntry(relative: string) {
+  const entry = relative ? `entry ${JSON.stringify(relative)}` : "directory";
+  return new Error(`SSH ${entry} changed while reading or staging the snapshot`);
+}
+
+function readSshTree(root: string, limits: Limits, checkRoot: () => void, previous?: SshTree): SshTree | null {
+  checkRoot();
+  const rootStat = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+  if (!rootStat) return null;
+  if (!rootStat.isDirectory()) throw new Error("SSH snapshot requires a plain directory");
+  const device = rootStat.dev;
   const originals = new Map<string, BigIntStats>();
   const entries: SshEntry[] = [];
+  const ancestry = new Map<string, BigIntStats>();
   const paths = new Set<string>();
   let total = 0;
-  let device: bigint;
 
-  function checkedStat(fd: number, path: string) {
-    const stat = fstatSync(fd, { bigint: true });
-    const old = previous?.originals.get(path);
-    if (previous && (!old || !sameStat(old, stat))) {
-      throw new Error(`SSH entry ${JSON.stringify(path)} changed while staging the replacement`);
+  function checkAncestry() {
+    checkRoot();
+    for (const [relative, stat] of ancestry) {
+      if (!sameStat(stat, lstatSync(join(root, relative), { bigint: true, throwIfNoEntry: false }))) {
+        throw changedEntry(relative);
+      }
     }
-    originals.set(path, stat);
-    return stat;
   }
 
-  function visit(fd: number, path: string) {
-    let directory: Pointer | null = null;
+  function readFile(path: string, relative: string, stat: BigIntStats) {
+    const size = Number(stat.size);
+    checkSshSize(relative, size, total, limits);
+    const fd = openSync(path, openFlags);
     try {
-      const stat = checkedStat(fd, path);
-      const mode = Number(stat.mode & 0o777n);
-      if (path === "") device = stat.dev;
-      if (stat.dev !== device) throw new Error("SSH snapshots require a directory tree on one filesystem");
-      if (stat.isDirectory()) {
-        if (path) entries.push({ kind: "directory", path, mode });
-        directory = calls.fdopendir(fd);
-        if (!directory) throw directoryError(path, calls.errno[0]!);
-        for (const name of directoryNames(directory, path, calls)) {
-          const childPath = path ? path + "/" + name : name;
-          const key = sshPathKey(childPath);
-          if (paths.has(key)) throw new Error(`Duplicate SSH snapshot path ${JSON.stringify(childPath)}`);
-          if (paths.size >= limits.maxEntries) throw new Error("Too many SSH snapshot entries");
-          paths.add(key);
-          const child = calls.openat(fd, Buffer.from(name + "\0"), openFlags | calls.closeOnExec);
-          if (child === -1) throw directoryError(childPath, calls.errno[0]!);
-          visit(child, childPath);
-        }
-      } else if (stat.isFile()) {
-        if (!previous) {
-          const size = Number(stat.size);
-          checkSshSize(path, size, total, limits);
-          const bytes = Buffer.allocUnsafe(size + 1);
-          let offset = 0;
-          while (offset < bytes.length) {
-            const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
-            if (!count) break;
-            offset += count;
-          }
-          if (offset !== size) throw new Error(`SSH file ${JSON.stringify(path)} changed while reading the snapshot`);
-          entries.push({ kind: "file", path, mode, content: bytes.subarray(0, size).toString("base64") });
-          total += size;
-        }
-      } else {
-        throw new Error(`Cannot snapshot non-plain SSH entry ${JSON.stringify(path)}`);
+      if (!sameStat(stat, fstatSync(fd, { bigint: true }))) throw changedEntry(relative);
+      checkAncestry();
+      const bytes = Buffer.allocUnsafe(size + 1);
+      let offset = 0;
+      while (offset < bytes.length) {
+        const count = readSync(fd, bytes, offset, bytes.length - offset, offset);
+        if (!count) break;
+        offset += count;
       }
-      if (!sameStat(stat, fstatSync(fd, { bigint: true }))) {
-        throw new Error(`SSH entry ${JSON.stringify(path)} changed while reading the snapshot`);
+      if (offset !== size || !sameStat(stat, fstatSync(fd, { bigint: true }))) {
+        throw changedEntry(relative);
       }
-      return mode;
+      checkAncestry();
+      if (!sameStat(stat, lstatSync(path, { bigint: true, throwIfNoEntry: false }))) throw changedEntry(relative);
+      total += size;
+      return bytes.subarray(0, size).toString("base64");
     } finally {
-      if (directory) calls.closedir(directory);
-      else closeSync(fd);
+      closeSync(fd);
     }
   }
 
-  const mode = visit(root, "");
-  if (previous && previous.originals.size !== originals.size) {
-    throw new Error("SSH directory changed while staging the replacement");
+  function visit(path: string, relative: string, stat: BigIntStats) {
+    const old = previous?.originals.get(relative);
+    if (previous && (!old || !sameStat(old, stat))) throw changedEntry(relative);
+    if (stat.dev !== device) throw new Error("SSH snapshots require a directory tree on one filesystem");
+    originals.set(relative, stat);
+    const mode = Number(stat.mode & 0o777n);
+    if (stat.isFile()) {
+      if (!previous) entries.push({ kind: "file", path: relative, mode, content: readFile(path, relative, stat) });
+      return;
+    }
+    if (!stat.isDirectory()) throw new Error(`Cannot snapshot non-plain SSH entry ${JSON.stringify(relative)}`);
+
+    if (relative) entries.push({ kind: "directory", path: relative, mode });
+    ancestry.set(relative, stat);
+    checkAncestry();
+    // Read incrementally to bound oversized directories. Latin-1 preserves the
+    // filename bytes so the UTF-8 decoder can reject invalid names.
+    const directory = opendirSync(path, { encoding: "latin1", bufferSize: 16 });
+    try {
+      checkAncestry();
+      for (let entry = directory.readSync(); entry; entry = directory.readSync()) {
+        const name = filenameDecoder.decode(Buffer.from(entry.name, "latin1"));
+        const childRelative = relative ? relative + "/" + name : name;
+        const key = sshPathKey(childRelative);
+        if (paths.has(key)) throw new Error(`Duplicate SSH snapshot path ${JSON.stringify(childRelative)}`);
+        if (paths.size >= limits.maxEntries) throw new Error("Too many SSH snapshot entries");
+        paths.add(key);
+        checkAncestry();
+        const child = join(path, name);
+        visit(child, childRelative, lstatSync(child, { bigint: true }));
+      }
+      checkAncestry();
+    } finally {
+      directory.closeSync();
+      ancestry.delete(relative);
+    }
   }
+
+  visit(root, "", rootStat);
+  if (previous && previous.originals.size !== originals.size) throw changedEntry("");
   entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-  return { snapshot: { mode, entries }, originals };
+  return { snapshot: { mode: Number(rootStat.mode & 0o777n), entries }, originals };
 }
 
-export function readSshDirectorySnapshot(path: string): SshDirectorySnapshot | null {
-  return readSshTree(path, SSH_DIRECTORY_SNAPSHOT_LIMITS)?.snapshot ?? null;
+export function readSshDirectorySnapshot(path: string, checkRoot: () => void): SshDirectorySnapshot | null {
+  return readSshTree(path, SSH_DIRECTORY_SNAPSHOT_LIMITS, checkRoot)?.snapshot ?? null;
 }
 
-export function readSshDirectoryBackup(path: string) {
-  const previous = readSshTree(path, backupLimits);
+export function readSshDirectoryBackup(path: string, checkRoot: () => void) {
+  const previous = readSshTree(path, backupLimits, checkRoot);
   return {
     snapshot: previous?.snapshot ?? null,
     recheck() {
       const exists = previous
-        ? readSshTree(path, backupLimits, previous) !== null
+        ? readSshTree(path, backupLimits, checkRoot, previous) !== null
         : lstatSync(path, { throwIfNoEntry: false }) !== undefined;
-      if (exists !== Boolean(previous)) {
-        throw new Error("SSH directory changed while staging the replacement");
-      }
+      if (exists !== Boolean(previous)) throw changedEntry("");
     },
   };
 }
 
 export async function stageSshDirectory(path: string, { mode, entries }: SshDirectorySnapshot) {
-  await mkdir(path, { mode: 0o700 });
   const directories = entries.filter(entry => entry.kind === "directory").sort((a, b) => a.path.length - b.path.length);
   for (const entry of directories) await mkdir(join(path, entry.path), { mode: 0o700 });
   for (const entry of entries) {

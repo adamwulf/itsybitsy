@@ -121,6 +121,47 @@ describe("agent type publish snapshot", () => {
     expect(await readdir(backups)).toHaveLength(4);
   });
 
+  test("reads and replaces through a trusted symlinked state root", async () => {
+    const dotfiles = join(home, "dotfiles");
+    await mkdir(dotfiles);
+    await symlink(dotfiles, root);
+    await initPublishFixture();
+    await mkdir(ssh);
+    await writeFile(join(ssh, "config"), "old config");
+    expect((await readAgentTypePublishSnapshot()).ssh?.entries).toEqual([
+      { ...sshFile("config", "old config"), mode: (await stat(join(ssh, "config"))).mode & 0o777 },
+    ]);
+
+    const incoming = { files: [], ssh: { mode: 0o700, entries: [sshFile("config", "replaced")] } };
+    const archive = await replaceAgentTypePublishSnapshot(incoming);
+    expect((await unzip(archive, "-p", "ssh/config")).toString()).toBe("old config");
+    expect(await readAgentTypePublishSnapshot()).toEqual(incoming);
+    expect(await readlink(root)).toBe(dotfiles);
+    expect((await readdir(dotfiles)).sort()).toEqual(["agent-types", "agent-types-backups", "ssh"]);
+  });
+
+  test("installs, replaces and deletes a read-only SSH root without changing the mode in the backup", async () => {
+    await initPublishFixture();
+    const publish = (content: string) => replaceAgentTypePublishSnapshot({
+      files: [], ssh: { mode: 0o500, entries: [sshFile("config", content)] },
+    });
+    await publish("first");
+    expect((await stat(ssh)).mode & 0o777).toBe(0o500);
+    const displaced = await publish("replacement");
+    expect((await stat(ssh)).mode & 0o777).toBe(0o500);
+    expect((await unzip(displaced, "-p", "ssh/config")).toString()).toBe("first");
+    const removed = await replaceAgentTypePublishSnapshot({ files: [], ssh: null });
+    expect((await unzip(removed, "-p", "ssh/config")).toString()).toBe("replacement");
+    expect((await readAgentTypePublishSnapshot()).ssh).toBeNull();
+    const extracted = join(home, "extracted");
+    expect(await Bun.spawn({ cmd: ["/usr/bin/unzip", "-q", removed, "-d", extracted] }).exited).toBe(0);
+    const extractedSsh = join(extracted, "ssh");
+    const removedMode = (await stat(extractedSsh)).mode & 0o777;
+    await chmod(extractedSsh, 0o700);
+    expect(removedMode).toBe(0o500);
+    expect((await readdir(root)).sort()).toEqual(["agent-types", "agent-types-backups"]);
+  });
+
   test("rejects symlinks at the SSH root and within the tree on either side", async () => {
     await initPublishFixture();
     const outside = join(home, "outside");
@@ -210,6 +251,9 @@ describe("agent type publish snapshot", () => {
     await expect(readAgentTypePublishSnapshot()).rejects.toThrow("per-file byte limit");
     await truncate(local, 2 * 1024 * 1024 + 1);
     await expect(replaceAgentTypePublishSnapshot({ files: [], ssh: null })).rejects.toThrow("per-file byte limit");
+    await rm(local);
+    for (let i = 0; i <= maxEntries; i++) await mkdir(join(ssh, `entry-${i}`));
+    await expect(readAgentTypePublishSnapshot()).rejects.toThrow("Too many SSH snapshot entries");
     expect(await readdir(root)).toHaveLength(2);
     expect(await readdir(dir)).toEqual(["old.md"]);
   });
@@ -247,8 +291,8 @@ describe("agent type publish snapshot", () => {
     const oldDir = existing ? await stat(dir) : undefined;
     const incoming = { files: [{ name: "new.md", content: "new" }], ssh: { mode: 0o700, entries: [] } };
     await expect(replaceAgentTypePublishSnapshot(incoming, async () => {
-      const stage = (await readdir(root)).find(name => name.startsWith(".agent-types-publish-"))!;
-      await rm(join(root, stage, "next-ssh"), { recursive: true });
+      const stage = (await readdir(root)).find(name => name.startsWith(".ssh-publish-"))!;
+      await rm(join(root, stage), { recursive: true });
     })).rejects.toThrow("Could not atomically replace the SSH directory");
     if (oldDir) {
       expect(await readdir(dir)).toEqual(["old.md"]);

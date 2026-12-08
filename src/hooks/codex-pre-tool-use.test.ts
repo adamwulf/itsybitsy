@@ -346,6 +346,16 @@ describe("hookCodexPreToolUse — codex JSON contract (gate (d))", () => {
     expect(parsed.hookSpecificOutput.permissionDecisionReason).toContain("Invalid stdin schema");
   });
 
+  test("request_user_input denial directs the agent to ib ask", async () => {
+    const parsed = await runPayload({
+      tool_name: "request_user_input",
+      tool_input: { questions: [] },
+      cwd: join(agentDir, "repo"),
+    });
+    expect(parsed.hookSpecificOutput.permissionDecision).toBe("deny");
+    expect(parsed.hookSpecificOutput.permissionDecisionReason).toContain('`ib ask "question"`');
+  });
+
   for (const enabled of [true, false]) {
     test(`agent-type denies override default tool grants with kernel sandbox ${enabled}`, async () => {
       const metaPath = join(agentDir, "meta.json");

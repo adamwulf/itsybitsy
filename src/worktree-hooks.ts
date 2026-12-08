@@ -6,7 +6,7 @@ import { canonicalizeSandboxPath } from "./sandbox";
 import { shellQuote } from "./validation";
 import { sandboxExecShellPrefix, type SandboxCommandRunner } from "./sandbox-launch";
 import { sandboxDenialExecPrefix } from "./sandbox-log-launch";
-import { readBoundedRegularFile } from "./pinned-directory";
+import { withPinnedRegularFile } from "./pinned-directory";
 
 export function worktreeHookPaths(repoPath: string): string[] {
   // Resolve aliases in the checkout/home path, but never follow a hook symlink
@@ -58,7 +58,7 @@ tmux set-option -p -t "$TMUX_PANE" @ib-worktree-setup ready || exit 1
 /** The immutable pane ID prevents an interrupted launch from observing (or
  * closing) a replacement session that reused the agent's tmux name. */
 export async function waitForWorktreeHooks(
-  hooks: string[], pane: string, runner: SandboxCommandRunner, agentDir: string, attempt: string,
+  hooks: string[], pane: string, runner: SandboxCommandRunner, agentDir: string, attempt: string, logStart: number,
 ): Promise<string | null> {
   if (!hooks.length) return null;
   const log = join(agentDir, "agent.log");
@@ -69,8 +69,20 @@ export async function waitForWorktreeHooks(
     if (result.exitCode !== 0 || foundPane !== pane) {
       // The dashboard may have reaped the dead pane between polls. Its last
       // failure is already in the log; distinguish this attempt from a resume.
-      const tail = await readBoundedRegularFile(log, 8192, true).catch(() => null);
-      const failure = tail && new RegExp(`\\[${attempt} (\\d+) (\\d+)\\]$`, "m").exec(tail.text);
+      const failure = await withPinnedRegularFile(log, async (file, info) => {
+        const end = Number(info.size) - 1;
+        if (end < logStart) return null;
+        const pattern = new RegExp(`\\[${attempt} (\\d+) (\\d+)\\]\\r?\\n`);
+        let overlap = "";
+        for await (const chunk of file.createReadStream({ start: logStart, end, autoClose: false })) {
+          const text = overlap + chunk.toString();
+          const match = pattern.exec(text);
+          if (match) return match;
+          // A UUID, hook index and shell exit status fit within 64 ASCII bytes.
+          overlap = text.slice(-64);
+        }
+        return null;
+      }).catch(() => null);
       if (failure && hooks[Number(failure[1])]) {
         return `Worktree hook failed (exit=${failure[2]}): ${hooks[Number(failure[1])]}. See ${log}`;
       }

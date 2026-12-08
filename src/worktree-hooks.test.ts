@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetUserHome, setUserHome } from "./home";
@@ -63,8 +63,9 @@ test("hook failure preserves diagnostics and exit status and stops the launch", 
     `Running worktree hook: ${path}\nsetup-failed\nWorktree hook failed (exit=23): ${path} [attempt 0 23]\n`,
   );
   const gone = { run: async () => ({ exitCode: 1, stdout: "", stderr: "" }) };
-  expect(await waitForWorktreeHooks([path], "%9", gone, root, "attempt")).toContain("Worktree hook failed (exit=23)");
-  expect(await waitForWorktreeHooks([path], "%9", gone, root, "another-attempt")).toContain("interrupted");
+  await appendFile(join(root, "agent.log"), "delayed sandbox diagnostic\n".repeat(4000));
+  expect(await waitForWorktreeHooks([path], "%9", gone, root, "attempt", 0)).toContain("Worktree hook failed (exit=23)");
+  expect(await waitForWorktreeHooks([path], "%9", gone, root, "another-attempt", 0)).toContain("interrupted");
 });
 
 test("a worktree path redirected to the main checkout cannot run setup", async () => {
@@ -96,7 +97,7 @@ test.skipIf(!Bun.which("tmux"))("the caller observes setup success and failure o
       const result = await runner.run(["tmux", "new-session", "-d", "-P", "-F", "#{pane_id}",
         "-s", `fixture-${status}`, "-c", worktree, "/bin/bash", script]);
       expect(result.exitCode, result.stderr).toBe(0);
-      const error = await waitForWorktreeHooks([hook], result.stdout.trim(), runner, root, "attempt");
+      const error = await waitForWorktreeHooks([hook], result.stdout.trim(), runner, root, "attempt", 0);
       if (status === 0) expect(error).toBeNull();
       else expect(error).toContain(`Worktree hook failed (exit=23): ${hook}`);
     }

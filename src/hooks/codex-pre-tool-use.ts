@@ -362,7 +362,11 @@ export async function hookCodexPreToolUse(
       write(buildCodexAllowOutput(toolInput));
     } else {
       await logAgent(ctxResolved.agentDir, formatDenialLog(toolName, toolInput, decision.reason));
-      write(buildCodexDenyOutput(decision.reason));
+      const reason = toolName === "request_user_input"
+        ? `${decision.reason}. If you have an active manager, use \`ib send <manager> "question"\`. ` +
+          'Otherwise, use `ib ask "question"`.'
+        : decision.reason;
+      write(buildCodexDenyOutput(reason));
     }
   } catch (err) {
     // Last-ditch deny. Never let the process throw — codex would fail open.

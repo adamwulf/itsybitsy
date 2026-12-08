@@ -9702,7 +9702,11 @@ describe("idle render checks", () => {
  * compositeOverlays() itself — the exact step doRender takes between
  * render() and its width check. compositeOverlays is private in the typings.
  */
-function overlayTui(width: number, height: number): { tui: TUI; composite: (lines: string[]) => string[] } {
+function overlayTui(width: number, height: number): {
+  tui: TUI;
+  composite: (lines: string[]) => string[];
+  resize: (columns: number, rows: number) => void;
+} {
   const terminal = {
     start() {}, stop() {}, async drainInput() {}, write() {},
     get columns() { return width; }, get rows() { return height; },
@@ -9713,7 +9717,11 @@ function overlayTui(width: number, height: number): { tui: TUI; composite: (line
   const tui = new TUI(terminal);
   tui.stop();
   const internals = tui as unknown as { compositeOverlays(lines: string[], width: number, height: number): string[] };
-  return { tui, composite: (lines) => internals.compositeOverlays(lines, width, height) };
+  return {
+    tui,
+    composite: (lines) => internals.compositeOverlays(lines, width, height),
+    resize(columns, rows) { width = columns; height = rows; },
+  };
 }
 
 describe("tabs on screen under an overlay", () => {
@@ -10012,9 +10020,14 @@ describe("setup Peers tab", () => {
   });
 
   describe("publish agent types and SSH files", () => {
-    function confirm(dashboard: DashboardComponent) {
+    function openConfirmation(dashboard: DashboardComponent) {
       dashboard.handleInput("\x1b[B");
       dashboard.handleInput("\r");
+    }
+
+    function confirm(dashboard: DashboardComponent) {
+      openConfirmation(dashboard);
+      rendered(dashboard);
     }
 
     test("shows the publish scope, SSH deletion and ZIP backup before sending", () => {
@@ -10087,6 +10100,57 @@ describe("setup Peers tab", () => {
       expect(prompt).toContain("If this machine has no ~/.itsybitsy/ssh/, the peer's SSH directory is deleted.");
       expect(prompt).toContain("y: publish Esc or n: cancel");
       expect(service.publishAgentTypes).not.toHaveBeenCalled();
+    });
+
+    test.each([12, 16])("40x%i shows publish scope, deletion and keys before accepting y", height => {
+      const dashboard = makeDashboard();
+      const service = new FakePeerService();
+      const { tui, composite } = overlayTui(40, height);
+      dashboard.setTui(tui);
+      dashboard.setPeerService(service);
+      dashboard.handleInput("I");
+      openConfirmation(dashboard);
+      dashboard.handleInput("y");
+      expect(service.publishAgentTypes).not.toHaveBeenCalled();
+
+      const screen = stripAnsi(composite(dashboard.render(40)).slice(-height).join("\n"));
+      const prompt = screen.replace(/[│\s]+/g, " ");
+      expect(prompt).toContain("Publish to all paired peers?");
+      expect(prompt).toContain("Mirror ~/.itsybitsy/agent-types/*.md and the entire ~/.itsybitsy/ssh/.");
+      expect(prompt).toContain("With no local SSH directory, each peer's SSH directory is deleted.");
+      expect(prompt).toContain("y: publish Esc or n: cancel");
+      expect(screen).toContain("└" + "─".repeat(38) + "┘");
+      dashboard.handleInput("y");
+      expect(service.publishAgentTypes).toHaveBeenCalledTimes(1);
+    });
+
+    test("shrinking blocks confirmation before redraw and until the prompt fits again", () => {
+      const dashboard = makeDashboard();
+      const service = new FakePeerService();
+      const { tui, composite, resize } = overlayTui(40, 12);
+      dashboard.setTui(tui);
+      dashboard.setPeerService(service);
+      dashboard.handleInput("I");
+      openConfirmation(dashboard);
+      const screen = (rows: number) => stripAnsi(composite(dashboard.render(40)).slice(-rows).join("\n"));
+      expect(screen(12)).toContain("y: publish");
+
+      resize(40, 8);
+      dashboard.handleInput("y");
+      expect(service.publishAgentTypes).not.toHaveBeenCalled();
+      const tooShort = screen(8);
+      expect(tooShort).toContain("Resize to review publish.");
+      expect(tooShort).toContain("Esc or n: cancel");
+      expect(tooShort).not.toContain("y: publish");
+      dashboard.handleInput("Y");
+      expect(service.publishAgentTypes).not.toHaveBeenCalled();
+
+      resize(40, 12);
+      dashboard.handleInput("y");
+      expect(service.publishAgentTypes).not.toHaveBeenCalled();
+      expect(screen(12)).toContain("y: publish");
+      dashboard.handleInput("y");
+      expect(service.publishAgentTypes).toHaveBeenCalledTimes(1);
     });
 
     test("blocks repeat activation while sending, then shows partial success and the offline peer", async () => {

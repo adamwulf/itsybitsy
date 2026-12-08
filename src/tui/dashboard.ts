@@ -91,7 +91,7 @@ import type { SidebarMode, SelectionSource } from "./sidebar";
 import { InfoPanelComponent } from "./info-panel";
 import { listTeams, getTeam } from "../teams";
 import type { Team } from "../teams";
-import type { DialogState } from "./dialog-handler";
+import type { DialogState, DialogViewport } from "./dialog-handler";
 import {
   DIALOG_WIDTH, MULTI_SELECT_WIDTH, dialogTitleMaxWidth,
   handleDialogInput, syncNewAgentMachine, renderTextareaBlock, buildFolderBrowserContent, buildNewAgentFormContent,
@@ -535,13 +535,11 @@ class StatusBarComponent implements Component {
 
 /** Draws the current dialog as a centered bordered box overlay */
 class DialogOverlayComponent implements Component {
-  private getDialog: () => DialogState;
-  private getRepoPaths: () => Set<string>;
-
-  constructor(getDialog: () => DialogState, getRepoPaths: () => Set<string>) {
-    this.getDialog = getDialog;
-    this.getRepoPaths = getRepoPaths;
-  }
+  constructor(
+    private readonly getDialog: () => DialogState,
+    private readonly getRepoPaths: () => Set<string>,
+    private readonly getViewport: () => DialogViewport,
+  ) {}
 
   invalidate(): void {}
 
@@ -681,7 +679,7 @@ class DialogOverlayComponent implements Component {
         return buildScheduledTaskFormContent(dialog, innerWidth);
       }
       case "setup": {
-        return buildSetupContent(dialog, innerWidth);
+        return buildSetupContent(dialog, innerWidth, this.getViewport());
       }
       case "permissions-editor": {
         return buildPermissionsEditorContent(dialog, innerWidth);
@@ -1277,7 +1275,11 @@ export class DashboardComponent implements Component {
       const access = selectedRowAccess(this);
       return (action) => footerShows(this, access, action);
     };
-    this.dialogOverlay = new DialogOverlayComponent(() => this._dialog, () => new Set(this.repos.map((r) => r.path)));
+    this.dialogOverlay = new DialogOverlayComponent(
+      () => this._dialog,
+      () => new Set(this.repos.map((r) => r.path)),
+      () => this.tui?.terminal ?? process.stdout,
+    );
 
     this.coordinatorPane = new TmuxPaneComponent();
     this.systemDashboard = new SystemDashboardComponent();

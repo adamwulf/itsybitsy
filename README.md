@@ -238,7 +238,7 @@ Start `ib watch` from a human terminal outside tmux. Press `I` to open **Peers**
 
 Each receiving peer replaces the top-level Markdown files in `~/.itsybitsy/agent-types/` and mirrors the entire `~/.itsybitsy/ssh/` directory, including executable permissions. Files absent from the publisher's copy are removed. **If the publisher has no `~/.itsybitsy/ssh/`, the receiver deletes its own SSH directory.** An empty SSH directory produces an empty SSH directory on the peer. Before replacing or deleting anything, the receiver saves its previous agent types and any existing SSH directory in a ZIP under `~/.itsybitsy/agent-types-backups/`. Only the publisher is prompted.
 
-Keep private keys in `~/.ssh` outside the published directory. On each machine, set Git's `core.sshCommand` to its local wrapper path and load its identity into `ssh-agent`. See [Git over SSH from sandboxed agents](#git-over-ssh-from-sandboxed-agents).
+Keep private keys in `~/.ssh` outside the published directory. On each machine, set Git's `core.sshCommand` to its local wrapper path and load its identity into `ssh-agent`. If publishing removed the wrapper named by a peer's global `core.sshCommand`, update that setting on the peer before using Git over SSH. See [Git over SSH from sandboxed agents](#git-over-ssh-from-sandboxed-agents).
 
 After confirmation, Esc closes setup while the publish continues. Reopen **Peers** to see the progress or per-peer results. Publish again to reach peers that were offline. If a result is unconfirmed, check that peer before retrying.
 

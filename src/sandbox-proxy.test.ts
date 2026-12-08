@@ -273,16 +273,15 @@ describe("sandbox proxy CONNECT and HTTP behavior", () => {
     }, 25_000);
   }
 
-  test("allowed CONNECT establishes a bidirectional tunnel", async () => {
+  test.each(["HTTP/1.0", "HTTP/1.1"])("%s CONNECT establishes a bidirectional tunnel", async version => {
     const proxy = startSandboxProxyServer(0, ["allowed.example"], "localhost", fakeUpstreamConnect);
     try {
       const output = await proxyExchange(
         proxy.port,
-        "CONNECT allowed.example:443 HTTP/1.1\r\nHost: allowed.example:443\r\n\r\n",
+        `CONNECT allowed.example:443 ${version}\r\n\r\n`,
         "ping",
       );
-      expect(output).toContain("200 Connection Established");
-      expect(output).toContain("echo:ping");
+      expect(output).toBe(`${version} 200 Connection Established\r\n\r\necho:ping`);
     } finally {
       proxy.stop();
     }

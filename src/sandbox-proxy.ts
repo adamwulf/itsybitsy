@@ -269,6 +269,7 @@ export function startSandboxProxyServer(
 
         const method = match[1]!.toUpperCase();
         const target = match[2]!;
+        const httpVersion = match[3]!;
         if (method !== "CONNECT" && target === SANDBOX_PROXY_HEALTH_PATH) {
           socket.end(response(200, "OK", "ok"));
           return;
@@ -301,7 +302,7 @@ export function startSandboxProxyServer(
           host = url.hostname.replace(/^\[|\]$/g, "");
           targetPort = url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80;
           const originTarget = `${url.pathname || "/"}${url.search}`;
-          const forwardedLines = [`${match[1]} ${originTarget} ${match[3]}`];
+          const forwardedLines = [`${match[1]} ${originTarget} ${httpVersion}`];
           for (const line of lines.slice(1)) {
             if (!/^proxy-connection\s*:/i.test(line)) forwardedLines.push(line);
           }
@@ -346,7 +347,8 @@ export function startSandboxProxyServer(
               state.toUpstream.socket = upstream;
               state.toClient.source = upstream;
               if (method === "CONNECT") {
-                enqueueWrite(state.toClient, "HTTP/1.1 200 Connection Established\r\n\r\n");
+                // macOS nc sends HTTP/1.0 and rejects an HTTP/1.1 success line.
+                enqueueWrite(state.toClient, `${httpVersion} 200 Connection Established\r\n\r\n`);
               }
               flushWrites(state.toUpstream);
             },

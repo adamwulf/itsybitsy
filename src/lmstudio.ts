@@ -52,17 +52,22 @@ async function readLoadedContextWindows(signal?: AbortSignal): Promise<Map<strin
   return contextWindows;
 }
 
-/** Check the inference server's current model list, which respects Just-in-Time loading. */
-export async function checkLmStudioModel(model: string): Promise<string | null> {
+/** Select the first preference advertised by the inference server, including Just-in-Time models. */
+export async function resolveLmStudioModel(preferences: string): Promise<{ model: string } | { error: string }> {
   const url = `${LM_STUDIO_BASE_URL}/models`;
   const body = await readModelList(url) as { data?: Array<{ id?: unknown } | null> } | null;
   if (!Array.isArray(body?.data) || body.data.some(entry => typeof entry?.id !== "string")) {
-    return "Could not read the LM Studio model list. Start its local server on port 1234 with authentication disabled.";
+    return { error: "Could not read the LM Studio model list. Start its local server on port 1234 with authentication disabled." };
   }
-  if (!body.data.some(entry => entry?.id === model)) {
-    return `LM Studio model ${JSON.stringify(model)} is unavailable. Check its ID in ${url}, or download and load it in LM Studio.`;
-  }
-  return null;
+  const available = new Set(body.data.map(entry => entry?.id));
+  const choices = preferences.includes(",") ? preferences.split(",").map(id => id.trim()) : [preferences];
+  const model = choices.find(id => available.has(id));
+  if (model !== undefined) return { model };
+
+  const message = choices.length === 1
+    ? `LM Studio model ${JSON.stringify(preferences)} is unavailable.`
+    : `None of the requested LM Studio models are available: ${choices.map(id => JSON.stringify(id)).join(", ")}.`;
+  return { error: `${message} Check the IDs in ${url}, or download and load a requested model in LM Studio.` };
 }
 
 /** Check reachability and refresh the context windows of loaded models. */

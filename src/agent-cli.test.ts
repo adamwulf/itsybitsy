@@ -33,7 +33,7 @@ describe("parseModel", () => {
       expect(isValidModel(model)).toBe(true);
     });
 
-    test.each(["lmstudio:", "lmstudio: ", "lmstudio:vendor\nmodel", "lmstudio:bad\u001b[0m"])(
+    test.each(["lmstudio:", "lmstudio: ", "lmstudio:vendor\nmodel", "lmstudio:bad\u001b[0m", "lmstudio:,a", "lmstudio:a, ,b", "lmstudio:a,"])(
       "rejects an invalid LM Studio model ID (%s)", (model) => {
         expect(() => parseModel(model)).toThrow(/Invalid LM Studio model ID/);
       },

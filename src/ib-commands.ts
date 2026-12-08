@@ -98,7 +98,7 @@ import type { AgentType } from "./agent-types";
 import { unionToolsIgnoringPaths } from "./tools-ignoring-paths";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { isCodexBackedCli, metadataCliOrClaude, parseModel, mapEffortForCodex, type AgentCli } from "./agent-cli";
-import { checkLmStudioModel, detectLmStudioContextWindow } from "./lmstudio";
+import { resolveLmStudioModel, detectLmStudioContextWindow } from "./lmstudio";
 import { claudeProjectDirFor, claudeScratchpadDirFor, agyStateDirFor } from "./hooks/paths-table";
 import {
   buildHooksBlock,
@@ -7163,7 +7163,7 @@ async function spawnAgent(
     };
   }
   const agentCli = parsed.cli;
-  const modelFlagValue = parsed.model;
+  let modelFlagValue = parsed.model;
 
   // Claude is the only CLI whose hook/settings lifecycle supports sharing the
   // main checkout. Codex/Fugu require their worktree `.codex/` gitignore entry
@@ -7371,8 +7371,12 @@ async function spawnAgent(
     logWarning(`Warning: ${warning}`);
   }
   if (agentCli === "lmstudio") {
-    const error = await checkLmStudioModel(modelFlagValue);
-    if (error) return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${error}` };
+    const selection = await resolveLmStudioModel(modelFlagValue);
+    if ("error" in selection) return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${selection.error}` };
+    if (selection.model !== modelFlagValue) {
+      modelFlagValue = selection.model;
+      model = `lmstudio:${modelFlagValue}`;
+    }
   }
 
   // 7. Max agents check — coordinators bypass this (SPEC §12.4.3)

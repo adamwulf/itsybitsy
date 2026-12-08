@@ -27,14 +27,15 @@ exact model ID with the model-list request.
 curl --noproxy 127.0.0.1 http://127.0.0.1:1234/v1/models
 ```
 
-Set the ID in the agent type's frontmatter. A type named `local-worker.md`
-can inherit `worker` and select a local model.
+Set one ID or a comma-separated list of IDs in the agent type's frontmatter,
+with the preferred model first. For example, `local-worker.md` can inherit
+`worker` and use either of two local models.
 
 ```yaml
 ---
 name: local-worker
 inherits: worker
-model: lmstudio:openai/gpt-oss-20b
+model: lmstudio:openai/gpt-oss-20b,qwen/qwen4-35b-a3b
 ---
 ```
 
@@ -44,10 +45,12 @@ the same provider on resume. Use a model that supports tool calling for coding
 tasks. A model loaded Just-in-Time reports its active context window once LM
 Studio loads it.
 
-Every new LM Studio agent checks `/v1/models` before launch. Start the local
-server on port 1234 with authentication disabled and use the exact model ID from
-that list. Load the model before creating the agent if Just-in-Time loading is
-disabled.
+Each new agent uses the first ID in your list that the local server advertises
+in `/v1/models`. IDs are case-sensitive. In this example, a laptop advertising
+both models uses `openai/gpt-oss-20b`. A laptop advertising only the Qwen model
+uses that one. If none match, creation stops and reports the requested IDs.
+Resume uses the ID chosen at creation. When Just-in-Time loading is disabled,
+load a listed model before creating the agent.
 
 `ib watch` fetches LM Studio's native model list at startup and once a minute.
 The header light is green on a successful response and red when the API is

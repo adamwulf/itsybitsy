@@ -323,7 +323,7 @@ export function resolveCli(model: string): AgentCli;
 **Validation order at spawn:**
 1. `isValidModel(input)` — shell-safety syntactic check (widened to allow `:`).
 2. `parseModel(input)` — throws on missing/wrong colon, malformed cli, or unknown cli (D6: hard-reject).
-3. Pass `parseModel(input).model` to the selected CLI as the model ID. `fugu:` selects the Sakana Responses provider. `lmstudio:` selects the unauthenticated loopback Responses provider documented in SPEC.md §18.3 and re-passes its exact ID on resume.
+3. Pass `parseModel(input).model` to the selected CLI as the model ID. For `lmstudio:`, first resolve the comma-separated preferences against the local server in the configured order. Pass the selected ID at spawn and save it for resume. `lmstudio:` selects the unauthenticated loopback Responses provider documented in SPEC.md §18.3. `fugu:` selects the Sakana Responses provider.
 
 **What Phase 0's code becomes:**
 - `CODEX_MODELS`, `CODEX_MODEL_PREFIXES`, boundary-aware prefix matching → **DELETED**. No more inference.

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { checkLmStudioModel, detectLmStudioContextWindow, lmStudioSpawnCtx, pollLmStudioModels } from "./lmstudio";
+import { resolveLmStudioModel, detectLmStudioContextWindow, lmStudioSpawnCtx, pollLmStudioModels } from "./lmstudio";
 
 const result = (body: string, exitCode = 0) => () => ({ stdout: new Response(body).body!, exited: Promise.resolve(exitCode) });
 
@@ -54,10 +54,19 @@ test("LM Studio launch checks the current advertised IDs independently of loaded
 
   expect(await pollLmStudioModels(controller.signal)).toBe(true);
   expect(await detectLmStudioContextWindow(id)).toBeUndefined();
-  expect(await checkLmStudioModel(id)).toBeNull();
-  expect(await checkLmStudioModel(id.toLowerCase())).toContain("is unavailable");
+  expect(await resolveLmStudioModel(id)).toEqual({ model: id });
+  expect(await resolveLmStudioModel(id.toLowerCase())).toEqual({ error: expect.stringContaining("is unavailable") });
   available = [];
-  expect(await checkLmStudioModel(id)).toContain("is unavailable");
+  expect(await resolveLmStudioModel(id)).toEqual({ error: expect.stringContaining("is unavailable") });
+});
+
+test.each([
+  { advertised: ["third", "Local @ custom", "first"], selected: "first" },
+  { advertised: ["third", "Local @ custom", "First"], selected: "Local @ custom" },
+  { advertised: ["third"], selected: "third" },
+])("the same LM Studio preferences select $selected locally", async ({ advertised, selected }) => {
+  lmStudioSpawnCtx.set(result(JSON.stringify({ data: advertised.map(id => ({ id })) })));
+  expect(await resolveLmStudioModel("first, Local @ custom,third")).toEqual({ model: selected });
 });
 
 test("each LM Studio poll refreshes context by loaded instance ID and shares it with launches", async () => {

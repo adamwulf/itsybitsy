@@ -11,14 +11,14 @@
 export function isValidModel(value: string): boolean {
   const colon = value.indexOf(":");
   if (colon >= 0 && value.slice(0, colon).trim().toLowerCase() === "lmstudio") {
-    return isValidLmStudioModelId(value.slice(colon + 1));
+    return isValidLmStudioModelList(value.slice(colon + 1));
   }
   return /^[a-zA-Z0-9._:-]+$/.test(value);
 }
 
-/** LM Studio also accepts user-chosen IDs, so preserve printable aliases. */
-export function isValidLmStudioModelId(value: string): boolean {
-  return value.trim().length > 0 && !/\p{Cc}/u.test(value);
+/** Each comma-delimited choice must be a nonblank, printable LM Studio ID. */
+export function isValidLmStudioModelList(value: string): boolean {
+  return !/\p{Cc}/u.test(value) && value.split(",").every(id => id.trim().length > 0);
 }
 
 /** A context window is a positive, whole number of tokens. */

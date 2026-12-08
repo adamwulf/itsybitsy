@@ -89,7 +89,7 @@ When a new agent is created (`ib new-agent "prompt"`):
 
 12. **Write exit-check.sh**: Interactive script (for manual agent inspection) that checks for uncommitted changes and unpushed commits after the agent session ends.
 
-12a. **Worktree hooks.** On isolated-worktree launches (including resume and rehire), the launcher runs `~/.itsybitsy/hooks/worktree.sh`, then `<main-checkout>/.itsybitsy/hooks/worktree.sh`, when present. Each runs in the new tmux pane under Bash with the worktree root as cwd and output directed to `agent.log`. The CLI, interactive trust-prompt handling and watchdog startup wait for setup. A failed hook returns a launch error and preserves the stopped agent and its log. Shared-checkout launches skip these scripts.
+12a. **Worktree hooks.** On isolated-worktree launches (including resume and rehire), the launcher runs `~/.itsybitsy/hooks/worktree.sh`, then `<main-checkout>/.itsybitsy/hooks/worktree.sh`, when present. Each runs in the new tmux pane under Bash with the worktree root as cwd. The launcher appends the full stdout and stderr of each hook to `agent.log`, along with stderr from worktree-hook setup commands in the pane. The CLI, interactive trust-prompt handling and watchdog startup wait for setup. A failed hook returns a launch error and preserves the stopped agent and its log. Shared-checkout launches skip these scripts.
 Kernel-enabled hooks use the launch proxy and denial collector. Their filesystem writes are restricted to the worktree, a private `TMPDIR`, and `/dev/null`. The CLI retains its normal filesystem permissions.
 
 13. **Start tmux session**: `tmux new-session -d -x 60 -s <session-name> -c <work-path> <start.sh>`

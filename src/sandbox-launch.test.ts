@@ -234,6 +234,40 @@ describe("sandboxProxyScriptPreamble", () => {
     );
   });
 
+  test("package tools inherit the configured sandbox SSH wrapper and explicit SSH settings", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "sandbox ssh "));
+    const wrapper = join(dir, ".itsybitsy", "ssh", "git-ssh");
+    const config = join(dir, ".gitconfig");
+    try {
+      await mkdir(join(dir, ".itsybitsy", "ssh"), { recursive: true });
+      await Bun.write(wrapper, "#!/bin/sh\necho sandbox-wrapper\n");
+      await chmod(wrapper, 0o755);
+      // Run the launch preamble with a stub proxy, then inspect the environment
+      // from a child shell, as a package resolver would.
+      const script = "ib() { :; }\n" +
+        sandboxProxyScriptPreamble({ agentDir: dir, port: 41999, persistPidToMeta: false }) +
+        `/bin/sh -c 'if [ -n "$GIT_SSH_COMMAND" ]; then /bin/sh -c "$GIT_SSH_COMMAND"; else echo "ssh=$GIT_SSH"; fi'`;
+      async function check(extraEnv: Record<string, string> = {}) {
+        const proc = Bun.spawn(["/bin/bash", "-c", script], {
+          cwd: dir,
+          env: { PATH: "/usr/bin:/bin", HOME: dir, GIT_CONFIG_NOSYSTEM: "1", ...extraEnv },
+          stdout: "pipe", stderr: "pipe",
+        });
+        const output = await new Response(proc.stdout).text();
+        expect(await proc.exited).toBe(0);
+        return output.trimEnd().split("\n").at(-1);
+      }
+      await Bun.write(config, `[core]\n\tsshCommand = ${wrapper}\n`);
+      expect(await check()).toBe("sandbox-wrapper");
+      expect(await check({ GIT_SSH_COMMAND: "echo user-command" })).toBe("user-command");
+      expect(await check({ GIT_SSH: "/path/to/user-ssh" })).toBe("ssh=/path/to/user-ssh");
+      await Bun.write(config, "[core]\n\tsshCommand = ssh -i other-key\n");
+      expect(await check()).toBe("ssh=");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("agentId may be omitted when persistPidToMeta is false", () => {
     expect(() => sandboxProxyScriptPreamble({ agentDir: "/x", port: 1, persistPidToMeta: false })).not.toThrow();
   });

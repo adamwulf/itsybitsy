@@ -350,12 +350,17 @@ or resume of an agent with its own worktree, including a rehire.
 The file can stay gitignored. Each script runs in a separate Bash process with the
 agent's worktree root as its working directory. For example, `mkdir -p .cache/build`
 creates a build directory in each worktree. A regular file needs no executable bit.
-With the kernel sandbox enabled, hooks use the agent's filesystem and network policy.
-A symlink's target must already be readable under that policy. With the kernel sandbox
-disabled, Bash runs with the launching user's permissions.
+With the kernel sandbox enabled, hooks use the agent's read and network policy.
+They can write within the worktree and their temporary directory (`$TMPDIR`),
+subject to the agent's normal path restrictions. A symlink's target must already
+be readable under that policy. With the kernel sandbox disabled, Bash runs with
+the launching user's permissions.
 
 The launch waits for both hooks. If either exits nonzero, the command reports the
 failing path and status, leaves the agent stopped, and preserves output in its `agent.log`.
+If a hook failed on the very first launch, fix the hook and start a new agent.
+For a brokered command that times out during setup, check `ib list` and the
+agent log for the eventual result before starting another agent.
 
 ### Claude Code hooks
 

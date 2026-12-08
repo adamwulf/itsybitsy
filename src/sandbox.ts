@@ -1259,6 +1259,12 @@ export function sandboxProfileParameterValues(
   const denyRoots = profileRuntimeDenyRoots(params);
   const table = sandboxPathAccessTable(paths, params);
   const values: Record<string, string> = {};
+  // The normal CLI keeps its authored writes. Setup replaces these with the
+  // worktree and a private scratch directory before invoking the same profile.
+  if (params.worktreeHooks?.length) {
+    values.HOOK_WRITE_ROOT = "/";
+    values.HOOK_TMP_ROOT = "/";
+  }
 
   sortedAllowEntries(table, allowRoots).forEach((entry, index) => {
     if (entry.parameterName) {
@@ -1543,5 +1549,8 @@ export function generateProfile(
   // into an ordinary writable /private/tmp pathname.
   lines.push(denyRule(`file-link ${SEAL_HELPER_RESULT_MATCHER}`, tag));
 
+  if (params.worktreeHooks?.length) {
+    lines.push(denyRule('file-write* file-link (require-all (require-not (subpath (param "HOOK_WRITE_ROOT"))) (require-not (subpath (param "HOOK_TMP_ROOT"))) (require-not (literal "/dev/null")))', tag));
+  }
   return `${lines.join("\n")}\n`;
 }

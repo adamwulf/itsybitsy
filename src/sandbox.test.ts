@@ -554,6 +554,29 @@ describe("sandbox profile emission", () => {
   });
 });
 
+liveTest("LIVE worktree setup can write its worktree and scratch directory while launcher files stay read-only", async () => {
+  const agentDir = await realpath(await mkdtemp(join(tmpdir(), "ib-worktree-policy-")));
+  try {
+    const worktree = join(agentDir, "repo");
+    const scratch = join(agentDir, "tmp");
+    await mkdir(worktree);
+    await mkdir(scratch);
+    const launcher = join(agentDir, "start.sh");
+    await writeFile(launcher, "original");
+    const params = { ...PARAMS, AGENTDIR: agentDir, WORKTREE: worktree, worktreeHooks: [join(agentDir, "hook")] };
+    const profile = generateProfile(config({ rawAllow: ["(allow default)"] }), EMPTY_PATHS, params);
+    const definitions = { ...sandboxProfileParameterValues(EMPTY_PATHS, params),
+      HOOK_WRITE_ROOT: worktree, HOOK_TMP_ROOT: scratch };
+    const args = Object.entries(definitions).flatMap(([key, value]) => ["-D", `${key}=${value}`]);
+    const probe = Bun.spawnSync([SANDBOX_EXEC, "-p", profile, ...args, "/bin/sh", "-c",
+      'touch "$1/ok" && touch "$2/ok" && ! touch "$3" && ! rm "$3"', "probe", worktree, scratch, launcher]);
+    expect(probe.exitCode).toBe(0);
+    expect(await readFile(launcher, "utf8")).toBe("original");
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+  }
+});
+
 liveTest("LIVE macOS profile protects trusted seal-helper results while ordinary tmp stays writable", async () => {
   const uuid = crypto.randomUUID();
   const resultDir = `/private/tmp/${SEAL_HELPER_RESULT_PREFIX}${uuid}`;

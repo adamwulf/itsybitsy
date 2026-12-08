@@ -8472,6 +8472,15 @@ ${qStartExitScript}
     return { ok: false, exitCode: 1, stdout: "", stderr: `Error: could not start tmux server${suffix}` };
   }
 
+  // A long-running hook can outlast the dashboard's creation grace period.
+  // Hold the same lifecycle claim as resume until this spawn owns its session.
+  if (worktreeHooks.length) {
+    const claim = await acquireAgentOperation(agentDir, "restarting");
+    if (!claim.ok) return { ok: false, exitCode: 1, stdout: "", stderr: claim.stderr };
+  }
+  await using hookClaim = worktreeHooks.length ? {
+    [Symbol.asyncDispose]: () => clearAgentOperation(agentDir),
+  } : null;
   try {
     await runWorktreeHooks(worktreeHooks, workPath, agentDir, preparedSandbox, newAgentSpawnCtx);
   } catch (err) {

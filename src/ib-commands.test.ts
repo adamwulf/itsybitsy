@@ -9209,7 +9209,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const runner = sandboxSpawnRunner();
     const failHook = (cmd: string[]) => {
       calls.push(cmd);
-      if (cmd.includes("worktree-hook")) return makeSpawnResult("", 23);
+      if (cmd.at(-1) === canonicalizeSandboxPath(hook)) return makeSpawnResult("", 23);
       if (cmd.includes("has-session")) return makeSpawnResult("", 1);
       return runner(cmd);
     };
@@ -9225,11 +9225,11 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const resumed = await resumeAgent(makeAgent(id, tempDir, "stopped", meta));
     expect(resumed.ok).toBe(false);
     expect(resumed.stderr).toContain("Worktree hook failed (exit=23)");
-    const invocations = calls.filter(cmd => cmd.includes("worktree-hook"));
+    const invocations = calls.filter(cmd => cmd.at(-1) === canonicalizeSandboxPath(hook));
     expect(invocations).toHaveLength(2);
     for (const cmd of invocations) {
-      expect(cmd[0]).toBe("/usr/bin/sandbox-exec");
-      expect(cmd).toContain(join(agentDir, "repo"));
+      expect(cmd[cmd.indexOf("worktree-hook") + 1]).toBe("/usr/bin/sandbox-exec");
+      expect(cmd).toContain(`HOOK_WRITE_ROOT=${canonicalizeSandboxPath(join(agentDir, "repo"))}`);
       expect(cmd).toContain(canonicalizeSandboxPath(hook));
     }
     expect(await Bun.file(sandboxProfilePath(agentDir)).text()).toContain(

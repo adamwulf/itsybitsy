@@ -554,6 +554,57 @@ describe("sandbox profile emission", () => {
   });
 });
 
+liveTest("LIVE worktree setup can write its worktree and scratch directory while launcher files stay read-only", async () => {
+  const agentDir = await realpath(await mkdtemp(join(tmpdir(), "ib-worktree-policy-")));
+  try {
+    const worktree = join(agentDir, "repo");
+    const scratch = join(agentDir, "tmp");
+    await mkdir(worktree);
+    await mkdir(scratch);
+    const launcher = join(agentDir, "start.sh");
+    await writeFile(launcher, "original");
+    const params = { ...PARAMS, AGENTDIR: agentDir, WORKTREE: worktree, worktreeHooks: [join(agentDir, "hook")] };
+    const profile = generateProfile(config({ rawAllow: ["(allow default)"] }), EMPTY_PATHS, params);
+    const definitions = { ...sandboxProfileParameterValues(EMPTY_PATHS, params),
+      HOOK_WRITE_ROOT: worktree, HOOK_TMP_ROOT: scratch };
+    const args = Object.entries(definitions).flatMap(([key, value]) => ["-D", `${key}=${value}`]);
+    const probe = Bun.spawnSync([SANDBOX_EXEC, "-p", profile, ...args, "/bin/sh", "-c",
+      'touch "$1/ok" && touch "$2/ok" && ! touch "$3" && ! rm "$3"', "probe", worktree, scratch, launcher]);
+    expect(probe.exitCode).toBe(0);
+    expect(await readFile(launcher, "utf8")).toBe("original");
+  } finally {
+    await rm(agentDir, { recursive: true, force: true });
+  }
+});
+
+liveTest("LIVE only worktree setup gets the hook read grant and a spawner loses its tmux socket during setup", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "ib-hook-access-")));
+  const socket = join(root, "tmux");
+  const listener = Bun.listen({ unix: socket, socket: { open(s) { s.end(); }, data() {} } });
+  try {
+    const hook = join(root, "worktree.sh");
+    await writeFile(hook, "true");
+    const params = { ...PARAMS, TMUXSOCK: root, canSpawnChildren: true, worktreeHooks: [hook] };
+    const paths = { ...EMPTY_PATHS, allowRead: ["/usr", "/bin", "/System", "/Library", "/private/etc"], allowWrite: ["/dev"] };
+    const policy = config({ rawAllow: ["(allow process*)", "(allow file-read-metadata)", "(allow sysctl-read)",
+      "(allow mach-lookup)", "(allow file-ioctl)", "(allow network-outbound (remote unix-socket))"] });
+    const profile = generateProfile(policy, paths, params);
+    for (const setup of [false, true]) {
+      const definitions = sandboxProfileParameterValues(paths, params);
+      if (setup) definitions.HOOK_WRITE_ROOT = params.WORKTREE;
+      const args = Object.entries(definitions).flatMap(([key, value]) => ["-D", `${key}=${value}`]);
+      const read = Bun.spawnSync([SANDBOX_EXEC, "-p", profile, ...args, "/bin/cat", hook]);
+      expect(read.exitCode === 0).toBe(setup);
+      const connect = Bun.spawn([SANDBOX_EXEC, "-p", profile, ...args, "/usr/bin/nc", "-U", "-w", "1", socket],
+        { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+      expect((await connect.exited) === 0).toBe(!setup);
+    }
+  } finally {
+    listener.stop(true);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 liveTest("LIVE macOS profile protects trusted seal-helper results while ordinary tmp stays writable", async () => {
   const uuid = crypto.randomUUID();
   const resultDir = `/private/tmp/${SEAL_HELPER_RESULT_PREFIX}${uuid}`;

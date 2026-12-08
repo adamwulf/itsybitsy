@@ -9201,6 +9201,43 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     }
   });
 
+  test("spawn and resume report sandboxed setup failure before starting a CLI session", async () => {
+    await writeSandboxType();
+    const hook = join(tempDir, ".itsybitsy", "hooks", "worktree.sh");
+    await Bun.write(hook, "exit 23");
+    const calls: string[][] = [];
+    const runner = sandboxSpawnRunner();
+    const failHook = (cmd: string[]) => {
+      calls.push(cmd);
+      if (cmd.includes("new-session")) return makeSpawnResult("%37", 0);
+      if (cmd.at(-1) === "#{pane_id} #{pane_dead} #{@ib-worktree-setup}") return makeSpawnResult("%37 1 failed 0 23", 0);
+      if (cmd.includes("has-session")) return makeSpawnResult("", 1);
+      return runner(cmd);
+    };
+    setNewAgentSpawnRunner(failHook);
+    setNukeResumeSpawnRunner(failHook);
+    const id = "failed-hook";
+    const agentDir = join(agentsDir, id);
+    const spawned = await callNewAgent("run setup", { name: id, type: "sandboxed" });
+    expect(spawned.ok).toBe(false);
+    expect(spawned.stderr).toContain("Worktree hook failed (exit=23)");
+    const meta = await Bun.file(join(agentDir, "meta.json")).json();
+    expect(meta.state).toBe("stopped");
+    const resumed = await resumeAgent(makeAgent(id, tempDir, "stopped", meta));
+    expect(resumed.ok).toBe(false);
+    expect(resumed.stderr).toContain("Worktree hook failed (exit=23)");
+    for (const name of ["start.sh", "resume.sh"]) {
+      const script = await Bun.file(join(agentDir, name)).text();
+      expect(script).toContain(canonicalizeSandboxPath(hook));
+      expect(script).toContain(`-D 'HOOK_WRITE_ROOT=${canonicalizeSandboxPath(join(agentDir, "repo"))}'`);
+      expect(script).toMatch(/sandbox-log-gate [^\n]*sandbox-exec[^\n]* \/bin\/bash "\$hook"/);
+    }
+    expect(await Bun.file(sandboxProfilePath(agentDir)).text()).toContain(
+      `(allow file-read* (literal "${canonicalizeSandboxPath(hook)}"))`);
+    expect(calls.filter(cmd => cmd.includes("kill-pane") && cmd.at(-1) === "%37")).toHaveLength(2);
+    expect(calls.some(cmd => cmd.includes("send-keys"))).toBe(false);
+  });
+
   test("sandbox resume replays frozen profile, reallocates proxy port, and wraps both branches", async () => {
     await writeSandboxType();
     const ports = [43130, 43131];

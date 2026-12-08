@@ -97,6 +97,8 @@ export interface PathAccessTable extends PathsConfig {
 }
 
 export interface SandboxProfileParams {
+  /** Exact user and main-checkout script names read by worktree launch hooks. */
+  worktreeHooks?: string[];
   AGENTDIR: string;
   WORKTREE: string;
   GITDIR: string;
@@ -1257,6 +1259,12 @@ export function sandboxProfileParameterValues(
   const denyRoots = profileRuntimeDenyRoots(params);
   const table = sandboxPathAccessTable(paths, params);
   const values: Record<string, string> = {};
+  // The normal CLI keeps its authored writes. Setup replaces these with the
+  // worktree and a private scratch directory before invoking the same profile.
+  if (params.worktreeHooks?.length) {
+    values.HOOK_WRITE_ROOT = "/";
+    values.HOOK_TMP_ROOT = "/";
+  }
 
   sortedAllowEntries(table, allowRoots).forEach((entry, index) => {
     if (entry.parameterName) {
@@ -1479,6 +1487,10 @@ export function generateProfile(
     lines.push(entry.op === "write" ? `(allow file-write* ${matcher})` : denyRule(`file-write* ${matcher}`, tag));
   });
 
+  for (const hook of params.worktreeHooks ?? []) {
+    lines.push(`(if (not (string=? (param "HOOK_WRITE_ROOT") "/")) (allow file-read* (literal "${escapeSbplString(hook)}")))`);
+  }
+
   config.rawAllow.forEach((entry, index) => {
     if (!isBalancedSandboxExpression(entry)) {
       throw new Error(`sandbox.rawAllow[${index}] must be a balanced parenthesized s-expression`);
@@ -1537,5 +1549,10 @@ export function generateProfile(
   // into an ordinary writable /private/tmp pathname.
   lines.push(denyRule(`file-link ${SEAL_HELPER_RESULT_MATCHER}`, tag));
 
+  if (params.worktreeHooks?.length) {
+    lines.push(denyRule('file-write* file-link (require-all (require-not (subpath (param "HOOK_WRITE_ROOT"))) (require-not (subpath (param "HOOK_TMP_ROOT"))) (require-not (literal "/dev/null")))', tag));
+    const socket = escapeSbplString(canonicalizeSandboxPath(params.TMUXSOCK));
+    lines.push(`(if (not (string=? (param "HOOK_WRITE_ROOT") "/")) ${denyRule(`network-outbound (remote unix-socket (subpath "${socket}"))`, tag)})`);
+  }
   return `${lines.join("\n")}\n`;
 }

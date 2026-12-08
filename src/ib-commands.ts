@@ -6,6 +6,7 @@ import { ackOwner, coordinatorAckOwner, type AckCaller } from "./ack-ownership";
 import { canonicalRepoPath, sameRepoPath } from "./repo-identity";
 export { getRepoId } from "./repo-id";
 import * as runtimeNames from "./runtime-names";
+import { worktreeHookPaths, worktreeHookPreamble, waitForWorktreeHooks } from "./worktree-hooks";
 /**
  * Async wrappers for ib mutation commands.
  * Git operations target the agent's repo via `git -C <repoPath>` rather than
@@ -1301,6 +1302,7 @@ async function prepareSandbox(
   repoPath: string,
   canSpawnChildren: boolean,
   agentCli: AgentCli,
+  worktreeHooks: string[],
 ): Promise<PreparedSandbox> {
   const platform = sandboxPlatformOverride ?? process.platform;
   const sandboxExecPath = await resolveSandboxExecPath(runner, { platform });
@@ -1327,6 +1329,7 @@ async function prepareSandbox(
     TMUXSOCK: resolveTmuxSocketDir(uid),
     canSpawnChildren,
     HOME: userHome(),
+    worktreeHooks,
   };
   if (agentCli === "claude") {
     params.PROJECTDIR = claudeProjectDirFor(workPath);
@@ -1870,6 +1873,8 @@ export async function resumeAgent(
       return { ok: false, exitCode: 1, stdout: "", stderr: message };
     }
 
+    const worktreeHooks = agent.meta.worktree !== false && workPath === repoDir
+      ? worktreeHookPaths(agent.repoPath) : [];
     let preparedResumeSandbox: PreparedSandbox | null = null;
     // Stop leftovers before either mode resumes. This is important when refresh
     // toggles enabled -> disabled for an already-stopped agent whose launcher
@@ -1896,6 +1901,7 @@ export async function resumeAgent(
           agent.repoPath,
           resumeCanSpawnChildren,
           resumeCli,
+          worktreeHooks,
         );
         await mutateAgentMeta(agentDir, (meta) => {
           meta.sandbox = frozenConfig;
@@ -1946,6 +1952,8 @@ export async function resumeAgent(
         ))} `
       : "";
 
+    const setupAttempt = crypto.randomUUID();
+    const resumeHooks = worktreeHookPreamble(worktreeHooks, agent.repoPath, workPath, preparedResumeSandbox, setupAttempt);
     if (isCodexBackedCli(resumeCli)) {
       // ── Codex resume branch (SPEC §5.8 + §6 Phase 7) ─────────────────────────
       // Read codex's rollout/session id (NOT the claude session_id UUID).
@@ -2084,6 +2092,7 @@ export async function resumeAgent(
           contextWindow: resumeCli === "lmstudio" ? await detectLmStudioContextWindow(modelFlagValue) : undefined,
           sandboxEnabled: frozenConfig.enabled,
           sandboxScriptPreamble: preparedResumeSandbox ? sandboxResumePreamble : undefined,
+          worktreeHooks: resumeHooks,
           sandboxExecPrefix: preparedResumeSandbox ? sandboxResumeLaunchPrefix.trimEnd() : undefined,
         });
       } catch (err) {
@@ -2220,6 +2229,7 @@ export async function resumeAgent(
         absStderrLog: join(agentDir, "claude.stderr.log"),
         sandboxEnabled: frozenConfig.enabled,
         sandboxScriptPreamble: preparedResumeSandbox ? sandboxResumePreamble : undefined,
+        worktreeHooks: resumeHooks,
         sandboxExecPrefix: preparedResumeSandbox ? sandboxResumeLaunchPrefix.trimEnd() : undefined,
       });
       await Bun.write(resumeScript, agyResumeContent);
@@ -2310,7 +2320,7 @@ export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
 
 AGENT_LOG=${qAgentLog}
 STDERR_LOG=${qResumeStderrLog}
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [resume.sh] $1" >> "$AGENT_LOG"; }${sandboxResumePreamble}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [resume.sh] $1" >> "$AGENT_LOG"; }${sandboxResumePreamble}${resumeHooks}
 
 log "Starting claude --resume ${sessionId} ${claudeArgs}"
 log "PWD=$(pwd) which_claude=$(which claude 2>&1)"
@@ -2412,12 +2422,19 @@ ${qAbsExitScript}
     const resumeTmuxWidth = await getTmuxWidthForAgent(
       agent.meta.agentType === REPO_COORDINATOR_TYPE,
     );
+    const setupLogStart = worktreeHooks.length ? Bun.file(join(agentDir, "agent.log")).size : 0;
     const tmuxResult = await nukeResumeSpawnCtx.run([
-      "tmux", "new-session", "-d", "-x", String(resumeTmuxWidth), "-s", tmuxSession, "-c", workPath, shellQuote(resumeScript),
+      "tmux", "new-session", "-d", ...(worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
+      "-x", String(resumeTmuxWidth), "-s", tmuxSession, "-c", workPath, shellQuote(resumeScript),
     ]);
     if (tmuxResult.exitCode !== 0) {
       await logAgent(agentDir, `[resume] tmux new-session failed: exit=${tmuxResult.exitCode} stderr=${tmuxResult.stderr}`);
       return { ok: false, exitCode: 1, stdout: "", stderr: `Could not create tmux session '${tmuxSession}'` };
+    }
+    const setupError = await waitForWorktreeHooks(worktreeHooks, tmuxResult.stdout.trim(), nukeResumeSpawnCtx, agentDir, setupAttempt, setupLogStart);
+    if (setupError) {
+      await logAgent(agentDir, `[resume] ${setupError}`);
+      return { ok: false, exitCode: 1, stdout: "", stderr: setupError };
     }
     await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "history-limit", "50000"]);
     await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "remain-on-exit", "on"]);
@@ -7388,6 +7405,13 @@ async function spawnAgent(
     }
   }
 
+  let worktreeHooks: string[];
+  try {
+    worktreeHooks = useWorktree ? worktreeHookPaths(rootRepoPath) : [];
+  } catch (err) {
+    return { ok: false, exitCode: 1, stdout: "", stderr: `Could not inspect worktree hooks: ${err}` };
+  }
+
   // 8. Generate agent ID
   let id: string;
   if (coordinatorMode) {
@@ -8076,6 +8100,7 @@ async function spawnAgent(
         rootRepoPath,
         spawnCanSpawnChildren,
         agentCli,
+        worktreeHooks,
       );
       initialMetaJson.sandbox_proxy_port = preparedSandbox.proxyPort;
       await writeMetaJsonAtomic(agentDir, initialMetaJson);
@@ -8266,6 +8291,8 @@ echo ""
       ))} `
     : "";
 
+  const setupAttempt = crypto.randomUUID();
+  const startHooks = worktreeHookPreamble(worktreeHooks, rootRepoPath, workPath, preparedSandbox, setupAttempt);
   let startContent: string;
   if (isCodexBackedCli(agentCli)) {
     // Codex spawn branch — the builder owns Codex's native approval/sandbox
@@ -8299,6 +8326,7 @@ echo ""
         pathGrants: codexPathGrants,
         sandboxEnabled: resolvedSandboxConfig.enabled,
         sandboxScriptPreamble: preparedSandbox ? sandboxStartPreamble : undefined,
+        worktreeHooks: startHooks,
         sandboxExecPrefix: preparedSandbox ? sandboxLaunchPrefix.trimEnd() : undefined,
       });
     } catch (err) {
@@ -8334,6 +8362,7 @@ echo ""
       absStderrLog: join(agentDir, "claude.stderr.log"),
       sandboxEnabled: resolvedSandboxConfig.enabled,
       sandboxScriptPreamble: preparedSandbox ? sandboxStartPreamble : undefined,
+      worktreeHooks: startHooks,
       sandboxExecPrefix: preparedSandbox ? sandboxLaunchPrefix.trimEnd() : undefined,
     });
   } else {
@@ -8349,7 +8378,7 @@ export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
 
 AGENT_LOG=${qStartAgentLog}
 STDERR_LOG=${qStartStderrLog}
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [start.sh] $1" >> "$AGENT_LOG"; }${sandboxStartPreamble}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [start.sh] $1" >> "$AGENT_LOG"; }${sandboxStartPreamble}${startHooks}
 
 log "Starting claude --session-id ${sessionUuid} ${claudeArgs}"
 log "PWD=$(pwd) which_claude=$(which claude 2>&1)"
@@ -8459,9 +8488,11 @@ ${qStartExitScript}
   // Bracket-log the tmux session creation so a hang here is identifiable from
   // the agent.log alone (the "starting" line is the last entry on hang).
   await logSpawn(agentDir, spawnerAgentDir, id, `tmux new-session starting: -s ${tmuxSession} -x ${newTmuxWidth}`);
+  const setupLogStart = worktreeHooks.length ? Bun.file(join(agentDir, "agent.log")).size : 0;
   const tmuxResult = await timed("new-agent", "tmux-spawn", () =>
     newAgentSpawnCtx.run([
-      "tmux", "new-session", "-d", "-x", String(newTmuxWidth), "-s", tmuxSession, "-c", workPath, shellQuote(absStartScript),
+      "tmux", "new-session", "-d", ...(worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
+      "-x", String(newTmuxWidth), "-s", tmuxSession, "-c", workPath, shellQuote(absStartScript),
     ])
   );
   await logSpawn(agentDir, spawnerAgentDir, id, `tmux new-session -s ${tmuxSession} -x ${newTmuxWidth} → exit=${tmuxResult.exitCode}${tmuxResult.exitCode !== 0 && tmuxResult.stderr ? ` stderr="${tmuxResult.stderr.trim()}"` : ""}`);
@@ -8471,6 +8502,12 @@ ${qStartExitScript}
     await cleanupOnFailure();
     const suffix = err ? `: ${err}` : "";
     return { ok: false, exitCode: 1, stdout: "", stderr: `Error: could not create tmux session '${tmuxSession}'${suffix}` };
+  }
+  const setupError = await waitForWorktreeHooks(worktreeHooks, tmuxResult.stdout.trim(), newAgentSpawnCtx, agentDir, setupAttempt, setupLogStart);
+  if (setupError) {
+    await writeAgentState(agentDir, "stopped");
+    await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: ${setupError}`);
+    return { ok: false, exitCode: 1, stdout: "", stderr: setupError };
   }
   // The two set-option calls, the pane-died hook, and the has-session verify
   // all depend on the session existing (above), but are independent of each

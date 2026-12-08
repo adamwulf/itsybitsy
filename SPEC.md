@@ -3461,7 +3461,7 @@ cli          := [A-Za-z][A-Za-z0-9-]*          ; alphanumeric+dash, must start w
 model-rest   := <everything after the FIRST ":">  ; greedy to end; preserved verbatim
 ```
 
-Split on the **first** colon. The prefix is trimmed and compared case-insensitively with `KNOWN_CLIS`. The model ID is preserved verbatim and passed to the chosen CLI.
+Split on the **first** colon. The prefix is trimmed and compared case-insensitively with `KNOWN_CLIS`. The model half is preserved verbatim by the parser. LM Studio resolves its preference list at spawn.
 
 **Module surface (`src/agent-cli.ts`):**
 
@@ -3478,13 +3478,13 @@ export function resolveCli(model: string): AgentCli;        // thin wrapper over
 
 1. `isValidModel(input)` — shell-safety syntactic check (regex widened to allow `:`).
 2. `parseModel(input)` — throws on missing/wrong colon, malformed cli, or unknown cli (D6 hard-reject).
-3. Pass `parseModel(input).model` (the model half, e.g. `"opus"`) to the CLI flag; branch the launch on `parseModel(input).cli`.
+3. Branch the launch on `parseModel(input).cli`. Pass the model half (e.g. `"opus"`) to the CLI flag, resolving LM Studio preferences as described below.
 
-`meta.json` stores the **raw qualified value** verbatim (e.g. `"claude:opus"`) — never the parsed pieces. `parseModel(meta.model).cli` is computed on demand wherever the discriminator is needed.
+`meta.json` stores the qualified model (e.g. `"claude:opus"`). For an LM Studio list it stores `lmstudio:<chosen-id>`. `parseModel(meta.model).cli` is computed on demand wherever the discriminator is needed.
 
 **LM Studio.** `lmstudio:<model-id>` uses the Codex worktree, hooks, sandbox, watchdog, and dashboard behavior. It accepts the exact LM Studio ID, including publisher-prefixed IDs such as `openai/gpt-oss-20b` and custom aliases. Spawn and resume pass that ID and select an inline Codex Responses provider at `http://127.0.0.1:1234/v1` with authentication disabled. The server and model are managed in LM Studio. Provider settings travel in the launch arguments, and Codex reports inference errors from the local endpoint. The Codex worktree and coordinator restrictions apply.
 
-New agent creation queries `GET /v1/models` directly with a two-second timeout before preparing the launch. If the model list is unavailable or the exact ID is absent, the command returns exit code 1 with a message for that failure. LM Studio lists downloaded models when Just-in-Time loading is enabled and loaded models when it is disabled.
+An agent type can specify ordered preferences with `model: lmstudio:model1,model2,model3`. Commas separate IDs, spaces around list entries are ignored, and each entry must be nonblank. New agent creation queries `GET /v1/models` once with a two-second timeout and chooses the first configured ID present in the response, matching case exactly. If the list cannot be read or none of the requested IDs are advertised, creation returns exit code 1 before preparing the launch. LM Studio lists downloaded models when Just-in-Time loading is enabled and loaded models when it is disabled.
 
 `ib watch` fetches `GET /api/v1/models` on the same loopback server at startup and schedules the next fetch one minute after each result. A valid model list, including an empty list, lights the header indicator green. HTTP errors, invalid responses, and timeouts light it red. The direct request times out after two seconds. Quitting the dashboard cancels polling and any in-flight check.
 

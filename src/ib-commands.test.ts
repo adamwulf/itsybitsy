@@ -8728,11 +8728,12 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
   });
 
   test.each([
-    { failure: "offline", exitCode: 7, data: [], message: /Start its local server on port 1234/ },
-    { failure: "unavailable model", exitCode: 0, data: [{ id: "qwen/another-model" }], message: /model "qwen\/missing-model" is unavailable/ },
-  ])("LM Studio $failure prevents agent creation", async ({ exitCode, data, message }) => {
+    { failure: "offline", model: "a,b", exitCode: 7, data: [], message: /Start its local server on port 1234/ },
+    { failure: "unavailable model", model: "qwen/missing-model", exitCode: 0, data: [{ id: "qwen/another-model" }], message: /model "qwen\/missing-model" is unavailable/ },
+    { failure: "no matching choice", model: "a,b", exitCode: 0, data: [{ id: "c" }], message: /None of the requested LM Studio models are available: "a", "b"/ },
+  ])("LM Studio $failure prevents agent creation", async ({ model, exitCode, data, message }) => {
     const name = "lmstudio-unavailable";
-    await writeSandboxType(name, { model: "lmstudio:qwen/missing-model" });
+    await writeSandboxType(name, { model: `lmstudio:${model}` });
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     const modelList = mock((_command: string[]) => ({
       stdout: Response.json({ data }).body!,
@@ -8749,7 +8750,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(spawnCalls.some(call => call.includes("worktree") || call.includes("new-session"))).toBe(false);
   });
 
-  test.each(["codex:gpt-5.4-mini", "lmstudio:qwen/qwen4-35b-a3b"])("sandbox-enabled %s agent type spawns Codex inside our wrapper and proxy", async (model) => {
+  test.each(["codex:gpt-5.4-mini", "lmstudio:qwen/qwen4-35b-a3b", "lmstudio:missing,qwen/qwen4-35b-a3b,other"])("sandbox-enabled %s agent type spawns Codex inside our wrapper and proxy", async (model) => {
     // This valid Seatbelt path is deliberately unsafe for inline TOML: an
     // enabled launch must never run the native-profile translator.
     await writeSandboxType("sandbox-codex", { model, allowRead: [join(tempDir, "quoted'path")] });
@@ -8772,9 +8773,10 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(result.ok).toBe(true);
     const agentDir = join(agentsDir, "sandbox-codex");
     const start = await Bun.file(join(agentDir, "start.sh")).text();
-    expect((await Bun.file(join(agentDir, "meta.json")).json()).model).toBe(model);
+    const savedModel = (await Bun.file(join(agentDir, "meta.json")).json()).model;
     if (model.startsWith("lmstudio:")) {
       expect(start).toContain("codex '--model=qwen/qwen4-35b-a3b'");
+      expect(savedModel).toBe(`lmstudio:${id}`);
       expect(start).toContain("'model_context_window=8192'");
       expect(start).toContain('model_provider="itsybitsy_lmstudio"');
       expect(start).toContain('base_url="http://127.0.0.1:1234/v1"');
@@ -8783,6 +8785,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       expect(modelList).toHaveBeenCalledTimes(2);
     } else {
       expect(modelList).not.toHaveBeenCalled();
+      expect(savedModel).toBe(model);
     }
     expect(profileFlagsIn(start)).toEqual([]);
     const profile = await Bun.file(sandboxProfilePath(agentDir)).text();

@@ -1,5 +1,5 @@
 import { resolveSandboxEnabled } from "./sandbox";
-import { isValidLmStudioModelId } from "./validation";
+import { isValidLmStudioModelList } from "./validation";
 
 /**
  * Model → CLI resolution (SPEC-CODEX-MODEL.md §5.1).
@@ -86,8 +86,8 @@ export function parseModel(input: string): ParsedModel {
   if (!KNOWN_CLIS.has(cli as AgentCli)) {
     throw new Error(`Unknown CLI '${cli}' in model '${input}'; known: ${KNOWN_CLI_NAMES}`);
   }
-  if (cli === "lmstudio" && !isValidLmStudioModelId(model)) {
-    throw new Error(`Invalid LM Studio model ID '${model}'; use an ID from LM Studio's /v1/models endpoint`);
+  if (cli === "lmstudio" && !isValidLmStudioModelList(model)) {
+    throw new Error(`Invalid LM Studio model ID list '${model}'; use comma-separated IDs from LM Studio's /v1/models endpoint`);
   }
 
   return { cli: cli as AgentCli, model };

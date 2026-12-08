@@ -1,15 +1,11 @@
 import { statSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { userHome } from "./home";
 import { runtimeDir } from "./runtime-names";
 import { canonicalizeSandboxPath } from "./sandbox";
-import { logAgent } from "./agent-lifecycle";
-import { sandboxDefinitionArgs } from "./sandbox-launch";
-import { startSandboxProxyServer } from "./sandbox-proxy";
-import { withPinnedRegularFile } from "./pinned-directory";
-import type { SpawnContext } from "./types";
+import { shellQuote } from "./validation";
+import { sandboxExecShellPrefix, type SandboxCommandRunner } from "./sandbox-launch";
+import { sandboxDenialExecPrefix } from "./sandbox-log-launch";
 
 export function worktreeHookPaths(repoPath: string): string[] {
   // Resolve aliases in the checkout/home path, but never follow a hook symlink
@@ -19,52 +15,62 @@ export function worktreeHookPaths(repoPath: string): string[] {
     .filter(path => statSync(path, { throwIfNoEntry: false })?.isFile());
 }
 
-interface HookSandbox {
-  sandboxExecPath: string;
-  profilePath: string;
-  parameterValues: Record<string, string>;
-  config: { domains: string[] };
+export function worktreeHookPreamble(hooks: string[], repoPath: string, workPath: string, sandbox: {
+  profilePath: string; parameterValues: Record<string, string>; sandboxExecPath: string;
+} | null): string {
+  if (!hooks.length) return "";
+  const root = join(canonicalizeSandboxPath(repoPath), relative(repoPath, workPath));
+  let prefix = "";
+  if (sandbox) {
+    const { HOOK_TMP_ROOT, ...values } = sandbox.parameterValues;
+    const wrapper = sandboxExecShellPrefix(sandbox.profilePath, { ...values, HOOK_WRITE_ROOT: root }, sandbox.sandboxExecPath);
+    prefix = `TMPDIR="$hook_tmp" ${sandboxDenialExecPrefix(wrapper)} -D "HOOK_TMP_ROOT=$hook_tmp" `;
+  }
+  return `
+# Retain setup failures until the caller has read their status from this pane.
+tmux set-option -w -t "$TMUX_PANE" remain-on-exit on || exit 1
+hook_index=0
+(
+    trap - HUP
+    cd -P -- ${shellQuote(workPath)} && [[ "$PWD" == ${shellQuote(root)} ]] || exit 1
+    ${sandbox ? `hook_tmp=$(mktemp -d "\${TMPDIR:-/tmp}/ib-worktree-hook.XXXXXXXX") || exit 1
+    trap 'rm -rf -- "$hook_tmp"' EXIT
+    hook_tmp=$(cd -P -- "$hook_tmp" && pwd -P) || exit 1` : ""}
+    for hook in ${hooks.map(shellQuote).join(" ")}; do
+        log "Running worktree hook: $hook"
+        ${prefix}/bin/bash "$hook" </dev/null >> "$AGENT_LOG" 2>&1 || {
+            hook_status=$?
+            log "Worktree hook failed (exit=$hook_status): $hook"
+            tmux set-option -p -t "$TMUX_PANE" @ib-worktree-setup "failed $hook_index $hook_status"
+            exit "$hook_status"
+        }
+        hook_index=$((hook_index + 1))
+    done
+) || exit $?
+tmux set-option -p -t "$TMUX_PANE" @ib-worktree-setup ready || exit 1
+`;
 }
 
-export async function runWorktreeHooks(
-  hooks: string[], workPath: string, agentDir: string,
-  sandbox: HookSandbox | null, runner: SpawnContext,
-): Promise<void> {
-  if (!hooks.length) return;
+/** The immutable pane ID prevents an interrupted launch from observing (or
+ * closing) a replacement session that reused the agent's tmux name. */
+export async function waitForWorktreeHooks(
+  hooks: string[], pane: string, runner: SandboxCommandRunner, agentDir: string,
+): Promise<string | null> {
+  if (!hooks.length) return null;
   const log = join(agentDir, "agent.log");
-  const env: NodeJS.ProcessEnv = { ...process.env, IB_AGENT_DIR: agentDir };
-  const prefix: string[] = [];
-  // Setup completes before tmux or its CLI proxy starts. Own a short-lived
-  // proxy here so hooks use the frozen domain policy, even on a failed launch.
-  const scratch = sandbox && await mkdtemp(join(tmpdir(), "ib-worktree-hook-"));
-  let proxy: ReturnType<typeof startSandboxProxyServer> | undefined;
-  try {
-    if (sandbox && scratch) {
-      env.TMPDIR = canonicalizeSandboxPath(scratch);
-      prefix.push(sandbox.sandboxExecPath, "-f", sandbox.profilePath, ...sandboxDefinitionArgs({
-        ...sandbox.parameterValues, HOOK_WRITE_ROOT: canonicalizeSandboxPath(workPath), HOOK_TMP_ROOT: env.TMPDIR,
-      }));
-      proxy = startSandboxProxyServer(0, sandbox.config.domains, "localhost", Bun.connect, {
-        agentLog: log, proxyLog: join(agentDir, "sandbox-proxy.log"),
-      });
-      const url = `http://localhost:${proxy.port}`;
-      Object.assign(env, { http_proxy: url, https_proxy: url, HTTP_PROXY: url, HTTPS_PROXY: url,
-        no_proxy: "localhost,127.0.0.1,::1", NO_PROXY: "localhost,127.0.0.1,::1" });
+  if (!/^%[0-9]+$/.test(pane)) return `Missing tmux pane ID for worktree setup. See ${log}`;
+  for (;;) {
+    const result = await runner.run(["tmux", "display-message", "-p", "-t", pane, "#{pane_id} #{pane_dead} #{@ib-worktree-setup}"]);
+    const [foundPane, dead, state, index, status] = result.stdout.trim().split(" ");
+    if (result.exitCode !== 0 || foundPane !== pane) {
+      return `Worktree setup interrupted before the CLI started. See ${log}`;
     }
-    await withPinnedRegularFile(log, async file => {
-      for (const hook of hooks) {
-        await logAgent(agentDir, `Running worktree hook: ${hook}`);
-        // Redirect to the pinned append-only log before entering Seatbelt.
-        const proc = runner.runner(
-          ["/bin/sh", "-c", 'exec "$@" >&3 2>&1 3>&-', "worktree-hook", ...prefix, "/bin/bash", hook],
-          { cwd: workPath, env, stdout: "pipe", stderr: "pipe", stdio: ["ignore", "pipe", "pipe", file.fd] },
-        );
-        const status = await proc.exited;
-        if (status !== 0) throw new Error(`Worktree hook failed (exit=${status}): ${hook}. See ${log}`);
-      }
-    }, true);
-  } finally {
-    proxy?.stop();
-    if (scratch) await rm(scratch, { recursive: true, force: true });
+    if (state === "ready") return null;
+    if (state === "failed" || dead === "1") {
+      await runner.run(["tmux", "kill-pane", "-t", pane]);
+      return state === "failed" ? `Worktree hook failed (exit=${status}): ${hooks[Number(index)]}. See ${log}`
+        : `Worktree setup stopped before the CLI started. See ${log}`;
+    }
+    await Bun.sleep(250);
   }
 }

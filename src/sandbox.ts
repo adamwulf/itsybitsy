@@ -1488,7 +1488,7 @@ export function generateProfile(
   });
 
   for (const hook of params.worktreeHooks ?? []) {
-    lines.push(`(allow file-read* (literal "${escapeSbplString(hook)}"))`);
+    lines.push(`(if (not (string=? (param "HOOK_WRITE_ROOT") "/")) (allow file-read* (literal "${escapeSbplString(hook)}")))`);
   }
 
   config.rawAllow.forEach((entry, index) => {
@@ -1551,6 +1551,8 @@ export function generateProfile(
 
   if (params.worktreeHooks?.length) {
     lines.push(denyRule('file-write* file-link (require-all (require-not (subpath (param "HOOK_WRITE_ROOT"))) (require-not (subpath (param "HOOK_TMP_ROOT"))) (require-not (literal "/dev/null")))', tag));
+    const socket = escapeSbplString(canonicalizeSandboxPath(params.TMUXSOCK));
+    lines.push(`(if (not (string=? (param "HOOK_WRITE_ROOT") "/")) ${denyRule(`network-outbound (remote unix-socket (subpath "${socket}"))`, tag)})`);
   }
   return `${lines.join("\n")}\n`;
 }

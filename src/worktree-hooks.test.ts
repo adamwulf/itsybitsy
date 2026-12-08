@@ -1,11 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetUserHome, setUserHome } from "./home";
 import { runtimeDir } from "./runtime-names";
-import { worktreeHookPaths, runWorktreeHooks } from "./worktree-hooks";
-import { SpawnContext } from "./types";
+import { worktreeHookPaths, worktreeHookPreamble, waitForWorktreeHooks } from "./worktree-hooks";
+import { shellQuote } from "./validation";
 
 let root: string, home: string, repo: string, worktree: string;
 
@@ -31,6 +31,14 @@ async function writeHook(base: string, body: string) {
   return path;
 }
 
+function launch() {
+  const preamble = worktreeHookPreamble(worktreeHookPaths(repo), repo, worktree, null);
+  const script = 'tmux() { :; }\nlog() { echo "$1" >> "$AGENT_LOG"; }\n' + preamble + 'echo cli >> "$AGENT_LOG"';
+  return Bun.spawn(["/bin/bash", "-c", script], {
+    cwd: root, env: { ...process.env, AGENT_LOG: join(root, "agent.log") },
+  }).exited;
+}
+
 test("optional user and main-checkout hooks run independently in the worktree before the CLI", async () => {
   expect(worktreeHookPaths(repo)).toEqual([]);
   await writeHook(worktree, "exit 93");
@@ -38,19 +46,53 @@ test("optional user and main-checkout hooks run independently in the worktree be
   expect(worktreeHookPaths(repo)).toEqual([userHook]);
   const repoHook = await writeHook(repo, 'echo "repo $PWD"; test -z "$HOOK_LOCAL"');
   expect(worktreeHookPaths(repo)).toEqual([userHook, repoHook]);
-  await runWorktreeHooks(worktreeHookPaths(repo), worktree, root, null, new SpawnContext());
+  expect(await launch()).toBe(0);
   const log = await Bun.file(join(root, "agent.log")).text();
-  expect(log).toContain(`user ${worktree}\n`);
-  expect(log).toContain(`repo ${worktree}\n`);
-  expect(log.indexOf(`user ${worktree}`)).toBeLessThan(log.indexOf(`repo ${worktree}`));
+  expect(log.split("\n")).toEqual([
+    `Running worktree hook: ${userHook}`, `user ${worktree}`,
+    `Running worktree hook: ${repoHook}`, `repo ${worktree}`, "cli", "",
+  ]);
 });
 
 test("hook failure preserves diagnostics and exit status and stops the launch", async () => {
   const path = await writeHook(home, "echo setup-failed >&2; exit 23");
   await writeHook(repo, "echo should-not-run");
-  await expect(runWorktreeHooks(worktreeHookPaths(repo), worktree, root, null, new SpawnContext()))
-    .rejects.toThrow(`Worktree hook failed (exit=23): ${path}`);
-  const log = await Bun.file(join(root, "agent.log")).text();
-  expect(log).toContain("setup-failed");
-  expect(log).not.toContain("should-not-run");
+  expect(await launch()).toBe(23);
+  expect(await Bun.file(join(root, "agent.log")).text()).toBe(
+    `Running worktree hook: ${path}\nsetup-failed\nWorktree hook failed (exit=23): ${path}\n`,
+  );
+});
+
+test("a worktree path redirected to the main checkout cannot run setup", async () => {
+  await rm(worktree, { recursive: true });
+  await symlink(repo, worktree);
+  await writeHook(home, "touch setup-ran");
+  expect(await launch()).toBe(1);
+  expect(await Bun.file(join(repo, "setup-ran")).exists()).toBe(false);
+});
+
+test.skipIf(!Bun.which("tmux"))("the caller observes setup success and failure on an isolated tmux server", async () => {
+  const socket = join(root, "s");
+  const runner = {
+    async run(cmd: string[]) {
+      const proc = Bun.spawnSync(["tmux", "-S", socket, "-f", "/dev/null", ...cmd.slice(1)]);
+      return { exitCode: proc.exitCode, stdout: proc.stdout.toString(), stderr: proc.stderr.toString() };
+    },
+  };
+  try {
+    for (const status of [0, 23]) {
+      const hook = await writeHook(home, `exit ${status}`);
+      const setup = worktreeHookPreamble([hook], repo, worktree, null);
+      const script = join(root, "start.sh");
+      await Bun.write(script, `AGENT_LOG=${shellQuote(join(root, "agent.log"))}\nlog() { echo "$1" >> "$AGENT_LOG"; }\n${setup}\n`);
+      const result = await runner.run(["tmux", "new-session", "-d", "-P", "-F", "#{pane_id}",
+        "-s", `fixture-${status}`, "-c", worktree, "/bin/bash", script]);
+      expect(result.exitCode, result.stderr).toBe(0);
+      const error = await waitForWorktreeHooks([hook], result.stdout.trim(), runner, root);
+      if (status === 0) expect(error).toBeNull();
+      else expect(error).toContain(`Worktree hook failed (exit=23): ${hook}`);
+    }
+  } finally {
+    await runner.run(["tmux", "kill-server"]);
+  }
 });

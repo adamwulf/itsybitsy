@@ -1335,7 +1335,7 @@ describe("handleHelp", () => {
       header("App"),
       row("?", "help"),
       row("h", "setup (Hooks, Config, Peers, Scheduled)"),
-      row("I", "setup: Peers tab (id and pairing)"),
+      row("I", "setup: Peers tab (pair and publish)"),
       row("Ctrl-C", "quit"),
       "",
       "\x1b[2mPress any key to dismiss\x1b[0m",

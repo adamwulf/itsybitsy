@@ -10007,39 +10007,42 @@ describe("setup Peers tab", () => {
     const inputRow = rows.findIndex(row => row.includes("> █"));
     expect(inputRow).toBeGreaterThanOrEqual(0);
     expect(rows[inputRow + 1]).toMatch(/^│ +│$/);
-    expect(rows[inputRow + 2]).toContain("[ Publish agent types ]");
+    expect(rows[inputRow + 2]).toContain("[ Publish agent types and SSH files ]");
     expect(out).toContain("Enter: pair    Esc: close");
   });
 
-  describe("publish agent types", () => {
+  describe("publish agent types and SSH files", () => {
     function confirm(dashboard: DashboardComponent) {
       dashboard.handleInput("\x1b[B");
       dashboard.handleInput("\r");
     }
 
-    test("focuses the button below the draft and shows replacement and ZIP backup before sending", () => {
+    test("shows the publish scope, SSH deletion and ZIP backup before sending", () => {
       const { dashboard, service } = open();
       service.set({ peers: [{ id: OTHER, name: "Laptop", pairedAt: "x" }] });
       dashboard.handleInput("abc12");
       dashboard.handleInput("j");
-      expect(rendered(dashboard).find(row => row.includes("Publish agent types"))).toContain(`${GREEN}[ Publish agent types ]`);
+      expect(rendered(dashboard).find(row => row.includes("Publish agent types"))).toContain(`${GREEN}[ Publish agent types and SSH files ]`);
+      expect(text(dashboard)).toContain("Enter/Space: review publish");
       expect(text(dashboard)).toContain("> abc12 ");
       expect(text(dashboard)).not.toContain("█");
 
       dashboard.handleInput(" ");
       const prompt = text(dashboard).replace(/[│\s]+/g, " ");
-      expect(prompt).toContain("Publish agent types to all paired peers?");
-      expect(prompt).toContain("replaces the user-wide agent types on each receiving peer");
-      expect(prompt).toContain("removes Markdown files absent from the copy");
-      expect(prompt).toContain("ZIP backup");
+      expect(prompt).toContain("Publish agent types and SSH files to all paired peers?");
+      expect(prompt).toContain("mirrors this machine's top-level Markdown files in ~/.itsybitsy/agent-types/ and its entire ~/.itsybitsy/ssh/ directory");
+      expect(prompt).toContain("Files absent from the copy are removed.");
+      expect(prompt).toContain("If this machine has no ~/.itsybitsy/ssh/, the peer's SSH directory is deleted.");
+      expect(prompt).toContain("ZIP backup of its existing agent types and SSH files");
       expect(prompt).toContain("~/.itsybitsy/agent-types-backups/");
+      expect(prompt).toContain("y: publish Esc or n: cancel");
       // Repeating activation or trying to switch tabs leaves the confirmation open.
       for (const key of ["\r", " ", "\t", "\x1b[Z", "4"]) dashboard.handleInput(key);
-      expect(text(dashboard)).toContain("Publish agent types to all paired peers?");
+      expect(text(dashboard)).toContain("Publish agent types and SSH files to all paired peers?");
       for (const chunk of ["\x1b[200~", "y", "\x1b[201~"]) dashboard.handleInput(chunk);
       expect(service.publishAgentTypes).not.toHaveBeenCalled();
       dashboard.handleInput("\x1b");
-      expect(text(dashboard)).toContain("[ Publish agent types ]");
+      expect(text(dashboard)).toContain("[ Publish agent types and SSH files ]");
       dashboard.handleInput("k");
       expect(text(dashboard)).toContain("> abc12█");
       dashboard.handleInput("k");
@@ -10053,7 +10056,7 @@ describe("setup Peers tab", () => {
     test("checks caller denial on activation and again before confirming", () => {
       const { dashboard, service } = open();
       const denial = "Remote starts are disabled inside tmux";
-      const message = "Publishing agent types is disabled while ib watch runs inside tmux.";
+      const message = "Restart ib watch from a terminal outside tmux.";
       const read = () => text(dashboard).replace(/[│\s]+/g, " ");
       service.remoteStartDenial = denial;
       confirm(dashboard);
@@ -10069,19 +10072,36 @@ describe("setup Peers tab", () => {
       expect(service.publishAgentTypes).not.toHaveBeenCalled();
     });
 
+    test("a 24-row terminal shows the publish scope, deletion warning and confirm key together", () => {
+      const dashboard = makeDashboard();
+      const service = new FakePeerService();
+      const { tui, composite } = overlayTui(140, 24);
+      dashboard.setTui(tui);
+      dashboard.setPeerService(service);
+      dashboard.handleInput("I");
+      confirm(dashboard);
+
+      const screen = stripAnsi(composite(dashboard.render(140)).slice(-24).join("\n"));
+      const prompt = screen.replace(/[│\s]+/g, " ");
+      expect(prompt).toContain("Publish agent types and SSH files to all paired peers?");
+      expect(prompt).toContain("If this machine has no ~/.itsybitsy/ssh/, the peer's SSH directory is deleted.");
+      expect(prompt).toContain("y: publish Esc or n: cancel");
+      expect(service.publishAgentTypes).not.toHaveBeenCalled();
+    });
+
     test("blocks repeat activation while sending, then shows partial success and the offline peer", async () => {
       const { dashboard, service } = open();
       const { promise, resolve } = Promise.withResolvers<Awaited<ReturnType<PeersDialogService["publishAgentTypes"]>>>();
       service.publishAgentTypes.mockReturnValue(promise);
       confirm(dashboard);
       dashboard.handleInput("y");
-      expect(text(dashboard)).toContain("Publishing agent types…");
+      expect(text(dashboard)).toContain("Publishing agent types and SSH files…");
       for (const key of ["y", "\r", " "]) dashboard.handleInput(key);
       expect(peersTab(dashboard)).toBeDefined();
       expect(service.publishAgentTypes).toHaveBeenCalledTimes(1);
       expect(service.calls).toEqual(["open"]);
       resolve([{ name: "Laptop", error: null }, { name: "Studio", error: "Peer is offline" }]);
-      await waitFor(() => text(dashboard).includes("Published agent types to 1 of 2 paired peers. 1 failed."));
+      await waitFor(() => text(dashboard).includes("Published agent types and SSH files to 1 of 2 paired peers. 1 failed."));
       expect(rendered(dashboard).some(row => row.includes(`${GREEN}Laptop: Published`))).toBe(true);
       expect(rendered(dashboard).some(row => row.includes(`${RED}Studio: Peer is offline`))).toBe(true);
       dashboard.handleInput("\r");
@@ -10109,7 +10129,7 @@ describe("setup Peers tab", () => {
       }
 
       expect(text(dashboard)).toContain("Esc: close setup");
-      switchAwayAndBack("Publishing agent types…");
+      switchAwayAndBack("Publishing agent types and SSH files…");
       dashboard.handleInput("\x1b");
       expect(dashboard.dialog).toBeNull();
       expect(service.calls.at(-1)).toBe("close");
@@ -10129,7 +10149,7 @@ describe("setup Peers tab", () => {
       confirm(dashboard);
       dashboard.handleInput("y");
       service.setSession("responder", { stage: "code-shown", code: "ABCD1234", expiresAt: 0 });
-      expect(text(dashboard)).toContain("Publishing agent types…");
+      expect(text(dashboard)).toContain("Publishing agent types and SSH files…");
       resolve([{ name: "Laptop", error: null }]);
       await promise;
       expect(text(dashboard)).toContain("Code: ABCD-1234");
@@ -10140,7 +10160,7 @@ describe("setup Peers tab", () => {
       expect(assertDialog(dashboard.dialog, "setup").tab).toBe(0);
       service.set({ session: null });
       dashboard.handleInput("3");
-      expect(text(dashboard)).toContain("Published agent types to 1 paired peer.");
+      expect(text(dashboard)).toContain("Published agent types and SSH files to 1 paired peer.");
       dashboard.handleInput("\x1b");
       expect(text(dashboard)).toContain("> █");
     });
@@ -10163,7 +10183,7 @@ describe("setup Peers tab", () => {
       expect(dashboard.dialog).toBeNull();
 
       dashboard.handleInput("I");
-      expect(text(dashboard)).toContain("Publishing agent types…");
+      expect(text(dashboard)).toContain("Publishing agent types and SSH files…");
       confirm(dashboard);
       dashboard.handleInput("y");
       expect(service.publishAgentTypes).toHaveBeenCalledTimes(1);
@@ -10188,8 +10208,8 @@ describe("setup Peers tab", () => {
       ]);
       confirm(dashboard);
       dashboard.handleInput("y");
-      await waitFor(() => text(dashboard).includes("1 failed, 1 unconfirmed."));
-      expect(text(dashboard)).toContain("Publishing confirmed on 1 of 3 paired peers.");
+      const summary = "Published agent types and SSH files to 1 of 3 paired peers. 1 failed, 1 unconfirmed.";
+      await waitFor(() => text(dashboard).replace(/[│\s]+/g, " ").includes(summary));
       const rows = rendered(dashboard);
       expect(rows.some(row => row.includes(`${GREEN}Laptop: Published`))).toBe(true);
       expect(rows.some(row => row.includes(`${RED}Studio: Peer is offline`))).toBe(true);
@@ -10197,9 +10217,9 @@ describe("setup Peers tab", () => {
     });
 
     test.each([
-      { results: [], summary: "No paired peers to publish to." },
-      { results: [{ name: "Laptop", error: null }, { name: "Studio", error: null }], summary: "Published agent types to 2 paired peers." },
-      { results: [{ name: "Laptop", error: "Could not save backup" }], summary: "Could not publish agent types to 1 paired peer." },
+      { results: [], summary: "No paired peers to receive agent types and SSH files." },
+      { results: [{ name: "Laptop", error: null }, { name: "Studio", error: null }], summary: "Published agent types and SSH files to 2 paired peers." },
+      { results: [{ name: "Laptop", error: "Could not save backup" }], summary: "Could not publish agent types and SSH files to 1 paired peer." },
     ])("renders $summary from the service result", async ({ results, summary }) => {
       const { dashboard, service } = open();
       service.publishAgentTypes.mockResolvedValue([...results]);
@@ -10215,7 +10235,7 @@ describe("setup Peers tab", () => {
       confirm(dashboard);
       dashboard.handleInput("y");
       await waitFor(() => text(dashboard).includes("Could not read local agent types"));
-      expect(text(dashboard)).toContain("Could not publish agent types.");
+      expect(text(dashboard)).toContain("Could not publish agent types and SSH files.");
       dashboard.handleInput("\x1b");
       dashboard.handleInput("\r");
       expect(text(dashboard)).toContain("ZIP backup");
@@ -10234,7 +10254,7 @@ describe("setup Peers tab", () => {
         dashboard.handleInput("\x1b[B");
         rendered(dashboard);
       }
-      expect(text(dashboard)).toContain("Could not publish agent types to 40 paired peers.");
+      expect(text(dashboard)).toContain("Could not publish agent types and SSH files to 40 paired peers.");
       expect(text(dashboard)).toContain("peer-40: Offline");
       dashboard.handleInput("k");
       expect(text(dashboard)).not.toContain("peer-40: Offline");
@@ -10468,10 +10488,10 @@ describe("setup Peers tab", () => {
     const dashboard = makeDashboard();
     dashboard.handleInput("?");
     const lines = assertDialog(dashboard.dialog, "help").lines.map(stripAnsi);
-    expect(lines).toContain(`  ${"I".padEnd(18)}setup: Peers tab (id and pairing)`);
+    expect(lines).toContain(`  ${"I".padEnd(18)}setup: Peers tab (pair and publish)`);
     // The help dialog is 72 wide (68 inside), so the row is drawn uncut.
     const drawn = stripAnsi(((dashboard as any).dialogOverlay.render(72) as string[]).join("\n"));
-    expect(drawn).toMatch(/│ {4}I {17}setup: Peers tab \(id and pairing\) +│/);
+    expect(drawn).toMatch(/│ {4}I {17}setup: Peers tab \(pair and publish\) +│/);
   });
 
   test("the / command palette has a peers entry that opens the dialog", () => {
@@ -10998,7 +11018,7 @@ describe("setup Peers tab", () => {
       expect(text(dashboard)).toContain("Enter: pair    Esc: close");
       expect(text(dashboard)).not.toContain("select a peer");
       dashboard.handleInput("j");
-      expect(text(dashboard)).toContain("Enter/Space: continue");
+      expect(text(dashboard)).toContain("Enter/Space: review publish");
     });
 
     test("Enter on a peer asks the service to reconnect it; its error shows inline, and moving clears it", () => {

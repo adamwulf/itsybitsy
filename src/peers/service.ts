@@ -130,7 +130,7 @@ import type { AgentDiff, AgentDiffBase } from "./agent-diff";
 import type { AgentProbe } from "../agent-probe";
 import { encodeWatchLogOutput, readWatchLogFiles, type PeerWatchLog } from "./watch-log-files";
 import { IB_VERSION } from "../ib-version";
-import { readAgentTypeFiles, replaceAgentTypeFiles, type AgentTypeFile } from "./agent-type-files";
+import { readAgentTypePublishSnapshot, replaceAgentTypePublishSnapshot } from "./agent-type-files";
 import { AgentTypePublishUnconfirmed, encodeAgentTypePublish, type AgentTypePublishRequest } from "./agent-type-publish";
 
 // ---------------------------------------------------------------------------
@@ -199,8 +199,8 @@ export interface PeerServiceDeps {
   takeSnapshot?: PeerResponderDeps["takeSnapshot"];
   saveSnapshotNote?: PeerResponderDeps["saveSnapshotNote"];
   remoteStartDenial: string | null | Promise<string | null>;
-  readAgentTypeFiles?(): Promise<AgentTypeFile[]>;
-  replaceAgentTypeFiles?: PeerResponderDeps["replaceAgentTypeFiles"];
+  readAgentTypePublishSnapshot?: typeof readAgentTypePublishSnapshot;
+  replaceAgentTypePublishSnapshot?: PeerResponderDeps["replaceAgentTypePublishSnapshot"];
   remoteLifecycle?: RemoteLifecycleDeps;
   remoteQuestions?: RemoteQuestionDeps;
   remotePermissions?: RemotePermissionDeps;
@@ -253,8 +253,8 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
     },
     receiveMessage: createMessageReceiver(log, notice, () => performance.now(), 4096, attachments),
     remoteStartDenial,
-    readAgentTypeFiles,
-    replaceAgentTypeFiles,
+    readAgentTypePublishSnapshot,
+    replaceAgentTypePublishSnapshot,
     captureCoordinator: async lines => {
       const text = await captureMarkedCoordinatorPane(IB_COORDINATOR_SESSION, machine, { log, lines });
       return text === null ? null : { text, state: classifyCoordinatorState(stripAnsi(text)) };
@@ -1162,7 +1162,7 @@ export class PeerService {
     }
   }
 
-  /** Publish one snapshot to the peers paired when the dashboard action began. */
+  /** Publish one snapshot of agent types and SSH files to the peers paired when the dashboard action began. */
   async publishAgentTypes(): Promise<PeerAgentTypePublishResult[]> {
     if (this.remoteStartDenial !== null) throw new Error(remotePublishAgentTypesDenial(this.remoteStartDenial));
     const readCurrentPeers = () => waitForIO({ setTimer: this.deps.setTimer }, () => this.deps.readPeers());
@@ -1175,8 +1175,8 @@ export class PeerService {
     let stillPaired: Set<string>;
     const publishError = (err: unknown) => cleanRemoteText(errorDetail(err)) || "Agent type publish failed";
     try {
-      if (!this.deps.readAgentTypeFiles) throw new Error("Reading local agent types is unavailable");
-      request = encodeAgentTypePublish(await this.deps.readAgentTypeFiles());
+      if (!this.deps.readAgentTypePublishSnapshot) throw new Error("Reading local agent types and SSH files is unavailable");
+      request = encodeAgentTypePublish(await this.deps.readAgentTypePublishSnapshot());
       stillPaired = new Set((await readCurrentPeers()).map(peer => peer.id));
     } catch (err) {
       const error = publishError(err);
@@ -1578,7 +1578,7 @@ export class PeerService {
           setTimer: this.deps.setTimer,
           now: this.deps.now,
           peerName: (id) => this.peerName(id),
-          replaceAgentTypeFiles: this.deps.replaceAgentTypeFiles,
+          replaceAgentTypePublishSnapshot: this.deps.replaceAgentTypePublishSnapshot,
           agentTypePublishSlot: this.agentTypePublishSlot,
           lifecycle: this.deps.remoteLifecycle && ((request, readPeerName) =>
             acceptRemoteLifecycle(request, readPeerName, this.deps.remoteLifecycle!, this.deps.log)),

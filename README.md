@@ -163,6 +163,8 @@ A sandboxed agent cannot use `git@github.com:` remotes out of the box. Its proxy
 
 While the key is loaded, every agent can push to any repository it can reach. If that is too broad, give agents a separate key with narrower access, such as a per-repository deploy key.
 
+You can copy the wrapper and its SSH configuration to paired machines from the dashboard. See [Publishing agent types and SSH files to peers](#publishing-agent-types-and-ssh-files-to-peers).
+
 ### The hierarchy
 
 Agents form a management tree: **you** → the **system coordinator** (`@system`, auto-spawned by `ib watch`, coordinates across repos) → per-repo **coordinators** (optional) → **managers** → **workers**. A manager spawns sub-agents branched from its own branch, reviews their diffs, sends feedback, and merges their work upward — the same `ib` commands you use, gated by hooks so leaf agents cannot spawn. Coordinators are deliberately restricted: they orchestrate through `ib` commands but cannot read or write code themselves.
@@ -229,6 +231,16 @@ Press `h` → **Config** to edit the integer limits under `peering.attachments`.
 The `s` dialog of a local or remote agent has a **To:** field: this agent (the default), all agents, local agents or remote agents. From the message editor, press Shift+Tab to reach **To:** and Enter or Space to open the list. Ctrl-A cycles the recipient from any control. Local agents are every agent with a live tmux session on this machine, remote agents every agent of a connected paired machine that is not stopped, whatever the tree's filter or Favorites show. Files the message names are offered once, in one picker, and each remote agent gets its own copy. A send with remote recipients shows one `sending to N agents… k/N` entry in the header, and Esc there cancels whatever is not written yet. The notice counts the agents that got it. Send the same draft again to retry only the agents that failed or were cancelled; an agent whose outcome is unknown is never sent it twice, so check it first.
 
 Press Ctrl-C during a CLI send, or Esc on the dashboard’s transfer row. `cancelled before sending` means nothing was queued. With `outcome unknown`, the full message may already be queued. Check the recipient before sending again.
+
+### Publishing agent types and SSH files to peers
+
+Start `ib watch` from a human terminal outside tmux. Press `I` to open **Peers**, then Down and Enter from **Pair with id** to review **Publish agent types and SSH files**. Press `y` to publish to all paired peers. Both machines must support the combined publish.
+
+Each receiving peer replaces the top-level Markdown files in `~/.itsybitsy/agent-types/` and mirrors the entire `~/.itsybitsy/ssh/` directory, including executable permissions. Files absent from the publisher's copy are removed. **If the publisher has no `~/.itsybitsy/ssh/`, the receiver deletes its own SSH directory.** An empty SSH directory produces an empty SSH directory on the peer. Before replacing or deleting anything, the receiver saves its previous agent types and any existing SSH directory in a ZIP under `~/.itsybitsy/agent-types-backups/`. Only the publisher is prompted.
+
+Keep private keys in `~/.ssh` outside the published directory. On each machine, set Git's `core.sshCommand` to its local wrapper path and load its identity into `ssh-agent`. If publishing removed the wrapper named by a peer's global `core.sshCommand`, update that setting on the peer before using Git over SSH. See [Git over SSH from sandboxed agents](#git-over-ssh-from-sandboxed-agents).
+
+After confirmation, Esc closes setup while the publish continues. Reopen **Peers** to see the progress or per-peer results. Publish again to reach peers that were offline. If a result is unconfirmed, check that peer before retrying.
 
 ### Managing agents on paired machines
 
@@ -303,7 +315,7 @@ Press `?` in the dashboard for this list.
 | | `G` / `C` | Ghostty: repo worktree / agent's tmux session (on a remote agent, `C` attaches over the peer link) |
 | | `S` | Save debug snapshot (on a remote agent, its machine saves it and you keep a copy) |
 | App | `h` | Open setup (Hooks, Config, Peers, Scheduled) |
-| | `I` | Open setup on Peers to see this install's id, check link states, or pair with another install |
+| | `I` | Open Peers to see this install's id, check links, pair, or publish agent types and SSH files |
 | | `?` / `Ctrl-C` | Help / quit |
 
 ## CLI overview

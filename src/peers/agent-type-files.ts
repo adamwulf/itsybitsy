@@ -1,14 +1,23 @@
 import { dlopen, FFIType } from "bun:ffi";
 import { randomUUID } from "node:crypto";
-import { constants, lstatSync, renameSync, unlinkSync } from "node:fs";
+import { constants, fstatSync, lstatSync, renameSync, unlinkSync } from "node:fs";
 import type { Dirent, Stats } from "node:fs";
-import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, rm, unlink, writeFile } from "node:fs/promises";
+import { chmod, link, lstat, mkdir, mkdtemp, open, readdir, realpath, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { flock, LOCK_EX, LOCK_NB, LOCK_SH } from "../file-lock";
 import { userHome } from "../home";
 import { logWarning } from "../watch-log";
+import {
+  readSshDirectoryBackup, readSshDirectorySnapshot, stageSshDirectory,
+  validateSshDirectorySnapshot, type SshDirectorySnapshot,
+} from "./ssh-directory-snapshot";
+
+export {
+  SSH_DIRECTORY_SNAPSHOT_LIMITS, SSH_DIRECTORY_SNAPSHOT_MAX_BYTES, type SshDirectorySnapshot,
+} from "./ssh-directory-snapshot";
 
 export type AgentTypeFile = { name: string; content: string };
+export type AgentTypePublishSnapshot = { files: AgentTypeFile[]; ssh: SshDirectorySnapshot | null };
 type BackupFile = { path: string; stat: Stats };
 
 export const AGENT_TYPE_FILE_LIMITS = {
@@ -64,6 +73,14 @@ export function validateAgentTypeFiles(files: unknown): asserts files is AgentTy
   }
 }
 
+export function validateAgentTypePublishSnapshot(snapshot: unknown): asserts snapshot is AgentTypePublishSnapshot {
+  if (typeof snapshot !== "object" || snapshot === null || !("files" in snapshot) || !("ssh" in snapshot)) {
+    throw new Error("Expected an agent type publish snapshot");
+  }
+  validateAgentTypeFiles(snapshot.files);
+  if (snapshot.ssh !== null) validateSshDirectorySnapshot(snapshot.ssh);
+}
+
 async function openIfPresent(path: string, flags: number) {
   try {
     return await open(path, flags);
@@ -73,14 +90,25 @@ async function openIfPresent(path: string, flags: number) {
   }
 }
 
-async function withAgentTypeLock<T>(root: string, lock: number, action: () => Promise<T>): Promise<T | null> {
+async function withAgentTypeLock<T>(root: string, lock: number,
+  action: (checkRoot: () => void) => Promise<T>): Promise<T | null> {
   // The machine-wide directory has a stable inode even on the first receive,
   // when agent-types itself may not exist.
-  const directory = await openIfPresent(root, constants.O_RDONLY | constants.O_DIRECTORY);
+  const directory = await openIfPresent(root, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   if (!directory) return null;
   try {
     for (let attempt = 0; attempt < 200; attempt++) {
-      if (flock(directory.fd, lock | LOCK_NB) === 0) return await action();
+      if (flock(directory.fd, lock | LOCK_NB) === 0) {
+        const original = fstatSync(directory.fd, { bigint: true });
+        const checkRoot = () => {
+          const current = lstatSync(root, { bigint: true, throwIfNoEntry: false });
+          if (current?.dev !== original.dev || current.ino !== original.ino) {
+            throw new Error("Agent type lock directory changed");
+          }
+        };
+        checkRoot();
+        return await action(checkRoot);
+      }
       await Bun.sleep(10);
     }
     throw new Error("Agent type files are busy");
@@ -134,31 +162,50 @@ function rejectMarkdownSymlink(entries: readonly Dirent[], action: string) {
   if (symlink) throw new Error(`Cannot ${action} symlinked agent type ${JSON.stringify(symlink.name)}`);
 }
 
-export async function readAgentTypeFiles(): Promise<AgentTypeFile[]> {
-  const root = join(userHome(), ".itsybitsy");
-  const dir = join(root, "agent-types");
-  const snapshot = await withAgentTypeLock(root, LOCK_SH, async () => {
-    const entries = await markdownEntries(dir);
-    if (!entries) return null;
-    rejectMarkdownSymlink(entries, "publish");
-    const names = entries.filter(entry => entry.isFile()).map(entry => entry.name).sort();
-    if (names.length > AGENT_TYPE_FILE_LIMITS.maxFiles) throw new Error("Too many agent type files");
-    const seen = new Set<string>();
-    const files: AgentTypeFile[] = [];
-    const buffer = Buffer.allocUnsafe(AGENT_TYPE_FILE_LIMITS.maxFileBytes + 1);
-    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-    let total = 0;
-    for (const name of names) {
-      checkName(name, seen);
-      const limit = Math.min(buffer.length, AGENT_TYPE_FILE_LIMITS.maxTotalBytes - total + 1);
-      const { contents } = await readMarkdown(join(dir, name), buffer.subarray(0, limit), size => checkSize(name, size, total));
-      files.push({ name, content: decoder.decode(contents) });
-      total += contents.length;
-    }
-    return files;
+async function readMarkdownSet(dir: string): Promise<AgentTypeFile[]> {
+  const entries = await markdownEntries(dir);
+  if (!entries) throw new Error("Agent type directory is missing. Run ib init-types before publishing.");
+  rejectMarkdownSymlink(entries, "publish");
+  const names = entries.filter(entry => entry.isFile()).map(entry => entry.name).sort();
+  if (names.length > AGENT_TYPE_FILE_LIMITS.maxFiles) throw new Error("Too many agent type files");
+  const seen = new Set<string>();
+  const files: AgentTypeFile[] = [];
+  const buffer = Buffer.allocUnsafe(AGENT_TYPE_FILE_LIMITS.maxFileBytes + 1);
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  let total = 0;
+  for (const name of names) {
+    checkName(name, seen);
+    const limit = Math.min(buffer.length, AGENT_TYPE_FILE_LIMITS.maxTotalBytes - total + 1);
+    const { contents } = await readMarkdown(join(dir, name), buffer.subarray(0, limit), size => checkSize(name, size, total));
+    files.push({ name, content: decoder.decode(contents) });
+    total += contents.length;
+  }
+  return files;
+}
+
+async function readPublishFiles(includeSsh: boolean): Promise<AgentTypePublishSnapshot> {
+  const configuredRoot = join(userHome(), ".itsybitsy");
+  const missing = "Agent type directory is missing. Run ib init-types before publishing.";
+  const root = await realpath(configuredRoot).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error(missing);
+    throw error;
   });
-  if (!snapshot) throw new Error("Agent type directory is missing. Run ib init-types before publishing.");
+  const snapshot = await withAgentTypeLock(root, LOCK_SH, async checkRoot => {
+    const files = await readMarkdownSet(join(root, "agent-types"));
+    const ssh = includeSsh ? readSshDirectorySnapshot(join(root, "ssh"), checkRoot) : null;
+    checkRoot();
+    return { files, ssh };
+  });
+  if (!snapshot) throw new Error(missing);
   return snapshot;
+}
+
+export async function readAgentTypeFiles(): Promise<AgentTypeFile[]> {
+  return (await readPublishFiles(false)).files;
+}
+
+export function readAgentTypePublishSnapshot(): Promise<AgentTypePublishSnapshot> {
+  return readPublishFiles(true);
 }
 
 async function cleanStage(path: string) {
@@ -297,14 +344,31 @@ function directoryExchange() {
   throw new Error("Atomic agent type replacement is unsupported on this platform");
 }
 
-/** Replace the machine-wide regular Markdown files and return the backup path. */
-export async function replaceAgentTypeFiles(files: AgentTypeFile[], beforeCommit?: () => Promise<void>): Promise<string> {
-  validateAgentTypeFiles(files);
-  const snapshot = files.map(({ name, content }) => ({ name, content }));
-  const root = join(userHome(), ".itsybitsy");
+function directoryChange(live: string, staged: string, exists: boolean, install: boolean, name: string) {
+  if (exists && install) {
+    const swap = directoryExchange();
+    const from = Buffer.from(staged + "\0");
+    const to = Buffer.from(live + "\0");
+    const exchange = () => {
+      if (swap(from, to) !== 0) {
+        throw new Error(`Could not atomically replace the ${name} directory on this filesystem`);
+      }
+    };
+    return { apply: exchange, undo: exchange };
+  }
+  const [from, to] = install ? [staged, live] : [live, staged];
+  return { apply: () => renameSync(from, to), undo: () => renameSync(to, from) };
+}
+
+async function replacePublishFiles(files: AgentTypeFile[], ssh: SshDirectorySnapshot | null | undefined,
+  beforeCommit?: () => Promise<void>): Promise<string> {
+  const configuredRoot = join(userHome(), ".itsybitsy");
+  await mkdir(configuredRoot, { recursive: true, mode: 0o700 });
+  // A user may symlink their machine-wide state directory into a dotfiles checkout.
+  const root = await realpath(configuredRoot);
   const dir = join(root, "agent-types");
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  const backup = await withAgentTypeLock(root, LOCK_EX, async () => {
+  const sshDir = join(root, "ssh");
+  const backup = await withAgentTypeLock(root, LOCK_EX, async checkRoot => {
     const entries = await markdownEntries(dir);
     if (entries) {
       rejectMarkdownSymlink(entries, "replace");
@@ -313,10 +377,14 @@ export async function replaceAgentTypeFiles(files: AgentTypeFile[], beforeCommit
       }
     }
     const oldDirectory = entries ? await lstat(dir) : undefined;
+    const oldSsh = ssh === undefined ? undefined : readSshDirectoryBackup(sshDir, checkRoot);
     const stage = await mkdtemp(join(root, ".agent-types-publish-"));
     const previous = join(stage, "previous");
     const next = join(stage, "next");
+    let nextSsh: string | undefined;
+    let cleanNextSsh = false;
     let unusedBackup: BackupFile | undefined;
+    let keepRecoveryStage = false;
     try {
       await mkdir(previous);
       if (oldDirectory) {
@@ -330,11 +398,35 @@ export async function replaceAgentTypeFiles(files: AgentTypeFile[], beforeCommit
       const stagedEntries = (await markdownEntries(next))!;
       rejectMarkdownSymlink(stagedEntries, "replace");
       const oldNames = stagedEntries.filter(entry => entry.isFile()).map(entry => entry.name).sort();
-      const originals = await stageMarkdown(dir, next, previous, oldNames, snapshot);
-      const backup = await saveBackup(root, previous, oldNames.length > 0);
+      const originals = await stageMarkdown(dir, next, previous, oldNames, files);
+      if (oldSsh?.snapshot) {
+        const previousSsh = join(previous, "ssh");
+        await mkdir(previousSsh, { mode: 0o700 });
+        await stageSshDirectory(previousSsh, oldSsh.snapshot);
+      }
+      if (oldSsh?.snapshot || ssh) {
+        // A cross-parent move can require write permission on the directory
+        // being moved. Keep both SSH names in the same parent so mode 0500 works.
+        nextSsh = await mkdtemp(join(root, ".ssh-publish-"));
+        cleanNextSsh = true;
+        if (ssh) {
+          await stageSshDirectory(nextSsh, ssh);
+        } else {
+          // On APFS, renaming a read-only directory over an empty directory can
+          // fail even within one parent. Park a deletion at an unused name.
+          await rmdir(nextSsh);
+          cleanNextSsh = false;
+        }
+      }
+      const backup = await saveBackup(root, previous, oldNames.length > 0 || Boolean(oldSsh?.snapshot));
       unusedBackup = backup;
-      const swap = oldDirectory && directoryExchange();
+      const typesChange = directoryChange(dir, next, Boolean(oldDirectory), true, "agent types");
+      const sshChange = nextSsh
+        ? directoryChange(sshDir, nextSsh, Boolean(oldSsh?.snapshot), Boolean(ssh), "SSH")
+        : undefined;
       await beforeCommit?.();
+      checkRoot();
+      oldSsh?.recheck();
       if (!sameFile(oldDirectory, lstatSync(dir, { throwIfNoEntry: false }))) {
         throw new Error("Agent type directory changed while staging the replacement");
       }
@@ -343,20 +435,51 @@ export async function replaceAgentTypeFiles(files: AgentTypeFile[], beforeCommit
           throw new Error(`Agent type ${JSON.stringify(name)} changed while staging the replacement`);
         }
       }
-      if (swap) {
-        if (swap(Buffer.from(next + "\0"), Buffer.from(dir + "\0")) !== 0) {
-          throw new Error("Could not atomically replace the agent types directory on this filesystem");
+      typesChange.apply();
+      try {
+        if (sshChange) {
+          sshChange.apply();
+          cleanNextSsh = Boolean(oldSsh?.snapshot);
         }
-      } else {
-        renameSync(next, dir);
+      } catch (error) {
+        try {
+          typesChange.undo();
+        } catch (rollbackError) {
+          // Keep both the archive and the displaced live tree for recovery.
+          unusedBackup = undefined;
+          keepRecoveryStage = true;
+          throw new AggregateError([error, rollbackError],
+            `SSH replacement failed and agent types could not be restored. Backup: ${backup.path}. Staging: ${stage}`);
+        }
+        throw error;
       }
       unusedBackup = undefined;
       return backup.path;
     } finally {
       if (unusedBackup) discardBackup(unusedBackup);
-      await cleanStage(stage);
+      if (nextSsh && cleanNextSsh) await cleanStage(nextSsh);
+      if (!keepRecoveryStage) await cleanStage(stage);
     }
   });
   if (backup === null) throw new Error("Agent type directory disappeared before replacement");
   return backup;
+}
+
+/** Replace the machine-wide regular Markdown files and return the backup path. */
+export async function replaceAgentTypeFiles(files: AgentTypeFile[], beforeCommit?: () => Promise<void>): Promise<string> {
+  validateAgentTypeFiles(files);
+  return replacePublishFiles(files.map(({ name, content }) => ({ name, content })), undefined, beforeCommit);
+}
+
+/** Replace the Markdown set and SSH tree together and return their backup path. */
+export async function replaceAgentTypePublishSnapshot(snapshot: AgentTypePublishSnapshot,
+  beforeCommit?: () => Promise<void>): Promise<string> {
+  validateAgentTypePublishSnapshot(snapshot);
+  const files = snapshot.files.map(({ name, content }) => ({ name, content }));
+  const ssh = snapshot.ssh && {
+    mode: snapshot.ssh.mode,
+    entries: snapshot.ssh.entries.map(({ path, mode, ...entry }) =>
+      entry.kind === "file" ? { kind: entry.kind, path, mode, content: entry.content } : { kind: entry.kind, path, mode }),
+  };
+  return replacePublishFiles(files, ssh, beforeCommit);
 }

@@ -255,11 +255,13 @@ export function fuzzyFilterIndices(items: string[], query: string): number[] {
   return filtered.map((item) => item.index);
 }
 
+export type DialogViewport = { columns: number; rows: number };
+
 /** Minimal context interface for dialog input handling */
 export interface DialogCtx {
   _dialog: DialogState;
   repos: ReadonlyArray<{ path: string }>;
-  tui: { requestRender(): void } | null;
+  tui: { requestRender(): void; terminal?: DialogViewport } | null;
   closeDialog(): void;
 }
 
@@ -1274,7 +1276,8 @@ function buildTabBar(activeTab: number, innerWidth: number): string {
 /** Build content for the setup dialog */
 export function buildSetupContent(
   dialog: Extract<NonNullable<DialogState>, { type: "setup" }>,
-  innerWidth: number
+  innerWidth: number,
+  viewport: DialogViewport = process.stdout,
 ): DialogContent {
   const lines: string[] = [];
   lines.push(buildTabBar(dialog.tab, innerWidth));
@@ -1291,7 +1294,8 @@ export function buildSetupContent(
   } else if (dialog.tab === 0) {
     buildSetupTab0Content(dialog, lines, innerWidth);
   } else if (dialog.tab === PEERS_TAB) {
-    lines.push(...(dialog.peers ? buildPeersDialogContent(dialog.peers, innerWidth, (process.stdout.rows || 24) - 2 - lines.length) : ["Peering is not available here"]));
+    const room = (viewport.rows || 24) - 2 - lines.length;
+    lines.push(...(dialog.peers ? buildPeersDialogContent(dialog.peers, innerWidth, room, viewport) : ["Peering is not available here"]));
   } else if (dialog.tab === SCHEDULED_TAB) {
     if (dialog.scheduled) lines.push(...buildScheduledTabContent(dialog.scheduled, innerWidth, (process.stdout.rows || 24) - 2 - lines.length));
   } else {

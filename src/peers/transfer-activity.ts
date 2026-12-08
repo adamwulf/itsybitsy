@@ -7,8 +7,8 @@
  *   {@link TransferActivity.track}), or the inbound receipt of one once it
  *   owns its body; or a `watch-log` copy (`ib export-logs`): the requester's
  *   receipt of the reply from its header, and the responder's reply write
- *   (service.ts `fetchWatchLog`, peer-link.ts `serveWatchLog`), or an agent type publish. It logs one
- *   watch.log line when the transfer starts and one when it ends: ok or
+ *   (service.ts `fetchWatchLog`, peer-link.ts `serveWatchLog`), or a publish
+ *   of agent types and SSH files. It logs one line when the transfer starts and one when it ends: ok or
  *   failed with the reason, bytes moved, elapsed seconds and average KB/s.
  *   Nothing is logged per chunk.
  * - Each progress report (a body chunk QUIC accepted for sending or one
@@ -22,6 +22,7 @@
  *   (poller.ts). A stalled transfer is still ended by its own idle timeout.
  */
 
+import type { AGENT_TYPE_PUBLISH_OP } from "./agent-type-publish";
 import { singleLine } from "./single-line";
 import { shortPeerId } from "./store";
 import { IDLE_TIMEOUT_MS } from "./transfer-limits";
@@ -44,7 +45,7 @@ export interface TransferStart {
   /** The paired name, or null when unknown: the line then names the short id alone. */
   peerName: string | null;
   /** The request that carries the bodies: a watch-log copy's are in its reply. */
-  op: "send" | "new-agent" | "watch-log" | "publish-agent-types";
+  op: "send" | "new-agent" | "watch-log" | typeof AGENT_TYPE_PUBLISH_OP;
   /** Outbound ("to" the peer) or inbound ("from" it). */
   direction: "to" | "from";
   files?: number;

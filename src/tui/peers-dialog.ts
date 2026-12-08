@@ -26,7 +26,7 @@ import { singleLine } from "../peers/single-line";
 import { peerNameProblem, shortPeerId, SHORT_ID_LENGTH, type Peer } from "../peers/store";
 import { cancelPaste, extractBracketedPaste, isPasteInProgress, resolvePasteText, sanitizePasteForSingleLine } from "./clipboard";
 import { BOLD, DIM, GREEN, RED, RESET, YELLOW } from "./colors";
-import type { DialogCtx } from "./dialog-handler";
+import type { DialogCtx, DialogViewport } from "./dialog-handler";
 import { truncatePeerField } from "./peer-repos";
 import { deleteWord } from "./text-buffer";
 import { wordWrapSingleLine, wrapSingleLine } from "./wrap";
@@ -76,8 +76,10 @@ export interface PeersDialogService {
 type PublishProgress =
   | { stage: "pending" }
   | { stage: "result"; summary: string; color: string; details: { text: string; color: string }[]; offset: number };
-type PublishConfirmation = { stage: "confirm" };
+type PublishConfirmation = { stage: "confirm"; shownAt: DialogViewport | null };
 type PublishState = PublishConfirmation | PublishProgress;
+
+const PUBLISH_SCOPE = "agent types and SSH files";
 
 // Following the service keeps a confirmed publish visible across setup tab switches or reopens.
 const publications = new WeakMap<PeersDialogService, PublishProgress>();
@@ -269,25 +271,25 @@ async function publishAgentTypes(ctx: DialogCtx, d: PeersDialogState): Promise<v
     let summary: string;
     let color: string;
     if (unconfirmed > 0) {
-      summary = `Publishing confirmed on ${succeeded} of ${peers}. ${failed} failed, ${unconfirmed} unconfirmed.`;
+      summary = `Published ${PUBLISH_SCOPE} to ${succeeded} of ${peers}. ${failed} failed, ${unconfirmed} unconfirmed.`;
       color = YELLOW;
     } else if (results.length === 0) {
-      summary = "No paired peers to publish to.";
+      summary = `No paired peers to receive ${PUBLISH_SCOPE}.`;
       color = DIM;
     } else if (failed === 0) {
-      summary = `Published agent types to ${peers}.`;
+      summary = `Published ${PUBLISH_SCOPE} to ${peers}.`;
       color = GREEN;
     } else if (succeeded === 0) {
-      summary = `Could not publish agent types to ${peers}.`;
+      summary = `Could not publish ${PUBLISH_SCOPE} to ${peers}.`;
       color = RED;
     } else {
-      summary = `Published agent types to ${succeeded} of ${peers}. ${failed} failed.`;
+      summary = `Published ${PUBLISH_SCOPE} to ${succeeded} of ${peers}. ${failed} failed.`;
       color = YELLOW;
     }
     publications.set(d.service, { stage: "result", summary, color, details, offset: 0 });
   } catch (error) {
     const text = singleLine(error instanceof Error ? error.message : String(error));
-    publications.set(d.service, { stage: "result", summary: "Could not publish agent types.", color: RED, details: [{ text, color: RED }], offset: 0 });
+    publications.set(d.service, { stage: "result", summary: `Could not publish ${PUBLISH_SCOPE}.`, color: RED, details: [{ text, color: RED }], offset: 0 });
   }
   ctx.tui?.requestRender();
 }
@@ -296,7 +298,11 @@ function handlePublishInput(ctx: DialogCtx, d: PeersDialogState, publish: Publis
   if (publish.stage === "confirm") {
     // Require a separate key so a repeated Enter or Space cannot confirm.
     if (escape || data === "n" || data === "N") d.publishConfirmation = null;
-    else if (data === "y" || data === "Y") void publishAgentTypes(ctx, d);
+    else if ((data === "y" || data === "Y") && publish.shownAt !== null) {
+      // A resize can arrive before the redraw. Wait until the warning and keys fit again.
+      const { columns, rows } = ctx.tui?.terminal ?? process.stdout;
+      if (columns === publish.shownAt.columns && rows === publish.shownAt.rows) void publishAgentTypes(ctx, d);
+    }
   } else if (publish.stage === "pending") {
     if (escape) ctx.closeDialog();
   } else {
@@ -336,7 +342,7 @@ export function handlePeersDialogInput(ctx: DialogCtx, d: PeersDialogState, data
       } else if (d.publishFocused) {
         if (enter || matchesKey(data, Key.space)) {
           d.error = publishDenial(d.service);
-          if (d.error === null) d.publishConfirmation = { stage: "confirm" };
+          if (d.error === null) d.publishConfirmation = { stage: "confirm", shownAt: null };
         }
       } else if (enter) {
         d.error = d.service.pairWith(d.idValue);
@@ -499,10 +505,14 @@ function peerListLines(view: PeerServiceView, innerWidth: number, available: num
   return shown.lines;
 }
 
-export function buildPeersDialogContent(d: PeersDialogState, innerWidth: number, maxLines: number): string[] {
+export function buildPeersDialogContent(d: PeersDialogState, innerWidth: number, maxLines: number, viewport: DialogViewport): string[] {
   const view = d.service.view();
   const publish = d.publishConfirmation ?? publications.get(d.service);
-  if (view.session === null && publish) return buildPublishContent(publish, innerWidth, maxLines);
+  if (view.session === null && publish) {
+    return publish.stage === "confirm"
+      ? buildPublishConfirmation(publish, innerWidth, maxLines, viewport)
+      : buildPublishContent(publish, innerWidth, maxLines);
+  }
   const header = [`${BOLD}This install's id${RESET}`];
   if (view.selfId !== null) {
     header.push(...wrapSingleLine(view.selfId, innerWidth));
@@ -522,16 +532,39 @@ export function buildPeersDialogContent(d: PeersDialogState, innerWidth: number,
   return [...top, `${BOLD}Paired peers${RESET}`, ...peers, "", ...pairing];
 }
 
-function buildPublishContent(publish: PublishState, innerWidth: number, maxLines: number): string[] {
-  if (publish.stage === "confirm") return [
-    ...proseLines("Publish agent types to all paired peers?", innerWidth, BOLD),
-    ...proseLines("This replaces the user-wide agent types on each receiving peer with this machine's copy and removes Markdown files absent from the copy.", innerWidth),
-    ...proseLines("Each receiver saves a ZIP backup of its existing types in ~/.itsybitsy/agent-types-backups/ before replacing them.", innerWidth),
+function buildPublishConfirmation(publish: PublishConfirmation, innerWidth: number, maxLines: number, viewport: DialogViewport): string[] {
+  const hint = proseLines("y: publish    Esc or n: cancel", innerWidth, DIM);
+  const full = [
+    ...proseLines(`Publish ${PUBLISH_SCOPE} to all paired peers?`, innerWidth, BOLD),
+    ...proseLines("Each receiver mirrors this machine's top-level Markdown files in ~/.itsybitsy/agent-types/ and its entire ~/.itsybitsy/ssh/ directory. Files absent from the copy are removed.", innerWidth),
+    ...proseLines("If this machine has no ~/.itsybitsy/ssh/, the peer's SSH directory is deleted.", innerWidth, YELLOW),
+    ...proseLines("Each receiver first saves a ZIP backup of its existing agent types and SSH files in ~/.itsybitsy/agent-types-backups/.", innerWidth),
     "",
-    ...proseLines("y: publish    Esc or n: cancel", innerWidth, DIM),
+    ...hint,
   ];
+  const lines = full.length <= maxLines ? full : [
+    ...proseLines("Publish to all paired peers?", innerWidth, BOLD),
+    ...proseLines("Mirror ~/.itsybitsy/agent-types/*.md and the entire ~/.itsybitsy/ssh/.", innerWidth),
+    ...proseLines("With no local SSH directory, each peer's SSH directory is deleted.", innerWidth, YELLOW),
+    ...proseLines("Extra peer files are removed.", innerWidth),
+    ...proseLines("Peers save a ZIP backup first.", innerWidth),
+    ...hint,
+  ];
+  if (lines.length <= maxLines) {
+    publish.shownAt = { columns: viewport.columns, rows: viewport.rows };
+    return lines;
+  }
+
+  publish.shownAt = null;
+  return [
+    ...proseLines("Resize to review publish.", innerWidth, YELLOW),
+    ...proseLines("Esc or n: cancel", innerWidth, DIM),
+  ].slice(0, Math.max(0, maxLines));
+}
+
+function buildPublishContent(publish: PublishProgress, innerWidth: number, maxLines: number): string[] {
   if (publish.stage === "pending") return [
-    ...proseLines("Publishing agent types…", innerWidth, YELLOW),
+    ...proseLines(`Publishing ${PUBLISH_SCOPE}…`, innerWidth, YELLOW),
     "",
     ...proseLines("Esc: close setup", innerWidth, DIM),
   ];
@@ -566,11 +599,11 @@ function buildPairingContent(d: PeersDialogState, view: PeerServiceView, innerWi
     lines.push(`${BOLD}Pair with id${RESET}`);
     lines.push(inputLine(d.idValue, innerWidth, focused));
     lines.push("");
-    const publishButton = truncatePeerField("[ Publish agent types ]", innerWidth);
+    const publishButton = truncatePeerField(`[ Publish ${PUBLISH_SCOPE} ]`, innerWidth);
     lines.push(d.publishFocused ? `${BOLD}${GREEN}${publishButton}${RESET}` : publishButton);
     error();
     if (d.selectedPeerId !== null) hint = "Enter: reconnect    Delete: remove    Esc: close";
-    else if (d.publishFocused) hint = "Enter/Space: continue    ↑/k: pair input    Esc: close";
+    else if (d.publishFocused) hint = "Enter/Space: review publish    ↑/k: pair input    Esc: close";
     else {
       const select = listedPeers(view).length > 0 ? "    ↑/k: select a peer" : "";
       hint = `Enter: pair${select}    Esc: close    ↓/j: focus Publish`;
@@ -626,7 +659,7 @@ function buildPairingContent(d: PeersDialogState, view: PeerServiceView, innerWi
         break;
     }
     const publish = publications.get(d.service);
-    if (publish?.stage === "pending") prose("Publishing agent types…", YELLOW);
+    if (publish?.stage === "pending") prose(`Publishing ${PUBLISH_SCOPE}…`, YELLOW);
     if (publish?.stage === "result") prose("Publish result available after pairing.", DIM);
   }
   lines.push("");

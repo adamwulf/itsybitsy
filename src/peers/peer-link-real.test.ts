@@ -7,7 +7,7 @@
  */
 
 import { afterEach, expect, mock, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { parseDenials, type Agent } from "../agents";
@@ -33,7 +33,7 @@ import { setSendSpawnRunner, resetSendSpawnRunner } from "../ib-commands";
 import { makeSpawnResult } from "../test-utils";
 import { PeerService } from "./service";
 import { addPeer, readPeers, removePeer, shortPeerId } from "./store";
-import { readAgentTypeFiles, replaceAgentTypeFiles } from "./agent-type-files";
+import { readAgentTypePublishSnapshot, replaceAgentTypePublishSnapshot } from "./agent-type-files";
 
 const ALLOWED_KEYS = ["agentType", "createdEpoch", "icon", "id", "manager", "model", "nickname", "repoName", "repoPath", "repoRegistryName", "sandbox", "state", "summary"];
 
@@ -96,11 +96,11 @@ function makeNetwork(iroh: Iroh) {
     const service = new PeerService({
       remoteStartDenial: null,
       remoteSpawn, remoteLifecycle,
-      readAgentTypeFiles: () => inHome(home, readAgentTypeFiles),
-      replaceAgentTypeFiles: async (files, beforeCommit) => {
-        // The replacement captures its path synchronously. Release the test's
+      readAgentTypePublishSnapshot: () => inHome(home, readAgentTypePublishSnapshot),
+      replaceAgentTypePublishSnapshot: async (snapshot, beforeCommit) => {
+        // The replacement captures its paths synchronously. Release the test's
         // home lock before its pairing callback re-enters it through readPeers.
-        const { replacing } = await inHome(home, async () => ({ replacing: replaceAgentTypeFiles(files, beforeCommit) }));
+        const { replacing } = await inHome(home, async () => ({ replacing: replaceAgentTypePublishSnapshot(snapshot, beforeCommit) }));
         return replacing;
       },
       receiveMessage: (header, peerId, _peerName, body, options) => inHome(home, () =>
@@ -166,14 +166,24 @@ async function bootPair(a: Side, b: Side): Promise<void> {
 
 const link = (side: Side) => side.service.view().links[0];
 
-test("publishes agent types over a live link with a payload larger than the existing JSON request cap", async () => {
+test("publishes agent types and SSH files over a live link with a payload larger than the JSON request cap", async () => {
   const net = makeNetwork(await loadIroh());
   const a = await net.makeSide("a", []);
   const b = await net.makeSide("b", []);
   const content = `---\ncanSpawnChildren: false\n---\nKeep the original text. ☃\n${"\t".repeat(140_000)}\n`;
   const typePath = (side: Side, name: string) => join(side.home, ".itsybitsy", "agent-types", name);
+  const sshDir = (side: Side) => join(side.home, ".itsybitsy", "ssh");
+  const script = "#!/bin/sh\nexit 0\n";
+  const binary = Uint8Array.of(0, 255, 128, 42);
   await Bun.write(typePath(a, "worker.md"), content);
   await Bun.write(typePath(b, "old.md"), "Replace these instructions.\n");
+  await Bun.write(join(sshDir(a), "git-ssh"), script);
+  await chmod(join(sshDir(a), "git-ssh"), 0o700);
+  await Bun.write(join(sshDir(a), "nested", "binary"), binary);
+  await chmod(sshDir(a), 0o700);
+  await chmod(join(sshDir(a), "nested"), 0o750);
+  await chmod(join(sshDir(a), "nested", "binary"), 0o600);
+  await Bun.write(join(sshDir(b), "stale"), "Remove this file.\n");
   await pairBoth(a, b);
   await bootPair(a, b);
   await waitFor(() => link(a)?.connected === true, { timeoutMs: 10_000 });
@@ -181,6 +191,18 @@ test("publishes agent types over a live link with a payload larger than the exis
   expect(await a.service.publishAgentTypes()).toEqual([{ name: "B", error: null }]);
   expect(await Bun.file(typePath(b, "worker.md")).text()).toBe(content);
   expect(await Bun.file(typePath(b, "old.md")).exists()).toBe(false);
+  expect(await Bun.file(join(sshDir(b), "git-ssh")).text()).toBe(script);
+  expect(await Bun.file(join(sshDir(b), "nested", "binary")).bytes()).toEqual(binary);
+  expect((await stat(sshDir(b))).mode & 0o777).toBe(0o700);
+  expect((await stat(join(sshDir(b), "git-ssh"))).mode & 0o777).toBe(0o700);
+  expect((await stat(join(sshDir(b), "nested"))).mode & 0o777).toBe(0o750);
+  expect((await stat(join(sshDir(b), "nested", "binary"))).mode & 0o777).toBe(0o600);
+  expect(await Bun.file(join(sshDir(b), "stale")).exists()).toBe(false);
+
+  await rm(sshDir(a), { recursive: true });
+  expect(await a.service.publishAgentTypes()).toEqual([{ name: "B", error: null }]);
+  await expect(stat(sshDir(b))).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await Bun.file(typePath(b, "worker.md")).text()).toBe(content);
 });
 
 test("each side binds at boot and its poller fetches the other's snapshot, with exactly the allowed fields", async () => {

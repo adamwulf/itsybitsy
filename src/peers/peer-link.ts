@@ -90,7 +90,7 @@ import {
   AGENT_TYPE_PUBLISH_UNAVAILABLE, AgentTypePublishUnconfirmed,
   agentTypePublishSize, readAgentTypePublish, type AgentTypePublishRequest,
 } from "./agent-type-publish";
-import type { AgentTypeFile } from "./agent-type-files";
+import type { AgentTypePublishSnapshot } from "./agent-type-files";
 
 export const PEER_ALPN = "itsybitsy/peer/1";
 /** Unframed JSON requests except new-agent. */
@@ -1739,8 +1739,8 @@ export interface PeerResponderDeps {
   peerName(id: string): Promise<string | null>;
   /** The agent list to send: built from the watcher's last fully detected snapshot, with no IO. */
   snapshot(): PeerSnapshot;
-  /** Replace this install's agent types, checking authorization again immediately before commit. Returns the backup path. */
-  replaceAgentTypeFiles?(files: AgentTypeFile[], beforeCommit: () => Promise<void>): Promise<string>;
+  /** Replace this install's agent types and SSH config, rechecking authorization before commit. Returns the backup path. */
+  replaceAgentTypePublishSnapshot?(snapshot: AgentTypePublishSnapshot, beforeCommit: () => Promise<void>): Promise<string>;
   receiveMessage?(header: SendHeader, peerId: string, readPeerName: () => Promise<string | null>, body?: Pick<PairStream, "read">, options?: ReceiptOptions): Promise<void>;
   /** The system coordinator's capture, or null when there is none. Never a null `text`. */
   captureCoordinator?(lines: number): Promise<{ state: string; text: string } | null>;
@@ -2444,7 +2444,7 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           }) });
         } else if (op === AGENT_TYPE_PUBLISH_OP) {
           publishing = true;
-          if (!deps.replaceAgentTypeFiles) throw new Error(AGENT_TYPE_PUBLISH_UNAVAILABLE);
+          if (!deps.replaceAgentTypePublishSnapshot) throw new Error(AGENT_TYPE_PUBLISH_UNAVAILABLE);
           const slot = deps.agentTypePublishSlot;
           if (slot.busy) throw new Error("busy, try again");
           slot.busy = true;
@@ -2454,7 +2454,7 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
             publishTransfer = deps.transfers?.begin({ peerId: conn.remoteId, peerName: acceptedPeerName, op: AGENT_TYPE_PUBLISH_OP, direction: "from", bytes: size });
             let nextProgressAt = -Infinity;
             const now = deps.now ?? Date.now;
-            const files = await readAgentTypePublish(size, reader, { ...options, signal }, async bytes => {
+            const snapshot = await readAgentTypePublish(size, reader, { ...options, signal }, async bytes => {
               publishTransfer?.progress(bytes);
               const at = now();
               if (at >= nextProgressAt) {
@@ -2469,13 +2469,14 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
             }
             // Receipt starts the sender's commit deadline after even a slow body reached FIN.
             await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal, () => publishTransfer?.progress(size));
-            const backup = await deps.replaceAgentTypeFiles(files, async () => {
+            const backup = await deps.replaceAgentTypePublishSnapshot(snapshot, async () => {
               signal.throwIfAborted();
               const current = await deps.peerName(conn.remoteId);
               signal.throwIfAborted();
               if (current === null) throw new Error("Machine is no longer paired");
             });
-            deps.log(`peer link: ${singleLine(name)} published ${files.length} agent type files; backup: ${singleLine(backup)}`);
+            const ssh = snapshot.ssh === null ? "SSH config cleared" : "SSH config replaced";
+            deps.log(`peer link: ${singleLine(name)} published ${snapshot.files.length} agent type files; ${ssh}; backup: ${singleLine(backup)}`);
             reply = encodeJson({ ok: true });
             publishTransfer?.ok();
           } finally { slot.busy = false; }

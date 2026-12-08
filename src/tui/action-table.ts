@@ -269,7 +269,7 @@ export const ACTIONS = [
   { id: "setup", keys: ["h"], capability: "setup", run: d => agentActions.handleSetup(d), palette: "setup (Hooks, Config, Peers, Scheduled) — h",
     footer: "h: setup", help: { section: "App", key: "h", text: "setup (Hooks, Config, Peers, Scheduled)" } },
   { id: "peers", keys: ["I"], capability: "peers", run: d => agentActions.handleSetup(d, PEERS_TAB), palette: "setup: Peers tab — I",
-    help: { section: "App", key: "I", text: "setup: Peers tab (id and pairing)" } },
+    help: { section: "App", key: "I", text: "setup: Peers tab (pair and publish)" } },
   // The TUI's input listener quits on Ctrl-C before the dashboard sees it.
   { id: "quit", keys: [named(Key.ctrl("c"))], capability: "navigate", run: () => {},
     help: { section: "App", key: "Ctrl-C", text: "quit" } },

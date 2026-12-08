@@ -62,7 +62,8 @@ import { encodeSnapshotReply } from "./remote-snapshot";
 import { encodeFrameHeader } from "./send-frame";
 import { createFakeClock, createMemoryLink, type FakeClock, type MemoryConnection } from "./test-pair-transport";
 import { connect } from "node:net";
-import { AGENT_TYPE_PUBLISH_PROGRESS_BYTE, AGENT_TYPE_PUBLISH_REPLY_IDLE_MS, encodeAgentTypePublish } from "./agent-type-publish";
+import { AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_PROGRESS_BYTE, AGENT_TYPE_PUBLISH_REPLY_IDLE_MS, encodeAgentTypePublish } from "./agent-type-publish";
+import type { AgentTypePublishSnapshot } from "./agent-type-files";
 import { IDLE_TIMEOUT_MS } from "./transfer-limits";
 
 const ID_REMOTE = "c3".repeat(32);
@@ -2708,9 +2709,9 @@ describe("PeerService keeps the link while a transfer moves bytes", () => {
     return { ...rig, far: far!, stallPoll };
   }
 
-  test("an agent type publish keeps a stalled poll during the extended receipt progress window", async () => {
-    const files = [{ name: "worker.md", content: "Instructions\n" }];
-    const { service, far, clock, logs, stallPoll } = await connectedService({ readAgentTypeFiles: async () => files });
+  test("an agent type and SSH publish keeps a stalled poll during the extended receipt progress window", async () => {
+    const snapshot = { files: [{ name: "worker.md", content: "Instructions\n" }], ssh: null };
+    const { service, far, clock, logs, stallPoll } = await connectedService({ readAgentTypePublishSnapshot: async () => snapshot });
     try {
       const publishing = service.publishAgentTypes();
       const request = await far.acceptBi();
@@ -2868,33 +2869,38 @@ describe("PeerService keeps the link while a transfer moves bytes", () => {
   });
 });
 
-describe("PeerService agent type publishing", () => {
+describe("PeerService agent type and SSH publishing", () => {
+  const empty = { files: [], ssh: null };
+
   test("takes one snapshot and reports known and unknown outcomes in paired order", async () => {
-    const files = [{ name: "worker.md", content: "Build from this snapshot.\n" }];
-    const readAgentTypeFiles = mock(async () => files);
+    const snapshot: AgentTypePublishSnapshot = {
+      files: [{ name: "worker.md", content: "Build from this snapshot.\n" }],
+      ssh: { mode: 0o700, entries: [{ kind: "file", path: "git-ssh", mode: 0o700, content: "YQ==" }] },
+    };
+    const readAgentTypePublishSnapshot = mock(async () => snapshot);
     const success = mock(async () => "backup");
     const refusal = mock(async () => { throw new Error("Could not back up agent types"); });
     const remote = [
-      { id: ID_REMOTE, name: "Laptop", replaceAgentTypeFiles: success },
-      { id: "ab".repeat(32), name: "Desk", replaceAgentTypeFiles: refusal },
+      { id: ID_REMOTE, name: "Laptop", replaceAgentTypePublishSnapshot: success },
+      { id: "ab".repeat(32), name: "Desk", replaceAgentTypePublishSnapshot: refusal },
       { id: "bc".repeat(32), name: "Legacy" },
       { id: "cd".repeat(32), name: "Away" },
       { id: "de".repeat(32), name: "Unconfirmed" },
     ];
     for (const { id, name } of remote) await addPeer({ id, name });
-    const { service, endpoint, clock } = makeService({ readAgentTypeFiles });
+    const { service, endpoint, clock } = makeService({ readAgentTypePublishSnapshot });
     endpoint.connectImpl = async id => {
       const receiver = remote.find(peer => peer.id === id)!;
       if (receiver.name === "Away") throw new Error("Offline");
       const link = createMemoryLink("00".repeat(32), id);
-      const replaceAgentTypeFiles = receiver.name === "Unconfirmed" ? async () => {
+      const replaceAgentTypePublishSnapshot = receiver.name === "Unconfirmed" ? async () => {
         link.b.close(PEER_CLOSE.done, "reply lost");
         return "backup";
-      } : receiver.replaceAgentTypeFiles;
+      } : receiver.replaceAgentTypePublishSnapshot;
       void serveTrustedConnection(link.b, {
         setTimer: clock.setTimer, peerName: async () => "paired", log: () => {},
         snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
-        replaceAgentTypeFiles,
+        replaceAgentTypePublishSnapshot,
       });
       return serviceConnection(link.a, PEER_ALPN);
     };
@@ -2904,27 +2910,27 @@ describe("PeerService agent type publishing", () => {
       expect(await service.publishAgentTypes()).toEqual([
         { name: "Laptop", error: null },
         { name: "Desk", error: "Could not back up agent types" },
-        { name: "Legacy", error: "Peer does not support publishing agent types" },
+        { name: "Legacy", error: "Peer does not support publishing agent types and SSH files" },
         { name: "Away", error: "Publish was not attempted because the peer is offline" },
         { name: "Unconfirmed", error: "outcome unknown — check Unconfirmed", unknown: true },
       ]);
-      expect(readAgentTypeFiles).toHaveBeenCalledTimes(1);
-      expect(success).toHaveBeenCalledWith(files, expect.any(Function));
-      expect(refusal).toHaveBeenCalledWith(files, expect.any(Function));
+      expect(readAgentTypePublishSnapshot).toHaveBeenCalledTimes(1);
+      expect(success).toHaveBeenCalledWith(snapshot, expect.any(Function));
+      expect(refusal).toHaveBeenCalledWith(snapshot, expect.any(Function));
       expect(endpoint.connects).toEqual(remote.map(peer => peer.id));
     } finally { await service.shutdown(); }
   });
 
   test("checks the dashboard caller before reading any files or peers", async () => {
-    const readAgentTypeFiles = mock(async () => []);
+    const readAgentTypePublishSnapshot = mock(async () => empty);
     const caller = gate<string | null>();
-    const { service, calls } = makeService({ remoteStartDenial: caller.promise, readAgentTypeFiles });
+    const { service, calls } = makeService({ remoteStartDenial: caller.promise, readAgentTypePublishSnapshot });
     try {
-      await expect(service.publishAgentTypes()).rejects.toThrow("checking whether publishing agent types is allowed");
+      await expect(service.publishAgentTypes()).rejects.toThrow("checking whether publishing agent types and SSH files is allowed");
       caller.resolve("Only a human can start an agent on another machine");
       await flushMicrotasks();
-      await expect(service.publishAgentTypes()).rejects.toThrow("Only a human can publish agent types to paired machines");
-      expect(readAgentTypeFiles).not.toHaveBeenCalled();
+      await expect(service.publishAgentTypes()).rejects.toThrow("Only a human can publish agent types and SSH files to paired machines");
+      expect(readAgentTypePublishSnapshot).not.toHaveBeenCalled();
       expect(calls.readPeers).toBe(0);
     } finally { await service.shutdown(); }
   });
@@ -2932,24 +2938,24 @@ describe("PeerService agent type publishing", () => {
   test("reports a local snapshot failure for every paired peer", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop" });
     await addPeer({ id: "ab".repeat(32), name: "Desk" });
-    const readAgentTypeFiles = mock(async () => { throw new Error("Agent type files could not be read"); });
-    const { service, logs } = makeService({ readAgentTypeFiles });
+    const readAgentTypePublishSnapshot = mock(async () => { throw new Error("SSH files could not be read"); });
+    const { service, logs } = makeService({ readAgentTypePublishSnapshot });
     try {
       await service.bootIfPaired();
       expect(await service.publishAgentTypes()).toEqual([
-        { name: "Laptop", error: "Agent type files could not be read" },
-        { name: "Desk", error: "Agent type files could not be read" },
+        { name: "Laptop", error: "SSH files could not be read" },
+        { name: "Desk", error: "SSH files could not be read" },
       ]);
-      expect(readAgentTypeFiles).toHaveBeenCalledTimes(1);
-      expect(logs.some(line => line.includes("transfer started: publish-agent-types"))).toBe(false);
+      expect(readAgentTypePublishSnapshot).toHaveBeenCalledTimes(1);
+      expect(logs.some(line => line.includes(`transfer started: ${AGENT_TYPE_PUBLISH_OP}`))).toBe(false);
     } finally { await service.shutdown(); }
   });
 
   test("reports a peer unpaired during the local snapshot", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop" });
-    const { service } = makeService({ readAgentTypeFiles: async () => {
+    const { service } = makeService({ readAgentTypePublishSnapshot: async () => {
       await removePeer(ID_REMOTE);
-      return [];
+      return empty;
     } });
     try {
       await service.bootIfPaired();
@@ -2959,20 +2965,20 @@ describe("PeerService agent type publishing", () => {
 
   test("reports endpoint ownership for each paired peer and returns an empty result after unpairing the last", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop" });
-    const readAgentTypeFiles = mock(async () => []);
-    const { service } = makeService({ readAgentTypeFiles, acquireLock: async () => ({ acquired: false, ownerPid: 123 }) });
+    const readAgentTypePublishSnapshot = mock(async () => empty);
+    const { service } = makeService({ readAgentTypePublishSnapshot, acquireLock: async () => ({ acquired: false, ownerPid: 123 }) });
     try {
       await service.bootIfPaired();
       expect(await service.publishAgentTypes()).toEqual([{ name: "Laptop", error: "Peering is disabled: ib watch pid 123 owns the endpoint." }]);
       await removePeer(ID_REMOTE);
       expect(await service.publishAgentTypes()).toEqual([]);
-      expect(readAgentTypeFiles).not.toHaveBeenCalled();
+      expect(readAgentTypePublishSnapshot).not.toHaveBeenCalled();
     } finally { await service.shutdown(); }
   });
 
   test("states that no publish was attempted for a peer whose first connection is pending", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop" });
-    const { service, endpoint } = makeService({ readAgentTypeFiles: async () => [] });
+    const { service, endpoint } = makeService({ readAgentTypePublishSnapshot: async () => empty });
     endpoint.connectImpl = () => new Promise(() => {});
     try {
       await service.bootIfPaired();
@@ -2984,21 +2990,25 @@ describe("PeerService agent type publishing", () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop" });
     const types = join(home, ".itsybitsy", "agent-types");
     await Bun.write(join(types, "old.md"), "Old instructions\n");
+    const ssh = join(home, ".itsybitsy", "ssh");
+    await Bun.write(join(ssh, "config"), "Old config\n");
     const defaults = defaultPeerServiceDeps("Desk", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null);
-    const readAgentTypeFiles = mock(async () => []);
+    const readAgentTypePublishSnapshot = mock(async () => empty);
     const { service, endpoint } = makeService({
       remoteStartDenial: "Only a human can start an agent on another machine",
-      readAgentTypeFiles, replaceAgentTypeFiles: defaults.replaceAgentTypeFiles,
+      readAgentTypePublishSnapshot, replaceAgentTypePublishSnapshot: defaults.replaceAgentTypePublishSnapshot,
     });
     endpoint.connectImpl = () => new Promise(() => {});
     await service.bootIfPaired();
     const conn = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
     try {
       const files = [{ name: "worker.md", content: "New instructions\n" }];
-      await requestPublishAgentTypes(conn, encodeAgentTypePublish(files), "Desk", createFakeClock().setTimer);
-      expect(await defaults.readAgentTypeFiles!()).toEqual(files);
+      const snapshot = { files, ssh: null };
+      await requestPublishAgentTypes(conn, encodeAgentTypePublish(snapshot), "Desk", createFakeClock().setTimer);
+      expect(await defaults.readAgentTypePublishSnapshot!()).toEqual(snapshot);
       expect(await Bun.file(join(types, "old.md")).exists()).toBe(false);
-      expect(readAgentTypeFiles).not.toHaveBeenCalled();
+      await expect(stat(ssh)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(readAgentTypePublishSnapshot).not.toHaveBeenCalled();
     } finally {
       conn.close(PEER_CLOSE.done, "done");
       await service.shutdown();

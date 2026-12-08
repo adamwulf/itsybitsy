@@ -97,6 +97,8 @@ export interface PathAccessTable extends PathsConfig {
 }
 
 export interface SandboxProfileParams {
+  /** Exact user and main-checkout script names read by worktree launch hooks. */
+  worktreeHooks?: string[];
   AGENTDIR: string;
   WORKTREE: string;
   GITDIR: string;
@@ -1478,6 +1480,10 @@ export function generateProfile(
     lines.push(`(allow file-read* ${matcher})`);
     lines.push(entry.op === "write" ? `(allow file-write* ${matcher})` : denyRule(`file-write* ${matcher}`, tag));
   });
+
+  for (const hook of params.worktreeHooks ?? []) {
+    lines.push(`(allow file-read* (literal "${escapeSbplString(hook)}"))`);
+  }
 
   config.rawAllow.forEach((entry, index) => {
     if (!isBalancedSandboxExpression(entry)) {

@@ -339,6 +339,22 @@ Press `?` in the dashboard for this list.
 
 ## Hooks
 
+### Worktree setup before the agent CLI starts
+
+Create either or both of these Bash files. Itsybitsy runs them in order on each start
+or resume of an agent with its own worktree, including a rehire.
+
+1. `~/.itsybitsy/hooks/worktree.sh` for setup shared across repositories.
+2. `<main-checkout>/.itsybitsy/hooks/worktree.sh` for repository-specific setup.
+
+For example, the repository hook for a Bun project can contain `bun install --frozen-lockfile`.
+The file can stay gitignored. Each script runs in a separate Bash process with the
+agent's worktree root as its working directory. A readable file is sufficient.
+When the agent uses the kernel sandbox, the hooks run under its profile and egress proxy.
+Output goes to the agent's `agent.log`. A nonzero exit stops the remaining hooks and the CLI launch.
+
+### Claude Code hooks
+
 Claude Code hooks are how itsybitsy steers Claude. There are two groups: the hooks for **your own** Claude session, which you install once, and the hooks for **agent** sessions, which itsybitsy writes for you.
 
 ### Your own Claude session: install both

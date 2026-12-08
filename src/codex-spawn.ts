@@ -137,6 +137,7 @@ export interface BuildCodexStartContentInput {
    * Required when `sandboxEnabled` is true and omitted when it is false.
    */
   sandboxScriptPreamble?: string;
+  worktreeHooks?: string;
   /** `sandbox-exec -f ... -D ...` prefix; required only in enabled mode. */
   sandboxExecPrefix?: string;
 }
@@ -210,7 +211,7 @@ unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
 
 AGENT_LOG=${qStartAgentLog}
 STDERR_LOG=${qStartStderrLog}
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [start.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}${loopbackEnv}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [start.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}${loopbackEnv}${input.worktreeHooks ?? ""}
 
 log ${shellQuote(`Starting codex -m ${input.codexModel}${nativeProtectionOverrides} (codex agent id=${input.agentId})`)}
 log "PWD=$(pwd) which_codex=$(which codex 2>&1)"
@@ -363,6 +364,7 @@ export interface BuildCodexResumeContentInput {
    * Required when `sandboxEnabled` is true and omitted when it is false.
    */
   sandboxScriptPreamble?: string;
+  worktreeHooks?: string;
   /** `sandbox-exec -f ... -D ...` prefix; required only in enabled mode. */
   sandboxExecPrefix?: string;
 }
@@ -443,7 +445,7 @@ unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
 
 AGENT_LOG=${qResumeAgentLog}
 STDERR_LOG=${qResumeStderrLog}
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [resume.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}${loopbackEnv}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [resume.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}${loopbackEnv}${input.worktreeHooks ?? ""}
 
 log "Resuming codex resume ${input.codexSessionId} (codex agent id=${input.agentId})"
 log "PWD=$(pwd) which_codex=$(which codex 2>&1)"

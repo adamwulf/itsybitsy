@@ -6,6 +6,7 @@ import { ackOwner, coordinatorAckOwner, type AckCaller } from "./ack-ownership";
 import { canonicalRepoPath, sameRepoPath } from "./repo-identity";
 export { getRepoId } from "./repo-id";
 import * as runtimeNames from "./runtime-names";
+import { worktreeHookPaths, worktreeHookPreamble } from "./worktree-hooks";
 /**
  * Async wrappers for ib mutation commands.
  * Git operations target the agent's repo via `git -C <repoPath>` rather than
@@ -1301,6 +1302,7 @@ async function prepareSandbox(
   repoPath: string,
   canSpawnChildren: boolean,
   agentCli: AgentCli,
+  worktreeHooks: string[],
 ): Promise<PreparedSandbox> {
   const platform = sandboxPlatformOverride ?? process.platform;
   const sandboxExecPath = await resolveSandboxExecPath(runner, { platform });
@@ -1327,6 +1329,7 @@ async function prepareSandbox(
     TMUXSOCK: resolveTmuxSocketDir(uid),
     canSpawnChildren,
     HOME: userHome(),
+    worktreeHooks,
   };
   if (agentCli === "claude") {
     params.PROJECTDIR = claudeProjectDirFor(workPath);
@@ -1870,6 +1873,8 @@ export async function resumeAgent(
       return { ok: false, exitCode: 1, stdout: "", stderr: message };
     }
 
+    const worktreeHooks = agent.meta.worktree !== false && workPath === repoDir
+      ? worktreeHookPaths(agent.repoPath) : [];
     let preparedResumeSandbox: PreparedSandbox | null = null;
     // Stop leftovers before either mode resumes. This is important when refresh
     // toggles enabled -> disabled for an already-stopped agent whose launcher
@@ -1896,6 +1901,7 @@ export async function resumeAgent(
           agent.repoPath,
           resumeCanSpawnChildren,
           resumeCli,
+          worktreeHooks,
         );
         await mutateAgentMeta(agentDir, (meta) => {
           meta.sandbox = frozenConfig;
@@ -1946,6 +1952,7 @@ export async function resumeAgent(
         ))} `
       : "";
 
+    const resumeHooks = worktreeHookPreamble(worktreeHooks, workPath, sandboxResumeLaunchPrefix);
     if (isCodexBackedCli(resumeCli)) {
       // ── Codex resume branch (SPEC §5.8 + §6 Phase 7) ─────────────────────────
       // Read codex's rollout/session id (NOT the claude session_id UUID).
@@ -2084,6 +2091,7 @@ export async function resumeAgent(
           contextWindow: resumeCli === "lmstudio" ? await detectLmStudioContextWindow(modelFlagValue) : undefined,
           sandboxEnabled: frozenConfig.enabled,
           sandboxScriptPreamble: preparedResumeSandbox ? sandboxResumePreamble : undefined,
+          worktreeHooks: resumeHooks,
           sandboxExecPrefix: preparedResumeSandbox ? sandboxResumeLaunchPrefix.trimEnd() : undefined,
         });
       } catch (err) {
@@ -2220,6 +2228,7 @@ export async function resumeAgent(
         absStderrLog: join(agentDir, "claude.stderr.log"),
         sandboxEnabled: frozenConfig.enabled,
         sandboxScriptPreamble: preparedResumeSandbox ? sandboxResumePreamble : undefined,
+        worktreeHooks: resumeHooks,
         sandboxExecPrefix: preparedResumeSandbox ? sandboxResumeLaunchPrefix.trimEnd() : undefined,
       });
       await Bun.write(resumeScript, agyResumeContent);
@@ -2310,7 +2319,7 @@ export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
 
 AGENT_LOG=${qAgentLog}
 STDERR_LOG=${qResumeStderrLog}
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [resume.sh] $1" >> "$AGENT_LOG"; }${sandboxResumePreamble}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [resume.sh] $1" >> "$AGENT_LOG"; }${sandboxResumePreamble}${resumeHooks}
 
 log "Starting claude --resume ${sessionId} ${claudeArgs}"
 log "PWD=$(pwd) which_claude=$(which claude 2>&1)"
@@ -7388,6 +7397,13 @@ async function spawnAgent(
     }
   }
 
+  let worktreeHooks: string[];
+  try {
+    worktreeHooks = useWorktree ? worktreeHookPaths(rootRepoPath) : [];
+  } catch (err) {
+    return { ok: false, exitCode: 1, stdout: "", stderr: `Could not inspect worktree hooks: ${err}` };
+  }
+
   // 8. Generate agent ID
   let id: string;
   if (coordinatorMode) {
@@ -8076,6 +8092,7 @@ async function spawnAgent(
         rootRepoPath,
         spawnCanSpawnChildren,
         agentCli,
+        worktreeHooks,
       );
       initialMetaJson.sandbox_proxy_port = preparedSandbox.proxyPort;
       await writeMetaJsonAtomic(agentDir, initialMetaJson);
@@ -8266,6 +8283,7 @@ echo ""
       ))} `
     : "";
 
+  const startHooks = worktreeHookPreamble(worktreeHooks, workPath, sandboxLaunchPrefix);
   let startContent: string;
   if (isCodexBackedCli(agentCli)) {
     // Codex spawn branch — the builder owns Codex's native approval/sandbox
@@ -8299,6 +8317,7 @@ echo ""
         pathGrants: codexPathGrants,
         sandboxEnabled: resolvedSandboxConfig.enabled,
         sandboxScriptPreamble: preparedSandbox ? sandboxStartPreamble : undefined,
+        worktreeHooks: startHooks,
         sandboxExecPrefix: preparedSandbox ? sandboxLaunchPrefix.trimEnd() : undefined,
       });
     } catch (err) {
@@ -8334,6 +8353,7 @@ echo ""
       absStderrLog: join(agentDir, "claude.stderr.log"),
       sandboxEnabled: resolvedSandboxConfig.enabled,
       sandboxScriptPreamble: preparedSandbox ? sandboxStartPreamble : undefined,
+      worktreeHooks: startHooks,
       sandboxExecPrefix: preparedSandbox ? sandboxLaunchPrefix.trimEnd() : undefined,
     });
   } else {
@@ -8349,7 +8369,7 @@ export CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1
 
 AGENT_LOG=${qStartAgentLog}
 STDERR_LOG=${qStartStderrLog}
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [start.sh] $1" >> "$AGENT_LOG"; }${sandboxStartPreamble}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [start.sh] $1" >> "$AGENT_LOG"; }${sandboxStartPreamble}${startHooks}
 
 log "Starting claude --session-id ${sessionUuid} ${claudeArgs}"
 log "PWD=$(pwd) which_claude=$(which claude 2>&1)"

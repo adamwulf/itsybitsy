@@ -56,11 +56,12 @@ test("optional user and main-checkout hooks run independently in the worktree be
 });
 
 test("hook failure preserves diagnostics and exit status and stops the launch", async () => {
-  const path = await writeHook(home, "echo setup-failed >&2; exit 23");
+  const diagnostics = `setup failed\n  detail: ${"x".repeat(70_000)}\nlast line`;
+  const path = await writeHook(home, `printf '%s\\n' ${shellQuote(diagnostics)} >&2\nexit 23`);
   await writeHook(repo, "echo should-not-run");
   expect(await launch()).toBe(23);
   expect(await Bun.file(join(root, "agent.log")).text()).toBe(
-    `Running worktree hook: ${path}\nsetup-failed\nWorktree hook failed (exit=23): ${path} [attempt 0 23]\n`,
+    `Running worktree hook: ${path}\n${diagnostics}\nWorktree hook failed (exit=23): ${path} [attempt 0 23]\n`,
   );
   const gone = { run: async () => ({ exitCode: 1, stdout: "", stderr: "" }) };
   await appendFile(join(root, "agent.log"), "delayed sandbox diagnostic\n".repeat(4000));
@@ -68,11 +69,22 @@ test("hook failure preserves diagnostics and exit status and stops the launch", 
   expect(await waitForWorktreeHooks([path], "%9", gone, root, "another-attempt", 0)).toContain("interrupted");
 });
 
+test("a failed worktree setup command writes its stderr to agent.log", async () => {
+  await rm(worktree, { recursive: true });
+  await writeHook(home, "touch setup-ran");
+  expect(await launch()).toBe(1);
+  expect(await Bun.file(join(root, "agent.log")).text()).toContain(`cd: ${worktree}: No such file or directory`);
+  expect(await Bun.file(join(root, "setup-ran")).exists()).toBe(false);
+});
+
 test("a worktree path redirected to the main checkout cannot run setup", async () => {
   await rm(worktree, { recursive: true });
   await symlink(repo, worktree);
   await writeHook(home, "touch setup-ran");
   expect(await launch()).toBe(1);
+  expect(await Bun.file(join(root, "agent.log")).text()).toContain(
+    `Worktree setup resolved to an unexpected directory: ${repo} (expected ${worktree})`,
+  );
   expect(await Bun.file(join(repo, "setup-ran")).exists()).toBe(false);
 });
 

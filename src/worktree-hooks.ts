@@ -29,13 +29,18 @@ export function worktreeHookPreamble(hooks: string[], repoPath: string, workPath
   }
   return `
 # Retain setup failures until the caller has read their status from this pane.
-tmux set-option -w -t "$TMUX_PANE" remain-on-exit on || exit 1
+tmux set-option -w -t "$TMUX_PANE" remain-on-exit on 2>> "$AGENT_LOG" || exit 1
 hook_index=0
 trap - HUP
 set -m
 (
     trap - HUP
-    cd -P -- ${shellQuote(workPath)} && [[ "$PWD" == ${shellQuote(root)} ]] || exit 1
+    cd -P -- ${shellQuote(workPath)} || exit 1
+    expected_worktree=${shellQuote(root)}
+    if [[ "$PWD" != "$expected_worktree" ]]; then
+        log "Worktree setup resolved to an unexpected directory: $PWD (expected $expected_worktree)"
+        exit 1
+    fi
     ${sandbox ? `hook_tmp=$(mktemp -d "\${TMPDIR:-/tmp}/ib-worktree-hook.XXXXXXXX") || exit 1
     trap 'rm -rf -- "$hook_tmp"' EXIT
     hook_tmp=$(cd -P -- "$hook_tmp" && pwd -P) || exit 1` : ""}
@@ -49,9 +54,9 @@ set -m
         }
         hook_index=$((hook_index + 1))
     done
-) || exit $?
+) 2>> "$AGENT_LOG" || exit $?
 set +m
-tmux set-option -p -t "$TMUX_PANE" @ib-worktree-setup ready || exit 1
+tmux set-option -p -t "$TMUX_PANE" @ib-worktree-setup ready 2>> "$AGENT_LOG" || exit 1
 `;
 }
 

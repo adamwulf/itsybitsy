@@ -46,7 +46,9 @@ tasks. A model loaded Just-in-Time reports its active context window once LM
 Studio loads it.
 
 Each new agent uses the first ID in your list that the local server advertises
-in `/v1/models`. IDs are case-sensitive. In this example, a laptop advertising
+in `/v1/models`. IDs are case-sensitive. Commas separate choices, so give
+a model with a comma in its custom ID a comma-free alias in LM Studio.
+In this example, a laptop advertising
 both models uses `openai/gpt-oss-20b`. A laptop advertising only the Qwen model
 uses that one. If none match, creation stops and reports the requested IDs.
 Resume uses the ID chosen at creation. When Just-in-Time loading is disabled,

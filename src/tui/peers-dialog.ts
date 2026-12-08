@@ -565,6 +565,7 @@ function buildPairingContent(d: PeersDialogState, view: PeerServiceView, innerWi
     const focused = d.selectedPeerId === null && !d.publishFocused;
     lines.push(`${BOLD}Pair with id${RESET}`);
     lines.push(inputLine(d.idValue, innerWidth, focused));
+    lines.push("");
     const publishButton = truncatePeerField("[ Publish agent types ]", innerWidth);
     lines.push(d.publishFocused ? `${BOLD}${GREEN}${publishButton}${RESET}` : publishButton);
     error();

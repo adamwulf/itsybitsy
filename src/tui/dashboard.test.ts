@@ -10003,8 +10003,11 @@ describe("setup Peers tab", () => {
     expect(out).toContain("Paired peers");
     expect(out).toContain("none yet");
     expect(out).toContain("Pair with id");
-    expect(out.split("\n").findIndex(row => row.includes("[ Publish agent types ]")))
-      .toBe(out.split("\n").findIndex(row => row.includes("> █")) + 1);
+    const rows = out.split("\n");
+    const inputRow = rows.findIndex(row => row.includes("> █"));
+    expect(inputRow).toBeGreaterThanOrEqual(0);
+    expect(rows[inputRow + 1]).toMatch(/^│ +│$/);
+    expect(rows[inputRow + 2]).toContain("[ Publish agent types ]");
     expect(out).toContain("Enter: pair    Esc: close");
   });
 

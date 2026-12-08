@@ -9036,8 +9036,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
 
   test("sandbox-enabled start.sh wraps both Claude branches and exports only proxy vars", async () => {
     await writeSandboxType();
-    const hook = join(tempDir, ".itsybitsy", "hooks", "worktree.sh");
-    await Bun.write(hook, "echo setup");
     setSandboxPortAllocatorForTesting(() => 43123);
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
@@ -9052,9 +9050,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const meta = await Bun.file(join(agentDir, "meta.json")).json();
     const domains = await Bun.file(join(agentDir, "sandbox-domains.txt")).text();
 
-    expect(profile).toContain(`(allow file-read* (literal "${canonicalizeSandboxPath(hook)}"))`);
-    expect(start).toMatch(/sandbox-log-gate [^\n]+sandbox-exec[^\n]+ \/bin\/bash "\$hook"/);
-    expect(start.indexOf('Running worktree hook')).toBeLessThan(start.indexOf('Starting claude'));
     expect(start).toContain("export http_proxy=\"http://localhost:$PROXY_PORT\"");
     expect(start).toContain(`setsid ${sandboxDenialExecPrefix("'/usr/bin/sandbox-exec' -f")}`);
     expect(start).toContain(`    ${sandboxDenialExecPrefix("'/usr/bin/sandbox-exec' -f")}`);
@@ -9204,6 +9199,42 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       expect(await Bun.file(join(agentsDir, item.name, "start.sh")).exists()).toBe(false);
       expect(await Bun.file(join(agentsDir, item.name, "agent.log")).text()).toContain(item.message);
     }
+  });
+
+  test("spawn and resume report sandboxed setup failure before starting a CLI session", async () => {
+    await writeSandboxType();
+    const hook = join(tempDir, ".itsybitsy", "hooks", "worktree.sh");
+    await Bun.write(hook, "exit 23");
+    const calls: string[][] = [];
+    const runner = sandboxSpawnRunner();
+    const failHook = (cmd: string[]) => {
+      calls.push(cmd);
+      if (cmd.includes("worktree-hook")) return makeSpawnResult("", 23);
+      if (cmd.includes("has-session")) return makeSpawnResult("", 1);
+      return runner(cmd);
+    };
+    setNewAgentSpawnRunner(failHook);
+    setNukeResumeSpawnRunner(failHook);
+    const id = "failed-hook";
+    const agentDir = join(agentsDir, id);
+    const spawned = await callNewAgent("run setup", { name: id, type: "sandboxed" });
+    expect(spawned.ok).toBe(false);
+    expect(spawned.stderr).toContain("Worktree hook failed (exit=23)");
+    const meta = await Bun.file(join(agentDir, "meta.json")).json();
+    expect(meta.state).toBe("stopped");
+    const resumed = await resumeAgent(makeAgent(id, tempDir, "stopped", meta));
+    expect(resumed.ok).toBe(false);
+    expect(resumed.stderr).toContain("Worktree hook failed (exit=23)");
+    const invocations = calls.filter(cmd => cmd.includes("worktree-hook"));
+    expect(invocations).toHaveLength(2);
+    for (const cmd of invocations) {
+      expect(cmd[0]).toBe("/usr/bin/sandbox-exec");
+      expect(cmd).toContain(join(agentDir, "repo"));
+      expect(cmd).toContain(canonicalizeSandboxPath(hook));
+    }
+    expect(await Bun.file(sandboxProfilePath(agentDir)).text()).toContain(
+      `(allow file-read* (literal "${canonicalizeSandboxPath(hook)}"))`);
+    expect(calls.some(cmd => cmd.includes("new-session"))).toBe(false);
   });
 
   test("sandbox resume replays frozen profile, reallocates proxy port, and wraps both branches", async () => {

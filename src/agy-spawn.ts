@@ -153,7 +153,6 @@ export interface BuildAgyStartContentInput {
    * (src/sandbox-launch.ts). Required only when `sandboxEnabled` is true.
    */
   sandboxScriptPreamble?: string;
-  worktreeHooks?: string;
   /** `sandbox-exec -f ... -D ...` prefix; required only in enabled mode. */
   sandboxExecPrefix?: string;
 }
@@ -208,7 +207,7 @@ unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
 
 AGENT_LOG=${qStartAgentLog}
 STDERR_LOG=${qStartStderrLog}
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [start.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}${input.worktreeHooks ?? ""}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [start.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}
 
 log "Starting agy ${agyModelLogDesc(input.agyModel)} --mode=accept-edits (agy agent id=${input.agentId})"
 log "PWD=$(pwd) which_agy=$(which agy 2>&1)"
@@ -326,7 +325,6 @@ export interface BuildAgyResumeContentInput {
    * (src/sandbox-launch.ts). Required only when `sandboxEnabled` is true.
    */
   sandboxScriptPreamble?: string;
-  worktreeHooks?: string;
   /** `sandbox-exec -f ... -D ...` prefix; required only in enabled mode. */
   sandboxExecPrefix?: string;
 }
@@ -372,7 +370,7 @@ unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
 
 AGENT_LOG=${qResumeAgentLog}
 STDERR_LOG=${qResumeStderrLog}
-log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [resume.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}${input.worktreeHooks ?? ""}
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] [resume.sh] $1" >> "$AGENT_LOG"; }${sandboxPreamble}
 
 log "Resuming agy --conversation ${input.conversationId} ${agyModelLogDesc(input.agyModel)} (agy agent id=${input.agentId})"
 log "PWD=$(pwd) which_agy=$(which agy 2>&1)"

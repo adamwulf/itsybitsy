@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetUserHome, setUserHome } from "./home";
 import { runtimeDir } from "./runtime-names";
-import { worktreeHookPaths, worktreeHookPreamble } from "./worktree-hooks";
+import { worktreeHookPaths, runWorktreeHooks } from "./worktree-hooks";
+import { SpawnContext } from "./types";
 
 let root: string, home: string, repo: string, worktree: string;
 
@@ -30,14 +31,6 @@ async function writeHook(base: string, body: string) {
   return path;
 }
 
-function launch() {
-  const preamble = worktreeHookPreamble(worktreeHookPaths(repo), worktree, "");
-  const script = 'log() { echo "$1" >> "$AGENT_LOG"; }\n' + preamble + 'echo cli >> "$AGENT_LOG"';
-  return Bun.spawn(["/bin/bash", "-c", script], {
-    cwd: root, env: { ...process.env, AGENT_LOG: join(root, "agent.log") },
-  }).exited;
-}
-
 test("optional user and main-checkout hooks run independently in the worktree before the CLI", async () => {
   expect(worktreeHookPaths(repo)).toEqual([]);
   await writeHook(worktree, "exit 93");
@@ -45,19 +38,19 @@ test("optional user and main-checkout hooks run independently in the worktree be
   expect(worktreeHookPaths(repo)).toEqual([userHook]);
   const repoHook = await writeHook(repo, 'echo "repo $PWD"; test -z "$HOOK_LOCAL"');
   expect(worktreeHookPaths(repo)).toEqual([userHook, repoHook]);
-  expect(await launch()).toBe(0);
+  await runWorktreeHooks(worktreeHookPaths(repo), worktree, root, null, new SpawnContext());
   const log = await Bun.file(join(root, "agent.log")).text();
-  expect(log.split("\n")).toEqual([
-    `Running worktree hook: ${userHook}`, `user ${worktree}`,
-    `Running worktree hook: ${repoHook}`, `repo ${worktree}`, "cli", "",
-  ]);
+  expect(log).toContain(`user ${worktree}\n`);
+  expect(log).toContain(`repo ${worktree}\n`);
+  expect(log.indexOf(`user ${worktree}`)).toBeLessThan(log.indexOf(`repo ${worktree}`));
 });
 
 test("hook failure preserves diagnostics and exit status and stops the launch", async () => {
   const path = await writeHook(home, "echo setup-failed >&2; exit 23");
   await writeHook(repo, "echo should-not-run");
-  expect(await launch()).toBe(23);
-  expect(await Bun.file(join(root, "agent.log")).text()).toBe(
-    `Running worktree hook: ${path}\nsetup-failed\nWorktree hook failed (exit=23): ${path}\n`,
-  );
+  await expect(runWorktreeHooks(worktreeHookPaths(repo), worktree, root, null, new SpawnContext()))
+    .rejects.toThrow(`Worktree hook failed (exit=23): ${path}`);
+  const log = await Bun.file(join(root, "agent.log")).text();
+  expect(log).toContain("setup-failed");
+  expect(log).not.toContain("should-not-run");
 });

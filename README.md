@@ -347,11 +347,15 @@ or resume of an agent with its own worktree, including a rehire.
 1. `~/.itsybitsy/hooks/worktree.sh` for setup shared across repositories.
 2. `<main-checkout>/.itsybitsy/hooks/worktree.sh` for repository-specific setup.
 
-For example, the repository hook for a Bun project can contain `bun install --frozen-lockfile`.
 The file can stay gitignored. Each script runs in a separate Bash process with the
-agent's worktree root as its working directory. A readable file is sufficient.
-When the agent uses the kernel sandbox, the hooks run under its profile and egress proxy.
-Output goes to the agent's `agent.log`. A nonzero exit stops the remaining hooks and the CLI launch.
+agent's worktree root as its working directory. For example, `mkdir -p .cache/build`
+creates a build directory in each worktree. A regular file needs no executable bit.
+With the kernel sandbox enabled, hooks use the agent's filesystem and network policy.
+A symlink's target must already be readable under that policy. With the kernel sandbox
+disabled, Bash runs with the launching user's permissions.
+
+The launch waits for both hooks. If either exits nonzero, the command reports the
+failing path and status, leaves the agent stopped, and preserves output in its `agent.log`.
 
 ### Claude Code hooks
 

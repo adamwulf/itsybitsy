@@ -190,6 +190,13 @@ export HTTP_PROXY="$http_proxy"
 export HTTPS_PROXY="$http_proxy"
 export no_proxy="localhost,127.0.0.1,::1"
 export NO_PROXY="$no_proxy"
+# SwiftPM supplies its own GIT_SSH_COMMAND when unset, overriding core.sshCommand.
+# Carry the installed sandbox wrapper into package checkouts along with the proxy.
+if [[ -z \${GIT_SSH_COMMAND+x} && -z \${GIT_SSH+x} && -x "$HOME/.itsybitsy/ssh/git-ssh" ]] &&
+   [[ "$(/usr/bin/git config --get core.sshCommand)" == "$HOME/.itsybitsy/ssh/git-ssh" ]]; then
+    printf -v GIT_SSH_COMMAND '%q' "$HOME/.itsybitsy/ssh/git-ssh"
+    export GIT_SSH_COMMAND
+fi
 # Tell whoever watches the pane that a CLI announcing its own yolo / full-access
 # mode still runs INSIDE the Seatbelt wrapper below. Pane only, not agent.log.
 echo "itsybitsy sandbox ENABLED: this agent runs inside the itsybitsy macOS Seatbelt sandbox; network goes only through its proxy (pid $(cat "$PROXY_PID_FILE" 2>/dev/null), localhost:$PROXY_PORT)."

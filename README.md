@@ -157,6 +157,8 @@ A sandboxed agent cannot use `git@github.com:` remotes out of the box. Its proxy
 
    `ssh-keygen -F` does not generate a key. It copies GitHub's public host key out of your own `known_hosts`, so the sandboxed `ssh` can verify it is talking to GitHub. The wrapper tunnels only when `http_proxy` points at a localhost port, which is how a sandboxed agent reaches its proxy. Everywhere else it runs plain `ssh`, so your own git works as before.
 
+   On sandbox start and resume, itsybitsy exports the configured wrapper as `GIT_SSH_COMMAND` if Git selects the installed executable above and the session has neither `GIT_SSH_COMMAND` nor `GIT_SSH` set. This lets SwiftPM use the same tunnel for packages and nested submodules, including HTTPS URLs that Git rewrites to SSH. SwiftPM otherwise supplies its own SSH command, which takes precedence over Git's configuration.
+
 3. Load your key into `ssh-agent`: `ssh-add --apple-use-keychain ~/.ssh/id_ed25519` (use your key's file name). `ssh-agent` forgets keys at reboot. To reload yours automatically, add `AddKeysToAgent yes` and `UseKeychain yes` under `Host *` in `~/.ssh/config`.
 
 4. New agents pick up the domain on spawn. For running agents, run `ib sandbox refresh --all` in each repository. To let agents fetch and push without permission prompts, add `Bash(git fetch:*)`, `Bash(git pull:*)` and `Bash(git push:*)` to `permissions.allow`. Check from an agent with `git ls-remote origin`.

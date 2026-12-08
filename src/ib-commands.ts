@@ -1952,7 +1952,8 @@ export async function resumeAgent(
         ))} `
       : "";
 
-    const resumeHooks = worktreeHookPreamble(worktreeHooks, agent.repoPath, workPath, preparedResumeSandbox);
+    const setupAttempt = crypto.randomUUID();
+    const resumeHooks = worktreeHookPreamble(worktreeHooks, agent.repoPath, workPath, preparedResumeSandbox, setupAttempt);
     if (isCodexBackedCli(resumeCli)) {
       // ── Codex resume branch (SPEC §5.8 + §6 Phase 7) ─────────────────────────
       // Read codex's rollout/session id (NOT the claude session_id UUID).
@@ -2429,7 +2430,7 @@ ${qAbsExitScript}
       await logAgent(agentDir, `[resume] tmux new-session failed: exit=${tmuxResult.exitCode} stderr=${tmuxResult.stderr}`);
       return { ok: false, exitCode: 1, stdout: "", stderr: `Could not create tmux session '${tmuxSession}'` };
     }
-    const setupError = await waitForWorktreeHooks(worktreeHooks, tmuxResult.stdout.trim(), nukeResumeSpawnCtx, agentDir);
+    const setupError = await waitForWorktreeHooks(worktreeHooks, tmuxResult.stdout.trim(), nukeResumeSpawnCtx, agentDir, setupAttempt);
     if (setupError) {
       await logAgent(agentDir, `[resume] ${setupError}`);
       return { ok: false, exitCode: 1, stdout: "", stderr: setupError };
@@ -8289,7 +8290,8 @@ echo ""
       ))} `
     : "";
 
-  const startHooks = worktreeHookPreamble(worktreeHooks, rootRepoPath, workPath, preparedSandbox);
+  const setupAttempt = crypto.randomUUID();
+  const startHooks = worktreeHookPreamble(worktreeHooks, rootRepoPath, workPath, preparedSandbox, setupAttempt);
   let startContent: string;
   if (isCodexBackedCli(agentCli)) {
     // Codex spawn branch — the builder owns Codex's native approval/sandbox
@@ -8499,7 +8501,7 @@ ${qStartExitScript}
     const suffix = err ? `: ${err}` : "";
     return { ok: false, exitCode: 1, stdout: "", stderr: `Error: could not create tmux session '${tmuxSession}'${suffix}` };
   }
-  const setupError = await waitForWorktreeHooks(worktreeHooks, tmuxResult.stdout.trim(), newAgentSpawnCtx, agentDir);
+  const setupError = await waitForWorktreeHooks(worktreeHooks, tmuxResult.stdout.trim(), newAgentSpawnCtx, agentDir, setupAttempt);
   if (setupError) {
     await writeAgentState(agentDir, "stopped");
     await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: ${setupError}`);

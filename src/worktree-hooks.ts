@@ -6,6 +6,7 @@ import { canonicalizeSandboxPath } from "./sandbox";
 import { shellQuote } from "./validation";
 import { sandboxExecShellPrefix, type SandboxCommandRunner } from "./sandbox-launch";
 import { sandboxDenialExecPrefix } from "./sandbox-log-launch";
+import { readBoundedRegularFile } from "./pinned-directory";
 
 export function worktreeHookPaths(repoPath: string): string[] {
   // Resolve aliases in the checkout/home path, but never follow a hook symlink
@@ -17,7 +18,7 @@ export function worktreeHookPaths(repoPath: string): string[] {
 
 export function worktreeHookPreamble(hooks: string[], repoPath: string, workPath: string, sandbox: {
   profilePath: string; parameterValues: Record<string, string>; sandboxExecPath: string;
-} | null): string {
+} | null, attempt: string): string {
   if (!hooks.length) return "";
   const root = join(canonicalizeSandboxPath(repoPath), relative(repoPath, workPath));
   let prefix = "";
@@ -30,6 +31,8 @@ export function worktreeHookPreamble(hooks: string[], repoPath: string, workPath
 # Retain setup failures until the caller has read their status from this pane.
 tmux set-option -w -t "$TMUX_PANE" remain-on-exit on || exit 1
 hook_index=0
+trap - HUP
+set -m
 (
     trap - HUP
     cd -P -- ${shellQuote(workPath)} && [[ "$PWD" == ${shellQuote(root)} ]] || exit 1
@@ -40,13 +43,14 @@ hook_index=0
         log "Running worktree hook: $hook"
         ${prefix}/bin/bash "$hook" </dev/null >> "$AGENT_LOG" 2>&1 || {
             hook_status=$?
-            log "Worktree hook failed (exit=$hook_status): $hook"
+            log "Worktree hook failed (exit=$hook_status): $hook [${attempt} $hook_index $hook_status]"
             tmux set-option -p -t "$TMUX_PANE" @ib-worktree-setup "failed $hook_index $hook_status"
             exit "$hook_status"
         }
         hook_index=$((hook_index + 1))
     done
 ) || exit $?
+set +m
 tmux set-option -p -t "$TMUX_PANE" @ib-worktree-setup ready || exit 1
 `;
 }
@@ -54,7 +58,7 @@ tmux set-option -p -t "$TMUX_PANE" @ib-worktree-setup ready || exit 1
 /** The immutable pane ID prevents an interrupted launch from observing (or
  * closing) a replacement session that reused the agent's tmux name. */
 export async function waitForWorktreeHooks(
-  hooks: string[], pane: string, runner: SandboxCommandRunner, agentDir: string,
+  hooks: string[], pane: string, runner: SandboxCommandRunner, agentDir: string, attempt: string,
 ): Promise<string | null> {
   if (!hooks.length) return null;
   const log = join(agentDir, "agent.log");
@@ -63,10 +67,17 @@ export async function waitForWorktreeHooks(
     const result = await runner.run(["tmux", "display-message", "-p", "-t", pane, "#{pane_id} #{pane_dead} #{@ib-worktree-setup}"]);
     const [foundPane, dead, state, index, status] = result.stdout.trim().split(" ");
     if (result.exitCode !== 0 || foundPane !== pane) {
+      // The dashboard may have reaped the dead pane between polls. Its last
+      // failure is already in the log; distinguish this attempt from a resume.
+      const tail = await readBoundedRegularFile(log, 8192, true).catch(() => null);
+      const failure = tail && new RegExp(`\\[${attempt} (\\d+) (\\d+)\\]$`, "m").exec(tail.text);
+      if (failure && hooks[Number(failure[1])]) {
+        return `Worktree hook failed (exit=${failure[2]}): ${hooks[Number(failure[1])]}. See ${log}`;
+      }
       return `Worktree setup interrupted before the CLI started. See ${log}`;
     }
     if (state === "ready") return null;
-    if (state === "failed" || dead === "1") {
+    if (dead === "1") {
       await runner.run(["tmux", "kill-pane", "-t", pane]);
       return state === "failed" ? `Worktree hook failed (exit=${status}): ${hooks[Number(index)]}. See ${log}`
         : `Worktree setup stopped before the CLI started. See ${log}`;

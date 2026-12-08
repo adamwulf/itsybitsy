@@ -22,6 +22,7 @@
  */
 
 import { join } from "path";
+import { RUNTIME_DIR_NAME } from "./runtime-names";
 import { shellQuote } from "./validation";
 
 /**
@@ -192,9 +193,9 @@ export no_proxy="localhost,127.0.0.1,::1"
 export NO_PROXY="$no_proxy"
 # SwiftPM supplies its own GIT_SSH_COMMAND when unset, overriding core.sshCommand.
 # Carry the installed sandbox wrapper into package checkouts along with the proxy.
-if [[ -z \${GIT_SSH_COMMAND+x} && -z \${GIT_SSH+x} && -x "$HOME/.itsybitsy/ssh/git-ssh" ]] &&
-   [[ "$(/usr/bin/git config --get core.sshCommand)" == "$HOME/.itsybitsy/ssh/git-ssh" ]]; then
-    printf -v GIT_SSH_COMMAND '%q' "$HOME/.itsybitsy/ssh/git-ssh"
+if [[ -z \${GIT_SSH_COMMAND+x} && -z \${GIT_SSH+x} && -x "$HOME/${RUNTIME_DIR_NAME}/ssh/git-ssh" ]] &&
+   [[ "$(/usr/bin/git config --get core.sshCommand)" == "$HOME/${RUNTIME_DIR_NAME}/ssh/git-ssh" ]]; then
+    printf -v GIT_SSH_COMMAND '%q' "$HOME/${RUNTIME_DIR_NAME}/ssh/git-ssh"
     export GIT_SSH_COMMAND
 fi
 # Tell whoever watches the pane that a CLI announcing its own yolo / full-access

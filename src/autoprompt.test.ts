@@ -288,6 +288,10 @@ describe("parseCodexContextRemaining", () => {
     expect(parseCodexContextRemaining("")).toBeNull();
     expect(parseCodexContextRemaining("›\n  ? for shortcuts      23% context left")).toBe(23);
     expect(parseCodexContextRemaining("›\n  ? for shortcuts      100% context left")).toBeNull();
+    expect(parseCodexContextRemaining("›\n  23% context left")).toBe(23);
+    expect(parseCodexContextRemaining("›\n  Context 23% left")).toBe(23);
+    expect(parseCodexContextRemaining("›\n  Context 23% left · ~/repo")).toBe(23);
+    expect(parseCodexContextRemaining("Context 23% left")).toBeNull();
   });
 });
 

@@ -10,8 +10,9 @@ import { isCodexStatusLine, parseCodexState, stripAnsi, stripTrailingBlanks } fr
 /** Codex v0.174+ secondary hint line that appears directly beneath the main status bar. */
 export const CODEX_SECONDARY_HINT_LINE = /^(?:←\s*for agents\b|\?\s*for shortcuts\b|esc to interrupt\b)/i;
 
-/** Codex queued-message composer footer carrying the right-aligned context gauge (indicates an unsent draft). */
-const CODEX_HINT_CONTEXT_LINE = /^(?:tab to queue message|\? for shortcuts)\s+(\d{1,3})%\s+context left$/i;
+/** Codex can display the native right-aligned gauge alone or alongside a key hint. */
+const CODEX_HINT_CONTEXT_LINE = /^(?:(?:tab to queue message|\? for shortcuts)\s+)?(\d{1,3})%\s+context left$/i;
+const CODEX_CONTEXT_ITEM = /(?:^|\s·\s+)Context\s+(\d{1,3})%\s+left(?=$|\s+·\s|\s{2,})/i;
 
 /** Known Codex idle composer placeholder strings shown dimmed/plain when the composer is empty. */
 const CODEX_EMPTY_PLACEHOLDER = /^(?:Ask Codex to do anything|Improve documentation in @filename|Write tests for @filename|Explain this codebase|Summarize recent commits|Find and fix a bug in @filename|Implement \{feature\}|Run \/review on my current changes)$/i;
@@ -35,12 +36,10 @@ function isDimmedPlaceholder(rawAfterPrompt: string): boolean {
  * (`•`, `●`, `■`) or prompt lines (`›`).
  */
 export function isCodexBackedFooterLine(trimmed: string): boolean {
+  if (!trimmed || /^[›•●■]/.test(trimmed)) return false;
+  if (CODEX_CONTEXT_ITEM.test(trimmed)) return true;
   if (isCodexStatusLine(trimmed, true)) return true;
-  if (!trimmed || /^[›•●■]/.test(trimmed) || !trimmed.includes("·")) return false;
-  return (
-    /\s·\s+Context\s+\d{1,3}%\s+left(?:\s+·\s+.*|\s{2,}.*)?$/i.test(trimmed) ||
-    /\s·\s+(?:weekly\b.*\bleft\b|\d+[hm]\b.*\bleft\b)/i.test(trimmed)
-  );
+  return /\s·\s+(?:weekly\b.*\bleft\b|\d+[hm]\b.*\bleft\b)/i.test(trimmed);
 }
 
 /**
@@ -118,12 +117,12 @@ export function hasReadyCodexComposer(tmuxOutput: string): boolean {
 export function parseCodexContextRemaining(tmuxOutput: string): number | null {
   const lines = stripTrailingBlanks(stripAnsi(tmuxOutput).split("\n"));
   const footerIdx = findCodexFooterIndex(lines);
-  if (footerIdx < 0) return null;
+  if (footerIdx < 1 || !lines.slice(0, footerIdx).some(line => /^›(?:\s|$)/.test(line.trimStart()))) return null;
   const footer = lines[footerIdx]!.trim();
   const hint = CODEX_HINT_CONTEXT_LINE.exec(footer);
   // The built-in hint can show 100% before Codex has its first usage sample.
   if (hint?.[1] === "100") return null;
-  const match = hint ?? /\s·\s+Context\s+(\d{1,3})%\s+left\b/i.exec(footer);
+  const match = hint ?? CODEX_CONTEXT_ITEM.exec(footer);
   if (!match) return null;
   const pct = Number(match[1]);
   return pct <= 100 ? pct : null;

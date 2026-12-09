@@ -287,6 +287,7 @@ describe("parseCodexContextRemaining", () => {
 
     expect(parseCodexContextRemaining("")).toBeNull();
     expect(parseCodexContextRemaining("›\n  ? for shortcuts      23% context left")).toBe(23);
+    expect(parseCodexContextRemaining("›\n  ? for shortcuts 23% context left")).toBe(23);
     expect(parseCodexContextRemaining("›\n  ← for agents · ? for shortcuts      23% context left")).toBe(23);
     expect(parseCodexContextRemaining("›\n  Plan mode (⇧tab to cycle) · 24% context left")).toBe(24);
     expect(parseCodexContextRemaining("›\n  ? for shortcuts      24% context left · ⚠ 5 warnings · f2 to view")).toBe(24);
@@ -671,6 +672,9 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     await drainOutbox(codexAgent, queueDir);
     expect(await readOutbox(queueDir)).toHaveLength(1);
     livePaneText = "› \x1b[2mAsk Codex to do anything\x1b[0m\n  Context 24% left\n  ← for agents · esc to interrupt";
+    await drainOutbox(codexAgent, queueDir);
+    expect(await readOutbox(queueDir)).toHaveLength(1);
+    livePaneText = livePaneText.replace("esc to interrupt", "esc twice to interrupt");
     await drainOutbox(codexAgent, queueDir);
     expect(await readOutbox(queueDir)).toHaveLength(1);
     livePaneText = "›\n  ? for shortcuts";

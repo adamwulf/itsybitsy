@@ -8,11 +8,11 @@
 import { isCodexStatusLine, parseCodexState, stripAnsi, stripTrailingBlanks } from "./parse-state";
 
 /** Codex v0.174+ secondary hint line that appears directly beneath the main status bar. */
-export const CODEX_SECONDARY_HINT_LINE = /^(?:←\s*for agents\b|\?\s*for shortcuts\b|esc to interrupt\b)/i;
+export const CODEX_SECONDARY_HINT_LINE = /^(?:←\s*for agents\b|\?\s*for shortcuts\b|esc (?:twice )?to interrupt\b)/i;
 
 // Match the gauge as a whole footer item. Codex separates items with a dot
 // or column padding. Key bindings, mode labels and warnings are configurable.
-const CODEX_NATIVE_GAUGE = /(?:^|\s·\s+|\s{2,})(\d{1,3})%\s+context left(?=$|\s+·\s|\s{2,})/i;
+const CODEX_NATIVE_GAUGE = /(?:^|\s)(\d{1,3})%\s+context left(?=$|\s)/i;
 const CODEX_CONTEXT_ITEM = /(?:^|\s·\s+|\s{2,})Context\s+(\d{1,3})%\s+left(?=$|\s+·\s|\s{2,})/i;
 
 /** Known Codex idle composer placeholder strings shown dimmed/plain when the composer is empty. */
@@ -77,7 +77,7 @@ export function hasReadyCodexComposer(tmuxOutput: string): boolean {
   if (paneState === "running" || paneState === "complete") return false;
   const footerIdx = findCodexFooterIndex(plainLines);
   if (footerIdx < 0) return false;
-  if (plainLines.slice(footerIdx).some(line => /\b(?:tab to queue message|(?:esc|ctrl\+c) to interrupt)\b/i.test(line))) return false;
+  if (plainLines.slice(footerIdx).some(line => /\bto (?:queue message|interrupt)\b/i.test(line))) return false;
 
   // Locate the last `›` composer prompt above the footer.
   let promptIdx = -1;

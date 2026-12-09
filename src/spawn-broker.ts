@@ -738,7 +738,7 @@ async function processBrokerDirectory(
       try {
         result = sharedCheckout && named.present && op !== "local-attachment-send"
           ? brokerFail("This shared-checkout watchdog only serves spawn and local attachment requests")
-          : await handleOneRequest(agentId, repoPath, agentDir, id, text, deps, createdMs);
+          : await handleOneRequest(agentId, repoPath, agentDir, id, text, deps, createdMs, sharedCheckout);
       }
       catch (err) { result = brokerFail(`Error: ${op === "look" || isReadOp(op) ? op : "spawn"} failed: ${err instanceof Error ? err.message : String(err)}`); }
       try { await writeResult(agentDir, id, result, deps.transferSignal, op); }
@@ -843,6 +843,7 @@ async function handleOneRequest(
   text: string,
   deps: SpawnServerDeps,
   createdMs: number,
+  sharedCheckout: boolean,
 ): Promise<IbCommandResult> {
   const named = requestOp(text);
   if (named.present) {
@@ -865,7 +866,7 @@ async function handleOneRequest(
     }
     if (named.op === "send" || named.op === "remote-send" || named.op === "local-attachment-send") {
       const { handleSendRequest } = await import("./send-broker");
-      return handleSendRequest({ agentId, repoPath, agentDir, id, text, createdMs }, deps);
+      return handleSendRequest({ agentId, repoPath, agentDir, id, text, createdMs, sharedCheckout }, deps);
     }
     const { handleLifecycleRequest } = await import("./lifecycle-broker");
     return handleLifecycleRequest({ agentId, repoPath, agentDir, id, text }, deps);

@@ -1227,8 +1227,8 @@ and `--model` were refused, and both queue directories were left empty.
    broker (§4C.7).
 2. `worktree:false` agents resolve as callers by process ancestry
    (`ps` must work inside the sandbox); if it does not, `ib new-agent` reports
-   the verification error instead of spawning. Even when it does, such an agent
-   has no live per-agent watchdog to ask — see §4C.7 limitation 3.
+   the verification error instead of spawning. A verified caller can request
+   a spawn through its live per-agent watchdog (§4C.7 limitation 3).
 3. The child sandbox preflight (profile lint, port allocation) now runs in the
    unsandboxed watchdog for brokered spawns, so it is no longer subject to the
    nested-sandbox and bind denials above.

@@ -1,7 +1,7 @@
 import * as fsPromises from "node:fs/promises";
 import { spyOn } from "bun:test";
 import { existsSync } from "node:fs";
-import { processStartEpochSecondsCtx } from "./agents";
+import { processStartEpochSecondsCtx, readAgentMeta } from "./agents";
 import { fixtureProcessStart } from "./test-cli-driver";
 import { waitFor } from "./test-utils";
 import { ensureSpawnBrokerDirs, processSpawnRequests as pollFixtureWatchdog, type SpawnServerDeps, spawnRequestDir, spawnResultDir, submitWatchdogRequest } from "./spawn-broker";
@@ -737,6 +737,8 @@ describe("qualified agent addresses", () => {
     await Bun.write(join(dirname(worktree), "meta.transient.json"), transient);
     const ancestry = { ...agentAncestry, parents: [[300, 200], [200, 1]] as [number, number][] };
     const spawns: unknown[] = [];
+    const attachmentCwds: string[] = [];
+    let mismatchOnReread = true;
     let stopping = false;
     let watchdog: Promise<void> | undefined;
     if (live) {
@@ -750,13 +752,25 @@ describe("qualified agent addresses", () => {
         process: async (id, repo, transferJobs, transferSignal, binding) => {
           await pollFixtureWatchdog(id, repo, {
             transferJobs, transferSignal,
+            readMeta: async dir => {
+              const record = await readAgentMeta(dir);
+              // Simulate a changed flag on the server's reread after the watchdog bound its checkout.
+              return mismatchOnReread && record.meta ? { ...record, meta: { ...record.meta, worktree: true } } : record;
+            },
             verifySeal: async () => ({ ok: true }),
             newAgent: async (repoPath, prompt, opts) => {
               spawns.push({ repoPath, prompt, cwd: opts._cwd, caller: opts._trustedCaller?.meta.id });
               return { ok: true, exitCode: 0, stdout: "", stderr: "" };
             },
             lifecycle: { retire: async () => { throw new Error("Unexpected retire"); } },
-            send: { verifySendProcess: async () => true, attachmentTempDir: cli.cwd },
+            send: {
+              verifySendProcess: async () => true,
+              attachmentTempDir: cli.cwd,
+              resolveTarget: (target, repos, cwd) => {
+                attachmentCwds.push(cwd);
+                return resolveSendTarget(target, repos, cwd);
+              },
+            },
           }, binding);
         },
       });
@@ -775,10 +789,12 @@ describe("qualified agent addresses", () => {
         const record = JSON.parse(await queue.text());
         expect(record).toMatchObject({ fromAgent: coordinator.id, noPassthrough: true });
         expect(await Bun.file(record.message.split(" → ")[1]).text()).toBe("snapshot");
+        const repoPath = await realpath(app);
+        expect(attachmentCwds).toEqual([repoPath]);
 
+        mismatchOnReread = false;
         const spawn = await cli.run(["new-agent", "spawn a worker"], { cwd: app, ancestry, sandboxed: true });
         expect(spawn.exitCode, spawn.stderr).toBe(0);
-        const repoPath = await realpath(app);
         expect(spawns).toEqual([{ repoPath, prompt: "spawn a worker", cwd: repoPath, caller: coordinator.id }]);
 
         // Check server admission independently of the client-side routing guard.

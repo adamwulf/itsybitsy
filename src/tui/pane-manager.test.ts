@@ -829,6 +829,17 @@ describe("colorizeLog", () => {
     expect(result[0]).toContain("\x1b[36m");
     expect(stripAnsi(result[0]!)).toBe("[2026-03-05 15:37:26] [PreToolUse] Permission denied");
   });
+
+  test("colors markers in a long denial and preserves empty and unclosed brackets", () => {
+    const timestamp = "[2026-12-08 22:28:05]";
+    const command = "tool argument ".repeat(3000);
+    const suffix = "[".repeat(2048);
+    const line = `${timestamp} [PreToolUse] Permission denied: ${command}[] [[arg]] ${suffix}`;
+    const start = performance.now();
+    const [colored] = colorizeLog([line]);
+    expect(performance.now() - start).toBeLessThan(500);
+    expect(colored).toBe(`\x1b[2m${timestamp}\x1b[0m \x1b[36m[PreToolUse]\x1b[0m Permission denied: ${command}[] \x1b[36m[[arg]\x1b[0m] ${suffix}`);
+  });
 });
 
 describe("REPO mode with coordinator", () => {

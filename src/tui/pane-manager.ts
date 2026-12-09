@@ -170,11 +170,6 @@ function readFailure(err: unknown, fallback: string): string[] {
   return [`${RED}${reason || fallback}${RESET}`];
 }
 
-/** Escape a string for use in a RegExp */
-function escapeForRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 /** Colorize diff output lines */
 export function colorizeDiff(lines: string[]): string[] {
   return lines.map((line) => {
@@ -194,9 +189,20 @@ export function colorizeLog(lines: string[]): string[] {
   return lines.map((line) => {
     const sandbox = /^(\[\d{4}-[^\]]*\]) (\[Sandbox(?:Proxy)?\] .*)$/.exec(line);
     if (sandbox) return `${DIM}${sandbox[1]}${RESET} ${formatSandboxDisplay(sandbox[2]!)}`;
-    let result = line.replace(/^(\[\d{4}-[^\]]*\])/, `${DIM}$1${RESET}`);
-    result = result.replace(new RegExp(`(?<=${escapeForRegex(RESET)}.*)(\\[[^\\]]+\\])`, "g"), `${CYAN}$1${RESET}`);
-    return result;
+    const timestamp = /^\[\d{4}-[^\]]*\]/.exec(line)?.[0];
+    if (!timestamp) return line;
+    let result = DIM + timestamp + RESET;
+    let start = timestamp.length;
+    // Commands in denial entries can be many kilobytes. Scan forward once,
+    // including when a command contains a run of unmatched opening brackets.
+    for (let open = line.indexOf("[", start); open !== -1; open = line.indexOf("[", start)) {
+      const close = line.indexOf("]", open + 1);
+      if (close === -1) break;
+      const marker = line.slice(open, close + 1);
+      result += line.slice(start, open) + (marker === "[]" ? marker : CYAN + marker + RESET);
+      start = close + 1;
+    }
+    return result + line.slice(start);
   });
 }
 

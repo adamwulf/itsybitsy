@@ -11,7 +11,7 @@ import { isCodexStatusLine, parseCodexState, stripAnsi, stripTrailingBlanks } fr
 export const CODEX_SECONDARY_HINT_LINE = /^(?:←\s*for agents\b|\?\s*for shortcuts\b|esc to interrupt\b)/i;
 
 /** Codex can display the native right-aligned gauge alone or alongside a key hint. */
-const CODEX_HINT_CONTEXT_LINE = /^(?:(?:tab to queue message|\? for shortcuts)\s+)?(\d{1,3})%\s+context left$/i;
+const CODEX_HINT_CONTEXT_LINE = /^(?:(?:tab to queue message|\? for shortcuts|← for agents(?:\s*·\s*\? for shortcuts)?)\s+)?(\d{1,3})%\s+context left$/i;
 const CODEX_CONTEXT_ITEM = /(?:^|\s·\s+)Context\s+(\d{1,3})%\s+left(?=$|\s+·\s|\s{2,})/i;
 
 /** Known Codex idle composer placeholder strings shown dimmed/plain when the composer is empty. */

@@ -38,8 +38,10 @@ export function hasReadyAgyAutopromptComposer(output: string): boolean {
   const { lines, box } = pane;
   if (box.lowerIndex !== box.upperIndex + 2 || lines[box.upperIndex + 1]?.trim() !== ">") return false;
 
-  const lastTranscriptLine = stripTrailingBlanks(lines.slice(0, box.upperIndex)).at(-1) ?? "";
-  if (/^\s*(?:How's the CLI experience so far\?|Do you trust the contents of this project\?)/i.test(lastTranscriptLine)) {
+  // Survey choices and trust prompts can wrap before the input box.
+  if (lines.slice(0, box.upperIndex).some(line =>
+    /^\s*(?:How's the CLI experience so far\?|Do you trust the contents of this project\?)/i.test(line),
+  )) {
     return false;
   }
 

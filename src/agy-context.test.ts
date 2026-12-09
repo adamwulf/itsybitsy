@@ -46,6 +46,7 @@ describe("agy autoprompt composer", () => {
 
   test("rejects the survey overlay and a missing measurement", () => {
     expect(hasReadyAgyAutopromptComposer(withCustomFooter(survey))).toBe(false);
+    expect(hasReadyAgyAutopromptComposer(withCustomFooter(survey).replace("[1] Good", "\n[1] Good"))).toBe(false);
     expect(hasReadyAgyAutopromptComposer(idle)).toBe(false);
   });
 });

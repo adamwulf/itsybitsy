@@ -186,6 +186,29 @@ toolsIgnoringPaths:
 
 See SPEC-PATH-ALLOWLIST.md, "Tools that skip path checks", for the hook order.
 
+## Context-threshold autoprompt (`autoprompt:` / `autothreshold:`)
+
+An agent type (or layer file) can automatically send a prompt to an agent whenever its remaining context window crosses configured percentage thresholds:
+
+```yaml
+autoprompt: This is the text of the autoprompt, you have {CONTEXT} percent context left.
+autothreshold: 50,30,20,10
+```
+
+- **`autoprompt`**: single-line string sent to the agent via the watchdog outbox (displayed as `[sent by watchdog]: ...`). YAML block scalars (`|`, `>`) are not supported and are rejected by validation. Every `{CONTEXT}` placeholder in the string is replaced with the agent's current rounded remaining context percentage (integer `0`–`100`).
+- **`autothreshold`**: remaining-context percentage thresholds (`0`–`100`). Accepts a comma-separated list (`50,30,20,10`), a single number (`25`), an inline YAML list (`[50, 30, 20, 10]`), or an indented multi-line YAML list (`  - 50`). Entries are deduplicated and sorted descending.
+- **Triggering and re-arming**:
+  - Threshold comparisons use the exact reported remaining percentage (rounding is applied only when substituting `{CONTEXT}`). Each threshold fires once when remaining context drops to or below it (`remainingPct <= threshold`) while the agent is `running` or `waiting`. Completed, stopped, compacting (Claude compaction banner; Codex compaction detection is not yet implemented), and rate-limited agents are skipped. Queued autoprompts are re-checked at delivery time: the watchdog drops a prompt when it observes completion, a compaction banner, a session change, or a reading above all its active thresholds. It also drops prompts whose configuration has been removed. A draft or dialog defers delivery. The delivered message uses the current template and latest reported percentage.
+  - Crossings are coalesced per observed sample: if remaining context drops across multiple thresholds between two samples (e.g. from `45%` to `18%`), one prompt is sent with the current remaining percentage and all crossed thresholds are marked fired.
+  - If context recovers strictly above a previously fired threshold (e.g. after compaction), that threshold is re-armed. A change of reported session ID also resets all fired thresholds.
+  - Fired thresholds and session ID are persisted in `meta.transient.json` (`autoprompt_fired`, `autoprompt_session_id`) for regular agents and in `~/.itsybitsy/coordinator-autoprompt.json` for `@system`, so pausing/resuming an agent, restarting `ib watch`, or running concurrent dashboards does not re-send already-fired prompts.
+- **Inheritance and layers**: Both fields inherit across `inherits:` chains and resolve across layers with the same precedence as `model` and `effort` (`<type>.md` > `_non_coordinator.md` > `_all.md`; coordinators skip `_non_coordinator.md`). An empty value inherits from the parent/layer. Both `autoprompt` and `autothreshold` must resolve to non-empty values for autoprompting to activate.
+- **Claude** reads the remaining percentage from the session's statusline JSON. Agents launched before `ib hooks statusline` was installed need a new spawn.
+- **Codex, Fugu, and LM Studio** use the percentage Codex displays in the footer. The launch configuration includes Codex's `context-remaining` status-line item for all three providers. The native shortcuts and queued-message footers can also report a percentage. A hidden gauge pauses threshold detection and delivery.
+- **Antigravity** needs a custom status line that renders `<model> | Context: N%`, where `N` is the rounded **used** percentage from `context_window.used_percentage`. For example, `Context: 79%` leaves 21%. Display `-%` for a missing reading. A native-only footer supplies no percentage. After compaction the gauge can retain the previous value until the next model turn. An idle composer can therefore receive a prompt based on the pre-compaction percentage. Delivery requires the Stop hook to report waiting and the pane to show an empty, idle composer. [Antigravity status line configuration](https://antigravity.google/docs/cli/commands/statusline/)
+- Restart an older watchdog to pick up threshold monitoring. When the CLI has no current reading the watchdog waits for one.
+- **Validation & inspection**: `ib watch` validates `autoprompt` and `autothreshold` at startup. `ib show-type <name>` displays both fields declared on `<name>` and its `inherits:` chain (it does not merge layer-only files `_all.md` or `_non_coordinator.md`).
+
 ## Backward compatibility with older `ib` binaries
 
 Older `ib` binaries that predate `inherits:` and `repos:` simply ignore unknown frontmatter keys — the child file is read standalone (missing any fields the parent would have contributed). The type still loads, just without the merged values. This is a graceful downgrade rather than a hard failure. If you rely on inheritance or repo restriction, make sure your installed `ib` binary is a build that supports them.

@@ -525,8 +525,8 @@ export async function captureTmuxOutput(tmuxSession: string, lines = 5000): Prom
  * boundary and the last-N-line windows measure real content, not the pane's
  * former wrap width. See parse-state.ts windows (RECENT/STANDARD/BROAD).
  */
-export function tmuxCaptureCommand(tmuxSession: string, lines = 5000): string[] {
-  return ["tmux", "capture-pane", "-t", tmuxSessionTarget(tmuxSession), "-p", "-J", `-S`, `-${lines}`, "-E", "-"];
+export function tmuxCaptureCommand(tmuxSession: string, lines = 5000, styled = false): string[] {
+  return ["tmux", "capture-pane", "-t", tmuxSessionTarget(tmuxSession), "-p", ...(styled ? ["-e"] : []), "-J", `-S`, `-${lines}`, "-E", "-"];
 }
 
 /**
@@ -539,10 +539,11 @@ export function tmuxCaptureCommand(tmuxSession: string, lines = 5000): string[] 
  */
 export async function captureTmuxOutputResult(
   tmuxSession: string,
-  lines = 5000
+  lines = 5000,
+  styled = false,
 ): Promise<TmuxCaptureResult> {
   try {
-    const proc = spawnCtx.runner(tmuxCaptureCommand(tmuxSession, lines), { stdout: "pipe", stderr: "pipe" });
+    const proc = spawnCtx.runner(tmuxCaptureCommand(tmuxSession, lines, styled), { stdout: "pipe", stderr: "pipe" });
     const [raw, stderr, exitCode] = await Promise.all([
       new Response(proc.stdout).text(),
       new Response(proc.stderr).text(),
@@ -556,7 +557,7 @@ export async function captureTmuxOutputResult(
         exitCode,
       };
     }
-    return { status: "ok", output: stripAnsi(raw) };
+    return { status: "ok", output: styled ? raw : stripAnsi(raw) };
   } catch (error) {
     return {
       status: "error",

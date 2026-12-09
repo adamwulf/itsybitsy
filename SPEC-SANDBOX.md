@@ -1227,8 +1227,8 @@ and `--model` were refused, and both queue directories were left empty.
    broker (§4C.7).
 2. `worktree:false` agents resolve as callers by process ancestry
    (`ps` must work inside the sandbox); if it does not, `ib new-agent` reports
-   the verification error instead of spawning. Even when it does, such an agent
-   has no live per-agent watchdog to ask — see §4C.7 limitation 3.
+   the verification error instead of spawning. A verified caller can request
+   a spawn through its live per-agent watchdog (§4C.7 limitation 3).
 3. The child sandbox preflight (profile lint, port allocation) now runs in the
    unsandboxed watchdog for brokered spawns, so it is no longer subject to the
    nested-sandbox and bind denials above.
@@ -1434,11 +1434,10 @@ in place of its worktree) — each against files on disk.
    section, with whatever limits it had. For a sandboxed `worktree:false` agent
    the profile grants the repo root, but a step that needs the tmux server or a
    nested `sandbox-exec` (the session start of a rehire) is not helped. None of
-   these direct paths was run live for this section. The brokered
-   `ib new-agent` of §4C.6 has the same two gaps and does NOT fall back: a
-   sandboxed `worktree:false` agent has no watchdog to ask (its watchdog's exit
-   is pinned by a test in `src/lifecycle-broker.test.ts`), and an agent with its
-   itsybitsy sandbox off has no seal (from the code; not run).
+   these direct paths was run live for this section. A sandboxed
+   `worktree:false` agent can request a spawn through its watchdog (§4C.6).
+   A verified repo coordinator can also request local attachment delivery
+   (§4C.9). Lifecycle commands still run directly from shared checkouts.
 4. A worktree agent runs `ib merge-check <child>` through the Git inspection
    operation in §4C.1. Its limits apply to the preflight.
 5. The merge-directory check is check-then-use. `<agentDir>/repo` is tested

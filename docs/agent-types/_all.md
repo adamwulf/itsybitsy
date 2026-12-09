@@ -2,6 +2,9 @@
 name: _all
 description: Permissions and prompt prefix applied to every agent
 spawnable: false
+# Uncomment here to prompt every agent, or set these fields on a specific type.
+# autothreshold: [20, 10]
+# autoprompt: "You have {CONTEXT}% context left. Record your progress and next steps."
 permissions:
   allow: []
   deny: []

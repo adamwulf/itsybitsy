@@ -46,6 +46,10 @@ import {
   pollSystemCoordinator,
   classifyCoordinatorState,
   resetCoordinatorPollLogState,
+  flushCoordinatorAutoprompt,
+  coordinatorAutopromptSendCtx,
+  coordinatorOutboxDrainCtx,
+  isCoordinatorReadyForAutoprompt,
 } from "./coordinator";
 import { encodeClaudeProjectPath } from "./auto-compact";
 import { spawnCtx as tmuxSpawnCtx } from "./tmux-poller";
@@ -53,6 +57,18 @@ import { setWatchLogPath, resetWatchLogPath } from "./watch-log";
 import { STARTUP_MARKERS } from "./parse-state";
 import { setUserHome, resetUserHome } from "./home";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
+import { autopromptConfigResolverCtx, recordClaudeContextRemaining } from "./autoprompt-core";
+
+beforeEach(() => {
+  autopromptConfigResolverCtx.set(async () => null);
+  coordinatorAutopromptSendCtx.set(async () => ({ ok: true, stderr: "" }));
+  coordinatorOutboxDrainCtx.set(async () => {});
+});
+afterEach(() => {
+  autopromptConfigResolverCtx.reset();
+  coordinatorAutopromptSendCtx.reset();
+  coordinatorOutboxDrainCtx.reset();
+});
 
 // The system-coordinator lifecycle tests drive real async work — git init /
 // settings writes through the injected spawn contexts, and the ready-poll loop
@@ -3639,5 +3655,123 @@ describe("checkCoordinatorExists", () => {
       expect(result.agentId).toBe("my-repo-a3f2");
     }
     await rm(td, { recursive: true, force: true });
+  });
+});
+
+describe("pollSystemCoordinator autoprompt", () => {
+  let tempHome: string;
+
+  beforeEach(async () => {
+    tempHome = await mkdtemp(join(tmpdir(), "ib-coord-ap-"));
+    setCoordinatorHome(tempHome);
+    resetCoordinatorPollLogState();
+  });
+
+  afterEach(async () => {
+    await flushCoordinatorAutoprompt();
+    tmuxSpawnCtx.reset();
+    coordinatorAutopromptSendCtx.reset();
+    coordinatorOutboxDrainCtx.reset();
+    resetCoordinatorHome();
+    resetCoordinatorPollLogState();
+    await rm(tempHome, { recursive: true, force: true });
+  });
+
+  test("gates on Claude readiness/errors, persists across restarts, and resets on session change", async () => {
+    autopromptConfigResolverCtx.set(async () => ({
+      prompt: "Coordinator has {CONTEXT} percent context left.",
+      thresholds: [50, 20],
+    }));
+
+    const sent: string[] = [];
+    coordinatorAutopromptSendCtx.set(async (msg) => {
+      sent.push(msg);
+      return { ok: true, stderr: "" };
+    });
+
+    const readyPane = await Bun.file("src/fixtures/claude-idle-shortcuts.txt").text();
+    let paneText: string | null = "bash-3.2$ ";
+
+    tmuxSpawnCtx.set((() => ({
+      stdout: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(paneText ?? ""));
+          c.close();
+        },
+      }),
+      stderr: new ReadableStream({ start(c) { c.close(); } }),
+      exited: Promise.resolve(paneText === null ? 1 : 0),
+    })) as any);
+
+    await recordClaudeContextRemaining(tempHome, { remainingPct: 45, sessionId: "sys-1" });
+
+    // Startup shell (not ready) — must NOT send
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(sent).toEqual([]);
+
+    // API error visible — must NOT send
+    paneText = "  ⎿  API Error: 529 overloaded_error\n" + readyPane;
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(sent).toEqual([]);
+
+    // Ready Claude pane — sends once asynchronously
+    paneText = readyPane;
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(sent).toEqual(["Coordinator has 45 percent context left."]);
+
+    // Simulated ib watch restart / second dashboard on SAME sessionId — durable state prevents resend
+    resetCoordinatorPollLogState();
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(sent).toHaveLength(1);
+
+    // /clear starts new session sys-2 -> resets durable state and sends when sys-2 crosses 50
+    await recordClaudeContextRemaining(tempHome, { remainingPct: null, sessionId: "sys-2" });
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(sent).toHaveLength(1);
+
+    await recordClaudeContextRemaining(tempHome, { remainingPct: 48, sessionId: "sys-2" });
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(sent).toEqual([
+      "Coordinator has 45 percent context left.",
+      "Coordinator has 48 percent context left.",
+    ]);
+  });
+
+  test("recognizes default idle Claude composer, ignores stale scrollback Enter to confirm, and retries pending outbox drain", async () => {
+    const defaultIdlePane = [
+      "Old line with Enter to confirm",
+      ...Array.from({ length: 20 }, (_, i) => `scrollback line ${i}`),
+      "────────────────────────────────────────────────────────────",
+      "❯",
+      "────────────────────────────────────────────────────────────",
+      "  ? for shortcuts",
+    ].join("\n");
+
+    expect(isCoordinatorReadyForAutoprompt(defaultIdlePane)).toBe(true);
+    expect(isCoordinatorReadyForAutoprompt("bash-3.2$ ")).toBe(false);
+    expect(isCoordinatorReadyForAutoprompt("Do you trust the files in this folder?\n❯ 1. Yes, proceed\nEnter to confirm")).toBe(false);
+    expect(isCoordinatorReadyForAutoprompt("Claude Code v2.1\n\n Paste code here if prompted")).toBe(false);
+    expect(isCoordinatorReadyForAutoprompt("──────\n❯ draft text\n──────\n? for shortcuts")).toBe(false);
+
+    let drainCalls = 0;
+    coordinatorOutboxDrainCtx.set(async () => { drainCalls++; });
+    tmuxSpawnCtx.set((() => ({
+      stdout: new ReadableStream({
+        start(c) { c.enqueue(new TextEncoder().encode(defaultIdlePane)); c.close(); },
+      }),
+      stderr: new ReadableStream({ start(c) { c.close(); } }),
+      exited: Promise.resolve(0),
+    })) as any);
+
+    // Even with no new threshold crossing, a ready poll invokes the pending outbox drainer
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(drainCalls).toBe(1);
   });
 });

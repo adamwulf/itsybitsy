@@ -1,10 +1,10 @@
 import * as fsPromises from "node:fs/promises";
 import { spyOn } from "bun:test";
 import { existsSync } from "node:fs";
-import { processStartEpochSecondsCtx } from "./agents";
+import { processStartEpochSecondsCtx, readAgentMeta } from "./agents";
 import { fixtureProcessStart } from "./test-cli-driver";
 import { waitFor } from "./test-utils";
-import { processSpawnRequests as pollFixtureWatchdog, type SpawnServerDeps, spawnRequestDir, spawnResultDir } from "./spawn-broker";
+import { ensureSpawnBrokerDirs, processSpawnRequests as pollFixtureWatchdog, type SpawnServerDeps, spawnRequestDir, spawnResultDir, submitWatchdogRequest } from "./spawn-broker";
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmod, mkdir, open, readdir, realpath, rename, symlink, rm, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -15,6 +15,15 @@ import { createPeerOutboxPoll, pollPeerOutbox } from "./peers/peer-outbox";
 import type { SendHeader } from "./peers/send-frame";
 import { resolveSendTarget } from "./resolve-target";
 import { createCliFixture, type CliFixture } from "./test-cli-runner";
+import {
+  runPerAgentWatchdog,
+  setPerAgentCaptureTmux, resetPerAgentCaptureTmux,
+  setPerAgentDrain, resetPerAgentDrain,
+  setPerAgentExistsSync, resetPerAgentExistsSync,
+  setPerAgentProbeTmuxPane, resetPerAgentProbeTmuxPane,
+  setPerAgentSleep, resetPerAgentSleep,
+  setPerAgentSpawnBroker, resetPerAgentSpawnBroker,
+} from "./watchdog";
 
 // Some cases run five CLI processes in series. Let the per-command timeout
 // stop and reap a slow child before the outer test tears down its fixture.
@@ -719,21 +728,56 @@ describe("qualified agent addresses", () => {
     expect((await send(["hi"])).stderr).toContain("need its watchdog running");
   });
 
-  test.each([false, true])("a kernel-sandboxed shared coordinator attaches locally only through its watchdog (live=%s)", async live => {
+  test.each([false, true])("a kernel-sandboxed shared coordinator brokers local attachments and spawn (live=%s)", async live => {
     const coordinator = await cli.addAgent(app, "App", { agentType: "repo-coordinator", worktree: false,
-      claude_pid: "200", claude_pid_epoch: 100, sandbox: { enabled: true } });
+      claude_pid: "200", claude_pid_epoch: 100, sandbox: { enabled: true }, state: "running" });
     const transient = JSON.stringify({ watchdog_pid: process.pid, updated_at_ms: Date.now(), tmux_compacting: false,
       tmux_rate_limited: false, has_background_tasks: false });
     await Bun.write(join(app, "report"), "snapshot");
     await Bun.write(join(dirname(worktree), "meta.transient.json"), transient);
-    if (live) await Bun.write(join(coordinator.agentDir, "meta.transient.json"), transient);
     const ancestry = { ...agentAncestry, parents: [[300, 200], [200, 1]] as [number, number][] };
-    let flight: Promise<void> | undefined;
-    const timer = setInterval(() => {
-      if (live) flight ??= processSpawnRequests(coordinator.id, app, { verifySeal: async () => ({ ok: true }),
-        send: { attachmentTempDir: cli.cwd } }).then(() => {}).finally(() => { flight = undefined; });
-    }, 25);
+    const spawns: unknown[] = [];
+    const attachmentCwds: string[] = [];
+    let mismatchOnReread = true;
+    let stopping = false;
+    let watchdog: Promise<void> | undefined;
+    if (live) {
+      setPerAgentCaptureTmux(async () => "fixture pane");
+      setPerAgentDrain(async () => {});
+      setPerAgentExistsSync(path => !stopping && existsSync(path));
+      setPerAgentProbeTmuxPane(async () => ({ status: "live" }));
+      setPerAgentSleep(() => Bun.sleep(25));
+      setPerAgentSpawnBroker({
+        setup: ensureSpawnBrokerDirs,
+        process: async (id, repo, transferJobs, transferSignal, binding) => {
+          await pollFixtureWatchdog(id, repo, {
+            transferJobs, transferSignal,
+            readMeta: async dir => {
+              const record = await readAgentMeta(dir);
+              // Simulate a changed flag on the server's reread after the watchdog bound its checkout.
+              return mismatchOnReread && record.meta ? { ...record, meta: { ...record.meta, worktree: true } } : record;
+            },
+            verifySeal: async () => ({ ok: true }),
+            newAgent: async (repoPath, prompt, opts) => {
+              spawns.push({ repoPath, prompt, cwd: opts._cwd, caller: opts._trustedCaller?.meta.id });
+              return { ok: true, exitCode: 0, stdout: "", stderr: "" };
+            },
+            lifecycle: { retire: async () => { throw new Error("Unexpected retire"); } },
+            send: {
+              verifySendProcess: async () => true,
+              attachmentTempDir: cli.cwd,
+              resolveTarget: (target, repos, cwd) => {
+                attachmentCwds.push(cwd);
+                return resolveSendTarget(target, repos, cwd);
+              },
+            },
+          }, binding);
+        },
+      });
+      watchdog = runPerAgentWatchdog(coordinator.id, app);
+    }
     try {
+      if (live) await waitFor(() => Bun.file(join(coordinator.agentDir, "meta.transient.json")).exists());
       const sent = await cli.run(["send", "@App/mgr", "--attach", "./report", "read ./report"], { cwd: app, ancestry,
         sandboxed: true, allowedProcesses: [["git", "rev-parse", "--git-common-dir"]] });
       const queue = Bun.file(join(cli.home, ".itsybitsy/agents/mgr/outbox.jsonl"));
@@ -745,8 +789,37 @@ describe("qualified agent addresses", () => {
         const record = JSON.parse(await queue.text());
         expect(record).toMatchObject({ fromAgent: coordinator.id, noPassthrough: true });
         expect(await Bun.file(record.message.split(" → ")[1]).text()).toBe("snapshot");
+        const repoPath = await realpath(app);
+        expect(attachmentCwds).toEqual([repoPath]);
+
+        mismatchOnReread = false;
+        const spawn = await cli.run(["new-agent", "spawn a worker"], { cwd: app, ancestry, sandboxed: true });
+        expect(spawn.exitCode, spawn.stderr).toBe(0);
+        expect(spawns).toEqual([{ repoPath, prompt: "spawn a worker", cwd: repoPath, caller: coordinator.id }]);
+
+        // Check server admission independently of the client-side routing guard.
+        for (const fields of [{ op: "retire", target: "mgr" }, { op: "send", target: "mgr", message: "hi" }]) {
+          const request = { v: 1, id: crypto.randomUUID().replace(/-/g, ""), ...fields };
+          const result = await submitWatchdogRequest(coordinator.agentDir, coordinator.id, request, {
+            request: "test", action: "run the request", alreadyStarted: "The watchdog took the request",
+          }, 2_000);
+          expect(result).toMatchObject({ ok: false, stderr: "This shared-checkout watchdog only serves spawn and local attachment requests" });
+        }
       }
-    } finally { clearInterval(timer); await flight; }
+    } finally {
+      stopping = true;
+      try { await watchdog; }
+      finally {
+        if (live) {
+          resetPerAgentCaptureTmux();
+          resetPerAgentDrain();
+          resetPerAgentExistsSync();
+          resetPerAgentProbeTmuxPane();
+          resetPerAgentSleep();
+          resetPerAgentSpawnBroker();
+        }
+      }
+    }
   });
 
   test("a collision-suffixed coordinator sends remotely and attaches locally under its actual id", async () => {

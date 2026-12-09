@@ -22,6 +22,7 @@ import { agentDirSuffix, agentDir } from "../runtime-names";
 import { isValidAgentId } from "../validation";
 import { InjectionContext } from "../types";
 import { parseStatuslineRateLimits, recordClaudeRateLimits } from "../claude-rate-limits";
+import { parseStatuslineContextRemaining, recordClaudeContextRemaining } from "../claude-context";
 import { resolveUserStatusLine } from "../settings-builder";
 import { SYSTEM_AGENT_ID } from "./shared";
 
@@ -68,20 +69,40 @@ export async function hookStatusline(
   const projectDir = projectDirOf(input);
   if (agentId !== undefined && (isValidAgentId(agentId) || agentId === SYSTEM_AGENT_ID)) {
     const windows = parseStatuslineRateLimits(input);
-    if (windows) {
+    const contextUpdate = parseStatuslineContextRemaining(input);
+    const hasContextUpdate = contextUpdate.remainingPct !== null || contextUpdate.sessionId !== undefined;
+    if (windows || hasContextUpdate) {
+      let targetDir: string | null = null;
       try {
         if (agentId === SYSTEM_AGENT_ID) {
-          await recordClaudeRateLimits(getCoordinatorHome(), windows, now);
+          targetDir = getCoordinatorHome();
         } else if (projectDir) {
           // Claude's project is either this agent's worktree or the shared
           // repo itself. A registered repo can itself be another worktree.
           const worktreeAt = (projectDir + "/").lastIndexOf(`${agentDirSuffix(agentId)}/repo/`);
           const repo = worktreeAt < 0 ? projectDir : projectDir.slice(0, worktreeAt);
           const { meta } = await readAgentMeta(agentDir(repo, agentId));
-          if (meta) await recordClaudeRateLimits(agentOutboxDir({ id: agentId, meta }), windows, now);
+          if (meta) targetDir = agentOutboxDir({ id: agentId, meta });
         }
       } catch (err) {
-        console.error(`Cannot record statusline usage: ${err instanceof Error ? err.message : err}`);
+        console.error(`Cannot resolve statusline target directory: ${err instanceof Error ? err.message : err}`);
+      }
+
+      if (targetDir) {
+        if (windows) {
+          try {
+            await recordClaudeRateLimits(targetDir, windows, now);
+          } catch (err) {
+            console.error(`Cannot record statusline usage: ${err instanceof Error ? err.message : err}`);
+          }
+        }
+        if (hasContextUpdate) {
+          try {
+            await recordClaudeContextRemaining(targetDir, contextUpdate, now);
+          } catch (err) {
+            console.error(`Cannot record statusline context: ${err instanceof Error ? err.message : err}`);
+          }
+        }
       }
     }
   }

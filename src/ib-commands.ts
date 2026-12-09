@@ -38,7 +38,13 @@ import {
   writeAgentState,
   isRecentlyCreated,
   isPidAliveCtx,
+  readAgentState,
   readAgentTransient,
+  isCompacting,
+  isRateLimited,
+  isApiError,
+  isApiTerms,
+  isApiSafeguard,
   updateAgentTransient,
   claimAgentOperation,
   clearAgentOperation,
@@ -61,7 +67,12 @@ import {
   type OutboxMessage,
   type OutboxLock,
   type WatchdogNotice,
+  type AutopromptNotice,
 } from "./outbox";
+import { getAgentContextRemaining } from "./autoprompt-context";
+import { agentAutopromptConfig, renderAutoprompt } from "./autoprompt-core";
+import { hasReadyCodexComposer } from "./autoprompt-pane";
+import { hasReadyAgyAutopromptComposer } from "./agy-context";
 import { stageMessageAttachments, type StagedMessage } from "./message-attachments";
 import {
   logAgent,
@@ -85,7 +96,7 @@ import {
 } from "./agent-lifecycle";
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
-import { captureTmuxOutputResult, listTmuxSessions } from "./tmux-poller";
+import { captureTmuxOutputResult, listTmuxSessions, probeTmuxPane } from "./tmux-poller";
 import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
@@ -93,7 +104,7 @@ import type { SpawnFn } from "./types";
 import { batchGitEnv } from "./git-batch-env";
 import { isValidModel, isValidEffort, isValidTmuxSession, isValidSessionId, isValidShellPath, isValidAgentId, shellQuote, tmuxSessionTarget } from "./validation";
 import { getTmuxWidthForAgent } from "./tui/widths";
-import { buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId, getCoordinatorHome, classifyClaudeStartupPrompt } from "./coordinator";
+import { IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId, getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt } from "./coordinator";
 import { loadAgentType, agentTypeExists, metaCanSpawnChildren } from "./agent-types";
 import type { AgentType } from "./agent-types";
 import { unionToolsIgnoringPaths } from "./tools-ignoring-paths";
@@ -4770,7 +4781,20 @@ export async function drainOutbox(
           if (queued.id === opts?.inlineNotice?.id) inlineResult = QUOTA_SUPPRESSED;
           continue;
         }
-        const result = await deliverMessage(agent, queued);
+        let toDeliver = queued;
+        if (queued.autoprompt && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL) {
+          const decision = await checkAutopromptDelivery(agent, dir, queued.autoprompt);
+          if (decision.action === "discard") {
+            await rewriteOutboxRemoving(dir, new Set([queued.id]));
+            continue;
+          }
+          if (decision.action === "defer") {
+            deferred.add(queued.id);
+            continue;
+          }
+          toDeliver = { ...queued, message: decision.message };
+        }
+        const result = await deliverMessage(agent, toDeliver);
         if (queued.id === opts?.inlineNotice?.id) inlineResult = result;
         firstResult ??= result;
         if (!result.ok) return inlineResult ?? (opts?.inlineNotice ? result : firstResult);
@@ -4849,6 +4873,70 @@ export async function hasLiveWatchdog(agentDir: string): Promise<boolean> {
  * inline-drain failure still reports success so a retry can't re-stage and
  * duplicate the already-queued message.
  */
+/**
+ * Re-check a queued autoprompt against live agent state, live tmux pane
+ * conditions, and the recipient CLI's current context source immediately
+ * before delivery:
+ *   - "deliver": still eligible right now.
+ *   - "defer":   temporary blocker (e.g. unsent Codex draft, startup/permission
+ *                prompt, transient rate-limit / API error) — leave queued.
+ *   - "discard": obsolete (agent completed/stopped, compacting, terminal error,
+ *                session changed/missing after clear/restart, or context
+ *                recovered above every crossed threshold) — drop from queue.
+ */
+async function checkAutopromptDelivery(
+  agent: Agent,
+  queueDir: string,
+  notice: AutopromptNotice,
+): Promise<{ action: "deliver"; message: string } | { action: "defer" } | { action: "discard" }> {
+  const isSystemCoordinator =
+    notice.isSystemCoordinator === true ||
+    (agent.id === IB_COORDINATOR_SESSION && agent.meta.tmux_session === IB_COORDINATOR_SESSION);
+  // Check agent lifecycle state before probing tmux for regular/repo-coordinator agents.
+  let state = agent.state;
+  if (!isSystemCoordinator) {
+    const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
+    const metaState = await readAgentState(agentDir);
+    state = metaState ?? state;
+    if (state !== "running" && state !== "waiting") return { action: "discard" };
+  }
+
+  const config = await agentAutopromptConfig(agent.meta, isSystemCoordinator);
+  if (!config) return { action: "discard" };
+  const crossings = notice.thresholds ?? (notice.threshold === undefined ? [] : [notice.threshold]);
+  const active = crossings.filter(t => config.thresholds.includes(t));
+  if (!active.length) return { action: "discard" };
+
+  // Confirm the target tmux pane is live (not dead/missing) and capture its current content.
+  const tmuxSession = agent.meta.tmux_session;
+  if (!tmuxSession || !isValidTmuxSession(tmuxSession)) return { action: "discard" };
+
+  const paneProbe = await probeTmuxPane(tmuxSession);
+  if (paneProbe.status === "dead") return { action: "discard" };
+  if (paneProbe.status !== "live") return { action: "defer" };
+
+  const cli = isSystemCoordinator ? "claude" : metadataCliOrClaude(agent.meta.model);
+  const captured = await captureTmuxOutputResult(tmuxSession, cli === "agy" ? 0 : 50, isCodexBackedCli(cli));
+  if (captured.status !== "ok") return { action: "defer" };
+  const livePane = captured.output;
+
+  if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return { action: "discard" };
+  const reading = await getAgentContextRemaining(agent, livePane, queueDir);
+  if (notice.sessionId && notice.sessionId !== reading?.sessionId) return { action: "discard" };
+  if (reading?.remainingPct == null) return { action: "defer" };
+  if (reading.remainingPct > Math.max(...active)) return { action: "discard" };
+
+  if (cli === "claude") {
+    if (!isCoordinatorReadyForAutoprompt(livePane)) return { action: "defer" };
+  } else if (isCodexBackedCli(cli)) {
+    if (isRateLimited(livePane) || isApiError(livePane, cli)) return { action: "defer" };
+    if (!hasReadyCodexComposer(livePane)) return { action: "defer" };
+  } else if (state !== "waiting" || !hasReadyAgyAutopromptComposer(livePane) || agyQuotaScreen(livePane)) {
+    return { action: "defer" };
+  }
+  return { action: "deliver", message: renderAutoprompt(config.prompt, reading.remainingPct) };
+}
+
 export async function sendMessage(
   agent: Agent,
   message: string,
@@ -4860,6 +4948,7 @@ export async function sendMessage(
     peerSend?: PeerEnqueueOptions;
     queueGuard?: import("./outbox").LocalQueueGuard;
     watchdogNotice?: WatchdogNotice;
+    autoprompt?: AutopromptNotice;
     team?: string;
     noPassthrough?: boolean;
     /**
@@ -4983,6 +5072,7 @@ export async function sendMessage(
       id: attemptId,
       message: outgoing, fromAgent: fromId, peerSender: opts?.peerSend?.senderKind, raw, team: opts?.team, noPassthrough,
       watchdogNotice: opts?.watchdogNotice,
+      autoprompt: opts?.autoprompt,
     }, reservedKey, opts?.peerSend?.signal ?? opts?.queueGuard?.signal, opts?.queueGuard);
     if (inlineLock) {
       return await drainOutbox(agent, queueDir, {
@@ -5021,7 +5111,7 @@ export async function sendMessage(
   // probe or the drain. Report success either way, keep the queued copy and the
   // staged files for the next drainer, and surface the underlying error as a
   // non-fatal stderr diagnostic.
-  if (attachmentSend || noPassthrough) {
+  if (attachmentSend || noPassthrough || opts?.autoprompt) {
     try {
       const result = await drainIfNeeded();
       return { ok: true, exitCode: 0, stdout, stderr: result.ok ? "" : result.stderr };

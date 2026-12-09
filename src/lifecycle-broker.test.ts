@@ -5,7 +5,6 @@ import { tmpdir } from "os";
 import { basename, join } from "path";
 import type { Agent, AgentMeta } from "./agents";
 import { resetUserHome, setUserHome } from "./home";
-import { hasLiveWatchdog } from "./ib-commands";
 import type { IbCommandResult, MergeAgentOptions, NewAgentOptions, ResolvedCallerContext } from "./ib-commands";
 import {
   LIFECYCLE_CLIENT_TIMEOUT_MS,
@@ -19,7 +18,6 @@ import { checkIbCommandAccess } from "./hooks/agent-path";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
 import { processSpawnRequests, spawnRequestDir, spawnResultDir, type SpawnServerDeps } from "./spawn-broker";
 import { createCliFixture, withFixtureWatchdog } from "./test-cli-runner";
-import { runPerAgentWatchdog } from "./watchdog";
 
 const MANAGER_ID = "agent-manager";
 const CHILD_ID = "agent-child";
@@ -745,7 +743,7 @@ describe("lifecycle broker", () => {
     const callerWith = (meta: Record<string, unknown>): ResolvedCallerContext =>
       ({ meta: { id: MANAGER_ID, ...meta }, agentDir, repoPath: repo });
 
-    test("a worktree:false agent runs the command directly (it has no per-agent watchdog)", async () => {
+    test("a worktree:false agent runs the command directly", async () => {
       setSandboxedProcessOverride(() => true);
       const out = await routeLifecycleThroughWatchdog(
         { op: "retire", target: CHILD_ID },
@@ -789,16 +787,7 @@ describe("lifecycle broker", () => {
     });
   });
 
-  // A worktree:false agent has no `<agentDir>/repo`, so its per-agent watchdog
-  // leaves its loop at once: no heartbeat, and nobody to serve a request. That
-  // is why such a caller is never routed here.
-  test("a worktree:false agent's watchdog does not stay up", async () => {
-    await writeAgent(MANAGER_ID, { worktree: false, tmux_session: "itsybitsy-test-manager" });
-    const started = Date.now();
-    await runPerAgentWatchdog(MANAGER_ID, repo);
-    expect(Date.now() - started).toBeLessThan(2000);
-    expect(await hasLiveWatchdog(agentDir)).toBe(false);
-  });
+
 });
 
 describe("early lifecycle CLI routing", () => {

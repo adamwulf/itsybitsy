@@ -247,7 +247,7 @@ export function buildSystemCoordinatorAgent(
  */
 export async function sendToSystemCoordinator(
   message: string,
-  opts?: { fromAgent?: string; cwd?: string; queueGuard?: import("./outbox").LocalQueueGuard; watchdogNotice?: import("./outbox").WatchdogNotice; peerSend?: PeerEnqueueOptions; noPassthrough?: boolean; raw?: boolean },
+  opts?: { fromAgent?: string; cwd?: string; queueGuard?: import("./outbox").LocalQueueGuard; watchdogNotice?: import("./outbox").WatchdogNotice; autoprompt?: import("./outbox").AutopromptNotice; peerSend?: PeerEnqueueOptions; noPassthrough?: boolean; raw?: boolean },
   probeOptions?: import("./peers/send-frame").FileBodyOptions,
 ): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
   const { IB_COORDINATOR_SESSION } = await import("./coordinator");
@@ -2707,6 +2707,10 @@ export async function main() {
         console.log(`SPAWNS CHILDREN: ${spawnsChildren}`);
         if (type.model) console.log(`MODEL: ${type.model}`);
         if (type.icon) console.log(`ICON: ${type.icon}`);
+        if (type.autoprompt) console.log(`AUTOPROMPT: ${type.autoprompt}`);
+        if (type.autothreshold && type.autothreshold.length > 0) {
+          console.log(`AUTOTHRESHOLD: ${type.autothreshold.join(", ")}`);
+        }
         if (type.paths) {
           for (const [label, entries] of [
             ["PATHS ALLOW READ", type.paths.allowRead],

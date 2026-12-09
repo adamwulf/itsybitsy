@@ -42,6 +42,8 @@ import { SpawnContext } from "./types";
 import type { SpawnFn } from "./types";
 import { checkAndCompact } from "./auto-compact";
 import type { CompactState } from "./auto-compact";
+import { checkAndAutoprompt, createAutopromptState, evaluateAutopromptThresholds, flushAutopromptPersistence } from "./autoprompt";
+import type { AutopromptState, ClaimAutopromptFn, ClaimAutopromptResult } from "./autoprompt";
 import { readConfig } from "./config";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
 import { listRepos } from "./registry";
@@ -111,6 +113,7 @@ export interface AgentTracker {
   rateLimitHighWeeklyPct: number | null;
   compactState: CompactState;
   lastCompactCheckMs: number;
+  autopromptState: AutopromptState;
   /** Number of "please retry" nudges sent for the current api_error episode */
   apiErrorRetries: number;
   /** Wall-clock ms of the last "please retry" nudge (0 = never sent) */
@@ -367,6 +370,7 @@ export function createTracker(): AgentTracker {
     rateLimitHighWeeklyPct: null,
     compactState: { compactSent: false },
     lastCompactCheckMs: nowFn(),
+    autopromptState: createAutopromptState(),
     apiErrorRetries: 0,
     apiErrorLastAtMs: 0,
     apiErrorRateLimited: false,
@@ -1503,6 +1507,11 @@ async function processAgents(agents: Agent[], allAgents: Agent[]): Promise<void>
           // Config read or compact check failed — skip silently
         }
       }
+      try {
+        await checkAndAutoprompt(agent, tracker.autopromptState);
+      } catch {
+        // Autoprompt check failed — skip silently
+      }
     }
 
     // Process children
@@ -1989,6 +1998,19 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
     return;
   }
 
+  // --no-worktree agents and per-repo coordinators have no <agentDir>/repo
+  // worktree; watch their agent metadata directory as the lifecycle sentinel.
+  const sentinelDir = meta.worktree === false ? agentDir : worktreeDir;
+  if (meta.worktree === false) {
+    // The shared checkout can broker spawn and verified coordinator local
+    // attachments. The dispatcher refuses the worktree-only requests.
+    if (brokerBinding) {
+      brokerBinding = { ...brokerBinding, sharedCheckout: true };
+    } else {
+      brokerReady = false;
+    }
+  }
+
   const tmuxSession = meta.tmux_session;
   if (!tmuxSession) {
     console.error(`[watchdog] No tmux session for agent ${agentId}`);
@@ -2009,6 +2031,13 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   }
 
   const tracker = createTracker();
+  const initialTransient = await readAgentTransient(agentDir);
+  if (initialTransient?.autoprompt_fired || initialTransient?.autoprompt_session_id) {
+    tracker.autopromptState = createAutopromptState(
+      initialTransient.autoprompt_fired,
+      initialTransient.autoprompt_session_id,
+    );
+  }
   let tmuxGoneSince: number | null = null;
   let tmuxObservationUnavailable = false;
   // agy liveness (D10 / §5.4): the PreInvocation hook touches
@@ -2120,7 +2149,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   let spawnWatcher: FSWatcher | null = null;
   let spawnDebounce: ReturnType<typeof setTimeout> | null = null;
   try {
-    if (brokerBinding) {
+    if (brokerReady && brokerBinding) {
       spawnWatcher = watch(brokerBinding.requestDir, () => {
         if (spawnDebounce) clearTimeout(spawnDebounce);
         spawnDebounce = setTimeout(spawnNow, OUTBOX_WATCH_DEBOUNCE_MS);
@@ -2141,8 +2170,8 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   process.once("SIGINT", stop);
   try {
   while (!lifetime.signal.aborted) {
-    // Exit condition (a): worktree directory removed (retire/merge/nuke)
-    if (!existsSyncFn(worktreeDir)) {
+    // Exit condition (a): agent worktree / metadata directory removed (retire/merge/nuke)
+    if (!existsSyncFn(sentinelDir)) {
       break;
     }
 
@@ -2437,6 +2466,52 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
             }
           } catch { /* skip */ }
         }
+        try {
+          const claimCrossing: ClaimAutopromptFn = async (remainingPct, thresholds, sessionId) => {
+            let outcome: ClaimAutopromptResult = { status: "lock_busy" };
+            const wrote = await updateAgentTransient(agentDir, (cur) => {
+              const diskSession = cur.autoprompt_session_id ?? undefined;
+              const sameSession = !sessionId || !diskSession || sessionId === diskSession;
+              const baseFired = new Set<number>(sameSession ? (cur.autoprompt_fired ?? []) : []);
+              const diskEval = evaluateAutopromptThresholds(remainingPct, thresholds, baseFired);
+              const nextSession = sessionId ?? (sameSession ? diskSession : undefined);
+              const sortedNext = Array.from(diskEval.nextFired).sort((a, b) => b - a);
+              if (diskEval.newlyCrossed.length === 0) {
+                outcome = { status: "already_claimed", fired: sortedNext, sessionId: nextSession };
+                return !diskEval.changed && sameSession
+                  ? cur
+                  : { ...cur, autoprompt_fired: sortedNext, autoprompt_session_id: nextSession ?? null };
+              }
+              outcome = { status: "claimed", newlyCrossed: diskEval.newlyCrossed, nextFired: sortedNext };
+              return {
+                ...cur,
+                autoprompt_fired: sortedNext,
+                autoprompt_session_id: nextSession ?? null,
+              };
+            });
+            return wrote ? outcome : { status: "lock_busy" };
+          };
+          await checkAndAutoprompt(agent, tracker.autopromptState, {
+            tmuxOutput: output,
+            claimCrossing,
+            persistFired: (fired, sessionId) =>
+              updateAgentTransient(agentDir, (cur) => ({
+                ...cur,
+                autoprompt_fired: fired,
+                autoprompt_session_id: sessionId ?? null,
+              })),
+          });
+        } catch { /* skip */ }
+      } else if (tracker.autopromptState.persistDirty) {
+        try {
+          await flushAutopromptPersistence(tracker.autopromptState, (fired, sessionId) =>
+            updateAgentTransient(agentDir, (cur) => ({
+              ...cur,
+              autoprompt_fired: fired,
+              autoprompt_session_id: sessionId ?? null,
+            })),
+          );
+        } catch { /* skip */ }
       }
     }
 

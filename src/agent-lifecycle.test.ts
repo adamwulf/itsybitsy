@@ -284,6 +284,30 @@ describe("agent-lifecycle", () => {
         await rm(dir, { recursive: true, force: true });
       }
     });
+
+    test("removes the per-agent folder after a statusline context record was written", async () => {
+      const dir = await makeTempRepo();
+      const agentDir = join(dir, ".itsybitsy", "agents", "agent-ctx");
+      await mkdir(agentDir, { recursive: true });
+      const { setCoordinatorHome, resetCoordinatorHome } = await import("./coordinator");
+      const { agentOutboxDir } = await import("./outbox");
+      const { recordClaudeContextRemaining, CLAUDE_CONTEXT_FILE } = await import("./claude-context");
+      setCoordinatorHome(join(dir, "home", ".itsybitsy"));
+      const queueDir = agentOutboxDir({ id: "agent-ctx", meta: null });
+
+      try {
+        await Bun.write(join(agentDir, "meta.json"), '{"id":"agent-ctx"}');
+        await recordClaudeContextRemaining(queueDir, { remainingPct: 42, sessionId: "s1" });
+        await Bun.write(join(queueDir, `${CLAUDE_CONTEXT_FILE}.tmp.99999`), "{}");
+
+        await archiveAgent(dir, "agent-ctx", agentDir);
+
+        expect(await readdir(join(queueDir, ".."))).toEqual([]);
+      } finally {
+        resetCoordinatorHome();
+        await rm(dir, { recursive: true, force: true });
+      }
+    });
   });
 
   describe("retirement manifest and archive discovery", () => {

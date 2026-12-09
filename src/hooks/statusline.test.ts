@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "fs/promises";
 import { tmpdir } from "os";
 import { hookStatusline, statuslineRunnerCtx } from "./statusline";
 import { CLAUDE_RATE_LIMITS_FILE } from "../claude-rate-limits";
+import { CLAUDE_CONTEXT_FILE } from "../claude-context";
 import { setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
 import { setUserHome, resetUserHome } from "../home";
 import { runIsolatedCli } from "../test-cli-runner";
@@ -201,5 +202,45 @@ describe("hookStatusline", () => {
       throw new Error("spawn failed");
     });
     expect(await hookStatusline(statuslineInput(), "agent-a", NOW_MS)).toEqual({ output: "", exitCode: 0 });
+  });
+
+  test("records context_window remaining_percentage even without rate_limits, and for @system", async () => {
+    const contextOnly = JSON.stringify({
+      session_id: "sess-ctx-1",
+      cwd: projectDir,
+      workspace: { project_dir: projectDir },
+      context_window: { remaining_percentage: 47, used_percentage: 53 },
+    });
+
+    await hookStatusline(contextOnly, "agent-a", NOW_MS);
+    const agentCtxPath = join(home, ".itsybitsy", "agents", "agent-a", CLAUDE_CONTEXT_FILE);
+    expect(await Bun.file(agentCtxPath).json()).toEqual({
+      remainingPct: 47,
+      updatedAt: NOW_S,
+      sessionId: "sess-ctx-1",
+    });
+
+    // Session change with null remaining_percentage (e.g. after /clear) writes null + new sessionId so readers reset fired state
+    const cleared = JSON.stringify({
+      session_id: "sess-ctx-2",
+      cwd: projectDir,
+      workspace: { project_dir: projectDir },
+      context_window: { remaining_percentage: null },
+    });
+    await hookStatusline(cleared, "agent-a", NOW_MS + 1000);
+    expect(await Bun.file(agentCtxPath).json()).toEqual({
+      remainingPct: null,
+      updatedAt: NOW_S + 1,
+      sessionId: "sess-ctx-2",
+    });
+
+    // @system records into coordinator home
+    await hookStatusline(contextOnly, "@system", NOW_MS);
+    const sysCtxPath = join(home, ".itsybitsy", CLAUDE_CONTEXT_FILE);
+    expect(await Bun.file(sysCtxPath).json()).toEqual({
+      remainingPct: 47,
+      updatedAt: NOW_S,
+      sessionId: "sess-ctx-1",
+    });
   });
 });

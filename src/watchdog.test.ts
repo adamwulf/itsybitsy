@@ -1,4 +1,5 @@
 import { localAttachmentVolume } from "./peers/local-attachments";
+import { autopromptConfigResolverCtx, autopromptContextReaderCtx, autopromptSenderCtx } from "./autoprompt";
 import { test, expect, describe, beforeEach, afterEach, beforeAll, afterAll, mock, spyOn, setDefaultTimeout } from "bun:test";
 import { join } from "path";
 import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync, existsSync, readFileSync, utimesSync } from "fs";
@@ -209,8 +210,16 @@ function agent(id: string, state: AgentState, manager: string | null = null): Ag
   });
 }
 
-beforeEach(() => localAttachmentVolume.set(join(tmpdir(), "ib-watch-recovery-" + crypto.randomUUID())));
-afterEach(() => localAttachmentVolume.reset());
+beforeEach(() => {
+  localAttachmentVolume.set(join(tmpdir(), "ib-watch-recovery-" + crypto.randomUUID()));
+  autopromptConfigResolverCtx.set(async () => null);
+});
+afterEach(() => {
+  localAttachmentVolume.reset();
+  autopromptConfigResolverCtx.reset();
+  autopromptContextReaderCtx.reset();
+  autopromptSenderCtx.reset();
+});
 
 describe("watchdog", () => {
   let spawnMock: ReturnType<typeof mockSpawnRunner>;
@@ -5447,4 +5456,222 @@ describe("runPerAgentWatchdog — one tmux client per steady-state tick", () => 
       }
     });
   }
+});
+
+describe("watchdog autoprompt", () => {
+  let tempDir: string;
+  let agentDir: string;
+
+  beforeEach(() => {
+    clearTrackers();
+    tempDir = mkdtempSync(join(tmpdir(), "ib-wd-autoprompt-"));
+    agentDir = join(tempDir, ".itsybitsy", "agents", "agent-ap1");
+    mkdirSync(agentDir, { recursive: true });
+    setWatchdogReadConfig(async () => ({} as any));
+    setPerAgentDrain(async () => {});
+    setPerAgentOutboxWatch(() => ({ close() {} }));
+    setPerAgentSpawnBroker({ setup: async () => null, process: async () => {} });
+    setPerAgentProbeTmuxSession(async () => ({ status: "live" }));
+    setPerAgentProbeTmuxPane(async () => ({ status: "live" }));
+  });
+
+  afterEach(() => {
+    clearTrackers();
+    resetWatchdogReadConfig();
+    resetPerAgentDrain();
+    resetPerAgentOutboxWatch();
+    resetPerAgentSpawnBroker();
+    resetPerAgentExistsSync();
+    resetPerAgentCaptureTmux();
+    resetPerAgentProbeTmuxSession();
+    resetPerAgentProbeTmuxPane();
+    resetPerAgentReadMeta();
+    resetPerAgentReadState();
+    resetPerAgentSleep();
+    rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  test("global tick() triggers autoprompt on threshold crossings and avoids duplicate sends", async () => {
+    autopromptConfigResolverCtx.set(async () => ({
+      prompt: "You have {CONTEXT} percent context left.",
+      thresholds: [50, 30, 10],
+    }));
+    let pct = 60;
+    autopromptContextReaderCtx.set(async () => pct);
+    const sent: string[] = [];
+    autopromptSenderCtx.set(async (_a, msg) => { sent.push(msg); return { ok: true }; });
+
+    const a = makeAgent({
+      id: "agent-ap1",
+      repoPath: tempDir,
+      state: "running",
+      meta: {
+        id: "agent-ap1",
+        session_id: "sess-ap1",
+        tmux_session: "tmux-ap1",
+        prompt: "work",
+        manager: null,
+        created: "2026-12-08T00:00:00Z",
+        created_epoch: 1796688000,
+        worktree: true,
+        worker: true,
+        agentType: "worker",
+        model: "claude:opus",
+        claude_pid: "9999",
+      },
+    });
+
+    await tick([a]);
+    expect(sent).toEqual([]);
+
+    pct = 48;
+    await tick([a]);
+    expect(sent).toEqual(["You have 48 percent context left."]);
+
+    await tick([a]);
+    expect(sent).toHaveLength(1);
+
+    pct = 29;
+    await tick([a]);
+    expect(sent).toEqual([
+      "You have 48 percent context left.",
+      "You have 29 percent context left.",
+    ]);
+  });
+
+  test("runPerAgentWatchdog parses Codex footer, persists autoprompt_fired, and hydrates across restarts", async () => {
+    autopromptConfigResolverCtx.set(async () => ({
+      prompt: "Heads up: {CONTEXT}% left",
+      thresholds: [50, 30, 10],
+    }));
+    const sent: string[] = [];
+    autopromptSenderCtx.set(async (_a, msg) => { sent.push(msg); return { ok: true }; });
+
+    const codexMeta = {
+      id: "agent-ap1",
+      session_id: "sess-1",
+      tmux_session: "tmux-ap1",
+      prompt: "work",
+      manager: null,
+      created: "2026-12-08T00:00:00Z",
+      created_epoch: 1796688000,
+      worktree: true,
+      worker: true,
+      agentType: "worker",
+      model: "codex:gpt-5.1-codex",
+      claude_pid: "9999",
+    };
+
+    // First watchdog lifetime: Codex footer drops to 45% → crosses 50 and persists
+    setPerAgentReadMeta(async () => ({ meta: { ...codexMeta } }));
+    setPerAgentReadState(async () => "running");
+    setPerAgentCaptureTmux(async () => "›\n  GPT-6.2-Astra high · Context 45% left · weekly 80% left\n");
+    let existsChecks = 0;
+    setPerAgentExistsSync(() => ++existsChecks <= 1);
+    setPerAgentSleep(async () => {});
+
+    await runPerAgentWatchdog("agent-ap1", tempDir);
+    expect(sent).toEqual(["Heads up: 45% left"]);
+
+    const transientAfterFirst = await Bun.file(join(agentDir, "meta.transient.json")).json();
+    expect(transientAfterFirst.autoprompt_fired).toEqual([50]);
+
+    // Second watchdog lifetime (simulating pause/resume): still at 42% → 50 is already hydrated, does NOT re-send;
+    // then next tick drops to 28% → fires 30!
+    let tickNum = 0;
+    setPerAgentCaptureTmux(async () => {
+      tickNum++;
+      return tickNum === 1
+        ? "›\n  GPT-6.2-Astra high · Context 42% left · weekly 80% left\n"
+        : "›\n  GPT-6.2-Astra high · Context 28% left · weekly 80% left\n";
+    });
+    existsChecks = 0;
+    setPerAgentExistsSync(() => ++existsChecks <= 2);
+
+    await runPerAgentWatchdog("agent-ap1", tempDir);
+    expect(sent).toEqual(["Heads up: 45% left", "Heads up: 28% left"]);
+
+    const transientAfterSecond = await Bun.file(join(agentDir, "meta.transient.json")).json();
+    expect(transientAfterSecond.autoprompt_fired).toEqual([50, 30]);
+  });
+
+  test("runPerAgentWatchdog checks autoprompt for --no-worktree / repo-coordinator agents without <agentDir>/repo", async () => {
+    autopromptConfigResolverCtx.set(async () => ({
+      prompt: "Repo coordinator: {CONTEXT}% left",
+      thresholds: [50],
+    }));
+    const sent: string[] = [];
+    autopromptSenderCtx.set(async (_a, msg) => { sent.push(msg); return { ok: true }; });
+
+    // No <agentDir>/repo directory exists on disk — only agentDir itself exists!
+    const coordMeta = {
+      id: "agent-ap1",
+      session_id: "sess-rc",
+      tmux_session: "tmux-rc",
+      prompt: "coordinate",
+      manager: null,
+      created: "2026-12-08T00:00:00Z",
+      created_epoch: 1796688000,
+      worktree: false,
+      worker: false,
+      agentType: "repo-coordinator",
+      model: "fugu:fugu-ultra",
+      claude_pid: "8888",
+    };
+
+    let brokerCalls = 0;
+    setPerAgentSpawnBroker({ setup: async () => null, process: async () => { brokerCalls++; } });
+    setPerAgentReadMeta(async () => ({ meta: { ...coordMeta } }));
+    setPerAgentReadState(async () => "running");
+    setPerAgentCaptureTmux(async () => "›\n  fugu-ultra high · Context 28% left · weekly 46% left\n");
+    let checks = 0;
+    setPerAgentExistsSync((p) => {
+      // Real filesystem check on first tick verifies watchdog checks agentDir (NOT agentDir/repo!)
+      checks++;
+      return checks <= 1 && existsSync(p);
+    });
+    setPerAgentSleep(async () => {});
+
+    await runPerAgentWatchdog("agent-ap1", tempDir);
+    expect(brokerCalls).toBe(0);
+    expect(sent).toEqual(["Repo coordinator: 28% left"]);
+  });
+
+  test("two overlapping watchdogs (fast pause/resume) claim a threshold crossing only once", async () => {
+    autopromptConfigResolverCtx.set(async () => ({
+      prompt: "Overlap check: {CONTEXT}% left",
+      thresholds: [50],
+    }));
+    const sent: string[] = [];
+    autopromptSenderCtx.set(async (_a, msg) => { sent.push(msg); return { ok: true }; });
+
+    const meta = {
+      id: "agent-ap1",
+      session_id: "sess-ov",
+      tmux_session: "tmux-ov",
+      prompt: "work",
+      manager: null,
+      created: "2026-12-08T00:00:00Z",
+      created_epoch: 1796688000,
+      worktree: false,
+      worker: true,
+      agentType: "worker",
+      model: "codex:gpt-5.1-codex",
+      claude_pid: "7777",
+    };
+
+    setPerAgentReadMeta(async () => ({ meta: { ...meta } }));
+    setPerAgentReadState(async () => "running");
+    setPerAgentCaptureTmux(async () => "›\n  GPT-6.2-Astra high · Context 44% left · weekly 80% left\n");
+    let totalChecks = 0;
+    setPerAgentExistsSync(() => ++totalChecks <= 2);
+    setPerAgentSleep(async () => {});
+
+    // Run two watchdogs concurrently on the same agentDir with empty initial state
+    await Promise.all([
+      runPerAgentWatchdog("agent-ap1", tempDir),
+      runPerAgentWatchdog("agent-ap1", tempDir),
+    ]);
+    expect(sent).toEqual(["Overlap check: 44% left"]);
+  });
 });

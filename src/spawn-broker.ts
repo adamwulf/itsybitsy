@@ -399,6 +399,9 @@ export async function requestSpawnViaWatchdog(
   }
 
   // Tell "no watchdog" from "slow watchdog" up front, without waiting 30s.
+  if (caller.meta.worktree === false) {
+    return brokerFail(`Error: the watchdog for '${callerId}' monitors a shared checkout and does not serve spawn requests. Run ib new-agent from an agent with its own worktree.`);
+  }
   const live = await (deps.watchdogLive ?? hasLiveWatchdog)(caller.agentDir);
   if (!live) {
     return brokerFail(

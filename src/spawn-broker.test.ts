@@ -403,6 +403,16 @@ describe("spawn broker", () => {
       await expect(readdir(spawnRequestDir(agentDir))).rejects.toThrow();
     });
 
+    test("a live watchdog on a shared checkout does not accept spawn requests", async () => {
+      const shared = caller();
+      const out = await requestSpawnViaWatchdog("hi", {}, clientDeps({
+        resolveCaller: async () => ({ ...shared, meta: { ...shared.meta, worktree: false } }),
+      }));
+      expect(out.ok).toBe(false);
+      expect(out.stderr).toContain("does not serve spawn requests");
+      await expect(readdir(spawnRequestDir(agentDir))).rejects.toThrow();
+    });
+
     test("times out after the deadline and withdraws the unclaimed request", async () => {
       let clock = 0;
       const out = await requestSpawnViaWatchdog("hi", {}, clientDeps({

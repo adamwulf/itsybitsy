@@ -1434,12 +1434,10 @@ in place of its worktree) — each against files on disk.
    section, with whatever limits it had. For a sandboxed `worktree:false` agent
    the profile grants the repo root, but a step that needs the tmux server or a
    nested `sandbox-exec` (the session start of a rehire) is not helped. None of
-   these direct paths was run live for this section. The brokered
-   `ib new-agent` of §4C.6 has the same two gaps and does NOT fall back: a
-   sandboxed `worktree:false` agent has a watchdog for monitoring and outbox
-   delivery. The watchdog refuses spawn requests. A verified repo coordinator
-   may use the queue for local attachments (§4C.9). An agent with its itsybitsy
-   sandbox off has no seal (from the code; not run).
+   these direct paths was run live for this section. A sandboxed
+   `worktree:false` agent can request a spawn through its watchdog (§4C.6).
+   A verified repo coordinator can also request local attachment delivery
+   (§4C.9). Lifecycle commands still run directly from shared checkouts.
 4. A worktree agent runs `ib merge-check <child>` through the Git inspection
    operation in §4C.1. Its limits apply to the preflight.
 5. The merge-directory check is check-then-use. `<agentDir>/repo` is tested

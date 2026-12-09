@@ -52,7 +52,6 @@ import type { LocalQueueGuard } from "./outbox";
 import { logToWatchLog } from "./watch-log";
 import { isCodexBackedCli, metadataCliOrClaude, type AgentCli } from "./agent-cli";
 import { AGY_HEARTBEAT_FILENAME } from "./hooks/agy-pre-invocation";
-import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { classifyClaudeStartupPrompt } from "./coordinator";
 import { isSandboxProxyHealthy, launchSandboxProxyDetached } from "./sandbox-proxy";
 
@@ -2003,10 +2002,10 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   // worktree; watch their agent metadata directory as the lifecycle sentinel.
   const sentinelDir = meta.worktree === false ? agentDir : worktreeDir;
   if (meta.worktree === false) {
-    // Repo coordinators use this queue for local attachments. Every other
-    // broker operation still requires an agent worktree.
-    if (meta.agentType === REPO_COORDINATOR_TYPE && brokerBinding) {
-      brokerBinding = { ...brokerBinding, localAttachmentsOnly: true };
+    // The shared checkout can broker spawn and verified coordinator local
+    // attachments. The dispatcher refuses the worktree-only requests.
+    if (brokerBinding) {
+      brokerBinding = { ...brokerBinding, sharedCheckout: true };
     } else {
       brokerReady = false;
     }

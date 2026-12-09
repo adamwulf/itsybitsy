@@ -875,12 +875,11 @@ describe("CLI routing cannot reach a live agent", () => {
       expect(result.actions).toEqual([]);
     });
 
-    test("sandboxed, it refuses brokered spawn and still runs lifecycle commands directly", async () => {
+    test("sandboxed, it spawns through its own queue and runs lifecycle commands directly", async () => {
       const spawn = await withFixtureWatchdog(shared, fakeWatchdogDeps(calls, repo), () =>
         cli.run(["new-agent", "x"], { cwd: repo, sandboxed: true, ancestry: ownAncestry }));
-      expect(spawn).toMatchObject({ exitCode: 1, actions: [], violations: [] });
-      expect(spawn.stderr).toContain("does not serve spawn requests");
-      expect(calls).toEqual([]);
+      expect(spawn.exitCode).toBe(0);
+      expect(calls.map((call) => call.op)).toEqual(["newAgent"]);
 
       const child = await cli.addAgent(repo, "agent-shared-child", { manager: shared.id });
       const retire = await cli.run(["retire", child.id], {

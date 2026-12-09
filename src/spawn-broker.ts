@@ -142,7 +142,7 @@ export interface SpawnBrokerBinding {
   repoPath: string;
   requestDir: string;
   checkoutIdentity: string;
-  localAttachmentsOnly?: boolean;
+  sharedCheckout?: boolean;
 }
 
 function queueCheckoutIdentity(repoPath: string): Promise<string> {
@@ -400,9 +400,6 @@ export async function requestSpawnViaWatchdog(
   }
 
   // Tell "no watchdog" from "slow watchdog" up front, without waiting 30s.
-  if (caller.meta.worktree === false) {
-    return brokerFail(`Error: the watchdog for '${callerId}' monitors a shared checkout and does not serve spawn requests. Run ib new-agent from an agent with its own worktree.`);
-  }
   const live = await (deps.watchdogLive ?? hasLiveWatchdog)(caller.agentDir);
   if (!live) {
     return brokerFail(
@@ -468,9 +465,8 @@ export async function routeNewAgentThroughWatchdog(
  *   - a sandboxed shell that is not (or cannot be shown to be) an agent;
  *   - a `worktree:false` agent — its profile grants the repo root, so the
  *     direct path works (for `ib ask`: the question is recorded, but the
- *     Telegram outbox is outside the stock profile, SPEC-SANDBOX §4C.8), and
- *     its per-agent watchdog exits at once (there is no `<agentDir>/repo`),
- *     so there is nobody to ask;
+ *     Telegram outbox is outside the stock profile, SPEC-SANDBOX §4C.8).
+ *     Repo coordinator attachment sends use their own routing rule;
  *   - an agent whose itsybitsy sandbox is disabled. `isSandboxedProcess()` is
  *     still true for a codex agent there (codex's own sandbox), which grants
  *     what these commands need; and such an agent has no seal to verify.
@@ -692,13 +688,13 @@ export async function processSpawnRequests(
   const requests = await openBrokerRequests(agentDir).catch(() => undefined);
   if (!requests) return 0;
   try {
-    return await processBrokerDirectory(agentId, repoPath, agentDir, await pinnedPath(requests), deps, binding?.localAttachmentsOnly);
+    return await processBrokerDirectory(agentId, repoPath, agentDir, await pinnedPath(requests), deps, binding?.sharedCheckout);
   }
   finally { await requests.close(); }
 }
 
 async function processBrokerDirectory(
-  agentId: string, repoPath: string, agentDir: string, directory: string, deps: SpawnServerDeps, localAttachmentsOnly = false,
+  agentId: string, repoPath: string, agentDir: string, directory: string, deps: SpawnServerDeps, sharedCheckout = false,
 ) {
   const names = await readdir(directory).catch(() => []);
   let handled = 0;
@@ -740,8 +736,8 @@ async function processBrokerDirectory(
     async function dispatch() {
       let result: IbCommandResult;
       try {
-        result = localAttachmentsOnly && op !== "local-attachment-send"
-          ? brokerFail("This shared-checkout watchdog only serves local attachment requests")
+        result = sharedCheckout && named.present && op !== "local-attachment-send"
+          ? brokerFail("This shared-checkout watchdog only serves spawn and local attachment requests")
           : await handleOneRequest(agentId, repoPath, agentDir, id, text, deps, createdMs);
       }
       catch (err) { result = brokerFail(`Error: ${op === "look" || isReadOp(op) ? op : "spawn"} failed: ${err instanceof Error ? err.message : String(err)}`); }

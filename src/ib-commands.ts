@@ -69,9 +69,10 @@ import {
   type WatchdogNotice,
   type AutopromptNotice,
 } from "./outbox";
-import { readClaudeContextRecord } from "./claude-context";
+import { getAgentContextRemaining } from "./autoprompt-context";
 import { renderAutoprompt } from "./autoprompt-core";
-import { findCodexFooterIndex, hasCodexDraft, parseCodexContextRemaining } from "./autoprompt-pane";
+import { hasReadyCodexComposer } from "./autoprompt-pane";
+import { hasReadyAgyAutopromptComposer } from "./agy-context";
 import { stageMessageAttachments, type StagedMessage } from "./message-attachments";
 import {
   logAgent,
@@ -96,7 +97,7 @@ import {
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
 import { captureTmuxOutputResult, listTmuxSessions, probeTmuxPane } from "./tmux-poller";
-import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection, stripAnsi, stripTrailingBlanks } from "./parse-state";
+import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
 import type { SpawnFn } from "./types";
@@ -4902,10 +4903,12 @@ async function checkAutopromptDelivery(
       : notice.threshold;
 
   // Check agent lifecycle state before probing tmux for regular/repo-coordinator agents.
+  let state = agent.state;
   if (!isSystemCoordinator) {
     const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
     const metaState = await readAgentState(agentDir);
-    if (metaState && metaState !== "running" && metaState !== "waiting") return { action: "discard" };
+    state = metaState ?? state;
+    if (state !== "running" && state !== "waiting") return { action: "discard" };
   }
 
   // Confirm the target tmux pane is live (not dead/missing) and capture its current content.
@@ -4916,41 +4919,26 @@ async function checkAutopromptDelivery(
   if (paneProbe.status === "dead") return { action: "discard" };
   if (paneProbe.status !== "live") return { action: "defer" };
 
-  const captured = await captureTmuxOutputResult(tmuxSession, 50);
+  const cli = isSystemCoordinator ? "claude" : metadataCliOrClaude(agent.meta.model);
+  const captured = await captureTmuxOutputResult(tmuxSession, cli === "agy" ? 0 : 50);
   if (captured.status !== "ok") return { action: "defer" };
   const livePane = captured.output;
 
-  // Check Claude session/context recovery first (applies to @system and Claude agents).
-  const cli = isSystemCoordinator ? "claude" : metadataCliOrClaude(agent.meta.model);
-  if (cli === "claude") {
-    const rec = await readClaudeContextRecord(queueDir);
-    if (notice.sessionId && (!rec || rec.sessionId !== notice.sessionId)) return { action: "discard" };
-    if (thresholdCeiling !== undefined && rec?.remainingPct != null && rec.remainingPct > thresholdCeiling) {
-      return { action: "discard" };
-    }
-    if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return { action: "discard" };
-    if (!isCoordinatorReadyForAutoprompt(livePane)) return { action: "defer" };
-    return { action: "deliver", liveRemainingPct: rec?.remainingPct ?? null };
-  }
-
   if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return { action: "discard" };
+  const reading = await getAgentContextRemaining(agent, livePane, queueDir);
+  if (notice.sessionId && notice.sessionId !== reading?.sessionId) return { action: "discard" };
+  if (reading?.remainingPct == null) return { action: "defer" };
+  if (thresholdCeiling !== undefined && reading.remainingPct > thresholdCeiling) return { action: "discard" };
 
-  if (isCodexBackedCli(cli)) {
-    // Check live Codex context recovery BEFORE deferring on an open draft so an
-    // obsolete prompt is discarded immediately rather than lingering through recovery.
-    const liveRemaining = parseCodexContextRemaining(livePane);
-    if (liveRemaining !== null && thresholdCeiling !== undefined && liveRemaining > thresholdCeiling) {
-      return { action: "discard" };
-    }
+  if (cli === "claude") {
+    if (!isCoordinatorReadyForAutoprompt(livePane)) return { action: "defer" };
+  } else if (isCodexBackedCli(cli)) {
     if (isRateLimited(livePane) || isApiError(livePane, cli)) return { action: "defer" };
-    if (hasCodexDraft(livePane)) return { action: "defer" };
-    const plainLines = stripTrailingBlanks(stripAnsi(livePane).split("\n"));
-    if (findCodexFooterIndex(plainLines) < 0) return { action: "defer" };
-    return { action: "deliver", liveRemainingPct: liveRemaining };
+    if (!hasReadyCodexComposer(livePane)) return { action: "defer" };
+  } else if (state !== "waiting" || !hasReadyAgyAutopromptComposer(livePane) || agyQuotaScreen(livePane)) {
+    return { action: "defer" };
   }
-
-  if (isRateLimited(livePane) || isApiError(livePane, cli)) return { action: "defer" };
-  return { action: "deliver", liveRemainingPct: null };
+  return { action: "deliver", liveRemainingPct: reading.remainingPct };
 }
 
 export async function sendMessage(

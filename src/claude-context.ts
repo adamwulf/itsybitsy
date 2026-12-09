@@ -58,7 +58,6 @@ export function parseStatuslineContextRemaining(input: unknown): ParsedStatuslin
         input_tokens?: unknown;
         cache_creation_input_tokens?: unknown;
         cache_read_input_tokens?: unknown;
-        output_tokens?: unknown;
       } | null;
     } | null;
   } | null;
@@ -69,62 +68,25 @@ export function parseStatuslineContextRemaining(input: unknown): ParsedStatuslin
       : undefined;
 
   const cw = obj?.context_window;
-  if (!cw || typeof cw !== "object") {
-    return { remainingPct: null, ...(sessionId ? { sessionId } : {}) };
-  }
-
-  if (typeof cw.remaining_percentage === "number" && Number.isFinite(cw.remaining_percentage)) {
-    return {
-      remainingPct: clampPct(cw.remaining_percentage),
-      ...(sessionId ? { sessionId } : {}),
-    };
-  }
-
-  if (typeof cw.used_percentage === "number" && Number.isFinite(cw.used_percentage)) {
-    // Eliminate IEEE-754 subtraction noise (e.g. 100 - 99.8 === 0.20000000000000284)
-    // so exact decimal thresholds like 0.2 compare cleanly.
-    const remaining = Math.round((100 - cw.used_percentage) * 1e6) / 1e6;
-    return {
-      remainingPct: clampPct(remaining),
-      ...(sessionId ? { sessionId } : {}),
-    };
-  }
-
-  if (
-    typeof cw.context_window_size === "number" &&
-    Number.isFinite(cw.context_window_size) &&
-    cw.context_window_size > 0 &&
-    cw.current_usage &&
-    typeof cw.current_usage === "object"
-  ) {
-    const u = cw.current_usage;
-    const fields = [
-      u.input_tokens,
-      u.cache_creation_input_tokens,
-      u.cache_read_input_tokens,
-      u.output_tokens,
-    ];
-    let hasNumeric = false;
-    let total = 0;
-    for (const f of fields) {
-      if (typeof f === "number" && Number.isFinite(f) && f >= 0) {
-        hasNumeric = true;
-        total += f;
+  let remainingPct: number | null = null;
+  if (typeof cw?.remaining_percentage === "number" && Number.isFinite(cw.remaining_percentage)) {
+    remainingPct = clampPct(cw.remaining_percentage);
+  } else if (typeof cw?.used_percentage === "number" && Number.isFinite(cw.used_percentage)) {
+    remainingPct = clampPct(Math.round((100 - cw.used_percentage) * 1e6) / 1e6);
+  } else if (cw && cw.remaining_percentage === undefined && cw.used_percentage === undefined) {
+    // Count-only payloads measure input plus cache reads/writes. An explicit
+    // null percentage means Claude has no current sample, e.g. after /compact.
+    const size = cw.context_window_size;
+    const usage = cw.current_usage;
+    if (typeof size === "number" && Number.isFinite(size) && size > 0 && usage) {
+      const counts = [usage.input_tokens, usage.cache_read_input_tokens ?? 0, usage.cache_creation_input_tokens ?? 0];
+      if (counts.every((n): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0)) {
+        const input = counts.reduce((sum, n) => sum + n, 0);
+        if (input > 0) remainingPct = clampPct(((size - input) * 100) / size);
       }
     }
-    if (hasNumeric) {
-      // Compute remaining tokens before converting to percentage (and clean
-      // floating-point noise) so exact decimal thresholds like 0.2 match.
-      const remainingTokens = Math.max(0, cw.context_window_size - total);
-      const remaining = Math.round(((remainingTokens * 100) / cw.context_window_size) * 1e6) / 1e6;
-      return {
-        remainingPct: clampPct(remaining),
-        ...(sessionId ? { sessionId } : {}),
-      };
-    }
   }
-
-  return { remainingPct: null, ...(sessionId ? { sessionId } : {}) };
+  return { remainingPct, ...(sessionId ? { sessionId } : {}) };
 }
 
 async function readClaudeContextFile(path: string): Promise<ClaudeContextRecord | null> {
@@ -173,30 +135,8 @@ export async function recordClaudeContextRemaining(
   const path = join(dir, CLAUDE_CONTEXT_FILE);
   const previous = await readClaudeContextFile(path);
 
-  if (update.remainingPct === null) {
-    // Only write a null-percentage marker when a confirmed session change
-    // occurred (e.g. /clear), so readers can reset fired thresholds for the
-    // new conversation before its first reading arrives.
-    if (!previous || !update.sessionId || !previous.sessionId || previous.sessionId === update.sessionId) {
-      return;
-    }
-    const record: ClaudeContextRecord = {
-      remainingPct: null,
-      updatedAt: Math.floor(now / 1000),
-      sessionId: update.sessionId,
-    };
-    await mkdir(dir, { recursive: true });
-    const tmpPath = `${path}.tmp.${process.pid}.${randomUUID()}`;
-    try {
-      await Bun.write(tmpPath, JSON.stringify(record));
-      await rename(tmpPath, path);
-    } finally {
-      await unlink(tmpPath).catch(() => {});
-    }
-    return;
-  }
-
-  const remainingPct = clampPct(update.remainingPct);
+  if (update.remainingPct === null && !update.sessionId) return;
+  const remainingPct = update.remainingPct === null ? null : clampPct(update.remainingPct);
   if (
     previous &&
     previous.remainingPct === remainingPct &&

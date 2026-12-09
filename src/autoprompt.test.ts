@@ -23,7 +23,7 @@ import {
   deleteCoordinatorAutopromptState,
   evaluateAutopromptThresholds,
   getAgentContextRemaining,
-  hasCodexDraft,
+  hasReadyCodexComposer,
   hasClaudeDraft,
   parseAutoThresholds,
   parseCodexContextRemaining,
@@ -167,13 +167,15 @@ describe("parseStatuslineContextRemaining & claude-context.json persistence", ()
             input_tokens: 100_000,
             cache_creation_input_tokens: 50_000,
             cache_read_input_tokens: 450_000,
-            output_tokens: 0,
+            output_tokens: 20_000,
           },
         },
       }),
     ).toEqual({ remainingPct: 40 });
 
-    expect(parseStatuslineContextRemaining({ session_id: "s3", context_window: { remaining_percentage: null } })).toEqual({
+    expect(parseStatuslineContextRemaining({ session_id: "s3", context_window: {
+      remaining_percentage: null, context_window_size: 200_000, current_usage: { input_tokens: 0 },
+    } })).toEqual({
       remainingPct: null,
       sessionId: "s3",
     });
@@ -193,9 +195,9 @@ describe("parseStatuslineContextRemaining & claude-context.json persistence", ()
     await recordClaudeContextRemaining(tempDir, { remainingPct: 48, sessionId: "s1" }, 3_000_000);
     expect(await readClaudeContextRemaining(tempDir)).toBe(48);
 
-    // Null reading for SAME session leaves existing record intact
+    // After compaction the same session can be waiting for a fresh sample.
     await recordClaudeContextRemaining(tempDir, { remainingPct: null, sessionId: "s1" }, 4_000_000);
-    expect(await readClaudeContextRemaining(tempDir)).toBe(48);
+    expect(await readClaudeContextRemaining(tempDir)).toBeNull();
 
     // Null reading for NEW session (e.g. after /clear) records null + new sessionId so readers reset fired state
     await recordClaudeContextRemaining(tempDir, { remainingPct: null, sessionId: "s2" }, 5_000_000);
@@ -240,16 +242,18 @@ describe("parseCodexContextRemaining", () => {
         "› Show the footer\n  fugu high · Context 12% left\n  fugu high · weekly 80% left\n",
       ),
     ).toBeNull();
-    expect(hasCodexDraft("• Running\n›\n  tab to queue message      29% context left\n")).toBe(true);
-    expect(hasCodexDraft("› draft text\n  gpt-5.5 high · Context 45% left\n")).toBe(true);
-    expect(hasCodexDraft("›\n  multiline draft line\n  gpt-5.5 high · Context 45% left\n")).toBe(true);
-    expect(hasCodexDraft("› Ask Codex to do anything\n  GPT-6.2-Astra high · Context 45% left\n")).toBe(false);
-    expect(hasCodexDraft("›\n  fugu high · Context 28% left\n")).toBe(false);
+    expect(hasReadyCodexComposer("• Running\n›\n  tab to queue message      29% context left\n")).toBe(false);
+    expect(hasReadyCodexComposer("› draft text\n  gpt-5.5 high · Context 45% left\n")).toBe(false);
+    expect(hasReadyCodexComposer("›\n  multiline draft line\n  gpt-5.5 high · Context 45% left\n")).toBe(false);
+    expect(hasReadyCodexComposer("› Ask Codex to do anything\n  GPT-6.2-Astra high · Context 45% left\n")).toBe(true);
+    expect(hasReadyCodexComposer("›\n  fugu high · Context 28% left\n")).toBe(true);
 
     expect(hasClaudeDraft("──────\n❯ draft text\n──────\n? for shortcuts\n")).toBe(true);
     expect(hasClaudeDraft("──────\n❯\nsecond line\n──────\n? for shortcuts\n")).toBe(true);
     expect(hasClaudeDraft("──────\n❯\n──────\n? for shortcuts\n")).toBe(false);
     expect(hasClaudeDraft("──────\n❯ \x1b[2mTry \"fix tests\"\x1b[0m\n──────\n? for shortcuts\n")).toBe(false);
+
+    expect(hasReadyCodexComposer("GPT-6.2-Astra high · Context 45% left")).toBe(false);
 
     // Codex v0.174 two-line footer is recognized by isCodexApiError too
     const v174CapErr = "■ Selected model is at capacity. Please try a different model.\n›\n  GPT-6.2-Astra high · Context 45% left\n  ← for agents · ? for shortcuts\n";
@@ -645,6 +649,35 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     await drainOutbox(codexAgent, queueDir);
     expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
     expect(await readOutbox(queueDir)).toHaveLength(1);
+
+    // Agy's custom statusline reports usage. A draft defers the notice and
+    // delivery substitutes the remaining percentage from the latest idle pane.
+    const agyAgent = makeAgent({
+      id: "agent-gate",
+      repoPath: tempRepo,
+      state: "waiting",
+      meta: { id: "agent-gate", tmux_session: "tmux-gate", model: "agy:default" },
+    });
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ ...agyAgent.meta, state: "waiting" }));
+    const idlePane = await Bun.file("src/fixtures/agy-idle-prompt.txt").text();
+    const gaugePane = idlePane.trimEnd() + "\nGemini 3.8 Flash (High) | Context: 76%\n";
+    livePaneText = gaugePane.replace("\n>\n", "\n> draft\n");
+    // Discard the deferred Codex notice from the preceding case.
+    paneDead = true;
+    await drainOutbox(codexAgent, queueDir);
+    paneDead = false;
+    const typesDir = join(fakeHome, ".itsybitsy", "agent-types");
+    mkdirSync(typesDir, { recursive: true });
+    await Bun.write(join(typesDir, "worker.md"), "---\nname: worker\nautoprompt: Agy {CONTEXT}% left\nautothreshold: 30\n---\n");
+    const pending = createAutopromptState();
+    await checkAndAutoprompt(agyAgent, pending, { tmuxOutput: livePaneText });
+    await checkAndAutoprompt(agyAgent, pending, { tmuxOutput: livePaneText });
+    await drainOutbox(agyAgent, queueDir);
+    expect(await readOutbox(queueDir)).toHaveLength(1);
+    livePaneText = gaugePane.replace("76%", "77%");
+    await drainOutbox(agyAgent, queueDir);
+    expect(tmuxCalls.some((cmd) => cmd[1] === "send-keys" && cmd.join(" ").includes("Agy 23% left"))).toBe(true);
+    expect(await readOutbox(queueDir)).toEqual([]);
 
     // Case 6: @system with deleted context record after fresh restart -> discarded, without masking a subsequent failed send
     const sysQueue = join(fakeHome, ".itsybitsy", "sys-gate");

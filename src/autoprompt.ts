@@ -7,43 +7,23 @@
  */
 
 import type { Agent } from "./agents";
-import { isCodexBackedCli, metadataCliOrClaude } from "./agent-cli";
 import { isCoordinatorType } from "./coordinator-type-names";
 import { logAgent } from "./agent-lifecycle";
-import { agentOutboxDir } from "./outbox";
 import * as runtimeNames from "./runtime-names";
-import { captureTmuxOutput } from "./tmux-poller";
+import { getAgentContextRemaining } from "./autoprompt-context";
+export { getAgentContextRemaining } from "./autoprompt-context";
 import { InjectionContext } from "./types";
 import {
   autopromptConfigResolverCtx,
   clampPct,
   evaluateAutopromptThresholds,
-  readClaudeContextRecord,
   renderAutoprompt,
   type AutopromptDeliveryMeta,
   type AutopromptState,
   type ContextReading,
 } from "./autoprompt-core";
-import {
-  parseCodexContextRemaining,
-  hasCodexDraft,
-  hasClaudeDraft,
-  isCodexBackedFooterLine,
-  hasReadyClaudeComposer,
-  findClaudeComposerBox,
-  findCodexFooterIndex,
-} from "./autoprompt-pane";
-
 export * from "./autoprompt-core";
-export {
-  parseCodexContextRemaining,
-  hasCodexDraft,
-  hasClaudeDraft,
-  isCodexBackedFooterLine,
-  hasReadyClaudeComposer,
-  findClaudeComposerBox,
-  findCodexFooterIndex,
-};
+export * from "./autoprompt-pane";
 
 /** Reader for an agent's current context reading (remaining % + optional session ID), or null if unavailable. */
 export type ContextRemainingReader = (
@@ -60,40 +40,6 @@ function normalizeReading(raw: ContextReading | number | null): ContextReading |
     remainingPct: raw.remainingPct === null ? null : clampPct(raw.remainingPct),
     ...(raw.sessionId ? { sessionId: raw.sessionId } : {}),
   };
-}
-
-/** Default context-remaining reader across supported CLIs. */
-export async function getAgentContextRemaining(
-  agent: Agent,
-  tmuxOutput?: string | null,
-): Promise<ContextReading | null> {
-  const cli = metadataCliOrClaude(agent.meta.model);
-  if (cli === "claude") {
-    try {
-      const dir = agentOutboxDir(agent);
-      const record = await readClaudeContextRecord(dir);
-      if (!record) return null;
-      return {
-        remainingPct: record.remainingPct,
-        ...(record.sessionId ? { sessionId: record.sessionId } : {}),
-      };
-    } catch {
-      return null;
-    }
-  }
-  if (isCodexBackedCli(cli)) {
-    if (tmuxOutput != null) {
-      const pct = parseCodexContextRemaining(tmuxOutput);
-      return pct === null ? null : { remainingPct: pct };
-    }
-    const tmuxSession = agent.meta.tmux_session;
-    if (!tmuxSession) return null;
-    const captured = await captureTmuxOutput(tmuxSession, 30);
-    if (!captured) return null;
-    const pct = parseCodexContextRemaining(captured);
-    return pct === null ? null : { remainingPct: pct };
-  }
-  return null;
 }
 
 /** Injectable context-remaining reader (overridable in tests). */

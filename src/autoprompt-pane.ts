@@ -14,7 +14,7 @@ export const CODEX_SECONDARY_HINT_LINE = /^(?:←\s*for agents\b|\?\s*for shortc
 const CODEX_QUEUED_CONTEXT_LINE = /^tab to queue message\s+(\d{1,3})%\s+context left$/i;
 
 /** Known Codex idle composer placeholder strings shown dimmed/plain when the composer is empty. */
-const CODEX_EMPTY_PLACEHOLDER = /^(?:Ask Codex to do anything|Improve documentation in @filename|Write tests for @filename|Explain this codebase|Summarize recent commits|Find and fix a bug in @filename|Implement \{feature\})$/i;
+const CODEX_EMPTY_PLACEHOLDER = /^(?:Ask Codex to do anything|Improve documentation in @filename|Write tests for @filename|Explain this codebase|Summarize recent commits|Find and fix a bug in @filename|Implement \{feature\}|Run \/review on my current changes)$/i;
 
 /** True when the raw (ANSI-intact) text after a prompt glyph is styled dim/muted (placeholder, not user draft). */
 function isDimmedPlaceholder(rawAfterPrompt: string): boolean {
@@ -63,22 +63,18 @@ export function findCodexFooterIndex(lines: string[]): number {
   return -1;
 }
 
-/**
- * True when a Codex/Fugu/LM Studio pane currently has an unsent draft in its
- * composer — either during an active turn (`tab to queue message ...`) or in
- * an idle composer (`› <draft text>` or multiline continuation lines between
- * `›` and the bottom status bar).
- */
-export function hasCodexDraft(tmuxOutput: string): boolean {
-  if (!tmuxOutput) return false;
+/** A recognized, empty Codex composer is safe for queued input. */
+export function hasReadyCodexComposer(tmuxOutput: string): boolean {
   const rawLines = stripTrailingBlanks(tmuxOutput.split("\n"));
   if (rawLines.length === 0) return false;
   const plainLines = rawLines.map(stripAnsi);
 
   const lastTrimmed = plainLines[plainLines.length - 1]!.trim();
-  if (/^tab to queue message\b/i.test(lastTrimmed)) return true;
+  if (/^tab to queue message\b/i.test(lastTrimmed)) return false;
 
-  const footerIdx = findCodexFooterIndex(plainLines);
+  // Codex can show just the shortcuts hint when the status line is hidden.
+  let footerIdx = findCodexFooterIndex(plainLines);
+  if (footerIdx < 0 && CODEX_SECONDARY_HINT_LINE.test(lastTrimmed)) footerIdx = plainLines.length - 1;
   if (footerIdx < 0) return false;
 
   // Locate the last `›` composer prompt above the footer.
@@ -97,17 +93,17 @@ export function hasCodexDraft(tmuxOutput: string): boolean {
   const rawAfter = glyphAt >= 0 ? rawPromptLine.slice(glyphAt + 1) : "";
   const plainAfter = stripAnsi(rawAfter).trim();
   if (plainAfter !== "" && !CODEX_EMPTY_PLACEHOLDER.test(plainAfter) && !isDimmedPlaceholder(rawAfter)) {
-    return true;
+    return false;
   }
 
   // Check multiline draft lines between `›` and the footer (ignoring blank lines and divider bars).
   for (let i = promptIdx + 1; i < footerIdx; i++) {
     const trimmed = plainLines[i]!.trim();
     if (!trimmed || /^─{3,}$/.test(trimmed)) continue;
-    return true;
+    return false;
   }
 
-  return false;
+  return true;
 }
 
 /**
@@ -116,39 +112,14 @@ export function hasCodexDraft(tmuxOutput: string): boolean {
  * (never draft or transcript lines above it or above the `›` prompt).
  */
 export function parseCodexContextRemaining(tmuxOutput: string): number | null {
-  if (!tmuxOutput) return null;
   const lines = stripTrailingBlanks(stripAnsi(tmuxOutput).split("\n"));
-  if (lines.length === 0) return null;
-
-  let lastPromptIdx = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (/^›(?:\s|$)/.test(lines[i]!.trimStart())) {
-      lastPromptIdx = i;
-      break;
-    }
-  }
-
-  const lastIdx = lines.length - 1;
-  const lastTrimmed = lines[lastIdx]!.trim();
-
-  // Case 1: busy/queued composer footer on the very last line
-  const queuedMatch = CODEX_QUEUED_CONTEXT_LINE.exec(lastTrimmed);
-  if (queuedMatch) {
-    if (lastPromptIdx >= 0 && lastIdx <= lastPromptIdx) return null;
-    const n = Number(queuedMatch[1]);
-    return Number.isInteger(n) && n >= 0 && n <= 100 ? n : null;
-  }
-
-  const statusIdx = findCodexFooterIndex(lines);
-  if (statusIdx < 0) return null;
-  if (lastPromptIdx >= 0 && statusIdx <= lastPromptIdx) return null;
-
-  const statusLine = lines[statusIdx]!.trim();
-  const barMatch = /\s·\s+Context\s+(\d{1,3})%\s+left\b/i.exec(statusLine);
-  if (!barMatch) return null;
-
-  const n = Number(barMatch[1]);
-  return Number.isInteger(n) && n >= 0 && n <= 100 ? n : null;
+  const footerIdx = findCodexFooterIndex(lines);
+  if (footerIdx < 0) return null;
+  const footer = lines[footerIdx]!.trim();
+  const match = CODEX_QUEUED_CONTEXT_LINE.exec(footer) ?? /\s·\s+Context\s+(\d{1,3})%\s+left\b/i.exec(footer);
+  if (!match) return null;
+  const pct = Number(match[1]);
+  return pct <= 100 ? pct : null;
 }
 
 /**

@@ -245,7 +245,8 @@ describe("parseCodexContextRemaining", () => {
     expect(hasReadyCodexComposer("• Running\n›\n  tab to queue message      29% context left\n")).toBe(false);
     expect(hasReadyCodexComposer("› draft text\n  gpt-5.5 high · Context 45% left\n")).toBe(false);
     expect(hasReadyCodexComposer("›\n  multiline draft line\n  gpt-5.5 high · Context 45% left\n")).toBe(false);
-    expect(hasReadyCodexComposer("› Ask Codex to do anything\n  GPT-6.2-Astra high · Context 45% left\n")).toBe(true);
+    expect(hasReadyCodexComposer("› Ask Codex to do anything\n  GPT-6.2-Astra high · Context 45% left\n")).toBe(false);
+    expect(hasReadyCodexComposer("› \x1b[2mAsk Codex to do anything\x1b[0m\n  GPT-6.2-Astra high · Context 45% left\n")).toBe(true);
     expect(hasReadyCodexComposer("›\n  fugu high · Context 28% left\n")).toBe(true);
 
     expect(hasClaudeDraft("──────\n❯ draft text\n──────\n? for shortcuts\n")).toBe(true);
@@ -285,6 +286,8 @@ describe("parseCodexContextRemaining", () => {
     ).toBeNull();
 
     expect(parseCodexContextRemaining("")).toBeNull();
+    expect(parseCodexContextRemaining("›\n  ? for shortcuts      23% context left")).toBe(23);
+    expect(parseCodexContextRemaining("›\n  ? for shortcuts      100% context left")).toBeNull();
   });
 });
 
@@ -512,6 +515,11 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     const queueDir = join(fakeHome, ".itsybitsy", "agents", "agent-gate");
     mkdirSync(queueDir, { recursive: true });
 
+    const typesDir = join(fakeHome, ".itsybitsy", "agent-types");
+    mkdirSync(typesDir, { recursive: true });
+    const workerType = join(typesDir, "worker.md");
+    await Bun.write(workerType, "---\nname: worker\nautoprompt: You have {CONTEXT} percent context left.\nautothreshold: [50, 30, 20]\n---\n");
+
     const tmuxCalls: string[][] = [];
     setSendSpawnRunner((cmd) => {
       tmuxCalls.push(cmd);
@@ -650,6 +658,22 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
     expect(await readOutbox(queueDir)).toHaveLength(1);
 
+    // A working composer or a hidden gauge keeps the notice in the outbox.
+    livePaneText = await Bun.file("src/fixtures/codex-snapshot-input-fail-6.txt").text();
+    livePaneText = livePaneText.replace("86% left", "24% left");
+    await drainOutbox(codexAgent, queueDir);
+    expect(await readOutbox(queueDir)).toHaveLength(1);
+    livePaneText = "›\n  ? for shortcuts";
+    await drainOutbox(codexAgent, queueDir);
+    expect(await readOutbox(queueDir)).toHaveLength(1);
+    // Removing the type setting cancels the queued notice even when the
+    // composer becomes ready again.
+    await Bun.write(workerType, "---\nname: worker\n---\n");
+    livePaneText = "›\n  ? for shortcuts      24% context left";
+    await drainOutbox(codexAgent, queueDir);
+    expect(await readOutbox(queueDir)).toEqual([]);
+    expect(tmuxCalls.filter((cmd) => cmd[1] === "send-keys")).toEqual([]);
+
     // Agy's custom statusline reports usage. A draft defers the notice and
     // delivery substitutes the remaining percentage from the latest idle pane.
     const agyAgent = makeAgent({
@@ -662,13 +686,7 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     const idlePane = await Bun.file("src/fixtures/agy-idle-prompt.txt").text();
     const gaugePane = idlePane.trimEnd() + "\nGemini 3.8 Flash (High) | Context: 76%\n";
     livePaneText = gaugePane.replace("\n>\n", "\n> draft\n");
-    // Discard the deferred Codex notice from the preceding case.
-    paneDead = true;
-    await drainOutbox(codexAgent, queueDir);
-    paneDead = false;
-    const typesDir = join(fakeHome, ".itsybitsy", "agent-types");
-    mkdirSync(typesDir, { recursive: true });
-    await Bun.write(join(typesDir, "worker.md"), "---\nname: worker\nautoprompt: Agy {CONTEXT}% left\nautothreshold: 30\n---\n");
+    await Bun.write(workerType, "---\nname: worker\nautoprompt: Agy {CONTEXT}% left\nautothreshold: 30\n---\n");
     const pending = createAutopromptState();
     await checkAndAutoprompt(agyAgent, pending, { tmuxOutput: livePaneText });
     await checkAndAutoprompt(agyAgent, pending, { tmuxOutput: livePaneText });

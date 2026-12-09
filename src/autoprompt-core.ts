@@ -24,7 +24,8 @@ import {
   type ClaudeContextRecord,
   type ParsedStatuslineContext,
 } from "./claude-context";
-import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "./coordinator-type-names";
+import type { AgentMeta } from "./agents";
+import { isCoordinatorType, REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { flock, LOCK_EX, LOCK_NB } from "./file-lock";
 import { InjectionContext } from "./types";
 
@@ -165,6 +166,11 @@ export async function resolveAutopromptConfig(
 
 /** Injectable autoprompt config resolver (overridable in tests). */
 export const autopromptConfigResolverCtx = new InjectionContext<typeof resolveAutopromptConfig>(resolveAutopromptConfig);
+
+export function agentAutopromptConfig(meta: AgentMeta, system = false): Promise<AutopromptConfig | null> {
+  const type = system ? SYSTEM_COORDINATOR_TYPE : meta.agentType ?? (meta.worker ? "worker" : "manager");
+  return autopromptConfigResolverCtx.fn(type, isCoordinatorType(type));
+}
 
 /**
  * Pure threshold evaluator: given the current remaining context percentage

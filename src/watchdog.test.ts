@@ -5619,6 +5619,8 @@ describe("watchdog autoprompt", () => {
       claude_pid: "8888",
     };
 
+    let brokerCalls = 0;
+    setPerAgentSpawnBroker({ setup: async () => null, process: async () => { brokerCalls++; } });
     setPerAgentReadMeta(async () => ({ meta: { ...coordMeta } }));
     setPerAgentReadState(async () => "running");
     setPerAgentCaptureTmux(async () => "›\n  fugu-ultra high · Context 28% left · weekly 46% left\n");
@@ -5631,6 +5633,7 @@ describe("watchdog autoprompt", () => {
     setPerAgentSleep(async () => {});
 
     await runPerAgentWatchdog("agent-ap1", tempDir);
+    expect(brokerCalls).toBe(0);
     expect(sent).toEqual(["Repo coordinator: 28% left"]);
   });
 

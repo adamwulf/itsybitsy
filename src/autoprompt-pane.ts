@@ -5,22 +5,26 @@
  * and draft/composer detectors without introducing circular dependencies.
  */
 
-import { isCodexStatusLine, stripAnsi, stripTrailingBlanks } from "./parse-state";
+import { isCodexStatusLine, parseCodexState, stripAnsi, stripTrailingBlanks } from "./parse-state";
 
 /** Codex v0.174+ secondary hint line that appears directly beneath the main status bar. */
 export const CODEX_SECONDARY_HINT_LINE = /^(?:←\s*for agents\b|\?\s*for shortcuts\b|esc to interrupt\b)/i;
 
 /** Codex queued-message composer footer carrying the right-aligned context gauge (indicates an unsent draft). */
-const CODEX_QUEUED_CONTEXT_LINE = /^tab to queue message\s+(\d{1,3})%\s+context left$/i;
+const CODEX_HINT_CONTEXT_LINE = /^(?:tab to queue message|\? for shortcuts)\s+(\d{1,3})%\s+context left$/i;
 
 /** Known Codex idle composer placeholder strings shown dimmed/plain when the composer is empty. */
 const CODEX_EMPTY_PLACEHOLDER = /^(?:Ask Codex to do anything|Improve documentation in @filename|Write tests for @filename|Explain this codebase|Summarize recent commits|Find and fix a bug in @filename|Implement \{feature\}|Run \/review on my current changes)$/i;
 
-/** True when the raw (ANSI-intact) text after a prompt glyph is styled dim/muted (placeholder, not user draft). */
+/** tmux can emit a reset and a space between the prompt glyph and the dim text. */
 function isDimmedPlaceholder(rawAfterPrompt: string): boolean {
-  const trimmedStart = rawAfterPrompt.trimStart();
-  // SGR dim (\x1b[2m) or bright-black/gray (\x1b[90m, \x1b[38;5;240..250m, \x1b[38;2;...)
-  return /^\x1b\[(?:2|90|0;2|0;90)m/.test(trimmedStart);
+  const prefix = /^(?:\s|\x1b\[[\d;]*m)*/.exec(rawAfterPrompt)![0];
+  let dim = false;
+  for (const [, sgr] of prefix.matchAll(/\x1b\[([\d;]*)m/g)) {
+    if (/^(?:0|22)?(?:;|$)/.test(sgr!)) dim = false;
+    if (/^(?:0;)?(?:2|90)(?:;|$)/.test(sgr!)) dim = true;
+  }
+  return dim;
 }
 
 /**
@@ -48,7 +52,7 @@ export function findCodexFooterIndex(lines: string[]): number {
   const lastIdx = lines.length - 1;
   const lastTrimmed = lines[lastIdx]!.trim();
 
-  if (CODEX_QUEUED_CONTEXT_LINE.test(lastTrimmed) || /^tab to queue message\b/i.test(lastTrimmed)) {
+  if (CODEX_HINT_CONTEXT_LINE.test(lastTrimmed) || /^tab to queue message\b/i.test(lastTrimmed)) {
     return lastIdx;
   }
   if (isCodexBackedFooterLine(lastTrimmed)) {
@@ -69,12 +73,12 @@ export function hasReadyCodexComposer(tmuxOutput: string): boolean {
   if (rawLines.length === 0) return false;
   const plainLines = rawLines.map(stripAnsi);
 
+  const paneState = parseCodexState(plainLines.join("\n")).state;
+  if (paneState === "running" || paneState === "complete") return false;
   const lastTrimmed = plainLines[plainLines.length - 1]!.trim();
-  if (/^tab to queue message\b/i.test(lastTrimmed)) return false;
+  if (/^(?:tab to queue message|esc to interrupt)\b/i.test(lastTrimmed)) return false;
 
-  // Codex can show just the shortcuts hint when the status line is hidden.
-  let footerIdx = findCodexFooterIndex(plainLines);
-  if (footerIdx < 0 && CODEX_SECONDARY_HINT_LINE.test(lastTrimmed)) footerIdx = plainLines.length - 1;
+  const footerIdx = findCodexFooterIndex(plainLines);
   if (footerIdx < 0) return false;
 
   // Locate the last `›` composer prompt above the footer.
@@ -92,7 +96,7 @@ export function hasReadyCodexComposer(tmuxOutput: string): boolean {
   const glyphAt = rawPromptLine.indexOf("›");
   const rawAfter = glyphAt >= 0 ? rawPromptLine.slice(glyphAt + 1) : "";
   const plainAfter = stripAnsi(rawAfter).trim();
-  if (plainAfter !== "" && !CODEX_EMPTY_PLACEHOLDER.test(plainAfter) && !isDimmedPlaceholder(rawAfter)) {
+  if (plainAfter !== "" && !(CODEX_EMPTY_PLACEHOLDER.test(plainAfter) && isDimmedPlaceholder(rawAfter))) {
     return false;
   }
 
@@ -116,7 +120,10 @@ export function parseCodexContextRemaining(tmuxOutput: string): number | null {
   const footerIdx = findCodexFooterIndex(lines);
   if (footerIdx < 0) return null;
   const footer = lines[footerIdx]!.trim();
-  const match = CODEX_QUEUED_CONTEXT_LINE.exec(footer) ?? /\s·\s+Context\s+(\d{1,3})%\s+left\b/i.exec(footer);
+  const hint = CODEX_HINT_CONTEXT_LINE.exec(footer);
+  // The built-in hint can show 100% before Codex has its first usage sample.
+  if (hint?.[1] === "100") return null;
+  const match = hint ?? /\s·\s+Context\s+(\d{1,3})%\s+left\b/i.exec(footer);
   if (!match) return null;
   const pct = Number(match[1]);
   return pct <= 100 ? pct : null;

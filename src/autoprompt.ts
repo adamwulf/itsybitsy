@@ -7,14 +7,13 @@
  */
 
 import type { Agent } from "./agents";
-import { isCoordinatorType } from "./coordinator-type-names";
 import { logAgent } from "./agent-lifecycle";
 import * as runtimeNames from "./runtime-names";
 import { getAgentContextRemaining } from "./autoprompt-context";
 export { getAgentContextRemaining } from "./autoprompt-context";
 import { InjectionContext } from "./types";
 import {
-  autopromptConfigResolverCtx,
+  agentAutopromptConfig,
   clampPct,
   evaluateAutopromptThresholds,
   renderAutoprompt,
@@ -136,9 +135,7 @@ export async function checkAndAutoprompt(
     return null;
   }
 
-  const agentTypeName = agent.meta.agentType ?? (agent.meta.worker ? "worker" : "manager");
-  const isCoordinator = isCoordinatorType(agentTypeName);
-  const config = await autopromptConfigResolverCtx.fn(agentTypeName, isCoordinator);
+  const config = await agentAutopromptConfig(agent.meta);
   if (!config) {
     if (state.persistDirty) await flushAutopromptPersistence(state, opts?.persistFired);
     return null;

@@ -70,7 +70,7 @@ import {
   type AutopromptNotice,
 } from "./outbox";
 import { getAgentContextRemaining } from "./autoprompt-context";
-import { renderAutoprompt } from "./autoprompt-core";
+import { agentAutopromptConfig, renderAutoprompt } from "./autoprompt-core";
 import { hasReadyCodexComposer } from "./autoprompt-pane";
 import { hasReadyAgyAutopromptComposer } from "./agy-context";
 import { stageMessageAttachments, type StagedMessage } from "./message-attachments";
@@ -4792,12 +4792,7 @@ export async function drainOutbox(
             deferred.add(queued.id);
             continue;
           }
-          if (decision.action === "deliver" && queued.autoprompt.template && decision.liveRemainingPct !== null) {
-            toDeliver = {
-              ...queued,
-              message: renderAutoprompt(queued.autoprompt.template, decision.liveRemainingPct),
-            };
-          }
+          toDeliver = { ...queued, message: decision.message };
         }
         const result = await deliverMessage(agent, toDeliver);
         if (queued.id === opts?.inlineNotice?.id) inlineResult = result;
@@ -4893,15 +4888,10 @@ async function checkAutopromptDelivery(
   agent: Agent,
   queueDir: string,
   notice: AutopromptNotice,
-): Promise<{ action: "deliver"; liveRemainingPct: number | null } | { action: "defer" | "discard" }> {
+): Promise<{ action: "deliver"; message: string } | { action: "defer" } | { action: "discard" }> {
   const isSystemCoordinator =
     notice.isSystemCoordinator === true ||
     (agent.id === IB_COORDINATOR_SESSION && agent.meta.tmux_session === IB_COORDINATOR_SESSION);
-  const thresholdCeiling =
-    notice.thresholds && notice.thresholds.length > 0
-      ? Math.max(...notice.thresholds)
-      : notice.threshold;
-
   // Check agent lifecycle state before probing tmux for regular/repo-coordinator agents.
   let state = agent.state;
   if (!isSystemCoordinator) {
@@ -4910,6 +4900,12 @@ async function checkAutopromptDelivery(
     state = metaState ?? state;
     if (state !== "running" && state !== "waiting") return { action: "discard" };
   }
+
+  const config = await agentAutopromptConfig(agent.meta, isSystemCoordinator);
+  if (!config) return { action: "discard" };
+  const crossings = notice.thresholds ?? (notice.threshold === undefined ? [] : [notice.threshold]);
+  const active = crossings.filter(t => config.thresholds.includes(t));
+  if (!active.length) return { action: "discard" };
 
   // Confirm the target tmux pane is live (not dead/missing) and capture its current content.
   const tmuxSession = agent.meta.tmux_session;
@@ -4920,7 +4916,7 @@ async function checkAutopromptDelivery(
   if (paneProbe.status !== "live") return { action: "defer" };
 
   const cli = isSystemCoordinator ? "claude" : metadataCliOrClaude(agent.meta.model);
-  const captured = await captureTmuxOutputResult(tmuxSession, cli === "agy" ? 0 : 50);
+  const captured = await captureTmuxOutputResult(tmuxSession, cli === "agy" ? 0 : 50, isCodexBackedCli(cli));
   if (captured.status !== "ok") return { action: "defer" };
   const livePane = captured.output;
 
@@ -4928,7 +4924,7 @@ async function checkAutopromptDelivery(
   const reading = await getAgentContextRemaining(agent, livePane, queueDir);
   if (notice.sessionId && notice.sessionId !== reading?.sessionId) return { action: "discard" };
   if (reading?.remainingPct == null) return { action: "defer" };
-  if (thresholdCeiling !== undefined && reading.remainingPct > thresholdCeiling) return { action: "discard" };
+  if (reading.remainingPct > Math.max(...active)) return { action: "discard" };
 
   if (cli === "claude") {
     if (!isCoordinatorReadyForAutoprompt(livePane)) return { action: "defer" };
@@ -4938,7 +4934,7 @@ async function checkAutopromptDelivery(
   } else if (state !== "waiting" || !hasReadyAgyAutopromptComposer(livePane) || agyQuotaScreen(livePane)) {
     return { action: "defer" };
   }
-  return { action: "deliver", liveRemainingPct: reading.remainingPct };
+  return { action: "deliver", message: renderAutoprompt(config.prompt, reading.remainingPct) };
 }
 
 export async function sendMessage(

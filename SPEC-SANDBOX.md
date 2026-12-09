@@ -1436,8 +1436,8 @@ in place of its worktree) — each against files on disk.
    nested `sandbox-exec` (the session start of a rehire) is not helped. None of
    these direct paths was run live for this section. The brokered
    `ib new-agent` of §4C.6 has the same two gaps and does NOT fall back: a
-   sandboxed `worktree:false` agent has no watchdog to ask (its watchdog's exit
-   is pinned by a test in `src/lifecycle-broker.test.ts`), and an agent with its
+   sandboxed `worktree:false` agent has a watchdog for monitoring and outbox delivery but no spawn broker
+   (covered in `src/watchdog.test.ts`), and an agent with its
    itsybitsy sandbox off has no seal (from the code; not run).
 4. A worktree agent runs `ib merge-check <child>` through the Git inspection
    operation in §4C.1. Its limits apply to the preflight.

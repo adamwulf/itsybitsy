@@ -2001,6 +2001,9 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   // --no-worktree agents and per-repo coordinators have no <agentDir>/repo
   // worktree; watch their agent metadata directory as the lifecycle sentinel.
   const sentinelDir = meta.worktree === false ? agentDir : worktreeDir;
+  // Metadata-only agents still need threshold monitoring. Lifecycle and
+  // spawn requests retain their existing worktree-only broker boundary.
+  if (meta.worktree === false) brokerReady = false;
 
   const tmuxSession = meta.tmux_session;
   if (!tmuxSession) {
@@ -2140,7 +2143,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   let spawnWatcher: FSWatcher | null = null;
   let spawnDebounce: ReturnType<typeof setTimeout> | null = null;
   try {
-    if (brokerBinding) {
+    if (brokerReady && brokerBinding) {
       spawnWatcher = watch(brokerBinding.requestDir, () => {
         if (spawnDebounce) clearTimeout(spawnDebounce);
         spawnDebounce = setTimeout(spawnNow, OUTBOX_WATCH_DEBOUNCE_MS);

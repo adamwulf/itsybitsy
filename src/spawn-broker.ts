@@ -142,6 +142,7 @@ export interface SpawnBrokerBinding {
   repoPath: string;
   requestDir: string;
   checkoutIdentity: string;
+  localAttachmentsOnly?: boolean;
 }
 
 function queueCheckoutIdentity(repoPath: string): Promise<string> {
@@ -690,11 +691,15 @@ export async function processSpawnRequests(
 
   const requests = await openBrokerRequests(agentDir).catch(() => undefined);
   if (!requests) return 0;
-  try { return await processBrokerDirectory(agentId, repoPath, agentDir, await pinnedPath(requests), deps); }
+  try {
+    return await processBrokerDirectory(agentId, repoPath, agentDir, await pinnedPath(requests), deps, binding?.localAttachmentsOnly);
+  }
   finally { await requests.close(); }
 }
 
-async function processBrokerDirectory(agentId: string, repoPath: string, agentDir: string, directory: string, deps: SpawnServerDeps) {
+async function processBrokerDirectory(
+  agentId: string, repoPath: string, agentDir: string, directory: string, deps: SpawnServerDeps, localAttachmentsOnly = false,
+) {
   const names = await readdir(directory).catch(() => []);
   let handled = 0;
   for (const name of names.sort()) {
@@ -734,7 +739,11 @@ async function processBrokerDirectory(agentId: string, repoPath: string, agentDi
     const op = named.present ? named.op : undefined;
     async function dispatch() {
       let result: IbCommandResult;
-      try { result = await handleOneRequest(agentId, repoPath, agentDir, id, text, deps, createdMs); }
+      try {
+        result = localAttachmentsOnly && op !== "local-attachment-send"
+          ? brokerFail("This shared-checkout watchdog only serves local attachment requests")
+          : await handleOneRequest(agentId, repoPath, agentDir, id, text, deps, createdMs);
+      }
       catch (err) { result = brokerFail(`Error: ${op === "look" || isReadOp(op) ? op : "spawn"} failed: ${err instanceof Error ? err.message : String(err)}`); }
       try { await writeResult(agentDir, id, result, deps.transferSignal, op); }
       catch { /* The client deadline handles an unavailable result channel. */ }

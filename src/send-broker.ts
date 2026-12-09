@@ -1,5 +1,5 @@
 import { cliActorId, localCliActor, localHumanInCheckout, verifiedSendCaller } from "./peers/send-caller";
-import { isCoordinatorType } from "./coordinator-type-names";
+import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { isAgentSendProcess } from "./peers/remote-start-caller";
 import type { LocalQueueGuard } from "./outbox";
 import { openBrokerResults, pinnedPath } from "./pinned-directory";
@@ -374,7 +374,7 @@ export async function routeSendThroughWatchdog(
 ): Promise<IbCommandResult | null> {
   const sender = await command.attachmentSender?.();
   const agent = sender?.kind === "agent" ? sender.caller : undefined;
-  const sharedCoordinator = !!agent && agent.meta.worktree === false && isCoordinatorType(agent.meta.agentType) &&
+  const sharedCoordinator = !!agent && agent.meta.worktree === false && agent.meta.agentType === REPO_COORDINATOR_TYPE &&
     isSandboxedProcess() && metaKernelSandboxed(agent.meta);
   const caller = sender
     ? agent && (sharedCoordinator || (agent.meta.worktree === true && metaKernelSandboxed(agent.meta))) ? agent : null
@@ -550,6 +550,9 @@ export async function handleSendRequest(
   // Identity comes from the agent's own sealed record, never from the request.
   const requester = await verifyBrokerRequester(ctx.agentId, ctx.repoPath, ctx.agentDir, remote ? "send remotely" : "send", deps);
   if (!requester.ok) return requester.result;
+  if (localFiles && requester.meta.worktree === false && requester.meta.agentType !== REPO_COORDINATOR_TYPE) {
+    return brokerFail("Local attachment sends from shared checkouts require a verified repo coordinator");
+  }
 
   const seams = deps.send ?? {};
   const fromAgent = ctx.agentId;

@@ -4,7 +4,7 @@ import { existsSync } from "node:fs";
 import { processStartEpochSecondsCtx } from "./agents";
 import { fixtureProcessStart } from "./test-cli-driver";
 import { waitFor } from "./test-utils";
-import { processSpawnRequests as pollFixtureWatchdog, type SpawnServerDeps, spawnRequestDir, spawnResultDir } from "./spawn-broker";
+import { ensureSpawnBrokerDirs, processSpawnRequests as pollFixtureWatchdog, type SpawnServerDeps, spawnRequestDir, spawnResultDir, submitWatchdogRequest } from "./spawn-broker";
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { chmod, mkdir, open, readdir, realpath, rename, symlink, rm, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -15,6 +15,15 @@ import { createPeerOutboxPoll, pollPeerOutbox } from "./peers/peer-outbox";
 import type { SendHeader } from "./peers/send-frame";
 import { resolveSendTarget } from "./resolve-target";
 import { createCliFixture, type CliFixture } from "./test-cli-runner";
+import {
+  runPerAgentWatchdog,
+  setPerAgentCaptureTmux, resetPerAgentCaptureTmux,
+  setPerAgentDrain, resetPerAgentDrain,
+  setPerAgentExistsSync, resetPerAgentExistsSync,
+  setPerAgentProbeTmuxPane, resetPerAgentProbeTmuxPane,
+  setPerAgentSleep, resetPerAgentSleep,
+  setPerAgentSpawnBroker, resetPerAgentSpawnBroker,
+} from "./watchdog";
 
 // Some cases run five CLI processes in series. Let the per-command timeout
 // stop and reap a slow child before the outer test tears down its fixture.
@@ -721,19 +730,36 @@ describe("qualified agent addresses", () => {
 
   test.each([false, true])("a kernel-sandboxed shared coordinator attaches locally only through its watchdog (live=%s)", async live => {
     const coordinator = await cli.addAgent(app, "App", { agentType: "repo-coordinator", worktree: false,
-      claude_pid: "200", claude_pid_epoch: 100, sandbox: { enabled: true } });
+      claude_pid: "200", claude_pid_epoch: 100, sandbox: { enabled: true }, state: "running" });
     const transient = JSON.stringify({ watchdog_pid: process.pid, updated_at_ms: Date.now(), tmux_compacting: false,
       tmux_rate_limited: false, has_background_tasks: false });
     await Bun.write(join(app, "report"), "snapshot");
     await Bun.write(join(dirname(worktree), "meta.transient.json"), transient);
-    if (live) await Bun.write(join(coordinator.agentDir, "meta.transient.json"), transient);
     const ancestry = { ...agentAncestry, parents: [[300, 200], [200, 1]] as [number, number][] };
-    let flight: Promise<void> | undefined;
-    const timer = setInterval(() => {
-      if (live) flight ??= processSpawnRequests(coordinator.id, app, { verifySeal: async () => ({ ok: true }),
-        send: { attachmentTempDir: cli.cwd } }).then(() => {}).finally(() => { flight = undefined; });
-    }, 25);
+    let stopping = false;
+    let watchdog: Promise<void> | undefined;
+    if (live) {
+      setPerAgentCaptureTmux(async () => "fixture pane");
+      setPerAgentDrain(async () => {});
+      setPerAgentExistsSync(path => !stopping && existsSync(path));
+      setPerAgentProbeTmuxPane(async () => ({ status: "live" }));
+      setPerAgentSleep(() => Bun.sleep(25));
+      setPerAgentSpawnBroker({
+        setup: ensureSpawnBrokerDirs,
+        process: async (id, repo, transferJobs, transferSignal, binding) => {
+          await pollFixtureWatchdog(id, repo, {
+            transferJobs, transferSignal,
+            verifySeal: async () => ({ ok: true }),
+            newAgent: async () => { throw new Error("Unexpected spawn"); },
+            lifecycle: { retire: async () => { throw new Error("Unexpected retire"); } },
+            send: { verifySendProcess: async () => true, attachmentTempDir: cli.cwd },
+          }, binding);
+        },
+      });
+      watchdog = runPerAgentWatchdog(coordinator.id, app);
+    }
     try {
+      if (live) await waitFor(() => Bun.file(join(coordinator.agentDir, "meta.transient.json")).exists());
       const sent = await cli.run(["send", "@App/mgr", "--attach", "./report", "read ./report"], { cwd: app, ancestry,
         sandboxed: true, allowedProcesses: [["git", "rev-parse", "--git-common-dir"]] });
       const queue = Bun.file(join(cli.home, ".itsybitsy/agents/mgr/outbox.jsonl"));
@@ -745,8 +771,30 @@ describe("qualified agent addresses", () => {
         const record = JSON.parse(await queue.text());
         expect(record).toMatchObject({ fromAgent: coordinator.id, noPassthrough: true });
         expect(await Bun.file(record.message.split(" → ")[1]).text()).toBe("snapshot");
+
+        // Check server admission independently of the client-side routing guard.
+        for (const fields of [{ prompt: "spawn a worker" }, { op: "retire", target: "mgr" }]) {
+          const request = { v: 1, id: crypto.randomUUID().replace(/-/g, ""), ...fields };
+          const result = await submitWatchdogRequest(coordinator.agentDir, coordinator.id, request, {
+            request: "test", action: "run the request", alreadyStarted: "The watchdog took the request",
+          }, 2_000);
+          expect(result).toMatchObject({ ok: false, stderr: "This shared-checkout watchdog only serves local attachment requests" });
+        }
       }
-    } finally { clearInterval(timer); await flight; }
+    } finally {
+      stopping = true;
+      try { await watchdog; }
+      finally {
+        if (live) {
+          resetPerAgentCaptureTmux();
+          resetPerAgentDrain();
+          resetPerAgentExistsSync();
+          resetPerAgentProbeTmuxPane();
+          resetPerAgentSleep();
+          resetPerAgentSpawnBroker();
+        }
+      }
+    }
   });
 
   test("a collision-suffixed coordinator sends remotely and attaches locally under its actual id", async () => {

@@ -53,6 +53,10 @@ import { setWatchLogPath, resetWatchLogPath } from "./watch-log";
 import { STARTUP_MARKERS } from "./parse-state";
 import { setUserHome, resetUserHome } from "./home";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
+import { autopromptConfigResolverCtx, recordClaudeContextRemaining } from "./autoprompt";
+
+beforeEach(() => autopromptConfigResolverCtx.set(async () => null));
+afterEach(() => autopromptConfigResolverCtx.reset());
 
 // The system-coordinator lifecycle tests drive real async work — git init /
 // settings writes through the injected spawn contexts, and the ready-poll loop
@@ -3639,5 +3643,69 @@ describe("checkCoordinatorExists", () => {
       expect(result.agentId).toBe("my-repo-a3f2");
     }
     await rm(td, { recursive: true, force: true });
+  });
+});
+
+describe("pollSystemCoordinator autoprompt", () => {
+  let tempHome: string;
+
+  beforeEach(async () => {
+    tempHome = await mkdtemp(join(tmpdir(), "ib-coord-ap-"));
+    setCoordinatorHome(tempHome);
+    resetCoordinatorPollLogState();
+  });
+
+  afterEach(async () => {
+    tmuxSpawnCtx.reset();
+    bounceNoticeCtx.reset();
+    resetCoordinatorHome();
+    resetCoordinatorPollLogState();
+    await rm(tempHome, { recursive: true, force: true });
+  });
+
+  test("sends rendered autoprompt when @system crosses a threshold and resets when session stops", async () => {
+    autopromptConfigResolverCtx.set(async () => ({
+      prompt: "Coordinator has {CONTEXT} percent context left.",
+      thresholds: [50, 20],
+    }));
+
+    const sent: string[] = [];
+    bounceNoticeCtx.set(async (msg) => {
+      sent.push(msg);
+      return { ok: true, stderr: "" };
+    });
+
+    let alive = true;
+    tmuxSpawnCtx.set((() => ({
+      stdout: new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode(alive ? "❯ ready\n" : ""));
+          c.close();
+        },
+      }),
+      stderr: new ReadableStream({ start(c) { c.close(); } }),
+      exited: Promise.resolve(alive ? 0 : 1),
+    })) as any);
+
+    await recordClaudeContextRemaining(tempHome, { remainingPct: 45, sessionId: "sys-1" });
+    expect(await pollSystemCoordinator()).toBe("running");
+    expect(sent).toEqual(["Coordinator has 45 percent context left."]);
+
+    // Second poll at same context does not re-send
+    expect(await pollSystemCoordinator()).toBe("running");
+    expect(sent).toHaveLength(1);
+
+    // Session stops → resets fired thresholds
+    alive = false;
+    expect(await pollSystemCoordinator()).toBe("stopped");
+
+    // New session crosses 50 again → sends again
+    alive = true;
+    await recordClaudeContextRemaining(tempHome, { remainingPct: 48, sessionId: "sys-2" });
+    expect(await pollSystemCoordinator()).toBe("running");
+    expect(sent).toEqual([
+      "Coordinator has 45 percent context left.",
+      "Coordinator has 48 percent context left.",
+    ]);
   });
 });

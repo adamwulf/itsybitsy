@@ -34,6 +34,7 @@ import {
 } from "./agents";
 import { deleteAgentOutbox, agentOutboxDir } from "./outbox";
 import { deleteClaudeRateLimits } from "./claude-rate-limits";
+import { deleteClaudeContext } from "./claude-context";
 import { pruneAgentFromAllTeams } from "./teams";
 import { logWarning } from "./watch-log";
 import { formatLogTimestamp } from "./log-timestamp";
@@ -807,6 +808,7 @@ export async function archiveAgent(
   // rmdir fails and the folder stays for good.
   if (queueDir) {
     warnings.push(...await deleteClaudeRateLimits(queueDir));
+    warnings.push(...await deleteClaudeContext(queueDir));
     warnings.push(...await deleteAgentOutbox(queueDir));
   }
 

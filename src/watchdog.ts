@@ -42,6 +42,8 @@ import { SpawnContext } from "./types";
 import type { SpawnFn } from "./types";
 import { checkAndCompact } from "./auto-compact";
 import type { CompactState } from "./auto-compact";
+import { checkAndAutoprompt, createAutopromptState } from "./autoprompt";
+import type { AutopromptState } from "./autoprompt";
 import { readConfig } from "./config";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
 import { listRepos } from "./registry";
@@ -111,6 +113,7 @@ export interface AgentTracker {
   rateLimitHighWeeklyPct: number | null;
   compactState: CompactState;
   lastCompactCheckMs: number;
+  autopromptState: AutopromptState;
   /** Number of "please retry" nudges sent for the current api_error episode */
   apiErrorRetries: number;
   /** Wall-clock ms of the last "please retry" nudge (0 = never sent) */
@@ -367,6 +370,7 @@ export function createTracker(): AgentTracker {
     rateLimitHighWeeklyPct: null,
     compactState: { compactSent: false },
     lastCompactCheckMs: nowFn(),
+    autopromptState: createAutopromptState(),
     apiErrorRetries: 0,
     apiErrorLastAtMs: 0,
     apiErrorRateLimited: false,
@@ -1503,6 +1507,11 @@ async function processAgents(agents: Agent[], allAgents: Agent[]): Promise<void>
           // Config read or compact check failed — skip silently
         }
       }
+      try {
+        await checkAndAutoprompt(agent, tracker.autopromptState);
+      } catch {
+        // Autoprompt check failed — skip silently
+      }
     }
 
     // Process children
@@ -2009,6 +2018,10 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   }
 
   const tracker = createTracker();
+  const initialTransient = await readAgentTransient(agentDir);
+  if (initialTransient?.autoprompt_fired) {
+    tracker.autopromptState = createAutopromptState(initialTransient.autoprompt_fired);
+  }
   let tmuxGoneSince: number | null = null;
   let tmuxObservationUnavailable = false;
   // agy liveness (D10 / §5.4): the PreInvocation hook touches
@@ -2437,6 +2450,17 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
             }
           } catch { /* skip */ }
         }
+        try {
+          await checkAndAutoprompt(agent, tracker.autopromptState, {
+            tmuxOutput: output,
+            persistFired: async (fired) => {
+              await updateAgentTransient(agentDir, (cur) => ({
+                ...cur,
+                autoprompt_fired: fired,
+              }));
+            },
+          });
+        } catch { /* skip */ }
       }
     }
 

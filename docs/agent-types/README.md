@@ -186,6 +186,26 @@ toolsIgnoringPaths:
 
 See SPEC-PATH-ALLOWLIST.md, "Tools that skip path checks", for the hook order.
 
+## Context-threshold autoprompt (`autoprompt:` / `autothreshold:`)
+
+An agent type (or layer file) can automatically send a prompt to an agent whenever its remaining context window crosses configured percentage thresholds:
+
+```yaml
+autoprompt: This is the text of the autoprompt, you have {CONTEXT} percent context left.
+autothreshold: 50,30,20,10
+```
+
+- **`autoprompt`**: string message sent to the agent via the watchdog outbox (displayed as `[sent by watchdog]: ...`). Every `{CONTEXT}` placeholder in the string is replaced with the agent's current rounded remaining context percentage (integer `0`–`100`).
+- **`autothreshold`**: remaining-context percentage thresholds (`0`–`100`). Accepts a comma-separated list (`50,30,20,10`), a single number (`25`), or a YAML list (`[50, 30, 20, 10]` / multi-line `- 50`). Entries are deduplicated and sorted descending.
+- **Triggering and re-arming**:
+  - Each threshold fires once when remaining context drops to or below it (`remainingPct <= threshold`) while the agent is `running` or `waiting`. Completed, stopped, compacting, and rate-limited agents are skipped.
+  - If a single turn crosses multiple thresholds at once (e.g. jumping from `45%` to `18%`), one prompt is sent with the current remaining percentage and all crossed thresholds are marked fired.
+  - If context recovers above a previously fired threshold (e.g. after compaction or `/clear`), that threshold is re-armed and will fire again if context drops back below it.
+  - Fired thresholds are persisted in `meta.transient.json` (`autoprompt_fired`) so pausing/resuming an agent or restarting its watchdog does not re-send already-fired prompts.
+- **Inheritance and layers**: Both fields inherit across `inherits:` chains and resolve across layers with the same precedence as `model` and `effort` (`<type>.md` > `_non_coordinator.md` > `_all.md`; coordinators skip `_non_coordinator.md`). An empty value inherits from the parent/layer. Both `autoprompt` and `autothreshold` must resolve to non-empty values for autoprompting to activate.
+- **CLI support**: Claude sessions report remaining context via `ib hooks statusline` (`claude-context.json` in the agent's queue directory, or coordinator home for `@system`). Codex / Fugu / LM Studio sessions read remaining context from their `context-remaining` status footer.
+- **Validation & inspection**: `ib watch` validates `autoprompt` and `autothreshold` at startup, and `ib show-type <name>` displays both fields when configured.
+
 ## Backward compatibility with older `ib` binaries
 
 Older `ib` binaries that predate `inherits:` and `repos:` simply ignore unknown frontmatter keys — the child file is read standalone (missing any fields the parent would have contributed). The type still loads, just without the merged values. This is a graceful downgrade rather than a hard failure. If you rely on inheritance or repo restriction, make sure your installed `ib` binary is a build that supports them.

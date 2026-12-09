@@ -19,6 +19,7 @@ import { getTmuxWidthForAgent } from "./tui/widths";
 import { isValidSessionId, isValidModel, tmuxSessionTarget, shellQuote } from "./validation";
 import { parseModel } from "./agent-cli";
 import { ensureAgentTypesDir, loadAgentType, type AgentType } from "./agent-types";
+import { checkSystemCoordinatorAutoprompt, createAutopromptState, deleteClaudeContext } from "./autoprompt";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "./coordinator-type-names";
 import {
   buildHooksBlock,
@@ -208,6 +209,8 @@ async function scanCoordinatorTranscripts(): Promise<{ id: string; mtimeMs: numb
  * <= the marker and therefore filtered out on resume.
  */
 async function writeClearedMarker(): Promise<void> {
+  coordAutopromptState = createAutopromptState();
+  await deleteClaudeContext(getCoordinatorHome()).catch(() => {});
   await sleepFn(1000);
   const entries = await scanCoordinatorTranscripts();
   const newestMtime = entries.reduce((max, e) => Math.max(max, e.mtimeMs), 0);
@@ -624,6 +627,7 @@ export async function autoAcceptCoordinatorPrompt(output: string): Promise<boole
 let coordPromptConditionLogged = false;
 let coordSafeguardConditionLogged = false;
 let coordApiErrorConditionLogged = false;
+let coordAutopromptState = createAutopromptState();
 
 /** Reset the edge-triggered pane-condition log flags. Exported for tests so each
  *  case starts from a known (re-armed) state. */
@@ -631,6 +635,7 @@ export function resetCoordinatorPollLogState(): void {
   coordPromptConditionLogged = false;
   coordSafeguardConditionLogged = false;
   coordApiErrorConditionLogged = false;
+  coordAutopromptState = createAutopromptState();
 }
 
 /**
@@ -1529,6 +1534,14 @@ export async function pollSystemCoordinator(): Promise<CoordinatorState> {
   }
   logCoordinatorPaneConditions(output);
   await autoAcceptCoordinatorPrompt(output);
+  if (state === "running") {
+    try {
+      await checkSystemCoordinatorAutoprompt(state, output, coordAutopromptState, {
+        coordinatorHome: getCoordinatorHome(),
+        send: (message) => bounceNoticeCtx.fn(message),
+      });
+    } catch { /* skip */ }
+  }
   return state;
 }
 

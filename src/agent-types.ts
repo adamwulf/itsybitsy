@@ -37,6 +37,86 @@ type SandboxListKey = (typeof SANDBOX_LIST_KEYS)[number];
 const PATHS_LIST_KEYS = ["allowRead", "allowWrite", "deny"] as const;
 type PathsListKey = (typeof PATHS_LIST_KEYS)[number];
 
+/** Result of parsing and validating an `autothreshold` frontmatter value. */
+export interface ParseAutoThresholdsResult {
+  thresholds?: number[];
+  error?: string;
+}
+
+const AUTOTHRESHOLD_NUMERIC_TOKEN = /^-?\d+(?:\.\d+)?$/;
+
+function parseOneAutoThreshold(raw: unknown): { value?: number; error?: string } {
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw < 0 || raw > 100) {
+      return { error: `autothreshold entries must be numbers between 0 and 100, got ${raw}` };
+    }
+    return { value: raw };
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed === "") {
+      return { error: "autothreshold contains an empty entry" };
+    }
+    if (!AUTOTHRESHOLD_NUMERIC_TOKEN.test(trimmed)) {
+      return { error: `autothreshold entries must be numbers between 0 and 100, got "${trimmed}"` };
+    }
+    const n = Number(trimmed);
+    if (!Number.isFinite(n) || n < 0 || n > 100) {
+      return { error: `autothreshold entries must be numbers between 0 and 100, got "${trimmed}"` };
+    }
+    return { value: n };
+  }
+  return { error: `autothreshold entries must be numbers between 0 and 100, got ${typeof raw}` };
+}
+
+/**
+ * Parse and validate an `autothreshold` frontmatter value.
+ *
+ * Accepted forms:
+ *   - absent / empty string (`""`): `{}` (not set / inherit)
+ *   - single number (`50`): `{ thresholds: [50] }`
+ *   - comma-separated numbers (`"50,30,20,10"`): `{ thresholds: [50, 30, 20, 10] }`
+ *   - YAML list (`[50, 30, 20, 10]` or multi-line `- 50`): `{ thresholds: [50, 30, 20, 10] }`
+ *
+ * Returned thresholds are deduplicated and sorted descending.
+ */
+export function parseAutoThresholds(value: unknown): ParseAutoThresholdsResult {
+  if (value === undefined || value === "") return {};
+
+  const parsed: number[] = [];
+
+  if (typeof value === "number") {
+    const one = parseOneAutoThreshold(value);
+    if (one.error) return { error: one.error };
+    parsed.push(one.value!);
+  } else if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed === "") return {};
+    const parts = trimmed.split(",");
+    for (const part of parts) {
+      const one = parseOneAutoThreshold(part);
+      if (one.error) return { error: one.error };
+      parsed.push(one.value!);
+    }
+  } else if (Array.isArray(value)) {
+    if (value.length === 0) {
+      return { error: "autothreshold must be absent or a non-empty list of numbers between 0 and 100" };
+    }
+    for (const item of value) {
+      const one = parseOneAutoThreshold(item);
+      if (one.error) return { error: one.error };
+      parsed.push(one.value!);
+    }
+  } else {
+    return {
+      error: "autothreshold must be a number, comma-separated list of numbers, or YAML list of numbers between 0 and 100",
+    };
+  }
+
+  const uniqueSorted = Array.from(new Set(parsed)).sort((a, b) => b - a);
+  return { thresholds: uniqueSorted };
+}
+
 function stringList(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((entry): entry is string => typeof entry === "string")
@@ -72,6 +152,19 @@ export interface AgentType {
    * Absent → the spawn falls through to the `"xhigh"` default (see §2 item 4).
    */
   effort?: string;
+  /**
+   * Prompt text sent automatically to the agent whenever its remaining context
+   * percentage crosses a threshold in `autothreshold`. `{CONTEXT}` in the text
+   * is replaced with the current remaining context percentage. Inheritable
+   * like `model` and `effort` (empty string means inherit).
+   */
+  autoprompt?: string;
+  /**
+   * Remaining-context percentage thresholds (0-100, deduplicated and sorted
+   * descending, e.g. `[50, 30, 20, 10]`) that trigger `autoprompt`.
+   * Inheritable like `model` and `effort` (empty string means inherit).
+   */
+  autothreshold?: number[];
   permissions?: {
     allow?: string[];
     deny?: string[];
@@ -555,6 +648,8 @@ function mergeRawFrontmatters(
     "icon",
     "model",
     "effort",
+    "autoprompt",
+    "autothreshold",
     "repos",
   ]);
 
@@ -565,7 +660,7 @@ function mergeRawFrontmatters(
   // value silently wipes the parent's value to undefined. `effort` follows
   // `model`'s convention so a child declaring a blank `effort:` inherits the
   // parent's value. description keeps the strict "present → replace" rule.
-  const EMPTY_STRING_INHERITS = new Set(["icon", "model", "effort"]);
+  const EMPTY_STRING_INHERITS = new Set(["icon", "model", "effort", "autoprompt", "autothreshold"]);
 
   // Accumulated permission lists (unioned across the chain, deduped below).
   const allAllow: string[] = [];
@@ -772,6 +867,8 @@ function buildAgentTypeFromFrontmatter(
     icon: iconChar,
     model: getString(frontmatter.model, "") || undefined,
     effort: getString(frontmatter.effort, "") || undefined,
+    autoprompt: getString(frontmatter.autoprompt, "").trim() || undefined,
+    autothreshold: parseAutoThresholds(frontmatter.autothreshold).thresholds,
     permissions: permissions
       ? {
           allow: Array.isArray(permissions.allow) ? (permissions.allow as string[]) : undefined,
@@ -1090,6 +1187,18 @@ export async function validateAllAgentTypes(): Promise<string[]> {
           errors.push(`${file}: effort must be a string`);
         } else if (typeof frontmatter.effort === "string" && frontmatter.effort !== "" && !isValidEffort(frontmatter.effort)) {
           errors.push(`${file}: invalid effort '${frontmatter.effort}' — must be one of low, medium, high, xhigh, max`);
+        }
+
+        // Validate autoprompt and autothreshold if present.
+        // Empty string is the "inherit" convention (see EMPTY_STRING_INHERITS).
+        if (frontmatter.autoprompt !== undefined && typeof frontmatter.autoprompt !== "string") {
+          errors.push(`${file}: autoprompt must be a string`);
+        }
+        if (frontmatter.autothreshold !== undefined && frontmatter.autothreshold !== "") {
+          const parsedThresholds = parseAutoThresholds(frontmatter.autothreshold);
+          if (parsedThresholds.error) {
+            errors.push(`${file}: ${parsedThresholds.error}`);
+          }
         }
 
         // allowedPaths is retired: it was replaced by the top-level `paths:`

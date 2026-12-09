@@ -1999,3 +1999,112 @@ describe("toolsIgnoringPaths frontmatter", () => {
     expect(type.toolsIgnoringPaths).toEqual(["mcp__sosumi__*"]);
   });
 });
+
+describe("autoprompt and autothreshold frontmatter", () => {
+  let tempHome: string;
+  let typesDir: string;
+
+  beforeEach(async () => {
+    tempHome = await mkdtemp(join(tmpdir(), "ib-types-autoprompt-"));
+    typesDir = join(tempHome, ".itsybitsy", "agent-types");
+    await mkdir(typesDir, { recursive: true });
+    setUserHome(tempHome);
+  });
+
+  afterEach(async () => {
+    resetUserHome();
+    await rm(tempHome, { recursive: true, force: true });
+  });
+
+  test("parses autoprompt and comma-separated, single-number, and YAML-list autothreshold", async () => {
+    await Bun.write(
+      join(typesDir, "comma.md"),
+      [
+        "---",
+        "name: comma",
+        "autoprompt: This is the text of the autoprompt, you have {CONTEXT} percent context left.",
+        "autothreshold: 50,30,20,10",
+        "---",
+        "body",
+      ].join("\n"),
+    );
+    const comma = await loadAgentType("comma");
+    expect(comma.autoprompt).toBe(
+      "This is the text of the autoprompt, you have {CONTEXT} percent context left.",
+    );
+    expect(comma.autothreshold).toEqual([50, 30, 20, 10]);
+
+    await Bun.write(
+      join(typesDir, "single.md"),
+      "---\nname: single\nautoprompt: Wrap up at {CONTEXT}%\nautothreshold: 25\n---\nbody",
+    );
+    const single = await loadAgentType("single");
+    expect(single.autothreshold).toEqual([25]);
+
+    await Bun.write(
+      join(typesDir, "list.md"),
+      "---\nname: list\nautoprompt: Wrap up\nautothreshold:\n  - 10\n  - 40\n  - 20\n---\nbody",
+    );
+    const list = await loadAgentType("list");
+    expect(list.autothreshold).toEqual([40, 20, 10]);
+  });
+
+  test("inherits autoprompt and autothreshold across inherits: chain and honors empty-string inherit", async () => {
+    await Bun.write(
+      join(typesDir, "parent.md"),
+      "---\nname: parent\nautoprompt: Parent {CONTEXT}%\nautothreshold: 50,25\n---\nparent body",
+    );
+    await Bun.write(
+      join(typesDir, "child-override.md"),
+      "---\nname: child-override\ninherits: parent\nautothreshold: 30,10\n---\nchild body",
+    );
+    await Bun.write(
+      join(typesDir, "child-blank.md"),
+      "---\nname: child-blank\ninherits: parent\nautoprompt:\nautothreshold:\n---\nchild body",
+    );
+
+    const childOverride = await loadAgentType("child-override");
+    expect(childOverride.autoprompt).toBe("Parent {CONTEXT}%");
+    expect(childOverride.autothreshold).toEqual([30, 10]);
+
+    const childBlank = await loadAgentType("child-blank");
+    expect(childBlank.autoprompt).toBe("Parent {CONTEXT}%");
+    expect(childBlank.autothreshold).toEqual([50, 25]);
+  });
+
+  test("validateAllAgentTypes accepts valid autoprompt/autothreshold and rejects invalid values", async () => {
+    await Bun.write(
+      join(typesDir, "good.md"),
+      "---\nname: good\nautoprompt: You have {CONTEXT}% left\nautothreshold: 50,30,20,10\n---\n",
+    );
+    await Bun.write(
+      join(typesDir, "bad-prompt.md"),
+      "---\nname: bad-prompt\nautoprompt: 42\n---\n",
+    );
+    await Bun.write(
+      join(typesDir, "bad-threshold-range.md"),
+      "---\nname: bad-threshold-range\nautothreshold: 50,150\n---\n",
+    );
+    await Bun.write(
+      join(typesDir, "bad-threshold-text.md"),
+      "---\nname: bad-threshold-text\nautothreshold: 50,soon\n---\n",
+    );
+
+    const errors = await validateAllAgentTypes();
+    expect(errors.some((e) => e.startsWith("good.md:"))).toBe(false);
+    expect(errors.some((e) => e.includes("bad-prompt.md: autoprompt must be a string"))).toBe(true);
+    expect(errors.some((e) => e.includes("bad-threshold-range.md:") && e.includes("between 0 and 100"))).toBe(true);
+    expect(errors.some((e) => e.includes("bad-threshold-text.md:") && e.includes("between 0 and 100"))).toBe(true);
+  });
+
+  test("ib show-type displays AUTOPROMPT and AUTOTHRESHOLD", async () => {
+    await Bun.write(
+      join(typesDir, "custom.md"),
+      "---\nname: custom\nautoprompt: Notice: {CONTEXT}% left\nautothreshold: 50,30,10\n---\nhello",
+    );
+    const { stdout, exitCode } = await runInertEntryPoint("index.ts", ["show-type", "custom"], { home: tempHome });
+    expect(exitCode).toBe(0);
+    expect(stdout).toContain("AUTOPROMPT: Notice: {CONTEXT}% left");
+    expect(stdout).toContain("AUTOTHRESHOLD: 50, 30, 10");
+  });
+});

@@ -558,6 +558,10 @@ export interface TransientState {
   // Present only while a long-running op (merge-check/merge/restart) is in
   // flight. Absent on older files; a malformed value is treated as absent.
   operation?: AgentOperation | null;
+  // Remaining-context thresholds whose autoprompt has already fired in the
+  // current context window. Persisted so pause/resume or watchdog restart
+  // does not re-send already-fired prompts.
+  autoprompt_fired?: number[];
 }
 
 /** Allowed values for AgentOperation.kind — used to validate on read. */
@@ -634,6 +638,13 @@ export async function readAgentTransient(agentDir: string, pinned = false, requi
       // Field added later — absent on older files; a malformed value is
       // ignored (treated as absent) rather than rejecting the whole read.
       operation: operation ?? null,
+      ...(Array.isArray(data.autoprompt_fired)
+        ? {
+            autoprompt_fired: data.autoprompt_fired.filter(
+              (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100,
+            ),
+          }
+        : {}),
     };
   } catch (err) {
     if (requireValid && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;

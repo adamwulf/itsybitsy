@@ -346,9 +346,9 @@ describe("hookCodexPreToolUse — codex JSON contract (gate (d))", () => {
     expect(parsed.hookSpecificOutput.permissionDecisionReason).toContain("Invalid stdin schema");
   });
 
-  test("request_user_input denial directs the agent to ib ask", async () => {
+  test.each(["request_user_input", "request_user_input_async"])("%s denial directs the agent to ib send or ib ask", async (toolName) => {
     const parsed = await runPayload({
-      tool_name: "request_user_input",
+      tool_name: toolName,
       tool_input: { questions: [] },
       cwd: join(agentDir, "repo"),
     });
@@ -356,7 +356,7 @@ describe("hookCodexPreToolUse — codex JSON contract (gate (d))", () => {
     expect(parsed.hookSpecificOutput.permissionDecisionReason).toContain('Otherwise, use `ib ask "question"`.');
     expect(parsed.hookSpecificOutput.permissionDecisionReason).toContain('If you have an active manager, use `ib send <manager> "question"`.');
     const log = await Bun.file(join(agentDir, "agent.log")).text();
-    expect(log.trimEnd()).toMatch(/\[PreToolUse\] Permission denied: request_user_input — Tool not in allow list: request_user_input$/u);
+    expect(log.trimEnd()).toEndWith(`[PreToolUse] Permission denied: ${toolName} — Tool not in allow list: ${toolName}`);
   });
 
   for (const enabled of [true, false]) {

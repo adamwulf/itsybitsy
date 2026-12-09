@@ -81,8 +81,11 @@ export function parseStatuslineContextRemaining(input: unknown): ParsedStatuslin
   }
 
   if (typeof cw.used_percentage === "number" && Number.isFinite(cw.used_percentage)) {
+    // Eliminate IEEE-754 subtraction noise (e.g. 100 - 99.8 === 0.20000000000000284)
+    // so exact decimal thresholds like 0.2 compare cleanly.
+    const remaining = Math.round((100 - cw.used_percentage) * 1e6) / 1e6;
     return {
-      remainingPct: clampPct(100 - cw.used_percentage),
+      remainingPct: clampPct(remaining),
       ...(sessionId ? { sessionId } : {}),
     };
   }

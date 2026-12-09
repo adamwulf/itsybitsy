@@ -30,8 +30,38 @@ export * from "./autoprompt-core";
 /** Codex v0.174+ secondary hint line that appears directly beneath the main status bar. */
 const CODEX_SECONDARY_HINT_LINE = /^(?:←\s*for agents\b|\?\s*for shortcuts\b|esc to interrupt\b)/i;
 
-/** Codex queued-message composer footer carrying the right-aligned context gauge. */
+/** Codex queued-message composer footer carrying the right-aligned context gauge (indicates an unsent draft). */
 const CODEX_QUEUED_CONTEXT_LINE = /^tab to queue message\s+(\d{1,3})%\s+context left$/i;
+
+/**
+ * Recognizes a bottom status bar for ANY known Codex-backed CLI (Codex, Fugu,
+ * LM Studio), even when the model label is not `gpt-`/`codex-` and no
+ * directory segment is present (e.g. `fugu high · Context 28% left` or
+ * `fugu-ultra high · weekly 46% left`). Never matches transcript bullet lines
+ * (`•`, `●`, `■`) or prompt lines (`›`).
+ */
+function isCodexBackedFooterLine(trimmed: string): boolean {
+  if (isCodexStatusLine(trimmed, true)) return true;
+  if (!trimmed || /^[›•●■]/.test(trimmed) || !trimmed.includes("·")) return false;
+  return (
+    /\s·\s+Context\s+\d{1,3}%\s+left(?:\s+·\s+.*|\s{2,}.*)?$/i.test(trimmed) ||
+    /\s·\s+(?:weekly\b.*\bleft\b|\d+[hm]\b.*\bleft\b)/i.test(trimmed)
+  );
+}
+
+/**
+ * True when a Codex/Fugu/LM Studio pane currently shows the `tab to queue message`
+ * footer, meaning the composer contains an unsent draft. Autonomous prompts
+ * must defer while a draft is present so typing + Enter does not submit the
+ * user's unfinished message.
+ */
+export function hasCodexDraft(tmuxOutput: string): boolean {
+  if (!tmuxOutput) return false;
+  const lines = stripTrailingBlanks(stripAnsi(tmuxOutput).split("\n"));
+  if (lines.length === 0) return false;
+  const lastTrimmed = lines[lines.length - 1]!.trim();
+  return /^tab to queue message\b/i.test(lastTrimmed);
+}
 
 /**
  * Parse remaining context percentage (0-100) from a Codex / Fugu / LM Studio
@@ -40,12 +70,12 @@ const CODEX_QUEUED_CONTEXT_LINE = /^tab to queue message\s+(\d{1,3})%\s+context 
  * Anchored strictly to the real bottom footer (never draft or transcript lines):
  *   1. If the final non-blank line is Codex's queued-message footer
  *      (`tab to queue message      29% context left`), read that gauge.
- *   2. Else if the final non-blank line is a Codex status bar (`isCodexStatusLine`),
+ *   2. Else if the final non-blank line is a Codex/Fugu/LM Studio status bar,
  *      read ONLY that line (never fall back to the line above it, which could be
  *      pasted draft text).
  *   3. Else if the final non-blank line is Codex's secondary shortcut hint line
  *      (`← for agents · ? for shortcuts`) and the line immediately above it is a
- *      Codex status bar, read that status bar.
+ *      Codex/Fugu/LM Studio status bar, read that status bar.
  *
  * Whenever a `›` composer prompt is visible in the capture, the matched status
  * bar must lie strictly below the last `›` prompt line.
@@ -74,13 +104,13 @@ export function parseCodexContextRemaining(tmuxOutput: string): number | null {
     return Number.isInteger(n) && n >= 0 && n <= 100 ? n : null;
   }
 
-  // Determine which single line is the real Codex status bar (if any).
+  // Determine which single line is the real bottom status bar (if any).
   let statusIdx = -1;
-  if (isCodexStatusLine(lastTrimmed, true)) {
+  if (isCodexBackedFooterLine(lastTrimmed)) {
     statusIdx = lastIdx;
   } else if (CODEX_SECONDARY_HINT_LINE.test(lastTrimmed) && lastIdx >= 1) {
     const aboveTrimmed = lines[lastIdx - 1]!.trim();
-    if (isCodexStatusLine(aboveTrimmed, true)) {
+    if (isCodexBackedFooterLine(aboveTrimmed)) {
       statusIdx = lastIdx - 1;
     }
   }
@@ -176,7 +206,17 @@ export const autopromptSenderCtx = new InjectionContext<AutopromptSender>(defaul
 /** Persistence callback returning true when the durable write succeeded, false if dropped (e.g. busy lock). */
 export type PersistFiredFn = (fired: number[], sessionId: string | undefined) => Promise<boolean | void>;
 
-async function tryPersist(state: AutopromptState, persistFired?: PersistFiredFn): Promise<void> {
+/**
+ * Flush any pending dirty autoprompt persistence (`state.persistDirty`) to
+ * disk. Called both from `checkAndAutoprompt` and unconditionally on every
+ * watchdog tick so a dropped transient write is retried even if the agent
+ * leaves `running`/`waiting` (e.g. transitions to `complete`).
+ */
+export async function flushAutopromptPersistence(
+  state: AutopromptState,
+  persistFired?: PersistFiredFn,
+): Promise<void> {
+  if (!state.persistDirty) return;
   if (!persistFired) {
     state.persistDirty = false;
     return;
@@ -209,16 +249,22 @@ export async function checkAndAutoprompt(
     persistFired?: PersistFiredFn;
   },
 ): Promise<number | null> {
-  if (agent.state !== "running" && agent.state !== "waiting") return null;
+  if (agent.state !== "running" && agent.state !== "waiting") {
+    if (state.persistDirty) await flushAutopromptPersistence(state, opts?.persistFired);
+    return null;
+  }
 
   const agentTypeName = agent.meta.agentType ?? (agent.meta.worker ? "worker" : "manager");
   const isCoordinator = isCoordinatorType(agentTypeName);
   const config = await autopromptConfigResolverCtx.fn(agentTypeName, isCoordinator);
-  if (!config) return null;
+  if (!config) {
+    if (state.persistDirty) await flushAutopromptPersistence(state, opts?.persistFired);
+    return null;
+  }
 
   const reading = normalizeReading(await autopromptContextReaderCtx.fn(agent, opts?.tmuxOutput));
   if (!reading) {
-    if (state.persistDirty) await tryPersist(state, opts?.persistFired);
+    if (state.persistDirty) await flushAutopromptPersistence(state, opts?.persistFired);
     return null;
   }
 
@@ -236,7 +282,7 @@ export async function checkAndAutoprompt(
 
   if (reading.remainingPct === null) {
     if (sessionChanged || state.persistDirty) {
-      await tryPersist(state, opts?.persistFired);
+      await flushAutopromptPersistence(state, opts?.persistFired);
     }
     return null;
   }
@@ -250,15 +296,16 @@ export async function checkAndAutoprompt(
 
   if (newlyCrossed.length > 0) {
     const rendered = renderAutoprompt(config.prompt, clampedPct);
-    const lowestCrossed = newlyCrossed[newlyCrossed.length - 1];
+    const highestCrossed = newlyCrossed[0];
     const result = await autopromptSenderCtx.fn(agent, rendered, {
       ...(state.sessionId ? { sessionId: state.sessionId } : {}),
-      ...(lowestCrossed !== undefined ? { threshold: lowestCrossed } : {}),
+      ...(highestCrossed !== undefined ? { threshold: highestCrossed } : {}),
+      thresholds: newlyCrossed,
     });
     if (result.ok) {
       state.firedThresholds = nextFired;
       state.persistDirty = true;
-      await tryPersist(state, opts?.persistFired);
+      await flushAutopromptPersistence(state, opts?.persistFired);
       const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
       await logAgent(
         agentDir,
@@ -276,7 +323,7 @@ export async function checkAndAutoprompt(
         state.persistDirty = true;
       }
       if (state.persistDirty) {
-        await tryPersist(state, opts?.persistFired);
+        await flushAutopromptPersistence(state, opts?.persistFired);
       }
     }
     return clampedPct;
@@ -287,7 +334,7 @@ export async function checkAndAutoprompt(
     state.persistDirty = true;
   }
   if (state.persistDirty) {
-    await tryPersist(state, opts?.persistFired);
+    await flushAutopromptPersistence(state, opts?.persistFired);
   }
 
   return clampedPct;

@@ -42,7 +42,7 @@ import { SpawnContext } from "./types";
 import type { SpawnFn } from "./types";
 import { checkAndCompact } from "./auto-compact";
 import type { CompactState } from "./auto-compact";
-import { checkAndAutoprompt, createAutopromptState } from "./autoprompt";
+import { checkAndAutoprompt, createAutopromptState, flushAutopromptPersistence } from "./autoprompt";
 import type { AutopromptState } from "./autoprompt";
 import { readConfig } from "./config";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
@@ -1998,6 +1998,10 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
     return;
   }
 
+  // --no-worktree agents and per-repo coordinators have no <agentDir>/repo
+  // worktree; watch their agent metadata directory as the lifecycle sentinel.
+  const sentinelDir = meta.worktree === false ? agentDir : worktreeDir;
+
   const tmuxSession = meta.tmux_session;
   if (!tmuxSession) {
     console.error(`[watchdog] No tmux session for agent ${agentId}`);
@@ -2157,8 +2161,8 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   process.once("SIGINT", stop);
   try {
   while (!lifetime.signal.aborted) {
-    // Exit condition (a): worktree directory removed (retire/merge/nuke)
-    if (!existsSyncFn(worktreeDir)) {
+    // Exit condition (a): agent worktree / metadata directory removed (retire/merge/nuke)
+    if (!existsSyncFn(sentinelDir)) {
       break;
     }
 
@@ -2463,6 +2467,16 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
                 autoprompt_session_id: sessionId ?? null,
               })),
           });
+        } catch { /* skip */ }
+      } else if (tracker.autopromptState.persistDirty) {
+        try {
+          await flushAutopromptPersistence(tracker.autopromptState, (fired, sessionId) =>
+            updateAgentTransient(agentDir, (cur) => ({
+              ...cur,
+              autoprompt_fired: fired,
+              autoprompt_session_id: sessionId ?? null,
+            })),
+          );
         } catch { /* skip */ }
       }
     }

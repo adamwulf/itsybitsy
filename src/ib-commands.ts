@@ -40,6 +40,11 @@ import {
   isPidAliveCtx,
   readAgentState,
   readAgentTransient,
+  isCompacting,
+  isRateLimited,
+  isApiError,
+  isApiTerms,
+  isApiSafeguard,
   updateAgentTransient,
   claimAgentOperation,
   clearAgentOperation,
@@ -65,6 +70,7 @@ import {
   type AutopromptNotice,
 } from "./outbox";
 import { readClaudeContextRecord } from "./claude-context";
+import { hasCodexDraft, parseCodexContextRemaining } from "./autoprompt";
 import { stageMessageAttachments, type StagedMessage } from "./message-attachments";
 import {
   logAgent,
@@ -96,7 +102,7 @@ import type { SpawnFn } from "./types";
 import { batchGitEnv } from "./git-batch-env";
 import { isValidModel, isValidEffort, isValidTmuxSession, isValidSessionId, isValidShellPath, isValidAgentId, shellQuote, tmuxSessionTarget } from "./validation";
 import { getTmuxWidthForAgent } from "./tui/widths";
-import { buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId, getCoordinatorHome, classifyClaudeStartupPrompt } from "./coordinator";
+import { IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId, getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt } from "./coordinator";
 import { loadAgentType, agentTypeExists, metaCanSpawnChildren } from "./agent-types";
 import type { AgentType } from "./agent-types";
 import { unionToolsIgnoringPaths } from "./tools-ignoring-paths";
@@ -4773,11 +4779,16 @@ export async function drainOutbox(
           if (queued.id === opts?.inlineNotice?.id) inlineResult = QUOTA_SUPPRESSED;
           continue;
         }
-        if (queued.autoprompt && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL
-            && !(await isAutopromptStillEligible(agent, dir, queued.autoprompt))) {
-          await rewriteOutboxRemoving(dir, new Set([queued.id]));
-          firstResult ??= { ok: true, exitCode: 0, stdout: "", stderr: "" };
-          continue;
+        if (queued.autoprompt && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL) {
+          const decision = await checkAutopromptDelivery(agent, dir, queued.autoprompt);
+          if (decision === "discard") {
+            await rewriteOutboxRemoving(dir, new Set([queued.id]));
+            continue;
+          }
+          if (decision === "defer") {
+            deferred.add(queued.id);
+            continue;
+          }
         }
         const result = await deliverMessage(agent, queued);
         if (queued.id === opts?.inlineNotice?.id) inlineResult = result;
@@ -4858,31 +4869,77 @@ export async function hasLiveWatchdog(agentDir: string): Promise<boolean> {
  * inline-drain failure still reports success so a retry can't re-stage and
  * duplicate the already-queued message.
  */
-async function isAutopromptStillEligible(
+/**
+ * Re-check a queued autoprompt against live agent state, live tmux pane
+ * conditions, and the recipient CLI's current context source immediately
+ * before delivery:
+ *   - "deliver": still eligible right now.
+ *   - "defer":   temporary blocker (e.g. unsent Codex draft, startup/permission
+ *                prompt, transient rate-limit / API error) — leave queued.
+ *   - "discard": obsolete (agent completed/stopped, compacting, terminal error,
+ *                session changed/missing after clear/restart, or context
+ *                recovered above every crossed threshold) — drop from queue.
+ */
+async function checkAutopromptDelivery(
   agent: Agent,
   queueDir: string,
   notice: AutopromptNotice,
-): Promise<boolean> {
-  if (agent.id !== "@system") {
-    const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
-    const metaState = await readAgentState(agentDir);
-    if (metaState && metaState !== "running" && metaState !== "waiting") return false;
+): Promise<"deliver" | "defer" | "discard"> {
+  const isSystemCoordinator = agent.id === IB_COORDINATOR_SESSION || agent.id === "@system";
+  const thresholdCeiling =
+    notice.thresholds && notice.thresholds.length > 0
+      ? Math.max(...notice.thresholds)
+      : notice.threshold;
+
+  const tmuxSession = agent.meta.tmux_session;
+  let livePane: string | null = null;
+  if (tmuxSession && isValidTmuxSession(tmuxSession)) {
+    const captured = await captureTmuxOutputResult(tmuxSession, 50);
+    if (captured.status === "ok") livePane = captured.output;
+  }
+
+  if (isSystemCoordinator) {
+    if (livePane !== null) {
+      if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return "discard";
+      if (!isCoordinatorReadyForAutoprompt(livePane)) return "defer";
+    }
+    const rec = await readClaudeContextRecord(queueDir);
+    if (notice.sessionId && (!rec || rec.sessionId !== notice.sessionId)) return "discard";
+    if (thresholdCeiling !== undefined && rec?.remainingPct != null && rec.remainingPct > thresholdCeiling) return "discard";
+    return "deliver";
+  }
+
+  const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
+  const metaState = await readAgentState(agentDir);
+  if (metaState && metaState !== "running" && metaState !== "waiting") return "discard";
+
+  const cli = metadataCliOrClaude(agent.meta.model);
+
+  if (livePane !== null) {
+    if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return "discard";
+    if (isRateLimited(livePane) || isApiError(livePane, cli)) return "defer";
+    if (isCodexBackedCli(cli)) {
+      if (hasCodexDraft(livePane)) return "defer";
+      const liveRemaining = parseCodexContextRemaining(livePane);
+      if (liveRemaining !== null && thresholdCeiling !== undefined && liveRemaining > thresholdCeiling) {
+        return "discard";
+      }
+    }
+  } else {
     const transient = await readAgentTransient(agentDir);
-    if (
-      transient &&
-      (transient.tmux_compacting ||
-        transient.tmux_rate_limited ||
-        transient.tmux_api_error ||
-        transient.tmux_api_terms ||
-        transient.tmux_api_safeguard)
-    ) {
-      return false;
+    if (transient) {
+      if (transient.tmux_compacting || transient.tmux_api_terms || transient.tmux_api_safeguard) return "discard";
+      if (transient.tmux_rate_limited || transient.tmux_api_error) return "defer";
     }
   }
-  const rec = await readClaudeContextRecord(queueDir);
-  if (notice.sessionId && rec?.sessionId && rec.sessionId !== notice.sessionId) return false;
-  if (notice.threshold !== undefined && rec?.remainingPct != null && rec.remainingPct > notice.threshold) return false;
-  return true;
+
+  if (cli === "claude") {
+    const rec = await readClaudeContextRecord(queueDir);
+    if (notice.sessionId && (!rec || rec.sessionId !== notice.sessionId)) return "discard";
+    if (thresholdCeiling !== undefined && rec?.remainingPct != null && rec.remainingPct > thresholdCeiling) return "discard";
+  }
+
+  return "deliver";
 }
 
 export async function sendMessage(

@@ -96,8 +96,10 @@ export interface WatchdogNotice {
 export interface AutopromptNotice {
   /** Claude session_id when the autoprompt was queued, so a later /clear discards it before delivery. */
   sessionId?: string;
-  /** Lowest crossed threshold; if remaining context has risen above it before delivery, discard it. */
+  /** Highest crossed threshold (or single threshold); if remaining context rises above all crossed thresholds before delivery, discard it. */
   threshold?: number;
+  /** All thresholds newly crossed when this prompt was queued (descending). */
+  thresholds?: number[];
 }
 
 /**
@@ -219,6 +221,7 @@ export async function enqueueOutbox(
         !!m.autoprompt === !!msg.autoprompt &&
         m.autoprompt?.sessionId === msg.autoprompt?.sessionId &&
         m.autoprompt?.threshold === msg.autoprompt?.threshold &&
+        JSON.stringify(m.autoprompt?.thresholds ?? null) === JSON.stringify(msg.autoprompt?.thresholds ?? null) &&
         m.message === msg.message &&
         m.raw === msg.raw &&
         m.team === msg.team &&
@@ -297,6 +300,9 @@ function parseQueue(content: string) {
               sessionId: typeof obj.autoprompt.sessionId === "string" ? obj.autoprompt.sessionId : undefined,
               threshold: typeof obj.autoprompt.threshold === "number" && Number.isFinite(obj.autoprompt.threshold)
                 ? obj.autoprompt.threshold
+                : undefined,
+              thresholds: Array.isArray(obj.autoprompt.thresholds)
+                ? obj.autoprompt.thresholds.filter((v: unknown): v is number => typeof v === "number" && Number.isFinite(v))
                 : undefined,
             }
             : undefined,

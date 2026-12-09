@@ -6,6 +6,8 @@ import type { Agent } from "./agents";
 import * as runtimeNames from "./runtime-names";
 import { enqueueOutbox, readOutbox } from "./outbox";
 import { drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
+import { spawnCtx as tmuxPollerSpawnCtx } from "./tmux-poller";
+import { IB_COORDINATOR_SESSION } from "./coordinator";
 import { WATCHDOG_SENTINEL } from "./watchdog";
 import {
   CLAUDE_CONTEXT_FILE,
@@ -20,6 +22,7 @@ import {
   deleteCoordinatorAutopromptState,
   evaluateAutopromptThresholds,
   getAgentContextRemaining,
+  hasCodexDraft,
   parseAutoThresholds,
   parseCodexContextRemaining,
   parseStatuslineContextRemaining,
@@ -135,6 +138,14 @@ describe("parseStatuslineContextRemaining & claude-context.json persistence", ()
       }),
     ).toEqual({ remainingPct: 30.5, sessionId: "s2" });
 
+    // Exact decimal equality without IEEE-754 subtraction noise (100 - 99.8 === 0.2)
+    const tiny = parseStatuslineContextRemaining({
+      session_id: "s-tiny",
+      context_window: { used_percentage: 99.8 },
+    });
+    expect(tiny).toEqual({ remainingPct: 0.2, sessionId: "s-tiny" });
+    expect(evaluateAutopromptThresholds(tiny.remainingPct!, [0.2], new Set()).newlyCrossed).toEqual([0.2]);
+
     expect(
       parseStatuslineContextRemaining({
         context_window: {
@@ -207,6 +218,17 @@ describe("parseCodexContextRemaining", () => {
         "›\n  qwen/qwen4-35b-a3b high · ~/worktree · Context 48% left\n",
       ),
     ).toBe(48);
+
+    // Fugu footers omit a directory segment and do not start with gpt-/codex-
+    expect(parseCodexContextRemaining("›\n  fugu high · Context 28% left\n")).toBe(28);
+    expect(parseCodexContextRemaining("›\n  fugu-ultra high · Context 28% left · weekly 46% left\n")).toBe(28);
+    expect(
+      parseCodexContextRemaining(
+        "› Show the footer\n  fugu high · Context 12% left\n  fugu high · weekly 80% left\n",
+      ),
+    ).toBeNull();
+    expect(hasCodexDraft("• Running\n›\n  tab to queue message      29% context left\n")).toBe(true);
+    expect(hasCodexDraft("›\n  fugu high · Context 28% left\n")).toBe(false);
 
     expect(
       parseCodexContextRemaining(
@@ -371,6 +393,7 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     autopromptContextReaderCtx.reset();
     autopromptSenderCtx.reset();
     resetSendSpawnRunner();
+    tmuxPollerSpawnCtx.reset();
     if (origHome === undefined) delete process.env.HOME;
     else process.env.HOME = origHome;
     rmSync(tempRepo, { recursive: true, force: true });
@@ -513,6 +536,89 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     await drainOutbox(agent, queueDir);
     expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
     expect(await readOutbox(queueDir)).toEqual([]);
+
+    // Case 4: multi-threshold crossing [30, 20] at 18% -> partial recovery to 25% STILL delivers (25 <= 30)
+    await recordClaudeContextRemaining(queueDir, { remainingPct: 25, sessionId: "s2" });
+    await enqueueOutbox(queueDir, {
+      message: "You have 18 percent context left.",
+      fromAgent: WATCHDOG_SENTINEL,
+      raw: false,
+      autoprompt: { sessionId: "s2", threshold: 30, thresholds: [30, 20] },
+    });
+    await drainOutbox(agent, queueDir);
+    expect(tmuxCalls.filter((c) => c[1] === "send-keys").length).toBeGreaterThan(0);
+    expect(await readOutbox(queueDir)).toEqual([]);
+
+    // Case 5: Codex queued at 45% -> live footer rose to 80% -> discarded; draft present -> deferred
+    tmuxCalls.length = 0;
+    const codexAgent = makeAgent({
+      id: "agent-gate",
+      repoPath: tempRepo,
+      state: "running",
+      meta: { id: "agent-gate", tmux_session: "tmux-gate", model: "codex:gpt-5.1-codex" },
+    });
+    let livePaneText = "›\n  GPT-6.2-Astra high · Context 80% left · weekly 80% left\n";
+    tmuxPollerSpawnCtx.set((() => ({
+      stdout: new ReadableStream({
+        start(c) { c.enqueue(new TextEncoder().encode(livePaneText)); c.close(); },
+      }),
+      stderr: new ReadableStream({ start(c) { c.close(); } }),
+      exited: Promise.resolve(0),
+    })) as any);
+    await enqueueOutbox(queueDir, {
+      message: "Codex 45% left",
+      fromAgent: WATCHDOG_SENTINEL,
+      raw: false,
+      autoprompt: { threshold: 50, thresholds: [50] },
+    });
+    await drainOutbox(codexAgent, queueDir);
+    expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
+    expect(await readOutbox(queueDir)).toEqual([]);
+
+    // Codex draft present ("tab to queue message") -> deferred, stays queued
+    livePaneText = "• Running\n› draft text\n  tab to queue message      29% context left\n";
+    await enqueueOutbox(queueDir, {
+      message: "Codex 29% left",
+      fromAgent: WATCHDOG_SENTINEL,
+      raw: false,
+      autoprompt: { threshold: 30, thresholds: [30] },
+    });
+    await drainOutbox(codexAgent, queueDir);
+    expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
+    expect(await readOutbox(queueDir)).toHaveLength(1);
+
+    // Case 6: @system (id = IB_COORDINATOR_SESSION) with deleted context record after fresh restart -> discarded
+    const sysQueue = join(fakeHome, ".itsybitsy", "sys-gate");
+    mkdirSync(sysQueue, { recursive: true });
+    livePaneText = await Bun.file("src/fixtures/claude-idle-shortcuts.txt").text();
+    const sysAgent = makeAgent({
+      id: IB_COORDINATOR_SESSION,
+      repoPath: tempRepo,
+      state: "running",
+      meta: { id: IB_COORDINATOR_SESSION, tmux_session: IB_COORDINATOR_SESSION, model: "claude:opus" },
+    });
+    await enqueueOutbox(sysQueue, {
+      message: "Old session autoprompt",
+      fromAgent: WATCHDOG_SENTINEL,
+      raw: false,
+      autoprompt: { sessionId: "old-sys-session", threshold: 50, thresholds: [50] },
+    });
+    // Also enqueue an ordinary send whose tmux send-keys fails -> discard must NOT mask failure with ok:true!
+    await enqueueOutbox(sysQueue, {
+      message: "Ordinary message",
+      fromAgent: "",
+      raw: false,
+    });
+    setSendSpawnRunner((cmd) => ({
+      stdout: new ReadableStream({ start(c) { c.close(); } }),
+      stderr: new ReadableStream({ start(c) { c.enqueue(new TextEncoder().encode("tmux fail")); c.close(); } }),
+      exited: Promise.resolve(cmd[1] === "send-keys" ? 1 : 0),
+    }));
+    const drainRes = await drainOutbox(sysAgent, sysQueue);
+    expect(drainRes.ok).toBe(false);
+    // Stale autoprompt was discarded; only the failed ordinary message remains queued
+    const remainingQueue = await readOutbox(sysQueue);
+    expect(remainingQueue.map((m) => m.message)).toEqual(["Ordinary message"]);
   });
 
   test("getAgentContextRemaining reads Claude statusline record with sessionId and Codex tmux footer", async () => {
@@ -534,14 +640,14 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
       prompt: "System coordinator has {CONTEXT}% left",
       thresholds: [50, 30, 10],
     }));
-    const sent: Array<{ msg: string; meta?: { sessionId?: string; threshold?: number } }> = [];
+    const sent: Array<{ msg: string; meta?: { sessionId?: string; threshold?: number; thresholds?: number[] } }> = [];
 
     // First dashboard poll fires 50 & 30 and persists to coordinator-autoprompt.json
     await checkSystemCoordinatorAutoprompt("running", {
       coordinatorHome: coordHome,
       send: async (msg, meta) => { sent.push({ msg, meta }); return { ok: true }; },
     });
-    expect(sent).toEqual([{ msg: "System coordinator has 29% left", meta: { sessionId: "sys-1", threshold: 30 } }]);
+    expect(sent).toEqual([{ msg: "System coordinator has 29% left", meta: { sessionId: "sys-1", threshold: 50, thresholds: [50, 30] } }]);
     const persisted = await Bun.file(join(coordHome, COORDINATOR_AUTOPROMPT_FILE)).json();
     expect(persisted).toEqual({ firedThresholds: [50, 30], sessionId: "sys-1" });
 
@@ -569,7 +675,7 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
       send: async (msg, meta) => { sent.push({ msg, meta }); return { ok: true }; },
     });
     expect(sent).toHaveLength(2);
-    expect(sent[1]).toEqual({ msg: "System coordinator has 45% left", meta: { sessionId: "sys-2", threshold: 50 } });
+    expect(sent[1]).toEqual({ msg: "System coordinator has 45% left", meta: { sessionId: "sys-2", threshold: 50, thresholds: [50] } });
 
     await deleteCoordinatorAutopromptState(coordHome);
     expect(await Bun.file(join(coordHome, COORDINATOR_AUTOPROMPT_FILE)).exists()).toBe(false);

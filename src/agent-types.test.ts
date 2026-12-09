@@ -2086,6 +2086,14 @@ describe("autoprompt and autothreshold frontmatter", () => {
       "---\nname: bad-block-prompt\nautoprompt: |\n  Wrap up at {CONTEXT}%\nautothreshold: 50\n---\n",
     );
     await Bun.write(
+      join(typesDir, "bad-block-indent.md"),
+      "---\nname: bad-block-indent\nautoprompt: |2-\n  Wrap up at {CONTEXT}%\nautothreshold: 50\n---\n",
+    );
+    await Bun.write(
+      join(typesDir, "bad-block-comment.md"),
+      "---\nname: bad-block-comment\nautoprompt: >- # fold\n  Wrap up at {CONTEXT}%\nautothreshold: 50\n---\n",
+    );
+    await Bun.write(
       join(typesDir, "bad-threshold-range.md"),
       "---\nname: bad-threshold-range\nautothreshold: 50,150\n---\n",
     );
@@ -2099,6 +2107,10 @@ describe("autoprompt and autothreshold frontmatter", () => {
     expect(errors.some((e) => e.includes("bad-prompt.md: autoprompt must be a string"))).toBe(true);
     expect(errors.some((e) => e.includes("bad-block-prompt.md: autoprompt must be a single-line string"))).toBe(true);
     expect((await loadAgentType("bad-block-prompt")).autoprompt).toBeUndefined();
+    expect(errors.some((e) => e.includes("bad-block-indent.md: autoprompt must be a single-line string"))).toBe(true);
+    expect((await loadAgentType("bad-block-indent")).autoprompt).toBeUndefined();
+    expect(errors.some((e) => e.includes("bad-block-comment.md: autoprompt must be a single-line string"))).toBe(true);
+    expect((await loadAgentType("bad-block-comment")).autoprompt).toBeUndefined();
     expect(errors.some((e) => e.includes("bad-threshold-range.md:") && e.includes("between 0 and 100"))).toBe(true);
     expect(errors.some((e) => e.includes("bad-threshold-text.md:") && e.includes("between 0 and 100"))).toBe(true);
   });

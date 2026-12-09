@@ -72,7 +72,10 @@ export interface ContextReading {
 /** Delivery-time metadata attached to enqueued autoprompts. */
 export interface AutopromptDeliveryMeta {
   sessionId?: string;
+  /** Highest crossed threshold in this prompt; recovery above this ceiling obsoletes the prompt. */
   threshold?: number;
+  /** All thresholds newly crossed when this prompt was queued (descending). */
+  thresholds?: number[];
 }
 
 /** Create a fresh per-agent autoprompt state, optionally seeded from persisted transient state. */
@@ -338,10 +341,11 @@ export async function checkSystemCoordinatorAutoprompt(
 
     if (newlyCrossed.length > 0) {
       const rendered = renderAutoprompt(config.prompt, clampedPct);
-      const lowestCrossed = newlyCrossed[newlyCrossed.length - 1];
+      const highestCrossed = newlyCrossed[0];
       const result = await opts.send(rendered, {
         ...(persisted.sessionId ? { sessionId: persisted.sessionId } : {}),
-        ...(lowestCrossed !== undefined ? { threshold: lowestCrossed } : {}),
+        ...(highestCrossed !== undefined ? { threshold: highestCrossed } : {}),
+        thresholds: newlyCrossed,
       });
       if (result.ok) {
         persisted.firedThresholds = nextFired;

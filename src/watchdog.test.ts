@@ -5594,4 +5594,43 @@ describe("watchdog autoprompt", () => {
     const transientAfterSecond = await Bun.file(join(agentDir, "meta.transient.json")).json();
     expect(transientAfterSecond.autoprompt_fired).toEqual([50, 30]);
   });
+
+  test("runPerAgentWatchdog checks autoprompt for --no-worktree / repo-coordinator agents without <agentDir>/repo", async () => {
+    autopromptConfigResolverCtx.set(async () => ({
+      prompt: "Repo coordinator: {CONTEXT}% left",
+      thresholds: [50],
+    }));
+    const sent: string[] = [];
+    autopromptSenderCtx.set(async (_a, msg) => { sent.push(msg); return { ok: true }; });
+
+    // No <agentDir>/repo directory exists on disk — only agentDir itself exists!
+    const coordMeta = {
+      id: "agent-ap1",
+      session_id: "sess-rc",
+      tmux_session: "tmux-rc",
+      prompt: "coordinate",
+      manager: null,
+      created: "2026-12-08T00:00:00Z",
+      created_epoch: 1796688000,
+      worktree: false,
+      worker: false,
+      agentType: "repo-coordinator",
+      model: "fugu:fugu-ultra",
+      claude_pid: "8888",
+    };
+
+    setPerAgentReadMeta(async () => ({ meta: { ...coordMeta } }));
+    setPerAgentReadState(async () => "running");
+    setPerAgentCaptureTmux(async () => "›\n  fugu-ultra high · Context 28% left · weekly 46% left\n");
+    let checks = 0;
+    setPerAgentExistsSync((p) => {
+      // Real filesystem check on first tick verifies watchdog checks agentDir (NOT agentDir/repo!)
+      checks++;
+      return checks <= 1 && existsSync(p);
+    });
+    setPerAgentSleep(async () => {});
+
+    await runPerAgentWatchdog("agent-ap1", tempDir);
+    expect(sent).toEqual(["Repo coordinator: 28% left"]);
+  });
 });

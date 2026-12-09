@@ -6,15 +6,17 @@ import type { Agent, FlatEntry, PendingQuestion, ReadAgentsResult } from "./agen
 import { makeAgent as _makeAgent, makeFlatAgent, waitFor } from "./test-utils";
 import type { RepoEntry } from "./registry";
 import { autopromptConfigResolverCtx } from "./autoprompt-core";
-import { coordinatorAutopromptSendCtx } from "./coordinator";
+import { coordinatorAutopromptSendCtx, coordinatorOutboxDrainCtx } from "./coordinator";
 
 beforeEach(() => {
   autopromptConfigResolverCtx.set(async () => null);
   coordinatorAutopromptSendCtx.set(async () => ({ ok: true, stderr: "" }));
+  coordinatorOutboxDrainCtx.set(async () => {});
 });
 afterEach(() => {
   autopromptConfigResolverCtx.reset();
   coordinatorAutopromptSendCtx.reset();
+  coordinatorOutboxDrainCtx.reset();
 });
 
 // --- Inject fake ./agents functions via the watcher's agentsCtx ---

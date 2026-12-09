@@ -44,7 +44,7 @@ export interface ParseAutoThresholdsResult {
 }
 
 const AUTOTHRESHOLD_NUMERIC_TOKEN = /^-?\d+(?:\.\d+)?$/;
-const YAML_BLOCK_SCALAR_INDICATOR = /^[|>][+-]?$/;
+const YAML_BLOCK_SCALAR_INDICATOR = /^[|>](?:[+-][1-9]?|[1-9][+-]?)?(?:\s+#.*)?$/;
 
 function parseOneAutoThreshold(raw: unknown): { value?: number; error?: string } {
   if (typeof raw === "number") {

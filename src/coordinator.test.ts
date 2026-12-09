@@ -48,6 +48,8 @@ import {
   resetCoordinatorPollLogState,
   flushCoordinatorAutoprompt,
   coordinatorAutopromptSendCtx,
+  coordinatorOutboxDrainCtx,
+  isCoordinatorReadyForAutoprompt,
 } from "./coordinator";
 import { encodeClaudeProjectPath } from "./auto-compact";
 import { spawnCtx as tmuxSpawnCtx } from "./tmux-poller";
@@ -60,10 +62,12 @@ import { autopromptConfigResolverCtx, recordClaudeContextRemaining } from "./aut
 beforeEach(() => {
   autopromptConfigResolverCtx.set(async () => null);
   coordinatorAutopromptSendCtx.set(async () => ({ ok: true, stderr: "" }));
+  coordinatorOutboxDrainCtx.set(async () => {});
 });
 afterEach(() => {
   autopromptConfigResolverCtx.reset();
   coordinatorAutopromptSendCtx.reset();
+  coordinatorOutboxDrainCtx.reset();
 });
 
 // The system-coordinator lifecycle tests drive real async work — git init /
@@ -3667,6 +3671,7 @@ describe("pollSystemCoordinator autoprompt", () => {
     await flushCoordinatorAutoprompt();
     tmuxSpawnCtx.reset();
     coordinatorAutopromptSendCtx.reset();
+    coordinatorOutboxDrainCtx.reset();
     resetCoordinatorHome();
     resetCoordinatorPollLogState();
     await rm(tempHome, { recursive: true, force: true });
@@ -3736,5 +3741,35 @@ describe("pollSystemCoordinator autoprompt", () => {
       "Coordinator has 45 percent context left.",
       "Coordinator has 48 percent context left.",
     ]);
+  });
+
+  test("recognizes default idle Claude composer, ignores stale scrollback Enter to confirm, and retries pending outbox drain", async () => {
+    const defaultIdlePane = [
+      "Old line with Enter to confirm",
+      ...Array.from({ length: 20 }, (_, i) => `scrollback line ${i}`),
+      "────────────────────────────────────────────────────────────",
+      "❯",
+      "────────────────────────────────────────────────────────────",
+      "  ? for shortcuts",
+    ].join("\n");
+
+    expect(isCoordinatorReadyForAutoprompt(defaultIdlePane)).toBe(true);
+    expect(isCoordinatorReadyForAutoprompt("bash-3.2$ ")).toBe(false);
+    expect(isCoordinatorReadyForAutoprompt("Do you trust the files in this folder?\n❯ 1. Yes, proceed\nEnter to confirm")).toBe(false);
+
+    let drainCalls = 0;
+    coordinatorOutboxDrainCtx.set(async () => { drainCalls++; });
+    tmuxSpawnCtx.set((() => ({
+      stdout: new ReadableStream({
+        start(c) { c.enqueue(new TextEncoder().encode(defaultIdlePane)); c.close(); },
+      }),
+      stderr: new ReadableStream({ start(c) { c.close(); } }),
+      exited: Promise.resolve(0),
+    })) as any);
+
+    // Even with no new threshold crossing, a ready poll invokes the pending outbox drainer
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(drainCalls).toBe(1);
   });
 });

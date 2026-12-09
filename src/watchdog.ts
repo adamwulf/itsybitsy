@@ -2019,8 +2019,11 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
 
   const tracker = createTracker();
   const initialTransient = await readAgentTransient(agentDir);
-  if (initialTransient?.autoprompt_fired) {
-    tracker.autopromptState = createAutopromptState(initialTransient.autoprompt_fired);
+  if (initialTransient?.autoprompt_fired || initialTransient?.autoprompt_session_id) {
+    tracker.autopromptState = createAutopromptState(
+      initialTransient.autoprompt_fired,
+      initialTransient.autoprompt_session_id,
+    );
   }
   let tmuxGoneSince: number | null = null;
   let tmuxObservationUnavailable = false;
@@ -2453,12 +2456,12 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
         try {
           await checkAndAutoprompt(agent, tracker.autopromptState, {
             tmuxOutput: output,
-            persistFired: async (fired) => {
-              await updateAgentTransient(agentDir, (cur) => ({
+            persistFired: (fired, sessionId) =>
+              updateAgentTransient(agentDir, (cur) => ({
                 ...cur,
                 autoprompt_fired: fired,
-              }));
-            },
+                autoprompt_session_id: sessionId ?? null,
+              })),
           });
         } catch { /* skip */ }
       }

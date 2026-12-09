@@ -195,16 +195,16 @@ autoprompt: This is the text of the autoprompt, you have {CONTEXT} percent conte
 autothreshold: 50,30,20,10
 ```
 
-- **`autoprompt`**: string message sent to the agent via the watchdog outbox (displayed as `[sent by watchdog]: ...`). Every `{CONTEXT}` placeholder in the string is replaced with the agent's current rounded remaining context percentage (integer `0`–`100`).
-- **`autothreshold`**: remaining-context percentage thresholds (`0`–`100`). Accepts a comma-separated list (`50,30,20,10`), a single number (`25`), or a YAML list (`[50, 30, 20, 10]` / multi-line `- 50`). Entries are deduplicated and sorted descending.
+- **`autoprompt`**: single-line string sent to the agent via the watchdog outbox (displayed as `[sent by watchdog]: ...`). YAML block scalars (`|`, `>`) are not supported and are rejected by validation. Every `{CONTEXT}` placeholder in the string is replaced with the agent's current rounded remaining context percentage (integer `0`–`100`).
+- **`autothreshold`**: remaining-context percentage thresholds (`0`–`100`). Accepts a comma-separated list (`50,30,20,10`), a single number (`25`), an inline YAML list (`[50, 30, 20, 10]`), or an indented multi-line YAML list (`  - 50`). Entries are deduplicated and sorted descending.
 - **Triggering and re-arming**:
-  - Each threshold fires once when remaining context drops to or below it (`remainingPct <= threshold`) while the agent is `running` or `waiting`. Completed, stopped, compacting, and rate-limited agents are skipped.
+  - Threshold comparisons use the exact reported remaining percentage (rounding is applied only when substituting `{CONTEXT}`). Each threshold fires once when remaining context drops to or below it (`remainingPct <= threshold`) while the agent is `running` or `waiting`. Completed, stopped, compacting, and rate-limited agents are skipped, and queued autoprompts are re-checked at delivery time so stale prompts are discarded if the agent finishes, compacts, or clears before delivery.
   - If a single turn crosses multiple thresholds at once (e.g. jumping from `45%` to `18%`), one prompt is sent with the current remaining percentage and all crossed thresholds are marked fired.
-  - If context recovers above a previously fired threshold (e.g. after compaction or `/clear`), that threshold is re-armed and will fire again if context drops back below it.
-  - Fired thresholds are persisted in `meta.transient.json` (`autoprompt_fired`) so pausing/resuming an agent or restarting its watchdog does not re-send already-fired prompts.
+  - If context recovers strictly above a previously fired threshold (e.g. after compaction), that threshold is re-armed. A new Claude conversation (`/clear`) resets all fired thresholds via `session_id`.
+  - Fired thresholds and session ID are persisted in `meta.transient.json` (`autoprompt_fired`, `autoprompt_session_id`) for regular agents and in `~/.itsybitsy/coordinator-autoprompt.json` for `@system`, so pausing/resuming an agent, restarting `ib watch`, or running concurrent dashboards does not re-send already-fired prompts.
 - **Inheritance and layers**: Both fields inherit across `inherits:` chains and resolve across layers with the same precedence as `model` and `effort` (`<type>.md` > `_non_coordinator.md` > `_all.md`; coordinators skip `_non_coordinator.md`). An empty value inherits from the parent/layer. Both `autoprompt` and `autothreshold` must resolve to non-empty values for autoprompting to activate.
-- **CLI support**: Claude sessions report remaining context via `ib hooks statusline` (`claude-context.json` in the agent's queue directory, or coordinator home for `@system`). Codex / Fugu / LM Studio sessions read remaining context from their `context-remaining` status footer.
-- **Validation & inspection**: `ib watch` validates `autoprompt` and `autothreshold` at startup, and `ib show-type <name>` displays both fields when configured.
+- **CLI support & upgrade notes**: Claude sessions report remaining context via `ib hooks statusline` (`claude-context.json` in the agent's queue directory, or coordinator home for `@system`). Codex / Fugu / LM Studio sessions read remaining context from their `context-remaining` status footer. Agents already running under an older `ib` watchdog need a restart to pick up autoprompt checks, and Claude agents launched before `ib hooks statusline` was written into their `settings.local.json` need a new spawn.
+- **Validation & inspection**: `ib watch` validates `autoprompt` and `autothreshold` at startup. `ib show-type <name>` displays both fields declared on `<name>` and its `inherits:` chain (it does not merge layer-only files `_all.md` or `_non_coordinator.md`).
 
 ## Backward compatibility with older `ib` binaries
 

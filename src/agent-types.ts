@@ -44,6 +44,7 @@ export interface ParseAutoThresholdsResult {
 }
 
 const AUTOTHRESHOLD_NUMERIC_TOKEN = /^-?\d+(?:\.\d+)?$/;
+const YAML_BLOCK_SCALAR_INDICATOR = /^[|>][+-]?$/;
 
 function parseOneAutoThreshold(raw: unknown): { value?: number; error?: string } {
   if (typeof raw === "number") {
@@ -867,7 +868,10 @@ function buildAgentTypeFromFrontmatter(
     icon: iconChar,
     model: getString(frontmatter.model, "") || undefined,
     effort: getString(frontmatter.effort, "") || undefined,
-    autoprompt: getString(frontmatter.autoprompt, "").trim() || undefined,
+    autoprompt: (() => {
+      const raw = getString(frontmatter.autoprompt, "").trim();
+      return raw && !YAML_BLOCK_SCALAR_INDICATOR.test(raw) ? raw : undefined;
+    })(),
     autothreshold: parseAutoThresholds(frontmatter.autothreshold).thresholds,
     permissions: permissions
       ? {
@@ -1193,6 +1197,8 @@ export async function validateAllAgentTypes(): Promise<string[]> {
         // Empty string is the "inherit" convention (see EMPTY_STRING_INHERITS).
         if (frontmatter.autoprompt !== undefined && typeof frontmatter.autoprompt !== "string") {
           errors.push(`${file}: autoprompt must be a string`);
+        } else if (typeof frontmatter.autoprompt === "string" && YAML_BLOCK_SCALAR_INDICATOR.test(frontmatter.autoprompt.trim())) {
+          errors.push(`${file}: autoprompt must be a single-line string (YAML block scalars like "${frontmatter.autoprompt.trim()}" are not supported)`);
         }
         if (frontmatter.autothreshold !== undefined && frontmatter.autothreshold !== "") {
           const parsedThresholds = parseAutoThresholds(frontmatter.autothreshold);

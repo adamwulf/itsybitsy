@@ -2082,6 +2082,10 @@ describe("autoprompt and autothreshold frontmatter", () => {
       "---\nname: bad-prompt\nautoprompt: 42\n---\n",
     );
     await Bun.write(
+      join(typesDir, "bad-block-prompt.md"),
+      "---\nname: bad-block-prompt\nautoprompt: |\n  Wrap up at {CONTEXT}%\nautothreshold: 50\n---\n",
+    );
+    await Bun.write(
       join(typesDir, "bad-threshold-range.md"),
       "---\nname: bad-threshold-range\nautothreshold: 50,150\n---\n",
     );
@@ -2093,6 +2097,8 @@ describe("autoprompt and autothreshold frontmatter", () => {
     const errors = await validateAllAgentTypes();
     expect(errors.some((e) => e.startsWith("good.md:"))).toBe(false);
     expect(errors.some((e) => e.includes("bad-prompt.md: autoprompt must be a string"))).toBe(true);
+    expect(errors.some((e) => e.includes("bad-block-prompt.md: autoprompt must be a single-line string"))).toBe(true);
+    expect((await loadAgentType("bad-block-prompt")).autoprompt).toBeUndefined();
     expect(errors.some((e) => e.includes("bad-threshold-range.md:") && e.includes("between 0 and 100"))).toBe(true);
     expect(errors.some((e) => e.includes("bad-threshold-text.md:") && e.includes("between 0 and 100"))).toBe(true);
   });

@@ -1,26 +1,32 @@
 /**
  * Per-agent Claude context-remaining record written by `ib hooks statusline`
  * (`src/hooks/statusline.ts`) and read by the autoprompt monitor
- * (`src/autoprompt.ts`).
+ * (`src/autoprompt.ts` / `src/coordinator.ts`).
  *
  * Mirrors `src/claude-rate-limits.ts`: each Claude session writes
  * `claude-context.json` into its queue directory (or coordinator home for
  * `@system`), skipping unchanged writes, and `archiveAgent` removes it before
  * `deleteAgentOutbox` removes the folder.
+ *
+ * Intentionally has zero local imports so both `hooks/statusline.ts` and
+ * `coordinator.ts` can import it with no circular dependencies.
  */
 
 import { join } from "path";
 import { mkdir, readdir, rename, unlink } from "fs/promises";
 import { randomUUID } from "crypto";
-import { unlinkQueueFile } from "./outbox";
 
 /** Filename in each agent's queue directory (or coordinator home for @system). */
 export const CLAUDE_CONTEXT_FILE = "claude-context.json";
 
 /** Parsed Claude statusline context reading persisted to disk. */
 export interface ClaudeContextRecord {
-  /** Remaining context window percentage, integer 0-100. */
-  remainingPct: number;
+  /**
+   * Remaining context window percentage (0-100, raw precision preserved for
+   * exact threshold comparisons), or `null` when a new session has started
+   * (e.g. after `/clear`) and has not reported a usage sample yet.
+   */
+  remainingPct: number | null;
   /** Unix epoch seconds when this record was written. */
   updatedAt: number;
   /** Claude session_id from the statusline payload, when available. */
@@ -38,8 +44,8 @@ function clampPct(value: number): number {
 }
 
 /**
- * Extract remaining context percentage (0-100 integer) and optional session_id
- * from a parsed Claude Code statusLine stdin JSON payload.
+ * Extract remaining context percentage (0-100, unrounded) and optional
+ * `session_id` from a parsed Claude Code statusLine stdin JSON payload.
  */
 export function parseStatuslineContextRemaining(input: unknown): ParsedStatuslineContext {
   const obj = input as {
@@ -69,14 +75,14 @@ export function parseStatuslineContextRemaining(input: unknown): ParsedStatuslin
 
   if (typeof cw.remaining_percentage === "number" && Number.isFinite(cw.remaining_percentage)) {
     return {
-      remainingPct: Math.round(clampPct(cw.remaining_percentage)),
+      remainingPct: clampPct(cw.remaining_percentage),
       ...(sessionId ? { sessionId } : {}),
     };
   }
 
   if (typeof cw.used_percentage === "number" && Number.isFinite(cw.used_percentage)) {
     return {
-      remainingPct: Math.round(clampPct(100 - cw.used_percentage)),
+      remainingPct: clampPct(100 - cw.used_percentage),
       ...(sessionId ? { sessionId } : {}),
     };
   }
@@ -106,7 +112,7 @@ export function parseStatuslineContextRemaining(input: unknown): ParsedStatuslin
     if (hasNumeric) {
       const remaining = 100 - (total * 100) / cw.context_window_size;
       return {
-        remainingPct: Math.round(clampPct(remaining)),
+        remainingPct: clampPct(remaining),
         ...(sessionId ? { sessionId } : {}),
       };
     }
@@ -115,27 +121,27 @@ export function parseStatuslineContextRemaining(input: unknown): ParsedStatuslin
   return { remainingPct: null, ...(sessionId ? { sessionId } : {}) };
 }
 
-async function readClaudeContextRecord(path: string): Promise<ClaudeContextRecord | null> {
+async function readClaudeContextFile(path: string): Promise<ClaudeContextRecord | null> {
   try {
     const raw = (await Bun.file(path).json()) as {
       remainingPct?: unknown;
       updatedAt?: unknown;
       sessionId?: unknown;
     };
-    if (
-      typeof raw?.remainingPct !== "number" ||
-      !Number.isFinite(raw.remainingPct) ||
-      raw.remainingPct < 0 ||
-      raw.remainingPct > 100
-    ) {
-      return null;
-    }
+    const pct = raw?.remainingPct;
+    const validPct =
+      pct === null ||
+      (typeof pct === "number" && Number.isFinite(pct) && pct >= 0 && pct <= 100);
+    if (!validPct) return null;
     if (typeof raw?.updatedAt !== "number" || !Number.isFinite(raw.updatedAt)) {
       return null;
     }
     const sessionId = typeof raw.sessionId === "string" && raw.sessionId !== "" ? raw.sessionId : undefined;
+    // A null remainingPct is only meaningful when paired with a sessionId
+    // (marking a new cleared session before its first reading).
+    if (pct === null && !sessionId) return null;
     return {
-      remainingPct: Math.round(raw.remainingPct),
+      remainingPct: pct as number | null,
       updatedAt: raw.updatedAt,
       ...(sessionId ? { sessionId } : {}),
     };
@@ -146,9 +152,12 @@ async function readClaudeContextRecord(path: string): Promise<ClaudeContextRecor
 
 /**
  * Persist a Claude Code statusLine context reading into the agent's queue
- * directory (or coordinator home for `@system`). Skips redundant writes when
- * the reading is unchanged; clears a stale record when `session_id` changes
- * (e.g. after `/clear`) and no new reading is available yet.
+ * directory (or coordinator home for `@system`).
+ *
+ * - Skips redundant writes when both `remainingPct` and `sessionId` are unchanged.
+ * - When `session_id` changes (e.g. after `/clear`) and `remainingPct` is still
+ *   `null`, records `{ remainingPct: null, sessionId, updatedAt }` so the
+ *   watchdog/coordinator observes the new session and resets fired thresholds.
  */
 export async function recordClaudeContextRemaining(
   dir: string,
@@ -156,16 +165,32 @@ export async function recordClaudeContextRemaining(
   now: number = Date.now(),
 ): Promise<void> {
   const path = join(dir, CLAUDE_CONTEXT_FILE);
-  const previous = await readClaudeContextRecord(path);
+  const previous = await readClaudeContextFile(path);
 
   if (update.remainingPct === null) {
-    if (previous && update.sessionId && previous.sessionId && previous.sessionId !== update.sessionId) {
-      await unlink(path).catch(() => {});
+    // Only write a null-percentage marker when a confirmed session change
+    // occurred (e.g. /clear), so readers can reset fired thresholds for the
+    // new conversation before its first reading arrives.
+    if (!previous || !update.sessionId || !previous.sessionId || previous.sessionId === update.sessionId) {
+      return;
+    }
+    const record: ClaudeContextRecord = {
+      remainingPct: null,
+      updatedAt: Math.floor(now / 1000),
+      sessionId: update.sessionId,
+    };
+    await mkdir(dir, { recursive: true });
+    const tmpPath = `${path}.tmp.${process.pid}.${randomUUID()}`;
+    try {
+      await Bun.write(tmpPath, JSON.stringify(record));
+      await rename(tmpPath, path);
+    } finally {
+      await unlink(tmpPath).catch(() => {});
     }
     return;
   }
 
-  const remainingPct = Math.round(clampPct(update.remainingPct));
+  const remainingPct = clampPct(update.remainingPct);
   if (
     previous &&
     previous.remainingPct === remainingPct &&
@@ -190,11 +215,21 @@ export async function recordClaudeContextRemaining(
 }
 
 /**
+ * Read the full last recorded Claude context record (including `sessionId` and
+ * possibly `remainingPct: null` after `/clear`) from a queue directory or
+ * coordinator home. Returns `null` when missing or malformed.
+ */
+export async function readClaudeContextRecord(dir: string): Promise<ClaudeContextRecord | null> {
+  return readClaudeContextFile(join(dir, CLAUDE_CONTEXT_FILE));
+}
+
+/**
  * Read the last recorded Claude remaining context percentage from a queue
- * directory (or coordinator home). Returns null when missing or malformed.
+ * directory (or coordinator home). Returns `null` when missing, malformed, or
+ * awaiting the first reading of a new cleared session.
  */
 export async function readClaudeContextRemaining(dir: string): Promise<number | null> {
-  const record = await readClaudeContextRecord(join(dir, CLAUDE_CONTEXT_FILE));
+  const record = await readClaudeContextFile(join(dir, CLAUDE_CONTEXT_FILE));
   return record ? record.remainingPct : null;
 }
 
@@ -215,7 +250,14 @@ export async function deleteClaudeContext(dir: string): Promise<string[]> {
   }
   for (const entry of entries) {
     if (entry === CLAUDE_CONTEXT_FILE || entry.startsWith(`${CLAUDE_CONTEXT_FILE}.tmp.`)) {
-      await unlinkQueueFile(join(dir, entry), warnings);
+      const target = join(dir, entry);
+      try {
+        await unlink(target);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+          warnings.push(`Warning: could not remove ${target}: ${(err as Error).message}`);
+        }
+      }
     }
   }
   return warnings;

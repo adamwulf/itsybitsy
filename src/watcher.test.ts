@@ -5,6 +5,17 @@ import { tmpdir } from "os";
 import type { Agent, FlatEntry, PendingQuestion, ReadAgentsResult } from "./agents";
 import { makeAgent as _makeAgent, makeFlatAgent, waitFor } from "./test-utils";
 import type { RepoEntry } from "./registry";
+import { autopromptConfigResolverCtx } from "./autoprompt-core";
+import { coordinatorAutopromptSendCtx } from "./coordinator";
+
+beforeEach(() => {
+  autopromptConfigResolverCtx.set(async () => null);
+  coordinatorAutopromptSendCtx.set(async () => ({ ok: true, stderr: "" }));
+});
+afterEach(() => {
+  autopromptConfigResolverCtx.reset();
+  coordinatorAutopromptSendCtx.reset();
+});
 
 // --- Inject fake ./agents functions via the watcher's agentsCtx ---
 // AgentWatcher consumes readAllAgents/detectAgentStates/buildAgentTree/

@@ -247,7 +247,7 @@ export function buildSystemCoordinatorAgent(
  */
 export async function sendToSystemCoordinator(
   message: string,
-  opts?: { fromAgent?: string; cwd?: string; queueGuard?: import("./outbox").LocalQueueGuard; watchdogNotice?: import("./outbox").WatchdogNotice; peerSend?: PeerEnqueueOptions; noPassthrough?: boolean; raw?: boolean },
+  opts?: { fromAgent?: string; cwd?: string; queueGuard?: import("./outbox").LocalQueueGuard; watchdogNotice?: import("./outbox").WatchdogNotice; autoprompt?: import("./outbox").AutopromptNotice; peerSend?: PeerEnqueueOptions; noPassthrough?: boolean; raw?: boolean },
   probeOptions?: import("./peers/send-frame").FileBodyOptions,
 ): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
   const { IB_COORDINATOR_SESSION } = await import("./coordinator");

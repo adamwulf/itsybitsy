@@ -93,6 +93,13 @@ export interface WatchdogNotice {
   managerSession?: string;
 }
 
+export interface AutopromptNotice {
+  /** Claude session_id when the autoprompt was queued, so a later /clear discards it before delivery. */
+  sessionId?: string;
+  /** Lowest crossed threshold; if remaining context has risen above it before delivery, discard it. */
+  threshold?: number;
+}
+
 /**
  * One queued message awaiting delivery to an agent's tmux session.
  *
@@ -114,6 +121,8 @@ export interface OutboxMessage {
   /** Resolved sender: real agent id, `@`-sentinel, or "" for the human user. */
   fromAgent: string;
   watchdogNotice?: WatchdogNotice;
+  /** Delivery-time metadata for context-threshold autoprompts so stale prompts are discarded if the agent finished, compacted, or cleared. */
+  autoprompt?: AutopromptNotice;
   /** Qualified peer labels can start with @, too. Retain their wire kind for the drainer. */
   peerSender?: "agent" | "system";
   /** Mirrors the historical `opts.raw` — suppresses the `[sent by ...]` prefix. */
@@ -207,6 +216,9 @@ export async function enqueueOutbox(
         !!m.watchdogNotice === !!msg.watchdogNotice &&
         m.watchdogNotice?.geminiSession === msg.watchdogNotice?.geminiSession &&
         m.watchdogNotice?.managerSession === msg.watchdogNotice?.managerSession &&
+        !!m.autoprompt === !!msg.autoprompt &&
+        m.autoprompt?.sessionId === msg.autoprompt?.sessionId &&
+        m.autoprompt?.threshold === msg.autoprompt?.threshold &&
         m.message === msg.message &&
         m.raw === msg.raw &&
         m.team === msg.team &&
@@ -220,6 +232,7 @@ export async function enqueueOutbox(
       fromAgent: msg.fromAgent,
       peerSender: msg.peerSender,
       watchdogNotice: msg.watchdogNotice,
+      autoprompt: msg.autoprompt,
       raw: msg.raw,
       enqueuedAtMs: msg.enqueuedAtMs ?? Date.now(),
       team: msg.team,
@@ -277,6 +290,14 @@ function parseQueue(content: string) {
             ? {
               geminiSession: typeof obj.watchdogNotice.geminiSession === "string" ? obj.watchdogNotice.geminiSession : undefined,
               managerSession: typeof obj.watchdogNotice.managerSession === "string" ? obj.watchdogNotice.managerSession : undefined,
+            }
+            : undefined,
+          autoprompt: obj.autoprompt && typeof obj.autoprompt === "object"
+            ? {
+              sessionId: typeof obj.autoprompt.sessionId === "string" ? obj.autoprompt.sessionId : undefined,
+              threshold: typeof obj.autoprompt.threshold === "number" && Number.isFinite(obj.autoprompt.threshold)
+                ? obj.autoprompt.threshold
+                : undefined,
             }
             : undefined,
           peerSender: obj.peerSender === "system" || obj.peerSender === "agent" ? obj.peerSender : undefined,

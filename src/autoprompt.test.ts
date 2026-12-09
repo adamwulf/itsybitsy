@@ -4,8 +4,12 @@ import { join } from "path";
 import { tmpdir } from "os";
 import type { Agent } from "./agents";
 import * as runtimeNames from "./runtime-names";
+import { enqueueOutbox, readOutbox } from "./outbox";
+import { drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
+import { WATCHDOG_SENTINEL } from "./watchdog";
 import {
   CLAUDE_CONTEXT_FILE,
+  COORDINATOR_AUTOPROMPT_FILE,
   autopromptConfigResolverCtx,
   autopromptContextReaderCtx,
   autopromptSenderCtx,
@@ -13,11 +17,13 @@ import {
   checkSystemCoordinatorAutoprompt,
   createAutopromptState,
   deleteClaudeContext,
+  deleteCoordinatorAutopromptState,
   evaluateAutopromptThresholds,
   getAgentContextRemaining,
   parseAutoThresholds,
   parseCodexContextRemaining,
   parseStatuslineContextRemaining,
+  readClaudeContextRecord,
   readClaudeContextRemaining,
   recordClaudeContextRemaining,
   renderAutoprompt,
@@ -114,20 +120,20 @@ describe("parseStatuslineContextRemaining & claude-context.json persistence", ()
     rmSync(tempDir, { recursive: true, force: true });
   });
 
-  test("prefers remaining_percentage, falls back to used_percentage and current_usage", () => {
+  test("preserves exact precision from remaining_percentage, used_percentage, and current_usage", () => {
     expect(
       parseStatuslineContextRemaining({
         session_id: "s1",
-        context_window: { remaining_percentage: 48.4, used_percentage: 51.6 },
+        context_window: { remaining_percentage: 50.4, used_percentage: 49.6 },
       }),
-    ).toEqual({ remainingPct: 48, sessionId: "s1" });
+    ).toEqual({ remainingPct: 50.4, sessionId: "s1" });
 
     expect(
       parseStatuslineContextRemaining({
         session_id: "s2",
-        context_window: { used_percentage: 70 },
+        context_window: { used_percentage: 69.5 },
       }),
-    ).toEqual({ remainingPct: 30, sessionId: "s2" });
+    ).toEqual({ remainingPct: 30.5, sessionId: "s2" });
 
     expect(
       parseStatuslineContextRemaining({
@@ -150,16 +156,14 @@ describe("parseStatuslineContextRemaining & claude-context.json persistence", ()
     expect(parseStatuslineContextRemaining(null)).toEqual({ remainingPct: null });
   });
 
-  test("records, skips unchanged writes, clears on session change with null reading, and deletes cleanly", async () => {
-    await recordClaudeContextRemaining(tempDir, { remainingPct: 52, sessionId: "s1" }, 1_000_000);
-    expect(await readClaudeContextRemaining(tempDir)).toBe(52);
-    const first = await Bun.file(join(tempDir, CLAUDE_CONTEXT_FILE)).json();
-    expect(first).toEqual({ remainingPct: 52, updatedAt: 1000, sessionId: "s1" });
+  test("records, skips unchanged writes, records cleared session_id marker, and deletes cleanly", async () => {
+    await recordClaudeContextRemaining(tempDir, { remainingPct: 52.4, sessionId: "s1" }, 1_000_000);
+    expect(await readClaudeContextRemaining(tempDir)).toBe(52.4);
+    expect(await readClaudeContextRecord(tempDir)).toEqual({ remainingPct: 52.4, updatedAt: 1000, sessionId: "s1" });
 
     // Unchanged reading does not rewrite updatedAt
-    await recordClaudeContextRemaining(tempDir, { remainingPct: 52, sessionId: "s1" }, 2_000_000);
-    const second = await Bun.file(join(tempDir, CLAUDE_CONTEXT_FILE)).json();
-    expect(second.updatedAt).toBe(1000);
+    await recordClaudeContextRemaining(tempDir, { remainingPct: 52.4, sessionId: "s1" }, 2_000_000);
+    expect((await readClaudeContextRecord(tempDir))?.updatedAt).toBe(1000);
 
     // Changed reading updates file
     await recordClaudeContextRemaining(tempDir, { remainingPct: 48, sessionId: "s1" }, 3_000_000);
@@ -169,27 +173,34 @@ describe("parseStatuslineContextRemaining & claude-context.json persistence", ()
     await recordClaudeContextRemaining(tempDir, { remainingPct: null, sessionId: "s1" }, 4_000_000);
     expect(await readClaudeContextRemaining(tempDir)).toBe(48);
 
-    // Null reading for NEW session (e.g. after /clear) deletes stale record
+    // Null reading for NEW session (e.g. after /clear) records null + new sessionId so readers reset fired state
     await recordClaudeContextRemaining(tempDir, { remainingPct: null, sessionId: "s2" }, 5_000_000);
     expect(await readClaudeContextRemaining(tempDir)).toBeNull();
+    expect(await readClaudeContextRecord(tempDir)).toEqual({ remainingPct: null, updatedAt: 5000, sessionId: "s2" });
 
     // deleteClaudeContext removes both the record and leftover temp files
     await recordClaudeContextRemaining(tempDir, { remainingPct: 20, sessionId: "s2" }, 6_000_000);
     await Bun.write(join(tempDir, `${CLAUDE_CONTEXT_FILE}.tmp.999`), "partial");
     const warnings = await deleteClaudeContext(tempDir);
     expect(warnings).toEqual([]);
-    expect(await readClaudeContextRemaining(tempDir)).toBeNull();
+    expect(await readClaudeContextRecord(tempDir)).toBeNull();
     expect(await Bun.file(join(tempDir, `${CLAUDE_CONTEXT_FILE}.tmp.999`)).exists()).toBe(false);
   });
 });
 
 describe("parseCodexContextRemaining", () => {
-  test("parses standard Codex footer, LM Studio footer, and queued composer footer", () => {
+  test("parses standard Codex footer, v0.174 two-line footer, LM Studio footer, and queued composer footer", () => {
     expect(
       parseCodexContextRemaining(
         "• Working (12s • esc to interrupt)\n\n› Ask Codex\n\n  GPT-6.2-Astra high · Context 93% left · weekly 0% left   ⚠ 3 warnings\n",
       ),
     ).toBe(93);
+
+    expect(
+      parseCodexContextRemaining(
+        "› Ask Codex to do anything\n  GPT-6.2-Sol high · Context 76% left · weekly 0% left\n  ← for agents · ? for shortcuts\n",
+      ),
+    ).toBe(76);
 
     expect(
       parseCodexContextRemaining(
@@ -199,38 +210,57 @@ describe("parseCodexContextRemaining", () => {
 
     expect(
       parseCodexContextRemaining(
-        "• Running\n  \x1b[2mtab to queue message      29% context left\x1b[0m\n",
+        "• Running\n›\n  \x1b[2mtab to queue message      29% context left\x1b[0m\n",
       ),
     ).toBe(29);
   });
 
-  test("ignores transcript mentions above the bottom footer", () => {
+  test("ignores draft/transcript lines that resemble footers above the real footer or prompt", () => {
+    // Footer-like draft immediately above a real footer lacking a context gauge
     expect(
       parseCodexContextRemaining(
-        "You have Context 10% left in this quote\nline 2\nline 3\nline 4\n›\n  gpt-6-astra high · ~/worktree\n",
+        "› Show the footer\n  GPT-6.2-Astra high · Context 12% left\n  GPT-6.2-Astra high · weekly 80% left\n",
       ),
     ).toBeNull();
+
+    // Transcript line containing · Context N% left above the prompt
+    expect(
+      parseCodexContextRemaining("• Summarize when there is  ·  Context 12% left\n›\n"),
+    ).toBeNull();
+
+    // Random text ending in N% context left without "tab to queue message"
+    expect(
+      parseCodexContextRemaining("Some output line      12% context left\n"),
+    ).toBeNull();
+
     expect(parseCodexContextRemaining("")).toBeNull();
   });
 });
 
 describe("evaluateAutopromptThresholds", () => {
+  test("compares exact unrounded percentages (does not fire 50% at 50.4% or 0% at 0.4%)", () => {
+    expect(evaluateAutopromptThresholds(50.4, [50], new Set()).newlyCrossed).toEqual([]);
+    expect(evaluateAutopromptThresholds(0.4, [0], new Set()).newlyCrossed).toEqual([]);
+    // Recovery to 50.4% re-arms 50%
+    expect(evaluateAutopromptThresholds(50.4, [50], new Set([50])).nextFired.has(50)).toBe(false);
+    // Fractional threshold 50.5 fires at 50.4 and not at 50.6
+    expect(evaluateAutopromptThresholds(50.6, [50.5], new Set()).newlyCrossed).toEqual([]);
+    expect(evaluateAutopromptThresholds(50.4, [50.5], new Set()).newlyCrossed).toEqual([50.5]);
+  });
+
   test("fires each threshold once on crossing, handles multi-threshold jump, and re-arms on compaction", () => {
     const thresholds = [50, 30, 20, 10];
     let fired = new Set<number>();
 
-    // Above all thresholds
     let res = evaluateAutopromptThresholds(75, thresholds, fired);
     expect(res.newlyCrossed).toEqual([]);
     expect(res.changed).toBe(false);
 
-    // Cross 50
     res = evaluateAutopromptThresholds(50, thresholds, fired);
     expect(res.newlyCrossed).toEqual([50]);
     expect(res.changed).toBe(true);
     fired = res.nextFired;
 
-    // Stay below 50, above 30
     res = evaluateAutopromptThresholds(42, thresholds, fired);
     expect(res.newlyCrossed).toEqual([]);
     expect(res.changed).toBe(false);
@@ -241,7 +271,6 @@ describe("evaluateAutopromptThresholds", () => {
     expect(res.changed).toBe(true);
     fired = res.nextFired;
 
-    // Still at 15 — neither 30 nor 20 re-fires
     res = evaluateAutopromptThresholds(15, thresholds, fired);
     expect(res.newlyCrossed).toEqual([]);
     expect(res.changed).toBe(false);
@@ -325,7 +354,7 @@ describe("resolveAutopromptConfig", () => {
   });
 });
 
-describe("checkAndAutoprompt & checkSystemCoordinatorAutoprompt", () => {
+describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox delivery gating", () => {
   let tempRepo: string;
   let origHome: string | undefined;
   let fakeHome: string;
@@ -341,75 +370,72 @@ describe("checkAndAutoprompt & checkSystemCoordinatorAutoprompt", () => {
     autopromptConfigResolverCtx.reset();
     autopromptContextReaderCtx.reset();
     autopromptSenderCtx.reset();
+    resetSendSpawnRunner();
     if (origHome === undefined) delete process.env.HOME;
     else process.env.HOME = origHome;
     rmSync(tempRepo, { recursive: true, force: true });
     rmSync(fakeHome, { recursive: true, force: true });
   });
 
-  test("sends rendered prompt on threshold crossing, logs audit line, persists fired thresholds, and retries on failure", async () => {
+  test("sends rendered prompt on threshold crossing, logs audit line, retries dropped persistence without resending, and resets on /clear session change", async () => {
     const agentDir = runtimeNames.agentDir(tempRepo, "agent-ap");
     mkdirSync(agentDir, { recursive: true });
     const agent = makeAgent({ id: "agent-ap", repoPath: tempRepo, state: "running" });
 
     autopromptConfigResolverCtx.set(async () => ({
       prompt: "This is the text of the autoprompt, you have {CONTEXT} percent context left.",
-      thresholds: [50, 30, 20, 10],
+      thresholds: [100, 50, 30, 20, 10],
     }));
 
-    let currentPct: number | null = 65;
-    autopromptContextReaderCtx.set(async () => currentPct);
+    let currentReading: { remainingPct: number | null; sessionId?: string } | null = {
+      remainingPct: 48.2,
+      sessionId: "s1",
+    };
+    autopromptContextReaderCtx.set(async () => currentReading);
 
     const sent: string[] = [];
-    let shouldFail = false;
     autopromptSenderCtx.set(async (_agent, msg) => {
-      if (shouldFail) return { ok: false, stderr: "delivery failed" };
       sent.push(msg);
       return { ok: true };
     });
 
-    const persisted: number[][] = [];
-    const persistFired = async (fired: number[]) => { persisted.push(fired); };
+    // Simulate a dropped transient lock write on the first persist attempt
+    let allowPersist = false;
+    const persisted: Array<{ fired: number[]; sessionId?: string }> = [];
+    const persistFired = async (fired: number[], sessionId: string | undefined) => {
+      if (!allowPersist) return false;
+      persisted.push({ fired, sessionId });
+      return true;
+    };
     const state = createAutopromptState();
 
-    // 65% — nothing sent
-    await checkAndAutoprompt(agent, state, { persistFired });
-    expect(sent).toEqual([]);
-    expect(persisted).toEqual([]);
-
-    // 48% with transient delivery failure — does NOT mark 50 fired
-    currentPct = 48;
-    shouldFail = true;
-    await checkAndAutoprompt(agent, state, { persistFired });
-    expect(sent).toEqual([]);
-    expect(state.firedThresholds.has(50)).toBe(false);
-
-    // Retry succeeds — sends once, marks 50 fired, persists, logs to agent.log
-    shouldFail = false;
+    // Crosses 100 and 50 at 48.2%; persistence fails -> persistDirty stays true
     await checkAndAutoprompt(agent, state, { persistFired });
     expect(sent).toEqual(["This is the text of the autoprompt, you have 48 percent context left."]);
-    expect(persisted).toEqual([[50]]);
-    const logContent = await Bun.file(join(agentDir, "agent.log")).text();
-    expect(logContent).toContain("[autoprompt] sent prompt: remaining=48% crossed=50");
+    expect(persisted).toEqual([]);
+    expect(state.persistDirty).toBe(true);
 
-    // Second tick at 48% — no duplicate send
+    // Next tick at same reading: persistence now succeeds without sending again!
+    allowPersist = true;
     await checkAndAutoprompt(agent, state, { persistFired });
     expect(sent).toHaveLength(1);
+    expect(persisted).toEqual([{ fired: [100, 50], sessionId: "s1" }]);
+    expect(state.persistDirty).toBe(false);
 
-    // Crosses 30 and 20 in one jump at 19% — sends ONE prompt with 19
-    currentPct = 19;
+    // /clear happens: new sessionId "s2" with remainingPct: null resets firedThresholds!
+    currentReading = { remainingPct: null, sessionId: "s2" };
+    await checkAndAutoprompt(agent, state, { persistFired });
+    expect(state.firedThresholds.size).toBe(0);
+    expect(state.sessionId).toBe("s2");
+    expect(persisted[persisted.length - 1]).toEqual({ fired: [], sessionId: "s2" });
+
+    // First reading of new session "s2" is 100% -> 100% threshold fires again cleanly!
+    currentReading = { remainingPct: 100, sessionId: "s2" };
     await checkAndAutoprompt(agent, state, { persistFired });
     expect(sent).toEqual([
       "This is the text of the autoprompt, you have 48 percent context left.",
-      "This is the text of the autoprompt, you have 19 percent context left.",
+      "This is the text of the autoprompt, you have 100 percent context left.",
     ]);
-    expect(persisted[persisted.length - 1]).toEqual([50, 30, 20]);
-
-    // Compaction to 85% — persists cleared fired set without sending
-    currentPct = 85;
-    await checkAndAutoprompt(agent, state, { persistFired });
-    expect(sent).toHaveLength(2);
-    expect(persisted[persisted.length - 1]).toEqual([]);
   });
 
   test("does not fire when agent is complete, stopped, compacting, or rate_limited", async () => {
@@ -417,7 +443,7 @@ describe("checkAndAutoprompt & checkSystemCoordinatorAutoprompt", () => {
       prompt: "Context {CONTEXT}%",
       thresholds: [50],
     }));
-    autopromptContextReaderCtx.set(async () => 20);
+    autopromptContextReaderCtx.set(async () => ({ remainingPct: 20, sessionId: "s1" }));
     const sent: string[] = [];
     autopromptSenderCtx.set(async (_a, msg) => { sent.push(msg); return { ok: true }; });
 
@@ -428,40 +454,124 @@ describe("checkAndAutoprompt & checkSystemCoordinatorAutoprompt", () => {
     expect(sent).toEqual([]);
   });
 
-  test("getAgentContextRemaining reads Claude statusline file and Codex tmux footer", async () => {
+  test("drainOutbox discards queued autoprompt if agent completed, compacted, or cleared before delivery", async () => {
+    const agentDir = runtimeNames.agentDir(tempRepo, "agent-gate");
+    mkdirSync(agentDir, { recursive: true });
+    const queueDir = join(fakeHome, ".itsybitsy", "agents", "agent-gate");
+    mkdirSync(queueDir, { recursive: true });
+
+    const tmuxCalls: string[][] = [];
+    setSendSpawnRunner((cmd) => {
+      tmuxCalls.push(cmd);
+      return {
+        stdout: new ReadableStream({ start(c) { c.close(); } }),
+        stderr: new ReadableStream({ start(c) { c.close(); } }),
+        exited: Promise.resolve(0),
+      };
+    });
+
+    const agent = makeAgent({
+      id: "agent-gate",
+      repoPath: tempRepo,
+      state: "running",
+      meta: { id: "agent-gate", tmux_session: "tmux-gate", model: "claude:opus" },
+    });
+
+    // Case 1: agent signed off (meta.json state = "complete") before drain
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ ...agent.meta, state: "complete" }));
+    await enqueueOutbox(queueDir, {
+      message: "You have 48 percent context left.",
+      fromAgent: WATCHDOG_SENTINEL,
+      raw: false,
+      autoprompt: { sessionId: "s1", threshold: 50 },
+    });
+    await drainOutbox(agent, queueDir);
+    expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
+    expect(await readOutbox(queueDir)).toEqual([]);
+
+    // Case 2: agent is still running, but compacted above threshold (80% > 50%) before drain
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ ...agent.meta, state: "running" }));
+    await recordClaudeContextRemaining(queueDir, { remainingPct: 80, sessionId: "s1" });
+    await enqueueOutbox(queueDir, {
+      message: "You have 48 percent context left.",
+      fromAgent: WATCHDOG_SENTINEL,
+      raw: false,
+      autoprompt: { sessionId: "s1", threshold: 50 },
+    });
+    await drainOutbox(agent, queueDir);
+    expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
+    expect(await readOutbox(queueDir)).toEqual([]);
+
+    // Case 3: agent cleared (sessionId changed to "s2") before drain
+    await recordClaudeContextRemaining(queueDir, { remainingPct: null, sessionId: "s2" });
+    await enqueueOutbox(queueDir, {
+      message: "You have 48 percent context left.",
+      fromAgent: WATCHDOG_SENTINEL,
+      raw: false,
+      autoprompt: { sessionId: "s1", threshold: 50 },
+    });
+    await drainOutbox(agent, queueDir);
+    expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
+    expect(await readOutbox(queueDir)).toEqual([]);
+  });
+
+  test("getAgentContextRemaining reads Claude statusline record with sessionId and Codex tmux footer", async () => {
     const claudeAgent = makeAgent({ id: "agent-c", meta: { id: "agent-c", model: "claude:opus" } });
     const queueDir = join(fakeHome, ".itsybitsy", "agents", "agent-c");
-    await recordClaudeContextRemaining(queueDir, { remainingPct: 37, sessionId: "s1" });
-    expect(await getAgentContextRemaining(claudeAgent)).toBe(37);
+    await recordClaudeContextRemaining(queueDir, { remainingPct: 37.5, sessionId: "s1" });
+    expect(await getAgentContextRemaining(claudeAgent)).toEqual({ remainingPct: 37.5, sessionId: "s1" });
 
     const codexAgent = makeAgent({ id: "agent-x", meta: { id: "agent-x", model: "codex:gpt-5.1-codex" } });
     expect(
       await getAgentContextRemaining(codexAgent, "›\n  GPT-6.2-Astra high · Context 28% left · weekly 40% left\n"),
-    ).toBe(28);
+    ).toEqual({ remainingPct: 28 });
   });
 
-  test("checkSystemCoordinatorAutoprompt sends when coordinator crosses threshold", async () => {
+  test("checkSystemCoordinatorAutoprompt persists durable state across dashboards and resets on session change", async () => {
     const coordHome = join(fakeHome, ".itsybitsy");
     await recordClaudeContextRemaining(coordHome, { remainingPct: 29, sessionId: "sys-1" });
     autopromptConfigResolverCtx.set(async () => ({
       prompt: "System coordinator has {CONTEXT}% left",
       thresholds: [50, 30, 10],
     }));
-    const sent: string[] = [];
-    const apState = createAutopromptState();
+    const sent: Array<{ msg: string; meta?: { sessionId?: string; threshold?: number } }> = [];
 
-    await checkSystemCoordinatorAutoprompt("running", null, apState, {
+    // First dashboard poll fires 50 & 30 and persists to coordinator-autoprompt.json
+    await checkSystemCoordinatorAutoprompt("running", {
       coordinatorHome: coordHome,
-      send: async (msg) => { sent.push(msg); return { ok: true }; },
+      send: async (msg, meta) => { sent.push({ msg, meta }); return { ok: true }; },
     });
-    expect(sent).toEqual(["System coordinator has 29% left"]);
-    expect(Array.from(apState.firedThresholds).sort((a, b) => b - a)).toEqual([50, 30]);
+    expect(sent).toEqual([{ msg: "System coordinator has 29% left", meta: { sessionId: "sys-1", threshold: 30 } }]);
+    const persisted = await Bun.file(join(coordHome, COORDINATOR_AUTOPROMPT_FILE)).json();
+    expect(persisted).toEqual({ firedThresholds: [50, 30], sessionId: "sys-1" });
 
-    // Stopped/compacting does nothing
-    await checkSystemCoordinatorAutoprompt("compacting", null, apState, {
+    // Second dashboard / restarted ib watch with SAME sessionId does NOT re-send
+    await checkSystemCoordinatorAutoprompt("running", {
       coordinatorHome: coordHome,
-      send: async (msg) => { sent.push(msg); return { ok: true }; },
+      send: async (msg, meta) => { sent.push({ msg, meta }); return { ok: true }; },
     });
     expect(sent).toHaveLength(1);
+
+    // /clear changes sessionId to sys-2 -> resets durable state and fires again when sys-2 crosses 50
+    await recordClaudeContextRemaining(coordHome, { remainingPct: null, sessionId: "sys-2" });
+    await checkSystemCoordinatorAutoprompt("running", {
+      coordinatorHome: coordHome,
+      send: async (msg, meta) => { sent.push({ msg, meta }); return { ok: true }; },
+    });
+    expect(await Bun.file(join(coordHome, COORDINATOR_AUTOPROMPT_FILE)).json()).toEqual({
+      firedThresholds: [],
+      sessionId: "sys-2",
+    });
+
+    await recordClaudeContextRemaining(coordHome, { remainingPct: 45, sessionId: "sys-2" });
+    await checkSystemCoordinatorAutoprompt("running", {
+      coordinatorHome: coordHome,
+      send: async (msg, meta) => { sent.push({ msg, meta }); return { ok: true }; },
+    });
+    expect(sent).toHaveLength(2);
+    expect(sent[1]).toEqual({ msg: "System coordinator has 45% left", meta: { sessionId: "sys-2", threshold: 50 } });
+
+    await deleteCoordinatorAutopromptState(coordHome);
+    expect(await Bun.file(join(coordHome, COORDINATOR_AUTOPROMPT_FILE)).exists()).toBe(false);
   });
 });

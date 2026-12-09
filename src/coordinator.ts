@@ -11,15 +11,16 @@ import { readFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync 
 import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
 import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureTmuxOutput, runCoordinatorCommand, spawnCtx as tmuxCaptureCtx } from "./tmux-poller";
-import { isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard } from "./agents";
-import { STARTUP_MARKERS } from "./parse-state";
+import { isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms } from "./agents";
+import { STARTUP_MARKERS, parseState } from "./parse-state";
 import { logToWatchLog, getWatchLogPath } from "./watch-log";
 import { InjectionContext, SpawnContext } from "./types";
 import { getTmuxWidthForAgent } from "./tui/widths";
 import { isValidSessionId, isValidModel, tmuxSessionTarget, shellQuote } from "./validation";
 import { parseModel } from "./agent-cli";
 import { ensureAgentTypesDir, loadAgentType, type AgentType } from "./agent-types";
-import { checkSystemCoordinatorAutoprompt, createAutopromptState, deleteClaudeContext } from "./autoprompt";
+import { checkSystemCoordinatorAutoprompt, deleteCoordinatorAutopromptState, type AutopromptDeliveryMeta } from "./autoprompt-core";
+import { deleteClaudeContext } from "./claude-context";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "./coordinator-type-names";
 import {
   buildHooksBlock,
@@ -209,8 +210,8 @@ async function scanCoordinatorTranscripts(): Promise<{ id: string; mtimeMs: numb
  * <= the marker and therefore filtered out on resume.
  */
 async function writeClearedMarker(): Promise<void> {
-  coordAutopromptState = createAutopromptState();
   await deleteClaudeContext(getCoordinatorHome()).catch(() => {});
+  await deleteCoordinatorAutopromptState(getCoordinatorHome()).catch(() => {});
   await sleepFn(1000);
   const entries = await scanCoordinatorTranscripts();
   const newestMtime = entries.reduce((max, e) => Math.max(max, e.mtimeMs), 0);
@@ -627,7 +628,7 @@ export async function autoAcceptCoordinatorPrompt(output: string): Promise<boole
 let coordPromptConditionLogged = false;
 let coordSafeguardConditionLogged = false;
 let coordApiErrorConditionLogged = false;
-let coordAutopromptState = createAutopromptState();
+let coordAutopromptInFlight: Promise<void> | null = null;
 
 /** Reset the edge-triggered pane-condition log flags. Exported for tests so each
  *  case starts from a known (re-armed) state. */
@@ -635,7 +636,34 @@ export function resetCoordinatorPollLogState(): void {
   coordPromptConditionLogged = false;
   coordSafeguardConditionLogged = false;
   coordApiErrorConditionLogged = false;
-  coordAutopromptState = createAutopromptState();
+}
+
+/** Await any in-flight asynchronous system-coordinator autoprompt check (for tests). */
+export async function flushCoordinatorAutoprompt(): Promise<void> {
+  if (coordAutopromptInFlight) {
+    await coordAutopromptInFlight;
+  }
+}
+
+/** Injectable sender for system-coordinator autoprompts (routes through the coordinator outbox). */
+export const coordinatorAutopromptSendCtx = new InjectionContext<
+  (message: string, meta?: AutopromptDeliveryMeta) => Promise<{ ok: boolean; stderr: string }>
+>(async (message, meta) => {
+  const { sendToSystemCoordinator } = await import("./index");
+  const { WATCHDOG_SENTINEL } = await import("./watchdog");
+  return sendToSystemCoordinator(message, {
+    fromAgent: WATCHDOG_SENTINEL,
+    autoprompt: meta ?? {},
+  });
+});
+
+function isCoordinatorReadyForAutoprompt(output: string): boolean {
+  if (isPermissionPrompt(output)) return false;
+  if (classifyClaudeStartupPrompt(output) !== null) return false;
+  if (isApiError(output, "claude") || isApiSafeguard(output) || isApiTerms(output)) return false;
+  const parsed = parseState(output);
+  if (parsed.state === "running" || parsed.state === "waiting") return true;
+  return STARTUP_MARKERS.some((m) => output.includes(m));
 }
 
 /**
@@ -1534,13 +1562,19 @@ export async function pollSystemCoordinator(): Promise<CoordinatorState> {
   }
   logCoordinatorPaneConditions(output);
   await autoAcceptCoordinatorPrompt(output);
-  if (state === "running") {
-    try {
-      await checkSystemCoordinatorAutoprompt(state, output, coordAutopromptState, {
-        coordinatorHome: getCoordinatorHome(),
-        send: (message) => bounceNoticeCtx.fn(message),
+  // Dispatch autoprompt off the refresh critical path so an inline outbox drain
+  // or lock wait never stalls the dashboard poll loop. Durable state + advisory
+  // lock in coordinatorHome coordinate restarts and concurrent dashboards.
+  if (state === "running" && !coordAutopromptInFlight && isCoordinatorReadyForAutoprompt(output)) {
+    const coordinatorHome = getCoordinatorHome();
+    coordAutopromptInFlight = checkSystemCoordinatorAutoprompt(state, {
+      coordinatorHome,
+      send: (message, meta) => coordinatorAutopromptSendCtx.fn(message, meta),
+    })
+      .then(() => {}, () => {})
+      .finally(() => {
+        coordAutopromptInFlight = null;
       });
-    } catch { /* skip */ }
   }
   return state;
 }

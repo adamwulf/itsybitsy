@@ -46,6 +46,8 @@ import {
   pollSystemCoordinator,
   classifyCoordinatorState,
   resetCoordinatorPollLogState,
+  flushCoordinatorAutoprompt,
+  coordinatorAutopromptSendCtx,
 } from "./coordinator";
 import { encodeClaudeProjectPath } from "./auto-compact";
 import { spawnCtx as tmuxSpawnCtx } from "./tmux-poller";
@@ -53,10 +55,16 @@ import { setWatchLogPath, resetWatchLogPath } from "./watch-log";
 import { STARTUP_MARKERS } from "./parse-state";
 import { setUserHome, resetUserHome } from "./home";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
-import { autopromptConfigResolverCtx, recordClaudeContextRemaining } from "./autoprompt";
+import { autopromptConfigResolverCtx, recordClaudeContextRemaining } from "./autoprompt-core";
 
-beforeEach(() => autopromptConfigResolverCtx.set(async () => null));
-afterEach(() => autopromptConfigResolverCtx.reset());
+beforeEach(() => {
+  autopromptConfigResolverCtx.set(async () => null);
+  coordinatorAutopromptSendCtx.set(async () => ({ ok: true, stderr: "" }));
+});
+afterEach(() => {
+  autopromptConfigResolverCtx.reset();
+  coordinatorAutopromptSendCtx.reset();
+});
 
 // The system-coordinator lifecycle tests drive real async work — git init /
 // settings writes through the injected spawn contexts, and the ready-poll loop
@@ -3656,53 +3664,74 @@ describe("pollSystemCoordinator autoprompt", () => {
   });
 
   afterEach(async () => {
+    await flushCoordinatorAutoprompt();
     tmuxSpawnCtx.reset();
-    bounceNoticeCtx.reset();
+    coordinatorAutopromptSendCtx.reset();
     resetCoordinatorHome();
     resetCoordinatorPollLogState();
     await rm(tempHome, { recursive: true, force: true });
   });
 
-  test("sends rendered autoprompt when @system crosses a threshold and resets when session stops", async () => {
+  test("gates on Claude readiness/errors, persists across restarts, and resets on session change", async () => {
     autopromptConfigResolverCtx.set(async () => ({
       prompt: "Coordinator has {CONTEXT} percent context left.",
       thresholds: [50, 20],
     }));
 
     const sent: string[] = [];
-    bounceNoticeCtx.set(async (msg) => {
+    coordinatorAutopromptSendCtx.set(async (msg) => {
       sent.push(msg);
       return { ok: true, stderr: "" };
     });
 
-    let alive = true;
+    const readyPane = await Bun.file("src/fixtures/claude-idle-shortcuts.txt").text();
+    let paneText: string | null = "bash-3.2$ ";
+
     tmuxSpawnCtx.set((() => ({
       stdout: new ReadableStream({
         start(c) {
-          c.enqueue(new TextEncoder().encode(alive ? "❯ ready\n" : ""));
+          c.enqueue(new TextEncoder().encode(paneText ?? ""));
           c.close();
         },
       }),
       stderr: new ReadableStream({ start(c) { c.close(); } }),
-      exited: Promise.resolve(alive ? 0 : 1),
+      exited: Promise.resolve(paneText === null ? 1 : 0),
     })) as any);
 
     await recordClaudeContextRemaining(tempHome, { remainingPct: 45, sessionId: "sys-1" });
+
+    // Startup shell (not ready) — must NOT send
     expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(sent).toEqual([]);
+
+    // API error visible — must NOT send
+    paneText = "  ⎿  API Error: 529 overloaded_error\n" + readyPane;
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(sent).toEqual([]);
+
+    // Ready Claude pane — sends once asynchronously
+    paneText = readyPane;
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
     expect(sent).toEqual(["Coordinator has 45 percent context left."]);
 
-    // Second poll at same context does not re-send
+    // Simulated ib watch restart / second dashboard on SAME sessionId — durable state prevents resend
+    resetCoordinatorPollLogState();
     expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
     expect(sent).toHaveLength(1);
 
-    // Session stops → resets fired thresholds
-    alive = false;
-    expect(await pollSystemCoordinator()).toBe("stopped");
+    // /clear starts new session sys-2 -> resets durable state and sends when sys-2 crosses 50
+    await recordClaudeContextRemaining(tempHome, { remainingPct: null, sessionId: "sys-2" });
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(sent).toHaveLength(1);
 
-    // New session crosses 50 again → sends again
-    alive = true;
     await recordClaudeContextRemaining(tempHome, { remainingPct: 48, sessionId: "sys-2" });
     expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
     expect(sent).toEqual([
       "Coordinator has 45 percent context left.",
       "Coordinator has 48 percent context left.",

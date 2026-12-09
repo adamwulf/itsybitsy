@@ -220,7 +220,7 @@ describe("hookStatusline", () => {
       sessionId: "sess-ctx-1",
     });
 
-    // Session change with null remaining_percentage (e.g. after /clear) removes stale record
+    // Session change with null remaining_percentage (e.g. after /clear) writes null + new sessionId so readers reset fired state
     const cleared = JSON.stringify({
       session_id: "sess-ctx-2",
       cwd: projectDir,
@@ -228,7 +228,11 @@ describe("hookStatusline", () => {
       context_window: { remaining_percentage: null },
     });
     await hookStatusline(cleared, "agent-a", NOW_MS + 1000);
-    expect(await Bun.file(agentCtxPath).exists()).toBe(false);
+    expect(await Bun.file(agentCtxPath).json()).toEqual({
+      remainingPct: null,
+      updatedAt: NOW_S + 1,
+      sessionId: "sess-ctx-2",
+    });
 
     // @system records into coordinator home
     await hookStatusline(contextOnly, "@system", NOW_MS);

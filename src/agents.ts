@@ -562,6 +562,9 @@ export interface TransientState {
   // current context window. Persisted so pause/resume or watchdog restart
   // does not re-send already-fired prompts.
   autoprompt_fired?: number[];
+  // Claude session_id associated with autoprompt_fired, so /clear (a new
+  // session_id) resets fired thresholds even across watchdog restarts.
+  autoprompt_session_id?: string | null;
 }
 
 /** Allowed values for AgentOperation.kind — used to validate on read. */
@@ -645,6 +648,11 @@ export async function readAgentTransient(agentDir: string, pinned = false, requi
             ),
           }
         : {}),
+      ...(typeof data.autoprompt_session_id === "string" && data.autoprompt_session_id !== ""
+        ? { autoprompt_session_id: data.autoprompt_session_id }
+        : data.autoprompt_session_id === null
+          ? { autoprompt_session_id: null }
+          : {}),
     };
   } catch (err) {
     if (requireValid && (err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
@@ -1223,7 +1231,7 @@ export async function updateAgentTransient(
   agentDir: string,
   fn: (cur: TransientState) => TransientState,
   lockBase?: string,
-): Promise<void> {
+): Promise<boolean> {
   const lock = await acquireAgentLifecycleLock(agentDir, undefined, lockBase);
   if (!lock) {
     // Dropping this write is not free: clearAgentOperation routes through
@@ -1237,10 +1245,10 @@ export async function updateAgentTransient(
       `[lifecycle] transient write dropped agent=${basename(agentDir)} ` +
       `reason=lifecycle lock unavailable`
     );
-    return;
+    return false;
   }
   try {
-    await updateAgentTransientUnlocked(agentDir, fn, lockBase !== undefined);
+    return await updateAgentTransientUnlocked(agentDir, fn, lockBase !== undefined);
   } finally {
     await lock.release();
   }

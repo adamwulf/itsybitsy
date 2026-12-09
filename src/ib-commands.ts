@@ -38,6 +38,7 @@ import {
   writeAgentState,
   isRecentlyCreated,
   isPidAliveCtx,
+  readAgentState,
   readAgentTransient,
   updateAgentTransient,
   claimAgentOperation,
@@ -61,7 +62,9 @@ import {
   type OutboxMessage,
   type OutboxLock,
   type WatchdogNotice,
+  type AutopromptNotice,
 } from "./outbox";
+import { readClaudeContextRecord } from "./claude-context";
 import { stageMessageAttachments, type StagedMessage } from "./message-attachments";
 import {
   logAgent,
@@ -4770,6 +4773,12 @@ export async function drainOutbox(
           if (queued.id === opts?.inlineNotice?.id) inlineResult = QUOTA_SUPPRESSED;
           continue;
         }
+        if (queued.autoprompt && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL
+            && !(await isAutopromptStillEligible(agent, dir, queued.autoprompt))) {
+          await rewriteOutboxRemoving(dir, new Set([queued.id]));
+          firstResult ??= { ok: true, exitCode: 0, stdout: "", stderr: "" };
+          continue;
+        }
         const result = await deliverMessage(agent, queued);
         if (queued.id === opts?.inlineNotice?.id) inlineResult = result;
         firstResult ??= result;
@@ -4849,6 +4858,33 @@ export async function hasLiveWatchdog(agentDir: string): Promise<boolean> {
  * inline-drain failure still reports success so a retry can't re-stage and
  * duplicate the already-queued message.
  */
+async function isAutopromptStillEligible(
+  agent: Agent,
+  queueDir: string,
+  notice: AutopromptNotice,
+): Promise<boolean> {
+  if (agent.id !== "@system") {
+    const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
+    const metaState = await readAgentState(agentDir);
+    if (metaState && metaState !== "running" && metaState !== "waiting") return false;
+    const transient = await readAgentTransient(agentDir);
+    if (
+      transient &&
+      (transient.tmux_compacting ||
+        transient.tmux_rate_limited ||
+        transient.tmux_api_error ||
+        transient.tmux_api_terms ||
+        transient.tmux_api_safeguard)
+    ) {
+      return false;
+    }
+  }
+  const rec = await readClaudeContextRecord(queueDir);
+  if (notice.sessionId && rec?.sessionId && rec.sessionId !== notice.sessionId) return false;
+  if (notice.threshold !== undefined && rec?.remainingPct != null && rec.remainingPct > notice.threshold) return false;
+  return true;
+}
+
 export async function sendMessage(
   agent: Agent,
   message: string,
@@ -4860,6 +4896,7 @@ export async function sendMessage(
     peerSend?: PeerEnqueueOptions;
     queueGuard?: import("./outbox").LocalQueueGuard;
     watchdogNotice?: WatchdogNotice;
+    autoprompt?: AutopromptNotice;
     team?: string;
     noPassthrough?: boolean;
     /**
@@ -4983,6 +5020,7 @@ export async function sendMessage(
       id: attemptId,
       message: outgoing, fromAgent: fromId, peerSender: opts?.peerSend?.senderKind, raw, team: opts?.team, noPassthrough,
       watchdogNotice: opts?.watchdogNotice,
+      autoprompt: opts?.autoprompt,
     }, reservedKey, opts?.peerSend?.signal ?? opts?.queueGuard?.signal, opts?.queueGuard);
     if (inlineLock) {
       return await drainOutbox(agent, queueDir, {
@@ -5021,7 +5059,7 @@ export async function sendMessage(
   // probe or the drain. Report success either way, keep the queued copy and the
   // staged files for the next drainer, and surface the underlying error as a
   // non-fatal stderr diagnostic.
-  if (attachmentSend || noPassthrough) {
+  if (attachmentSend || noPassthrough || opts?.autoprompt) {
     try {
       const result = await drainIfNeeded();
       return { ok: true, exitCode: 0, stdout, stderr: result.ok ? "" : result.stderr };

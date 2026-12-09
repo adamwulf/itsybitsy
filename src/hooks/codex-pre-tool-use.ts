@@ -362,7 +362,7 @@ export async function hookCodexPreToolUse(
       write(buildCodexAllowOutput(toolInput));
     } else {
       await logAgent(ctxResolved.agentDir, formatDenialLog(toolName, toolInput, decision.reason));
-      const reason = toolName === "request_user_input"
+      const reason = toolName === "request_user_input" || toolName === "request_user_input_async"
         ? `${decision.reason}. If you have an active manager, use \`ib send <manager> "question"\`. ` +
           'Otherwise, use `ib ask "question"`.'
         : decision.reason;

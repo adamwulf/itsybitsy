@@ -12,7 +12,7 @@ import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
 import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureTmuxOutput, runCoordinatorCommand, spawnCtx as tmuxCaptureCtx } from "./tmux-poller";
 import { isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms } from "./agents";
-import { STARTUP_MARKERS, parseState, stripAnsi, stripTrailingBlanks } from "./parse-state";
+import { STARTUP_MARKERS, claudeLoginCodePrompt, parseState, stripAnsi, stripTrailingBlanks } from "./parse-state";
 import { logToWatchLog, getWatchLogPath } from "./watch-log";
 import { InjectionContext, SpawnContext } from "./types";
 import { getTmuxWidthForAgent } from "./tui/widths";
@@ -21,6 +21,7 @@ import { parseModel } from "./agent-cli";
 import { ensureAgentTypesDir, loadAgentType, type AgentType } from "./agent-types";
 import { checkSystemCoordinatorAutoprompt, deleteCoordinatorAutopromptState, type AutopromptDeliveryMeta } from "./autoprompt-core";
 import { deleteClaudeContext } from "./claude-context";
+import { hasClaudeDraft, hasReadyClaudeComposer } from "./autoprompt-pane";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "./coordinator-type-names";
 import {
   buildHooksBlock,
@@ -676,44 +677,25 @@ export const coordinatorOutboxDrainCtx = new InjectionContext<(coordinatorHome: 
 );
 
 /**
- * True when the tail of a Claude pane shows an idle composer box (divider,
- * prompt, divider) — covers default mode (? for shortcuts with no
- * accept-edits badge) after the startup banner has scrolled away.
- */
-function hasReadyClaudeComposer(lines: string[]): boolean {
-  const recent = lines.slice(-12);
-  let promptIdx = -1;
-  for (let i = recent.length - 1; i >= 0; i--) {
-    if (/^❯(?:\s|$)/.test(recent[i]!.trimStart())) {
-      promptIdx = i;
-      break;
-    }
-  }
-  if (promptIdx < 1) return false;
-  const isDivider = (line: string) => /^─{3,}$/.test(line.trim());
-  const hasAbove = recent.slice(0, promptIdx).some(isDivider);
-  const hasBelow = recent.slice(promptIdx + 1).some(isDivider);
-  return hasAbove && hasBelow;
-}
-
-/**
- * True when a captured @system Claude pane is ready to accept an autoprompt:
- * no active startup/permission prompt in the recent visible tail, no API
- * error/safeguard/terms banner, not compacting/rate-limited, and Claude's live
- * UI (active turn, idle composer, or startup banner) is present.
+ * True when a captured Claude pane (used for both @system and per-agent
+ * Claude delivery checks) is ready to accept an autonomous prompt: no active
+ * /login, startup, or permission dialog, no unsent user draft in the
+ * composer, no API error/safeguard/terms banner, not compacting/rate-limited,
+ * and a live Claude composer or active turn is confirmed.
  */
 export function isCoordinatorReadyForAutoprompt(output: string): boolean {
   if (isCompacting(output) || isRateLimited(output)) return false;
   if (isApiError(output, "claude") || isApiSafeguard(output) || isApiTerms(output)) return false;
+  if (claudeLoginCodePrompt(output)) return false;
   const lines = stripTrailingBlanks(stripAnsi(output).split("\n"));
   if (lines.length === 0) return false;
   const recentTail = lines.slice(-15).join("\n");
   if (isPermissionPrompt(recentTail)) return false;
   if (classifyClaudeStartupPrompt(recentTail) !== null) return false;
+  if (hasClaudeDraft(output)) return false;
   const parsed = parseState(output);
   if (parsed.state === "running" || parsed.state === "waiting") return true;
-  if (hasReadyClaudeComposer(lines)) return true;
-  return STARTUP_MARKERS.some((m) => output.includes(m));
+  return hasReadyClaudeComposer(lines);
 }
 
 /**

@@ -5633,4 +5633,42 @@ describe("watchdog autoprompt", () => {
     await runPerAgentWatchdog("agent-ap1", tempDir);
     expect(sent).toEqual(["Repo coordinator: 28% left"]);
   });
+
+  test("two overlapping watchdogs (fast pause/resume) claim a threshold crossing only once", async () => {
+    autopromptConfigResolverCtx.set(async () => ({
+      prompt: "Overlap check: {CONTEXT}% left",
+      thresholds: [50],
+    }));
+    const sent: string[] = [];
+    autopromptSenderCtx.set(async (_a, msg) => { sent.push(msg); return { ok: true }; });
+
+    const meta = {
+      id: "agent-ap1",
+      session_id: "sess-ov",
+      tmux_session: "tmux-ov",
+      prompt: "work",
+      manager: null,
+      created: "2026-12-08T00:00:00Z",
+      created_epoch: 1796688000,
+      worktree: false,
+      worker: true,
+      agentType: "worker",
+      model: "codex:gpt-5.1-codex",
+      claude_pid: "7777",
+    };
+
+    setPerAgentReadMeta(async () => ({ meta: { ...meta } }));
+    setPerAgentReadState(async () => "running");
+    setPerAgentCaptureTmux(async () => "›\n  GPT-6.2-Astra high · Context 44% left · weekly 80% left\n");
+    let totalChecks = 0;
+    setPerAgentExistsSync(() => ++totalChecks <= 2);
+    setPerAgentSleep(async () => {});
+
+    // Run two watchdogs concurrently on the same agentDir with empty initial state
+    await Promise.all([
+      runPerAgentWatchdog("agent-ap1", tempDir),
+      runPerAgentWatchdog("agent-ap1", tempDir),
+    ]);
+    expect(sent).toEqual(["Overlap check: 44% left"]);
+  });
 });

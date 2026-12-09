@@ -42,8 +42,8 @@ import { SpawnContext } from "./types";
 import type { SpawnFn } from "./types";
 import { checkAndCompact } from "./auto-compact";
 import type { CompactState } from "./auto-compact";
-import { checkAndAutoprompt, createAutopromptState, flushAutopromptPersistence } from "./autoprompt";
-import type { AutopromptState } from "./autoprompt";
+import { checkAndAutoprompt, createAutopromptState, evaluateAutopromptThresholds, flushAutopromptPersistence } from "./autoprompt";
+import type { AutopromptState, ClaimAutopromptFn, ClaimAutopromptResult } from "./autoprompt";
 import { readConfig } from "./config";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
 import { listRepos } from "./registry";
@@ -2458,8 +2458,33 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
           } catch { /* skip */ }
         }
         try {
+          const claimCrossing: ClaimAutopromptFn = async (remainingPct, thresholds, sessionId) => {
+            let outcome: ClaimAutopromptResult = { status: "lock_busy" };
+            const wrote = await updateAgentTransient(agentDir, (cur) => {
+              const diskSession = cur.autoprompt_session_id ?? undefined;
+              const sameSession = !sessionId || !diskSession || sessionId === diskSession;
+              const baseFired = new Set<number>(sameSession ? (cur.autoprompt_fired ?? []) : []);
+              const diskEval = evaluateAutopromptThresholds(remainingPct, thresholds, baseFired);
+              const nextSession = sessionId ?? (sameSession ? diskSession : undefined);
+              const sortedNext = Array.from(diskEval.nextFired).sort((a, b) => b - a);
+              if (diskEval.newlyCrossed.length === 0) {
+                outcome = { status: "already_claimed", fired: sortedNext, sessionId: nextSession };
+                return !diskEval.changed && sameSession
+                  ? cur
+                  : { ...cur, autoprompt_fired: sortedNext, autoprompt_session_id: nextSession ?? null };
+              }
+              outcome = { status: "claimed", newlyCrossed: diskEval.newlyCrossed, nextFired: sortedNext };
+              return {
+                ...cur,
+                autoprompt_fired: sortedNext,
+                autoprompt_session_id: nextSession ?? null,
+              };
+            });
+            return wrote ? outcome : { status: "lock_busy" };
+          };
           await checkAndAutoprompt(agent, tracker.autopromptState, {
             tmuxOutput: output,
+            claimCrossing,
             persistFired: (fired, sessionId) =>
               updateAgentTransient(agentDir, (cur) => ({
                 ...cur,

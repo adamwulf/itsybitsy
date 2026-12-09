@@ -100,6 +100,10 @@ export interface AutopromptNotice {
   threshold?: number;
   /** All thresholds newly crossed when this prompt was queued (descending). */
   thresholds?: number[];
+  /** Original prompt template with {CONTEXT} so deferred prompts render the live percentage at delivery time. */
+  template?: string;
+  /** True when the recipient is the @system coordinator (distinguishes it from a regular agent named ib-coordinator). */
+  isSystemCoordinator?: boolean;
 }
 
 /**
@@ -222,6 +226,8 @@ export async function enqueueOutbox(
         m.autoprompt?.sessionId === msg.autoprompt?.sessionId &&
         m.autoprompt?.threshold === msg.autoprompt?.threshold &&
         JSON.stringify(m.autoprompt?.thresholds ?? null) === JSON.stringify(msg.autoprompt?.thresholds ?? null) &&
+        m.autoprompt?.template === msg.autoprompt?.template &&
+        (m.autoprompt?.isSystemCoordinator === true) === (msg.autoprompt?.isSystemCoordinator === true) &&
         m.message === msg.message &&
         m.raw === msg.raw &&
         m.team === msg.team &&
@@ -304,6 +310,8 @@ function parseQueue(content: string) {
               thresholds: Array.isArray(obj.autoprompt.thresholds)
                 ? obj.autoprompt.thresholds.filter((v: unknown): v is number => typeof v === "number" && Number.isFinite(v))
                 : undefined,
+              template: typeof obj.autoprompt.template === "string" ? obj.autoprompt.template : undefined,
+              isSystemCoordinator: obj.autoprompt.isSystemCoordinator === true ? true : undefined,
             }
             : undefined,
           peerSender: obj.peerSender === "system" || obj.peerSender === "agent" ? obj.peerSender : undefined,

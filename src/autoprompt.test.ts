@@ -8,6 +8,7 @@ import { enqueueOutbox, readOutbox } from "./outbox";
 import { drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
 import { spawnCtx as tmuxPollerSpawnCtx } from "./tmux-poller";
 import { IB_COORDINATOR_SESSION } from "./coordinator";
+import { isCodexApiError } from "./parse-state";
 import { WATCHDOG_SENTINEL } from "./watchdog";
 import {
   CLAUDE_CONTEXT_FILE,
@@ -23,6 +24,7 @@ import {
   evaluateAutopromptThresholds,
   getAgentContextRemaining,
   hasCodexDraft,
+  hasClaudeDraft,
   parseAutoThresholds,
   parseCodexContextRemaining,
   parseStatuslineContextRemaining,
@@ -146,6 +148,17 @@ describe("parseStatuslineContextRemaining & claude-context.json persistence", ()
     expect(tiny).toEqual({ remainingPct: 0.2, sessionId: "s-tiny" });
     expect(evaluateAutopromptThresholds(tiny.remainingPct!, [0.2], new Set()).newlyCrossed).toEqual([0.2]);
 
+    // Token-count fallback also preserves exact decimal equality (400 / 200000 = 0.2%)
+    const tinyTokens = parseStatuslineContextRemaining({
+      session_id: "s-tiny-tok",
+      context_window: {
+        context_window_size: 200_000,
+        current_usage: { input_tokens: 199_600 },
+      },
+    });
+    expect(tinyTokens).toEqual({ remainingPct: 0.2, sessionId: "s-tiny-tok" });
+    expect(evaluateAutopromptThresholds(tinyTokens.remainingPct!, [0.2], new Set()).newlyCrossed).toEqual([0.2]);
+
     expect(
       parseStatuslineContextRemaining({
         context_window: {
@@ -228,7 +241,19 @@ describe("parseCodexContextRemaining", () => {
       ),
     ).toBeNull();
     expect(hasCodexDraft("• Running\n›\n  tab to queue message      29% context left\n")).toBe(true);
+    expect(hasCodexDraft("› draft text\n  gpt-5.5 high · Context 45% left\n")).toBe(true);
+    expect(hasCodexDraft("›\n  multiline draft line\n  gpt-5.5 high · Context 45% left\n")).toBe(true);
+    expect(hasCodexDraft("› Ask Codex to do anything\n  GPT-6.2-Astra high · Context 45% left\n")).toBe(false);
     expect(hasCodexDraft("›\n  fugu high · Context 28% left\n")).toBe(false);
+
+    expect(hasClaudeDraft("──────\n❯ draft text\n──────\n? for shortcuts\n")).toBe(true);
+    expect(hasClaudeDraft("──────\n❯\nsecond line\n──────\n? for shortcuts\n")).toBe(true);
+    expect(hasClaudeDraft("──────\n❯\n──────\n? for shortcuts\n")).toBe(false);
+    expect(hasClaudeDraft("──────\n❯ \x1b[2mTry \"fix tests\"\x1b[0m\n──────\n? for shortcuts\n")).toBe(false);
+
+    // Codex v0.174 two-line footer is recognized by isCodexApiError too
+    const v174CapErr = "■ Selected model is at capacity. Please try a different model.\n›\n  GPT-6.2-Astra high · Context 45% left\n  ← for agents · ? for shortcuts\n";
+    expect(isCodexApiError(v174CapErr, true)).toBe(true);
 
     expect(
       parseCodexContextRemaining(
@@ -500,6 +525,21 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
       meta: { id: "agent-gate", tmux_session: "tmux-gate", model: "claude:opus" },
     });
 
+    // Mock tmux pane probe (live vs dead) + capture-pane for live delivery-time checks
+    const readyClaudePane = await Bun.file("src/fixtures/claude-idle-shortcuts.txt").text();
+    let livePaneText = readyClaudePane;
+    let paneDead = false;
+    tmuxPollerSpawnCtx.set(((cmd: string[]) => {
+      const text = cmd[1] === "list-panes" ? (paneDead ? "1\n" : "0\n") : livePaneText;
+      return {
+        stdout: new ReadableStream({
+          start(c) { c.enqueue(new TextEncoder().encode(text)); c.close(); },
+        }),
+        stderr: new ReadableStream({ start(c) { c.close(); } }),
+        exited: Promise.resolve(0),
+      };
+    }) as any);
+
     // Case 1: agent signed off (meta.json state = "complete") before drain
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ ...agent.meta, state: "complete" }));
     await enqueueOutbox(queueDir, {
@@ -537,19 +577,45 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
     expect(await readOutbox(queueDir)).toEqual([]);
 
-    // Case 4: multi-threshold crossing [30, 20] at 18% -> partial recovery to 25% STILL delivers (25 <= 30)
+    // Case 4: multi-threshold crossing [30, 20] queued at 18% -> partial recovery to 25% STILL delivers AND re-renders live {CONTEXT}=25!
     await recordClaudeContextRemaining(queueDir, { remainingPct: 25, sessionId: "s2" });
     await enqueueOutbox(queueDir, {
       message: "You have 18 percent context left.",
       fromAgent: WATCHDOG_SENTINEL,
       raw: false,
-      autoprompt: { sessionId: "s2", threshold: 30, thresholds: [30, 20] },
+      autoprompt: {
+        sessionId: "s2",
+        threshold: 30,
+        thresholds: [30, 20],
+        template: "You have {CONTEXT} percent context left.",
+      },
     });
     await drainOutbox(agent, queueDir);
-    expect(tmuxCalls.filter((c) => c[1] === "send-keys").length).toBeGreaterThan(0);
+    const sendKeyArgs = tmuxCalls.filter((c) => c[1] === "send-keys").map((c) => c.join(" "));
+    expect(sendKeyArgs.some((line) => line.includes("You have 25 percent context left."))).toBe(true);
     expect(await readOutbox(queueDir)).toEqual([]);
 
-    // Case 5: Codex queued at 45% -> live footer rose to 80% -> discarded; draft present -> deferred
+    // Case 4b: Claude permission dialog or draft defers per-agent Claude delivery
+    tmuxCalls.length = 0;
+    livePaneText = "──────\n❯ unfinished draft\n──────\n? for shortcuts\n";
+    await enqueueOutbox(queueDir, {
+      message: "You have 25 percent context left.",
+      fromAgent: WATCHDOG_SENTINEL,
+      raw: false,
+      autoprompt: { sessionId: "s2", threshold: 30, thresholds: [30], template: "You have {CONTEXT} percent context left." },
+    });
+    await drainOutbox(agent, queueDir);
+    expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
+    expect(await readOutbox(queueDir)).toHaveLength(1);
+
+    // Dead retained pane discards the queued prompt
+    paneDead = true;
+    await drainOutbox(agent, queueDir);
+    expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
+    expect(await readOutbox(queueDir)).toEqual([]);
+    paneDead = false;
+
+    // Case 5: Codex queued at 45% -> live footer rose to 80% -> discarded (even while draft open!)
     tmuxCalls.length = 0;
     const codexAgent = makeAgent({
       id: "agent-gate",
@@ -557,14 +623,7 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
       state: "running",
       meta: { id: "agent-gate", tmux_session: "tmux-gate", model: "codex:gpt-5.1-codex" },
     });
-    let livePaneText = "›\n  GPT-6.2-Astra high · Context 80% left · weekly 80% left\n";
-    tmuxPollerSpawnCtx.set((() => ({
-      stdout: new ReadableStream({
-        start(c) { c.enqueue(new TextEncoder().encode(livePaneText)); c.close(); },
-      }),
-      stderr: new ReadableStream({ start(c) { c.close(); } }),
-      exited: Promise.resolve(0),
-    })) as any);
+    livePaneText = "• Running\n› draft text\n  tab to queue message      60% context left\n";
     await enqueueOutbox(queueDir, {
       message: "Codex 45% left",
       fromAgent: WATCHDOG_SENTINEL,
@@ -575,8 +634,8 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
     expect(await readOutbox(queueDir)).toEqual([]);
 
-    // Codex draft present ("tab to queue message") -> deferred, stays queued
-    livePaneText = "• Running\n› draft text\n  tab to queue message      29% context left\n";
+    // Codex idle draft ("› draft text" above normal footer) -> deferred, stays queued
+    livePaneText = "› draft text\n  GPT-6.2-Astra high · Context 29% left\n";
     await enqueueOutbox(queueDir, {
       message: "Codex 29% left",
       fromAgent: WATCHDOG_SENTINEL,
@@ -587,10 +646,10 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     expect(tmuxCalls.filter((c) => c[1] === "send-keys")).toEqual([]);
     expect(await readOutbox(queueDir)).toHaveLength(1);
 
-    // Case 6: @system (id = IB_COORDINATOR_SESSION) with deleted context record after fresh restart -> discarded
+    // Case 6: @system with deleted context record after fresh restart -> discarded, without masking a subsequent failed send
     const sysQueue = join(fakeHome, ".itsybitsy", "sys-gate");
     mkdirSync(sysQueue, { recursive: true });
-    livePaneText = await Bun.file("src/fixtures/claude-idle-shortcuts.txt").text();
+    livePaneText = readyClaudePane;
     const sysAgent = makeAgent({
       id: IB_COORDINATOR_SESSION,
       repoPath: tempRepo,
@@ -601,9 +660,8 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
       message: "Old session autoprompt",
       fromAgent: WATCHDOG_SENTINEL,
       raw: false,
-      autoprompt: { sessionId: "old-sys-session", threshold: 50, thresholds: [50] },
+      autoprompt: { sessionId: "old-sys-session", threshold: 50, thresholds: [50], isSystemCoordinator: true },
     });
-    // Also enqueue an ordinary send whose tmux send-keys fails -> discard must NOT mask failure with ok:true!
     await enqueueOutbox(sysQueue, {
       message: "Ordinary message",
       fromAgent: "",
@@ -616,7 +674,6 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     }));
     const drainRes = await drainOutbox(sysAgent, sysQueue);
     expect(drainRes.ok).toBe(false);
-    // Stale autoprompt was discarded; only the failed ordinary message remains queued
     const remainingQueue = await readOutbox(sysQueue);
     expect(remainingQueue.map((m) => m.message)).toEqual(["Ordinary message"]);
   });
@@ -640,14 +697,14 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
       prompt: "System coordinator has {CONTEXT}% left",
       thresholds: [50, 30, 10],
     }));
-    const sent: Array<{ msg: string; meta?: { sessionId?: string; threshold?: number; thresholds?: number[] } }> = [];
+    const sent: Array<{ msg: string; meta?: { sessionId?: string; threshold?: number; thresholds?: number[]; template?: string; isSystemCoordinator?: boolean } }> = [];
 
     // First dashboard poll fires 50 & 30 and persists to coordinator-autoprompt.json
     await checkSystemCoordinatorAutoprompt("running", {
       coordinatorHome: coordHome,
       send: async (msg, meta) => { sent.push({ msg, meta }); return { ok: true }; },
     });
-    expect(sent).toEqual([{ msg: "System coordinator has 29% left", meta: { sessionId: "sys-1", threshold: 50, thresholds: [50, 30] } }]);
+    expect(sent).toEqual([{ msg: "System coordinator has 29% left", meta: { sessionId: "sys-1", threshold: 50, thresholds: [50, 30], template: "System coordinator has {CONTEXT}% left", isSystemCoordinator: true } }]);
     const persisted = await Bun.file(join(coordHome, COORDINATOR_AUTOPROMPT_FILE)).json();
     expect(persisted).toEqual({ firedThresholds: [50, 30], sessionId: "sys-1" });
 
@@ -675,7 +732,7 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
       send: async (msg, meta) => { sent.push({ msg, meta }); return { ok: true }; },
     });
     expect(sent).toHaveLength(2);
-    expect(sent[1]).toEqual({ msg: "System coordinator has 45% left", meta: { sessionId: "sys-2", threshold: 50, thresholds: [50] } });
+    expect(sent[1]).toEqual({ msg: "System coordinator has 45% left", meta: { sessionId: "sys-2", threshold: 50, thresholds: [50], template: "System coordinator has {CONTEXT}% left", isSystemCoordinator: true } });
 
     await deleteCoordinatorAutopromptState(coordHome);
     expect(await Bun.file(join(coordHome, COORDINATOR_AUTOPROMPT_FILE)).exists()).toBe(false);

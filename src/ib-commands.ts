@@ -70,7 +70,8 @@ import {
   type AutopromptNotice,
 } from "./outbox";
 import { readClaudeContextRecord } from "./claude-context";
-import { hasCodexDraft, parseCodexContextRemaining } from "./autoprompt";
+import { renderAutoprompt } from "./autoprompt-core";
+import { findCodexFooterIndex, hasCodexDraft, parseCodexContextRemaining } from "./autoprompt-pane";
 import { stageMessageAttachments, type StagedMessage } from "./message-attachments";
 import {
   logAgent,
@@ -94,8 +95,8 @@ import {
 } from "./agent-lifecycle";
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
-import { captureTmuxOutputResult, listTmuxSessions } from "./tmux-poller";
-import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
+import { captureTmuxOutputResult, listTmuxSessions, probeTmuxPane } from "./tmux-poller";
+import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection, stripAnsi, stripTrailingBlanks } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
 import type { SpawnFn } from "./types";
@@ -4779,18 +4780,25 @@ export async function drainOutbox(
           if (queued.id === opts?.inlineNotice?.id) inlineResult = QUOTA_SUPPRESSED;
           continue;
         }
+        let toDeliver = queued;
         if (queued.autoprompt && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL) {
           const decision = await checkAutopromptDelivery(agent, dir, queued.autoprompt);
-          if (decision === "discard") {
+          if (decision.action === "discard") {
             await rewriteOutboxRemoving(dir, new Set([queued.id]));
             continue;
           }
-          if (decision === "defer") {
+          if (decision.action === "defer") {
             deferred.add(queued.id);
             continue;
           }
+          if (decision.action === "deliver" && queued.autoprompt.template && decision.liveRemainingPct !== null) {
+            toDeliver = {
+              ...queued,
+              message: renderAutoprompt(queued.autoprompt.template, decision.liveRemainingPct),
+            };
+          }
         }
-        const result = await deliverMessage(agent, queued);
+        const result = await deliverMessage(agent, toDeliver);
         if (queued.id === opts?.inlineNotice?.id) inlineResult = result;
         firstResult ??= result;
         if (!result.ok) return inlineResult ?? (opts?.inlineNotice ? result : firstResult);
@@ -4884,62 +4892,65 @@ async function checkAutopromptDelivery(
   agent: Agent,
   queueDir: string,
   notice: AutopromptNotice,
-): Promise<"deliver" | "defer" | "discard"> {
-  const isSystemCoordinator = agent.id === IB_COORDINATOR_SESSION || agent.id === "@system";
+): Promise<{ action: "deliver"; liveRemainingPct: number | null } | { action: "defer" | "discard" }> {
+  const isSystemCoordinator =
+    notice.isSystemCoordinator === true ||
+    (agent.id === IB_COORDINATOR_SESSION && agent.meta.tmux_session === IB_COORDINATOR_SESSION);
   const thresholdCeiling =
     notice.thresholds && notice.thresholds.length > 0
       ? Math.max(...notice.thresholds)
       : notice.threshold;
 
+  // Check agent lifecycle state before probing tmux for regular/repo-coordinator agents.
+  if (!isSystemCoordinator) {
+    const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
+    const metaState = await readAgentState(agentDir);
+    if (metaState && metaState !== "running" && metaState !== "waiting") return { action: "discard" };
+  }
+
+  // Confirm the target tmux pane is live (not dead/missing) and capture its current content.
   const tmuxSession = agent.meta.tmux_session;
-  let livePane: string | null = null;
-  if (tmuxSession && isValidTmuxSession(tmuxSession)) {
-    const captured = await captureTmuxOutputResult(tmuxSession, 50);
-    if (captured.status === "ok") livePane = captured.output;
-  }
+  if (!tmuxSession || !isValidTmuxSession(tmuxSession)) return { action: "discard" };
 
-  if (isSystemCoordinator) {
-    if (livePane !== null) {
-      if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return "discard";
-      if (!isCoordinatorReadyForAutoprompt(livePane)) return "defer";
-    }
-    const rec = await readClaudeContextRecord(queueDir);
-    if (notice.sessionId && (!rec || rec.sessionId !== notice.sessionId)) return "discard";
-    if (thresholdCeiling !== undefined && rec?.remainingPct != null && rec.remainingPct > thresholdCeiling) return "discard";
-    return "deliver";
-  }
+  const paneProbe = await probeTmuxPane(tmuxSession);
+  if (paneProbe.status === "dead") return { action: "discard" };
+  if (paneProbe.status !== "live") return { action: "defer" };
 
-  const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
-  const metaState = await readAgentState(agentDir);
-  if (metaState && metaState !== "running" && metaState !== "waiting") return "discard";
+  const captured = await captureTmuxOutputResult(tmuxSession, 50);
+  if (captured.status !== "ok") return { action: "defer" };
+  const livePane = captured.output;
 
-  const cli = metadataCliOrClaude(agent.meta.model);
-
-  if (livePane !== null) {
-    if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return "discard";
-    if (isRateLimited(livePane) || isApiError(livePane, cli)) return "defer";
-    if (isCodexBackedCli(cli)) {
-      if (hasCodexDraft(livePane)) return "defer";
-      const liveRemaining = parseCodexContextRemaining(livePane);
-      if (liveRemaining !== null && thresholdCeiling !== undefined && liveRemaining > thresholdCeiling) {
-        return "discard";
-      }
-    }
-  } else {
-    const transient = await readAgentTransient(agentDir);
-    if (transient) {
-      if (transient.tmux_compacting || transient.tmux_api_terms || transient.tmux_api_safeguard) return "discard";
-      if (transient.tmux_rate_limited || transient.tmux_api_error) return "defer";
-    }
-  }
-
+  // Check Claude session/context recovery first (applies to @system and Claude agents).
+  const cli = isSystemCoordinator ? "claude" : metadataCliOrClaude(agent.meta.model);
   if (cli === "claude") {
     const rec = await readClaudeContextRecord(queueDir);
-    if (notice.sessionId && (!rec || rec.sessionId !== notice.sessionId)) return "discard";
-    if (thresholdCeiling !== undefined && rec?.remainingPct != null && rec.remainingPct > thresholdCeiling) return "discard";
+    if (notice.sessionId && (!rec || rec.sessionId !== notice.sessionId)) return { action: "discard" };
+    if (thresholdCeiling !== undefined && rec?.remainingPct != null && rec.remainingPct > thresholdCeiling) {
+      return { action: "discard" };
+    }
+    if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return { action: "discard" };
+    if (!isCoordinatorReadyForAutoprompt(livePane)) return { action: "defer" };
+    return { action: "deliver", liveRemainingPct: rec?.remainingPct ?? null };
   }
 
-  return "deliver";
+  if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return { action: "discard" };
+
+  if (isCodexBackedCli(cli)) {
+    // Check live Codex context recovery BEFORE deferring on an open draft so an
+    // obsolete prompt is discarded immediately rather than lingering through recovery.
+    const liveRemaining = parseCodexContextRemaining(livePane);
+    if (liveRemaining !== null && thresholdCeiling !== undefined && liveRemaining > thresholdCeiling) {
+      return { action: "discard" };
+    }
+    if (isRateLimited(livePane) || isApiError(livePane, cli)) return { action: "defer" };
+    if (hasCodexDraft(livePane)) return { action: "defer" };
+    const plainLines = stripTrailingBlanks(stripAnsi(livePane).split("\n"));
+    if (findCodexFooterIndex(plainLines) < 0) return { action: "defer" };
+    return { action: "deliver", liveRemainingPct: liveRemaining };
+  }
+
+  if (isRateLimited(livePane) || isApiError(livePane, cli)) return { action: "defer" };
+  return { action: "deliver", liveRemainingPct: null };
 }
 
 export async function sendMessage(

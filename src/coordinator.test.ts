@@ -3756,6 +3756,8 @@ describe("pollSystemCoordinator autoprompt", () => {
     expect(isCoordinatorReadyForAutoprompt(defaultIdlePane)).toBe(true);
     expect(isCoordinatorReadyForAutoprompt("bash-3.2$ ")).toBe(false);
     expect(isCoordinatorReadyForAutoprompt("Do you trust the files in this folder?\n❯ 1. Yes, proceed\nEnter to confirm")).toBe(false);
+    expect(isCoordinatorReadyForAutoprompt("Claude Code v2.1\n\n Paste code here if prompted")).toBe(false);
+    expect(isCoordinatorReadyForAutoprompt("──────\n❯ draft text\n──────\n? for shortcuts")).toBe(false);
 
     let drainCalls = 0;
     coordinatorOutboxDrainCtx.set(async () => { drainCalls++; });

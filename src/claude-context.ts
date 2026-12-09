@@ -113,7 +113,10 @@ export function parseStatuslineContextRemaining(input: unknown): ParsedStatuslin
       }
     }
     if (hasNumeric) {
-      const remaining = 100 - (total * 100) / cw.context_window_size;
+      // Compute remaining tokens before converting to percentage (and clean
+      // floating-point noise) so exact decimal thresholds like 0.2 match.
+      const remainingTokens = Math.max(0, cw.context_window_size - total);
+      const remaining = Math.round(((remainingTokens * 100) / cw.context_window_size) * 1e6) / 1e6;
       return {
         remainingPct: clampPct(remaining),
         ...(sessionId ? { sessionId } : {}),

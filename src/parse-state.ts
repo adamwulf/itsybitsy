@@ -485,8 +485,14 @@ export function isCodexApiError(input: string, codexPane = false): boolean {
   const lines = stripTrailingBlanks(stripAnsi(input).split("\n")).slice(-STANDARD_WINDOW);
   const last = lines[lines.length - 1] ?? "";
   // This predicate also runs on Claude panes, where a displayed Codex error
-  // sample must not activate Claude's automatic retry handler.
-  if (!isCodexStatusLine(last, codexPane)) return false;
+  // sample must not activate Claude's automatic retry handler. Codex v0.174+
+  // can place a secondary shortcut hint below the status bar.
+  const hasFooter =
+    isCodexStatusLine(last, codexPane) ||
+    (/^\s*(?:\u2190\s*for agents\b|\?\s*for shortcuts\b)/i.test(last) &&
+      lines.length >= 2 &&
+      isCodexStatusLine(lines[lines.length - 2]!, codexPane));
+  if (!hasFooter) return false;
   let errorIndex = -1;
   for (let i = 0; i < lines.length; i++) {
     if (/^\s*■\s+(?:exceeded retry limit\b|Selected model is at capacity\.)/i.test(lines[i]!)) errorIndex = i;

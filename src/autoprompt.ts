@@ -1,8 +1,9 @@
 /**
  * Context-threshold autoprompt for regular agents and per-repo coordinators:
  * reads remaining context (Claude statusline record or Codex/Fugu/LM Studio
- * tmux footer), evaluates configured thresholds, delivers rendered `{CONTEXT}`
- * prompts via the watchdog outbox, and persists fired thresholds + session ID.
+ * tmux footer), evaluates configured thresholds, claims crossings atomically
+ * against shared durable state, and delivers `{CONTEXT}` prompts via the
+ * watchdog outbox.
  */
 
 import type { Agent } from "./agents";
@@ -10,7 +11,6 @@ import { isCodexBackedCli, metadataCliOrClaude } from "./agent-cli";
 import { isCoordinatorType } from "./coordinator-type-names";
 import { logAgent } from "./agent-lifecycle";
 import { agentOutboxDir } from "./outbox";
-import { isCodexStatusLine, stripAnsi, stripTrailingBlanks } from "./parse-state";
 import * as runtimeNames from "./runtime-names";
 import { captureTmuxOutput } from "./tmux-poller";
 import { InjectionContext } from "./types";
@@ -24,107 +24,26 @@ import {
   type AutopromptState,
   type ContextReading,
 } from "./autoprompt-core";
+import {
+  parseCodexContextRemaining,
+  hasCodexDraft,
+  hasClaudeDraft,
+  isCodexBackedFooterLine,
+  hasReadyClaudeComposer,
+  findClaudeComposerBox,
+  findCodexFooterIndex,
+} from "./autoprompt-pane";
 
 export * from "./autoprompt-core";
-
-/** Codex v0.174+ secondary hint line that appears directly beneath the main status bar. */
-const CODEX_SECONDARY_HINT_LINE = /^(?:←\s*for agents\b|\?\s*for shortcuts\b|esc to interrupt\b)/i;
-
-/** Codex queued-message composer footer carrying the right-aligned context gauge (indicates an unsent draft). */
-const CODEX_QUEUED_CONTEXT_LINE = /^tab to queue message\s+(\d{1,3})%\s+context left$/i;
-
-/**
- * Recognizes a bottom status bar for ANY known Codex-backed CLI (Codex, Fugu,
- * LM Studio), even when the model label is not `gpt-`/`codex-` and no
- * directory segment is present (e.g. `fugu high · Context 28% left` or
- * `fugu-ultra high · weekly 46% left`). Never matches transcript bullet lines
- * (`•`, `●`, `■`) or prompt lines (`›`).
- */
-function isCodexBackedFooterLine(trimmed: string): boolean {
-  if (isCodexStatusLine(trimmed, true)) return true;
-  if (!trimmed || /^[›•●■]/.test(trimmed) || !trimmed.includes("·")) return false;
-  return (
-    /\s·\s+Context\s+\d{1,3}%\s+left(?:\s+·\s+.*|\s{2,}.*)?$/i.test(trimmed) ||
-    /\s·\s+(?:weekly\b.*\bleft\b|\d+[hm]\b.*\bleft\b)/i.test(trimmed)
-  );
-}
-
-/**
- * True when a Codex/Fugu/LM Studio pane currently shows the `tab to queue message`
- * footer, meaning the composer contains an unsent draft. Autonomous prompts
- * must defer while a draft is present so typing + Enter does not submit the
- * user's unfinished message.
- */
-export function hasCodexDraft(tmuxOutput: string): boolean {
-  if (!tmuxOutput) return false;
-  const lines = stripTrailingBlanks(stripAnsi(tmuxOutput).split("\n"));
-  if (lines.length === 0) return false;
-  const lastTrimmed = lines[lines.length - 1]!.trim();
-  return /^tab to queue message\b/i.test(lastTrimmed);
-}
-
-/**
- * Parse remaining context percentage (0-100) from a Codex / Fugu / LM Studio
- * tmux capture's status footer.
- *
- * Anchored strictly to the real bottom footer (never draft or transcript lines):
- *   1. If the final non-blank line is Codex's queued-message footer
- *      (`tab to queue message      29% context left`), read that gauge.
- *   2. Else if the final non-blank line is a Codex/Fugu/LM Studio status bar,
- *      read ONLY that line (never fall back to the line above it, which could be
- *      pasted draft text).
- *   3. Else if the final non-blank line is Codex's secondary shortcut hint line
- *      (`← for agents · ? for shortcuts`) and the line immediately above it is a
- *      Codex/Fugu/LM Studio status bar, read that status bar.
- *
- * Whenever a `›` composer prompt is visible in the capture, the matched status
- * bar must lie strictly below the last `›` prompt line.
- */
-export function parseCodexContextRemaining(tmuxOutput: string): number | null {
-  if (!tmuxOutput) return null;
-  const lines = stripTrailingBlanks(stripAnsi(tmuxOutput).split("\n"));
-  if (lines.length === 0) return null;
-
-  let lastPromptIdx = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (/^›(?:\s|$)/.test(lines[i]!.trimStart())) {
-      lastPromptIdx = i;
-      break;
-    }
-  }
-
-  const lastIdx = lines.length - 1;
-  const lastTrimmed = lines[lastIdx]!.trim();
-
-  // Case 1: busy/queued composer footer on the very last line
-  const queuedMatch = CODEX_QUEUED_CONTEXT_LINE.exec(lastTrimmed);
-  if (queuedMatch) {
-    if (lastPromptIdx >= 0 && lastIdx <= lastPromptIdx) return null;
-    const n = Number(queuedMatch[1]);
-    return Number.isInteger(n) && n >= 0 && n <= 100 ? n : null;
-  }
-
-  // Determine which single line is the real bottom status bar (if any).
-  let statusIdx = -1;
-  if (isCodexBackedFooterLine(lastTrimmed)) {
-    statusIdx = lastIdx;
-  } else if (CODEX_SECONDARY_HINT_LINE.test(lastTrimmed) && lastIdx >= 1) {
-    const aboveTrimmed = lines[lastIdx - 1]!.trim();
-    if (isCodexBackedFooterLine(aboveTrimmed)) {
-      statusIdx = lastIdx - 1;
-    }
-  }
-
-  if (statusIdx < 0) return null;
-  if (lastPromptIdx >= 0 && statusIdx <= lastPromptIdx) return null;
-
-  const statusLine = lines[statusIdx]!.trim();
-  const barMatch = /\s·\s+Context\s+(\d{1,3})%\s+left\b/i.exec(statusLine);
-  if (!barMatch) return null;
-
-  const n = Number(barMatch[1]);
-  return Number.isInteger(n) && n >= 0 && n <= 100 ? n : null;
-}
+export {
+  parseCodexContextRemaining,
+  hasCodexDraft,
+  hasClaudeDraft,
+  isCodexBackedFooterLine,
+  hasReadyClaudeComposer,
+  findClaudeComposerBox,
+  findCodexFooterIndex,
+};
 
 /** Reader for an agent's current context reading (remaining % + optional session ID), or null if unavailable. */
 export type ContextRemainingReader = (
@@ -206,6 +125,19 @@ export const autopromptSenderCtx = new InjectionContext<AutopromptSender>(defaul
 /** Persistence callback returning true when the durable write succeeded, false if dropped (e.g. busy lock). */
 export type PersistFiredFn = (fired: number[], sessionId: string | undefined) => Promise<boolean | void>;
 
+/** Outcome of atomically claiming threshold crossings against shared durable state (e.g. meta.transient.json). */
+export type ClaimAutopromptResult =
+  | { status: "claimed"; newlyCrossed: number[]; nextFired: number[] }
+  | { status: "already_claimed"; fired: number[]; sessionId?: string }
+  | { status: "lock_busy" };
+
+/** Atomic cross-process claim callback so overlapping watchdogs after quick pause/resume cannot duplicate sends. */
+export type ClaimAutopromptFn = (
+  remainingPct: number,
+  thresholds: readonly number[],
+  sessionId: string | undefined,
+) => Promise<ClaimAutopromptResult>;
+
 /**
  * Flush any pending dirty autoprompt persistence (`state.persistDirty`) to
  * disk. Called both from `checkAndAutoprompt` and unconditionally on every
@@ -238,6 +170,9 @@ export async function flushAutopromptPersistence(
  *   rendering `{CONTEXT}`.
  * - Resets fired thresholds when Claude's `sessionId` changes (e.g. `/clear`),
  *   even if the new session's first reading is still `null`.
+ * - When `claimCrossing` is supplied (production `runPerAgentWatchdog`), claims
+ *   crossings atomically under the shared agent lifecycle lock before sending
+ *   so overlapping watchdogs after fast pause/resume cannot double-send.
  * - Retries durable persistence (`state.persistDirty`) on later ticks if a
  *   transient write was dropped due to a busy lifecycle lock, without resending.
  */
@@ -247,6 +182,7 @@ export async function checkAndAutoprompt(
   opts?: {
     tmuxOutput?: string | null;
     persistFired?: PersistFiredFn;
+    claimCrossing?: ClaimAutopromptFn;
   },
 ): Promise<number | null> {
   if (agent.state !== "running" && agent.state !== "waiting") {
@@ -295,30 +231,56 @@ export async function checkAndAutoprompt(
   );
 
   if (newlyCrossed.length > 0) {
+    let crossedToSend = newlyCrossed;
+    let claimedNextFired = nextFired;
+    let claimedOnDisk = false;
+
+    if (opts?.claimCrossing) {
+      const claim = await opts.claimCrossing(clampedPct, config.thresholds, state.sessionId);
+      if (claim.status === "lock_busy") {
+        // Defer send until next tick so another holder finishes cleanly.
+        return clampedPct;
+      }
+      if (claim.status === "already_claimed") {
+        state.firedThresholds = new Set(claim.fired);
+        if (claim.sessionId) state.sessionId = claim.sessionId;
+        state.persistDirty = false;
+        return clampedPct;
+      }
+      crossedToSend = claim.newlyCrossed;
+      claimedNextFired = new Set(claim.nextFired);
+      claimedOnDisk = true;
+    }
+
     const rendered = renderAutoprompt(config.prompt, clampedPct);
-    const highestCrossed = newlyCrossed[0];
+    const highestCrossed = crossedToSend[0];
     const result = await autopromptSenderCtx.fn(agent, rendered, {
       ...(state.sessionId ? { sessionId: state.sessionId } : {}),
       ...(highestCrossed !== undefined ? { threshold: highestCrossed } : {}),
-      thresholds: newlyCrossed,
+      thresholds: crossedToSend,
+      template: config.prompt,
     });
     if (result.ok) {
-      state.firedThresholds = nextFired;
-      state.persistDirty = true;
-      await flushAutopromptPersistence(state, opts?.persistFired);
+      state.firedThresholds = claimedNextFired;
+      if (claimedOnDisk) {
+        state.persistDirty = false;
+      } else {
+        state.persistDirty = true;
+        await flushAutopromptPersistence(state, opts?.persistFired);
+      }
       const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
       await logAgent(
         agentDir,
-        `[autoprompt] sent prompt: remaining=${Math.round(clampedPct)}% crossed=${newlyCrossed.join(",")}`,
+        `[autoprompt] sent prompt: remaining=${Math.round(clampedPct)}% crossed=${crossedToSend.join(",")}`,
       );
     } else {
-      // Enqueue failed — still commit any un-fired thresholds from context
-      // recovery or session reset, but leave newlyCrossed unfired to retry.
+      // Enqueue failed — roll back any newly claimed thresholds so the next
+      // tick retries, while preserving recovery / session-reset removals.
       const recoveredOnly = new Set<number>();
       for (const t of state.firedThresholds) {
         if (clampedPct <= t) recoveredOnly.add(t);
       }
-      if (sessionChanged || recoveredOnly.size !== state.firedThresholds.size) {
+      if (claimedOnDisk || sessionChanged || recoveredOnly.size !== state.firedThresholds.size) {
         state.firedThresholds = recoveredOnly;
         state.persistDirty = true;
       }

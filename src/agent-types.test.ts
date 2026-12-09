@@ -2043,10 +2043,12 @@ describe("autoprompt and autothreshold frontmatter", () => {
 
     await Bun.write(
       join(typesDir, "list.md"),
-      "---\nname: list\nautoprompt: Wrap up\nautothreshold:\n  - 10\n  - 40\n  - 20\n---\nbody",
+      "---\nname: list\nautoprompt: Wrap up\nautothreshold:\n  - 10 # final warning\n  - 40 # first warning\n  - 20\n---\nbody",
     );
     const list = await loadAgentType("list");
     expect(list.autothreshold).toEqual([40, 20, 10]);
+    const listErrors = await validateAllAgentTypes();
+    expect(listErrors.some((e) => e.startsWith("list.md:"))).toBe(false);
   });
 
   test("inherits autoprompt and autothreshold across inherits: chain and honors empty-string inherit", async () => {

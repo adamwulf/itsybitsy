@@ -76,6 +76,10 @@ export interface AutopromptDeliveryMeta {
   threshold?: number;
   /** All thresholds newly crossed when this prompt was queued (descending). */
   thresholds?: number[];
+  /** Original prompt template with {CONTEXT} so deferred deliveries render the live percentage. */
+  template?: string;
+  /** True when the recipient is the @system coordinator. */
+  isSystemCoordinator?: boolean;
 }
 
 /** Create a fresh per-agent autoprompt state, optionally seeded from persisted transient state. */
@@ -346,6 +350,8 @@ export async function checkSystemCoordinatorAutoprompt(
         ...(persisted.sessionId ? { sessionId: persisted.sessionId } : {}),
         ...(highestCrossed !== undefined ? { threshold: highestCrossed } : {}),
         thresholds: newlyCrossed,
+        template: config.prompt,
+        isSystemCoordinator: true,
       });
       if (result.ok) {
         persisted.firedThresholds = nextFired;

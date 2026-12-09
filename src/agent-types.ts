@@ -54,7 +54,7 @@ function parseOneAutoThreshold(raw: unknown): { value?: number; error?: string }
     return { value: raw };
   }
   if (typeof raw === "string") {
-    const trimmed = raw.trim();
+    const trimmed = raw.trim().replace(/\s+#.*$/, "").trim();
     if (trimmed === "") {
       return { error: "autothreshold contains an empty entry" };
     }

@@ -10,9 +10,10 @@ import { isCodexStatusLine, parseCodexState, stripAnsi, stripTrailingBlanks } fr
 /** Codex v0.174+ secondary hint line that appears directly beneath the main status bar. */
 export const CODEX_SECONDARY_HINT_LINE = /^(?:←\s*for agents\b|\?\s*for shortcuts\b|esc to interrupt\b)/i;
 
-/** Codex can display the native right-aligned gauge alone or alongside a key hint. */
-const CODEX_HINT_CONTEXT_LINE = /^(?:(?:tab to queue message|\? for shortcuts|← for agents(?:\s*·\s*\? for shortcuts)?)\s+)?(\d{1,3})%\s+context left$/i;
-const CODEX_CONTEXT_ITEM = /(?:^|\s·\s+)Context\s+(\d{1,3})%\s+left(?=$|\s+·\s|\s{2,})/i;
+// Match the gauge as a whole footer item. Codex separates items with a dot
+// or column padding. Key bindings, mode labels and warnings are configurable.
+const CODEX_NATIVE_GAUGE = /(?:^|\s·\s+|\s{2,})(\d{1,3})%\s+context left(?=$|\s+·\s|\s{2,})/i;
+const CODEX_CONTEXT_ITEM = /(?:^|\s·\s+|\s{2,})Context\s+(\d{1,3})%\s+left(?=$|\s+·\s|\s{2,})/i;
 
 /** Known Codex idle composer placeholder strings shown dimmed/plain when the composer is empty. */
 const CODEX_EMPTY_PLACEHOLDER = /^(?:Ask Codex to do anything|Improve documentation in @filename|Write tests for @filename|Explain this codebase|Summarize recent commits|Find and fix a bug in @filename|Implement \{feature\}|Run \/review on my current changes)$/i;
@@ -37,7 +38,7 @@ function isDimmedPlaceholder(rawAfterPrompt: string): boolean {
  */
 export function isCodexBackedFooterLine(trimmed: string): boolean {
   if (!trimmed || /^[›•●■]/.test(trimmed)) return false;
-  if (CODEX_CONTEXT_ITEM.test(trimmed)) return true;
+  if (CODEX_CONTEXT_ITEM.test(trimmed) || CODEX_NATIVE_GAUGE.test(trimmed)) return true;
   if (isCodexStatusLine(trimmed, true)) return true;
   return /\s·\s+(?:weekly\b.*\bleft\b|\d+[hm]\b.*\bleft\b)/i.test(trimmed);
 }
@@ -51,7 +52,7 @@ export function findCodexFooterIndex(lines: string[]): number {
   const lastIdx = lines.length - 1;
   const lastTrimmed = lines[lastIdx]!.trim();
 
-  if (CODEX_HINT_CONTEXT_LINE.test(lastTrimmed) || /^tab to queue message\b/i.test(lastTrimmed)) {
+  if (/^tab to queue message\b/i.test(lastTrimmed)) {
     return lastIdx;
   }
   if (isCodexBackedFooterLine(lastTrimmed)) {
@@ -74,11 +75,9 @@ export function hasReadyCodexComposer(tmuxOutput: string): boolean {
 
   const paneState = parseCodexState(plainLines.join("\n")).state;
   if (paneState === "running" || paneState === "complete") return false;
-  const lastTrimmed = plainLines[plainLines.length - 1]!.trim();
-  if (/^(?:tab to queue message|esc to interrupt)\b/i.test(lastTrimmed)) return false;
-
   const footerIdx = findCodexFooterIndex(plainLines);
   if (footerIdx < 0) return false;
+  if (plainLines.slice(footerIdx).some(line => /\b(?:tab to queue message|(?:esc|ctrl\+c) to interrupt)\b/i.test(line))) return false;
 
   // Locate the last `›` composer prompt above the footer.
   let promptIdx = -1;
@@ -119,7 +118,7 @@ export function parseCodexContextRemaining(tmuxOutput: string): number | null {
   const footerIdx = findCodexFooterIndex(lines);
   if (footerIdx < 1 || !lines.slice(0, footerIdx).some(line => /^›(?:\s|$)/.test(line.trimStart()))) return null;
   const footer = lines[footerIdx]!.trim();
-  const hint = CODEX_HINT_CONTEXT_LINE.exec(footer);
+  const hint = CODEX_NATIVE_GAUGE.exec(footer);
   // The built-in hint can show 100% before Codex has its first usage sample.
   if (hint?.[1] === "100") return null;
   const match = hint ?? CODEX_CONTEXT_ITEM.exec(footer);

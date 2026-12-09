@@ -288,6 +288,8 @@ describe("parseCodexContextRemaining", () => {
     expect(parseCodexContextRemaining("")).toBeNull();
     expect(parseCodexContextRemaining("›\n  ? for shortcuts      23% context left")).toBe(23);
     expect(parseCodexContextRemaining("›\n  ← for agents · ? for shortcuts      23% context left")).toBe(23);
+    expect(parseCodexContextRemaining("›\n  Plan mode (⇧tab to cycle) · 24% context left")).toBe(24);
+    expect(parseCodexContextRemaining("›\n  ? for shortcuts      24% context left · ⚠ 5 warnings · f2 to view")).toBe(24);
     expect(parseCodexContextRemaining("›\n  ? for shortcuts      100% context left")).toBeNull();
     expect(parseCodexContextRemaining("›\n  23% context left")).toBe(23);
     expect(parseCodexContextRemaining("›\n  Context 23% left")).toBe(23);
@@ -666,6 +668,9 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     // A working composer or a hidden gauge keeps the notice in the outbox.
     livePaneText = await Bun.file("src/fixtures/codex-snapshot-input-fail-6.txt").text();
     livePaneText = livePaneText.replace("86% left", "24% left");
+    await drainOutbox(codexAgent, queueDir);
+    expect(await readOutbox(queueDir)).toHaveLength(1);
+    livePaneText = "› \x1b[2mAsk Codex to do anything\x1b[0m\n  Context 24% left\n  ← for agents · esc to interrupt";
     await drainOutbox(codexAgent, queueDir);
     expect(await readOutbox(queueDir)).toHaveLength(1);
     livePaneText = "›\n  ? for shortcuts";

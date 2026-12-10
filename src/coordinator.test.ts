@@ -2342,8 +2342,13 @@ describe("system Codex coordinator lifecycle", () => {
     const { buildSystemCoordinatorAgent, resetSystemCoordinatorHasSessionFn, sendToSystemCoordinator, setSystemCoordinatorHasSessionFn } = await import("./index");
     const { drainOutbox, resetSendSpawnRunner, setSendSpawnRunner } = await import("./ib-commands");
     const { readOutbox } = await import("./outbox");
-    const client = { sendMessage: async () => { throw new Error("Unexpected Telegram reply"); } } as unknown as
-      import("./channels/telegram-client").TelegramClient;
+    const replies: string[] = [];
+    const client = {
+      sendMessage: async ({ text }: { text: string }) => {
+        replies.push(text);
+        return { ok: true, result: { message_id: 99 } };
+      },
+    } as unknown as import("./channels/telegram-client").TelegramClient;
     const dispatcher = new TelegramDispatcher({
       client, chatId: "100", allowedChatIds: ["100"], allowedUserIds: [], getCoordinatorCli: getActiveSystemCoordinatorCli,
     });
@@ -2374,6 +2379,10 @@ describe("system Codex coordinator lifecycle", () => {
       expect(await restartSystemCoordinatorFresh()).toBe(true);
       expect(await getActiveSystemCoordinatorSessionId()).not.toBe(originalSessionId);
       expect((await readOutbox(home))[0]).toEqual(queued[0]);
+      selectedPane = "%23";
+      tmuxSpawnCtx.set(() => ({ stdout: mockStream(readyPane.replace("25%", "91%")), stderr: emptyStream(), exited: Promise.resolve(0) }));
+      await dispatcher["processBatch"]([{ update_id: 2, message: { message_id: 2, chat: { id: 100 }, date: 2, text: "/context" } }]);
+      expect(replies).toEqual(["Coordinator context remaining: 25%."]);
       const writes: string[] = [];
       inputAction = cmd => {
         const pasteBuffer = /paste-buffer -d -p -r -b (\S+)/.exec(cmd.at(-1)!)?.[1];
@@ -2387,6 +2396,7 @@ describe("system Codex coordinator lifecycle", () => {
     } finally {
       sendCtx.reset();
       resetSendSpawnRunner();
+      tmuxSpawnCtx.reset();
       resetSystemCoordinatorHasSessionFn();
       resetMessageCache();
     }

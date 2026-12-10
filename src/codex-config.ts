@@ -237,6 +237,9 @@ export async function preflightCoordinatorCodexConfig(
           if (!Array.isArray(config.notify) || config.notify.length !== 0) {
             throw new Error("could not disable the inherited Codex notify command for the coordinator");
           }
+          if (config.check_for_update_on_startup !== false) {
+            throw new Error("could not disable the interactive Codex update prompt for the coordinator");
+          }
           if ((config.model_provider ?? "openai") !== provider) {
             throw new Error(`effective Codex configuration does not select the ${provider} model provider`);
           }
@@ -656,6 +659,7 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
       "-c", "features.hooks=true",
       "-c", "features.plugins=false",
       "-c", "notify=[]",
+      "-c", "check_for_update_on_startup=false",
       // A shared daemon can keep an already-running thread's old config on resume.
       "--no-daemon",
     );

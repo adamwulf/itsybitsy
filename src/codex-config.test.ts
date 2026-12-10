@@ -47,7 +47,7 @@ describe("Codex coordinator hook admission", () => {
     const { args } = buildCodexLaunchArgs({ ...repo, cli: "codex" });
     expect(args).toEqual(expect.arrayContaining([
       'model_provider="openai"', 'openai_base_url=""', 'chatgpt_base_url="https://chatgpt.com/backend-api/"',
-      "features.plugins=false", "--no-daemon",
+      "features.plugins=false", "check_for_update_on_startup=false", "--no-daemon",
     ]));
     const state = args.find(arg => arg.startsWith("hooks.state="))!;
     const { hooks } = Bun.TOML.parse(state) as { hooks: { state: Record<string, unknown> } };

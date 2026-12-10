@@ -54,6 +54,7 @@ import {
   getActiveSystemCoordinatorModel,
   getActiveSystemCoordinatorSessionId,
   getVerifiedSystemCodexLaunch,
+  isSystemCoordinatorDeliveryPaneLive,
   recordSystemCodexSession,
   acknowledgeSystemCodexStartup,
   systemCodexStartupPrompt,
@@ -2173,6 +2174,11 @@ describe("system Codex coordinator lifecycle", () => {
     expect(systemCoordinatorSessionProbeArgs(IB_COORDINATOR_SESSION)).toEqual([
       join(account, "tmux"), "-S", "/test/socket", "has-session", "-t", "=ib-coordinator:",
     ]);
+    await waitForCoordinatorPaneRegistration();
+    selectedPane = "%23";
+    expect(await isSystemCoordinatorDeliveryPaneLive()).toBe(true);
+    expect(calls.at(-1)?.slice(0, 8)).toEqual([join(account, "tmux"), "-S", "/test/socket", "-u", "display-message", "-p", "-t", "%22"]);
+    selectedPane = "%22";
     const message = `${"x".repeat(499)}🌲\nDon't expand $HOME or #{pane_id}. This is a backslash: \\;`;
     const queued = await enqueueOutbox(home, { message, fromAgent: "", raw: true });
     const writes: string[] = [];

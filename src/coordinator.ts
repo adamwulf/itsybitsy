@@ -10,7 +10,7 @@ import { accountHome, userHome } from "./home";
 import { readFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
-import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureTmuxOutput, runCoordinatorCommand, spawnCtx as tmuxCaptureCtx } from "./tmux-poller";
+import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureTmuxOutput, isDeliveryPaneLive, runCoordinatorCommand, spawnCtx as tmuxCaptureCtx } from "./tmux-poller";
 import { isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms, processStartEpochSecondsCtx } from "./agents";
 import { STARTUP_MARKERS, claudeLoginCodePrompt, codexFolderTrustSelection, isCodexTmuxOutput, parseState, parseCodexState, stripAnsi, stripTrailingBlanks } from "./parse-state";
 import { logToWatchLog, getWatchLogPath } from "./watch-log";
@@ -1042,6 +1042,16 @@ function runBoundCoordinatorTmux(binding: CoordinatorTmux, args: string[], stdin
     return proc;
   };
   return runCoordinatorCommand([binding.executable, "-S", binding.socket, "-u", ...args], 2000, runner);
+}
+
+/** A peer can enqueue while the bound pane is starting or busy. */
+export async function isSystemCoordinatorDeliveryPaneLive(): Promise<boolean> {
+  const launch = readSystemCodexLaunch();
+  if (!launch) return !hasSystemCodexLaunchRecord(itsybitsyHome()) && await isDeliveryPaneLive(IB_COORDINATOR_SESSION);
+  const result = await runBoundCoordinatorTmux(launch, ["display-message", "-p", "-t", launch.paneId, CODEX_PANE_FORMAT]);
+  const [session, pane, dead, pid, , launchId] = result.text.trimEnd().split("\t");
+  return result.code === 0 && session === IB_COORDINATOR_SESSION && pane === launch.paneId && dead === "0" &&
+    pid === String(launch.panePid) && launchId === launch.launchId;
 }
 
 function codexPaneCondition(launch: SystemCodexPane, checks: string[] = []): string {

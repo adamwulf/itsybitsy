@@ -111,7 +111,7 @@ import { getTmuxWidthForAgent } from "./tui/widths";
 import {
   IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId,
   getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt,
-  getActiveSystemCoordinatorModel, getActiveSystemCoordinatorSessionId, systemCoordinatorDeliveryTarget,
+  getActiveSystemCoordinatorModel, getActiveSystemCoordinatorSessionId, isSystemCoordinatorDeliveryPaneLive, systemCoordinatorDeliveryTarget,
   pasteSystemCodexDraft, submitSystemCodexDraft, hasSystemCodexLaunchRecord, type SystemCodexLaunch,
 } from "./coordinator";
 import { loadAgentType, agentTypeExists, metaCanSpawnChildren } from "./agent-types";
@@ -5124,7 +5124,8 @@ export async function sendMessage(
     }
     if (opts?.peerSend) {
       const { isDeliveryPaneLive } = await import("./tmux-poller");
-      const probe = () => waitForIO(opts.peerSend!, () => isDeliveryPaneLive(tmuxSession));
+      const system = agent.id === IB_COORDINATOR_SESSION && tmuxSession === IB_COORDINATOR_SESSION;
+      const probe = () => waitForIO(opts.peerSend!, system ? isSystemCoordinatorDeliveryPaneLive : () => isDeliveryPaneLive(tmuxSession));
       let live = await probe();
       if (live && opts.peerSend.prepareMessage) {
         outgoing = await opts.peerSend.prepareMessage();

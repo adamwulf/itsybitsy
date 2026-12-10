@@ -427,14 +427,8 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
   } else {
     args.push("-c", "sandbox_workspace_write.network_access=true");
   }
-  // Disable the "Co-authored-by: Codex <noreply@openai.com>" commit trailer.
-  // codex's commit_attribution is a TOML string — an empty string in TOML
-  // is `""` (two adjacent double quotes); when codex sees this it skips
-  // appending the trailer entirely. User preference: commits made by codex
-  // agents should look like normal local commits.
-  args.push("-c", 'commit_attribution=""');
   // Reasoning effort: push `-c model_reasoning_effort="<level>"` following the
-  // same TOML-string-literal convention as commit_attribution / log_dir. The
+  // same TOML-string-literal convention as log_dir. The
   // value is the already-mapped codex subset (low/medium/high) from
   // mapEffortForCodex. Re-validate defensively here — this file is paranoid
   // about anything it interpolates into a TOML-in-shell string, and the codex

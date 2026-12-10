@@ -39,7 +39,7 @@ export async function recordRepoCodexSession(
     // from this same process (such as /clear) may rotate the live session.
     if (startup.phase !== "ready" && (startup.sessionId ?? meta.codex_session_id ?? sessionId) !== sessionId) return null;
     meta.repo_codex_startup = { ...startup, sessionId };
-    if (!meta.codex_session_id) meta.codex_session_id = sessionId;
+    meta.codex_session_id = sessionId;
   });
 }
 

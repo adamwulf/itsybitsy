@@ -124,6 +124,15 @@ permissions:
     });
     expect((await merge(ancestry)).actions).toMatchObject([{ name: "mergeAgent", args: [{ id: child.id, repoPath: repo }, cwd, { keep: false }] }]);
     expect(await merge(human)).toMatchObject({ exitCode: 1, actions: [], stderr: expect.stringContaining("cannot verify the shared-checkout") });
+
+    const nextSessionId = crypto.randomUUID();
+    const launcherMeta = await meta();
+    launcherMeta.repo_codex_startup.phase = "ready";
+    await Bun.write(join(agent.agentDir, "meta.json"), JSON.stringify(launcherMeta));
+    await hook("session-start", { source: "clear", session_id: nextSessionId });
+    expect(await meta()).toMatchObject({
+      codex_session_id: nextSessionId, repo_codex_startup: { phase: "ready", sessionId: nextSessionId },
+    });
   } finally {
     await cli.cleanup();
   }

@@ -145,6 +145,7 @@ export class SourceIndex {
       ON CONFLICT(id) DO UPDATE SET path = excluded.path, name = excluded.name
     `).run(id, repo.path, repo.name);
     this.db.query("INSERT OR IGNORE INTO repo_history_paths VALUES (?, ?)").run(id, repo.path);
+    this.db.query("INSERT OR IGNORE INTO repo_history_paths VALUES (?, ?)").run(id, canonical);
     if (stable) {
       this.db.query("UPDATE sources SET repo_identity = ? WHERE repo_identity = ?").run(id, `path:${canonical}`);
     }
@@ -223,12 +224,21 @@ export class SourceIndex {
     const revise = this.db.query("UPDATE source_events SET revision = ? WHERE source_id = ? AND event_key = ?");
     const remove = this.db.query("DELETE FROM source_events WHERE source_id = ? AND event_key = ?");
     const removeEmpty = this.db.query(`
-      DELETE FROM sources WHERE id = ? AND NOT EXISTS(SELECT 1 FROM source_events WHERE source_id = ?) RETURNING id
+      DELETE FROM sources WHERE id = ? AND NOT EXISTS(SELECT 1 FROM source_events WHERE source_id = sources.id)
+        AND (json_extract(diagnostics, '$.unverifiedFork') IS NULL OR
+          NOT EXISTS(SELECT 1 FROM source_checkpoints WHERE source_id = sources.id))
+      RETURNING id
     `);
-    const removeCorrectedCheckpoints = this.db.query(`
-      DELETE FROM source_events WHERE source_id = ? AND
-        (event_key IN (SELECT checkpoint_key FROM source_checkpoints WHERE source_id = ?)
-        OR event_key IN (SELECT 'interval:' || checkpoint_key FROM source_checkpoints WHERE source_id = ?))
+    const removedUsage = this.db.query<{ event_key: string; revision: number; observation: string }, [number, number, number, number]>(`
+      SELECT event_key, revision, observation FROM source_events WHERE source_id = ?
+        AND event_key NOT IN (SELECT event_key FROM source_events WHERE source_id = ?)
+        AND (event_key IN (SELECT checkpoint_key FROM source_checkpoints WHERE source_id = ?)
+          OR event_key IN (SELECT 'interval:' || checkpoint_key FROM source_checkpoints WHERE source_id = ?))
+    `);
+    const rememberRemoval = this.db.query("INSERT INTO source_events VALUES (?, ?, ?, ?)");
+    const matchCheckpoints = this.db.query(`
+      DELETE FROM source_checkpoints WHERE source_id = ? AND
+        checkpoint_key IN (SELECT checkpoint_key FROM source_checkpoints WHERE source_id = ?)
     `);
     for (const { id } of candidates) {
       for (const row of paired.all(id, replacement)) {
@@ -237,15 +247,27 @@ export class SourceIndex {
         if (before.claudeFinal && !after.claudeFinal) continue;
         if ((before.claudeBlocks ?? 0) > (after.claudeBlocks ?? 0) &&
             after.output !== null && (before.output ?? -1) > after.output &&
-            before.claudeOutputs?.includes(after.output)) continue;
+            after.claudeSnapshots?.every(snapshot => before.claudeSnapshots?.includes(snapshot))) continue;
         const changedCounters = before.input !== after.input || before.output !== after.output ||
           before.cacheRead !== after.cacheRead || before.cacheWrite !== after.cacheWrite || before.reasoning !== after.reasoning;
         const revision = changedCounters ? Math.max(row.revision + 1, Date.now()) : row.revision;
         revise.run(Math.max(revision, row.published), replacement, row.event_key);
         remove.run(id, row.event_key);
       }
-      if (previous.kind === "codex") removeCorrectedCheckpoints.run(id, replacement, replacement);
-      if (removeEmpty.get(id, id)) this.db.query("DELETE FROM source_checkpoints WHERE source_id = ?").run(id);
+      if (previous.kind === "codex") {
+        for (const row of removedUsage.all(id, replacement, replacement, replacement)) {
+          const old: UsageEvent = JSON.parse(row.observation);
+          const revision = old.suppressed ? row.revision : Math.max(row.revision + 1, Date.now());
+          const tombstone: UsageEvent = {
+            key: row.event_key, time: old.time, model: old.model, input: null, output: null,
+            cacheRead: null, cacheWrite: null, reasoning: null, counters: {}, suppressed: true,
+          };
+          rememberRemoval.run(replacement, tombstone.key, JSON.stringify(tombstone), revision);
+          remove.run(id, row.event_key);
+        }
+        matchCheckpoints.run(id, replacement);
+      }
+      if (removeEmpty.get(id)) this.db.query("DELETE FROM source_checkpoints WHERE source_id = ?").run(id);
     }
   }
 
@@ -261,7 +283,7 @@ export class SourceIndex {
     const merged = earlier ? mergeEvent(earlier, event) : event;
     if (earlier?.claudeBlocks && event.claudeBlocks) {
       merged.claudeBlocks = earlier.claudeBlocks + event.claudeBlocks;
-      merged.claudeOutputs = [...new Set([...(earlier.claudeOutputs ?? []), ...(event.claudeOutputs ?? [])])];
+      merged.claudeSnapshots = [...new Set([...(earlier.claudeSnapshots ?? []), ...(event.claudeSnapshots ?? [])])];
     }
     this.db.query(`
       INSERT INTO source_events(source_id, event_key, observation) VALUES (?, ?, ?)

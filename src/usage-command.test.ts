@@ -351,6 +351,9 @@ describe("ib usage scan", () => {
       const first = await scan(fixture);
       expect(first.tokens.standalone.input).toBe(120);
       expect(first.unbucketed.standalone.input).toBe(30);
+      await write(join(fixture.home, ".codex", "archived_sessions", "backup.jsonl"),
+        prefix + checkpoint(2, 150, 20));
+      expect((await scan(fixture)).unbucketed.standalone.input).toBe(30);
       await Bun.write(source, prefix + checkpoint(2, 120, 20));
       const corrected = await scan(fixture);
       expect(corrected.tokens.standalone.input).toBe(120);

@@ -56,7 +56,8 @@ export interface UsageEvent extends Tokens {
   claudeResponse?: boolean;
   claudeFinal?: boolean;
   claudeBlocks?: number;
-  claudeOutputs?: number[];
+  claudeSnapshots?: string[];
+  suppressed?: boolean;
   codexRequest?: boolean;
   turnId?: string | null;
   forkUnverified?: boolean;

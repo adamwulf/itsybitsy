@@ -88,6 +88,7 @@ function reconcileCodexSessions(sessions: Map<string, Session>, warnings: Warnin
   const snapshotKeys = new Map<string, Set<string>>();
   for (const session of sessions.values()) {
     if (session.harness !== "codex") continue;
+    for (const [key, { event }] of session.events) if (event.suppressed) session.events.delete(key);
     const keys = [...session.events.values()].map(({ event }) => snapshotKey(event)).filter((key): key is string => !!key);
     snapshotKeys.set(session.id, new Set(keys));
   }

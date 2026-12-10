@@ -97,7 +97,7 @@ function claude(record: RecordObject, state: ParserState, diagnostics: Diagnosti
     cacheRead: raw.cache_read_input_tokens ?? null, cacheWrite: raw.cache_creation_input_tokens ?? null,
     reasoning, counters: raw, claudeResponse: true,
     claudeFinal: !!asString(message.stop_reason), claudeBlocks: 1,
-    claudeOutputs: raw.output_tokens === undefined ? [] : [raw.output_tokens],
+    claudeSnapshots: [JSON.stringify([record.apiBlockIndex, record.uuid, message.stop_reason, raw])],
     originSessionId: session.parentId && sessionId === session.parentId ? session.id : sessionId,
   };
   if (!hasCounters(event)) diagnostics.missingCounters++;
@@ -279,10 +279,19 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
   const events: UsageEvent[] = [];
   const measured = Object.fromEntries(Object.entries(last).filter(([field, value]) =>
     available[field] !== undefined && value <= available[field]));
-  if (omittedLast || anyPositive(measured)) {
+  const coherent = CODEX_SPLIT_FIELDS.every(field =>
+    last[field] === undefined || available[field] === undefined || last[field] <= available[field]);
+  const corroborated = coherent && CODEX_SPLIT_FIELDS.some(field => (measured[field] ?? 0) > 0 &&
+    (!state.session.forkedFrom || previous?.[field] !== undefined));
+  if (omittedLast || corroborated) {
     for (const [field, value] of Object.entries(last)) {
       if (total[field] === undefined) measured[field] = value;
     }
+  } else if (CODEX_SPLIT_FIELDS.some(field => total[field] === undefined && (last[field] ?? 0) > 0)) {
+    diagnostics.ambiguousLastUsage = (diagnostics.ambiguousLastUsage ?? 0) + 1;
+  }
+  if (state.session.forkedFrom && previous && !recordedRequest && !corroborated) {
+    for (const field of CODEX_SPLIT_FIELDS) if (previous[field] === undefined) delete measured[field];
   }
   if (recordedRequest && !previouslyIdentified) {
     state.knownRequestIds.push(eventId);
@@ -373,6 +382,9 @@ export function parseLine(harness: Harness, line: string, state: ParserState, di
 /** Claude logs can emit several content blocks of one response; keep one
  * observation with the most complete counter snapshot and its first time. */
 export function mergeEvent(first: UsageEvent, second: UsageEvent, prefer?: "first" | "second"): UsageEvent {
+  if (first.suppressed || second.suppressed) {
+    return prefer === "first" ? first : prefer === "second" ? second : first.suppressed ? first : second;
+  }
   const fields = ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const;
   const preferred = !!first.codexRequest !== !!second.codexRequest ? first.codexRequest ? first : second :
     first.baseline !== second.baseline ? first.baseline ? second : first :

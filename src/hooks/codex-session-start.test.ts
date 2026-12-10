@@ -44,18 +44,21 @@ describe("hookCodexSessionStart — meta.codex_session_id capture (gate (f))", (
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  test("writes codex_session_id on first firing", async () => {
+  test("writes the Codex session ID and reported transcript on first firing", async () => {
+    const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+    const path = join(tempDir, `rollout-2026-12-10T12-00-00-${sessionId}.jsonl`);
     const { capture, restore } = captureStdout();
     try {
       await hookCodexSessionStart("agent-test01", {
-        rawStdin: JSON.stringify({ session_id: "rollout-aaaa", cwd: agentDir }),
+        rawStdin: JSON.stringify({ session_id: sessionId, transcript_path: path, cwd: agentDir }),
         agentDirOverride: agentDir,
       });
     } finally {
       restore();
     }
     const meta = await Bun.file(join(agentDir, "meta.json")).json();
-    expect(meta.codex_session_id).toBe("rollout-aaaa");
+    expect(meta.codex_session_id).toBe(sessionId);
+    expect(meta.transcript).toEqual({ sessionId, path });
 
     // Also: state is flipped to "running"
     expect(meta.state).toBe("running");

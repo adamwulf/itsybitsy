@@ -139,7 +139,8 @@ import {
   resetSandboxProxyKillForTesting,
   isRunningAsAgent,
 } from "./agent-lifecycle";
-import { setUserHome, resetUserHome } from "./home";
+import { setUserHome, resetUserHome, userHome } from "./home";
+import { encodeClaudeProjectPath } from "./auto-compact";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import type { AgentState } from "./parse-state";
 import type { SpawnFn, SpawnResult } from "./types";
@@ -2130,6 +2131,32 @@ describe("retireAgent (native)", () => {
 
     expect(result.ok).toBe(true);
     expect(result.stdout).toBe("Closed agent: agent-abc");
+  });
+
+  test("retire copies the current Claude transcript after the conversation was cleared", async () => {
+    const agent = makeAgent("agent-abc", tempDir, "stopped", { worktree: false });
+    const agentDir = join(tempDir, ".itsybitsy", "agents", agent.id);
+    const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+    const project = join(userHome(), ".claude", "projects", encodeClaudeProjectPath(tempDir));
+    const path = join(project, `${sessionId}.jsonl`);
+    const transcript = '{"type":"user","message":"new conversation"}\n';
+    await Bun.write(path, transcript);
+    await Bun.write(join(project, `${agent.meta.session_id}.jsonl`), '{"type":"user","message":"old conversation"}\n');
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ ...agent.meta, transcript: { sessionId, path } }));
+    const runner = mockSpawnFnWithFailures(spawnCalls, cmd => cmd.includes("has-session") || cmd.includes("pgrep"));
+    lifecycleSpawnCtx.set(runner);
+    setKillPauseSpawnRunner(runner);
+
+    const result = await retireAgent(agent);
+
+    expect(result.ok).toBe(true);
+    expect(result.stderr).toBe("");
+    const archiveRoot = join(tempDir, ".itsybitsy", "archive");
+    const [archive] = await readdir(archiveRoot);
+    const archived = join(archiveRoot, archive!, "transcript.jsonl");
+    expect(await Bun.file(archived).text()).toBe(transcript);
+    expect(await Bun.file(path).text()).toBe(transcript);
+    expect((await lstat(archived)).mode & 0o777).toBe(0o600);
   });
 
   test("retire uses checked authenticated seal cleanup when direct deletion is denied", async () => {
@@ -5591,6 +5618,33 @@ describe("mergeAgent (native)", () => {
     // A merge with commits reports the target branch + full 40-char merge SHA.
     expect(result.stdout).toBe(`Closed agent: agent-abc (merged to main at ${MERGE_HEAD_SHA})`);
     expect(MERGE_HEAD_SHA).toHaveLength(40);
+  });
+
+  test.each([false, true])("merge (keep=%p) only archives the agy transcript when closing the agent", async keep => {
+    const { agent, agentDir } = await makeFixtureAgent(tempDir);
+    agent.meta.model = "agy:gemini";
+    agent.meta.agy_conversation_id = "deadbeef-1234-5678-90ab-cdef00001111";
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify(agent.meta));
+    const path = join(userHome(), ".gemini", "antigravity-cli", "brain", agent.meta.agy_conversation_id,
+      ".system_generated", "logs", "transcript_full.jsonl");
+    const transcript = '{"type":"PLANNER_RESPONSE","content":"done"}\n';
+    await Bun.write(path, transcript);
+    const runner = makeMergeMock();
+    lifecycleSpawnCtx.set(runner);
+    setMergeSpawnRunner(runner);
+
+    const result = await mergeAgent(agent, tempDir, { keep });
+
+    expect(result.ok).toBe(true);
+    expect(result.stderr).toBe("");
+    expect(await Bun.file(path).text()).toBe(transcript);
+    const archiveRoot = join(tempDir, ".itsybitsy", "archive");
+    if (keep) {
+      expect(existsSync(archiveRoot)).toBe(false);
+    } else {
+      const [archive] = await readdir(archiveRoot);
+      expect(await Bun.file(join(archiveRoot, archive!, "transcript.jsonl")).text()).toBe(transcript);
+    }
   });
 
   test.each(["merge", "retire"])("%s reports the directory and reason when final removal fails", async command => {

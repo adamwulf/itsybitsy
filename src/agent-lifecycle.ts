@@ -39,6 +39,7 @@ import { pruneAgentFromAllTeams } from "./teams";
 import { logWarning } from "./watch-log";
 import { formatLogTimestamp } from "./log-timestamp";
 import { withPinnedRegularFile } from "./pinned-directory";
+import { archiveAgentTranscript } from "./agent-transcript";
 
 /** Spawn context for agent lifecycle operations */
 export const spawnCtx = new SpawnContext();
@@ -615,8 +616,9 @@ export async function archiveAgent(
   repoPath: string,
   agentId: string,
   agentDir: string,
-  preparedRetirement?: PreparedRetirement,
+  options: { preparedRetirement?: PreparedRetirement; closingMerge?: boolean } = {},
 ): Promise<ArchiveAgentResult> {
+  const { preparedRetirement, closingMerge } = options;
   // Eager teardown prune FIRST, unconditionally (§16.5): a torn-down agent must
   // be removed from every team it belonged to even when there are no artifacts
   // to archive. Pruning is by id only and never emits a notice.
@@ -671,6 +673,15 @@ export async function archiveAgent(
     return { archivePath: null, prunedTeams, warnings };
   }
   await mkdir(archiveFolder, { recursive: true });
+
+  if (identity.meta && (preparedRetirement || closingMerge)) {
+    const checkout = identity.meta.worktree ? join(agentDir, "repo") : repoPath;
+    try {
+      await archiveAgentTranscript(identity.meta, checkout, archiveFolder);
+    } catch (err) {
+      warnings.push(`Warning: could not archive transcript for '${agentId}': ${(err as Error).message}`);
+    }
+  }
 
   // output.log — move
   if (hasOutput) {
@@ -983,7 +994,7 @@ export async function teardownAgent(
     repoPath,
     agentId,
     agentDir,
-    preparedRetirement,
+    { preparedRetirement },
   );
 
   // 9. Finish external lifecycle cleanup while agentDir/meta still exist. A

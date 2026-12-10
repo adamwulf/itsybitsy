@@ -7659,6 +7659,7 @@ describe("readAgentMeta mtime cache", () => {
     // object/array field is added to AgentMeta, this literal stops compiling
     // ("Property '<field>' is missing") — the type-level half of the guard.
     const REQUIRED_DEEP_COPY: Record<NestedMutableKeys<AgentMeta>, true> = {
+      transcript: true,
       spawned_by: true,
       paths: true,
       sandbox: true,
@@ -7668,9 +7669,11 @@ describe("readAgentMeta mtime cache", () => {
 
     // Construct a meta with every known nested mutable field populated.
     const spawnedBy: SpawnedBy = { agent_id: "spawner-1", repo_path: "/orig/path" };
+    const transcript = { sessionId: "abc123", path: "/original/transcript.jsonl" };
     await Bun.write(join(tempDir, "meta.json"), JSON.stringify({
       id: "agent-deepcopy",
       tmux_session: "ib-orig",
+      transcript,
       spawned_by: spawnedBy,
       paths: {
         allowRead: ["/original/read"],
@@ -7703,6 +7706,7 @@ describe("readAgentMeta mtime cache", () => {
     }
 
     // Mutate every nested field on the first copy.
+    if (first.meta?.transcript) first.meta.transcript.path = "/polluted/transcript.jsonl";
     if (first.meta?.spawned_by) {
       first.meta.spawned_by.agent_id = "POLLUTED";
       first.meta.spawned_by.repo_path = "/polluted/path";
@@ -7720,6 +7724,7 @@ describe("readAgentMeta mtime cache", () => {
 
     // A fresh read must see the original canonical values — no leak.
     const second = await readAgentMeta(tempDir);
+    expect(second.meta?.transcript).toEqual(transcript);
     expect(second.meta?.spawned_by?.agent_id).toBe("spawner-1");
     expect(second.meta?.spawned_by?.repo_path).toBe("/orig/path");
     expect(second.meta?.sandbox).toEqual({

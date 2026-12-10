@@ -9,6 +9,7 @@ import { AGENT_CWD_PATTERN, SYSTEM_AGENT_ID, systemCoordinatorHome } from "./sha
 import { loadAgentType } from "../agent-types";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE, isCoordinatorType } from "../coordinator-type-names";
 import { writeAgentState } from "../agents";
+import { recordAgentTranscript } from "../agent-transcript";
 import { logAgent } from "../agent-lifecycle";
 import { listTeams } from "../teams";
 import { listRepos } from "../registry";
@@ -917,6 +918,9 @@ export async function hookSessionStart(rawStdin?: string, agentIdArg?: string): 
   // "waiting" agents must not be overwritten.
   if (metaJson && metaJson.state === "creating" && agentDirForState) {
     await writeAgentState(agentDirForState, "running");
+  }
+  if (metaJson && agentDirForState) {
+    await recordAgentTranscript(agentDirForState, data.session_id, data.transcript_path);
   }
 
   const ctx = detectRole(roleCwd, metaJson, agentIdArg);

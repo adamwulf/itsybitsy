@@ -285,6 +285,7 @@ Archive moves agent artifacts to `.itsybitsy/archive/<YYYYMMDD-HHMMSS>-<agent-id
 | File | Action |
 |------|--------|
 | `output.log` | Move |
+| `transcript.jsonl` | Copy the harness transcript on retire or closing merge. A compressed Codex rollout is copied as `transcript.jsonl.zst`. |
 | `agent.log` | Copy |
 | `meta.json` | Copy |
 | `settings.local.json` | Move |
@@ -296,6 +297,16 @@ Archive moves agent artifacts to `.itsybitsy/archive/<YYYYMMDD-HHMMSS>-<agent-id
 
 Merge and nuke continue to create historical archives without
 `retirement.json`; those archives are intentionally not rehirable.
+
+The transcript is copied after stopping the session. Claude and Codex
+SessionStart hooks record the reported session ID and path in `meta.json`
+without changing the ID used for resume. An archive checks the reported path
+against the harness store. It can also resolve Claude and agy transcripts from
+their IDs and look up a Codex rollout by ID in `sessions` and
+`archived_sessions` under `CODEX_HOME` (default `~/.codex`). Fugu and LM Studio
+use the Codex store. A session that never wrote a transcript can still be
+archived. Read and copy errors produce a warning and the remaining teardown
+continues.
 
 ### 1.7.1 Rehiring
 

@@ -880,6 +880,20 @@ describe("hookSessionStart — stale 'creating' state correction", () => {
     expect(state).toBe("waiting");
   });
 
+  test("records the transcript of the current session independently of the resume ID", async () => {
+    const { agentDir, cwd } = await setup("running");
+    const metaPath = join(agentDir, "meta.json");
+    const resumeId = "12345678-1234-5678-90ab-cdef00001111";
+    const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+    const path = join(tempDir, `${sessionId}.jsonl`);
+    const meta = await Bun.file(metaPath).json();
+    await Bun.write(metaPath, JSON.stringify({ ...meta, session_id: resumeId }));
+
+    await hookSessionStart(JSON.stringify({ cwd, source: "clear", session_id: sessionId, transcript_path: path }));
+
+    expect(await Bun.file(metaPath).json()).toMatchObject({ session_id: resumeId, transcript: { sessionId, path } });
+  });
+
   test("meta.state === 'complete' is preserved (session resume)", async () => {
     const { agentDir, cwd } = await setup("complete");
     const stdin = JSON.stringify({ cwd });

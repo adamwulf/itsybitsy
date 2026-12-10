@@ -140,6 +140,68 @@ describe("agent-lifecycle", () => {
   // ── archiveAgent ───────────────────────────────────────────────────────
 
   describe("archiveAgent", () => {
+    test.each([
+      { model: "codex:gpt-5.5", folder: "sessions/2026/12/10", reported: true, suffix: ".jsonl" },
+      { model: "fugu:default", folder: "sessions/2026/12/10", reported: false, suffix: ".jsonl" },
+      { model: "lmstudio:local", folder: "archived_sessions", reported: false, suffix: ".jsonl.zst" },
+    ])("copies the $model rollout from $folder", async ({ model, folder, reported, suffix }) => {
+      const repo = await makeTempRepo();
+      const agentId = "agent-transcript";
+      const agentDir = join(repo, ".itsybitsy", "agents", agentId);
+      const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+      const codexStore = join(repo, "home", ".codex");
+      const originalCodexHome = process.env.CODEX_HOME;
+      process.env.CODEX_HOME = codexStore;
+      try {
+        const path = join(codexStore, folder, `rollout-2026-12-10T12-00-00-${sessionId}${suffix}`);
+        const transcript = new TextEncoder().encode(`${JSON.stringify({ type: "session_meta", payload: { id: sessionId } })}\n`);
+        const bytes = suffix.endsWith(".zst") ? Uint8Array.from(Bun.zstdCompressSync(transcript)) : transcript;
+        await Bun.write(path, bytes);
+        if (reported) {
+          // Prefer the specific file reported by the hook over a directory scan.
+          await Bun.write(join(codexStore, folder, `rollout-2026-12-10T00-00-00-${sessionId}${suffix}`), "other rollout\n");
+        }
+        await Bun.write(join(agentDir, "meta.json"), JSON.stringify({
+          id: agentId, model, codex_session_id: sessionId,
+          ...(reported ? { transcript: { sessionId, path } } : {}),
+        }));
+
+        const result = await archiveAgent(repo, agentId, agentDir, { closingMerge: true });
+
+        expect(result.warnings).toEqual([]);
+        expect(await Bun.file(join(result.archivePath!, `transcript${suffix}`)).bytes()).toEqual(bytes);
+        expect(await Bun.file(path).bytes()).toEqual(bytes);
+      } finally {
+        if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = originalCodexHome;
+        await rm(repo, { recursive: true, force: true });
+      }
+    });
+
+    test("warns when a transcript is a symlink and still archives metadata", async () => {
+      const repo = await makeTempRepo();
+      const agentId = "agent-transcript";
+      const agentDir = join(repo, ".itsybitsy", "agents", agentId);
+      const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+      const logs = join(repo, "home", ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
+      try {
+        await mkdir(logs, { recursive: true });
+        await Bun.write(join(repo, "private.jsonl"), "private content\n");
+        await symlink(join(repo, "private.jsonl"), join(logs, "transcript_full.jsonl"));
+        await Bun.write(join(agentDir, "meta.json"), JSON.stringify({
+          id: agentId, model: "agy:gemini", agy_conversation_id: sessionId,
+        }));
+
+        const result = await archiveAgent(repo, agentId, agentDir, { closingMerge: true });
+
+        expect(result.warnings).toContainEqual(expect.stringContaining("could not archive transcript"));
+        expect(await Bun.file(join(result.archivePath!, "transcript.jsonl")).exists()).toBe(false);
+        expect(await Bun.file(join(result.archivePath!, "meta.json")).exists()).toBe(true);
+      } finally {
+        await rm(repo, { recursive: true, force: true });
+      }
+    });
+
     test("archives output.log, agent.log, meta.json", async () => {
       const dir = await makeTempRepo();
       const repoPath = dir;

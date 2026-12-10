@@ -78,6 +78,8 @@ export interface SpawnedBy {
 export interface AgentMeta {
   id: string;
   session_id: string;
+  /** Latest transcript location reported by the harness, checked again at archive time. */
+  transcript?: { sessionId: string; path: string };
   /**
    * Codex agents track their own rollout/session id here for `codex resume`;
    * claude agents leave it unset (they reuse the generated `session_id` UUID).
@@ -1775,6 +1777,7 @@ export function agentIdentityError(meta: Record<string, unknown> | null, directo
 function copyAgentMeta(meta: AgentMeta): AgentMeta {
   return {
     ...meta,
+    ...(meta.transcript ? { transcript: { ...meta.transcript } } : {}),
     repo_codex_startup: meta.repo_codex_startup ? { ...meta.repo_codex_startup } : undefined,
     spawned_by: meta.spawned_by ? { ...meta.spawned_by } : meta.spawned_by,
     paths: meta.paths

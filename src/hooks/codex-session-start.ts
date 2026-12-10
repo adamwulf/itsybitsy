@@ -22,6 +22,7 @@
 import { join } from "path";
 import { isValidAgentId } from "../validation";
 import { writeAgentState } from "../agents";
+import { recordAgentTranscript } from "../agent-transcript";
 import { captureCodexSessionId } from "./codex-pre-tool-use";
 import { resolveCodexHookLocation, resolveCodexPreflightLocation, type ResolvedAgentContext } from "./agent-context";
 import { detectRole } from "./session-start";
@@ -115,6 +116,10 @@ Use \`ib list --manager ${agentId}\` and \`ib look <id>\` to check progress. You
       if (parseRepoCodexStartup(shared.meta.repo_codex_startup)?.phase === "ready") {
         await writeAgentState(agentDir, "running");
       }
+    }
+    if (!deps?.skipMetaWrites) {
+      await recordAgentTranscript(agentDir, readDefensive(data, "session_id", "sessionId"),
+        readDefensive(data, "transcript_path", "transcriptPath"));
     }
     write(buildSessionStartOutput(roleText + coordinatorGuidance));
   } catch {

@@ -156,6 +156,16 @@ export async function preflightCoordinatorCodexVersion(executable: string, spawn
   assertSupportedCoordinatorCodexVersion(result.text);
 }
 
+/** The dashboard and an existing tmux server can have different environments.
+ * Keep the Codex configuration and credential store on the home we inspected. */
+export function coordinatorCodexEnvironment(cli?: CodexBackedCli): Record<string, string | undefined> {
+  return {
+    HOME: userHome(),
+    CODEX_HOME: process.env.CODEX_HOME || undefined,
+    ...(cli === "codex" ? { OPENAI_BASE_URL: undefined } : {}),
+  };
+}
+
 function asRecord(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("Codex returned an unreadable configuration or hook inventory");
@@ -186,7 +196,10 @@ export async function preflightCoordinatorCodexConfig(
     return [coordinatorHookKey(event), { event, ...hook }] as const;
   }));
   const env: Record<string, string | undefined> = { ...process.env, CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED: "1" };
-  if (provider === "openai") delete env.OPENAI_BASE_URL;
+  for (const [name, value] of Object.entries(coordinatorCodexEnvironment(provider === "openai" ? "codex" : undefined))) {
+    if (value === undefined) delete env[name];
+    else env[name] = value;
+  }
   const error = await probeCodexAppServer({
     command: [executable, ...argv, "app-server", "--listen", "stdio://"],
     cwd,
@@ -693,10 +706,11 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
   args.push("-c", "tui.show_tooltips=false");
   // LM Studio has no ChatGPT limits. The directory also anchors the footer
   // before the first turn reports any context usage.
-  const statusLine = input.cli === "lmstudio"
-    ? 'tui.status_line=["model-with-reasoning","current-dir","context-remaining"]'
-    : 'tui.status_line=["model-with-reasoning","context-remaining","five-hour-limit","weekly-limit"]';
-  args.push("-c", statusLine);
+  const statusLine = ["model-with-reasoning"];
+  if (system || input.cli === "lmstudio") statusLine.push("current-dir");
+  statusLine.push("context-remaining");
+  if (input.cli !== "lmstudio") statusLine.push("five-hour-limit", "weekly-limit");
+  args.push("-c", `tui.status_line=${JSON.stringify(statusLine)}`);
   // Keep codex on the terminal's normal screen instead of the alternate
   // screen. Since codex 0.158.0 the TUI defaults to the alternate screen, and
   // tmux keeps NO scrollback for an alternate-screen pane (measured:

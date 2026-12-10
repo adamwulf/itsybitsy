@@ -26,6 +26,7 @@ import { shellQuote } from "./validation";
 import type { CodexBackedCli } from "./agent-cli";
 import {
   buildCodexLaunchArgs,
+  coordinatorCodexEnvironment,
   isCodexSafeBinaryPath,
   type CodexGitRoots,
 } from "./codex-config";
@@ -62,8 +63,10 @@ function codexLaunchCommand(
   // their ancestry. Keep the Bun helper off Codex's terminal input.
   const register = `${shellQuote(input.ibBinaryPath)} write-pid ${shellQuote(input.agentId)} "$$" </dev/null 1>&2 || exit 1`;
   const launch = `exec ${sandboxPrefix}${shellQuote(input.sharedCheckout.codexBinary)} ${args}`;
-  const endpoint = input.cli === "codex" ? "unset OPENAI_BASE_URL\n" : "";
-  return `/bin/sh -c ${shellQuote(`${register}\nexport ${runtimeNames.SHARED_CODEX_LAUNCH_ENV}=1\n${endpoint}${launch}`)}`;
+  const environment = Object.entries(coordinatorCodexEnvironment(input.cli)).map(([name, value]) =>
+    value === undefined ? `unset ${name}` : `export ${name}=${shellQuote(value)}`,
+  ).join("\n");
+  return `/bin/sh -c ${shellQuote(`${register}\nexport ${runtimeNames.SHARED_CODEX_LAUNCH_ENV}=1\n${environment}\n${launch}`)}`;
 }
 
 /**

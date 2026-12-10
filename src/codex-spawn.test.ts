@@ -99,9 +99,10 @@ printf '%s\\0' "$(pwd -P)" "$@" > ${shellQuote(observation)}
     expect(argv[0]).toBe(phase === "start" ? "-m" : "resume");
     expect(argv).not.toContain("Coordinate the 'review'.");
     expect(argv).toEqual(expect.arrayContaining([
-      "--dangerously-bypass-hook-trust", "features.hooks=true", "allow_login_shell=false",
+      "--no-daemon", "features.hooks=true", "features.plugins=false", "allow_login_shell=false",
       'web_search="disabled"', "features.image_generation=false",
     ]));
+    expect(argv).not.toContain("--dangerously-bypass-hook-trust");
     if (phase === "resume") {
       expect(argv).toEqual(expect.arrayContaining([
         "019e7b21-cb7d-7f23-8674-11036ed141ef", "--model=local/model",

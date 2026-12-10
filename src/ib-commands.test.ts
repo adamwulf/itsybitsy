@@ -1,6 +1,7 @@
 import * as fsPromises from "node:fs/promises";
 import { mock, spyOn } from "bun:test";
 import { useAttachmentTemp } from "./test-attachment-temp";
+import { mockCoordinatorCodexConfig } from "./test-codex-config";
 import { sandboxDenialExecPrefix, sandboxDenialScriptPreamble } from "./sandbox-log-launch";
 import { resolveNoWorktreeCaller } from "./no-worktree-caller";
 import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
@@ -2676,6 +2677,7 @@ describe("retire → rehire recovery", () => {
       calls.push(cmd);
       if (cmd[0] === "which" && cmd[1] === "codex") return makeSpawnResult(0, "/opt/test/bin/codex");
       if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult(0, "codex-cli 0.174.0");
+      if (cmd.includes("app-server")) return mockCoordinatorCodexConfig(cmd, opts!.cwd!);
       return fixtureRunner(cmd, opts);
     };
     const pane = repoCodexPane(agentDir, runner, hooksAvailable);
@@ -14662,6 +14664,7 @@ body`,
       const pane = repoCodexPane(agentDir, (cmd, opts) => {
         if (cmd[0] === "which" && cmd[1] === "codex") return makeSpawnResult("/opt/test/bin/codex", 0);
         if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult("codex-cli 0.174.0", 0);
+        if (cmd.includes("app-server")) return mockCoordinatorCodexConfig(cmd, opts!.cwd!);
         if (cmd[0] === "git" && (cmd.includes("--git-dir") || cmd.includes("--git-common-dir"))) return makeSpawnResult(".git", 0);
         return runner(cmd, opts);
       }, hooksAvailable, replaceDuringKill);

@@ -2,6 +2,7 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import {
   buildCodexLaunchArgs,
   assertSupportedCoordinatorCodexVersion,
+  preflightCoordinatorCodexConfig,
   isCodexSafeBinaryPath,
   renderCodexHookFlagPayload,
   renderCodexPermissionProfileOverrides,
@@ -12,6 +13,7 @@ import {
 } from "./codex-config";
 import { setCoordinatorHome, resetCoordinatorHome } from "./coordinator";
 import { setUserHome, resetUserHome } from "./home";
+import { mockCoordinatorCodexConfig } from "./test-codex-config";
 
 // Pin the coordinator-home to a stable, safe absolute path so assertions about
 // the always-prepended `--add-dir <coordinatorHome>` pair are deterministic
@@ -31,6 +33,85 @@ test("coordinator version preflight accepts supported stable releases", () => {
   for (const version of ["codex-cli 0.164.9", "codex-cli 0.174.0-alpha.1", "0.174.0", ""]) {
     expect(() => assertSupportedCoordinatorCodexVersion(version)).toThrow("stable Codex CLI 0.165.0");
   }
+});
+
+describe("Codex coordinator hook admission", () => {
+  const executable = "/opt/test/bin/codex";
+  const cwd = "/tmp/checkout";
+  const repo = {
+    agentId: "repo", ibBinaryPath: "/opt/test/bin/ib", agentDir: "/tmp/repo-agent", repoCwd: cwd,
+    repoLaunchId: "019e7b21-cb7d-7f23-8674-11036ed141ef",
+  };
+
+  test("pins OpenAI for a codex coordinator and trusts exact enabled handlers in one CLI layer", async () => {
+    const { args } = buildCodexLaunchArgs({ ...repo, cli: "codex" });
+    expect(args).toEqual(expect.arrayContaining([
+      'model_provider="openai"', 'openai_base_url=""', 'chatgpt_base_url="https://chatgpt.com/backend-api/"',
+      "features.plugins=false", "--no-daemon",
+    ]));
+    const state = args.find(arg => arg.startsWith("hooks.state="))!;
+    const { hooks } = Bun.TOML.parse(state) as { hooks: { state: Record<string, unknown> } };
+    expect(hooks.state["/<session-flags>/config.toml:pre_tool_use:0:0"]).toMatchObject({
+      enabled: true, trusted_hash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+    });
+    const methods: string[] = [];
+    await preflightCoordinatorCodexConfig(executable, cwd, args, (command, options) => {
+      expect(options?.cwd).toBe(cwd);
+      expect(options?.env?.HOME).toBe(FAKE_HOME);
+      expect(options?.env?.OPENAI_BASE_URL).toBeUndefined();
+      expect(command).not.toContain("--dangerously-bypass-hook-trust");
+      return mockCoordinatorCodexConfig(command, cwd, (method, reply) => {
+        methods.push(method);
+        return reply;
+      });
+    });
+    expect(methods).toEqual(["initialize", "configRequirements/read", "config/read", "hooks/list"]);
+  });
+
+  test.each([
+    ["managed hooks", { allowManagedHooksOnly: true }, "managed hook requirements"],
+    ["managed plugin discovery", { featureRequirements: { plugins: true } }, "requires Codex plugins"],
+    ["managed provider", { modelProvider: "other" }, "requires a different model provider"],
+  ])("refuses %s before listing hooks", async (_name, requirements, error) => {
+    const { args } = buildCodexLaunchArgs({ ...repo, cli: "codex" });
+    const methods: string[] = [];
+    await expect(preflightCoordinatorCodexConfig(executable, cwd, args, (command) =>
+      mockCoordinatorCodexConfig(command, cwd, (method, reply) => {
+        methods.push(method);
+        return method === "configRequirements/read" ? { requirements } : reply;
+      }),
+    )).rejects.toThrow(error);
+    expect(methods).toEqual(["initialize", "configRequirements/read"]);
+  });
+
+  test.each([
+    ["missing", null, "did not register the generated PreToolUse"],
+    ["disabled", { enabled: false }, "generated Codex PreToolUse hook is disabled"],
+    ["modified", { command: "/usr/bin/false" }, "does not match its coordinator declaration"],
+    ["asynchronous", { async: true }, "does not match its coordinator declaration"],
+  ])("refuses a %s generated PreToolUse handler", async (_name, override, error) => {
+    const { args } = buildCodexLaunchArgs({ ...repo, cli: "codex" });
+    await expect(preflightCoordinatorCodexConfig(executable, cwd, args, (command) =>
+      mockCoordinatorCodexConfig(command, cwd, (method, reply) => {
+        if (method !== "hooks/list") return reply;
+        const [entry] = reply.data as [{ hooks: Record<string, unknown>[] }];
+        const [preToolUse, ...other] = entry.hooks;
+        return { data: [{ ...entry, hooks: override ? [{ ...preToolUse, ...override }, ...other] : other }] };
+      }),
+    )).rejects.toThrow(error);
+  });
+
+  test.each(["user", "project", "system"])("refuses an enabled %s hook and allows disabled ordinary hooks", async (source) => {
+    const { args } = buildCodexLaunchArgs({ ...repo, cli: "codex" });
+    const spawn = (enabled: boolean) => (command: string[]) => mockCoordinatorCodexConfig(command, cwd, (method, reply) => {
+      if (method !== "hooks/list") return reply;
+      const [entry] = reply.data as [{ hooks: Record<string, unknown>[] }];
+      const unrelated = { key: "other", enabled, isManaged: source === "system", source, sourcePath: "/tmp/hooks.json" };
+      return { data: [{ ...entry, hooks: [...entry.hooks, unrelated] }] };
+    });
+    await expect(preflightCoordinatorCodexConfig(executable, cwd, args, spawn(true))).rejects.toThrow("unexpected enabled Codex hook");
+    if (source !== "system") await preflightCoordinatorCodexConfig(executable, cwd, args, spawn(false));
+  });
 });
 
 // Pin process.platform to "darwin" for the positional-argv tests. The

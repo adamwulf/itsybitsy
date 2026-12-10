@@ -4786,6 +4786,7 @@ export async function drainOutbox(
         // Recheck under the delivery lock before each message. Submitting the
         // previous message can change a Codex composer from idle to busy.
         if (isSystemCoordinator && await deferSystemCoordinatorDeliveryCtx.fn()) {
+          if (opts?.inlineNotice) return inlineResult ?? { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator is not ready for the watchdog notice" };
           return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
         }
 
@@ -4906,6 +4907,7 @@ async function checkAutopromptDelivery(
   agent: Agent,
   queueDir: string,
   notice: AutopromptNotice,
+  verifiedSystemPane?: string,
 ): Promise<{ action: "deliver"; message: string } | { action: "defer" } | { action: "discard" }> {
   const isSystemCoordinator =
     notice.isSystemCoordinator === true ||
@@ -4929,15 +4931,17 @@ async function checkAutopromptDelivery(
   const tmuxSession = agent.meta.tmux_session;
   if (!tmuxSession || !isValidTmuxSession(tmuxSession)) return { action: "discard" };
 
-  const paneProbe = await probeTmuxPane(tmuxSession);
-  if (paneProbe.status === "dead") return { action: "discard" };
-  if (paneProbe.status !== "live") return { action: "defer" };
-
   const model = isSystemCoordinator ? await getActiveSystemCoordinatorModel() : agent.meta.model;
   const cli = metadataCliOrClaude(model);
-  const captured = await captureTmuxOutputResult(tmuxSession, cli === "agy" ? 0 : 50, isCodexBackedCli(cli));
-  if (captured.status !== "ok") return { action: "defer" };
-  const livePane = captured.output;
+  let livePane = verifiedSystemPane;
+  if (livePane === undefined) {
+    const paneProbe = await probeTmuxPane(tmuxSession);
+    if (paneProbe.status === "dead") return { action: "discard" };
+    if (paneProbe.status !== "live") return { action: "defer" };
+    const captured = await captureTmuxOutputResult(tmuxSession, cli === "agy" ? 0 : 50, isCodexBackedCli(cli));
+    if (captured.status !== "ok") return { action: "defer" };
+    livePane = captured.output;
+  }
 
   if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return { action: "discard" };
   const recipient = isSystemCoordinator ? { ...agent, meta: { ...agent.meta, model } } : agent;
@@ -4953,7 +4957,7 @@ async function checkAutopromptDelivery(
     if (!isCoordinatorReadyForAutoprompt(livePane)) return { action: "defer" };
   } else if (isCodexBackedCli(cli)) {
     if (isRateLimited(livePane) || isApiError(livePane, cli)) return { action: "defer" };
-    if (!hasReadyCodexComposer(livePane)) return { action: "defer" };
+    if (!hasReadyCodexComposer(livePane, { allowCompletedTurn: isSystemCoordinator })) return { action: "defer" };
   } else if (state !== "waiting" || !hasReadyAgyAutopromptComposer(livePane) || agyQuotaScreen(livePane)) {
     return { action: "defer" };
   }

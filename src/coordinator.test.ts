@@ -1979,7 +1979,7 @@ describe("system Codex coordinator lifecycle", () => {
         screenCommand = "bash";
         hasSession = false;
       } else if (cmd.includes("send-keys")) {
-        if (cmd.includes("-l")) {
+        if (cmd.includes("-l") && cmd.some(arg => arg.includes("ItsyBitsy system startup check"))) {
           const launch = JSON.parse(readFileSync(join(home, "coordinator-codex-launch.json"), "utf8")) as SystemCodexLaunch;
           expect(cmd).toContain(systemCodexStartupPrompt(launch.launchId));
           if (liveHooks) {
@@ -1987,7 +1987,7 @@ describe("system Codex coordinator lifecycle", () => {
             expect(recordSystemCodexSession(launch, id)).toBe(true);
             expect(acknowledgeSystemCodexStartup(launch, id)).toBe(true);
           }
-        } else {
+        } else if (cmd.some(arg => arg.startsWith("exec /usr/bin/env"))) {
           screenCommand = launcherCommand;
           if (resumeFails) output = cmd.at(-2)?.includes("'resume'") ? "cannot find saved session" : readyPane;
         }
@@ -2150,6 +2150,38 @@ describe("system Codex coordinator lifecycle", () => {
     expect(await pollSystemCoordinator()).toBe("running");
     await flushCoordinatorAutoprompt();
     expect(drains).toBe(2);
+  });
+
+  test("drains a context notice from the completed turn of a ready system Codex pane", async () => {
+    const { buildSystemCoordinatorAgent } = await import("./index");
+    const { drainOutbox, resetSendSpawnRunner, setSendSpawnRunner } = await import("./ib-commands");
+    const { enqueueOutbox, readOutbox } = await import("./outbox");
+    await select("codex:gpt-5.4");
+    await ensureSystemCoordinator();
+    const sessionId = await getActiveSystemCoordinatorSessionId();
+    expect(sessionId).not.toBeNull();
+    autopromptConfigResolverCtx.set(async () => ({ thresholds: [30], prompt: "Context at {CONTEXT}%" }));
+    output = readyPane.replace("›", "I HAVE COMPLETED THE GOAL\n\n›");
+    tmuxSpawnCtx.set(cmd => ({
+      stdout: mockStream(cmd.includes("list-panes") ? "0" : output), stderr: emptyStream(), exited: Promise.resolve(0),
+    }));
+    setSendSpawnRunner(cmd => {
+      calls.push(cmd);
+      return { stdout: emptyStream(), stderr: emptyStream(), exited: Promise.resolve(0) };
+    });
+    try {
+      await enqueueOutbox(home, {
+        message: "awaiting live context", fromAgent: "@watchdog", raw: true,
+        autoprompt: { isSystemCoordinator: true, thresholds: [30], sessionId: sessionId! },
+      });
+      const agent = { ...buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION), repoPath: account };
+      expect((await drainOutbox(agent, home)).ok).toBe(true);
+      expect(calls.some(cmd => cmd.includes("send-keys") && cmd.some(arg => arg.includes("Context at 25%")))).toBe(true);
+      expect(await readOutbox(home)).toEqual([]);
+    } finally {
+      resetSendSpawnRunner();
+      tmuxSpawnCtx.reset();
+    }
   });
 });
 

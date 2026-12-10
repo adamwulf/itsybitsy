@@ -1202,6 +1202,7 @@ describe("watchdog", () => {
 
     test("@system with no repository sends waiting reminders to the system coordinator", async () => {
       setWatchdogCaptureTmux(async () => "no shells");
+      tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, "────\n❯ \n────\n"));
       const a1 = agent("a1", "waiting", null);
       a1.meta.spawned_by = { agent_id: "@system", repo_path: null };
 
@@ -1223,6 +1224,19 @@ describe("watchdog", () => {
           a.includes("[sent by watchdog]:") && a.includes("you spawned recently started waiting"))
       );
       expect(matchingCalls).toHaveLength(1);
+    });
+
+    test("a system delivery deferred for readiness lets an inline Gemini notice retry", async () => {
+      const { sendToSystemCoordinator } = await import("./index");
+      const options = { fromAgent: "@watchdog", watchdogNotice: { geminiSession: "tmux-a1" } };
+      tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, "coordinator starting"));
+      expect((await sendToSystemCoordinator("still waiting", options)).ok).toBe(false);
+      expect(await readOutbox(outboxHome)).toEqual([]);
+      tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, "────\n❯ \n────\n"));
+      expect((await sendToSystemCoordinator("still waiting", options)).ok).toBe(true);
+      expect(spawnMock.calls.filter(call => call.args.includes("send-keys") &&
+        call.args.at(-1) === "[sent by watchdog]: still waiting")).toHaveLength(1);
+      expect(await readOutbox(outboxHome)).toEqual([]);
     });
 
     test.each([

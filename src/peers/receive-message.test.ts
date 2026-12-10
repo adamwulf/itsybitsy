@@ -19,6 +19,7 @@ let repo: string;
 let receiver: ReturnType<typeof createMessageReceiver>;
 let lines: string[];
 const paired = async () => "desk";
+const readyPane = (cmd: string[]) => makeSpawnResult(0, cmd[1] === "capture-pane" ? "────\n❯ \n────\n" : "0");
 const header = (fields: Partial<SendHeader> = {}): SendHeader => ({
   op: "send", id: crypto.randomUUID(), files: [], message: "/compact",
   from: { kind: "user" }, target: { kind: "agent", agent: "worker" }, ...fields,
@@ -40,7 +41,7 @@ beforeEach(async () => {
   lines = [];
   receiver = createMessageReceiver(() => {}, line => lines.push(line), Date.now, 4096, createAttachmentReceiver({ tempDir: cli.root, hasFreeSpace: async () => true }));
   setSendSpawnRunner(() => makeSpawnResult());
-  paneProbe.set(() => makeSpawnResult(0, "0"));
+  paneProbe.set(readyPane);
 });
 afterEach(async () => {
   resetSendSpawnRunner();
@@ -207,7 +208,7 @@ test("repo and system coordinators use their own queues", async () => {
   expect(await readOutbox(join(cli.home, ".itsybitsy", "agents", "photos"))).toMatchObject([{ fromAgent: "", raw: false, message: "/compact" }]);
   paneProbe.set(() => makeSpawnResult(0, "1"));
   expect(await exchange(header({ target: { kind: "system" } }))).toMatchObject({ op: "error", reason: expect.stringContaining("not running") });
-  paneProbe.set(() => makeSpawnResult(0, "0"));
+  paneProbe.set(readyPane);
   // Hold the normal coordinator queue lock until after inspecting the acceptance.
   const dir = join(cli.home, ".itsybitsy");
   await Bun.write(join(dir, ".outbox.lock"), String(process.pid));

@@ -2325,6 +2325,55 @@ describe("system Codex coordinator lifecycle", () => {
       tmuxSpawnCtx.reset();
     }
   });
+
+  test("queues a multiline Telegram message while LM Studio is busy and delivers it after a fresh restart", async () => {
+    const { TelegramDispatcher, sendCtx } = await import("./channels/dispatcher");
+    const { resetMessageCache } = await import("./channels/message-cache");
+    const { buildSystemCoordinatorAgent, resetSystemCoordinatorHasSessionFn, sendToSystemCoordinator, setSystemCoordinatorHasSessionFn } = await import("./index");
+    const { drainOutbox, resetSendSpawnRunner, setSendSpawnRunner } = await import("./ib-commands");
+    const { readOutbox } = await import("./outbox");
+    const client = { sendMessage: async () => { throw new Error("Unexpected Telegram reply"); } } as unknown as
+      import("./channels/telegram-client").TelegramClient;
+    const dispatcher = new TelegramDispatcher({
+      client, chatId: "100", allowedChatIds: ["100"], allowedUserIds: [], getCoordinatorCli: getActiveSystemCoordinatorCli,
+    });
+    const message = `${"x".repeat(499)}🌲\nHere's a second line with $HOME and a backslash: \\`;
+    await select("lmstudio:local/model");
+    await ensureSystemCoordinator();
+    const originalSessionId = await getActiveSystemCoordinatorSessionId();
+    output = readyPane.replace("›", "Working (5s • esc to interrupt)\n\n›");
+    sendCtx.set(sendToSystemCoordinator);
+    setSystemCoordinatorHasSessionFn(async () => hasSession);
+    setSendSpawnRunner(() => { throw new Error("LM Studio delivery must use the recorded tmux client"); });
+    try {
+      await dispatcher["processBatch"]([{ update_id: 1, message: { message_id: 1, chat: { id: 100 }, date: 1, text: message } }]);
+      const queued = await readOutbox(home);
+      expect(queued).toHaveLength(1);
+      expect(queued[0]?.message).toContain(message);
+      expect(queued[0]?.message).toContain('<channel source="telegram"');
+      expect(queued[0]?.raw).toBe(true);
+
+      output = readyPane;
+      expect(await restartSystemCoordinatorFresh()).toBe(true);
+      expect(await getActiveSystemCoordinatorSessionId()).not.toBe(originalSessionId);
+      expect(await readOutbox(home)).toEqual(queued);
+      const writes: string[] = [];
+      inputAction = cmd => {
+        const pasteBuffer = /paste-buffer -d -p -r -b (\S+)/.exec(cmd.at(-1)!)?.[1];
+        if (pasteBuffer) writes.push(String(buffers.get(pasteBuffer)));
+        return true;
+      };
+      const agent = { ...buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION), repoPath: account };
+      expect((await drainOutbox(agent, home)).ok).toBe(true);
+      expect(writes).toEqual([queued[0]!.message]);
+      expect(await readOutbox(home)).toEqual([]);
+    } finally {
+      sendCtx.reset();
+      resetSendSpawnRunner();
+      resetSystemCoordinatorHasSessionFn();
+      resetMessageCache();
+    }
+  });
 });
 
 describe("waitForCoordinatorReady", () => {

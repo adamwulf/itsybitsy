@@ -1926,6 +1926,7 @@ describe("system Codex coordinator lifecycle", () => {
   let pin: string;
   let probeDraft: boolean;
   let probeSettled: boolean;
+  let buffers: Map<string, string>;
   let inputAction: ((cmd: string[]) => boolean) | null;
   let calls: string[][];
 
@@ -1968,6 +1969,7 @@ describe("system Codex coordinator lifecycle", () => {
     pin = "";
     probeDraft = false;
     probeSettled = false;
+    buffers = new Map();
     inputAction = null;
     startedAt = 1_770_000_000;
     processStartEpochSecondsCtx.set(pid => pid === 101 ? startedAt : null);
@@ -2009,8 +2011,21 @@ describe("system Codex coordinator lifecycle", () => {
       } else if (cmd.includes("kill-pane") || cmd.includes("kill-session")) {
         screenCommand = "bash";
         hasSession = false;
+      } else if (cmd.includes("load-buffer")) {
+        expect(opts?.stdin).toBe("pipe");
+        expect(cmd.at(-1)).toBe("-");
+        return {
+          stdout: emptyStream(), stderr: emptyStream(), exited: Promise.resolve(0),
+          stdin: {
+            write: body => buffers.set(cmd[cmd.indexOf("-b") + 1]!, body),
+            end: () => {},
+          },
+        };
+      } else if (cmd.includes("delete-buffer")) {
+        buffers.delete(cmd[cmd.indexOf("-b") + 1]!);
       } else if (cmd.includes("if-shell")) {
         const body = cmd.at(-1)!;
+        const buffer = /paste-buffer -d -p -r -b (\S+)/.exec(body)?.[1];
         if (body.startsWith("set-option")) {
           pin ||= /@ib-system-codex-native (\d+:\d+)/.exec(body)![1]!;
           stdout = `ib-coordinator\t%22\t0\t101\t${screenCommand}\t${launchNonce}\t${pin}`;
@@ -2018,7 +2033,7 @@ describe("system Codex coordinator lifecycle", () => {
           stdout = inputAction(cmd) ? "ib-input-sent" : "";
         } else {
           const pane = JSON.parse(readFileSync(join(home, "coordinator-codex-launch.json"), "utf8")) as SystemCodexPane;
-          if (body.includes(systemCodexStartupPrompt(pane.launchId))) probeDraft = true;
+          if (buffer && buffers.get(buffer) === systemCodexStartupPrompt(pane.launchId)) probeDraft = true;
           if (probeDraft && body.includes(" Enter ")) {
             expect(probeSettled).toBe(true);
             probeDraft = false;
@@ -2031,6 +2046,7 @@ describe("system Codex coordinator lifecycle", () => {
           }
           stdout = "ib-input-sent";
         }
+        if (buffer && stdout === "ib-input-sent") buffers.delete(buffer);
       } else if (cmd.includes("send-keys") && cmd.some(arg => arg.startsWith("exec /usr/bin/env"))) {
         screenCommand = launcherCommand;
         if (resumeFails) output = cmd.at(-2)?.includes("'resume'") ? "cannot find saved session" : readyPane;
@@ -2149,7 +2165,7 @@ describe("system Codex coordinator lifecycle", () => {
     expect(pin).toBe(`102:${startedAt}`);
   });
 
-  test.each(["focus", "pane", "native"])("delivers through the bound socket and pane while %s changes", async change => {
+  test.each(["focus", "pane", "native", "paste failure"])("uses only the bound pane during delivery with %s", async change => {
     const { drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } = await import("./ib-commands");
     const { buildSystemCoordinatorAgent } = await import("./index");
     const { enqueueOutbox, outboxLockPath, readOutbox } = await import("./outbox");
@@ -2159,7 +2175,7 @@ describe("system Codex coordinator lifecycle", () => {
     expect(systemCoordinatorSessionProbeArgs(IB_COORDINATOR_SESSION)).toEqual([
       join(account, "tmux"), "-S", "/test/socket", "has-session", "-t", "=ib-coordinator:",
     ]);
-    const message = `don't expand $HOME; #{pane_id} ${"x".repeat(550)}`;
+    const message = `${"x".repeat(499)}🌲\nDon't expand $HOME or #{pane_id}. This is a backslash: \\;`;
     const queued = await enqueueOutbox(home, { message, fromAgent: "", raw: true });
     const writes: string[] = [];
     inputAction = cmd => {
@@ -2170,9 +2186,17 @@ describe("system Codex coordinator lifecycle", () => {
       expect(cmd[8]).toContain(`#{==:#{@ib-system-codex-launch},${launchNonce}}`);
       expect(cmd[8]).toContain(`#{==:#{@ib-system-codex-native},102:${startedAt}}`);
       const body = cmd.at(-1)!;
-      expect(body).toStartWith("send-keys -t %22 ");
+      expect(body).not.toContain("Don't expand");
       expect(body).toEndWith("display-message -p -t %22 ib-input-sent");
-      if (change === "pane" && body.includes(" Enter ")) return false;
+      if (body.startsWith("send-keys")) {
+        expect(body).toStartWith("send-keys -t %22 Enter ");
+        if (change === "pane") return false;
+      }
+      if (body.startsWith("paste-buffer")) {
+        const buffer = /paste-buffer -d -p -r -b (\S+) -t %22 /.exec(body)![1]!;
+        expect(buffers.get(buffer)).toBe(message);
+        if (change === "paste failure") return false;
+      }
       writes.push(body);
       if (writes.length === 1) {
         selectedPane = "%23";
@@ -2184,15 +2208,15 @@ describe("system Codex coordinator lifecycle", () => {
     try {
       const result = await drainOutbox(buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION, home), home);
       expect(result.ok).toBe(change === "focus");
-      expect(writes[0]).toContain("-l -- 'don'\\''t expand $HOME; #{pane_id}");
       if (change === "focus") {
-        expect(writes).toHaveLength(3);
-        expect(writes[2]).toContain(" Enter ");
+        expect(writes).toHaveLength(2);
+        expect(writes[1]).toContain(" Enter ");
         expect(await readOutbox(home)).toEqual([]);
       } else {
-        expect(writes).toHaveLength(change === "native" ? 1 : 2);
+        expect(writes).toHaveLength(change === "paste failure" ? 0 : 1);
         expect(await readOutbox(home)).toEqual([queued]);
       }
+      expect(buffers.size).toBe(0);
     } finally {
       resetSendSpawnRunner();
     }
@@ -2282,7 +2306,11 @@ describe("system Codex coordinator lifecycle", () => {
     expect(sessionId).not.toBeNull();
     autopromptConfigResolverCtx.set(async () => ({ thresholds: [30], prompt: "Context at {CONTEXT}%" }));
     output = readyPane.replace("›", "I HAVE COMPLETED THE GOAL\n\n›");
-    inputAction = () => true;
+    let sawContext = false;
+    inputAction = () => {
+      sawContext ||= [...buffers.values()].some(value => value.includes("Context at 25%"));
+      return true;
+    };
     tmuxSpawnCtx.set(() => { throw new Error("Codex autoprompt must use the verified capture"); });
     setSendSpawnRunner(() => { throw new Error("Codex autoprompt must use the recorded tmux client"); });
     try {
@@ -2292,7 +2320,7 @@ describe("system Codex coordinator lifecycle", () => {
       });
       const agent = { ...buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION), repoPath: account };
       expect((await drainOutbox(agent, home)).ok).toBe(true);
-      expect(calls.some(cmd => cmd.includes("if-shell") && cmd.at(-1)?.includes("Context at 25%"))).toBe(true);
+      expect(sawContext).toBe(true);
       expect(await readOutbox(home)).toEqual([]);
     } finally {
       resetSendSpawnRunner();

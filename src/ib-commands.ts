@@ -112,7 +112,7 @@ import {
   IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId,
   getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt,
   getActiveSystemCoordinatorModel, getActiveSystemCoordinatorSessionId, systemCoordinatorDeliveryTarget,
-  sendSystemCodexKeys, hasSystemCodexLaunchRecord, type SystemCodexLaunch,
+  pasteSystemCodexDraft, submitSystemCodexDraft, hasSystemCodexLaunchRecord, type SystemCodexLaunch,
 } from "./coordinator";
 import { loadAgentType, agentTypeExists, metaCanSpawnChildren } from "./agent-types";
 import type { AgentType } from "./agent-types";
@@ -4680,16 +4680,7 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
   if (delay < 0.2) delay = 0.2;
   if (delay > 3.0) delay = 3.0;
 
-  // Send via tmux send-keys, chunked to avoid silent truncation when the
-  // recipient TUI cannot ingest a large -l payload fast enough.
-  const CHUNK_SIZE = 500;
-  const INTER_CHUNK_SLEEP_MS = 50;
-  const interChunkSleepMs = sendDelayOverrideMs !== null ? sendDelayOverrideMs : INTER_CHUNK_SLEEP_MS;
   const sendKeys = async (literal?: string): Promise<IbCommandResult | null> => {
-    if (codex) {
-      const error = await sendSystemCodexKeys(codex, literal);
-      return error === null ? null : { ok: false, exitCode: 1, stdout: "", stderr: error };
-    }
     if (system && hasSystemCodexLaunchRecord(getCoordinatorHome())) {
       return { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator backend changed during delivery" };
     }
@@ -4703,14 +4694,24 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
     const exitCode = await proc.exited;
     return exitCode === 0 ? null : { ok: false, exitCode, stdout: "", stderr: error.trim() || "Could not send input to tmux" };
   };
-  for (let i = 0, end = 0; i < fullMessage.length; i = end) {
-    end = Math.min(i + CHUNK_SIZE, fullMessage.length);
-    // Keep a surrogate pair in one chunk: a lone half reaches tmux as U+FFFD.
-    if (end < fullMessage.length && /[\uD800-\uDBFF]/.test(fullMessage[end - 1]!)) end--;
-    const chunkError = await sendKeys(fullMessage.slice(i, end));
-    if (chunkError) return chunkError;
-    const isLastChunk = end >= fullMessage.length;
-    if (!isLastChunk && interChunkSleepMs > 0) await Bun.sleep(interChunkSleepMs);
+  if (codex) {
+    if (fullMessage) {
+      const error = await pasteSystemCodexDraft(codex, fullMessage);
+      if (error !== null) return { ok: false, exitCode: 1, stdout: "", stderr: error };
+    }
+  } else {
+    // Other CLIs receive chunks to avoid silent truncation when the recipient
+    // TUI cannot ingest a large -l payload fast enough.
+    const CHUNK_SIZE = 500;
+    const interChunkSleepMs = sendDelayOverrideMs ?? 50;
+    for (let i = 0, end = 0; i < fullMessage.length; i = end) {
+      end = Math.min(i + CHUNK_SIZE, fullMessage.length);
+      // Keep a surrogate pair in one chunk: a lone half reaches tmux as U+FFFD.
+      if (end < fullMessage.length && /[\uD800-\uDBFF]/.test(fullMessage[end - 1]!)) end--;
+      const chunkError = await sendKeys(fullMessage.slice(i, end));
+      if (chunkError) return chunkError;
+      if (end < fullMessage.length && interChunkSleepMs > 0) await Bun.sleep(interChunkSleepMs);
+    }
   }
 
   // Sleep for calculated delay (skippable in tests)
@@ -4718,8 +4719,13 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
   if (actualDelayMs > 0) await Bun.sleep(actualDelayMs);
 
   // Send Enter
-  const enterError = await sendKeys();
-  if (enterError) return enterError;
+  if (codex) {
+    const error = await submitSystemCodexDraft(codex);
+    if (error !== null) return { ok: false, exitCode: 1, stdout: "", stderr: error };
+  } else {
+    const enterError = await sendKeys();
+    if (enterError) return enterError;
+  }
 
   // Log to recipient's agent.log. Raw sends omit sender attribution from the
   // recipient line since the recipient pane saw the message without any

@@ -1028,8 +1028,17 @@ function systemCoordinatorTmuxClient(session: string): string[] {
   return launch ? [launch.executable, "-S", launch.socket] : ["tmux"];
 }
 
-function runBoundCoordinatorTmux(binding: CoordinatorTmux, args: string[]) {
-  return runCoordinatorCommand([binding.executable, "-S", binding.socket, "-u", ...args], 2000, coordinatorSpawnCtx.runner);
+function runBoundCoordinatorTmux(binding: CoordinatorTmux, args: string[], stdin?: string) {
+  const runner = stdin === undefined ? coordinatorSpawnCtx.runner : (cmd: string[]) => {
+    const proc = coordinatorSpawnCtx.runner(cmd, { stdout: "pipe", stderr: "pipe", stdin: "pipe" });
+    void (async () => {
+      if (!proc.stdin?.end) throw new Error("Could not open tmux stdin");
+      await proc.stdin.write(stdin);
+      await proc.stdin.end();
+    })().catch(() => proc.kill?.("SIGKILL"));
+    return proc;
+  };
+  return runCoordinatorCommand([binding.executable, "-S", binding.socket, "-u", ...args], 2000, runner);
 }
 
 function codexPaneCondition(launch: SystemCodexPane, checks: string[] = []): string {
@@ -1156,7 +1165,7 @@ async function captureVerifiedSystemCodexPane(launch: SystemCodexPane, allowPin 
 /** Recheck the same launch immediately before each write. The server-side
  * condition also covers a respawn or socket replacement between the check and
  * input. A skipped command must not be reported as a successful delivery. */
-export async function sendSystemCodexKeys(launch: SystemCodexLaunch, literal?: string): Promise<string | null> {
+async function runSystemCodexInput(launch: SystemCodexLaunch, input: string): Promise<string | null> {
   const unavailable = "System Codex pane changed or cannot receive input";
   try {
     const live = await verifySystemCodexPane(launch, false);
@@ -1168,15 +1177,36 @@ export async function sendSystemCodexKeys(launch: SystemCodexLaunch, literal?: s
       `#{==:#{${CODEX_PANE_NATIVE}},${native}}`,
       "#{==:#{pane_in_mode},0}",
     ]);
-    const input = literal === undefined ? "Enter" : `-l -- ${shellQuote(literal)}`;
     const result = await runBoundCoordinatorTmux(launch, [
       "if-shell", "-F", "-t", launch.paneId, condition,
-      `send-keys -t ${launch.paneId} ${input} ; display-message -p -t ${launch.paneId} ib-input-sent`,
+      `${input} ; display-message -p -t ${launch.paneId} ib-input-sent`,
     ]);
     return result.code === 0 && result.text.trim() === "ib-input-sent" ? null : result.error.trim() || unavailable;
   } catch {
     return unavailable;
   }
+}
+
+/** Paste one literal draft. Loading from stdin keeps the payload out
+ * of tmux's command parser and avoids the argument length limit on messages. */
+export async function pasteSystemCodexDraft(launch: SystemCodexLaunch, message: string): Promise<string | null> {
+  const buffer = `ib-system-paste-${crypto.randomUUID()}`;
+  let pasted = false;
+  try {
+    const load = await runBoundCoordinatorTmux(launch, ["load-buffer", "-b", buffer, "-"], message);
+    if (load.code !== 0) return load.error.trim() || "Could not stage the system Codex draft";
+    const error = await runSystemCodexInput(launch, `paste-buffer -d -p -r -b ${buffer} -t ${launch.paneId}`);
+    pasted = error === null;
+    return error;
+  } catch {
+    return "Could not stage the system Codex draft";
+  } finally {
+    if (!pasted) await runBoundCoordinatorTmux(launch, ["delete-buffer", "-b", buffer]).catch(() => {});
+  }
+}
+
+export function submitSystemCodexDraft(launch: SystemCodexLaunch): Promise<string | null> {
+  return runSystemCodexInput(launch, `send-keys -t ${launch.paneId} Enter`);
 }
 
 function codexComposerReady(output: string | null): boolean {
@@ -1365,13 +1395,12 @@ async function waitForSystemCodexReady(generation: number, expected?: SystemCode
     if (pane && codexComposerReady(output)) {
       if (readySystemCodexSession(launch)) return true;
       if (expected && !submittedProbe) {
-        const draftError = await sendSystemCodexKeys(pane.launch, systemCodexStartupPrompt(launch.launchId));
+        const draftError = await pasteSystemCodexDraft(pane.launch, systemCodexStartupPrompt(launch.launchId));
         if (draftError) throw new Error(`Could not check the system Codex live hooks: ${draftError}`);
-        // Codex groups a rapid literal write into a paste burst. Submit only
-        // after the composer has had time to flush the burst into its draft.
+        // Let the composer consume the bracketed paste before submitting.
         await sleepFn(250);
         if (generation !== launchGeneration) return false;
-        const submitError = await sendSystemCodexKeys(pane.launch);
+        const submitError = await submitSystemCodexDraft(pane.launch);
         if (submitError) throw new Error(`Could not check the system Codex live hooks: ${submitError}`);
         submittedProbe = true;
       }
@@ -1379,7 +1408,7 @@ async function waitForSystemCodexReady(generation: number, expected?: SystemCode
     if (expected && pane && codexFolderTrustSelection(stripAnsi(pane.output)) === "trust") {
       // Only the launch owner accepts the coordinator home's recognized
       // trust menu. The delivery guard keeps the outbox off this pane meanwhile.
-      await sendSystemCodexKeys(pane.launch);
+      await submitSystemCodexDraft(pane.launch);
     }
     const session = await runBoundCoordinatorTmux(launch, ["has-session", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION)]);
     if (session.code !== 0) return false;

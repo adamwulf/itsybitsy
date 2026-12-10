@@ -767,11 +767,13 @@ describe("agent-probe over real git repos", () => {
     const dark = agent("dark", { claude_pid: "3333", claude_pid_epoch: EPOCH, watchdog_pid: 4444, tmux_session: "ib-dark" });
     const halfLit = agent("half", { claude_pid: "", watchdog_pid: 4444, tmux_session: "" });
     halfLit.transient = { watchdog_pid: 2222 } as Agent["transient"];
-    isPidAliveCtx.set(pid => [1111, 2222, 5555, 6666].includes(pid));
-    const starts: Record<string, number> = { 1111: EPOCH + 5, 5555: EPOCH + 3600 };
+    const recycledWatchdog = agent("recycled-watchdog", { claude_pid: "", watchdog_pid: 2222, tmux_session: "" });
+    recycledWatchdog.transient = { watchdog_pid: 7777, watchdog_pid_epoch: EPOCH } as Agent["transient"];
+    isPidAliveCtx.set(pid => [1111, 2222, 5555, 6666, 7777].includes(pid));
+    const starts: Record<string, number> = { 1111: EPOCH + 5, 5555: EPOCH + 3600, 7777: EPOCH + 3600 };
     const { spawn, ps } = psStandIn(pid => ["echo", lstart(starts[pid]!)]);
     live.add("ib-lit");
-    const all = [lit, reused, legacy, dark, halfLit];
+    const all = [lit, reused, legacy, dark, halfLit, recycledWatchdog];
     const side = serve(probeReaders(all, { ...BOUNDS, spawn }));
     try {
       expect((await requestAgentProbe(side.a, "app", "lit")).lights).toEqual({ cli: true, watchdog: true, tmux: true, watchdogPid: 2222 });
@@ -780,8 +782,9 @@ describe("agent-probe over real git repos", () => {
       expect((await requestAgentProbe(side.a, "app", "dark")).lights).toEqual({ ...NO_LIGHTS, watchdogPid: 4444 });
       // No CLI PID and no session; the watchdog's self-written transient PID counts, as locally.
       expect((await requestAgentProbe(side.a, "app", "half")).lights).toEqual({ cli: false, watchdog: true, tmux: false, watchdogPid: 2222 });
-      // Only a live PID with a PID-write epoch needs its start time.
-      expect(ps.map(({ cmd }) => cmd[4])).toEqual(["1111", "5555"]);
+      expect((await requestAgentProbe(side.a, "app", "recycled-watchdog")).lights).toEqual({ ...NO_LIGHTS, watchdogPid: 7777 });
+      // Only a live PID with a recorded epoch needs its start time.
+      expect(ps.map(({ cmd }) => cmd[4])).toEqual(["1111", "5555", "7777"]);
       // The probe cached nothing. The local panel's rule, reading the same start
       // times itself, draws the same lights, and the probe then reads what it cached.
       expect(readCachedProcessStart(1111)).toBeUndefined();
@@ -790,7 +793,7 @@ describe("agent-probe over real git repos", () => {
         const local = agentProcessLights(agent, live);
         expect((await requestAgentProbe(side.a, "app", agent.id)).lights).toEqual(local);
       }
-      expect(ps).toHaveLength(2);
+      expect(ps).toHaveLength(3);
     } finally { await side.close(); }
   });
 
@@ -913,14 +916,18 @@ describe("agent-probe over real git repos", () => {
     } finally { await side.close(); }
   });
 
-  test("ps output past the bound: stopped there, the CLI light unknown, nothing cached", async () => {
-    isPidAliveCtx.set(pid => pid === 1111);
+  test("ps output past the bound: CLI light unknown, live watchdog stays lit, nothing cached", async () => {
+    isPidAliveCtx.set(pid => pid === 1111 || pid === 2222);
     const { spawn, procs } = psStandIn(() => ["yes", lstart(EPOCH)]);
-    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, maxBytes: 1000, spawn }));
+    const agent = withCli(clean);
+    agent.transient = { watchdog_pid: 2222, watchdog_pid_epoch: EPOCH } as Agent["transient"];
+    const side = serve(probeReaders([agent], { ...BOUNDS, maxBytes: 1000, spawn }));
     try {
-      expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBeNull();
-      expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL"]);
+      expect((await requestAgentProbe(side.a, "app", "clean")).lights)
+        .toEqual({ cli: null, watchdog: true, tmux: false, watchdogPid: 2222 });
+      expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL", "SIGKILL"]);
       expect(readCachedProcessStart(1111)).toBeUndefined();
+      expect(readCachedProcessStart(2222)).toBeUndefined();
     } finally { await side.close(); }
   });
 

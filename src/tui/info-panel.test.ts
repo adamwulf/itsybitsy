@@ -250,6 +250,11 @@ describe("InfoPanelComponent", () => {
     expect(stripAnsi(narrow)).toBe("● Watchdog (PID ");
     expect(visibleWidth(narrow)).toBe(16);
 
+    const epoch = 1_700_000_000;
+    agent.transient.watchdog_pid_epoch = epoch;
+    processStartEpochSecondsCtx.set(() => epoch + CLAUDE_PID_START_MARGIN_SECONDS + 1);
+    expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog (PID 4242)`);
+
     // A zeroed transient from an operation marker has no watchdog PID.
     agent.transient.watchdog_pid = 0;
     expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog (PID 3131)`);
@@ -528,7 +533,7 @@ describe("InfoPanelComponent", () => {
     const lines = panel.render(60);
     const text = lines.map(stripAnsi).join("\n");
     expect(text).toContain("Coord Claude");
-    expect(stripAnsi(lines[1]!)).toBe("● Coord Watchdog");
+    expect(stripAnsi(lines[1]!)).toBe("● Coord Watchdog (PID 99999999)");
     expect(text).toContain("Coord Tmux");
     expect(text).toContain("/path/to/my-repo");
     // Claude should be green (alive PID)

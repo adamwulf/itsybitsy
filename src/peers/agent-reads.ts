@@ -509,9 +509,9 @@ function boundedStartRead(git: BoundedGit): ProcessStartRead {
  *   the same way and throws the signal's reason, which gets no reply.
  * Every stop waits until that git's process group is gone. Then the lights
  * are read, so they are as fresh as the answer, by the local panel's rule
- * (`probeProcessLights`). The CLI light's start time comes from the shared
- * process-start cache, and on a miss from `ps` run like the git commands,
- * under the same deadline and signal (see {@link boundedStartRead}). The
+ * (`probeProcessLights`). The CLI and Watchdog lights' start times come from
+ * the shared process-start cache, and on a miss from `ps` under the same
+ * deadline and signal as git (see {@link boundedStartRead}). The
  * Tmux light reads `liveTmuxSessions()` when it is computed: the watcher
  * replaces its set on each refresh, so a set taken when the request arrived
  * could be a refresh behind.

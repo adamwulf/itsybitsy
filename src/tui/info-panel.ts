@@ -179,11 +179,11 @@ export class InfoPanelComponent implements Component {
   /**
    * The CLI, Watchdog and Tmux lights, one per line, local and remote: green
    * for true, red for false, grey for null (unknown). `labelPrefix` is the
-   * repo header's `Coord `, where the Watchdog label has no PID suffix.
+   * repo header's `Coord `.
    */
   private renderLights(lights: LightValues, cliLabel: string, width: number, labelPrefix = ""): string[] {
     const color = (alive: boolean | null) => alive === null ? DIM_GRAY : alive ? GREEN : RED;
-    const pidSuffix = lights.watchdogPid !== undefined && labelPrefix === "" ? ` (PID ${lights.watchdogPid})` : "";
+    const pidSuffix = lights.watchdogPid !== undefined ? ` (PID ${lights.watchdogPid})` : "";
     return [
       truncateToWidth(`${color(lights.cli)}●${RESET} ${labelPrefix}${cliLabel}`, width, ""),
       truncateToWidth(`${color(lights.watchdog)}●${RESET} ${labelPrefix}Watchdog${pidSuffix}`, width, ""),

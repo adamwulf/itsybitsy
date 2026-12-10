@@ -35,8 +35,9 @@ describe("system Codex hooks", () => {
     await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify(launch));
     systemCodexProcessTableCtx.set(ancestors(201));
     systemCodexNonceCtx.set((pid, nonce) => pid === launch.nativePid && nonce === launch.launchId);
-    coordinatorSpawnCtx.set(() => ({
-      stdout: new Response(`ib-coordinator\t%2\t0\t201\tcodex\t${launch.launchId}\t${launch.nativePid}:${launch.nativeStartedAt}\n`).body!,
+    coordinatorSpawnCtx.set(cmd => ({
+      stdout: new Response(cmd.at(-1)?.endsWith("ib-conversation-set") ? "ib-conversation-set\n"
+        : `ib-coordinator\t%2\t0\t201\tcodex\t${launch.launchId}\t${launch.nativePid}:${launch.nativeStartedAt}\n`).body!,
       stderr: new Response("").body!,
       exited: Promise.resolve(0),
     }));

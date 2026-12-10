@@ -744,7 +744,7 @@ Cross-cutting review: general agent lifecycle and metadata are unchanged; hooks 
 
 ### 4.6 Telegram coordinator commands
 
-The Telegram dispatcher binds `/clear` and `/compact` to the verified pane and conversation that accepted them. The outbox drops a bound command when the coordinator replaces that conversation. A submitted `/clear` invalidates the old conversation's queued commands while the new SessionStart record is pending. Codex and LM Studio use native `/clear` and `/compact`, and `/context` reads the gauge from the same pane. `/restart` and `/respawn` start a fresh process using the current configuration. Ordinary Telegram messages stay queued across coordinator replacement.
+The Telegram dispatcher binds `/clear` and `/compact` to the verified pane and conversation that accepted them. The tmux input guard compares that conversation at submission, and the outbox drops a bound command when the coordinator replaces its conversation. Commands wait for an empty composer. A submitted `/clear` invalidates queued commands targeting the old conversation and allows up to 15 seconds for SessionStart to publish its replacement. If the same conversation persists, subsequent Telegram commands can use it again. Codex and LM Studio use native `/clear` and `/compact`, and `/context` reads the gauge from the same pane. `/restart` and `/respawn` start a fresh process using the current configuration. Ordinary Telegram messages stay queued across coordinator replacement.
 
 ## 5. Worktree / Agent Directory Structure
 

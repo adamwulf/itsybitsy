@@ -160,7 +160,7 @@ async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, o
     }
     if (event === "session-start") {
       const context = await systemContext(data.source, home);
-      if (!recordSystemCodexSession(launch, sessionId, home, data.source)) {
+      if (!await recordSystemCodexSession(launch, sessionId, home, data.source)) {
         return deny("System Codex session does not match the launch");
       }
       return sessionStartOutput(context);

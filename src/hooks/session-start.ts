@@ -724,12 +724,14 @@ To wait, just emit \`WAITING\` and stop — don't \`sleep\`, run \`Monitor\`, or
  * no-op (no write, no throw). The file name and `{ session_id, captured_at }`
  * shape match a prior on-disk implementation and are reused verbatim.
  */
-function recordCoordinatorSessionId(data: Record<string, unknown>): void {
+async function recordCoordinatorSessionId(data: Record<string, unknown>): Promise<void> {
   try {
     const sessionId = data.session_id;
     if (typeof sessionId !== "string" || !isValidSessionId(sessionId)) return;
     const home = systemCoordinatorHome();
     mkdirSync(home, { recursive: true });
+    const { publishSystemClaudeConversation } = await import("../coordinator");
+    await publishSystemClaudeConversation(home, sessionId);
     writeFileSync(
       join(home, "coordinator-session.json"),
       JSON.stringify({ session_id: sessionId, captured_at: Date.now() }),
@@ -869,7 +871,7 @@ export async function hookSessionStart(rawStdin?: string, agentIdArg?: string): 
     // Best-effort: record Claude's real session id so the coordinator resume
     // path can cross-check its transcript-scan choice. Must not change the
     // additionalContext output below (byte-identical) or the exit behavior.
-    recordCoordinatorSessionId(data);
+    await recordCoordinatorSessionId(data);
     const output = {
       hookSpecificOutput: {
         hookEventName: "SessionStart",

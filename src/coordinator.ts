@@ -967,13 +967,17 @@ function systemCommandClearPath(): string {
   return join(itsybitsyHome(), "coordinator-command-clear.json");
 }
 
+const SYSTEM_COMMAND_CLEAR_SETTLE_MS = 15_000;
+const SYSTEM_PANE_CONVERSATION = "@ib-system-conversation";
+
 /** A submitted clear invalidates queued commands even before SessionStart records the new conversation. */
-export function isClearedSystemCommandTarget(target: string): boolean {
-  return readCoordinatorRecord(systemCommandClearPath())?.target === target;
+export function isClearedSystemCommandTarget(target: string, enqueuedAtMs = Date.now()): boolean {
+  const record = readCoordinatorRecord(systemCommandClearPath());
+  return record?.target === target && typeof record.expiresAt === "number" && enqueuedAtMs <= record.expiresAt;
 }
 
 export function recordClearedSystemCommandTarget(target: string): void {
-  writeCoordinatorRecord(systemCommandClearPath(), { target });
+  writeCoordinatorRecord(systemCommandClearPath(), { target, expiresAt: Date.now() + SYSTEM_COMMAND_CLEAR_SETTLE_MS });
 }
 
 function writeCoordinatorRecord(path: string, record: object): void {
@@ -1141,16 +1145,19 @@ export function getLocalVerifiedSystemCodexLaunch(): Promise<SystemCodexLaunch |
   return getVerifiedSystemCodexLaunch(localCoordinatorHome());
 }
 
-export function recordSystemCodexSession(
+export async function recordSystemCodexSession(
   launch: SystemCodexLaunch,
   sessionId: string,
   home = itsybitsyHome(),
   source?: unknown,
-): boolean {
+): Promise<boolean> {
   if (!isValidSessionId(sessionId) || readSystemCodexLaunch(home)?.launchId !== launch.launchId) return false;
   const saved = readSystemCodexSession(home);
   if (saved?.launchId !== launch.launchId && launch.resumeId && launch.resumeId !== sessionId && source !== "clear") return false;
   const hookReady = saved?.launchId === launch.launchId && saved.hookReady;
+  const target = systemCommandTarget("codex", `${launch.launchId}:${sessionId}`);
+  if (!await publishSystemPaneConversation(launch, codexPaneCondition(launch), target)) return false;
+  if (readSystemCodexLaunch(home)?.launchId !== launch.launchId) return false;
   writeCoordinatorRecord(codexSessionPath(home), { model: launch.model, launchId: launch.launchId, sessionId, hookReady });
   return true;
 }
@@ -1234,25 +1241,65 @@ export async function captureSystemCodexCoordinator(lines: number | "beginning" 
 
 function codexCommandTarget(launch: SystemCodexPane): string | null {
   const session = readySystemCodexSession(launch);
-  return session ? `codex:${Bun.SHA256.hash(`${launch.launchId}:${session.sessionId}`, "hex")}` : null;
+  return session ? systemCommandTarget("codex", `${launch.launchId}:${session.sessionId}`) : null;
 }
 
-async function readClaudeCommandBinding(): Promise<{ binding: CoordinatorTmux; target: string } | null> {
-  if (hasSystemCodexLaunchRecord(itsybitsyHome())) return null;
-  const record = readCoordinatorRecord(coordinatorTmuxPath());
+function systemCommandTarget(cli: "claude" | "codex", identity: string): string {
+  return `${cli}:${Bun.SHA256.hash(identity, "hex")}`;
+}
+
+function paneConversationCondition(target: string): string {
+  return `#{==:#{${SYSTEM_PANE_CONVERSATION}},${target}}`;
+}
+
+async function publishSystemPaneConversation(binding: CoordinatorTmux, condition: string, target: string): Promise<boolean> {
+  try {
+    const result = await runBoundCoordinatorTmux(binding, [
+      "if-shell", "-F", "-t", binding.paneId, condition,
+      `set-option -p -t ${binding.paneId} ${SYSTEM_PANE_CONVERSATION} ${target} ; display-message -p ib-conversation-set`,
+    ]);
+    return result.code === 0 && result.text.trim() === "ib-conversation-set";
+  } catch {
+    return false;
+  }
+}
+
+function readClaudeCommandPane(home = itsybitsyHome()): CoordinatorTmux | null {
+  if (hasSystemCodexLaunchRecord(home)) return null;
+  const record = readCoordinatorRecord(coordinatorTmuxPath(home));
   if (!record || typeof record.executable !== "string" || !isAbsolute(record.executable) ||
       typeof record.socket !== "string" || !isAbsolute(record.socket) ||
       typeof record.paneId !== "string" || !/^%\d+$/.test(record.paneId) ||
       typeof record.panePid !== "number" || !Number.isSafeInteger(record.panePid) || record.panePid <= 1) return null;
-  const binding = { executable: record.executable, socket: record.socket, paneId: record.paneId, panePid: record.panePid };
+  return { executable: record.executable, socket: record.socket, paneId: record.paneId, panePid: record.panePid };
+}
+
+function claudeCommandTarget(binding: CoordinatorTmux, sessionId: string): string {
+  return systemCommandTarget("claude", JSON.stringify({ ...binding, sessionId }));
+}
+
+// The Claude SessionStart hook may run before the first registration. Once a
+// pane is registered, publish the new conversation there before saving it to disk.
+export async function publishSystemClaudeConversation(home: string, sessionId: string): Promise<void> {
+  const binding = readClaudeCommandPane(home);
+  if (!binding || process.env.TMUX_PANE !== binding.paneId || process.env.TMUX?.split(",")[0] !== binding.socket) return;
+  await publishSystemPaneConversation(binding, originalCoordinatorPaneCondition(binding), claudeCommandTarget(binding, sessionId));
+}
+
+async function readClaudeCommandBinding(): Promise<{ binding: CoordinatorTmux; target: string } | null> {
+  const binding = readClaudeCommandPane();
+  if (!binding) return null;
   const sessionId = await readRecordedCoordinatorSessionId();
   if (!sessionId || hasSystemCodexLaunchRecord(itsybitsyHome())) return null;
-  return { binding, target: `claude:${Bun.SHA256.hash(JSON.stringify({ ...binding, sessionId }), "hex")}` };
+  return { binding, target: claudeCommandTarget(binding, sessionId) };
 }
 
 export async function getSystemClaudeCommandTarget(): Promise<string | null> {
   const command = await readClaudeCommandBinding();
   if (!command || !await captureBoundClaudePane(command.binding, 0, true)) return null;
+  const matchOrUnset = `#{||:${paneConversationCondition(command.target)},#{==:#{${SYSTEM_PANE_CONVERSATION}},}}`;
+  const condition = originalCoordinatorPaneCondition(command.binding, [...registeredClaudePaneChecks(command.binding), matchOrUnset]);
+  if (!await publishSystemPaneConversation(command.binding, condition, command.target)) return null;
   return (await readClaudeCommandBinding())?.target === command.target ? command.target : null;
 }
 
@@ -1266,8 +1313,11 @@ export async function sendBoundSystemClaudeInput(target: string, text: string): 
   let pasted = false;
   try {
     const pasteFlags = await stageSystemCoordinatorDraft(binding, buffer, sanitizeTmuxInput(text, { multiline: true }));
+    const output = await captureBoundClaudePane(binding, 0, true);
+    if (!output || !hasReadyClaudeComposer(stripAnsi(output).split("\n")) ||
+        !isCoordinatorReadyForAutoprompt(output) || parseState(output).state === "running") return unavailable;
     if ((await readClaudeCommandBinding())?.target !== target) return unavailable;
-    const checks = [...registeredClaudePaneChecks(binding), "#{==:#{pane_in_mode},0}", "#{==:#{pane_input_off},0}"];
+    const checks = [...registeredClaudePaneChecks(binding), paneConversationCondition(target), "#{==:#{pane_in_mode},0}", "#{==:#{pane_input_off},0}"];
     const result = await runBoundCoordinatorTmux(binding, [
       "if-shell", "-F", "-t", binding.paneId, originalCoordinatorPaneCondition(binding, checks),
       `paste-buffer ${pasteFlags} -b ${buffer} -t ${binding.paneId} ; display-message -p ib-input-sent`,
@@ -1314,6 +1364,7 @@ async function runSystemCodexInput(launch: SystemCodexLaunch, input: string, rec
     const native = `${launch.nativePid}:${launch.nativeStartedAt}`;
     const condition = codexPaneCondition(launch, [
       `#{==:#{${CODEX_PANE_NATIVE}},${native}}`,
+      ...(commandTarget === undefined ? [] : [paneConversationCondition(commandTarget)]),
       "#{==:#{pane_in_mode},0}",
       "#{==:#{pane_input_off},0}",
       ...(receipt ? [`#{!=:#{${CODEX_PANE_SUBMITTED}},${receipt}}`] : []),

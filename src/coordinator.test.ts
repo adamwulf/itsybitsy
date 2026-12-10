@@ -1934,6 +1934,7 @@ describe("system Codex coordinator lifecycle", () => {
   let nativePid: number;
   let extraNative: boolean;
   let pin: string;
+  let conversation: string;
   let panePid: number;
   let originalPane: string;
   let paneInMode: boolean;
@@ -1978,7 +1979,7 @@ describe("system Codex coordinator lifecycle", () => {
     launchNonce = "";
     nativePid = 102;
     extraNative = false;
-    pin = "";
+    pin = conversation = "";
     receipt = "";
     panePid = 101;
     originalPane = "%22";
@@ -2011,6 +2012,7 @@ describe("system Codex coordinator lifecycle", () => {
       calls.push(cmd);
       let stdout = "";
       let code = 0;
+      let hookCompletion = Promise.resolve();
       if (cmd[1] === "--version") stdout = cliVersion;
       else if (cmd.includes("app-server")) return mockCoordinatorCodexConfig(cmd, opts?.cwd ?? home);
       else if (cmd[1] === "hooks") {
@@ -2022,7 +2024,7 @@ describe("system Codex coordinator lifecycle", () => {
       else if (cmd.includes("new-session")) {
         stdout = `${originalPane}\t/test/socket`;
         hasSession = true;
-        pin = receipt = "";
+        pin = receipt = conversation = "";
       } else if (cmd.includes("kill-pane") || cmd.includes("kill-session")) {
         screenCommand = "bash";
         hasSession = false;
@@ -2052,17 +2054,23 @@ describe("system Codex coordinator lifecycle", () => {
           // shell PID still has to match before capture or input can execute.
         } else if (body.includes("capture-pane")) {
           stdout = `ib-pane:${receipt}:${Number(paneInMode)}:0\n${output}`;
+        } else if (body.endsWith("ib-conversation-set")) {
+          conversation = /@ib-system-conversation (\S+)/.exec(body)![1]!;
+          stdout = "ib-conversation-set";
         } else if (body.startsWith("set-option")) {
           pin ||= /@ib-system-codex-native (\d+:\d+)/.exec(body)![1]!;
           stdout = `ib-coordinator\t${originalPane}\t0\t${panePid}\t${screenCommand}\t${launchNonce}\t${pin}`;
-        } else if ((inputAction?.(cmd) ?? true) && !paneInMode && matches && cmd[8]?.includes(`#{==:#{pane_pid},${panePid}}`)) {
+        } else if ((inputAction?.(cmd) ?? true) && !paneInMode && matches && cmd[8]?.includes(`#{==:#{pane_pid},${panePid}}`) &&
+          (!cmd[8]?.includes("@ib-system-conversation") || cmd[8].includes(`#{==:#{@ib-system-conversation},${conversation}}`))) {
           const pane = JSON.parse(readFileSync(join(home, "coordinator-codex-launch.json"), "utf8")) as SystemCodexPane;
           if (buffer && buffers.get(buffer) === framed(systemCodexStartupPrompt(pane.launchId))) {
             if (liveHooks) {
               const launch = { ...pane, nativePid: launcherCommand === "node" ? nativePid : 101, nativeStartedAt: startedAt };
               const id = launch.resumeId ?? crypto.randomUUID();
-              expect(recordSystemCodexSession(launch, id)).toBe(true);
-              expect(acknowledgeSystemCodexStartup(launch, id)).toBe(true);
+              hookCompletion = recordSystemCodexSession(launch, id).then(saved => {
+                expect(saved).toBe(true);
+                expect(acknowledgeSystemCodexStartup(launch, id)).toBe(true);
+              });
             }
           }
           if (buffer) buffers.delete(buffer);
@@ -2083,7 +2091,7 @@ describe("system Codex coordinator lifecycle", () => {
           ? `ib-coordinator\t${pane}\t0\t${panePid}\t${screenCommand}\t${launchNonce}\t${pin}`
           : screenCommand;
       } else if (cmd.includes("capture-pane")) stdout = output;
-      return { stdout: mockStream(stdout), stderr: emptyStream(), exited: Promise.resolve(code) };
+      return { stdout: mockStream(stdout), stderr: emptyStream(), exited: hookCompletion.then(() => code) };
     });
   });
 
@@ -2161,12 +2169,12 @@ describe("system Codex coordinator lifecycle", () => {
     await select("codex:gpt-5.4");
     await ensureSystemCoordinator();
     const launch = (await getVerifiedSystemCodexLaunch())!;
-    expect(recordSystemCodexSession(launch, firstId)).toBe(true);
+    expect(await recordSystemCodexSession(launch, firstId)).toBe(true);
     await restartSystemCoordinator();
     expect(calls.filter(cmd => cmd.includes("send-keys") && !cmd.includes("-l")).at(-1)?.at(-2)).toContain(`'resume' '${firstId}'`);
     expect(getLastCoordinatorSpawnMode()).toBe("resumed");
     expect(await getActiveSystemCoordinatorSessionId()).toBe(firstId);
-    expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
+    expect(await recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
     await select("lmstudio:local/model");
     await restartSystemCoordinator();
     expect(getLastCoordinatorSpawnMode()).toBe("fresh");
@@ -2174,7 +2182,7 @@ describe("system Codex coordinator lifecycle", () => {
     await select("codex:gpt-5.4");
     await restartSystemCoordinator();
     expect(getLastCoordinatorSpawnMode()).toBe("fresh");
-    expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
+    expect(await recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
     await Bun.write(join(home, "coordinator.refs"), `${process.pid}\n`);
     expect(await restartSystemCoordinatorFresh()).toBe(true);
     expect(getLastCoordinatorSpawnMode()).toBe("fresh");
@@ -2331,10 +2339,19 @@ describe("system Codex coordinator lifecycle", () => {
       systemCodexProcessTableCtx.set(async () => `${"PID PPID STARTED".padEnd(processPrefix.length)}KERNEL COMMAND\n${processPrefix}codex  /fixture/codex`);
       systemCodexNonceCtx.set((nativePid, nonce) => nativePid === launch.panePid && nonce === launchId);
       let enterCopyMode = false;
+      let rotateBeforePaste = false;
       coordinatorSpawnCtx.set((cmd, opts) => {
-        if (enterCopyMode && cmd.at(-1)?.startsWith("paste-buffer")) {
-          enterCopyMode = false;
-          tmux("copy-mode", "-t", launch.paneId);
+        if (cmd.at(-1)?.startsWith("paste-buffer")) {
+          if (enterCopyMode) {
+            enterCopyMode = false;
+            tmux("copy-mode", "-t", launch.paneId);
+          }
+          if (rotateBeforePaste) {
+            rotateBeforePaste = false;
+            // SessionStart has published the new pane conversation, while
+            // the shared session record still holds the previous one.
+            tmux("set-option", "-p", "-t", launch.paneId, "@ib-system-conversation", `codex:${"f".repeat(64)}`);
+          }
         }
         const proc = Bun.spawn(cmd, { stdin: opts?.stdin === "pipe" ? "pipe" : "ignore", stdout: "pipe", stderr: "pipe" });
         return { stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, stdin: proc.stdin ?? undefined, kill: () => proc.kill("SIGKILL") };
@@ -2342,7 +2359,7 @@ describe("system Codex coordinator lifecycle", () => {
       await waitFor(() => tmux("capture-pane", "-p", "-t", launch.paneId).includes("Context 25% left"));
       const verified = (await getVerifiedSystemCodexLaunch())!;
       expect(verified).not.toBeNull();
-      expect(recordSystemCodexSession(verified, firstId)).toBe(true);
+      expect(await recordSystemCodexSession(verified, firstId)).toBe(true);
       expect(acknowledgeSystemCodexStartup(verified, firstId)).toBe(true);
       tmux("split-window", "-h", "-t", launch.paneId, "sleep", "30");
       expect((await captureSystemCodexCoordinator())?.output).toContain("Context 25% left");
@@ -2360,6 +2377,13 @@ describe("system Codex coordinator lifecycle", () => {
       expect(await sendSystemCodexDraft(verified, text, queueId)).toBeNull();
       const expected = framed(text);
       await waitFor(async () => (await Bun.file(received).exists()) && (await Bun.file(received).text()).length >= expected.length);
+      expect(await Bun.file(received).text()).toBe(expected);
+
+      tmux("send-keys", "-t", launch.paneId, "-X", "cancel");
+      const original = await captureSystemCodexCoordinator();
+      rotateBeforePaste = true;
+      expect(await sendSystemCodexDraft(verified, "/compact", crypto.randomUUID(), original!.commandTarget)).not.toBeNull();
+      expect(rotateBeforePaste).toBe(false);
       expect(await Bun.file(received).text()).toBe(expected);
 
       tmux("respawn-pane", "-k", "-t", launch.paneId, "sleep", "30");
@@ -2406,7 +2430,7 @@ describe("system Codex coordinator lifecycle", () => {
   test("replaces a failed saved-session resume with a fresh Codex pane", async () => {
     await select("codex:gpt-5.4");
     await ensureSystemCoordinator();
-    expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
+    expect(await recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
     resumeFails = true;
     await restartSystemCoordinator();
     expect(calls.filter(cmd => cmd.includes("send-keys") && !cmd.includes("-l")).map(cmd => cmd.at(-2)?.includes("'resume'"))).toEqual([false, true, false]);
@@ -2431,7 +2455,7 @@ describe("system Codex coordinator lifecycle", () => {
     await flushCoordinatorAutoprompt();
     expect(drains).toBe(1);
     expect(prompts).toEqual([]);
-    expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
+    expect(await recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
     output = readyPane;
     expect(await pollSystemCoordinator()).toBe("running");
     await flushCoordinatorAutoprompt();
@@ -2486,7 +2510,7 @@ describe("system Codex coordinator lifecycle", () => {
     if (change === "submitted clear") await enqueueOutbox(home, { ...opts, message: "/clear" });
     await enqueueOutbox(home, { ...opts, message: "/compact" });
     if (change === "rotation") {
-      expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, crypto.randomUUID(), home, "clear")).toBe(true);
+      expect(await recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, crypto.randomUUID(), home, "clear")).toBe(true);
       const rotated = await captureSystemCodexCoordinator();
       expect(rotated?.launchId).toBe(original.launchId);
       expect(rotated?.commandTarget).not.toBe(original.commandTarget);

@@ -20,7 +20,7 @@ import {
 import { systemCoordinatorDeliveryTargetCtx, drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
 import { enqueueOutbox, readOutbox } from "./outbox";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
-import { coordinatorSpawnCtx, getSystemClaudeCommandTarget, IB_COORDINATOR_SESSION } from "./coordinator";
+import { coordinatorSpawnCtx, getSystemClaudeCommandTarget, IB_COORDINATOR_SESSION, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, sendBoundSystemClaudeInput } from "./coordinator";
 import { buildAgentTree, collectManagedAgents, type Agent } from "./agents";
 import type { RepoEntry } from "./registry";
 import type { RecordedCliAction } from "./test-cli-driver";
@@ -1959,7 +1959,7 @@ describe("sendToSystemCoordinator", () => {
     const tmuxCalls: string[][] = [];
     coordinatorSpawnCtx.set(cmd => {
       tmuxCalls.push(cmd);
-      return makeSpawnResult(0, "Claude Code v2.1\n");
+      return makeSpawnResult(0, cmd.at(-1)?.endsWith("ib-conversation-set") ? "ib-conversation-set\n" : "Claude Code v2.1\n");
     });
     try {
       await register("%4", 201);
@@ -1970,9 +1970,48 @@ describe("sendToSystemCoordinator", () => {
       expect(await getSystemClaudeCommandTarget()).not.toBe(original);
       const agent = buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION, tempDir);
       expect((await drainOutbox(agent, home)).ok).toBe(true);
-      expect(tmuxCalls.every(cmd => cmd.at(-1)?.includes("capture-pane"))).toBe(true);
+      expect(tmuxCalls.some(cmd => cmd.includes("load-buffer"))).toBe(false);
       expect(spawnCalls).toEqual([]);
       expect(await readOutbox(home)).toEqual([]);
+    } finally {
+      coordinatorSpawnCtx.reset();
+    }
+  });
+
+  test("protects a Claude draft and recovers if a submitted clear does not rotate", async () => {
+    const home = join(tempDir, "coord-home");
+    await mkdir(join(home, "peer"), { recursive: true });
+    await Bun.write(join(home, "peer", "coordinator-tmux.json"), JSON.stringify({
+      executable: "/fixture/tmux", socket: "/fixture/socket", paneId: "%4", panePid: 201,
+    }));
+    await Bun.write(join(home, "coordinator-session.json"), JSON.stringify({ session_id: crypto.randomUUID() }));
+    let draft = "Unsent human draft";
+    let pasted = 0;
+    coordinatorSpawnCtx.set(cmd => {
+      const body = cmd.at(-1)!;
+      if (body.endsWith("ib-conversation-set")) return makeSpawnResult(0, "ib-conversation-set\n");
+      if (body.includes("capture-pane")) return makeSpawnResult(0, `────────────────────\n❯ ${draft}\n────────────────────\n`);
+      if (cmd.includes("load-buffer")) return {
+        ...makeSpawnResult(0, "[-dprS] [-b buffer-name]\n"),
+        stdin: { write: () => {}, end: () => {} },
+      };
+      if (body.startsWith("paste-buffer")) {
+        expect(cmd[8]).toContain("@ib-system-conversation");
+        pasted++;
+        return makeSpawnResult(0, "ib-input-sent\n");
+      }
+      return makeSpawnResult();
+    });
+    try {
+      const target = (await getSystemClaudeCommandTarget())!;
+      expect(await sendBoundSystemClaudeInput(target, "/clear")).not.toBeNull();
+      expect(pasted).toBe(0);
+      draft = "";
+      expect(await sendBoundSystemClaudeInput(target, "/clear")).toBeNull();
+      expect(pasted).toBe(1);
+      recordClearedSystemCommandTarget(target);
+      expect(isClearedSystemCommandTarget(target)).toBe(true);
+      expect(isClearedSystemCommandTarget(target, Date.now() + 16_000)).toBe(false);
     } finally {
       coordinatorSpawnCtx.reset();
     }

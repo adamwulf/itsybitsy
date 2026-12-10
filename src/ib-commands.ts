@@ -4835,7 +4835,7 @@ export async function drainOutbox(
           return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
         }
         if (queued.systemCommandTarget !== undefined) {
-          if (isClearedSystemCommandTarget(queued.systemCommandTarget)) {
+          if (isClearedSystemCommandTarget(queued.systemCommandTarget, queued.enqueuedAtMs)) {
             await rewriteOutboxRemoving(dir, new Set([queued.id]));
             continue;
           }

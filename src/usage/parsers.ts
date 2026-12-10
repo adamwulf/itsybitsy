@@ -18,7 +18,7 @@ export interface ParserState {
   knownRequestIds: string[];
 }
 
-const UUID_SUFFIX = /([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})\.jsonl$/i;
+const UUID_SUFFIX = /([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})(?:_[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})?\.jsonl$/i;
 const CODEX_FIELDS = [
   "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens",
   "reasoning_output_tokens", "total_tokens",
@@ -138,13 +138,19 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
     const source = asObject(payload.source);
     session.origin = asString(payload.source) ?? (source && Object.keys(source)[0]) ?? null;
     const threadSpawn = asObject(asObject(source?.subagent)?.thread_spawn);
-    session.parentId = asString(threadSpawn?.parent_thread_id) ?? asString(payload.parent_session_id);
+    session.parentId = asString(payload.parent_thread_id) ?? asString(threadSpawn?.parent_thread_id) ??
+      asString(payload.parent_session_id);
     session.forkedFrom = asString(payload.forked_from_id) ?? asString(payload.forked_from_thread_id);
     state.codexStart = utcTime(payload.timestamp) ?? time;
     return [];
   }
-  if (time && state.codexStart && time < state.codexStart) {
-    // Forked rollouts may include the source thread's old token snapshots.
+  if (state.session.forkedFrom && time && state.codexStart && time < state.codexStart) {
+    // The inherited cumulative snapshot is the fork's starting balance.
+    // A repeated snapshot after the fork can carry the parent's last request.
+    if (record.type === "event_msg" && payload.type === "token_count") {
+      const total = counts(asObject(payload.info)?.total_token_usage, CODEX_FIELDS);
+      if (Object.keys(total).length) state.total = total;
+    }
     return [];
   }
   if (record.type === "turn_context") {

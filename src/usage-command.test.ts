@@ -158,6 +158,12 @@ describe("ib usage scan", () => {
         codexLine(4, "turn_context", { model: "model-b" }) +
         usage(5, 130, 13, 30, 3) +
         usage(6, 4, 1, 4, 1));
+      await write(join(base, "fork.jsonl"),
+        codexLine(10, "session_meta", { id: "fork", cwd: repo, model_provider: "sakana", forked_from_id: sessionId }) +
+        usage(6, 4, 1, 4, 1) +
+        codexLine(11, "turn_context", { model: "model-c" }) +
+        usage(12, 4, 1, 4, 1) +
+        usage(13, 5, 2, 1, 1));
       const agyRoot = join(fixture.home, ".gemini", "antigravity-cli", "brain");
       const planner = (step_index: number, model: string, tokens = {}) =>
         line({ type: "PLANNER_RESPONSE", step_index, created_at: eventTime, model, ...tokens });
@@ -169,13 +175,15 @@ describe("ib usage scan", () => {
       const report = await scan(fixture, ["--session-root", `codex=${base}`]);
 
       expect(report.tokens.agent).toMatchObject({ input: 64, output: 6, cacheRead: 8 });
+      expect(report.tokens.standalone).toMatchObject({ input: 1, output: 1 });
       expect(report.unbucketed.agent).toMatchObject({ input: 80, output: 8 });
       expect(report.usage.filter(row => row.harness === "codex").map(row => row.model).sort())
-        .toEqual(["model-a", "model-b", "unknown"]);
+        .toEqual(["model-a", "model-b", "model-c", "unknown"]);
+      expect(report.usage.find(row => row.model === "model-c")?.provider).toBe("fugu");
       expect(report.harnessCoverage).toContainEqual({ harness: "agy", provider: "google", agents: 2, matched: 2, withTokens: 1 });
       expect(report.harnessCoverage).toContainEqual({ harness: "codex", provider: "lmstudio", agents: 1, matched: 1, withTokens: 1 });
       expect(report.agents.effectiveRole).toEqual({ unknown: 1, reviewer: 2 });
-      expect(report.attribution.unknownMachine).toBe(0);
+      expect(report.attribution.unknownMachine).toBe(1);
       expect(report.inventory.lmStudio).toEqual({ conversations: 1, serverLogs: 1 });
     } finally {
       await fixture.cleanup();

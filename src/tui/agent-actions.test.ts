@@ -935,9 +935,11 @@ describe("handleSend", () => {
         new ReadableStream({ start(c) { c.close(); } });
 
       const coordCommands: string[][] = [];
+      let running = false;
       coordinatorSpawnCtx.set((c2: string[], _opts?: any) => {
         coordCommands.push([...c2]);
-        const exit = c2.join(" ").includes("has-session") ? 1 : 0;
+        if (c2.includes("new-session")) running = true;
+        const exit = c2.includes("has-session") && !running ? 1 : 0;
         return { stdout: streamOf(""), stderr: emptyStreamOf(), exited: Promise.resolve(exit) } as any;
       });
       // waitForCoordinatorReady captures the pane via the tmux-poller spawnCtx.

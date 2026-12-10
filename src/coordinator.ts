@@ -218,7 +218,10 @@ async function writeClearedMarker(generation = launchGeneration): Promise<void> 
   const entries = await scanCoordinatorTranscripts();
   const newestMtime = entries.reduce((max, e) => Math.max(max, e.mtimeMs), 0);
   const stamp = Math.max(Date.now(), newestMtime + 1);
-  if (generation === launchGeneration) writeFileSync(clearedMarkerPath(), String(stamp) + "\n");
+  if (generation !== launchGeneration) return;
+  const path = clearedMarkerPath();
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path, String(stamp) + "\n");
 }
 
 /** Result of the coordinator resume scan — the chosen id plus counts for logging. */

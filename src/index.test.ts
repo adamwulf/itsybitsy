@@ -63,7 +63,7 @@ test("restart @system reports the local launch and prints a registration warning
     const result = await runIsolatedCli(["restart", "@system"], {
       home, env: { PATH: home }, allowedProcesses: [[tmux], ["tmux"], ["git"]],
     });
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode, result.stderr).toBe(0);
     expect(result.stdout).toContain("System coordinator restart scheduled (fresh session)");
     expect(result.stderr).toContain("Remote coordinator capture disabled: record write failed");
   } finally {

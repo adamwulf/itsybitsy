@@ -4562,7 +4562,7 @@ export interface PeerEnqueueOptions {
  * writer. This is the exact body the historical `sendMessage` ran for one
  * message: has-session check, view/copy-mode cancel (`cancelTmuxPaneModeIfActive`),
  * sender-prefix formatting (including the `user.name` config read), chunked
- * `send-keys -l`, inter-chunk sleep, length-scaled delay, `Enter`,
+ * `send-keys -l` or a guarded system Codex paste, length-scaled delay, `Enter`,
  * recipient/sender logging, `writeAgentState`.
  *
  * Callers (the watchdog drain and the inline fallback) hold the per-session

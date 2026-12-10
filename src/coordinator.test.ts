@@ -84,11 +84,9 @@ afterEach(() => {
 });
 
 // The system-coordinator lifecycle tests drive real async work — git init /
-// settings writes through the injected spawn contexts, and the ready-poll loop
-// in waitForCoordinatorReady (30 attempts, run TWICE by restartSystemCoordinatorFresh:
-// once inside ensureSystemCoordinator and once in the final wait). Even with
-// sleepFn stubbed, the never-ready path alone is ~60 poll iterations and can
-// exceed Bun's 5s default per-test timeout on a loaded machine. Raise the bound
+// settings writes through the injected spawn contexts and readiness polling.
+// Even with sleepFn stubbed, the timeout and retry paths can exceed Bun's 5s
+// default per-test timeout on a loaded machine. Raise the bound
 // so this file passes standalone (matching index/ib-commands/watchdog test
 // files). This only changes how long a stuck test waits before failing — every
 // assertion is unaffected.
@@ -1974,9 +1972,8 @@ describe("system Codex coordinator lifecycle", () => {
     startedAt = 1_770_000_000;
     processStartEpochSecondsCtx.set(pid => pid === 101 ? startedAt : null);
     systemCodexProcessTableCtx.set(async () => {
-      const date = new Date(startedAt * 1000).toUTCString().replace(
-        /^(\w+), (\d+) (\w+) (\d+) (\d+:\d+:\d+) GMT$/, "$1 $3 $2 $5 $4",
-      );
+      const [day, month, dateOfMonth, year, time] = new Date(startedAt * 1000).toString().split(" ");
+      const date = `${day} ${month} ${dateOfMonth} ${time} ${year}`;
       const child = (pid: number) => `${pid}  101 ${date} codex  /fixture/codex`;
       return [
         "PID PPID STARTED                  KERNEL COMMAND",
@@ -2012,6 +2009,7 @@ describe("system Codex coordinator lifecycle", () => {
         screenCommand = "bash";
         hasSession = false;
       } else if (cmd.includes("load-buffer")) {
+        expect(cmd.slice(0, 4)).toEqual([join(account, "tmux"), "-S", "/test/socket", "-u"]);
         expect(opts?.stdin).toBe("pipe");
         expect(cmd.at(-1)).toBe("-");
         return {

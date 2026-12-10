@@ -1008,6 +1008,9 @@ function readSystemCodexSession(home = itsybitsyHome()): SystemCodexSession | nu
 
 const CODEX_PANE_FORMAT = `#{session_name}\t#{pane_id}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{${CODEX_PANE_LAUNCH}}`;
 
+// The packaged JavaScript launcher stays alive while its Codex child runs.
+export const SYSTEM_CODEX_PANE_COMMANDS: ReadonlySet<string> = new Set(["codex", "node", "bun"]);
+
 function runBoundCoordinatorTmux(binding: CoordinatorTmux, args: string[]) {
   return runCoordinatorCommand([binding.executable, "-S", binding.socket, "-u", ...args], 2000, coordinatorSpawnCtx.runner);
 }
@@ -1015,8 +1018,9 @@ function runBoundCoordinatorTmux(binding: CoordinatorTmux, args: string[]) {
 async function verifySystemCodexPane(launch: SystemCodexLaunch, target = launch.paneId): Promise<boolean> {
   try {
     const result = await runBoundCoordinatorTmux(launch, ["display-message", "-p", "-t", target, CODEX_PANE_FORMAT]);
-    return result.code === 0 && result.text.trimEnd() ===
-      `${IB_COORDINATOR_SESSION}\t${launch.paneId}\t0\t${launch.panePid}\tcodex\t${launch.launchId}` &&
+    const [session, pane, dead, pid, command, launchId] = result.text.trimEnd().split("\t");
+    return result.code === 0 && session === IB_COORDINATOR_SESSION && pane === launch.paneId &&
+      dead === "0" && pid === String(launch.panePid) && SYSTEM_CODEX_PANE_COMMANDS.has(command ?? "") && launchId === launch.launchId &&
       processStartEpochSecondsCtx.fn(launch.panePid) === launch.startedAt;
   } catch {
     return false;

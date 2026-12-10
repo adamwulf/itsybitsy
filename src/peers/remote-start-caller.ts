@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { basename } from "node:path";
 import { promisify } from "node:util";
 import { CLAUDE_PID_START_MARGIN_SECONDS } from "../agents";
-import { coordinatorSenderPanePid, getLocalVerifiedSystemCodexLaunch, hasSystemCodexLaunchRecord, localCoordinatorLaunchPanePid, localRegisteredCoordinatorPanePid, type SystemCodexLaunch } from "../coordinator";
+import { coordinatorSenderPanePid, getLocalVerifiedSystemCodexLaunch, hasSystemCodexLaunchRecord, localCoordinatorLaunchPanePid, localRegisteredCoordinatorPanePid, SYSTEM_CODEX_PANE_COMMANDS, type SystemCodexLaunch } from "../coordinator";
 import { resolveDashboardCaller } from "../no-worktree-caller";
 
 interface DashboardCaller {
@@ -183,19 +183,25 @@ export async function isLocalSystemPaneCaller(
   }, readTable);
 }
 
-/** The original pane process is exec'd into Codex. Require its PID, epoch and
- * name in the caller's ancestry, not an environment marker or reported cwd. */
+/** Require the bound pane process and a Codex process between it and the caller.
+ * The pane may run Codex directly or keep a package launcher as its parent. */
 export async function isSystemCodexLaunchCaller(
   launch: SystemCodexLaunch,
   pid = process.pid,
   readTable = readProcessTable,
 ): Promise<boolean> {
-  if (pid === launch.panePid) return false;
   const signal = AbortSignal.timeout(2000);
   const ancestors = await readAncestors(pid, readTable, signal);
-  const pane = ancestors?.get(launch.panePid);
-  return !signal.aborted && pane !== undefined && pane.names.includes("codex") &&
-    Date.parse(pane.started) / 1000 === launch.startedAt;
+  if (!ancestors || signal.aborted) return false;
+  let underCodex = false;
+  for (const [ancestorPid, { names, started }] of ancestors) {
+    if (ancestorPid !== pid && names.includes("codex")) underCodex = true;
+    if (ancestorPid === launch.panePid) {
+      return underCodex && names.some(name => SYSTEM_CODEX_PANE_COMMANDS.has(name)) &&
+        Date.parse(started) / 1000 === launch.startedAt;
+    }
+  }
+  return false;
 }
 
 async function systemPaneAncestry(

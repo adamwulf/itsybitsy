@@ -1910,6 +1910,7 @@ describe("system Codex coordinator lifecycle", () => {
   let oldPath: string | undefined;
   let output: string;
   let screenCommand: string;
+  let launcherCommand: string;
   let selectedPane: string;
   let startedAt: number;
   let hasSession: boolean;
@@ -1944,6 +1945,7 @@ describe("system Codex coordinator lifecycle", () => {
     calls = [];
     output = readyPane;
     screenCommand = "bash";
+    launcherCommand = "codex";
     selectedPane = "%22";
     hasSession = false;
     preflightFailure = null;
@@ -1986,7 +1988,7 @@ describe("system Codex coordinator lifecycle", () => {
             expect(acknowledgeSystemCodexStartup(launch, id)).toBe(true);
           }
         } else {
-          screenCommand = "codex";
+          screenCommand = launcherCommand;
           if (resumeFails) output = cmd.at(-2)?.includes("'resume'") ? "cannot find saved session" : readyPane;
         }
       } else if (cmd.includes("@ib-system-codex-launch") && cmd.includes("set-option")) {
@@ -2017,9 +2019,10 @@ describe("system Codex coordinator lifecycle", () => {
   });
 
   test.each([
-    { selector: "codex:gpt-5.4", model: "codex:gpt-5.4", cli: "codex" },
-    { selector: "lmstudio:missing, local/model", model: "lmstudio:local/model", cli: "lmstudio" },
-  ])("preflights and adopts a live $cli pane after verifying its policy hooks", async ({ selector, model, cli }) => {
+    { selector: "codex:gpt-5.4", model: "codex:gpt-5.4", cli: "codex", launcher: "codex" },
+    { selector: "lmstudio:missing, local/model", model: "lmstudio:local/model", cli: "lmstudio", launcher: "node" },
+  ])("preflights and adopts a live $cli pane under $launcher after verifying its policy hooks", async ({ selector, model, cli, launcher }) => {
+    launcherCommand = launcher;
     await select(selector);
     await ensureSystemCoordinator();
     expect(calls.filter(cmd => cmd[1] === "hooks")).toHaveLength(4);

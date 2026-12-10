@@ -54,6 +54,7 @@ describe("system Codex hooks", () => {
     `300  ${parent} ${started} ib     /fixture/ib`,
     `201    1 ${started} ${command.padEnd(6)} /fixture/${command}`,
     `202    1 ${started} bash   /bin/bash`,
+    `203  201 ${started} codex  /fixture/codex`,
     `  1    0 ${started} init   /sbin/launchd`,
   ].join("\n");
 
@@ -79,6 +80,12 @@ describe("system Codex hooks", () => {
   }
 
   const startup = () => ({ prompt: systemCodexStartupPrompt(launch.launchId) });
+
+  test("authenticates Codex descendants of a package launcher bound to the pane", async () => {
+    expect(await isSystemCodexLaunchCaller(launch, 300, ancestors(203, "node"))).toBe(true);
+    expect(await isSystemCodexLaunchCaller(launch, 300, ancestors(201, "node"))).toBe(false);
+    expect(await isSystemCodexLaunchCaller(launch, 300, ancestors(203, "bash"))).toBe(false);
+  });
 
   test("denies missing or unrelated process identity and binds role, bounce and session rollover", async () => {
     const marker = join(home, "coordinator-bounce.json");

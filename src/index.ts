@@ -177,12 +177,14 @@ export function messageBodyReader(
 
 /**
  * Injectable check for whether the system-coordinator tmux session is running.
- * Default implementation calls `tmux has-session -t ib-coordinator`. Tests can
+ * Default implementation probes the coordinator's tmux server. Tests can
  * override via `setSystemCoordinatorHasSessionFn()` to avoid invoking tmux.
  */
 async function probeSystemCoordinator(sessionName: string, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const process = Bun.spawn(["tmux", "has-session", "-t", tmuxSessionTarget(sessionName)], {
+  const { systemCoordinatorSessionProbeArgs } = await import("./coordinator");
+  signal?.throwIfAborted();
+  const process = Bun.spawn(systemCoordinatorSessionProbeArgs(sessionName), {
     stdout: "ignore", stderr: "ignore", signal, killSignal: "SIGKILL",
   });
   return await process.exited === 0;

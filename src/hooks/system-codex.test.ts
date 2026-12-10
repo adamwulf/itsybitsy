@@ -2,10 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { processStartEpochSecondsCtx } from "../agents";
 import { coordinatorSpawnCtx, resetCoordinatorHome, setCoordinatorHome, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
 import { resetUserHome, setUserHome } from "../home";
-import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
+import { isSystemCodexLaunchCaller, systemCodexNonceCtx, systemCodexProcessTableCtx } from "../peers/remote-start-caller";
 import { runIsolatedCli } from "../test-cli-runner";
 import { hookSystemCodexEvent } from "./system-codex";
 
@@ -16,6 +15,7 @@ describe("system Codex hooks", () => {
   const launch: SystemCodexLaunch = {
     paneId: "%2", socket: "/fixture/tmux.sock", executable: "/fixture/tmux", ibBinaryPath: "/fixture/ib",
     panePid: 201, startedAt: Date.parse(started) / 1000,
+    nativePid: 201, nativeStartedAt: Date.parse(started) / 1000,
     launchId: "10000000-0000-4000-8000-000000000003", model: "codex:gpt-5.4",
   };
   let user: string;
@@ -33,16 +33,18 @@ describe("system Codex hooks", () => {
     await Bun.write(join(home, "agent-types", "system-coordinator.md"),
       "---\nname: system-coordinator\nspawnable: false\npermissions:\n  allow: [apply_patch, view_image, Bash(cat:*)]\n---\nSystem fixture instructions.\n");
     await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify(launch));
-    processStartEpochSecondsCtx.set(() => launch.startedAt);
+    systemCodexProcessTableCtx.set(ancestors(201));
+    systemCodexNonceCtx.set((pid, nonce) => pid === launch.nativePid && nonce === launch.launchId);
     coordinatorSpawnCtx.set(() => ({
-      stdout: new Response(`ib-coordinator\t%2\t0\t201\tcodex\t${launch.launchId}\n`).body!,
+      stdout: new Response(`ib-coordinator\t%2\t0\t201\tcodex\t${launch.launchId}\t${launch.nativePid}:${launch.nativeStartedAt}\n`).body!,
       stderr: new Response("").body!,
       exited: Promise.resolve(0),
     }));
   });
 
   afterEach(async () => {
-    processStartEpochSecondsCtx.reset();
+    systemCodexProcessTableCtx.reset();
+    systemCodexNonceCtx.reset();
     coordinatorSpawnCtx.reset();
     resetCoordinatorHome();
     resetUserHome();
@@ -82,9 +84,13 @@ describe("system Codex hooks", () => {
   const startup = () => ({ prompt: systemCodexStartupPrompt(launch.launchId) });
 
   test("authenticates Codex descendants of a package launcher bound to the pane", async () => {
-    expect(await isSystemCodexLaunchCaller(launch, 300, ancestors(203, "node"))).toBe(true);
-    expect(await isSystemCodexLaunchCaller(launch, 300, ancestors(201, "node"))).toBe(false);
-    expect(await isSystemCodexLaunchCaller(launch, 300, ancestors(203, "bash"))).toBe(false);
+    const wrapped = { ...launch, nativePid: 203 };
+    expect(await isSystemCodexLaunchCaller(wrapped, 300, ancestors(203, "node"))).toBe(true);
+    expect(await isSystemCodexLaunchCaller(wrapped, 300, ancestors(201, "node"))).toBe(false);
+    expect(await isSystemCodexLaunchCaller(wrapped, 300, ancestors(203, "bash"))).toBe(false);
+    const replacement = async () => (await ancestors(203, "node")()).replaceAll("203", "204");
+    expect(await isSystemCodexLaunchCaller(wrapped, 300, replacement)).toBe(false);
+    expect(await isSystemCodexLaunchCaller({ ...wrapped, nativeStartedAt: wrapped.nativeStartedAt + 1 }, 300, ancestors(203, "node"))).toBe(false);
   });
 
   test("denies missing or unrelated process identity and binds role, bounce and session rollover", async () => {

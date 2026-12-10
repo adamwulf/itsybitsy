@@ -111,7 +111,8 @@ import { getTmuxWidthForAgent } from "./tui/widths";
 import {
   IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId,
   getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt,
-  getActiveSystemCoordinatorModel, getActiveSystemCoordinatorSessionId, shouldDeferSystemCoordinatorDelivery,
+  getActiveSystemCoordinatorModel, getActiveSystemCoordinatorSessionId, systemCoordinatorDeliveryTarget,
+  sendSystemCodexKeys, hasSystemCodexLaunchRecord, type SystemCodexLaunch,
 } from "./coordinator";
 import { loadAgentType, agentTypeExists, metaCanSpawnChildren } from "./agent-types";
 import type { AgentType } from "./agent-types";
@@ -4571,9 +4572,16 @@ export interface PeerEnqueueOptions {
  * Returns an IbCommandResult so callers can propagate failures. On failure the
  * message is NOT removed from the outbox (no message loss).
  */
-export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promise<IbCommandResult> {
-  const unavailable = await checkSendSession(agent);
-  if (unavailable) return unavailable;
+export async function deliverMessage(agent: Agent, queued: OutboxMessage, systemTarget?: "claude" | SystemCodexLaunch): Promise<IbCommandResult> {
+  const system = agent.id === IB_COORDINATOR_SESSION && agent.meta.tmux_session === IB_COORDINATOR_SESSION;
+  if (system && !systemTarget) {
+    return { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator delivery requires an outbox lock and a ready pane" };
+  }
+  const codex = typeof systemTarget === "object" ? systemTarget : undefined;
+  if (!codex) {
+    const unavailable = await checkSendSession(agent);
+    if (unavailable) return unavailable;
+  }
   const tmuxSession = agent.meta.tmux_session!;
 
   // Log/state writes target the per-worktree agent dir.
@@ -4584,7 +4592,7 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
   // `n` searches, `f`/`t`/`g` open a command-prompt that fails "no current
   // client", Enter is unbound). A message with none of those letters is eaten
   // with exit 0 and would be dropped as delivered. Leave the mode first.
-  if (await cancelTmuxPaneModeIfActive(tmuxSession)) {
+  if (!codex && await cancelTmuxPaneModeIfActive(tmuxSession)) {
     await logAgent(
       agentDir,
       "Pane was in tmux view/copy-mode; cancelled it before delivery (see docs/codex-cooked-tty-wedge.md)",
@@ -4629,7 +4637,7 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
   // doesn't look like the full code"). Deliver it verbatim. Only user sends
   // qualify; an agent's or the watchdog's message keeps its prefix. The pane
   // is read only for a user send that would otherwise be prefixed.
-  const loginCode = !raw && !fromId && !userPassthrough && await visiblePaneMatches(tmuxSession, claudeLoginCodePrompt);
+  const loginCode = !codex && !raw && !fromId && !userPassthrough && await visiblePaneMatches(tmuxSession, claudeLoginCodePrompt);
   // A team fan-out (§16.4) carries the team name on the queued message; the
   // delivery prefix gains an ` in @<team>` clause so the recipient learns the
   // reply target by example. The stored team name is BARE (no `@`), so we add a
@@ -4677,22 +4685,30 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
   const CHUNK_SIZE = 500;
   const INTER_CHUNK_SLEEP_MS = 50;
   const interChunkSleepMs = sendDelayOverrideMs !== null ? sendDelayOverrideMs : INTER_CHUNK_SLEEP_MS;
+  const sendKeys = async (literal?: string): Promise<IbCommandResult | null> => {
+    if (codex) {
+      const error = await sendSystemCodexKeys(codex, literal);
+      return error === null ? null : { ok: false, exitCode: 1, stdout: "", stderr: error };
+    }
+    if (system && hasSystemCodexLaunchRecord(getCoordinatorHome())) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator backend changed during delivery" };
+    }
+    // `--` keeps a chunk starting with `-` out of tmux flag parsing.
+    const keys = literal === undefined ? ["Enter"] : ["-l", "--", literal];
+    const proc = sendSpawnCtx.runner(
+      ["tmux", "send-keys", "-t", tmuxSessionTarget(tmuxSession), ...keys],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const error = await new Response(proc.stderr).text();
+    const exitCode = await proc.exited;
+    return exitCode === 0 ? null : { ok: false, exitCode, stdout: "", stderr: error.trim() || "Could not send input to tmux" };
+  };
   for (let i = 0, end = 0; i < fullMessage.length; i = end) {
     end = Math.min(i + CHUNK_SIZE, fullMessage.length);
     // Keep a surrogate pair in one chunk: a lone half reaches tmux as U+FFFD.
     if (end < fullMessage.length && /[\uD800-\uDBFF]/.test(fullMessage[end - 1]!)) end--;
-    const chunk = fullMessage.slice(i, end);
-    // `--` stops tmux flag parsing so a chunk that begins with `-` (e.g. YAML
-    // frontmatter `---`) isn't mistaken for an option.
-    const chunkProc = sendSpawnCtx.runner(
-      ["tmux", "send-keys", "-t", tmuxSessionTarget(tmuxSession), "-l", "--", chunk],
-      { stdout: "pipe", stderr: "pipe" }
-    );
-    const chunkStderr = await new Response(chunkProc.stderr).text();
-    const chunkExit = await chunkProc.exited;
-    if (chunkExit !== 0) {
-      return { ok: false, exitCode: chunkExit, stdout: "", stderr: chunkStderr.trim() };
-    }
+    const chunkError = await sendKeys(fullMessage.slice(i, end));
+    if (chunkError) return chunkError;
     const isLastChunk = end >= fullMessage.length;
     if (!isLastChunk && interChunkSleepMs > 0) await Bun.sleep(interChunkSleepMs);
   }
@@ -4702,15 +4718,8 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
   if (actualDelayMs > 0) await Bun.sleep(actualDelayMs);
 
   // Send Enter
-  const enterProc = sendSpawnCtx.runner(
-    ["tmux", "send-keys", "-t", tmuxSessionTarget(tmuxSession), "Enter"],
-    { stdout: "pipe", stderr: "pipe" }
-  );
-  const enterError = await new Response(enterProc.stderr).text();
-  const enterExit = await enterProc.exited;
-  if (enterExit !== 0) {
-    return { ok: false, exitCode: enterExit, stdout: "", stderr: enterError.trim() || "Could not submit the message to tmux" };
-  }
+  const enterError = await sendKeys();
+  if (enterError) return enterError;
 
   // Log to recipient's agent.log. Raw sends omit sender attribution from the
   // recipient line since the recipient pane saw the message without any
@@ -4748,7 +4757,7 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
 /** Settle gap between consecutive messages in one drain so they land as distinct prompts. */
 const DRAIN_SETTLE_GAP_MS = 250;
 
-export const deferSystemCoordinatorDeliveryCtx = new InjectionContext(shouldDeferSystemCoordinatorDelivery);
+export const systemCoordinatorDeliveryTargetCtx = new InjectionContext(systemCoordinatorDeliveryTarget);
 
 /**
  * Drain the outbox for `agent` under the queue directory's lock. Pop queued
@@ -4808,7 +4817,8 @@ export async function drainOutbox(
 
         // Recheck under the delivery lock before each message. Submitting the
         // previous message can change a Codex composer from idle to busy.
-        if (isSystemCoordinator && await deferSystemCoordinatorDeliveryCtx.fn()) {
+        const systemTarget = isSystemCoordinator ? await systemCoordinatorDeliveryTargetCtx.fn() : undefined;
+        if (systemTarget === null) {
           if (opts?.inlineNotice) return inlineResult ?? { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator is not ready for the watchdog notice" };
           return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
         }
@@ -4825,7 +4835,7 @@ export async function drainOutbox(
         }
         let toDeliver = queued;
         if (queued.autoprompt && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL) {
-          const decision = await checkAutopromptDelivery(agent, dir, queued.autoprompt);
+          const decision = await checkAutopromptDelivery(agent, dir, queued.autoprompt, typeof systemTarget === "object" ? systemTarget.output : undefined);
           if (decision.action === "discard") {
             await rewriteOutboxRemoving(dir, new Set([queued.id]));
             continue;
@@ -4836,7 +4846,7 @@ export async function drainOutbox(
           }
           toDeliver = { ...queued, message: decision.message };
         }
-        const result = await deliverMessage(agent, toDeliver);
+        const result = await deliverMessage(agent, toDeliver, systemTarget);
         if (queued.id === opts?.inlineNotice?.id) inlineResult = result;
         firstResult ??= result;
         if (!result.ok) return inlineResult ?? (opts?.inlineNotice ? result : firstResult);

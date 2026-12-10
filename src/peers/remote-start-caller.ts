@@ -1,12 +1,13 @@
 import type { RemoteLifecycleAction } from "./remote-lifecycle";
-import { constants } from "node:fs";
+import { constants, readFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { basename } from "node:path";
 import { promisify } from "node:util";
 import { CLAUDE_PID_START_MARGIN_SECONDS } from "../agents";
-import { coordinatorSenderPanePid, getLocalVerifiedSystemCodexLaunch, hasSystemCodexLaunchRecord, localCoordinatorLaunchPanePid, localRegisteredCoordinatorPanePid, SYSTEM_CODEX_PANE_COMMANDS, type SystemCodexLaunch } from "../coordinator";
+import { coordinatorSenderPanePid, getLocalVerifiedSystemCodexLaunch, hasSystemCodexLaunchRecord, localCoordinatorLaunchPanePid, localRegisteredCoordinatorPanePid, type SystemCodexLaunch, type SystemCodexPane } from "../coordinator";
 import { resolveDashboardCaller } from "../no-worktree-caller";
+import { InjectionContext } from "../types";
 
 interface DashboardCaller {
   stdinTTY?: boolean;
@@ -35,8 +36,7 @@ interface Ancestor {
   started: string;
 }
 
-/** One ps snapshot. Require an unbroken chain from this process through PID 1. */
-async function readAncestors(pid: number, readTable: NonNullable<DashboardCaller["readProcessTable"]>, signal: AbortSignal): Promise<Map<number, Ancestor> | null> {
+async function readProcesses(readTable: NonNullable<DashboardCaller["readProcessTable"]>, signal: AbortSignal): Promise<Map<number, Ancestor> | null> {
   const processes = new Map<number, Ancestor>();
   try {
     // ps pads columns in bytes. Use the headings so spaces within either name
@@ -57,6 +57,13 @@ async function readAncestors(pid: number, readTable: NonNullable<DashboardCaller
   } catch {
     return null;
   }
+  return processes;
+}
+
+/** One ps snapshot. Require an unbroken chain from this process through PID 1. */
+async function readAncestors(pid: number, readTable: NonNullable<DashboardCaller["readProcessTable"]>, signal: AbortSignal): Promise<Map<number, Ancestor> | null> {
+  const processes = await readProcesses(readTable, signal);
+  if (!processes) return null;
   const ancestry = new Map<number, Ancestor>();
   while (pid > 0 && !ancestry.has(pid)) {
     const process = processes.get(pid);
@@ -183,23 +190,89 @@ export async function isLocalSystemPaneCaller(
   }, readTable);
 }
 
-/** Require the bound pane process and a Codex process between it and the caller.
- * The pane may run Codex directly or keep a package launcher as its parent. */
+export const SYSTEM_CODEX_LAUNCH_ENV = "IB_SYSTEM_CODEX_LAUNCH";
+const CODEX_PACKAGE_RUNNERS = new Set(["node", "bun"]);
+
+/** Read the exec environment separately from argv, where a process could
+ * include arbitrary strings that look like environment assignments. */
+function hasSystemCodexNonce(pid: number, launchId: string): boolean {
+  const token = `${SYSTEM_CODEX_LAUNCH_ENV}=${launchId}`;
+  try {
+    if (process.platform === "linux") {
+      return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(token);
+    }
+    if (process.platform !== "darwin") return false;
+    const { dlopen, FFIType, ptr } = require("bun:ffi") as typeof import("bun:ffi");
+    const lib = dlopen("/usr/lib/libSystem.B.dylib", {
+      sysctl: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
+    });
+    try {
+      // CTL_KERN / KERN_PROCARGS2: argc, exec path, NUL padding, argv, env.
+      const mib = new Int32Array([1, 49, pid]);
+      const size = new BigUint64Array(1);
+      const sysctl = lib.symbols.sysctl;
+      if (sysctl(ptr(mib), mib.length, null, ptr(size), null, 0) !== 0 || size[0]! < 4n || size[0]! > 8_388_608n) return false;
+      const data = Buffer.alloc(Number(size[0]));
+      if (sysctl(ptr(mib), mib.length, ptr(data), ptr(size), null, 0) !== 0) return false;
+      const bytes = data.subarray(0, Number(size[0]));
+      if (bytes.length < 4) return false;
+      const argc = bytes.readInt32LE();
+      const execEnd = bytes.indexOf(0, 4);
+      if (argc <= 0 || execEnd < 0) return false;
+      let offset = execEnd + 1;
+      while (offset < bytes.length && bytes[offset] === 0) offset++;
+      for (let i = 0; i < argc; i++) {
+        const end = bytes.indexOf(0, offset);
+        if (end < 0) return false;
+        offset = end + 1;
+      }
+      return bytes.toString("utf8", offset).split("\0").includes(token);
+    } finally {
+      lib.close();
+    }
+  } catch {
+    return false;
+  }
+}
+
+export const systemCodexProcessTableCtx = new InjectionContext(readProcessTable);
+export const systemCodexNonceCtx = new InjectionContext(hasSystemCodexNonce);
+
+/** The package launcher has one direct native child. A direct install execs
+ * in the pane process itself. Refuse either topology if it is ambiguous. */
+export async function readSystemCodexNativeProcess(launch: SystemCodexPane): Promise<Pick<SystemCodexLaunch, "nativePid" | "nativeStartedAt"> | null> {
+  const signal = AbortSignal.timeout(2_000);
+  const processes = await readProcesses(systemCodexProcessTableCtx.fn, signal);
+  const pane = processes?.get(launch.panePid);
+  if (!processes || !pane || Date.parse(pane.started) / 1000 !== launch.startedAt || signal.aborted) return null;
+
+  const candidates = [...processes].filter(([pid, row]) => row.names[0] === "codex" &&
+    (pid === launch.panePid || (CODEX_PACKAGE_RUNNERS.has(pane.names[0]!) && row.parent === launch.panePid)));
+  if (candidates.length !== 1) return null;
+  const [nativePid, native] = candidates[0]!;
+  const nativeStartedAt = Date.parse(native.started) / 1000;
+  if (!Number.isSafeInteger(nativeStartedAt) || nativeStartedAt < launch.startedAt || !systemCodexNonceCtx.fn(nativePid, launch.launchId)) return null;
+  return { nativePid, nativeStartedAt };
+}
+
+/** Verify the caller against the pinned native PID, even when the pane still
+ * contains a live package launcher. */
 export async function isSystemCodexLaunchCaller(
   launch: SystemCodexLaunch,
   pid = process.pid,
   readTable = readProcessTable,
 ): Promise<boolean> {
-  const signal = AbortSignal.timeout(2000);
+  if (pid === launch.nativePid) return false;
+  const signal = AbortSignal.timeout(2_000);
   const ancestors = await readAncestors(pid, readTable, signal);
-  if (!ancestors || signal.aborted) return false;
-  let underCodex = false;
-  for (const [ancestorPid, { names, started }] of ancestors) {
-    if (ancestorPid !== pid && names.includes("codex")) underCodex = true;
-    if (ancestorPid === launch.panePid) {
-      return underCodex && names.some(name => SYSTEM_CODEX_PANE_COMMANDS.has(name)) &&
-        Date.parse(started) / 1000 === launch.startedAt;
-    }
+  const native = ancestors?.get(launch.nativePid);
+  const pane = ancestors?.get(launch.panePid);
+  if (!ancestors || !native || !pane || signal.aborted || native.names[0] !== "codex" ||
+      Date.parse(native.started) / 1000 !== launch.nativeStartedAt || Date.parse(pane.started) / 1000 !== launch.startedAt ||
+      (launch.nativePid !== launch.panePid && (native.parent !== launch.panePid || !CODEX_PACKAGE_RUNNERS.has(pane.names[0]!)))) return false;
+  for (const [ancestorPid, { names }] of ancestors) {
+    if (ancestorPid === launch.nativePid) return true;
+    if (names[0] === "codex") return false;
   }
   return false;
 }

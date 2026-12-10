@@ -17,7 +17,7 @@ import {
   resetSystemCoordinatorHasSessionFn,
   messageBodyReader,
 } from "./index";
-import { deferSystemCoordinatorDeliveryCtx, drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
+import { systemCoordinatorDeliveryTargetCtx, drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
 import { readOutbox } from "./outbox";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import { IB_COORDINATOR_SESSION } from "./coordinator";
@@ -1860,7 +1860,7 @@ describe("sendToSystemCoordinator", () => {
     // @system (it would if cwd === coordinatorHome).
     const { setCoordinatorHome } = await import("./coordinator");
     setCoordinatorHome(join(tempDir, "coord-home"));
-    deferSystemCoordinatorDeliveryCtx.set(async () => false);
+    systemCoordinatorDeliveryTargetCtx.set(async () => "claude");
     setSendSpawnRunner((cmd: string[]) => {
       spawnCalls.push(cmd);
       return makeSpawnResult();
@@ -1871,7 +1871,7 @@ describe("sendToSystemCoordinator", () => {
     resetSendSpawnRunner();
     resetUserConfigPath();
     resetSystemCoordinatorHasSessionFn();
-    deferSystemCoordinatorDeliveryCtx.reset();
+    systemCoordinatorDeliveryTargetCtx.reset();
     const { resetCoordinatorHome } = await import("./coordinator");
     resetCoordinatorHome();
     await rm(tempDir, { recursive: true, force: true });
@@ -1904,7 +1904,7 @@ describe("sendToSystemCoordinator", () => {
 
   test("queues messages while the composer is busy and rechecks before sending the next one", async () => {
     setSystemCoordinatorHasSessionFn(async () => true);
-    deferSystemCoordinatorDeliveryCtx.set(async () => true);
+    systemCoordinatorDeliveryTargetCtx.set(async () => null);
     const coordinatorHome = join(tempDir, "coord-home");
     const telegramOptions = { cwd: tempDir, raw: true, fromAgent: "@telegram" };
 
@@ -1914,14 +1914,14 @@ describe("sendToSystemCoordinator", () => {
 
     const agent = buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION, tempDir);
     let readinessChecks = 0;
-    deferSystemCoordinatorDeliveryCtx.set(async () => ++readinessChecks > 1);
+    systemCoordinatorDeliveryTargetCtx.set(async () => ++readinessChecks > 1 ? null : "claude");
     await drainOutbox(agent, coordinatorHome, { recheckQueue: true });
 
     const sentText = () => spawnCalls.filter(cmd => cmd.includes("-l")).map(cmd => cmd.at(-1));
     expect(sentText()).toEqual(["first Telegram message"]);
     expect((await readOutbox(coordinatorHome)).map(record => record.message)).toEqual(["second Telegram message"]);
 
-    deferSystemCoordinatorDeliveryCtx.set(async () => false);
+    systemCoordinatorDeliveryTargetCtx.set(async () => "claude");
     await drainOutbox(agent, coordinatorHome, { recheckQueue: true });
     expect(sentText()).toEqual(["first Telegram message", "second Telegram message"]);
     expect(await readOutbox(coordinatorHome)).toEqual([]);

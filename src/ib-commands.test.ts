@@ -1161,13 +1161,13 @@ describe("sendMessage outbox integration", () => {
   ])("$label", async ({ ageLock }) => {
     const { sendToSystemCoordinator, setSystemCoordinatorHasSessionFn, resetSystemCoordinatorHasSessionFn } = await import("./index");
     const { getCoordinatorHome } = await import("./coordinator");
-    const { deferSystemCoordinatorDeliveryCtx } = await import("./ib-commands");
+    const { systemCoordinatorDeliveryTargetCtx } = await import("./ib-commands");
     const { outboxLockPath, readOutbox } = await import("./outbox");
     const typing = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<number>();
     const chunks: string[] = [];
     setSystemCoordinatorHasSessionFn(async () => true);
-    deferSystemCoordinatorDeliveryCtx.set(async () => false);
+    systemCoordinatorDeliveryTargetCtx.set(async () => "claude");
     setSendSpawnRunner(cmd => {
       const result = makeSpawnResult();
       if (cmd[1] === "send-keys" && cmd.includes("-l")) {
@@ -1195,7 +1195,7 @@ describe("sendMessage outbox integration", () => {
       resume.resolve(0);
       await first;
       resetSystemCoordinatorHasSessionFn();
-      deferSystemCoordinatorDeliveryCtx.reset();
+      systemCoordinatorDeliveryTargetCtx.reset();
     }
     expect(chunks).toEqual([long.slice(0, 500), long.slice(500), "next"]);
     expect(await readOutbox(getCoordinatorHome())).toEqual([]);

@@ -135,6 +135,67 @@ describe("ib usage scan", () => {
     }
   });
 
+  test("reports cache counters and the latest recorded Claude estimate per session", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const other = await fixture.addRepo("beta");
+      const agent = await fixture.addAgent(repo, "costed", { session_id: sessionId, created: agentCreated });
+      const project = join(fixture.home, ".claude", "projects", "folder");
+      const transcript = join(project, `${sessionId}.jsonl`);
+      const firstResponse = line(claude("first", 8, agent.sessionCwd));
+      const cost = (estimatedUsd: number, session = sessionId) => line({
+        type: "cost-state", sessionId: session, totalCostUSD: estimatedUsd, hasUnknownModelCost: false,
+        modelUsage: {
+          "claude-sonnet-4-6": { costUSD: estimatedUsd, cacheCreationEphemeral5mInputTokens: 3, cacheCreationEphemeral1hInputTokens: 1 },
+        },
+      });
+      await write(transcript, firstResponse + cost(1.25));
+      const first = await scan(fixture);
+      expect(first.claudeCostEstimates.sessions).toMatchObject([{ sessionId, owner: "agent", estimatedUsd: 1.25 }]);
+      const summary = await fixture.run(["usage", "scan"]);
+      expect(summary.exitCode).toBe(0);
+      expect(summary.stdout).toContain("23 input · 8 output · 11 cache read · 2 cache write");
+      expect(summary.stdout).toContain("— input · — output · — cache read · — cache write");
+
+      const later = "2026-11-03T01:00:00.000Z";
+      await appendFile(transcript, line({ ...claude("later", 7, agent.sessionCwd), timestamp: later }) + cost(3.5) + cost(3.5));
+      await write(join(project, "old-copy.jsonl"), firstResponse + cost(1.25));
+      await write(join(project, "forked.jsonl"), line(claude("forked", 2, repo, "forked")) + cost(3.5));
+      await write(join(project, "zero.jsonl"), line(claude("zero", 0, other, "zero")) + cost(0, "zero"));
+
+      const latest = await scan(fixture);
+      expect(latest.claudeCostEstimates.period).toBe("session-lifetime");
+      expect(latest.claudeCostEstimates.sessions).toMatchObject([
+        { sessionId, owner: "agent", estimatedUsd: 3.5, through: later, hasUnknownModelCost: false,
+          byModel: [{ model: "claude-sonnet-4-6", estimatedUsd: 3.5, cacheWrite5m: 3, cacheWrite1h: 1 }] },
+        { sessionId: "zero", owner: "standalone", estimatedUsd: 0 },
+      ]);
+      const scoped = await scan(fixture, ["--repo", "alpha", "--since", "2026-11-04"]);
+      expect(scoped.tokens.agent.output).toBeNull();
+      expect(scoped.claudeCostEstimates.sessions.map(session => session.estimatedUsd)).toEqual([3.5]);
+
+      // Simulate an existing index whose parser never imported cost-state records.
+      const db = new Database(first.indexPath);
+      try {
+        db.query("UPDATE sources SET parser_version = 3, parser_state = json_remove(parser_state, '$.claudeCost') WHERE path = ?")
+          .run(transcript);
+        db.query("UPDATE sessions SET observation = json_remove(observation, '$.claudeCost') WHERE session_id = ?")
+          .run(sessionId);
+      } finally {
+        db.close();
+      }
+      expect((await scan(fixture)).claudeCostEstimates).toEqual(latest.claudeCostEstimates);
+
+      await Bun.write(transcript, firstResponse + cost(1.25));
+      expect((await scan(fixture)).claudeCostEstimates).toEqual(latest.claudeCostEstimates);
+      await unlink(transcript);
+      expect((await scan(fixture)).claudeCostEstimates).toEqual(latest.claudeCostEstimates);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   test("indexes Codex partial histories, deltas and model switches alongside metered and unmetered agy sessions", async () => {
     const fixture = await createCliFixture();
     try {

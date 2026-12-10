@@ -63,7 +63,8 @@ const count = new Intl.NumberFormat("en-US");
 
 function formatTokens(tokens: Tokens): string {
   const value = (n: number | null) => n === null ? "—" : count.format(n);
-  return `${value(tokens.input)} input · ${value(tokens.output)} output`;
+  return `${value(tokens.input)} input · ${value(tokens.output)} output · ` +
+    `${value(tokens.cacheRead)} cache read · ${value(tokens.cacheWrite)} cache write`;
 }
 
 export function formatUsageReport(report: UsageReport): string {
@@ -95,6 +96,8 @@ export function formatUsageReport(report: UsageReport): string {
   );
   const unbucketed = Object.entries(report.unbucketed).filter(([, tokens]) => Object.values(tokens).some(value => value !== null));
   if (unbucketed.length) lines.push(`Unbucketed usage   ${unbucketed.map(([owner, tokens]) => `${owner} ${formatTokens(tokens)}`).join(" · ")}`);
+  const claudeEstimates = report.claudeCostEstimates.sessions.length;
+  if (claudeEstimates) lines.push(`Claude cost estimates  ${count.format(claudeEstimates)} lifetime session estimates in --json`);
   const { conversations, serverLogs } = report.inventory.lmStudio;
   if (conversations || serverLogs) lines.push(`LM Studio files    ${count.format(conversations)} conversations · ${count.format(serverLogs)} server logs`);
   if (report.warnings.length) {

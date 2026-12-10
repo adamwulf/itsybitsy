@@ -9,10 +9,11 @@ import { userHome } from "../home";
 import { runtimeDir } from "../runtime-names";
 import { cleanMachineName, FALLBACK_MACHINE_NAME, readMachineName } from "../machine-name";
 import { agentRoots, describeRepo, needsSavedPrompt, parseAgent, sessionIds } from "./agents";
-import { migrateUsageIndex, openUsageIndex, PARSER_VERSION, SourceIndex, type SourceRow } from "./index";
+import { migrateUsageIndex, openUsageIndex, PARSER_VERSION, sessionParserVersion, SourceIndex, type SourceRow } from "./index";
 import { initialState, parseLine, type ParserState } from "./parsers";
 import { buildReport } from "./report";
 import { asObject, emptyDiagnostics, type AgentObservation, type Diagnostics, type Harness } from "./types";
+import { decompressZstd } from "./zstd";
 
 export interface ScanOptions {
   repos: string[];
@@ -185,21 +186,30 @@ async function hashPrefix(file: FileHandle, offset: number): Promise<Bun.CryptoH
   return hash;
 }
 
+async function* plainChunks(file: FileHandle, start: number, end: number): AsyncGenerator<Buffer> {
+  for (let cursor = start; cursor < end;) {
+    const chunk = await readBytes(file, cursor, Math.min(256 * 1024, end - cursor));
+    yield chunk;
+    cursor += chunk.length;
+  }
+}
+
 async function completeLines(
-  file: FileHandle, offset: number, end: number, closed: boolean, hash: Bun.CryptoHasher, line: (value: string) => void,
+  stream: AsyncIterable<Buffer>, offset: number, closed: boolean, hash: Bun.CryptoHasher | null, line: (value: string) => void,
 ): Promise<number> {
   let cursor = offset;
   let committed = offset;
   let chunks: Buffer[] = [];
-  while (cursor < end) {
-    const chunk = await readBytes(file, cursor, Math.min(256 * 1024, end - cursor));
+  for await (const chunk of stream) {
     let start = 0;
     let newline = chunk.indexOf(10);
     while (newline !== -1) {
       const tail = chunk.subarray(start, newline);
       line(chunks.length ? Buffer.concat([...chunks, tail]).toString("utf8") : tail.toString("utf8"));
-      for (const prior of chunks) hash.update(prior);
-      hash.update(chunk.subarray(start, newline + 1));
+      if (hash) {
+        for (const prior of chunks) hash.update(prior);
+        hash.update(chunk.subarray(start, newline + 1));
+      }
       chunks = [];
       committed = cursor + newline + 1;
       start = newline + 1;
@@ -214,8 +224,8 @@ async function completeLines(
     try { complete = !!asObject(JSON.parse(tail)); } catch { /* active partial records remain pending */ }
     if (complete) {
       line(tail);
-      for (const chunk of chunks) hash.update(chunk);
-      return end;
+      for (const chunk of chunks) hash?.update(chunk);
+      return cursor;
     }
   }
   return committed;
@@ -225,6 +235,7 @@ async function scanSession(
   index: SourceIndex, row: SourceRow, harness: Harness, options: ScanOptions, files: FileCounts, warnings: Warning[],
 ): Promise<void> {
   const previous = row;
+  const compressed = harness === "codex" && row.path.endsWith(".jsonl.zst");
   let file: FileHandle;
   try {
     file = await open(row.path, "r");
@@ -236,16 +247,19 @@ async function scanSession(
     const info = await file.stat();
     const version = fingerprint(info);
     const identity = `${info.dev}:${info.ino}`;
-    const sameParser = !options.rescan && row.parser_version === PARSER_VERSION && row.status !== "unreadable";
+    const parserVersion = sessionParserVersion(harness);
+    const sameParser = !options.rescan && row.parser_version === parserVersion && row.status !== "unreadable";
     if (sameParser && version === row.fingerprint) {
       skipped(index, row, files, warnings);
       return;
     }
-    const prefix = sameParser && row.parser_state && row.identity === identity && info.size > row.size
+    // A compressed source's fingerprint is reusable, but its decoded cursor cannot be resumed.
+    const prefix = !compressed && sameParser && row.parser_state && row.identity === identity && info.size > row.size
       ? await hashPrefix(file, row.offset) : null;
     const append = prefix !== null && row.checkpoint === prefix.copy().digest("hex");
-    const hash = append ? prefix : new Bun.CryptoHasher("sha256");
-    const state: ParserState = append ? JSON.parse(row.parser_state!) : initialState(harness, row.path);
+    const hash = compressed ? null : append ? prefix : new Bun.CryptoHasher("sha256");
+    const state: ParserState = append ? JSON.parse(row.parser_state!) :
+      initialState(harness, compressed ? row.path.slice(0, -".zst".length) : row.path);
     const diagnostics: Diagnostics = append ? JSON.parse(row.diagnostics) : emptyDiagnostics();
     const previousState: ParserState | null = row.parser_state ? JSON.parse(row.parser_state) : null;
     index.db.exec("SAVEPOINT read_source");
@@ -255,8 +269,12 @@ async function scanSession(
         row = index.source(row.path, harness, row.scope, row.machine, null, !!row.external);
       }
       let valid = 0;
-      const closed = harness === "codex" && row.path.split("/").includes("archived_sessions");
-      const offset = await completeLines(file, append ? row.offset : 0, info.size, closed, hash, line => {
+      const start = append ? row.offset : 0;
+      const closed = compressed || (harness === "codex" && row.path.split("/").includes("archived_sessions"));
+      const stream = compressed
+        ? decompressZstd(info.size, (start, length) => readBytes(file, start, length))
+        : plainChunks(file, start, info.size);
+      const offset = await completeLines(stream, start, closed, hash, line => {
         const invalid = diagnostics.malformed + diagnostics.unsupported;
         for (const event of parseLine(harness, line, state, diagnostics)) index.event(row.id, event);
         if (state.checkpointKey) index.checkpoint(row.id, state.checkpointKey);
@@ -266,13 +284,18 @@ async function scanSession(
         warnDiagnostics(row.path, diagnostics, warnings);
         throw Object.assign(new Error("Replacement has no usable session records"), { code: "UNUSABLE_SESSION" });
       }
-      const nextCheckpoint = hash.digest("hex");
+      const nextCheckpoint = hash?.digest("hex") ?? null;
       const after = await file.stat();
       if (after.size < info.size || (fingerprint(after) !== version &&
-          nextCheckpoint !== (await hashPrefix(file, offset)).digest("hex"))) {
+          (nextCheckpoint === null || nextCheckpoint !== (await hashPrefix(file, offset)).digest("hex")))) {
         throw Object.assign(new Error("Source changed while reading"), { code: "EIO" });
       }
-      index.commitSource(row.id, version, identity, info.size, offset, nextCheckpoint, { state }, diagnostics);
+      const priorCost = previousState?.session.id === state.session.id ? previousState.claudeCost : undefined;
+      if (priorCost && (!state.claudeCost || (priorCost.through ?? "") > (state.claudeCost.through ?? ""))) {
+        state.claudeCost = priorCost;
+      }
+      index.commitSource(row.id, version, identity, info.size, compressed ? 0 : offset, nextCheckpoint,
+        { state, parserVersion }, diagnostics);
       if (previousState && previousState.session.id === state.session.id) {
         index.replaceObservedEvents(previous, row.id, state.session.id);
       }
@@ -297,15 +320,18 @@ interface SessionRoot {
   harness: Harness;
   path: string;
   external: boolean;
+  optional?: boolean;
 }
 
 function sessionRoots(options: ScanOptions): SessionRoot[] {
   const home = userHome();
   const codex = process.env.CODEX_HOME ? resolve(process.env.CODEX_HOME) : join(home, ".codex");
+  const archive = join(codex, "archived_sessions");
+  const explicitArchive = options.roots.some(root => root.harness === "codex" && root.path === archive);
   return [
     { harness: "claude", path: join(home, ".claude", "projects"), external: false },
     { harness: "codex", path: join(codex, "sessions"), external: false },
-    { harness: "codex", path: join(codex, "archived_sessions"), external: false },
+    { harness: "codex", path: archive, external: false, optional: !explicitArchive },
     { harness: "agy", path: join(home, ".gemini", "antigravity-cli", "brain"), external: false },
     ...options.roots.map(root => ({ ...root, external: true })),
   ];
@@ -320,9 +346,8 @@ async function walkSessions(
   } catch (err) {
     const missing = errorCode(err) === "ENOENT";
     // agy conversations can exist before a transcript is produced.
-    if (depth === 0 || !missing || root.harness !== "agy") {
-      warnings.push({ code: missing ? "missing-root" : "unreadable-root", path });
-    }
+    if (missing && (depth === 0 ? root.optional : root.harness === "agy")) return;
+    warnings.push({ code: missing ? "missing-root" : "unreadable-root", path });
     if (!missing) denied.push(path);
     return;
   }
@@ -336,7 +361,8 @@ async function walkSessions(
       }
     } else if (entry.isDirectory() && entry.name !== "tool-results") {
       await walkSessions(root, file, visit, warnings, denied, depth + 1);
-    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+    } else if (entry.isFile() && (entry.name.endsWith(".jsonl") ||
+        (root.harness === "codex" && entry.name.endsWith(".jsonl.zst")))) {
       await visit(file);
     }
   }

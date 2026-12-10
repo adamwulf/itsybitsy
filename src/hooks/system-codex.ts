@@ -8,8 +8,7 @@ import { checkIbCommandAccess, checkPathAccess, checkSystemTelegramFilePath, sys
 import type { CodexDispatcherEvent } from "./codex-dispatcher";
 import { buildSystemHookPolicy } from "./paths-table";
 import { buildSystemSessionStartContext } from "./session-start";
-import { findShellMetachar } from "./shell-metachar";
-import { buildCodexAllowOutput, buildCodexDenyOutput, SYSTEM_AGENT_ID, wrapCodexShellScript } from "./shared";
+import { buildCodexAllowOutput, buildCodexDenyOutput, coordinatorShellDenial, SYSTEM_AGENT_ID, wrapCodexShellScript } from "./shared";
 import { isBusyWaitBashCommand } from "./wait-hint";
 
 function object(value: unknown): Record<string, unknown> | null {
@@ -72,8 +71,8 @@ async function checkSystemCodexTool(
     if (workdir !== undefined && !isSystemCwd(workdir, cwd)) return deny("Run ib from the system coordinator home");
     if (requestedShell !== undefined && requestedShell !== "/bin/bash") return deny("System coordinator shell commands use the configured shell");
     if (sandbox_permissions !== undefined && sandbox_permissions !== "use_default") return deny("System coordinator shell commands cannot change sandbox permissions");
-    const hit = findShellMetachar(command);
-    if (hit) return deny(`Coordinator Bash commands cannot contain shell metacharacters outside quotes (found: ${hit}).`);
+    const restriction = coordinatorShellDenial(command);
+    if (restriction) return deny(restriction);
     const ibDecision = await checkIbCommandAccess(command, SYSTEM_AGENT_ID, ctx.agentsDir, cwd)
       ?? checkSystemTelegramFilePath(command, cwd, ctx);
     if (ibDecision) return ibDecision;

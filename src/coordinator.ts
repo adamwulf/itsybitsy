@@ -1343,9 +1343,6 @@ async function launchSystemCodex(
     const ready = await waitForSystemCodexReady(generation, launch);
     if (generation !== launchGeneration) return null;
     if (!ready) throw new Error("System Codex coordinator did not reach a verified ready prompt. Check the Codex CLI login, model, and support for its inline hooks.");
-    if (saved && saved.model !== selection.model && readSystemCodexSession()?.launchId === saved.launchId) {
-      rmSync(codexSessionPath(), { force: true });
-    }
     lastSpawnMode = resumeId ? "resumed" : "fresh";
     startCoordinatorPaneRegistration(provider.paneId, generation, provider);
     logToWatchLog(`[coordinator] ready mode=${lastSpawnMode} model=${selection.model}`);

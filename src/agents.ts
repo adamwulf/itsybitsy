@@ -79,7 +79,7 @@ export interface AgentMeta {
   id: string;
   session_id: string;
   /** Latest transcript location reported by the harness, checked again at archive time. */
-  transcript?: { sessionId: string; path: string };
+  transcript?: { sessionId: string; path?: string };
   /**
    * Codex agents track their own rollout/session id here for `codex resume`;
    * claude agents leave it unset (they reuse the generated `session_id` UUID).

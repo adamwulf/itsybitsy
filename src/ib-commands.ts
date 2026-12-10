@@ -4313,7 +4313,7 @@ export async function mergeAgent(
     // of the timed block so the leave-notice fan-out below can see them.
     const archived = await timed("merge", "archive", async () => {
       await logAgent(agentDir, "Merge complete - archiving and closing agent");
-      const res = await archiveAgent(agent.repoPath, agent.id, agentDir, { closingMerge: true });
+      const res = await archiveAgent(agent.repoPath, agent.id, agentDir, { transcriptCheckout: worktreePath });
       await removeAgentQuestions(agent.repoPath, agent.id);
       const { logLinked, warning } = await removeArchivedAgentDirectory(agentDir, res.archivePath);
       if (warning) res.warnings.push(warning);

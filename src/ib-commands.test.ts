@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import * as fsPromises from "node:fs/promises";
 import { mock, spyOn } from "bun:test";
 import { useAttachmentTemp } from "./test-attachment-temp";
@@ -17,6 +18,7 @@ import {
   lstat,
 } from "fs/promises";
 import { tmpdir } from "os";
+import { pathToFileURL } from "url";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, realpathSync, symlinkSync } from "fs";
 import type { Agent, AgentMeta } from "./agents";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
@@ -140,7 +142,6 @@ import {
   isRunningAsAgent,
 } from "./agent-lifecycle";
 import { setUserHome, resetUserHome, userHome } from "./home";
-import { encodeClaudeProjectPath } from "./auto-compact";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import type { AgentState } from "./parse-state";
 import type { SpawnFn, SpawnResult } from "./types";
@@ -2134,10 +2135,12 @@ describe("retireAgent (native)", () => {
   });
 
   test("retire copies the current Claude transcript after the conversation was cleared", async () => {
-    const agent = makeAgent("agent-abc", tempDir, "stopped", { worktree: false });
-    const agentDir = join(tempDir, ".itsybitsy", "agents", agent.id);
+    const repoPath = join(tempDir, "some repo_name");
+    await useFixtureRepo(repoPath);
+    const agent = makeAgent("agent-abc", repoPath, "stopped", { worktree: false });
+    const agentDir = join(repoPath, ".itsybitsy", "agents", agent.id);
     const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
-    const project = join(userHome(), ".claude", "projects", encodeClaudeProjectPath(tempDir));
+    const project = join(userHome(), ".claude", "projects", `${tempDir.replace(/[^A-Za-z0-9]/g, "-")}-some-repo-name`);
     const path = join(project, `${sessionId}.jsonl`);
     const transcript = '{"type":"user","message":"new conversation"}\n';
     await Bun.write(path, transcript);
@@ -2151,7 +2154,7 @@ describe("retireAgent (native)", () => {
 
     expect(result.ok).toBe(true);
     expect(result.stderr).toBe("");
-    const archiveRoot = join(tempDir, ".itsybitsy", "archive");
+    const archiveRoot = join(repoPath, ".itsybitsy", "archive");
     const [archive] = await readdir(archiveRoot);
     const archived = join(archiveRoot, archive!, "transcript.jsonl");
     expect(await Bun.file(archived).text()).toBe(transcript);
@@ -5620,15 +5623,28 @@ describe("mergeAgent (native)", () => {
     expect(MERGE_HEAD_SHA).toHaveLength(40);
   });
 
-  test.each([false, true])("merge (keep=%p) only archives the agy transcript when closing the agent", async keep => {
-    const { agent, agentDir } = await makeFixtureAgent(tempDir);
+  test.each([
+    { keep: false, foreign: false }, { keep: true, foreign: false }, { keep: false, foreign: true },
+  ])("merge (keep=$keep, foreign=$foreign) checks the current agy transcript", async ({ keep, foreign }) => {
+    const { agent, agentDir, worktreePath } = await makeFixtureAgent(tempDir);
     agent.meta.model = "agy:gemini";
-    agent.meta.agy_conversation_id = "deadbeef-1234-5678-90ab-cdef00001111";
+    agent.meta.agy_conversation_id = "12345678-1234-5678-90ab-cdef00001111";
+    const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+    agent.meta.transcript = { sessionId };
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(agent.meta));
-    const path = join(userHome(), ".gemini", "antigravity-cli", "brain", agent.meta.agy_conversation_id,
+    const store = join(userHome(), ".gemini", "antigravity-cli");
+    const path = join(store, "brain", sessionId,
       ".system_generated", "logs", "transcript_full.jsonl");
     const transcript = '{"type":"PLANNER_RESPONSE","content":"done"}\n';
     await Bun.write(path, transcript);
+    const db = new Database(join(store, "conversation_summaries.db"));
+    try {
+      db.run("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)");
+      db.run("INSERT INTO conversation_summaries VALUES (?, ?)",
+        [sessionId, JSON.stringify([pathToFileURL(foreign ? join(tempDir, "other-workspace") : worktreePath).href])]);
+    } finally {
+      db.close();
+    }
     const runner = makeMergeMock();
     lifecycleSpawnCtx.set(runner);
     setMergeSpawnRunner(runner);
@@ -5636,14 +5652,17 @@ describe("mergeAgent (native)", () => {
     const result = await mergeAgent(agent, tempDir, { keep });
 
     expect(result.ok).toBe(true);
-    expect(result.stderr).toBe("");
+    if (foreign) expect(result.stderr).toContain("does not belong to the agent checkout");
+    else expect(result.stderr).toBe("");
     expect(await Bun.file(path).text()).toBe(transcript);
     const archiveRoot = join(tempDir, ".itsybitsy", "archive");
     if (keep) {
       expect(existsSync(archiveRoot)).toBe(false);
     } else {
       const [archive] = await readdir(archiveRoot);
-      expect(await Bun.file(join(archiveRoot, archive!, "transcript.jsonl")).text()).toBe(transcript);
+      const archived = Bun.file(join(archiveRoot, archive!, "transcript.jsonl"));
+      if (foreign) expect(await archived.exists()).toBe(false);
+      else expect(await archived.text()).toBe(transcript);
     }
   });
 

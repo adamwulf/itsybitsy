@@ -46,10 +46,15 @@ describe("hookAgyPreInvocation", () => {
     expect(meta.state).toBe("running");
   });
 
-  test("captures agy_conversation_id (primary capture point)", async () => {
-    await run(JSON.stringify({ conversationId: "conv-primary-42" }));
+  test("captures the latest transcript while retaining the first conversation ID for resume", async () => {
+    const resumeId = "12345678-1234-5678-90ab-cdef00001111";
+    const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+    const path = join(tempDir, "transcript_full.jsonl");
+    await run(JSON.stringify({ conversationId: resumeId }));
+    await run(JSON.stringify({ conversationId: sessionId, transcriptPath: path }));
     const meta = JSON.parse(await Bun.file(join(agentDir, "meta.json")).text());
-    expect(meta.agy_conversation_id).toBe("conv-primary-42");
+    expect(meta.agy_conversation_id).toBe(resumeId);
+    expect(meta.transcript).toEqual({ sessionId, path });
   });
 
   test("touches the liveness heartbeat marker", async () => {

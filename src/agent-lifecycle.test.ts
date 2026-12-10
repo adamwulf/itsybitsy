@@ -141,35 +141,51 @@ describe("agent-lifecycle", () => {
 
   describe("archiveAgent", () => {
     test.each([
-      { model: "codex:gpt-5.5", folder: "sessions/2026/12/10", reported: true, suffix: ".jsonl" },
-      { model: "fugu:default", folder: "sessions/2026/12/10", reported: false, suffix: ".jsonl" },
-      { model: "lmstudio:local", folder: "archived_sessions", reported: false, suffix: ".jsonl.zst" },
-    ])("copies the $model rollout from $folder", async ({ model, folder, reported, suffix }) => {
+      { model: "codex:gpt-5.5", folder: "sessions/2026/12/10", observed: "path", suffix: ".jsonl", foreign: false },
+      { model: "fugu:default", folder: "sessions/2026/12/10", observed: "id", suffix: ".jsonl", foreign: false },
+      { model: "lmstudio:local", folder: "archived_sessions", observed: "none", suffix: ".jsonl.zst", foreign: false },
+      { model: "codex:gpt-5.5", folder: "archived_sessions", observed: "none", suffix: ".jsonl", foreign: true },
+    ])("checks the $model rollout from $folder (foreign=$foreign)", async ({ model, folder, observed, suffix, foreign }) => {
       const repo = await makeTempRepo();
       const agentId = "agent-transcript";
       const agentDir = join(repo, ".itsybitsy", "agents", agentId);
       const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+      const resumeId = "12345678-1234-5678-90ab-cdef00001111";
       const codexStore = join(repo, "home", ".codex");
       const originalCodexHome = process.env.CODEX_HOME;
       process.env.CODEX_HOME = codexStore;
       try {
-        const path = join(codexStore, folder, `rollout-2026-12-10T12-00-00-${sessionId}${suffix}`);
-        const transcript = new TextEncoder().encode(`${JSON.stringify({ type: "session_meta", payload: { id: sessionId } })}\n`);
+        const revision = observed === "path" ? "_deadbeef-1234-5678-90ab-cdef00002222" : "";
+        const path = join(codexStore, folder, `rollout-2026-12-10T12-00-00-${sessionId}${revision}${suffix}`);
+        const cwd = foreign ? join(repo, "other-workspace") : join(agentDir, "repo");
+        const transcript = new TextEncoder().encode(`${JSON.stringify({
+          type: "session_meta", payload: { id: sessionId, cwd },
+        })}\n{"type":"response_item"}\n`);
         const bytes = suffix.endsWith(".zst") ? Uint8Array.from(Bun.zstdCompressSync(transcript)) : transcript;
         await Bun.write(path, bytes);
-        if (reported) {
-          // Prefer the specific file reported by the hook over a directory scan.
-          await Bun.write(join(codexStore, folder, `rollout-2026-12-10T00-00-00-${sessionId}${suffix}`), "other rollout\n");
+        const oldPath = join(codexStore, folder, `rollout-2026-12-10T10-00-00-${sessionId}${suffix}`);
+        if (observed !== "none") {
+          await Bun.write(join(codexStore, folder, `rollout-2026-12-10T00-00-00-${resumeId}.jsonl`),
+            `${JSON.stringify({ type: "session_meta", payload: { id: resumeId, cwd } })}\n`);
+        }
+        if (observed === "path") {
+          await Bun.write(oldPath, `${JSON.stringify({ type: "session_meta", payload: { id: sessionId, cwd } })}\n`);
         }
         await Bun.write(join(agentDir, "meta.json"), JSON.stringify({
-          id: agentId, model, codex_session_id: sessionId,
-          ...(reported ? { transcript: { sessionId, path } } : {}),
+          id: agentId, model, codex_session_id: observed === "none" ? sessionId : resumeId,
+          ...(observed === "none" ? {} : { transcript: { sessionId, path: observed === "path" ? oldPath : undefined } }),
         }));
 
-        const result = await archiveAgent(repo, agentId, agentDir, { closingMerge: true });
+        const result = await archiveAgent(repo, agentId, agentDir, { transcriptCheckout: join(agentDir, "repo") });
 
-        expect(result.warnings).toEqual([]);
-        expect(await Bun.file(join(result.archivePath!, `transcript${suffix}`)).bytes()).toEqual(bytes);
+        const archived = Bun.file(join(result.archivePath!, `transcript${suffix}`));
+        if (foreign) {
+          expect(result.warnings).toContainEqual(expect.stringContaining("does not belong to the agent checkout"));
+          expect(await archived.exists()).toBe(false);
+        } else {
+          expect(result.warnings).toEqual([]);
+          expect(await archived.bytes()).toEqual(bytes);
+        }
         expect(await Bun.file(path).bytes()).toEqual(bytes);
       } finally {
         if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
@@ -192,7 +208,7 @@ describe("agent-lifecycle", () => {
           id: agentId, model: "agy:gemini", agy_conversation_id: sessionId,
         }));
 
-        const result = await archiveAgent(repo, agentId, agentDir, { closingMerge: true });
+        const result = await archiveAgent(repo, agentId, agentDir, { transcriptCheckout: join(agentDir, "repo") });
 
         expect(result.warnings).toContainEqual(expect.stringContaining("could not archive transcript"));
         expect(await Bun.file(join(result.archivePath!, "transcript.jsonl")).exists()).toBe(false);

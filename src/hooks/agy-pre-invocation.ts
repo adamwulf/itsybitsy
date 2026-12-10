@@ -16,6 +16,7 @@
 import { join } from "path";
 import { isValidAgentId } from "../validation";
 import { writeAgentState } from "../agents";
+import { recordAgentTranscript } from "../agent-transcript";
 import { captureAgyConversationId } from "./agy-pre-tool-use";
 import { AGY_EMPTY_OUTPUT } from "./agy-tools";
 import { resolveAgentDir } from "./agent-context";
@@ -65,6 +66,7 @@ export async function hookAgyPreInvocation(
         typeof data.conversationId === "string" ? data.conversationId : "";
       if (conversationId) {
         await captureAgyConversationId(agentDir, conversationId);
+        await recordAgentTranscript(agentDir, conversationId, data.transcriptPath);
       }
       // Touch the liveness marker. Best-effort — never fail the hook over it.
       try {

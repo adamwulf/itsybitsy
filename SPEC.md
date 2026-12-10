@@ -299,14 +299,15 @@ Merge and nuke continue to create historical archives without
 `retirement.json`; those archives are intentionally not rehirable.
 
 The transcript is copied after stopping the session. Claude and Codex
-SessionStart hooks record the reported session ID and path in `meta.json`
-without changing the ID used for resume. An archive checks the reported path
-against the harness store. It can also resolve Claude and agy transcripts from
-their IDs and look up a Codex rollout by ID in `sessions` and
-`archived_sessions` under `CODEX_HOME` (default `~/.codex`). Fugu and LM Studio
-use the Codex store. A session that never wrote a transcript can still be
-archived. Read and copy errors produce a warning and the remaining teardown
-continues.
+SessionStart and agy PreInvocation record the current session ID and any
+reported path in `meta.json`. The resume ID stays separate. The archive looks
+for the Claude transcript inside the checkout's project directory. For Codex,
+Fugu and LM Studio it selects the current rollout by thread ID from `sessions`
+or `archived_sessions` under `CODEX_HOME` (default `~/.codex`) and verifies its
+workspace from session metadata. For agy it verifies the workspace against
+the harness's conversation summaries database before copying. An absent
+transcript is skipped. A source that cannot be verified or copied produces a
+warning and the remaining teardown continues.
 
 ### 1.7.1 Rehiring
 

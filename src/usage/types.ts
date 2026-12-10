@@ -1,0 +1,88 @@
+export type Harness = "claude" | "codex" | "agy";
+export type Role = "coordinator" | "reviewer" | "manager" | "worker" | "unknown";
+export type RoleSource = "coordinator_identity" | "declared_type" | "assignment_inferred" | "legacy_worker" | "unknown";
+
+export interface AgentObservation {
+  id: string;
+  queueKey: string | null;
+  createdAt: string | null;
+  archivedAt: string | null;
+  archiveTimeSource: "manifest" | "folder" | null;
+  archiveTimePrecision?: "millisecond" | "local_second" | null;
+  archiveKey: string | null;
+  declaredType: string | null;
+  worker: boolean | null;
+  role: Role;
+  roleSource: RoleSource;
+  roleConfidence: "high" | "inferred" | null;
+  configuredModel: string | null;
+  harness: Harness;
+  provider: string;
+  sessions: Partial<Record<Harness, string>>;
+  sessionHistory?: { harness: Harness; id: string }[];
+}
+
+export interface SessionObservation {
+  id: string;
+  parentId: string | null;
+  cwd: string | null;
+  provider: string | null;
+  origin: string | null;
+  models: string[];
+  /** History copied into this rollout before its own session_meta. */
+  forkedFrom?: string | null;
+}
+
+export interface Tokens {
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  reasoning: number | null;
+}
+
+export interface UsageEvent extends Tokens {
+  key: string;
+  time: string | null;
+  model: string;
+  /** A cumulative amount with an unknown interval, kept out of dated totals. */
+  timeUncertain?: boolean;
+  baseline?: boolean;
+  counters: Record<string, number>;
+}
+
+export interface Diagnostics {
+  malformed: number;
+  unsupported: number;
+  missingCounters: number;
+}
+
+export const emptyDiagnostics = (): Diagnostics => ({ malformed: 0, unsupported: 0, missingCounters: 0 });
+
+export const UNKNOWN = "unknown";
+export const DEFAULT_PROVIDER: Record<Harness, string> = { claude: "anthropic", codex: "unknown", agy: "google" };
+
+export function asObject(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : null;
+}
+
+export function asString(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function counter(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+export function utcTime(value: unknown): string | null {
+  const raw = asString(value);
+  if (!raw) return null;
+  const time = new Date(raw);
+  return Number.isFinite(time.valueOf()) ? time.toISOString() : null;
+}
+
+export function hasCounters(tokens: Tokens): boolean {
+  return tokens.input !== null || tokens.output !== null || tokens.cacheRead !== null ||
+    tokens.cacheWrite !== null || tokens.reasoning !== null;
+}

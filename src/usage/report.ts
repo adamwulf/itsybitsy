@@ -1,0 +1,455 @@
+import type { Database } from "bun:sqlite";
+import { isAbsolute, relative, resolve } from "node:path";
+import { getCoordinatorHome } from "../coordinator";
+import { userHome } from "../home";
+import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
+import { realPath, sessionIds, type UsageRepo } from "./agents";
+import type { SourceRow } from "./index";
+import { mergeEvent, type ParserState } from "./parsers";
+import type { FileCounts, ScanOptions, Warning } from "./scan";
+import {
+  DEFAULT_PROVIDER, hasCounters, UNKNOWN,
+  type AgentObservation, type Harness, type SessionObservation, type Tokens, type UsageEvent,
+} from "./types";
+
+interface Repo extends UsageRepo { id: string }
+interface Agent extends AgentObservation {
+  key: string;
+  machine: string;
+  repoId: string;
+  observations: { id: number; agent: AgentObservation }[];
+}
+interface Session {
+  key: string;
+  machine: string | null;
+  harness: Harness;
+  provider: string;
+  id: string;
+  repoId: string | null;
+  agentKey: string | null;
+  attribution: "session_id" | "parent_session" | "agent_worktree" | "system_workspace" | "unresolved_worktree" | "cwd" | "ambiguous" | "unknown";
+  sources: SourceRow[];
+  observations: SessionObservation[];
+  events: Map<string, { event: UsageEvent; sources: number[] }>;
+}
+
+interface ReportContext {
+  path: string;
+  machine: string;
+  registered: Set<string>;
+  selected: Set<string>;
+  options: ScanOptions;
+  files: FileCounts;
+  warnings: Warning[];
+}
+
+function group<K, T>(index: Map<K, T[]>, key: K, value: T): void {
+  const values = index.get(key);
+  if (values) values.push(value);
+  else index.set(key, [value]);
+}
+
+function unique<T>(values: Iterable<T>): T | null {
+  const set = new Set(values);
+  return set.size === 1 ? set.values().next().value! : null;
+}
+
+function behind(path: string, parent: string): string | null {
+  const suffix = relative(parent, path);
+  return suffix === ".." || suffix.startsWith("../") || isAbsolute(suffix) ? null : suffix;
+}
+
+const SYSTEM_REPO_ID = "system-coordinator";
+
+function normalizedProvider(value: string): string {
+  // The provider IDs used by the LM Studio and Fugu launch overrides.
+  switch (value.toLowerCase()) {
+    case "itsybitsy_lmstudio":
+    case "lm-studio":
+    case "lm_studio":
+      return "lmstudio";
+    case "sakana":
+      return "fugu";
+    default:
+      return value.toLowerCase();
+  }
+}
+
+function readRepos(db: Database): Map<string, Repo> {
+  type Row = { path: string; canonical_path: string; name: string; stable_id: string | null; available: number };
+  const rows = db.query<Row, []>("SELECT * FROM repos ORDER BY path").all();
+  const stableIds = new Map(rows.filter(row => row.stable_id).map(row => [row.canonical_path, row.stable_id!]));
+  return new Map(rows.map(row => [row.path, {
+    path: row.path, canonicalPath: row.canonical_path, name: row.name, stableId: row.stable_id, available: !!row.available,
+    id: row.stable_id ?? stableIds.get(row.canonical_path) ?? `path:${row.canonical_path}`,
+  }]));
+}
+
+function readAgents(sources: SourceRow[], repos: Map<string, Repo>): Agent[] {
+  const byId = new Map<string, { source: SourceRow; observation: AgentObservation; repo: Repo }[]>();
+  for (const source of sources) {
+    if (!source.agent || !source.machine || !source.repo_path) continue;
+    const repo = repos.get(source.repo_path);
+    if (!repo) continue;
+    const observation: AgentObservation = JSON.parse(source.agent);
+    const key = JSON.stringify([source.machine, repo.id, observation.id]);
+    group(byId, key, { source, observation, repo });
+  }
+
+  const agents: Agent[] = [];
+  for (const [key, entries] of byId) {
+    const generation = (agent: AgentObservation) => agent.createdAt?.slice(0, 19) ?? null;
+    const generations = new Map<string, typeof entries>();
+    const known = entries.filter(entry => entry.observation.createdAt);
+    for (const entry of entries) {
+      const { observation } = entry;
+      // A name and queue address may be reused. A rehire preserves creation time.
+      const matches = known.filter(candidate => !observation.queueKey || !candidate.observation.queueKey ||
+        observation.queueKey === candidate.observation.queueKey);
+      const cohort = generation(observation) ?? unique(matches.map(candidate => generation(candidate.observation))) ??
+        `unknown:${observation.queueKey ?? ""}`;
+      group(generations, cohort, entry);
+    }
+    for (const [cohort, snapshots] of generations) {
+      snapshots.sort((a, b) => Number(!b.observation.archiveKey) - Number(!a.observation.archiveKey) ||
+        (b.observation.archivedAt ?? "").localeCompare(a.observation.archivedAt ?? "") || b.source.id - a.source.id);
+      const { source, observation, repo } = snapshots[0]!;
+      const role = snapshots.find(entry => entry.observation.roleSource !== "unknown")?.observation ?? observation;
+      agents.push({
+        ...observation,
+        createdAt: snapshots.find(snapshot => snapshot.observation.createdAt)?.observation.createdAt ?? null,
+        role: role.role, roleSource: role.roleSource, roleConfidence: role.roleConfidence,
+        key: JSON.stringify([key, cohort]), machine: source.machine!, repoId: repo.id,
+        observations: snapshots.map(({ source, observation }) => ({ id: source.id, agent: observation })),
+      });
+    }
+  }
+  return agents;
+}
+
+async function readSessions(
+  db: Database, sources: SourceRow[], repos: Map<string, Repo>, agents: Agent[], localMachine: string,
+): Promise<Session[]> {
+  const bySession = new Map<string, Agent[]>();
+  const byWorktree = new Map<string, Agent[]>();
+  for (const agent of agents) {
+    group(byWorktree, JSON.stringify([agent.repoId, agent.id]), agent);
+    for (const observation of agent.observations) {
+      for (const { harness, id } of sessionIds(observation.agent)) {
+        group(bySession, JSON.stringify([harness, id]), agent);
+      }
+    }
+  }
+  const sessions = new Map<string, Session>();
+  const sourceSessions = new Map<number, Session>();
+  for (const source of sources) {
+    if (source.kind === "agent" || source.kind === "lmstudio-chat" || source.kind === "lmstudio-log" || !source.parser_state) continue;
+    const { session }: ParserState = JSON.parse(source.parser_state);
+    if (!session.id) continue;
+    const key = JSON.stringify([source.kind, session.id]);
+    let merged = sessions.get(key);
+    if (!merged) {
+      merged = {
+        key, machine: null, harness: source.kind, provider: DEFAULT_PROVIDER[source.kind], id: session.id,
+        repoId: null, agentKey: null, attribution: "unknown", observations: [], sources: [], events: new Map(),
+      };
+      sessions.set(key, merged);
+    }
+    merged.observations.push(session);
+    merged.sources.push(source);
+    merged.machine ??= source.machine;
+    sourceSessions.set(source.id, merged);
+  }
+
+  const agentsByKey = new Map(agents.map(agent => [agent.key, agent]));
+  const systemWorkspaces = new Set([
+    await realPath(getCoordinatorHome()), await realPath(resolve(userHome(), ".ittybitty")),
+  ]);
+  const system: Agent = {
+    id: "@system", key: JSON.stringify([localMachine, SYSTEM_REPO_ID, "@system"]), machine: localMachine, repoId: SYSTEM_REPO_ID,
+    queueKey: null, createdAt: null, archivedAt: null, archiveTimeSource: null, archiveKey: null,
+    declaredType: SYSTEM_COORDINATOR_TYPE, role: "coordinator", roleSource: "coordinator_identity", roleConfidence: "high",
+    worker: null, configuredModel: null, harness: "claude", provider: "anthropic", sessions: {}, observations: [],
+  };
+  const cwdCache = new Map<string, { repo: string; worktree: string | null } | null>();
+  const orderedRepos = Array.from(repos.values()).sort((a, b) => b.canonicalPath.length - a.canonicalPath.length);
+  const resolveCwd = async (cwd: string) => {
+    if (!cwdCache.has(cwd)) {
+      const canonical = await realPath(resolve(cwd));
+      if (systemWorkspaces.has(canonical)) {
+        const context = { repo: SYSTEM_REPO_ID, worktree: null };
+        cwdCache.set(cwd, context);
+        return context;
+      }
+      const repo = orderedRepos.find(repo => behind(canonical, repo.canonicalPath) !== null);
+      const suffix = repo ? behind(canonical, repo.canonicalPath) : null;
+      const worktree = /^(?:\.itsybitsy|\.ittybitty)\/agents\/([^/]+)\/repo(?:\/|$)/.exec(suffix ?? "")?.[1] ?? null;
+      cwdCache.set(cwd, repo ? { repo: repo.id, worktree } : null);
+    }
+    return cwdCache.get(cwd) ?? null;
+  };
+  const parents = new Map<string, string>();
+  for (const session of sessions.values()) {
+    const cwds = new Set(session.observations.map(item => item.cwd).filter((cwd): cwd is string => !!cwd && isAbsolute(cwd)));
+    const contexts = [];
+    for (const cwd of cwds) {
+      const context = await resolveCwd(cwd);
+      if (context) contexts.push(context);
+    }
+    const cwdRepo = unique(contexts.map(context => context.repo));
+    const cwdAgent = unique(contexts.filter(context => context.repo === cwdRepo && context.worktree).map(context => context.worktree!));
+    const exact = new Set(bySession.get(session.key) ?? []);
+    const exactOwner = unique(exact) ?? (cwdRepo ? unique([...exact].filter(agent =>
+      agent.repoId === cwdRepo && (!cwdAgent || agent.id === cwdAgent))) : null);
+    const worktreeOwner = cwdRepo && cwdAgent && session.machine === localMachine && !exact.size
+      ? unique(byWorktree.get(JSON.stringify([cwdRepo, cwdAgent])) ?? []) : null;
+    const coordinator = !exact.size && cwdRepo === SYSTEM_REPO_ID && session.harness === "claude" &&
+      session.machine === localMachine ? system : null;
+    if (coordinator && !agentsByKey.has(coordinator.key)) {
+      agentsByKey.set(coordinator.key, coordinator);
+      agents.push(coordinator);
+    }
+    const owner = exactOwner ?? worktreeOwner ?? coordinator;
+    session.agentKey = owner?.key ?? null;
+    session.machine = owner?.machine ?? session.machine;
+    session.repoId = owner?.repoId ?? cwdRepo;
+    session.attribution = exactOwner ? "session_id" : worktreeOwner ? "agent_worktree" : coordinator ? "system_workspace" :
+      exact.size ? "ambiguous" : cwdAgent ? "unresolved_worktree" : cwdRepo ? "cwd" : "unknown";
+    const parent = unique(session.observations.map(item => item.parentId).filter((id): id is string => !!id));
+    if (parent) parents.set(session.key, JSON.stringify([session.harness, parent]));
+  }
+  for (const session of sessions.values()) {
+    if (session.attribution === "session_id" || session.attribution === "ambiguous") continue;
+    const seen = new Set([session.key]);
+    let parent = parents.get(session.key);
+    while (parent && !seen.has(parent)) {
+      seen.add(parent);
+      const owner = sessions.get(parent);
+      const parentAgent = owner?.agentKey ? agentsByKey.get(owner.agentKey) : unique(bySession.get(parent) ?? []);
+      if (parentAgent && (!session.agentKey || session.repoId === parentAgent.repoId)) {
+        session.agentKey = parentAgent.key;
+        session.repoId = parentAgent.repoId;
+        session.machine = parentAgent.machine;
+        session.attribution = "parent_session";
+        break;
+      }
+      parent = parents.get(parent);
+    }
+  }
+
+  for (const session of sessions.values()) {
+    const providers = new Set(session.observations.map(item => item.provider && normalizedProvider(item.provider)).filter(
+      (provider): provider is string => !!provider,
+    ));
+    const owner = session.agentKey && agentsByKey.get(session.agentKey);
+    session.provider = unique(providers) ?? (providers.size ? UNKNOWN : owner && owner.harness === session.harness
+      ? owner.provider : DEFAULT_PROVIDER[session.harness]);
+  }
+  const eventRows = db.query<{ source_id: number; observation: string }, []>(
+    "SELECT source_id, observation FROM source_events ORDER BY source_id, event_key",
+  );
+  const claudeResponses = new Map<string, Session>();
+  for (const row of eventRows.iterate()) {
+    let session = sourceSessions.get(row.source_id);
+    if (!session) continue;
+    const event: UsageEvent = JSON.parse(row.observation);
+    if (session.harness === "claude") {
+      // A child transcript moved outside subagents/ can carry its parent's
+      // sessionId. Claude response IDs still identify the same API response.
+      const other = claudeResponses.get(event.key);
+      if (other && other !== session) {
+        const score = (candidate: Session) => Number(!!candidate.agentKey) * 2 +
+          Number(candidate.observations.some(observation => observation.parentId));
+        if (score(other) >= score(session)) session = other;
+        else {
+          const previous = other.events.get(event.key)!;
+          session.events.set(event.key, previous);
+          other.events.delete(event.key);
+        }
+      }
+      claudeResponses.set(event.key, session);
+    }
+    const existing = session.events.get(event.key);
+    if (existing) {
+      existing.event = mergeEvent(existing.event, event);
+      existing.sources.push(row.source_id);
+    } else {
+      session.events.set(event.key, { event, sources: [row.source_id] });
+    }
+  }
+  for (const session of sessions.values()) {
+    if (session.harness !== "codex") continue;
+    // If another copy has the preceding history, its dated events already
+    // cover the inferred cumulative prefix of a shortened copy.
+    const earliest = new Map<number, string>();
+    for (const { event, sources } of session.events.values()) {
+      if (!event.time || event.timeUncertain) continue;
+      for (const source of sources) {
+        const firstTime = earliest.get(source);
+        if (!firstTime || event.time < firstTime) earliest.set(source, event.time);
+      }
+    }
+    for (const { event, sources } of session.events.values()) {
+      if (!event.baseline || !event.time) continue;
+      const anchor = session.events.get(event.key.slice("interval:".length));
+      if (anchor?.sources.some(source => !sources.includes(source) && earliest.has(source) && earliest.get(source)! < event.time!)) {
+        session.events.delete(event.key);
+      }
+    }
+  }
+  return [...sessions.values()];
+}
+
+function persist(db: Database, agents: Agent[], sessions: Session[]): void {
+  db.exec("DELETE FROM usage_events; DELETE FROM sessions; DELETE FROM agents");
+  const insertAgent = db.query("INSERT INTO agents VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const insertSession = db.query("INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const insertEvent = db.query("INSERT INTO usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  for (const agent of agents) insertAgent.run(
+    agent.key, agent.machine, agent.repoId, agent.id, agent.createdAt, agent.harness, agent.provider, agent.configuredModel,
+    agent.declaredType, agent.role, agent.roleSource, JSON.stringify(agent),
+  );
+  for (const session of sessions) {
+    const observation = JSON.stringify({ sources: session.sources.map(source => source.id), sessions: session.observations });
+    insertSession.run(session.key, session.machine, session.harness, session.provider, session.id, session.repoId,
+      session.agentKey, session.attribution, observation);
+    for (const { event, sources } of session.events.values()) insertEvent.run(
+      session.key, event.key, event.timeUncertain ? null : event.time, event.model, event.input, event.output, event.cacheRead,
+      event.cacheWrite, event.reasoning, Number(!!event.timeUncertain), JSON.stringify(event.counters), JSON.stringify(sources),
+    );
+  }
+}
+
+const emptyTokens = (): Tokens => ({ input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null });
+const coverageCounts = () => ({ agents: 0, matched: 0, withTokens: 0 });
+const fields = ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const;
+
+function addTokens(total: Tokens, tokens: Tokens): void {
+  for (const field of fields) if (tokens[field] !== null) total[field] = (total[field] ?? 0) + tokens[field];
+}
+
+interface CoverageDimensions {
+  month: string | null;
+  repoId: string | null;
+  harness: Harness;
+  provider: string;
+}
+
+export async function buildReport(db: Database, context: ReportContext) {
+  const repos = readRepos(db);
+  const allSources = db.query<SourceRow, []>("SELECT * FROM sources ORDER BY path").all();
+  const agents = readAgents(allSources, repos);
+  const sessions = await readSessions(db, allSources, repos, agents, context.machine);
+  persist(db, agents, sessions);
+  const { options, selected } = context;
+  const registeredPaths = selected.size ? selected : context.registered;
+  const repoIds = new Set([...registeredPaths].map(path => repos.get(path)?.id).filter(id => id !== undefined));
+  const hasSystem = agents.some(agent => agent.repoId === SYSTEM_REPO_ID);
+  if (!selected.size && hasSystem) repoIds.add(SYSTEM_REPO_ID);
+  const inScope = (repo: string | null) => repo === null ? !selected.size : repoIds.has(repo);
+  const localDate = new Intl.DateTimeFormat("en", { timeZone: options.timezone, year: "numeric", month: "2-digit", day: "2-digit" });
+  const day = (time: string) => {
+    const parts = localDate.formatToParts(new Date(time));
+    const component = (name: string) => parts.find(part => part.type === name)?.value ?? "";
+    return `${component("year").padStart(4, "0")}-${component("month")}-${component("day")}`;
+  };
+  const inWindow = (date: string | null) => !options.since || (date !== null && date >= options.since);
+  const coverage = new Map<string, CoverageDimensions & ReturnType<typeof coverageCounts>>();
+  const harnessCoverage = new Map<string, Pick<CoverageDimensions, "harness" | "provider"> & ReturnType<typeof coverageCounts>>();
+  const declared = new Map<string, number>();
+  const effective = new Map<string, number>();
+  const roleEvidence = new Map<string, { role: string; source: string; count: number }>();
+  const configuredModels = new Map<string, { harness: Harness; provider: string; model: string | null; agents: number }>();
+  const byAgent = new Map<string, Session[]>();
+  for (const session of sessions) if (session.agentKey) group(byAgent, session.agentKey, session);
+  let cohort = 0;
+  let unknownCreationTime = 0;
+  for (const agent of agents) {
+    if (!inScope(agent.repoId)) continue;
+    const date = agent.createdAt ? day(agent.createdAt) : null;
+    if (!date) unknownCreationTime++;
+    if (!inWindow(date)) continue;
+    cohort++;
+    const matches = byAgent.get(agent.key) ?? [];
+    const withTokens = matches.some(session => [...session.events.values()].some(({ event }) => hasCounters(event)));
+    const month = date?.slice(0, 7) ?? null;
+    const key = JSON.stringify([month, agent.repoId, agent.harness, agent.provider]);
+    const row = coverage.get(key) ?? { month, repoId: agent.repoId, harness: agent.harness, provider: agent.provider, ...coverageCounts() };
+    const harnessKey = JSON.stringify([agent.harness, agent.provider]);
+    const harness = harnessCoverage.get(harnessKey) ?? { harness: agent.harness, provider: agent.provider, ...coverageCounts() };
+    for (const counts of [row, harness]) {
+      counts.agents++;
+      if (matches.length) counts.matched++;
+      if (withTokens) counts.withTokens++;
+    }
+    coverage.set(key, row);
+    harnessCoverage.set(harnessKey, harness);
+    const type = agent.declaredType ?? UNKNOWN;
+    declared.set(type, (declared.get(type) ?? 0) + 1);
+    effective.set(agent.role, (effective.get(agent.role) ?? 0) + 1);
+    const evidenceKey = JSON.stringify([agent.role, agent.roleSource]);
+    const evidence = roleEvidence.get(evidenceKey) ?? { role: agent.role, source: agent.roleSource, count: 0 };
+    evidence.count++;
+    roleEvidence.set(evidenceKey, evidence);
+    const modelKey = JSON.stringify([agent.harness, agent.provider, agent.configuredModel]);
+    const model = configuredModels.get(modelKey) ?? { harness: agent.harness, provider: agent.provider, model: agent.configuredModel, agents: 0 };
+    model.agents++;
+    configuredModels.set(modelKey, model);
+  }
+  const tokens = { agent: emptyTokens(), standalone: emptyTokens(), unresolved: emptyTokens() };
+  const unbucketed = { agent: emptyTokens(), standalone: emptyTokens(), unresolved: emptyTokens() };
+  const attribution = { standalone: 0, unknownRepo: 0, ambiguousOwner: 0, unknownMachine: 0 };
+  const usage = new Map<string, CoverageDimensions & { model: string; owner: keyof typeof tokens; events: number; tokens: Tokens }>();
+  for (const session of sessions) {
+    if (!inScope(session.repoId)) continue;
+    if (!session.repoId) attribution.unknownRepo++;
+    if (!session.machine) attribution.unknownMachine++;
+    if (session.attribution === "ambiguous") attribution.ambiguousOwner++;
+    else if (!session.agentKey && session.attribution !== "unresolved_worktree") attribution.standalone++;
+    for (const { event } of session.events.values()) {
+      const date = event.time && !event.timeUncertain ? day(event.time) : null;
+      if (date && !inWindow(date)) continue;
+      const owner = session.agentKey ? "agent" :
+        session.attribution === "ambiguous" || session.attribution === "unresolved_worktree" ? "unresolved" : "standalone";
+      addTokens(date ? tokens[owner] : unbucketed[owner], event);
+      const month = date?.slice(0, 7) ?? null;
+      const key = JSON.stringify([month, session.repoId, session.harness, session.provider, event.model, owner]);
+      const row = usage.get(key) ?? {
+        month, repoId: session.repoId, harness: session.harness, provider: session.provider,
+        model: event.model, owner, events: 0, tokens: emptyTokens(),
+      };
+      row.events++;
+      addTokens(row.tokens, event);
+      usage.set(key, row);
+    }
+  }
+  context.files.retained = allSources.filter(source => source.status !== "available" && source.parser_version > 0 &&
+    (!source.repo_path || inScope(repos.get(source.repo_path)?.id ?? null))).length;
+  const scopedRepos = [...registeredPaths].map(path => repos.get(path)).filter((repo): repo is Repo => !!repo);
+  return {
+    schemaVersion: 1,
+    indexPath: context.path,
+    window: { since: options.since, timezone: options.timezone },
+    scope: { allRepos: !selected.size, repos: scopedRepos, systemCoordinator: !selected.size && hasSystem },
+    files: context.files,
+    inventory: {
+      lmStudio: {
+        conversations: allSources.filter(source => source.kind === "lmstudio-chat" && source.status === "available").length,
+        serverLogs: allSources.filter(source => source.kind === "lmstudio-log" && source.status === "available").length,
+      },
+    },
+    agents: {
+      total: cohort, unknownCreationTime, declaredType: Object.fromEntries(declared), effectiveRole: Object.fromEntries(effective),
+      roleEvidence: [...roleEvidence.values()], configuredModels: [...configuredModels.values()],
+    },
+    harnessCoverage: [...harnessCoverage.values()],
+    coverage: [...coverage.values()],
+    attribution,
+    tokens,
+    unbucketed,
+    usage: [...usage.values()],
+    warnings: context.warnings,
+  };
+}
+
+export type UsageReport = Awaited<ReturnType<typeof buildReport>>;

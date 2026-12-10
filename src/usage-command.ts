@@ -1,0 +1,120 @@
+import { join, resolve } from "node:path";
+import { userHome } from "./home";
+import { scanUsage, type ScanOptions } from "./usage/scan";
+import type { UsageReport } from "./usage/report";
+import type { Harness, Tokens } from "./usage/types";
+
+export function parseUsageScanArgs(args: string[]): ScanOptions {
+  const options: ScanOptions = {
+    repos: [], since: null, timezone: "America/Chicago", roots: [], rescan: false, json: false,
+  };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--json") {
+      options.json = true;
+      continue;
+    }
+    if (arg === "--rescan") {
+      options.rescan = true;
+      continue;
+    }
+    if (arg !== "--repo" && arg !== "--since" && arg !== "--timezone" && arg !== "--session-root") {
+      throw new Error(`Unknown usage scan argument ${arg}`);
+    }
+    const value = args[++i];
+    if (!value?.trim() || value.startsWith("--")) throw new Error(`${arg} requires a value`);
+    switch (arg) {
+      case "--repo":
+        options.repos.push(value);
+        break;
+      case "--since": {
+        const date = new Date(`${value}T00:00:00Z`);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000") || !Number.isFinite(date.valueOf()) ||
+            date.toISOString().slice(0, 10) !== value) throw new Error("--since requires a valid YYYY-MM-DD date");
+        options.since = value;
+        break;
+      }
+      case "--timezone":
+        try {
+          if (/^[+-]/.test(value)) throw new Error("Offset");
+          options.timezone = new Intl.DateTimeFormat("en", { timeZone: value }).resolvedOptions().timeZone;
+        } catch {
+          throw new Error(`Invalid IANA timezone ${value}`);
+        }
+        break;
+      case "--session-root": {
+        const match = /^(claude|codex|agy)=(.+)$/.exec(value);
+        if (!match?.[2]?.trim()) throw new Error("--session-root requires claude=<path>, codex=<path>, or agy=<path>");
+        const path = match[2].startsWith("~/") ? join(userHome(), match[2].slice(2)) : resolve(match[2]);
+        options.roots.push({ harness: match[1] as Harness, path });
+        break;
+      }
+    }
+  }
+  return options;
+}
+
+const harnessName = { claude: "Claude Code", codex: "Codex", agy: "agy" };
+const providerName: Record<string, string> = {
+  anthropic: "Anthropic", openai: "OpenAI", google: "Google", lmstudio: "LM Studio", "lm-studio": "LM Studio",
+  fugu: "Fugu", unknown: "Unknown",
+};
+const count = new Intl.NumberFormat("en-US");
+
+function formatTokens(tokens: Tokens): string {
+  const value = (n: number | null) => n === null ? "—" : count.format(n);
+  return `${value(tokens.input)} input · ${value(tokens.output)} output`;
+}
+
+export function formatUsageReport(report: UsageReport): string {
+  const { window, files, attribution } = report;
+  const lines = [
+    `Usage scan · ${window.since ? `since ${window.since}` : "all dates"} · ${window.timezone}`,
+    `Scope  ${report.scope.allRepos ? "All registered local repos" : report.scope.repos.map(repo => repo.name).join(", ")}${report.scope.systemCoordinator ? " and system coordinator" : ""}`,
+    `Index  ${report.indexPath}`,
+    `Files  ${files.new} new · ${files.updated} updated · ${files.unchanged} unchanged · ${files.unreadable} unreadable · ${files.retained} retained`,
+    "",
+  ];
+  const rows = [["Harness", "Provider", "Agents", "Session matched", "With tokens"]];
+  for (const row of report.harnessCoverage) rows.push([
+    harnessName[row.harness], providerName[row.provider] ?? row.provider,
+    count.format(row.agents), count.format(row.matched), count.format(row.withTokens),
+  ]);
+  const widths = rows[0]!.map((_, column) => Math.max(...rows.map(row => row[column]!.length)));
+  for (const row of rows) lines.push(row.map((cell, column) => column < 2
+    ? cell.padEnd(widths[column]!) : cell.padStart(widths[column]!)).join("  "));
+  const inferred = report.agents.roleEvidence.find(evidence => evidence.role === "reviewer" && evidence.source === "assignment_inferred")?.count ?? 0;
+  const roles = ["coordinator", "manager", "worker", "reviewer", "unknown"].map(role =>
+    `${report.agents.effectiveRole[role] ?? 0} ${role}${role === "reviewer" && inferred ? ` (${inferred} inferred)` : ""}`);
+  lines.push(
+    "", `ib agent tokens    ${formatTokens(report.tokens.agent)}`,
+    `Standalone tokens  ${formatTokens(report.tokens.standalone)}`,
+    `Unresolved owner   ${formatTokens(report.tokens.unresolved)}`,
+    `Agent roles        ${roles.join(" · ")}`,
+    `Attribution        ${attribution.standalone} standalone sessions · ${attribution.unknownRepo} sessions with unknown repo · ${attribution.ambiguousOwner} ambiguous owners`,
+  );
+  const unbucketed = Object.entries(report.unbucketed).filter(([, tokens]) => Object.values(tokens).some(value => value !== null));
+  if (unbucketed.length) lines.push(`Unbucketed usage   ${unbucketed.map(([owner, tokens]) => `${owner} ${formatTokens(tokens)}`).join(" · ")}`);
+  const { conversations, serverLogs } = report.inventory.lmStudio;
+  if (conversations || serverLogs) lines.push(`LM Studio files    ${count.format(conversations)} conversations · ${count.format(serverLogs)} server logs`);
+  if (report.warnings.length) {
+    const warnings = new Map<string, number>();
+    const labels: Record<string, string> = {
+      malformed: "malformed records", unsupported: "unsupported records", missingCounters: "records without counters",
+      "missing-root": "missing roots", "unavailable-repo": "unavailable repos", "unreadable-root": "unreadable roots",
+      "missing-meta": "missing agent metadata", "unreadable-session": "unreadable session files",
+    };
+    for (const warning of report.warnings) warnings.set(warning.code, (warnings.get(warning.code) ?? 0) + (warning.count ?? 1));
+    lines.push(`Warnings           ${Array.from(warnings, ([code, n]) => `${count.format(n)} ${labels[code] ?? code}`).join(" · ")}`);
+    for (const warning of report.warnings.filter(warning => warning.count === undefined).slice(0, 10)) {
+      lines.push(`  ${warning.code}  ${warning.path}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+export async function runUsageScan(args: string[]): Promise<void> {
+  const options = parseUsageScanArgs(args);
+  const report = await scanUsage(options, message => console.error(message));
+  console.log(options.json ? JSON.stringify(report) : formatUsageReport(report));
+}

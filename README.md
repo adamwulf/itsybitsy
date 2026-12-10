@@ -327,6 +327,7 @@ Press `?` in the dashboard for this list.
 | Repos | `add`, `clone <git-url> [subfolder]`, `remove`, `list`, `list-repos` (`repos`), `push`, `pull`, `notes show/set/clear` |
 | Spawning | `new-agent` (`new`), `list-types`, `show-type`, `init-types`, `list-models` |
 | Monitoring | `watch`, `agents` (`tree`), `look`, `status`, `diff`, `info`, `state`, `questions` |
+| Usage | `usage scan` |
 | Messaging | `send`, `ask`, `acknowledge`, `log` |
 | Lifecycle | `merge-check`, `merge`, `retire`, `rehire`, `resume`, `respawn` (`restart`), `nuke`, `nickname` |
 | Teams | `team create/add/remove/list/delete`, `roster` |
@@ -336,6 +337,17 @@ Press `?` in the dashboard for this list.
 `ib nickname <id> <name>` sets the nickname of an agent on this machine, with the same checks `N` runs in `ib watch`; `--clear` or `""` removes it, as an empty `N` entry does, and with no name it prints the current one.
 
 `ib state --cleanup` finds and kills orphaned tmux sessions and processes; add `--dry-run` to preview.
+
+`ib usage scan` imports local agent metadata and Claude Code, Codex, and Antigravity CLI sessions into the private SQLite index at `~/.itsybitsy/usage/index.sqlite`. Imported history remains available after source logs expire. Run it independently of `ib watch`.
+
+```sh
+ib usage scan --repo itsybitsy --since 2026-11-01 --json
+ib usage scan --session-root codex=/Volumes/Backup/codex/sessions --rescan
+```
+
+Repeat `--repo` to scope the report and agent metadata scan to several registered repos. Shared transcript roots can still contribute to file counts and warnings. Repeat `--session-root` with a Claude projects directory, a Codex sessions or archived sessions directory, or an agy brain directory. These roots supplement the standard locations. `--rescan` forces a refresh of the selected sources. Daily and monthly boundaries default to `America/Chicago` and accept an override with `--timezone`.
+
+Agent coverage describes the agents created in the reporting window. Session matches, metering availability, and attribution use all indexed dates. When repository metadata coverage is incomplete, a working directory can establish the repo while the owner remains unresolved. Token totals use recorded event times, so they can include work by agents created earlier. Usage with an unknown date or interval appears in a separate unbucketed total even when `--since` is set. Codex input already includes cached input, and output already includes reasoning. LM Studio desktop files appear in the inventory, with token usage from LM Studio and Fugu Codex sessions included through their rollouts.
 
 `ib pull <repo>` fast-forwards main from each remote, or rebases it with `--rebase-merges` when it has diverged. It never forces, never rebases away commits another remote's main already has, and does nothing with uncommitted changes. A conflicted rebase is aborted; add `--interactive` to leave it in progress, with the conflicted files and next steps printed.
 

@@ -2,6 +2,7 @@ import { join } from "node:path";
 import { userHome } from "./home";
 
 export const RUNTIME_DIR_NAME = ".itsybitsy";
+export const LEGACY_RUNTIME_DIR_NAME = ".ittybitty";
 export const TMUX_SESSION_PREFIX = "itsybitsy-";
 export const RETIRED_REF_ROOT = "refs/itsybitsy/retired";
 export const LEGACY_RETIRED_REF_ROOT = "refs/ittybitty/retired";
@@ -33,6 +34,8 @@ export const AGENT_LAUNCH_HEADER = '#!/bin/bash\nexport IB_AGENT_DIR="$(cd -- "$
   AGENT_GIT_EDITOR_ENV.join(" ");
 
 export const runtimeDir = (repo: string): string => join(repo, RUNTIME_DIR_NAME);
+/** Historical path for read-only imports. Runtime writers use runtimeDir. */
+export const legacyRuntimeDir = (repo: string): string => join(repo, LEGACY_RUNTIME_DIR_NAME);
 export const agentsDir = (repo: string): string => join(runtimeDir(repo), "agents");
 export const agentDir = (repo: string, id: string): string => join(agentsDir(repo), id);
 export const agentWorktree = (repo: string, id: string): string => join(agentDir(repo, id), "repo");

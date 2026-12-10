@@ -1042,7 +1042,7 @@ describe("CLI routing cannot reach a live agent", () => {
       ["push", "caller-repo"], ["pull", "caller-repo"],
       ["notes", "show", "caller-repo"], ["notes", "set", "caller-repo", "x"], ["notes", "clear", "caller-repo"],
       ["list"], ["ls"], ["list-repos"], ["repos"], ["agents"], ["tree"], ["questions"], ["q"],
-      ["state"], ["state", "--cleanup"], ["bounce"],
+      ["state"], ["state", "--cleanup"], ["usage", "scan", "--json"], ["bounce"],
       ["generate-summary", "$AGENT"],
       ["sandbox-log-stream", "--predicate", "x"],
       ["sandbox-collector", "status"], ["sandbox-collector", "stop"], ["sandbox-collector", "restart"],

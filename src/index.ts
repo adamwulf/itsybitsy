@@ -416,6 +416,13 @@ export function hasHelpFlag(args: string[]): boolean {
  * main() picks the most specific available match.
  */
 const COMMAND_HELP: Record<string, string> = {
+  usage: "Usage: ib usage scan [options]\n  Import local usage history and report coverage.",
+  "usage scan":
+    "Usage: ib usage scan [--json] [--repo <repo>] [--since YYYY-MM-DD] [--timezone <IANA zone>]\n" +
+    "                     [--session-root <harness>=<path>] [--rescan]\n" +
+    "  Import local usage history into ~/.itsybitsy/usage/index.sqlite.\n" +
+    "  Repeat --repo or --session-root to select multiple repositories or add session roots.\n" +
+    "  Harnesses: claude, codex, agy. The reporting timezone defaults to America/Chicago.",
   add:
     "Usage: ib add [path] [name]\n" +
     "  Register a repo. Defaults to the current working directory.\n" +
@@ -1010,6 +1017,7 @@ function printUsage(): void {
   console.log("  peer list           List paired peers");
   console.log("  peer remove <name|id>  Remove a paired peer");
   console.log("  export-logs [<machine>]  Copy this machine's and paired peers' ib watch logs into one directory (--out <dir>)");
+  console.log("  usage scan           Import local usage history and report coverage");
   console.log("");
   console.log("Agent Lifecycle:");
   console.log("  new-agent, new      Spawn a new agent");
@@ -1111,7 +1119,7 @@ export async function main() {
     // Only do this for the known sub-grouped commands; everywhere else, the
     // top-level command key is the only valid lookup.
     const sub = args[1];
-    if (sub && (command === "hooks" || command === "team" || command === "config" || command === "peer" || command === "notes")) {
+    if (sub && (command === "hooks" || command === "team" || command === "config" || command === "peer" || command === "notes" || command === "usage")) {
       const subKey = `${command} ${sub}`;
       if (COMMAND_HELP[subKey]) {
         console.log(COMMAND_HELP[subKey]);
@@ -1335,6 +1343,25 @@ export async function main() {
       if (result.stderr) console.error(result.stderr);
       if (result.stdout) console.log(result.stdout);
       if (result.exitCode !== 0) process.exit(result.exitCode);
+      break;
+    }
+    case "usage": {
+      if (!args[1]) {
+        printCommandHelp("usage");
+        break;
+      }
+      if (args[1] !== "scan") {
+        console.error(`Unknown usage subcommand ${args[1]}`);
+        process.exitCode = 1;
+        break;
+      }
+      try {
+        const { runUsageScan } = await import("./usage-command");
+        await runUsageScan(args.slice(2));
+      } catch (err) {
+        console.error(`Usage scan failed: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+      }
       break;
     }
     case "state": {

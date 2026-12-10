@@ -1,7 +1,6 @@
 import * as runtimeNames from "./runtime-names";
 /**
- * Watchdog lifecycle broker — how a SANDBOXED agent retires, merges or rehires
- * a child agent.
+ * Watchdog lifecycle broker for sandboxed retire, merge, rehire and resume.
  *
  * A sandboxed manager cannot do this work itself. Its profile grants its own
  * agent dir, its worktree, the repo's git dir and `<repo>/.itsybitsy/agents`,
@@ -22,8 +21,8 @@ import * as runtimeNames from "./runtime-names";
  *        (client, this file)                        (server, this file)
  *                               ◀──result.json───   runs the normal retireAgent()
  *
- * Worktree agents with ItsyBitsy sandboxing use the queue. Shared checkouts
- * and native-only sandboxes retain the ordinary direct CLI and hook path.
+ * Worktree agents with ItsyBitsy sandboxing use the queue. Verified shared
+ * checkouts also broker resume because the watchdog runtime is host-owned.
  *
  * Trust model: the request is untrusted DATA and carries only an op and a target
  * id. The watchdog takes the caller's identity from its own agent (verified
@@ -70,6 +69,7 @@ import {
   rehireAgent,
   resolveCallerAgentContext,
   retireAgent,
+  resumeAgent,
   type IbCommandResult,
   type MergeAgentOptions,
   type ResolvedCallerContext,
@@ -91,8 +91,9 @@ import {
 import { isValidAgentId } from "./validation";
 
 /** The commands a sandboxed agent hands to its watchdog. */
-export const LIFECYCLE_OPS = ["retire", "merge", "rehire"] as const;
+export const LIFECYCLE_OPS = ["retire", "merge", "rehire", "resume"] as const;
 export type LifecycleOp = (typeof LIFECYCLE_OPS)[number];
+type ActiveLifecycleOp = Exclude<LifecycleOp, "rehire">;
 
 /**
  * How long a sandboxed lifecycle command waits for its watchdog. Longer than a
@@ -109,7 +110,7 @@ export interface LifecycleRequest {
   id: string;
   op: LifecycleOp;
   target: string;
-  /** Merge and retire can resolve the original local address in the watchdog. */
+  /** Active-agent commands can resolve the original local address in the watchdog. */
   resolveAddress?: true;
   /** `ib merge --keep`; valid for `merge` only. */
   keep?: boolean;
@@ -117,7 +118,7 @@ export interface LifecycleRequest {
 
 /** What the CLI asks for; the request id is added by the client. */
 export type LifecycleCommand =
-  | { op: "retire"; target: string; resolveAddress?: true }
+  | { op: "retire" | "resume"; target: string; resolveAddress?: true }
   | { op: "merge"; target: string; resolveAddress?: true; keep?: boolean }
   | { op: "rehire"; target: string };
 
@@ -242,7 +243,8 @@ export async function requestLifecycleViaWatchdog(
     deps,
   );
   if (!result.ok && (result.stderr.includes("spawn request has unsupported field 'op'") ||
-      (resolveAddress && result.stderr.includes("lifecycle request has unsupported field 'resolveAddress'")))) {
+      (resolveAddress && result.stderr.includes("lifecycle request has unsupported field 'resolveAddress'")) ||
+      (op === "resume" && result.stderr.includes("lifecycle request has an unsupported op")))) {
     return brokerFail(
       `Error: the watchdog for '${callerId}' predates sandboxed 'ib ${op}'. Restart this agent so its ` +
         `watchdog picks up the feature, then retry.`,
@@ -252,32 +254,39 @@ export async function requestLifecycleViaWatchdog(
 }
 
 /**
- * The lifecycle-command entry point. A worktree agent inside its ItsyBitsy
- * sandbox routes to the watchdog. Other callers retain the direct path.
+ * Worktree agents inside their ItsyBitsy sandbox route to the watchdog.
+ * Shared-checkout agents with verified process ancestry also broker resume.
  */
 export async function routeLifecycleThroughWatchdog(
   command: LifecycleCommand,
   deps: SpawnClientDeps = {},
 ): Promise<IbCommandResult | null> {
+  const enabled = (ctx: ResolvedCallerContext) => resolveSandboxEnabled((ctx.meta.sandbox as { enabled?: unknown } | undefined)?.enabled);
+  const cwd = deps.cwd ?? process.cwd();
+  const resolveCaller = deps.resolveCaller ?? resolveCallerAgentContext;
+  const requestAs = (caller: ResolvedCallerContext) =>
+    requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller });
+
   if (process.env[runtimeNames.SHARED_CODEX_LAUNCH_ENV] === "1") {
-    // Stay on the normal direct path to the main checkout, but never fall
-    // through as a human if the shared caller's process cannot be verified.
-    const caller = await (deps.resolveCaller ?? resolveCallerAgentContext)(deps.cwd ?? process.cwd()).catch(() => null);
-    return caller?.verifiedAncestry && isSharedCodexCoordinator(caller.meta)
-      ? null
-      : brokerFail(`Error: cannot verify the shared-checkout Codex coordinator for 'ib ${command.op}'`);
+    const caller = await resolveCaller(cwd).catch(() => null);
+    if (!caller?.verifiedAncestry || !isSharedCodexCoordinator(caller.meta)) {
+      return brokerFail(`Error: cannot verify the shared-checkout Codex coordinator for 'ib ${command.op}'`);
+    }
+    return command.op === "resume" && isSandboxedProcess() && enabled(caller) ? requestAs(caller) : null;
   }
   if (!isSandboxedProcess()) return null;
+  const match = runtimeNames.matchWorktreeCaller(cwd);
+  if (command.op === "resume" && !match) {
+    const caller = await resolveCaller(cwd).catch(() => null);
+    return caller?.verifiedAncestry && caller.meta.worktree === false && enabled(caller) ? requestAs(caller) : null;
+  }
   if (command.op === "rehire" || !command.resolveAddress) {
     const caller = await resolveRoutedCaller(deps);
-    return caller ? requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller }) : null;
+    return caller ? requestAs(caller) : null;
   }
 
-  const cwd = deps.cwd ?? process.cwd();
-  const match = runtimeNames.matchWorktreeCaller(cwd);
   if (!match) return null;
   const candidate = await readWorktreeCaller(cwd);
-  const enabled = (ctx: ResolvedCallerContext) => resolveSandboxEnabled((ctx.meta.sandbox as { enabled?: unknown } | undefined)?.enabled);
   if (!candidate || candidate.meta.worktree === false || !enabled(candidate)) return null;
 
   const unknown = () => brokerFail(`Error: cannot verify a sandboxed worktree caller for 'ib ${command.op}'`);
@@ -286,7 +295,7 @@ export async function routeLifecycleThroughWatchdog(
   // Its watchdog verifies the protected seal before resolving any target.
   let caller: ResolvedCallerContext | null;
   try {
-    caller = await (deps.resolveCaller ?? resolveCallerAgentContext)(cwd, {
+    caller = await resolveCaller(cwd, {
       includeVerifiedWorktree: true, worktreeLaunchDir: launchDir, requireCompleteLookup: true,
     });
   } catch (err) {
@@ -295,7 +304,7 @@ export async function routeLifecycleThroughWatchdog(
   }
   if (!caller || caller.meta.id !== match[2] || caller.meta.worktree !== true || !enabled(caller) ||
       (launchDir !== undefined && launchDir !== caller.agentDir)) return unknown();
-  return requestLifecycleViaWatchdog(command, { ...deps, resolveCaller: async () => caller });
+  return requestAs(caller);
 }
 
 // ── Server (runs in the unsandboxed watchdog) ────────────────────────────────
@@ -311,6 +320,7 @@ export interface LifecycleServerDeps {
   ) => Promise<string | null>;
   findAgent?: (repoPath: string, agentId: string) => Promise<Agent | null>;
   retire?: (agent: Agent) => Promise<IbCommandResult>;
+  resume?: (agent: Agent) => Promise<IbCommandResult>;
   merge?: (agent: Agent, targetDir: string, options: MergeAgentOptions) => Promise<IbCommandResult>;
   rehire?: (agentId: string, opts: { repoPath: string }) => Promise<IbCommandResult>;
 }
@@ -358,7 +368,7 @@ async function findAgentInRepo(repoPath: string, agentId: string): Promise<Agent
   return agents.find(agent => agent.storageDir === directory && agent.id === agentId && !agent.metadataError) ?? null;
 }
 
-async function resolveActiveLifecycleAddress(op: "merge" | "retire", target: string, repoPath: string, signal?: AbortSignal) {
+async function resolveActiveLifecycleAddress(op: ActiveLifecycleOp, target: string, repoPath: string, signal?: AbortSignal) {
   const { resolveAgentTarget } = await import("./resolve-target");
   const ownOnly = new Error(`A sandboxed agent can ${op} only agents in its own repo`);
   try {
@@ -399,7 +409,7 @@ async function resolveActiveLifecycleAddress(op: "merge" | "retire", target: str
  * broker's queue handler, which has already consumed the request file.
  */
 export async function handleLifecycleRequest(
-  ctx: { agentId: string; repoPath: string; agentDir: string; id: string; text: string },
+  ctx: { agentId: string; repoPath: string; agentDir: string; id: string; text: string; sharedCheckout?: boolean },
   deps: SpawnServerDeps,
 ): Promise<IbCommandResult> {
   const parsed = parseLifecycleRequest(ctx.text, ctx.id);
@@ -412,6 +422,10 @@ export async function handleLifecycleRequest(
   // Identity comes from the agent's own sealed record, never from the request.
   const requester = await verifyBrokerRequester(ctx.agentId, ctx.repoPath, ctx.agentDir, op, deps);
   if (!requester.ok) return requester.result;
+  if (ctx.sharedCheckout && (op !== "resume" || requester.meta.worktree !== false ||
+      !resolveSandboxEnabled(requester.meta.sandbox?.enabled))) {
+    return brokerFail("This shared-checkout lifecycle request requires a verified sandboxed shared-checkout caller and the resume operation");
+  }
 
   if (op === "rehire") {
     const { resolveAgentTarget } = await import("./resolve-target");
@@ -473,6 +487,7 @@ export async function handleLifecycleRequest(
     const denied = await authorize(agent);
     if (denied) return brokerFail(denied);
 
+    if (op === "resume") return await (seams.resume ?? resumeAgent)(agent);
     if (op === "merge") {
       // The merge is aimed at the requester's own worktree. The directory is
       // fixed by the agent's id — not by the request, and not by

@@ -50,8 +50,8 @@ test("restart @system reports the local launch and prints a registration warning
     // fails the registration write after the launcher has returned.
     await Bun.write(tmux, [
       "#!/bin/sh", 'if [ "$1" = "-S" ]; then shift 2; fi', 'if [ "$1" = "-u" ]; then shift; fi', 'case "$1" in',
-      'new-session) printf "%s\\t%s\\n" "%4" "/fixture/socket" ;;',
-      'capture-pane) echo "Claude Code v1.0.0" ;;',
+      'new-session) printf "%s\\t%s\\t%s\\n" "%4" "/fixture/socket" "100" ;;',
+      'if-shell) case "$*" in *capture-pane*) echo "Claude Code v1.0.0" ;; esac ;;',
       'display-message) echo claude ;;',
       'set-option) case "$*" in *@ib-system-coordinator-command*) echo "record write failed" >&2; exit 1 ;; esac ;;',
       'esac',

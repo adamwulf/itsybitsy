@@ -52,6 +52,7 @@ import {
   acquireSystemCoordinator,
   takeCoordinatorPaneWarning,
   ensureSystemCoordinator,
+  captureSystemCoordinatorDisplay,
   releaseSystemCoordinator,
   sanitizeTmuxInput,
   isCoordinatorRestartCommand,
@@ -1378,8 +1379,10 @@ export class DashboardComponent implements Component {
       },
     });
 
-    // System coordinator poller — continuously polls the ib-coordinator tmux session
+    // System Codex capture follows the authenticated launch pane even when
+    // someone selects a different pane in tmux.
     this.coordinatorPoller = new TmuxPoller({
+      capture: captureSystemCoordinatorDisplay,
       onOutput: (raw, _stripped) => {
         this.coordinatorPane.rawOutput = raw;
         this.coordinatorPane.hasPolled = true;
@@ -3349,11 +3352,7 @@ export class DashboardComponent implements Component {
 
     this.rightPane.updateContent();
     triggerAsyncLoadIfNeeded(this);
-    // Route tmux poller: system coordinator uses IB_COORDINATOR_SESSION
-    const tmuxSession = isCoordinator
-      ? IB_COORDINATOR_SESSION
-      : (selected?.meta.tmux_session ?? null);
-    this.tmuxPoller.setAgent(tmuxSession);
+    this.tmuxPoller.setAgent(isCoordinator ? null : (selected?.meta.tmux_session ?? null));
     // Selection (and the REPO-mode auto-switch above) may have changed which
     // coordinator pane is visible — pause/resume those pollers accordingly so
     // we don't spawn `tmux capture-pane` for off-screen panes.

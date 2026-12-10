@@ -24,6 +24,8 @@ export interface TmuxPollerEvents {
    * capture is delivered as ("", "").
    */
   onOutput: (raw: string, stripped: string) => void;
+  /** Optional capture for panes whose identity is stronger than a session name. */
+  capture?: (session: string, lines: number | "beginning") => Promise<string | null>;
   onWidth?: (width: number) => void;
   onError?: (error: Error) => void;
 }
@@ -64,14 +66,18 @@ export function expandTabs(s: string): string {
 }
 
 /** Capture logical lines with link targets for a dashboard pane. */
-export async function captureDisplayPane(session: string, lines = 200): Promise<string | null> {
+export async function captureDisplayPane(session: string, lines: number | "beginning" = 200): Promise<string | null> {
   const target = tmuxSessionTarget(session);
+  if (lines === "beginning") {
+    const result = await runCoordinatorCommand(["tmux", ...displayCaptureArgs(target, lines)], 5_000, spawnCtx.runner, "Agent capture timed out");
+    return result.code === 0 ? result.text : null;
+  }
   const proc = spawnCtx.runner(["tmux", ...displayCaptureArgs(target, lines)], { stdout: "pipe", stderr: "pipe" });
   const [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited, new Response(proc.stderr).text()]);
   return code === 0 ? text : null;
 }
 
-function displayCaptureArgs(target: string, lines: number | "beginning"): string[] {
+export function displayCaptureArgs(target: string, lines: number | "beginning"): string[] {
   // -J joins tmux's soft-wrapped continuation lines back into one logical
   // line (it preserves program-emitted \n, only rejoining lines tmux itself
   // wrapped). We reflow ourselves in the display path (wordWrapLines) so the
@@ -317,6 +323,18 @@ export class TmuxPoller {
     const generation = this.generation;
     const sequence = ++this.pollSequence;
     try {
+      if (this.events.capture) {
+        const capture = await this.events.capture(this.tmuxSession, "beginning");
+        if (generation !== this.generation || !current()) return null;
+        if (capture === null) {
+          if (sequence >= this.deliveredSequence) {
+            this.deliveredSequence = sequence;
+            this.deliverMissing();
+          }
+          return null;
+        }
+        return linkifyMessageUrls(keepAllowedLinks(expandTabs(capture)));
+      }
       const capture = await runCoordinatorCommand(["tmux", ...displayCaptureArgs(target, "beginning")],
         5_000, spawnCtx.runner, "Agent capture timed out");
       if (generation !== this.generation || !current()) return null;
@@ -344,7 +362,7 @@ export class TmuxPoller {
     const current = () => generation === this.generation && sequence >= this.deliveredSequence;
 
     try {
-      const raw = await captureDisplayPane(targetSession, this.lines);
+      const raw = await (this.events.capture ?? captureDisplayPane)(targetSession, this.lines);
 
       if (!current()) return;
       this.deliveredSequence = sequence;

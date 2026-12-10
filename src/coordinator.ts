@@ -10,16 +10,16 @@ import { accountHome, userHome } from "./home";
 import { readFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
-import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureTmuxOutput, isDeliveryPaneLive, runCoordinatorCommand, spawnCtx as tmuxCaptureCtx } from "./tmux-poller";
+import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureDisplayPane, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx } from "./tmux-poller";
 import { isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms, processStartEpochSecondsCtx } from "./agents";
-import { STARTUP_MARKERS, claudeLoginCodePrompt, codexFolderTrustSelection, isCodexTmuxOutput, parseState, parseCodexState, stripAnsi, stripTrailingBlanks } from "./parse-state";
+import { STARTUP_MARKERS, claudeLoginCodePrompt, codexFolderTrustSelection, isCodexTmuxOutput, parseState, stripAnsi, stripTrailingBlanks } from "./parse-state";
 import { logToWatchLog, getWatchLogPath } from "./watch-log";
 import { InjectionContext, SpawnContext } from "./types";
 import { getTmuxWidthForAgent } from "./tui/widths";
-import { isValidSessionId, isValidModel, tmuxSessionTarget, shellQuote } from "./validation";
+import { isValidSessionId, isValidModel, sanitizeTmuxInput, tmuxSessionTarget, shellQuote } from "./validation";
 import { mapEffortForCodex, parseModel, type AgentCli } from "./agent-cli";
 import { resolveLmStudioModel, detectLmStudioContextWindow } from "./lmstudio";
-import { buildCodexLaunchArgs, CODEX_REGISTERED_EVENTS, codexHookSubcommand, isCodexSafeBinaryPath, preflightCoordinatorCodexVersion } from "./codex-config";
+import { buildCodexLaunchArgs, CODEX_REGISTERED_EVENTS, codexHookSubcommand, coordinatorCodexEnvironment, isCodexSafeBinaryPath, preflightCoordinatorCodexConfig, preflightCoordinatorCodexVersion } from "./codex-config";
 import { ensureAgentTypesDir, loadAgentType, type AgentType } from "./agent-types";
 import { checkSystemCoordinatorAutoprompt, deleteCoordinatorAutopromptState, type AutopromptDeliveryMeta } from "./autoprompt-core";
 import { deleteClaudeContext } from "./claude-context";
@@ -336,7 +336,7 @@ export async function buildSystemCoordinatorSettings(): Promise<{
   return { permissions };
 }
 
-export { sanitizeTmuxInput } from "./validation";
+export { sanitizeTmuxInput };
 
 /** Check if the ib-coordinator tmux session exists. */
 async function tmuxSessionExists(): Promise<boolean> {
@@ -511,7 +511,8 @@ export function isCoordinatorAutoAcceptablePrompt(output: string): boolean {
  *  deliberately excludes scrollback — unlike the history-window capture the
  *  poll/ready detectors use. Routed through the tmux-poller spawn context so the
  *  coordinator tests inject it via the same `tmuxSpawnCtx`. */
-async function captureCoordinatorVisiblePane(): Promise<string | null> {
+async function captureCoordinatorVisiblePane(provider?: CoordinatorTmux): Promise<string | null> {
+  if (provider) return captureBoundClaudePane(provider, 0);
   try {
     const { stdout, exitCode } = await tmuxCaptureCtx.run([
       "tmux", "capture-pane", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION),
@@ -536,7 +537,14 @@ async function captureCoordinatorVisiblePane(): Promise<string | null> {
  *  mechanism (the direct analogue of the watchdog's private sendTmuxEnter),
  *  which every other tmux write in this module already uses and which the
  *  coordinator tests inject via coordinatorSpawnCtx.set(). */
-async function sendCoordinatorKeys(keys: string[]): Promise<boolean> {
+async function sendCoordinatorKeys(keys: string[], provider?: CoordinatorTmux): Promise<boolean> {
+  if (provider) {
+    const result = await runBoundCoordinatorTmux(provider, [
+      "if-shell", "-F", "-t", provider.paneId, originalCoordinatorPaneCondition(provider, ["#{==:#{pane_in_mode},0}"]),
+      `send-keys -t ${provider.paneId} ${keys.join(" ")} ; display-message -p ib-input-sent`,
+    ]);
+    return result.code === 0 && result.text.trim() === "ib-input-sent";
+  }
   const { exitCode } = await coordinatorSpawnCtx.run([
     "tmux", "send-keys", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION), ...keys,
   ]);
@@ -580,7 +588,7 @@ async function sendCoordinatorKeys(keys: string[]): Promise<boolean> {
  * return false — both callers (the 2s watcher refresh and the 500ms ready-poll)
  * retry, so a dropped tick is harmless and the prompt is re-attempted next tick.
  */
-export async function autoAcceptCoordinatorPrompt(output: string): Promise<boolean> {
+export async function autoAcceptCoordinatorPrompt(output: string, provider?: CoordinatorTmux): Promise<boolean> {
   const initial = classifyClaudeStartupPrompt(output);
   if (!initial) return false;
   logToWatchLog(`[coordinator] permission prompt detected (${initial.kind}) — will accept under the delivery lock`);
@@ -597,18 +605,17 @@ export async function autoAcceptCoordinatorPrompt(output: string): Promise<boole
     // Re-capture the CURRENT VISIBLE pane under the lock so the navigation keys
     // match the TRUE live pane — not the pre-lock snapshot a concurrent drain may
     // have superseded, and not a prompt that has since scrolled into history.
-    const fresh = await captureCoordinatorVisiblePane();
+    const fresh = await captureCoordinatorVisiblePane(provider);
     const decision = fresh === null ? null : classifyClaudeStartupPrompt(fresh);
     if (!decision) {
       logToWatchLog("[coordinator] permission prompt not present in the live pane before accept (stale capture) — sending nothing");
       return false;
     }
     logToWatchLog(`[coordinator] accepting ${decision.kind} prompt — sending [${decision.keys.join(" ")}]`);
-    await sendCoordinatorKeys(decision.keys);
+    return await sendCoordinatorKeys(decision.keys, provider);
   } finally {
     await releaseOutboxLock(lock);
   }
-  return true;
 }
 
 // Edge-triggered logging state for the periodic pane-condition log. The watcher
@@ -741,7 +748,7 @@ function logCoordinatorPaneConditions(output: string): void {
  * logo marker often renders in the SAME frame as the prompt, and returning
  * "ready" while that modal is still up would leave the coordinator wedged.
  */
-export async function waitForCoordinatorReady(generation = launchGeneration): Promise<boolean> {
+export async function waitForCoordinatorReady(generation = launchGeneration, provider?: CoordinatorTmux): Promise<boolean> {
   if (hasSystemCodexLaunchRecord(itsybitsyHome())) return waitForSystemCodexReady(generation);
   const POLL_INTERVAL_MS = 500;
   const maxAttempts = 30;
@@ -749,7 +756,7 @@ export async function waitForCoordinatorReady(generation = launchGeneration): Pr
   for (let i = 0; i < maxAttempts; i++) {
     await sleepFn(POLL_INTERVAL_MS);
     if (generation !== launchGeneration) return false;
-    const output = await captureTmuxOutput(IB_COORDINATOR_SESSION, 200);
+    const output = provider ? await captureBoundClaudePane(provider, 200) : await captureTmuxOutput(IB_COORDINATOR_SESSION, 200);
     if (generation !== launchGeneration) return false;
     lastOutput = output;
     if (output === null) continue;
@@ -759,13 +766,13 @@ export async function waitForCoordinatorReady(generation = launchGeneration): Pr
       // diagnosable) and clear the co-present prompt before returning ready.
       if (isPermissionPrompt(output)) {
         logToWatchLog("[coordinator] ready marker found WITH a co-present permission prompt ('Enter to confirm') in the same pane");
-        await autoAcceptCoordinatorPrompt(output);
+        await autoAcceptCoordinatorPrompt(output, provider);
       }
       return generation === launchGeneration;
     }
     // A prompt that appears BEFORE the ready marker — dismiss it so launch can
     // proceed to the marker instead of wedging behind an unanswered modal.
-    await autoAcceptCoordinatorPrompt(output);
+    await autoAcceptCoordinatorPrompt(output, provider);
   }
 
   if (generation !== launchGeneration) return false;
@@ -918,11 +925,13 @@ interface CoordinatorTmux {
   executable: string;
   socket: string;
   paneId: string;
+  panePid?: number;
   model?: string;
 }
 
 const CODEX_PANE_LAUNCH = "@ib-system-codex-launch";
 const CODEX_PANE_NATIVE = "@ib-system-codex-native";
+const CODEX_PANE_SUBMITTED = "@ib-system-codex-submitted";
 type SystemCodexModel = `codex:${string}` | `lmstudio:${string}`;
 
 export interface SystemCodexPane extends CoordinatorTmux {
@@ -1040,15 +1049,36 @@ export async function isSystemCoordinatorDeliveryPaneLive(): Promise<boolean> {
     pid === String(launch.panePid) && launchId === launch.launchId;
 }
 
-function codexPaneCondition(launch: SystemCodexPane, checks: string[] = []): string {
+function originalCoordinatorPaneCondition(binding: CoordinatorTmux, checks: string[] = []): string {
   return [
-    `#{==:#{pane_id},${launch.paneId}}`,
+    `#{==:#{pane_id},${binding.paneId}}`,
     `#{==:#{session_name},${IB_COORDINATOR_SESSION}}`,
     `#{==:#{pane_dead},0}`,
-    `#{==:#{pane_pid},${launch.panePid}}`,
-    `#{==:#{${CODEX_PANE_LAUNCH}},${launch.launchId}}`,
+    ...(binding.panePid === undefined ? [] : [`#{==:#{pane_pid},${binding.panePid}}`]),
     ...checks,
   ].reduce((left, right) => `#{&&:${left},${right}}`);
+}
+
+function codexPaneCondition(launch: SystemCodexPane, checks: string[] = []): string {
+  return originalCoordinatorPaneCondition(launch, [`#{==:#{${CODEX_PANE_LAUNCH}},${launch.launchId}}`, ...checks]);
+}
+
+async function captureBoundClaudePane(binding: CoordinatorTmux, lines: number | "beginning", registered = false): Promise<string | null> {
+  const command = `#{${COORDINATOR_PANE_COMMAND}}`;
+  const checks = registered ? [
+    `#{==:#{${COORDINATOR_PANE_ID}},${binding.paneId}}`,
+    `#{!=:${command},}`,
+    `#{==:#{pane_current_command},${command}}`,
+  ] : [];
+  try {
+    const result = await runBoundCoordinatorTmux(binding, [
+      "if-shell", "-F", "-t", binding.paneId, originalCoordinatorPaneCondition(binding, checks),
+      displayCaptureArgs(binding.paneId, lines).join(" "),
+    ]);
+    return result.code === 0 && result.text !== "" ? result.text : null;
+  } catch {
+    return null;
+  }
 }
 
 async function verifySystemCodexPane(launch: SystemCodexPane, allowPin = true): Promise<SystemCodexLaunch | null> {
@@ -1151,20 +1181,61 @@ export async function getActiveSystemCoordinatorSessionId(): Promise<string | nu
   return readySystemCodexSession(launch)?.sessionId ?? null;
 }
 
-async function captureVerifiedSystemCodexPane(launch: SystemCodexPane, allowPin = false): Promise<{ output: string; launch: SystemCodexLaunch } | null> {
+async function captureVerifiedSystemCodexPane(launch: SystemCodexPane, { allowPin = false, lines = 50 }: {
+  allowPin?: boolean;
+  lines?: number | "beginning";
+} = {}) {
   try {
-    const result = await runBoundCoordinatorTmux(launch, ["capture-pane", "-p", "-e", "-J", "-t", launch.paneId, "-S", "-50", "-E", "-"]);
+    const marker = `ib-pane:#{${CODEX_PANE_SUBMITTED}}:#{pane_in_mode}:#{pane_input_off}`;
+    const result = await runBoundCoordinatorTmux(launch, [
+      "if-shell", "-F", "-t", launch.paneId, codexPaneCondition(launch),
+      `display-message -p -t ${launch.paneId} ${shellQuote(marker)} ; ${displayCaptureArgs(launch.paneId, lines).join(" ")}`,
+    ]);
+    const header = /^ib-pane:([a-f0-9]*):([01]):([01])\n/.exec(result.text);
+    if (!header) return null;
     const verified = result.code === 0 ? await verifySystemCodexPane(launch, allowPin) : null;
-    return verified ? { output: result.text, launch: verified } : null;
+    if (!verified || readSystemCodexLaunch()?.launchId !== launch.launchId) return null;
+    return { output: result.text.slice(header[0].length), launch: verified, submitted: header[1], acceptsInput: header[2] === "0" && header[3] === "0" };
   } catch {
     return null;
   }
 }
 
+/** Read the authenticated launch pane, including while Codex is busy. */
+export async function captureSystemCodexCoordinator(lines: number | "beginning" = 50): Promise<{
+  output: string; cli: "codex" | "lmstudio"; launchId: string;
+} | null> {
+  const launch = readSystemCodexLaunch();
+  if (!launch || !readySystemCodexSession(launch)) return null;
+  const pane = await captureVerifiedSystemCodexPane(launch, { lines });
+  return pane && readySystemCodexSession(launch) ? {
+    output: pane.output, cli: launch.model.startsWith("lmstudio:") ? "lmstudio" : "codex", launchId: launch.launchId,
+  } : null;
+}
+
+export async function captureSystemCoordinatorDisplay(session: string, lines: number | "beginning"): Promise<string | null> {
+  const home = itsybitsyHome();
+  if (hasSystemCodexLaunchRecord(home)) return (await captureSystemCodexCoordinator(lines))?.output ?? null;
+  const path = coordinatorTmuxPath(home);
+  const binding = readCoordinatorRecord(path);
+  let output: string | null;
+  if (binding && typeof binding.executable === "string" && isAbsolute(binding.executable) &&
+      typeof binding.socket === "string" && isAbsolute(binding.socket) && typeof binding.paneId === "string" &&
+      /^%\d+$/.test(binding.paneId) && (binding.panePid === undefined || (typeof binding.panePid === "number" &&
+        Number.isSafeInteger(binding.panePid) && binding.panePid > 1))) {
+    output = await captureBoundClaudePane({
+      executable: binding.executable, socket: binding.socket, paneId: binding.paneId, panePid: binding.panePid,
+    }, lines, true);
+  } else {
+    output = existsSync(path) ? null : await captureDisplayPane(session, lines);
+  }
+  return hasSystemCodexLaunchRecord(home) ? null : output;
+}
+
 /** Recheck the same launch immediately before each write. The server-side
  * condition also covers a respawn or socket replacement between the check and
  * input. A skipped command must not be reported as a successful delivery. */
-async function runSystemCodexInput(launch: SystemCodexLaunch, input: string): Promise<string | null> {
+async function runSystemCodexInput(launch: SystemCodexLaunch, input: string, receipt?: string): Promise<string | null> {
   const unavailable = "System Codex pane changed or cannot receive input";
   try {
     const live = await verifySystemCodexPane(launch, false);
@@ -1175,6 +1246,8 @@ async function runSystemCodexInput(launch: SystemCodexLaunch, input: string): Pr
     const condition = codexPaneCondition(launch, [
       `#{==:#{${CODEX_PANE_NATIVE}},${native}}`,
       "#{==:#{pane_in_mode},0}",
+      "#{==:#{pane_input_off},0}",
+      ...(receipt ? [`#{!=:#{${CODEX_PANE_SUBMITTED}},${receipt}}`] : []),
     ]);
     const result = await runBoundCoordinatorTmux(launch, [
       "if-shell", "-F", "-t", launch.paneId, condition,
@@ -1186,39 +1259,71 @@ async function runSystemCodexInput(launch: SystemCodexLaunch, input: string): Pr
   }
 }
 
-/** Paste one literal draft. Loading from stdin keeps the payload out
- * of tmux's command parser and avoids the argument length limit on messages. */
-export async function pasteSystemCodexDraft(launch: SystemCodexLaunch, message: string): Promise<string | null> {
+function systemCodexDraftReceipt(id: string): string {
+  return Bun.SHA256.hash(id, "hex");
+}
+
+export async function sendSystemCoordinatorEscape(): Promise<boolean> {
+  if (!hasSystemCodexLaunchRecord(itsybitsyHome())) return sendTmuxEscape(IB_COORDINATOR_SESSION);
+  const launch = await getVerifiedSystemCodexLaunch();
+  return !!launch && !!readySystemCodexSession(launch) &&
+    (await runSystemCodexInput(launch, `send-keys -t ${launch.paneId} Escape`)) === null;
+}
+
+/** Stage the exact draft and Enter in one private buffer. Codex handles the
+ * bracketed paste event before the following Enter. Both reach the PTY before
+ * a tmux after-paste-buffer hook can run.
+ * A mode change or pane replacement can reject the entire operation before
+ * either write. The receipt lets a retry recognize an already submitted ID. */
+export async function sendSystemCodexDraft(launch: SystemCodexLaunch, message: string, id: string): Promise<string | null> {
+  const draft = sanitizeTmuxInput(message, { multiline: true });
+  if (!draft) return null;
   const buffer = `ib-system-paste-${crypto.randomUUID()}`;
-  let pasted = false;
+  const receipt = systemCodexDraftReceipt(id);
+  let submitted = false;
   try {
-    const load = await runBoundCoordinatorTmux(launch, ["load-buffer", "-b", buffer, "-"], message);
+    const load = await runBoundCoordinatorTmux(launch, [
+      "load-buffer", "-b", buffer, "-", ";", "list-commands", "-F", "#{command_list_usage}", "paste-buffer",
+    ], `\x1b[200~${draft}\x1b[201~\r`);
     if (load.code !== 0) return load.error.trim() || "Could not stage the system Codex draft";
-    const error = await runSystemCodexInput(launch, `paste-buffer -d -p -r -b ${buffer} -t ${launch.paneId}`);
-    pasted = error === null;
+    // tmux through 3.6a passes the raw buffer. Newer tmux escapes control
+    // bytes by default and advertises -S to preserve them.
+    const flags = /^\[-([dprS]+)\]/.exec(load.text)?.[1];
+    if (!flags?.includes("r")) return "Could not determine tmux paste-buffer support";
+    const pasteFlags = flags.includes("S") ? "-drS" : "-dr";
+    const pane = await captureVerifiedSystemCodexPane(launch, { lines: 0 });
+    if (pane?.submitted === receipt) return null;
+    if (!pane?.acceptsInput || !codexComposerReady(pane.output)) return "System Codex composer changed before delivery";
+    const error = await runSystemCodexInput(launch,
+      `paste-buffer ${pasteFlags} -b ${buffer} -t ${launch.paneId} ; ` +
+      `set-option -p -t ${launch.paneId} ${CODEX_PANE_SUBMITTED} ${receipt}`,
+      receipt,
+    );
+    submitted = error === null || (await captureVerifiedSystemCodexPane(launch, { lines: 0 }))?.submitted === receipt;
+    if (submitted) return null;
     return error;
   } catch {
     return "Could not stage the system Codex draft";
   } finally {
-    if (!pasted) await runBoundCoordinatorTmux(launch, ["delete-buffer", "-b", buffer]).catch(() => {});
+    if (!submitted) await runBoundCoordinatorTmux(launch, ["delete-buffer", "-b", buffer]).catch(() => {});
   }
-}
-
-export function submitSystemCodexDraft(launch: SystemCodexLaunch): Promise<string | null> {
-  return runSystemCodexInput(launch, `send-keys -t ${launch.paneId} Enter`);
 }
 
 function codexComposerReady(output: string | null): boolean {
   return output !== null && hasReadyCodexComposer(output, { allowCompletedTurn: true });
 }
 
+export type SystemCoordinatorDeliveryTarget = "claude" | (SystemCodexLaunch & { output: string; submitted: boolean });
+
 /** Check at delivery time while holding the system outbox lock. */
-export async function systemCoordinatorDeliveryTarget(): Promise<"claude" | (SystemCodexLaunch & { output: string }) | null> {
+export async function systemCoordinatorDeliveryTarget(id?: string): Promise<SystemCoordinatorDeliveryTarget | null> {
   const launch = readSystemCodexLaunch();
   if (launch) {
     if (!readySystemCodexSession(launch)) return null;
     const pane = await captureVerifiedSystemCodexPane(launch);
-    return pane && codexComposerReady(pane.output) ? { ...pane.launch, output: pane.output } : null;
+    if (!pane) return null;
+    const submitted = id !== undefined && pane.submitted === systemCodexDraftReceipt(id);
+    return submitted || (pane.acceptsInput && codexComposerReady(pane.output)) ? { ...pane.launch, output: pane.output, submitted } : null;
   }
   if (hasSystemCodexLaunchRecord(itsybitsyHome())) return null;
   // A watcher can see tmux create bash before the launch owner publishes the
@@ -1363,6 +1468,7 @@ export async function ensureSystemCoordinator(): Promise<string> {
 
 interface ReadyCoordinatorLaunch {
   generation: number;
+  mode: "resumed" | "fresh";
   provider: CoordinatorTmux | null;
   codex?: SystemCodexPane;
 }
@@ -1388,26 +1494,20 @@ async function waitForSystemCodexReady(generation: number, expected?: SystemCode
     await sleepFn(500);
     const launch = readSystemCodexLaunch();
     if (!launch || (expected && launch.launchId !== expected.launchId)) return false;
-    const pane = await captureVerifiedSystemCodexPane(launch, !readySystemCodexSession(launch));
+    const pane = await captureVerifiedSystemCodexPane(launch, { allowPin: !readySystemCodexSession(launch) });
     const output = pane?.output ?? null;
     if (generation !== launchGeneration) return false;
-    if (pane && codexComposerReady(output)) {
-      if (readySystemCodexSession(launch)) return true;
+    if (pane && readySystemCodexSession(launch) && (!expected || codexComposerReady(output))) return true;
+    if (pane?.acceptsInput && codexComposerReady(output)) {
       if (expected && !submittedProbe) {
-        const draftError = await pasteSystemCodexDraft(pane.launch, systemCodexStartupPrompt(launch.launchId));
-        if (draftError) throw new Error(`Could not check the system Codex live hooks: ${draftError}`);
-        // Let the composer consume the bracketed paste before submitting.
-        await sleepFn(250);
+        const submitError = await sendSystemCodexDraft(pane.launch, systemCodexStartupPrompt(launch.launchId), launch.launchId);
         if (generation !== launchGeneration) return false;
-        const submitError = await submitSystemCodexDraft(pane.launch);
         if (submitError) throw new Error(`Could not check the system Codex live hooks: ${submitError}`);
         submittedProbe = true;
       }
     }
-    if (expected && pane && codexFolderTrustSelection(stripAnsi(pane.output)) === "trust") {
-      // Only the launch owner accepts the coordinator home's recognized
-      // trust menu. The delivery guard keeps the outbox off this pane meanwhile.
-      await submitSystemCodexDraft(pane.launch);
+    if (expected && pane && codexFolderTrustSelection(stripAnsi(pane.output))) {
+      throw new Error("System Codex showed an unexpected folder trust prompt. Check the coordinator launch configuration.");
     }
     const session = await runBoundCoordinatorTmux(launch, ["has-session", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION)]);
     if (session.code !== 0) return false;
@@ -1416,15 +1516,14 @@ async function waitForSystemCodexReady(generation: number, expected?: SystemCode
 }
 
 async function adoptSystemCoordinator(): Promise<void> {
+  const generation = launchGeneration;
   if (hasSystemCodexLaunchRecord(itsybitsyHome())) {
-    const launch = await getVerifiedSystemCodexLaunch();
-    const output = launch && (await captureVerifiedSystemCodexPane(launch))?.output;
-    if (!launch || !readySystemCodexSession(launch) || !output || !isCodexTmuxOutput(stripAnsi(output))) {
-      if (!await waitForSystemCodexReady(launchGeneration)) {
-        throw new Error("The system Codex coordinator did not provide a verified session. Restart the coordinator to start a new pane.");
-      }
+    if (!await captureSystemCodexCoordinator() && !await waitForSystemCodexReady(generation)) {
+      if (generation !== launchGeneration) return;
+      throw new Error("The system Codex coordinator did not provide a verified session. Restart the coordinator to start a new pane.");
     }
   }
+  if (generation !== launchGeneration) return;
   lastSpawnMode = "existing";
   logToWatchLog("[coordinator] adopted existing tmux session");
 }
@@ -1460,7 +1559,18 @@ async function launchSystemCodex(
     writeCoordinatorRecord(codexLaunchPath(), launch);
     const argv = [selection.executable, ...(resumeId ? ["resume", resumeId] : []), ...selection.args];
     const { SYSTEM_CODEX_LAUNCH_ENV } = await import("./peers/remote-start-caller");
-    const command = `exec /usr/bin/env -u BASH_ENV -u ENV ${SYSTEM_CODEX_LAUNCH_ENV}=${shellQuote(launchId)} SHELL=/bin/bash PATH=${shellQuote(dirname(selection.ibBinaryPath))}:"$PATH" ${argv.map(shellQuote).join(" ")}`;
+    const { LM_STUDIO_LOOPBACK_ENV } = await import("./codex-spawn");
+    const environment = Object.entries(coordinatorCodexEnvironment(selection.cli));
+    const unset = environment.flatMap(([name, value]) => value === undefined ? [`-u ${name}`] : []);
+    const assignments = environment.flatMap(([name, value]) => value === undefined ? [] : [`${name}=${shellQuote(value)}`]);
+    const exec = [
+      "exec /usr/bin/env -u BASH_ENV -u ENV", ...unset, ...assignments,
+      `${SYSTEM_CODEX_LAUNCH_ENV}=${shellQuote(launchId)}`, "SHELL=/bin/bash", `PATH=${shellQuote(dirname(selection.ibBinaryPath))}:"$PATH"`,
+      ...argv.map(shellQuote),
+    ].join(" ");
+    // Type one shell command line. Literal newlines in send-keys would submit
+    // the preamble before the exec is available to the launch shell.
+    const command = selection.cli === "lmstudio" ? `${LM_STUDIO_LOOPBACK_ENV.trim().replaceAll("\n", "; ")}; ${exec}` : exec;
     const input = await runBoundCoordinatorTmux(provider, ["send-keys", "-t", provider.paneId, command, "Enter"]);
     if (input.code !== 0) throw new Error(`Failed to launch system Codex coordinator: ${input.error.trim()}`);
     const ready = await waitForSystemCodexReady(generation, launch);
@@ -1469,7 +1579,7 @@ async function launchSystemCodex(
     lastSpawnMode = resumeId ? "resumed" : "fresh";
     startCoordinatorPaneRegistration(provider.paneId, generation, provider);
     logToWatchLog(`[coordinator] ready mode=${lastSpawnMode} model=${selection.model}`);
-    return { generation, provider, codex: launch };
+    return { generation, mode: lastSpawnMode, provider, codex: launch };
   } catch (error) {
     if (generation !== launchGeneration) return null;
     if (provider) {
@@ -1575,6 +1685,7 @@ async function prepareSystemLaunch(): Promise<PreparedSystemLaunch> {
     effort: mapEffortForCodex(systemLayer?.effort || allLayer?.effort || "xhigh"),
   }).args;
   await (await import("fs/promises")).mkdir(itsybitsyHome(), { recursive: true });
+  await preflightCoordinatorCodexConfig(executable, itsybitsyHome(), args, coordinatorSpawnCtx.runner);
   for (const event of CODEX_REGISTERED_EVENTS) {
     const hook = codexHookSubcommand(event);
     const result = await runCoordinatorCommand(
@@ -1587,7 +1698,8 @@ async function prepareSystemLaunch(): Promise<PreparedSystemLaunch> {
       throw new Error(`System coordinator ${hook} preflight failed: ${detail}`);
     }
   }
-  return { cli: parsed.cli, model: qualified, executable, ibBinaryPath, args: ["-m", model, "-a", "never", "-s", "danger-full-access", "--dangerously-bypass-hook-trust", ...args] };
+  const modelArgs = parsed.cli === "lmstudio" ? [`--model=${model}`] : ["-m", model];
+  return { cli: parsed.cli, model: qualified, executable, ibBinaryPath, args: [...modelArgs, "-a", "never", "-s", "danger-full-access", ...args] };
 }
 
 /** The generation this call launched, or null for an existing or superseded launch. */
@@ -1619,7 +1731,7 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   if (beforeLaunch !== launchGeneration) return null;
   const executable = Bun.which("tmux", { PATH: process.env.PATH });
   const { exitCode, stdout: created } = await coordinatorSpawnCtx.run([
-    executable ?? "tmux", "-u", "new-session", "-P", "-F", "#{pane_id}\t#{socket_path}", "-d", "-x", String(coordTmuxWidth), "-s", IB_COORDINATOR_SESSION, "-c", home, "bash",
+    executable ?? "tmux", "-u", "new-session", "-P", "-F", "#{pane_id}\t#{socket_path}\t#{pane_pid}", "-d", "-x", String(coordTmuxWidth), "-s", IB_COORDINATOR_SESSION, "-c", home, "bash",
   ]);
   if (exitCode !== 0) {
     if (await tmuxSessionExists()) {
@@ -1636,10 +1748,11 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   await coordinatorSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION), "history-limit", "50000"]);
   await coordinatorSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION), "window-size", "manual"]);
 
-  const [createdPane, socket] = created.split("\t");
+  const [createdPane, socket, rawPid] = created.split("\t");
   const paneId = createdPane && /^%\d+$/.test(createdPane) ? createdPane : null;
+  const pid = Number(rawPid);
   const provider = executable && isAbsolute(executable) && socket && isAbsolute(socket) && paneId
-    ? { executable, socket, paneId } : null;
+    ? { executable, socket, paneId, panePid: Number.isSafeInteger(pid) && pid > 1 ? pid : undefined } : null;
   if (selection.cli !== "claude") {
     return await launchSystemCodex(selection, generation, provider, retryAfterResumeFailure);
   }
@@ -1706,7 +1819,8 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   );
   if (generation !== launchGeneration) return null;
   const launch = await coordinatorSpawnCtx.run([
-    "tmux", "send-keys", "-t", paneId ?? tmuxSessionTarget(IB_COORDINATOR_SESSION), claudeCmd, "Enter",
+    ...(provider ? [provider.executable, "-S", provider.socket] : ["tmux"]),
+    "send-keys", "-t", paneId ?? tmuxSessionTarget(IB_COORDINATOR_SESSION), claudeCmd, "Enter",
   ]);
   if (generation !== launchGeneration) return null;
   if (launch.exitCode !== 0) throw new Error(`Failed to launch system coordinator: ${launch.stderr}`);
@@ -1717,7 +1831,7 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   // launch. The prompt body itself is delivered by the SessionStart hook
   // on both fresh and resume; this poll only watches for the UI marker.
   const readyStart = Date.now();
-  const ready = await waitForCoordinatorReady(generation);
+  const ready = await waitForCoordinatorReady(generation, provider ?? undefined);
   if (generation !== launchGeneration) return null;
   const readyMs = Date.now() - readyStart;
 
@@ -1758,7 +1872,7 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
     return null;
   }
 
-  return { generation, provider };
+  return { generation, mode: lastSpawnMode, provider };
 }
 
 /**
@@ -1947,11 +2061,11 @@ export async function bounceWatch(): Promise<{ ok: boolean; exitCode: number; st
   };
 }
 
-/** Restart the system coordinator — kill the tmux session and re-create. */
-export async function restartSystemCoordinator(): Promise<void> {
+/** Return the mode of this restart only when its own launch reached readiness. */
+export async function restartSystemCoordinator(): Promise<ReadyCoordinatorLaunch["mode"] | null> {
   const prepared = await prepareSystemLaunch();
   const stopped = await stopSystemCoordinator();
-  if (stopped === launchGeneration) await ensurePreparedSystemCoordinator(prepared);
+  return await finishCoordinatorRestart(stopped, prepared);
 }
 
 async function stopSystemCoordinator(): Promise<number> {
@@ -2001,20 +2115,29 @@ export async function discardSystemCoordinator(): Promise<void> {
 export async function restartSystemCoordinatorFresh(): Promise<boolean> {
   const prepared = await prepareSystemLaunch();
   const stopped = await clearSystemCoordinatorSession();
-  if (stopped !== launchGeneration) return false;
+  return (await finishCoordinatorRestart(stopped, prepared)) !== null;
+}
+
+async function finishCoordinatorRestart(stopped: number, prepared: PreparedSystemLaunch): Promise<ReadyCoordinatorLaunch["mode"] | null> {
+  if (stopped !== launchGeneration) return null;
   const launched = await ensurePreparedSystemCoordinator(prepared);
-  if (!launched || launched.generation !== launchGeneration) return false;
+  if (!launched || launched.generation !== launchGeneration) return null;
+  let live: boolean;
   if (launched.codex) {
     const launch = await verifySystemCodexPane(launched.codex, false);
-    return launched.generation === launchGeneration && launch !== null &&
-      readSystemCodexLaunch()?.launchId === launch.launchId && readySystemCodexSession(launch) !== null;
+    live = launch !== null && readSystemCodexLaunch()?.launchId === launch.launchId && readySystemCodexSession(launch) !== null;
+  } else if (launched.provider) {
+    const binding = launched.provider;
+    const pane = await runBoundCoordinatorTmux(binding, [
+      "if-shell", "-F", "-t", binding.paneId, originalCoordinatorPaneCondition(binding, [
+        "#{!=:#{pane_current_command},}", "#{!=:#{pane_current_command},bash}",
+      ]), "display-message -p ib-pane-live",
+    ]);
+    live = pane.code === 0 && pane.text.trim() === "ib-pane-live";
+  } else {
+    live = await tmuxSessionExists();
   }
-  if (!launched.provider) return await tmuxSessionExists() && launched.generation === launchGeneration;
-  const pane = await runBoundCoordinatorTmux(launched.provider, [
-    "display-message", "-p", "-t", launched.provider.paneId, "#{session_name}\t#{pane_id}\t#{pane_dead}",
-  ]);
-  return launched.generation === launchGeneration && pane.code === 0 &&
-    pane.text.trimEnd() === `${IB_COORDINATOR_SESSION}\t${launched.provider.paneId}\t0`;
+  return live && launched.generation === launchGeneration ? launched.mode : null;
 }
 
 /** Slash commands that must tear down and rebuild the system coordinator
@@ -2061,7 +2184,7 @@ export function classifyCoordinatorState(output: string | null): CoordinatorStat
  */
 export async function detectSystemCoordinatorState(): Promise<CoordinatorState> {
   const codex = readSystemCodexLaunch();
-  if (codex) return readySystemCodexSession(codex) ? classifySystemCodexState((await captureVerifiedSystemCodexPane(codex))?.output ?? null) : "stopped";
+  if (codex) return classifySystemCodexState((await captureSystemCodexCoordinator())?.output ?? null);
   if (hasSystemCodexLaunchRecord(itsybitsyHome())) return "stopped";
   // Capture tmux output — only the last 50 lines are inspected (compacting:
   // last 5, rate_limited: last 15), so request just 50 to avoid the default
@@ -2079,9 +2202,7 @@ export async function detectSystemCoordinatorState(): Promise<CoordinatorState> 
 
 function classifySystemCodexState(output: string | null): CoordinatorState {
   if (output === null) return "stopped";
-  const plain = stripAnsi(output);
-  if (isRateLimited(plain)) return "rate_limited";
-  return codexComposerReady(output) || parseCodexState(plain).state !== "unknown" ? "running" : "stopped";
+  return isRateLimited(stripAnsi(output)) ? "rate_limited" : "running";
 }
 
 /**
@@ -2103,10 +2224,11 @@ export async function pollSystemCoordinator(): Promise<CoordinatorState> {
   if (codex) {
     const saved = readySystemCodexSession(codex);
     if (!saved) return "stopped";
-    const output = (await captureVerifiedSystemCodexPane(codex))?.output ?? null;
+    const pane = await captureVerifiedSystemCodexPane(codex);
+    const output = pane?.output ?? null;
     const state = classifySystemCodexState(output);
-    if (output !== null && state === "running" && codexComposerReady(output)) {
-      queueSystemAutoprompt(state, { sessionId: saved.sessionId, remainingPct: parseCodexContextRemaining(output) });
+    if (pane?.acceptsInput && state === "running" && codexComposerReady(pane.output)) {
+      queueSystemAutoprompt(state, { sessionId: saved.sessionId, remainingPct: parseCodexContextRemaining(pane.output) });
     }
     return state;
   }

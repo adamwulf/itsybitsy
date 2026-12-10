@@ -54,6 +54,9 @@ import {
   getActiveSystemCoordinatorModel,
   getActiveSystemCoordinatorSessionId,
   getVerifiedSystemCodexLaunch,
+  captureSystemCodexCoordinator,
+  captureSystemCoordinatorDisplay,
+  sendSystemCodexDraft,
   isSystemCoordinatorDeliveryPaneLive,
   recordSystemCodexSession,
   acknowledgeSystemCodexStartup,
@@ -72,6 +75,8 @@ import { STARTUP_MARKERS } from "./parse-state";
 import { setUserHome, resetUserHome } from "./home";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
 import { autopromptConfigResolverCtx, recordClaudeContextRemaining } from "./autoprompt-core";
+import { waitFor } from "./test-utils";
+import { mockCoordinatorCodexConfig } from "./test-codex-config";
 
 beforeEach(() => {
   autopromptConfigResolverCtx.set(async () => null);
@@ -564,10 +569,11 @@ describe("ensureSystemCoordinator", () => {
         if (cmd.includes("has-session")) code = 1;
         if (cmd.includes("new-session")) {
           expect(cmd[0]).toBe(exe);
-          expect(cmd).toContain("#{pane_id}\t#{socket_path}");
+          expect(cmd).toContain("#{pane_id}\t#{socket_path}\t#{pane_pid}");
           // As from a launcher without a UTF-8 locale: tmux prints the tab as `_` unless -u precedes the command.
           out = "%22" + (cmd.slice(0, cmd.indexOf("new-session")).includes("-u") ? "\t" : "_") + socket;
         }
+        if (cmd.includes("if-shell") && cmd.at(-1)?.startsWith("capture-pane")) out = "Claude Code v1.0.0";
         if (cmd.includes("display-message")) out = "claude";
         if (cmd.includes("@ib-system-coordinator-command")) {
           expect(cmd.slice(0, 3)).toEqual([exe, "-S", socket]);
@@ -1910,6 +1916,7 @@ describe("ensureSystemCoordinator", () => {
 describe("system Codex coordinator lifecycle", () => {
   const firstId = "11111111-1111-1111-1111-111111111111";
   const readyPane = "╭─ OpenAI Codex (v0.174.0) ─╮\n\n›\n\n  gpt-5.4 high · Context 25% left\n";
+  const framed = (draft: string) => `\x1b[200~${draft}\x1b[201~\r`;
   let account: string;
   let home: string;
   let oldPath: string | undefined;
@@ -1927,8 +1934,12 @@ describe("system Codex coordinator lifecycle", () => {
   let nativePid: number;
   let extraNative: boolean;
   let pin: string;
-  let probeDraft: boolean;
-  let probeSettled: boolean;
+  let panePid: number;
+  let originalPane: string;
+  let paneInMode: boolean;
+  let receipt: string;
+  let loseSubmitReply: boolean;
+  let onStage: (() => void) | null;
   let buffers: Map<string, string>;
   let inputAction: ((cmd: string[]) => boolean) | null;
   let calls: string[][];
@@ -1945,9 +1956,7 @@ describe("system Codex coordinator lifecycle", () => {
     await Bun.write(join(home, "agent-types", "_all.md"), "---\nname: _all\nspawnable: false\n---\n");
     setUserHome(account);
     setCoordinatorHome(home);
-    setCoordinatorSleepFn(async ms => {
-      if (probeDraft && ms === 250) probeSettled = true;
-    });
+    setCoordinatorSleepFn(async () => {});
     setWatchLogPath(join(home, "watch.log"));
     oldPath = process.env.PATH;
     for (const name of ["codex", "ib", "tmux"]) {
@@ -1970,8 +1979,12 @@ describe("system Codex coordinator lifecycle", () => {
     nativePid = 102;
     extraNative = false;
     pin = "";
-    probeDraft = false;
-    probeSettled = false;
+    receipt = "";
+    panePid = 101;
+    originalPane = "%22";
+    paneInMode = false;
+    loseSubmitReply = false;
+    onStage = null;
     buffers = new Map();
     inputAction = null;
     startedAt = 1_770_000_000;
@@ -1999,6 +2012,7 @@ describe("system Codex coordinator lifecycle", () => {
       let stdout = "";
       let code = 0;
       if (cmd[1] === "--version") stdout = cliVersion;
+      else if (cmd.includes("app-server")) return mockCoordinatorCodexConfig(cmd, opts?.cwd ?? home);
       else if (cmd[1] === "hooks") {
         expect(opts?.cwd).toBe(home);
         expect(cmd.slice(3)).toEqual(["@system", "--dry-run"]);
@@ -2006,21 +2020,23 @@ describe("system Codex coordinator lifecycle", () => {
         if (preflightFailure === "legacy-output") stdout = '{"hookSpecificOutput":{"permissionDecision":"deny"}}';
       } else if (cmd.includes("has-session")) code = hasSession ? 0 : 1;
       else if (cmd.includes("new-session")) {
-        stdout = "%22\t/test/socket";
+        stdout = `${originalPane}\t/test/socket`;
         hasSession = true;
-        pin = "";
-        probeDraft = probeSettled = false;
+        pin = receipt = "";
       } else if (cmd.includes("kill-pane") || cmd.includes("kill-session")) {
         screenCommand = "bash";
         hasSession = false;
       } else if (cmd.includes("load-buffer")) {
         expect(cmd.slice(0, 4)).toEqual([join(account, "tmux"), "-S", "/test/socket", "-u"]);
         expect(opts?.stdin).toBe("pipe");
-        expect(cmd.at(-1)).toBe("-");
+        expect(cmd.slice(-5)).toEqual([";", "list-commands", "-F", "#{command_list_usage}", "paste-buffer"]);
         return {
-          stdout: emptyStream(), stderr: emptyStream(), exited: Promise.resolve(0),
+          stdout: mockStream("[-dprS] [-s separator] [-b buffer-name] [-t target-pane]\n"), stderr: emptyStream(), exited: Promise.resolve(0),
           stdin: {
-            write: body => buffers.set(cmd[cmd.indexOf("-b") + 1]!, body),
+            write: body => {
+              buffers.set(cmd[cmd.indexOf("-b") + 1]!, body);
+              onStage?.();
+            },
             end: () => {},
           },
         };
@@ -2028,18 +2044,20 @@ describe("system Codex coordinator lifecycle", () => {
         buffers.delete(cmd[cmd.indexOf("-b") + 1]!);
       } else if (cmd.includes("if-shell")) {
         const body = cmd.at(-1)!;
-        const buffer = /paste-buffer -d -p -r -b (\S+)/.exec(body)?.[1];
-        if (body.startsWith("set-option")) {
+        const buffer = /paste-buffer -drS -b (\S+)/.exec(body)?.[1];
+        const matches = hasSession && cmd[7] === originalPane && cmd[8]?.includes(`#{==:#{pane_pid},${panePid}}`) &&
+          cmd[8]?.includes(`#{==:#{@ib-system-codex-launch},${launchNonce}}`);
+        if (!matches) {
+          // A respawn can keep the same pane ID and pane options. The original
+          // shell PID still has to match before capture or input can execute.
+        } else if (body.includes("capture-pane")) {
+          stdout = `ib-pane:${receipt}:${Number(paneInMode)}:0\n${output}`;
+        } else if (body.startsWith("set-option")) {
           pin ||= /@ib-system-codex-native (\d+:\d+)/.exec(body)![1]!;
-          stdout = `ib-coordinator\t%22\t0\t101\t${screenCommand}\t${launchNonce}\t${pin}`;
-        } else if (inputAction) {
-          stdout = inputAction(cmd) ? "ib-input-sent" : "";
-        } else {
+          stdout = `ib-coordinator\t${originalPane}\t0\t${panePid}\t${screenCommand}\t${launchNonce}\t${pin}`;
+        } else if ((inputAction?.(cmd) ?? true) && !paneInMode && matches && cmd[8]?.includes(`#{==:#{pane_pid},${panePid}}`)) {
           const pane = JSON.parse(readFileSync(join(home, "coordinator-codex-launch.json"), "utf8")) as SystemCodexPane;
-          if (buffer && buffers.get(buffer) === systemCodexStartupPrompt(pane.launchId)) probeDraft = true;
-          if (probeDraft && body.includes(" Enter ")) {
-            expect(probeSettled).toBe(true);
-            probeDraft = false;
+          if (buffer && buffers.get(buffer) === framed(systemCodexStartupPrompt(pane.launchId))) {
             if (liveHooks) {
               const launch = { ...pane, nativePid: launcherCommand === "node" ? nativePid : 101, nativeStartedAt: startedAt };
               const id = launch.resumeId ?? crypto.randomUUID();
@@ -2047,20 +2065,22 @@ describe("system Codex coordinator lifecycle", () => {
               expect(acknowledgeSystemCodexStartup(launch, id)).toBe(true);
             }
           }
-          stdout = "ib-input-sent";
+          if (buffer) buffers.delete(buffer);
+          receipt = /@ib-system-codex-submitted ([a-f0-9]+)/.exec(body)?.[1] ?? receipt;
+          if (loseSubmitReply) code = 1;
+          else stdout = "ib-input-sent";
         }
-        if (buffer && stdout === "ib-input-sent") buffers.delete(buffer);
-      } else if (cmd.includes("send-keys") && cmd.some(arg => arg.startsWith("exec /usr/bin/env"))) {
+      } else if (cmd.includes("send-keys") && cmd.some(arg => arg.includes("exec /usr/bin/env"))) {
         screenCommand = launcherCommand;
         if (resumeFails) output = cmd.at(-2)?.includes("'resume'") ? "cannot find saved session" : readyPane;
       } else if (cmd.includes("@ib-system-codex-launch") && cmd.includes("set-option")) {
         launchNonce = cmd[cmd.indexOf("@ib-system-codex-launch") + 1]!;
-        stdout = "101";
+        stdout = String(panePid);
       } else if (cmd.includes("display-message")) {
         const target = cmd[cmd.indexOf("-t") + 1];
-        const pane = target === "%22" ? target : selectedPane;
+        const pane = target === originalPane ? target : selectedPane;
         stdout = cmd.at(-1)?.includes("pane_dead")
-          ? `ib-coordinator\t${pane}\t0\t101\t${screenCommand}\t${launchNonce}\t${pin}`
+          ? `ib-coordinator\t${pane}\t0\t${panePid}\t${screenCommand}\t${launchNonce}\t${pin}`
           : screenCommand;
       } else if (cmd.includes("capture-pane")) stdout = output;
       return { stdout: mockStream(stdout), stderr: emptyStream(), exited: Promise.resolve(code) };
@@ -2092,16 +2112,24 @@ describe("system Codex coordinator lifecycle", () => {
     expect(calls.filter(cmd => cmd[1] === "hooks")).toHaveLength(4);
     expect(calls.findIndex(cmd => cmd[1] === "hooks")).toBeLessThan(calls.findIndex(cmd => cmd.includes("new-session")));
     const launchKeys = calls.find(cmd => cmd.includes("send-keys"))?.at(-2);
-    expect(launchKeys).toStartWith("exec /usr/bin/env");
+    expect(launchKeys).toContain("exec /usr/bin/env");
+    expect(launchKeys).toContain(`HOME='${account}'`);
+    expect(launchKeys).toContain("'--no-daemon'");
+    expect(launchKeys).toContain('"model-with-reasoning","current-dir","context-remaining"');
+    expect(launchKeys).not.toContain("--dangerously-bypass-hook-trust");
     expect(launchKeys).toContain(`${SYSTEM_CODEX_LAUNCH_ENV}='${launchNonce}'`);
     expect(launchKeys).toContain("hooks.PreToolUse");
     expect(launchKeys).toContain("features.multi_agent=false");
     expect(launchKeys).not.toContain("--remote-control");
     expect(launchKeys).not.toContain("--channels");
     if (cli === "lmstudio") {
-      expect(launchKeys).toContain("'local/model'");
+      expect(launchKeys).toContain("'--model=local/model'");
+      expect(launchKeys).toStartWith('NO_PROXY="${NO_PROXY:-${no_proxy:-}}";');
+      expect(launchKeys).toContain("export NO_PROXY no_proxy; exec");
       expect(launchKeys).toContain("model_context_window=4096");
       expect(launchKeys).toContain("itsybitsy_lmstudio");
+    } else {
+      expect(launchKeys).toContain("-u OPENAI_BASE_URL");
     }
     expect(await getActiveSystemCoordinatorSessionId()).not.toBeNull();
     expect((await getVerifiedSystemCodexLaunch())?.nativePid).toBe(launcher === "node" ? nativePid : 101);
@@ -2168,7 +2196,27 @@ describe("system Codex coordinator lifecycle", () => {
     expect(pin).toBe(`102:${startedAt}`);
   });
 
-  test.each(["focus", "pane", "native", "paste failure"])("uses only the bound pane during delivery with %s", async change => {
+  test("adopts and captures the original LM Studio pane while busy without a banner", async () => {
+    await select("lmstudio:local/model");
+    await ensureSystemCoordinator();
+    const { launchId } = (await getVerifiedSystemCodexLaunch())!;
+    // A long conversation has pushed the startup banner beyond the capture.
+    output = `${"• Response line\n".repeat(60)}›\n  local/model high · Context 23% left\n  esc twice to interrupt\n`;
+    selectedPane = "%23";
+    await ensureSystemCoordinator();
+    expect(getLastCoordinatorSpawnMode()).toBe("existing");
+    expect(await detectSystemCoordinatorState()).toBe("running");
+    expect(await shouldDeferSystemCoordinatorDelivery()).toBe(true);
+    expect(await captureSystemCodexCoordinator()).toEqual({ output, cli: "lmstudio", launchId });
+    expect(await captureSystemCoordinatorDisplay(IB_COORDINATOR_SESSION, "beginning")).toBe(output);
+    expect(calls.some(cmd => cmd.at(-1)?.includes("capture-pane -t %22 -p -e -J -S - -E -"))).toBe(true);
+    panePid = 105; // respawn-pane keeps the old pane ID and options
+    expect(await captureSystemCodexCoordinator()).toBeNull();
+    expect(await captureSystemCoordinatorDisplay(IB_COORDINATOR_SESSION, 200)).toBeNull();
+    expect(await detectSystemCoordinatorState()).toBe("stopped");
+  });
+
+  test.each(["focus", "pane", "native", "copy mode", "human draft", "lost reply"])("uses one guarded input operation with %s", async change => {
     const { drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } = await import("./ib-commands");
     const { buildSystemCoordinatorAgent } = await import("./index");
     const { enqueueOutbox, outboxLockPath, readOutbox } = await import("./outbox");
@@ -2184,7 +2232,10 @@ describe("system Codex coordinator lifecycle", () => {
     expect(calls.at(-1)?.slice(0, 8)).toEqual([join(account, "tmux"), "-S", "/test/socket", "-u", "display-message", "-p", "-t", "%22"]);
     selectedPane = "%22";
     const message = `${"x".repeat(499)}🌲\nDon't expand $HOME or #{pane_id}. This is a backslash: \\;`;
-    const queued = await enqueueOutbox(home, { message, fromAgent: "", raw: true });
+    const queued = await enqueueOutbox(home, { message: `${message}\x1b\x03`, fromAgent: "", raw: true });
+    if (change === "native") onStage = () => { nativePid = 103; };
+    if (change === "human draft") onStage = () => { output = readyPane.replace("›", "› human draft"); };
+    loseSubmitReply = change === "lost reply";
     const writes: string[] = [];
     inputAction = cmd => {
       expect(existsSync(outboxLockPath(home))).toBe(true);
@@ -2196,33 +2247,37 @@ describe("system Codex coordinator lifecycle", () => {
       const body = cmd.at(-1)!;
       expect(body).not.toContain("Don't expand");
       expect(body).toEndWith("display-message -p -t %22 ib-input-sent");
-      if (body.startsWith("send-keys")) {
-        expect(body).toStartWith("send-keys -t %22 Enter ");
-        if (change === "pane") return false;
-      }
-      if (body.startsWith("paste-buffer")) {
-        const buffer = /paste-buffer -d -p -r -b (\S+) -t %22 /.exec(body)![1]!;
-        expect(buffers.get(buffer)).toBe(message);
-        if (change === "paste failure") return false;
-      }
+      const buffer = /^paste-buffer -drS -b (\S+) -t %22 ; set-option/.exec(body)![1]!;
+      expect(buffers.get(buffer)).toBe(framed(message));
+      if (change === "pane") panePid = 105;
+      if (change === "copy mode" && writes.length === 0) paneInMode = true;
       writes.push(body);
-      if (writes.length === 1) {
-        selectedPane = "%23";
-        if (change === "native") nativePid = 103;
-      }
+      selectedPane = "%23";
       return true;
     };
     setSendSpawnRunner(() => { throw new Error("Codex delivery must use the recorded tmux client"); });
     try {
       const result = await drainOutbox(buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION, home), home);
-      expect(result.ok).toBe(change === "focus");
-      if (change === "focus") {
+      const delivered = change === "focus" || change === "lost reply";
+      expect(result.ok).toBe(delivered);
+      expect(writes).toHaveLength(change === "native" || change === "human draft" ? 0 : 1);
+      expect(await readOutbox(home)).toEqual(delivered ? [] : [queued]);
+      if (!delivered) expect(receipt).not.toBe(Bun.SHA256.hash(queued.id, "hex"));
+      if (change === "copy mode") {
+        expect(paneInMode).toBe(true);
+        expect(output).toBe(readyPane);
+        paneInMode = false;
+        expect((await drainOutbox(buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION, home), home)).ok).toBe(true);
         expect(writes).toHaveLength(2);
-        expect(writes[1]).toContain(" Enter ");
         expect(await readOutbox(home)).toEqual([]);
-      } else {
-        expect(writes).toHaveLength(change === "paste failure" ? 0 : 1);
-        expect(await readOutbox(home)).toEqual([queued]);
+      }
+      if (delivered) {
+        // Emulate a drain interrupted before its queue rewrite. The receipt
+        // protects this exact ID even while the pane is busy.
+        output = "Working (5s • esc to interrupt)\n";
+        const launch = (await getVerifiedSystemCodexLaunch())!;
+        expect(await sendSystemCodexDraft(launch, message, queued.id)).toBeNull();
+        expect(writes).toHaveLength(1);
       }
       expect(buffers.size).toBe(0);
     } finally {
@@ -2230,14 +2285,90 @@ describe("system Codex coordinator lifecycle", () => {
     }
   });
 
-  test("a fresh Codex restart reports failure if shutdown supersedes its startup check", async () => {
+  test.each([false, true])("a Codex restart (fresh=%s) reports failure if shutdown supersedes its launch", async fresh => {
     await select("codex:gpt-5.4");
     await ensureSystemCoordinator();
     setCoordinatorSleepFn(async ms => {
-      if (ms === 250) await discardSystemCoordinator();
+      if (ms === 500) await discardSystemCoordinator();
     });
-    expect(await restartSystemCoordinatorFresh()).toBe(false);
+    if (fresh) expect(await restartSystemCoordinatorFresh()).toBe(false);
+    else expect(await restartSystemCoordinator()).toBeNull();
     expect(await getVerifiedSystemCodexLaunch()).toBeNull();
+  });
+
+  const realTmux = Bun.which("tmux");
+  test.skipIf(!realTmux)("a real tmux copy-mode race delivers no bytes and its retry delivers one bracketed draft and Enter", async () => {
+    const socket = join(account, "socket");
+    const received = join(account, "input");
+    const reader = join(account, "reader.ts");
+    await Bun.write(reader, `
+      const stty = Bun.spawnSync(["/bin/stty", "raw", "-echo"], { stdin: "inherit" });
+      if (stty.exitCode !== 0) process.exit(stty.exitCode);
+      process.stdout.write(${JSON.stringify("\x1b[?2004h" + readyPane.replaceAll("\n", "\r\n"))});
+      const bytes: Buffer[] = [];
+      for await (const chunk of Bun.stdin.stream()) {
+        bytes.push(Buffer.from(chunk));
+        await Bun.write(${JSON.stringify(received)}, Buffer.concat(bytes));
+      }
+    `);
+    const tmux = (...args: string[]) => {
+      const result = Bun.spawnSync([realTmux!, "-f", "/dev/null", "-S", socket, "-u", ...args]);
+      if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+      return result.stdout.toString().trimEnd();
+    };
+    try {
+      const [paneId, pid] = tmux("new-session", "-dP", "-F", "#{pane_id}\t#{pane_pid}", "-s", IB_COORDINATOR_SESSION,
+        process.execPath, reader).split("\t");
+      const launchId = crypto.randomUUID();
+      const launch = {
+        executable: realTmux!, socket, paneId: paneId!, panePid: Number(pid), startedAt, launchId,
+        model: "lmstudio:local/model", ibBinaryPath: join(account, "ib"),
+      } satisfies SystemCodexPane;
+      await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify(launch));
+      tmux("set-option", "-p", "-t", launch.paneId, "@ib-system-codex-launch", launchId);
+      const [day, month, dateOfMonth, year, time] = new Date(startedAt * 1000).toString().split(" ");
+      const processPrefix = `${pid}  1 ${day} ${month} ${dateOfMonth} ${time} ${year} `;
+      systemCodexProcessTableCtx.set(async () => `${"PID PPID STARTED".padEnd(processPrefix.length)}KERNEL COMMAND\n${processPrefix}codex  /fixture/codex`);
+      systemCodexNonceCtx.set((nativePid, nonce) => nativePid === launch.panePid && nonce === launchId);
+      let enterCopyMode = false;
+      coordinatorSpawnCtx.set((cmd, opts) => {
+        if (enterCopyMode && cmd.at(-1)?.startsWith("paste-buffer")) {
+          enterCopyMode = false;
+          tmux("copy-mode", "-t", launch.paneId);
+        }
+        const proc = Bun.spawn(cmd, { stdin: opts?.stdin === "pipe" ? "pipe" : "ignore", stdout: "pipe", stderr: "pipe" });
+        return { stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, stdin: proc.stdin ?? undefined, kill: () => proc.kill("SIGKILL") };
+      });
+      await waitFor(() => tmux("capture-pane", "-p", "-t", launch.paneId).includes("Context 25% left"));
+      const verified = (await getVerifiedSystemCodexLaunch())!;
+      expect(verified).not.toBeNull();
+      expect(recordSystemCodexSession(verified, firstId)).toBe(true);
+      expect(acknowledgeSystemCodexStartup(verified, firstId)).toBe(true);
+      tmux("split-window", "-h", "-t", launch.paneId, "sleep", "30");
+      expect((await captureSystemCodexCoordinator())?.output).toContain("Context 25% left");
+
+      const text = "One 🌲\nTwo";
+      const queueId = crypto.randomUUID();
+      enterCopyMode = true;
+      expect(await sendSystemCodexDraft(verified, text, queueId)).not.toBeNull();
+      expect(tmux("display-message", "-p", "-t", launch.paneId, "#{pane_in_mode}")).toBe("1");
+      expect(existsSync(received)).toBe(false);
+      tmux("send-keys", "-t", launch.paneId, "-X", "cancel");
+      tmux("set-hook", "-g", "after-paste-buffer", `copy-mode -t ${launch.paneId}`);
+      expect(await sendSystemCodexDraft(verified, text, queueId)).toBeNull();
+      expect(tmux("display-message", "-p", "-t", launch.paneId, "#{pane_in_mode}")).toBe("1");
+      expect(await sendSystemCodexDraft(verified, text, queueId)).toBeNull();
+      const expected = framed(text);
+      await waitFor(async () => (await Bun.file(received).exists()) && (await Bun.file(received).text()).length >= expected.length);
+      expect(await Bun.file(received).text()).toBe(expected);
+
+      tmux("respawn-pane", "-k", "-t", launch.paneId, "sleep", "30");
+      expect(tmux("display-message", "-p", "-t", launch.paneId, "#{pane_id}")).toBe(launch.paneId);
+      expect(await captureSystemCodexCoordinator()).toBeNull();
+      expect(await sendSystemCodexDraft(verified, "do not type into the replacement", crypto.randomUUID())).not.toBeNull();
+    } finally {
+      if (existsSync(socket)) tmux("kill-server");
+    }
   });
 
   test("keeps the existing pane when preflight fails and removes an unready launch", async () => {
@@ -2262,6 +2393,14 @@ describe("system Codex coordinator lifecycle", () => {
     await expect(ensureSystemCoordinator()).rejects.toThrow("support for its inline hooks");
     expect(calls.filter(cmd => cmd.includes("kill-pane"))).toHaveLength(2);
     expect(await shouldDeferSystemCoordinatorDelivery()).toBe(true);
+  });
+
+  test("refuses an unexpected folder trust menu without sending input to it", async () => {
+    await select("codex:gpt-5.4");
+    output = "Do you trust this folder?\n› 1. Trust and continue\n  2. Back to Agent Command Center\nenter continue · esc back\n";
+    await expect(ensureSystemCoordinator()).rejects.toThrow("unexpected folder trust prompt");
+    expect(calls.some(cmd => cmd.includes("load-buffer"))).toBe(false);
+    expect(calls.some(cmd => cmd.includes("kill-pane") && cmd.includes("%22"))).toBe(true);
   });
 
   test("replaces a failed saved-session resume with a fresh Codex pane", async () => {
@@ -2385,13 +2524,13 @@ describe("system Codex coordinator lifecycle", () => {
       expect(replies).toEqual(["Coordinator context remaining: 25%."]);
       const writes: string[] = [];
       inputAction = cmd => {
-        const pasteBuffer = /paste-buffer -d -p -r -b (\S+)/.exec(cmd.at(-1)!)?.[1];
+        const pasteBuffer = /paste-buffer -drS -b (\S+)/.exec(cmd.at(-1)!)?.[1];
         if (pasteBuffer) writes.push(String(buffers.get(pasteBuffer)));
         return true;
       };
       const agent = { ...buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION), repoPath: account };
       expect((await drainOutbox(agent, home)).ok).toBe(true);
-      expect(writes).toEqual([queued[0]!.message]);
+      expect(writes).toEqual([framed(queued[0]!.message)]);
       expect(await readOutbox(home)).toEqual([]);
     } finally {
       sendCtx.reset();

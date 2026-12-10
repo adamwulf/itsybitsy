@@ -113,7 +113,7 @@ import {
   IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId,
   getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt,
   getActiveSystemCoordinatorModel, getActiveSystemCoordinatorSessionId, isSystemCoordinatorDeliveryPaneLive, systemCoordinatorDeliveryTarget,
-  pasteSystemCodexDraft, submitSystemCodexDraft, hasSystemCodexLaunchRecord, type SystemCodexLaunch,
+  sendSystemCodexDraft, hasSystemCodexLaunchRecord, type SystemCoordinatorDeliveryTarget,
 } from "./coordinator";
 import { loadAgentType, agentTypeExists, metaCanSpawnChildren } from "./agent-types";
 import type { AgentType } from "./agent-types";
@@ -4587,7 +4587,7 @@ export interface PeerEnqueueOptions {
  * Returns an IbCommandResult so callers can propagate failures. On failure the
  * message is NOT removed from the outbox (no message loss).
  */
-export async function deliverMessage(agent: Agent, queued: OutboxMessage, systemTarget?: "claude" | SystemCodexLaunch): Promise<IbCommandResult> {
+export async function deliverMessage(agent: Agent, queued: OutboxMessage, systemTarget?: SystemCoordinatorDeliveryTarget): Promise<IbCommandResult> {
   const system = agent.id === IB_COORDINATOR_SESSION && agent.meta.tmux_session === IB_COORDINATOR_SESSION;
   if (system && !systemTarget) {
     return { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator delivery requires an outbox lock and a ready pane" };
@@ -4689,12 +4689,6 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
     }
   }
 
-  // Calculate delay: 0.1 + (len / 100) * 0.5, clamped [0.2, 3.0]
-  const msgLen = fullMessage.length;
-  let delay = 0.1 + (msgLen / 100) * 0.5;
-  if (delay < 0.2) delay = 0.2;
-  if (delay > 3.0) delay = 3.0;
-
   const sendKeys = async (literal?: string): Promise<IbCommandResult | null> => {
     if (system && hasSystemCodexLaunchRecord(getCoordinatorHome())) {
       return { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator backend changed during delivery" };
@@ -4710,8 +4704,8 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
     return exitCode === 0 ? null : { ok: false, exitCode, stdout: "", stderr: error.trim() || "Could not send input to tmux" };
   };
   if (codex) {
-    if (fullMessage) {
-      const error = await pasteSystemCodexDraft(codex, fullMessage);
+    if (!codex.submitted) {
+      const error = await sendSystemCodexDraft(codex, fullMessage, queued.id);
       if (error !== null) return { ok: false, exitCode: 1, stdout: "", stderr: error };
     }
   } else {
@@ -4727,17 +4721,9 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
       if (chunkError) return chunkError;
       if (end < fullMessage.length && interChunkSleepMs > 0) await Bun.sleep(interChunkSleepMs);
     }
-  }
-
-  // Sleep for calculated delay (skippable in tests)
-  const actualDelayMs = sendDelayOverrideMs !== null ? sendDelayOverrideMs : delay * 1000;
-  if (actualDelayMs > 0) await Bun.sleep(actualDelayMs);
-
-  // Send Enter
-  if (codex) {
-    const error = await submitSystemCodexDraft(codex);
-    if (error !== null) return { ok: false, exitCode: 1, stdout: "", stderr: error };
-  } else {
+    const delay = Math.min(3.0, Math.max(0.2, 0.1 + (fullMessage.length / 100) * 0.5));
+    const actualDelayMs = sendDelayOverrideMs ?? delay * 1000;
+    if (actualDelayMs > 0) await Bun.sleep(actualDelayMs);
     const enterError = await sendKeys();
     if (enterError) return enterError;
   }
@@ -4838,7 +4824,7 @@ export async function drainOutbox(
 
         // Recheck under the delivery lock before each message. Submitting the
         // previous message can change a Codex composer from idle to busy.
-        const systemTarget = isSystemCoordinator ? await systemCoordinatorDeliveryTargetCtx.fn() : undefined;
+        const systemTarget = isSystemCoordinator ? await systemCoordinatorDeliveryTargetCtx.fn(queued.id) : undefined;
         if (systemTarget === null) {
           if (opts?.inlineNotice) return inlineResult ?? { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator is not ready for the watchdog notice" };
           return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
@@ -4849,9 +4835,10 @@ export async function drainOutbox(
           continue;
         }
 
+        const submitted = typeof systemTarget === "object" && systemTarget.submitted;
         // Keep an accepted notice durable if the child or its manager hit
         // quota while queued. Later ordinary messages can still proceed.
-        if (queued.watchdogNotice && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL
+        if (!submitted && queued.watchdogNotice && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL
             && await noticeHasQuota(agent, queued.watchdogNotice)) {
           deferred.add(queued.id);
           // An inline producer is still waiting for acceptance of its own
@@ -4860,7 +4847,7 @@ export async function drainOutbox(
           continue;
         }
         let toDeliver = queued;
-        if (queued.autoprompt && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL) {
+        if (!submitted && queued.autoprompt && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL) {
           const decision = await checkAutopromptDelivery(agent, dir, queued.autoprompt, typeof systemTarget === "object" ? systemTarget.output : undefined);
           if (decision.action === "discard") {
             await rewriteOutboxRemoving(dir, new Set([queued.id]));

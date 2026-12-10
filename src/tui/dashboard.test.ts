@@ -7004,6 +7004,7 @@ describe("coordinator lifecycle (Phase 47f)", () => {
       // issued through the injected mock, so nothing reached real tmux.
       const issued = coordCommands.map((c) => c.join(" "));
       expect(issued.some((c) => c.includes("kill-session"))).toBe(true);
+      expect(dashboard.notice).toBe("System coordinator restart did not reach readiness");
     } finally {
       coordinatorSpawnCtx.reset();
     }
@@ -8948,6 +8949,8 @@ describe("C watches the opened session's attach state while its row stays select
 
 describe("capture edge jumps", () => {
   test.each(["agent", "system coordinator", "repo coordinator"] as const)("jumps the visible %s capture and resumes live follow", async target => {
+    const coordinatorHome = target === "system coordinator" ? await mkdtemp(join(tmpdir(), "ib-capture-coordinator-")) : null;
+    if (coordinatorHome) setCoordinatorHome(coordinatorHome);
     const history = Array.from({ length: 450 }, (_, i) => `capture row ${String(i + 1).padStart(3, "0")}`).join("\n");
     const commands: string[][] = [];
     const releaseHistory = Promise.withResolvers<number>();
@@ -9027,6 +9030,10 @@ describe("capture edge jumps", () => {
       dashboard.stopPolling();
       tmuxPollerSpawnCtx.reset();
       Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+      if (coordinatorHome) {
+        resetCoordinatorHome();
+        await rm(coordinatorHome, { recursive: true, force: true });
+      }
     }
   });
 

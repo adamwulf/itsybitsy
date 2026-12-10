@@ -26,7 +26,7 @@ import {
 import { INVALID_PERMISSION_ENTRY, type PermissionChangeResult } from "../agent-permissions";
 import { repoNameFromFolder, sanitizeAgentNameInput } from "../validation";
 import type { NewAgentOptions, IbCommandResult } from "../ib-commands";
-import { killTmuxSession, sendTmuxEscape } from "../tmux-poller";
+import { killTmuxSession } from "../tmux-poller";
 import { openInGhostty, openPathInGhostty } from "../ghostty";
 import { buildFolderItems } from "./folder-browser";
 import { truncatePeerField } from "./peer-repos";
@@ -68,7 +68,7 @@ import { RESET, BOLD, DIM, RED } from "./colors";
 import { clampLeftWidthAbsolute } from "./widths";
 import type { RepoHealthReport } from "../health-check";
 import { getResolvableWarnings, resolveHealthWarnings } from "../health-check";
-import { IB_COORDINATOR_SESSION, sanitizeTmuxInput, restartSystemCoordinator, restartSystemCoordinatorFresh, isCoordinatorRestartCommand, checkCoordinatorExists, getLastCoordinatorSpawnMode, discardSystemCoordinator } from "../coordinator";
+import { IB_COORDINATOR_SESSION, sanitizeTmuxInput, restartSystemCoordinator, restartSystemCoordinatorFresh, isCoordinatorRestartCommand, checkCoordinatorExists, discardSystemCoordinator, sendSystemCoordinatorEscape } from "../coordinator";
 import { isValidRepoName, isValidToolList } from "../validation";
 import { listTeams, getTeam } from "../teams";
 import type { Team } from "../teams";
@@ -416,30 +416,22 @@ export function handleKillSystemCoordinator(ctx: ActionCtx) {
 
 /**
  * Restart the system coordinator: kill the tmux session and respawn. The
- * respawn resumes the newest non-cleared transcript when one is available;
- * otherwise it falls back to a fresh launch (with the system prompt paste).
+ * respawn resumes a saved conversation when available and can fall back to
+ * a fresh launch.
  *
  * Single source of truth for the `R`-on-coordinator flow — both the dashboard
  * key handler and `handleResume`'s system-coordinator branch delegate here so
  * the notice text and tmux pane reset stay in sync.
  */
 export function handleRestartSystemCoordinator(ctx: ActionCtx) {
-  // DELIBERATE: this path has NO double-press guard. The old in-memory
-  // `resumingAgentIds` set was removed with the rest of the in-memory guards,
-  // and the durable op-guard (acquireAgentOperation) can't replace it here —
-  // the system coordinator has no agent dir / meta.transient.json to mark. We
-  // accept the gap rather than reintroduce an in-memory set for this one path,
-  // because restartSystemCoordinator() is an idempotent kill+relaunch: a rapid
-  // double-press (rare) simply re-runs it, with no partial/duplicate-spawn
-  // hazard. (Contrast the per-repo coordinator SPAWN path, which DID need the
-  // narrow `coordinatorSpawnsInFlight` guard because two presses there race to
-  // newAgent() into the same deterministic dir.) The immediate notice gives
-  // feedback.
   ctx.setNotice("Restarting system coordinator…", "info");
   ctx.executeAndRefresh(async () => {
-    await restartSystemCoordinator();
+    const mode = await restartSystemCoordinator();
+    if (mode === null) {
+      ctx.setNotice("System coordinator restart did not reach readiness", "error");
+      return;
+    }
     ctx.coordinatorPane.resetForAgent();
-    const mode = getLastCoordinatorSpawnMode();
     ctx.setNotice(
       mode === "resumed"
         ? "System coordinator resumed"
@@ -1644,7 +1636,7 @@ function handleSendToCoordinator(ctx: ActionCtx) {
     onSendEsc: () => {
       ctx.closeDialog();
       ctx.executeAndRefresh(async () => {
-        const ok = await sendTmuxEscape(IB_COORDINATOR_SESSION);
+        const ok = await sendSystemCoordinatorEscape();
         if (ok) ctx.setNotice("Sent Esc to coordinator", "info");
         else ctx.setNotice("Failed to send Esc to coordinator", "error");
       });

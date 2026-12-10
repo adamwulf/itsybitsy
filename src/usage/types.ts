@@ -50,10 +50,13 @@ export interface UsageEvent extends Tokens {
   timeUncertain?: boolean;
   baseline?: boolean;
   provider?: string | null;
+  providerVerified?: boolean;
   ownerUncertain?: boolean;
   originSessionId?: string | null;
   claudeResponse?: boolean;
   codexRequest?: boolean;
+  turnId?: string | null;
+  forkUnverified?: boolean;
   counterRange?: { segment: string; end: Partial<Record<keyof Tokens, number>> };
   counters: Record<string, number>;
 }

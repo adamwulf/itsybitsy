@@ -18,6 +18,7 @@ export interface ParserState {
   knownRequestIds: string[];
   firstTime?: string;
   provider: string | null;
+  providerVerified?: boolean;
   segment: string;
   inheritedBalance?: boolean;
 }
@@ -130,6 +131,9 @@ function codexEvent(
     output: raw.output_tokens ?? null, cacheRead: raw.cached_input_tokens ?? null,
     cacheWrite: raw.cache_write_input_tokens ?? null, reasoning: raw.reasoning_output_tokens ?? null, counters,
     provider: uncertain ? UNKNOWN : state.provider ?? UNKNOWN,
+    providerVerified: state.providerVerified,
+    turnId: state.turn,
+    forkUnverified: state.session.forkedFrom ? !state.inheritedBalance : undefined,
     counterRange: Object.keys(end).length ? { segment: state.segment, end } : undefined,
   };
 }
@@ -188,8 +192,15 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
     return [];
   }
   if (record.type === "event_msg" && payload.type === "thread_settings_applied") {
+    const owner = asString(payload.thread_id);
+    if (owner && owner !== state.session.id) return [];
+    if (owner && state.session.forkedFrom) state.inheritedBalance = true;
     const settings = asObject(payload.thread_settings);
-    state.provider = asString(settings?.model_provider_id) ?? state.provider;
+    const provider = asString(settings?.model_provider_id);
+    if (provider) {
+      state.provider = provider;
+      state.providerVerified = true;
+    }
     if (asString(settings?.model)) state.model = noteModel(state, settings?.model);
     return [];
   }
@@ -204,7 +215,9 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
     }
     const checkpoint = counts(payload.thread_token_usage, CODEX_FIELDS);
     const model = asString(payload.model) ? noteModel(state, payload.model) : state.model;
-    return [{ ...codexEvent(state, `response:${request}`, time, model, usage, checkpoint, {}), codexRequest: true }];
+    const event = codexEvent(state, `response:${request}`, time, model, usage, checkpoint, {});
+    if (event.counterRange) event.counterRange.segment = "owned-responses";
+    return [{ ...event, codexRequest: true, forkUnverified: false }];
   }
   if (record.type !== "event_msg" || payload.type !== "token_count") return [];
   const info = asObject(payload.info);
@@ -235,11 +248,15 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
     }
     return [codexEvent(state, eventId, time, model, last, total, last)];
   }
-  if (previous && Object.entries(total).every(([field, value]) => previous[field] === value)) return [];
+  const previouslyIdentified = !!recordedRequest && state.knownRequestIds.includes(eventId);
+  const omittedLast = !!recordedRequest && !previouslyIdentified &&
+    CODEX_SPLIT_FIELDS.some(field => total[field] === undefined && last[field] !== undefined);
+  if (!omittedLast && previous && CODEX_SPLIT_FIELDS.every(field =>
+    total[field] === undefined || previous[field] === total[field])) return [];
   // Codex updates the UI's total_tokens directly for compaction and full
   // context windows. Such estimates have no provider input or output split.
   if (total.total_tokens && CODEX_SPLIT_FIELDS.every(field => !total[field]) && !anyPositive(last)) return [];
-  const reset = previous && CODEX_FIELDS.some(field => (total[field] ?? Infinity) < (previous[field] ?? 0));
+  const reset = previous && CODEX_SPLIT_FIELDS.some(field => (total[field] ?? Infinity) < (previous[field] ?? 0));
   if (reset) state.segment = `reset:${eventId}`;
   const known = state.knownSinceTotal;
   const starts = previous && !reset ? previous : {};
@@ -247,10 +264,17 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
   const available = Object.keys(known).length ? subtract(delta, { ...Object.fromEntries(CODEX_FIELDS.map(f => [f, 0])), ...known }) : delta;
   state.total = { ...starts, ...total };
   state.knownSinceTotal = Object.fromEntries(Object.entries(known).filter(([field]) => total[field] === undefined));
-  state.knownRequestIds = [];
   const events: UsageEvent[] = [];
   const measured = Object.fromEntries(Object.entries(last).filter(([field, value]) =>
-    available[field] !== undefined && value <= available[field]));
+    (available[field] !== undefined && value <= available[field]) ||
+      (omittedLast && total[field] === undefined)));
+  if (recordedRequest && !previouslyIdentified) {
+    state.knownRequestIds.push(eventId);
+    if (state.knownRequestIds.length > 256) state.knownRequestIds.shift();
+  }
+  for (const [field, value] of Object.entries(measured)) {
+    if (total[field] === undefined) state.knownSinceTotal[field] = (state.knownSinceTotal[field] ?? 0) + value;
+  }
   if (state.session.forkedFrom && !state.inheritedBalance && !previous) {
     // Without a boundary the first last-usage value can come from the parent.
     // Canonical reconciliation can still recognize it using the parent rollout.
@@ -338,9 +362,14 @@ export function mergeEvent(first: UsageEvent, second: UsageEvent, prefer?: "firs
       ownerUncertain: first.ownerUncertain || second.ownerUncertain,
     };
   }
+  const knownProvider = first.providerVerified !== second.providerVerified ? (first.providerVerified ? first.provider : second.provider) :
+    first.provider && second.provider && first.provider !== UNKNOWN && second.provider !== UNKNOWN && first.provider !== second.provider
+      ? UNKNOWN : preferred.provider === UNKNOWN || !preferred.provider ? other.provider : preferred.provider;
   return {
     ...preferred, ...Object.fromEntries(fields.map(field => [field, preferred[field] ?? other[field]])),
     counters: { ...other.counters, ...preferred.counters }, time,
     model: preferred.model === UNKNOWN ? other.model : preferred.model,
+    provider: knownProvider, providerVerified: first.providerVerified || second.providerVerified,
+    codexRequest: first.codexRequest || second.codexRequest,
   };
 }

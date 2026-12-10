@@ -31,12 +31,13 @@ interface Session {
   attribution: "session_id" | "parent_session" | "agent_worktree" | "system_workspace" | "unresolved_worktree" | "cwd" | "ambiguous" | "unknown";
   sources: SourceRow[];
   observations: SessionObservation[];
-  events: Map<string, { event: UsageEvent; sources: number[] }>;
+  events: Map<string, { event: UsageEvent; sources: number[]; revision: number }>;
 }
 
 interface ReportContext {
   path: string;
   machine: string;
+  localSource: string;
   registered: Set<string>;
   selected: Set<string>;
   options: ScanOptions;
@@ -94,15 +95,14 @@ function reconcileCodexSessions(sessions: Map<string, Session>, warnings: Warnin
     if (session.harness !== "codex") continue;
     const forkedFrom = unique(session.observations.map(item => item.forkedFrom).filter((id): id is string => !!id));
     const parentSnapshots = forkedFrom && snapshotKeys.get(forkedFrom);
-    const observedBoundary = session.sources.some(source => (JSON.parse(source.parser_state!) as ParserState).inheritedBalance);
-    let inCopiedPrefix = !!forkedFrom && !observedBoundary;
+    let inCopiedPrefix = !!forkedFrom;
     let matchedParent = false;
     let omitted = 0;
     const sourceEvents = [...session.events.values()].sort((a, b) =>
       (a.event.time ?? "").localeCompare(b.event.time ?? ""));
     for (const { event } of sourceEvents) {
       if (!inCopiedPrefix) break;
-      if (event.codexRequest) {
+      if (event.codexRequest || event.forkUnverified === false) {
         inCopiedPrefix = false;
         break;
       }
@@ -116,21 +116,33 @@ function reconcileCodexSessions(sessions: Map<string, Session>, warnings: Warnin
       if (!matchedParent) omitted++;
     }
     if (omitted) warnings.push({ code: "unverified-fork-usage", path: session.sources[0]!.path, count: omitted });
-    const directSince = sourceEvents.find(({ event }) => event.codexRequest && event.time)?.event.time;
+    const requests = new Map<number, UsageEvent[]>();
+    for (const { event } of sourceEvents) if (event.codexRequest && event.time) {
+      group(requests, Math.floor(Date.parse(event.time) / 1000), event);
+    }
+    const paired = new Set<string>();
+    for (const { event } of sourceEvents) {
+      if (event.codexRequest || event.timeUncertain || !event.time) continue;
+      const time = Date.parse(event.time);
+      const second = Math.floor(time / 1000);
+      const candidates = [];
+      for (let bucket = second - 2; bucket <= second + 2; bucket++) candidates.push(...requests.get(bucket) ?? []);
+      const matches = candidates.filter(request => {
+        const distance = Math.abs(time - Date.parse(request.time!));
+        if (distance !== 0 && (!event.turnId || event.turnId !== request.turnId || distance > 2_000)) return false;
+        const common = fields.filter(field => event[field] !== null && request[field] !== null);
+        return common.some(field => (field === "input" || field === "output") && event[field]! > 0) &&
+          common.every(field => event[field] === request[field]);
+      });
+      if (matches.length === 1) paired.add(event.key);
+    }
     const ranges = new Map<string, [number, number][]>();
-    const rank = (event: UsageEvent) => event.codexRequest ? 0 : event.timeUncertain ? 2 : 1;
+    const rank = (event: UsageEvent) => event.codexRequest || paired.has(event.key) ? 0 : event.timeUncertain ? 2 : 1;
     sourceEvents.sort((a, b) => rank(a.event) - rank(b.event));
     for (const { event } of sourceEvents) {
       if (!session.events.has(event.key)) continue;
-      // Once the rollout exposes owned responses, the accompanying UI totals
-      // can include context estimates. Earlier legacy snapshots stay usable.
-      if (directSince && !event.codexRequest && !event.timeUncertain && event.time && event.time >= directSince) {
-        session.events.delete(event.key);
-        continue;
-      }
       const range = event.counterRange;
-      if (!range) continue;
-      for (const field of fields) {
+      if (range) for (const field of fields) {
         const end = range.end[field];
         const value = event[field];
         if (value === null || !value || end === undefined || end < value) continue;
@@ -153,7 +165,9 @@ function reconcileCodexSessions(sessions: Map<string, Session>, warnings: Warnin
         ranges.set(key, covered);
         if (accounted && !event.codexRequest) event[field] = accounted < value ? value - accounted : null;
       }
-      if (!hasCounters(event)) session.events.delete(event.key);
+      // A paired snapshot calibrates the legacy range. Keep its coverage so
+      // copies of that snapshot cannot also contribute the owned request.
+      if (paired.has(event.key) || !hasCounters(event)) session.events.delete(event.key);
     }
   }
 }
@@ -285,6 +299,12 @@ async function readSessions(
     return cwdCache.get(cwd) ?? null;
   };
   const parents = new Map<string, string>();
+  const priorRepos = new Map(db.query<{ session_key: string; repo_id: string | null }, []>(
+    "SELECT session_key, repo_id FROM sessions WHERE attribution IN ('cwd', 'unresolved_worktree')",
+  ).all().map(row => [row.session_key, row.repo_id]));
+  const historicalPaths = new Map(db.query<{ id: string; path: string }, []>(
+    "SELECT id, path FROM repo_history",
+  ).all().map(row => [row.id, row.path]));
   for (const session of sessions.values()) {
     const cwds = new Set(session.observations.map(item => item.cwd).filter((cwd): cwd is string => !!cwd && isAbsolute(cwd)));
     const contexts = [];
@@ -292,16 +312,24 @@ async function readSessions(
       const context = await resolveCwd(cwd);
       if (context) contexts.push(context);
     }
-    const cwdRepo = unique(contexts.map(context => context.repo));
+    let cwdRepo = unique(contexts.map(context => context.repo));
     const cwdAgent = unique(contexts.filter(context => context.repo === cwdRepo && context.worktree).map(context => context.worktree!));
+    const priorRepo = priorRepos.get(session.key);
+    if (cwdRepo && priorRepo && !priorRepo.startsWith("path:") && historicalPaths.get(priorRepo) === historicalPaths.get(cwdRepo)) {
+      cwdRepo = priorRepo;
+    }
     const exact = new Set(bySession.get(session.key) ?? []);
     const exactOwner = unique(exact) ?? (cwdRepo ? unique([...exact].filter(agent =>
       agent.repoId === cwdRepo && (!cwdAgent || agent.id === cwdAgent))) : null);
     const firstTime = session.sources.map(source => (JSON.parse(source.parser_state!) as ParserState).firstTime)
       .filter((time): time is string => !!time).sort()[0];
     const worktreeOwner = cwdRepo && cwdAgent && session.machine === localMachine && !exact.size && firstTime
-      ? unique((byWorktree.get(JSON.stringify([cwdRepo, cwdAgent])) ?? []).filter(agent =>
-        !!agent.createdAt && agent.createdAt <= firstTime)) : null;
+      ? unique((byWorktree.get(JSON.stringify([cwdRepo, cwdAgent])) ?? []).filter(agent => {
+        if (!agent.createdAt || agent.createdAt > firstTime) return false;
+        if (agent.observations.some(({ agent }) => !agent.archiveKey)) return true;
+        const retirements = agent.observations.map(({ agent }) => agent.archivedAt);
+        return retirements.some(retiredAt => !retiredAt || retiredAt >= firstTime);
+      })) : null;
     const coordinator = !exact.size && cwdRepo === SYSTEM_REPO_ID && session.harness === "claude" &&
       session.machine === localMachine ? system : null;
     if (coordinator && !agentsByKey.has(coordinator.key)) {
@@ -344,12 +372,11 @@ async function readSessions(
     session.provider = unique(providers) ?? (providers.size ? UNKNOWN : owner && owner.harness === session.harness
       ? owner.provider : DEFAULT_PROVIDER[session.harness]);
   }
-  const eventRows = db.query<{ source_id: number; observation: string }, []>(
-    `SELECT source_id, observation FROM source_events
+  const eventRows = db.query<{ source_id: number; observation: string; revision: number }, []>(
+    `SELECT source_id, observation, revision FROM source_events
       JOIN sources ON sources.id = source_events.source_id
-      ORDER BY sources.status = 'available' DESC, sources.observed_at DESC, source_id DESC, event_key`,
+      ORDER BY revision DESC, sources.status = 'available' DESC, sources.observed_at DESC, source_id DESC, event_key`,
   );
-  const availableSources = new Set(sources.filter(source => source.status === "available").map(source => source.id));
   const claudeResponses = new Map<string, Session>();
   for (const row of eventRows.iterate()) {
     let session = sourceSessions.get(row.source_id);
@@ -377,13 +404,12 @@ async function readSessions(
     }
     const existing = session.events.get(event.key);
     if (existing) {
-      // Readable observations can correct old snapshots. Once all copies
-      // expire, prefer the most recently imported one.
-      const prefer = availableSources.has(row.source_id) ? undefined : "first";
+      const prefer = existing.revision === row.revision ? undefined : existing.revision > row.revision ? "first" : "second";
       existing.event = mergeEvent(existing.event, event, prefer);
       existing.sources.push(row.source_id);
+      existing.revision = Math.max(existing.revision, row.revision);
     } else {
-      session.events.set(event.key, { event, sources: [row.source_id] });
+      session.events.set(event.key, { event, sources: [row.source_id], revision: row.revision });
     }
   }
   reconcileCodexSessions(sessions, warnings);
@@ -461,8 +487,13 @@ export async function buildReport(db: Database, context: ReportContext) {
   const allSources = db.query<SourceRow, []>("SELECT * FROM sources ORDER BY path").all();
   if (context.changed) {
     const agents = readAgents(allSources, repos);
-    persist(db, agents, await readSessions(db, allSources, repos, agents, context.machine, context.warnings));
+    const diagnostics: Warning[] = [];
+    persist(db, agents, await readSessions(db, allSources, repos, agents, context.localSource, diagnostics));
+    db.exec("DELETE FROM reconciliation_warnings");
+    db.query("INSERT INTO reconciliation_warnings VALUES (?)").run(JSON.stringify(diagnostics));
   }
+  const diagnostics = db.query<{ warnings: string }, []>("SELECT warnings FROM reconciliation_warnings").get();
+  if (diagnostics) context.warnings.push(...JSON.parse(diagnostics.warnings));
   const agents = db.query<{ observation: string }, []>("SELECT observation FROM agents ORDER BY agent_key").all()
     .map(row => JSON.parse(row.observation) as Agent);
   const { options, selected } = context;
@@ -527,7 +558,9 @@ export async function buildReport(db: Database, context: ReportContext) {
   const unbucketed = { agent: emptyTokens(), standalone: emptyTokens(), unresolved: emptyTokens() };
   const attribution = { standalone: 0, unknownRepo: 0, ambiguousOwner: 0, unknownMachine: 0 };
   const usage = new Map<string, CoverageDimensions & { model: string; owner: keyof typeof tokens; events: number; tokens: Tokens }>();
-  const partialRepoScope = !!selected.size && [...context.registered].some(path => !selected.has(path));
+  const checkedRepos = new Set(db.query<{ id: string }, []>("SELECT id FROM repo_history WHERE metadata_scanned = 1")
+    .all().map(row => row.id));
+  const incompleteMetadata = [...context.registered].some(path => !checkedRepos.has(repos.get(path)!.id));
   type CoverageSession = { session_key: string; repo_id: string | null; machine: string | null;
     agent_key: string | null; attribution: Session["attribution"]; harness: Harness; provider: string };
   const sessions = db.query<CoverageSession, []>(
@@ -540,7 +573,7 @@ export async function buildReport(db: Database, context: ReportContext) {
     if (!session.machine) attribution.unknownMachine++;
     if (session.attribution === "ambiguous") attribution.ambiguousOwner++;
     else if (!session.agent_key && session.attribution !== "unresolved_worktree" &&
-        !(partialRepoScope && session.attribution === "cwd")) attribution.standalone++;
+        !(incompleteMetadata && session.attribution === "cwd")) attribution.standalone++;
   }
   type ReportEvent = Tokens & { session_key: string; event_time: string | null; model: string;
     provider: string | null; owner_uncertain: number };
@@ -553,7 +586,7 @@ export async function buildReport(db: Database, context: ReportContext) {
     const date = event.event_time ? day(event.event_time) : null;
     if (date && !inWindow(date)) continue;
     const uncertain = session.attribution === "ambiguous" || session.attribution === "unresolved_worktree" ||
-      (partialRepoScope && session.attribution === "cwd") || !!event.owner_uncertain;
+      (incompleteMetadata && session.attribution === "cwd") || !!event.owner_uncertain;
     const owner = uncertain ? "unresolved" : session.agent_key ? "agent" : "standalone";
     addTokens(date ? tokens[owner] : unbucketed[owner], event);
     const month = date?.slice(0, 7) ?? null;

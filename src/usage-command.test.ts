@@ -5,6 +5,8 @@ import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createCliFixture, type CliFixture } from "./test-cli-runner";
 import { parseUsageScanArgs } from "./usage-command";
+import { initialState, parseLine } from "./usage/parsers";
+import { emptyDiagnostics } from "./usage/types";
 import type { UsageReport } from "./usage/report";
 
 const agentCreated = "2026-11-01T05:30:00Z";
@@ -105,8 +107,9 @@ describe("ib usage scan", () => {
 
       const newLocation = join(project, "moved.jsonl");
       await rename(transcript, newLocation);
+      await write(join(project, "older-backup.jsonl"), line(claude("msg_two", 7, live.sessionCwd)));
       const moved = await scan(fixture);
-      expect(moved.files).toMatchObject({ new: 1, retained: 1 });
+      expect(moved.files).toMatchObject({ new: 2, retained: 1 });
       expect(moved.tokens).toEqual(grown.tokens);
       await Bun.write(newLocation, line(response) + line(claude("msg_two", 3, live.sessionCwd)));
       const corrected = await scan(fixture);
@@ -165,7 +168,8 @@ describe("ib usage scan", () => {
         usage(6, 4, 1, 4, 1));
       await write(join(base, "fork.jsonl"),
         codexLine(10, "session_meta", { id: "fork", cwd: repo, model_provider: "sakana", forked_from_id: sessionId }) +
-        usage(6, 4, 1, 4, 1) +
+        usage(11, 4, 1, 4, 1) +
+        codexLine(11, "event_msg", { type: "thread_settings_applied", thread_id: "fork" }) +
         codexLine(11, "turn_context", { model: "model-c" }) +
         usage(12, 4, 1, 4, 1) +
         usage(13, 5, 2, 1, 1));
@@ -244,7 +248,10 @@ describe("ib usage scan", () => {
       await Bun.write(stableId, "aaaaaaaa");
       const agent = await fixture.addAgent(repo, "reused", { session_id: sessionId, created: agentCreated });
       const transcript = join(fixture.home, ".claude", "projects", "repo", `${sessionId}.jsonl`);
-      await write(transcript, line(claude("old-message", 5, agent.sessionCwd)));
+      const prefix = line(claude("old-message", 2, agent.sessionCwd));
+      await write(transcript, prefix + line(claude("also-retained", 3, agent.sessionCwd)));
+      expect((await scan(fixture)).tokens.agent.output).toBe(5);
+      await Bun.write(transcript, prefix);
       expect((await scan(fixture)).tokens.agent.output).toBe(5);
       await Bun.write(transcript, "{broken\n");
       expect((await scan(fixture)).tokens.agent.output).toBe(5);
@@ -288,22 +295,39 @@ describe("ib usage scan", () => {
       } });
       const owned = line({ type: "token_usage_record", timestamp: stamp(4), payload: {
         thread_id: sessionId, response_id: "request-one", usage: { input_tokens: 30 },
-        thread_token_usage: { input_tokens: 130 },
+        thread_token_usage: { input_tokens: 30 },
       } });
       const short = join(codex, "archived_sessions", "short.jsonl");
       await write(short, meta + context + resume + snapshot(5, 130, 30));
       const copied = await scan(fixture);
       expect(copied.tokens.standalone.input).toBe(130);
       expect(copied.unbucketed.standalone.input).toBeNull();
-      await Bun.write(short, meta + context + resume + snapshot(5, 130, 30) + owned.trimEnd());
+      await Bun.write(short, meta + context + resume + snapshot(4, 130, 30) + snapshot(6, 160, 30) + owned.trimEnd());
       const authoritative = await scan(fixture);
-      expect(authoritative.tokens.standalone.input).toBe(130);
+      expect(authoritative.tokens.standalone.input).toBe(160);
       expect(authoritative.unbucketed.standalone.input).toBeNull();
       expect(authoritative.usage.find(row => row.model === "fugu-model")).toMatchObject({
-        provider: "fugu", tokens: { input: 30 },
+        provider: "fugu", tokens: { input: 60 },
       });
     } finally {
       await fixture.cleanup();
     }
+  });
+
+  test("keeps identified last-request fields across sparse Codex checkpoints", () => {
+    const state = initialState("codex", `${sessionId}.jsonl`);
+    const diagnostics = emptyDiagnostics();
+    const parseSnapshot = (sequence: number, total: object, last: object) => parseLine("codex", line({
+      type: "event_msg", timestamp: `2026-11-02T01:00:0${sequence}Z`, payload: {
+        type: "token_count", response_id: `request-${sequence}`,
+        info: { total_token_usage: total, last_token_usage: last },
+      },
+    }), state, diagnostics);
+    const first = { input_tokens: 100, output_tokens: 10 };
+    expect(parseSnapshot(1, first, first).map(event => event.output)).toEqual([10]);
+    expect(parseSnapshot(2, { input_tokens: 130 }, { input_tokens: 30, output_tokens: 5 })
+      .map(event => event.output)).toEqual([5]);
+    expect(parseSnapshot(3, { input_tokens: 150, output_tokens: 18 }, { input_tokens: 20, output_tokens: 3 })
+      .map(event => event.output)).toEqual([3]);
   });
 });

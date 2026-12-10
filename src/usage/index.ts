@@ -6,7 +6,7 @@ import { mergeEvent, type ParserState } from "./parsers";
 import type { AgentObservation, Diagnostics, Harness, UsageEvent } from "./types";
 
 const SCHEMA_VERSION = 1;
-export const PARSER_VERSION = 1;
+export const PARSER_VERSION = 2;
 
 export interface SourceRow {
   id: number;
@@ -36,7 +36,8 @@ const SCHEMA = `
   CREATE TABLE repos (
     path TEXT PRIMARY KEY, canonical_path TEXT NOT NULL, name TEXT NOT NULL, stable_id TEXT, available INTEGER NOT NULL
   );
-  CREATE TABLE repo_history (id TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT NOT NULL);
+  CREATE TABLE repo_history (id TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT NOT NULL, metadata_scanned INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE reconciliation_warnings (warnings TEXT NOT NULL);
   CREATE TABLE agy_conversations (
     scope TEXT NOT NULL, conversation_id TEXT NOT NULL, workspaces TEXT NOT NULL, parent_id TEXT,
     PRIMARY KEY (scope, conversation_id)
@@ -56,6 +57,7 @@ const SCHEMA = `
   CREATE INDEX sources_scope ON sources(scope);
   CREATE TABLE source_events (
     source_id INTEGER NOT NULL REFERENCES sources(id), event_key TEXT NOT NULL, observation TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (source_id, event_key)
   ) WITHOUT ROWID;
   CREATE TABLE agents (
@@ -134,12 +136,20 @@ export class SourceIndex {
       ON CONFLICT(path) DO UPDATE SET canonical_path = excluded.canonical_path, name = excluded.name,
         stable_id = excluded.stable_id, available = excluded.available
     `).run(repo.path, canonical, repo.name, stable, Number(repo.available));
-    this.db.query("INSERT OR REPLACE INTO repo_history VALUES (?, ?, ?)").run(id, repo.path, repo.name);
+    this.db.query(`
+      INSERT INTO repo_history(id, path, name) VALUES (?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET path = excluded.path, name = excluded.name
+    `).run(id, repo.path, repo.name);
     if (stable) {
       this.db.query("UPDATE sources SET repo_identity = ? WHERE repo_identity = ?").run(id, `path:${canonical}`);
     }
     this.changed = true;
     return id;
+  }
+
+  repoScanned(id: string, complete: boolean): void {
+    if (this.db.query("UPDATE repo_history SET metadata_scanned = ? WHERE id = ? AND metadata_scanned != ?")
+      .run(Number(complete), id, Number(complete)).changes) this.changed = true;
   }
 
   source(path: string, kind: SourceRow["kind"], scope: string, machine: string | null,
@@ -166,17 +176,23 @@ export class SourceIndex {
     this.changed = true;
   }
 
-  markUnseen(scope: string, seen: Set<string>, denied: string[] = []): void {
+  markUnseen(scope: string, seen: Set<string>, denied: string[] = []): number {
     const old = this.db.query<{ id: number; path: string }, [string]>(
       "SELECT id, path FROM sources WHERE scope = ? AND superseded = 0",
     ).all(scope);
+    let unreadable = 0;
     for (const row of old) if (!seen.has(row.path)) {
-      this.status(row.id, denied.some(path => row.path.startsWith(`${path}/`)) ? "unreadable" : "retained");
+      const deniedFile = denied.some(path => row.path.startsWith(`${path}/`));
+      if (deniedFile) unreadable++;
+      this.status(row.id, deniedFile ? "unreadable" : "retained");
     }
+    return unreadable;
   }
 
   markUnscannedRoots(scopes: Set<string>): void {
-    const sources = this.db.query<{ id: number; scope: string }, []>("SELECT id, scope FROM sources WHERE external = 1").all();
+    const sources = this.db.query<{ id: number; scope: string }, []>(
+      "SELECT id, scope FROM sources WHERE kind IN ('claude', 'codex', 'agy') AND superseded = 0",
+    ).all();
     for (const source of sources) if (!scopes.has(source.scope)) this.status(source.id, "unscanned");
   }
 
@@ -189,15 +205,24 @@ export class SourceIndex {
     this.db.query("DELETE FROM source_events WHERE source_id = ?").run(id);
   }
 
-  keepEarlierEvents(previous: SourceRow, replacement: number, firstTime: string | null): void {
+  replaceObservedEvents(previous: SourceRow, replacement: number): void {
     const old = this.db.query<{ count: number }, [number]>(`
       SELECT count(*) AS count FROM source_events WHERE source_id = ?
     `);
+    // A different counter value in the same source at the same logical event
+    // is correction evidence. An independently discovered file is just a copy.
     this.db.query(`
-      DELETE FROM source_events WHERE source_id = ? AND (
-        event_key IN (SELECT event_key FROM source_events WHERE source_id = ?) OR
-        (? IS NOT NULL AND json_extract(observation, '$.time') >= ?))
-    `).run(previous.id, replacement, firstTime, firstTime);
+      UPDATE source_events AS current SET revision = (
+        SELECT CASE WHEN previous.observation != current.observation
+          THEN MAX(previous.revision + 1, ?) ELSE previous.revision END
+        FROM source_events AS previous
+        WHERE previous.source_id = ? AND previous.event_key = current.event_key
+      ) WHERE current.source_id = ? AND current.event_key IN (SELECT event_key FROM source_events WHERE source_id = ?)
+    `).run(Date.now(), previous.id, replacement, previous.id);
+    this.db.query(`
+      DELETE FROM source_events WHERE source_id = ? AND
+        event_key IN (SELECT event_key FROM source_events WHERE source_id = ?)
+    `).run(previous.id, replacement);
     if (!old.get(previous.id)?.count) this.db.query("DELETE FROM sources WHERE id = ?").run(previous.id);
   }
 
@@ -206,7 +231,10 @@ export class SourceIndex {
       "SELECT observation FROM source_events WHERE source_id = ? AND event_key = ?",
     ).get(id, event.key);
     const merged = previous ? mergeEvent(JSON.parse(previous.observation), event) : event;
-    this.db.query("INSERT OR REPLACE INTO source_events VALUES (?, ?, ?)").run(id, event.key, JSON.stringify(merged));
+    this.db.query(`
+      INSERT INTO source_events(source_id, event_key, observation) VALUES (?, ?, ?)
+      ON CONFLICT(source_id, event_key) DO UPDATE SET observation = excluded.observation
+    `).run(id, event.key, JSON.stringify(merged));
   }
 
   commitSource(

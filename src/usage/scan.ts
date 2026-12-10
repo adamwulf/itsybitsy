@@ -175,16 +175,18 @@ async function readBytes(file: FileHandle, start: number, length: number): Promi
   return data;
 }
 
-async function checkpoint(file: FileHandle, offset: number): Promise<string> {
+async function hashPrefix(file: FileHandle, offset: number): Promise<Bun.CryptoHasher> {
   const hash = new Bun.CryptoHasher("sha256");
-  const length = Math.min(4096, offset);
-  hash.update(await readBytes(file, 0, length));
-  if (offset > length) hash.update(await readBytes(file, offset - length, length));
-  return hash.digest("hex");
+  for (let start = 0; start < offset;) {
+    const chunk = await readBytes(file, start, Math.min(512 * 1024, offset - start));
+    hash.update(chunk);
+    start += chunk.length;
+  }
+  return hash;
 }
 
 async function completeLines(
-  file: FileHandle, offset: number, end: number, closed: boolean, line: (value: string) => void,
+  file: FileHandle, offset: number, end: number, closed: boolean, hash: Bun.CryptoHasher, line: (value: string) => void,
 ): Promise<number> {
   let cursor = offset;
   let committed = offset;
@@ -196,6 +198,8 @@ async function completeLines(
     while (newline !== -1) {
       const tail = chunk.subarray(start, newline);
       line(chunks.length ? Buffer.concat([...chunks, tail]).toString("utf8") : tail.toString("utf8"));
+      for (const prior of chunks) hash.update(prior);
+      hash.update(chunk.subarray(start, newline + 1));
       chunks = [];
       committed = cursor + newline + 1;
       start = newline + 1;
@@ -210,6 +214,7 @@ async function completeLines(
     try { complete = !!asObject(JSON.parse(tail)); } catch { /* active partial records remain pending */ }
     if (complete) {
       line(tail);
+      for (const chunk of chunks) hash.update(chunk);
       return end;
     }
   }
@@ -236,8 +241,10 @@ async function scanSession(
       skipped(index, row, files, warnings);
       return;
     }
-    const append = sameParser && !!row.parser_state && row.identity === identity && info.size > row.size &&
-      row.checkpoint === await checkpoint(file, row.offset);
+    const prefix = sameParser && row.parser_state && row.identity === identity && info.size > row.size
+      ? await hashPrefix(file, row.offset) : null;
+    const append = prefix !== null && row.checkpoint === prefix.copy().digest("hex");
+    const hash = append ? prefix : new Bun.CryptoHasher("sha256");
     const state: ParserState = append ? JSON.parse(row.parser_state!) : initialState(harness, row.path);
     const diagnostics: Diagnostics = append ? JSON.parse(row.diagnostics) : emptyDiagnostics();
     const previousState: ParserState | null = !append && row.parser_state ? JSON.parse(row.parser_state) : null;
@@ -249,7 +256,7 @@ async function scanSession(
       }
       let valid = 0;
       const closed = harness === "codex" && row.path.split("/").includes("archived_sessions");
-      const offset = await completeLines(file, append ? row.offset : 0, info.size, closed, line => {
+      const offset = await completeLines(file, append ? row.offset : 0, info.size, closed, hash, line => {
         const invalid = diagnostics.malformed + diagnostics.unsupported;
         for (const event of parseLine(harness, line, state, diagnostics)) index.event(row.id, event);
         if (line.trim() && invalid === diagnostics.malformed + diagnostics.unsupported) valid++;
@@ -258,14 +265,15 @@ async function scanSession(
         warnDiagnostics(row.path, diagnostics, warnings);
         throw Object.assign(new Error("Replacement has no usable session records"), { code: "UNUSABLE_SESSION" });
       }
-      const nextCheckpoint = await checkpoint(file, offset);
+      const nextCheckpoint = hash.digest("hex");
       const after = await file.stat();
-      if (after.size < info.size || (after.size === info.size && fingerprint(after) !== version)) {
+      if (after.size < info.size || (fingerprint(after) !== version &&
+          nextCheckpoint !== (await hashPrefix(file, offset)).digest("hex"))) {
         throw Object.assign(new Error("Source changed while reading"), { code: "EIO" });
       }
       index.commitSource(row.id, version, identity, info.size, offset, nextCheckpoint, { state }, diagnostics);
       if (previousState && previousState.session.id === state.session.id) {
-        index.keepEarlierEvents(previous, row.id, state.firstTime ?? null);
+        index.replaceObservedEvents(previous, row.id);
       }
     } catch (err) {
       index.db.exec("ROLLBACK TO read_source");
@@ -346,20 +354,22 @@ async function scanLmStudio(index: SourceIndex, machine: string, files: FileCoun
       const root = join(home, folder);
       const scope = `${kind}:${root}`;
       const seen = new Set<string>();
-      const walk = async (path: string): Promise<boolean> => {
+      const denied: string[] = [];
+      const walk = async (path: string): Promise<void> => {
         let entries;
         try {
           entries = await readdir(path, { withFileTypes: true });
         } catch (err) {
-          if (errorCode(err) === "ENOENT") return true;
-          warnings.push({ code: "unreadable-inventory", path });
-          return false;
+          if (errorCode(err) !== "ENOENT") {
+            denied.push(path);
+            warnings.push({ code: "unreadable-inventory", path });
+          }
+          return;
         }
-        let complete = true;
         for (const entry of entries) {
           const file = join(path, entry.name);
           if (entry.isDirectory()) {
-            if (!await walk(file)) complete = false;
+            await walk(file);
           } else if (entry.isFile() && extension.test(entry.name)) {
             seen.add(file);
             const row = index.source(file, kind, scope, machine, null, false);
@@ -378,15 +388,14 @@ async function scanLmStudio(index: SourceIndex, machine: string, files: FileCoun
             }
           }
         }
-        return complete;
       };
-      if (await walk(root)) index.markUnseen(scope, seen);
+      await walk(root);
+      files.unreadable += index.markUnseen(scope, seen, denied);
     }
   }
 }
 
 async function scanAgyWorkspaces(index: SourceIndex, root: string, scope: string, warnings: Warning[]): Promise<void> {
-  if (basename(root) !== "brain") return;
   const path = join(dirname(root), "conversation_summaries.db");
   try {
     if (!(await stat(path)).isFile()) return;
@@ -451,6 +460,8 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
   const warnings: Warning[] = [];
   const files: FileCounts = { new: 0, updated: 0, unchanged: 0, unreadable: 0, retained: 0 };
   const machine = await readMachineName().catch(() => cleanMachineName(hostname().replace(/\.local$/i, "")) || FALLBACK_MACHINE_NAME);
+  // The index has one local origin. Host and saved machine labels may change.
+  const localSource = "local";
   const path = join(runtimeDir(userHome()), "usage", "index.sqlite");
   const db = await openUsageIndex(path);
   try {
@@ -464,6 +475,7 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
         if (selected.size && !selected.has(repo.path)) continue;
         progress(`Scanning agent metadata for ${repo.name}`);
         if (!repo.available) warnings.push({ code: "unavailable-repo", path: repo.path });
+        let discovered = repo.available;
         for (const root of agentRoots(repo.path)) {
           const scope = `agent:${root.path}`;
           const seen = new Set<string>();
@@ -472,19 +484,23 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
             entries = await readdir(root.path, { withFileTypes: true });
           } catch (err) {
             const denied = errorCode(err) === "ENOENT" ? [] : [root.path];
-            if (denied.length) warnings.push({ code: "unreadable-root", path: root.path });
-            index.markUnseen(scope, seen, denied);
+            if (denied.length) {
+              discovered = false;
+              warnings.push({ code: "unreadable-root", path: root.path });
+            }
+            files.unreadable += index.markUnseen(scope, seen, denied);
             continue;
           }
           for (const folder of entries) {
             if (!folder.isDirectory()) continue;
             const path = join(root.path, folder.name, "meta.json");
             seen.add(path);
-            const row = index.source(path, "agent", scope, machine, repo.path, false, repoId);
+            const row = index.source(path, "agent", scope, localSource, repo.path, false, repoId);
             await scanAgent(index, row, root.archived, options, files, warnings);
           }
           index.markUnseen(scope, seen);
         }
+        index.repoScanned(repoId, discovered);
       }
       const roots = new Set<string>();
       const visited = new Set<string>();
@@ -501,16 +517,16 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
           const key = `${root.harness}:${path}`;
           if (visited.has(key)) return;
           visited.add(key);
-          const row = index.source(path, root.harness, scope, root.external ? null : machine, null, root.external);
+          const row = index.source(path, root.harness, scope, root.external ? null : localSource, null, root.external);
           await scanSession(index, row, root.harness, options, files, warnings);
         }, warnings, denied);
-        index.markUnseen(scope, seen, denied);
+        files.unreadable += index.markUnseen(scope, seen, denied);
       }
       index.markUnscannedRoots(roots);
-      await scanLmStudio(index, machine, files, warnings);
+      await scanLmStudio(index, localSource, files, warnings);
       progress("Reconciling session ownership and usage");
       const report = await buildReport(db, {
-        path, machine, registered: new Set(registry.repos.map(repo => repo.path)), selected, options, files, warnings,
+        path, machine, localSource, registered: new Set(registry.repos.map(repo => repo.path)), selected, options, files, warnings,
         changed: index.changed, completedAt: new Date().toISOString(),
       });
       db.query("INSERT INTO scan_runs(completed_at, options, file_counts, warnings) VALUES (?, ?, ?, ?)")

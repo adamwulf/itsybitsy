@@ -99,7 +99,7 @@ import {
   isSafeRetirementRelativePath,
   type RetiredAgentArchive,
 } from "./agent-lifecycle";
-import { discardPreviousTranscript } from "./agent-transcript";
+import { recordResumedTranscript } from "./agent-transcript";
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
 import { captureTmuxOutputResult, listTmuxSessions, probeTmuxPane } from "./tmux-poller";
@@ -2493,7 +2493,7 @@ ${qAbsExitScript}
     if (agent.meta.transcript) {
       const resumedId = resumeCli === "agy" ? agent.meta.agy_conversation_id :
         isCodexBackedCli(resumeCli) ? agent.meta.codex_session_id : agent.meta.session_id;
-      if (resumedId) await discardPreviousTranscript(agentDir, resumedId);
+      if (resumedId) await recordResumedTranscript(agentDir, resumedId);
     }
     // pane-died hook fires on every pane termination (graceful or otherwise)
     // as a backstop for the case where resume.sh itself dies before reaching

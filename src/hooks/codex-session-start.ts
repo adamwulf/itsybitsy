@@ -119,7 +119,7 @@ Use \`ib list --manager ${agentId}\` and \`ib look <id>\` to check progress. You
     }
     if (!deps?.skipMetaWrites) {
       await recordAgentTranscript(agentDir, readDefensive(data, "session_id", "sessionId"),
-        readDefensive(data, "transcript_path", "transcriptPath"));
+        readDefensive(data, "transcript_path", "transcriptPath"), process.env.CODEX_SQLITE_HOME);
     }
     write(buildSessionStartOutput(roleText + coordinatorGuidance));
   } catch {

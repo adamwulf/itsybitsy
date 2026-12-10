@@ -301,13 +301,14 @@ Merge and nuke continue to create historical archives without
 The transcript is copied after stopping the session. Claude and Codex
 SessionStart and agy PreInvocation record the current session ID and any
 reported path in `meta.json`. A harness UI switch that has yet to fire a hook
-is only observed on its next turn. `ib resume` discards an observation for
-a different session once the launcher starts. The archive looks
+is only observed on its next turn. `ib resume` records the requested session
+once the launcher starts and retains the store hints. The archive looks
 for the Claude transcript inside the checkout's project directory. For Codex,
 Fugu and LM Studio it uses the native index when available, or looks up the
 thread in `sessions` and `archived_sessions`. It infers the store from the
 reported rollout path when available and otherwise uses `CODEX_HOME` (default
-`~/.codex`). The rollout's metadata verifies its workspace. A reverted Codex
+`~/.codex`). It checks an index configured through `sqlite_home` or
+`CODEX_SQLITE_HOME`. The rollout's metadata verifies its workspace. A reverted Codex
 rollout may reference an earlier file for the retained prefix. The archive
 copies the current native file as it exists on disk. For agy it verifies the
 workspace against the harness's conversation summaries database before

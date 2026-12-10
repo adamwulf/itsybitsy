@@ -9,7 +9,7 @@ import { fileURLToPath } from "url";
 import { isCodexBackedCli, metadataCli } from "./agent-cli";
 import { mutateAgentMeta, type AgentMeta } from "./agents";
 import { userHome } from "./home";
-import { withPinnedDirectory, withPinnedRegularFile } from "./pinned-directory";
+import { readBoundedRegularFile, withPinnedDirectory, withPinnedRegularFile } from "./pinned-directory";
 import { canonicalizeSandboxPath } from "./sandbox";
 import { decompressZstd } from "./usage/zstd";
 import { isValidSessionId } from "./validation";
@@ -19,22 +19,23 @@ function isSessionId(id: unknown): id is string {
 }
 
 /** Remember the harness's latest report without changing the ID used for resume. */
-export async function recordAgentTranscript(agentDir: string, sessionId: unknown, path?: unknown): Promise<void> {
+export async function recordAgentTranscript(agentDir: string, sessionId: unknown, path?: unknown, sqliteHome?: string): Promise<void> {
   if (!isSessionId(sessionId)) return;
   await mutateAgentMeta(agentDir, meta => {
     const previous = meta.transcript as AgentMeta["transcript"];
     const sameSession = previous?.sessionId === sessionId;
-    const reportedPath = typeof path === "string" && isAbsolute(path) && !path.includes("\0") ? path : undefined;
-    if (sameSession && (reportedPath === undefined || previous.path === reportedPath)) return null;
-    meta.transcript = { sessionId, path: reportedPath };
+    const reportedPath = typeof path === "string" && isAbsolute(path) && !path.includes("\0") ? path : previous?.path;
+    const reportedSqliteHome = sqliteHome || previous?.sqliteHome;
+    if (sameSession && previous.path === reportedPath && previous.sqliteHome === reportedSqliteHome) return null;
+    meta.transcript = { sessionId, path: reportedPath, sqliteHome: reportedSqliteHome };
   });
 }
 
-export async function discardPreviousTranscript(agentDir: string, resumedId: string): Promise<void> {
+export async function recordResumedTranscript(agentDir: string, resumedId: string): Promise<void> {
   await mutateAgentMeta(agentDir, meta => {
     const observed = meta.transcript as AgentMeta["transcript"];
     if (!observed || observed.sessionId === resumedId) return null;
-    delete meta.transcript;
+    meta.transcript = { ...observed, sessionId: resumedId };
   });
 }
 
@@ -42,14 +43,14 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
 
-function rolloutName(name: string, id: string): string | undefined {
+function rolloutName(name: string, id?: string): string | undefined {
   const match = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-f-]+)(?:_[0-9a-f-]+)?\.jsonl(?:\.zst)?$/i.exec(name);
-  if (match?.[1] === id) return name.replace(/\.zst$/, "");
+  if (match && (id === undefined || match[1] === id)) return name.replace(/\.zst$/, "");
 }
 
 const CODEX_DATE_PARTS = [/^\d{4}$/, /^\d{2}$/, /^\d{2}$/];
 
-function reportedCodexHome(path: unknown, id: string): string | undefined {
+function reportedCodexHome(path: unknown, id?: string): string | undefined {
   if (typeof path !== "string" || !isAbsolute(path) || resolve(path) !== path || path.includes("\0") ||
       !rolloutName(basename(path), id)) return;
   let parent = dirname(path);
@@ -71,7 +72,7 @@ async function findCodexRollout(root: string, id: string, dateParts: RegExp[]): 
       const path = join(directory, entry.name);
       if (datePart && entry.isDirectory() && datePart.test(entry.name)) {
         await visit(path, depth + 1);
-      } else if (!datePart && entry.isFile()) {
+      } else if (!datePart) {
         // Reverting a thread creates a new timestamped rollout with the same
         // thread ID. Prefer the newest revision and the plain file of that revision.
         const name = rolloutName(entry.name, id);
@@ -147,6 +148,16 @@ async function queryNativeStore<Row>(store: string, filename: string, sql: strin
   });
 }
 
+async function codexSqliteHome(home: string, observed: unknown): Promise<string> {
+  const configured = await withPinnedDirectory(home, false, async dir => {
+    const config = await readBoundedRegularFile(join(dir, "config.toml"), 1024 * 1024);
+    const parsed = Bun.TOML.parse(config.text);
+    return "sqlite_home" in parsed ? parsed.sqlite_home : undefined;
+  }).catch(() => undefined);
+  const hint = configured || observed || process.env.CODEX_SQLITE_HOME;
+  return typeof hint === "string" && isAbsolute(hint) && !hint.includes("\0") ? resolve(hint) : home;
+}
+
 async function verifyAgyWorkspace(store: string, id: string, checkout: string): Promise<void> {
   const record = await queryNativeStore<{ workspace_uris: string }>(store, "conversation_summaries.db",
     "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?", id);
@@ -160,14 +171,14 @@ async function verifyAgyWorkspace(store: string, id: string, checkout: string): 
 /** Open through pinned directories so an archive request cannot follow a link
  * from the harness store to an unrelated file. Publish only a complete copy. */
 async function copyTranscript(source: string, archiveFolder: string,
-  verify?: (file: FileHandle, size: number) => Promise<void>,
+  verify: (file: FileHandle, size: number) => Promise<void>,
 ): Promise<boolean> {
   let sourceOpened = false;
   try {
     await withPinnedDirectory(dirname(source), false, sourceDir =>
       withPinnedRegularFile(join(sourceDir, basename(source)), async (file, info) => {
         sourceOpened = true;
-        await verify?.(file, Number(info.size));
+        await verify(file, Number(info.size));
         await withPinnedDirectory(archiveFolder, false, async archiveDir => {
           const name = source.endsWith(".zst") ? "transcript.jsonl.zst" : "transcript.jsonl";
           const temp = join(archiveDir, `.transcript-${randomUUID()}`);
@@ -194,39 +205,49 @@ export async function archiveAgentTranscript(
   const resumeId = cli === "claude" ? meta.session_id : cli === "agy" ? meta.agy_conversation_id : meta.codex_session_id;
   const id = isSessionId(reported?.sessionId) ? reported.sessionId : resumeId;
   if (!cli || !isSessionId(id)) return;
-  // An operator and multiple agents can use the same shared checkout. The
-  // workspace does not bind any one of those conversations to this agent.
-  if (sharedCheckout) throw new Error("shared checkout has no verified transcript identity");
+  const copy = (source: string, verify?: (file: FileHandle, size: number) => Promise<void>) =>
+    copyTranscript(source, archiveFolder, async (file, size) => {
+      // Refuse an existing shared-checkout transcript before reading it. The
+      // checkout alone cannot distinguish the operator's session from the agent's.
+      if (sharedCheckout) throw new Error("shared checkout has no verified transcript identity");
+      await verify?.(file, size);
+    });
   const canonicalCheckout = canonicalizeSandboxPath(checkout);
   if (cli === "claude") {
     const home = resolve(process.env.CLAUDE_CONFIG_DIR || join(userHome(), ".claude"));
     const paths = [...new Set([canonicalCheckout, checkout])]
       .map(path => join(home, "projects", claudeProjectName(path), `${id}.jsonl`));
-    if (reported?.path && paths.includes(reported.path) && await copyTranscript(reported.path, archiveFolder)) return;
+    if (reported?.path && paths.includes(reported.path) && await copy(reported.path)) return;
     for (const path of paths) {
-      if (path !== reported?.path && await copyTranscript(path, archiveFolder)) return;
+      if (path !== reported?.path && await copy(path)) return;
     }
   } else if (cli === "agy") {
     const store = join(userHome(), ".gemini", "antigravity-cli");
     const path = join(store, "brain", id, ".system_generated", "logs", "transcript_full.jsonl");
-    await copyTranscript(path, archiveFolder, () => verifyAgyWorkspace(store, id, canonicalCheckout));
+    await copy(path, () => verifyAgyWorkspace(store, id, canonicalCheckout));
   } else if (isCodexBackedCli(cli)) {
     // The launch and closing processes can have different CODEX_HOME values.
     // Infer the launch store from the native path shape, then corroborate the
     // selected file against the session metadata and agent checkout.
     const configuredHome = resolve(process.env.CODEX_HOME || join(userHome(), ".codex"));
-    const homes = new Set([reportedCodexHome(reported?.path, id) ?? configuredHome, configuredHome]);
+    const homes = new Set([reportedCodexHome(reported?.path) ?? configuredHome, configuredHome]);
     for (const home of homes) {
       // The index identifies the current revision even when its local-time
       // filename sorts before an earlier one. Older installations use the scan.
-      const entry = await queryNativeStore<{ rollout_path: string }>(home, "state_5.sqlite",
+      const entry = await queryNativeStore<{ rollout_path: string }>(await codexSqliteHome(home, reported?.sqliteHome), "state_5.sqlite",
         "SELECT rollout_path FROM threads WHERE id = ?", id).catch(() => null);
       const indexed = entry?.rollout_path;
-      if (indexed && reportedCodexHome(indexed, id) === home && await copyTranscript(indexed, archiveFolder,
-        (file, size) => verifyCodexWorkspace(file, size, indexed, id, canonicalCheckout))) return;
+      if (indexed && reportedCodexHome(indexed, id) === home) {
+        // Compression can replace the index's plain rollout without updating
+        // its path. Check the sibling before falling back to other revisions.
+        const sibling = indexed.endsWith(".zst") ? indexed.slice(0, -4) : `${indexed}.zst`;
+        for (const path of [indexed, sibling]) {
+          if (await copy(path, (file, size) => verifyCodexWorkspace(file, size, path, id, canonicalCheckout))) return;
+        }
+      }
       const path = await findCodexRollout(join(home, "sessions"), id, CODEX_DATE_PARTS) ??
         await findCodexRollout(join(home, "archived_sessions"), id, []);
-      if (path && await copyTranscript(path, archiveFolder,
+      if (path && await copy(path,
         (file, size) => verifyCodexWorkspace(file, size, path, id, canonicalCheckout))) return;
     }
   }

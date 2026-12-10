@@ -142,7 +142,7 @@ describe("agent-lifecycle", () => {
 
   describe("archiveAgent", () => {
     test.each([
-      { model: "codex:gpt-5.5", folder: "sessions/2026/12/10", observed: "path", suffix: ".jsonl", foreign: false },
+      { model: "codex:gpt-5.5", folder: "sessions/2026/12/10", observed: "path", suffix: ".jsonl.zst", foreign: false },
       { model: "fugu:default", folder: "sessions/2026/12/10", observed: "id", suffix: ".jsonl", foreign: false },
       { model: "lmstudio:local", folder: "archived_sessions", observed: "none", suffix: ".jsonl.zst", foreign: false },
       { model: "codex:gpt-5.5", folder: "archived_sessions", observed: "none", suffix: ".jsonl", foreign: true },
@@ -165,7 +165,7 @@ describe("agent-lifecycle", () => {
         })}\n{"type":"response_item"}\n`);
         const bytes = suffix.endsWith(".zst") ? Uint8Array.from(Bun.zstdCompressSync(transcript)) : transcript;
         await Bun.write(path, bytes);
-        const oldPath = join(codexStore, folder, `rollout-2026-12-10T10-00-00-${sessionId}${suffix}`);
+        const oldPath = join(codexStore, folder, `rollout-2026-12-10T10-00-00-${sessionId}.jsonl`);
         if (observed !== "none") {
           await Bun.write(join(codexStore, folder, `rollout-2026-12-10T00-00-00-${resumeId}.jsonl`),
             `${JSON.stringify({ type: "session_meta", payload: { id: resumeId, cwd } })}\n`);
@@ -173,11 +173,14 @@ describe("agent-lifecycle", () => {
         if (observed === "path") {
           await Bun.write(oldPath, `${JSON.stringify({ type: "session_meta", payload: { id: sessionId, cwd } })}\n`);
           // A prompt revert after a clock change can sort earlier than the
-          // old rollout. The native index selects the current revision.
-          const db = new Database(join(codexStore, "state_5.sqlite"));
+          // old rollout. A separate native index still selects its compressed sibling.
+          const sqliteHome = join(codexStore, "index");
+          await mkdir(sqliteHome);
+          await Bun.write(join(codexStore, "config.toml"), `sqlite_home = ${JSON.stringify(sqliteHome)}\n`);
+          const db = new Database(join(sqliteHome, "state_5.sqlite"));
           try {
             db.run("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)");
-            db.run("INSERT INTO threads VALUES (?, ?)", [sessionId, path]);
+            db.run("INSERT INTO threads VALUES (?, ?)", [sessionId, path.slice(0, -4)]);
           } finally {
             db.close();
           }

@@ -5000,7 +5000,10 @@ describe("resumeAgent (native)", () => {
       };
       // Mandatory sandbox: agy is now sandboxed, so its frozen policy is enabled.
       const frozenSandbox = { enabled: true, rawAllow: [], domains: [] };
-      const transcript = { sessionId: "deadbeef-1234-5678-90ab-cdef00001111" };
+      const transcript = {
+        sessionId: "deadbeef-1234-5678-90ab-cdef00001111",
+        path: join(tempDir, "previous-transcript.jsonl"),
+      };
       const agyMeta = {
         id: "agent-agy-ok",
         tmux_session: "tmux-agent-agy-ok",
@@ -5030,7 +5033,9 @@ describe("resumeAgent (native)", () => {
       });
       const result = await resumeAgent(agent);
       expect(result.ok).toBe(true);
-      expect((await Bun.file(join(agentDir, "meta.json")).json()).transcript).toBeUndefined();
+      expect((await Bun.file(join(agentDir, "meta.json")).json()).transcript).toEqual({
+        sessionId: agyMeta.agy_conversation_id, path: transcript.path,
+      });
 
       const resumeScript = await Bun.file(join(agentDir, "resume.sh")).text();
       expect(resumeScript).toContain("--conversation '019e7b21-cb7d-7f23-8674-11036ed141ef'");

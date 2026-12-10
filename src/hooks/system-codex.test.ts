@@ -1,0 +1,152 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { processStartEpochSecondsCtx } from "../agents";
+import { coordinatorSpawnCtx, resetCoordinatorHome, setCoordinatorHome, type SystemCodexLaunch } from "../coordinator";
+import { resetUserHome, setUserHome } from "../home";
+import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
+import { runIsolatedCli } from "../test-cli-runner";
+import { hookSystemCodexEvent } from "./system-codex";
+
+describe("system Codex hooks", () => {
+  const session = "10000000-0000-4000-8000-000000000001";
+  const nextSession = "10000000-0000-4000-8000-000000000002";
+  const started = "Sat Nov 21 12:01:00 2026";
+  const launch: SystemCodexLaunch = {
+    paneId: "%2", socket: "/fixture/tmux.sock", executable: "/fixture/tmux",
+    panePid: 201, startedAt: Date.parse(started) / 1000,
+    launchId: "10000000-0000-4000-8000-000000000003", model: "codex:gpt-5.4",
+  };
+  let user: string;
+  let home: string;
+
+  beforeEach(async () => {
+    user = await mkdtemp(join(tmpdir(), "system-codex-hook-"));
+    home = join(user, ".itsybitsy");
+    setUserHome(user);
+    setCoordinatorHome(home);
+    await mkdir(join(home, "agent-types"), { recursive: true });
+    await Bun.write(join(home, "agent-types", "_all.md"),
+      '---\nname: _all\nspawnable: false\npaths:\n  deny: ["~/.itsybitsy/peer/secret.key"]\n---\n');
+    await Bun.write(join(home, "agent-types", "system-coordinator.md"),
+      "---\nname: system-coordinator\nspawnable: false\npermissions:\n  allow: [apply_patch, view_image, Bash(cat:*)]\n---\nSystem fixture instructions.\n");
+    await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify(launch));
+    processStartEpochSecondsCtx.set(() => launch.startedAt);
+    coordinatorSpawnCtx.set(() => ({
+      stdout: new Response(`ib-coordinator\t%2\t0\t201\tcodex\t${launch.launchId}\n`).body!,
+      stderr: new Response("").body!,
+      exited: Promise.resolve(0),
+    }));
+  });
+
+  afterEach(async () => {
+    processStartEpochSecondsCtx.reset();
+    coordinatorSpawnCtx.reset();
+    resetCoordinatorHome();
+    resetUserHome();
+    await rm(user, { recursive: true, force: true });
+  });
+
+  const ancestors = (parent: number, command = "codex") => async () => [
+    "PID PPID STARTED                  KERNEL COMMAND",
+    `300  ${parent} ${started} ib     /fixture/ib`,
+    `201    1 ${started} ${command.padEnd(6)} /fixture/${command}`,
+    `202    1 ${started} bash   /bin/bash`,
+    `  1    0 ${started} init   /sbin/launchd`,
+  ].join("\n");
+
+  async function run(
+    event: "pre-tool-use" | "session-start",
+    data: Record<string, unknown> = {},
+    parent = 201,
+    cwd = home,
+  ) {
+    let output = "";
+    await hookSystemCodexEvent(event, {
+      rawStdin: JSON.stringify({ cwd: home, session_id: session, ...data }),
+      cwd,
+      verifyCaller: bound => isSystemCodexLaunchCaller(bound, 300, ancestors(parent)),
+      write: value => { output += value; },
+    });
+    return JSON.parse(output).hookSpecificOutput;
+  }
+
+  function bash(command: string, options: Record<string, unknown> = {}) {
+    return { tool_name: "Bash", tool_input: { command, ...options } };
+  }
+
+  test("denies missing or unrelated process identity and binds role, bounce and session rollover", async () => {
+    const marker = join(home, "coordinator-bounce.json");
+    await Bun.write(marker, JSON.stringify({ bounced_at: Date.now() - 10_000 }));
+    expect((await run("session-start", {}, 202)).additionalContext).toBe("");
+    expect((await run("session-start", {}, 201, user)).additionalContext).toBe("");
+    expect(await Bun.file(marker).exists()).toBe(true);
+    expect((await run("pre-tool-use", bash("ib list"))).permissionDecision).toBe("deny");
+    const started = await run("session-start", { source: "startup" });
+    expect(started.additionalContext).toContain("System fixture instructions.");
+    expect(started.additionalContext).toContain("ib watch was bounced");
+    expect(started.additionalContext).toContain("ask workers to report back with ib send");
+    expect(await Bun.file(marker).exists()).toBe(false);
+    expect((await run("pre-tool-use", bash("ib list"), 202)).permissionDecision).toBe("deny");
+    expect(await isSystemCodexLaunchCaller(launch, 300, ancestors(201, "bash"))).toBe(false);
+    expect(await isSystemCodexLaunchCaller({ ...launch, startedAt: launch.startedAt + 1 }, 300, ancestors(201))).toBe(false);
+    expect((await run("session-start", { session_id: nextSession, source: "clear" })).additionalContext).not.toContain("ib watch was bounced");
+    expect((await run("pre-tool-use", bash("ib list"))).permissionDecision).toBe("deny");
+    expect((await run("pre-tool-use", { ...bash("ib list"), session_id: nextSession })).permissionDecision).toBe("allow");
+  });
+
+  test("permits cross-repo ib commands and Telegram while enforcing system-only tool restrictions", async () => {
+    await run("session-start");
+    await Bun.write(join(home, "report.txt"), "report");
+    const repo = join(user, "another-repo");
+    await Bun.write(join(home, "repos.json"), JSON.stringify({ version: 1, repos: [{ path: repo, name: "another-repo" }] }));
+    await Bun.write(join(repo, ".itsybitsy", "agents", "agent-worker", "meta.json"), JSON.stringify({ id: "agent-worker" }));
+    for (const command of [
+      "ib new-agent --repo another-repo 'review this'",
+      "ib send @another-repo/agent-worker 'text; literal'",
+      "ib merge @another-repo/agent-worker",
+      "ib tgsend 'check completed'",
+      "ib tgreact 120 👍",
+      "ib tgsendfile report.txt --document",
+      "ib bounce",
+    ]) {
+      const result = await run("pre-tool-use", bash(command));
+      expect(result.permissionDecision, `${command}: ${result.permissionDecisionReason ?? ""}`).toBe("allow");
+    }
+    for (const command of [
+      "cat report.txt",
+      "ib list; echo bypass",
+      "ib list>peer/peers.json",
+      "ib tgsendfile peer/secret.key",
+      "ib 'tgsendfile' --photo ./peer/secret.key",
+      "ib tgsendfile \"$SECRET_FILE\"",
+      "ib peer id",
+      "ib hooks codex-session-start @system",
+      "ib nuke",
+    ]) {
+      expect((await run("pre-tool-use", bash(command))).permissionDecision, command).toBe("deny");
+    }
+    for (const tool_name of ["apply_patch", "view_image", "spawn_agent", "web_search", "write_stdin"]) {
+      expect((await run("pre-tool-use", { tool_name, tool_input: {} })).permissionDecision, tool_name).toBe("deny");
+    }
+    expect((await run("pre-tool-use", bash("ib list", { workdir: user }))).permissionDecision).toBe("deny");
+    expect((await run("pre-tool-use", bash("ib list", { sandbox_permissions: "require_escalated" }))).permissionDecision).toBe("deny");
+  });
+
+  test("isolated CLI preflight runs the system dispatchers and unauthenticated hook calls deny", async () => {
+    await rm(join(home, "coordinator-codex-launch.json"));
+    for (const event of ["codex-pre-tool-use", "codex-session-start", "codex-user-prompt-submit", "codex-stop"]) {
+      const result = await runIsolatedCli(["hooks", event, "@system", "--dry-run"], { cwd: home, home: user });
+      expect(result.exitCode, result.stderr).toBe(0);
+    }
+    const denied = await runIsolatedCli(["hooks", "codex-pre-tool-use", "@system"], {
+      cwd: home, home: user, stdin: JSON.stringify({ cwd: home, session_id: session, ...bash("ib tgsend hi") }),
+    });
+    expect(denied.exitCode).toBe(0);
+    expect(JSON.parse(denied.stdout).hookSpecificOutput).toMatchObject({
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("Cannot verify"),
+    });
+  }, 30_000);
+});

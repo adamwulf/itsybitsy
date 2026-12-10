@@ -1,0 +1,172 @@
+import { realpathSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { getCoordinatorHome, buildSystemCoordinatorSettings, getVerifiedSystemCodexLaunch, isSystemCodexSession, recordSystemCodexSession, type SystemCodexLaunch } from "../coordinator";
+import { userHome } from "../home";
+import { isValidSessionId } from "../validation";
+import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
+import { checkIbCommandAccess, checkPathAccess, checkSystemTelegramFilePath, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
+import type { CodexDispatcherEvent } from "./codex-dispatcher";
+import { buildSystemHookPolicy } from "./paths-table";
+import { buildSystemSessionStartContext } from "./session-start";
+import { findShellMetachar } from "./shell-metachar";
+import { buildCodexAllowOutput, buildCodexDenyOutput, SYSTEM_AGENT_ID } from "./shared";
+import { isBusyWaitBashCommand } from "./wait-hint";
+
+function object(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown> : null;
+}
+
+function isSystemCwd(value: unknown, home: string): value is string {
+  try {
+    return typeof value === "string" && isAbsolute(value) && realpathSync(value) === realpathSync(home);
+  } catch {
+    return false;
+  }
+}
+
+const CHECK_IN = "In Codex, ask workers to report back with ib send, then end your turn with WAITING. The watchdog sends waiting reminders for agents you started. If you need a later check on other agents, ask the user to prompt you again. ScheduleWakeup and the Cron tools are Claude tools. Do not sleep or poll.";
+
+async function systemContext(source: unknown, home: string): Promise<string> {
+  return await buildSystemSessionStartContext(source, home) + "\n\n" + CHECK_IN;
+}
+
+async function loadSystemPolicy(home: string): Promise<PathCheckContext> {
+  const { permissions } = await buildSystemCoordinatorSettings();
+  const { access, toolsIgnoringPaths } = await buildSystemHookPolicy(userHome());
+  return {
+    agentId: SYSTEM_AGENT_ID,
+    agentDir: home,
+    worktreePath: home,
+    agentsDir: join(home, "agents"),
+    rootRepo: home,
+    allowList: permissions.allow,
+    denyList: permissions.deny,
+    toolsIgnoringPaths,
+    access,
+    protectedWritePaths: systemProtectedWritePaths(home),
+  };
+}
+
+const SYSTEM_SHELL_TOOLS = new Set(["Bash", "exec_command", "shell_command"]);
+
+async function checkSystemCodexTool(
+  name: string,
+  input: Record<string, unknown>,
+  ctx: PathCheckContext,
+): Promise<HookDecision> {
+  const deny = (reason: string): HookDecision => ({ decision: "deny", reason });
+  const shell = SYSTEM_SHELL_TOOLS.has(name);
+  const policyName = shell ? "Bash" : name;
+  if (ctx.denyList?.some(pattern => toolMatchesPattern(name, input, pattern) || toolMatchesPattern(policyName, input, pattern))) {
+    return deny("Tool denied by system coordinator permissions");
+  }
+  if (!shell && name !== "ToolSearch" && !name.startsWith("mcp__")) {
+    return deny("This tool is unavailable to the system coordinator. Use an allowed ib command.");
+  }
+  const cwd = ctx.worktreePath;
+  if (shell) {
+    const { command, workdir, sandbox_permissions } = input;
+    if (typeof command === "string" && isBusyWaitBashCommand(command)) return deny(CHECK_IN);
+    if (typeof command !== "string" || !/^ib(?: |$)/.test(command)) return deny("System coordinator shell commands must run ib");
+    if (workdir !== undefined && !isSystemCwd(workdir, cwd)) return deny("Run ib from the system coordinator home");
+    if (sandbox_permissions !== undefined && sandbox_permissions !== "use_default") return deny("System coordinator shell commands cannot change sandbox permissions");
+    const hit = findShellMetachar(command);
+    if (hit) return deny(`Coordinator Bash commands cannot contain shell metacharacters outside quotes (found: ${hit}).`);
+    const ibDecision = await checkIbCommandAccess(command, SYSTEM_AGENT_ID, ctx.agentsDir, cwd)
+      ?? checkSystemTelegramFilePath(command, cwd, ctx);
+    if (ibDecision) return ibDecision;
+  }
+  return checkPathAccess({ toolName: policyName, invokedToolName: name, toolInput: input, cwd }, ctx);
+}
+
+interface HookOptions {
+  rawStdin?: string;
+  cwd?: string;
+  write?: (output: string) => unknown;
+  verifyCaller?: (launch: SystemCodexLaunch) => Promise<boolean>;
+}
+
+function sessionStartOutput(additionalContext = ""): string {
+  return JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext } });
+}
+
+export async function hookSystemCodexEvent(event: CodexDispatcherEvent, options: HookOptions = {}): Promise<void> {
+  const write = options.write ?? (output => process.stdout.write(output));
+  // The system coordinator's live turn state comes from its bound pane.
+  if (event === "user-prompt-submit" || event === "stop") {
+    write("{}");
+    return;
+  }
+  if (event === "session-start") {
+    write(await systemCodexOutput(event, options));
+    return;
+  }
+  // Codex treats its own hook timeout as a failed hook and proceeds. Settle
+  // first with a valid deny output even if a policy or process lookup stalls.
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const timeout = new Promise<string>(resolve => {
+      timer = setTimeout(() => resolve(buildCodexDenyOutput("System Codex permission check timed out")), 10_000);
+    });
+    write(await Promise.race([systemCodexOutput(event, options), timeout]));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function systemCodexOutput(event: "session-start" | "pre-tool-use", options: HookOptions): Promise<string> {
+  const deny = (reason: string) => event === "pre-tool-use" ? buildCodexDenyOutput(reason) : sessionStartOutput();
+  const home = getCoordinatorHome();
+  try {
+    const raw = options.rawStdin ?? await new Response(Bun.stdin.stream()).text();
+    const data = object(JSON.parse(raw));
+    const sessionId = data?.session_id ?? data?.sessionId;
+    if (!data || !isSystemCwd(options.cwd ?? process.cwd(), home) || !isSystemCwd(data.cwd, home) ||
+        typeof sessionId !== "string" || !isValidSessionId(sessionId)) {
+      return deny("Invalid system Codex hook session or working directory");
+    }
+    const launch = await getVerifiedSystemCodexLaunch(home);
+    const verify = options.verifyCaller ?? isSystemCodexLaunchCaller;
+    if (!launch || !await verify(launch)) {
+      return deny("Cannot verify the system Codex launch and caller");
+    }
+    if (event === "session-start") {
+      const context = await systemContext(data.source, home);
+      if (!recordSystemCodexSession(launch, sessionId, home, data.source)) {
+        return deny("System Codex session does not match the launch");
+      }
+      return sessionStartOutput(context);
+    }
+    if (!isSystemCodexSession(launch, sessionId, home)) {
+      return deny("System Codex has no verified SessionStart for this session");
+    }
+    const toolInput = object(data.tool_input);
+    if (typeof data.tool_name !== "string" || !toolInput) {
+      return deny("Invalid system Codex tool input");
+    }
+    const decision = await checkSystemCodexTool(data.tool_name, toolInput, await loadSystemPolicy(home));
+    return decision.decision === "deny" ? deny(decision.reason) : buildCodexAllowOutput(toolInput);
+  } catch (error) {
+    return deny(`System Codex hook failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** Exercise the same policy and role builders without claiming a live identity. */
+export async function hookSystemCodexDryRun(event: CodexDispatcherEvent): Promise<void> {
+  const home = getCoordinatorHome();
+  if (!isSystemCwd(process.cwd(), home)) throw new Error("Run the system Codex hook preflight from the coordinator home");
+  if (event === "pre-tool-use") {
+    const policy = await loadSystemPolicy(home);
+    const allow = await checkSystemCodexTool("Bash", { command: "ib list" }, policy);
+    const deny = await checkSystemCodexTool("apply_patch", { command: "*** Begin Patch" }, policy);
+    if (allow.decision !== "allow" || deny.decision !== "deny") {
+      throw new Error(`System Codex hook policy preflight failed (${allow.reason}, ${deny.reason})`);
+    }
+    JSON.parse(buildCodexAllowOutput({ command: "ib list" }));
+    JSON.parse(buildCodexDenyOutput(deny.reason));
+  } else if (event === "session-start") {
+    const context = await systemContext("compact", home);
+    JSON.parse(sessionStartOutput(context));
+  }
+}

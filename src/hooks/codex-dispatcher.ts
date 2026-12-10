@@ -22,7 +22,7 @@
  */
 
 import { isValidAgentId } from "../validation";
-import { buildCodexDenyOutput } from "./shared";
+import { buildCodexDenyOutput, SYSTEM_AGENT_ID } from "./shared";
 
 const SESSION_START_NOOP = JSON.stringify({
   hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "" },
@@ -67,6 +67,10 @@ async function defaultInvokeHandler(
   event: CodexDispatcherEvent,
   agentId: string,
 ): Promise<void> {
+  if (agentId === SYSTEM_AGENT_ID) {
+    const { hookSystemCodexEvent } = await import("./system-codex");
+    return hookSystemCodexEvent(event);
+  }
   if (event === "pre-tool-use") {
     const { hookCodexPreToolUse } = await import("./codex-pre-tool-use");
     return hookCodexPreToolUse(agentId);
@@ -87,6 +91,10 @@ async function defaultInvokeDryRun(
   event: CodexDispatcherEvent,
   agentId: string,
 ): Promise<void> {
+  if (agentId === SYSTEM_AGENT_ID) {
+    const { hookSystemCodexDryRun } = await import("./system-codex");
+    return hookSystemCodexDryRun(event);
+  }
   if (event === "pre-tool-use") {
     const { hookCodexPreToolUseDryRun } = await import("./codex-pre-tool-use");
     return hookCodexPreToolUseDryRun(agentId);
@@ -119,14 +127,14 @@ export async function runCodexDispatcher(
   const invokeHandler = deps.invokeHandler ?? defaultInvokeHandler;
   const invokeDryRun = deps.invokeDryRun ?? defaultInvokeDryRun;
 
-  if (!rawAgentId) {
-    const payload = dispatcherFailureOutput(event, "missing agent-id");
-    write(payload);
-    return { exitCode: 0, wrote: payload };
-  }
-  if (!isValidAgentId(rawAgentId)) {
-    const payload = dispatcherFailureOutput(event, "invalid agent-id");
-    write(payload);
+  if (!rawAgentId || (rawAgentId !== SYSTEM_AGENT_ID && !isValidAgentId(rawAgentId))) {
+    const reason = rawAgentId ? "invalid agent-id" : "missing agent-id";
+    if (options.dryRun) {
+      process.stderr.write(reason + "\n");
+      return { exitCode: 1, wrote: "" };
+    }
+    const payload = dispatcherFailureOutput(event, reason);
+    try { write(payload); } catch { /* stdout unavailable */ }
     return { exitCode: 0, wrote: payload };
   }
 

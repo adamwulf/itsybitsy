@@ -2,8 +2,11 @@
 name: system-coordinator
 description: System coordinator layer (permissions, prompt, optional model and Remote Control for @system)
 spawnable: false
-# Optional model selector, for example codex:gpt-6.2-sol or lmstudio:<model-id>.
-# Remote Control applies to Claude Code on the next coordinator launch.
+# Set model to claude:<model>, codex:<model>, or lmstudio:<model-id>.
+# LM Studio accepts a comma-separated list in preference order. The default
+# is claude:opus. Changes apply the next time the coordinator launches.
+# model: claude:opus
+# On Claude, true enables Remote Control (claude.ai/code and the Claude app).
 remoteControl: false
 permissions:
   allow:

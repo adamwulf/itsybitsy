@@ -337,6 +337,8 @@ export function systemProtectedWritePaths(itsybitsyHome: string): ProtectedWrite
     file("config.json"),
     file("repos.json"),
     file("layout.json"),
+    file("coordinator-codex-launch.json"),
+    file("coordinator-codex-session.json"),
     dir("sealed"),
     dir("peer-outbox"),
     ...transferStagingGuards(),
@@ -1399,6 +1401,21 @@ function tokenizeIbOperands(command: string): string[] | null {
 function literalWord(raw: string): string | undefined {
   if (!/^(?:[\w@./:+%-]|\\[^\r\n]|'[^']*'|"(?:[^"\\$`]|\\["\\$`])*")+$/.test(raw)) return undefined;
   return splitShellWord(raw).join("");
+}
+
+/** A system Codex attachment is an explicit file read, including relative paths. */
+export function checkSystemTelegramFilePath(command: string, cwd: string, ctx: PathCheckContext): HookDecision | null {
+  const words = tokenizeIbOperands(command.replace(/\\\r?\n/g, ""));
+  if (!words || literalWord(words[1] ?? "") !== "tgsendfile") return null;
+  for (const raw of words.slice(2)) {
+    const relativeToHome = raw.startsWith("~/") ? literalWord(raw.slice(2)) : undefined;
+    const path = relativeToHome === undefined ? literalWord(raw) : join(userHome(), relativeToHome);
+    if (path === "--photo" || path === "--document") continue;
+    if (!path) return { decision: "deny", reason: "ib tgsendfile requires a literal file path" };
+    const result = checkFilePath(path, cwd, "Read", ctx);
+    return result.decision === "deny" ? result : null;
+  }
+  return null;
 }
 
 function parseManagerOperand(words: string[]): { subcommand: string; targetId: string } | null {

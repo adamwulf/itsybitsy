@@ -17,11 +17,12 @@
 
 import { userHome } from "./home";
 import { join } from "path";
-import { isValidAgentId, isValidContextWindow } from "./validation";
+import { isValidAgentId, isValidContextWindow, shellQuote } from "./validation";
 import { getCoordinatorHome } from "./coordinator";
 import { orderedEntryMatches, prepareAccessTable } from "./sandbox";
 import type { CodexBackedCli } from "./agent-cli";
 import { LM_STUDIO_BASE_URL } from "./lmstudio";
+import { SYSTEM_AGENT_ID } from "./hooks/shared";
 
 /** Hook events codex fires that itsybitsy registers a handler for. */
 export type CodexHookEvent = "PreToolUse" | "SessionStart" | "UserPromptSubmit" | "Stop";
@@ -36,6 +37,10 @@ const HOOK_DISPATCHER: Record<CodexHookEvent, string> = {
   UserPromptSubmit: "codex-user-prompt-submit",
   Stop: "codex-stop",
 };
+
+export function codexHookSubcommand(event: CodexHookEvent): string {
+  return HOOK_DISPATCHER[event];
+}
 
 /**
  * Hook events registered on every codex agent spawn, in stable order.
@@ -219,9 +224,15 @@ export function renderCodexHookFlagPayload(
   agentId: string,
   timeoutSecs: number,
 ): string {
-  const cmd = `${ibBinaryPath} hooks ${HOOK_DISPATCHER[event]} ${agentId}`;
+  const system = agentId === SYSTEM_AGENT_ID;
+  const dispatch = `${system ? shellQuote(ibBinaryPath) : ibBinaryPath} hooks ${HOOK_DISPATCHER[event]} ${agentId}`;
+  // Codex treats exit 2 as a block for PreToolUse. Keep the guard in the
+  // command interpreted by Codex so it still runs if ib cannot be started.
+  const cmd = system && event === "PreToolUse"
+    ? `${dispatch} || exit 2`
+    : dispatch;
   const contextLimit = event === "SessionStart" ? ",additionalContextLimit=0" : "";
-  return `hooks.${event}=[{matcher=".*",hooks=[{type="command",command="${cmd}",timeout=${timeoutSecs}${contextLimit}}]}]`;
+  return `hooks.${event}=[{matcher=".*",hooks=[{type="command",command=${JSON.stringify(cmd)},timeout=${timeoutSecs}${contextLimit}}]}]`;
 }
 
 /**
@@ -316,6 +327,7 @@ export function renderCodexPermissionProfileOverrides(
  */
 export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLaunchArgs {
   const { ibBinaryPath, agentId, agentDir } = input;
+  const system = agentId === SYSTEM_AGENT_ID;
   const timeoutSecs = input.timeoutSecs ?? DEFAULT_CODEX_HOOK_TIMEOUT_SECS;
 
   if (!isCodexSafeBinaryPath(ibBinaryPath)) {
@@ -324,7 +336,7 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
         `Reinstall ib to a path made of printable ASCII with no apostrophes, quotes, or backslashes.`,
     );
   }
-  if (!isValidAgentId(agentId)) {
+  if (!system && !isValidAgentId(agentId)) {
     throw new Error(`Invalid agent id for codex launch: ${JSON.stringify(agentId)}`);
   }
   // agentDir is interpolated into the inline `-c log_dir="…"` TOML string
@@ -368,7 +380,7 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
         `Reinstall ib so the coordinator home lives at a path made of printable ASCII with no apostrophes, quotes, or backslashes.`,
     );
   }
-  args.push("--add-dir", coordinatorHome);
+  if (!system) args.push("--add-dir", coordinatorHome);
   // macOS only: grant write access to ~/Library/Caches. macOS toolchains
   // (SwiftPM, xcodebuild's manifest loader, Homebrew helpers, Xcode itself)
   // write diagnostics, package manifests, and intermediate artifacts here
@@ -385,7 +397,7 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
   // `Library/Caches` — which codex would either reject or resolve relative to
   // its cwd (the worktree), silently widening the worktree allowlist without
   // granting the intended cache directory.
-  if (process.platform === "darwin") {
+  if (!system && process.platform === "darwin") {
     const libraryCaches = join(userHome(), "Library", "Caches");
     if (!isCodexSafeBinaryPath(libraryCaches)) {
       throw new Error(
@@ -414,6 +426,9 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
   // side enforces this via the intercept-task hook; this is the codex
   // equivalent — codex's native tools cannot fire if the feature is off.
   args.push("-c", "features.multi_agent=false");
+  if (system) {
+    args.push("-c", 'web_search="disabled"', "-c", "features.image_generation=false", "-c", "allow_login_shell=false");
+  }
   // Allow outbound network access. Claude agents already have unrestricted
   // network; matching that for codex unblocks SwiftPM / package-manager
   // fetches (e.g. xcodebuild resolving GitHub-hosted deps). Outside our kernel

@@ -68,13 +68,13 @@ export function findCodexFooterIndex(lines: string[]): number {
 }
 
 /** A recognized, empty Codex composer is safe for queued input. */
-export function hasReadyCodexComposer(tmuxOutput: string): boolean {
+export function hasReadyCodexComposer(tmuxOutput: string, options?: { allowCompletedTurn?: boolean }): boolean {
   const rawLines = stripTrailingBlanks(tmuxOutput.split("\n"));
   if (rawLines.length === 0) return false;
   const plainLines = rawLines.map(stripAnsi);
 
   const paneState = parseCodexState(plainLines.join("\n")).state;
-  if (paneState === "running" || paneState === "complete") return false;
+  if (paneState === "running" || (paneState === "complete" && !options?.allowCompletedTurn)) return false;
   const footerIdx = findCodexFooterIndex(plainLines);
   if (footerIdx < 0) return false;
   if (plainLines.slice(footerIdx).some(line => /\bto (?:queue message|interrupt)\b/i.test(line))) return false;

@@ -98,6 +98,18 @@ describe("isCodexSafeBinaryPath", () => {
 });
 
 describe("renderCodexHookFlagPayload", () => {
+  test("system PreToolUse uses a quoted absolute dispatcher and falls back to Codex exit 2", async () => {
+    const path = "/missing fixture/ib";
+    const flag = renderCodexHookFlagPayload("PreToolUse", path, "@system", 30);
+    const parsed = Bun.TOML.parse(flag) as {
+      hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> };
+    };
+    const command = parsed.hooks.PreToolUse[0]!.hooks[0]!.command;
+    expect(command).toBe("'/missing fixture/ib' hooks codex-pre-tool-use @system || exit 2");
+    const proc = Bun.spawn(["/bin/bash", "-c", command], { stderr: "ignore" });
+    expect(await proc.exited).toBe(2);
+  });
+
   test("emits a single hooks.<Event>=[...] payload with the right event name", () => {
     const out = renderCodexHookFlagPayload("PreToolUse", "/usr/local/bin/ib", "agent-abc123", 30);
     expect(out.startsWith("hooks.PreToolUse=[")).toBe(true);

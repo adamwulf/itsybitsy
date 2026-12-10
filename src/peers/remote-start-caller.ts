@@ -5,7 +5,7 @@ import { execFile } from "node:child_process";
 import { basename } from "node:path";
 import { promisify } from "node:util";
 import { CLAUDE_PID_START_MARGIN_SECONDS } from "../agents";
-import { coordinatorSenderPanePid, localCoordinatorLaunchPanePid, localRegisteredCoordinatorPanePid } from "../coordinator";
+import { coordinatorSenderPanePid, getLocalVerifiedSystemCodexLaunch, hasSystemCodexLaunchRecord, localCoordinatorLaunchPanePid, localRegisteredCoordinatorPanePid, type SystemCodexLaunch } from "../coordinator";
 import { resolveDashboardCaller } from "../no-worktree-caller";
 
 interface DashboardCaller {
@@ -157,6 +157,10 @@ export async function isSystemPaneCaller(
   readPane = coordinatorSenderPanePid,
   readTable = readProcessTable,
 ): Promise<boolean> {
+  if (readPane === coordinatorSenderPanePid && hasSystemCodexLaunchRecord()) {
+    const launch = await getLocalVerifiedSystemCodexLaunch();
+    return launch !== null && await isSystemCodexLaunchCaller(launch, pid, readTable);
+  }
   return await systemPaneAncestry(pid, async () => ({ pane: await readPane(), requireClaude: false }), readTable);
 }
 
@@ -167,12 +171,31 @@ export async function isLocalSystemPaneCaller(
   readLaunchPane = localCoordinatorLaunchPanePid,
   readTable = readProcessTable,
 ): Promise<boolean> {
+  if (readRegisteredPane === localRegisteredCoordinatorPanePid && hasSystemCodexLaunchRecord()) {
+    const launch = await getLocalVerifiedSystemCodexLaunch();
+    return launch !== null && await isSystemCodexLaunchCaller(launch, pid, readTable);
+  }
   return await systemPaneAncestry(pid, async () => {
     const pane = await readRegisteredPane().catch(() => null);
     return pane === null
       ? { pane: await readLaunchPane(), requireClaude: true }
       : { pane, requireClaude: false };
   }, readTable);
+}
+
+/** The original pane process is exec'd into Codex. Require its PID, epoch and
+ * name in the caller's ancestry, not an environment marker or reported cwd. */
+export async function isSystemCodexLaunchCaller(
+  launch: SystemCodexLaunch,
+  pid = process.pid,
+  readTable = readProcessTable,
+): Promise<boolean> {
+  if (pid === launch.panePid) return false;
+  const signal = AbortSignal.timeout(2000);
+  const ancestors = await readAncestors(pid, readTable, signal);
+  const pane = ancestors?.get(launch.panePid);
+  return !signal.aborted && pane !== undefined && pane.names.includes("codex") &&
+    Date.parse(pane.started) / 1000 === launch.startedAt;
 }
 
 async function systemPaneAncestry(

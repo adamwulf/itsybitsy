@@ -753,9 +753,9 @@ function recordCoordinatorSessionId(data: Record<string, unknown>): void {
  * `ib` is not the `./ib` that bounce.sh builds; either way, merged ib work is
  * not live.
  */
-function consumeBounceNote(source: unknown): string {
+function consumeBounceNote(source: unknown, home = systemCoordinatorHome()): string {
   if (source === "compact" || source === "clear") return "";
-  const path = join(systemCoordinatorHome(), "coordinator-bounce.json");
+  const path = join(home, "coordinator-bounce.json");
   let bouncedAt: unknown;
   try {
     bouncedAt = JSON.parse(readFileSync(path, "utf8")).bounced_at;
@@ -824,6 +824,20 @@ async function flagOversizedInstructions(ctx: SessionContext, agentDir: string, 
   }
 }
 
+export async function buildSystemSessionStartContext(source: unknown, home?: string): Promise<string> {
+  const systemCtx: SessionContext = {
+    role: "coordinator",
+    agentId: SYSTEM_AGENT_ID,
+    agentManager: "",
+    parentBranch: "",
+    branchName: "",
+    worktreePath: "",
+    rootRepoPath: "",
+    agentType: SYSTEM_COORDINATOR_TYPE,
+  };
+  return await generateInstructions(systemCtx) + consumeBounceNote(source, home);
+}
+
 export async function hookSessionStart(rawStdin?: string, agentIdArg?: string): Promise<void> {
   const raw = rawStdin ?? await new Response(Bun.stdin.stream()).text();
   let parsed: unknown;
@@ -856,21 +870,10 @@ export async function hookSessionStart(rawStdin?: string, agentIdArg?: string): 
     // path can cross-check its transcript-scan choice. Must not change the
     // additionalContext output below (byte-identical) or the exit behavior.
     recordCoordinatorSessionId(data);
-    const systemCtx: SessionContext = {
-      role: "coordinator",
-      agentId: SYSTEM_AGENT_ID,
-      agentManager: "",
-      parentBranch: "",
-      branchName: "",
-      worktreePath: "",
-      rootRepoPath: "",
-      agentType: SYSTEM_COORDINATOR_TYPE,
-    };
-    const instructions = await generateInstructions(systemCtx);
     const output = {
       hookSpecificOutput: {
         hookEventName: "SessionStart",
-        additionalContext: instructions + consumeBounceNote(data.source),
+        additionalContext: await buildSystemSessionStartContext(data.source),
       },
     };
     process.stdout.write(JSON.stringify(output));

@@ -50,7 +50,15 @@ import {
   coordinatorAutopromptSendCtx,
   coordinatorOutboxDrainCtx,
   isCoordinatorReadyForAutoprompt,
+  getActiveSystemCoordinatorCli,
+  getActiveSystemCoordinatorModel,
+  getActiveSystemCoordinatorSessionId,
+  getVerifiedSystemCodexLaunch,
+  recordSystemCodexSession,
+  shouldDeferSystemCoordinatorDelivery,
 } from "./coordinator";
+import { processStartEpochSecondsCtx } from "./agents";
+import { lmStudioSpawnCtx } from "./lmstudio";
 import { encodeClaudeProjectPath } from "./auto-compact";
 import { spawnCtx as tmuxSpawnCtx } from "./tmux-poller";
 import { setWatchLogPath, resetWatchLogPath } from "./watch-log";
@@ -556,7 +564,7 @@ describe("ensureSystemCoordinator", () => {
       });
       await ensureSystemCoordinator();
       await waitForCoordinatorPaneRegistration();
-      expect(await Bun.file(path).json()).toEqual({ executable: exe, socket, paneId: "%22" });
+      expect(await Bun.file(path).json()).toEqual({ executable: exe, socket, paneId: "%22", model: "claude:opus" });
       expect((await stat(path)).mode & 0o777).toBe(0o600);
       registrationOK = false;
       await ensureSystemCoordinator();
@@ -1886,6 +1894,229 @@ describe("ensureSystemCoordinator", () => {
 // -------------------------------------------------------------------
 // waitForCoordinatorReady
 // -------------------------------------------------------------------
+describe("system Codex coordinator lifecycle", () => {
+  const firstId = "11111111-1111-1111-1111-111111111111";
+  const readyPane = "╭─ OpenAI Codex (v0.174.0) ─╮\n\n›\n\n  gpt-5.4 high · Context 25% left\n";
+  let account: string;
+  let home: string;
+  let oldPath: string | undefined;
+  let output: string;
+  let screenCommand: string;
+  let selectedPane: string;
+  let startedAt: number;
+  let hasSession: boolean;
+  let preflightFailure: "nonzero" | "legacy-output" | null;
+  let resumeFails: boolean;
+  let launchNonce: string;
+  let calls: string[][];
+
+  async function select(model: string) {
+    await Bun.write(join(home, "agent-types", "system-coordinator.md"),
+      `---\nname: system-coordinator\nspawnable: false\nmodel: ${model}\nremoteControl: true\n---\nSystem coordinator role\n`);
+  }
+
+  beforeEach(async () => {
+    account = await mkdtemp(join(tmpdir(), "coord-codex-test-"));
+    home = join(account, ".itsybitsy");
+    await mkdir(join(home, "agent-types"), { recursive: true });
+    await Bun.write(join(home, "agent-types", "_all.md"), "---\nname: _all\nspawnable: false\n---\n");
+    setUserHome(account);
+    setCoordinatorHome(home);
+    setCoordinatorSleepFn(async () => {});
+    setWatchLogPath(join(home, "watch.log"));
+    oldPath = process.env.PATH;
+    for (const name of ["codex", "ib", "tmux"]) {
+      const path = join(account, name);
+      await Bun.write(path, "#!/bin/sh\nexit 99\n");
+      await chmod(path, 0o700);
+    }
+    process.env.PATH = `${account}:${oldPath ?? ""}`;
+    calls = [];
+    output = readyPane;
+    screenCommand = "bash";
+    selectedPane = "%22";
+    hasSession = false;
+    preflightFailure = null;
+    resumeFails = false;
+    launchNonce = "";
+    startedAt = 1_770_000_000;
+    processStartEpochSecondsCtx.set(pid => pid === 101 ? startedAt : null);
+    lmStudioSpawnCtx.set(cmd => {
+      const list = cmd.at(-1)?.includes("/api/")
+        ? { models: [{ loaded_instances: [{ id: "local/model", config: { context_length: 4096 } }] }] }
+        : { data: [{ id: "local/model" }] };
+      return { stdout: new Response(JSON.stringify(list)).body!, exited: Promise.resolve(0) };
+    });
+    coordinatorSpawnCtx.set((cmd, opts) => {
+      calls.push(cmd);
+      let stdout = "";
+      let code = 0;
+      if (cmd[1] === "hooks") {
+        expect(opts?.cwd).toBe(home);
+        expect(cmd.slice(3)).toEqual(["@system", "--dry-run"]);
+        if (preflightFailure === "nonzero") code = 1;
+        if (preflightFailure === "legacy-output") stdout = '{"hookSpecificOutput":{"permissionDecision":"deny"}}';
+      } else if (cmd.includes("has-session")) code = hasSession ? 0 : 1;
+      else if (cmd.includes("new-session")) {
+        stdout = "%22\t/test/socket";
+        hasSession = true;
+      } else if (cmd.includes("kill-pane") || cmd.includes("kill-session")) {
+        screenCommand = "bash";
+        hasSession = false;
+      } else if (cmd.includes("send-keys")) {
+        screenCommand = "codex";
+        if (resumeFails) output = cmd.at(-2)?.includes("'resume'") ? "cannot find saved session" : readyPane;
+      } else if (cmd.includes("@ib-system-codex-launch") && cmd.includes("set-option")) {
+        launchNonce = cmd[cmd.indexOf("@ib-system-codex-launch") + 1]!;
+        stdout = "101";
+      } else if (cmd.includes("display-message")) {
+        const target = cmd[cmd.indexOf("-t") + 1];
+        const pane = target === "%22" ? target : selectedPane;
+        stdout = cmd.at(-1)?.includes("pane_dead")
+          ? `ib-coordinator\t${pane}\t0\t101\t${screenCommand}\t${launchNonce}`
+          : screenCommand;
+      } else if (cmd.includes("capture-pane")) stdout = output;
+      return { stdout: mockStream(stdout), stderr: emptyStream(), exited: Promise.resolve(code) };
+    });
+  });
+
+  afterEach(async () => {
+    await waitForCoordinatorPaneRegistration();
+    process.env.PATH = oldPath;
+    processStartEpochSecondsCtx.reset();
+    lmStudioSpawnCtx.reset();
+    coordinatorSpawnCtx.reset();
+    resetCoordinatorHome();
+    resetCoordinatorSleepFn();
+    resetWatchLogPath();
+    resetUserHome();
+    await rm(account, { recursive: true, force: true });
+  });
+
+  test.each([
+    { selector: "codex:gpt-5.4", model: "codex:gpt-5.4", cli: "codex" },
+    { selector: "lmstudio:missing, local/model", model: "lmstudio:local/model", cli: "lmstudio" },
+  ])("preflights and adopts a live $cli pane without waiting for the first user prompt", async ({ selector, model, cli }) => {
+    await select(selector);
+    await ensureSystemCoordinator();
+    expect(calls.filter(cmd => cmd[1] === "hooks")).toHaveLength(4);
+    expect(calls.findIndex(cmd => cmd[1] === "hooks")).toBeLessThan(calls.findIndex(cmd => cmd.includes("new-session")));
+    const launchKeys = calls.find(cmd => cmd.includes("send-keys"))?.at(-2);
+    expect(launchKeys).toStartWith("exec /usr/bin/env");
+    expect(launchKeys).toContain("hooks.PreToolUse");
+    expect(launchKeys).toContain("features.multi_agent=false");
+    expect(launchKeys).not.toContain("--remote-control");
+    expect(launchKeys).not.toContain("--channels");
+    if (cli === "lmstudio") {
+      expect(launchKeys).toContain("'local/model'");
+      expect(launchKeys).toContain("model_context_window=4096");
+      expect(launchKeys).toContain("itsybitsy_lmstudio");
+    }
+    expect(await getActiveSystemCoordinatorSessionId()).toBeNull();
+    expect(await shouldDeferSystemCoordinatorDelivery()).toBe(false);
+
+    // Subsequent watchers adopt the persisted backend even after the
+    // frontmatter selects a different backend for the next restart.
+    await select("claude:sonnet");
+    await ensureSystemCoordinator();
+    expect(getLastCoordinatorSpawnMode()).toBe("existing");
+    expect(await getActiveSystemCoordinatorCli()).toBe(cli);
+    expect(await getActiveSystemCoordinatorModel()).toBe(model);
+    expect(calls.filter(cmd => cmd.includes("new-session"))).toHaveLength(1);
+
+    selectedPane = "%23";
+    expect(await shouldDeferSystemCoordinatorDelivery()).toBe(true);
+    selectedPane = "%22";
+    output = readyPane.replace("›", "› a human draft");
+    expect(await shouldDeferSystemCoordinatorDelivery()).toBe(true);
+    output = readyPane.replace("›", "Working (5s • esc to interrupt)\n\n›");
+    expect(await shouldDeferSystemCoordinatorDelivery()).toBe(true);
+    expect(await detectSystemCoordinatorState()).toBe("running");
+    startedAt++;
+    expect(await getVerifiedSystemCodexLaunch()).toBeNull();
+    expect(await shouldDeferSystemCoordinatorDelivery()).toBe(true);
+  });
+
+  test("binds resume to the exact model and clears it across a switch and a fresh restart", async () => {
+    await select("codex:gpt-5.4");
+    await ensureSystemCoordinator();
+    const launch = (await getVerifiedSystemCodexLaunch())!;
+    expect(recordSystemCodexSession(launch, firstId)).toBe(true);
+    await restartSystemCoordinator();
+    expect(calls.filter(cmd => cmd.includes("send-keys")).at(-1)?.at(-2)).toContain(`'resume' '${firstId}'`);
+    expect(getLastCoordinatorSpawnMode()).toBe("resumed");
+    expect(await getActiveSystemCoordinatorSessionId()).toBeNull();
+    expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
+    await select("lmstudio:local/model");
+    await restartSystemCoordinator();
+    expect(getLastCoordinatorSpawnMode()).toBe("fresh");
+    expect(await Bun.file(join(home, "coordinator-codex-session.json")).exists()).toBe(false);
+    await select("codex:gpt-5.4");
+    await restartSystemCoordinator();
+    expect(getLastCoordinatorSpawnMode()).toBe("fresh");
+    expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
+    await Bun.write(join(home, "coordinator.refs"), `${process.pid}\n`);
+    expect(await restartSystemCoordinatorFresh()).toBe(true);
+    expect(getLastCoordinatorSpawnMode()).toBe("fresh");
+    expect(await getActiveSystemCoordinatorSessionId()).toBeNull();
+    expect(await Bun.file(join(home, "coordinator.refs")).text()).toBe(`${process.pid}\n`);
+  });
+
+  test("keeps the existing pane when preflight fails and removes an unready launch", async () => {
+    await select("codex:gpt-5.4");
+    hasSession = true;
+    preflightFailure = "nonzero";
+    await expect(restartSystemCoordinatorFresh()).rejects.toThrow("codex-pre-tool-use preflight failed");
+    preflightFailure = "legacy-output";
+    await expect(restartSystemCoordinator()).rejects.toThrow("installed ib does not support the system hook");
+    expect(calls.some(cmd => cmd.includes("kill-session") || cmd.includes("new-session"))).toBe(false);
+    preflightFailure = null;
+    hasSession = false;
+    output = "login required";
+    await expect(ensureSystemCoordinator()).rejects.toThrow("did not reach a verified ready prompt");
+    expect(calls.some(cmd => cmd.includes("kill-pane") && cmd.includes("%22"))).toBe(true);
+    expect(await shouldDeferSystemCoordinatorDelivery()).toBe(true);
+  });
+
+  test("replaces a failed saved-session resume with a fresh Codex pane", async () => {
+    await select("codex:gpt-5.4");
+    await ensureSystemCoordinator();
+    expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
+    resumeFails = true;
+    await restartSystemCoordinator();
+    expect(calls.filter(cmd => cmd.includes("send-keys")).map(cmd => cmd.at(-2)?.includes("'resume'"))).toEqual([false, true, false]);
+    expect(calls.filter(cmd => cmd.includes("kill-pane"))).toHaveLength(1);
+    expect(getLastCoordinatorSpawnMode()).toBe("fresh");
+    expect(await getActiveSystemCoordinatorSessionId()).toBeNull();
+  });
+
+  test("drains the ready Codex pane and uses its session context for autoprompt", async () => {
+    await select("lmstudio:local/model");
+    await ensureSystemCoordinator();
+    const prompts: unknown[] = [];
+    let drains = 0;
+    coordinatorOutboxDrainCtx.set(async () => { drains++; });
+    autopromptConfigResolverCtx.set(async () => ({ thresholds: [30], prompt: "Context at {CONTEXT}%" }));
+    coordinatorAutopromptSendCtx.set(async (message, meta) => {
+      prompts.push({ message, sessionId: meta?.sessionId });
+      return { ok: true, stderr: "" };
+    });
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(drains).toBe(1);
+    expect(prompts).toEqual([]);
+    expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(drains).toBe(2);
+    expect(prompts).toEqual([{ message: "Context at 25%", sessionId: firstId }]);
+    output = readyPane.replace("›", "› unsent draft");
+    expect(await pollSystemCoordinator()).toBe("running");
+    await flushCoordinatorAutoprompt();
+    expect(drains).toBe(2);
+  });
+});
+
 describe("waitForCoordinatorReady", () => {
   let logDir: string;
   let logPath: string;

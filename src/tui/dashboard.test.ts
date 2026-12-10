@@ -9429,6 +9429,57 @@ describe("Git Status commit count (§11.4)", () => {
     expect(dashboard.infoPanel.gitHead).toBe("abc1234");
   });
 
+  test("counts a coordinator's worker commits and opens O against the live shared checkout HEAD", async () => {
+    const repo = await mkdtemp(join(tmpdir(), "ib-dashboard-shared-head-"));
+    const worker = makeAgent("agent-child", repo);
+    worker.meta.manager = "repo-coord";
+    const worktree = runtimeNames.agentWorktree(repo, worker.id);
+    const git = (cwd: string, ...args: string[]) => Bun.$`git ${args}`.cwd(cwd).quiet().then(result => result.text().trim());
+    const commit = (cwd: string, message: string, ...args: string[]) => git(cwd, "-c", "user.name=test", "-c", "user.email=test@example.org",
+      "-c", "commit.gpgsign=false", "commit", "-qm", message, ...args);
+    try {
+      await git(repo, "init", "-qb", "main", "--template=");
+      await commit(repo, "base", "--allow-empty");
+      await git(repo, "switch", "-qc", "topic/shared");
+      await Bun.write(join(repo, "existing.txt"), "shared before spawn\n");
+      await git(repo, "add", "existing.txt");
+      await commit(repo, "shared existing commit");
+      await Bun.write(join(runtimeNames.agentDir(repo, "repo-coord"), "meta.json"),
+        JSON.stringify({ id: "repo-coord", worktree: false, agentType: "repo-coordinator" }));
+      await git(repo, "worktree", "add", "-qb", `agent/${worker.id}`, worktree, "HEAD");
+      expect(await git(repo, "branch", "--list", "agent/repo-coord")).toBe("");
+      await Bun.write(join(worktree, "worker.txt"), "worker change\n");
+      await git(worktree, "add", "worker.txt");
+      await commit(worktree, "worker commit");
+      await Bun.write(join(repo, "later.txt"), "manager change\n");
+      await git(repo, "add", "later.txt");
+      await commit(repo, "shared commit after spawn");
+      const sharedTip = await git(repo, "rev-parse", "HEAD");
+
+      gitStatusSpawnCtx.set(Bun.spawn as SpawnFn);
+      const tool = join(repo, "diff-tool");
+      await writeFile(tool, '#!/bin/sh\nprintf "%s\\n" "$1" > ../diff-ref\nexec git diff "$1" -- > ../diff-output\n', { mode: 0o700 });
+      const dashboard = makeDashboard();
+      dashboard.diffTool = tool;
+      dashboard.onUpdate([worker], [makeFlatAgent(worker)], []);
+      await waitFor(() => dashboard.infoPanel.gitCommitCount === 1, { message: "the shared checkout commit count" });
+      expect(dashboard.infoPanel.gitHead).toBe(await git(worktree, "rev-parse", "--short", "HEAD"));
+
+      dashboard.handleInput("O");
+      await waitFor(() => dashboard.notice === `Opened diff vs shared checkout HEAD in ${tool}` &&
+        !agentActions.getDiffToolLaunching() && agentActions.getActiveDiffProc() === null, { message: "the shared checkout diff tool" });
+      const workerDir = runtimeNames.agentDir(repo, worker.id);
+      expect((await Bun.file(join(workerDir, "diff-ref")).text()).trim()).toBe(sharedTip);
+      const patch = await Bun.file(join(workerDir, "diff-output")).text();
+      expect(patch).toContain("+worker change");
+      expect(patch).toContain("-manager change");
+      expect(patch).not.toContain("existing.txt");
+    } finally {
+      agentActions.killActiveDiffProc();
+      await rm(repo, { recursive: true, force: true });
+    }
+  });
+
   test("counts against main for an agent with no manager", async () => {
     const ranges = fakeGit();
     const dashboard = makeDashboard();

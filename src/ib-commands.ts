@@ -3,6 +3,7 @@ import { fullyQualifiedAgentId } from "./tui/row-keys";
 import { initializeMachineName } from "./machine-name";
 import { getRepoId, readRepoId } from "./repo-id";
 import { ackOwner, coordinatorAckOwner, type AckCaller } from "./ack-ownership";
+import { agentReviewBase, hasSharedCheckoutManager, isSharedCheckoutCoordinator, sharedCheckoutHead } from "./agent-review-base";
 import { canonicalRepoPath, sameRepoPath } from "./repo-identity";
 export { getRepoId } from "./repo-id";
 import * as runtimeNames from "./runtime-names";
@@ -3562,7 +3563,7 @@ export async function renameAgent(agent: Agent, nickname: string | null): Promis
  *
  * 1. Check worktree directory exists
  * 2. Check no uncommitted changes in worktree
- * 3. Check main branch exists
+ * 3. Resolve the shared checkout HEAD for a repo coordinator's worker, or check main exists
  * 4. Check agent branch exists
  * 5. Run checkRebaseConflicts for conflict detection
  */
@@ -3601,35 +3602,43 @@ export async function mergeCheckAgent(agent: Agent, options?: {
       return { ok: false, exitCode: 1, stdout: "", stderr: worktreeCheck.stderr };
     }
 
-    // 2. Check main + agent branches exist
+    // 2. Resolve the target and check that the agent branch exists.
     const branchCheck = await timed("merge-check", "branch-resolve", async () => {
-      const mainRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", "refs/heads/main"]);
-      if (mainRef.exitCode !== 0) {
-        return { ok: false as const, stderr: "Main branch not found" };
+      let target = { ref: "main", label: "main" };
+      if (await hasSharedCheckoutManager(agent)) {
+        const sharedHead = await sharedCheckoutHead(agent.repoPath, run);
+        if ("error" in sharedHead) return { ok: false as const, stderr: sharedHead.error };
+        target = sharedHead;
+      } else {
+        const mainRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", "refs/heads/main"]);
+        if (mainRef.exitCode !== 0) {
+          return { ok: false as const, stderr: "Main branch not found" };
+        }
       }
       const branchRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", `refs/heads/${branchName}`]);
       if (branchRef.exitCode !== 0) {
         return { ok: false as const, stderr: `Branch '${branchName}' does not exist` };
       }
-      return { ok: true as const };
+      return { ok: true as const, target };
     });
     if (!branchCheck.ok) {
       return { ok: false, exitCode: 1, stdout: "", stderr: branchCheck.stderr };
     }
 
+    const { target } = branchCheck;
     // 3. Pre-rebase conflict check
     const conflictResult = await timed("merge-check", "conflict-detect", () =>
-      checkRebaseConflicts(agent.repoPath, "main", branchName, run)
+      checkRebaseConflicts(agent.repoPath, target.ref, branchName, run)
     );
     if (!conflictResult.ok) {
-      const message = describeConflictCheckFailure(conflictResult, branchName, "main");
+      const message = describeConflictCheckFailure(conflictResult, branchName, target.label);
       await logAgent(agentDir, `Merge check: pre-rebase conflict check failed:\n${message}`, !!options);
       return { ok: false, exitCode: 1, stdout: "", stderr: message };
     }
 
     // 4. Count commits
     const commitCount = await timed("merge-check", "commit-count", () =>
-      countCommitsAhead(agent.repoPath, "main", branchName, run)
+      countCommitsAhead(agent.repoPath, target.ref, branchName, run)
     );
 
     return {
@@ -7229,16 +7238,15 @@ async function spawnAgent(
       if (managerMeta.worker === true && managerMeta.canSpawnChildren !== true) {
         return { ok: false, exitCode: 1, stdout: "", stderr: `Error: '${manager}' is a worker agent and cannot manage sub-agents` };
       }
-      managerSharesRepoCheckout = managerMeta.worktree === false && managerMeta.agentType === REPO_COORDINATOR_TYPE;
+      managerSharesRepoCheckout = isSharedCheckoutCoordinator(managerMeta);
     } catch { /* ignore */ }
   }
 
   // 4a. Dirty-worktree gate. The check must inspect the repo the new worktree
   // is forked from — see baseRef computation in the worktree-add step:
-  //   baseRef = manager ? `agent/${manager}` : "HEAD"
-  // - manager set → parent agent's worktree at
+  // - manager with its own branch → parent agent's worktree at
   //   `<rootRepoPath>/.itsybitsy/agents/<manager>/repo`
-  // - no manager → `rootRepoPath`
+  // - shared-checkout repo coordinator or no manager → `rootRepoPath`
   // If the parent worktree path doesn't exist (e.g. agent was killed), fall
   // back to rootRepoPath rather than crashing — better to surface stale
   // host-repo dirt than to break the spawn entirely.
@@ -9042,7 +9050,7 @@ function gitDiffCmd(worktreePath: string, opts: DiffStatusOptions | undefined, .
   return ["git", "-C", worktreePath, "diff", ...(opts?.builtinDiff ? BUILTIN_DIFF_OPTIONS : []), ...args];
 }
 
-/** Compare the agent's committed branch tip with its merge base with the manager branch or main. */
+/** Compare the agent's committed branch tip with its merge base with its review base. */
 export async function diffAgent(agent: Agent, opts?: DiffStatusOptions & { stat?: boolean }): Promise<IbCommandResult> {
   const run = opts?.run ?? runDiffStatusGit;
   const worktreePath = runtimeNames.agentWorktree(agent.repoPath, agent.id);
@@ -9050,12 +9058,13 @@ export async function diffAgent(agent: Agent, opts?: DiffStatusOptions & { stat?
     return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' has no worktree` };
   }
 
-  const parentBranch = agent.meta.manager ? `refs/heads/agent/${agent.meta.manager}` : "refs/heads/main";
+  const base = await agentReviewBase(agent, run, true);
+  if ("error" in base) return { ok: false, exitCode: 1, stdout: "", stderr: base.error };
   const agentBranch = `refs/heads/agent/${agent.id}`;
 
-  const mergeBase = await run(["git", "-C", worktreePath, "merge-base", parentBranch, agentBranch]);
+  const mergeBase = await run(["git", "-C", worktreePath, "merge-base", base.ref, agentBranch]);
   if (mergeBase.exitCode !== 0) {
-    return { ok: false, exitCode: 1, stdout: "", stderr: `Failed to find merge-base between ${parentBranch} and ${agentBranch}: ${mergeBase.stderr}` };
+    return { ok: false, exitCode: 1, stdout: "", stderr: `Failed to find merge-base between ${base.label} and ${agentBranch}: ${mergeBase.stderr}` };
   }
 
   const diffCmd = opts?.stat
@@ -9113,7 +9122,7 @@ export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promi
   }
 
   const agentBranch = `agent/${agent.id}`;
-  const parentBranch = agent.meta.manager ? `agent/${agent.meta.manager}` : "main";
+  const base = await agentReviewBase(agent, run);
   const parts: string[] = [];
 
   // Header
@@ -9123,19 +9132,19 @@ export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promi
   parts.push("");
 
   // Get merge-base
-  const mb = await run(["git", "-C", worktreePath, "merge-base", parentBranch, agentBranch]);
-  if (mb.exitCode === 0 && mb.stdout) {
+  const mb = "ref" in base ? await run(["git", "-C", worktreePath, "merge-base", base.ref, agentBranch]) : null;
+  if (mb?.exitCode === 0 && mb.stdout && "label" in base) {
     // Commits
     const log = await run(["git", "-C", worktreePath, "log", "--oneline", `${mb.stdout}..${agentBranch}`]);
     const commitLines = log.stdout ? log.stdout.split("\n") : [];
     const commitCount = commitLines.length;
     if (commitCount > 0) {
-      parts.push(`═══ Commits (${commitCount}) vs ${parentBranch} ═══`);
+      parts.push(`═══ Commits (${commitCount}) vs ${base.label} ═══`);
       const formatted = await run(["git", "-C", worktreePath, "log", "--format=  %h %s", `${mb.stdout}..${agentBranch}`]);
       if (formatted.stdout) parts.push(formatted.stdout);
       parts.push("");
     } else {
-      parts.push(`═══ No commits vs ${parentBranch} ═══`);
+      parts.push(`═══ No commits vs ${base.label} ═══`);
       parts.push("");
     }
   }
@@ -9150,7 +9159,7 @@ export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promi
   }
 
   // File change summary
-  if (mb.exitCode === 0 && mb.stdout) {
+  if (mb?.exitCode === 0 && mb.stdout) {
     const stat = await run(gitDiffCmd(worktreePath, opts, "--stat", `${mb.stdout}..${agentBranch}`));
     if (stat.stdout) {
       const statLines = stat.stdout.split("\n");

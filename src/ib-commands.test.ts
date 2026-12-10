@@ -11839,23 +11839,41 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     resetNewAgentNoWorktreeCallerResolver();
   });
 
-  test("a shared Codex coordinator's worker branches from checkout HEAD and retains ownership", async () => {
+  test("a shared Codex coordinator's worker forks, reviews and merges against the shared checkout", async () => {
+    const git = (cwd: string, ...args: string[]) => Bun.$`git ${args}`.cwd(cwd).quiet().then(result => result.text().trim());
+    const commit = (cwd: string, subject: string) => git(cwd, "commit", "-qm", subject);
+    await git(tempDir, "init", "-qb", "main", "--template=");
+    await git(tempDir, "config", "user.name", "Test");
+    await git(tempDir, "config", "user.email", "test@example.com");
+    await git(tempDir, "config", "commit.gpgsign", "false");
+    await mkdir(join(tempDir, ".git", "info"), { recursive: true });
+    await Bun.write(join(tempDir, ".git", "info", "exclude"), ".itsybitsy/\nhome/\nconfig.json\n.claude/\n");
+    await Bun.write(join(tempDir, "base.txt"), "base\n");
+    await git(tempDir, "add", "base.txt");
+    await commit(tempDir, "initial commit");
+    const main = await git(tempDir, "rev-parse", "HEAD");
+    await git(tempDir, "switch", "-qc", "topic/shared");
+    const subdirectory = join(tempDir, "src");
+    await Bun.write(join(subdirectory, "existing.txt"), "shared work before spawn\n");
+    await git(tempDir, "add", "src/existing.txt");
+    await commit(tempDir, "existing shared work");
+    const fork = await git(tempDir, "rev-parse", "HEAD");
+
     const id = basename(tempDir);
     const coordinatorDir = join(agentsDir, id);
     const coordinatorMeta = { id, worktree: false, agentType: "repo-coordinator", model: "codex:gpt-5.4-mini" };
     await Bun.write(join(coordinatorDir, "meta.json"), JSON.stringify(coordinatorMeta));
-    const subdirectory = join(tempDir, "src");
-    await mkdir(subdirectory);
+    expect(await git(tempDir, "branch", "--list", `agent/${id}`)).toBe("");
     setNewAgentNoWorktreeCallerResolver(async (cwd) => {
       expect(cwd).toBe(subdirectory);
       return { meta: coordinatorMeta, agentDir: coordinatorDir, repoPath: tempDir, verifiedAncestry: true };
     });
     const fakeRunner = cleanWorktreeRunner();
-    // The checkout has HEAD and no coordinator branch. Model Git's real
-    // refusal when a worktree is requested from a branch that doesn't exist.
+    const realGit = Bun.spawn as SpawnFn;
     setNewAgentSpawnRunner((cmd, opts) => {
-      if (cmd[0] === "git" && cmd.includes("worktree") && cmd.includes("add") && cmd.at(-1) !== "HEAD") {
-        return makeSpawnResult("invalid reference: no coordinator branch", 128);
+      if (cmd[0] === "git" && cmd.includes("worktree") && cmd.includes("add")) {
+        spawnCalls.push(cmd);
+        return realGit(cmd, opts);
       }
       return fakeRunner(cmd, opts);
     });
@@ -11866,9 +11884,40 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(result).toMatchObject({ ok: true, stdout: "coord-child" });
     const checkout = spawnCalls.find((cmd) => cmd[0] === "git" && cmd.includes("worktree") && cmd.includes("add"));
     expect(checkout?.slice(-2)).toEqual(["agent/coord-child", "HEAD"]);
-    expect(await Bun.file(join(agentsDir, "coord-child", "meta.json")).json()).toMatchObject({
+    const childMeta = await Bun.file(join(agentsDir, "coord-child", "meta.json")).json();
+    expect(childMeta).toMatchObject({
       manager: id, spawned_by: { agent_id: `@${id}`, repo_path: realpathSync(tempDir) },
     });
+    const child = makeAgent("coord-child", tempDir, "running", childMeta);
+    const worktree = join(agentsDir, child.id, "repo");
+    expect(await git(worktree, "rev-parse", "HEAD")).toBe(fork);
+
+    await Bun.write(join(worktree, "worker.txt"), "worker work\n");
+    await git(worktree, "add", "worker.txt");
+    await commit(worktree, "worker change");
+    setDiffStatusSpawnRunner(realGit);
+    setMergeSpawnRunner(realGit);
+    try {
+      const diff = await diffAgent(child);
+      expect(diff).toMatchObject({ ok: true, stderr: "" });
+      expect(diff.stdout).toContain("+worker work");
+      expect(diff.stdout).not.toContain("existing.txt");
+      const status = await statusAgent(child);
+      expect(status.stdout).toContain("Commits (1) vs shared checkout HEAD");
+      expect(status.stdout).toContain("worker change");
+      expect(status.stdout).not.toContain("existing shared work");
+      const check = await mergeCheckAgent(child);
+      expect(check).toMatchObject({ ok: true, stdout: "Merge check passed: 1 commit(s), no conflicts, no uncommitted changes" });
+      const merged = await mergeAgent(child, tempDir, { keep: true });
+      expect(merged.stderr).toBe("");
+      expect(merged.stdout).toContain("Merged agent coord-child into topic/shared");
+      expect(await Bun.file(join(tempDir, "worker.txt")).text()).toBe("worker work\n");
+      expect(await git(tempDir, "rev-parse", "main")).toBe(main);
+      expect((await statusAgent(child)).stdout).toContain("No commits vs shared checkout HEAD");
+    } finally {
+      resetDiffStatusSpawnRunner();
+      resetMergeSpawnRunner();
+    }
   });
 
   test("unverifiable no-worktree caller fails closed before agent allocation", async () => {

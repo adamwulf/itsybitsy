@@ -62,7 +62,6 @@ import type { Agent, FlatEntry, RemoteEntry, PendingQuestion } from "../agents";
 import { agentWorktreePath } from "../agents";
 import { captureAgentDiff } from "../peers/agent-diff";
 import { GIT_STATUS_PROBE_MS, probeWorktreeGitStatus, type WorktreeCleanliness } from "../git-status";
-import { agentParentBranch } from "../agent-probe";
 import { SplitPane } from "./split-pane";
 import { TypePickerKeyboard } from "./type-picker-keyboard";
 import { installTerminalCleanup } from "./terminal-cleanup";
@@ -3598,7 +3597,7 @@ export class DashboardComponent implements Component {
     let commitCount: number | null;
     try {
       // Same parent rule as `ib status` / `ib diff`.
-      ({ cleanliness, head, commits: commitCount } = await probeWorktreeGitStatus(agentWorktreePath(agent), agentParentBranch(agent)));
+      ({ cleanliness, head, commits: commitCount } = await probeWorktreeGitStatus(agentWorktreePath(agent), agent));
     } finally {
       this.gitStatusInFlight = false;
     }

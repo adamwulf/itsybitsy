@@ -14,17 +14,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Agent } from "../agents";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
-import { agentWorktree } from "../runtime-names";
+import { agentDir, agentWorktree } from "../runtime-names";
 import { makeAgent, waitFor } from "../test-utils";
 import type { SpawnFn, SpawnResult } from "../types";
-import type { DeadlineTimer } from "./agent-reads";
+import { readAgentProbe, type DeadlineTimer } from "./agent-reads";
 import {
   captureAgentDiff, EMPTY_DIFF, MAX_AGENT_DIFF_BYTES, MAX_MANAGER_REF_CHARS, MissingDiffBaseError, PEER_AGENT_DIFF_DEADLINE_MS,
-  PEER_AGENT_DIFF_OUTPUT_BYTES, prepareDiffCopy, type AgentDiff, type AgentDiffBase, type AgentDiffBounds,
+  PEER_AGENT_DIFF_OUTPUT_BYTES, prepareDiffCopy, SHARED_CHECKOUT_DIFF_REF, type AgentDiff, type AgentDiffBase, type AgentDiffBounds,
 } from "./agent-diff";
 import { irohAddonLoaderCtx } from "./iroh";
 import {
-  DIFF_HASH_CHUNK_BYTES, PEER_CLOSE, PEER_MAX_REPLY_BYTES, PeerBusyReply, PeerErrorReply, requestAgentDiff, RightPaneReadSlots, serveTrustedConnection,
+  DIFF_HASH_CHUNK_BYTES, PEER_CLOSE, PEER_MAX_REPLY_BYTES, PeerBusyReply, PeerErrorReply, requestAgentDiff, requestAgentProbe, RightPaneReadSlots, serveTrustedConnection,
   type PeerResponderDeps,
 } from "./peer-link";
 import { encodeFrameHeader } from "./send-frame";
@@ -275,6 +275,46 @@ describe("the manager base (O) over real git repos", () => {
       expect(existsSync(join(cwd, "untracked.txt"))).toBe(false);
       // The viewer's own repo is untouched.
       expect((await Bun.$`git branch --list agent/mgr`.cwd(viewer).text()).trim()).toBe("");
+    } finally { await side.close(); }
+  });
+
+  test("remote O and the Git Status count use the host's shared checkout for coordinator-managed workers", async () => {
+    await Bun.$`git switch -qc topic/shared`.cwd(repo).quiet();
+    await Bun.write(join(repo, "existing.txt"), "shared work before spawn\n");
+    await Bun.$`git add existing.txt`.cwd(repo).quiet();
+    await commit(repo, "shared branch work");
+    const fork = (await Bun.$`git rev-parse HEAD`.cwd(repo).text()).trim();
+    await Bun.$`git fetch -q ${repo} topic/shared`.cwd(viewer).quiet();
+    const worker = makeAgent({ id: "shared-worker", repoName: "App", repoRegistryName: "App", repoPath: repo, state: "running" });
+    worker.meta.manager = "repo-coord";
+    await Bun.write(join(agentDir(repo, worker.meta.manager), "meta.json"),
+      JSON.stringify({ id: worker.meta.manager, worktree: false, agentType: REPO_COORDINATOR_TYPE }));
+    const worktree = agentWorktree(repo, worker.id);
+    await Bun.$`git worktree add -qb agent/shared-worker ${worktree} HEAD`.cwd(repo).quiet();
+    await Bun.write(join(worktree, "worker.txt"), "worker change\n");
+    await Bun.$`git add worker.txt`.cwd(worktree).quiet();
+    await commit(worktree, "worker change");
+    await Bun.write(join(repo, "later.txt"), "shared work after spawn\n");
+    await Bun.$`git add later.txt`.cwd(repo).quiet();
+    await commit(repo, "shared tip");
+    const tip = (await Bun.$`git rev-parse HEAD`.cwd(repo).text()).trim();
+
+    const side = serve({
+      ...capturing([worker]),
+      readProbe: (repoName, id, signal) => readAgentProbe([worker], () => new Set(), repoName, id, {
+        signal, bounds: { deadlineMs: 10_000, maxBytes: PEER_AGENT_DIFF_OUTPUT_BYTES, spawn: Bun.spawn as SpawnFn },
+      }),
+    });
+    try {
+      expect((await requestAgentProbe(side.a, "app", worker.id)).git.commits).toBe(1);
+      const diff = await requestAgentDiff(side.a, "app", worker.id, "manager");
+      expect(diff.base).toBe(fork);
+      expect(diff.manager?.ref).toBe(SHARED_CHECKOUT_DIFF_REF);
+      const cwd = await prepareDiffCopy(viewer, "App", "Laptop B", diff, join(root, "staging"));
+      const copied = await Bun.$`git diff --binary ${SHARED_CHECKOUT_DIFF_REF}`.cwd(cwd).text();
+      expect(copied).toBe(await Bun.$`git diff --binary ${tip}`.cwd(worktree).text());
+      expect(copied).toContain("+worker change");
+      expect(copied).toContain("-shared work after spawn");
     } finally { await side.close(); }
   });
 

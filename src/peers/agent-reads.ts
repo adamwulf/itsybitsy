@@ -18,13 +18,13 @@
 import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { agentParentBranch, probeProcessLights, type AgentProbe, type ProcessStartRead } from "../agent-probe";
+import { probeProcessLights, type AgentProbe, type ProcessStartRead } from "../agent-probe";
 import {
   agentStorageDir, agentWorktreePath, matchDenial, parseProcessStart, processStartCommand, processStartEnv, readLogTail,
   type Agent, type DenialEntry, type LogWindow,
 } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
-import { checkWorktreeCleanliness, getCommitsSinceParent, getWorktreeHead, gitStatusSpawnCtx, type GitStatusRunner } from "../git-status";
+import { checkWorktreeCleanliness, getAgentCommitCount, getWorktreeHead, gitStatusSpawnCtx, type GitStatusRunner } from "../git-status";
 import { diffAgent, diffStatusSpawnCtx, statusAgent, type DiffStatusRunner, type IbCommandResult } from "../ib-commands";
 import { resolvePathsConfig } from "../sandbox";
 import type { SpawnFn, SpawnResult } from "../types";
@@ -541,7 +541,7 @@ export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions:
     const [cleanliness, head, commits] = await Promise.all([
       checkWorktreeCleanliness(worktree, runner(() => { porcelainPastBound = true; })),
       getWorktreeHead(worktree, runner()),
-      getCommitsSinceParent(worktree, agentParentBranch(agent), runner()),
+      getAgentCommitCount(agent, worktree, runner()),
     ]);
     const lights = await probeProcessLights(agent, liveTmuxSessions, boundedStartRead(git));
     // A halted command's field is already null; its group is gone once the halt is done.

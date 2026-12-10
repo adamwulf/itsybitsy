@@ -9,7 +9,7 @@ import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import type { Agent, FlatEntry, RemoteEntry } from "../agents";
 import { peerLinkStateText } from "./peers-dialog";
 import {
-  agentProcessLights, PATHS_ENTRY_SEPARATOR, PATHS_LINE_LABELS, type AgentProbe, type GitStatusProbe, type ProcessLights,
+  agentProcessLights, PATHS_ENTRY_SEPARATOR, PATHS_LINE_LABELS, type AgentProbe, type GitStatusProbe,
 } from "../agent-probe";
 import type { RepoHealthReport } from "../health-check";
 import { getStateColors } from "./color-scheme";
@@ -49,7 +49,7 @@ export interface SelectedTeamInfo {
 export type InfoSubField = "default-type" | "notes";
 
 /** The process lights as the panel draws them: each true (green), false (red) or null (unknown, grey). */
-type LightValues = { [light in keyof ProcessLights]: boolean | null };
+type LightValues = { cli: boolean | null; watchdog: boolean | null; tmux: boolean | null; watchdogPid?: number };
 
 /** Every light unknown: a remote agent's before its first probe answers, and after a failed one. */
 const UNKNOWN_LIGHTS: LightValues = { cli: null, watchdog: null, tmux: null };
@@ -96,11 +96,11 @@ export class InfoPanelComponent implements Component {
    */
   remote: RemoteEntry | null = null;
   /**
-   * The selected remote agent's lights, Git Status and path lists from its
-   * machine's last `agent-probe` answer (SPEC §20.5). Null, every light grey
-   * and `Paths: unknown`, before the first answer and after a failed probe.
-   * The dashboard resets it on every selection change, as it resets the
-   * local git fields.
+   * The selected remote agent's lights, watchdog PID, Git Status and paths
+   * from its machine's last `agent-probe` answer (SPEC §20.5). Null, every
+   * light grey and `Paths: unknown`, before the first answer and after a
+   * failed probe. The dashboard resets it on every selection change, as it
+   * resets the local git fields.
    */
   remoteProbe: AgentProbe | null = null;
   isSystemCoordinatorSelected = false;
@@ -179,13 +179,14 @@ export class InfoPanelComponent implements Component {
   /**
    * The CLI, Watchdog and Tmux lights, one per line, local and remote: green
    * for true, red for false, grey for null (unknown). `labelPrefix` is the
-   * repo header's `Coord `.
+   * repo header's `Coord `, where the Watchdog label has no PID suffix.
    */
   private renderLights(lights: LightValues, cliLabel: string, width: number, labelPrefix = ""): string[] {
     const color = (alive: boolean | null) => alive === null ? DIM_GRAY : alive ? GREEN : RED;
+    const pidSuffix = lights.watchdogPid !== undefined && labelPrefix === "" ? ` (PID ${lights.watchdogPid})` : "";
     return [
       truncateToWidth(`${color(lights.cli)}●${RESET} ${labelPrefix}${cliLabel}`, width, ""),
-      truncateToWidth(`${color(lights.watchdog)}●${RESET} ${labelPrefix}Watchdog`, width, ""),
+      truncateToWidth(`${color(lights.watchdog)}●${RESET} ${labelPrefix}Watchdog${pidSuffix}`, width, ""),
       truncateToWidth(`${color(lights.tmux)}●${RESET} ${labelPrefix}Tmux`, width, ""),
     ];
   }

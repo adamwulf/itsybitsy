@@ -765,7 +765,7 @@ describe("agent-probe over real git repos", () => {
     // A record from before claude_pid_epoch: its live PID alone lights it.
     const legacy = agent("legacy", { claude_pid: "6666", tmux_session: "" });
     const dark = agent("dark", { claude_pid: "3333", claude_pid_epoch: EPOCH, watchdog_pid: 4444, tmux_session: "ib-dark" });
-    const halfLit = agent("half", { claude_pid: "", tmux_session: "" });
+    const halfLit = agent("half", { claude_pid: "", watchdog_pid: 4444, tmux_session: "" });
     halfLit.transient = { watchdog_pid: 2222 } as Agent["transient"];
     isPidAliveCtx.set(pid => [1111, 2222, 5555, 6666].includes(pid));
     const starts: Record<string, number> = { 1111: EPOCH + 5, 5555: EPOCH + 3600 };
@@ -774,12 +774,12 @@ describe("agent-probe over real git repos", () => {
     const all = [lit, reused, legacy, dark, halfLit];
     const side = serve(probeReaders(all, { ...BOUNDS, spawn }));
     try {
-      expect((await requestAgentProbe(side.a, "app", "lit")).lights).toEqual({ cli: true, watchdog: true, tmux: true });
+      expect((await requestAgentProbe(side.a, "app", "lit")).lights).toEqual({ cli: true, watchdog: true, tmux: true, watchdogPid: 2222 });
       expect((await requestAgentProbe(side.a, "app", "reused")).lights).toEqual(NO_LIGHTS);
       expect((await requestAgentProbe(side.a, "app", "legacy")).lights).toEqual({ cli: true, watchdog: false, tmux: false });
-      expect((await requestAgentProbe(side.a, "app", "dark")).lights).toEqual(NO_LIGHTS);
+      expect((await requestAgentProbe(side.a, "app", "dark")).lights).toEqual({ ...NO_LIGHTS, watchdogPid: 4444 });
       // No CLI PID and no session; the watchdog's self-written transient PID counts, as locally.
-      expect((await requestAgentProbe(side.a, "app", "half")).lights).toEqual({ cli: false, watchdog: true, tmux: false });
+      expect((await requestAgentProbe(side.a, "app", "half")).lights).toEqual({ cli: false, watchdog: true, tmux: false, watchdogPid: 2222 });
       // Only a live PID with a PID-write epoch needs its start time.
       expect(ps.map(({ cmd }) => cmd[4])).toEqual(["1111", "5555"]);
       // The probe cached nothing. The local panel's rule, reading the same start

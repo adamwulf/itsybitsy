@@ -227,10 +227,10 @@ describe("InfoPanelComponent", () => {
     expect(claudeLine.startsWith(`${RED}●`)).toBe(true);
   });
 
-  test("renders a live watchdog from transient state when durable meta has no pid", () => {
+  test("shows the transient watchdog PID and checks that PID even when durable meta has a PID", () => {
     const panel = new InfoPanelComponent();
     const agent = makeAgent({ id: "agent-transient-watchdog" });
-    delete agent.meta.watchdog_pid;
+    agent.meta.watchdog_pid = 3131;
     agent.transient = {
       tmux_compacting: false,
       tmux_rate_limited: false,
@@ -244,8 +244,17 @@ describe("InfoPanelComponent", () => {
     isPidAliveCtx.set((pid) => pid === 4242);
     panel.agent = agent;
 
-    const watchdogLine = panel.render(60)[1]!;
-    expect(watchdogLine.startsWith(`${GREEN}●`)).toBe(true);
+    expect(panel.render(60)[1]).toBe(`${GREEN}●${RESET} Watchdog (PID 4242)`);
+
+    const narrow = panel.render(16)[1]!;
+    expect(stripAnsi(narrow)).toBe("● Watchdog (PID ");
+    expect(visibleWidth(narrow)).toBe(16);
+
+    // A zeroed transient from an operation marker has no watchdog PID.
+    agent.transient.watchdog_pid = 0;
+    expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog (PID 3131)`);
+    delete agent.meta.watchdog_pid;
+    expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog`);
   });
 
   test("renders model name from agent meta", () => {
@@ -519,7 +528,7 @@ describe("InfoPanelComponent", () => {
     const lines = panel.render(60);
     const text = lines.map(stripAnsi).join("\n");
     expect(text).toContain("Coord Claude");
-    expect(text).toContain("Coord Watchdog");
+    expect(stripAnsi(lines[1]!)).toBe("● Coord Watchdog");
     expect(text).toContain("Coord Tmux");
     expect(text).toContain("/path/to/my-repo");
     // Claude should be green (alive PID)

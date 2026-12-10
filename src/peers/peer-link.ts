@@ -76,7 +76,7 @@ import {
   isSharedAgent, MAX_PEER_DENIALS, PEER_LOG_FILE_NAMES, PEER_LOG_WINDOW_LIMITS,
   type AgentLogRead, type AgentTextRead, type PeerDenials, type PeerLogFile, type PeerLogReply, type PeerLogWindow, type PeerLogWindowRequest,
 } from "./agent-reads";
-import { MAX_GIT_HEAD_CHARS, pathsProjection, type AgentProbe, type GitStatusProbe, type ProbeLights } from "../agent-probe";
+import { isWatchdogPid, MAX_GIT_HEAD_CHARS, pathsProjection, type AgentProbe, type GitStatusProbe, type ProbeLights } from "../agent-probe";
 import { isSafeCloneRelPath } from "../clone-repo";
 import { PairProtocolError, type PairCloseInfo, type PairConnection, type PairStream } from "./pairing";
 import { shortPeerId } from "./store";
@@ -404,17 +404,21 @@ const isProbeCount = (value: unknown): value is number => typeof value === "numb
 
 /**
  * An `agent-probe` reply: the three lights (the CLI's null while unknown),
- * the three Git Status fields and the three path lists, nothing else. A
- * field the dialer would refuse is sent as null: a head that is not 1 to
- * {@link MAX_GIT_HEAD_CHARS} hex digits, a count that is not a safe integer
- * from 0. The path lists are the reader's cut by {@link pathsProjection}:
- * no more than the panel shows.
+ * the optional watchdog PID, the three Git Status fields and the three path
+ * lists. A head outside 1 to {@link MAX_GIT_HEAD_CHARS} hex digits or a count
+ * outside the nonnegative safe integers is sent as null. The path lists are
+ * cut by {@link pathsProjection} to what the panel shows.
  */
 function encodeProbeReply({ lights, git, paths }: AgentProbe): Uint8Array {
   const shown = pathsProjection(paths);
   return encodeJson({
     op: "agent-probe",
-    lights: { cli: typeof lights.cli === "boolean" ? lights.cli : null, watchdog: lights.watchdog, tmux: lights.tmux },
+    lights: {
+      cli: typeof lights.cli === "boolean" ? lights.cli : null,
+      watchdog: lights.watchdog,
+      tmux: lights.tmux,
+      watchdogPid: isWatchdogPid(lights.watchdogPid) ? lights.watchdogPid : undefined,
+    },
     git: {
       cleanliness: git.cleanliness === "clean" || git.cleanliness === "dirty" ? git.cleanliness : null,
       head: isProbeHead(git.head) ? git.head : null,
@@ -988,9 +992,9 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
  */
 function parseProbeLights(value: unknown): ProbeLights | null {
   if (!isObject(value)) return null;
-  const { cli, watchdog, tmux } = value;
+  const { cli, watchdog, tmux, watchdogPid } = value;
   if (!(cli === null || typeof cli === "boolean") || typeof watchdog !== "boolean" || typeof tmux !== "boolean") return null;
-  return { cli, watchdog, tmux };
+  return isWatchdogPid(watchdogPid) ? { cli, watchdog, tmux, watchdogPid } : { cli, watchdog, tmux };
 }
 
 /** A received Git Status line: each of its three fields required, null or one the host may send; null when it is not one. Other keys are dropped. */

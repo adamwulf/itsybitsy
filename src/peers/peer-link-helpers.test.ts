@@ -1219,6 +1219,14 @@ describe("the agent-probe reply's parser", () => {
     }
   });
 
+  test("the watchdog PID is optional and a malformed PID leaves the rest of the probe usable", async () => {
+    const known = { ...lights, watchdogPid: 4242 };
+    expect(await probe({ op: "agent-probe", lights: known, git, paths })).toEqual({ lights: known, git, paths });
+    for (const watchdogPid of [undefined, null, 0, -1, 1.5, 2147483648, "4242"]) {
+      expect(await probe({ op: "agent-probe", lights: { ...lights, watchdogPid }, git, paths })).toEqual(PROBE);
+    }
+  });
+
   test("`busy, try again` is a PeerBusyReply", async () => {
     const err = await probe({ op: "error", reason: "busy, try again" }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(PeerBusyReply);

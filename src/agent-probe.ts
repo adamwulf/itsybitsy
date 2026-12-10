@@ -8,7 +8,7 @@
 
 import { truncateToWidth } from "@mariozechner/pi-tui";
 import {
-  isPidAliveSinceCtx, pidAliveSincePrecheck, pidStartAllows, readCachedProcessStart, type Agent,
+  isPidAliveCtx, isPidAliveSinceCtx, pidAliveSincePrecheck, pidStartAllows, readCachedProcessStart, type Agent,
 } from "./agents";
 import type { WorktreeCleanliness } from "./git-status";
 import type { PathsConfig } from "./sandbox";
@@ -241,12 +241,14 @@ export async function probeProcessLights(agent: Agent, liveTmuxSessions: () => R
     probePid(cliPid(agent), agent.meta.claude_pid_epoch, readStart),
     identity ? probePid(identity.watchdogPid, identity.epoch, readStart) : false,
   ]);
+  const tmux = tmuxLight(agent, liveTmuxSessions());
+  // An unavailable start time still allows a live PID. Recheck it because
+  // the CLI's start-time read can outlast the watchdog's identity check.
+  const watchdogAlive = identity !== null && watchdog !== false && isPidAliveCtx.fn(identity.watchdogPid);
   return {
     cli,
-    // Watchdog remains a boolean on the wire. A stopped start-time read
-    // follows the local rule for an unavailable start time and keeps it alive.
-    watchdog: watchdog ?? true,
-    tmux: tmuxLight(agent, liveTmuxSessions()),
+    watchdog: watchdogAlive,
+    tmux,
     ...(identity && { watchdogPid: identity.watchdogPid }),
   };
 }

@@ -810,6 +810,34 @@ describe("agent-probe over real git repos", () => {
     } finally { await side.close(); }
   });
 
+  test("the watchdog light goes red if the watchdog exits while the CLI start time is pending", async () => {
+    const agent = withCli(clean);
+    agent.transient = { watchdog_pid: 2222 } as Agent["transient"];
+    let watchdogAlive = true;
+    let watchdogChecks = 0;
+    isPidAliveCtx.set(pid => {
+      if (pid !== 2222) return pid === 1111;
+      watchdogChecks++;
+      return watchdogAlive;
+    });
+    const cliExit = Promise.withResolvers<number>();
+    const spawn: SpawnFn = (cmd, opts) => cmd[0] === "ps"
+      ? { stdout: new Response(lstart(EPOCH)).body, stderr: null, exited: cliExit.promise }
+      : realGit(cmd, opts);
+    const side = serve(probeReaders([agent], { ...BOUNDS, spawn }));
+    try {
+      const reply = requestAgentProbe(side.a, "app", "clean");
+      await waitFor(() => watchdogChecks === 1, { message: "the watchdog's first liveness check" });
+      watchdogAlive = false;
+      cliExit.resolve(0);
+      expect((await reply).lights).toEqual({ cli: true, watchdog: false, tmux: false, watchdogPid: 2222 });
+      expect(watchdogChecks).toBe(2);
+    } finally {
+      cliExit.resolve(0);
+      await side.close();
+    }
+  });
+
   test("on a miss, the local read's ps runs through the probe's runner in its own process group, for that reply only: the cache stays empty and nothing runs synchronously", async () => {
     isPidAliveCtx.set(pid => pid === 1111);
     let syncReads = 0;

@@ -56,10 +56,10 @@ export interface CodexDispatcherDeps {
  * meaningful no-op — the only safe codex-side fail-open response is a
  * deny payload via `buildCodexDenyOutput`.
  */
-function dispatcherFailureOutput(event: CodexDispatcherEvent, reason: string): string {
+function dispatcherFailureOutput(event: CodexDispatcherEvent, reason: string, system = false): string {
   if (event === "pre-tool-use") return buildCodexDenyOutput(reason);
   if (event === "session-start") return SESSION_START_NOOP;
-  if (event === "user-prompt-submit") return USER_PROMPT_SUBMIT_NOOP;
+  if (event === "user-prompt-submit") return system ? JSON.stringify({ decision: "block", reason }) : USER_PROMPT_SUBMIT_NOOP;
   return STOP_NOOP;
 }
 
@@ -157,7 +157,7 @@ export async function runCodexDispatcher(
     return { exitCode: 0, wrote: "" };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const payload = dispatcherFailureOutput(event, `dispatcher load failed: ${msg}`);
+    const payload = dispatcherFailureOutput(event, `dispatcher load failed: ${msg}`, rawAgentId === SYSTEM_AGENT_ID);
     try {
       write(payload);
     } catch { /* even stdout failed; exit 0 silently */ }

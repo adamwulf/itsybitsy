@@ -2,7 +2,7 @@ import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout } from
 import { dirname, join } from "path";
 import { chmod, mkdtemp, rm, readFile, readdir, mkdir, stat } from "fs/promises";
 import { tmpdir } from "os";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import {
   BOUNCE_RESTART_NOTICE,
   BOUNCE_SIGNAL,
@@ -55,6 +55,9 @@ import {
   getActiveSystemCoordinatorSessionId,
   getVerifiedSystemCodexLaunch,
   recordSystemCodexSession,
+  acknowledgeSystemCodexStartup,
+  systemCodexStartupPrompt,
+  type SystemCodexLaunch,
   shouldDeferSystemCoordinatorDelivery,
 } from "./coordinator";
 import { processStartEpochSecondsCtx } from "./agents";
@@ -445,6 +448,11 @@ describe("ensureSystemCoordinator", () => {
 
     const result = await ensureSystemCoordinator();
     expect(result).toBe("ib-coordinator");
+  });
+
+  test("keeps legacy Claude OAuth entry available without a startup banner", async () => {
+    tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: "Paste code here if prompted >\n" } }));
+    expect(await shouldDeferSystemCoordinatorDelivery()).toBe(false);
   });
 
   describe("after ib bounce", () => {
@@ -1907,6 +1915,8 @@ describe("system Codex coordinator lifecycle", () => {
   let hasSession: boolean;
   let preflightFailure: "nonzero" | "legacy-output" | null;
   let resumeFails: boolean;
+  let liveHooks: boolean;
+  let cliVersion: string;
   let launchNonce: string;
   let calls: string[][];
 
@@ -1938,6 +1948,8 @@ describe("system Codex coordinator lifecycle", () => {
     hasSession = false;
     preflightFailure = null;
     resumeFails = false;
+    liveHooks = true;
+    cliVersion = "codex-cli 0.174.0";
     launchNonce = "";
     startedAt = 1_770_000_000;
     processStartEpochSecondsCtx.set(pid => pid === 101 ? startedAt : null);
@@ -1951,7 +1963,8 @@ describe("system Codex coordinator lifecycle", () => {
       calls.push(cmd);
       let stdout = "";
       let code = 0;
-      if (cmd[1] === "hooks") {
+      if (cmd[1] === "--version") stdout = cliVersion;
+      else if (cmd[1] === "hooks") {
         expect(opts?.cwd).toBe(home);
         expect(cmd.slice(3)).toEqual(["@system", "--dry-run"]);
         if (preflightFailure === "nonzero") code = 1;
@@ -1964,8 +1977,18 @@ describe("system Codex coordinator lifecycle", () => {
         screenCommand = "bash";
         hasSession = false;
       } else if (cmd.includes("send-keys")) {
-        screenCommand = "codex";
-        if (resumeFails) output = cmd.at(-2)?.includes("'resume'") ? "cannot find saved session" : readyPane;
+        if (cmd.includes("-l")) {
+          const launch = JSON.parse(readFileSync(join(home, "coordinator-codex-launch.json"), "utf8")) as SystemCodexLaunch;
+          expect(cmd).toContain(systemCodexStartupPrompt(launch.launchId));
+          if (liveHooks) {
+            const id = launch.resumeId ?? crypto.randomUUID();
+            expect(recordSystemCodexSession(launch, id)).toBe(true);
+            expect(acknowledgeSystemCodexStartup(launch, id)).toBe(true);
+          }
+        } else {
+          screenCommand = "codex";
+          if (resumeFails) output = cmd.at(-2)?.includes("'resume'") ? "cannot find saved session" : readyPane;
+        }
       } else if (cmd.includes("@ib-system-codex-launch") && cmd.includes("set-option")) {
         launchNonce = cmd[cmd.indexOf("@ib-system-codex-launch") + 1]!;
         stdout = "101";
@@ -1996,7 +2019,7 @@ describe("system Codex coordinator lifecycle", () => {
   test.each([
     { selector: "codex:gpt-5.4", model: "codex:gpt-5.4", cli: "codex" },
     { selector: "lmstudio:missing, local/model", model: "lmstudio:local/model", cli: "lmstudio" },
-  ])("preflights and adopts a live $cli pane without waiting for the first user prompt", async ({ selector, model, cli }) => {
+  ])("preflights and adopts a live $cli pane after verifying its policy hooks", async ({ selector, model, cli }) => {
     await select(selector);
     await ensureSystemCoordinator();
     expect(calls.filter(cmd => cmd[1] === "hooks")).toHaveLength(4);
@@ -2012,7 +2035,7 @@ describe("system Codex coordinator lifecycle", () => {
       expect(launchKeys).toContain("model_context_window=4096");
       expect(launchKeys).toContain("itsybitsy_lmstudio");
     }
-    expect(await getActiveSystemCoordinatorSessionId()).toBeNull();
+    expect(await getActiveSystemCoordinatorSessionId()).not.toBeNull();
     expect(await shouldDeferSystemCoordinatorDelivery()).toBe(false);
 
     // Subsequent watchers adopt the persisted backend even after the
@@ -2043,14 +2066,14 @@ describe("system Codex coordinator lifecycle", () => {
     const launch = (await getVerifiedSystemCodexLaunch())!;
     expect(recordSystemCodexSession(launch, firstId)).toBe(true);
     await restartSystemCoordinator();
-    expect(calls.filter(cmd => cmd.includes("send-keys")).at(-1)?.at(-2)).toContain(`'resume' '${firstId}'`);
+    expect(calls.filter(cmd => cmd.includes("send-keys") && !cmd.includes("-l")).at(-1)?.at(-2)).toContain(`'resume' '${firstId}'`);
     expect(getLastCoordinatorSpawnMode()).toBe("resumed");
-    expect(await getActiveSystemCoordinatorSessionId()).toBeNull();
+    expect(await getActiveSystemCoordinatorSessionId()).toBe(firstId);
     expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
     await select("lmstudio:local/model");
     await restartSystemCoordinator();
     expect(getLastCoordinatorSpawnMode()).toBe("fresh");
-    expect(await Bun.file(join(home, "coordinator-codex-session.json")).exists()).toBe(false);
+    expect(await Bun.file(join(home, "coordinator-codex-session.json")).json()).toMatchObject({ model: "lmstudio:local/model" });
     await select("codex:gpt-5.4");
     await restartSystemCoordinator();
     expect(getLastCoordinatorSpawnMode()).toBe("fresh");
@@ -2058,13 +2081,16 @@ describe("system Codex coordinator lifecycle", () => {
     await Bun.write(join(home, "coordinator.refs"), `${process.pid}\n`);
     expect(await restartSystemCoordinatorFresh()).toBe(true);
     expect(getLastCoordinatorSpawnMode()).toBe("fresh");
-    expect(await getActiveSystemCoordinatorSessionId()).toBeNull();
+    expect(await getActiveSystemCoordinatorSessionId()).not.toBe(firstId);
     expect(await Bun.file(join(home, "coordinator.refs")).text()).toBe(`${process.pid}\n`);
   });
 
   test("keeps the existing pane when preflight fails and removes an unready launch", async () => {
     await select("codex:gpt-5.4");
     hasSession = true;
+    cliVersion = "codex-cli 0.149.0";
+    await expect(restartSystemCoordinator()).rejects.toThrow("stable Codex CLI 0.165.0");
+    cliVersion = "codex-cli 0.174.0";
     preflightFailure = "nonzero";
     await expect(restartSystemCoordinatorFresh()).rejects.toThrow("codex-pre-tool-use preflight failed");
     preflightFailure = "legacy-output";
@@ -2076,6 +2102,11 @@ describe("system Codex coordinator lifecycle", () => {
     await expect(ensureSystemCoordinator()).rejects.toThrow("did not reach a verified ready prompt");
     expect(calls.some(cmd => cmd.includes("kill-pane") && cmd.includes("%22"))).toBe(true);
     expect(await shouldDeferSystemCoordinatorDelivery()).toBe(true);
+    output = readyPane;
+    liveHooks = false;
+    await expect(ensureSystemCoordinator()).rejects.toThrow("support for its inline hooks");
+    expect(calls.filter(cmd => cmd.includes("kill-pane"))).toHaveLength(2);
+    expect(await shouldDeferSystemCoordinatorDelivery()).toBe(true);
   });
 
   test("replaces a failed saved-session resume with a fresh Codex pane", async () => {
@@ -2084,10 +2115,10 @@ describe("system Codex coordinator lifecycle", () => {
     expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
     resumeFails = true;
     await restartSystemCoordinator();
-    expect(calls.filter(cmd => cmd.includes("send-keys")).map(cmd => cmd.at(-2)?.includes("'resume'"))).toEqual([false, true, false]);
+    expect(calls.filter(cmd => cmd.includes("send-keys") && !cmd.includes("-l")).map(cmd => cmd.at(-2)?.includes("'resume'"))).toEqual([false, true, false]);
     expect(calls.filter(cmd => cmd.includes("kill-pane"))).toHaveLength(1);
     expect(getLastCoordinatorSpawnMode()).toBe("fresh");
-    expect(await getActiveSystemCoordinatorSessionId()).toBeNull();
+    expect(await getActiveSystemCoordinatorSessionId()).not.toBe(firstId);
   });
 
   test("drains the ready Codex pane and uses its session context for autoprompt", async () => {
@@ -2101,11 +2132,13 @@ describe("system Codex coordinator lifecycle", () => {
       prompts.push({ message, sessionId: meta?.sessionId });
       return { ok: true, stderr: "" };
     });
+    output = readyPane.replace("25%", "40%");
     expect(await pollSystemCoordinator()).toBe("running");
     await flushCoordinatorAutoprompt();
     expect(drains).toBe(1);
     expect(prompts).toEqual([]);
     expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
+    output = readyPane;
     expect(await pollSystemCoordinator()).toBe("running");
     await flushCoordinatorAutoprompt();
     expect(drains).toBe(2);

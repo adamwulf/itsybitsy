@@ -1,6 +1,7 @@
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import {
   buildCodexLaunchArgs,
+  assertSupportedCoordinatorCodexVersion,
   isCodexSafeBinaryPath,
   renderCodexHookFlagPayload,
   renderCodexPermissionProfileOverrides,
@@ -23,6 +24,14 @@ const FAKE_COORDINATOR_HOME = "/tmp/codex-config-test-home";
 // shared seam to a stable, shell-safe path for the same reason.
 const FAKE_HOME = "/tmp/codex-config-test-home-dir";
 const FAKE_LIBRARY_CACHES = `${FAKE_HOME}/Library/Caches`;
+
+test("coordinator version preflight accepts supported stable releases", () => {
+  expect(() => assertSupportedCoordinatorCodexVersion("codex-cli 0.165.0\n")).not.toThrow();
+  expect(() => assertSupportedCoordinatorCodexVersion("codex-cli 0.174.0")).not.toThrow();
+  for (const version of ["codex-cli 0.164.9", "codex-cli 0.174.0-alpha.1", "0.174.0", ""]) {
+    expect(() => assertSupportedCoordinatorCodexVersion(version)).toThrow("stable Codex CLI 0.165.0");
+  }
+});
 
 // Pin process.platform to "darwin" for the positional-argv tests. The
 // Library/Caches grant only fires on macOS, so on Linux/Windows CI the args

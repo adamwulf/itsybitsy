@@ -1,15 +1,15 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { getCoordinatorHome, buildSystemCoordinatorSettings, getVerifiedSystemCodexLaunch, isSystemCodexSession, recordSystemCodexSession, type SystemCodexLaunch } from "../coordinator";
+import { acknowledgeSystemCodexStartup, getCoordinatorHome, buildSystemCoordinatorSettings, getVerifiedSystemCodexLaunch, isSystemCodexSession, recordSystemCodexSession, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
 import { userHome } from "../home";
-import { isValidSessionId } from "../validation";
+import { isValidSessionId, shellQuote } from "../validation";
 import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
 import { checkIbCommandAccess, checkPathAccess, checkSystemTelegramFilePath, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
 import type { CodexDispatcherEvent } from "./codex-dispatcher";
 import { buildSystemHookPolicy } from "./paths-table";
 import { buildSystemSessionStartContext } from "./session-start";
 import { findShellMetachar } from "./shell-metachar";
-import { buildCodexAllowOutput, buildCodexDenyOutput, SYSTEM_AGENT_ID } from "./shared";
+import { buildCodexAllowOutput, buildCodexDenyOutput, SYSTEM_AGENT_ID, wrapCodexShellScript } from "./shared";
 import { isBusyWaitBashCommand } from "./wait-hint";
 
 function object(value: unknown): Record<string, unknown> | null {
@@ -66,10 +66,11 @@ async function checkSystemCodexTool(
   }
   const cwd = ctx.worktreePath;
   if (shell) {
-    const { command, workdir, sandbox_permissions } = input;
+    const { command, workdir, shell: requestedShell, sandbox_permissions } = input;
     if (typeof command === "string" && isBusyWaitBashCommand(command)) return deny(CHECK_IN);
     if (typeof command !== "string" || !/^ib(?: |$)/.test(command)) return deny("System coordinator shell commands must run ib");
     if (workdir !== undefined && !isSystemCwd(workdir, cwd)) return deny("Run ib from the system coordinator home");
+    if (requestedShell !== undefined && requestedShell !== "/bin/bash") return deny("System coordinator shell commands use the configured shell");
     if (sandbox_permissions !== undefined && sandbox_permissions !== "use_default") return deny("System coordinator shell commands cannot change sandbox permissions");
     const hit = findShellMetachar(command);
     if (hit) return deny(`Coordinator Bash commands cannot contain shell metacharacters outside quotes (found: ${hit}).`);
@@ -91,10 +92,14 @@ function sessionStartOutput(additionalContext = ""): string {
   return JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext } });
 }
 
+function promptBlocked(reason: string): string {
+  return JSON.stringify({ decision: "block", reason });
+}
+
 export async function hookSystemCodexEvent(event: CodexDispatcherEvent, options: HookOptions = {}): Promise<void> {
   const write = options.write ?? (output => process.stdout.write(output));
   // The system coordinator's live turn state comes from its bound pane.
-  if (event === "user-prompt-submit" || event === "stop") {
+  if (event === "stop") {
     write("{}");
     return;
   }
@@ -107,7 +112,8 @@ export async function hookSystemCodexEvent(event: CodexDispatcherEvent, options:
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const timeout = new Promise<string>(resolve => {
-      timer = setTimeout(() => resolve(buildCodexDenyOutput("System Codex permission check timed out")), 10_000);
+      const deny = event === "pre-tool-use" ? buildCodexDenyOutput : promptBlocked;
+      timer = setTimeout(() => resolve(deny("System Codex permission check timed out")), 10_000);
     });
     write(await Promise.race([systemCodexOutput(event, options), timeout]));
   } finally {
@@ -115,8 +121,9 @@ export async function hookSystemCodexEvent(event: CodexDispatcherEvent, options:
   }
 }
 
-async function systemCodexOutput(event: "session-start" | "pre-tool-use", options: HookOptions): Promise<string> {
-  const deny = (reason: string) => event === "pre-tool-use" ? buildCodexDenyOutput(reason) : sessionStartOutput();
+async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, options: HookOptions): Promise<string> {
+  const deny = event === "pre-tool-use" ? buildCodexDenyOutput
+    : event === "user-prompt-submit" ? promptBlocked : () => sessionStartOutput();
   const home = getCoordinatorHome();
   try {
     const raw = options.rawStdin ?? await new Response(Bun.stdin.stream()).text();
@@ -138,15 +145,29 @@ async function systemCodexOutput(event: "session-start" | "pre-tool-use", option
       }
       return sessionStartOutput(context);
     }
-    if (!isSystemCodexSession(launch, sessionId, home)) {
-      return deny("System Codex has no verified SessionStart for this session");
+    if (event === "user-prompt-submit" && data.prompt === systemCodexStartupPrompt(launch.launchId)) {
+      return acknowledgeSystemCodexStartup(launch, sessionId, home)
+        ? promptBlocked("ItsyBitsy system hooks verified")
+        : promptBlocked("The system coordinator SessionStart hook has not been verified");
     }
+    if (!isSystemCodexSession(launch, sessionId, home)) {
+      return deny("System Codex has no verified hook handshake for this session");
+    }
+    if (event === "user-prompt-submit") return "{}";
     const toolInput = object(data.tool_input);
     if (typeof data.tool_name !== "string" || !toolInput) {
       return deny("Invalid system Codex tool input");
     }
     const decision = await checkSystemCodexTool(data.tool_name, toolInput, await loadSystemPolicy(home));
-    return decision.decision === "deny" ? deny(decision.reason) : buildCodexAllowOutput(toolInput);
+    if (decision.decision === "deny") return deny(decision.reason);
+    if (!SYSTEM_SHELL_TOOLS.has(data.tool_name)) return buildCodexAllowOutput(toolInput);
+    // Codex may omit workdir and shell from its hook payload but retain them
+    // when applying updatedInput. The approved shell text itself fixes the
+    // interpreter, cwd and exact executable. Only a fixed ASCII wrapper and
+    // inert encoded data reach Codex's outer shell.
+    const command = toolInput.command as string;
+    const script = `cd -- ${shellQuote(home)} && export HOME=${shellQuote(userHome())} && exec ${shellQuote(launch.ibBinaryPath)}${command.slice(2)}`;
+    return buildCodexAllowOutput({ ...toolInput, command: wrapCodexShellScript(script) });
   } catch (error) {
     return deny(`System Codex hook failed: ${error instanceof Error ? error.message : String(error)}`);
   }
@@ -168,5 +189,7 @@ export async function hookSystemCodexDryRun(event: CodexDispatcherEvent): Promis
   } else if (event === "session-start") {
     const context = await systemContext("compact", home);
     JSON.parse(sessionStartOutput(context));
+  } else if (event === "user-prompt-submit") {
+    JSON.parse(promptBlocked("ItsyBitsy system hook preflight"));
   }
 }

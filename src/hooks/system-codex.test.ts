@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { processStartEpochSecondsCtx } from "../agents";
-import { coordinatorSpawnCtx, resetCoordinatorHome, setCoordinatorHome, type SystemCodexLaunch } from "../coordinator";
+import { coordinatorSpawnCtx, resetCoordinatorHome, setCoordinatorHome, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
 import { resetUserHome, setUserHome } from "../home";
 import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
 import { runIsolatedCli } from "../test-cli-runner";
@@ -14,7 +14,7 @@ describe("system Codex hooks", () => {
   const nextSession = "10000000-0000-4000-8000-000000000002";
   const started = "Sat Nov 21 12:01:00 2026";
   const launch: SystemCodexLaunch = {
-    paneId: "%2", socket: "/fixture/tmux.sock", executable: "/fixture/tmux",
+    paneId: "%2", socket: "/fixture/tmux.sock", executable: "/fixture/tmux", ibBinaryPath: "/fixture/ib",
     panePid: 201, startedAt: Date.parse(started) / 1000,
     launchId: "10000000-0000-4000-8000-000000000003", model: "codex:gpt-5.4",
   };
@@ -23,6 +23,7 @@ describe("system Codex hooks", () => {
 
   beforeEach(async () => {
     user = await mkdtemp(join(tmpdir(), "system-codex-hook-"));
+    launch.ibBinaryPath = join(user, "test ib");
     home = join(user, ".itsybitsy");
     setUserHome(user);
     setCoordinatorHome(home);
@@ -57,7 +58,7 @@ describe("system Codex hooks", () => {
   ].join("\n");
 
   async function run(
-    event: "pre-tool-use" | "session-start",
+    event: "pre-tool-use" | "session-start" | "user-prompt-submit",
     data: Record<string, unknown> = {},
     parent = 201,
     cwd = home,
@@ -69,12 +70,15 @@ describe("system Codex hooks", () => {
       verifyCaller: bound => isSystemCodexLaunchCaller(bound, 300, ancestors(parent)),
       write: value => { output += value; },
     });
-    return JSON.parse(output).hookSpecificOutput;
+    const payload = JSON.parse(output);
+    return payload.hookSpecificOutput ?? payload;
   }
 
   function bash(command: string, options: Record<string, unknown> = {}) {
     return { tool_name: "Bash", tool_input: { command, ...options } };
   }
+
+  const startup = () => ({ prompt: systemCodexStartupPrompt(launch.launchId) });
 
   test("denies missing or unrelated process identity and binds role, bounce and session rollover", async () => {
     const marker = join(home, "coordinator-bounce.json");
@@ -88,6 +92,10 @@ describe("system Codex hooks", () => {
     expect(started.additionalContext).toContain("ib watch was bounced");
     expect(started.additionalContext).toContain("ask workers to report back with ib send");
     expect(await Bun.file(marker).exists()).toBe(false);
+    expect((await run("pre-tool-use", bash("ib list"))).permissionDecision).toBe("deny");
+    expect(await run("user-prompt-submit", startup(), 202)).toMatchObject({ decision: "block", reason: expect.stringContaining("Cannot verify") });
+    expect(await run("user-prompt-submit", startup())).toEqual({ decision: "block", reason: "ItsyBitsy system hooks verified" });
+    expect(await run("user-prompt-submit", { prompt: "real request" })).toEqual({});
     expect((await run("pre-tool-use", bash("ib list"), 202)).permissionDecision).toBe("deny");
     expect(await isSystemCodexLaunchCaller(launch, 300, ancestors(201, "bash"))).toBe(false);
     expect(await isSystemCodexLaunchCaller({ ...launch, startedAt: launch.startedAt + 1 }, 300, ancestors(201))).toBe(false);
@@ -98,6 +106,7 @@ describe("system Codex hooks", () => {
 
   test("permits cross-repo ib commands and Telegram while enforcing system-only tool restrictions", async () => {
     await run("session-start");
+    await run("user-prompt-submit", startup());
     await Bun.write(join(home, "report.txt"), "report");
     const repo = join(user, "another-repo");
     await Bun.write(join(home, "repos.json"), JSON.stringify({ version: 1, repos: [{ path: repo, name: "another-repo" }] }));
@@ -132,6 +141,18 @@ describe("system Codex hooks", () => {
     }
     expect((await run("pre-tool-use", bash("ib list", { workdir: user }))).permissionDecision).toBe("deny");
     expect((await run("pre-tool-use", bash("ib list", { sandbox_permissions: "require_escalated" }))).permissionDecision).toBe("deny");
+    expect((await run("pre-tool-use", bash("ib list", { shell: "/usr/bin/fake" }))).permissionDecision).toBe("deny");
+
+    // The normalized Bash payload does not convey an outer workdir override.
+    // Run the actual rewrite from a different directory and observe where its
+    // authorized relative attachment path resolves.
+    await Bun.write(launch.ibBinaryPath, '#!/bin/sh\npwd -P\nprintf "%s\\n" "$@"\n');
+    await chmod(launch.ibBinaryPath, 0o700);
+    const rewritten = await run("pre-tool-use", bash("ib tgsendfile report.txt 'single quote: '\\'' and $HOME'"));
+    expect(rewritten.permissionDecision).toBe("allow");
+    const shell = Bun.spawn(["/bin/sh", "-c", rewritten.updatedInput.command], { cwd: user, stdout: "pipe" });
+    expect(await new Response(shell.stdout).text()).toBe(`${await realpath(home)}\ntgsendfile\nreport.txt\nsingle quote: ' and $HOME\n`);
+    expect(await shell.exited).toBe(0);
   });
 
   test("isolated CLI preflight runs the system dispatchers and unauthenticated hook calls deny", async () => {

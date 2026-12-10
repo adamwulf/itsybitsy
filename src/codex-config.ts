@@ -23,6 +23,8 @@ import { orderedEntryMatches, prepareAccessTable } from "./sandbox";
 import type { CodexBackedCli } from "./agent-cli";
 import { LM_STUDIO_BASE_URL } from "./lmstudio";
 import { SYSTEM_AGENT_ID } from "./hooks/shared";
+import { runCoordinatorCommand } from "./tmux-poller";
+import type { SpawnFn } from "./types";
 
 /** Hook events codex fires that itsybitsy registers a handler for. */
 export type CodexHookEvent = "PreToolUse" | "SessionStart" | "UserPromptSubmit" | "Stop";
@@ -121,6 +123,21 @@ export interface CodexGitRoots {
  * Codex config file is written.
  */
 export const CODEX_PERMISSION_PROFILE = "itsybitsy_agent";
+
+/** Coordinator launches need a stable CLI that resolves model-supplied shell
+ * names to known shells and supports the current native permission profiles. */
+export function assertSupportedCoordinatorCodexVersion(stdout: string): void {
+  const version = /^codex-cli (\d+)\.(\d+)\.(\d+)$/.exec(stdout.trim());
+  if (!version || (Number(version[1]) === 0 && Number(version[2]) < 165)) {
+    throw new Error("Coordinators require stable Codex CLI 0.165.0 or newer");
+  }
+}
+
+export async function preflightCoordinatorCodexVersion(executable: string, spawn: SpawnFn): Promise<void> {
+  const result = await runCoordinatorCommand([executable, "--version"], 5_000, spawn, "Codex version check timed out");
+  if (result.code !== 0) throw new Error(`Could not read the Codex CLI version: ${result.error.trim() || `exit ${result.code}`}`);
+  assertSupportedCoordinatorCodexVersion(result.text);
+}
 
 export interface CodexLaunchArgs {
   /** Final flat argv suffix (already includes the `-c flag` pairs). */
@@ -228,7 +245,7 @@ export function renderCodexHookFlagPayload(
   const dispatch = `${system ? shellQuote(ibBinaryPath) : ibBinaryPath} hooks ${HOOK_DISPATCHER[event]} ${agentId}`;
   // Codex treats exit 2 as a block for PreToolUse. Keep the guard in the
   // command interpreted by Codex so it still runs if ib cannot be started.
-  const cmd = system && event === "PreToolUse"
+  const cmd = system && (event === "PreToolUse" || event === "UserPromptSubmit")
     ? `${dispatch} || exit 2`
     : dispatch;
   const contextLimit = event === "SessionStart" ? ",additionalContextLimit=0" : "";

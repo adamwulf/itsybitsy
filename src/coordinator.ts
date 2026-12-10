@@ -19,7 +19,7 @@ import { getTmuxWidthForAgent } from "./tui/widths";
 import { isValidSessionId, isValidModel, tmuxSessionTarget, shellQuote } from "./validation";
 import { mapEffortForCodex, parseModel, type AgentCli } from "./agent-cli";
 import { resolveLmStudioModel, detectLmStudioContextWindow } from "./lmstudio";
-import { buildCodexLaunchArgs, CODEX_REGISTERED_EVENTS, codexHookSubcommand } from "./codex-config";
+import { buildCodexLaunchArgs, CODEX_REGISTERED_EVENTS, codexHookSubcommand, isCodexSafeBinaryPath, preflightCoordinatorCodexVersion } from "./codex-config";
 import { ensureAgentTypesDir, loadAgentType, type AgentType } from "./agent-types";
 import { checkSystemCoordinatorAutoprompt, deleteCoordinatorAutopromptState, type AutopromptDeliveryMeta } from "./autoprompt-core";
 import { deleteClaudeContext } from "./claude-context";
@@ -937,6 +937,7 @@ type SystemCodexModel = `codex:${string}` | `lmstudio:${string}`;
 
 export interface SystemCodexLaunch extends CoordinatorTmux {
   model: SystemCodexModel;
+  ibBinaryPath: string;
   launchId: string;
   panePid: number;
   startedAt: number;
@@ -947,6 +948,7 @@ interface SystemCodexSession {
   model: SystemCodexModel;
   launchId: string;
   sessionId: string;
+  hookReady: boolean;
 }
 
 function codexLaunchPath(home = itsybitsyHome()): string {
@@ -984,23 +986,24 @@ function isSystemCodexModel(value: unknown): value is SystemCodexModel {
 function readSystemCodexLaunch(home = itsybitsyHome()): SystemCodexLaunch | null {
   const record = readCoordinatorRecord(codexLaunchPath(home));
   if (!record) return null;
-  const { model, launchId, panePid, startedAt, resumeId, executable, socket, paneId } = record;
+  const { model, ibBinaryPath, launchId, panePid, startedAt, resumeId, executable, socket, paneId } = record;
   if (!isSystemCodexModel(model) || typeof launchId !== "string" || !isValidSessionId(launchId) ||
+      typeof ibBinaryPath !== "string" || !isAbsolute(ibBinaryPath) || !isCodexSafeBinaryPath(ibBinaryPath) ||
       typeof panePid !== "number" || !Number.isSafeInteger(panePid) || panePid <= 1 ||
       typeof startedAt !== "number" || !Number.isSafeInteger(startedAt) || startedAt <= 0 ||
       typeof executable !== "string" || !isAbsolute(executable) || typeof socket !== "string" || !isAbsolute(socket) ||
       typeof paneId !== "string" || !/^%\d+$/.test(paneId) ||
       (resumeId !== undefined && (typeof resumeId !== "string" || !isValidSessionId(resumeId)))) return null;
-  return { model, launchId, panePid, startedAt, resumeId, executable, socket, paneId };
+  return { model, ibBinaryPath, launchId, panePid, startedAt, resumeId, executable, socket, paneId };
 }
 
 function readSystemCodexSession(home = itsybitsyHome()): SystemCodexSession | null {
   const record = readCoordinatorRecord(codexSessionPath(home));
   if (!record) return null;
-  const { model, launchId, sessionId } = record;
+  const { model, launchId, sessionId, hookReady } = record;
   if (!isSystemCodexModel(model) || typeof launchId !== "string" || !isValidSessionId(launchId) ||
-      typeof sessionId !== "string" || !isValidSessionId(sessionId)) return null;
-  return { model, launchId, sessionId };
+      typeof sessionId !== "string" || !isValidSessionId(sessionId) || typeof hookReady !== "boolean") return null;
+  return { model, launchId, sessionId, hookReady };
 }
 
 const CODEX_PANE_FORMAT = `#{session_name}\t#{pane_id}\t#{pane_dead}\t#{pane_pid}\t#{pane_current_command}\t#{${CODEX_PANE_LAUNCH}}`;
@@ -1044,13 +1047,30 @@ export function recordSystemCodexSession(
   if (!isValidSessionId(sessionId) || readSystemCodexLaunch(home)?.launchId !== launch.launchId) return false;
   const saved = readSystemCodexSession(home);
   if (saved?.launchId !== launch.launchId && launch.resumeId && launch.resumeId !== sessionId && source !== "clear") return false;
-  writeCoordinatorRecord(codexSessionPath(home), { model: launch.model, launchId: launch.launchId, sessionId });
+  const hookReady = saved?.launchId === launch.launchId && saved.hookReady;
+  writeCoordinatorRecord(codexSessionPath(home), { model: launch.model, launchId: launch.launchId, sessionId, hookReady });
   return true;
 }
 
-export function isSystemCodexSession(launch: SystemCodexLaunch, sessionId: string, home = itsybitsyHome()): boolean {
+export function systemCodexStartupPrompt(launchId: string): string {
+  return `ItsyBitsy system startup check ${launchId}. Do not use tools. Reply with only READY.`;
+}
+
+export function acknowledgeSystemCodexStartup(launch: SystemCodexLaunch, sessionId: string, home = itsybitsyHome()): boolean {
   const saved = readSystemCodexSession(home);
-  return saved?.launchId === launch.launchId && saved.model === launch.model && saved.sessionId === sessionId;
+  if (readSystemCodexLaunch(home)?.launchId !== launch.launchId || !saved ||
+      saved.launchId !== launch.launchId || saved.model !== launch.model || saved.sessionId !== sessionId) return false;
+  writeCoordinatorRecord(codexSessionPath(home), { ...saved, hookReady: true });
+  return true;
+}
+
+function readySystemCodexSession(launch: SystemCodexLaunch, home = itsybitsyHome()): SystemCodexSession | null {
+  const saved = readSystemCodexSession(home);
+  return saved?.hookReady && saved.launchId === launch.launchId && saved.model === launch.model ? saved : null;
+}
+
+export function isSystemCodexSession(launch: SystemCodexLaunch, sessionId: string, home = itsybitsyHome()): boolean {
+  return readySystemCodexSession(launch, home)?.sessionId === sessionId;
 }
 
 /** The live backend is independent of the current agent-type frontmatter. */
@@ -1072,8 +1092,7 @@ export async function getActiveSystemCoordinatorModel(): Promise<string> {
 export async function getActiveSystemCoordinatorSessionId(): Promise<string | null> {
   const launch = await getVerifiedSystemCodexLaunch();
   if (!launch) return null;
-  const saved = readSystemCodexSession();
-  return saved?.launchId === launch.launchId && saved.model === launch.model ? saved.sessionId : null;
+  return readySystemCodexSession(launch)?.sessionId ?? null;
 }
 
 async function captureVerifiedSystemCodexPane(launch: SystemCodexLaunch, selected = false): Promise<string | null> {
@@ -1093,14 +1112,15 @@ function codexComposerReady(output: string | null): boolean {
 /** Check at delivery time while holding the system outbox lock. */
 export async function shouldDeferSystemCoordinatorDelivery(): Promise<boolean> {
   const launch = readSystemCodexLaunch();
-  if (launch) return !codexComposerReady(await captureVerifiedSystemCodexPane(launch, true));
+  if (launch) return !readySystemCodexSession(launch) || !codexComposerReady(await captureVerifiedSystemCodexPane(launch, true));
   if (hasSystemCodexLaunchRecord(itsybitsyHome())) return true;
   // A watcher can see tmux create bash before the launch owner publishes the
   // binding. A shell or unknown pane must not inherit Claude delivery.
   const output = await captureTmuxOutput(IB_COORDINATOR_SESSION, 50);
   if (output === null || hasSystemCodexLaunchRecord(itsybitsyHome()) || isCodexTmuxOutput(output)) return true;
   const lines = stripTrailingBlanks(stripAnsi(output).split("\n"));
-  return !STARTUP_MARKERS.some(marker => output.includes(marker)) && !hasReadyClaudeComposer(lines);
+  return !STARTUP_MARKERS.some(marker => output.includes(marker)) &&
+    !hasReadyClaudeComposer(lines) && !claudeLoginCodePrompt(output);
 }
 
 export async function isSystemCoordinatorReady(): Promise<boolean> {
@@ -1245,13 +1265,24 @@ type PreparedSystemLaunch =
   | { cli: "codex" | "lmstudio"; model: SystemCodexModel; executable: string; ibBinaryPath: string; args: string[] };
 
 async function waitForSystemCodexReady(generation: number, expected?: SystemCodexLaunch): Promise<boolean> {
+  let submittedProbe = false;
   for (let i = 0; i < 30 && generation === launchGeneration; i++) {
     await sleepFn(500);
     const launch = readSystemCodexLaunch();
     if (!launch || (expected && launch.launchId !== expected.launchId)) return false;
     const output = await captureVerifiedSystemCodexPane(launch);
     if (generation !== launchGeneration) return false;
-    if (codexComposerReady(output)) return true;
+    if (codexComposerReady(output)) {
+      if (readySystemCodexSession(launch)) return true;
+      if (expected && !submittedProbe) {
+        const probe = await runBoundCoordinatorTmux(launch, [
+          "send-keys", "-t", launch.paneId, "-l", systemCodexStartupPrompt(launch.launchId),
+          ";", "send-keys", "-t", launch.paneId, "Enter",
+        ]);
+        if (probe.code !== 0) throw new Error(`Could not check the system Codex live hooks: ${probe.error.trim()}`);
+        submittedProbe = true;
+      }
+    }
     if (expected && output !== null && codexFolderTrustSelection(stripAnsi(output)) === "trust") {
       // Only the launch owner accepts the coordinator home's recognized
       // trust menu. The delivery guard keeps the outbox off this pane meanwhile.
@@ -1266,7 +1297,7 @@ async function adoptSystemCoordinator(): Promise<void> {
   if (hasSystemCodexLaunchRecord(itsybitsyHome())) {
     const launch = await getVerifiedSystemCodexLaunch();
     const output = launch && await captureVerifiedSystemCodexPane(launch);
-    if (!output || !isCodexTmuxOutput(stripAnsi(output))) {
+    if (!launch || !readySystemCodexSession(launch) || !output || !isCodexTmuxOutput(stripAnsi(output))) {
       if (!await waitForSystemCodexReady(launchGeneration)) {
         throw new Error("The system Codex coordinator did not provide a verified session. Restart the coordinator to start a new pane.");
       }
@@ -1283,7 +1314,7 @@ async function launchSystemCodex(
   retryAfterResumeFailure: boolean,
 ): Promise<number | null> {
   const saved = readSystemCodexSession();
-  const resumeId = !retryAfterResumeFailure && saved?.model === selection.model ? saved.sessionId : undefined;
+  const resumeId = !retryAfterResumeFailure && saved?.hookReady && saved.model === selection.model ? saved.sessionId : undefined;
   const launchId = crypto.randomUUID();
   try {
     if (!provider) throw new Error("tmux did not report the original system Codex pane and socket");
@@ -1295,7 +1326,15 @@ async function launchSystemCodex(
     const startedAt = Number.isSafeInteger(panePid) && panePid > 1 ? processStartEpochSecondsCtx.fn(panePid) : null;
     if (bound.code !== 0 || !startedAt) throw new Error("Could not bind the system Codex launch to a tmux pane process");
     if (generation !== launchGeneration) return null;
-    const launch: SystemCodexLaunch = { ...provider, panePid, startedAt, model: selection.model, launchId, resumeId };
+    const launch: SystemCodexLaunch = {
+      ...provider,
+      panePid,
+      startedAt,
+      model: selection.model,
+      ibBinaryPath: selection.ibBinaryPath,
+      launchId,
+      resumeId,
+    };
     writeCoordinatorRecord(codexLaunchPath(), launch);
     const argv = [selection.executable, ...(resumeId ? ["resume", resumeId] : []), ...selection.args];
     const command = `exec /usr/bin/env -u BASH_ENV -u ENV SHELL=/bin/bash PATH=${shellQuote(dirname(selection.ibBinaryPath))}:"$PATH" ${argv.map(shellQuote).join(" ")}`;
@@ -1303,7 +1342,7 @@ async function launchSystemCodex(
     if (input.code !== 0) throw new Error(`Failed to launch system Codex coordinator: ${input.error.trim()}`);
     const ready = await waitForSystemCodexReady(generation, launch);
     if (generation !== launchGeneration) return null;
-    if (!ready) throw new Error("System Codex coordinator did not reach a verified ready prompt. Check the Codex CLI login, model, and hook configuration.");
+    if (!ready) throw new Error("System Codex coordinator did not reach a verified ready prompt. Check the Codex CLI login, model, and support for its inline hooks.");
     if (saved && saved.model !== selection.model && readSystemCodexSession()?.launchId === saved.launchId) {
       rmSync(codexSessionPath(), { force: true });
     }
@@ -1395,6 +1434,7 @@ async function prepareSystemLaunch(): Promise<PreparedSystemLaunch> {
   }
   const executable = Bun.which("codex");
   if (!executable || !isAbsolute(executable)) throw new Error("Install the Codex CLI on PATH to launch the system coordinator");
+  await preflightCoordinatorCodexVersion(executable, coordinatorSpawnCtx.runner);
   const { resolveIbBinaryPath } = await import("./codex-spawn");
   const ibBinaryPath = resolveIbBinaryPath();
   if (!ibBinaryPath || !isAbsolute(ibBinaryPath)) throw new Error("Install ib on PATH to register the system coordinator's Codex hooks");
@@ -1864,7 +1904,7 @@ export function classifyCoordinatorState(output: string | null): CoordinatorStat
  */
 export async function detectSystemCoordinatorState(): Promise<CoordinatorState> {
   const codex = readSystemCodexLaunch();
-  if (codex) return classifySystemCodexState(await captureVerifiedSystemCodexPane(codex));
+  if (codex) return readySystemCodexSession(codex) ? classifySystemCodexState(await captureVerifiedSystemCodexPane(codex)) : "stopped";
   if (hasSystemCodexLaunchRecord(itsybitsyHome())) return "stopped";
   // Capture tmux output — only the last 50 lines are inspected (compacting:
   // last 5, rate_limited: last 15), so request just 50 to avoid the default
@@ -1904,13 +1944,12 @@ function classifySystemCodexState(output: string | null): CoordinatorState {
 export async function pollSystemCoordinator(): Promise<CoordinatorState> {
   const codex = readSystemCodexLaunch();
   if (codex) {
+    const saved = readySystemCodexSession(codex);
+    if (!saved) return "stopped";
     const output = await captureVerifiedSystemCodexPane(codex);
     const state = classifySystemCodexState(output);
     if (output !== null && state === "running" && codexComposerReady(output)) {
-      const saved = readSystemCodexSession();
-      const sessionId = saved?.launchId === codex.launchId ? saved.sessionId : undefined;
-      const context = sessionId ? { sessionId, remainingPct: parseCodexContextRemaining(output) } : null;
-      queueSystemAutoprompt(state, context);
+      queueSystemAutoprompt(state, { sessionId: saved.sessionId, remainingPct: parseCodexContextRemaining(output) });
     }
     return state;
   }

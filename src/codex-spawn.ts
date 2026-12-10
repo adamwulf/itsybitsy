@@ -48,6 +48,7 @@ const LM_STUDIO_LOOPBACK_ENV = [
 export interface CodexSharedCheckout {
   path: string;
   codexBinary: string;
+  launchId: string;
 }
 
 function codexLaunchCommand(
@@ -193,6 +194,7 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
     ibBinaryPath: input.ibBinaryPath,
     agentId: input.agentId,
     agentDir: input.agentDir,
+    repoLaunchId: input.sharedCheckout?.launchId,
     effort: input.codexEffort,
     extraWritableRoots: input.extraWritableRoots,
     permissionProfileGitRoots: nativeProtection.permissionProfileGitRoots,
@@ -205,7 +207,6 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
   const modelArg = input.cli === "lmstudio"
     ? shellQuote(`--model=${input.codexModel}`)
     : `-m ${shellQuote(input.codexModel)}`;
-  if (input.sharedCheckout) args.push("-c", "allow_login_shell=false");
   const qFlagArgs = args.map(shellQuote).join(" ");
   const qAbsPromptFile = shellQuote(input.absPromptFile);
   const qStartMetaJson = shellQuote(input.absMetaJson);
@@ -219,8 +220,11 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
   const sandboxPreamble = input.sandboxEnabled ? input.sandboxScriptPreamble! : "";
   const loopbackEnv = !input.sandboxEnabled && input.cli === "lmstudio" ? LM_STUDIO_LOOPBACK_ENV : "";
   const sandboxLaunchPrefix = input.sandboxEnabled ? `${input.sandboxExecPrefix} ` : "";
+  // The shared-checkout launcher submits prompt.txt only after the live
+  // hook check. Worktree agents retain the positional prompt.
+  const promptArg = input.sharedCheckout ? "" : ` "$(cat ${qAbsPromptFile})"`;
   const launchCommand = codexLaunchCommand(input, sandboxLaunchPrefix,
-    `${modelArg}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} "$(cat ${qAbsPromptFile})"`);
+    `${modelArg}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs}${promptArg}`);
 
   // The launch line. Per SPEC §3.3:
   //   codex -m <MODEL> -a never [-s danger-full-access] \
@@ -441,6 +445,7 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
     ibBinaryPath: input.ibBinaryPath,
     agentId: input.agentId,
     agentDir: input.agentDir,
+    repoLaunchId: input.sharedCheckout?.launchId,
     effort: input.codexEffort,
     extraWritableRoots: input.extraWritableRoots,
     permissionProfileGitRoots: nativeProtection.permissionProfileGitRoots,
@@ -453,7 +458,6 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
   }
   const modelOverride = input.cli === "lmstudio" ? ` ${shellQuote(`--model=${input.codexModel}`)}`
     : input.sharedCheckout && input.codexModel ? ` -m ${shellQuote(input.codexModel)}` : "";
-  if (input.sharedCheckout) args.push("-c", "allow_login_shell=false");
   const qFlagArgs = args.map(shellQuote).join(" ");
   const qResumeMetaJson = shellQuote(input.absMetaJson);
   const qResumeExitScript = shellQuote(input.absExitScript);

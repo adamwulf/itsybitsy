@@ -28,6 +28,7 @@ import { isValidAgentId } from "../validation";
 import { writeAgentState, type MetaState } from "../agents";
 import { detectStateFromMessage } from "./agent-status";
 import { resolveCodexHookLocation, resolveCodexPreflightLocation } from "./agent-context";
+import { repoCodexHookSession } from "../repo-codex-startup";
 
 /**
  * Codex Stop hook output contract (verified against developers.openai.com/codex/hooks#stop):
@@ -111,6 +112,13 @@ export async function hookCodexStop(agentId: string, deps?: CodexStopDeps): Prom
 
     const cwd = typeof data.cwd === "string" ? data.cwd : process.cwd();
     const { agentDir, shared } = await resolveCodexHookLocation(agentId, cwd, deps?.agentDirOverride);
+    if (shared && !deps?.skipMetaWrites) {
+      const startup = repoCodexHookSession(shared.meta, data.session_id ?? data.sessionId);
+      if (!startup || startup.phase === "starting") {
+        emitNoop(write);
+        return;
+      }
+    }
 
     const lastMessage =
       typeof data.last_assistant_message === "string"

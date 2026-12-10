@@ -144,6 +144,62 @@ import type { AgentState } from "./parse-state";
 import type { SpawnFn, SpawnResult } from "./types";
 import { canonicalizeSandboxPath, sandboxProfileTag, SEAL_HELPER_RESULT_PREFIX } from "./sandbox";
 import { sandboxProfilePath } from "./sandbox-log-paths";
+import { repoCodexStartupPrompt } from "./repo-codex-startup";
+
+function repoCodexPane(agentDir: string, base: SpawnFn, hooksAvailable = true) {
+  const argv: string[][] = [];
+  const submitted: string[] = [];
+  let buffer: string | undefined;
+  let draft: string | undefined;
+  const runner: SpawnFn = (cmd, opts) => {
+    if (cmd[0] !== "tmux") return base(cmd, opts);
+    argv.push(cmd);
+    if (cmd[1] === "new-session") {
+      base(cmd, opts);
+      expect(cmd).toEqual(expect.arrayContaining(["-P", "-F", "#{pane_id}"]));
+      return makeSpawnResult(0, "%40");
+    }
+    if (cmd[1] === "capture-pane" && cmd.at(-1) === "%40") {
+      if (!hooksAvailable && submitted.length) return makeSpawnResult(1, "", "fixture closed the unverified pane");
+      return makeSpawnResult(0, "╭─ OpenAI Codex (v0.174.0) ─╮\n\n›\n\n  gpt-5.4 high · Context 25% left\n");
+    }
+    if (cmd[1] === "set-buffer" || cmd[1] === "load-buffer") {
+      buffer = cmd[1] === "set-buffer" ? cmd.at(-1)! : readFileSync(cmd.at(-1)!, "utf8");
+      return makeSpawnResult();
+    }
+    if (cmd[1] === "paste-buffer") {
+      expect(cmd).toEqual(expect.arrayContaining(["-p", "-r", "-t", "%40"]));
+      expect(buffer).toBeDefined();
+      draft = buffer;
+      buffer = undefined;
+      return makeSpawnResult();
+    }
+    if (cmd[1] === "send-keys" && cmd[3] === "%40") {
+      expect(cmd.slice(4)).toEqual(["Enter"]);
+      expect(draft).toBeDefined();
+      submitted.push(draft!);
+      const file = join(agentDir, "meta.json");
+      const meta = JSON.parse(readFileSync(file, "utf8"));
+      const startup = meta.repo_codex_startup;
+      if (submitted.length === 1) {
+        expect(draft).toBe(repoCodexStartupPrompt(startup.launchId));
+        expect(startup.phase).toBe("starting");
+        if (hooksAvailable) {
+          const sessionId = meta.codex_session_id ?? crypto.randomUUID();
+          meta.codex_session_id = sessionId;
+          meta.repo_codex_startup = { ...startup, sessionId, phase: "verified" };
+          writeFileSync(file, JSON.stringify(meta));
+        }
+      } else {
+        expect(startup.phase).toBe("verified");
+      }
+      draft = undefined;
+      return makeSpawnResult();
+    }
+    return base(cmd, opts);
+  };
+  return { runner, argv, submitted };
+}
 
 /** A profile with its per-launch tag replaced, to compare the rules of two launches. */
 function untagged(profile: string): string {
@@ -2570,12 +2626,21 @@ describe("retire → rehire recovery", () => {
     });
   }
 
-  test.each(["codex:gpt-5.4-mini", "lmstudio:qwen/qwen4"])("rehire resumes the archived %s repo coordinator session from the main checkout", async (model) => {
+  test.each([
+    { model: "codex:gpt-5.4-mini", hooksAvailable: true },
+    { model: "lmstudio:qwen/qwen4", hooksAvailable: true },
+    { model: "codex:gpt-5.4-mini", hooksAvailable: false },
+  ])("rehire checks $model repo coordinator hooks available=$hooksAvailable", async ({ model, hooksAvailable }) => {
     const id = basename(tempDir);
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
     const { archiveDir } = await plantRehirableArchive(id, { includeSettings: false });
     const metaPath = join(archiveDir, "meta.json");
     const session = "019e7b21-cb7d-7f23-8674-11036ed141ef";
-    const archived = { ...await Bun.file(metaPath).json(), model, codex_session_id: session, agentType: "repo-coordinator" };
+    const staleLaunchId = crypto.randomUUID();
+    const archived = {
+      ...await Bun.file(metaPath).json(), model, codex_session_id: session, agentType: "repo-coordinator",
+      repo_codex_startup: { launchId: staleLaunchId, sessionId: session, phase: "ready" },
+    };
     await Bun.write(metaPath, JSON.stringify(archived));
     // Rehire uses the archive even when today's type preference differs.
     await Bun.write(join(tempDir, "home", ".itsybitsy", "agent-types", "repo-coordinator.md"), "---\nname: repo-coordinator\nmodel: claude:opus\n---\n");
@@ -2587,8 +2652,9 @@ describe("retire → rehire recovery", () => {
       if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult(0, "codex-cli 0.174.0");
       return fixtureRunner(cmd, opts);
     };
+    const pane = repoCodexPane(agentDir, runner, hooksAvailable);
     setRehireSpawnRunner(runner);
-    setNukeResumeSpawnRunner(runner);
+    setNukeResumeSpawnRunner(pane.runner);
     const preflights: { cmd: string[]; cwd: string; proposalDir?: string }[] = [];
     setDispatcherDryRunSpawnRunner((cmd, cwd, proposalDir) => {
       preflights.push({ cmd, cwd, proposalDir });
@@ -2607,11 +2673,22 @@ describe("retire → rehire recovery", () => {
       lmStudioSpawnCtx.reset();
       resetDispatcherDryRunSpawnRunner();
     }
+    expect(pane.submitted).toEqual([expect.stringContaining("ItsyBitsy repo startup check")]);
+    const meta = await Bun.file(join(agentDir, "meta.json")).json();
+    expect(meta.repo_codex_startup.launchId).not.toBe(staleLaunchId);
+    if (!hooksAvailable) {
+      expect(result.ok).toBe(false);
+      expect(result.stdout).toContain("Reconstructed stopped agent");
+      expect(meta).toMatchObject({ state: "stopped", codex_session_id: session, repo_codex_startup: { phase: "starting" } });
+      expect(pane.argv).toContainEqual(["tmux", "kill-pane", "-t", "%40"]);
+      return;
+    }
     expect(result.ok, result.stderr).toBe(true);
-    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
     expect(preflights.map(({ cwd, proposalDir }) => [cwd, proposalDir])).toEqual(Array(4).fill([tempDir, agentDir]));
     expect(calls.find((cmd) => cmd[0] === "tmux" && cmd[1] === "new-session")).toEqual(expect.arrayContaining(["-c", tempDir]));
-    expect(await Bun.file(join(agentDir, "meta.json")).json()).toMatchObject({ worktree: false, model, codex_session_id: session });
+    expect(meta).toMatchObject({
+      worktree: false, model, codex_session_id: session, repo_codex_startup: { phase: "ready", sessionId: session },
+    });
     const resume = await Bun.file(join(agentDir, "resume.sh")).text();
     expect(resume).toContain(`resume`);
     expect(resume).toContain(session);
@@ -14487,9 +14564,10 @@ body`,
     });
 
     test.each([
-      { configured: "codex:gpt-5.4-mini", saved: "codex:gpt-5.4-mini", enabled: true },
-      { configured: "lmstudio:missing,qwen/qwen4", saved: "lmstudio:qwen/qwen4", enabled: false },
-    ])("$configured launches as a repo coordinator from the shared checkout", async ({ configured, saved, enabled }) => {
+      { configured: "codex:gpt-5.4-mini", saved: "codex:gpt-5.4-mini", enabled: true, hooksAvailable: true },
+      { configured: "lmstudio:missing,qwen/qwen4", saved: "lmstudio:qwen/qwen4", enabled: false, hooksAvailable: true },
+      { configured: "codex:gpt-5.4-mini", saved: "codex:gpt-5.4-mini", enabled: false, hooksAvailable: false },
+    ])("$configured launches from the shared checkout with live hooks available=$hooksAvailable", async ({ configured, saved, enabled, hooksAvailable }) => {
       const id = basename(tempDir);
       const agentDir = join(agentsDir, id);
       const repoSettings = Bun.file(join(tempDir, ".claude", "settings.local.json"));
@@ -14497,12 +14575,13 @@ body`,
       await Bun.write(join(tempDir, ".gitignore"), "home/\n.itsybitsy/\n");
       await writeSandboxType("repo-coordinator", { model: configured, enabled });
       const runner = sandboxSpawnRunner();
-      setNewAgentSpawnRunner((cmd, opts) => {
+      const pane = repoCodexPane(agentDir, (cmd, opts) => {
         if (cmd[0] === "which" && cmd[1] === "codex") return makeSpawnResult("/opt/test/bin/codex", 0);
         if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult("codex-cli 0.174.0", 0);
         if (cmd[0] === "git" && (cmd.includes("--git-dir") || cmd.includes("--git-common-dir"))) return makeSpawnResult(".git", 0);
         return runner(cmd, opts);
-      });
+      }, hooksAvailable);
+      setNewAgentSpawnRunner(pane.runner);
       setDispatcherDryRunSpawnRunner((cmd, cwd, proposalDir) => {
         dispatcherDryRunCalls.push({ cmd, cwd });
         expect(existsSync(agentDir)).toBe(false);
@@ -14519,11 +14598,22 @@ body`,
         exited: Promise.resolve(0),
       }));
       lmStudioSpawnCtx.set(modelList);
-      const result = await callNewAgent("start coordinator", { type: "repo-coordinator" })
+      const prompt = "Start coordinator\n\nReview `file name` and preserve $value.";
+      const result = await callNewAgent(prompt, { type: "repo-coordinator" })
         .finally(() => lmStudioSpawnCtx.reset());
 
+      if (!hooksAvailable) {
+        expect(result).toMatchObject({ ok: false, stderr: "fixture closed the unverified pane" });
+        expect(pane.submitted).toEqual([expect.stringContaining("ItsyBitsy repo startup check")]);
+        expect(pane.argv).toContainEqual(["tmux", "kill-pane", "-t", "%40"]);
+        expect(existsSync(agentDir)).toBe(false);
+        return;
+      }
       expect(result).toMatchObject({ ok: true, stdout: id });
-      expect(await Bun.file(join(agentDir, "meta.json")).json()).toMatchObject({ agentType: "repo-coordinator", model: saved, worktree: false, manager: null });
+      expect(pane.submitted).toEqual([expect.stringContaining("ItsyBitsy repo startup check"), prompt]);
+      expect(await Bun.file(join(agentDir, "meta.json")).json()).toMatchObject({
+        agentType: "repo-coordinator", model: saved, worktree: false, manager: null, repo_codex_startup: { phase: "ready" },
+      });
       expect(dispatcherDryRunCalls.map(({ cmd, cwd }) => [cmd[2], cwd])).toEqual(
         ["pre-tool-use", "session-start", "user-prompt-submit", "stop"].map((event) => [`codex-${event}`, tempDir]),
       );

@@ -26,6 +26,7 @@ import { captureCodexSessionId } from "./codex-pre-tool-use";
 import { resolveCodexHookLocation, resolveCodexPreflightLocation, type ResolvedAgentContext } from "./agent-context";
 import { detectRole } from "./session-start";
 import { buildAgentRoleBody } from "../agent-instructions-shared";
+import { parseRepoCodexStartup, recordRepoCodexSession } from "../repo-codex-startup";
 
 const HOOK_EVENT_NAME = "SessionStart";
 
@@ -88,7 +89,7 @@ export async function hookCodexSessionStart(
       ? { ...deps.preflightContext, shared: deps.preflightContext }
       : await resolveCodexHookLocation(agentId, cwd, deps?.agentDirOverride);
 
-    if (!deps?.skipMetaWrites) {
+    if (!deps?.skipMetaWrites && !shared) {
       await writeAgentState(agentDir, "running");
       const sessionId = readDefensive(data, "session_id", "sessionId");
       if (sessionId) {
@@ -105,6 +106,16 @@ export async function hookCodexSessionStart(
 You are in the shared main checkout. Read files with Bash using single commands such as \`cat\`, \`head\`, \`tail\`, \`grep\`, or \`ls\`. Use \`ib new-agent\` for child work and \`ib merge\` to integrate it into this checkout.
 
 Use \`ib list --manager ${agentId}\` and \`ib look <id>\` to check progress. Your local children's watchdogs deliver waiting and completion notices. End your turn with WAITING while they work. The scheduling tools described in the type instructions apply to Claude Code sessions.` : "";
+    if (shared && !deps?.skipMetaWrites) {
+      const sessionId = readDefensive(data, "session_id", "sessionId");
+      if (!roleText || !shared.meta || !await recordRepoCodexSession(agentDir, shared.meta, sessionId)) {
+        emitNoop(write);
+        return;
+      }
+      if (parseRepoCodexStartup(shared.meta.repo_codex_startup)?.phase === "ready") {
+        await writeAgentState(agentDir, "running");
+      }
+    }
     write(buildSessionStartOutput(roleText + coordinatorGuidance));
   } catch {
     try {

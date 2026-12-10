@@ -35,6 +35,7 @@ export const AGENT_LAUNCH_HEADER = '#!/bin/bash\nexport IB_AGENT_DIR="$(cd -- "$
 
 /** A launch hint that requires process verification and cannot supply it. */
 export const SHARED_CODEX_LAUNCH_ENV = "IB_SHARED_CODEX_COORDINATOR";
+export const REPO_CODEX_LAUNCH_ID_ENV = "IB_REPO_CODEX_LAUNCH_ID";
 
 export const runtimeDir = (repo: string): string => join(repo, RUNTIME_DIR_NAME);
 /** Historical path for read-only imports. Runtime writers use runtimeDir. */

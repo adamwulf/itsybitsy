@@ -3,7 +3,8 @@ import { mkdir } from "fs/promises";
 import { join } from "path";
 import { createCliFixture } from "../test-cli-runner";
 import type { CliAncestry } from "../test-cli-driver";
-import { SHARED_CODEX_LAUNCH_ENV } from "../runtime-names";
+import { REPO_CODEX_LAUNCH_ID_ENV, SHARED_CODEX_LAUNCH_ENV } from "../runtime-names";
+import { repoCodexStartupPrompt } from "../repo-codex-startup";
 import { CODEX_PREFLIGHT_DIR_ENV } from "./agent-context";
 
 const ancestry: CliAncestry = { pid: 310, parents: [[310, 210], [210, 1]], identityCurrent: true };
@@ -16,9 +17,12 @@ test.each(["codex:gpt-5.4-mini", "lmstudio:qwen/qwen4"])("%s repo coordinator ho
     const cwd = join(repo, "src");
     await mkdir(cwd);
     await Bun.write(join(cwd, "example.ts"), "const example = true;\n");
+    const launchId = crypto.randomUUID();
+    const startupPrompt = repoCodexStartupPrompt(launchId);
     const agent = await cli.addAgent(repo, "project-2afe", {
       model, worktree: false, agentType: "repo-coordinator", claude_pid: "210", claude_pid_epoch: 100,
       paths: { allowRead: [], allowWrite: [], deny: [] }, sandbox: { enabled: false },
+      repo_codex_startup: { launchId, phase: "starting" },
     });
     const child = await cli.addAgent(repo, "daughter", { manager: agent.id });
     const peer = await cli.addAgent(repo, "peer");
@@ -43,7 +47,8 @@ permissions:
 
     const hook = (event: string, input: object, evidence = ancestry, env?: Record<string, string>) =>
       cli.run(["hooks", `codex-${event}`, agent.id], {
-        cwd, ancestry: evidence, env, stdin: JSON.stringify({ cwd, session_id: sessionId, ...input }),
+        cwd, ancestry: evidence, env: { [REPO_CODEX_LAUNCH_ID_ENV]: launchId, ...env },
+        stdin: JSON.stringify({ cwd, session_id: sessionId, ...input }),
         allowedProcesses: [["git", "rev-parse", "--git-common-dir"]],
       });
     const tool = async (tool_name: string, tool_input: object, evidence = ancestry, env?: Record<string, string>) => {
@@ -51,6 +56,24 @@ permissions:
       expect(response.exitCode, response.stderr).toBe(0);
       return JSON.parse(response.stdout).hookSpecificOutput;
     };
+
+    const meta = () => Bun.file(join(agent.agentDir, "meta.json")).json();
+    const human: CliAncestry = { ...ancestry, parents: [[310, 1]] };
+    const submit = async (input: object, evidence = ancestry, env?: Record<string, string>) =>
+      JSON.parse((await hook("user-prompt-submit", input, evidence, env)).stdout);
+    expect(await submit({ prompt: startupPrompt })).toMatchObject({ decision: "block", reason: expect.stringContaining("has not been verified") });
+    const start = await hook("session-start", { source: "startup" });
+    expect(JSON.parse(start.stdout).hookSpecificOutput.additionalContext).toContain(`Repo role for ${agent.id} in project.`);
+    expect(await meta()).toMatchObject({ codex_session_id: sessionId, repo_codex_startup: { launchId, sessionId, phase: "starting" } });
+    expect(await submit({ prompt: "user task" })).toMatchObject({ decision: "block" });
+    expect(await submit({ prompt: startupPrompt }, human)).toMatchObject({ decision: "block" });
+    expect(await submit({ prompt: startupPrompt }, ancestry, { [REPO_CODEX_LAUNCH_ID_ENV]: crypto.randomUUID() })).toMatchObject({ decision: "block" });
+    expect(await submit({ prompt: startupPrompt, session_id: crypto.randomUUID() })).toMatchObject({ decision: "block" });
+    expect(await meta()).toMatchObject({ repo_codex_startup: { phase: "starting" } });
+    expect(await tool("Bash", { command: "cat example.ts" })).toMatchObject({ permissionDecision: "deny" });
+    expect(await submit({ prompt: startupPrompt })).toEqual({ decision: "block", reason: "ItsyBitsy repo hooks verified" });
+    expect(await meta()).toMatchObject({ repo_codex_startup: { phase: "verified" } });
+    expect(await submit({ prompt: "user task" })).toEqual({});
 
     const allowedRead = await tool("Bash", { command: "cat example.ts" });
     expect(allowedRead).toMatchObject({ permissionDecision: "allow" });
@@ -79,13 +102,9 @@ permissions:
     expect(await tool("apply_patch", { command: "*** Update File: example.ts\n@@\n+write\n" })).toMatchObject({ permissionDecision: "deny" });
     expect(await tool("Write", { file_path: "example.ts" })).toMatchObject({ permissionDecision: "deny" });
 
-    const human: CliAncestry = { ...ancestry, parents: [[310, 1]] };
     const hints = { IB_AGENT_DIR: agent.agentDir, CODEX_THREAD_ID: sessionId, [CODEX_PREFLIGHT_DIR_ENV]: agent.agentDir, [SHARED_CODEX_LAUNCH_ENV]: "1" };
     expect(await tool("Bash", { command: "pwd" }, human, hints)).toMatchObject({ permissionDecision: "deny" });
     expect(await tool("Bash", { command: "pwd" }, { ...ancestry, identityCurrent: false })).toMatchObject({ permissionDecision: "deny" });
-    const start = await hook("session-start", { source: "resume" });
-    expect(JSON.parse(start.stdout).hookSpecificOutput.additionalContext).toContain(`Repo role for ${agent.id} in project.`);
-    expect(await Bun.file(join(agent.agentDir, "meta.json")).json()).toMatchObject({ codex_session_id: sessionId, state: "running" });
     await hook("stop", { last_assistant_message: "WAITING" });
     expect(await Bun.file(join(agent.agentDir, "meta.json")).json()).toMatchObject({ state: "waiting" });
     await hook("user-prompt-submit", { prompt: "status" });

@@ -17,7 +17,7 @@
 
 import { userHome } from "./home";
 import { join } from "path";
-import { isValidAgentId, isValidContextWindow, shellQuote } from "./validation";
+import { isValidAgentId, isValidContextWindow, isValidSessionId, shellQuote } from "./validation";
 import { getCoordinatorHome } from "./coordinator";
 import { orderedEntryMatches, prepareAccessTable } from "./sandbox";
 import type { CodexBackedCli } from "./agent-cli";
@@ -25,6 +25,7 @@ import { LM_STUDIO_BASE_URL } from "./lmstudio";
 import { SYSTEM_AGENT_ID } from "./hooks/shared";
 import { runCoordinatorCommand } from "./tmux-poller";
 import type { SpawnFn } from "./types";
+import { REPO_CODEX_LAUNCH_ID_ENV } from "./runtime-names";
 
 /** Hook events codex fires that itsybitsy registers a handler for. */
 export type CodexHookEvent = "PreToolUse" | "SessionStart" | "UserPromptSubmit" | "Stop";
@@ -65,6 +66,8 @@ export interface BuildCodexLaunchArgsInput {
   ibBinaryPath: string;
   /** Agent ID — must satisfy `isValidAgentId`. Interpolated into the hook command. */
   agentId: string;
+  /** Unique startup check for this shared-checkout repo coordinator launch. */
+  repoLaunchId?: string;
   /**
    * Absolute path to the agent's directory (the directory that already
    * houses meta.json, agent.log, claude.stderr.log, watchdog.log). Codex's
@@ -240,12 +243,15 @@ export function renderCodexHookFlagPayload(
   ibBinaryPath: string,
   agentId: string,
   timeoutSecs: number,
+  repoLaunchId?: string,
 ): string {
   const system = agentId === SYSTEM_AGENT_ID;
-  const dispatch = `${system ? shellQuote(ibBinaryPath) : ibBinaryPath} hooks ${HOOK_DISPATCHER[event]} ${agentId}`;
+  const protect = system || repoLaunchId !== undefined;
+  const launchEnv = repoLaunchId === undefined ? "" : `${REPO_CODEX_LAUNCH_ID_ENV}=${shellQuote(repoLaunchId)} `;
+  const dispatch = `${launchEnv}${protect ? shellQuote(ibBinaryPath) : ibBinaryPath} hooks ${HOOK_DISPATCHER[event]} ${agentId}`;
   // Codex treats exit 2 as a block for PreToolUse. Keep the guard in the
   // command interpreted by Codex so it still runs if ib cannot be started.
-  const cmd = system && (event === "PreToolUse" || event === "UserPromptSubmit")
+  const cmd = protect && (event === "PreToolUse" || event === "UserPromptSubmit")
     ? `${dispatch} || exit 2`
     : dispatch;
   const contextLimit = event === "SessionStart" ? ",additionalContextLimit=0" : "";
@@ -345,6 +351,7 @@ export function renderCodexPermissionProfileOverrides(
 export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLaunchArgs {
   const { ibBinaryPath, agentId, agentDir } = input;
   const system = agentId === SYSTEM_AGENT_ID;
+  const repoLaunchId = input.repoLaunchId;
   const timeoutSecs = input.timeoutSecs ?? DEFAULT_CODEX_HOOK_TIMEOUT_SECS;
 
   if (!isCodexSafeBinaryPath(ibBinaryPath)) {
@@ -355,6 +362,9 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
   }
   if (!system && !isValidAgentId(agentId)) {
     throw new Error(`Invalid agent id for codex launch: ${JSON.stringify(agentId)}`);
+  }
+  if (repoLaunchId !== undefined && (system || !isValidSessionId(repoLaunchId))) {
+    throw new Error("Invalid repo coordinator Codex launch ID");
   }
   // agentDir is interpolated into the inline `-c log_dir="…"` TOML string
   // which itself sits inside a shell single-quoted argument. Reuse the
@@ -434,7 +444,7 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
     args.push("--add-dir", root);
   }
   for (const event of CODEX_REGISTERED_EVENTS) {
-    args.push("-c", renderCodexHookFlagPayload(event, ibBinaryPath, agentId, timeoutSecs));
+    args.push("-c", renderCodexHookFlagPayload(event, ibBinaryPath, agentId, timeoutSecs, repoLaunchId));
   }
   // Disable codex's native multi-agent collaboration tools (spawn_agent,
   // send_input, resume_agent, wait_agent, close_agent). All sub-agent spawning
@@ -443,8 +453,15 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
   // side enforces this via the intercept-task hook; this is the codex
   // equivalent — codex's native tools cannot fire if the feature is off.
   args.push("-c", "features.multi_agent=false");
+  if (system || repoLaunchId !== undefined) args.push("-c", "features.hooks=true");
   if (system) {
     args.push("-c", 'web_search="disabled"', "-c", "features.image_generation=false", "-c", "allow_login_shell=false");
+  }
+  if (repoLaunchId !== undefined) {
+    args.push("-c", "allow_login_shell=false");
+    if (input.cli !== "lmstudio" && input.cli !== "fugu") {
+      args.push("-c", 'web_search="disabled"', "-c", "features.image_generation=false");
+    }
   }
   // Allow outbound network access. Claude agents already have unrestricted
   // network; matching that for codex unblocks SwiftPM / package-manager

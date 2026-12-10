@@ -29,6 +29,7 @@ import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory"
 import { isValidPeerSenderIdSegment } from "./validation";
 import { isCurrentAckOwner, type AckOwner } from "./ack-ownership";
 import { isCodexBackedCli, metadataCliOrClaude, type AgentCli } from "./agent-cli";
+import type { RepoCodexStartup } from "./repo-codex-startup";
 
 /** States that can be written to meta.json */
 export type MetaState = "creating" | "running" | "waiting" | "complete" | "stopped";
@@ -82,6 +83,8 @@ export interface AgentMeta {
    * claude agents leave it unset (they reuse the generated `session_id` UUID).
    */
   codex_session_id?: string;
+  /** Per-launch policy check for a shared-checkout Codex repo coordinator. */
+  repo_codex_startup?: RepoCodexStartup;
   /**
    * Antigravity CLI (`agy`) agents track their conversation UUID here for
    * `agy --conversation <uuid>` resume (SPEC-ANTIGRAVITY-CLI.md D12). Captured
@@ -1770,6 +1773,7 @@ export function agentIdentityError(meta: Record<string, unknown> | null, directo
 function copyAgentMeta(meta: AgentMeta): AgentMeta {
   return {
     ...meta,
+    repo_codex_startup: meta.repo_codex_startup ? { ...meta.repo_codex_startup } : undefined,
     spawned_by: meta.spawned_by ? { ...meta.spawned_by } : meta.spawned_by,
     paths: meta.paths
       ? {
@@ -4262,6 +4266,14 @@ export async function detectAgentStates(
             claudePidReapOpts
           );
         }
+        return;
+      }
+
+      const codexStartup = agent.meta.repo_codex_startup;
+      if (codexStartup && codexStartup.phase !== "ready") {
+        const stopped = agent.meta.state === "stopped" ||
+          (!isRecentlyCreated(agent.meta.created_epoch) && await observe(agent) === "missing");
+        agent.state = stopped ? "stopped" : "creating";
         return;
       }
 

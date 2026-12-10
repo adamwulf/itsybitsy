@@ -411,6 +411,15 @@ describe("buildCodexLaunchArgs — well-formedness", () => {
   });
 });
 
+test("forces system coordinator hooks and leaves normal Codex feature defaults alone", () => {
+  const paths = { ibBinaryPath: "/usr/local/bin/ib", agentDir: "/var/agents/coordinator" };
+  expect(buildCodexLaunchArgs({ ...paths, agentId: "@system" }).args).toContain("features.hooks=true");
+  const worker = buildCodexLaunchArgs({ ...paths, agentId: "worker" }).args;
+  expect(worker).not.toContain("features.hooks=true");
+  expect(worker).not.toContain('web_search="disabled"');
+  expect(worker).not.toContain("features.image_generation=false");
+});
+
 describe("buildCodexLaunchArgs — disables codex's native multi-agent feature", () => {
   test("appends `-c features.multi_agent=false` to the args array", () => {
     const { args } = buildCodexLaunchArgs({

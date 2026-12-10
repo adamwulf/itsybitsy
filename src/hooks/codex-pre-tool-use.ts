@@ -64,6 +64,7 @@ import {
   type PathCheckContext,
 } from "./agent-path";
 import { buildAgentAccessTable } from "./paths-table";
+import { repoCodexHookSession } from "../repo-codex-startup";
 
 // Codex exposes file inspection through Bash. These commands only read, with
 // shell redirections and composition blocked independently of any grants.
@@ -317,6 +318,13 @@ export async function hookCodexPreToolUse(
       : await resolveCodexHookLocation(agentId, cwd, deps?.agentDirOverride);
     const sharedCoordinator = location.shared !== undefined;
     const ctxResolved = location.shared ?? await resolveAgentContext(agentId, cwd, location.agentDir);
+    if (sharedCoordinator && !deps?.preflightContext) {
+      const startup = repoCodexHookSession(ctxResolved.meta, data.session_id ?? data.sessionId);
+      if (!startup || startup.phase === "starting") {
+        write(buildCodexDenyOutput("Repo Codex coordinator startup has not been verified"));
+        return;
+      }
+    }
     let approvedToolInput = toolInput;
 
     if (sharedCoordinator && toolName === "Bash") {
@@ -350,7 +358,7 @@ export async function hookCodexPreToolUse(
     }
 
     // Defensive session-id capture (fallback to SessionStart handler).
-    if (!deps?.skipSessionIdCapture) {
+    if (!sharedCoordinator && !deps?.skipSessionIdCapture) {
       const sessionId = readDefensive(data, "session_id", "sessionId");
       if (typeof sessionId === "string" && sessionId.length > 0) {
         await captureCodexSessionId(ctxResolved.agentDir, sessionId);

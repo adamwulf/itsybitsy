@@ -23,6 +23,7 @@
 
 import { isValidAgentId } from "../validation";
 import { buildCodexDenyOutput, SYSTEM_AGENT_ID } from "./shared";
+import { REPO_CODEX_LAUNCH_ID_ENV } from "../runtime-names";
 
 const SESSION_START_NOOP = JSON.stringify({
   hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "" },
@@ -56,10 +57,10 @@ export interface CodexDispatcherDeps {
  * meaningful no-op — the only safe codex-side fail-open response is a
  * deny payload via `buildCodexDenyOutput`.
  */
-function dispatcherFailureOutput(event: CodexDispatcherEvent, reason: string, system = false): string {
+function dispatcherFailureOutput(event: CodexDispatcherEvent, reason: string, blockPrompt = false): string {
   if (event === "pre-tool-use") return buildCodexDenyOutput(reason);
   if (event === "session-start") return SESSION_START_NOOP;
-  if (event === "user-prompt-submit") return system ? JSON.stringify({ decision: "block", reason }) : USER_PROMPT_SUBMIT_NOOP;
+  if (event === "user-prompt-submit") return blockPrompt ? JSON.stringify({ decision: "block", reason }) : USER_PROMPT_SUBMIT_NOOP;
   return STOP_NOOP;
 }
 
@@ -126,6 +127,7 @@ export async function runCodexDispatcher(
   const write = deps.write ?? ((chunk: string) => process.stdout.write(chunk));
   const invokeHandler = deps.invokeHandler ?? defaultInvokeHandler;
   const invokeDryRun = deps.invokeDryRun ?? defaultInvokeDryRun;
+  const repoLaunch = process.env[REPO_CODEX_LAUNCH_ID_ENV] !== undefined;
 
   if (!rawAgentId || (rawAgentId !== SYSTEM_AGENT_ID && !isValidAgentId(rawAgentId))) {
     const reason = rawAgentId ? "invalid agent-id" : "missing agent-id";
@@ -133,7 +135,7 @@ export async function runCodexDispatcher(
       process.stderr.write(reason + "\n");
       return { exitCode: 1, wrote: "" };
     }
-    const payload = dispatcherFailureOutput(event, reason);
+    const payload = dispatcherFailureOutput(event, reason, repoLaunch);
     try { write(payload); } catch { /* stdout unavailable */ }
     return { exitCode: 0, wrote: payload };
   }
@@ -157,7 +159,7 @@ export async function runCodexDispatcher(
     return { exitCode: 0, wrote: "" };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const payload = dispatcherFailureOutput(event, `dispatcher load failed: ${msg}`, rawAgentId === SYSTEM_AGENT_ID);
+    const payload = dispatcherFailureOutput(event, `dispatcher load failed: ${msg}`, rawAgentId === SYSTEM_AGENT_ID || repoLaunch);
     try {
       write(payload);
     } catch { /* even stdout failed; exit 0 silently */ }

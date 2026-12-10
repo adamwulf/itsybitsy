@@ -40,6 +40,8 @@ import {
   writeAgentState,
   isRecentlyCreated,
   isPidAliveCtx,
+  isPidIdentityCurrentCtx,
+  terminateProcess,
   readAgentState,
   readAgentTransient,
   isCompacting,
@@ -129,7 +131,8 @@ import {
   resolveUserStatusLine,
 } from "./settings-builder";
 import { listRepos, readRegistryStrict, repoDisplayName, type RepoEntry } from "./registry";
-import { resolveNoWorktreeCaller, type CallerLookupOptions, type NoWorktreeCaller } from "./no-worktree-caller";
+import { isSharedCodexCoordinator, resolveNoWorktreeCaller, type CallerLookupOptions, type NoWorktreeCaller } from "./no-worktree-caller";
+import { readRepoCodexStartup, startRepoCodexConversation } from "./repo-codex-startup";
 import {
   type Team,
   normalizeTeamName,
@@ -1852,6 +1855,7 @@ export async function resumeAgent(
     }
 
     const sharedCodex = isCodexBackedCli(resumeCli) && agent.meta.worktree === false;
+    const repoCodexLaunchId = sharedCodex ? crypto.randomUUID() : undefined;
     let sharedCodexBinary: string | undefined;
     if (sharedCodex) {
       try {
@@ -2093,7 +2097,9 @@ export async function resumeAgent(
           agentId: agent.id,
           ibBinaryPath: codexIbBinaryPath,
           agentDir,
-          sharedCheckout: sharedCodexBinary ? { path: workPath, codexBinary: sharedCodexBinary } : undefined,
+          sharedCheckout: sharedCodexBinary && repoCodexLaunchId
+            ? { path: workPath, codexBinary: sharedCodexBinary, launchId: repoCodexLaunchId }
+            : undefined,
           codexSessionId,
           // Re-apply the launch settings saved in agent metadata.
           codexEffort: resumeEffort ? mapEffortForCodex(resumeEffort) : undefined,
@@ -2440,8 +2446,15 @@ ${qAbsExitScript}
       agent.meta.agentType === REPO_COORDINATOR_TYPE,
     );
     const setupLogStart = worktreeHooks.length ? Bun.file(join(agentDir, "agent.log")).size : 0;
+    if (repoCodexLaunchId && !await mutateAgentMeta(agentDir, (meta) => {
+      meta.repo_codex_startup = { launchId: repoCodexLaunchId, phase: "starting" };
+      delete meta.claude_pid;
+      delete meta.claude_pid_epoch;
+    })) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: "Could not prepare the repo Codex startup check" };
+    }
     const tmuxResult = await nukeResumeSpawnCtx.run([
-      "tmux", "new-session", "-d", ...(worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
+      "tmux", "new-session", "-d", ...(repoCodexLaunchId || worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
       "-x", String(resumeTmuxWidth), "-s", tmuxSession, "-c", workPath, shellQuote(resumeScript),
     ]);
     if (tmuxResult.exitCode !== 0) {
@@ -2466,13 +2479,21 @@ ${qAbsExitScript}
     const resumePaneDiedHook = `run-shell "echo '[tmux pane-died] session=#{session_name} pane_dead_status=#{pane_dead_status} pane_dead_signal=#{pane_dead_signal}' >> ${shellQuote(join(agentDir, "agent.log"))}"`;
     await nukeResumeSpawnCtx.run(["tmux", "set-hook", "-t", tmuxSessionTarget(tmuxSession), "pane-died", resumePaneDiedHook]);
 
-    await logAgent(agentDir, "[resume] tmux session created, running autoAcceptWorkspaceTrust");
-
-    // Auto-accept workspace trust (poll tmux for trust prompts)
-    // Must complete before sending nudge to avoid corrupting the permissions flow
-    await autoAcceptWorkspaceTrust(tmuxSession);
-
-    await logAgent(agentDir, "[resume] autoAcceptWorkspaceTrust completed, sending nudge");
+    if (repoCodexLaunchId) {
+      try {
+        await startRepoCodexConversation(nukeResumeSpawnCtx.runner, tmuxResult.stdout, agentDir, repoCodexLaunchId);
+      } catch (error) {
+        await stopUnverifiedRepoCodexPane(nukeResumeSpawnCtx, tmuxResult.stdout, tmuxSession, agentDir, repoCodexLaunchId);
+        await writeAgentState(agentDir, "stopped");
+        const message = error instanceof Error ? error.message : String(error);
+        await logAgent(agentDir, `[resume] ${message}`);
+        return { ok: false, exitCode: 1, stdout: "", stderr: message };
+      }
+    } else {
+      await logAgent(agentDir, "[resume] tmux session created, running autoAcceptWorkspaceTrust");
+      await autoAcceptWorkspaceTrust(tmuxSession);
+    }
+    await logAgent(agentDir, "[resume] startup checks completed, sending nudge");
 
     // Verify tmux session still exists before sending nudge
     const verifyResult = await nukeResumeSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]);
@@ -4771,6 +4792,8 @@ export async function drainOutbox(
       // A message's submit key would answer this startup menu and the message
       // would be lost. Leave the queue for the watchdog's next drain.
       const session = agent.meta.tmux_session;
+      if (isSharedCodexCoordinator(agent.meta as unknown as Record<string, unknown>) &&
+          (await readRepoCodexStartup(runtimeNames.agentDir(agent.repoPath, agent.id)))?.phase !== "ready") break;
       if (!isSystemCoordinator && session && isValidTmuxSession(session) && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
         const pane = await captureTmuxOutputResult(session, 0);
         if (pane.status === "error") {
@@ -5985,6 +6008,25 @@ async function resolveCoordinatorCodexBinary(runner: SpawnContext): Promise<stri
   const { preflightCoordinatorCodexVersion } = await import("./codex-config");
   await preflightCoordinatorCodexVersion(binary, runner.runner);
   return binary;
+}
+
+async function stopUnverifiedRepoCodexPane(
+  runner: SpawnContext, pane: string, session: string, agentDir: string, launchId: string,
+): Promise<void> {
+  const meta = await Bun.file(join(agentDir, "meta.json")).json().catch(() => null);
+  if (meta?.repo_codex_startup?.launchId === launchId) {
+    // The launcher and Codex ignore HUP. Signal only the PID registered by
+    // this launch before closing its terminal.
+    const pid = Number(meta.claude_pid);
+    if (Number.isSafeInteger(pid) && pid > 1 && isPidIdentityCurrentCtx.fn(pid, meta.claude_pid_epoch)) {
+      await terminateProcess({ pid, label: "codex", agentId: meta.id, tmuxSession: session, reason: "unverified repo startup" });
+    }
+  }
+  // Use the exact pane when tmux returned one, so a failed start cannot kill
+  // a replacement pane under the same session name.
+  const target = /^%\d+$/.test(pane) ? ["kill-pane", "-t", pane] : ["kill-session", "-t", tmuxSessionTarget(session)];
+  await runner.run(["tmux", ...target]);
+  if (meta?.repo_codex_startup?.launchId === launchId) await stopSandboxProxyForAgent(agentDir, meta);
 }
 
 /** Override the dispatcher dry-run spawn runner (for testing). */
@@ -7757,7 +7799,8 @@ async function spawnAgent(
   }
   let preparedSandbox: PreparedSandbox | null = null;
   let sharedCodexStartContent: string | undefined;
-  if (sharedCodexBinary && isCodexBackedCli(agentCli)) {
+  const repoCodexLaunchId = sharedCodexBinary ? crypto.randomUUID() : undefined;
+  if (sharedCodexBinary && repoCodexLaunchId && isCodexBackedCli(agentCli)) {
     const proposalDir = await mkdtemp(join(tmpdir(), "ib-codex-coordinator-"));
     try {
       await Bun.write(join(proposalDir, "meta.json"), JSON.stringify(initialMetaJson));
@@ -7774,7 +7817,7 @@ async function spawnAgent(
       const { buildCodexStartContent } = await import("./codex-spawn");
       sharedCodexStartContent = buildCodexStartContent({
         agentId: id, ibBinaryPath: codexIbBinaryPath!, agentDir,
-        sharedCheckout: { path: workPath, codexBinary: sharedCodexBinary },
+        sharedCheckout: { path: workPath, codexBinary: sharedCodexBinary, launchId: repoCodexLaunchId },
         codexModel: modelFlagValue, codexEffort: mapEffortForCodex(effort),
         cli: agentCli,
         contextWindow: agentCli === "lmstudio" ? await detectLmStudioContextWindow(modelFlagValue) : undefined,
@@ -7786,6 +7829,7 @@ async function spawnAgent(
         sandboxExecPrefix: preparedSandbox ? sandboxDenialExecPrefix(sandboxExecShellPrefix(preparedSandbox.profilePath,
           preparedSandbox.parameterValues, preparedSandbox.sandboxExecPath)) : undefined,
       });
+      initialMetaJson.repo_codex_startup = { launchId: repoCodexLaunchId, phase: "starting" };
     } catch (error) {
       return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${error instanceof Error ? error.message : String(error)}` };
     } finally {
@@ -8696,7 +8740,7 @@ ${qStartExitScript}
   const setupLogStart = worktreeHooks.length ? Bun.file(join(agentDir, "agent.log")).size : 0;
   const tmuxResult = await timed("new-agent", "tmux-spawn", () =>
     newAgentSpawnCtx.run([
-      "tmux", "new-session", "-d", ...(worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
+      "tmux", "new-session", "-d", ...(repoCodexLaunchId || worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
       "-x", String(newTmuxWidth), "-s", tmuxSession, "-c", workPath, shellQuote(absStartScript),
     ])
   );
@@ -8751,6 +8795,17 @@ ${qStartExitScript}
     return { ok: false, exitCode: 1, stdout: "", stderr: `Error: tmux session '${tmuxSession}' failed to start${suffix}` };
   }
 
+  if (repoCodexLaunchId) {
+    try {
+      await startRepoCodexConversation(newAgentSpawnCtx.runner, tmuxResult.stdout, agentDir, repoCodexLaunchId, promptFile);
+    } catch (error) {
+      await stopUnverifiedRepoCodexPane(newAgentSpawnCtx, tmuxResult.stdout, tmuxSession, agentDir, repoCodexLaunchId);
+      const message = error instanceof Error ? error.message : String(error);
+      await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: ${message}`);
+      await cleanupOnFailure();
+      return { ok: false, exitCode: 1, stdout: "", stderr: message };
+    }
+  }
   reservation.committed = true;
   await logSpawn(agentDir, spawnerAgentDir, id, `spawn OK: agent ${id} running (tmux=${tmuxSession} workPath=${workPath})`);
 
@@ -8759,7 +8814,7 @@ ${qStartExitScript}
 
   // 20. Auto-accept workspace trust — in background
   // Run async without awaiting — fire and forget
-  autoAcceptWorkspaceTrustForNewAgent(tmuxSession).catch(() => {});
+  if (!repoCodexLaunchId) autoAcceptWorkspaceTrustForNewAgent(tmuxSession).catch(() => {});
 
   // 21. Auto-spawn per-agent watchdog
   await timed("new-agent", "watchdog-spawn", async () => {

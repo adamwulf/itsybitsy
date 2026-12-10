@@ -17,7 +17,8 @@ import {
   resetSystemCoordinatorHasSessionFn,
   messageBodyReader,
 } from "./index";
-import { setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
+import { deferSystemCoordinatorDeliveryCtx, drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
+import { readOutbox } from "./outbox";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import { IB_COORDINATOR_SESSION } from "./coordinator";
 import { buildAgentTree, collectManagedAgents, type Agent } from "./agents";
@@ -1827,6 +1828,7 @@ describe("sendToSystemCoordinator", () => {
     // @system (it would if cwd === coordinatorHome).
     const { setCoordinatorHome } = await import("./coordinator");
     setCoordinatorHome(join(tempDir, "coord-home"));
+    deferSystemCoordinatorDeliveryCtx.set(async () => false);
     setSendSpawnRunner((cmd: string[]) => {
       spawnCalls.push(cmd);
       return makeSpawnResult();
@@ -1837,6 +1839,7 @@ describe("sendToSystemCoordinator", () => {
     resetSendSpawnRunner();
     resetUserConfigPath();
     resetSystemCoordinatorHasSessionFn();
+    deferSystemCoordinatorDeliveryCtx.reset();
     const { resetCoordinatorHome } = await import("./coordinator");
     resetCoordinatorHome();
     await rm(tempDir, { recursive: true, force: true });
@@ -1865,6 +1868,31 @@ describe("sendToSystemCoordinator", () => {
     await sendToSystemCoordinator("hi", { cwd: tempDir });
 
     expect(queriedSession).toBe(IB_COORDINATOR_SESSION);
+  });
+
+  test("queues messages while the composer is busy and rechecks before sending the next one", async () => {
+    setSystemCoordinatorHasSessionFn(async () => true);
+    deferSystemCoordinatorDeliveryCtx.set(async () => true);
+    const coordinatorHome = join(tempDir, "coord-home");
+    const telegramOptions = { cwd: tempDir, raw: true, fromAgent: "@telegram" };
+
+    expect((await sendToSystemCoordinator("first Telegram message", telegramOptions)).ok).toBe(true);
+    expect((await sendToSystemCoordinator("second Telegram message", telegramOptions)).ok).toBe(true);
+    expect(spawnCalls).toEqual([]);
+
+    const agent = buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION, tempDir);
+    let readinessChecks = 0;
+    deferSystemCoordinatorDeliveryCtx.set(async () => ++readinessChecks > 1);
+    await drainOutbox(agent, coordinatorHome, { recheckQueue: true });
+
+    const sentText = () => spawnCalls.filter(cmd => cmd.includes("-l")).map(cmd => cmd.at(-1));
+    expect(sentText()).toEqual(["first Telegram message"]);
+    expect((await readOutbox(coordinatorHome)).map(record => record.message)).toEqual(["second Telegram message"]);
+
+    deferSystemCoordinatorDeliveryCtx.set(async () => false);
+    await drainOutbox(agent, coordinatorHome, { recheckQueue: true });
+    expect(sentText()).toEqual(["first Telegram message", "second Telegram message"]);
+    expect(await readOutbox(coordinatorHome)).toEqual([]);
   });
 
   test("invokes sendMessage with synthetic Agent (tmux_session = IB_COORDINATOR_SESSION) when running", async () => {

@@ -1210,19 +1210,26 @@ describe("DashboardComponent dialog and action handlers", () => {
     const agent = makeAgent("agent-test", repo.path);
     const key = "studio/project/agent-test";
     const agentDir = join(repo.path, ".itsybitsy", "agents", agent.id);
+    await Bun.write(join(repo.path, ".itsybitsy", "repo-id"), "abcdef01");
     agent.meta = {
       ...await Bun.file(join(agentDir, "meta.json")).json(),
       agentType: "repo-coordinator",
       prompt: "Coordinate work in this repository.",
       queue_key: key,
+      sandbox: { enabled: false, rawAllow: [], domains: [] },
     };
-    await sealAgentRecord(repo.path, agent.id, agent.meta as unknown as Record<string, unknown>, agentDir);
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(agent.meta));
     const leftover = join(configTempDir, "coord-home", "agents", key, "outbox.jsonl");
     await mkdir(leftover, { recursive: true });
-    await Bun.write(join(configTempDir, ".itsybitsy", "repos.json"), "{");
+    await Bun.write(join(configTempDir, ".itsybitsy", "repos.json"), JSON.stringify({ repos: [repo] }));
+    await Bun.write(join(configTempDir, ".itsybitsy", "agent-types", "repo-coordinator.md"),
+      "---\nname: repo-coordinator\nmodel: claude:opus\nsandbox: false\n---\n");
     setNewAgentCallerMetaReader(() => null);
-    setNewAgentSpawnRunner(() => makeSpawnResult(1));
+    // The reset preflights before teardown. Fail launch after cleanup so
+    // this still exercises displaying cleanup warnings alongside the error.
+    setNewAgentSpawnRunner(cmd => makeSpawnResult(
+      cmd[0] === "tmux" && (cmd[1] === "new-session" || cmd[1] === "has-session") ? 1 : 0,
+    ));
 
     dashboard.setRepos([repo]);
     dashboard.setWatcher({ lastAgents: [agent], refresh: () => {}, setGroupByParent: () => {}, healthReports: new Map() } as any);
@@ -7216,6 +7223,7 @@ describe("coordinator input field (Phase 49)", () => {
     setUserConfigPath(join(cfgDir, "config.json"));
     setCoordinatorHome(coordHome);
     setSystemCoordinatorHasSessionFn(async () => true);
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, "────\n❯ \n────\n"));
     const sendKeys: string[][] = [];
     setSendSpawnRunner((cmd: string[]) => {
       sendKeys.push(cmd);
@@ -7255,6 +7263,7 @@ describe("coordinator input field (Phase 49)", () => {
       resetCoordinatorHome();
       resetUserConfigPath();
       resetSendSpawnRunner();
+      tmuxPollerSpawnCtx.reset();
       await rm(coordHome, { recursive: true, force: true });
       await rm(cfgDir, { recursive: true, force: true });
     }

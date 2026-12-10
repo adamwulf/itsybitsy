@@ -270,7 +270,7 @@ A paired machine gets a full tmux client on your agents’ sessions, and tmux co
 
 Models are selected as `<cli>:<model>` — for example `claude:opus` or `codex:gpt-5-codex` — so one flag picks both the CLI and the model. `ib list-models` shows the known selectors. Reasoning effort is threaded the same way: `--effort low|medium|high|xhigh|max` (Codex has no `xhigh`/`max`; both map to its `high`). Defaults live in config and in the agent-type files.
 
-Set `model: codex:<model>` or `model: lmstudio:<model-id>` in `~/.itsybitsy/agent-types/system-coordinator.md` or `repo-coordinator.md` to choose either backend for that coordinator. The next launch reads the setting. LM Studio uses the Codex CLI with the local LM Studio server. Repo coordinators run in the main checkout with coordinator permissions.
+Set `model: codex:<model>` or `model: lmstudio:<model-id>` in `~/.itsybitsy/agent-types/system-coordinator.md` or `repo-coordinator.md` to choose either backend for that coordinator. Both require stable Codex CLI 0.165.0 or newer. The next launch reads the setting. LM Studio uses Codex with the local LM Studio server. Repo coordinators run in the main checkout with coordinator permissions.
 
 ### Telegram (optional)
 

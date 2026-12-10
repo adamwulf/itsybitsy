@@ -2581,6 +2581,7 @@ describe("retire → rehire recovery", () => {
     const runner: SpawnFn = (cmd, opts) => {
       calls.push(cmd);
       if (cmd[0] === "which" && cmd[1] === "codex") return makeSpawnResult(0, "/opt/test/bin/codex");
+      if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult(0, "codex-cli 0.174.0");
       return fixtureRunner(cmd, opts);
     };
     setRehireSpawnRunner(runner);
@@ -14495,6 +14496,7 @@ body`,
       const runner = sandboxSpawnRunner();
       setNewAgentSpawnRunner((cmd, opts) => {
         if (cmd[0] === "which" && cmd[1] === "codex") return makeSpawnResult("/opt/test/bin/codex", 0);
+        if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult("codex-cli 0.174.0", 0);
         if (cmd[0] === "git" && (cmd.includes("--git-dir") || cmd.includes("--git-common-dir"))) return makeSpawnResult(".git", 0);
         return runner(cmd, opts);
       });
@@ -14559,7 +14561,11 @@ body`,
       const id = basename(tempDir);
       const agentDir = join(agentsDir, id);
       const runner = sandboxSpawnRunner();
-      setNewAgentSpawnRunner((cmd, opts) => cmd[0] === "which" && cmd[1] === "codex" ? makeSpawnResult("/opt/test/bin/codex", 0) : runner(cmd, opts));
+      setNewAgentSpawnRunner((cmd, opts) => {
+        if (cmd[0] === "which" && cmd[1] === "codex") return makeSpawnResult("/opt/test/bin/codex", 0);
+        if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult("codex-cli 0.174.0", 0);
+        return runner(cmd, opts);
+      });
       setWatchdogSpawnFn(() => ({ pid: 99988 }));
       expect((await callNewAgent("original coordinator", { type: "repo-coordinator" })).ok).toBe(true);
       const metaFile = Bun.file(join(agentDir, "meta.json"));

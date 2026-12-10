@@ -106,7 +106,11 @@ import type { SpawnFn } from "./types";
 import { batchGitEnv } from "./git-batch-env";
 import { isValidModel, isValidEffort, isValidTmuxSession, isValidSessionId, isValidShellPath, isValidAgentId, shellQuote, tmuxSessionTarget } from "./validation";
 import { getTmuxWidthForAgent } from "./tui/widths";
-import { IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId, getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt } from "./coordinator";
+import {
+  IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId,
+  getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt,
+  getActiveSystemCoordinatorModel, getActiveSystemCoordinatorSessionId, shouldDeferSystemCoordinatorDelivery,
+} from "./coordinator";
 import { loadAgentType, agentTypeExists, metaCanSpawnChildren } from "./agent-types";
 import type { AgentType } from "./agent-types";
 import { unionToolsIgnoringPaths } from "./tools-ignoring-paths";
@@ -4681,8 +4685,11 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
     ["tmux", "send-keys", "-t", tmuxSessionTarget(tmuxSession), "Enter"],
     { stdout: "pipe", stderr: "pipe" }
   );
-  await new Response(enterProc.stderr).text(); // drain
-  await enterProc.exited;
+  const enterError = await new Response(enterProc.stderr).text();
+  const enterExit = await enterProc.exited;
+  if (enterExit !== 0) {
+    return { ok: false, exitCode: enterExit, stdout: "", stderr: enterError.trim() || "Could not submit the message to tmux" };
+  }
 
   // Log to recipient's agent.log. Raw sends omit sender attribution from the
   // recipient line since the recipient pane saw the message without any
@@ -4720,6 +4727,8 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
 /** Settle gap between consecutive messages in one drain so they land as distinct prompts. */
 const DRAIN_SETTLE_GAP_MS = 250;
 
+export const deferSystemCoordinatorDeliveryCtx = new InjectionContext(shouldDeferSystemCoordinatorDelivery);
+
 /**
  * Drain the outbox for `agent` under the queue directory's lock. Pop queued
  * messages one at a time and `deliverMessage` each, with a short settle gap
@@ -4754,6 +4763,7 @@ export async function drainOutbox(
   let firstResult: IbCommandResult | null = null;
   let inlineResult: IbCommandResult | null = null;
   const deferred = new Set<string>();
+  const isSystemCoordinator = agent.id === IB_COORDINATOR_SESSION && agent.meta.tmux_session === IB_COORDINATOR_SESSION;
   try {
     do {
       const batch = (await readOutbox(dir)).filter(message => !deferred.has(message.id));
@@ -4761,7 +4771,7 @@ export async function drainOutbox(
       // A message's submit key would answer this startup menu and the message
       // would be lost. Leave the queue for the watchdog's next drain.
       const session = agent.meta.tmux_session;
-      if (session && isValidTmuxSession(session) && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
+      if (!isSystemCoordinator && session && isValidTmuxSession(session) && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
         const pane = await captureTmuxOutputResult(session, 0);
         if (pane.status === "error") {
           const failure = { ok: false, exitCode: 1, stdout: "", stderr: `Cannot inspect the Codex pane for ${agent.id}: ${pane.error}` };
@@ -4772,6 +4782,12 @@ export async function drainOutbox(
       for (const queued of batch) {
         const settleGap = sendDelayOverrideMs ?? DRAIN_SETTLE_GAP_MS;
         if (firstResult && settleGap > 0) await Bun.sleep(settleGap);
+
+        // Recheck under the delivery lock before each message. Submitting the
+        // previous message can change a Codex composer from idle to busy.
+        if (isSystemCoordinator && await deferSystemCoordinatorDeliveryCtx.fn()) {
+          return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
+        }
 
         // Keep an accepted notice durable if the child or its manager hit
         // quota while queued. Later ordinary messages can still proceed.
@@ -4917,14 +4933,19 @@ async function checkAutopromptDelivery(
   if (paneProbe.status === "dead") return { action: "discard" };
   if (paneProbe.status !== "live") return { action: "defer" };
 
-  const cli = isSystemCoordinator ? "claude" : metadataCliOrClaude(agent.meta.model);
+  const model = isSystemCoordinator ? await getActiveSystemCoordinatorModel() : agent.meta.model;
+  const cli = metadataCliOrClaude(model);
   const captured = await captureTmuxOutputResult(tmuxSession, cli === "agy" ? 0 : 50, isCodexBackedCli(cli));
   if (captured.status !== "ok") return { action: "defer" };
   const livePane = captured.output;
 
   if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return { action: "discard" };
-  const reading = await getAgentContextRemaining(agent, livePane, queueDir);
-  if (notice.sessionId && notice.sessionId !== reading?.sessionId) return { action: "discard" };
+  const recipient = isSystemCoordinator ? { ...agent, meta: { ...agent.meta, model } } : agent;
+  const reading = await getAgentContextRemaining(recipient, livePane, queueDir);
+  const sessionId = isSystemCoordinator && isCodexBackedCli(cli)
+    ? await getActiveSystemCoordinatorSessionId()
+    : reading?.sessionId;
+  if (notice.sessionId && notice.sessionId !== sessionId) return { action: "discard" };
   if (reading?.remainingPct == null) return { action: "defer" };
   if (reading.remainingPct > Math.max(...active)) return { action: "discard" };
 
@@ -5951,12 +5972,14 @@ async function preflightCodexHooks(ib: string, id: string, cwd: string, proposal
   }
 }
 
-async function resolveCoordinatorCodexBinary(runner: SandboxCommandRunner): Promise<string> {
+async function resolveCoordinatorCodexBinary(runner: SpawnContext): Promise<string> {
   const result = await runner.run(["which", "codex"]);
   const binary = result.stdout.trim();
   if (result.exitCode !== 0 || !isAbsolute(binary) || !isValidShellPath(binary)) {
     throw new Error("Codex CLI not found on PATH. Install codex before launching a Codex or LM Studio repo coordinator.");
   }
+  const { preflightCoordinatorCodexVersion } = await import("./codex-config");
+  await preflightCoordinatorCodexVersion(binary, runner.runner);
   return binary;
 }
 

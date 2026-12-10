@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import * as fsPromises from "node:fs/promises";
 import { mock, spyOn } from "bun:test";
 import { useAttachmentTemp } from "./test-attachment-temp";
@@ -17,6 +18,7 @@ import {
   lstat,
 } from "fs/promises";
 import { tmpdir } from "os";
+import { pathToFileURL } from "url";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, realpathSync, symlinkSync } from "fs";
 import type { Agent, AgentMeta } from "./agents";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
@@ -139,7 +141,7 @@ import {
   resetSandboxProxyKillForTesting,
   isRunningAsAgent,
 } from "./agent-lifecycle";
-import { setUserHome, resetUserHome } from "./home";
+import { setUserHome, resetUserHome, userHome } from "./home";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
 import type { AgentState } from "./parse-state";
 import type { SpawnFn, SpawnResult } from "./types";
@@ -2130,6 +2132,39 @@ describe("retireAgent (native)", () => {
 
     expect(result.ok).toBe(true);
     expect(result.stdout).toBe("Closed agent: agent-abc");
+  });
+
+  test("retire copies the current Claude transcript after the conversation was cleared", async () => {
+    const repoPath = join(tempDir, "some repo_name");
+    await useFixtureRepo(repoPath);
+    const agent = makeAgent("agent-abc", repoPath, "stopped");
+    const agentDir = join(repoPath, ".itsybitsy", "agents", agent.id);
+    const worktreePath = join(agentDir, "repo");
+    await mkdir(worktreePath, { recursive: true });
+    const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+    const project = join(userHome(), ".claude", "projects",
+      `${tempDir.replace(/[^A-Za-z0-9]/g, "-")}-some-repo-name--itsybitsy-agents-agent-abc-repo`);
+    const path = join(project, `${sessionId}.jsonl`);
+    const transcript = '{"type":"user","message":"new conversation"}\n';
+    await Bun.write(path, transcript);
+    await Bun.write(join(project, `${agent.meta.session_id}.jsonl`), '{"type":"user","message":"old conversation"}\n');
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ ...agent.meta, transcript: { sessionId, path } }));
+    const fixtureRunner = mockSpawnFnWithFailures(spawnCalls, cmd => cmd.includes("has-session") || cmd.includes("pgrep"));
+    const runner: SpawnFn = (cmd, options) => cmd[0] === "git" && cmd.includes("rev-parse")
+      ? makeSpawnResult(0, "a".repeat(40)) : fixtureRunner(cmd, options);
+    lifecycleSpawnCtx.set(runner);
+    setKillPauseSpawnRunner(runner);
+
+    const result = await retireAgent(agent);
+
+    expect(result.ok).toBe(true);
+    expect(result.stderr).toBe("");
+    const archiveRoot = join(repoPath, ".itsybitsy", "archive");
+    const [archive] = await readdir(archiveRoot);
+    const archived = join(archiveRoot, archive!, "transcript.jsonl");
+    expect(await Bun.file(archived).text()).toBe(transcript);
+    expect(await Bun.file(path).text()).toBe(transcript);
+    expect((await lstat(archived)).mode & 0o777).toBe(0o600);
   });
 
   test("retire uses checked authenticated seal cleanup when direct deletion is denied", async () => {
@@ -4965,11 +5000,16 @@ describe("resumeAgent (native)", () => {
       };
       // Mandatory sandbox: agy is now sandboxed, so its frozen policy is enabled.
       const frozenSandbox = { enabled: true, rawAllow: [], domains: [] };
+      const transcript = {
+        sessionId: "deadbeef-1234-5678-90ab-cdef00001111",
+        path: join(tempDir, "previous-transcript.jsonl"),
+      };
       const agyMeta = {
         id: "agent-agy-ok",
         tmux_session: "tmux-agent-agy-ok",
         model: "agy:gemini-3.7-flash-low",
         agy_conversation_id: "019e7b21-cb7d-7f23-8674-11036ed141ef",
+        transcript,
         paths: frozenPaths,
         sandbox: frozenSandbox,
       };
@@ -4986,12 +5026,16 @@ describe("resumeAgent (native)", () => {
           tmux_session: "tmux-agent-agy-ok",
           model: "agy:gemini-3.7-flash-low",
           agy_conversation_id: "019e7b21-cb7d-7f23-8674-11036ed141ef",
+          transcript,
           paths: frozenPaths,
           sandbox: frozenSandbox,
         } as any,
       });
       const result = await resumeAgent(agent);
       expect(result.ok).toBe(true);
+      expect((await Bun.file(join(agentDir, "meta.json")).json()).transcript).toEqual({
+        sessionId: agyMeta.agy_conversation_id, path: transcript.path,
+      });
 
       const resumeScript = await Bun.file(join(agentDir, "resume.sh")).text();
       expect(resumeScript).toContain("--conversation '019e7b21-cb7d-7f23-8674-11036ed141ef'");
@@ -5591,6 +5635,51 @@ describe("mergeAgent (native)", () => {
     // A merge with commits reports the target branch + full 40-char merge SHA.
     expect(result.stdout).toBe(`Closed agent: agent-abc (merged to main at ${MERGE_HEAD_SHA})`);
     expect(MERGE_HEAD_SHA).toHaveLength(40);
+  });
+
+  test.each([
+    { keep: false, foreign: false }, { keep: true, foreign: false }, { keep: false, foreign: true },
+  ])("merge (keep=$keep, foreign=$foreign) checks the current agy transcript", async ({ keep, foreign }) => {
+    const { agent, agentDir, worktreePath } = await makeFixtureAgent(tempDir);
+    agent.meta.model = "agy:gemini";
+    agent.meta.agy_conversation_id = "12345678-1234-5678-90ab-cdef00001111";
+    const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+    agent.meta.transcript = { sessionId };
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify(agent.meta));
+    const store = join(userHome(), ".gemini", "antigravity-cli");
+    const path = join(store, "brain", sessionId,
+      ".system_generated", "logs", "transcript_full.jsonl");
+    const transcript = '{"type":"PLANNER_RESPONSE","content":"done"}\n';
+    await Bun.write(path, transcript);
+    const db = new Database(join(store, "conversation_summaries.db"));
+    try {
+      db.run("CREATE TABLE conversation_summaries (conversation_id TEXT PRIMARY KEY, workspace_uris TEXT)");
+      db.run("INSERT INTO conversation_summaries VALUES (?, ?)",
+        [sessionId, JSON.stringify([pathToFileURL(foreign ? join(tempDir, "other-workspace") : worktreePath).href])]);
+    } finally {
+      db.close();
+    }
+    const runner = makeMergeMock();
+    lifecycleSpawnCtx.set(runner);
+    setMergeSpawnRunner(runner);
+
+    const result = await mergeAgent(agent, tempDir, { keep });
+
+    expect(result.ok).toBe(true);
+    if (foreign) expect(result.stderr).toContain("does not belong to the agent checkout");
+    else expect(result.stderr).toBe("");
+    expect(await Bun.file(path).text()).toBe(transcript);
+    const archiveRoot = join(tempDir, ".itsybitsy", "archive");
+    if (keep) {
+      expect(existsSync(archiveRoot)).toBe(false);
+    } else {
+      const [archive] = await readdir(archiveRoot);
+      const archived = Bun.file(join(archiveRoot, archive!, "transcript.jsonl"));
+      if (foreign) {
+        expect(await archived.exists()).toBe(false);
+        expect(await Bun.file(join(archiveRoot, archive!, "agent.log")).text()).toContain(result.stderr);
+      } else expect(await archived.text()).toBe(transcript);
+    }
   });
 
   test.each(["merge", "retire"])("%s reports the directory and reason when final removal fails", async command => {

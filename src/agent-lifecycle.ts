@@ -39,6 +39,7 @@ import { pruneAgentFromAllTeams } from "./teams";
 import { logWarning } from "./watch-log";
 import { formatLogTimestamp } from "./log-timestamp";
 import { withPinnedRegularFile } from "./pinned-directory";
+import { archiveAgentTranscript } from "./agent-transcript";
 
 /** Spawn context for agent lifecycle operations */
 export const spawnCtx = new SpawnContext();
@@ -615,8 +616,9 @@ export async function archiveAgent(
   repoPath: string,
   agentId: string,
   agentDir: string,
-  preparedRetirement?: PreparedRetirement,
+  options: { preparedRetirement?: PreparedRetirement; transcriptCheckout?: string } = {},
 ): Promise<ArchiveAgentResult> {
+  const { preparedRetirement, transcriptCheckout } = options;
   // Eager teardown prune FIRST, unconditionally (§16.5): a torn-down agent must
   // be removed from every team it belonged to even when there are no artifacts
   // to archive. Pruning is by id only and never emits a notice.
@@ -671,6 +673,16 @@ export async function archiveAgent(
     return { archivePath: null, prunedTeams, warnings };
   }
   await mkdir(archiveFolder, { recursive: true });
+
+  if (identity.meta && transcriptCheckout) {
+    try {
+      await archiveAgentTranscript(identity.meta, transcriptCheckout, archiveFolder, transcriptCheckout === repoPath);
+    } catch (err) {
+      const warning = `Warning: could not archive transcript for '${agentId}': ${(err as Error).message}`;
+      warnings.push(warning);
+      await logAgent(agentDir, warning, true);
+    }
+  }
 
   // output.log — move
   if (hasOutput) {
@@ -959,8 +971,12 @@ export async function teardownAgent(
 
   // 6. Remove git worktree
   const repoDir = join(agentDir, "repo");
+  let transcriptCheckout: string | undefined;
   try {
     const entries = await readdir(repoDir).catch(() => null);
+    if (preparedRetirement) {
+      transcriptCheckout = entries !== null || preparedRetirement.manifest.worktree ? repoDir : repoPath;
+    }
     if (entries !== null) {
       const result = await spawnCtx.run([
         "git", "-C", repoPath, "worktree", "remove", repoDir, "--force",
@@ -983,7 +999,7 @@ export async function teardownAgent(
     repoPath,
     agentId,
     agentDir,
-    preparedRetirement,
+    { preparedRetirement, transcriptCheckout },
   );
 
   // 9. Finish external lifecycle cleanup while agentDir/meta still exist. A

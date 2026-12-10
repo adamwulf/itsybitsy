@@ -174,7 +174,7 @@ describe("fully qualified agent queues", () => {
     await Bun.write(original, "original messages");
     await Bun.write(other, "other agent's messages");
     await Bun.write(join(planted.agentDir, "meta.json"), "{");
-    const result = await archiveAgent(repoA, id, planted.agentDir, prepared);
+    const result = await archiveAgent(repoA, id, planted.agentDir, { preparedRetirement: prepared });
     expect(await Bun.file(other).text()).toBe("other agent's messages");
     if (prepare) {
       expect(result.warnings).toEqual([]);
@@ -205,7 +205,7 @@ describe("fully qualified agent queues", () => {
       if (condition === "unreadable") await mkdir(metaPath); // readAgentMeta gets EISDIR
       await Bun.write(join(a.agentDir, "output.log"), "captured output");
 
-      const result = await archiveAgent(repoA, id, a.agentDir, prepared);
+      const result = await archiveAgent(repoA, id, a.agentDir, { preparedRetirement: prepared });
       expect(result.warnings.join("\n")).toContain("skipped queue cleanup");
       expect(result.warnings.join("\n")).toContain(metaPath);
       expect(pending.map(m => m.message)).toEqual(["pending legacy message"]);

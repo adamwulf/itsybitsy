@@ -44,18 +44,21 @@ describe("hookCodexSessionStart — meta.codex_session_id capture (gate (f))", (
     await rm(tempDir, { recursive: true, force: true });
   });
 
-  test("writes codex_session_id on first firing", async () => {
+  test("writes the Codex session ID and reported transcript on first firing", async () => {
+    const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+    const path = join(tempDir, `rollout-2026-12-10T12-00-00-${sessionId}.jsonl`);
     const { capture, restore } = captureStdout();
     try {
       await hookCodexSessionStart("agent-test01", {
-        rawStdin: JSON.stringify({ session_id: "rollout-aaaa", cwd: agentDir }),
+        rawStdin: JSON.stringify({ session_id: sessionId, transcript_path: path, cwd: agentDir }),
         agentDirOverride: agentDir,
       });
     } finally {
       restore();
     }
     const meta = await Bun.file(join(agentDir, "meta.json")).json();
-    expect(meta.codex_session_id).toBe("rollout-aaaa");
+    expect(meta.codex_session_id).toBe(sessionId);
+    expect(meta.transcript).toEqual({ sessionId, path });
 
     // Also: state is flipped to "running"
     expect(meta.state).toBe("running");
@@ -85,6 +88,30 @@ describe("hookCodexSessionStart — meta.codex_session_id capture (gate (f))", (
     }
     const meta = await Bun.file(join(agentDir, "meta.json")).json();
     expect(meta.codex_session_id).toBe("rollout-original");
+  });
+
+  test("resolves the launch SQLite directory and clears an unset override", async () => {
+    const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+    const originalSqliteHome = process.env.CODEX_SQLITE_HOME;
+    const options = {
+      rawStdin: JSON.stringify({ session_id: sessionId, cwd: agentDir }),
+      agentDirOverride: agentDir,
+      write: () => {},
+    };
+    const metaPath = join(agentDir, "meta.json");
+    try {
+      process.env.CODEX_SQLITE_HOME = "separate index";
+      await hookCodexSessionStart("agent-test01", options);
+      expect((await Bun.file(metaPath).json()).transcript).toEqual({
+        sessionId, sqliteHome: join(agentDir, "repo", "separate index"),
+      });
+      delete process.env.CODEX_SQLITE_HOME;
+      await hookCodexSessionStart("agent-test01", options);
+      expect((await Bun.file(metaPath).json()).transcript).toEqual({ sessionId });
+    } finally {
+      if (originalSqliteHome === undefined) delete process.env.CODEX_SQLITE_HOME;
+      else process.env.CODEX_SQLITE_HOME = originalSqliteHome;
+    }
   });
 });
 

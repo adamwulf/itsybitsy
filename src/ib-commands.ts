@@ -99,6 +99,7 @@ import {
   isSafeRetirementRelativePath,
   type RetiredAgentArchive,
 } from "./agent-lifecycle";
+import { recordResumedTranscript } from "./agent-transcript";
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
 import { captureTmuxOutputResult, listTmuxSessions, probeTmuxPane } from "./tmux-poller";
@@ -2489,6 +2490,11 @@ ${qAbsExitScript}
       await logAgent(agentDir, `[resume] ${setupError}`);
       return { ok: false, exitCode: 1, stdout: "", stderr: setupError };
     }
+    if (agent.meta.transcript) {
+      const resumedId = resumeCli === "agy" ? agent.meta.agy_conversation_id :
+        isCodexBackedCli(resumeCli) ? agent.meta.codex_session_id : agent.meta.session_id;
+      if (resumedId) await recordResumedTranscript(agentDir, resumedId);
+    }
     // pane-died hook fires on every pane termination (graceful or otherwise)
     // as a backstop for the case where resume.sh itself dies before reaching
     // its exit-log line. See the new-agent path for the matching comment.
@@ -4313,7 +4319,7 @@ export async function mergeAgent(
     // of the timed block so the leave-notice fan-out below can see them.
     const archived = await timed("merge", "archive", async () => {
       await logAgent(agentDir, "Merge complete - archiving and closing agent");
-      const res = await archiveAgent(agent.repoPath, agent.id, agentDir);
+      const res = await archiveAgent(agent.repoPath, agent.id, agentDir, { transcriptCheckout: worktreePath });
       await removeAgentQuestions(agent.repoPath, agent.id);
       const { logLinked, warning } = await removeArchivedAgentDirectory(agentDir, res.archivePath);
       if (warning) res.warnings.push(warning);

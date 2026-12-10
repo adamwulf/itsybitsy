@@ -1,5 +1,6 @@
 import { test, expect, describe, afterEach, beforeEach } from "bun:test";
-import { join } from "path";
+import { Database } from "bun:sqlite";
+import { basename, join } from "path";
 import { chmod, mkdtemp, rm, mkdir, readdir, realpath, stat, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import {
@@ -140,6 +141,117 @@ describe("agent-lifecycle", () => {
   // ── archiveAgent ───────────────────────────────────────────────────────
 
   describe("archiveAgent", () => {
+    test.each([
+      { model: "codex:gpt-5.5", folder: "archived_sessions", observed: "path", suffix: ".jsonl.zst", foreign: false },
+      { model: "fugu:default", folder: "sessions/2026/12/10", observed: "id", suffix: ".jsonl", foreign: false },
+      { model: "lmstudio:local", folder: "archived_sessions", observed: "none", suffix: ".jsonl.zst", foreign: false },
+      { model: "codex:gpt-5.5", folder: "archived_sessions", observed: "none", suffix: ".jsonl", foreign: true },
+    ])("checks the $model rollout from $folder (foreign=$foreign)", async ({ model, folder, observed, suffix, foreign }) => {
+      const repo = await makeTempRepo();
+      const agentId = "agent-transcript";
+      const agentDir = join(repo, ".itsybitsy", "agents", agentId);
+      const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+      const resumeId = "12345678-1234-5678-90ab-cdef00001111";
+      const codexStore = join(repo, "home", ".codex");
+      const originalCodexHome = process.env.CODEX_HOME;
+      process.env.CODEX_HOME = observed === "path" ? join(repo, "closing-codex-home") : codexStore;
+      try {
+        const revision = observed === "path" ? "_deadbeef-1234-5678-90ab-cdef00002222" : "";
+        const hour = observed === "path" ? "09" : "12";
+        const path = join(codexStore, folder, `rollout-2026-12-10T${hour}-00-00-${sessionId}${revision}${suffix}`);
+        const cwd = foreign ? join(repo, "other-workspace") : join(agentDir, "repo");
+        const transcript = new TextEncoder().encode(`${JSON.stringify({
+          type: "session_meta", payload: { id: sessionId, cwd },
+        })}\n{"type":"response_item"}\n`);
+        const bytes = suffix.endsWith(".zst") ? Uint8Array.from(Bun.zstdCompressSync(transcript)) : transcript;
+        await Bun.write(path, bytes);
+        const activeFolder = join(codexStore, "sessions", "2026", "12", "10");
+        const oldPath = join(activeFolder, `rollout-2026-12-10T10-00-00-${sessionId}.jsonl`);
+        if (observed !== "none") {
+          await Bun.write(join(codexStore, folder, `rollout-2026-12-10T00-00-00-${resumeId}.jsonl`),
+            `${JSON.stringify({ type: "session_meta", payload: { id: resumeId, cwd } })}\n`);
+        }
+        if (observed === "path") {
+          await Bun.write(oldPath, `${JSON.stringify({ type: "session_meta", payload: { id: sessionId, cwd } })}\n`);
+          // A prompt revert after a clock change can sort earlier than the
+          // old rollout. A separate native index still selects its compressed sibling.
+          const sqliteHome = join(codexStore, "index");
+          await mkdir(sqliteHome);
+          await Bun.write(join(codexStore, "config.toml"), 'sqlite_home = "index"\n');
+          const db = new Database(join(sqliteHome, "state_5.sqlite"));
+          try {
+            db.run("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)");
+            db.run("INSERT INTO threads VALUES (?, ?)", [sessionId, join(activeFolder, basename(path).slice(0, -4))]);
+          } finally {
+            db.close();
+          }
+        }
+        await Bun.write(join(agentDir, "meta.json"), JSON.stringify({
+          id: agentId, model, codex_session_id: observed === "none" ? sessionId : resumeId,
+          ...(observed === "none" ? {} : { transcript: { sessionId, path: observed === "path" ? oldPath : undefined } }),
+        }));
+
+        const result = await archiveAgent(repo, agentId, agentDir, { transcriptCheckout: join(agentDir, "repo") });
+
+        const archived = Bun.file(join(result.archivePath!, `transcript${suffix}`));
+        if (foreign) {
+          expect(result.warnings).toContainEqual(expect.stringContaining("does not belong to the agent checkout"));
+          expect(await archived.exists()).toBe(false);
+        } else {
+          expect(result.warnings).toEqual([]);
+          expect(await archived.bytes()).toEqual(bytes);
+        }
+        expect(await Bun.file(path).bytes()).toEqual(bytes);
+      } finally {
+        if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
+        else process.env.CODEX_HOME = originalCodexHome;
+        await rm(repo, { recursive: true, force: true });
+      }
+    });
+
+    test("skips transcripts from a shared checkout without a verified session binding", async () => {
+      const repo = await makeTempRepo();
+      const agentId = "agent-shared";
+      const agentDir = join(repo, ".itsybitsy", "agents", agentId);
+      const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+      try {
+        await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id: agentId, worktree: false, session_id: sessionId }));
+        await Bun.write(join(repo, "home", ".claude", "projects", repo.replace(/[^A-Za-z0-9]/g, "-"), `${sessionId}.jsonl`),
+          '{"type":"user","message":"operator session"}\n');
+
+        const result = await archiveAgent(repo, agentId, agentDir, { transcriptCheckout: repo });
+
+        expect(result.warnings).toContainEqual(expect.stringContaining("shared checkout has no verified transcript identity"));
+        expect(await Bun.file(join(result.archivePath!, "transcript.jsonl")).exists()).toBe(false);
+      } finally {
+        await rm(repo, { recursive: true, force: true });
+      }
+    });
+
+    test("warns when a transcript is a symlink and still archives metadata", async () => {
+      const repo = await makeTempRepo();
+      const agentId = "agent-transcript";
+      const agentDir = join(repo, ".itsybitsy", "agents", agentId);
+      const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+      const logs = join(repo, "home", ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs");
+      try {
+        await mkdir(logs, { recursive: true });
+        await Bun.write(join(repo, "private.jsonl"), "private content\n");
+        await symlink(join(repo, "private.jsonl"), join(logs, "transcript_full.jsonl"));
+        await Bun.write(join(agentDir, "meta.json"), JSON.stringify({
+          id: agentId, model: "agy:gemini", agy_conversation_id: sessionId,
+        }));
+
+        const result = await archiveAgent(repo, agentId, agentDir, { transcriptCheckout: join(agentDir, "repo") });
+
+        expect(result.warnings).toContainEqual(expect.stringContaining("could not archive transcript"));
+        expect(await Bun.file(join(result.archivePath!, "transcript.jsonl")).exists()).toBe(false);
+        expect(await Bun.file(join(result.archivePath!, "meta.json")).exists()).toBe(true);
+      } finally {
+        await rm(repo, { recursive: true, force: true });
+      }
+    });
+
     test("archives output.log, agent.log, meta.json", async () => {
       const dir = await makeTempRepo();
       const repoPath = dir;

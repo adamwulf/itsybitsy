@@ -321,3 +321,10 @@ export async function loadMergedAgentTypePermissions(
     toolsIgnoringPaths: [...toolsIgnoringPathsSet],
   };
 }
+
+/** A Codex hook can replace the command, but not the shell selected for it.
+ * Keep variable text out of that shell's parser and run it with /bin/sh. */
+export function wrapCodexShellScript(script: string): string {
+  const encoded = Buffer.from(script).toString("base64");
+  return `/bin/sh -c 'script=$(printf "%s" "$1" | /usr/bin/base64 --decode) || exit 1; exec /bin/sh -c "$script"' ib-codex '${encoded}'`;
+}

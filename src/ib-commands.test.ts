@@ -1,6 +1,7 @@
 import * as fsPromises from "node:fs/promises";
 import { mock, spyOn } from "bun:test";
 import { useAttachmentTemp } from "./test-attachment-temp";
+import { mockCoordinatorCodexConfig } from "./test-codex-config";
 import { sandboxDenialExecPrefix, sandboxDenialScriptPreamble } from "./sandbox-log-launch";
 import { resolveNoWorktreeCaller } from "./no-worktree-caller";
 import { test, expect, describe, beforeAll, afterAll, beforeEach, afterEach, setDefaultTimeout } from "bun:test";
@@ -16,7 +17,7 @@ import {
   lstat,
 } from "fs/promises";
 import { tmpdir } from "os";
-import { chmodSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync, realpathSync, symlinkSync } from "fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, realpathSync, symlinkSync } from "fs";
 import type { Agent, AgentMeta } from "./agents";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
 import {
@@ -144,6 +145,88 @@ import type { AgentState } from "./parse-state";
 import type { SpawnFn, SpawnResult } from "./types";
 import { canonicalizeSandboxPath, sandboxProfileTag, SEAL_HELPER_RESULT_PREFIX } from "./sandbox";
 import { sandboxProfilePath } from "./sandbox-log-paths";
+import { repoCodexStartupPrompt } from "./repo-codex-startup";
+
+function repoCodexPane(agentDir: string, base: SpawnFn, hooksAvailable = true, replaceDuringKill = false) {
+  const argv: string[][] = [];
+  const submitted: string[] = [];
+  const killed: string[] = [];
+  const socket = "/tmp/ib-repo-codex-fixture/tmux";
+  const replacementId = crypto.randomUUID();
+  const file = join(agentDir, "meta.json");
+  let marker = "";
+  let buffer: string | undefined;
+  let draft: string | undefined;
+  const runner: SpawnFn = (cmd, opts) => {
+    if (cmd[0] !== "tmux") return base(cmd, opts);
+    argv.push(cmd);
+    if (cmd[1] === "new-session") {
+      base(cmd, opts);
+      const launchId = JSON.parse(readFileSync(file, "utf8")).repo_codex_startup.launchId;
+      marker = `ib-repo-pane-${launchId}\n`;
+      expect(cmd).toEqual(expect.arrayContaining(["-P", "-F", "#{pane_id}\t#{pane_pid}\t#{socket_path}\t#{pid}", `IB_REPO_CODEX_LAUNCH_ID=${launchId}`]));
+      return makeSpawnResult(0, `%40\t4000\t${socket}\t4001`);
+    }
+    if (cmd[1] !== "-S") return base(cmd, opts);
+    expect(cmd[2]).toBe(socket);
+    if (cmd[3] === "delete-buffer") {
+      buffer = undefined;
+      return makeSpawnResult();
+    }
+    expect(cmd.slice(3, 7)).toEqual(["if-shell", "-F", "-t", "%40"]);
+    expect(cmd[7]).toContain("#{==:#{pid},4001}");
+    expect(cmd[7]).toContain("#{==:#{pane_pid},4000}");
+    const command = cmd[8]!.split(" ; ")[1]!;
+    if (command.startsWith("'load-buffer'")) {
+      expect(command).toEndWith("'-'");
+      expect(opts?.stdin).toBe("pipe");
+      return {
+        ...makeSpawnResult(0, marker),
+        stdin: { write(text: string) { buffer = text; }, end() {} },
+      };
+    }
+    if (command.startsWith("'capture-pane'")) {
+      if (!hooksAvailable && submitted.length) return makeSpawnResult(1, "", "fixture closed the unverified pane");
+      return makeSpawnResult(0, marker + "╭─ OpenAI Codex (v0.174.0) ─╮\n\n›\n\n  gpt-5.4 high · Context 25% left\n");
+    }
+    if (command.startsWith("'paste-buffer'")) {
+      expect(command).toContain("'-p' '-r'");
+      expect(command).toEndWith("'-t' '%40'");
+      expect(buffer).toBeDefined();
+      draft = buffer;
+      buffer = undefined;
+    }
+    if (command === "'send-keys' '-t' '%40' 'Enter'") {
+      expect(draft).toBeDefined();
+      submitted.push(draft!);
+      const meta = JSON.parse(readFileSync(file, "utf8"));
+      const startup = meta.repo_codex_startup;
+      if (submitted.length === 1) {
+        expect(draft).toBe(repoCodexStartupPrompt(startup.launchId));
+        expect(startup.phase).toBe("starting");
+        if (hooksAvailable) {
+          const sessionId = meta.codex_session_id ?? crypto.randomUUID();
+          meta.codex_session_id = sessionId;
+          meta.repo_codex_startup = { ...startup, sessionId, phase: "verified" };
+          writeFileSync(file, JSON.stringify(meta));
+        }
+      } else {
+        expect(startup.phase).toBe("verified");
+      }
+      draft = undefined;
+    }
+    if (command === "'kill-pane' '-t' '%40'") {
+      if (replaceDuringKill) {
+        const meta = JSON.parse(readFileSync(file, "utf8"));
+        writeFileSync(file, JSON.stringify({ ...meta, state: "running", repo_codex_startup: { launchId: replacementId, phase: "starting" } }));
+        return makeSpawnResult();
+      }
+      killed.push("%40");
+    }
+    return makeSpawnResult(0, marker);
+  };
+  return { runner, argv, submitted, killed, replacementId };
+}
 
 /** A profile with its per-launch tag replaced, to compare the rules of two launches. */
 function untagged(profile: string): string {
@@ -1105,11 +1188,13 @@ describe("sendMessage outbox integration", () => {
   ])("$label", async ({ ageLock }) => {
     const { sendToSystemCoordinator, setSystemCoordinatorHasSessionFn, resetSystemCoordinatorHasSessionFn } = await import("./index");
     const { getCoordinatorHome } = await import("./coordinator");
+    const { systemCoordinatorDeliveryTargetCtx } = await import("./ib-commands");
     const { outboxLockPath, readOutbox } = await import("./outbox");
     const typing = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<number>();
     const chunks: string[] = [];
     setSystemCoordinatorHasSessionFn(async () => true);
+    systemCoordinatorDeliveryTargetCtx.set(async () => "claude");
     setSendSpawnRunner(cmd => {
       const result = makeSpawnResult();
       if (cmd[1] === "send-keys" && cmd.includes("-l")) {
@@ -1137,6 +1222,7 @@ describe("sendMessage outbox integration", () => {
       resume.resolve(0);
       await first;
       resetSystemCoordinatorHasSessionFn();
+      systemCoordinatorDeliveryTargetCtx.reset();
     }
     expect(chunks).toEqual([long.slice(0, 500), long.slice(500), "next"]);
     expect(await readOutbox(getCoordinatorHome())).toEqual([]);
@@ -2566,6 +2652,80 @@ describe("retire → rehire recovery", () => {
       expect(await Bun.file(join(tempDir, ".agents", "hooks.json")).text()).toBe("user hooks content\n");
     });
   }
+
+  test.each([
+    { model: "codex:gpt-5.4-mini", hooksAvailable: true },
+    { model: "lmstudio:qwen/qwen4", hooksAvailable: true },
+    { model: "codex:gpt-5.4-mini", hooksAvailable: false },
+  ])("rehire checks $model repo coordinator hooks available=$hooksAvailable", async ({ model, hooksAvailable }) => {
+    const id = basename(tempDir);
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    const { archiveDir } = await plantRehirableArchive(id, { includeSettings: false });
+    const metaPath = join(archiveDir, "meta.json");
+    const session = "019e7b21-cb7d-7f23-8674-11036ed141ef";
+    const staleLaunchId = crypto.randomUUID();
+    const archived = {
+      ...await Bun.file(metaPath).json(), model, codex_session_id: session, agentType: "repo-coordinator",
+      repo_codex_startup: { launchId: staleLaunchId, sessionId: session, phase: "ready" },
+    };
+    await Bun.write(metaPath, JSON.stringify(archived));
+    // Rehire uses the archive even when today's type preference differs.
+    await Bun.write(join(tempDir, "home", ".itsybitsy", "agent-types", "repo-coordinator.md"), "---\nname: repo-coordinator\nmodel: claude:opus\n---\n");
+    const fixtureRunner = successRunner();
+    const calls: string[][] = [];
+    const runner: SpawnFn = (cmd, opts) => {
+      calls.push(cmd);
+      if (cmd[0] === "which" && cmd[1] === "codex") return makeSpawnResult(0, "/opt/test/bin/codex");
+      if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult(0, "codex-cli 0.174.0");
+      if (cmd.includes("app-server")) return mockCoordinatorCodexConfig(cmd, opts!.cwd!);
+      return fixtureRunner(cmd, opts);
+    };
+    const pane = repoCodexPane(agentDir, runner, hooksAvailable);
+    setRehireSpawnRunner(runner);
+    setNukeResumeSpawnRunner(pane.runner);
+    const preflights: { cmd: string[]; cwd: string; proposalDir?: string }[] = [];
+    setDispatcherDryRunSpawnRunner((cmd, cwd, proposalDir) => {
+      preflights.push({ cmd, cwd, proposalDir });
+      return makeSpawnResult(0);
+    });
+    lmStudioSpawnCtx.set((command) => ({
+      stdout: Response.json(command.at(-1)?.endsWith("/v1/models") && !command.at(-1)?.includes("/api/")
+        ? { data: [{ id: "qwen/qwen4" }] }
+        : { models: [{ loaded_instances: [{ id: "qwen/qwen4", config: { context_length: 8192 } }] }] }).body!,
+      exited: Promise.resolve(0),
+    }));
+    let result;
+    try {
+      result = await rehireAgent(id);
+    } finally {
+      lmStudioSpawnCtx.reset();
+      resetDispatcherDryRunSpawnRunner();
+    }
+    expect(pane.submitted).toEqual([
+      expect.stringContaining("ItsyBitsy repo startup check"),
+      ...(hooksAvailable ? [expect.stringMatching(/^\[sent by watchdog\]: .*Resume your work/)] : []),
+    ]);
+    const meta = await Bun.file(join(agentDir, "meta.json")).json();
+    expect(meta.repo_codex_startup.launchId).not.toBe(staleLaunchId);
+    if (!hooksAvailable) {
+      expect(result.ok).toBe(false);
+      expect(result.stdout).toContain("Reconstructed stopped agent");
+      expect(meta).toMatchObject({ state: "stopped", codex_session_id: session, repo_codex_startup: { phase: "starting" } });
+      expect(pane.killed).toEqual(["%40"]);
+      return;
+    }
+    expect(result.ok, result.stderr).toBe(true);
+    expect(preflights.map(({ cwd, proposalDir }) => [cwd, proposalDir])).toEqual(Array(4).fill([tempDir, agentDir]));
+    expect(calls.find((cmd) => cmd[0] === "tmux" && cmd[1] === "new-session")).toEqual(expect.arrayContaining(["-c", tempDir]));
+    expect(meta).toMatchObject({
+      worktree: false, model, codex_session_id: session, repo_codex_startup: { phase: "ready", sessionId: session },
+    });
+    const resume = await Bun.file(join(agentDir, "resume.sh")).text();
+    expect(resume).toContain(`resume`);
+    expect(resume).toContain(session);
+    expect(resume).toContain(model.split(":")[1]!);
+    if (model.startsWith("lmstudio:")) expect(resume).toContain('model_provider="itsybitsy_lmstudio"');
+  });
 
   test("sends no rehire notice when the manager is archived/gone", async () => {
     const agentId = "agent-sub-gone";
@@ -11710,6 +11870,92 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     resetNewAgentNoWorktreeCallerResolver();
   });
 
+  test("a shared Codex coordinator's worker forks, reviews and merges against the shared checkout", async () => {
+    const git = (cwd: string, ...args: string[]) => Bun.$`git ${args}`.cwd(cwd).quiet().then(result => result.text().trim());
+    const commit = (cwd: string, subject: string) => git(cwd, "commit", "-qm", subject);
+    await git(tempDir, "init", "-qb", "main", "--template=");
+    await git(tempDir, "config", "user.name", "Test");
+    await git(tempDir, "config", "user.email", "test@example.com");
+    await git(tempDir, "config", "commit.gpgsign", "false");
+    await mkdir(join(tempDir, ".git", "info"), { recursive: true });
+    await Bun.write(join(tempDir, ".git", "info", "exclude"), ".itsybitsy/\nhome/\nconfig.json\n.claude/\n");
+    await Bun.write(join(tempDir, "base.txt"), "base\n");
+    await git(tempDir, "add", "base.txt");
+    await commit(tempDir, "initial commit");
+    const main = await git(tempDir, "rev-parse", "HEAD");
+    await git(tempDir, "switch", "-qc", "topic/shared");
+    const subdirectory = join(tempDir, "src");
+    await Bun.write(join(subdirectory, "existing.txt"), "shared work before spawn\n");
+    await git(tempDir, "add", "src/existing.txt");
+    await commit(tempDir, "existing shared work");
+    const fork = await git(tempDir, "rev-parse", "HEAD");
+
+    const id = basename(tempDir);
+    const coordinatorDir = join(agentsDir, id);
+    const coordinatorMeta = { id, worktree: false, agentType: "repo-coordinator", model: "codex:gpt-5.4-mini" };
+    await Bun.write(join(coordinatorDir, "meta.json"), JSON.stringify(coordinatorMeta));
+    expect(await git(tempDir, "branch", "--list", `agent/${id}`)).toBe("");
+    setNewAgentNoWorktreeCallerResolver(async (cwd) => {
+      expect(cwd).toBe(subdirectory);
+      return { meta: coordinatorMeta, agentDir: coordinatorDir, repoPath: tempDir, verifiedAncestry: true };
+    });
+    const fakeRunner = cleanWorktreeRunner();
+    const realGit = Bun.spawn as SpawnFn;
+    setNewAgentSpawnRunner((cmd, opts) => {
+      if (cmd[0] === "git" && cmd.includes("worktree") && cmd.includes("add")) {
+        spawnCalls.push(cmd);
+        return realGit(cmd, opts);
+      }
+      return fakeRunner(cmd, opts);
+    });
+    setWatchdogSpawnFn(() => ({ pid: 99988 }));
+
+    const result = await newAgent(tempDir, "review implementation", { name: "coord-child", type: "worker", _cwd: subdirectory });
+
+    expect(result).toMatchObject({ ok: true, stdout: "coord-child" });
+    const checkout = spawnCalls.find((cmd) => cmd[0] === "git" && cmd.includes("worktree") && cmd.includes("add"));
+    expect(checkout?.slice(-2)).toEqual(["agent/coord-child", "HEAD"]);
+    const childMeta = await Bun.file(join(agentsDir, "coord-child", "meta.json")).json();
+    expect(childMeta).toMatchObject({
+      manager: id, shared_checkout_manager: id, spawned_by: { agent_id: `@${id}`, repo_path: realpathSync(tempDir) },
+    });
+    const child = makeAgent("coord-child", tempDir, "running", childMeta);
+    const worktree = join(agentsDir, child.id, "repo");
+    expect(await git(worktree, "rev-parse", "HEAD")).toBe(fork);
+
+    await Bun.write(join(worktree, "worker.txt"), "worker work\n");
+    await git(worktree, "add", "worker.txt");
+    await commit(worktree, "worker change");
+    setDiffStatusSpawnRunner(realGit);
+    setMergeSpawnRunner(realGit);
+    try {
+      const diff = await diffAgent(child);
+      expect(diff).toMatchObject({ ok: true, stderr: "" });
+      expect(diff.stdout).toContain("+worker work");
+      expect(diff.stdout).not.toContain("existing.txt");
+      const status = await statusAgent(child);
+      expect(status.stdout).toContain("Commits (1) vs shared checkout HEAD");
+      expect(status.stdout).toContain("worker change");
+      expect(status.stdout).not.toContain("existing shared work");
+      // Retirement removes the coordinator's active metadata. The worker's
+      // review and merge-check still compare against the advancing checkout.
+      await rm(coordinatorDir, { recursive: true, force: true });
+      expect((await diffAgent(child)).stdout).toBe(diff.stdout);
+      expect((await statusAgent(child)).stdout).toContain("Commits (1) vs shared checkout HEAD");
+      const check = await mergeCheckAgent(child);
+      expect(check).toMatchObject({ ok: true, stdout: "Merge check passed: 1 commit(s), no conflicts, no uncommitted changes" });
+      const merged = await mergeAgent(child, tempDir, { keep: true });
+      expect(merged.stderr).toBe("");
+      expect(merged.stdout).toContain("Merged agent coord-child into topic/shared");
+      expect(await Bun.file(join(tempDir, "worker.txt")).text()).toBe("worker work\n");
+      expect(await git(tempDir, "rev-parse", "main")).toBe(main);
+      expect((await statusAgent(child)).stdout).toContain("No commits vs shared checkout HEAD");
+    } finally {
+      resetDiffStatusSpawnRunner();
+      resetMergeSpawnRunner();
+    }
+  });
+
   test("unverifiable no-worktree caller fails closed before agent allocation", async () => {
     setNewAgentNoWorktreeCallerResolver(async () => {
       throw new Error("Cannot verify no-worktree caller process identity");
@@ -14402,36 +14648,132 @@ body`,
       expect(normalised).toBe(expected);
     });
 
-    test("HIGH 1: per-repo coordinator + codex model is rejected BEFORE any side effects", async () => {
-      // Tracks every command issued so we can assert NO tmux / worktree
-      // call fired. The reject MUST happen during the codex-precondition
-      // block, before agentDir creation, before worktree-add, before
-      // tmux new-session.
-      const spawnCalls: string[][] = [];
-      const trackedSpawn = (cmd: string[], _opts?: { stdout: "pipe"; stderr: "pipe" }): SpawnResult => {
-        spawnCalls.push(cmd);
-        // Default succeed — we only care that the reject prevented
-        // these calls from being issued in the first place.
+    test.each([
+      { configured: "codex:gpt-5.4-mini", saved: "codex:gpt-5.4-mini", enabled: true, hooksAvailable: true },
+      { configured: "lmstudio:missing,qwen/qwen4", saved: "lmstudio:qwen/qwen4", enabled: false, hooksAvailable: true },
+      { configured: "codex:gpt-5.4-mini", saved: "codex:gpt-5.4-mini", enabled: false, hooksAvailable: false },
+      { configured: "codex:gpt-5.4-mini", saved: "codex:gpt-5.4-mini", enabled: false, hooksAvailable: false, replaceDuringKill: true },
+    ])("$configured launches from the shared checkout with hooks available=$hooksAvailable replacement=$replaceDuringKill", async ({ configured, saved, enabled, hooksAvailable, replaceDuringKill }) => {
+      const id = basename(tempDir);
+      const agentDir = join(agentsDir, id);
+      const repoSettings = Bun.file(join(tempDir, ".claude", "settings.local.json"));
+      await Bun.write(repoSettings, '{"userSettings":true}\n');
+      await Bun.write(join(tempDir, ".gitignore"), "home/\n.itsybitsy/\n");
+      await writeSandboxType("repo-coordinator", { model: configured, enabled });
+      const runner = sandboxSpawnRunner();
+      const pane = repoCodexPane(agentDir, (cmd, opts) => {
+        if (cmd[0] === "which" && cmd[1] === "codex") return makeSpawnResult("/opt/test/bin/codex", 0);
+        if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult("codex-cli 0.174.0", 0);
+        if (cmd.includes("app-server")) return mockCoordinatorCodexConfig(cmd, opts!.cwd!);
+        if (cmd[0] === "git" && (cmd.includes("--git-dir") || cmd.includes("--git-common-dir"))) return makeSpawnResult(".git", 0);
+        return runner(cmd, opts);
+      }, hooksAvailable, replaceDuringKill);
+      setNewAgentSpawnRunner(pane.runner);
+      setDispatcherDryRunSpawnRunner((cmd, cwd, proposalDir) => {
+        dispatcherDryRunCalls.push({ cmd, cwd });
+        expect(existsSync(agentDir)).toBe(false);
+        expect(existsSync(join(proposalDir!, "meta.json"))).toBe(true);
         return makeSpawnResult("", 0);
-      };
-      setNewAgentSpawnRunner(trackedSpawn);
-
-      const result = await callNewAgent("start coordinator", {
-        name: "codex-coord-attempt",
-        type: "repo-coordinator",
-        model: "codex:gpt-5.4-mini",
       });
+      setSandboxPortAllocatorForTesting(() => 43121);
+      setSandboxPortCheckForTesting(() => {});
+      setWatchdogSpawnFn(() => ({ pid: 99988 }));
+      const modelList = mock((command: string[]) => ({
+        stdout: Response.json(command.at(-1)?.endsWith("/api/v1/models")
+          ? { models: [{ loaded_instances: [{ id: "qwen/qwen4", config: { context_length: 8192 } }] }] }
+          : { data: [{ id: "qwen/qwen4" }] }).body!,
+        exited: Promise.resolve(0),
+      }));
+      lmStudioSpawnCtx.set(modelList);
+      const prompt = "Start coordinator\n\nReview `file name` and preserve $value.";
+      const result = await callNewAgent(`${prompt}\x1b[201~\x07`, { type: "repo-coordinator" })
+        .finally(() => lmStudioSpawnCtx.reset());
 
+      if (!hooksAvailable) {
+        expect(result).toMatchObject({ ok: false, stderr: "fixture closed the unverified pane" });
+        expect(pane.submitted).toEqual([expect.stringContaining("ItsyBitsy repo startup check")]);
+        expect(pane.argv.some(cmd => cmd[1] === "kill-pane" || cmd[1] === "kill-session")).toBe(false);
+        expect(pane.killed).toEqual(replaceDuringKill ? [] : ["%40"]);
+        const meta = await Bun.file(join(agentDir, "meta.json")).json();
+        if (replaceDuringKill) {
+          expect(meta).toMatchObject({ state: "running", repo_codex_startup: { launchId: pane.replacementId } });
+        } else {
+          expect(meta).toMatchObject({ state: "stopped", repo_codex_startup: { phase: "starting" } });
+        }
+        return;
+      }
+      expect(result).toMatchObject({ ok: true, stdout: id });
+      expect(pane.submitted).toEqual([expect.stringContaining("ItsyBitsy repo startup check"), `${prompt}[201~`]);
+      expect(await Bun.file(join(agentDir, "meta.json")).json()).toMatchObject({
+        agentType: "repo-coordinator", model: saved, worktree: false, manager: null, repo_codex_startup: { phase: "ready" },
+      });
+      expect(dispatcherDryRunCalls.map(({ cmd, cwd }) => [cmd[2], cwd])).toEqual(
+        ["pre-tool-use", "session-start", "user-prompt-submit", "stop"].map((event) => [`codex-${event}`, tempDir]),
+      );
+      expect(spawnCalls.find((cmd) => cmd[0] === "tmux" && cmd[1] === "new-session")).toEqual(expect.arrayContaining(["-c", tempDir]));
+      expect(spawnCalls.some((cmd) => cmd.includes("worktree") && cmd.includes("add"))).toBe(false);
+      expect(existsSync(join(agentDir, "repo"))).toBe(false);
+      expect(await repoSettings.text()).toBe('{"userSettings":true}\n');
+      expect(await Bun.file(join(tempDir, ".gitignore")).text()).toBe("home/\n.itsybitsy/\n");
+      const start = await Bun.file(join(agentDir, "start.sh")).text();
+      expect(start).toContain(`cd -- '${tempDir}' || exit 1`);
+      expect(start).toContain(`write-pid`);
+      expect(start).toContain('"$$" </dev/null 1>&2 || exit 1');
+      expect(start).toContain("/opt/test/bin/codex");
+      if (enabled) {
+        expect(start).toContain("sandbox-exec");
+        expect(modelList).not.toHaveBeenCalled();
+      } else {
+        expect(start).toContain("--model=qwen/qwen4");
+        expect(start).toContain('model_provider="itsybitsy_lmstudio"');
+        expect(start).toContain("model_context_window=8192");
+        expect(modelList).toHaveBeenCalledTimes(2);
+      }
+    });
+
+    test("missing Codex refuses repo coordinator launch before allocating the agent", async () => {
+      await writeSandboxType("repo-coordinator", { model: "codex:gpt-5.4-mini" });
+      const runner = sandboxSpawnRunner();
+      setNewAgentSpawnRunner((cmd, opts) => cmd[0] === "which" && cmd[1] === "codex" ? makeSpawnResult("", 1) : runner(cmd, opts));
+      const result = await callNewAgent("start coordinator", { type: "repo-coordinator" });
       expect(result.ok).toBe(false);
-      expect(result.stderr).toContain("codex coordinators not yet implemented");
-      // No agent dir created — reject fires before mkdir.
-      const dirExists = await Bun.file(join(agentsDir, "codex-coord-attempt", "meta.json")).exists();
-      expect(dirExists).toBe(false);
-      // No tmux session created, no worktree, no branch.
-      const cmdStrs = spawnCalls.map((c) => c.join(" "));
-      expect(cmdStrs.some((c) => c.includes("tmux new-session"))).toBe(false);
-      expect(cmdStrs.some((c) => c.includes("git worktree add"))).toBe(false);
-      expect(cmdStrs.some((c) => c.includes("hooks codex-"))).toBe(false);
+      expect(result.stderr).toContain("Codex CLI not found on PATH");
+      expect(existsSync(join(agentsDir, basename(tempDir)))).toBe(false);
+      expect(dispatcherDryRunCalls).toEqual([]);
+      expect(spawnCalls.some((cmd) => cmd.includes("new-session"))).toBe(false);
+    });
+
+    test("repo coordinator reset preserves the running coordinator when the new Codex preflight fails", async () => {
+      const id = basename(tempDir);
+      const agentDir = join(agentsDir, id);
+      const runner = sandboxSpawnRunner();
+      setNewAgentSpawnRunner((cmd, opts) => {
+        if (cmd[0] === "which" && cmd[1] === "codex") return makeSpawnResult("/opt/test/bin/codex", 0);
+        if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult("codex-cli 0.174.0", 0);
+        return runner(cmd, opts);
+      });
+      setWatchdogSpawnFn(() => ({ pid: 99988 }));
+      expect((await callNewAgent("original coordinator", { type: "repo-coordinator" })).ok).toBe(true);
+      const metaFile = Bun.file(join(agentDir, "meta.json"));
+      const meta = await metaFile.json();
+      await writeSandboxType("repo-coordinator", { model: "codex:gpt-5.4-mini" });
+      setDispatcherDryRunSpawnRunner((cmd, cwd, proposalDir) => {
+        expect(cwd).toBe(tempDir);
+        expect(cmd[2]).toBe("codex-pre-tool-use");
+        expect(JSON.parse(readFileSync(join(proposalDir!, "meta.json"), "utf8")).model).toBe("codex:gpt-5.4-mini");
+        expect(existsSync(agentDir)).toBe(true);
+        return makeSpawnResult("cannot load proposed hook", 1);
+      });
+      const nukeCalls: string[][] = [];
+      setNukeResumeSpawnRunner((cmd) => {
+        nukeCalls.push(cmd);
+        return makeSpawnResult("", 1);
+      });
+      const result = await resumeAgent(makeAgent(id, tempDir, "running", meta));
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain("codex dispatcher precheck failed (codex-pre-tool-use)");
+      expect(nukeCalls).toEqual([]);
+      expect(await metaFile.json()).toEqual(meta);
     });
 
     // Model availability changes faster than ib releases. After validating the

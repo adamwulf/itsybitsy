@@ -29,12 +29,16 @@
  *      is the fallback for sessions where SessionStart somehow misses.
  */
 
-import { join } from "path";
-import { isValidAgentId } from "../validation";
+import { join, resolve } from "path";
+import { realpath } from "fs/promises";
+import { isValidAgentId, shellQuote } from "../validation";
 import { mutateAgentMeta } from "../agents";
+import { metaCanSpawnChildren } from "../agent-types";
 import { logAgent } from "../agent-lifecycle";
 import { userHome } from "../home";
-import { resolveAgentContext } from "./agent-context";
+import { REPO_CODEX_LAUNCH_ID_ENV, SHARED_CODEX_LAUNCH_ENV } from "../runtime-names";
+import { buildPerRepoCoordinatorSettings } from "../coordinator";
+import { resolveAgentContext, resolveCodexHookLocation, resolveCodexPreflightLocation, type ResolvedAgentContext } from "./agent-context";
 import {
   REGULAR_AGENT_DEFAULT_ALLOW,
   REGULAR_AGENT_DEFAULT_DENY,
@@ -43,21 +47,30 @@ import {
   allowListDenialReason,
   buildCodexAllowOutput,
   buildCodexDenyOutput,
+  coordinatorShellDenial,
   extractApplyPatchPaths,
   formatDenialLog,
   loadMergedAgentTypePermissions,
+  wrapCodexShellScript,
 } from "./shared";
 import {
   accessTableDenyReason,
   agentProtectedWritePaths,
   checkPathAccess,
   checkIbCommandAccess,
+  repoCoordinatorGitRead,
   toolMatchesPattern,
   META_UNREADABLE_DENY_REASON,
   type HookDecision,
   type PathCheckContext,
 } from "./agent-path";
 import { buildAgentAccessTable } from "./paths-table";
+import { repoCodexHookSession } from "../repo-codex-startup";
+
+// Codex exposes file inspection through Bash. These commands only read, with
+// shell redirections and composition blocked independently of any grants.
+const COORDINATOR_CODEX_READS = ["cat", "head", "tail", "grep"].map((command) => `Bash(${command}:*)`);
+const COORDINATOR_CODEX_SHELL = /^(?:ib|pwd|ls|cat|head|tail|grep|git (?:status|log|diff|show|ls-files))(?: |$)/;
 
 /** Read a value from data, accepting both snake_case and camelCase spellings. */
 function readDefensive(
@@ -189,14 +202,21 @@ export async function captureCodexSessionId(
  * so one entry covers both CLIs).
  */
 async function loadCodexEffectivePermissions(
-  agentType: string | undefined,
-  worktreePath: string,
+  context: ResolvedAgentContext,
+  sharedCoordinator: boolean,
 ): Promise<{ allow: string[]; deny: string[]; toolsIgnoringPaths: string[] }> {
-  const permissions = await loadMergedAgentTypePermissions(agentType);
-  permissions.allow.unshift(...REGULAR_AGENT_DEFAULT_ALLOW);
-  permissions.deny.unshift(...REGULAR_AGENT_DEFAULT_DENY);
+  const permissions = await loadMergedAgentTypePermissions(context.agentType);
+  if (sharedCoordinator) {
+    const settings = await buildPerRepoCoordinatorSettings();
+    permissions.allow = [...settings.permissions.allow, ...COORDINATOR_CODEX_READS];
+    permissions.deny = [...settings.permissions.deny, "MultiEdit", "apply_patch"];
+  } else {
+    permissions.allow.unshift(...REGULAR_AGENT_DEFAULT_ALLOW);
+    permissions.deny.unshift(...REGULAR_AGENT_DEFAULT_DENY);
+  }
   try {
-    const settingsFile = Bun.file(join(worktreePath, ".claude", "settings.local.json"));
+    const settingsRoot = sharedCoordinator ? context.agentDir : context.worktreePath;
+    const settingsFile = Bun.file(join(settingsRoot, ".claude", "settings.local.json"));
     if (await settingsFile.exists()) {
       const settings = await settingsFile.json();
       if (Array.isArray(settings?.permissions?.allow)) {
@@ -224,6 +244,8 @@ interface DispatcherDeps {
   rawStdin?: string;
   /** Override the resolved agent dir (rarely used; agents.ts already resolves it). */
   agentDirOverride?: string;
+  /** Proposed shared checkout context. Used only by the read-only dry run. */
+  preflightContext?: ResolvedAgentContext;
   /** Disable the on-disk side-effects (session-id capture) — tests with no fs. */
   skipSessionIdCapture?: boolean;
   /**
@@ -291,12 +313,53 @@ export async function hookCodexPreToolUse(
 
     const toolName = data.tool_name;
     const toolInput = (data.tool_input as Record<string, unknown> | undefined) ?? {};
-    const cwd = (data.cwd as string | undefined) ?? process.cwd();
+    let cwd = (data.cwd as string | undefined) ?? process.cwd();
+    const location = deps?.preflightContext
+      ? { agentDir: deps.preflightContext.agentDir, shared: deps.preflightContext }
+      : await resolveCodexHookLocation(agentId, cwd, deps?.agentDirOverride);
+    const sharedCoordinator = location.shared !== undefined;
+    const ctxResolved = location.shared ?? await resolveAgentContext(agentId, cwd, location.agentDir);
+    if (sharedCoordinator && !deps?.preflightContext) {
+      const startup = repoCodexHookSession(ctxResolved.meta, data.session_id ?? data.sessionId);
+      if (!startup || startup.phase === "starting") {
+        write(buildCodexDenyOutput("Repo Codex coordinator startup has not been verified"));
+        return;
+      }
+    }
+    let approvedToolInput = toolInput;
 
-    const ctxResolved = await resolveAgentContext(agentId, cwd, deps?.agentDirOverride);
+    if (sharedCoordinator && toolName === "Bash") {
+      if (typeof toolInput.command !== "string" || toolInput.command.includes("\0") ||
+          (toolInput.workdir !== undefined && typeof toolInput.workdir !== "string")) {
+        write(buildCodexDenyOutput("Invalid coordinator Bash input"));
+        return;
+      }
+      const root = ctxResolved.worktreePath;
+      cwd = await realpath(resolve(cwd, typeof toolInput.workdir === "string" ? toolInput.workdir : "."));
+      if (cwd !== root && (!cwd.startsWith(root + "/") || cwd === ctxResolved.agentsDir || cwd.startsWith(ctxResolved.agentsDir + "/"))) {
+        write(buildCodexDenyOutput("Coordinator Bash workdir must be in its shared checkout"));
+        return;
+      }
+      const command = toolInput.command;
+      const gitRead = command.startsWith("git ") && COORDINATOR_CODEX_SHELL.test(command) ? repoCoordinatorGitRead(command) : null;
+      const shellDenial = coordinatorShellDenial(command) ?? (!COORDINATOR_CODEX_SHELL.test(command)
+        ? "Coordinator Bash only permits ib and read-only checkout commands"
+        : command.startsWith("git ") && gitRead === null
+          ? "Coordinator git reads require literal arguments and cannot write output or invoke external programs"
+          : null);
+      if (shellDenial) {
+        if (!deps?.preflightContext) await logAgent(ctxResolved.agentDir, formatDenialLog(toolName, toolInput, shellDenial));
+        write(buildCodexDenyOutput(shellDenial));
+        return;
+      }
+      // Codex 0.165 only rewrites exec_command.cmd. Its hidden tool workdir
+      // can differ from the turn cwd in the hook input. Force execution in
+      // the same directory our path and relationship checks use.
+      approvedToolInput = { ...toolInput, command: wrapCodexShellScript(`cd -- ${shellQuote(cwd)} || exit 1\n${gitRead ?? command}`) };
+    }
 
     // Defensive session-id capture (fallback to SessionStart handler).
-    if (!deps?.skipSessionIdCapture) {
+    if (!sharedCoordinator && !deps?.skipSessionIdCapture) {
       const sessionId = readDefensive(data, "session_id", "sessionId");
       if (typeof sessionId === "string" && sessionId.length > 0) {
         await captureCodexSessionId(ctxResolved.agentDir, sessionId);
@@ -314,10 +377,7 @@ export async function hookCodexPreToolUse(
       return;
     }
 
-    const permissions = await loadCodexEffectivePermissions(
-      ctxResolved.agentType,
-      ctxResolved.worktreePath,
-    );
+    const permissions = await loadCodexEffectivePermissions(ctxResolved, sharedCoordinator);
 
     let buildError: unknown;
     const access = await buildAgentAccessTable({
@@ -345,23 +405,24 @@ export async function hookCodexPreToolUse(
       agentsDir: ctxResolved.agentsDir,
       rootRepo: ctxResolved.rootRepo,
       allowList: permissions.allow,
+      canSpawnChildren: location.shared?.meta ? await metaCanSpawnChildren(location.shared.meta) : undefined,
       toolsIgnoringPaths: permissions.toolsIgnoringPaths,
       access,
-      protectedWritePaths: agentProtectedWritePaths(ctxResolved.agentDir, false, access),
+      protectedWritePaths: agentProtectedWritePaths(ctxResolved.agentDir, sharedCoordinator, access),
     };
 
     // Relationship and internal-command authorization is asynchronous and
     // must run before the pure path decision.  Codex agents otherwise receive
     // Bash(ib:*) and could bypass manager-only lifecycle restrictions.
     const ibDecision = toolName === "Bash"
-      ? await checkIbCommandAccess(String(toolInput.command ?? ""), agentId, ctxResolved.agentsDir, cwd)
+      ? await checkIbCommandAccess(String(toolInput.command ?? ""), agentId, ctxResolved.agentsDir, cwd, location.shared?.meta)
       : null;
     const decision = ibDecision ?? checkCodexPreToolUse({ toolName, toolInput, cwd }, ctx, permissions.deny);
 
     if (decision.decision === "allow") {
-      write(buildCodexAllowOutput(toolInput));
+      write(buildCodexAllowOutput(approvedToolInput));
     } else {
-      await logAgent(ctxResolved.agentDir, formatDenialLog(toolName, toolInput, decision.reason));
+      if (!deps?.preflightContext) await logAgent(ctxResolved.agentDir, formatDenialLog(toolName, toolInput, decision.reason));
       const reason = toolName === "request_user_input" || toolName === "request_user_input_async"
         ? `${decision.reason}. If you have an active manager, use \`ib send <manager> "question"\`. ` +
           'Otherwise, use `ib ask "question"`.'
@@ -373,9 +434,9 @@ export async function hookCodexPreToolUse(
     const msg = err instanceof Error ? err.message : String(err);
     try {
       write(buildCodexDenyOutput(`codex-pre-tool-use crashed: ${msg}`));
-    } catch {
-      // If even stdout.write fails, exit 0 silently — codex still fails open,
-      // but at least we didn't propagate the throw.
+    } catch (writeError) {
+      // Let the coordinator dispatcher return Codex's blocking exit status.
+      if (process.env[REPO_CODEX_LAUNCH_ID_ENV] !== undefined || process.env[SHARED_CODEX_LAUNCH_ENV] === "1") throw writeError;
     }
   }
 }
@@ -399,25 +460,22 @@ export async function hookCodexPreToolUseDryRun(agentId: string): Promise<void> 
   if (!isValidAgentId(agentId)) {
     throw new Error(`Invalid agent id for codex-pre-tool-use dry-run: ${agentId}`);
   }
-  const ctxResolved = await resolveAgentContext(agentId, process.cwd());
-  const metaPath = join(ctxResolved.agentDir, "meta.json");
-  const file = Bun.file(metaPath);
-  if (!(await file.exists())) {
-    throw new Error(`codex-pre-tool-use dry-run: meta.json not found at ${metaPath}`);
-  }
+  const location = await resolveCodexPreflightLocation(agentId);
   // Exercise the actual handler with a synthetic payload that will be
   // denied (a Bash echo). The handler must produce valid JSON whose
   // hookSpecificOutput names PreToolUse — anything else is a regression
   // that would fail-open in production.
   const buf: string[] = [];
   const syntheticInput = JSON.stringify({
-    tool_name: "Bash",
-    tool_input: { command: "echo dry-run-probe" },
-    cwd: ctxResolved.worktreePath ?? ctxResolved.agentDir,
+    tool_name: location.shared ? "apply_patch" : "Bash",
+    tool_input: { command: location.shared ? "*** Update File: dry-run.txt" : "echo dry-run-probe" },
+    cwd: location.worktreePath,
     session_id: "dry-run-no-uuid",
   });
   await hookCodexPreToolUse(agentId, {
     rawStdin: syntheticInput,
+    agentDirOverride: location.agentDir,
+    preflightContext: location.shared,
     skipSessionIdCapture: true,
     write: (chunk: string) => { buf.push(chunk); return chunk.length; },
   });
@@ -438,5 +496,9 @@ export async function hookCodexPreToolUseDryRun(agentId: string): Promise<void> 
     throw new Error(
       `codex-pre-tool-use dry-run: handler output missing hookSpecificOutput.hookEventName="PreToolUse" (got ${JSON.stringify(parsed)})`,
     );
+  }
+  if (location.shared && (hookOutput.permissionDecision !== "deny" ||
+      hookOutput.permissionDecisionReason !== "tool denied by agent-type deny list")) {
+    throw new Error(`Codex coordinator preflight failed to enforce the write denial: ${out}`);
   }
 }

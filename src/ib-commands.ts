@@ -3,6 +3,7 @@ import { fullyQualifiedAgentId } from "./tui/row-keys";
 import { initializeMachineName } from "./machine-name";
 import { getRepoId, readRepoId } from "./repo-id";
 import { ackOwner, coordinatorAckOwner, type AckCaller } from "./ack-ownership";
+import { agentReviewBase, hasSharedCheckoutManager, isSharedCheckoutCoordinator, sharedCheckoutHead } from "./agent-review-base";
 import { canonicalRepoPath, sameRepoPath } from "./repo-identity";
 export { getRepoId } from "./repo-id";
 import * as runtimeNames from "./runtime-names";
@@ -14,12 +15,14 @@ import { worktreeHookPaths, worktreeHookPreamble, waitForWorktreeHooks } from ".
  * All commands are implemented natively — no ib CLI dependency.
  */
 
-import { join, dirname, resolve, basename } from "path";
+import { join, dirname, resolve, basename, isAbsolute } from "path";
+import { tmpdir } from "os";
 import {
   readdir,
   chmod,
   rm,
   mkdir,
+  mkdtemp,
   rename,
   stat,
   cp,
@@ -38,6 +41,8 @@ import {
   writeAgentState,
   isRecentlyCreated,
   isPidAliveCtx,
+  isPidIdentityCurrentCtx,
+  terminateProcess,
   readAgentState,
   readAgentTransient,
   isCompacting,
@@ -104,7 +109,13 @@ import type { SpawnFn } from "./types";
 import { batchGitEnv } from "./git-batch-env";
 import { isValidModel, isValidEffort, isValidTmuxSession, isValidSessionId, isValidShellPath, isValidAgentId, shellQuote, tmuxSessionTarget } from "./validation";
 import { getTmuxWidthForAgent } from "./tui/widths";
-import { IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId, getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt } from "./coordinator";
+import {
+  IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId,
+  getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt,
+  getActiveSystemCoordinatorModel, getActiveSystemCoordinatorSessionId, isSystemCoordinatorDeliveryPaneLive, systemCoordinatorDeliveryTarget,
+  getSystemClaudeCommandTarget, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, sendBoundSystemClaudeInput,
+  sendSystemCodexDraft, hasSystemCodexLaunchRecord, type SystemCoordinatorDeliveryTarget,
+} from "./coordinator";
 import { loadAgentType, agentTypeExists, metaCanSpawnChildren } from "./agent-types";
 import type { AgentType } from "./agent-types";
 import { unionToolsIgnoringPaths } from "./tools-ignoring-paths";
@@ -112,6 +123,7 @@ import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { isCodexBackedCli, metadataCliOrClaude, parseModel, mapEffortForCodex, type AgentCli } from "./agent-cli";
 import { resolveLmStudioModel, detectLmStudioContextWindow } from "./lmstudio";
 import { claudeProjectDirFor, claudeScratchpadDirFor, agyStateDirFor } from "./hooks/paths-table";
+import { CODEX_PREFLIGHT_DIR_ENV } from "./hooks/agent-context";
 import {
   buildHooksBlock,
   buildStatusLine,
@@ -122,7 +134,20 @@ import {
   resolveUserStatusLine,
 } from "./settings-builder";
 import { listRepos, readRegistryStrict, repoDisplayName, type RepoEntry } from "./registry";
-import { resolveNoWorktreeCaller, type CallerLookupOptions, type NoWorktreeCaller } from "./no-worktree-caller";
+import { isSharedCodexCoordinator, resolveNoWorktreeCaller, type CallerLookupOptions, type NoWorktreeCaller } from "./no-worktree-caller";
+import {
+  REPO_CODEX_PANE_FORMAT,
+  bindRepoCodexPaneMeta,
+  bindRepoCodexLaunchScript,
+  mutateRepoCodexLaunchMeta,
+  parseRepoCodexPane,
+  parseRepoCodexStartup,
+  readRepoCodexStartup,
+  repoCodexLaunchCommand,
+  runRepoCodexPaneCommand,
+  startRepoCodexConversation,
+  type RepoCodexPane,
+} from "./repo-codex-startup";
 import {
   type Team,
   normalizeTeamName,
@@ -756,6 +781,9 @@ export async function rehireAgent(
 
   const archived = selected.archive;
   const manifest = archived.manifest!;
+  if (archived.meta.agentType === REPO_COORDINATOR_TYPE && (await checkCoordinatorExists(archived.repoPath)).exists) {
+    return { ok: false, exitCode: 1, stdout: "", stderr: "This repository already has a repo coordinator" };
+  }
   if (archived.meta.worktree === false || manifest.worktree === false) {
     const archivedModel = archived.meta.model && archived.meta.model !== "null"
       ? archived.meta.model
@@ -773,7 +801,7 @@ export async function rehireAgent(
         };
       }
     }
-    if (archivedCli !== "claude") {
+    if (!supportsSharedCheckout(archivedCli, archived.meta.agentType)) {
       return {
         ok: false,
         exitCode: 1,
@@ -1314,6 +1342,7 @@ async function prepareSandbox(
   canSpawnChildren: boolean,
   agentCli: AgentCli,
   worktreeHooks: string[],
+  proposalDir?: string,
 ): Promise<PreparedSandbox> {
   const platform = sandboxPlatformOverride ?? process.platform;
   const sandboxExecPath = await resolveSandboxExecPath(runner, { platform });
@@ -1360,8 +1389,9 @@ async function prepareSandbox(
   // the agent directory, and the tag never appears on a command line.
   const profile = generateProfile(config, paths, params, newSandboxTag());
   const parameterValues = sandboxProfileParameterValues(paths, params);
-  const profilePath = sandboxProfilePath(agentDir);
-  const domainsPath = join(agentDir, "sandbox-domains.txt");
+  const runtimeDir = proposalDir ?? agentDir;
+  const profilePath = sandboxProfilePath(runtimeDir);
+  const domainsPath = join(runtimeDir, "sandbox-domains.txt");
   mkdirSync(dirname(profilePath), { recursive: true, mode: 0o700 });
   writeFileSync(profilePath, profile, { mode: 0o600 });
   await Bun.write(domainsPath, config.domains.length > 0 ? `${config.domains.join("\n")}\n` : "");
@@ -1644,38 +1674,28 @@ export async function nukeAllAgents(repoPath: string): Promise<IbCommandResult> 
 /**
  * Reset (kill + respawn) a per-repo coordinator.
  *
- * Tears down the existing coordinator and immediately spawns a fresh one.
- * The new coordinator's settings.local.json is rebuilt from current sources
- * (hardcoded constants + _all.md + repo-coordinator.md), so any edits to those
- * files are picked up. Hooks block is rebuilt fresh too. Agent ID stays the
- * same (it's keyed to the repo folder name, see getCoordinatorAgentId).
+ * Prepares a fresh coordinator from the current type, model, and policy.
+ * The spawn pipeline tears down the existing process and its descendants
+ * after preflight. The replacement keeps the same coordinator ID.
  *
  * Caller must have already verified `agent.meta.agentType === REPO_COORDINATOR_TYPE`.
  */
 async function resetCoordinator(agent: Agent): Promise<IbCommandResult> {
-  // Tear down the existing coordinator: kill tmux session, claude process,
-  // watchdog, and remove the agent dir. nukeAgent recurses through descendants,
-  // so any workers the coordinator has spawned will be torn down too — that is
-  // intentional. A coordinator reset abandons its in-flight work; the new
-  // coordinator starts with a clean slate and no inherited child agents.
-  const nukeResult = await nukeAgent(agent);
-  if (!nukeResult.ok) {
-    return { ok: false, exitCode: 1, stdout: "", stderr: `Reset failed during teardown: ${nukeResult.stderr || nukeResult.stdout}` };
-  }
-
-  // Spawn a fresh coordinator. newAgent's coordinator path generates the
-  // agent ID from the repo folder name, so it lands at the same ID we just
-  // tore down.
-  const cleanupWarnings = nukeResult.stderr;
-  const spawnResult = await newAgent(
+  const warnings: string[] = [];
+  const spawnResult = await spawnAgent(
     agent.repoPath,
     "You are the per-repo coordinator. Await instructions.",
-    { type: REPO_COORDINATOR_TYPE },
+    // This is a replacement of the already selected coordinator, not a
+    // child spawn attributed to the shell that requested the reset.
+    { type: REPO_COORDINATOR_TYPE, _trustedCaller: null },
+    warnings,
+    agent,
   ).catch(err => ({
     ok: false,
     stderr: err instanceof Error ? err.message : String(err),
     stdout: "",
   }));
+  const cleanupWarnings = warnings.join("\n");
   if (!spawnResult.ok) {
     return {
       ok: false,
@@ -1688,6 +1708,10 @@ async function resetCoordinator(agent: Agent): Promise<IbCommandResult> {
   }
 
   return { ok: true, exitCode: 0, stdout: `Reset coordinator ${agent.id}`, stderr: cleanupWarnings, cleanupWarnings };
+}
+
+function supportsSharedCheckout(cli: AgentCli, agentType: unknown): boolean {
+  return cli === "claude" || (agentType === REPO_COORDINATOR_TYPE && (cli === "codex" || cli === "lmstudio"));
 }
 
 /**
@@ -1726,10 +1750,7 @@ export async function resumeAgent(
     return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' not found` };
   }
 
-  // Parse the persisted CLI before any resume mutation. Legacy non-Claude
-  // worktree:false metadata is unsafe to replay: Codex/Fugu prechecks assume
-  // a per-agent worktree, and agy would install hook/rule files in the shared
-  // repo.
+  // Parse the persisted CLI before any resume mutation.
   const rawModel = agent.meta.model && agent.meta.model !== "null" ? agent.meta.model : "";
   if (rawModel && !isValidModel(rawModel)) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Invalid model name: ${rawModel}` };
@@ -1750,7 +1771,7 @@ export async function resumeAgent(
       };
     }
   }
-  if (agent.meta.worktree === false && resumeCli !== "claude") {
+  if (agent.meta.worktree === false && !supportsSharedCheckout(resumeCli, agent.meta.agentType)) {
     return {
       ok: false,
       exitCode: 1,
@@ -1840,11 +1861,28 @@ export async function resumeAgent(
 
     // Determine work dir
     const repoDir = join(agentDir, "repo");
-    let workPath = repoDir;
-    try {
-      await readdir(repoDir);
-    } catch {
-      workPath = agent.repoPath;
+    let workPath = agent.repoPath;
+    if (agent.meta.worktree !== false) {
+      try {
+        await readdir(repoDir);
+        workPath = repoDir;
+      } catch { /* regular resume reports a missing checkout in its launcher checks */ }
+    }
+
+    const sharedCodex = isCodexBackedCli(resumeCli) && agent.meta.worktree === false;
+    const repoCodexLaunchId = sharedCodex ? crypto.randomUUID() : undefined;
+    let sharedCodexBinary: string | undefined;
+    if (sharedCodex) {
+      try {
+        sharedCodexBinary = await resolveCoordinatorCodexBinary(nukeResumeSpawnCtx);
+        if (resumeCli === "lmstudio") {
+          const selection = await resolveLmStudioModel(modelFlagValue);
+          if ("error" in selection) throw new Error(selection.error);
+          if (selection.model !== modelFlagValue) throw new Error("LM Studio rehire requires the exact model saved with the session");
+        }
+      } catch (err) {
+        return { ok: false, exitCode: 1, stdout: "", stderr: String(err) };
+      }
     }
 
     // Resume replays the frozen, resolved toggle from meta.json. An explicit
@@ -1953,6 +1991,7 @@ export async function resumeAgent(
           agentDir,
           port: preparedResumeSandbox.proxyPort,
           agentId: agent.id,
+          repoLaunchId: repoCodexLaunchId,
         }) + sandboxDenialScriptPreamble(agentDir)
       : "";
     const sandboxResumeLaunchPrefix = preparedResumeSandbox
@@ -2018,26 +2057,12 @@ export async function resumeAgent(
       //
       // On precheck failure: refuse the resume cleanly. Do NOT touch the
       // worktree — it is the user's existing agent state, not ours to nuke.
-      const codexPrecheckEvents = ["codex-pre-tool-use", "codex-session-start", "codex-user-prompt-submit", "codex-stop"];
-      for (const event of codexPrecheckEvents) {
-        // Route through dispatcherDryRunSpawnCtx with cwd=workPath so the dry-run
-        // subprocess's process.cwd() lands inside the agent's worktree —
-        // identical reason to the newAgent path above (resolveAgentDir's
-        // cwd regex must match `/\.itsybitsy\/agents/`).
-        const result = await dispatcherDryRunSpawnCtx.run(
-          [codexIbBinaryPath, "hooks", event, agent.id, "--dry-run"],
-          workPath,
-        );
-        if (result.exitCode !== 0) {
-          const errMsg = result.stderr.trim() || `dispatcher precheck failed with exit code ${result.exitCode}`;
-          await logAgent(agentDir, `[resume] codex dispatcher precheck failed for ${event}: ${errMsg}`);
-          return {
-            ok: false,
-            exitCode: 1,
-            stdout: "",
-            stderr: `Error: codex dispatcher precheck failed (${event}): ${errMsg}`,
-          };
-        }
+      try {
+        await preflightCodexHooks(codexIbBinaryPath, agent.id, workPath, sharedCodex ? agentDir : undefined);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await logAgent(agentDir, `[resume] ${message}`);
+        return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${message}` };
       }
 
       const codexGitRoots = await resolveCodexGitRoots(nukeResumeSpawnCtx, workPath, !frozenConfig.enabled);
@@ -2062,8 +2087,8 @@ export async function resumeAgent(
       // a repo registered at a non-git-root path would yield different
       // grants on spawn vs resume.
       const resumeParentRepoPath = (await resolveGitRoot(agent.repoPath)) || agent.repoPath;
-      const codexParentRepoSubdirs = await deriveCodexParentRepoRoots(resumeParentRepoPath);
-      const codexExtraWritableRoots = [
+      const codexParentRepoSubdirs = sharedCodex ? [] : await deriveCodexParentRepoRoots(resumeParentRepoPath);
+      const codexExtraWritableRoots = sharedCodex ? [] : [
         codexGitRoots.commonDir,
         ...codexParentRepoSubdirs,
       ];
@@ -2081,13 +2106,16 @@ export async function resumeAgent(
       }
 
       // Build resume.sh via the shared codex builder (mirrors start.sh).
-      const { buildCodexResumeContent } = await import("./codex-spawn");
+      const { prepareCodexResumeContent } = await import("./codex-spawn");
       let codexResumeContent: string;
       try {
-        codexResumeContent = buildCodexResumeContent({
+        const prepared = prepareCodexResumeContent({
           agentId: agent.id,
           ibBinaryPath: codexIbBinaryPath,
           agentDir,
+          sharedCheckout: sharedCodexBinary && repoCodexLaunchId
+            ? { path: workPath, codexBinary: sharedCodexBinary, launchId: repoCodexLaunchId }
+            : undefined,
           codexSessionId,
           // Re-apply the launch settings saved in agent metadata.
           codexEffort: resumeEffort ? mapEffortForCodex(resumeEffort) : undefined,
@@ -2106,12 +2134,17 @@ export async function resumeAgent(
           worktreeHooks: resumeHooks,
           sandboxExecPrefix: preparedResumeSandbox ? sandboxResumeLaunchPrefix.trimEnd() : undefined,
         });
+        if (sharedCodexBinary) {
+          const { preflightCoordinatorCodexConfig } = await import("./codex-config");
+          await preflightCoordinatorCodexConfig(sharedCodexBinary, workPath, prepared.args, nukeResumeSpawnCtx.runner);
+        }
+        codexResumeContent = prepared.content;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         await logAgent(agentDir, `[resume] ${message}`);
         return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${message}` };
       }
-      await Bun.write(resumeScript, codexResumeContent);
+      await Bun.write(resumeScript, repoCodexLaunchId ? bindRepoCodexLaunchScript(codexResumeContent, repoCodexLaunchId) : codexResumeContent);
       await chmod(resumeScript, 0o755);
     } else if (resumeCli === "agy") {
       // ── Antigravity CLI (`agy`) resume branch (SPEC-ANTIGRAVITY-CLI.md §4.5) ──
@@ -2434,9 +2467,18 @@ ${qAbsExitScript}
       agent.meta.agentType === REPO_COORDINATOR_TYPE,
     );
     const setupLogStart = worktreeHooks.length ? Bun.file(join(agentDir, "agent.log")).size : 0;
+    if (repoCodexLaunchId && !await mutateAgentMeta(agentDir, (meta) => {
+      meta.repo_codex_startup = { launchId: repoCodexLaunchId, phase: "starting" };
+      delete meta.claude_pid;
+      delete meta.claude_pid_epoch;
+    })) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: "Could not prepare the repo Codex startup check" };
+    }
     const tmuxResult = await nukeResumeSpawnCtx.run([
-      "tmux", "new-session", "-d", ...(worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
-      "-x", String(resumeTmuxWidth), "-s", tmuxSession, "-c", workPath, shellQuote(resumeScript),
+      "tmux", "new-session", "-d",
+      ...(repoCodexLaunchId ? ["-P", "-F", REPO_CODEX_PANE_FORMAT] : worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
+      "-x", String(resumeTmuxWidth), "-s", tmuxSession, "-c", workPath,
+      ...(repoCodexLaunchId ? repoCodexLaunchCommand(resumeScript, repoCodexLaunchId) : [shellQuote(resumeScript)]),
     ]);
     if (tmuxResult.exitCode !== 0) {
       await logAgent(agentDir, `[resume] tmux new-session failed: exit=${tmuxResult.exitCode} stderr=${tmuxResult.stderr}`);
@@ -2447,59 +2489,52 @@ ${qAbsExitScript}
       await logAgent(agentDir, `[resume] ${setupError}`);
       return { ok: false, exitCode: 1, stdout: "", stderr: setupError };
     }
-    await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "history-limit", "50000"]);
-    await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "remain-on-exit", "on"]);
-    // window-size manual prevents tmux from auto-resizing the window to the
-    // latest attached client's terminal size. The dashboard sizes the session
-    // to the saved pane width; the default ("latest") would silently shrink
-    // it back when other clients attach/detach.
-    await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "window-size", "manual"]);
     // pane-died hook fires on every pane termination (graceful or otherwise)
     // as a backstop for the case where resume.sh itself dies before reaching
     // its exit-log line. See the new-agent path for the matching comment.
     const resumePaneDiedHook = `run-shell "echo '[tmux pane-died] session=#{session_name} pane_dead_status=#{pane_dead_status} pane_dead_signal=#{pane_dead_signal}' >> ${shellQuote(join(agentDir, "agent.log"))}"`;
-    await nukeResumeSpawnCtx.run(["tmux", "set-hook", "-t", tmuxSessionTarget(tmuxSession), "pane-died", resumePaneDiedHook]);
-
-    await logAgent(agentDir, "[resume] tmux session created, running autoAcceptWorkspaceTrust");
-
-    // Auto-accept workspace trust (poll tmux for trust prompts)
-    // Must complete before sending nudge to avoid corrupting the permissions flow
-    await autoAcceptWorkspaceTrust(tmuxSession);
-
-    await logAgent(agentDir, "[resume] autoAcceptWorkspaceTrust completed, sending nudge");
-
-    // Verify tmux session still exists before sending nudge
-    const verifyResult = await nukeResumeSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]);
-    if (verifyResult.exitCode !== 0) {
-      await logAgent(agentDir, "[resume] tmux session gone before nudge — Claude likely exited immediately");
-      return { ok: true, exitCode: 0, stdout: `Use 'ib look ${agent.id}' to view output`, stderr: "" };
-    }
-
-    // Send resume nudge after short delay
-    const nudgeDelayMs = resumeDelayOverrideMs !== null ? resumeDelayOverrideMs : 100;
-    if (nudgeDelayMs > 0) await Bun.sleep(nudgeDelayMs);
-
-    // Route the nudge through `sendMessage` (attributed to the watchdog) rather
-    // than typing into tmux directly, so the agent receives the same
-    // `[sent by watchdog]: <message>` attribution every other system nudge
-    // carries — otherwise a freshly-resumed agent could misread "Resume your
-    // work…" as a human console send. `sendMessage` owns the chunked `-l` send,
-    // the length-scaled delay, the `Enter`, prefix rendering, and the recipient
-    // `writeAgentState("running")`. At resume time the per-agent watchdog isn't
-    // spawned yet, so `sendMessage` drains the outbox inline (synchronous
-    // delivery, same ordering as the old direct send).
     const nudgePrompt = "Resume your work, or end with 'WAITING' or 'I HAVE COMPLETED THE GOAL' as your final line.";
     const message = opts?.resumeNotice ? `${opts.resumeNotice} ${nudgePrompt}` : nudgePrompt;
-    const nudgeResult = await sendMessage(agent, message, { fromAgent: WATCHDOG_SENTINEL });
-    if (!nudgeResult.ok) {
-      await logAgent(agentDir, `[resume] nudge delivery failed: ${nudgeResult.stderr}`);
+
+    if (repoCodexLaunchId) {
+      const launch = parseRepoCodexPane(tmuxResult.stdout, tmuxSession, repoCodexLaunchId);
+      try {
+        if (!launch) throw new Error("Could not identify the repo Codex coordinator pane");
+        await configureRepoCodexPane(nukeResumeSpawnCtx.runner, launch, agentDir, resumePaneDiedHook);
+        await startRepoCodexConversation(nukeResumeSpawnCtx.runner, launch, agentDir, `[sent by watchdog]: ${message}`);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (await stopUnverifiedRepoCodexPane(nukeResumeSpawnCtx, launch, agentDir, repoCodexLaunchId)) {
+          await logAgent(agentDir, `[resume] ${message}`);
+        }
+        return { ok: false, exitCode: 1, stdout: "", stderr: message };
+      }
+    } else {
+      await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "history-limit", "50000"]);
+      await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "remain-on-exit", "on"]);
+      // The dashboard sizes the session to the saved pane width.
+      await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "window-size", "manual"]);
+      await nukeResumeSpawnCtx.run(["tmux", "set-hook", "-t", tmuxSessionTarget(tmuxSession), "pane-died", resumePaneDiedHook]);
+      await logAgent(agentDir, "[resume] tmux session created, running autoAcceptWorkspaceTrust");
+      await autoAcceptWorkspaceTrust(tmuxSession);
+      await logAgent(agentDir, "[resume] startup checks completed, sending nudge");
+      const verifyResult = await nukeResumeSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]);
+      if (verifyResult.exitCode !== 0) {
+        await logAgent(agentDir, "[resume] tmux session gone before nudge — Claude likely exited immediately");
+        return { ok: true, exitCode: 0, stdout: `Use 'ib look ${agent.id}' to view output`, stderr: "" };
+      }
+      const nudgeDelayMs = resumeDelayOverrideMs !== null ? resumeDelayOverrideMs : 100;
+      if (nudgeDelayMs > 0) await Bun.sleep(nudgeDelayMs);
+      const nudgeResult = await sendMessage(agent, message, { fromAgent: WATCHDOG_SENTINEL });
+      if (!nudgeResult.ok) {
+        await logAgent(agentDir, `[resume] nudge delivery failed: ${nudgeResult.stderr}`);
+      }
+      await writeAgentState(agentDir, "running");
     }
 
     // Log
     await logAgent(agentDir, "[resume] Agent resumed, nudge sent");
 
-    // Write state: "running" to meta.json
-    await writeAgentState(agentDir, "running");
     await updateAgentTransient(agentDir, (cur) => ({
       ...cur,
       last_restarted_at_ms: Date.now(),
@@ -3226,6 +3261,7 @@ export async function reassignAgent(agent: Agent, newManager: string | null): Pr
       return null;
     }
     current.manager = newManager;
+    delete current.shared_checkout_manager;
   });
   if (!wrote) {
     const stderr = managerChanged ? `Manager of '${agent.id}' changed during reassignment` : `Failed to write meta.json for '${agent.id}'`;
@@ -3534,7 +3570,7 @@ export async function renameAgent(agent: Agent, nickname: string | null): Promis
  *
  * 1. Check worktree directory exists
  * 2. Check no uncommitted changes in worktree
- * 3. Check main branch exists
+ * 3. Resolve the shared checkout HEAD for a repo coordinator's worker, or check main exists
  * 4. Check agent branch exists
  * 5. Run checkRebaseConflicts for conflict detection
  */
@@ -3573,35 +3609,43 @@ export async function mergeCheckAgent(agent: Agent, options?: {
       return { ok: false, exitCode: 1, stdout: "", stderr: worktreeCheck.stderr };
     }
 
-    // 2. Check main + agent branches exist
+    // 2. Resolve the target and check that the agent branch exists.
     const branchCheck = await timed("merge-check", "branch-resolve", async () => {
-      const mainRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", "refs/heads/main"]);
-      if (mainRef.exitCode !== 0) {
-        return { ok: false as const, stderr: "Main branch not found" };
+      let target = { ref: "main", label: "main" };
+      if (await hasSharedCheckoutManager(agent)) {
+        const sharedHead = await sharedCheckoutHead(agent.repoPath, run);
+        if ("error" in sharedHead) return { ok: false as const, stderr: sharedHead.error };
+        target = sharedHead;
+      } else {
+        const mainRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", "refs/heads/main"]);
+        if (mainRef.exitCode !== 0) {
+          return { ok: false as const, stderr: "Main branch not found" };
+        }
       }
       const branchRef = await run(["git", "-C", agent.repoPath, "show-ref", "--verify", `refs/heads/${branchName}`]);
       if (branchRef.exitCode !== 0) {
         return { ok: false as const, stderr: `Branch '${branchName}' does not exist` };
       }
-      return { ok: true as const };
+      return { ok: true as const, target };
     });
     if (!branchCheck.ok) {
       return { ok: false, exitCode: 1, stdout: "", stderr: branchCheck.stderr };
     }
 
+    const { target } = branchCheck;
     // 3. Pre-rebase conflict check
     const conflictResult = await timed("merge-check", "conflict-detect", () =>
-      checkRebaseConflicts(agent.repoPath, "main", branchName, run)
+      checkRebaseConflicts(agent.repoPath, target.ref, branchName, run)
     );
     if (!conflictResult.ok) {
-      const message = describeConflictCheckFailure(conflictResult, branchName, "main");
+      const message = describeConflictCheckFailure(conflictResult, branchName, target.label);
       await logAgent(agentDir, `Merge check: pre-rebase conflict check failed:\n${message}`, !!options);
       return { ok: false, exitCode: 1, stdout: "", stderr: message };
     }
 
     // 4. Count commits
     const commitCount = await timed("merge-check", "commit-count", () =>
-      countCommitsAhead(agent.repoPath, "main", branchName, run)
+      countCommitsAhead(agent.repoPath, target.ref, branchName, run)
     );
 
     return {
@@ -4534,7 +4578,7 @@ export interface PeerEnqueueOptions {
  * writer. This is the exact body the historical `sendMessage` ran for one
  * message: has-session check, view/copy-mode cancel (`cancelTmuxPaneModeIfActive`),
  * sender-prefix formatting (including the `user.name` config read), chunked
- * `send-keys -l`, inter-chunk sleep, length-scaled delay, `Enter`,
+ * `send-keys -l` or a guarded system Codex paste, length-scaled delay, `Enter`,
  * recipient/sender logging, `writeAgentState`.
  *
  * Callers (the watchdog drain and the inline fallback) hold the per-session
@@ -4544,9 +4588,17 @@ export interface PeerEnqueueOptions {
  * Returns an IbCommandResult so callers can propagate failures. On failure the
  * message is NOT removed from the outbox (no message loss).
  */
-export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promise<IbCommandResult> {
-  const unavailable = await checkSendSession(agent);
-  if (unavailable) return unavailable;
+export async function deliverMessage(agent: Agent, queued: OutboxMessage, systemTarget?: SystemCoordinatorDeliveryTarget): Promise<IbCommandResult> {
+  const system = agent.id === IB_COORDINATOR_SESSION && agent.meta.tmux_session === IB_COORDINATOR_SESSION;
+  if (system && !systemTarget) {
+    return { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator delivery requires an outbox lock and a ready pane" };
+  }
+  const codex = typeof systemTarget === "object" ? systemTarget : undefined;
+  const boundClaudeCommand = systemTarget === "claude" ? queued.systemCommandTarget : undefined;
+  if (!codex && !boundClaudeCommand) {
+    const unavailable = await checkSendSession(agent);
+    if (unavailable) return unavailable;
+  }
   const tmuxSession = agent.meta.tmux_session!;
 
   // Log/state writes target the per-worktree agent dir.
@@ -4557,7 +4609,7 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
   // `n` searches, `f`/`t`/`g` open a command-prompt that fails "no current
   // client", Enter is unbound). A message with none of those letters is eaten
   // with exit 0 and would be dropped as delivered. Leave the mode first.
-  if (await cancelTmuxPaneModeIfActive(tmuxSession)) {
+  if (!codex && !boundClaudeCommand && await cancelTmuxPaneModeIfActive(tmuxSession)) {
     await logAgent(
       agentDir,
       "Pane was in tmux view/copy-mode; cancelled it before delivery (see docs/codex-cooked-tty-wedge.md)",
@@ -4602,7 +4654,7 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
   // doesn't look like the full code"). Deliver it verbatim. Only user sends
   // qualify; an agent's or the watchdog's message keeps its prefix. The pane
   // is read only for a user send that would otherwise be prefixed.
-  const loginCode = !raw && !fromId && !userPassthrough && await visiblePaneMatches(tmuxSession, claudeLoginCodePrompt);
+  const loginCode = !codex && !raw && !fromId && !userPassthrough && await visiblePaneMatches(tmuxSession, claudeLoginCodePrompt);
   // A team fan-out (§16.4) carries the team name on the queued message; the
   // delivery prefix gains an ` in @<team>` clause so the recipient learns the
   // reply target by example. The stored team name is BARE (no `@`), so we add a
@@ -4639,48 +4691,47 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
     }
   }
 
-  // Calculate delay: 0.1 + (len / 100) * 0.5, clamped [0.2, 3.0]
-  const msgLen = fullMessage.length;
-  let delay = 0.1 + (msgLen / 100) * 0.5;
-  if (delay < 0.2) delay = 0.2;
-  if (delay > 3.0) delay = 3.0;
-
-  // Send via tmux send-keys, chunked to avoid silent truncation when the
-  // recipient TUI cannot ingest a large -l payload fast enough.
-  const CHUNK_SIZE = 500;
-  const INTER_CHUNK_SLEEP_MS = 50;
-  const interChunkSleepMs = sendDelayOverrideMs !== null ? sendDelayOverrideMs : INTER_CHUNK_SLEEP_MS;
-  for (let i = 0, end = 0; i < fullMessage.length; i = end) {
-    end = Math.min(i + CHUNK_SIZE, fullMessage.length);
-    // Keep a surrogate pair in one chunk: a lone half reaches tmux as U+FFFD.
-    if (end < fullMessage.length && /[\uD800-\uDBFF]/.test(fullMessage[end - 1]!)) end--;
-    const chunk = fullMessage.slice(i, end);
-    // `--` stops tmux flag parsing so a chunk that begins with `-` (e.g. YAML
-    // frontmatter `---`) isn't mistaken for an option.
-    const chunkProc = sendSpawnCtx.runner(
-      ["tmux", "send-keys", "-t", tmuxSessionTarget(tmuxSession), "-l", "--", chunk],
-      { stdout: "pipe", stderr: "pipe" }
-    );
-    const chunkStderr = await new Response(chunkProc.stderr).text();
-    const chunkExit = await chunkProc.exited;
-    if (chunkExit !== 0) {
-      return { ok: false, exitCode: chunkExit, stdout: "", stderr: chunkStderr.trim() };
+  const sendKeys = async (literal?: string): Promise<IbCommandResult | null> => {
+    if (system && hasSystemCodexLaunchRecord(getCoordinatorHome())) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator backend changed during delivery" };
     }
-    const isLastChunk = end >= fullMessage.length;
-    if (!isLastChunk && interChunkSleepMs > 0) await Bun.sleep(interChunkSleepMs);
+    // `--` keeps a chunk starting with `-` out of tmux flag parsing.
+    const keys = literal === undefined ? ["Enter"] : ["-l", "--", literal];
+    const proc = sendSpawnCtx.runner(
+      ["tmux", "send-keys", "-t", tmuxSessionTarget(tmuxSession), ...keys],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const error = await new Response(proc.stderr).text();
+    const exitCode = await proc.exited;
+    return exitCode === 0 ? null : { ok: false, exitCode, stdout: "", stderr: error.trim() || "Could not send input to tmux" };
+  };
+  if (codex) {
+    if (!codex.submitted) {
+      const error = await sendSystemCodexDraft(codex, fullMessage, queued.id, queued.systemCommandTarget);
+      if (error !== null) return { ok: false, exitCode: 1, stdout: "", stderr: error };
+    }
+  } else if (boundClaudeCommand) {
+    const error = await sendBoundSystemClaudeInput(boundClaudeCommand, fullMessage);
+    if (error !== null) return { ok: false, exitCode: 1, stdout: "", stderr: error };
+  } else {
+    // Other CLIs receive chunks to avoid silent truncation when the recipient
+    // TUI cannot ingest a large -l payload fast enough.
+    const CHUNK_SIZE = 500;
+    const interChunkSleepMs = sendDelayOverrideMs ?? 50;
+    for (let i = 0, end = 0; i < fullMessage.length; i = end) {
+      end = Math.min(i + CHUNK_SIZE, fullMessage.length);
+      // Keep a surrogate pair in one chunk: a lone half reaches tmux as U+FFFD.
+      if (end < fullMessage.length && /[\uD800-\uDBFF]/.test(fullMessage[end - 1]!)) end--;
+      const chunkError = await sendKeys(fullMessage.slice(i, end));
+      if (chunkError) return chunkError;
+      if (end < fullMessage.length && interChunkSleepMs > 0) await Bun.sleep(interChunkSleepMs);
+    }
+    const delay = Math.min(3.0, Math.max(0.2, 0.1 + (fullMessage.length / 100) * 0.5));
+    const actualDelayMs = sendDelayOverrideMs ?? delay * 1000;
+    if (actualDelayMs > 0) await Bun.sleep(actualDelayMs);
+    const enterError = await sendKeys();
+    if (enterError) return enterError;
   }
-
-  // Sleep for calculated delay (skippable in tests)
-  const actualDelayMs = sendDelayOverrideMs !== null ? sendDelayOverrideMs : delay * 1000;
-  if (actualDelayMs > 0) await Bun.sleep(actualDelayMs);
-
-  // Send Enter
-  const enterProc = sendSpawnCtx.runner(
-    ["tmux", "send-keys", "-t", tmuxSessionTarget(tmuxSession), "Enter"],
-    { stdout: "pipe", stderr: "pipe" }
-  );
-  await new Response(enterProc.stderr).text(); // drain
-  await enterProc.exited;
 
   // Log to recipient's agent.log. Raw sends omit sender attribution from the
   // recipient line since the recipient pane saw the message without any
@@ -4718,6 +4769,8 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage): Promi
 /** Settle gap between consecutive messages in one drain so they land as distinct prompts. */
 const DRAIN_SETTLE_GAP_MS = 250;
 
+export const systemCoordinatorDeliveryTargetCtx = new InjectionContext(systemCoordinatorDeliveryTarget);
+
 /**
  * Drain the outbox for `agent` under the queue directory's lock. Pop queued
  * messages one at a time and `deliverMessage` each, with a short settle gap
@@ -4752,6 +4805,7 @@ export async function drainOutbox(
   let firstResult: IbCommandResult | null = null;
   let inlineResult: IbCommandResult | null = null;
   const deferred = new Set<string>();
+  const isSystemCoordinator = agent.id === IB_COORDINATOR_SESSION && agent.meta.tmux_session === IB_COORDINATOR_SESSION;
   try {
     do {
       const batch = (await readOutbox(dir)).filter(message => !deferred.has(message.id));
@@ -4759,7 +4813,9 @@ export async function drainOutbox(
       // A message's submit key would answer this startup menu and the message
       // would be lost. Leave the queue for the watchdog's next drain.
       const session = agent.meta.tmux_session;
-      if (session && isValidTmuxSession(session) && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
+      if (isSharedCodexCoordinator(agent.meta as unknown as Record<string, unknown>) &&
+          (await readRepoCodexStartup(runtimeNames.agentDir(agent.repoPath, agent.id)))?.phase !== "ready") break;
+      if (!isSystemCoordinator && session && isValidTmuxSession(session) && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
         const pane = await captureTmuxOutputResult(session, 0);
         if (pane.status === "error") {
           const failure = { ok: false, exitCode: 1, stdout: "", stderr: `Cannot inspect the Codex pane for ${agent.id}: ${pane.error}` };
@@ -4771,9 +4827,33 @@ export async function drainOutbox(
         const settleGap = sendDelayOverrideMs ?? DRAIN_SETTLE_GAP_MS;
         if (firstResult && settleGap > 0) await Bun.sleep(settleGap);
 
+        // Recheck under the delivery lock before each message. Submitting the
+        // previous message can change a Codex composer from idle to busy.
+        const systemTarget = isSystemCoordinator ? await systemCoordinatorDeliveryTargetCtx.fn(queued.id) : undefined;
+        if (systemTarget === null) {
+          if (opts?.inlineNotice) return inlineResult ?? { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator is not ready for the watchdog notice" };
+          return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
+        }
+        if (queued.systemCommandTarget !== undefined) {
+          if (isClearedSystemCommandTarget(queued.systemCommandTarget, queued.enqueuedAtMs)) {
+            await rewriteOutboxRemoving(dir, new Set([queued.id]));
+            continue;
+          }
+          const commandTarget = systemTarget === "claude" ? await getSystemClaudeCommandTarget() : systemTarget?.commandTarget;
+          if (commandTarget === null) {
+            deferred.add(queued.id);
+            continue;
+          }
+          if (queued.systemCommandTarget !== commandTarget) {
+            await rewriteOutboxRemoving(dir, new Set([queued.id]));
+            continue;
+          }
+        }
+
+        const submitted = typeof systemTarget === "object" && systemTarget.submitted;
         // Keep an accepted notice durable if the child or its manager hit
         // quota while queued. Later ordinary messages can still proceed.
-        if (queued.watchdogNotice && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL
+        if (!submitted && queued.watchdogNotice && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL
             && await noticeHasQuota(agent, queued.watchdogNotice)) {
           deferred.add(queued.id);
           // An inline producer is still waiting for acceptance of its own
@@ -4782,8 +4862,8 @@ export async function drainOutbox(
           continue;
         }
         let toDeliver = queued;
-        if (queued.autoprompt && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL) {
-          const decision = await checkAutopromptDelivery(agent, dir, queued.autoprompt);
+        if (!submitted && queued.autoprompt && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL) {
+          const decision = await checkAutopromptDelivery(agent, dir, queued.autoprompt, typeof systemTarget === "object" ? systemTarget.output : undefined);
           if (decision.action === "discard") {
             await rewriteOutboxRemoving(dir, new Set([queued.id]));
             continue;
@@ -4794,10 +4874,13 @@ export async function drainOutbox(
           }
           toDeliver = { ...queued, message: decision.message };
         }
-        const result = await deliverMessage(agent, toDeliver);
+        const result = await deliverMessage(agent, toDeliver, systemTarget);
         if (queued.id === opts?.inlineNotice?.id) inlineResult = result;
         firstResult ??= result;
         if (!result.ok) return inlineResult ?? (opts?.inlineNotice ? result : firstResult);
+        if (queued.systemCommandTarget !== undefined && queued.raw && queued.message === "/clear") {
+          recordClearedSystemCommandTarget(queued.systemCommandTarget);
+        }
         await rewriteOutboxRemoving(dir, new Set([queued.id]));
       }
       // An inline contender may already have timed out waiting for us.
@@ -4888,6 +4971,7 @@ async function checkAutopromptDelivery(
   agent: Agent,
   queueDir: string,
   notice: AutopromptNotice,
+  verifiedSystemPane?: string,
 ): Promise<{ action: "deliver"; message: string } | { action: "defer" } | { action: "discard" }> {
   const isSystemCoordinator =
     notice.isSystemCoordinator === true ||
@@ -4911,18 +4995,25 @@ async function checkAutopromptDelivery(
   const tmuxSession = agent.meta.tmux_session;
   if (!tmuxSession || !isValidTmuxSession(tmuxSession)) return { action: "discard" };
 
-  const paneProbe = await probeTmuxPane(tmuxSession);
-  if (paneProbe.status === "dead") return { action: "discard" };
-  if (paneProbe.status !== "live") return { action: "defer" };
-
-  const cli = isSystemCoordinator ? "claude" : metadataCliOrClaude(agent.meta.model);
-  const captured = await captureTmuxOutputResult(tmuxSession, cli === "agy" ? 0 : 50, isCodexBackedCli(cli));
-  if (captured.status !== "ok") return { action: "defer" };
-  const livePane = captured.output;
+  const model = isSystemCoordinator ? await getActiveSystemCoordinatorModel() : agent.meta.model;
+  const cli = metadataCliOrClaude(model);
+  let livePane = verifiedSystemPane;
+  if (livePane === undefined) {
+    const paneProbe = await probeTmuxPane(tmuxSession);
+    if (paneProbe.status === "dead") return { action: "discard" };
+    if (paneProbe.status !== "live") return { action: "defer" };
+    const captured = await captureTmuxOutputResult(tmuxSession, cli === "agy" ? 0 : 50, isCodexBackedCli(cli));
+    if (captured.status !== "ok") return { action: "defer" };
+    livePane = captured.output;
+  }
 
   if (isCompacting(livePane) || isApiTerms(livePane) || isApiSafeguard(livePane)) return { action: "discard" };
-  const reading = await getAgentContextRemaining(agent, livePane, queueDir);
-  if (notice.sessionId && notice.sessionId !== reading?.sessionId) return { action: "discard" };
+  const recipient = isSystemCoordinator ? { ...agent, meta: { ...agent.meta, model } } : agent;
+  const reading = await getAgentContextRemaining(recipient, livePane, queueDir);
+  const sessionId = isSystemCoordinator && isCodexBackedCli(cli)
+    ? await getActiveSystemCoordinatorSessionId()
+    : reading?.sessionId;
+  if (notice.sessionId && notice.sessionId !== sessionId) return { action: "discard" };
   if (reading?.remainingPct == null) return { action: "defer" };
   if (reading.remainingPct > Math.max(...active)) return { action: "discard" };
 
@@ -4930,7 +5021,7 @@ async function checkAutopromptDelivery(
     if (!isCoordinatorReadyForAutoprompt(livePane)) return { action: "defer" };
   } else if (isCodexBackedCli(cli)) {
     if (isRateLimited(livePane) || isApiError(livePane, cli)) return { action: "defer" };
-    if (!hasReadyCodexComposer(livePane)) return { action: "defer" };
+    if (!hasReadyCodexComposer(livePane, { allowCompletedTurn: isSystemCoordinator })) return { action: "defer" };
   } else if (state !== "waiting" || !hasReadyAgyAutopromptComposer(livePane) || agyQuotaScreen(livePane)) {
     return { action: "defer" };
   }
@@ -4949,6 +5040,7 @@ export async function sendMessage(
     queueGuard?: import("./outbox").LocalQueueGuard;
     watchdogNotice?: WatchdogNotice;
     autoprompt?: AutopromptNotice;
+    systemCommandTarget?: string;
     team?: string;
     noPassthrough?: boolean;
     /**
@@ -5058,7 +5150,8 @@ export async function sendMessage(
     }
     if (opts?.peerSend) {
       const { isDeliveryPaneLive } = await import("./tmux-poller");
-      const probe = () => waitForIO(opts.peerSend!, () => isDeliveryPaneLive(tmuxSession));
+      const system = agent.id === IB_COORDINATOR_SESSION && tmuxSession === IB_COORDINATOR_SESSION;
+      const probe = () => waitForIO(opts.peerSend!, system ? isSystemCoordinatorDeliveryPaneLive : () => isDeliveryPaneLive(tmuxSession));
       let live = await probe();
       if (live && opts.peerSend.prepareMessage) {
         outgoing = await opts.peerSend.prepareMessage();
@@ -5073,6 +5166,7 @@ export async function sendMessage(
       message: outgoing, fromAgent: fromId, peerSender: opts?.peerSend?.senderKind, raw, team: opts?.team, noPassthrough,
       watchdogNotice: opts?.watchdogNotice,
       autoprompt: opts?.autoprompt,
+      systemCommandTarget: opts?.systemCommandTarget,
     }, reservedKey, opts?.peerSend?.signal ?? opts?.queueGuard?.signal, opts?.queueGuard);
     if (inlineLock) {
       return await drainOutbox(agent, queueDir, {
@@ -5868,14 +5962,18 @@ export function resetNewAgentNoWorktreeCallerResolver(): void {
 export type DispatcherDryRunFn = (
   cmd: string[],
   cwd: string,
+  proposalDir?: string,
 ) => import("./types").SpawnResult;
 
 // stdin: "ignore" — same discipline as the `agy --version` probe. The dry-run
 // companion feeds the handler a synthetic payload (it never reads real stdin),
 // so closing the child's stdin is belt-and-suspenders that costs nothing and
 // guarantees the precheck subprocess can't inherit an open stdin pipe.
-const defaultDispatcherDryRunFn: DispatcherDryRunFn = (cmd, cwd) =>
-  Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore", cwd }) as import("./types").SpawnResult;
+const defaultDispatcherDryRunFn: DispatcherDryRunFn = (cmd, cwd, proposalDir) =>
+  Bun.spawn(cmd, {
+    stdout: "pipe", stderr: "pipe", stdin: "ignore", cwd,
+    env: { ...process.env, [CODEX_PREFLIGHT_DIR_ENV]: proposalDir },
+  }) as import("./types").SpawnResult;
 
 /**
  * Hard timeout for a single `ib hooks <event> --dry-run` precheck subprocess.
@@ -5902,8 +6000,9 @@ class DispatcherDryRunContext {
     cmd: string[],
     cwd: string,
     timeoutMs: number = DISPATCHER_DRY_RUN_TIMEOUT_MS,
+    proposalDir?: string,
   ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-    const proc = this._fn(cmd, cwd);
+    const proc = this._fn(cmd, cwd, proposalDir);
     const drain: Promise<{ stdout: string; stderr: string; exitCode: number } | null> = (async () => {
       const [stdout, stderr] = await Promise.all([
         new Response(proc.stdout).text(),
@@ -5933,6 +6032,64 @@ class DispatcherDryRunContext {
 
 /** Spawn context for the shared codex/agy spawn- and resume-time dispatcher dry-run precheck. */
 export const dispatcherDryRunSpawnCtx = new DispatcherDryRunContext();
+
+async function preflightCodexHooks(ib: string, id: string, cwd: string, proposalDir?: string): Promise<void> {
+  for (const event of ["pre-tool-use", "session-start", "user-prompt-submit", "stop"]) {
+    const hook = `codex-${event}`;
+    const result = await dispatcherDryRunSpawnCtx.run([ib, "hooks", hook, id, "--dry-run"], cwd, undefined, proposalDir);
+    if (result.exitCode !== 0) {
+      throw new Error(`codex dispatcher precheck failed (${hook}): ${result.stderr || `exit code ${result.exitCode}`}`);
+    }
+  }
+}
+
+async function resolveCoordinatorCodexBinary(runner: SpawnContext): Promise<string> {
+  const result = await runner.run(["which", "codex"]);
+  const binary = result.stdout.trim();
+  if (result.exitCode !== 0 || !isAbsolute(binary) || !isValidShellPath(binary)) {
+    throw new Error("Codex CLI not found on PATH. Install codex before launching a Codex or LM Studio repo coordinator.");
+  }
+  const { preflightCoordinatorCodexVersion } = await import("./codex-config");
+  await preflightCoordinatorCodexVersion(binary, runner.runner);
+  return binary;
+}
+
+async function stopUnverifiedRepoCodexPane(
+  runner: SpawnContext, launch: RepoCodexPane | undefined, agentDir: string, launchId: string,
+): Promise<boolean> {
+  if (launch) {
+    try {
+      await runRepoCodexPaneCommand(runner.runner, launch, ["display-message", "-p", "-t", launch.pane], { allowDead: true });
+      const meta = await Bun.file(join(agentDir, "meta.json")).json().catch(() => null);
+      const pid = Number(meta?.claude_pid);
+      // Codex ignores HUP. Terminating this launch's registered child also
+      // lets its wrapper exit and stop its sandbox proxy.
+      const startup = parseRepoCodexStartup(meta?.repo_codex_startup);
+      if (startup?.launchId === launchId && startup.panePid === launch.panePid &&
+          Number.isSafeInteger(pid) && pid > 1 && isPidIdentityCurrentCtx.fn(pid, meta.claude_pid_epoch)) {
+        await terminateProcess({ pid, label: "codex", agentId: meta.id, tmuxSession: launch.session, reason: "unverified repo startup", pidEpoch: meta.claude_pid_epoch });
+      }
+      await runRepoCodexPaneCommand(runner.runner, launch, ["kill-pane", "-t", launch.pane], { allowDead: true });
+    } catch {
+      // A missing pane or a replaced binding can no longer be torn down here.
+    }
+  }
+  return mutateRepoCodexLaunchMeta(agentDir, (meta) => {
+    const current = parseRepoCodexStartup(meta.repo_codex_startup);
+    if (current?.launchId !== launchId || (launch && current.panePid && current.panePid !== launch.panePid)) return null;
+    if (meta.state !== "stopped") delete meta.ack;
+    meta.state = "stopped";
+    meta.state_updated_at = Math.floor(Date.now() / 1000);
+  });
+}
+
+async function configureRepoCodexPane(spawn: SpawnFn, launch: RepoCodexPane, agentDir: string, paneDiedHook: string): Promise<void> {
+  if (!await bindRepoCodexPaneMeta(agentDir, launch)) throw new Error("Repo Codex coordinator launch changed before startup");
+  for (const [name, value] of [["history-limit", "50000"], ["remain-on-exit", "on"], ["window-size", "manual"]] as const) {
+    await runRepoCodexPaneCommand(spawn, launch, ["set-option", "-w", "-t", launch.pane, name, value]);
+  }
+  await runRepoCodexPaneCommand(spawn, launch, ["set-hook", "-t", launch.pane, "pane-died", paneDiedHook]);
+}
 
 /** Override the dispatcher dry-run spawn runner (for testing). */
 export function setDispatcherDryRunSpawnRunner(fn: DispatcherDryRunFn): void {
@@ -6842,6 +6999,7 @@ async function spawnAgent(
   prompt: string,
   opts: NewAgentOptions | undefined,
   cleanupWarnings: string[],
+  replacing?: Agent,
 ): Promise<IbCommandResult> {
   // 1. Validate prompt
   if (!prompt || !prompt.trim()) {
@@ -6957,7 +7115,10 @@ async function spawnAgent(
   // Coordinator one-per-repo check
   if (coordinatorMode) {
     const coordStatus = await checkCoordinatorExists(rootRepoPath);
-    if (coordStatus.exists) {
+    if (replacing && (!coordStatus.exists || coordStatus.agentId !== replacing.id)) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: "The current repo coordinator changed during reset" };
+    }
+    if (coordStatus.exists && !replacing) {
       // Idempotent no-op per SPEC §12.2.3
       const repoName = rootRepoPath.split("/").pop() ?? rootRepoPath;
       return { ok: true, exitCode: 0, stdout: coordStatus.agentId, stderr: `Coordinator already exists for ${repoName}` };
@@ -7089,6 +7250,7 @@ async function spawnAgent(
   }
 
   // 4. Validate manager
+  let managerSharesRepoCheckout = false;
   if (manager) {
     if (opts?.manager) {
       const { resolveAgentTarget } = await import("./resolve-target");
@@ -7112,20 +7274,20 @@ async function spawnAgent(
       if (managerMeta.worker === true && managerMeta.canSpawnChildren !== true) {
         return { ok: false, exitCode: 1, stdout: "", stderr: `Error: '${manager}' is a worker agent and cannot manage sub-agents` };
       }
+      managerSharesRepoCheckout = managerMeta.id === manager && isSharedCheckoutCoordinator(managerMeta);
     } catch { /* ignore */ }
   }
 
   // 4a. Dirty-worktree gate. The check must inspect the repo the new worktree
   // is forked from — see baseRef computation in the worktree-add step:
-  //   baseRef = manager ? `agent/${manager}` : "HEAD"
-  // - manager set → parent agent's worktree at
+  // - manager with its own branch → parent agent's worktree at
   //   `<rootRepoPath>/.itsybitsy/agents/<manager>/repo`
-  // - no manager → `rootRepoPath`
+  // - shared-checkout repo coordinator or no manager → `rootRepoPath`
   // If the parent worktree path doesn't exist (e.g. agent was killed), fall
   // back to rootRepoPath rather than crashing — better to surface stale
   // host-repo dirt than to break the spawn entirely.
   let dirtyCheckPath = rootRepoPath;
-  if (manager) {
+  if (manager && !managerSharesRepoCheckout) {
     const parentWorktree = runtimeNames.agentWorktree(rootRepoPath, manager);
     const parentExists = await stat(parentWorktree).then(() => true).catch(() => false);
     if (parentExists) dirtyCheckPath = parentWorktree;
@@ -7272,12 +7434,9 @@ async function spawnAgent(
   const agentCli = parsed.cli;
   let modelFlagValue = parsed.model;
 
-  // Claude is the only CLI whose hook/settings lifecycle supports sharing the
-  // main checkout. Codex/Fugu require their worktree `.codex/` gitignore entry
-  // + inline hook precheck, and agy requires its worktree hook/rule files. Refuse the unsafe
-  // shape before creating an agent directory, changing shared settings, or
-  // invoking a CLI-specific builder.
-  if (opts?.noWorktree === true && agentCli !== "claude") {
+  // Standalone --no-worktree remains Claude-only. Only the repo coordinator
+  // has a Codex path whose generated policy and hooks support a shared checkout.
+  if (!useWorktree && !supportsSharedCheckout(agentCli, typeName) && !coordinatorMode) {
     return {
       ok: false,
       exitCode: 1,
@@ -7307,20 +7466,15 @@ async function spawnAgent(
   // precheck is deferred until after agentDir is created so we can clean
   // it up uniformly with the rest of the spawn-failure paths.
   //
-  // Codex + per-repo coordinator is rejected up-front (SPEC §D9 stub).
-  // The system coordinator path (coordinator.ts:spawnCoordinator) has the
-  // same guard, but per-repo coordinators reach `newAgent` directly with
-  // coordinatorMode=true, so we need a guard HERE — without it the spawn
-  // would skip the useWorktree branch (.gitignore, precheck)
-  // and produce a broken half-codex coordinator.
   let codexIbBinaryPath: string | null = null;
+  let sharedCodexBinary: string | undefined;
   if (isCodexBackedCli(agentCli)) {
-    if (coordinatorMode) {
+    if (coordinatorMode && !supportsSharedCheckout(agentCli, typeName)) {
       return {
         ok: false,
         exitCode: 1,
         stdout: "",
-        stderr: `codex coordinators not yet implemented (per SPEC D9 stub); the coordinator agent-type file must declare a claude:<model> form. Pending Phase 9 coordinator support.`,
+        stderr: "Fugu coordinators are unsupported; use claude:<model>, codex:<model>, or lmstudio:<model-id>",
       };
     }
     const { resolveIbBinaryPath } = await import("./codex-spawn");
@@ -7342,6 +7496,14 @@ async function spawnAgent(
         stderr: `Error: Unsafe ib binary path for codex launch: ${JSON.stringify(codexIbBinaryPath)} contains quotes, backslashes, or control characters. Reinstall ib to a path made of printable ASCII with no apostrophes, quotes, or backslashes.`,
       };
     }
+    if (coordinatorMode) {
+      if (!queueRepo) return { ok: false, exitCode: 1, stdout: "", stderr: "Register the repository with ib add before launching a Codex repo coordinator." };
+      try {
+        sharedCodexBinary = await resolveCoordinatorCodexBinary(newAgentSpawnCtx);
+      } catch (err) {
+        return { ok: false, exitCode: 1, stdout: "", stderr: String(err) };
+      }
+    }
   }
 
   // Antigravity CLI (`agy`) spawn-path preconditions (SPEC-ANTIGRAVITY-CLI.md
@@ -7352,7 +7514,7 @@ async function spawnAgent(
   let agyIbBinaryPath: string | null = null;
   let agyVersion = "";
   if (agentCli === "agy") {
-    // agy coordinators are not implemented yet (mirrors the codex D9 stub) — a
+    // agy coordinators are not implemented — a
     // per-repo coordinator reaches newAgent directly with coordinatorMode=true,
     // so refuse here before any side-effect rather than build a broken half-agy
     // coordinator.
@@ -7361,7 +7523,7 @@ async function spawnAgent(
         ok: false,
         exitCode: 1,
         stdout: "",
-        stderr: "agy coordinators not yet implemented; use claude:<model>",
+        stderr: "agy coordinators not yet implemented; use claude:<model>, codex:<model>, or lmstudio:<model-id>",
       };
     }
     const { resolveIbBinaryPath } = await import("./codex-spawn");
@@ -7504,7 +7666,9 @@ async function spawnAgent(
 
   // 8. Generate agent ID
   let id: string;
-  if (coordinatorMode) {
+  if (replacing) {
+    id = replacing.id;
+  } else if (coordinatorMode) {
     id = getCoordinatorAgentId(rootRepoPath);
     // Collision handling: if a non-coordinator agent already has that ID,
     // append a random 4-char hex suffix
@@ -7566,13 +7730,15 @@ async function spawnAgent(
   // 9. Uniqueness check
   const agentDir = join(agentsDir, id);
   const dirExists = await Bun.file(join(agentDir, "meta.json")).exists().catch(() => false);
-  if (dirExists) {
+  if (dirExists && !replacing) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Error: agent '${id}' already exists` };
   }
   // Check tmux session
-  const hasSessionResult = await newAgentSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]);
-  if (hasSessionResult.exitCode === 0) {
-    return { ok: false, exitCode: 1, stdout: "", stderr: `Error: agent '${id}' already exists` };
+  if (!replacing || replacing.meta.tmux_session !== tmuxSession) {
+    const hasSessionResult = await newAgentSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]);
+    if (hasSessionResult.exitCode === 0) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Error: agent '${id}' already exists` };
+    }
   }
   // Nickname collision: a new agent's id must not equal any existing agent's
   // nickname (symmetric with the nickname validator rejecting nickname == id).
@@ -7585,36 +7751,12 @@ async function spawnAgent(
       repos.map((r) => ({ path: r.path, name: repoDisplayName(r) })),
       false,
     );
-    const nickCollision = existingAgents.find((a) => a.meta.nickname === id);
+    const nickCollision = existingAgents.find((a) => a.meta.nickname === id &&
+      !(replacing && a.id === replacing.id && sameRepoPath(a.repoPath, replacing.repoPath)));
     if (nickCollision) {
       return { ok: false, exitCode: 1, stdout: "", stderr: `Error: agent name "${id}" collides with an existing agent nickname (${nickCollision.id})` };
     }
   }
-
-  // 10. Allocate lifecycle directories only after the queue identity is valid.
-  const queueDir = queueDirForKey(queueKey, id);
-  await mkdir(dirname(queueDir), { recursive: true });
-  try {
-    await mkdir(queueDir);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    return { ok: false, exitCode: 1, stdout: "", stderr: `Cannot spawn '${id}': queue directory already exists at ${queueDir}` };
-  }
-  // Only this spawn reserved the leaf. Release it on every refusal or thrown
-  // error until the verified tmux session takes ownership.
-  await using reservation = {
-    committed: false,
-    async [Symbol.asyncDispose]() {
-      if (this.committed) return;
-      try {
-        await rm(queueDir, { recursive: true, force: true });
-      } catch (err) {
-        cleanupWarnings.push(`Warning: could not remove reserved queue directory ${queueDir}: ${err}`);
-      }
-    },
-  };
-  await mkdir(archiveDir, { recursive: true });
-  await mkdir(agentDir, { recursive: true });
 
   // Prefer spawnedBy; fall back to --manager flag.
   // @-prefixed sentinels (e.g. @system, @<coordinator id>) and null repo_path are
@@ -7677,6 +7819,7 @@ async function spawnAgent(
     queue_key: queueKey,
     prompt,
     manager: manager || null,
+    ...(useWorktree && managerSharesRepoCheckout ? { shared_checkout_manager: manager } : {}),
     created: createdAt.toISOString(),
     created_epoch: Math.floor(createdAt.getTime() / 1000),
     worktree: useWorktree,
@@ -7716,6 +7859,83 @@ async function spawnAgent(
       agentTypeDef.toolsIgnoringPaths,
     ]);
   }
+  let preparedSandbox: PreparedSandbox | null = null;
+  let sharedCodexStartContent: string | undefined;
+  const repoCodexLaunchId = sharedCodexBinary ? crypto.randomUUID() : undefined;
+  if (sharedCodexBinary && repoCodexLaunchId && isCodexBackedCli(agentCli)) {
+    const proposalDir = await mkdtemp(join(tmpdir(), "ib-codex-coordinator-"));
+    try {
+      await Bun.write(join(proposalDir, "meta.json"), JSON.stringify(initialMetaJson));
+      await preflightCodexHooks(codexIbBinaryPath!, id, workPath, proposalDir);
+      const gitRoots = await resolveCodexGitRoots(newAgentSpawnCtx, workPath, !resolvedSandboxConfig.enabled);
+      if (!gitRoots.ok) throw new Error(gitRoots.error);
+      if (resolvedSandboxConfig.enabled) {
+        preparedSandbox = await prepareSandbox(newAgentSpawnCtx, resolvedSandboxConfig, resolvedPathsConfig,
+          agentDir, workPath, rootRepoPath, await metaCanSpawnChildren(initialMetaJson), agentCli, [], proposalDir);
+        preparedSandbox.profilePath = sandboxProfilePath(agentDir);
+        preparedSandbox.domainsPath = join(agentDir, "sandbox-domains.txt");
+        initialMetaJson.sandbox_proxy_port = preparedSandbox.proxyPort;
+      }
+      const { prepareCodexStartContent } = await import("./codex-spawn");
+      const prepared = prepareCodexStartContent({
+        agentId: id, ibBinaryPath: codexIbBinaryPath!, agentDir,
+        sharedCheckout: { path: workPath, codexBinary: sharedCodexBinary, launchId: repoCodexLaunchId },
+        codexModel: modelFlagValue, codexEffort: mapEffortForCodex(effort),
+        cli: agentCli,
+        contextWindow: agentCli === "lmstudio" ? await detectLmStudioContextWindow(modelFlagValue) : undefined,
+        absPromptFile: join(agentDir, "prompt.txt"), absMetaJson: join(agentDir, "meta.json"),
+        absExitScript: join(agentDir, "exit-check.sh"), absAgentLog: join(agentDir, "agent.log"),
+        absStderrLog: join(agentDir, "claude.stderr.log"), gitRoots: gitRoots.profileGitRoots,
+        pathGrants: codexPathGrants, sandboxEnabled: resolvedSandboxConfig.enabled,
+        sandboxScriptPreamble: preparedSandbox
+          ? sandboxProxyScriptPreamble({ agentDir, port: preparedSandbox.proxyPort, agentId: id, repoLaunchId: repoCodexLaunchId }) + sandboxDenialScriptPreamble(agentDir)
+          : undefined,
+        sandboxExecPrefix: preparedSandbox ? sandboxDenialExecPrefix(sandboxExecShellPrefix(preparedSandbox.profilePath,
+          preparedSandbox.parameterValues, preparedSandbox.sandboxExecPath)) : undefined,
+      });
+      const { preflightCoordinatorCodexConfig } = await import("./codex-config");
+      await preflightCoordinatorCodexConfig(sharedCodexBinary, workPath, prepared.args, newAgentSpawnCtx.runner);
+      sharedCodexStartContent = prepared.content;
+      initialMetaJson.repo_codex_startup = { launchId: repoCodexLaunchId, phase: "starting" };
+    } catch (error) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${error instanceof Error ? error.message : String(error)}` };
+    } finally {
+      removeSandboxProfile(proposalDir);
+      await rm(proposalDir, { recursive: true, force: true });
+    }
+  }
+
+  // Reset keeps the live record and its children until the replacement has
+  // passed model selection, the dispatcher checks, and sandbox compilation.
+  if (replacing) {
+    const result = await nukeAgent(replacing);
+    if (!result.ok) return { ...result, stderr: `Reset failed during teardown: ${result.stderr || result.stdout}` };
+    if (result.stderr) cleanupWarnings.push(result.stderr);
+  }
+
+  const queueDir = queueDirForKey(queueKey, id);
+  await mkdir(dirname(queueDir), { recursive: true });
+  try {
+    await mkdir(queueDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    return { ok: false, exitCode: 1, stdout: "", stderr: `Cannot spawn '${id}': queue directory already exists at ${queueDir}` };
+  }
+  // Only this spawn reserved the leaf. Release it on every refusal or thrown
+  // error until a verified session or stopped repo launch record takes ownership.
+  await using reservation = {
+    committed: false,
+    async [Symbol.asyncDispose]() {
+      if (this.committed) return;
+      try {
+        await rm(queueDir, { recursive: true, force: true });
+      } catch (err) {
+        cleanupWarnings.push(`Warning: could not remove reserved queue directory ${queueDir}: ${err}`);
+      }
+    },
+  };
+  await mkdir(archiveDir, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
   await timed("new-agent", "meta-write", () => writeMetaJsonAtomic(agentDir, initialMetaJson));
 
   // 11. Create git worktree if requested
@@ -7787,12 +8007,12 @@ async function spawnAgent(
     }
   }
 
-  const baseRefForLog = manager ? `agent/${manager}` : "HEAD";
+  const baseRef = manager && !managerSharesRepoCheckout ? `agent/${manager}` : "HEAD";
   await logSpawn(
     agentDir,
     spawnerAgentDir,
     id,
-    `start id=${id} repo=${rootRepoPath} worktree=${useWorktree} coordinator=${coordinatorMode} worker=${isLeafAgent} manager=${manager || "null"} baseRef=${useWorktree ? baseRefForLog : "n/a"}`,
+    `start id=${id} repo=${rootRepoPath} worktree=${useWorktree} coordinator=${coordinatorMode} worker=${isLeafAgent} manager=${manager || "null"} baseRef=${useWorktree ? baseRef : "n/a"}`,
   );
   if (useWorktree) {
     // Self-healing: discard stale worktree metadata pointing at paths that no longer exist.
@@ -7851,7 +8071,6 @@ async function spawnAgent(
       await logSpawn(agentDir, spawnerAgentDir, id, `self-heal: removed residual repo dir ${repoPath}`);
     }
 
-    const baseRef = manager ? `agent/${manager}` : "HEAD";
     // Bracket-log the slow worktree-add. On large repos this can take 60-90s,
     // and if the spawn process crashes or hangs, the LAST log line is what
     // tells us where it died. The "completes" line below logs after.
@@ -7882,10 +8101,6 @@ async function spawnAgent(
       // text comes from the codex SessionStart hook, as for claude; nothing
       // is written into the worktree: codex reads the repo's own AGENTS.md
       // natively.
-      // Coordinator+codex was rejected up-front in the codex precondition
-      // block above (SPEC §D9 stub) — both the system coordinator (handled
-      // in coordinator.ts) and the per-repo coordinator (handled here in
-      // newAgent) refuse codex models before any side-effects.
       const { appendCodexGitignoreEntry } = await import("./codex-spawn");
       try {
         const giResult = await appendCodexGitignoreEntry(workPath);
@@ -8121,7 +8336,7 @@ async function spawnAgent(
       const settingsContent = await buildAgentSettings(rootRepoPath, managerOrWorker, id, configAllow, configDeny);
       await Bun.write(join(agentDir, "repo", ".claude", "settings.local.json"), settingsContent);
     }
-  } else if (coordinatorMode) {
+  } else if (coordinatorMode && agentCli === "claude") {
     // Per-repo coordinator: write settings (permissions + hooks) into the
     // coordinator's own agent dir, NOT the repo's .claude/settings.local.json.
     // Writing into the repo would pollute every non-coordinator Claude session
@@ -8173,8 +8388,17 @@ async function spawnAgent(
   // resolved policy enables it. Enabled-mode setup remains fail-closed; an
   // error never falls back to a bare launch. Explicit disabled mode skips this
   // entire path while retaining the CLI hook boundary.
-  let preparedSandbox: PreparedSandbox | null = null;
-  if (resolvedSandboxConfig.enabled) {
+  if (preparedSandbox) {
+    try {
+      mkdirSync(dirname(preparedSandbox.profilePath), { recursive: true, mode: 0o700 });
+      writeFileSync(preparedSandbox.profilePath, preparedSandbox.profile, { mode: 0o600 });
+      const domains = preparedSandbox.config.domains;
+      await Bun.write(preparedSandbox.domainsPath, domains.length ? `${domains.join("\n")}\n` : "");
+    } catch (err) {
+      await cleanupOnFailure();
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Error installing coordinator sandbox: ${String(err)}` };
+    }
+  } else if (resolvedSandboxConfig.enabled) {
     try {
       // Resolve spawn capability from the frozen meta (per-agent override, then
       // the type). A spawner gets REPOAGENTS + PARENTCLAUDE writable and keeps
@@ -8242,7 +8466,7 @@ async function spawnAgent(
     if (createPRs && hasGh && hasRemote) {
       completionInstructions = `\nWhen completing: after merging all sub-agents, create a pull request with \`gh pr create --title "<title>" --body "<description>"\`.`;
     }
-  } else if (!useWorktree) {
+  } else if (!useWorktree && !sharedCodexBinary) {
     completionInstructions = `You are running as agent ${id} in the main repository (no worktree).
 When your task is complete:
 1. Commit any changes you made (git add && git commit)
@@ -8384,7 +8608,9 @@ echo ""
   const setupAttempt = crypto.randomUUID();
   const startHooks = worktreeHookPreamble(worktreeHooks, rootRepoPath, workPath, preparedSandbox, setupAttempt);
   let startContent: string;
-  if (isCodexBackedCli(agentCli)) {
+  if (sharedCodexStartContent) {
+    startContent = sharedCodexStartContent;
+  } else if (isCodexBackedCli(agentCli)) {
     // Codex spawn branch — the builder owns Codex's native approval/sandbox
     // arguments in both kernel modes. Sandbox disablement removes only our
     // Seatbelt wrapper; Codex keeps its own sandbox through the itsybitsy
@@ -8553,7 +8779,7 @@ fi
 ${qStartExitScript}
 `;
   }
-  await Bun.write(startScript, startContent);
+  await Bun.write(startScript, repoCodexLaunchId ? bindRepoCodexLaunchScript(startContent, repoCodexLaunchId) : startContent);
   await chmod(startScript, 0o755);
 
   // 16. Init agent.log (already done via logAgent above)
@@ -8581,15 +8807,21 @@ ${qStartExitScript}
   const setupLogStart = worktreeHooks.length ? Bun.file(join(agentDir, "agent.log")).size : 0;
   const tmuxResult = await timed("new-agent", "tmux-spawn", () =>
     newAgentSpawnCtx.run([
-      "tmux", "new-session", "-d", ...(worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
-      "-x", String(newTmuxWidth), "-s", tmuxSession, "-c", workPath, shellQuote(absStartScript),
+      "tmux", "new-session", "-d",
+      ...(repoCodexLaunchId ? ["-P", "-F", REPO_CODEX_PANE_FORMAT] : worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
+      "-x", String(newTmuxWidth), "-s", tmuxSession, "-c", workPath,
+      ...(repoCodexLaunchId ? repoCodexLaunchCommand(absStartScript, repoCodexLaunchId) : [shellQuote(absStartScript)]),
     ])
   );
   await logSpawn(agentDir, spawnerAgentDir, id, `tmux new-session -s ${tmuxSession} -x ${newTmuxWidth} → exit=${tmuxResult.exitCode}${tmuxResult.exitCode !== 0 && tmuxResult.stderr ? ` stderr="${tmuxResult.stderr.trim()}"` : ""}`);
   if (tmuxResult.exitCode !== 0) {
     const err = tmuxResult.stderr.trim();
     await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: could not create tmux session '${tmuxSession}'${err ? `: ${err}` : ""}`);
-    await cleanupOnFailure();
+    if (repoCodexLaunchId) {
+      reservation.committed = await stopUnverifiedRepoCodexPane(newAgentSpawnCtx, undefined, agentDir, repoCodexLaunchId);
+    } else {
+      await cleanupOnFailure();
+    }
     const suffix = err ? `: ${err}` : "";
     return { ok: false, exitCode: 1, stdout: "", stderr: `Error: could not create tmux session '${tmuxSession}'${suffix}` };
   }
@@ -8614,28 +8846,40 @@ ${qStartExitScript}
   // straight to sh -c. agentDir is constrained by isValidShellPath so
   // shellQuote's single-quote wrapping is safe inside tmux's double quotes.
   const paneDiedHook = `run-shell "echo '[tmux pane-died] session=#{session_name} pane_dead_status=#{pane_dead_status} pane_dead_signal=#{pane_dead_signal}' >> ${shellQuote(join(agentDir, "agent.log"))}"`;
-  await logSpawn(agentDir, spawnerAgentDir, id, `tmux has-session verify starting: -t ${tmuxSession}`);
-  const [, , , , verifyResult] = await Promise.all([
-    newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "history-limit", "50000"]),
-    newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "remain-on-exit", "on"]),
-    // window-size manual prevents tmux from auto-resizing the window to the
-    // latest attached client's terminal size. The dashboard sizes the session
-    // to the saved pane width; the default ("latest") would silently shrink
-    // it back when other clients attach/detach.
-    newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "window-size", "manual"]),
-    newAgentSpawnCtx.run(["tmux", "set-hook", "-t", tmuxSessionTarget(tmuxSession), "pane-died", paneDiedHook]),
-    // 18. Verify tmux session created
-    newAgentSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]),
-  ]);
-  await logSpawn(agentDir, spawnerAgentDir, id, `tmux has-session verify → exit=${verifyResult.exitCode}`);
-  if (verifyResult.exitCode !== 0) {
-    const err = verifyResult.stderr.trim();
-    await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: tmux session '${tmuxSession}' failed to start${err ? `: ${err}` : ""}`);
-    await cleanupOnFailure();
-    const suffix = err ? `: ${err}` : "";
-    return { ok: false, exitCode: 1, stdout: "", stderr: `Error: tmux session '${tmuxSession}' failed to start${suffix}` };
-  }
 
+  if (repoCodexLaunchId) {
+    const launch = parseRepoCodexPane(tmuxResult.stdout, tmuxSession, repoCodexLaunchId);
+    try {
+      if (!launch) throw new Error("Could not identify the repo Codex coordinator pane");
+      await configureRepoCodexPane(newAgentSpawnCtx.runner, launch, agentDir, paneDiedHook);
+      await startRepoCodexConversation(newAgentSpawnCtx.runner, launch, agentDir, promptPrefix);
+    } catch (error) {
+      // Keep a failed, still-owned record for reset. Cleanup by path or
+      // session name could remove a replacement installed during startup.
+      reservation.committed = await stopUnverifiedRepoCodexPane(newAgentSpawnCtx, launch, agentDir, repoCodexLaunchId);
+      const message = error instanceof Error ? error.message : String(error);
+      if (reservation.committed) await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: ${message}`);
+      return { ok: false, exitCode: 1, stdout: "", stderr: message };
+    }
+  } else {
+    await logSpawn(agentDir, spawnerAgentDir, id, `tmux has-session verify starting: -t ${tmuxSession}`);
+    const [, , , , verifyResult] = await Promise.all([
+      newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "history-limit", "50000"]),
+      newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "remain-on-exit", "on"]),
+      // The dashboard sizes the session to the saved pane width.
+      newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "window-size", "manual"]),
+      newAgentSpawnCtx.run(["tmux", "set-hook", "-t", tmuxSessionTarget(tmuxSession), "pane-died", paneDiedHook]),
+      newAgentSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]),
+    ]);
+    await logSpawn(agentDir, spawnerAgentDir, id, `tmux has-session verify → exit=${verifyResult.exitCode}`);
+    if (verifyResult.exitCode !== 0) {
+      const err = verifyResult.stderr.trim();
+      await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: tmux session '${tmuxSession}' failed to start${err ? `: ${err}` : ""}`);
+      await cleanupOnFailure();
+      const suffix = err ? `: ${err}` : "";
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Error: tmux session '${tmuxSession}' failed to start${suffix}` };
+    }
+  }
   reservation.committed = true;
   await logSpawn(agentDir, spawnerAgentDir, id, `spawn OK: agent ${id} running (tmux=${tmuxSession} workPath=${workPath})`);
 
@@ -8644,7 +8888,7 @@ ${qStartExitScript}
 
   // 20. Auto-accept workspace trust — in background
   // Run async without awaiting — fire and forget
-  autoAcceptWorkspaceTrustForNewAgent(tmuxSession).catch(() => {});
+  if (!repoCodexLaunchId) autoAcceptWorkspaceTrustForNewAgent(tmuxSession).catch(() => {});
 
   // 21. Auto-spawn per-agent watchdog
   await timed("new-agent", "watchdog-spawn", async () => {
@@ -8855,7 +9099,7 @@ function gitDiffCmd(worktreePath: string, opts: DiffStatusOptions | undefined, .
   return ["git", "-C", worktreePath, "diff", ...(opts?.builtinDiff ? BUILTIN_DIFF_OPTIONS : []), ...args];
 }
 
-/** Compare the agent's committed branch tip with its merge base with the manager branch or main. */
+/** Compare the agent's committed branch tip with its merge base with its review base. */
 export async function diffAgent(agent: Agent, opts?: DiffStatusOptions & { stat?: boolean }): Promise<IbCommandResult> {
   const run = opts?.run ?? runDiffStatusGit;
   const worktreePath = runtimeNames.agentWorktree(agent.repoPath, agent.id);
@@ -8863,12 +9107,13 @@ export async function diffAgent(agent: Agent, opts?: DiffStatusOptions & { stat?
     return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' has no worktree` };
   }
 
-  const parentBranch = agent.meta.manager ? `refs/heads/agent/${agent.meta.manager}` : "refs/heads/main";
+  const base = await agentReviewBase(agent, run, true);
+  if ("error" in base) return { ok: false, exitCode: 1, stdout: "", stderr: base.error };
   const agentBranch = `refs/heads/agent/${agent.id}`;
 
-  const mergeBase = await run(["git", "-C", worktreePath, "merge-base", parentBranch, agentBranch]);
+  const mergeBase = await run(["git", "-C", worktreePath, "merge-base", base.ref, agentBranch]);
   if (mergeBase.exitCode !== 0) {
-    return { ok: false, exitCode: 1, stdout: "", stderr: `Failed to find merge-base between ${parentBranch} and ${agentBranch}: ${mergeBase.stderr}` };
+    return { ok: false, exitCode: 1, stdout: "", stderr: `Failed to find merge-base between ${base.label} and ${agentBranch}: ${mergeBase.stderr}` };
   }
 
   const diffCmd = opts?.stat
@@ -8926,7 +9171,7 @@ export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promi
   }
 
   const agentBranch = `agent/${agent.id}`;
-  const parentBranch = agent.meta.manager ? `agent/${agent.meta.manager}` : "main";
+  const base = await agentReviewBase(agent, run);
   const parts: string[] = [];
 
   // Header
@@ -8936,19 +9181,19 @@ export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promi
   parts.push("");
 
   // Get merge-base
-  const mb = await run(["git", "-C", worktreePath, "merge-base", parentBranch, agentBranch]);
-  if (mb.exitCode === 0 && mb.stdout) {
+  const mb = "ref" in base ? await run(["git", "-C", worktreePath, "merge-base", base.ref, agentBranch]) : null;
+  if (mb?.exitCode === 0 && mb.stdout && "label" in base) {
     // Commits
     const log = await run(["git", "-C", worktreePath, "log", "--oneline", `${mb.stdout}..${agentBranch}`]);
     const commitLines = log.stdout ? log.stdout.split("\n") : [];
     const commitCount = commitLines.length;
     if (commitCount > 0) {
-      parts.push(`═══ Commits (${commitCount}) vs ${parentBranch} ═══`);
+      parts.push(`═══ Commits (${commitCount}) vs ${base.label} ═══`);
       const formatted = await run(["git", "-C", worktreePath, "log", "--format=  %h %s", `${mb.stdout}..${agentBranch}`]);
       if (formatted.stdout) parts.push(formatted.stdout);
       parts.push("");
     } else {
-      parts.push(`═══ No commits vs ${parentBranch} ═══`);
+      parts.push(`═══ No commits vs ${base.label} ═══`);
       parts.push("");
     }
   }
@@ -8963,7 +9208,7 @@ export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promi
   }
 
   // File change summary
-  if (mb.exitCode === 0 && mb.stdout) {
+  if (mb?.exitCode === 0 && mb.stdout) {
     const stat = await run(gitDiffCmd(worktreePath, opts, "--stat", `${mb.stdout}..${agentBranch}`));
     if (stat.stdout) {
       const statLines = stat.stdout.split("\n");

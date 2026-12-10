@@ -16,7 +16,7 @@ import { readdir, realpath, stat } from "fs/promises";
 import { logAgent } from "../agent-lifecycle";
 import { isSandboxedProcess } from "../sandbox-detect";
 import { writeAgentState, type Agent } from "../agents";
-import { isValidAgentId, isValidPeerSenderIdSegment } from "../validation";
+import { isValidAgentId, isValidPeerSenderIdSegment, shellQuote } from "../validation";
 import { allowListDenialReason, checkGitDirectoryFlags, formatDenialLog, resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./shared";
 import { AGY_WORKTREE_FILES } from "../agy-worktree-files";
 import { heredocBodyRanges } from "./shell-metachar";
@@ -337,6 +337,10 @@ export function systemProtectedWritePaths(itsybitsyHome: string): ProtectedWrite
     file("config.json"),
     file("repos.json"),
     file("layout.json"),
+    file("coordinator-codex-launch.json"),
+    file("coordinator-codex-session.json"),
+    file("coordinator-command-clear.json"),
+    file(".coordinator-conversation.lock"),
     dir("sealed"),
     dir("peer-outbox"),
     ...transferStagingGuards(),
@@ -739,6 +743,33 @@ function tokenizeBashPaths(command: string, skipLeadingContinuations = false): s
   if (quote !== null) return null;
   if (token) tokens.push(token);
   return tokens;
+}
+
+const GIT_BUILTIN_PRETTY_FORMATS = new Set(["oneline", "short", "medium", "full", "fuller", "reference", "email", "mboxrd", "raw"]);
+
+/** Run Codex coordinator Git reads without the operator's pager, fsmonitor,
+ * external diff, textconv, signature verifier, or optional index updates. Literal args prevent
+ * shell expansion from manufacturing a Git option after validation. */
+export function repoCoordinatorGitRead(command: string): string | null {
+  const words = tokenizeBashPaths(command);
+  if (!words || words.length < 2 || words.some((word, index) => index > 1 &&
+      !/^(?:[\w@./:+%=^~-]|'[^']*'|"(?:[^"\\$`]|\\["\\$`])*"|\\[^\r\n])+$/u.test(word))) return null;
+  const subcommand = words[1]!;
+  const args = words.slice(2).map((word) => splitShellWord(word).join(""));
+  for (const arg of args) {
+    if (arg === "--") break;
+    const [flag] = arg.split("=", 1);
+    if (!flag?.startsWith("--")) continue;
+    if (["--output", "--ext-diff", "--textconv", "--show-signature"].some(option => option.startsWith(flag))) return null;
+    if (arg.includes("=") && ["--format", "--pretty"].some(option => option.startsWith(flag))) {
+      const format = arg.slice(flag.length + 1);
+      const inline = /^(?:t?format:)|%/.test(format);
+      if (/%[+\- ]?G/.test(format) || (!inline && !GIT_BUILTIN_PRETTY_FORMATS.has(format))) return null;
+    }
+  }
+  const diffFlags = subcommand === "status" || subcommand === "ls-files" ? "" : " --no-ext-diff --no-textconv";
+  const historyConfig = subcommand === "log" || subcommand === "show" ? " -c log.showSignature=false -c format.pretty=medium" : "";
+  return `GIT_OPTIONAL_LOCKS=0 git --no-pager -c core.fsmonitor=false${historyConfig} ${subcommand}${diffFlags}${args.length ? " " + args.map(shellQuote).join(" ") : ""}`;
 }
 
 /**
@@ -1377,10 +1408,43 @@ function tokenizeIbOperands(command: string): string[] | null {
   return tokenizeBashPaths(maskHeredocBodies(command), true);
 }
 
+/** Read the verb exactly as a literal shell word, excluding heredoc bodies. */
+export function literalIbVerb(command: string): string | undefined {
+  const words = tokenizeIbOperands(command.replace(/\\\r?\n/g, ""));
+  return literalWord(words?.[1] ?? "");
+}
+
 /** Accept only literal shell words in positions used to authorize an action. */
 function literalWord(raw: string): string | undefined {
   if (!/^(?:[\w@./:+%-]|\\[^\r\n]|'[^']*'|"(?:[^"\\$`]|\\["\\$`])*")+$/.test(raw)) return undefined;
   return splitShellWord(raw).join("");
+}
+
+export function checkSystemFileOperand(path: string, cwd: string, ctx: PathCheckContext, tool: "Read" | "Write" = "Read"): HookDecision | null {
+  if (tool === "Read") {
+    const target = canonicalizeAccessPath(ctx.access, resolve(cwd, path));
+    for (const privateFile of ["config.json", "peer/secret.key"]) {
+      if (target === canonicalizeAccessPath(ctx.access, join(ctx.worktreePath, privateFile))) {
+        return { decision: "deny", reason: "The system coordinator cannot read configuration or identity credentials." };
+      }
+    }
+  }
+  const result = checkFilePath(path, cwd, tool, ctx);
+  return result.decision === "deny" ? result : null;
+}
+
+/** A system Codex attachment is an explicit file read, including relative paths. */
+export function checkSystemTelegramFilePath(command: string, ctx: PathCheckContext): HookDecision | null {
+  const words = tokenizeIbOperands(command.replace(/\\\r?\n/g, ""));
+  if (!words || literalWord(words[1] ?? "") !== "tgsendfile") return null;
+  for (const raw of words.slice(2)) {
+    const relativeToHome = raw.startsWith("~/") ? literalWord(raw.slice(2)) : undefined;
+    const path = relativeToHome === undefined ? literalWord(raw) : join(userHome(), relativeToHome);
+    if (path === "--photo" || path === "--document") continue;
+    if (!path) return { decision: "deny", reason: "ib tgsendfile requires a literal file path" };
+    return checkSystemFileOperand(path, ctx.worktreePath, ctx);
+  }
+  return null;
 }
 
 function parseManagerOperand(words: string[]): { subcommand: string; targetId: string } | null {
@@ -1473,6 +1537,8 @@ const IB_EXPORT_LOGS_COMMANDS = new Set(["export-logs"]);
  * not even @system, may run it.
  */
 const IB_PEER_COMMANDS = new Set(["peer"]);
+const IB_NUKE_COMMANDS = new Set(["nuke"]);
+const IB_CONFIG_COMMANDS = new Set(["config"]);
 
 /**
  * `ib notes` shows and changes a registered repo's notes (SPEC §9.3). Every
@@ -1666,7 +1732,7 @@ export async function checkIbCommandAccess(
   // early-return below so even the system coordinator is blocked. It matches
   // `ib nuke <id>`, `ib nuke --force`, and the bare `ib nuke` (nuke-all) form.
   // Agents tear down agents through `ib retire` instead.
-  if (/(?:^|[;&|]\s*)ib\s+nuke(?:\s|$)/.test(normalizedCommand)) {
+  if (containsIbSubcommandInvocation(normalizedCommand, IB_NUKE_COMMANDS)) {
     return {
       decision: "deny",
       reason: "Access denied: 'ib nuke' is a user-only command — ask the user to nuke, or use 'ib retire' to tear down an agent",
@@ -1714,6 +1780,9 @@ export async function checkIbCommandAccess(
   // internal lifecycle entry points above through its Bash tool. Legitimate
   // launch helpers call those commands directly and never enter PreToolUse.
   const system = callingAgentId === SYSTEM_AGENT_ID;
+  if (system && containsIbSubcommandInvocation(normalizedCommand, IB_CONFIG_COMMANDS)) {
+    return { decision: "deny", reason: "Access denied: ib config is for the user. Ask the user to inspect or change configuration" };
+  }
 
   // Outbound Telegram belongs to @system alone: it is the only agent that
   // receives Telegram messages, so it is the only one that replies. Every

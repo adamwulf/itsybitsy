@@ -104,6 +104,7 @@ export class InfoPanelComponent implements Component {
    */
   remoteProbe: AgentProbe | null = null;
   isSystemCoordinatorSelected = false;
+  systemCoordinatorModel?: string;
   /**
    * Team mode (§17.3c): when set, the render branch shows team metadata. The
    * dashboard's selection-sync sets this on a team-anchor selection and clears
@@ -160,8 +161,9 @@ export class InfoPanelComponent implements Component {
       return this.renderTeamInfo(width);
     }
     if (this.isSystemCoordinatorSelected) {
-      // System coordinator uses full-width mode; info panel renders empty/minimal
-      return padLines([truncateToWidth(`${DIM}System Coordinator${RESET}`, width, "")], this.displayHeight);
+      const lines = ["System Coordinator"];
+      if (this.systemCoordinatorModel) lines.push(this.systemCoordinatorModel);
+      return padLines(lines.map(line => truncateToWidth(`${DIM}${line}${RESET}`, width, "")), this.displayHeight);
     }
     if (this.selectedRepoHeader) {
       return this.renderRepoInfo(width);

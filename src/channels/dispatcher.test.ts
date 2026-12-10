@@ -30,7 +30,7 @@ import {
   resetStateDir as resetLastMsgStateDir,
   readLastMessage,
 } from "./last-message-cache";
-import type { SendToCoordinatorFn } from "./dispatcher";
+import type { DispatcherOptions, SendToCoordinatorFn } from "./dispatcher";
 import {
   TelegramClient,
   fetchCtx as clientFetchCtx,
@@ -129,7 +129,7 @@ function makeMockFetch(): MockFetch {
  *  unless `nextOk` is set to false. */
 interface SendSpy {
   fn: SendToCoordinatorFn;
-  calls: Array<{ message: string; opts?: { fromAgent?: string; cwd?: string; raw?: boolean } }>;
+  calls: Array<{ message: string; opts: Parameters<typeof sendCtx.fn>[1] }>;
   setNext: (ok: boolean) => void;
   setQueue: (results: boolean[]) => void;
 }
@@ -1126,17 +1126,15 @@ describe("TelegramDispatcher", () => {
   });
 
   /** Build a dispatcher pre-wired with a TelegramClient and our mock fetch. */
-  function makeDispatcher(opts: Partial<{
-    allowedChatIds: string[];
-    allowedUserIds: string[];
-    chatId: string;
-  }> = {}): TelegramDispatcher {
+  function makeDispatcher(opts: Partial<Omit<DispatcherOptions, "client">> = {}): TelegramDispatcher {
     const client = new TelegramClient({ token: "TEST_TOKEN" });
     return new TelegramDispatcher({
       client,
-      allowedChatIds: opts.allowedChatIds ?? ["100"],
-      allowedUserIds: opts.allowedUserIds ?? [],
-      chatId: opts.chatId ?? "100",
+      allowedChatIds: ["100"],
+      allowedUserIds: [],
+      chatId: "100",
+      getCoordinatorCommandContext: async () => ({ cli: "claude", commandTarget: `claude:${"a".repeat(64)}` }),
+      ...opts,
     });
   }
 
@@ -1176,7 +1174,7 @@ describe("TelegramDispatcher", () => {
     expect(call.message.startsWith("<channel")).toBe(true);
   });
 
-  describe("weekly-limit acknowledgement", () => {
+  describe("coordinator-specific replies", () => {
     function setUsage(weeklyPct: number | null, weeklyReset: string | null = "2d 3h") {
       claudeUsageCtx.set(async () => ({
         data: { weeklyPct, weeklyReset, sessionPct: 0, sessionReset: null },
@@ -1190,8 +1188,8 @@ describe("TelegramDispatcher", () => {
         : []);
     }
 
-    async function process(updates: TelegramUpdate[]) {
-      const d = makeDispatcher();
+    async function process(updates: TelegramUpdate[], opts?: Partial<Omit<DispatcherOptions, "client">>) {
+      const d = makeDispatcher(opts);
       // Exercise the batch synchronously so negative assertions do not race
       // the long-poll loop. All network calls here are automatic replies.
       mock.enqueueResponse({ ok: true, result: { message_id: 99 } });
@@ -1230,6 +1228,44 @@ describe("TelegramDispatcher", () => {
       expect(send.calls).toHaveLength(2);
     });
 
+    test.each(["codex", "lmstudio"] as const)("delivers inbound text and skips Claude usage for %s", async cli => {
+      setUsage(100);
+      await process([update(1, { chat: { id: 100 }, text: "hello" })], { getCoordinatorCli: async () => cli });
+      expect(replies()).toEqual([]);
+      expect(send.calls).toHaveLength(1);
+      expect(send.calls[0]!.message).toContain("hello");
+    });
+
+    test.each(["codex", "lmstudio"] as const)("uses the active %s session for Telegram slash commands", async cli => {
+      const commandTarget = `codex:${"b".repeat(64)}`;
+      const d = makeDispatcher({ getCoordinatorCommandContext: async () => ({ cli, commandTarget, output: "›\n\nmodel high · Context 48% left\n" }) });
+      let resets = 0;
+      restartCoordinatorCtx.set(async () => { resets++; return true; });
+      const commands = ["/context", "/clear", "/compact", "/compact focus on hooks"];
+      for (const [i, text] of commands.entries()) {
+        mock.enqueueResponse({ ok: true, result: { message_id: 99 + i } });
+        await (d as any).processBatch([update(i + 1, { chat: { id: 100 }, text })]);
+      }
+      expect(resets).toBe(0);
+      const opts = { fromAgent: TELEGRAM_SENTINEL, raw: true, systemCommandTarget: commandTarget };
+      expect(send.calls).toEqual([{ message: "/clear", opts }, { message: "/compact", opts }]);
+      expect(replies()).toEqual([
+        "Coordinator context remaining: 48%.",
+        "Context clear queued for the current coordinator session.",
+        "Compaction queued for the current coordinator session.",
+        "Use /compact on its own with this coordinator.",
+      ]);
+    });
+
+    test("does not guess a backend for slash commands during coordinator startup", async () => {
+      mock.enqueueResponse({ ok: true, result: { message_id: 99 } });
+      await process([update(1, { chat: { id: 100 }, text: "/compact focus on hooks" })], {
+        getCoordinatorCommandContext: async () => null,
+      });
+      expect(send.calls).toEqual([]);
+      expect(replies()).toEqual(["The coordinator is starting or unavailable. Try again when it is ready."]);
+    });
+
     for (const pct of [99, 0, null]) {
       test(`does not notify for weekly usage ${pct}`, async () => {
         setUsage(pct);
@@ -1266,7 +1302,7 @@ describe("TelegramDispatcher", () => {
         } else {
           expect(send.calls[0]!.message).toBe(command);
           if (command === "/clear") {
-            expect(replies()).toEqual(["Coordinator context is cleared."]);
+            expect(replies()).toEqual(["Context clear queued for the current coordinator session."]);
           } else {
             expect(replies()).toHaveLength(1);
             expect(replies()[0]).toContain("weekly usage limit");
@@ -2224,7 +2260,7 @@ describe("TelegramDispatcher", () => {
       (_, i) => mock.allUrls()[i]!.includes("/sendMessage"),
     );
     const body = JSON.parse(sendMessageInit?.body as string);
-    expect(body.text).toBe("Coordinator context is cleared.");
+    expect(body.text).toBe("Context clear queued for the current coordinator session.");
     expect(body.chat_id).toBe("100");
   });
 

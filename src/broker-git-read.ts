@@ -43,6 +43,7 @@ function optionalGitFile(path: string, limit: number): Promise<string | undefine
 async function resolveGitDirectories(repo: string, worktree: string, gitPointer: string, registered: readonly string[]) {
   const pointer = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(gitPointer)?.[1];
   let common = join(repo, ".git");
+  let repoGitDir = common;
   if ((await lstat(common)).isFile()) {
     // A linked registered parent can only borrow Git storage from another
     // physical registered checkout, and the admin record must point back.
@@ -56,6 +57,7 @@ async function resolveGitDirectories(repo: string, worktree: string, gitPointer:
       throw new Error("Registered parent Gitfile does not have a verified common directory in a registered checkout");
     }
     common = parentCommon;
+    repoGitDir = parentAdmin;
   }
   const gitDir = pointer && resolve(worktree, pointer);
   if (!gitDir || dirname(gitDir) !== join(common, "worktrees")) throw new Error("Checkout has no verified Git worktree pointer");
@@ -64,7 +66,7 @@ async function resolveGitDirectories(repo: string, worktree: string, gitPointer:
   if (resolve(gitDir, backlink) !== join(worktree, ".git") || resolve(gitDir, commonLink) !== common) {
     throw new Error("Checkout Git worktree backlink or common directory does not match");
   }
-  return { gitDir, common };
+  return { gitDir, common, repoGitDir };
 }
 
 async function withGitReadScratch<T>(use: (scratch: string, lease: number) => Promise<T>): Promise<T> {
@@ -265,17 +267,23 @@ export async function brokerGitInspection(agent: Agent, request: GitInspection, 
     const operation = withPinnedDirectory(worktree, false, async (pinned, handle) => {
       lifetime.throwIfAborted();
       const { text } = await readBoundedRegularFile(join(pinned, ".git"), 4096);
-      const { common, gitDir } = await resolveGitDirectories(agent.repoPath, worktree, text, registered);
+      const { common, gitDir, repoGitDir } = await resolveGitDirectories(agent.repoPath, worktree, text, registered);
       if (await optionalGitFile(join(common, "objects", "info", "alternates"), 4096)) throw new Error("Alternate Git object storage is unavailable to the watchdog");
       if (agent.meta.manager && !isValidPeerSenderIdSegment(agent.meta.manager)) throw new Error("Invalid parent agent branch");
       const stableWorktree = process.platform === "darwin" ? pinned : `/proc/${process.pid}/fd/${handle.fd}`;
       const git = await operatorGit(registered);
+      const readsSharedHead = (cmd: string[]) => cmd.length === 6 && cmd[0] === "git" && cmd[1] === "-C" &&
+        cmd[2] === agent.repoPath && cmd[3] === "rev-parse" && cmd[4] === "--verify" && cmd[5] === "HEAD^{commit}";
+      const readSharedHead = (runner: BoundedGit) => safeGitRunner(runner, git, ["rev-parse", "--verify", "HEAD^{commit}"], {
+        ...inspectionGitEnv(repoGitDir, git), GIT_COMMON_DIR: common,
+      });
       if (request.op === "diff") {
         const env = { ...inspectionGitEnv(gitDir, git), GIT_COMMON_DIR: common, GIT_INDEX_FILE: "/dev/null" };
         return runBoundedGitRead({ maxBytes: MAX_GIT_BYTES, deadlineMs: GIT_DEADLINE_MS },
           (cmd, opts) => diffStatusSpawnCtx.runner(cmd, { ...opts, stdout: "pipe", stderr: "pipe", cwd: stableWorktree }), lifetime,
           () => new Error("Git inspection timed out"), runner => diffAgent(agent, {
             builtinDiff: true, stat: request.stat, run: cmd => {
+              if (readsSharedHead(cmd)) return readSharedHead(runner);
               const args = cmd.slice(3);
               if (args[0] === "diff") args.splice(1, 0, "--submodule=short");
               return safeGitRunner(runner, git, ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", ...args], env);
@@ -317,6 +325,7 @@ export async function brokerGitInspection(agent: Agent, request: GitInspection, 
                 ? ["status", "show-ref", "rev-parse", "rev-list", "merge-tree", "log"]
                 : ["merge-base", "diff", "log", "status"];
               const run: DiffStatusRunner = async cmd => {
+                if (readsSharedHead(cmd)) return readSharedHead(runner);
                 const permittedPath = cmd[2] === worktree || (request.op === "merge-check" && cmd[2] === agent.repoPath);
                 if (cmd[0] !== "git" || cmd[1] !== "-C" || !permittedPath || !verbs.includes(cmd[3]!)) {
                   throw new Error("Unsupported Git inspection operation");

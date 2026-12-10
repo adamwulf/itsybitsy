@@ -153,7 +153,7 @@ export interface ProbeLights {
 /**
  * The Git Status line's inputs (SPEC §11.4): whether the worktree has
  * uncommitted work, its short HEAD hash and the commits on HEAD since its
- * merge base with the parent branch. Each is null while unknown.
+ * merge base with the agent's review base. Each is null while unknown.
  */
 export interface GitStatusProbe {
   cleanliness: WorktreeCleanliness;
@@ -240,9 +240,4 @@ export async function probeProcessLights(agent: Agent, liveTmuxSessions: () => R
     }
   }
   return { cli, watchdog: watchdogLight(agent), tmux: tmuxLight(agent, liveTmuxSessions()) };
-}
-
-/** The branch an agent's commits are counted from: its manager's, else `main` (the `ib status` parent rule). */
-export function agentParentBranch(agent: Agent): string {
-  return agent.meta.manager ? `agent/${agent.meta.manager}` : "main";
 }

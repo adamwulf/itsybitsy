@@ -20,6 +20,8 @@
  */
 
 import type { GitStatusProbe } from "./agent-probe";
+import { agentReviewBase } from "./agent-review-base";
+import type { Agent } from "./agents";
 import { SpawnContext } from "./types";
 
 /** Injectable spawn context for the git status probe. */
@@ -75,6 +77,16 @@ export async function getCommitsSinceParent(cwd: string, parentBranch: string, r
   }
 }
 
+/** Count a worktree's commits against the same base used by `ib status`. */
+export async function getAgentCommitCount(agent: Agent, cwd: string, run: GitStatusRunner = runGitStatus): Promise<number | null> {
+  try {
+    const base = await agentReviewBase(agent, run);
+    return "ref" in base ? getCommitsSinceParent(cwd, base.ref, run) : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Probe `cwd` for uncommitted work. Never throws — a missing directory (an
  * archived agent whose worktree is gone), a non-git directory, or a failing
@@ -94,16 +106,16 @@ export async function checkWorktreeCleanliness(cwd: string, run: GitStatusRunner
 
 /**
  * The Git Status line of the worktree at `worktreePath` (SPEC §11.4): its
- * cleanliness, its short HEAD hash and its commits since `parentBranch`,
+ * cleanliness, its short HEAD hash and its commits since the agent's review base,
  * the three commands run at once through `run`. Never throws: each field a
  * command could not give is null.
  */
-export async function probeWorktreeGitStatus(worktreePath: string, parentBranch: string,
+export async function probeWorktreeGitStatus(worktreePath: string, agent: Agent,
   run: GitStatusRunner = runGitStatus): Promise<GitStatusProbe> {
   const [cleanliness, head, commits] = await Promise.all([
     checkWorktreeCleanliness(worktreePath, run),
     getWorktreeHead(worktreePath, run),
-    getCommitsSinceParent(worktreePath, parentBranch, run),
+    getAgentCommitCount(agent, worktreePath, run),
   ]);
   return { cleanliness, head, commits };
 }

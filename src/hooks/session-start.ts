@@ -4,7 +4,7 @@ import * as runtimeNames from "../runtime-names";
  */
 
 import { join, basename } from "path";
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, statSync } from "node:fs";
 import { AGENT_CWD_PATTERN, SYSTEM_AGENT_ID, systemCoordinatorHome } from "./shared";
 import { loadAgentType } from "../agent-types";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE, isCoordinatorType } from "../coordinator-type-names";
@@ -724,16 +724,13 @@ To wait, just emit \`WAITING\` and stop — don't \`sleep\`, run \`Monitor\`, or
  * no-op (no write, no throw). The file name and `{ session_id, captured_at }`
  * shape match a prior on-disk implementation and are reused verbatim.
  */
-function recordCoordinatorSessionId(data: Record<string, unknown>): void {
+async function recordCoordinatorSessionId(data: Record<string, unknown>): Promise<void> {
   try {
     const sessionId = data.session_id;
     if (typeof sessionId !== "string" || !isValidSessionId(sessionId)) return;
     const home = systemCoordinatorHome();
-    mkdirSync(home, { recursive: true });
-    writeFileSync(
-      join(home, "coordinator-session.json"),
-      JSON.stringify({ session_id: sessionId, captured_at: Date.now() }),
-    );
+    const { recordSystemClaudeSession } = await import("../coordinator");
+    await recordSystemClaudeSession(home, sessionId);
   } catch {
     /* swallow — recording the session id must never affect the hook */
   }
@@ -753,9 +750,9 @@ function recordCoordinatorSessionId(data: Record<string, unknown>): void {
  * `ib` is not the `./ib` that bounce.sh builds; either way, merged ib work is
  * not live.
  */
-function consumeBounceNote(source: unknown): string {
+function consumeBounceNote(source: unknown, home = systemCoordinatorHome()): string {
   if (source === "compact" || source === "clear") return "";
-  const path = join(systemCoordinatorHome(), "coordinator-bounce.json");
+  const path = join(home, "coordinator-bounce.json");
   let bouncedAt: unknown;
   try {
     bouncedAt = JSON.parse(readFileSync(path, "utf8")).bounced_at;
@@ -824,6 +821,20 @@ async function flagOversizedInstructions(ctx: SessionContext, agentDir: string, 
   }
 }
 
+export async function buildSystemSessionStartContext(source: unknown, home?: string): Promise<string> {
+  const systemCtx: SessionContext = {
+    role: "coordinator",
+    agentId: SYSTEM_AGENT_ID,
+    agentManager: "",
+    parentBranch: "",
+    branchName: "",
+    worktreePath: "",
+    rootRepoPath: "",
+    agentType: SYSTEM_COORDINATOR_TYPE,
+  };
+  return await generateInstructions(systemCtx) + consumeBounceNote(source, home);
+}
+
 export async function hookSessionStart(rawStdin?: string, agentIdArg?: string): Promise<void> {
   const raw = rawStdin ?? await new Response(Bun.stdin.stream()).text();
   let parsed: unknown;
@@ -855,22 +866,11 @@ export async function hookSessionStart(rawStdin?: string, agentIdArg?: string): 
     // Best-effort: record Claude's real session id so the coordinator resume
     // path can cross-check its transcript-scan choice. Must not change the
     // additionalContext output below (byte-identical) or the exit behavior.
-    recordCoordinatorSessionId(data);
-    const systemCtx: SessionContext = {
-      role: "coordinator",
-      agentId: SYSTEM_AGENT_ID,
-      agentManager: "",
-      parentBranch: "",
-      branchName: "",
-      worktreePath: "",
-      rootRepoPath: "",
-      agentType: SYSTEM_COORDINATOR_TYPE,
-    };
-    const instructions = await generateInstructions(systemCtx);
+    await recordCoordinatorSessionId(data);
     const output = {
       hookSpecificOutput: {
         hookEventName: "SessionStart",
-        additionalContext: instructions + consumeBounceNote(data.source),
+        additionalContext: await buildSystemSessionStartContext(data.source),
       },
     };
     process.stdout.write(JSON.stringify(output));

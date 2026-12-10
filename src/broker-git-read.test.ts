@@ -90,6 +90,34 @@ describe("watchdog Git inspection", () => {
     expect(await readdir(sealDir())).toEqual(["git-inspection.lock"]);
   });
 
+  test.each([false, true])("reviews a coordinator's worker from a non-main checkout (linked: %s)", async linked => {
+    const { caller, directory, repo, worktree, git } = await makeCheckout(linked);
+    if (!linked) git(repo, "switch", "-c", "topic/shared");
+    const branch = git(repo, "branch", "--show-current").trim();
+    await Bun.write(join(repo, "shared.txt"), "shared work\n");
+    git(repo, "add", "shared.txt");
+    git(repo, "commit", "-m", "shared commit");
+    git(worktree, "rebase", branch);
+    await Bun.write(join(agentDir(repo, "repo-coord"), "meta.json"),
+      JSON.stringify({ id: "repo-coord", worktree: false, claude_pid: "", agentType: "repo-coordinator" }));
+    const meta = Bun.file(join(directory, "meta.json"));
+    await Bun.write(meta, JSON.stringify({ ...await meta.json(), manager: "repo-coord" }));
+
+    await withFixtureWatchdog(caller, deps, async () => {
+      const run = (command: string) => cli.run([command, "@other/alias"], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
+      const diff = await run("diff");
+      expect(diff).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+      expect(diff.stdout).toContain("+changed line");
+      expect(diff.stdout).not.toContain("shared.txt");
+      const status = await run("status");
+      expect(status).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+      expect(status.stdout).toContain("Commits (1) vs shared checkout HEAD");
+      const check = await run("merge-check");
+      expect(check).toMatchObject({ exitCode: 0, stderr: "", violations: [] });
+      expect(check.stdout).toContain("Merge check passed: 1 commit(s)");
+    });
+  });
+
   test("a forged Git pointer cannot select another checkout", async () => {
     const { caller, worktree } = await makeCheckout();
     await Bun.write(join(worktree, ".git"), `gitdir: ${join(caller.repoPath, ".git", "worktrees", caller.id)}\n`);

@@ -5,11 +5,10 @@ import * as runtimeNames from "../runtime-names";
 
 import { join } from "path";
 import { newAgent } from "../ib-commands";
-import { checkGitDirectoryFlags, resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./shared";
+import { coordinatorShellDenial, resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./shared";
 import { loadAgentType, metaCanSpawnChildren } from "../agent-types";
 import { SYSTEM_COORDINATOR_TYPE, isCoordinatorType } from "../coordinator-type-names";
 import { parseModel } from "../agent-cli";
-import { findShellMetachar } from "./shell-metachar";
 import { isValidAgentId } from "../validation";
 import { resolveBoundHookAgent } from "./agent-context";
 import { isBusyWaitBashCommand, waitHintFor } from "./wait-hint";
@@ -120,53 +119,18 @@ async function checkCoordinatorBashRestrictions(
   // no --output, no -C/--git-dir/--work-tree).
   if (!(await isCoordinatorCaller(resolved))) return null;
 
-  const command = (input.tool_input.command as string) ?? "";
-
-  // Block shell metacharacters (quote- and heredoc-aware).
-  const hit = findShellMetachar(command);
-  if (hit) {
-    return {
-      action: "intercept",
-      output: {
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          permissionDecision: "deny",
-          permissionDecisionReason: `Coordinator Bash commands cannot contain shell metacharacters outside quotes (found: ${hit}). Put literal text inside single quotes ('…'), double quotes (\"…\"), or a quoted-delimiter heredoc (<<'EOF' … EOF).`,
-        },
+  const reason = coordinatorShellDenial((input.tool_input.command as string) ?? "");
+  if (!reason) return null;
+  return {
+    action: "intercept",
+    output: {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason: reason,
       },
-    };
-  }
-
-  // Block --output in git commands (can write files without shell metacharacters)
-  if (/^git\s/.test(command) && command.includes("--output")) {
-    return {
-      action: "intercept",
-      output: {
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          permissionDecision: "deny",
-          permissionDecisionReason: "Coordinator git commands cannot use --output flag (file write bypass)",
-        },
-      },
-    };
-  }
-
-  // Block directory-changing flags in git commands (bypasses path isolation)
-  const blockedFlag = checkGitDirectoryFlags(command);
-  if (blockedFlag) {
-    return {
-      action: "intercept",
-      output: {
-        hookSpecificOutput: {
-          hookEventName: "PreToolUse",
-          permissionDecision: "deny",
-          permissionDecisionReason: `The ${blockedFlag} flag is not allowed with git. Run git commands from your working directory instead.`,
-        },
-      },
-    };
-  }
-
-  return null;
+    },
+  };
 }
 
 /**

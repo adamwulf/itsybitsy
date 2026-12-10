@@ -21,7 +21,8 @@ import { repoDisplayName } from "./registry";
 import type { RepoEntry } from "./registry";
 import { checkRepoHealth, checkGlobalHealth } from "./health-check";
 import type { RepoHealthReport, RepoHealthWarning } from "./health-check";
-import { pollSystemCoordinator, IB_COORDINATOR_SESSION } from "./coordinator";
+import { getActiveSystemCoordinatorModel, pollSystemCoordinator, IB_COORDINATOR_SESSION } from "./coordinator";
+import { isCodexBackedCli, metadataCliOrClaude } from "./agent-cli";
 import { spawnCtx as tmuxSpawnCtx } from "./tmux-poller";
 import { InjectionContext } from "./types";
 import { tmuxSessionTarget } from "./validation";
@@ -369,7 +370,7 @@ export class AgentWatcher {
    *  pollSystemCoordinator() also drives the continuous permission-prompt
    *  auto-accept and edge-triggered pane-condition logging off its single
    *  capture — see src/coordinator.ts. */
-  private async getCoordinatorInfo(): Promise<{ state: string; age: string } | undefined> {
+  private async getCoordinatorInfo(): Promise<{ state: string; age: string; model?: string } | undefined> {
     try {
       const state = await pollSystemCoordinator();
       if (state === "stopped") {
@@ -377,12 +378,14 @@ export class AgentWatcher {
         this.coordinatorSessionEpoch = null;
         return { state, age: "" };
       }
+      const model = await getActiveSystemCoordinatorModel();
+      const info = isCodexBackedCli(metadataCliOrClaude(model)) ? { state, model } : { state };
 
       // Use the cached session_created epoch when available — it's immutable
       // for the lifetime of the tmux session, so a single display-message
       // call covers every refresh until the session is replaced.
       if (this.coordinatorSessionEpoch !== null) {
-        return { state, age: computeAge(this.coordinatorSessionEpoch) };
+        return { ...info, age: computeAge(this.coordinatorSessionEpoch) };
       }
 
       const proc = tmuxSpawnCtx.runner(
@@ -391,12 +394,12 @@ export class AgentWatcher {
       );
       const output = (await new Response(proc.stdout).text()).trim();
       const exitCode = await proc.exited;
-      if (exitCode !== 0 || !output) return { state, age: "" };
+      if (exitCode !== 0 || !output) return { ...info, age: "" };
 
       const epoch = parseInt(output, 10);
-      if (isNaN(epoch)) return { state, age: "" };
+      if (isNaN(epoch)) return { ...info, age: "" };
       this.coordinatorSessionEpoch = epoch;
-      return { state, age: computeAge(epoch) };
+      return { ...info, age: computeAge(epoch) };
     } catch {
       return undefined;
     }

@@ -11,7 +11,7 @@ import type { Subprocess } from "bun";
 import { chmod, mkdir, mkdtemp, rm, symlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { agentParentBranch, agentProcessLights, pathsProjection, type AgentProbe, type GitStatusProbe } from "../agent-probe";
+import { agentProcessLights, pathsProjection, type AgentProbe, type GitStatusProbe } from "../agent-probe";
 import {
   agentWorktreePath, isPidAliveCtx, isPidAliveSinceCtx, isPidAliveSinceUncached, parseDenials, processStartCommand, processStartEpochSecondsCtx, readAgentFileWindow,
   readAgentLog, readCachedProcessStart, resetProcessStartEpochSecondsCache, statAgentFileSize, writeCachedProcessStart,
@@ -702,7 +702,7 @@ describe("agent-probe over real git repos", () => {
       for (const [agent, git] of cases) {
         expect(await requestAgentProbe(side.a, "app", agent.id)).toEqual({ lights: NO_LIGHTS, git, paths: NO_PATHS });
         // What the local info panel's probe gives for the same agent.
-        expect(await probeWorktreeGitStatus(agentWorktreePath(agent), agentParentBranch(agent), cmd => runCmd(realGit, cmd))).toEqual(git);
+        expect(await probeWorktreeGitStatus(agentWorktreePath(agent), agent, cmd => runCmd(realGit, cmd))).toEqual(git);
       }
     } finally { await side.close(); }
   });

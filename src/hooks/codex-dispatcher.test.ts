@@ -1,12 +1,40 @@
 import { test, expect, describe } from "bun:test";
 import { runCodexDispatcher } from "./codex-dispatcher";
 
+test.each(["pre-tool-use", "user-prompt-submit"] as const)("coordinator %s exits 2 when its denial cannot be written", async (event) => {
+  const result = await runCodexDispatcher(event, "@system", {
+    deps: {
+      invokeHandler: async () => { throw new Error("policy unavailable"); },
+      write: () => { throw new Error("stdout unavailable"); },
+    },
+  });
+  expect(result).toEqual({ exitCode: 2, wrote: "" });
+});
+
 function captureWrite(): { writes: string[]; write: (chunk: string) => boolean } {
   const writes: string[] = [];
   return { writes, write: (chunk: string) => { writes.push(chunk); return true; } };
 }
 
 describe("runCodexDispatcher — HIGH 1 fail-open contract", () => {
+  test("routes the exact @system sentinel and denies if its handler cannot load", async () => {
+    const result = await runCodexDispatcher("pre-tool-use", "@system", {
+      deps: {
+        write: () => {},
+        invokeHandler: async (event, id) => {
+          expect(event).toBe("pre-tool-use");
+          expect(id).toBe("@system");
+          throw new Error("system policy unavailable");
+        },
+      },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(JSON.parse(result.wrote).hookSpecificOutput).toMatchObject({
+      permissionDecision: "deny",
+      permissionDecisionReason: expect.stringContaining("system policy unavailable"),
+    });
+  });
+
   test("missing agent-id: pre-tool-use emits valid PreToolUse deny + exit 0", async () => {
     const { writes, write } = captureWrite();
     const res = await runCodexDispatcher("pre-tool-use", undefined, { deps: { write } });

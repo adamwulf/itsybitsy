@@ -311,6 +311,7 @@ export async function checkSystemCoordinatorAutoprompt(
   state: string,
   opts: {
     coordinatorHome: string;
+    context?: { sessionId?: string; remainingPct: number | null } | null;
     send: (message: string, meta?: AutopromptDeliveryMeta) => Promise<{ ok: boolean; stderr?: string }>;
   },
 ): Promise<number | null> {
@@ -319,7 +320,7 @@ export async function checkSystemCoordinatorAutoprompt(
   const config = await autopromptConfigResolverCtx.fn(SYSTEM_COORDINATOR_TYPE, true);
   if (!config) return null;
 
-  const record = await readClaudeContextRecord(opts.coordinatorHome);
+  const record = opts.context === undefined ? await readClaudeContextRecord(opts.coordinatorHome) : opts.context;
   if (!record) return null;
 
   return await withCoordinatorAutopromptLock(opts.coordinatorHome, async () => {

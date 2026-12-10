@@ -115,12 +115,54 @@ Read grants stay read-only; write grants permit read and write. Equal-path write
 
 **Translation limits:** unbounded basename-anywhere allow globs (such as `**/name`) are rejected unless redundant. Snapshot read globs that would override a lower-priority live write subtree are rejected: expansion cannot keep future matches read-only. Overlapping file-only snapshots resolve using the shared path precedence. Snapshot scans skip symlinks and fail on scan errors or a frozen scan prefix whose canonical location changed. Exact output keys containing literal glob metacharacters and deny patterns whose semantics cannot be preserved are rejected. Deny globs containing `?` are rejected because native byte matching differs from the shared UTF-16 matcher on Unicode filenames; `?` in allow-glob snapshots remains supported. Other safely representable deny globs stay patterns, so future denied matches stay denied. Existing inline-TOML conventions reject quotes, backslashes and control characters in output paths; spawn cleans up on rendering failure, while resume refuses without replacing the existing script. These restrictions apply only to native forwarding with the itsybitsy kernel sandbox disabled.
 
-**Current worktree support restriction:** Codex and Fugu require a real agent
-worktree because their `.codex/` gitignore entry, inline-hook prechecks, and
-launch setup depend on it. Creation rejects
-`--no-worktree` before side effects. Resume and rehire reject any non-Claude
-`worktree: false` metadata before regenerating files or touching shared state.
-No partial no-worktree setup is supported.
+**Ordinary agent worktree restriction:** Codex and Fugu worktree agents need the
+checkout for their `.codex/` gitignore entry, dispatcher prechecks, and launch
+setup. Ordinary agent creation rejects `--no-worktree`. The repo coordinator
+has its own shared-checkout launch for Codex and LM Studio.
+
+**Codex coordinator hook admission.** Both coordinator roles register the
+generated handlers in the session-flags layer. Each launch enables and trusts
+the exact declaration under its synthetic `/<session-flags>/config.toml`
+handler key. Codex applies user and session-flags state per handler, with the
+session-flags values taking precedence.[^1] Hook discovery loads declarations from
+each eligible layer independently, including trusted project `.codex` files,
+the user config and `hooks.json`, managed sources, and enabled plugins. Global
+trust bypass admits unrelated enabled handlers and still respects saved
+`enabled=false`. Managed-only requirements exclude session-flags hooks, and
+managed or built-in handlers ignore ordinary per-hook enablement.[^2]
+
+Coordinators disable plugin discovery and the inherited `notify` command in
+their session flags, scope project trust to their working directory, and run
+with `--no-daemon` so resume uses this launch's configuration.[^3] A bounded local
+app-server probe reads requirements, effective configuration and `hooks/list`
+before launch. It starts no thread or turn. Admission requires the exact
+synchronous generated `PreToolUse` and the other three generated hooks. It
+refuses unexpected enabled hooks, disabled hooks that would trigger Codex's
+startup trust review, incompatible managed requirements, and incomplete
+inventories.[^4] The app-server filters out built-in plugin handlers
+from the inventory, so plugin discovery must be disabled.[^5] Both processes use
+the same `HOME` and `CODEX_HOME`; no trust settings are written to the user's
+configuration. Explicit `codex:` launches select the built-in OpenAI provider
+and official auth-dependent endpoint on start and resume.[^6][^7] LM Studio keeps its
+loopback provider. The coordinator still uses the environment's network proxy
+policy.
+
+Admission checks the configuration available at launch. Codex independently
+loads configuration for the interactive session, so changes to local or
+managed inputs can occur between those loads. The shell guard converts a
+dispatcher failure that returns to the shell into a blocking exit code.
+Codex can still proceed if its own hook runner times out or cannot execute the
+hook.[^8] A fail-closed runtime guarantee requires an authorization check at
+Codex's tool dispatch boundary, before shell, native, or MCP tool side effects.
+
+[^1]: [Codex 0.165.0, `hook_states_from_stack`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/config_rules.rs)
+[^2]: [Codex 0.165.0, `discover_handlers` and `hook_enabled`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/engine/discovery.rs)
+[^3]: [Codex 0.165.0, CLI app-server target selection](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/cli/src/main.rs)
+[^4]: [Codex 0.165.0, `review_is_needed` and its disabled-hook test](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/tui/src/startup_hooks_review.rs)
+[^5]: [Codex 0.165.0, `hooks_list_response` and `hooks_to_info`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/app-server/src/request_processors/catalog_processor.rs)
+[^6]: [Codex 0.165.0, configuration and model provider selection](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/core/src/config/mod.rs)
+[^7]: [Codex 0.165.0, `ModelProviderInfo::to_api_provider` official URL defaults](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/model-provider-info/src/lib.rs)
+[^8]: [Codex 0.165.0, PreToolUse `parse_completed`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/events/pre_tool_use.rs)
 
 **Current instructions addendum (2026-09-23, revised 2026-09-24):** itsybitsy
 no longer writes a per-agent `<worktree>/AGENTS.md` and no longer copies any
@@ -224,7 +266,7 @@ Authoritative reference: `SETTINGS-HOOKS-RESEARCH.md` (every claim evidence-tagg
 - **`Task` interception is irrelevant** — codex has no `Task` tool. The equivalent is the `SubagentStart` event (documented but not yet battle-tested per issues #14754/#18888). [research §C] ⇒ `intercept-task` is a no-op on codex; gate sub-agent spawning via `SubagentStart` if/when needed.
 - **No system-prompt CLI flag** (no `--append-system-prompt`). [research §C] ~~⇒ Use the worktree `AGENTS.md` instead.~~ **Superseded (2026-09-24):** the SessionStart hook's `hookSpecificOutput.additionalContext` adds the role text as a developer message next to the repo's `AGENTS.md`, the same mechanism Claude uses (see the instructions addendum at the top).
 - **`-a never` is "never PROMPT", not "deny everything by default."** Without our PreToolUse hook a command would be ALLOWED (subject to sandbox); with the hook returning deny-by-default, denied commands return to the model rather than escalating to a human. The hook is what makes D4 true.
-- **Hash-pinned hook trust.** Codex hashes every hook command; any edit invalidates trust and the hook is **silently skipped** until re-trusted. [research §B4] ⇒ itsybitsy MUST pass `--dangerously-bypass-hook-trust` on every spawn (our hook source is first-party and vetted). Without it, regenerating the hook silently disables it — a permission-bypass disaster.
+- **Hash-pinned hook trust.** Codex hashes the normalized declaration and skips an untrusted handler. Ordinary worktree launches use `--dangerously-bypass-hook-trust`. Coordinator launches use the scoped handler trust and inventory check described above.
 - **No hot-reload.** Codex config + hooks require a fresh session to pick up edits (Claude reloads `permissions`/`hooks` live). [research §C] ⇒ Mutations require respawn.
 - **Permission model is 2D.** Codex: `-a {untrusted|on-request|never} × -s {read-only|workspace-write|danger-full-access}`. Claude: 1D `--permission-mode`. [research §C] The original pre-kernel mapping was `-a never -s workspace-write`. The current contract keeps `-a never` in both modes, uses `-s danger-full-access` only inside our wrapper, and replaces `-s workspace-write` with the `itsybitsy_agent` permission profile (`:workspace` plus the Git admin dir) when the itsybitsy kernel is disabled.
 - **No `.local`-style override file and no on-disk per-worktree config is used.** Hooks are registered via inline `-c` at launch time (Phase 2 spike Q2); no per-worktree config.toml is written by itsybitsy. `<worktree>/.codex/hooks/` is added to `.gitignore` to cover any incidental files (e.g. hook logs).

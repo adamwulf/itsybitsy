@@ -17,9 +17,10 @@ import {
   resetSystemCoordinatorHasSessionFn,
   messageBodyReader,
 } from "./index";
-import { setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
+import { systemCoordinatorDeliveryTargetCtx, drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
+import { enqueueOutbox, readOutbox } from "./outbox";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
-import { IB_COORDINATOR_SESSION } from "./coordinator";
+import { coordinatorSpawnCtx, getSystemClaudeCommandTarget, IB_COORDINATOR_SESSION, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, recordSystemClaudeSession, sendBoundSystemClaudeInput } from "./coordinator";
 import { buildAgentTree, collectManagedAgents, type Agent } from "./agents";
 import type { RepoEntry } from "./registry";
 import type { RecordedCliAction } from "./test-cli-driver";
@@ -49,8 +50,8 @@ test("restart @system reports the local launch and prints a registration warning
     // fails the registration write after the launcher has returned.
     await Bun.write(tmux, [
       "#!/bin/sh", 'if [ "$1" = "-S" ]; then shift 2; fi', 'if [ "$1" = "-u" ]; then shift; fi', 'case "$1" in',
-      'new-session) printf "%s\\t%s\\n" "%4" "/fixture/socket" ;;',
-      'capture-pane) echo "Claude Code v1.0.0" ;;',
+      'new-session) printf "%s\\t%s\\t%s\\n" "%4" "/fixture/socket" "100" ;;',
+      'if-shell) case "$*" in *capture-pane*) echo "Claude Code v1.0.0" ;; esac ;;',
       'display-message) echo claude ;;',
       'set-option) case "$*" in *@ib-system-coordinator-command*) echo "record write failed" >&2; exit 1 ;; esac ;;',
       'esac',
@@ -62,7 +63,7 @@ test("restart @system reports the local launch and prints a registration warning
     const result = await runIsolatedCli(["restart", "@system"], {
       home, env: { PATH: home }, allowedProcesses: [[tmux], ["tmux"], ["git"]],
     });
-    expect(result.exitCode).toBe(0);
+    expect(result.exitCode, result.stderr).toBe(0);
     expect(result.stdout).toContain("System coordinator restart scheduled (fresh session)");
     expect(result.stderr).toContain("Remote coordinator capture disabled: record write failed");
   } finally {
@@ -743,6 +744,38 @@ describe("CLI arg parsing", () => {
     expect((onlyAction(result).args[0] as Agent).id).toBe(target.id);
   });
 
+  test("system ancestry cannot use the CLI teardown or configuration commands", async () => {
+    await addTarget();
+    const cwd = join(cli.home, ".itsybitsy");
+    const ancestry = { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true };
+    const teardown = await runCli(["nuke", "agent-x"], { cwd, ancestry, actions: { nukeAgent: "record" } });
+    expect(teardown.exitCode).toBe(1);
+    expect(teardown.stderr).toContain("'@system' cannot run 'ib nuke'");
+    expect(teardown.actions).toEqual([]);
+    const config = await runCli(["config", "get", "channels.telegram.bot_token"], { cwd, ancestry });
+    expect(config.exitCode).toBe(1);
+    expect(config.stderr).toContain("ib config is for the user");
+  });
+
+  test("the Codex system CLI checks path operands and preserves human access", async () => {
+    await addTarget();
+    const cwd = join(cli.home, ".itsybitsy");
+    const ancestry = { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true };
+    await Bun.write(join(cwd, "coordinator-codex-launch.json"), "{}");
+    for (const command of [
+      ["send", "agent-x", "--file", "config.json"],
+      ["tgsendfile", "config.json"],
+      ["new-agent", "--prompt-file", "config.json"],
+    ]) {
+      const result = await runCli(command, { cwd, ancestry });
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("cannot read configuration or identity credentials");
+      expect(result.actions).toEqual([]);
+    }
+    const human = await runCli(["nuke", "agent-x"], { cwd, actions: { nukeAgent: "record" } });
+    expect((onlyAction(human).args[0] as Agent).id).toBe("agent-x");
+  });
+
   test("new-agent without prompt reaches newAgent, which requires one", async () => {
     await cli.addRepo("only-repo");
     const { stderr, exitCode } = await runCli(["new-agent"], { actions: { newAgent: "real" } });
@@ -1272,6 +1305,26 @@ describe("CLI arg parsing", () => {
     expect(metaA.sandbox_proxy_pid).toBeUndefined();
     expect(metaB.sandbox_proxy_pid).toBe(43211);
     expect(metaB.sandbox_proxy_port).toBe(43212);
+  });
+
+  test("repo Codex PID writers refuse a stale launch or a respawned wrapper", async () => {
+    const { agentDirB, cwdB } = await makeDuplicatePidFixture(false);
+    const metaPath = join(agentDirB, "meta.json");
+    const launchId = crypto.randomUUID();
+    await Bun.write(metaPath, JSON.stringify({
+      ...await Bun.file(metaPath).json(), agentType: "repo-coordinator", repo_codex_startup: { launchId, phase: "starting" },
+    }));
+    const write = (verb: string, pid: string, panePid: string, id = launchId) => runCli(
+      [verb, "agent-duplicate-pid", pid, ...(verb === "write-proxy-pid" ? ["43212"] : [])],
+      { cwd: cwdB, env: { IB_REPO_CODEX_PANE_PID: panePid, IB_REPO_CODEX_LAUNCH_ID: id } },
+    );
+    expect((await write("write-proxy-pid", "43211", "5555")).exitCode).toBe(0);
+    expect((await write("write-pid", "43210", "5555")).exitCode).toBe(0);
+    expect((await write("write-proxy-pid", "43213", "5555", crypto.randomUUID())).exitCode).toBe(1);
+    expect((await write("write-pid", "43214", "5556")).exitCode).toBe(1);
+    expect(await Bun.file(metaPath).json()).toMatchObject({
+      claude_pid: "43210", sandbox_proxy_pid: 43211, repo_codex_startup: { launchId, panePid: "5555" },
+    });
   });
 
   test("PID writers reject duplicate IDs when cwd is not either registered launch path", async () => {
@@ -1827,6 +1880,7 @@ describe("sendToSystemCoordinator", () => {
     // @system (it would if cwd === coordinatorHome).
     const { setCoordinatorHome } = await import("./coordinator");
     setCoordinatorHome(join(tempDir, "coord-home"));
+    systemCoordinatorDeliveryTargetCtx.set(async () => "claude");
     setSendSpawnRunner((cmd: string[]) => {
       spawnCalls.push(cmd);
       return makeSpawnResult();
@@ -1837,6 +1891,7 @@ describe("sendToSystemCoordinator", () => {
     resetSendSpawnRunner();
     resetUserConfigPath();
     resetSystemCoordinatorHasSessionFn();
+    systemCoordinatorDeliveryTargetCtx.reset();
     const { resetCoordinatorHome } = await import("./coordinator");
     resetCoordinatorHome();
     await rm(tempDir, { recursive: true, force: true });
@@ -1865,6 +1920,153 @@ describe("sendToSystemCoordinator", () => {
     await sendToSystemCoordinator("hi", { cwd: tempDir });
 
     expect(queriedSession).toBe(IB_COORDINATOR_SESSION);
+  });
+
+  test("queues messages while the composer is busy and rechecks before sending the next one", async () => {
+    setSystemCoordinatorHasSessionFn(async () => true);
+    systemCoordinatorDeliveryTargetCtx.set(async () => null);
+    const coordinatorHome = join(tempDir, "coord-home");
+    const telegramOptions = { cwd: tempDir, raw: true, fromAgent: "@telegram" };
+
+    expect((await sendToSystemCoordinator("first Telegram message", telegramOptions)).ok).toBe(true);
+    expect((await sendToSystemCoordinator("second Telegram message", telegramOptions)).ok).toBe(true);
+    expect(spawnCalls).toEqual([]);
+
+    const agent = buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION, tempDir);
+    let readinessChecks = 0;
+    systemCoordinatorDeliveryTargetCtx.set(async () => ++readinessChecks > 1 ? null : "claude");
+    await drainOutbox(agent, coordinatorHome, { recheckQueue: true });
+
+    const sentText = () => spawnCalls.filter(cmd => cmd.includes("-l")).map(cmd => cmd.at(-1));
+    expect(sentText()).toEqual(["first Telegram message"]);
+    expect((await readOutbox(coordinatorHome)).map(record => record.message)).toEqual(["second Telegram message"]);
+
+    systemCoordinatorDeliveryTargetCtx.set(async () => "claude");
+    await drainOutbox(agent, coordinatorHome, { recheckQueue: true });
+    expect(sentText()).toEqual(["first Telegram message", "second Telegram message"]);
+    expect(await readOutbox(coordinatorHome)).toEqual([]);
+  });
+
+  test("drops Telegram clear after a Claude-to-Claude replacement", async () => {
+    const home = join(tempDir, "coord-home");
+    await mkdir(join(home, "peer"), { recursive: true });
+    const register = async (paneId: string, panePid: number) => {
+      await Bun.write(join(home, "peer", "coordinator-tmux.json"), JSON.stringify({
+        executable: "/fixture/tmux", socket: "/fixture/socket", paneId, panePid,
+      }));
+      await Bun.write(join(home, "coordinator-session.json"), JSON.stringify({ session_id: crypto.randomUUID() }));
+    };
+    const tmuxCalls: string[][] = [];
+    coordinatorSpawnCtx.set(cmd => {
+      tmuxCalls.push(cmd);
+      return makeSpawnResult(0, cmd.at(-1)?.endsWith("ib-conversation-set") ? "ib-conversation-set\n" : "Claude Code v2.1\n");
+    });
+    try {
+      await register("%4", 201);
+      const original = await getSystemClaudeCommandTarget();
+      expect(original).toMatch(/^claude:[a-f0-9]{64}$/);
+      await enqueueOutbox(home, { message: "/clear", fromAgent: "@telegram", raw: true, systemCommandTarget: original! });
+      await register("%5", 202);
+      expect(await getSystemClaudeCommandTarget()).not.toBe(original);
+      const agent = buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION, tempDir);
+      expect((await drainOutbox(agent, home)).ok).toBe(true);
+      expect(tmuxCalls.some(cmd => cmd.includes("load-buffer"))).toBe(false);
+      expect(spawnCalls).toEqual([]);
+      expect(await readOutbox(home)).toEqual([]);
+    } finally {
+      coordinatorSpawnCtx.reset();
+    }
+  });
+
+  test("protects a Claude draft and recovers if a submitted clear does not rotate", async () => {
+    const home = join(tempDir, "coord-home");
+    await mkdir(join(home, "peer"), { recursive: true });
+    await Bun.write(join(home, "peer", "coordinator-tmux.json"), JSON.stringify({
+      executable: "/fixture/tmux", socket: "/fixture/socket", paneId: "%4", panePid: 201,
+    }));
+    await Bun.write(join(home, "coordinator-session.json"), JSON.stringify({ session_id: crypto.randomUUID() }));
+    let draft = "Unsent human draft";
+    let pasted = 0;
+    coordinatorSpawnCtx.set(cmd => {
+      const body = cmd.at(-1)!;
+      if (body.endsWith("ib-conversation-set")) return makeSpawnResult(0, "ib-conversation-set\n");
+      if (body.includes("capture-pane")) return makeSpawnResult(0, `────────────────────\n❯ ${draft}\n────────────────────\n`);
+      if (cmd.includes("load-buffer")) return {
+        ...makeSpawnResult(0, "[-dprS] [-b buffer-name]\n"),
+        stdin: { write: () => {}, end: () => {} },
+      };
+      if (body.startsWith("paste-buffer")) {
+        expect(cmd[8]).toContain("@ib-system-conversation");
+        pasted++;
+        return makeSpawnResult(0, "ib-input-sent\n");
+      }
+      return makeSpawnResult();
+    });
+    try {
+      const target = (await getSystemClaudeCommandTarget())!;
+      expect(await sendBoundSystemClaudeInput(target, "/clear")).not.toBeNull();
+      expect(pasted).toBe(0);
+      draft = "";
+      expect(await sendBoundSystemClaudeInput(target, "/clear")).toBeNull();
+      expect(pasted).toBe(1);
+      recordClearedSystemCommandTarget(target);
+      expect(isClearedSystemCommandTarget(target)).toBe(true);
+      expect(isClearedSystemCommandTarget(target, Date.now() + 16_000)).toBe(false);
+    } finally {
+      coordinatorSpawnCtx.reset();
+    }
+  });
+
+  test("recovers Claude slash commands after a one-shot SessionStart publication failure", async () => {
+    const home = join(tempDir, "coord-home");
+    const paneId = "%4";
+    const socket = "/fixture/socket";
+    await mkdir(join(home, "peer"), { recursive: true });
+    await Bun.write(join(home, "peer", "coordinator-tmux.json"), JSON.stringify({
+      executable: "/fixture/tmux", socket, paneId, panePid: 201,
+    }));
+    const originalTmux = process.env.TMUX;
+    const originalPane = process.env.TMUX_PANE;
+    process.env.TMUX = `${socket},81,0`;
+    process.env.TMUX_PANE = paneId;
+    let paneConversation = "";
+    let failPublish = false;
+    coordinatorSpawnCtx.set(cmd => {
+      const body = cmd.at(-1)!;
+      if (body.includes("capture-pane")) return makeSpawnResult(0, "Claude Code v2.1\n");
+      const publish = /@ib-system-conversation (\S+) ; display-message/.exec(body);
+      if (!publish) throw new Error(`Unexpected tmux command: ${body}`);
+      if (failPublish) {
+        failPublish = false;
+        return makeSpawnResult(1);
+      }
+      const target = publish[1]!;
+      const generation = target.split(":", 1)[0]!;
+      expect(cmd[8]).toContain(`#{<:#{@ib-system-conversation},${generation}}`);
+      if (paneConversation !== target && paneConversation >= generation) return makeSpawnResult();
+      paneConversation = target;
+      return makeSpawnResult(0, "ib-conversation-set\n");
+    });
+    try {
+      await recordSystemClaudeSession(home, crypto.randomUUID());
+      const original = (await getSystemClaudeCommandTarget())!;
+      expect(paneConversation).toEndWith(original);
+      failPublish = true;
+      await recordSystemClaudeSession(home, crypto.randomUUID());
+      expect(failPublish).toBe(false);
+      expect(paneConversation).toEndWith(original);
+      expect(await sendBoundSystemClaudeInput(original, "/clear")).not.toBeNull();
+      const recovered = (await getSystemClaudeCommandTarget())!;
+      expect(recovered).toMatch(/^claude:[a-f0-9]{64}$/);
+      expect(recovered).not.toBe(original);
+      expect(paneConversation).toEndWith(recovered);
+    } finally {
+      coordinatorSpawnCtx.reset();
+      if (originalTmux === undefined) delete process.env.TMUX;
+      else process.env.TMUX = originalTmux;
+      if (originalPane === undefined) delete process.env.TMUX_PANE;
+      else process.env.TMUX_PANE = originalPane;
+    }
   });
 
   test("invokes sendMessage with synthetic Agent (tmux_session = IB_COORDINATOR_SESSION) when running", async () => {

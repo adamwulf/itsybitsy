@@ -52,6 +52,7 @@ import {
   acquireSystemCoordinator,
   takeCoordinatorPaneWarning,
   ensureSystemCoordinator,
+  captureSystemCoordinatorDisplay,
   releaseSystemCoordinator,
   sanitizeTmuxInput,
   isCoordinatorRestartCommand,
@@ -61,7 +62,6 @@ import type { Agent, FlatEntry, RemoteEntry, PendingQuestion } from "../agents";
 import { agentWorktreePath } from "../agents";
 import { captureAgentDiff } from "../peers/agent-diff";
 import { GIT_STATUS_PROBE_MS, probeWorktreeGitStatus, type WorktreeCleanliness } from "../git-status";
-import { agentParentBranch } from "../agent-probe";
 import { SplitPane } from "./split-pane";
 import { TypePickerKeyboard } from "./type-picker-keyboard";
 import { installTerminalCleanup } from "./terminal-cleanup";
@@ -205,6 +205,7 @@ export class TmuxPaneComponent implements Component {
   statusLines: string[] = [];
   /** When true, render output without requiring an agent (used for coordinator) */
   agentless = false;
+  agentlessModel?: string;
   /**
    * Called by resetForAgent(). The dashboard points it at the feeding poller's
    * redeliverNext(): the poller only delivers changed output, so after a reset
@@ -234,7 +235,7 @@ export class TmuxPaneComponent implements Component {
 
   /** The capture as the agent's CLI draws it, so the view slices the right input box. */
   private syncCli(): void {
-    this.captureView.cli = metadataCliOrClaude(this.agent?.meta.model);
+    this.captureView.cli = metadataCliOrClaude(this.agent?.meta.model ?? this.agentlessModel);
   }
 
   /**
@@ -1378,8 +1379,10 @@ export class DashboardComponent implements Component {
       },
     });
 
-    // System coordinator poller — continuously polls the ib-coordinator tmux session
+    // System Codex capture follows the authenticated launch pane even when
+    // someone selects a different pane in tmux.
     this.coordinatorPoller = new TmuxPoller({
+      capture: captureSystemCoordinatorDisplay,
       onOutput: (raw, _stripped) => {
         this.coordinatorPane.rawOutput = raw;
         this.coordinatorPane.hasPolled = true;
@@ -2951,9 +2954,10 @@ export class DashboardComponent implements Component {
       );
     }
     this.agentTree.setFlatList(flatList);
-    this.noteSystemCoordinatorState(
-      flatList.find((e): e is Extract<FlatEntry, { kind: "system-coordinator" }> => e.kind === "system-coordinator")?.state,
-    );
+    const coordinator = flatList.find(entry => entry.kind === "system-coordinator");
+    this.noteSystemCoordinatorState(coordinator?.state);
+    this.coordinatorPane.agentlessModel = coordinator?.model;
+    this.infoPanel.systemCoordinatorModel = coordinator?.model;
     // §17.1 (user-confirmed startup behavior): on the VERY FIRST populate with a
     // non-empty list, auto-select the first row — the old `ib watch` default.
     // One-time guard: after it fires, later refreshes preserve the user's
@@ -3348,11 +3352,7 @@ export class DashboardComponent implements Component {
 
     this.rightPane.updateContent();
     triggerAsyncLoadIfNeeded(this);
-    // Route tmux poller: system coordinator uses IB_COORDINATOR_SESSION
-    const tmuxSession = isCoordinator
-      ? IB_COORDINATOR_SESSION
-      : (selected?.meta.tmux_session ?? null);
-    this.tmuxPoller.setAgent(tmuxSession);
+    this.tmuxPoller.setAgent(isCoordinator ? null : (selected?.meta.tmux_session ?? null));
     // Selection (and the REPO-mode auto-switch above) may have changed which
     // coordinator pane is visible — pause/resume those pollers accordingly so
     // we don't spawn `tmux capture-pane` for off-screen panes.
@@ -3595,7 +3595,7 @@ export class DashboardComponent implements Component {
     let commitCount: number | null;
     try {
       // Same parent rule as `ib status` / `ib diff`.
-      ({ cleanliness, head, commits: commitCount } = await probeWorktreeGitStatus(agentWorktreePath(agent), agentParentBranch(agent)));
+      ({ cleanliness, head, commits: commitCount } = await probeWorktreeGitStatus(agentWorktreePath(agent), agent));
     } finally {
       this.gitStatusInFlight = false;
     }

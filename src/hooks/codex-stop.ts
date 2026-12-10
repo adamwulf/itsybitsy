@@ -27,7 +27,8 @@ import { join } from "path";
 import { isValidAgentId } from "../validation";
 import { writeAgentState, type MetaState } from "../agents";
 import { detectStateFromMessage } from "./agent-status";
-import { resolveAgentDir } from "./agent-context";
+import { resolveCodexHookLocation, resolveCodexPreflightLocation } from "./agent-context";
+import { repoCodexHookSession } from "../repo-codex-startup";
 
 /**
  * Codex Stop hook output contract (verified against developers.openai.com/codex/hooks#stop):
@@ -110,7 +111,14 @@ export async function hookCodexStop(agentId: string, deps?: CodexStopDeps): Prom
     } catch { /* malformed JSON — still proceed with the default-waiting write */ }
 
     const cwd = typeof data.cwd === "string" ? data.cwd : process.cwd();
-    const agentDir = await resolveAgentDir(agentId, cwd, deps?.agentDirOverride);
+    const { agentDir, shared } = await resolveCodexHookLocation(agentId, cwd, deps?.agentDirOverride);
+    if (shared && !deps?.skipMetaWrites) {
+      const startup = repoCodexHookSession(shared.meta, data.session_id ?? data.sessionId);
+      if (!startup || startup.phase === "starting") {
+        emitNoop(write);
+        return;
+      }
+    }
 
     const lastMessage =
       typeof data.last_assistant_message === "string"
@@ -121,7 +129,7 @@ export async function hookCodexStop(agentId: string, deps?: CodexStopDeps): Prom
       await writeAgentState(agentDir, state);
     }
 
-    if (state === "complete") {
+    if (state === "complete" && !shared) {
       const porcelain = await readGitPorcelain(agentDir, deps);
       if (porcelain.trim() !== "") {
         if (!deps?.skipMetaWrites) {
@@ -152,15 +160,12 @@ export async function hookCodexStopDryRun(agentId: string): Promise<void> {
   if (!isValidAgentId(agentId)) {
     throw new Error(`Invalid agent id for codex-stop dry-run: ${agentId}`);
   }
-  const dir = await resolveAgentDir(agentId, process.cwd());
-  const metaFile = Bun.file(join(dir, "meta.json"));
-  if (!(await metaFile.exists())) {
-    throw new Error(`codex-stop dry-run: meta.json not found at ${join(dir, "meta.json")}`);
-  }
+  const location = await resolveCodexPreflightLocation(agentId);
   const buf: string[] = [];
-  const syntheticInput = JSON.stringify({ cwd: dir });
+  const syntheticInput = JSON.stringify({ cwd: location.worktreePath });
   await hookCodexStop(agentId, {
     rawStdin: syntheticInput,
+    agentDirOverride: location.agentDir,
     skipMetaWrites: true,
     write: (chunk: string) => { buf.push(chunk); return chunk.length; },
   });

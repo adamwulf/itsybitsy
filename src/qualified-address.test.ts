@@ -290,12 +290,16 @@ describe("qualified agent addresses", () => {
     await Bun.write(join(system, ".claude", "settings.local.json"), JSON.stringify({ permissions: { allow: ["Bash(ib:*)"] } }));
     await cli.addAgent(app, "foo", { manager: "mgr", state: "waiting" });
     expect(await dispatchHook("claude", "@system", "ib ack @App/foo", system)).toMatchObject({ decision: "allow" });
-    // The system coordinator uses Claude. Other dispatchers reject its id.
-    for (const kind of ["codex", "agy"] as const) {
-      expect(await dispatchHook(kind, "@system", "ib ack @App/foo", system)).toMatchObject({
-        decision: "deny", reason: expect.stringMatching(/invalid agent[- ]id/i),
-      });
-    }
+    expect(await dispatchHook("claude", "@system", "ib 'nuke' @App/foo", system)).toMatchObject({ decision: "deny" });
+    expect(await dispatchHook("claude", "@system", "ib config list", system)).toMatchObject({ decision: "deny" });
+    // A Codex caller needs a bound launch and session. The sentinel alone
+    // supplies no authority. Antigravity does not support the system role.
+    expect(await dispatchHook("codex", "@system", "ib ack @App/foo", system)).toMatchObject({
+      decision: "deny", reason: expect.stringContaining("Invalid system Codex hook session"),
+    });
+    expect(await dispatchHook("agy", "@system", "ib ack @App/foo", system)).toMatchObject({
+      decision: "deny", reason: expect.stringMatching(/invalid agent[- ]id/i),
+    });
     const result = await cli.run(["ack", "@App/foo"], {
       cwd: system,
       ancestry: { pid: 300, parents: [[300, 200], [200, 1]], systemPanePid: 200, identityCurrent: true },

@@ -2,15 +2,15 @@
  * `o` and `O` on a paired machine's agent (SPEC §20.4 "Remote agent diffs").
  *
  * The agent's machine captures binary patches with {@link captureAgentDiff}:
- * the agent's worktree against its merge base with main, and for the
- * `manager` base also that merge base against its manager's branch tip. The
- * viewer rebuilds the same refs in a local copy with {@link prepareDiffCopy}
- * and opens its diff tool there.
+ * the agent's worktree against its merge base, plus a patch from that base to
+ * the manager's tip for `O`. The viewer rebuilds both sides in a local copy
+ * with {@link prepareDiffCopy} and opens its diff tool there.
  */
 
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { agentWorktreePath, type Agent } from "../agents";
+import { hasSharedCheckoutManager, sharedCheckoutHead, SHARED_CHECKOUT_HEAD_LABEL } from "../agent-review-base";
 import { isCoordinatorType } from "../coordinator-type-names";
 import { transferStagingRoot } from "../runtime-names";
 import type { SpawnFn } from "../types";
@@ -23,7 +23,7 @@ export const EMPTY_DIFF = "No changes to show — diff is empty";
 
 /**
  * What an `agent-diff` request diffs against, a closed set: `main` (`o`, the
- * agent's merge base with main) or `manager` (`O`, its manager's branch tip).
+ * agent's merge base with main) or `manager` (`O`, its manager's current commit).
  */
 export const AGENT_DIFF_BASES = ["main", "manager"] as const;
 export type AgentDiffBase = (typeof AGENT_DIFF_BASES)[number];
@@ -35,22 +35,24 @@ export function isAgentDiffBase(value: unknown): value is AgentDiffBase {
 
 /** The most characters of a manager's branch name (`agent/<id>`) a reply may carry: a ref file name fits in 255 bytes. */
 export const MAX_MANAGER_REF_CHARS = 256;
+/** The ref a remote diff copy uses to represent the host's shared checkout HEAD. */
+export const SHARED_CHECKOUT_DIFF_REF = "shared-checkout";
 
-/** Whether `ref` is a manager's branch as the wire carries it: `agent/<valid agent id>`, at most {@link MAX_MANAGER_REF_CHARS} characters. */
+/** The shared checkout ref or a manager's `agent/<valid agent id>` branch. */
 export function isManagerRef(ref: unknown): ref is string {
-  return typeof ref === "string" && ref.length <= MAX_MANAGER_REF_CHARS && ref.startsWith("agent/") && isValidAgentId(ref.slice("agent/".length));
+  return ref === SHARED_CHECKOUT_DIFF_REF ||
+    (typeof ref === "string" && ref.length <= MAX_MANAGER_REF_CHARS && ref.startsWith("agent/") && isValidAgentId(ref.slice("agent/".length)));
 }
 
-/** The manager's branch for the `manager` base: its name and the binary patch from the merge base to its tip. */
+/** The ref for the manager in the copy and the binary patch from the merge base to that tip. */
 export interface ManagerDiff {
   ref: string;
   patch: Buffer;
 }
 
 /**
- * A captured diff: the agent's merge base with main (`base`, a commit id),
- * the binary patch from it to the agent's worktree, and for the `manager`
- * base its manager's branch, else null.
+ * A captured diff: the merge base commit, the binary patch from it to the
+ * agent's worktree, and the manager's tip patch when requested.
  */
 export interface AgentDiff {
   base: string;
@@ -112,8 +114,8 @@ function findDiffAgent(agents: readonly Agent[], repo: string, id: string): Agen
  * "Remote agent diffs"), with the checks and notices of the local key:
  * - `main` (`o`): its merge base with main and the patch from it to the
  *   worktree; an empty patch is {@link EMPTY_DIFF}.
- * - `manager` (`O`): the manager from the agent's own `meta.manager`, its
- *   branch `agent/<manager>` resolved once to a commit, the local `O`'s
+ * - `manager` (`O`): the current commit of the manager from `meta.manager`
+ *   (its branch or shared checkout HEAD), the local `O`'s
  *   refusals (no manager, no branch, an empty `git diff` against it), then
  *   the merge base and both patches: merge base to worktree, and merge base
  *   to the manager's tip.
@@ -137,11 +139,12 @@ async function capture(git: BoundedGit, agent: Agent, base: AgentDiffBase, patch
   // One stat, never a listing, as the right-pane reads check a worktree.
   if (!await stat(join(cwd, ".git")).then(() => true, () => false)) throw new Error("Worktree no longer exists — agent may have been merged");
   /** A small command's run: a halted one fails the capture. */
-  const run = async (args: string[]) => {
-    const result = await git.runBounded(["git", "-C", cwd, ...args]);
+  const runGit = async (cmd: string[]) => {
+    const result = await git.runBounded(cmd);
     if (result.halted) throw new Error("The capture was stopped");
     return result;
   };
+  const run = (args: string[]) => runGit(["git", "-C", cwd, ...args]);
   /** A patch: past `patchBytes` it is `tooLarge`; a failed `git diff` fails the capture with its first error line. */
   const patch = async (revs: string[], tooLarge: string): Promise<Buffer> => {
     const result = await git.runBinary(["git", "-C", cwd, ...PATCH_OPTIONS, ...revs, "--"], patchBytes);
@@ -156,17 +159,26 @@ async function capture(git: BoundedGit, agent: Agent, base: AgentDiffBase, patch
     // The local O's checks, in its order, on the host's own record of the agent.
     const id = agent.meta.manager;
     if (!id) throw new Error("Agent has no manager — use 'o' to diff against main");
-    const ref = `agent/${id}`;
-    const notFound = new Error(`Manager branch ${ref} not found — manager may have been merged or retired`);
-    if (!isManagerRef(ref)) throw notFound;
-    const tip = await run(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
-    if (tip.exitCode !== 0 || tip.cut || !COMMIT_ID.test(tip.stdout)) throw notFound;
-    const same = await run(["diff", "--quiet", "--no-ext-diff", "--no-textconv", tip.stdout, "--"]);
+    if (await hasSharedCheckoutManager(agent)) {
+      const head = await sharedCheckoutHead(agent.repoPath, runGit);
+      if ("error" in head) throw new Error(head.error);
+      manager = { ref: SHARED_CHECKOUT_DIFF_REF, tip: head.ref };
+    } else {
+      const ref = `agent/${id}`;
+      const notFound = new Error(`Manager branch ${ref} not found — manager may have been merged or retired`);
+      if (!isManagerRef(ref)) throw notFound;
+      const tip = await run(["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+      if (tip.exitCode !== 0 || tip.cut || !COMMIT_ID.test(tip.stdout)) throw notFound;
+      manager = { ref, tip: tip.stdout };
+    }
+    const same = await run(["diff", "--quiet", "--no-ext-diff", "--no-textconv", manager.tip, "--"]);
     if (same.exitCode === 0) throw new Error(EMPTY_DIFF);
-    manager = { ref, tip: tip.stdout };
   }
-  const mergeBase = await run(["merge-base", "HEAD", "main"]);
-  if (mergeBase.exitCode !== 0 || !COMMIT_ID.test(mergeBase.stdout)) throw new Error("Could not determine merge-base with main");
+  const sharedHead = manager?.ref === SHARED_CHECKOUT_DIFF_REF ? manager.tip : null;
+  const mergeBase = await run(["merge-base", "HEAD", sharedHead ?? "main"]);
+  if (mergeBase.exitCode !== 0 || !COMMIT_ID.test(mergeBase.stdout)) {
+    throw new Error(`Could not determine merge-base with ${sharedHead ? SHARED_CHECKOUT_HEAD_LABEL : "main"}`);
+  }
   const worktree = await patch([mergeBase.stdout], "Agent diff exceeds 64 MiB");
   if (!manager) {
     if (!worktree.length) throw new Error(EMPTY_DIFF);

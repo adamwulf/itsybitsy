@@ -132,6 +132,8 @@ export interface SandboxProxyPreambleOptions {
    * from `<agentDir>/sandbox-proxy.pid` (the `--pid-file`) instead.
    */
   persistPidToMeta?: boolean;
+  /** A repo coordinator wrapper owns these files even across a pane respawn. */
+  repoLaunchId?: string;
 }
 
 /**
@@ -159,12 +161,18 @@ export function sandboxProxyScriptPreamble(opts: SandboxProxyPreambleOptions): s
   const domainsPath = shellQuote(join(opts.agentDir, "sandbox-domains.txt"));
   const proxyLogPath = shellQuote(join(opts.agentDir, "sandbox-proxy.log"));
   const agentLogPath = shellQuote(join(opts.agentDir, "agent.log"));
-  const pidPath = shellQuote(join(opts.agentDir, "sandbox-proxy.pid"));
-  const readyPath = shellQuote(join(opts.agentDir, "sandbox-proxy.ready"));
+  const proxyPath = (kind: "pid" | "ready") => opts.repoLaunchId
+    ? `${shellQuote(join(opts.agentDir, `sandbox-proxy-${opts.repoLaunchId}-`))}"$$".${kind}`
+    : shellQuote(join(opts.agentDir, `sandbox-proxy.${kind}`));
+  const pidPath = proxyPath("pid");
+  const readyPath = proxyPath("ready");
+  const persistFailure = opts.repoLaunchId
+    ? '{ log "write-proxy-pid failed (exit=$?)"; exit 1; }'
+    : 'log "write-proxy-pid failed (exit=$?)"';
   // The meta-persist block — byte-identical to the pre-extraction output when on.
   const persistBlock = persistPidToMeta
     ? `PROXY_PID=$(cat "$PROXY_PID_FILE")\n` +
-      `ib write-proxy-pid ${shellQuote(opts.agentId!)} "$PROXY_PID" "$PROXY_PORT" || log "write-proxy-pid failed (exit=$?)"\n`
+      `ib write-proxy-pid ${shellQuote(opts.agentId!)} "$PROXY_PID" "$PROXY_PORT" || ${persistFailure}\n`
     : "";
   return `
 # Start the per-agent proxy outside Seatbelt. The launcher detaches/unrefs the

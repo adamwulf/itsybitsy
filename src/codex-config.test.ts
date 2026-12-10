@@ -1,6 +1,8 @@
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import {
   buildCodexLaunchArgs,
+  assertSupportedCoordinatorCodexVersion,
+  preflightCoordinatorCodexConfig,
   isCodexSafeBinaryPath,
   renderCodexHookFlagPayload,
   renderCodexPermissionProfileOverrides,
@@ -11,6 +13,7 @@ import {
 } from "./codex-config";
 import { setCoordinatorHome, resetCoordinatorHome } from "./coordinator";
 import { setUserHome, resetUserHome } from "./home";
+import { mockCoordinatorCodexConfig } from "./test-codex-config";
 
 // Pin the coordinator-home to a stable, safe absolute path so assertions about
 // the always-prepended `--add-dir <coordinatorHome>` pair are deterministic
@@ -23,6 +26,96 @@ const FAKE_COORDINATOR_HOME = "/tmp/codex-config-test-home";
 // shared seam to a stable, shell-safe path for the same reason.
 const FAKE_HOME = "/tmp/codex-config-test-home-dir";
 const FAKE_LIBRARY_CACHES = `${FAKE_HOME}/Library/Caches`;
+
+test("coordinator version preflight accepts supported stable releases", () => {
+  expect(() => assertSupportedCoordinatorCodexVersion("codex-cli 0.165.0\n")).not.toThrow();
+  expect(() => assertSupportedCoordinatorCodexVersion("codex-cli 0.174.0")).not.toThrow();
+  for (const version of ["codex-cli 0.164.9", "codex-cli 0.174.0-alpha.1", "0.174.0", ""]) {
+    expect(() => assertSupportedCoordinatorCodexVersion(version)).toThrow("stable Codex CLI 0.165.0");
+  }
+});
+
+describe("Codex coordinator hook admission", () => {
+  const executable = "/opt/test/bin/codex";
+  const cwd = "/tmp/checkout";
+  const repo = {
+    agentId: "repo", ibBinaryPath: "/opt/test/bin/ib", agentDir: "/tmp/repo-agent", repoCwd: cwd,
+    repoLaunchId: "019e7b21-cb7d-7f23-8674-11036ed141ef",
+  };
+
+  test("pins OpenAI for a codex coordinator and trusts exact enabled handlers in one CLI layer", async () => {
+    const { args } = buildCodexLaunchArgs({ ...repo, cli: "codex" });
+    expect(args).toEqual(expect.arrayContaining([
+      'model_provider="openai"', 'openai_base_url=""', 'chatgpt_base_url="https://chatgpt.com/backend-api/"',
+      "features.plugins=false", "check_for_update_on_startup=false", "--no-daemon",
+    ]));
+    const state = args.find(arg => arg.startsWith("hooks.state="))!;
+    const { hooks } = Bun.TOML.parse(state) as { hooks: { state: Record<string, unknown> } };
+    expect(hooks.state["/<session-flags>/config.toml:pre_tool_use:0:0"]).toMatchObject({
+      enabled: true, trusted_hash: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+    });
+    const methods: string[] = [];
+    await preflightCoordinatorCodexConfig(executable, cwd, args, (command, options) => {
+      expect(options?.cwd).toBe(cwd);
+      expect(options?.env?.HOME).toBe(FAKE_HOME);
+      expect(options?.env?.OPENAI_BASE_URL).toBeUndefined();
+      expect(command).not.toContain("--dangerously-bypass-hook-trust");
+      return mockCoordinatorCodexConfig(command, cwd, (method, reply) => {
+        methods.push(method);
+        return reply;
+      });
+    });
+    expect(methods).toEqual(["initialize", "configRequirements/read", "config/read", "hooks/list"]);
+  });
+
+  test.each([
+    ["managed hooks", { allowManagedHooksOnly: true }, "managed hook requirements"],
+    ["managed plugin discovery", { featureRequirements: { plugins: true } }, "requires Codex plugins"],
+    ["managed provider", { modelProvider: "other" }, "requires a different model provider"],
+  ])("refuses %s before listing hooks", async (_name, requirements, error) => {
+    const { args } = buildCodexLaunchArgs({ ...repo, cli: "codex" });
+    const methods: string[] = [];
+    await expect(preflightCoordinatorCodexConfig(executable, cwd, args, (command) =>
+      mockCoordinatorCodexConfig(command, cwd, (method, reply) => {
+        methods.push(method);
+        return method === "configRequirements/read" ? { requirements } : reply;
+      }),
+    )).rejects.toThrow(error);
+    expect(methods).toEqual(["initialize", "configRequirements/read"]);
+  });
+
+  test.each([
+    ["missing", null, "did not register the generated PreToolUse"],
+    ["disabled", { enabled: false }, "generated Codex PreToolUse hook is disabled"],
+    ["modified", { command: "/usr/bin/false" }, "does not match its coordinator declaration"],
+    ["asynchronous", { async: true }, "does not match its coordinator declaration"],
+  ])("refuses a %s generated PreToolUse handler", async (_name, override, error) => {
+    const { args } = buildCodexLaunchArgs({ ...repo, cli: "codex" });
+    await expect(preflightCoordinatorCodexConfig(executable, cwd, args, (command) =>
+      mockCoordinatorCodexConfig(command, cwd, (method, reply) => {
+        if (method !== "hooks/list") return reply;
+        const [entry] = reply.data as [{ hooks: Record<string, unknown>[] }];
+        const [preToolUse, ...other] = entry.hooks;
+        return { data: [{ ...entry, hooks: override ? [{ ...preToolUse, ...override }, ...other] : other }] };
+      }),
+    )).rejects.toThrow(error);
+  });
+
+  test.each(["user", "project", "system"])("refuses an enabled %s hook and allows reviewed disabled ordinary hooks", async (source) => {
+    const { args } = buildCodexLaunchArgs({ ...repo, cli: "codex" });
+    const spawn = (enabled: boolean, trustStatus = "trusted") => (command: string[]) => mockCoordinatorCodexConfig(command, cwd, (method, reply) => {
+      if (method !== "hooks/list") return reply;
+      const [entry] = reply.data as [{ hooks: Record<string, unknown>[] }];
+      const unrelated = { key: "other", enabled, trustStatus, isManaged: source === "system", source, sourcePath: "/tmp/hooks.json" };
+      return { data: [{ ...entry, hooks: [...entry.hooks, unrelated] }] };
+    });
+    await expect(preflightCoordinatorCodexConfig(executable, cwd, args, spawn(true))).rejects.toThrow("unexpected enabled Codex hook");
+    if (source !== "system") {
+      await preflightCoordinatorCodexConfig(executable, cwd, args, spawn(false));
+      await expect(preflightCoordinatorCodexConfig(executable, cwd, args, spawn(false, "untrusted"))).rejects.toThrow("unreviewed disabled Codex hook");
+    }
+  });
+});
 
 // Pin process.platform to "darwin" for the positional-argv tests. The
 // Library/Caches grant only fires on macOS, so on Linux/Windows CI the args
@@ -98,6 +191,18 @@ describe("isCodexSafeBinaryPath", () => {
 });
 
 describe("renderCodexHookFlagPayload", () => {
+  test("system PreToolUse uses a quoted absolute dispatcher and falls back to Codex exit 2", async () => {
+    const path = "/missing fixture/ib";
+    const flag = renderCodexHookFlagPayload("PreToolUse", path, "@system", 30);
+    const parsed = Bun.TOML.parse(flag) as {
+      hooks: { PreToolUse: Array<{ hooks: Array<{ command: string }> }> };
+    };
+    const command = parsed.hooks.PreToolUse[0]!.hooks[0]!.command;
+    expect(command).toBe("'/missing fixture/ib' hooks codex-pre-tool-use @system || exit 2");
+    const proc = Bun.spawn(["/bin/bash", "-c", command], { stderr: "ignore" });
+    expect(await proc.exited).toBe(2);
+  });
+
   test("emits a single hooks.<Event>=[...] payload with the right event name", () => {
     const out = renderCodexHookFlagPayload("PreToolUse", "/usr/local/bin/ib", "agent-abc123", 30);
     expect(out.startsWith("hooks.PreToolUse=[")).toBe(true);
@@ -388,6 +493,15 @@ describe("buildCodexLaunchArgs — well-formedness", () => {
     const out = renderCodexHookFlagPayload("PreToolUse", "/bin/ib", "agent-abc", 30);
     expect(out).toMatch(/^hooks\.PreToolUse=\[\{matcher=".*?",hooks=\[\{type="command",command=".+?",timeout=\d+\}\]\}\]$/);
   });
+});
+
+test("forces system coordinator hooks and leaves normal Codex feature defaults alone", () => {
+  const paths = { ibBinaryPath: "/usr/local/bin/ib", agentDir: "/var/agents/coordinator" };
+  expect(buildCodexLaunchArgs({ ...paths, agentId: "@system" }).args).toContain("features.hooks=true");
+  const worker = buildCodexLaunchArgs({ ...paths, agentId: "worker" }).args;
+  expect(worker).not.toContain("features.hooks=true");
+  expect(worker).not.toContain('web_search="disabled"');
+  expect(worker).not.toContain("features.image_generation=false");
 });
 
 describe("buildCodexLaunchArgs — disables codex's native multi-agent feature", () => {

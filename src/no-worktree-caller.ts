@@ -51,6 +51,17 @@ export class CallerRegistryReadError extends Error {
   }
 }
 
+export class SharedCodexCallerVerificationError extends Error {
+  constructor(cause?: unknown) {
+    super("Cannot verify the shared-checkout Codex coordinator's process ancestry", { cause });
+  }
+}
+
+export function isSharedCodexCoordinator(meta: Record<string, unknown>): boolean {
+  const cli = metadataCli(meta.model);
+  return meta.worktree === false && meta.agentType === REPO_COORDINATOR_TYPE && (cli === "codex" || cli === "lmstudio");
+}
+
 function readParentPids(): Map<number, number> {
   const result = Bun.spawnSync(["/bin/ps", "-axo", "pid=,ppid="], {
     stdout: "pipe", stderr: "pipe", timeout: 2_000,
@@ -86,6 +97,7 @@ function processIdentityCurrent(pid: number, epoch: number | undefined): boolean
 export function matchesLiveLaunch(caller: Pick<NoWorktreeCaller, "agentDir" | "meta">): boolean {
   const { IB_AGENT_DIR, CODEX_THREAD_ID, CLAUDE_SESSION_ID } = process.env;
   const { meta } = caller;
+  if (isSharedCodexCoordinator(meta)) return false;
   if (IB_AGENT_DIR !== undefined) {
     if (caller.agentDir !== IB_AGENT_DIR) return false;
   } else {
@@ -309,6 +321,7 @@ export async function resolveNoWorktreeCaller(
   deps: CallerDeps = {},
 ): Promise<NoWorktreeCaller | null> {
   const candidates: NoWorktreeCaller[] = [];
+  const sharedCodexLaunch = process.env[runtimeNames.SHARED_CODEX_LAUNCH_ENV] === "1";
   // HOME is model-controlled. Resolve the operator home from the OS account.
   const strict = deps.coordinatorId !== undefined || deps.dashboardAncestry !== undefined || deps.requireCompleteLookup === true;
   const canonicalCwd = deps.dashboardAncestry ? null : await realpath(cwd).catch(() => null);
@@ -324,7 +337,12 @@ export async function resolveNoWorktreeCaller(
       if (deniedWorktreeRoot && deps.worktreeLaunchDir !== undefined && deps.worktreeLaunchDir !== worktree.agentDir) {
         throw new Error("Cannot verify worktree caller: checkout conflicts with the agent launch directory");
       }
-      return deps.includeVerifiedWorktree ? worktree : null;
+      // A live coordinator can run ib from elsewhere in its shared checkout.
+      // If a launch marker conflicts with an apparent worktree, consult
+      // ancestry before granting that worktree's identity.
+      if (!sharedCodexLaunch) {
+        return deps.includeVerifiedWorktree ? worktree : null;
+      }
     }
   }
   // A launch/session hint cannot repair a failed worktree proof. The raw cwd
@@ -358,10 +376,15 @@ export async function resolveNoWorktreeCaller(
     }
   }
   if (!candidates.length) {
+    if (sharedCodexLaunch) throw new SharedCodexCallerVerificationError();
     if (unverifiedWorktree) throw new Error(worktreeVerificationError);
     if (deps.requireCompleteLookup && missingEvidence) throw new Error("Cannot verify caller with unreadable agent records");
     return null;
   }
+
+  const sharedCodexClaim = sharedCodexLaunch || candidates.some(({ meta, agentDir }) => isSharedCodexCoordinator(meta) &&
+    (process.env.IB_AGENT_DIR === agentDir ||
+      (process.env.CODEX_THREAD_ID && process.env.CODEX_THREAD_ID === meta.codex_session_id)));
 
   const readParents = deps.readParents ?? readParentPids;
   const identityCurrent = deps.identityCurrent ?? processIdentityCurrent;
@@ -370,6 +393,7 @@ export async function resolveNoWorktreeCaller(
   try {
     before = deps.dashboardAncestry ?? ancestorPids(pid, readParents());
   } catch (error) {
+    if (sharedCodexClaim) throw new SharedCodexCallerVerificationError(error);
     if (unverifiedWorktree) throw new Error(worktreeVerificationError, { cause: error });
     if (!deps.allowSessionFallback) throw error;
     const matches = candidates.filter(matchesLiveLaunch);
@@ -383,19 +407,33 @@ export async function resolveNoWorktreeCaller(
     return cliPid > 1 && Number.isSafeInteger(cliPid) && before.has(cliPid);
   });
   if (!matches.length) {
+    if (sharedCodexClaim) throw new SharedCodexCallerVerificationError();
     if (unverifiedWorktree) throw new Error(worktreeVerificationError);
     if (deps.requireCompleteLookup && missingEvidence) throw new Error("Cannot verify caller with unreadable agent records");
     return null;
   }
-  if (matches.length !== 1) throw new Error("Cannot verify no-worktree caller: ambiguous agent records");
+  if (matches.length !== 1) {
+    const error = new Error("Cannot verify no-worktree caller: ambiguous agent records");
+    if (matches.some(({ meta }) => isSharedCodexCoordinator(meta))) throw new SharedCodexCallerVerificationError(error);
+    throw error;
+  }
   const caller = matches[0]!;
+  if (sharedCodexLaunch && !isSharedCodexCoordinator(caller.meta)) throw new SharedCodexCallerVerificationError();
   const cliPid = Number(caller.meta.claude_pid);
   const epoch = caller.meta.claude_pid_epoch;
   if (typeof epoch !== "number" || !Number.isFinite(epoch) || epoch <= 0 || !identityCurrent(cliPid, epoch)) {
+    if (isSharedCodexCoordinator(caller.meta)) throw new SharedCodexCallerVerificationError();
     throw new Error("Cannot verify no-worktree caller process identity; resume the agent before spawning children");
   }
-  const after = deps.dashboardAncestry ?? ancestorPids(pid, readParents());
+  let after: ReadonlySet<number>;
+  try {
+    after = deps.dashboardAncestry ?? ancestorPids(pid, readParents());
+  } catch (error) {
+    if (isSharedCodexCoordinator(caller.meta)) throw new SharedCodexCallerVerificationError(error);
+    throw error;
+  }
   if (!after.has(cliPid) || !identityCurrent(cliPid, epoch)) {
+    if (isSharedCodexCoordinator(caller.meta)) throw new SharedCodexCallerVerificationError();
     throw new Error("Cannot verify no-worktree caller: process identity changed");
   }
   return { ...caller, verifiedAncestry: true };

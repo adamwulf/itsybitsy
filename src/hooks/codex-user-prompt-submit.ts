@@ -16,12 +16,15 @@
  * and always emits valid JSON + exits 0.
  */
 
-import { join } from "path";
 import { isValidAgentId } from "../validation";
-import { resolveAgentDir } from "./agent-context";
+import { resolveCodexHookLocation, resolveCodexPreflightLocation } from "./agent-context";
 import { markRunningOnPrompt } from "./mark-running";
+import { acknowledgeRepoCodexStartup, repoCodexHookSession, repoCodexStartupPrompt } from "../repo-codex-startup";
+import { REPO_CODEX_LAUNCH_ID_ENV, SHARED_CODEX_LAUNCH_ENV } from "../runtime-names";
 
 const NOOP = "{}";
+const UNVERIFIED = "Repo Codex coordinator startup has not been verified";
+const blocked = (reason: string) => JSON.stringify({ decision: "block", reason });
 
 export interface CodexUserPromptSubmitDeps {
   rawStdin?: string;
@@ -37,9 +40,11 @@ export async function hookCodexUserPromptSubmit(
   deps?: CodexUserPromptSubmitDeps,
 ): Promise<void> {
   const write = deps?.write ?? ((chunk: string) => process.stdout.write(chunk));
+  let sharedLaunch = !deps?.skipMetaWrites &&
+    (process.env[REPO_CODEX_LAUNCH_ID_ENV] !== undefined || process.env[SHARED_CODEX_LAUNCH_ENV] === "1");
   try {
     if (!isValidAgentId(agentId)) {
-      write(NOOP);
+      write(sharedLaunch ? blocked(UNVERIFIED) : NOOP);
       return;
     }
 
@@ -54,15 +59,31 @@ export async function hookCodexUserPromptSubmit(
     } catch { /* malformed JSON — still apply the prompt rule */ }
 
     const cwd = typeof data.cwd === "string" ? data.cwd : process.cwd();
-    const agentDir = await resolveAgentDir(agentId, cwd, deps?.agentDirOverride);
+    const { agentDir, shared } = await resolveCodexHookLocation(agentId, cwd, deps?.agentDirOverride);
+    sharedLaunch ||= shared !== undefined;
+    if (sharedLaunch) {
+      const sessionId = data.session_id ?? data.sessionId;
+      const startup = repoCodexHookSession(shared?.meta, sessionId);
+      if (startup && shared?.meta && data.prompt === repoCodexStartupPrompt(startup.launchId)) {
+        const verified = await acknowledgeRepoCodexStartup(agentDir, shared.meta, sessionId);
+        write(blocked(verified ? "ItsyBitsy repo hooks verified" : UNVERIFIED));
+        return;
+      }
+      if (!startup || startup.phase === "starting") {
+        write(blocked(UNVERIFIED));
+        return;
+      }
+    }
     if (!deps?.skipMetaWrites) {
       await markRunningOnPrompt(agentDir);
     }
     write(NOOP);
   } catch {
     try {
-      write(NOOP);
-    } catch { /* even stdout failed — exit 0 silently */ }
+      write(sharedLaunch ? blocked(UNVERIFIED) : NOOP);
+    } catch (writeError) {
+      if (sharedLaunch) throw writeError;
+    }
   }
 }
 
@@ -75,13 +96,11 @@ export async function hookCodexUserPromptSubmitDryRun(agentId: string): Promise<
   if (!isValidAgentId(agentId)) {
     throw new Error(`Invalid agent id for codex-user-prompt-submit dry-run: ${agentId}`);
   }
-  const dir = await resolveAgentDir(agentId, process.cwd());
-  if (!(await Bun.file(join(dir, "meta.json")).exists())) {
-    throw new Error(`codex-user-prompt-submit dry-run: meta.json not found at ${join(dir, "meta.json")}`);
-  }
+  const location = await resolveCodexPreflightLocation(agentId);
   const buf: string[] = [];
   await hookCodexUserPromptSubmit(agentId, {
-    rawStdin: JSON.stringify({ cwd: dir, prompt: "dry-run" }),
+    rawStdin: JSON.stringify({ cwd: location.worktreePath, prompt: "dry-run" }),
+    agentDirOverride: location.agentDir,
     skipMetaWrites: true,
     write: (chunk: string) => { buf.push(chunk); return chunk.length; },
   });

@@ -8,16 +8,17 @@ import * as runtimeNames from "../runtime-names";
  * the process cwd), canonicalizing paths with realpath so the different hook
  * events agree on path identity (which matters for the per-agent meta lock).
  *
- * Extracted verbatim from codex-pre-tool-use.ts so agy hooks can reuse it
- * without copy-paste; codex behaviour is byte-identical.
+ * The worktree resolver is also used by agy. Shared Codex coordinators use a
+ * registered checkout and a separate runtime directory.
  */
 
 import { dirname, isAbsolute, join, resolve } from "path";
 import { lstat, realpath } from "fs/promises";
 import { userInfo } from "os";
 import { isValidAgentId } from "../validation";
-import { resolveNoWorktreeCaller, type NoWorktreeCaller } from "../no-worktree-caller";
+import { isSharedCodexCoordinator, resolveNoWorktreeCaller, type NoWorktreeCaller } from "../no-worktree-caller";
 import { metaKernelSandboxed } from "../sandbox";
+import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 
 export interface FindNoWorktreeAgentsDirDeps {
   /** OS-account home containing .itsybitsy/repos.json; test-only override. */
@@ -56,6 +57,62 @@ export interface RegisteredAgentContext {
 
 export interface BoundHookAgentContext extends RegisteredAgentContext {
   worktreePath: string;
+}
+
+export const CODEX_PREFLIGHT_DIR_ENV = "IB_CODEX_PREFLIGHT_DIR";
+
+function sharedCodexContext(context: BoundHookAgentContext): ResolvedAgentContext {
+  if (!isSharedCodexCoordinator(context.meta)) {
+    throw new Error("Shared checkout requires a Codex or LM Studio repo coordinator");
+  }
+  return {
+    ...context,
+    rootRepo: context.repoPath,
+    agentType: REPO_COORDINATOR_TYPE,
+  };
+}
+
+/** Use the hook process's cwd for identity. The tool payload supplies paths, not identity. */
+export async function resolveCodexHookLocation(
+  agentId: string,
+  cwd: string,
+  override?: string,
+): Promise<{ agentDir: string; worktreePath: string; shared?: ResolvedAgentContext }> {
+  if (!override) {
+    cwd = process.cwd();
+    const ownWorktree = runtimeNames.matchWorktreeCaller(cwd);
+    if (ownWorktree?.[2] === agentId && process.env[runtimeNames.SHARED_CODEX_LAUNCH_ENV] !== "1") {
+      const agentDir = await resolveAgentDir(agentId, cwd);
+      const meta = await Bun.file(join(agentDir, "meta.json")).json().catch(() => undefined);
+      if (meta?.worktree !== false) return { agentDir, worktreePath: join(agentDir, "repo") };
+    }
+    const shared = sharedCodexContext(await resolveBoundHookAgent(agentId, cwd));
+    return { agentDir: shared.agentDir, worktreePath: shared.worktreePath, shared };
+  }
+  const agentDir = await resolveAgentDir(agentId, cwd, override);
+  return { agentDir, worktreePath: join(agentDir, "repo") };
+}
+
+/** Preflight is read-only and can inspect a proposal while another launch owns the live record. */
+export async function resolveCodexPreflightLocation(agentId: string): Promise<{
+  agentDir: string;
+  worktreePath: string;
+  shared?: ResolvedAgentContext;
+}> {
+  const worktreePath = process.cwd();
+  const proposal = process.env[CODEX_PREFLIGHT_DIR_ENV];
+  const agentDir = proposal === undefined
+    ? await resolveAgentDir(agentId, worktreePath)
+    : await realpath(proposal);
+  const file = Bun.file(join(agentDir, "meta.json"));
+  if (!(await file.exists())) throw new Error(`Codex hook preflight: meta.json not found at ${file.name}`);
+  if (proposal === undefined) return { agentDir, worktreePath: join(agentDir, "repo") };
+  const meta = await file.json();
+  if (meta?.id !== agentId) throw new Error("Codex hook preflight: proposed agent ID does not match");
+  const shared = sharedCodexContext({
+    meta, agentDir, agentsDir: runtimeNames.agentsDir(worktreePath), repoPath: worktreePath, worktreePath,
+  });
+  return { agentDir, worktreePath, shared };
 }
 
 /**
@@ -238,7 +295,7 @@ export async function findNoWorktreeAgentsDir(
 /**
  * Authenticate an explicit hook agent id. Worktree agents are bound to their
  * canonical registered worktree cwd. Shared-repo agents are bound to the
- * recorded live Claude process ancestry, so agent A cannot invoke a hook as B.
+ * recorded live CLI process ancestry, so agent A cannot invoke a hook as B.
  */
 export async function resolveBoundHookAgent(
   agentId: string,
@@ -359,9 +416,8 @@ export interface ResolvedAgentContext {
 
 /**
  * Resolve `agentDir`/`agentsDir`/`worktreePath` from the agent id. Mirrors the
- * resolution in hookCheckPath (agent-path.ts) but is scoped narrower — codex
- * and agy agents always have a worktree (neither runs for coordinators today)
- * so we don't need the @system branch here.
+ * worktree resolution in hookCheckPath (agent-path.ts). Shared Codex
+ * coordinators use resolveCodexHookLocation to authenticate first.
  */
 export async function resolveAgentContext(
   agentId: string,

@@ -1210,19 +1210,26 @@ describe("DashboardComponent dialog and action handlers", () => {
     const agent = makeAgent("agent-test", repo.path);
     const key = "studio/project/agent-test";
     const agentDir = join(repo.path, ".itsybitsy", "agents", agent.id);
+    await Bun.write(join(repo.path, ".itsybitsy", "repo-id"), "abcdef01");
     agent.meta = {
       ...await Bun.file(join(agentDir, "meta.json")).json(),
       agentType: "repo-coordinator",
       prompt: "Coordinate work in this repository.",
       queue_key: key,
+      sandbox: { enabled: false, rawAllow: [], domains: [] },
     };
-    await sealAgentRecord(repo.path, agent.id, agent.meta as unknown as Record<string, unknown>, agentDir);
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(agent.meta));
     const leftover = join(configTempDir, "coord-home", "agents", key, "outbox.jsonl");
     await mkdir(leftover, { recursive: true });
-    await Bun.write(join(configTempDir, ".itsybitsy", "repos.json"), "{");
+    await Bun.write(join(configTempDir, ".itsybitsy", "repos.json"), JSON.stringify({ repos: [repo] }));
+    await Bun.write(join(configTempDir, ".itsybitsy", "agent-types", "repo-coordinator.md"),
+      "---\nname: repo-coordinator\nmodel: claude:opus\nsandbox: false\n---\n");
     setNewAgentCallerMetaReader(() => null);
-    setNewAgentSpawnRunner(() => makeSpawnResult(1));
+    // The reset preflights before teardown. Fail launch after cleanup so
+    // this still exercises displaying cleanup warnings alongside the error.
+    setNewAgentSpawnRunner(cmd => makeSpawnResult(
+      cmd[0] === "tmux" && (cmd[1] === "new-session" || cmd[1] === "has-session") ? 1 : 0,
+    ));
 
     dashboard.setRepos([repo]);
     dashboard.setWatcher({ lastAgents: [agent], refresh: () => {}, setGroupByParent: () => {}, healthReports: new Map() } as any);
@@ -6804,6 +6811,25 @@ describe("coordinator TmuxPoller (Phase 47c)", () => {
     expect(dashboard.sidebar.coordinatorPane).toBe(dashboard.coordinatorPane);
   });
 
+  test.each([
+    ["codex:gpt-5.5", "  gpt-5.5 high · Context 48% left"],
+    ["lmstudio:local/model", "  local/model high · ~/.itsybitsy · Context 48% left"],
+  ])("uses the reported %s model in the coordinator pane", (model, footer) => {
+    const dashboard = makeDashboard();
+    dashboard.onUpdate([], [{ ...makeFlatSystemCoordinator(), model }], []);
+
+    const pane = dashboard.coordinatorPane;
+    pane.trimInputSeparator = true;
+    pane.rawOutput = `• Standing by.\n\n› Ask Codex to do anything\n\n${footer}\n`;
+    pane.parseStatusLines(80);
+
+    expect(dashboard.agentTree.isSystemCoordinatorSelected).toBe(true);
+    expect(dashboard.infoPanel.render(80).join("\n")).toContain(model);
+    expect(pane.statusLines).toEqual([footer]);
+    expect(pane.getWrapped(80).join("\n")).toContain("Standing by.");
+    expect(pane.getWrapped(80).join("\n")).not.toContain("Ask Codex");
+  });
+
   test("startPolling and stopPolling manage coordinator poller lifecycle", () => {
     const dashboard = makeDashboard();
     // Before startPolling, coordinator pane has no output
@@ -6978,6 +7004,7 @@ describe("coordinator lifecycle (Phase 47f)", () => {
       // issued through the injected mock, so nothing reached real tmux.
       const issued = coordCommands.map((c) => c.join(" "));
       expect(issued.some((c) => c.includes("kill-session"))).toBe(true);
+      expect(dashboard.notice).toBe("System coordinator restart did not reach readiness");
     } finally {
       coordinatorSpawnCtx.reset();
     }
@@ -7197,6 +7224,7 @@ describe("coordinator input field (Phase 49)", () => {
     setUserConfigPath(join(cfgDir, "config.json"));
     setCoordinatorHome(coordHome);
     setSystemCoordinatorHasSessionFn(async () => true);
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, "────\n❯ \n────\n"));
     const sendKeys: string[][] = [];
     setSendSpawnRunner((cmd: string[]) => {
       sendKeys.push(cmd);
@@ -7236,6 +7264,7 @@ describe("coordinator input field (Phase 49)", () => {
       resetCoordinatorHome();
       resetUserConfigPath();
       resetSendSpawnRunner();
+      tmuxPollerSpawnCtx.reset();
       await rm(coordHome, { recursive: true, force: true });
       await rm(cfgDir, { recursive: true, force: true });
     }
@@ -8920,6 +8949,8 @@ describe("C watches the opened session's attach state while its row stays select
 
 describe("capture edge jumps", () => {
   test.each(["agent", "system coordinator", "repo coordinator"] as const)("jumps the visible %s capture and resumes live follow", async target => {
+    const coordinatorHome = target === "system coordinator" ? await mkdtemp(join(tmpdir(), "ib-capture-coordinator-")) : null;
+    if (coordinatorHome) setCoordinatorHome(coordinatorHome);
     const history = Array.from({ length: 450 }, (_, i) => `capture row ${String(i + 1).padStart(3, "0")}`).join("\n");
     const commands: string[][] = [];
     const releaseHistory = Promise.withResolvers<number>();
@@ -8999,6 +9030,10 @@ describe("capture edge jumps", () => {
       dashboard.stopPolling();
       tmuxPollerSpawnCtx.reset();
       Object.defineProperty(process.stdout, "rows", { value: origRows, writable: true, configurable: true });
+      if (coordinatorHome) {
+        resetCoordinatorHome();
+        await rm(coordinatorHome, { recursive: true, force: true });
+      }
     }
   });
 
@@ -9399,6 +9434,57 @@ describe("Git Status commit count (§11.4)", () => {
     });
     expect(ranges).toEqual(["agent/agent-mgr..HEAD"]);
     expect(dashboard.infoPanel.gitHead).toBe("abc1234");
+  });
+
+  test("counts a coordinator's worker commits and opens O against the live shared checkout HEAD", async () => {
+    const repo = await mkdtemp(join(tmpdir(), "ib-dashboard-shared-head-"));
+    const worker = makeAgent("agent-child", repo);
+    worker.meta.manager = "repo-coord";
+    const worktree = runtimeNames.agentWorktree(repo, worker.id);
+    const git = (cwd: string, ...args: string[]) => Bun.$`git ${args}`.cwd(cwd).quiet().then(result => result.text().trim());
+    const commit = (cwd: string, message: string, ...args: string[]) => git(cwd, "-c", "user.name=test", "-c", "user.email=test@example.org",
+      "-c", "commit.gpgsign=false", "commit", "-qm", message, ...args);
+    try {
+      await git(repo, "init", "-qb", "main", "--template=");
+      await commit(repo, "base", "--allow-empty");
+      await git(repo, "switch", "-qc", "topic/shared");
+      await Bun.write(join(repo, "existing.txt"), "shared before spawn\n");
+      await git(repo, "add", "existing.txt");
+      await commit(repo, "shared existing commit");
+      await Bun.write(join(runtimeNames.agentDir(repo, "repo-coord"), "meta.json"),
+        JSON.stringify({ id: "repo-coord", worktree: false, agentType: "repo-coordinator" }));
+      await git(repo, "worktree", "add", "-qb", `agent/${worker.id}`, worktree, "HEAD");
+      expect(await git(repo, "branch", "--list", "agent/repo-coord")).toBe("");
+      await Bun.write(join(worktree, "worker.txt"), "worker change\n");
+      await git(worktree, "add", "worker.txt");
+      await commit(worktree, "worker commit");
+      await Bun.write(join(repo, "later.txt"), "manager change\n");
+      await git(repo, "add", "later.txt");
+      await commit(repo, "shared commit after spawn");
+      const sharedTip = await git(repo, "rev-parse", "HEAD");
+
+      gitStatusSpawnCtx.set(Bun.spawn as SpawnFn);
+      const tool = join(repo, "diff-tool");
+      await writeFile(tool, '#!/bin/sh\nprintf "%s\\n" "$1" > ../diff-ref\nexec git diff "$1" -- > ../diff-output\n', { mode: 0o700 });
+      const dashboard = makeDashboard();
+      dashboard.diffTool = tool;
+      dashboard.onUpdate([worker], [makeFlatAgent(worker)], []);
+      await waitFor(() => dashboard.infoPanel.gitCommitCount === 1, { message: "the shared checkout commit count" });
+      expect(dashboard.infoPanel.gitHead).toBe(await git(worktree, "rev-parse", "--short", "HEAD"));
+
+      dashboard.handleInput("O");
+      await waitFor(() => dashboard.notice === `Opened diff vs shared checkout HEAD in ${tool}` &&
+        !agentActions.getDiffToolLaunching() && agentActions.getActiveDiffProc() === null, { message: "the shared checkout diff tool" });
+      const workerDir = runtimeNames.agentDir(repo, worker.id);
+      expect((await Bun.file(join(workerDir, "diff-ref")).text()).trim()).toBe(sharedTip);
+      const patch = await Bun.file(join(workerDir, "diff-output")).text();
+      expect(patch).toContain("+worker change");
+      expect(patch).toContain("-manager change");
+      expect(patch).not.toContain("existing.txt");
+    } finally {
+      agentActions.killActiveDiffProc();
+      await rm(repo, { recursive: true, force: true });
+    }
   });
 
   test("counts against main for an agent with no manager", async () => {

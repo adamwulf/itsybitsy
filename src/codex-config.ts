@@ -9,19 +9,23 @@
  * UserPromptSubmit, Stop), each pointing at an `ib hooks codex-<event>
  * <agentId>` dispatcher.
  *
- * This module is INTENTIONALLY scoped to launch-flag construction. The
- * mandatory `--dangerously-bypass-hook-trust` flag, the model flags
- * (`-m`/`-a`/`-s`), and the actual spawn-time integration with `start.sh` are
- * Phase 4 work.
+ * Coordinator launches trust their exact generated handlers and verify the
+ * resulting hook inventory before starting the interactive CLI.
  */
 
 import { userHome } from "./home";
-import { join } from "path";
-import { isValidAgentId, isValidContextWindow } from "./validation";
+import { createHash } from "node:crypto";
+import { isAbsolute, join } from "path";
+import { isValidAgentId, isValidContextWindow, isValidSessionId, shellQuote } from "./validation";
 import { getCoordinatorHome } from "./coordinator";
 import { orderedEntryMatches, prepareAccessTable } from "./sandbox";
 import type { CodexBackedCli } from "./agent-cli";
 import { LM_STUDIO_BASE_URL } from "./lmstudio";
+import { SYSTEM_AGENT_ID } from "./hooks/shared";
+import { runCoordinatorCommand } from "./tmux-poller";
+import type { SpawnFn } from "./types";
+import { REPO_CODEX_LAUNCH_ID_ENV } from "./runtime-names";
+import { probeCodexAppServer } from "./codex-live-usage";
 
 /** Hook events codex fires that itsybitsy registers a handler for. */
 export type CodexHookEvent = "PreToolUse" | "SessionStart" | "UserPromptSubmit" | "Stop";
@@ -36,6 +40,22 @@ const HOOK_DISPATCHER: Record<CodexHookEvent, string> = {
   UserPromptSubmit: "codex-user-prompt-submit",
   Stop: "codex-stop",
 };
+
+export function codexHookSubcommand(event: CodexHookEvent): string {
+  return HOOK_DISPATCHER[event];
+}
+
+const COORDINATOR_HOOK_SOURCE = "/<session-flags>/config.toml";
+const HOOK_STATE_LABEL: Record<CodexHookEvent, string> = {
+  PreToolUse: "pre_tool_use",
+  SessionStart: "session_start",
+  UserPromptSubmit: "user_prompt_submit",
+  Stop: "stop",
+};
+
+function coordinatorHookKey(event: CodexHookEvent): string {
+  return `${COORDINATOR_HOOK_SOURCE}:${HOOK_STATE_LABEL[event]}:0:0`;
+}
 
 /**
  * Hook events registered on every codex agent spawn, in stable order.
@@ -58,6 +78,10 @@ export interface BuildCodexLaunchArgsInput {
   ibBinaryPath: string;
   /** Agent ID — must satisfy `isValidAgentId`. Interpolated into the hook command. */
   agentId: string;
+  /** Unique startup check for this shared-checkout repo coordinator launch. */
+  repoLaunchId?: string;
+  /** Working directory used to scope project trust for a repo coordinator. */
+  repoCwd?: string;
   /**
    * Absolute path to the agent's directory (the directory that already
    * houses meta.json, agent.log, claude.stderr.log, watchdog.log). Codex's
@@ -116,6 +140,168 @@ export interface CodexGitRoots {
  * Codex config file is written.
  */
 export const CODEX_PERMISSION_PROFILE = "itsybitsy_agent";
+
+/** Coordinator launches need a stable CLI that resolves model-supplied shell
+ * names to known shells and supports the current native permission profiles. */
+export function assertSupportedCoordinatorCodexVersion(stdout: string): void {
+  const version = /^codex-cli (\d+)\.(\d+)\.(\d+)$/.exec(stdout.trim());
+  if (!version || (Number(version[1]) === 0 && Number(version[2]) < 165)) {
+    throw new Error("Coordinators require stable Codex CLI 0.165.0 or newer");
+  }
+}
+
+export async function preflightCoordinatorCodexVersion(executable: string, spawn: SpawnFn): Promise<void> {
+  const result = await runCoordinatorCommand([executable, "--version"], 5_000, spawn, "Codex version check timed out");
+  if (result.code !== 0) throw new Error(`Could not read the Codex CLI version: ${result.error.trim() || `exit ${result.code}`}`);
+  assertSupportedCoordinatorCodexVersion(result.text);
+}
+
+/** The dashboard and an existing tmux server can have different environments.
+ * Keep the Codex configuration and credential store on the home we inspected. */
+export function coordinatorCodexEnvironment(cli?: CodexBackedCli): Record<string, string | undefined> {
+  return {
+    HOME: userHome(),
+    CODEX_HOME: process.env.CODEX_HOME || undefined,
+    ...(cli === "codex" ? { OPENAI_BASE_URL: undefined } : {}),
+  };
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Codex returned an unreadable configuration or hook inventory");
+  }
+  return value as Record<string, unknown>;
+}
+
+/** Verify the same inline declarations and cwd that will be used by the TUI.
+ * This starts no thread. The TUI loads its own configuration after this check,
+ * so runtime trust still relies on the exact hashes and Codex's normal checks. */
+export async function preflightCoordinatorCodexConfig(
+  executable: string, cwd: string, args: readonly string[], spawn: SpawnFn,
+): Promise<void> {
+  const overrides = new Map<string, string>();
+  const argv: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    if (args[index] !== "-c") continue;
+    const flag = args[++index]!;
+    argv.push("-c", flag);
+    const equals = flag.indexOf("=");
+    overrides.set(flag.slice(0, equals), flag.slice(equals + 1));
+  }
+  const provider = JSON.parse(overrides.get("model_provider") ?? '"openai"') as string;
+  const expectedHooks = new Map(CODEX_REGISTERED_EVENTS.map((event) => {
+    const { value: [{ hooks: [hook] }] } = Bun.TOML.parse(`value=${overrides.get(`hooks.${event}`)}`) as {
+      value: [{ hooks: [{ command: string; timeout: number }] }];
+    };
+    return [coordinatorHookKey(event), { event, ...hook }] as const;
+  }));
+  const env: Record<string, string | undefined> = { ...process.env, CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED: "1" };
+  for (const [name, value] of Object.entries(coordinatorCodexEnvironment(provider === "openai" ? "codex" : undefined))) {
+    if (value === undefined) delete env[name];
+    else env[name] = value;
+  }
+  const error = await probeCodexAppServer({
+    command: [executable, ...argv, "app-server", "--listen", "stdio://"],
+    cwd,
+    env,
+    spawn,
+    timeoutMs: 15_000,
+    omitStderr: true,
+    experimentalApi: true,
+    requests: [
+      {
+        method: "configRequirements/read",
+        read(result) {
+          const { requirements } = asRecord(result);
+          if (requirements === null) return;
+          const managed = asRecord(requirements);
+          if (managed.allowManagedHooksOnly === true || managed.hooks != null) {
+            throw new Error("managed hook requirements prevent running only the generated coordinator hooks");
+          }
+          if (managed.featureRequirements != null && asRecord(managed.featureRequirements).plugins === true) {
+            throw new Error("managed configuration requires Codex plugins, which can supply hidden hooks");
+          }
+          if (managed.modelProvider != null && managed.modelProvider !== provider) {
+            throw new Error(`managed configuration requires a different model provider than ${provider}`);
+          }
+        },
+      },
+      {
+        method: "config/read",
+        params: { cwd },
+        read(result) {
+          const config = asRecord(asRecord(result).config);
+          if (asRecord(config.features).plugins !== false) {
+            throw new Error("could not disable Codex plugin discovery for the coordinator");
+          }
+          if (!Array.isArray(config.notify) || config.notify.length !== 0) {
+            throw new Error("could not disable the inherited Codex notify command for the coordinator");
+          }
+          if (config.check_for_update_on_startup !== false) {
+            throw new Error("could not disable the interactive Codex update prompt for the coordinator");
+          }
+          if ((config.model_provider ?? "openai") !== provider) {
+            throw new Error(`effective Codex configuration does not select the ${provider} model provider`);
+          }
+          if (provider === "openai" && (config.openai_base_url !== "" || config.chatgpt_base_url !== CHATGPT_BASE_URL)) {
+            throw new Error("effective Codex configuration overrides the official OpenAI endpoint");
+          }
+          if (provider === LM_STUDIO_PROVIDER) {
+            const definition = asRecord(asRecord(config.model_providers)[provider]);
+            if (definition.base_url !== LM_STUDIO_BASE_URL || definition.wire_api !== "responses" ||
+                definition.requires_openai_auth !== false || definition.auth != null || definition.env_key != null ||
+                definition.experimental_bearer_token != null || definition.http_headers != null || definition.env_http_headers != null) {
+              throw new Error("effective Codex configuration overrides the LM Studio endpoint or authentication");
+            }
+          }
+        },
+      },
+      {
+        method: "hooks/list",
+        params: { cwds: [cwd] },
+        read(result) {
+          const { data } = asRecord(result);
+          if (!Array.isArray(data) || data.length !== 1) throw new Error("Codex returned no hook inventory for the coordinator directory");
+          const entry = asRecord(data[0]);
+          if (entry.cwd !== cwd || !Array.isArray(entry.hooks) || !Array.isArray(entry.errors) ||
+              entry.errors.length || !Array.isArray(entry.warnings) || entry.warnings.length) {
+            throw new Error("could not load the coordinator hook inventory cleanly; check the Codex hook configuration");
+          }
+          for (const row of entry.hooks) {
+            const hook = asRecord(row);
+            const expected = typeof hook.key === "string" ? expectedHooks.get(hook.key) : undefined;
+            if (!expected) {
+              // Managed handlers are always enabled. Codex's startup review also
+              // includes disabled hooks whose declaration has no current approval.
+              const path = typeof hook.sourcePath === "string" ? ` in ${JSON.stringify(hook.sourcePath.slice(0, 512))}` : "";
+              if (hook.enabled !== false || hook.isManaged !== false) {
+                throw new Error(`unexpected enabled Codex hook${path}; remove it, review and disable it, or choose a different coordinator CLI`);
+              }
+              if (hook.trustStatus !== "trusted") {
+                throw new Error(`unreviewed disabled Codex hook${path} would open the startup review; remove it or choose a different coordinator CLI`);
+              }
+              continue;
+            }
+            const eventName = expected.event[0]!.toLowerCase() + expected.event.slice(1);
+            const matcher = expected.event === "PreToolUse" || expected.event === "SessionStart" ? ".*" : null;
+            if (hook.eventName !== eventName || hook.source !== "sessionFlags" || hook.sourcePath !== COORDINATOR_HOOK_SOURCE ||
+                hook.enabled !== true || hook.isManaged !== false || hook.trustStatus !== "trusted" ||
+                hook.handlerType !== "command" || hook.command !== expected.command || hook.async !== false ||
+                hook.matcher !== matcher || hook.timeoutSec !== expected.timeout ||
+                hook.currentHash !== coordinatorHookHash(expected.event, expected.command, expected.timeout)) {
+              throw new Error(`generated Codex ${expected.event} hook is disabled, untrusted, or does not match its coordinator declaration`);
+            }
+            expectedHooks.delete(hook.key as string);
+          }
+          if (expectedHooks.size) {
+            throw new Error(`Codex did not register the generated ${[...expectedHooks.values()].map(({ event }) => event).join(", ")} coordinator hooks`);
+          }
+        },
+      },
+    ],
+  });
+  if (error) throw new Error(`Cannot safely launch the Codex coordinator: ${error}`);
+}
 
 export interface CodexLaunchArgs {
   /** Final flat argv suffix (already includes the `-c flag` pairs). */
@@ -176,6 +362,7 @@ export const FUGU_CODEX_CONFIG_OVERRIDES: readonly string[] = [
 // Codex reserves the built-in `lmstudio` provider name. A dedicated provider
 // sets the exact URL on launch and resume without `--oss` model downloads.
 const LM_STUDIO_PROVIDER = "itsybitsy_lmstudio";
+const CHATGPT_BASE_URL = "https://chatgpt.com/backend-api/";
 const LM_STUDIO_CODEX_CONFIG_OVERRIDES = [
   `model_provider="${LM_STUDIO_PROVIDER}"`,
   `model_providers.${LM_STUDIO_PROVIDER}={name="LM Studio",base_url="${LM_STUDIO_BASE_URL}",wire_api="responses",requires_openai_auth=false}`,
@@ -218,10 +405,43 @@ export function renderCodexHookFlagPayload(
   ibBinaryPath: string,
   agentId: string,
   timeoutSecs: number,
+  repoLaunchId?: string,
 ): string {
-  const cmd = `${ibBinaryPath} hooks ${HOOK_DISPATCHER[event]} ${agentId}`;
+  const cmd = codexHookCommand(event, ibBinaryPath, agentId, repoLaunchId);
   const contextLimit = event === "SessionStart" ? ",additionalContextLimit=0" : "";
-  return `hooks.${event}=[{matcher=".*",hooks=[{type="command",command="${cmd}",timeout=${timeoutSecs}${contextLimit}}]}]`;
+  return `hooks.${event}=[{matcher=".*",hooks=[{type="command",command=${JSON.stringify(cmd)},timeout=${timeoutSecs}${contextLimit}}]}]`;
+}
+
+function codexHookCommand(
+  event: CodexHookEvent, ibBinaryPath: string, agentId: string, repoLaunchId?: string,
+): string {
+  const system = agentId === SYSTEM_AGENT_ID;
+  const protect = system || repoLaunchId !== undefined;
+  const launchEnv = repoLaunchId === undefined ? "" : `${REPO_CODEX_LAUNCH_ID_ENV}=${shellQuote(repoLaunchId)} `;
+  const dispatch = `${launchEnv}${protect ? shellQuote(ibBinaryPath) : ibBinaryPath} hooks ${HOOK_DISPATCHER[event]} ${agentId}`;
+  // Codex treats exit 2 as a block for PreToolUse. Keep the guard in the
+  // command interpreted by Codex so it still runs if ib cannot be started.
+  return protect && (event === "PreToolUse" || event === "UserPromptSubmit")
+    ? `${dispatch} || exit 2`
+    : dispatch;
+}
+
+/** Codex rust-v0.165.0 hashes the sorted JSON form of the normalized matcher
+ * group with one handler. Only PreToolUse and SessionStart use our matcher. */
+function coordinatorHookHash(event: CodexHookEvent, command: string, timeout: number): string {
+  const handler = {
+    ...(event === "SessionStart" ? { additionalContextLimit: 0 } : {}),
+    async: false,
+    command,
+    timeout,
+    type: "command",
+  };
+  const identity = {
+    event_name: HOOK_STATE_LABEL[event],
+    hooks: [handler],
+    ...(event === "PreToolUse" || event === "SessionStart" ? { matcher: ".*" } : {}),
+  };
+  return `sha256:${createHash("sha256").update(JSON.stringify(identity)).digest("hex")}`;
 }
 
 /**
@@ -316,6 +536,9 @@ export function renderCodexPermissionProfileOverrides(
  */
 export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLaunchArgs {
   const { ibBinaryPath, agentId, agentDir } = input;
+  const system = agentId === SYSTEM_AGENT_ID;
+  const repoLaunchId = input.repoLaunchId;
+  const coordinator = system || repoLaunchId !== undefined;
   const timeoutSecs = input.timeoutSecs ?? DEFAULT_CODEX_HOOK_TIMEOUT_SECS;
 
   if (!isCodexSafeBinaryPath(ibBinaryPath)) {
@@ -324,8 +547,11 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
         `Reinstall ib to a path made of printable ASCII with no apostrophes, quotes, or backslashes.`,
     );
   }
-  if (!isValidAgentId(agentId)) {
+  if (!system && !isValidAgentId(agentId)) {
     throw new Error(`Invalid agent id for codex launch: ${JSON.stringify(agentId)}`);
+  }
+  if (repoLaunchId !== undefined && (system || !isValidSessionId(repoLaunchId))) {
+    throw new Error("Invalid repo coordinator Codex launch ID");
   }
   // agentDir is interpolated into the inline `-c log_dir="…"` TOML string
   // which itself sits inside a shell single-quoted argument. Reuse the
@@ -352,6 +578,10 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
       }
       args.push("-c", `model_context_window=${input.contextWindow}`);
     }
+  } else if (coordinator && input.cli === "codex") {
+    // Codex uses its official auth-dependent inference endpoint when
+    // openai_base_url is empty. Preserve API key and ChatGPT login support.
+    args.push("-c", 'model_provider="openai"', "-c", 'openai_base_url=""', "-c", `chatgpt_base_url="${CHATGPT_BASE_URL}"`);
   }
   // Always grant the codex agent write access to the entire coordinator home
   // (`~/.itsybitsy/`). Outside our kernel sandbox Codex's own sandbox only
@@ -368,7 +598,7 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
         `Reinstall ib so the coordinator home lives at a path made of printable ASCII with no apostrophes, quotes, or backslashes.`,
     );
   }
-  args.push("--add-dir", coordinatorHome);
+  if (!system) args.push("--add-dir", coordinatorHome);
   // macOS only: grant write access to ~/Library/Caches. macOS toolchains
   // (SwiftPM, xcodebuild's manifest loader, Homebrew helpers, Xcode itself)
   // write diagnostics, package manifests, and intermediate artifacts here
@@ -385,7 +615,7 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
   // `Library/Caches` — which codex would either reject or resolve relative to
   // its cwd (the worktree), silently widening the worktree allowlist without
   // granting the intended cache directory.
-  if (process.platform === "darwin") {
+  if (!system && process.platform === "darwin") {
     const libraryCaches = join(userHome(), "Library", "Caches");
     if (!isCodexSafeBinaryPath(libraryCaches)) {
       throw new Error(
@@ -405,7 +635,7 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
     args.push("--add-dir", root);
   }
   for (const event of CODEX_REGISTERED_EVENTS) {
-    args.push("-c", renderCodexHookFlagPayload(event, ibBinaryPath, agentId, timeoutSecs));
+    args.push("-c", renderCodexHookFlagPayload(event, ibBinaryPath, agentId, timeoutSecs, repoLaunchId));
   }
   // Disable codex's native multi-agent collaboration tools (spawn_agent,
   // send_input, resume_agent, wait_agent, close_agent). All sub-agent spawning
@@ -414,6 +644,35 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
   // side enforces this via the intercept-task hook; this is the codex
   // equivalent — codex's native tools cannot fire if the feature is off.
   args.push("-c", "features.multi_agent=false");
+  if (coordinator) {
+    const cwd = system ? getCoordinatorHome() : input.repoCwd;
+    if (!cwd || !isAbsolute(cwd) || !isCodexSafeBinaryPath(cwd)) {
+      throw new Error("Codex coordinator requires an absolute, quote-safe working directory");
+    }
+    const states = CODEX_REGISTERED_EVENTS.map((event) => {
+      const hash = coordinatorHookHash(event, codexHookCommand(event, ibBinaryPath, agentId, repoLaunchId), timeoutSecs);
+      return `${JSON.stringify(coordinatorHookKey(event))}={enabled=true,trusted_hash="${hash}"}`;
+    });
+    args.push(
+      "-c", `hooks.state={${states.join(",")}}`,
+      "-c", `projects={${JSON.stringify(cwd)}={trust_level="trusted"}}`,
+      "-c", "features.hooks=true",
+      "-c", "features.plugins=false",
+      "-c", "notify=[]",
+      "-c", "check_for_update_on_startup=false",
+      // A shared daemon can keep an already-running thread's old config on resume.
+      "--no-daemon",
+    );
+  }
+  if (system) {
+    args.push("-c", 'web_search="disabled"', "-c", "features.image_generation=false", "-c", "allow_login_shell=false");
+  }
+  if (repoLaunchId !== undefined) {
+    args.push("-c", "allow_login_shell=false");
+    if (input.cli !== "lmstudio" && input.cli !== "fugu") {
+      args.push("-c", 'web_search="disabled"', "-c", "features.image_generation=false");
+    }
+  }
   // Allow outbound network access. Claude agents already have unrestricted
   // network; matching that for codex unblocks SwiftPM / package-manager
   // fetches (e.g. xcodebuild resolving GitHub-hosted deps). Outside our kernel
@@ -454,10 +713,11 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
   args.push("-c", "tui.show_tooltips=false");
   // LM Studio has no ChatGPT limits. The directory also anchors the footer
   // before the first turn reports any context usage.
-  const statusLine = input.cli === "lmstudio"
-    ? 'tui.status_line=["model-with-reasoning","current-dir","context-remaining"]'
-    : 'tui.status_line=["model-with-reasoning","context-remaining","five-hour-limit","weekly-limit"]';
-  args.push("-c", statusLine);
+  const statusLine = ["model-with-reasoning"];
+  if (system || input.cli === "lmstudio") statusLine.push("current-dir");
+  statusLine.push("context-remaining");
+  if (input.cli !== "lmstudio") statusLine.push("five-hour-limit", "weekly-limit");
+  args.push("-c", `tui.status_line=${JSON.stringify(statusLine)}`);
   // Keep codex on the terminal's normal screen instead of the alternate
   // screen. Since codex 0.158.0 the TUI defaults to the alternate screen, and
   // tmux keeps NO scrollback for an alternate-screen pane (measured:

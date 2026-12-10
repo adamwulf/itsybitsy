@@ -248,6 +248,9 @@ describe("parseCodexContextRemaining", () => {
     expect(hasReadyCodexComposer("› Ask Codex to do anything\n  GPT-6.2-Astra high · Context 45% left\n")).toBe(false);
     expect(hasReadyCodexComposer("› \x1b[2mAsk Codex to do anything\x1b[0m\n  GPT-6.2-Astra high · Context 45% left\n")).toBe(true);
     expect(hasReadyCodexComposer("›\n  fugu high · Context 28% left\n")).toBe(true);
+    expect(hasReadyCodexComposer("›\n  local/model high · ~/.itsybitsy\n  ? for shortcuts\n\x1b[0m\n")).toBe(true);
+    expect(hasReadyCodexComposer("›\n  73% context left\n")).toBe(true);
+    expect(hasReadyCodexComposer("›\n  local/model high · Context 73% left\n  ctrl+c to interrupt\n")).toBe(false);
 
     expect(hasClaudeDraft("──────\n❯ draft text\n──────\n? for shortcuts\n")).toBe(true);
     expect(hasClaudeDraft("──────\n❯\nsecond line\n──────\n? for shortcuts\n")).toBe(true);

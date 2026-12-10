@@ -10,7 +10,7 @@
  */
 
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
-import { mkdtemp, rm, mkdir } from "fs/promises";
+import { chmod, mkdtemp, rm, mkdir, realpath } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -23,7 +23,7 @@ import { stripItsybitsyWrapper, buildSkillsSection } from "./agent-instructions-
 import { CODEX_REGISTERED_EVENTS } from "./codex-config";
 import { setUserHome, resetUserHome } from "./home";
 import { sandboxDenialExecPrefix, sandboxDenialScriptPreamble } from "./sandbox-log-launch";
-import { AGENT_LAUNCH_HEADER } from "./runtime-names";
+import { AGENT_LAUNCH_HEADER, REPO_CODEX_LAUNCH_ID_ENV } from "./runtime-names";
 import { shellQuote } from "./validation";
 
 // Enabled-mode wrapper fixtures. Builders require the complete pair only when
@@ -47,6 +47,87 @@ const unwrappedLaunchLines = (content: string) =>
 // Every shell-quoted permission-profile `-c` payload, in order.
 const profileFlags = (content: string) =>
   content.match(/'(?:default_permissions|permissions\.itsybitsy_agent)[^']*'/g) ?? [];
+
+test.each(["start", "resume"])("shared checkout %s records the same PID and enables live repo hooks", async (phase) => {
+  const root = await mkdtemp(join(tmpdir(), "ib-codex-shared-script-"));
+  try {
+    const checkout = join(root, "shared checkout");
+    const agentDir = join(root, "runtime");
+    await mkdir(checkout);
+    await mkdir(agentDir);
+    const pidFile = join(agentDir, "recorded-pid");
+    const observation = join(agentDir, "observed-launch");
+    const fakeIb = join(root, "bin with spaces", "ib");
+    const fakeCodex = join(root, "fake codex");
+    const exitScript = join(agentDir, "exit-check.sh");
+    const launchId = crypto.randomUUID();
+    await mkdir(join(root, "bin with spaces"));
+    await Bun.write(fakeIb, `#!/bin/sh
+if [ "$1" = hooks ]; then
+    printf '%s\\n' "$${REPO_CODEX_LAUNCH_ID_ENV}" "$@"
+    exit 0
+fi
+[ "$1" = write-pid ] && [ "$2" = project ] || exit 80
+printf '%s\\n' "$3" > ${shellQuote(pidFile)}
+`);
+    await Bun.write(fakeCodex, `#!/bin/sh
+[ "$$" = "$(cat ${shellQuote(pidFile)})" ] || exit 81
+printf '%s\\0' "$(pwd -P)" "$@" > ${shellQuote(observation)}
+`);
+    await Bun.write(exitScript, "#!/bin/sh\nexit 0\n");
+    for (const path of [fakeIb, fakeCodex, exitScript]) await chmod(path, 0o755);
+    const prompt = join(agentDir, "prompt.txt");
+    await Bun.write(prompt, "Coordinate the 'review'.\n");
+    const common = {
+      ...disabledFields(), agentId: "project", ibBinaryPath: fakeIb, agentDir,
+      sharedCheckout: { path: checkout, codexBinary: fakeCodex, launchId },
+      cli: phase === "start" ? "codex" as const : "lmstudio" as const,
+      codexModel: phase === "start" ? "gpt-5.4-mini" : "local/model",
+      contextWindow: 8192,
+      absMetaJson: join(agentDir, "meta.json"), absExitScript: exitScript,
+      absAgentLog: join(agentDir, "agent.log"), absStderrLog: join(agentDir, "stderr.log"),
+    };
+    const script = join(agentDir, `${phase}.sh`);
+    const content = phase === "start" ? buildCodexStartContent({ ...common, absPromptFile: prompt })
+      : buildCodexResumeContent({ ...common, codexSessionId: "019e7b21-cb7d-7f23-8674-11036ed141ef" });
+    expect(content).toContain("allow_login_shell=false");
+    await Bun.write(script, content);
+    const proc = Bun.spawn(["/bin/bash", script], { cwd: root, env: { PATH: "/usr/bin:/bin" }, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    expect(await proc.exited).toBe(0);
+    const [cwd, ...argv] = (await Bun.file(observation).text()).split("\0").slice(0, -1);
+    expect(cwd).toBe(await realpath(checkout));
+    expect(argv[0]).toBe(phase === "start" ? "-m" : "resume");
+    expect(argv).not.toContain("Coordinate the 'review'.");
+    expect(argv).toEqual(expect.arrayContaining([
+      "--no-daemon", "features.hooks=true", "features.plugins=false", "allow_login_shell=false",
+      'web_search="disabled"', "features.image_generation=false",
+    ]));
+    expect(argv).not.toContain("--dangerously-bypass-hook-trust");
+    if (phase === "resume") {
+      expect(argv).toEqual(expect.arrayContaining([
+        "019e7b21-cb7d-7f23-8674-11036ed141ef", "--model=local/model",
+        'model_provider="itsybitsy_lmstudio"', "model_context_window=8192",
+      ]));
+    }
+    const commands = ["PreToolUse", "UserPromptSubmit"].map((event) => {
+      const payload = argv.find(arg => arg.startsWith(`hooks.${event}=`));
+      return JSON.parse(payload!.match(/command=("(?:[^"\\]|\\.)*")/)![1]!);
+    });
+    for (const [i, command] of commands.entries()) {
+      const response = Bun.spawnSync(["/bin/sh", "-c", command], { stdout: "pipe", stderr: "pipe" });
+      expect(response.exitCode, response.stderr.toString()).toBe(0);
+      expect(response.stdout.toString().trim().split("\n")).toEqual([
+        launchId, "hooks", i === 0 ? "codex-pre-tool-use" : "codex-user-prompt-submit", "project",
+      ]);
+    }
+    await rm(fakeIb);
+    for (const command of commands) {
+      expect(Bun.spawnSync(["/bin/sh", "-c", command], { stdout: "pipe", stderr: "pipe" }).exitCode).toBe(2);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 describe("buildCodexStartContent — launch line", () => {
   const baseInput = () => ({

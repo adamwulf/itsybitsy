@@ -8,7 +8,7 @@
 import { isCodexStatusLine, parseCodexState, stripAnsi, stripTrailingBlanks } from "./parse-state";
 
 /** Codex v0.174+ secondary hint line that appears directly beneath the main status bar. */
-export const CODEX_SECONDARY_HINT_LINE = /^(?:←\s*for agents\b|\?\s*for shortcuts\b|esc (?:twice )?to interrupt\b)/i;
+export const CODEX_SECONDARY_HINT_LINE = /^(?:←\s*for agents\b|\?\s*for shortcuts\b|(?:esc|ctrl\+c) (?:twice )?to interrupt\b)/i;
 
 // Match the gauge as a whole footer item. Codex separates items with a dot
 // or column padding. Key bindings, mode labels and warnings are configurable.
@@ -68,13 +68,13 @@ export function findCodexFooterIndex(lines: string[]): number {
 }
 
 /** A recognized, empty Codex composer is safe for queued input. */
-export function hasReadyCodexComposer(tmuxOutput: string): boolean {
-  const rawLines = stripTrailingBlanks(tmuxOutput.split("\n"));
-  if (rawLines.length === 0) return false;
-  const plainLines = rawLines.map(stripAnsi);
+export function hasReadyCodexComposer(tmuxOutput: string, options?: { allowCompletedTurn?: boolean }): boolean {
+  const rawLines = tmuxOutput.split("\n");
+  const plainLines = stripTrailingBlanks(rawLines.map(stripAnsi));
+  if (plainLines.length === 0) return false;
 
   const paneState = parseCodexState(plainLines.join("\n")).state;
-  if (paneState === "running" || paneState === "complete") return false;
+  if (paneState === "running" || (paneState === "complete" && !options?.allowCompletedTurn)) return false;
   const footerIdx = findCodexFooterIndex(plainLines);
   if (footerIdx < 0) return false;
   if (plainLines.slice(footerIdx).some(line => /\bto (?:queue message|interrupt)\b/i.test(line))) return false;

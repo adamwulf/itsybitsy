@@ -26,6 +26,7 @@
 import { existsSync } from "node:fs";
 import { agentWorktreePath } from "../agents";
 import type { Agent, PendingQuestion, RemoteEntry } from "../agents";
+import { agentReviewBase, SHARED_CHECKOUT_HEAD_LABEL } from "../agent-review-base";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import {
   acknowledgeQuestion, mergeAgent, mergeCheckAgent, nukeAgent, pauseAgent, reassignAgent, renameAgent, resumeAgent, retireAgent,
@@ -43,7 +44,7 @@ import { clampSnapshotWidth, remoteSnapshotPrefix, saveRemoteSnapshotCopy, saveR
 import { openInGhostty } from "../ghostty";
 import { openRemoteTerminal } from "../peers/terminal-window";
 import { remoteTerminalDenial } from "../peers/remote-start-caller";
-import { EMPTY_DIFF, MissingDiffBaseError, prepareDiffCopy, type AgentDiff, type AgentDiffBase } from "../peers/agent-diff";
+import { EMPTY_DIFF, MissingDiffBaseError, prepareDiffCopy, SHARED_CHECKOUT_DIFF_REF, type AgentDiff, type AgentDiffBase } from "../peers/agent-diff";
 import type { ActionCtx } from "./agent-actions";
 import { reassignCandidates } from "./agent-forest";
 import { agentDisplayName } from "./agent-tree";
@@ -189,13 +190,12 @@ export interface AgentHandle extends RowAccess, MessageRecipient {
    */
   diffDirectory(): Promise<string>;
   /**
-   * `O`: the directory the diff tool runs in and the manager's branch it
-   * diffs against (`agent/<manager>`): the worktree and its manager's branch
-   * locally, a copy of the worktree and of the manager's branch tip from its
-   * machine remotely (SPEC §20.4). It fails as {@link diffDirectory} does,
-   * with `O`'s notices (no manager, no manager branch, an empty diff).
+   * `O`: the directory the diff tool runs in and the manager's current ref
+   * (its branch tip or shared checkout HEAD). For a remote agent, the tool
+   * opens a copy of the worktree and manager's tip (SPEC §20.4).
+   * It fails as {@link diffDirectory} does, with `O`'s notices.
    */
-  diffVsManager(): Promise<{ cwd: string; ref: string }>;
+  diffVsManager(): Promise<{ cwd: string; ref: string; label: string }>;
   /**
    * `C`: open its session in a terminal. Returns false when it refused, with
    * a notice (no session, or the startup caller's denial for a peer).
@@ -326,16 +326,18 @@ function remoteRecipient(ctx: HandleCtx, remote: RemoteMessageEntry): MessageRec
  */
 export function worktreeDiff(
   agent: Agent,
-  resolveBase?: (cwd: string, agent: Agent) => Promise<{ ref: string } | { error: string }>,
-): Promise<{ cwd: string; ref: string }> {
+  resolveBase?: (cwd: string, agent: Agent) => Promise<{ ref: string; label: string } | { error: string }>,
+): Promise<{ cwd: string; ref: string; label: string }> {
   const cwd = agentWorktreePath(agent);
   if (!existsSync(cwd)) throw new Error("Worktree no longer exists — agent may have been merged");
   return (async () => {
     let ref: string;
+    let label = "merge-base with main";
     if (resolveBase) {
       const base = await resolveBase(cwd, agent);
       if ("error" in base) throw new Error(base.error);
       ref = base.ref;
+      label = base.label;
     } else {
       const base = await Bun.$`git merge-base HEAD main`.cwd(cwd).quiet().nothrow();
       if (base.exitCode) throw new Error("Could not determine merge-base with main");
@@ -343,28 +345,31 @@ export function worktreeDiff(
     }
     const check = await Bun.$`git diff --quiet ${ref}`.cwd(cwd).quiet().nothrow();
     if (check.exitCode === 0) throw new Error(EMPTY_DIFF);
-    return { cwd, ref };
+    return { cwd, ref, label };
   })();
 }
 
 /**
- * `O`'s base for a local agent: its manager's branch TIP (not the merge-base),
- * so the diff shows the worker's changes alongside the inverse of whatever
- * the manager's branch has accumulated since the worker was spawned. Or the
- * notice for why there is none.
+ * `O`'s base for a local agent: its manager's current ref,
+ * so the diff shows the worker's changes alongside the inverse of any changes
+ * the manager has committed since the worker forked.
  */
-async function managerBranchBase(cwd: string, agent: Agent): Promise<{ ref: string } | { error: string }> {
+async function managerDiffBase(cwd: string, agent: Agent): Promise<{ ref: string; label: string } | { error: string }> {
   const manager = agent.meta.manager;
   if (!manager) return { error: "Agent has no manager — use 'o' to diff against main" };
-  const managerBranch = `agent/${manager}`;
+  const base = await agentReviewBase(agent, async cmd => {
+    const result = await Bun.$`${cmd}`.quiet().nothrow();
+    return { stdout: result.text(), stderr: result.stderr.toString().trim(), exitCode: result.exitCode };
+  });
+  if ("error" in base) return base;
   const verifyProc = Bun.spawn(
-    ["git", "rev-parse", "--verify", "--quiet", managerBranch],
+    ["git", "rev-parse", "--verify", "--quiet", base.ref],
     { cwd, stdout: "ignore", stderr: "ignore" },
   );
   if ((await verifyProc.exited) !== 0) {
-    return { error: `Manager branch ${managerBranch} not found — manager may have been merged or retired` };
+    return { error: `Manager branch ${base.label} not found — manager may have been merged or retired` };
   }
-  return { ref: managerBranch };
+  return base;
 }
 
 /**
@@ -557,7 +562,7 @@ export function localAgentHandle(ctx: HandleCtx, agent: Agent): AgentHandle {
       ? grantAgentPermission(agent, change.allow)
       : setAgentSpawnCapability(agent, change.canSpawnChildren),
     diffDirectory: () => worktreeDiff(agent).then(({ cwd }) => cwd),
-    diffVsManager: () => worktreeDiff(agent, managerBranchBase),
+    diffVsManager: () => worktreeDiff(agent, managerDiffBase),
     openTerminal: () => {
       const session = agent.meta.tmux_session;
       if (!session) { ctx.setNotice("No active tmux session", "error"); return false; }
@@ -729,10 +734,10 @@ export function remoteAgentHandle(ctx: HandleCtx, row: RemoteAgentEntry): AgentH
       (err) => ({ ok: false, error: (err as Error).message }),
     ),
     diffDirectory: () => diffCopy("main").then(({ cwd }) => cwd),
-    // The copy has the manager's branch under the name its machine gave, so the tool and its notice name it as a local O does.
     diffVsManager: () => diffCopy("manager").then(({ cwd, diff }) => {
       if (!diff.manager) throw new Error("Malformed agent-diff header");
-      return { cwd, ref: diff.manager.ref };
+      const { ref } = diff.manager;
+      return { cwd, ref, label: ref === SHARED_CHECKOUT_DIFF_REF ? SHARED_CHECKOUT_HEAD_LABEL : ref };
     }),
     openTerminal: () => {
       // A local tmux session running `ib peer attach` (SPEC §20.5), under the

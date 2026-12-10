@@ -7663,6 +7663,7 @@ describe("readAgentMeta mtime cache", () => {
       paths: true,
       sandbox: true,
       toolsIgnoringPaths: true,
+      repo_codex_startup: true,
     };
 
     // Construct a meta with every known nested mutable field populated.

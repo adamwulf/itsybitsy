@@ -29,6 +29,7 @@ import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory"
 import { isValidPeerSenderIdSegment } from "./validation";
 import { isCurrentAckOwner, type AckOwner } from "./ack-ownership";
 import { isCodexBackedCli, metadataCliOrClaude, type AgentCli } from "./agent-cli";
+import type { RepoCodexStartup } from "./repo-codex-startup";
 
 /** States that can be written to meta.json */
 export type MetaState = "creating" | "running" | "waiting" | "complete" | "stopped";
@@ -82,6 +83,8 @@ export interface AgentMeta {
    * claude agents leave it unset (they reuse the generated `session_id` UUID).
    */
   codex_session_id?: string;
+  /** Per-launch policy check for a shared-checkout Codex repo coordinator. */
+  repo_codex_startup?: RepoCodexStartup;
   /**
    * Antigravity CLI (`agy`) agents track their conversation UUID here for
    * `agy --conversation <uuid>` resume (SPEC-ANTIGRAVITY-CLI.md D12). Captured
@@ -102,6 +105,8 @@ export interface AgentMeta {
   queue_key?: string;
   prompt: string;
   manager: string | null;
+  /** Manager whose shared checkout supplied this agent's worktree base at spawn. */
+  shared_checkout_manager?: string;
   created: string;
   created_epoch: number;
   worktree: boolean;
@@ -1770,6 +1775,7 @@ export function agentIdentityError(meta: Record<string, unknown> | null, directo
 function copyAgentMeta(meta: AgentMeta): AgentMeta {
   return {
     ...meta,
+    repo_codex_startup: meta.repo_codex_startup ? { ...meta.repo_codex_startup } : undefined,
     spawned_by: meta.spawned_by ? { ...meta.spawned_by } : meta.spawned_by,
     paths: meta.paths
       ? {
@@ -2239,7 +2245,7 @@ export type FlatEntry =
   /** `repoName` is the display name shown; `repoRegistryName` keys the row (SPEC §17.1). */
   | { kind: "repo-header"; repoName: string; repoRegistryName: string; repoPath: string; hasAgents: boolean; hasRunningAgents: boolean; hasNonStoppedAgents: boolean }
   | { kind: "parent-header"; parentDir: string; displayName: string }
-  | { kind: "system-coordinator"; state: string; age: string }
+  | { kind: "system-coordinator"; state: string; age: string; model?: string }
   | RemoteEntry;
 
 /**
@@ -2423,7 +2429,7 @@ export function buildParentDisplayNames(parentDirs: string[]): Map<string, strin
 export function flattenAgentTree(
   roots: Agent[],
   repos: string[] | { name: string; path: string; registryName?: string }[] = [],
-  coordinator?: { state: string; age: string },
+  coordinator?: { state: string; age: string; model?: string },
   groupByParent: boolean = false,
 ): FlatEntry[] {
   // Normalize to {name, path} format
@@ -2442,7 +2448,7 @@ export function flattenAgentTree(
 
   // Prepend system coordinator entry before all repo headers
   if (coordinator) {
-    result.push({ kind: "system-coordinator", state: coordinator.state, age: coordinator.age });
+    result.push({ kind: "system-coordinator", ...coordinator });
   }
 
   // Emit `trees` (depth first) with connectors from the one connector
@@ -3603,6 +3609,8 @@ export type TerminateOutcome =
 export interface TerminateProcessOptions {
   /** PID to terminate. Must be a finite positive integer. */
   pid: number;
+  /** When supplied, recheck this process identity before each signal. */
+  pidEpoch?: number;
   /** Short label identifying the call site for watch.log ([terminate] label=…).
    *  Recommended values: "claude", "lifecycle-orphan", "coordinator-prune". */
   label: string;
@@ -3671,6 +3679,7 @@ export async function terminateProcess(
 ): Promise<TerminateProcessResult> {
   const {
     pid,
+    pidEpoch,
     label,
     agentId,
     repoName,
@@ -3684,6 +3693,7 @@ export async function terminateProcess(
     : "<none>";
   const tmuxLabel = tmuxSession || "<none>";
   const reasonLabel = reason || "<none>";
+  const isCurrent = () => pidEpoch === undefined || isPidIdentityCurrentCtx.fn(pid, pidEpoch);
 
   const log = (outcome: TerminateOutcome): void => {
     logToWatchLog(
@@ -3699,7 +3709,7 @@ export async function terminateProcess(
   }
 
   // 2. Liveness probe — EPERM-aware
-  if (!isPidAliveCtx.fn(pid)) {
+  if (!isPidAliveCtx.fn(pid) || !isCurrent()) {
     log("not-alive");
     return { outcome: "not-alive", killed: true, escalated: false };
   }
@@ -3722,6 +3732,10 @@ export async function terminateProcess(
   }
 
   // 5. SIGKILL escalation
+  if (!isCurrent()) {
+    log("term-exited");
+    return { outcome: "term-exited", killed: true, escalated: false };
+  }
   killPidCtx.fn(pid, "SIGKILL");
   await sleepMsCtx.fn(POLL_INTERVAL_MS);
 
@@ -4262,6 +4276,14 @@ export async function detectAgentStates(
             claudePidReapOpts
           );
         }
+        return;
+      }
+
+      const codexStartup = agent.meta.repo_codex_startup;
+      if (codexStartup && codexStartup.phase !== "ready") {
+        const stopped = agent.meta.state === "stopped" ||
+          (!isRecentlyCreated(agent.meta.created_epoch) && await observe(agent) === "missing");
+        agent.state = stopped ? "stopped" : "creating";
         return;
       }
 

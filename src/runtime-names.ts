@@ -33,6 +33,10 @@ export const AGENT_GIT_EDITOR_ENV = ["GIT_EDITOR=true", "GIT_SEQUENCE_EDITOR=fal
 export const AGENT_LAUNCH_HEADER = '#!/bin/bash\nexport IB_AGENT_DIR="$(cd -- "${0%/*}" && pwd -P)"\nexport ' +
   AGENT_GIT_EDITOR_ENV.join(" ");
 
+/** A launch hint that requires process verification and cannot supply it. */
+export const SHARED_CODEX_LAUNCH_ENV = "IB_SHARED_CODEX_COORDINATOR";
+export const REPO_CODEX_LAUNCH_ID_ENV = "IB_REPO_CODEX_LAUNCH_ID";
+
 export const runtimeDir = (repo: string): string => join(repo, RUNTIME_DIR_NAME);
 /** Historical path for read-only imports. Runtime writers use runtimeDir. */
 export const legacyRuntimeDir = (repo: string): string => join(repo, LEGACY_RUNTIME_DIR_NAME);

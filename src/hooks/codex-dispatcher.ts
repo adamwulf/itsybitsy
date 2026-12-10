@@ -1,8 +1,8 @@
 /**
  * Dispatcher-layer fail-open hardening for the four codex hook subcommands.
  *
- * Codex's hook contract is FAIL-OPEN: any non-zero exit, malformed JSON, or
- * unsupported decision string means the tool call PROCEEDS. The argv parsing
+ * Codex's hook contract is fail-open on most runner and response errors.
+ * An exit status of 2 blocks PreToolUse and UserPromptSubmit. The argv parsing
  * + lazy-import scaffolding in src/index.ts therefore has to be just as
  * defensive as the handler bodies themselves: a thrown ENOENT during the
  * `await import()` of a handler module must NOT propagate, and a missing or
@@ -17,12 +17,12 @@
  *     loader as dependencies so the wiring is exercised end-to-end without
  *     spawning a subprocess.
  *
- * The matching cases in src/index.ts call these dispatchers and exit 0
- * regardless of outcome. See SPEC §5.4 step 7 / §5.5 fail-open mitigation.
+ * The matching cases in src/index.ts use the returned exit code.
  */
 
 import { isValidAgentId } from "../validation";
-import { buildCodexDenyOutput } from "./shared";
+import { buildCodexDenyOutput, SYSTEM_AGENT_ID } from "./shared";
+import { REPO_CODEX_LAUNCH_ID_ENV, SHARED_CODEX_LAUNCH_ENV } from "../runtime-names";
 
 const SESSION_START_NOOP = JSON.stringify({
   hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: "" },
@@ -56,10 +56,10 @@ export interface CodexDispatcherDeps {
  * meaningful no-op — the only safe codex-side fail-open response is a
  * deny payload via `buildCodexDenyOutput`.
  */
-function dispatcherFailureOutput(event: CodexDispatcherEvent, reason: string): string {
+function dispatcherFailureOutput(event: CodexDispatcherEvent, reason: string, blockPrompt = false): string {
   if (event === "pre-tool-use") return buildCodexDenyOutput(reason);
   if (event === "session-start") return SESSION_START_NOOP;
-  if (event === "user-prompt-submit") return USER_PROMPT_SUBMIT_NOOP;
+  if (event === "user-prompt-submit") return blockPrompt ? JSON.stringify({ decision: "block", reason }) : USER_PROMPT_SUBMIT_NOOP;
   return STOP_NOOP;
 }
 
@@ -67,6 +67,10 @@ async function defaultInvokeHandler(
   event: CodexDispatcherEvent,
   agentId: string,
 ): Promise<void> {
+  if (agentId === SYSTEM_AGENT_ID) {
+    const { hookSystemCodexEvent } = await import("./system-codex");
+    return hookSystemCodexEvent(event);
+  }
   if (event === "pre-tool-use") {
     const { hookCodexPreToolUse } = await import("./codex-pre-tool-use");
     return hookCodexPreToolUse(agentId);
@@ -87,6 +91,10 @@ async function defaultInvokeDryRun(
   event: CodexDispatcherEvent,
   agentId: string,
 ): Promise<void> {
+  if (agentId === SYSTEM_AGENT_ID) {
+    const { hookSystemCodexDryRun } = await import("./system-codex");
+    return hookSystemCodexDryRun(event);
+  }
   if (event === "pre-tool-use") {
     const { hookCodexPreToolUseDryRun } = await import("./codex-pre-tool-use");
     return hookCodexPreToolUseDryRun(agentId);
@@ -105,9 +113,8 @@ async function defaultInvokeDryRun(
 
 /**
  * Run a codex hook dispatcher. Never rejects. Returns `{ exitCode }` so the
- * caller decides whether to `process.exit(exitCode)` — for the FAIL-OPEN
- * production path, exitCode is always 0. The dry-run path returns exitCode
- * 1 on failure so the spawn caller can refuse the launch (SPEC §5.4 step 7).
+ * caller can exit 2 if a coordinator's gating response cannot be written.
+ * Dry runs return 1 if the spawn caller should refuse the launch.
  */
 export async function runCodexDispatcher(
   event: CodexDispatcherEvent,
@@ -118,16 +125,26 @@ export async function runCodexDispatcher(
   const write = deps.write ?? ((chunk: string) => process.stdout.write(chunk));
   const invokeHandler = deps.invokeHandler ?? defaultInvokeHandler;
   const invokeDryRun = deps.invokeDryRun ?? defaultInvokeDryRun;
+  const repoLaunch = process.env[REPO_CODEX_LAUNCH_ID_ENV] !== undefined || process.env[SHARED_CODEX_LAUNCH_ENV] === "1";
+  const coordinator = rawAgentId === SYSTEM_AGENT_ID || repoLaunch;
+  const guarded = coordinator && (event === "pre-tool-use" || event === "user-prompt-submit");
+  const writeFailure = (reason: string): { exitCode: number; wrote: string } => {
+    const payload = dispatcherFailureOutput(event, reason, coordinator);
+    try {
+      write(payload);
+    } catch {
+      if (guarded) return { exitCode: 2, wrote: "" };
+    }
+    return { exitCode: 0, wrote: payload };
+  };
 
-  if (!rawAgentId) {
-    const payload = dispatcherFailureOutput(event, "missing agent-id");
-    write(payload);
-    return { exitCode: 0, wrote: payload };
-  }
-  if (!isValidAgentId(rawAgentId)) {
-    const payload = dispatcherFailureOutput(event, "invalid agent-id");
-    write(payload);
-    return { exitCode: 0, wrote: payload };
+  if (!rawAgentId || (rawAgentId !== SYSTEM_AGENT_ID && !isValidAgentId(rawAgentId))) {
+    const reason = rawAgentId ? "invalid agent-id" : "missing agent-id";
+    if (options.dryRun) {
+      process.stderr.write(reason + "\n");
+      return { exitCode: 1, wrote: "" };
+    }
+    return writeFailure(reason);
   }
 
   if (options.dryRun) {
@@ -149,10 +166,6 @@ export async function runCodexDispatcher(
     return { exitCode: 0, wrote: "" };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    const payload = dispatcherFailureOutput(event, `dispatcher load failed: ${msg}`);
-    try {
-      write(payload);
-    } catch { /* even stdout failed; exit 0 silently */ }
-    return { exitCode: 0, wrote: payload };
+    return writeFailure(`dispatcher load failed: ${msg}`);
   }
 }

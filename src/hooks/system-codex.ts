@@ -4,7 +4,7 @@ import { acknowledgeSystemCodexStartup, getCoordinatorHome, buildSystemCoordinat
 import { userHome } from "../home";
 import { isValidSessionId, shellQuote } from "../validation";
 import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
-import { checkIbCommandAccess, checkPathAccess, checkSystemTelegramFilePath, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
+import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSystemTelegramFilePath, literalIbVerb, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
 import type { CodexDispatcherEvent } from "./codex-dispatcher";
 import { buildSystemHookPolicy } from "./paths-table";
 import { buildSystemSessionStartContext } from "./session-start";
@@ -48,6 +48,25 @@ async function loadSystemPolicy(home: string): Promise<PathCheckContext> {
 }
 
 const SYSTEM_SHELL_TOOLS = new Set(["Bash", "exec_command", "shell_command"]);
+const SYSTEM_CODEX_IB_COMMANDS = new Set([
+  "--help", "-h", "help", "--version", "-v",
+  "list", "ls", "agents", "tree", "state", "list-repos", "repos", "status", "diff", "log", "look",
+  "new-agent", "new", "list-types", "list-agent-types", "show-type", "show-agent-type", "list-models", "models",
+  "send", "merge-check", "merge", "retire", "rehire", "resume", "pause", "respawn", "restart", "ack", "notes",
+  "bounce", "export-logs", "tgsend", "tgsendfile", "tgreact", "tgtyping",
+]);
+
+export function systemCodexIbDenial(verb: string | undefined): string | null {
+  return verb !== undefined && SYSTEM_CODEX_IB_COMMANDS.has(verb)
+    ? null
+    : "This ib command is unavailable to the system Codex coordinator. Ask the user to run administrative commands.";
+}
+
+/** The CLI calls this against the actual operand after parsing and shell expansion. */
+export async function assertSystemCodexFileOperand(path: string, tool: "Read" | "Write" = "Read"): Promise<void> {
+  const result = checkSystemFileOperand(path, process.cwd(), await loadSystemPolicy(getCoordinatorHome()), tool);
+  if (result?.decision === "deny") throw new Error(result.reason);
+}
 
 async function checkSystemCodexTool(
   name: string,
@@ -74,8 +93,10 @@ async function checkSystemCodexTool(
     const restriction = coordinatorShellDenial(command);
     if (restriction) return deny(restriction);
     const ibDecision = await checkIbCommandAccess(command, SYSTEM_AGENT_ID, ctx.agentsDir, cwd)
-      ?? checkSystemTelegramFilePath(command, cwd, ctx);
+      ?? checkSystemTelegramFilePath(command, ctx);
     if (ibDecision) return ibDecision;
+    const unavailable = command.trim() === "ib" ? null : systemCodexIbDenial(literalIbVerb(command));
+    if (unavailable) return deny(unavailable);
   }
   return checkPathAccess({ toolName: policyName, invokedToolName: name, toolInput: input, cwd }, ctx);
 }

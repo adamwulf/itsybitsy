@@ -290,6 +290,8 @@ describe("qualified agent addresses", () => {
     await Bun.write(join(system, ".claude", "settings.local.json"), JSON.stringify({ permissions: { allow: ["Bash(ib:*)"] } }));
     await cli.addAgent(app, "foo", { manager: "mgr", state: "waiting" });
     expect(await dispatchHook("claude", "@system", "ib ack @App/foo", system)).toMatchObject({ decision: "allow" });
+    expect(await dispatchHook("claude", "@system", "ib 'nuke' @App/foo", system)).toMatchObject({ decision: "deny" });
+    expect(await dispatchHook("claude", "@system", "ib config list", system)).toMatchObject({ decision: "deny" });
     // A Codex caller needs a bound launch and session. The sentinel alone
     // supplies no authority. Antigravity does not support the system role.
     expect(await dispatchHook("codex", "@system", "ib ack @App/foo", system)).toMatchObject({

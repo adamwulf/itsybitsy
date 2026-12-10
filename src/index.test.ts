@@ -744,6 +744,38 @@ describe("CLI arg parsing", () => {
     expect((onlyAction(result).args[0] as Agent).id).toBe(target.id);
   });
 
+  test("system ancestry cannot use the CLI teardown or configuration commands", async () => {
+    await addTarget();
+    const cwd = join(cli.home, ".itsybitsy");
+    const ancestry = { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true };
+    const teardown = await runCli(["nuke", "agent-x"], { cwd, ancestry, actions: { nukeAgent: "record" } });
+    expect(teardown.exitCode).toBe(1);
+    expect(teardown.stderr).toContain("'@system' cannot run 'ib nuke'");
+    expect(teardown.actions).toEqual([]);
+    const config = await runCli(["config", "get", "channels.telegram.bot_token"], { cwd, ancestry });
+    expect(config.exitCode).toBe(1);
+    expect(config.stderr).toContain("ib config is for the user");
+  });
+
+  test("the Codex system CLI checks path operands and preserves human access", async () => {
+    await addTarget();
+    const cwd = join(cli.home, ".itsybitsy");
+    const ancestry = { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true };
+    await Bun.write(join(cwd, "coordinator-codex-launch.json"), "{}");
+    for (const command of [
+      ["send", "agent-x", "--file", "config.json"],
+      ["tgsendfile", "config.json"],
+      ["new-agent", "--prompt-file", "config.json"],
+    ]) {
+      const result = await runCli(command, { cwd, ancestry });
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("cannot read configuration or identity credentials");
+      expect(result.actions).toEqual([]);
+    }
+    const human = await runCli(["nuke", "agent-x"], { cwd, actions: { nukeAgent: "record" } });
+    expect((onlyAction(human).args[0] as Agent).id).toBe("agent-x");
+  });
+
   test("new-agent without prompt reaches newAgent, which requires one", async () => {
     await cli.addRepo("only-repo");
     const { stderr, exitCode } = await runCli(["new-agent"], { actions: { newAgent: "real" } });

@@ -1397,14 +1397,33 @@ function tokenizeIbOperands(command: string): string[] | null {
   return tokenizeBashPaths(maskHeredocBodies(command), true);
 }
 
+/** Read the verb exactly as a literal shell word, excluding heredoc bodies. */
+export function literalIbVerb(command: string): string | undefined {
+  const words = tokenizeIbOperands(command.replace(/\\\r?\n/g, ""));
+  return literalWord(words?.[1] ?? "");
+}
+
 /** Accept only literal shell words in positions used to authorize an action. */
 function literalWord(raw: string): string | undefined {
   if (!/^(?:[\w@./:+%-]|\\[^\r\n]|'[^']*'|"(?:[^"\\$`]|\\["\\$`])*")+$/.test(raw)) return undefined;
   return splitShellWord(raw).join("");
 }
 
+export function checkSystemFileOperand(path: string, cwd: string, ctx: PathCheckContext, tool: "Read" | "Write" = "Read"): HookDecision | null {
+  if (tool === "Read") {
+    const target = canonicalizeAccessPath(ctx.access, resolve(cwd, path));
+    for (const privateFile of ["config.json", "peer/secret.key"]) {
+      if (target === canonicalizeAccessPath(ctx.access, join(ctx.worktreePath, privateFile))) {
+        return { decision: "deny", reason: "The system coordinator cannot read configuration or identity credentials." };
+      }
+    }
+  }
+  const result = checkFilePath(path, cwd, tool, ctx);
+  return result.decision === "deny" ? result : null;
+}
+
 /** A system Codex attachment is an explicit file read, including relative paths. */
-export function checkSystemTelegramFilePath(command: string, cwd: string, ctx: PathCheckContext): HookDecision | null {
+export function checkSystemTelegramFilePath(command: string, ctx: PathCheckContext): HookDecision | null {
   const words = tokenizeIbOperands(command.replace(/\\\r?\n/g, ""));
   if (!words || literalWord(words[1] ?? "") !== "tgsendfile") return null;
   for (const raw of words.slice(2)) {
@@ -1412,8 +1431,7 @@ export function checkSystemTelegramFilePath(command: string, cwd: string, ctx: P
     const path = relativeToHome === undefined ? literalWord(raw) : join(userHome(), relativeToHome);
     if (path === "--photo" || path === "--document") continue;
     if (!path) return { decision: "deny", reason: "ib tgsendfile requires a literal file path" };
-    const result = checkFilePath(path, cwd, "Read", ctx);
-    return result.decision === "deny" ? result : null;
+    return checkSystemFileOperand(path, ctx.worktreePath, ctx);
   }
   return null;
 }
@@ -1508,6 +1526,8 @@ const IB_EXPORT_LOGS_COMMANDS = new Set(["export-logs"]);
  * not even @system, may run it.
  */
 const IB_PEER_COMMANDS = new Set(["peer"]);
+const IB_NUKE_COMMANDS = new Set(["nuke"]);
+const IB_CONFIG_COMMANDS = new Set(["config"]);
 
 /**
  * `ib notes` shows and changes a registered repo's notes (SPEC §9.3). Every
@@ -1701,7 +1721,7 @@ export async function checkIbCommandAccess(
   // early-return below so even the system coordinator is blocked. It matches
   // `ib nuke <id>`, `ib nuke --force`, and the bare `ib nuke` (nuke-all) form.
   // Agents tear down agents through `ib retire` instead.
-  if (/(?:^|[;&|]\s*)ib\s+nuke(?:\s|$)/.test(normalizedCommand)) {
+  if (containsIbSubcommandInvocation(normalizedCommand, IB_NUKE_COMMANDS)) {
     return {
       decision: "deny",
       reason: "Access denied: 'ib nuke' is a user-only command — ask the user to nuke, or use 'ib retire' to tear down an agent",
@@ -1749,6 +1769,9 @@ export async function checkIbCommandAccess(
   // internal lifecycle entry points above through its Bash tool. Legitimate
   // launch helpers call those commands directly and never enter PreToolUse.
   const system = callingAgentId === SYSTEM_AGENT_ID;
+  if (system && containsIbSubcommandInvocation(normalizedCommand, IB_CONFIG_COMMANDS)) {
+    return { decision: "deny", reason: "Access denied: ib config is for the user. Ask the user to inspect or change configuration" };
+  }
 
   // Outbound Telegram belongs to @system alone: it is the only agent that
   // receives Telegram messages, so it is the only one that replies. Every

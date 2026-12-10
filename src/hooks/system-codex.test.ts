@@ -121,6 +121,7 @@ describe("system Codex hooks", () => {
     for (const command of [
       "ib new-agent --repo another-repo 'review this'",
       "ib send @another-repo/agent-worker 'text; literal'",
+      "ib send @another-repo/agent-worker 'ib nuke and ib config are user commands'",
       "ib merge @another-repo/agent-worker",
       "ib tgsend 'check completed'",
       "ib tgreact 120 👍",
@@ -137,9 +138,14 @@ describe("system Codex hooks", () => {
       "ib tgsendfile peer/secret.key",
       "ib 'tgsendfile' --photo ./peer/secret.key",
       "ib tgsendfile \"$SECRET_FILE\"",
+      "ib tgsendfile config.json",
       "ib peer id",
       "ib hooks codex-session-start @system",
       "ib nuke",
+      "ib 'nuke'",
+      "ib 'config' get channels.telegram.bot_token",
+      "ib config set user.name Example",
+      "ib tgallow 1234",
     ]) {
       expect((await run("pre-tool-use", bash(command))).permissionDecision, command).toBe("deny");
     }

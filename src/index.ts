@@ -1103,6 +1103,21 @@ export async function main() {
     process.exit(1);
   }
 
+  // Hook dispatch authenticates its own launch. The CLI also checks arguments
+  // to coordinator operations after shell expansion and CLI parsing.
+  let systemCodexPolicy: typeof import("./hooks/system-codex") | undefined;
+  if (command && command !== "hooks" && resolveAgentFromCwd(process.cwd())?.agentId === SYSTEM_AGENT_ID) {
+    const { hasSystemCodexLaunchRecord } = await import("./coordinator");
+    if (hasSystemCodexLaunchRecord()) {
+      const { localCliCaller } = await import("./peers/send-caller");
+      if (await localCliCaller.isSystem()) {
+        systemCodexPolicy = await import("./hooks/system-codex");
+        const reason = systemCodexPolicy.systemCodexIbDenial(command);
+        if (reason) throw new Error(reason);
+      }
+    }
+  }
+
   // Per-command help dispatch: `ib <command> --help` (or -h). Handled BEFORE
   // the switch so each case body doesn't need its own help check. Nested
   // subcommands (hooks / team / config / peer / notes) are checked at both layers — e.g.
@@ -1375,6 +1390,7 @@ export async function main() {
       const verbose = args.includes("--verbose") || args.includes("-v");
       const cleanup = args.includes("--cleanup");
       const dryRun = args.includes("--dry-run");
+      if (systemCodexPolicy && cleanup) throw new Error("Only the user can run ib state --cleanup.");
       if (dryRun && !cleanup) {
         console.error("Error: --dry-run only makes sense with --cleanup");
         process.exit(1);
@@ -1826,6 +1842,14 @@ export async function main() {
         console.error("Error: cannot combine -f/--file with an inline message");
         process.exit(1);
       }
+      if (systemCodexPolicy) {
+        if (fromAgent !== undefined && fromAgent !== SYSTEM_AGENT_ID) {
+          throw new Error("The system coordinator can only send as @system. Omit --from.");
+        }
+        for (const path of filePath ? [filePath, ...attachments] : attachments) {
+          await systemCodexPolicy.assertSystemCodexFileOperand(path);
+        }
+      }
 
       const controller = new AbortController();
       const interruptedInput = Promise.withResolvers<void>();
@@ -1974,8 +1998,11 @@ export async function main() {
       const { resolveCallerAgentContext } = await import("./ib-commands");
       try {
         const nukeCaller = await resolveCallerAgentContext(process.cwd());
-        if (nukeCaller) {
-          const callerId = typeof nukeCaller.meta.id === "string" ? nukeCaller.meta.id : "this agent";
+        const { localCliCaller } = await import("./peers/send-caller");
+        const callerId = nukeCaller
+          ? (typeof nukeCaller.meta.id === "string" ? nukeCaller.meta.id : "this agent")
+          : await localCliCaller.isSystem() ? SYSTEM_AGENT_ID : undefined;
+        if (callerId !== undefined) {
           console.error(`Error: '${callerId}' cannot run 'ib nuke' — nuke is a user-only command. Ask the user to nuke the agent, or use 'ib retire' to tear it down.`);
           process.exit(1);
         }
@@ -2254,6 +2281,7 @@ export async function main() {
         }
         else if (arg === "--model") {
           if (!ibArgs[i + 1]) { console.error("Error: --model requires a value"); process.exit(1); }
+          if (systemCodexPolicy) throw new Error("Only the user can set --model when spawning an agent.");
           opts.model = ibArgs[++i];
         }
         else if (arg === "--effort") {
@@ -2274,6 +2302,7 @@ export async function main() {
         }
         else if (arg === "--spawned-by") {
           if (!ibArgs[i + 1]) { console.error("Error: --spawned-by requires a value"); process.exit(1); }
+          if (systemCodexPolicy) throw new Error("The system coordinator spawns as @system. Omit --spawned-by.");
           spawnedByAgentId = ibArgs[++i];
         }
         else if (arg === "--spawned-by-repo") {
@@ -2283,6 +2312,7 @@ export async function main() {
         else if (arg === "--prompt-file" || arg === "-f" || arg === "--file") {
           if (!ibArgs[i + 1]) { console.error(`Error: ${arg} requires a value`); process.exit(1); }
           const promptFilePath = ibArgs[++i]!;
+          await systemCodexPolicy?.assertSystemCodexFileOperand(promptFilePath);
           const promptFile = Bun.file(promptFilePath);
           if (!(await promptFile.exists())) { console.error(`Error: prompt file not found: ${promptFilePath}`); process.exit(1); }
           promptParts.push(await promptFile.text());
@@ -2802,6 +2832,8 @@ export async function main() {
       break;
     }
     case "config": {
+      const { localCliCaller } = await import("./peers/send-caller");
+      if (await localCliCaller.isSystem()) throw new Error("ib config is for the user. Ask the user to inspect or change configuration.");
       const { runConfigCommand } = await import("./config-command");
       await runConfigCommand(args.slice(1));
       break;
@@ -3050,8 +3082,13 @@ export async function main() {
     }
     case "export-logs": {
       // Never loads the iroh addon (src/peers/export-logs.ts).
-      const { runExportLogs } = await import("./peers/export-logs");
-      const code = await runExportLogs(args.slice(1));
+      const { parseExportLogsArgs, runExportLogs } = await import("./peers/export-logs");
+      const exportArgs = args.slice(1);
+      if (systemCodexPolicy) {
+        const parsed = parseExportLogsArgs(exportArgs);
+        if (!("error" in parsed) && parsed.out) await systemCodexPolicy.assertSystemCodexFileOperand(parsed.out, "Write");
+      }
+      const code = await runExportLogs(exportArgs);
       if (code !== 0) process.exit(code);
       break;
     }
@@ -3162,6 +3199,7 @@ export async function main() {
         console.error("Usage: ib tgsendfile <path> [caption] [--photo | --document]");
         process.exit(1);
       }
+      await systemCodexPolicy?.assertSystemCodexFileOperand(filePath);
       const { telegramSendFile } = await import("./ib-commands");
       const result = await telegramSendFile(filePath, { caption, kind });
       if (result.ok) {

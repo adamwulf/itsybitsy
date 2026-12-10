@@ -16,7 +16,7 @@
  *     follow-up notes, and reaction notices — passes `raw: true` for this
  *     reason. (The slash-command passthrough at `/context` etc. also uses raw
  *     mode, but for a different reason: its body is the bare command, not a
- *     `<channel>` block, and must reach Claude Code verbatim.)
+ *     `<channel>` block, and must reach the coordinator CLI verbatim.)
  *   - Startup probe (`probeOnce`) detects a 409 Conflict and returns without
  *     starting the loop. Any other probe outcome (network error, auth fail,
  *     2xx) lets the loop start; the loop's own retry handling absorbs further
@@ -66,7 +66,7 @@
  *     sentence about the echoed id.) The restart-proof complement is
  *     `ib tgsend` echoing the sent `message_id` back to the coordinator,
  *     which puts the id in its own history.
- *   - Telegram slash-command passthrough: an inbound message whose trimmed
+ *   - Claude slash-command passthrough: an inbound message whose trimmed
  *     body is exactly `/context`, `/clear`, or starts with `/compact`
  *     (optionally followed by arguments) is sent raw (no `<channel>`
  *     wrapper, no `[sent by ...]:` prefix) so the coordinator's Claude Code
@@ -77,19 +77,11 @@
  *     once compaction completes; `/clear` gets no coordinator follow-up
  *     (it's a context reset, not a user question) but the dispatcher
  *     replies on Telegram with "Coordinator context is cleared." so the
- *     user sees an acknowledgement. `/restart` and `/respawn` are also
- *     recognized but do NOT pass through to the coordinator's Claude Code
- *     input at all — sending the slash command as raw text proved
- *     unreliable (Claude often treated it as a normal user prompt rather
- *     than a slash command). Instead the dispatcher itself kills the
- *     coordinator tmux session, writes the cleared-marker so the new
- *     session is FRESH (not a resume), starts a new coordinator, waits
- *     for the ready marker, and replies on Telegram with an ack. On
- *     failure the user sees a "Coordinator restart failed/did not reach
- *     ready marker" reply — these commands never enter the offline-prompt
- *     y/n flow. `/usage` is NOT in this set — it opens an interactive
- *     menu the coordinator can't escape, so it flows through the normal
- *     wrapped path like any other message.
+ *     user sees an acknowledgement. For Codex-backed sessions, `/context`
+ *     reads the pane's context gauge and `/compact` accepts a bare command.
+ *     `/restart`, `/respawn`, and Codex-backed `/clear` ask the coordinator
+ *     lifecycle to start a fresh session and report its readiness on
+ *     Telegram. `/usage` follows the normal wrapped text path.
  *     When a batch contains both a slash command and other text from the
  *     same chat, the slash command fires first, then the remaining
  *     messages flow through the normal coalesced path. Slash commands are
@@ -109,8 +101,11 @@
  */
 
 import { InjectionContext } from "../types";
-import { isCoordinatorRestartCommand } from "../coordinator";
+import { isCodexBackedCli, type AgentCli } from "../agent-cli";
+import { parseCodexContextRemaining } from "../autoprompt-pane";
+import { IB_COORDINATOR_SESSION, isCoordinatorRestartCommand } from "../coordinator";
 import { readClaudeUsage } from "../claude-rate-limits";
+import { captureTmuxOutput } from "../tmux-poller";
 import { TelegramClient, abortableSleep, classifyError, TELEGRAM_GETFILE_LIMIT_BYTES } from "./telegram-client";
 import type { PollOutcome } from "./telegram-client";
 import { backoffDelayMs, type BackoffOptions } from "./backoff";
@@ -199,7 +194,7 @@ export const ensureCoordinatorCtx = new InjectionContext<EnsureCoordinatorFn>(de
 /** Injectable restart-coordinator hook. Used by the /restart and /respawn
  *  slash commands to tear down the system coordinator and bring up a FRESH
  *  session (cleared marker written so the prior transcript is not resumed).
- *  Resolves to `true` once the new coordinator's Claude UI is ready, or
+ *  Resolves to `true` once the new coordinator's UI is ready, or
  *  `false` if the new session never reaches the ready marker. Defaults to a
  *  wrapper that calls `discardSystemCoordinator()` then
  *  `ensureSystemCoordinator()` then `waitForCoordinatorReady()`. Tests
@@ -224,8 +219,8 @@ const LOOP_BACKOFF: BackoffOptions = { initialMs: 1_000, maxMs: 30_000 };
 /** Fixed sentinel routed by sendMessage as "[sent by @telegram]:". */
 export const TELEGRAM_SENTINEL = "@telegram";
 
-/** Slash commands recognized on the trimmed body. `/context` and `/clear`
- *  are forwarded to the coordinator verbatim (no `<channel>` wrapper, no
+/** Slash commands recognized on the trimmed body. For Claude, `/context`
+ *  and `/clear` are forwarded verbatim (no `<channel>` wrapper, no
  *  `[sent by ...]:` prefix) — they are Claude Code slash commands the
  *  coordinator session executes directly, and wrapping would break the
  *  recognizer. `/restart` and `/respawn` are recognized here too, but
@@ -324,6 +319,8 @@ export interface DispatcherOptions {
   /** Long-poll seconds per `getUpdates` call. Defaults to the client's 25.
    *  Tests against a fake server pass a small value. */
   pollTimeoutSec?: number;
+  /** Look up the current session because it can be replaced while polling. */
+  getCoordinatorCli?: () => Promise<AgentCli>;
 }
 
 /** A downloadable attachment extracted from a TelegramMessage. The dispatcher
@@ -419,6 +416,7 @@ export class TelegramDispatcher {
   private readonly allowedChatIds: Set<string>;
   private readonly allowedUserIds: Set<string>;
   private readonly chatId: string;
+  private readonly getCoordinatorCli: () => Promise<AgentCli>;
 
   /** Per-coordinator-session mutex. Each entry is a Promise chain — to
    *  acquire, append your work to the chain; subsequent acquirers append
@@ -477,6 +475,7 @@ export class TelegramDispatcher {
     this.allowedChatIds = new Set(opts.allowedChatIds.map(String));
     this.allowedUserIds = new Set(opts.allowedUserIds.map(String));
     this.chatId = String(opts.chatId);
+    this.getCoordinatorCli = opts.getCoordinatorCli ?? (async () => "claude");
     if (opts.initialOffset !== undefined) {
       this.nextOffset = opts.initialOffset;
     }
@@ -985,11 +984,16 @@ export class TelegramDispatcher {
     // FRESH session ourselves; never forward the slash command text to the
     // coordinator (Claude treats it as a normal prompt too often). Acks
     // fire on Telegram only after the new session is ready.
-    if (isCoordinatorRestartCommand(commandName)) {
+    const restart = isCoordinatorRestartCommand(commandName);
+    const codexBacked = !restart && isCodexBackedCli(await this.getCoordinatorCli());
+    const clear = codexBacked && commandName === "/clear";
+    if (restart || clear) {
       try {
         const ready = await restartCoordinatorCtx.fn();
         if (ready) {
-          await this.replyOnTelegram("Coordinator restarted with a fresh session.");
+          await this.replyOnTelegram(clear
+            ? "Coordinator context cleared. A fresh session is ready."
+            : "Coordinator restarted with a fresh session.");
         } else {
           await this.replyOnTelegram(
             "Coordinator restart did not reach ready marker — check ib watch.",
@@ -1000,6 +1004,20 @@ export class TelegramDispatcher {
         logCtx.fn(`Telegram dispatcher: ${commandName} failed: ${msg}`);
         await this.replyOnTelegram(`Coordinator restart failed: ${msg}`);
       }
+      return;
+    }
+
+    if (codexBacked && commandName === "/context") {
+      const pane = await captureTmuxOutput(IB_COORDINATOR_SESSION, 0);
+      const remaining = pane === null ? null : parseCodexContextRemaining(pane);
+      await this.replyOnTelegram(remaining === null
+        ? "The coordinator's context reading is unavailable."
+        : `Coordinator context remaining: ${remaining}%.`);
+      return;
+    }
+
+    if (codexBacked && commandName === "/compact" && trimmed !== commandName) {
+      await this.replyOnTelegram("Use /compact on its own with this coordinator.");
       return;
     }
 
@@ -1016,6 +1034,11 @@ export class TelegramDispatcher {
         );
         return;
       }
+    }
+
+    if (codexBacked && commandName === "/compact") {
+      await this.replyOnTelegram("Coordinator compaction requested.");
+      return;
     }
 
     // Per-command follow-up:
@@ -1146,6 +1169,7 @@ export class TelegramDispatcher {
    *  once per coalesced message batch (or command needing an AI follow-up). */
   private async replyIfWeeklyLimitReached(): Promise<void> {
     try {
+      if (await this.getCoordinatorCli() !== "claude") return;
       const usage = await claudeUsageCtx.fn();
       if (usage.error || (usage.data?.weeklyPct ?? 0) < 100) return;
       const reset = usage.data?.weeklyReset;

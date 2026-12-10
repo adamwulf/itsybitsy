@@ -2239,7 +2239,7 @@ export type FlatEntry =
   /** `repoName` is the display name shown; `repoRegistryName` keys the row (SPEC §17.1). */
   | { kind: "repo-header"; repoName: string; repoRegistryName: string; repoPath: string; hasAgents: boolean; hasRunningAgents: boolean; hasNonStoppedAgents: boolean }
   | { kind: "parent-header"; parentDir: string; displayName: string }
-  | { kind: "system-coordinator"; state: string; age: string }
+  | { kind: "system-coordinator"; state: string; age: string; model?: string }
   | RemoteEntry;
 
 /**
@@ -2423,7 +2423,7 @@ export function buildParentDisplayNames(parentDirs: string[]): Map<string, strin
 export function flattenAgentTree(
   roots: Agent[],
   repos: string[] | { name: string; path: string; registryName?: string }[] = [],
-  coordinator?: { state: string; age: string },
+  coordinator?: { state: string; age: string; model?: string },
   groupByParent: boolean = false,
 ): FlatEntry[] {
   // Normalize to {name, path} format
@@ -2442,7 +2442,7 @@ export function flattenAgentTree(
 
   // Prepend system coordinator entry before all repo headers
   if (coordinator) {
-    result.push({ kind: "system-coordinator", state: coordinator.state, age: coordinator.age });
+    result.push({ kind: "system-coordinator", ...coordinator });
   }
 
   // Emit `trees` (depth first) with connectors from the one connector

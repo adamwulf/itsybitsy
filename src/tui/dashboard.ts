@@ -205,6 +205,7 @@ export class TmuxPaneComponent implements Component {
   statusLines: string[] = [];
   /** When true, render output without requiring an agent (used for coordinator) */
   agentless = false;
+  agentlessModel?: string;
   /**
    * Called by resetForAgent(). The dashboard points it at the feeding poller's
    * redeliverNext(): the poller only delivers changed output, so after a reset
@@ -234,7 +235,7 @@ export class TmuxPaneComponent implements Component {
 
   /** The capture as the agent's CLI draws it, so the view slices the right input box. */
   private syncCli(): void {
-    this.captureView.cli = metadataCliOrClaude(this.agent?.meta.model);
+    this.captureView.cli = metadataCliOrClaude(this.agent?.meta.model ?? this.agentlessModel);
   }
 
   /**
@@ -2951,9 +2952,10 @@ export class DashboardComponent implements Component {
       );
     }
     this.agentTree.setFlatList(flatList);
-    this.noteSystemCoordinatorState(
-      flatList.find((e): e is Extract<FlatEntry, { kind: "system-coordinator" }> => e.kind === "system-coordinator")?.state,
-    );
+    const coordinator = flatList.find(entry => entry.kind === "system-coordinator");
+    this.noteSystemCoordinatorState(coordinator?.state);
+    this.coordinatorPane.agentlessModel = coordinator?.model;
+    this.infoPanel.systemCoordinatorModel = coordinator?.model;
     // §17.1 (user-confirmed startup behavior): on the VERY FIRST populate with a
     // non-empty list, auto-select the first row — the old `ib watch` default.
     // One-time guard: after it fires, later refreshes preserve the user's

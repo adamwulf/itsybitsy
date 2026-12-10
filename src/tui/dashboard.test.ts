@@ -6804,6 +6804,25 @@ describe("coordinator TmuxPoller (Phase 47c)", () => {
     expect(dashboard.sidebar.coordinatorPane).toBe(dashboard.coordinatorPane);
   });
 
+  test.each([
+    ["codex:gpt-5.5", "  gpt-5.5 high · Context 48% left"],
+    ["lmstudio:local/model", "  local/model high · ~/.itsybitsy · Context 48% left"],
+  ])("uses the reported %s model in the coordinator pane", (model, footer) => {
+    const dashboard = makeDashboard();
+    dashboard.onUpdate([], [{ ...makeFlatSystemCoordinator(), model }], []);
+
+    const pane = dashboard.coordinatorPane;
+    pane.trimInputSeparator = true;
+    pane.rawOutput = `• Standing by.\n\n› Ask Codex to do anything\n\n${footer}\n`;
+    pane.parseStatusLines(80);
+
+    expect(dashboard.agentTree.isSystemCoordinatorSelected).toBe(true);
+    expect(dashboard.infoPanel.render(80).join("\n")).toContain(model);
+    expect(pane.statusLines).toEqual([footer]);
+    expect(pane.getWrapped(80).join("\n")).toContain("Standing by.");
+    expect(pane.getWrapped(80).join("\n")).not.toContain("Ask Codex");
+  });
+
   test("startPolling and stopPolling manage coordinator poller lifecycle", () => {
     const dashboard = makeDashboard();
     // Before startPolling, coordinator pane has no output

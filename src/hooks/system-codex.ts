@@ -1,6 +1,6 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { acknowledgeSystemCodexStartup, getCoordinatorHome, buildSystemCoordinatorSettings, getVerifiedSystemCodexLaunch, isSystemCodexSession, recordSystemCodexSession, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
+import { acknowledgeSystemCodexStartup, getCoordinatorHome, buildSystemCoordinatorSettings, getVerifiedSystemCodexLaunch, isSystemCodexSession, observeSystemCodexPrompt, recordSystemCodexSession, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
 import { userHome } from "../home";
 import { isValidSessionId, shellQuote } from "../validation";
 import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
@@ -173,7 +173,10 @@ async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, o
     if (!isSystemCodexSession(launch, sessionId, home)) {
       return deny("System Codex has no verified hook handshake for this session");
     }
-    if (event === "user-prompt-submit") return "{}";
+    if (event === "user-prompt-submit") {
+      observeSystemCodexPrompt(launch, sessionId);
+      return "{}";
+    }
     const toolInput = object(data.tool_input);
     if (typeof data.tool_name !== "string" || !toolInput) {
       return deny("Invalid system Codex tool input");

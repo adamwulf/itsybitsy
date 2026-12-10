@@ -1935,6 +1935,7 @@ describe("system Codex coordinator lifecycle", () => {
   let extraNative: boolean;
   let pin: string;
   let conversation: string;
+  let failConversationPublish: boolean;
   let panePid: number;
   let originalPane: string;
   let paneInMode: boolean;
@@ -1980,6 +1981,7 @@ describe("system Codex coordinator lifecycle", () => {
     nativePid = 102;
     extraNative = false;
     pin = conversation = "";
+    failConversationPublish = false;
     receipt = "";
     panePid = 101;
     originalPane = "%22";
@@ -2055,8 +2057,13 @@ describe("system Codex coordinator lifecycle", () => {
         } else if (body.includes("capture-pane")) {
           stdout = `ib-pane:${receipt}:${Number(paneInMode)}:0\n${output}`;
         } else if (body.endsWith("ib-conversation-set")) {
-          conversation = /@ib-system-conversation (\S+)/.exec(body)![1]!;
-          stdout = "ib-conversation-set";
+          if (failConversationPublish) {
+            failConversationPublish = false;
+            code = 1;
+          } else {
+            conversation = /@ib-system-conversation (\S+)/.exec(body)![1]!;
+            stdout = "ib-conversation-set";
+          }
         } else if (body.startsWith("set-option")) {
           pin ||= /@ib-system-codex-native (\d+:\d+)/.exec(body)![1]!;
           stdout = `ib-coordinator\t${originalPane}\t0\t${panePid}\t${screenCommand}\t${launchNonce}\t${pin}`;
@@ -2525,6 +2532,21 @@ describe("system Codex coordinator lifecycle", () => {
     expect((await drainOutbox(agent, home)).ok).toBe(true);
     expect(writes).toEqual(change === "submitted clear" ? [framed("/clear")] : []);
     expect(await readOutbox(home)).toEqual([]);
+  });
+
+  test("recovers Codex commands after a one-shot conversation publication failure", async () => {
+    await select("codex:gpt-5.4");
+    await ensureSystemCoordinator();
+    const original = (await captureSystemCodexCoordinator())!;
+    const launch = (await getVerifiedSystemCodexLaunch())!;
+    failConversationPublish = true;
+    expect(await recordSystemCodexSession(launch, crypto.randomUUID(), home, "clear")).toBe(true);
+    expect(conversation).toEndWith(original.commandTarget);
+    expect(await sendSystemCodexDraft(launch, "/clear", crypto.randomUUID(), original.commandTarget)).not.toBeNull();
+    const recovered = (await captureSystemCodexCoordinator())!;
+    expect(recovered.commandTarget).not.toBe(original.commandTarget);
+    expect(await sendSystemCodexDraft(launch, "/clear", crypto.randomUUID(), recovered.commandTarget)).toBeNull();
+    expect(conversation).toEndWith(recovered.commandTarget);
   });
 
   test("queues a multiline Telegram message while LM Studio is busy and delivers it after a fresh restart", async () => {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { coordinatorSpawnCtx, resetCoordinatorHome, setCoordinatorHome, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
+import { coordinatorSpawnCtx, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, resetCoordinatorHome, setCoordinatorHome, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
 import { resetUserHome, setUserHome } from "../home";
 import { isSystemCodexLaunchCaller, systemCodexNonceCtx, systemCodexProcessTableCtx } from "../peers/remote-start-caller";
 import { runIsolatedCli } from "../test-cli-runner";
@@ -173,6 +173,20 @@ describe("system Codex hooks", () => {
     const shell = Bun.spawn(["/bin/sh", "-c", rewritten.updatedInput.command], { cwd: user, stdout: "pipe" });
     expect(await new Response(shell.stdout).text()).toBe(`${await realpath(home)}\ntgsendfile\nreport.txt\nsingle quote: ' and $HOME\n`);
     expect(await shell.exited).toBe(0);
+  });
+
+  test("keeps old slash commands invalid until a verified Codex prompt observes the conversation", async () => {
+    await run("session-start");
+    await run("user-prompt-submit", startup());
+    const target = `codex:${Bun.SHA256.hash(`${launch.launchId}:${session}`, "hex")}`;
+    const later = Date.now() + 60_000;
+    recordClearedSystemCommandTarget(target);
+    expect(isClearedSystemCommandTarget(target, later)).toBe(true);
+    await run("user-prompt-submit", { prompt: "a message", session_id: nextSession });
+    expect(isClearedSystemCommandTarget(target, later)).toBe(true);
+    expect(await run("user-prompt-submit", { prompt: "a message in the unchanged conversation" })).toEqual({});
+    expect(isClearedSystemCommandTarget(target, later)).toBe(false);
+    expect(isClearedSystemCommandTarget(target, later - 61_000)).toBe(true);
   });
 
   test("isolated CLI preflight runs the system dispatchers and unauthenticated hook calls deny", async () => {

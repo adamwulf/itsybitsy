@@ -1010,8 +1010,14 @@ export class TelegramDispatcher {
       }
       return;
     }
-    if (!context || isClearedSystemCommandTarget(context.commandTarget)) {
+    if (!context) {
       await this.replyOnTelegram("The coordinator is starting or unavailable. Try again when it is ready.");
+      return;
+    }
+    if (isClearedSystemCommandTarget(context.commandTarget)) {
+      await this.replyOnTelegram(context.cli === "claude"
+        ? "The coordinator is clearing its context. Try again when it is ready."
+        : "Send a message to start the new conversation before using coordinator commands.");
       return;
     }
 

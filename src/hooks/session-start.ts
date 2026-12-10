@@ -4,7 +4,7 @@ import * as runtimeNames from "../runtime-names";
  */
 
 import { join, basename } from "path";
-import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, statSync } from "node:fs";
 import { AGENT_CWD_PATTERN, SYSTEM_AGENT_ID, systemCoordinatorHome } from "./shared";
 import { loadAgentType } from "../agent-types";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE, isCoordinatorType } from "../coordinator-type-names";
@@ -729,13 +729,8 @@ async function recordCoordinatorSessionId(data: Record<string, unknown>): Promis
     const sessionId = data.session_id;
     if (typeof sessionId !== "string" || !isValidSessionId(sessionId)) return;
     const home = systemCoordinatorHome();
-    mkdirSync(home, { recursive: true });
-    const { publishSystemClaudeConversation } = await import("../coordinator");
-    await publishSystemClaudeConversation(home, sessionId);
-    writeFileSync(
-      join(home, "coordinator-session.json"),
-      JSON.stringify({ session_id: sessionId, captured_at: Date.now() }),
-    );
+    const { recordSystemClaudeSession } = await import("../coordinator");
+    await recordSystemClaudeSession(home, sessionId);
   } catch {
     /* swallow — recording the session id must never affect the hook */
   }

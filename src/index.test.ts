@@ -20,7 +20,7 @@ import {
 import { systemCoordinatorDeliveryTargetCtx, drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
 import { enqueueOutbox, readOutbox } from "./outbox";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
-import { coordinatorSpawnCtx, getSystemClaudeCommandTarget, IB_COORDINATOR_SESSION, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, sendBoundSystemClaudeInput } from "./coordinator";
+import { coordinatorSpawnCtx, getSystemClaudeCommandTarget, IB_COORDINATOR_SESSION, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, recordSystemClaudeSession, sendBoundSystemClaudeInput } from "./coordinator";
 import { buildAgentTree, collectManagedAgents, type Agent } from "./agents";
 import type { RepoEntry } from "./registry";
 import type { RecordedCliAction } from "./test-cli-driver";
@@ -2014,6 +2014,58 @@ describe("sendToSystemCoordinator", () => {
       expect(isClearedSystemCommandTarget(target, Date.now() + 16_000)).toBe(false);
     } finally {
       coordinatorSpawnCtx.reset();
+    }
+  });
+
+  test("recovers Claude slash commands after a one-shot SessionStart publication failure", async () => {
+    const home = join(tempDir, "coord-home");
+    const paneId = "%4";
+    const socket = "/fixture/socket";
+    await mkdir(join(home, "peer"), { recursive: true });
+    await Bun.write(join(home, "peer", "coordinator-tmux.json"), JSON.stringify({
+      executable: "/fixture/tmux", socket, paneId, panePid: 201,
+    }));
+    const originalTmux = process.env.TMUX;
+    const originalPane = process.env.TMUX_PANE;
+    process.env.TMUX = `${socket},81,0`;
+    process.env.TMUX_PANE = paneId;
+    let paneConversation = "";
+    let failPublish = false;
+    coordinatorSpawnCtx.set(cmd => {
+      const body = cmd.at(-1)!;
+      if (body.includes("capture-pane")) return makeSpawnResult(0, "Claude Code v2.1\n");
+      const publish = /@ib-system-conversation (\S+) ; display-message/.exec(body);
+      if (!publish) throw new Error(`Unexpected tmux command: ${body}`);
+      if (failPublish) {
+        failPublish = false;
+        return makeSpawnResult(1);
+      }
+      const target = publish[1]!;
+      const generation = target.split(":", 1)[0]!;
+      expect(cmd[8]).toContain(`#{<:#{@ib-system-conversation},${generation}}`);
+      if (paneConversation !== target && paneConversation >= generation) return makeSpawnResult();
+      paneConversation = target;
+      return makeSpawnResult(0, "ib-conversation-set\n");
+    });
+    try {
+      await recordSystemClaudeSession(home, crypto.randomUUID());
+      const original = (await getSystemClaudeCommandTarget())!;
+      expect(paneConversation).toEndWith(original);
+      failPublish = true;
+      await recordSystemClaudeSession(home, crypto.randomUUID());
+      expect(failPublish).toBe(false);
+      expect(paneConversation).toEndWith(original);
+      expect(await sendBoundSystemClaudeInput(original, "/clear")).not.toBeNull();
+      const recovered = (await getSystemClaudeCommandTarget())!;
+      expect(recovered).toMatch(/^claude:[a-f0-9]{64}$/);
+      expect(recovered).not.toBe(original);
+      expect(paneConversation).toEndWith(recovered);
+    } finally {
+      coordinatorSpawnCtx.reset();
+      if (originalTmux === undefined) delete process.env.TMUX;
+      else process.env.TMUX = originalTmux;
+      if (originalPane === undefined) delete process.env.TMUX_PANE;
+      else process.env.TMUX_PANE = originalPane;
     }
   });
 

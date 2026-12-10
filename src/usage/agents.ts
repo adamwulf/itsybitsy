@@ -2,7 +2,8 @@ import { realpath, stat } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { isCodexBackedCli, metadataCli } from "../agent-cli";
 import { isCoordinatorType } from "../coordinator-type-names";
-import { archiveDir, agentsDir, repoIdFile } from "../runtime-names";
+import { archiveDir, agentsDir, legacyRuntimeDir, repoIdFile } from "../runtime-names";
+import { isRepoId } from "../repo-id";
 import { repoDisplayName, type RepoEntry } from "../registry";
 import { asObject, asString, utcTime, type AgentObservation, type Harness, type Role, type RoleSource } from "./types";
 
@@ -18,8 +19,8 @@ export function agentRoots(path: string) {
   return [
     { path: agentsDir(path), archived: false },
     { path: archiveDir(path), archived: true },
-    { path: join(path, ".ittybitty", "agents"), archived: false },
-    { path: join(path, ".ittybitty", "archive"), archived: true },
+    { path: join(legacyRuntimeDir(path), "agents"), archived: false },
+    { path: join(legacyRuntimeDir(path), "archive"), archived: true },
   ];
 }
 
@@ -27,9 +28,12 @@ export async function describeRepo(repo: RepoEntry): Promise<UsageRepo> {
   const canonicalPath = await realPath(repo.path);
   const available = await stat(repo.path).then(info => info.isDirectory(), () => false);
   let stableId: string | null = null;
-  for (const file of [repoIdFile(repo.path), join(repo.path, ".ittybitty", "repo-id")]) {
-    stableId = await Bun.file(file).text().then(asString, () => null);
-    if (stableId) break;
+  for (const file of [repoIdFile(repo.path), join(legacyRuntimeDir(repo.path), "repo-id")]) {
+    const candidate = await Bun.file(file).text().then(asString, () => null);
+    if (candidate && isRepoId(candidate)) {
+      stableId = candidate;
+      break;
+    }
   }
   return { path: repo.path, canonicalPath, name: repoDisplayName(repo), stableId, available };
 }

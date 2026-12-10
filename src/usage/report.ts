@@ -3,6 +3,7 @@ import { isAbsolute, relative, resolve } from "node:path";
 import { getCoordinatorHome } from "../coordinator";
 import { userHome } from "../home";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
+import { LEGACY_RUNTIME_DIR_NAME, legacyRuntimeDir, RUNTIME_DIR_NAME } from "../runtime-names";
 import { realPath, sessionIds, type UsageRepo } from "./agents";
 import type { SourceRow } from "./index";
 import { mergeEvent, type ParserState } from "./parsers";
@@ -163,7 +164,7 @@ async function readSessions(
 
   const agentsByKey = new Map(agents.map(agent => [agent.key, agent]));
   const systemWorkspaces = new Set([
-    await realPath(getCoordinatorHome()), await realPath(resolve(userHome(), ".ittybitty")),
+    await realPath(getCoordinatorHome()), await realPath(legacyRuntimeDir(userHome())),
   ]);
   const system: Agent = {
     id: "@system", key: JSON.stringify([localMachine, SYSTEM_REPO_ID, "@system"]), machine: localMachine, repoId: SYSTEM_REPO_ID,
@@ -183,7 +184,9 @@ async function readSessions(
       }
       const repo = orderedRepos.find(repo => behind(canonical, repo.canonicalPath) !== null);
       const suffix = repo ? behind(canonical, repo.canonicalPath) : null;
-      const worktree = /^(?:\.itsybitsy|\.ittybitty)\/agents\/([^/]+)\/repo(?:\/|$)/.exec(suffix ?? "")?.[1] ?? null;
+      const [runtime, agents, id, work] = suffix?.split("/") ?? [];
+      const worktree = (runtime === RUNTIME_DIR_NAME || runtime === LEGACY_RUNTIME_DIR_NAME) &&
+        agents === "agents" && work === "repo" ? id ?? null : null;
       cwdCache.set(cwd, repo ? { repo: repo.id, worktree } : null);
     }
     return cwdCache.get(cwd) ?? null;

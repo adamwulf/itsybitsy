@@ -59,7 +59,7 @@ describe("ib usage scan", () => {
     try {
       const repo = await fixture.addRepo("alpha");
       const another = await fixture.addRepo("beta");
-      await Bun.write(join(repo, ".itsybitsy", "repo-id"), "stable-alpha\n");
+      await Bun.write(join(repo, ".itsybitsy", "repo-id"), "fe281a54\n");
       const meta = {
         id: "same", session_id: sessionId, created: agentCreated, queue_key: "machine/alpha/same", model: "claude:sonnet",
         agentType: "worker", prompt: "Review agent alpha's changes and report findings.",
@@ -114,7 +114,7 @@ describe("ib usage scan", () => {
 
       const db = new Database(expired.indexPath, { readonly: true });
       try {
-        const agent = db.query<{ observation: string }, []>("SELECT observation FROM agents WHERE repo_id = 'stable-alpha'").get()!;
+        const agent = db.query<{ observation: string }, []>("SELECT observation FROM agents WHERE repo_id = 'fe281a54'").get()!;
         const snapshots = JSON.parse(agent.observation).observations;
         expect(snapshots.map((snapshot: { agent: { archiveTimeSource: string } }) => snapshot.agent.archiveTimeSource).sort())
           .toEqual(["folder", "manifest", null].sort());

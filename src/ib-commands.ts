@@ -176,7 +176,7 @@ import {
 import { timed } from "./perf";
 import { WATCHDOG_SENTINEL } from "./watchdog";
 import { getIbBuildIdentity } from "./ib-version";
-import { readLiveWatchdogOwner, setWatchdogLaunch } from "./watchdog-ownership";
+import { readLiveWatchdogOwner, readWatchdogRuntime, setWatchdogLaunch } from "./watchdog-ownership";
 import { resolveAgentCodexPathGrants } from "./codex-paths";
 import {
   anchorRelativePaths,
@@ -1436,46 +1436,60 @@ async function readResumeProcessCommand(runner: SpawnContext, pid: number): Prom
   return result.exitCode === 0 ? result.stdout : "";
 }
 
+async function verifyBrokeredResumeWorktree(agent: Agent, workdir: string): Promise<boolean> {
+  const directory = await lstat(workdir).then(entry => entry.isDirectory()).catch(() => false);
+  return directory && await isRegisteredAgentWorktree(workdir, [canonicalRepoPath(agent.repoPath, agent.id)], true);
+}
+
+async function verifyBrokeredResumeSession(session: string): Promise<"missing" | "dead"> {
+  const observed = await probeTmuxSession(session);
+  if (observed.status === "missing") return "missing";
+  if (observed.status === "live") {
+    const pane = await probeTmuxPane(session);
+    if (pane.status === "dead") return "dead";
+    if (pane.status === "live") throw new Error(`Tmux session '${session}' has a live pane`);
+    if ((await probeTmuxSession(session)).status === "missing") return "missing";
+  }
+  throw new Error(`Could not verify that tmux session '${session}' is stopped. Use an operator terminal to inspect it.`);
+}
+
 async function brokeredResumeCliMatches(runner: SpawnContext, agent: Agent, agentDir: string, meta: AgentMeta, pid: number) {
   const { readProcessCwdCtx, looksLikeClaudeArgv, looksLikeAgyArgv } = await import("./state-command");
-  const shared = agent.meta.worktree === false;
-  const workdir = shared ? agent.repoPath : join(agentDir, "repo");
+  const workdir = join(agentDir, "repo");
   const cwd = await readProcessCwdCtx.fn(pid);
-  if (!cwd || !sameRepoPath(cwd, workdir)) return false;
-  if (!shared && (!await lstat(workdir).then(entry => entry.isDirectory()).catch(() => false) ||
-      !await isRegisteredAgentWorktree(workdir, [canonicalRepoPath(agent.repoPath, agent.id)], true))) return false;
+  if (!cwd || !sameRepoPath(cwd, workdir) || !await verifyBrokeredResumeWorktree(agent, workdir)) return false;
 
   const command = await readResumeProcessCommand(runner, pid);
   const cli = metadataCliOrClaude(meta.model);
   const hasArg = (arg: string) => ` ${command} `.includes(` ${arg} `);
   if (cli === "claude") {
-    if (!looksLikeClaudeArgv(command)) return false;
-    return shared
-      ? hasArg(`--settings ${join(agentDir, ".claude", "settings.local.json")}`)
-      : isValidSessionId(meta.session_id) &&
-        (hasArg(`--session-id ${meta.session_id}`) || hasArg(`--resume ${meta.session_id}`));
+    return looksLikeClaudeArgv(command) && isValidSessionId(meta.session_id) &&
+      (hasArg(`--session-id ${meta.session_id}`) || hasArg(`--resume ${meta.session_id}`));
   }
   if (cli === "agy") return looksLikeAgyArgv(command) && hasArg(`--log-file ${join(agentDir, "agy.log")}`);
   return /(?:^|\/|\s)(?:codex|fugu)(?:\s|$)/.test(command) &&
     hasArg(`-c log_dir="${join(agentDir, "codex")}"`);
 }
 
-async function stopBrokeredResumeProcesses(agent: Agent, agentDir: string, cli: AgentCli): Promise<void> {
+async function stopBrokeredResumeProcesses(agent: Agent, agentDir: string, cli: AgentCli, hasProtectedLaunch: boolean): Promise<void> {
   const { meta, identityError } = await readAgentMeta(agentDir, true);
   if (!meta || identityError || meta.id !== agent.id || meta.tmux_session !== agent.meta.tmux_session ||
-      meta.session_id !== agent.meta.session_id ||
-      (meta.worktree === false) !== (agent.meta.worktree === false) || metadataCliOrClaude(meta.model) !== cli) {
+      meta.session_id !== agent.meta.session_id || meta.worktree !== true || metadataCliOrClaude(meta.model) !== cli) {
     throw new Error(`Could not verify process metadata for '${agent.id}'`);
   }
   const runner = nukeResumeSpawnCtx;
   const cliPid = Number(meta.claude_pid);
   if (cliPid > 1 && isPidAliveCtx.fn(cliPid)) {
+    if (!hasProtectedLaunch) {
+      throw new Error(`Live CLI pid ${cliPid} for '${agent.id}' has no protected launch record. Stop it from an operator terminal before resuming.`);
+    }
     const epoch = meta.claude_pid_epoch;
     if (cliPid === process.pid || !Number.isSafeInteger(cliPid) || epoch === undefined ||
         !isPidIdentityCurrentCtx.fn(cliPid, epoch) ||
         !await brokeredResumeCliMatches(runner, agent, agentDir, meta, cliPid)) {
       if (isPidAliveCtx.fn(cliPid)) throw new Error(`Could not attribute live CLI pid ${cliPid} to '${agent.id}'`);
     } else {
+      await verifyBrokeredResumeSession(meta.tmux_session);
       const stopped = await terminateProcess({ pid: cliPid, pidEpoch: epoch, label: "brokered-resume", agentId: agent.id });
       if (!stopped.killed || isPidAliveCtx.fn(cliPid)) throw new Error(`Could not stop former CLI pid ${cliPid} for '${agent.id}'`);
     }
@@ -1483,10 +1497,7 @@ async function stopBrokeredResumeProcesses(agent: Agent, agentDir: string, cli: 
 
   // A surviving proxy must name this agent's runtime files in its current
   // invocation. A writable pidfile (or meta field) supplies only a candidate.
-  const launch = parseRepoCodexStartup(meta.repo_codex_startup);
-  const proxyBase = launch?.panePid
-    ? join(agentDir, `sandbox-proxy-${launch.launchId}-${launch.panePid}`)
-    : join(agentDir, "sandbox-proxy");
+  const proxyBase = join(agentDir, "sandbox-proxy");
   const pidFile = `${proxyBase}.pid`;
   const filePid = await readBoundedRegularFile(pidFile, 32).then(file => Number(file.text.trim())).catch(error => {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -1508,6 +1519,11 @@ async function stopBrokeredResumeProcesses(agent: Agent, agentDir: string, cli: 
         start === null || processStartEpochSecondsCtx.fn(pid) !== start ||
         (command !== `ib ${proxyArgs}` && (!trusted || command !== `${trusted} ${proxyArgs}`))) {
       throw new Error(`Could not attribute live proxy pid ${pid} to '${agent.id}'`);
+    }
+    await verifyBrokeredResumeSession(meta.tmux_session);
+    if (processStartEpochSecondsCtx.fn(pid) !== start) {
+      if (isPidAliveCtx.fn(pid)) throw new Error(`Could not reverify live proxy pid ${pid} for '${agent.id}'`);
+      continue;
     }
     const stopped = await terminateProcess({ pid, pidEpoch: start, label: "brokered-resume-proxy", agentId: agent.id });
     if (!stopped.killed || isPidAliveCtx.fn(pid)) throw new Error(`Could not stop former proxy pid ${pid} for '${agent.id}'`);
@@ -1848,6 +1864,20 @@ export async function resumeAgent(
   await using handoff = await acquireWatchdogHandoff(agentDir);
   if (!handoff) return watchdogHandoffBusy(agent.id);
 
+  const repoDir = join(agentDir, "repo");
+  if (opts?.brokered) {
+    if (agent.meta.worktree !== true) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Brokered resume requires a worktree target. Run 'ib resume ${agent.id}' from an operator terminal for a shared checkout.` };
+    }
+    const repoId = await readRepoId(canonicalRepoPath(agent.repoPath, agent.id)).catch(() => null);
+    if (!repoId || agent.meta.tmux_session !== runtimeNames.tmuxSessionName(repoId, agent.id)) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Could not verify the tmux session for brokered resume of '${agent.id}'. Use an operator terminal to inspect it.` };
+    }
+    if (!await verifyBrokeredResumeWorktree(agent, repoDir)) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Could not verify the Git worktree for brokered resume of '${agent.id}'. Use an operator terminal to inspect it.` };
+    }
+  }
+
   // Parse the persisted CLI before any resume mutation.
   const rawModel = agent.meta.model && agent.meta.model !== "null" ? agent.meta.model : "";
   if (rawModel && !isValidModel(rawModel)) {
@@ -1938,19 +1968,19 @@ export async function resumeAgent(
     // 2. agent is in the 6s creating-grace-period and hasn't started tmux yet —
     //    don't race with the spawn pipeline.
     const tmuxSessionForGuard = agent.meta.tmux_session;
-    let deadSession = false;
-    if (tmuxSessionForGuard) {
+    if (opts?.brokered) {
+      try {
+        await verifyBrokeredResumeSession(tmuxSessionForGuard);
+      } catch (error) {
+        return { ok: false, exitCode: 1, stdout: "", stderr: watchdogError(error) };
+      }
+    } else if (tmuxSessionForGuard) {
       if (!isValidTmuxSession(tmuxSessionForGuard)) {
         return { ok: false, exitCode: 1, stdout: "", stderr: `Invalid tmux session name: ${tmuxSessionForGuard}` };
       }
       const hasSession = await nukeResumeSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSessionForGuard)]);
       if (hasSession.exitCode === 0) {
-        const repoId = opts?.brokered ? await readRepoId(agent.repoPath).catch(() => null) : null;
-        const isExpectedSession = repoId !== null && tmuxSessionForGuard === runtimeNames.tmuxSessionName(repoId, agent.id);
-        if (!isExpectedSession || (await probeTmuxPane(tmuxSessionForGuard)).status !== "dead") {
-          return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' has a live tmux session ('${tmuxSessionForGuard}') — refuse to resume a running agent` };
-        }
-        deadSession = true;
+        return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' has a live tmux session ('${tmuxSessionForGuard}') — refuse to resume a running agent` };
       }
     } else if (isRecentlyCreated(agent.meta.created_epoch)) {
       return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' is still being created — wait for spawn to complete before resuming` };
@@ -1965,9 +1995,8 @@ export async function resumeAgent(
     }
 
     // Determine work dir
-    const repoDir = join(agentDir, "repo");
-    let workPath = agent.repoPath;
-    if (agent.meta.worktree !== false) {
+    let workPath = opts?.brokered ? repoDir : agent.repoPath;
+    if (!opts?.brokered && agent.meta.worktree !== false) {
       try {
         await readdir(repoDir);
         workPath = repoDir;
@@ -2032,15 +2061,15 @@ export async function resumeAgent(
     let preparedResumeSandbox: PreparedSandbox | null = null;
     if (opts?.brokered) {
       try {
+        await verifyBrokeredResumeSession(tmuxSession);
+        const runtime = await readWatchdogRuntime(agentDir);
+        const hasProtectedLaunch = !!(runtime?.launchId || runtime?.owner);
         await stopAgentWatchdog(agentDir);
-        await stopBrokeredResumeProcesses(agent, agentDir, resumeCli);
-        if (deadSession) {
-          if ((await probeTmuxPane(tmuxSession)).status === "dead") {
-            const failure = await stopExactTmuxSession(nukeResumeSpawnCtx, tmuxSession);
-            if (failure) return { ok: false, exitCode: 1, stdout: "", stderr: failure };
-          } else if ((await probeTmuxSession(tmuxSession)).status !== "missing") {
-            return { ok: false, exitCode: 1, stdout: "", stderr: `Could not reconfirm that tmux session '${tmuxSession}' has only dead panes` };
-          }
+        await verifyBrokeredResumeSession(tmuxSession);
+        await stopBrokeredResumeProcesses(agent, agentDir, resumeCli, hasProtectedLaunch);
+        if (await verifyBrokeredResumeSession(tmuxSession) === "dead") {
+          const failure = await stopExactTmuxSession(nukeResumeSpawnCtx, tmuxSession);
+          if (failure) return { ok: false, exitCode: 1, stdout: "", stderr: failure };
         }
       } catch (error) {
         return { ok: false, exitCode: 1, stdout: "", stderr: watchdogError(error) };
@@ -2602,6 +2631,9 @@ ${qAbsExitScript}
     })) {
       return { ok: false, exitCode: 1, stdout: "", stderr: "Could not prepare agent metadata for resume" };
     }
+    if (opts?.brokered && !await verifyBrokeredResumeWorktree(agent, repoDir)) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Git worktree verification changed before brokered resume of '${agent.id}'. Use an operator terminal to inspect it.` };
+    }
     const tmuxResult = await nukeResumeSpawnCtx.run([
       "tmux", "new-session", "-d",
       ...(repoCodexLaunchId ? ["-P", "-F", REPO_CODEX_PANE_FORMAT] : worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
@@ -2640,9 +2672,7 @@ ${qAbsExitScript}
         await startRepoCodexConversation(nukeResumeSpawnCtx.runner, launch, agentDir, `[sent by watchdog]: ${message}`);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (await stopUnverifiedRepoCodexPane(nukeResumeSpawnCtx, launch, agentDir, repoCodexLaunchId, {
-          brokeredAgent: opts?.brokered ? agent : undefined,
-        })) {
+        if (await stopUnverifiedRepoCodexPane(nukeResumeSpawnCtx, launch, agentDir, repoCodexLaunchId)) {
           await logAgent(agentDir, `[resume] ${message}`);
         }
         return { ok: false, exitCode: 1, stdout: "", stderr: message };
@@ -6175,9 +6205,8 @@ async function resolveCoordinatorCodexBinary(runner: SpawnContext): Promise<stri
 
 async function stopUnverifiedRepoCodexPane(
   runner: SpawnContext, launch: RepoCodexPane | undefined, agentDir: string, launchId: string,
-  opts?: { brokeredAgent?: Agent; confirmStopped?: boolean },
+  opts?: { confirmStopped?: boolean },
 ): Promise<boolean> {
-  const brokeredAgent = opts?.brokeredAgent;
   if (launch) {
     try {
       await runRepoCodexPaneCommand(runner.runner, launch, ["display-message", "-p", "-t", launch.pane], { allowDead: true });
@@ -6189,11 +6218,7 @@ async function stopUnverifiedRepoCodexPane(
       if (startup?.launchId === launchId && startup.panePid === launch.panePid &&
           Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid &&
           isPidIdentityCurrentCtx.fn(pid, meta.claude_pid_epoch)) {
-        if (!brokeredAgent || await brokeredResumeCliMatches(runner, brokeredAgent, agentDir, meta, pid)) {
-          await terminateProcess({ pid, label: "codex", agentId: meta.id, tmuxSession: launch.session, reason: "unverified repo startup", pidEpoch: meta.claude_pid_epoch });
-        } else {
-          await logAgent(agentDir, `Could not attribute live CLI pid ${pid} to '${brokeredAgent.id}'`);
-        }
+        await terminateProcess({ pid, label: "codex", agentId: meta.id, tmuxSession: launch.session, reason: "unverified repo startup", pidEpoch: meta.claude_pid_epoch });
       }
       await runRepoCodexPaneCommand(runner.runner, launch, ["kill-pane", "-t", launch.pane], { allowDead: true });
     } catch {
@@ -6331,7 +6356,7 @@ async function unwindWatchdogLaunch(
   try {
     if (repoCodexLaunchId) {
       if (!await stopUnverifiedRepoCodexPane(runner, repoCodexPane, agentDir, repoCodexLaunchId, {
-        brokeredAgent, confirmStopped: true,
+        confirmStopped: true,
       })) {
         details.push("Could not stop the repo Codex launch");
       }

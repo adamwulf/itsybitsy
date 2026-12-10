@@ -4408,25 +4408,98 @@ describe("resumeAgent (native)", () => {
     expect((await Bun.file(join(agentDir, "meta.json")).json()).watchdog_pid).toBeUndefined();
   });
 
-  test.each(["dead", "live", "foreign", "gone-before-recheck", "gone-before-kill", "unknown-after-kill"])(
+  async function writeBrokeredResumeWorktree(id: string, agentDir: string): Promise<void> {
+    const workdir = join(agentDir, "repo");
+    const gitDir = join(tempDir, ".git", "worktrees", id);
+    await mkdir(workdir, { recursive: true });
+    await mkdir(gitDir, { recursive: true });
+    await Bun.write(join(workdir, ".git"), `gitdir: ${gitDir}\n`);
+    await Bun.write(join(gitDir, "gitdir"), `${join(workdir, ".git")}\n`);
+  }
+
+  test.each(["foreign session", "shared checkout", "missing worktree", "symlink", "bad backlink", "verified worktree", "changed before launch"])(
+    "brokered resume validates the stopped target before starting tmux (%s)", async kind => {
+      const id = "agent-bound";
+      const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+      const workdir = join(agentDir, "repo");
+      const expected = tmuxSessionName(await getRepoId(tempDir), id);
+      const meta = {
+        tmux_session: kind === "foreign session" ? "tmux-other-agent" : expected,
+        session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        worktree: kind !== "shared checkout", claude_pid: "",
+      };
+      await mkdir(agentDir, { recursive: true });
+      if (kind === "symlink") {
+        const external = join(tempDir, "borrowed-checkout");
+        await mkdir(external);
+        await symlink(external, workdir);
+      } else if (kind !== "shared checkout" && kind !== "missing worktree") {
+        await writeBrokeredResumeWorktree(id, agentDir);
+        if (kind === "bad backlink") {
+          await Bun.write(join(tempDir, ".git", "worktrees", id, "gitdir"), `${join(tempDir, ".git")}\n`);
+        }
+      }
+      await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
+      const agent = makeAgent(id, tempDir, "stopped", meta);
+      await armAgent(agent);
+      if (kind === "changed before launch") {
+        const runner = makeDefaultResumeRunner(spawnCalls);
+        setNukeResumeSpawnRunner(cmd => {
+          if (cmd[0] === "tmux" && cmd[1] === "start-server") {
+            renameSync(workdir, join(agentDir, "moved-repo"));
+            symlinkSync(tempDir, workdir);
+          }
+          return runner(cmd);
+        });
+      }
+      const probes: string[][] = [];
+      tmuxPollerSpawnCtx.set((cmd) => {
+        probes.push(cmd);
+        return makeSpawnResult(1, "", `can't find session: ${expected}`);
+      });
+
+      const result = await resumeAgent(agent, { brokered: true });
+      const create = spawnCalls.find(cmd => cmd[0] === "tmux" && cmd[1] === "new-session");
+      if (kind === "verified worktree") {
+        expect(result.ok, result.stderr).toBe(true);
+        expect(create?.[create.indexOf("-s") + 1]).toBe(expected);
+        expect(create?.[create.indexOf("-c") + 1]).toBe(workdir);
+        expect(probes.length).toBeGreaterThan(0);
+        return;
+      }
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain("operator terminal");
+      expect(create).toBeUndefined();
+      if (kind === "changed before launch") {
+        expect(result.stderr).toContain("verification changed before brokered resume");
+      } else {
+        expect(probes).toEqual([]);
+        expect(await Bun.file(join(agentDir, "resume.sh")).exists()).toBe(false);
+      }
+    });
+
+  test.each(["dead", "live", "foreign", "gone-before-recheck", "gone-before-kill", "unknown-after-kill", "unknown-at-entry"])(
     "brokered resume accepts a bound dead or affirmatively missing tmux session (%s)", async kind => {
     const id = "agent-husk";
     const agentDir = join(tempDir, ".itsybitsy", "agents", id);
     const expectedSession = tmuxSessionName(await getRepoId(tempDir), id);
     const tmuxSession = kind === "foreign" ? "tmux-foreign" : expectedSession;
     const meta = { tmux_session: tmuxSession, session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890", worktree: true, claude_pid: "" };
-    await mkdir(join(agentDir, "repo"), { recursive: true });
+    await writeBrokeredResumeWorktree(id, agentDir);
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
     const agent = makeAgent(id, tempDir, "stopped", meta);
     await armAgent(agent);
 
     const runner = makeDefaultResumeRunner(spawnCalls);
     let huskPresent = true;
+    let killTried = false;
+    let paneProbes = 0;
     const vanished = kind.startsWith("gone-");
     const probes: string[][] = [];
     setNukeResumeSpawnRunner((cmd) => {
       if (huskPresent && cmd[0] === "tmux" && cmd[1] === "has-session") return makeSpawnResult(0);
       if (cmd[0] === "tmux" && cmd[1] === "kill-session") {
+        killTried = true;
         if (kind !== "unknown-after-kill") huskPresent = false;
         if (kind === "gone-before-kill" || kind === "unknown-after-kill") return makeSpawnResult(1, "", "kill failed");
       }
@@ -4435,9 +4508,13 @@ describe("resumeAgent (native)", () => {
     tmuxPollerSpawnCtx.set((cmd) => {
       probes.push(cmd);
       if (cmd[1] === "has-session") {
-        return makeSpawnResult(1, "", vanished ? `can't find session: ${expectedSession}` : "permission denied");
+        if (kind === "unknown-at-entry" || (killTried && kind === "unknown-after-kill")) {
+          return makeSpawnResult(1, "", "permission denied");
+        }
+        return huskPresent ? makeSpawnResult(0) : makeSpawnResult(1, "", `can't find session: ${expectedSession}`);
       }
-      if (kind === "gone-before-recheck" && probes.length === 2) {
+      paneProbes++;
+      if (kind === "gone-before-recheck" && paneProbes === 2) {
         huskPresent = false;
         return makeSpawnResult(1, "", `can't find session: ${expectedSession}`);
       }
@@ -4447,7 +4524,8 @@ describe("resumeAgent (native)", () => {
     const result = await resumeAgent(agent, { brokered: true });
     expect(result.ok, result.stderr).toBe(canResume);
     expect(huskPresent).toBe(!canResume);
-    expect(probes).toHaveLength(kind === "foreign" ? 0 : kind === "live" ? 1 : kind === "dead" ? 2 : 3);
+    if (kind === "foreign") expect(probes).toEqual([]);
+    else expect(probes.length).toBeGreaterThan(0);
     for (const cmd of probes) {
       expect(cmd).toEqual(cmd[1] === "has-session"
         ? ["tmux", "has-session", "-t", `=${expectedSession}:`]
@@ -4455,7 +4533,8 @@ describe("resumeAgent (native)", () => {
     }
   });
 
-  test.each(["attributed-cli", "attributed-proxy", "foreign-cli", "foreign-proxy"])("brokered resume verifies surviving processes (%s)", async kind => {
+  test.each(["attributed-cli", "attributed-proxy", "foreign-cli", "foreign-proxy", "legacy-cli", "pane-reopened"])(
+    "brokered resume verifies surviving processes (%s)", async kind => {
     const id = "agent-detached";
     const agentDir = join(tempDir, ".itsybitsy", "agents", id);
     const workdir = join(agentDir, "repo");
@@ -4465,19 +4544,16 @@ describe("resumeAgent (native)", () => {
     const proxyPid = 44557;
     const isProxy = kind.endsWith("-proxy");
     const attributed = kind.startsWith("attributed-");
-    const gitDir = join(tempDir, ".git", "worktrees", id);
     const meta = {
       tmux_session: tmuxSession, session_id: sessionId, worktree: true, claude_pid: "",
       ...(!isProxy && { claude_pid: String(cliPid), claude_pid_epoch: 123 }),
       ...(isProxy && { sandbox_proxy_pid: proxyPid, sandbox_proxy_port: 41023 }),
     };
-    await mkdir(workdir, { recursive: true });
-    await mkdir(gitDir, { recursive: true });
-    await Bun.write(join(workdir, ".git"), `gitdir: ${gitDir}\n`);
-    await Bun.write(join(gitDir, "gitdir"), `${join(workdir, ".git")}\n`);
+    await writeBrokeredResumeWorktree(id, agentDir);
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
     const agent = makeAgent(id, tempDir, "stopped", meta);
     await armAgent(agent);
+    if (kind !== "legacy-cli") await setWatchdogLaunch(agentDir, crypto.randomUUID());
 
     const candidate = isProxy ? proxyPid : cliPid;
     const alive = new Set([candidate]);
@@ -4485,13 +4561,17 @@ describe("resumeAgent (native)", () => {
     isPidAliveCtx.set((pid) => alive.has(pid));
     isPidIdentityCurrentCtx.set((pid, epoch) => alive.has(pid) && epoch === 123);
     processStartEpochSecondsCtx.set((pid) => alive.has(pid) ? 123 : null);
-    readProcessCwdCtx.set(async () => workdir);
+    let paneReopened = false;
+    readProcessCwdCtx.set(async () => {
+      if (kind === "pane-reopened") paneReopened = true;
+      return workdir;
+    });
     killPidCtx.set((pid) => { signals.push(pid); alive.delete(pid); return true; });
     const runner = makeDefaultResumeRunner(spawnCalls);
     let huskPresent = true;
     setNukeResumeSpawnRunner((cmd) => {
       if (cmd[0] === "/bin/ps") {
-        if (!attributed) return makeSpawnResult(0, "unrelated process");
+        if (!attributed && kind !== "pane-reopened") return makeSpawnResult(0, "unrelated process");
         if (!isProxy) return makeSpawnResult(0, `claude --resume ${sessionId}`);
         return makeSpawnResult(0, [
           "ib sandbox-proxy --port 41023",
@@ -4506,7 +4586,9 @@ describe("resumeAgent (native)", () => {
       if (cmd[0] === "tmux" && cmd[1] === "kill-session") huskPresent = false;
       return runner(cmd);
     });
-    tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, "1\n"));
+    tmuxPollerSpawnCtx.set(cmd => cmd[1] === "has-session"
+      ? huskPresent ? makeSpawnResult(0) : makeSpawnResult(1, "", `can't find session: ${tmuxSession}`)
+      : makeSpawnResult(0, paneReopened ? "0\n" : "1\n"));
 
     const result = await resumeAgent(agent, { brokered: true });
     if (attributed) {
@@ -4515,7 +4597,12 @@ describe("resumeAgent (native)", () => {
       expect(huskPresent).toBe(false);
     } else {
       expect(result.ok).toBe(false);
-      expect(result.stderr).toContain(`live ${isProxy ? "proxy" : "CLI"} pid ${candidate}`);
+      if (kind === "legacy-cli") {
+        expect(result.stderr).toContain("has no protected launch record");
+        const retry = await resumeAgent(agent, { brokered: true });
+        expect(retry.stderr).toContain("has no protected launch record");
+      } else if (kind === "pane-reopened") expect(result.stderr).toContain("has a live pane");
+      else expect(result.stderr).toContain(`live ${isProxy ? "proxy" : "CLI"} pid ${candidate}`);
       expect(signals).toEqual([]);
       expect(huskPresent).toBe(true);
     }

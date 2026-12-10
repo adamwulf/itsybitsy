@@ -91,7 +91,7 @@ export function formatUsageReport(report: UsageReport): string {
     `Standalone tokens  ${formatTokens(report.tokens.standalone)}`,
     `Unresolved owner   ${formatTokens(report.tokens.unresolved)}`,
     `Agent roles        ${roles.join(" · ")}`,
-    `Attribution        ${attribution.standalone} standalone sessions · ${attribution.unknownRepo} sessions with unknown repo · ${attribution.ambiguousOwner} ambiguous owners`,
+    `Attribution (all indexed dates)  ${attribution.standalone} standalone sessions · ${attribution.unknownRepo} sessions with unknown repo · ${attribution.ambiguousOwner} ambiguous owners`,
   );
   const unbucketed = Object.entries(report.unbucketed).filter(([, tokens]) => Object.values(tokens).some(value => value !== null));
   if (unbucketed.length) lines.push(`Unbucketed usage   ${unbucketed.map(([owner, tokens]) => `${owner} ${formatTokens(tokens)}`).join(" · ")}`);

@@ -100,7 +100,7 @@ function folderTime(archiveKey: string): string | null {
   const match = /^(\d{8})-(\d{6})-/.exec(archiveKey);
   if (!match) return null;
   const [, day, time] = match;
-  return utcTime(`${day!.slice(0, 4)}-${day!.slice(4, 6)}-${day!.slice(6)}T${time!.slice(0, 2)}:${time!.slice(2, 4)}:${time!.slice(4)}`);
+  return `${day!.slice(0, 4)}-${day!.slice(4, 6)}-${day!.slice(6)}T${time!.slice(0, 2)}:${time!.slice(2, 4)}:${time!.slice(4)}`;
 }
 
 export function parseAgent(
@@ -132,11 +132,11 @@ export function parseAgent(
   const manifestTime = archiveKey && (retirement?.agentId === undefined || retirement.agentId === id) &&
     (retirement?.archiveKey === undefined || retirement.archiveKey === archiveKey)
     ? utcTime(retirement?.retiredAt) : null;
-  const archivedAt = manifestTime ?? (archiveKey ? folderTime(archiveKey) : null);
+  const archiveLocalTime = !manifestTime && archiveKey ? folderTime(archiveKey) : null;
   return {
-    id, queueKey: asString(meta.queue_key), createdAt, archivedAt, archiveKey,
-    archiveTimeSource: manifestTime ? "manifest" : archivedAt ? "folder" : null,
-    archiveTimePrecision: manifestTime ? "millisecond" : archivedAt ? "local_second" : null,
+    id, queueKey: asString(meta.queue_key), createdAt, archivedAt: manifestTime, archiveKey, archiveLocalTime,
+    archiveTimeSource: manifestTime ? "manifest" : archiveLocalTime ? "folder" : null,
+    archiveTimePrecision: manifestTime ? "millisecond" : archiveLocalTime ? "local_second" : null,
     declaredType, worker, configuredModel, harness, provider, sessions,
     ...classify(id, declaredType, worker, assignmentRole(asString(meta.prompt) ?? savedPrompt)),
   };

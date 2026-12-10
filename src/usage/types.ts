@@ -9,6 +9,7 @@ export interface AgentObservation {
   archivedAt: string | null;
   archiveTimeSource: "manifest" | "folder" | null;
   archiveTimePrecision?: "millisecond" | "local_second" | null;
+  archiveLocalTime?: string | null;
   archiveKey: string | null;
   declaredType: string | null;
   worker: boolean | null;
@@ -48,6 +49,12 @@ export interface UsageEvent extends Tokens {
   /** A cumulative amount with an unknown interval, kept out of dated totals. */
   timeUncertain?: boolean;
   baseline?: boolean;
+  provider?: string | null;
+  ownerUncertain?: boolean;
+  originSessionId?: string | null;
+  claudeResponse?: boolean;
+  codexRequest?: boolean;
+  counterRange?: { segment: string; end: Partial<Record<keyof Tokens, number>> };
   counters: Record<string, number>;
 }
 

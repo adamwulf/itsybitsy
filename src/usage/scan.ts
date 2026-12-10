@@ -1,7 +1,9 @@
 import { open, readdir, stat, type FileHandle } from "node:fs/promises";
+import { Database } from "bun:sqlite";
 import type { Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { hostname } from "node:os";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { readRegistryStrict, repoResolutionError, resolveRepo } from "../registry";
 import { userHome } from "../home";
 import { runtimeDir } from "../runtime-names";
@@ -73,6 +75,7 @@ function skipped(index: SourceIndex, row: SourceRow, files: FileCounts, warnings
     warnings.push({ code: "missing-session-id", path: row.path });
   }
   warnDiagnostics(row.path, JSON.parse(row.diagnostics), warnings);
+  warnings.push(...JSON.parse(row.source_warnings));
 }
 
 function failed(index: SourceIndex, row: SourceRow, files: FileCounts, warnings: Warning[], code: string): void {
@@ -99,8 +102,9 @@ async function scanAgent(
   const retirementVersion = archived ? await sidecarVersion(retirementPath) : "";
   const sourceFingerprint = (promptVersion: string) => JSON.stringify([metaVersion, retirementVersion, promptVersion]);
   const promptVersion = row.uses_prompt ? await sidecarVersion(promptPath) : "";
+  const retrySidecar = (JSON.parse(row.source_warnings) as Warning[]).some(item => item.code === "unreadable-sidecar");
   if (!options.rescan && row.status !== "unreadable" && row.parser_version === PARSER_VERSION &&
-      row.fingerprint === sourceFingerprint(promptVersion)) {
+      row.fingerprint === sourceFingerprint(promptVersion) && !retrySidecar) {
     skipped(index, row, files, warnings);
     return;
   }
@@ -112,16 +116,17 @@ async function scanAgent(
     return;
   }
   const object = asObject(meta);
+  const sidecarWarnings: Warning[] = [];
   const usesPrompt = !!object && needsSavedPrompt(object);
   const newPromptVersion = usesPrompt ? await sidecarVersion(promptPath) : "";
-  const prompt = usesPrompt ? await readSidecar(promptPath, warnings) : null;
-  const rawRetirement = archived ? await readSidecar(retirementPath, warnings) : null;
+  const prompt = usesPrompt ? await readSidecar(promptPath, sidecarWarnings) : null;
+  const rawRetirement = archived ? await readSidecar(retirementPath, sidecarWarnings) : null;
   let manifest: unknown;
   if (rawRetirement !== null) {
     try {
       manifest = JSON.parse(rawRetirement);
     } catch {
-      warnings.push({ code: "malformed-retirement", path: retirementPath });
+      sidecarWarnings.push({ code: "malformed-retirement", path: retirementPath });
     }
   }
   const agent = parseAgent(meta, archived ? basename(folder) : null, manifest, prompt);
@@ -137,10 +142,25 @@ async function scanAgent(
       const prior = new Map(sessionIds(old).filter(session => agent.sessions[session.harness] !== session.id)
         .map(session => [JSON.stringify(session), session]));
       if (prior.size) agent.sessionHistory = [...prior.values()];
+      if (usesPrompt && !prompt && old.roleSource === "assignment_inferred") {
+        agent.role = old.role;
+        agent.roleSource = old.roleSource;
+        agent.roleConfidence = old.roleConfidence;
+      }
+      if (archived && !agent.archivedAt && old.archiveTimeSource === "manifest") {
+        agent.archivedAt = old.archivedAt;
+        agent.archiveTimeSource = old.archiveTimeSource;
+        agent.archiveTimePrecision = old.archiveTimePrecision;
+        agent.archiveLocalTime = null;
+      }
+    } else {
+      index.supersede(row.id);
+      row = index.source(row.path, "agent", row.scope, row.machine, row.repo_path, false, row.repo_identity);
     }
   }
+  warnings.push(...sidecarWarnings);
   index.commitSource(row.id, sourceFingerprint(newPromptVersion), `${info.dev}:${info.ino}`, info.size, 0, null,
-    { agent, needsPrompt: usesPrompt }, emptyDiagnostics());
+    { agent, needsPrompt: usesPrompt }, emptyDiagnostics(), sidecarWarnings);
   files[row.parser_version ? "updated" : "new"]++;
 }
 
@@ -164,7 +184,7 @@ async function checkpoint(file: FileHandle, offset: number): Promise<string> {
 }
 
 async function completeLines(
-  file: FileHandle, offset: number, end: number, line: (value: string) => void,
+  file: FileHandle, offset: number, end: number, closed: boolean, line: (value: string) => void,
 ): Promise<number> {
   let cursor = offset;
   let committed = offset;
@@ -184,12 +204,22 @@ async function completeLines(
     if (start < chunk.length) chunks.push(chunk.subarray(start));
     cursor += chunk.length;
   }
+  if (closed && chunks.length) {
+    const tail = Buffer.concat(chunks).toString("utf8");
+    let complete = false;
+    try { complete = !!asObject(JSON.parse(tail)); } catch { /* active partial records remain pending */ }
+    if (complete) {
+      line(tail);
+      return end;
+    }
+  }
   return committed;
 }
 
 async function scanSession(
   index: SourceIndex, row: SourceRow, harness: Harness, options: ScanOptions, files: FileCounts, warnings: Warning[],
 ): Promise<void> {
+  const previous = row;
   let file: FileHandle;
   try {
     file = await open(row.path, "r");
@@ -210,30 +240,45 @@ async function scanSession(
       row.checkpoint === await checkpoint(file, row.offset);
     const state: ParserState = append ? JSON.parse(row.parser_state!) : initialState(harness, row.path);
     const diagnostics: Diagnostics = append ? JSON.parse(row.diagnostics) : emptyDiagnostics();
+    const previousState: ParserState | null = !append && row.parser_state ? JSON.parse(row.parser_state) : null;
     index.db.exec("SAVEPOINT read_source");
     try {
-      if (!append) index.clearEvents(row.id);
-      const offset = await completeLines(file, append ? row.offset : 0, info.size, line => {
+      if (previousState) {
+        index.supersede(row.id);
+        row = index.source(row.path, harness, row.scope, row.machine, null, !!row.external);
+      }
+      let valid = 0;
+      const closed = harness === "codex" && row.path.split("/").includes("archived_sessions");
+      const offset = await completeLines(file, append ? row.offset : 0, info.size, closed, line => {
+        const invalid = diagnostics.malformed + diagnostics.unsupported;
         for (const event of parseLine(harness, line, state, diagnostics)) index.event(row.id, event);
+        if (line.trim() && invalid === diagnostics.malformed + diagnostics.unsupported) valid++;
       });
+      if (previousState?.session.id && (!valid || !state.session.id)) {
+        warnDiagnostics(row.path, diagnostics, warnings);
+        throw Object.assign(new Error("Replacement has no usable session records"), { code: "UNUSABLE_SESSION" });
+      }
       const nextCheckpoint = await checkpoint(file, offset);
       const after = await file.stat();
       if (after.size < info.size || (after.size === info.size && fingerprint(after) !== version)) {
         throw Object.assign(new Error("Source changed while reading"), { code: "EIO" });
       }
       index.commitSource(row.id, version, identity, info.size, offset, nextCheckpoint, { state }, diagnostics);
+      if (previousState && previousState.session.id === state.session.id) {
+        index.keepEarlierEvents(previous, row.id, state.firstTime ?? null);
+      }
     } catch (err) {
       index.db.exec("ROLLBACK TO read_source");
       throw err;
     } finally {
       index.db.exec("RELEASE read_source");
     }
-    files[row.parser_version ? "updated" : "new"]++;
+    files[previous.parser_version ? "updated" : "new"]++;
     if (!state.session.id) warnings.push({ code: "missing-session-id", path: row.path });
     warnDiagnostics(row.path, diagnostics, warnings);
   } catch (err) {
-    if (!["ENOENT", "EACCES", "EPERM", "EIO", "EISDIR", "ENOTDIR"].includes(errorCode(err) ?? "")) throw err;
-    failed(index, row, files, warnings, "unreadable-session");
+    if (!["ENOENT", "EACCES", "EPERM", "EIO", "EISDIR", "ENOTDIR", "UNUSABLE_SESSION"].includes(errorCode(err) ?? "")) throw err;
+    failed(index, previous, files, warnings, errorCode(err) === "UNUSABLE_SESSION" ? "unusable-session" : "unreadable-session");
   } finally {
     await file.close();
   }
@@ -258,8 +303,8 @@ function sessionRoots(options: ScanOptions): SessionRoot[] {
 }
 
 async function walkSessions(
-  root: SessionRoot, path: string, visit: (path: string) => Promise<void>, warnings: Warning[], depth = 0,
-): Promise<boolean> {
+  root: SessionRoot, path: string, visit: (path: string) => Promise<void>, warnings: Warning[], denied: string[], depth = 0,
+): Promise<void> {
   let entries;
   try {
     entries = await readdir(path, { withFileTypes: true });
@@ -269,24 +314,23 @@ async function walkSessions(
     if (depth === 0 || !missing || root.harness !== "agy") {
       warnings.push({ code: missing ? "missing-root" : "unreadable-root", path });
     }
-    return missing;
+    if (!missing) denied.push(path);
+    return;
   }
-  let complete = true;
   for (const entry of entries) {
     const file = join(path, entry.name);
     if (root.harness === "agy") {
       if (depth === 0 && entry.isDirectory()) {
-        if (!await walkSessions(root, join(file, ".system_generated", "logs"), visit, warnings, depth + 1)) complete = false;
+        await walkSessions(root, join(file, ".system_generated", "logs"), visit, warnings, denied, depth + 1);
       } else if (depth === 1 && entry.name === "transcript_full.jsonl" && entry.isFile()) {
         await visit(file);
       }
     } else if (entry.isDirectory() && entry.name !== "tool-results") {
-      if (!await walkSessions(root, file, visit, warnings, depth + 1)) complete = false;
+      await walkSessions(root, file, visit, warnings, denied, depth + 1);
     } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
       await visit(file);
     }
   }
-  return complete;
 }
 
 async function scanLmStudio(index: SourceIndex, machine: string, files: FileCounts, warnings: Warning[]): Promise<void> {
@@ -341,6 +385,62 @@ async function scanLmStudio(index: SourceIndex, machine: string, files: FileCoun
   }
 }
 
+async function scanAgyWorkspaces(index: SourceIndex, root: string, scope: string, warnings: Warning[]): Promise<void> {
+  if (basename(root) !== "brain") return;
+  const path = join(dirname(root), "conversation_summaries.db");
+  try {
+    if (!(await stat(path)).isFile()) return;
+  } catch (err) {
+    if (errorCode(err) !== "ENOENT") warnings.push({ code: "unreadable-agy-summary", path });
+    return;
+  }
+  type Summary = { conversation_id: string; workspace_uris: string; parent_conversation_id: string };
+  const read = (db: Database) => {
+    try {
+      return db.query<Summary, []>(
+        "SELECT conversation_id, workspace_uris, parent_conversation_id FROM conversation_summaries",
+      ).all();
+    } finally {
+      db.close();
+    }
+  };
+  let records: Summary[];
+  try {
+    try {
+      records = read(new Database(path, { readonly: true }));
+    } catch (err) {
+      if (errorCode(err) !== "SQLITE_CANTOPEN") throw err;
+      // SQLite cannot open a WAL database read-only if it needs to create
+      // shared memory. Its checkpointed image still supplies older hints.
+      const uri = pathToFileURL(path);
+      uri.search = "mode=ro&immutable=1";
+      records = read(new Database(uri.href, 0x01 | 0x40)); // READONLY | URI
+    }
+  } catch {
+    warnings.push({ code: "unreadable-agy-summary", path });
+    return;
+  }
+  const upsert = index.db.query(`
+    INSERT INTO agy_conversations VALUES (?, ?, ?, ?)
+    ON CONFLICT(scope, conversation_id) DO UPDATE SET workspaces = excluded.workspaces, parent_id = excluded.parent_id
+    WHERE excluded.workspaces != agy_conversations.workspaces OR excluded.parent_id IS NOT agy_conversations.parent_id
+  `);
+  for (const record of records) {
+    const workspaces: string[] = [];
+    try {
+      const parsed: unknown = JSON.parse(record.workspace_uris);
+      if (Array.isArray(parsed)) {
+        for (const uri of parsed) if (typeof uri === "string" && uri.startsWith("file:")) workspaces.push(fileURLToPath(uri));
+      }
+    } catch {
+      warnings.push({ code: "unsupported-agy-workspace", path });
+    }
+    if (upsert.run(scope, record.conversation_id, JSON.stringify(workspaces), record.parent_conversation_id || null).changes) {
+      index.changed = true;
+    }
+  }
+}
+
 export async function scanUsage(options: ScanOptions, progress: (message: string) => void = () => {}) {
   const registry = await readRegistryStrict();
   const selected = new Set(options.repos.map(key => {
@@ -360,7 +460,7 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
       const index = new SourceIndex(db);
       for (const entry of registry.repos) {
         const repo = await describeRepo(entry);
-        index.saveRepo(repo);
+        const repoId = index.saveRepo(repo);
         if (selected.size && !selected.has(repo.path)) continue;
         progress(`Scanning agent metadata for ${repo.name}`);
         if (!repo.available) warnings.push({ code: "unavailable-repo", path: repo.path });
@@ -371,15 +471,16 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
           try {
             entries = await readdir(root.path, { withFileTypes: true });
           } catch (err) {
-            if (errorCode(err) === "ENOENT") index.markUnseen(scope, seen);
-            else warnings.push({ code: "unreadable-root", path: root.path });
+            const denied = errorCode(err) === "ENOENT" ? [] : [root.path];
+            if (denied.length) warnings.push({ code: "unreadable-root", path: root.path });
+            index.markUnseen(scope, seen, denied);
             continue;
           }
           for (const folder of entries) {
             if (!folder.isDirectory()) continue;
             const path = join(root.path, folder.name, "meta.json");
             seen.add(path);
-            const row = index.source(path, "agent", scope, machine, repo.path, false);
+            const row = index.source(path, "agent", scope, machine, repo.path, false, repoId);
             await scanAgent(index, row, root.archived, options, files, warnings);
           }
           index.markUnseen(scope, seen);
@@ -393,23 +494,27 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
         roots.add(scope);
         progress(`Scanning ${root.harness} sessions in ${root.path}`);
         const seen = new Set<string>();
-        const complete = await walkSessions(root, root.path, async path => {
+        const denied: string[] = [];
+        if (root.harness === "agy") await scanAgyWorkspaces(index, root.path, scope, warnings);
+        await walkSessions(root, root.path, async path => {
           seen.add(path);
           const key = `${root.harness}:${path}`;
           if (visited.has(key)) return;
           visited.add(key);
           const row = index.source(path, root.harness, scope, root.external ? null : machine, null, root.external);
           await scanSession(index, row, root.harness, options, files, warnings);
-        }, warnings);
-        if (complete) index.markUnseen(scope, seen);
+        }, warnings, denied);
+        index.markUnseen(scope, seen, denied);
       }
+      index.markUnscannedRoots(roots);
       await scanLmStudio(index, machine, files, warnings);
       progress("Reconciling session ownership and usage");
       const report = await buildReport(db, {
         path, machine, registered: new Set(registry.repos.map(repo => repo.path)), selected, options, files, warnings,
+        changed: index.changed, completedAt: new Date().toISOString(),
       });
       db.query("INSERT INTO scan_runs(completed_at, options, file_counts, warnings) VALUES (?, ?, ?, ?)")
-        .run(new Date().toISOString(), JSON.stringify(options), JSON.stringify(files), JSON.stringify(warnings));
+        .run(report.scan.completedAt, JSON.stringify(options), JSON.stringify(files), JSON.stringify(warnings));
       db.exec("COMMIT");
       return report;
     } catch (err) {

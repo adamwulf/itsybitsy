@@ -1,7 +1,7 @@
 import { basename, dirname } from "node:path";
 import {
   asObject, asString, counter, hasCounters, UNKNOWN, utcTime,
-  type Diagnostics, type Harness, type SessionObservation, type UsageEvent,
+  type Diagnostics, type Harness, type SessionObservation, type Tokens, type UsageEvent,
 } from "./types";
 
 type RecordObject = Record<string, unknown>;
@@ -16,6 +16,10 @@ export interface ParserState {
   total: Counts | null;
   knownSinceTotal: Counts;
   knownRequestIds: string[];
+  firstTime?: string;
+  provider: string | null;
+  segment: string;
+  inheritedBalance?: boolean;
 }
 
 const UUID_SUFFIX = /([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})(?:_[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})?\.jsonl$/i;
@@ -24,6 +28,10 @@ const CODEX_FIELDS = [
   "reasoning_output_tokens", "total_tokens",
 ];
 const CODEX_SPLIT_FIELDS = CODEX_FIELDS.slice(0, -1);
+const CODEX_TOKEN_KEYS = {
+  input: "input_tokens", output: "output_tokens", cacheRead: "cached_input_tokens",
+  cacheWrite: "cache_write_input_tokens", reasoning: "reasoning_output_tokens",
+} satisfies Record<keyof Tokens, string>;
 
 export function initialState(harness: Harness, path: string): ParserState {
   const file = basename(path);
@@ -38,6 +46,7 @@ export function initialState(harness: Harness, path: string): ParserState {
   return {
     session: { id, parentId, cwd: null, provider: null, origin: null, models: [] },
     model: UNKNOWN, turn: null, codexStart: null, codexMeta: false, total: null, knownSinceTotal: {}, knownRequestIds: [],
+    provider: null, segment: "initial",
   };
 }
 
@@ -60,7 +69,7 @@ function noteModel(state: ParserState, model: unknown): string {
 function claude(record: RecordObject, state: ParserState, diagnostics: Diagnostics): UsageEvent[] {
   const session = state.session;
   const sessionId = asString(record.sessionId);
-  if (!session.parentId) session.id = sessionId ?? session.id;
+  if (!session.id && !session.parentId) session.id = sessionId ?? "";
   session.parentId ??= asString(record.parentSessionId);
   session.cwd ??= asString(record.cwd);
   if (record.type !== "assistant") return [];
@@ -83,7 +92,8 @@ function claude(record: RecordObject, state: ParserState, diagnostics: Diagnosti
   const event = {
     key: stableId ?? "", time: utcTime(record.timestamp), model, input, output: raw.output_tokens ?? null,
     cacheRead: raw.cache_read_input_tokens ?? null, cacheWrite: raw.cache_creation_input_tokens ?? null,
-    reasoning, counters: raw,
+    reasoning, counters: raw, claudeResponse: true,
+    originSessionId: session.parentId && sessionId === session.parentId ? session.id : sessionId,
   };
   if (!hasCounters(event)) diagnostics.missingCounters++;
   else if (!stableId) diagnostics.unsupported++;
@@ -99,24 +109,28 @@ function subtract(next: Counts, previous: Counts): Counts {
   return delta;
 }
 
-function sameCounts(left: Counts, right: Counts): boolean {
-  return CODEX_FIELDS.every(field => left[field] === right[field]);
-}
-
 function anyPositive(value: Counts): boolean {
   return Object.values(value).some(count => count > 0);
 }
 
 function codexEvent(
-  key: string, time: string | null, model: string, raw: Counts, total: Counts, last: Counts, uncertain = false,
+  state: ParserState, key: string, time: string | null, model: string, raw: Counts, total: Counts, last: Counts,
+  uncertain = false, rangeEnd = total,
 ): UsageEvent {
   const counters = { ...raw };
   for (const [key, value] of Object.entries(total)) counters[`total.${key}`] = value;
   for (const [key, value] of Object.entries(last)) counters[`last.${key}`] = value;
+  const end: Partial<Record<keyof Tokens, number>> = {};
+  for (const name of Object.keys(CODEX_TOKEN_KEYS) as (keyof Tokens)[]) {
+    const field = CODEX_TOKEN_KEYS[name];
+    if (rangeEnd[field] !== undefined && raw[field] !== undefined) end[name] = rangeEnd[field];
+  }
   return {
     key, time, model, timeUncertain: uncertain, input: raw.input_tokens ?? null,
     output: raw.output_tokens ?? null, cacheRead: raw.cached_input_tokens ?? null,
     cacheWrite: raw.cache_write_input_tokens ?? null, reasoning: raw.reasoning_output_tokens ?? null, counters,
+    provider: uncertain ? UNKNOWN : state.provider ?? UNKNOWN,
+    counterRange: Object.keys(end).length ? { segment: state.segment, end } : undefined,
   };
 }
 
@@ -135,6 +149,7 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
     session.id = id ?? session.id;
     session.cwd = asString(payload.cwd) ?? session.cwd;
     session.provider = asString(payload.model_provider);
+    state.provider = session.provider;
     const source = asObject(payload.source);
     session.origin = asString(payload.source) ?? (source && Object.keys(source)[0]) ?? null;
     const threadSpawn = asObject(asObject(source?.subagent)?.thread_spawn);
@@ -149,7 +164,10 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
     // A repeated snapshot after the fork can carry the parent's last request.
     if (record.type === "event_msg" && payload.type === "token_count") {
       const total = counts(asObject(payload.info)?.total_token_usage, CODEX_FIELDS);
-      if (Object.keys(total).length) state.total = total;
+      if (Object.keys(total).length) {
+        state.total = { ...state.total, ...total };
+        state.inheritedBalance = true;
+      }
     }
     return [];
   }
@@ -159,11 +177,34 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
     state.session.cwd ??= asString(payload.cwd);
     return [];
   }
-  if (record.type === "event_msg" && payload.type === "task_started") {
+  if (record.type === "event_msg" && (payload.type === "task_started" || payload.type === "turn_started")) {
     const turn = asString(payload.turn_id);
     if (turn !== state.turn) state.model = UNKNOWN;
     state.turn = turn;
     return [];
+  }
+  if (record.type === "event_msg" && payload.type === "model_reroute") {
+    state.model = noteModel(state, payload.to_model);
+    return [];
+  }
+  if (record.type === "event_msg" && payload.type === "thread_settings_applied") {
+    const settings = asObject(payload.thread_settings);
+    state.provider = asString(settings?.model_provider_id) ?? state.provider;
+    if (asString(settings?.model)) state.model = noteModel(state, settings?.model);
+    return [];
+  }
+  if (record.type === "token_usage_record") {
+    const thread = asString(payload.thread_id);
+    const request = asString(payload.response_id);
+    if (thread && thread !== state.session.id) return [];
+    const usage = counts(payload.usage, CODEX_FIELDS);
+    if (!request || !thread || !CODEX_SPLIT_FIELDS.some(field => usage[field] !== undefined)) {
+      diagnostics.unsupported++;
+      return [];
+    }
+    const checkpoint = counts(payload.thread_token_usage, CODEX_FIELDS);
+    const model = asString(payload.model) ? noteModel(state, payload.model) : state.model;
+    return [{ ...codexEvent(state, `response:${request}`, time, model, usage, checkpoint, {}), codexRequest: true }];
   }
   if (record.type !== "event_msg" || payload.type !== "token_count") return [];
   const info = asObject(payload.info);
@@ -176,14 +217,14 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
   const model = asString(payload.model) ? noteModel(state, payload.model) : state.model;
   const previous = state.total;
   const hasTotal = Object.keys(total).length > 0;
-  const hasLast = Object.keys(last).length > 0;
   if (!CODEX_SPLIT_FIELDS.some(field => last[field] !== undefined || total[field] !== undefined)) {
     diagnostics.missingCounters++;
     return [];
   }
-  const eventId = asString(payload.id) ?? JSON.stringify([time, time ? null : state.turn, total, last]);
+  const recordedRequest = asString(payload.response_id) ?? asString(payload.id);
+  const eventId = recordedRequest ? `response:${recordedRequest}` : JSON.stringify([time, time ? null : state.turn, total, last]);
   if (!hasTotal) {
-    if (!time && !asString(payload.id)) {
+    if (!recordedRequest) {
       diagnostics.unsupported++;
       return [];
     }
@@ -192,36 +233,42 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
     for (const [field, value] of Object.entries(last)) {
       state.knownSinceTotal[field] = (state.knownSinceTotal[field] ?? 0) + value;
     }
-    return [codexEvent(eventId, time, model, last, total, last)];
+    return [codexEvent(state, eventId, time, model, last, total, last)];
   }
-  if (previous && sameCounts(total, previous)) return [];
+  if (previous && Object.entries(total).every(([field, value]) => previous[field] === value)) return [];
+  // Codex updates the UI's total_tokens directly for compaction and full
+  // context windows. Such estimates have no provider input or output split.
+  if (total.total_tokens && CODEX_SPLIT_FIELDS.every(field => !total[field]) && !anyPositive(last)) return [];
   const reset = previous && CODEX_FIELDS.some(field => (total[field] ?? Infinity) < (previous[field] ?? 0));
+  if (reset) state.segment = `reset:${eventId}`;
   const known = state.knownSinceTotal;
-  const delta = previous && !reset ? subtract(total, previous) : total;
+  const starts = previous && !reset ? previous : {};
+  const delta = subtract(total, { ...Object.fromEntries(CODEX_FIELDS.map(field => [field, 0])), ...starts });
   const available = Object.keys(known).length ? subtract(delta, { ...Object.fromEntries(CODEX_FIELDS.map(f => [f, 0])), ...known }) : delta;
-  state.total = total;
-  state.knownSinceTotal = {};
+  state.total = { ...starts, ...total };
+  state.knownSinceTotal = Object.fromEntries(Object.entries(known).filter(([field]) => total[field] === undefined));
   state.knownRequestIds = [];
-
-  if (hasLast && sameCounts(available, last)) {
-    return [codexEvent(eventId, time, model, last, total, last)];
-  }
-  if (previous && !reset && !hasLast) {
-    return [codexEvent(eventId, time, model, available, total, last)];
-  }
-  // A first snapshot can cover an unknown prefix. A mismatch against the
-  // last request can likewise indicate a gap, reset, or forked baseline.
   const events: UsageEvent[] = [];
-  const lastFits = hasLast && Object.entries(last).every(([field, value]) => value <= (available[field] ?? Infinity));
-  if (lastFits) events.push(codexEvent(eventId, time, model, last, total, last));
-  const remainder = lastFits ? subtract(available, { ...Object.fromEntries(CODEX_FIELDS.map(f => [f, 0])), ...last }) : available;
-  if (anyPositive(remainder) || events.length === 0) {
-    if (!state.session.forkedFrom || previous) {
-      events.push({
-        ...codexEvent(`interval:${eventId}`, time, UNKNOWN, remainder, total, last, true),
-        baseline: !previous,
-      });
+  const measured = Object.fromEntries(Object.entries(last).filter(([field, value]) =>
+    available[field] !== undefined && value <= available[field]));
+  if (state.session.forkedFrom && !state.inheritedBalance && !previous) {
+    // Without a boundary the first last-usage value can come from the parent.
+    // Canonical reconciliation can still recognize it using the parent rollout.
+    if (CODEX_SPLIT_FIELDS.some(field => measured[field] !== undefined)) {
+      events.push(codexEvent(state, eventId, time, model, measured, total, last));
     }
+    return events;
+  }
+  if (CODEX_SPLIT_FIELDS.some(field => measured[field] !== undefined)) {
+    events.push(codexEvent(state, eventId, time, model, measured, total, last));
+  }
+  const gapEnd = subtract(total, { ...Object.fromEntries(CODEX_FIELDS.map(field => [field, 0])), ...measured });
+  const remainder = subtract(available, { ...Object.fromEntries(CODEX_FIELDS.map(field => [field, 0])), ...measured });
+  if (anyPositive(remainder) || events.length === 0) {
+    events.push({
+      ...codexEvent(state, `interval:${eventId}`, time, UNKNOWN, remainder, total, last, true, gapEnd),
+      baseline: !previous,
+    });
   }
   return events;
 }
@@ -235,7 +282,8 @@ function agy(record: RecordObject, state: ParserState, diagnostics: Diagnostics)
   const cacheRead = raw.cache_read_tokens ?? null;
   const cacheWrite = raw.cache_write_tokens ?? null;
   // In this transcript shape cache_read_tokens can exceed input_tokens.
-  const input = raw.input_tokens === undefined ? null : raw.input_tokens + (cacheRead ?? 0);
+  const input = raw.input_tokens !== undefined && cacheRead !== null && !cacheWrite
+    ? raw.input_tokens + cacheRead : null;
   const event = {
     key: `step:${step}`, time: utcTime(record.created_at), model, input,
     output: raw.output_tokens ?? null, cacheRead, cacheWrite, reasoning: null, counters: raw,
@@ -262,18 +310,34 @@ export function parseLine(harness: Harness, line: string, state: ParserState, di
     diagnostics.unsupported++;
     return [];
   }
+  const time = utcTime(record.timestamp ?? record.created_at);
+  if (time && (!state.firstTime || time < state.firstTime)) state.firstTime = time;
   return parsers[harness](record, state, diagnostics);
 }
 
 /** Claude logs can emit several content blocks of one response; keep one
  * observation with the most complete counter snapshot and its first time. */
-export function mergeEvent(first: UsageEvent, second: UsageEvent): UsageEvent {
-  const time = !first.time ? second.time : !second.time ? first.time :
-    first.time < second.time ? first.time : second.time;
+export function mergeEvent(first: UsageEvent, second: UsageEvent, prefer?: "first" | "second"): UsageEvent {
   const fields = ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const;
-  const preferred = fields.filter(f => first[f] !== null).length > fields.filter(f => second[f] !== null).length ||
-    (first.output ?? -1) > (second.output ?? -1) ? first : second;
+  const preferred = first.baseline !== second.baseline ? first.baseline ? second : first :
+    prefer ? prefer === "first" ? first : second :
+    fields.filter(f => first[f] !== null).length > fields.filter(f => second[f] !== null).length ||
+      (first.output ?? -1) > (second.output ?? -1) ? first : second;
   const other = preferred === first ? second : first;
+  const time = prefer ? preferred.time ?? other.time : !first.time ? second.time : !second.time ? first.time :
+    first.time < second.time ? first.time : second.time;
+  if (first.claudeResponse && second.claudeResponse) {
+    const counters = { ...other.counters, ...preferred.counters };
+    if (!prefer && first.output !== null && second.output !== null) counters.output_tokens = Math.max(first.output, second.output);
+    return {
+      ...preferred, time, counters, model: preferred.model === UNKNOWN ? other.model : preferred.model,
+      input: counters.input_tokens === undefined ? null :
+        counters.input_tokens + (counters.cache_read_input_tokens ?? 0) + (counters.cache_creation_input_tokens ?? 0),
+      output: counters.output_tokens ?? null, cacheRead: counters.cache_read_input_tokens ?? null,
+      cacheWrite: counters.cache_creation_input_tokens ?? null, reasoning: counters.thinking_tokens ?? null,
+      ownerUncertain: first.ownerUncertain || second.ownerUncertain,
+    };
+  }
   return {
     ...preferred, ...Object.fromEntries(fields.map(field => [field, preferred[field] ?? other[field]])),
     counters: { ...other.counters, ...preferred.counters }, time,

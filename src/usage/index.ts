@@ -15,6 +15,7 @@ export interface SourceRow {
   scope: string;
   machine: string | null;
   repo_path: string | null;
+  repo_identity: string | null;
   external: number;
   fingerprint: string;
   identity: string;
@@ -22,10 +23,12 @@ export interface SourceRow {
   offset: number;
   checkpoint: string | null;
   parser_version: number;
-  status: "available" | "retained" | "unreadable";
+  observed_at: number;
+  status: "available" | "retained" | "unreadable" | "unscanned";
   agent: string | null;
   parser_state: string | null;
   diagnostics: string;
+  source_warnings: string;
   uses_prompt: number;
 }
 
@@ -33,16 +36,23 @@ const SCHEMA = `
   CREATE TABLE repos (
     path TEXT PRIMARY KEY, canonical_path TEXT NOT NULL, name TEXT NOT NULL, stable_id TEXT, available INTEGER NOT NULL
   );
+  CREATE TABLE repo_history (id TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT NOT NULL);
+  CREATE TABLE agy_conversations (
+    scope TEXT NOT NULL, conversation_id TEXT NOT NULL, workspaces TEXT NOT NULL, parent_id TEXT,
+    PRIMARY KEY (scope, conversation_id)
+  ) WITHOUT ROWID;
   CREATE TABLE sources (
     id INTEGER PRIMARY KEY, path TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL,
-    machine TEXT, repo_path TEXT, external INTEGER NOT NULL DEFAULT 0,
+    machine TEXT, repo_path TEXT, repo_identity TEXT, external INTEGER NOT NULL DEFAULT 0,
     fingerprint TEXT NOT NULL DEFAULT '', identity TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0,
     offset INTEGER NOT NULL DEFAULT 0, checkpoint TEXT, parser_version INTEGER NOT NULL DEFAULT 0,
-    status TEXT NOT NULL DEFAULT 'unreadable', agent TEXT, parser_state TEXT,
+    observed_at INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'unreadable', agent TEXT, parser_state TEXT, superseded INTEGER NOT NULL DEFAULT 0,
     diagnostics TEXT NOT NULL DEFAULT '{"malformed":0,"unsupported":0,"missingCounters":0}',
-    uses_prompt INTEGER NOT NULL DEFAULT 0,
-    UNIQUE(kind, path)
+    source_warnings TEXT NOT NULL DEFAULT '[]',
+    uses_prompt INTEGER NOT NULL DEFAULT 0
   );
+  CREATE UNIQUE INDEX source_current_path ON sources(kind, path) WHERE superseded = 0;
   CREATE INDEX sources_scope ON sources(scope);
   CREATE TABLE source_events (
     source_id INTEGER NOT NULL REFERENCES sources(id), event_key TEXT NOT NULL, observation TEXT NOT NULL,
@@ -55,12 +65,14 @@ const SCHEMA = `
   );
   CREATE TABLE sessions (
     session_key TEXT PRIMARY KEY, machine TEXT, harness TEXT NOT NULL, provider TEXT NOT NULL,
-    session_id TEXT NOT NULL, repo_id TEXT, agent_key TEXT, attribution TEXT NOT NULL, observation TEXT NOT NULL
+    session_id TEXT NOT NULL, repo_id TEXT, agent_key TEXT, attribution TEXT NOT NULL, observation TEXT NOT NULL,
+    event_hash TEXT NOT NULL
   );
   CREATE TABLE usage_events (
     session_key TEXT NOT NULL REFERENCES sessions(session_key), event_key TEXT NOT NULL,
     event_time TEXT, model TEXT NOT NULL, input INTEGER, output INTEGER, cache_read INTEGER, cache_write INTEGER,
     reasoning INTEGER, time_uncertain INTEGER NOT NULL, counters TEXT NOT NULL, source_ids TEXT NOT NULL,
+    provider TEXT, owner_uncertain INTEGER NOT NULL,
     PRIMARY KEY (session_key, event_key)
   ) WITHOUT ROWID;
   CREATE INDEX usage_event_time ON usage_events(event_time);
@@ -105,40 +117,88 @@ export function migrateUsageIndex(db: Database): void {
 }
 
 export class SourceIndex {
+  changed = false;
   constructor(readonly db: Database) {}
 
-  saveRepo(repo: UsageRepo): void {
+  saveRepo(repo: UsageRepo): string {
+    const existing = this.db.query<{ canonical_path: string; name: string; stable_id: string | null; available: number }, [string]>(
+      "SELECT canonical_path, name, stable_id, available FROM repos WHERE path = ?",
+    ).get(repo.path);
+    const canonical = !repo.available && existing ? existing.canonical_path : repo.canonicalPath;
+    const stable = repo.stableId ?? existing?.stable_id ?? null;
+    const id = stable ?? `path:${canonical}`;
+    if (existing?.canonical_path === canonical && existing.name === repo.name && existing.stable_id === stable &&
+        existing.available === Number(repo.available)) return id;
     this.db.query(`
       INSERT INTO repos VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(path) DO UPDATE SET canonical_path = CASE WHEN excluded.available
-        THEN excluded.canonical_path ELSE repos.canonical_path END,
-        name = excluded.name, stable_id = COALESCE(excluded.stable_id, repos.stable_id), available = excluded.available
-    `).run(repo.path, repo.canonicalPath, repo.name, repo.stableId, Number(repo.available));
+      ON CONFLICT(path) DO UPDATE SET canonical_path = excluded.canonical_path, name = excluded.name,
+        stable_id = excluded.stable_id, available = excluded.available
+    `).run(repo.path, canonical, repo.name, stable, Number(repo.available));
+    this.db.query("INSERT OR REPLACE INTO repo_history VALUES (?, ?, ?)").run(id, repo.path, repo.name);
+    if (stable) {
+      this.db.query("UPDATE sources SET repo_identity = ? WHERE repo_identity = ?").run(id, `path:${canonical}`);
+    }
+    this.changed = true;
+    return id;
   }
 
-  source(path: string, kind: SourceRow["kind"], scope: string, machine: string | null, repoPath: string | null, external: boolean): SourceRow {
-    return this.db.query<SourceRow, [string, string, string, string | null, string | null, number]>(`
-      INSERT INTO sources(path, kind, scope, machine, repo_path, external) VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT(kind, path) DO UPDATE SET scope = excluded.scope, machine = excluded.machine,
-        repo_path = excluded.repo_path, external = excluded.external
+  source(path: string, kind: SourceRow["kind"], scope: string, machine: string | null,
+    repoPath: string | null, external: boolean, repoIdentity: string | null = null): SourceRow {
+    const existing = this.db.query<SourceRow, [string, string]>(
+      "SELECT * FROM sources WHERE path = ? AND kind = ? AND superseded = 0",
+    ).get(path, kind);
+    if (existing && existing.repo_identity !== repoIdentity) {
+      this.supersede(existing.id);
+    } else if (existing?.scope === scope && existing.machine === machine && existing.external === Number(external)) {
+      return existing;
+    }
+    this.changed = true;
+    return this.db.query<SourceRow, [string, string, string, string | null, string | null, string | null, number]>(`
+      INSERT INTO sources(path, kind, scope, machine, repo_path, repo_identity, external) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(kind, path) WHERE superseded = 0 DO UPDATE SET scope = excluded.scope, machine = excluded.machine,
+        repo_path = excluded.repo_path, repo_identity = excluded.repo_identity, external = excluded.external
       RETURNING *
-    `).get(path, kind, scope, machine, repoPath, Number(external))!;
+    `).get(path, kind, scope, machine, repoPath, repoIdentity, Number(external))!;
   }
 
-  markUnseen(scope: string, seen: Set<string>): void {
+  supersede(id: number): void {
+    this.db.query("UPDATE sources SET status = 'retained', superseded = 1 WHERE id = ?").run(id);
+    this.changed = true;
+  }
+
+  markUnseen(scope: string, seen: Set<string>, denied: string[] = []): void {
     const old = this.db.query<{ id: number; path: string }, [string]>(
-      "SELECT id, path FROM sources WHERE scope = ? AND status != 'retained'",
+      "SELECT id, path FROM sources WHERE scope = ? AND superseded = 0",
     ).all(scope);
-    const retain = this.db.query("UPDATE sources SET status = 'retained' WHERE id = ?");
-    for (const row of old) if (!seen.has(row.path)) retain.run(row.id);
+    for (const row of old) if (!seen.has(row.path)) {
+      this.status(row.id, denied.some(path => row.path.startsWith(`${path}/`)) ? "unreadable" : "retained");
+    }
+  }
+
+  markUnscannedRoots(scopes: Set<string>): void {
+    const sources = this.db.query<{ id: number; scope: string }, []>("SELECT id, scope FROM sources WHERE external = 1").all();
+    for (const source of sources) if (!scopes.has(source.scope)) this.status(source.id, "unscanned");
   }
 
   status(id: number, status: SourceRow["status"]): void {
-    this.db.query("UPDATE sources SET status = ? WHERE id = ?").run(status, id);
+    const result = this.db.query("UPDATE sources SET status = ? WHERE id = ? AND status != ?").run(status, id, status);
+    if (result.changes) this.changed = true;
   }
 
   clearEvents(id: number): void {
     this.db.query("DELETE FROM source_events WHERE source_id = ?").run(id);
+  }
+
+  keepEarlierEvents(previous: SourceRow, replacement: number, firstTime: string | null): void {
+    const old = this.db.query<{ count: number }, [number]>(`
+      SELECT count(*) AS count FROM source_events WHERE source_id = ?
+    `);
+    this.db.query(`
+      DELETE FROM source_events WHERE source_id = ? AND (
+        event_key IN (SELECT event_key FROM source_events WHERE source_id = ?) OR
+        (? IS NOT NULL AND json_extract(observation, '$.time') >= ?))
+    `).run(previous.id, replacement, firstTime, firstTime);
+    if (!old.get(previous.id)?.count) this.db.query("DELETE FROM sources WHERE id = ?").run(previous.id);
   }
 
   event(id: number, event: UsageEvent): void {
@@ -152,13 +212,16 @@ export class SourceIndex {
   commitSource(
     id: number, fingerprint: string, identity: string, size: number, offset: number, checkpoint: string | null,
     content: { agent?: AgentObservation; state?: ParserState; needsPrompt?: boolean }, diagnostics: Diagnostics,
+    warnings: { code: string; path: string; count?: number }[] = [],
   ): void {
     this.db.query(`
       UPDATE sources SET fingerprint = ?, identity = ?, size = ?, offset = ?, checkpoint = ?,
-        parser_version = ?, status = 'available', agent = ?, parser_state = ?, diagnostics = ?, uses_prompt = ?
+        parser_version = ?, observed_at = ?, status = 'available', agent = ?, parser_state = ?, diagnostics = ?, uses_prompt = ?,
+        source_warnings = ?
       WHERE id = ?
-    `).run(fingerprint, identity, size, offset, checkpoint, PARSER_VERSION,
+    `).run(fingerprint, identity, size, offset, checkpoint, PARSER_VERSION, Date.now(),
       content.agent ? JSON.stringify(content.agent) : null, content.state ? JSON.stringify(content.state) : null,
-      JSON.stringify(diagnostics), Number(!!content.needsPrompt), id);
+      JSON.stringify(diagnostics), Number(!!content.needsPrompt), JSON.stringify(warnings), id);
+    this.changed = true;
   }
 }

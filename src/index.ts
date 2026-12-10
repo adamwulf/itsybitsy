@@ -2926,8 +2926,14 @@ export async function main() {
             | "stop";
           const id = args[2];
           const dryRun = args.slice(3).includes("--dry-run");
+          const guarded = !dryRun && (event === "pre-tool-use" || event === "user-prompt-submit") &&
+            (id === SYSTEM_AGENT_ID || process.env[runtimeNames.REPO_CODEX_LAUNCH_ID_ENV] !== undefined);
+          // Codex times out its child after 30 seconds. A coordinator hook
+          // must exit with the blocking status before that fail-open timeout.
+          const deadline = guarded ? setTimeout(() => process.exit(2), 15_000) : undefined;
           const { runCodexDispatcher } = await import("./hooks/codex-dispatcher");
           const { exitCode } = await runCodexDispatcher(event, id, { dryRun });
+          clearTimeout(deadline);
           process.exit(exitCode);
         }
         case "agy-pre-tool-use":

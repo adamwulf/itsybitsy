@@ -1,7 +1,7 @@
 import { basename, dirname } from "node:path";
 import {
   asObject, asString, counter, hasCounters, UNKNOWN, utcTime,
-  type Diagnostics, type Harness, type SessionObservation, type Tokens, type UsageEvent,
+  type ClaudeCostEstimate, type Diagnostics, type Harness, type SessionObservation, type Tokens, type UsageEvent,
 } from "./types";
 
 type RecordObject = Record<string, unknown>;
@@ -17,6 +17,8 @@ export interface ParserState {
   knownSinceTotal: Counts;
   knownRequestIds: string[];
   firstTime?: string;
+  claudeLastTime?: string;
+  claudeCost?: ClaudeCostEstimate;
   provider: string | null;
   providerVerified?: boolean;
   segment: string;
@@ -69,12 +71,40 @@ function noteModel(state: ParserState, model: unknown): string {
   return name && name !== "<synthetic>" ? name : UNKNOWN;
 }
 
+function usd(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function readClaudeCost(record: RecordObject, through: string | null): ClaudeCostEstimate | null {
+  const estimatedUsd = usd(record.totalCostUSD);
+  if (estimatedUsd === null) return null;
+  const byModel = Object.entries(asObject(record.modelUsage) ?? {}).flatMap(([model, value]) => {
+    const usage = asObject(value);
+    const estimate = usd(usage?.costUSD);
+    return estimate === null ? [] : [{
+      model, estimatedUsd: estimate,
+      cacheWrite5m: counter(usage?.cacheCreationEphemeral5mInputTokens),
+      cacheWrite1h: counter(usage?.cacheCreationEphemeral1hInputTokens),
+    }];
+  });
+  return {
+    estimatedUsd, through, byModel,
+    hasUnknownModelCost: typeof record.hasUnknownModelCost === "boolean" ? record.hasUnknownModelCost : null,
+  };
+}
+
 function claude(record: RecordObject, state: ParserState, diagnostics: Diagnostics): UsageEvent[] {
   const session = state.session;
   const sessionId = asString(record.sessionId);
   if (!session.id && !session.parentId) session.id = sessionId ?? "";
   session.parentId ??= asString(record.parentSessionId);
   session.cwd ??= asString(record.cwd);
+  if (record.type === "cost-state") {
+    // Forked or copied transcripts can contain a parent's lifetime snapshot.
+    const estimate = sessionId === session.id ? readClaudeCost(record, state.claudeLastTime ?? null) : null;
+    if (estimate) state.claudeCost = estimate;
+    return [];
+  }
   if (record.type !== "assistant") return [];
   const message = asObject(record.message);
   if (!message) {
@@ -376,6 +406,7 @@ export function parseLine(harness: Harness, line: string, state: ParserState, di
   }
   const time = utcTime(record.timestamp ?? record.created_at);
   if (time && (!state.firstTime || time < state.firstTime)) state.firstTime = time;
+  if (harness === "claude" && time && (!state.claudeLastTime || time > state.claudeLastTime)) state.claudeLastTime = time;
   return parsers[harness](record, state, diagnostics);
 }
 

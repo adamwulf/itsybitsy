@@ -10,7 +10,7 @@ import { mergeEvent, type ParserState } from "./parsers";
 import type { FileCounts, ScanOptions, Warning } from "./scan";
 import {
   DEFAULT_PROVIDER, hasCounters, UNKNOWN,
-  type AgentObservation, type Harness, type SessionObservation, type Tokens, type UsageEvent,
+  type AgentObservation, type ClaudeCostEstimate, type Harness, type SessionObservation, type Tokens, type UsageEvent,
 } from "./types";
 
 interface Repo extends UsageRepo { id: string }
@@ -31,6 +31,7 @@ interface Session {
   attribution: "session_id" | "parent_session" | "agent_worktree" | "system_workspace" | "unresolved_worktree" | "cwd" | "ambiguous" | "unknown";
   sources: SourceRow[];
   observations: SessionObservation[];
+  claudeCost?: { estimate: ClaudeCostEstimate; source: SourceRow };
   events: Map<string, { event: UsageEvent; sources: number[]; revision: number }>;
 }
 
@@ -56,6 +57,12 @@ function group<K, T>(index: Map<K, T[]>, key: K, value: T): void {
 function unique<T>(values: Iterable<T>): T | null {
   const set = new Set(values);
   return set.size === 1 ? set.values().next().value! : null;
+}
+
+function compareCostSources(left: NonNullable<Session["claudeCost"]>, right: NonNullable<Session["claudeCost"]>): number {
+  return (left.estimate.through ?? "").localeCompare(right.estimate.through ?? "") ||
+    Number(left.source.status === "available") - Number(right.source.status === "available") ||
+    left.source.observed_at - right.source.observed_at || left.source.id - right.source.id;
 }
 
 function behind(path: string, parent: string): string | null {
@@ -270,7 +277,7 @@ async function readSessions(
   );
   for (const source of sources) {
     if (source.kind === "agent" || source.kind === "lmstudio-chat" || source.kind === "lmstudio-log" || !source.parser_state) continue;
-    const { session }: ParserState = JSON.parse(source.parser_state);
+    const { session, claudeCost }: ParserState = JSON.parse(source.parser_state);
     if (!session.id) continue;
     const hint = source.kind === "agy" ? agyHints.get(source.scope, session.id) : null;
     if (hint) session.parentId ??= hint.parent_id;
@@ -289,6 +296,10 @@ async function readSessions(
     }
     merged.sources.push(source);
     merged.machine ??= source.machine;
+    if (claudeCost) {
+      const candidate = { estimate: claudeCost, source };
+      if (!merged.claudeCost || compareCostSources(candidate, merged.claudeCost) > 0) merged.claudeCost = candidate;
+    }
     sourceSessions.set(source.id, merged);
   }
 
@@ -465,7 +476,9 @@ function persist(db: Database, agents: Agent[], sessions: Session[]): void {
     previousAgents.delete(agent.key);
   }
   for (const session of sessions) {
-    const observation = JSON.stringify({ sources: session.sources.map(source => source.id), sessions: session.observations });
+    const observation = JSON.stringify({
+      sources: session.sources.map(source => source.id), sessions: session.observations, claudeCost: session.claudeCost?.estimate,
+    });
     const hash = new Bun.CryptoHasher("sha256");
     for (const value of session.events.values()) hash.update(JSON.stringify(value));
     const digest = hash.digest("hex");
@@ -591,18 +604,30 @@ export async function buildReport(db: Database, context: ReportContext) {
     .all().map(row => row.id));
   const incompleteMetadata = [...context.registered].some(path => !checkedRepos.has(repos.get(path)!.id));
   type CoverageSession = { session_key: string; repo_id: string | null; machine: string | null;
-    agent_key: string | null; attribution: Session["attribution"]; harness: Harness; provider: string };
-  const sessions = db.query<CoverageSession, []>(
-    "SELECT session_key, repo_id, machine, agent_key, attribution, harness, provider FROM sessions ORDER BY session_key",
-  ).all();
+    agent_key: string | null; attribution: Session["attribution"]; harness: Harness; provider: string;
+    session_id: string; claude_cost: string | null };
+  const sessions = db.query<CoverageSession, []>(`
+    SELECT session_key, repo_id, machine, agent_key, attribution, harness, provider, session_id,
+      json_extract(observation, '$.claudeCost') AS claude_cost FROM sessions ORDER BY session_key
+  `).all();
   const sessionsByKey = new Map(sessions.map(session => [session.session_key, session]));
+  const ownerOf = (session: CoverageSession, uncertainEvent = false): keyof typeof tokens => {
+    const uncertain = session.attribution === "ambiguous" || session.attribution === "unresolved_worktree" ||
+      (incompleteMetadata && session.attribution === "cwd") || uncertainEvent;
+    return uncertain ? "unresolved" : session.agent_key ? "agent" : "standalone";
+  };
+  const costEstimates: (ClaudeCostEstimate & { sessionId: string; repoId: string | null; owner: keyof typeof tokens })[] = [];
   for (const session of sessions) {
     if (!inScope(session.repo_id)) continue;
+    const owner = ownerOf(session);
     if (!session.repo_id) attribution.unknownRepo++;
     if (!session.machine) attribution.unknownMachine++;
     if (session.attribution === "ambiguous") attribution.ambiguousOwner++;
-    else if (!session.agent_key && session.attribution !== "unresolved_worktree" &&
-        !(incompleteMetadata && session.attribution === "cwd")) attribution.standalone++;
+    if (owner === "standalone") attribution.standalone++;
+    if (session.claude_cost !== null) {
+      const estimate: ClaudeCostEstimate = JSON.parse(session.claude_cost);
+      costEstimates.push({ sessionId: session.session_id, repoId: session.repo_id, owner, ...estimate });
+    }
   }
   type ReportEvent = Tokens & { session_key: string; event_time: string | null; model: string;
     provider: string | null; owner_uncertain: number };
@@ -614,9 +639,7 @@ export async function buildReport(db: Database, context: ReportContext) {
     if (!inScope(session.repo_id) || !hasCounters(event)) continue;
     const date = event.event_time ? day(event.event_time) : null;
     if (date && !inWindow(date)) continue;
-    const uncertain = session.attribution === "ambiguous" || session.attribution === "unresolved_worktree" ||
-      (incompleteMetadata && session.attribution === "cwd") || !!event.owner_uncertain;
-    const owner = uncertain ? "unresolved" : session.agent_key ? "agent" : "standalone";
+    const owner = ownerOf(session, !!event.owner_uncertain);
     addTokens(date ? tokens[owner] : unbucketed[owner], event);
     const month = date?.slice(0, 7) ?? null;
     const provider = event.provider ?? session.provider;
@@ -654,6 +677,7 @@ export async function buildReport(db: Database, context: ReportContext) {
     attribution: { ...attribution, period: "all-indexed-history" as const },
     tokens,
     unbucketed,
+    claudeCostEstimates: { period: "session-lifetime" as const, sessions: costEstimates },
     usage: [...usage.values()],
     warnings: context.warnings,
   };

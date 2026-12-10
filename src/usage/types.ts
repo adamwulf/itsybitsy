@@ -34,6 +34,14 @@ export interface SessionObservation {
   forkedFrom?: string | null;
 }
 
+export interface ClaudeCostEstimate {
+  estimatedUsd: number;
+  hasUnknownModelCost: boolean | null;
+  /** Most recent transcript timestamp through this cumulative snapshot. */
+  through: string | null;
+  byModel: { model: string; estimatedUsd: number; cacheWrite5m: number | null; cacheWrite1h: number | null }[];
+}
+
 export interface Tokens {
   input: number | null;
   output: number | null;

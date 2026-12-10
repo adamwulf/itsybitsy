@@ -9,7 +9,7 @@ import { userHome } from "../home";
 import { runtimeDir } from "../runtime-names";
 import { cleanMachineName, FALLBACK_MACHINE_NAME, readMachineName } from "../machine-name";
 import { agentRoots, describeRepo, needsSavedPrompt, parseAgent, sessionIds } from "./agents";
-import { migrateUsageIndex, openUsageIndex, PARSER_VERSION, SourceIndex, type SourceRow } from "./index";
+import { migrateUsageIndex, openUsageIndex, PARSER_VERSION, sessionParserVersion, SourceIndex, type SourceRow } from "./index";
 import { initialState, parseLine, type ParserState } from "./parsers";
 import { buildReport } from "./report";
 import { asObject, emptyDiagnostics, type AgentObservation, type Diagnostics, type Harness } from "./types";
@@ -236,7 +236,8 @@ async function scanSession(
     const info = await file.stat();
     const version = fingerprint(info);
     const identity = `${info.dev}:${info.ino}`;
-    const sameParser = !options.rescan && row.parser_version === PARSER_VERSION && row.status !== "unreadable";
+    const parserVersion = sessionParserVersion(harness);
+    const sameParser = !options.rescan && row.parser_version === parserVersion && row.status !== "unreadable";
     if (sameParser && version === row.fingerprint) {
       skipped(index, row, files, warnings);
       return;
@@ -272,7 +273,11 @@ async function scanSession(
           nextCheckpoint !== (await hashPrefix(file, offset)).digest("hex"))) {
         throw Object.assign(new Error("Source changed while reading"), { code: "EIO" });
       }
-      index.commitSource(row.id, version, identity, info.size, offset, nextCheckpoint, { state }, diagnostics);
+      const priorCost = previousState?.session.id === state.session.id ? previousState.claudeCost : undefined;
+      if (priorCost && (!state.claudeCost || (priorCost.through ?? "") > (state.claudeCost.through ?? ""))) {
+        state.claudeCost = priorCost;
+      }
+      index.commitSource(row.id, version, identity, info.size, offset, nextCheckpoint, { state, parserVersion }, diagnostics);
       if (previousState && previousState.session.id === state.session.id) {
         index.replaceObservedEvents(previous, row.id, state.session.id);
       }

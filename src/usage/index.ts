@@ -8,6 +8,10 @@ import type { AgentObservation, Diagnostics, Harness, UsageEvent } from "./types
 const SCHEMA_VERSION = 1;
 export const PARSER_VERSION = 3;
 
+export function sessionParserVersion(harness: Harness): number {
+  return harness === "claude" ? 4 : PARSER_VERSION;
+}
+
 export interface SourceRow {
   id: number;
   path: string;
@@ -293,7 +297,7 @@ export class SourceIndex {
 
   commitSource(
     id: number, fingerprint: string, identity: string, size: number, offset: number, checkpoint: string | null,
-    content: { agent?: AgentObservation; state?: ParserState; needsPrompt?: boolean }, diagnostics: Diagnostics,
+    content: { agent?: AgentObservation; state?: ParserState; needsPrompt?: boolean; parserVersion?: number }, diagnostics: Diagnostics,
     warnings: { code: string; path: string; count?: number }[] = [],
   ): void {
     this.db.query(`
@@ -301,7 +305,7 @@ export class SourceIndex {
         parser_version = ?, observed_at = ?, status = 'available', agent = ?, parser_state = ?, diagnostics = ?, uses_prompt = ?,
         source_warnings = ?
       WHERE id = ?
-    `).run(fingerprint, identity, size, offset, checkpoint, PARSER_VERSION, Date.now(),
+    `).run(fingerprint, identity, size, offset, checkpoint, content.parserVersion ?? PARSER_VERSION, Date.now(),
       content.agent ? JSON.stringify(content.agent) : null, content.state ? JSON.stringify(content.state) : null,
       JSON.stringify(diagnostics), Number(!!content.needsPrompt), JSON.stringify(warnings), id);
     this.changed = true;

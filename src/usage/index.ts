@@ -201,36 +201,49 @@ export class SourceIndex {
     if (result.changes) this.changed = true;
   }
 
-  clearEvents(id: number): void {
-    this.db.query("DELETE FROM source_events WHERE source_id = ?").run(id);
-  }
-
-  replaceObservedEvents(previous: SourceRow, replacement: number): void {
-    const old = this.db.query<{ count: number }, [number]>(`
-      SELECT count(*) AS count FROM source_events WHERE source_id = ?
-    `);
+  replaceObservedEvents(previous: SourceRow, replacement: number, sessionId: string): void {
+    const candidates = this.db.query<{ id: number }, [string, SourceRow["kind"], string, number]>(`
+      SELECT id FROM sources WHERE path = ? AND kind = ?
+        AND json_extract(parser_state, '$.session.id') = ? AND id != ? ORDER BY observed_at ASC
+    `).all(previous.path, previous.kind, sessionId, replacement);
     // A different counter value in the same source at the same logical event
     // is correction evidence. An independently discovered file is just a copy.
-    this.db.query(`
-      UPDATE source_events AS current SET revision = (
-        SELECT CASE WHEN previous.observation != current.observation
-          THEN MAX(previous.revision + 1, ?) ELSE previous.revision END
-        FROM source_events AS previous
-        WHERE previous.source_id = ? AND previous.event_key = current.event_key
-      ) WHERE current.source_id = ? AND current.event_key IN (SELECT event_key FROM source_events WHERE source_id = ?)
-    `).run(Date.now(), previous.id, replacement, previous.id);
-    this.db.query(`
-      DELETE FROM source_events WHERE source_id = ? AND
-        event_key IN (SELECT event_key FROM source_events WHERE source_id = ?)
-    `).run(previous.id, replacement);
-    if (!old.get(previous.id)?.count) this.db.query("DELETE FROM sources WHERE id = ?").run(previous.id);
+    const paired = this.db.query<{
+      event_key: string; before: string; after: string; revision: number; published: number;
+    }, [number, number]>(`
+      SELECT old.event_key, old.observation AS before, current.observation AS after, old.revision, current.revision AS published
+      FROM source_events AS old JOIN source_events AS current USING(event_key)
+      WHERE old.source_id = ? AND current.source_id = ?
+    `);
+    const revise = this.db.query("UPDATE source_events SET revision = ? WHERE source_id = ? AND event_key = ?");
+    const remove = this.db.query("DELETE FROM source_events WHERE source_id = ? AND event_key = ?");
+    const removeEmpty = this.db.query(`
+      DELETE FROM sources WHERE id = ? AND NOT EXISTS(SELECT 1 FROM source_events WHERE source_id = ?)
+    `);
+    for (const { id } of candidates) {
+      for (const row of paired.all(id, replacement)) {
+        const before: UsageEvent = JSON.parse(row.before);
+        const after: UsageEvent = JSON.parse(row.after);
+        if (before.claudeFinal && !after.claudeFinal) continue;
+        if ((before.claudeBlocks ?? 0) > (after.claudeBlocks ?? 0) &&
+            (before.output ?? -1) > (after.output ?? -1)) continue;
+        const changedCounters = before.input !== after.input || before.output !== after.output ||
+          before.cacheRead !== after.cacheRead || before.cacheWrite !== after.cacheWrite || before.reasoning !== after.reasoning;
+        const revision = changedCounters ? Math.max(row.revision + 1, Date.now()) : row.revision;
+        revise.run(Math.max(revision, row.published), replacement, row.event_key);
+        remove.run(id, row.event_key);
+      }
+      removeEmpty.run(id, id);
+    }
   }
 
   event(id: number, event: UsageEvent): void {
     const previous = this.db.query<{ observation: string }, [number, string]>(
       "SELECT observation FROM source_events WHERE source_id = ? AND event_key = ?",
     ).get(id, event.key);
-    const merged = previous ? mergeEvent(JSON.parse(previous.observation), event) : event;
+    const earlier: UsageEvent | null = previous ? JSON.parse(previous.observation) : null;
+    const merged = earlier ? mergeEvent(earlier, event) : event;
+    if (earlier?.claudeBlocks && event.claudeBlocks) merged.claudeBlocks = earlier.claudeBlocks + event.claudeBlocks;
     this.db.query(`
       INSERT INTO source_events(source_id, event_key, observation) VALUES (?, ?, ?)
       ON CONFLICT(source_id, event_key) DO UPDATE SET observation = excluded.observation

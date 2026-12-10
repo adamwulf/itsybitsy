@@ -30,7 +30,7 @@ function claude(id: string, output: number, cwd: string, session = sessionId) {
   return {
     type: "assistant", timestamp: eventTime, sessionId: session, cwd,
     message: {
-      id, model: "claude-sonnet-4-6",
+      id, model: "claude-sonnet-4-6", stop_reason: "end_turn",
       usage: { input_tokens: 10, output_tokens: output, cache_read_input_tokens: 11, cache_creation_input_tokens: 2 },
     },
   };
@@ -248,18 +248,22 @@ describe("ib usage scan", () => {
       await Bun.write(stableId, "aaaaaaaa");
       const agent = await fixture.addAgent(repo, "reused", { session_id: sessionId, created: agentCreated });
       const transcript = join(fixture.home, ".claude", "projects", "repo", `${sessionId}.jsonl`);
-      const prefix = line(claude("old-message", 2, agent.sessionCwd));
-      await write(transcript, prefix + line(claude("also-retained", 3, agent.sessionCwd)));
+      const prefix = line(claude("old-message", 0, agent.sessionCwd));
+      await write(transcript, prefix + line(claude("old-message", 2, agent.sessionCwd)) +
+        line(claude("also-retained", 3, agent.sessionCwd)));
       expect((await scan(fixture)).tokens.agent.output).toBe(5);
       await Bun.write(transcript, prefix);
       expect((await scan(fixture)).tokens.agent.output).toBe(5);
+      await Bun.write(transcript, line(claude("old-message", 2, agent.sessionCwd)) +
+        line(claude("also-retained", 4, agent.sessionCwd)));
+      expect((await scan(fixture)).tokens.agent.output).toBe(6);
       await Bun.write(transcript, "{broken\n");
-      expect((await scan(fixture)).tokens.agent.output).toBe(5);
+      expect((await scan(fixture)).tokens.agent.output).toBe(6);
       await unlink(transcript);
       await fixture.addAgent(repo, "reused", { session_id: "new-session", created: "2026-11-03T00:00:00Z" });
       const reused = await scan(fixture);
       expect(reused.agents.total).toBe(2);
-      expect(reused.tokens.agent.output).toBe(5);
+      expect(reused.tokens.agent.output).toBe(6);
       await Bun.write(stableId, "bbbbbbbb");
       const recreated = await scan(fixture);
       expect(recreated.agents.total).toBe(1);

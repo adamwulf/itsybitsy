@@ -273,7 +273,7 @@ async function scanSession(
       }
       index.commitSource(row.id, version, identity, info.size, offset, nextCheckpoint, { state }, diagnostics);
       if (previousState && previousState.session.id === state.session.id) {
-        index.replaceObservedEvents(previous, row.id);
+        index.replaceObservedEvents(previous, row.id, state.session.id);
       }
     } catch (err) {
       index.db.exec("ROLLBACK TO read_source");

@@ -120,7 +120,8 @@ function reconcileCodexSessions(sessions: Map<string, Session>, warnings: Warnin
     for (const { event } of sourceEvents) if (event.codexRequest && event.time) {
       group(requests, Math.floor(Date.parse(event.time) / 1000), event);
     }
-    const paired = new Set<string>();
+    const possible = new Map<string, UsageEvent>();
+    const matchFrequency = new Map<string, number>();
     for (const { event } of sourceEvents) {
       if (event.codexRequest || event.timeUncertain || !event.time) continue;
       const time = Date.parse(event.time);
@@ -134,7 +135,18 @@ function reconcileCodexSessions(sessions: Map<string, Session>, warnings: Warnin
         return common.some(field => (field === "input" || field === "output") && event[field]! > 0) &&
           common.every(field => event[field] === request[field]);
       });
-      if (matches.length === 1) paired.add(event.key);
+      for (const match of matches) matchFrequency.set(match.key, (matchFrequency.get(match.key) ?? 0) + 1);
+      if (matches.length === 1) possible.set(event.key, matches[0]!);
+    }
+    const paired = new Set<string>();
+    for (const [key, request] of possible) {
+      if (matchFrequency.get(request.key) !== 1) continue;
+      const canonical = session.events.get(request.key);
+      const legacy = session.events.get(key);
+      if (!canonical || !legacy) continue;
+      canonical.event = mergeEvent(canonical.event, legacy.event, "first");
+      canonical.sources = [...new Set([...canonical.sources, ...legacy.sources])];
+      paired.add(key);
     }
     const ranges = new Map<string, [number, number][]>();
     const rank = (event: UsageEvent) => event.codexRequest || paired.has(event.key) ? 0 : event.timeUncertain ? 2 : 1;
@@ -300,7 +312,7 @@ async function readSessions(
   };
   const parents = new Map<string, string>();
   const priorRepos = new Map(db.query<{ session_key: string; repo_id: string | null }, []>(
-    "SELECT session_key, repo_id FROM sessions WHERE attribution IN ('cwd', 'unresolved_worktree')",
+    "SELECT session_key, repo_id FROM sessions WHERE attribution IN ('cwd', 'agent_worktree', 'unresolved_worktree')",
   ).all().map(row => [row.session_key, row.repo_id]));
   const historicalPaths = new Map(db.query<{ id: string; path: string }, []>(
     "SELECT id, path FROM repo_history",
@@ -608,7 +620,7 @@ export async function buildReport(db: Database, context: ReportContext) {
     scan: { completedAt: context.completedAt, machine: context.machine, rescan: options.rescan },
     indexPath: context.path,
     window: { since: options.since, timezone: options.timezone },
-    scope: { allRepos: !selected.size, repos: scopedRepos, systemCoordinator: !selected.size && hasSystem },
+    scope: { allRepos: !selected.size, repos: scopedRepos, systemCoordinator: !selected.size && hasSystem, incompleteMetadata },
     files: context.files,
     inventory: {
       lmStudio: {

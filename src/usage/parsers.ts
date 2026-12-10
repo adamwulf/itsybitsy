@@ -21,6 +21,7 @@ export interface ParserState {
   providerVerified?: boolean;
   segment: string;
   inheritedBalance?: boolean;
+  forkBoundarySeen?: boolean;
 }
 
 const UUID_SUFFIX = /([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})(?:_[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})?\.jsonl$/i;
@@ -94,6 +95,7 @@ function claude(record: RecordObject, state: ParserState, diagnostics: Diagnosti
     key: stableId ?? "", time: utcTime(record.timestamp), model, input, output: raw.output_tokens ?? null,
     cacheRead: raw.cache_read_input_tokens ?? null, cacheWrite: raw.cache_creation_input_tokens ?? null,
     reasoning, counters: raw, claudeResponse: true,
+    claudeFinal: !!asString(message.stop_reason), claudeBlocks: 1,
     originSessionId: session.parentId && sessionId === session.parentId ? session.id : sessionId,
   };
   if (!hasCounters(event)) diagnostics.missingCounters++;
@@ -133,7 +135,7 @@ function codexEvent(
     provider: uncertain ? UNKNOWN : state.provider ?? UNKNOWN,
     providerVerified: state.providerVerified,
     turnId: state.turn,
-    forkUnverified: state.session.forkedFrom ? !state.inheritedBalance : undefined,
+    forkUnverified: state.session.forkedFrom ? !state.inheritedBalance && !state.forkBoundarySeen : undefined,
     counterRange: Object.keys(end).length ? { segment: state.segment, end } : undefined,
   };
 }
@@ -194,7 +196,7 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
   if (record.type === "event_msg" && payload.type === "thread_settings_applied") {
     const owner = asString(payload.thread_id);
     if (owner && owner !== state.session.id) return [];
-    if (owner && state.session.forkedFrom) state.inheritedBalance = true;
+    if (owner && state.session.forkedFrom) state.forkBoundarySeen = true;
     const settings = asObject(payload.thread_settings);
     const provider = asString(settings?.model_provider_id);
     if (provider) {
@@ -235,7 +237,9 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
     return [];
   }
   const recordedRequest = asString(payload.response_id) ?? asString(payload.id);
-  const eventId = recordedRequest ? `response:${recordedRequest}` : JSON.stringify([time, time ? null : state.turn, total, last]);
+  const stamp = asString(record.timestamp);
+  const eventId = recordedRequest ? `response:${recordedRequest}` :
+    JSON.stringify(stamp ? [stamp] : [state.turn, record.ordinal ?? null, total, last]);
   if (!hasTotal) {
     if (!recordedRequest) {
       diagnostics.unsupported++;
@@ -266,8 +270,12 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
   state.knownSinceTotal = Object.fromEntries(Object.entries(known).filter(([field]) => total[field] === undefined));
   const events: UsageEvent[] = [];
   const measured = Object.fromEntries(Object.entries(last).filter(([field, value]) =>
-    (available[field] !== undefined && value <= available[field]) ||
-      (omittedLast && total[field] === undefined)));
+    available[field] !== undefined && value <= available[field]));
+  if (omittedLast || anyPositive(measured)) {
+    for (const [field, value] of Object.entries(last)) {
+      if (total[field] === undefined) measured[field] = value;
+    }
+  }
   if (recordedRequest && !previouslyIdentified) {
     state.knownRequestIds.push(eventId);
     if (state.knownRequestIds.length > 256) state.knownRequestIds.shift();
@@ -280,6 +288,10 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
     // Canonical reconciliation can still recognize it using the parent rollout.
     if (CODEX_SPLIT_FIELDS.some(field => measured[field] !== undefined)) {
       events.push(codexEvent(state, eventId, time, model, measured, total, last));
+    }
+    if (!events.length || (state.forkBoundarySeen && Object.entries(total).some(([field, value]) =>
+      CODEX_SPLIT_FIELDS.includes(field) && value > (measured[field] ?? 0)))) {
+      diagnostics.unverifiedFork = (diagnostics.unverifiedFork ?? 0) + 1;
     }
     return events;
   }
@@ -343,7 +355,8 @@ export function parseLine(harness: Harness, line: string, state: ParserState, di
  * observation with the most complete counter snapshot and its first time. */
 export function mergeEvent(first: UsageEvent, second: UsageEvent, prefer?: "first" | "second"): UsageEvent {
   const fields = ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const;
-  const preferred = first.baseline !== second.baseline ? first.baseline ? second : first :
+  const preferred = !!first.codexRequest !== !!second.codexRequest ? first.codexRequest ? first : second :
+    first.baseline !== second.baseline ? first.baseline ? second : first :
     prefer ? prefer === "first" ? first : second :
     fields.filter(f => first[f] !== null).length > fields.filter(f => second[f] !== null).length ||
       (first.output ?? -1) > (second.output ?? -1) ? first : second;
@@ -359,6 +372,7 @@ export function mergeEvent(first: UsageEvent, second: UsageEvent, prefer?: "firs
         counters.input_tokens + (counters.cache_read_input_tokens ?? 0) + (counters.cache_creation_input_tokens ?? 0),
       output: counters.output_tokens ?? null, cacheRead: counters.cache_read_input_tokens ?? null,
       cacheWrite: counters.cache_creation_input_tokens ?? null, reasoning: counters.thinking_tokens ?? null,
+      claudeFinal: first.claudeFinal || second.claudeFinal,
       ownerUncertain: first.ownerUncertain || second.ownerUncertain,
     };
   }

@@ -103,7 +103,7 @@
 import { InjectionContext } from "../types";
 import type { AgentCli } from "../agent-cli";
 import { parseCodexContextRemaining } from "../autoprompt-pane";
-import { isCoordinatorRestartCommand, systemCoordinatorDeliveryTarget } from "../coordinator";
+import { captureSystemCodexCoordinator, getCoordinatorHome, hasSystemCodexLaunchRecord, isCoordinatorRestartCommand, systemCoordinatorDeliveryTarget } from "../coordinator";
 import { readClaudeUsage } from "../claude-rate-limits";
 import { TelegramClient, abortableSleep, classifyError, TELEGRAM_GETFILE_LIMIT_BYTES } from "./telegram-client";
 import type { PollOutcome } from "./telegram-client";
@@ -152,10 +152,8 @@ type CoordinatorCommandContext = { cli: "claude" } |
   { cli: "codex" | "lmstudio"; output: string; launchId: string };
 
 async function liveCoordinatorCommandContext(): Promise<CoordinatorCommandContext | null> {
-  const target = await systemCoordinatorDeliveryTarget();
-  if (target === "claude") return { cli: "claude" };
-  if (!target) return null;
-  return { cli: target.model.startsWith("lmstudio:") ? "lmstudio" : "codex", output: target.output, launchId: target.launchId };
+  if (hasSystemCodexLaunchRecord(getCoordinatorHome())) return captureSystemCodexCoordinator();
+  return await systemCoordinatorDeliveryTarget() === "claude" ? { cli: "claude" } : null;
 }
 
 /** Read the same local statusline records as ib watch, without an API call. */

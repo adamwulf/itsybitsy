@@ -2508,6 +2508,10 @@ describe("system Codex coordinator lifecycle", () => {
       expect(queued[0]?.message).toContain(message);
       expect(queued[0]?.message).toContain('<channel source="telegram"');
       expect(queued[0]?.raw).toBe(true);
+      selectedPane = "%23";
+      tmuxSpawnCtx.set(() => ({ stdout: mockStream(readyPane.replace("25%", "91%")), stderr: emptyStream(), exited: Promise.resolve(0) }));
+      await dispatcher["processBatch"]([{ update_id: 2, message: { message_id: 2, chat: { id: 100 }, date: 2, text: "/context" } }]);
+      expect(replies).toEqual(["Coordinator context remaining: 25%."]);
       const compact = await sendToSystemCoordinator("/compact", {
         fromAgent: "@telegram", raw: true, systemCommandTarget: originalLaunch!.launchId,
       });
@@ -2518,10 +2522,6 @@ describe("system Codex coordinator lifecycle", () => {
       expect(await restartSystemCoordinatorFresh()).toBe(true);
       expect(await getActiveSystemCoordinatorSessionId()).not.toBe(originalSessionId);
       expect((await readOutbox(home))[0]).toEqual(queued[0]);
-      selectedPane = "%23";
-      tmuxSpawnCtx.set(() => ({ stdout: mockStream(readyPane.replace("25%", "91%")), stderr: emptyStream(), exited: Promise.resolve(0) }));
-      await dispatcher["processBatch"]([{ update_id: 2, message: { message_id: 2, chat: { id: 100 }, date: 2, text: "/context" } }]);
-      expect(replies).toEqual(["Coordinator context remaining: 25%."]);
       const writes: string[] = [];
       inputAction = cmd => {
         const pasteBuffer = /paste-buffer -drS -b (\S+)/.exec(cmd.at(-1)!)?.[1];

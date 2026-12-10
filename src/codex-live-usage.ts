@@ -16,7 +16,7 @@
  */
 
 import { SpawnContext } from "./types";
-import type { SpawnResult } from "./types";
+import type { SpawnFn, SpawnResult } from "./types";
 import { codexUsageReading } from "./usage";
 import type { CodexRateLimits, CodexRateLimitWindow, CodexUsageReading } from "./usage";
 
@@ -33,7 +33,7 @@ export const CODEX_LIVE_USAGE_TIMEOUT_MS = 15_000;
 export const CODEX_LIVE_KILL_GRACE_MS = 2_000;
 
 const INITIALIZE_ID = 1;
-const RATE_LIMITS_ID = 2;
+const FIRST_REQUEST_ID = 2;
 /**
  * `initialize` params. Only `clientInfo.name` and `clientInfo.version` are
  * required; codex puts them in its user agent, so the name must be a valid
@@ -42,6 +42,7 @@ const RATE_LIMITS_ID = 2;
 const CLIENT_INFO = { name: "itsybitsy", version: "1" };
 /** Characters of app-server stderr kept for a failure message. */
 const STDERR_TAIL_CHARS = 400;
+const MAX_RESPONSE_LINE_CHARS = 1_048_576;
 
 export interface CodexLiveUsageResult {
   /** The account's windows and the time they were fetched; null when the probe failed. */
@@ -142,33 +143,66 @@ async function readText(
  * always stopped before this returns.
  */
 export async function fetchCodexLiveUsage(options: CodexLiveUsageOptions = {}): Promise<CodexLiveUsageResult> {
-  const timeoutMs = options.timeoutMs ?? CODEX_LIVE_USAGE_TIMEOUT_MS;
+  let reading: CodexUsageReading | null = null;
+  const error = await probeCodexAppServer({
+    command: [...CODEX_APP_SERVER_COMMAND],
+    spawn: codexLiveSpawnCtx.runner,
+    timeoutMs: options.timeoutMs ?? CODEX_LIVE_USAGE_TIMEOUT_MS,
+    killGraceMs: options.killGraceMs,
+    requests: [{
+      method: "account/rateLimits/read",
+      read(result) {
+        const rateLimits = codexRateLimitsFromResponse(result);
+        reading = rateLimits ? codexUsageReading(rateLimits, (options.now ?? Date.now)()) : null;
+        if (!reading) throw new Error("account/rateLimits/read returned no rate-limit windows");
+      },
+    }],
+  });
+  return { reading, error };
+}
+
+interface CodexAppServerProbe {
+  command: string[];
+  spawn: SpawnFn;
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  timeoutMs: number;
+  killGraceMs?: number;
+  requests: readonly { method: string; params?: object; read(result: unknown): void }[];
+  omitStderr?: boolean;
+  experimentalApi?: boolean;
+}
+
+/** Read local app-server RPCs over stdio in order and close the process on
+ * completion or error. The caller validates each reply before the next request. */
+export async function probeCodexAppServer(options: CodexAppServerProbe): Promise<string | null> {
+  const { command, cwd, env, spawn, timeoutMs, requests } = options;
   const killGraceMs = options.killGraceMs ?? CODEX_LIVE_KILL_GRACE_MS;
-  const now = options.now ?? Date.now;
 
   let proc: SpawnResult;
   try {
-    proc = codexLiveSpawnCtx.runner([...CODEX_APP_SERVER_COMMAND], { stdout: "pipe", stderr: "pipe", stdin: "pipe" });
+    proc = spawn(command, { stdout: "pipe", stderr: "pipe", stdin: "pipe", ...(cwd && { cwd }), ...(env && { env }) });
   } catch (err) {
-    return { reading: null, error: `could not start codex app-server: ${errorText(err)}` };
+    return `could not start codex app-server: ${errorText(err)}`;
   }
 
-  return new Promise<CodexLiveUsageResult>((resolve) => {
+  return new Promise<string | null>((resolve) => {
     let settled = false;
+    let nextRequest = 0;
     let stderrTail = "";
     const readers: Cancelable[] = [];
 
-    const finish = (result: CodexLiveUsageResult): void => {
+    const finish = (error: string | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       stopProcess(proc, killGraceMs);
       for (const reader of readers) reader.cancel().catch(() => {});
-      resolve(result);
+      resolve(error);
     };
     const fail = (why: string): void => {
-      const tail = stderrTail.trim();
-      finish({ reading: null, error: tail ? `${why} (stderr: ${tail})` : why });
+      const tail = options.omitStderr ? "" : stderrTail.trim();
+      finish(tail ? `${why} (stderr: ${tail})` : why);
     };
     const timer = setTimeout(() => fail(`codex app-server did not answer within ${timeoutMs}ms`), timeoutMs);
 
@@ -190,26 +224,43 @@ export async function fetchCodexLiveUsage(options: CodexLiveUsageOptions = {}): 
       }
     };
 
+    const sendNext = (): void => {
+      const request = requests[nextRequest];
+      if (!request) {
+        finish(null);
+        return;
+      }
+      send({ id: FIRST_REQUEST_ID + nextRequest, method: request.method, params: request.params });
+    };
+
+    let initialized = false;
     const onMessage = (message: Record<string, unknown>): void => {
       // Notifications and server-to-client requests carry a method; only responses are matched.
       if ("method" in message) return;
-      if (message.id === INITIALIZE_ID) {
+      if (!initialized && message.id === INITIALIZE_ID) {
         if (message.error !== undefined) {
-          fail(`initialize failed: ${rpcErrorText(message.error)}`);
+          fail(options.omitStderr ? "initialize failed" : `initialize failed: ${rpcErrorText(message.error)}`);
           return;
         }
-        if (send({ method: "initialized" })) send({ id: RATE_LIMITS_ID, method: "account/rateLimits/read" });
+        initialized = true;
+        if (send({ method: "initialized" })) sendNext();
         return;
       }
-      if (message.id === RATE_LIMITS_ID) {
+      if (initialized && message.id === FIRST_REQUEST_ID + nextRequest) {
+        const request = requests[nextRequest];
+        if (!request) return;
         if (message.error !== undefined) {
-          fail(`account/rateLimits/read failed: ${rpcErrorText(message.error)}`);
+          fail(options.omitStderr ? `${request.method} failed` : `${request.method} failed: ${rpcErrorText(message.error)}`);
           return;
         }
-        const rateLimits = codexRateLimitsFromResponse(message.result);
-        const reading = rateLimits ? codexUsageReading(rateLimits, now()) : null;
-        if (reading) finish({ reading, error: null });
-        else fail("account/rateLimits/read returned no rate-limit windows");
+        try {
+          request.read(message.result);
+        } catch (err) {
+          fail(errorText(err));
+          return;
+        }
+        nextRequest++;
+        sendNext();
       }
     };
 
@@ -239,9 +290,11 @@ export async function fetchCodexLiveUsage(options: CodexLiveUsageOptions = {}): 
       buffered += text;
       let newline: number;
       while ((newline = buffered.indexOf("\n")) >= 0) {
+        if (newline > MAX_RESPONSE_LINE_CHARS) return fail("codex app-server response exceeded the size limit");
         onLine(buffered.slice(0, newline));
         buffered = buffered.slice(newline + 1);
       }
+      if (buffered.length > MAX_RESPONSE_LINE_CHARS) fail("codex app-server response exceeded the size limit");
     })
       .then(async () => {
         onLine(buffered);
@@ -251,6 +304,9 @@ export async function fetchCodexLiveUsage(options: CodexLiveUsageOptions = {}): 
       })
       .catch((err) => fail(`reading codex app-server output failed: ${errorText(err)}`));
 
-    send({ id: INITIALIZE_ID, method: "initialize", params: { clientInfo: CLIENT_INFO } });
+    send({ id: INITIALIZE_ID, method: "initialize", params: {
+      clientInfo: CLIENT_INFO,
+      ...(options.experimentalApi && { capabilities: { experimentalApi: true } }),
+    } });
   });
 }

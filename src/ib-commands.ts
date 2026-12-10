@@ -2105,10 +2105,10 @@ export async function resumeAgent(
       }
 
       // Build resume.sh via the shared codex builder (mirrors start.sh).
-      const { buildCodexResumeContent } = await import("./codex-spawn");
+      const { prepareCodexResumeContent } = await import("./codex-spawn");
       let codexResumeContent: string;
       try {
-        codexResumeContent = buildCodexResumeContent({
+        const prepared = prepareCodexResumeContent({
           agentId: agent.id,
           ibBinaryPath: codexIbBinaryPath,
           agentDir,
@@ -2133,6 +2133,11 @@ export async function resumeAgent(
           worktreeHooks: resumeHooks,
           sandboxExecPrefix: preparedResumeSandbox ? sandboxResumeLaunchPrefix.trimEnd() : undefined,
         });
+        if (sharedCodexBinary) {
+          const { preflightCoordinatorCodexConfig } = await import("./codex-config");
+          await preflightCoordinatorCodexConfig(sharedCodexBinary, workPath, prepared.args, nukeResumeSpawnCtx.runner);
+        }
+        codexResumeContent = prepared.content;
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         await logAgent(agentDir, `[resume] ${message}`);
@@ -7866,8 +7871,8 @@ async function spawnAgent(
         preparedSandbox.domainsPath = join(agentDir, "sandbox-domains.txt");
         initialMetaJson.sandbox_proxy_port = preparedSandbox.proxyPort;
       }
-      const { buildCodexStartContent } = await import("./codex-spawn");
-      sharedCodexStartContent = buildCodexStartContent({
+      const { prepareCodexStartContent } = await import("./codex-spawn");
+      const prepared = prepareCodexStartContent({
         agentId: id, ibBinaryPath: codexIbBinaryPath!, agentDir,
         sharedCheckout: { path: workPath, codexBinary: sharedCodexBinary, launchId: repoCodexLaunchId },
         codexModel: modelFlagValue, codexEffort: mapEffortForCodex(effort),
@@ -7883,6 +7888,9 @@ async function spawnAgent(
         sandboxExecPrefix: preparedSandbox ? sandboxDenialExecPrefix(sandboxExecShellPrefix(preparedSandbox.profilePath,
           preparedSandbox.parameterValues, preparedSandbox.sandboxExecPath)) : undefined,
       });
+      const { preflightCoordinatorCodexConfig } = await import("./codex-config");
+      await preflightCoordinatorCodexConfig(sharedCodexBinary, workPath, prepared.args, newAgentSpawnCtx.runner);
+      sharedCodexStartContent = prepared.content;
       initialMetaJson.repo_codex_startup = { launchId: repoCodexLaunchId, phase: "starting" };
     } catch (error) {
       return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${error instanceof Error ? error.message : String(error)}` };

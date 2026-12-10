@@ -35,7 +35,7 @@ import { appendGitignoreEntries, type GitignoreEntryOutcome } from "./worktree-g
 // need the same exemption even when the operator's shell has a proxy set.
 // Codex uses NO_PROXY and matches literal IPs separately from `*`. Keep the
 // lowercase wildcard standalone for curl, which gives lowercase precedence.
-const LM_STUDIO_LOOPBACK_ENV = [
+export const LM_STUDIO_LOOPBACK_ENV = [
   '',
   'NO_PROXY="${NO_PROXY:-${no_proxy:-}}"',
   'no_proxy="${no_proxy:-$NO_PROXY}"',
@@ -52,7 +52,7 @@ export interface CodexSharedCheckout {
 }
 
 function codexLaunchCommand(
-  input: { sharedCheckout?: CodexSharedCheckout; agentId: string; ibBinaryPath: string },
+  input: { sharedCheckout?: CodexSharedCheckout; agentId: string; ibBinaryPath: string; cli?: CodexBackedCli },
   sandboxPrefix: string,
   args: string,
 ): string {
@@ -62,7 +62,8 @@ function codexLaunchCommand(
   // their ancestry. Keep the Bun helper off Codex's terminal input.
   const register = `${shellQuote(input.ibBinaryPath)} write-pid ${shellQuote(input.agentId)} "$$" </dev/null 1>&2 || exit 1`;
   const launch = `exec ${sandboxPrefix}${shellQuote(input.sharedCheckout.codexBinary)} ${args}`;
-  return `/bin/sh -c ${shellQuote(`${register}\nexport ${runtimeNames.SHARED_CODEX_LAUNCH_ENV}=1\n${launch}`)}`;
+  const endpoint = input.cli === "codex" ? "unset OPENAI_BASE_URL\n" : "";
+  return `/bin/sh -c ${shellQuote(`${register}\nexport ${runtimeNames.SHARED_CODEX_LAUNCH_ENV}=1\n${endpoint}${launch}`)}`;
 }
 
 /**
@@ -180,6 +181,10 @@ export interface BuildCodexStartContentInput {
  * Throws if the launch-args builder rejects the binary path or agent id.
  */
 export function buildCodexStartContent(input: BuildCodexStartContentInput): string {
+  return prepareCodexStartContent(input).content;
+}
+
+export function prepareCodexStartContent(input: BuildCodexStartContentInput): { content: string; args: string[] } {
   if (!isCodexSafeBinaryPath(input.ibBinaryPath)) {
     throw new Error(
       `Unsafe ib binary path for codex launch: ${JSON.stringify(input.ibBinaryPath)} contains quotes, backslashes, or control characters. ` +
@@ -195,6 +200,7 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
     agentId: input.agentId,
     agentDir: input.agentDir,
     repoLaunchId: input.sharedCheckout?.launchId,
+    repoCwd: input.sharedCheckout?.path,
     effort: input.codexEffort,
     extraWritableRoots: input.extraWritableRoots,
     permissionProfileGitRoots: nativeProtection.permissionProfileGitRoots,
@@ -223,8 +229,9 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
   // The shared-checkout launcher submits prompt.txt only after the live
   // hook check. Worktree agents retain the positional prompt.
   const promptArg = input.sharedCheckout ? "" : ` "$(cat ${qAbsPromptFile})"`;
+  const hookTrustBypass = input.sharedCheckout ? "" : " --dangerously-bypass-hook-trust";
   const launchCommand = codexLaunchCommand(input, sandboxLaunchPrefix,
-    `${modelArg}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs}${promptArg}`);
+    `${modelArg}${nativeProtectionOverrides}${hookTrustBypass} ${qFlagArgs}${promptArg}`);
 
   // The launch line. Per SPEC §3.3:
   //   codex -m <MODEL> -a never [-s danger-full-access] \
@@ -232,7 +239,7 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
   //         <inline -c flags, incl. the permission profile when disabled> "<prompt>"
   // We log only the model + sentinel rather than the prompt content so a leak
   // of agent.log doesn't disclose the prompt.
-  return `${runtimeNames.AGENT_LAUNCH_HEADER}
+  const content = `${runtimeNames.AGENT_LAUNCH_HEADER}
 # Clear Claude Code nesting detection so agents can start their own claude process
 unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
 ${input.sharedCheckout ? `cd -- ${shellQuote(input.sharedCheckout.path)} || exit 1\n` : ""}
@@ -341,6 +348,7 @@ fi
 # Run exit check
 ${qStartExitScript}
 `;
+  return { content, args };
 }
 
 export interface BuildCodexResumeContentInput {
@@ -431,6 +439,10 @@ export interface BuildCodexResumeContentInput {
  * Throws if the launch-args builder rejects the binary path or agent id.
  */
 export function buildCodexResumeContent(input: BuildCodexResumeContentInput): string {
+  return prepareCodexResumeContent(input).content;
+}
+
+export function prepareCodexResumeContent(input: BuildCodexResumeContentInput): { content: string; args: string[] } {
   if (!isCodexSafeBinaryPath(input.ibBinaryPath)) {
     throw new Error(
       `Unsafe ib binary path for codex resume: ${JSON.stringify(input.ibBinaryPath)} contains quotes, backslashes, or control characters. ` +
@@ -446,6 +458,7 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
     agentId: input.agentId,
     agentDir: input.agentDir,
     repoLaunchId: input.sharedCheckout?.launchId,
+    repoCwd: input.sharedCheckout?.path,
     effort: input.codexEffort,
     extraWritableRoots: input.extraWritableRoots,
     permissionProfileGitRoots: nativeProtection.permissionProfileGitRoots,
@@ -470,10 +483,11 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
   const sandboxPreamble = input.sandboxEnabled ? input.sandboxScriptPreamble! : "";
   const loopbackEnv = !input.sandboxEnabled && input.cli === "lmstudio" ? LM_STUDIO_LOOPBACK_ENV : "";
   const sandboxLaunchPrefix = input.sandboxEnabled ? `${input.sandboxExecPrefix} ` : "";
+  const hookTrustBypass = input.sharedCheckout ? "" : " --dangerously-bypass-hook-trust";
   const launchCommand = codexLaunchCommand(input, sandboxLaunchPrefix,
-    `resume ${qSessionId}${modelOverride}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs}`);
+    `resume ${qSessionId}${modelOverride}${nativeProtectionOverrides}${hookTrustBypass} ${qFlagArgs}`);
 
-  return `${runtimeNames.AGENT_LAUNCH_HEADER}
+  const content = `${runtimeNames.AGENT_LAUNCH_HEADER}
 # Clear Claude Code nesting detection so agents can start their own claude process
 unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
 ${input.sharedCheckout ? `cd -- ${shellQuote(input.sharedCheckout.path)} || exit 1\n` : ""}
@@ -581,6 +595,7 @@ fi
 # Run exit check
 ${qResumeExitScript}
 `;
+  return { content, args };
 }
 
 export type AppendCodexGitignoreResult = GitignoreEntryOutcome;

@@ -1307,6 +1307,26 @@ describe("CLI arg parsing", () => {
     expect(metaB.sandbox_proxy_port).toBe(43212);
   });
 
+  test("repo Codex PID writers refuse a stale launch or a respawned wrapper", async () => {
+    const { agentDirB, cwdB } = await makeDuplicatePidFixture(false);
+    const metaPath = join(agentDirB, "meta.json");
+    const launchId = crypto.randomUUID();
+    await Bun.write(metaPath, JSON.stringify({
+      ...await Bun.file(metaPath).json(), agentType: "repo-coordinator", repo_codex_startup: { launchId, phase: "starting" },
+    }));
+    const write = (verb: string, pid: string, panePid: string, id = launchId) => runCli(
+      [verb, "agent-duplicate-pid", pid, ...(verb === "write-proxy-pid" ? ["43212"] : [])],
+      { cwd: cwdB, env: { IB_REPO_CODEX_PANE_PID: panePid, IB_REPO_CODEX_LAUNCH_ID: id } },
+    );
+    expect((await write("write-proxy-pid", "43211", "5555")).exitCode).toBe(0);
+    expect((await write("write-pid", "43210", "5555")).exitCode).toBe(0);
+    expect((await write("write-proxy-pid", "43213", "5555", crypto.randomUUID())).exitCode).toBe(1);
+    expect((await write("write-pid", "43214", "5556")).exitCode).toBe(1);
+    expect(await Bun.file(metaPath).json()).toMatchObject({
+      claude_pid: "43210", sandbox_proxy_pid: 43211, repo_codex_startup: { launchId, panePid: "5555" },
+    });
+  });
+
   test("PID writers reject duplicate IDs when cwd is not either registered launch path", async () => {
     const fixture = await makeDuplicatePidFixture(false);
     const { stderr, exitCode } = await runCli(

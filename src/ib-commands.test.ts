@@ -146,9 +146,14 @@ import { canonicalizeSandboxPath, sandboxProfileTag, SEAL_HELPER_RESULT_PREFIX }
 import { sandboxProfilePath } from "./sandbox-log-paths";
 import { repoCodexStartupPrompt } from "./repo-codex-startup";
 
-function repoCodexPane(agentDir: string, base: SpawnFn, hooksAvailable = true) {
+function repoCodexPane(agentDir: string, base: SpawnFn, hooksAvailable = true, replaceDuringKill = false) {
   const argv: string[][] = [];
   const submitted: string[] = [];
+  const killed: string[] = [];
+  const socket = "/tmp/ib-repo-codex-fixture/tmux";
+  const replacementId = crypto.randomUUID();
+  const file = join(agentDir, "meta.json");
+  let marker = "";
   let buffer: string | undefined;
   let draft: string | undefined;
   const runner: SpawnFn = (cmd, opts) => {
@@ -156,29 +161,43 @@ function repoCodexPane(agentDir: string, base: SpawnFn, hooksAvailable = true) {
     argv.push(cmd);
     if (cmd[1] === "new-session") {
       base(cmd, opts);
-      expect(cmd).toEqual(expect.arrayContaining(["-P", "-F", "#{pane_id}"]));
-      return makeSpawnResult(0, "%40");
+      const launchId = JSON.parse(readFileSync(file, "utf8")).repo_codex_startup.launchId;
+      marker = `ib-repo-pane-${launchId}\n`;
+      expect(cmd).toEqual(expect.arrayContaining(["-P", "-F", "#{pane_id}\t#{pane_pid}\t#{socket_path}\t#{pid}", `IB_REPO_CODEX_LAUNCH_ID=${launchId}`]));
+      return makeSpawnResult(0, `%40\t4000\t${socket}\t4001`);
     }
-    if (cmd[1] === "capture-pane" && cmd.at(-1) === "%40") {
-      if (!hooksAvailable && submitted.length) return makeSpawnResult(1, "", "fixture closed the unverified pane");
-      return makeSpawnResult(0, "╭─ OpenAI Codex (v0.174.0) ─╮\n\n›\n\n  gpt-5.4 high · Context 25% left\n");
-    }
-    if (cmd[1] === "set-buffer" || cmd[1] === "load-buffer") {
-      buffer = cmd[1] === "set-buffer" ? cmd.at(-1)! : readFileSync(cmd.at(-1)!, "utf8");
-      return makeSpawnResult();
-    }
-    if (cmd[1] === "paste-buffer") {
-      expect(cmd).toEqual(expect.arrayContaining(["-p", "-r", "-t", "%40"]));
-      expect(buffer).toBeDefined();
-      draft = buffer;
+    if (cmd[1] !== "-S") return base(cmd, opts);
+    expect(cmd[2]).toBe(socket);
+    if (cmd[3] === "delete-buffer") {
       buffer = undefined;
       return makeSpawnResult();
     }
-    if (cmd[1] === "send-keys" && cmd[3] === "%40") {
-      expect(cmd.slice(4)).toEqual(["Enter"]);
+    expect(cmd.slice(3, 7)).toEqual(["if-shell", "-F", "-t", "%40"]);
+    expect(cmd[7]).toContain("#{==:#{pid},4001}");
+    expect(cmd[7]).toContain("#{==:#{pane_pid},4000}");
+    const command = cmd[8]!.split(" ; ")[1]!;
+    if (command.startsWith("'load-buffer'")) {
+      expect(command).toEndWith("'-'");
+      expect(opts?.stdin).toBe("pipe");
+      return {
+        ...makeSpawnResult(0, marker),
+        stdin: { write(text: string) { buffer = text; }, end() {} },
+      };
+    }
+    if (command.startsWith("'capture-pane'")) {
+      if (!hooksAvailable && submitted.length) return makeSpawnResult(1, "", "fixture closed the unverified pane");
+      return makeSpawnResult(0, marker + "╭─ OpenAI Codex (v0.174.0) ─╮\n\n›\n\n  gpt-5.4 high · Context 25% left\n");
+    }
+    if (command.startsWith("'paste-buffer'")) {
+      expect(command).toContain("'-p' '-r'");
+      expect(command).toEndWith("'-t' '%40'");
+      expect(buffer).toBeDefined();
+      draft = buffer;
+      buffer = undefined;
+    }
+    if (command === "'send-keys' '-t' '%40' 'Enter'") {
       expect(draft).toBeDefined();
       submitted.push(draft!);
-      const file = join(agentDir, "meta.json");
       const meta = JSON.parse(readFileSync(file, "utf8"));
       const startup = meta.repo_codex_startup;
       if (submitted.length === 1) {
@@ -194,11 +213,18 @@ function repoCodexPane(agentDir: string, base: SpawnFn, hooksAvailable = true) {
         expect(startup.phase).toBe("verified");
       }
       draft = undefined;
-      return makeSpawnResult();
     }
-    return base(cmd, opts);
+    if (command === "'kill-pane' '-t' '%40'") {
+      if (replaceDuringKill) {
+        const meta = JSON.parse(readFileSync(file, "utf8"));
+        writeFileSync(file, JSON.stringify({ ...meta, state: "running", repo_codex_startup: { launchId: replacementId, phase: "starting" } }));
+        return makeSpawnResult();
+      }
+      killed.push("%40");
+    }
+    return makeSpawnResult(0, marker);
   };
-  return { runner, argv, submitted };
+  return { runner, argv, submitted, killed, replacementId };
 }
 
 /** A profile with its per-launch tag replaced, to compare the rules of two launches. */
@@ -2673,14 +2699,17 @@ describe("retire → rehire recovery", () => {
       lmStudioSpawnCtx.reset();
       resetDispatcherDryRunSpawnRunner();
     }
-    expect(pane.submitted).toEqual([expect.stringContaining("ItsyBitsy repo startup check")]);
+    expect(pane.submitted).toEqual([
+      expect.stringContaining("ItsyBitsy repo startup check"),
+      ...(hooksAvailable ? [expect.stringMatching(/^\[sent by watchdog\]: .*Resume your work/)] : []),
+    ]);
     const meta = await Bun.file(join(agentDir, "meta.json")).json();
     expect(meta.repo_codex_startup.launchId).not.toBe(staleLaunchId);
     if (!hooksAvailable) {
       expect(result.ok).toBe(false);
       expect(result.stdout).toContain("Reconstructed stopped agent");
       expect(meta).toMatchObject({ state: "stopped", codex_session_id: session, repo_codex_startup: { phase: "starting" } });
-      expect(pane.argv).toContainEqual(["tmux", "kill-pane", "-t", "%40"]);
+      expect(pane.killed).toEqual(["%40"]);
       return;
     }
     expect(result.ok, result.stderr).toBe(true);
@@ -11886,7 +11915,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(checkout?.slice(-2)).toEqual(["agent/coord-child", "HEAD"]);
     const childMeta = await Bun.file(join(agentsDir, "coord-child", "meta.json")).json();
     expect(childMeta).toMatchObject({
-      manager: id, spawned_by: { agent_id: `@${id}`, repo_path: realpathSync(tempDir) },
+      manager: id, shared_checkout_manager: id, spawned_by: { agent_id: `@${id}`, repo_path: realpathSync(tempDir) },
     });
     const child = makeAgent("coord-child", tempDir, "running", childMeta);
     const worktree = join(agentsDir, child.id, "repo");
@@ -11906,6 +11935,11 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       expect(status.stdout).toContain("Commits (1) vs shared checkout HEAD");
       expect(status.stdout).toContain("worker change");
       expect(status.stdout).not.toContain("existing shared work");
+      // Retirement removes the coordinator's active metadata. The worker's
+      // review and merge-check still compare against the advancing checkout.
+      await rm(coordinatorDir, { recursive: true, force: true });
+      expect((await diffAgent(child)).stdout).toBe(diff.stdout);
+      expect((await statusAgent(child)).stdout).toContain("Commits (1) vs shared checkout HEAD");
       const check = await mergeCheckAgent(child);
       expect(check).toMatchObject({ ok: true, stdout: "Merge check passed: 1 commit(s), no conflicts, no uncommitted changes" });
       const merged = await mergeAgent(child, tempDir, { keep: true });
@@ -14616,7 +14650,8 @@ body`,
       { configured: "codex:gpt-5.4-mini", saved: "codex:gpt-5.4-mini", enabled: true, hooksAvailable: true },
       { configured: "lmstudio:missing,qwen/qwen4", saved: "lmstudio:qwen/qwen4", enabled: false, hooksAvailable: true },
       { configured: "codex:gpt-5.4-mini", saved: "codex:gpt-5.4-mini", enabled: false, hooksAvailable: false },
-    ])("$configured launches from the shared checkout with live hooks available=$hooksAvailable", async ({ configured, saved, enabled, hooksAvailable }) => {
+      { configured: "codex:gpt-5.4-mini", saved: "codex:gpt-5.4-mini", enabled: false, hooksAvailable: false, replaceDuringKill: true },
+    ])("$configured launches from the shared checkout with hooks available=$hooksAvailable replacement=$replaceDuringKill", async ({ configured, saved, enabled, hooksAvailable, replaceDuringKill }) => {
       const id = basename(tempDir);
       const agentDir = join(agentsDir, id);
       const repoSettings = Bun.file(join(tempDir, ".claude", "settings.local.json"));
@@ -14629,7 +14664,7 @@ body`,
         if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult("codex-cli 0.174.0", 0);
         if (cmd[0] === "git" && (cmd.includes("--git-dir") || cmd.includes("--git-common-dir"))) return makeSpawnResult(".git", 0);
         return runner(cmd, opts);
-      }, hooksAvailable);
+      }, hooksAvailable, replaceDuringKill);
       setNewAgentSpawnRunner(pane.runner);
       setDispatcherDryRunSpawnRunner((cmd, cwd, proposalDir) => {
         dispatcherDryRunCalls.push({ cmd, cwd });
@@ -14648,18 +14683,24 @@ body`,
       }));
       lmStudioSpawnCtx.set(modelList);
       const prompt = "Start coordinator\n\nReview `file name` and preserve $value.";
-      const result = await callNewAgent(prompt, { type: "repo-coordinator" })
+      const result = await callNewAgent(`${prompt}\x1b[201~\x07`, { type: "repo-coordinator" })
         .finally(() => lmStudioSpawnCtx.reset());
 
       if (!hooksAvailable) {
         expect(result).toMatchObject({ ok: false, stderr: "fixture closed the unverified pane" });
         expect(pane.submitted).toEqual([expect.stringContaining("ItsyBitsy repo startup check")]);
-        expect(pane.argv).toContainEqual(["tmux", "kill-pane", "-t", "%40"]);
-        expect(existsSync(agentDir)).toBe(false);
+        expect(pane.argv.some(cmd => cmd[1] === "kill-pane" || cmd[1] === "kill-session")).toBe(false);
+        expect(pane.killed).toEqual(replaceDuringKill ? [] : ["%40"]);
+        const meta = await Bun.file(join(agentDir, "meta.json")).json();
+        if (replaceDuringKill) {
+          expect(meta).toMatchObject({ state: "running", repo_codex_startup: { launchId: pane.replacementId } });
+        } else {
+          expect(meta).toMatchObject({ state: "stopped", repo_codex_startup: { phase: "starting" } });
+        }
         return;
       }
       expect(result).toMatchObject({ ok: true, stdout: id });
-      expect(pane.submitted).toEqual([expect.stringContaining("ItsyBitsy repo startup check"), prompt]);
+      expect(pane.submitted).toEqual([expect.stringContaining("ItsyBitsy repo startup check"), `${prompt}[201~`]);
       expect(await Bun.file(join(agentDir, "meta.json")).json()).toMatchObject({
         agentType: "repo-coordinator", model: saved, worktree: false, manager: null, repo_codex_startup: { phase: "ready" },
       });

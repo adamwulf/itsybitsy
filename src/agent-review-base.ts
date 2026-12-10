@@ -13,6 +13,7 @@ export function isSharedCheckoutCoordinator(meta: Pick<AgentMeta, "worktree" | "
 export async function hasSharedCheckoutManager(agent: Agent): Promise<boolean> {
   const manager = agent.meta.manager;
   if (!manager || !isValidPeerSenderIdSegment(manager)) return false;
+  if (agent.meta.shared_checkout_manager === manager) return true;
   const { meta } = await readAgentMeta(agentDir(agent.repoPath, manager));
   return meta?.id === manager && isSharedCheckoutCoordinator(meta);
 }

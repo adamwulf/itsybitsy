@@ -105,6 +105,8 @@ export interface AgentMeta {
   queue_key?: string;
   prompt: string;
   manager: string | null;
+  /** Manager whose shared checkout supplied this agent's worktree base at spawn. */
+  shared_checkout_manager?: string;
   created: string;
   created_epoch: number;
   worktree: boolean;
@@ -3607,6 +3609,8 @@ export type TerminateOutcome =
 export interface TerminateProcessOptions {
   /** PID to terminate. Must be a finite positive integer. */
   pid: number;
+  /** When supplied, recheck this process identity before each signal. */
+  pidEpoch?: number;
   /** Short label identifying the call site for watch.log ([terminate] label=…).
    *  Recommended values: "claude", "lifecycle-orphan", "coordinator-prune". */
   label: string;
@@ -3675,6 +3679,7 @@ export async function terminateProcess(
 ): Promise<TerminateProcessResult> {
   const {
     pid,
+    pidEpoch,
     label,
     agentId,
     repoName,
@@ -3688,6 +3693,7 @@ export async function terminateProcess(
     : "<none>";
   const tmuxLabel = tmuxSession || "<none>";
   const reasonLabel = reason || "<none>";
+  const isCurrent = () => pidEpoch === undefined || isPidIdentityCurrentCtx.fn(pid, pidEpoch);
 
   const log = (outcome: TerminateOutcome): void => {
     logToWatchLog(
@@ -3703,7 +3709,7 @@ export async function terminateProcess(
   }
 
   // 2. Liveness probe — EPERM-aware
-  if (!isPidAliveCtx.fn(pid)) {
+  if (!isPidAliveCtx.fn(pid) || !isCurrent()) {
     log("not-alive");
     return { outcome: "not-alive", killed: true, escalated: false };
   }
@@ -3726,6 +3732,10 @@ export async function terminateProcess(
   }
 
   // 5. SIGKILL escalation
+  if (!isCurrent()) {
+    log("term-exited");
+    return { outcome: "term-exited", killed: true, escalated: false };
+  }
   killPidCtx.fn(pid, "SIGKILL");
   await sleepMsCtx.fn(POLL_INTERVAL_MS);
 

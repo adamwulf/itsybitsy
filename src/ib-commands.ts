@@ -134,7 +134,19 @@ import {
 } from "./settings-builder";
 import { listRepos, readRegistryStrict, repoDisplayName, type RepoEntry } from "./registry";
 import { isSharedCodexCoordinator, resolveNoWorktreeCaller, type CallerLookupOptions, type NoWorktreeCaller } from "./no-worktree-caller";
-import { readRepoCodexStartup, startRepoCodexConversation } from "./repo-codex-startup";
+import {
+  REPO_CODEX_PANE_FORMAT,
+  bindRepoCodexPaneMeta,
+  bindRepoCodexLaunchScript,
+  mutateRepoCodexLaunchMeta,
+  parseRepoCodexPane,
+  parseRepoCodexStartup,
+  readRepoCodexStartup,
+  repoCodexLaunchCommand,
+  runRepoCodexPaneCommand,
+  startRepoCodexConversation,
+  type RepoCodexPane,
+} from "./repo-codex-startup";
 import {
   type Team,
   normalizeTeamName,
@@ -1978,6 +1990,7 @@ export async function resumeAgent(
           agentDir,
           port: preparedResumeSandbox.proxyPort,
           agentId: agent.id,
+          repoLaunchId: repoCodexLaunchId,
         }) + sandboxDenialScriptPreamble(agentDir)
       : "";
     const sandboxResumeLaunchPrefix = preparedResumeSandbox
@@ -2125,7 +2138,7 @@ export async function resumeAgent(
         await logAgent(agentDir, `[resume] ${message}`);
         return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${message}` };
       }
-      await Bun.write(resumeScript, codexResumeContent);
+      await Bun.write(resumeScript, repoCodexLaunchId ? bindRepoCodexLaunchScript(codexResumeContent, repoCodexLaunchId) : codexResumeContent);
       await chmod(resumeScript, 0o755);
     } else if (resumeCli === "agy") {
       // ── Antigravity CLI (`agy`) resume branch (SPEC-ANTIGRAVITY-CLI.md §4.5) ──
@@ -2456,8 +2469,10 @@ ${qAbsExitScript}
       return { ok: false, exitCode: 1, stdout: "", stderr: "Could not prepare the repo Codex startup check" };
     }
     const tmuxResult = await nukeResumeSpawnCtx.run([
-      "tmux", "new-session", "-d", ...(repoCodexLaunchId || worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
-      "-x", String(resumeTmuxWidth), "-s", tmuxSession, "-c", workPath, shellQuote(resumeScript),
+      "tmux", "new-session", "-d",
+      ...(repoCodexLaunchId ? ["-P", "-F", REPO_CODEX_PANE_FORMAT] : worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
+      "-x", String(resumeTmuxWidth), "-s", tmuxSession, "-c", workPath,
+      ...(repoCodexLaunchId ? repoCodexLaunchCommand(resumeScript, repoCodexLaunchId) : [shellQuote(resumeScript)]),
     ]);
     if (tmuxResult.exitCode !== 0) {
       await logAgent(agentDir, `[resume] tmux new-session failed: exit=${tmuxResult.exitCode} stderr=${tmuxResult.stderr}`);
@@ -2468,67 +2483,52 @@ ${qAbsExitScript}
       await logAgent(agentDir, `[resume] ${setupError}`);
       return { ok: false, exitCode: 1, stdout: "", stderr: setupError };
     }
-    await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "history-limit", "50000"]);
-    await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "remain-on-exit", "on"]);
-    // window-size manual prevents tmux from auto-resizing the window to the
-    // latest attached client's terminal size. The dashboard sizes the session
-    // to the saved pane width; the default ("latest") would silently shrink
-    // it back when other clients attach/detach.
-    await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "window-size", "manual"]);
     // pane-died hook fires on every pane termination (graceful or otherwise)
     // as a backstop for the case where resume.sh itself dies before reaching
     // its exit-log line. See the new-agent path for the matching comment.
     const resumePaneDiedHook = `run-shell "echo '[tmux pane-died] session=#{session_name} pane_dead_status=#{pane_dead_status} pane_dead_signal=#{pane_dead_signal}' >> ${shellQuote(join(agentDir, "agent.log"))}"`;
-    await nukeResumeSpawnCtx.run(["tmux", "set-hook", "-t", tmuxSessionTarget(tmuxSession), "pane-died", resumePaneDiedHook]);
+    const nudgePrompt = "Resume your work, or end with 'WAITING' or 'I HAVE COMPLETED THE GOAL' as your final line.";
+    const message = opts?.resumeNotice ? `${opts.resumeNotice} ${nudgePrompt}` : nudgePrompt;
 
     if (repoCodexLaunchId) {
+      const launch = parseRepoCodexPane(tmuxResult.stdout, tmuxSession, repoCodexLaunchId);
       try {
-        await startRepoCodexConversation(nukeResumeSpawnCtx.runner, tmuxResult.stdout, agentDir, repoCodexLaunchId);
+        if (!launch) throw new Error("Could not identify the repo Codex coordinator pane");
+        await configureRepoCodexPane(nukeResumeSpawnCtx.runner, launch, agentDir, resumePaneDiedHook);
+        await startRepoCodexConversation(nukeResumeSpawnCtx.runner, launch, agentDir, `[sent by watchdog]: ${message}`);
       } catch (error) {
-        await stopUnverifiedRepoCodexPane(nukeResumeSpawnCtx, tmuxResult.stdout, tmuxSession, agentDir, repoCodexLaunchId);
-        await writeAgentState(agentDir, "stopped");
         const message = error instanceof Error ? error.message : String(error);
-        await logAgent(agentDir, `[resume] ${message}`);
+        if (await stopUnverifiedRepoCodexPane(nukeResumeSpawnCtx, launch, agentDir, repoCodexLaunchId)) {
+          await logAgent(agentDir, `[resume] ${message}`);
+        }
         return { ok: false, exitCode: 1, stdout: "", stderr: message };
       }
     } else {
+      await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "history-limit", "50000"]);
+      await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "remain-on-exit", "on"]);
+      // The dashboard sizes the session to the saved pane width.
+      await nukeResumeSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "window-size", "manual"]);
+      await nukeResumeSpawnCtx.run(["tmux", "set-hook", "-t", tmuxSessionTarget(tmuxSession), "pane-died", resumePaneDiedHook]);
       await logAgent(agentDir, "[resume] tmux session created, running autoAcceptWorkspaceTrust");
       await autoAcceptWorkspaceTrust(tmuxSession);
-    }
-    await logAgent(agentDir, "[resume] startup checks completed, sending nudge");
-
-    // Verify tmux session still exists before sending nudge
-    const verifyResult = await nukeResumeSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]);
-    if (verifyResult.exitCode !== 0) {
-      await logAgent(agentDir, "[resume] tmux session gone before nudge — Claude likely exited immediately");
-      return { ok: true, exitCode: 0, stdout: `Use 'ib look ${agent.id}' to view output`, stderr: "" };
-    }
-
-    // Send resume nudge after short delay
-    const nudgeDelayMs = resumeDelayOverrideMs !== null ? resumeDelayOverrideMs : 100;
-    if (nudgeDelayMs > 0) await Bun.sleep(nudgeDelayMs);
-
-    // Route the nudge through `sendMessage` (attributed to the watchdog) rather
-    // than typing into tmux directly, so the agent receives the same
-    // `[sent by watchdog]: <message>` attribution every other system nudge
-    // carries — otherwise a freshly-resumed agent could misread "Resume your
-    // work…" as a human console send. `sendMessage` owns the chunked `-l` send,
-    // the length-scaled delay, the `Enter`, prefix rendering, and the recipient
-    // `writeAgentState("running")`. At resume time the per-agent watchdog isn't
-    // spawned yet, so `sendMessage` drains the outbox inline (synchronous
-    // delivery, same ordering as the old direct send).
-    const nudgePrompt = "Resume your work, or end with 'WAITING' or 'I HAVE COMPLETED THE GOAL' as your final line.";
-    const message = opts?.resumeNotice ? `${opts.resumeNotice} ${nudgePrompt}` : nudgePrompt;
-    const nudgeResult = await sendMessage(agent, message, { fromAgent: WATCHDOG_SENTINEL });
-    if (!nudgeResult.ok) {
-      await logAgent(agentDir, `[resume] nudge delivery failed: ${nudgeResult.stderr}`);
+      await logAgent(agentDir, "[resume] startup checks completed, sending nudge");
+      const verifyResult = await nukeResumeSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]);
+      if (verifyResult.exitCode !== 0) {
+        await logAgent(agentDir, "[resume] tmux session gone before nudge — Claude likely exited immediately");
+        return { ok: true, exitCode: 0, stdout: `Use 'ib look ${agent.id}' to view output`, stderr: "" };
+      }
+      const nudgeDelayMs = resumeDelayOverrideMs !== null ? resumeDelayOverrideMs : 100;
+      if (nudgeDelayMs > 0) await Bun.sleep(nudgeDelayMs);
+      const nudgeResult = await sendMessage(agent, message, { fromAgent: WATCHDOG_SENTINEL });
+      if (!nudgeResult.ok) {
+        await logAgent(agentDir, `[resume] nudge delivery failed: ${nudgeResult.stderr}`);
+      }
+      await writeAgentState(agentDir, "running");
     }
 
     // Log
     await logAgent(agentDir, "[resume] Agent resumed, nudge sent");
 
-    // Write state: "running" to meta.json
-    await writeAgentState(agentDir, "running");
     await updateAgentTransient(agentDir, (cur) => ({
       ...cur,
       last_restarted_at_ms: Date.now(),
@@ -3255,6 +3255,7 @@ export async function reassignAgent(agent: Agent, newManager: string | null): Pr
       return null;
     }
     current.manager = newManager;
+    delete current.shared_checkout_manager;
   });
   if (!wrote) {
     const stderr = managerChanged ? `Manager of '${agent.id}' changed during reassignment` : `Failed to write meta.json for '${agent.id}'`;
@@ -6044,22 +6045,40 @@ async function resolveCoordinatorCodexBinary(runner: SpawnContext): Promise<stri
 }
 
 async function stopUnverifiedRepoCodexPane(
-  runner: SpawnContext, pane: string, session: string, agentDir: string, launchId: string,
-): Promise<void> {
-  const meta = await Bun.file(join(agentDir, "meta.json")).json().catch(() => null);
-  if (meta?.repo_codex_startup?.launchId === launchId) {
-    // The launcher and Codex ignore HUP. Signal only the PID registered by
-    // this launch before closing its terminal.
-    const pid = Number(meta.claude_pid);
-    if (Number.isSafeInteger(pid) && pid > 1 && isPidIdentityCurrentCtx.fn(pid, meta.claude_pid_epoch)) {
-      await terminateProcess({ pid, label: "codex", agentId: meta.id, tmuxSession: session, reason: "unverified repo startup" });
+  runner: SpawnContext, launch: RepoCodexPane | undefined, agentDir: string, launchId: string,
+): Promise<boolean> {
+  if (launch) {
+    try {
+      await runRepoCodexPaneCommand(runner.runner, launch, ["display-message", "-p", "-t", launch.pane], { allowDead: true });
+      const meta = await Bun.file(join(agentDir, "meta.json")).json().catch(() => null);
+      const pid = Number(meta?.claude_pid);
+      // Codex ignores HUP. Terminating this launch's registered child also
+      // lets its wrapper exit and stop its sandbox proxy.
+      const startup = parseRepoCodexStartup(meta?.repo_codex_startup);
+      if (startup?.launchId === launchId && startup.panePid === launch.panePid &&
+          Number.isSafeInteger(pid) && pid > 1 && isPidIdentityCurrentCtx.fn(pid, meta.claude_pid_epoch)) {
+        await terminateProcess({ pid, label: "codex", agentId: meta.id, tmuxSession: launch.session, reason: "unverified repo startup", pidEpoch: meta.claude_pid_epoch });
+      }
+      await runRepoCodexPaneCommand(runner.runner, launch, ["kill-pane", "-t", launch.pane], { allowDead: true });
+    } catch {
+      // A missing pane or a replaced binding can no longer be torn down here.
     }
   }
-  // Use the exact pane when tmux returned one, so a failed start cannot kill
-  // a replacement pane under the same session name.
-  const target = /^%\d+$/.test(pane) ? ["kill-pane", "-t", pane] : ["kill-session", "-t", tmuxSessionTarget(session)];
-  await runner.run(["tmux", ...target]);
-  if (meta?.repo_codex_startup?.launchId === launchId) await stopSandboxProxyForAgent(agentDir, meta);
+  return mutateRepoCodexLaunchMeta(agentDir, (meta) => {
+    const current = parseRepoCodexStartup(meta.repo_codex_startup);
+    if (current?.launchId !== launchId || (launch && current.panePid && current.panePid !== launch.panePid)) return null;
+    if (meta.state !== "stopped") delete meta.ack;
+    meta.state = "stopped";
+    meta.state_updated_at = Math.floor(Date.now() / 1000);
+  });
+}
+
+async function configureRepoCodexPane(spawn: SpawnFn, launch: RepoCodexPane, agentDir: string, paneDiedHook: string): Promise<void> {
+  if (!await bindRepoCodexPaneMeta(agentDir, launch)) throw new Error("Repo Codex coordinator launch changed before startup");
+  for (const [name, value] of [["history-limit", "50000"], ["remain-on-exit", "on"], ["window-size", "manual"]] as const) {
+    await runRepoCodexPaneCommand(spawn, launch, ["set-option", "-w", "-t", launch.pane, name, value]);
+  }
+  await runRepoCodexPaneCommand(spawn, launch, ["set-hook", "-t", launch.pane, "pane-died", paneDiedHook]);
 }
 
 /** Override the dispatcher dry-run spawn runner (for testing). */
@@ -7245,7 +7264,7 @@ async function spawnAgent(
       if (managerMeta.worker === true && managerMeta.canSpawnChildren !== true) {
         return { ok: false, exitCode: 1, stdout: "", stderr: `Error: '${manager}' is a worker agent and cannot manage sub-agents` };
       }
-      managerSharesRepoCheckout = isSharedCheckoutCoordinator(managerMeta);
+      managerSharesRepoCheckout = managerMeta.id === manager && isSharedCheckoutCoordinator(managerMeta);
     } catch { /* ignore */ }
   }
 
@@ -7790,6 +7809,7 @@ async function spawnAgent(
     queue_key: queueKey,
     prompt,
     manager: manager || null,
+    ...(useWorktree && managerSharesRepoCheckout ? { shared_checkout_manager: manager } : {}),
     created: createdAt.toISOString(),
     created_epoch: Math.floor(createdAt.getTime() / 1000),
     worktree: useWorktree,
@@ -7857,7 +7877,9 @@ async function spawnAgent(
         absExitScript: join(agentDir, "exit-check.sh"), absAgentLog: join(agentDir, "agent.log"),
         absStderrLog: join(agentDir, "claude.stderr.log"), gitRoots: gitRoots.profileGitRoots,
         pathGrants: codexPathGrants, sandboxEnabled: resolvedSandboxConfig.enabled,
-        sandboxScriptPreamble: preparedSandbox ? sandboxProxyScriptPreamble({ agentDir, port: preparedSandbox.proxyPort, agentId: id }) + sandboxDenialScriptPreamble(agentDir) : undefined,
+        sandboxScriptPreamble: preparedSandbox
+          ? sandboxProxyScriptPreamble({ agentDir, port: preparedSandbox.proxyPort, agentId: id, repoLaunchId: repoCodexLaunchId }) + sandboxDenialScriptPreamble(agentDir)
+          : undefined,
         sandboxExecPrefix: preparedSandbox ? sandboxDenialExecPrefix(sandboxExecShellPrefix(preparedSandbox.profilePath,
           preparedSandbox.parameterValues, preparedSandbox.sandboxExecPath)) : undefined,
       });
@@ -7887,7 +7909,7 @@ async function spawnAgent(
     return { ok: false, exitCode: 1, stdout: "", stderr: `Cannot spawn '${id}': queue directory already exists at ${queueDir}` };
   }
   // Only this spawn reserved the leaf. Release it on every refusal or thrown
-  // error until the verified tmux session takes ownership.
+  // error until a verified session or stopped repo launch record takes ownership.
   await using reservation = {
     committed: false,
     async [Symbol.asyncDispose]() {
@@ -8744,7 +8766,7 @@ fi
 ${qStartExitScript}
 `;
   }
-  await Bun.write(startScript, startContent);
+  await Bun.write(startScript, repoCodexLaunchId ? bindRepoCodexLaunchScript(startContent, repoCodexLaunchId) : startContent);
   await chmod(startScript, 0o755);
 
   // 16. Init agent.log (already done via logAgent above)
@@ -8772,15 +8794,21 @@ ${qStartExitScript}
   const setupLogStart = worktreeHooks.length ? Bun.file(join(agentDir, "agent.log")).size : 0;
   const tmuxResult = await timed("new-agent", "tmux-spawn", () =>
     newAgentSpawnCtx.run([
-      "tmux", "new-session", "-d", ...(repoCodexLaunchId || worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
-      "-x", String(newTmuxWidth), "-s", tmuxSession, "-c", workPath, shellQuote(absStartScript),
+      "tmux", "new-session", "-d",
+      ...(repoCodexLaunchId ? ["-P", "-F", REPO_CODEX_PANE_FORMAT] : worktreeHooks.length ? ["-P", "-F", "#{pane_id}"] : []),
+      "-x", String(newTmuxWidth), "-s", tmuxSession, "-c", workPath,
+      ...(repoCodexLaunchId ? repoCodexLaunchCommand(absStartScript, repoCodexLaunchId) : [shellQuote(absStartScript)]),
     ])
   );
   await logSpawn(agentDir, spawnerAgentDir, id, `tmux new-session -s ${tmuxSession} -x ${newTmuxWidth} → exit=${tmuxResult.exitCode}${tmuxResult.exitCode !== 0 && tmuxResult.stderr ? ` stderr="${tmuxResult.stderr.trim()}"` : ""}`);
   if (tmuxResult.exitCode !== 0) {
     const err = tmuxResult.stderr.trim();
     await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: could not create tmux session '${tmuxSession}'${err ? `: ${err}` : ""}`);
-    await cleanupOnFailure();
+    if (repoCodexLaunchId) {
+      reservation.committed = await stopUnverifiedRepoCodexPane(newAgentSpawnCtx, undefined, agentDir, repoCodexLaunchId);
+    } else {
+      await cleanupOnFailure();
+    }
     const suffix = err ? `: ${err}` : "";
     return { ok: false, exitCode: 1, stdout: "", stderr: `Error: could not create tmux session '${tmuxSession}'${suffix}` };
   }
@@ -8805,37 +8833,38 @@ ${qStartExitScript}
   // straight to sh -c. agentDir is constrained by isValidShellPath so
   // shellQuote's single-quote wrapping is safe inside tmux's double quotes.
   const paneDiedHook = `run-shell "echo '[tmux pane-died] session=#{session_name} pane_dead_status=#{pane_dead_status} pane_dead_signal=#{pane_dead_signal}' >> ${shellQuote(join(agentDir, "agent.log"))}"`;
-  await logSpawn(agentDir, spawnerAgentDir, id, `tmux has-session verify starting: -t ${tmuxSession}`);
-  const [, , , , verifyResult] = await Promise.all([
-    newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "history-limit", "50000"]),
-    newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "remain-on-exit", "on"]),
-    // window-size manual prevents tmux from auto-resizing the window to the
-    // latest attached client's terminal size. The dashboard sizes the session
-    // to the saved pane width; the default ("latest") would silently shrink
-    // it back when other clients attach/detach.
-    newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "window-size", "manual"]),
-    newAgentSpawnCtx.run(["tmux", "set-hook", "-t", tmuxSessionTarget(tmuxSession), "pane-died", paneDiedHook]),
-    // 18. Verify tmux session created
-    newAgentSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]),
-  ]);
-  await logSpawn(agentDir, spawnerAgentDir, id, `tmux has-session verify → exit=${verifyResult.exitCode}`);
-  if (verifyResult.exitCode !== 0) {
-    const err = verifyResult.stderr.trim();
-    await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: tmux session '${tmuxSession}' failed to start${err ? `: ${err}` : ""}`);
-    await cleanupOnFailure();
-    const suffix = err ? `: ${err}` : "";
-    return { ok: false, exitCode: 1, stdout: "", stderr: `Error: tmux session '${tmuxSession}' failed to start${suffix}` };
-  }
 
   if (repoCodexLaunchId) {
+    const launch = parseRepoCodexPane(tmuxResult.stdout, tmuxSession, repoCodexLaunchId);
     try {
-      await startRepoCodexConversation(newAgentSpawnCtx.runner, tmuxResult.stdout, agentDir, repoCodexLaunchId, promptFile);
+      if (!launch) throw new Error("Could not identify the repo Codex coordinator pane");
+      await configureRepoCodexPane(newAgentSpawnCtx.runner, launch, agentDir, paneDiedHook);
+      await startRepoCodexConversation(newAgentSpawnCtx.runner, launch, agentDir, promptPrefix);
     } catch (error) {
-      await stopUnverifiedRepoCodexPane(newAgentSpawnCtx, tmuxResult.stdout, tmuxSession, agentDir, repoCodexLaunchId);
+      // Keep a failed, still-owned record for reset. Cleanup by path or
+      // session name could remove a replacement installed during startup.
+      reservation.committed = await stopUnverifiedRepoCodexPane(newAgentSpawnCtx, launch, agentDir, repoCodexLaunchId);
       const message = error instanceof Error ? error.message : String(error);
-      await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: ${message}`);
-      await cleanupOnFailure();
+      if (reservation.committed) await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: ${message}`);
       return { ok: false, exitCode: 1, stdout: "", stderr: message };
+    }
+  } else {
+    await logSpawn(agentDir, spawnerAgentDir, id, `tmux has-session verify starting: -t ${tmuxSession}`);
+    const [, , , , verifyResult] = await Promise.all([
+      newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "history-limit", "50000"]),
+      newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "remain-on-exit", "on"]),
+      // The dashboard sizes the session to the saved pane width.
+      newAgentSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(tmuxSession), "window-size", "manual"]),
+      newAgentSpawnCtx.run(["tmux", "set-hook", "-t", tmuxSessionTarget(tmuxSession), "pane-died", paneDiedHook]),
+      newAgentSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]),
+    ]);
+    await logSpawn(agentDir, spawnerAgentDir, id, `tmux has-session verify → exit=${verifyResult.exitCode}`);
+    if (verifyResult.exitCode !== 0) {
+      const err = verifyResult.stderr.trim();
+      await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: tmux session '${tmuxSession}' failed to start${err ? `: ${err}` : ""}`);
+      await cleanupOnFailure();
+      const suffix = err ? `: ${err}` : "";
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Error: tmux session '${tmuxSession}' failed to start${suffix}` };
     }
   }
   reservation.committed = true;

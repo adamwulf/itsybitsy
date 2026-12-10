@@ -823,6 +823,7 @@ Cross-cutting review: general agent lifecycle and metadata are unchanged; hooks 
 | `queue_key` | string | Immutable `<machine>/<repo>/<agent>` delivery and usage directory key, set at spawn (§4.1.1). Older agents may lack this field. |
 | `prompt` | string | Original user prompt text |
 | `manager` | string \| null | Manager agent ID, or `null` for top-level agents |
+| `shared_checkout_manager` | string \| undefined | Set at spawn to the ID of the repo coordinator whose shared checkout supplied the agent's worktree base. Reassignment clears it. |
 | `created` | string | ISO 8601 creation timestamp with timezone |
 | `created_epoch` | number | Unix epoch seconds at creation |
 | `worktree` | boolean | Whether agent has an isolated git worktree |
@@ -860,6 +861,8 @@ Each agent's worktree is linked to a git branch named `agent/<agent-id>`:
 - **Sub-agents of a shared-checkout repo coordinator**: diff against the current `HEAD` of the shared checkout
 - **Other sub-agents**: diff against `agent/<manager-id>`
 - **Top-level agents** (no manager): diff against `main`
+
+Workers with a recorded `shared_checkout_manager` keep using the shared checkout's current `HEAD` after the coordinator retires. This also applies to merge checks and the dashboard's manager diff and commit count.
 
 **Current limitation**: Top-level agents always diff against `main`, even if the agent was created from a non-main branch (e.g., `fix/my-feature`). This means the diff includes commits that are already on the source branch but not yet on `main`. The correct behavior would be to record the base branch at creation time in `meta.json` (e.g., `base_branch: "fix/my-feature"`) and diff against that instead. Until this is implemented, agents created from non-main branches will show inflated diffs.
 
@@ -2097,6 +2100,8 @@ Per-repo coordinators are stored in `.itsybitsy/agents/` like regular agents, bu
 **Auto-close on exit**: When `ib watch` exits, per-repo coordinators are paused (§1.5 — kill Claude process + tmux session, preserve worktree/meta.json/branch; paused coordinators show as `stopped` in state detection since their tmux session no longer exists) **only if** no other `ib watch` instance is running. This uses the same PID-based `~/.itsybitsy/coordinator.refs` file used by the system coordinator (§12.1.2) — a single shared file governs both the system coordinator kill and all per-repo coordinator pauses. When no live PIDs remain, the system coordinator session is killed and per-repo coordinators across **all registered repos** (from `~/.itsybitsy/repos.json`) are paused. If other instances remain, all coordinators are left running. An `ib bounce` exit (§12.1.2) kills the system coordinator session but never pauses per-repo coordinators.
 
 **Reset and rehire.** `ib resume <coordinator-id>` and `R` on the repo header reset an existing coordinator using the current agent type settings. `R` creates a coordinator if the repo has none. `ib rehire` restores an archived coordinator and resumes its recorded session and model. A fresh or resumed Codex-backed coordinator verifies its live SessionStart and UserPromptSubmit hooks before it receives the initial task or queued messages. An authenticated session change updates the saved ID for later rehire.
+
+Codex-backed startup uses the socket, tmux server PID, pane ID, wrapper PID, and launch ID returned or established at launch. Tmux checks that binding before staging or pasting a prompt, submitting it, or closing a failed pane. Initial tasks and resume nudges pass through the multiline terminal input sanitizer. An unexpected folder-trust prompt fails startup. A failed launch record remains stopped for reset if it still belongs to the failed launch.
 
 **Children**: Agents spawned by a per-repo coordinator (via `ib new-agent --type worker` from within the coordinator's session) will have `manager: "<coordinator-id>"` in their meta.json (the coordinator's agent ID, §12.2.2). This means `buildAgentTree()` will correctly parent them under the coordinator, and `ib nuke <coordinator-id>` will recursively kill them. An agent a coordinator spawns records `spawned_by.agent_id: "@<coordinator-id>"` with `repo_path` set to the coordinator's repo. That `@`-sentinel is built with `getCoordinatorAgentId` too, because the ownership gate in `checkManagerCommandAccess` (`src/hooks/agent-path.ts`) grants a spawner's rights to the caller only when it is that repo's coordinator and its ID equals the sentinel's name. The sentinel is not an `ib send` address: `@<name>` resolves registry names and nicknames (§12.3.1), and for a dotted folder those differ from the ID (coordinator `adamwulf_me`, repo `adamwulfme`). So where the session-start hook tells a child how to reach a coordinator spawner (the built-in instructions of an agent with no `agentType`), it prints `ib send @<registry name>` of `spawned_by.repo_path`, or the bare coordinator ID when that repo is not registered. The address is shell-quoted when it needs it (`suggestedAddress`), since a registry name taken from a folder before names were validated can hold a space: `ib send '@my site' "message"`.
 

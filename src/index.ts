@@ -1555,7 +1555,7 @@ export async function main() {
       const agentId = args[1];
       const pidArg = args[2];
       const portArg = args[3];
-      if (!agentId || !pidArg || !portArg || !isValidAgentId(agentId) ||
+      if (!agentId || !pidArg || !portArg || !isValidPeerSenderIdSegment(agentId) ||
           !/^[1-9][0-9]*$/.test(pidArg) || !/^[1-9][0-9]*$/.test(portArg) || Number(portArg) > 65535) {
         console.error("Usage: ib write-proxy-pid <agent-id> <pid> <port>");
         process.exit(1);
@@ -1567,10 +1567,15 @@ export async function main() {
         console.error(`Agent ${agentId} is not registered for launcher cwd ${process.cwd()}.`);
         process.exit(1);
       }
-      await mutateAgentMeta(agentDir, (meta) => {
+      const { bindRepoCodexLauncherMeta, mutateRepoCodexLaunchMeta } = await import("./repo-codex-startup");
+      const repoLaunch = process.env[runtimeNames.REPO_CODEX_LAUNCH_ID_ENV] !== undefined;
+      const writeMeta = repoLaunch ? mutateRepoCodexLaunchMeta : mutateAgentMeta;
+      const wrote = await writeMeta(agentDir, (meta) => {
+        if (!bindRepoCodexLauncherMeta(meta)) return null;
         meta.sandbox_proxy_pid = Number(pidArg);
         meta.sandbox_proxy_port = Number(portArg);
       });
+      if (!wrote && repoLaunch) process.exit(1);
       break;
     }
     case "write-pid": {
@@ -1607,10 +1612,19 @@ export async function main() {
         process.exit(1);
       }
       const wpPidEpoch = Math.floor(Date.now() / 1000);
-      await mutateAgentMeta(wpAgentDir, (meta) => {
+      const { bindRepoCodexLauncherMeta, mutateRepoCodexLaunchMeta } = await import("./repo-codex-startup");
+      const repoLaunch = process.env[runtimeNames.REPO_CODEX_LAUNCH_ID_ENV] !== undefined;
+      const writeMeta = repoLaunch ? mutateRepoCodexLaunchMeta : mutateAgentMeta;
+      const wrote = await writeMeta(wpAgentDir, (meta) => {
+        if (!bindRepoCodexLauncherMeta(meta)) return null;
+        if (meta.repo_codex_startup && meta.claude_pid && meta.claude_pid !== wpPidArg) return null;
         meta.claude_pid = wpPidArg;
         meta.claude_pid_epoch = wpPidEpoch;
       });
+      if (!wrote && repoLaunch) {
+        console.error(`Agent ${wpAgentId} could not register the PID for this repo Codex launch.`);
+        process.exit(1);
+      }
       break;
     }
     case "watch": {

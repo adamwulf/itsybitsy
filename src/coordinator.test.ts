@@ -1936,6 +1936,7 @@ describe("system Codex coordinator lifecycle", () => {
   let pin: string;
   let conversation: string;
   let failConversationPublish: boolean;
+  let inputCompletion: Promise<void> | undefined;
   let panePid: number;
   let originalPane: string;
   let paneInMode: boolean;
@@ -1982,6 +1983,7 @@ describe("system Codex coordinator lifecycle", () => {
     extraNative = false;
     pin = conversation = "";
     failConversationPublish = false;
+    inputCompletion = undefined;
     receipt = "";
     panePid = 101;
     originalPane = "%22";
@@ -2082,6 +2084,7 @@ describe("system Codex coordinator lifecycle", () => {
           }
           if (buffer) buffers.delete(buffer);
           receipt = /@ib-system-codex-submitted ([a-f0-9]+)/.exec(body)?.[1] ?? receipt;
+          if (inputCompletion) hookCompletion = inputCompletion;
           if (loseSubmitReply) code = 1;
           else stdout = "ib-input-sent";
         }
@@ -2547,6 +2550,37 @@ describe("system Codex coordinator lifecycle", () => {
     expect(recovered.commandTarget).not.toBe(original.commandTarget);
     expect(await sendSystemCodexDraft(launch, "/clear", crypto.randomUUID(), recovered.commandTarget)).toBeNull();
     expect(conversation).toEndWith(recovered.commandTarget);
+  });
+
+  test("serializes a failed SessionStart publication with an in-flight guarded paste", async () => {
+    await select("codex:gpt-5.4");
+    await ensureSystemCoordinator();
+    const original = (await captureSystemCodexCoordinator())!;
+    const launch = (await getVerifiedSystemCodexLaunch())!;
+    const enteredPaste = Promise.withResolvers<void>();
+    const finishPaste = Promise.withResolvers<void>();
+    inputCompletion = finishPaste.promise;
+    inputAction = () => {
+      enteredPaste.resolve();
+      return true;
+    };
+    const sending = sendSystemCodexDraft(launch, "/compact", crypto.randomUUID(), original.commandTarget);
+    await enteredPaste.promise;
+    failConversationPublish = true;
+    const recording = recordSystemCodexSession(launch, crypto.randomUUID(), home, "clear");
+    try {
+      await Bun.sleep(30);
+      expect(failConversationPublish).toBe(true);
+      expect((await captureSystemCodexCoordinator())?.commandTarget).toBe(original.commandTarget);
+    } finally {
+      finishPaste.resolve();
+    }
+    expect(await sending).toBeNull();
+    expect(await recording).toBe(true);
+    expect(failConversationPublish).toBe(false);
+    expect((await captureSystemCodexCoordinator())?.commandTarget).not.toBe(original.commandTarget);
+    expect(conversation).toEndWith(original.commandTarget);
+    expect(await sendSystemCodexDraft(launch, "/compact", crypto.randomUUID(), original.commandTarget)).not.toBeNull();
   });
 
   test("queues a multiline Telegram message while LM Studio is busy and delivers it after a fresh restart", async () => {

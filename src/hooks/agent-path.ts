@@ -340,6 +340,7 @@ export function systemProtectedWritePaths(itsybitsyHome: string): ProtectedWrite
     file("coordinator-codex-launch.json"),
     file("coordinator-codex-session.json"),
     file("coordinator-command-clear.json"),
+    file(".coordinator-conversation.lock"),
     dir("sealed"),
     dir("peer-outbox"),
     ...transferStagingGuards(),

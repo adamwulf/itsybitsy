@@ -676,9 +676,11 @@ export async function archiveAgent(
 
   if (identity.meta && transcriptCheckout) {
     try {
-      await archiveAgentTranscript(identity.meta, transcriptCheckout, archiveFolder);
+      await archiveAgentTranscript(identity.meta, transcriptCheckout, archiveFolder, transcriptCheckout === repoPath);
     } catch (err) {
-      warnings.push(`Warning: could not archive transcript for '${agentId}': ${(err as Error).message}`);
+      const warning = `Warning: could not archive transcript for '${agentId}': ${(err as Error).message}`;
+      warnings.push(warning);
+      await logAgent(agentDir, warning, true);
     }
   }
 

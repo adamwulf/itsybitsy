@@ -2137,16 +2137,21 @@ describe("retireAgent (native)", () => {
   test("retire copies the current Claude transcript after the conversation was cleared", async () => {
     const repoPath = join(tempDir, "some repo_name");
     await useFixtureRepo(repoPath);
-    const agent = makeAgent("agent-abc", repoPath, "stopped", { worktree: false });
+    const agent = makeAgent("agent-abc", repoPath, "stopped");
     const agentDir = join(repoPath, ".itsybitsy", "agents", agent.id);
+    const worktreePath = join(agentDir, "repo");
+    await mkdir(worktreePath, { recursive: true });
     const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
-    const project = join(userHome(), ".claude", "projects", `${tempDir.replace(/[^A-Za-z0-9]/g, "-")}-some-repo-name`);
+    const project = join(userHome(), ".claude", "projects",
+      `${tempDir.replace(/[^A-Za-z0-9]/g, "-")}-some-repo-name--itsybitsy-agents-agent-abc-repo`);
     const path = join(project, `${sessionId}.jsonl`);
     const transcript = '{"type":"user","message":"new conversation"}\n';
     await Bun.write(path, transcript);
     await Bun.write(join(project, `${agent.meta.session_id}.jsonl`), '{"type":"user","message":"old conversation"}\n');
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ ...agent.meta, transcript: { sessionId, path } }));
-    const runner = mockSpawnFnWithFailures(spawnCalls, cmd => cmd.includes("has-session") || cmd.includes("pgrep"));
+    const fixtureRunner = mockSpawnFnWithFailures(spawnCalls, cmd => cmd.includes("has-session") || cmd.includes("pgrep"));
+    const runner: SpawnFn = (cmd, options) => cmd[0] === "git" && cmd.includes("rev-parse")
+      ? makeSpawnResult(0, "a".repeat(40)) : fixtureRunner(cmd, options);
     lifecycleSpawnCtx.set(runner);
     setKillPauseSpawnRunner(runner);
 
@@ -4995,11 +5000,13 @@ describe("resumeAgent (native)", () => {
       };
       // Mandatory sandbox: agy is now sandboxed, so its frozen policy is enabled.
       const frozenSandbox = { enabled: true, rawAllow: [], domains: [] };
+      const transcript = { sessionId: "deadbeef-1234-5678-90ab-cdef00001111" };
       const agyMeta = {
         id: "agent-agy-ok",
         tmux_session: "tmux-agent-agy-ok",
         model: "agy:gemini-3.7-flash-low",
         agy_conversation_id: "019e7b21-cb7d-7f23-8674-11036ed141ef",
+        transcript,
         paths: frozenPaths,
         sandbox: frozenSandbox,
       };
@@ -5016,12 +5023,14 @@ describe("resumeAgent (native)", () => {
           tmux_session: "tmux-agent-agy-ok",
           model: "agy:gemini-3.7-flash-low",
           agy_conversation_id: "019e7b21-cb7d-7f23-8674-11036ed141ef",
+          transcript,
           paths: frozenPaths,
           sandbox: frozenSandbox,
         } as any,
       });
       const result = await resumeAgent(agent);
       expect(result.ok).toBe(true);
+      expect((await Bun.file(join(agentDir, "meta.json")).json()).transcript).toBeUndefined();
 
       const resumeScript = await Bun.file(join(agentDir, "resume.sh")).text();
       expect(resumeScript).toContain("--conversation '019e7b21-cb7d-7f23-8674-11036ed141ef'");
@@ -5661,8 +5670,10 @@ describe("mergeAgent (native)", () => {
     } else {
       const [archive] = await readdir(archiveRoot);
       const archived = Bun.file(join(archiveRoot, archive!, "transcript.jsonl"));
-      if (foreign) expect(await archived.exists()).toBe(false);
-      else expect(await archived.text()).toBe(transcript);
+      if (foreign) {
+        expect(await archived.exists()).toBe(false);
+        expect(await Bun.file(join(archiveRoot, archive!, "agent.log")).text()).toContain(result.stderr);
+      } else expect(await archived.text()).toBe(transcript);
     }
   });
 

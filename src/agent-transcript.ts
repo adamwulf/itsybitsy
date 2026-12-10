@@ -3,7 +3,7 @@ import { randomUUID } from "crypto";
 import { createWriteStream } from "fs";
 import type { FileHandle } from "fs/promises";
 import { readdir, rename, rm } from "fs/promises";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "path";
+import { basename, dirname, isAbsolute, join, resolve } from "path";
 import { pipeline } from "stream/promises";
 import { fileURLToPath } from "url";
 import { isCodexBackedCli, metadataCli } from "./agent-cli";
@@ -30,6 +30,14 @@ export async function recordAgentTranscript(agentDir: string, sessionId: unknown
   });
 }
 
+export async function discardPreviousTranscript(agentDir: string, resumedId: string): Promise<void> {
+  await mutateAgentMeta(agentDir, meta => {
+    const observed = meta.transcript as AgentMeta["transcript"];
+    if (!observed || observed.sessionId === resumedId) return null;
+    delete meta.transcript;
+  });
+}
+
 function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException)?.code === "ENOENT";
 }
@@ -41,14 +49,16 @@ function rolloutName(name: string, id: string): string | undefined {
 
 const CODEX_DATE_PARTS = [/^\d{4}$/, /^\d{2}$/, /^\d{2}$/];
 
-function isCodexRollout(path: unknown, codexHome: string, id: string): path is string {
-  if (typeof path !== "string" || !isAbsolute(path) || resolve(path) !== path || path.includes("\0")) return false;
-  const [root, ...parts] = relative(codexHome, path).split(sep);
-  const file = parts.pop();
-  if (!file || !rolloutName(file, id)) return false;
-  return (root === "archived_sessions" && parts.length === 0) ||
-    (root === "sessions" && parts.length === CODEX_DATE_PARTS.length &&
-      CODEX_DATE_PARTS.every((part, index) => part.test(parts[index]!)));
+function reportedCodexHome(path: unknown, id: string): string | undefined {
+  if (typeof path !== "string" || !isAbsolute(path) || resolve(path) !== path || path.includes("\0") ||
+      !rolloutName(basename(path), id)) return;
+  let parent = dirname(path);
+  if (basename(parent) === "archived_sessions") return dirname(parent);
+  for (const part of [...CODEX_DATE_PARTS].reverse()) {
+    if (!part.test(basename(parent))) return;
+    parent = dirname(parent);
+  }
+  if (basename(parent) === "sessions") return dirname(parent);
 }
 
 async function findCodexRollout(root: string, id: string, dateParts: RegExp[]): Promise<string | undefined> {
@@ -96,19 +106,24 @@ async function verifyCodexWorkspace(file: FileHandle, size: number, source: stri
   const stream = source.endsWith(".zst") ? decompressZstd(size, read) : [await read(0, Math.min(size, limit + 1))];
   const chunks: Buffer[] = [];
   let length = 0;
-  let foundLine = false;
+  let finished = false;
   for await (const chunk of stream) {
     // Drain compressed data so Bun closes the decoder cleanly, keeping only the first line.
-    if (foundLine) continue;
+    if (finished) continue;
     const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     const newline = bytes.indexOf(10);
     const part = newline === -1 ? bytes : bytes.subarray(0, newline);
     length += part.length;
-    if (length > limit) throw new Error("Codex rollout session metadata exceeds the read limit");
-    chunks.push(part);
-    foundLine = newline !== -1;
+    if (length <= limit) chunks.push(part);
+    finished = newline !== -1 || length > limit;
   }
-  const record = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  if (length > limit) throw new Error("Codex rollout session metadata exceeds the read limit");
+  let record;
+  try {
+    record = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    throw new Error("Unreadable Codex rollout session metadata");
+  }
   const cwd = record?.payload?.cwd;
   if (record?.type !== "session_meta" || (record.payload?.id ?? record.payload?.session_id) !== id ||
       typeof cwd !== "string" || !isAbsolute(cwd) || canonicalizeSandboxPath(cwd) !== checkout) {
@@ -116,27 +131,30 @@ async function verifyCodexWorkspace(file: FileHandle, size: number, source: stri
   }
 }
 
-async function verifyAgyWorkspace(store: string, id: string, checkout: string): Promise<void> {
-  await withPinnedDirectory(store, false, directory => {
-    const path = join(directory, "conversation_summaries.db");
+async function queryNativeStore<Row>(store: string, filename: string, sql: string, id: string): Promise<Row | null> {
+  return withPinnedDirectory(store, false, directory => {
+    const path = join(directory, filename);
     return withPinnedRegularFile(path, async () => {
       // READONLY | NOFOLLOW. Use the name within the pinned directory so SQLite
       // can read the WAL when the harness has not checkpointed the summary yet.
       const db = new Database(path, 0x00000001 | 0x01000000);
       try {
-        const record = db.query<{ workspace_uris: string }, [string]>(
-          "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?",
-        ).get(id);
-        const uris: unknown = JSON.parse(record?.workspace_uris ?? "[]");
-        if (!Array.isArray(uris) || !uris.some(uri => typeof uri === "string" && uri.startsWith("file:") &&
-            canonicalizeSandboxPath(fileURLToPath(uri)) === checkout)) {
-          throw new Error("Antigravity conversation does not belong to the agent checkout");
-        }
+        return db.query<Row, [string]>(sql).get(id);
       } finally {
         db.close();
       }
     });
   });
+}
+
+async function verifyAgyWorkspace(store: string, id: string, checkout: string): Promise<void> {
+  const record = await queryNativeStore<{ workspace_uris: string }>(store, "conversation_summaries.db",
+    "SELECT workspace_uris FROM conversation_summaries WHERE conversation_id = ?", id);
+  const uris: unknown = JSON.parse(record?.workspace_uris ?? "[]");
+  if (!Array.isArray(uris) || !uris.some(uri => typeof uri === "string" && uri.startsWith("file:") &&
+      canonicalizeSandboxPath(fileURLToPath(uri)) === checkout)) {
+    throw new Error("Antigravity conversation does not belong to the agent checkout");
+  }
 }
 
 /** Open through pinned directories so an archive request cannot follow a link
@@ -169,16 +187,19 @@ async function copyTranscript(source: string, archiveFolder: string,
 }
 
 export async function archiveAgentTranscript(
-  meta: AgentMeta, checkout: string, archiveFolder: string,
+  meta: AgentMeta, checkout: string, archiveFolder: string, sharedCheckout: boolean,
 ): Promise<void> {
   const cli = metadataCli(meta.model);
   const reported = meta.transcript;
-  const currentId = isSessionId(reported?.sessionId) ? reported.sessionId : undefined;
+  const resumeId = cli === "claude" ? meta.session_id : cli === "agy" ? meta.agy_conversation_id : meta.codex_session_id;
+  const id = isSessionId(reported?.sessionId) ? reported.sessionId : resumeId;
+  if (!cli || !isSessionId(id)) return;
+  // An operator and multiple agents can use the same shared checkout. The
+  // workspace does not bind any one of those conversations to this agent.
+  if (sharedCheckout) throw new Error("shared checkout has no verified transcript identity");
   const canonicalCheckout = canonicalizeSandboxPath(checkout);
   if (cli === "claude") {
     const home = resolve(process.env.CLAUDE_CONFIG_DIR || join(userHome(), ".claude"));
-    const id = currentId ?? meta.session_id;
-    if (!isSessionId(id)) return;
     const paths = [...new Set([canonicalCheckout, checkout])]
       .map(path => join(home, "projects", claudeProjectName(path), `${id}.jsonl`));
     if (reported?.path && paths.includes(reported.path) && await copyTranscript(reported.path, archiveFolder)) return;
@@ -186,19 +207,27 @@ export async function archiveAgentTranscript(
       if (path !== reported?.path && await copyTranscript(path, archiveFolder)) return;
     }
   } else if (cli === "agy") {
-    const id = currentId ?? meta.agy_conversation_id;
-    if (!isSessionId(id)) return;
     const store = join(userHome(), ".gemini", "antigravity-cli");
     const path = join(store, "brain", id, ".system_generated", "logs", "transcript_full.jsonl");
     await copyTranscript(path, archiveFolder, () => verifyAgyWorkspace(store, id, canonicalCheckout));
-  } else if (cli && isCodexBackedCli(cli)) {
-    const id = currentId ?? meta.codex_session_id;
-    if (!isSessionId(id)) return;
-    const home = resolve(process.env.CODEX_HOME || join(userHome(), ".codex"));
-    const reportedPath = isCodexRollout(reported?.path, home, id) ? reported.path : undefined;
-    const path = await findCodexRollout(join(home, "sessions"), id, CODEX_DATE_PARTS) ??
-      await findCodexRollout(join(home, "archived_sessions"), id, []) ?? reportedPath;
-    if (path) await copyTranscript(path, archiveFolder,
-      (file, size) => verifyCodexWorkspace(file, size, path, id, canonicalCheckout));
+  } else if (isCodexBackedCli(cli)) {
+    // The launch and closing processes can have different CODEX_HOME values.
+    // Infer the launch store from the native path shape, then corroborate the
+    // selected file against the session metadata and agent checkout.
+    const configuredHome = resolve(process.env.CODEX_HOME || join(userHome(), ".codex"));
+    const homes = new Set([reportedCodexHome(reported?.path, id) ?? configuredHome, configuredHome]);
+    for (const home of homes) {
+      // The index identifies the current revision even when its local-time
+      // filename sorts before an earlier one. Older installations use the scan.
+      const entry = await queryNativeStore<{ rollout_path: string }>(home, "state_5.sqlite",
+        "SELECT rollout_path FROM threads WHERE id = ?", id).catch(() => null);
+      const indexed = entry?.rollout_path;
+      if (indexed && reportedCodexHome(indexed, id) === home && await copyTranscript(indexed, archiveFolder,
+        (file, size) => verifyCodexWorkspace(file, size, indexed, id, canonicalCheckout))) return;
+      const path = await findCodexRollout(join(home, "sessions"), id, CODEX_DATE_PARTS) ??
+        await findCodexRollout(join(home, "archived_sessions"), id, []);
+      if (path && await copyTranscript(path, archiveFolder,
+        (file, size) => verifyCodexWorkspace(file, size, path, id, canonicalCheckout))) return;
+    }
   }
 }

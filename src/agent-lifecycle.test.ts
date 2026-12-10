@@ -1,4 +1,5 @@
 import { test, expect, describe, afterEach, beforeEach } from "bun:test";
+import { Database } from "bun:sqlite";
 import { join } from "path";
 import { chmod, mkdtemp, rm, mkdir, readdir, realpath, stat, symlink } from "fs/promises";
 import { tmpdir } from "os";
@@ -153,10 +154,11 @@ describe("agent-lifecycle", () => {
       const resumeId = "12345678-1234-5678-90ab-cdef00001111";
       const codexStore = join(repo, "home", ".codex");
       const originalCodexHome = process.env.CODEX_HOME;
-      process.env.CODEX_HOME = codexStore;
+      process.env.CODEX_HOME = observed === "path" ? join(repo, "closing-codex-home") : codexStore;
       try {
         const revision = observed === "path" ? "_deadbeef-1234-5678-90ab-cdef00002222" : "";
-        const path = join(codexStore, folder, `rollout-2026-12-10T12-00-00-${sessionId}${revision}${suffix}`);
+        const hour = observed === "path" ? "09" : "12";
+        const path = join(codexStore, folder, `rollout-2026-12-10T${hour}-00-00-${sessionId}${revision}${suffix}`);
         const cwd = foreign ? join(repo, "other-workspace") : join(agentDir, "repo");
         const transcript = new TextEncoder().encode(`${JSON.stringify({
           type: "session_meta", payload: { id: sessionId, cwd },
@@ -170,6 +172,15 @@ describe("agent-lifecycle", () => {
         }
         if (observed === "path") {
           await Bun.write(oldPath, `${JSON.stringify({ type: "session_meta", payload: { id: sessionId, cwd } })}\n`);
+          // A prompt revert after a clock change can sort earlier than the
+          // old rollout. The native index selects the current revision.
+          const db = new Database(join(codexStore, "state_5.sqlite"));
+          try {
+            db.run("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)");
+            db.run("INSERT INTO threads VALUES (?, ?)", [sessionId, path]);
+          } finally {
+            db.close();
+          }
         }
         await Bun.write(join(agentDir, "meta.json"), JSON.stringify({
           id: agentId, model, codex_session_id: observed === "none" ? sessionId : resumeId,
@@ -190,6 +201,25 @@ describe("agent-lifecycle", () => {
       } finally {
         if (originalCodexHome === undefined) delete process.env.CODEX_HOME;
         else process.env.CODEX_HOME = originalCodexHome;
+        await rm(repo, { recursive: true, force: true });
+      }
+    });
+
+    test("skips transcripts from a shared checkout without a verified session binding", async () => {
+      const repo = await makeTempRepo();
+      const agentId = "agent-shared";
+      const agentDir = join(repo, ".itsybitsy", "agents", agentId);
+      const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+      try {
+        await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id: agentId, worktree: false, session_id: sessionId }));
+        await Bun.write(join(repo, "home", ".claude", "projects", repo.replace(/[^A-Za-z0-9]/g, "-"), `${sessionId}.jsonl`),
+          '{"type":"user","message":"operator session"}\n');
+
+        const result = await archiveAgent(repo, agentId, agentDir, { transcriptCheckout: repo });
+
+        expect(result.warnings).toContainEqual(expect.stringContaining("shared checkout has no verified transcript identity"));
+        expect(await Bun.file(join(result.archivePath!, "transcript.jsonl")).exists()).toBe(false);
+      } finally {
         await rm(repo, { recursive: true, force: true });
       }
     });

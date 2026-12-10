@@ -28,6 +28,38 @@ export interface SandboxProxyLaunchOptions {
   timeoutMs?: number;
 }
 
+function sandboxProxyArgs(options: SandboxProxyLaunchOptions): string[] {
+  return [
+    "sandbox-proxy",
+    "--port", String(options.port),
+    "--domains", options.domainsFile,
+    "--log", options.logFile,
+    "--agent-log", options.agentLogFile,
+    "--pid-file", options.pidFile,
+    "--ready-file", options.readyFile,
+  ];
+}
+
+/** The launcher may read a PID from the worktree, but only signals its proxy. */
+export async function stopSandboxProxyProcess(
+  pid: number,
+  options: SandboxProxyLaunchOptions,
+  readCommand = (candidate: number): string => {
+    const result = Bun.spawnSync(["/bin/ps", "-ww", "-p", String(candidate), "-o", "command="], { stderr: "ignore" });
+    return result.exitCode === 0 ? result.stdout.toString().trim() : "";
+  },
+): Promise<boolean> {
+  if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid) return false;
+  const { isPidAliveCtx, processStartEpochSecondsCtx, killPidCtx } = await import("./agents");
+  if (!isPidAliveCtx.fn(pid)) return true;
+  const start = processStartEpochSecondsCtx.fn(pid);
+  if (start === null) return false;
+  const command = readCommand(pid);
+  const args = sandboxProxyArgs(options).join(" ");
+  if (command !== `ib ${args}` && command !== `${process.execPath} ${args}`) return false;
+  return processStartEpochSecondsCtx.fn(pid) === start && killPidCtx.fn(pid, "SIGTERM");
+}
+
 /**
  * Where the running proxy appends structured connection-attempt records.
  * `proxyLog` (the `sandbox-proxy.log`) receives EVERY attempt outcome;
@@ -485,13 +517,7 @@ export async function launchSandboxProxyDetached(
   try {
     proc = Bun.spawn([
       ...commandPrefix,
-      "sandbox-proxy",
-      "--port", String(options.port),
-      "--domains", options.domainsFile,
-      "--log", options.logFile,
-      "--agent-log", options.agentLogFile,
-      "--pid-file", options.pidFile,
-      "--ready-file", options.readyFile,
+      ...sandboxProxyArgs(options),
     ], {
       stdin: "ignore",
       stdout: stdioFd,

@@ -732,7 +732,7 @@ describe("qualified agent addresses", () => {
     expect((await send(["hi"])).stderr).toContain("need its watchdog running");
   });
 
-  test.each([false, true])("a kernel-sandboxed shared coordinator brokers local attachments and spawn (live=%s)", async live => {
+  test.each([false, true])("a kernel-sandboxed shared coordinator brokers local attachments, spawn, and resume (live=%s)", async live => {
     const coordinator = await cli.addAgent(app, "App", { agentType: "repo-coordinator", worktree: false,
       claude_pid: "200", claude_pid_epoch: 100, sandbox: { enabled: true }, state: "running" });
     const transient = JSON.stringify({ watchdog_pid: process.pid, updated_at_ms: Date.now(), tmux_compacting: false,
@@ -741,6 +741,8 @@ describe("qualified agent addresses", () => {
     await Bun.write(join(dirname(worktree), "meta.transient.json"), transient);
     const ancestry = { ...agentAncestry, parents: [[300, 200], [200, 1]] as [number, number][] };
     const spawns: unknown[] = [];
+    const resumes: string[] = [];
+    await cli.addAgent(app, "resume-child", { manager: coordinator.id, state: "stopped" });
     const attachmentCwds: string[] = [];
     let mismatchOnReread = true;
     let stopping = false;
@@ -766,7 +768,13 @@ describe("qualified agent addresses", () => {
               spawns.push({ repoPath, prompt, cwd: opts._cwd, caller: opts._trustedCaller?.meta.id });
               return { ok: true, exitCode: 0, stdout: "", stderr: "" };
             },
-            lifecycle: { retire: async () => { throw new Error("Unexpected retire"); } },
+            lifecycle: {
+              retire: async () => { throw new Error("Unexpected retire"); },
+              resume: async agent => {
+                resumes.push(agent.id);
+                return { ok: true, exitCode: 0, stdout: "fixture resumed", stderr: "" };
+              },
+            },
             send: {
               verifySendProcess: async () => true,
               attachmentTempDir: cli.cwd,
@@ -801,13 +809,18 @@ describe("qualified agent addresses", () => {
         expect(spawn.exitCode, spawn.stderr).toBe(0);
         expect(spawns).toEqual([{ repoPath, prompt: "spawn a worker", cwd: repoPath, caller: coordinator.id }]);
 
+        const resume = await cli.run(["resume", "@App/resume-child"], { cwd: app, ancestry, sandboxed: true });
+        expect(resume.exitCode, resume.stderr).toBe(0);
+        expect(resume.stdout).toContain("fixture resumed");
+        expect(resumes).toEqual(["resume-child"]);
+
         // Check server admission independently of the client-side routing guard.
         for (const fields of [{ op: "retire", target: "mgr" }, { op: "send", target: "mgr", message: "hi" }]) {
           const request = { v: 1, id: crypto.randomUUID().replace(/-/g, ""), ...fields };
           const result = await submitWatchdogRequest(coordinator.agentDir, coordinator.id, request, {
             request: "test", action: "run the request", alreadyStarted: "The watchdog took the request",
           }, 2_000);
-          expect(result).toMatchObject({ ok: false, stderr: "This shared-checkout watchdog only serves spawn and local attachment requests" });
+          expect(result).toMatchObject({ ok: false, stderr: "This shared-checkout watchdog only serves spawn, resume and local attachment requests" });
         }
       }
     } finally {

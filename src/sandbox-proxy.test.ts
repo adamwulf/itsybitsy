@@ -14,8 +14,36 @@ import {
   launchSandboxProxyDetached,
   sandboxDomainMatches,
   startSandboxProxyServer,
+  stopSandboxProxyProcess,
 } from "./sandbox-proxy";
+import { isPidAliveCtx, killPidCtx, processStartEpochSecondsCtx } from "./agents";
 import { withTimeZone } from "./test-utils";
+
+test("proxy cleanup signals only the still-current process bound to the launcher files", async () => {
+  const pid = process.pid + 1;
+  const options = {
+    port: 43123, domainsFile: "/agent/domains", logFile: "/agent/proxy.log",
+    agentLogFile: "/agent/agent.log", pidFile: "/agent/proxy.pid", readyFile: "/agent/proxy.ready",
+  };
+  const invocation = "ib sandbox-proxy --port 43123 --domains /agent/domains --log /agent/proxy.log " +
+    "--agent-log /agent/agent.log --pid-file /agent/proxy.pid --ready-file /agent/proxy.ready";
+  const signalled: number[] = [];
+  let start = 1234;
+  isPidAliveCtx.set(() => true);
+  processStartEpochSecondsCtx.set(() => start);
+  killPidCtx.set(candidate => { signalled.push(candidate); return true; });
+  try {
+    expect(await stopSandboxProxyProcess(pid, options, () => invocation.replace("/agent/proxy.pid", "/other/proxy.pid"))).toBe(false);
+    expect(await stopSandboxProxyProcess(pid, options, () => { start++; return invocation; })).toBe(false);
+    expect(signalled).toEqual([]);
+    expect(await stopSandboxProxyProcess(pid, options, () => invocation)).toBe(true);
+    expect(signalled).toEqual([pid]);
+  } finally {
+    isPidAliveCtx.reset();
+    processStartEpochSecondsCtx.reset();
+    killPidCtx.reset();
+  }
+});
 
 async function proxyExchange(
   port: number,

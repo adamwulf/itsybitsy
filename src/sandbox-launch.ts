@@ -166,6 +166,7 @@ export function sandboxProxyScriptPreamble(opts: SandboxProxyPreambleOptions): s
     : shellQuote(join(opts.agentDir, `sandbox-proxy.${kind}`));
   const pidPath = proxyPath("pid");
   const readyPath = proxyPath("ready");
+  const proxyArgs = `--port "$PROXY_PORT" --domains ${domainsPath} --log ${proxyLogPath} --agent-log ${agentLogPath} --pid-file "$PROXY_PID_FILE" --ready-file "$PROXY_READY_FILE"`;
   const persistFailure = opts.repoLaunchId
     ? '{ log "write-proxy-pid failed (exit=$?)"; exit 1; }'
     : 'log "write-proxy-pid failed (exit=$?)"';
@@ -182,14 +183,16 @@ PROXY_PORT=${opts.port}
 PROXY_PID_FILE=${pidPath}
 PROXY_READY_FILE=${readyPath}
 rm -f "$PROXY_PID_FILE" "$PROXY_READY_FILE"
-if ! ib sandbox-proxy-launch --port "$PROXY_PORT" --domains ${domainsPath} --log ${proxyLogPath} --agent-log ${agentLogPath} --pid-file "$PROXY_PID_FILE" --ready-file "$PROXY_READY_FILE"; then
+if ! ib sandbox-proxy-launch ${proxyArgs}; then
     log "sandbox refused: proxy could not bind localhost:$PROXY_PORT"
     exit 1
 fi
 cleanup_sandbox_proxy() {
     local proxy_pid
     proxy_pid=$(cat "$PROXY_PID_FILE" 2>/dev/null || true)
-    if [[ "$proxy_pid" =~ ^[1-9][0-9]*$ ]]; then kill "$proxy_pid" 2>/dev/null || true; fi
+    if [[ "$proxy_pid" =~ ^[1-9][0-9]*$ ]]; then
+        ib sandbox-proxy-stop --pid "$proxy_pid" ${proxyArgs} || log "sandbox proxy cleanup refused for pid $proxy_pid"
+    fi
     rm -f "$PROXY_PID_FILE" "$PROXY_READY_FILE"
 }
 trap cleanup_sandbox_proxy EXIT

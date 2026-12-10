@@ -140,6 +140,32 @@ describe("spawn broker", () => {
       expect(await readdir(spawnRequestDir(agentDir))).toEqual([]);
     });
 
+    test("a stopping watchdog finishes its claimed spawn and leaves the next for its replacement", async () => {
+      const lifetime = new AbortController();
+      const handled: string[] = [];
+      const { deps } = server({
+        transferSignal: lifetime.signal,
+        transferJobs: new Map(),
+        finishClaimedRequests: true,
+        newAgent: async (_repoPath, prompt) => {
+          handled.push(prompt);
+          lifetime.abort();
+          return { ok: true, exitCode: 0, stdout: prompt, stderr: "" };
+        },
+      });
+      await queue(ID_A, validRequest(ID_A, { prompt: "first" }));
+      await queue(ID_B, validRequest(ID_B, { prompt: "second" }));
+
+      expect(await processSpawnRequests(AGENT_ID, repo, deps)).toBe(1);
+      expect(await result(ID_A)).toMatchObject({ ok: true, stdout: "first" });
+      expect(await readdir(spawnRequestDir(agentDir))).toEqual([`${ID_B}.json`]);
+
+      const replacement = new AbortController();
+      expect(await processSpawnRequests(AGENT_ID, repo, { ...deps, transferSignal: replacement.signal })).toBe(1);
+      expect(await result(ID_B)).toMatchObject({ ok: true, stdout: "second" });
+      expect(handled).toEqual(["first", "second"]);
+    });
+
     test("a worktree:false agent is 'located' at the repo root", async () => {
       const { deps, calls } = server({ readMeta: async () => ({ meta: meta({ worktree: false }) }) });
       await queue(ID_A, validRequest(ID_A));

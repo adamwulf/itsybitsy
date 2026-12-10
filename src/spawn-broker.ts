@@ -497,6 +497,8 @@ export interface SpawnServerDeps {
   /** In-flight transfer and read jobs owned by this watchdog. */
   transferSignal?: AbortSignal;
   transferJobs?: Map<string, Promise<void>>;
+  /** Finish the synchronous request already claimed before watchdog shutdown. */
+  finishClaimedRequests?: boolean;
   newAgent?: (repoPath: string, prompt: string, opts: NewAgentOptions) => Promise<IbCommandResult>;
   verifySeal?: (
     repoPath: string,
@@ -733,21 +735,22 @@ async function processBrokerDirectory(
 
     const named = requestOp(text);
     const op = named.present ? named.op : undefined;
+    const jobs = deps.transferJobs;
+    const jobKey = op === "look" || isReadOp(op) ? `read:${agentDir}`
+      : op === "remote-send" || op === "local-attachment-send" ? agentDir : null;
+    const resultSignal = deps.finishClaimedRequests && jobKey === null ? undefined : deps.transferSignal;
+    if (resultSignal?.aborted) break;
     async function dispatch() {
       let result: IbCommandResult;
       try {
-        result = sharedCheckout && named.present && op !== "local-attachment-send"
-          ? brokerFail("This shared-checkout watchdog only serves spawn and local attachment requests")
+        result = sharedCheckout && named.present && op !== "local-attachment-send" && op !== "resume"
+          ? brokerFail("This shared-checkout watchdog only serves spawn, resume and local attachment requests")
           : await handleOneRequest(agentId, repoPath, agentDir, id, text, deps, createdMs, sharedCheckout);
       }
       catch (err) { result = brokerFail(`Error: ${op === "look" || isReadOp(op) ? op : "spawn"} failed: ${err instanceof Error ? err.message : String(err)}`); }
-      try { await writeResult(agentDir, id, result, deps.transferSignal, op); }
+      try { await writeResult(agentDir, id, result, resultSignal, op); }
       catch { /* The client deadline handles an unavailable result channel. */ }
     }
-    const jobs = deps.transferJobs;
-    if (deps.transferSignal?.aborted) break;
-    const jobKey = op === "look" || isReadOp(op) ? `read:${agentDir}`
-      : op === "remote-send" || op === "local-attachment-send" ? agentDir : null;
     if (jobs && jobKey !== null) {
       if (jobs.has(jobKey)) await writeResult(agentDir, id, brokerFail("busy, try again"), deps.transferSignal);
       else jobs.set(jobKey, dispatch().finally(() => jobs.delete(jobKey)));
@@ -869,7 +872,7 @@ async function handleOneRequest(
       return handleSendRequest({ agentId, repoPath, agentDir, id, text, createdMs, sharedCheckout }, deps);
     }
     const { handleLifecycleRequest } = await import("./lifecycle-broker");
-    return handleLifecycleRequest({ agentId, repoPath, agentDir, id, text }, deps);
+    return handleLifecycleRequest({ agentId, repoPath, agentDir, id, text, sharedCheckout }, deps);
   }
 
   const parsed = parseSpawnRequest(text, id);

@@ -16,7 +16,7 @@ import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { watch, type FSWatcher } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
-import { readRepoAgents, readAgentsOfRepos, isCompacting, isRateLimited, isApiError, isApiErrorRateLimited, isApiTerms, isApiSafeguard, readAgentState, hasBackgroundTasks, anyChildActive, readAgentTransient, updateAgentTransient, mutateAgentMeta, readAgentAck, agentStorageDir } from "./agents";
+import { readRepoAgents, readAgentsOfRepos, isCompacting, isRateLimited, isApiError, isApiErrorRateLimited, isApiTerms, isApiSafeguard, readAgentState, hasBackgroundTasks, anyChildActive, readAgentTransient, updateAgentTransient, mutateAgentMeta, readAgentAck, agentStorageDir, selfProcessStartEpochSeconds } from "./agents";
 import type { Agent, AgentAck } from "./agents";
 import {
   captureTmuxOutput,
@@ -54,6 +54,7 @@ import { isCodexBackedCli, metadataCliOrClaude, type AgentCli } from "./agent-cl
 import { AGY_HEARTBEAT_FILENAME } from "./hooks/agy-pre-invocation";
 import { classifyClaudeStartupPrompt } from "./coordinator";
 import { isSandboxProxyHealthy, launchSandboxProxyDetached } from "./sandbox-proxy";
+import { acquireWatchdogOwnership, readWatchdogRuntime } from "./watchdog-ownership";
 
 /** Per-agent tracking state managed by the watchdog */
 export interface AgentTracker {
@@ -1563,8 +1564,22 @@ export function resetPerAgentExistsSync(): void {
   };
 }
 
+function watchdogSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (!signal) return Bun.sleep(ms);
+  if (signal.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    const timer = setTimeout(wake, ms);
+    signal.addEventListener("abort", wake, { once: true });
+    function wake() {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", wake);
+      resolve();
+    }
+  });
+}
+
 /** Injectable sleep for testing (per-agent watchdog) */
-let sleepFn: (ms: number) => Promise<void> = (ms) => Bun.sleep(ms);
+let sleepFn = watchdogSleep;
 
 /** Override sleep for testing (per-agent watchdog) */
 export function setPerAgentSleep(fn: (ms: number) => Promise<void>): void {
@@ -1573,7 +1588,7 @@ export function setPerAgentSleep(fn: (ms: number) => Promise<void>): void {
 
 /** Reset sleep to default (per-agent watchdog) */
 export function resetPerAgentSleep(): void {
-  sleepFn = (ms) => Bun.sleep(ms);
+  sleepFn = watchdogSleep;
 }
 
 type OutboxWatch = (
@@ -1798,7 +1813,7 @@ export interface SpawnBrokerHooks {
   recoverLocal?: (agentDir: string) => Promise<void>;
   setup: (agentDir: string) => Promise<import("./spawn-broker").SpawnBrokerBinding | null>;
   process: (agentId: string, repoPath: string, jobs: Map<string, Promise<void>>, signal: AbortSignal,
-    binding?: import("./spawn-broker").SpawnBrokerBinding) => Promise<void>;
+    binding?: import("./spawn-broker").SpawnBrokerBinding, finishClaimedRequests?: boolean) => Promise<void>;
 }
 
 const defaultSpawnBrokerHooks: SpawnBrokerHooks = {
@@ -1811,9 +1826,9 @@ const defaultSpawnBrokerHooks: SpawnBrokerHooks = {
     const { ensureSpawnBrokerDirs } = await import("./spawn-broker");
     return ensureSpawnBrokerDirs(agentDir);
   },
-  process: async (agentId, repoPath, transferJobs, transferSignal, binding) => {
+  process: async (agentId, repoPath, transferJobs, transferSignal, binding, finishClaimedRequests) => {
     const { processSpawnRequests } = await import("./spawn-broker");
-    if (binding) await processSpawnRequests(agentId, repoPath, { transferJobs, transferSignal }, binding);
+    if (binding) await processSpawnRequests(agentId, repoPath, { transferJobs, transferSignal, finishClaimedRequests }, binding);
   },
 };
 
@@ -1970,16 +1985,31 @@ async function captureAndLogDeadPane(agentId: string, agentDir: string, tmuxSess
   } catch { /* don't crash the watchdog */ }
 }
 
-/**
- * Run a self-contained watchdog loop for a single agent.
- * Exits cleanly when:
- *   (a) the agent's worktree directory no longer exists, OR
- *   (b) the agent's tmux session has been missing for >10 consecutive seconds.
- *
- * This is the per-agent CLI entry point (`ib watchdog <id>`), matching
- * the bash watchdog's per-agent model. Does NOT use lock files.
- */
-export async function runPerAgentWatchdog(agentId: string, repoPath: string): Promise<void> {
+interface WatchdogLaunch {
+  id: string;
+  startedAt: number | null;
+  markReady(): Promise<boolean>;
+}
+
+export async function runManagedPerAgentWatchdog(
+  agentId: string, repoPath: string, build: string, requestedLaunchId?: string,
+): Promise<void> {
+  const agentDir = runtimeNames.agentDir(repoPath, agentId);
+  const launchId = requestedLaunchId ?? (await readWatchdogRuntime(agentDir))?.launchId;
+  if (!launchId) throw new Error(`No watchdog launch scheduled for ${agentId}. Resume or restart the agent first.`);
+
+  const startedAt = selfProcessStartEpochSeconds() ?? null;
+  const ownership = await acquireWatchdogOwnership(agentDir, launchId, { pid: process.pid, startedAt, build });
+  if (!ownership) return;
+  try {
+    await runPerAgentWatchdog(agentId, repoPath, { id: launchId, startedAt, markReady: ownership.markReady });
+  } finally {
+    await ownership.release();
+  }
+}
+
+/** The watchdog loop. Its CLI caller holds exclusive ownership for the launch. */
+export async function runPerAgentWatchdog(agentId: string, repoPath: string, launch?: WatchdogLaunch): Promise<void> {
   const launchDir = runtimeNames.agentDir(repoPath, agentId);
   let brokerBinding: import("./spawn-broker").SpawnBrokerBinding | undefined;
   let brokerReady = false;
@@ -2047,7 +2077,17 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   // agent ungated. We log loudly + notify the manager ONCE (no kill in v1); this
   // one-shot latch keeps it from repeating every tick.
   let agyHeartbeatWarning: "unchecked" | "quota_blocked" | "done" = "unchecked";
-  const watchdogPidEpoch = Math.floor(Date.now() / 1000);
+  const watchdogPidEpoch = launch?.startedAt ?? Math.floor(Date.now() / 1000);
+  const lifetime = new AbortController();
+  const stop = () => lifetime.abort(new Error("Watchdog stopped"));
+  async function isCurrentLaunch(): Promise<boolean> {
+    if (lifetime.signal.aborted) return false;
+    if (launch) {
+      const runtime = await readWatchdogRuntime(launchDir).catch(() => null);
+      if (runtime?.launchId !== launch.id) stop();
+    }
+    return !lifetime.signal.aborted;
+  }
   const observationDetail = (value: unknown): string =>
     String(value ?? "<none>").replace(/\s+/g, " ").slice(0, 500);
 
@@ -2075,19 +2115,21 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
     children: [],
   };
   let drainQueued = false;
-  const drainNow = async (): Promise<void> => {
+  let drainWork: Promise<void> | undefined;
+  const drainNow = (): Promise<void> | undefined => {
     // Coalesce redundant triggers: if a drain is already queued/running, one
     // more pass will pick up anything that arrived meanwhile, so don't pile up.
-    if (drainQueued) return;
+    if (drainQueued || lifetime.signal.aborted) return drainWork;
     drainQueued = true;
     // Hold the session-write mutex for the whole drain so no direct write (and
     // no second drain) can touch the session concurrently. Awaiting this also
     // means the top-of-tick `await drainNow()` blocks until an in-flight drain
     // (e.g. one started by an fs.watch event) finishes — so the loop body's
     // direct writes can never start mid-drain.
-    await runSessionExclusive(agentId, async () => {
+    drainWork = runSessionExclusive(agentId, async () => {
       drainQueued = false; // allow new triggers to queue once we're delivering
       try {
+        if (!await isCurrentLaunch()) return;
         const dir = agentOutboxDir(drainAgent);
         watchQueue(dir);
         await perAgentDrainFn(drainAgent, dir);
@@ -2095,6 +2137,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
         console.error(`[watchdog] Cannot drain queue for ${agentId}: ${error}`);
       }
     });
+    return drainWork;
   };
 
   // Event-driven drain via fs.watch on the central outbox dir. Debounced so a
@@ -2130,19 +2173,20 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
   // handler running; a request that arrives meanwhile is picked up by the next
   // tick/watch event.
   const jobs = new Map<string, Promise<void>>();
-  const lifetime = new AbortController();
-  const stop = () => lifetime.abort(new Error("Watchdog stopped"));
   let brokerPoll: Promise<void> | undefined;
   let nextLocalSweep = -Infinity;
   const spawnNow = (): void => {
     if (!brokerReady || brokerPoll || lifetime.signal.aborted) return;
-    const now = performance.now();
-    let recovery: Promise<void> | undefined;
-    if (now >= nextLocalSweep) {
-      nextLocalSweep = now + 30_000;
-      recovery = spawnBrokerHooks.recoverLocal?.(agentDir).catch(err => logAgent(agentDir, `Local attachment recovery failed: ${err}`));
-    }
-    brokerPoll = Promise.allSettled([recovery, spawnBrokerHooks.process(agentId, repoPath, jobs, lifetime.signal, brokerBinding)]).then(() => {})
+    brokerPoll = (async () => {
+      if (!await isCurrentLaunch()) return;
+      const now = performance.now();
+      let recovery: Promise<void> | undefined;
+      if (now >= nextLocalSweep) {
+        nextLocalSweep = now + 30_000;
+        recovery = spawnBrokerHooks.recoverLocal?.(agentDir).catch(err => logAgent(agentDir, `Local attachment recovery failed: ${err}`));
+      }
+      await Promise.allSettled([recovery, spawnBrokerHooks.process(agentId, repoPath, jobs, lifetime.signal, brokerBinding, !!launch)]);
+    })()
       .catch(() => { /* never crash the watchdog on a spawn-request error */ })
       .finally(() => { brokerPoll = undefined; });
   };
@@ -2166,18 +2210,34 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
     if (spawnWatcher) { try { spawnWatcher.close(); } catch { /* ignore */ } spawnWatcher = null; }
   };
 
-  process.once("SIGTERM", stop);
-  process.once("SIGINT", stop);
+  // The lifecycle command and stopped-agent reaper can both signal an owner.
+  // Keep handling signals until the watchdog has finished its admitted work.
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  let publishedHeartbeat = false;
   try {
+  if (launch) {
+    if (!brokerReady || !brokerBinding) throw new Error(`Cannot open watchdog queues for ${agentId}`);
+    if (!existsSyncFn(sentinelDir) || !await isCurrentLaunch()) return;
+    publishedHeartbeat = await updateAgentTransient(agentDir, (cur) => ({
+      ...cur,
+      updated_at_ms: nowFn(),
+      watchdog_pid: process.pid,
+      watchdog_pid_epoch: watchdogPidEpoch,
+    }));
+    if (!publishedHeartbeat) throw new Error(`Cannot publish watchdog PID for ${agentId}`);
+    if (!await launch.markReady()) return;
+  }
   while (!lifetime.signal.aborted) {
     // Exit condition (a): agent worktree / metadata directory removed (retire/merge/nuke)
-    if (!existsSyncFn(sentinelDir)) {
+    if (!existsSyncFn(sentinelDir) || !await isCurrentLaunch()) {
       break;
     }
 
     // Drain any queued outbox messages first, before state handling, so a
     // pending nudge/notification is delivered promptly regardless of state.
     await drainNow();
+    if (lifetime.signal.aborted) break;
 
     // Handle any queued spawn requests from this agent (sandboxed spawner).
     spawnNow();
@@ -2216,6 +2276,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
     // needs authoritative pane metadata because a remain-on-exit pane can be
     // readable after its process has ended.
     const observation = await observeTickTmux(tmuxSession);
+    if (lifetime.signal.aborted) break;
     let output: string | null;
     let missingDetail = "";
     if (observation.pane === null) {
@@ -2235,7 +2296,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
           );
           tmuxObservationUnavailable = true;
         }
-        await sleepFn(POLL_INTERVAL_MS);
+        await sleepFn(POLL_INTERVAL_MS, lifetime.signal);
         continue;
       }
       output = null;
@@ -2254,7 +2315,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
           );
           tmuxObservationUnavailable = true;
         }
-        await sleepFn(POLL_INTERVAL_MS);
+        await sleepFn(POLL_INTERVAL_MS, lifetime.signal);
         continue;
       }
       if (pane.status === "dead") {
@@ -2342,7 +2403,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
         });
         if (sent) {
           // A prompt was live and we answered it — settle before re-reading.
-          await sleepFn(POLL_INTERVAL_MS);
+          await sleepFn(POLL_INTERVAL_MS, lifetime.signal);
           continue;
         }
         // The tick capture classified a prompt only from stale history; the live
@@ -2364,13 +2425,13 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
             "[watchdog] agy TRUST CARD appeared — pre-trust FAILED (the first turn may have run with no hooks/rules). Accepting as a fallback (Enter); check ensureAgyTrustedWorkspace and ~/.gemini/antigravity-cli/settings.json.",
           );
           await runSessionExclusive(agentId, () => sendTmuxEnter(tmuxSession));
-          await sleepFn(POLL_INTERVAL_MS);
+          await sleepFn(POLL_INTERVAL_MS, lifetime.signal);
           continue;
         }
         if (/How's the CLI experience so far\?/i.test(output)) {
           await logAgent(agentDir, "[watchdog] agy survey overlay detected — sending 0 to skip");
           await runSessionExclusive(agentId, () => sendTmuxKey(tmuxSession, "0"));
-          await sleepFn(POLL_INTERVAL_MS);
+          await sleepFn(POLL_INTERVAL_MS, lifetime.signal);
           continue;
         }
       }
@@ -2516,19 +2577,34 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string): Pr
     }
 
     // Sleep before next poll
-    await sleepFn(POLL_INTERVAL_MS);
+    await sleepFn(POLL_INTERVAL_MS, lifetime.signal);
   }
   } finally {
     stop();
     stopWatching();
-    process.off("SIGTERM", stop);
-    process.off("SIGINT", stop);
-    let deadline: ReturnType<typeof setTimeout> | undefined;
+    const pending = Promise.allSettled([drainWork, brokerPoll, ...jobs.values()]);
     try {
-      await Promise.race([Promise.allSettled([brokerPoll, ...jobs.values()]), new Promise<void>(resolve => {
-        deadline = setTimeout(resolve, 1500);
-      })]);
-    } finally { clearTimeout(deadline); }
+      if (launch) {
+        // A claimed lifecycle request may still be mutating a child. Keep the
+        // ownership lock until it and any old-session writes have settled.
+        await pending;
+        if (publishedHeartbeat) {
+          await updateAgentTransient(agentDir, (cur) => cur.watchdog_pid === process.pid
+            ? { ...cur, watchdog_pid: 0, watchdog_pid_epoch: undefined }
+            : cur);
+        }
+      } else {
+        let deadline: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([pending, new Promise<void>(resolve => {
+            deadline = setTimeout(resolve, 1500);
+          })]);
+        } finally { clearTimeout(deadline); }
+      }
+    } finally {
+      process.off("SIGTERM", stop);
+      process.off("SIGINT", stop);
+    }
   }
 }
 

@@ -18,6 +18,7 @@ import { isValidAgentId, isValidPeerSenderIdSegment, isValidShellPath, tmuxSessi
 import { resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./hooks/shared";
 import { collectAgents, listAgents, type ListOptions } from "./list-command";
 import { findOwnRepo, matchAgentById, resolveAgentTarget, resolveTarget } from "./resolve-target";
+import { getIbBuildIdentity } from "./ib-version";
 
 export { collectAgents };
 export { formatAgentPathPolicy } from "./read-command-format";
@@ -939,6 +940,9 @@ const COMMAND_HELP: Record<string, string> = {
   "sandbox-proxy-launch":
     "Usage: ib sandbox-proxy-launch --port <port> --domains <file> --log <file> --agent-log <file> --pid-file <file> --ready-file <file>\n" +
     "  Internal: detach and health-check one per-agent allowlist proxy.",
+  "sandbox-proxy-stop":
+    "Usage: ib sandbox-proxy-stop --pid <pid> --port <port> --domains <file> --log <file> --agent-log <file> --pid-file <file> --ready-file <file>\n" +
+    "  Internal: stop a per-agent proxy after verifying its invocation.",
   "respawn-self":
     "Usage: ib respawn-self <agent-id>\n" +
     "  Internal: the detached worker launched by `ib respawn` calls this to\n" +
@@ -1429,11 +1433,14 @@ export async function main() {
       break;
     }
     case "watchdog": {
-      const { runPerAgentWatchdog } = await import("./watchdog");
+      const launchId = args[3];
+      if (!args[1] || (args.length > 2 && (args.length !== 4 || args[2] !== "--launch-id" || !launchId))) {
+        console.error("Usage: ib watchdog <id> [--launch-id <id>]");
+        process.exit(1);
+      }
+      const { runManagedPerAgentWatchdog } = await import("./watchdog");
       const agent = await requireAgent(args[1], await listRepos());
-      await runPerAgentWatchdog(agent.id, agent.repoPath);
-
-      // runPerAgentWatchdog blocks until exit conditions are met
+      await runManagedPerAgentWatchdog(agent.id, agent.repoPath, getIbBuildIdentity(), launchId);
       break;
     }
     case "generate-summary": {
@@ -1503,7 +1510,8 @@ export async function main() {
       return;
     }
     case "sandbox-proxy":
-    case "sandbox-proxy-launch": {
+    case "sandbox-proxy-launch":
+    case "sandbox-proxy-stop": {
       const option = (name: string): string | undefined => {
         const index = args.indexOf(name);
         return index >= 0 ? args[index + 1] : undefined;
@@ -1514,6 +1522,7 @@ export async function main() {
       const agentLogFile = option("--agent-log");
       const pidFile = option("--pid-file");
       const readyFile = option("--ready-file");
+      const pid = option("--pid");
       if (!portText || !domainsFile || !logFile || !agentLogFile || !pidFile || !readyFile ||
           !/^[1-9][0-9]*$/.test(portText)) {
         console.error(COMMAND_HELP[command]);
@@ -1526,7 +1535,11 @@ export async function main() {
         process.exit(1);
       }
       const proxy = await import("./sandbox-proxy");
-      if (command === "sandbox-proxy") {
+      if (command === "sandbox-proxy-stop") {
+        const stopped = pid && /^[1-9][0-9]*$/.test(pid) &&
+          await proxy.stopSandboxProxyProcess(Number(pid), { port, domainsFile, logFile, agentLogFile, pidFile, readyFile });
+        if (!stopped) process.exitCode = 1;
+      } else if (command === "sandbox-proxy") {
         try {
           await proxy.runSandboxProxy({ port, domainsFile, logFile, agentLogFile, pidFile, readyFile });
         } catch (err) {
@@ -2185,12 +2198,16 @@ export async function main() {
       process.exit(1);
     }
     case "resume": {
-      const repos = await listRepos();
-      const agent = await requireAgent(args[1], repos);
       const extraArgs = args.slice(2).filter((a) => a !== "--force");
       if (extraArgs.length > 0) {
         console.error(`Warning: unknown arguments ignored: ${extraArgs.join(" ")}`);
       }
+      if (args[1]) {
+        const { routeLifecycleThroughWatchdog } = await import("./lifecycle-broker");
+        const brokered = await routeLifecycleThroughWatchdog({ op: "resume", target: args[1], resolveAddress: true });
+        if (brokered) await printAndExit(brokered);
+      }
+      const agent = await requireAgent(args[1], await listRepos());
       const { detectAgentStates } = await import("./agents");
       // Lifecycle path: about to mutate the agent (resume). Reaping a stale
       // husk tmux session before relaunch is desired.

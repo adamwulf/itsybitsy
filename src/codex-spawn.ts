@@ -205,6 +205,7 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
   const modelArg = input.cli === "lmstudio"
     ? shellQuote(`--model=${input.codexModel}`)
     : `-m ${shellQuote(input.codexModel)}`;
+  if (input.sharedCheckout) args.push("-c", "allow_login_shell=false");
   const qFlagArgs = args.map(shellQuote).join(" ");
   const qAbsPromptFile = shellQuote(input.absPromptFile);
   const qStartMetaJson = shellQuote(input.absMetaJson);
@@ -452,6 +453,7 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
   }
   const modelOverride = input.cli === "lmstudio" ? ` ${shellQuote(`--model=${input.codexModel}`)}`
     : input.sharedCheckout && input.codexModel ? ` -m ${shellQuote(input.codexModel)}` : "";
+  if (input.sharedCheckout) args.push("-c", "allow_login_shell=false");
   const qFlagArgs = args.map(shellQuote).join(" ");
   const qResumeMetaJson = shellQuote(input.absMetaJson);
   const qResumeExitScript = shellQuote(input.absExitScript);

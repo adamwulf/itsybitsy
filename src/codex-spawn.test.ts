@@ -79,8 +79,10 @@ printf '%s\\n%s\\n' "$(pwd -P)" "$1" > ${shellQuote(observation)}
       absAgentLog: join(agentDir, "agent.log"), absStderrLog: join(agentDir, "stderr.log"),
     };
     const script = join(agentDir, `${phase}.sh`);
-    await Bun.write(script, phase === "start" ? buildCodexStartContent({ ...common, absPromptFile: prompt })
-      : buildCodexResumeContent({ ...common, codexSessionId: "019e7b21-cb7d-7f23-8674-11036ed141ef" }));
+    const content = phase === "start" ? buildCodexStartContent({ ...common, absPromptFile: prompt })
+      : buildCodexResumeContent({ ...common, codexSessionId: "019e7b21-cb7d-7f23-8674-11036ed141ef" });
+    expect(content).toContain("allow_login_shell=false");
+    await Bun.write(script, content);
     const proc = Bun.spawn(["/bin/bash", script], { cwd: root, env: { PATH: "/usr/bin:/bin" }, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     expect(await proc.exited).toBe(0);
     const actual = await Bun.file(observation).text();

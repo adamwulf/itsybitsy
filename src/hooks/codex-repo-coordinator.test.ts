@@ -52,14 +52,24 @@ permissions:
       return JSON.parse(response.stdout).hookSpecificOutput;
     };
 
-    expect(await tool("Bash", { command: "cat example.ts" })).toMatchObject({ permissionDecision: "allow" });
+    const allowedRead = await tool("Bash", { command: "cat example.ts" });
+    expect(allowedRead).toMatchObject({ permissionDecision: "allow" });
+    // Codex 0.165 sends just the command and reports the turn cwd, but can
+    // launch from a separate workdir. Run the rewritten command from there.
+    await Bun.write(join(cli.cwd, "example.ts"), "wrong checkout\n");
+    const launched = Bun.spawnSync(["/bin/sh", "-c", allowedRead.updatedInput.command], {
+      cwd: cli.cwd, stdout: "pipe", stderr: "pipe",
+    });
+    expect(launched.exitCode, launched.stderr.toString()).toBe(0);
+    expect(launched.stdout.toString()).toBe("const example = true;\n");
     expect(await tool("Bash", { command: "grep example example.ts" })).toMatchObject({ permissionDecision: "allow" });
     expect(await tool("Bash", { command: "head example.ts" })).toMatchObject({ permissionDecision: "deny" });
     expect(await tool("Bash", { command: "cat /etc/passwd" })).toMatchObject({ permissionDecision: "deny" });
     expect(await tool("Bash", { command: "ls", workdir: child.sessionCwd })).toMatchObject({ permissionDecision: "deny" });
-    expect(await tool("Bash", { command: "git status --short" })).toMatchObject({
-      permissionDecision: "allow", updatedInput: { command: "GIT_OPTIONAL_LOCKS=0 git --no-pager -c core.fsmonitor=false status '--short'" },
-    });
+    const gitRead = await tool("Bash", { command: "git status --short" });
+    expect(gitRead).toMatchObject({ permissionDecision: "allow" });
+    const gitScript = Buffer.from(gitRead.updatedInput.command.split("'").at(-2)!, "base64").toString();
+    expect(gitScript).toContain("GIT_OPTIONAL_LOCKS=0 git --no-pager -c core.fsmonitor=false status '--short'");
     expect(await tool("Bash", { command: "ib new-agent --type worker 'review the code'" })).toMatchObject({ permissionDecision: "allow" });
     expect(await tool("Bash", { command: `ib merge ${child.id}` })).toMatchObject({ permissionDecision: "allow" });
     expect(await tool("Bash", { command: `ib merge ${peer.id}` })).toMatchObject({ permissionDecision: "deny" });

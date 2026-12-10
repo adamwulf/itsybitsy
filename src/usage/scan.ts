@@ -247,10 +247,10 @@ async function scanSession(
     const hash = append ? prefix : new Bun.CryptoHasher("sha256");
     const state: ParserState = append ? JSON.parse(row.parser_state!) : initialState(harness, row.path);
     const diagnostics: Diagnostics = append ? JSON.parse(row.diagnostics) : emptyDiagnostics();
-    const previousState: ParserState | null = !append && row.parser_state ? JSON.parse(row.parser_state) : null;
+    const previousState: ParserState | null = row.parser_state ? JSON.parse(row.parser_state) : null;
     index.db.exec("SAVEPOINT read_source");
     try {
-      if (previousState) {
+      if (previousState && !append) {
         index.supersede(row.id);
         row = index.source(row.path, harness, row.scope, row.machine, null, !!row.external);
       }
@@ -259,9 +259,10 @@ async function scanSession(
       const offset = await completeLines(file, append ? row.offset : 0, info.size, closed, hash, line => {
         const invalid = diagnostics.malformed + diagnostics.unsupported;
         for (const event of parseLine(harness, line, state, diagnostics)) index.event(row.id, event);
+        if (state.checkpointKey) index.checkpoint(row.id, state.checkpointKey);
         if (line.trim() && invalid === diagnostics.malformed + diagnostics.unsupported) valid++;
       });
-      if (previousState?.session.id && (!valid || !state.session.id)) {
+      if (!append && previousState?.session.id && (!valid || !state.session.id)) {
         warnDiagnostics(row.path, diagnostics, warnings);
         throw Object.assign(new Error("Replacement has no usable session records"), { code: "UNUSABLE_SESSION" });
       }

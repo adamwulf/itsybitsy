@@ -103,6 +103,8 @@ export function formatUsageReport(report: UsageReport): string {
       malformed: "malformed records", unsupported: "unsupported records", missingCounters: "records without counters",
       "missing-root": "missing roots", "unavailable-repo": "unavailable repos", "unreadable-root": "unreadable roots",
       "missing-meta": "missing agent metadata", "unreadable-session": "unreadable session files",
+      "unverifiedFork": "unverified fork intervals", "unverified-fork-usage": "unverified fork records",
+      "ambiguousLastUsage": "ambiguous Codex request counters",
     };
     for (const warning of report.warnings) warnings.set(warning.code, (warnings.get(warning.code) ?? 0) + (warning.count ?? 1));
     lines.push(`Warnings           ${Array.from(warnings, ([code, n]) => `${count.format(n)} ${labels[code] ?? code}`).join(" · ")}`);

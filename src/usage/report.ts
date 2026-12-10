@@ -120,8 +120,7 @@ function reconcileCodexSessions(sessions: Map<string, Session>, warnings: Warnin
     for (const { event } of sourceEvents) if (event.codexRequest && event.time) {
       group(requests, Math.floor(Date.parse(event.time) / 1000), event);
     }
-    const possible = new Map<string, UsageEvent>();
-    const matchFrequency = new Map<string, number>();
+    const candidatesByEvent = new Map<string, { request: UsageEvent; exact: boolean }[]>();
     for (const { event } of sourceEvents) {
       if (event.codexRequest || event.timeUncertain || !event.time) continue;
       const time = Date.parse(event.time);
@@ -135,18 +134,29 @@ function reconcileCodexSessions(sessions: Map<string, Session>, warnings: Warnin
         return common.some(field => (field === "input" || field === "output") && event[field]! > 0) &&
           common.every(field => event[field] === request[field]);
       });
-      for (const match of matches) matchFrequency.set(match.key, (matchFrequency.get(match.key) ?? 0) + 1);
-      if (matches.length === 1) possible.set(event.key, matches[0]!);
+      if (matches.length) candidatesByEvent.set(event.key, matches.map(request => ({ request, exact: time === Date.parse(request.time!) })));
     }
     const paired = new Set<string>();
-    for (const [key, request] of possible) {
-      if (matchFrequency.get(request.key) !== 1) continue;
-      const canonical = session.events.get(request.key);
-      const legacy = session.events.get(key);
-      if (!canonical || !legacy) continue;
-      canonical.event = mergeEvent(canonical.event, legacy.event, "first");
-      canonical.sources = [...new Set([...canonical.sources, ...legacy.sources])];
-      paired.add(key);
+    const usedRequests = new Set<string>();
+    for (const exact of [true, false]) {
+      const possible = new Map<string, UsageEvent>();
+      const frequency = new Map<string, number>();
+      for (const [key, matches] of candidatesByEvent) {
+        if (paired.has(key)) continue;
+        const remaining = matches.filter(match => match.exact === exact && !usedRequests.has(match.request.key));
+        for (const { request } of remaining) frequency.set(request.key, (frequency.get(request.key) ?? 0) + 1);
+        if (remaining.length === 1) possible.set(key, remaining[0]!.request);
+      }
+      for (const [key, request] of possible) {
+        if (frequency.get(request.key) !== 1) continue;
+        const canonical = session.events.get(request.key);
+        const legacy = session.events.get(key);
+        if (!canonical || !legacy) continue;
+        canonical.event = mergeEvent(canonical.event, legacy.event, "first");
+        canonical.sources = [...new Set([...canonical.sources, ...legacy.sources])];
+        paired.add(key);
+        usedRequests.add(request.key);
+      }
     }
     const ranges = new Map<string, [number, number][]>();
     const rank = (event: UsageEvent) => event.codexRequest || paired.has(event.key) ? 0 : event.timeUncertain ? 2 : 1;
@@ -314,9 +324,10 @@ async function readSessions(
   const priorRepos = new Map(db.query<{ session_key: string; repo_id: string | null }, []>(
     "SELECT session_key, repo_id FROM sessions WHERE attribution IN ('cwd', 'agent_worktree', 'unresolved_worktree')",
   ).all().map(row => [row.session_key, row.repo_id]));
-  const historicalPaths = new Map(db.query<{ id: string; path: string }, []>(
-    "SELECT id, path FROM repo_history",
-  ).all().map(row => [row.id, row.path]));
+  const historicalPaths = new Map<string, string[]>();
+  for (const row of db.query<{ id: string; path: string }, []>("SELECT id, path FROM repo_history_paths").all()) {
+    group(historicalPaths, row.id, row.path);
+  }
   for (const session of sessions.values()) {
     const cwds = new Set(session.observations.map(item => item.cwd).filter((cwd): cwd is string => !!cwd && isAbsolute(cwd)));
     const contexts = [];
@@ -327,7 +338,8 @@ async function readSessions(
     let cwdRepo = unique(contexts.map(context => context.repo));
     const cwdAgent = unique(contexts.filter(context => context.repo === cwdRepo && context.worktree).map(context => context.worktree!));
     const priorRepo = priorRepos.get(session.key);
-    if (cwdRepo && priorRepo && !priorRepo.startsWith("path:") && historicalPaths.get(priorRepo) === historicalPaths.get(cwdRepo)) {
+    if (cwdRepo && priorRepo && !priorRepo.startsWith("path:") &&
+        historicalPaths.get(cwdRepo)?.some(path => historicalPaths.get(priorRepo)?.includes(path))) {
       cwdRepo = priorRepo;
     }
     const exact = new Set(bySession.get(session.key) ?? []);
@@ -506,6 +518,10 @@ export async function buildReport(db: Database, context: ReportContext) {
   }
   const diagnostics = db.query<{ warnings: string }, []>("SELECT warnings FROM reconciliation_warnings").get();
   if (diagnostics) context.warnings.push(...JSON.parse(diagnostics.warnings));
+  for (const source of allSources) if (source.status !== "available") {
+    const { unverifiedFork } = JSON.parse(source.diagnostics) as { unverifiedFork?: number };
+    if (unverifiedFork) context.warnings.push({ code: "unverifiedFork", path: source.path, count: unverifiedFork });
+  }
   const agents = db.query<{ observation: string }, []>("SELECT observation FROM agents ORDER BY agent_key").all()
     .map(row => JSON.parse(row.observation) as Agent);
   const { options, selected } = context;

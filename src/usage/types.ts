@@ -56,6 +56,7 @@ export interface UsageEvent extends Tokens {
   claudeResponse?: boolean;
   claudeFinal?: boolean;
   claudeBlocks?: number;
+  claudeOutputs?: number[];
   codexRequest?: boolean;
   turnId?: string | null;
   forkUnverified?: boolean;
@@ -68,6 +69,7 @@ export interface Diagnostics {
   unsupported: number;
   missingCounters: number;
   unverifiedFork?: number;
+  ambiguousLastUsage?: number;
 }
 
 export const emptyDiagnostics = (): Diagnostics => ({ malformed: 0, unsupported: 0, missingCounters: 0 });

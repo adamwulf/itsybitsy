@@ -6,7 +6,7 @@ import { mergeEvent, type ParserState } from "./parsers";
 import type { AgentObservation, Diagnostics, Harness, UsageEvent } from "./types";
 
 const SCHEMA_VERSION = 1;
-export const PARSER_VERSION = 2;
+export const PARSER_VERSION = 3;
 
 export interface SourceRow {
   id: number;
@@ -37,6 +37,7 @@ const SCHEMA = `
     path TEXT PRIMARY KEY, canonical_path TEXT NOT NULL, name TEXT NOT NULL, stable_id TEXT, available INTEGER NOT NULL
   );
   CREATE TABLE repo_history (id TEXT PRIMARY KEY, path TEXT NOT NULL, name TEXT NOT NULL, metadata_scanned INTEGER NOT NULL DEFAULT 0);
+  CREATE TABLE repo_history_paths (id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (id, path)) WITHOUT ROWID;
   CREATE TABLE reconciliation_warnings (warnings TEXT NOT NULL);
   CREATE TABLE agy_conversations (
     scope TEXT NOT NULL, conversation_id TEXT NOT NULL, workspaces TEXT NOT NULL, parent_id TEXT,
@@ -59,6 +60,9 @@ const SCHEMA = `
     source_id INTEGER NOT NULL REFERENCES sources(id), event_key TEXT NOT NULL, observation TEXT NOT NULL,
     revision INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (source_id, event_key)
+  ) WITHOUT ROWID;
+  CREATE TABLE source_checkpoints (
+    source_id INTEGER NOT NULL, checkpoint_key TEXT NOT NULL, PRIMARY KEY (source_id, checkpoint_key)
   ) WITHOUT ROWID;
   CREATE TABLE agents (
     agent_key TEXT PRIMARY KEY, machine TEXT NOT NULL, repo_id TEXT NOT NULL, agent_id TEXT NOT NULL,
@@ -140,6 +144,7 @@ export class SourceIndex {
       INSERT INTO repo_history(id, path, name) VALUES (?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET path = excluded.path, name = excluded.name
     `).run(id, repo.path, repo.name);
+    this.db.query("INSERT OR IGNORE INTO repo_history_paths VALUES (?, ?)").run(id, repo.path);
     if (stable) {
       this.db.query("UPDATE sources SET repo_identity = ? WHERE repo_identity = ?").run(id, `path:${canonical}`);
     }
@@ -218,7 +223,12 @@ export class SourceIndex {
     const revise = this.db.query("UPDATE source_events SET revision = ? WHERE source_id = ? AND event_key = ?");
     const remove = this.db.query("DELETE FROM source_events WHERE source_id = ? AND event_key = ?");
     const removeEmpty = this.db.query(`
-      DELETE FROM sources WHERE id = ? AND NOT EXISTS(SELECT 1 FROM source_events WHERE source_id = ?)
+      DELETE FROM sources WHERE id = ? AND NOT EXISTS(SELECT 1 FROM source_events WHERE source_id = ?) RETURNING id
+    `);
+    const removeCorrectedCheckpoints = this.db.query(`
+      DELETE FROM source_events WHERE source_id = ? AND
+        (event_key IN (SELECT checkpoint_key FROM source_checkpoints WHERE source_id = ?)
+        OR event_key IN (SELECT 'interval:' || checkpoint_key FROM source_checkpoints WHERE source_id = ?))
     `);
     for (const { id } of candidates) {
       for (const row of paired.all(id, replacement)) {
@@ -226,15 +236,21 @@ export class SourceIndex {
         const after: UsageEvent = JSON.parse(row.after);
         if (before.claudeFinal && !after.claudeFinal) continue;
         if ((before.claudeBlocks ?? 0) > (after.claudeBlocks ?? 0) &&
-            (before.output ?? -1) > (after.output ?? -1)) continue;
+            after.output !== null && (before.output ?? -1) > after.output &&
+            before.claudeOutputs?.includes(after.output)) continue;
         const changedCounters = before.input !== after.input || before.output !== after.output ||
           before.cacheRead !== after.cacheRead || before.cacheWrite !== after.cacheWrite || before.reasoning !== after.reasoning;
         const revision = changedCounters ? Math.max(row.revision + 1, Date.now()) : row.revision;
         revise.run(Math.max(revision, row.published), replacement, row.event_key);
         remove.run(id, row.event_key);
       }
-      removeEmpty.run(id, id);
+      if (previous.kind === "codex") removeCorrectedCheckpoints.run(id, replacement, replacement);
+      if (removeEmpty.get(id, id)) this.db.query("DELETE FROM source_checkpoints WHERE source_id = ?").run(id);
     }
+  }
+
+  checkpoint(id: number, key: string): void {
+    this.db.query("INSERT OR IGNORE INTO source_checkpoints VALUES (?, ?)").run(id, key);
   }
 
   event(id: number, event: UsageEvent): void {
@@ -243,7 +259,10 @@ export class SourceIndex {
     ).get(id, event.key);
     const earlier: UsageEvent | null = previous ? JSON.parse(previous.observation) : null;
     const merged = earlier ? mergeEvent(earlier, event) : event;
-    if (earlier?.claudeBlocks && event.claudeBlocks) merged.claudeBlocks = earlier.claudeBlocks + event.claudeBlocks;
+    if (earlier?.claudeBlocks && event.claudeBlocks) {
+      merged.claudeBlocks = earlier.claudeBlocks + event.claudeBlocks;
+      merged.claudeOutputs = [...new Set([...(earlier.claudeOutputs ?? []), ...(event.claudeOutputs ?? [])])];
+    }
     this.db.query(`
       INSERT INTO source_events(source_id, event_key, observation) VALUES (?, ?, ?)
       ON CONFLICT(source_id, event_key) DO UPDATE SET observation = excluded.observation

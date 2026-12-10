@@ -334,4 +334,31 @@ describe("ib usage scan", () => {
     expect(parseSnapshot(3, { input_tokens: 150, output_tokens: 18 }, { input_tokens: 20, output_tokens: 3 })
       .map(event => event.output)).toEqual([3]);
   });
+
+  test("removes superseded anonymous Codex deltas even when the correction records a repeat", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const source = join(fixture.home, ".codex", "sessions", "rollout.jsonl");
+      const header = line({ type: "session_meta", timestamp: agentCreated, payload: { id: sessionId, model_provider: "openai" } });
+      const checkpoint = (second: number, total: number, last: number) => line({
+        type: "event_msg", timestamp: `2026-11-02T01:00:0${second}Z`,
+        payload: { type: "token_count", info: {
+          total_token_usage: { input_tokens: total }, last_token_usage: { input_tokens: last },
+        } },
+      });
+      const prefix = header + checkpoint(1, 100, 100);
+      await write(source, prefix + checkpoint(2, 150, 20));
+      const first = await scan(fixture);
+      expect(first.tokens.standalone.input).toBe(120);
+      expect(first.unbucketed.standalone.input).toBe(30);
+      await Bun.write(source, prefix + checkpoint(2, 120, 20));
+      const corrected = await scan(fixture);
+      expect(corrected.tokens.standalone.input).toBe(120);
+      expect(corrected.unbucketed.standalone.input).toBeNull();
+      await Bun.write(source, prefix + checkpoint(2, 100, 100));
+      expect((await scan(fixture)).tokens.standalone.input).toBe(100);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
 });

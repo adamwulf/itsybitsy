@@ -22,6 +22,7 @@ export interface ParserState {
   segment: string;
   inheritedBalance?: boolean;
   forkBoundarySeen?: boolean;
+  checkpointKey?: string;
 }
 
 const UUID_SUFFIX = /([a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})(?:_[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12})?\.jsonl$/i;
@@ -96,6 +97,7 @@ function claude(record: RecordObject, state: ParserState, diagnostics: Diagnosti
     cacheRead: raw.cache_read_input_tokens ?? null, cacheWrite: raw.cache_creation_input_tokens ?? null,
     reasoning, counters: raw, claudeResponse: true,
     claudeFinal: !!asString(message.stop_reason), claudeBlocks: 1,
+    claudeOutputs: raw.output_tokens === undefined ? [] : [raw.output_tokens],
     originSessionId: session.parentId && sessionId === session.parentId ? session.id : sessionId,
   };
   if (!hasCounters(event)) diagnostics.missingCounters++;
@@ -240,6 +242,7 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
   const stamp = asString(record.timestamp);
   const eventId = recordedRequest ? `response:${recordedRequest}` :
     JSON.stringify(stamp ? [stamp] : [state.turn, record.ordinal ?? null, total, last]);
+  if (hasTotal) state.checkpointKey = eventId;
   if (!hasTotal) {
     if (!recordedRequest) {
       diagnostics.unsupported++;
@@ -256,7 +259,12 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
   const omittedLast = !!recordedRequest && !previouslyIdentified &&
     CODEX_SPLIT_FIELDS.some(field => total[field] === undefined && last[field] !== undefined);
   if (!omittedLast && previous && CODEX_SPLIT_FIELDS.every(field =>
-    total[field] === undefined || previous[field] === total[field])) return [];
+    total[field] === undefined || previous[field] === total[field])) {
+    if (CODEX_SPLIT_FIELDS.some(field => total[field] === undefined && (last[field] ?? 0) > 0)) {
+      diagnostics.ambiguousLastUsage = (diagnostics.ambiguousLastUsage ?? 0) + 1;
+    }
+    return [];
+  }
   // Codex updates the UI's total_tokens directly for compaction and full
   // context windows. Such estimates have no provider input or output split.
   if (total.total_tokens && CODEX_SPLIT_FIELDS.every(field => !total[field]) && !anyPositive(last)) return [];
@@ -300,6 +308,16 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
   }
   const gapEnd = subtract(total, { ...Object.fromEntries(CODEX_FIELDS.map(field => [field, 0])), ...measured });
   const remainder = subtract(available, { ...Object.fromEntries(CODEX_FIELDS.map(field => [field, 0])), ...measured });
+  if (state.session.forkedFrom && !reset) {
+    let unknown = false;
+    for (const field of CODEX_SPLIT_FIELDS) {
+      if (previous?.[field] === undefined) {
+        if ((remainder[field] ?? 0) > 0) unknown = true;
+        delete remainder[field];
+      }
+    }
+    if (unknown) diagnostics.unverifiedFork = (diagnostics.unverifiedFork ?? 0) + 1;
+  }
   if (anyPositive(remainder) || events.length === 0) {
     events.push({
       ...codexEvent(state, `interval:${eventId}`, time, UNKNOWN, remainder, total, last, true, gapEnd),
@@ -333,6 +351,7 @@ function agy(record: RecordObject, state: ParserState, diagnostics: Diagnostics)
 const parsers = { claude, codex, agy };
 
 export function parseLine(harness: Harness, line: string, state: ParserState, diagnostics: Diagnostics): UsageEvent[] {
+  state.checkpointKey = undefined;
   if (!line.trim()) return [];
   let decoded: unknown;
   try {

@@ -268,11 +268,14 @@ export async function preflightCoordinatorCodexConfig(
             const hook = asRecord(row);
             const expected = typeof hook.key === "string" ? expectedHooks.get(hook.key) : undefined;
             if (!expected) {
-              // Refuse enabled untrusted handlers too, so startup cannot offer to
-              // approve them interactively. Managed handlers are always enabled.
+              // Managed handlers are always enabled. Codex's startup review also
+              // includes disabled hooks whose declaration has no current approval.
+              const path = typeof hook.sourcePath === "string" ? ` in ${JSON.stringify(hook.sourcePath.slice(0, 512))}` : "";
               if (hook.enabled !== false || hook.isManaged !== false) {
-                const path = typeof hook.sourcePath === "string" ? ` in ${JSON.stringify(hook.sourcePath.slice(0, 512))}` : "";
-                throw new Error(`unexpected enabled Codex hook${path}; disable it or choose a different coordinator CLI`);
+                throw new Error(`unexpected enabled Codex hook${path}; remove it, review and disable it, or choose a different coordinator CLI`);
+              }
+              if (hook.trustStatus !== "trusted") {
+                throw new Error(`unreviewed disabled Codex hook${path} would open the startup review; remove it or choose a different coordinator CLI`);
               }
               continue;
             }

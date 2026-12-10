@@ -36,6 +36,7 @@ import { mutateAgentMeta } from "../agents";
 import { metaCanSpawnChildren } from "../agent-types";
 import { logAgent } from "../agent-lifecycle";
 import { userHome } from "../home";
+import { REPO_CODEX_LAUNCH_ID_ENV, SHARED_CODEX_LAUNCH_ENV } from "../runtime-names";
 import { buildPerRepoCoordinatorSettings } from "../coordinator";
 import { resolveAgentContext, resolveCodexHookLocation, resolveCodexPreflightLocation, type ResolvedAgentContext } from "./agent-context";
 import {
@@ -433,9 +434,9 @@ export async function hookCodexPreToolUse(
     const msg = err instanceof Error ? err.message : String(err);
     try {
       write(buildCodexDenyOutput(`codex-pre-tool-use crashed: ${msg}`));
-    } catch {
-      // If even stdout.write fails, exit 0 silently — codex still fails open,
-      // but at least we didn't propagate the throw.
+    } catch (writeError) {
+      // Let the coordinator dispatcher return Codex's blocking exit status.
+      if (process.env[REPO_CODEX_LAUNCH_ID_ENV] !== undefined || process.env[SHARED_CODEX_LAUNCH_ENV] === "1") throw writeError;
     }
   }
 }

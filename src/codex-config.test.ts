@@ -101,16 +101,19 @@ describe("Codex coordinator hook admission", () => {
     )).rejects.toThrow(error);
   });
 
-  test.each(["user", "project", "system"])("refuses an enabled %s hook and allows disabled ordinary hooks", async (source) => {
+  test.each(["user", "project", "system"])("refuses an enabled %s hook and allows reviewed disabled ordinary hooks", async (source) => {
     const { args } = buildCodexLaunchArgs({ ...repo, cli: "codex" });
-    const spawn = (enabled: boolean) => (command: string[]) => mockCoordinatorCodexConfig(command, cwd, (method, reply) => {
+    const spawn = (enabled: boolean, trustStatus = "trusted") => (command: string[]) => mockCoordinatorCodexConfig(command, cwd, (method, reply) => {
       if (method !== "hooks/list") return reply;
       const [entry] = reply.data as [{ hooks: Record<string, unknown>[] }];
-      const unrelated = { key: "other", enabled, isManaged: source === "system", source, sourcePath: "/tmp/hooks.json" };
+      const unrelated = { key: "other", enabled, trustStatus, isManaged: source === "system", source, sourcePath: "/tmp/hooks.json" };
       return { data: [{ ...entry, hooks: [...entry.hooks, unrelated] }] };
     });
     await expect(preflightCoordinatorCodexConfig(executable, cwd, args, spawn(true))).rejects.toThrow("unexpected enabled Codex hook");
-    if (source !== "system") await preflightCoordinatorCodexConfig(executable, cwd, args, spawn(false));
+    if (source !== "system") {
+      await preflightCoordinatorCodexConfig(executable, cwd, args, spawn(false));
+      await expect(preflightCoordinatorCodexConfig(executable, cwd, args, spawn(false, "untrusted"))).rejects.toThrow("unreviewed disabled Codex hook");
+    }
   });
 });
 

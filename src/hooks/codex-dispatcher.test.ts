@@ -1,6 +1,16 @@
 import { test, expect, describe } from "bun:test";
 import { runCodexDispatcher } from "./codex-dispatcher";
 
+test.each(["pre-tool-use", "user-prompt-submit"] as const)("coordinator %s exits 2 when its denial cannot be written", async (event) => {
+  const result = await runCodexDispatcher(event, "@system", {
+    deps: {
+      invokeHandler: async () => { throw new Error("policy unavailable"); },
+      write: () => { throw new Error("stdout unavailable"); },
+    },
+  });
+  expect(result).toEqual({ exitCode: 2, wrote: "" });
+});
+
 function captureWrite(): { writes: string[]; write: (chunk: string) => boolean } {
   const writes: string[] = [];
   return { writes, write: (chunk: string) => { writes.push(chunk); return true; } };

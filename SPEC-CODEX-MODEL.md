@@ -124,36 +124,45 @@ has its own shared-checkout launch for Codex and LM Studio.
 generated handlers in the session-flags layer. Each launch enables and trusts
 the exact declaration under its synthetic `/<session-flags>/config.toml`
 handler key. Codex applies user and session-flags state per handler, with the
-session-flags values taking precedence. Hook discovery loads declarations from
+session-flags values taking precedence.[^1] Hook discovery loads declarations from
 each eligible layer independently, including trusted project `.codex` files,
 the user config and `hooks.json`, managed sources, and enabled plugins. Global
 trust bypass admits unrelated enabled handlers and still respects saved
 `enabled=false`. Managed-only requirements exclude session-flags hooks, and
-managed or built-in handlers ignore ordinary per-hook enablement. [Tagged hook state](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/config_rules.rs) and [tagged discovery and hashing](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/engine/discovery.rs).
+managed or built-in handlers ignore ordinary per-hook enablement.[^2]
 
 Coordinators disable plugin discovery and the inherited `notify` command in
 their session flags, scope project trust to their working directory, and run
-with `--no-daemon` so resume uses this launch's configuration. A bounded local
+with `--no-daemon` so resume uses this launch's configuration.[^3] A bounded local
 app-server probe reads requirements, effective configuration and `hooks/list`
 before launch. It starts no thread or turn. Admission requires the exact
 synchronous generated `PreToolUse` and the other three generated hooks. It
-refuses unexpected enabled hooks, incompatible managed requirements, and
-incomplete inventories. The app-server filters out built-in plugin handlers
-from the inventory, so plugin discovery must be disabled. Both processes use
+refuses unexpected enabled hooks, disabled hooks that would trigger Codex's
+startup trust review, incompatible managed requirements, and incomplete
+inventories.[^4] The app-server filters out built-in plugin handlers
+from the inventory, so plugin discovery must be disabled.[^5] Both processes use
 the same `HOME` and `CODEX_HOME`; no trust settings are written to the user's
 configuration. Explicit `codex:` launches select the built-in OpenAI provider
-and official auth-dependent endpoint on start and resume. LM Studio keeps its
+and official auth-dependent endpoint on start and resume.[^6][^7] LM Studio keeps its
 loopback provider. The coordinator still uses the environment's network proxy
-policy. [Tagged hook inventory RPC](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/app-server/src/request_processors/catalog_processor.rs) and [tagged provider selection](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/core/src/config/mod.rs).
+policy.
 
 Admission checks the configuration available at launch. Codex independently
 loads configuration for the interactive session, so changes to local or
 managed inputs can occur between those loads. The shell guard converts a
 dispatcher failure that returns to the shell into a blocking exit code.
 Codex can still proceed if its own hook runner times out or cannot execute the
-hook. A fail-closed runtime guarantee requires an authorization check at
+hook.[^8] A fail-closed runtime guarantee requires an authorization check at
 Codex's tool dispatch boundary, before shell, native, or MCP tool side effects.
-[Tagged PreToolUse failure behavior](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/events/pre_tool_use.rs).
+
+[^1]: [Codex 0.165.0, `hook_states_from_stack`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/config_rules.rs)
+[^2]: [Codex 0.165.0, `discover_handlers` and `hook_enabled`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/engine/discovery.rs)
+[^3]: [Codex 0.165.0, CLI app-server target selection](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/cli/src/main.rs)
+[^4]: [Codex 0.165.0, `review_is_needed` and its disabled-hook test](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/tui/src/startup_hooks_review.rs)
+[^5]: [Codex 0.165.0, `hooks_list_response` and `hooks_to_info`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/app-server/src/request_processors/catalog_processor.rs)
+[^6]: [Codex 0.165.0, configuration and model provider selection](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/core/src/config/mod.rs)
+[^7]: [Codex 0.165.0, `ModelProviderInfo::to_api_provider` official URL defaults](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/model-provider-info/src/lib.rs)
+[^8]: [Codex 0.165.0, PreToolUse `parse_completed`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/events/pre_tool_use.rs)
 
 **Current instructions addendum (2026-09-23, revised 2026-09-24):** itsybitsy
 no longer writes a per-agent `<worktree>/AGENTS.md` and no longer copies any

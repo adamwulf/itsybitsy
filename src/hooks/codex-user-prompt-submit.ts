@@ -81,7 +81,9 @@ export async function hookCodexUserPromptSubmit(
   } catch {
     try {
       write(sharedLaunch ? blocked(UNVERIFIED) : NOOP);
-    } catch { /* even stdout failed — exit 0 silently */ }
+    } catch (writeError) {
+      if (sharedLaunch) throw writeError;
+    }
   }
 }
 

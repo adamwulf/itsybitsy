@@ -44,6 +44,7 @@ import { matchAgentById } from "./index";
 import { readWatchdogRuntime, setWatchdogLaunch } from "./watchdog-ownership";
 import { spawnCtx as tmuxPollerSpawnCtx } from "./tmux-poller";
 import { tmuxSessionName } from "./runtime-names";
+import { readProcessCwdCtx } from "./state-command";
 import { saveRegistry } from "./registry";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
 import { lmStudioSpawnCtx } from "./lmstudio";
@@ -3872,6 +3873,12 @@ describe("resumeAgent (native)", () => {
     lifecycleSpawnCtx.reset();
     resetNukeResumeSpawnRunner();
     setWatchdogOwnerProbeForTesting();
+    tmuxPollerSpawnCtx.reset();
+    readProcessCwdCtx.reset();
+    isPidAliveCtx.reset();
+    isPidIdentityCurrentCtx.reset();
+    processStartEpochSecondsCtx.reset();
+    killPidCtx.reset();
     resetSendSpawnRunner();
     const { resetCoordinatorHome } = await import("./coordinator");
     resetCoordinatorHome();
@@ -4401,12 +4408,13 @@ describe("resumeAgent (native)", () => {
     expect((await Bun.file(join(agentDir, "meta.json")).json()).watchdog_pid).toBeUndefined();
   });
 
-  test.each(["dead", "live", "foreign"])("brokered resume only removes a bound dead tmux session (%s)", async kind => {
+  test.each(["dead", "live", "foreign", "gone-before-recheck", "gone-before-kill", "unknown-after-kill"])(
+    "brokered resume accepts a bound dead or affirmatively missing tmux session (%s)", async kind => {
     const id = "agent-husk";
     const agentDir = join(tempDir, ".itsybitsy", "agents", id);
     const expectedSession = tmuxSessionName(await getRepoId(tempDir), id);
     const tmuxSession = kind === "foreign" ? "tmux-foreign" : expectedSession;
-    const meta = { tmux_session: tmuxSession, session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890" };
+    const meta = { tmux_session: tmuxSession, session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890", worktree: true, claude_pid: "" };
     await mkdir(join(agentDir, "repo"), { recursive: true });
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
     const agent = makeAgent(id, tempDir, "stopped", meta);
@@ -4414,24 +4422,102 @@ describe("resumeAgent (native)", () => {
 
     const runner = makeDefaultResumeRunner(spawnCalls);
     let huskPresent = true;
+    const vanished = kind.startsWith("gone-");
     const probes: string[][] = [];
     setNukeResumeSpawnRunner((cmd) => {
       if (huskPresent && cmd[0] === "tmux" && cmd[1] === "has-session") return makeSpawnResult(0);
-      if (cmd[0] === "tmux" && cmd[1] === "kill-session") huskPresent = false;
+      if (cmd[0] === "tmux" && cmd[1] === "kill-session") {
+        if (kind !== "unknown-after-kill") huskPresent = false;
+        if (kind === "gone-before-kill" || kind === "unknown-after-kill") return makeSpawnResult(1, "", "kill failed");
+      }
       return runner(cmd);
     });
     tmuxPollerSpawnCtx.set((cmd) => {
       probes.push(cmd);
-      return makeSpawnResult(0, kind === "dead" ? "1\n1\n" : "1\n0\n");
+      if (cmd[1] === "has-session") {
+        return makeSpawnResult(1, "", vanished ? `can't find session: ${expectedSession}` : "permission denied");
+      }
+      if (kind === "gone-before-recheck" && probes.length === 2) {
+        huskPresent = false;
+        return makeSpawnResult(1, "", `can't find session: ${expectedSession}`);
+      }
+      return makeSpawnResult(0, kind === "live" ? "1\n0\n" : "1\n1\n");
     });
-    try {
-      const result = await resumeAgent(agent, { cleanupDeadPane: true });
-      expect(result.ok).toBe(kind === "dead");
-      expect(huskPresent).toBe(kind !== "dead");
-      expect(probes).toHaveLength(kind === "dead" ? 2 : kind === "live" ? 1 : 0);
-      for (const cmd of probes) expect(cmd).toEqual(["tmux", "list-panes", "-s", "-t", `=${expectedSession}:`, "-F", "#{pane_dead}"]);
-    } finally {
-      tmuxPollerSpawnCtx.reset();
+    const canResume = kind === "dead" || vanished;
+    const result = await resumeAgent(agent, { brokered: true });
+    expect(result.ok, result.stderr).toBe(canResume);
+    expect(huskPresent).toBe(!canResume);
+    expect(probes).toHaveLength(kind === "foreign" ? 0 : kind === "live" ? 1 : kind === "dead" ? 2 : 3);
+    for (const cmd of probes) {
+      expect(cmd).toEqual(cmd[1] === "has-session"
+        ? ["tmux", "has-session", "-t", `=${expectedSession}:`]
+        : ["tmux", "list-panes", "-s", "-t", `=${expectedSession}:`, "-F", "#{pane_dead}"]);
+    }
+  });
+
+  test.each(["attributed-cli", "attributed-proxy", "foreign-cli", "foreign-proxy"])("brokered resume verifies surviving processes (%s)", async kind => {
+    const id = "agent-detached";
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    const workdir = join(agentDir, "repo");
+    const tmuxSession = tmuxSessionName(await getRepoId(tempDir), id);
+    const sessionId = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+    const cliPid = 44556;
+    const proxyPid = 44557;
+    const isProxy = kind.endsWith("-proxy");
+    const attributed = kind.startsWith("attributed-");
+    const gitDir = join(tempDir, ".git", "worktrees", id);
+    const meta = {
+      tmux_session: tmuxSession, session_id: sessionId, worktree: true, claude_pid: "",
+      ...(!isProxy && { claude_pid: String(cliPid), claude_pid_epoch: 123 }),
+      ...(isProxy && { sandbox_proxy_pid: proxyPid, sandbox_proxy_port: 41023 }),
+    };
+    await mkdir(workdir, { recursive: true });
+    await mkdir(gitDir, { recursive: true });
+    await Bun.write(join(workdir, ".git"), `gitdir: ${gitDir}\n`);
+    await Bun.write(join(gitDir, "gitdir"), `${join(workdir, ".git")}\n`);
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
+    const agent = makeAgent(id, tempDir, "stopped", meta);
+    await armAgent(agent);
+
+    const candidate = isProxy ? proxyPid : cliPid;
+    const alive = new Set([candidate]);
+    const signals: number[] = [];
+    isPidAliveCtx.set((pid) => alive.has(pid));
+    isPidIdentityCurrentCtx.set((pid, epoch) => alive.has(pid) && epoch === 123);
+    processStartEpochSecondsCtx.set((pid) => alive.has(pid) ? 123 : null);
+    readProcessCwdCtx.set(async () => workdir);
+    killPidCtx.set((pid) => { signals.push(pid); alive.delete(pid); return true; });
+    const runner = makeDefaultResumeRunner(spawnCalls);
+    let huskPresent = true;
+    setNukeResumeSpawnRunner((cmd) => {
+      if (cmd[0] === "/bin/ps") {
+        if (!attributed) return makeSpawnResult(0, "unrelated process");
+        if (!isProxy) return makeSpawnResult(0, `claude --resume ${sessionId}`);
+        return makeSpawnResult(0, [
+          "ib sandbox-proxy --port 41023",
+          `--domains ${join(agentDir, "sandbox-domains.txt")}`,
+          `--log ${join(agentDir, "sandbox-proxy.log")}`,
+          `--agent-log ${join(agentDir, "agent.log")}`,
+          `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`,
+          `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
+        ].join(" "));
+      }
+      if (huskPresent && cmd[0] === "tmux" && cmd[1] === "has-session") return makeSpawnResult(0);
+      if (cmd[0] === "tmux" && cmd[1] === "kill-session") huskPresent = false;
+      return runner(cmd);
+    });
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, "1\n"));
+
+    const result = await resumeAgent(agent, { brokered: true });
+    if (attributed) {
+      expect(result.ok, result.stderr).toBe(true);
+      expect(signals).toEqual([candidate]);
+      expect(huskPresent).toBe(false);
+    } else {
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain(`live ${isProxy ? "proxy" : "CLI"} pid ${candidate}`);
+      expect(signals).toEqual([]);
+      expect(huskPresent).toBe(true);
     }
   });
 
@@ -4614,6 +4700,60 @@ describe("resumeAgent (native)", () => {
       expect(await Bun.file(join(coordDir, "meta.json")).json()).toMatchObject({ ...meta, state: "stopped" });
       expect(spawnCalls).toContainEqual(["tmux", "kill-session", "-t", `=${meta.tmux_session}:`]);
       expect(spawnCalls.some((cmd) => cmd[0] === "tmux" && cmd[1] === "new-session")).toBe(false);
+    });
+
+    test("refuses a second reset before preflight when replacement metadata is already visible", async () => {
+      const id = basename(coordTempDir);
+      const coordDir = join(coordTempDir, ".itsybitsy", "agents", id);
+      const meta = {
+        tmux_session: `tmux-${id}`, session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        agentType: "repo-coordinator",
+      };
+      await mkdir(coordDir, { recursive: true });
+      await Bun.write(join(coordDir, "meta.json"), JSON.stringify({ id, ...meta }));
+      let sessionCreated = false;
+      setNewAgentSpawnRunner((cmd) => {
+        spawnCalls.push(cmd);
+        const preflight = sandboxPreflightAnswer(cmd);
+        if (preflight) return preflight;
+        if (cmd.includes("--git-common-dir") && cmd.includes("--show-toplevel")) {
+          return makeSpawnResult(0, `.git\n.git\n${coordTempDir}`);
+        }
+        if (cmd.includes("--git-common-dir") || cmd.includes("--git-dir")) return makeSpawnResult(0, ".git");
+        if (cmd.includes("--show-toplevel")) return makeSpawnResult(0, coordTempDir);
+        if (cmd[0] === "tmux" && cmd[1] === "new-session") sessionCreated = true;
+        if (cmd[0] === "tmux" && cmd[1] === "has-session") return makeSpawnResult(sessionCreated ? 0 : 1);
+        if (cmd[0] === "tmux" && cmd[1] === "capture-pane") return makeSpawnResult(0, "Claude Code v1.0");
+        return makeSpawnResult(0);
+      });
+      const replacementVisible = Promise.withResolvers<void>();
+      const publishReady = Promise.withResolvers<void>();
+      setWatchdogOwnerProbeForTesting(async (dir) => {
+        const launchId = (await readWatchdogRuntime(dir))?.launchId;
+        if (!launchId) return null;
+        replacementVisible.resolve();
+        await publishReady.promise;
+        return watchdogOwner(launchId);
+      });
+
+      const first = armAndResume(makeAgent(id, coordTempDir, "running", meta));
+      try {
+        await Promise.race([
+          replacementVisible.promise,
+          first.then(result => { throw new Error(result.stderr || "Reset finished before publishing replacement metadata"); }),
+        ]);
+        const replacementMeta = await Bun.file(join(coordDir, "meta.json")).json();
+        expect(replacementMeta.session_id).not.toBe(meta.session_id);
+        const callsBefore = spawnCalls.length;
+        const second = await resumeAgent(makeAgent(id, coordTempDir, "creating", replacementMeta));
+        expect(second.ok).toBe(false);
+        expect(second.stderr).toContain("handoff");
+        expect(spawnCalls).toHaveLength(callsBefore);
+      } finally {
+        publishReady.resolve();
+        expect((await first).ok).toBe(true);
+      }
+      expect(spawnCalls.filter((cmd) => cmd[0] === "tmux" && cmd[1] === "new-session")).toHaveLength(1);
     });
 
     test("on coordinator: nukes the original agent dir and does NOT generate resume.sh", async () => {
@@ -18536,14 +18676,25 @@ describe("respawnSelf (native)", () => {
     await setWatchdogLaunch(agentDir, owner.launchId);
     setWatchdogOwnerProbeForTesting(async () => owner, 0);
     processStartEpochSecondsCtx.set(() => owner.startedAt + 1);
+    setKillPauseSpawnRunner((cmd) => {
+      spawnCalls.push(cmd);
+      return makeSpawnResult(1, "", "session already gone");
+    });
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult(1, "", "can't find session: tmux-agent-blocked"));
     const signals: string[] = [];
     killPidCtx.set((_pid, signal) => { signals.push(String(signal)); return true; });
 
     const { respawnSelf } = await import("./ib-commands");
-    const result = await respawnSelf(makeAgent(id, tempDir, "running", meta));
+    let result;
+    try {
+      result = await respawnSelf(makeAgent(id, tempDir, "running", meta));
+    } finally {
+      tmuxPollerSpawnCtx.reset();
+    }
 
     expect(result.ok).toBe(false);
     expect(result.stderr).toContain("is still draining after the shutdown deadline");
+    expect(result.stderr).not.toContain("Could not stop tmux session");
     expect((await readWatchdogRuntime(agentDir))?.launchId).toBeNull();
     expect(signals).toEqual([]);
     expect(spawnCalls).toEqual([["tmux", "kill-session", "-t", "=tmux-agent-blocked:"]]);

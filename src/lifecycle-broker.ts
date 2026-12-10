@@ -487,7 +487,7 @@ export async function handleLifecycleRequest(
     const denied = await authorize(agent);
     if (denied) return brokerFail(denied);
 
-    if (op === "resume") return await (seams.resume ?? resumeAgent)(agent, { cleanupDeadPane: true });
+    if (op === "resume") return await (seams.resume ?? resumeAgent)(agent, { brokered: true });
     if (op === "merge") {
       // The merge is aimed at the requester's own worktree. The directory is
       // fixed by the agent's id — not by the request, and not by

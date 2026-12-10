@@ -101,11 +101,10 @@
  */
 
 import { InjectionContext } from "../types";
-import { isCodexBackedCli, type AgentCli } from "../agent-cli";
+import type { AgentCli } from "../agent-cli";
 import { parseCodexContextRemaining } from "../autoprompt-pane";
-import { IB_COORDINATOR_SESSION, isCoordinatorRestartCommand } from "../coordinator";
+import { isCoordinatorRestartCommand, systemCoordinatorDeliveryTarget } from "../coordinator";
 import { readClaudeUsage } from "../claude-rate-limits";
-import { captureTmuxOutput } from "../tmux-poller";
 import { TelegramClient, abortableSleep, classifyError, TELEGRAM_GETFILE_LIMIT_BYTES } from "./telegram-client";
 import type { PollOutcome } from "./telegram-client";
 import { backoffDelayMs, type BackoffOptions } from "./backoff";
@@ -139,7 +138,7 @@ import { storeInboundFile } from "./inbound-store";
  *  coordinator verbatim, without a `<channel>` wrapper. */
 export type SendToCoordinatorFn = (
   message: string,
-  opts?: { fromAgent?: string; cwd?: string; raw?: boolean },
+  opts?: { fromAgent?: string; cwd?: string; raw?: boolean; systemCommandTarget?: string },
 ) => Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }>;
 
 const defaultSendToCoordinator: SendToCoordinatorFn = async (msg, opts) => {
@@ -148,6 +147,16 @@ const defaultSendToCoordinator: SendToCoordinatorFn = async (msg, opts) => {
 };
 
 export const sendCtx = new InjectionContext<SendToCoordinatorFn>(defaultSendToCoordinator);
+
+type CoordinatorCommandContext = { cli: "claude" } |
+  { cli: "codex" | "lmstudio"; output: string; launchId: string };
+
+async function liveCoordinatorCommandContext(): Promise<CoordinatorCommandContext | null> {
+  const target = await systemCoordinatorDeliveryTarget();
+  if (target === "claude") return { cli: "claude" };
+  if (!target) return null;
+  return { cli: target.model.startsWith("lmstudio:") ? "lmstudio" : "codex", output: target.output, launchId: target.launchId };
+}
 
 /** Read the same local statusline records as ib watch, without an API call. */
 export const claudeUsageCtx = new InjectionContext<typeof readClaudeUsage>(readClaudeUsage);
@@ -321,6 +330,7 @@ export interface DispatcherOptions {
   pollTimeoutSec?: number;
   /** Look up the current session because it can be replaced while polling. */
   getCoordinatorCli?: () => Promise<AgentCli>;
+  getCoordinatorCommandContext?: () => Promise<CoordinatorCommandContext | null>;
 }
 
 /** A downloadable attachment extracted from a TelegramMessage. The dispatcher
@@ -416,7 +426,8 @@ export class TelegramDispatcher {
   private readonly allowedChatIds: Set<string>;
   private readonly allowedUserIds: Set<string>;
   private readonly chatId: string;
-  private readonly getCoordinatorCli: () => Promise<AgentCli>;
+  private readonly getCoordinatorCli: () => Promise<AgentCli | undefined>;
+  private readonly getCoordinatorCommandContext: () => Promise<CoordinatorCommandContext | null>;
 
   /** Per-coordinator-session mutex. Each entry is a Promise chain — to
    *  acquire, append your work to the chain; subsequent acquirers append
@@ -475,7 +486,8 @@ export class TelegramDispatcher {
     this.allowedChatIds = new Set(opts.allowedChatIds.map(String));
     this.allowedUserIds = new Set(opts.allowedUserIds.map(String));
     this.chatId = String(opts.chatId);
-    this.getCoordinatorCli = opts.getCoordinatorCli ?? (async () => "claude");
+    this.getCoordinatorCommandContext = opts.getCoordinatorCommandContext ?? liveCoordinatorCommandContext;
+    this.getCoordinatorCli = opts.getCoordinatorCli ?? (async () => (await this.getCoordinatorCommandContext())?.cli);
     if (opts.initialOffset !== undefined) {
       this.nextOffset = opts.initialOffset;
     }
@@ -985,8 +997,8 @@ export class TelegramDispatcher {
     // coordinator (Claude treats it as a normal prompt too often). Acks
     // fire on Telegram only after the new session is ready.
     const restart = isCoordinatorRestartCommand(commandName);
-    const codexBacked = !restart && isCodexBackedCli(await this.getCoordinatorCli());
-    const clear = codexBacked && commandName === "/clear";
+    const context = restart ? null : await this.getCoordinatorCommandContext();
+    const clear = context && context.cli !== "claude" && commandName === "/clear";
     if (restart || clear) {
       try {
         const ready = await restartCoordinatorCtx.fn();
@@ -1006,26 +1018,30 @@ export class TelegramDispatcher {
       }
       return;
     }
+    if (!context) {
+      await this.replyOnTelegram("The coordinator is starting or unavailable. Try again when it is ready.");
+      return;
+    }
 
-    if (codexBacked && commandName === "/context") {
-      const pane = await captureTmuxOutput(IB_COORDINATOR_SESSION, 0);
-      const remaining = pane === null ? null : parseCodexContextRemaining(pane);
+    if (context.cli !== "claude" && commandName === "/context") {
+      const remaining = parseCodexContextRemaining(context.output);
       await this.replyOnTelegram(remaining === null
         ? "The coordinator's context reading is unavailable."
         : `Coordinator context remaining: ${remaining}%.`);
       return;
     }
 
-    if (codexBacked && commandName === "/compact" && trimmed !== commandName) {
+    if (context.cli !== "claude" && commandName === "/compact" && trimmed !== commandName) {
       await this.replyOnTelegram("Use /compact on its own with this coordinator.");
       return;
     }
 
-    const sendResult = await sendCtx.fn(trimmed, { fromAgent: TELEGRAM_SENTINEL, raw: true });
+    const sendOptions = { fromAgent: TELEGRAM_SENTINEL, raw: true, systemCommandTarget: context.cli === "claude" ? "claude" : context.launchId };
+    const sendResult = await sendCtx.fn(trimmed, sendOptions);
     let delivered = sendResult.ok;
     if (!sendResult.ok) {
       await sleepCtx.fn(COORDINATOR_OFFLINE_RETRY_MS);
-      const retry = await sendCtx.fn(trimmed, { fromAgent: TELEGRAM_SENTINEL, raw: true });
+      const retry = await sendCtx.fn(trimmed, sendOptions);
       delivered = retry.ok;
       if (!delivered) {
         this.awaitingCoordinatorStart.add(chatId);
@@ -1036,17 +1052,16 @@ export class TelegramDispatcher {
       }
     }
 
-    if (codexBacked && commandName === "/compact") {
-      await this.replyOnTelegram("Coordinator compaction requested.");
+    if (context.cli !== "claude" && commandName === "/compact") {
+      await this.replyOnTelegram("Compaction queued for the current coordinator session.");
       return;
     }
 
     // Per-command follow-up:
     //   /context → ask coordinator to summarize context usage
     //   /compact → ask coordinator to surface post-compaction status
-    //   /clear   → no coordinator follow-up (context reset, not a user
-    //              question), but reply to the user on Telegram confirming
-    //              the clear landed. The reply is fire-and-forget via
+    //   /clear   → no coordinator follow-up, with a Telegram reply confirming
+    //              that the command was queued. The reply is sent via
     //              `replyOnTelegram` — errors are logged, never thrown.
     let followupBody: string | null = null;
     if (commandName === "/context") {
@@ -1054,7 +1069,7 @@ export class TelegramDispatcher {
     } else if (commandName === "/compact") {
       followupBody = COMPACT_FOLLOWUP_BODY;
     } else if (commandName === "/clear") {
-      await this.replyOnTelegram("Coordinator context is cleared.");
+      await this.replyOnTelegram("Context clear queued for the current coordinator session.");
     }
 
     if (followupBody !== null) {
@@ -1069,11 +1084,11 @@ export class TelegramDispatcher {
         attachmentType: null,
       };
       const wrapped = wrapChannelReminder(chatId, [note]);
-      // No retry on the follow-up: the raw command already landed, so a
+      // No retry on the follow-up: the raw command was already queued, so a
       // transient failure here just means the coordinator missed a hint —
       // it does NOT block the user. Log and move on.
       try {
-        const followup = await sendCtx.fn(wrapped, { fromAgent: TELEGRAM_SENTINEL, raw: true });
+        const followup = await sendCtx.fn(wrapped, sendOptions);
         if (!followup.ok) {
           logCtx.fn(
             `Telegram dispatcher: ${commandName} follow-up failed: ${followup.stderr || "send returned ok=false"}`,

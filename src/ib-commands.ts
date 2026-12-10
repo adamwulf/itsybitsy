@@ -4837,6 +4837,11 @@ export async function drainOutbox(
           if (opts?.inlineNotice) return inlineResult ?? { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator is not ready for the watchdog notice" };
           return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
         }
+        const commandTarget = systemTarget === "claude" ? "claude" : systemTarget?.launchId;
+        if (queued.systemCommandTarget !== undefined && queued.systemCommandTarget !== commandTarget) {
+          await rewriteOutboxRemoving(dir, new Set([queued.id]));
+          continue;
+        }
 
         // Keep an accepted notice durable if the child or its manager hit
         // quota while queued. Later ordinary messages can still proceed.
@@ -5024,6 +5029,7 @@ export async function sendMessage(
     queueGuard?: import("./outbox").LocalQueueGuard;
     watchdogNotice?: WatchdogNotice;
     autoprompt?: AutopromptNotice;
+    systemCommandTarget?: string;
     team?: string;
     noPassthrough?: boolean;
     /**
@@ -5149,6 +5155,7 @@ export async function sendMessage(
       message: outgoing, fromAgent: fromId, peerSender: opts?.peerSend?.senderKind, raw, team: opts?.team, noPassthrough,
       watchdogNotice: opts?.watchdogNotice,
       autoprompt: opts?.autoprompt,
+      systemCommandTarget: opts?.systemCommandTarget,
     }, reservedKey, opts?.peerSend?.signal ?? opts?.queueGuard?.signal, opts?.queueGuard);
     if (inlineLock) {
       return await drainOutbox(agent, queueDir, {

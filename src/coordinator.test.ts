@@ -337,6 +337,10 @@ describe("sanitizeTmuxInput", () => {
     expect(sanitizeTmuxInput("line1\nline2\r")).toBe("line1line2");
   });
 
+  test("bracketed paste preserves line feeds and drops terminal controls", () => {
+    expect(sanitizeTmuxInput("one\r\ntwo🌲\x1b\u009b\x07\nthree", { multiline: true })).toBe("one\ntwo🌲\nthree");
+  });
+
   test("strips tab (0x09)", () => {
     expect(sanitizeTmuxInput("col1\tcol2")).toBe("col1col2");
   });
@@ -2347,6 +2351,8 @@ describe("system Codex coordinator lifecycle", () => {
     await select("lmstudio:local/model");
     await ensureSystemCoordinator();
     const originalSessionId = await getActiveSystemCoordinatorSessionId();
+    const originalLaunch = await getVerifiedSystemCodexLaunch();
+    expect(originalLaunch).not.toBeNull();
     output = readyPane.replace("›", "Working (5s • esc to interrupt)\n\n›");
     sendCtx.set(sendToSystemCoordinator);
     setSystemCoordinatorHasSessionFn(async () => hasSession);
@@ -2358,11 +2364,16 @@ describe("system Codex coordinator lifecycle", () => {
       expect(queued[0]?.message).toContain(message);
       expect(queued[0]?.message).toContain('<channel source="telegram"');
       expect(queued[0]?.raw).toBe(true);
+      const compact = await sendToSystemCoordinator("/compact", {
+        fromAgent: "@telegram", raw: true, systemCommandTarget: originalLaunch!.launchId,
+      });
+      expect(compact.ok).toBe(true);
+      expect(await readOutbox(home)).toHaveLength(2);
 
       output = readyPane;
       expect(await restartSystemCoordinatorFresh()).toBe(true);
       expect(await getActiveSystemCoordinatorSessionId()).not.toBe(originalSessionId);
-      expect(await readOutbox(home)).toEqual(queued);
+      expect((await readOutbox(home))[0]).toEqual(queued[0]);
       const writes: string[] = [];
       inputAction = cmd => {
         const pasteBuffer = /paste-buffer -d -p -r -b (\S+)/.exec(cmd.at(-1)!)?.[1];

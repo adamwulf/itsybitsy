@@ -336,21 +336,7 @@ export async function buildSystemCoordinatorSettings(): Promise<{
   return { permissions };
 }
 
-/**
- * Strip control characters that could inject tmux key sequences.
- * Removes all chars with code points < 0x20 (C0 controls) and 0x7F (DEL).
- * This prevents Ctrl-C/D/Escape injection via tmux send-keys -l.
- */
-export function sanitizeTmuxInput(text: string): string {
-  let result = "";
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code >= 0x20 && code !== 0x7f) {
-      result += text[i];
-    }
-  }
-  return result;
-}
+export { sanitizeTmuxInput } from "./validation";
 
 /** Check if the ib-coordinator tmux session exists. */
 async function tmuxSessionExists(): Promise<boolean> {

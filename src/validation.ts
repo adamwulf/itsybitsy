@@ -159,3 +159,9 @@ export function isValidShellPath(value: string): boolean {
 export function shellQuote(value: string): string {
   return "'" + value.replace(/'/g, "'\\''") + "'";
 }
+
+/** Strip terminal controls before injecting input. Bracketed pastes may keep line feeds. */
+export function sanitizeTmuxInput(text: string, options?: { multiline?: boolean }): string {
+  if (options?.multiline) return text.replace(/\r\n/g, "\n").replace(/[\x00-\x09\x0B-\x1F\x7F-\x9F]/g, "");
+  return text.replace(/[\x00-\x1F\x7F-\x9F]/g, "");
+}

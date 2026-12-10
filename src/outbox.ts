@@ -35,7 +35,7 @@ import { rename, unlink, stat, lstat, readFile, writeFile, open, type FileHandle
 import type { RepoEntry } from "./registry";
 import { isPidAliveSinceUncached, selfProcessStartEpochSeconds, type AgentMeta } from "./agents";
 import { getCoordinatorHome } from "./coordinator";
-import { isValidAgentId } from "./validation";
+import { isValidAgentId, isValidSessionId } from "./validation";
 
 /** Filename for the per-agent message queue. */
 export const OUTBOX_FILENAME = "outbox.jsonl";
@@ -129,6 +129,8 @@ export interface OutboxMessage {
   watchdogNotice?: WatchdogNotice;
   /** Delivery-time metadata for context-threshold autoprompts so stale prompts are discarded if the agent finished, compacted, or cleared. */
   autoprompt?: AutopromptNotice;
+  /** Claude or the authenticated Codex launch that owns a Telegram slash command. */
+  systemCommandTarget?: string;
   /** Qualified peer labels can start with @, too. Retain their wire kind for the drainer. */
   peerSender?: "agent" | "system";
   /** Mirrors the historical `opts.raw` — suppresses the `[sent by ...]` prefix. */
@@ -228,6 +230,7 @@ export async function enqueueOutbox(
         JSON.stringify(m.autoprompt?.thresholds ?? null) === JSON.stringify(msg.autoprompt?.thresholds ?? null) &&
         m.autoprompt?.template === msg.autoprompt?.template &&
         (m.autoprompt?.isSystemCoordinator === true) === (msg.autoprompt?.isSystemCoordinator === true) &&
+        m.systemCommandTarget === msg.systemCommandTarget &&
         m.message === msg.message &&
         m.raw === msg.raw &&
         m.team === msg.team &&
@@ -242,6 +245,7 @@ export async function enqueueOutbox(
       peerSender: msg.peerSender,
       watchdogNotice: msg.watchdogNotice,
       autoprompt: msg.autoprompt,
+      ...(msg.systemCommandTarget !== undefined && { systemCommandTarget: msg.systemCommandTarget }),
       raw: msg.raw,
       enqueuedAtMs: msg.enqueuedAtMs ?? Date.now(),
       team: msg.team,
@@ -289,7 +293,9 @@ function parseQueue(content: string) {
         typeof obj.id === "string" &&
         typeof obj.message === "string" &&
         typeof obj.fromAgent === "string" &&
-        typeof obj.raw === "boolean"
+        typeof obj.raw === "boolean" &&
+        (obj.systemCommandTarget === undefined || obj.systemCommandTarget === "claude" ||
+          (typeof obj.systemCommandTarget === "string" && isValidSessionId(obj.systemCommandTarget)))
       ) {
         out.push({
           id: obj.id,
@@ -315,6 +321,7 @@ function parseQueue(content: string) {
             }
             : undefined,
           peerSender: obj.peerSender === "system" || obj.peerSender === "agent" ? obj.peerSender : undefined,
+          ...(obj.systemCommandTarget !== undefined && { systemCommandTarget: obj.systemCommandTarget }),
           raw: obj.raw,
           enqueuedAtMs: typeof obj.enqueuedAtMs === "number" ? obj.enqueuedAtMs : 0,
           team: typeof obj.team === "string" ? obj.team : undefined,

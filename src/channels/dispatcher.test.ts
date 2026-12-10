@@ -58,8 +58,6 @@ import {
 } from "./message-cache";
 import type { FetchLike } from "../types";
 import type { TelegramUpdate, TelegramMessage } from "./types";
-import { makeSpawnResult } from "../test-utils";
-import { spawnCtx as tmuxSpawnCtx } from "../tmux-poller";
 
 // Raise the per-test timeout above MIN_WAIT_BOUND_MS (see the `waitFor` helper
 // at the bottom of this file). bun's 5s default would otherwise kill a test
@@ -131,7 +129,7 @@ function makeMockFetch(): MockFetch {
  *  unless `nextOk` is set to false. */
 interface SendSpy {
   fn: SendToCoordinatorFn;
-  calls: Array<{ message: string; opts?: { fromAgent?: string; cwd?: string; raw?: boolean } }>;
+  calls: Array<{ message: string; opts: Parameters<typeof sendCtx.fn>[1] }>;
   setNext: (ok: boolean) => void;
   setQueue: (results: boolean[]) => void;
 }
@@ -1135,6 +1133,7 @@ describe("TelegramDispatcher", () => {
       allowedChatIds: ["100"],
       allowedUserIds: [],
       chatId: "100",
+      getCoordinatorCommandContext: async () => ({ cli: "claude" }),
       ...opts,
     });
   }
@@ -1238,27 +1237,32 @@ describe("TelegramDispatcher", () => {
     });
 
     test.each(["codex", "lmstudio"] as const)("uses the active %s session for Telegram slash commands", async cli => {
-      const d = makeDispatcher({ getCoordinatorCli: async () => cli });
+      const launchId = crypto.randomUUID();
+      const d = makeDispatcher({ getCoordinatorCommandContext: async () => ({ cli, launchId, output: "›\n\nmodel high · Context 48% left\n" }) });
       let resets = 0;
       restartCoordinatorCtx.set(async () => { resets++; return true; });
-      tmuxSpawnCtx.set(() => makeSpawnResult(0, "›\n\nmodel high · Context 48% left\n"));
-      try {
-        const commands = ["/context", "/clear", "/compact", "/compact focus on hooks"];
-        for (const [i, text] of commands.entries()) {
-          mock.enqueueResponse({ ok: true, result: { message_id: 99 + i } });
-          await (d as any).processBatch([update(i + 1, { chat: { id: 100 }, text })]);
-        }
-        expect(resets).toBe(1);
-        expect(send.calls).toEqual([{ message: "/compact", opts: { fromAgent: TELEGRAM_SENTINEL, raw: true } }]);
-        expect(replies()).toEqual([
-          "Coordinator context remaining: 48%.",
-          "Coordinator context cleared. A fresh session is ready.",
-          "Coordinator compaction requested.",
-          "Use /compact on its own with this coordinator.",
-        ]);
-      } finally {
-        tmuxSpawnCtx.reset();
+      const commands = ["/context", "/clear", "/compact", "/compact focus on hooks"];
+      for (const [i, text] of commands.entries()) {
+        mock.enqueueResponse({ ok: true, result: { message_id: 99 + i } });
+        await (d as any).processBatch([update(i + 1, { chat: { id: 100 }, text })]);
       }
+      expect(resets).toBe(1);
+      expect(send.calls).toEqual([{ message: "/compact", opts: { fromAgent: TELEGRAM_SENTINEL, raw: true, systemCommandTarget: launchId } }]);
+      expect(replies()).toEqual([
+        "Coordinator context remaining: 48%.",
+        "Coordinator context cleared. A fresh session is ready.",
+        "Compaction queued for the current coordinator session.",
+        "Use /compact on its own with this coordinator.",
+      ]);
+    });
+
+    test("does not guess a backend for slash commands during coordinator startup", async () => {
+      mock.enqueueResponse({ ok: true, result: { message_id: 99 } });
+      await process([update(1, { chat: { id: 100 }, text: "/compact focus on hooks" })], {
+        getCoordinatorCommandContext: async () => null,
+      });
+      expect(send.calls).toEqual([]);
+      expect(replies()).toEqual(["The coordinator is starting or unavailable. Try again when it is ready."]);
     });
 
     for (const pct of [99, 0, null]) {
@@ -1297,7 +1301,7 @@ describe("TelegramDispatcher", () => {
         } else {
           expect(send.calls[0]!.message).toBe(command);
           if (command === "/clear") {
-            expect(replies()).toEqual(["Coordinator context is cleared."]);
+            expect(replies()).toEqual(["Context clear queued for the current coordinator session."]);
           } else {
             expect(replies()).toHaveLength(1);
             expect(replies()[0]).toContain("weekly usage limit");
@@ -2255,7 +2259,7 @@ describe("TelegramDispatcher", () => {
       (_, i) => mock.allUrls()[i]!.includes("/sendMessage"),
     );
     const body = JSON.parse(sendMessageInit?.body as string);
-    expect(body.text).toBe("Coordinator context is cleared.");
+    expect(body.text).toBe("Context clear queued for the current coordinator session.");
     expect(body.chat_id).toBe("100");
   });
 

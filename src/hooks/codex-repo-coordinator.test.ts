@@ -93,6 +93,12 @@ permissions:
     expect(gitRead).toMatchObject({ permissionDecision: "allow" });
     const gitScript = Buffer.from(gitRead.updatedInput.command.split("'").at(-2)!, "base64").toString();
     expect(gitScript).toContain("GIT_OPTIONAL_LOCKS=0 git --no-pager -c core.fsmonitor=false status '--short'");
+    const gitLog = await tool("Bash", { command: "git log --format='%h %s' -1" });
+    expect(gitLog).toMatchObject({ permissionDecision: "allow" });
+    expect(Buffer.from(gitLog.updatedInput.command.split("'").at(-2)!, "base64").toString()).toContain("-c log.showSignature=false -c format.pretty=medium");
+    for (const command of ["git show --show-signature", "git log --format='%G?'", "git log --pretty=custom"]) {
+      expect(await tool("Bash", { command })).toMatchObject({ permissionDecision: "deny" });
+    }
     expect(await tool("Bash", { command: "ib new-agent --type worker 'review the code'" })).toMatchObject({ permissionDecision: "allow" });
     expect(await tool("Bash", { command: `ib merge ${child.id}` })).toMatchObject({ permissionDecision: "allow" });
     expect(await tool("Bash", { command: `ib merge ${peer.id}` })).toMatchObject({ permissionDecision: "deny" });

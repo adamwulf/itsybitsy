@@ -743,8 +743,10 @@ function tokenizeBashPaths(command: string, skipLeadingContinuations = false): s
   return tokens;
 }
 
+const GIT_BUILTIN_PRETTY_FORMATS = new Set(["oneline", "short", "medium", "full", "fuller", "reference", "email", "mboxrd", "raw"]);
+
 /** Run Codex coordinator Git reads without the operator's pager, fsmonitor,
- * external diff, textconv, or optional index updates. Literal args prevent
+ * external diff, textconv, signature verifier, or optional index updates. Literal args prevent
  * shell expansion from manufacturing a Git option after validation. */
 export function repoCoordinatorGitRead(command: string): string | null {
   const words = tokenizeBashPaths(command);
@@ -754,11 +756,18 @@ export function repoCoordinatorGitRead(command: string): string | null {
   const args = words.slice(2).map((word) => splitShellWord(word).join(""));
   for (const arg of args) {
     if (arg === "--") break;
-    const flag = arg.split("=", 1)[0]!;
-    if (flag.startsWith("--") && ["--output", "--ext-diff", "--textconv"].some((option) => option.startsWith(flag))) return null;
+    const [flag] = arg.split("=", 1);
+    if (!flag?.startsWith("--")) continue;
+    if (["--output", "--ext-diff", "--textconv", "--show-signature"].some(option => option.startsWith(flag))) return null;
+    if (arg.includes("=") && ["--format", "--pretty"].some(option => option.startsWith(flag))) {
+      const format = arg.slice(flag.length + 1);
+      const inline = /^(?:t?format:)|%/.test(format);
+      if (/%[+\- ]?G/.test(format) || (!inline && !GIT_BUILTIN_PRETTY_FORMATS.has(format))) return null;
+    }
   }
   const diffFlags = subcommand === "status" || subcommand === "ls-files" ? "" : " --no-ext-diff --no-textconv";
-  return `GIT_OPTIONAL_LOCKS=0 git --no-pager -c core.fsmonitor=false ${subcommand}${diffFlags}${args.length ? " " + args.map(shellQuote).join(" ") : ""}`;
+  const historyConfig = subcommand === "log" || subcommand === "show" ? " -c log.showSignature=false -c format.pretty=medium" : "";
+  return `GIT_OPTIONAL_LOCKS=0 git --no-pager -c core.fsmonitor=false${historyConfig} ${subcommand}${diffFlags}${args.length ? " " + args.map(shellQuote).join(" ") : ""}`;
 }
 
 /**

@@ -18,9 +18,9 @@ import {
   messageBodyReader,
 } from "./index";
 import { systemCoordinatorDeliveryTargetCtx, drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
-import { readOutbox } from "./outbox";
+import { enqueueOutbox, readOutbox } from "./outbox";
 import { setUserConfigPath, resetUserConfigPath } from "./config";
-import { IB_COORDINATOR_SESSION } from "./coordinator";
+import { coordinatorSpawnCtx, getSystemClaudeCommandTarget, IB_COORDINATOR_SESSION } from "./coordinator";
 import { buildAgentTree, collectManagedAgents, type Agent } from "./agents";
 import type { RepoEntry } from "./registry";
 import type { RecordedCliAction } from "./test-cli-driver";
@@ -1945,6 +1945,37 @@ describe("sendToSystemCoordinator", () => {
     await drainOutbox(agent, coordinatorHome, { recheckQueue: true });
     expect(sentText()).toEqual(["first Telegram message", "second Telegram message"]);
     expect(await readOutbox(coordinatorHome)).toEqual([]);
+  });
+
+  test("drops Telegram clear after a Claude-to-Claude replacement", async () => {
+    const home = join(tempDir, "coord-home");
+    await mkdir(join(home, "peer"), { recursive: true });
+    const register = async (paneId: string, panePid: number) => {
+      await Bun.write(join(home, "peer", "coordinator-tmux.json"), JSON.stringify({
+        executable: "/fixture/tmux", socket: "/fixture/socket", paneId, panePid,
+      }));
+      await Bun.write(join(home, "coordinator-session.json"), JSON.stringify({ session_id: crypto.randomUUID() }));
+    };
+    const tmuxCalls: string[][] = [];
+    coordinatorSpawnCtx.set(cmd => {
+      tmuxCalls.push(cmd);
+      return makeSpawnResult(0, "Claude Code v2.1\n");
+    });
+    try {
+      await register("%4", 201);
+      const original = await getSystemClaudeCommandTarget();
+      expect(original).toMatch(/^claude:[a-f0-9]{64}$/);
+      await enqueueOutbox(home, { message: "/clear", fromAgent: "@telegram", raw: true, systemCommandTarget: original! });
+      await register("%5", 202);
+      expect(await getSystemClaudeCommandTarget()).not.toBe(original);
+      const agent = buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION, tempDir);
+      expect((await drainOutbox(agent, home)).ok).toBe(true);
+      expect(tmuxCalls.every(cmd => cmd.at(-1)?.includes("capture-pane"))).toBe(true);
+      expect(spawnCalls).toEqual([]);
+      expect(await readOutbox(home)).toEqual([]);
+    } finally {
+      coordinatorSpawnCtx.reset();
+    }
   });
 
   test("invokes sendMessage with synthetic Agent (tmux_session = IB_COORDINATOR_SESSION) when running", async () => {

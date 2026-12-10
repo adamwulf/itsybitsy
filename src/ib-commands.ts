@@ -113,6 +113,7 @@ import {
   IB_COORDINATOR_SESSION, buildPerRepoCoordinatorSettings, checkCoordinatorExists, getCoordinatorAgentId,
   getCoordinatorHome, classifyClaudeStartupPrompt, isCoordinatorReadyForAutoprompt,
   getActiveSystemCoordinatorModel, getActiveSystemCoordinatorSessionId, isSystemCoordinatorDeliveryPaneLive, systemCoordinatorDeliveryTarget,
+  getSystemClaudeCommandTarget, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, sendBoundSystemClaudeInput,
   sendSystemCodexDraft, hasSystemCodexLaunchRecord, type SystemCoordinatorDeliveryTarget,
 } from "./coordinator";
 import { loadAgentType, agentTypeExists, metaCanSpawnChildren } from "./agent-types";
@@ -4593,7 +4594,8 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
     return { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator delivery requires an outbox lock and a ready pane" };
   }
   const codex = typeof systemTarget === "object" ? systemTarget : undefined;
-  if (!codex) {
+  const boundClaudeCommand = systemTarget === "claude" ? queued.systemCommandTarget : undefined;
+  if (!codex && !boundClaudeCommand) {
     const unavailable = await checkSendSession(agent);
     if (unavailable) return unavailable;
   }
@@ -4607,7 +4609,7 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
   // `n` searches, `f`/`t`/`g` open a command-prompt that fails "no current
   // client", Enter is unbound). A message with none of those letters is eaten
   // with exit 0 and would be dropped as delivered. Leave the mode first.
-  if (!codex && await cancelTmuxPaneModeIfActive(tmuxSession)) {
+  if (!codex && !boundClaudeCommand && await cancelTmuxPaneModeIfActive(tmuxSession)) {
     await logAgent(
       agentDir,
       "Pane was in tmux view/copy-mode; cancelled it before delivery (see docs/codex-cooked-tty-wedge.md)",
@@ -4705,9 +4707,12 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
   };
   if (codex) {
     if (!codex.submitted) {
-      const error = await sendSystemCodexDraft(codex, fullMessage, queued.id);
+      const error = await sendSystemCodexDraft(codex, fullMessage, queued.id, queued.systemCommandTarget);
       if (error !== null) return { ok: false, exitCode: 1, stdout: "", stderr: error };
     }
+  } else if (boundClaudeCommand) {
+    const error = await sendBoundSystemClaudeInput(boundClaudeCommand, fullMessage);
+    if (error !== null) return { ok: false, exitCode: 1, stdout: "", stderr: error };
   } else {
     // Other CLIs receive chunks to avoid silent truncation when the recipient
     // TUI cannot ingest a large -l payload fast enough.
@@ -4829,10 +4834,20 @@ export async function drainOutbox(
           if (opts?.inlineNotice) return inlineResult ?? { ok: false, exitCode: 1, stdout: "", stderr: "System coordinator is not ready for the watchdog notice" };
           return firstResult ?? { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
         }
-        const commandTarget = systemTarget === "claude" ? "claude" : systemTarget?.launchId;
-        if (queued.systemCommandTarget !== undefined && queued.systemCommandTarget !== commandTarget) {
-          await rewriteOutboxRemoving(dir, new Set([queued.id]));
-          continue;
+        if (queued.systemCommandTarget !== undefined) {
+          if (isClearedSystemCommandTarget(queued.systemCommandTarget)) {
+            await rewriteOutboxRemoving(dir, new Set([queued.id]));
+            continue;
+          }
+          const commandTarget = systemTarget === "claude" ? await getSystemClaudeCommandTarget() : systemTarget?.commandTarget;
+          if (commandTarget === null) {
+            deferred.add(queued.id);
+            continue;
+          }
+          if (queued.systemCommandTarget !== commandTarget) {
+            await rewriteOutboxRemoving(dir, new Set([queued.id]));
+            continue;
+          }
         }
 
         const submitted = typeof systemTarget === "object" && systemTarget.submitted;
@@ -4863,6 +4878,9 @@ export async function drainOutbox(
         if (queued.id === opts?.inlineNotice?.id) inlineResult = result;
         firstResult ??= result;
         if (!result.ok) return inlineResult ?? (opts?.inlineNotice ? result : firstResult);
+        if (queued.systemCommandTarget !== undefined && queued.raw && queued.message === "/clear") {
+          recordClearedSystemCommandTarget(queued.systemCommandTarget);
+        }
         await rewriteOutboxRemoving(dir, new Set([queued.id]));
       }
       // An inline contender may already have timed out waiting for us.

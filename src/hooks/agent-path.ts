@@ -339,6 +339,7 @@ export function systemProtectedWritePaths(itsybitsyHome: string): ProtectedWrite
     file("layout.json"),
     file("coordinator-codex-launch.json"),
     file("coordinator-codex-session.json"),
+    file("coordinator-command-clear.json"),
     dir("sealed"),
     dir("peer-outbox"),
     ...transferStagingGuards(),

@@ -2207,7 +2207,7 @@ describe("system Codex coordinator lifecycle", () => {
     expect(getLastCoordinatorSpawnMode()).toBe("existing");
     expect(await detectSystemCoordinatorState()).toBe("running");
     expect(await shouldDeferSystemCoordinatorDelivery()).toBe(true);
-    expect(await captureSystemCodexCoordinator()).toEqual({ output, cli: "lmstudio", launchId });
+    expect(await captureSystemCodexCoordinator()).toMatchObject({ output, cli: "lmstudio", launchId });
     expect(await captureSystemCoordinatorDisplay(IB_COORDINATOR_SESSION, "beginning")).toBe(output);
     expect(calls.some(cmd => cmd.at(-1)?.includes("capture-pane -t %22 -p -e -J -S - -E -"))).toBe(true);
     panePid = 105; // respawn-pane keeps the old pane ID and options
@@ -2475,6 +2475,34 @@ describe("system Codex coordinator lifecycle", () => {
     }
   });
 
+  test.each(["rotation", "submitted clear"] as const)("drops stale Telegram compaction after a same-pane %s", async change => {
+    const { buildSystemCoordinatorAgent } = await import("./index");
+    const { drainOutbox } = await import("./ib-commands");
+    const { enqueueOutbox, readOutbox } = await import("./outbox");
+    await select("codex:gpt-5.4");
+    await ensureSystemCoordinator();
+    const original = (await captureSystemCodexCoordinator())!;
+    const opts = { fromAgent: "@telegram", raw: true, systemCommandTarget: original.commandTarget };
+    if (change === "submitted clear") await enqueueOutbox(home, { ...opts, message: "/clear" });
+    await enqueueOutbox(home, { ...opts, message: "/compact" });
+    if (change === "rotation") {
+      expect(recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, crypto.randomUUID(), home, "clear")).toBe(true);
+      const rotated = await captureSystemCodexCoordinator();
+      expect(rotated?.launchId).toBe(original.launchId);
+      expect(rotated?.commandTarget).not.toBe(original.commandTarget);
+    }
+    const writes: string[] = [];
+    inputAction = cmd => {
+      const buffer = /paste-buffer -drS -b (\S+)/.exec(cmd.at(-1)!)?.[1];
+      if (buffer) writes.push(String(buffers.get(buffer)));
+      return true;
+    };
+    const agent = { ...buildSystemCoordinatorAgent(IB_COORDINATOR_SESSION), repoPath: account };
+    expect((await drainOutbox(agent, home)).ok).toBe(true);
+    expect(writes).toEqual(change === "submitted clear" ? [framed("/clear")] : []);
+    expect(await readOutbox(home)).toEqual([]);
+  });
+
   test("queues a multiline Telegram message while LM Studio is busy and delivers it after a fresh restart", async () => {
     const { TelegramDispatcher, sendCtx } = await import("./channels/dispatcher");
     const { resetMessageCache } = await import("./channels/message-cache");
@@ -2495,8 +2523,8 @@ describe("system Codex coordinator lifecycle", () => {
     await select("lmstudio:local/model");
     await ensureSystemCoordinator();
     const originalSessionId = await getActiveSystemCoordinatorSessionId();
-    const originalLaunch = await getVerifiedSystemCodexLaunch();
-    expect(originalLaunch).not.toBeNull();
+    const original = await captureSystemCodexCoordinator();
+    expect(original).not.toBeNull();
     output = readyPane.replace("›", "Working (5s • esc to interrupt)\n\n›");
     sendCtx.set(sendToSystemCoordinator);
     setSystemCoordinatorHasSessionFn(async () => hasSession);
@@ -2513,7 +2541,7 @@ describe("system Codex coordinator lifecycle", () => {
       await dispatcher["processBatch"]([{ update_id: 2, message: { message_id: 2, chat: { id: 100 }, date: 2, text: "/context" } }]);
       expect(replies).toEqual(["Coordinator context remaining: 25%."]);
       const compact = await sendToSystemCoordinator("/compact", {
-        fromAgent: "@telegram", raw: true, systemCommandTarget: originalLaunch!.launchId,
+        fromAgent: "@telegram", raw: true, systemCommandTarget: original!.commandTarget,
       });
       expect(compact.ok).toBe(true);
       expect(await readOutbox(home)).toHaveLength(2);

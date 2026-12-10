@@ -103,7 +103,7 @@
 import { InjectionContext } from "../types";
 import type { AgentCli } from "../agent-cli";
 import { parseCodexContextRemaining } from "../autoprompt-pane";
-import { captureSystemCodexCoordinator, getCoordinatorHome, hasSystemCodexLaunchRecord, isCoordinatorRestartCommand, systemCoordinatorDeliveryTarget } from "../coordinator";
+import { captureSystemCodexCoordinator, getCoordinatorHome, getSystemClaudeCommandTarget, hasSystemCodexLaunchRecord, isClearedSystemCommandTarget, isCoordinatorRestartCommand } from "../coordinator";
 import { readClaudeUsage } from "../claude-rate-limits";
 import { TelegramClient, abortableSleep, classifyError, TELEGRAM_GETFILE_LIMIT_BYTES } from "./telegram-client";
 import type { PollOutcome } from "./telegram-client";
@@ -148,12 +148,13 @@ const defaultSendToCoordinator: SendToCoordinatorFn = async (msg, opts) => {
 
 export const sendCtx = new InjectionContext<SendToCoordinatorFn>(defaultSendToCoordinator);
 
-type CoordinatorCommandContext = { cli: "claude" } |
-  { cli: "codex" | "lmstudio"; output: string; launchId: string };
+type CoordinatorCommandContext = { cli: "claude"; commandTarget: string } |
+  { cli: "codex" | "lmstudio"; output: string; commandTarget: string };
 
 async function liveCoordinatorCommandContext(): Promise<CoordinatorCommandContext | null> {
   if (hasSystemCodexLaunchRecord(getCoordinatorHome())) return captureSystemCodexCoordinator();
-  return await systemCoordinatorDeliveryTarget() === "claude" ? { cli: "claude" } : null;
+  const commandTarget = await getSystemClaudeCommandTarget();
+  return commandTarget ? { cli: "claude", commandTarget } : null;
 }
 
 /** Read the same local statusline records as ib watch, without an API call. */
@@ -257,11 +258,7 @@ function matchSlashCommand(trimmed: string): string | null {
   return null;
 }
 
-/** Channel-reminder note appended after a raw `/context` send so the
- *  coordinator summarizes context usage back to Telegram. `/clear` gets no
- *  coordinator follow-up — it's a context reset, not a user question — but
- *  the dispatcher does send a "Coordinator context is cleared." reply on
- *  Telegram directly so the user sees the clear was acknowledged. */
+/** Channel reminder asking Claude to summarize context usage back to Telegram. */
 const CONTEXT_FOLLOWUP_BODY =
   "[user on telegram requested /context — please summarize context usage and reply via `ib tgsend`]";
 
@@ -996,14 +993,11 @@ export class TelegramDispatcher {
     // fire on Telegram only after the new session is ready.
     const restart = isCoordinatorRestartCommand(commandName);
     const context = restart ? null : await this.getCoordinatorCommandContext();
-    const clear = context && context.cli !== "claude" && commandName === "/clear";
-    if (restart || clear) {
+    if (restart) {
       try {
         const ready = await restartCoordinatorCtx.fn();
         if (ready) {
-          await this.replyOnTelegram(clear
-            ? "Coordinator context cleared. A fresh session is ready."
-            : "Coordinator restarted with a fresh session.");
+          await this.replyOnTelegram("Coordinator restarted with a fresh session.");
         } else {
           await this.replyOnTelegram(
             "Coordinator restart did not reach ready marker — check ib watch.",
@@ -1016,7 +1010,7 @@ export class TelegramDispatcher {
       }
       return;
     }
-    if (!context) {
+    if (!context || isClearedSystemCommandTarget(context.commandTarget)) {
       await this.replyOnTelegram("The coordinator is starting or unavailable. Try again when it is ready.");
       return;
     }
@@ -1034,7 +1028,7 @@ export class TelegramDispatcher {
       return;
     }
 
-    const sendOptions = { fromAgent: TELEGRAM_SENTINEL, raw: true, systemCommandTarget: context.cli === "claude" ? "claude" : context.launchId };
+    const sendOptions = { fromAgent: TELEGRAM_SENTINEL, raw: true, systemCommandTarget: context.commandTarget };
     const sendResult = await sendCtx.fn(trimmed, sendOptions);
     let delivered = sendResult.ok;
     if (!sendResult.ok) {

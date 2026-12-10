@@ -35,7 +35,7 @@ import { rename, unlink, stat, lstat, readFile, writeFile, open, type FileHandle
 import type { RepoEntry } from "./registry";
 import { isPidAliveSinceUncached, selfProcessStartEpochSeconds, type AgentMeta } from "./agents";
 import { getCoordinatorHome } from "./coordinator";
-import { isValidAgentId, isValidSessionId } from "./validation";
+import { isValidAgentId } from "./validation";
 
 /** Filename for the per-agent message queue. */
 export const OUTBOX_FILENAME = "outbox.jsonl";
@@ -129,7 +129,7 @@ export interface OutboxMessage {
   watchdogNotice?: WatchdogNotice;
   /** Delivery-time metadata for context-threshold autoprompts so stale prompts are discarded if the agent finished, compacted, or cleared. */
   autoprompt?: AutopromptNotice;
-  /** Claude or the authenticated Codex launch that owns a Telegram slash command. */
+  /** Fingerprint of the pane and conversation that own a Telegram slash command. */
   systemCommandTarget?: string;
   /** Qualified peer labels can start with @, too. Retain their wire kind for the drainer. */
   peerSender?: "agent" | "system";
@@ -294,8 +294,8 @@ function parseQueue(content: string) {
         typeof obj.message === "string" &&
         typeof obj.fromAgent === "string" &&
         typeof obj.raw === "boolean" &&
-        (obj.systemCommandTarget === undefined || obj.systemCommandTarget === "claude" ||
-          (typeof obj.systemCommandTarget === "string" && isValidSessionId(obj.systemCommandTarget)))
+        (obj.systemCommandTarget === undefined ||
+          (typeof obj.systemCommandTarget === "string" && /^(?:claude|codex):[a-f0-9]{64}$/.test(obj.systemCommandTarget)))
       ) {
         out.push({
           id: obj.id,

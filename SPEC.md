@@ -742,6 +742,10 @@ The Telegram dispatcher in `ib watch` acknowledges successfully forwarded messag
 
 Cross-cutting review: general agent lifecycle and metadata are unchanged; hooks reuse the existing statusline records without changes; watchdog recovery and nudge timing are unchanged; the `ib watch` Telegram dispatcher owns the reply, with no dashboard layout or input changes.
 
+### 4.6 Telegram coordinator commands
+
+The Telegram dispatcher binds `/clear` and `/compact` to the verified pane and conversation that accepted them. The outbox drops a bound command when the coordinator replaces that conversation. A submitted `/clear` invalidates the old conversation's queued commands while the new SessionStart record is pending. Codex and LM Studio use native `/clear` and `/compact`, and `/context` reads the gauge from the same pane. `/restart` and `/respawn` start a fresh process using the current configuration. Ordinary Telegram messages stay queued across coordinator replacement.
+
 ## 5. Worktree / Agent Directory Structure
 
 ### 5.1 Directory Layout

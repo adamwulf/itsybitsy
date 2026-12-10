@@ -1133,7 +1133,7 @@ describe("TelegramDispatcher", () => {
       allowedChatIds: ["100"],
       allowedUserIds: [],
       chatId: "100",
-      getCoordinatorCommandContext: async () => ({ cli: "claude" }),
+      getCoordinatorCommandContext: async () => ({ cli: "claude", commandTarget: `claude:${"a".repeat(64)}` }),
       ...opts,
     });
   }
@@ -1237,8 +1237,8 @@ describe("TelegramDispatcher", () => {
     });
 
     test.each(["codex", "lmstudio"] as const)("uses the active %s session for Telegram slash commands", async cli => {
-      const launchId = crypto.randomUUID();
-      const d = makeDispatcher({ getCoordinatorCommandContext: async () => ({ cli, launchId, output: "›\n\nmodel high · Context 48% left\n" }) });
+      const commandTarget = `codex:${"b".repeat(64)}`;
+      const d = makeDispatcher({ getCoordinatorCommandContext: async () => ({ cli, commandTarget, output: "›\n\nmodel high · Context 48% left\n" }) });
       let resets = 0;
       restartCoordinatorCtx.set(async () => { resets++; return true; });
       const commands = ["/context", "/clear", "/compact", "/compact focus on hooks"];
@@ -1246,11 +1246,12 @@ describe("TelegramDispatcher", () => {
         mock.enqueueResponse({ ok: true, result: { message_id: 99 + i } });
         await (d as any).processBatch([update(i + 1, { chat: { id: 100 }, text })]);
       }
-      expect(resets).toBe(1);
-      expect(send.calls).toEqual([{ message: "/compact", opts: { fromAgent: TELEGRAM_SENTINEL, raw: true, systemCommandTarget: launchId } }]);
+      expect(resets).toBe(0);
+      const opts = { fromAgent: TELEGRAM_SENTINEL, raw: true, systemCommandTarget: commandTarget };
+      expect(send.calls).toEqual([{ message: "/clear", opts }, { message: "/compact", opts }]);
       expect(replies()).toEqual([
         "Coordinator context remaining: 48%.",
-        "Coordinator context cleared. A fresh session is ready.",
+        "Context clear queued for the current coordinator session.",
         "Compaction queued for the current coordinator session.",
         "Use /compact on its own with this coordinator.",
       ]);

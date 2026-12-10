@@ -276,7 +276,7 @@ Set `model: codex:<model>` or `model: lmstudio:<model-id>` in `~/.itsybitsy/agen
 
 Set a bot token (`ib config set channels.telegram.bot_token <token>`) and allow your chat (`ib tgallow <chat_id>`), and itsybitsy becomes a two-way bridge: messages from your phone are delivered to the system coordinator, and the system coordinator can reply with `ib tgsend`, react with `ib tgreact`, and send files with `ib tgsendfile`. Other agents cannot use these three commands. Attachments, reactions, and a few slash commands (`/restart`, `/context`, `/compact`) work in both directions.
 
-The bridge runs in `ib watch` for all three coordinator backends. With Codex and LM Studio, `/context` reports the context gauge when available, `/clear` starts a fresh session, and `/compact` requests compaction without extra arguments.
+The bridge runs in `ib watch` for all three coordinator backends. Telegram queues `/clear` and `/compact` for the current coordinator conversation and drops them if that conversation changes before delivery. With Codex and LM Studio, `/context` reads the live context gauge when available, and `/compact` takes no arguments. Use `/restart` or `/respawn` to start a fresh process with the current coordinator configuration.
 
 ## The dashboard
 

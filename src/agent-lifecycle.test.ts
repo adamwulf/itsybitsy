@@ -1,6 +1,6 @@
 import { test, expect, describe, afterEach, beforeEach } from "bun:test";
 import { Database } from "bun:sqlite";
-import { join } from "path";
+import { basename, join } from "path";
 import { chmod, mkdtemp, rm, mkdir, readdir, realpath, stat, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import {
@@ -142,7 +142,7 @@ describe("agent-lifecycle", () => {
 
   describe("archiveAgent", () => {
     test.each([
-      { model: "codex:gpt-5.5", folder: "sessions/2026/12/10", observed: "path", suffix: ".jsonl.zst", foreign: false },
+      { model: "codex:gpt-5.5", folder: "archived_sessions", observed: "path", suffix: ".jsonl.zst", foreign: false },
       { model: "fugu:default", folder: "sessions/2026/12/10", observed: "id", suffix: ".jsonl", foreign: false },
       { model: "lmstudio:local", folder: "archived_sessions", observed: "none", suffix: ".jsonl.zst", foreign: false },
       { model: "codex:gpt-5.5", folder: "archived_sessions", observed: "none", suffix: ".jsonl", foreign: true },
@@ -165,7 +165,8 @@ describe("agent-lifecycle", () => {
         })}\n{"type":"response_item"}\n`);
         const bytes = suffix.endsWith(".zst") ? Uint8Array.from(Bun.zstdCompressSync(transcript)) : transcript;
         await Bun.write(path, bytes);
-        const oldPath = join(codexStore, folder, `rollout-2026-12-10T10-00-00-${sessionId}.jsonl`);
+        const activeFolder = join(codexStore, "sessions", "2026", "12", "10");
+        const oldPath = join(activeFolder, `rollout-2026-12-10T10-00-00-${sessionId}.jsonl`);
         if (observed !== "none") {
           await Bun.write(join(codexStore, folder, `rollout-2026-12-10T00-00-00-${resumeId}.jsonl`),
             `${JSON.stringify({ type: "session_meta", payload: { id: resumeId, cwd } })}\n`);
@@ -176,11 +177,11 @@ describe("agent-lifecycle", () => {
           // old rollout. A separate native index still selects its compressed sibling.
           const sqliteHome = join(codexStore, "index");
           await mkdir(sqliteHome);
-          await Bun.write(join(codexStore, "config.toml"), `sqlite_home = ${JSON.stringify(sqliteHome)}\n`);
+          await Bun.write(join(codexStore, "config.toml"), 'sqlite_home = "index"\n');
           const db = new Database(join(sqliteHome, "state_5.sqlite"));
           try {
             db.run("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT)");
-            db.run("INSERT INTO threads VALUES (?, ?)", [sessionId, path.slice(0, -4)]);
+            db.run("INSERT INTO threads VALUES (?, ?)", [sessionId, join(activeFolder, basename(path).slice(0, -4))]);
           } finally {
             db.close();
           }

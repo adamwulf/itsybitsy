@@ -89,6 +89,30 @@ describe("hookCodexSessionStart — meta.codex_session_id capture (gate (f))", (
     const meta = await Bun.file(join(agentDir, "meta.json")).json();
     expect(meta.codex_session_id).toBe("rollout-original");
   });
+
+  test("resolves the launch SQLite directory and clears an unset override", async () => {
+    const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
+    const originalSqliteHome = process.env.CODEX_SQLITE_HOME;
+    const options = {
+      rawStdin: JSON.stringify({ session_id: sessionId, cwd: agentDir }),
+      agentDirOverride: agentDir,
+      write: () => {},
+    };
+    const metaPath = join(agentDir, "meta.json");
+    try {
+      process.env.CODEX_SQLITE_HOME = "separate index";
+      await hookCodexSessionStart("agent-test01", options);
+      expect((await Bun.file(metaPath).json()).transcript).toEqual({
+        sessionId, sqliteHome: join(agentDir, "repo", "separate index"),
+      });
+      delete process.env.CODEX_SQLITE_HOME;
+      await hookCodexSessionStart("agent-test01", options);
+      expect((await Bun.file(metaPath).json()).transcript).toEqual({ sessionId });
+    } finally {
+      if (originalSqliteHome === undefined) delete process.env.CODEX_SQLITE_HOME;
+      else process.env.CODEX_SQLITE_HOME = originalSqliteHome;
+    }
+  });
 });
 
 // ── (g) defensive sessionId / session_id read ─────────────────────────────────

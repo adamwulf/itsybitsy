@@ -25,7 +25,7 @@ export async function recordAgentTranscript(agentDir: string, sessionId: unknown
     const previous = meta.transcript as AgentMeta["transcript"];
     const sameSession = previous?.sessionId === sessionId;
     const reportedPath = typeof path === "string" && isAbsolute(path) && !path.includes("\0") ? path : previous?.path;
-    const reportedSqliteHome = sqliteHome || previous?.sqliteHome;
+    const reportedSqliteHome = sqliteHome === undefined ? previous?.sqliteHome : sqliteHome || undefined;
     if (sameSession && previous.path === reportedPath && previous.sqliteHome === reportedSqliteHome) return null;
     meta.transcript = { sessionId, path: reportedPath, sqliteHome: reportedSqliteHome };
   });
@@ -154,8 +154,10 @@ async function codexSqliteHome(home: string, observed: unknown): Promise<string>
     const parsed = Bun.TOML.parse(config.text);
     return "sqlite_home" in parsed ? parsed.sqlite_home : undefined;
   }).catch(() => undefined);
-  const hint = configured || observed || process.env.CODEX_SQLITE_HOME;
-  return typeof hint === "string" && isAbsolute(hint) && !hint.includes("\0") ? resolve(hint) : home;
+  if (typeof configured === "string" && configured.trim() && !configured.includes("\0")) {
+    return resolve(home, configured);
+  }
+  return typeof observed === "string" && isAbsolute(observed) && !observed.includes("\0") ? observed : home;
 }
 
 async function verifyAgyWorkspace(store: string, id: string, checkout: string): Promise<void> {
@@ -238,11 +240,13 @@ export async function archiveAgentTranscript(
         "SELECT rollout_path FROM threads WHERE id = ?", id).catch(() => null);
       const indexed = entry?.rollout_path;
       if (indexed && reportedCodexHome(indexed, id) === home) {
-        // Compression can replace the index's plain rollout without updating
-        // its path. Check the sibling before falling back to other revisions.
-        const sibling = indexed.endsWith(".zst") ? indexed.slice(0, -4) : `${indexed}.zst`;
-        for (const path of [indexed, sibling]) {
-          if (await copy(path, (file, size) => verifyCodexWorkspace(file, size, path, id, canonicalCheckout))) return;
+        // Compression or archival can move the indexed revision. Check the
+        // same basename in both formats and in the archive before scanning.
+        for (const location of new Set([indexed, join(home, "archived_sessions", basename(indexed))])) {
+          const sibling = location.endsWith(".zst") ? location.slice(0, -4) : `${location}.zst`;
+          for (const path of [location, sibling]) {
+            if (await copy(path, (file, size) => verifyCodexWorkspace(file, size, path, id, canonicalCheckout))) return;
+          }
         }
       }
       const path = await findCodexRollout(join(home, "sessions"), id, CODEX_DATE_PARTS) ??

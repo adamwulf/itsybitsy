@@ -19,7 +19,7 @@
  * exits 0.
  */
 
-import { join } from "path";
+import { join, resolve } from "path";
 import { isValidAgentId } from "../validation";
 import { writeAgentState } from "../agents";
 import { recordAgentTranscript } from "../agent-transcript";
@@ -118,8 +118,9 @@ Use \`ib list --manager ${agentId}\` and \`ib look <id>\` to check progress. You
       }
     }
     if (!deps?.skipMetaWrites) {
+      const sqliteHome = process.env.CODEX_SQLITE_HOME?.trim();
       await recordAgentTranscript(agentDir, readDefensive(data, "session_id", "sessionId"),
-        readDefensive(data, "transcript_path", "transcriptPath"), process.env.CODEX_SQLITE_HOME);
+        readDefensive(data, "transcript_path", "transcriptPath"), sqliteHome ? resolve(worktreePath, sqliteHome) : "");
     }
     write(buildSessionStartOutput(roleText + coordinatorGuidance));
   } catch {

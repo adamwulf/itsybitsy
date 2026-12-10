@@ -36,7 +36,7 @@ Run the implementation through `codex:` and `lmstudio:` for both roles, with Cla
 
 Use the isolated CLI fixtures and a fake Telegram API for repeatable integration coverage. Run `bun test` and `bunx tsc --noEmit`. If implementation changes a CLI entry point, rebuild `ib` and verify `ib list-types`. Finish with a live smoke test of each backend, including a Telegram round trip and restart for `@system`, plus worker spawn and merge in a disposable repository for the repo coordinator. Update the relevant spec and agent-type docs with the supported model selectors and lifecycle behavior.
 
-[^1]: [LM Studio model resolution and provider configuration](../SPEC.md:3491-3499)
+[^1]: [LM Studio model resolution](../src/lmstudio.ts:resolveLmStudioModel)
 [^2]: [Codex launch arguments and LM Studio overrides](../src/codex-config.ts:buildCodexLaunchArgs)
 [^3]: [Repo coordinator creation and the Codex coordinator guard](../src/ib-commands.ts:newAgent)
 [^4]: [Codex hook context and linked worktree resolution](../src/hooks/agent-context.ts:resolveAgentContext)

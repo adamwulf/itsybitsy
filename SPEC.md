@@ -53,7 +53,7 @@ When a new agent is created (`ib new-agent "prompt"`):
 
 3. **Configuration**: Config is loaded from `~/.itsybitsy/config.json` (user-wide). The agent type is resolved by: `--type` flag > default `"manager"`. The type definition is loaded from `~/.itsybitsy/agent-types/<name>.md` — the `.md` file on disk is the sole source of truth (no hardcoded fallback). On first run, `~/.itsybitsy/agent-types/` is auto-populated with embedded default templates (see §2.7). The model is determined by a most-specific-wins precedence chain across the agent-type layer files (same layer set and gating as the permissions merge, §2.3): `--model` flag > `<type>.md` `model` > `_non_coordinator.md` `model` (non-coordinator agents only) > `_all.md` `model` > config `model` (non-coordinator agents only) > `"opus"` (default). The agent-type layers all override the user's config `model`; config `model` is the final fallback before `"opus"` for non-coordinator agents only. Coordinators deliberately skip config `model` — the coordinator agent-type file is authoritative for coordinators, since otherwise the user's global `model` setting would clobber the coordinator agent-type. A blank `model:` value in any layer (parsed to `undefined`) is skipped, so a more-specific file declaring `model:` with no value does NOT clobber a real model set by a less-specific file. The reasoning-effort level (`--effort <level>` for Claude, `model_reasoning_effort` for codex) is resolved by the identical chain and gating: `--effort` flag > `<type>.md` `effort` > `_non_coordinator.md` `effort` (non-coordinator agents only) > `_all.md` `effort` > config `effort` (non-coordinator agents only) > `"xhigh"` (default). Valid levels are `low|medium|high|xhigh|max`; codex has no `xhigh`/`max`, so those two collapse to codex's `high` (see §18). A blank `effort:` is skipped the same way a blank `model:` is.
 
-3a. **CLI/worktree compatibility**: `--no-worktree` is supported only for Claude. After resolving the model/CLI and before allocating an agent directory, worktree, tmux session, or other persistent state, creation rejects `--no-worktree` for Codex, Fugu, and agy. Their hook/rule/precheck paths require a real isolated worktree. Resume and rehire likewise refuse legacy or malformed non-Claude metadata with `worktree: false` before regenerating hooks/rules, changing trust state, or touching other shared files. This is an explicit unsupported-mode error, not a fallback to partial setup.
+3a. **CLI/worktree compatibility.** Ordinary agents may use `--no-worktree` with Claude. The repo coordinator uses the main checkout with Claude, Codex, or LM Studio (§12.2.3). Creation, resume, and rehire reject unsupported combinations before changing persistent state.
 
 4. **Max agents check**: The number of active agents (directories with `meta.json` in `.itsybitsy/agents/`) must not exceed the `maxAgents` config value (default: 10).
 
@@ -1837,16 +1837,18 @@ The coordinator system has two tiers: one **system coordinator** that manages wo
 
 #### 12.1.1 Purpose
 
-The system coordinator is a Claude Code session that runs from `~/.itsybitsy/` with restricted permissions. Its purpose is to coordinate agents across all registered repos using `ib` commands — it cannot read files, write code, or perform research directly. The user interacts with it via the TUI.
+The system coordinator runs from `~/.itsybitsy/` with restricted permissions and coordinates agents across registered repositories through `ib` commands. Choose Claude, Codex, or an LM Studio model in `system-coordinator.md`. The dashboard and Telegram both reach this session.
 
 #### 12.1.2 Lifecycle
 
-**Auto-spawn on startup**: When `ib watch` launches, it checks for an existing system coordinator tmux session. If none exists, it spawns one:
+**Auto-spawn on startup.** When `ib watch` launches, it checks for an existing system coordinator tmux session. If none exists, it launches the configured CLI. The Claude launch uses these steps.
 
 1. Ensure `~/.itsybitsy/` exists and is a git repository (`git init` — a standard repo, not `git init --bare`). This is required because Claude Code only loads `<cwd>/.claude/settings.local.json` when the CWD is inside a git repo. Add a `.gitignore` with `*` to prevent accidental commits of coordinator data files.
 2. Write `~/.itsybitsy/.claude/settings.local.json` with system coordinator permissions (§12.1.3), plus `disableRemoteControl: true` unless `system-coordinator.md` sets `remoteControl: true` (§15.3.2)
 3. Create a tmux session named `ib-coordinator` with working directory `~/.itsybitsy/`
 4. Start Claude Code inside the session in interactive mode (`claude --model <model>` on fresh, `claude --resume <id> --model <model>` on resume — where `<model>` is resolved by walking the precedence chain `~/.itsybitsy/agent-types/system-coordinator.md` `model:` > `~/.itsybitsy/agent-types/_all.md` `model:` > `claude:opus` (see §12.5)). Both lines gain `--remote-control <name>` (configured by `coordinator.remoteControlName`, defaulting to `itsybitsy coordinator`) when `system-coordinator.md` sets `remoteControl: true` (§15.3.2). The tmux session is launched with `bash` as its command (i.e. `tmux new-session -d -s ib-coordinator -c <home> bash`) so the pane always runs bash regardless of the user's default `$SHELL`. The single `tmux send-keys` call carries the full launch line, run via `Bun.spawn(["tmux", "send-keys", "-t", "ib-coordinator", "<launch-line>", "Enter"])`. All tmux interactions use `Bun.spawn` with array arguments — never shell strings. **Note**: The `-p` flag is NOT used because it runs Claude in non-interactive print mode (exits after one response). The system coordinator must run as an interactive session to accept ongoing input. No positional prompt arg is passed — the prompt body is delivered by the SessionStart hook (§12.1.5).
+
+**Codex and LM Studio launch.** Use the same tmux session and working directory. Register the system policy and role hooks through the Codex launch arguments and check their dispatcher before launch. Bind the runtime to the live Codex process in the pane. Use that binding and the Codex composer to confirm initial readiness. Codex can defer `SessionStart` until the first turn. The hook associates the session ID with the verified launch, and a resume uses a saved ID for the corresponding backend. LM Studio uses the Codex launcher and its local provider settings (§18.3). Claude Remote Control and iMessage settings apply to Claude launches.
 
 **Shared across instances**: Multiple `ib watch` instances share the same `ib-coordinator` tmux session. On startup, check if the session already exists (`tmux has-session -t ib-coordinator`). If it does, just display its output — do not create a new one. **TOCTOU note**: There is a race window between the `has-session` check and `new-session` creation. If two `ib watch` instances start simultaneously, both may see no session and attempt to create. Mitigation: `tmux new-session` fails if the session already exists — catch the error and fall through to the "session already exists" path.
 
@@ -2011,15 +2013,7 @@ After the wrapped instructions, on a `startup` or `resume` session start, the ho
 
 Users can customize the prompt by editing `~/.itsybitsy/agent-types/system-coordinator.md`. The change takes effect on the next coordinator session start.
 
-The default prompt content (from `docs/agent-types/system-coordinator.md`):
-
-> You are the itsybitsy system coordinator. You manage agents across all registered repos using `ib` commands. You can list agents (`ib list`), send messages to agents (`ib send <agent-id> "message"`), merge (`ib merge`, or `ib merge <id> --keep` to land an agent's commits so far without closing it), retire and rehire (`ib retire`, `ib rehire`), create agents (`ib new-agent`), and check status (`ib status`, `ib diff`). You do NOT have access to Read, Write, Edit, or any file tools — only `ib` Bash commands, plus `ScheduleWakeup` and `CronCreate`/`CronDelete`/`CronList` to schedule your own check-ins. You coordinate work at the system level — for repo-specific coordination, delegate to per-repo coordinators. To send messages to per-repo coordinators, use `ib send @<repo-name> "message"` (e.g., `ib send @itsybitsy "review the latest PR"`). Do NOT use `ib send @system` — that routes back to you.
->
-> The watchdog tells you when one of your own subtasks completes or needs input, but not about an agent you started in another repo. For those, schedule a check-in with `ScheduleWakeup` or `CronCreate` before you go `WAITING`, and when it fires, follow up with `ib list` and `ib look <id>`. Do not poll with `sleep` or loops.
->
-> To debug the connection to a paired machine, run `ib export-logs` (optionally `ib export-logs <machine>`), and give that Bash call a timeout of 600000 ms, the maximum: it copies two peers' files at a time, and each copy can take up to 120 s. It copies the `ib watch` log files of this machine and of each paired peer into the directory it prints. You cannot read files, so give that directory to an agent to read.
->
-> When the user asks you to bounce `ib watch`, or to pick up ib changes you merged, run `ib bounce`. Five seconds later `ib watch` quits, which stops this session; bounce.sh then rebuilds ib, relaunches `ib watch`, and resumes this session, whose context says when the bounce happened and whether ib was rebuilt. Once this session is back, you are sent "ib watch has restarted after a bounce". It refuses if bounce.sh did not start `ib watch`. Send any reply before you run it: your turn ends when `ib watch` quits.
+The [default system prompt](docs/agent-types/system-coordinator.md) covers cross-repo coordination, watchdog reminders and check-ins, peer log export, and `ib bounce`. The Codex SessionStart hook supplies this role and bounce context to Codex-backed sessions.
 
 An installed `system-coordinator.md` gets the `ib export-logs` paragraph by hand; there is no migration. The embedded files are written only when `~/.itsybitsy/agent-types/` is first created (`ensureAgentTypesDir()`), and `ib init-types` restores only missing files, so an existing install keeps its prompt without the paragraph.
 
@@ -2038,9 +2032,11 @@ The system coordinator does **not** have a standard watchdog or stop hook. It is
 - If the system coordinator session dies unexpectedly, the main area TMUX view shows "Session stopped — press R to restart". The `R` key (same as agent resume) triggers `restartSystemCoordinator()` when the system coordinator is selected — a **resume**-based restart that continues the prior transcript. Typing `/restart` or `/respawn` into the coordinator chat box or the `s`-key send dialog is different: it does a **FRESH** restart (`restartSystemCoordinatorFresh()`, cleared marker → no resume), matching the Telegram `/restart` dispatch (§4).
 - The system coordinator is expected to run indefinitely — it is never nudged to complete
 
+For Codex and LM Studio, the watcher uses a verified launch and the Codex pane to determine readiness and state. The system outbox holds input during startup, busy turns, and unsent drafts, then drains when an idle composer is available. Context-based autoprompts use the Codex context gauge with the recorded session ID.
+
 #### 12.1.7 Hook Installation
 
-The system coordinator's `~/.itsybitsy/.claude/settings.local.json` includes five of the six agent hooks (§6), all keyed to the `@system` sentinel agent ID:
+The Claude system coordinator's `~/.itsybitsy/.claude/settings.local.json` includes five of the six agent hooks (§6), all keyed to the `@system` sentinel agent ID:
 
 - `PreToolUse` → `ib hook-check-path @system` (path isolation — `~/.itsybitsy/` is its own worktree, so cross-agent and main-repo blocks are no-ops; the allow-list check still runs. The state-write side effect from §6.1 is skipped for `@system` because there is no `meta.json` to write to.)
 - `PreToolUse` → `ib hooks intercept-task` (intercepts Task/Agent/TaskCreate, denies AskUserQuestion, blocks shell metacharacters and `--output` in coordinator Bash commands per §12.2.4)
@@ -2062,7 +2058,7 @@ Default-enabled `sandbox-exec` wrapping applies to ordinary repository agents an
 
 #### 12.2.1 Purpose
 
-Per-repo coordinators are Claude Code agents that coordinate work within a single repository. Unlike the system coordinator, they **can** read code in their repo (via Read, Glob, Grep) but cannot write code directly. They are responsible for understanding the codebase context and orchestrating worker agents that do the actual implementation.
+Per-repo coordinators use Claude, Codex, or LM Studio to coordinate work within one repository. They inspect the main checkout and manage workers through `ib`. The coordinator's tool policy allows repository reads and authorized `ib` lifecycle operations and denies direct edits.
 
 #### 12.2.2 Identity
 
@@ -2082,7 +2078,7 @@ Per-repo coordinators are stored in `.itsybitsy/agents/` like regular agents, bu
 3. Uses coordinator-specific permissions (§12.2.4)
 4. Uses coordinator-specific session start context (§12.2.6)
 5. Does NOT set a `--manager` — coordinators are top-level agents
-6. Coordinators work directly in the repo directory (no git worktree) — they are read-only agents that do not need branch isolation
+6. Coordinators work in the main checkout. A Codex-backed launch keeps generated hook and runtime configuration in the coordinator's agent directory. Process ancestry distinguishes its calls from other sessions in that checkout. Its workers fork from the checkout's HEAD and retain the coordinator as their manager.
 7. Defaults to the model resolved by walking `~/.itsybitsy/agent-types/repo-coordinator.md` `model:` > `~/.itsybitsy/agent-types/_all.md` `model:` > `claude:opus` when no explicit `--model` is provided — overridable with `--model <model>` on `ib new-agent --type repo-coordinator`. The user's global `model` config key is NOT consulted on the coordinator path (see §12.5).
 8. Otherwise follows the standard agent creation flow (§1.1)
 
@@ -2140,6 +2136,8 @@ Key differences from regular agents:
 - **No KillShell** — coordinators don't run long-lived shell processes
 
 These permissions are constructed by a new `buildCoordinatorSettings()` function (parallel to the existing `buildAgentSettings()`). Per-repo coordinator permissions are customized by editing the `permissions.allow` / `permissions.deny` frontmatter in `~/.itsybitsy/agent-types/repo-coordinator.md`. **Merge semantics**: `_all.md` frontmatter entries (applied to every agent type, including coordinators) and the coordinator type file's own frontmatter `allow` entries are appended to the hardcoded allow list. `_non_coordinator.md` is NOT merged for coordinators. The hardcoded deny list always takes precedence — `buildCoordinatorSettings()` enforces this at construction time by filtering out any user-configured `allow` entries that appear in the hardcoded `deny` list before building the final permissions object. Adding `"Write"` to `repo-coordinator.md`'s `permissions.allow` is silently dropped because `Write` is in the hardcoded deny list. This prevents users from accidentally granting write access to coordinators.
+
+Codex and LM Studio repo coordinators use the coordinator policy through Codex PreToolUse. They can inspect permitted paths using single `cat`, `head`, `tail`, and `grep` commands in addition to the existing read-only shell commands. The coordinator shell restrictions and deny-first tool and path checks apply to those calls. Use `ib` for authorized operations such as spawning and merging workers.
 
 The former config keys `permissions.coordinator.allow` and `permissions.coordinator.deny` have been removed; if present in `~/.itsybitsy/config.json`, a deprecation warning is shown at `ib watch` startup directing users to migrate entries into `~/.itsybitsy/agent-types/repo-coordinator.md` frontmatter.
 
@@ -3490,7 +3488,7 @@ export function resolveCli(model: string): AgentCli;        // thin wrapper over
 
 `meta.json` stores the qualified model (e.g. `"claude:opus"`). For an LM Studio list it stores `lmstudio:<chosen-id>`. `parseModel(meta.model).cli` is computed on demand wherever the discriminator is needed.
 
-**LM Studio.** `lmstudio:<model-id>` uses the Codex worktree, hooks, sandbox, watchdog, and dashboard behavior. It accepts the exact LM Studio ID, including publisher-prefixed IDs such as `openai/gpt-oss-20b` and custom aliases. Spawn and resume pass that ID and select an inline Codex Responses provider at `http://127.0.0.1:1234/v1` with authentication disabled. The server and model are managed in LM Studio. Provider settings travel in the launch arguments, and Codex reports inference errors from the local endpoint. The Codex worktree and coordinator restrictions apply.
+**LM Studio.** `lmstudio:<model-id>` uses Codex, including its coordinator launch paths (§12). It accepts the exact LM Studio ID, including publisher-prefixed IDs such as `openai/gpt-oss-20b` and custom aliases. Spawn and resume pass that ID and select an inline Codex Responses provider at `http://127.0.0.1:1234/v1` with authentication disabled. Manage the server and model in LM Studio. Provider settings travel in the launch arguments, and Codex reports inference errors from the local endpoint.
 
 An agent type can specify ordered preferences with `model: lmstudio:model1,model2,model3`. Commas separate IDs, spaces around list entries are ignored, and each entry must be nonblank. New agent creation queries `GET /v1/models` once with a two-second timeout and chooses the first configured ID present in the response, matching case exactly. If the list cannot be read or none of the requested IDs are advertised, creation returns exit code 1 before preparing the launch. LM Studio lists downloaded models when Just-in-Time loading is enabled and loaded models when it is disabled.
 
@@ -3606,14 +3604,15 @@ So a repo keeps its instructions in `AGENTS.md`. itsybitsy does not check for it
 
 `resolveIbBinaryPath()` resolves the absolute `ib` path with a `Bun.which("ib") → process.execPath` fallback chain (eliminates PATH dependency in codex's spawn environment). `isCodexSafeBinaryPath()` rejects paths containing `'`, `"`, `\`, or control characters — a belt-and-suspenders defense against TOML-in-shell quoting bugs, called both in `buildCodexLaunchArgs()` AND in the upstream `newAgent()` precheck.
 
-Coordinators cannot currently be spawned under codex: `newAgent()` rejects `codex:` for `--coordinator` with `"codex coordinators not yet implemented; use claude:<model>"` (Phase 4 review HIGH 1). Full codex-coordinator support is a later phase.
+Repo coordinators use the shared-checkout Codex path in §12.2.3. The system coordinator has its own Codex launcher and hook context (§12.1.2).
 
 ### 18.7 Resume Path
 
 `resumeAgent()` in `src/ib-commands.ts` branches on `parseModel(meta.model).cli`:
 
-A Codex/Fugu record with `worktree: false` is rejected before resume changes
-files or shared state. Rehire applies the same pre-mutation restriction.
+For Codex-backed sessions, a `worktree: false` record is supported for a repo
+coordinator launched with `codex:` or `lmstudio:`. Resume and rehire reject
+unsupported combinations before changing files or shared state.
 
 - **claude path:** unchanged (byte-snapshot-guarded at `tests/fixtures/claude-resume-sh-baseline.sh`).
 - **codex path:** validates that `meta.codex_session_id` is present (populated by the SessionStart hook on first spawn); runs the same spawn-time dispatcher precheck as `newAgent()`; generates a codex-shaped `resume.sh` via `buildCodexResumeContent()` in `src/codex-spawn.ts`. The resume script invokes `codex resume "<UUID>"` with generated inline hook flags, `--dangerously-bypass-hook-trust`, and `-a never` in both modes. Frozen enabled policy selects `-s danger-full-access` inside Seatbelt and the proxy. Frozen false omits the itsybitsy wrapper and `-s`, and re-passes the same `itsybitsy_agent` permission-profile flags as spawn (§18.4), with the worktree's Git dirs re-resolved by the shared resolver. Per the codex 0.165.0 source, those flags make the resume request carry a permission override, so Codex does not restore the session's saved permissions. This applies equally to sessions spawned before the profile existed (`-s workspace-write`, no saved profile id). Not yet confirmed live. Same SIGHUP-ignore insulation, same `ib write-pid` PID capture.

@@ -270,9 +270,13 @@ A paired machine gets a full tmux client on your agents’ sessions, and tmux co
 
 Models are selected as `<cli>:<model>` — for example `claude:opus` or `codex:gpt-5-codex` — so one flag picks both the CLI and the model. `ib list-models` shows the known selectors. Reasoning effort is threaded the same way: `--effort low|medium|high|xhigh|max` (Codex has no `xhigh`/`max`; both map to its `high`). Defaults live in config and in the agent-type files.
 
+Set `model: codex:<model>` or `model: lmstudio:<model-id>` in `~/.itsybitsy/agent-types/system-coordinator.md` or `repo-coordinator.md` to choose either backend for that coordinator. The next launch reads the setting. LM Studio uses the Codex CLI with the local LM Studio server. Repo coordinators run in the main checkout with coordinator permissions.
+
 ### Telegram (optional)
 
 Set a bot token (`ib config set channels.telegram.bot_token <token>`) and allow your chat (`ib tgallow <chat_id>`), and itsybitsy becomes a two-way bridge: messages from your phone are delivered to the system coordinator, and the system coordinator can reply with `ib tgsend`, react with `ib tgreact`, and send files with `ib tgsendfile`. Other agents cannot use these three commands. Attachments, reactions, and a few slash commands (`/restart`, `/context`, `/compact`) work in both directions.
+
+The bridge runs in `ib watch` for all three coordinator backends. With Codex and LM Studio, `/context` reports the context gauge when available, `/clear` starts a fresh session, and `/compact` requests compaction without extra arguments.
 
 ## The dashboard
 

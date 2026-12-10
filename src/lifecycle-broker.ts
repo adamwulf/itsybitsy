@@ -78,7 +78,7 @@ import { listRepos, repoDisplayName } from "./registry";
 import { boundedBrokerTargetReader, brokerAgentDirectory, validBrokerAddress, withReadBrokerLookup } from "./read-broker-context";
 import { isSandboxedProcess } from "./sandbox-detect";
 import { resolveSandboxEnabled } from "./sandbox";
-import { CallerRegistryReadError } from "./no-worktree-caller";
+import { CallerRegistryReadError, isSharedCodexCoordinator } from "./no-worktree-caller";
 import {
   brokerFail,
   isSameDirectory,
@@ -259,6 +259,14 @@ export async function routeLifecycleThroughWatchdog(
   command: LifecycleCommand,
   deps: SpawnClientDeps = {},
 ): Promise<IbCommandResult | null> {
+  if (process.env[runtimeNames.SHARED_CODEX_LAUNCH_ENV] === "1") {
+    // Stay on the normal direct path to the main checkout, but never fall
+    // through as a human if the shared caller's process cannot be verified.
+    const caller = await (deps.resolveCaller ?? resolveCallerAgentContext)(deps.cwd ?? process.cwd()).catch(() => null);
+    return caller?.verifiedAncestry && isSharedCodexCoordinator(caller.meta)
+      ? null
+      : brokerFail(`Error: cannot verify the shared-checkout Codex coordinator for 'ib ${command.op}'`);
+  }
   if (!isSandboxedProcess()) return null;
   if (command.op === "rehire" || !command.resolveAddress) {
     const caller = await resolveRoutedCaller(deps);

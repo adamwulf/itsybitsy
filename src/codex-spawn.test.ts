@@ -10,7 +10,7 @@
  */
 
 import { test, expect, describe, beforeEach, afterEach } from "bun:test";
-import { mkdtemp, rm, mkdir } from "fs/promises";
+import { chmod, mkdtemp, rm, mkdir, realpath } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
 import {
@@ -47,6 +47,48 @@ const unwrappedLaunchLines = (content: string) =>
 // Every shell-quoted permission-profile `-c` payload, in order.
 const profileFlags = (content: string) =>
   content.match(/'(?:default_permissions|permissions\.itsybitsy_agent)[^']*'/g) ?? [];
+
+test.each(["start", "resume"])("shared checkout %s records the same PID before execing Codex", async (phase) => {
+  const root = await mkdtemp(join(tmpdir(), "ib-codex-shared-script-"));
+  try {
+    const checkout = join(root, "shared checkout");
+    const agentDir = join(root, "runtime");
+    await mkdir(checkout);
+    await mkdir(agentDir);
+    const pidFile = join(agentDir, "recorded-pid");
+    const observation = join(agentDir, "observed-launch");
+    const fakeIb = join(root, "record-pid");
+    const fakeCodex = join(root, "fake codex");
+    const exitScript = join(agentDir, "exit-check.sh");
+    await Bun.write(fakeIb, `#!/bin/sh
+[ "$1" = write-pid ] && [ "$2" = project ] || exit 80
+printf '%s\\n' "$3" > ${shellQuote(pidFile)}
+`);
+    await Bun.write(fakeCodex, `#!/bin/sh
+[ "$$" = "$(cat ${shellQuote(pidFile)})" ] || exit 81
+printf '%s\\n%s\\n' "$(pwd -P)" "$1" > ${shellQuote(observation)}
+`);
+    await Bun.write(exitScript, "#!/bin/sh\nexit 0\n");
+    for (const path of [fakeIb, fakeCodex, exitScript]) await chmod(path, 0o755);
+    const prompt = join(agentDir, "prompt.txt");
+    await Bun.write(prompt, "Coordinate the 'review'.\n");
+    const common = {
+      ...disabledFields(), agentId: "project", ibBinaryPath: fakeIb, agentDir,
+      sharedCheckout: { path: checkout, codexBinary: fakeCodex }, codexModel: "gpt-5.4-mini",
+      absMetaJson: join(agentDir, "meta.json"), absExitScript: exitScript,
+      absAgentLog: join(agentDir, "agent.log"), absStderrLog: join(agentDir, "stderr.log"),
+    };
+    const script = join(agentDir, `${phase}.sh`);
+    await Bun.write(script, phase === "start" ? buildCodexStartContent({ ...common, absPromptFile: prompt })
+      : buildCodexResumeContent({ ...common, codexSessionId: "019e7b21-cb7d-7f23-8674-11036ed141ef" }));
+    const proc = Bun.spawn(["/bin/bash", script], { cwd: root, env: { PATH: "/usr/bin:/bin" }, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    expect(await proc.exited).toBe(0);
+    const actual = await Bun.file(observation).text();
+    expect(actual.trim().split("\n")).toEqual([await realpath(checkout), phase === "start" ? "-m" : "resume"]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 
 describe("buildCodexStartContent — launch line", () => {
   const baseInput = () => ({

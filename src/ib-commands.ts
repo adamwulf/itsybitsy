@@ -14,12 +14,14 @@ import { worktreeHookPaths, worktreeHookPreamble, waitForWorktreeHooks } from ".
  * All commands are implemented natively — no ib CLI dependency.
  */
 
-import { join, dirname, resolve, basename } from "path";
+import { join, dirname, resolve, basename, isAbsolute } from "path";
+import { tmpdir } from "os";
 import {
   readdir,
   chmod,
   rm,
   mkdir,
+  mkdtemp,
   rename,
   stat,
   cp,
@@ -112,6 +114,7 @@ import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { isCodexBackedCli, metadataCliOrClaude, parseModel, mapEffortForCodex, type AgentCli } from "./agent-cli";
 import { resolveLmStudioModel, detectLmStudioContextWindow } from "./lmstudio";
 import { claudeProjectDirFor, claudeScratchpadDirFor, agyStateDirFor } from "./hooks/paths-table";
+import { CODEX_PREFLIGHT_DIR_ENV } from "./hooks/agent-context";
 import {
   buildHooksBlock,
   buildStatusLine,
@@ -756,6 +759,9 @@ export async function rehireAgent(
 
   const archived = selected.archive;
   const manifest = archived.manifest!;
+  if (archived.meta.agentType === REPO_COORDINATOR_TYPE && (await checkCoordinatorExists(archived.repoPath)).exists) {
+    return { ok: false, exitCode: 1, stdout: "", stderr: "This repository already has a repo coordinator" };
+  }
   if (archived.meta.worktree === false || manifest.worktree === false) {
     const archivedModel = archived.meta.model && archived.meta.model !== "null"
       ? archived.meta.model
@@ -773,7 +779,7 @@ export async function rehireAgent(
         };
       }
     }
-    if (archivedCli !== "claude") {
+    if (!supportsSharedCheckout(archivedCli, archived.meta.agentType)) {
       return {
         ok: false,
         exitCode: 1,
@@ -1314,6 +1320,7 @@ async function prepareSandbox(
   canSpawnChildren: boolean,
   agentCli: AgentCli,
   worktreeHooks: string[],
+  proposalDir?: string,
 ): Promise<PreparedSandbox> {
   const platform = sandboxPlatformOverride ?? process.platform;
   const sandboxExecPath = await resolveSandboxExecPath(runner, { platform });
@@ -1360,8 +1367,9 @@ async function prepareSandbox(
   // the agent directory, and the tag never appears on a command line.
   const profile = generateProfile(config, paths, params, newSandboxTag());
   const parameterValues = sandboxProfileParameterValues(paths, params);
-  const profilePath = sandboxProfilePath(agentDir);
-  const domainsPath = join(agentDir, "sandbox-domains.txt");
+  const runtimeDir = proposalDir ?? agentDir;
+  const profilePath = sandboxProfilePath(runtimeDir);
+  const domainsPath = join(runtimeDir, "sandbox-domains.txt");
   mkdirSync(dirname(profilePath), { recursive: true, mode: 0o700 });
   writeFileSync(profilePath, profile, { mode: 0o600 });
   await Bun.write(domainsPath, config.domains.length > 0 ? `${config.domains.join("\n")}\n` : "");
@@ -1644,38 +1652,28 @@ export async function nukeAllAgents(repoPath: string): Promise<IbCommandResult> 
 /**
  * Reset (kill + respawn) a per-repo coordinator.
  *
- * Tears down the existing coordinator and immediately spawns a fresh one.
- * The new coordinator's settings.local.json is rebuilt from current sources
- * (hardcoded constants + _all.md + repo-coordinator.md), so any edits to those
- * files are picked up. Hooks block is rebuilt fresh too. Agent ID stays the
- * same (it's keyed to the repo folder name, see getCoordinatorAgentId).
+ * Prepares a fresh coordinator from the current type, model, and policy.
+ * The spawn pipeline tears down the existing process and its descendants
+ * after preflight. The replacement keeps the same coordinator ID.
  *
  * Caller must have already verified `agent.meta.agentType === REPO_COORDINATOR_TYPE`.
  */
 async function resetCoordinator(agent: Agent): Promise<IbCommandResult> {
-  // Tear down the existing coordinator: kill tmux session, claude process,
-  // watchdog, and remove the agent dir. nukeAgent recurses through descendants,
-  // so any workers the coordinator has spawned will be torn down too — that is
-  // intentional. A coordinator reset abandons its in-flight work; the new
-  // coordinator starts with a clean slate and no inherited child agents.
-  const nukeResult = await nukeAgent(agent);
-  if (!nukeResult.ok) {
-    return { ok: false, exitCode: 1, stdout: "", stderr: `Reset failed during teardown: ${nukeResult.stderr || nukeResult.stdout}` };
-  }
-
-  // Spawn a fresh coordinator. newAgent's coordinator path generates the
-  // agent ID from the repo folder name, so it lands at the same ID we just
-  // tore down.
-  const cleanupWarnings = nukeResult.stderr;
-  const spawnResult = await newAgent(
+  const warnings: string[] = [];
+  const spawnResult = await spawnAgent(
     agent.repoPath,
     "You are the per-repo coordinator. Await instructions.",
-    { type: REPO_COORDINATOR_TYPE },
+    // This is a replacement of the already selected coordinator, not a
+    // child spawn attributed to the shell that requested the reset.
+    { type: REPO_COORDINATOR_TYPE, _trustedCaller: null },
+    warnings,
+    agent,
   ).catch(err => ({
     ok: false,
     stderr: err instanceof Error ? err.message : String(err),
     stdout: "",
   }));
+  const cleanupWarnings = warnings.join("\n");
   if (!spawnResult.ok) {
     return {
       ok: false,
@@ -1688,6 +1686,10 @@ async function resetCoordinator(agent: Agent): Promise<IbCommandResult> {
   }
 
   return { ok: true, exitCode: 0, stdout: `Reset coordinator ${agent.id}`, stderr: cleanupWarnings, cleanupWarnings };
+}
+
+function supportsSharedCheckout(cli: AgentCli, agentType: unknown): boolean {
+  return cli === "claude" || (agentType === REPO_COORDINATOR_TYPE && (cli === "codex" || cli === "lmstudio"));
 }
 
 /**
@@ -1726,10 +1728,7 @@ export async function resumeAgent(
     return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' not found` };
   }
 
-  // Parse the persisted CLI before any resume mutation. Legacy non-Claude
-  // worktree:false metadata is unsafe to replay: Codex/Fugu prechecks assume
-  // a per-agent worktree, and agy would install hook/rule files in the shared
-  // repo.
+  // Parse the persisted CLI before any resume mutation.
   const rawModel = agent.meta.model && agent.meta.model !== "null" ? agent.meta.model : "";
   if (rawModel && !isValidModel(rawModel)) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Invalid model name: ${rawModel}` };
@@ -1750,7 +1749,7 @@ export async function resumeAgent(
       };
     }
   }
-  if (agent.meta.worktree === false && resumeCli !== "claude") {
+  if (agent.meta.worktree === false && !supportsSharedCheckout(resumeCli, agent.meta.agentType)) {
     return {
       ok: false,
       exitCode: 1,
@@ -1840,11 +1839,27 @@ export async function resumeAgent(
 
     // Determine work dir
     const repoDir = join(agentDir, "repo");
-    let workPath = repoDir;
-    try {
-      await readdir(repoDir);
-    } catch {
-      workPath = agent.repoPath;
+    let workPath = agent.repoPath;
+    if (agent.meta.worktree !== false) {
+      try {
+        await readdir(repoDir);
+        workPath = repoDir;
+      } catch { /* regular resume reports a missing checkout in its launcher checks */ }
+    }
+
+    const sharedCodex = isCodexBackedCli(resumeCli) && agent.meta.worktree === false;
+    let sharedCodexBinary: string | undefined;
+    if (sharedCodex) {
+      try {
+        sharedCodexBinary = await resolveCoordinatorCodexBinary(nukeResumeSpawnCtx);
+        if (resumeCli === "lmstudio") {
+          const selection = await resolveLmStudioModel(modelFlagValue);
+          if ("error" in selection) throw new Error(selection.error);
+          if (selection.model !== modelFlagValue) throw new Error("LM Studio rehire requires the exact model saved with the session");
+        }
+      } catch (err) {
+        return { ok: false, exitCode: 1, stdout: "", stderr: String(err) };
+      }
     }
 
     // Resume replays the frozen, resolved toggle from meta.json. An explicit
@@ -2018,26 +2033,12 @@ export async function resumeAgent(
       //
       // On precheck failure: refuse the resume cleanly. Do NOT touch the
       // worktree — it is the user's existing agent state, not ours to nuke.
-      const codexPrecheckEvents = ["codex-pre-tool-use", "codex-session-start", "codex-user-prompt-submit", "codex-stop"];
-      for (const event of codexPrecheckEvents) {
-        // Route through dispatcherDryRunSpawnCtx with cwd=workPath so the dry-run
-        // subprocess's process.cwd() lands inside the agent's worktree —
-        // identical reason to the newAgent path above (resolveAgentDir's
-        // cwd regex must match `/\.itsybitsy\/agents/`).
-        const result = await dispatcherDryRunSpawnCtx.run(
-          [codexIbBinaryPath, "hooks", event, agent.id, "--dry-run"],
-          workPath,
-        );
-        if (result.exitCode !== 0) {
-          const errMsg = result.stderr.trim() || `dispatcher precheck failed with exit code ${result.exitCode}`;
-          await logAgent(agentDir, `[resume] codex dispatcher precheck failed for ${event}: ${errMsg}`);
-          return {
-            ok: false,
-            exitCode: 1,
-            stdout: "",
-            stderr: `Error: codex dispatcher precheck failed (${event}): ${errMsg}`,
-          };
-        }
+      try {
+        await preflightCodexHooks(codexIbBinaryPath, agent.id, workPath, sharedCodex ? agentDir : undefined);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        await logAgent(agentDir, `[resume] ${message}`);
+        return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${message}` };
       }
 
       const codexGitRoots = await resolveCodexGitRoots(nukeResumeSpawnCtx, workPath, !frozenConfig.enabled);
@@ -2062,8 +2063,8 @@ export async function resumeAgent(
       // a repo registered at a non-git-root path would yield different
       // grants on spawn vs resume.
       const resumeParentRepoPath = (await resolveGitRoot(agent.repoPath)) || agent.repoPath;
-      const codexParentRepoSubdirs = await deriveCodexParentRepoRoots(resumeParentRepoPath);
-      const codexExtraWritableRoots = [
+      const codexParentRepoSubdirs = sharedCodex ? [] : await deriveCodexParentRepoRoots(resumeParentRepoPath);
+      const codexExtraWritableRoots = sharedCodex ? [] : [
         codexGitRoots.commonDir,
         ...codexParentRepoSubdirs,
       ];
@@ -2088,6 +2089,7 @@ export async function resumeAgent(
           agentId: agent.id,
           ibBinaryPath: codexIbBinaryPath,
           agentDir,
+          sharedCheckout: sharedCodexBinary ? { path: workPath, codexBinary: sharedCodexBinary } : undefined,
           codexSessionId,
           // Re-apply the launch settings saved in agent metadata.
           codexEffort: resumeEffort ? mapEffortForCodex(resumeEffort) : undefined,
@@ -5868,14 +5870,18 @@ export function resetNewAgentNoWorktreeCallerResolver(): void {
 export type DispatcherDryRunFn = (
   cmd: string[],
   cwd: string,
+  proposalDir?: string,
 ) => import("./types").SpawnResult;
 
 // stdin: "ignore" — same discipline as the `agy --version` probe. The dry-run
 // companion feeds the handler a synthetic payload (it never reads real stdin),
 // so closing the child's stdin is belt-and-suspenders that costs nothing and
 // guarantees the precheck subprocess can't inherit an open stdin pipe.
-const defaultDispatcherDryRunFn: DispatcherDryRunFn = (cmd, cwd) =>
-  Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore", cwd }) as import("./types").SpawnResult;
+const defaultDispatcherDryRunFn: DispatcherDryRunFn = (cmd, cwd, proposalDir) =>
+  Bun.spawn(cmd, {
+    stdout: "pipe", stderr: "pipe", stdin: "ignore", cwd,
+    env: { ...process.env, [CODEX_PREFLIGHT_DIR_ENV]: proposalDir },
+  }) as import("./types").SpawnResult;
 
 /**
  * Hard timeout for a single `ib hooks <event> --dry-run` precheck subprocess.
@@ -5902,8 +5908,9 @@ class DispatcherDryRunContext {
     cmd: string[],
     cwd: string,
     timeoutMs: number = DISPATCHER_DRY_RUN_TIMEOUT_MS,
+    proposalDir?: string,
   ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
-    const proc = this._fn(cmd, cwd);
+    const proc = this._fn(cmd, cwd, proposalDir);
     const drain: Promise<{ stdout: string; stderr: string; exitCode: number } | null> = (async () => {
       const [stdout, stderr] = await Promise.all([
         new Response(proc.stdout).text(),
@@ -5933,6 +5940,25 @@ class DispatcherDryRunContext {
 
 /** Spawn context for the shared codex/agy spawn- and resume-time dispatcher dry-run precheck. */
 export const dispatcherDryRunSpawnCtx = new DispatcherDryRunContext();
+
+async function preflightCodexHooks(ib: string, id: string, cwd: string, proposalDir?: string): Promise<void> {
+  for (const event of ["pre-tool-use", "session-start", "user-prompt-submit", "stop"]) {
+    const hook = `codex-${event}`;
+    const result = await dispatcherDryRunSpawnCtx.run([ib, "hooks", hook, id, "--dry-run"], cwd, undefined, proposalDir);
+    if (result.exitCode !== 0) {
+      throw new Error(`codex dispatcher precheck failed (${hook}): ${result.stderr || `exit code ${result.exitCode}`}`);
+    }
+  }
+}
+
+async function resolveCoordinatorCodexBinary(runner: SandboxCommandRunner): Promise<string> {
+  const result = await runner.run(["which", "codex"]);
+  const binary = result.stdout.trim();
+  if (result.exitCode !== 0 || !isAbsolute(binary) || !isValidShellPath(binary)) {
+    throw new Error("Codex CLI not found on PATH. Install codex before launching a Codex or LM Studio repo coordinator.");
+  }
+  return binary;
+}
 
 /** Override the dispatcher dry-run spawn runner (for testing). */
 export function setDispatcherDryRunSpawnRunner(fn: DispatcherDryRunFn): void {
@@ -6842,6 +6868,7 @@ async function spawnAgent(
   prompt: string,
   opts: NewAgentOptions | undefined,
   cleanupWarnings: string[],
+  replacing?: Agent,
 ): Promise<IbCommandResult> {
   // 1. Validate prompt
   if (!prompt || !prompt.trim()) {
@@ -6957,7 +6984,10 @@ async function spawnAgent(
   // Coordinator one-per-repo check
   if (coordinatorMode) {
     const coordStatus = await checkCoordinatorExists(rootRepoPath);
-    if (coordStatus.exists) {
+    if (replacing && (!coordStatus.exists || coordStatus.agentId !== replacing.id)) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: "The current repo coordinator changed during reset" };
+    }
+    if (coordStatus.exists && !replacing) {
       // Idempotent no-op per SPEC §12.2.3
       const repoName = rootRepoPath.split("/").pop() ?? rootRepoPath;
       return { ok: true, exitCode: 0, stdout: coordStatus.agentId, stderr: `Coordinator already exists for ${repoName}` };
@@ -7089,6 +7119,7 @@ async function spawnAgent(
   }
 
   // 4. Validate manager
+  let managerSharesRepoCheckout = false;
   if (manager) {
     if (opts?.manager) {
       const { resolveAgentTarget } = await import("./resolve-target");
@@ -7112,6 +7143,7 @@ async function spawnAgent(
       if (managerMeta.worker === true && managerMeta.canSpawnChildren !== true) {
         return { ok: false, exitCode: 1, stdout: "", stderr: `Error: '${manager}' is a worker agent and cannot manage sub-agents` };
       }
+      managerSharesRepoCheckout = managerMeta.worktree === false && managerMeta.agentType === REPO_COORDINATOR_TYPE;
     } catch { /* ignore */ }
   }
 
@@ -7125,7 +7157,7 @@ async function spawnAgent(
   // back to rootRepoPath rather than crashing — better to surface stale
   // host-repo dirt than to break the spawn entirely.
   let dirtyCheckPath = rootRepoPath;
-  if (manager) {
+  if (manager && !managerSharesRepoCheckout) {
     const parentWorktree = runtimeNames.agentWorktree(rootRepoPath, manager);
     const parentExists = await stat(parentWorktree).then(() => true).catch(() => false);
     if (parentExists) dirtyCheckPath = parentWorktree;
@@ -7272,12 +7304,9 @@ async function spawnAgent(
   const agentCli = parsed.cli;
   let modelFlagValue = parsed.model;
 
-  // Claude is the only CLI whose hook/settings lifecycle supports sharing the
-  // main checkout. Codex/Fugu require their worktree `.codex/` gitignore entry
-  // + inline hook precheck, and agy requires its worktree hook/rule files. Refuse the unsafe
-  // shape before creating an agent directory, changing shared settings, or
-  // invoking a CLI-specific builder.
-  if (opts?.noWorktree === true && agentCli !== "claude") {
+  // Standalone --no-worktree remains Claude-only. Only the repo coordinator
+  // has a Codex path whose generated policy and hooks support a shared checkout.
+  if (!useWorktree && !supportsSharedCheckout(agentCli, typeName) && !coordinatorMode) {
     return {
       ok: false,
       exitCode: 1,
@@ -7307,20 +7336,15 @@ async function spawnAgent(
   // precheck is deferred until after agentDir is created so we can clean
   // it up uniformly with the rest of the spawn-failure paths.
   //
-  // Codex + per-repo coordinator is rejected up-front (SPEC §D9 stub).
-  // The system coordinator path (coordinator.ts:spawnCoordinator) has the
-  // same guard, but per-repo coordinators reach `newAgent` directly with
-  // coordinatorMode=true, so we need a guard HERE — without it the spawn
-  // would skip the useWorktree branch (.gitignore, precheck)
-  // and produce a broken half-codex coordinator.
   let codexIbBinaryPath: string | null = null;
+  let sharedCodexBinary: string | undefined;
   if (isCodexBackedCli(agentCli)) {
-    if (coordinatorMode) {
+    if (coordinatorMode && !supportsSharedCheckout(agentCli, typeName)) {
       return {
         ok: false,
         exitCode: 1,
         stdout: "",
-        stderr: `codex coordinators not yet implemented (per SPEC D9 stub); the coordinator agent-type file must declare a claude:<model> form. Pending Phase 9 coordinator support.`,
+        stderr: "Fugu coordinators are unsupported; use claude:<model>, codex:<model>, or lmstudio:<model-id>",
       };
     }
     const { resolveIbBinaryPath } = await import("./codex-spawn");
@@ -7342,6 +7366,14 @@ async function spawnAgent(
         stderr: `Error: Unsafe ib binary path for codex launch: ${JSON.stringify(codexIbBinaryPath)} contains quotes, backslashes, or control characters. Reinstall ib to a path made of printable ASCII with no apostrophes, quotes, or backslashes.`,
       };
     }
+    if (coordinatorMode) {
+      if (!queueRepo) return { ok: false, exitCode: 1, stdout: "", stderr: "Register the repository with ib add before launching a Codex repo coordinator." };
+      try {
+        sharedCodexBinary = await resolveCoordinatorCodexBinary(newAgentSpawnCtx);
+      } catch (err) {
+        return { ok: false, exitCode: 1, stdout: "", stderr: String(err) };
+      }
+    }
   }
 
   // Antigravity CLI (`agy`) spawn-path preconditions (SPEC-ANTIGRAVITY-CLI.md
@@ -7352,7 +7384,7 @@ async function spawnAgent(
   let agyIbBinaryPath: string | null = null;
   let agyVersion = "";
   if (agentCli === "agy") {
-    // agy coordinators are not implemented yet (mirrors the codex D9 stub) — a
+    // agy coordinators are not implemented — a
     // per-repo coordinator reaches newAgent directly with coordinatorMode=true,
     // so refuse here before any side-effect rather than build a broken half-agy
     // coordinator.
@@ -7361,7 +7393,7 @@ async function spawnAgent(
         ok: false,
         exitCode: 1,
         stdout: "",
-        stderr: "agy coordinators not yet implemented; use claude:<model>",
+        stderr: "agy coordinators not yet implemented; use claude:<model>, codex:<model>, or lmstudio:<model-id>",
       };
     }
     const { resolveIbBinaryPath } = await import("./codex-spawn");
@@ -7504,7 +7536,9 @@ async function spawnAgent(
 
   // 8. Generate agent ID
   let id: string;
-  if (coordinatorMode) {
+  if (replacing) {
+    id = replacing.id;
+  } else if (coordinatorMode) {
     id = getCoordinatorAgentId(rootRepoPath);
     // Collision handling: if a non-coordinator agent already has that ID,
     // append a random 4-char hex suffix
@@ -7566,13 +7600,15 @@ async function spawnAgent(
   // 9. Uniqueness check
   const agentDir = join(agentsDir, id);
   const dirExists = await Bun.file(join(agentDir, "meta.json")).exists().catch(() => false);
-  if (dirExists) {
+  if (dirExists && !replacing) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Error: agent '${id}' already exists` };
   }
   // Check tmux session
-  const hasSessionResult = await newAgentSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]);
-  if (hasSessionResult.exitCode === 0) {
-    return { ok: false, exitCode: 1, stdout: "", stderr: `Error: agent '${id}' already exists` };
+  if (!replacing || replacing.meta.tmux_session !== tmuxSession) {
+    const hasSessionResult = await newAgentSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]);
+    if (hasSessionResult.exitCode === 0) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Error: agent '${id}' already exists` };
+    }
   }
   // Nickname collision: a new agent's id must not equal any existing agent's
   // nickname (symmetric with the nickname validator rejecting nickname == id).
@@ -7585,36 +7621,12 @@ async function spawnAgent(
       repos.map((r) => ({ path: r.path, name: repoDisplayName(r) })),
       false,
     );
-    const nickCollision = existingAgents.find((a) => a.meta.nickname === id);
+    const nickCollision = existingAgents.find((a) => a.meta.nickname === id &&
+      !(replacing && a.id === replacing.id && sameRepoPath(a.repoPath, replacing.repoPath)));
     if (nickCollision) {
       return { ok: false, exitCode: 1, stdout: "", stderr: `Error: agent name "${id}" collides with an existing agent nickname (${nickCollision.id})` };
     }
   }
-
-  // 10. Allocate lifecycle directories only after the queue identity is valid.
-  const queueDir = queueDirForKey(queueKey, id);
-  await mkdir(dirname(queueDir), { recursive: true });
-  try {
-    await mkdir(queueDir);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-    return { ok: false, exitCode: 1, stdout: "", stderr: `Cannot spawn '${id}': queue directory already exists at ${queueDir}` };
-  }
-  // Only this spawn reserved the leaf. Release it on every refusal or thrown
-  // error until the verified tmux session takes ownership.
-  await using reservation = {
-    committed: false,
-    async [Symbol.asyncDispose]() {
-      if (this.committed) return;
-      try {
-        await rm(queueDir, { recursive: true, force: true });
-      } catch (err) {
-        cleanupWarnings.push(`Warning: could not remove reserved queue directory ${queueDir}: ${err}`);
-      }
-    },
-  };
-  await mkdir(archiveDir, { recursive: true });
-  await mkdir(agentDir, { recursive: true });
 
   // Prefer spawnedBy; fall back to --manager flag.
   // @-prefixed sentinels (e.g. @system, @<coordinator id>) and null repo_path are
@@ -7716,6 +7728,76 @@ async function spawnAgent(
       agentTypeDef.toolsIgnoringPaths,
     ]);
   }
+  let preparedSandbox: PreparedSandbox | null = null;
+  let sharedCodexStartContent: string | undefined;
+  if (sharedCodexBinary && isCodexBackedCli(agentCli)) {
+    const proposalDir = await mkdtemp(join(tmpdir(), "ib-codex-coordinator-"));
+    try {
+      await Bun.write(join(proposalDir, "meta.json"), JSON.stringify(initialMetaJson));
+      await preflightCodexHooks(codexIbBinaryPath!, id, workPath, proposalDir);
+      const gitRoots = await resolveCodexGitRoots(newAgentSpawnCtx, workPath, !resolvedSandboxConfig.enabled);
+      if (!gitRoots.ok) throw new Error(gitRoots.error);
+      if (resolvedSandboxConfig.enabled) {
+        preparedSandbox = await prepareSandbox(newAgentSpawnCtx, resolvedSandboxConfig, resolvedPathsConfig,
+          agentDir, workPath, rootRepoPath, await metaCanSpawnChildren(initialMetaJson), agentCli, [], proposalDir);
+        preparedSandbox.profilePath = sandboxProfilePath(agentDir);
+        preparedSandbox.domainsPath = join(agentDir, "sandbox-domains.txt");
+        initialMetaJson.sandbox_proxy_port = preparedSandbox.proxyPort;
+      }
+      const { buildCodexStartContent } = await import("./codex-spawn");
+      sharedCodexStartContent = buildCodexStartContent({
+        agentId: id, ibBinaryPath: codexIbBinaryPath!, agentDir,
+        sharedCheckout: { path: workPath, codexBinary: sharedCodexBinary },
+        codexModel: modelFlagValue, codexEffort: mapEffortForCodex(effort),
+        cli: agentCli,
+        contextWindow: agentCli === "lmstudio" ? await detectLmStudioContextWindow(modelFlagValue) : undefined,
+        absPromptFile: join(agentDir, "prompt.txt"), absMetaJson: join(agentDir, "meta.json"),
+        absExitScript: join(agentDir, "exit-check.sh"), absAgentLog: join(agentDir, "agent.log"),
+        absStderrLog: join(agentDir, "claude.stderr.log"), gitRoots: gitRoots.profileGitRoots,
+        pathGrants: codexPathGrants, sandboxEnabled: resolvedSandboxConfig.enabled,
+        sandboxScriptPreamble: preparedSandbox ? sandboxProxyScriptPreamble({ agentDir, port: preparedSandbox.proxyPort, agentId: id }) + sandboxDenialScriptPreamble(agentDir) : undefined,
+        sandboxExecPrefix: preparedSandbox ? sandboxDenialExecPrefix(sandboxExecShellPrefix(preparedSandbox.profilePath,
+          preparedSandbox.parameterValues, preparedSandbox.sandboxExecPath)) : undefined,
+      });
+    } catch (error) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Error: ${error instanceof Error ? error.message : String(error)}` };
+    } finally {
+      removeSandboxProfile(proposalDir);
+      await rm(proposalDir, { recursive: true, force: true });
+    }
+  }
+
+  // Reset keeps the live record and its children until the replacement has
+  // passed model selection, the dispatcher checks, and sandbox compilation.
+  if (replacing) {
+    const result = await nukeAgent(replacing);
+    if (!result.ok) return { ...result, stderr: `Reset failed during teardown: ${result.stderr || result.stdout}` };
+    if (result.stderr) cleanupWarnings.push(result.stderr);
+  }
+
+  const queueDir = queueDirForKey(queueKey, id);
+  await mkdir(dirname(queueDir), { recursive: true });
+  try {
+    await mkdir(queueDir);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    return { ok: false, exitCode: 1, stdout: "", stderr: `Cannot spawn '${id}': queue directory already exists at ${queueDir}` };
+  }
+  // Only this spawn reserved the leaf. Release it on every refusal or thrown
+  // error until the verified tmux session takes ownership.
+  await using reservation = {
+    committed: false,
+    async [Symbol.asyncDispose]() {
+      if (this.committed) return;
+      try {
+        await rm(queueDir, { recursive: true, force: true });
+      } catch (err) {
+        cleanupWarnings.push(`Warning: could not remove reserved queue directory ${queueDir}: ${err}`);
+      }
+    },
+  };
+  await mkdir(archiveDir, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
   await timed("new-agent", "meta-write", () => writeMetaJsonAtomic(agentDir, initialMetaJson));
 
   // 11. Create git worktree if requested
@@ -7787,12 +7869,12 @@ async function spawnAgent(
     }
   }
 
-  const baseRefForLog = manager ? `agent/${manager}` : "HEAD";
+  const baseRef = manager && !managerSharesRepoCheckout ? `agent/${manager}` : "HEAD";
   await logSpawn(
     agentDir,
     spawnerAgentDir,
     id,
-    `start id=${id} repo=${rootRepoPath} worktree=${useWorktree} coordinator=${coordinatorMode} worker=${isLeafAgent} manager=${manager || "null"} baseRef=${useWorktree ? baseRefForLog : "n/a"}`,
+    `start id=${id} repo=${rootRepoPath} worktree=${useWorktree} coordinator=${coordinatorMode} worker=${isLeafAgent} manager=${manager || "null"} baseRef=${useWorktree ? baseRef : "n/a"}`,
   );
   if (useWorktree) {
     // Self-healing: discard stale worktree metadata pointing at paths that no longer exist.
@@ -7851,7 +7933,6 @@ async function spawnAgent(
       await logSpawn(agentDir, spawnerAgentDir, id, `self-heal: removed residual repo dir ${repoPath}`);
     }
 
-    const baseRef = manager ? `agent/${manager}` : "HEAD";
     // Bracket-log the slow worktree-add. On large repos this can take 60-90s,
     // and if the spawn process crashes or hangs, the LAST log line is what
     // tells us where it died. The "completes" line below logs after.
@@ -7882,10 +7963,6 @@ async function spawnAgent(
       // text comes from the codex SessionStart hook, as for claude; nothing
       // is written into the worktree: codex reads the repo's own AGENTS.md
       // natively.
-      // Coordinator+codex was rejected up-front in the codex precondition
-      // block above (SPEC §D9 stub) — both the system coordinator (handled
-      // in coordinator.ts) and the per-repo coordinator (handled here in
-      // newAgent) refuse codex models before any side-effects.
       const { appendCodexGitignoreEntry } = await import("./codex-spawn");
       try {
         const giResult = await appendCodexGitignoreEntry(workPath);
@@ -8121,7 +8198,7 @@ async function spawnAgent(
       const settingsContent = await buildAgentSettings(rootRepoPath, managerOrWorker, id, configAllow, configDeny);
       await Bun.write(join(agentDir, "repo", ".claude", "settings.local.json"), settingsContent);
     }
-  } else if (coordinatorMode) {
+  } else if (coordinatorMode && agentCli === "claude") {
     // Per-repo coordinator: write settings (permissions + hooks) into the
     // coordinator's own agent dir, NOT the repo's .claude/settings.local.json.
     // Writing into the repo would pollute every non-coordinator Claude session
@@ -8173,8 +8250,17 @@ async function spawnAgent(
   // resolved policy enables it. Enabled-mode setup remains fail-closed; an
   // error never falls back to a bare launch. Explicit disabled mode skips this
   // entire path while retaining the CLI hook boundary.
-  let preparedSandbox: PreparedSandbox | null = null;
-  if (resolvedSandboxConfig.enabled) {
+  if (preparedSandbox) {
+    try {
+      mkdirSync(dirname(preparedSandbox.profilePath), { recursive: true, mode: 0o700 });
+      writeFileSync(preparedSandbox.profilePath, preparedSandbox.profile, { mode: 0o600 });
+      const domains = preparedSandbox.config.domains;
+      await Bun.write(preparedSandbox.domainsPath, domains.length ? `${domains.join("\n")}\n` : "");
+    } catch (err) {
+      await cleanupOnFailure();
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Error installing coordinator sandbox: ${String(err)}` };
+    }
+  } else if (resolvedSandboxConfig.enabled) {
     try {
       // Resolve spawn capability from the frozen meta (per-agent override, then
       // the type). A spawner gets REPOAGENTS + PARENTCLAUDE writable and keeps
@@ -8242,7 +8328,7 @@ async function spawnAgent(
     if (createPRs && hasGh && hasRemote) {
       completionInstructions = `\nWhen completing: after merging all sub-agents, create a pull request with \`gh pr create --title "<title>" --body "<description>"\`.`;
     }
-  } else if (!useWorktree) {
+  } else if (!useWorktree && !sharedCodexBinary) {
     completionInstructions = `You are running as agent ${id} in the main repository (no worktree).
 When your task is complete:
 1. Commit any changes you made (git add && git commit)
@@ -8384,7 +8470,9 @@ echo ""
   const setupAttempt = crypto.randomUUID();
   const startHooks = worktreeHookPreamble(worktreeHooks, rootRepoPath, workPath, preparedSandbox, setupAttempt);
   let startContent: string;
-  if (isCodexBackedCli(agentCli)) {
+  if (sharedCodexStartContent) {
+    startContent = sharedCodexStartContent;
+  } else if (isCodexBackedCli(agentCli)) {
     // Codex spawn branch — the builder owns Codex's native approval/sandbox
     // arguments in both kernel modes. Sandbox disablement removes only our
     // Seatbelt wrapper; Codex keeps its own sandbox through the itsybitsy

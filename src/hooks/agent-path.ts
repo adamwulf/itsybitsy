@@ -16,7 +16,7 @@ import { readdir, realpath, stat } from "fs/promises";
 import { logAgent } from "../agent-lifecycle";
 import { isSandboxedProcess } from "../sandbox-detect";
 import { writeAgentState, type Agent } from "../agents";
-import { isValidAgentId, isValidPeerSenderIdSegment } from "../validation";
+import { isValidAgentId, isValidPeerSenderIdSegment, shellQuote } from "../validation";
 import { allowListDenialReason, checkGitDirectoryFlags, formatDenialLog, resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./shared";
 import { AGY_WORKTREE_FILES } from "../agy-worktree-files";
 import { heredocBodyRanges } from "./shell-metachar";
@@ -739,6 +739,24 @@ function tokenizeBashPaths(command: string, skipLeadingContinuations = false): s
   if (quote !== null) return null;
   if (token) tokens.push(token);
   return tokens;
+}
+
+/** Run Codex coordinator Git reads without the operator's pager, fsmonitor,
+ * external diff, textconv, or optional index updates. Literal args prevent
+ * shell expansion from manufacturing a Git option after validation. */
+export function repoCoordinatorGitRead(command: string): string | null {
+  const words = tokenizeBashPaths(command);
+  if (!words || words.length < 2 || words.some((word, index) => index > 1 &&
+      !/^(?:[\w@./:+%=^~-]|'[^']*'|"(?:[^"\\$`]|\\["\\$`])*"|\\[^\r\n])+$/u.test(word))) return null;
+  const subcommand = words[1]!;
+  const args = words.slice(2).map((word) => splitShellWord(word).join(""));
+  for (const arg of args) {
+    if (arg === "--") break;
+    const flag = arg.split("=", 1)[0]!;
+    if (flag.startsWith("--") && ["--output", "--ext-diff", "--textconv"].some((option) => option.startsWith(flag))) return null;
+  }
+  const diffFlags = subcommand === "status" || subcommand === "ls-files" ? "" : " --no-ext-diff --no-textconv";
+  return `GIT_OPTIONAL_LOCKS=0 git --no-pager -c core.fsmonitor=false ${subcommand}${diffFlags}${args.length ? " " + args.map(shellQuote).join(" ") : ""}`;
 }
 
 /**

@@ -16,9 +16,8 @@
  * and always emits valid JSON + exits 0.
  */
 
-import { join } from "path";
 import { isValidAgentId } from "../validation";
-import { resolveAgentDir } from "./agent-context";
+import { resolveCodexHookLocation, resolveCodexPreflightLocation } from "./agent-context";
 import { markRunningOnPrompt } from "./mark-running";
 
 const NOOP = "{}";
@@ -54,7 +53,7 @@ export async function hookCodexUserPromptSubmit(
     } catch { /* malformed JSON — still apply the prompt rule */ }
 
     const cwd = typeof data.cwd === "string" ? data.cwd : process.cwd();
-    const agentDir = await resolveAgentDir(agentId, cwd, deps?.agentDirOverride);
+    const { agentDir } = await resolveCodexHookLocation(agentId, cwd, deps?.agentDirOverride);
     if (!deps?.skipMetaWrites) {
       await markRunningOnPrompt(agentDir);
     }
@@ -75,13 +74,11 @@ export async function hookCodexUserPromptSubmitDryRun(agentId: string): Promise<
   if (!isValidAgentId(agentId)) {
     throw new Error(`Invalid agent id for codex-user-prompt-submit dry-run: ${agentId}`);
   }
-  const dir = await resolveAgentDir(agentId, process.cwd());
-  if (!(await Bun.file(join(dir, "meta.json")).exists())) {
-    throw new Error(`codex-user-prompt-submit dry-run: meta.json not found at ${join(dir, "meta.json")}`);
-  }
+  const location = await resolveCodexPreflightLocation(agentId);
   const buf: string[] = [];
   await hookCodexUserPromptSubmit(agentId, {
-    rawStdin: JSON.stringify({ cwd: dir, prompt: "dry-run" }),
+    rawStdin: JSON.stringify({ cwd: location.worktreePath, prompt: "dry-run" }),
+    agentDirOverride: location.agentDir,
     skipMetaWrites: true,
     write: (chunk: string) => { buf.push(chunk); return chunk.length; },
   });

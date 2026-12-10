@@ -23,7 +23,7 @@ import { join } from "path";
 import { isValidAgentId } from "../validation";
 import { writeAgentState } from "../agents";
 import { captureCodexSessionId } from "./codex-pre-tool-use";
-import { resolveAgentDir } from "./agent-context";
+import { resolveCodexHookLocation, resolveCodexPreflightLocation, type ResolvedAgentContext } from "./agent-context";
 import { detectRole } from "./session-start";
 import { buildAgentRoleBody } from "../agent-instructions-shared";
 
@@ -54,6 +54,7 @@ function emitNoop(write: (chunk: string) => unknown = (c) => process.stdout.writ
 export interface CodexSessionStartDeps {
   rawStdin?: string;
   agentDirOverride?: string;
+  preflightContext?: ResolvedAgentContext;
   /** Skip mutating meta.json on disk (used by the dry-run path). */
   skipMetaWrites?: boolean;
   /** Optional stdout writer override (used by dry-run to capture output). */
@@ -83,7 +84,9 @@ export async function hookCodexSessionStart(
     } catch { /* malformed JSON — still proceed with the empty-state write */ }
 
     const cwd = typeof data.cwd === "string" ? data.cwd : process.cwd();
-    const agentDir = await resolveAgentDir(agentId, cwd, deps?.agentDirOverride);
+    const { agentDir, worktreePath, shared } = deps?.preflightContext
+      ? { ...deps.preflightContext, shared: deps.preflightContext }
+      : await resolveCodexHookLocation(agentId, cwd, deps?.agentDirOverride);
 
     if (!deps?.skipMetaWrites) {
       await writeAgentState(agentDir, "running");
@@ -93,11 +96,16 @@ export async function hookCodexSessionStart(
       }
     }
 
-    // Role text from the agent's frozen meta.json and its worktree (codex
-    // agents always have one) — the same inputs the Claude hook uses.
-    const meta = await Bun.file(join(agentDir, "meta.json")).json();
-    const roleText = await buildAgentRoleBody(detectRole(join(agentDir, "repo"), meta, agentId));
-    write(buildSessionStartOutput(roleText));
+    const meta = shared?.meta ?? await Bun.file(join(agentDir, "meta.json")).json();
+    const roleText = await buildAgentRoleBody(detectRole(worktreePath, meta, agentId));
+    const coordinatorGuidance = shared ? `
+
+### Codex repo coordination
+
+You are in the shared main checkout. Read files with Bash using single commands such as \`cat\`, \`head\`, \`tail\`, \`grep\`, or \`ls\`. Use \`ib new-agent\` for child work and \`ib merge\` to integrate it into this checkout.
+
+Use \`ib list --manager ${agentId}\` and \`ib look <id>\` to check progress. Your local children's watchdogs deliver waiting and completion notices. End your turn with WAITING while they work. The scheduling tools described in the type instructions apply to Claude Code sessions.` : "";
+    write(buildSessionStartOutput(roleText + coordinatorGuidance));
   } catch {
     try {
       emitNoop(write);
@@ -115,20 +123,18 @@ export async function hookCodexSessionStartDryRun(agentId: string): Promise<void
   if (!isValidAgentId(agentId)) {
     throw new Error(`Invalid agent id for codex-session-start dry-run: ${agentId}`);
   }
-  const dir = await resolveAgentDir(agentId, process.cwd());
-  const metaFile = Bun.file(join(dir, "meta.json"));
-  if (!(await metaFile.exists())) {
-    throw new Error(`codex-session-start dry-run: meta.json not found at ${join(dir, "meta.json")}`);
-  }
+  const location = await resolveCodexPreflightLocation(agentId);
   // Actually invoke the handler with a synthetic SessionStart payload and
   // skipMetaWrites so we don't mutate the running agent's state.
   const buf: string[] = [];
   const syntheticInput = JSON.stringify({
-    cwd: dir,
+    cwd: location.worktreePath,
     session_id: "dry-run-no-uuid",
   });
   await hookCodexSessionStart(agentId, {
     rawStdin: syntheticInput,
+    agentDirOverride: location.agentDir,
+    preflightContext: location.shared,
     skipMetaWrites: true,
     write: (chunk: string) => { buf.push(chunk); return chunk.length; },
   });
@@ -149,5 +155,8 @@ export async function hookCodexSessionStartDryRun(agentId: string): Promise<void
     throw new Error(
       `codex-session-start dry-run: handler output missing hookSpecificOutput.hookEventName="SessionStart" (got ${JSON.stringify(parsed)})`,
     );
+  }
+  if (location.shared && !hookOutput.additionalContext) {
+    throw new Error("Codex coordinator preflight did not produce role instructions");
   }
 }

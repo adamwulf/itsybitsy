@@ -5,10 +5,10 @@ import { registeredRepoRoots } from "../hooks/agent-context";
 import { readWorktreeCaller, resolveCallerAgentContext, resolveRemoteSharedCaller, type ResolvedCallerContext } from "../ib-commands";
 import { checkCoordinatorExists, IB_COORDINATOR_SESSION } from "../coordinator";
 import { isCoordinatorType } from "../coordinator-type-names";
-import { directoryIdentity, hasGitWorktreeBacklink, matchesLiveLaunch, registeredWorktreeRecord } from "../no-worktree-caller";
+import { directoryIdentity, hasGitWorktreeBacklink, matchesLiveLaunch, registeredWorktreeRecord, SharedCodexCallerVerificationError } from "../no-worktree-caller";
 import { metadataRealpath, orderedEntryMatches, prepareAccessTable, resolvePathsConfig, type PathsConfig } from "../sandbox";
 import { isSandboxedProcess } from "../sandbox-detect";
-import { isAgentLaunchCommand, isAgentTmuxSession, matchWorktreeCaller } from "../runtime-names";
+import { isAgentLaunchCommand, isAgentTmuxSession, matchWorktreeCaller, SHARED_CODEX_LAUNCH_ENV } from "../runtime-names";
 import { humanSendTerminalDenial, isLocalSystemPaneCaller, isSystemPaneCaller, TMUX_SEND_DENIAL } from "./remote-start-caller";
 
 export const remoteCliCaller = { humanDenial: humanSendTerminalDenial, isSystem: isSystemPaneCaller };
@@ -50,7 +50,8 @@ export async function localCliActor(cwd = process.cwd(), options: { forSpawn?: b
       worktreeLaunchDir: sandboxedSpawn ? process.env.IB_AGENT_DIR : undefined,
     });
   } catch (error) {
-    if (options.forSpawn) throw error;
+    if (options.forSpawn || error instanceof SharedCodexCallerVerificationError) throw error;
+    if (process.env[SHARED_CODEX_LAUNCH_ENV] === "1") throw new SharedCodexCallerVerificationError(error);
     // A restricted process table can still leave the caller's own worktree
     // metadata readable. Preserve that positive attribution.
     caller = await readWorktreeCaller(cwd);

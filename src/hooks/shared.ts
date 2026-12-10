@@ -8,6 +8,22 @@ import { userHome } from "../home";
 import { realpathSync } from "fs";
 import { loadAgentType } from "../agent-types";
 import { SYSTEM_COORDINATOR_TYPE, isCoordinatorType } from "../coordinator-type-names";
+import { findShellMetachar } from "./shell-metachar";
+
+/** Coordinator shell policy shared by Claude and Codex. */
+export function coordinatorShellDenial(command: string): string | null {
+  const hit = findShellMetachar(command);
+  if (hit) {
+    return `Coordinator Bash commands cannot contain shell metacharacters outside quotes (found: ${hit}). Put literal text inside single quotes ('…'), double quotes ("…"), or a quoted-delimiter heredoc (<<'EOF' … EOF).`;
+  }
+  if (/^git\s/.test(command) && command.includes("--output")) {
+    return "Coordinator git commands cannot use --output flag (file write bypass)";
+  }
+  const blockedFlag = checkGitDirectoryFlags(command);
+  return blockedFlag
+    ? `The ${blockedFlag} flag is not allowed with git. Run git commands from your working directory instead.`
+    : null;
+}
 
 /**
  * Matches agent worktree paths: .itsybitsy/agents/<agentId>/repo

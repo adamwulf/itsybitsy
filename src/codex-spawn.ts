@@ -45,6 +45,25 @@ const LM_STUDIO_LOOPBACK_ENV = [
   '',
 ].join('\n');
 
+export interface CodexSharedCheckout {
+  path: string;
+  codexBinary: string;
+}
+
+function codexLaunchCommand(
+  input: { sharedCheckout?: CodexSharedCheckout; agentId: string; ibBinaryPath: string },
+  sandboxPrefix: string,
+  args: string,
+): string {
+  if (!input.sharedCheckout) return `${sandboxPrefix}codex ${args}`;
+  // Register the exact PID before Codex can call SessionStart. The child
+  // execs the wrapper/CLI in place, so hooks and ib see this process in
+  // their ancestry. Keep the Bun helper off Codex's terminal input.
+  const register = `${shellQuote(input.ibBinaryPath)} write-pid ${shellQuote(input.agentId)} "$$" </dev/null 1>&2 || exit 1`;
+  const launch = `exec ${sandboxPrefix}${shellQuote(input.sharedCheckout.codexBinary)} ${args}`;
+  return `/bin/sh -c ${shellQuote(`${register}\nexport ${runtimeNames.SHARED_CODEX_LAUNCH_ENV}=1\n${launch}`)}`;
+}
+
 /**
  * Codex's native protection for one start or resume, shared so both select the
  * same mode. Codex agents run unattended, so `-a never` suppresses native
@@ -102,6 +121,7 @@ export interface BuildCodexStartContentInput {
    * lands at `<agentDir>/codex`. Quote-safety is enforced inside that helper.
    */
   agentDir: string;
+  sharedCheckout?: CodexSharedCheckout;
   /** Model half from `parseModel(model).model` — e.g. `gpt-5.4-mini`. */
   codexModel: string;
   /**
@@ -198,6 +218,8 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
   const sandboxPreamble = input.sandboxEnabled ? input.sandboxScriptPreamble! : "";
   const loopbackEnv = !input.sandboxEnabled && input.cli === "lmstudio" ? LM_STUDIO_LOOPBACK_ENV : "";
   const sandboxLaunchPrefix = input.sandboxEnabled ? `${input.sandboxExecPrefix} ` : "";
+  const launchCommand = codexLaunchCommand(input, sandboxLaunchPrefix,
+    `${modelArg}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} "$(cat ${qAbsPromptFile})"`);
 
   // The launch line. Per SPEC §3.3:
   //   codex -m <MODEL> -a never [-s danger-full-access] \
@@ -208,6 +230,7 @@ export function buildCodexStartContent(input: BuildCodexStartContentInput): stri
   return `${runtimeNames.AGENT_LAUNCH_HEADER}
 # Clear Claude Code nesting detection so agents can start their own claude process
 unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
+${input.sharedCheckout ? `cd -- ${shellQuote(input.sharedCheckout.path)} || exit 1\n` : ""}
 
 AGENT_LOG=${qStartAgentLog}
 STDERR_LOG=${qStartStderrLog}
@@ -254,9 +277,9 @@ else
     SETSID=none
 fi
 if [[ "$SETSID" == "setsid" ]]; then
-    setsid ${sandboxLaunchPrefix}codex ${modelArg}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} "$(cat ${qAbsPromptFile})" <&0 2> "$STDERR_LOG" &
+    setsid ${launchCommand} <&0 2> "$STDERR_LOG" &
 else
-    ${sandboxLaunchPrefix}codex ${modelArg}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} "$(cat ${qAbsPromptFile})" <&0 2> "$STDERR_LOG" &
+    ${launchCommand} <&0 2> "$STDERR_LOG" &
 fi
 CLAUDE_PID=$!
 log "Codex PID: $CLAUDE_PID (setsid=$SETSID)"
@@ -278,9 +301,9 @@ trap 'log "script received SIGINT; sending SIGINT to Codex PID=$CLAUDE_PID"; kil
 # instead of submitting and the agent wedges. </dev/null keeps write-pid off the
 # tty entirely; its stdout/stderr go to the agent log so nothing is lost.
 META_JSON=${qStartMetaJson}
-if [[ -f "$META_JSON" ]]; then
+${input.sharedCheckout ? "# The launch child registered its PID before exec." : `if [[ -f "$META_JSON" ]]; then
     ${shellQuote(input.ibBinaryPath)} write-pid ${shellQuote(input.agentId)} "$CLAUDE_PID" </dev/null >> "$AGENT_LOG" 2>&1 || log "write-pid failed (exit=$?); meta.json claude_pid not set"
-fi
+fi`}
 
 # Wait for codex to complete
 wait $CLAUDE_PID
@@ -327,6 +350,7 @@ export interface BuildCodexResumeContentInput {
    * inside that helper.
    */
   agentDir: string;
+  sharedCheckout?: CodexSharedCheckout;
   /** Codex rollout/session UUID from meta.codex_session_id. Already validated upstream by isValidSessionId. */
   codexSessionId: string;
   /**
@@ -377,8 +401,9 @@ export interface BuildCodexResumeContentInput {
  *
  * Differences from start.sh:
  *   - Subcommand form (`codex resume <UUID>`), not the top-level `codex` invocation.
- *   - LM Studio re-passes its model ID with the provider override. Other
- *     Codex sessions let Codex pick the resumed model.
+ *   - LM Studio re-passes its saved model ID and provider. A Codex repo
+ *     coordinator also re-passes its saved model. Worktree Codex agents let
+ *     Codex select the resumed model.
  *   - No positional prompt — `codex resume` continues an existing session.
  *   - Re-passes the inline `-c` hook flags and `--dangerously-bypass-hook-trust`
  *     defensively (Q1 in the Phase 7 prompt): we cannot rely on codex
@@ -425,7 +450,8 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
   if (input.cli === "lmstudio" && !input.codexModel) {
     throw new Error("LM Studio resume requires the model ID saved in agent metadata");
   }
-  const modelOverride = input.cli === "lmstudio" ? ` ${shellQuote(`--model=${input.codexModel}`)}` : "";
+  const modelOverride = input.cli === "lmstudio" ? ` ${shellQuote(`--model=${input.codexModel}`)}`
+    : input.sharedCheckout && input.codexModel ? ` -m ${shellQuote(input.codexModel)}` : "";
   const qFlagArgs = args.map(shellQuote).join(" ");
   const qResumeMetaJson = shellQuote(input.absMetaJson);
   const qResumeExitScript = shellQuote(input.absExitScript);
@@ -438,10 +464,13 @@ export function buildCodexResumeContent(input: BuildCodexResumeContentInput): st
   const sandboxPreamble = input.sandboxEnabled ? input.sandboxScriptPreamble! : "";
   const loopbackEnv = !input.sandboxEnabled && input.cli === "lmstudio" ? LM_STUDIO_LOOPBACK_ENV : "";
   const sandboxLaunchPrefix = input.sandboxEnabled ? `${input.sandboxExecPrefix} ` : "";
+  const launchCommand = codexLaunchCommand(input, sandboxLaunchPrefix,
+    `resume ${qSessionId}${modelOverride}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs}`);
 
   return `${runtimeNames.AGENT_LAUNCH_HEADER}
 # Clear Claude Code nesting detection so agents can start their own claude process
 unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
+${input.sharedCheckout ? `cd -- ${shellQuote(input.sharedCheckout.path)} || exit 1\n` : ""}
 
 AGENT_LOG=${qResumeAgentLog}
 STDERR_LOG=${qResumeStderrLog}
@@ -487,9 +516,9 @@ else
     SETSID=none
 fi
 if [[ "$SETSID" == "setsid" ]]; then
-    setsid ${sandboxLaunchPrefix}codex resume ${qSessionId}${modelOverride}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} <&0 2> "$STDERR_LOG" &
+    setsid ${launchCommand} <&0 2> "$STDERR_LOG" &
 else
-    ${sandboxLaunchPrefix}codex resume ${qSessionId}${modelOverride}${nativeProtectionOverrides} --dangerously-bypass-hook-trust ${qFlagArgs} <&0 2> "$STDERR_LOG" &
+    ${launchCommand} <&0 2> "$STDERR_LOG" &
 fi
 CLAUDE_PID=$!
 log "Codex PID: $CLAUDE_PID (setsid=$SETSID)"
@@ -511,9 +540,9 @@ trap 'log "script received SIGINT; sending SIGINT to Codex PID=$CLAUDE_PID"; kil
 # instead of submitting and the agent wedges. </dev/null keeps write-pid off the
 # tty entirely; its stdout/stderr go to the agent log so nothing is lost.
 META_JSON=${qResumeMetaJson}
-if [[ -f "$META_JSON" ]]; then
+${input.sharedCheckout ? "# The launch child registered its PID before exec." : `if [[ -f "$META_JSON" ]]; then
     ${shellQuote(input.ibBinaryPath)} write-pid ${shellQuote(input.agentId)} "$CLAUDE_PID" </dev/null >> "$AGENT_LOG" 2>&1 || log "write-pid failed (exit=$?); meta.json claude_pid not set"
-fi
+fi`}
 
 # Wait for codex to complete
 wait $CLAUDE_PID

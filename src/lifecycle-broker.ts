@@ -320,7 +320,7 @@ export interface LifecycleServerDeps {
   ) => Promise<string | null>;
   findAgent?: (repoPath: string, agentId: string) => Promise<Agent | null>;
   retire?: (agent: Agent) => Promise<IbCommandResult>;
-  resume?: (agent: Agent) => Promise<IbCommandResult>;
+  resume?: typeof resumeAgent;
   merge?: (agent: Agent, targetDir: string, options: MergeAgentOptions) => Promise<IbCommandResult>;
   rehire?: (agentId: string, opts: { repoPath: string }) => Promise<IbCommandResult>;
 }
@@ -487,7 +487,7 @@ export async function handleLifecycleRequest(
     const denied = await authorize(agent);
     if (denied) return brokerFail(denied);
 
-    if (op === "resume") return await (seams.resume ?? resumeAgent)(agent);
+    if (op === "resume") return await (seams.resume ?? resumeAgent)(agent, { cleanupDeadPane: true });
     if (op === "merge") {
       // The merge is aimed at the requester's own worktree. The directory is
       // fixed by the agent's id — not by the request, and not by

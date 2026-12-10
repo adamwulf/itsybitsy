@@ -24,6 +24,7 @@ import type { Agent, AgentMeta } from "./agents";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
 import {
   isPidAliveCtx,
+  isPidIdentityCurrentCtx,
   killPidCtx,
   processStartEpochSecondsCtx,
   nowMsCtx,
@@ -31,6 +32,7 @@ import {
   setAgentOperation,
   clearAgentOperation,
   readAgentTransient,
+  updateAgentTransient,
   resetReadAgentMetaCache,
   readAgentMeta,
   readAllAgents,
@@ -40,6 +42,8 @@ import {
 } from "./agents";
 import { matchAgentById } from "./index";
 import { readWatchdogRuntime, setWatchdogLaunch } from "./watchdog-ownership";
+import { spawnCtx as tmuxPollerSpawnCtx } from "./tmux-poller";
+import { tmuxSessionName } from "./runtime-names";
 import { saveRegistry } from "./registry";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
 import { lmStudioSpawnCtx } from "./lmstudio";
@@ -4397,6 +4401,40 @@ describe("resumeAgent (native)", () => {
     expect((await Bun.file(join(agentDir, "meta.json")).json()).watchdog_pid).toBeUndefined();
   });
 
+  test.each(["dead", "live", "foreign"])("brokered resume only removes a bound dead tmux session (%s)", async kind => {
+    const id = "agent-husk";
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    const expectedSession = tmuxSessionName(await getRepoId(tempDir), id);
+    const tmuxSession = kind === "foreign" ? "tmux-foreign" : expectedSession;
+    const meta = { tmux_session: tmuxSession, session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890" };
+    await mkdir(join(agentDir, "repo"), { recursive: true });
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
+    const agent = makeAgent(id, tempDir, "stopped", meta);
+    await armAgent(agent);
+
+    const runner = makeDefaultResumeRunner(spawnCalls);
+    let huskPresent = true;
+    const probes: string[][] = [];
+    setNukeResumeSpawnRunner((cmd) => {
+      if (huskPresent && cmd[0] === "tmux" && cmd[1] === "has-session") return makeSpawnResult(0);
+      if (cmd[0] === "tmux" && cmd[1] === "kill-session") huskPresent = false;
+      return runner(cmd);
+    });
+    tmuxPollerSpawnCtx.set((cmd) => {
+      probes.push(cmd);
+      return makeSpawnResult(0, kind === "dead" ? "1\n1\n" : "1\n0\n");
+    });
+    try {
+      const result = await resumeAgent(agent, { cleanupDeadPane: true });
+      expect(result.ok).toBe(kind === "dead");
+      expect(huskPresent).toBe(kind !== "dead");
+      expect(probes).toHaveLength(kind === "dead" ? 2 : kind === "live" ? 1 : 0);
+      for (const cmd of probes) expect(cmd).toEqual(["tmux", "list-panes", "-s", "-t", `=${expectedSession}:`, "-F", "#{pane_dead}"]);
+    } finally {
+      tmuxPollerSpawnCtx.reset();
+    }
+  });
+
   // ----- Tmux liveness guard (replaces meta.state guard) -----
 
   test("self-heals: resume succeeds when meta.state='complete' but tmux session is dead", async () => {
@@ -4553,6 +4591,29 @@ describe("resumeAgent (native)", () => {
       } else {
         process.env.HOME = originalHome;
       }
+    });
+
+    test("keeps the stopped coordinator record when its watchdog is still draining", async () => {
+      const id = basename(coordTempDir);
+      const coordDir = join(coordTempDir, ".itsybitsy", "agents", id);
+      const meta = {
+        tmux_session: `tmux-${id}`, session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        agentType: "repo-coordinator",
+      };
+      await mkdir(coordDir, { recursive: true });
+      await Bun.write(join(coordDir, "meta.json"), JSON.stringify({ id, ...meta }));
+      const owner = watchdogOwner(crypto.randomUUID());
+      await setWatchdogLaunch(coordDir, owner.launchId);
+      setWatchdogOwnerProbeForTesting(async () => ({ ...owner, startedAt: null }), 0);
+
+      const result = await armAndResume(makeAgent(id, coordTempDir, "running", meta));
+
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain("is still draining after the shutdown deadline");
+      expect((await readWatchdogRuntime(coordDir))?.launchId).toBeNull();
+      expect(await Bun.file(join(coordDir, "meta.json")).json()).toMatchObject({ ...meta, state: "stopped" });
+      expect(spawnCalls).toContainEqual(["tmux", "kill-session", "-t", `=${meta.tmux_session}:`]);
+      expect(spawnCalls.some((cmd) => cmd[0] === "tmux" && cmd[1] === "new-session")).toBe(false);
     });
 
     test("on coordinator: nukes the original agent dir and does NOT generate resume.sh", async () => {
@@ -8168,6 +8229,9 @@ describe("newAgent (native)", () => {
   afterEach(async () => {
     resetNewAgentSpawnRunner();
     setWatchdogOwnerProbeForTesting();
+    isPidAliveCtx.reset();
+    isPidIdentityCurrentCtx.reset();
+    killPidCtx.reset();
     resetDispatcherDryRunSpawnRunner();
     resetNewAgentSummaryGenerator();
     resetNukeResumeSpawnRunner();
@@ -9333,16 +9397,40 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(log).toContain(`ready launch=${launchId} pid=99999 build=fixture-build`);
   });
 
-  test("stops a new session and preserves the agent when the watchdog never becomes ready", async () => {
-    setNewAgentSpawnRunner(cleanWorktreeRunner());
+  test("stops the verified CLI before closing a session whose watchdog never becomes ready", async () => {
+    const agentDir = join(agentsDir, "watchdog-timeout");
+    const cliPid = 99998;
+    const pidEpoch = 123;
+    let cliAlive = true;
+    const events: string[] = [];
+    const runner = cleanWorktreeRunner();
+    setNewAgentSpawnRunner((cmd, opts) => {
+      if (cmd[0] === "tmux" && cmd[1] === "run-shell" && cmd[2] === "-b") {
+        const path = join(agentDir, "meta.json");
+        const meta = JSON.parse(readFileSync(path, "utf8"));
+        writeFileSync(path, JSON.stringify({ ...meta, claude_pid: String(cliPid), claude_pid_epoch: pidEpoch }));
+        writeFileSync(join(agentDir, "sandbox-proxy.pid"), "99997\n");
+      }
+      if (cmd[0] === "tmux" && cmd[1] === "kill-session") events.push("session closed");
+      return runner(cmd, opts);
+    });
+    isPidAliveCtx.set((pid) => pid !== cliPid || cliAlive);
+    isPidIdentityCurrentCtx.set((pid, epoch) => pid === cliPid && epoch === pidEpoch);
+    killPidCtx.set((pid, signal) => {
+      expect({ pid, signal }).toEqual({ pid: cliPid, signal: "SIGTERM" });
+      events.push("CLI terminated");
+      cliAlive = false;
+      // The wrapper observes its child's exit and runs its proxy EXIT trap.
+      rmSync(join(agentDir, "sandbox-proxy.pid"));
+      return true;
+    });
     setWatchdogOwnerProbeForTesting(async () => null, 0);
     const result = await callNewAgent("watchdog startup failure", { name: "watchdog-timeout" });
-    const agentDir = join(agentsDir, "watchdog-timeout");
 
     expect(result.ok).toBe(false);
     expect(result.stderr).toContain("did not become ready");
     expect((await readWatchdogRuntime(agentDir))?.launchId).toBeNull();
-    expect(spawnCalls.some((cmd) => cmd[0] === "tmux" && cmd[1] === "kill-session")).toBe(true);
+    expect(events).toEqual(["CLI terminated", "session closed"]);
     expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("stopped");
   });
 
@@ -18378,6 +18466,7 @@ describe("respawnSelf (native)", () => {
           events.push("invalidated");
           return oldOwner;
         }
+        expect(await updateAgentTransient(dir, (state) => ({ ...state, updated_at_ms: 0 }))).toBe(true);
         events.push("owner exited");
         ownerAlive = false;
       }
@@ -18454,10 +18543,11 @@ describe("respawnSelf (native)", () => {
     const result = await respawnSelf(makeAgent(id, tempDir, "running", meta));
 
     expect(result.ok).toBe(false);
-    expect(result.stderr).toContain("did not shut down before the deadline");
+    expect(result.stderr).toContain("is still draining after the shutdown deadline");
     expect((await readWatchdogRuntime(agentDir))?.launchId).toBeNull();
     expect(signals).toEqual([]);
-    expect(spawnCalls).toEqual([]);
+    expect(spawnCalls).toEqual([["tmux", "kill-session", "-t", "=tmux-agent-blocked:"]]);
+    expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("stopped");
   });
 
   test("non-coordinator already-stopped: skips pause but still resumes", async () => {

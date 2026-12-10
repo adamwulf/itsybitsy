@@ -154,11 +154,11 @@ describe("buildCodexLaunchArgs — well-formedness", () => {
     expect(args[3]).toBe(FAKE_LIBRARY_CACHES);
     const flags = args.slice(4);
     // flags alternates: -c, payload, -c, payload, ... The trailing pairs
-    // beyond the hook events are the 6 always-on flags:
+    // beyond the hook events are the 5 always-on flags:
     //   features.multi_agent, sandbox_workspace_write.network_access,
-    //   commit_attribution, log_dir, tui.show_tooltips, tui.status_line.
+    //   log_dir, tui.show_tooltips, tui.status_line.
     // The final element is the valueless `--no-alt-screen` flag (no pair).
-    expect(flags.length).toBe(CODEX_REGISTERED_EVENTS.length * 2 + 13);
+    expect(flags.length).toBe(CODEX_REGISTERED_EVENTS.length * 2 + 11);
     expect(flags[flags.length - 1]).toBe("--no-alt-screen");
     for (let i = 0; i < flags.length - 1; i += 2) {
       expect(flags[i]).toBe("-c");
@@ -178,7 +178,7 @@ describe("buildCodexLaunchArgs — well-formedness", () => {
     // Skip the leading `--add-dir <coordinatorHome>` AND `--add-dir
     // <Library/Caches>` pairs, then inspect the hook flag payloads. Only the
     // hook-flag payloads carry the dispatcher command — the trailing
-    // multi_agent / commit_attribution flags are intentionally agent-agnostic.
+    // multi_agent / log_dir / tui flags are intentionally agent-agnostic.
     const flags = args.slice(4);
     for (let i = 1; i < CODEX_REGISTERED_EVENTS.length * 2; i += 2) {
       const payload = flags[i]!;
@@ -207,7 +207,7 @@ describe("buildCodexLaunchArgs — well-formedness", () => {
     });
     // Skip the two leading --add-dir pairs (coordinator-home + Library/Caches),
     // then check the hook payloads. Only the hook-flag payloads carry a timeout
-    // — the trailing multi_agent / commit_attribution / log_dir / tui flags
+    // — the trailing multi_agent / log_dir / tui flags
     // have nothing to do with hooks.
     const flags = args.slice(4);
     for (let i = 1; i < CODEX_REGISTERED_EVENTS.length * 2; i += 2) {
@@ -409,21 +409,13 @@ describe("buildCodexLaunchArgs — disables codex's native multi-agent feature",
     expect(foundAt).toBeGreaterThanOrEqual(0);
   });
 
-  test("appends `-c commit_attribution=\"\"` to disable the codex commit trailer", () => {
+  test("does NOT pass commit_attribution via -c (rejected by codex CLI -c/--config)", () => {
     const { args } = buildCodexLaunchArgs({
       ibBinaryPath: "/usr/local/bin/ib",
       agentId: "agent-abc123",
       agentDir: "/var/agents/agent-abc123",
     });
-    // The TOML empty-string literal is `""` (two adjacent double quotes).
-    let foundAt = -1;
-    for (let i = 0; i < args.length - 1; i++) {
-      if (args[i] === "-c" && args[i + 1] === 'commit_attribution=""') {
-        foundAt = i;
-        break;
-      }
-    }
-    expect(foundAt).toBeGreaterThanOrEqual(0);
+    expect(args.some((arg) => arg.includes("commit_attribution"))).toBe(false);
   });
 
   test("appends `-c sandbox_workspace_write.network_access=true` so codex agents can reach the network", () => {
@@ -442,7 +434,7 @@ describe("buildCodexLaunchArgs — disables codex's native multi-agent feature",
     expect(foundAt).toBeGreaterThanOrEqual(0);
   });
 
-  test("all six always-on flags appear regardless of timeout override", () => {
+  test("all five always-on flags appear regardless of timeout override", () => {
     const { args } = buildCodexLaunchArgs({
       ibBinaryPath: "/usr/local/bin/ib",
       agentId: "agent-abc123",
@@ -451,7 +443,6 @@ describe("buildCodexLaunchArgs — disables codex's native multi-agent feature",
     });
     expect(args).toContain("features.multi_agent=false");
     expect(args).toContain("sandbox_workspace_write.network_access=true");
-    expect(args).toContain('commit_attribution=""');
     expect(args).toContain('log_dir="/var/agents/agent-abc123/codex"');
     expect(args).toContain("tui.show_tooltips=false");
     expect(args).toContain('tui.status_line=["model-with-reasoning","context-remaining","five-hour-limit","weekly-limit"]');
@@ -528,7 +519,6 @@ describe("buildCodexLaunchArgs — permission profile (itsybitsy kernel sandbox 
       expect(args.some((arg) => arg.startsWith(`hooks.${event}=`))).toBe(true);
     }
     expect(args).toContain("features.multi_agent=false");
-    expect(args).toContain('commit_attribution=""');
     expect(args).toContain("--no-alt-screen");
   });
 

@@ -380,11 +380,9 @@ describe("buildCodexStartContent — launch line", () => {
     expect(content).toContain("'features.multi_agent=false'");
   });
 
-  test("disables codex's commit_attribution trailer on every spawn", () => {
+  test("does NOT pass commit_attribution on spawn", () => {
     const content = buildCodexStartContent(baseInput());
-    // The TOML empty-string literal is `""` (two double quotes). After
-    // shellQuote, the apostrophe wrapping makes this `'commit_attribution=""'`.
-    expect(content).toContain(`'commit_attribution=""'`);
+    expect(content).not.toContain("commit_attribution");
   });
 
   test("sets codex's log_dir to <agentDir>/codex on every spawn", () => {
@@ -734,9 +732,9 @@ describe("buildCodexResumeContent — launch line (SPEC §5.8 + §6 Phase 7)", (
     expect(content).not.toContain("itsybitsy_lmstudio");
   });
 
-  test("re-passes commit_attribution=\"\" on resume", () => {
+  test("does NOT pass commit_attribution on resume", () => {
     const content = buildCodexResumeContent(baseInput());
-    expect(content).toContain(`'commit_attribution=""'`);
+    expect(content).not.toContain("commit_attribution");
   });
 
   test("re-passes log_dir=\"<agentDir>/codex\" on resume", () => {

@@ -225,8 +225,9 @@ already saw your inbound message in step 4.4; this confirms the outbound
 path works in the same session.
 
 For a Codex system coordinator, use the updated `ib watch` and press `R`
-with the coordinator selected to load the typing hook. Send a Telegram
-prompt that asks the coordinator to run `ib list` and summarize the output.
+with the coordinator selected to load the typing hook. Once the coordinator
+is ready, send a Telegram prompt asking it to run `ib list` and summarize
+the output.
 Watch for the bot's typing indicator as inference starts. It refreshes
 when the model resumes after the tool. A quick tool call may extend the
 same visible indicator, which lasts about five seconds per action.

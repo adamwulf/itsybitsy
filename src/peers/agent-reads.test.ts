@@ -1117,14 +1117,14 @@ describe("agent-probe over real git repos", () => {
 
   test("a requester disconnect during a probe signals the git group and sends no reply", async () => {
     const pidFile = join(root, "probe-disconnect.pid");
-    const { spawn, spawned, procs } = probeStandIn("status", helperGit(pidFile, "sleep 60"));
+    const { spawn, spawned, procs, over } = probeStandIn("status", helperGit(pidFile, "sleep 60"));
     const reads: Promise<AgentProbe>[] = [];
     // A deadline far past the test's: only the disconnect stops this read.
     const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 60_000, spawn }, reads));
     try {
       await sendRequest(side.a, { op: "agent-probe", repo: "app", id: "clean" });
-      await waitFor(async () => procs.length === 1 && await processGroupHelperReady(pidFile),
-        { message: "the stand-in git and its helper" });
+      await waitFor(async () => over.length === 2 && procs.length === 1 && await processGroupHelperReady(pidFile),
+        { message: "rev-parse and rev-list over, and the stand-in git status and its helper" });
       side.a.close(PEER_CLOSE.done, "requester gone");
       // The read waits for git to exit before giving up.
       await expect(reads[0]!).rejects.toThrow("Peer connection closed");

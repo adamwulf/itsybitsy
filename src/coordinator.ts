@@ -881,7 +881,8 @@ async function writeCoordinatorFiles(remoteControl: boolean): Promise<void> {
       sessionStartIncludesAgentId: true,
       // Telegram "typing..." indicator: fires on every user prompt and after
       // every tool use so the chat shows the coordinator is still working.
-      // Re-arms ~5s of indicator visibility; decays naturally on idle (no Stop).
+      // Re-arms ~5s of indicator visibility; decays naturally on idle (the Stop hook
+      // only records the turn state and does not touch the indicator).
       includeTelegramTyping: true,
     }),
     // Records Claude plan usage for `ib watch`, then runs the user's statusline.

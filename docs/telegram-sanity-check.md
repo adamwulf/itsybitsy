@@ -17,8 +17,8 @@ so they can't catch a missed-bundling failure. If the build fails or the
 binary throws "Cannot find module" at runtime, that's the first thing to
 fix.
 
-Optional: install the rebuilt binary to your PATH (`sudo cp ib /usr/local/bin/ib`)
-if that's how you run it.
+Install the rebuilt binary or put its directory first on `PATH`. Check
+`command -v ib` before launching `ib watch` so it uses the rebuild.
 
 ## 2. Telegram setup
 
@@ -227,9 +227,10 @@ path works in the same session.
 For a Codex system coordinator, use the updated `ib watch` and press `R`
 with the coordinator selected to load the typing hook. Send a Telegram
 prompt that asks the coordinator to run `ib list` and summarize the output.
-Watch for the bot's typing indicator as inference starts and again when
-the model resumes after the tool. The indicator lasts about five seconds
-per action. If replies arrive without typing, check `watch.log` for
+Watch for the bot's typing indicator as inference starts. It refreshes
+when the model resumes after the tool. A quick tool call may extend the
+same visible indicator, which lasts about five seconds per action.
+If replies arrive without typing, check `watch.log` for
 `Telegram chat-id cache write failed`.
 
 ### 4.6. Attachment fallback

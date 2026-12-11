@@ -770,7 +770,7 @@ The Telegram dispatcher binds `/clear` and `/compact` to the verified pane and c
 
 The system coordinator sends Telegram's short-lived typing action using the configured bot token and cached chat ID. Claude triggers it on prompt submission and after tool calls. The Codex CLI triggers it in a background `PreModelRequest` hook before inference, including after tool calls when the model resumes. The hook requires the verified system coordinator launch and session. Telegram failures are silent and the action expires on its own.
 
-After installing the updated `ib`, restart any running Codex system coordinator so its process picks up the new hook flags.
+After installing the updated `ib`, relaunch `ib watch` with that binary. With the system coordinator selected, press `R` to load the new hook flags and resume the saved conversation when available.
 
 ## 5. Worktree / Agent Directory Structure
 
@@ -3602,7 +3602,7 @@ Details and residual risks: SPEC-CODEX-MODEL.md, permission-profile addendum.
 
 ### 18.5 Hook Architecture (Codex side)
 
-Four codex-side hook handlers, all dispatched through a fail-open-safe wrapper:
+The shared dispatcher routes these four events for Codex agents:
 
 | Hook | Subcommand | Handler | Purpose |
 |---|---|---|---|
@@ -3611,12 +3611,13 @@ Four codex-side hook handlers, all dispatched through a fail-open-safe wrapper:
 | **UserPromptSubmit** | `ib hooks codex-user-prompt-submit <agentId>` | `src/hooks/codex-user-prompt-submit.ts` | Writes `state: "running"` when a prompt is submitted (a human typing in the pane, or `ib send`), except for `stopped` — the same rule as Claude's (§6.6). This is codex's only turn-start state write after SessionStart, and it ends a manager's `ib ack` (§8.5.2). Prints `{}` (codex parses this event's output as JSON). Running codex agents pick it up only after a respawn (codex has no hook hot-reload). |
 | **Stop** | `ib hooks codex-stop <agentId>` | `src/hooks/codex-stop.ts` | Writes `state: "waiting"` / `"complete"` to `meta.json` (deterministic state — no tmux scraping). |
 
-**Dispatcher pattern (`src/hooks/codex-dispatcher.ts`):** all four handlers are invoked through a single dispatcher that NEVER throws and ALWAYS exits 0 in the production path. Codex's documented hook failure mode is **FAIL-OPEN** (a hook that crashes, emits malformed JSON, or returns an unsupported `permissionDecision` is marked failed and the tool call PROCEEDS per `developers.openai.com/codex/hooks`). The dispatcher is the defense:
+The system coordinator routes these events through `src/hooks/system-codex.ts` and adds `ib hooks codex-pre-model-request @system` for Telegram typing (§4.7).
 
-- Wraps all handler logic in try/catch; emits a deny payload on any uncaught exception.
-- Validates `<agentId>` as the first argv before doing any other work; emits deny + `exit 0` on parse failure.
-- Module-import failure or any other pre-handler error MUST emit a deny payload + `exit 0` — NEVER `exit non-zero` (codex treats any non-zero dispatcher exit as a fail-open crash).
-- Supports a `--dry-run` flag for the spawn-time precheck (§18.6 / §18.7). Dry-run is the only path that may exit non-zero (so the spawn caller can fail cleanly).
+**Dispatcher pattern (`src/hooks/codex-dispatcher.ts`):** the shared dispatcher catches handler failures and emits an event-specific fallback. Codex's documented hook failure mode is **FAIL-OPEN** (a hook that crashes, emits malformed JSON, or returns an unsupported `permissionDecision` is marked failed and the tool call PROCEEDS per `developers.openai.com/codex/hooks`). The policy hooks use the dispatcher as a defense:
+
+- Validates the agent ID and catches import and handler errors.
+- Emits a deny payload for PreToolUse and blocks a guarded coordinator prompt on failure. Other events return valid no-op JSON. A guarded hook that cannot write its response uses Codex's blocking exit status.
+- Supports `--dry-run` for the spawn-time precheck (§18.6 / §18.7). A failed dry run exits with status 1.
 
 **PreToolUse JSON contract:**
 
@@ -3719,7 +3720,7 @@ The launcher lookup binds the ID to its registered repo and launch cwd. It accep
 Per the mandated `AGENTS.md` Cross-Cutting Review Checklist:
 
 1. **General agent functionality** — **affected.** New spawn (§18.6) and resume (§18.7) paths branch on a new CLI discriminator derived from `meta.model`. Codex agents skip the claude-side `settings.local.json` write entirely and instead get their role instructions from the codex SessionStart hook's `additionalContext`, as Claude does (nothing written into the worktree) + a `.codex/` gitignore entry. One new optional meta field (`codex_session_id`, §18.10). One new mutate-meta-from-shell subcommand (`ib write-pid`, §18.11) used by spawn scripts of BOTH CLIs.
-2. **Hooks** — **affected.** Four codex-side hook handlers (PreToolUse, SessionStart, UserPromptSubmit, Stop) dispatched through a fail-open-safe dispatcher with `--dry-run` support (§18.5). All four are registered via inline `-c` flags at spawn time. Codex handles folder trust separately (§18.8).
+2. **Hooks** — **affected.** Codex agents register PreToolUse, SessionStart, UserPromptSubmit, and Stop through inline `-c` flags at launch. The system coordinator also registers PreModelRequest. All use the shared dispatcher with `--dry-run` support (§18.5). Codex handles folder trust separately (§18.8).
 3. **Watchdog** — **affected.** Claude and Codex use provider-specific startup prompt handling (§18.8). Codex and Fugu defer outbox delivery at the folder menu. Providers share the queue, `fs.watch` coalescing, `runSessionExclusive` mutex, nudge timing and notification routing.
 4. **`ib watch` / dashboard** — **largely unaffected.** Info-panel and agent-tree render `meta.model` verbatim (D8), so `codex:<model>` displays correctly with no special split required. No new modes, no new panels, no new layout fields. (State detection in the dashboard for codex's override states is deferred — §18.9.)
 

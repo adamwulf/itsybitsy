@@ -16,7 +16,7 @@ import * as runtimeNames from "./runtime-names";
 
 import { join } from "path";
 import type { Agent } from "./agents";
-import { buildAgentTree, collectManagedAgents, isPidAliveCtx, killPidCtx, readAgentTransient, resolveAgentIcon } from "./agents";
+import { buildAgentTree, collectManagedAgents, isPidAliveCtx, isPidAliveSinceCtx, killPidCtx, readAgentTransient, resolveAgentIcon } from "./agents";
 import { spawnCtx } from "./agent-lifecycle";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
 import { IB_COORDINATOR_SESSION } from "./coordinator";
@@ -27,6 +27,7 @@ import { sameRepoPath } from "./repo-identity";
 import { displayState } from "./tui/agent-tree";
 import { getStateColors } from "./tui/color-scheme";
 import { BOLD, DIM, RESET } from "./tui/colors";
+import { readLiveWatchdogOwner } from "./watchdog-ownership";
 
 /** A child process under the tmux pane that is NOT the recorded claude_pid. */
 export interface UnexpectedChild {
@@ -50,6 +51,8 @@ export interface AgentStateRow {
   claude_alive: boolean | null;
   watchdog_pid: number | null;
   watchdog_alive: boolean | null;
+  watchdog_launch_id?: string;
+  watchdog_build?: string;
   unexpected_children: UnexpectedChild[];
 }
 
@@ -119,15 +122,17 @@ export async function gatherAgentState(agent: Agent): Promise<AgentStateRow> {
   const claudePid = parsePid(agent.meta.claude_pid);
   const tmuxSession = agent.meta.tmux_session || null;
 
-  const [transient, panePid] = await Promise.all([
+  const [transient, panePid, watchdogOwner] = await Promise.all([
     readAgentTransient(agentDir),
     tmuxSession ? readTmuxPanePid(tmuxSession) : Promise.resolve<number | null>(null),
+    readLiveWatchdogOwner(agentDir).catch(() => null),
   ]);
 
-  const watchdogPid = parsePid(transient?.watchdog_pid);
+  const watchdogPid = watchdogOwner?.pid ?? parsePid(transient?.watchdog_pid);
 
   const claudeAlive = claudePid === null ? null : isPidAliveCtx.fn(claudePid);
-  const watchdogAlive = watchdogPid === null ? null : isPidAliveCtx.fn(watchdogPid);
+  const watchdogEpoch = watchdogOwner ? watchdogOwner.startedAt ?? undefined : transient?.watchdog_pid_epoch;
+  const watchdogAlive = watchdogPid === null ? null : isPidAliveSinceCtx.fn(watchdogPid, watchdogEpoch);
   const panePidAlive = panePid === null ? null : isPidAliveCtx.fn(panePid);
 
   const unexpectedChildren = panePid !== null && panePidAlive === true
@@ -146,6 +151,7 @@ export async function gatherAgentState(agent: Agent): Promise<AgentStateRow> {
     claude_alive: claudeAlive,
     watchdog_pid: watchdogPid,
     watchdog_alive: watchdogAlive,
+    ...(watchdogOwner && { watchdog_launch_id: watchdogOwner.launchId, watchdog_build: watchdogOwner.build }),
     unexpected_children: unexpectedChildren,
   };
 }
@@ -429,14 +435,18 @@ export async function buildTrackedSets(agents: Agent[]): Promise<TrackedSets> {
     const claudePid = parsePid(agent.meta.claude_pid);
     if (claudePid !== null) claudePids.add(claudePid);
 
-    // Watchdog PIDs live in two places — meta.json and meta.transient.json.
-    // Read both so a stale-but-still-tracked watchdog is not flagged as an orphan.
+    // Read the legacy metadata and the heartbeat. The protected record also
+    // covers an owner that is starting up or finishing shutdown.
     if (typeof agent.meta.watchdog_pid === "number") {
       const wp = parsePid(agent.meta.watchdog_pid);
       if (wp !== null) watchdogPids.add(wp);
     }
     const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
-    const transient = await readAgentTransient(agentDir);
+    const [transient, owner] = await Promise.all([
+      readAgentTransient(agentDir),
+      readLiveWatchdogOwner(agentDir).catch(() => null),
+    ]);
+    if (owner) watchdogPids.add(owner.pid);
     if (transient) {
       const wp = parsePid(transient.watchdog_pid);
       if (wp !== null) watchdogPids.add(wp);
@@ -599,9 +609,12 @@ export function formatStateView(gathered: StateRepoRows[], orphans: OrphanReport
       const tmux = formatPidComponent("tmux", row.tmux_pane_pid, row.tmux_pane_alive);
       const claude = formatPidComponent("claude", row.claude_pid, row.claude_alive);
       const watchdog = formatPidComponent("watchdog", row.watchdog_pid, row.watchdog_alive);
+      const watchdogDetails = row.watchdog_launch_id && row.watchdog_build
+        ? `  ${DIM}watchdog launch ${row.watchdog_launch_id.slice(0, 8)}, build ${sanitizeForDisplay(row.watchdog_build)}${RESET}`
+        : "";
       const count = row.unexpected_children.length;
       const unexpected = count > 0 ? `  ${DIM}[orphans: ${count}]${RESET}` : "";
-      output.push(`${indent}${orphanMark}${icon} ${agent.id}  ${color}${state}${RESET}  ${agent.age}  ${DIM}${tmux}  ${claude}  ${watchdog}${RESET}${unexpected}`);
+      output.push(`${indent}${orphanMark}${icon} ${agent.id}  ${color}${state}${RESET}  ${agent.age}  ${DIM}${tmux}  ${claude}  ${watchdog}${RESET}${watchdogDetails}${unexpected}`);
     }
   }
 

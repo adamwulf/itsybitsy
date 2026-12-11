@@ -23,7 +23,7 @@ import { checkRepoHealth, checkGlobalHealth } from "./health-check";
 import type { RepoHealthReport, RepoHealthWarning } from "./health-check";
 import { getActiveSystemCoordinatorModel, pollSystemCoordinator, IB_COORDINATOR_SESSION } from "./coordinator";
 import { isCodexBackedCli, metadataCliOrClaude } from "./agent-cli";
-import { spawnCtx as tmuxSpawnCtx } from "./tmux-poller";
+import { readTmuxInfoInventory, spawnCtx as tmuxSpawnCtx, type TmuxInfoInventory } from "./tmux-poller";
 import { InjectionContext } from "./types";
 import { tmuxSessionTarget } from "./validation";
 import { logToWatchLog } from "./watch-log";
@@ -101,7 +101,8 @@ export class AgentWatcher {
   private _lastAgents: Agent[] = [];
   private _lastDetectedAgents: Agent[] = [];
   private _lastQuestions: PendingQuestion[] = [];
-  private _lastLiveTmuxSessions: Set<string> = new Set();
+  private tmuxInfo: TmuxInfoInventory = { sessions: new Set(), panePids: new Map() };
+  private tmuxInfoCache: { key: string; expiresAt: number; inventory: TmuxInfoInventory | null } | null = null;
   /** Cached coordinator tmux session_created epoch — immutable for the session
    * lifetime, so we query tmux display-message once and reuse. Cleared when
    * pollSystemCoordinator() reports 'stopped' (session ended). */
@@ -148,7 +149,11 @@ export class AgentWatcher {
 
   /** Public read-only access to the most recent live tmux session set. */
   get lastLiveTmuxSessions(): Set<string> {
-    return this._lastLiveTmuxSessions;
+    return this.tmuxInfo.sessions;
+  }
+
+  get lastTmuxPanePids(): ReadonlyMap<string, number> {
+    return this.tmuxInfo.panePids;
   }
 
   constructor(repos: RepoEntry[], events: WatcherEvents) {
@@ -405,6 +410,30 @@ export class AgentWatcher {
     }
   }
 
+  private async readTmuxInfo(agents: Agent[], fallbackSessions: Set<string>): Promise<TmuxInfoInventory> {
+    const agentsWithSession = agents.filter(agent => agent.meta.tmux_session);
+    const fallback = { sessions: fallbackSessions, panePids: new Map<string, number>() };
+    if (!fallbackSessions.size && !agentsWithSession.some(agent => agent.state !== "stopped")) {
+      this.tmuxInfoCache = null;
+      return fallback;
+    }
+
+    // Coalesce fs.watch bursts between periodic refreshes. A new CLI identity
+    // or a stopped session must not inherit the previous pane observation.
+    const launches = agentsWithSession.map(({ meta, transient, state }) => [
+      meta.tmux_session, meta.claude_pid, meta.claude_pid_epoch, transient?.watchdog_pid, state === "stopped",
+    ]);
+    const key = JSON.stringify([[...fallbackSessions].sort(), launches]);
+    const cached = this.tmuxInfoCache;
+    if (cached?.key === key && Date.now() < cached.expiresAt &&
+        !agentsWithSession.some(agent => agent.state === "stopped" && cached.inventory?.sessions.has(agent.meta.tmux_session))) {
+      return cached.inventory ?? fallback;
+    }
+    const inventory = await readTmuxInfoInventory();
+    this.tmuxInfoCache = { key, expiresAt: Date.now() + 1_000, inventory };
+    return inventory ?? fallback;
+  }
+
   /** Read all agents, detect states, and emit update */
   async refresh(): Promise<void> {
     // State detection has destructive authority (reaping). Serialize refreshes
@@ -439,9 +468,8 @@ export class AgentWatcher {
         this.events.onError?.(new Error(err.error));
       }
 
-      // Expose the latest agents and live tmux sessions to the dashboard
+      // Expose the latest agent records while state detection runs.
       this._lastAgents = agents;
-      this._lastLiveTmuxSessions = liveTmuxSessions;
 
       // Detect state for each agent via tmux capture + parseState, and get coordinator info.
       // Lifecycle path: the watcher refresh is authorized to reap orphan PIDs
@@ -460,11 +488,13 @@ export class AgentWatcher {
       const repoInfos = this.repos.map((r) => ({ name: repoDisplayName(r), path: r.path, registryName: r.name }));
       const flatList = agentsApi.flattenAgentTree(roots, repoInfos, coordinatorInfo, this.groupByParent);
 
-      // Read pending questions from all repos
+      // State detection may have reaped a session. Sample both Info fields
+      // after it finishes, while the pending questions are read.
       const tQuestionsStart = isInitial ? Date.now() : 0;
-      const questionResults = await Promise.all(
-        this.repos.map((r) => agentsApi.readPendingQuestions(r.path))
-      );
+      const [questionResults, tmuxInfo] = await Promise.all([
+        Promise.all(this.repos.map((r) => agentsApi.readPendingQuestions(r.path))),
+        this.readTmuxInfo(agents, liveTmuxSessions),
+      ]);
       const questions = questionResults.flat();
       const tQuestionsMs = isInitial ? Date.now() - tQuestionsStart : 0;
 
@@ -481,6 +511,7 @@ export class AgentWatcher {
 
       if (!this.running) return;
       this._lastDetectedAgents = agents;
+      this.tmuxInfo = tmuxInfo;
       this._lastQuestions = questions;
       this.events.onUpdate(agents, flatList, questions, orphanedTmuxSessions);
     } catch (err) {

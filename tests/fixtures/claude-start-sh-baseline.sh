@@ -23,7 +23,9 @@ fi
 cleanup_sandbox_proxy() {
     local proxy_pid
     proxy_pid=$(cat "$PROXY_PID_FILE" 2>/dev/null || true)
-    if [[ "$proxy_pid" =~ ^[1-9][0-9]*$ ]]; then kill "$proxy_pid" 2>/dev/null || true; fi
+    if [[ "$proxy_pid" =~ ^[1-9][0-9]*$ ]]; then
+        ib sandbox-proxy-stop --pid "$proxy_pid" --port "$PROXY_PORT" --domains '<AGENTSDIR>/claude-snapshot/sandbox-domains.txt' --log '<AGENTSDIR>/claude-snapshot/sandbox-proxy.log' --agent-log '<AGENTSDIR>/claude-snapshot/agent.log' --pid-file "$PROXY_PID_FILE" --ready-file "$PROXY_READY_FILE" || log "sandbox proxy cleanup refused for pid $proxy_pid"
+    fi
     rm -f "$PROXY_PID_FILE" "$PROXY_READY_FILE"
 }
 trap cleanup_sandbox_proxy EXIT

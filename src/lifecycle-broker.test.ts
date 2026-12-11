@@ -9,6 +9,7 @@ import type { IbCommandResult, MergeAgentOptions, NewAgentOptions, ResolvedCalle
 import {
   LIFECYCLE_CLIENT_TIMEOUT_MS,
   LIFECYCLE_OPS,
+  handleLifecycleRequest,
   parseLifecycleRequest,
   requestLifecycleViaWatchdog,
   routeLifecycleThroughWatchdog,
@@ -18,6 +19,7 @@ import { checkIbCommandAccess } from "./hooks/agent-path";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
 import { processSpawnRequests, spawnRequestDir, spawnResultDir, type SpawnServerDeps } from "./spawn-broker";
 import { createCliFixture, withFixtureWatchdog } from "./test-cli-runner";
+import { SHARED_CODEX_LAUNCH_ENV } from "./runtime-names";
 
 const MANAGER_ID = "agent-manager";
 const CHILD_ID = "agent-child";
@@ -78,6 +80,7 @@ describe("lifecycle broker", () => {
     const retired: Agent[] = [];
     const merged: Array<{ agent: Agent; targetDir: string; options: MergeAgentOptions }> = [];
     const rehired: Array<{ agentId: string; opts: { repoPath: string } }> = [];
+    const resumed: Agent[] = [];
     const spawned: Array<{ prompt: string; opts: NewAgentOptions }> = [];
     const deps: SpawnServerDeps = {
       readMeta: async () => ({ meta: managerMeta() }),
@@ -99,11 +102,15 @@ describe("lifecycle broker", () => {
           rehired.push({ agentId, opts });
           return { ok: true, exitCode: 0, stdout: `Rehired agent: ${agentId}`, stderr: "" };
         },
+        resume: async (agent) => {
+          resumed.push(agent);
+          return { ok: true, exitCode: 0, stdout: `Resumed agent: ${agent.id}`, stderr: "" };
+        },
         ...over,
       },
       ...spawnOver,
     };
-    return { deps, retired, merged, rehired, spawned };
+    return { deps, retired, merged, rehired, resumed, spawned };
   }
 
   /** Put a retired agent's archive on disk, where the authorization rule reads it. */
@@ -134,8 +141,8 @@ describe("lifecycle broker", () => {
       });
     });
 
-    test("an address request is explicit, bounded and limited to merge or retire", () => {
-      const request = retireRequest(ID_A, { resolveAddress: true, target: "Test Machine/repo/alias" });
+    test("an address request is explicit, bounded and limited to active-agent commands", () => {
+      const request = retireRequest(ID_A, { op: "resume", resolveAddress: true, target: "Test Machine/repo/alias" });
       expect(parseLifecycleRequest(JSON.stringify(request), ID_A)).toMatchObject({ ok: true, request });
       for (const fields of [{ resolveAddress: "yes" }, { op: "rehire" }, { target: "../alias" }, { target: "x".repeat(257) }]) {
         expect(parseLifecycleRequest(JSON.stringify({ ...request, ...fields }), ID_A).ok).toBe(false);
@@ -189,6 +196,36 @@ describe("lifecycle broker", () => {
       expect(await readdir(spawnRequestDir(agentDir))).toEqual([]);
     });
 
+    test("resumes a local target after verifying the manager and resolving its alias", async () => {
+      await writeAgent(MANAGER_ID, {});
+      await writeAgent(CHILD_ID, { manager: MANAGER_ID, nickname: "child-alias" });
+      const { deps, resumed } = server();
+      await queue(ID_A, retireRequest(ID_A, { op: "resume", target: "child-alias", resolveAddress: true }));
+
+      expect(await processSpawnRequests(MANAGER_ID, repo, deps)).toBe(1);
+
+      expect(await result(ID_A)).toMatchObject({ ok: true, stdout: `Resumed agent: ${CHILD_ID}` });
+      expect(resumed.map((agent) => agent.id)).toEqual([CHILD_ID]);
+    });
+
+    test("the shared-checkout resume handler requires a matching sealed requester", async () => {
+      await writeAgent(CHILD_ID, { manager: MANAGER_ID });
+      const { deps, resumed } = server({}, {
+        readMeta: async () => ({ meta: managerMeta({ worktree: false, sandbox: { enabled: true } }) }),
+      });
+      const ctx = {
+        agentId: MANAGER_ID, agentDir, repoPath: repo, id: ID_A, sharedCheckout: true,
+        text: JSON.stringify(retireRequest(ID_A, { op: "resume" })),
+      };
+      const denied = await handleLifecycleRequest(ctx, {
+        ...deps, verifySeal: async () => ({ ok: false, field: "sandbox", reason: "sandbox settings changed" }),
+      });
+      expect(denied.stderr).toContain("does not match its sealed record");
+      expect(resumed).toEqual([]);
+      expect((await handleLifecycleRequest(ctx, deps)).ok).toBe(true);
+      expect(resumed.map((agent) => agent.id)).toEqual([CHILD_ID]);
+    });
+
     test("a legacy exact request rejects a matching id with invalid identity metadata", async () => {
       await writeAgent(CHILD_ID, { manager: MANAGER_ID, claude_pid: "not a pid" });
       const { deps, retired } = server();
@@ -220,12 +257,13 @@ describe("lifecycle broker", () => {
     // Every brokered op must be one the manager rule knows and gates.
     test.each([...LIFECYCLE_OPS])("'%s' is gated: a stranger is refused", async (op) => {
       await writeAgent(CHILD_ID, { manager: "someone-else" });
-      const { deps, retired, merged, rehired } = server();
+      const { deps, retired, merged, rehired, resumed } = server();
       await queue(ID_A, retireRequest(ID_A, { op }));
       await processSpawnRequests(MANAGER_ID, repo, deps);
       expect(retired).toEqual([]);
       expect(merged).toEqual([]);
       expect(rehired).toEqual([]);
+      expect(resumed).toEqual([]);
       expect((await result(ID_A)).stderr).toContain("Access denied");
     });
 
@@ -742,6 +780,42 @@ describe("lifecycle broker", () => {
     });
     const callerWith = (meta: Record<string, unknown>): ResolvedCallerContext =>
       ({ meta: { id: MANAGER_ID, ...meta }, agentDir, repoPath: repo });
+
+    test.each([false, true])("routes a verified, kernel-sandboxed shared checkout (Codex marker: %s)", async codex => {
+      setSandboxedProcessOverride(() => true);
+      const env = process.env[SHARED_CODEX_LAUNCH_ENV];
+      if (codex) process.env[SHARED_CODEX_LAUNCH_ENV] = "1";
+      else delete process.env[SHARED_CODEX_LAUNCH_ENV];
+      try {
+        const shared: ResolvedCallerContext = {
+          ...callerWith({
+            worktree: false, sandbox: { enabled: true }, agentType: "repo-coordinator",
+            model: codex ? "codex:gpt-5.4-mini" : "claude:sonnet",
+          }),
+          verifiedAncestry: true,
+        };
+        const target = { op: "resume", target: CHILD_ID, resolveAddress: true } as const;
+        const routed = await routeLifecycleThroughWatchdog(target, {
+          cwd: repo, resolveCaller: async () => shared, watchdogLive: async () => false,
+        });
+        expect(routed?.stderr).toContain(`watchdog for '${MANAGER_ID}' is not running`);
+
+        const nativeOnly = { ...shared, meta: { ...shared.meta, sandbox: { enabled: false } } };
+        expect(await routeLifecycleThroughWatchdog(target, {
+          cwd: repo, ...directOnly(async () => nativeOnly),
+        })).toBeNull();
+
+        const unverified = { ...shared, verifiedAncestry: undefined };
+        const unresolved = await routeLifecycleThroughWatchdog(target, {
+          cwd: repo, ...directOnly(async () => unverified),
+        });
+        if (codex) expect(unresolved?.stderr).toContain("cannot verify the shared-checkout Codex coordinator");
+        else expect(unresolved).toBeNull();
+      } finally {
+        if (env === undefined) delete process.env[SHARED_CODEX_LAUNCH_ENV];
+        else process.env[SHARED_CODEX_LAUNCH_ENV] = env;
+      }
+    });
 
     test("a worktree:false agent runs the command directly", async () => {
       setSandboxedProcessOverride(() => true);

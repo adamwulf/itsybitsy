@@ -18,7 +18,7 @@
 import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { probeProcessLights, type AgentProbe, type ProcessStartRead } from "../agent-probe";
+import { probeProcessLights, type AgentProbe, type AgentProcessSnapshot, type ProcessStartRead } from "../agent-probe";
 import {
   agentStorageDir, agentWorktreePath, matchDenial, parseProcessStart, processStartCommand, processStartEnv, readLogTail,
   type Agent, type DenialEntry, type LogWindow,
@@ -507,18 +507,16 @@ function boundedStartRead(git: BoundedGit): ProcessStartRead {
  *   local git that fails leaves its field unknown.
  * - When `options.signal` aborts (the requester disconnected) the read halts
  *   the same way and throws the signal's reason, which gets no reply.
- * Every stop waits until that git's process group is gone. Then the lights
- * are read, so they are as fresh as the answer, by the local panel's rule
- * (`probeProcessLights`). The CLI light's start time comes from the shared
- * process-start cache, and on a miss from `ps` run like the git commands,
- * under the same deadline and signal (see {@link boundedStartRead}). The
- * Tmux light reads `liveTmuxSessions()` when it is computed: the watcher
- * replaces its set on each refresh, so a set taken when the request arrived
- * could be a refresh behind.
+ * Every stop waits until that git's process group is gone. The lights use a
+ * fresh completed watcher snapshot after git, which keeps the recorded PIDs
+ * and tmux observations together through a same-name restart. The CLI and
+ * Watchdog lights' start times come from
+ * the shared process-start cache, and on a miss from `ps` under the same
+ * deadline and signal as git (see {@link boundedStartRead}).
  */
-export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions: () => ReadonlySet<string>, repo: string, id: string,
+export async function readAgentProbe(readSnapshot: () => AgentProcessSnapshot, repo: string, id: string,
   options: GitReadOptions = {}): Promise<AgentProbe> {
-  const agent = findSharedAgent(agents, repo, id);
+  const agent = findSharedAgent(readSnapshot().agents, repo, id);
   const { signal } = options;
   signal?.throwIfAborted();
   const bounds = options.bounds ?? PROBE_BOUNDS;
@@ -543,7 +541,10 @@ export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions:
       getWorktreeHead(worktree, runner()),
       getAgentCommitCount(agent, worktree, runner()),
     ]);
-    const lights = await probeProcessLights(agent, liveTmuxSessions, boundedStartRead(git));
+    const snapshot = readSnapshot();
+    const currentAgent = findSharedAgent(snapshot.agents, repo, id);
+    const lights = await probeProcessLights(currentAgent, snapshot.liveTmuxSessions, boundedStartRead(git),
+      snapshot.tmuxPanePids?.get(currentAgent.meta.tmux_session));
     // A halted command's field is already null; its group is gone once the halt is done.
     await halting;
     signal?.throwIfAborted();

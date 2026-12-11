@@ -24,10 +24,12 @@ import {
   type TrackedSets,
 } from "./state-command";
 import type { Agent } from "./agents";
-import { isPidAliveCtx, killPidCtx } from "./agents";
+import { isPidAliveCtx, killPidCtx, processStartEpochSecondsCtx } from "./agents";
 import { spawnCtx } from "./agent-lifecycle";
 import type { TransientState } from "./agents";
 import type { SpawnResult } from "./types";
+import { resetUserHome, setUserHome } from "./home";
+import { acquireWatchdogOwnership, setWatchdogLaunch } from "./watchdog-ownership";
 
 /** Helper: build a fake spawn router keyed on argv prefix. */
 function makeSpawnRouter(handlers: { match: (cmd: string[]) => boolean; result: SpawnResult }[]) {
@@ -102,6 +104,42 @@ describe("gatherAgentState", () => {
     expect(row.watchdog_pid).toBeNull();
     expect(row.watchdog_alive).toBeNull();
     expect(row.unexpected_children).toEqual([]);
+  });
+
+  test("reports the protected watchdog owner even before it has written a heartbeat", async () => {
+    const agent = makeAgent({ id: "agent-test01", repoPath });
+    const launchId = crypto.randomUUID();
+    spawnCtx.set(makeSpawnRouter([]));
+    isPidAliveCtx.set(pid => pid === process.pid);
+    setUserHome(repoPath);
+    try {
+      await setWatchdogLaunch(agentDir, launchId);
+      const owner = await acquireWatchdogOwnership(agentDir, launchId, {
+        pid: process.pid, startedAt: null, build: "fixture build",
+      });
+      try {
+        expect(await gatherAgentState(agent)).toMatchObject({
+          watchdog_pid: process.pid, watchdog_alive: true,
+          watchdog_launch_id: launchId, watchdog_build: "fixture build",
+        });
+        expect((await buildTrackedSets([agent])).watchdogPids.has(process.pid)).toBe(true);
+      } finally {
+        await owner?.release();
+      }
+      expect((await gatherAgentState(agent)).watchdog_launch_id).toBeUndefined();
+      // An abruptly exited watchdog can leave a heartbeat with a recycled PID.
+      const stalePid = process.pid + 1000;
+      await Bun.write(join(agentDir, "meta.transient.json"), JSON.stringify({
+        tmux_compacting: false, tmux_rate_limited: false, has_background_tasks: false,
+        watchdog_pid: stalePid, watchdog_pid_epoch: 1_700_000_000, updated_at_ms: Date.now(),
+      }));
+      isPidAliveCtx.set(pid => pid === stalePid);
+      processStartEpochSecondsCtx.set(() => 1_700_001_000);
+      expect(await gatherAgentState(agent)).toMatchObject({ watchdog_pid: stalePid, watchdog_alive: false });
+    } finally {
+      processStartEpochSecondsCtx.reset();
+      resetUserHome();
+    }
   });
 
   test("populates tmux pane PID, claude liveness, watchdog liveness, and orphans", async () => {

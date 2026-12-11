@@ -9,7 +9,7 @@ import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import type { Agent, FlatEntry, RemoteEntry } from "../agents";
 import { peerLinkStateText } from "./peers-dialog";
 import {
-  agentProcessLights, PATHS_ENTRY_SEPARATOR, PATHS_LINE_LABELS, type AgentProbe, type GitStatusProbe, type ProcessLights,
+  agentProcessLights, PATHS_ENTRY_SEPARATOR, PATHS_LINE_LABELS, type AgentProbe, type GitStatusProbe, type ProcessPids,
 } from "../agent-probe";
 import type { RepoHealthReport } from "../health-check";
 import { getStateColors } from "./color-scheme";
@@ -49,7 +49,7 @@ export interface SelectedTeamInfo {
 export type InfoSubField = "default-type" | "notes";
 
 /** The process lights as the panel draws them: each true (green), false (red) or null (unknown, grey). */
-type LightValues = { [light in keyof ProcessLights]: boolean | null };
+type LightValues = ProcessPids & { cli: boolean | null; watchdog: boolean | null; tmux: boolean | null };
 
 /** Every light unknown: a remote agent's before its first probe answers, and after a failed one. */
 const UNKNOWN_LIGHTS: LightValues = { cli: null, watchdog: null, tmux: null };
@@ -96,11 +96,11 @@ export class InfoPanelComponent implements Component {
    */
   remote: RemoteEntry | null = null;
   /**
-   * The selected remote agent's lights, Git Status and path lists from its
-   * machine's last `agent-probe` answer (SPEC §20.5). Null, every light grey
-   * and `Paths: unknown`, before the first answer and after a failed probe.
-   * The dashboard resets it on every selection change, as it resets the
-   * local git fields.
+   * The selected remote agent's lights, watchdog PID, Git Status and paths
+   * from its machine's last `agent-probe` answer (SPEC §20.5). Null, every
+   * light grey and `Paths: unknown`, before the first answer and after a
+   * failed probe. The dashboard resets it on every selection change, as it
+   * resets the local git fields.
    */
   remoteProbe: AgentProbe | null = null;
   isSystemCoordinatorSelected = false;
@@ -118,6 +118,7 @@ export class InfoPanelComponent implements Component {
   healthReport: RepoHealthReport | undefined = undefined;
   /** Set of live tmux session names — used to render the agent's tmux stoplight. */
   liveTmuxSessions: Set<string> = new Set();
+  tmuxPanePids: ReadonlyMap<string, number> = new Map();
   /**
    * Cleanliness of the SELECTED agent's worktree — drives the "Git Status"
    * stoplight below Tmux (green = clean, yellow = uncommitted work). The
@@ -173,7 +174,8 @@ export class InfoPanelComponent implements Component {
 
   /** A local agent's process lights, computed on this machine (agentProcessLights). */
   private renderStoplights(agent: Agent, width: number, labelPrefix = ""): string[] {
-    return this.renderLights(agentProcessLights(agent, this.liveTmuxSessions), cliLightLabel(agent.meta.model), width, labelPrefix);
+    const pid = this.tmuxPanePids.get(agent.meta.tmux_session);
+    return this.renderLights(agentProcessLights(agent, this.liveTmuxSessions, pid), cliLightLabel(agent.meta.model), width, labelPrefix);
   }
 
   /**
@@ -183,10 +185,14 @@ export class InfoPanelComponent implements Component {
    */
   private renderLights(lights: LightValues, cliLabel: string, width: number, labelPrefix = ""): string[] {
     const color = (alive: boolean | null) => alive === null ? DIM_GRAY : alive ? GREEN : RED;
+    const suffix = (pid: number | undefined) => pid === undefined ? "" : ` (PID ${pid})`;
     return [
-      truncateToWidth(`${color(lights.cli)}●${RESET} ${labelPrefix}${cliLabel}`, width, ""),
-      truncateToWidth(`${color(lights.watchdog)}●${RESET} ${labelPrefix}Watchdog`, width, ""),
-      truncateToWidth(`${color(lights.tmux)}●${RESET} ${labelPrefix}Tmux`, width, ""),
+      truncateToWidth(`${color(lights.cli)}●${RESET} ${labelPrefix}${cliLabel}${suffix(lights.cliPid)}`, width, ""),
+      truncateToWidth(`${color(lights.watchdog)}●${RESET} ${labelPrefix}Watchdog${suffix(lights.watchdogPid)}`, width, ""),
+      truncateToWidth(`${color(lights.tmux)}●${RESET} ${labelPrefix}Tmux${suffix(lights.tmuxPanePid)}`, width, ""),
+      ...(lights.proxyPid === undefined ? [] : [
+        truncateToWidth(`${DIM}${labelPrefix}Sandbox proxy${suffix(lights.proxyPid)}${RESET}`, width, ""),
+      ]),
     ];
   }
 
@@ -359,7 +365,9 @@ export class InfoPanelComponent implements Component {
         const nameWidth = width - visibleWidth(`Machine:  · ${connection}`);
         field("Machine", `${truncatePeerField(entry.peerName, nameWidth)} · ${connection}`);
         const probe = this.remoteProbe;
-        lines.push(...this.renderLights(probe?.lights ?? UNKNOWN_LIGHTS, cliLightLabel(agent.model), width));
+        const lights = probe?.lights ?? UNKNOWN_LIGHTS;
+        lines.push(...this.renderLights(agent.sandbox === "enabled" ? lights : { ...lights, proxyPid: undefined },
+          cliLightLabel(agent.model), width));
         lines.push(this.renderGitStatus(probe?.git ?? null, width));
         // Its install sends only active agents, so a manager it does not list is not found.
         return this.renderAgentFields({

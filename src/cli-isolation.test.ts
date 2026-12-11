@@ -1048,9 +1048,10 @@ describe("CLI routing cannot reach a live agent", () => {
       ["sandbox-collector", "status"], ["sandbox-collector", "stop"], ["sandbox-collector", "restart"],
       ["sandbox-collector", "serve"],
       ["sandbox-collector", "attach", "--dir", "$ROOT/sandbox-log.abc", "--owner", "1", "--agent-log", "$ROOT/agent.log"],
-      ...["sandbox-proxy", "sandbox-proxy-launch"].map((command) => [
+      ...["sandbox-proxy", "sandbox-proxy-launch", "sandbox-proxy-stop"].map((command) => [
         command, "--port", "49152", "--domains", "$ROOT/domains.txt", "--log", "$ROOT/proxy.log",
         "--agent-log", "$ROOT/agent.log", "--pid-file", "$ROOT/proxy.pid", "--ready-file", "$ROOT/proxy.ready",
+        ...(command === "sandbox-proxy-stop" ? ["--pid", "1"] : []),
       ]),
       ["write-proxy-pid", SELF, "1234", "4321"], ["write-pid", SELF, "1234"],
       ["look", PEER], ["info", PEER], ["diff", PEER], ["status", PEER],

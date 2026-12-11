@@ -301,7 +301,7 @@ describe("the manager base (O) over real git repos", () => {
 
     const side = serve({
       ...capturing([worker]),
-      readProbe: (repoName, id, signal) => readAgentProbe([worker], () => new Set(), repoName, id, {
+      readProbe: (repoName, id, signal) => readAgentProbe(() => ({ agents: [worker], liveTmuxSessions: new Set() }), repoName, id, {
         signal, bounds: { deadlineMs: 10_000, maxBytes: PEER_AGENT_DIFF_OUTPUT_BYTES, spawn: Bun.spawn as SpawnFn },
       }),
     });

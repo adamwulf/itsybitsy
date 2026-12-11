@@ -1260,7 +1260,7 @@ atomic writes, at-most-once handling, result clipping and pruning are the spawn
 broker's. `src/lifecycle-broker.ts` adds:
 
 - **Request** — `{v:1, id, op, target, keep?, resolveAddress?}`, with
-  `op` set to `retire`, `merge` or `rehire`. For `merge` and `retire`,
+  `op` set to `retire`, `merge`, `rehire` or `resume`. For `merge`, `retire` and `resume`,
   `resolveAddress: true` supplies the target address as typed. The watchdog
   must resolve it to an authorized active agent before acting. Older
   requests identify their target by exact ID. Only `merge` accepts `keep`.
@@ -1268,8 +1268,10 @@ broker's. `src/lifecycle-broker.ts` adds:
   target in the sandbox. `rehire` supplies the archived target address.
   Verified worktree agents with the ItsyBitsy sandbox enabled submit
   requests to their watchdog. Operators run lifecycle commands directly.
-  Agents running only under Codex's native sandbox and shared-checkout
-  agents use the existing direct path inside their sandbox. The ordinary
+  Agents running only under Codex's native sandbox use the direct path.
+  Sandboxed shared-checkout agents use the watchdog for `resume` because the
+  watchdog ownership records are host-owned. Their other lifecycle commands
+  continue on the direct path. The ordinary
   hook relationship checks apply. For example, a shared-checkout manager
   can merge its own child into the registered checkout, and a per-repo
   coordinator can retire a non-coordinator in its repo.
@@ -1290,21 +1292,25 @@ broker's. `src/lifecycle-broker.ts` adds:
   `rehire` — passes. The hook alone cannot carry this, because a sandboxed agent
   can write a request file without running `ib`. The target is resolved inside
   the requester's OWN repo only (a sandboxed agent manages agents only in its
-  repo, matching the `--repo` refusal for spawns). The order for `retire` and
-  `merge` is: parse, verify the requester, resolve the target, refuse a
-  self-target, authorize, run the normal `retireAgent()` / `mergeAgent()`.
+  repo, matching the `--repo` refusal for spawns). The order for `retire`,
+  `merge` and `resume` is: parse, verify the requester, resolve the target,
+  refuse a self-target, authorize, run the normal lifecycle function.
   Once the hook authorizes the command, the client sends the original
   address. The watchdog resolves that address, checks that it belongs to
   the requester's repo, and applies the relationship rule to the resolved
   agent. A target the hook cannot identify or authorize is refused at the
   hook. A
   `rehire` has no active target: authorize, then `rehireAgent()`.
+  For `resume`, the target must have a verified registered worktree and its
+  expected tmux session name. The broker acts only after tmux confirms the
+  session is absent or has only dead panes. An operator resumes shared targets
+  directly.
 - **Nothing rests on an unsealed field of the requester's meta.** `AGENTDIR` is
   a write root for every agent, so every agent can write its own `meta.json`,
   and the seal covers only `agentType`, `canSpawnChildren`, `paths` and
   `sandbox`. Five rules follow:
   1. *The target is a directory entry, not an `id` in a `meta.json`.* For
-     `retire` and `merge` the target is resolved before anything else: it must
+     `retire`, `merge` and `resume` the target is resolved before anything else: it must
      be the real directory named exactly `<repo>/.itsybitsy/agents/<target>`
      (as `readdir` spells it — a case variant or a symlink does not count),
      and the `meta.json` in it must carry the same id. `meta.id` is unsealed
@@ -1413,9 +1419,8 @@ in place of its worktree) — each against files on disk.
    ARCHIVED `meta.json` only, and no worktree agent can write the archive — but
    the archive holds a copy of the file the retired agent could write until its
    teardown. A `worktree:false` agent can also write the archive directly (its
-   `WORKTREE` is the repo root); it is never a broker requester (no per-agent
-   watchdog), but an archive it rewrote is what a later rehire, brokered or
-   direct, reads.
+   `WORKTREE` is the repo root). A later rehire reads the archive record it
+   finds there.
    A retirement is recoverable with `ib rehire`; a closing merge is not
    rehirable, but its commits are on the requester's branch. Closing this needs
    a decision: seal `manager` / `spawned_by`, or have the broker serve only
@@ -1437,7 +1442,8 @@ in place of its worktree) — each against files on disk.
    these direct paths was run live for this section. A sandboxed
    `worktree:false` agent can request a spawn through its watchdog (§4C.6).
    A verified repo coordinator can also request local attachment delivery
-   (§4C.9). Lifecycle commands still run directly from shared checkouts.
+   (§4C.9). Verified sandboxed shared checkouts route `resume` for worktree
+   targets through the watchdog and run the other lifecycle commands directly.
 4. A worktree agent runs `ib merge-check <child>` through the Git inspection
    operation in §4C.1. Its limits apply to the preflight.
 5. The merge-directory check is check-then-use. `<agentDir>/repo` is tested
@@ -1873,9 +1879,10 @@ re-verify exact paths on the target install (Claude-version/layout-dependent).
     proxy dies while `claude` lives, the agent is fully offline (kernel blocks
     direct egress) with no self-recovery — give the **watchdog a proxy
     health-check + restart duty**.
-  - Natural exit: an agent whose `start.sh` simply ends (claude exits) does NOT go
-    through `teardownAgent`, so `start.sh` needs an **EXIT trap** to kill its proxy
-    (not only the `teardownAgent` path).
+  - On natural exit, the launcher EXIT trap handles proxy cleanup. The PID file
+    supplies a candidate. `ib sandbox-proxy-stop` checks the current process
+    start time and verifies the proxy invocation against that launcher's port
+    and runtime paths before sending SIGTERM.
   - Resume: do NOT trust the persisted port — **reallocate** a fresh port, rewrite
     `meta.json`, regenerate the env. (Port is NOT stable across resume.)
 

@@ -78,7 +78,7 @@ describe("InfoPanelComponent", () => {
       // An unknown CLI has no name to show.
       ["gemini:pro", "● Agent"],
     ])("model %p labels the stoplight %p", (model, expected) => {
-      expect(firstLine(model)).toBe(expected);
+      expect(firstLine(model)).toBe(`${expected} (PID 12345)`);
     });
 
     test("coordinator stoplight in repo info follows the coordinator's CLI", () => {
@@ -227,10 +227,10 @@ describe("InfoPanelComponent", () => {
     expect(claudeLine.startsWith(`${RED}●`)).toBe(true);
   });
 
-  test("renders a live watchdog from transient state when durable meta has no pid", () => {
+  test("shows the transient watchdog PID and checks that PID even when durable meta has a PID", () => {
     const panel = new InfoPanelComponent();
     const agent = makeAgent({ id: "agent-transient-watchdog" });
-    delete agent.meta.watchdog_pid;
+    agent.meta.watchdog_pid = 3131;
     agent.transient = {
       tmux_compacting: false,
       tmux_rate_limited: false,
@@ -244,8 +244,47 @@ describe("InfoPanelComponent", () => {
     isPidAliveCtx.set((pid) => pid === 4242);
     panel.agent = agent;
 
-    const watchdogLine = panel.render(60)[1]!;
-    expect(watchdogLine.startsWith(`${GREEN}●`)).toBe(true);
+    expect(panel.render(60)[1]).toBe(`${GREEN}●${RESET} Watchdog (PID 4242)`);
+
+    const narrow = panel.render(16)[1]!;
+    expect(stripAnsi(narrow)).toBe("● Watchdog (PID ");
+    expect(visibleWidth(narrow)).toBe(16);
+
+    const epoch = 1_700_000_000;
+    agent.transient.watchdog_pid_epoch = epoch;
+    processStartEpochSecondsCtx.set(() => epoch + CLAUDE_PID_START_MARGIN_SECONDS + 1);
+    expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog (PID 4242)`);
+
+    // A zeroed transient from an operation marker has no watchdog PID.
+    agent.transient.watchdog_pid = 0;
+    expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog (PID 3131)`);
+    delete agent.meta.watchdog_pid;
+    expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog`);
+  });
+
+  test("labels the CLI and pane PIDs separately and shows a proxy only for kernel sandboxing", () => {
+    const panel = new InfoPanelComponent();
+    const agent = makeAgent({ id: "agent-pids" });
+    agent.meta.model = "codex:gpt-6.2-sol";
+    agent.meta.claude_pid = "4101";
+    agent.meta.tmux_session = "agent-pane";
+    agent.meta.sandbox = { enabled: true, rawAllow: [], domains: [] };
+    agent.meta.sandbox_proxy_pid = 4103;
+    panel.agent = agent;
+    panel.liveTmuxSessions = new Set(["agent-pane"]);
+    panel.tmuxPanePids = new Map([["agent-pane", 4102]]);
+
+    const rows = () => panel.render(60).map(stripAnsi);
+    expect(rows()).toContain("● Codex (PID 4101)");
+    expect(rows()).toContain("● Tmux (PID 4102)");
+    expect(rows()).toContain("Sandbox proxy (PID 4103)");
+
+    agent.meta.sandbox.enabled = false;
+    agent.meta.claude_pid = "4101bad";
+    panel.tmuxPanePids = new Map();
+    expect(rows()).toContain("● Codex");
+    expect(rows()).toContain("● Tmux");
+    expect(rows().join("\n")).not.toContain("Sandbox proxy");
   });
 
   test("renders model name from agent meta", () => {
@@ -515,12 +554,13 @@ describe("InfoPanelComponent", () => {
     coord.meta.tmux_session = "ib-coord-my-repo";
     panel.repoCoordinatorAgent = coord;
     panel.liveTmuxSessions = new Set(["ib-coord-my-repo"]);
+    panel.tmuxPanePids = new Map([["ib-coord-my-repo", 1234]]);
 
     const lines = panel.render(60);
     const text = lines.map(stripAnsi).join("\n");
-    expect(text).toContain("Coord Claude");
-    expect(text).toContain("Coord Watchdog");
-    expect(text).toContain("Coord Tmux");
+    expect(text).toContain(`Coord Claude (PID ${process.pid})`);
+    expect(stripAnsi(lines[1]!)).toBe("● Coord Watchdog (PID 99999999)");
+    expect(text).toContain("Coord Tmux (PID 1234)");
     expect(text).toContain("/path/to/my-repo");
     // Claude should be green (alive PID)
     expect(lines[0]!).toContain("\x1b[32m");
@@ -852,7 +892,7 @@ describe("agent panel, local and remote", () => {
       p.allAgents = [makeFlatAgent(agent)];
     });
     expect(lines(panel)).toEqual([
-      "● Claude", "● Watchdog", "● Tmux", "● Git Status",
+      "● Claude (PID 12345)", "● Watchdog", "● Tmux", "● Git Status",
       "Full id: studio/app/agent-1", "Nickname: nick", "Type: worker", "Model: claude:sonnet",
       "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
       "⚠ Manager not found: gone", "Summary:", "Builds the parser",
@@ -863,22 +903,26 @@ describe("agent panel, local and remote", () => {
     isPidAliveCtx.set(() => false);
     isPidAliveSinceCtx.set(() => false);
     const agent = localAgent();
+    agent.meta.tmux_session = "local-pane";
+    agent.meta.sandbox_proxy_pid = 54321;
     const localPanel = panelFor((p) => {
       p.machineName = "laptop"; // A machine name is read in clean form.
       p.agent = agent;
       p.allAgents = [makeFlatAgent(agent)];
+      p.liveTmuxSessions = new Set(["local-pane"]);
+      p.tmuxPanePids = new Map([["local-pane", 9876]]);
       p.gitCleanliness = "dirty";
       p.gitHead = "abc1234";
       p.gitCommitCount = 2;
     });
     const remotePanel = panelFor((p) => {
       p.remote = remoteRow({ id: "agent-1", nickname: "nick", manager: "gone", sandbox: "enabled" }, { orphaned: true });
-      p.remoteProbe = { lights: { cli: false, watchdog: false, tmux: false }, git: { cleanliness: "dirty", head: "abc1234", commits: 2 },
+      p.remoteProbe = { lights: { cli: false, watchdog: false, tmux: true, cliPid: 12345, tmuxPanePid: 9876, proxyPid: 54321 }, git: { cleanliness: "dirty", head: "abc1234", commits: 2 },
         paths: { allowRead: ["/a"], allowWrite: ["/b"], deny: [] } };
     });
     expect(lines(remotePanel)).toEqual([
       "Machine: Laptop · connected",
-      "● Claude", "● Watchdog", "● Tmux", "● Git Status (abc1234, 2 commits)",
+      "● Claude (PID 12345)", "● Watchdog", "● Tmux (PID 9876)", "Sandbox proxy (PID 54321)", "● Git Status (abc1234, 2 commits)",
       "Full id: laptop/app/agent-1", "Nickname: nick", "Type: worker", "Model: claude:sonnet",
       "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
       "⚠ Manager not found: gone", "Summary:", "Builds the parser",

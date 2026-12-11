@@ -464,6 +464,42 @@ export async function listTmuxSessions(): Promise<string[]> {
   }
 }
 
+export interface TmuxInfoInventory {
+  sessions: Set<string>;
+  panePids: ReadonlyMap<string, number>;
+}
+
+/** Observe session names and unambiguous live pane launchers in one tmux query. */
+export async function readTmuxInfoInventory(): Promise<TmuxInfoInventory | null> {
+  try {
+    const result = await runCoordinatorCommand(
+      ["tmux", "list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{pane_dead}"],
+      250, spawnCtx.runner, "Tmux Info inventory timed out",
+    );
+    const pids = new Map<string, number>();
+    const sessions = new Set<string>();
+    if (result.code !== 0) {
+      // A server on the default exit-empty setting disappears when its last
+      // session is removed. A transport or permission failure is still unknown.
+      const noServer = /^(?:no sessions|no server running on .+|error connecting to .+ \(No such file or directory\))$/;
+      return noServer.test(result.error.trim()) ? { sessions, panePids: pids } : null;
+    }
+    for (const line of result.text.split("\n")) {
+      const [session, pid, dead] = line.split("\t");
+      if (!session) continue;
+      if (sessions.has(session)) {
+        pids.delete(session);
+        continue;
+      }
+      sessions.add(session);
+      if (dead === "0" && /^[1-9]\d*$/.test(pid ?? "") && Number(pid) <= 2147483647) {
+        pids.set(session, Number(pid));
+      }
+    }
+    return { sessions, panePids: pids };
+  } catch { /* tmux server unavailable */ return null; }
+}
+
 /**
  * Kill a tmux session by name.
  */

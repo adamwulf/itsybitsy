@@ -41,6 +41,7 @@ import {
   resetWatchdogNow,
   RATE_LIMIT_NUDGE_BACKOFF_MS,
   runPerAgentWatchdog,
+  runManagedPerAgentWatchdog,
   setPerAgentExistsSync,
   resetPerAgentExistsSync,
   setPerAgentCaptureTmux,
@@ -91,6 +92,8 @@ import {
   type AgentTracker,
   type AutoRetireSpawn,
 } from "./watchdog";
+import { ensureSpawnBrokerDirs } from "./spawn-broker";
+import { acquireWatchdogOwnership, readLiveWatchdogOwner, setWatchdogLaunch } from "./watchdog-ownership";
 import { writeAgentTransient, writeAgentState, resetListTmuxSessionsCache, type AgentAck } from "./agents";
 import {
   drainOutbox,
@@ -3914,6 +3917,91 @@ describe("runPerAgentWatchdog", () => {
     }
     expect(drainedDirs.length).toBeGreaterThanOrEqual(2);
     expect(drainedDirs.every(dir => dir === expectedDir)).toBe(true);
+  });
+
+  test("managed watchdog rejects a stale launch and keeps ownership until admitted work settles", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ib-watchdog-handoff-"));
+    const repo = join(home, "repo");
+    const agentDir = join(repo, ".itsybitsy", "agents", "agent-test1");
+    mkdirSync(join(agentDir, "repo"), { recursive: true });
+    setUserHome(home);
+    const oldLaunchId = crypto.randomUUID();
+    const nextLaunchId = crypto.randomUUID();
+    const workStarted = Promise.withResolvers<void>();
+    const finishWork = Promise.withResolvers<void>();
+    const nextPoll = Promise.withResolvers<void>();
+    const startupProbe = Promise.withResolvers<void>();
+    const finishProbe = Promise.withResolvers<{ status: "live" }>();
+    let run: Promise<void> | undefined;
+    let setupCalls = 0;
+    let admitted = 0;
+    let stopped = false;
+    setPerAgentCaptureTmux(async () => null);
+    setPerAgentProbeTmuxSession(async () => ({ status: "unknown", error: "tmux unavailable", exitCode: null }));
+    setPerAgentReadState(async () => "running");
+    setPerAgentSleep(() => nextPoll.promise);
+    setPerAgentSpawnBroker({
+      setup: async (dir) => { setupCalls++; return ensureSpawnBrokerDirs(dir); },
+      process: async (_id, _repo, _jobs, signal) => {
+        admitted++;
+        signal.addEventListener("abort", () => { stopped = true; }, { once: true });
+        workStarted.resolve();
+        await finishWork.promise;
+      },
+    });
+    try {
+      await setWatchdogLaunch(agentDir, oldLaunchId);
+      await runManagedPerAgentWatchdog("agent-test1", repo, "fixture-build", nextLaunchId);
+      expect(setupCalls).toBe(0);
+
+      setPerAgentProbeTmuxPane(async () => ({ status: "dead" }));
+      await expect(runManagedPerAgentWatchdog("agent-test1", repo, "fixture-build", oldLaunchId)).rejects.toThrow("live tmux pane");
+      expect(await readLiveWatchdogOwner(agentDir)).toBeNull();
+      expect(admitted).toBe(0);
+      setPerAgentProbeTmuxPane(() => {
+        startupProbe.resolve();
+        return finishProbe.promise;
+      });
+      const { readAgentTransient, updateAgentTransient } = await import("./agents");
+      await updateAgentTransient(agentDir, cur => ({ ...cur, tmux_rate_limited: true, has_background_tasks: true }));
+
+      run = runManagedPerAgentWatchdog("agent-test1", repo, "fixture-build", oldLaunchId);
+      await Promise.race([startupProbe.promise, run]);
+      await Bun.write(join(agentDir, "spawn-requests", `${"a".repeat(32)}.json`), "{}");
+      const dispatchedBeforeReady = await Promise.race([
+        workStarted.promise.then(() => true), Bun.sleep(150).then(() => false),
+      ]);
+      expect(dispatchedBeforeReady).toBe(false);
+      finishProbe.resolve({ status: "live" });
+      await Promise.race([workStarted.promise, run]);
+      expect(admitted).toBe(1);
+      expect(await readLiveWatchdogOwner(agentDir)).toMatchObject({
+        launchId: oldLaunchId, ready: true, pid: process.pid,
+      });
+      expect(await readAgentTransient(agentDir)).toMatchObject({
+        watchdog_pid: process.pid, tmux_rate_limited: false, has_background_tasks: false,
+      });
+
+      await setWatchdogLaunch(agentDir, nextLaunchId);
+      nextPoll.resolve();
+      await waitFor(() => stopped, { message: "old watchdog stops accepting work" });
+      expect(await readLiveWatchdogOwner(agentDir)).toMatchObject({ launchId: oldLaunchId });
+      const next = await acquireWatchdogOwnership(agentDir, nextLaunchId, { pid: process.pid, startedAt: null, build: "next" });
+      await next?.release();
+      expect(next).toBeNull();
+    } finally {
+      worktreeExists = false;
+      finishProbe.resolve({ status: "live" });
+      nextPoll.resolve();
+      finishWork.resolve();
+      try {
+        await run;
+        expect(await readLiveWatchdogOwner(agentDir)).toBeNull();
+      } finally {
+        resetUserHome();
+        rmSync(home, { recursive: true, force: true });
+      }
+    }
   });
 
   test("auto-retire takes auto_retire from meta.json on disk, not the startup copy (SPEC §21.3)", async () => {

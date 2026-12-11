@@ -1,4 +1,4 @@
-import { test, expect, describe, beforeEach, afterEach, jest, mock } from "bun:test";
+import { test, expect, describe, beforeEach, afterEach, jest, mock, spyOn } from "bun:test";
 import { join } from "path";
 import { mkdtemp, rm, mkdir, writeFile } from "fs/promises";
 import { tmpdir } from "os";
@@ -197,6 +197,80 @@ describe("AgentWatcher", () => {
       // Should not throw
       watcher.stop();
     });
+  });
+
+  test("Info publishes session and launcher together after detection and drops a reaped pane", async () => {
+    const clock = spyOn(Date, "now").mockReturnValue(Date.now());
+    const session = "worker-session";
+    const watcher = new AgentWatcher([{ path: tempDir, name: "test" }], { onUpdate: () => {} });
+    const initial = _makeAgent({ id: "worker", state: "running" });
+    initial.meta.tmux_session = session;
+    initial.meta.claude_pid = "4101";
+    setupDefaultMocks([initial]);
+    // Keep the earlier list-sessions snapshot stale through the teardown.
+    const listSessions = new Set([session]);
+    const useAgent = (agent: Agent) => {
+      mockReadAllAgents.mockResolvedValue({ ...readResult({ agents: [agent] }), liveTmuxSessions: listSessions });
+    };
+    useAgent(initial);
+
+    let rows = `${session}\t4201\t0\n`;
+    let paneQueries = 0;
+    let serverExited = false;
+    tmuxPollerSpawnCtx.set(cmd => {
+      const listPanes = cmd[1] === "list-panes";
+      if (listPanes) paneQueries++;
+      return {
+        stdout: new Response(listPanes ? rows : "").body!,
+        stderr: new Response(listPanes && serverExited ? "no server running on /tmp/tmux/socket\n" : "").body!,
+        exited: Promise.resolve(listPanes && !serverExited ? 0 : 1),
+      };
+    });
+
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const observe = () => [watcher.lastLiveTmuxSessions.has(session), watcher.lastTmuxPanePids.get(session)];
+    try {
+      await watcher.start();
+      expect(observe()).toEqual([true, 4201]);
+      await watcher.refresh();
+      expect(paneQueries).toBe(1);
+
+      const replacement = { ...initial, meta: { ...initial.meta, claude_pid: "4102" } };
+      useAgent(replacement);
+      rows = `${session}\t4202\t0\n`;
+      mockDetectAgentStates.mockImplementationOnce(async () => {
+        entered.resolve();
+        await release.promise;
+      });
+      const refresh = watcher.refresh();
+      await entered.promise;
+      expect(watcher.lastDetectedAgents[0]).toBe(initial);
+      expect(observe()).toEqual([true, 4201]);
+      expect(paneQueries).toBe(1);
+      release.resolve();
+      await refresh;
+      expect(watcher.lastDetectedAgents[0]).toBe(replacement);
+      expect(observe()).toEqual([true, 4202]);
+      expect(paneQueries).toBe(2);
+
+      useAgent({ ...replacement });
+      mockDetectAgentStates.mockImplementationOnce(async agents => {
+        agents[0]!.state = "stopped";
+        rows = "";
+        serverExited = true;
+      });
+      await watcher.refresh();
+      expect(observe()).toEqual([false, undefined]);
+      expect(paneQueries).toBe(3);
+      await watcher.refresh();
+      expect(observe()).toEqual([false, undefined]);
+      expect(paneQueries).toBe(3);
+    } finally {
+      release.resolve();
+      watcher.stop();
+      clock.mockRestore();
+    }
   });
 
   describe("debounce logic", () => {

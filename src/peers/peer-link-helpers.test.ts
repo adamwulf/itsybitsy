@@ -1043,7 +1043,7 @@ describe("the agent-probe op's rules (SPEC §20.4 \"Agent probe\")", () => {
 
   test("a wrong repo and an unknown agent get one refusal: Agent not found", async () => {
     const worker = makeAgent({ id: "worker", repoName: "App", repoRegistryName: "App", repoPath: "/repos/app" });
-    const side = serve({ readProbe: (repo, id, signal) => readAgentProbe([worker], () => new Set(), repo, id, { signal }) });
+    const side = serve({ readProbe: (repo, id, signal) => readAgentProbe(() => ({ agents: [worker], liveTmuxSessions: new Set() }), repo, id, { signal }) });
     const refused = JSON.stringify({ op: "error", reason: "Agent not found" });
     expect(text(await rawRequest(side.a, { op: "agent-probe", repo: "lib", id: "worker" }))).toBe(refused);
     expect(text(await rawRequest(side.a, { op: "agent-probe", repo: "App", id: "missing" }))).toBe(refused);
@@ -1216,6 +1216,16 @@ describe("the agent-probe reply's parser", () => {
     for (const bad of [{ ...lights, tmux: null }, { ...lights, cli: null, watchdog: null }, { ...lights, cli: "null" }, { ...lights, cli: 0 }]) {
       const err = await probe({ op: "agent-probe", lights: bad, git, paths }).catch((e: unknown) => e);
       expect(err).toHaveProperty("message", "malformed agent-probe reply");
+    }
+  });
+
+  test("process PIDs are optional and malformed PIDs leave the rest of the probe usable", async () => {
+    const known = { ...lights, cliPid: 4241, watchdogPid: 4242, tmuxPanePid: 4243, proxyPid: 4244 };
+    expect(await probe({ op: "agent-probe", lights: known, git, paths })).toEqual({ lights: known, git, paths });
+    for (const badPid of [undefined, null, 0, -1, 1.5, 2147483648, "4242"]) {
+      expect(await probe({ op: "agent-probe", lights: {
+        ...lights, cliPid: badPid, watchdogPid: badPid, tmuxPanePid: badPid, proxyPid: badPid,
+      }, git, paths })).toEqual(PROBE);
     }
   });
 

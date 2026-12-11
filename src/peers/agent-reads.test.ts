@@ -93,7 +93,7 @@ function readers(agents: Agent[]): Partial<PeerResponderDeps> {
     readStatus: (repo, id, signal) => readAgentStatusText(agents, repo, id, { signal }),
     readLog: (repo, id, file, window, signal) => readAgentLogWindow(agents, repo, id, file, window, { signal }),
     readDenials: (repo, id, signal) => readAgentDenials(agents, repo, id, { signal }),
-    readProbe: (repo, id, signal) => readAgentProbe(agents, () => new Set(), repo, id, { signal }),
+    readProbe: (repo, id, signal) => readAgentProbe(() => ({ agents, liveTmuxSessions: new Set() }), repo, id, { signal }),
   };
 }
 
@@ -557,6 +557,7 @@ describe("agent-probe over real git repos", () => {
     const agent = (id: string, manager: string | null) => {
       const a = makeAgent({ id, repoName: "App", repoRegistryName: "App", repoPath: repo, state: "running" });
       a.meta.manager = manager;
+      a.meta.claude_pid = "";
       return a;
     };
     clean = agent("clean", null);
@@ -592,10 +593,11 @@ describe("agent-probe over real git repos", () => {
   });
 
   /** The probe over `agents`, as `startDashboard` gives it to the responder, under `bounds`; `reads` gets each read's promise. */
-  function probeReaders(agents: Agent[], bounds: GitReadBounds = BOUNDS, reads: Promise<AgentProbe>[] = []): Partial<PeerResponderDeps> {
+  function probeReaders(agents: Agent[], bounds: GitReadBounds = BOUNDS, reads: Promise<AgentProbe>[] = [],
+    readPanePids?: () => ReadonlyMap<string, number>): Partial<PeerResponderDeps> {
     return {
       readProbe: (repo, id, signal) => {
-        const read = readAgentProbe(agents, () => live, repo, id, { signal, bounds });
+        const read = readAgentProbe(() => ({ agents, liveTmuxSessions: live, tmuxPanePids: readPanePids?.() }), repo, id, { signal, bounds });
         reads.push(read);
         return read;
       },
@@ -717,7 +719,8 @@ describe("agent-probe over real git repos", () => {
     ];
     for (const [agent, paths] of cases) {
       // The host's reader has the whole lists; the reply carries what the panel can show.
-      expect((await readAgentProbe([agent], () => live, "app", "clean", { bounds: BOUNDS })).paths).toEqual(resolvePathsConfig(agent.meta.paths));
+      expect((await readAgentProbe(() => ({ agents: [agent], liveTmuxSessions: live }), "app", "clean", { bounds: BOUNDS })).paths)
+        .toEqual(resolvePathsConfig(agent.meta.paths));
       const side = serve(probeReaders([agent]));
       try {
         expect((await requestAgentProbe(side.a, "app", "clean")).paths).toEqual(paths);
@@ -743,7 +746,8 @@ describe("agent-probe over real git repos", () => {
       return realGit(cmd, opts);
     });
     try {
-      expect((await readAgentProbe([clean], () => live, "app", "clean")).git).toEqual({ cleanliness: "clean", head: await headOf("clean"), commits: 2 });
+      expect((await readAgentProbe(() => ({ agents: [clean], liveTmuxSessions: live }), "app", "clean")).git)
+        .toEqual({ cleanliness: "clean", head: await headOf("clean"), commits: 2 });
       const tree = agentWorktreePath(clean);
       expect(seen).toEqual([
         { cmd: ["git", "-C", tree, "--no-optional-locks", "status", "--porcelain"], detached: true },
@@ -759,38 +763,47 @@ describe("agent-probe over real git repos", () => {
       Object.assign(a.meta, meta);
       return a;
     };
-    const lit = agent("lit", { claude_pid: "1111", claude_pid_epoch: EPOCH, watchdog_pid: 2222, tmux_session: "ib-lit" });
+    const lit = agent("lit", {
+      claude_pid: "1111", claude_pid_epoch: EPOCH, watchdog_pid: 2222, tmux_session: "ib-lit",
+      sandbox: { enabled: true, rawAllow: [], domains: [] }, sandbox_proxy_pid: 3344,
+    });
     // A reused PID: the live process started an hour after the PID was written.
     const reused = agent("reused", { claude_pid: "5555", claude_pid_epoch: EPOCH, tmux_session: "" });
     // A record from before claude_pid_epoch: its live PID alone lights it.
     const legacy = agent("legacy", { claude_pid: "6666", tmux_session: "" });
     const dark = agent("dark", { claude_pid: "3333", claude_pid_epoch: EPOCH, watchdog_pid: 4444, tmux_session: "ib-dark" });
-    const halfLit = agent("half", { claude_pid: "", tmux_session: "" });
+    const halfLit = agent("half", { claude_pid: "", watchdog_pid: 4444, tmux_session: "" });
     halfLit.transient = { watchdog_pid: 2222 } as Agent["transient"];
-    isPidAliveCtx.set(pid => [1111, 2222, 5555, 6666].includes(pid));
-    const starts: Record<string, number> = { 1111: EPOCH + 5, 5555: EPOCH + 3600 };
+    const recycledWatchdog = agent("recycled-watchdog", { claude_pid: "", watchdog_pid: 2222, tmux_session: "" });
+    recycledWatchdog.transient = { watchdog_pid: 7777, watchdog_pid_epoch: EPOCH } as Agent["transient"];
+    isPidAliveCtx.set(pid => [1111, 2222, 5555, 6666, 7777].includes(pid));
+    const starts: Record<string, number> = { 1111: EPOCH + 5, 5555: EPOCH + 3600, 7777: EPOCH + 3600 };
     const { spawn, ps } = psStandIn(pid => ["echo", lstart(starts[pid]!)]);
     live.add("ib-lit");
-    const all = [lit, reused, legacy, dark, halfLit];
-    const side = serve(probeReaders(all, { ...BOUNDS, spawn }));
+    const all = [lit, reused, legacy, dark, halfLit, recycledWatchdog];
+    const panePids = new Map([["ib-lit", 2233], ["ib-dark", 4455]]);
+    const side = serve(probeReaders(all, { ...BOUNDS, spawn }, [], () => panePids));
     try {
-      expect((await requestAgentProbe(side.a, "app", "lit")).lights).toEqual({ cli: true, watchdog: true, tmux: true });
-      expect((await requestAgentProbe(side.a, "app", "reused")).lights).toEqual(NO_LIGHTS);
-      expect((await requestAgentProbe(side.a, "app", "legacy")).lights).toEqual({ cli: true, watchdog: false, tmux: false });
-      expect((await requestAgentProbe(side.a, "app", "dark")).lights).toEqual(NO_LIGHTS);
+      expect((await requestAgentProbe(side.a, "app", "lit")).lights).toEqual({
+        cli: true, watchdog: true, tmux: true, cliPid: 1111, watchdogPid: 2222, tmuxPanePid: 2233, proxyPid: 3344,
+      });
+      expect((await requestAgentProbe(side.a, "app", "reused")).lights).toEqual({ ...NO_LIGHTS, cliPid: 5555 });
+      expect((await requestAgentProbe(side.a, "app", "legacy")).lights).toEqual({ ...NO_LIGHTS, cli: true, cliPid: 6666 });
+      expect((await requestAgentProbe(side.a, "app", "dark")).lights).toEqual({ ...NO_LIGHTS, cliPid: 3333, watchdogPid: 4444 });
       // No CLI PID and no session; the watchdog's self-written transient PID counts, as locally.
-      expect((await requestAgentProbe(side.a, "app", "half")).lights).toEqual({ cli: false, watchdog: true, tmux: false });
-      // Only a live PID with a PID-write epoch needs its start time.
-      expect(ps.map(({ cmd }) => cmd[4])).toEqual(["1111", "5555"]);
+      expect((await requestAgentProbe(side.a, "app", "half")).lights).toEqual({ cli: false, watchdog: true, tmux: false, watchdogPid: 2222 });
+      expect((await requestAgentProbe(side.a, "app", "recycled-watchdog")).lights).toEqual({ ...NO_LIGHTS, watchdogPid: 7777 });
+      // Only a live PID with a recorded epoch needs its start time.
+      expect(ps.map(({ cmd }) => cmd[4])).toEqual(["1111", "5555", "7777"]);
       // The probe cached nothing. The local panel's rule, reading the same start
       // times itself, draws the same lights, and the probe then reads what it cached.
       expect(readCachedProcessStart(1111)).toBeUndefined();
       processStartEpochSecondsCtx.set(pid => starts[pid] ?? null);
       for (const agent of all) {
-        const local = agentProcessLights(agent, live);
+        const local = agentProcessLights(agent, live, panePids.get(agent.meta.tmux_session));
         expect((await requestAgentProbe(side.a, "app", agent.id)).lights).toEqual(local);
       }
-      expect(ps).toHaveLength(2);
+      expect(ps).toHaveLength(3);
     } finally { await side.close(); }
   });
 
@@ -805,6 +818,34 @@ describe("agent-probe over real git repos", () => {
       }
       expect(ps).toEqual([]);
     } finally { await side.close(); }
+  });
+
+  test("the watchdog light goes red if the watchdog exits while the CLI start time is pending", async () => {
+    const agent = withCli(clean);
+    agent.transient = { watchdog_pid: 2222 } as Agent["transient"];
+    let watchdogAlive = true;
+    let watchdogChecks = 0;
+    isPidAliveCtx.set(pid => {
+      if (pid !== 2222) return pid === 1111;
+      watchdogChecks++;
+      return watchdogAlive;
+    });
+    const cliExit = Promise.withResolvers<number>();
+    const spawn: SpawnFn = (cmd, opts) => cmd[0] === "ps"
+      ? { stdout: new Response(lstart(EPOCH)).body, stderr: null, exited: cliExit.promise }
+      : realGit(cmd, opts);
+    const side = serve(probeReaders([agent], { ...BOUNDS, spawn }));
+    try {
+      const reply = requestAgentProbe(side.a, "app", "clean");
+      await waitFor(() => watchdogChecks === 1, { message: "the watchdog's first liveness check" });
+      watchdogAlive = false;
+      cliExit.resolve(0);
+      expect((await reply).lights).toEqual({ cli: true, watchdog: false, tmux: false, cliPid: 1111, watchdogPid: 2222 });
+      expect(watchdogChecks).toBe(2);
+    } finally {
+      cliExit.resolve(0);
+      await side.close();
+    }
   });
 
   test("on a miss, the local read's ps runs through the probe's runner in its own process group, for that reply only: the cache stays empty and nothing runs synchronously", async () => {
@@ -845,7 +886,7 @@ describe("agent-probe over real git repos", () => {
     const epoch = start ?? EPOCH;
     for (const [recorded, cli] of [[epoch, true], [epoch + 3600, start === null]] as const) {
       resetProcessStartEpochSecondsCache();
-      expect((await readAgentProbe([self(recorded)], () => live, "app", "clean", { bounds: BOUNDS })).lights.cli).toBe(cli);
+      expect((await readAgentProbe(() => ({ agents: [self(recorded)], liveTmuxSessions: live }), "app", "clean", { bounds: BOUNDS })).lights.cli).toBe(cli);
       expect(readCachedProcessStart(process.pid)).toBeUndefined();
     }
   });
@@ -913,14 +954,18 @@ describe("agent-probe over real git repos", () => {
     } finally { await side.close(); }
   });
 
-  test("ps output past the bound: stopped there, the CLI light unknown, nothing cached", async () => {
-    isPidAliveCtx.set(pid => pid === 1111);
+  test("ps output past the bound: CLI light unknown, live watchdog stays lit, nothing cached", async () => {
+    isPidAliveCtx.set(pid => pid === 1111 || pid === 2222);
     const { spawn, procs } = psStandIn(() => ["yes", lstart(EPOCH)]);
-    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, maxBytes: 1000, spawn }));
+    const agent = withCli(clean);
+    agent.transient = { watchdog_pid: 2222, watchdog_pid_epoch: EPOCH } as Agent["transient"];
+    const side = serve(probeReaders([agent], { ...BOUNDS, maxBytes: 1000, spawn }));
     try {
-      expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBeNull();
-      expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL"]);
+      expect((await requestAgentProbe(side.a, "app", "clean")).lights)
+        .toEqual({ cli: null, watchdog: true, tmux: false, cliPid: 1111, watchdogPid: 2222 });
+      expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL", "SIGKILL"]);
       expect(readCachedProcessStart(1111)).toBeUndefined();
+      expect(readCachedProcessStart(2222)).toBeUndefined();
     } finally { await side.close(); }
   });
 
@@ -964,28 +1009,41 @@ describe("agent-probe over real git repos", () => {
     }
   });
 
-  test("the lights are read once git is done, from the watcher's set as it is then: a refresh that replaced it while git ran is followed", async () => {
+  test("the lights follow the same-name launch and pane from the completed refresh after git", async () => {
     const gate = join(root, "probe-status-gate");
     await rm(gate, { force: true });
     // git status prints nothing (clean), but only once the gate is opened.
     const { spawn, procs } = probeStandIn("status", ["sh", "-c", `while [ ! -e "$1" ]; do sleep 0.02; done`, "status", gate]);
-    const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 60_000, spawn }));
+    const session = clean.meta.tmux_session;
+    const agents: Agent[] = [{ ...clean, meta: { ...clean.meta, claude_pid: "1111", watchdog_pid: 2222 } }];
+    const replacement: Agent = { ...clean, meta: {
+      ...clean.meta, claude_pid: "3333", watchdog_pid: 4444,
+      sandbox: { enabled: true, rawAllow: [], domains: [] }, sandbox_proxy_pid: 5555,
+    } };
+    isPidAliveCtx.set(() => false);
+    live = new Set([session]);
+    let panes = new Map([[session, 6666]]);
+    const side = serve(probeReaders(agents, { ...BOUNDS, deadlineMs: 60_000, spawn }, [], () => panes));
     const git = { cleanliness: "clean", head: await headOf("clean"), commits: 2 } as const;
     try {
-      // The session went live: a refresh replaces the set while the probe's git
-      // status is held, leaving the one the request started with as it was.
-      const before = live;
       let probe = requestAgentProbe(side.a, "app", "clean");
       await waitFor(() => procs.length === 1, { message: "the first probe's held git status" });
-      live = new Set([clean.meta.tmux_session]);
+      // A replacement reused the session name while the probe's git was held.
+      agents[0] = replacement;
+      live = new Set([session]);
+      panes = new Map([[session, 7777]]);
       await Bun.write(gate, "");
-      expect(await probe).toEqual({ lights: { cli: false, watchdog: false, tmux: true }, git, paths: NO_PATHS });
-      expect(before.size).toBe(0);
-      // The session ended: the replacing set no longer has it.
+      expect(await probe).toEqual({
+        lights: { ...NO_LIGHTS, tmux: true, cliPid: 3333, watchdogPid: 4444, tmuxPanePid: 7777, proxyPid: 5555 },
+        git, paths: NO_PATHS,
+      });
+      // The session ended while the second probe's git was held.
       await rm(gate);
       probe = requestAgentProbe(side.a, "app", "clean");
       await waitFor(() => procs.length === 2, { message: "the second probe's held git status" });
+      agents[0] = clean;
       live = new Set();
+      panes = new Map();
       await Bun.write(gate, "");
       expect(await probe).toEqual({ lights: NO_LIGHTS, git, paths: NO_PATHS });
     } finally {
@@ -1095,7 +1153,8 @@ describe("agent-probe over real git repos", () => {
     const { spawn, spawned } = probeStandIn("status", ["sleep", "60"]);
     const gone = new AbortController();
     gone.abort(new Error("Peer connection closed"));
-    await expect(readAgentProbe([clean], () => live, "app", "clean", { signal: gone.signal, bounds: { ...BOUNDS, spawn } })).rejects.toThrow("Peer connection closed");
+    await expect(readAgentProbe(() => ({ agents: [clean], liveTmuxSessions: live }), "app", "clean", { signal: gone.signal, bounds: { ...BOUNDS, spawn } }))
+      .rejects.toThrow("Peer connection closed");
     expect(spawned).toEqual([]);
   });
 

@@ -24,11 +24,15 @@ import type { Agent, AgentMeta } from "./agents";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
 import {
   isPidAliveCtx,
+  isPidIdentityCurrentCtx,
+  killPidCtx,
+  processStartEpochSecondsCtx,
   nowMsCtx,
   OP_STUCK_TIMEOUT_MS,
   setAgentOperation,
   clearAgentOperation,
   readAgentTransient,
+  updateAgentTransient,
   resetReadAgentMetaCache,
   readAgentMeta,
   readAllAgents,
@@ -37,6 +41,10 @@ import {
   mutateAgentMeta,
 } from "./agents";
 import { matchAgentById } from "./index";
+import { readWatchdogRuntime, setWatchdogLaunch } from "./watchdog-ownership";
+import { spawnCtx as tmuxPollerSpawnCtx } from "./tmux-poller";
+import { tmuxSessionName } from "./runtime-names";
+import { readProcessCwdCtx } from "./state-command";
 import { saveRegistry } from "./registry";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
 import { lmStudioSpawnCtx } from "./lmstudio";
@@ -102,8 +110,7 @@ import {
   resolveAgentId,
   setNewAgentSummaryGenerator,
   resetNewAgentSummaryGenerator,
-  setWatchdogSpawnFn,
-  resetWatchdogSpawnFn,
+  setWatchdogOwnerProbeForTesting,
   setSandboxPlatformForTesting,
   setSandboxPortAllocatorForTesting,
   setSandboxPortCheckForTesting,
@@ -272,6 +279,10 @@ async function useFixtureRepo(repo: string, home = join(repo, ".itsybitsy", "tes
   setUserHome(home);
   await saveRegistry({ repos: [{ path: repo, name: "test-repo" }] });
   await Bun.write(join(home, ".itsybitsy", "machine-name"), "test-machine");
+}
+
+function watchdogOwner(launchId: string, ready = true) {
+  return { launchId, pid: 99999, startedAt: 123, build: "fixture-build", ready };
 }
 
 function makeAgent(
@@ -2193,7 +2204,7 @@ describe("retireAgent (native)", () => {
     );
     setNukeResumeSpawnRunner((cmd: string[]) => {
       tmuxCalls.push(cmd);
-      if (cmd[0] === "tmux" && cmd[1] === "run-shell") {
+      if (cmd[0] === "tmux" && cmd[1] === "run-shell" && cmd[2] !== "-b") {
         return Bun.spawn(["sh", "-c", cmd.at(-1)!], { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
       }
       return makeSpawnResult(cmd.includes("has-session") ? 1 : 0);
@@ -2799,7 +2810,7 @@ describe("retire → rehire recovery", () => {
     });
     const inner = successRunner();
     const helperRunner: SpawnFn = (cmd) => {
-      if (cmd[0] === "tmux" && cmd[1] === "run-shell") {
+      if (cmd[0] === "tmux" && cmd[1] === "run-shell" && cmd[2] !== "-b") {
         return Bun.spawn(["sh", "-c", cmd.at(-1)!], { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
       }
       return inner(cmd);
@@ -3305,6 +3316,7 @@ describe("pauseAgent (native)", () => {
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), "pause-test-"));
+    await useFixtureRepo(tempDir);
     spawnCalls = [];
     const runner = mockSpawnFn(spawnCalls);
     lifecycleSpawnCtx.set(runner);
@@ -3312,6 +3324,7 @@ describe("pauseAgent (native)", () => {
   });
 
   afterEach(async () => {
+    resetUserHome();
     lifecycleSpawnCtx.reset();
     resetKillPauseSpawnRunner();
     await rm(tempDir, { recursive: true, force: true });
@@ -3434,6 +3447,52 @@ describe("pauseAgent (native)", () => {
     // Should log tmux session kill
     const log = await Bun.file(join(agentDir, "agent.log")).text();
     expect(log).toContain("Killed tmux session");
+  });
+
+  test("keeps the current watchdog and state when tmux teardown fails", async () => {
+    const id = "agent-pause-live";
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    await mkdir(agentDir, { recursive: true });
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, state: "running", tmux_session: `tmux-${id}` }));
+    const launchId = crypto.randomUUID();
+    await setWatchdogLaunch(agentDir, launchId);
+    setKillPauseSpawnRunner(cmd => cmd.includes("kill-session")
+      ? makeSpawnResult(1, "", "tmux transport failed")
+      : makeSpawnResult());
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult());
+    try {
+      const result = await pauseAgent(makeAgent(id, tempDir, "running"));
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain("tmux transport failed");
+      expect((await readWatchdogRuntime(agentDir))?.launchId).toBe(launchId);
+      expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("running");
+    } finally {
+      tmuxPollerSpawnCtx.reset();
+    }
+  });
+
+  test("finishes an admitted outbox delivery before tearing down and marking the agent stopped", async () => {
+    const id = "agent-pausing-delivery";
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    await mkdir(agentDir, { recursive: true });
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, state: "running", tmux_session: `tmux-${id}` }));
+    const agent = makeAgent(id, tempDir, "running");
+    const { acquireOutboxLock, agentOutboxDir, releaseOutboxLock } = await import("./outbox");
+    const { writeAgentState } = await import("./agents");
+    const delivery = await acquireOutboxLock(agentOutboxDir(agent), { create: true });
+    expect(delivery).not.toBeNull();
+
+    const pausing = pauseAgent(agent);
+    try {
+      const teardownWhileDelivering = await Promise.race([pausing.then(() => true), Bun.sleep(75).then(() => false)]);
+      expect(teardownWhileDelivering).toBe(false);
+      expect(spawnCalls.some(cmd => cmd[1] === "kill-session")).toBe(false);
+      await writeAgentState(agentDir, "running");
+    } finally {
+      await releaseOutboxLock(delivery);
+    }
+    expect((await pausing).ok).toBe(true);
+    expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("stopped");
   });
 
   test("writes meta.state = 'stopped' when pausing a 'complete' agent", async () => {
@@ -3859,6 +3918,13 @@ describe("resumeAgent (native)", () => {
     await rm(fixtureHome, { recursive: true, force: true });
     lifecycleSpawnCtx.reset();
     resetNukeResumeSpawnRunner();
+    setWatchdogOwnerProbeForTesting();
+    tmuxPollerSpawnCtx.reset();
+    readProcessCwdCtx.reset();
+    isPidAliveCtx.reset();
+    isPidIdentityCurrentCtx.reset();
+    processStartEpochSecondsCtx.reset();
+    killPidCtx.reset();
     resetSendSpawnRunner();
     const { resetCoordinatorHome } = await import("./coordinator");
     resetCoordinatorHome();
@@ -4345,7 +4411,7 @@ describe("resumeAgent (native)", () => {
     expect(resumeScript).not.toContain("bun -e \"const f=");
   });
 
-  test("spawns watchdog for top-level agents (no manager)", async () => {
+  test("waits for the matching ready owner when resuming a top-level agent", async () => {
     const agentDir = join(tempDir, ".itsybitsy", "agents", "agent-abc");
     await mkdir(join(agentDir, "repo"), { recursive: true });
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify({
@@ -4354,10 +4420,20 @@ describe("resumeAgent (native)", () => {
       session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
     }));
 
-    let watchdogSpawned = false;
-    setWatchdogSpawnFn((_id, _repoPath, _logPath) => {
-      watchdogSpawned = true;
-      return { pid: 12345 };
+    const observed: string[] = [];
+    setWatchdogOwnerProbeForTesting(async (dir) => {
+      const launchId = (await readWatchdogRuntime(dir))?.launchId;
+      if (!launchId) return null;
+      if (observed.length === 0) {
+        observed.push("wrong generation");
+        return watchdogOwner(crypto.randomUUID());
+      }
+      if (observed.length === 1) {
+        observed.push("not ready");
+        return watchdogOwner(launchId, false);
+      }
+      observed.push("ready");
+      return watchdogOwner(launchId);
     });
 
     const agent = _makeAgent({
@@ -4374,40 +4450,208 @@ describe("resumeAgent (native)", () => {
     const result = await armAndResume(agent);
 
     expect(result.ok).toBe(true);
-    expect(watchdogSpawned).toBe(true);
-    resetWatchdogSpawnFn();
+    expect(observed).toEqual(["wrong generation", "not ready", "ready"]);
+    expect((await Bun.file(join(agentDir, "meta.json")).json()).watchdog_pid).toBeUndefined();
   });
 
-  test("saves watchdog_pid to meta.json after resumeAgent", async () => {
-    const agentDir = join(tempDir, ".itsybitsy", "agents", "agent-abc");
-    await mkdir(join(agentDir, "repo"), { recursive: true });
-    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({
-      id: "agent-abc",
-      tmux_session: "tmux-agent-abc",
-      session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    }));
+  async function writeBrokeredResumeWorktree(id: string, agentDir: string): Promise<void> {
+    const workdir = join(agentDir, "repo");
+    const gitDir = join(tempDir, ".git", "worktrees", id);
+    await mkdir(workdir, { recursive: true });
+    await mkdir(gitDir, { recursive: true });
+    await Bun.write(join(workdir, ".git"), `gitdir: ${gitDir}\n`);
+    await Bun.write(join(gitDir, "gitdir"), `${join(workdir, ".git")}\n`);
+  }
 
-    const fakePid = 54321;
-    setWatchdogSpawnFn((_id, _repoPath, _logPath) => {
-      return { pid: fakePid };
-    });
-
-    const agent = _makeAgent({
-      id: "agent-abc",
-      repoPath: tempDir,
-      repoName: "test",
-      state: "stopped",
-      meta: {
+  test.each(["foreign session", "shared checkout", "missing worktree", "symlink", "bad backlink", "verified worktree", "changed before launch"])(
+    "brokered resume validates the stopped target before starting tmux (%s)", async kind => {
+      const id = "agent-bound";
+      const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+      const workdir = join(agentDir, "repo");
+      const expected = tmuxSessionName(await getRepoId(tempDir), id);
+      const meta = {
+        tmux_session: kind === "foreign session" ? "tmux-other-agent" : expected,
         session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-        tmux_session: "tmux-agent-abc",
-        manager: null,
-      } as any,
-    });
-    await armAndResume(agent);
+        worktree: kind !== "shared checkout", claude_pid: "",
+      };
+      await mkdir(agentDir, { recursive: true });
+      if (kind === "symlink") {
+        const external = join(tempDir, "borrowed-checkout");
+        await mkdir(external);
+        await symlink(external, workdir);
+      } else if (kind !== "shared checkout" && kind !== "missing worktree") {
+        await writeBrokeredResumeWorktree(id, agentDir);
+        if (kind === "bad backlink") {
+          await Bun.write(join(tempDir, ".git", "worktrees", id, "gitdir"), `${join(tempDir, ".git")}\n`);
+        }
+      }
+      await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
+      const agent = makeAgent(id, tempDir, "stopped", meta);
+      await armAgent(agent);
+      if (kind === "changed before launch") {
+        const runner = makeDefaultResumeRunner(spawnCalls);
+        setNukeResumeSpawnRunner(cmd => {
+          if (cmd[0] === "tmux" && cmd[1] === "start-server") {
+            renameSync(workdir, join(agentDir, "moved-repo"));
+            symlinkSync(tempDir, workdir);
+          }
+          return runner(cmd);
+        });
+      }
+      const probes: string[][] = [];
+      tmuxPollerSpawnCtx.set((cmd) => {
+        probes.push(cmd);
+        return makeSpawnResult(1, "", `can't find session: ${expected}`);
+      });
 
-    const meta = await Bun.file(join(agentDir, "meta.json")).json();
-    expect(meta.watchdog_pid).toBe(fakePid);
-    resetWatchdogSpawnFn();
+      const result = await resumeAgent(agent, { brokered: true });
+      const create = spawnCalls.find(cmd => cmd[0] === "tmux" && cmd[1] === "new-session");
+      if (kind === "verified worktree") {
+        expect(result.ok, result.stderr).toBe(true);
+        expect(create?.[create.indexOf("-s") + 1]).toBe(expected);
+        expect(create?.[create.indexOf("-c") + 1]).toBe(workdir);
+        expect(probes.length).toBeGreaterThan(0);
+        return;
+      }
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain("operator terminal");
+      expect(create).toBeUndefined();
+      if (kind === "changed before launch") {
+        expect(result.stderr).toContain("verification changed before brokered resume");
+      } else {
+        expect(probes).toEqual([]);
+        expect(await Bun.file(join(agentDir, "resume.sh")).exists()).toBe(false);
+      }
+    });
+
+  test.each(["dead", "live", "foreign", "gone-before-recheck", "gone-before-kill", "unknown-after-kill", "unknown-at-entry"])(
+    "brokered resume accepts a bound dead or affirmatively missing tmux session (%s)", async kind => {
+    const id = "agent-husk";
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    const expectedSession = tmuxSessionName(await getRepoId(tempDir), id);
+    const tmuxSession = kind === "foreign" ? "tmux-foreign" : expectedSession;
+    const meta = { tmux_session: tmuxSession, session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890", worktree: true, claude_pid: "" };
+    await writeBrokeredResumeWorktree(id, agentDir);
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
+    const agent = makeAgent(id, tempDir, "stopped", meta);
+    await armAgent(agent);
+
+    const runner = makeDefaultResumeRunner(spawnCalls);
+    let huskPresent = true;
+    let killTried = false;
+    let paneProbes = 0;
+    const vanished = kind.startsWith("gone-");
+    const probes: string[][] = [];
+    setNukeResumeSpawnRunner((cmd) => {
+      if (huskPresent && cmd[0] === "tmux" && cmd[1] === "has-session") return makeSpawnResult(0);
+      if (cmd[0] === "tmux" && cmd[1] === "kill-session") {
+        killTried = true;
+        if (kind !== "unknown-after-kill") huskPresent = false;
+        if (kind === "gone-before-kill" || kind === "unknown-after-kill") return makeSpawnResult(1, "", "kill failed");
+      }
+      return runner(cmd);
+    });
+    tmuxPollerSpawnCtx.set((cmd) => {
+      probes.push(cmd);
+      if (cmd[1] === "has-session") {
+        if (kind === "unknown-at-entry" || (killTried && kind === "unknown-after-kill")) {
+          return makeSpawnResult(1, "", "permission denied");
+        }
+        return huskPresent ? makeSpawnResult(0) : makeSpawnResult(1, "", `can't find session: ${expectedSession}`);
+      }
+      paneProbes++;
+      if (kind === "gone-before-recheck" && paneProbes === 2) {
+        huskPresent = false;
+        return makeSpawnResult(1, "", `can't find session: ${expectedSession}`);
+      }
+      return makeSpawnResult(0, kind === "live" ? "1\n0\n" : "1\n1\n");
+    });
+    const canResume = kind === "dead" || vanished;
+    const result = await resumeAgent(agent, { brokered: true });
+    expect(result.ok, result.stderr).toBe(canResume);
+    expect(huskPresent).toBe(!canResume);
+    if (kind === "foreign") expect(probes).toEqual([]);
+    else expect(probes.length).toBeGreaterThan(0);
+    for (const cmd of probes) {
+      expect(cmd).toEqual(cmd[1] === "has-session"
+        ? ["tmux", "has-session", "-t", `=${expectedSession}:`]
+        : ["tmux", "list-panes", "-s", "-t", `=${expectedSession}:`, "-F", "#{pane_dead}"]);
+    }
+  });
+
+  test.each(["attributed-cli", "attributed-proxy", "foreign-cli", "foreign-proxy", "legacy-cli", "pane-reopened"])(
+    "brokered resume verifies surviving processes (%s)", async kind => {
+    const id = "agent-detached";
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    const workdir = join(agentDir, "repo");
+    const tmuxSession = tmuxSessionName(await getRepoId(tempDir), id);
+    const sessionId = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+    const cliPid = 44556;
+    const proxyPid = 44557;
+    const isProxy = kind.endsWith("-proxy");
+    const attributed = kind.startsWith("attributed-");
+    const meta = {
+      tmux_session: tmuxSession, session_id: sessionId, worktree: true, claude_pid: "",
+      ...(!isProxy && { claude_pid: String(cliPid), claude_pid_epoch: 123 }),
+      ...(isProxy && { sandbox_proxy_pid: proxyPid, sandbox_proxy_port: 41023 }),
+    };
+    await writeBrokeredResumeWorktree(id, agentDir);
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
+    const agent = makeAgent(id, tempDir, "stopped", meta);
+    await armAgent(agent);
+    if (kind !== "legacy-cli") await setWatchdogLaunch(agentDir, crypto.randomUUID());
+
+    const candidate = isProxy ? proxyPid : cliPid;
+    const alive = new Set([candidate]);
+    const signals: number[] = [];
+    isPidAliveCtx.set((pid) => alive.has(pid));
+    isPidIdentityCurrentCtx.set((pid, epoch) => alive.has(pid) && epoch === 123);
+    processStartEpochSecondsCtx.set((pid) => alive.has(pid) ? 123 : null);
+    let paneReopened = false;
+    readProcessCwdCtx.set(async () => {
+      if (kind === "pane-reopened") paneReopened = true;
+      return workdir;
+    });
+    killPidCtx.set((pid) => { signals.push(pid); alive.delete(pid); return true; });
+    const runner = makeDefaultResumeRunner(spawnCalls);
+    let huskPresent = true;
+    setNukeResumeSpawnRunner((cmd) => {
+      if (cmd[0] === "/bin/ps") {
+        if (!attributed && kind !== "pane-reopened") return makeSpawnResult(0, "unrelated process");
+        if (!isProxy) return makeSpawnResult(0, `claude --resume ${sessionId}`);
+        return makeSpawnResult(0, [
+          "ib sandbox-proxy --port 41023",
+          `--domains ${join(agentDir, "sandbox-domains.txt")}`,
+          `--log ${join(agentDir, "sandbox-proxy.log")}`,
+          `--agent-log ${join(agentDir, "agent.log")}`,
+          `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`,
+          `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
+        ].join(" "));
+      }
+      if (huskPresent && cmd[0] === "tmux" && cmd[1] === "has-session") return makeSpawnResult(0);
+      if (cmd[0] === "tmux" && cmd[1] === "kill-session") huskPresent = false;
+      return runner(cmd);
+    });
+    tmuxPollerSpawnCtx.set(cmd => cmd[1] === "has-session"
+      ? huskPresent ? makeSpawnResult(0) : makeSpawnResult(1, "", `can't find session: ${tmuxSession}`)
+      : makeSpawnResult(0, paneReopened ? "0\n" : "1\n"));
+
+    const result = await resumeAgent(agent, { brokered: true });
+    if (attributed) {
+      expect(result.ok, result.stderr).toBe(true);
+      expect(signals).toEqual([candidate]);
+      expect(huskPresent).toBe(false);
+    } else {
+      expect(result.ok).toBe(false);
+      if (kind === "legacy-cli") {
+        expect(result.stderr).toContain("has no protected launch record");
+        const retry = await resumeAgent(agent, { brokered: true });
+        expect(retry.stderr).toContain("has no protected launch record");
+      } else if (kind === "pane-reopened") expect(result.stderr).toContain("has a live pane");
+      else expect(result.stderr).toContain(`live ${isProxy ? "proxy" : "CLI"} pid ${candidate}`);
+      expect(signals).toEqual([]);
+      expect(huskPresent).toBe(true);
+    }
   });
 
   // ----- Tmux liveness guard (replaces meta.state guard) -----
@@ -4566,6 +4810,83 @@ describe("resumeAgent (native)", () => {
       } else {
         process.env.HOME = originalHome;
       }
+    });
+
+    test("keeps the stopped coordinator record when its watchdog is still draining", async () => {
+      const id = basename(coordTempDir);
+      const coordDir = join(coordTempDir, ".itsybitsy", "agents", id);
+      const meta = {
+        tmux_session: `tmux-${id}`, session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        agentType: "repo-coordinator",
+      };
+      await mkdir(coordDir, { recursive: true });
+      await Bun.write(join(coordDir, "meta.json"), JSON.stringify({ id, ...meta }));
+      const owner = watchdogOwner(crypto.randomUUID());
+      await setWatchdogLaunch(coordDir, owner.launchId);
+      setWatchdogOwnerProbeForTesting(async () => ({ ...owner, startedAt: null }), 0);
+
+      const result = await armAndResume(makeAgent(id, coordTempDir, "running", meta));
+
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain("is still draining after the shutdown deadline");
+      expect((await readWatchdogRuntime(coordDir))?.launchId).toBeNull();
+      expect(await Bun.file(join(coordDir, "meta.json")).json()).toMatchObject({ ...meta, state: "stopped" });
+      expect(spawnCalls).toContainEqual(["tmux", "kill-session", "-t", `=${meta.tmux_session}:`]);
+      expect(spawnCalls.some((cmd) => cmd[0] === "tmux" && cmd[1] === "new-session")).toBe(false);
+    });
+
+    test("refuses a second reset before preflight when replacement metadata is already visible", async () => {
+      const id = basename(coordTempDir);
+      const coordDir = join(coordTempDir, ".itsybitsy", "agents", id);
+      const meta = {
+        tmux_session: `tmux-${id}`, session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
+        agentType: "repo-coordinator",
+      };
+      await mkdir(coordDir, { recursive: true });
+      await Bun.write(join(coordDir, "meta.json"), JSON.stringify({ id, ...meta }));
+      let sessionCreated = false;
+      setNewAgentSpawnRunner((cmd) => {
+        spawnCalls.push(cmd);
+        const preflight = sandboxPreflightAnswer(cmd);
+        if (preflight) return preflight;
+        if (cmd.includes("--git-common-dir") && cmd.includes("--show-toplevel")) {
+          return makeSpawnResult(0, `.git\n.git\n${coordTempDir}`);
+        }
+        if (cmd.includes("--git-common-dir") || cmd.includes("--git-dir")) return makeSpawnResult(0, ".git");
+        if (cmd.includes("--show-toplevel")) return makeSpawnResult(0, coordTempDir);
+        if (cmd[0] === "tmux" && cmd[1] === "new-session") sessionCreated = true;
+        if (cmd[0] === "tmux" && cmd[1] === "has-session") return makeSpawnResult(sessionCreated ? 0 : 1);
+        if (cmd[0] === "tmux" && cmd[1] === "capture-pane") return makeSpawnResult(0, "Claude Code v1.0");
+        return makeSpawnResult(0);
+      });
+      const replacementVisible = Promise.withResolvers<void>();
+      const publishReady = Promise.withResolvers<void>();
+      setWatchdogOwnerProbeForTesting(async (dir) => {
+        const launchId = (await readWatchdogRuntime(dir))?.launchId;
+        if (!launchId) return null;
+        replacementVisible.resolve();
+        await publishReady.promise;
+        return watchdogOwner(launchId);
+      });
+
+      const first = armAndResume(makeAgent(id, coordTempDir, "running", meta));
+      try {
+        await Promise.race([
+          replacementVisible.promise,
+          first.then(result => { throw new Error(result.stderr || "Reset finished before publishing replacement metadata"); }),
+        ]);
+        const replacementMeta = await Bun.file(join(coordDir, "meta.json")).json();
+        expect(replacementMeta.session_id).not.toBe(meta.session_id);
+        const callsBefore = spawnCalls.length;
+        const second = await resumeAgent(makeAgent(id, coordTempDir, "creating", replacementMeta));
+        expect(second.ok).toBe(false);
+        expect(second.stderr).toContain("handoff");
+        expect(spawnCalls).toHaveLength(callsBefore);
+      } finally {
+        publishReady.resolve();
+        expect((await first).ok).toBe(true);
+      }
+      expect(spawnCalls.filter((cmd) => cmd[0] === "tmux" && cmd[1] === "new-session")).toHaveLength(1);
     });
 
     test("on coordinator: nukes the original agent dir and does NOT generate resume.sh", async () => {
@@ -5618,7 +5939,7 @@ describe("mergeAgent (native)", () => {
     const sealHelperCalls: string[][] = [];
     setNukeResumeSpawnRunner((cmd: string[]) => {
       sealHelperCalls.push(cmd);
-      if (cmd[0] === "tmux" && cmd[1] === "run-shell") {
+      if (cmd[0] === "tmux" && cmd[1] === "run-shell" && cmd[2] !== "-b") {
         return Bun.spawn(["sh", "-c", cmd.at(-1)!], { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
       }
       return makeSpawnResult(0);
@@ -5715,7 +6036,7 @@ describe("mergeAgent (native)", () => {
     });
     setSealCapabilityCommandForTesting(() => ["sh", "-c", "exit 37"]);
     setNukeResumeSpawnRunner((cmd: string[]) => {
-      if (cmd[0] === "tmux" && cmd[1] === "run-shell") {
+      if (cmd[0] === "tmux" && cmd[1] === "run-shell" && cmd[2] !== "-b") {
         return Bun.spawn(["sh", "-c", cmd.at(-1)!], { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
       }
       return makeSpawnResult(0);
@@ -8180,9 +8501,12 @@ describe("newAgent (native)", () => {
 
   afterEach(async () => {
     resetNewAgentSpawnRunner();
+    setWatchdogOwnerProbeForTesting();
+    isPidAliveCtx.reset();
+    isPidIdentityCurrentCtx.reset();
+    killPidCtx.reset();
     resetDispatcherDryRunSpawnRunner();
     resetNewAgentSummaryGenerator();
-    resetWatchdogSpawnFn();
     resetNukeResumeSpawnRunner();
     resetSandboxWiringForTesting();
     resetSealDirectWriteForTesting();
@@ -8407,7 +8731,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
   function sandboxResumeWithTmuxHelperRunner() {
     const inner = sandboxResumeRunner();
     return (cmd: string[]): SpawnResult => {
-      if (cmd[0] === "tmux" && cmd[1] === "run-shell") {
+      if (cmd[0] === "tmux" && cmd[1] === "run-shell" && cmd[2] !== "-b") {
         return Bun.spawn(["sh", "-c", cmd.at(-1)!], { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
       }
       return inner(cmd);
@@ -8550,7 +8874,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     }));
     setNewAgentSpawnRunner(cleanWorktreeRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99990 }));
 
     const result = await callNewAgent("plain spawn", { name: "sandbox-disabled", type: "sandbox-disabled" });
     expect(result.ok).toBe(true);
@@ -8582,7 +8905,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     }));
     setNewAgentSpawnRunner(cleanWorktreeRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99989 }));
 
     const originalSharedSettings = await Bun.file(settingsPath).text();
     const spawned = await callNewAgent("hook permissions", { name: id, type: id, noWorktree: true });
@@ -8756,7 +9078,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await Bun.write(sealPath(repoId, id, process.env.HOME!), JSON.stringify(computeSealRecord(await computeSealInputs(orphanMeta))));
     setNewAgentSpawnRunner(cleanWorktreeRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99991 }));
     const result = await callNewAgent("reuse orphan", { name: id, type: id });
     expect(result.ok).toBe(true);
     expect(await readSealRecord(repoId, id, process.env.HOME!)).toBeNull();
@@ -8780,7 +9101,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await Bun.write(sealPath(repoId, id, process.env.HOME!), JSON.stringify(computeSealRecord(await computeSealInputs(orphanMeta))));
     setNewAgentSpawnRunner(cleanWorktreeRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99992 }));
     setSealDeleteForTesting(async () => { throw Object.assign(new Error("injected stale delete failure"), { code: "EIO" }); });
     try {
       const failed = await callNewAgent("reuse orphan", { name: id, type: id });
@@ -8803,7 +9123,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99987 }));
 
     const result = await callNewAgent("default on", { name: "sandbox-default-on", type: "sandbox-default-on" });
     expect(result.ok).toBe(true);
@@ -8824,7 +9143,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setNewAgentSpawnRunner((cmd: string[], opts?: { stdout: "pipe"; stderr: "pipe" }) =>
       cmd[0] === "tmux" && cmd[1] === "new-session" ? makeSpawnResult("no server", 1) : inner(cmd, opts));
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99985 }));
 
     const result = await callNewAgent("fails late", { name: "sandbox-spawn-cleanup", type: "sandbox-spawn-cleanup" });
     expect(result.ok).toBe(false);
@@ -9007,7 +9325,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99988 }));
 
     const id = "qwen/qwen4-35b-a3b";
     const modelList = mock((command: string[]) => {
@@ -9068,7 +9385,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const dirs = await linkedWorktreeGitDirs();
     setNewAgentSpawnRunner(answerWorktreeGitDirs("unsandboxed-codex", dirs, cleanWorktreeRunner()));
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99986 }));
 
     const result = await callNewAgent("unsandboxed codex", { name: "unsandboxed-codex", type: "unsandboxed-codex" });
     expect(result.ok).toBe(true);
@@ -9102,7 +9418,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       cleanWorktreeRunner(),
     ));
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99985 }));
 
     const result = await callNewAgent("unsandboxed codex", { name: "unsandboxed-codex-nogitdir", type: "unsandboxed-codex-nogitdir" });
     expect(result.ok).toBe(false);
@@ -9120,7 +9435,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const dirs = await linkedWorktreeGitDirs();
     setNewAgentSpawnRunner(answerWorktreeGitDirs(id, dirs, cleanWorktreeRunner()));
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99983 }));
 
     const result = await callNewAgent("unsafe translated path", { name: id, type: id });
     expect(result.ok).toBe(false);
@@ -9156,7 +9470,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const dirs = await linkedWorktreeGitDirs();
     setNewAgentSpawnRunner(answerWorktreeGitDirs(id, dirs, cleanWorktreeRunner()));
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99984 }));
     expect((await callNewAgent("resume unsandboxed codex", { name: id, type: id })).ok).toBe(true);
 
     const agentDir = join(agentsDir, id);
@@ -9232,7 +9545,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99989 }));
     const spawned = await callNewAgent("resume sandbox codex", { name: "sandbox-codex-resume", type: "sandbox-codex-resume" });
     expect(spawned.ok).toBe(true);
 
@@ -9289,7 +9601,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99991 }));
 
     const result = await callNewAgent("sandbox me", { name: "sandbox-wiring", type: "sandboxed" });
     expect(result.ok).toBe(true);
@@ -9327,11 +9638,18 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     );
   });
 
-  test("watchdog launch is routed through the unsandboxed tmux server", async () => {
+  test("launches and verifies a top-level agent's watchdog through the unsandboxed tmux server", async () => {
     setNewAgentSpawnRunner(cleanWorktreeRunner());
     setNewAgentSummaryGenerator(async () => {});
+    setWatchdogOwnerProbeForTesting(async (agentDir) => {
+      const launchId = (await readWatchdogRuntime(agentDir))?.launchId;
+      return launchId ? watchdogOwner(launchId) : null;
+    });
     const result = await callNewAgent("watchdog inheritance", { name: "watchdog-via-tmux" });
     expect(result.ok).toBe(true);
+    const agentDir = join(agentsDir, "watchdog-via-tmux");
+    const launchId = (await readWatchdogRuntime(agentDir))?.launchId ?? "";
+    expect(launchId).toMatch(/^[0-9a-f-]{36}$/);
     const call = spawnCalls.find((args) => args[0] === "tmux" && args[1] === "run-shell" && args.at(-1)?.includes("watchdog"));
     expect(call).toBeDefined();
     expect(call?.slice(0, 3)).toEqual(["tmux", "run-shell", "-b"]);
@@ -9340,12 +9658,53 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     // tmux — a `run-shell -b` job that exits non-zero, dies by a signal, or
     // prints anything gets a notice written into some OTHER agent's pane,
     // parking that pane in view-mode (see buildTmuxHelperScript).
-    expect(script).toBe(
-      buildTmuxHelperScript(tempDir, ["ib", "watchdog", "watchdog-via-tmux"], join(tempDir, ".itsybitsy", "agents", "watchdog-via-tmux", "watchdog.log")),
-    );
+    expect(script).toBe(buildTmuxHelperScript(
+      tempDir, [...resolveTrustedIbCommandArgs()!, "watchdog", "watchdog-via-tmux", "--launch-id", launchId],
+      join(agentDir, "watchdog.log"),
+    ));
     expect(script).toContain(`cd '${tempDir}' || `);
-    expect(script).toContain(`'ib' 'watchdog' 'watchdog-via-tmux' >>`);
     expect(script.endsWith("; exit 0")).toBe(true);
+    expect((await Bun.file(join(agentDir, "meta.json")).json()).watchdog_pid).toBeUndefined();
+    const log = await Bun.file(join(agentDir, "agent.log")).text();
+    expect(log).toContain(`launch=${launchId} parent_pid=${process.pid} build=`);
+    expect(log).toContain(`ready launch=${launchId} pid=99999 build=fixture-build`);
+  });
+
+  test("stops the verified CLI before closing a session whose watchdog never becomes ready", async () => {
+    const agentDir = join(agentsDir, "watchdog-timeout");
+    const cliPid = 99998;
+    const pidEpoch = 123;
+    let cliAlive = true;
+    const events: string[] = [];
+    const runner = cleanWorktreeRunner();
+    setNewAgentSpawnRunner((cmd, opts) => {
+      if (cmd[0] === "tmux" && cmd[1] === "run-shell" && cmd[2] === "-b") {
+        const path = join(agentDir, "meta.json");
+        const meta = JSON.parse(readFileSync(path, "utf8"));
+        writeFileSync(path, JSON.stringify({ ...meta, claude_pid: String(cliPid), claude_pid_epoch: pidEpoch }));
+        writeFileSync(join(agentDir, "sandbox-proxy.pid"), "99997\n");
+      }
+      if (cmd[0] === "tmux" && cmd[1] === "kill-session") events.push("session closed");
+      return runner(cmd, opts);
+    });
+    isPidAliveCtx.set((pid) => pid !== cliPid || cliAlive);
+    isPidIdentityCurrentCtx.set((pid, epoch) => pid === cliPid && epoch === pidEpoch);
+    killPidCtx.set((pid, signal) => {
+      expect({ pid, signal }).toEqual({ pid: cliPid, signal: "SIGTERM" });
+      events.push("CLI terminated");
+      cliAlive = false;
+      // The wrapper observes its child's exit and runs its proxy EXIT trap.
+      rmSync(join(agentDir, "sandbox-proxy.pid"));
+      return true;
+    });
+    setWatchdogOwnerProbeForTesting(async () => null, 0);
+    const result = await callNewAgent("watchdog startup failure", { name: "watchdog-timeout" });
+
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toContain("did not become ready");
+    expect((await readWatchdogRuntime(agentDir))?.launchId).toBeNull();
+    expect(events).toEqual(["CLI terminated", "session closed"]);
+    expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("stopped");
   });
 
   test("buildTmuxHelperScript never lets tmux see output or a non-zero status", async () => {
@@ -9385,7 +9744,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await writeSandboxType();
     await writeSandboxType("sandboxed-codex-failhard", { model: "codex:gpt-5.4-mini" });
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99992 }));
 
     const cases: Array<{
       name: string;
@@ -9487,14 +9845,13 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(calls.some(cmd => cmd.includes("send-keys"))).toBe(false);
   });
 
-  test("sandbox resume replays frozen profile, reallocates proxy port, and wraps both branches", async () => {
+  test("sandbox resume waits for old proxy work before reallocating the port and replays the frozen profile", async () => {
     await writeSandboxType();
     const ports = [43130, 43131];
     setSandboxPortAllocatorForTesting(() => ports.shift()!);
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99993 }));
     const spawned = await callNewAgent("resume parity", { name: "sandbox-resume", type: "sandboxed" });
     expect(spawned.ok).toBe(true);
 
@@ -9508,11 +9865,22 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       deny: ["**/*.changed"],
     });
     meta.state = "stopped";
+    const oldProxy = 2_000_000_000;
+    const lastProxy = oldProxy + 1;
+    meta.sandbox_proxy_pid = oldProxy;
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(meta, null, 2));
 
     let createdSession = false;
     setNukeResumeSpawnRunner((cmd: string[]) => {
       const cmdStr = cmd.join(" ");
+      if (cmd[0] === "/bin/ps" && cmd.includes(String(lastProxy))) {
+        return makeSpawnResult([
+          "ib sandbox-proxy --port 43130", `--domains ${join(agentDir, "sandbox-domains.txt")}`,
+          `--log ${join(agentDir, "sandbox-proxy.log")}`, `--agent-log ${join(agentDir, "agent.log")}`,
+          `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`, `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
+        ].join(" "), 0);
+      }
+      if (cmd[0] === "/bin/ps" && cmd.includes(String(oldProxy))) return makeSpawnResult("fixture unrelated process", 0);
       if (cmd[0] === "which" && cmd[1] === "sandbox-exec") return makeSpawnResult("/usr/bin/sandbox-exec", 0);
       if (cmd[0] === "/usr/bin/sandbox-exec") return makeSpawnResult("", 0);
       if (cmdStr.includes("--git-common-dir")) return makeSpawnResult(".git", 0);
@@ -9522,10 +9890,50 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       return makeSpawnResult("", 0);
     });
     setSendSpawnRunner(() => makeSpawnResult("", 0));
+    const oldOwnerReached = Promise.withResolvers<void>();
+    const drainOldOwner = Promise.withResolvers<void>();
+    let oldOwnerDrained = false;
+    setWatchdogOwnerProbeForTesting(async dir => {
+      const desired = (await readWatchdogRuntime(dir))?.launchId;
+      if (desired) return watchdogOwner(desired);
+      if (!oldOwnerDrained) {
+        oldOwnerReached.resolve();
+        await drainOldOwner.promise;
+        // The old watchdog may publish a replacement proxy as it finishes.
+        const disk = await Bun.file(join(agentDir, "meta.json")).json();
+        await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ ...disk, sandbox_proxy_pid: lastProxy }));
+        await Bun.write(join(agentDir, "sandbox-proxy.pid"), String(oldProxy));
+        oldOwnerDrained = true;
+      }
+      return null;
+    });
+    const isAlive = isPidAliveCtx.fn;
+    const readStart = processStartEpochSecondsCtx.fn;
+    const kill = killPidCtx.fn;
+    const signalled: number[] = [];
+    isPidAliveCtx.set(pid => pid === oldProxy || pid === lastProxy || isAlive(pid));
+    processStartEpochSecondsCtx.set(pid => pid === oldProxy || pid === lastProxy ? 1_700_000_000 : readStart(pid));
+    killPidCtx.set((pid, signal) => {
+      if (pid === oldProxy || pid === lastProxy) { signalled.push(pid); return true; }
+      return kill(pid, signal);
+    });
+    const resume = resumeAgent(makeAgent("sandbox-resume", tempDir, "stopped", meta));
     try {
-      const resumed = await resumeAgent(makeAgent("sandbox-resume", tempDir, "stopped", meta));
-      expect(resumed.ok).toBe(true);
+      await Promise.race([oldOwnerReached.promise, resume]);
+      expect(await Bun.file(join(agentDir, "meta.json")).json()).toMatchObject({
+        sandbox_proxy_port: 43130, sandbox_proxy_pid: oldProxy,
+      });
+      expect(signalled).toEqual([]);
+      drainOldOwner.resolve();
+      expect((await resume).ok).toBe(true);
+      expect(signalled).toEqual([lastProxy]);
     } finally {
+      drainOldOwner.resolve();
+      await resume;
+      killPidCtx.set(kill);
+      processStartEpochSecondsCtx.set(readStart);
+      isPidAliveCtx.set(isAlive);
+      setWatchdogOwnerProbeForTesting();
       resetSendSpawnRunner();
     }
 
@@ -9553,7 +9961,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99994 }));
     const spawned = await callNewAgent("collector on", { name: "sandbox-collector-on", type: "sandboxed" });
     expect(spawned.ok).toBe(true);
 
@@ -9623,7 +10030,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99994 }));
     const spawned = await callNewAgent("resume refusal", { name: "sandbox-resume-refusal", type: "sandboxed" });
     expect(spawned.ok).toBe(true);
 
@@ -9654,7 +10060,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99995 }));
     const spawned = await callNewAgent("codex resume refusal", {
       name: "sandbox-codex-resume-refusal",
       type: "sandbox-codex-resume-refusal",
@@ -9692,7 +10097,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99960 }));
     expect((await callNewAgent("refresh policy", { name: id, type: id })).ok).toBe(true);
     const agentDir = join(agentsDir, id);
     const startInstructions = await codexHookRoleText(id, agentDir);
@@ -9753,7 +10157,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await writeSandboxType(id, { enabled: false });
     setNewAgentSpawnRunner(cleanWorktreeRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99959 }));
     expect((await callNewAgent("disabled first", { name: id, type: id })).ok).toBe(true);
 
     const agentDir = join(agentsDir, id);
@@ -9804,7 +10207,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99958 }));
     expect((await callNewAgent("enabled first", { name: id, type: id })).ok).toBe(true);
 
     const agentDir = join(agentsDir, id);
@@ -9848,7 +10250,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortAllocatorForTesting(() => 43199);
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99911 }));
     // Wrap mockSpawnRunner so the D7 tracked-file guard sees NOT-tracked (exit 1)
     // and `agy --version` resolves; mockSpawnRunner already answers the sandbox
     // preflight (which sandbox-exec + the compile lint).
@@ -9881,7 +10282,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const id = "agy-unsandboxed";
     await writeSandboxType(id, { enabled: false, model: "agy:gemini-3.7-flash-low" });
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99912 }));
     setNewAgentSpawnRunner((cmd: string[], opts?: { stdout: "pipe"; stderr: "pipe" }): SpawnResult => {
       const cmdStr = cmd.join(" ");
       if (cmdStr.includes("ls-files") && cmdStr.includes("--error-unmatch")) return makeSpawnResult("", 1);
@@ -9909,7 +10309,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99960 }));
     const spawned = await callNewAgent("refresh me", { name: "sandbox-refresh", type: "sandbox-refresh" });
     expect(spawned.ok).toBe(true);
 
@@ -9985,7 +10384,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99961 }));
     const spawned = await callNewAgent("refresh running", { name: "sandbox-refresh-running", type: "sandbox-refresh-running" });
     expect(spawned.ok).toBe(true);
 
@@ -9994,11 +10392,11 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
 
     const pauseCalls: string[][] = [];
     const transitionEvents: string[] = [];
-    // No live session to kill — pause proceeds to writeAgentState('stopped').
+    // The pause fixture confirms teardown before the policy transition.
     setKillPauseSpawnRunner((cmd: string[]) => {
       pauseCalls.push(cmd);
       transitionEvents.push("pause");
-      return makeSpawnResult("", 1);
+      return makeSpawnResult("", cmd.includes("kill-session") ? 0 : 1);
     });
     setSandboxRefreshMetaMutateForTesting(async (dir, mutator) => {
       transitionEvents.push("policy");
@@ -10034,8 +10432,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       resetKillPauseSpawnRunner();
       setSandboxRefreshMetaMutateForTesting(null);
     }
-    // The pause path ran (its has-session probe fired on the kill/pause runner).
-    expect(pauseCalls.some((c) => c.join(" ").includes("has-session"))).toBe(true);
+    expect(pauseCalls.some((c) => c.includes("kill-session"))).toBe(true);
     expect(transitionEvents.indexOf("pause")).toBeLessThan(transitionEvents.indexOf("policy"));
     expect(transitionEvents.slice(transitionEvents.indexOf("policy"))).toEqual(["policy", "restart", "notice"]);
     const log = await Bun.file(join(agentDir, "agent.log")).text();
@@ -10076,7 +10473,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99985 }));
     expect((await callNewAgent("refresh denied read", { name: id, type: id })).ok).toBe(true);
     const agentDir = join(agentsDir, id);
     const metaPath = join(agentDir, "meta.json");
@@ -10117,7 +10513,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99986 }));
     expect((await callNewAgent("refresh corrupt", { name: id, type: id })).ok).toBe(true);
     const agentDir = join(agentsDir, id);
     const metaPath = join(agentDir, "meta.json");
@@ -10189,7 +10584,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99980 }));
     const spawned = await callNewAgent("relative spawn", { name: "spawn-relative", type: "spawn-relative" });
     expect(spawned.ok).toBe(true);
 
@@ -10212,7 +10606,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99981 }));
     const spawned = await callNewAgent("escape spawn", { name: "spawn-escape", type: "spawn-escape" });
     expect(spawned.ok).toBe(false);
     expect(spawned.stderr).toContain("climbs out");
@@ -10226,7 +10619,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99982 }));
     const spawned = await callNewAgent("refresh relative", { name: "refresh-relative", type: "refresh-relative" });
     expect(spawned.ok).toBe(true);
 
@@ -10272,7 +10664,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99983 }));
     const spawned = await callNewAgent("refresh bad", { name: "refresh-under-agents", type: "refresh-under-agents" });
     expect(spawned.ok).toBe(true);
 
@@ -10302,7 +10693,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99984 }));
     const spawned = await callNewAgent("refresh home escape", { name: "refresh-home-escape", type: "refresh-home-escape" });
     expect(spawned.ok).toBe(true);
 
@@ -10353,7 +10743,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99970 }));
     const spawned = await callNewAgent("seal me", { name: "seal-spawn", type: "seal-spawn" });
     expect(spawned.ok).toBe(true);
 
@@ -10725,7 +11114,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99972 }));
     const spawned = await callNewAgent("re-seal", { name: "seal-refresh", type: "seal-refresh" });
     expect(spawned.ok).toBe(true);
 
@@ -10969,7 +11357,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99973 }));
     const spawned = await callNewAgent("nuke seal", { name: "seal-nuke", type: "seal-nuke" });
     expect(spawned.ok).toBe(true);
 
@@ -10987,7 +11374,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const nukeCalls: string[][] = [];
     setNukeResumeSpawnRunner((cmd: string[]) => {
       nukeCalls.push(cmd);
-      if (cmd[0] === "tmux" && cmd[1] === "run-shell") {
+      if (cmd[0] === "tmux" && cmd[1] === "run-shell" && cmd[2] !== "-b") {
         return Bun.spawn(["sh", "-c", cmd.at(-1)!], { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
       }
       if (cmd.includes("has-session")) return makeSpawnResult("", 1);
@@ -11021,7 +11408,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99979 }));
     expect((await callNewAgent("nuke seal failure", { name: id, type: id })).ok).toBe(true);
     const agentDir = join(agentsDir, id);
     const meta = await Bun.file(join(agentDir, "meta.json")).json() as AgentMeta;
@@ -11032,7 +11418,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     });
     setSealCapabilityCommandForTesting(() => ["sh", "-c", "exit 31"]);
     setNukeResumeSpawnRunner((cmd: string[]) => {
-      if (cmd[0] === "tmux" && cmd[1] === "run-shell") {
+      if (cmd[0] === "tmux" && cmd[1] === "run-shell" && cmd[2] !== "-b") {
         return Bun.spawn(["sh", "-c", cmd.at(-1)!], { stdout: "pipe", stderr: "pipe" }) as SpawnResult;
       }
       return makeSpawnResult("", cmd.includes("has-session") ? 1 : 0);
@@ -11058,7 +11444,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99974 }));
     const spawned = await callNewAgent("tamper spawn", { name: "seal-tamper-spawn", type: "seal-tamper-spawn" });
     expect(spawned.ok).toBe(true);
 
@@ -11091,7 +11476,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99978 }));
     expect((await callNewAgent("tamper toggle", { name: id, type: id })).ok).toBe(true);
 
     const agentDir = join(agentsDir, id);
@@ -11119,7 +11503,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99975 }));
     const spawned = await callNewAgent("tamper type", { name: "seal-tamper-type", type: "seal-tamper-type" });
     expect(spawned.ok).toBe(true);
 
@@ -11146,7 +11529,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99976 }));
     const spawned = await callNewAgent("match", { name: "seal-match", type: "seal-match" });
     expect(spawned.ok).toBe(true);
 
@@ -11185,7 +11567,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99981 }));
     expect((await callNewAgent("denied read valid", { name: id, type: id })).ok).toBe(true);
 
     const agentDir = join(agentsDir, id);
@@ -11213,7 +11594,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99982 }));
     expect((await callNewAgent("denied read tamper", { name: id, type: id })).ok).toBe(true);
 
     const agentDir = join(agentsDir, id);
@@ -11238,7 +11618,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99983 }));
     expect((await callNewAgent("missing enabled", { name: enabledId, type: enabledId })).ok).toBe(true);
     await removeAgentSeal(tempDir, enabledId);
     const enabledDir = join(agentsDir, enabledId);
@@ -11285,7 +11664,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99984 }));
     expect((await callNewAgent("helper failure", { name: id, type: id })).ok).toBe(true);
     const agentDir = join(agentsDir, id);
     const meta = await Bun.file(join(agentDir, "meta.json")).json() as AgentMeta;
@@ -11325,7 +11703,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     setSandboxPortCheckForTesting(() => {});
     setNewAgentSpawnRunner(sandboxSpawnRunner());
     setNewAgentSummaryGenerator(async () => {});
-    setWatchdogSpawnFn(() => ({ pid: 99977 }));
     const spawned = await callNewAgent("needs a seal", { name: "seal-missing", type: "seal-missing" });
     expect(spawned.ok).toBe(true);
 
@@ -11997,7 +12374,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       }
       return fakeRunner(cmd, opts);
     });
-    setWatchdogSpawnFn(() => ({ pid: 99988 }));
 
     const result = await newAgent(tempDir, "review implementation", { name: "coord-child", type: "worker", _cwd: subdirectory });
 
@@ -12314,7 +12690,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
   test.each([true, false])("coordinator reset preserves teardown warnings (respawn succeeds: %p)", async succeeds => {
     const id = basename(tempDir);
     const options = { type: "repo-coordinator" };
-    setWatchdogSpawnFn(() => ({ pid: 99971 }));
     setNewAgentSpawnRunner(mockSpawnRunner());
     expect((await callNewAgent("original coordinator", options)).ok).toBe(true);
     const meta = await Bun.file(join(agentsDir, id, "meta.json")).json();
@@ -13966,40 +14341,6 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(startSh).toContain("ib write-pid 'test-no-embed'");
   });
 
-  test("spawns watchdog for top-level agents (no manager)", async () => {
-    let watchdogSpawned = false;
-    let watchdogAgentId: string | undefined;
-    setWatchdogSpawnFn((id, _repoPath, _logPath) => {
-      watchdogSpawned = true;
-      watchdogAgentId = id;
-      return { pid: 99999 };
-    });
-
-    setNewAgentSpawnRunner(mockSpawnRunner());
-    const result = await callNewAgent("task", { name: "test-watchdog-toplevel" });
-
-    expect(result.ok).toBe(true);
-    expect(watchdogSpawned).toBe(true);
-    expect(watchdogAgentId).toBe("test-watchdog-toplevel");
-    resetWatchdogSpawnFn();
-  });
-
-  test("saves watchdog_pid to meta.json after newAgent", async () => {
-    const fakePid = 77777;
-    setWatchdogSpawnFn((_id, _repoPath, _logPath) => {
-      return { pid: fakePid };
-    });
-
-    setNewAgentSpawnRunner(mockSpawnRunner());
-    const result = await callNewAgent("task", { name: "test-watchdog-pid" });
-
-    expect(result.ok).toBe(true);
-    const agentDir = join(agentsDir, "test-watchdog-pid");
-    const meta = await Bun.file(join(agentDir, "meta.json")).json();
-    expect(meta.watchdog_pid).toBe(fakePid);
-    resetWatchdogSpawnFn();
-  });
-
   // --- Group H: coordinator reserved name enforcement ---
 
   test("H1: rejects explicit --name coordinator", async () => {
@@ -14766,7 +15107,6 @@ body`,
       });
       setSandboxPortAllocatorForTesting(() => 43121);
       setSandboxPortCheckForTesting(() => {});
-      setWatchdogSpawnFn(() => ({ pid: 99988 }));
       const modelList = mock((command: string[]) => ({
         stdout: Response.json(command.at(-1)?.endsWith("/api/v1/models")
           ? { models: [{ loaded_instances: [{ id: "qwen/qwen4", config: { context_length: 8192 } }] }] }
@@ -14841,7 +15181,6 @@ body`,
         if (cmd[0] === "/opt/test/bin/codex" && cmd[1] === "--version") return makeSpawnResult("codex-cli 0.174.0", 0);
         return runner(cmd, opts);
       });
-      setWatchdogSpawnFn(() => ({ pid: 99988 }));
       expect((await callNewAgent("original coordinator", { type: "repo-coordinator" })).ok).toBe(true);
       const metaFile = Bun.file(join(agentDir, "meta.json"));
       const meta = await metaFile.json();
@@ -18404,6 +18743,10 @@ describe("respawnSelf (native)", () => {
     lifecycleSpawnCtx.reset();
     resetKillPauseSpawnRunner();
     resetNukeResumeSpawnRunner();
+    resetSendSpawnRunner();
+    setWatchdogOwnerProbeForTesting();
+    killPidCtx.reset();
+    processStartEpochSecondsCtx.reset();
     await rm(tempDir, { recursive: true, force: true });
   });
 
@@ -18416,7 +18759,7 @@ describe("respawnSelf (native)", () => {
     expect(result.stderr).toContain("not found");
   });
 
-  test("non-coordinator: writes resume.sh (proving pause-then-resume routing)", async () => {
+  test("immediate respawn waits for the old watchdog before starting a replacement", async () => {
     const agentDir = join(tempDir, ".itsybitsy", "agents", "agent-noncoord");
     await mkdir(join(agentDir, "repo"), { recursive: true });
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify({
@@ -18425,28 +18768,59 @@ describe("respawnSelf (native)", () => {
       session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
     }));
 
-    // Make `tmux has-session` return failure so resumeAgent passes the
-    // liveness guard (no live session blocking the resume).
-    setKillPauseSpawnRunner((cmd: string[]) => {
-      spawnCalls.push(cmd);
-      if (cmd[0] === "tmux" && cmd[1] === "has-session") {
-        return makeSpawnResult(1);
-      }
-      return makeSpawnResult();
+    const oldOwner = watchdogOwner(crypto.randomUUID());
+    await setWatchdogLaunch(agentDir, oldOwner.launchId);
+    const events: string[] = [];
+    let ownerAlive = true;
+    let termSent = false;
+    processStartEpochSecondsCtx.set((pid) => pid === oldOwner.pid ? oldOwner.startedAt : null);
+    killPidCtx.set((pid, signal) => {
+      expect(pid).toBe(oldOwner.pid);
+      expect(signal).toBe("SIGTERM");
+      events.push("signaled");
+      termSent = true;
+      return true;
     });
-    setNukeResumeSpawnRunner((cmd: string[]) => {
+    setWatchdogOwnerProbeForTesting(async (dir) => {
+      const desired = (await readWatchdogRuntime(dir))?.launchId;
+      if (ownerAlive) {
+        expect(desired).toBeNull();
+        if (!termSent) {
+          events.push("invalidated");
+          return oldOwner;
+        }
+        expect(await updateAgentTransient(dir, (state) => ({ ...state, updated_at_ms: 0 }))).toBe(true);
+        events.push("owner exited");
+        ownerAlive = false;
+      }
+      if (!desired) return null;
+      events.push("replacement ready");
+      return { ...watchdogOwner(desired), pid: oldOwner.pid + 1 };
+    });
+
+    let sessionLive = true;
+    const runner = (cmd: string[]) => {
       spawnCalls.push(cmd);
       const pf = sandboxPreflightAnswer(cmd);
       if (pf) return pf;
       if (cmd.includes("--git-common-dir")) return makeSpawnResult(0, ".git");
-      if (cmd[0] === "tmux" && cmd[1] === "has-session") {
-        return makeSpawnResult(1);
-      }
-      if (cmd.join(" ").includes("capture-pane")) {
-        return makeSpawnResult(0, "Claude Code v1.0\n");
+      if (cmd[0] === "tmux") {
+        if (cmd[1] === "has-session") return makeSpawnResult(sessionLive ? 0 : 1);
+        if (cmd[1] === "kill-session") {
+          events.push("old session killed");
+          sessionLive = false;
+        }
+        if (cmd[1] === "new-session") {
+          events.push("new session started");
+          sessionLive = true;
+        }
+        if (cmd[1] === "capture-pane") return makeSpawnResult(0, "Claude Code v1.0\n");
       }
       return makeSpawnResult();
-    });
+    };
+    setKillPauseSpawnRunner(runner);
+    setNukeResumeSpawnRunner(runner);
+    setSendSpawnRunner(runner);
 
     const { respawnSelf } = await import("./ib-commands");
     const agent = _makeAgent({
@@ -18461,15 +18835,56 @@ describe("respawnSelf (native)", () => {
     });
 
     await armAgent(agent); // mandatory sandbox: arm the fixture before the internal resume
-    await respawnSelf(agent);
+    const result = await respawnSelf(agent);
 
-    //resume.sh is the smoking-gun proof that the non-coordinator branch
-    // ran — the coordinator branch goes through nukeAgent + newAgent and
-    // never touches resume.sh.
-    const resumeShExists = await Bun.file(join(agentDir, "resume.sh"))
-      .exists()
-      .catch(() => false);
-    expect(resumeShExists).toBe(true);
+    expect(result.ok).toBe(true);
+    expect(events).toEqual([
+      "old session killed", "invalidated", "signaled", "owner exited", "new session started", "replacement ready",
+    ]);
+    const replacement = (await readWatchdogRuntime(agentDir))?.launchId ?? "";
+    expect(replacement).toMatch(/^[0-9a-f-]{36}$/);
+    expect(replacement).not.toBe(oldOwner.launchId);
+    const launch = spawnCalls.find((cmd) => cmd[1] === "run-shell" && cmd[2] === "-b");
+    expect(launch?.at(-1)).toContain(`'watchdog' 'agent-noncoord' '--launch-id' '${replacement}'`);
+    expect(await Bun.file(join(agentDir, "resume.sh")).exists()).toBe(true);
+  });
+
+  test("respawn refuses a replacement while an old owner still holds its lock", async () => {
+    const id = "agent-blocked";
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    await mkdir(join(agentDir, "repo"), { recursive: true });
+    const meta = { tmux_session: "tmux-agent-blocked", session_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890" };
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
+    const owner = watchdogOwner(crypto.randomUUID());
+    await setWatchdogLaunch(agentDir, owner.launchId);
+    setWatchdogOwnerProbeForTesting(async () => owner, 0);
+    processStartEpochSecondsCtx.set(() => owner.startedAt + 1);
+    setKillPauseSpawnRunner((cmd) => {
+      spawnCalls.push(cmd);
+      return makeSpawnResult(1, "", "session already gone");
+    });
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult(1, "", "can't find session: tmux-agent-blocked"));
+    const signals: string[] = [];
+    killPidCtx.set((_pid, signal) => { signals.push(String(signal)); return true; });
+
+    const { respawnSelf } = await import("./ib-commands");
+    let result;
+    try {
+      result = await respawnSelf(makeAgent(id, tempDir, "running", meta));
+    } finally {
+      tmuxPollerSpawnCtx.reset();
+    }
+
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toContain("is still draining after the shutdown deadline");
+    expect(result.stderr).not.toContain("Could not stop tmux session");
+    expect((await readWatchdogRuntime(agentDir))?.launchId).toBeNull();
+    expect(signals).toEqual([]);
+    expect(spawnCalls.filter(cmd => cmd[1] === "kill-session")).toEqual([
+      ["tmux", "kill-session", "-t", "=tmux-agent-blocked:"],
+    ]);
+    expect(spawnCalls.some(cmd => cmd[1] === "new-session" || cmd[1] === "run-shell")).toBe(false);
+    expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("stopped");
   });
 
   test("non-coordinator already-stopped: skips pause but still resumes", async () => {

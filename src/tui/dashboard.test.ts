@@ -3668,8 +3668,9 @@ describe("DashboardComponent right pane and navigation features", () => {
       const coordB = _makeAgent({ id: "app", repoPath: "/y/app", repoName: "app-two", repoRegistryName: "app-two" });
       for (const coord of [coordA, coordB]) coord.meta.agentType = "repo-coordinator";
       dashboard.watcher = {
-        lastAgents: [coordA, coordB],
+        lastDetectedAgents: [coordA, coordB],
         lastLiveTmuxSessions: new Set<string>(),
+        lastTmuxPanePids: new Map(),
         healthReports: new Map(),
         refresh: () => {},
         updateRepos: () => {},
@@ -3711,8 +3712,9 @@ describe("DashboardComponent right pane and navigation features", () => {
       const coord = _makeAgent({ id: "app", repoPath: "/x/app", repoName: "app" });
       coord.meta.agentType = "repo-coordinator";
       dashboard.watcher = {
-        lastAgents: [coord],
+        lastDetectedAgents: [coord],
         lastLiveTmuxSessions: new Set<string>(),
+        lastTmuxPanePids: new Map(),
         healthReports: new Map(),
         refresh: () => {},
         updateRepos: () => {},
@@ -8972,7 +8974,8 @@ describe("capture edge jumps", () => {
       : (target === "repo coordinator" ? repoCoordinator : agent).meta.tmux_session!;
     try {
       dashboard.watcher = {
-        lastAgents: [agent, repoCoordinator], lastLiveTmuxSessions: new Set(), healthReports: new Map(),
+        lastAgents: [agent, repoCoordinator], lastDetectedAgents: [agent, repoCoordinator],
+        lastLiveTmuxSessions: new Set(), lastTmuxPanePids: new Map(), healthReports: new Map(),
       } as unknown as DashboardComponent["watcher"];
       dashboard.startPolling();
       const row = target === "system coordinator" ? makeFlatSystemCoordinator()
@@ -12719,7 +12722,7 @@ describe("Unified peer repos in the Agents tree", () => {
     const probes = (service: FakePeerService, id = "worker-abc") => service.fetchAgentProbe.mock.calls.filter((call) => call[2] === id).length;
     /** Let every queued read finish. */
     const settle = () => Bun.sleep(1);
-    const probeWith = (head: string, lights = { cli: true, watchdog: false, tmux: true },
+    const probeWith = (head: string, lights: import("../agent-probe").ProbeLights = { cli: true, watchdog: false, tmux: true },
       paths: { allowRead: string[]; allowWrite: string[]; deny: string[] } = { allowRead: [], allowWrite: [], deny: [] }) =>
       ({ lights, git: { cleanliness: "dirty" as const, head, commits: 1 }, paths });
     /** The panel's Paths lines, each with its value's color when it has one. */
@@ -12781,17 +12784,30 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(counter.renders()).toBeGreaterThan(beforePaths);
       expect(pathLines(dashboard)).toEqual(["Paths ro: /data"]);
       expect(probes(service)).toBe(4);
+      // PID-only changes redraw the process rows with the host's light colors.
+      const withPaths = dashboard.infoPanel.remoteProbe!;
+      const beforePid = counter.renders();
+      service.fetchAgentProbe.mockImplementationOnce(async () => ({
+        ...withPaths, lights: { ...withPaths.lights, cliPid: 4241, watchdogPid: 4242, tmuxPanePid: 4243 },
+      }));
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe?.lights.watchdogPid === 4242);
+      expect(counter.renders()).toBeGreaterThan(beforePid);
+      expect(lights(dashboard)[0]).toBe("green ● Codex (PID 4241)");
+      expect(lights(dashboard)[1]).toBe("red ● Watchdog (PID 4242)");
+      expect(lights(dashboard)[2]).toBe("green ● Tmux (PID 4243)");
       // Moving to the manager probes it instead, its lights grey and its Paths unknown until it answers.
       dashboard.handleInput("k");
       expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
       expect(dashboard.infoPanel.remoteProbe).toBeNull();
       expect(stripAnsi(dashboard.infoPanel.render(60)[1]!)).toBe("● Claude");
+      expect(lights(dashboard)[1]).toBe("grey ● Watchdog");
       expect(pathLines(dashboard)).toEqual(["grey Paths: unknown"]);
       const managerProbes = probes(service, "manager-def");
       await waitFor(() => probes(service, "manager-def") === managerProbes + 1);
       tick();
       await settle();
-      expect(probes(service)).toBe(4);
+      expect(probes(service)).toBe(5);
       // Off the remote agents: no timer, and nothing probed.
       leaveRemoteAgents(dashboard);
       expect(timers.size).toBe(0);
@@ -12933,9 +12949,10 @@ describe("Unified peer repos in the Agents tree", () => {
       dashboard.handleInput("k");
       expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));
       await waitFor(() => dashboard.infoPanel.remoteProbe !== null);
-      held.resolve(probeWith("dead111"));
+      held.resolve(probeWith("dead111", { cli: true, watchdog: true, tmux: true, watchdogPid: 4242 }));
       await settle();
       expect(dashboard.infoPanel.remoteProbe?.git.head).toBe("abc1234");
+      expect(lights(dashboard)[1]).toBe("green ● Watchdog");
       // On a local row too.
       leaveRemoteAgents(dashboard);
       expect(dashboard.infoPanel.remoteProbe).toBeNull();

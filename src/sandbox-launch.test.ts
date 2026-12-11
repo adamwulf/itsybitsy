@@ -140,6 +140,39 @@ describe("lintSandboxProfile", () => {
 });
 
 describe("sandboxProxyScriptPreamble", () => {
+  test("launcher exit verifies a substituted proxy PID through the guarded helper", async () => {
+    const agentDir = await mkdtemp(join(tmpdir(), "ib-proxy-exit-"));
+    const trace = join(agentDir, "trace");
+    try {
+      const preamble = sandboxProxyScriptPreamble({ agentDir, port: 41999, persistPidToMeta: false });
+      const script = `
+        log() { printf '%s\\n' "$1"; }
+        kill() { printf '%s\\n' raw-signal >> "$TRACE"; }
+        ib() {
+          if [[ "$1" == sandbox-proxy-launch ]]; then
+            printf '%s\\n' 301 > "$PROXY_PID_FILE"
+            return 0
+          fi
+          printf '%s\\n' "$@" >> "$TRACE"
+          return 1
+        }
+        ${preamble}
+        printf '%s\\n' 302 > "$PROXY_PID_FILE"
+      `;
+      const result = Bun.spawnSync(["/bin/bash", "-c", script], { env: { ...process.env, TRACE: trace } });
+      expect(result.exitCode).toBe(0);
+      expect(await Bun.file(trace).text()).toBe([
+        "sandbox-proxy-stop", "--pid", "302", "--port", "41999", "--domains", join(agentDir, "sandbox-domains.txt"),
+        "--log", join(agentDir, "sandbox-proxy.log"), "--agent-log", join(agentDir, "agent.log"),
+        "--pid-file", join(agentDir, "sandbox-proxy.pid"), "--ready-file", join(agentDir, "sandbox-proxy.ready"), "",
+      ].join("\n"));
+      expect(result.stdout.toString()).toContain("sandbox proxy cleanup refused for pid 302");
+      expect(await Bun.file(join(agentDir, "sandbox-proxy.pid")).exists()).toBe(false);
+    } finally {
+      await rm(agentDir, { recursive: true, force: true });
+    }
+  });
+
   test("persistPidToMeta:true (default) emits the ib write-proxy-pid line + proxy exports", () => {
     const preamble = sandboxProxyScriptPreamble({ agentDir: "/agents/x", port: 41999, agentId: "agent-x" });
     // Proxy boot + port + exports.

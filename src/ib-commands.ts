@@ -44,7 +44,11 @@ import {
   isPidIdentityCurrentCtx,
   terminateProcess,
   readAgentState,
+  readAgentMeta,
   readAgentTransient,
+  acquireAgentLifecycleLock,
+  killPidCtx,
+  processStartEpochSecondsCtx,
   isCompacting,
   isRateLimited,
   isApiError,
@@ -102,7 +106,7 @@ import {
 import { recordResumedTranscript } from "./agent-transcript";
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
-import { captureTmuxOutputResult, listTmuxSessions, probeTmuxPane } from "./tmux-poller";
+import { captureTmuxOutputResult, listTmuxSessions, probeTmuxPane, probeTmuxSession } from "./tmux-poller";
 import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
@@ -135,7 +139,8 @@ import {
   resolveUserStatusLine,
 } from "./settings-builder";
 import { listRepos, readRegistryStrict, repoDisplayName, type RepoEntry } from "./registry";
-import { isSharedCodexCoordinator, resolveNoWorktreeCaller, type CallerLookupOptions, type NoWorktreeCaller } from "./no-worktree-caller";
+import { isRegisteredAgentWorktree, isSharedCodexCoordinator, resolveNoWorktreeCaller, type CallerLookupOptions, type NoWorktreeCaller } from "./no-worktree-caller";
+import { readBoundedRegularFile } from "./pinned-directory";
 import {
   REPO_CODEX_PANE_FORMAT,
   bindRepoCodexPaneMeta,
@@ -170,6 +175,8 @@ import {
 } from "./team-channel";
 import { timed } from "./perf";
 import { WATCHDOG_SENTINEL } from "./watchdog";
+import { getIbBuildIdentity } from "./ib-version";
+import { readLiveWatchdogOwner, readWatchdogRuntime, setWatchdogLaunch } from "./watchdog-ownership";
 import { resolveAgentCodexPathGrants } from "./codex-paths";
 import {
   anchorRelativePaths,
@@ -196,6 +203,7 @@ export { resolveTmuxSocketDir };
 import {
   allocateSandboxProxyPort,
   assertSandboxProxyPortAvailable,
+  stopSandboxProxyProcess,
 } from "./sandbox-proxy";
 import {
   type SandboxCommandRunner,
@@ -345,8 +353,8 @@ type AcquireOpResult = { ok: true } | { ok: false; stderr: string };
  * can paint `op_stuck`. Uses the injectable isPidAliveCtx/nowMsCtx so tests can
  * stub liveness and time.
  *
- * retire/nuke/pause/reassign deliberately do NOT call this — they are the
- * recovery path for a wedged op and must never be blocked by the guard.
+ * Retire, nuke, pause and reassign are recovery paths for a wedged merge.
+ * Pause uses the watchdog handoff lock to exclude an active restart.
  */
 async function acquireAgentOperation(
   agentDir: string,
@@ -1411,17 +1419,135 @@ async function prepareSandbox(
 }
 
 async function stopSandboxProxyForAgent(agentDir: string, meta: AgentMeta): Promise<void> {
+  const launch = parseRepoCodexStartup(meta.repo_codex_startup);
+  const proxyBase = launch?.panePid
+    ? join(agentDir, `sandbox-proxy-${launch.launchId}-${launch.panePid}`)
+    : join(agentDir, "sandbox-proxy");
+  const pidFile = `${proxyBase}.pid`;
+  const readyFile = `${proxyBase}.ready`;
   const pidCandidates: number[] = [];
   if (typeof meta.sandbox_proxy_pid === "number") pidCandidates.push(meta.sandbox_proxy_pid);
   try {
-    const pidText = (await Bun.file(join(agentDir, "sandbox-proxy.pid")).text()).trim();
+    const pidText = (await readBoundedRegularFile(pidFile, 32)).text.trim();
     if (/^[1-9][0-9]*$/.test(pidText)) pidCandidates.push(Number(pidText));
-  } catch { /* no pid file */ }
-  for (const pid of new Set(pidCandidates)) {
-    try { process.kill(pid, "SIGTERM"); } catch { /* already stopped */ }
+  } catch { /* the launcher may already have removed the pid file */ }
+  const port = meta.sandbox_proxy_port;
+  if (typeof port === "number" && Number.isSafeInteger(port) && port > 0 && port <= 65535) {
+    const options = {
+      port, pidFile, readyFile,
+      domainsFile: join(agentDir, "sandbox-domains.txt"),
+      logFile: join(agentDir, "sandbox-proxy.log"),
+      agentLogFile: join(agentDir, "agent.log"),
+    };
+    for (const pid of new Set(pidCandidates)) {
+      if (!await stopSandboxProxyProcess(pid, options, candidate => readResumeProcessCommand(nukeResumeSpawnCtx, candidate))) {
+        await logAgent(agentDir, `[sandbox] Could not verify or stop recorded proxy pid ${pid}`);
+      }
+    }
   }
-  await rm(join(agentDir, "sandbox-proxy.pid"), { force: true });
-  await rm(join(agentDir, "sandbox-proxy.ready"), { force: true });
+  await rm(pidFile, { force: true });
+  await rm(readyFile, { force: true });
+}
+
+async function readResumeProcessCommand(runner: SpawnContext, pid: number): Promise<string> {
+  const result = await runner.run(["/bin/ps", "-ww", "-p", String(pid), "-o", "command="]);
+  return result.exitCode === 0 ? result.stdout : "";
+}
+
+async function verifyBrokeredResumeWorktree(agent: Agent, workdir: string): Promise<boolean> {
+  const directory = await lstat(workdir).then(entry => entry.isDirectory()).catch(() => false);
+  return directory && await isRegisteredAgentWorktree(workdir, [canonicalRepoPath(agent.repoPath, agent.id)], true);
+}
+
+async function verifyBrokeredResumeSession(session: string): Promise<"missing" | "dead"> {
+  const observed = await probeTmuxSession(session);
+  if (observed.status === "missing") return "missing";
+  if (observed.status === "live") {
+    const pane = await probeTmuxPane(session);
+    if (pane.status === "dead") return "dead";
+    if (pane.status === "live") throw new Error(`Tmux session '${session}' has a live pane`);
+    if ((await probeTmuxSession(session)).status === "missing") return "missing";
+  }
+  throw new Error(`Could not verify that tmux session '${session}' is stopped. Use an operator terminal to inspect it.`);
+}
+
+async function brokeredResumeCliMatches(runner: SpawnContext, agent: Agent, agentDir: string, meta: AgentMeta, pid: number) {
+  const { readProcessCwdCtx, looksLikeClaudeArgv, looksLikeAgyArgv } = await import("./state-command");
+  const workdir = join(agentDir, "repo");
+  const cwd = await readProcessCwdCtx.fn(pid);
+  if (!cwd || !sameRepoPath(cwd, workdir) || !await verifyBrokeredResumeWorktree(agent, workdir)) return false;
+
+  const command = await readResumeProcessCommand(runner, pid);
+  const cli = metadataCliOrClaude(meta.model);
+  const hasArg = (arg: string) => ` ${command} `.includes(` ${arg} `);
+  if (cli === "claude") {
+    return looksLikeClaudeArgv(command) && isValidSessionId(meta.session_id) &&
+      (hasArg(`--session-id ${meta.session_id}`) || hasArg(`--resume ${meta.session_id}`));
+  }
+  if (cli === "agy") return looksLikeAgyArgv(command) && hasArg(`--log-file ${join(agentDir, "agy.log")}`);
+  return /(?:^|\/|\s)(?:codex|fugu)(?:\s|$)/.test(command) &&
+    hasArg(`-c log_dir="${join(agentDir, "codex")}"`);
+}
+
+async function stopBrokeredResumeProcesses(agent: Agent, agentDir: string, cli: AgentCli, hasProtectedLaunch: boolean): Promise<void> {
+  const { meta, identityError } = await readAgentMeta(agentDir, true);
+  if (!meta || identityError || meta.id !== agent.id || meta.tmux_session !== agent.meta.tmux_session ||
+      meta.session_id !== agent.meta.session_id || meta.worktree !== true || metadataCliOrClaude(meta.model) !== cli) {
+    throw new Error(`Could not verify process metadata for '${agent.id}'`);
+  }
+  const runner = nukeResumeSpawnCtx;
+  const cliPid = Number(meta.claude_pid);
+  if (cliPid > 1 && isPidAliveCtx.fn(cliPid)) {
+    if (!hasProtectedLaunch) {
+      throw new Error(`Live CLI pid ${cliPid} for '${agent.id}' has no protected launch record. Stop it from an operator terminal before resuming.`);
+    }
+    const epoch = meta.claude_pid_epoch;
+    if (cliPid === process.pid || !Number.isSafeInteger(cliPid) || epoch === undefined ||
+        !isPidIdentityCurrentCtx.fn(cliPid, epoch) ||
+        !await brokeredResumeCliMatches(runner, agent, agentDir, meta, cliPid)) {
+      if (isPidAliveCtx.fn(cliPid)) throw new Error(`Could not attribute live CLI pid ${cliPid} to '${agent.id}'`);
+    } else {
+      await verifyBrokeredResumeSession(meta.tmux_session);
+      const stopped = await terminateProcess({ pid: cliPid, pidEpoch: epoch, label: "brokered-resume", agentId: agent.id });
+      if (!stopped.killed || isPidAliveCtx.fn(cliPid)) throw new Error(`Could not stop former CLI pid ${cliPid} for '${agent.id}'`);
+    }
+  }
+
+  // A surviving proxy must name this agent's runtime files in its current
+  // invocation. A writable pidfile (or meta field) supplies only a candidate.
+  const proxyBase = join(agentDir, "sandbox-proxy");
+  const pidFile = `${proxyBase}.pid`;
+  const filePid = await readBoundedRegularFile(pidFile, 32).then(file => Number(file.text.trim())).catch(error => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return undefined;
+  });
+  const port = meta.sandbox_proxy_port;
+  const proxyArgs = [
+    "sandbox-proxy", "--port", String(port),
+    "--domains", join(agentDir, "sandbox-domains.txt"), "--log", join(agentDir, "sandbox-proxy.log"),
+    "--agent-log", join(agentDir, "agent.log"), "--pid-file", pidFile, "--ready-file", `${proxyBase}.ready`,
+  ].join(" ");
+  const trusted = resolveTrustedIbCommandArgs()?.join(" ");
+  for (const pid of new Set([meta.sandbox_proxy_pid, filePid])) {
+    if (!pid || !Number.isSafeInteger(pid) || pid <= 1 || !isPidAliveCtx.fn(pid)) continue;
+    const start = processStartEpochSecondsCtx.fn(pid);
+    const command = await readResumeProcessCommand(runner, pid);
+    if (!isPidAliveCtx.fn(pid)) continue;
+    if (pid === process.pid || port === undefined || !Number.isSafeInteger(port) || port < 1 || port > 65535 ||
+        start === null || processStartEpochSecondsCtx.fn(pid) !== start ||
+        (command !== `ib ${proxyArgs}` && (!trusted || command !== `${trusted} ${proxyArgs}`))) {
+      throw new Error(`Could not attribute live proxy pid ${pid} to '${agent.id}'`);
+    }
+    await verifyBrokeredResumeSession(meta.tmux_session);
+    if (processStartEpochSecondsCtx.fn(pid) !== start) {
+      if (isPidAliveCtx.fn(pid)) throw new Error(`Could not reverify live proxy pid ${pid} for '${agent.id}'`);
+      continue;
+    }
+    const stopped = await terminateProcess({ pid, pidEpoch: start, label: "brokered-resume-proxy", agentId: agent.id });
+    if (!stopped.killed || isPidAliveCtx.fn(pid)) throw new Error(`Could not stop former proxy pid ${pid} for '${agent.id}'`);
+  }
+  await rm(pidFile, { force: true });
+  await rm(`${proxyBase}.ready`, { force: true });
 }
 
 /**
@@ -1679,7 +1805,7 @@ export async function nukeAllAgents(repoPath: string): Promise<IbCommandResult> 
  * The spawn pipeline tears down the existing process and its descendants
  * after preflight. The replacement keeps the same coordinator ID.
  *
- * Caller must have already verified `agent.meta.agentType === REPO_COORDINATOR_TYPE`.
+ * Caller holds the watchdog handoff lock for this coordinator.
  */
 async function resetCoordinator(agent: Agent): Promise<IbCommandResult> {
   const warnings: string[] = [];
@@ -1741,7 +1867,7 @@ function supportsSharedCheckout(cli: AgentCli, agentType: unknown): boolean {
  */
 export async function resumeAgent(
   agent: Agent,
-  opts?: { resetCoordinator?: boolean; resumeNotice?: string },
+  opts?: { resetCoordinator?: boolean; resumeNotice?: string; brokered?: boolean },
 ): Promise<IbCommandResult> {
   const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
 
@@ -1749,6 +1875,25 @@ export async function resumeAgent(
   const dirExists = await Bun.file(join(agentDir, "meta.json")).exists().catch(() => false);
   if (!dirExists) {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' not found` };
+  }
+
+  // The operation marker lives in the agent directory and is lost during a
+  // coordinator reset. Hold the sibling lock from preflight through readiness.
+  await using handoff = await acquireWatchdogHandoff(agentDir);
+  if (!handoff) return watchdogHandoffBusy(agent.id);
+
+  const repoDir = join(agentDir, "repo");
+  if (opts?.brokered) {
+    if (agent.meta.worktree !== true) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Brokered resume requires a worktree target. Run 'ib resume ${agent.id}' from an operator terminal for a shared checkout.` };
+    }
+    const repoId = await readRepoId(canonicalRepoPath(agent.repoPath, agent.id)).catch(() => null);
+    if (!repoId || agent.meta.tmux_session !== runtimeNames.tmuxSessionName(repoId, agent.id)) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Could not verify the tmux session for brokered resume of '${agent.id}'. Use an operator terminal to inspect it.` };
+    }
+    if (!await verifyBrokeredResumeWorktree(agent, repoDir)) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Could not verify the Git worktree for brokered resume of '${agent.id}'. Use an operator terminal to inspect it.` };
+    }
   }
 
   // Parse the persisted CLI before any resume mutation.
@@ -1813,6 +1958,7 @@ export async function resumeAgent(
     // — fresher, simpler, and matches the user's mental model of "R to reset".
     if (
       agent.meta.agentType === REPO_COORDINATOR_TYPE &&
+      !opts?.brokered &&
       opts?.resetCoordinator !== false
     ) {
       return await resetCoordinator(agent);
@@ -1840,7 +1986,13 @@ export async function resumeAgent(
     // 2. agent is in the 6s creating-grace-period and hasn't started tmux yet —
     //    don't race with the spawn pipeline.
     const tmuxSessionForGuard = agent.meta.tmux_session;
-    if (tmuxSessionForGuard) {
+    if (opts?.brokered) {
+      try {
+        await verifyBrokeredResumeSession(tmuxSessionForGuard);
+      } catch (error) {
+        return { ok: false, exitCode: 1, stdout: "", stderr: watchdogError(error) };
+      }
+    } else if (tmuxSessionForGuard) {
       if (!isValidTmuxSession(tmuxSessionForGuard)) {
         return { ok: false, exitCode: 1, stdout: "", stderr: `Invalid tmux session name: ${tmuxSessionForGuard}` };
       }
@@ -1861,9 +2013,8 @@ export async function resumeAgent(
     }
 
     // Determine work dir
-    const repoDir = join(agentDir, "repo");
-    let workPath = agent.repoPath;
-    if (agent.meta.worktree !== false) {
+    let workPath = opts?.brokered ? repoDir : agent.repoPath;
+    if (!opts?.brokered && agent.meta.worktree !== false) {
       try {
         await readdir(repoDir);
         workPath = repoDir;
@@ -1926,10 +2077,34 @@ export async function resumeAgent(
     const worktreeHooks = agent.meta.worktree !== false && workPath === repoDir
       ? worktreeHookPaths(agent.repoPath) : [];
     let preparedResumeSandbox: PreparedSandbox | null = null;
-    // Stop leftovers before either mode resumes. This is important when refresh
-    // toggles enabled -> disabled for an already-stopped agent whose launcher
-    // did not get a chance to run its EXIT cleanup.
-    await stopSandboxProxyForAgent(agentDir, agent.meta);
+    if (opts?.brokered) {
+      try {
+        await verifyBrokeredResumeSession(tmuxSession);
+        const runtime = await readWatchdogRuntime(agentDir);
+        const hasProtectedLaunch = !!(runtime?.launchId || runtime?.owner);
+        await stopAgentWatchdog(agentDir);
+        await verifyBrokeredResumeSession(tmuxSession);
+        await stopBrokeredResumeProcesses(agent, agentDir, resumeCli, hasProtectedLaunch);
+        if (await verifyBrokeredResumeSession(tmuxSession) === "dead") {
+          const failure = await stopExactTmuxSession(nukeResumeSpawnCtx, tmuxSession);
+          if (failure) return { ok: false, exitCode: 1, stdout: "", stderr: failure };
+        }
+      } catch (error) {
+        return { ok: false, exitCode: 1, stdout: "", stderr: watchdogError(error) };
+      }
+    } else {
+      // Also clean up after refresh disables the old sandbox.
+      // The old watchdog may already be restarting the proxy. Wait for it to
+      // finish before retiring that proxy or writing a replacement port.
+      try {
+        await stopAgentWatchdog(agentDir);
+        const current = (await readAgentMeta(agentDir)).meta;
+        if (!current) throw new Error(`Could not read current proxy metadata for '${agent.id}'`);
+        await stopSandboxProxyForAgent(agentDir, current);
+      } catch (error) {
+        return { ok: false, exitCode: 1, stdout: "", stderr: watchdogError(error) };
+      }
+    }
 
     if (frozenConfig.enabled) {
       try {
@@ -2468,12 +2643,15 @@ ${qAbsExitScript}
       agent.meta.agentType === REPO_COORDINATOR_TYPE,
     );
     const setupLogStart = worktreeHooks.length ? Bun.file(join(agentDir, "agent.log")).size : 0;
-    if (repoCodexLaunchId && !await mutateAgentMeta(agentDir, (meta) => {
-      meta.repo_codex_startup = { launchId: repoCodexLaunchId, phase: "starting" };
+    if (!await mutateAgentMeta(agentDir, (meta) => {
+      if (repoCodexLaunchId) meta.repo_codex_startup = { launchId: repoCodexLaunchId, phase: "starting" };
       delete meta.claude_pid;
       delete meta.claude_pid_epoch;
     })) {
-      return { ok: false, exitCode: 1, stdout: "", stderr: "Could not prepare the repo Codex startup check" };
+      return { ok: false, exitCode: 1, stdout: "", stderr: "Could not prepare agent metadata for resume" };
+    }
+    if (opts?.brokered && !await verifyBrokeredResumeWorktree(agent, repoDir)) {
+      return { ok: false, exitCode: 1, stdout: "", stderr: `Git worktree verification changed before brokered resume of '${agent.id}'. Use an operator terminal to inspect it.` };
     }
     const tmuxResult = await nukeResumeSpawnCtx.run([
       "tmux", "new-session", "-d",
@@ -2501,9 +2679,12 @@ ${qAbsExitScript}
     const resumePaneDiedHook = `run-shell "echo '[tmux pane-died] session=#{session_name} pane_dead_status=#{pane_dead_status} pane_dead_signal=#{pane_dead_signal}' >> ${shellQuote(join(agentDir, "agent.log"))}"`;
     const nudgePrompt = "Resume your work, or end with 'WAITING' or 'I HAVE COMPLETED THE GOAL' as your final line.";
     const message = opts?.resumeNotice ? `${opts.resumeNotice} ${nudgePrompt}` : nudgePrompt;
+    const repoCodexPane = repoCodexLaunchId
+      ? parseRepoCodexPane(tmuxResult.stdout, tmuxSession, repoCodexLaunchId)
+      : undefined;
 
     if (repoCodexLaunchId) {
-      const launch = parseRepoCodexPane(tmuxResult.stdout, tmuxSession, repoCodexLaunchId);
+      const launch = repoCodexPane;
       try {
         if (!launch) throw new Error("Could not identify the repo Codex coordinator pane");
         await configureRepoCodexPane(nukeResumeSpawnCtx.runner, launch, agentDir, resumePaneDiedHook);
@@ -2523,23 +2704,15 @@ ${qAbsExitScript}
       await nukeResumeSpawnCtx.run(["tmux", "set-hook", "-t", tmuxSessionTarget(tmuxSession), "pane-died", resumePaneDiedHook]);
       await logAgent(agentDir, "[resume] tmux session created, running autoAcceptWorkspaceTrust");
       await autoAcceptWorkspaceTrust(tmuxSession);
-      await logAgent(agentDir, "[resume] startup checks completed, sending nudge");
+      await logAgent(agentDir, "[resume] startup checks completed, verifying tmux before watchdog startup");
       const verifyResult = await nukeResumeSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]);
       if (verifyResult.exitCode !== 0) {
-        await logAgent(agentDir, "[resume] tmux session gone before nudge — Claude likely exited immediately");
-        return { ok: true, exitCode: 0, stdout: `Use 'ib look ${agent.id}' to view output`, stderr: "" };
-      }
-      const nudgeDelayMs = resumeDelayOverrideMs !== null ? resumeDelayOverrideMs : 100;
-      if (nudgeDelayMs > 0) await Bun.sleep(nudgeDelayMs);
-      const nudgeResult = await sendMessage(agent, message, { fromAgent: WATCHDOG_SENTINEL });
-      if (!nudgeResult.ok) {
-        await logAgent(agentDir, `[resume] nudge delivery failed: ${nudgeResult.stderr}`);
+        const stderr = `Could not verify tmux session '${tmuxSession}' before starting its watchdog. Use 'ib look ${agent.id}' to view output`;
+        await logAgent(agentDir, `[resume] ${stderr}`);
+        return { ok: false, exitCode: 1, stdout: "", stderr };
       }
       await writeAgentState(agentDir, "running");
     }
-
-    // Log
-    await logAgent(agentDir, "[resume] Agent resumed, nudge sent");
 
     await updateAgentTransient(agentDir, (cur) => ({
       ...cur,
@@ -2553,36 +2726,25 @@ ${qAbsExitScript}
     // `nowFn()`, giving every new tracker a `COMPACT_CHECK_COOLDOWN_MS` grace
     // period before the first eligibility check.
 
-    // Auto-spawn per-agent watchdog
     try {
-      const watchdogLog = join(agentDir, "watchdog.log");
-      let watchdogPid: number | undefined;
+      await startAgentWatchdog(nukeResumeSpawnCtx, agent, agentDir, resumeDelayOverrideMs !== null);
+    } catch (error) {
+      const stderr = await unwindWatchdogLaunch(
+        nukeResumeSpawnCtx, agentDir, tmuxSession, repoCodexLaunchId, repoCodexPane, error, opts?.brokered ? agent : undefined,
+      );
+      await logAgent(agentDir, `[resume] ${stderr}`);
+      return { ok: false, exitCode: 1, stdout: "", stderr };
+    }
 
-      if (watchdogSpawnOverride) {
-        const result = watchdogSpawnOverride(agent.id, agent.repoPath, watchdogLog);
-        watchdogPid = result?.pid;
-      } else {
-        // The tmux server is unsandboxed. Routing through it prevents a
-        // sandboxed invoker from imposing the wrong inherited profile on this
-        // resumed agent's watchdog (SPEC-SANDBOX §4C.2).
-        await spawnHelperViaTmuxServer(
-          nukeResumeSpawnCtx,
-          agent.repoPath,
-          ["ib", "watchdog", agent.id],
-          watchdogLog,
-        );
+    if (!repoCodexLaunchId) {
+      const nudgeDelayMs = resumeDelayOverrideMs !== null ? resumeDelayOverrideMs : 100;
+      if (nudgeDelayMs > 0) await Bun.sleep(nudgeDelayMs);
+      const nudgeResult = await sendMessage(agent, message, { fromAgent: WATCHDOG_SENTINEL });
+      if (!nudgeResult.ok) {
+        await logAgent(agentDir, `[resume] nudge delivery failed: ${nudgeResult.stderr}`);
       }
-
-      if (watchdogPid !== undefined) {
-        const metaPath = join(agentDir, "meta.json");
-        const metaContent = await Bun.file(metaPath).json().catch(() => null);
-        if (metaContent) {
-          metaContent.watchdog_pid = watchdogPid;
-          await Bun.write(metaPath, JSON.stringify(metaContent, null, 2));
-        }
-      }
-    } catch { /* ignore */ }
-
+    }
+    await logAgent(agentDir, "[resume] Agent resumed, nudge sent");
     return { ok: true, exitCode: 0, stdout: `Use 'ib look ${agent.id}' to view output`, stderr: "" };
   } finally {
     // Clear the op marker on every return path (the body above has many early
@@ -2722,7 +2884,7 @@ export async function respawnSelf(agent: Agent): Promise<IbCommandResult> {
   // and respawn via newAgent, which rebuilds settings.local.json from
   // current `_all.md` + `repo-coordinator.md` sources.
   if (agent.meta.agentType === REPO_COORDINATOR_TYPE) {
-    const result = await resetCoordinator(agent);
+    const result = await resumeAgent(agent);
     await logAgent(agentDir, `[respawn-self] coordinator reset complete: ${result.ok ? "ok" : "failed: " + result.stderr}`);
     if (result.ok) {
       // Telegram ack so a user who triggered /respawn from their phone sees
@@ -6062,6 +6224,7 @@ async function resolveCoordinatorCodexBinary(runner: SpawnContext): Promise<stri
 
 async function stopUnverifiedRepoCodexPane(
   runner: SpawnContext, launch: RepoCodexPane | undefined, agentDir: string, launchId: string,
+  opts?: { confirmStopped?: boolean },
 ): Promise<boolean> {
   if (launch) {
     try {
@@ -6072,12 +6235,14 @@ async function stopUnverifiedRepoCodexPane(
       // lets its wrapper exit and stop its sandbox proxy.
       const startup = parseRepoCodexStartup(meta?.repo_codex_startup);
       if (startup?.launchId === launchId && startup.panePid === launch.panePid &&
-          Number.isSafeInteger(pid) && pid > 1 && isPidIdentityCurrentCtx.fn(pid, meta.claude_pid_epoch)) {
+          Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid &&
+          isPidIdentityCurrentCtx.fn(pid, meta.claude_pid_epoch)) {
         await terminateProcess({ pid, label: "codex", agentId: meta.id, tmuxSession: launch.session, reason: "unverified repo startup", pidEpoch: meta.claude_pid_epoch });
       }
       await runRepoCodexPaneCommand(runner.runner, launch, ["kill-pane", "-t", launch.pane], { allowDead: true });
     } catch {
       // A missing pane or a replaced binding can no longer be torn down here.
+      if (opts?.confirmStopped && (await probeTmuxSession(launch.session)).status !== "missing") return false;
     }
   }
   return mutateRepoCodexLaunchMeta(agentDir, (meta) => {
@@ -6107,25 +6272,185 @@ export function resetDispatcherDryRunSpawnRunner(): void {
   dispatcherDryRunSpawnCtx.reset();
 }
 
-/** Injectable watchdog spawn for testing — returns PID or undefined */
-type WatchdogSpawnFn = (id: string, repoPath: string, logPath: string) => { pid?: number } | null;
-let watchdogSpawnOverride: WatchdogSpawnFn | null = null;
+const WATCHDOG_READY_TIMEOUT_MS = 5_000;
+// Allow a cooperative owner to observe invalidation across one watchdog poll.
+const WATCHDOG_SHUTDOWN_TIMEOUT_MS = 6_000;
+const WATCHDOG_POLL_MS = 50;
+let watchdogOwnerProbeForTesting: {
+  read: typeof readLiveWatchdogOwner;
+  timeoutMs: number;
+} | undefined;
+
+/** Read-only seam for modeling publication and exit behind a mocked tmux job. */
+export function setWatchdogOwnerProbeForTesting(
+  read?: typeof readLiveWatchdogOwner,
+  timeoutMs = 250,
+): void {
+  watchdogOwnerProbeForTesting = read ? { read, timeoutMs } : undefined;
+}
+
+function watchdogError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+async function acquireWatchdogHandoff(agentDir: string): Promise<AsyncDisposable | null> {
+  // Keep the transient lock free for the old owner's final heartbeat write
+  // and the new owner's first one. This sibling lock survives a reset.
+  const lock = await acquireAgentLifecycleLock(`${agentDir}.watchdog-handoff`, 0);
+  return lock ? { [Symbol.asyncDispose]: () => lock.release() } : null;
+}
+
+function watchdogHandoffBusy(id: string): IbCommandResult {
+  return { ok: false, exitCode: 1, stdout: "", stderr: `Watchdog handoff for '${id}' is busy — try again` };
+}
+
+class WatchdogShutdownTimeout extends Error {}
+
+async function stopAgentWatchdog(agentDir: string): Promise<void> {
+  // Clear the desired generation first. A helper admitted by tmux but still
+  // starting will then fail its ownership check.
+  await setWatchdogLaunch(agentDir, null);
+  const readOwner = watchdogOwnerProbeForTesting?.read ?? readLiveWatchdogOwner;
+  const deadline = performance.now() + (watchdogOwnerProbeForTesting?.timeoutMs ?? WATCHDOG_SHUTDOWN_TIMEOUT_MS);
+  let owner = await readOwner(agentDir);
+  if (owner && owner.pid > 1 && owner.pid !== process.pid && owner.startedAt != null &&
+      processStartEpochSecondsCtx.fn(owner.pid) === owner.startedAt) {
+    killPidCtx.fn(owner.pid, "SIGTERM");
+  }
+  while (owner) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      throw new WatchdogShutdownTimeout(
+        `Previous watchdog for '${basename(agentDir)}' (pid ${owner.pid}) is still draining after the shutdown deadline`,
+      );
+    }
+    await Bun.sleep(Math.min(WATCHDOG_POLL_MS, remaining));
+    owner = await readOwner(agentDir);
+  }
+}
+
+async function startAgentWatchdog(
+  runner: SpawnContext, agent: { id: string; repoPath: string }, agentDir: string, mockedTmux: boolean,
+): Promise<void> {
+  const executable = resolveTrustedIbCommandArgs();
+  if (!executable) throw new Error("Could not resolve the trusted running ib command for the watchdog");
+  const launchId = crypto.randomUUID();
+  const build = getIbBuildIdentity();
+  const watchdogLog = join(agentDir, "watchdog.log");
+  await setWatchdogLaunch(agentDir, launchId);
+  await logAgent(agentDir, `[watchdog] spawning launch=${launchId} parent_pid=${process.pid} build=${build}`);
+  // The tmux server launches outside the invoking agent's sandbox.
+  await spawnHelperViaTmuxServer(
+    runner, agent.repoPath, [...executable, "watchdog", agent.id, "--launch-id", launchId], watchdogLog,
+  );
+
+  // A mock tmux runner acknowledges the job without running a child. Tests
+  // that exercise the handshake supply a read-only owner probe as well.
+  if (mockedTmux && !watchdogOwnerProbeForTesting) return;
+  const readOwner = watchdogOwnerProbeForTesting?.read ?? readLiveWatchdogOwner;
+  const deadline = performance.now() + (watchdogOwnerProbeForTesting?.timeoutMs ?? WATCHDOG_READY_TIMEOUT_MS);
+  while (true) {
+    const owner = await readOwner(agentDir);
+    if (owner?.ready && owner.launchId === launchId) {
+      await logAgent(agentDir, `[watchdog] ready launch=${launchId} pid=${owner.pid} build=${owner.build}`);
+      return;
+    }
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    await Bun.sleep(Math.min(WATCHDOG_POLL_MS, remaining));
+  }
+  throw new Error(`Watchdog for '${agent.id}' did not become ready for launch ${launchId}. See ${watchdogLog}`);
+}
+
+async function unwindWatchdogLaunch(
+  runner: SpawnContext, agentDir: string, tmuxSession: string, repoCodexLaunchId: string | undefined,
+  repoCodexPane: RepoCodexPane | undefined, error: unknown, brokeredAgent?: Agent,
+): Promise<string> {
+  const details = [`Watchdog startup failed: ${watchdogError(error)}`];
+  try {
+    await stopAgentWatchdog(agentDir);
+  } catch (stopError) {
+    details.push(watchdogError(stopError));
+  }
+  try {
+    if (repoCodexLaunchId) {
+      if (!await stopUnverifiedRepoCodexPane(runner, repoCodexPane, agentDir, repoCodexLaunchId, {
+        confirmStopped: true,
+      })) {
+        details.push("Could not stop the repo Codex launch");
+      }
+    } else {
+      details.push(...await stopAgentSessionAfterWatchdogFailure(runner, agentDir, tmuxSession, brokeredAgent));
+    }
+  } catch (stopError) {
+    details.push(watchdogError(stopError));
+  }
+  return details.join("\n");
+}
+
+async function stopAgentSessionAfterWatchdogFailure(
+  runner: SpawnContext, agentDir: string, tmuxSession: string, brokeredAgent?: Agent,
+): Promise<string[]> {
+  const details: string[] = [];
+  const meta = await Bun.file(join(agentDir, "meta.json")).json().catch(() => null);
+  const pid = Number(meta?.claude_pid);
+  const pidEpoch = meta?.claude_pid_epoch;
+  if (meta?.tmux_session === tmuxSession && Number.isSafeInteger(pid) && pid > 1 && pid !== process.pid &&
+      isPidAliveCtx.fn(pid)) {
+    if (typeof pidEpoch !== "number" || !isPidIdentityCurrentCtx.fn(pid, pidEpoch) ||
+        (brokeredAgent && !await brokeredResumeCliMatches(runner, brokeredAgent, agentDir, meta, pid))) {
+      details.push(`Could not verify CLI pid ${pid} for '${basename(agentDir)}'`);
+    } else {
+      const stopped = await terminateProcess({
+        pid, pidEpoch, label: "watchdog-startup", agentId: basename(agentDir), tmuxSession,
+      });
+      if (!stopped.killed) details.push(`Could not stop CLI pid ${pid} for '${basename(agentDir)}'`);
+    }
+  }
+
+  // Terminate the CLI before closing the pane. Its launcher observes the
+  // child exit and runs the EXIT trap that owns the detached egress proxy.
+  const proxyPidPath = join(agentDir, "sandbox-proxy.pid");
+  const proxyCleanupDeadline = performance.now() + 500;
+  while (await Bun.file(proxyPidPath).exists()) {
+    if (performance.now() >= proxyCleanupDeadline) {
+      details.push(`Sandbox proxy cleanup did not finish for '${basename(agentDir)}'`);
+      break;
+    }
+    await Bun.sleep(WATCHDOG_POLL_MS);
+  }
+  const failure = await stopExactTmuxSession(runner, tmuxSession);
+  if (failure) details.push(failure);
+  else await writeAgentState(agentDir, "stopped");
+  return details;
+}
+
+async function stopExactTmuxSession(runner: SpawnContext, tmuxSession: string): Promise<string | null> {
+  const stopped = await runner.run(["tmux", "kill-session", "-t", tmuxSessionTarget(tmuxSession)])
+    .catch(error => ({ exitCode: null, stderr: watchdogError(error) }));
+  if (stopped.exitCode === 0 || (await probeTmuxSession(tmuxSession)).status === "missing") return null;
+  return `Could not stop tmux session '${tmuxSession}': ${stopped.stderr || `exit ${stopped.exitCode}`}`;
+}
+
+async function finishTimedOutPause(
+  runner: SpawnContext, agentDir: string, tmuxSession: string, error: WatchdogShutdownTimeout,
+): Promise<IbCommandResult> {
+  const details = [error.message];
+  try {
+    details.push(...await stopAgentSessionAfterWatchdogFailure(runner, agentDir, tmuxSession));
+  } catch (stopError) {
+    details.push(watchdogError(stopError));
+  }
+  const stderr = details.join("\n");
+  await logAgent(agentDir, `[pause] ${stderr}`);
+  return { ok: false, exitCode: 1, stdout: "", stderr };
+}
 
 type SandboxPortAllocatorFn = () => number;
 type SandboxPortCheckFn = (port: number) => void;
 let sandboxPlatformOverride: NodeJS.Platform | null = null;
 let sandboxPortAllocatorOverride: SandboxPortAllocatorFn | null = null;
 let sandboxPortCheckOverride: SandboxPortCheckFn | null = null;
-
-/** Override watchdog spawn for testing */
-export function setWatchdogSpawnFn(fn: WatchdogSpawnFn): void {
-  watchdogSpawnOverride = fn;
-}
-
-/** Reset watchdog spawn to default */
-export function resetWatchdogSpawnFn(): void {
-  watchdogSpawnOverride = null;
-}
 
 /** Test seams for fail-hard sandbox platform and port preconditions. */
 export function setSandboxPlatformForTesting(platform: NodeJS.Platform): void {
@@ -7813,10 +8138,7 @@ async function spawnAgent(
     };
   }
 
-  // Build the initial meta.json. Subsequent writes (start.sh setting claude_pid,
-  // watchdog spawn setting watchdog_pid, generate-summary setting summary, the
-  // post-worktree refresh below) all read-modify-write so they merge cleanly
-  // with these fields.
+  // Subsequent meta.json writers merge their changes with these fields.
   const createdAt = new Date();
   const initialMetaJson: Record<string, unknown> = {
     id,
@@ -7913,7 +8235,20 @@ async function spawnAgent(
 
   // Reset keeps the live record and its children until the replacement has
   // passed model selection, the dispatcher checks, and sandbox compilation.
+  await mkdir(agentsDir, { recursive: true });
+  await using handoff = replacing ? null : await acquireWatchdogHandoff(agentDir);
+  if (!replacing && !handoff) return watchdogHandoffBusy(id);
+
   if (replacing) {
+    const replacingDir = runtimeNames.agentDir(replacing.repoPath, replacing.id);
+    try {
+      await stopAgentWatchdog(replacingDir);
+    } catch (error) {
+      if (error instanceof WatchdogShutdownTimeout) {
+        return await finishTimedOutPause(newAgentSpawnCtx, replacingDir, replacing.meta.tmux_session, error);
+      }
+      return { ok: false, exitCode: 1, stdout: "", stderr: watchdogError(error) };
+    }
     const result = await nukeAgent(replacing);
     if (!result.ok) return { ...result, stderr: `Reset failed during teardown: ${result.stderr || result.stdout}` };
     if (result.stderr) cleanupWarnings.push(result.stderr);
@@ -7943,6 +8278,7 @@ async function spawnAgent(
   await mkdir(archiveDir, { recursive: true });
   await mkdir(agentDir, { recursive: true });
   await timed("new-agent", "meta-write", () => writeMetaJsonAtomic(agentDir, initialMetaJson));
+  await logSpawn(agentDir, spawnerAgentDir, id, `spawn starting: parent_pid=${process.pid} build=${getIbBuildIdentity()}`);
 
   // 11. Create git worktree if requested
   // Note: coordinator branch format retained for backward compatibility with
@@ -8443,8 +8779,8 @@ async function spawnAgent(
   // 13. meta.json was written early (before mkdir worktree) so the dashboard
   // does not flag the in-progress agent dir as orphaned during a slow
   // git worktree add. See the "Compute fields needed for the early meta.json
-  // write" block above. Subsequent writers (start.sh → claude_pid, watchdog
-  // spawn → watchdog_pid, generate-summary → summary, hook-status → state)
+  // write" block above. Subsequent writers (start.sh → claude_pid,
+  // generate-summary → summary, hook-status → state)
   // do read-modify-write so they merge cleanly with the early fields.
 
   // Log agent creation
@@ -8802,6 +9138,17 @@ ${qStartExitScript}
     return { ok: false, exitCode: 1, stdout: "", stderr: `Error: could not start tmux server${suffix}` };
   }
 
+  try {
+    // Ownership survives agent-directory removal, including reuse of an id.
+    await stopAgentWatchdog(agentDir);
+  } catch (error) {
+    reservation.committed = true;
+    await writeAgentState(agentDir, "stopped");
+    const stderr = watchdogError(error);
+    await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: ${stderr}`);
+    return { ok: false, exitCode: 1, stdout: "", stderr };
+  }
+
   // Start tmux session — use saved layout width so it matches the dashboard pane.
   // Coordinators (system + per-repo) span middle+right and use mainWidth; regular
   // agents use the middle-pane width. The helper picks the right one.
@@ -8853,8 +9200,11 @@ ${qStartExitScript}
   // shellQuote's single-quote wrapping is safe inside tmux's double quotes.
   const paneDiedHook = `run-shell "echo '[tmux pane-died] session=#{session_name} pane_dead_status=#{pane_dead_status} pane_dead_signal=#{pane_dead_signal}' >> ${shellQuote(join(agentDir, "agent.log"))}"`;
 
+  const repoCodexPane = repoCodexLaunchId
+    ? parseRepoCodexPane(tmuxResult.stdout, tmuxSession, repoCodexLaunchId)
+    : undefined;
   if (repoCodexLaunchId) {
-    const launch = parseRepoCodexPane(tmuxResult.stdout, tmuxSession, repoCodexLaunchId);
+    const launch = repoCodexPane;
     try {
       if (!launch) throw new Error("Could not identify the repo Codex coordinator pane");
       await configureRepoCodexPane(newAgentSpawnCtx.runner, launch, agentDir, paneDiedHook);
@@ -8887,6 +9237,17 @@ ${qStartExitScript}
     }
   }
   reservation.committed = true;
+  try {
+    await timed("new-agent", "watchdog-spawn", () =>
+      startAgentWatchdog(newAgentSpawnCtx, { id, repoPath: rootRepoPath }, agentDir, newAgentDelayOverrideMs !== null),
+    );
+  } catch (error) {
+    const stderr = await unwindWatchdogLaunch(
+      newAgentSpawnCtx, agentDir, tmuxSession, repoCodexLaunchId, repoCodexPane, error,
+    );
+    await logSpawn(agentDir, spawnerAgentDir, id, `spawn FAILED: ${stderr}`);
+    return { ok: false, exitCode: 1, stdout: "", stderr };
+  }
   await logSpawn(agentDir, spawnerAgentDir, id, `spawn OK: agent ${id} running (tmux=${tmuxSession} workPath=${workPath})`);
 
   // 19. Output agent ID
@@ -8895,41 +9256,6 @@ ${qStartExitScript}
   // 20. Auto-accept workspace trust — in background
   // Run async without awaiting — fire and forget
   if (!repoCodexLaunchId) autoAcceptWorkspaceTrustForNewAgent(tmuxSession).catch(() => {});
-
-  // 21. Auto-spawn per-agent watchdog
-  await timed("new-agent", "watchdog-spawn", async () => {
-    try {
-      const watchdogLog = join(agentDir, "watchdog.log");
-      let watchdogPid: number | undefined;
-
-      if (watchdogSpawnOverride) {
-        const result = watchdogSpawnOverride(id, rootRepoPath, watchdogLog);
-        watchdogPid = result?.pid;
-      } else {
-        // tmux, not the invoking (possibly sandboxed) manager, owns this
-        // process so the watchdog starts unsandboxed with the authority its
-        // cross-agent lifecycle duties require (SPEC-SANDBOX §4C.2).
-        await spawnHelperViaTmuxServer(
-          newAgentSpawnCtx,
-          rootRepoPath,
-          ["ib", "watchdog", id],
-          watchdogLog,
-        );
-      }
-
-      if (watchdogPid !== undefined) {
-        const metaPath = join(agentDir, "meta.json");
-        const metaContent = await Bun.file(metaPath).json().catch(() => null);
-        if (metaContent) {
-          metaContent.watchdog_pid = watchdogPid;
-          await Bun.write(metaPath, JSON.stringify(metaContent, null, 2));
-        }
-        await logSpawn(agentDir, spawnerAgentDir, id, `watchdog spawned pid=${watchdogPid}`);
-      }
-    } catch (err) {
-      await logSpawn(agentDir, spawnerAgentDir, id, `watchdog spawn failed: ${(err as Error)?.message ?? String(err)}`);
-    }
-  });
 
   // 22. Generate prompt summary in background (fire-and-forget)
   generatePromptSummary(agentDir, rootRepoPath).catch(() => {});
@@ -9291,9 +9617,8 @@ export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promi
  *
  * Sequence (mirrors cmd_pause in ib bash):
  * 1. Verify agent directory exists
- * 2. Kill Claude process (killAgentProcess)
- * 3. Kill tmux session
- * 4. Log 'Agent paused' to agent.log
+ * 2. Kill the CLI process and confirm tmux session teardown
+ * 3. Persist stopped state, then invalidate and stop the watchdog
  * Does NOT archive, remove worktree, or delete directory.
  */
 export async function pauseAgent(agent: Agent): Promise<IbCommandResult> {
@@ -9311,46 +9636,49 @@ export async function pauseAgent(agent: Agent): Promise<IbCommandResult> {
     return { ok: false, exitCode: 1, stdout: "", stderr: `Agent '${agent.id}' is already stopped` };
   }
 
-  // Kill Claude process
-  await logAgent(agentDir, `Pausing agent (state=${agent.state}, pid=${agent.meta.claude_pid ?? "none"}, tmux=${tmuxSession ?? "none"})`);
-  const killed = await killAgentProcess(
-    tmuxSession,
-    { claude_pid: agent.meta.claude_pid },
-    { agentId: agent.id, repoName: agent.repoName },
-  );
-  if (killed) {
-    await logAgent(agentDir, "Terminated Claude process");
-  } else {
-    await logAgent(agentDir, "Claude process not running");
-  }
+  await using handoff = await acquireWatchdogHandoff(agentDir);
+  if (!handoff) return watchdogHandoffBusy(agent.id);
 
-  // Kill tmux session
-  if (tmuxSession) {
-    const proc = killPauseSpawnCtx.runner(
-      ["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)],
-      { stdout: "pipe", stderr: "pipe" }
+  const delivery = await acquireOutboxLock(agentOutboxDir(agent), { create: true, steal: true });
+  if (!delivery) {
+    return { ok: false, exitCode: 1, stdout: "", stderr: `Message delivery for '${agent.id}' is busy — try again` };
+  }
+  try {
+    await logAgent(agentDir, `Pausing agent (state=${agent.state}, pid=${agent.meta.claude_pid ?? "none"}, tmux=${tmuxSession ?? "none"})`);
+    const killed = await killAgentProcess(
+      tmuxSession,
+      { claude_pid: agent.meta.claude_pid },
+      { agentId: agent.id, repoName: agent.repoName },
     );
-    await new Response(proc.stderr).text(); // drain
-    const hasSession = (await proc.exited) === 0;
-    if (hasSession) {
-      const killProc = killPauseSpawnCtx.runner(
-        ["tmux", "kill-session", "-t", tmuxSessionTarget(tmuxSession)],
-        { stdout: "pipe", stderr: "pipe" }
-      );
-      await new Response(killProc.stderr).text(); // drain
-      await killProc.exited;
-      await logAgent(agentDir, "Killed tmux session");
-    } else {
-      await logAgent(agentDir, "Tmux session already gone");
-    }
-  } else {
-    await logAgent(agentDir, "No tmux session configured");
-  }
+    await logAgent(agentDir, killed ? "Terminated Claude process" : "Claude process not running");
 
-  // Persist stopped state so resume's `state === "stopped"` guard is satisfied
-  // and the fast-path in detectAgentStates() doesn't keep reporting the
-  // pre-pause state (e.g. "complete") forever.
-  await writeAgentState(agentDir, "stopped");
+    // Keep the existing watchdog if tmux teardown fails and the pane survives.
+    if (tmuxSession) {
+      const failure = await stopExactTmuxSession(killPauseSpawnCtx, tmuxSession);
+      if (failure) {
+        await logAgent(agentDir, `[pause] ${failure}`);
+        return { ok: false, exitCode: 1, stdout: "", stderr: failure };
+      }
+      await logAgent(agentDir, "Killed tmux session or confirmed it was gone");
+    } else {
+      await logAgent(agentDir, "No tmux session configured");
+    }
+
+    // An in-flight delivery writes running after submitting Enter. Finish it
+    // before teardown and prevent a new delivery from racing the stopped write.
+    await writeAgentState(agentDir, "stopped");
+  } finally {
+    // The watchdog may be waiting to acquire this lock. Release it before
+    // waiting for the watchdog to shut down.
+    await releaseOutboxLock(delivery);
+  }
+  try {
+    await stopAgentWatchdog(agentDir);
+  } catch (error) {
+    const stderr = watchdogError(error);
+    await logAgent(agentDir, `[pause] ${stderr}`);
+    return { ok: false, exitCode: 1, stdout: "", stderr };
+  }
 
   // Log the pause
   await logAgent(agentDir, "Agent paused");

@@ -19,7 +19,7 @@ import { resetUserConfigPath, setUserConfigPath } from "../config";
 import { yieldToEventLoop } from "../cooperative";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { parseStateForCli } from "../parse-state";
-import { processGroupHelperReady, startProcessGroupHelper, useProcessGroupAssertions } from "../test-process-group";
+import { processGroupHelperReady, useProcessGroupAssertions } from "../test-process-group";
 import { makeAgent, waitFor } from "../test-utils";
 import { expandTabs, tmuxCaptureCommand } from "../tmux-poller";
 import type { SpawnFn, SpawnResult } from "../types";
@@ -87,9 +87,6 @@ function tmuxStandIn(standIn: (cmd: string[]) => string[]) {
 
 /** A tmux stand-in that prints `capture` and exits 0. */
 const prints = (capture: string) => tmuxStandIn(() => ["printf", "%s", capture]);
-
-/** A stand-in that starts a helper which outlives it (its pid written to `pidFile`), then runs `then`. */
-const helperTmux = (pidFile: string, then: string) => ["sh", "-c", startProcessGroupHelper(pidFile) + "\nexec " + then];
 
 /** A capture deadline only the test fires, through the bounds' seam (agent-reads.test.ts has the same). */
 function testDeadline() {
@@ -249,7 +246,8 @@ const refusal = (reason: string) => ({ op: "error", reason });
 interface SnapshotReplyJson { op: string; name: string; state: string; reason: string; text: string }
 
 describe("agent-snapshot on the host", () => {
-  const expectGroupsStopped = useProcessGroupAssertions();
+  const { startHelper, expectGroupsStopped } = useProcessGroupAssertions();
+  const helperTmux = (pidFile: string, then: string) => ["sh", "-c", startHelper(pidFile) + "\nexec " + then];
 
   test("a fresh capture through tmux's own command, in its own group; the four files the local code writes; the reply", async () => {
     const capture = "Claude Code v2\n\tindented by a tab\n⏺ Done.\n\nWAITING\n\n> \n";
@@ -291,7 +289,7 @@ describe("agent-snapshot on the host", () => {
     } finally { await side.close(); }
   });
 
-  test("the snapshot's deadline, fired once the capture runs: its whole group is killed and gone, the snapshot refused, nothing written", async () => {
+  test("the snapshot deadline signals the capture group and refuses the snapshot without writing it", async () => {
     const pidFile = join(root, "capture-deadline.pid");
     const tmux = tmuxStandIn(() => helperTmux(pidFile, "sleep 60"));
     const deadline = testDeadline();
@@ -303,7 +301,7 @@ describe("agent-snapshot on the host", () => {
       expect(deadline.armed()).toBe(1);
       deadline.fire();
       expect(await reply).toEqual(refusal("Agent snapshot took longer than 10 s"));
-      // Killed and reaped before the refusal went out, and its helper is gone with it.
+      // The capture leader is reaped before the refusal goes out.
       expect(tmux.procs[0]!.signalCode).toBe("SIGKILL");
       await expectGroupsStopped(pidFile, tmux.procs);
       expect(await everyFile()).toEqual([]);
@@ -355,7 +353,7 @@ describe("agent-snapshot on the host", () => {
     }
   });
 
-  test("a requester that disconnects mid-capture: the group is killed and gone, nothing is written and nothing is sent", async () => {
+  test("a requester that disconnects mid-capture stops the capture group without writing or sending a snapshot", async () => {
     const pidFile = join(root, "capture-disconnect.pid");
     const tmux = tmuxStandIn(() => helperTmux(pidFile, "sleep 60"));
     // A deadline far past the test's: only the disconnect stops this capture.

@@ -122,18 +122,28 @@ esac
     // signals itself after recording the final exit, so the fake watch never
     // needs permission to signal an ancestor.
     const shellEnv = join(root, "bounce-fixture-shell");
-    await writeFile(shellEnv, `sleep() {
+    await writeFile(shellEnv, `fixture_sleeps=0
+sleep() {
   local fixture_launches
   case "$0" in
     */bounce.sh)
+      fixture_sleeps=$((fixture_sleeps + 1))
       if read -r fixture_launches < launches && [ "$fixture_launches" -ge "$IB_BOUNCE_FIXTURE_MAX_LAUNCHES" ]; then
         if [ -z "$IB_BOUNCE_FIXTURE_SKIP_TERM" ]; then kill -TERM "$$"; fi
         echo "bounce fixture exceeded its launch limit" >&2
         exit 125
       fi
+      if [ "$fixture_sleeps" -gt 100 ]; then
+        echo "bounce fixture exceeded its countdown limit" >&2
+        exit 125
+      fi
       ;;
     *) command sleep "$@" ;;
   esac
+}
+tee() {
+  printf '%s\\n' "$@" >> tee-args
+  command tee "$@"
 }
 `);
     for (const file of [join(checkout, "build.sh"), join(checkout, "ib")]) await chmod(file, 0o755);
@@ -203,11 +213,8 @@ esac
   // make ib watch's next stderr write fail: an uncaught EPIPE that the crash
   // handler turns into a [crash] in the middle of a quit. Two things keep tee
   // alive: bash starts the process substitution with SIGINT ignored (job
-  // control is off in a script), and `tee -i`. Measured on macOS bash 3.2: a
-  // plain `tee -a` passes this test too, so it guards the property (say,
-  // against moving tee into a pipeline, where SIGINT is not ignored), not the
-  // flag alone.
-  test("a Ctrl-C during ib watch's shutdown does not kill tee: later stderr still reaches the terminal and the file", async () => {
+  // control is off in a script), and `tee -i` explicitly ignores SIGINT.
+  test("tee ignores SIGINT and copies stderr during ib watch's shutdown", async () => {
     await writeFile(join(checkout, "ib"), `#!/bin/bash
 dir="$(dirname "$0")"
 case "$1" in
@@ -251,6 +258,11 @@ esac
       expect(result.signalCode, result.stderr).toBe("SIGTERM");
       expect(result.stderr).toContain("late stderr line, written after the Ctrl-C\n");
       expect(readFileSync(join(home, ".itsybitsy", "watch-stderr.log"), "utf8")).toContain("late stderr line, written after the Ctrl-C\n");
+      // Seatbelt can report success for the group SIGINT while blocking
+      // descendant delivery. Require the explicit ignore flag on every tee.
+      const teeArgs = readFileSync(join(checkout, "tee-args"), "utf8").trimEnd().split("\n");
+      expect(teeArgs).toEqual(["-i", "-a", join(home, ".itsybitsy", "watch-stderr.log"),
+        "-i", "-a", join(home, ".itsybitsy", "watch-stderr.log")]);
       // The first launch exited normally, not by SIGPIPE.
       const [firstExit] = readFileSync(join(home, ".itsybitsy", "watch.log"), "utf8").split("\n");
       expect(firstExit).toMatch(/\[bounce\.sh\] ib watch exited with status 0$/);

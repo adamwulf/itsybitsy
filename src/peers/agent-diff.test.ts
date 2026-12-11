@@ -15,7 +15,7 @@ import { join } from "node:path";
 import type { Agent } from "../agents";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { agentDir, agentWorktree } from "../runtime-names";
-import { processGroupHelperReady, startProcessGroupHelper, useProcessGroupAssertions } from "../test-process-group";
+import { processGroupHelperReady, useProcessGroupAssertions } from "../test-process-group";
 import { makeAgent, waitFor } from "../test-utils";
 import type { SpawnFn, SpawnResult } from "../types";
 import { readAgentProbe, type DeadlineTimer } from "./agent-reads";
@@ -429,8 +429,8 @@ describe("the manager base (O) over real git repos", () => {
 
   // --- The host's bounds: a stand-in for one git command, its own process group, and the deadline seam.
 
-  const helperGit = (pidFile: string) => ["sh", "-c", startProcessGroupHelper(pidFile) + "\nexec sleep 60"];
-  const expectGroupsStopped = useProcessGroupAssertions();
+  const { startHelper, expectGroupsStopped } = useProcessGroupAssertions();
+  const helperGit = (pidFile: string) => ["sh", "-c", startHelper(pidFile) + "\nexec sleep 60"];
 
   /** The git subcommand of a capture command: `git -C <tree> [-c k=v]… <sub> …`. */
   const subcommand = (cmd: string[]) => {
@@ -484,7 +484,7 @@ describe("the manager base (O) over real git repos", () => {
     ["manager", "rev-parse", ["rev-parse"]],
     ["manager", "diff", ["rev-parse", "diff"]],
     ["manager", "patch", ["rev-parse", "diff", "merge-base", "patch"]],
-  ] as const)("the %s base past the host deadline in its %s: that git and its helper are killed and gone, nothing more runs, and the capture is refused", async (base, sub, ran) => {
+  ] as const)("the %s base past the host deadline in its %s: its group is signaled, git is reaped, and the capture is refused", async (base, sub, ran) => {
     const pidFile = join(root, `${base}-${sub}.pid`);
     const { spawn, spawned, procs } = standIn(sub, helperGit(pidFile));
     const deadline = testDeadline();
@@ -495,7 +495,7 @@ describe("the manager base (O) over real git repos", () => {
       await waitFor(async () => procs.length === 1 && await processGroupHelperReady(pidFile), { message: "the stand-in git and its helper" });
       deadline.fire();
       expect(decode(await reply)).toEqual({ op: "error", reason: "Agent diff took longer than 0.3 s" });
-      // Reaped before the reply went out, and its helper gone.
+      // The leader is reaped before the reply goes out.
       expect(procs[0]!.signalCode).toBe("SIGKILL");
       await expectGroupsStopped(pidFile, procs);
       expect(spawned).toEqual([...ran]);
@@ -532,7 +532,7 @@ describe("the manager base (O) over real git repos", () => {
     expect(PEER_AGENT_DIFF_DEADLINE_MS).toBeLessThan(IDLE_TIMEOUT_MS);
   });
 
-  test.each(["main", "manager"] as const)("a %s capture whose requester disconnects mid-git: git and its helper are stopped and gone, nothing more runs, and nothing is sent", async base => {
+  test.each(["main", "manager"] as const)("a %s capture whose requester disconnects mid-git: its group is signaled, git is reaped, and nothing is sent", async base => {
     const pidFile = join(root, `${base}-disconnect.pid`);
     const { spawn, spawned, procs } = standIn("patch", helperGit(pidFile));
     const captures: Promise<AgentDiff>[] = [];
@@ -548,7 +548,7 @@ describe("the manager base (O) over real git repos", () => {
       await stream.finish();
       await waitFor(async () => procs.length === 1 && await processGroupHelperReady(pidFile), { message: "the stand-in git and its helper" });
       side.a.close(PEER_CLOSE.done, "requester gone");
-      // The capture gives up only once git and its helper are gone.
+      // The capture waits for git to exit before giving up.
       await expect(captures[0]!).rejects.toThrow("Peer connection closed");
       expect(procs[0]!.signalCode).toBe("SIGKILL");
       await expectGroupsStopped(pidFile, procs);

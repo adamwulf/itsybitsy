@@ -1,19 +1,9 @@
 import { afterEach, beforeEach, expect, spyOn } from "bun:test";
+import { writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { waitFor } from "./test-utils";
 import type { SpawnResult } from "./types";
 import { shellQuote } from "./validation";
-
-/** Start a helper that survives its parent and records its PID. Removing the
- * private PID file releases it if the kernel blocks the test's group signal. */
-export function startProcessGroupHelper(pidFile: string): string {
-  const file = shellQuote(pidFile);
-  return [
-    `: >> ${file}`,
-    `(i=0; while [ -e ${file} ] && [ "$i" -lt 1200 ]; do i=$((i + 1)); sleep 0.05; done) &`,
-    `echo $! >> ${file}`,
-  ].join("\n");
-}
 
 export async function processGroupHelperReady(pidFile: string): Promise<boolean> {
   const file = Bun.file(pidFile);
@@ -57,6 +47,7 @@ async function probeDescendantSignals(): Promise<boolean> {
 }
 
 export function useProcessGroupAssertions() {
+  const holds = new Set<string>();
   let calls: () => unknown[][];
   let restore: () => void;
   beforeEach(() => {
@@ -64,15 +55,35 @@ export function useProcessGroupAssertions() {
     calls = () => kill.mock.calls;
     restore = () => kill.mockRestore();
   });
-  afterEach(() => restore());
+  afterEach(async () => {
+    restore();
+    for (const hold of holds) await rm(hold, { force: true });
+    holds.clear();
+  });
 
-  return async function expectProcessGroupsStopped(pidFile: string, procs: readonly Pick<SpawnResult, "pid">[]): Promise<void> {
+  /** Start a helper that survives the leader until the group signal or fixture cleanup. */
+  function startHelper(pidFile: string): string {
+    const hold = pidFile + ".hold";
+    writeFileSync(hold, "");
+    holds.add(hold);
+    return [
+      `(i=0; while [ -e ${shellQuote(hold)} ] && [ "$i" -lt 1200 ]; do i=$((i + 1)); sleep 0.05; done) &`,
+      `echo $! >> ${shellQuote(pidFile)}`,
+    ].join("\n");
+  }
+
+  async function expectGroupsStopped(pidFiles: string | readonly string[], procs: readonly Pick<SpawnResult, "pid">[]): Promise<void> {
     expect(procs.length).toBeGreaterThan(0);
-    for (const { pid } of procs) {
+    const leaders = procs.map(({ pid }) => {
       if (pid === undefined || pid < 1) throw new Error("Missing process group leader PID");
-      expect(calls()).toContainEqual([-pid, "SIGKILL"]);
-    }
-    const pids = (await Bun.file(pidFile).text()).trim().split("\n").map(Number);
+      return -pid;
+    });
+    const targets = calls().filter(([pid, signal]) => typeof pid === "number" && pid < 0 && signal === "SIGKILL");
+    expect(new Set(targets.map(([pid]) => pid))).toEqual(new Set(leaders));
+
+    const files = typeof pidFiles === "string" ? [pidFiles] : pidFiles;
+    const pids: number[] = [];
+    for (const file of files) pids.push(...(await Bun.file(file).text()).trim().split("\n").map(Number));
     expect(pids.every(pid => Number.isSafeInteger(pid) && pid > 0)).toBe(true);
     if (pids.every(pid => !processExists(pid))) return;
 
@@ -83,7 +94,9 @@ export function useProcessGroupAssertions() {
       expect(pids.filter(processExists)).toEqual([]);
       return;
     }
-    await rm(pidFile);
+    for (const file of files) await rm(file + ".hold", { force: true });
     await waitFor(() => pids.every(pid => !processExists(pid)), { message: "fixture helpers to exit" });
-  };
+  }
+
+  return { startHelper, expectGroupsStopped };
 }

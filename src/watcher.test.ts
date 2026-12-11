@@ -145,11 +145,11 @@ describe("AgentWatcher", () => {
   });
 
   afterEach(async () => {
-    await rm(tempDir, { recursive: true, force: true });
     agentsCtx.reset();
     coordinatorSpawnCtx.reset();
     tmuxPollerSpawnCtx.reset();
     resetUserHome();
+    await rm(tempDir, { recursive: true, force: true });
   });
 
   describe("start/stop lifecycle", () => {

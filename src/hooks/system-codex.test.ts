@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,8 +6,10 @@ import { writeCachedChatId } from "../channels/chat-id-cache";
 import { fetchCtx } from "../channels/telegram-client";
 import { coordinatorSpawnCtx, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, resetCoordinatorHome, setCoordinatorHome, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
 import { resetUserHome, setUserHome } from "../home";
+import * as systemCaller from "../peers/remote-start-caller";
 import { isSystemCodexLaunchCaller, systemCodexNonceCtx, systemCodexProcessTableCtx } from "../peers/remote-start-caller";
 import { runIsolatedCli } from "../test-cli-runner";
+import { runCodexDispatcher } from "./codex-dispatcher";
 import { hookSystemCodexEvent } from "./system-codex";
 
 describe("system Codex hooks", () => {
@@ -211,8 +213,25 @@ describe("system Codex hooks", () => {
     expect(await run("pre-model-request", { hook_event_name: "PostModelRequest" })).toEqual({});
     expect(requests).toEqual([]);
 
-    for (let request = 0; request < 2; request++) {
-      expect(await run("pre-model-request", modelRequest)).toEqual({});
+    expect(await run("pre-model-request", modelRequest)).toEqual({});
+    // Exercise the dispatcher's real handler selection and stdin/stdout with
+    // the same verified launch represented in this process's fixture.
+    const verify = isSystemCodexLaunchCaller;
+    const caller = spyOn(systemCaller, "isSystemCodexLaunchCaller").mockImplementation(bound =>
+      verify(bound, 300, ancestors(201)));
+    const cwd = spyOn(process, "cwd").mockReturnValue(home);
+    const stdin = spyOn(Bun.stdin, "stream").mockImplementation(() =>
+      new Response(JSON.stringify({ cwd: home, session_id: session, ...modelRequest })).body!);
+    const stdout = spyOn(process.stdout, "write").mockReturnValue(true);
+    try {
+      expect((await runCodexDispatcher("pre-model-request", "@system")).exitCode).toBe(0);
+      expect(stdout).toHaveBeenCalledWith("{}");
+      expect(caller).toHaveBeenCalled();
+    } finally {
+      stdout.mockRestore();
+      stdin.mockRestore();
+      cwd.mockRestore();
+      caller.mockRestore();
     }
     const typing = { method: "sendChatAction", action: { chat_id: "12345", action: "typing" } };
     expect(requests).toEqual([typing, typing]);
@@ -233,4 +252,21 @@ describe("system Codex hooks", () => {
       permissionDecisionReason: expect.stringContaining("Cannot verify"),
     });
   }, 30_000);
+
+  test("CLI dispatches the model request hook without typing for unverified and ordinary callers", async () => {
+    await rm(join(home, "coordinator-codex-launch.json"));
+    await Bun.write(join(home, "config.json"), JSON.stringify({
+      channels: { telegram: { bot_token: "TESTTOKEN" } },
+    }));
+    await writeCachedChatId("12345");
+    const stdin = JSON.stringify({ cwd: home, session_id: session, hook_event_name: "PreModelRequest" });
+    for (const agentId of ["@system", "worker"]) {
+      const result = await runIsolatedCli(["hooks", "codex-pre-model-request", agentId], {
+        cwd: home, home: user, stdin,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({});
+      expect(result.stderr).toBe("");
+    }
+  });
 });

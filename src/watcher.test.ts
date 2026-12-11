@@ -7,6 +7,7 @@ import { makeAgent as _makeAgent, makeFlatAgent, waitFor } from "./test-utils";
 import type { RepoEntry } from "./registry";
 import { autopromptConfigResolverCtx } from "./autoprompt-core";
 import { coordinatorAutopromptSendCtx, coordinatorOutboxDrainCtx } from "./coordinator";
+import { setUserHome, resetUserHome } from "./home";
 
 beforeEach(() => {
   autopromptConfigResolverCtx.set(async () => null);
@@ -109,6 +110,8 @@ describe("AgentWatcher", () => {
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), "itsybitsy-watcher-test-"));
+    // Coordinator polling reads the launch record before consulting tmux.
+    setUserHome(tempDir);
     agentsDir = join(tempDir, ".itsybitsy", "agents");
     await mkdir(agentsDir, { recursive: true });
     resetMocks();
@@ -142,10 +145,11 @@ describe("AgentWatcher", () => {
   });
 
   afterEach(async () => {
-    await rm(tempDir, { recursive: true, force: true });
     agentsCtx.reset();
     coordinatorSpawnCtx.reset();
     tmuxPollerSpawnCtx.reset();
+    resetUserHome();
+    await rm(tempDir, { recursive: true, force: true });
   });
 
   describe("start/stop lifecycle", () => {
@@ -1442,13 +1446,13 @@ describe("AgentWatcher", () => {
         { onUpdate: () => {} }
       );
 
-      await watcher.start(); // first refresh — should call display-message
-      await watcher.refresh(); // second refresh — should reuse cached value
-      watcher.stop();
-
-      expect(displayMessageCalls).toBe(1);
-
-      tmuxPollerSpawnCtx.reset();
+      try {
+        await watcher.start(); // first refresh — should call display-message
+        await watcher.refresh(); // second refresh — should reuse cached value
+        expect(displayMessageCalls).toBe(1);
+      } finally {
+        watcher.stop();
+      }
     });
 
     test("cache is invalidated when coordinator state becomes 'stopped'", async () => {
@@ -1494,23 +1498,22 @@ describe("AgentWatcher", () => {
         { onUpdate: () => {} }
       );
 
-      await watcher.start();
-      expect(displayMessageCalls).toBe(1);
+      try {
+        await watcher.start();
+        expect(displayMessageCalls).toBe(1);
 
-      // Phase 2: session reported stopped — capture-pane fails → null →
-      // "stopped" → cache invalidates
-      captureExit = 1;
-      await watcher.refresh();
-      // display-message NOT called when stopped
-      expect(displayMessageCalls).toBe(1);
+        // A failed capture marks the session stopped and clears the cache.
+        captureExit = 1;
+        await watcher.refresh();
+        expect(displayMessageCalls).toBe(1);
 
-      // Phase 3: session alive again — display-message called again because cache cleared
-      captureExit = 0;
-      await watcher.refresh();
-      expect(displayMessageCalls).toBe(2);
-
-      watcher.stop();
-      tmuxPollerSpawnCtx.reset();
+        // A live session after that transition needs a fresh creation time.
+        captureExit = 0;
+        await watcher.refresh();
+        expect(displayMessageCalls).toBe(2);
+      } finally {
+        watcher.stop();
+      }
     });
   });
 });

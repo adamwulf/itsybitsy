@@ -100,7 +100,7 @@ describe("bounce.sh loop", () => {
     await writeFile(join(checkout, "build.sh"), "#!/bin/bash\nexit 0\n");
     // The stand-in ib: `pull` succeeds; each `watch` launch is numbered,
     // records its parent's PID, writes to stderr and ends as below.
-    // The third asks bounce.sh itself to stop, ending the loop.
+    // The third exits normally before the fixture stops the loop.
     await writeFile(join(checkout, "ib"), `#!/bin/bash
 dir="$(dirname "$0")"
 case "$1" in
@@ -113,29 +113,37 @@ case "$1" in
     case "$n" in
       1) kill -KILL $$ ;;
       2) exit 3 ;;
-      *)
-        if [ -z "$IB_BOUNCE_FIXTURE_SKIP_TERM" ]; then kill -TERM "$PPID"; fi
-        exit 0
-        ;;
+      *) exit 0 ;;
     esac
     ;;
 esac
 `);
-    // Replace the countdown delay with a bounded shell function. It can stop
-    // the fixture itself if the sandbox refuses the intended shutdown signal.
+    // Replace the countdown delay with a bounded shell function. The wrapper
+    // signals itself after recording the final exit, so the fake watch never
+    // needs permission to signal an ancestor.
     const shellEnv = join(root, "bounce-fixture-shell");
     await writeFile(shellEnv, `fixture_sleeps=0
 sleep() {
+  local fixture_launches
   case "$0" in
     */bounce.sh)
       fixture_sleeps=$((fixture_sleeps + 1))
-      if [ "$fixture_sleeps" -gt "$((5 * (IB_BOUNCE_FIXTURE_MAX_LAUNCHES - 1)))" ]; then
+      if read -r fixture_launches < launches && [ "$fixture_launches" -ge "$IB_BOUNCE_FIXTURE_MAX_LAUNCHES" ]; then
+        if [ -z "$IB_BOUNCE_FIXTURE_SKIP_TERM" ]; then kill -TERM "$$"; fi
         echo "bounce fixture exceeded its launch limit" >&2
+        exit 125
+      fi
+      if [ "$fixture_sleeps" -gt 100 ]; then
+        echo "bounce fixture exceeded its countdown limit" >&2
         exit 125
       fi
       ;;
     *) command sleep "$@" ;;
   esac
+}
+tee() {
+  printf '%s\\n' "$@" >> tee-args
+  command tee "$@"
 }
 `);
     for (const file of [join(checkout, "build.sh"), join(checkout, "ib")]) await chmod(file, 0o755);
@@ -171,6 +179,7 @@ sleep() {
     expect(watchLog.trimEnd().split("\n")).toEqual([
       expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[bounce\.sh\] ib watch exited with status 137 \(signal 9, SIGKILL\)$/),
       expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[bounce\.sh\] ib watch exited with status 3$/),
+      expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z \[bounce\.sh\] ib watch exited with status 0$/),
     ]);
 
     // stderr still reaches the terminal, and a copy lands in watch-stderr.log
@@ -189,7 +198,7 @@ sleep() {
     expect(statSync(`${stderrLog}.1`).size).toBe(STDERR_LOG_MAX_BYTES + 1);
   }, TEST_TIMEOUT_MS);
 
-  test("the fixture stops relaunching if the final watch does not signal its parent", async () => {
+  test("the fixture stops relaunching if its shutdown signal is disabled", async () => {
     const result = await run(["/bin/bash", join(checkout, "bounce.sh")], {
       ...env, IB_BOUNCE_FIXTURE_SKIP_TERM: "1",
     }, root);
@@ -204,11 +213,8 @@ sleep() {
   // make ib watch's next stderr write fail: an uncaught EPIPE that the crash
   // handler turns into a [crash] in the middle of a quit. Two things keep tee
   // alive: bash starts the process substitution with SIGINT ignored (job
-  // control is off in a script), and `tee -i`. Measured on macOS bash 3.2: a
-  // plain `tee -a` passes this test too, so it guards the property (say,
-  // against moving tee into a pipeline, where SIGINT is not ignored), not the
-  // flag alone.
-  test("a Ctrl-C during ib watch's shutdown does not kill tee: later stderr still reaches the terminal and the file", async () => {
+  // control is off in a script), and `tee -i` explicitly ignores SIGINT.
+  test("tee ignores SIGINT and copies stderr during ib watch's shutdown", async () => {
     await writeFile(join(checkout, "ib"), `#!/bin/bash
 dir="$(dirname "$0")"
 case "$1" in
@@ -220,8 +226,8 @@ case "$1" in
       # Like ib watch partway through a quit: Ctrl-C is ignored.
       trap '' INT
       : > "$dir/ready"
-      # Bounded (~10 s): if the test is gone, give up; the next launch then
-      # stops bounce.sh, so the detached group cannot outlive it.
+      # Bounded (~10 s): if the test is gone, give up. The fixture stops
+      # bounce.sh after the second launch so the detached group can exit.
       tries=0
       while [ ! -f "$dir/go" ]; do
         tries=$((tries + 1))
@@ -229,9 +235,7 @@ case "$1" in
         /bin/sleep 0.02
       done
       echo "late stderr line, written after the Ctrl-C" >&2
-      exit 0
     fi
-    kill -TERM "$PPID"
     exit 0
     ;;
 esac
@@ -254,8 +258,14 @@ esac
       expect(result.signalCode, result.stderr).toBe("SIGTERM");
       expect(result.stderr).toContain("late stderr line, written after the Ctrl-C\n");
       expect(readFileSync(join(home, ".itsybitsy", "watch-stderr.log"), "utf8")).toContain("late stderr line, written after the Ctrl-C\n");
+      // Seatbelt can report success for the group SIGINT while blocking
+      // descendant delivery. Require the explicit ignore flag on every tee.
+      const teeArgs = readFileSync(join(checkout, "tee-args"), "utf8").trimEnd().split("\n");
+      expect(teeArgs).toEqual(["-i", "-a", join(home, ".itsybitsy", "watch-stderr.log"),
+        "-i", "-a", join(home, ".itsybitsy", "watch-stderr.log")]);
       // The first launch exited normally, not by SIGPIPE.
-      expect(readFileSync(join(home, ".itsybitsy", "watch.log"), "utf8")).toMatch(/\[bounce\.sh\] ib watch exited with status 0\n$/);
+      const [firstExit] = readFileSync(join(home, ".itsybitsy", "watch.log"), "utf8").split("\n");
+      expect(firstExit).toMatch(/\[bounce\.sh\] ib watch exited with status 0$/);
     } finally {
       // Release the waiting stand-in even when the signal itself was denied.
       await writeFile(join(checkout, "go"), "");

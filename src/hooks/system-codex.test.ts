@@ -124,7 +124,8 @@ describe("system Codex hooks", () => {
     expect((await run("pre-tool-use", { ...bash("ib list"), session_id: nextSession })).permissionDecision).toBe("allow");
   });
 
-  test("permits cross-repo ib commands and Telegram while enforcing system-only tool restrictions", async () => {
+  test.each(["codex:gpt-5.4", "lmstudio:local/model"])("%s permits cross-repo ib commands and Telegram while enforcing system-only tool restrictions", async (model) => {
+    await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify({ ...launch, model }));
     await run("session-start");
     await run("user-prompt-submit", startup());
     await Bun.write(join(home, "report.txt"), "report");
@@ -168,6 +169,7 @@ describe("system Codex hooks", () => {
       expect((await run("pre-tool-use", { tool_name, tool_input: {} })).permissionDecision, tool_name).toBe("deny");
     }
     expect((await run("pre-tool-use", bash("ib list", { workdir: user }))).permissionDecision).toBe("deny");
+    expect((await run("pre-tool-use", { ...bash("ib list"), cwd: user })).permissionDecision).toBe("deny");
     expect((await run("pre-tool-use", bash("ib list", { sandbox_permissions: "require_escalated" }))).permissionDecision).toBe("deny");
     expect((await run("pre-tool-use", bash("ib list", { shell: "/usr/bin/fake" }))).permissionDecision).toBe("deny");
   });

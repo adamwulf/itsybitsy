@@ -153,9 +153,10 @@ The system coordinator starts in its coordinator home with the installed `ib`
 directory on `PATH`. Both coordinator hooks validate the tool input and return
 approved shell commands unchanged, apart from repo coordinator Git commands,
 which get flags to keep inspection read-only. A custom Codex shell environment
-must keep `ib` on its effective `PATH`. Codex 0.165 exposes the command string
-to the hook and retains the tool call's own shell and workdir when executing
-it.[^9]
+must keep `ib` on its effective `PATH`. The hooks check the directory Codex
+reports. Codex 0.165 can execute a command in a different working directory
+from the one it reports to the hook.[^9] Codex 0.175 reports the local command's
+resolved working directory.[^10]
 
 Admission checks the configuration available at launch. Codex independently
 loads configuration for the interactive session, so changes to local or
@@ -173,7 +174,8 @@ Codex's tool dispatch boundary, before shell, native, or MCP tool side effects.
 [^6]: [Codex 0.165.0, configuration and model provider selection](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/core/src/config/mod.rs)
 [^7]: [Codex 0.165.0, `ModelProviderInfo::to_api_provider` official URL defaults](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/model-provider-info/src/lib.rs)
 [^8]: [Codex 0.165.0, PreToolUse `parse_completed`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/events/pre_tool_use.rs)
-[^9]: [Codex 0.165.0, `ExecCommandHandler::with_updated_hook_input`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs#L485-L515)
+[^9]: [Codex 0.165.0, directory reported by `run_pre_tool_use_hooks`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/core/src/hook_runtime.rs#L184-L205)
+[^10]: [Codex 0.175.0, `ExecCommandHandler::pre_tool_use_cwd`](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs#L398-L414)
 
 **Current instructions addendum (2026-09-23, revised 2026-09-24):** itsybitsy
 no longer writes a per-agent `<worktree>/AGENTS.md` and no longer copies any

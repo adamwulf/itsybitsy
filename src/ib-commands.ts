@@ -2076,7 +2076,16 @@ export async function resumeAgent(
       }
     } else {
       // Also clean up after refresh disables the old sandbox.
-      await stopSandboxProxyForAgent(agentDir, agent.meta);
+      // The old watchdog may already be restarting the proxy. Wait for it to
+      // finish before retiring that proxy or writing a replacement port.
+      try {
+        await stopAgentWatchdog(agentDir);
+        const current = (await readAgentMeta(agentDir)).meta;
+        if (!current) throw new Error(`Could not read current proxy metadata for '${agent.id}'`);
+        await stopSandboxProxyForAgent(agentDir, current);
+      } catch (error) {
+        return { ok: false, exitCode: 1, stdout: "", stderr: watchdogError(error) };
+      }
     }
 
     if (frozenConfig.enabled) {
@@ -2599,14 +2608,6 @@ ${qAbsExitScript}
 
     // Create the same queue directory a fresh spawn provides before launch.
     await mkdir(agentOutboxDir(agent), { recursive: true });
-
-    if (!opts?.brokered) {
-      try {
-        await stopAgentWatchdog(agentDir);
-      } catch (error) {
-        return { ok: false, exitCode: 1, stdout: "", stderr: watchdogError(error) };
-      }
-    }
 
     // Ensure tmux server is running
     const startServerResult = await nukeResumeSpawnCtx.run(["tmux", "start-server"]);
@@ -9598,9 +9599,8 @@ export async function statusAgent(agent: Agent, opts?: DiffStatusOptions): Promi
  *
  * Sequence (mirrors cmd_pause in ib bash):
  * 1. Verify agent directory exists
- * 2. Invalidate and stop the watchdog
- * 3. Kill Claude process (killAgentProcess) and the tmux session
- * 4. Persist the stopped state and log the pause
+ * 2. Kill the CLI process and confirm tmux session teardown
+ * 3. Persist stopped state, then invalidate and stop the watchdog
  * Does NOT archive, remove worktree, or delete directory.
  */
 export async function pauseAgent(agent: Agent): Promise<IbCommandResult> {
@@ -9620,14 +9620,6 @@ export async function pauseAgent(agent: Agent): Promise<IbCommandResult> {
 
   await using handoff = await acquireWatchdogHandoff(agentDir);
   if (!handoff) return watchdogHandoffBusy(agent.id);
-  try {
-    await stopAgentWatchdog(agentDir);
-  } catch (error) {
-    if (error instanceof WatchdogShutdownTimeout) {
-      return await finishTimedOutPause(killPauseSpawnCtx, agentDir, tmuxSession, error);
-    }
-    return { ok: false, exitCode: 1, stdout: "", stderr: watchdogError(error) };
-  }
 
   // Kill Claude process
   await logAgent(agentDir, `Pausing agent (state=${agent.state}, pid=${agent.meta.claude_pid ?? "none"}, tmux=${tmuxSession ?? "none"})`);
@@ -9642,25 +9634,14 @@ export async function pauseAgent(agent: Agent): Promise<IbCommandResult> {
     await logAgent(agentDir, "Claude process not running");
   }
 
-  // Kill tmux session
+  // Keep the existing watchdog if tmux teardown fails and the pane survives.
   if (tmuxSession) {
-    const proc = killPauseSpawnCtx.runner(
-      ["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)],
-      { stdout: "pipe", stderr: "pipe" }
-    );
-    await new Response(proc.stderr).text(); // drain
-    const hasSession = (await proc.exited) === 0;
-    if (hasSession) {
-      const killProc = killPauseSpawnCtx.runner(
-        ["tmux", "kill-session", "-t", tmuxSessionTarget(tmuxSession)],
-        { stdout: "pipe", stderr: "pipe" }
-      );
-      await new Response(killProc.stderr).text(); // drain
-      await killProc.exited;
-      await logAgent(agentDir, "Killed tmux session");
-    } else {
-      await logAgent(agentDir, "Tmux session already gone");
+    const failure = await stopExactTmuxSession(killPauseSpawnCtx, tmuxSession);
+    if (failure) {
+      await logAgent(agentDir, `[pause] ${failure}`);
+      return { ok: false, exitCode: 1, stdout: "", stderr: failure };
     }
+    await logAgent(agentDir, "Killed tmux session or confirmed it was gone");
   } else {
     await logAgent(agentDir, "No tmux session configured");
   }
@@ -9669,6 +9650,13 @@ export async function pauseAgent(agent: Agent): Promise<IbCommandResult> {
   // and the fast-path in detectAgentStates() doesn't keep reporting the
   // pre-pause state (e.g. "complete") forever.
   await writeAgentState(agentDir, "stopped");
+  try {
+    await stopAgentWatchdog(agentDir);
+  } catch (error) {
+    const stderr = watchdogError(error);
+    await logAgent(agentDir, `[pause] ${stderr}`);
+    return { ok: false, exitCode: 1, stdout: "", stderr };
+  }
 
   // Log the pause
   await logAgent(agentDir, "Agent paused");

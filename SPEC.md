@@ -247,8 +247,8 @@ and queued outbox messages are not recovery state.
 
 Pause (`ib pause <id>`) stops the agent but preserves all state:
 
-1. Stop the current watchdog and finish its admitted work (§8.5).
-2. Kill the agent CLI process (SIGTERM → SIGKILL) and its tmux session.
+1. Stop the agent CLI process (SIGTERM → SIGKILL) and confirm tmux session teardown. If teardown fails, the existing watchdog continues supervising the session.
+2. Stop the current watchdog and finish its admitted work (§8.5).
 3. Agent directory, meta.json, worktree, branch, and logs are all preserved
 4. The agent can be resumed with `ib resume <id>`
 
@@ -1396,7 +1396,7 @@ Reads Claude transcript JSONL files to determine context window usage percentage
 
 ### 8.5 Watchdog
 
-`ib watchdog <id>` runs as a background loop for a single agent, polling every 5 seconds. Each running agent has one watchdog. ItsyBitsy starts the watchdog with a unique launch ID and stores the desired launch and its owner under `~/.itsybitsy/sealed/watchdogs/`. The watchdog checks the ID and takes an exclusive lifetime lock before servicing the agent. It writes `watchdog_pid` to `meta.transient.json` before marking itself ready. `ib state` shows the live owner's PID, launch ID, and build when the protected record is available.
+`ib watchdog <id>` runs as a background loop for a single agent, polling every 5 seconds. Each running agent has one watchdog. ItsyBitsy starts the watchdog with a unique launch ID and stores the desired launch and its owner under `~/.itsybitsy/sealed/watchdogs/`. The watchdog checks the ID and takes an exclusive lifetime lock before servicing the agent. It confirms a live tmux pane and publishes its PID in `meta.transient.json` before marking itself ready. It clears observations from the previous pane when publishing the initial PID. `ib state` shows the live owner's PID, launch ID, and build when the protected record is available.
 
 **State source**: The watchdog reads `state` from `meta.json` (written by the stop hook — see §1.3.1 and §6.2). It does **not** use tmux for primary state detection. For `rate_limited` and `compacting`, the watchdog checks tmux output for those specific patterns only (same minimal tmux parsing that state consumers use — see §1.3 step 3). The rate limit handler also uses tmux to verify dialog dismissal after sending Enter.
 

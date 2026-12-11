@@ -2219,8 +2219,17 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string, lau
   if (launch) {
     if (!brokerReady || !brokerBinding) throw new Error(`Cannot open watchdog queues for ${agentId}`);
     if (!existsSyncFn(sentinelDir) || !await isCurrentLaunch()) return;
+    const pane = await (perAgentPaneProbeOverride ?? probeTmuxPane)(tmuxSession);
+    if (pane.status !== "live") throw new Error(`Cannot verify a live tmux pane for ${agentId} (${pane.status})`);
+    if (!await isCurrentLaunch()) return;
     publishedHeartbeat = await updateAgentTransient(agentDir, (cur) => ({
       ...cur,
+      tmux_compacting: false,
+      tmux_rate_limited: false,
+      tmux_api_error: false,
+      tmux_api_terms: false,
+      tmux_api_safeguard: false,
+      has_background_tasks: false,
       updated_at_ms: nowFn(),
       watchdog_pid: process.pid,
       watchdog_pid_epoch: watchdogPidEpoch,

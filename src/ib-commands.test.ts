@@ -3449,6 +3449,28 @@ describe("pauseAgent (native)", () => {
     expect(log).toContain("Killed tmux session");
   });
 
+  test("keeps the current watchdog and state when tmux teardown fails", async () => {
+    const id = "agent-pause-live";
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    await mkdir(agentDir, { recursive: true });
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, state: "running", tmux_session: `tmux-${id}` }));
+    const launchId = crypto.randomUUID();
+    await setWatchdogLaunch(agentDir, launchId);
+    setKillPauseSpawnRunner(cmd => cmd.includes("kill-session")
+      ? makeSpawnResult(1, "", "tmux transport failed")
+      : makeSpawnResult());
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult());
+    try {
+      const result = await pauseAgent(makeAgent(id, tempDir, "running"));
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain("tmux transport failed");
+      expect((await readWatchdogRuntime(agentDir))?.launchId).toBe(launchId);
+      expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("running");
+    } finally {
+      tmuxPollerSpawnCtx.reset();
+    }
+  });
+
   test("writes meta.state = 'stopped' when pausing a 'complete' agent", async () => {
     const agentDir = join(tempDir, ".itsybitsy", "agents", "agent-abc");
     await mkdir(agentDir, { recursive: true });
@@ -9799,7 +9821,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(calls.some(cmd => cmd.includes("send-keys"))).toBe(false);
   });
 
-  test("sandbox resume replays frozen profile, reallocates proxy port, and wraps both branches", async () => {
+  test("sandbox resume waits for old proxy work before reallocating the port and replays the frozen profile", async () => {
     await writeSandboxType();
     const ports = [43130, 43131];
     setSandboxPortAllocatorForTesting(() => ports.shift()!);
@@ -9819,6 +9841,9 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       deny: ["**/*.changed"],
     });
     meta.state = "stopped";
+    const oldProxy = 2_000_000_000;
+    const lastProxy = oldProxy + 1;
+    meta.sandbox_proxy_pid = oldProxy;
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(meta, null, 2));
 
     let createdSession = false;
@@ -9833,10 +9858,43 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       return makeSpawnResult("", 0);
     });
     setSendSpawnRunner(() => makeSpawnResult("", 0));
+    const oldOwnerReached = Promise.withResolvers<void>();
+    const drainOldOwner = Promise.withResolvers<void>();
+    let oldOwnerDrained = false;
+    setWatchdogOwnerProbeForTesting(async dir => {
+      const desired = (await readWatchdogRuntime(dir))?.launchId;
+      if (desired) return watchdogOwner(desired);
+      if (!oldOwnerDrained) {
+        oldOwnerReached.resolve();
+        await drainOldOwner.promise;
+        // The old watchdog may publish a replacement proxy as it finishes.
+        const disk = await Bun.file(join(agentDir, "meta.json")).json();
+        await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ ...disk, sandbox_proxy_pid: lastProxy }));
+        oldOwnerDrained = true;
+      }
+      return null;
+    });
+    const kill = process.kill.bind(process);
+    const signalled: number[] = [];
+    const observeKill = spyOn(process, "kill").mockImplementation((pid, signal) => {
+      if (pid === oldProxy || pid === lastProxy) { signalled.push(pid); return true; }
+      return kill(pid, signal);
+    });
+    const resume = resumeAgent(makeAgent("sandbox-resume", tempDir, "stopped", meta));
     try {
-      const resumed = await resumeAgent(makeAgent("sandbox-resume", tempDir, "stopped", meta));
-      expect(resumed.ok).toBe(true);
+      await Promise.race([oldOwnerReached.promise, resume]);
+      expect(await Bun.file(join(agentDir, "meta.json")).json()).toMatchObject({
+        sandbox_proxy_port: 43130, sandbox_proxy_pid: oldProxy,
+      });
+      expect(signalled).toEqual([]);
+      drainOldOwner.resolve();
+      expect((await resume).ok).toBe(true);
+      expect(signalled).toEqual([lastProxy]);
     } finally {
+      drainOldOwner.resolve();
+      await resume;
+      observeKill.mockRestore();
+      setWatchdogOwnerProbeForTesting();
       resetSendSpawnRunner();
     }
 
@@ -18743,7 +18801,7 @@ describe("respawnSelf (native)", () => {
 
     expect(result.ok).toBe(true);
     expect(events).toEqual([
-      "invalidated", "signaled", "owner exited", "old session killed", "new session started", "replacement ready",
+      "old session killed", "invalidated", "signaled", "owner exited", "new session started", "replacement ready",
     ]);
     const replacement = (await readWatchdogRuntime(agentDir))?.launchId ?? "";
     expect(replacement).toMatch(/^[0-9a-f-]{36}$/);
@@ -18784,7 +18842,10 @@ describe("respawnSelf (native)", () => {
     expect(result.stderr).not.toContain("Could not stop tmux session");
     expect((await readWatchdogRuntime(agentDir))?.launchId).toBeNull();
     expect(signals).toEqual([]);
-    expect(spawnCalls).toEqual([["tmux", "kill-session", "-t", "=tmux-agent-blocked:"]]);
+    expect(spawnCalls.filter(cmd => cmd[1] === "kill-session")).toEqual([
+      ["tmux", "kill-session", "-t", "=tmux-agent-blocked:"],
+    ]);
+    expect(spawnCalls.some(cmd => cmd[1] === "new-session" || cmd[1] === "run-shell")).toBe(false);
     expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("stopped");
   });
 

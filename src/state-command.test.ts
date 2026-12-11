@@ -24,7 +24,7 @@ import {
   type TrackedSets,
 } from "./state-command";
 import type { Agent } from "./agents";
-import { isPidAliveCtx, killPidCtx } from "./agents";
+import { isPidAliveCtx, killPidCtx, processStartEpochSecondsCtx } from "./agents";
 import { spawnCtx } from "./agent-lifecycle";
 import type { TransientState } from "./agents";
 import type { SpawnResult } from "./types";
@@ -127,7 +127,17 @@ describe("gatherAgentState", () => {
         await owner?.release();
       }
       expect((await gatherAgentState(agent)).watchdog_launch_id).toBeUndefined();
+      // An abruptly exited watchdog can leave a heartbeat with a recycled PID.
+      const stalePid = process.pid + 1000;
+      await Bun.write(join(agentDir, "meta.transient.json"), JSON.stringify({
+        tmux_compacting: false, tmux_rate_limited: false, has_background_tasks: false,
+        watchdog_pid: stalePid, watchdog_pid_epoch: 1_700_000_000, updated_at_ms: Date.now(),
+      }));
+      isPidAliveCtx.set(pid => pid === stalePid);
+      processStartEpochSecondsCtx.set(() => 1_700_001_000);
+      expect(await gatherAgentState(agent)).toMatchObject({ watchdog_pid: stalePid, watchdog_alive: false });
     } finally {
+      processStartEpochSecondsCtx.reset();
       resetUserHome();
     }
   });

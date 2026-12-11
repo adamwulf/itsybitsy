@@ -3952,14 +3952,23 @@ describe("runPerAgentWatchdog", () => {
       await runManagedPerAgentWatchdog("agent-test1", repo, "fixture-build", nextLaunchId);
       expect(setupCalls).toBe(0);
 
+      setPerAgentProbeTmuxPane(async () => ({ status: "dead" }));
+      await expect(runManagedPerAgentWatchdog("agent-test1", repo, "fixture-build", oldLaunchId)).rejects.toThrow("live tmux pane");
+      expect(await readLiveWatchdogOwner(agentDir)).toBeNull();
+      expect(admitted).toBe(0);
+      setPerAgentProbeTmuxPane(async () => ({ status: "live" }));
+      const { readAgentTransient, updateAgentTransient } = await import("./agents");
+      await updateAgentTransient(agentDir, cur => ({ ...cur, tmux_rate_limited: true, has_background_tasks: true }));
+
       run = runManagedPerAgentWatchdog("agent-test1", repo, "fixture-build", oldLaunchId);
       await Promise.race([workStarted.promise, run]);
       expect(admitted).toBe(1);
       expect(await readLiveWatchdogOwner(agentDir)).toMatchObject({
         launchId: oldLaunchId, ready: true, pid: process.pid,
       });
-      const { readAgentTransient } = await import("./agents");
-      expect((await readAgentTransient(agentDir))?.watchdog_pid).toBe(process.pid);
+      expect(await readAgentTransient(agentDir)).toMatchObject({
+        watchdog_pid: process.pid, tmux_rate_limited: false, has_background_tasks: false,
+      });
 
       await setWatchdogLaunch(agentDir, nextLaunchId);
       nextPoll.resolve();

@@ -16,7 +16,7 @@ import * as runtimeNames from "./runtime-names";
 
 import { join } from "path";
 import type { Agent } from "./agents";
-import { buildAgentTree, collectManagedAgents, isPidAliveCtx, killPidCtx, readAgentTransient, resolveAgentIcon } from "./agents";
+import { buildAgentTree, collectManagedAgents, isPidAliveCtx, isPidAliveSinceCtx, killPidCtx, readAgentTransient, resolveAgentIcon } from "./agents";
 import { spawnCtx } from "./agent-lifecycle";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
 import { IB_COORDINATOR_SESSION } from "./coordinator";
@@ -131,7 +131,8 @@ export async function gatherAgentState(agent: Agent): Promise<AgentStateRow> {
   const watchdogPid = watchdogOwner?.pid ?? parsePid(transient?.watchdog_pid);
 
   const claudeAlive = claudePid === null ? null : isPidAliveCtx.fn(claudePid);
-  const watchdogAlive = watchdogPid === null ? null : isPidAliveCtx.fn(watchdogPid);
+  const watchdogEpoch = watchdogOwner ? watchdogOwner.startedAt ?? undefined : transient?.watchdog_pid_epoch;
+  const watchdogAlive = watchdogPid === null ? null : isPidAliveSinceCtx.fn(watchdogPid, watchdogEpoch);
   const panePidAlive = panePid === null ? null : isPidAliveCtx.fn(panePid);
 
   const unexpectedChildren = panePid !== null && panePidAlive === true

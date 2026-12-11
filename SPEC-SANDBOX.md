@@ -1419,9 +1419,8 @@ in place of its worktree) — each against files on disk.
    ARCHIVED `meta.json` only, and no worktree agent can write the archive — but
    the archive holds a copy of the file the retired agent could write until its
    teardown. A `worktree:false` agent can also write the archive directly (its
-   `WORKTREE` is the repo root); it is never a broker requester (no per-agent
-   watchdog), but an archive it rewrote is what a later rehire, brokered or
-   direct, reads.
+   `WORKTREE` is the repo root). A later rehire reads the archive record it
+   finds there.
    A retirement is recoverable with `ib rehire`; a closing merge is not
    rehirable, but its commits are on the requester's branch. Closing this needs
    a decision: seal `manager` / `spawned_by`, or have the broker serve only
@@ -1443,7 +1442,8 @@ in place of its worktree) — each against files on disk.
    these direct paths was run live for this section. A sandboxed
    `worktree:false` agent can request a spawn through its watchdog (§4C.6).
    A verified repo coordinator can also request local attachment delivery
-   (§4C.9). Lifecycle commands still run directly from shared checkouts.
+   (§4C.9). Verified sandboxed shared checkouts route `resume` for worktree
+   targets through the watchdog and run the other lifecycle commands directly.
 4. A worktree agent runs `ib merge-check <child>` through the Git inspection
    operation in §4C.1. Its limits apply to the preflight.
 5. The merge-directory check is check-then-use. `<agentDir>/repo` is tested

@@ -149,6 +149,11 @@ and official auth-dependent endpoint on start and resume.[^6][^7] LM Studio keep
 loopback provider. The coordinator still uses the environment's network proxy
 policy.
 
+The system coordinator starts in its coordinator home with the installed `ib`
+directory on `PATH`. Its hook validates the tool input and returns approved
+commands unchanged. Codex 0.165 exposes the command string to the hook and
+retains the tool call's own shell and workdir when executing it.
+
 Admission checks the configuration available at launch. Codex independently
 loads configuration for the interactive session, so changes to local or
 managed inputs can occur between those loads. The shell guard converts a

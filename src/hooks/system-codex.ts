@@ -2,13 +2,13 @@ import { realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { acknowledgeSystemCodexStartup, getCoordinatorHome, buildSystemCoordinatorSettings, getVerifiedSystemCodexLaunch, isSystemCodexSession, observeSystemCodexPrompt, recordSystemCodexSession, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
 import { userHome } from "../home";
-import { isValidSessionId, shellQuote } from "../validation";
+import { isValidSessionId } from "../validation";
 import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
 import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSystemTelegramFilePath, literalIbVerb, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
 import type { CodexDispatcherEvent } from "./codex-dispatcher";
 import { buildSystemHookPolicy } from "./paths-table";
 import { buildSystemSessionStartContext } from "./session-start";
-import { buildCodexAllowOutput, buildCodexDenyOutput, coordinatorShellDenial, SYSTEM_AGENT_ID, wrapCodexShellScript } from "./shared";
+import { buildCodexAllowOutput, buildCodexDenyOutput, coordinatorShellDenial, SYSTEM_AGENT_ID } from "./shared";
 import { isBusyWaitBashCommand } from "./wait-hint";
 
 function object(value: unknown): Record<string, unknown> | null {
@@ -191,14 +191,7 @@ async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, o
     }
     const decision = await checkSystemCodexTool(data.tool_name, toolInput, await loadSystemPolicy(home));
     if (decision.decision === "deny") return deny(decision.reason);
-    if (!SYSTEM_SHELL_TOOLS.has(data.tool_name)) return buildCodexAllowOutput(toolInput);
-    // Codex may omit workdir and shell from its hook payload but retain them
-    // when applying updatedInput. The approved shell text itself fixes the
-    // interpreter, cwd and exact executable. Only a fixed ASCII wrapper and
-    // inert encoded data reach Codex's outer shell.
-    const command = toolInput.command as string;
-    const script = `cd -- ${shellQuote(home)} && export HOME=${shellQuote(userHome())} && exec ${shellQuote(launch.ibBinaryPath)}${command.slice(2)}`;
-    return buildCodexAllowOutput({ ...toolInput, command: wrapCodexShellScript(script) });
+    return buildCodexAllowOutput(toolInput);
   } catch (error) {
     return deny(`System Codex hook failed: ${error instanceof Error ? error.message : String(error)}`);
   }

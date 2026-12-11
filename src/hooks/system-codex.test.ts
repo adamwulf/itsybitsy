@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { addChat } from "../channels/access";
@@ -139,10 +139,12 @@ describe("system Codex hooks", () => {
       "ib tgsend 'check completed'",
       "ib tgreact 120 👍",
       "ib tgsendfile report.txt --document",
+      "ib tgsendfile report.txt 'single quote: '\\'' and $HOME'",
       "ib bounce",
     ]) {
       const result = await run("pre-tool-use", bash(command));
       expect(result.permissionDecision, `${command}: ${result.permissionDecisionReason ?? ""}`).toBe("allow");
+      expect(result.updatedInput).toEqual({ command });
     }
     for (const command of [
       "cat report.txt",
@@ -168,17 +170,6 @@ describe("system Codex hooks", () => {
     expect((await run("pre-tool-use", bash("ib list", { workdir: user }))).permissionDecision).toBe("deny");
     expect((await run("pre-tool-use", bash("ib list", { sandbox_permissions: "require_escalated" }))).permissionDecision).toBe("deny");
     expect((await run("pre-tool-use", bash("ib list", { shell: "/usr/bin/fake" }))).permissionDecision).toBe("deny");
-
-    // The normalized Bash payload does not convey an outer workdir override.
-    // Run the actual rewrite from a different directory and observe where its
-    // authorized relative attachment path resolves.
-    await Bun.write(launch.ibBinaryPath, '#!/bin/sh\npwd -P\nprintf "%s\\n" "$@"\n');
-    await chmod(launch.ibBinaryPath, 0o700);
-    const rewritten = await run("pre-tool-use", bash("ib tgsendfile report.txt 'single quote: '\\'' and $HOME'"));
-    expect(rewritten.permissionDecision).toBe("allow");
-    const shell = Bun.spawn(["/bin/sh", "-c", rewritten.updatedInput.command], { cwd: user, stdout: "pipe" });
-    expect(await new Response(shell.stdout).text()).toBe(`${await realpath(home)}\ntgsendfile\nreport.txt\nsingle quote: ' and $HOME\n`);
-    expect(await shell.exited).toBe(0);
   });
 
   test("keeps old slash commands invalid until a verified Codex prompt observes the conversation", async () => {

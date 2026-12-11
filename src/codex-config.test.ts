@@ -80,6 +80,14 @@ describe("Codex coordinator hook admission", () => {
         timeout: DEFAULT_CODEX_HOOK_TIMEOUT_SECS, async: true,
       }] }] },
     });
+    const state = args.find(arg => arg.startsWith("hooks.state="))!;
+    const { hooks } = Bun.TOML.parse(state) as { hooks: { state: Record<string, unknown> } };
+    // Codex 0.165.0 hooks/list reports this currentHash for the declaration above,
+    // without any supplied trust state.
+    expect(hooks.state["/<session-flags>/config.toml:pre_model_request:0:0"]).toEqual({
+      enabled: true,
+      trusted_hash: "sha256:217a92acdf218e77db1a9ee0dd18c88698429591ae0d5984231fb65ffa9c0785",
+    });
     for (const input of [repo, { agentId: "worker", agentDir: repo.agentDir, ibBinaryPath: repo.ibBinaryPath }]) {
       expect(buildCodexLaunchArgs(input).args.some(arg => arg.startsWith("hooks.PreModelRequest="))).toBe(false);
     }

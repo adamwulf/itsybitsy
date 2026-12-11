@@ -135,9 +135,11 @@ Coordinators disable plugin discovery and the inherited `notify` command in
 their session flags, scope project trust to their working directory, and run
 with `--no-daemon` so resume uses this launch's configuration.[^3] A bounded local
 app-server probe reads requirements, effective configuration and `hooks/list`
-before launch. It starts no thread or turn. Admission requires the exact
-synchronous generated `PreToolUse` and the other three generated hooks. It
-refuses unexpected enabled hooks, disabled hooks that would trigger Codex's
+before launch. It starts no thread or turn. Both coordinator roles require
+the exact generated `PreToolUse`, `SessionStart`, `UserPromptSubmit`, and
+`Stop` hooks, all synchronous. The system coordinator also requires an
+asynchronous `PreModelRequest` hook for Telegram typing. Admission refuses
+unexpected enabled hooks, disabled hooks that would trigger Codex's
 startup trust review, incompatible managed requirements, and incomplete
 inventories.[^4] The app-server filters out built-in plugin handlers
 from the inventory, so plugin discovery must be disabled.[^5] Both processes use

@@ -770,6 +770,8 @@ The Telegram dispatcher binds `/clear` and `/compact` to the verified pane and c
 
 The system coordinator sends Telegram's short-lived typing action using the configured bot token and cached chat ID. Claude triggers it on prompt submission and after tool calls. The Codex CLI triggers it in a background `PreModelRequest` hook before inference, including after tool calls when the model resumes. The hook requires the verified system coordinator launch and session. Telegram failures are silent and the action expires on its own.
 
+After installing the updated `ib`, restart any running Codex system coordinator so its process picks up the new hook flags.
+
 ## 5. Worktree / Agent Directory Structure
 
 ### 5.1 Directory Layout

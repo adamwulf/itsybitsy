@@ -464,6 +464,29 @@ export async function listTmuxSessions(): Promise<string[]> {
   }
 }
 
+/** A session with exactly one pane can identify its launcher PID unambiguously. */
+export async function listSingleLiveTmuxPanePids(): Promise<Map<string, number>> {
+  try {
+    const result = await spawnCtx.run(["tmux", "list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{pane_dead}"]);
+    if (result.exitCode !== 0) return new Map();
+    const pids = new Map<string, number>();
+    const seen = new Set<string>();
+    for (const line of result.stdout.split("\n")) {
+      const [session, pid, dead] = line.split("\t");
+      if (!session) continue;
+      if (seen.has(session)) {
+        pids.delete(session);
+        continue;
+      }
+      seen.add(session);
+      if (dead === "0" && /^[1-9]\d*$/.test(pid ?? "") && Number(pid) <= 2147483647) {
+        pids.set(session, Number(pid));
+      }
+    }
+    return pids;
+  } catch { /* tmux server unavailable */ return new Map(); }
+}
+
 /**
  * Kill a tmux session by name.
  */

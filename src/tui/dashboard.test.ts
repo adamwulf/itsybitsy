@@ -3670,6 +3670,7 @@ describe("DashboardComponent right pane and navigation features", () => {
       dashboard.watcher = {
         lastAgents: [coordA, coordB],
         lastLiveTmuxSessions: new Set<string>(),
+        lastTmuxPanePids: new Map(),
         healthReports: new Map(),
         refresh: () => {},
         updateRepos: () => {},
@@ -3713,6 +3714,7 @@ describe("DashboardComponent right pane and navigation features", () => {
       dashboard.watcher = {
         lastAgents: [coord],
         lastLiveTmuxSessions: new Set<string>(),
+        lastTmuxPanePids: new Map(),
         healthReports: new Map(),
         refresh: () => {},
         updateRepos: () => {},
@@ -8972,7 +8974,7 @@ describe("capture edge jumps", () => {
       : (target === "repo coordinator" ? repoCoordinator : agent).meta.tmux_session!;
     try {
       dashboard.watcher = {
-        lastAgents: [agent, repoCoordinator], lastLiveTmuxSessions: new Set(), healthReports: new Map(),
+        lastAgents: [agent, repoCoordinator], lastLiveTmuxSessions: new Set(), lastTmuxPanePids: new Map(), healthReports: new Map(),
       } as unknown as DashboardComponent["watcher"];
       dashboard.startPolling();
       const row = target === "system coordinator" ? makeFlatSystemCoordinator()
@@ -12781,14 +12783,18 @@ describe("Unified peer repos in the Agents tree", () => {
       expect(counter.renders()).toBeGreaterThan(beforePaths);
       expect(pathLines(dashboard)).toEqual(["Paths ro: /data"]);
       expect(probes(service)).toBe(4);
-      // A PID change alone refreshes the Watchdog row, with the host's light color.
+      // PID-only changes redraw the process rows with the host's light colors.
       const withPaths = dashboard.infoPanel.remoteProbe!;
       const beforePid = counter.renders();
-      service.fetchAgentProbe.mockImplementationOnce(async () => ({ ...withPaths, lights: { ...withPaths.lights, watchdogPid: 4242 } }));
+      service.fetchAgentProbe.mockImplementationOnce(async () => ({
+        ...withPaths, lights: { ...withPaths.lights, cliPid: 4241, watchdogPid: 4242, tmuxPanePid: 4243 },
+      }));
       tick();
       await waitFor(() => dashboard.infoPanel.remoteProbe?.lights.watchdogPid === 4242);
       expect(counter.renders()).toBeGreaterThan(beforePid);
+      expect(lights(dashboard)[0]).toBe("green ● Codex (PID 4241)");
       expect(lights(dashboard)[1]).toBe("red ● Watchdog (PID 4242)");
+      expect(lights(dashboard)[2]).toBe("green ● Tmux (PID 4243)");
       // Moving to the manager probes it instead, its lights grey and its Paths unknown until it answers.
       dashboard.handleInput("k");
       expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));

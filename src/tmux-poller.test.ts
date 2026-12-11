@@ -10,6 +10,7 @@ import {
   probeTmuxPane,
   killTmuxSessionResult,
   hasAttachedClient,
+  listSingleLiveTmuxPanePids,
   spawnCtx,
   expandTabs,
 } from "./tmux-poller";
@@ -45,6 +46,18 @@ function mockSpawn(stdout: string, exitCode: number, delay = 0, stderr = "") {
       : Promise.resolve(exitCode),
   }));
 }
+
+test("pane inventory identifies the launcher only for a live single-pane session", async () => {
+  const rows = ["one\t4101\t0", "many\t4201\t0", "dead\t4301\t1", "many\t4202\t1", "invalid\t0\t0"];
+  mockSpawn(rows.join("\n"), 0);
+  try {
+    expect(await listSingleLiveTmuxPanePids()).toEqual(new Map([["one", 4101]]));
+    mockSpawn(rows[0]!, 1);
+    expect(await listSingleLiveTmuxPanePids()).toEqual(new Map());
+  } finally {
+    spawnCtx.reset();
+  }
+});
 
 /**
  * Hands the poller's interval timer to the test for the duration of one test.

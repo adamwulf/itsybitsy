@@ -2,7 +2,7 @@ ib — agent dashboard
 ──── Agents ─ Teams ─ Favorites ────────────────────────────│─── agent-menu ─────────────────────────────────────────────────────────────────┬ AGENT LOG ───────────────────────────
 ◆ agent-menu  running    1m                                 │transcript 2                                                                    │ Loading agent.log...
 ──── Info ──────────────────────────────────────────────────│transcript 3                                                                    │
-● Claude                                                    │transcript 4                                                                    │
+● Claude (PID 12345)                                        │transcript 4                                                                    │
 ● Watchdog                                                  │transcript 5                                                                    │
 ● Tmux                                                      │transcript 6                                                                    │
 ● Git Status                                                │transcript 7                                                                    │

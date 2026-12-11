@@ -517,7 +517,7 @@ function boundedStartRead(git: BoundedGit): ProcessStartRead {
  * could be a refresh behind.
  */
 export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions: () => ReadonlySet<string>, repo: string, id: string,
-  options: GitReadOptions = {}): Promise<AgentProbe> {
+  options: GitReadOptions & { panePidForSession?: (session: string) => number | undefined } = {}): Promise<AgentProbe> {
   const agent = findSharedAgent(agents, repo, id);
   const { signal } = options;
   signal?.throwIfAborted();
@@ -543,7 +543,7 @@ export async function readAgentProbe(agents: readonly Agent[], liveTmuxSessions:
       getWorktreeHead(worktree, runner()),
       getAgentCommitCount(agent, worktree, runner()),
     ]);
-    const lights = await probeProcessLights(agent, liveTmuxSessions, boundedStartRead(git));
+    const lights = await probeProcessLights(agent, liveTmuxSessions, boundedStartRead(git), options.panePidForSession);
     // A halted command's field is already null; its group is gone once the halt is done.
     await halting;
     signal?.throwIfAborted();

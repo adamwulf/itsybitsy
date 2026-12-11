@@ -23,7 +23,7 @@ import { checkRepoHealth, checkGlobalHealth } from "./health-check";
 import type { RepoHealthReport, RepoHealthWarning } from "./health-check";
 import { getActiveSystemCoordinatorModel, pollSystemCoordinator, IB_COORDINATOR_SESSION } from "./coordinator";
 import { isCodexBackedCli, metadataCliOrClaude } from "./agent-cli";
-import { spawnCtx as tmuxSpawnCtx } from "./tmux-poller";
+import { listSingleLiveTmuxPanePids, spawnCtx as tmuxSpawnCtx } from "./tmux-poller";
 import { InjectionContext } from "./types";
 import { tmuxSessionTarget } from "./validation";
 import { logToWatchLog } from "./watch-log";
@@ -102,6 +102,7 @@ export class AgentWatcher {
   private _lastDetectedAgents: Agent[] = [];
   private _lastQuestions: PendingQuestion[] = [];
   private _lastLiveTmuxSessions: Set<string> = new Set();
+  private _lastTmuxPanePids: ReadonlyMap<string, number> = new Map();
   /** Cached coordinator tmux session_created epoch — immutable for the session
    * lifetime, so we query tmux display-message once and reuse. Cleared when
    * pollSystemCoordinator() reports 'stopped' (session ended). */
@@ -149,6 +150,10 @@ export class AgentWatcher {
   /** Public read-only access to the most recent live tmux session set. */
   get lastLiveTmuxSessions(): Set<string> {
     return this._lastLiveTmuxSessions;
+  }
+
+  get lastTmuxPanePids(): ReadonlyMap<string, number> {
+    return this._lastTmuxPanePids;
   }
 
   constructor(repos: RepoEntry[], events: WatcherEvents) {
@@ -447,12 +452,13 @@ export class AgentWatcher {
       // Lifecycle path: the watcher refresh is authorized to reap orphan PIDs
       // and tear down husk tmux sessions for agents detected as stopped.
       const tDetectStart = isInitial ? Date.now() : 0;
-      const [, coordinatorInfo] = await Promise.all([
+      const [, coordinatorInfo, panePids] = await Promise.all([
         agentsApi.detectAgentStates(agents, {
           reap: true,
           confirmTmuxMissingAcrossPolls: true,
         }),
         this.getCoordinatorInfo(),
+        liveTmuxSessions.size ? listSingleLiveTmuxPanePids() : new Map<string, number>(),
       ]);
       const tDetectMs = isInitial ? Date.now() - tDetectStart : 0;
 
@@ -481,6 +487,7 @@ export class AgentWatcher {
 
       if (!this.running) return;
       this._lastDetectedAgents = agents;
+      this._lastTmuxPanePids = panePids;
       this._lastQuestions = questions;
       this.events.onUpdate(agents, flatList, questions, orphanedTmuxSessions);
     } catch (err) {

@@ -6,11 +6,13 @@ import type { RemotePromptTarget } from "./remote-prompt";
 /** Two path lists with the same entries in the same order. */
 const sameList = (a: readonly string[], b: readonly string[]): boolean => a.length === b.length && a.every((entry, i) => entry === b[i]);
 
-/** Whether two probe answers (or nulls) draw the same lights, watchdog PID, Git Status and Paths. */
+/** Whether two probe answers (or nulls) draw the same lights, PIDs, Git Status and Paths. */
 export function sameAgentProbe(a: AgentProbe | null, b: AgentProbe | null): boolean {
   if (a === null || b === null) return a === b;
   return a.lights.cli === b.lights.cli && a.lights.watchdog === b.lights.watchdog && a.lights.tmux === b.lights.tmux
     && a.lights.watchdogPid === b.lights.watchdogPid
+    && a.lights.cliPid === b.lights.cliPid && a.lights.tmuxPanePid === b.lights.tmuxPanePid
+    && a.lights.proxyPid === b.lights.proxyPid
     && a.git.cleanliness === b.git.cleanliness && a.git.head === b.git.head && a.git.commits === b.git.commits
     && sameList(a.paths.allowRead, b.paths.allowRead) && sameList(a.paths.allowWrite, b.paths.allowWrite)
     && sameList(a.paths.deny, b.paths.deny);

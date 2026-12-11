@@ -3152,6 +3152,7 @@ export class DashboardComponent implements Component {
     this.infoPanel.allAgents = this.agentTree.flatList;
     if (this.watcher) {
       this.infoPanel.liveTmuxSessions = this.watcher.lastLiveTmuxSessions;
+      this.infoPanel.tmuxPanePids = this.watcher.lastTmuxPanePids;
     }
 
     // §17.3c / §17.4 team-mode wiring. On a team-anchor effective selection
@@ -5104,7 +5105,9 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   // The info panel's probe (SPEC §20.4 "Agent probe"): its Tmux light from the live sessions the local info panel reads,
   // read when the light is computed, since each refresh replaces the watcher's set.
   peerDeps.readProbe = (repo, id, signal) =>
-    readAgentProbe(dashboard.watcher?.lastDetectedAgents ?? [], () => dashboard.watcher?.lastLiveTmuxSessions ?? new Set(), repo, id, { signal });
+    readAgentProbe(dashboard.watcher?.lastDetectedAgents ?? [], () => dashboard.watcher?.lastLiveTmuxSessions ?? new Set(), repo, id, {
+      signal, panePidForSession: session => dashboard.watcher?.lastTmuxPanePids.get(session),
+    });
   // `r` on a paired dashboard (SPEC §20.4 "Remote nickname, nuke and reassign"):
   // this machine's own picker, over the tree's rows of the same refresh as
   // the agents the link reports, in memory.

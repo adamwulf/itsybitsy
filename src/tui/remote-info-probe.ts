@@ -12,7 +12,7 @@ export function sameAgentProbe(a: AgentProbe | null, b: AgentProbe | null): bool
   return a.lights.cli === b.lights.cli && a.lights.watchdog === b.lights.watchdog && a.lights.tmux === b.lights.tmux
     && a.lights.watchdogPid === b.lights.watchdogPid
     && a.lights.cliPid === b.lights.cliPid && a.lights.tmuxPanePid === b.lights.tmuxPanePid
-    && a.lights.proxyPid === b.lights.proxyPid
+    && a.lights.proxyPid === b.lights.proxyPid && a.lights.proxy === b.lights.proxy
     && a.git.cleanliness === b.git.cleanliness && a.git.head === b.git.head && a.git.commits === b.git.commits
     && sameList(a.paths.allowRead, b.paths.allowRead) && sameList(a.paths.allowWrite, b.paths.allowWrite)
     && sameList(a.paths.deny, b.paths.deny);

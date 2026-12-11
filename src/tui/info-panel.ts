@@ -9,7 +9,7 @@ import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
 import type { Agent, FlatEntry, RemoteEntry } from "../agents";
 import { peerLinkStateText } from "./peers-dialog";
 import {
-  agentProcessLights, PATHS_ENTRY_SEPARATOR, PATHS_LINE_LABELS, type AgentProbe, type GitStatusProbe, type ProcessPids,
+  agentProcessLights, PATHS_ENTRY_SEPARATOR, PATHS_LINE_LABELS, type AgentProbe, type GitStatusProbe, type ProcessDetails,
 } from "../agent-probe";
 import type { RepoHealthReport } from "../health-check";
 import { getStateColors } from "./color-scheme";
@@ -49,7 +49,7 @@ export interface SelectedTeamInfo {
 export type InfoSubField = "default-type" | "notes";
 
 /** The process lights as the panel draws them: each true (green), false (red) or null (unknown, grey). */
-type LightValues = ProcessPids & { cli: boolean | null; watchdog: boolean | null; tmux: boolean | null };
+type LightValues = ProcessDetails & { cli: boolean | null; watchdog: boolean | null; tmux: boolean | null };
 
 /** Every light unknown: a remote agent's before its first probe answers, and after a failed one. */
 const UNKNOWN_LIGHTS: LightValues = { cli: null, watchdog: null, tmux: null };
@@ -179,19 +179,22 @@ export class InfoPanelComponent implements Component {
   }
 
   /**
-   * The CLI, Watchdog and Tmux lights, one per line, local and remote: green
+   * The process lights, one per line, local and remote: green
    * for true, red for false, grey for null (unknown). `labelPrefix` is the
    * repo header's `Coord `.
    */
   private renderLights(lights: LightValues, cliLabel: string, width: number, labelPrefix = ""): string[] {
     const color = (alive: boolean | null) => alive === null ? DIM_GRAY : alive ? GREEN : RED;
-    const suffix = (pid: number | undefined) => pid === undefined ? "" : ` (PID ${pid})`;
+    const row = (alive: boolean | null, label: string, pid: number | undefined) => {
+      const suffix = pid === undefined ? "" : ` ${DIM_GRAY}(PID ${pid})${RESET}`;
+      return truncateToWidth(`${color(alive)}●${RESET} ${labelPrefix}${label}${suffix}`, width, "");
+    };
     return [
-      truncateToWidth(`${color(lights.cli)}●${RESET} ${labelPrefix}${cliLabel}${suffix(lights.cliPid)}`, width, ""),
-      truncateToWidth(`${color(lights.watchdog)}●${RESET} ${labelPrefix}Watchdog${suffix(lights.watchdogPid)}`, width, ""),
-      truncateToWidth(`${color(lights.tmux)}●${RESET} ${labelPrefix}Tmux${suffix(lights.tmuxPanePid)}`, width, ""),
+      row(lights.cli, cliLabel, lights.cliPid),
+      row(lights.watchdog, "Watchdog", lights.watchdogPid),
+      row(lights.tmux, "Tmux", lights.tmuxPanePid),
       ...(lights.proxyPid === undefined ? [] : [
-        truncateToWidth(`${DIM}${labelPrefix}Sandbox proxy${suffix(lights.proxyPid)}${RESET}`, width, ""),
+        row(lights.proxy ?? null, "Sandbox proxy", lights.proxyPid),
       ]),
     ];
   }

@@ -244,7 +244,7 @@ describe("InfoPanelComponent", () => {
     isPidAliveCtx.set((pid) => pid === 4242);
     panel.agent = agent;
 
-    expect(panel.render(60)[1]).toBe(`${GREEN}●${RESET} Watchdog (PID 4242)`);
+    expect(panel.render(60)[1]).toBe(`${GREEN}●${RESET} Watchdog ${DIM_GRAY}(PID 4242)${RESET}`);
 
     const narrow = panel.render(16)[1]!;
     expect(stripAnsi(narrow)).toBe("● Watchdog (PID ");
@@ -253,16 +253,16 @@ describe("InfoPanelComponent", () => {
     const epoch = 1_700_000_000;
     agent.transient.watchdog_pid_epoch = epoch;
     processStartEpochSecondsCtx.set(() => epoch + CLAUDE_PID_START_MARGIN_SECONDS + 1);
-    expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog (PID 4242)`);
+    expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog ${DIM_GRAY}(PID 4242)${RESET}`);
 
     // A zeroed transient from an operation marker has no watchdog PID.
     agent.transient.watchdog_pid = 0;
-    expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog (PID 3131)`);
+    expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog ${DIM_GRAY}(PID 3131)${RESET}`);
     delete agent.meta.watchdog_pid;
     expect(panel.render(60)[1]).toBe(`${RED}●${RESET} Watchdog`);
   });
 
-  test("labels the CLI and pane PIDs separately and shows a proxy only for kernel sandboxing", () => {
+  test("colors only the PID suffixes grey and shows a proxy stoplight for kernel sandboxing", () => {
     const panel = new InfoPanelComponent();
     const agent = makeAgent({ id: "agent-pids" });
     agent.meta.model = "codex:gpt-6.2-sol";
@@ -274,14 +274,22 @@ describe("InfoPanelComponent", () => {
     panel.liveTmuxSessions = new Set(["agent-pane"]);
     panel.tmuxPanePids = new Map([["agent-pane", 4102]]);
 
-    const rows = () => panel.render(60).map(stripAnsi);
-    expect(rows()).toContain("● Codex (PID 4101)");
-    expect(rows()).toContain("● Tmux (PID 4102)");
-    expect(rows()).toContain("Sandbox proxy (PID 4103)");
+    isPidAliveCtx.set((pid) => pid === 4101 || pid === 4103);
+    expect(panel.render(60)).toContain(`${GREEN}●${RESET} Codex ${DIM_GRAY}(PID 4101)${RESET}`);
+    expect(panel.render(60)).toContain(`${GREEN}●${RESET} Tmux ${DIM_GRAY}(PID 4102)${RESET}`);
+    expect(panel.render(60)).toContain(`${GREEN}●${RESET} Sandbox proxy ${DIM_GRAY}(PID 4103)${RESET}`);
+
+    isPidAliveCtx.set(() => false);
+    expect(panel.render(60)).toContain(`${RED}●${RESET} Sandbox proxy ${DIM_GRAY}(PID 4103)${RESET}`);
+
+    agent.meta.sandbox_proxy_pid = 0;
+    expect(panel.render(60).join("\n")).not.toContain("Sandbox proxy");
 
     agent.meta.sandbox.enabled = false;
+    agent.meta.sandbox_proxy_pid = 4103;
     agent.meta.claude_pid = "4101bad";
     panel.tmuxPanePids = new Map();
+    const rows = () => panel.render(60).map(stripAnsi);
     expect(rows()).toContain("● Codex");
     expect(rows()).toContain("● Tmux");
     expect(rows().join("\n")).not.toContain("Sandbox proxy");
@@ -552,22 +560,22 @@ describe("InfoPanelComponent", () => {
     coord.meta.claude_pid = String(process.pid); // alive
     coord.meta.watchdog_pid = 99999999; // dead
     coord.meta.tmux_session = "ib-coord-my-repo";
+    coord.meta.sandbox = { enabled: true, rawAllow: [], domains: [] };
+    coord.meta.sandbox_proxy_pid = 4321;
+    isPidAliveCtx.set(pid => pid === process.pid || pid === 4321);
     panel.repoCoordinatorAgent = coord;
     panel.liveTmuxSessions = new Set(["ib-coord-my-repo"]);
     panel.tmuxPanePids = new Map([["ib-coord-my-repo", 1234]]);
 
     const lines = panel.render(60);
     const text = lines.map(stripAnsi).join("\n");
-    expect(text).toContain(`Coord Claude (PID ${process.pid})`);
-    expect(stripAnsi(lines[1]!)).toBe("● Coord Watchdog (PID 99999999)");
-    expect(text).toContain("Coord Tmux (PID 1234)");
+    expect(lines.slice(0, 4)).toEqual([
+      `${GREEN}●${RESET} Coord Claude ${DIM_GRAY}(PID ${process.pid})${RESET}`,
+      `${RED}●${RESET} Coord Watchdog ${DIM_GRAY}(PID 99999999)${RESET}`,
+      `${GREEN}●${RESET} Coord Tmux ${DIM_GRAY}(PID 1234)${RESET}`,
+      `${GREEN}●${RESET} Coord Sandbox proxy ${DIM_GRAY}(PID 4321)${RESET}`,
+    ]);
     expect(text).toContain("/path/to/my-repo");
-    // Claude should be green (alive PID)
-    expect(lines[0]!).toContain("\x1b[32m");
-    // Watchdog should be red (dead PID)
-    expect(lines[1]!).toContain("\x1b[31m");
-    // Tmux should be green (in liveTmuxSessions)
-    expect(lines[2]!).toContain("\x1b[32m");
   });
 
   test("repo info omits coordinator stoplights when no coordinator agent", () => {
@@ -917,12 +925,12 @@ describe("agent panel, local and remote", () => {
     });
     const remotePanel = panelFor((p) => {
       p.remote = remoteRow({ id: "agent-1", nickname: "nick", manager: "gone", sandbox: "enabled" }, { orphaned: true });
-      p.remoteProbe = { lights: { cli: false, watchdog: false, tmux: true, cliPid: 12345, tmuxPanePid: 9876, proxyPid: 54321 }, git: { cleanliness: "dirty", head: "abc1234", commits: 2 },
+      p.remoteProbe = { lights: { cli: false, watchdog: false, tmux: true, cliPid: 12345, tmuxPanePid: 9876, proxyPid: 54321, proxy: false }, git: { cleanliness: "dirty", head: "abc1234", commits: 2 },
         paths: { allowRead: ["/a"], allowWrite: ["/b"], deny: [] } };
     });
     expect(lines(remotePanel)).toEqual([
       "Machine: Laptop · connected",
-      "● Claude (PID 12345)", "● Watchdog", "● Tmux (PID 9876)", "Sandbox proxy (PID 54321)", "● Git Status (abc1234, 2 commits)",
+      "● Claude (PID 12345)", "● Watchdog", "● Tmux (PID 9876)", "● Sandbox proxy (PID 54321)", "● Git Status (abc1234, 2 commits)",
       "Full id: laptop/app/agent-1", "Nickname: nick", "Type: worker", "Model: claude:sonnet",
       "Sandbox: enabled", "Paths ro: /a", "Paths rw: /b",
       "⚠ Manager not found: gone", "Summary:", "Builds the parser",
@@ -930,6 +938,10 @@ describe("agent panel, local and remote", () => {
     // The local panel's lines drawn byte for byte, below the Machine line.
     const drawn = (panel: InfoPanelComponent) => panel.render(60).filter((line) => stripAnsi(line).trim() !== "");
     expect(drawn(remotePanel).slice(1)).toEqual(drawn(localPanel));
+
+    // A peer that sends only the PID leaves the proxy's liveness unknown.
+    delete remotePanel.remoteProbe!.lights.proxy;
+    expect(drawn(remotePanel)).toContain(`${DIM_GRAY}●${RESET} Sandbox proxy ${DIM_GRAY}(PID 54321)${RESET}`);
   });
 
   test("a narrow, short remote panel keeps the agent ID and paths visible", () => {

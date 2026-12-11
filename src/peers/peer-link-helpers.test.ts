@@ -1222,9 +1222,10 @@ describe("the agent-probe reply's parser", () => {
   test("process PIDs are optional and malformed PIDs leave the rest of the probe usable", async () => {
     const known = { ...lights, cliPid: 4241, watchdogPid: 4242, tmuxPanePid: 4243, proxyPid: 4244 };
     expect(await probe({ op: "agent-probe", lights: known, git, paths })).toEqual({ lights: known, git, paths });
+    expect(await probe({ op: "agent-probe", lights: { ...known, proxy: "false" }, git, paths })).toEqual({ lights: known, git, paths });
     for (const badPid of [undefined, null, 0, -1, 1.5, 2147483648, "4242"]) {
       expect(await probe({ op: "agent-probe", lights: {
-        ...lights, cliPid: badPid, watchdogPid: badPid, tmuxPanePid: badPid, proxyPid: badPid,
+        ...lights, cliPid: badPid, watchdogPid: badPid, tmuxPanePid: badPid, proxyPid: badPid, proxy: true,
       }, git, paths })).toEqual(PROBE);
     }
   });

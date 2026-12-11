@@ -15,14 +15,17 @@ const probeOf = (head: string): AgentProbe => ({
 
 test("sameAgentProbe: equal answers draw the same panel; any light, Git Status field or path list differing does not", () => {
   const base = probeOf("h1");
+  base.lights.proxyPid = 4242;
+  base.lights.proxy = true;
   expect(sameAgentProbe(null, null)).toBe(true);
   expect(sameAgentProbe(base, null)).toBe(false);
   expect(sameAgentProbe(null, base)).toBe(false);
-  expect(sameAgentProbe(base, probeOf("h1"))).toBe(true);
+  expect(sameAgentProbe(base, structuredClone(base))).toBe(true);
   const changed: AgentProbe[] = [
     { ...base, lights: { ...base.lights, cli: null } },
     { ...base, lights: { ...base.lights, watchdog: true } },
     { ...base, lights: { ...base.lights, tmux: false } },
+    { ...base, lights: { ...base.lights, proxy: false } },
     { ...base, git: { ...base.git, cleanliness: "dirty" } },
     { ...base, git: { ...base.git, head: "h2" } },
     { ...base, git: { ...base.git, commits: 2 } },

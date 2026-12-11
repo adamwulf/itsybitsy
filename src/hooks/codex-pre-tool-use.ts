@@ -31,7 +31,7 @@
 
 import { join, resolve } from "path";
 import { realpath } from "fs/promises";
-import { isValidAgentId, shellQuote } from "../validation";
+import { isValidAgentId } from "../validation";
 import { mutateAgentMeta } from "../agents";
 import { metaCanSpawnChildren } from "../agent-types";
 import { logAgent } from "../agent-lifecycle";
@@ -51,7 +51,6 @@ import {
   extractApplyPatchPaths,
   formatDenialLog,
   loadMergedAgentTypePermissions,
-  wrapCodexShellScript,
 } from "./shared";
 import {
   accessTableDenyReason,
@@ -352,10 +351,7 @@ export async function hookCodexPreToolUse(
         write(buildCodexDenyOutput(shellDenial));
         return;
       }
-      // Codex 0.165 only rewrites exec_command.cmd. Its hidden tool workdir
-      // can differ from the turn cwd in the hook input. Force execution in
-      // the same directory our path and relationship checks use.
-      approvedToolInput = { ...toolInput, command: wrapCodexShellScript(`cd -- ${shellQuote(cwd)} || exit 1\n${gitRead ?? command}`) };
+      if (gitRead !== null) approvedToolInput = { ...toolInput, command: gitRead };
     }
 
     // Defensive session-id capture (fallback to SessionStart handler).

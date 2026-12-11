@@ -1838,7 +1838,7 @@ describe("cleanup race (regression: ENOENT 5s after an ok send)", () => {
 });
 
 describe("a finished item is never sent again", () => {
-  test("the item and its .progress are unlinked as soon as the final result is written; only the .result stays", async () => {
+  test("finishing an item unlinks it and its .progress while retaining the final result", async () => {
     let calls = 0;
     clientFetchCtx.set(async () => {
       calls += 1;
@@ -1850,12 +1850,13 @@ describe("a finished item is never sent again", () => {
     const { TELEGRAM_CHUNK_LIMIT } = await import("./telegram-client");
     const base = await drop(`${Date.now()}-f00001.txt`, "A".repeat(TELEGRAM_CHUNK_LIMIT) + "B");
     expect(await waitForFinalResult(base)).toEqual({ ok: true, message: "ok (2 parts, message_ids 1, 2)" });
-    // Well inside the 5s retention window.
+    // The queue marks the item finished after the unlinks. Reading the result
+    // can win the race with either unlink.
+    await waitFor(() => outbox.getHealth().pending === 0);
     const entries = await readdir(outboxDir);
     expect(entries).toContain(`${base}.result`);
     expect(entries).not.toContain(base);
     expect(entries).not.toContain(`${base}.progress`);
-    expect(outbox.getHealth().pending).toBe(0);
 
     await outbox.stop();
   });

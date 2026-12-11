@@ -10450,8 +10450,8 @@ export async function telegramSendFile(
 
 /**
  * Best-effort fire of the Telegram `typing` chat action. Loads the bot token
- * from config and the chat id from the on-disk cache; no-ops silently if
- * either is missing (the indicator is cosmetic — never fail the caller).
+ * from config and the chat id from the on-disk cache. Silently skips chats
+ * that are missing or no longer allowlisted.
  * Never throws, never logs.
  *
  * Used by the Claude and Codex system coordinator hooks.
@@ -10466,6 +10466,8 @@ export async function telegramFireTypingAction(): Promise<void> {
     if (token === "") return;
     const chatId = await readCachedChatId();
     if (chatId === null || chatId === "") return;
+    const { isAllowed } = await import("./channels/access");
+    if (!await isAllowed(chatId, undefined)) return;
     const { TelegramClient } = await import("./channels/telegram-client");
     const client = new TelegramClient({ token });
     await client.sendChatAction({ chat_id: chatId, action: "typing" });

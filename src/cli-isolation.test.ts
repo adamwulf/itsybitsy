@@ -1166,6 +1166,10 @@ describe("CLI routing cannot reach a live agent", () => {
         join(cli.home, ".itsybitsy", "channels", "telegram", "chat-id-cache.json"),
         JSON.stringify({ chat_id: "12345", cached_at: "2026-01-01T00:00:00Z" }),
       );
+      await Bun.write(
+        join(cli.home, ".itsybitsy", "channels", "telegram", "access.json"),
+        JSON.stringify({ allowed_chat_ids: ["12345"], allowed_user_ids: [] }),
+      );
       const seen = await cli.run(["tgtyping"], { expectViolations: true });
       expect(seen.exitCode).toBe(0);
       expect(seen.stderr).toBe("");

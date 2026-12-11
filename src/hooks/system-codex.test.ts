@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { addChat } from "../channels/access";
 import { writeCachedChatId } from "../channels/chat-id-cache";
 import { fetchCtx } from "../channels/telegram-client";
 import { coordinatorSpawnCtx, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, resetCoordinatorHome, setCoordinatorHome, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
@@ -199,6 +200,7 @@ describe("system Codex hooks", () => {
       channels: { telegram: { bot_token: "TESTTOKEN" } },
     }));
     await writeCachedChatId("12345");
+    await addChat("12345");
     const requests: Array<{ method: string; action: unknown }> = [];
     fetchCtx.set(async (input, init) => {
       requests.push({ method: String(input).split("/").at(-1)!, action: JSON.parse(init?.body as string) });
@@ -259,6 +261,7 @@ describe("system Codex hooks", () => {
       channels: { telegram: { bot_token: "TESTTOKEN" } },
     }));
     await writeCachedChatId("12345");
+    await addChat("12345");
     const stdin = JSON.stringify({ cwd: home, session_id: session, hook_event_name: "PreModelRequest" });
     for (const agentId of ["@system", "worker"]) {
       const result = await runIsolatedCli(["hooks", "codex-pre-model-request", agentId], {

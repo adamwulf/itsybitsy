@@ -18473,12 +18473,16 @@ describe("telegramFireTypingAction (native)", () => {
     setUserConfigPath(join(homeDir, "config.json"));
     const { setStateDir } = await import("./channels/chat-id-cache");
     setStateDir(join(homeDir, "channels", "telegram"));
+    const access = await import("./channels/access");
+    access.setStateDir(join(homeDir, "channels", "telegram"));
   });
 
   afterEach(async () => {
     resetUserConfigPath();
     const { resetStateDir } = await import("./channels/chat-id-cache");
     resetStateDir();
+    const access = await import("./channels/access");
+    access.resetStateDir();
     const { fetchCtx } = await import("./channels/telegram-client");
     fetchCtx.reset();
     await rm(homeDir, { recursive: true, force: true });
@@ -18507,13 +18511,15 @@ describe("telegramFireTypingAction (native)", () => {
     expect(called).toBe(false);
   });
 
-  test("fires sendChatAction with chat_id + typing action when fully configured", async () => {
+  test("fires sendChatAction for the cached chat until access is revoked", async () => {
     await Bun.write(
       join(homeDir, "config.json"),
       JSON.stringify({ channels: { telegram: { bot_token: "TESTTOKEN" } } }),
     );
     const { writeCachedChatId } = await import("./channels/chat-id-cache");
     await writeCachedChatId("12345");
+    const { addChat, removeChat } = await import("./channels/access");
+    await addChat("12345");
 
     const { fetchCtx } = await import("./channels/telegram-client");
     let capturedUrl: string | undefined;
@@ -18533,6 +18539,11 @@ describe("telegramFireTypingAction (native)", () => {
     const body = JSON.parse(capturedBody ?? "{}");
     expect(body.chat_id).toBe("12345");
     expect(body.action).toBe("typing");
+
+    await removeChat("12345");
+    capturedUrl = undefined;
+    await telegramFireTypingAction();
+    expect(capturedUrl).toBeUndefined();
   });
 
   test("never throws even when fetch rejects", async () => {
@@ -18542,6 +18553,8 @@ describe("telegramFireTypingAction (native)", () => {
     );
     const { writeCachedChatId } = await import("./channels/chat-id-cache");
     await writeCachedChatId("99");
+    const { addChat } = await import("./channels/access");
+    await addChat("99");
     const { fetchCtx } = await import("./channels/telegram-client");
     fetchCtx.set(async () => { throw new Error("boom"); });
     const { telegramFireTypingAction } = await import("./ib-commands");

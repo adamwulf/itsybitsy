@@ -768,7 +768,7 @@ The Telegram dispatcher binds `/clear` and `/compact` to the verified pane and c
 
 ### 4.7 Telegram typing indicator
 
-The system coordinator sends Telegram's short-lived typing action using the configured bot token and cached chat ID. Claude triggers it on prompt submission and after tool calls. The Codex CLI triggers it in a background `PreModelRequest` hook before inference, including after tool calls when the model resumes. The hook requires the verified system coordinator launch and session. Telegram failures are silent and the action expires on its own.
+The system coordinator sends Telegram's short-lived typing action using the configured bot token and cached chat ID. The chat must be on the current allowlist. Claude triggers it on prompt submission and after tool calls. The Codex CLI triggers it in a background `PreModelRequest` hook before inference, including after tool calls when the model resumes. The hook requires the verified system coordinator launch and session. Telegram failures are silent and the action expires on its own.
 
 After installing the updated `ib`, relaunch `ib watch` with that binary. With the system coordinator selected, press `R` to load the new hook flags and resume the saved conversation when available.
 

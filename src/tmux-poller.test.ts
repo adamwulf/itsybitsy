@@ -10,7 +10,7 @@ import {
   probeTmuxPane,
   killTmuxSessionResult,
   hasAttachedClient,
-  listSingleLiveTmuxPanePids,
+  readTmuxInfoInventory,
   spawnCtx,
   expandTabs,
 } from "./tmux-poller";
@@ -51,9 +51,32 @@ test("pane inventory identifies the launcher only for a live single-pane session
   const rows = ["one\t4101\t0", "many\t4201\t0", "dead\t4301\t1", "many\t4202\t1", "invalid\t0\t0"];
   mockSpawn(rows.join("\n"), 0);
   try {
-    expect(await listSingleLiveTmuxPanePids()).toEqual(new Map([["one", 4101]]));
+    expect(await readTmuxInfoInventory()).toEqual({
+      sessions: new Set(["one", "many", "dead", "invalid"]),
+      panePids: new Map([["one", 4101]]),
+    });
     mockSpawn(rows[0]!, 1);
-    expect(await listSingleLiveTmuxPanePids()).toEqual(new Map());
+    expect(await readTmuxInfoInventory()).toBeNull();
+  } finally {
+    spawnCtx.reset();
+  }
+});
+
+test("pane inventory stops a hung query and returns no observation", async () => {
+  const exit = Promise.withResolvers<number>();
+  const signals: string[] = [];
+  spawnCtx.set(() => ({
+    stdout: new ReadableStream(),
+    stderr: new ReadableStream(),
+    exited: exit.promise,
+    kill: signal => {
+      signals.push(String(signal));
+      exit.resolve(137);
+    },
+  }));
+  try {
+    expect(await readTmuxInfoInventory()).toBeNull();
+    expect(signals).toEqual(["SIGKILL"]);
   } finally {
     spawnCtx.reset();
   }

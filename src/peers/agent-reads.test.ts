@@ -557,6 +557,7 @@ describe("agent-probe over real git repos", () => {
     const agent = (id: string, manager: string | null) => {
       const a = makeAgent({ id, repoName: "App", repoRegistryName: "App", repoPath: repo, state: "running" });
       a.meta.manager = manager;
+      a.meta.claude_pid = "";
       return a;
     };
     clean = agent("clean", null);

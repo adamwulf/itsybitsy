@@ -757,7 +757,7 @@ describe("agent-probe over real git repos", () => {
     } finally { gitStatusSpawnCtx.reset(); }
   });
 
-  test("the lights are the local panel's: the CLI's PID alive since its write, the watchdog's PID alive, the tmux session live", async () => {
+  test("the CLI, watchdog, tmux and proxy lights match the local panel", async () => {
     const agent = (id: string, meta: Partial<Agent["meta"]>) => {
       const a = makeAgent({ id, repoRegistryName: "App", repoPath: repo });
       Object.assign(a.meta, meta);
@@ -776,7 +776,7 @@ describe("agent-probe over real git repos", () => {
     halfLit.transient = { watchdog_pid: 2222 } as Agent["transient"];
     const recycledWatchdog = agent("recycled-watchdog", { claude_pid: "", watchdog_pid: 2222, tmux_session: "" });
     recycledWatchdog.transient = { watchdog_pid: 7777, watchdog_pid_epoch: EPOCH } as Agent["transient"];
-    isPidAliveCtx.set(pid => [1111, 2222, 5555, 6666, 7777].includes(pid));
+    isPidAliveCtx.set(pid => [1111, 2222, 3344, 5555, 6666, 7777].includes(pid));
     const starts: Record<string, number> = { 1111: EPOCH + 5, 5555: EPOCH + 3600, 7777: EPOCH + 3600 };
     const { spawn, ps } = psStandIn(pid => ["echo", lstart(starts[pid]!)]);
     live.add("ib-lit");
@@ -785,7 +785,7 @@ describe("agent-probe over real git repos", () => {
     const side = serve(probeReaders(all, { ...BOUNDS, spawn }, [], () => panePids));
     try {
       expect((await requestAgentProbe(side.a, "app", "lit")).lights).toEqual({
-        cli: true, watchdog: true, tmux: true, cliPid: 1111, watchdogPid: 2222, tmuxPanePid: 2233, proxyPid: 3344,
+        cli: true, watchdog: true, tmux: true, cliPid: 1111, watchdogPid: 2222, tmuxPanePid: 2233, proxyPid: 3344, proxy: true,
       });
       expect((await requestAgentProbe(side.a, "app", "reused")).lights).toEqual({ ...NO_LIGHTS, cliPid: 5555 });
       expect((await requestAgentProbe(side.a, "app", "legacy")).lights).toEqual({ ...NO_LIGHTS, cli: true, cliPid: 6666 });
@@ -1034,7 +1034,7 @@ describe("agent-probe over real git repos", () => {
       panes = new Map([[session, 7777]]);
       await Bun.write(gate, "");
       expect(await probe).toEqual({
-        lights: { ...NO_LIGHTS, tmux: true, cliPid: 3333, watchdogPid: 4444, tmuxPanePid: 7777, proxyPid: 5555 },
+        lights: { ...NO_LIGHTS, tmux: true, cliPid: 3333, watchdogPid: 4444, tmuxPanePid: 7777, proxyPid: 5555, proxy: false },
         git, paths: NO_PATHS,
       });
       // The session ended while the second probe's git was held.

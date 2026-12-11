@@ -76,7 +76,7 @@ import {
   isSharedAgent, MAX_PEER_DENIALS, PEER_LOG_FILE_NAMES, PEER_LOG_WINDOW_LIMITS,
   type AgentLogRead, type AgentTextRead, type PeerDenials, type PeerLogFile, type PeerLogReply, type PeerLogWindow, type PeerLogWindowRequest,
 } from "./agent-reads";
-import { isProcessPid, MAX_GIT_HEAD_CHARS, pathsProjection, type AgentProbe, type GitStatusProbe, type ProbeLights, type ProcessPids } from "../agent-probe";
+import { isProcessPid, MAX_GIT_HEAD_CHARS, pathsProjection, type AgentProbe, type GitStatusProbe, type ProbeLights, type ProcessDetails } from "../agent-probe";
 import { isSafeCloneRelPath } from "../clone-repo";
 import { PairProtocolError, type PairCloseInfo, type PairConnection, type PairStream } from "./pairing";
 import { shortPeerId } from "./store";
@@ -402,20 +402,20 @@ const isProbeHead = (value: unknown): value is string =>
 /** A commit count as an `agent-probe` reply carries it: a safe integer from 0. */
 const isProbeCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 
-function probePids(value: Partial<Record<keyof ProcessPids, unknown>>): ProcessPids {
-  const { cliPid, watchdogPid, tmuxPanePid, proxyPid } = value;
+function probeProcessDetails(value: Partial<Record<keyof ProcessDetails, unknown>>): ProcessDetails {
+  const { cliPid, watchdogPid, tmuxPanePid, proxyPid, proxy } = value;
   return {
     ...(isProcessPid(cliPid) && { cliPid }),
     ...(isProcessPid(watchdogPid) && { watchdogPid }),
     ...(isProcessPid(tmuxPanePid) && { tmuxPanePid }),
-    ...(isProcessPid(proxyPid) && { proxyPid }),
+    ...(isProcessPid(proxyPid) && { proxyPid, ...(typeof proxy === "boolean" && { proxy }) }),
   };
 }
 
 /**
  * An `agent-probe` reply: the three lights (the CLI's null while unknown),
- * the optional process PIDs, the three Git Status fields and the three path
- * lists. A head outside 1 to {@link MAX_GIT_HEAD_CHARS} hex digits or a count
+ * optional PIDs and proxy light, the three Git Status fields and the three
+ * path lists. A head outside 1 to {@link MAX_GIT_HEAD_CHARS} hex digits or a count
  * outside the nonnegative safe integers is sent as null. The path lists are
  * cut by {@link pathsProjection} to what the panel shows.
  */
@@ -427,7 +427,7 @@ function encodeProbeReply({ lights, git, paths }: AgentProbe): Uint8Array {
       cli: typeof lights.cli === "boolean" ? lights.cli : null,
       watchdog: lights.watchdog,
       tmux: lights.tmux,
-      ...probePids(lights),
+      ...probeProcessDetails(lights),
     },
     git: {
       cleanliness: git.cleanliness === "clean" || git.cleanliness === "dirty" ? git.cleanliness : null,
@@ -998,13 +998,13 @@ const isObject = (value: unknown): value is Record<string, unknown> => typeof va
 
 /**
  * Received process lights: three required booleans, the CLI's also null
- * (unknown); null when they are not. Other keys are dropped.
+ * (unknown); null when they are not. Process details are optional.
  */
 function parseProbeLights(value: unknown): ProbeLights | null {
   if (!isObject(value)) return null;
   const { cli, watchdog, tmux } = value;
   if (!(cli === null || typeof cli === "boolean") || typeof watchdog !== "boolean" || typeof tmux !== "boolean") return null;
-  return { cli, watchdog, tmux, ...probePids(value) };
+  return { cli, watchdog, tmux, ...probeProcessDetails(value) };
 }
 
 /** A received Git Status line: each of its three fields required, null or one the host may send; null when it is not one. Other keys are dropped. */

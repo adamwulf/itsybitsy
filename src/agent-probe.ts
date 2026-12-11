@@ -1,6 +1,6 @@
 /**
  * The info panel's live fields of one agent (SPEC §11.4): its process lights
- * (CLI, Watchdog, Tmux), its Git Status line and its Paths lines. A local
+ * (CLI, Watchdog, Tmux, Sandbox proxy), its Git Status line and its Paths lines. A local
  * agent's panel computes them on this machine; a paired machine's agent gets
  * them from the `agent-probe` op, which its own machine answers with this
  * same code (plan Phase 9, SPEC §20.4).
@@ -14,11 +14,13 @@ import type { WorktreeCleanliness } from "./git-status";
 import type { PathsConfig } from "./sandbox";
 import { kernelSandboxStatus } from "./agent-cli";
 
-export interface ProcessPids {
+export interface ProcessDetails {
   cliPid?: number;
   watchdogPid?: number;
   tmuxPanePid?: number;
   proxyPid?: number;
+  /** Whether the recorded sandbox proxy PID is alive, when checked. */
+  proxy?: boolean;
 }
 
 /** Agent records and tmux observations published together by the watcher. */
@@ -145,7 +147,7 @@ export function pathsProjection(paths: PathsConfig): PathsConfig {
 }
 
 /** Whether each of an agent's processes is alive: the info panel's green or red lights. */
-export interface ProcessLights extends ProcessPids {
+export interface ProcessLights extends ProcessDetails {
   /** The agent CLI's process (`claude_pid`, written by every CLI's spawn), checked against its PID-write time. */
   cli: boolean;
   /** The agent's watchdog process. */
@@ -194,7 +196,7 @@ export const MAX_GIT_HEAD_CHARS = 64;
  * The process lights of `agent` now, as the local info panel draws them:
  * the CLI's PID alive and started no later than its PID-write time allows,
  * the watchdog's observed PID and whether it is alive, and the tmux session
- * among `liveTmuxSessions`.
+ * among `liveTmuxSessions`, plus the recorded sandbox proxy PID's liveness.
  */
 export function agentProcessLights(agent: Agent, liveTmuxSessions: ReadonlySet<string>, panePid?: number): ProcessLights {
   const claudePid = cliPid(agent);
@@ -202,7 +204,7 @@ export function agentProcessLights(agent: Agent, liveTmuxSessions: ReadonlySet<s
   const identity = watchdogIdentity(agent);
   const watchdog = identity !== null && isPidAliveSinceCtx.fn(identity.watchdogPid, identity.epoch);
   const tmux = tmuxLight(agent, liveTmuxSessions);
-  return { cli, watchdog, tmux, ...observedPids(agent, claudePid, identity?.watchdogPid, tmux ? panePid : undefined) };
+  return { cli, watchdog, tmux, ...observedProcessDetails(agent, claudePid, identity?.watchdogPid, tmux ? panePid : undefined) };
 }
 
 /** The agent CLI's PID (`claude_pid`), NaN when it has none. */
@@ -216,13 +218,13 @@ function cliPid(agent: Agent): number {
 export const isProcessPid = (value: unknown): value is number =>
   typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 2147483647;
 
-function observedPids(agent: Agent, cli: number, watchdog: number | undefined, pane: number | undefined): ProcessPids {
-  const proxy = agent.meta.sandbox_proxy_pid;
+function observedProcessDetails(agent: Agent, cli: number, watchdog: number | undefined, pane: number | undefined): ProcessDetails {
+  const proxyPid = agent.meta.sandbox_proxy_pid;
   return {
     ...(isProcessPid(cli) && { cliPid: cli }),
     ...(watchdog !== undefined && { watchdogPid: watchdog }),
     ...(isProcessPid(pane) && { tmuxPanePid: pane }),
-    ...(kernelSandboxStatus(agent.meta) === "enabled" && isProcessPid(proxy) && { proxyPid: proxy }),
+    ...(kernelSandboxStatus(agent.meta) === "enabled" && isProcessPid(proxyPid) && { proxyPid, proxy: isPidAliveCtx.fn(proxyPid) }),
   };
 }
 
@@ -278,6 +280,6 @@ export async function probeProcessLights(agent: Agent, liveTmuxSessions: Readonl
     cli,
     watchdog: watchdogAlive,
     tmux,
-    ...observedPids(agent, pid, identity?.watchdogPid, tmux ? panePid : undefined),
+    ...observedProcessDetails(agent, pid, identity?.watchdogPid, tmux ? panePid : undefined),
   };
 }

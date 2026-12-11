@@ -1297,6 +1297,7 @@ describe("transient failures are retried inline", () => {
       ok: false,
       message: "sendMessage failed: Bad Request: chat not found",
     });
+    await waitFor(() => outbox.getHealth().pending === 0);
     expect(calls).toBe(1);
     expect(sleeps).toEqual([]);
     expect(outbox.getHealth()).toEqual({ pending: 0, stalled: false, lastError: null, lastErrorAt: null });

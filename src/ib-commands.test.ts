@@ -10392,11 +10392,11 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
 
     const pauseCalls: string[][] = [];
     const transitionEvents: string[] = [];
-    // No live session to kill — pause proceeds to writeAgentState('stopped').
+    // The pause fixture confirms teardown before the policy transition.
     setKillPauseSpawnRunner((cmd: string[]) => {
       pauseCalls.push(cmd);
       transitionEvents.push("pause");
-      return makeSpawnResult("", 1);
+      return makeSpawnResult("", cmd.includes("kill-session") ? 0 : 1);
     });
     setSandboxRefreshMetaMutateForTesting(async (dir, mutator) => {
       transitionEvents.push("policy");
@@ -10432,8 +10432,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       resetKillPauseSpawnRunner();
       setSandboxRefreshMetaMutateForTesting(null);
     }
-    // The pause path ran (its has-session probe fired on the kill/pause runner).
-    expect(pauseCalls.some((c) => c.join(" ").includes("has-session"))).toBe(true);
+    expect(pauseCalls.some((c) => c.includes("kill-session"))).toBe(true);
     expect(transitionEvents.indexOf("pause")).toBeLessThan(transitionEvents.indexOf("policy"));
     expect(transitionEvents.slice(transitionEvents.indexOf("policy"))).toEqual(["policy", "restart", "notice"]);
     const log = await Bun.file(join(agentDir, "agent.log")).text();

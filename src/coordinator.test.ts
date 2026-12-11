@@ -2661,6 +2661,9 @@ describe("waitForCoordinatorReady", () => {
     // never touches the real ~/.itsybitsy/watch.log.
     logDir = await mkdtemp(join(tmpdir(), "ready-poll-log-"));
     logPath = join(logDir, "watch.log");
+    // A live Codex launch record would select Codex readiness instead of the
+    // Claude pane markers exercised here.
+    setUserHome(logDir);
     setWatchLogPath(logPath);
   });
 
@@ -2668,6 +2671,7 @@ describe("waitForCoordinatorReady", () => {
     tmuxSpawnCtx.reset();
     resetCoordinatorSleepFn();
     resetWatchLogPath();
+    resetUserHome();
     await rm(logDir, { recursive: true, force: true });
   });
 

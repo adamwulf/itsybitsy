@@ -6951,34 +6951,13 @@ describe("coordinator TmuxPoller (Phase 47c)", () => {
 
 describe("coordinator lifecycle (Phase 47f)", () => {
   test("R key triggers restartSystemCoordinator when coordinator is focused", async () => {
-    // ESCAPE-VECTOR REGRESSION GUARD. This test formerly pressed R and returned
-    // WITHOUT awaiting the restart, leaking a live async kill-then-recreate into
-    // whichever test ran next:
-    //
-    //   R → handleResume → handleRestartSystemCoordinator →
-    //       executeAndRefresh(async () => { await restartSystemCoordinator(); … })
-    //
-    // restartSystemCoordinator() synchronously launches a REAL `tmux kill-session
-    // -t ib-coordinator` (its first line runs before the first await), then its
-    // ensureSystemCoordinator() continuation resolves the home dir and recreates
-    // `ib-coordinator` there. Un-awaited, that continuation resolved LATER —
-    // while a subsequent new-agent test had pointed the home dir at a temp
-    // `ib-na-home-*` — so the coordinator was recreated inside that unrelated
-    // test's temp home. The file-scope afterEach only stops poller timers, so it
-    // never caught this dangling promise.
-    //
-    // The fix pins the vector two ways: inject a coordinator spawn mock so no
-    // real tmux runs and ensureSystemCoordinator short-circuits (has-session → 0)
-    // before it writes anything in the home dir, and AWAIT flushPendingActions so the
-    // full kill-then-recreate completes inside this test instead of escaping.
     const dashboard = makeDashboard();
     const { coordinatorSpawnCtx } = await import("../coordinator");
+    // Use the embedded default model and keep the restart's files in the fixture.
+    const tempHome = await mkdtemp(join(tmpdir(), "dash-coordinator-restart-"));
+    setUserHome(tempHome);
     const coordCommands: string[][] = [];
-    // Exit 0 for every command: `tmux has-session` → 0 makes
-    // ensureSystemCoordinator believe the session is already live and return
-    // immediately, so it only checks the home dir for a bounce marker and never
-    // writes coordinator files; `tmux kill-session` → 0 is a recorded no-op
-    // instead of a real kill.
+    // Record the kill and report an existing session to stop before launch.
     coordinatorSpawnCtx.set((cmd: string[]) => {
       coordCommands.push([...cmd]);
       return makeSpawnResult(0);
@@ -6998,8 +6977,7 @@ describe("coordinator lifecycle (Phase 47f)", () => {
       // to handleRestartSystemCoordinator, which queues the restart via
       // executeAndRefresh.
       dashboard.handleInput("R");
-      // Drain the queued restart so it runs to completion HERE. Without this
-      // await the kill-then-recreate escapes into a later test (see header).
+      // Drain the restart before restoring the home and spawn overrides.
       await dashboard.flushPendingActions();
 
       // Proof the restart ran to completion within the test: kill-session was
@@ -7009,6 +6987,8 @@ describe("coordinator lifecycle (Phase 47f)", () => {
       expect(dashboard.notice).toBe("System coordinator restart did not reach readiness");
     } finally {
       coordinatorSpawnCtx.reset();
+      resetUserHome();
+      await rm(tempHome, { recursive: true, force: true });
     }
   });
 

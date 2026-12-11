@@ -15,6 +15,7 @@ import { join } from "node:path";
 import type { Agent } from "../agents";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { agentDir, agentWorktree } from "../runtime-names";
+import { processGroupHelperReady, startProcessGroupHelper, useProcessGroupAssertions } from "../test-process-group";
 import { makeAgent, waitFor } from "../test-utils";
 import type { SpawnFn, SpawnResult } from "../types";
 import { readAgentProbe, type DeadlineTimer } from "./agent-reads";
@@ -428,15 +429,8 @@ describe("the manager base (O) over real git repos", () => {
 
   // --- The host's bounds: a stand-in for one git command, its own process group, and the deadline seam.
 
-  /**
-   * A git that starts a helper which outlives it, as an external program
-   * would: `sleep 60` in the background, its pid written to `pidFile`, then
-   * `sleep 60` itself.
-   */
-  const helperGit = (pidFile: string) => ["sh", "-c", `sleep 60 & echo $! > '${pidFile}'; sleep 60`];
-  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const helperPid = async (pidFile: string) => Number((await Bun.file(pidFile).text()).trim());
-  const helperReady = async (pidFile: string) => await Bun.file(pidFile).exists() && (await Bun.file(pidFile).text()).trim() !== "";
+  const helperGit = (pidFile: string) => ["sh", "-c", startProcessGroupHelper(pidFile) + "\nexec sleep 60"];
+  const expectGroupsStopped = useProcessGroupAssertions();
 
   /** The git subcommand of a capture command: `git -C <tree> [-c k=v]… <sub> …`. */
   const subcommand = (cmd: string[]) => {
@@ -498,12 +492,12 @@ describe("the manager base (O) over real git repos", () => {
     try {
       const reply = rawRequest(side.a, { op: "agent-diff", repo: "app", id: "worker", base });
       // The deadline passes once the commands before it are done and the held git runs with its helper started.
-      await waitFor(async () => procs.length === 1 && await helperReady(pidFile), { message: "the stand-in git and its helper" });
+      await waitFor(async () => procs.length === 1 && await processGroupHelperReady(pidFile), { message: "the stand-in git and its helper" });
       deadline.fire();
       expect(decode(await reply)).toEqual({ op: "error", reason: "Agent diff took longer than 0.3 s" });
       // Reaped before the reply went out, and its helper gone.
       expect(procs[0]!.signalCode).toBe("SIGKILL");
-      expect(alive(await helperPid(pidFile))).toBe(false);
+      await expectGroupsStopped(pidFile, procs);
       expect(spawned).toEqual([...ran]);
       await Bun.sleep(100);
       expect(spawned).toEqual([...ran]);
@@ -552,12 +546,12 @@ describe("the manager base (O) over real git repos", () => {
       const stream = await side.a.openBi();
       await stream.writeAll(new TextEncoder().encode(JSON.stringify({ op: "agent-diff", repo: "app", id: "worker", base })));
       await stream.finish();
-      await waitFor(async () => procs.length === 1 && await helperReady(pidFile), { message: "the stand-in git and its helper" });
+      await waitFor(async () => procs.length === 1 && await processGroupHelperReady(pidFile), { message: "the stand-in git and its helper" });
       side.a.close(PEER_CLOSE.done, "requester gone");
       // The capture gives up only once git and its helper are gone.
       await expect(captures[0]!).rejects.toThrow("Peer connection closed");
       expect(procs[0]!.signalCode).toBe("SIGKILL");
-      expect(alive(await helperPid(pidFile))).toBe(false);
+      await expectGroupsStopped(pidFile, procs);
       await Bun.sleep(100);
       expect(spawned).toEqual(base === "main" ? ["merge-base", "patch"] : MANAGER_COMMANDS.slice(0, 4));
       expect(side.written).toEqual([]);

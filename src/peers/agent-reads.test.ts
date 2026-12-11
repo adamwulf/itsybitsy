@@ -23,6 +23,7 @@ import { diffAgent, diffStatusSpawnCtx, statusAgent } from "../ib-commands";
 import { agentWorktree } from "../runtime-names";
 import { resolvePathsConfig, type PathsConfig } from "../sandbox";
 import { isSandboxedProcess } from "../sandbox-detect";
+import { processGroupHelperReady, startProcessGroupHelper, useProcessGroupAssertions } from "../test-process-group";
 import { makeAgent, waitFor } from "../test-utils";
 import { runCmd, type SpawnFn, type SpawnResult } from "../types";
 import {
@@ -110,28 +111,7 @@ const decode = (bytes: Uint8Array) => JSON.parse(new TextDecoder().decode(bytes)
 const commit = (cwd: string, message: string) =>
   Bun.$`git -c user.name=test -c user.email=test@example.org -c commit.gpgsign=false commit -qm ${message}`.cwd(cwd).quiet();
 
-/**
- * A git that starts a helper which outlives it, as an external diff or a
- * textconv filter that starts a long-lived child would: `sleep 60` in the
- * background, its pid written to `pidFile`, then `then`.
- */
-const helperGit = (pidFile: string, then: string) => ["sh", "-c", `sleep 60 & echo $! > '${pidFile}'; ${then}`];
-
-/** Whether process `pid` still exists. */
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** The helper's pid, from its `pidFile`. */
-const helperPid = async (pidFile: string) => Number((await Bun.file(pidFile).text()).trim());
-
-/** Whether the helper has written its pid to `pidFile`. */
-const helperReady = async (pidFile: string) => await Bun.file(pidFile).exists() && (await Bun.file(pidFile).text()).trim() !== "";
+const helperGit = (pidFile: string, then: string) => ["sh", "-c", startProcessGroupHelper(pidFile) + "\nexec " + then];
 
 /**
  * A read's deadline that only the test fires: `deadlineTimer` is the bounds'
@@ -158,6 +138,7 @@ function testDeadline() {
 }
 
 describe("DIFF and STATUS over real git repos", () => {
+  const expectGroupsStopped = useProcessGroupAssertions();
   let root: string;
   let repo: string;
   let worker: Agent;
@@ -298,13 +279,13 @@ describe("DIFF and STATUS over real git repos", () => {
       try {
         const reply = rawRequest(side.a, { op, repo: "app", id: "worker" });
         // The deadline passes once merge-base is done and git hangs in the command under test, its helper started.
-        await waitFor(async () => procs.length === 1 && await helperReady(pidFile), { message: "the stand-in git and its helper" });
+        await waitFor(async () => procs.length === 1 && await processGroupHelperReady(pidFile), { message: "the stand-in git and its helper" });
         deadline.fire();
         expect(decode(await reply)).toEqual({ op: "error", reason: `${what} took longer than 0.3 s` });
         // Reaped before the reply went out: its exit is already known, and its helper is gone.
         expect(procs).toHaveLength(1);
         expect(procs[0]!.signalCode).toBe("SIGKILL");
-        expect(alive(await helperPid(pidFile))).toBe(false);
+        await expectGroupsStopped(pidFile, procs);
         expect(spawned.map(cmd => cmd[3])).toEqual(["merge-base", sub]);
         await Bun.sleep(100);
         expect(spawned).toHaveLength(2);
@@ -383,13 +364,13 @@ describe("DIFF and STATUS over real git repos", () => {
       const side = serve(boundedReaders({ deadlineMs: 60_000, maxBytes: PEER_MAX_REPLY_BYTES, spawn }, reads));
       try {
         await sendRequest(side.a, { op, repo: "app", id: "worker" });
-        await waitFor(async () => procs.length === 1 && await Bun.file(pidFile).exists() && (await Bun.file(pidFile).text()).trim() !== "",
+        await waitFor(async () => procs.length === 1 && await processGroupHelperReady(pidFile),
           { message: "the stand-in git and its helper" });
         side.a.close(PEER_CLOSE.done, "requester gone");
         // The read gives up only once git and its helper are gone.
         await expect(reads[0]!).rejects.toThrow("Peer connection closed");
         expect(procs[0]!.signalCode).toBe("SIGKILL");
-        expect(alive(await helperPid(pidFile))).toBe(false);
+        await expectGroupsStopped(pidFile, procs);
         await Bun.sleep(100);
         expect(spawned.map(cmd => cmd[3])).toEqual(["merge-base", sub]);
         expect(side.written).toEqual([]);
@@ -407,7 +388,7 @@ describe("DIFF and STATUS over real git repos", () => {
         expect(shown.filter(line => line.startsWith("+"))).toContain("+line");
         expect(procs.length).toBeGreaterThan(0);
         expect(procs.every(proc => proc.signalCode === "SIGKILL")).toBe(true);
-        expect(alive(await helperPid(pidFile))).toBe(false);
+        await expectGroupsStopped(pidFile, procs);
       } finally { await side.close(); }
     });
 
@@ -415,18 +396,24 @@ describe("DIFF and STATUS over real git repos", () => {
     // core.fsmonitor names a hook that git status runs and waits for: it starts a child and blocks.
     const hook = join(root, "fsmonitor-hook.sh");
     const pidFile = join(root, "fsmonitor-child.pid");
-    await Bun.write(hook, `#!/bin/sh\nsleep 60 &\necho $! > '${pidFile}'\nsleep 60\n`);
+    await Bun.write(hook, "#!/bin/sh\n" + startProcessGroupHelper(pidFile) + "\nwait\n");
     await chmod(hook, 0o755);
-    const spawn = gitWithConfig({ "core.fsmonitor": hook });
+    const git = gitWithConfig({ "core.fsmonitor": hook });
+    const procs: SpawnResult[] = [];
+    const spawn: SpawnFn = (cmd, opts) => {
+      const proc = git(cmd, opts);
+      if (cmd[3] === "status") procs.push(proc);
+      return proc;
+    };
     const deadline = testDeadline();
     const side = serve(boundedReaders({ deadlineMs: 2000, maxBytes: PEER_MAX_REPLY_BYTES, spawn, deadlineTimer: deadline.deadlineTimer }));
     try {
       const reply = rawRequest(side.a, { op: "agent-status", repo: "app", id: "worker" });
       // The deadline passes once git status runs the hook and the hook has started its child.
-      await waitFor(() => helperReady(pidFile), { message: "the fsmonitor hook and its child" });
+      await waitFor(() => processGroupHelperReady(pidFile), { message: "the fsmonitor hook and its child" });
       deadline.fire();
       expect(decode(await reply)).toEqual({ op: "error", reason: "Agent status took longer than 2 s" });
-      expect(alive(await helperPid(pidFile))).toBe(false);
+      await expectGroupsStopped(pidFile, procs);
     } finally { await side.close(); }
   });
 
@@ -519,6 +506,7 @@ describe("DIFF and STATUS over real git repos", () => {
 });
 
 describe("agent-probe over real git repos", () => {
+  const expectGroupsStopped = useProcessGroupAssertions();
   let root: string;
   let repo: string;
   let clean: Agent;
@@ -903,13 +891,13 @@ describe("agent-probe over real git repos", () => {
       const probe = requestAgentProbe(side.a, "app", "clean");
       // The deadline passes once ps hangs with its helper started. The lights
       // come after the three gits, so by then each of their fields is final.
-      await waitFor(async () => procs.length === 1 && await helperReady(pidFile), { message: "the stand-in ps and its helper" });
+      await waitFor(async () => procs.length === 1 && await processGroupHelperReady(pidFile), { message: "the stand-in ps and its helper" });
       deadline.fire();
       expect(await probe)
-        .toEqual({ lights: { cli: null, watchdog: false, tmux: true }, git: { cleanliness: "clean", head, commits: 2 }, paths: NO_PATHS });
+        .toEqual({ lights: { cli: null, cliPid: 1111, watchdog: false, tmux: true }, git: { cleanliness: "clean", head, commits: 2 }, paths: NO_PATHS });
       expect(procs).toHaveLength(1);
       expect(procs[0]!.signalCode).toBe("SIGKILL");
-      expect(alive(await helperPid(pidFile))).toBe(false);
+      await expectGroupsStopped(pidFile, procs);
       expect(readCachedProcessStart(1111)).toBeUndefined();
     } finally { await side.close(); }
   });
@@ -922,12 +910,12 @@ describe("agent-probe over real git repos", () => {
     const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, deadlineMs: 60_000, spawn }, reads));
     try {
       await sendRequest(side.a, { op: "agent-probe", repo: "app", id: "clean" });
-      await waitFor(async () => procs.length === 1 && await Bun.file(pidFile).exists() && (await Bun.file(pidFile).text()).trim() !== "",
+      await waitFor(async () => procs.length === 1 && await processGroupHelperReady(pidFile),
         { message: "the stand-in ps and its helper" });
       side.a.close(PEER_CLOSE.done, "requester gone");
       await expect(reads[0]!).rejects.toThrow("Peer connection closed");
       expect(procs[0]!.signalCode).toBe("SIGKILL");
-      expect(alive(await helperPid(pidFile))).toBe(false);
+      await expectGroupsStopped(pidFile, procs);
       expect(readCachedProcessStart(1111)).toBeUndefined();
       expect(side.written).toEqual([]);
     } finally { await side.close(); }
@@ -1061,7 +1049,7 @@ describe("agent-probe over real git repos", () => {
         .toEqual({ lights: NO_LIGHTS, git: { cleanliness: "dirty", head: await headOf("clean"), commits: 2 }, paths: NO_PATHS });
       expect(procs).toHaveLength(1);
       expect(procs[0]!.signalCode).toBe("SIGKILL");
-      expect(alive(await helperPid(pidFile))).toBe(false);
+      await expectGroupsStopped(pidFile, procs);
     } finally { await side.close(); }
   });
 
@@ -1089,7 +1077,7 @@ describe("agent-probe over real git repos", () => {
       const head = await headOf("clean");
       const probe = requestAgentProbe(side.a, "app", "clean");
       // The deadline passes once the real rev-parse and rev-list are over and status hangs with its helper started.
-      await waitFor(async () => over.length === 2 && procs.length === 1 && await helperReady(pidFile),
+      await waitFor(async () => over.length === 2 && procs.length === 1 && await processGroupHelperReady(pidFile),
         { message: "rev-parse and rev-list over, and the stand-in git status and its helper" });
       expect(over.toSorted()).toEqual(["rev-list", "rev-parse"]);
       deadline.fire();
@@ -1098,7 +1086,7 @@ describe("agent-probe over real git repos", () => {
       // Reaped before the reply went out: its exit is already known, and its helper is gone.
       expect(procs).toHaveLength(1);
       expect(procs[0]!.signalCode).toBe("SIGKILL");
-      expect(alive(await helperPid(pidFile))).toBe(false);
+      await expectGroupsStopped(pidFile, procs);
       await Bun.sleep(100);
       expect(spawned.map(subcommand)).toEqual(["status", "rev-parse", "rev-list"]);
     } finally { await side.close(); }
@@ -1119,12 +1107,12 @@ describe("agent-probe over real git repos", () => {
     try {
       const probe = requestAgentProbe(side.a, "app", "clean");
       // The deadline passes once all three hang, each with its helper started.
-      await waitFor(async () => pidFiles.length === 3 && (await Promise.all(pidFiles.map(helperReady))).every(Boolean),
+      await waitFor(async () => pidFiles.length === 3 && (await Promise.all(pidFiles.map(processGroupHelperReady))).every(Boolean),
         { message: "the three stand-in gits and their helpers" });
       deadline.fire();
       expect(await probe).toEqual({ lights: NO_LIGHTS, git: { cleanliness: null, head: null, commits: null }, paths: NO_PATHS });
       expect(procs.map(proc => proc.signalCode)).toEqual(["SIGKILL", "SIGKILL", "SIGKILL"]);
-      for (const pidFile of pidFiles) expect(alive(await helperPid(pidFile))).toBe(false);
+      for (const [index, pidFile] of pidFiles.entries()) await expectGroupsStopped(pidFile, [procs[index]!]);
     } finally { await side.close(); }
   });
 
@@ -1136,13 +1124,13 @@ describe("agent-probe over real git repos", () => {
     const side = serve(probeReaders([clean], { ...BOUNDS, deadlineMs: 60_000, spawn }, reads));
     try {
       await sendRequest(side.a, { op: "agent-probe", repo: "app", id: "clean" });
-      await waitFor(async () => procs.length === 1 && await Bun.file(pidFile).exists() && (await Bun.file(pidFile).text()).trim() !== "",
+      await waitFor(async () => procs.length === 1 && await processGroupHelperReady(pidFile),
         { message: "the stand-in git and its helper" });
       side.a.close(PEER_CLOSE.done, "requester gone");
       // The read gives up only once git and its helper are gone.
       await expect(reads[0]!).rejects.toThrow("Peer connection closed");
       expect(procs[0]!.signalCode).toBe("SIGKILL");
-      expect(alive(await helperPid(pidFile))).toBe(false);
+      await expectGroupsStopped(pidFile, procs);
       await Bun.sleep(100);
       expect(spawned.map(subcommand)).toEqual(["status", "rev-parse", "rev-list"]);
       expect(side.written).toEqual([]);

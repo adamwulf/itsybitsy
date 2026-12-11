@@ -19,6 +19,7 @@ import { resetUserConfigPath, setUserConfigPath } from "../config";
 import { yieldToEventLoop } from "../cooperative";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { parseStateForCli } from "../parse-state";
+import { processGroupHelperReady, startProcessGroupHelper, useProcessGroupAssertions } from "../test-process-group";
 import { makeAgent, waitFor } from "../test-utils";
 import { expandTabs, tmuxCaptureCommand } from "../tmux-poller";
 import type { SpawnFn, SpawnResult } from "../types";
@@ -88,18 +89,7 @@ function tmuxStandIn(standIn: (cmd: string[]) => string[]) {
 const prints = (capture: string) => tmuxStandIn(() => ["printf", "%s", capture]);
 
 /** A stand-in that starts a helper which outlives it (its pid written to `pidFile`), then runs `then`. */
-const helperTmux = (pidFile: string, then: string) => ["sh", "-c", `sleep 60 & echo $! > '${pidFile}'; ${then}`];
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-const helperPid = async (pidFile: string) => Number((await Bun.file(pidFile).text()).trim());
-const helperReady = async (pidFile: string) => await Bun.file(pidFile).exists() && (await Bun.file(pidFile).text()).trim() !== "";
+const helperTmux = (pidFile: string, then: string) => ["sh", "-c", startProcessGroupHelper(pidFile) + "\nexec " + then];
 
 /** A capture deadline only the test fires, through the bounds' seam (agent-reads.test.ts has the same). */
 function testDeadline() {
@@ -259,6 +249,8 @@ const refusal = (reason: string) => ({ op: "error", reason });
 interface SnapshotReplyJson { op: string; name: string; state: string; reason: string; text: string }
 
 describe("agent-snapshot on the host", () => {
+  const expectGroupsStopped = useProcessGroupAssertions();
+
   test("a fresh capture through tmux's own command, in its own group; the four files the local code writes; the reply", async () => {
     const capture = "Claude Code v2\n\tindented by a tab\n⏺ Done.\n\nWAITING\n\n> \n";
     const tmux = prints(capture);
@@ -306,14 +298,14 @@ describe("agent-snapshot on the host", () => {
     const side = serve({ spawn: tmux.spawn, bounds: { deadlineTimer: deadline.deadlineTimer } });
     try {
       const reply = rawRequest(side.a, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 });
-      await waitFor(async () => tmux.procs.length === 1 && await helperReady(pidFile), { message: "the stand-in capture and its helper" });
+      await waitFor(async () => tmux.procs.length === 1 && await processGroupHelperReady(pidFile), { message: "the stand-in capture and its helper" });
       // One deadline for the whole op: the capture arms none of its own.
       expect(deadline.armed()).toBe(1);
       deadline.fire();
       expect(await reply).toEqual(refusal("Agent snapshot took longer than 10 s"));
       // Killed and reaped before the refusal went out, and its helper is gone with it.
       expect(tmux.procs[0]!.signalCode).toBe("SIGKILL");
-      expect(alive(await helperPid(pidFile))).toBe(false);
+      await expectGroupsStopped(pidFile, tmux.procs);
       expect(await everyFile()).toEqual([]);
       expect(side.notices).toEqual([]);
     } finally { await side.close(); }
@@ -370,11 +362,11 @@ describe("agent-snapshot on the host", () => {
     const side = serve({ spawn: tmux.spawn, bounds: { deadlineMs: 60_000 } });
     try {
       await sendRequest(side.a, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 });
-      await waitFor(async () => tmux.procs.length === 1 && await helperReady(pidFile), { message: "the stand-in capture and its helper" });
+      await waitFor(async () => tmux.procs.length === 1 && await processGroupHelperReady(pidFile), { message: "the stand-in capture and its helper" });
       side.a.close(PEER_CLOSE.done, "requester gone");
       await expect(side.takes[0]!).rejects.toThrow("Peer connection closed");
       expect(tmux.procs[0]!.signalCode).toBe("SIGKILL");
-      expect(alive(await helperPid(pidFile))).toBe(false);
+      await expectGroupsStopped(pidFile, tmux.procs);
       expect(side.written).toEqual([]);
       expect(await everyFile()).toEqual([]);
     } finally { await side.close(); }
@@ -387,7 +379,7 @@ describe("agent-snapshot on the host", () => {
     try {
       expect(await rawRequest(side.a, { op: "agent-snapshot", repo: "app", id: "worker", width: 80 })).toEqual(refusal("Agent capture is over 1000 bytes"));
       expect(tmux.procs[0]!.signalCode).toBe("SIGKILL");
-      expect(alive(await helperPid(pidFile))).toBe(false);
+      await expectGroupsStopped(pidFile, tmux.procs);
       expect(await everyFile()).toEqual([]);
     } finally { await side.close(); }
   });

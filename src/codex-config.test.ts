@@ -8,6 +8,7 @@ import {
   renderCodexPermissionProfileOverrides,
   CODEX_PERMISSION_PROFILE,
   CODEX_REGISTERED_EVENTS,
+  SYSTEM_CODEX_REGISTERED_EVENTS,
   DEFAULT_CODEX_HOOK_TIMEOUT_SECS,
   FUGU_CODEX_CONFIG_OVERRIDES,
 } from "./codex-config";
@@ -66,6 +67,28 @@ describe("Codex coordinator hook admission", () => {
       });
     });
     expect(methods).toEqual(["initialize", "configRequirements/read", "config/read", "hooks/list"]);
+  });
+
+  test("verifies the system coordinator's background model request hook", async () => {
+    const { args } = buildCodexLaunchArgs({
+      agentId: "@system", ibBinaryPath: repo.ibBinaryPath, agentDir: FAKE_COORDINATOR_HOME, cli: "codex",
+    });
+    const hook = args.find(arg => arg.startsWith("hooks.PreModelRequest="))!;
+    expect(Bun.TOML.parse(hook)).toEqual({
+      hooks: { PreModelRequest: [{ hooks: [{
+        type: "command", command: "'/opt/test/bin/ib' hooks codex-pre-model-request @system",
+        timeout: DEFAULT_CODEX_HOOK_TIMEOUT_SECS, async: true,
+      }] }] },
+    });
+    for (const input of [repo, { agentId: "worker", agentDir: repo.agentDir, ibBinaryPath: repo.ibBinaryPath }]) {
+      expect(buildCodexLaunchArgs(input).args.some(arg => arg.startsWith("hooks.PreModelRequest="))).toBe(false);
+    }
+    const spawn = (command: string[]) => mockCoordinatorCodexConfig(command, FAKE_COORDINATOR_HOME);
+    await preflightCoordinatorCodexConfig(executable, FAKE_COORDINATOR_HOME, args, spawn, SYSTEM_CODEX_REGISTERED_EVENTS);
+    const synchronous = args.map(arg => arg === hook ? arg.replace("async=true", "async=false") : arg);
+    await expect(preflightCoordinatorCodexConfig(
+      executable, FAKE_COORDINATOR_HOME, synchronous, spawn, SYSTEM_CODEX_REGISTERED_EVENTS,
+    )).rejects.toThrow("generated Codex PreModelRequest hook");
   });
 
   test.each([

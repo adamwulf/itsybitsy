@@ -2127,7 +2127,13 @@ describe("system Codex coordinator lifecycle", () => {
     launcherCommand = launcher;
     await select(selector);
     await ensureSystemCoordinator();
-    expect(calls.filter(cmd => cmd[1] === "hooks")).toHaveLength(4);
+    expect(calls.filter(cmd => cmd[1] === "hooks").map(cmd => cmd.slice(2))).toEqual([
+      ["codex-pre-tool-use", "@system", "--dry-run"],
+      ["codex-session-start", "@system", "--dry-run"],
+      ["codex-user-prompt-submit", "@system", "--dry-run"],
+      ["codex-stop", "@system", "--dry-run"],
+      ["codex-pre-model-request", "@system", "--dry-run"],
+    ]);
     expect(calls.findIndex(cmd => cmd[1] === "hooks")).toBeLessThan(calls.findIndex(cmd => cmd.includes("new-session")));
     const launchKeys = calls.find(cmd => cmd.includes("send-keys"))?.at(-2);
     expect(launchKeys).toContain("exec /usr/bin/env");
@@ -2137,6 +2143,7 @@ describe("system Codex coordinator lifecycle", () => {
     expect(launchKeys).not.toContain("--dangerously-bypass-hook-trust");
     expect(launchKeys).toContain(`${SYSTEM_CODEX_LAUNCH_ENV}='${launchNonce}'`);
     expect(launchKeys).toContain("hooks.PreToolUse");
+    expect(launchKeys).toContain("hooks.PreModelRequest");
     expect(launchKeys).toContain("features.multi_agent=false");
     expect(launchKeys).not.toContain("--remote-control");
     expect(launchKeys).not.toContain("--channels");

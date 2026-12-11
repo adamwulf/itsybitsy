@@ -19,7 +19,7 @@ import { getTmuxWidthForAgent } from "./tui/widths";
 import { isValidSessionId, isValidModel, sanitizeTmuxInput, tmuxSessionTarget, shellQuote } from "./validation";
 import { mapEffortForCodex, parseModel, type AgentCli } from "./agent-cli";
 import { resolveLmStudioModel, detectLmStudioContextWindow } from "./lmstudio";
-import { buildCodexLaunchArgs, CODEX_REGISTERED_EVENTS, codexHookSubcommand, coordinatorCodexEnvironment, isCodexSafeBinaryPath, preflightCoordinatorCodexConfig, preflightCoordinatorCodexVersion } from "./codex-config";
+import { buildCodexLaunchArgs, SYSTEM_CODEX_REGISTERED_EVENTS, codexHookSubcommand, coordinatorCodexEnvironment, isCodexSafeBinaryPath, preflightCoordinatorCodexConfig, preflightCoordinatorCodexVersion } from "./codex-config";
 import { ensureAgentTypesDir, loadAgentType, type AgentType } from "./agent-types";
 import { checkSystemCoordinatorAutoprompt, deleteCoordinatorAutopromptState, type AutopromptDeliveryMeta } from "./autoprompt-core";
 import { deleteClaudeContext } from "./claude-context";
@@ -1875,8 +1875,8 @@ async function prepareSystemLaunch(): Promise<PreparedSystemLaunch> {
     effort: mapEffortForCodex(systemLayer?.effort || allLayer?.effort || "xhigh"),
   }).args;
   await (await import("fs/promises")).mkdir(itsybitsyHome(), { recursive: true });
-  await preflightCoordinatorCodexConfig(executable, itsybitsyHome(), args, coordinatorSpawnCtx.runner);
-  for (const event of CODEX_REGISTERED_EVENTS) {
+  await preflightCoordinatorCodexConfig(executable, itsybitsyHome(), args, coordinatorSpawnCtx.runner, SYSTEM_CODEX_REGISTERED_EVENTS);
+  for (const event of SYSTEM_CODEX_REGISTERED_EVENTS) {
     const hook = codexHookSubcommand(event);
     const result = await runCoordinatorCommand(
       [ibBinaryPath, "hooks", hook, "@system", "--dry-run"], 5000,

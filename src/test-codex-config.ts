@@ -6,7 +6,8 @@ export function mockCoordinatorCodexConfig(
   alter?: (method: string, result: Record<string, unknown>) => Record<string, unknown>,
 ): SpawnResult {
   const config = { features: {} } as Record<string, unknown> & { features: Record<string, boolean> };
-  const declarations = new Map<string, { command: string; timeout: number }>();
+  type Declaration = { command: string; timeout: number; async?: boolean };
+  const declarations = new Map<string, Declaration>();
   let states: Record<string, { enabled: boolean; trusted_hash: string }> = {};
   for (let index = 0; index < command.length - 1; index++) {
     if (command[index] !== "-c") continue;
@@ -16,12 +17,15 @@ export function mockCoordinatorCodexConfig(
     const { value } = Bun.TOML.parse(`value=${override.slice(equals + 1)}`) as { value: unknown };
     if (key === "hooks.state") states = value as typeof states;
     else if (key.startsWith("hooks.")) {
-      declarations.set(key.slice(6), (value as [{ hooks: [{ command: string; timeout: number }] }])[0].hooks[0]);
+      declarations.set(key.slice(6), (value as [{ hooks: [Declaration] }])[0].hooks[0]);
     } else if (key.startsWith("features.")) config.features[key.slice(9)] = value as boolean;
     else if (key.startsWith("model_providers.")) config.model_providers = { [key.slice(16)]: value };
     else config[key] = value;
   }
-  const labels = { PreToolUse: "pre_tool_use", SessionStart: "session_start", UserPromptSubmit: "user_prompt_submit", Stop: "stop" };
+  const labels = {
+    PreToolUse: "pre_tool_use", SessionStart: "session_start", UserPromptSubmit: "user_prompt_submit",
+    Stop: "stop", PreModelRequest: "pre_model_request",
+  };
   const sourcePath = "/<session-flags>/config.toml";
   const hooks = Object.entries(labels).flatMap(([event, label]) => {
     const declaration = declarations.get(event);
@@ -32,7 +36,7 @@ export function mockCoordinatorCodexConfig(
       key, sourcePath, source: "sessionFlags", isManaged: false, enabled: state?.enabled ?? true,
       trustStatus: state?.trusted_hash ? "trusted" : "untrusted", currentHash: state?.trusted_hash,
       eventName: event[0]!.toLowerCase() + event.slice(1),
-      handlerType: "command", async: false, command: declaration.command, timeoutSec: declaration.timeout,
+      handlerType: "command", async: declaration.async ?? false, command: declaration.command, timeoutSec: declaration.timeout,
       matcher: event === "PreToolUse" || event === "SessionStart" ? ".*" : null,
     }];
   });

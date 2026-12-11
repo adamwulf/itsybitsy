@@ -766,6 +766,10 @@ Cross-cutting review: general agent lifecycle and metadata are unchanged; hooks 
 
 The Telegram dispatcher binds `/clear` and `/compact` to the verified pane and conversation that accepted them. The final tmux input guard compares the conversation and holds the same lock as SessionStart publication. The outbox drops a bound command when SessionStart reports a replacement. Commands wait for an empty composer. A Telegram `/clear` invalidates queued commands targeting the old conversation. Claude allows subsequent requests after 15 seconds if the old conversation persists. Codex and LM Studio can publish the new conversation on the first prompt after `/clear`, so slash commands wait for that verified prompt. Ordinary messages continue to drain during that wait. `/context` reads the Codex gauge from the same pane, and `/restart` and `/respawn` start a fresh process using the current configuration. [Codex SessionStart after `/clear`](https://github.com/openai/codex/issues/25657)
 
+### 4.7 Telegram typing indicator
+
+The system coordinator sends Telegram's short-lived typing action using the configured bot token and cached chat ID. Claude triggers it on prompt submission and after tool calls. The Codex CLI triggers it in a background `PreModelRequest` hook before inference, including after tool calls when the model resumes. The hook requires the verified system coordinator launch and session. Telegram failures are silent and the action expires on its own.
+
 ## 5. Worktree / Agent Directory Structure
 
 ### 5.1 Directory Layout

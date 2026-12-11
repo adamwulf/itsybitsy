@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { writeCachedChatId } from "../channels/chat-id-cache";
+import { fetchCtx } from "../channels/telegram-client";
 import { coordinatorSpawnCtx, isClearedSystemCommandTarget, recordClearedSystemCommandTarget, resetCoordinatorHome, setCoordinatorHome, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
 import { resetUserHome, setUserHome } from "../home";
 import { isSystemCodexLaunchCaller, systemCodexNonceCtx, systemCodexProcessTableCtx } from "../peers/remote-start-caller";
@@ -44,6 +46,7 @@ describe("system Codex hooks", () => {
   });
 
   afterEach(async () => {
+    fetchCtx.reset();
     systemCodexProcessTableCtx.reset();
     systemCodexNonceCtx.reset();
     coordinatorSpawnCtx.reset();
@@ -62,7 +65,7 @@ describe("system Codex hooks", () => {
   ].join("\n");
 
   async function run(
-    event: "pre-tool-use" | "session-start" | "user-prompt-submit",
+    event: "pre-tool-use" | "session-start" | "user-prompt-submit" | "pre-model-request",
     data: Record<string, unknown> = {},
     parent = 201,
     cwd = home,
@@ -189,9 +192,35 @@ describe("system Codex hooks", () => {
     expect(isClearedSystemCommandTarget(target, later - 61_000)).toBe(true);
   });
 
+  test("refreshes Telegram typing on model requests from the verified system session", async () => {
+    await Bun.write(join(home, "config.json"), JSON.stringify({
+      channels: { telegram: { bot_token: "TESTTOKEN" } },
+    }));
+    await writeCachedChatId("12345");
+    const requests: Array<{ method: string; action: unknown }> = [];
+    fetchCtx.set(async (input, init) => {
+      requests.push({ method: String(input).split("/").at(-1)!, action: JSON.parse(init?.body as string) });
+      return new Response(JSON.stringify({ ok: true, result: true }));
+    });
+    const modelRequest = { hook_event_name: "PreModelRequest" };
+    await run("session-start");
+    expect(await run("pre-model-request", modelRequest)).toEqual({});
+    await run("user-prompt-submit", startup());
+    expect(await run("pre-model-request", modelRequest, 202)).toEqual({});
+    expect(await run("pre-model-request", { ...modelRequest, session_id: nextSession })).toEqual({});
+    expect(await run("pre-model-request", { hook_event_name: "PostModelRequest" })).toEqual({});
+    expect(requests).toEqual([]);
+
+    for (let request = 0; request < 2; request++) {
+      expect(await run("pre-model-request", modelRequest)).toEqual({});
+    }
+    const typing = { method: "sendChatAction", action: { chat_id: "12345", action: "typing" } };
+    expect(requests).toEqual([typing, typing]);
+  });
+
   test("isolated CLI preflight runs the system dispatchers and unauthenticated hook calls deny", async () => {
     await rm(join(home, "coordinator-codex-launch.json"));
-    for (const event of ["codex-pre-tool-use", "codex-session-start", "codex-user-prompt-submit", "codex-stop"]) {
+    for (const event of ["codex-pre-tool-use", "codex-session-start", "codex-user-prompt-submit", "codex-stop", "codex-pre-model-request"]) {
       const result = await runIsolatedCli(["hooks", event, "@system", "--dry-run"], { cwd: home, home: user });
       expect(result.exitCode, result.stderr).toBe(0);
     }

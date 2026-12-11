@@ -10454,8 +10454,7 @@ export async function telegramSendFile(
  * either is missing (the indicator is cosmetic — never fail the caller).
  * Never throws, never logs.
  *
- * Used by:
- *   - `ib tgtyping` (UserPromptSubmit / PostToolUse hooks for `@system`)
+ * Used by the Claude and Codex system coordinator hooks.
  */
 export async function telegramFireTypingAction(): Promise<void> {
   try {

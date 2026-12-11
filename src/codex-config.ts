@@ -5,8 +5,7 @@
  * config layer that itsybitsy uses: per the Phase 2 spike, the only reliable
  * way to register a PreToolUse hook in a per-agent worktree is via inline
  * `-c hooks.PreToolUse=[...]` CLI overrides. This module emits exactly those
- * `-c` flags for the four events itsybitsy wires (PreToolUse, SessionStart,
- * UserPromptSubmit, Stop), each pointing at an `ib hooks codex-<event>
+ * `-c` flags for itsybitsy's hook events, each pointing at an `ib hooks codex-<event>
  * <agentId>` dispatcher.
  *
  * Coordinator launches trust their exact generated handlers and verify the
@@ -28,7 +27,7 @@ import { REPO_CODEX_LAUNCH_ID_ENV } from "./runtime-names";
 import { probeCodexAppServer } from "./codex-live-usage";
 
 /** Hook events codex fires that itsybitsy registers a handler for. */
-export type CodexHookEvent = "PreToolUse" | "SessionStart" | "UserPromptSubmit" | "Stop";
+export type CodexHookEvent = "PreToolUse" | "SessionStart" | "UserPromptSubmit" | "Stop" | "PreModelRequest";
 
 /** Default hook timeout in seconds; matches the Phase 2 spike's verified value. */
 export const DEFAULT_CODEX_HOOK_TIMEOUT_SECS = 30;
@@ -39,6 +38,7 @@ const HOOK_DISPATCHER: Record<CodexHookEvent, string> = {
   SessionStart: "codex-session-start",
   UserPromptSubmit: "codex-user-prompt-submit",
   Stop: "codex-stop",
+  PreModelRequest: "codex-pre-model-request",
 };
 
 export function codexHookSubcommand(event: CodexHookEvent): string {
@@ -51,6 +51,7 @@ const HOOK_STATE_LABEL: Record<CodexHookEvent, string> = {
   SessionStart: "session_start",
   UserPromptSubmit: "user_prompt_submit",
   Stop: "stop",
+  PreModelRequest: "pre_model_request",
 };
 
 function coordinatorHookKey(event: CodexHookEvent): string {
@@ -67,6 +68,11 @@ export const CODEX_REGISTERED_EVENTS: readonly CodexHookEvent[] = [
   "SessionStart",
   "UserPromptSubmit",
   "Stop",
+];
+
+export const SYSTEM_CODEX_REGISTERED_EVENTS: readonly CodexHookEvent[] = [
+  ...CODEX_REGISTERED_EVENTS,
+  "PreModelRequest",
 ];
 
 export interface BuildCodexLaunchArgsInput {
@@ -178,6 +184,7 @@ function asRecord(value: unknown): Record<string, unknown> {
  * so runtime trust still relies on the exact hashes and Codex's normal checks. */
 export async function preflightCoordinatorCodexConfig(
   executable: string, cwd: string, args: readonly string[], spawn: SpawnFn,
+  events: readonly CodexHookEvent[] = CODEX_REGISTERED_EVENTS,
 ): Promise<void> {
   const overrides = new Map<string, string>();
   const argv: string[] = [];
@@ -189,7 +196,7 @@ export async function preflightCoordinatorCodexConfig(
     overrides.set(flag.slice(0, equals), flag.slice(equals + 1));
   }
   const provider = JSON.parse(overrides.get("model_provider") ?? '"openai"') as string;
-  const expectedHooks = new Map(CODEX_REGISTERED_EVENTS.map((event) => {
+  const expectedHooks = new Map(events.map((event) => {
     const { value: [{ hooks: [hook] }] } = Bun.TOML.parse(`value=${overrides.get(`hooks.${event}`)}`) as {
       value: [{ hooks: [{ command: string; timeout: number }] }];
     };
@@ -286,7 +293,8 @@ export async function preflightCoordinatorCodexConfig(
             const matcher = expected.event === "PreToolUse" || expected.event === "SessionStart" ? ".*" : null;
             if (hook.eventName !== eventName || hook.source !== "sessionFlags" || hook.sourcePath !== COORDINATOR_HOOK_SOURCE ||
                 hook.enabled !== true || hook.isManaged !== false || hook.trustStatus !== "trusted" ||
-                hook.handlerType !== "command" || hook.command !== expected.command || hook.async !== false ||
+                hook.handlerType !== "command" || hook.command !== expected.command ||
+                hook.async !== (expected.event === "PreModelRequest") ||
                 hook.matcher !== matcher || hook.timeoutSec !== expected.timeout ||
                 hook.currentHash !== coordinatorHookHash(expected.event, expected.command, expected.timeout)) {
               throw new Error(`generated Codex ${expected.event} hook is disabled, untrusted, or does not match its coordinator declaration`);
@@ -408,6 +416,9 @@ export function renderCodexHookFlagPayload(
   repoLaunchId?: string,
 ): string {
   const cmd = codexHookCommand(event, ibBinaryPath, agentId, repoLaunchId);
+  if (event === "PreModelRequest") {
+    return `hooks.${event}=[{hooks=[{type="command",command=${JSON.stringify(cmd)},timeout=${timeoutSecs},async=true}]}]`;
+  }
   const contextLimit = event === "SessionStart" ? ",additionalContextLimit=0" : "";
   return `hooks.${event}=[{matcher=".*",hooks=[{type="command",command=${JSON.stringify(cmd)},timeout=${timeoutSecs}${contextLimit}}]}]`;
 }
@@ -431,7 +442,7 @@ function codexHookCommand(
 function coordinatorHookHash(event: CodexHookEvent, command: string, timeout: number): string {
   const handler = {
     ...(event === "SessionStart" ? { additionalContextLimit: 0 } : {}),
-    async: false,
+    async: event === "PreModelRequest",
     command,
     timeout,
     type: "command",
@@ -634,7 +645,8 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
     }
     args.push("--add-dir", root);
   }
-  for (const event of CODEX_REGISTERED_EVENTS) {
+  const events = system ? SYSTEM_CODEX_REGISTERED_EVENTS : CODEX_REGISTERED_EVENTS;
+  for (const event of events) {
     args.push("-c", renderCodexHookFlagPayload(event, ibBinaryPath, agentId, timeoutSecs, repoLaunchId));
   }
   // Disable codex's native multi-agent collaboration tools (spawn_agent,
@@ -649,7 +661,7 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
     if (!cwd || !isAbsolute(cwd) || !isCodexSafeBinaryPath(cwd)) {
       throw new Error("Codex coordinator requires an absolute, quote-safe working directory");
     }
-    const states = CODEX_REGISTERED_EVENTS.map((event) => {
+    const states = events.map((event) => {
       const hash = coordinatorHookHash(event, codexHookCommand(event, ibBinaryPath, agentId, repoLaunchId), timeoutSecs);
       return `${JSON.stringify(coordinatorHookKey(event))}={enabled=true,trusted_hash="${hash}"}`;
     });

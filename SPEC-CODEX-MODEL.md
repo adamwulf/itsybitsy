@@ -149,6 +149,15 @@ and official auth-dependent endpoint on start and resume.[^6][^7] LM Studio keep
 loopback provider. The coordinator still uses the environment's network proxy
 policy.
 
+The system coordinator starts in its coordinator home with the installed `ib`
+directory on `PATH`. Both coordinator hooks validate the tool input and return
+approved shell commands unchanged, apart from repo coordinator Git commands,
+which get flags to keep inspection read-only. A custom Codex shell environment
+must keep `ib` on its effective `PATH`. The hooks check the directory Codex
+reports. Codex 0.165 can execute a command in a different working directory
+from the one it reports to the hook.[^9] Codex 0.175 reports the local command's
+resolved working directory.[^10]
+
 Admission checks the configuration available at launch. Codex independently
 loads configuration for the interactive session, so changes to local or
 managed inputs can occur between those loads. The shell guard converts a
@@ -165,6 +174,8 @@ Codex's tool dispatch boundary, before shell, native, or MCP tool side effects.
 [^6]: [Codex 0.165.0, configuration and model provider selection](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/core/src/config/mod.rs)
 [^7]: [Codex 0.165.0, `ModelProviderInfo::to_api_provider` official URL defaults](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/model-provider-info/src/lib.rs)
 [^8]: [Codex 0.165.0, PreToolUse `parse_completed`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/events/pre_tool_use.rs)
+[^9]: [Codex 0.165.0, directory reported by `run_pre_tool_use_hooks`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/core/src/hook_runtime.rs#L193-L206)
+[^10]: [Codex 0.175.0, `ExecCommandHandler::pre_tool_use_cwd`](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs#L419-L435)
 
 **Current instructions addendum (2026-09-23, revised 2026-09-24):** itsybitsy
 no longer writes a per-agent `<worktree>/AGENTS.md` and no longer copies any

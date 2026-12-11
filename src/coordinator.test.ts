@@ -2127,7 +2127,8 @@ describe("system Codex coordinator lifecycle", () => {
     launcherCommand = launcher;
     await select(selector);
     await ensureSystemCoordinator();
-    expect(calls.filter(cmd => cmd[1] === "hooks").map(cmd => cmd.slice(2))).toEqual([
+    const hookPreflights = calls.filter(cmd => cmd[1] === "hooks");
+    expect(hookPreflights.map(cmd => cmd.slice(2))).toEqual([
       ["codex-pre-tool-use", "@system", "--dry-run"],
       ["codex-session-start", "@system", "--dry-run"],
       ["codex-user-prompt-submit", "@system", "--dry-run"],
@@ -2138,6 +2139,7 @@ describe("system Codex coordinator lifecycle", () => {
     const launchKeys = calls.find(cmd => cmd.includes("send-keys"))?.at(-2);
     expect(launchKeys).toContain("exec /usr/bin/env");
     expect(launchKeys).toContain(`HOME='${account}'`);
+    expect(launchKeys).toContain(`PATH='${dirname(hookPreflights[0]![0]!)}':"$PATH"`);
     expect(launchKeys).toContain("'--no-daemon'");
     expect(launchKeys).toContain('"model-with-reasoning","current-dir","context-remaining"');
     expect(launchKeys).not.toContain("--dangerously-bypass-hook-trust");

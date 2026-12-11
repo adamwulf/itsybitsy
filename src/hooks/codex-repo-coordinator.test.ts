@@ -77,29 +77,24 @@ permissions:
 
     const allowedRead = await tool("Bash", { command: "cat example.ts" });
     expect(allowedRead).toMatchObject({ permissionDecision: "allow" });
-    // Codex 0.165 sends just the command and reports the turn cwd, but can
-    // launch from a separate workdir. Run the rewritten command from there.
-    await Bun.write(join(cli.cwd, "example.ts"), "wrong checkout\n");
-    const launched = Bun.spawnSync(["/bin/sh", "-c", allowedRead.updatedInput.command], {
-      cwd: cli.cwd, stdout: "pipe", stderr: "pipe",
-    });
-    expect(launched.exitCode, launched.stderr.toString()).toBe(0);
-    expect(launched.stdout.toString()).toBe("const example = true;\n");
+    expect(allowedRead.updatedInput).toEqual({ command: "cat example.ts" });
     expect(await tool("Bash", { command: "grep example example.ts" })).toMatchObject({ permissionDecision: "allow" });
     expect(await tool("Bash", { command: "head example.ts" })).toMatchObject({ permissionDecision: "deny" });
     expect(await tool("Bash", { command: "cat /etc/passwd" })).toMatchObject({ permissionDecision: "deny" });
     expect(await tool("Bash", { command: "ls", workdir: child.sessionCwd })).toMatchObject({ permissionDecision: "deny" });
     const gitRead = await tool("Bash", { command: "git status --short" });
     expect(gitRead).toMatchObject({ permissionDecision: "allow" });
-    const gitScript = Buffer.from(gitRead.updatedInput.command.split("'").at(-2)!, "base64").toString();
-    expect(gitScript).toContain("GIT_OPTIONAL_LOCKS=0 git --no-pager -c core.fsmonitor=false status '--short'");
+    expect(gitRead.updatedInput.command).toBe("GIT_OPTIONAL_LOCKS=0 git --no-pager -c core.fsmonitor=false status '--short'");
     const gitLog = await tool("Bash", { command: "git log --format='%h %s' -1" });
     expect(gitLog).toMatchObject({ permissionDecision: "allow" });
-    expect(Buffer.from(gitLog.updatedInput.command.split("'").at(-2)!, "base64").toString()).toContain("-c log.showSignature=false -c format.pretty=medium");
+    expect(gitLog.updatedInput.command).toBe(
+      "GIT_OPTIONAL_LOCKS=0 git --no-pager -c core.fsmonitor=false -c log.showSignature=false -c format.pretty=medium log --no-ext-diff --no-textconv '--format=%h %s' '-1'",
+    );
     for (const command of ["git show --show-signature", "git log --format='%G?'", "git log --pretty=custom"]) {
       expect(await tool("Bash", { command })).toMatchObject({ permissionDecision: "deny" });
     }
-    expect(await tool("Bash", { command: "ib new-agent --type worker 'review the code'" })).toMatchObject({ permissionDecision: "allow" });
+    const spawnCommand = "ib new-agent --type worker 'review the code'";
+    expect(await tool("Bash", { command: spawnCommand })).toMatchObject({ permissionDecision: "allow", updatedInput: { command: spawnCommand } });
     expect(await tool("Bash", { command: `ib merge ${child.id}` })).toMatchObject({ permissionDecision: "allow" });
     expect(await tool("Bash", { command: `ib merge ${peer.id}` })).toMatchObject({ permissionDecision: "deny" });
     for (const command of ["cat example.ts > output.ts", "touch output.ts", "bash script.sh", "git diff --ou''tput=output.ts", "git diff --ex", "ib tgsend 'message'", "ib tgreact 1 2", "ib tgsendfile example.ts", "ib new-agent --model claude:opus task"]) {

@@ -988,7 +988,7 @@ describe("ensureSystemCoordinator", () => {
     expect(settings.permissions.deny).not.toContain("Bash");
   });
 
-  test("writes the four agent hooks (no Stop) and spinnerTipsEnabled:false", async () => {
+  test("writes the agent hooks including Stop and spinnerTipsEnabled:false", async () => {
     coordinatorSpawnCtx.set(createCommandRouter({
       "has-session": { exitCode: 1 },
     }));
@@ -1005,9 +1005,11 @@ describe("ensureSystemCoordinator", () => {
     expect(settings.statusLine.type).toBe("command");
     expect(settings.statusLine.command).toBe("ib hooks statusline @system");
 
-    // Stop hook is intentionally absent — system coordinator has its own
-    // state detection in detectSystemCoordinatorState.
-    expect(settings.hooks.Stop).toBeUndefined();
+    // The Stop hook only records the `waiting` turn state; the pane still
+    // decides stopped / compacting / rate_limited.
+    expect(settings.hooks.Stop).toEqual([
+      { matcher: "*", hooks: [{ type: "command", command: "ib hook-status @system" }] },
+    ]);
 
     // PreToolUse: path-check + intercept-task
     const preToolUse = settings.hooks.PreToolUse;

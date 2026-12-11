@@ -11,7 +11,8 @@ import { closeSync, openSync, readFileSync, existsSync, mkdirSync, renameSync, r
 import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
 import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureDisplayPane, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx } from "./tmux-poller";
-import { isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms, processStartEpochSecondsCtx } from "./agents";
+import { clearSystemTurnState, overlaySystemTurnState, readSystemTurnState } from "./system-coordinator-state";
+import { hasBackgroundTasks, isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms, processStartEpochSecondsCtx } from "./agents";
 import { STARTUP_MARKERS, claudeLoginCodePrompt, codexFolderTrustSelection, isCodexTmuxOutput, parseState, stripAnsi, stripTrailingBlanks } from "./parse-state";
 import { logToWatchLog, getWatchLogPath } from "./watch-log";
 import { InjectionContext, SpawnContext } from "./types";
@@ -834,8 +835,8 @@ async function ensureHomeRepo(): Promise<void> {
  *
  * The settings file includes the four agent hooks (path-check, intercept-task,
  * permission-denied, session-start), all keyed to the `@system` sentinel agent
- * ID. The Stop hook is intentionally omitted — the system coordinator has its
- * own state detection in `detectSystemCoordinatorState()`.
+ * ID. The Stop hook only records the `waiting` turn state for `ib watch`; the
+ * pane-derived states still come from `detectSystemCoordinatorState()`.
  *
  * `spinnerTipsEnabled: false` matches per-repo coordinators (see
  * `src/ib-commands.ts`, the `coordinatorMode` branch).
@@ -873,7 +874,9 @@ async function writeCoordinatorFiles(remoteControl: boolean): Promise<void> {
     spinnerTipsEnabled: false,
     hooks: buildHooksBlock({
       agentId: "@system",
-      includeStop: false,
+      // The Stop hook only records `waiting` (src/system-coordinator-state.ts);
+      // the system coordinator is never nudged to finish.
+      includeStop: true,
       interceptMatcher: COORDINATOR_INTERCEPT_MATCHER,
       sessionStartIncludesAgentId: true,
       // Telegram "typing..." indicator: fires on every user prompt and after
@@ -2275,6 +2278,7 @@ async function clearSystemCoordinatorSession(): Promise<number> {
   if (generation !== launchGeneration) return generation;
   rmSync(codexLaunchPath(), { force: true });
   rmSync(codexSessionPath(), { force: true });
+  clearSystemTurnState(itsybitsyHome());
   await writeClearedMarker(generation);
   return generation;
 }
@@ -2344,6 +2348,9 @@ export function isCoordinatorRestartCommand(trimmed: string): boolean {
 
 export type CoordinatorState = "stopped" | "compacting" | "rate_limited" | "running";
 
+/** What `ib watch` shows: the pane state, plus `waiting` once a Stop hook has fired. */
+export type DisplayedCoordinatorState = CoordinatorState | "waiting";
+
 /**
  * Pure classifier: derive the coordinator state from a captured pane (or null
  * when the session is gone / capture failed). Extracted so the state-detection
@@ -2409,7 +2416,7 @@ function classifySystemCodexState(output: string | null): CoordinatorState {
  * (the same cost detectSystemCoordinatorState was tuned for) rather than adding
  * a second capture just for the prompt scan.
  */
-export async function pollSystemCoordinator(): Promise<CoordinatorState> {
+export async function pollSystemCoordinator(): Promise<DisplayedCoordinatorState> {
   const codex = readSystemCodexLaunch();
   if (codex) {
     const saved = readySystemCodexSession(codex);
@@ -2420,7 +2427,7 @@ export async function pollSystemCoordinator(): Promise<CoordinatorState> {
     if (pane?.acceptsInput && state === "running" && codexComposerReady(pane.output)) {
       queueSystemAutoprompt(state, { sessionId: saved.sessionId, remainingPct: parseCodexContextRemaining(pane.output) });
     }
-    return state;
+    return displayedCoordinatorState(state, output);
   }
   if (hasSystemCodexLaunchRecord(itsybitsyHome())) return "stopped";
   const output = await captureTmuxOutput(IB_COORDINATOR_SESSION, 50);
@@ -2429,12 +2436,25 @@ export async function pollSystemCoordinator(): Promise<CoordinatorState> {
     // Session gone — re-arm the edge-triggered condition logs so the next live
     // session's first occurrence of each condition logs again.
     resetCoordinatorPollLogState();
+    clearSystemTurnState(itsybitsyHome());
     return state;
   }
   logCoordinatorPaneConditions(output);
   await autoAcceptCoordinatorPrompt(output);
+  // Autoprompts and the outbox key off the pane state, so a `waiting` display
+  // never changes when they fire.
   if (state === "running" && isCoordinatorReadyForAutoprompt(output)) queueSystemAutoprompt(state);
-  return state;
+  return displayedCoordinatorState(state, output);
+}
+
+/** Refine a live pane's `running` with the turn state the hooks recorded. */
+function displayedCoordinatorState(state: CoordinatorState, output: string | null): DisplayedCoordinatorState {
+  if (state === "stopped") {
+    clearSystemTurnState(itsybitsyHome());
+    return state;
+  }
+  if (state !== "running") return state;
+  return overlaySystemTurnState(state, readSystemTurnState(itsybitsyHome()), output !== null && hasBackgroundTasks(output));
 }
 
 function queueSystemAutoprompt(state: CoordinatorState, context?: { sessionId: string; remainingPct: number | null } | null): void {

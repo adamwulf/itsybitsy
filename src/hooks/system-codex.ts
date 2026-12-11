@@ -3,6 +3,7 @@ import { isAbsolute, join } from "node:path";
 import { acknowledgeSystemCodexStartup, getCoordinatorHome, buildSystemCoordinatorSettings, getVerifiedSystemCodexLaunch, isSystemCodexSession, observeSystemCodexPrompt, recordSystemCodexSession, systemCodexStartupPrompt, type SystemCodexLaunch } from "../coordinator";
 import { userHome } from "../home";
 import { isValidSessionId } from "../validation";
+import { writeSystemTurnState } from "../system-coordinator-state";
 import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
 import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSystemTelegramFilePath, literalIbVerb, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
 import type { CodexDispatcherEvent } from "./codex-dispatcher";
@@ -118,8 +119,11 @@ function promptBlocked(reason: string): string {
 
 export async function hookSystemCodexEvent(event: CodexDispatcherEvent, options: HookOptions = {}): Promise<void> {
   const write = options.write ?? (output => process.stdout.write(output));
-  // The system coordinator's live turn state comes from its bound pane.
+  // A Stop only means the coordinator is waiting; the pane still decides
+  // stopped, compacting and rate-limited. Record it for `ib watch` once the
+  // launch and session check out, and always answer with the no-op.
   if (event === "stop") {
+    await recordSystemCodexTurn(options, "waiting");
     write("{}");
     return;
   }
@@ -139,6 +143,21 @@ export async function hookSystemCodexEvent(event: CodexDispatcherEvent, options:
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** Best effort and fail-open: a Stop must never block the coordinator. */
+async function recordSystemCodexTurn(options: HookOptions, state: "running" | "waiting"): Promise<void> {
+  try {
+    const home = getCoordinatorHome();
+    const raw = options.rawStdin ?? await new Response(Bun.stdin.stream()).text();
+    const data = object(JSON.parse(raw));
+    const sessionId = data?.session_id ?? data?.sessionId;
+    if (!data || !isSystemCwd(options.cwd ?? process.cwd(), home) || typeof sessionId !== "string" || !isValidSessionId(sessionId)) return;
+    const launch = await getVerifiedSystemCodexLaunch(home);
+    if (!launch || !await (options.verifyCaller ?? isSystemCodexLaunchCaller)(launch)) return;
+    if (!isSystemCodexSession(launch, sessionId, home)) return;
+    writeSystemTurnState(state, home);
+  } catch { /* leave the recorded state as it was */ }
 }
 
 async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, options: HookOptions): Promise<string> {
@@ -183,6 +202,7 @@ async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, o
     }
     if (event === "user-prompt-submit") {
       observeSystemCodexPrompt(launch, sessionId);
+      writeSystemTurnState("running", home);
       return "{}";
     }
     const toolInput = object(data.tool_input);

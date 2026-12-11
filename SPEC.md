@@ -2069,16 +2069,18 @@ An installed `system-coordinator.md` gets the `ib export-logs` paragraph by hand
 
 #### 12.1.6 Watchdog Behavior
 
-The system coordinator does **not** have a standard watchdog or stop hook. It is not a regular agent — it has no agent directory, no meta.json, and no agent ID in the ib system. Instead:
+The system coordinator does **not** have a standard watchdog. It is not a regular agent — it has no agent directory, no meta.json, and no agent ID in the ib system. Instead:
 
 - No watchdog process is spawned for the system coordinator
-- No stop hook is installed — the system coordinator's state is detected purely from tmux session existence and output parsing (similar to how `compacting` and `rate_limited` are detected for regular agents)
+- Its Stop hook never nudges and never asks for a `WAITING` or `I HAVE COMPLETED THE GOAL` marker. A Stop simply means it is **waiting**, and the hook records that in `~/.itsybitsy/system-coordinator-state.json` (`src/system-coordinator-state.ts`). `UserPromptSubmit` records `running` in the same file. Claude uses `ib hook-status @system` and `ib hook-mark-running @system`; Codex and LM Studio use the same file, written from the `stop` and `user-prompt-submit` events after the launch and session checks pass.
 - **State detection** (checked in order):
   1. Tmux session `ib-coordinator` does not exist → `stopped`
   2. "Compacting conversation" in the last 10 logical lines of tmux output → `compacting`
   3. Rate limit patterns in the last 12 logical lines of tmux output → `rate_limited`
-  4. Otherwise → `running`
-- The system coordinator has no `waiting` or `complete` states — it runs indefinitely. There is no meta.json to store state, so tmux is the sole source of truth.
+  4. Last recorded hook was a Stop, and the pane shows no background tasks → `waiting`
+  5. Otherwise → `running`
+- Only `ib watch`'s displayed state uses step 4. Autoprompts and outbox delivery keep reading the pane-derived `running`, so showing `waiting` never changes when they fire. The state file is cleared when the session is seen `stopped` and when the coordinator is cleared or discarded. A session that has not run a turn yet shows `running` until its first Stop.
+- The system coordinator has no `complete` state — it runs indefinitely.
 - If the system coordinator session dies unexpectedly, the main area TMUX view shows "Session stopped — press R to restart". The `R` key (same as agent resume) triggers `restartSystemCoordinator()` when the system coordinator is selected — a **resume**-based restart that continues the prior transcript. Typing `/restart` or `/respawn` into the coordinator chat box or the `s`-key send dialog is different: it does a **FRESH** restart (`restartSystemCoordinatorFresh()`, cleared marker → no resume), matching the Telegram `/restart` dispatch (§4).
 - The system coordinator is expected to run indefinitely — it is never nudged to complete
 
@@ -2086,7 +2088,7 @@ For Codex and LM Studio, the watcher uses a verified launch and the Codex pane t
 
 #### 12.1.7 Hook Installation
 
-The Claude system coordinator's `~/.itsybitsy/.claude/settings.local.json` includes five of the six agent hooks (§6), all keyed to the `@system` sentinel agent ID:
+The Claude system coordinator's `~/.itsybitsy/.claude/settings.local.json` includes all six agent hooks (§6), all keyed to the `@system` sentinel agent ID:
 
 - `PreToolUse` → `ib hook-check-path @system` (path isolation — `~/.itsybitsy/` is its own worktree, so cross-agent and main-repo blocks are no-ops; the allow-list check still runs. The state-write side effect from §6.1 is skipped for `@system` because there is no `meta.json` to write to.)
 - `PreToolUse` → `ib hooks intercept-task` (intercepts Task/Agent/TaskCreate, denies AskUserQuestion, blocks shell metacharacters and `--output` in coordinator Bash commands per §12.2.4)
@@ -2094,7 +2096,7 @@ The Claude system coordinator's `~/.itsybitsy/.claude/settings.local.json` inclu
 - `UserPromptSubmit` → `ib hook-mark-running @system` (no-op for `@system` — there is no `meta.json` to update; the hook entry is installed for uniformity with regular agents and to keep `health-check`'s leaked-hook scan symmetric)
 - `SessionStart` → `ib hooks session-start @system` (delivers `system-coordinator.md`'s markdown body, prefixed with `_all.md`, via `additionalContext` on every session start — see §12.1.5)
 
-The Stop hook is intentionally **not** installed — the system coordinator's state detection lives in `detectSystemCoordinatorState()` (§12.1.6), which polls tmux output and does not need a Claude-driven idle signal. The `@system` sentinel is the system coordinator's identity at every hook callsite; it is not a valid agent ID per `isValidAgentId()` (it begins with `@`), but the four hook entry points (`hook-check-path`, `hook-permission-denied`, `hook-mark-running`, and the optional `agentIdArg` of `hooks session-start`) accept the literal `@system` because it is hardcoded into the coordinator's settings file by `writeCoordinatorFiles()` and is not user input. `ib hook-status` does not accept `@system` — the Stop hook is omitted, so the path is unreachable.
+The Stop hook is installed only to record the `waiting` turn state (§12.1.6); the pane-derived states still come from `detectSystemCoordinatorState()`. The `@system` sentinel is the system coordinator's identity at every hook callsite; it is not a valid agent ID per `isValidAgentId()` (it begins with `@`), but the four hook entry points (`hook-check-path`, `hook-permission-denied`, `hook-mark-running`, and the optional `agentIdArg` of `hooks session-start`) accept the literal `@system` because it is hardcoded into the coordinator's settings file by `writeCoordinatorFiles()` and is not user input. `ib hook-status @system` writes the `waiting` turn state and prints `waiting`; it reads no meta.json.
 
 Existing system coordinator sessions must be restarted (e.g., via the dashboard `x` action on the system coordinator) to pick up new hook configurations after upgrading; `ensureSystemCoordinator` only writes `settings.local.json` when the tmux session is absent.
 

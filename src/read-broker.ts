@@ -292,6 +292,7 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
           return readSuccess(formatStateView(rows, null, request.json), stderr);
         });
     }
-    return readSuccess(formatAgentTree(visible.map(agent => cleanAgentDisplay(agent, request.width)), repos, request.width), stderr);
+    const { readSystemCoordinatorListing } = await import("./coordinator");
+    return readSuccess(formatAgentTree(visible.map(agent => cleanAgentDisplay(agent, request.width)), repos, request.width, await readSystemCoordinatorListing()), stderr);
   });
 }

@@ -3931,6 +3931,39 @@ describe("pollSystemCoordinator", () => {
     expect(await pollSystemCoordinator()).toBe("stopped");
   });
 
+  test("shows 'waiting' after a Stop hook and 'running' once a prompt is submitted", async () => {
+    const { writeSystemTurnState } = await import("./system-coordinator-state");
+    stubPane("Claude is idle");
+    writeSystemTurnState("waiting", tmpDir);
+    expect(await pollSystemCoordinator()).toBe("waiting");
+    writeSystemTurnState("running", tmpDir);
+    expect(await pollSystemCoordinator()).toBe("running");
+  });
+
+  test("a gone session forgets the recorded turn state", async () => {
+    const { writeSystemTurnState, readSystemTurnState } = await import("./system-coordinator-state");
+    writeSystemTurnState("waiting", tmpDir);
+    stubPane("", 1);
+    expect(await pollSystemCoordinator()).toBe("stopped");
+    expect(readSystemTurnState(tmpDir)).toBeNull();
+  });
+
+  test("the command-line listing shows the same waiting state, and never clears the record", async () => {
+    const { writeSystemTurnState, readSystemTurnState } = await import("./system-coordinator-state");
+    const { readSystemCoordinatorListing } = await import("./coordinator");
+    stubPane("Claude is idle");
+    writeSystemTurnState("waiting", tmpDir);
+    expect((await readSystemCoordinatorListing()).state).toBe("waiting");
+    writeSystemTurnState("running", tmpDir);
+    expect((await readSystemCoordinatorListing()).state).toBe("running");
+    // A stopped session reads as stopped, and a read-only listing leaves the record alone.
+    writeSystemTurnState("waiting", tmpDir);
+    stubPane("", 1);
+    const stopped = await readSystemCoordinatorListing();
+    expect(stopped).toMatchObject({ id: "@system", state: "stopped", age: "", model: "" });
+    expect(readSystemTurnState(tmpDir)).toBe("waiting");
+  });
+
   test("returns 'running' for a normal pane", async () => {
     stubPane("Claude is running");
     expect(await pollSystemCoordinator()).toBe("running");

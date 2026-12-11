@@ -174,8 +174,8 @@ Codex's tool dispatch boundary, before shell, native, or MCP tool side effects.
 [^6]: [Codex 0.165.0, configuration and model provider selection](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/core/src/config/mod.rs)
 [^7]: [Codex 0.165.0, `ModelProviderInfo::to_api_provider` official URL defaults](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/model-provider-info/src/lib.rs)
 [^8]: [Codex 0.165.0, PreToolUse `parse_completed`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/hooks/src/events/pre_tool_use.rs)
-[^9]: [Codex 0.165.0, directory reported by `run_pre_tool_use_hooks`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/core/src/hook_runtime.rs#L184-L205)
-[^10]: [Codex 0.175.0, `ExecCommandHandler::pre_tool_use_cwd`](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs#L398-L414)
+[^9]: [Codex 0.165.0, directory reported by `run_pre_tool_use_hooks`](https://github.com/openai/codex/blob/rust-v0.165.0/codex-rs/core/src/hook_runtime.rs#L193-L206)
+[^10]: [Codex 0.175.0, `ExecCommandHandler::pre_tool_use_cwd`](https://github.com/openai/codex/blob/rust-v0.175.0/codex-rs/core/src/tools/handlers/unified_exec/exec_command.rs#L419-L435)
 
 **Current instructions addendum (2026-09-23, revised 2026-09-24):** itsybitsy
 no longer writes a per-agent `<worktree>/AGENTS.md` and no longer copies any

@@ -213,6 +213,9 @@ describe("hookMarkRunning", () => {
 
     const meta = JSON.parse(await readFile(join(coordHome, "meta.json"), "utf-8"));
     expect(meta.state).toBe("running");
+    // The coordinator-home turn state records the prompt too.
+    const { readSystemTurnState } = await import("../system-coordinator-state");
+    expect(readSystemTurnState(coordHome)).toBe("running");
     await rm(join(coordHome, "meta.json"), { force: true });
   });
 

@@ -2644,6 +2644,14 @@ export async function main() {
     case "hook-status": {
       const id = args[1];
       if (!id) { console.error("Usage: ib hook-status <agent-id>"); process.exit(1); }
+      if (id === SYSTEM_AGENT_ID) {
+        // The system coordinator has no agent directory: a Stop just means it is waiting.
+        await new Response(Bun.stdin.stream()).text();
+        const { writeSystemTurnState } = await import("./system-coordinator-state");
+        writeSystemTurnState("waiting");
+        console.log("waiting");
+        break;
+      }
       if (!isValidAgentId(id)) { console.error("Invalid agent ID"); process.exit(1); }
       const { withHookLogging } = await import("./hooks/slow-hook-logger");
       const { hookStatus } = await import("./hooks/agent-status");

@@ -3,13 +3,20 @@ import { writeAgentState } from "../agents";
 import { isValidAgentId } from "../validation";
 import { resolveBoundHookAgent } from "./agent-context";
 import { resolveAgentFromCwd, SYSTEM_AGENT_ID } from "./shared";
+import { writeSystemTurnState } from "../system-coordinator-state";
 
 export async function hookMarkRunning(agentId = process.argv[3] ?? ""): Promise<void> {
   const cwd = process.cwd();
   let resolved = agentId ? null : resolveAgentFromCwd(cwd);
   if (agentId === SYSTEM_AGENT_ID) {
     const system = resolveAgentFromCwd(cwd);
-    if (system?.agentId === SYSTEM_AGENT_ID) resolved = system;
+    if (system?.agentId === SYSTEM_AGENT_ID) {
+      // The coordinator has no meta.json to rely on: its turn state also
+      // lives in the coordinator-home state file (an existing meta.json is
+      // still updated below).
+      writeSystemTurnState("running");
+      resolved = system;
+    }
   } else if (isValidAgentId(agentId)) {
     try {
       const bound = await resolveBoundHookAgent(agentId, cwd);

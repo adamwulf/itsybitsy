@@ -511,9 +511,12 @@ describe("CLI arg parsing", () => {
     await Bun.write(metaPath, "{}");
     await utimes(broken.agentDir, 0, 0);
 
-    const result = await runCli(["ls", "-v"]);
+    const result = await runCli(["ls", "-v"], { allowedProcesses: [["tmux"]] });
     expect(result.exitCode).toBe(0);
     expect(Bun.stripANSI(result.stdout).split("\n")).toEqual([
+      "System",
+      "⚙ @system  stopped  ",
+      "",
       `Project  →  ${repo}`,
       expect.stringMatching(/^⚠ ⚙ worker \(agent-worker\)  stopped  \d+d  sonnet  mgr:-missing$/),
       "",
@@ -523,9 +526,9 @@ describe("CLI arg parsing", () => {
     ]);
     expect(result.stderr).toBe(`Warning: Malformed ${metaPath}: missing or invalid 'id'\n`);
 
-    const quiet = await runCli(["list", "--json"]);
+    const quiet = await runCli(["list", "--json"], { allowedProcesses: [["tmux"]] });
     expect(quiet).toMatchObject({ stderr: "", exitCode: 0 });
-    expect(JSON.parse(quiet.stdout)).toMatchObject([{ id: "agent-worker", orphaned: true }]);
+    expect(JSON.parse(quiet.stdout)).toMatchObject([{ id: "@system" }, { id: "agent-worker", orphaned: true }]);
   });
 
   test("send without agent-id exits with error", async () => {

@@ -203,6 +203,7 @@ export { resolveTmuxSocketDir };
 import {
   allocateSandboxProxyPort,
   assertSandboxProxyPortAvailable,
+  stopSandboxProxyProcess,
 } from "./sandbox-proxy";
 import {
   type SandboxCommandRunner,
@@ -1418,17 +1419,34 @@ async function prepareSandbox(
 }
 
 async function stopSandboxProxyForAgent(agentDir: string, meta: AgentMeta): Promise<void> {
+  const launch = parseRepoCodexStartup(meta.repo_codex_startup);
+  const proxyBase = launch?.panePid
+    ? join(agentDir, `sandbox-proxy-${launch.launchId}-${launch.panePid}`)
+    : join(agentDir, "sandbox-proxy");
+  const pidFile = `${proxyBase}.pid`;
+  const readyFile = `${proxyBase}.ready`;
   const pidCandidates: number[] = [];
   if (typeof meta.sandbox_proxy_pid === "number") pidCandidates.push(meta.sandbox_proxy_pid);
   try {
-    const pidText = (await Bun.file(join(agentDir, "sandbox-proxy.pid")).text()).trim();
+    const pidText = (await readBoundedRegularFile(pidFile, 32)).text.trim();
     if (/^[1-9][0-9]*$/.test(pidText)) pidCandidates.push(Number(pidText));
-  } catch { /* no pid file */ }
-  for (const pid of new Set(pidCandidates)) {
-    try { process.kill(pid, "SIGTERM"); } catch { /* already stopped */ }
+  } catch { /* the launcher may already have removed the pid file */ }
+  const port = meta.sandbox_proxy_port;
+  if (typeof port === "number" && Number.isSafeInteger(port) && port > 0 && port <= 65535) {
+    const options = {
+      port, pidFile, readyFile,
+      domainsFile: join(agentDir, "sandbox-domains.txt"),
+      logFile: join(agentDir, "sandbox-proxy.log"),
+      agentLogFile: join(agentDir, "agent.log"),
+    };
+    for (const pid of new Set(pidCandidates)) {
+      if (!await stopSandboxProxyProcess(pid, options, candidate => readResumeProcessCommand(nukeResumeSpawnCtx, candidate))) {
+        await logAgent(agentDir, `[sandbox] Could not verify or stop recorded proxy pid ${pid}`);
+      }
+    }
   }
-  await rm(join(agentDir, "sandbox-proxy.pid"), { force: true });
-  await rm(join(agentDir, "sandbox-proxy.ready"), { force: true });
+  await rm(pidFile, { force: true });
+  await rm(readyFile, { force: true });
 }
 
 async function readResumeProcessCommand(runner: SpawnContext, pid: number): Promise<string> {
@@ -9621,35 +9639,39 @@ export async function pauseAgent(agent: Agent): Promise<IbCommandResult> {
   await using handoff = await acquireWatchdogHandoff(agentDir);
   if (!handoff) return watchdogHandoffBusy(agent.id);
 
-  // Kill Claude process
-  await logAgent(agentDir, `Pausing agent (state=${agent.state}, pid=${agent.meta.claude_pid ?? "none"}, tmux=${tmuxSession ?? "none"})`);
-  const killed = await killAgentProcess(
-    tmuxSession,
-    { claude_pid: agent.meta.claude_pid },
-    { agentId: agent.id, repoName: agent.repoName },
-  );
-  if (killed) {
-    await logAgent(agentDir, "Terminated Claude process");
-  } else {
-    await logAgent(agentDir, "Claude process not running");
+  const delivery = await acquireOutboxLock(agentOutboxDir(agent), { create: true, steal: true });
+  if (!delivery) {
+    return { ok: false, exitCode: 1, stdout: "", stderr: `Message delivery for '${agent.id}' is busy — try again` };
   }
+  try {
+    await logAgent(agentDir, `Pausing agent (state=${agent.state}, pid=${agent.meta.claude_pid ?? "none"}, tmux=${tmuxSession ?? "none"})`);
+    const killed = await killAgentProcess(
+      tmuxSession,
+      { claude_pid: agent.meta.claude_pid },
+      { agentId: agent.id, repoName: agent.repoName },
+    );
+    await logAgent(agentDir, killed ? "Terminated Claude process" : "Claude process not running");
 
-  // Keep the existing watchdog if tmux teardown fails and the pane survives.
-  if (tmuxSession) {
-    const failure = await stopExactTmuxSession(killPauseSpawnCtx, tmuxSession);
-    if (failure) {
-      await logAgent(agentDir, `[pause] ${failure}`);
-      return { ok: false, exitCode: 1, stdout: "", stderr: failure };
+    // Keep the existing watchdog if tmux teardown fails and the pane survives.
+    if (tmuxSession) {
+      const failure = await stopExactTmuxSession(killPauseSpawnCtx, tmuxSession);
+      if (failure) {
+        await logAgent(agentDir, `[pause] ${failure}`);
+        return { ok: false, exitCode: 1, stdout: "", stderr: failure };
+      }
+      await logAgent(agentDir, "Killed tmux session or confirmed it was gone");
+    } else {
+      await logAgent(agentDir, "No tmux session configured");
     }
-    await logAgent(agentDir, "Killed tmux session or confirmed it was gone");
-  } else {
-    await logAgent(agentDir, "No tmux session configured");
-  }
 
-  // Persist stopped state so resume's `state === "stopped"` guard is satisfied
-  // and the fast-path in detectAgentStates() doesn't keep reporting the
-  // pre-pause state (e.g. "complete") forever.
-  await writeAgentState(agentDir, "stopped");
+    // An in-flight delivery writes running after submitting Enter. Finish it
+    // before teardown and prevent a new delivery from racing the stopped write.
+    await writeAgentState(agentDir, "stopped");
+  } finally {
+    // The watchdog may be waiting to acquire this lock. Release it before
+    // waiting for the watchdog to shut down.
+    await releaseOutboxLock(delivery);
+  }
   try {
     await stopAgentWatchdog(agentDir);
   } catch (error) {

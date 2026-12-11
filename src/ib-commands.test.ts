@@ -3471,6 +3471,30 @@ describe("pauseAgent (native)", () => {
     }
   });
 
+  test("finishes an admitted outbox delivery before tearing down and marking the agent stopped", async () => {
+    const id = "agent-pausing-delivery";
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    await mkdir(agentDir, { recursive: true });
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, state: "running", tmux_session: `tmux-${id}` }));
+    const agent = makeAgent(id, tempDir, "running");
+    const { acquireOutboxLock, agentOutboxDir, releaseOutboxLock } = await import("./outbox");
+    const { writeAgentState } = await import("./agents");
+    const delivery = await acquireOutboxLock(agentOutboxDir(agent), { create: true });
+    expect(delivery).not.toBeNull();
+
+    const pausing = pauseAgent(agent);
+    try {
+      const teardownWhileDelivering = await Promise.race([pausing.then(() => true), Bun.sleep(75).then(() => false)]);
+      expect(teardownWhileDelivering).toBe(false);
+      expect(spawnCalls.some(cmd => cmd[1] === "kill-session")).toBe(false);
+      await writeAgentState(agentDir, "running");
+    } finally {
+      await releaseOutboxLock(delivery);
+    }
+    expect((await pausing).ok).toBe(true);
+    expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("stopped");
+  });
+
   test("writes meta.state = 'stopped' when pausing a 'complete' agent", async () => {
     const agentDir = join(tempDir, ".itsybitsy", "agents", "agent-abc");
     await mkdir(agentDir, { recursive: true });
@@ -9849,6 +9873,14 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     let createdSession = false;
     setNukeResumeSpawnRunner((cmd: string[]) => {
       const cmdStr = cmd.join(" ");
+      if (cmd[0] === "/bin/ps" && cmd.includes(String(lastProxy))) {
+        return makeSpawnResult([
+          "ib sandbox-proxy --port 43130", `--domains ${join(agentDir, "sandbox-domains.txt")}`,
+          `--log ${join(agentDir, "sandbox-proxy.log")}`, `--agent-log ${join(agentDir, "agent.log")}`,
+          `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`, `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
+        ].join(" "), 0);
+      }
+      if (cmd[0] === "/bin/ps" && cmd.includes(String(oldProxy))) return makeSpawnResult("fixture unrelated process", 0);
       if (cmd[0] === "which" && cmd[1] === "sandbox-exec") return makeSpawnResult("/usr/bin/sandbox-exec", 0);
       if (cmd[0] === "/usr/bin/sandbox-exec") return makeSpawnResult("", 0);
       if (cmdStr.includes("--git-common-dir")) return makeSpawnResult(".git", 0);
@@ -9870,13 +9902,18 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
         // The old watchdog may publish a replacement proxy as it finishes.
         const disk = await Bun.file(join(agentDir, "meta.json")).json();
         await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ ...disk, sandbox_proxy_pid: lastProxy }));
+        await Bun.write(join(agentDir, "sandbox-proxy.pid"), String(oldProxy));
         oldOwnerDrained = true;
       }
       return null;
     });
-    const kill = process.kill.bind(process);
+    const isAlive = isPidAliveCtx.fn;
+    const readStart = processStartEpochSecondsCtx.fn;
+    const kill = killPidCtx.fn;
     const signalled: number[] = [];
-    const observeKill = spyOn(process, "kill").mockImplementation((pid, signal) => {
+    isPidAliveCtx.set(pid => pid === oldProxy || pid === lastProxy || isAlive(pid));
+    processStartEpochSecondsCtx.set(pid => pid === oldProxy || pid === lastProxy ? 1_700_000_000 : readStart(pid));
+    killPidCtx.set((pid, signal) => {
       if (pid === oldProxy || pid === lastProxy) { signalled.push(pid); return true; }
       return kill(pid, signal);
     });
@@ -9893,7 +9930,9 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     } finally {
       drainOldOwner.resolve();
       await resume;
-      observeKill.mockRestore();
+      killPidCtx.set(kill);
+      processStartEpochSecondsCtx.set(readStart);
+      isPidAliveCtx.set(isAlive);
       setWatchdogOwnerProbeForTesting();
       resetSendSpawnRunner();
     }

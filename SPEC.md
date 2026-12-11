@@ -247,7 +247,7 @@ and queued outbox messages are not recovery state.
 
 Pause (`ib pause <id>`) stops the agent but preserves all state:
 
-1. Stop the agent CLI process (SIGTERM → SIGKILL) and confirm tmux session teardown. If teardown fails, the existing watchdog continues supervising the session.
+1. Take the outbox delivery lock, stop the agent CLI process (SIGTERM → SIGKILL), and confirm tmux session teardown before recording the agent as stopped. If teardown fails, the existing watchdog continues supervising the session.
 2. Stop the current watchdog and finish its admitted work (§8.5).
 3. Agent directory, meta.json, worktree, branch, and logs are all preserved
 4. The agent can be resumed with `ib resume <id>`

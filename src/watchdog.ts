@@ -2192,16 +2192,6 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string, lau
   };
   let spawnWatcher: FSWatcher | null = null;
   let spawnDebounce: ReturnType<typeof setTimeout> | null = null;
-  try {
-    if (brokerReady && brokerBinding) {
-      spawnWatcher = watch(brokerBinding.requestDir, () => {
-        if (spawnDebounce) clearTimeout(spawnDebounce);
-        spawnDebounce = setTimeout(spawnNow, OUTBOX_WATCH_DEBOUNCE_MS);
-      });
-    }
-  } catch {
-    spawnWatcher = null; // A bound queue still gets the per-tick pass.
-  }
 
   const stopWatching = (): void => {
     if (watchDebounce) { clearTimeout(watchDebounce); watchDebounce = null; }
@@ -2236,6 +2226,16 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string, lau
     }));
     if (!publishedHeartbeat) throw new Error(`Cannot publish watchdog PID for ${agentId}`);
     if (!await launch.markReady()) return;
+  }
+  try {
+    if (brokerReady && brokerBinding) {
+      spawnWatcher = watch(brokerBinding.requestDir, () => {
+        if (spawnDebounce) clearTimeout(spawnDebounce);
+        spawnDebounce = setTimeout(spawnNow, OUTBOX_WATCH_DEBOUNCE_MS);
+      });
+    }
+  } catch {
+    spawnWatcher = null; // A bound queue still gets the per-tick pass.
   }
   while (!lifetime.signal.aborted) {
     // Exit condition (a): agent worktree / metadata directory removed (retire/merge/nuke)

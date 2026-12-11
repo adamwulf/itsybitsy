@@ -3930,6 +3930,8 @@ describe("runPerAgentWatchdog", () => {
     const workStarted = Promise.withResolvers<void>();
     const finishWork = Promise.withResolvers<void>();
     const nextPoll = Promise.withResolvers<void>();
+    const startupProbe = Promise.withResolvers<void>();
+    const finishProbe = Promise.withResolvers<{ status: "live" }>();
     let run: Promise<void> | undefined;
     let setupCalls = 0;
     let admitted = 0;
@@ -3956,11 +3958,21 @@ describe("runPerAgentWatchdog", () => {
       await expect(runManagedPerAgentWatchdog("agent-test1", repo, "fixture-build", oldLaunchId)).rejects.toThrow("live tmux pane");
       expect(await readLiveWatchdogOwner(agentDir)).toBeNull();
       expect(admitted).toBe(0);
-      setPerAgentProbeTmuxPane(async () => ({ status: "live" }));
+      setPerAgentProbeTmuxPane(() => {
+        startupProbe.resolve();
+        return finishProbe.promise;
+      });
       const { readAgentTransient, updateAgentTransient } = await import("./agents");
       await updateAgentTransient(agentDir, cur => ({ ...cur, tmux_rate_limited: true, has_background_tasks: true }));
 
       run = runManagedPerAgentWatchdog("agent-test1", repo, "fixture-build", oldLaunchId);
+      await Promise.race([startupProbe.promise, run]);
+      await Bun.write(join(agentDir, "spawn-requests", `${"a".repeat(32)}.json`), "{}");
+      const dispatchedBeforeReady = await Promise.race([
+        workStarted.promise.then(() => true), Bun.sleep(150).then(() => false),
+      ]);
+      expect(dispatchedBeforeReady).toBe(false);
+      finishProbe.resolve({ status: "live" });
       await Promise.race([workStarted.promise, run]);
       expect(admitted).toBe(1);
       expect(await readLiveWatchdogOwner(agentDir)).toMatchObject({
@@ -3979,6 +3991,7 @@ describe("runPerAgentWatchdog", () => {
       expect(next).toBeNull();
     } finally {
       worktreeExists = false;
+      finishProbe.resolve({ status: "live" });
       nextPoll.resolve();
       finishWork.resolve();
       try {

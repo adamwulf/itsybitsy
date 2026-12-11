@@ -1,5 +1,5 @@
 /**
- * Dispatcher-layer fail-open hardening for the four codex hook subcommands.
+ * Dispatcher-layer fail-open hardening for the codex hook subcommands.
  *
  * Codex's hook contract is fail-open on most runner and response errors.
  * An exit status of 2 blocks PreToolUse and UserPromptSubmit. The argv parsing
@@ -11,8 +11,8 @@
  * and exit 0.
  *
  * This module owns:
- *   - Four dispatcher functions (one per event) returning a Promise that
- *     never rejects. Each unconditionally writes a valid stdout payload.
+ *   - A dispatcher that returns a Promise that never rejects and writes a
+ *     valid stdout payload.
  *   - A test-only `runCodexDispatcher` entry point that takes the writer +
  *     loader as dependencies so the wiring is exercised end-to-end without
  *     spawning a subprocess.
@@ -37,7 +37,7 @@ const STOP_NOOP = "{}";
 // the no-op (never plain text or empty stdout).
 const USER_PROMPT_SUBMIT_NOOP = "{}";
 
-export type CodexDispatcherEvent = "pre-tool-use" | "session-start" | "user-prompt-submit" | "stop";
+export type CodexDispatcherEvent = "pre-tool-use" | "session-start" | "user-prompt-submit" | "stop" | "pre-model-request";
 
 export interface CodexDispatcherDeps {
   /** Where to write the response payload. Defaults to `process.stdout.write`. */
@@ -71,6 +71,10 @@ async function defaultInvokeHandler(
     const { hookSystemCodexEvent } = await import("./system-codex");
     return hookSystemCodexEvent(event);
   }
+  if (event === "pre-model-request") {
+    process.stdout.write("{}");
+    return;
+  }
   if (event === "pre-tool-use") {
     const { hookCodexPreToolUse } = await import("./codex-pre-tool-use");
     return hookCodexPreToolUse(agentId);
@@ -95,6 +99,7 @@ async function defaultInvokeDryRun(
     const { hookSystemCodexDryRun } = await import("./system-codex");
     return hookSystemCodexDryRun(event);
   }
+  if (event === "pre-model-request") return;
   if (event === "pre-tool-use") {
     const { hookCodexPreToolUseDryRun } = await import("./codex-pre-tool-use");
     return hookCodexPreToolUseDryRun(agentId);

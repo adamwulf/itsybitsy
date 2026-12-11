@@ -17,8 +17,8 @@ so they can't catch a missed-bundling failure. If the build fails or the
 binary throws "Cannot find module" at runtime, that's the first thing to
 fix.
 
-Optional: install the rebuilt binary to your PATH (`sudo cp ib /usr/local/bin/ib`)
-if that's how you run it.
+Install the rebuilt binary or put its directory first on `PATH`. Check
+`command -v ib` before launching `ib watch` so it uses the rebuild.
 
 ## 2. Telegram setup
 
@@ -55,9 +55,8 @@ ib tgallow <YOUR_CHAT_ID>
 > **Note**: `ib watch` resolves the chat ID from your most recent inbound
 > DM at startup. You must DM the bot at least once and have run
 > `ib tgallow <your_chat_id>` before `ib watch`'s Telegram subsystem will
-> start. The chat ID lives in memory only — `ib tgsend` hands its message
-> to `ib watch` via a file-drop outbox rather than knowing the chat ID
-> itself.
+> start. `ib watch` also caches that chat ID on disk for the typing hooks.
+> `ib tgsend` hands its message to `ib watch` through the file-drop outbox.
 
 Start `ib watch`. Look at its stderr — you should see no "Telegram
 routing disabled" warnings. If you see "Telegram routing disabled:
@@ -224,6 +223,16 @@ ib tgsend "got it, working on it"
 Expected: the message arrives in your Telegram chat. The coordinator
 already saw your inbound message in step 4.4; this confirms the outbound
 path works in the same session.
+
+For a Codex system coordinator, use the updated `ib watch` and press `R`
+with the coordinator selected to load the typing hook. Once the coordinator
+is ready, send a Telegram prompt asking it to run `ib list` and summarize
+the output.
+Watch for the bot's typing indicator as inference starts. It refreshes
+when the model resumes after the tool. A quick tool call may extend the
+same visible indicator, which lasts about five seconds per action.
+If replies arrive without typing, check `watch.log` for
+`Telegram chat-id cache write failed`.
 
 ### 4.6. Attachment fallback
 

@@ -686,10 +686,11 @@ const COMMAND_HELP: Record<string, string> = {
     "  intercept-uninstall    Uninstall the intercept hook\n" +
     "  intercept-status       Show intercept-hook installation status\n" +
     "\n" +
-    "Internal hook entrypoints (invoked by Claude Code, not directly by users):\n" +
+    "Internal hook entrypoints for agent CLIs:\n" +
     "  intercept-task, session-start, main-path, inject-status, inject-timestamp,\n" +
     "  statusline,\n" +
     "  codex-pre-tool-use, codex-session-start, codex-user-prompt-submit, codex-stop,\n" +
+    "  codex-pre-model-request,\n" +
     "  agy-pre-tool-use, agy-pre-invocation, agy-stop",
   "hooks install":
     "Usage: ib hooks install\n" +
@@ -749,6 +750,9 @@ const COMMAND_HELP: Record<string, string> = {
     "Usage: ib hooks codex-stop <agent-id> [--dry-run]\n" +
     "  Internal: codex Stop hook entrypoint. --dry-run is used by the spawn-time\n" +
     "  precheck.",
+  "hooks codex-pre-model-request":
+    "Usage: ib hooks codex-pre-model-request @system [--dry-run]\n" +
+    "  Internal: refreshes Telegram typing before the system coordinator's model requests.",
   "hooks agy-pre-tool-use":
     "Usage: ib hooks agy-pre-tool-use <agent-id> [--dry-run]\n" +
     "  Internal: Antigravity (agy) PreToolUse hook entrypoint. Deny-by-default\n" +
@@ -2946,6 +2950,7 @@ export async function main() {
         case "codex-pre-tool-use":
         case "codex-session-start":
         case "codex-user-prompt-submit":
+        case "codex-pre-model-request":
         case "codex-stop": {
           // Codex's hook contract is FAIL-OPEN — any non-zero exit / thrown
           // error / unsupported decision means the tool call PROCEEDS.
@@ -2956,6 +2961,7 @@ export async function main() {
             | "pre-tool-use"
             | "session-start"
             | "user-prompt-submit"
+            | "pre-model-request"
             | "stop";
           const id = args[2];
           const dryRun = args.slice(3).includes("--dry-run");
@@ -3019,7 +3025,7 @@ export async function main() {
         }
         default:
           console.error(`Unknown hooks subcommand: ${subcommand}`);
-          console.error("Available: intercept-task, session-start, main-path, inject-status, inject-timestamp, statusline, codex-pre-tool-use, codex-session-start, codex-user-prompt-submit, codex-stop, agy-pre-tool-use, agy-pre-invocation, agy-stop, install, uninstall, status, intercept-install, intercept-uninstall, intercept-status");
+          console.error("Available: intercept-task, session-start, main-path, inject-status, inject-timestamp, statusline, codex-pre-tool-use, codex-session-start, codex-user-prompt-submit, codex-stop, codex-pre-model-request, agy-pre-tool-use, agy-pre-invocation, agy-stop, install, uninstall, status, intercept-install, intercept-uninstall, intercept-status");
           process.exit(1);
       }
       break;

@@ -123,7 +123,7 @@ export async function hookSystemCodexEvent(event: CodexDispatcherEvent, options:
     write("{}");
     return;
   }
-  if (event === "session-start") {
+  if (event === "session-start" || event === "pre-model-request") {
     write(await systemCodexOutput(event, options));
     return;
   }
@@ -143,7 +143,8 @@ export async function hookSystemCodexEvent(event: CodexDispatcherEvent, options:
 
 async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, options: HookOptions): Promise<string> {
   const deny = event === "pre-tool-use" ? buildCodexDenyOutput
-    : event === "user-prompt-submit" ? promptBlocked : () => sessionStartOutput();
+    : event === "user-prompt-submit" ? promptBlocked
+    : event === "session-start" ? () => sessionStartOutput() : () => "{}";
   const home = getCoordinatorHome();
   try {
     const raw = options.rawStdin ?? await new Response(Bun.stdin.stream()).text();
@@ -172,6 +173,13 @@ async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, o
     }
     if (!isSystemCodexSession(launch, sessionId, home)) {
       return deny("System Codex has no verified hook handshake for this session");
+    }
+    if (event === "pre-model-request") {
+      if (data.hook_event_name === "PreModelRequest") {
+        const { telegramFireTypingAction } = await import("../ib-commands");
+        await telegramFireTypingAction();
+      }
+      return "{}";
     }
     if (event === "user-prompt-submit") {
       observeSystemCodexPrompt(launch, sessionId);

@@ -3668,7 +3668,7 @@ describe("DashboardComponent right pane and navigation features", () => {
       const coordB = _makeAgent({ id: "app", repoPath: "/y/app", repoName: "app-two", repoRegistryName: "app-two" });
       for (const coord of [coordA, coordB]) coord.meta.agentType = "repo-coordinator";
       dashboard.watcher = {
-        lastAgents: [coordA, coordB],
+        lastDetectedAgents: [coordA, coordB],
         lastLiveTmuxSessions: new Set<string>(),
         lastTmuxPanePids: new Map(),
         healthReports: new Map(),
@@ -3712,7 +3712,7 @@ describe("DashboardComponent right pane and navigation features", () => {
       const coord = _makeAgent({ id: "app", repoPath: "/x/app", repoName: "app" });
       coord.meta.agentType = "repo-coordinator";
       dashboard.watcher = {
-        lastAgents: [coord],
+        lastDetectedAgents: [coord],
         lastLiveTmuxSessions: new Set<string>(),
         lastTmuxPanePids: new Map(),
         healthReports: new Map(),
@@ -8974,7 +8974,8 @@ describe("capture edge jumps", () => {
       : (target === "repo coordinator" ? repoCoordinator : agent).meta.tmux_session!;
     try {
       dashboard.watcher = {
-        lastAgents: [agent, repoCoordinator], lastLiveTmuxSessions: new Set(), lastTmuxPanePids: new Map(), healthReports: new Map(),
+        lastAgents: [agent, repoCoordinator], lastDetectedAgents: [agent, repoCoordinator],
+        lastLiveTmuxSessions: new Set(), lastTmuxPanePids: new Map(), healthReports: new Map(),
       } as unknown as DashboardComponent["watcher"];
       dashboard.startPolling();
       const row = target === "system coordinator" ? makeFlatSystemCoordinator()

@@ -57,6 +57,8 @@ test("pane inventory identifies the launcher only for a live single-pane session
     });
     mockSpawn(rows[0]!, 1);
     expect(await readTmuxInfoInventory()).toBeNull();
+    mockSpawn("", 1, 0, "error connecting to /tmp/tmux/socket (No such file or directory)\n");
+    expect(await readTmuxInfoInventory()).toEqual({ sessions: new Set(), panePids: new Map() });
   } finally {
     spawnCtx.reset();
   }

@@ -21,6 +21,13 @@ export interface ProcessPids {
   proxyPid?: number;
 }
 
+/** Agent records and tmux observations published together by the watcher. */
+export interface AgentProcessSnapshot {
+  agents: readonly Agent[];
+  liveTmuxSessions: ReadonlySet<string>;
+  tmuxPanePids?: ReadonlyMap<string, number>;
+}
+
 /**
  * The label of each of the info panel's Paths lines, which draws a non-empty
  * list as `<label>: <entries joined with PATHS_ENTRY_SEPARATOR>`.
@@ -255,15 +262,15 @@ async function probePid(pid: number, epoch: number | undefined, readStart: Proce
 }
 
 /** Probe the local panel's lights with bounded process-start reads and the latest tmux session set. */
-export async function probeProcessLights(agent: Agent, liveTmuxSessions: () => ReadonlySet<string>,
-  readStart: ProcessStartRead, panePidForSession?: (session: string) => number | undefined): Promise<ProbeLights> {
+export async function probeProcessLights(agent: Agent, liveTmuxSessions: ReadonlySet<string>,
+  readStart: ProcessStartRead, panePid?: number): Promise<ProbeLights> {
   const identity = watchdogIdentity(agent);
   const pid = cliPid(agent);
   const [cli, watchdog] = await Promise.all([
     probePid(pid, agent.meta.claude_pid_epoch, readStart),
     identity ? probePid(identity.watchdogPid, identity.epoch, readStart) : false,
   ]);
-  const tmux = tmuxLight(agent, liveTmuxSessions());
+  const tmux = tmuxLight(agent, liveTmuxSessions);
   // An unavailable start time still allows a live PID. Recheck it because
   // the CLI's start-time read can outlast the watchdog's identity check.
   const watchdogAlive = identity !== null && watchdog !== false && isPidAliveCtx.fn(identity.watchdogPid);
@@ -271,6 +278,6 @@ export async function probeProcessLights(agent: Agent, liveTmuxSessions: () => R
     cli,
     watchdog: watchdogAlive,
     tmux,
-    ...observedPids(agent, pid, identity?.watchdogPid, tmux ? panePidForSession?.(agent.meta.tmux_session) : undefined),
+    ...observedPids(agent, pid, identity?.watchdogPid, tmux ? panePid : undefined),
   };
 }

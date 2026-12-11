@@ -102,7 +102,7 @@ export class AgentWatcher {
   private _lastDetectedAgents: Agent[] = [];
   private _lastQuestions: PendingQuestion[] = [];
   private tmuxInfo: TmuxInfoInventory = { sessions: new Set(), panePids: new Map() };
-  private tmuxInfoCache: { key: string; expiresAt: number; inventory: TmuxInfoInventory } | null = null;
+  private tmuxInfoCache: { key: string; expiresAt: number; inventory: TmuxInfoInventory | null } | null = null;
   /** Cached coordinator tmux session_created epoch — immutable for the session
    * lifetime, so we query tmux display-message once and reuse. Cleared when
    * pollSystemCoordinator() reports 'stopped' (session ended). */
@@ -426,12 +426,12 @@ export class AgentWatcher {
     const key = JSON.stringify([[...fallbackSessions].sort(), launches]);
     const cached = this.tmuxInfoCache;
     if (cached?.key === key && Date.now() < cached.expiresAt &&
-        !agentsWithSession.some(agent => agent.state === "stopped" && cached.inventory.sessions.has(agent.meta.tmux_session))) {
-      return cached.inventory;
+        !agentsWithSession.some(agent => agent.state === "stopped" && cached.inventory?.sessions.has(agent.meta.tmux_session))) {
+      return cached.inventory ?? fallback;
     }
-    const inventory = await readTmuxInfoInventory() ?? fallback;
+    const inventory = await readTmuxInfoInventory();
     this.tmuxInfoCache = { key, expiresAt: Date.now() + 1_000, inventory };
-    return inventory;
+    return inventory ?? fallback;
   }
 
   /** Read all agents, detect states, and emit update */

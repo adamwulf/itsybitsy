@@ -476,9 +476,14 @@ export async function readTmuxInfoInventory(): Promise<TmuxInfoInventory | null>
       ["tmux", "list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{pane_dead}"],
       250, spawnCtx.runner, "Tmux Info inventory timed out",
     );
-    if (result.code !== 0) return null;
     const pids = new Map<string, number>();
     const sessions = new Set<string>();
+    if (result.code !== 0) {
+      // A server on the default exit-empty setting disappears when its last
+      // session is removed. A transport or permission failure is still unknown.
+      const noServer = /^(?:no sessions|no server running on .+|error connecting to .+ \(No such file or directory\))$/;
+      return noServer.test(result.error.trim()) ? { sessions, panePids: pids } : null;
+    }
     for (const line of result.text.split("\n")) {
       const [session, pid, dead] = line.split("\t");
       if (!session) continue;

@@ -3220,8 +3220,9 @@ export class DashboardComponent implements Component {
     const repoPathForCoordinator = selectedRepoPath;
     if (repoPathForCoordinator && !selected && !isCoordinator) {
       // Repo header is selected — find coordinator agent from the full agent list
-      // (coordinators are filtered out of flatList, so search lastAgents directly)
-      const coordAgent = this.watcher?.lastAgents.find(
+      // Coordinators are filtered out of flatList. Use the completed refresh
+      // that also published the Info panel's tmux session and pane inventory.
+      const coordAgent = this.watcher?.lastDetectedAgents?.find(
         a => a.repoPath === repoPathForCoordinator && a.meta.agentType === REPO_COORDINATOR_TYPE
       );
       this.rightPane.repoCoordinatorAgent = coordAgent ?? null;
@@ -5102,12 +5103,13 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   peerDeps.readStatus = (repo, id, signal) => readAgentStatusText(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
   peerDeps.readLog = (repo, id, file, window, signal) => readAgentLogWindow(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, file, window, { signal });
   peerDeps.readDenials = (repo, id, signal) => readAgentDenials(dashboard.watcher?.lastDetectedAgents ?? [], repo, id, { signal });
-  // The info panel's probe (SPEC §20.4 "Agent probe"): its Tmux light from the live sessions the local info panel reads,
-  // read when the light is computed, since each refresh replaces the watcher's set.
+  // The Info panel's probe reads the agent records and tmux observations from one completed refresh.
   peerDeps.readProbe = (repo, id, signal) =>
-    readAgentProbe(dashboard.watcher?.lastDetectedAgents ?? [], () => dashboard.watcher?.lastLiveTmuxSessions ?? new Set(), repo, id, {
-      signal, panePidForSession: session => dashboard.watcher?.lastTmuxPanePids.get(session),
-    });
+    readAgentProbe(() => ({
+      agents: dashboard.watcher?.lastDetectedAgents ?? [],
+      liveTmuxSessions: dashboard.watcher?.lastLiveTmuxSessions ?? new Set(),
+      tmuxPanePids: dashboard.watcher?.lastTmuxPanePids,
+    }), repo, id, { signal });
   // `r` on a paired dashboard (SPEC §20.4 "Remote nickname, nuke and reassign"):
   // this machine's own picker, over the tree's rows of the same refresh as
   // the agents the link reports, in memory.

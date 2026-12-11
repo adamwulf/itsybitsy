@@ -216,13 +216,14 @@ describe("AgentWatcher", () => {
 
     let rows = `${session}\t4201\t0\n`;
     let paneQueries = 0;
+    let serverExited = false;
     tmuxPollerSpawnCtx.set(cmd => {
       const listPanes = cmd[1] === "list-panes";
       if (listPanes) paneQueries++;
       return {
         stdout: new Response(listPanes ? rows : "").body!,
-        stderr: new Response("").body!,
-        exited: Promise.resolve(listPanes ? 0 : 1),
+        stderr: new Response(listPanes && serverExited ? "no server running on /tmp/tmux/socket\n" : "").body!,
+        exited: Promise.resolve(listPanes && !serverExited ? 0 : 1),
       };
     });
 
@@ -257,7 +258,11 @@ describe("AgentWatcher", () => {
       mockDetectAgentStates.mockImplementationOnce(async agents => {
         agents[0]!.state = "stopped";
         rows = "";
+        serverExited = true;
       });
+      await watcher.refresh();
+      expect(observe()).toEqual([false, undefined]);
+      expect(paneQueries).toBe(3);
       await watcher.refresh();
       expect(observe()).toEqual([false, undefined]);
       expect(paneQueries).toBe(3);

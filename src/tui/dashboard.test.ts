@@ -12731,12 +12731,14 @@ describe("Unified peer repos in the Agents tree", () => {
       return dashboard.infoPanel.render(60).filter((line) => stripAnsi(line).startsWith("Paths"))
         .map((line) => `${line.includes(`${DIM_GRAY}unknown`) ? "grey " : ""}${stripAnsi(line).trimEnd()}`);
     };
-    /** The CLI, Watchdog, Tmux and Git Status lines as the panel draws them, each with its light's color. */
+    /** The process and Git Status lines as the panel draws them, each with its light's color. */
     const lights = (dashboard: DashboardComponent) => {
       dashboard.infoPanel.displayHeight = 20;
       const colors: [string, string][] = [[GREEN, "green"], [RED, "red"], [YELLOW, "yellow"], [DIM_GRAY, "grey"]];
-      return dashboard.infoPanel.render(60).slice(1, 5)
-        .map((line) => `${colors.find(([code]) => line.startsWith(`${code}●`))?.[1]} ${stripAnsi(line).trimEnd()}`);
+      return dashboard.infoPanel.render(60).flatMap((line) => {
+        const color = colors.find(([code]) => line.startsWith(`${code}●`));
+        return color ? [`${color[1]} ${stripAnsi(line).trimEnd()}`] : [];
+      });
     };
     const GREY = ["grey ● Codex", "grey ● Watchdog", "grey ● Tmux", "grey ● Git Status"];
     const LIT = ["green ● Codex", "green ● Watchdog", "green ● Tmux", "green ● Git Status (abc1234, 0 commits)"];
@@ -12959,13 +12961,16 @@ describe("Unified peer repos in the Agents tree", () => {
     });
 
     test("the rendered remote panel shows every field of the local panel", async () => {
-      const { dashboard, service } = setupProbe();
+      const { dashboard, service, tick } = setupProbe();
+      const counter = countingTui();
+      dashboard.setTui(counter.tui);
       const [b, ...rest] = links();
       service.set({ links: [{ ...b!, agents: b!.agents!.map((agent) => agent.id === "worker-abc"
         ? { ...agent, summary: "Builds the parser", sandbox: "enabled" as const }
         : agent) }, ...rest] });
       service.fetchAgentProbe.mockImplementation(async () => ({
-        lights: { cli: true, watchdog: false, tmux: true }, git: { cleanliness: "dirty", head: "abc1234", commits: 1 },
+        lights: { cli: true, watchdog: false, tmux: true, proxyPid: 4103, proxy: true },
+        git: { cleanliness: "dirty", head: "abc1234", commits: 1 },
         paths: { allowRead: ["/data"], allowWrite: [], deny: ["/secrets", "/keys"] },
       }));
       selectByKey(dashboard, WORKER_KEY);
@@ -12973,14 +12978,24 @@ describe("Unified peer repos in the Agents tree", () => {
       // The sidebar's Info section, as the dashboard draws it: each row's part left of the seam.
       const info = dashboard.render(WIDTH).map((line) => stripAnsi(line).split("│")[0]!.trimEnd());
       const start = info.findIndex((line) => line.startsWith("Machine:"));
-      expect(info.slice(start, start + 15)).toEqual([
+      expect(info.slice(start, start + 16)).toEqual([
         "Machine: Laptop B · connected",
-        "● Codex", "● Watchdog", "● Tmux", "● Git Status (abc1234, 1 commit)",
+        "● Codex", "● Watchdog", "● Tmux", "● Sandbox proxy (PID 4103)", "● Git Status (abc1234, 1 commit)",
         "Full id: laptop-b/itsybitsy/worker-abc", "Nickname: abc-nick", "Type: worker", "Model: codex:gpt-5-codex",
         "Sandbox: enabled", "Paths ro: /data", "Paths deny: /secrets, /keys",
         "Summary:", "Builds the parser", "",
       ]);
-      expect(lights(dashboard)).toEqual(["green ● Codex", "red ● Watchdog", "green ● Tmux", "yellow ● Git Status (abc1234, 1 commit)"]);
+      expect(lights(dashboard)).toEqual([
+        "green ● Codex", "red ● Watchdog", "green ● Tmux", "green ● Sandbox proxy (PID 4103)", "yellow ● Git Status (abc1234, 1 commit)",
+      ]);
+
+      const shown = dashboard.infoPanel.remoteProbe!;
+      const before = counter.renders();
+      service.fetchAgentProbe.mockImplementationOnce(async () => ({ ...shown, lights: { ...shown.lights, proxy: false } }));
+      tick();
+      await waitFor(() => dashboard.infoPanel.remoteProbe?.lights.proxy === false);
+      expect(counter.renders()).toBeGreaterThan(before);
+      expect(lights(dashboard)[3]).toBe("red ● Sandbox proxy (PID 4103)");
     });
   });
 

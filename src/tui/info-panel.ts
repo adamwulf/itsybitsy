@@ -186,7 +186,7 @@ export class InfoPanelComponent implements Component {
   private renderLights(lights: LightValues, cliLabel: string, width: number, labelPrefix = ""): string[] {
     const color = (alive: boolean | null) => alive === null ? DIM_GRAY : alive ? GREEN : RED;
     const row = (alive: boolean | null, label: string, pid: number | undefined) => {
-      const suffix = pid === undefined ? "" : ` ${DIM}(PID ${pid})${RESET}`;
+      const suffix = pid === undefined ? "" : ` ${DIM_GRAY}(PID ${pid})${RESET}`;
       return truncateToWidth(`${color(alive)}●${RESET} ${labelPrefix}${label}${suffix}`, width, "");
     };
     return [

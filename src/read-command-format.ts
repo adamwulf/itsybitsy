@@ -7,6 +7,9 @@ import { computeStateColWidth, displayState } from "./tui/agent-tree";
 import { getStateColors } from "./tui/color-scheme";
 import { BOLD, DIM, RESET } from "./tui/colors";
 
+/** Icon for the system coordinator row in `ib list` and `ib tree`. */
+export const SYSTEM_COORDINATOR_ICON = "⚙";
+
 export function formatAgentPathPolicy(meta: Pick<AgentMeta, "paths" | "sandbox"> & Partial<Pick<AgentMeta, "model">>): string[] {
   const lines = [`Sandbox:      ${kernelSandboxStatus(meta)}`];
   if (!meta.paths) {
@@ -43,14 +46,25 @@ export function formatAgentInfo(agent: Agent): string {
   ].join("\n");
 }
 
-export function formatAgentTree(agents: Agent[], repos: RepoEntry[], terminalWidth: number): string {
+export function formatAgentTree(
+  agents: Agent[],
+  repos: RepoEntry[],
+  terminalWidth: number,
+  coordinator?: { state: string; age: string; model: string },
+): string {
   if (repos.length === 0) return "No repos registered. Use 'ib add <path>' to add one.";
-  const flat = flattenAgentTree(buildAgentTree(agents), repos.map(r => ({ name: repoDisplayName(r), path: r.path })));
+  const flat = flattenAgentTree(buildAgentTree(agents), repos.map(r => ({ name: repoDisplayName(r), path: r.path })), coordinator);
   if (flat.length === 0) return "No agents found across registered repos.";
 
   type AgentEntry = Extract<FlatEntry, { kind: "agent" }>;
   const rowByEntry = new Map<AgentEntry, { prefix: string; state: string; age: string; model: string }>();
   let maxPrefix = 0, maxAge = 0, maxModel = 0;
+  const coordinatorPrefix = `${SYSTEM_COORDINATOR_ICON} @system`;
+  if (coordinator) {
+    maxPrefix = visibleWidth(coordinatorPrefix);
+    maxAge = coordinator.age.length;
+    maxModel = coordinator.model.length;
+  }
   for (const entry of flat) {
     if (entry.kind !== "agent") continue;
     const orphaned = entry.agent.orphaned ? "⚠ " : "";
@@ -68,8 +82,12 @@ export function formatAgentTree(agents: Agent[], repos: RepoEntry[], terminalWid
   const lines: string[] = [];
   let sawRepo = false;
   for (const entry of flat) {
-    if (entry.kind === "repo-header") {
-      if (sawRepo) lines.push("");
+    if (entry.kind === "system-coordinator") {
+      const state = displayState(entry.state);
+      const paddedPrefix = coordinatorPrefix + " ".repeat(maxPrefix - visibleWidth(coordinatorPrefix));
+      lines.push([paddedPrefix, `${(colors[state] ?? DIM)}${state.padEnd(maxState)}${RESET}`, entry.age.padEnd(maxAge), (entry.model ?? "").padEnd(maxModel), "System coordinator"].join("  "));
+    } else if (entry.kind === "repo-header") {
+      if (sawRepo || coordinator) lines.push("");
       sawRepo = true;
       lines.push(`${BOLD}${entry.repoName}${RESET}  ${DIM}→  ${entry.repoPath}${RESET}`);
       if (!entry.hasAgents) lines.push(`  ${DIM}(no agents)${RESET}`);

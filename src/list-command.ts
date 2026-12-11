@@ -47,6 +47,9 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
   // Listing only observes agent state.
   await detectAgentStates(agents, { reap: false });
   const roots = buildAgentTree(agents);
+  // The system coordinator belongs to no repo; a manager listing is about that manager's team.
+  const { readSystemCoordinatorListing } = await import("./coordinator");
+  const coordinator = manager ? null : await readSystemCoordinatorListing();
 
   if (options.json) {
     const rows = manager ? collectManagedAgents(agents, manager) : [];
@@ -66,6 +69,23 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
       summary: a.meta.summary ?? null,
       orphaned: a.orphaned ?? false,
     }));
+    if (coordinator) {
+      jsonData.unshift({
+        id: coordinator.id,
+        nickname: null,
+        state: coordinator.state,
+        age: coordinator.age,
+        model: coordinator.model,
+        worker: null,
+        agentType: "system-coordinator",
+        manager: null,
+        repo: null,
+        repoPath: null,
+        prompt: "",
+        summary: null,
+        orphaned: false,
+      } as unknown as (typeof jsonData)[number]);
+    }
     return { ok: true, exitCode: 0, stdout: JSON.stringify(jsonData, null, 2), stderr };
   }
 
@@ -75,6 +95,13 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
   const stateColors = getStateColors();
   const managedRows = manager ? collectManagedAgents(agents, manager) : [];
   const lines: string[] = [];
+  if (coordinator) {
+    const { SYSTEM_COORDINATOR_ICON } = await import("./read-command-format");
+    const state = displayState(coordinator.state);
+    const model = coordinator.model ? `  ${DIM}${coordinator.model}${RESET}` : "";
+    lines.push(`${BOLD}System${RESET}`);
+    lines.push(`${SYSTEM_COORDINATOR_ICON} ${coordinator.id}  ${stateColors[state] ?? DIM}${state}${RESET}  ${coordinator.age}${model}`);
+  }
 
   for (const repo of repos) {
     const name = repoDisplayName(repo);

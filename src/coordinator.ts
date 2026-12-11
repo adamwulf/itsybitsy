@@ -12,7 +12,7 @@ import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
 import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureDisplayPane, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx } from "./tmux-poller";
 import { clearSystemTurnState, overlaySystemTurnState, readSystemTurnState } from "./system-coordinator-state";
-import { hasBackgroundTasks, isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms, processStartEpochSecondsCtx } from "./agents";
+import { computeAge, hasBackgroundTasks, isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms, processStartEpochSecondsCtx } from "./agents";
 import { STARTUP_MARKERS, claudeLoginCodePrompt, codexFolderTrustSelection, isCodexTmuxOutput, parseState, stripAnsi, stripTrailingBlanks } from "./parse-state";
 import { logToWatchLog, getWatchLogPath } from "./watch-log";
 import { InjectionContext, SpawnContext } from "./types";
@@ -2398,6 +2398,38 @@ export async function detectSystemCoordinatorState(): Promise<CoordinatorState> 
   // every `ib watch` watcher refresh — see src/watcher.ts).
   const output = await captureTmuxOutput(IB_COORDINATOR_SESSION, 50);
   return classifyCoordinatorState(output);
+}
+
+/** The system coordinator as `ib list` and `ib tree` show it. */
+export interface SystemCoordinatorListing {
+  /** Always the `@system` sentinel, the ID other agents see in listings. */
+  id: "@system";
+  state: CoordinatorState;
+  /** Time since its tmux session was created; empty when it is not running. */
+  age: string;
+  /** The active model, e.g. `claude:opus` or `lmstudio:...`. */
+  model: string;
+}
+
+/**
+ * Read-only snapshot for the command-line listings. Unlike `pollSystemCoordinator`
+ * it never queues autoprompts or accepts prompts, so it is safe for any caller.
+ */
+export async function readSystemCoordinatorListing(): Promise<SystemCoordinatorListing> {
+  const state = await detectSystemCoordinatorState();
+  if (state === "stopped") return { id: "@system", state, age: "", model: "" };
+  const model = await getActiveSystemCoordinatorModel().catch(() => "claude:opus");
+  let age = "";
+  try {
+    const proc = tmuxCaptureCtx.runner(
+      ["tmux", "display-message", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION), "-p", "#{session_created}"],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const text = (await new Response(proc.stdout).text()).trim();
+    const epoch = parseInt(text, 10);
+    if (await proc.exited === 0 && !isNaN(epoch)) age = computeAge(epoch);
+  } catch { /* age stays empty */ }
+  return { id: "@system", state, age, model };
 }
 
 function classifySystemCodexState(output: string | null): CoordinatorState {

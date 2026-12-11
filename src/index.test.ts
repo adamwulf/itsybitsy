@@ -1551,6 +1551,10 @@ describe("CLI tree output over manager cycles, self-managed agents and repo coor
   beforeEach(async () => { cli = await createCliFixture(); });
   afterEach(async () => { await cli.cleanup(); });
 
+  // Every listing now reads the system coordinator's tmux pane (read-only).
+  // The child has no tmux on PATH, so the coordinator reads as stopped.
+  const TMUX_READ = { allowedProcesses: [["tmux"]] };
+
   const CYCLE = ["agent-cyc-a", "agent-cyc-b", "agent-cyc-c"];
 
   async function addForest(): Promise<void> {
@@ -1585,7 +1589,7 @@ describe("CLI tree output over manager cycles, self-managed agents and repo coor
 
   /** The cycle's members in drawn order, from `ib list --json` (each row after the entry is managed by the row before). */
   async function cycleOrder(): Promise<string[]> {
-    const result = await cli.run(["list", "--json"]);
+    const result = await cli.run(["list", "--json"], TMUX_READ);
     expect(result.exitCode).toBe(0);
     const rows = JSON.parse(result.stdout) as { id: string; manager: string | null }[];
     const drawn = rows.filter((row) => CYCLE.includes(row.id)).map((row) => row.id);
@@ -1609,7 +1613,7 @@ describe("CLI tree output over manager cycles, self-managed agents and repo coor
 
   test("ib list shows a manager cycle nested from its entry, a self-managed root and a coordinator's children, with no ⚠ on any", async () => {
     await addForest();
-    const result = await cli.run(["list"]);
+    const result = await cli.run(["list"], TMUX_READ);
     expect(result.exitCode).toBe(0);
     const rows = listRows(result.stdout);
     expectCycleNested(rows);
@@ -1627,9 +1631,12 @@ describe("CLI tree output over manager cycles, self-managed agents and repo coor
 
   test("ib list --json lists the cycle members, the self-managed agent and the coordinator's children once each, with orphaned false", async () => {
     await addForest();
-    const result = await cli.run(["list", "--json"]);
+    const result = await cli.run(["list", "--json"], TMUX_READ);
     expect(result.exitCode).toBe(0);
-    const rows = JSON.parse(result.stdout) as { id: string; manager: string | null; orphaned: boolean }[];
+    const all = JSON.parse(result.stdout) as { id: string; manager: string | null; orphaned: boolean; state: string; agentType: string | null; repo: string | null }[];
+    // The system coordinator leads the listing and belongs to no repo.
+    expect(all[0]).toMatchObject({ id: "@system", agentType: "system-coordinator", repo: null, manager: null, orphaned: false, state: "stopped" });
+    const rows = all.filter((row) => row.id !== "@system");
     expect(rows.map((row) => row.id).sort()).toEqual([
       "agent-cyc-a", "agent-cyc-b", "agent-cyc-c", "agent-hub", "agent-lost", "agent-rim", "agent-self", "agent-spoke",
     ]);
@@ -1652,7 +1659,7 @@ describe("CLI tree output over manager cycles, self-managed agents and repo coor
     await addForest();
     const [entry, middle, last] = await cycleOrder();
     const childrenOf = async (manager: string): Promise<string[]> => {
-      const result = await cli.run(["list", "--manager", manager, "--json"]);
+      const result = await cli.run(["list", "--manager", manager, "--json"], TMUX_READ);
       expect(result.exitCode).toBe(0);
       return (JSON.parse(result.stdout) as { id: string }[]).map((row) => row.id);
     };
@@ -1663,7 +1670,7 @@ describe("CLI tree output over manager cycles, self-managed agents and repo coor
     expect(await childrenOf(last!)).toEqual([entry!, middle!]);
 
     for (const [manager, rows] of [[entry!, [middle!, last!]], [last!, [entry!, middle!]]] as const) {
-      const text = await cli.run(["list", "--manager", manager]);
+      const text = await cli.run(["list", "--manager", manager], TMUX_READ);
       expect(text.exitCode).toBe(0);
       expect(listRows(text.stdout)).toEqual([
         { id: rows[0], depth: 1, orphanMark: false },
@@ -1674,21 +1681,21 @@ describe("CLI tree output over manager cycles, self-managed agents and repo coor
 
   test("ib list --manager on a self-managed agent lists nothing beneath it and ends", async () => {
     await addForest();
-    const result = await cli.run(["list", "--manager", "agent-self", "--json"]);
+    const result = await cli.run(["list", "--manager", "agent-self", "--json"], TMUX_READ);
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual([]);
   });
 
   test("ib list --manager on a repo coordinator lists its children and grandchildren", async () => {
     await addForest();
-    const result = await cli.run(["list", "--manager", "agent-hub", "--json"]);
+    const result = await cli.run(["list", "--manager", "agent-hub", "--json"], TMUX_READ);
     expect(result.exitCode).toBe(0);
     expect((JSON.parse(result.stdout) as { id: string }[]).map((row) => row.id)).toEqual(["agent-spoke", "agent-rim"]);
   });
 
   test.each(["tree", "agents"])("ib %s shows the cycle and the self-managed agent, and a hidden coordinator's children at the root", async (command) => {
     await addForest();
-    const result = await cli.run([command]);
+    const result = await cli.run([command], TMUX_READ);
     expect(result.exitCode).toBe(0);
     const rows = treeRows(result.stdout);
     expectCycleNested(rows);
@@ -2433,4 +2440,34 @@ test("send help and missing-target usage list every remote address form", async 
     }
     expect(stdout + stderr).not.toContain("not supported");
   }
+});
+
+describe("system coordinator in ib list and ib tree", () => {
+  let cli: CliFixture;
+  beforeEach(async () => { cli = await createCliFixture(); });
+  afterEach(async () => { await cli.cleanup(); });
+  const TMUX_READ = { allowedProcesses: [["tmux"]] };
+
+  test("ib list shows @system above the repos, and ib list --manager leaves it out", async () => {
+    const repo = await cli.addRepo("sys-repo");
+    await cli.addAgent(repo, "agent-one", { created_epoch: 100 });
+    const list = await cli.run(["list"], TMUX_READ);
+    expect(list.exitCode).toBe(0);
+    const out = list.stdout.replace(/\x1b\[[0-9;]*m/g, "");
+    expect(out.indexOf("@system")).toBeGreaterThan(-1);
+    expect(out.indexOf("@system")).toBeLessThan(out.indexOf("sys-repo"));
+    const managed = await cli.run(["list", "--manager", "agent-one"], TMUX_READ);
+    expect(managed.stdout).not.toContain("@system");
+  });
+
+  test("ib tree shows @system as the first row", async () => {
+    const repo = await cli.addRepo("sys-repo");
+    await cli.addAgent(repo, "agent-one", { created_epoch: 100 });
+    const tree = await cli.run(["tree"], TMUX_READ);
+    expect(tree.exitCode).toBe(0);
+    const lines = tree.stdout.replace(/\x1b\[[0-9;]*m/g, "").split("\n");
+    expect(lines[0]).toContain("@system");
+    expect(lines[0]).toContain("System coordinator");
+    expect(tree.stdout).toContain("agent-one");
+  });
 });

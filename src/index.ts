@@ -1676,7 +1676,8 @@ export async function main() {
       const { agents, errors } = await readAllAgents(repos.map(r => ({ path: r.path, name: repoDisplayName(r) })), false);
       if (verbose) for (const { error } of errors) console.error(`Warning: ${error}`);
       await detectAgentStates(agents, { reap: false });
-      console.log(formatAgentTree(agents, repos, width));
+      const { readSystemCoordinatorListing } = await import("./coordinator");
+      console.log(formatAgentTree(agents, repos, width, await readSystemCoordinatorListing()));
       break;
     }
     case "look": {

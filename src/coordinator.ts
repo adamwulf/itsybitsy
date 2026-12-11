@@ -2383,9 +2383,17 @@ export function classifyCoordinatorState(output: string | null): CoordinatorStat
  * no side effects. See SPEC.md §12.1.6 for priority order.
  */
 export async function detectSystemCoordinatorState(): Promise<CoordinatorState> {
+  return (await detectSystemCoordinatorPane()).state;
+}
+
+/** The pane-derived state, with the capture it came from (null when none was taken). */
+async function detectSystemCoordinatorPane(): Promise<{ state: CoordinatorState; output: string | null }> {
   const codex = readSystemCodexLaunch();
-  if (codex) return classifySystemCodexState((await captureSystemCodexCoordinator())?.output ?? null);
-  if (hasSystemCodexLaunchRecord(itsybitsyHome())) return "stopped";
+  if (codex) {
+    const output = (await captureSystemCodexCoordinator())?.output ?? null;
+    return { state: classifySystemCodexState(output), output };
+  }
+  if (hasSystemCodexLaunchRecord(itsybitsyHome())) return { state: "stopped", output: null };
   // Capture tmux output — only the last 50 lines are inspected (compacting:
   // last 5, rate_limited: last 15), so request just 50 to avoid the default
   // 5000-line capture cost.
@@ -2397,14 +2405,15 @@ export async function detectSystemCoordinatorState(): Promise<CoordinatorState> 
   // per-refresh tmux spawn cost on the coordinator state path (this runs on
   // every `ib watch` watcher refresh — see src/watcher.ts).
   const output = await captureTmuxOutput(IB_COORDINATOR_SESSION, 50);
-  return classifyCoordinatorState(output);
+  return { state: classifyCoordinatorState(output), output };
 }
 
 /** The system coordinator as `ib list` and `ib tree` show it. */
 export interface SystemCoordinatorListing {
   /** Always the `@system` sentinel, the ID other agents see in listings. */
   id: "@system";
-  state: CoordinatorState;
+  /** The pane state, or `waiting` once a Stop hook has fired (same as `ib watch`). */
+  state: DisplayedCoordinatorState;
   /** Time since its tmux session was created; empty when it is not running. */
   age: string;
   /** The active model, e.g. `claude:opus` or `lmstudio:...`. */
@@ -2416,8 +2425,9 @@ export interface SystemCoordinatorListing {
  * it never queues autoprompts or accepts prompts, so it is safe for any caller.
  */
 export async function readSystemCoordinatorListing(): Promise<SystemCoordinatorListing> {
-  const state = await detectSystemCoordinatorState();
-  if (state === "stopped") return { id: "@system", state, age: "", model: "" };
+  const pane = await detectSystemCoordinatorPane();
+  if (pane.state === "stopped") return { id: "@system", state: "stopped", age: "", model: "" };
+  const state = overlayDisplayedState(pane.state, pane.output);
   const model = await getActiveSystemCoordinatorModel().catch(() => "claude:opus");
   let age = "";
   try {
@@ -2488,6 +2498,11 @@ function displayedCoordinatorState(state: CoordinatorState, output: string | nul
     clearSystemTurnState(itsybitsyHome());
     return state;
   }
+  return overlayDisplayedState(state, output);
+}
+
+/** Pure read of the recorded turn state: no clearing, safe for the command-line listings. */
+function overlayDisplayedState(state: CoordinatorState, output: string | null): DisplayedCoordinatorState {
   if (state !== "running") return state;
   return overlaySystemTurnState(state, readSystemTurnState(itsybitsyHome()), output !== null && hasBackgroundTasks(output));
 }

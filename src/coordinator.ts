@@ -2264,6 +2264,8 @@ export async function restartSystemCoordinator(): Promise<ReadyCoordinatorLaunch
 
 async function stopSystemCoordinator(): Promise<number> {
   const generation = ++launchGeneration;
+  // Red dot while shutting down. A restart flips it back to green on the next prompt.
+  void import("./channels/bot-name-status").then((m) => m.syncBotNameStatus("stopped"));
   const client = systemCoordinatorTmuxClient(IB_COORDINATOR_SESSION);
   const target = tmuxSessionTarget(IB_COORDINATOR_SESSION);
   const result = await coordinatorSpawnCtx.run([...client, "kill-session", "-t", target]);

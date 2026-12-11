@@ -230,6 +230,11 @@ export interface SendMessageOptions {
   text: string;
 }
 
+/** Outcome of `getMyName` / `setMyName`. `name` is set by `getMyName`. */
+export type BotNameResult =
+  | { ok: true; name?: string }
+  | { ok: false; retryAfterSec: number | null };
+
 export interface SendChatActionOptions {
   chat_id: number | string;
   /** Telegram chat action — `"typing"` for the indicator we use. */
@@ -561,6 +566,37 @@ export class TelegramClient {
       });
     } catch {
       // Cosmetic indicator — never surface failures.
+    }
+  }
+
+  /** POST `getMyName`. One shot, never throws: any failure is `{ok:false}` so a
+   *  cosmetic caller can back off. */
+  async getMyName(): Promise<BotNameResult> {
+    return this.botNameCall("getMyName", {});
+  }
+
+  /** POST `setMyName`. One shot, never throws: any failure (network, flood
+   *  wait, non-2xx) is `{ok:false}` with `retryAfterSec` when Telegram gave one. */
+  async setMyName(name: string): Promise<BotNameResult> {
+    return this.botNameCall("setMyName", { name });
+  }
+
+  private async botNameCall(method: string, payload: Record<string, unknown>): Promise<BotNameResult> {
+    try {
+      const resp = await fetchCtx.fn(this.urlFor(method), {
+        ...OUTBOUND_FETCH_INIT,
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(payload),
+        signal: composeAbortSignal(undefined, this.timeouts.sendMessageMs),
+      });
+      const raw = await readRaw<unknown>(resp);
+      if (!accepted(raw)) return { ok: false, retryAfterSec: raw.retryAfterSec };
+      const result = raw.body?.result as { name?: unknown } | boolean | undefined;
+      const name = typeof result === "object" && result !== null && typeof result.name === "string" ? result.name : undefined;
+      return { ok: true, name };
+    } catch {
+      return { ok: false, retryAfterSec: null };
     }
   }
 

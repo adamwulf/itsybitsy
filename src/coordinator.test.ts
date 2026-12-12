@@ -2,7 +2,7 @@ import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout, spyOn
 import { dirname, join } from "path";
 import { chmod, mkdtemp, rm, readFile, readdir, mkdir, stat } from "fs/promises";
 import { tmpdir } from "os";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import {
   BOUNCE_RESTART_NOTICE,
   BOUNCE_SIGNAL,
@@ -1950,6 +1950,8 @@ describe("system Codex coordinator lifecycle", () => {
   let replaceBeforeLaunchInput: boolean;
   let creationHookFails: boolean;
   let cleanupThrows: boolean;
+  let failResumeRecordRemoval: boolean;
+  let blockedResumeRecord: boolean;
   let receipt: string;
   let loseSubmitReply: boolean;
   let onStage: (() => void) | null;
@@ -2003,6 +2005,7 @@ describe("system Codex coordinator lifecycle", () => {
     paneDead = exitOnHandoff = loseNativeOnHandoff = false;
     replaceBeforeBinding = replaceBeforeLaunchInput = false;
     creationHookFails = cleanupThrows = false;
+    failResumeRecordRemoval = blockedResumeRecord = false;
     loseSubmitReply = false;
     onStage = null;
     buffers = new Map();
@@ -2042,13 +2045,19 @@ describe("system Codex coordinator lifecycle", () => {
         if (preflightFailure === "legacy-output") stdout = '{"hookSpecificOutput":{"permissionDecision":"deny"}}';
       } else if (cmd.includes("has-session")) code = hasSession ? 0 : 1;
       else if (cmd.includes("new-session")) {
-        stdout = `${originalPane}\t/test/socket\t${panePid}`;
+        if (blockedResumeRecord) {
+          rmSync(join(home, "coordinator-codex-session.json"), { recursive: true });
+          blockedResumeRecord = false;
+        }
+        const marker = cmd[cmd.indexOf("-F") + 1]?.startsWith("ib-startup-created\t") ? "ib-startup-created\t" : "";
+        stdout = `${marker}${originalPane}\t/test/socket\t${panePid}`;
         hasSession = true;
         paneDead = false;
         pin = receipt = conversation = "";
         if (creationHookFails) {
           code = 1;
           stderr = "fixture after-new-session hook failed";
+          stdout = `hook output before\n${stdout}\nhook output after`;
         }
       } else if (cmd.includes("kill-pane") || cmd.includes("kill-session")) {
         screenCommand = "bash";
@@ -2093,6 +2102,12 @@ describe("system Codex coordinator lifecycle", () => {
           stdout = "ib-startup-sent";
         } else if (body === `kill-pane -t ${originalPane}`) {
           if (cleanupThrows) throw new Error("fixture tmux cleanup timed out");
+          if (failResumeRecordRemoval) {
+            const path = join(home, "coordinator-codex-session.json");
+            rmSync(path);
+            mkdirSync(path);
+            blockedResumeRecord = true;
+          }
           screenCommand = "bash";
           hasSession = false;
         } else if (body.includes("capture-pane") && body.includes("ib-startup")) {
@@ -2632,6 +2647,16 @@ describe("system Codex coordinator lifecycle", () => {
     expect(await restartSystemCoordinator()).toBe("fresh");
     expect(getLastCoordinatorSpawnMode()).toBe("fresh");
     expect(takeCoordinatorPaneWarning()).toContain("Could not save Codex startup diagnostics");
+  });
+
+  test("still retries a failed resume when clearing its previous record fails", async () => {
+    await select("codex:gpt-5.4");
+    await ensureSystemCoordinator();
+    await recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId);
+    resumeFails = failResumeRecordRemoval = true;
+    expect(await restartSystemCoordinator()).toBe("fresh");
+    expect(startupScripts.map(script => script.includes("'resume'"))).toEqual([false, true, false]);
+    expect(takeCoordinatorPaneWarning()).toContain("Could not clear the failed Codex resume record");
   });
 
   test("drains the ready Codex pane and uses its session context for autoprompt", async () => {

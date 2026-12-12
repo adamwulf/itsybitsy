@@ -1889,7 +1889,12 @@ async function launchSystemCodex(
     const binding = launch ?? provider;
     let warning = await recordSystemCodexStartupFailure(selection.model, binding, launch, resumeId, error);
     if (generation !== launchGeneration) return null;
-    let cleanupFailed = false;
+    function noteCleanupError(operation: string, reason: unknown): void {
+      const detail = `Could not ${operation}: ${reason instanceof Error ? reason.message : String(reason)}`;
+      logToWatchLog(`[coordinator] ${detail}`);
+      warning = warning ? `${warning}. ${detail}` : detail;
+    }
+    let preserveLaunchError = false;
     if (binding?.panePid !== undefined) {
       try {
         const cleanup = await runBoundCoordinatorTmux(binding, [
@@ -1898,17 +1903,20 @@ async function launchSystemCodex(
         ]);
         if (cleanup.code !== 0) throw new Error(cleanup.error.trim() || `tmux exited with status ${cleanup.code}`);
       } catch (cleanupError) {
-        cleanupFailed = true;
-        const detail = `Could not remove the failed Codex startup pane: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
-        logToWatchLog(`[coordinator] ${detail}`);
-        warning = warning ? `${warning}. ${detail}` : detail;
+        preserveLaunchError = true;
+        noteCleanupError("remove the failed Codex startup pane", cleanupError);
       }
     }
     if (generation !== launchGeneration) return null;
     let failure = error;
     if (resumeId) {
       logToWatchLog(`[coordinator] Codex resume of ${resumeId} failed: ${String(error)}. Starting a fresh session.`);
-      rmSync(codexSessionPath(), { force: true });
+      try {
+        rmSync(codexSessionPath(), { force: true });
+      } catch (clearError) {
+        preserveLaunchError = true;
+        noteCleanupError("clear the failed Codex resume record", clearError);
+      }
       try {
         const replacement = await ensureSystemCoordinatorImpl(true, selection);
         if (warning && replacement) {
@@ -1919,15 +1927,19 @@ async function launchSystemCodex(
         }
         return replacement;
       } catch (retryError) {
-        if (cleanupFailed) {
-          logToWatchLog(`[coordinator] Fresh Codex retry failed after startup pane cleanup failed: ${String(retryError)}`);
+        if (preserveLaunchError) {
+          logToWatchLog(`[coordinator] Fresh Codex retry failed after startup cleanup failed: ${String(retryError)}`);
         } else {
           failure = retryError;
         }
       }
     } else if (readSystemCodexSession()?.launchId === launchId) {
-      if (saved) writeCoordinatorRecord(codexSessionPath(), saved);
-      else rmSync(codexSessionPath(), { force: true });
+      try {
+        if (saved) writeCoordinatorRecord(codexSessionPath(), saved);
+        else rmSync(codexSessionPath(), { force: true });
+      } catch (restoreError) {
+        noteCleanupError("restore the Codex session record after startup failed", restoreError);
+      }
     }
     if (warning) throw new Error(`${failure instanceof Error ? failure.message : String(failure)}. ${warning}`, { cause: failure });
     throw failure;
@@ -2075,10 +2087,14 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   // Codex waits for the private launcher path before running any shell startup
   // files. That lets us arm retention on the exact pane returned here.
   const command = selection.cli === "claude" ? ["bash"] : CODEX_STARTUP_SHELL;
+  const paneFields = "#{pane_id}\t#{socket_path}\t#{pane_pid}";
+  const marker = "ib-startup-created\t";
   const { exitCode, stdout: created, stderr } = await coordinatorSpawnCtx.run([
-    executable ?? "tmux", "-u", "new-session", "-P", "-F", "#{pane_id}\t#{socket_path}\t#{pane_pid}", "-d", "-x", String(coordTmuxWidth), "-s", IB_COORDINATOR_SESSION, "-c", home, ...command,
+    executable ?? "tmux", "-u", "new-session", "-P", "-F", selection.cli === "claude" ? paneFields : marker + paneFields, "-d", "-x", String(coordTmuxWidth), "-s", IB_COORDINATOR_SESSION, "-c", home, ...command,
   ]);
-  const [createdPane, socket, rawPid] = created.split("\t");
+  // after-new-session hooks may write to stdout too. Only parse our report.
+  const report = selection.cli === "claude" ? created : created.split("\n").find(line => line.startsWith(marker))?.slice(marker.length) ?? "";
+  const [createdPane, socket, rawPid] = report.split("\t");
   const paneId = createdPane && /^%\d+$/.test(createdPane) ? createdPane : null;
   const pid = Number(rawPid);
   const provider = executable && isAbsolute(executable) && socket && isAbsolute(socket) && paneId

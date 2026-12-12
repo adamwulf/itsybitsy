@@ -1,4 +1,4 @@
-import { truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
+import { visibleWidth } from "@mariozechner/pi-tui";
 import { computeAge } from "./agents";
 import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { readConnectedPeers, type CachedAgent } from "./peers/remote-agents";
@@ -7,6 +7,7 @@ import { nestByManager, treeConnectors } from "./tui/agent-forest";
 import { displayState } from "./tui/agent-tree";
 import { getStateColors } from "./tui/color-scheme";
 import { BOLD, DIM, RESET } from "./tui/colors";
+import { truncatePeerField } from "./tui/peer-repos";
 import { fullyQualifiedAgentId } from "./tui/row-keys";
 
 export async function readPeerAgentGroups(noPeers: boolean | undefined) {
@@ -74,15 +75,23 @@ export function formatPeerAgentGroups(groups: PeerAgentGroup[], treeWidth?: numb
     const lines = rows.map(({ agent, age, depth, orphaned }, i) => {
       const prefix = connectors[i] ?? "  ".repeat(Math.min(depth, 8));
       const address = fullyQualifiedAgentId(peer, repo, agent.id);
-      const name = agent.nickname ? `${address} (${agent.nickname})` : address;
+      const addressLabel = `${prefix}${orphaned ? "⚠ " : ""}${agent.icon || "●"} ${address}`;
+      const label = agent.nickname ? `${addressLabel} (${agent.nickname})` : addressLabel;
       const state = displayState(agent.state ?? "unknown");
       const color = Object.hasOwn(colors, state) ? colors[state] : DIM;
-      const label = `${prefix}${orphaned ? "⚠ " : ""}${agent.icon || "●"} ${name}`;
       const tail = `${age ?? "—"}  ${agent.model ?? "—"}`;
-      const summaryWidth = treeWidth === undefined ? 0 : treeWidth - visibleWidth(label + state + tail) - 6;
-      const summary = agent.summary && summaryWidth > 0 ? `  ${truncateToWidth(agent.summary, summaryWidth)}` : "";
-      return `${label}  ${color}${state}${RESET}  ${DIM}${tail}${RESET}${summary}`;
+      if (treeWidth === undefined) return `${label}  ${color}${state}${RESET}  ${DIM}${tail}${RESET}`;
+
+      const shownState = truncatePeerField(state, Math.min(16, Math.floor(treeWidth / 3)));
+      const stateColumn = shownState ? `  ${color}${shownState}${RESET}` : "";
+      const labelWidth = treeWidth - visibleWidth(stateColumn);
+      const shownLabel = visibleWidth(label) <= labelWidth ? label : truncatePeerField(addressLabel, labelWidth);
+      const detailWidth = labelWidth - visibleWidth(shownLabel) - 2;
+      const details = agent.summary ? `${tail}  ${agent.summary}` : tail;
+      const shownDetails = detailWidth > 0 ? `  ${DIM}${truncatePeerField(details, detailWidth)}${RESET}` : "";
+      return shownLabel + stateColumn + shownDetails;
     });
-    return [`${BOLD}${peer}/${repo}${RESET}`, ...lines].join("\n");
+    const header = `${peer}/${repo}`;
+    return [`${BOLD}${treeWidth === undefined ? header : truncatePeerField(header, treeWidth)}${RESET}`, ...lines].join("\n");
   }).join("\n\n");
 }

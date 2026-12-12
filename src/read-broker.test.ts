@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { symlink } from "node:fs/promises";
 import { join } from "node:path";
+import { visibleWidth } from "@mariozechner/pi-tui";
 import { spawnCtx as stateSpawnCtx } from "./agent-lifecycle";
 import { resetUserHome, setUserHome } from "./home";
 import { handleReadRequest } from "./read-broker";
@@ -73,6 +74,16 @@ describe("typed watchdog views", () => {
         expect(direct.stdout.indexOf("laptop-b/app/lead")).toBeLessThan(direct.stdout.indexOf("laptop-b/app/child"));
       }
     }
+
+    const id = "0".repeat(32);
+    const width = 36;
+    const narrow = await handleReadRequest({ ...caller, id, agentId: caller.id, text: JSON.stringify({
+      id, v: 1, op: "tree", verbose: false, width,
+    }) }, "tree", deps);
+    expect(narrow.exitCode).toBe(0);
+    const peerRow = narrow.stdout.split("\n").find(line => line.includes("laptop-b/app/child"))!;
+    expect(peerRow).toContain("waiting");
+    expect(visibleWidth(peerRow)).toBeLessThanOrEqual(width);
 
     const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
     await withFixtureWatchdog(caller, deps, async () => {

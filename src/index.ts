@@ -824,8 +824,9 @@ const COMMAND_HELP: Record<string, string> = {
     "  agent opens this in a new tmux session.",
   "export-logs":
     "Usage: ib export-logs [<machine>] [--out <dir>]\n" +
-    "  Copy the ib watch log files (watch.log, watch.log.1, watch.log.2) of this\n" +
-    "  machine and of every paired peer into one directory, as they are, with an\n" +
+    "  Copy the ib watch logs and any coordinator status files\n" +
+    "  (system-coordinator-state.json, telegram-name-status.json) from this\n" +
+    "  machine and every paired peer into one directory, as they are, with an\n" +
     "  export.txt of names, ids, versions, sizes, times and errors.\n" +
     "  <machine>      Only this paired peer: its name or full id. Names compare\n" +
     "                 in clean form: macbook-pro and \"MacBook Pro\" are the same\n" +
@@ -1028,7 +1029,7 @@ function printUsage(): void {
   console.log("  peer id             Print this install's peer id");
   console.log("  peer list           List paired peers");
   console.log("  peer remove <name|id>  Remove a paired peer");
-  console.log("  export-logs [<machine>]  Copy this machine's and paired peers' ib watch logs into one directory (--out <dir>)");
+  console.log("  export-logs [<machine>]  Copy ib watch logs and coordinator status from this machine and its peers (--out <dir>)");
   console.log("  usage scan           Import local usage history and report coverage");
   console.log("");
   console.log("Agent Lifecycle:");

@@ -1138,7 +1138,7 @@ async function readDiffReply(stream: Pick<PairStream, "read">, options: FileBody
  */
 export async function requestWatchLog(conn: PairConnection, setTimer = realTimer, signal?: AbortSignal, clock: () => number = Date.now, report?: WatchLogReport): Promise<PeerWatchLog> {
   const sentAt = clock();
-  const reply = await clientExchange(conn, encodeJson({ op: "watch-log" }), {
+  const reply = await clientExchange(conn, encodeJson({ op: "watch-log", includeCoordinatorStatus: true }), {
     read: (stream, options) => readWatchLogReply(stream, { ...options, signal }, clock, report),
   }, { setTimer, signal });
   return { ...reply, sentAt };
@@ -1185,7 +1185,7 @@ async function readWatchLogReply(stream: Pick<PairStream, "read">, options: File
   const entries = files.map((entry: unknown) => {
     if (!entry || typeof entry !== "object") throw malformed();
     const { name, size, sha256 } = entry as Record<string, unknown>;
-    // Only the three known names: the requesting side writes each file under its name.
+    // Only allow known names: the requesting side writes each file under its name.
     if (!isWatchLogFileName(name) || seen.has(name) || typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 ||
         typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) throw malformed();
     seen.add(name);
@@ -1806,7 +1806,7 @@ export interface PeerResponderDeps {
    */
   reassignCandidates?(request: ReassignCandidatesRequest): string[];
   /** This machine's name, `ib` version and watch log files, for a `watch-log` request. Without it the request is refused. */
-  readWatchLog?(): Promise<{ name: string; version: string; files: WatchLogFile[] }>;
+  readWatchLog?(includeCoordinatorStatus: boolean): Promise<{ name: string; version: string; files: WatchLogFile[] }>;
   /** Transfers per peer (transfer-activity.ts): a `watch-log` reply's write is one. */
   transfers?: Pick<TransferActivity, "begin">;
   /** Shared by all connections served by this ib watch. */
@@ -2078,7 +2078,7 @@ interface AnsweredOp {
 
 /** An op that writes its own reply (`watch-log`: a framed reply at the body priority, counted as a transfer). */
 interface StreamingOp {
-  serve(context: PeerOpContext): Promise<void>;
+  serve(request: PeerRequest, context: PeerOpContext): Promise<void>;
 }
 
 type PeerOp = AnsweredOp | StreamingOp;
@@ -2180,7 +2180,9 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     rightPaneRead: true,
   },
   "watch-log": {
-    serve: ({ conn, stream, from, peerName, deps, stillPaired }) => serveWatchLog(conn, stream, from, peerName, deps, stillPaired),
+    // Old requesters only accept the three watch log names in the reply.
+    serve: (request, { conn, stream, from, peerName, deps, stillPaired }) =>
+      serveWatchLog(conn, stream, from, peerName, deps, stillPaired, request.includeCoordinatorStatus === true),
   },
   "agent-prompt": {
     answer: async (request, { deps }) => {
@@ -2549,7 +2551,7 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
     return;
   }
   const context: PeerOpContext = { conn, stream, deps, from, peerName, stillPaired, readPeerName: () => deps.peerName(conn.remoteId), signal };
-  if ("serve" in op) return op.serve(context);
+  if ("serve" in op) return op.serve(request, context);
   // A right-pane read past its peer's or this machine's cap is refused before
   // anything runs, and waits for nothing.
   const release = op.rightPaneRead ? deps.rightPaneReads.acquire(conn.remoteId) : undefined;
@@ -2600,13 +2602,13 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
  * so a failed lookup after the read closes with code 3, not as "not a peer".
  */
 async function serveWatchLog(conn: PairConnection, stream: PairStream, from: string, peerName: string, deps: PeerResponderDeps,
-  stillPaired: () => Promise<string | null>): Promise<void> {
+  stillPaired: () => Promise<string | null>, includeCoordinatorStatus: boolean): Promise<void> {
   let reply: Uint8Array[];
   let copied: string | undefined;
   let sizes = { files: 0, bytes: 0 };
   try {
     if (!deps.readWatchLog) throw new Error("Watch log copies are unavailable");
-    const { name, version, files } = await deps.readWatchLog();
+    const { name, version, files } = await deps.readWatchLog(includeCoordinatorStatus);
     const total = totalWatchLogBytes(files);
     if (total > WATCH_LOG_MAX_BYTES) throw new Error(`The watch log files total ${total} bytes, over the ${WATCH_LOG_MAX_BYTES}-byte limit`);
     const entries = files.map(file => ({ name: file.name, size: file.body.length, sha256: createHash("sha256").update(file.body).digest("hex") }));

@@ -25,14 +25,22 @@ describe("readWatchLogFiles", () => {
     const path = join(dir, "watch.log");
     await Bun.write(path, "newest\n");
     await Bun.write(`${path}.2`, Buffer.from([0, 0xff, 0x0a]));
-    const files = await readWatchLogFiles(path);
+    const files = await readWatchLogFiles({ logPath: path, coordinatorHome: dir });
     expect(files.map(file => file.name)).toEqual(["watch.log", "watch.log.2"]);
     expect(Buffer.from(files[0]!.body).toString()).toBe("newest\n");
     expect([...files[1]!.body]).toEqual([0, 0xff, 0x0a]);
   });
 
-  test("no watch log at all is no files", async () => {
-    expect(await readWatchLogFiles(join(dir, "watch.log"))).toEqual([]);
+  test("missing watch logs and coordinator status files give an empty copy", async () => {
+    expect(await readWatchLogFiles({ logPath: join(dir, "watch.log"), coordinatorHome: dir })).toEqual([]);
+  });
+
+  test("copies a status file even when the other status file and logs are absent", async () => {
+    const state = '{ "state": "waiting", "at": 42 }\n';
+    await Bun.write(join(dir, "system-coordinator-state.json"), state);
+    const files = await readWatchLogFiles({ logPath: join(dir, "watch.log"), coordinatorHome: dir });
+    expect(files.map(file => file.name)).toEqual(["system-coordinator-state.json"]);
+    expect(Buffer.from(files[0]!.body).toString()).toBe(state);
   });
 
   test("describes the count and size", () => {
@@ -115,6 +123,30 @@ describe("the watch-log op", () => {
     expect(progress).toEqual([...progress].sort((x, y) => x - y));
   });
 
+  test("a legacy watch-log request gets only the watch logs", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ib-watch-log-legacy-"));
+    try {
+      const logPath = join(dir, "watch.log");
+      await Bun.write(logPath, "watch log\n");
+      await Bun.write(join(dir, "system-coordinator-state.json"), '{"state":"waiting"}\n');
+      await Bun.write(join(dir, "telegram-name-status.json"), '{"applied":"running"}\n');
+      serve({ readWatchLog: async includeCoordinatorStatus => ({
+        name: "laptop", version: "0.1.3",
+        files: await readWatchLogFiles({ logPath, coordinatorHome: dir, includeCoordinatorStatus }),
+      }) });
+      const stream = await a.openBi();
+      await stream.writeAll(Buffer.from('{"op":"watch-log"}'));
+      await stream.finish();
+      const reply = Buffer.from(await stream.readToEnd(4096));
+      const headerEnd = 4 + reply.readUInt32BE(0);
+      const header = JSON.parse(reply.subarray(4, headerEnd).toString());
+      expect(header.files.map((file: WatchLogFile) => file.name)).toEqual(["watch.log"]);
+      expect(reply.subarray(headerEnd).toString()).toBe("watch log\n");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("the responding side's reply write is a transfer: it moves bytes while it writes, ends ok at FIN, and its peer still counts as progressing for the window after", async () => {
     const clock = createFakeClock();
     const transfers = new TransferActivity({ now: clock.now, log: line => logs.push(line) });
@@ -175,7 +207,7 @@ describe("the watch-log op", () => {
   test("a peer whose ib has no watch-log op: its error is reported as the peer's", async () => {
     const pending = requestWatchLog(a, createFakeClock().setTimer);
     const stream = await b.acceptBi();
-    expect(JSON.parse(Buffer.from(await stream.readToEnd(4096)).toString())).toEqual({ op: "watch-log" });
+    expect(JSON.parse(Buffer.from(await stream.readToEnd(4096)).toString())).toEqual({ op: "watch-log", includeCoordinatorStatus: true });
     await stream.writeAll(Buffer.from(JSON.stringify({ op: "error", reason: 'unknown op "watch-log"' })));
     await stream.finish();
     await expect(pending).rejects.toThrow('the peer replied: unknown op "watch-log"');
@@ -234,7 +266,7 @@ describe("the watch-log op", () => {
   const good = { op: "watch-log", now: 1, version: "0.1.3", name: "laptop" };
 
   test.each([
-    ["a name outside the three log files", { ...good, files: [{ name: "../x", size: 1, sha256: "0".repeat(64) }] }],
+    ["a name outside the allowed files", { ...good, files: [{ name: "../x", size: 1, sha256: "0".repeat(64) }] }],
     ["the same file twice", { ...good, files: [{ name: "watch.log", size: 0, sha256: sha256(new Uint8Array()) }, { name: "watch.log", size: 0, sha256: sha256(new Uint8Array()) }] }],
     ["a missing clock", { ...good, now: "soon", files: [] }],
     ["a clock past the last time a Date holds", { ...good, now: 8.64e15 + 1, files: [] }],

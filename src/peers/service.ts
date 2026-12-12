@@ -267,7 +267,9 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
     remotePermissions: { listRepos, effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, notice },
     remoteEsc: { listRepos, sendTmuxEscape, prepareCoordinatorEscape: () => prepareCoordinatorEscape(IB_COORDINATOR_SESSION, machine, log), notice },
     remoteSpawn: { listRepos, listSpawnableTypes: listSpawnableTypeNamesSync, newAgent, notice, attachments },
-    readWatchLog: async () => ({ name: machine, version: IB_VERSION, files: await readWatchLogFiles() }),
+    readWatchLog: async (includeCoordinatorStatus) => ({
+      name: machine, version: IB_VERSION, files: await readWatchLogFiles({ includeCoordinatorStatus }),
+    }),
     writeRemoteAgents,
     renewLease: renewEndpointLease,
     acquireLock: () => acquireEndpointLock(),

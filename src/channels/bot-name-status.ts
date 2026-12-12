@@ -29,6 +29,7 @@ export const BOT_STATUS_DOTS: Readonly<Record<BotStatus, string>> = {
 
 export const BACKOFF_BASE_MS = 60_000;
 export const BACKOFF_MAX_MS = 6 * 60 * 60_000;
+export const TELEGRAM_NAME_STATUS_FILE_NAME = "telegram-name-status.json";
 const NAME_REQUEST_TIMEOUT_MS = 2_000;
 const DOT_SUFFIX = /\s*[🟢🟡🔴]\s*$/u;
 
@@ -44,7 +45,7 @@ interface NameStatusFile {
 }
 
 export function nameStatusPath(home = systemCoordinatorHome()): string {
-  return join(home, "telegram-name-status.json");
+  return join(home, TELEGRAM_NAME_STATUS_FILE_NAME);
 }
 
 function read(home: string): NameStatusFile {

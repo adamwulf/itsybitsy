@@ -327,13 +327,26 @@ describe("ib export-logs end to end, against fakes", () => {
     await addPeer({ id: ID_LAPTOP, name: "adam's laptop" });
     await writeFile(join(home, ".itsybitsy", "machine-name"), "desk\n");
     await writeFile(join(home, "watch.log"), "local line\n");
+    const peerHome = await mkdtemp(join(home, "peer-"));
+    const peerLogPath = join(peerHome, "watch.log");
+    const peerFiles = {
+      "watch.log": "remote line\n",
+      "system-coordinator-state.json": '{"state":"waiting","at":42000}\n',
+      "telegram-name-status.json": '{"failures":3,"backoffUntil":82000}\n',
+    };
+    for (const [name, contents] of Object.entries(peerFiles)) {
+      await writeFile(join(peerHome, name), contents);
+    }
     // A live endpoint owner: this test process, standing in for ib watch.
     await Bun.write(join(peerDir(), "endpoint.lock"), String(process.pid));
     const { a, b } = createMemoryLink(ID_SELF, ID_LAPTOP);
     const responder = serveTrustedConnection(b, {
       peerName: async () => "desk", setTimer: createFakeClock().setTimer, log: () => {},
       snapshot: () => ({ repos: [], agents: [], coordinator: null, questions: [] }),
-      readWatchLog: async () => ({ name: "adams-laptop", version: "7.7.7", files: [{ name: "watch.log", body: text("remote line\n") }] }),
+      readWatchLog: async includeCoordinatorStatus => ({
+        name: "adams-laptop", version: "7.7.7",
+        files: await readWatchLogFiles({ logPath: peerLogPath, coordinatorHome: peerHome, includeCoordinatorStatus }),
+      }),
     });
     const poll = createPeerOutboxPoll();
     let done = false;
@@ -348,16 +361,21 @@ describe("ib export-logs end to end, against fakes", () => {
     try {
       const code = await runExportLogs([], {
         ...defaultExportLogsDeps(),
-        readLocalFiles: () => readWatchLogFiles(join(home, "watch.log")),
+        readLocalFiles: () => readWatchLogFiles({ logPath: join(home, "watch.log") }),
         stdout: (line) => out.push(line),
       });
-      expect(out.slice(1)).toEqual(["desk (this machine): 1 file, 0.0 MB", "adams-laptop: 1 file, 0.0 MB"]);
+      expect(out.slice(1)).toEqual(["desk (this machine): 1 file, 0.0 MB", "adams-laptop: 3 files, 0.0 MB"]);
       expect(code).toBe(0);
       const dir = out[0]!.replace(/^Exported to /, "");
       expect(dir.startsWith(join(home, ".itsybitsy", "log-exports"))).toBe(true);
       expect(await readFile(join(dir, "desk", "watch.log"), "utf8")).toBe("local line\n");
-      expect(await readFile(join(dir, "adams-laptop", "watch.log"), "utf8")).toBe("remote line\n");
       const report = await readFile(join(dir, EXPORT_FILE), "utf8");
+      for (const [name, contents] of Object.entries(peerFiles)) {
+        const path = join(dir, "adams-laptop", name);
+        expect(await readFile(path, "utf8")).toBe(contents);
+        expect((await stat(path)).mode & 0o777).toBe(0o600);
+        expect(report).toContain(`  ${name.padEnd(12)} ${Buffer.byteLength(contents)} bytes`);
+      }
       expect(report).toContain("machine name it reports: adams-laptop\nib version: 7.7.7\n");
       expect(report).toContain("id: none (");
       expect(report).toMatch(/peer clock − local clock: [+-]\d+\.\d{3} s \(± \d+\.\d{3} s\)/);
@@ -391,15 +409,25 @@ describe("ib export-logs (CLI)", () => {
     resetUserHome();
   });
 
-  test("with no paired peers it copies this machine's watch log and exits 0", async () => {
+  test("with no paired peers it copies this machine's watch log and coordinator status files", async () => {
+    const statusFiles = {
+      "system-coordinator-state.json": '{"state":"waiting","at":42000}\n',
+      "telegram-name-status.json": '{"applied":"running","baseName":"Winston"}\n',
+    };
+    for (const [name, contents] of Object.entries(statusFiles)) {
+      await writeFile(join(cli.home, ".itsybitsy", name), contents);
+    }
     const result = await cli.run(["export-logs"]);
     expect(result.stderr).toBe("");
     expect(result.exitCode).toBe(0);
     const [first, second] = result.stdout.trimEnd().split("\n");
     expect(first).toMatch(new RegExp(`^Exported to ${join(cli.home, ".itsybitsy", "log-exports")}/\\d{8}T\\d{6}Z$`));
-    expect(second).toMatch(/^desk \(this machine\): 1 file, \d+\.\d MB$/);
+    expect(second).toMatch(/^desk \(this machine\): 3 files, \d+\.\d MB$/);
     const dir = first!.replace(/^Exported to /, "");
     expect(await readFile(join(dir, "desk", "watch.log"), "utf8")).toContain("seeded line\n");
+    for (const [name, contents] of Object.entries(statusFiles)) {
+      expect(await readFile(join(dir, "desk", name), "utf8")).toBe(contents);
+    }
     expect(await readFile(join(dir, EXPORT_FILE), "utf8")).toContain("machine: desk (this machine)\n");
   });
 

@@ -2829,7 +2829,7 @@ describe("PeerService keeps the link while a transfer moves bytes", () => {
     try {
       const copying = service.fetchWatchLog(ID_REMOTE);
       const copy = await far.acceptBi();
-      expect(JSON.parse(new TextDecoder().decode(await copy.readToEnd(4096)))).toEqual({ op: "watch-log" });
+      expect(JSON.parse(new TextDecoder().decode(await copy.readToEnd(4096)))).toEqual({ op: "watch-log", includeCoordinatorStatus: true });
       await copy.writeAll(encodeFrameHeader({ op: "watch-log", now: clock.now(), version: "9.9.9", name: "laptop-c",
         files: [{ name: "watch.log", size: body.length, sha256: new Bun.CryptoHasher("sha256").update(body).digest("hex") }] }));
       await copy.writeAll(body.subarray(0, 1));

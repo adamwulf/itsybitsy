@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isPidAliveCtx, processStartEpochSecondsCtx, resetProcessStartEpochSecondsCache } from "../agents";
 import { resetUserHome, setUserHome } from "../home";
+import { IB_VERSION } from "../ib-version";
 import { agentsDir, peerDir, peerEndpointLockFile, peersFile } from "../runtime-names";
 import { effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability } from "../agent-permissions";
 import type { AgentProbe } from "../agent-probe";
@@ -14,6 +15,7 @@ import type { RemotePermissionDeps } from "./remote-permissions";
 import type { RemoteEscDeps } from "./remote-esc";
 import { sendTmuxEscape } from "../tmux-poller";
 import { makeAgent, waitFor } from "../test-utils";
+import { getWatchLogPath, setWatchLogPath } from "../watch-log";
 import { acquireEndpointLock, releaseEndpointLock } from "./endpoint-lock";
 import { readConnectedPeers } from "./remote-agents";
 import { loadOrCreateIdentity } from "./identity";
@@ -2829,7 +2831,7 @@ describe("PeerService keeps the link while a transfer moves bytes", () => {
     try {
       const copying = service.fetchWatchLog(ID_REMOTE);
       const copy = await far.acceptBi();
-      expect(JSON.parse(new TextDecoder().decode(await copy.readToEnd(4096)))).toEqual({ op: "watch-log" });
+      expect(JSON.parse(new TextDecoder().decode(await copy.readToEnd(4096)))).toEqual({ op: "watch-log", includeCoordinatorStatus: true });
       await copy.writeAll(encodeFrameHeader({ op: "watch-log", now: clock.now(), version: "9.9.9", name: "laptop-c",
         files: [{ name: "watch.log", size: body.length, sha256: new Bun.CryptoHasher("sha256").update(body).digest("hex") }] }));
       await copy.writeAll(body.subarray(0, 1));
@@ -3596,12 +3598,16 @@ describe("watch log copies (ib export-logs)", () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop C" });
     const { service, endpoint, clock } = makeService({ pollOutbox: createPeerOutboxPoll() });
     const responderLogs: string[] = [];
+    const flags: boolean[] = [];
     endpoint.connectImpl = async (id) => {
       const link = createMemoryLink("00".repeat(32), id);
       void serveTrustedConnection(link.b, {
         setTimer: createFakeClock().setTimer, peerName: async () => "Desk", log: (line) => responderLogs.push(line),
         snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
-        readWatchLog: async () => ({ name: "laptop-c", version: "9.9.9", files: remoteFiles }),
+        readWatchLog: async includeCoordinatorStatus => {
+          flags.push(includeCoordinatorStatus);
+          return { name: "laptop-c", version: "9.9.9", files: remoteFiles };
+        },
       });
       return serviceConnection(link.a, PEER_ALPN);
     };
@@ -3615,6 +3621,7 @@ describe("watch log copies (ib export-logs)", () => {
       expect(copy.files.map((file) => [file.name, Buffer.from(file.body).toString()])).toEqual([
         ["watch.log", "remote newest\n"], ["watch.log.1", "remote older\n"],
       ]);
+      expect(flags).toEqual([true]);
       expect(responderLogs).toContain("peer link: wrote the watch log to Desk (0000000000) (2 files, 0.0 MB)");
     } finally {
       await service.shutdown();
@@ -3634,23 +3641,35 @@ describe("watch log copies (ib export-logs)", () => {
     }
   });
 
-  test("an accepted trusted connection is answered from readWatchLog", async () => {
+  test("an accepted trusted connection gets the available files from the default reader", async () => {
     await addPeer({ id: ID_REMOTE, name: "Laptop C" });
-    const { service, endpoint, logs } = makeService({
-      readWatchLog: async () => ({ name: "desk", version: "1.2.3", files: remoteFiles.slice(0, 1) }),
-    });
+    const coordinatorHome = join(home, ".itsybitsy");
+    const logPath = join(coordinatorHome, "watch.log");
+    const files = {
+      "watch.log": "remote newest\n",
+      "system-coordinator-state.json": '{ "state": "waiting", "at": 42 }\n',
+      "telegram-name-status.json": '{ "applied": "running", "baseName": "Winston" }\n',
+    };
+    for (const [name, body] of Object.entries(files)) await writeFile(join(coordinatorHome, name), body);
+    const { readWatchLog } = defaultPeerServiceDeps("desk", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null);
+    const { service, endpoint, logs } = makeService({ readWatchLog });
     endpoint.connectImpl = () => new Promise(() => {}); // the poller's own dial to ID_REMOTE stays pending
     await service.bootIfPaired();
     const conn = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    const previousLogPath = getWatchLogPath();
+    setWatchLogPath(logPath);
     try {
-      const copy = await requestWatchLog(conn, createFakeClock().setTimer);
-      expect(copy).toMatchObject({ name: "desk", version: "1.2.3" });
-      expect(copy.files.map((file) => file.name)).toEqual(["watch.log"]);
+      const copy = await requestWatchLog(conn, createFakeClock().setTimer, undefined, Date.now, { includeCoordinatorStatus: false });
+      expect(copy).toMatchObject({ name: "desk", version: IB_VERSION });
+      expect(copy.files.map(file => [file.name, Buffer.from(file.body).toString()])).toEqual([["watch.log", files["watch.log"]]]);
       await waitFor(() => logs.includes(`peer link: wrote the watch log to Laptop C (${ID_REMOTE.slice(0, 10)}) (1 file, 0.0 MB)`));
       // The reply's write is one of the service's transfers.
       expect(logs).toContain(`peer link: transfer started: watch-log to Laptop C (${ID_REMOTE.slice(0, 10)}): 1 file, 14 bytes`);
       expect(logs.some(line => line.startsWith(`peer link: transfer ok: watch-log to Laptop C (${ID_REMOTE.slice(0, 10)}): 14 of 14 bytes written in `))).toBe(true);
+      const withStatus = await requestWatchLog(conn, createFakeClock().setTimer);
+      expect(withStatus.files.map(file => [file.name, Buffer.from(file.body).toString()])).toEqual(Object.entries(files));
     } finally {
+      setWatchLogPath(previousLogPath);
       conn.close(PEER_CLOSE.done, "done");
       await service.shutdown();
     }

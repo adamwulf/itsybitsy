@@ -1,7 +1,7 @@
 /**
- * The `ib watch` log files that `ib export-logs` copies (SPEC.md §20.4
- * "Watch log copies"): watch.log and its rotations watch.log.1 and
- * watch.log.2 (src/watch-log.ts), as they are, read whole into memory.
+ * The files that `ib export-logs` copies (SPEC.md §20.4 "Watch log copies"):
+ * the watch log and its rotations, plus the coordinator's turn state and
+ * Telegram name status, as they are, read whole into memory.
  *
  * - The endpoint-owning `ib watch` answers a peer's `watch-log` request with
  *   them (service.ts, `serveWatchLog` in peer-link.ts).
@@ -11,10 +11,14 @@
  */
 
 import { open, type FileHandle } from "node:fs/promises";
+import { TELEGRAM_NAME_STATUS_FILE_NAME, nameStatusPath } from "../channels/bot-name-status";
+import { SYSTEM_COORDINATOR_STATE_FILE_NAME, systemCoordinatorStatePath } from "../system-coordinator-state";
 import { getWatchLogPath } from "../watch-log";
 
-/** The files' names, on the wire and in an export, newest first. */
-export const WATCH_LOG_FILE_NAMES = ["watch.log", "watch.log.1", "watch.log.2"] as const;
+const LOG_FILE_NAMES = ["watch.log", "watch.log.1", "watch.log.2"] as const;
+
+/** The allowed names on the wire and in an export. */
+export const WATCH_LOG_FILE_NAMES = [...LOG_FILE_NAMES, SYSTEM_COORDINATOR_STATE_FILE_NAME, TELEGRAM_NAME_STATUS_FILE_NAME] as const;
 export type WatchLogFileName = (typeof WATCH_LOG_FILE_NAMES)[number];
 
 /** The largest total a `watch-log` reply may carry. Rotation keeps about 3 MB. */
@@ -30,17 +34,26 @@ export function isWatchLogFileName(name: unknown): name is WatchLogFileName {
 }
 
 /**
- * The watch log files that exist at `path`, `path.1` and `path.2`, newest
- * first. Every file is opened before any is read: an open handle keeps the
- * file it opened when a rotation renames it, so a rotation can land only
- * between two opens, not while the files are read.
+ * Open all existing files before reading any. An open log handle keeps the
+ * file it opened when a rotation renames it.
  */
-export async function readWatchLogFiles(path = getWatchLogPath()): Promise<WatchLogFile[]> {
+export async function readWatchLogFiles({
+  logPath = getWatchLogPath(), coordinatorHome, includeCoordinatorStatus = true,
+}: { logPath?: string; coordinatorHome?: string; includeCoordinatorStatus?: boolean } = {}): Promise<WatchLogFile[]> {
+  const sources: { name: WatchLogFileName; path: string }[] = LOG_FILE_NAMES.map((name, index) => ({
+    name, path: index === 0 ? logPath : `${logPath}.${index}`,
+  }));
+  if (includeCoordinatorStatus) {
+    sources.push(
+      { name: SYSTEM_COORDINATOR_STATE_FILE_NAME, path: systemCoordinatorStatePath(coordinatorHome) },
+      { name: TELEGRAM_NAME_STATUS_FILE_NAME, path: nameStatusPath(coordinatorHome) },
+    );
+  }
   const handles: { name: WatchLogFileName; handle: FileHandle }[] = [];
   try {
-    for (const [index, name] of WATCH_LOG_FILE_NAMES.entries()) {
+    for (const { name, path } of sources) {
       try {
-        handles.push({ name, handle: await open(index === 0 ? path : `${path}.${index}`, "r") });
+        handles.push({ name, handle: await open(path, "r") });
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
       }

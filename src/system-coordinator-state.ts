@@ -21,8 +21,10 @@ import { systemCoordinatorHome } from "./hooks/shared";
 
 export type SystemTurnState = "running" | "waiting";
 
+export const SYSTEM_COORDINATOR_STATE_FILE_NAME = "system-coordinator-state.json";
+
 export function systemCoordinatorStatePath(home = systemCoordinatorHome()): string {
-  return join(home, "system-coordinator-state.json");
+  return join(home, SYSTEM_COORDINATOR_STATE_FILE_NAME);
 }
 
 /** Record the turn state. Best effort: a hook must never fail over this. */

@@ -133,7 +133,7 @@ export function handoffWatchLog(peer: string, machine: string, signal: AbortSign
       timedOut: `no result from ib watch within ${WATCH_LOG_TIMEOUT_MS / 1000} s`,
       unclaimed: "ib watch did not take the request within 10 s", notRunning: WATCH_NOT_RUNNING,
     },
-    prepare: async () => ({ peer, watchLog: true }),
+    prepare: async () => ({ peer, watchLog: true, includeCoordinatorStatus: true }),
   });
 }
 
@@ -268,7 +268,7 @@ async function handoffPeerRequest(options: {
 type Lifecycle = (peer: string, request: RemoteLifecycleRequest, transfer: OutgoingTransfer) => Promise<string>;
 
 /** Copy the peer's watch log; resolves to `encodeWatchLogOutput`'s JSON. A read changes nothing, so it has no client check. */
-type WatchLogFetch = (peer: string, transfer: Pick<OutgoingTransfer, "signal">) => Promise<string>;
+type WatchLogFetch = (peer: string, options: { signal: AbortSignal; includeCoordinatorStatus: boolean }) => Promise<string>;
 
 type Send = (peer: string, header: SendHeader, transfer: OutgoingTransfer) => Promise<string>;
 
@@ -392,7 +392,7 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
           try {
             const submitter = await inspectTransferDirectory(dir);
             if (submitter.state !== "verified-live") throw new Error("Cannot verify the peer-outbox client");
-            const { peer, header: raw, origin, lifecycle, watchLog } = await readRequest(join(dir, "request.json"));
+            const { peer, header: raw, origin, lifecycle, watchLog, includeCoordinatorStatus } = await readRequest(join(dir, "request.json"));
             const header = lifecycle === undefined && watchLog === undefined ? parseSendHeader(raw) : undefined;
             if ((header && header.id !== id) || typeof peer !== "string" || (watchLog !== undefined && (watchLog !== true || lifecycle !== undefined))) {
               throw new Error("Invalid peer-outbox request");
@@ -431,7 +431,9 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
                 result = { ok: true, id: sent };
               } else if (watchLog) {
                 if (!fetchWatchLog) throw new Error("Watch log copies are unavailable");
-                result = { ok: true, id, output: await fetchWatchLog(peer, { signal: controller.signal }) };
+                // Older CLIs publish no flag and only accept watch log files in the result.
+                const output = await fetchWatchLog(peer, { signal: controller.signal, includeCoordinatorStatus: includeCoordinatorStatus === true });
+                result = { ok: true, id, output };
               } else {
                 if (!runLifecycle) throw new Error("Remote lifecycle commands are unavailable");
                 result = { ok: true, id, output: await runLifecycle(peer, parseHandoffLifecycleRequest(lifecycle), { verifyClient, signal: controller.signal }) };

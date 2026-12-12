@@ -107,7 +107,7 @@ import {
 import { recordResumedTranscript } from "./agent-transcript";
 import { readConfig } from "./config";
 import { pushFailureEntry, pushRetryHint } from "./push-failure";
-import { captureTmuxOutputResult, listTmuxSessions, probeTmuxPane, probeTmuxSession, tmuxCaptureCommand, tmuxRawPasteFlags } from "./tmux-poller";
+import { captureTmuxOutputResult, listTmuxSessions, probeTmuxPane, probeTmuxSession, tmuxRawPasteFlags } from "./tmux-poller";
 import { agyQuotaScreen, claudeLoginCodePrompt, codexFolderTrustSelection } from "./parse-state";
 import { logToWatchLog, logWarning } from "./watch-log";
 import { SpawnContext, InjectionContext } from "./types";
@@ -140,7 +140,7 @@ import {
   resolveUserStatusLine,
 } from "./settings-builder";
 import { listRepos, readRegistryStrict, repoDisplayName, type RepoEntry } from "./registry";
-import { isRegisteredAgentWorktree, isSharedCodexCoordinator, resolveNoWorktreeCaller, type CallerLookupOptions, type NoWorktreeCaller } from "./no-worktree-caller";
+import { ancestorPids, isRegisteredAgentWorktree, isSharedCodexCoordinator, parseParentPids, resolveNoWorktreeCaller, type CallerLookupOptions, type NoWorktreeCaller } from "./no-worktree-caller";
 import { readBoundedRegularFile } from "./pinned-directory";
 import {
   REPO_CODEX_PANE_FORMAT,
@@ -4836,7 +4836,8 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
   }
   const codex = typeof systemTarget === "object" ? systemTarget : undefined;
   const boundClaudeCommand = systemTarget === "claude" ? queued.systemCommandTarget : undefined;
-  if (!codex && !boundClaudeCommand) {
+  const shellWakeup = !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL ? queued.codexShellWakeup : undefined;
+  if (!codex && !boundClaudeCommand && !shellWakeup) {
     const unavailable = await checkSendSession(agent);
     if (unavailable) return unavailable;
   }
@@ -4850,7 +4851,7 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
   // `n` searches, `f`/`t`/`g` open a command-prompt that fails "no current
   // client", Enter is unbound). A message with none of those letters is eaten
   // with exit 0 and would be dropped as delivered. Leave the mode first.
-  if (!codex && !boundClaudeCommand && await cancelTmuxPaneModeIfActive(tmuxSession)) {
+  if (!codex && !boundClaudeCommand && !shellWakeup && await cancelTmuxPaneModeIfActive(tmuxSession)) {
     await logAgent(
       agentDir,
       "Pane was in tmux view/copy-mode; cancelled it before delivery (see docs/codex-cooked-tty-wedge.md)",
@@ -4954,8 +4955,8 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
   } else if (boundClaudeCommand) {
     const error = await sendBoundSystemClaudeInput(boundClaudeCommand, fullMessage);
     if (error !== null) return { ok: false, exitCode: 1, stdout: "", stderr: error };
-  } else if (queued.codexShellWakeup && !queued.peerSender && fromId === WATCHDOG_SENTINEL) {
-    const error = await sendCodexShellWakeup(agent, queued.codexShellWakeup, queued.message, fullMessage);
+  } else if (shellWakeup) {
+    const error = await sendCodexShellWakeup(agent, shellWakeup, queued.message, fullMessage);
     if (error !== null) return { ok: false, exitCode: 1, stdout: "", stderr: error };
   } else {
     // Other CLIs receive chunks to avoid silent truncation when the recipient
@@ -5018,29 +5019,46 @@ export const systemCoordinatorDeliveryTargetCtx = new InjectionContext(systemCoo
 type CodexWakeupDelivery = { action: "defer" | "discard" } |
   { action: "deliver"; paneId: string; panePid: string; message: string };
 
+/** Codex runs under the pane's launch script, even when another pane is selected. */
+async function findCodexWakeupPane(session: string, nativePid: number): Promise<[paneId: string, panePid: string] | undefined> {
+  if (!Number.isSafeInteger(nativePid) || nativePid <= 1) return;
+  try {
+    const panes = await sendSpawnCtx.run(["tmux", "list-panes", "-s", "-t", tmuxSessionTarget(session),
+      "-F", "#{pane_id} #{pane_pid} #{pane_dead} #{pane_in_mode} #{pane_input_off}"]);
+    if (panes.exitCode !== 0) return;
+    const processes = await sendSpawnCtx.run(["/bin/ps", "-axo", "pid=,ppid="]);
+    if (processes.exitCode !== 0) return;
+    const ancestors = ancestorPids(nativePid, parseParentPids(processes.stdout));
+    const matches = [...panes.stdout.matchAll(/^(%\d+) (\d+) 0 0 0$/gm)]
+      .filter(pane => ancestors.has(Number(pane[2])));
+    if (matches.length === 1) return [matches[0]![1]!, matches[0]![2]!];
+  } catch { /* A missing pane or process must not receive a wakeup. */ }
+}
+
 async function checkCodexShellWakeupDelivery(agent: Agent, wakeup: CodexShellWakeup): Promise<CodexWakeupDelivery> {
   const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
   const { meta } = await readAgentMeta(agentDir);
   const session = agent.meta.tmux_session;
   if (!meta) return { action: "defer" };
   if (meta.state !== "waiting" || meta.state_updated_at !== wakeup.waitingSince ||
-    meta.transcript?.sessionId !== wakeup.sessionId || !session || meta.tmux_session !== session) return { action: "discard" };
+    meta.transcript?.sessionId !== wakeup.sessionId || !session || !isValidTmuxSession(session) ||
+    meta.tmux_session !== session) return { action: "discard" };
   const cli = metadataCliOrClaude(meta.model);
   if (!isCodexBackedCli(cli)) return { action: "discard" };
   const current = await new CodexShellCompletionReader().read(meta, agentWorktreePath({ ...agent, meta }));
   if (!current) return { action: "defer" };
   if (current.wakeup.turnId !== wakeup.turnId) return { action: "discard" };
-  const capture = await sendSpawnCtx.run([
-    "tmux", "display-message", "-p", "-t", tmuxSessionTarget(session), "#{pane_id} #{pane_pid}",
-    ";", ...tmuxCaptureCommand(session, 0, true).slice(1),
-  ]).catch(() => null);
+  const pane = await findCodexWakeupPane(session, Number(meta.claude_pid));
+  if (!pane) return { action: "defer" };
+  const [paneId, panePid] = pane;
+  const capture = await sendSpawnCtx.run(["tmux", "capture-pane", "-t", paneId, "-p", "-e", "-J", "-S", "0", "-E", "-"])
+    .catch(() => null);
   if (!capture || capture.exitCode !== 0) return { action: "defer" };
-  const pane = /^(%\d+) (\d+)\n/.exec(capture.stdout);
-  const output = capture.stdout.slice(pane?.[0].length);
-  if (!pane || isRateLimited(output) || isApiError(output, cli) || isCompacting(output) ||
+  const output = capture.stdout;
+  if (isRateLimited(output) || isApiError(output, cli) || isCompacting(output) ||
     isApiTerms(output) || isApiSafeguard(output) ||
     !hasReadyCodexComposer(output, { allowCompletedTurn: true })) return { action: "defer" };
-  return { action: "deliver", paneId: pane[1]!, panePid: pane[2]!, message: current.message };
+  return { action: "deliver", paneId, panePid, message: current.message };
 }
 
 /** Paste the wakeup and its submit key together, after staging and checking
@@ -5048,7 +5066,6 @@ async function checkCodexShellWakeupDelivery(agent: Agent, wakeup: CodexShellWak
 async function sendCodexShellWakeup(
   agent: Agent, wakeup: CodexShellWakeup, message: string, fullMessage: string,
 ): Promise<string | null> {
-  const target = tmuxSessionTarget(agent.meta.tmux_session!);
   const draft = sanitizeTmuxInput(fullMessage);
   const buffer = `ib-shell-wake-${crypto.randomUUID()}`;
   let submitted = false;
@@ -5067,7 +5084,7 @@ async function sendCodexShellWakeup(
     const identity = `#{&&:#{==:#{pane_id},${checked.paneId}},#{==:#{pane_pid},${checked.panePid}}}`;
     const ready = "#{&&:#{==:#{pane_in_mode},0},#{&&:#{==:#{pane_input_off},0},#{==:#{pane_dead},0}}}";
     const result = await sendSpawnCtx.run([
-      "tmux", "if-shell", "-F", "-t", target, `#{&&:${identity},${ready}}`,
+      "tmux", "if-shell", "-F", "-t", checked.paneId, `#{&&:${identity},${ready}}`,
       `paste-buffer ${flags} -b ${buffer} -t ${checked.paneId} ; display-message -p ib-input-sent`,
     ]);
     submitted = result.exitCode === 0 && result.stdout === "ib-input-sent";
@@ -5123,7 +5140,8 @@ export async function drainOutbox(
       const session = agent.meta.tmux_session;
       if (isSharedCodexCoordinator(agent.meta as unknown as Record<string, unknown>) &&
           (await readRepoCodexStartup(runtimeNames.agentDir(agent.repoPath, agent.id)))?.phase !== "ready") break;
-      if (!isSystemCoordinator && session && isValidTmuxSession(session) && isCodexBackedCli(metadataCliOrClaude(agent.meta.model))) {
+      if (!isSystemCoordinator && session && isValidTmuxSession(session) &&
+        isCodexBackedCli(metadataCliOrClaude(agent.meta.model)) && batch.some(message => !message.codexShellWakeup)) {
         const pane = await captureTmuxOutputResult(session, 0);
         if (pane.status === "error") {
           const failure = { ok: false, exitCode: 1, stdout: "", stderr: `Cannot inspect the Codex pane for ${agent.id}: ${pane.error}` };

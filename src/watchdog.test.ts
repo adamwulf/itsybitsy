@@ -3866,6 +3866,7 @@ describe("runPerAgentWatchdog", () => {
       model: "codex:gpt-6.2-sol",
       state: "waiting",
       state_updated_at: Math.floor(currentTime / 1000),
+      claude_pid: "1999",
       transcript: { sessionId, path: transcript },
     });
     mkdirSync(checkout, { recursive: true });
@@ -3901,12 +3902,18 @@ describe("runPerAgentWatchdog", () => {
         return makeSpawnResult(0, "[-dpr] [-b buffer-name] [-t target-pane]");
       }
       if (cmd.includes("if-shell")) {
+        expect(cmd[cmd.indexOf("-t") + 1]).toBe("%17");
         expect(cmd.at(-2)).toContain("#{==:#{pane_id},%17}");
         expect(cmd.at(-2)).toContain("#{==:#{pane_pid},777}");
         submitted.push(cmd.at(-1)!);
         return makeSpawnResult(0, "ib-input-sent");
       }
-      if (cmd.includes("#{pane_id} #{pane_pid}")) return makeSpawnResult(0, `%17 777\n${composer}`);
+      if (cmd.includes("list-panes")) return makeSpawnResult(0, "%18 778 0 0 0\n%17 777 0 0 0");
+      if (cmd[0] === "/bin/ps") return makeSpawnResult(0, "1999 888\n888 777\n777 1\n778 1");
+      if (cmd.includes("capture-pane")) {
+        expect(cmd[cmd.indexOf("-t") + 1]).toBe("%17");
+        return makeSpawnResult(0, composer);
+      }
       return makeSpawnResult();
     });
     tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, composer));

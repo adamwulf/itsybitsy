@@ -70,8 +70,12 @@ function readParentPids(): Map<number, number> {
   if (result.exitCode !== 0 || result.stdout.length > 4 * 1024 * 1024) {
     throw new Error("Cannot verify no-worktree caller process ancestry");
   }
+  return parseParentPids(result.stdout.toString());
+}
+
+export function parseParentPids(table: string): Map<number, number> {
   const parents = new Map<number, number>();
-  for (const line of result.stdout.toString().split("\n")) {
+  for (const line of table.split("\n")) {
     const fields = line.trim().match(/^(\d+)\s+(\d+)$/);
     if (fields) parents.set(Number(fields[1]), Number(fields[2]));
   }
@@ -217,7 +221,7 @@ async function readCallerRecord(agentDir: string, id: string, strict: boolean): 
   }
 }
 
-function ancestorPids(pid: number, parents: Map<number, number>): Set<number> {
+export function ancestorPids(pid: number, parents: Map<number, number>): Set<number> {
   const ancestors = new Set<number>();
   while (pid > 1) {
     if (ancestors.has(pid) || ancestors.size >= 128) {

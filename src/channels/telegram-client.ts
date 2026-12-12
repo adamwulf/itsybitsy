@@ -588,7 +588,7 @@ export class TelegramClient {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
-        signal: composeAbortSignal(signal, this.timeouts.sendMessageMs),
+        signal: signal ?? AbortSignal.timeout(this.timeouts.sendMessageMs),
       });
       const raw = await readRaw<unknown>(resp);
       if (!accepted(raw)) return { ok: false, retryAfterSec: raw.retryAfterSec };

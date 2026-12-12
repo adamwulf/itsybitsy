@@ -56,13 +56,16 @@ function read(home: string): NameStatusFile {
   }
 }
 
-function write(home: string, file: NameStatusFile): void {
+function write(home: string, file: NameStatusFile): boolean {
   const path = nameStatusPath(home);
   const temp = `${path}.${process.pid}.${Date.now()}`;
   try {
     writeFileSync(temp, JSON.stringify(file) + "\n");
     renameSync(temp, path);
-  } catch { /* best effort */ }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function stripStatusDot(name: string): string {
@@ -100,9 +103,9 @@ export async function applyBotNameStatus(
   let desired = typeof status === "function" ? await status() : status;
   if (opts.signal?.aborted || desired === null || file.applied === desired) return false;
 
-  const fail = (retryAfterSec: number | null): false => {
+  const fail = (retryAfterSec: number | null, previous = file): false => {
     const failures = (file.failures ?? 0) + 1;
-    write(home, { ...file, failures, backoffUntil: now + backoffMs(failures, retryAfterSec) });
+    write(home, { ...previous, failures, backoffUntil: now + backoffMs(failures, retryAfterSec) });
     return false;
   };
 
@@ -122,9 +125,14 @@ export async function applyBotNameStatus(
       return false;
     }
   }
+  // Telegram may accept a rename even if its reply never arrives. Forget the
+  // cached name until the reply confirms the update, so the next attempt reads
+  // Telegram before deciding that the previous color is still showing.
+  const unconfirmed = { ...file, applied: undefined, baseName: undefined };
+  if (!write(home, unconfirmed)) return false;
   const result = await client.setMyName(`${baseName} ${BOT_STATUS_DOTS[desired]}`, opts.signal);
   if (opts.signal?.aborted) return false;
-  if (!result.ok) return fail(result.retryAfterSec);
+  if (!result.ok) return fail(result.retryAfterSec, unconfirmed);
   write(home, { applied: desired, baseName, failures: 0 });
   return true;
 }

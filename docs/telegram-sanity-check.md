@@ -251,8 +251,8 @@ Then send another image WITH a caption (e.g. "what is this?"). Expected:
 
 ### 4.7. Graceful shutdown
 
-While `ib watch` is running and a long-poll is in flight, quit it
-(`q` from the dashboard, or Ctrl+C).
+While `ib watch` is running and a long-poll is in flight, press Ctrl+C
+in the dashboard.
 
 Expected: the AbortController cancels the in-flight `getUpdates` fetch and
 the dispatcher loop unwinds in about 1–2 s. The last watcher can spend up to

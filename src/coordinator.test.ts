@@ -470,12 +470,17 @@ describe("ensureSystemCoordinator", () => {
     await Bun.write(join(tmpDir, "telegram-name-status.json"), JSON.stringify({ applied: "stopped", baseName: "Winston" }));
     writeSystemTurnState("running", tmpDir);
     const names: string[] = [];
+    let remoteName = "Winston 🔴";
     let redAborted = false;
     const redRequest = Promise.withResolvers<void>();
     const redResponse = Promise.withResolvers<void>();
-    telegramFetchCtx.set(async (_url, init) => {
+    telegramFetchCtx.set(async (url, init) => {
+      if (new URL(String(url)).pathname.endsWith("/getMyName")) {
+        return Response.json({ ok: true, result: { name: remoteName } });
+      }
       const { name } = JSON.parse(String(init?.body));
       names.push(name);
+      remoteName = name;
       if (name === "Winston 🔴") {
         redRequest.resolve();
         if (readyBy === "watcher poll") {
@@ -521,6 +526,12 @@ describe("ensureSystemCoordinator", () => {
           return names.includes("Winston 🟢");
         }, { message: "watcher to reconcile a turn whose rename did not run" });
         expected.push("Winston 🟢");
+        writeSystemTurnState("waiting", tmpDir);
+        await waitFor(async () => {
+          await pollSystemCoordinator(true);
+          return remoteName === "Winston 🟡";
+        }, { message: "watcher's yellow update before shutdown" });
+        expected.push("Winston 🟡");
       }
       let released = false;
       const release = releaseSystemCoordinator().then(() => { released = true; });
@@ -534,6 +545,19 @@ describe("ensureSystemCoordinator", () => {
         await release;
       }
       expect(redAborted).toBe(readyBy === "watcher poll");
+      if (redAborted) {
+        const cache = await Bun.file(join(tmpDir, "telegram-name-status.json")).json();
+        expect(cache).toEqual({ failures: 0 });
+        // Telegram applied red before the deadline interrupted its response.
+        // The replacement has reached an idle prompt without running a turn.
+        status.exitCode = 0;
+        tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: idlePane } }));
+        await waitFor(async () => {
+          await pollSystemCoordinator(true);
+          return remoteName === "Winston 🟡";
+        }, { message: "replacement to recover from a red rename without an acknowledged response" });
+        expect(names).toEqual([...expected, "Winston 🔴", "Winston 🟡"]);
+      }
     } finally {
       telegramFetchCtx.reset();
     }

@@ -453,6 +453,13 @@ describe("agent-lifecycle", () => {
           await Bun.write(join(agentDir, ".retirement", "prepared-retirement.json"), JSON.stringify(manifest));
           await archiveAgent(repo, "agent-test", agentDir);
           expect(await git("for-each-ref", "--format=%(refname)", ref)).toBe("");
+
+          // A completed archive owns its ref even when interruption left the
+          // original preparation marker behind in the live directory.
+          await git("update-ref", ref, head);
+          await Bun.write(join(repo, ".itsybitsy", "archive", key, "retirement.json"), JSON.stringify(manifest));
+          await archiveAgent(repo, "agent-test", agentDir);
+          expect(await git("for-each-ref", "--format=%(refname)", ref)).toBe(ref);
         } finally { resetUserHome(); await rm(dir, { recursive: true, force: true }); }
       });
     }

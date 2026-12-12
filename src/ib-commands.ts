@@ -697,6 +697,56 @@ async function copyIfPresent(source: string, destination: string): Promise<boole
   return true;
 }
 
+async function writeExitCheckScript(exitScript: string): Promise<void> {
+  const exitCheckContent = `#!/bin/bash
+echo ""
+echo "═══════════════════════════════════════════════════════════"
+echo "  Agent session ended - checking for uncommitted work..."
+echo "═══════════════════════════════════════════════════════════"
+
+# Check for uncommitted changes
+if [[ -n $(git status --porcelain 2>/dev/null) ]]; then
+    echo ""
+    echo "⚠️  UNCOMMITTED CHANGES DETECTED"
+    echo ""
+    git status --short
+    echo ""
+    read -p "Commit these changes? [y/N] " commit_confirm
+    if [[ "$commit_confirm" == [yY] || "$commit_confirm" == [yY][eE][sS] ]]; then
+        read -p "Commit message: " commit_msg
+        if [[ -n "$commit_msg" ]]; then
+            git add -A && git commit -m "$commit_msg"
+        else
+            echo "No message provided, skipping commit."
+        fi
+    fi
+fi
+
+# Check for unpushed commits (only if remote exists)
+if git remote | grep -q .; then
+    local_commits=$(git log @{u}..HEAD --oneline 2>/dev/null | wc -l | tr -d ' ')
+    if [[ "$local_commits" -gt 0 ]]; then
+        echo ""
+        echo "⚠️  UNPUSHED COMMITS: $local_commits commit(s) not pushed to remote"
+        echo ""
+        git log @{u}..HEAD --oneline
+        echo ""
+        read -p "Push to remote? [y/N] " push_confirm
+        if [[ "$push_confirm" == [yY] || "$push_confirm" == [yY][eE][sS] ]]; then
+            git push
+        fi
+    fi
+fi
+
+echo ""
+echo "Agent session complete. Branch: $(git branch --show-current)"
+echo "To merge this work: git checkout main && git merge $(git branch --show-current)"
+echo ""
+`;
+  await Bun.write(exitScript, exitCheckContent);
+  await chmod(exitScript, 0o755);
+}
+
 function selectRetirementArchive(
   allMatches: RetiredAgentArchive[],
 ): { archive?: RetiredAgentArchive; error?: string } {
@@ -1060,10 +1110,12 @@ export async function rehireAgent(
         join(agentDir, fileName),
       );
     }
-    if (!(await Bun.file(join(agentDir, "exit-check.sh")).exists().catch(() => false))) {
-      throw new Error("retirement archive is missing exit-check.sh");
+    const exitScript = join(agentDir, "exit-check.sh");
+    if (await Bun.file(exitScript).exists()) {
+      await chmod(exitScript, 0o755);
+    } else {
+      await writeExitCheckScript(exitScript);
     }
-    await chmod(join(agentDir, "exit-check.sh"), 0o755);
     if (await Bun.file(join(agentDir, "start.sh")).exists().catch(() => false)) {
       await chmod(join(agentDir, "start.sh"), 0o755);
     }
@@ -4147,12 +4199,12 @@ export interface MergeAgentOptions {
  * 14. Prepare the rehire payload and archive artifacts
  * 15. Remove worktree
  * 16. Delete branch
- * 18. Remove questions
- * 19. Remove agent directory
- * 20. Scan for orphaned processes
- * 21. Release the operation marker and start any eligible automatic push
+ * 17. Remove questions
+ * 18. Remove agent directory
+ * 19. Scan for orphaned processes
+ * 20. Release the operation marker and start any eligible automatic push
  *
- * With `options.keep` (`ib merge <id> --keep`), skip steps 11-20 so the agent
+ * With `options.keep` (`ib merge <id> --keep`), skip steps 11-19 so the agent
  * keeps running on its rebased branch. Without `onBackgroundPush`, append the
  * push report to the command result after the local result and pull report.
  */
@@ -4437,31 +4489,8 @@ export async function mergeAgent(
       };
     }
 
-    // Seal cleanup is part of the close transaction. Do it while agentDir and
-    // the worktree still exist, so a helper failure is reported with the
-    // remaining lifecycle state recoverable instead of being silently orphaned.
-    try {
-      await deleteAgentSealChecked(
-        agent.repoPath,
-        agent.id,
-        agentDir,
-        resolveSandboxConfig({ sandbox: agent.meta.sandbox }).enabled
-          ? agent.meta as unknown as Record<string, unknown>
-          : undefined,
-      );
-    } catch (err) {
-      await cleanupPreparedRetirement(agent.repoPath, preparedRetirement);
-      return {
-        ok: false,
-        exitCode: 1,
-        stdout: "",
-        stderr: withPullReport(`Merge completed, but sealed-record cleanup failed: ${err instanceof Error ? err.message : String(err)}`),
-      };
-    }
-    removeSandboxProfile(agentDir);
-
     // 14. Publish the recovery archive before deleting the checkout. A failed
-    // archive write can be retried with the original worktree still in place.
+    // archive write leaves the checkout and its seal available for retry.
     let archived: Awaited<ReturnType<typeof archiveAgent>>;
     try {
       archived = await timed("merge", "archive", async () => {
@@ -4470,6 +4499,21 @@ export async function mergeAgent(
           preparedRetirement,
           transcriptCheckout: worktreePath,
           keepOperationMarker: true,
+          afterPublish: async () => {
+            try {
+              await deleteAgentSealChecked(
+                agent.repoPath,
+                agent.id,
+                agentDir,
+                resolveSandboxConfig({ sandbox: agent.meta.sandbox }).enabled
+                  ? agent.meta as unknown as Record<string, unknown>
+                  : undefined,
+              );
+            } catch (err) {
+              throw new Error(`sealed-record cleanup failed: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            removeSandboxProfile(agentDir);
+          },
         });
       });
     } catch (err) {
@@ -4508,7 +4552,7 @@ export async function mergeAgent(
       }
     });
 
-    // 18-19. Remove questions and active agent directory.
+    // 17-18. Remove questions and active agent directory.
     await timed("merge", "close", async () => {
       await removeAgentQuestions(agent.repoPath, agent.id);
       const { logLinked, warning } = await removeArchivedAgentDirectory(agentDir, archived.archivePath);
@@ -4522,7 +4566,7 @@ export async function mergeAgent(
       }
     });
 
-    // 20. Scan for orphaned Claude and `bun test` processes
+    // 19. Scan for orphaned Claude and `bun test` processes
     await timed("merge", "orphan-scan", () => scanAfterTeardown(archived.warnings, "merge"));
 
     // merge = single-agent departure → per-agent leave notice to surviving
@@ -8899,53 +8943,7 @@ When your task is complete:
 
   // 15. Write exit-check.sh
   const exitScript = join(agentDir, "exit-check.sh");
-  const exitCheckContent = `#!/bin/bash
-echo ""
-echo "═══════════════════════════════════════════════════════════"
-echo "  Agent session ended - checking for uncommitted work..."
-echo "═══════════════════════════════════════════════════════════"
-
-# Check for uncommitted changes
-if [[ -n $(git status --porcelain 2>/dev/null) ]]; then
-    echo ""
-    echo "⚠️  UNCOMMITTED CHANGES DETECTED"
-    echo ""
-    git status --short
-    echo ""
-    read -p "Commit these changes? [y/N] " commit_confirm
-    if [[ "$commit_confirm" == [yY] || "$commit_confirm" == [yY][eE][sS] ]]; then
-        read -p "Commit message: " commit_msg
-        if [[ -n "$commit_msg" ]]; then
-            git add -A && git commit -m "$commit_msg"
-        else
-            echo "No message provided, skipping commit."
-        fi
-    fi
-fi
-
-# Check for unpushed commits (only if remote exists)
-if git remote | grep -q .; then
-    local_commits=$(git log @{u}..HEAD --oneline 2>/dev/null | wc -l | tr -d ' ')
-    if [[ "$local_commits" -gt 0 ]]; then
-        echo ""
-        echo "⚠️  UNPUSHED COMMITS: $local_commits commit(s) not pushed to remote"
-        echo ""
-        git log @{u}..HEAD --oneline
-        echo ""
-        read -p "Push to remote? [y/N] " push_confirm
-        if [[ "$push_confirm" == [yY] || "$push_confirm" == [yY][eE][sS] ]]; then
-            git push
-        fi
-    fi
-fi
-
-echo ""
-echo "Agent session complete. Branch: $(git branch --show-current)"
-echo "To merge this work: git checkout main && git merge $(git branch --show-current)"
-echo ""
-`;
-  await Bun.write(exitScript, exitCheckContent);
-  await chmod(exitScript, 0o755);
+  await writeExitCheckScript(exitScript);
 
   // Write start.sh
   const absPromptFile = join(agentDir, "prompt.txt");

@@ -230,9 +230,9 @@ snapshot:
    c. Kill Claude process (SIGTERM → wait 2s → SIGKILL if still alive)
    d. Kill tmux session
    e. Copy `settings.local.json` from worktree to agent dir
-   f. Remove git worktree (`git worktree remove --force`, fallback to `rm -rf`)
-   g. Delete git branch (`git branch -D agent/<id>`)
-   h. Archive artifacts and the versioned `retirement.json` recovery manifest
+   f. Archive artifacts and publish the versioned `retirement.json` recovery manifest
+   g. Remove git worktree (`git worktree remove --force`, fallback to `rm -rf`)
+   h. Delete git branch (`git branch -D agent/<id>`)
    i. Remove agent directory
 4. Scan and kill orphaned Claude and `bun test` processes (§8.3)
 
@@ -337,6 +337,7 @@ Retire and closing merge retain the agent worktree's HEAD at `refs/itsybitsy/ret
    again and its new watchdog would retire it.
 4. Recreate a worktree and `agent/<id>` from the retained HEAD, apply the
    binary patch, restore safe untracked paths, and restore local settings.
+   Regenerate `exit-check.sh` if the archive has no copy.
 5. Best-effort restore memberships for teams that still exist, so membership
    remains durable even if session startup must be retried.
 6. Delegate session startup to the existing resume pipeline, including tmux,

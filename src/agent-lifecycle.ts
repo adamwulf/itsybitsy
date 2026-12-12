@@ -385,11 +385,20 @@ export async function cleanupPreparedRetirement(
   prepared: PreparedRetirement,
 ): Promise<void> {
   if (prepared.manifest.headRef) {
-    await spawnCtx.run([
-      "git", "-C", repoPath, "update-ref", "-d", prepared.manifest.headRef,
-    ]).catch(() => {});
+    await deleteUnpublishedHead(repoPath, prepared.archiveKey, prepared.manifest.headRef);
   }
   await rm(prepared.payloadDir, { recursive: true, force: true }).catch(() => {});
+}
+
+async function deleteUnpublishedHead(repoPath: string, archiveKey: string, headRef: string): Promise<void> {
+  const manifest = join(runtimeNames.archiveDir(repoPath), archiveKey, RETIREMENT_MANIFEST_FILE);
+  try {
+    await lstat(manifest);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      await spawnCtx.run(["git", "-C", repoPath, "update-ref", "-d", headRef]).catch(() => {});
+    }
+  }
 }
 
 /** Scan timestamped archive folders and resolve immutable exact agent IDs. */
@@ -605,6 +614,7 @@ interface ArchiveAgentOptions {
   preparedRetirement?: PreparedRetirement;
   transcriptCheckout?: string;
   keepOperationMarker?: boolean;
+  afterPublish?: () => Promise<void>;
 }
 
 async function transferArchiveFile(source: string, destination: string, staging: boolean): Promise<void> {
@@ -624,8 +634,8 @@ async function transferArchiveFile(source: string, destination: string, staging:
 
 /**
  * Archive agent artifacts to .itsybitsy/archive/YYYYMMDD-HHMMSS-<id>/.
- * Moves/copies: output.log (move), agent.log (copy), meta.json (copy),
- * settings.local.json (move), debug-logs/ (copy recursive).
+ * Recoverable archives stage copies before publication. Historical archives
+ * move output.log and settings.local.json when present.
  *
  * Also performs the EAGER team-membership prune (§16.5): the agent's id is
  * removed from every team it belonged to, including when there are no
@@ -663,7 +673,7 @@ async function writeAgentArchive(
   agentDir: string,
   archiveFolder: string,
   archivePath: string,
-  { preparedRetirement, transcriptCheckout, keepOperationMarker }: ArchiveAgentOptions,
+  { preparedRetirement, transcriptCheckout, keepOperationMarker, afterPublish }: ArchiveAgentOptions,
 ): Promise<ArchiveAgentResult> {
   // With recovery data, wait until the files are staged before pruning teams.
   const prunedTeams = preparedRetirement ? [] : await pruneAgentFromAllTeams(agentId);
@@ -685,9 +695,7 @@ async function writeAgentArchive(
       isSafeArchiveKey(pendingArchiveKey, agentId) &&
       runtimeNames.isRetiredHeadRef(pendingHeadRef, pendingArchiveKey)
     ) {
-      await spawnCtx.run([
-        "git", "-C", repoPath, "update-ref", "-d", pendingHeadRef,
-      ]).catch(() => {});
+      await deleteUnpublishedHead(repoPath, pendingArchiveKey, pendingHeadRef);
     }
   }
 
@@ -822,6 +830,15 @@ async function writeAgentArchive(
         JSON.stringify(manifest, null, 2) + "\n",
       );
       await rename(archiveFolder, archivePath);
+      try {
+        await afterPublish?.();
+      } catch (err) {
+        // Sources and the worktree still exist, so unwind the archive too.
+        await rename(archivePath, archiveFolder).catch((error) => {
+          logWarning(`Could not roll back archive ${archivePath}: ${error.message}`);
+        });
+        throw err;
+      }
     } catch (err) {
       for (const { team, id } of prunedTeams) {
         await addMember(team, id).catch((error) => {
@@ -916,9 +933,9 @@ export function resetSandboxProxyKillForTesting(): void {
  * 3. Kill Claude process
  * 4. Kill tmux session
  * 5. Copy settings.local.json from worktree
- * 6. Remove git worktree
- * 7. Delete git branch
- * 8. Archive artifacts
+ * 6. Publish the recovery archive, if prepared
+ * 7. Remove git worktree and branch
+ * 8. Archive historical artifacts for teardown without a recovery payload
  * 9. Remove agent directory
  */
 export async function teardownAgent(
@@ -998,14 +1015,29 @@ export async function teardownAgent(
     /* a module-load failure must never abort a teardown */
   }
 
-  // 6. Remove git worktree
   const repoDir = join(agentDir, "repo");
-  let transcriptCheckout: string | undefined;
-  try {
-    const entries = await readdir(repoDir).catch(() => null);
-    if (preparedRetirement) {
-      transcriptCheckout = entries !== null || preparedRetirement.manifest.worktree ? repoDir : repoPath;
+  const entries = await readdir(repoDir).catch(() => null);
+  const transcriptCheckout = preparedRetirement
+    ? (entries !== null || preparedRetirement.manifest.worktree ? repoDir : repoPath)
+    : undefined;
+  const archive = () => archiveAgent(repoPath, agentId, agentDir, { preparedRetirement, transcriptCheckout });
+  // Publish recoverable archives while the worktree still exists, including
+  // when staging the payload runs out of space.
+  let recoveryArchive: ArchiveAgentResult | undefined;
+  if (preparedRetirement) {
+    try {
+      recoveryArchive = await archive();
+    } catch (err) {
+      return {
+        ok: false,
+        prunedTeams: [],
+        warnings: [`Could not archive agent '${agentId}': ${err instanceof Error ? err.message : String(err)}`],
+      };
     }
+  }
+
+  // 7. Remove git worktree and branch
+  try {
     if (entries !== null) {
       const result = await spawnCtx.run([
         "git", "-C", repoPath, "worktree", "remove", repoDir, "--force",
@@ -1013,7 +1045,6 @@ export async function teardownAgent(
       if (result.exitCode !== 0) {
         await rm(repoDir, { recursive: true, force: true });
       }
-      // 7. Delete git branch
       const branchResult = await spawnCtx.run(["git", "-C", repoPath, "branch", "-D", `agent/${agentId}`]);
       if (branchResult.exitCode === 0) {
         await logAgent(agentDir, `Deleted branch agent/${agentId}`);
@@ -1024,12 +1055,7 @@ export async function teardownAgent(
   // 8. Archive — also performs the eager team-membership prune (§16.5) and
   // returns the pruned (team, id) pairs, which we thread up to the command
   // layer so it can fan out the leave notice.
-  const { archivePath, prunedTeams, warnings } = await archiveAgent(
-    repoPath,
-    agentId,
-    agentDir,
-    { preparedRetirement, transcriptCheckout },
-  );
+  const { archivePath, prunedTeams, warnings } = recoveryArchive ?? await archive();
 
   // 9. Finish external lifecycle cleanup while agentDir/meta still exist. A
   // checked seal deletion uses this boundary so failure leaves a retryable

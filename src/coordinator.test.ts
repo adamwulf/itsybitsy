@@ -491,7 +491,13 @@ describe("ensureSystemCoordinator", () => {
       }
       return Response.json({ ok: true, result: true });
     });
-    coordinatorSpawnCtx.set(createCommandRouter({ "has-session": { exitCode: 1 }, "new-session": { stdout: "%4" } }));
+    const status = { exitCode: 1 };
+    const router = createCommandRouter({ "has-session": status, "new-session": { stdout: "%4" } });
+    coordinatorSpawnCtx.set((cmd, opts) => {
+      if (cmd.includes("new-session")) status.exitCode = 0;
+      if (cmd.includes("kill-session")) status.exitCode = 1;
+      return router(cmd, opts);
+    });
     if (readyBy === "watcher poll") tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: "starting Claude" } }));
 
     try {
@@ -501,14 +507,23 @@ describe("ensureSystemCoordinator", () => {
         expect(names).toEqual([]);
         const pane = await Bun.file("src/fixtures/claude-idle-shortcuts.txt").text();
         tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: pane } }));
-        await pollSystemCoordinator();
+        await pollSystemCoordinator(true);
       }
       await waitFor(() => names.includes("Winston 🟡"), { message: "ready coordinator to publish yellow" });
+      const expected = ["Winston 🟡"];
+      if (readyBy === "watcher poll") {
+        writeSystemTurnState("running", tmpDir);
+        await waitFor(async () => {
+          await pollSystemCoordinator(true);
+          return names.includes("Winston 🟢");
+        }, { message: "watcher to reconcile a turn whose rename did not run" });
+        expected.push("Winston 🟢");
+      }
       let released = false;
       const release = releaseSystemCoordinator().then(() => { released = true; });
       try {
         await Promise.race([redRequest.promise, release]);
-        expect(names).toEqual(["Winston 🟡", "Winston 🔴"]);
+        expect(names).toEqual([...expected, "Winston 🔴"]);
         expect(released).toBe(false);
       } finally {
         redResponse.resolve();
@@ -521,26 +536,27 @@ describe("ensureSystemCoordinator", () => {
     }
   });
 
-  test("skips red when a replacement coordinator is already present", async () => {
+  test.each(["before renaming", "during name lookup"])("skips red when a replacement coordinator appears %s", async when => {
     const configDir = join(typesHome, ".itsybitsy");
     await mkdir(configDir, { recursive: true });
     await Bun.write(join(configDir, "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fake-token" } } }));
-    const nameCache = Bun.file(join(tmpDir, "telegram-name-status.json"));
-    await Bun.write(nameCache, JSON.stringify({ applied: "waiting", baseName: "Winston" }));
-    const commands: string[] = [];
+    let replacementPresent = when === "before renaming";
+    let checks = 0;
     coordinatorSpawnCtx.set(cmd => {
-      commands.push(cmd.join(" "));
-      return { stdout: emptyStream(), stderr: emptyStream(), exited: Promise.resolve(0) };
+      const hasSession = cmd.includes("has-session");
+      if (hasSession) checks++;
+      return { stdout: emptyStream(), stderr: emptyStream(), exited: Promise.resolve(hasSession && !replacementPresent ? 1 : 0) };
     });
-    let renameCalls = 0;
-    telegramFetchCtx.set(async () => {
-      renameCalls++;
-      return Response.json({ ok: true, result: true });
+    const methods: string[] = [];
+    telegramFetchCtx.set(async url => {
+      methods.push(new URL(String(url)).pathname.split("/").at(-1)!);
+      replacementPresent = true;
+      return Response.json({ ok: true, result: { name: "Winston 🟡" } });
     });
     try {
       await releaseSystemCoordinator();
-      expect(commands.map(cmd => cmd.split(" ")[1])).toEqual(["kill-session", "has-session"]);
-      expect(renameCalls).toBe(0);
+      expect(checks).toBe(when === "before renaming" ? 1 : 2);
+      expect(methods).toEqual(when === "before renaming" ? [] : ["getMyName"]);
     } finally {
       telegramFetchCtx.reset();
     }

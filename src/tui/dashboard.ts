@@ -5158,7 +5158,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     onError: (err) => {
       dashboard.addError(err.message);
     },
-  });
+  }, tgToken !== "");
 
   dashboard.setWatcher(watcher);
 

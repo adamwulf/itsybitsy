@@ -19,6 +19,7 @@ import { systemCoordinatorHome } from "../hooks/shared";
 import { readSystemTurnState, type SystemTurnState } from "../system-coordinator-state";
 
 export type BotStatus = "running" | "waiting" | "stopped";
+type ResolveBotStatus = () => BotStatus | null | Promise<BotStatus | null>;
 
 export const BOT_STATUS_DOTS: Readonly<Record<BotStatus, string>> = {
   running: "🟢",
@@ -68,6 +69,11 @@ export function stripStatusDot(name: string): string {
   return name.replace(DOT_SUFFIX, "").trim();
 }
 
+export function botNameStatusNeedsUpdate(status: BotStatus, home: string): boolean {
+  const file = read(home);
+  return file.applied !== status && !(typeof file.backoffUntil === "number" && file.backoffUntil > Date.now());
+}
+
 export function backoffMs(failures: number, retryAfterSec: number | null): number {
   const grown = Math.min(BACKOFF_BASE_MS * 2 ** Math.max(0, failures - 1), BACKOFF_MAX_MS);
   return Math.max(grown, (retryAfterSec ?? 0) * 1000);
@@ -83,15 +89,16 @@ export interface NameClient {
  * accepted. Pure of config lookups so tests can pass a fake client.
  */
 export async function applyBotNameStatus(
-  status: BotStatus,
+  status: BotStatus | ResolveBotStatus,
   client: NameClient,
   opts: { home?: string; now?: number } = {},
 ): Promise<boolean> {
   const home = opts.home ?? systemCoordinatorHome();
   const now = opts.now ?? Date.now();
   const file = read(home);
-  if (file.applied === status) return false;
   if (typeof file.backoffUntil === "number" && file.backoffUntil > now) return false;
+  let desired = typeof status === "function" ? await status() : status;
+  if (desired === null || file.applied === desired) return false;
 
   const fail = (retryAfterSec: number | null): false => {
     const failures = (file.failures ?? 0) + 1;
@@ -105,10 +112,14 @@ export async function applyBotNameStatus(
     if (!current.ok) return fail(current.retryAfterSec);
     baseName = stripStatusDot(current.name ?? "");
     if (baseName === "") return fail(null);
+    // A cold cache adds another round trip. A prompt or replacement session
+    // can appear during that lookup, so check again before changing the name.
+    if (typeof status === "function") desired = await status();
+    if (desired === null || file.applied === desired) return false;
   }
-  const result = await client.setMyName(`${baseName} ${BOT_STATUS_DOTS[status]}`);
+  const result = await client.setMyName(`${baseName} ${BOT_STATUS_DOTS[desired]}`);
   if (!result.ok) return fail(result.retryAfterSec);
-  write(home, { applied: status, baseName, failures: 0 });
+  write(home, { applied: desired, baseName, failures: 0 });
   return true;
 }
 
@@ -118,7 +129,7 @@ export async function applyBotNameStatus(
  * requested state is still current after waiting for the lock.
  */
 export async function syncBotNameStatus(
-  status: SystemTurnState | (() => BotStatus | null | Promise<BotStatus | null>),
+  status: SystemTurnState | ResolveBotStatus,
   home = systemCoordinatorHome(),
   options: { shuttingDown?: boolean } = {},
 ): Promise<void> {
@@ -132,16 +143,15 @@ export async function syncBotNameStatus(
     try {
       // A first rename needs two requests. Let the last watcher wait through
       // both and a liveness check, with its own request time budget afterward.
-      const lockWaitMs = options.shuttingDown ? 5_500 : 3_000;
+      const lockWaitMs = options.shuttingDown ? 5_500 : 4_500;
       const deadline = performance.now() + lockWaitMs;
       while (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
         if (performance.now() >= deadline) return;
         await Bun.sleep(25);
       }
-      const current = typeof status === "function" ? await status()
-        : readSystemTurnState(home) === status ? status : null;
-      if (current === null) return;
-      await applyBotNameStatus(current, new TelegramClient({
+      const resolveStatus = typeof status === "function" ? status
+        : () => readSystemTurnState(home) === status ? status : null;
+      await applyBotNameStatus(resolveStatus, new TelegramClient({
         token,
         timeouts: { sendMessageMs: NAME_REQUEST_TIMEOUT_MS },
       }), { home });

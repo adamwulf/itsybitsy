@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { applyBotNameStatus, backoffMs, nameStatusPath, stripStatusDot, BACKOFF_BASE_MS, BACKOFF_MAX_MS, type NameClient } from "./bot-name-status";
+import { applyBotNameStatus, backoffMs, nameStatusPath, stripStatusDot, BACKOFF_BASE_MS, BACKOFF_MAX_MS, type BotStatus, type NameClient } from "./bot-name-status";
 
 function fake(opts: { name?: string; failSet?: { retryAfterSec: number | null } } = {}) {
   const sets: string[] = [];
@@ -31,6 +31,16 @@ describe("bot name status", () => {
     const f = fake();
     await applyBotNameStatus("stopped", f.client, { home: home() });
     expect(f.sets).toEqual(["Winston 🔴"]);
+  });
+  test("uses the latest turn when a prompt arrives during the first name lookup", async () => {
+    const f = fake();
+    let status: BotStatus = "waiting";
+    const rename = applyBotNameStatus(() => status, f.client, { home: home() });
+    await Promise.resolve();
+    expect(f.gets()).toBe(1);
+    status = "running";
+    expect(await rename).toBe(true);
+    expect(f.sets).toEqual(["Winston 🟢"]);
   });
   test("strips an existing dot from the base name", async () => {
     expect(stripStatusDot("Winston 🟢")).toBe("Winston");

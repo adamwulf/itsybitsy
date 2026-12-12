@@ -284,16 +284,16 @@ Archive moves agent artifacts to `.itsybitsy/archive/<YYYYMMDD-HHMMSS>-<agent-id
 
 | File | Action |
 |------|--------|
-| `output.log` | Move |
+| `output.log` | Copy into a recovery archive, move for historical archives |
 | `transcript.jsonl` | Copy the harness transcript on retire or closing merge. A compressed Codex rollout is copied as `transcript.jsonl.zst`. |
 | `agent.log` | Copy |
 | `meta.json` | Copy |
-| `settings.local.json` | Move |
+| `settings.local.json` | Copy into a recovery archive, move for historical archives |
 | `debug-logs/` | Copy (recursive) |
 | `prompt.txt`, `start.sh`, `exit-check.sh` | Copy |
 | `.claude/` | Copy for no-worktree coordinators |
 | `retirement.json` | Write for explicit `ib retire` and closing `ib merge` |
-| `worktree.patch`, `untracked/` | Move from the prepared recovery payload |
+| `worktree.patch`, `untracked/` | Copy from the prepared recovery payload |
 
 Nuke creates historical archives without `retirement.json`. Rehire requires
 that manifest, including for agents archived by a closing merge.
@@ -599,23 +599,20 @@ The TS `mergeAgent` always uses auto-detection (no `--into` equivalent) since it
 
 ### 3.5 Post-Merge Cleanup
 
-After merging, prepare the rehire payload before teardown, including when
-there are zero commits to merge. Preserve the agent's worktree HEAD after any
-rebase. If preparation fails, report the error and leave the agent open so the
-close can be retried. A merge that already landed stays on the target branch.
-
-Once the payload is ready:
+After merging, including when there are zero commits to merge:
 
 1. Capture tmux output to `output.log`
 2. Kill Claude process
 3. Kill tmux session
-4. Copy `settings.local.json` from worktree to agent dir [^callout: bash `do_merge` does NOT do this step — it only exists in `teardown_agent` (retire/nuke path). The TS `mergeAgent` added this to preserve hook/permission config in archives.]
+4. Snapshot the agent's worktree HEAD after any rebase, preserve its local
+   settings, and publish the recovery archive. If this step fails, report the
+   error and retain the worktree and branch for retry. A landed merge stays
+   on the target branch.
 5. Remove git worktree
 6. Delete git branch
-7. Archive artifacts
-8. Remove questions for this agent
-9. Remove the agent directory. If removal fails, the merge result includes a warning with the directory and the filesystem error. Retirement includes the same warning in its failed teardown result.
-10. Scan for orphaned Claude and `bun test` processes (§8.3)
+7. Remove questions for this agent
+8. Remove the agent directory. If removal fails, the merge result includes a warning with the directory and the filesystem error. Retirement includes the same warning in its failed teardown result.
+9. Scan for orphaned Claude and `bun test` processes (§8.3)
 
 **Note on `mergeCheckAgent`**: The TS implementation checks conflicts and counts commits against the shared checkout's HEAD for a worker managed by a shared-checkout repo coordinator. For other agents it uses `main`. The actual merge resolves its target as described in §3.3 and checks the caller's checkout for uncommitted changes.
 

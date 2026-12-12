@@ -1122,6 +1122,7 @@ describe("DashboardComponent dialog and action handlers", () => {
       if (cmd[0] === "which" && cmd[1] === "sandbox-exec") return spawnResult("/usr/bin/sandbox-exec\n", 0);
       if (cmd[0] === "/usr/bin/sandbox-exec") return spawnResult("", 0);
       if (cmd.includes("--git-common-dir")) return spawnResult(".git", 0);
+      if (cmd[0] === "git" && cmd.includes("rev-parse") && cmd.at(-1) === "HEAD") return spawnResult("a".repeat(40), 0);
       if (cmd[0] === "tmux" && cmd[1] === "new-session") {
         newSessionSeen = true;
         return spawnResult("", 0);

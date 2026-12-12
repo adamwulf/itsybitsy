@@ -7302,7 +7302,7 @@ describe("mergeAgent (native)", () => {
       await Bun.write(promptPath, "fixture prompt");
       const copy = fsPromises.cp;
       const archiveCopy = spyOn(fsPromises, "cp").mockImplementation(async (source, destination, options) => {
-        if (source === promptPath && String(destination).startsWith(join(tempDir, ".itsybitsy", "archive") + "/")) {
+        if (source === promptPath && basename(dirname(String(destination))).startsWith("archive-")) {
           throw new Error("archive unavailable");
         }
         return copy(source, destination, options);
@@ -7314,9 +7314,12 @@ describe("mergeAgent (native)", () => {
 
         expect(result.ok).toBe(false);
         expect(result.exitCode).toBe(1);
-        const localError = "Merge completed on main, but local cleanup failed: archive unavailable\n✓ origin: pulled main";
+        const localError = "Merge completed on main, but the agent remains open. Could not archive agent 'agent-abc': archive unavailable\n✓ origin: pulled main";
         expect(result.stderr).toStartWith(localError);
         expect(await readOperationMarker(agentDir)).toBeNull();
+        expect(existsSync(join(agentDir, "repo"))).toBe(true);
+        expect(existsSync(join(agentDir, ".retirement"))).toBe(false);
+        expect(await readdir(join(tempDir, ".itsybitsy", "archive"))).toEqual([]);
         const failure = `origin: ${REJECTED.replace(/\n/g, "\n  ")}`;
         const retry = `Run \`ib push ${agent.repoRegistryName}\` to push it.`;
         if (background) {

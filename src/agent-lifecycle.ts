@@ -10,6 +10,7 @@ import type { ReadableStreamDefaultReader } from "node:stream/web";
 import {
   readdir,
   mkdir,
+  mkdtemp,
   cp,
   rm,
   rename,
@@ -35,7 +36,7 @@ import {
 import { deleteAgentOutbox, agentOutboxDir } from "./outbox";
 import { deleteClaudeRateLimits } from "./claude-rate-limits";
 import { deleteClaudeContext } from "./claude-context";
-import { pruneAgentFromAllTeams } from "./teams";
+import { addMember, pruneAgentFromAllTeams } from "./teams";
 import { logWarning } from "./watch-log";
 import { formatLogTimestamp } from "./log-timestamp";
 import { withPinnedRegularFile } from "./pinned-directory";
@@ -600,34 +601,72 @@ export interface ArchiveAgentResult {
   prunedTeams: Array<{ team: string; id: string }>;
 }
 
+interface ArchiveAgentOptions {
+  preparedRetirement?: PreparedRetirement;
+  transcriptCheckout?: string;
+  keepOperationMarker?: boolean;
+}
+
+async function transferArchiveFile(source: string, destination: string, staging: boolean): Promise<void> {
+  if (staging) {
+    await cp(source, destination);
+    return;
+  }
+  try {
+    await rename(source, destination);
+  } catch {
+    try {
+      await cp(source, destination);
+      await rm(source);
+    } catch { /* historical artifacts are best-effort */ }
+  }
+}
+
 /**
  * Archive agent artifacts to .itsybitsy/archive/YYYYMMDD-HHMMSS-<id>/.
  * Moves/copies: output.log (move), agent.log (copy), meta.json (copy),
  * settings.local.json (move), debug-logs/ (copy recursive).
  *
  * Also performs the EAGER team-membership prune (§16.5): the agent's id is
- * removed from every team it belonged to, UNCONDITIONALLY — pruning is keyed to
- * teardown, not to whether any artifacts existed, so it runs even on the
- * no-artifacts early-return path. Pruning is by agent id only (no `repos` data
- * needed) and emits NO notice. The pruned `(team, id)` pairs are returned so the
- * command layer can fan out the appropriate leave notice.
+ * removed from every team it belonged to, including when there are no
+ * artifacts. The command layer uses the returned memberships to notify teams.
  */
 export async function archiveAgent(
   repoPath: string,
   agentId: string,
   agentDir: string,
-  options: { preparedRetirement?: PreparedRetirement; transcriptCheckout?: string } = {},
+  options: ArchiveAgentOptions = {},
 ): Promise<ArchiveAgentResult> {
-  const { preparedRetirement, transcriptCheckout } = options;
-  // Eager teardown prune FIRST, unconditionally (§16.5): a torn-down agent must
-  // be removed from every team it belonged to even when there are no artifacts
-  // to archive. Pruning is by id only and never emits a notice.
-  const prunedTeams = await pruneAgentFromAllTeams(agentId);
-
+  const { preparedRetirement } = options;
   const archiveDir = runtimeNames.archiveDir(repoPath);
   const archiveKey =
     preparedRetirement?.archiveKey ?? `${formatArchiveTimestamp()}-${agentId}`;
-  const archiveFolder = join(archiveDir, archiveKey);
+  const archivePath = join(archiveDir, archiveKey);
+  if (!preparedRetirement) {
+    return writeAgentArchive(repoPath, agentId, agentDir, archivePath, archivePath, options);
+  }
+
+  await mkdir(archiveDir, { recursive: true });
+  // Keep incomplete archives out of discovery and retain the source files
+  // until the archive has been published.
+  const stagingFolder = await mkdtemp(join(preparedRetirement.payloadDir, "archive-"));
+  try {
+    return await writeAgentArchive(repoPath, agentId, agentDir, stagingFolder, archivePath, options);
+  } finally {
+    await rm(stagingFolder, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function writeAgentArchive(
+  repoPath: string,
+  agentId: string,
+  agentDir: string,
+  archiveFolder: string,
+  archivePath: string,
+  { preparedRetirement, transcriptCheckout, keepOperationMarker }: ArchiveAgentOptions,
+): Promise<ArchiveAgentResult> {
+  // With recovery data, wait until the files are staged before pruning teams.
+  const prunedTeams = preparedRetirement ? [] : await pruneAgentFromAllTeams(agentId);
 
   // Check if there's anything to archive
   const hasOutput = await Bun.file(join(agentDir, "output.log")).exists().catch(() => false);
@@ -682,17 +721,8 @@ export async function archiveAgent(
     }
   }
 
-  // output.log — move
   if (hasOutput) {
-    try {
-      await rename(join(agentDir, "output.log"), join(archiveFolder, "output.log"));
-    } catch {
-      // Fallback: copy then delete
-      try {
-        await cp(join(agentDir, "output.log"), join(archiveFolder, "output.log"));
-        await rm(join(agentDir, "output.log"));
-      } catch { /* ignore */ }
-    }
+    await transferArchiveFile(join(agentDir, "output.log"), join(archiveFolder, "output.log"), !!preparedRetirement);
   }
 
   // agent.log — copy
@@ -724,17 +754,10 @@ export async function archiveAgent(
     });
   } catch { /* absent for ordinary agents */ }
 
-  // settings.local.json — move
+  // settings.local.json — move for historical archives, copy during staging
   const hasSettings = await Bun.file(join(agentDir, "settings.local.json")).exists().catch(() => false);
   if (hasSettings) {
-    try {
-      await rename(join(agentDir, "settings.local.json"), join(archiveFolder, "settings.local.json"));
-    } catch {
-      try {
-        await cp(join(agentDir, "settings.local.json"), join(archiveFolder, "settings.local.json"));
-        await rm(join(agentDir, "settings.local.json"));
-      } catch { /* ignore */ }
-    }
+    await transferArchiveFile(join(agentDir, "settings.local.json"), join(archiveFolder, "settings.local.json"), !!preparedRetirement);
   }
 
   // debug-logs/ — copy recursive (use readdir to check existence; Bun.file().exists() doesn't work on dirs)
@@ -778,34 +801,42 @@ export async function archiveAgent(
     }
 
     const patchSource = join(preparedRetirement.payloadDir, WORKTREE_PATCH_FILE);
-    if (await Bun.file(patchSource).exists().catch(() => false)) {
-      await rename(patchSource, join(archiveFolder, WORKTREE_PATCH_FILE));
+    if (preparedRetirement.manifest.worktree) {
+      await cp(patchSource, join(archiveFolder, WORKTREE_PATCH_FILE));
     }
-    try {
-      await readdir(join(preparedRetirement.payloadDir, UNTRACKED_DIR));
-      await rename(
-        join(preparedRetirement.payloadDir, UNTRACKED_DIR),
-        join(archiveFolder, UNTRACKED_DIR),
+    for (const path of preparedRetirement.manifest.untrackedFiles) {
+      await copySnapshotEntry(
+        join(preparedRetirement.payloadDir, UNTRACKED_DIR, path),
+        join(archiveFolder, UNTRACKED_DIR, path),
       );
-    } catch { /* no untracked files */ }
+    }
 
+    prunedTeams.push(...await pruneAgentFromAllTeams(agentId));
     const manifest: RetirementManifestV1 = {
       ...preparedRetirement.manifest,
       prunedTeams,
     };
-    await Bun.write(
-      join(archiveFolder, RETIREMENT_MANIFEST_FILE),
-      JSON.stringify(manifest, null, 2) + "\n",
-    );
-    await rm(preparedRetirement.payloadDir, { recursive: true, force: true });
+    try {
+      await Bun.write(
+        join(archiveFolder, RETIREMENT_MANIFEST_FILE),
+        JSON.stringify(manifest, null, 2) + "\n",
+      );
+      await rename(archiveFolder, archivePath);
+    } catch (err) {
+      for (const { team, id } of prunedTeams) {
+        await addMember(team, id).catch((error) => {
+          logWarning(`Could not restore '${id}' to team '${team}' after archive failure: ${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+      throw err;
+    }
+    await rm(preparedRetirement.payloadDir, { recursive: true, force: true }).catch((err) => {
+      warnings.push(`Warning: could not remove prepared archive ${preparedRetirement.payloadDir}: ${err.message}`);
+    });
   }
 
-  // meta.transient.json has no historical value — explicitly delete it
-  // (rather than copying) so any future archive flow that doesn't rm-rf
-  // the agent directory still cleans it up. Current callers (mergeAgent,
-  // teardownAgent, nukeAllAgents) all rm-rf afterwards, so this is
-  // defensive insurance.
-  await deleteAgentTransient(agentDir);
+  // Closing merge holds the marker until worktree and branch removal finish.
+  if (!keepOperationMarker) await deleteAgentTransient(agentDir);
 
   // The outbox queue + its lock are runtime delivery state — no historical
   // value, so delete (not archive) alongside meta.transient.json. Any
@@ -822,7 +853,7 @@ export async function archiveAgent(
     warnings.push(...await deleteAgentOutbox(queueDir));
   }
 
-  return { archivePath: archiveFolder, prunedTeams, warnings };
+  return { archivePath, prunedTeams, warnings };
 }
 
 // ── teardownAgent ────────────────────────────────────────────────────────────

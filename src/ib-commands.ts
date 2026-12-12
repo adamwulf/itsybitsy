@@ -4144,10 +4144,9 @@ export interface MergeAgentOptions {
  * 11. Capture tmux output
  * 12. Kill Claude process
  * 13. Kill tmux session
- * 14. Copy settings.local.json from worktree
+ * 14. Prepare the rehire payload and archive artifacts
  * 15. Remove worktree
  * 16. Delete branch
- * 17. Archive artifacts
  * 18. Remove questions
  * 19. Remove agent directory
  * 20. Scan for orphaned processes
@@ -4389,20 +4388,6 @@ export async function mergeAgent(
       };
     }
 
-    // Snapshot the rebased agent HEAD before closing. The target can point
-    // at a merge commit and may advance again before this agent is rehired.
-    let preparedRetirement: Awaited<ReturnType<typeof prepareAgentRetirement>>;
-    try {
-      preparedRetirement = await prepareAgentRetirement(agent.repoPath, agent.id, agentDir, true);
-    } catch (err) {
-      const detail = err instanceof Error ? err.message : String(err);
-      const status = landed ? `Merge completed on ${targetBranch}, but the agent remains open. ` : "";
-      return {
-        ok: false, exitCode: 1, stdout: "",
-        stderr: withPullReport(`${status}Could not prepare rehire archive: ${detail}`),
-      };
-    }
-
     // 11. Capture tmux output before killing
     await timed("merge", "tmux-capture", async () => {
       await logAgent(agentDir, "Capturing tmux output...");
@@ -4426,13 +4411,31 @@ export async function mergeAgent(
         await logAgent(agentDir, "Claude process terminated");
       }
       if (tmuxSession) {
-        const hasSession2 = await mergeSpawnCtx.run(["tmux", "has-session", "-t", tmuxSessionTarget(tmuxSession)]);
+        const target = tmuxSessionTarget(tmuxSession);
+        const hasSession2 = await mergeSpawnCtx.run(["tmux", "has-session", "-t", target]);
         if (hasSession2.exitCode === 0) {
-          await mergeSpawnCtx.run(["tmux", "kill-session", "-t", tmuxSessionTarget(tmuxSession)]);
+          const stop = await mergeSpawnCtx.run(["tmux", "kill-session", "-t", target]);
+          if (stop.exitCode !== 0 && (await mergeSpawnCtx.run(["tmux", "has-session", "-t", target])).exitCode === 0) {
+            throw new Error(`Could not stop tmux session ${tmuxSession}: ${stop.stderr || `tmux exited ${stop.exitCode}`}`);
+          }
           await logAgent(agentDir, "Tmux session stopped");
         }
       }
     });
+
+    // Snapshot the stopped worktree. Its rebased HEAD can differ from the
+    // target's merge commit, and the target can advance again before rehire.
+    let preparedRetirement: Awaited<ReturnType<typeof prepareAgentRetirement>>;
+    try {
+      preparedRetirement = await prepareAgentRetirement(agent.repoPath, agent.id, agentDir, true);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const status = landed ? `Merge completed on ${targetBranch}, but the agent remains open. ` : "";
+      return {
+        ok: false, exitCode: 1, stdout: "",
+        stderr: withPullReport(`${status}Could not prepare rehire archive: ${detail}`),
+      };
+    }
 
     // Seal cleanup is part of the close transaction. Do it while agentDir and
     // the worktree still exist, so a helper failure is reported with the
@@ -4457,16 +4460,30 @@ export async function mergeAgent(
     }
     removeSandboxProfile(agentDir);
 
-    // 14-16. Copy settings, remove worktree, delete branch
-    await timed("merge", "worktree-cleanup", async () => {
-      const settingsPath = join(worktreePath, ".claude", "settings.local.json");
-      try {
-        if (await Bun.file(settingsPath).exists()) {
-          const content = await Bun.file(settingsPath).text();
-          await Bun.write(join(agentDir, "settings.local.json"), content);
-        }
-      } catch { /* ignore */ }
+    // 14. Publish the recovery archive before deleting the checkout. A failed
+    // archive write can be retried with the original worktree still in place.
+    let archived: Awaited<ReturnType<typeof archiveAgent>>;
+    try {
+      archived = await timed("merge", "archive", async () => {
+        await logAgent(agentDir, "Merge complete - archiving and closing agent");
+        return archiveAgent(agent.repoPath, agent.id, agentDir, {
+          preparedRetirement,
+          transcriptCheckout: worktreePath,
+          keepOperationMarker: true,
+        });
+      });
+    } catch (err) {
+      await cleanupPreparedRetirement(agent.repoPath, preparedRetirement);
+      const detail = err instanceof Error ? err.message : String(err);
+      const status = landed ? `Merge completed on ${targetBranch}, but the agent remains open. ` : "";
+      return {
+        ok: false, exitCode: 1, stdout: "",
+        stderr: withPullReport(`${status}Could not archive agent '${agent.id}': ${detail}`),
+      };
+    }
 
+    // 15-16. Remove worktree and branch.
+    await timed("merge", "worktree-cleanup", async () => {
       // D5 teardown: drop the worktree from agy's trustedWorkspaces BEFORE the
       // worktree is removed (so realpath still resolves). No-op + never throws
       // for claude/codex agents (gated on meta.model inside the helper).
@@ -4491,26 +4508,18 @@ export async function mergeAgent(
       }
     });
 
-    // 17-19. Archive artifacts, remove questions, remove agent dir. archiveAgent
-    // also prunes this agent from every team (§16.5); hoist the pruned pairs out
-    // of the timed block so the leave-notice fan-out below can see them.
-    const archived = await timed("merge", "archive", async () => {
-      await logAgent(agentDir, "Merge complete - archiving and closing agent");
-      const res = await archiveAgent(agent.repoPath, agent.id, agentDir, {
-        preparedRetirement,
-        transcriptCheckout: worktreePath,
-      });
+    // 18-19. Remove questions and active agent directory.
+    await timed("merge", "close", async () => {
       await removeAgentQuestions(agent.repoPath, agent.id);
-      const { logLinked, warning } = await removeArchivedAgentDirectory(agentDir, res.archivePath);
-      if (warning) res.warnings.push(warning);
-      if (!logLinked && pendingPush && res.archivePath) {
-        const archivedLog = await openMergePushLog(res.archivePath);
+      const { logLinked, warning } = await removeArchivedAgentDirectory(agentDir, archived.archivePath);
+      if (warning) archived.warnings.push(warning);
+      if (!logLinked && pendingPush && archived.archivePath) {
+        const archivedLog = await openMergePushLog(archived.archivePath);
         if (archivedLog) {
           await pendingPush.log?.close().catch(() => {});
           pendingPush.log = archivedLog;
         }
       }
-      return res;
     });
 
     // 20. Scan for orphaned Claude and `bun test` processes

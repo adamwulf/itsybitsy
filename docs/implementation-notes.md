@@ -375,8 +375,9 @@ Shared helpers used by multiple ib commands. Mirrors the bash ib teardown / arch
 Explicit retirement and closing merge prepare a versioned recovery payload.
 A hidden Git ref retains the agent's HEAD, `worktree.patch` stores tracked
 changes, and safe non-ignored untracked files are copied. Closing merge takes
-the snapshot after the Git merge and before teardown. `archiveAgent()` writes
-`retirement.json` when given this payload.
+the snapshot after stopping the session and publishes the archive before
+removing the worktree. `archiveAgent()` writes `retirement.json` when given
+this payload.
 `rehireAgent()` scans timestamped archive directories by `meta.id`, rebuilds
 the active directory/worktree, then delegates session startup to
 `resumeAgent()`.

@@ -2548,7 +2548,11 @@ describe("retire → rehire recovery", () => {
     }));
     await Bun.write(join(worktree, "tracked.txt"), "merged work\n");
     await git("-C", worktree, "commit", "-am", "agent changes");
-    const branchHead = await git("-C", worktree, "rev-parse", "HEAD");
+    const preRebaseHead = await git("-C", worktree, "rev-parse", "HEAD");
+    await Bun.write(join(tempDir, "target.txt"), "target work\n");
+    await git("-C", tempDir, "add", "target.txt");
+    await git("-C", tempDir, "commit", "-m", "target changes before merge");
+    const mergeBase = await git("-C", tempDir, "rev-parse", "HEAD");
 
     const spawn = successRunner();
     const runner: SpawnFn = (cmd, opts) => cmd[0] === "git"
@@ -2562,15 +2566,19 @@ describe("retire → rehire recovery", () => {
     expect(await mergeAgent(agent, tempDir)).toMatchObject({ ok: true, stderr: "" });
     expect(await Bun.file(join(agentDir, "meta.json")).exists()).toBe(false);
     expect(await Bun.file(join(tempDir, "tracked.txt")).text()).toBe("merged work\n");
+    const mergedAgentHead = await git("-C", tempDir, "log", "-1", "--format=%H", "--grep=^agent changes$");
+    expect(mergedAgentHead).not.toBe(preRebaseHead);
+    expect(await git("-C", tempDir, "rev-parse", `${mergedAgentHead}^`)).toBe(mergeBase);
     await Bun.write(join(tempDir, "tracked.txt"), "new target change\n");
     await git("-C", tempDir, "commit", "-am", "advance target");
 
     expect(await rehireAgent(id)).toMatchObject({ ok: true, stdout: expect.stringContaining(`Rehired agent: ${id}`) });
     expect(await git("-C", worktree, "branch", "--show-current")).toBe(`agent/${id}`);
-    expect(await git("-C", worktree, "rev-parse", "HEAD")).toBe(branchHead);
+    expect(await git("-C", worktree, "rev-parse", "HEAD")).toBe(mergedAgentHead);
     expect(await Bun.file(join(worktree, "tracked.txt")).text()).toBe("merged work\n");
     expect(await Bun.file(join(tempDir, "tracked.txt")).text()).toBe("new target change\n");
     expect((await readAgentMeta(agentDir)).meta?.session_id).toBe(sessionId);
+    expect(await Bun.file(join(agentDir, "resume.sh")).text()).toContain(`--resume "${sessionId}"`);
   });
 
   test("rehire and resume restore the archived queue key after the repo name changes", async () => {

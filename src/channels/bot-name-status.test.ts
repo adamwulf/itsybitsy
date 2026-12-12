@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { applyBotNameStatus, backoffMs, nameStatusPath, stripStatusDot, BACKOFF_BASE_MS, BACKOFF_MAX_MS, type NameClient } from "./bot-name-status";
+import { applyBotNameStatus, backoffMs, nameStatusPath, stripStatusDot, BACKOFF_BASE_MS, BACKOFF_MAX_MS, type BotStatus, type NameClient } from "./bot-name-status";
 
 function fake(opts: { name?: string; failSet?: { retryAfterSec: number | null } } = {}) {
   const sets: string[] = [];
@@ -31,6 +31,32 @@ describe("bot name status", () => {
     const f = fake();
     await applyBotNameStatus("stopped", f.client, { home: home() });
     expect(f.sets).toEqual(["Winston 🔴"]);
+  });
+  test("uses the latest turn when a prompt arrives during the first name lookup", async () => {
+    const f = fake();
+    let status: BotStatus = "waiting";
+    const rename = applyBotNameStatus(() => status, f.client, { home: home() });
+    await Promise.resolve();
+    expect(f.gets()).toBe(1);
+    status = "running";
+    expect(await rename).toBe(true);
+    expect(f.sets).toEqual(["Winston 🟢"]);
+  });
+  test("caches a matching remote dot without renaming on a cold cache", async () => {
+    const h = home();
+    const f = fake({ name: "Winston 🟡" });
+    expect(await applyBotNameStatus("waiting", f.client, { home: h })).toBe(false);
+    expect(await applyBotNameStatus("waiting", f.client, { home: h })).toBe(false);
+    expect(f.gets()).toBe(1);
+    expect(f.sets).toEqual([]);
+  });
+  test("can rename when the cache is unavailable and there is no stored color to invalidate", async () => {
+    const h = home();
+    mkdirSync(nameStatusPath(h));
+    const f = fake({ name: "Winston 🟡" });
+    expect(await applyBotNameStatus("running", f.client, { home: h })).toBe(true);
+    expect(f.sets).toEqual(["Winston 🟢"]);
+    expect(readdirSync(h)).toEqual(["telegram-name-status.json"]);
   });
   test("strips an existing dot from the base name", async () => {
     expect(stripStatusDot("Winston 🟢")).toBe("Winston");

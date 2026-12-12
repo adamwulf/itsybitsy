@@ -68,7 +68,7 @@ describe("system Codex hooks", () => {
   ].join("\n");
 
   async function run(
-    event: "pre-tool-use" | "session-start" | "user-prompt-submit" | "pre-model-request",
+    event: "pre-tool-use" | "session-start" | "user-prompt-submit" | "pre-model-request" | "stop",
     data: Record<string, unknown> = {},
     parent = 201,
     cwd = home,
@@ -89,6 +89,25 @@ describe("system Codex hooks", () => {
   }
 
   const startup = () => ({ prompt: systemCodexStartupPrompt(launch.launchId) });
+
+  test.each(["codex:gpt-5.4", "lmstudio:local/model"])("%s updates the Telegram name on a real prompt and Stop", async model => {
+    await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify({ ...launch, model }));
+    await Bun.write(join(home, "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fake-token" } } }));
+    await Bun.write(join(home, "telegram-name-status.json"), JSON.stringify({ baseName: "Winston", applied: "waiting" }));
+    const names: string[] = [];
+    fetchCtx.set(async (_url, init) => {
+      names.push(JSON.parse(String(init?.body)).name);
+      return Response.json({ ok: true, result: true });
+    });
+
+    await run("session-start", { source: "startup" });
+    await run("user-prompt-submit", startup());
+    expect(names).toEqual([]);
+    await run("user-prompt-submit", { prompt: "real request" });
+    expect(names).toEqual(["Winston 🟢"]);
+    await run("stop");
+    expect(names).toEqual(["Winston 🟢", "Winston 🟡"]);
+  });
 
   test("authenticates Codex descendants of a package launcher bound to the pane", async () => {
     const wrapped = { ...launch, nativePid: 203 };

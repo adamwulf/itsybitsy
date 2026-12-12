@@ -251,16 +251,14 @@ Then send another image WITH a caption (e.g. "what is this?"). Expected:
 
 ### 4.7. Graceful shutdown
 
-While `ib watch` is running and a long-poll is in flight, quit it
-(`q` from the dashboard, or Ctrl+C).
+While `ib watch` is running and a long-poll is in flight, press Ctrl+C
+in the dashboard.
 
-Expected: process exits within ~1-2s. The AbortController cancels the
-in-flight `getUpdates` fetch, the dispatcher loop unwinds, and the TUI
-exits. `~/.itsybitsy/channels/telegram/status.json` is removed (a crash
-leaves it behind; readers discard it because its `pid` is gone).
-
-If it hangs for more than ~3s, the AbortController plumbing has a bug
-that the unit tests didn't catch. Report the symptom.
+Expected: the AbortController cancels the in-flight `getUpdates` fetch and
+the dispatcher loop unwinds in about 1–2 s. The last watcher can spend up to
+2 s more on the red bot-name update after it stops the coordinator.
+`~/.itsybitsy/channels/telegram/status.json` is removed (a crash leaves it
+behind and readers discard it when its `pid` is gone).
 
 ### 4.8. 409 Conflict (only if you have a way to trigger it)
 

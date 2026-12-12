@@ -571,24 +571,24 @@ export class TelegramClient {
 
   /** POST `getMyName`. One shot, never throws: any failure is `{ok:false}` so a
    *  cosmetic caller can back off. */
-  async getMyName(): Promise<BotNameResult> {
-    return this.botNameCall("getMyName", {});
+  async getMyName(signal?: AbortSignal): Promise<BotNameResult> {
+    return this.botNameCall("getMyName", {}, signal);
   }
 
   /** POST `setMyName`. One shot, never throws: any failure (network, flood
    *  wait, non-2xx) is `{ok:false}` with `retryAfterSec` when Telegram gave one. */
-  async setMyName(name: string): Promise<BotNameResult> {
-    return this.botNameCall("setMyName", { name });
+  async setMyName(name: string, signal?: AbortSignal): Promise<BotNameResult> {
+    return this.botNameCall("setMyName", { name }, signal);
   }
 
-  private async botNameCall(method: string, payload: Record<string, unknown>): Promise<BotNameResult> {
+  private async botNameCall(method: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<BotNameResult> {
     try {
       const resp = await fetchCtx.fn(this.urlFor(method), {
         ...OUTBOUND_FETCH_INIT,
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify(payload),
-        signal: composeAbortSignal(undefined, this.timeouts.sendMessageMs),
+        signal: signal ?? AbortSignal.timeout(this.timeouts.sendMessageMs),
       });
       const raw = await readRaw<unknown>(resp);
       if (!accepted(raw)) return { ok: false, retryAfterSec: raw.retryAfterSec };

@@ -10,7 +10,8 @@ import { accountHome, userHome } from "./home";
 import { closeSync, openSync, readFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
-import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureDisplayPane, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx } from "./tmux-poller";
+import { botNameStatusNeedsUpdate, syncBotNameStatus } from "./channels/bot-name-status";
+import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureDisplayPane, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx, tmuxCaptureCommand } from "./tmux-poller";
 import { clearSystemTurnState, overlaySystemTurnState, readSystemTurnState } from "./system-coordinator-state";
 import { computeAge, hasBackgroundTasks, isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms, processStartEpochSecondsCtx } from "./agents";
 import { STARTUP_MARKERS, claudeLoginCodePrompt, codexFolderTrustSelection, isCodexTmuxOutput, parseState, stripAnsi, stripTrailingBlanks } from "./parse-state";
@@ -921,6 +922,7 @@ export function takeCoordinatorPaneWarning(): string | null {
 }
 
 let launchGeneration = 0;
+let coordinatorBotNameUpdate: Promise<void> | null = null;
 let paneRegistration: Promise<void> = Promise.resolve();
 export function waitForCoordinatorPaneRegistration(): Promise<void> {
   return paneRegistration;
@@ -1690,11 +1692,57 @@ async function ensurePreparedSystemCoordinator(prepared?: PreparedSystemLaunch):
   // Read before the launch: the launched session's SessionStart hook deletes it.
   const bounced = existsSync(bounceMarkerPath());
   const launched = await ensureSystemCoordinatorImpl(false, prepared);
+  if (launched) publishReadyCoordinatorBotName(launched.generation);
   if (bounced && launched?.generation === launchGeneration) {
     const result = await bounceNoticeCtx.fn(BOUNCE_RESTART_NOTICE);
     if (!result.ok) logToWatchLog(`[coordinator] bounce restart notice not sent: ${result.stderr}`);
   }
   return launched;
+}
+
+function publishReadyCoordinatorBotName(generation: number): void {
+  const home = itsybitsyHome();
+  void syncBotNameStatus(() => liveCoordinatorBotName(generation, home, true), home);
+}
+
+async function coordinatorSessionPresentForBotName(): Promise<boolean> {
+  const session = await runCoordinatorCommand(systemCoordinatorSessionProbeArgs(IB_COORDINATOR_SESSION), 1_000, coordinatorSpawnCtx.runner);
+  return session.code === 0;
+}
+
+async function liveCoordinatorBotName(generation: number, home: string, ready: boolean) {
+  if (generation !== launchGeneration || !await coordinatorSessionPresentForBotName() || generation !== launchGeneration) return null;
+  const turn = readSystemTurnState(home);
+  if (turn !== null || !ready) return turn;
+  // The observed prompt may belong to a predecessor launched by another
+  // process. Confirm the current pane is idle before using the fallback.
+  const idle = await coordinatorIdleForBotName(home);
+  return generation === launchGeneration ? readSystemTurnState(home) ?? (idle ? "waiting" : null) : null;
+}
+
+function claudeIdleForBotName(output: string): boolean {
+  return isCoordinatorReadyForAutoprompt(output) && parseState(output).state !== "running";
+}
+
+async function coordinatorIdleForBotName(home: string): Promise<boolean> {
+  const codex = readSystemCodexLaunch(home);
+  if (codex) {
+    if (!readySystemCodexSession(codex, home)) return false;
+    const pane = await captureVerifiedSystemCodexPane(codex);
+    return !!pane?.acceptsInput && classifySystemCodexState(pane.output) === "running" && codexComposerReady(pane.output);
+  }
+  if (hasSystemCodexLaunchRecord(home)) return false;
+  const pane = await runCoordinatorCommand(tmuxCaptureCommand(IB_COORDINATOR_SESSION, 50), 1_000, tmuxCaptureCtx.runner);
+  return pane.code === 0 && claudeIdleForBotName(stripAnsi(pane.text));
+}
+
+function reconcileCoordinatorBotName(generation: number, ready: boolean): void {
+  if (generation !== launchGeneration || coordinatorBotNameUpdate) return;
+  const home = itsybitsyHome();
+  const desired = readSystemTurnState(home) ?? (ready ? "waiting" : null);
+  if (desired === null || !botNameStatusNeedsUpdate(desired, home)) return;
+  coordinatorBotNameUpdate = syncBotNameStatus(() => liveCoordinatorBotName(generation, home, ready), home)
+    .finally(() => { coordinatorBotNameUpdate = null; });
 }
 
 type PreparedSystemLaunch =
@@ -2113,6 +2161,7 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   }
   if (beforeLaunch !== launchGeneration) return null;
   const generation = ++launchGeneration;
+  clearSystemTurnState(home);
   coordinatorPaneWarning = null;
   paneRegistration = Promise.resolve();
   if (selection.cli !== "claude") {
@@ -2331,7 +2380,7 @@ export async function releaseSystemCoordinator(
     if (onLastRef) {
       await onLastRef();
     }
-    await stopSystemCoordinator();
+    await stopSystemCoordinator({ waitForBotName: true });
   }
 }
 
@@ -2437,10 +2486,9 @@ export async function restartSystemCoordinator(): Promise<ReadyCoordinatorLaunch
   return await finishCoordinatorRestart(stopped, prepared);
 }
 
-async function stopSystemCoordinator(): Promise<number> {
+async function stopSystemCoordinator(options: { waitForBotName?: boolean } = {}): Promise<number> {
   const generation = ++launchGeneration;
-  // Red dot while shutting down. A restart flips it back to green on the next prompt.
-  void import("./channels/bot-name-status").then((m) => m.syncBotNameStatus("stopped"));
+  const home = itsybitsyHome();
   const client = systemCoordinatorTmuxClient(IB_COORDINATOR_SESSION);
   const target = tmuxSessionTarget(IB_COORDINATOR_SESSION);
   const result = await coordinatorSpawnCtx.run([...client, "kill-session", "-t", target]);
@@ -2448,6 +2496,16 @@ async function stopSystemCoordinator(): Promise<number> {
       (await coordinatorSpawnCtx.run([...client, "has-session", "-t", target])).exitCode === 0 && generation === launchGeneration) {
     throw new Error(`Failed to stop the system coordinator: ${result.stderr}`);
   }
+  if (generation !== launchGeneration) return generation;
+  clearSystemTurnState(home);
+  const rename = syncBotNameStatus(async () => {
+    // A different watcher can start a replacement while this request is
+    // queued. Check the shared tmux session after acquiring the rename lock.
+    if (generation !== launchGeneration || await coordinatorSessionPresentForBotName()) return null;
+    return generation === launchGeneration ? "stopped" : null;
+  }, home, { shuttingDown: options.waitForBotName });
+  // The last dashboard exits as soon as releaseSystemCoordinator resolves.
+  if (options.waitForBotName) await rename;
   return generation;
 }
 
@@ -2456,7 +2514,6 @@ async function clearSystemCoordinatorSession(): Promise<number> {
   if (generation !== launchGeneration) return generation;
   rmSync(codexLaunchPath(), { force: true });
   rmSync(codexSessionPath(), { force: true });
-  clearSystemTurnState(itsybitsyHome());
   await writeClearedMarker(generation);
   return generation;
 }
@@ -2636,7 +2693,8 @@ function classifySystemCodexState(output: string | null): CoordinatorState {
  * (the same cost detectSystemCoordinatorState was tuned for) rather than adding
  * a second capture just for the prompt scan.
  */
-export async function pollSystemCoordinator(): Promise<DisplayedCoordinatorState> {
+export async function pollSystemCoordinator(updateTelegramName = false): Promise<DisplayedCoordinatorState> {
+  const generation = launchGeneration;
   const codex = readSystemCodexLaunch();
   if (codex) {
     const saved = readySystemCodexSession(codex);
@@ -2644,9 +2702,11 @@ export async function pollSystemCoordinator(): Promise<DisplayedCoordinatorState
     const pane = await captureVerifiedSystemCodexPane(codex);
     const output = pane?.output ?? null;
     const state = classifySystemCodexState(output);
-    if (pane?.acceptsInput && state === "running" && codexComposerReady(pane.output)) {
+    const ready = !!pane?.acceptsInput && codexComposerReady(pane.output);
+    if (ready && state === "running") {
       queueSystemAutoprompt(state, { sessionId: saved.sessionId, remainingPct: parseCodexContextRemaining(pane.output) });
     }
+    if (updateTelegramName && state !== "stopped") reconcileCoordinatorBotName(generation, state === "running" && ready);
     return displayedCoordinatorState(state, output);
   }
   if (hasSystemCodexLaunchRecord(itsybitsyHome())) return "stopped";
@@ -2663,7 +2723,9 @@ export async function pollSystemCoordinator(): Promise<DisplayedCoordinatorState
   await autoAcceptCoordinatorPrompt(output);
   // Autoprompts and the outbox key off the pane state, so a `waiting` display
   // never changes when they fire.
-  if (state === "running" && isCoordinatorReadyForAutoprompt(output)) queueSystemAutoprompt(state);
+  const ready = state === "running" && isCoordinatorReadyForAutoprompt(output);
+  if (ready) queueSystemAutoprompt(state);
+  if (updateTelegramName) reconcileCoordinatorBotName(generation, ready && parseState(output).state !== "running");
   return displayedCoordinatorState(state, output);
 }
 

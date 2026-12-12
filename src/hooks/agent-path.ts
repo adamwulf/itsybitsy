@@ -1408,10 +1408,9 @@ function tokenizeIbOperands(command: string): string[] | null {
   return tokenizeBashPaths(maskHeredocBodies(command), true);
 }
 
-/** Read the verb exactly as a literal shell word, excluding heredoc bodies. */
-export function literalIbVerb(command: string): string | undefined {
-  const words = tokenizeIbOperands(command.replace(/\\\r?\n/g, ""));
-  return literalWord(words?.[1] ?? "");
+/** Read literal ib arguments, leaving expansion and other shell syntax unresolved. */
+export function literalIbWords(command: string): (string | undefined)[] {
+  return tokenizeIbOperands(command.replace(/\\\r?\n/g, ""))?.map(literalWord) ?? [];
 }
 
 /** Accept only literal shell words in positions used to authorize an action. */

@@ -768,6 +768,9 @@ describe("CLI arg parsing", () => {
     const telegramAccess = await runCli(["tgallow", "12345"], { cwd, ancestry });
     expect(telegramAccess.exitCode).toBe(1);
     expect(telegramAccess.stderr).toContain("Only the user can run ib tgallow");
+    const hookAdministration = await runCli(["hooks", "uninstall"], { cwd, ancestry });
+    expect(hookAdministration.exitCode).toBe(1);
+    expect(hookAdministration.stderr).toContain("ib hooks is an internal operation");
     for (const command of [
       ["send", "agent-x", "--file", "config.json"],
       ["tgsendfile", "config.json"],

@@ -1113,17 +1113,21 @@ export async function main() {
     process.exit(1);
   }
 
-  // Hook dispatch authenticates its own launch. The CLI also checks arguments
-  // to coordinator operations after shell expansion and CLI parsing.
+  // The generated system Codex callbacks authenticate their own launch.
+  // Other coordinator commands also check policy after shell expansion.
+  let systemCodexCallback = false;
+  if (command === "hooks" && args[2] === SYSTEM_AGENT_ID) {
+    const { codexHookSubcommand, SYSTEM_CODEX_REGISTERED_EVENTS } = await import("./codex-config");
+    systemCodexCallback = SYSTEM_CODEX_REGISTERED_EVENTS.some(event => codexHookSubcommand(event) === args[1]);
+  }
   let systemCodexPolicy: typeof import("./hooks/system-codex") | undefined;
-  if (command && command !== "hooks" && resolveAgentFromCwd(process.cwd())?.agentId === SYSTEM_AGENT_ID) {
+  if (command && !systemCodexCallback && resolveAgentFromCwd(process.cwd())?.agentId === SYSTEM_AGENT_ID) {
     const { hasSystemCodexLaunchRecord } = await import("./coordinator");
     if (hasSystemCodexLaunchRecord()) {
       const { localCliCaller } = await import("./peers/send-caller");
       if (await localCliCaller.isSystem()) {
         systemCodexPolicy = await import("./hooks/system-codex");
-        const reason = systemCodexPolicy.systemCodexProtectedOperationDenial(command);
-        if (reason) throw new Error(reason);
+        await systemCodexPolicy.assertSystemCodexCommand(command, args);
       }
     }
   }

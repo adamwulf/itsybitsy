@@ -78,14 +78,26 @@ describe("pullRepo", () => {
       const cwd = join(cli.home, ".itsybitsy");
       await Bun.write(join(cwd, "coordinator-codex-launch.json"), "{}");
       await cli.writeRegistry({ version: 1, repos: [{ name: "app", path: local }] });
+      await Bun.write(join(cwd, "agent-types", "_all.md"), "---\nname: _all\nspawnable: false\n---\n");
+      const typeFile = join(cwd, "agent-types", "system-coordinator.md");
+      await Bun.write(typeFile,
+        '---\nname: system-coordinator\nspawnable: false\npermissions:\n  deny: ["Bash(ib pull app:*)"]\n---\n');
       const upstream = await commitFile(other, "a.txt", "two\n", "second");
       await git(other, "push", "-q", "origin", "main");
 
-      const result = await cli.run(["pull", "app"], {
+      const options = {
         cwd,
-        ancestry: { pid: 300, parents: [[300, 200], [200, 1]], systemPanePid: 200, identityCurrent: true },
+        ancestry: { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true },
         allowedProcesses: [["git", "-C", local]],
-      });
+      };
+      const denied = await cli.run(["pull", "app"], options);
+      expect(denied.exitCode).toBe(1);
+      expect(denied.stderr).toContain("Tool denied by system coordinator permissions");
+      expect(await git(local, "rev-parse", "main")).not.toBe(upstream);
+
+      await Bun.write(typeFile,
+        '---\nname: system-coordinator\nspawnable: false\npermissions:\n  allow: ["Bash(ib:*)"]\n---\n');
+      const result = await cli.run(["pull", "app"], options);
 
       expect(result.stderr).toBe("");
       expect(result.exitCode).toBe(0);

@@ -7302,7 +7302,7 @@ describe("mergeAgent (native)", () => {
       await Bun.write(promptPath, "fixture prompt");
       const copy = fsPromises.cp;
       const archiveCopy = spyOn(fsPromises, "cp").mockImplementation(async (source, destination, options) => {
-        if (source === promptPath && basename(dirname(String(destination))).startsWith("archive-")) {
+        if (source === promptPath && basename(dirname(String(destination))).startsWith(".archive-")) {
           throw new Error("archive unavailable");
         }
         return copy(source, destination, options);

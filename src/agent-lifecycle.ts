@@ -649,7 +649,7 @@ export async function archiveAgent(
   await mkdir(archiveDir, { recursive: true });
   // Keep incomplete archives out of discovery and retain the source files
   // until the archive has been published.
-  const stagingFolder = await mkdtemp(join(preparedRetirement.payloadDir, "archive-"));
+  const stagingFolder = await mkdtemp(join(runtimeNames.runtimeDir(repoPath), ".archive-"));
   try {
     return await writeAgentArchive(repoPath, agentId, agentDir, stagingFolder, archivePath, options);
   } finally {

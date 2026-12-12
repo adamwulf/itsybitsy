@@ -462,13 +462,14 @@ describe("ensureSystemCoordinator", () => {
     expect(result).toBe("ib-coordinator");
   });
 
-  test("publishes yellow after readiness and waits for red on last-watcher shutdown", async () => {
+  test.each(["launch poll", "watcher poll"])("publishes yellow after the %s finds readiness and waits for red on shutdown", async (readyBy) => {
     const configDir = join(typesHome, ".itsybitsy");
     await mkdir(configDir, { recursive: true });
     await Bun.write(join(configDir, "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fake-token" } } }));
     await Bun.write(join(tmpDir, "telegram-name-status.json"), JSON.stringify({ applied: "stopped", baseName: "Winston" }));
     writeSystemTurnState("running", tmpDir);
     const names: string[] = [];
+    let redAborted = false;
     const redRequest = Promise.withResolvers<void>();
     const redResponse = Promise.withResolvers<void>();
     telegramFetchCtx.set(async (_url, init) => {
@@ -476,15 +477,32 @@ describe("ensureSystemCoordinator", () => {
       names.push(name);
       if (name === "Winston 🔴") {
         redRequest.resolve();
-        await redResponse.promise;
+        if (readyBy === "watcher poll") {
+          await new Promise<void>((_resolve, reject) => {
+            const signal = init?.signal;
+            signal?.addEventListener("abort", () => {
+              redAborted = true;
+              reject(signal.reason);
+            }, { once: true });
+          });
+        } else {
+          await redResponse.promise;
+        }
       }
       return Response.json({ ok: true, result: true });
     });
     coordinatorSpawnCtx.set(createCommandRouter({ "has-session": { exitCode: 1 }, "new-session": { stdout: "%4" } }));
+    if (readyBy === "watcher poll") tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: "starting Claude" } }));
 
     try {
       await acquireSystemCoordinator();
       await ensureSystemCoordinator();
+      if (readyBy === "watcher poll") {
+        expect(names).toEqual([]);
+        const pane = await Bun.file("src/fixtures/claude-idle-shortcuts.txt").text();
+        tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: pane } }));
+        await pollSystemCoordinator();
+      }
       await waitFor(() => names.includes("Winston 🟡"), { message: "ready coordinator to publish yellow" });
       let released = false;
       const release = releaseSystemCoordinator().then(() => { released = true; });
@@ -494,8 +512,35 @@ describe("ensureSystemCoordinator", () => {
         expect(released).toBe(false);
       } finally {
         redResponse.resolve();
+        await waitFor(() => released, { message: "coordinator release to finish after the red attempt" });
         await release;
       }
+      expect(redAborted).toBe(readyBy === "watcher poll");
+    } finally {
+      telegramFetchCtx.reset();
+    }
+  });
+
+  test("skips red when a replacement coordinator is already present", async () => {
+    const configDir = join(typesHome, ".itsybitsy");
+    await mkdir(configDir, { recursive: true });
+    await Bun.write(join(configDir, "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fake-token" } } }));
+    const nameCache = Bun.file(join(tmpDir, "telegram-name-status.json"));
+    await Bun.write(nameCache, JSON.stringify({ applied: "waiting", baseName: "Winston" }));
+    const commands: string[] = [];
+    coordinatorSpawnCtx.set(cmd => {
+      commands.push(cmd.join(" "));
+      return { stdout: emptyStream(), stderr: emptyStream(), exited: Promise.resolve(0) };
+    });
+    let renameCalls = 0;
+    telegramFetchCtx.set(async () => {
+      renameCalls++;
+      return Response.json({ ok: true, result: true });
+    });
+    try {
+      await releaseSystemCoordinator();
+      expect(commands.map(cmd => cmd.split(" ")[1])).toEqual(["kill-session", "has-session"]);
+      expect(renameCalls).toBe(0);
     } finally {
       telegramFetchCtx.reset();
     }

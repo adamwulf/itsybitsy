@@ -16,6 +16,7 @@ import { closeSync, openSync, readFileSync, renameSync, writeFileSync } from "fs
 import { join } from "path";
 import { flock, LOCK_EX, LOCK_NB } from "../file-lock";
 import { systemCoordinatorHome } from "../hooks/shared";
+import { readSystemTurnState, type SystemTurnState } from "../system-coordinator-state";
 
 export type BotStatus = "running" | "waiting" | "stopped";
 
@@ -112,34 +113,34 @@ export async function applyBotNameStatus(
 }
 
 /**
- * Hooks and the coordinator launcher run in different processes. Serialize
- * the rename and its cache write on the coordinator directory so a later
- * update always sees the result of the one already in flight.
+ * Hooks and the launcher run in different processes. Serialize the rename
+ * and cache write on a lock dedicated to Telegram names. Check that the
+ * requested state is still current after waiting for the lock.
  */
 export async function syncBotNameStatus(
-  status: BotStatus | (() => BotStatus | null),
+  status: SystemTurnState | (() => BotStatus | null | Promise<BotStatus | null>),
   home = systemCoordinatorHome(),
+  options: { shuttingDown?: boolean } = {},
 ): Promise<void> {
   try {
-    const fd = openSync(home, "r");
+    const { readConfig } = await import("../config");
+    const cfg = await readConfig();
+    const token = cfg["channels.telegram.bot_token"]?.value;
+    if (typeof token !== "string" || token === "") return;
+    const { TelegramClient } = await import("./telegram-client");
+    const fd = openSync(join(home, ".telegram-name-status.lock"), "a", 0o600);
     try {
-      // A first update can need both getMyName and setMyName. Bound the time
-      // a hook spends waiting for that update as well as its own API calls.
-      const deadline = performance.now() + 2 * NAME_REQUEST_TIMEOUT_MS;
+      // A first rename needs two requests. Let the last watcher wait through
+      // both and a liveness check, with its own request time budget afterward.
+      const lockWaitMs = options.shuttingDown ? 5_500 : 3_000;
+      const deadline = performance.now() + lockWaitMs;
       while (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
         if (performance.now() >= deadline) return;
         await Bun.sleep(25);
       }
-      const current = typeof status === "function" ? status() : status;
+      const current = typeof status === "function" ? await status()
+        : readSystemTurnState(home) === status ? status : null;
       if (current === null) return;
-      const file = read(home);
-      if (file.applied === current) return;
-      if (typeof file.backoffUntil === "number" && file.backoffUntil > Date.now()) return;
-      const { readConfig } = await import("../config");
-      const cfg = await readConfig();
-      const token = cfg["channels.telegram.bot_token"]?.value;
-      if (typeof token !== "string" || token === "") return;
-      const { TelegramClient } = await import("./telegram-client");
       await applyBotNameStatus(current, new TelegramClient({
         token,
         timeouts: { sendMessageMs: NAME_REQUEST_TIMEOUT_MS },

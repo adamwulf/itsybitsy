@@ -921,6 +921,7 @@ export function takeCoordinatorPaneWarning(): string | null {
 }
 
 let launchGeneration = 0;
+let pendingClaudeBotNameGeneration: number | null = null;
 let paneRegistration: Promise<void> = Promise.resolve();
 export function waitForCoordinatorPaneRegistration(): Promise<void> {
   return paneRegistration;
@@ -1690,17 +1691,19 @@ async function ensurePreparedSystemCoordinator(prepared?: PreparedSystemLaunch):
   // Read before the launch: the launched session's SessionStart hook deletes it.
   const bounced = existsSync(bounceMarkerPath());
   const launched = await ensureSystemCoordinatorImpl(false, prepared);
-  if (launched) {
-    const home = itsybitsyHome();
-    void import("./channels/bot-name-status").then(({ syncBotNameStatus }) =>
-      syncBotNameStatus(() => launched.generation === launchGeneration
-        ? readSystemTurnState(home) ?? "waiting" : null, home));
-  }
+  if (launched) publishReadyCoordinatorBotName(launched.generation);
   if (bounced && launched?.generation === launchGeneration) {
     const result = await bounceNoticeCtx.fn(BOUNCE_RESTART_NOTICE);
     if (!result.ok) logToWatchLog(`[coordinator] bounce restart notice not sent: ${result.stderr}`);
   }
   return launched;
+}
+
+function publishReadyCoordinatorBotName(generation: number): void {
+  const home = itsybitsyHome();
+  void import("./channels/bot-name-status").then(({ syncBotNameStatus }) =>
+    syncBotNameStatus(() => generation === launchGeneration
+      ? readSystemTurnState(home) ?? "waiting" : null, home));
 }
 
 type PreparedSystemLaunch =
@@ -2119,6 +2122,7 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   }
   if (beforeLaunch !== launchGeneration) return null;
   const generation = ++launchGeneration;
+  pendingClaudeBotNameGeneration = null;
   clearSystemTurnState(home);
   coordinatorPaneWarning = null;
   paneRegistration = Promise.resolve();
@@ -2219,6 +2223,7 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
     if (generation !== launchGeneration) return null;
     if (foreground.code === 0 && foreground.text.trim() && foreground.text.trim() !== "bash") {
       lastSpawnMode = "resumed";
+      pendingClaudeBotNameGeneration = generation;
       logToWatchLog(`[coordinator] Claude is still running after the resume readiness timeout (${readyMs}ms)`);
       return null;
     }
@@ -2243,6 +2248,7 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
     startCoordinatorPaneRegistration(paneId, generation, provider && { ...provider, model: `claude:${model}` });
     logToWatchLog(`[coordinator] ready mode=${lastSpawnMode} after ${readyMs}ms`);
   } else {
+    pendingClaudeBotNameGeneration = generation;
     coordinatorPaneWarning = "remote capture disabled: coordinator did not become ready";
     logToWatchLog(`[coordinator] readiness timed out mode=fresh after ${readyMs}ms — ${coordinatorPaneWarning}`);
     return null;
@@ -2338,7 +2344,7 @@ export async function releaseSystemCoordinator(
     if (onLastRef) {
       await onLastRef();
     }
-    await stopSystemCoordinator();
+    await stopSystemCoordinator({ waitForBotName: true });
   }
 }
 
@@ -2444,7 +2450,7 @@ export async function restartSystemCoordinator(): Promise<ReadyCoordinatorLaunch
   return await finishCoordinatorRestart(stopped, prepared);
 }
 
-async function stopSystemCoordinator(): Promise<number> {
+async function stopSystemCoordinator(options: { waitForBotName?: boolean } = {}): Promise<number> {
   const generation = ++launchGeneration;
   const home = itsybitsyHome();
   const client = systemCoordinatorTmuxClient(IB_COORDINATOR_SESSION);
@@ -2454,10 +2460,20 @@ async function stopSystemCoordinator(): Promise<number> {
       (await coordinatorSpawnCtx.run([...client, "has-session", "-t", target])).exitCode === 0 && generation === launchGeneration) {
     throw new Error(`Failed to stop the system coordinator: ${result.stderr}`);
   }
+  if (generation !== launchGeneration) return generation;
+  clearSystemTurnState(home);
+  const rename = import("./channels/bot-name-status").then(({ syncBotNameStatus }) =>
+    syncBotNameStatus(async () => {
+      if (generation !== launchGeneration) return null;
+      // A different watcher can start a replacement while this request is
+      // queued. Check the shared tmux session after acquiring the rename lock.
+      const session = await runCoordinatorCommand([
+        ...systemCoordinatorTmuxClient(IB_COORDINATOR_SESSION), "has-session", "-t", target,
+      ], 1_000, coordinatorSpawnCtx.runner);
+      return generation === launchGeneration && session.code !== 0 ? "stopped" : null;
+    }, home, { shuttingDown: options.waitForBotName }));
   // The last dashboard exits as soon as releaseSystemCoordinator resolves.
-  // Give the red rename a bounded attempt before letting it exit.
-  const { syncBotNameStatus } = await import("./channels/bot-name-status");
-  await syncBotNameStatus(() => generation === launchGeneration ? "stopped" : null, home);
+  if (options.waitForBotName) await rename;
   return generation;
 }
 
@@ -2466,7 +2482,6 @@ async function clearSystemCoordinatorSession(): Promise<number> {
   if (generation !== launchGeneration) return generation;
   rmSync(codexLaunchPath(), { force: true });
   rmSync(codexSessionPath(), { force: true });
-  clearSystemTurnState(itsybitsyHome());
   await writeClearedMarker(generation);
   return generation;
 }
@@ -2660,6 +2675,7 @@ export async function pollSystemCoordinator(): Promise<DisplayedCoordinatorState
     return displayedCoordinatorState(state, output);
   }
   if (hasSystemCodexLaunchRecord(itsybitsyHome())) return "stopped";
+  const generation = launchGeneration;
   const output = await captureTmuxOutput(IB_COORDINATOR_SESSION, 50);
   const state = classifyCoordinatorState(output);
   if (output === null) {
@@ -2673,7 +2689,13 @@ export async function pollSystemCoordinator(): Promise<DisplayedCoordinatorState
   await autoAcceptCoordinatorPrompt(output);
   // Autoprompts and the outbox key off the pane state, so a `waiting` display
   // never changes when they fire.
-  if (state === "running" && isCoordinatorReadyForAutoprompt(output)) queueSystemAutoprompt(state);
+  if (state === "running" && isCoordinatorReadyForAutoprompt(output)) {
+    if (pendingClaudeBotNameGeneration === generation && generation === launchGeneration) {
+      pendingClaudeBotNameGeneration = null;
+      publishReadyCoordinatorBotName(generation);
+    }
+    queueSystemAutoprompt(state);
+  }
   return displayedCoordinatorState(state, output);
 }
 

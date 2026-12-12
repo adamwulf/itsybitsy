@@ -7,6 +7,7 @@ import { nestByManager, treeConnectors } from "./tui/agent-forest";
 import { displayState } from "./tui/agent-tree";
 import { getStateColors } from "./tui/color-scheme";
 import { BOLD, DIM, RESET } from "./tui/colors";
+import { elideLeft } from "./tui/dialog-handler";
 import { truncatePeerField } from "./tui/peer-repos";
 import { fullyQualifiedAgentId } from "./tui/row-keys";
 
@@ -85,7 +86,9 @@ export function formatPeerAgentGroups(groups: PeerAgentGroup[], treeWidth?: numb
       const shownState = truncatePeerField(state, Math.min(16, Math.floor(treeWidth / 3)));
       const stateColumn = shownState ? `  ${color}${shownState}${RESET}` : "";
       const labelWidth = treeWidth - visibleWidth(stateColumn);
-      const shownLabel = visibleWidth(label) <= labelWidth ? label : truncatePeerField(addressLabel, labelWidth);
+      const connectedAddress = prefix + address;
+      const shownLabel = [label, addressLabel, connectedAddress, address].find(text => visibleWidth(text) <= labelWidth)
+        ?? elideLeft(address, labelWidth);
       const detailWidth = labelWidth - visibleWidth(shownLabel) - 2;
       const summary = agent.summary ?? "";
       const summaryFits = visibleWidth(tail) + 2 + visibleWidth(summary) <= detailWidth;
@@ -95,7 +98,9 @@ export function formatPeerAgentGroups(groups: PeerAgentGroup[], treeWidth?: numb
       if (!summary || summaryFits) return line;
 
       // Continue the connector on the summary line when more siblings follow.
-      const indent = prefix.replace(/├── $/, "│   ").replace(/└── $/, "    ") + "  ";
+      const continuation = visibleWidth(connectedAddress) <= labelWidth
+        ? prefix.replace(/├── $/, "│   ").replace(/└── $/, "    ") : "";
+      const indent = continuation + "  ";
       const summaryIndent = visibleWidth(indent) < treeWidth ? indent : "";
       return [line, `${summaryIndent}${DIM}${truncatePeerField(summary, treeWidth - visibleWidth(summaryIndent))}${RESET}`];
     });

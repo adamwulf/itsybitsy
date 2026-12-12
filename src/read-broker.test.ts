@@ -47,8 +47,9 @@ describe("typed watchdog views", () => {
     const generation = crypto.randomUUID();
     const peerDir = join(cli.home, ".itsybitsy", "peer");
     await Bun.write(join(peerDir, "endpoint.lock"), `${process.pid}\n${generation}`);
-    const agent = { repo: "app", repoName: "Remote App", id: "child", nickname: "Helper", state: "waiting",
+    const agent = { repo: "app", repoName: "Remote App", id: "agent-d1a2b3c4", nickname: "Helper", state: "waiting",
       model: "sonnet", summary: "Review the patch", createdEpoch: 1_700_000_001 };
+    const address = "laptop-b/app/agent-d1a2b3c4";
     const coordinator = { ...agent, id: "lead", nickname: null, agentType: "repo-coordinator", createdEpoch: 1_700_000_000 };
     await Bun.write(join(peerDir, "remote-agents.json"), JSON.stringify({ generation, peers: [
       { name: "Laptop B", connected: true, agents: [{ ...agent, manager: "lead" }, coordinator] },
@@ -59,40 +60,42 @@ describe("typed watchdog views", () => {
     expect(list.exitCode).toBe(0);
     expect(JSON.parse(list.stdout).slice(-2)).toMatchObject([
       { address: "laptop-b/app/lead", agentType: "repo-coordinator" },
-      { id: "child", address: "laptop-b/app/child", peer: "laptop-b", repo: "Remote App",
+      { id: agent.id, address, peer: "laptop-b", repo: "Remote App",
         nickname: "Helper", manager: "lead", summary: "Review the patch", orphaned: false },
     ]);
     for (const command of ["list", "tree"]) {
       const direct = await cli.run([command]);
       expect(direct.exitCode).toBe(0);
-      expect(direct.stdout).toContain("laptop-b/app/child (Helper)");
+      expect(direct.stdout).toContain(`${address} (Helper)`);
       expect(direct.stdout).not.toContain("offline/app");
       if (command === "tree") {
         expect(direct.stdout).toContain("Review the patch");
         expect(direct.stdout).not.toContain("laptop-b/app/lead");
       } else {
-        expect(direct.stdout.indexOf("laptop-b/app/lead")).toBeLessThan(direct.stdout.indexOf("laptop-b/app/child"));
+        expect(direct.stdout.indexOf("laptop-b/app/lead")).toBeLessThan(direct.stdout.indexOf(address));
       }
     }
 
     const id = "0".repeat(32);
-    const width = 36;
-    const narrow = await handleReadRequest({ ...caller, id, agentId: caller.id, text: JSON.stringify({
-      id, v: 1, op: "tree", verbose: false, width,
-    }) }, "tree", deps);
-    expect(narrow.exitCode).toBe(0);
-    const lines = narrow.stdout.split("\n");
-    const row = lines.findIndex(line => line.includes("laptop-b/app/child"));
-    expect(lines[row]).toContain("waiting");
-    expect(lines[row + 1]).toContain("Review the patch");
-    expect(lines.slice(row, row + 2).map(visibleWidth).every(columns => columns <= width)).toBe(true);
+    for (const [width, expectedLabel] of [[36, address], [29, "…/app/agent-d1a2b3c4"]] as const) {
+      const narrow = await handleReadRequest({ ...caller, id, agentId: caller.id, text: JSON.stringify({
+        id, v: 1, op: "tree", verbose: false, width,
+      }) }, "tree", deps);
+      expect(narrow.exitCode).toBe(0);
+      const lines = narrow.stdout.split("\n");
+      const row = lines.findIndex(line => line.includes(expectedLabel));
+      expect(row).toBeGreaterThanOrEqual(0);
+      expect(lines[row]).toContain("waiting");
+      expect(lines[row + 1]).toContain("Review the patch");
+      expect(lines.slice(row, row + 2).map(visibleWidth).every(columns => columns <= width)).toBe(true);
+    }
 
     const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
     await withFixtureWatchdog(caller, deps, async () => {
       for (const command of ["list", "agents"]) {
         const withPeers = await cli.run([command], options);
         expect(withPeers.exitCode).toBe(0);
-        expect(withPeers.stdout).toContain("laptop-b/app/child");
+        expect(withPeers.stdout).toContain(address);
         const localOnly = await cli.run([command, "--no-peers"], options);
         expect(localOnly.exitCode).toBe(0);
         expect(localOnly.stdout).toContain("caller");

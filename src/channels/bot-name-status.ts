@@ -12,8 +12,9 @@
  * State lives in `~/.itsybitsy/telegram-name-status.json`.
  */
 
-import { readFileSync, renameSync, writeFileSync } from "fs";
+import { closeSync, openSync, readFileSync, renameSync, writeFileSync } from "fs";
 import { join } from "path";
+import { flock, LOCK_EX, LOCK_NB } from "../file-lock";
 import { systemCoordinatorHome } from "../hooks/shared";
 
 export type BotStatus = "running" | "waiting" | "stopped";
@@ -26,6 +27,7 @@ export const BOT_STATUS_DOTS: Readonly<Record<BotStatus, string>> = {
 
 export const BACKOFF_BASE_MS = 60_000;
 export const BACKOFF_MAX_MS = 6 * 60 * 60_000;
+const NAME_REQUEST_TIMEOUT_MS = 2_000;
 const DOT_SUFFIX = /\s*[🟢🟡🔴]\s*$/u;
 
 interface NameStatusFile {
@@ -110,22 +112,41 @@ export async function applyBotNameStatus(
 }
 
 /**
- * Hook entry point: loads the bot token from config and applies the status.
- * Never throws. No token, no rename.
+ * Hooks and the coordinator launcher run in different processes. Serialize
+ * the rename and its cache write on the coordinator directory so a later
+ * update always sees the result of the one already in flight.
  */
-export async function syncBotNameStatus(status: BotStatus, home = systemCoordinatorHome()): Promise<void> {
+export async function syncBotNameStatus(
+  status: BotStatus | (() => BotStatus | null),
+  home = systemCoordinatorHome(),
+): Promise<void> {
   try {
-    // Skip config and network entirely when the name already shows this state.
-    const file = read(home);
-    if (file.applied === status) return;
-    if (typeof file.backoffUntil === "number" && file.backoffUntil > Date.now()) return;
-    const { readConfig } = await import("../config");
-    const cfg = await readConfig();
-    const entry = cfg["channels.telegram.bot_token"];
-    const token = typeof entry?.value === "string" ? entry.value : "";
-    if (token === "") return;
-    const { TelegramClient } = await import("./telegram-client");
-    await applyBotNameStatus(status, new TelegramClient({ token }), { home });
+    const fd = openSync(home, "r");
+    try {
+      // A first update can need both getMyName and setMyName. Bound the time
+      // a hook spends waiting for that update as well as its own API calls.
+      const deadline = performance.now() + 2 * NAME_REQUEST_TIMEOUT_MS;
+      while (flock(fd, LOCK_EX | LOCK_NB) !== 0) {
+        if (performance.now() >= deadline) return;
+        await Bun.sleep(25);
+      }
+      const current = typeof status === "function" ? status() : status;
+      if (current === null) return;
+      const file = read(home);
+      if (file.applied === current) return;
+      if (typeof file.backoffUntil === "number" && file.backoffUntil > Date.now()) return;
+      const { readConfig } = await import("../config");
+      const cfg = await readConfig();
+      const token = cfg["channels.telegram.bot_token"]?.value;
+      if (typeof token !== "string" || token === "") return;
+      const { TelegramClient } = await import("./telegram-client");
+      await applyBotNameStatus(current, new TelegramClient({
+        token,
+        timeouts: { sendMessageMs: NAME_REQUEST_TIMEOUT_MS },
+      }), { home });
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     // Cosmetic — never surface failures.
   }

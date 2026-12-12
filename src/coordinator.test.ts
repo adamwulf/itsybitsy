@@ -73,6 +73,8 @@ import { spawnCtx as tmuxSpawnCtx } from "./tmux-poller";
 import { setWatchLogPath, resetWatchLogPath } from "./watch-log";
 import { STARTUP_MARKERS } from "./parse-state";
 import { setUserHome, resetUserHome } from "./home";
+import { fetchCtx as telegramFetchCtx } from "./channels/telegram-client";
+import { writeSystemTurnState } from "./system-coordinator-state";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
 import { autopromptConfigResolverCtx, recordClaudeContextRemaining } from "./autoprompt-core";
 import { waitFor } from "./test-utils";
@@ -458,6 +460,45 @@ describe("ensureSystemCoordinator", () => {
 
     const result = await ensureSystemCoordinator();
     expect(result).toBe("ib-coordinator");
+  });
+
+  test("publishes yellow after readiness and waits for red on last-watcher shutdown", async () => {
+    const configDir = join(typesHome, ".itsybitsy");
+    await mkdir(configDir, { recursive: true });
+    await Bun.write(join(configDir, "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fake-token" } } }));
+    await Bun.write(join(tmpDir, "telegram-name-status.json"), JSON.stringify({ applied: "stopped", baseName: "Winston" }));
+    writeSystemTurnState("running", tmpDir);
+    const names: string[] = [];
+    const redRequest = Promise.withResolvers<void>();
+    const redResponse = Promise.withResolvers<void>();
+    telegramFetchCtx.set(async (_url, init) => {
+      const { name } = JSON.parse(String(init?.body));
+      names.push(name);
+      if (name === "Winston 🔴") {
+        redRequest.resolve();
+        await redResponse.promise;
+      }
+      return Response.json({ ok: true, result: true });
+    });
+    coordinatorSpawnCtx.set(createCommandRouter({ "has-session": { exitCode: 1 }, "new-session": { stdout: "%4" } }));
+
+    try {
+      await acquireSystemCoordinator();
+      await ensureSystemCoordinator();
+      await waitFor(() => names.includes("Winston 🟡"), { message: "ready coordinator to publish yellow" });
+      let released = false;
+      const release = releaseSystemCoordinator().then(() => { released = true; });
+      try {
+        await Promise.race([redRequest.promise, release]);
+        expect(names).toEqual(["Winston 🟡", "Winston 🔴"]);
+        expect(released).toBe(false);
+      } finally {
+        redResponse.resolve();
+        await release;
+      }
+    } finally {
+      telegramFetchCtx.reset();
+    }
   });
 
   test("keeps legacy Claude OAuth entry available without a startup banner", async () => {

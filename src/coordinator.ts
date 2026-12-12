@@ -1690,6 +1690,12 @@ async function ensurePreparedSystemCoordinator(prepared?: PreparedSystemLaunch):
   // Read before the launch: the launched session's SessionStart hook deletes it.
   const bounced = existsSync(bounceMarkerPath());
   const launched = await ensureSystemCoordinatorImpl(false, prepared);
+  if (launched) {
+    const home = itsybitsyHome();
+    void import("./channels/bot-name-status").then(({ syncBotNameStatus }) =>
+      syncBotNameStatus(() => launched.generation === launchGeneration
+        ? readSystemTurnState(home) ?? "waiting" : null, home));
+  }
   if (bounced && launched?.generation === launchGeneration) {
     const result = await bounceNoticeCtx.fn(BOUNCE_RESTART_NOTICE);
     if (!result.ok) logToWatchLog(`[coordinator] bounce restart notice not sent: ${result.stderr}`);
@@ -2113,6 +2119,7 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   }
   if (beforeLaunch !== launchGeneration) return null;
   const generation = ++launchGeneration;
+  clearSystemTurnState(home);
   coordinatorPaneWarning = null;
   paneRegistration = Promise.resolve();
   if (selection.cli !== "claude") {
@@ -2439,8 +2446,7 @@ export async function restartSystemCoordinator(): Promise<ReadyCoordinatorLaunch
 
 async function stopSystemCoordinator(): Promise<number> {
   const generation = ++launchGeneration;
-  // Red dot while shutting down. A restart flips it back to green on the next prompt.
-  void import("./channels/bot-name-status").then((m) => m.syncBotNameStatus("stopped"));
+  const home = itsybitsyHome();
   const client = systemCoordinatorTmuxClient(IB_COORDINATOR_SESSION);
   const target = tmuxSessionTarget(IB_COORDINATOR_SESSION);
   const result = await coordinatorSpawnCtx.run([...client, "kill-session", "-t", target]);
@@ -2448,6 +2454,10 @@ async function stopSystemCoordinator(): Promise<number> {
       (await coordinatorSpawnCtx.run([...client, "has-session", "-t", target])).exitCode === 0 && generation === launchGeneration) {
     throw new Error(`Failed to stop the system coordinator: ${result.stderr}`);
   }
+  // The last dashboard exits as soon as releaseSystemCoordinator resolves.
+  // Give the red rename a bounded attempt before letting it exit.
+  const { syncBotNameStatus } = await import("./channels/bot-name-status");
+  await syncBotNameStatus(() => generation === launchGeneration ? "stopped" : null, home);
   return generation;
 }
 

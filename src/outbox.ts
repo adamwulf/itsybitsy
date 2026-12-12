@@ -305,7 +305,9 @@ function parseQueue(content: string) {
           (typeof obj.systemCommandTarget === "string" && /^(?:claude|codex):[a-f0-9]{64}$/.test(obj.systemCommandTarget)))
       ) {
         const wakeup = obj.codexShellWakeup;
-        if (wakeup !== undefined && (!wakeup || typeof wakeup.sessionId !== "string" ||
+        if (wakeup !== undefined && (!wakeup || obj.fromAgent !== "@watchdog" || obj.raw || obj.peerSender !== undefined ||
+          obj.autoprompt !== undefined || obj.watchdogNotice !== undefined || obj.systemCommandTarget !== undefined ||
+          typeof wakeup.sessionId !== "string" ||
           !isValidSessionId(wakeup.sessionId) || typeof wakeup.turnId !== "string" ||
           !isValidSessionId(wakeup.turnId) || !Number.isSafeInteger(wakeup.waitingSince))) continue;
         out.push({

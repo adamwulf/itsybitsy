@@ -140,8 +140,10 @@ export async function withLiveCodexRollout<T>(
 ): Promise<T | undefined> {
   const id = transcript?.sessionId;
   const path = transcript?.path;
-  if (!isSessionId(id) || !path?.endsWith(".jsonl") || !reportedCodexHome(path, id) ||
-    basename(dirname(path)) === "archived_sessions") return;
+  if (!isSessionId(id) || !path?.endsWith(".jsonl") || basename(dirname(path)) === "archived_sessions") return;
+  const reportedHome = reportedCodexHome(path, id);
+  const codexHome = canonicalizeSandboxPath(resolve(process.env.CODEX_HOME || join(userHome(), ".codex")));
+  if (!reportedHome || canonicalizeSandboxPath(reportedHome) !== codexHome) return;
   return withPinnedDirectory(dirname(path), false, parent =>
     withPinnedRegularFile(join(parent, basename(path)), (file, info) =>
       use(file, info, () => verifyCodexWorkspace(file, Number(info.size), path, id, canonicalizeSandboxPath(checkout)))));

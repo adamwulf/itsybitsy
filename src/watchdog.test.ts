@@ -3858,8 +3858,9 @@ describe("runPerAgentWatchdog", () => {
     const agentDir = join(repo, ".itsybitsy", "agents", target.id);
     const checkout = join(agentDir, "repo");
     const sessionId = "01a25d0f-2ff7-7200-800e-3731073b8edb";
+    const earlierTurnId = "01a268d5-c913-76f3-9cdd-f9bea7b5babb";
     const turnId = "01a268d5-c913-76f3-9cdd-f9bea7b5bacc";
-    const transcript = join(outboxHome, "sessions", "2026", "12", "09", `rollout-2026-12-09T17-06-46-${sessionId}.jsonl`);
+    const transcript = join(outboxHome, ".codex", "sessions", "2026", "12", "09", `rollout-2026-12-09T17-06-46-${sessionId}.jsonl`);
     currentTime = Date.now();
     Object.assign(target.meta, {
       model: "codex:gpt-6.2-sol",
@@ -3873,13 +3874,16 @@ describe("runPerAgentWatchdog", () => {
     const record = (type: string, payload: object, offsetMs = 0) =>
       JSON.stringify({ timestamp: new Date(currentTime + offsetMs).toISOString(), type, payload }) + "\n";
     const commandExit = (processId: string, code: number, commandStatus: string, offsetMs: number) => record("event_msg", {
-      type: "item_completed", turn_id: turnId,
+      type: "item_completed", turn_id: earlierTurnId,
       item: { type: "CommandExecution", source: "unified_exec_startup",
         status: commandStatus, process_id: processId, exit_code: code },
     }, offsetMs);
     const waitingRollout = record("session_meta", { id: sessionId, cwd: checkout }) +
+      record("event_msg", { type: "task_complete", turn_id: earlierTurnId, last_agent_message: "WAITING" }, -15_000) +
+      record("event_msg", { type: "task_started", turn_id: turnId }, -5_000) +
       commandExit("66699", 0, "completed", -100) +
       record("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: "Tests are running.\n\nWAITING" });
+    const firstExitRollout = waitingRollout + commandExit("97885", exitCode, status, 3500);
     await Bun.write(transcript, waitingRollout);
 
     const readyPane = "  I HAVE COMPLETED THE GOAL\n\n› Run the next build\n\n  Tests are running.\n  WAITING\n\n" +
@@ -3897,9 +3901,12 @@ describe("runPerAgentWatchdog", () => {
         return makeSpawnResult(0, "[-dpr] [-b buffer-name] [-t target-pane]");
       }
       if (cmd.includes("if-shell")) {
+        expect(cmd.at(-2)).toContain("#{==:#{pane_id},%17}");
+        expect(cmd.at(-2)).toContain("#{==:#{pane_pid},777}");
         submitted.push(cmd.at(-1)!);
         return makeSpawnResult(0, "ib-input-sent");
       }
+      if (cmd.includes("#{pane_id} #{pane_pid}")) return makeSpawnResult(0, `%17 777\n${composer}`);
       return makeSpawnResult();
     });
     tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, composer));
@@ -3907,21 +3914,24 @@ describe("runPerAgentWatchdog", () => {
     setPerAgentSleep(async () => {
       if (pollCount === 1) {
         expect(await readOutbox(queueDir)).toEqual([]);
-        await Bun.write(transcript, waitingRollout + commandExit("97885", exitCode, status, 3500));
+        await Bun.write(transcript, firstExitRollout);
       } else if (pollCount <= 4) {
         expect(await readOutbox(queueDir)).toHaveLength(1);
         expect(submitted).toEqual([]);
         if (pollCount === 2) renameSync(transcript, `${transcript}.pending`);
         if (pollCount === 3) renameSync(`${transcript}.pending`, transcript);
-        if (pollCount === 4) composer = readyPane;
+        if (pollCount === 4) {
+          await Bun.write(transcript, firstExitRollout + commandExit("88421", 0, "completed", 8500));
+          composer = readyPane;
+        }
       } else {
         worktreeExists = false;
       }
     });
     try {
       await runPerAgentWatchdog(target.id, repo);
-      expect(staged).toEqual([`\x1b[200~[sent by watchdog]: Background command session 97885 ${outcome}. Collect the result and continue your task.\x1b[201~\r`]);
-      expect(submitted).toEqual([expect.stringContaining("paste-buffer -dr")]);
+      expect(staged).toEqual([`\x1b[200~[sent by watchdog]: Background command session 97885 ${outcome}. Background command session 88421 exited with code 0. Collect the results and continue your task.\x1b[201~\r`]);
+      expect(submitted).toEqual([expect.stringMatching(/^paste-buffer -dr -b \S+ -t %17 /)]);
       expect(await readOutbox(queueDir)).toEqual([]);
     } finally {
       tmuxPollerSpawnCtx.reset();

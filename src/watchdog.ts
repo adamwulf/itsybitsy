@@ -2501,10 +2501,10 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string, lau
       if (resolvedState === "waiting" && currentMeta && codexShellCompletions) {
         const completion = await codexShellCompletions.read(currentMeta, agentWorktreePath(agent));
         if (completion) {
-          const { wakeup, message } = completion;
+          const { wakeup } = completion;
           const key = `${wakeup.sessionId}/${wakeup.turnId}`;
           if (queuedShellWakeup !== key && await isCurrentLaunch()) {
-            const sent = await sendMessage(agent, message, {
+            const sent = await sendMessage(agent, "Codex background shell completion", {
               fromAgent: WATCHDOG_SENTINEL,
               codexShellWakeup: wakeup,
               queueGuard: {

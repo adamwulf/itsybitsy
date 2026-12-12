@@ -7,7 +7,7 @@ import { clearSystemTurnState, writeSystemTurnState } from "../system-coordinato
 import { waitFor } from "../test-utils";
 import { addChat, removeChat } from "./access";
 import { startCoordinatorTyping } from "./coordinator-typing";
-import type { SendChatActionOptions } from "./telegram-client";
+import { fetchCtx, TelegramClient, type SendChatActionOptions } from "./telegram-client";
 
 const CHAT = "12345";
 let account: string;
@@ -25,6 +25,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   shutdown.abort();
+  fetchCtx.reset();
   resetUserHome();
   await rm(account, { recursive: true, force: true });
 });
@@ -73,4 +74,21 @@ test("clearing a turn aborts the active request, and revoked chat access blocks 
   writeSystemTurnState("running", home);
   await Bun.sleep(450);
   expect(actions).toHaveLength(1);
+});
+
+test("a Telegram flood-control deadline still applies to the next turn", async () => {
+  const signals: AbortSignal[] = [];
+  fetchCtx.set(async (_url, init) => {
+    signals.push(init!.signal!);
+    return Response.json({ ok: false, parameters: { retry_after: 30 } }, { status: 429 });
+  });
+  writeSystemTurnState("running", home);
+  startCoordinatorTyping(new TelegramClient({ token: "test-token" }), CHAT, shutdown.signal);
+  await waitFor(() => signals.length === 1, { message: "first typing request" });
+
+  writeSystemTurnState("waiting", home);
+  await waitFor(() => signals[0]!.aborted, { message: "first turn ended" });
+  writeSystemTurnState("running", home);
+  await Bun.sleep(450);
+  expect(signals).toHaveLength(1);
 });

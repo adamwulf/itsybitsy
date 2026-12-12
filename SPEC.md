@@ -773,7 +773,7 @@ The Telegram dispatcher binds `/clear` and `/compact` to the verified pane and c
 
 ### 4.7 Telegram typing indicator
 
-The active `ib watch` Telegram bridge sends a typing action as soon as the system coordinator records a submitted turn. It refreshes every four seconds while that turn is running. The bridge rechecks the resolved chat against the current allowlist before each action. The Stop hook records the end of the turn and the watcher cancels any pending action and refresh. The indicator expires on its own. Clearing the turn state or shutting down the watcher also stops refreshes. Telegram failures are silent.
+The active `ib watch` Telegram bridge sends a typing action when the system coordinator's recorded turn state becomes `running`. It refreshes every four seconds while that turn is running and respects any Telegram flood-control deadline across turns. The bridge rechecks the resolved chat against the current allowlist before each action. When the turn state becomes `waiting` or is cleared, the watcher cancels pending typing actions and lets the indicator expire. Watcher shutdown also stops refreshes. Telegram failures are silent. Old typing hook commands return successfully without sending an action.
 
 After installing the updated `ib`, relaunch `ib watch` with that binary. With the system coordinator selected, press `R` to load the new hook flags and resume the saved conversation when available.
 
@@ -2111,11 +2111,11 @@ The Claude system coordinator's `~/.itsybitsy/.claude/settings.local.json` inclu
 - `UserPromptSubmit` → `ib hook-mark-running @system` (records `running` in the system turn-state file)
 - `SessionStart` → `ib hooks session-start @system` (delivers `system-coordinator.md`'s markdown body, prefixed with `_all.md`, via `additionalContext` on every session start — see §12.1.5)
 
-The Stop hook records the `waiting` turn state (§12.1.6). The pane-derived states come from `detectSystemCoordinatorState()`. The `@system` sentinel is the system coordinator's identity at every hook callsite; it is not a valid agent ID per `isValidAgentId()` (it begins with `@`), but the four hook entry points (`hook-check-path`, `hook-permission-denied`, `hook-mark-running`, and the optional `agentIdArg` of `hooks session-start`) accept the literal `@system` because it is hardcoded into the coordinator's settings file by `writeCoordinatorFiles()` and is not user input. `ib hook-status @system` writes the `waiting` turn state and prints `waiting`; it reads no meta.json.
+The Stop hook records the `waiting` turn state (§12.1.6). Claude's `Interrupt` and `StopFailure` hooks run the same command when those events end a turn. The pane-derived states come from `detectSystemCoordinatorState()`. The `@system` sentinel is the system coordinator's identity at every hook callsite; it is not a valid agent ID per `isValidAgentId()` (it begins with `@`), but the four hook entry points (`hook-check-path`, `hook-permission-denied`, `hook-mark-running`, and the optional `agentIdArg` of `hooks session-start`) accept the literal `@system` because it is hardcoded into the coordinator's settings file by `writeCoordinatorFiles()` and is not user input. `ib hook-status @system` writes the `waiting` turn state and prints `waiting`; it reads no meta.json.
 
 **Bot display name.** At launch, `ib watch` reads the configured Telegram bot's current display name and removes any trailing 🟢, 🟡 or 🔴 status dots (`src/channels/bot-name-status.ts`). It calls `setMyName` only when there is a suffix to remove. If Telegram refuses the request, the watcher retries after backoff. Backoff starts at one minute and doubles to six hours, or uses Telegram's `retry_after` when longer. The deadline persists across restarts in `~/.itsybitsy/telegram-name-status.json`.
 
-Existing system coordinator sessions must be restarted (e.g., via the dashboard `x` action on the system coordinator) to pick up new hook configurations after upgrading; `ensureSystemCoordinator` only writes `settings.local.json` when the tmux session is absent.
+To pick up the new hook configuration after upgrading, select the system coordinator in the dashboard and press `R` to restart and resume the conversation. `ensureSystemCoordinator` only writes `settings.local.json` when the tmux session is absent.
 
 #### 12\.1.8 Kernel Sandbox
 
@@ -3739,7 +3739,7 @@ The launcher lookup binds the ID to its registered repo and launch cwd. It accep
 Per the mandated `AGENTS.md` Cross-Cutting Review Checklist:
 
 1. **General agent functionality** — **affected.** New spawn (§18.6) and resume (§18.7) paths branch on a new CLI discriminator derived from `meta.model`. Codex agents skip the claude-side `settings.local.json` write entirely and instead get their role instructions from the codex SessionStart hook's `additionalContext`, as Claude does (nothing written into the worktree) + a `.codex/` gitignore entry. One new optional meta field (`codex_session_id`, §18.10). One new mutate-meta-from-shell subcommand (`ib write-pid`, §18.11) used by spawn scripts of BOTH CLIs.
-2. **Hooks** — **affected.** Codex agents register PreToolUse, SessionStart, UserPromptSubmit, and Stop through inline `-c` flags at launch. The system coordinator also registers PreModelRequest. All use the shared dispatcher with `--dry-run` support (§18.5). Codex handles folder trust separately (§18.8).
+2. **Hooks** — **affected.** Codex agents register PreToolUse, SessionStart, UserPromptSubmit, and Stop through inline `-c` flags at launch. All use the shared dispatcher with `--dry-run` support (§18.5). Codex handles folder trust separately (§18.8).
 3. **Watchdog** — **affected.** Claude and Codex use provider-specific startup prompt handling (§18.8). Codex and Fugu defer outbox delivery at the folder menu. Providers share the queue, `fs.watch` coalescing, `runSessionExclusive` mutex, nudge timing and notification routing.
 4. **`ib watch` / dashboard** — **largely unaffected.** Info-panel and agent-tree render `meta.model` verbatim (D8), so `codex:<model>` displays correctly with no special split required. No new modes, no new panels, no new layout fields. (State detection in the dashboard for codex's override states is deferred — §18.9.)
 

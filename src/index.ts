@@ -904,7 +904,7 @@ const COMMAND_HELP: Record<string, string> = {
     "  need byte-for-byte). Limits: ~10 MB photo, ~50 MB document.",
   tgtyping:
     "Usage: ib tgtyping\n" +
-    "  Send Telegram typing indicator (for hook use). Best-effort and silent.",
+    "  Legacy hook. The watcher now sends Telegram typing actions.",
   "generate-summary":
     "Usage: ib generate-summary <agentDir>\n" +
     "  Internal: regenerate an agent's summary file. Fire-and-forget.",
@@ -1072,7 +1072,7 @@ function printUsage(): void {
   console.log("  tgsend <text>       Send a message to the configured Telegram chat");
   console.log("  tgreact <emoji>     React to the latest Telegram message (--message-id <id>, --clear)");
   console.log("  tgsendfile <path>   Send a local file to Telegram (--photo | --document, default document)");
-  console.log("  tgtyping            Send Telegram typing indicator (for hook use)");
+  console.log("  tgtyping            Legacy Telegram hook (no-op)");
   // `ib bounce` quits ib watch and restarts the system coordinator, so only
   // the coordinator's help lists it (the PreToolUse hook denies it to other agents).
   if (resolveAgentFromCwd(process.cwd())?.agentId === SYSTEM_AGENT_ID) {
@@ -2657,10 +2657,11 @@ export async function main() {
       const id = args[1];
       if (!id) { console.error("Usage: ib hook-status <agent-id>"); process.exit(1); }
       if (id === SYSTEM_AGENT_ID) {
-        // The system coordinator has no agent directory: a Stop just means it is waiting.
+        const hookStartedAt = Date.now();
         await new Response(Bun.stdin.stream()).text();
-        const { writeSystemTurnState } = await import("./system-coordinator-state");
-        writeSystemTurnState("waiting");
+        const { readSystemTurnRecord, writeSystemTurnState } = await import("./system-coordinator-state");
+        // Interrupt can run while the user submits the next prompt.
+        if ((readSystemTurnRecord()?.at ?? 0) <= hookStartedAt) writeSystemTurnState("waiting");
         console.log("waiting");
         break;
       }
@@ -3276,8 +3277,7 @@ export async function main() {
       break;
     }
     case "tgtyping": {
-      const { telegramFireTypingAction } = await import("./ib-commands");
-      await telegramFireTypingAction();
+      // An already-running Claude coordinator can still have this hook installed.
       break;
     }
     default: {

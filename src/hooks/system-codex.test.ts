@@ -221,7 +221,7 @@ describe("system Codex hooks", () => {
     expect(isClearedSystemCommandTarget(target, later - 61_000)).toBe(true);
   });
 
-  test("refreshes Telegram typing on model requests from the verified system session", async () => {
+  test("an adopted system session's old model-request hook returns without sending a typing action", async () => {
     await Bun.write(join(home, "config.json"), JSON.stringify({
       channels: { telegram: { bot_token: "TESTTOKEN" } },
     }));
@@ -261,8 +261,7 @@ describe("system Codex hooks", () => {
       cwd.mockRestore();
       caller.mockRestore();
     }
-    const typing = { method: "sendChatAction", action: { chat_id: "12345", action: "typing" } };
-    expect(requests).toEqual([typing, typing]);
+    expect(requests).toEqual([]);
   });
 
   test("isolated CLI preflight runs the system dispatchers and unauthenticated hook calls deny", async () => {

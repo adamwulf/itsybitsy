@@ -547,21 +547,19 @@ export class TelegramClient {
     };
   }
 
-  /** POST `sendChatAction`. Best-effort and silent: never throws, never logs.
-   *
-   *  The indicator is cosmetic. Network errors and Telegram refusals stay
-   *  silent so a failed refresh does not spam the agent log. */
-  async sendChatAction(opts: SendChatActionOptions, signal?: AbortSignal): Promise<void> {
+  /** POST `sendChatAction`. Surface a flood-control delay in seconds, if any. */
+  async sendChatAction(opts: SendChatActionOptions, signal?: AbortSignal): Promise<number | void> {
     try {
       const body = JSON.stringify({ chat_id: opts.chat_id, action: opts.action });
       const url = this.urlFor("sendChatAction");
       const composedSignal = composeAbortSignal(signal, this.timeouts.sendChatActionMs);
-      await fetchCtx.fn(url, {
+      const response = await fetchCtx.fn(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body,
         signal: composedSignal,
       });
+      if (response.status === 429) return (await readRaw(response)).retryAfterSec ?? undefined;
     } catch {
       // Cosmetic indicator — never surface failures.
     }

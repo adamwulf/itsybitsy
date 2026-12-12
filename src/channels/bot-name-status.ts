@@ -75,12 +75,14 @@ export async function restoreBotName(
   };
 
   const current = await client.getMyName(requestSignal());
+  if (!current.ok && current.retryAfterSec !== null) return retry(current.retryAfterSec);
   if (signal?.aborted) return null;
   if (!current.ok) return retry(current.retryAfterSec);
   if (typeof current.name !== "string") return retry(null);
   const plainName = stripStatusDot(current.name);
   if (plainName && plainName !== current.name.trim()) {
     const result = await client.setMyName(plainName, requestSignal());
+    if (!result.ok && result.retryAfterSec !== null) return retry(result.retryAfterSec);
     if (signal?.aborted) return null;
     if (!result.ok) return retry(result.retryAfterSec);
   }

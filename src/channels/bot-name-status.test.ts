@@ -71,3 +71,16 @@ test("watcher shutdown cancels an existing cooldown wait", async () => {
   await restoration;
   expect(bot.gets()).toBe(0);
 });
+
+test("shutdown preserves a server cooldown already received from the rename request", async () => {
+  const stop = new AbortController();
+  const bot = fake("Allume CI 🔴");
+  const client = { ...bot.client, async setMyName() {
+    stop.abort();
+    return { ok: false, retryAfterSec: 1_800 } as const;
+  } };
+  const now = () => 10_000;
+  await restoreBotName(client, { home, now, signal: stop.signal });
+  expect(await restoreBotName(bot.client, { home, now })).toBe(1_800_000);
+  expect(bot.gets()).toBe(1);
+});

@@ -1159,8 +1159,7 @@ describe("CLI routing cannot reach a live agent", () => {
       expect(await Bun.file(marker).exists()).toBe(false);
     });
 
-    test("an effect production swallows still fails the test", async () => {
-      // telegramFireTypingAction catches every error, so the command looks clean.
+    test("the legacy typing hook has no effects with Telegram configured", async () => {
       await Bun.write(join(cli.home, ".itsybitsy", "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fixture-token" } } }));
       await Bun.write(
         join(cli.home, ".itsybitsy", "channels", "telegram", "chat-id-cache.json"),
@@ -1170,11 +1169,10 @@ describe("CLI routing cannot reach a live agent", () => {
         join(cli.home, ".itsybitsy", "channels", "telegram", "access.json"),
         JSON.stringify({ allowed_chat_ids: ["12345"], allowed_user_ids: [] }),
       );
-      const seen = await cli.run(["tgtyping"], { expectViolations: true });
+      const seen = await cli.run(["tgtyping"]);
       expect(seen.exitCode).toBe(0);
       expect(seen.stderr).toBe("");
-      expect(seen.violations.map((violation) => violation.kind)).toEqual(["network"]);
-      await expect(cli.run(["tgtyping"])).rejects.toThrow("attempted blocked external effects");
+      expect(seen.violations).toEqual([]);
     });
 
     test("a command a test owns may run, and only that command", async () => {

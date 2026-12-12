@@ -10577,34 +10577,6 @@ export async function telegramSendFile(
   return dropInTelegramOutbox(".file.json", JSON.stringify(descriptor), true);
 }
 
-/**
- * Best-effort fire of the Telegram `typing` chat action. Loads the bot token
- * from config and the chat id from the on-disk cache. Silently skips chats
- * that are missing or no longer allowlisted.
- * Never throws, never logs.
- *
- * Used by coordinator sessions whose hooks predate watcher-owned refreshes.
- */
-export async function telegramFireTypingAction(): Promise<void> {
-  try {
-    const { readConfig } = await import("./config");
-    const { readCachedChatId } = await import("./channels/chat-id-cache");
-    const cfg = await readConfig();
-    const tokenEntry = cfg["channels.telegram.bot_token"];
-    const token = typeof tokenEntry?.value === "string" ? tokenEntry.value : "";
-    if (token === "") return;
-    const chatId = await readCachedChatId();
-    if (chatId === null || chatId === "") return;
-    const { isAllowed } = await import("./channels/access");
-    if (!await isAllowed(chatId, undefined)) return;
-    const { TelegramClient } = await import("./channels/telegram-client");
-    const client = new TelegramClient({ token });
-    await client.sendChatAction({ chat_id: chatId, action: "typing" });
-  } catch {
-    // Cosmetic indicator — never surface failures.
-  }
-}
-
 /** Spawn context for `ib push` — defaults to Bun.spawn, overridable for tests. */
 export const pushSpawnCtx = new SpawnContext();
 

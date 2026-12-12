@@ -391,7 +391,7 @@ function emptyStream(): ReadableStream<Uint8Array> {
 }
 
 /** Create a spawn mock that routes commands to different handlers based on the command. */
-function createCommandRouter(handlers: Record<string, { stdout?: string; exitCode?: number }>) {
+function createCommandRouter(handlers: Record<string, { stdout?: string; stderr?: string; exitCode?: number }>) {
   return (cmd: string[], _opts?: any) => {
     // Build a key from the command for matching
     const cmdStr = cmd.join(" ");
@@ -399,7 +399,7 @@ function createCommandRouter(handlers: Record<string, { stdout?: string; exitCod
       if (cmdStr.includes(pattern)) {
         return {
           stdout: mockStream(response.stdout ?? ""),
-          stderr: emptyStream(),
+          stderr: mockStream(response.stderr ?? ""),
           exited: Promise.resolve(response.exitCode ?? 0),
         };
       }
@@ -1074,6 +1074,8 @@ describe("ensureSystemCoordinator", () => {
     expect(upsCommands).toContain("ib hook-mark-running @system");
     expect(upsCommands).not.toContain("ib tgtyping");
     expect(settings.hooks.PostToolUse).toBeUndefined();
+    expect(settings.hooks.Interrupt).toEqual(settings.hooks.Stop);
+    expect(settings.hooks.StopFailure).toEqual(settings.hooks.Stop);
   });
 
   test("does NOT write coordinator-prompt.txt during creation", async () => {
@@ -4196,10 +4198,16 @@ describe("pollSystemCoordinator", () => {
     expect(await pollSystemCoordinator()).toBe("running");
   });
 
-  test("a gone session forgets the recorded turn state", async () => {
+  test("a failed capture leaves the recorded status until tmux confirms that the session is gone", async () => {
     const { writeSystemTurnState, readSystemTurnState } = await import("./system-coordinator-state");
-    writeSystemTurnState("waiting", tmpDir);
+    writeSystemTurnState("running", tmpDir);
     stubPane("", 1);
+    coordinatorSpawnCtx.set(createCommandRouter({ "has-session": { exitCode: 0 } }));
+    expect(await pollSystemCoordinator()).toBe("stopped");
+    expect(readSystemTurnState(tmpDir)).toBe("running");
+    coordinatorSpawnCtx.set(createCommandRouter({
+      "has-session": { exitCode: 1, stderr: "can't find session: ib-coordinator" },
+    }));
     expect(await pollSystemCoordinator()).toBe("stopped");
     expect(readSystemTurnState(tmpDir)).toBeNull();
   });

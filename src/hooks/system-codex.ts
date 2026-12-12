@@ -228,10 +228,7 @@ async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, o
       return deny("System Codex has no verified hook handshake for this session");
     }
     if (event === "pre-model-request") {
-      if (data.hook_event_name === "PreModelRequest") {
-        const { telegramFireTypingAction } = await import("../ib-commands");
-        await telegramFireTypingAction();
-      }
+      // Already-running sessions can still carry the old hook.
       return "{}";
     }
     if (event === "user-prompt-submit") {

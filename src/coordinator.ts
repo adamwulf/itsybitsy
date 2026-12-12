@@ -11,7 +11,7 @@ import { closeSync, openSync, readFileSync, existsSync, mkdirSync, renameSync, r
 import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
 import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureDisplayPane, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx, tmuxCaptureCommand, tmuxRawPasteFlags } from "./tmux-poller";
-import { clearSystemTurnState, overlaySystemTurnState, readSystemTurnState } from "./system-coordinator-state";
+import { clearSystemTurnState, overlaySystemTurnState, readSystemTurnRecord, readSystemTurnState } from "./system-coordinator-state";
 import { computeAge, hasBackgroundTasks, isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms, processStartEpochSecondsCtx } from "./agents";
 import { STARTUP_MARKERS, claudeLoginCodePrompt, codexFolderTrustSelection, isCodexTmuxOutput, parseState, stripAnsi, stripTrailingBlanks } from "./parse-state";
 import { logToWatchLog, getWatchLogPath } from "./watch-log";
@@ -872,19 +872,19 @@ async function writeCoordinatorFiles(remoteControl: boolean): Promise<void> {
   // values must stay in sync — see `src/hooks/shared.ts` (SYSTEM_AGENT_ID),
   // `src/index.ts` (hook-check-path / hook-permission-denied entry points),
   // and `src/hooks/session-start.ts` (agentIdArg branch).
+  const hooks = buildHooksBlock({
+    agentId: "@system",
+    includeStop: true,
+    interceptMatcher: COORDINATOR_INTERCEPT_MATCHER,
+    sessionStartIncludesAgentId: true,
+  });
   const settings = {
     ...baseSettings,
     // Omitted only when system-coordinator.md turns Remote Control on.
     ...(remoteControl ? {} : { disableRemoteControl: true }),
     spinnerTipsEnabled: false,
-    hooks: buildHooksBlock({
-      agentId: "@system",
-      // The Stop hook only records `waiting` (src/system-coordinator-state.ts);
-      // the system coordinator is never nudged to finish.
-      includeStop: true,
-      interceptMatcher: COORDINATOR_INTERCEPT_MATCHER,
-      sessionStartIncludesAgentId: true,
-    }),
+    // Claude ends interrupted and failed turns through separate hooks.
+    hooks: { ...hooks, Interrupt: hooks.Stop, StopFailure: hooks.Stop },
     // Records Claude plan usage for `ib watch`, then runs the user's statusline.
     statusLine: buildStatusLine("@system", await resolveUserStatusLine(home)),
   };
@@ -2631,27 +2631,41 @@ function classifySystemCodexState(output: string | null): CoordinatorState {
  * a second capture just for the prompt scan.
  */
 export async function pollSystemCoordinator(): Promise<DisplayedCoordinatorState> {
+  const home = itsybitsyHome();
+  const generation = launchGeneration;
+  const turn = readSystemTurnRecord(home);
+  const forgetMissingTurn = async () => {
+    if (!turn) return;
+    try {
+      const session = await runCoordinatorCommand(systemCoordinatorSessionProbeArgs(IB_COORDINATOR_SESSION), 1_000, coordinatorSpawnCtx.runner);
+      const missing = /^(?:can't find session:|no server running on |error connecting to .+ \(No such file or directory\))/i;
+      const current = readSystemTurnRecord(home);
+      if (session.code !== 0 && missing.test(session.error.trim()) && generation === launchGeneration &&
+          current?.state === turn.state && current.at === turn.at) clearSystemTurnState(home);
+    } catch { /* A failed probe does not establish that the session ended. */ }
+  };
   const codex = readSystemCodexLaunch();
   if (codex) {
     const saved = readySystemCodexSession(codex);
-    if (!saved) return "stopped";
+    if (!saved) { await forgetMissingTurn(); return "stopped"; }
     const pane = await captureVerifiedSystemCodexPane(codex);
     const output = pane?.output ?? null;
     const state = classifySystemCodexState(output);
+    if (state === "stopped") await forgetMissingTurn();
     const ready = !!pane?.acceptsInput && codexComposerReady(pane.output);
     if (ready && state === "running") {
       queueSystemAutoprompt(state, { sessionId: saved.sessionId, remainingPct: parseCodexContextRemaining(pane.output) });
     }
-    return displayedCoordinatorState(state, output);
+    return overlayDisplayedState(state, output);
   }
-  if (hasSystemCodexLaunchRecord(itsybitsyHome())) return "stopped";
+  if (hasSystemCodexLaunchRecord(home)) { await forgetMissingTurn(); return "stopped"; }
   const output = await captureTmuxOutput(IB_COORDINATOR_SESSION, 50);
   const state = classifyCoordinatorState(output);
   if (output === null) {
     // Session gone — re-arm the edge-triggered condition logs so the next live
     // session's first occurrence of each condition logs again.
     resetCoordinatorPollLogState();
-    clearSystemTurnState(itsybitsyHome());
+    await forgetMissingTurn();
     return state;
   }
   logCoordinatorPaneConditions(output);
@@ -2660,15 +2674,6 @@ export async function pollSystemCoordinator(): Promise<DisplayedCoordinatorState
   // never changes when they fire.
   const ready = state === "running" && isCoordinatorReadyForAutoprompt(output);
   if (ready) queueSystemAutoprompt(state);
-  return displayedCoordinatorState(state, output);
-}
-
-/** Refine a live pane's `running` with the turn state the hooks recorded. */
-function displayedCoordinatorState(state: CoordinatorState, output: string | null): DisplayedCoordinatorState {
-  if (state === "stopped") {
-    clearSystemTurnState(itsybitsyHome());
-    return state;
-  }
   return overlayDisplayedState(state, output);
 }
 

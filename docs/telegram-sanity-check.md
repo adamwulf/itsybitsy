@@ -224,15 +224,12 @@ Expected: the message arrives in your Telegram chat. The coordinator
 already saw your inbound message in step 4.4; this confirms the outbound
 path works in the same session.
 
-For a Codex system coordinator, use the updated `ib watch` and press `R`
-with the coordinator selected to load the typing hook. Once the coordinator
-is ready, send a Telegram prompt asking it to run `ib list` and summarize
-the output.
-Watch for the bot's typing indicator as inference starts. It refreshes
-when the model resumes after the tool. A quick tool call may extend the
-same visible indicator, which lasts about five seconds per action.
-If replies arrive without typing, check `watch.log` for
-`Telegram chat-id cache write failed`.
+Use the updated `ib watch` and press `R` with the system coordinator selected
+to load the current hooks. Send a Telegram prompt that keeps one turn open
+for more than four seconds. The typing indicator appears at the start and
+refreshes during the turn. After the turn ends, it expires within about five
+seconds of the last action. In Claude, press Escape during a second turn to
+check that an interruption also stops refreshes.
 
 ### 4.6. Attachment fallback
 

@@ -23,6 +23,7 @@ export function startCoordinatorTyping(
   if (signal.aborted) return;
   const path = systemCoordinatorStatePath(home);
   let turn: TypingTurn | undefined;
+  let retryAt = 0;
 
   function endTurn() {
     if (!turn) return;
@@ -34,19 +35,25 @@ export function startCoordinatorTyping(
   async function send(active: TypingTurn) {
     const startedAt = performance.now();
     try {
+      if (startedAt < retryAt) return;
       if (!await isAllowed(chatId, undefined)) return;
       const current = readSystemTurnRecord(home);
-      if (active.abort.signal.aborted || current?.state !== "running" || current.at !== active.at) return;
-      await client.sendChatAction({ chat_id: chatId, action: "typing" }, active.abort.signal);
+      if (active.abort.signal.aborted || performance.now() < retryAt || current?.state !== "running" || current.at !== active.at) return;
+      const retryAfter = await client.sendChatAction({ chat_id: chatId, action: "typing" }, active.abort.signal);
+      if (typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter > 0) {
+        retryAt = Math.max(retryAt, performance.now() + retryAfter * 1_000);
+      }
     } catch {
       // A failed action is cosmetic. The next scheduled refresh can try again.
     } finally {
       if (turn === active && !active.abort.signal.aborted) {
         // Keep four seconds between starts when possible, with one request in flight.
+        const dueAt = Math.max(startedAt + REFRESH_MS, retryAt);
+        const delay = Math.min(2_147_483_647, Math.max(0, dueAt - performance.now()));
         active.timer = setTimeout(() => {
           sync();
           if (turn === active) void send(active);
-        }, Math.max(0, REFRESH_MS - (performance.now() - startedAt)));
+        }, delay);
         active.timer.unref();
       }
     }

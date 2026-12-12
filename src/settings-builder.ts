@@ -133,11 +133,6 @@ export function buildHooksBlock(opts: {
    * deriving it from cwd. Required for worktree:false isolated settings. */
   identityDependentHooksIncludeAgentId?: boolean;
   includeTimestamp?: boolean;
-  /** When true (system coordinator only), append `ib tgtyping` to both the
-   *  UserPromptSubmit and PostToolUse hook arrays so the Telegram chat shows
-   *  a "typing..." indicator while the coordinator is working. The indicator
-   *  decays naturally on idle (no Stop hook). */
-  includeTelegramTyping?: boolean;
 }): Record<string, unknown> {
   const preToolUseHooks: unknown[] = [
     { matcher: "*", hooks: [{ type: "command", command: `ib hook-check-path ${opts.agentId}` }] },
@@ -156,14 +151,9 @@ export function buildHooksBlock(opts: {
     ? `ib hooks inject-timestamp ${opts.agentId}`
     : "ib hooks inject-timestamp";
 
-  const postToolUseHooks: unknown[] | null =
-    opts.includeTimestamp || opts.includeTelegramTyping ? [] : null;
-  if (postToolUseHooks && opts.includeTimestamp) {
-    postToolUseHooks.push({ matcher: "*", hooks: [{ type: "command", command: timestampCommand }] });
-  }
-  if (postToolUseHooks && opts.includeTelegramTyping) {
-    postToolUseHooks.push({ matcher: "*", hooks: [{ type: "command", command: "ib tgtyping" }] });
-  }
+  const postToolUseHooks = opts.includeTimestamp
+    ? [{ matcher: "*", hooks: [{ type: "command", command: timestampCommand }] }]
+    : null;
 
   const sessionStartCmd = opts.sessionStartIncludesAgentId
     ? `ib hooks session-start ${opts.agentId}`
@@ -177,9 +167,6 @@ export function buildHooksBlock(opts: {
   ];
   if (opts.includeTimestamp) {
     userPromptSubmitHooks.push({ hooks: [{ type: "command", command: timestampCommand }] });
-  }
-  if (opts.includeTelegramTyping) {
-    userPromptSubmitHooks.push({ hooks: [{ type: "command", command: "ib tgtyping" }] });
   }
 
   const hooks: Record<string, unknown> = {};

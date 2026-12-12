@@ -1421,9 +1421,10 @@ in place of its worktree) — each against files on disk.
    teardown. A `worktree:false` agent can also write the archive directly (its
    `WORKTREE` is the repo root). A later rehire reads the archive record it
    finds there.
-   A retirement is recoverable with `ib rehire`; a closing merge is not
-   rehirable, but its commits are on the requester's branch. Closing this needs
-   a decision: seal `manager` / `spawned_by`, or have the broker serve only
+   Retirement and closing merge both create archives recoverable with
+   `ib rehire`. A closing merge also lands the commits on the requester's
+   branch. Addressing the trust gap requires sealing `manager` / `spawned_by`
+   or having the broker serve only
    requesters whose SEALED `canSpawnChildren` is true (which closes the
    non-spawner case and leaves the spawner case).
 2. The watchdog runs git in a repository whose git dir the agent can write

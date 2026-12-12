@@ -1122,7 +1122,7 @@ export async function main() {
       const { localCliCaller } = await import("./peers/send-caller");
       if (await localCliCaller.isSystem()) {
         systemCodexPolicy = await import("./hooks/system-codex");
-        const reason = systemCodexPolicy.systemCodexIbDenial(command);
+        const reason = systemCodexPolicy.systemCodexProtectedOperationDenial(command);
         if (reason) throw new Error(reason);
       }
     }

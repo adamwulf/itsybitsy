@@ -765,6 +765,9 @@ describe("CLI arg parsing", () => {
     const cwd = join(cli.home, ".itsybitsy");
     const ancestry = { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true };
     await Bun.write(join(cwd, "coordinator-codex-launch.json"), "{}");
+    const telegramAccess = await runCli(["tgallow", "12345"], { cwd, ancestry });
+    expect(telegramAccess.exitCode).toBe(1);
+    expect(telegramAccess.stderr).toContain("Only the user can run ib tgallow");
     for (const command of [
       ["send", "agent-x", "--file", "config.json"],
       ["tgsendfile", "config.json"],

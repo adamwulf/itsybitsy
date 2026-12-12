@@ -99,7 +99,7 @@ export async function resolveAgentTarget(
   target: string,
   repos: RepoEntry[],
   cwd: string = process.cwd(),
-  purpose: "send" | "agent" | "rehire" | "lifecycle" = "agent",
+  purpose: "send" | "agent" | "local-agent" | "rehire" | "lifecycle" = "agent",
   inboundPeer = false,
   requirePeerVisibility = false,
   readTargets?: (repos: RepoReadInput[]) => Promise<{ agents: Agent[]; errors: AgentReadError[] }>,
@@ -277,7 +277,8 @@ export async function resolveAgentTarget(
     ownErrors = errors;
     searched = repos.filter((r) => r !== ownRepo);
   }
-  const [localMachine, connected] = await Promise.all([machine !== undefined ? readAddressMachineName() : "", inboundPeer ? [] : readConnectedPeers(requirePeerVisibility).catch(() => null)]);
+  const [localMachine, connected] = await Promise.all([machine !== undefined ? readAddressMachineName() : "",
+    inboundPeer || purpose === "local-agent" ? [] : readConnectedPeers(requirePeerVisibility).catch(() => null)]);
   if (typeof localMachine !== "string") return localMachine;
   if (connected === null) return failure("Cannot resolve the target with the peer cache hidden", [runtimeNames.peerDir()]);
   const includesLocal = machine === undefined || localMachine === machine;

@@ -6,8 +6,11 @@ import { PEER_POLL_INTERVAL_MS } from "./poller";
 import { join } from "node:path";
 import { peerDir } from "../runtime-names";
 import type { PeerLinkState } from "./poller";
+import type { RemoteAgent } from "./peer-link";
 
-interface CachedAgent {
+export interface CachedAgent extends Partial<Pick<RemoteAgent,
+  "repoName" | "repoPath" | "manager" | "createdEpoch" | "agentType" | "icon" | "model" | "summary"
+>> {
   repo: string;
   id: string;
   nickname: string | null;
@@ -28,7 +31,10 @@ const cachePath = () => join(peerDir(), "remote-agents.json");
 export function writeRemoteAgents(states: PeerLinkState[], generation: string): void {
   const peers: CachedPeer[] = states.map(({ name, id, connected, lastOkAt, agents }) => ({
     name, id, connected, lastOkAt,
-    agents: (agents ?? []).map(({ repoRegistryName: repo, id, nickname, state }) => ({ repo, id, nickname, state })),
+    agents: (agents ?? []).map(({ repoRegistryName: repo, id, nickname, state,
+      repoName, repoPath, manager, createdEpoch, agentType, icon, model, summary }) => ({
+      repo, id, nickname, state, repoName, repoPath, manager, createdEpoch, agentType, icon, model, summary,
+    })),
   }));
   const path = cachePath();
   const tmp = path + "." + randomUUID() + ".tmp";

@@ -442,11 +442,12 @@ const COMMAND_HELP: Record<string, string> = {
     "Usage: ib remove <path|name>\n" +
     "  Unregister a previously added repo by absolute path or display name.",
   list:
-    "Usage: ib list [--manager <id>] [--json] [--verbose|-v]\n" +
+    "Usage: ib list [--manager <id>] [--json] [--no-peers] [--verbose|-v]\n" +
     "  Aliases: ls\n" +
-    "  List repos and their agents.\n" +
-    "  --manager <id>  Only show children of the given manager agent\n" +
+    "  List repos and their agents, including connected peers reported by ib watch.\n" +
+    "  --manager <id>  Only show descendants of the given local manager\n" +
     "  --json          Emit machine-readable JSON\n" +
+    "  --no-peers      Only show local agents\n" +
     "  --verbose, -v   Print warnings about unreadable agent dirs",
   "list-repos":
     "Usage: ib list-repos [--json | --md]\n" +
@@ -482,10 +483,11 @@ const COMMAND_HELP: Record<string, string> = {
     "  Run the per-agent watchdog loop for an agent. Internal — used by the\n" +
     "  agent lifecycle; not normally invoked by users.",
   agents:
-    "Usage: ib agents [--verbose|-v]\n" +
+    "Usage: ib agents [--no-peers] [--verbose|-v]\n" +
     "  Aliases: tree\n" +
-    "  List every agent across all registered repos in a tree view with state,\n" +
-    "  age, model, and prompt summary.\n" +
+    "  Show a tree of agents with state, age, model, and prompt summary,\n" +
+    "  including connected peers reported by ib watch.\n" +
+    "  --no-peers      Only show local agents\n" +
     "  --verbose, -v   Print warnings about unreadable agent dirs",
   look:
     "Usage: ib look <agent-id> [--lines N] [--all] [--follow]\n" +
@@ -988,7 +990,7 @@ function printUsage(): void {
   console.log("  add [path] [name]   Register a repo (default: cwd; name: the folder's)");
   console.log("  clone <git-url> [subfolder]  Clone under repos.cloneRoot and register the repo");
   console.log("  remove <path>       Unregister a repo");
-  console.log("  list, ls            List repos and their agents (--manager <id>, --json)");
+  console.log("  list, ls            List repos and their agents (--manager <id>, --json, --no-peers)");
   console.log("  list-repos, repos   List registered repos and their notes, no agents (--json, --md)");
   console.log("  state               List agents with PID/liveness diagnostics + orphan detection (--manager <id>, --json, --cleanup, --dry-run)");
   console.log("  push <repo-id>      Push the repo's main branch to every configured remote");
@@ -1000,7 +1002,7 @@ function printUsage(): void {
   console.log("Monitoring:");
   console.log("  watch               Launch TUI dashboard");
   console.log("  watchdog <id>       Run per-agent watchdog");
-  console.log("  agents, tree        List all agents with states");
+  console.log("  agents, tree        Show agent trees with states (--no-peers)");
   console.log("  look <id>           Show agent's live tmux output (--lines N, --all, --follow)");
   console.log("  status <id>         Show agent's git log and status");
   console.log("  diff <id>           Show agent's git diff from parent (--stat)");
@@ -1366,6 +1368,7 @@ export async function main() {
         manager,
         json: args.includes("--json"),
         verbose: args.includes("--verbose") || args.includes("-v"),
+        noPeers: args.includes("--no-peers") || undefined,
       };
       const { routeListThroughWatchdog } = await import("./list-broker");
       const result = await routeListThroughWatchdog(options) ?? await listAgents(options, process.cwd());
@@ -1665,23 +1668,26 @@ export async function main() {
     case "agents":
     case "tree": {
       const verbose = args.includes("--verbose") || args.includes("-v");
+      const noPeers = args.includes("--no-peers") || undefined;
       const width = process.stdout.columns || 120;
       const { routeReadThroughWatchdog } = await import("./read-broker");
-      const routed = await routeReadThroughWatchdog({ op: "tree", verbose, width: Math.min(1000, width) });
+      const routed = await routeReadThroughWatchdog({ op: "tree", verbose, noPeers, width: Math.min(1000, width) });
       if (routed) await printAndExit(routed);
 
       const { readAllAgents, detectAgentStates } = await import("./agents");
       const { formatAgentTree } = await import("./read-command-format");
+      const { readPeerAgentGroups } = await import("./peer-listing");
       const repos = await listRepos();
+      const peers = await readPeerAgentGroups(noPeers);
       if (!repos.length) {
-        console.log(formatAgentTree([], repos, width));
+        console.log(formatAgentTree([], repos, width, undefined, peers));
         break;
       }
       const { agents, errors } = await readAllAgents(repos.map(r => ({ path: r.path, name: repoDisplayName(r) })), false);
       if (verbose) for (const { error } of errors) console.error(`Warning: ${error}`);
       await detectAgentStates(agents, { reap: false });
       const { readSystemCoordinatorListing } = await import("./coordinator");
-      console.log(formatAgentTree(agents, repos, width, await readSystemCoordinatorListing()));
+      console.log(formatAgentTree(agents, repos, width, await readSystemCoordinatorListing(), peers));
       break;
     }
     case "look": {

@@ -50,7 +50,7 @@ export type ReadCommandOptions =
   | { op: "status"; target?: string }
   | { op: "merge-check"; target: string }
   | { op: "diff"; target?: string; stat: boolean }
-  | { op: "tree"; verbose: boolean; width: number }
+  | { op: "tree"; verbose: boolean; width: number; noPeers?: boolean }
   | { op: "questions"; all: boolean }
   | { op: "roster"; team: string }
   | { op: "state"; json: boolean; verbose: boolean; manager?: string };
@@ -61,7 +61,7 @@ const fields = {
   status: ["target"],
   "merge-check": ["target"],
   diff: ["target", "stat"],
-  tree: ["verbose", "width"],
+  tree: ["verbose", "width", "noPeers"],
   questions: ["all"],
   roster: ["team"],
   state: ["json", "verbose", "manager"],
@@ -74,7 +74,8 @@ function validOptions(options: ReadCommandOptions): boolean {
     case "merge-check": return validBrokerAddress(options.target);
     case "status": return options.target === undefined || validBrokerAddress(options.target);
     case "diff": return (options.target === undefined || validBrokerAddress(options.target)) && typeof options.stat === "boolean";
-    case "tree": return typeof options.verbose === "boolean" && Number.isInteger(options.width) && options.width >= 1 && options.width <= 1000;
+    case "tree": return typeof options.verbose === "boolean" && Number.isInteger(options.width) &&
+      options.width >= 1 && options.width <= 1000 && (options.noPeers === undefined || typeof options.noPeers === "boolean");
     case "questions": return typeof options.all === "boolean";
     case "roster": return typeof options.team === "string" && options.team.length <= 65 && isValidTeamName(normalizeTeamName(options.team));
     case "state": return typeof options.json === "boolean" && typeof options.verbose === "boolean" &&
@@ -293,6 +294,9 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
         });
     }
     const { readSystemCoordinatorListing } = await import("./coordinator");
-    return readSuccess(formatAgentTree(visible.map(agent => cleanAgentDisplay(agent, request.width)), repos, request.width, await readSystemCoordinatorListing()), stderr);
+    const { readPeerAgentGroups } = await import("./peer-listing");
+    const peers = await readPeerAgentGroups(request.noPeers);
+    return readSuccess(formatAgentTree(visible.map(agent => cleanAgentDisplay(agent, request.width)), repos,
+      request.width, await readSystemCoordinatorListing(), peers), stderr);
   });
 }

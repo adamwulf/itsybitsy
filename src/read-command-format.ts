@@ -2,6 +2,7 @@ import { visibleWidth } from "@mariozechner/pi-tui";
 import { kernelSandboxStatus } from "./agent-cli";
 import { buildAgentTree, flattenAgentTree, resolveAgentIcon, type Agent, type AgentMeta, type FlatEntry, type PendingQuestion } from "./agents";
 import { repoDisplayName, type RepoEntry } from "./registry";
+import { formatPeerAgentGroups, type PeerAgentGroup } from "./peer-listing";
 import { resolvePathsConfig } from "./sandbox";
 import { computeStateColWidth, displayState } from "./tui/agent-tree";
 import { getStateColors } from "./tui/color-scheme";
@@ -51,10 +52,12 @@ export function formatAgentTree(
   repos: RepoEntry[],
   terminalWidth: number,
   coordinator?: { state: string; age: string; model: string },
+  peers: PeerAgentGroup[] = [],
 ): string {
-  if (repos.length === 0) return "No repos registered. Use 'ib add <path>' to add one.";
+  const remote = formatPeerAgentGroups(peers, terminalWidth);
+  if (repos.length === 0) return remote || "No repos registered. Use 'ib add <path>' to add one.";
   const flat = flattenAgentTree(buildAgentTree(agents), repos.map(r => ({ name: repoDisplayName(r), path: r.path })), coordinator);
-  if (flat.length === 0) return "No agents found across registered repos.";
+  if (flat.length === 0) return remote || "No agents found across registered repos.";
 
   type AgentEntry = Extract<FlatEntry, { kind: "agent" }>;
   const rowByEntry = new Map<AgentEntry, { prefix: string; state: string; age: string; model: string }>();
@@ -100,7 +103,7 @@ export function formatAgentTree(
       lines.push([paddedPrefix, `${color}${row.state.padEnd(maxState)}${RESET}`, row.age.padEnd(maxAge), row.model.padEnd(maxModel), prompt + archived].join("  "));
     }
   }
-  return lines.join("\n");
+  return [lines.join("\n"), remote].filter(Boolean).join("\n\n");
 }
 
 export async function formatQuestions(repos: RepoEntry[], all: boolean, read: (repo: RepoEntry) => Promise<PendingQuestion[]>): Promise<string> {

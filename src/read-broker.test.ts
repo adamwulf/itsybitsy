@@ -40,6 +40,54 @@ describe("typed watchdog views", () => {
     });
   });
 
+  test("list and tree read connected peers by default and honor --no-peers through the watchdog", async () => {
+    const repo = await cli.addRepo("app");
+    const caller = await cli.addAgent(repo, "caller", { tmux_session: "" });
+    const generation = crypto.randomUUID();
+    const peerDir = join(cli.home, ".itsybitsy", "peer");
+    await Bun.write(join(peerDir, "endpoint.lock"), `${process.pid}\n${generation}`);
+    const agent = { repo: "app", repoName: "Remote App", id: "child", nickname: "Helper", state: "waiting",
+      model: "sonnet", summary: "Review the patch", createdEpoch: 1_700_000_001 };
+    const coordinator = { ...agent, id: "lead", nickname: null, agentType: "repo-coordinator", createdEpoch: 1_700_000_000 };
+    await Bun.write(join(peerDir, "remote-agents.json"), JSON.stringify({ generation, peers: [
+      { name: "Laptop B", connected: true, agents: [{ ...agent, manager: "lead" }, coordinator] },
+      { name: "offline", connected: false, agents: [agent] },
+    ] }));
+
+    const list = await cli.run(["ls", "--json"]);
+    expect(list.exitCode).toBe(0);
+    expect(JSON.parse(list.stdout).slice(-2)).toMatchObject([
+      { address: "laptop-b/app/lead", agentType: "repo-coordinator" },
+      { id: "child", address: "laptop-b/app/child", peer: "laptop-b", repo: "Remote App",
+        nickname: "Helper", manager: "lead", summary: "Review the patch", orphaned: false },
+    ]);
+    for (const command of ["list", "tree"]) {
+      const direct = await cli.run([command]);
+      expect(direct.exitCode).toBe(0);
+      expect(direct.stdout).toContain("laptop-b/app/child (Helper)");
+      expect(direct.stdout).not.toContain("offline/app");
+      if (command === "tree") {
+        expect(direct.stdout).toContain("Review the patch");
+        expect(direct.stdout).not.toContain("laptop-b/app/lead");
+      } else {
+        expect(direct.stdout.indexOf("laptop-b/app/lead")).toBeLessThan(direct.stdout.indexOf("laptop-b/app/child"));
+      }
+    }
+
+    const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
+    await withFixtureWatchdog(caller, deps, async () => {
+      for (const command of ["list", "agents"]) {
+        const withPeers = await cli.run([command], options);
+        expect(withPeers.exitCode).toBe(0);
+        expect(withPeers.stdout).toContain("laptop-b/app/child");
+        const localOnly = await cli.run([command, "--no-peers"], options);
+        expect(localOnly.exitCode).toBe(0);
+        expect(localOnly.stdout).toContain("caller");
+        expect(localOnly.stdout).not.toContain("laptop-b");
+      }
+    });
+  });
+
   test("questions keeps --all and active-agent filtering across repos", async () => {
     const own = await cli.addRepo("own");
     const other = await cli.addRepo("other");
@@ -134,6 +182,7 @@ describe("typed watchdog views", () => {
     for (const request of [
       { op: "questions", all: true, file: "/etc/hosts" },
       { op: "tree", verbose: true, width: 1e10 },
+      { op: "tree", verbose: true, width: 120, noPeers: "true" },
       { op: "info", target: caller.id, command: "git" },
       { op: "nickname", target: caller.id, clear: true },
       { op: "roster", team: "team", prune: true },

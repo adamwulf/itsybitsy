@@ -372,10 +372,12 @@ Shared helpers used by multiple ib commands. Mirrors the bash ib teardown / arch
 
 `logAgent()` stamps agent.log lines with `formatLogTimestamp()` from the leaf module `src/log-timestamp.ts` (`YYYY-MM-DD HH:MM:SS`, local time). The sandbox proxy (`formatAgentDenial`) and the denial collector (`collectorLine`, `formatSandboxRecord`) use the same helper, and the shell writers (start.sh/resume.sh `log()`, the collector preamble in `src/sandbox-log-launch.ts`) use the same `date '+%Y-%m-%d %H:%M:%S'`, so every agent.log line has one stamp. `parseDenials()` still reads the zoned and UTC ISO stamps of older `[Sandbox*]` lines.
 
-Explicit retirement first creates a versioned recovery payload: a hidden Git
-ref retains HEAD, `worktree.patch` stores tracked changes, and safe non-ignored
-untracked files are copied. `archiveAgent()` writes `retirement.json` only for
-that path; merge/nuke archives remain historical and non-rehirable.
+Explicit retirement and closing merge prepare a versioned recovery payload.
+A hidden Git ref retains the agent's HEAD, `worktree.patch` stores tracked
+changes, and safe non-ignored untracked files are copied. Closing merge takes
+the snapshot after stopping the session and publishes the archive before
+removing the worktree. `archiveAgent()` writes `retirement.json` when given
+this payload.
 `rehireAgent()` scans timestamped archive directories by `meta.id`, rebuilds
 the active directory/worktree, then delegates session startup to
 `resumeAgent()`.

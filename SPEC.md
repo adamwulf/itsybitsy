@@ -229,10 +229,10 @@ snapshot:
    b. Capture tmux pane output to `output.log`
    c. Kill Claude process (SIGTERM → wait 2s → SIGKILL if still alive)
    d. Kill tmux session
-   e. Copy `settings.local.json` from worktree to agent dir
-   f. Remove git worktree (`git worktree remove --force`, fallback to `rm -rf`)
-   g. Delete git branch (`git branch -D agent/<id>`)
-   h. Archive artifacts and the versioned `retirement.json` recovery manifest
+   e. Capture the stopped worktree's `settings.local.json` for the archive
+   f. Archive artifacts and publish the versioned `retirement.json` recovery manifest
+   g. Remove git worktree (`git worktree remove --force`, fallback to `rm -rf`)
+   h. Delete git branch (`git branch -D agent/<id>`)
    i. Remove agent directory
 4. Scan and kill orphaned Claude and `bun test` processes (§8.3)
 
@@ -284,19 +284,19 @@ Archive moves agent artifacts to `.itsybitsy/archive/<YYYYMMDD-HHMMSS>-<agent-id
 
 | File | Action |
 |------|--------|
-| `output.log` | Move |
+| `output.log` | Copy into a recovery archive, move for historical archives |
 | `transcript.jsonl` | Copy the harness transcript on retire or closing merge. A compressed Codex rollout is copied as `transcript.jsonl.zst`. |
 | `agent.log` | Copy |
 | `meta.json` | Copy |
-| `settings.local.json` | Move |
+| `settings.local.json` | Copy into a recovery archive, move for historical archives |
 | `debug-logs/` | Copy (recursive) |
 | `prompt.txt`, `start.sh`, `exit-check.sh` | Copy |
 | `.claude/` | Copy for no-worktree coordinators |
-| `retirement.json` | Write for explicit `ib retire` only |
-| `worktree.patch`, `untracked/` | Move from the prepared recovery payload |
+| `retirement.json` | Write for explicit `ib retire` and closing `ib merge` |
+| `worktree.patch`, `untracked/` | Copy from the prepared recovery payload |
 
-Merge and nuke continue to create historical archives without
-`retirement.json`; those archives are intentionally not rehirable.
+Nuke creates historical archives without `retirement.json`. Rehire requires
+that manifest, including for agents archived by a closing merge.
 
 The transcript is copied after stopping the session. Claude and Codex
 SessionStart and agy PreInvocation record the current session ID and any
@@ -319,7 +319,7 @@ The remaining teardown continues.
 
 ### 1.7.1 Rehiring
 
-New retirements retain HEAD at `refs/itsybitsy/retired/<archive-key>/head`. Rehire tries that ref first and falls back to `refs/ittybitty/retired/<archive-key>/head` only if it is not found. A resolved ref with a mismatched HEAD is corrupt and never triggers fallback. Existing manifests accept either name; migration does not move refs.
+Retire and closing merge retain the agent worktree's HEAD at `refs/itsybitsy/retired/<archive-key>/head`. Rehire tries that ref first and falls back to `refs/ittybitty/retired/<archive-key>/head` only if it is not found. A resolved ref with a mismatched HEAD is corrupt and never triggers fallback. Existing manifests accept either name; migration does not move refs.
 
 `ib rehire <address>` resolves a local agent or archived identity using §12.3.1.
 
@@ -337,6 +337,7 @@ New retirements retain HEAD at `refs/itsybitsy/retired/<archive-key>/head`. Rehi
    again and its new watchdog would retire it.
 4. Recreate a worktree and `agent/<id>` from the retained HEAD, apply the
    binary patch, restore safe untracked paths, and restore local settings.
+   Regenerate `exit-check.sh` if the archive has no copy.
 5. Best-effort restore memberships for teams that still exist, so membership
    remains durable even if session startup must be retried.
 6. Delegate session startup to the existing resume pipeline, including tmux,
@@ -346,9 +347,8 @@ New retirements retain HEAD at `refs/itsybitsy/retired/<archive-key>/head`. Rehi
 
 Reconstruction failures roll back the partial directory/worktree/branch.
 Session-resume failures leave a valid stopped agent so `ib resume` can be
-retried. Archives and retained refs remain immutable. Legacy archives and
-merge/nuke archives without a supported manifest produce a non-destructive
-"not rehirable" error.
+retried. Archives and retained refs remain immutable. Archives without a
+supported manifest produce a non-destructive "not rehirable" error.
 
 Rehire rejects archived Codex, Fugu, or agy metadata with `worktree: false`
 before reconstructing files or mutating shared state. Claude remains the only
@@ -600,18 +600,23 @@ The TS `mergeAgent` always uses auto-detection (no `--into` equivalent) since it
 
 ### 3.5 Post-Merge Cleanup
 
-After successful merge:
+After merging, including when there are zero commits to merge:
 
 1. Capture tmux output to `output.log`
 2. Kill Claude process
 3. Kill tmux session
-4. Copy `settings.local.json` from worktree to agent dir [^callout: bash `do_merge` does NOT do this step — it only exists in `teardown_agent` (retire/nuke path). The TS `mergeAgent` added this to preserve hook/permission config in archives.]
+4. Snapshot the agent's worktree HEAD after any rebase, preserve its local
+   settings, and publish the recovery archive. If this step fails, report the
+   error and retain the worktree and branch for retry. A landed merge stays
+   on the target branch. If seal cleanup fails after publication, keep the
+   archive and report its path and retained ref with the error. Retry the
+   closing merge after resolving the error. To resume the live agent instead
+   after the seal was removed, restore its seal with `ib sandbox refresh`.
 5. Remove git worktree
 6. Delete git branch
-7. Archive artifacts
-8. Remove questions for this agent
-9. Remove the agent directory. If removal fails, the merge result includes a warning with the directory and the filesystem error. Retirement includes the same warning in its failed teardown result.
-10. Scan for orphaned Claude and `bun test` processes (§8.3)
+7. Remove questions for this agent
+8. Remove the agent directory. If removal fails, the merge result includes a warning with the directory and the filesystem error. Retirement includes the same warning in its failed teardown result.
+9. Scan for orphaned Claude and `bun test` processes (§8.3)
 
 **Note on `mergeCheckAgent`**: The TS implementation checks conflicts and counts commits against the shared checkout's HEAD for a worker managed by a shared-checkout repo coordinator. For other agents it uses `main`. The actual merge resolves its target as described in §3.3 and checks the caller's checkout for uncommitted changes.
 
@@ -789,7 +794,7 @@ After installing the updated `ib`, relaunch `ib watch` with that binary. With th
         start.sh                     # Tmux startup script
         exit-check.sh                # Post-session interactive check
         resume.sh                    # Resume startup script (created on resume)
-        settings.local.json          # Copied from worktree on retire/nuke; bash skips this during merge but TS copies it (see §3.5 callout)
+        settings.local.json          # Staged from the worktree during historical teardown
         .claude/
           settings.local.json        # Live worktree:false Claude settings, passed with --settings
         output.log                   # Captured tmux output (on retire/merge)

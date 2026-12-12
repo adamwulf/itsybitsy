@@ -557,7 +557,7 @@ const COMMAND_HELP: Record<string, string> = {
     "  --force         Skip confirmation prompts",
   rehire:
     "Usage: ib rehire <agent-id>\n" +
-    "  Reconstruct a retired agent and resume its original session.\n" +
+    "  Reconstruct a retired or merged agent and resume its original session.\n" +
     "  Accepts an exact agent ID or nickname as agent, machine/agent, or machine/repo/agent.",
   nuke:
     "Usage: ib nuke <agent-id>\n" +
@@ -1034,7 +1034,7 @@ function printUsage(): void {
   console.log("Agent Lifecycle:");
   console.log("  new-agent, new      Spawn a new agent");
   console.log("  retire <id>         Stop and archive an agent without merging");
-  console.log("  rehire <id>         Reconstruct and resume a retired agent");
+  console.log("  rehire <id>         Reconstruct and resume a retired or merged agent");
   console.log("  nuke <id>           Kill and archive an agent");
   console.log("  nickname <id> [name]  Set a local agent's nickname (--clear or \"\" clears; no name shows it)");
   console.log("  merge <id> [--keep] Merge agent's work and close it (--keep: land commits, leave it running)");

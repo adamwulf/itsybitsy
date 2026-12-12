@@ -2408,6 +2408,7 @@ describe("retire → rehire recovery", () => {
     lifecycleSpawnCtx.reset();
     resetKillPauseSpawnRunner();
     resetRehireSpawnRunner();
+    resetMergeSpawnRunner();
     resetNukeResumeSpawnRunner();
     resetSealDirectVerifyForTesting();
     resetSealCapabilityCommandForTesting();
@@ -2526,6 +2527,65 @@ describe("retire → rehire recovery", () => {
       return makeSpawnResult();
     };
   }
+
+  test("rehire restores the merged agent's branch and session after the target advances", async () => {
+    const id = "agent-merged";
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    const worktree = join(agentDir, "repo");
+    const sessionId = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+    const agent = makeAgent(id, tempDir, "stopped", {
+      tmux_session: `itsybitsy-1a2b3c4d-${id}`,
+      model: "claude:sonnet",
+      session_id: sessionId,
+      sandbox: { enabled: false, rawAllow: [], domains: [] },
+    });
+    await Bun.write(join(tempDir, ".git", "info", "exclude"), ".itsybitsy/\nhome/\n.claude/settings.local.json\n");
+    await git("-C", tempDir, "worktree", "add", "-b", `agent/${id}`, worktree);
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify(agent.meta));
+    await Bun.write(join(worktree, ".claude", "settings.local.json"), JSON.stringify({
+      permissions: { allow: ["Read"], deny: ["Write"] },
+    }));
+    await Bun.write(join(agentDir, "settings.local.json"), JSON.stringify({
+      permissions: { allow: ["Write"], deny: [] },
+    }));
+    await Bun.write(join(worktree, "tracked.txt"), "merged work\n");
+    await git("-C", worktree, "commit", "-am", "agent changes");
+    const preRebaseHead = await git("-C", worktree, "rev-parse", "HEAD");
+    await Bun.write(join(tempDir, "target.txt"), "target work\n");
+    await git("-C", tempDir, "add", "target.txt");
+    await git("-C", tempDir, "commit", "-m", "target changes before merge");
+    const mergeBase = await git("-C", tempDir, "rev-parse", "HEAD");
+
+    const spawn = successRunner();
+    const runner: SpawnFn = (cmd, opts) => cmd[0] === "git"
+      ? Bun.spawn(cmd, { ...opts, stdout: "pipe", stderr: "pipe" }) as SpawnResult
+      : spawn(cmd, opts);
+    lifecycleSpawnCtx.set(runner);
+    setMergeSpawnRunner(runner);
+    setRehireSpawnRunner(runner);
+    setNukeResumeSpawnRunner(runner);
+
+    expect(await mergeAgent(agent, tempDir)).toMatchObject({ ok: true, stderr: "" });
+    expect(await Bun.file(join(agentDir, "meta.json")).exists()).toBe(false);
+    expect(await Bun.file(join(tempDir, "tracked.txt")).text()).toBe("merged work\n");
+    const mergedAgentHead = await git("-C", tempDir, "log", "-1", "--format=%H", "--grep=^agent changes$");
+    expect(mergedAgentHead).not.toBe(preRebaseHead);
+    expect(await git("-C", tempDir, "rev-parse", `${mergedAgentHead}^`)).toBe(mergeBase);
+    await Bun.write(join(tempDir, "tracked.txt"), "new target change\n");
+    await git("-C", tempDir, "commit", "-am", "advance target");
+
+    expect(await rehireAgent(id)).toMatchObject({ ok: true, stdout: expect.stringContaining(`Rehired agent: ${id}`) });
+    expect(await git("-C", worktree, "branch", "--show-current")).toBe(`agent/${id}`);
+    expect(await git("-C", worktree, "rev-parse", "HEAD")).toBe(mergedAgentHead);
+    expect(await Bun.file(join(worktree, "tracked.txt")).text()).toBe("merged work\n");
+    expect(await Bun.file(join(tempDir, "tracked.txt")).text()).toBe("new target change\n");
+    expect((await readAgentMeta(agentDir)).meta?.session_id).toBe(sessionId);
+    expect(await Bun.file(join(worktree, ".claude", "settings.local.json")).json()).toMatchObject({
+      permissions: { allow: ["Read"], deny: ["Write"] },
+    });
+    expect(await Bun.file(join(agentDir, "resume.sh")).text()).toContain(`--resume "${sessionId}"`);
+    expect(await Bun.file(join(agentDir, "exit-check.sh")).text()).toContain("Agent session ended");
+  });
 
   test("rehire and resume restore the archived queue key after the repo name changes", async () => {
     const id = "agent-rehire";
@@ -3148,11 +3208,13 @@ describe("retire → rehire recovery", () => {
     const id = "agent-return";
     const queueKey = `studio/registered/${id}`;
     const { archiveDir } = await plantRehirableArchive(id, { queueKey });
-    await rm(join(archiveDir, "exit-check.sh"));
+    const exitScript = join(archiveDir, "exit-check.sh");
+    await rm(exitScript);
+    await symlink(join(archiveDir, "meta.json"), exitScript);
     setRehireSpawnRunner(successRunner());
 
     const result = await rehireAgent(id);
-    expect(result.stderr).toContain("retirement archive is missing exit-check.sh");
+    expect(result.stderr).toContain(`archived runtime file is not a regular file: ${exitScript}`);
     expect(existsSync(join(tempDir, "home", ".itsybitsy", "agents", queueKey))).toBe(false);
     expect(existsSync(join(tempDir, ".itsybitsy", "agents", id))).toBe(false);
   });
@@ -5567,6 +5629,7 @@ describe("mergeAgent (native)", () => {
   afterEach(async () => {
     lifecycleSpawnCtx.reset();
     resetMergeSpawnRunner();
+    resetKillPauseSpawnRunner();
     resetNukeResumeSpawnRunner();
     resetSealCapabilityCommandForTesting();
     setSealDeleteForTesting(null);
@@ -5958,6 +6021,52 @@ describe("mergeAgent (native)", () => {
     expect(MERGE_HEAD_SHA).toHaveLength(40);
   });
 
+  test("a failed rehire snapshot reports the landed merge and leaves the agent open", async () => {
+    const { agent, agentDir, worktreePath } = await makeFixtureAgent(tempDir);
+    const run = makeMergeMock();
+    setMergeSpawnRunner(run);
+    lifecycleSpawnCtx.set((cmd, opts) => cmd.includes("update-ref") && !cmd.includes("-d")
+      ? makeSpawnResult(1, "", "cannot retain HEAD")
+      : run(cmd, opts));
+
+    const result = await mergeAgent(agent, tempDir);
+
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toBe("Merge completed on main, but the agent remains open. Could not prepare rehire archive: cannot retain HEAD");
+    expect(existsSync(worktreePath)).toBe(true);
+    expect(existsSync(join(agentDir, "meta.json"))).toBe(true);
+    expect(existsSync(join(agentDir, ".retirement"))).toBe(false);
+    expect(spawnCalls.some((cmd) => cmd.includes("kill-session") || cmd.includes("-D"))).toBe(false);
+  });
+
+  test.each(["archive", "tmux"])("retirement can retry a failed %s step with the worktree intact", async (step) => {
+    const { agent, agentDir, worktreePath } = await makeFixtureAgent(tempDir);
+    const runner = makeMergeMock();
+    lifecycleSpawnCtx.set((cmd, opts) => {
+      if (step === "tmux" && cmd[0] === "tmux") throw new Error("tmux unavailable");
+      return runner(cmd, opts);
+    });
+    setKillPauseSpawnRunner(runner);
+    const prompt = join(agentDir, "prompt.txt");
+    await Bun.write(prompt, "fixture prompt");
+    const copy = fsPromises.cp;
+    const archiveCopy = spyOn(fsPromises, "cp").mockImplementation(async (source, destination, options) => {
+      if (source === prompt && basename(dirname(String(destination))).startsWith(".archive-")) {
+        throw new Error("archive unavailable");
+      }
+      return copy(source, destination, options);
+    });
+    try {
+      expect(await retireAgent(agent)).toMatchObject({ ok: false, stderr: expect.stringContaining(`${step} unavailable`) });
+      expect(existsSync(worktreePath)).toBe(true);
+      expect(existsSync(join(agentDir, ".retirement"))).toBe(false);
+    } finally {
+      archiveCopy.mockRestore();
+    }
+    lifecycleSpawnCtx.set(runner);
+    expect(await retireAgent(agent)).toMatchObject({ ok: true });
+  });
+
   test.each([
     { keep: false, foreign: false }, { keep: true, foreign: false }, { keep: false, foreign: true },
   ])("merge (keep=$keep, foreign=$foreign) checks the current agy transcript", async ({ keep, foreign }) => {
@@ -6058,6 +6167,12 @@ describe("mergeAgent (native)", () => {
     const result = await mergeAgent(agent, tempDir);
     expect(result.ok).toBe(false);
     expect(result.stderr).toContain("sealed-record cleanup failed");
+    expect(result.stderr).toContain("Recovery archive saved at");
+    const archiveRoot = join(tempDir, ".itsybitsy", "archive");
+    const [archiveKey] = await readdir(archiveRoot);
+    const manifest = await Bun.file(join(archiveRoot, archiveKey!, "retirement.json")).json();
+    expect(result.stderr).toContain(manifest.headRef);
+    expect(spawnCalls.some(cmd => cmd.includes("update-ref") && cmd.includes("-d"))).toBe(false);
     expect(await readSealRecord(repoId, id, sealHome)).not.toBeNull();
     expect(await Bun.file(join(agentDir, "meta.json")).exists()).toBe(true);
     expect(await readdir(join(agentDir, "repo")).catch(() => null)).not.toBeNull();
@@ -7193,7 +7308,7 @@ describe("mergeAgent (native)", () => {
       const result = await mergeAgent(agent, tempDir, background ? { onBackgroundPush } : {});
 
       expect(result.ok).toBe(false);
-      expect(result.stderr).toStartWith("Merge completed, but sealed-record cleanup failed:");
+      expect(result.stderr).toContain("sealed-record cleanup failed:");
       expect(result.stderr).toContain("✓ origin: pulled main");
       expect(await readOperationMarker(agentDir)).toBeNull();
       const failure = `origin: ${REJECTED.replace(/\n/g, "\n  ")}`;
@@ -7234,23 +7349,33 @@ describe("mergeAgent (native)", () => {
       await setPushAfterMerge(true);
       const agentDir = await makePushAgentDir();
       useRunner(makePushMock({ rejects: ["origin"] }));
-      const promptPath = join(agentDir, "prompt.txt");
-      await Bun.write(promptPath, "fixture prompt");
-      const copy = fsPromises.cp;
-      const archiveCopy = spyOn(fsPromises, "cp").mockImplementation(async (source, destination, options) => {
-        if (source === promptPath) throw new Error("archive unavailable");
-        return copy(source, destination, options);
+      const { createTeam, addMember, getTeam } = await import("./teams");
+      await createTeam("release", "", 1000);
+      await addMember("release", "agent-abc");
+      const rename = fsPromises.rename;
+      const archiveRename = spyOn(fsPromises, "rename").mockImplementation(async (source, destination) => {
+        if (basename(String(source)).startsWith(".archive-")) {
+          throw new Error("archive unavailable");
+        }
+        return rename(source, destination);
       });
       const agent = makeAgent("agent-abc", tempDir);
+      const repoId = await getRepoId(tempDir);
+      await writeSealRecordDirect(repoId, agent.id, agent.meta as unknown as Record<string, unknown>, userHome());
       const onBackgroundPush = mock((_push: Promise<{ report: string | null; failure?: string }>) => {});
       try {
         const result = await mergeAgent(agent, tempDir, background ? { onBackgroundPush } : {});
 
         expect(result.ok).toBe(false);
         expect(result.exitCode).toBe(1);
-        const localError = "Merge completed on main, but local cleanup failed: archive unavailable\n✓ origin: pulled main";
+        const localError = "Merge completed on main, but the agent remains open. Could not finish closing agent 'agent-abc': archive unavailable\n✓ origin: pulled main";
         expect(result.stderr).toStartWith(localError);
         expect(await readOperationMarker(agentDir)).toBeNull();
+        expect(existsSync(join(agentDir, "repo"))).toBe(true);
+        expect(existsSync(join(agentDir, ".retirement"))).toBe(false);
+        expect(await readdir(join(tempDir, ".itsybitsy", "archive"))).toEqual([]);
+        expect(await readSealRecord(repoId, agent.id, userHome())).not.toBeNull();
+        expect((await getTeam("release"))?.members).toEqual([agent.id]);
         const failure = `origin: ${REJECTED.replace(/\n/g, "\n  ")}`;
         const retry = `Run \`ib push ${agent.repoRegistryName}\` to push it.`;
         if (background) {
@@ -7263,7 +7388,7 @@ describe("mergeAgent (native)", () => {
           expect(result.stderr).toEndWith(retry);
         }
       } finally {
-        archiveCopy.mockRestore();
+        archiveRename.mockRestore();
       }
     });
 
@@ -19004,6 +19129,7 @@ describe("long-running-op guard", () => {
       if (s.includes("branch") && s.includes("--show-current")) return makeSpawnResult(0, "main");
       if (s.includes("show-ref") && s.includes("--verify")) return makeSpawnResult(0);
       if (s.includes("log") && s.includes("--oneline")) return makeSpawnResult(0, "abc1234 commit\n");
+      if (cmd.includes("rev-parse") && cmd.at(-1) === "HEAD") return makeSpawnResult(0, "a".repeat(40));
       if (s.includes("has-session")) return makeSpawnResult(1);
       if (cmd[0] === "pgrep") return makeSpawnResult(1);
       return makeSpawnResult();
@@ -19568,6 +19694,7 @@ describe("teams: teardown leave-notices (retire / merge / nuke)", () => {
       if (cmdStr.includes("branch") && cmdStr.includes("--show-current")) return makeSpawnResult(0, "main");
       if (cmdStr.includes("show-ref") && cmdStr.includes("--verify")) return makeSpawnResult(0);
       if (cmdStr.includes("log") && cmdStr.includes("--oneline")) return makeSpawnResult(0, "abc0 commit 0");
+      if (cmd.includes("rev-parse") && cmd.at(-1) === "HEAD") return makeSpawnResult(0, "a".repeat(40));
       if (cmd.includes("rebase")) return makeSpawnResult(0, "");
       if (cmd.includes("checkout")) return makeSpawnResult(0);
       if (cmd.includes("merge") && (cmd.includes("--ff-only") || cmd.includes("--no-ff"))) return makeSpawnResult(0);

@@ -594,13 +594,14 @@ export async function retireAgent(agent: Agent): Promise<IbCommandResult> {
       removeSandboxProfile(agentDir);
     });
   } catch (err) {
+    if (preparedRetirement) {
+      await cleanupPreparedRetirement(agent.repoPath, preparedRetirement);
+    }
     return {
       ok: false,
       exitCode: 1,
       stdout: "",
-      stderr:
-        `Retirement teardown failed; recovery payload was preserved: ` +
-        `${err instanceof Error ? err.message : String(err)}`,
+      stderr: `Retirement teardown failed: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
   if (!teardown.ok) {
@@ -4522,7 +4523,7 @@ export async function mergeAgent(
       const status = landed ? `Merge completed on ${targetBranch}, but the agent remains open. ` : "";
       return {
         ok: false, exitCode: 1, stdout: "",
-        stderr: withPullReport(`${status}Could not archive agent '${agent.id}': ${detail}`),
+        stderr: withPullReport(`${status}Could not finish closing agent '${agent.id}': ${detail}`),
       };
     }
 

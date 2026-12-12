@@ -676,7 +676,7 @@ async function writeAgentArchive(
   { preparedRetirement, transcriptCheckout, keepOperationMarker, afterPublish }: ArchiveAgentOptions,
 ): Promise<ArchiveAgentResult> {
   // With recovery data, wait until the files are staged before pruning teams.
-  const prunedTeams = preparedRetirement ? [] : await pruneAgentFromAllTeams(agentId);
+  let prunedTeams = preparedRetirement ? [] : await pruneAgentFromAllTeams(agentId);
 
   // Check if there's anything to archive
   const hasOutput = await Bun.file(join(agentDir, "output.log")).exists().catch(() => false);
@@ -765,9 +765,14 @@ async function writeAgentArchive(
   // Recoverable worktrees use the settings captured from the checkout. A
   // previous teardown attempt may have left a stale copy in the agent dir.
   const settingsSource = preparedRetirement?.manifest.worktree
-    ? join(preparedRetirement.payloadDir, RUNTIME_DIR, "settings.local.json")
+    ? transcriptCheckout
+      ? join(transcriptCheckout, ".claude", "settings.local.json")
+      : join(preparedRetirement.payloadDir, RUNTIME_DIR, "settings.local.json")
     : join(agentDir, "settings.local.json");
   if (await Bun.file(settingsSource).exists().catch(() => false)) {
+    if (preparedRetirement && !(await lstat(settingsSource)).isFile()) {
+      throw new Error(`settings.local.json is not a regular file: ${settingsSource}`);
+    }
     await transferArchiveFile(settingsSource, join(archiveFolder, "settings.local.json"), !!preparedRetirement);
   }
 
@@ -821,32 +826,29 @@ async function writeAgentArchive(
       );
     }
 
-    prunedTeams.push(...await pruneAgentFromAllTeams(agentId));
-    const manifest: RetirementManifestV1 = {
-      ...preparedRetirement.manifest,
-      prunedTeams,
-    };
+    let published = false;
     try {
-      await Bun.write(
-        join(archiveFolder, RETIREMENT_MANIFEST_FILE),
-        JSON.stringify(manifest, null, 2) + "\n",
-      );
-      await rename(archiveFolder, archivePath);
-      try {
-        await afterPublish?.();
-      } catch (err) {
-        // A failed helper response can leave the seal removed. Keep the
-        // published archive and its retained ref for recovery in that case.
-        const detail = err instanceof Error ? err.message : String(err);
-        throw new Error(`${detail}. Recovery archive saved at ${archivePath}`);
-      }
+      prunedTeams = await pruneAgentFromAllTeams(agentId, async (removed) => {
+        const manifest: RetirementManifestV1 = { ...preparedRetirement.manifest, prunedTeams: [...removed] };
+        await Bun.write(join(archiveFolder, RETIREMENT_MANIFEST_FILE), JSON.stringify(manifest, null, 2) + "\n");
+        await rename(archiveFolder, archivePath);
+        published = true;
+      });
+      await afterPublish?.();
     } catch (err) {
+      if (!published) throw err;
+      // A failed helper response can leave the seal removed. Keep the
+      // published archive and its ref, and restore the live roster if pruned.
+      const restorationErrors: string[] = [];
       for (const { team, id } of prunedTeams) {
         await addMember(team, id).catch((error) => {
-          logWarning(`Could not restore '${id}' to team '${team}' after archive failure: ${error instanceof Error ? error.message : String(error)}`);
+          restorationErrors.push(`Could not restore '${id}' to team '${team}': ${error instanceof Error ? error.message : String(error)}`);
         });
       }
-      throw err;
+      const detail = err instanceof Error ? err.message : String(err);
+      const { headRef } = preparedRetirement.manifest;
+      const saved = `Recovery archive saved at ${archivePath}${headRef ? ` (retained HEAD ${headRef})` : ""}.`;
+      throw new Error([`${detail}. ${saved} Retry the close after resolving the error.`, ...restorationErrors].join("\n"));
     }
     await rm(preparedRetirement.payloadDir, { recursive: true, force: true }).catch((err) => {
       warnings.push(`Warning: could not remove prepared archive ${preparedRetirement.payloadDir}: ${err.message}`);
@@ -996,14 +998,17 @@ export async function teardownAgent(
     await logAgent(agentDir, "Killed tmux session");
   }
 
-  // 5. Copy settings.local.json before removing worktree
-  const settingsPath = join(agentDir, "repo", ".claude", "settings.local.json");
-  try {
-    if (await Bun.file(settingsPath).exists()) {
-      const content = await Bun.file(settingsPath).text();
-      await Bun.write(join(agentDir, "settings.local.json"), content);
-    }
-  } catch { /* ignore */ }
+  // 5. Historical archives move settings from the agent directory after the
+  // worktree is gone. Recoverable archives read the checkout directly.
+  if (!preparedRetirement) {
+    const settingsPath = join(agentDir, "repo", ".claude", "settings.local.json");
+    try {
+      if (await Bun.file(settingsPath).exists()) {
+        const content = await Bun.file(settingsPath).text();
+        await Bun.write(join(agentDir, "settings.local.json"), content);
+      }
+    } catch { /* ignore */ }
+  }
 
   // D5 teardown (SPEC-ANTIGRAVITY-CLI.md): drop the worktree from agy's
   // trustedWorkspaces BEFORE it is removed (so realpath still resolves). The

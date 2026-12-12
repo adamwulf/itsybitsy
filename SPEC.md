@@ -229,7 +229,7 @@ snapshot:
    b. Capture tmux pane output to `output.log`
    c. Kill Claude process (SIGTERM → wait 2s → SIGKILL if still alive)
    d. Kill tmux session
-   e. Copy `settings.local.json` from worktree to agent dir
+   e. Capture the stopped worktree's `settings.local.json` for the archive
    f. Archive artifacts and publish the versioned `retirement.json` recovery manifest
    g. Remove git worktree (`git worktree remove --force`, fallback to `rm -rf`)
    h. Delete git branch (`git branch -D agent/<id>`)
@@ -609,7 +609,9 @@ After merging, including when there are zero commits to merge:
    settings, and publish the recovery archive. If this step fails, report the
    error and retain the worktree and branch for retry. A landed merge stays
    on the target branch. If seal cleanup fails after publication, keep the
-   archive and report its path with the error.
+   archive and report its path and retained ref with the error. Retry the
+   closing merge after resolving the error. To resume the live agent instead
+   after the seal was removed, restore its seal with `ib sandbox refresh`.
 5. Remove git worktree
 6. Delete git branch
 7. Remove questions for this agent
@@ -792,7 +794,7 @@ After installing the updated `ib`, relaunch `ib watch` with that binary. With th
         start.sh                     # Tmux startup script
         exit-check.sh                # Post-session interactive check
         resume.sh                    # Resume startup script (created on resume)
-        settings.local.json          # Copied from worktree on retire/nuke; bash skips this during merge but TS copies it (see §3.5 callout)
+        settings.local.json          # Staged from the worktree during historical teardown
         .claude/
           settings.local.json        # Live worktree:false Claude settings, passed with --settings
         output.log                   # Captured tmux output (on retire/merge)

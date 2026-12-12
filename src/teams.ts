@@ -567,11 +567,13 @@ export async function removeMember(
  */
 export async function pruneAgentFromAllTeams(
   agentId: string,
+  beforeWrite?: (removed: ReadonlyArray<{ team: string; id: string }>) => Promise<void>,
 ): Promise<Array<{ team: string; id: string }>> {
   // Unlocked pre-check: if the agent is in no team, do nothing and never lock.
   const snapshot = await readTeams();
   const hasAnyHit = Object.values(snapshot.teams).some((t) => t.members.includes(agentId));
   if (!hasAnyHit) {
+    await beforeWrite?.([]);
     return [];
   }
   // A hit exists — upgrade to a locked re-read + write so concurrent mutations
@@ -584,6 +586,7 @@ export async function pruneAgentFromAllTeams(
         removed.push({ team: teamName, id: agentId });
       }
     }
+    await beforeWrite?.(removed);
     return removed;
   });
 }

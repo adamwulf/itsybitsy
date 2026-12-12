@@ -1919,7 +1919,7 @@ describe("system Codex coordinator lifecycle", () => {
   const firstId = "11111111-1111-1111-1111-111111111111";
   const readyPane = "╭─ OpenAI Codex (v0.174.0) ─╮\n\n›\n\n  gpt-5.4 high · Context 25% left\n";
   const framed = (draft: string) => `\x1b[200~${draft}\x1b[201~\r`;
-  const startupScriptOf = (cmd: string[]) => /^exec \/usr\/bin\/env -u BASH_ENV -u ENV \/bin\/bash '([^']+)'$/.exec(cmd.at(-2) ?? "")?.[1];
+  const startupScriptOf = (body: string) => /coordinator-codex-start-[a-f0-9-]+\.sh/.exec(body)?.[0];
   let account: string;
   let home: string;
   let oldPath: string | undefined;
@@ -1945,7 +1945,9 @@ describe("system Codex coordinator lifecycle", () => {
   let paneInMode: boolean;
   let paneDead: boolean;
   let exitOnHandoff: boolean;
+  let loseNativeOnHandoff: boolean;
   let replaceBeforeBinding: boolean;
+  let replaceBeforeLaunchInput: boolean;
   let receipt: string;
   let loseSubmitReply: boolean;
   let onStage: (() => void) | null;
@@ -1996,7 +1998,8 @@ describe("system Codex coordinator lifecycle", () => {
     panePid = 101;
     originalPane = "%22";
     paneInMode = false;
-    paneDead = exitOnHandoff = replaceBeforeBinding = false;
+    paneDead = exitOnHandoff = loseNativeOnHandoff = false;
+    replaceBeforeBinding = replaceBeforeLaunchInput = false;
     loseSubmitReply = false;
     onStage = null;
     buffers = new Map();
@@ -2062,7 +2065,9 @@ describe("system Codex coordinator lifecycle", () => {
         const body = cmd.at(-1)!;
         const buffer = /paste-buffer -drS -b (\S+)/.exec(body)?.[1];
         if (body.endsWith("ib-startup-ready") && exitOnHandoff) paneDead = true;
+        if (body.endsWith("ib-startup-ready") && loseNativeOnHandoff) nativePid++;
         if (body.endsWith("ib-startup-bound") && replaceBeforeBinding) panePid++;
+        if (body.endsWith("ib-startup-sent") && replaceBeforeLaunchInput) panePid++;
         const matches = hasSession && cmd[7] === originalPane && cmd[8]?.includes(`#{==:#{pane_pid},${panePid}}`) &&
           (!cmd[8].includes("@ib-system-codex-launch") || cmd[8].includes(`#{==:#{@ib-system-codex-launch},${launchNonce}}`)) &&
           (!paneDead || !cmd[8].includes("#{==:#{pane_dead},0}"));
@@ -2072,6 +2077,12 @@ describe("system Codex coordinator lifecycle", () => {
         } else if (body.endsWith("ib-startup-bound")) {
           launchNonce = /@ib-system-codex-launch (\S+)/.exec(body)![1]!;
           stdout = "ib-startup-bound";
+        } else if (body.endsWith("ib-startup-sent")) {
+          const script = readFileSync(join(home, startupScriptOf(body)!), "utf8");
+          startupScripts.push(script);
+          screenCommand = launcherCommand;
+          if (resumeFails) output = script.includes("'resume'") ? "cannot find saved session" : readyPane;
+          stdout = "ib-startup-sent";
         } else if (body === `kill-pane -t ${originalPane}`) {
           screenCommand = "bash";
           hasSession = false;
@@ -2112,11 +2123,6 @@ describe("system Codex coordinator lifecycle", () => {
           if (loseSubmitReply) code = 1;
           else stdout = "ib-input-sent";
         }
-      } else if (cmd.includes("send-keys") && cmd.some(arg => arg.includes("exec /usr/bin/env"))) {
-        const script = readFileSync(startupScriptOf(cmd)!, "utf8");
-        startupScripts.push(script);
-        screenCommand = launcherCommand;
-        if (resumeFails) output = script.includes("'resume'") ? "cannot find saved session" : readyPane;
       } else if (cmd.includes("display-message")) {
         const target = cmd[cmd.indexOf("-t") + 1];
         const pane = target === originalPane ? target : selectedPane;
@@ -2160,13 +2166,13 @@ describe("system Codex coordinator lifecycle", () => {
       ["codex-pre-model-request", "@system", "--dry-run"],
     ]);
     expect(calls.findIndex(cmd => cmd[1] === "hooks")).toBeLessThan(calls.findIndex(cmd => cmd.includes("new-session")));
-    const retain = calls.findIndex(cmd => cmd.includes("remain-on-exit") && cmd.at(-1) === "on");
+    const retain = calls.findIndex(cmd => cmd.at(-1)?.includes("remain-on-exit on"));
     expect(retain).toBeGreaterThanOrEqual(0);
-    expect(retain).toBeLessThan(calls.findIndex(cmd => cmd.includes("send-keys")));
+    expect(retain).toBeLessThan(calls.findIndex(cmd => cmd.at(-1)?.endsWith("ib-startup-sent")));
     expect(calls.some(cmd => cmd.at(-1) === "set-option -pu -t %22 remain-on-exit ; display-message -p ib-startup-ready")).toBe(true);
-    const sendKeys = calls.find(cmd => cmd.includes("send-keys"))!;
-    expect(sendKeys.at(-2)!.length).toBeLessThan(250);
-    expect(existsSync(startupScriptOf(sendKeys)!)).toBe(false);
+    const sendKeys = calls.find(cmd => cmd.at(-1)?.endsWith("ib-startup-sent"))!.at(-1)!;
+    expect(sendKeys.length).toBeLessThan(350);
+    expect(existsSync(join(home, startupScriptOf(sendKeys)!))).toBe(false);
     const launchKeys = startupScripts[0]!;
     expect(launchKeys).toContain("exec /usr/bin/env");
     expect(launchKeys).toContain(`HOME='${account}'`);
@@ -2371,8 +2377,8 @@ describe("system Codex coordinator lifecycle", () => {
     coordinatorSpawnCtx.set((cmd, opts) => {
       if (cmd[0] !== "tmux" && cmd[0] !== join(account, "tmux")) return mock(cmd, opts);
       const args = cmd.slice(cmd[1] === "-S" ? 3 : 1);
-      if (args.includes("send-keys")) {
-        expect(readFileSync(startupScriptOf(args)!, "utf8")).toContain(`'${executable}'`);
+      if (args.at(-1)?.endsWith("ib-startup-sent")) {
+        expect(readFileSync(join(home, startupScriptOf(args.at(-1)!)!), "utf8")).toContain(`'${executable}'`);
       }
       const proc = Bun.spawn([realTmux!, "-f", "/dev/null", "-S", socket, ...args], {
         stdin: "ignore", stdout: "pipe", stderr: "pipe",
@@ -2536,6 +2542,15 @@ describe("system Codex coordinator lifecycle", () => {
     expect(hasSession).toBe(false);
   });
 
+  test("checks the native Codex process again when its launcher survives the handoff", async () => {
+    await select("lmstudio:local/model");
+    launcherCommand = "node";
+    loseNativeOnHandoff = true;
+    await expect(ensureSystemCoordinator()).rejects.toThrow("Could not verify the native Codex process at startup handoff");
+    expect(hasSession).toBe(false);
+    expect(await Bun.file(join(home, "watch.log")).text()).not.toContain("ready mode=");
+  });
+
   test("avoids binding, capturing, or killing a replacement in the original pane slot", async () => {
     await select("codex:gpt-5.4");
     replaceBeforeBinding = true;
@@ -2546,8 +2561,17 @@ describe("system Codex coordinator lifecycle", () => {
     const dump = await Bun.file(join(home, dumps[0]!)).text();
     expect(dump).toContain("Pane output unavailable");
     expect(dump).not.toContain(output);
-    expect(calls.some(cmd => cmd.includes("send-keys"))).toBe(false);
+    expect(calls.some(cmd => cmd.at(-1)?.endsWith("ib-startup-sent"))).toBe(false);
     expect(await Bun.file(join(home, "coordinator-codex-launch.json")).exists()).toBe(false);
+    expect(hasSession).toBe(true);
+  });
+
+  test("withholds startup input from a pane respawned after binding", async () => {
+    await select("codex:gpt-5.4");
+    replaceBeforeLaunchInput = true;
+    await expect(ensureSystemCoordinator()).rejects.toThrow("Could not send startup input to the original Codex pane");
+    expect(startupScripts).toHaveLength(0);
+    expect((await readdir(home)).some(name => name.startsWith("coordinator-codex-start-"))).toBe(false);
     expect(hasSession).toBe(true);
   });
 

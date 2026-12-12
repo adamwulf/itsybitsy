@@ -1948,6 +1948,8 @@ describe("system Codex coordinator lifecycle", () => {
   let loseNativeOnHandoff: boolean;
   let replaceBeforeBinding: boolean;
   let replaceBeforeLaunchInput: boolean;
+  let creationHookFails: boolean;
+  let cleanupThrows: boolean;
   let receipt: string;
   let loseSubmitReply: boolean;
   let onStage: (() => void) | null;
@@ -2000,6 +2002,7 @@ describe("system Codex coordinator lifecycle", () => {
     paneInMode = false;
     paneDead = exitOnHandoff = loseNativeOnHandoff = false;
     replaceBeforeBinding = replaceBeforeLaunchInput = false;
+    creationHookFails = cleanupThrows = false;
     loseSubmitReply = false;
     onStage = null;
     buffers = new Map();
@@ -2027,6 +2030,7 @@ describe("system Codex coordinator lifecycle", () => {
     coordinatorSpawnCtx.set((cmd, opts) => {
       calls.push(cmd);
       let stdout = "";
+      let stderr = "";
       let code = 0;
       let hookCompletion = Promise.resolve();
       if (cmd[1] === "--version") stdout = cliVersion;
@@ -2042,6 +2046,10 @@ describe("system Codex coordinator lifecycle", () => {
         hasSession = true;
         paneDead = false;
         pin = receipt = conversation = "";
+        if (creationHookFails) {
+          code = 1;
+          stderr = "fixture after-new-session hook failed";
+        }
       } else if (cmd.includes("kill-pane") || cmd.includes("kill-session")) {
         screenCommand = "bash";
         hasSession = false;
@@ -2084,6 +2092,7 @@ describe("system Codex coordinator lifecycle", () => {
           if (resumeFails) output = script.includes("'resume'") ? "cannot find saved session" : readyPane;
           stdout = "ib-startup-sent";
         } else if (body === `kill-pane -t ${originalPane}`) {
+          if (cleanupThrows) throw new Error("fixture tmux cleanup timed out");
           screenCommand = "bash";
           hasSession = false;
         } else if (body.includes("capture-pane") && body.includes("ib-startup")) {
@@ -2131,7 +2140,7 @@ describe("system Codex coordinator lifecycle", () => {
           stdout = `ib-coordinator\t${pane}\t0\t${panePid}\t${screenCommand}\t${launchNonce}\t${pin}`;
         } else stdout = screenCommand;
       } else if (cmd.includes("capture-pane")) stdout = output;
-      return { stdout: mockStream(stdout), stderr: emptyStream(), exited: hookCompletion.then(() => code) };
+      return { stdout: mockStream(stdout), stderr: mockStream(stderr), exited: hookCompletion.then(() => code) };
     });
   });
 
@@ -2573,6 +2582,27 @@ describe("system Codex coordinator lifecycle", () => {
     expect(startupScripts).toHaveLength(0);
     expect((await readdir(home)).some(name => name.startsWith("coordinator-codex-start-"))).toBe(false);
     expect(hasSession).toBe(true);
+  });
+
+  test("dumps and cleans up a pane created by tmux before its creation hook fails", async () => {
+    await select("codex:gpt-5.4");
+    creationHookFails = true;
+    await expect(ensureSystemCoordinator()).rejects.toThrow("fixture after-new-session hook failed");
+    const dumps = (await readdir(home)).filter(name => name.startsWith("coordinator-codex-startup-fail-"));
+    expect(dumps).toHaveLength(1);
+    expect(await Bun.file(join(home, dumps[0]!)).text()).toContain("fixture after-new-session hook failed");
+    expect(startupScripts).toHaveLength(0);
+    expect(hasSession).toBe(false);
+  });
+
+  test("reports the startup error even when tmux cleanup throws", async () => {
+    await select("codex:gpt-5.4");
+    output = "login required";
+    cleanupThrows = true;
+    await expect(ensureSystemCoordinator()).rejects.toThrow(/did not reach a verified ready prompt.*fixture tmux cleanup timed out/);
+    const dumps = (await readdir(home)).filter(name => name.startsWith("coordinator-codex-startup-fail-"));
+    expect(dumps).toHaveLength(1);
+    expect(await Bun.file(join(home, dumps[0]!)).text()).toContain("login required");
   });
 
   test("replaces a failed saved-session resume with a fresh Codex pane", async () => {

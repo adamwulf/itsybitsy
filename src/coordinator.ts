@@ -1805,6 +1805,7 @@ async function launchSystemCodex(
   generation: number,
   provider: CoordinatorTmux | null,
   retryAfterResumeFailure: boolean,
+  creationError?: string,
 ): Promise<ReadyCoordinatorLaunch | null> {
   const saved = readSystemCodexSession();
   const resumeId = !retryAfterResumeFailure && saved?.hookReady && saved.model === selection.model ? saved.sessionId : undefined;
@@ -1812,12 +1813,21 @@ async function launchSystemCodex(
   let launch: SystemCodexPane | undefined;
   let scriptPath: string | undefined;
   try {
+    if (creationError) throw new Error(creationError);
     if (!provider?.panePid) throw new Error("tmux did not report the original system Codex pane, socket, and process");
     const bound = await runBoundCoordinatorTmux(provider, [
       "if-shell", "-F", "-t", provider.paneId, originalCoordinatorPaneCondition(provider),
-      `set-option -p -t ${provider.paneId} remain-on-exit on ; set-option -p -t ${provider.paneId} ${CODEX_PANE_LAUNCH} ${launchId} ; display-message -p ib-startup-bound`,
+      [
+        `set-option -p -t ${provider.paneId} remain-on-exit on`,
+        `set-option -w -t ${provider.paneId} history-limit 50000`,
+        `set-option -w -t ${provider.paneId} window-size manual`,
+        `set-option -p -t ${provider.paneId} ${CODEX_PANE_LAUNCH} ${launchId}`,
+        "display-message -p ib-startup-bound",
+      ].join(" ; "),
     ]);
-    if (bound.code !== 0 || bound.text.trim() !== "ib-startup-bound") throw new Error("Could not bind the original system Codex pane");
+    if (bound.code !== 0 || bound.text.trim() !== "ib-startup-bound") {
+      throw new Error(`Could not bind the original system Codex pane${bound.error.trim() ? `: ${bound.error.trim()}` : ""}`);
+    }
     const startedAt = processStartEpochSecondsCtx.fn(provider.panePid);
     if (!startedAt) throw new Error("Could not read the original system Codex pane process start time");
     if (generation !== launchGeneration) return null;
@@ -1830,6 +1840,7 @@ async function launchSystemCodex(
       launchId,
       resumeId,
     };
+    rmSync(coordinatorTmuxPath(), { force: true });
     writeCoordinatorRecord(codexLaunchPath(), launch);
     const argv = [selection.executable, ...(resumeId ? ["resume", resumeId] : []), ...selection.args];
     const { SYSTEM_CODEX_LAUNCH_ENV } = await import("./peers/remote-start-caller");
@@ -1857,6 +1868,8 @@ async function launchSystemCodex(
     const ready = await waitForSystemCodexReady(generation, launch);
     if (generation !== launchGeneration) return null;
     if (!ready) throw new Error("System Codex coordinator did not reach a verified ready prompt. Check the Codex CLI login, model, and support for its inline hooks.");
+    if (!await verifySystemCodexPane(launch, false)) throw new Error("Could not verify the native Codex process at startup handoff");
+    if (generation !== launchGeneration) return null;
     const restored = await runBoundCoordinatorTmux(launch, [
       "if-shell", "-F", "-t", launch.paneId, codexPaneCondition(launch),
       `set-option -pu -t ${launch.paneId} remain-on-exit ; display-message -p ib-startup-ready`,
@@ -1874,13 +1887,22 @@ async function launchSystemCodex(
   } catch (error) {
     if (generation !== launchGeneration) return null;
     const binding = launch ?? provider;
-    const warning = await recordSystemCodexStartupFailure(selection.model, binding, launch, resumeId, error);
+    let warning = await recordSystemCodexStartupFailure(selection.model, binding, launch, resumeId, error);
     if (generation !== launchGeneration) return null;
+    let cleanupFailed = false;
     if (binding?.panePid !== undefined) {
-      await runBoundCoordinatorTmux(binding, [
-        "if-shell", "-F", "-t", binding.paneId, codexStartupPaneCondition(binding),
-        `kill-pane -t ${binding.paneId}`,
-      ]);
+      try {
+        const cleanup = await runBoundCoordinatorTmux(binding, [
+          "if-shell", "-F", "-t", binding.paneId, codexStartupPaneCondition(binding),
+          `kill-pane -t ${binding.paneId}`,
+        ]);
+        if (cleanup.code !== 0) throw new Error(cleanup.error.trim() || `tmux exited with status ${cleanup.code}`);
+      } catch (cleanupError) {
+        cleanupFailed = true;
+        const detail = `Could not remove the failed Codex startup pane: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
+        logToWatchLog(`[coordinator] ${detail}`);
+        warning = warning ? `${warning}. ${detail}` : detail;
+      }
     }
     if (generation !== launchGeneration) return null;
     let failure = error;
@@ -1897,7 +1919,11 @@ async function launchSystemCodex(
         }
         return replacement;
       } catch (retryError) {
-        failure = retryError;
+        if (cleanupFailed) {
+          logToWatchLog(`[coordinator] Fresh Codex retry failed after startup pane cleanup failed: ${String(retryError)}`);
+        } else {
+          failure = retryError;
+        }
       }
     } else if (readSystemCodexSession()?.launchId === launchId) {
       if (saved) writeCoordinatorRecord(codexSessionPath(), saved);
@@ -2049,10 +2075,15 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   // Codex waits for the private launcher path before running any shell startup
   // files. That lets us arm retention on the exact pane returned here.
   const command = selection.cli === "claude" ? ["bash"] : CODEX_STARTUP_SHELL;
-  const { exitCode, stdout: created } = await coordinatorSpawnCtx.run([
+  const { exitCode, stdout: created, stderr } = await coordinatorSpawnCtx.run([
     executable ?? "tmux", "-u", "new-session", "-P", "-F", "#{pane_id}\t#{socket_path}\t#{pane_pid}", "-d", "-x", String(coordTmuxWidth), "-s", IB_COORDINATOR_SESSION, "-c", home, ...command,
   ]);
-  if (exitCode !== 0) {
+  const [createdPane, socket, rawPid] = created.split("\t");
+  const paneId = createdPane && /^%\d+$/.test(createdPane) ? createdPane : null;
+  const pid = Number(rawPid);
+  const provider = executable && isAbsolute(executable) && socket && isAbsolute(socket) && paneId
+    ? { executable, socket, paneId, panePid: Number.isSafeInteger(pid) && pid > 1 ? pid : undefined } : null;
+  if (exitCode !== 0 && (selection.cli === "claude" || !provider?.panePid)) {
     if (await tmuxSessionExists()) {
       await adoptSystemCoordinator();
       return null;
@@ -2061,20 +2092,18 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   }
   if (beforeLaunch !== launchGeneration) return null;
   const generation = ++launchGeneration;
-  rmSync(coordinatorTmuxPath(), { force: true });
   coordinatorPaneWarning = null;
   paneRegistration = Promise.resolve();
+  if (selection.cli !== "claude") {
+    // A tmux hook can fail after new-session has created and identified the
+    // pane. Preserve that failure instead of adopting our waiting bootstrap.
+    const creationError = exitCode !== 0
+      ? `tmux failed after creating the Codex pane: ${stderr.trim() || `exit ${exitCode}`}` : undefined;
+    return await launchSystemCodex(selection, generation, provider, retryAfterResumeFailure, creationError);
+  }
+  rmSync(coordinatorTmuxPath(), { force: true });
   await coordinatorSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION), "history-limit", "50000"]);
   await coordinatorSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION), "window-size", "manual"]);
-
-  const [createdPane, socket, rawPid] = created.split("\t");
-  const paneId = createdPane && /^%\d+$/.test(createdPane) ? createdPane : null;
-  const pid = Number(rawPid);
-  const provider = executable && isAbsolute(executable) && socket && isAbsolute(socket) && paneId
-    ? { executable, socket, paneId, panePid: Number.isSafeInteger(pid) && pid > 1 ? pid : undefined } : null;
-  if (selection.cli !== "claude") {
-    return await launchSystemCodex(selection, generation, provider, retryAfterResumeFailure);
-  }
   if (hasSystemCodexLaunchRecord(home)) {
     await writeClearedMarker();
     if (generation !== launchGeneration) return null;

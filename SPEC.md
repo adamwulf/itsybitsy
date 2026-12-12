@@ -1460,6 +1460,8 @@ When upgrading from a build that predates watchdog ownership, let the old watchd
 
 > [^callout] TS has no `--quiet` mode; a managerless agent with a recorded spawner sends watchdog notices to that spawner. For a primary or human spawn with neither owner field set, waiting reminders appear in the operator’s `watch.log`. The primary status context and dashboard continue to show the agent’s state. The per-agent TS watchdog adds a tmux session grace period (10s) as an additional exit condition not present in bash.
 
+**Codex shell completion.** After a Codex-backed agent ends a turn with `WAITING`, its watchdog checks the live rollout reported by the SessionStart hook. A recorded shell exit while the agent is waiting queues a wakeup through its outbox, even if the shell started in an earlier turn. One notice includes the session IDs and available exit codes for the shells that finish before it is sent. Delivery waits for an empty Codex composer in the verified pane and drops the notice if the agent has already moved on. The watcher reads a bounded tail from the verified session in the configured Codex store. It uses the command-completion records verified with Codex CLI 0.174.0 in paginated history mode. Legacy history omits these records.
+
 ### 8.5.1 Work-in-flight suppression
 
 We suppress upward notification of a waiting agent when that agent has work in flight. "Work in flight" means one of:

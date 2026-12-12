@@ -18,6 +18,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
 import { readRepoAgents, readAgentsOfRepos, isCompacting, isRateLimited, isApiError, isApiErrorRateLimited, isApiTerms, isApiSafeguard, readAgentState, hasBackgroundTasks, anyChildActive, readAgentTransient, updateAgentTransient, mutateAgentMeta, readAgentAck, agentStorageDir, selfProcessStartEpochSeconds } from "./agents";
 import type { Agent, AgentAck } from "./agents";
+import { agentWorktreePath } from "./agents";
 import {
   captureTmuxOutput,
   captureTmuxOutputResult,
@@ -51,6 +52,7 @@ import { OUTBOX_FILENAME, agentOutboxDir } from "./outbox";
 import type { LocalQueueGuard } from "./outbox";
 import { logToWatchLog } from "./watch-log";
 import { isCodexBackedCli, metadataCliOrClaude, type AgentCli } from "./agent-cli";
+import { CodexShellCompletionReader } from "./codex-shell-wakeup";
 import { AGY_HEARTBEAT_FILENAME } from "./hooks/agy-pre-invocation";
 import { classifyClaudeStartupPrompt } from "./coordinator";
 import { isSandboxProxyHealthy, launchSandboxProxyDetached } from "./sandbox-proxy";
@@ -2116,6 +2118,8 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string, lau
   };
   let drainQueued = false;
   let drainWork: Promise<void> | undefined;
+  const codexShellCompletions = isCodexBackedCli(agentCli) ? new CodexShellCompletionReader() : undefined;
+  let queuedShellWakeup: string | undefined;
   const drainNow = (): Promise<void> | undefined => {
     // Coalesce redundant triggers: if a drain is already queued/running, one
     // more pass will pick up anything that arrived meanwhile, so don't pile up.
@@ -2493,6 +2497,27 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string, lau
         archived: false,
         children: [],
       };
+
+      if (resolvedState === "waiting" && currentMeta && codexShellCompletions) {
+        const completion = await codexShellCompletions.read(currentMeta, agentWorktreePath(agent));
+        if (completion) {
+          const { wakeup } = completion;
+          const key = `${wakeup.sessionId}/${wakeup.turnId}`;
+          if (queuedShellWakeup !== key && await isCurrentLaunch()) {
+            const sent = await sendMessage(agent, "Codex background shell completion", {
+              fromAgent: WATCHDOG_SENTINEL,
+              codexShellWakeup: wakeup,
+              queueGuard: {
+                signal: lifetime.signal,
+                beforeAppend: async () => {
+                  if (!await isCurrentLaunch()) throw new Error("Watchdog launch changed before shell wakeup");
+                },
+              },
+            });
+            if (sent.ok) queuedShellWakeup = key;
+          }
+        }
+      }
 
       // Run state handler
       const handler = stateHandlers.get(resolvedState);

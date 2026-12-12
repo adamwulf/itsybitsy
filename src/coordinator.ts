@@ -11,7 +11,7 @@ import { closeSync, openSync, readFileSync, existsSync, mkdirSync, renameSync, r
 import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
 import { botNameStatusNeedsUpdate, syncBotNameStatus } from "./channels/bot-name-status";
-import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureDisplayPane, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx, tmuxCaptureCommand } from "./tmux-poller";
+import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureDisplayPane, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx, tmuxCaptureCommand, tmuxRawPasteFlags } from "./tmux-poller";
 import { clearSystemTurnState, overlaySystemTurnState, readSystemTurnState } from "./system-coordinator-state";
 import { computeAge, hasBackgroundTasks, isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms, processStartEpochSecondsCtx } from "./agents";
 import { STARTUP_MARKERS, claudeLoginCodePrompt, codexFolderTrustSelection, isCodexTmuxOutput, parseState, stripAnsi, stripTrailingBlanks } from "./parse-state";
@@ -1483,11 +1483,9 @@ async function stageSystemCoordinatorDraft(binding: CoordinatorTmux, buffer: str
     "load-buffer", "-b", buffer, "-", ";", "list-commands", "-F", "#{command_list_usage}", "paste-buffer",
   ], `\x1b[200~${draft}\x1b[201~\r`);
   if (load.code !== 0) throw new Error(load.error.trim() || "Could not stage the system coordinator draft");
-  // tmux through 3.6a passes the raw buffer. Newer tmux escapes control
-  // bytes by default and advertises -S to preserve them.
-  const flags = /^\[-([dprS]+)\]/.exec(load.text)?.[1];
-  if (!flags?.includes("r")) throw new Error("Could not determine tmux paste-buffer support");
-  return flags.includes("S") ? "-drS" : "-dr";
+  const flags = tmuxRawPasteFlags(load.text);
+  if (!flags) throw new Error("Could not determine tmux paste-buffer support");
+  return flags;
 }
 
 /** Stage the exact draft and Enter in one private buffer. Codex handles the

@@ -34,8 +34,9 @@ import { join } from "path";
 import { rename, unlink, stat, lstat, readFile, writeFile, open, type FileHandle, rm, rmdir } from "fs/promises";
 import type { RepoEntry } from "./registry";
 import { isPidAliveSinceUncached, selfProcessStartEpochSeconds, type AgentMeta } from "./agents";
+import type { CodexShellWakeup } from "./codex-shell-wakeup";
 import { getCoordinatorHome } from "./coordinator";
-import { isValidAgentId } from "./validation";
+import { isValidAgentId, isValidSessionId } from "./validation";
 
 /** Filename for the per-agent message queue. */
 export const OUTBOX_FILENAME = "outbox.jsonl";
@@ -129,6 +130,8 @@ export interface OutboxMessage {
   watchdogNotice?: WatchdogNotice;
   /** Delivery-time metadata for context-threshold autoprompts so stale prompts are discarded if the agent finished, compacted, or cleared. */
   autoprompt?: AutopromptNotice;
+  /** A shell completion wakeup is bound to the waiting Codex turn. */
+  codexShellWakeup?: CodexShellWakeup;
   /** Fingerprint of the pane and conversation that own a Telegram slash command. */
   systemCommandTarget?: string;
   /** Qualified peer labels can start with @, too. Retain their wire kind for the drainer. */
@@ -230,6 +233,9 @@ export async function enqueueOutbox(
         JSON.stringify(m.autoprompt?.thresholds ?? null) === JSON.stringify(msg.autoprompt?.thresholds ?? null) &&
         m.autoprompt?.template === msg.autoprompt?.template &&
         (m.autoprompt?.isSystemCoordinator === true) === (msg.autoprompt?.isSystemCoordinator === true) &&
+        m.codexShellWakeup?.sessionId === msg.codexShellWakeup?.sessionId &&
+        m.codexShellWakeup?.turnId === msg.codexShellWakeup?.turnId &&
+        m.codexShellWakeup?.waitingSince === msg.codexShellWakeup?.waitingSince &&
         m.systemCommandTarget === msg.systemCommandTarget &&
         m.message === msg.message &&
         m.raw === msg.raw &&
@@ -245,6 +251,7 @@ export async function enqueueOutbox(
       peerSender: msg.peerSender,
       watchdogNotice: msg.watchdogNotice,
       autoprompt: msg.autoprompt,
+      codexShellWakeup: msg.codexShellWakeup,
       ...(msg.systemCommandTarget !== undefined && { systemCommandTarget: msg.systemCommandTarget }),
       raw: msg.raw,
       enqueuedAtMs: msg.enqueuedAtMs ?? Date.now(),
@@ -297,6 +304,12 @@ function parseQueue(content: string) {
         (obj.systemCommandTarget === undefined ||
           (typeof obj.systemCommandTarget === "string" && /^(?:claude|codex):[a-f0-9]{64}$/.test(obj.systemCommandTarget)))
       ) {
+        const wakeup = obj.codexShellWakeup;
+        if (wakeup !== undefined && (!wakeup || obj.fromAgent !== "@watchdog" || obj.raw || obj.peerSender !== undefined ||
+          obj.autoprompt !== undefined || obj.watchdogNotice !== undefined || obj.systemCommandTarget !== undefined ||
+          typeof wakeup.sessionId !== "string" ||
+          !isValidSessionId(wakeup.sessionId) || typeof wakeup.turnId !== "string" ||
+          !isValidSessionId(wakeup.turnId) || !Number.isSafeInteger(wakeup.waitingSince))) continue;
         out.push({
           id: obj.id,
           message: obj.message,
@@ -320,6 +333,9 @@ function parseQueue(content: string) {
               isSystemCoordinator: obj.autoprompt.isSystemCoordinator === true ? true : undefined,
             }
             : undefined,
+          ...(wakeup !== undefined && {
+            codexShellWakeup: { sessionId: wakeup.sessionId, turnId: wakeup.turnId, waitingSince: wakeup.waitingSince },
+          }),
           peerSender: obj.peerSender === "system" || obj.peerSender === "agent" ? obj.peerSender : undefined,
           ...(obj.systemCommandTarget !== undefined && { systemCommandTarget: obj.systemCommandTarget }),
           raw: obj.raw,

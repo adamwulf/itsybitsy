@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { randomUUID } from "crypto";
-import { createWriteStream } from "fs";
+import { createWriteStream, type BigIntStats } from "fs";
 import type { FileHandle } from "fs/promises";
 import { readdir, rename, rm } from "fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "path";
@@ -130,6 +130,23 @@ async function verifyCodexWorkspace(file: FileHandle, size: number, source: stri
       typeof cwd !== "string" || !isAbsolute(cwd) || canonicalizeSandboxPath(cwd) !== checkout) {
     throw new Error("Codex rollout does not belong to the agent checkout");
   }
+}
+
+/** Read only the live rollout named by the session hook, with its identity
+ * verified before exposing its contents to a watchdog. */
+export async function withLiveCodexRollout<T>(
+  transcript: AgentMeta["transcript"], checkout: string,
+  use: (file: FileHandle, info: BigIntStats, verify: () => Promise<void>) => Promise<T>,
+): Promise<T | undefined> {
+  const id = transcript?.sessionId;
+  const path = transcript?.path;
+  if (!isSessionId(id) || !path?.endsWith(".jsonl") || basename(dirname(path)) === "archived_sessions") return;
+  const reportedHome = reportedCodexHome(path, id);
+  const codexHome = canonicalizeSandboxPath(resolve(process.env.CODEX_HOME || join(userHome(), ".codex")));
+  if (!reportedHome || canonicalizeSandboxPath(reportedHome) !== codexHome) return;
+  return withPinnedDirectory(dirname(path), false, parent =>
+    withPinnedRegularFile(join(parent, basename(path)), (file, info) =>
+      use(file, info, () => verifyCodexWorkspace(file, Number(info.size), path, id, canonicalizeSandboxPath(checkout)))));
 }
 
 async function queryNativeStore<Row>(store: string, filename: string, sql: string, id: string): Promise<Row | null> {

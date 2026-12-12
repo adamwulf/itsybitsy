@@ -1415,7 +1415,7 @@ export function literalIbWords(command: string): (string | undefined)[] {
 
 /** Accept only literal shell words in positions used to authorize an action. */
 function literalWord(raw: string): string | undefined {
-  if (!/^(?:[\w@./:+%-]|\\[^\r\n]|'[^']*'|"(?:[^"\\$`]|\\["\\$`])*")+$/.test(raw)) return undefined;
+  if (!/^(?:[\w@./:=+%-]|\\[^\r\n]|'[^']*'|"(?:[^"\\$`]|\\["\\$`])*")+$/.test(raw)) return undefined;
   return splitShellWord(raw).join("");
 }
 

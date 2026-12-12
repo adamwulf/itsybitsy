@@ -36,7 +36,7 @@ describe("system Codex hooks", () => {
     await Bun.write(join(home, "agent-types", "_all.md"),
       '---\nname: _all\nspawnable: false\npaths:\n  deny: ["~/.itsybitsy/peer/secret.key"]\n---\n');
     await Bun.write(join(home, "agent-types", "system-coordinator.md"),
-      '---\nname: system-coordinator\nspawnable: false\npermissions:\n  allow: ["Bash(ib:*)", apply_patch, view_image, Bash(cat:*)]\n  deny: ["Bash(ib pull private-repo:*)"]\n---\nSystem fixture instructions.\n');
+      '---\nname: system-coordinator\nspawnable: false\npermissions:\n  allow: ["Bash(ib:*)", apply_patch, view_image, Bash(cat:*)]\n  deny: ["Bash(ib pull private-repo:*)", "Bash(ib export-logs --out=./blocked-logs:*)"]\n---\nSystem fixture instructions.\n');
     await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify(launch));
     systemCodexProcessTableCtx.set(ancestors(201));
     systemCodexNonceCtx.set((pid, nonce) => pid === launch.nativePid && nonce === launch.launchId);
@@ -168,7 +168,11 @@ describe("system Codex hooks", () => {
     ]) {
       expect((await run("pre-tool-use", bash(command))).permissionDecision, command).toBe("deny");
     }
-    for (const command of ["ib pull private-repo", "ib 'pull' \"private-repo\" --interactive"]) {
+    for (const command of [
+      "ib pull private-repo",
+      "ib 'pull' \"private-repo\" --interactive",
+      "ib export-logs '--out=./blocked-logs'",
+    ]) {
       expect(await run("pre-tool-use", {
         tool_name: "exec_command",
         tool_input: { command },

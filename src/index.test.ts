@@ -771,6 +771,11 @@ describe("CLI arg parsing", () => {
     const hookAdministration = await runCli(["hooks", "uninstall"], { cwd, ancestry });
     expect(hookAdministration.exitCode).toBe(1);
     expect(hookAdministration.stderr).toContain("ib hooks is an internal operation");
+    await Bun.write(join(cwd, "agent-types", "system-coordinator.md"),
+      '---\nname: system-coordinator\nspawnable: false\npermissions:\n  deny: ["Bash(ib export-logs --out=./blocked-logs:*)"]\n---\n');
+    const exportLogs = await runCli(["export-logs", "--out=./blocked-logs"], { cwd, ancestry });
+    expect(exportLogs.exitCode).toBe(1);
+    expect(exportLogs.stderr).toContain("Tool denied by system coordinator permissions");
     for (const command of [
       ["send", "agent-x", "--file", "config.json"],
       ["tgsendfile", "config.json"],

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { visibleWidth } from "@mariozechner/pi-tui";
 import { spawnCtx as stateSpawnCtx } from "./agent-lifecycle";
 import { resetUserHome, setUserHome } from "./home";
+import type { CachedAgent } from "./peers/remote-agents";
 import { handleReadRequest } from "./read-broker";
 import { userQuestionsFile } from "./runtime-names";
 import { teamsPath, writeTeams } from "./teams";
@@ -51,10 +52,13 @@ describe("typed watchdog views", () => {
       model: "sonnet", summary: "Review the patch", createdEpoch: 1_700_000_001 };
     const address = "laptop-b/app/agent-d1a2b3c4";
     const coordinator = { ...agent, id: "lead", nickname: null, agentType: "repo-coordinator", createdEpoch: 1_700_000_000 };
-    await Bun.write(join(peerDir, "remote-agents.json"), JSON.stringify({ generation, peers: [
-      { name: "Laptop B", connected: true, agents: [{ ...agent, manager: "lead" }, coordinator] },
+    const agents: CachedAgent[] = [{ ...agent, manager: "lead" }, coordinator];
+    const cacheFile = join(peerDir, "remote-agents.json");
+    const snapshot = { generation, peers: [
+      { name: "Laptop B", connected: true, agents },
       { name: "offline", connected: false, agents: [agent] },
-    ] }));
+    ] };
+    await Bun.write(cacheFile, JSON.stringify(snapshot));
 
     const list = await cli.run(["ls", "--json"]);
     expect(list.exitCode).toBe(0);
@@ -77,10 +81,11 @@ describe("typed watchdog views", () => {
     }
 
     const id = "0".repeat(32);
+    const narrowTree = (width: number) => handleReadRequest({
+      ...caller, id, agentId: caller.id, text: JSON.stringify({ id, v: 1, op: "tree", verbose: false, width }),
+    }, "tree", deps);
     for (const [width, expectedLabel] of [[36, address], [29, "…/app/agent-d1a2b3c4"]] as const) {
-      const narrow = await handleReadRequest({ ...caller, id, agentId: caller.id, text: JSON.stringify({
-        id, v: 1, op: "tree", verbose: false, width,
-      }) }, "tree", deps);
+      const narrow = await narrowTree(width);
       expect(narrow.exitCode).toBe(0);
       const lines = narrow.stdout.split("\n");
       const row = lines.findIndex(line => line.includes(expectedLabel));
@@ -102,6 +107,23 @@ describe("typed watchdog views", () => {
         expect(localOnly.stdout).not.toContain("laptop-b");
       }
     });
+
+    const names = [
+      "ios-production-release-notes-review",
+      "macos-production-release-notes-review",
+      "watch-os-production-release-notes-review",
+    ];
+    agents.push(...names.map(id => ({ ...agent, id })));
+    await Bun.write(cacheFile, JSON.stringify(snapshot));
+    const named = await narrowTree(40);
+    expect(named.exitCode).toBe(0);
+    const namedLines = named.stdout.split("\n");
+    for (const name of names) {
+      const row = namedLines.findIndex(line => line.includes(name));
+      expect(row).toBeGreaterThanOrEqual(0);
+      expect(namedLines[row + 1]).toContain("waiting");
+      expect(namedLines.slice(row, row + 2).map(visibleWidth).every(columns => columns <= 40)).toBe(true);
+    }
   });
 
   test("questions keeps --all and active-agent filtering across repos", async () => {

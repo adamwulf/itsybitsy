@@ -79,30 +79,38 @@ export function formatPeerAgentGroups(groups: PeerAgentGroup[], treeWidth?: numb
       const addressLabel = `${prefix}${orphaned ? "⚠ " : ""}${agent.icon || "●"} ${address}`;
       const label = agent.nickname ? `${addressLabel} (${agent.nickname})` : addressLabel;
       const state = displayState(agent.state ?? "unknown");
-      const color = Object.hasOwn(colors, state) ? colors[state] : DIM;
+      const color = (Object.hasOwn(colors, state) ? colors[state] : undefined) ?? DIM;
       const tail = `${age ?? "—"}  ${agent.model ?? "—"}`;
       if (treeWidth === undefined) return `${label}  ${color}${state}${RESET}  ${DIM}${tail}${RESET}`;
 
-      const shownState = truncatePeerField(state, Math.min(16, Math.floor(treeWidth / 3)));
-      const stateColumn = shownState ? `  ${color}${shownState}${RESET}` : "";
+      const shownState = truncatePeerField(state, Math.min(16, treeWidth));
+      const idWidth = visibleWidth(agent.id);
+      const stateFits = !shownState || idWidth + visibleWidth(shownState) + 2 <= treeWidth;
+      const stateColumn = stateFits && shownState ? `  ${color}${shownState}${RESET}` : "";
       const labelWidth = treeWidth - visibleWidth(stateColumn);
       const connectedAddress = prefix + address;
       const shownLabel = [label, addressLabel, connectedAddress, address].find(text => visibleWidth(text) <= labelWidth)
-        ?? elideLeft(address, labelWidth);
-      const detailWidth = labelWidth - visibleWidth(shownLabel) - 2;
+        ?? (idWidth === labelWidth ? agent.id : elideLeft(address, labelWidth));
       const summary = agent.summary ?? "";
+      // Continue the connector when more siblings follow.
+      const continuation = visibleWidth(connectedAddress) <= labelWidth
+        ? prefix.replace(/├── $/, "│   ").replace(/└── $/, "    ") : "";
+      const indent = continuation + "  ";
+      const continuationLine = (body: string, tint: string, minWidth = 1) => {
+        const lineIndent = visibleWidth(indent) + minWidth <= treeWidth ? indent : "";
+        return `${lineIndent}${tint}${truncatePeerField(body, treeWidth - visibleWidth(lineIndent))}${RESET}`;
+      };
+      if (!stateFits) {
+        const stateLine = continuationLine(`${shownState}  ${tail}`, color, visibleWidth(shownState));
+        return summary ? [shownLabel, stateLine, continuationLine(summary, DIM)] : [shownLabel, stateLine];
+      }
+
+      const detailWidth = labelWidth - visibleWidth(shownLabel) - 2;
       const summaryFits = visibleWidth(tail) + 2 + visibleWidth(summary) <= detailWidth;
       const details = summary && summaryFits ? `${tail}  ${summary}` : tail;
       const shownDetails = detailWidth > 0 ? `  ${DIM}${truncatePeerField(details, detailWidth)}${RESET}` : "";
       const line = shownLabel + stateColumn + shownDetails;
-      if (!summary || summaryFits) return line;
-
-      // Continue the connector on the summary line when more siblings follow.
-      const continuation = visibleWidth(connectedAddress) <= labelWidth
-        ? prefix.replace(/├── $/, "│   ").replace(/└── $/, "    ") : "";
-      const indent = continuation + "  ";
-      const summaryIndent = visibleWidth(indent) < treeWidth ? indent : "";
-      return [line, `${summaryIndent}${DIM}${truncatePeerField(summary, treeWidth - visibleWidth(summaryIndent))}${RESET}`];
+      return !summary || summaryFits ? line : [line, continuationLine(summary, DIM)];
     });
     const header = `${peer}/${repo}`;
     return [`${BOLD}${treeWidth === undefined ? header : truncatePeerField(header, treeWidth)}${RESET}`, ...lines].join("\n");

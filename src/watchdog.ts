@@ -2498,7 +2498,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string, lau
         children: [],
       };
 
-      if (resolvedState === "waiting" && currentMeta && codexShellCompletions) {
+      if (resolvedState !== "running" && currentMeta && codexShellCompletions) {
         const completion = await codexShellCompletions.read(currentMeta, agentWorktreePath(agent));
         if (completion) {
           const { wakeup } = completion;

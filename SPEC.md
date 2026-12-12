@@ -1937,6 +1937,8 @@ This ensures the system coordinator can only run `ib` commands (e.g., `ib list`,
 
 **Protected Codex operations.** Repository registration, peer and Telegram access changes, agent-type initialization, local usage import, the dashboard, and acting on another agent's questions remain operator operations for Codex and LM Studio. Internal launch, hook, and sandbox helpers are reserved for the harness.
 
+**Codex startup failures.** For Codex and LM Studio, tmux keeps the original launch pane available for capture if the shell or CLI exits before readiness. After a successful startup, the pane inherits tmux's usual exit behavior. On launch failure, `ib` attempts to save the error, pane output, tmux exit status or signal when available, and startup handshake state before removing the pane. The private `~/.itsybitsy/coordinator-codex-startup-fail-*.log` file excludes the launch nonce. `watch.log` records the file path or the reason the dump could not be written. A failed resume still retries with a fresh session.
+
 **`ib bounce` is system-coordinator-only.** It quits `ib watch` and restarts the system coordinator (§12.1.2), so the same check denies it to every caller that is not `@system`.
 
 **`ib peer` is user-only.** It manages this install's iroh peering identity and trusted peers (`docs/plans/iroh-peering.md`). The same check denies every `ib peer` invocation to every agent, `@system` included: like `nuke`, it runs before the `@system` bypass. It reads shell words the same way, so a message that only mentions `ib peer` is not denied. The subcommands:

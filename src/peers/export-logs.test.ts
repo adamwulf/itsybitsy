@@ -353,7 +353,8 @@ describe("ib export-logs end to end, against fakes", () => {
     const watcher = (async () => {
       while (!done) {
         await poll(async () => "", () => {}, undefined, undefined, undefined,
-          (_peer, transfer) => requestWatchLog(a, createFakeClock().setTimer, transfer.signal).then(encodeWatchLogOutput));
+          (_peer, { signal, includeCoordinatorStatus }) =>
+            requestWatchLog(a, createFakeClock().setTimer, signal, Date.now, { includeCoordinatorStatus }).then(encodeWatchLogOutput));
         await Bun.sleep(20);
       }
     })();

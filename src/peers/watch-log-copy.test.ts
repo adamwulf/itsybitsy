@@ -114,8 +114,10 @@ describe("the watch-log op", () => {
     const heard: string[] = [];
     const progress: number[] = [];
     await requestWatchLog(a, createFakeClock().setTimer, undefined, Date.now, {
-      header: (count, bytes) => heard.push(`${count} files, ${bytes} bytes`),
-      progress: bytes => progress.push(bytes),
+      report: {
+        header: (count, bytes) => heard.push(`${count} files, ${bytes} bytes`),
+        progress: bytes => progress.push(bytes),
+      },
     });
     expect(heard).toEqual(["2 files, 150011 bytes"]);
     expect(progress.at(-1)).toBe(150_011);

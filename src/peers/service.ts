@@ -978,7 +978,7 @@ export class PeerService {
    * From its reply header to its end it is a transfer (transfer-activity.ts),
    * so the poller keeps the link through it (SPEC "Slow links").
    */
-  async fetchWatchLog(peerId: string, signal?: AbortSignal): Promise<PeerWatchLog> {
+  async fetchWatchLog(peerId: string, { signal, includeCoordinatorStatus }: { signal?: AbortSignal; includeCoordinatorStatus?: boolean } = {}): Promise<PeerWatchLog> {
     const peerName = await this.peerName(peerId);
     if (peerName === null) throw new Error("Machine is no longer paired");
     const conn = this.poller.connectedConnection(peerId);
@@ -986,8 +986,11 @@ export class PeerService {
     let transfer: ActiveTransfer | undefined;
     try {
       const copy = await requestWatchLog(conn, this.deps.setTimer, signal, this.deps.now, {
-        header: (files, bytes) => { transfer = this.transfers.begin({ peerId, peerName: peerName || null, op: "watch-log", direction: "from", files, bytes }); },
-        progress: bytes => transfer?.progress(bytes),
+        includeCoordinatorStatus,
+        report: {
+          header: (files, bytes) => { transfer = this.transfers.begin({ peerId, peerName: peerName || null, op: "watch-log", direction: "from", files, bytes }); },
+          progress: bytes => transfer?.progress(bytes),
+        },
       });
       transfer?.ok();
       return copy;
@@ -1515,8 +1518,9 @@ export class PeerService {
         }), this.deps.log, () => !owner.signal.aborted && this.endpoint === ep && !this.shuttingDown, dispatchFinished,
           // The CLI prints the output, which already names a failed push.
           (peer, request, transfer) => this.runRemoteLifecycle(peer, request, "handoff", transfer).then(outcome => outcome.output),
-          (peer, transfer) => this.fetchWatchLog(peer, transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal)
-            .then(encodeWatchLogOutput))
+          (peer, { signal, includeCoordinatorStatus }) => this.fetchWatchLog(peer, {
+            signal: AbortSignal.any([owner.signal, signal]), includeCoordinatorStatus,
+          }).then(encodeWatchLogOutput))
           .catch(err => this.deps.log(`peer-outbox: ${errorDetail(err)}`))
           .finally(() => { dispatchFinished(); this.outboxPolls.delete(work); });
         this.outboxPolls.add(work);

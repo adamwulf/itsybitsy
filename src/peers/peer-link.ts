@@ -1136,9 +1136,11 @@ async function readDiffReply(stream: Pick<PairStream, "read">, options: FileBody
  * stops the exchange. `report` hears of the bodies as they arrive, so the
  * copy can count as a transfer (service.ts `fetchWatchLog`).
  */
-export async function requestWatchLog(conn: PairConnection, setTimer = realTimer, signal?: AbortSignal, clock: () => number = Date.now, report?: WatchLogReport): Promise<PeerWatchLog> {
+export async function requestWatchLog(conn: PairConnection, setTimer = realTimer, signal?: AbortSignal, clock: () => number = Date.now,
+  { includeCoordinatorStatus = true, report }: { includeCoordinatorStatus?: boolean; report?: WatchLogReport } = {}): Promise<PeerWatchLog> {
   const sentAt = clock();
-  const reply = await clientExchange(conn, encodeJson({ op: "watch-log", includeCoordinatorStatus: true }), {
+  const request = includeCoordinatorStatus ? { op: "watch-log", includeCoordinatorStatus: true } : { op: "watch-log" };
+  const reply = await clientExchange(conn, encodeJson(request), {
     read: (stream, options) => readWatchLogReply(stream, { ...options, signal }, clock, report),
   }, { setTimer, signal });
   return { ...reply, sentAt };

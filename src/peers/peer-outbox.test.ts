@@ -562,6 +562,22 @@ test("a watch log copy needs ib watch on this machine", async () => {
     .toMatchObject({ ok: false, exitCode: 1, stderr: "no ib watch holds this machine's peer endpoint" });
 });
 
+test("an older CLI's watch log request only asks for watch logs", async () => {
+  const id = crypto.randomUUID();
+  const dir = join(base, id);
+  await mkdir(dir, { recursive: true });
+  await writeTransferOwner(dir, { pid: process.pid, start: 100 });
+  await Bun.write(join(dir, "request.json"), JSON.stringify({ peer: "peer", watchLog: true }));
+  const flags: boolean[] = [];
+  await createPeerOutboxPoll()(async () => "", () => {}, undefined, undefined, undefined, async (_peer, { includeCoordinatorStatus }) => {
+    flags.push(includeCoordinatorStatus);
+    return "logs";
+  });
+  expect(flags).toEqual([false]);
+  expect(await Bun.file(join(base, ".claimed", id + `@${process.pid}-100`, "result.json")).json())
+    .toEqual({ ok: true, id, output: "logs" });
+});
+
 test("a watch log copy that ib watch never takes says so", async () => {
   await Bun.write(join(home, ".itsybitsy", "peer", "endpoint.lock"), String(process.pid));
   let now = 0;

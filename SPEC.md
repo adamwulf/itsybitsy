@@ -608,7 +608,8 @@ After merging, including when there are zero commits to merge:
 4. Snapshot the agent's worktree HEAD after any rebase, preserve its local
    settings, and publish the recovery archive. If this step fails, report the
    error and retain the worktree and branch for retry. A landed merge stays
-   on the target branch.
+   on the target branch. If seal cleanup fails after publication, keep the
+   archive and report its path with the error.
 5. Remove git worktree
 6. Delete git branch
 7. Remove questions for this agent

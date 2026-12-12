@@ -762,10 +762,13 @@ async function writeAgentArchive(
     });
   } catch { /* absent for ordinary agents */ }
 
-  // settings.local.json — move for historical archives, copy during staging
-  const hasSettings = await Bun.file(join(agentDir, "settings.local.json")).exists().catch(() => false);
-  if (hasSettings) {
-    await transferArchiveFile(join(agentDir, "settings.local.json"), join(archiveFolder, "settings.local.json"), !!preparedRetirement);
+  // Recoverable worktrees use the settings captured from the checkout. A
+  // previous teardown attempt may have left a stale copy in the agent dir.
+  const settingsSource = preparedRetirement?.manifest.worktree
+    ? join(preparedRetirement.payloadDir, RUNTIME_DIR, "settings.local.json")
+    : join(agentDir, "settings.local.json");
+  if (await Bun.file(settingsSource).exists().catch(() => false)) {
+    await transferArchiveFile(settingsSource, join(archiveFolder, "settings.local.json"), !!preparedRetirement);
   }
 
   // debug-logs/ — copy recursive (use readdir to check existence; Bun.file().exists() doesn't work on dirs)
@@ -783,7 +786,6 @@ async function writeAgentArchive(
       "prompt.txt",
       "start.sh",
       "exit-check.sh",
-      "settings.local.json",
     ]) {
       const source = join(runtimeDir, fileName);
       const destination = join(archiveFolder, fileName);
@@ -833,11 +835,10 @@ async function writeAgentArchive(
       try {
         await afterPublish?.();
       } catch (err) {
-        // Sources and the worktree still exist, so unwind the archive too.
-        await rename(archivePath, archiveFolder).catch((error) => {
-          logWarning(`Could not roll back archive ${archivePath}: ${error.message}`);
-        });
-        throw err;
+        // A failed helper response can leave the seal removed. Keep the
+        // published archive and its retained ref for recovery in that case.
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`${detail}. Recovery archive saved at ${archivePath}`);
       }
     } catch (err) {
       for (const { team, id } of prunedTeams) {

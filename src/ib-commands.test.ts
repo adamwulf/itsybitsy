@@ -2545,6 +2545,9 @@ describe("retire → rehire recovery", () => {
     await Bun.write(join(worktree, ".claude", "settings.local.json"), JSON.stringify({
       permissions: { allow: ["Read"], deny: ["Write"] },
     }));
+    await Bun.write(join(agentDir, "settings.local.json"), JSON.stringify({
+      permissions: { allow: ["Write"], deny: [] },
+    }));
     await Bun.write(join(worktree, "tracked.txt"), "merged work\n");
     await git("-C", worktree, "commit", "-am", "agent changes");
     const preRebaseHead = await git("-C", worktree, "rev-parse", "HEAD");
@@ -2577,6 +2580,9 @@ describe("retire → rehire recovery", () => {
     expect(await Bun.file(join(worktree, "tracked.txt")).text()).toBe("merged work\n");
     expect(await Bun.file(join(tempDir, "tracked.txt")).text()).toBe("new target change\n");
     expect((await readAgentMeta(agentDir)).meta?.session_id).toBe(sessionId);
+    expect(await Bun.file(join(worktree, ".claude", "settings.local.json")).json()).toMatchObject({
+      permissions: { allow: ["Read"], deny: ["Write"] },
+    });
     expect(await Bun.file(join(agentDir, "resume.sh")).text()).toContain(`--resume "${sessionId}"`);
     expect(await Bun.file(join(agentDir, "exit-check.sh")).text()).toContain("Agent session ended");
   });
@@ -6157,6 +6163,7 @@ describe("mergeAgent (native)", () => {
     const result = await mergeAgent(agent, tempDir);
     expect(result.ok).toBe(false);
     expect(result.stderr).toContain("sealed-record cleanup failed");
+    expect(result.stderr).toContain("Recovery archive saved at");
     expect(await readSealRecord(repoId, id, sealHome)).not.toBeNull();
     expect(await Bun.file(join(agentDir, "meta.json")).exists()).toBe(true);
     expect(await readdir(join(agentDir, "repo")).catch(() => null)).not.toBeNull();

@@ -12,7 +12,7 @@
  * State lives in `~/.itsybitsy/telegram-name-status.json`.
  */
 
-import { closeSync, openSync, readFileSync, renameSync, writeFileSync } from "fs";
+import { closeSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "fs";
 import { join } from "path";
 import { flock, LOCK_EX, LOCK_NB } from "../file-lock";
 import { systemCoordinatorHome } from "../hooks/shared";
@@ -64,6 +64,7 @@ function write(home: string, file: NameStatusFile): boolean {
     renameSync(temp, path);
     return true;
   } catch {
+    try { rmSync(temp, { force: true }); } catch { /* best effort */ }
     return false;
   }
 }
@@ -129,7 +130,7 @@ export async function applyBotNameStatus(
   // cached name until the reply confirms the update, so the next attempt reads
   // Telegram before deciding that the previous color is still showing.
   const unconfirmed = { ...file, applied: undefined, baseName: undefined };
-  if (!write(home, unconfirmed)) return false;
+  if (!write(home, unconfirmed) && file.applied !== undefined) return false;
   const result = await client.setMyName(`${baseName} ${BOT_STATUS_DOTS[desired]}`, opts.signal);
   if (opts.signal?.aborted) return false;
   if (!result.ok) return fail(result.retryAfterSec, unconfirmed);

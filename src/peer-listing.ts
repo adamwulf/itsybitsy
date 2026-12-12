@@ -72,7 +72,7 @@ export function formatPeerAgentGroups(groups: PeerAgentGroup[], treeWidth?: numb
     const rows = peerAgentRows(agents, treeWidth !== undefined);
     if (!rows.length) return [];
     const connectors = treeWidth === undefined ? [] : treeConnectors(rows.map(row => row.parent), { capped: () => true });
-    const lines = rows.map(({ agent, age, depth, orphaned }, i) => {
+    const lines = rows.flatMap(({ agent, age, depth, orphaned }, i) => {
       const prefix = connectors[i] ?? "  ".repeat(Math.min(depth, 8));
       const address = fullyQualifiedAgentId(peer, repo, agent.id);
       const addressLabel = `${prefix}${orphaned ? "⚠ " : ""}${agent.icon || "●"} ${address}`;
@@ -87,9 +87,17 @@ export function formatPeerAgentGroups(groups: PeerAgentGroup[], treeWidth?: numb
       const labelWidth = treeWidth - visibleWidth(stateColumn);
       const shownLabel = visibleWidth(label) <= labelWidth ? label : truncatePeerField(addressLabel, labelWidth);
       const detailWidth = labelWidth - visibleWidth(shownLabel) - 2;
-      const details = agent.summary ? `${tail}  ${agent.summary}` : tail;
+      const summary = agent.summary ?? "";
+      const summaryFits = visibleWidth(tail) + 2 + visibleWidth(summary) <= detailWidth;
+      const details = summary && summaryFits ? `${tail}  ${summary}` : tail;
       const shownDetails = detailWidth > 0 ? `  ${DIM}${truncatePeerField(details, detailWidth)}${RESET}` : "";
-      return shownLabel + stateColumn + shownDetails;
+      const line = shownLabel + stateColumn + shownDetails;
+      if (!summary || summaryFits) return line;
+
+      // Continue the connector on the summary line when more siblings follow.
+      const indent = prefix.replace(/├── $/, "│   ").replace(/└── $/, "    ") + "  ";
+      const summaryIndent = visibleWidth(indent) < treeWidth ? indent : "";
+      return [line, `${summaryIndent}${DIM}${truncatePeerField(summary, treeWidth - visibleWidth(summaryIndent))}${RESET}`];
     });
     const header = `${peer}/${repo}`;
     return [`${BOLD}${treeWidth === undefined ? header : truncatePeerField(header, treeWidth)}${RESET}`, ...lines].join("\n");

@@ -81,9 +81,11 @@ describe("typed watchdog views", () => {
       id, v: 1, op: "tree", verbose: false, width,
     }) }, "tree", deps);
     expect(narrow.exitCode).toBe(0);
-    const peerRow = narrow.stdout.split("\n").find(line => line.includes("laptop-b/app/child"))!;
-    expect(peerRow).toContain("waiting");
-    expect(visibleWidth(peerRow)).toBeLessThanOrEqual(width);
+    const lines = narrow.stdout.split("\n");
+    const row = lines.findIndex(line => line.includes("laptop-b/app/child"));
+    expect(lines[row]).toContain("waiting");
+    expect(lines[row + 1]).toContain("Review the patch");
+    expect(lines.slice(row, row + 2).map(visibleWidth).every(columns => columns <= width)).toBe(true);
 
     const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
     await withFixtureWatchdog(caller, deps, async () => {

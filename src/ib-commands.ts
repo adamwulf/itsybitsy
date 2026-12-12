@@ -81,6 +81,7 @@ import {
 import { getAgentContextRemaining } from "./autoprompt-context";
 import { agentAutopromptConfig, renderAutoprompt } from "./autoprompt-core";
 import { hasReadyCodexComposer } from "./autoprompt-pane";
+import { CodexShellCompletionReader, type CodexShellWakeup } from "./codex-shell-wakeup";
 import { hasReadyAgyAutopromptComposer } from "./agy-context";
 import { stageMessageAttachments, type StagedMessage } from "./message-attachments";
 import {
@@ -5011,6 +5012,22 @@ const DRAIN_SETTLE_GAP_MS = 250;
 
 export const systemCoordinatorDeliveryTargetCtx = new InjectionContext(systemCoordinatorDeliveryTarget);
 
+async function checkCodexShellWakeupDelivery(agent: Agent, wakeup: CodexShellWakeup): Promise<"deliver" | "defer" | "discard"> {
+  const agentDir = runtimeNames.agentDir(agent.repoPath, agent.id);
+  const { meta } = await readAgentMeta(agentDir);
+  const session = agent.meta.tmux_session;
+  if (!meta || meta.state !== "waiting" || meta.state_updated_at !== wakeup.waitingSince ||
+    meta.transcript?.sessionId !== wakeup.sessionId || !session || meta.tmux_session !== session) return "discard";
+  const cli = metadataCliOrClaude(meta.model);
+  if (!isCodexBackedCli(cli)) return "discard";
+  const pane = await captureTmuxOutputResult(session, 0, true);
+  if (pane.status !== "ok" || isRateLimited(pane.output) || isApiError(pane.output, cli) ||
+    isCompacting(pane.output) || isApiTerms(pane.output) || isApiSafeguard(pane.output) ||
+    !hasReadyCodexComposer(pane.output)) return "defer";
+  const current = await new CodexShellCompletionReader().read(meta, agentWorktreePath({ ...agent, meta }));
+  return current?.wakeup.turnId === wakeup.turnId ? "deliver" : "discard";
+}
+
 /**
  * Drain the outbox for `agent` under the queue directory's lock. Pop queued
  * messages one at a time and `deliverMessage` each, with a short settle gap
@@ -5100,6 +5117,17 @@ export async function drainOutbox(
           // notice. Decline it now so it can retry only while still relevant.
           if (queued.id === opts?.inlineNotice?.id) inlineResult = QUOTA_SUPPRESSED;
           continue;
+        }
+        if (queued.codexShellWakeup && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL) {
+          const decision = await checkCodexShellWakeupDelivery(agent, queued.codexShellWakeup);
+          if (decision === "discard") {
+            await rewriteOutboxRemoving(dir, new Set([queued.id]));
+            continue;
+          }
+          if (decision === "defer") {
+            deferred.add(queued.id);
+            continue;
+          }
         }
         let toDeliver = queued;
         if (!submitted && queued.autoprompt && !queued.peerSender && queued.fromAgent === WATCHDOG_SENTINEL) {
@@ -5280,6 +5308,7 @@ export async function sendMessage(
     queueGuard?: import("./outbox").LocalQueueGuard;
     watchdogNotice?: WatchdogNotice;
     autoprompt?: AutopromptNotice;
+    codexShellWakeup?: CodexShellWakeup;
     systemCommandTarget?: string;
     team?: string;
     noPassthrough?: boolean;
@@ -5406,6 +5435,7 @@ export async function sendMessage(
       message: outgoing, fromAgent: fromId, peerSender: opts?.peerSend?.senderKind, raw, team: opts?.team, noPassthrough,
       watchdogNotice: opts?.watchdogNotice,
       autoprompt: opts?.autoprompt,
+      codexShellWakeup: opts?.codexShellWakeup,
       systemCommandTarget: opts?.systemCommandTarget,
     }, reservedKey, opts?.peerSend?.signal ?? opts?.queueGuard?.signal, opts?.queueGuard);
     if (inlineLock) {

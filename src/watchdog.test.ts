@@ -3848,6 +3848,70 @@ describe("runPerAgentWatchdog", () => {
     expect(await readOutbox(dir)).toEqual([]);
   });
 
+  test("wakes a waiting Codex agent once when its background shell exits", async () => {
+    const repo = join(outboxHome, "codex-shell-wakeup");
+    const target = makeAgent({ repoPath: repo, id: "codex-shell-wakeup" });
+    const agentDir = join(repo, ".itsybitsy", "agents", target.id);
+    const checkout = join(agentDir, "repo");
+    const sessionId = "01a25d0f-2ff7-7200-800e-3731073b8edb";
+    const turnId = "01a268d5-c913-76f3-9cdd-f9bea7b5bacc";
+    const transcript = join(outboxHome, "sessions", "2026", "12", "09", `rollout-2026-12-09T17-06-46-${sessionId}.jsonl`);
+    currentTime = Date.now();
+    Object.assign(target.meta, {
+      model: "codex:gpt-6.2-sol",
+      state: "waiting",
+      state_updated_at: Math.floor(currentTime / 1000),
+      transcript: { sessionId, path: transcript },
+    });
+    mkdirSync(checkout, { recursive: true });
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify(target.meta));
+
+    const record = (type: string, payload: object) =>
+      JSON.stringify({ timestamp: new Date(currentTime).toISOString(), type, payload }) + "\n";
+    const commandExit = (processId: string, exitCode: number) => record("event_msg", {
+      type: "item_completed", turn_id: turnId,
+      item: { type: "CommandExecution", source: "unified_exec_startup",
+        status: "completed", process_id: processId, exit_code: exitCode },
+    });
+    const waitingRollout = record("session_meta", { id: sessionId, cwd: checkout }) +
+      commandExit("66699", 0) +
+      record("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: "Tests are running.\n\nWAITING" });
+    await Bun.write(transcript, waitingRollout);
+
+    const readyPane = "› \x1b[2mAsk Codex to do anything\x1b[0m\nGPT-6.2-Sol high · Context 27% left · weekly 95% left";
+    let composer = readyPane.replace("\x1b[2mAsk Codex to do anything\x1b[0m", "draft from the user");
+    const typed: string[] = [];
+    const queueDir = agentOutboxDir(target);
+    resetPerAgentReadMeta();
+    resetPerAgentDrain();
+    setPerAgentOutboxWatch(() => ({ close: () => {} }));
+    setSendSpawnRunner(cmd => {
+      if (cmd.includes("-l")) typed.push(cmd.at(-1)!);
+      return makeSpawnResult();
+    });
+    tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, composer));
+    tmuxOutput = readyPane;
+    setPerAgentSleep(async () => {
+      if (pollCount === 1) {
+        expect(await readOutbox(queueDir)).toEqual([]);
+        await Bun.write(transcript, waitingRollout + commandExit("97885", 1));
+      } else if (pollCount === 2 || pollCount === 3) {
+        expect(await readOutbox(queueDir)).toHaveLength(1);
+        expect(typed).toEqual([]);
+        if (pollCount === 3) composer = readyPane;
+      } else if (pollCount >= 4) {
+        worktreeExists = false;
+      }
+    });
+    try {
+      await runPerAgentWatchdog(target.id, repo);
+      expect(typed).toEqual(["[sent by watchdog]: Background command session 97885 exited with code 1. Collect the result and continue your task."]);
+      expect(await readOutbox(queueDir)).toEqual([]);
+    } finally {
+      tmuxPollerSpawnCtx.reset();
+    }
+  });
+
   test.each([undefined, "spawn-host/original-registration/review"])("watchdog drains a newly queued send between polls (stored key %p)", async (key) => {
     const repo = join(outboxHome, "unregistered");
     const target = makeAgent({ repoPath: repo, id: "review" });

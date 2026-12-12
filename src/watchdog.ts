@@ -48,7 +48,7 @@ import type { AutopromptState, ClaimAutopromptFn, ClaimAutopromptResult } from "
 import { readConfig } from "./config";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
 import { listRepos } from "./registry";
-import { OUTBOX_FILENAME, agentOutboxDir } from "./outbox";
+import { OUTBOX_FILENAME, agentOutboxDir, readOutbox } from "./outbox";
 import type { LocalQueueGuard } from "./outbox";
 import { logToWatchLog } from "./watch-log";
 import { isCodexBackedCli, metadataCliOrClaude, type AgentCli } from "./agent-cli";
@@ -1024,6 +1024,12 @@ async function autoRetireIfRequested(agent: Agent, tracker: AgentTracker): Promi
   const ageSeconds = Math.floor(nowFn() / 1000) - completedAt;
   if (ageSeconds < AUTO_RETIRE_SETTLE_SECONDS) return false;
 
+  if (isCodexBackedCli(metadataCliOrClaude(meta.model))) {
+    const queued = await readOutbox(agentOutboxDir({ ...agent, meta }));
+    if (queued.some(({ codexShellWakeup }) => codexShellWakeup?.sessionId === meta.transcript?.sessionId &&
+        codexShellWakeup?.waitingSince === completedAt)) return false;
+  }
+
   tracker.autoRetireAttemptedAt = completedAt;
   await logAgent(agentDir, `[watchdog] auto-retire: state is complete and auto_retire is on — running ib retire ${agent.id} --force`);
   const result = await runAutoRetire(agent);
@@ -1067,7 +1073,9 @@ async function handleComplete(agent: Agent, tracker: AgentTracker, getAllAgents:
 
   // A scheduled task's agent with auto_retire on: retired, nothing to report.
   // Before the ack check, so an ack does not hold back an auto-retire.
-  if (await autoRetireIfRequested(agent, tracker)) return;
+  // Serialize the decision with outbox delivery, which can send a shell
+  // wakeup and move the agent to running before removing that queue record.
+  if (await runSessionExclusive(agent.id, () => autoRetireIfRequested(agent, tracker))) return;
 
   // An acknowledgement covers the whole completion episode.
   if (await ackSuppresses(agent, tracker, "complete")) return;
@@ -2498,7 +2506,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string, lau
         children: [],
       };
 
-      if (resolvedState === "waiting" && currentMeta && codexShellCompletions) {
+      if (resolvedState !== "running" && currentMeta && codexShellCompletions) {
         const completion = await codexShellCompletions.read(currentMeta, agentWorktreePath(agent));
         if (completion) {
           const { wakeup } = completion;

@@ -130,7 +130,7 @@ export interface OutboxMessage {
   watchdogNotice?: WatchdogNotice;
   /** Delivery-time metadata for context-threshold autoprompts so stale prompts are discarded if the agent finished, compacted, or cleared. */
   autoprompt?: AutopromptNotice;
-  /** A shell completion wakeup is bound to the waiting Codex turn. */
+  /** A shell completion wakeup is bound to the Codex turn that went idle. */
   codexShellWakeup?: CodexShellWakeup;
   /** Fingerprint of the pane and conversation that own a Telegram slash command. */
   systemCommandTarget?: string;

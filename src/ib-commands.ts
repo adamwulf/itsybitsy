@@ -81,7 +81,7 @@ import {
 import { getAgentContextRemaining } from "./autoprompt-context";
 import { agentAutopromptConfig, renderAutoprompt } from "./autoprompt-core";
 import { hasReadyCodexComposer } from "./autoprompt-pane";
-import { CodexShellCompletionReader, type CodexShellWakeup } from "./codex-shell-wakeup";
+import { CodexShellCompletionReader, isCodexShellWakeupIdle, type CodexShellWakeup } from "./codex-shell-wakeup";
 import { hasReadyAgyAutopromptComposer } from "./agy-context";
 import { stageMessageAttachments, type StagedMessage } from "./message-attachments";
 import {
@@ -5039,7 +5039,7 @@ async function checkCodexShellWakeupDelivery(agent: Agent, wakeup: CodexShellWak
   const { meta } = await readAgentMeta(agentDir);
   const session = agent.meta.tmux_session;
   if (!meta) return { action: "defer" };
-  if (meta.state !== "waiting" || meta.state_updated_at !== wakeup.waitingSince ||
+  if (!isCodexShellWakeupIdle(meta.state) || meta.state_updated_at !== wakeup.waitingSince ||
     meta.transcript?.sessionId !== wakeup.sessionId || !session || !isValidTmuxSession(session) ||
     meta.tmux_session !== session) return { action: "discard" };
   const cli = metadataCliOrClaude(meta.model);

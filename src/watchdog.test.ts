@@ -3849,12 +3849,16 @@ describe("runPerAgentWatchdog", () => {
   });
 
   test.each([
-    [0, "completed", "exited with code 0"],
-    [1, "failed", "exited with code 1"],
-    [-1, "failed", "finished without an exit status"],
-  ])("wakes a waiting Codex agent once for shell status %d", async (exitCode, status, outcome) => {
-    const repo = join(outboxHome, `codex-shell-wakeup-${exitCode}`);
-    const target = makeAgent({ repoPath: repo, id: `codex-shell-wakeup-${exitCode}` });
+    ["waiting", "Tests are running.\n\nWAITING", 0, "completed", "exited with code 0", false],
+    ["waiting", "Tests are running.\n\nWAITING", 1, "failed", "exited with code 1", false],
+    ["waiting", "Tests are running.\n\nWAITING", -1, "failed", "finished without an exit status", false],
+    ["waiting", "Tests are running.", 0, "completed", "exited with code 0", false],
+    ["complete", "Tests are running.\n\nI HAVE COMPLETED THE GOAL", 0, "completed", "exited with code 0", false],
+    ["complete", "Tests are running.\n\nI HAVE COMPLETED THE GOAL", 0, "completed", "exited with code 0", true],
+  ])("wakes a %s Codex agent once after %j and shell status %d (%s, %s, auto-retire %j)", async (state, lastMessage, exitCode, status, outcome, autoRetire) => {
+    const id = `codex-shell-wakeup-${crypto.randomUUID()}`;
+    const repo = join(outboxHome, id);
+    const target = makeAgent({ repoPath: repo, id });
     const agentDir = join(repo, ".itsybitsy", "agents", target.id);
     const checkout = join(agentDir, "repo");
     const sessionId = "01a25d0f-2ff7-7200-800e-3731073b8edb";
@@ -3864,11 +3868,12 @@ describe("runPerAgentWatchdog", () => {
     currentTime = Date.now();
     Object.assign(target.meta, {
       model: "codex:gpt-6.2-sol",
-      state: "waiting",
+      state,
       state_updated_at: Math.floor(currentTime / 1000),
       claude_pid: "1999",
       claude_pid_epoch: Math.floor(currentTime / 1000) - 60,
       transcript: { sessionId, path: transcript },
+      auto_retire: autoRetire,
     });
     mkdirSync(checkout, { recursive: true });
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(target.meta));
@@ -3880,20 +3885,25 @@ describe("runPerAgentWatchdog", () => {
       item: { type: "CommandExecution", source: "unified_exec_startup",
         status: commandStatus, process_id: processId, exit_code: code },
     }, offsetMs);
-    const waitingRollout = record("session_meta", { id: sessionId, cwd: checkout }) +
+    const idleRollout = record("session_meta", { id: sessionId, cwd: checkout }) +
       record("event_msg", { type: "task_complete", turn_id: earlierTurnId, last_agent_message: "WAITING" }, -15_000) +
       record("event_msg", { type: "task_started", turn_id: turnId }, -5_000) +
       commandExit("66699", 0, "completed", -100) +
-      record("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: "Tests are running.\n\nWAITING" });
-    const firstExitRollout = waitingRollout + commandExit("97885", exitCode, status, 3500);
-    await Bun.write(transcript, waitingRollout);
+      record("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: lastMessage });
+    const firstExitRollout = idleRollout + commandExit("97885", exitCode, status, 3500);
+    await Bun.write(transcript, idleRollout);
 
-    const readyPane = "  I HAVE COMPLETED THE GOAL\n\n› Run the next build\n\n  Tests are running.\n  WAITING\n\n" +
+    const readyPane = `  I HAVE COMPLETED THE GOAL\n\n› Run the next build\n\n  ${lastMessage.replaceAll("\n", "\n  ")}\n\n` +
       "› \x1b[2mAsk Codex to do anything\x1b[0m\nGPT-6.2-Sol high · Context 27% left · weekly 95% left";
     let composer = readyPane.replace("\x1b[2mAsk Codex to do anything\x1b[0m", "draft from the user");
     let processIsCurrent = false;
     const staged: string[] = [];
     const submitted: string[] = [];
+    const retireCommands: string[][] = [];
+    setWatchdogAutoRetireSpawn(argv => {
+      retireCommands.push(argv);
+      return { exited: Promise.resolve(0) };
+    });
     const queueDir = agentOutboxDir(target);
     resetPerAgentReadMeta();
     resetPerAgentDrain();
@@ -3929,6 +3939,7 @@ describe("runPerAgentWatchdog", () => {
       if (pollCount === 1) {
         expect(await readOutbox(queueDir)).toEqual([]);
         await Bun.write(transcript, firstExitRollout);
+        currentTime += AUTO_RETIRE_SETTLE_SECONDS * 1000;
       } else if (pollCount <= 5) {
         expect(await readOutbox(queueDir)).toHaveLength(1);
         expect(submitted).toEqual([]);
@@ -3947,8 +3958,11 @@ describe("runPerAgentWatchdog", () => {
       await runPerAgentWatchdog(target.id, repo);
       expect(staged).toEqual([`\x1b[200~[sent by watchdog]: Background command session 97885 ${outcome}. Background command session 88421 exited with code 0. Collect the results and continue your task.\x1b[201~\r`]);
       expect(submitted).toEqual([expect.stringMatching(/^paste-buffer -dr -b \S+ -t %17 /)]);
+      expect(retireCommands).toEqual([]);
       expect(await readOutbox(queueDir)).toEqual([]);
+      expect((await Bun.file(join(agentDir, "meta.json")).json()).state).toBe("running");
     } finally {
+      resetWatchdogAutoRetireSpawn();
       isPidIdentityCurrentCtx.reset();
       tmuxPollerSpawnCtx.reset();
     }

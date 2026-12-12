@@ -94,7 +94,7 @@ import {
 } from "./watchdog";
 import { ensureSpawnBrokerDirs } from "./spawn-broker";
 import { acquireWatchdogOwnership, readLiveWatchdogOwner, setWatchdogLaunch } from "./watchdog-ownership";
-import { writeAgentTransient, writeAgentState, resetListTmuxSessionsCache, type AgentAck } from "./agents";
+import { isPidIdentityCurrentCtx, writeAgentTransient, writeAgentState, resetListTmuxSessionsCache, type AgentAck } from "./agents";
 import {
   drainOutbox,
   sendMessage,
@@ -3867,6 +3867,7 @@ describe("runPerAgentWatchdog", () => {
       state: "waiting",
       state_updated_at: Math.floor(currentTime / 1000),
       claude_pid: "1999",
+      claude_pid_epoch: Math.floor(currentTime / 1000) - 60,
       transcript: { sessionId, path: transcript },
     });
     mkdirSync(checkout, { recursive: true });
@@ -3890,6 +3891,7 @@ describe("runPerAgentWatchdog", () => {
     const readyPane = "  I HAVE COMPLETED THE GOAL\n\n› Run the next build\n\n  Tests are running.\n  WAITING\n\n" +
       "› \x1b[2mAsk Codex to do anything\x1b[0m\nGPT-6.2-Sol high · Context 27% left · weekly 95% left";
     let composer = readyPane.replace("\x1b[2mAsk Codex to do anything\x1b[0m", "draft from the user");
+    let processIsCurrent = false;
     const staged: string[] = [];
     const submitted: string[] = [];
     const queueDir = agentOutboxDir(target);
@@ -3917,17 +3919,23 @@ describe("runPerAgentWatchdog", () => {
       return makeSpawnResult();
     });
     tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, composer));
+    isPidIdentityCurrentCtx.set((pid, epoch) => {
+      expect(pid).toBe(1999);
+      expect(epoch).toBe(target.meta.claude_pid_epoch);
+      return processIsCurrent;
+    });
     tmuxOutput = readyPane;
     setPerAgentSleep(async () => {
       if (pollCount === 1) {
         expect(await readOutbox(queueDir)).toEqual([]);
         await Bun.write(transcript, firstExitRollout);
-      } else if (pollCount <= 4) {
+      } else if (pollCount <= 5) {
         expect(await readOutbox(queueDir)).toHaveLength(1);
         expect(submitted).toEqual([]);
         if (pollCount === 2) renameSync(transcript, `${transcript}.pending`);
         if (pollCount === 3) renameSync(`${transcript}.pending`, transcript);
-        if (pollCount === 4) {
+        if (pollCount === 4) processIsCurrent = true;
+        if (pollCount === 5) {
           await Bun.write(transcript, firstExitRollout + commandExit("88421", 0, "completed", 8500));
           composer = readyPane;
         }
@@ -3941,6 +3949,7 @@ describe("runPerAgentWatchdog", () => {
       expect(submitted).toEqual([expect.stringMatching(/^paste-buffer -dr -b \S+ -t %17 /)]);
       expect(await readOutbox(queueDir)).toEqual([]);
     } finally {
+      isPidIdentityCurrentCtx.reset();
       tmuxPollerSpawnCtx.reset();
     }
   });

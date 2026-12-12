@@ -5021,7 +5021,6 @@ type CodexWakeupDelivery = { action: "defer" | "discard" } |
 
 /** Codex runs under the pane's launch script, even when another pane is selected. */
 async function findCodexWakeupPane(session: string, nativePid: number): Promise<[paneId: string, panePid: string] | undefined> {
-  if (!Number.isSafeInteger(nativePid) || nativePid <= 1) return;
   try {
     const panes = await sendSpawnCtx.run(["tmux", "list-panes", "-s", "-t", tmuxSessionTarget(session),
       "-F", "#{pane_id} #{pane_pid} #{pane_dead} #{pane_in_mode} #{pane_input_off}"]);
@@ -5048,7 +5047,11 @@ async function checkCodexShellWakeupDelivery(agent: Agent, wakeup: CodexShellWak
   const current = await new CodexShellCompletionReader().read(meta, agentWorktreePath({ ...agent, meta }));
   if (!current) return { action: "defer" };
   if (current.wakeup.turnId !== wakeup.turnId) return { action: "discard" };
-  const pane = await findCodexWakeupPane(session, Number(meta.claude_pid));
+  const nativePid = Number(meta.claude_pid);
+  if (!Number.isSafeInteger(nativePid) || nativePid <= 1 || !isPidIdentityCurrentCtx.fn(nativePid, meta.claude_pid_epoch)) {
+    return { action: "defer" };
+  }
+  const pane = await findCodexWakeupPane(session, nativePid);
   if (!pane) return { action: "defer" };
   const [paneId, panePid] = pane;
   const capture = await sendSpawnCtx.run(["tmux", "capture-pane", "-t", paneId, "-p", "-e", "-J", "-S", "0", "-E", "-"])

@@ -84,33 +84,32 @@ export function formatPeerAgentGroups(groups: PeerAgentGroup[], treeWidth?: numb
       if (treeWidth === undefined) return `${label}  ${color}${state}${RESET}  ${DIM}${tail}${RESET}`;
 
       const shownState = truncatePeerField(state, Math.min(16, treeWidth));
-      const idWidth = visibleWidth(agent.id);
-      const stateFits = !shownState || idWidth + visibleWidth(shownState) + 2 <= treeWidth;
-      const stateColumn = stateFits && shownState ? `  ${color}${shownState}${RESET}` : "";
-      const labelWidth = treeWidth - visibleWidth(stateColumn);
+      const stateWidth = visibleWidth(shownState);
+      const stateOnNextLine = stateWidth > 0 && visibleWidth(address) + stateWidth + 2 > treeWidth;
+      const stateColumn = shownState ? `${color}${shownState}${RESET}` : "";
+      const labelWidth = stateOnNextLine || !stateColumn ? treeWidth : treeWidth - stateWidth - 2;
       const connectedAddress = prefix + address;
       const shownLabel = [label, addressLabel, connectedAddress, address].find(text => visibleWidth(text) <= labelWidth)
-        ?? (idWidth === labelWidth ? agent.id : elideLeft(address, labelWidth));
-      const summary = agent.summary ?? "";
+        ?? (visibleWidth(agent.id) === labelWidth ? agent.id : elideLeft(address, labelWidth));
+
       // Continue the connector when more siblings follow.
       const continuation = visibleWidth(connectedAddress) <= labelWidth
         ? prefix.replace(/├── $/, "│   ").replace(/└── $/, "    ") : "";
       const indent = continuation + "  ";
-      const continuationLine = (body: string, tint: string, minWidth = 1) => {
-        const lineIndent = visibleWidth(indent) + minWidth <= treeWidth ? indent : "";
-        return `${lineIndent}${tint}${truncatePeerField(body, treeWidth - visibleWidth(lineIndent))}${RESET}`;
-      };
-      if (!stateFits) {
-        const stateLine = continuationLine(`${shownState}  ${tail}`, color, visibleWidth(shownState));
-        return summary ? [shownLabel, stateLine, continuationLine(summary, DIM)] : [shownLabel, stateLine];
-      }
+      const stateIndent = visibleWidth(indent) + stateWidth <= treeWidth ? indent : "";
+      const line = stateOnNextLine ? stateIndent + stateColumn : shownLabel + (stateColumn ? `  ${stateColumn}` : "");
 
-      const detailWidth = labelWidth - visibleWidth(shownLabel) - 2;
+      const summary = agent.summary ?? "";
+      const detailWidth = treeWidth - visibleWidth(line) - 2;
       const summaryFits = visibleWidth(tail) + 2 + visibleWidth(summary) <= detailWidth;
       const details = summary && summaryFits ? `${tail}  ${summary}` : tail;
       const shownDetails = detailWidth > 0 ? `  ${DIM}${truncatePeerField(details, detailWidth)}${RESET}` : "";
-      const line = shownLabel + stateColumn + shownDetails;
-      return !summary || summaryFits ? line : [line, continuationLine(summary, DIM)];
+      const output = stateOnNextLine ? [shownLabel, line + shownDetails] : [line + shownDetails];
+      if (summary && !summaryFits) {
+        const summaryIndent = visibleWidth(indent) < treeWidth ? indent : "";
+        output.push(`${summaryIndent}${DIM}${truncatePeerField(summary, treeWidth - visibleWidth(summaryIndent))}${RESET}`);
+      }
+      return output;
     });
     const header = `${peer}/${repo}`;
     return [`${BOLD}${treeWidth === undefined ? header : truncatePeerField(header, treeWidth)}${RESET}`, ...lines].join("\n");

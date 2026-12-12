@@ -84,15 +84,19 @@ describe("typed watchdog views", () => {
     const narrowTree = (width: number) => handleReadRequest({
       ...caller, id, agentId: caller.id, text: JSON.stringify({ id, v: 1, op: "tree", verbose: false, width }),
     }, "tree", deps);
-    for (const [width, expectedLabel] of [[36, address], [29, "…/app/agent-d1a2b3c4"]] as const) {
+    for (const [width, expectedLabel, stateOffset] of [
+      [36, address, 0],
+      [29, address, 1],
+      [20, "…/app/agent-d1a2b3c4", 1],
+    ] as const) {
       const narrow = await narrowTree(width);
       expect(narrow.exitCode).toBe(0);
       const lines = narrow.stdout.split("\n");
       const row = lines.findIndex(line => line.includes(expectedLabel));
       expect(row).toBeGreaterThanOrEqual(0);
-      expect(lines[row]).toContain("waiting");
-      expect(lines[row + 1]).toContain("Review the patch");
-      expect(lines.slice(row, row + 2).map(visibleWidth).every(columns => columns <= width)).toBe(true);
+      expect(lines[row + stateOffset]).toContain("waiting");
+      expect(lines[row + stateOffset + 1]).toContain("Review the patch");
+      expect(lines.slice(row, row + stateOffset + 2).map(visibleWidth).every(columns => columns <= width)).toBe(true);
     }
 
     const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
@@ -124,6 +128,16 @@ describe("typed watchdog views", () => {
       expect(namedLines[row + 1]).toContain("waiting");
       expect(namedLines.slice(row, row + 2).map(visibleWidth).every(columns => columns <= 40)).toBe(true);
     }
+
+    agents.push({ ...agent, id: "release-ui", state: "rate_limited" });
+    await Bun.write(cacheFile, JSON.stringify(snapshot));
+    const narrowState = await narrowTree(14);
+    expect(narrowState.exitCode).toBe(0);
+    const stateLines = narrowState.stdout.split("\n");
+    const releaseRow = stateLines.findIndex(line => line.includes("release-ui"));
+    expect(releaseRow).toBeGreaterThanOrEqual(0);
+    expect(stateLines[releaseRow + 1]).toContain("rate_limited");
+    expect(visibleWidth(stateLines[releaseRow + 1]!)).toBeLessThanOrEqual(14);
   });
 
   test("questions keeps --all and active-agent filtering across repos", async () => {

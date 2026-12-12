@@ -15,7 +15,6 @@ export async function hookMarkRunning(agentId = process.argv[3] ?? ""): Promise<
       // lives in the coordinator-home state file (an existing meta.json is
       // still updated below).
       writeSystemTurnState("running");
-      await (await import("../channels/bot-name-status")).syncBotNameStatus("running");
       resolved = system;
     }
   } else if (isValidAgentId(agentId)) {

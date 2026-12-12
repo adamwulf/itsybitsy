@@ -5004,6 +5004,8 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   const { TelegramOutbox, defaultOutboxDir } = await import("../channels/outbox");
   const { readAccess } = await import("../channels/access");
   const { bootTelegramSubsystem } = await import("../channels/boot");
+  const { restoreBotNameOnLaunch } = await import("../channels/bot-name-status");
+  const { startCoordinatorTyping } = await import("../channels/coordinator-typing");
   const { TelegramConnectionMonitor } = await import("../channels/connection-monitor");
   const { WakeDetector } = await import("../channels/wake-detector");
   // Redirect telegram-client and dispatcher logs (which default to stderr)
@@ -5158,7 +5160,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     onError: (err) => {
       dashboard.addError(err.message);
     },
-  }, tgToken !== "");
+  });
 
   dashboard.setWatcher(watcher);
 
@@ -5175,7 +5177,11 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
       const bootResult = await bootTelegramSubsystem({
         token: tgToken,
         access,
-        buildClient: (token) => new TelegramClient({ token }),
+        buildClient: (token) => {
+          const client = new TelegramClient({ token });
+          void restoreBotNameOnLaunch(client, telegramBootAbort.signal);
+          return client;
+        },
         buildDispatcher: (opts) => new TelegramDispatcher(opts),
         buildOutbox: (opts) => new TelegramOutbox({ ...opts, log: logToWatchLog }),
         log: logToWatchLog,
@@ -5195,6 +5201,11 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
         telegramMonitor.attach(telegramDispatcher, telegramOutbox);
         // Don't await — start() runs the loop in the background.
         telegramDispatcher.start()
+          .then(() => {
+            if (bootResult.dispatcher.isRunning() && !telegramBootAbort.signal.aborted) {
+              startCoordinatorTyping(bootResult.client, bootResult.chatId, telegramBootAbort.signal);
+            }
+          })
           .catch((err) => {
             logToWatchLog(`Telegram dispatcher failed to start: ${err instanceof Error ? err.message : String(err)}`);
           })

@@ -191,7 +191,6 @@ async function recordSystemCodexTurn(options: HookOptions, state: "running" | "w
     if (!launch || !await (options.verifyCaller ?? isSystemCodexLaunchCaller)(launch)) return;
     if (!isSystemCodexSession(launch, sessionId, home)) return;
     writeSystemTurnState(state, home);
-    await (await import("../channels/bot-name-status")).syncBotNameStatus(state, home);
   } catch { /* leave the recorded state as it was */ }
 }
 
@@ -229,16 +228,12 @@ async function systemCodexOutput(event: Exclude<CodexDispatcherEvent, "stop">, o
       return deny("System Codex has no verified hook handshake for this session");
     }
     if (event === "pre-model-request") {
-      if (data.hook_event_name === "PreModelRequest") {
-        const { telegramFireTypingAction } = await import("../ib-commands");
-        await telegramFireTypingAction();
-      }
+      // Already-running sessions can still carry the old hook.
       return "{}";
     }
     if (event === "user-prompt-submit") {
       observeSystemCodexPrompt(launch, sessionId);
       writeSystemTurnState("running", home);
-      await (await import("../channels/bot-name-status")).syncBotNameStatus("running", home);
       return "{}";
     }
     const toolInput = object(data.tool_input);

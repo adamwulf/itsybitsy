@@ -137,8 +137,9 @@ with `--no-daemon` so resume uses this launch's configuration.[^3] A bounded loc
 app-server probe reads requirements, effective configuration and `hooks/list`
 before launch. It starts no thread or turn. Both coordinator roles require
 the exact generated `PreToolUse`, `SessionStart`, `UserPromptSubmit`, and
-`Stop` hooks, all synchronous. The system coordinator also requires an
-asynchronous `PreModelRequest` hook for Telegram typing. Admission refuses
+`Stop` hooks, all synchronous. System coordinators also register `Interrupt`
+with the same dispatcher as `Stop`. The Telegram bridge uses the recorded
+turn state for typing updates (SPEC.md §4.7). Admission refuses
 unexpected enabled hooks, disabled hooks that would trigger Codex's
 startup trust review, incompatible managed requirements, and incomplete
 inventories.[^4] The app-server filters out built-in plugin handlers

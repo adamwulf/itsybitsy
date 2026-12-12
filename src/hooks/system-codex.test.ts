@@ -9,6 +9,7 @@ import { coordinatorSpawnCtx, isClearedSystemCommandTarget, recordClearedSystemC
 import { resetUserHome, setUserHome } from "../home";
 import * as systemCaller from "../peers/remote-start-caller";
 import { isSystemCodexLaunchCaller, systemCodexNonceCtx, systemCodexProcessTableCtx } from "../peers/remote-start-caller";
+import { readSystemTurnState } from "../system-coordinator-state";
 import { runIsolatedCli } from "../test-cli-runner";
 import { runCodexDispatcher } from "./codex-dispatcher";
 import { hookSystemCodexEvent } from "./system-codex";
@@ -90,23 +91,27 @@ describe("system Codex hooks", () => {
 
   const startup = () => ({ prompt: systemCodexStartupPrompt(launch.launchId) });
 
-  test.each(["codex:gpt-5.4", "lmstudio:local/model"])("%s updates the Telegram name on a real prompt and Stop", async model => {
+  test.each(["codex:gpt-5.4", "lmstudio:local/model"])("%s records completed and interrupted turns with Telegram configured", async model => {
     await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify({ ...launch, model }));
     await Bun.write(join(home, "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fake-token" } } }));
-    await Bun.write(join(home, "telegram-name-status.json"), JSON.stringify({ baseName: "Winston", applied: "waiting" }));
-    const names: string[] = [];
-    fetchCtx.set(async (_url, init) => {
-      names.push(JSON.parse(String(init?.body)).name);
+    const requests: string[] = [];
+    fetchCtx.set(async url => {
+      requests.push(String(url));
       return Response.json({ ok: true, result: true });
     });
 
     await run("session-start", { source: "startup" });
     await run("user-prompt-submit", startup());
-    expect(names).toEqual([]);
+    expect(readSystemTurnState(home)).toBeNull();
     await run("user-prompt-submit", { prompt: "real request" });
-    expect(names).toEqual(["Winston 🟢"]);
+    expect(readSystemTurnState(home)).toBe("running");
     await run("stop");
-    expect(names).toEqual(["Winston 🟢", "Winston 🟡"]);
+    expect(readSystemTurnState(home)).toBe("waiting");
+    await run("user-prompt-submit", { prompt: "interrupted request" });
+    expect(readSystemTurnState(home)).toBe("running");
+    await run("stop", { hook_event_name: "Interrupt" });
+    expect(readSystemTurnState(home)).toBe("waiting");
+    expect(requests).toEqual([]);
   });
 
   test("authenticates Codex descendants of a package launcher bound to the pane", async () => {
@@ -220,7 +225,7 @@ describe("system Codex hooks", () => {
     expect(isClearedSystemCommandTarget(target, later - 61_000)).toBe(true);
   });
 
-  test("refreshes Telegram typing on model requests from the verified system session", async () => {
+  test("an adopted system session's old model-request hook returns without sending a typing action", async () => {
     await Bun.write(join(home, "config.json"), JSON.stringify({
       channels: { telegram: { bot_token: "TESTTOKEN" } },
     }));
@@ -260,8 +265,7 @@ describe("system Codex hooks", () => {
       cwd.mockRestore();
       caller.mockRestore();
     }
-    const typing = { method: "sendChatAction", action: { chat_id: "12345", action: "typing" } };
-    expect(requests).toEqual([typing, typing]);
+    expect(requests).toEqual([]);
   });
 
   test("isolated CLI preflight runs the system dispatchers and unauthenticated hook calls deny", async () => {

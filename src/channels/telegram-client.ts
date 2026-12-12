@@ -547,23 +547,19 @@ export class TelegramClient {
     };
   }
 
-  /** POST `sendChatAction`. Best-effort and silent: never throws, never logs.
-   *
-   *  The typing indicator is cosmetic — re-armed by hooks on prompt submit and
-   *  after every tool use — so a flaky network or misconfigured token must not
-   *  spam the agent log. We swallow every error class (network throw, non-2xx,
-   *  malformed body) and return void. */
-  async sendChatAction(opts: SendChatActionOptions): Promise<void> {
+  /** POST `sendChatAction`. Surface a flood-control delay in seconds, if any. */
+  async sendChatAction(opts: SendChatActionOptions, signal?: AbortSignal): Promise<number | void> {
     try {
       const body = JSON.stringify({ chat_id: opts.chat_id, action: opts.action });
       const url = this.urlFor("sendChatAction");
-      const composedSignal = composeAbortSignal(undefined, this.timeouts.sendChatActionMs);
-      await fetchCtx.fn(url, {
+      const composedSignal = composeAbortSignal(signal, this.timeouts.sendChatActionMs);
+      const response = await fetchCtx.fn(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
         body,
         signal: composedSignal,
       });
+      if (response.status === 429) return (await readRaw(response)).retryAfterSec ?? undefined;
     } catch {
       // Cosmetic indicator — never surface failures.
     }

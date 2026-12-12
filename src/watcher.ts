@@ -156,7 +156,7 @@ export class AgentWatcher {
     return this.tmuxInfo.panePids;
   }
 
-  constructor(repos: RepoEntry[], events: WatcherEvents, private readonly updateTelegramName = false) {
+  constructor(repos: RepoEntry[], events: WatcherEvents) {
     this.repos = repos;
     this.events = events;
   }
@@ -377,7 +377,7 @@ export class AgentWatcher {
    *  capture — see src/coordinator.ts. */
   private async getCoordinatorInfo(): Promise<{ state: string; age: string; model?: string } | undefined> {
     try {
-      const state = await pollSystemCoordinator(this.updateTelegramName);
+      const state = await pollSystemCoordinator();
       if (state === "stopped") {
         // Session ended — invalidate cached epoch so a new session re-queries
         this.coordinatorSessionEpoch = null;

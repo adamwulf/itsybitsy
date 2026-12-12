@@ -1664,7 +1664,7 @@ describe("ensureSystemCoordinator", () => {
     expect(polls).toBe(1);
   });
 
-  test("session resume: launches with --resume when a transcript exists, never carries prompt", async () => {
+  test("session resume: launches without a positional prompt and registers a pane with only the Claude composer", async () => {
     const sessionId = "deadbeef-1234-5678-90ab-cdef00001111";
     const encoded = encodeClaudeProjectPath(tmpDir);
     const projectDir = join(typesHome, ".claude", "projects", encoded);
@@ -1678,12 +1678,31 @@ describe("ensureSystemCoordinator", () => {
       if (cmdStr.includes("has-session")) {
         return { stdout: mockStream(""), stderr: emptyStream(), exited: Promise.resolve(1) };
       }
+      if (cmd.includes("new-session")) {
+        return { stdout: mockStream("%4"), stderr: emptyStream(), exited: Promise.resolve(0) };
+      }
+      if (cmd.includes("#{pane_current_command}")) {
+        return { stdout: mockStream("claude"), stderr: emptyStream(), exited: Promise.resolve(0) };
+      }
       return { stdout: mockStream(""), stderr: emptyStream(), exited: Promise.resolve(0) };
     });
+    const screen = [
+      "\x1b[38;5;244m────────────────────\x1b[0m",
+      "\x1b[39m❯\u00a0",
+      "\x1b[38;5;244m────────────────────\x1b[0m",
+      "\x1b[33m  ⏵⏵ auto mode on (shift+tab to cycle)\x1b[0m",
+      ...Array<string>(16).fill("\x1b[39m    "),
+    ].join("\n");
+    tmuxSpawnCtx.set(() => ({ stdout: mockStream(screen), stderr: emptyStream(), exited: Promise.resolve(0) }));
 
     await ensureSystemCoordinator();
+    await waitForCoordinatorPaneRegistration();
 
     expect(getLastCoordinatorSpawnMode()).toBe("resumed");
+    expect(commands.find(cmd => cmd.includes("@ib-system-coordinator-command"))).toEqual([
+      "tmux", "set-option", "-t", "%4", "@ib-system-coordinator-command", "claude",
+      ";", "set-option", "-t", "%4", "@ib-system-coordinator-pane-id", "%4",
+    ]);
 
     const claudeCmd = commands
       .map((c) => c.join(" "))

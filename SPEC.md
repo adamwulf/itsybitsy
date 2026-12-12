@@ -2090,6 +2090,8 @@ The system coordinator does **not** have a standard watchdog. It is not a regula
 
 For Codex and LM Studio, the watcher uses a verified launch and the Codex pane to determine readiness and state. The system outbox holds input during startup, busy turns, and unsent drafts, then drains when an idle composer is available. Context-based autoprompts use the Codex context gauge with the recorded session ID.
 
+During Claude startup, the launcher recognizes the shared startup markers. A resumed session can show the idle input box after its startup markers have scrolled out of the capture. The launcher also accepts this input box when the pane tail is clear of startup and permission prompts. Readiness triggers pane registration for peer capture (§20.4).
+
 #### 12.1.7 Hook Installation
 
 The Claude system coordinator's `~/.itsybitsy/.claude/settings.local.json` includes all six agent hooks (§6), all keyed to the `@system` sentinel agent ID:

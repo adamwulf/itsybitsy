@@ -723,17 +723,17 @@ function logCoordinatorPaneConditions(output: string): void {
 
 /**
  * Poll the ib-coordinator tmux session until its UI is ready. Codex backends
- * use the launch-bound composer check. Claude uses the shared startup markers.
+ * use the launch-bound composer check. Claude uses the shared startup markers
+ * or an idle composer box in the pane tail.
  * Mirrors the readiness pattern used by autoAcceptWorkspaceTrustForNewAgent in
  * ib-commands.ts: capture the pane every 500ms and look for any of the shared
  * startup markers (`STARTUP_MARKERS` in src/parse-state.ts — the plain Claude
  * logo line, the boxed logo line, the injected `[USER TASK]` marker, or
- * `[AGENT CONTEXT]`). A resumed session frequently shows none of the two
- * original markers in its last 200 lines, so matching the broader shared set
- * prevents a healthy session from being judged not-ready and then needlessly
- * killed + relaunched (a ~20s startup penalty).
+ * `[AGENT CONTEXT]`). A resumed session can show its composer without any of
+ * these markers. Recognize that prompt so the launch still registers the pane
+ * for peer capture.
  *
- * Returns true once any readiness marker appears, false if the poll exhausts
+ * Returns true once readiness is detected, false if the poll exhausts
  * its attempt budget (30 × 500ms ≈ 15s). On exhaustion a single diagnostic
  * line is written to watch.log with the tail of the final captured pane, so we
  * can tell whether the marker set is still too narrow, AND the FULL raw pane is
@@ -766,6 +766,11 @@ export async function waitForCoordinatorReady(generation = launchGeneration, pro
         await autoAcceptCoordinatorPrompt(output, provider);
       }
       return generation === launchGeneration;
+    }
+    const lines = stripTrailingBlanks(stripAnsi(output).split("\n"));
+    if (hasReadyClaudeComposer(lines)) {
+      const tail = lines.slice(-15).join("\n");
+      if (!isPermissionPrompt(tail) && !classifyClaudeStartupPrompt(tail)) return true;
     }
     // A prompt that appears BEFORE the ready marker — dismiss it so launch can
     // proceed to the marker instead of wedging behind an unanswered modal.

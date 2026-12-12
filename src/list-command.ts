@@ -8,6 +8,7 @@ export interface ListOptions {
   manager?: string;
   json: boolean;
   verbose: boolean;
+  noPeers?: boolean;
 }
 
 /** Collect non-archived rows from the drawn tree. Manager listings use collectManagedAgents. */
@@ -31,25 +32,29 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
   const repos = await listRepos();
   let manager: Agent | null = null;
   if (options.manager !== undefined) {
-    const resolved = await resolveAgentTarget(options.manager, repos, cwd);
+    const resolved = await resolveAgentTarget(options.manager, repos, cwd, "local-agent");
     if (!resolved.agent) {
       return { ok: false, exitCode: 1, stdout: "", stderr: resolved.error ?? `Agent not found: ${options.manager}` };
     }
     manager = resolved.agent;
   }
 
-  if (repos.length === 0) {
+  const { readPeerAgentGroups, peerAgentJson, formatPeerAgentGroups } = await import("./peer-listing");
+  const peers = await readPeerAgentGroups(options.noPeers || !!manager);
+  if (repos.length === 0 && peers.length === 0) {
     return { ok: true, exitCode: 0, stdout: "No repos registered. Use 'ib add <path>' to add one.", stderr: "" };
   }
 
-  const { agents, errors } = await readAllAgents(repos.map((r) => ({ path: r.path, name: repoDisplayName(r) })), false);
+  const { agents, errors } = repos.length
+    ? await readAllAgents(repos.map((r) => ({ path: r.path, name: repoDisplayName(r) })), false)
+    : { agents: [], errors: [] };
   const stderr = options.verbose ? errors.map((err) => `Warning: ${err.error}`).join("\n") : "";
   // Listing only observes agent state.
   await detectAgentStates(agents, { reap: false });
   const roots = buildAgentTree(agents);
   // The system coordinator belongs to no repo; a manager listing is about that manager's team.
   const { readSystemCoordinatorListing } = await import("./coordinator");
-  const coordinator = manager ? null : await readSystemCoordinatorListing();
+  const coordinator = manager || !repos.length ? null : await readSystemCoordinatorListing();
 
   if (options.json) {
     const rows = manager ? collectManagedAgents(agents, manager) : [];
@@ -86,7 +91,7 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
         orphaned: false,
       } as unknown as (typeof jsonData)[number]);
     }
-    return { ok: true, exitCode: 0, stdout: JSON.stringify(jsonData, null, 2), stderr };
+    return { ok: true, exitCode: 0, stdout: JSON.stringify([...jsonData, ...peerAgentJson(peers)], null, 2), stderr };
   }
 
   const { BOLD, DIM, RESET } = await import("./tui/colors");
@@ -132,5 +137,5 @@ export async function listAgents(options: ListOptions, cwd: string): Promise<IbC
       lines.push(`${indent}${orphanMark}${icon} ${nameLabel}  ${colorCode}${state}${RESET}  ${agent.age}  ${DIM}${agent.meta.model}${RESET}${mgr}`);
     }
   }
-  return { ok: true, exitCode: 0, stdout: lines.join("\n"), stderr };
+  return { ok: true, exitCode: 0, stdout: [lines.join("\n"), formatPeerAgentGroups(peers)].filter(Boolean).join("\n\n"), stderr };
 }

@@ -1688,7 +1688,9 @@ describe("PeerService at boot", () => {
       await waitFor(() => service.view().links[0]?.connected === true, { message: "first snapshot" });
       const first = JSON.parse(await readFile(file, "utf8")).peers;
       expect(first).toEqual([{ id: ID_REMOTE, name: "Laptop C", connected: true, lastOkAt: clock.now(),
-        agents: [{ repo: "app", id: "agent-r1", nickname: null, state: "running" }] }]);
+        agents: [{ repo: "app", id: "agent-r1", nickname: null, state: "running", repoName: "display only",
+          repoPath: "/repos/app", manager: null, createdEpoch: 1_700_000_000, agentType: "worker", icon: "⚙",
+          model: null, summary: "" }] }]);
       const original = await open(file);
       try {
         const inode = (await original.stat()).ino;

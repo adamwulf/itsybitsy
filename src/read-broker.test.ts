@@ -1,8 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { symlink } from "node:fs/promises";
 import { join } from "node:path";
+import { visibleWidth } from "@mariozechner/pi-tui";
 import { spawnCtx as stateSpawnCtx } from "./agent-lifecycle";
 import { resetUserHome, setUserHome } from "./home";
+import type { CachedAgent } from "./peers/remote-agents";
 import { handleReadRequest } from "./read-broker";
 import { userQuestionsFile } from "./runtime-names";
 import { teamsPath, writeTeams } from "./teams";
@@ -38,6 +40,104 @@ describe("typed watchdog views", () => {
         expect(view.stdout).toContain("Cross-repo prompt Second line");
       }
     });
+  });
+
+  test("list and tree read connected peers by default and honor --no-peers through the watchdog", async () => {
+    const repo = await cli.addRepo("app");
+    const caller = await cli.addAgent(repo, "caller", { tmux_session: "" });
+    const generation = crypto.randomUUID();
+    const peerDir = join(cli.home, ".itsybitsy", "peer");
+    await Bun.write(join(peerDir, "endpoint.lock"), `${process.pid}\n${generation}`);
+    const agent = { repo: "app", repoName: "Remote App", id: "agent-d1a2b3c4", nickname: "Helper", state: "waiting",
+      model: "sonnet", summary: "Review the patch", createdEpoch: 1_700_000_001 };
+    const address = "laptop-b/app/agent-d1a2b3c4";
+    const coordinator = { ...agent, id: "lead", nickname: null, agentType: "repo-coordinator", createdEpoch: 1_700_000_000 };
+    const agents: CachedAgent[] = [{ ...agent, manager: "lead" }, coordinator];
+    const cacheFile = join(peerDir, "remote-agents.json");
+    const snapshot = { generation, peers: [
+      { name: "Laptop B", connected: true, agents },
+      { name: "offline", connected: false, agents: [agent] },
+    ] };
+    await Bun.write(cacheFile, JSON.stringify(snapshot));
+
+    const list = await cli.run(["ls", "--json"]);
+    expect(list.exitCode).toBe(0);
+    expect(JSON.parse(list.stdout).slice(-2)).toMatchObject([
+      { address: "laptop-b/app/lead", agentType: "repo-coordinator" },
+      { id: agent.id, address, peer: "laptop-b", repo: "Remote App",
+        nickname: "Helper", manager: "lead", summary: "Review the patch", orphaned: false },
+    ]);
+    for (const command of ["list", "tree"]) {
+      const direct = await cli.run([command]);
+      expect(direct.exitCode).toBe(0);
+      expect(direct.stdout).toContain(`${address} (Helper)`);
+      expect(direct.stdout).not.toContain("offline/app");
+      if (command === "tree") {
+        expect(direct.stdout).toContain("Review the patch");
+        expect(direct.stdout).not.toContain("laptop-b/app/lead");
+      } else {
+        expect(direct.stdout.indexOf("laptop-b/app/lead")).toBeLessThan(direct.stdout.indexOf(address));
+      }
+    }
+
+    const id = "0".repeat(32);
+    const narrowTree = (width: number) => handleReadRequest({
+      ...caller, id, agentId: caller.id, text: JSON.stringify({ id, v: 1, op: "tree", verbose: false, width }),
+    }, "tree", deps);
+    for (const [width, expectedLabel, stateOffset] of [
+      [36, address, 0],
+      [29, address, 1],
+      [20, "…/app/agent-d1a2b3c4", 1],
+    ] as const) {
+      const narrow = await narrowTree(width);
+      expect(narrow.exitCode).toBe(0);
+      const lines = narrow.stdout.split("\n");
+      const row = lines.findIndex(line => line.includes(expectedLabel));
+      expect(row).toBeGreaterThanOrEqual(0);
+      expect(lines[row + stateOffset]).toContain("waiting");
+      expect(lines[row + stateOffset + 1]).toContain("Review the patch");
+      expect(lines.slice(row, row + stateOffset + 2).map(visibleWidth).every(columns => columns <= width)).toBe(true);
+    }
+
+    const options = { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true };
+    await withFixtureWatchdog(caller, deps, async () => {
+      for (const command of ["list", "agents"]) {
+        const withPeers = await cli.run([command], options);
+        expect(withPeers.exitCode).toBe(0);
+        expect(withPeers.stdout).toContain(address);
+        const localOnly = await cli.run([command, "--no-peers"], options);
+        expect(localOnly.exitCode).toBe(0);
+        expect(localOnly.stdout).toContain("caller");
+        expect(localOnly.stdout).not.toContain("laptop-b");
+      }
+    });
+
+    const names = [
+      "ios-production-release-notes-review",
+      "macos-production-release-notes-review",
+      "watch-os-production-release-notes-review",
+    ];
+    agents.push(...names.map(id => ({ ...agent, id })));
+    await Bun.write(cacheFile, JSON.stringify(snapshot));
+    const named = await narrowTree(40);
+    expect(named.exitCode).toBe(0);
+    const namedLines = named.stdout.split("\n");
+    for (const name of names) {
+      const row = namedLines.findIndex(line => line.includes(name));
+      expect(row).toBeGreaterThanOrEqual(0);
+      expect(namedLines[row + 1]).toContain("waiting");
+      expect(namedLines.slice(row, row + 2).map(visibleWidth).every(columns => columns <= 40)).toBe(true);
+    }
+
+    agents.push({ ...agent, id: "release-ui", state: "rate_limited" });
+    await Bun.write(cacheFile, JSON.stringify(snapshot));
+    const narrowState = await narrowTree(14);
+    expect(narrowState.exitCode).toBe(0);
+    const stateLines = narrowState.stdout.split("\n");
+    const releaseRow = stateLines.findIndex(line => line.includes("release-ui"));
+    expect(releaseRow).toBeGreaterThanOrEqual(0);
+    expect(stateLines[releaseRow + 1]).toContain("rate_limited");
+    expect(visibleWidth(stateLines[releaseRow + 1]!)).toBeLessThanOrEqual(14);
   });
 
   test("questions keeps --all and active-agent filtering across repos", async () => {
@@ -134,6 +234,7 @@ describe("typed watchdog views", () => {
     for (const request of [
       { op: "questions", all: true, file: "/etc/hosts" },
       { op: "tree", verbose: true, width: 1e10 },
+      { op: "tree", verbose: true, width: 120, noPeers: "true" },
       { op: "info", target: caller.id, command: "git" },
       { op: "nickname", target: caller.id, clear: true },
       { op: "roster", team: "team", prune: true },

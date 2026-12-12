@@ -1919,6 +1919,7 @@ describe("system Codex coordinator lifecycle", () => {
   const firstId = "11111111-1111-1111-1111-111111111111";
   const readyPane = "╭─ OpenAI Codex (v0.174.0) ─╮\n\n›\n\n  gpt-5.4 high · Context 25% left\n";
   const framed = (draft: string) => `\x1b[200~${draft}\x1b[201~\r`;
+  const startupScriptOf = (cmd: string[]) => /^exec \/usr\/bin\/env -u BASH_ENV -u ENV \/bin\/bash '([^']+)'$/.exec(cmd.at(-2) ?? "")?.[1];
   let account: string;
   let home: string;
   let oldPath: string | undefined;
@@ -1942,12 +1943,16 @@ describe("system Codex coordinator lifecycle", () => {
   let panePid: number;
   let originalPane: string;
   let paneInMode: boolean;
+  let paneDead: boolean;
+  let exitOnHandoff: boolean;
+  let replaceBeforeBinding: boolean;
   let receipt: string;
   let loseSubmitReply: boolean;
   let onStage: (() => void) | null;
   let buffers: Map<string, string>;
   let inputAction: ((cmd: string[]) => boolean) | null;
   let calls: string[][];
+  let startupScripts: string[];
 
   async function select(model: string) {
     await Bun.write(join(home, "agent-types", "system-coordinator.md"),
@@ -1971,6 +1976,7 @@ describe("system Codex coordinator lifecycle", () => {
     }
     process.env.PATH = `${account}:${oldPath ?? ""}`;
     calls = [];
+    startupScripts = [];
     output = readyPane;
     screenCommand = "bash";
     launcherCommand = "codex";
@@ -1990,6 +1996,7 @@ describe("system Codex coordinator lifecycle", () => {
     panePid = 101;
     originalPane = "%22";
     paneInMode = false;
+    paneDead = exitOnHandoff = replaceBeforeBinding = false;
     loseSubmitReply = false;
     onStage = null;
     buffers = new Map();
@@ -2028,8 +2035,9 @@ describe("system Codex coordinator lifecycle", () => {
         if (preflightFailure === "legacy-output") stdout = '{"hookSpecificOutput":{"permissionDecision":"deny"}}';
       } else if (cmd.includes("has-session")) code = hasSession ? 0 : 1;
       else if (cmd.includes("new-session")) {
-        stdout = `${originalPane}\t/test/socket`;
+        stdout = `${originalPane}\t/test/socket\t${panePid}`;
         hasSession = true;
+        paneDead = false;
         pin = receipt = conversation = "";
       } else if (cmd.includes("kill-pane") || cmd.includes("kill-session")) {
         screenCommand = "bash";
@@ -2053,16 +2061,22 @@ describe("system Codex coordinator lifecycle", () => {
       } else if (cmd.includes("if-shell")) {
         const body = cmd.at(-1)!;
         const buffer = /paste-buffer -drS -b (\S+)/.exec(body)?.[1];
+        if (body.endsWith("ib-startup-ready") && exitOnHandoff) paneDead = true;
+        if (body.endsWith("ib-startup-bound") && replaceBeforeBinding) panePid++;
         const matches = hasSession && cmd[7] === originalPane && cmd[8]?.includes(`#{==:#{pane_pid},${panePid}}`) &&
-          cmd[8]?.includes(`#{==:#{@ib-system-codex-launch},${launchNonce}}`);
+          (!cmd[8].includes("@ib-system-codex-launch") || cmd[8].includes(`#{==:#{@ib-system-codex-launch},${launchNonce}}`)) &&
+          (!paneDead || !cmd[8].includes("#{==:#{pane_dead},0}"));
         if (!matches) {
           // A respawn can keep the same pane ID and pane options. The original
           // shell PID still has to match before capture or input can execute.
+        } else if (body.endsWith("ib-startup-bound")) {
+          launchNonce = /@ib-system-codex-launch (\S+)/.exec(body)![1]!;
+          stdout = "ib-startup-bound";
         } else if (body === `kill-pane -t ${originalPane}`) {
           screenCommand = "bash";
           hasSession = false;
-        } else if (body.includes("ib-startup")) {
-          stdout = `ib-startup\t0\t\t\t${screenCommand}\t${pin}\n${output}`;
+        } else if (body.includes("capture-pane") && body.includes("ib-startup")) {
+          stdout = `ib-startup\t${Number(paneDead)}\t\t${paneDead ? "15" : ""}\t${screenCommand}\t${pin}\n${output}`;
         } else if (body.includes("capture-pane")) {
           stdout = `ib-pane:${receipt}:${Number(paneInMode)}:0\n${output}`;
         } else if (body.endsWith("ib-conversation-set")) {
@@ -2073,8 +2087,9 @@ describe("system Codex coordinator lifecycle", () => {
             conversation = /@ib-system-conversation (\S+)/.exec(body)![1]!;
             stdout = "ib-conversation-set";
           }
-        } else if (body.includes("remain-on-exit")) {
-          expect(body).toBe(`set-option -pu -t ${originalPane} remain-on-exit`);
+        } else if (body.endsWith("ib-startup-ready")) {
+          expect(body).toBe(`set-option -pu -t ${originalPane} remain-on-exit ; display-message -p ib-startup-ready`);
+          stdout = "ib-startup-ready";
         } else if (body.startsWith("set-option")) {
           pin ||= /@ib-system-codex-native (\d+:\d+)/.exec(body)![1]!;
           stdout = `ib-coordinator\t${originalPane}\t0\t${panePid}\t${screenCommand}\t${launchNonce}\t${pin}`;
@@ -2098,15 +2113,14 @@ describe("system Codex coordinator lifecycle", () => {
           else stdout = "ib-input-sent";
         }
       } else if (cmd.includes("send-keys") && cmd.some(arg => arg.includes("exec /usr/bin/env"))) {
+        const script = readFileSync(startupScriptOf(cmd)!, "utf8");
+        startupScripts.push(script);
         screenCommand = launcherCommand;
-        if (resumeFails) output = cmd.at(-2)?.includes("'resume'") ? "cannot find saved session" : readyPane;
-      } else if (cmd.includes("@ib-system-codex-launch") && cmd.includes("set-option")) {
-        launchNonce = cmd[cmd.indexOf("@ib-system-codex-launch") + 1]!;
-        stdout = String(panePid);
+        if (resumeFails) output = script.includes("'resume'") ? "cannot find saved session" : readyPane;
       } else if (cmd.includes("display-message")) {
         const target = cmd[cmd.indexOf("-t") + 1];
         const pane = target === originalPane ? target : selectedPane;
-        if (cmd.at(-1) === "#{pane_dead}") stdout = "0";
+        if (cmd.at(-1) === "#{pane_dead}") stdout = String(Number(paneDead));
         else if (cmd.at(-1)?.includes("pane_dead")) {
           stdout = `ib-coordinator\t${pane}\t0\t${panePid}\t${screenCommand}\t${launchNonce}\t${pin}`;
         } else stdout = screenCommand;
@@ -2149,8 +2163,11 @@ describe("system Codex coordinator lifecycle", () => {
     const retain = calls.findIndex(cmd => cmd.includes("remain-on-exit") && cmd.at(-1) === "on");
     expect(retain).toBeGreaterThanOrEqual(0);
     expect(retain).toBeLessThan(calls.findIndex(cmd => cmd.includes("send-keys")));
-    expect(calls.some(cmd => cmd.at(-1) === "set-option -pu -t %22 remain-on-exit")).toBe(true);
-    const launchKeys = calls.find(cmd => cmd.includes("send-keys"))?.at(-2);
+    expect(calls.some(cmd => cmd.at(-1) === "set-option -pu -t %22 remain-on-exit ; display-message -p ib-startup-ready")).toBe(true);
+    const sendKeys = calls.find(cmd => cmd.includes("send-keys"))!;
+    expect(sendKeys.at(-2)!.length).toBeLessThan(250);
+    expect(existsSync(startupScriptOf(sendKeys)!)).toBe(false);
+    const launchKeys = startupScripts[0]!;
     expect(launchKeys).toContain("exec /usr/bin/env");
     expect(launchKeys).toContain(`HOME='${account}'`);
     expect(launchKeys).toContain(`PATH='${dirname(hookPreflights[0]![0]!)}':"$PATH"`);
@@ -2165,8 +2182,8 @@ describe("system Codex coordinator lifecycle", () => {
     expect(launchKeys).not.toContain("--channels");
     if (cli === "lmstudio") {
       expect(launchKeys).toContain("'--model=local/model'");
-      expect(launchKeys).toStartWith('NO_PROXY="${NO_PROXY:-${no_proxy:-}}";');
-      expect(launchKeys).toContain("export NO_PROXY no_proxy; exec");
+      expect(launchKeys).toStartWith('NO_PROXY="${NO_PROXY:-${no_proxy:-}}"\n');
+      expect(launchKeys).toContain("export NO_PROXY no_proxy\nexec");
       expect(launchKeys).toContain("model_context_window=4096");
       expect(launchKeys).toContain("itsybitsy_lmstudio");
     } else {
@@ -2204,7 +2221,7 @@ describe("system Codex coordinator lifecycle", () => {
     const launch = (await getVerifiedSystemCodexLaunch())!;
     expect(await recordSystemCodexSession(launch, firstId)).toBe(true);
     await restartSystemCoordinator();
-    expect(calls.filter(cmd => cmd.includes("send-keys") && !cmd.includes("-l")).at(-1)?.at(-2)).toContain(`'resume' '${firstId}'`);
+    expect(startupScripts.at(-1)).toContain(`'resume' '${firstId}'`);
     expect(getLastCoordinatorSpawnMode()).toBe("resumed");
     expect(await getActiveSystemCoordinatorSessionId()).toBe(firstId);
     expect(await recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
@@ -2354,7 +2371,9 @@ describe("system Codex coordinator lifecycle", () => {
     coordinatorSpawnCtx.set((cmd, opts) => {
       if (cmd[0] !== "tmux" && cmd[0] !== join(account, "tmux")) return mock(cmd, opts);
       const args = cmd.slice(cmd[1] === "-S" ? 3 : 1);
-      if (args.includes("send-keys")) expect(args.at(-2)).toContain(`'${executable}'`);
+      if (args.includes("send-keys")) {
+        expect(readFileSync(startupScriptOf(args)!, "utf8")).toContain(`'${executable}'`);
+      }
       const proc = Bun.spawn([realTmux!, "-f", "/dev/null", "-S", socket, ...args], {
         stdin: "ignore", stdout: "pipe", stderr: "pipe",
       });
@@ -2368,7 +2387,7 @@ describe("system Codex coordinator lifecycle", () => {
       const dump = await Bun.file(path).text();
       expect(dump).toContain("Pane state: exited");
       expect(dump).toContain("Exit status: 41");
-      expect(dump).toContain("SessionStart recorded: no");
+      expect(dump).toContain("Matching SessionStart record: unavailable");
       expect(dump).toContain("fixture startup error");
       const launch = await Bun.file(join(home, "coordinator-codex-launch.json")).json() as SystemCodexPane;
       expect(dump).not.toContain(launch.launchId);
@@ -2503,13 +2522,42 @@ describe("system Codex coordinator lifecycle", () => {
     expect(calls.some(cmd => cmd.at(-1) === "kill-pane -t %22")).toBe(true);
   });
 
+  test("dumps a pane that exits between hook readiness and the tmux handoff", async () => {
+    await select("codex:gpt-5.4");
+    exitOnHandoff = true;
+    await expect(ensureSystemCoordinator()).rejects.toThrow("Could not finish system Codex startup");
+    const dumps = (await readdir(home)).filter(name => name.startsWith("coordinator-codex-startup-fail-"));
+    expect(dumps).toHaveLength(1);
+    const dump = await Bun.file(join(home, dumps[0]!)).text();
+    expect(dump).toContain("Matching SessionStart record: present");
+    expect(dump).toContain("Startup check acknowledged: yes");
+    expect(dump).toContain("Exit signal: 15");
+    expect(await Bun.file(join(home, "watch.log")).text()).not.toContain("ready mode=");
+    expect(hasSession).toBe(false);
+  });
+
+  test("avoids binding, capturing, or killing a replacement in the original pane slot", async () => {
+    await select("codex:gpt-5.4");
+    replaceBeforeBinding = true;
+    output = "different pane output";
+    await expect(ensureSystemCoordinator()).rejects.toThrow("Could not bind the original system Codex pane");
+    const dumps = (await readdir(home)).filter(name => name.startsWith("coordinator-codex-startup-fail-"));
+    expect(dumps).toHaveLength(1);
+    const dump = await Bun.file(join(home, dumps[0]!)).text();
+    expect(dump).toContain("Pane output unavailable");
+    expect(dump).not.toContain(output);
+    expect(calls.some(cmd => cmd.includes("send-keys"))).toBe(false);
+    expect(await Bun.file(join(home, "coordinator-codex-launch.json")).exists()).toBe(false);
+    expect(hasSession).toBe(true);
+  });
+
   test("replaces a failed saved-session resume with a fresh Codex pane", async () => {
     await select("codex:gpt-5.4");
     await ensureSystemCoordinator();
     expect(await recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId)).toBe(true);
     resumeFails = true;
     await restartSystemCoordinator();
-    expect(calls.filter(cmd => cmd.includes("send-keys") && !cmd.includes("-l")).map(cmd => cmd.at(-2)?.includes("'resume'"))).toEqual([false, true, false]);
+    expect(startupScripts.map(script => script.includes("'resume'"))).toEqual([false, true, false]);
     expect(calls.filter(cmd => cmd.at(-1) === "kill-pane -t %22")).toHaveLength(1);
     const dumps = (await readdir(home)).filter(name => name.startsWith("coordinator-codex-startup-fail-"));
     expect(dumps).toHaveLength(1);
@@ -2519,6 +2567,17 @@ describe("system Codex coordinator lifecycle", () => {
     expect(dump).toContain("cannot find saved session");
     expect(getLastCoordinatorSpawnMode()).toBe("fresh");
     expect(await getActiveSystemCoordinatorSessionId()).not.toBe(firstId);
+  });
+
+  test("reports a failed diagnostic write and still retries a failed resume", async () => {
+    await select("codex:gpt-5.4");
+    await ensureSystemCoordinator();
+    await recordSystemCodexSession((await getVerifiedSystemCodexLaunch())!, firstId);
+    resumeFails = true;
+    setWatchLogPath(join(home, "agent-types", "system-coordinator.md", "watch.log"));
+    expect(await restartSystemCoordinator()).toBe("fresh");
+    expect(getLastCoordinatorSpawnMode()).toBe("fresh");
+    expect(takeCoordinatorPaneWarning()).toContain("Could not save Codex startup diagnostics");
   });
 
   test("drains the ready Codex pane and uses its session context for autoprompt", async () => {

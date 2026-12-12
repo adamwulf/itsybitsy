@@ -721,8 +721,8 @@ function selectRetirementArchive(
 }
 
 /**
- * Reconstruct a retired agent from its immutable archive and resume the
- * original Claude/Codex session.
+ * Reconstruct a retired or merged agent from its immutable archive and
+ * resume the original session.
  *
  * `opts.repoPath` limits the archive search to that one repository. The
  * watchdog lifecycle broker sets it: a sandboxed agent rehires only in its own
@@ -4389,6 +4389,20 @@ export async function mergeAgent(
       };
     }
 
+    // Snapshot the rebased agent HEAD before closing. The target can point
+    // at a merge commit and may advance again before this agent is rehired.
+    let preparedRetirement: Awaited<ReturnType<typeof prepareAgentRetirement>>;
+    try {
+      preparedRetirement = await prepareAgentRetirement(agent.repoPath, agent.id, agentDir, true);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const status = landed ? `Merge completed on ${targetBranch}, but the agent remains open. ` : "";
+      return {
+        ok: false, exitCode: 1, stdout: "",
+        stderr: withPullReport(`${status}Could not prepare rehire archive: ${detail}`),
+      };
+    }
+
     // 11. Capture tmux output before killing
     await timed("merge", "tmux-capture", async () => {
       await logAgent(agentDir, "Capturing tmux output...");
@@ -4433,6 +4447,7 @@ export async function mergeAgent(
           : undefined,
       );
     } catch (err) {
+      await cleanupPreparedRetirement(agent.repoPath, preparedRetirement);
       return {
         ok: false,
         exitCode: 1,
@@ -4481,7 +4496,10 @@ export async function mergeAgent(
     // of the timed block so the leave-notice fan-out below can see them.
     const archived = await timed("merge", "archive", async () => {
       await logAgent(agentDir, "Merge complete - archiving and closing agent");
-      const res = await archiveAgent(agent.repoPath, agent.id, agentDir, { transcriptCheckout: worktreePath });
+      const res = await archiveAgent(agent.repoPath, agent.id, agentDir, {
+        preparedRetirement,
+        transcriptCheckout: worktreePath,
+      });
       await removeAgentQuestions(agent.repoPath, agent.id);
       const { logLinked, warning } = await removeArchivedAgentDirectory(agentDir, res.archivePath);
       if (warning) res.warnings.push(warning);

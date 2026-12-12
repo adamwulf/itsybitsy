@@ -232,7 +232,7 @@ export async function prepareAgentRetirement(
       `'ib nuke ${agentId}' to discard the agent`,
     );
   }
-  await mkdir(payloadDir, { recursive: true });
+  await mkdir(payloadDir);
 
   let headRef: string | null = null;
   try {
@@ -634,10 +634,8 @@ export async function archiveAgent(
   const hasLog = await Bun.file(join(agentDir, "agent.log")).exists().catch(() => false);
   const hasMeta = await Bun.file(join(agentDir, "meta.json")).exists().catch(() => false);
 
-  // A destructive merge/nuke after a previously interrupted retirement also
-  // discards the retained hidden ref recorded with that unfinished payload.
-  // Explicit retire passes preparedRetirement and keeps the ref as recovery
-  // state, so it never enters this cleanup path.
+  // Teardown without a recovery payload discards the retained ref from an
+  // interrupted close. Retire and closing merge pass their prepared payloads.
   if (!preparedRetirement) {
     const pending = await Bun.file(
       join(agentDir, RETIREMENT_PAYLOAD_DIR, PREPARED_RETIREMENT_FILE),

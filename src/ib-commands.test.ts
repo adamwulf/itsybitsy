@@ -2408,6 +2408,7 @@ describe("retire → rehire recovery", () => {
     lifecycleSpawnCtx.reset();
     resetKillPauseSpawnRunner();
     resetRehireSpawnRunner();
+    resetMergeSpawnRunner();
     resetNukeResumeSpawnRunner();
     resetSealDirectVerifyForTesting();
     resetSealCapabilityCommandForTesting();
@@ -2526,6 +2527,51 @@ describe("retire → rehire recovery", () => {
       return makeSpawnResult();
     };
   }
+
+  test("rehire restores the merged agent's branch and session after the target advances", async () => {
+    const id = "agent-merged";
+    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    const worktree = join(agentDir, "repo");
+    const sessionId = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
+    const agent = makeAgent(id, tempDir, "stopped", {
+      tmux_session: `itsybitsy-1a2b3c4d-${id}`,
+      model: "claude:sonnet",
+      session_id: sessionId,
+      sandbox: { enabled: false, rawAllow: [], domains: [] },
+    });
+    await Bun.write(join(tempDir, ".git", "info", "exclude"), ".itsybitsy/\nhome/\n.claude/settings.local.json\n");
+    await git("-C", tempDir, "worktree", "add", "-b", `agent/${id}`, worktree);
+    await Bun.write(join(agentDir, "meta.json"), JSON.stringify(agent.meta));
+    await Bun.write(join(agentDir, "exit-check.sh"), "#!/bin/bash\n");
+    await Bun.write(join(worktree, ".claude", "settings.local.json"), JSON.stringify({
+      permissions: { allow: ["Read"], deny: ["Write"] },
+    }));
+    await Bun.write(join(worktree, "tracked.txt"), "merged work\n");
+    await git("-C", worktree, "commit", "-am", "agent changes");
+    const branchHead = await git("-C", worktree, "rev-parse", "HEAD");
+
+    const spawn = successRunner();
+    const runner: SpawnFn = (cmd, opts) => cmd[0] === "git"
+      ? Bun.spawn(cmd, { ...opts, stdout: "pipe", stderr: "pipe" }) as SpawnResult
+      : spawn(cmd, opts);
+    lifecycleSpawnCtx.set(runner);
+    setMergeSpawnRunner(runner);
+    setRehireSpawnRunner(runner);
+    setNukeResumeSpawnRunner(runner);
+
+    expect(await mergeAgent(agent, tempDir)).toMatchObject({ ok: true, stderr: "" });
+    expect(await Bun.file(join(agentDir, "meta.json")).exists()).toBe(false);
+    expect(await Bun.file(join(tempDir, "tracked.txt")).text()).toBe("merged work\n");
+    await Bun.write(join(tempDir, "tracked.txt"), "new target change\n");
+    await git("-C", tempDir, "commit", "-am", "advance target");
+
+    expect(await rehireAgent(id)).toMatchObject({ ok: true, stdout: expect.stringContaining(`Rehired agent: ${id}`) });
+    expect(await git("-C", worktree, "branch", "--show-current")).toBe(`agent/${id}`);
+    expect(await git("-C", worktree, "rev-parse", "HEAD")).toBe(branchHead);
+    expect(await Bun.file(join(worktree, "tracked.txt")).text()).toBe("merged work\n");
+    expect(await Bun.file(join(tempDir, "tracked.txt")).text()).toBe("new target change\n");
+    expect((await readAgentMeta(agentDir)).meta?.session_id).toBe(sessionId);
+  });
 
   test("rehire and resume restore the archived queue key after the repo name changes", async () => {
     const id = "agent-rehire";
@@ -5958,6 +6004,24 @@ describe("mergeAgent (native)", () => {
     expect(MERGE_HEAD_SHA).toHaveLength(40);
   });
 
+  test("a failed rehire snapshot reports the landed merge and leaves the agent open", async () => {
+    const { agent, agentDir, worktreePath } = await makeFixtureAgent(tempDir);
+    const run = makeMergeMock();
+    setMergeSpawnRunner(run);
+    lifecycleSpawnCtx.set((cmd, opts) => cmd.includes("update-ref") && !cmd.includes("-d")
+      ? makeSpawnResult(1, "", "cannot retain HEAD")
+      : run(cmd, opts));
+
+    const result = await mergeAgent(agent, tempDir);
+
+    expect(result.ok).toBe(false);
+    expect(result.stderr).toBe("Merge completed on main, but the agent remains open. Could not prepare rehire archive: cannot retain HEAD");
+    expect(existsSync(worktreePath)).toBe(true);
+    expect(existsSync(join(agentDir, "meta.json"))).toBe(true);
+    expect(existsSync(join(agentDir, ".retirement"))).toBe(false);
+    expect(spawnCalls.some((cmd) => cmd.includes("kill-session") || cmd.includes("-D"))).toBe(false);
+  });
+
   test.each([
     { keep: false, foreign: false }, { keep: true, foreign: false }, { keep: false, foreign: true },
   ])("merge (keep=$keep, foreign=$foreign) checks the current agy transcript", async ({ keep, foreign }) => {
@@ -7238,7 +7302,9 @@ describe("mergeAgent (native)", () => {
       await Bun.write(promptPath, "fixture prompt");
       const copy = fsPromises.cp;
       const archiveCopy = spyOn(fsPromises, "cp").mockImplementation(async (source, destination, options) => {
-        if (source === promptPath) throw new Error("archive unavailable");
+        if (source === promptPath && String(destination).startsWith(join(tempDir, ".itsybitsy", "archive") + "/")) {
+          throw new Error("archive unavailable");
+        }
         return copy(source, destination, options);
       });
       const agent = makeAgent("agent-abc", tempDir);
@@ -19004,6 +19070,7 @@ describe("long-running-op guard", () => {
       if (s.includes("branch") && s.includes("--show-current")) return makeSpawnResult(0, "main");
       if (s.includes("show-ref") && s.includes("--verify")) return makeSpawnResult(0);
       if (s.includes("log") && s.includes("--oneline")) return makeSpawnResult(0, "abc1234 commit\n");
+      if (cmd.includes("rev-parse") && cmd.at(-1) === "HEAD") return makeSpawnResult(0, "a".repeat(40));
       if (s.includes("has-session")) return makeSpawnResult(1);
       if (cmd[0] === "pgrep") return makeSpawnResult(1);
       return makeSpawnResult();
@@ -19568,6 +19635,7 @@ describe("teams: teardown leave-notices (retire / merge / nuke)", () => {
       if (cmdStr.includes("branch") && cmdStr.includes("--show-current")) return makeSpawnResult(0, "main");
       if (cmdStr.includes("show-ref") && cmdStr.includes("--verify")) return makeSpawnResult(0);
       if (cmdStr.includes("log") && cmdStr.includes("--oneline")) return makeSpawnResult(0, "abc0 commit 0");
+      if (cmd.includes("rev-parse") && cmd.at(-1) === "HEAD") return makeSpawnResult(0, "a".repeat(40));
       if (cmd.includes("rebase")) return makeSpawnResult(0, "");
       if (cmd.includes("checkout")) return makeSpawnResult(0);
       if (cmd.includes("merge") && (cmd.includes("--ff-only") || cmd.includes("--no-ff"))) return makeSpawnResult(0);

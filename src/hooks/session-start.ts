@@ -441,7 +441,7 @@ Always spawn **manager** agents (not \`--type worker\`). Managers assess the tas
 | \`ib merge <id> --force\` | Merge and close agent (\`--force\` skips confirmation) |
 | \`ib merge <id> --keep\` | Merge like \`ib merge\` (same checks, rebase and merge) but leave the agent running; repeat later for newer commits |
 | \`ib retire <id> --force\` | Stop and archive without merging (\`--force\` skips confirmation) |
-| \`ib rehire <id>\` | Reconstruct and resume an explicitly retired agent |
+| \`ib rehire <id>\` | Reconstruct and resume a retired or merged agent |
 | \`ib resume <id>\` | Restart stopped agent |
 | \`ib questions\` | Check agent questions |
 | \`ib acknowledge <qid>\` | Mark question handled |
@@ -571,7 +571,7 @@ You are in a git worktree, which shares the same repository as the main checkout
 | \`ib merge <id>\` | Merge agent's work and close it |
 | \`ib merge <id> --keep\` | Merge like \`ib merge\` (same checks, rebase and merge) but leave the agent running; repeat later for newer commits |
 | \`ib retire <id>\` | Stop and archive an agent without merging |
-| \`ib rehire <id>\` | Reconstruct and resume an explicitly retired agent |
+| \`ib rehire <id>\` | Reconstruct and resume a retired or merged agent |
 | \`ib ack <id>\` | Acknowledge a waiting/complete sub-agent: stops its automatic notices, keeps it open for the user to review |
 | \`ib ack\` | Acknowledge all waiting/complete direct sub-agents; skip other states |
 ${askLine}

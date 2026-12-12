@@ -292,11 +292,11 @@ Archive moves agent artifacts to `.itsybitsy/archive/<YYYYMMDD-HHMMSS>-<agent-id
 | `debug-logs/` | Copy (recursive) |
 | `prompt.txt`, `start.sh`, `exit-check.sh` | Copy |
 | `.claude/` | Copy for no-worktree coordinators |
-| `retirement.json` | Write for explicit `ib retire` only |
+| `retirement.json` | Write for explicit `ib retire` and closing `ib merge` |
 | `worktree.patch`, `untracked/` | Move from the prepared recovery payload |
 
-Merge and nuke continue to create historical archives without
-`retirement.json`; those archives are intentionally not rehirable.
+Nuke creates historical archives without `retirement.json`. Rehire requires
+that manifest, including for agents archived by a closing merge.
 
 The transcript is copied after stopping the session. Claude and Codex
 SessionStart and agy PreInvocation record the current session ID and any
@@ -319,7 +319,7 @@ The remaining teardown continues.
 
 ### 1.7.1 Rehiring
 
-New retirements retain HEAD at `refs/itsybitsy/retired/<archive-key>/head`. Rehire tries that ref first and falls back to `refs/ittybitty/retired/<archive-key>/head` only if it is not found. A resolved ref with a mismatched HEAD is corrupt and never triggers fallback. Existing manifests accept either name; migration does not move refs.
+Retire and closing merge retain the agent worktree's HEAD at `refs/itsybitsy/retired/<archive-key>/head`. Rehire tries that ref first and falls back to `refs/ittybitty/retired/<archive-key>/head` only if it is not found. A resolved ref with a mismatched HEAD is corrupt and never triggers fallback. Existing manifests accept either name; migration does not move refs.
 
 `ib rehire <address>` resolves a local agent or archived identity using §12.3.1.
 
@@ -346,9 +346,8 @@ New retirements retain HEAD at `refs/itsybitsy/retired/<archive-key>/head`. Rehi
 
 Reconstruction failures roll back the partial directory/worktree/branch.
 Session-resume failures leave a valid stopped agent so `ib resume` can be
-retried. Archives and retained refs remain immutable. Legacy archives and
-merge/nuke archives without a supported manifest produce a non-destructive
-"not rehirable" error.
+retried. Archives and retained refs remain immutable. Archives without a
+supported manifest produce a non-destructive "not rehirable" error.
 
 Rehire rejects archived Codex, Fugu, or agy metadata with `worktree: false`
 before reconstructing files or mutating shared state. Claude remains the only
@@ -600,7 +599,12 @@ The TS `mergeAgent` always uses auto-detection (no `--into` equivalent) since it
 
 ### 3.5 Post-Merge Cleanup
 
-After successful merge:
+After merging, prepare the rehire payload before teardown, including when
+there are zero commits to merge. Preserve the agent's worktree HEAD after any
+rebase. If preparation fails, report the error and leave the agent open so the
+close can be retried. A merge that already landed stays on the target branch.
+
+Once the payload is ready:
 
 1. Capture tmux output to `output.log`
 2. Kill Claude process

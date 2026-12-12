@@ -568,6 +568,12 @@ export async function captureTmuxOutput(tmuxSession: string, lines = 5000): Prom
   return result.status === "ok" ? result.output : null;
 }
 
+/** Newer tmux escapes control bytes unless paste-buffer receives -S. */
+export function tmuxRawPasteFlags(usage: string): string | undefined {
+  const flags = /^\[-([dprS]+)\]/.exec(usage)?.[1];
+  if (flags?.includes("r")) return flags.includes("S") ? "-drS" : "-dr";
+}
+
 /**
  * The command {@link captureTmuxOutputResult} runs: the last `lines` logical
  * lines of the session's pane. A peer's `S` runs the same command on its host

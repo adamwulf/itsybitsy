@@ -2,7 +2,7 @@ import { localAttachmentVolume } from "./peers/local-attachments";
 import { autopromptConfigResolverCtx, autopromptContextReaderCtx, autopromptSenderCtx } from "./autoprompt";
 import { test, expect, describe, beforeEach, afterEach, beforeAll, afterAll, mock, spyOn, setDefaultTimeout } from "bun:test";
 import { join } from "path";
-import { closeSync, mkdirSync, mkdtempSync, openSync, rmSync, writeFileSync, writeSync, existsSync, readFileSync, utimesSync } from "fs";
+import { closeSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, writeFileSync, writeSync, existsSync, readFileSync, utimesSync } from "fs";
 import { tmpdir } from "os";
 import { setUserHome, resetUserHome } from "./home";
 import { saveRegistry } from "./registry";
@@ -3848,9 +3848,13 @@ describe("runPerAgentWatchdog", () => {
     expect(await readOutbox(dir)).toEqual([]);
   });
 
-  test("wakes a waiting Codex agent once when its background shell exits", async () => {
-    const repo = join(outboxHome, "codex-shell-wakeup");
-    const target = makeAgent({ repoPath: repo, id: "codex-shell-wakeup" });
+  test.each([
+    [0, "completed", "exited with code 0"],
+    [1, "failed", "exited with code 1"],
+    [-1, "failed", "finished without an exit status"],
+  ])("wakes a waiting Codex agent once for shell status %d", async (exitCode, status, outcome) => {
+    const repo = join(outboxHome, `codex-shell-wakeup-${exitCode}`);
+    const target = makeAgent({ repoPath: repo, id: `codex-shell-wakeup-${exitCode}` });
     const agentDir = join(repo, ".itsybitsy", "agents", target.id);
     const checkout = join(agentDir, "repo");
     const sessionId = "01a25d0f-2ff7-7200-800e-3731073b8edb";
@@ -3866,27 +3870,36 @@ describe("runPerAgentWatchdog", () => {
     mkdirSync(checkout, { recursive: true });
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(target.meta));
 
-    const record = (type: string, payload: object) =>
-      JSON.stringify({ timestamp: new Date(currentTime).toISOString(), type, payload }) + "\n";
-    const commandExit = (processId: string, exitCode: number) => record("event_msg", {
+    const record = (type: string, payload: object, offsetMs = 0) =>
+      JSON.stringify({ timestamp: new Date(currentTime + offsetMs).toISOString(), type, payload }) + "\n";
+    const commandExit = (processId: string, code: number, commandStatus: string, offsetMs: number) => record("event_msg", {
       type: "item_completed", turn_id: turnId,
       item: { type: "CommandExecution", source: "unified_exec_startup",
-        status: "completed", process_id: processId, exit_code: exitCode },
-    });
+        status: commandStatus, process_id: processId, exit_code: code },
+    }, offsetMs);
     const waitingRollout = record("session_meta", { id: sessionId, cwd: checkout }) +
-      commandExit("66699", 0) +
+      commandExit("66699", 0, "completed", -100) +
       record("event_msg", { type: "task_complete", turn_id: turnId, last_agent_message: "Tests are running.\n\nWAITING" });
     await Bun.write(transcript, waitingRollout);
 
-    const readyPane = "› \x1b[2mAsk Codex to do anything\x1b[0m\nGPT-6.2-Sol high · Context 27% left · weekly 95% left";
+    const readyPane = "  I HAVE COMPLETED THE GOAL\n\n› Run the next build\n\n  Tests are running.\n  WAITING\n\n" +
+      "› \x1b[2mAsk Codex to do anything\x1b[0m\nGPT-6.2-Sol high · Context 27% left · weekly 95% left";
     let composer = readyPane.replace("\x1b[2mAsk Codex to do anything\x1b[0m", "draft from the user");
-    const typed: string[] = [];
+    const staged: string[] = [];
+    const submitted: string[] = [];
     const queueDir = agentOutboxDir(target);
     resetPerAgentReadMeta();
     resetPerAgentDrain();
     setPerAgentOutboxWatch(() => ({ close: () => {} }));
     setSendSpawnRunner(cmd => {
-      if (cmd.includes("-l")) typed.push(cmd.at(-1)!);
+      if (cmd.includes("set-buffer")) {
+        staged.push(cmd[cmd.indexOf("--") + 1]!);
+        return makeSpawnResult(0, "[-dpr] [-b buffer-name] [-t target-pane]");
+      }
+      if (cmd.includes("if-shell")) {
+        submitted.push(cmd.at(-1)!);
+        return makeSpawnResult(0, "ib-input-sent");
+      }
       return makeSpawnResult();
     });
     tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, composer));
@@ -3894,18 +3907,21 @@ describe("runPerAgentWatchdog", () => {
     setPerAgentSleep(async () => {
       if (pollCount === 1) {
         expect(await readOutbox(queueDir)).toEqual([]);
-        await Bun.write(transcript, waitingRollout + commandExit("97885", 1));
-      } else if (pollCount === 2 || pollCount === 3) {
+        await Bun.write(transcript, waitingRollout + commandExit("97885", exitCode, status, 3500));
+      } else if (pollCount <= 4) {
         expect(await readOutbox(queueDir)).toHaveLength(1);
-        expect(typed).toEqual([]);
-        if (pollCount === 3) composer = readyPane;
-      } else if (pollCount >= 4) {
+        expect(submitted).toEqual([]);
+        if (pollCount === 2) renameSync(transcript, `${transcript}.pending`);
+        if (pollCount === 3) renameSync(`${transcript}.pending`, transcript);
+        if (pollCount === 4) composer = readyPane;
+      } else {
         worktreeExists = false;
       }
     });
     try {
       await runPerAgentWatchdog(target.id, repo);
-      expect(typed).toEqual(["[sent by watchdog]: Background command session 97885 exited with code 1. Collect the result and continue your task."]);
+      expect(staged).toEqual([`\x1b[200~[sent by watchdog]: Background command session 97885 ${outcome}. Collect the result and continue your task.\x1b[201~\r`]);
+      expect(submitted).toEqual([expect.stringContaining("paste-buffer -dr")]);
       expect(await readOutbox(queueDir)).toEqual([]);
     } finally {
       tmuxPollerSpawnCtx.reset();

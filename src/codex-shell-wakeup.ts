@@ -63,7 +63,8 @@ function parseShellCompletion(tail: string): ShellCompletion | undefined {
 export class CodexShellCompletionReader {
   private previous?: { fileVersion: string; completion?: ShellCompletion };
 
-  async read(meta: AgentMeta, checkout: string): Promise<{ wakeup: CodexShellWakeup; message: string } | undefined> {
+  /** Undefined means no current completion. Null means the rollout could not be read. */
+  async read(meta: AgentMeta, checkout: string): Promise<{ wakeup: CodexShellWakeup; message: string } | undefined | null> {
     const transcript = meta.transcript;
     const waitingSince = meta.state_updated_at;
     if (!transcript?.path || meta.state !== "waiting" || waitingSince === undefined) return;
@@ -87,12 +88,16 @@ export class CodexShellCompletionReader {
       const lastCompletion = parseShellCompletion(start > 0 ? tail.slice(tail.indexOf("\n") + 1) : tail);
       this.previous = { fileVersion, completion: lastCompletion };
       return lastCompletion;
-    }).catch(() => undefined);
+    }).catch(() => null);
 
+    if (completion === null) return null;
     if (!completion || completion.endedAt < waitingSince * 1000) return;
+    const outcome = completion.exitCode === -1
+      ? "finished without an exit status"
+      : `exited with code ${completion.exitCode}`;
     return {
       wakeup: { sessionId: transcript.sessionId, turnId: completion.turnId, waitingSince },
-      message: `Background command session ${completion.processId} exited with code ${completion.exitCode}. Collect the result and continue your task.`,
+      message: `Background command session ${completion.processId} ${outcome}. Collect the result and continue your task.`,
     };
   }
 }

@@ -75,7 +75,6 @@ import { STARTUP_MARKERS } from "./parse-state";
 import { setUserHome, resetUserHome } from "./home";
 import { fetchCtx as telegramFetchCtx } from "./channels/telegram-client";
 import { writeSystemTurnState } from "./system-coordinator-state";
-import { flock, LOCK_EX, LOCK_NB } from "./file-lock";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
 import { autopromptConfigResolverCtx, recordClaudeContextRemaining } from "./autoprompt-core";
 import { waitFor } from "./test-utils";
@@ -463,38 +462,13 @@ describe("ensureSystemCoordinator", () => {
     expect(result).toBe("ib-coordinator");
   });
 
-  test.each(["launch poll", "watcher poll"])("publishes yellow after the %s finds readiness and waits for red on shutdown", async (readyBy) => {
+  test("starting, polling, and releasing the coordinator leave the Telegram name to the watcher", async () => {
     const configDir = join(typesHome, ".itsybitsy");
     await mkdir(configDir, { recursive: true });
     await Bun.write(join(configDir, "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fake-token" } } }));
-    await Bun.write(join(tmpDir, "telegram-name-status.json"), JSON.stringify({ applied: "stopped", baseName: "Winston" }));
-    writeSystemTurnState("running", tmpDir);
-    const names: string[] = [];
-    let remoteName = "Winston 🔴";
-    let redAborted = false;
-    const redRequest = Promise.withResolvers<void>();
-    const redResponse = Promise.withResolvers<void>();
-    telegramFetchCtx.set(async (url, init) => {
-      if (new URL(String(url)).pathname.endsWith("/getMyName")) {
-        return Response.json({ ok: true, result: { name: remoteName } });
-      }
-      const { name } = JSON.parse(String(init?.body));
-      names.push(name);
-      remoteName = name;
-      if (name === "Winston 🔴") {
-        redRequest.resolve();
-        if (readyBy === "watcher poll") {
-          await new Promise<void>((_resolve, reject) => {
-            const signal = init?.signal;
-            signal?.addEventListener("abort", () => {
-              redAborted = true;
-              reject(signal.reason);
-            }, { once: true });
-          });
-        } else {
-          await redResponse.promise;
-        }
-      }
+    const requests: string[] = [];
+    telegramFetchCtx.set(async url => {
+      requests.push(String(url));
       return Response.json({ ok: true, result: true });
     });
     const status = { exitCode: 1 };
@@ -504,110 +478,12 @@ describe("ensureSystemCoordinator", () => {
       if (cmd.includes("kill-session")) status.exitCode = 1;
       return router(cmd, opts);
     });
-    const idlePane = await Bun.file("src/fixtures/claude-idle-shortcuts.txt").text();
-    const startingPane = readyBy === "watcher poll" ? "starting Claude" : idlePane;
-    tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: startingPane } }));
-
     try {
       await acquireSystemCoordinator();
       await ensureSystemCoordinator();
-      if (readyBy === "watcher poll") {
-        expect(names).toEqual([]);
-        tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: idlePane } }));
-        await pollSystemCoordinator(true);
-      }
-      await waitFor(() => names.includes("Winston 🟡"), { message: "ready coordinator to publish yellow" });
-      const expected = ["Winston 🟡"];
-      if (readyBy === "watcher poll") {
-        writeSystemTurnState("running", tmpDir);
-        tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: "You've hit your limit for the day" } }));
-        await waitFor(async () => {
-          expect(await pollSystemCoordinator(true)).toBe("rate_limited");
-          return names.includes("Winston 🟢");
-        }, { message: "watcher to reconcile a turn whose rename did not run" });
-        expected.push("Winston 🟢");
-        writeSystemTurnState("waiting", tmpDir);
-        await waitFor(async () => {
-          await pollSystemCoordinator(true);
-          return remoteName === "Winston 🟡";
-        }, { message: "watcher's yellow update before shutdown" });
-        expected.push("Winston 🟡");
-      }
-      let released = false;
-      const release = releaseSystemCoordinator().then(() => { released = true; });
-      try {
-        await Promise.race([redRequest.promise, release]);
-        expect(names).toEqual([...expected, "Winston 🔴"]);
-        expect(released).toBe(false);
-      } finally {
-        redResponse.resolve();
-        await waitFor(() => released, { message: "coordinator release to finish after the red attempt" });
-        await release;
-      }
-      expect(redAborted).toBe(readyBy === "watcher poll");
-      if (redAborted) {
-        const cache = await Bun.file(join(tmpDir, "telegram-name-status.json")).json();
-        expect(cache).toEqual({ failures: 0 });
-        // Telegram applied red before the deadline interrupted its response.
-        // The replacement has reached an idle prompt without running a turn.
-        status.exitCode = 0;
-        tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: idlePane } }));
-        await waitFor(async () => {
-          await pollSystemCoordinator(true);
-          return remoteName === "Winston 🟡";
-        }, { message: "replacement to recover from a red rename without an acknowledged response" });
-        expect(names).toEqual([...expected, "Winston 🔴", "Winston 🟡"]);
-      }
-    } finally {
-      telegramFetchCtx.reset();
-    }
-  });
-
-  test("bounds last-watcher shutdown when another rename holds the lock", async () => {
-    const configDir = join(typesHome, ".itsybitsy");
-    await mkdir(configDir, { recursive: true });
-    await Bun.write(join(configDir, "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fake-token" } } }));
-    coordinatorSpawnCtx.set(createCommandRouter({ "has-session": { exitCode: 1 } }));
-    const lock = await open(join(tmpDir, ".telegram-name-status.lock"), "a", 0o600);
-    let requests = 0;
-    telegramFetchCtx.set(async () => {
-      requests++;
-      return Response.json({ ok: true, result: { name: "Winston" } });
-    });
-    expect(flock(lock.fd, LOCK_EX | LOCK_NB)).toBe(0);
-    let released = false;
-    const release = releaseSystemCoordinator().then(() => { released = true; });
-    try {
-      await waitFor(() => released, { message: "shutdown to reach its deadline while the Telegram rename lock is held" });
-      expect(requests).toBe(0);
-    } finally {
-      await lock.close();
-      await release;
-      telegramFetchCtx.reset();
-    }
-  });
-
-  test.each(["before renaming", "during name lookup"])("skips red when a replacement coordinator appears %s", async when => {
-    const configDir = join(typesHome, ".itsybitsy");
-    await mkdir(configDir, { recursive: true });
-    await Bun.write(join(configDir, "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fake-token" } } }));
-    let replacementPresent = when === "before renaming";
-    let checks = 0;
-    coordinatorSpawnCtx.set(cmd => {
-      const hasSession = cmd.includes("has-session");
-      if (hasSession) checks++;
-      return { stdout: emptyStream(), stderr: emptyStream(), exited: Promise.resolve(hasSession && !replacementPresent ? 1 : 0) };
-    });
-    const methods: string[] = [];
-    telegramFetchCtx.set(async url => {
-      methods.push(new URL(String(url)).pathname.split("/").at(-1)!);
-      replacementPresent = true;
-      return Response.json({ ok: true, result: { name: "Winston 🟡" } });
-    });
-    try {
+      await pollSystemCoordinator();
       await releaseSystemCoordinator();
-      expect(checks).toBe(when === "before renaming" ? 1 : 2);
-      expect(methods).toEqual(when === "before renaming" ? [] : ["getMyName"]);
+      expect(requests).toEqual([]);
     } finally {
       telegramFetchCtx.reset();
     }
@@ -1189,21 +1065,15 @@ describe("ensureSystemCoordinator", () => {
     );
     expect(ssCommands).toContain("ib hooks session-start @system");
 
-    // Telegram typing indicator: present in both UserPromptSubmit and
-    // PostToolUse so the chat shows "typing..." while the coordinator works.
+    // The watcher reads turn state to drive Telegram typing.
     const userPromptSubmit = settings.hooks.UserPromptSubmit;
     expect(Array.isArray(userPromptSubmit)).toBe(true);
     const upsCommands = userPromptSubmit.flatMap((entry: any) =>
       entry.hooks.map((h: any) => h.command),
     );
-    expect(upsCommands).toContain("ib tgtyping");
-
-    const postToolUse = settings.hooks.PostToolUse;
-    expect(Array.isArray(postToolUse)).toBe(true);
-    const ptuCommands = postToolUse.flatMap((entry: any) =>
-      entry.hooks.map((h: any) => h.command),
-    );
-    expect(ptuCommands).toContain("ib tgtyping");
+    expect(upsCommands).toContain("ib hook-mark-running @system");
+    expect(upsCommands).not.toContain("ib tgtyping");
+    expect(settings.hooks.PostToolUse).toBeUndefined();
   });
 
   test("does NOT write coordinator-prompt.txt during creation", async () => {
@@ -2375,7 +2245,6 @@ describe("system Codex coordinator lifecycle", () => {
       ["codex-session-start", "@system", "--dry-run"],
       ["codex-user-prompt-submit", "@system", "--dry-run"],
       ["codex-stop", "@system", "--dry-run"],
-      ["codex-pre-model-request", "@system", "--dry-run"],
     ]);
     expect(calls.findIndex(cmd => cmd[1] === "hooks")).toBeLessThan(calls.findIndex(cmd => cmd.includes("new-session")));
     const retain = calls.findIndex(cmd => cmd.at(-1)?.includes("remain-on-exit on"));
@@ -2394,7 +2263,7 @@ describe("system Codex coordinator lifecycle", () => {
     expect(launchKeys).not.toContain("--dangerously-bypass-hook-trust");
     expect(launchKeys).toContain(`${SYSTEM_CODEX_LAUNCH_ENV}='${launchNonce}'`);
     expect(launchKeys).toContain("hooks.PreToolUse");
-    expect(launchKeys).toContain("hooks.PreModelRequest");
+    expect(launchKeys).not.toContain("hooks.PreModelRequest");
     expect(launchKeys).toContain("features.multi_agent=false");
     expect(launchKeys).not.toContain("--remote-control");
     expect(launchKeys).not.toContain("--channels");

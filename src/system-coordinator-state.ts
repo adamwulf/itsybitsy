@@ -39,13 +39,19 @@ export function writeSystemTurnState(state: SystemTurnState, home = systemCoordi
   }
 }
 
-export function readSystemTurnState(home = systemCoordinatorHome()): SystemTurnState | null {
+/** Read the last hook record. The timestamp also distinguishes consecutive submissions. */
+export function readSystemTurnRecord(home = systemCoordinatorHome()): { state: SystemTurnState; at: number | null } | null {
   try {
     const parsed = JSON.parse(readFileSync(systemCoordinatorStatePath(home), "utf-8"));
-    return parsed?.state === "waiting" || parsed?.state === "running" ? parsed.state : null;
+    if (parsed?.state !== "waiting" && parsed?.state !== "running") return null;
+    return { state: parsed.state, at: typeof parsed.at === "number" && Number.isFinite(parsed.at) ? parsed.at : null };
   } catch {
     return null;
   }
+}
+
+export function readSystemTurnState(home = systemCoordinatorHome()): SystemTurnState | null {
+  return readSystemTurnRecord(home)?.state ?? null;
 }
 
 /** Forget the recorded turn: a new or ended session must not inherit it. */

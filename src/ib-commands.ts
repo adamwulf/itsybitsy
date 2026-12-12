@@ -10583,7 +10583,7 @@ export async function telegramSendFile(
  * that are missing or no longer allowlisted.
  * Never throws, never logs.
  *
- * Used by the Claude and Codex system coordinator hooks.
+ * Used by coordinator sessions whose hooks predate watcher-owned refreshes.
  */
 export async function telegramFireTypingAction(): Promise<void> {
   try {

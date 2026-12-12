@@ -75,6 +75,7 @@ const BOOT_BACKOFF: BackoffOptions = { initialMs: 1_000, maxMs: 60_000 };
 export interface BootSuccess {
   ok: true;
   chatId: string;
+  client: TelegramClient;
   dispatcher: TelegramDispatcher;
   outbox: TelegramOutbox;
 }
@@ -317,7 +318,7 @@ async function bootWithProber(
     chatId: resolvedChatId,
   });
 
-  return { ok: true, chatId: resolvedChatId, dispatcher, outbox };
+  return { ok: true, chatId: resolvedChatId, client, dispatcher, outbox };
 }
 
 /** A probe outcome boot acts on. Transient failures never surface here: the

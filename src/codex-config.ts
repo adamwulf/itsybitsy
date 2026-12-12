@@ -70,10 +70,7 @@ export const CODEX_REGISTERED_EVENTS: readonly CodexHookEvent[] = [
   "Stop",
 ];
 
-export const SYSTEM_CODEX_REGISTERED_EVENTS: readonly CodexHookEvent[] = [
-  ...CODEX_REGISTERED_EVENTS,
-  "PreModelRequest",
-];
+export const SYSTEM_CODEX_REGISTERED_EVENTS = CODEX_REGISTERED_EVENTS;
 
 export interface BuildCodexLaunchArgsInput {
   /** Model selector prefix. Omission uses Codex's default provider settings. */

@@ -69,34 +69,16 @@ describe("Codex coordinator hook admission", () => {
     expect(methods).toEqual(["initialize", "configRequirements/read", "config/read", "hooks/list"]);
   });
 
-  test("verifies the system coordinator's background model request hook", async () => {
+  test("the system coordinator uses turn hooks without a background model request hook", async () => {
     const { args } = buildCodexLaunchArgs({
       agentId: "@system", ibBinaryPath: repo.ibBinaryPath, agentDir: FAKE_COORDINATOR_HOME, cli: "codex",
     });
-    const hook = args.find(arg => arg.startsWith("hooks.PreModelRequest="))!;
-    expect(Bun.TOML.parse(hook)).toEqual({
-      hooks: { PreModelRequest: [{ hooks: [{
-        type: "command", command: "'/opt/test/bin/ib' hooks codex-pre-model-request @system",
-        timeout: DEFAULT_CODEX_HOOK_TIMEOUT_SECS, async: true,
-      }] }] },
-    });
+    expect(args.some(arg => arg.startsWith("hooks.PreModelRequest="))).toBe(false);
     const state = args.find(arg => arg.startsWith("hooks.state="))!;
     const { hooks } = Bun.TOML.parse(state) as { hooks: { state: Record<string, unknown> } };
-    // Codex 0.165.0 hooks/list reports this currentHash for the declaration above,
-    // without any supplied trust state.
-    expect(hooks.state["/<session-flags>/config.toml:pre_model_request:0:0"]).toEqual({
-      enabled: true,
-      trusted_hash: "sha256:217a92acdf218e77db1a9ee0dd18c88698429591ae0d5984231fb65ffa9c0785",
-    });
-    for (const input of [repo, { agentId: "worker", agentDir: repo.agentDir, ibBinaryPath: repo.ibBinaryPath }]) {
-      expect(buildCodexLaunchArgs(input).args.some(arg => arg.startsWith("hooks.PreModelRequest="))).toBe(false);
-    }
+    expect(Object.keys(hooks.state)).toHaveLength(4);
     const spawn = (command: string[]) => mockCoordinatorCodexConfig(command, FAKE_COORDINATOR_HOME);
     await preflightCoordinatorCodexConfig(executable, FAKE_COORDINATOR_HOME, args, spawn, SYSTEM_CODEX_REGISTERED_EVENTS);
-    const synchronous = args.map(arg => arg === hook ? arg.replace("async=true", "async=false") : arg);
-    await expect(preflightCoordinatorCodexConfig(
-      executable, FAKE_COORDINATOR_HOME, synchronous, spawn, SYSTEM_CODEX_REGISTERED_EVENTS,
-    )).rejects.toThrow("generated Codex PreModelRequest hook");
   });
 
   test.each([

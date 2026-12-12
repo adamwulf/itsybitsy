@@ -2661,7 +2661,6 @@ export async function main() {
         await new Response(Bun.stdin.stream()).text();
         const { writeSystemTurnState } = await import("./system-coordinator-state");
         writeSystemTurnState("waiting");
-        await (await import("./channels/bot-name-status")).syncBotNameStatus("waiting");
         console.log("waiting");
         break;
       }

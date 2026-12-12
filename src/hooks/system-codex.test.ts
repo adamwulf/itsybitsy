@@ -36,7 +36,7 @@ describe("system Codex hooks", () => {
     await Bun.write(join(home, "agent-types", "_all.md"),
       '---\nname: _all\nspawnable: false\npaths:\n  deny: ["~/.itsybitsy/peer/secret.key"]\n---\n');
     await Bun.write(join(home, "agent-types", "system-coordinator.md"),
-      "---\nname: system-coordinator\nspawnable: false\npermissions:\n  allow: [apply_patch, view_image, Bash(cat:*)]\n---\nSystem fixture instructions.\n");
+      '---\nname: system-coordinator\nspawnable: false\npermissions:\n  allow: ["Bash(ib:*)", apply_patch, view_image, Bash(cat:*)]\n  deny: ["Bash(ib pull private-repo:*)", "Bash(ib export-logs --out=./blocked-logs:*)"]\n---\nSystem fixture instructions.\n');
     await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify(launch));
     systemCodexProcessTableCtx.set(ancestors(201));
     systemCodexNonceCtx.set((pid, nonce) => pid === launch.nativePid && nonce === launch.launchId);
@@ -137,6 +137,7 @@ describe("system Codex hooks", () => {
       "ib send @another-repo/agent-worker 'text; literal'",
       "ib send @another-repo/agent-worker 'ib nuke and ib config are user commands'",
       "ib merge @another-repo/agent-worker",
+      "ib pull another-repo",
       "ib tgsend 'check completed'",
       "ib tgreact 120 👍",
       "ib tgsendfile report.txt --document",
@@ -162,8 +163,20 @@ describe("system Codex hooks", () => {
       "ib 'config' get channels.telegram.bot_token",
       "ib config set user.name Example",
       "ib tgallow 1234",
+      "ib watch",
+      "ib sandbox-proxy-stop",
     ]) {
       expect((await run("pre-tool-use", bash(command))).permissionDecision, command).toBe("deny");
+    }
+    for (const command of [
+      "ib pull private-repo",
+      "ib 'pull' \"private-repo\" --interactive",
+      "ib export-logs '--out=./blocked-logs'",
+    ]) {
+      expect(await run("pre-tool-use", {
+        tool_name: "exec_command",
+        tool_input: { command },
+      })).toMatchObject({ permissionDecision: "deny", permissionDecisionReason: "Tool denied by system coordinator permissions" });
     }
     for (const tool_name of ["apply_patch", "view_image", "spawn_agent", "web_search", "write_stdin"]) {
       expect((await run("pre-tool-use", { tool_name, tool_input: {} })).permissionDecision, tool_name).toBe("deny");
@@ -234,6 +247,8 @@ describe("system Codex hooks", () => {
 
   test("isolated CLI preflight runs the system dispatchers and unauthenticated hook calls deny", async () => {
     await rm(join(home, "coordinator-codex-launch.json"));
+    await Bun.write(join(home, "agent-types", "system-coordinator.md"),
+      '---\nname: system-coordinator\nspawnable: false\npermissions:\n  deny: ["Bash(ib list:*)"]\n---\n');
     for (const event of ["codex-pre-tool-use", "codex-session-start", "codex-user-prompt-submit", "codex-stop", "codex-pre-model-request"]) {
       const result = await runIsolatedCli(["hooks", event, "@system", "--dry-run"], { cwd: home, home: user });
       expect(result.exitCode, result.stderr).toBe(0);

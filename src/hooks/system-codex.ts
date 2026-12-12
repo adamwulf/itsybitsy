@@ -5,7 +5,7 @@ import { userHome } from "../home";
 import { isValidSessionId } from "../validation";
 import { writeSystemTurnState } from "../system-coordinator-state";
 import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
-import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSystemTelegramFilePath, literalIbVerb, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
+import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSystemTelegramFilePath, literalIbWords, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
 import type { CodexDispatcherEvent } from "./codex-dispatcher";
 import { buildSystemHookPolicy } from "./paths-table";
 import { buildSystemSessionStartContext } from "./session-start";
@@ -49,18 +49,46 @@ async function loadSystemPolicy(home: string): Promise<PathCheckContext> {
 }
 
 const SYSTEM_SHELL_TOOLS = new Set(["Bash", "exec_command", "shell_command"]);
-const SYSTEM_CODEX_IB_COMMANDS = new Set([
-  "--help", "-h", "help", "--version", "-v",
-  "list", "ls", "agents", "tree", "state", "list-repos", "repos", "status", "diff", "log", "look",
-  "new-agent", "new", "list-types", "list-agent-types", "show-type", "show-agent-type", "list-models", "models",
-  "send", "merge-check", "merge", "retire", "rehire", "resume", "pause", "respawn", "restart", "ack", "notes",
-  "bounce", "export-logs", "tgsend", "tgsendfile", "tgreact", "tgtyping",
+
+// The layered Bash permissions authorize ordinary commands. These exceptions
+// protect the operator's registry, access settings, local usage data and
+// dashboard, plus commands that can act as another agent.
+const SYSTEM_CODEX_OPERATOR_COMMANDS = new Set([
+  "add", "clone", "remove", "peer", "tgallow", "tgdeny",
+  "init-types", "init-agent-types", "usage", "watch", "ask", "acknowledge",
+]);
+const SYSTEM_CODEX_INTERNAL_COMMANDS = new Set([
+  "hooks", "hook-check-path", "hook-status", "hook-permission-denied", "hook-mark-running",
+  "watchdog", "write-pid", "write-proxy-pid", "respawn-self", "generate-summary", "parse-state",
+  "sandbox", "sandbox-collector", "sandbox-log-stream", "sandbox-proxy", "sandbox-proxy-launch", "sandbox-proxy-stop",
 ]);
 
-export function systemCodexIbDenial(verb: string | undefined): string | null {
-  return verb !== undefined && SYSTEM_CODEX_IB_COMMANDS.has(verb)
-    ? null
-    : "This ib command is unavailable to the system Codex coordinator. Ask the user to run administrative commands.";
+function systemCodexProtectedOperationDenial(verb: string): string | null {
+  if (SYSTEM_CODEX_OPERATOR_COMMANDS.has(verb)) return `Only the user can run ib ${verb} from the system coordinator.`;
+  if (SYSTEM_CODEX_INTERNAL_COMMANDS.has(verb)) return `ib ${verb} is an internal operation.`;
+  return null;
+}
+
+/** Apply literal Bash denies to both shell words and the CLI's expanded argv. */
+function deniesSystemCodexIb(words: readonly (string | undefined)[], denyList: readonly string[]): boolean {
+  return denyList.some(pattern => {
+    if (pattern === "Bash") return true;
+    const prefix = /^Bash\(([^:]+):\*\)$/.exec(pattern);
+    const command = prefix?.[1] ?? /^Bash\((.+)\)$/.exec(pattern)?.[1];
+    if (!command) return false;
+    const denied = literalIbWords(command);
+    if (denied[0] !== "ib" || (!prefix && denied.length !== words.length)) return false;
+    return denied.every((word, index) => word !== undefined && word === words[index]);
+  });
+}
+
+export async function assertSystemCodexCommand(verb: string, args: readonly string[]): Promise<void> {
+  const protectedOperation = systemCodexProtectedOperationDenial(verb);
+  if (protectedOperation) throw new Error(protectedOperation);
+  const { permissions } = await buildSystemCoordinatorSettings();
+  if (deniesSystemCodexIb(["ib", ...args], permissions.deny)) {
+    throw new Error("Tool denied by system coordinator permissions");
+  }
 }
 
 /** The CLI calls this against the actual operand after parsing and shell expansion. */
@@ -96,8 +124,14 @@ async function checkSystemCodexTool(
     const ibDecision = await checkIbCommandAccess(command, SYSTEM_AGENT_ID, ctx.agentsDir, cwd)
       ?? checkSystemTelegramFilePath(command, ctx);
     if (ibDecision) return ibDecision;
-    const unavailable = command.trim() === "ib" ? null : systemCodexIbDenial(literalIbVerb(command));
-    if (unavailable) return deny(unavailable);
+    const words = literalIbWords(command);
+    if (deniesSystemCodexIb(words, ctx.denyList ?? [])) return deny("Tool denied by system coordinator permissions");
+    if (command.trim() !== "ib") {
+      const verb = words[1];
+      if (verb === undefined) return deny("ib requires a literal command");
+      const protectedOperation = systemCodexProtectedOperationDenial(verb);
+      if (protectedOperation) return deny(protectedOperation);
+    }
   }
   return checkPathAccess({ toolName: policyName, invokedToolName: name, toolInput: input, cwd }, ctx);
 }
@@ -225,6 +259,9 @@ export async function hookSystemCodexDryRun(event: CodexDispatcherEvent): Promis
   if (!isSystemCwd(process.cwd(), home)) throw new Error("Run the system Codex hook preflight from the coordinator home");
   if (event === "pre-tool-use") {
     const policy = await loadSystemPolicy(home);
+    // Probe hook execution independently of the operator's command permissions.
+    policy.allowList = ["Bash(ib:*)"];
+    policy.denyList = [];
     const allow = await checkSystemCodexTool("Bash", { command: "ib list" }, policy);
     const deny = await checkSystemCodexTool("apply_patch", { command: "*** Begin Patch" }, policy);
     if (allow.decision !== "allow" || deny.decision !== "deny") {

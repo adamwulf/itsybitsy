@@ -932,6 +932,11 @@ interface CoordinatorTmux {
 const CODEX_PANE_LAUNCH = "@ib-system-codex-launch";
 const CODEX_PANE_NATIVE = "@ib-system-codex-native";
 const CODEX_PANE_SUBMITTED = "@ib-system-codex-submitted";
+const CODEX_STARTUP_SHELL = [
+  "/usr/bin/env", "-u", "BASH_ENV", "-u", "ENV",
+  "/bin/bash", "--noprofile", "--norc", "-c",
+  'IFS= read -r ib_startup_script && exec /bin/bash -i "$ib_startup_script"',
+];
 type SystemCodexModel = `codex:${string}` | `lmstudio:${string}`;
 
 export interface SystemCodexPane extends CoordinatorTmux {
@@ -1015,9 +1020,13 @@ export function observeSystemCodexPrompt(launch: SystemCodexLaunch, sessionId: s
 }
 
 function writeCoordinatorRecord(path: string, record: object): void {
+  writePrivateCoordinatorFile(path, JSON.stringify(record));
+}
+
+function writePrivateCoordinatorFile(path: string, text: string): void {
   const temp = `${path}.${crypto.randomUUID()}`;
   try {
-    writeFileSync(temp, JSON.stringify(record), { flag: "wx", mode: 0o600 });
+    writeFileSync(temp, text, { flag: "wx", mode: 0o600 });
     renameSync(temp, path);
   } finally {
     rmSync(temp, { force: true });
@@ -1104,11 +1113,11 @@ export async function isSystemCoordinatorDeliveryPaneLive(): Promise<boolean> {
     pid === String(launch.panePid) && launchId === launch.launchId;
 }
 
-function originalCoordinatorPaneCondition(binding: CoordinatorTmux, checks: string[] = []): string {
+function originalCoordinatorPaneCondition(binding: CoordinatorTmux, checks: string[] = [], allowDead = false): string {
   return [
     `#{==:#{pane_id},${binding.paneId}}`,
     `#{==:#{session_name},${IB_COORDINATOR_SESSION}}`,
-    `#{==:#{pane_dead},0}`,
+    ...(allowDead ? [] : ["#{==:#{pane_dead},0}"]),
     ...(binding.panePid === undefined ? [] : [`#{==:#{pane_pid},${binding.panePid}}`]),
     ...checks,
   ].reduce((left, right) => `#{&&:${left},${right}}`);
@@ -1125,6 +1134,11 @@ function registeredClaudePaneChecks(binding: CoordinatorTmux): string[] {
 
 function codexPaneCondition(launch: SystemCodexPane, checks: string[] = []): string {
   return originalCoordinatorPaneCondition(launch, [`#{==:#{${CODEX_PANE_LAUNCH}},${launch.launchId}}`, ...checks]);
+}
+
+function codexStartupPaneCondition(binding: CoordinatorTmux | SystemCodexPane): string {
+  const checks = "launchId" in binding ? [`#{==:#{${CODEX_PANE_LAUNCH}},${binding.launchId}}`] : [];
+  return originalCoordinatorPaneCondition(binding, checks, true);
 }
 
 async function captureBoundClaudePane(binding: CoordinatorTmux, lines: number | "beginning", registered = false): Promise<string | null> {
@@ -1703,8 +1717,8 @@ async function waitForSystemCodexReady(generation: number, expected?: SystemCode
     if (expected && pane && codexFolderTrustSelection(stripAnsi(pane.output))) {
       throw new Error("System Codex showed an unexpected folder trust prompt. Check the coordinator launch configuration.");
     }
-    const session = await runBoundCoordinatorTmux(launch, ["has-session", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION)]);
-    if (session.code !== 0) return false;
+    const paneState = await runBoundCoordinatorTmux(launch, ["display-message", "-p", "-t", launch.paneId, "#{pane_dead}"]);
+    if (paneState.code !== 0 || paneState.text.trim() !== "0") return false;
   }
   return false;
 }
@@ -1722,34 +1736,111 @@ async function adoptSystemCoordinator(): Promise<void> {
   logToWatchLog("[coordinator] adopted existing tmux session");
 }
 
+async function systemCodexStartupSnapshot(binding: CoordinatorTmux): Promise<string> {
+  const format = ["ib-startup", "#{pane_dead}", "#{pane_dead_status}", "#{pane_dead_signal}",
+    "#{pane_current_command}", `#{${CODEX_PANE_NATIVE}}`].join("\t");
+  const result = await runBoundCoordinatorTmux(binding, [
+    "if-shell", "-F", "-t", binding.paneId, codexStartupPaneCondition(binding),
+    `display-message -p -t ${binding.paneId} ${shellQuote(format)} ; capture-pane -p -J -S -200 -t ${binding.paneId}`,
+  ]);
+  const [header, ...output] = result.text.split("\n");
+  const [marker, dead, exitStatus, exitSignal, command, native] = header!.split("\t");
+  if (result.code !== 0 || marker !== "ib-startup") {
+    return `Pane output unavailable${result.error.trim() ? ` (${result.error.trim()})` : ""}.`;
+  }
+  return [
+    `Pane state: ${dead === "1" ? "exited" : "running"}`,
+    `Foreground command: ${command || "unknown"}`,
+    `Exit status: ${exitStatus || "unavailable"}`,
+    `Exit signal: ${exitSignal || "unavailable"}`,
+    `Native process pinned: ${native ? "yes" : "no"}`,
+    "",
+    "Pane output",
+    stripAnsi(output.join("\n")).trimEnd() || "(empty)",
+  ].join("\n");
+}
+
+async function recordSystemCodexStartupFailure(
+  model: SystemCodexModel,
+  binding: CoordinatorTmux | null,
+  launch: SystemCodexPane | undefined,
+  resumeId: string | undefined,
+  error: unknown,
+): Promise<string | null> {
+  const mode = resumeId ? "resume" : "fresh";
+  const reason = error instanceof Error ? error.message : String(error);
+  const summary = `[coordinator] Codex ${mode} startup failed for ${model}: ${reason}`;
+  const saved = readSystemCodexSession();
+  const session = saved && launch && saved.launchId === launch.launchId ? saved : null;
+  let snapshot = "Pane output unavailable because the launch could not be bound.";
+  if (binding?.panePid !== undefined) {
+    try {
+      snapshot = await systemCodexStartupSnapshot(binding);
+    } catch (captureError) {
+      snapshot = `Pane output unavailable (${String(captureError)}).`;
+    }
+  }
+  try {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const path = join(dirname(getWatchLogPath()), `coordinator-codex-startup-fail-${stamp}-${mode}-${crypto.randomUUID().slice(0, 8)}.log`);
+    const diagnostics = [
+      summary,
+      `Matching SessionStart record: ${session ? "present" : "unavailable"}`,
+      `Startup check acknowledged: ${session ? (session.hookReady ? "yes" : "no") : "unknown"}`,
+      snapshot,
+      "",
+    ].join("\n");
+    writePrivateCoordinatorFile(path, launch ? diagnostics.replaceAll(launch.launchId, "[redacted]") : diagnostics);
+    logToWatchLog(`${summary}. Diagnostics saved to ${path}`);
+    return null;
+  } catch (writeError) {
+    const warning = `Could not save Codex startup diagnostics: ${writeError instanceof Error ? writeError.message : String(writeError)}`;
+    logToWatchLog(`${summary}. ${warning}`);
+    return warning;
+  }
+}
+
 async function launchSystemCodex(
   selection: Extract<PreparedSystemLaunch, { cli: "codex" | "lmstudio" }>,
   generation: number,
   provider: CoordinatorTmux | null,
   retryAfterResumeFailure: boolean,
+  creationError?: string,
 ): Promise<ReadyCoordinatorLaunch | null> {
   const saved = readSystemCodexSession();
   const resumeId = !retryAfterResumeFailure && saved?.hookReady && saved.model === selection.model ? saved.sessionId : undefined;
   const launchId = crypto.randomUUID();
+  let launch: SystemCodexPane | undefined;
+  let scriptPath: string | undefined;
   try {
-    if (!provider) throw new Error("tmux did not report the original system Codex pane and socket");
+    if (creationError) throw new Error(creationError);
+    if (!provider?.panePid) throw new Error("tmux did not report the original system Codex pane, socket, and process");
     const bound = await runBoundCoordinatorTmux(provider, [
-      "set-option", "-p", "-t", provider.paneId, CODEX_PANE_LAUNCH, launchId,
-      ";", "display-message", "-p", "-t", provider.paneId, "#{pane_pid}",
+      "if-shell", "-F", "-t", provider.paneId, originalCoordinatorPaneCondition(provider),
+      [
+        `set-option -p -t ${provider.paneId} remain-on-exit on`,
+        `set-option -w -t ${provider.paneId} history-limit 50000`,
+        `set-option -w -t ${provider.paneId} window-size manual`,
+        `set-option -p -t ${provider.paneId} ${CODEX_PANE_LAUNCH} ${launchId}`,
+        "display-message -p ib-startup-bound",
+      ].join(" ; "),
     ]);
-    const panePid = Number(bound.text.trim());
-    const startedAt = Number.isSafeInteger(panePid) && panePid > 1 ? processStartEpochSecondsCtx.fn(panePid) : null;
-    if (bound.code !== 0 || !startedAt) throw new Error("Could not bind the system Codex launch to a tmux pane process");
+    if (bound.code !== 0 || bound.text.trim() !== "ib-startup-bound") {
+      throw new Error(`Could not bind the original system Codex pane${bound.error.trim() ? `: ${bound.error.trim()}` : ""}`);
+    }
+    const startedAt = processStartEpochSecondsCtx.fn(provider.panePid);
+    if (!startedAt) throw new Error("Could not read the original system Codex pane process start time");
     if (generation !== launchGeneration) return null;
-    const launch: SystemCodexPane = {
+    launch = {
       ...provider,
-      panePid,
+      panePid: provider.panePid,
       startedAt,
       model: selection.model,
       ibBinaryPath: selection.ibBinaryPath,
       launchId,
       resumeId,
     };
+    rmSync(coordinatorTmuxPath(), { force: true });
     writeCoordinatorRecord(codexLaunchPath(), launch);
     const argv = [selection.executable, ...(resumeId ? ["resume", resumeId] : []), ...selection.args];
     const { SYSTEM_CODEX_LAUNCH_ENV } = await import("./peers/remote-start-caller");
@@ -1762,35 +1853,104 @@ async function launchSystemCodex(
       `${SYSTEM_CODEX_LAUNCH_ENV}=${shellQuote(launchId)}`, "SHELL=/bin/bash", `PATH=${shellQuote(dirname(selection.ibBinaryPath))}:"$PATH"`,
       ...argv.map(shellQuote),
     ].join(" ");
-    // Type one shell command line. Literal newlines in send-keys would submit
-    // the preamble before the exec is available to the launch shell.
-    const command = selection.cli === "lmstudio" ? `${LM_STUDIO_LOOPBACK_ENV.trim().replaceAll("\n", "; ")}; ${exec}` : exec;
-    const input = await runBoundCoordinatorTmux(provider, ["send-keys", "-t", provider.paneId, command, "Enter"]);
-    if (input.code !== 0) throw new Error(`Failed to launch system Codex coordinator: ${input.error.trim()}`);
+    // The bootstrap reads only the path. Sending the full command through a
+    // terminal still in canonical mode can truncate startup flags.
+    const script = selection.cli === "lmstudio" ? `${LM_STUDIO_LOOPBACK_ENV.trim()}\n${exec}` : exec;
+    scriptPath = join(itsybitsyHome(), `coordinator-codex-start-${crypto.randomUUID()}.sh`);
+    writePrivateCoordinatorFile(scriptPath, script + "\n");
+    const input = await runBoundCoordinatorTmux(launch, [
+      "if-shell", "-F", "-t", launch.paneId, codexPaneCondition(launch),
+      `send-keys -l -t ${launch.paneId} ${shellQuote(scriptPath)} ; send-keys -t ${launch.paneId} Enter ; display-message -p ib-startup-sent`,
+    ]);
+    if (input.code !== 0 || input.text.trim() !== "ib-startup-sent") {
+      throw new Error(`Could not send startup input to the original Codex pane${input.error.trim() ? `: ${input.error.trim()}` : ""}`);
+    }
     const ready = await waitForSystemCodexReady(generation, launch);
     if (generation !== launchGeneration) return null;
     if (!ready) throw new Error("System Codex coordinator did not reach a verified ready prompt. Check the Codex CLI login, model, and support for its inline hooks.");
+    if (!await verifySystemCodexPane(launch, false)) throw new Error("Could not verify the native Codex process at startup handoff");
+    if (generation !== launchGeneration) return null;
+    const restored = await runBoundCoordinatorTmux(launch, [
+      "if-shell", "-F", "-t", launch.paneId, codexPaneCondition(launch),
+      `set-option -pu -t ${launch.paneId} remain-on-exit ; display-message -p ib-startup-ready`,
+    ]);
+    if (generation !== launchGeneration) return null;
+    if (restored.code !== 0 || restored.text.trim() !== "ib-startup-ready") {
+      throw new Error(`Could not finish system Codex startup in the original pane${restored.error.trim() ? `: ${restored.error.trim()}` : ""}`);
+    }
+    if (!await verifySystemCodexPane(launch, false)) throw new Error("Could not verify the native Codex process at startup handoff");
+    if (generation !== launchGeneration) return null;
     lastSpawnMode = resumeId ? "resumed" : "fresh";
     startCoordinatorPaneRegistration(provider.paneId, generation, provider);
     logToWatchLog(`[coordinator] ready mode=${lastSpawnMode} model=${selection.model}`);
     return { generation, mode: lastSpawnMode, provider, codex: launch };
   } catch (error) {
     if (generation !== launchGeneration) return null;
-    if (provider) {
-      await runBoundCoordinatorTmux(provider, ["kill-pane", "-t", provider.paneId]);
-    } else {
-      await coordinatorSpawnCtx.run(["tmux", "kill-session", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION)]);
+    const binding = launch ?? provider;
+    let warning = await recordSystemCodexStartupFailure(selection.model, binding, launch, resumeId, error);
+    if (generation !== launchGeneration) return null;
+    function noteCleanupError(operation: string, reason: unknown): void {
+      const detail = `Could not ${operation}: ${reason instanceof Error ? reason.message : String(reason)}`;
+      logToWatchLog(`[coordinator] ${detail}`);
+      warning = warning ? `${warning}. ${detail}` : detail;
     }
+    let preserveLaunchError = false;
+    if (binding?.panePid !== undefined) {
+      try {
+        const cleanup = await runBoundCoordinatorTmux(binding, [
+          "if-shell", "-F", "-t", binding.paneId, codexStartupPaneCondition(binding),
+          `kill-pane -t ${binding.paneId}`,
+        ]);
+        if (cleanup.code !== 0) throw new Error(cleanup.error.trim() || `tmux exited with status ${cleanup.code}`);
+      } catch (cleanupError) {
+        preserveLaunchError = true;
+        noteCleanupError("remove the failed Codex startup pane", cleanupError);
+      }
+    }
+    if (generation !== launchGeneration) return null;
+    let failure = error;
     if (resumeId) {
       logToWatchLog(`[coordinator] Codex resume of ${resumeId} failed: ${String(error)}. Starting a fresh session.`);
-      rmSync(codexSessionPath(), { force: true });
-      return await ensureSystemCoordinatorImpl(true, selection);
+      try {
+        rmSync(codexSessionPath(), { force: true });
+      } catch (clearError) {
+        preserveLaunchError = true;
+        noteCleanupError("clear the failed Codex resume record", clearError);
+      }
+      try {
+        const replacement = await ensureSystemCoordinatorImpl(true, selection);
+        if (warning && replacement) {
+          await paneRegistration;
+          if (replacement.generation === launchGeneration) {
+            coordinatorPaneWarning = [coordinatorPaneWarning, warning].filter(Boolean).join(". ");
+          }
+        }
+        return replacement;
+      } catch (retryError) {
+        if (preserveLaunchError) {
+          logToWatchLog(`[coordinator] Fresh Codex retry failed after startup cleanup failed: ${String(retryError)}`);
+        } else {
+          failure = retryError;
+        }
+      }
+    } else if (readSystemCodexSession()?.launchId === launchId) {
+      try {
+        if (saved) writeCoordinatorRecord(codexSessionPath(), saved);
+        else rmSync(codexSessionPath(), { force: true });
+      } catch (restoreError) {
+        noteCleanupError("restore the Codex session record after startup failed", restoreError);
+      }
     }
-    if (readSystemCodexSession()?.launchId === launchId) {
-      if (saved) writeCoordinatorRecord(codexSessionPath(), saved);
-      else rmSync(codexSessionPath(), { force: true });
+    if (warning) throw new Error(`${failure instanceof Error ? failure.message : String(failure)}. ${warning}`, { cause: failure });
+    throw failure;
+  } finally {
+    if (scriptPath) {
+      try {
+        rmSync(scriptPath, { force: true });
+      } catch (error) {
+        logToWatchLog(`[coordinator] Could not remove the Codex startup script: ${String(error)}`);
+      }
     }
-    throw error;
   }
 }
 
@@ -1924,10 +2084,22 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   const coordTmuxWidth = await getTmuxWidthForAgent(true);
   if (beforeLaunch !== launchGeneration) return null;
   const executable = Bun.which("tmux", { PATH: process.env.PATH });
-  const { exitCode, stdout: created } = await coordinatorSpawnCtx.run([
-    executable ?? "tmux", "-u", "new-session", "-P", "-F", "#{pane_id}\t#{socket_path}\t#{pane_pid}", "-d", "-x", String(coordTmuxWidth), "-s", IB_COORDINATOR_SESSION, "-c", home, "bash",
+  // Codex waits for the private launcher path before running any shell startup
+  // files. That lets us arm retention on the exact pane returned here.
+  const command = selection.cli === "claude" ? ["bash"] : CODEX_STARTUP_SHELL;
+  const paneFields = "#{pane_id}\t#{socket_path}\t#{pane_pid}";
+  const marker = "ib-startup-created\t";
+  const { exitCode, stdout: created, stderr } = await coordinatorSpawnCtx.run([
+    executable ?? "tmux", "-u", "new-session", "-P", "-F", selection.cli === "claude" ? paneFields : marker + paneFields, "-d", "-x", String(coordTmuxWidth), "-s", IB_COORDINATOR_SESSION, "-c", home, ...command,
   ]);
-  if (exitCode !== 0) {
+  // after-new-session hooks may write to stdout too. Only parse our report.
+  const report = selection.cli === "claude" ? created : created.split("\n").find(line => line.startsWith(marker))?.slice(marker.length) ?? "";
+  const [createdPane, socket, rawPid] = report.split("\t");
+  const paneId = createdPane && /^%\d+$/.test(createdPane) ? createdPane : null;
+  const pid = Number(rawPid);
+  const provider = executable && isAbsolute(executable) && socket && isAbsolute(socket) && paneId
+    ? { executable, socket, paneId, panePid: Number.isSafeInteger(pid) && pid > 1 ? pid : undefined } : null;
+  if (exitCode !== 0 && (selection.cli === "claude" || !provider?.panePid)) {
     if (await tmuxSessionExists()) {
       await adoptSystemCoordinator();
       return null;
@@ -1936,20 +2108,18 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   }
   if (beforeLaunch !== launchGeneration) return null;
   const generation = ++launchGeneration;
-  rmSync(coordinatorTmuxPath(), { force: true });
   coordinatorPaneWarning = null;
   paneRegistration = Promise.resolve();
+  if (selection.cli !== "claude") {
+    // A tmux hook can fail after new-session has created and identified the
+    // pane. Preserve that failure instead of adopting our waiting bootstrap.
+    const creationError = exitCode !== 0
+      ? `tmux failed after creating the Codex pane: ${stderr.trim() || `exit ${exitCode}`}` : undefined;
+    return await launchSystemCodex(selection, generation, provider, retryAfterResumeFailure, creationError);
+  }
+  rmSync(coordinatorTmuxPath(), { force: true });
   await coordinatorSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION), "history-limit", "50000"]);
   await coordinatorSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION), "window-size", "manual"]);
-
-  const [createdPane, socket, rawPid] = created.split("\t");
-  const paneId = createdPane && /^%\d+$/.test(createdPane) ? createdPane : null;
-  const pid = Number(rawPid);
-  const provider = executable && isAbsolute(executable) && socket && isAbsolute(socket) && paneId
-    ? { executable, socket, paneId, panePid: Number.isSafeInteger(pid) && pid > 1 ? pid : undefined } : null;
-  if (selection.cli !== "claude") {
-    return await launchSystemCodex(selection, generation, provider, retryAfterResumeFailure);
-  }
   if (hasSystemCodexLaunchRecord(home)) {
     await writeClearedMarker();
     if (generation !== launchGeneration) return null;

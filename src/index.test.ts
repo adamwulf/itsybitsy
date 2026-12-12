@@ -765,6 +765,17 @@ describe("CLI arg parsing", () => {
     const cwd = join(cli.home, ".itsybitsy");
     const ancestry = { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true };
     await Bun.write(join(cwd, "coordinator-codex-launch.json"), "{}");
+    const telegramAccess = await runCli(["tgallow", "12345"], { cwd, ancestry });
+    expect(telegramAccess.exitCode).toBe(1);
+    expect(telegramAccess.stderr).toContain("Only the user can run ib tgallow");
+    const hookAdministration = await runCli(["hooks", "uninstall"], { cwd, ancestry });
+    expect(hookAdministration.exitCode).toBe(1);
+    expect(hookAdministration.stderr).toContain("ib hooks is an internal operation");
+    await Bun.write(join(cwd, "agent-types", "system-coordinator.md"),
+      '---\nname: system-coordinator\nspawnable: false\npermissions:\n  deny: ["Bash(ib export-logs --out=./blocked-logs:*)"]\n---\n');
+    const exportLogs = await runCli(["export-logs", "--out=./blocked-logs"], { cwd, ancestry });
+    expect(exportLogs.exitCode).toBe(1);
+    expect(exportLogs.stderr).toContain("Tool denied by system coordinator permissions");
     for (const command of [
       ["send", "agent-x", "--file", "config.json"],
       ["tgsendfile", "config.json"],

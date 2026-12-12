@@ -102,15 +102,17 @@ function installExternalGuards(config: CliDriverConfig, block: (violation: CliVi
   const realSpawnSync = Bun.spawnSync as (...spawnArgs: unknown[]) => unknown;
   const realKill = process.kill.bind(process);
 
-  // Every agent lookup asks tmux which sessions exist, which would read the user's
-  // real server. A fixture has no tmux server: these two read-only questions get
-  // the answer tmux gives then, and every other tmux command stays blocked.
-  const askedForSessions = (argv: string[]) => argv[0] === "tmux" && (argv[1] === "list-sessions" || argv[1] === "has-session");
+  // A fixture has no tmux server. Session probes and the coordinator pane
+  // capture used by ib list return the same failure as a missing server.
+  const probesTmux = (argv: string[]) => argv[0] === "tmux" && (
+    argv[1] === "list-sessions" || argv[1] === "has-session" ||
+    (argv[1] === "capture-pane" && argv[2] === "-t" && argv[3] === "=ib-coordinator:")
+  );
 
   Object.assign(Bun, {
     spawn: (...spawnArgs: unknown[]) => {
       const argv = argvOf(spawnArgs[0]);
-      if (askedForSessions(argv)) {
+      if (probesTmux(argv)) {
         return { stdout: new Blob([]).stream(), stderr: new Blob([]).stream(), exited: Promise.resolve(1), exitCode: 1, kill: () => {} };
       }
       if (!allowed(argv)) block({ kind: "process", detail: { argv } });

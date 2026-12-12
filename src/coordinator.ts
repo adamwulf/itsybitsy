@@ -2038,8 +2038,7 @@ async function prepareSystemLaunch(): Promise<PreparedSystemLaunch> {
   }).args;
   await (await import("fs/promises")).mkdir(itsybitsyHome(), { recursive: true });
   await preflightCoordinatorCodexConfig(executable, itsybitsyHome(), args, coordinatorSpawnCtx.runner, SYSTEM_CODEX_REGISTERED_EVENTS);
-  for (const event of SYSTEM_CODEX_REGISTERED_EVENTS) {
-    const hook = codexHookSubcommand(event);
+  for (const hook of new Set(SYSTEM_CODEX_REGISTERED_EVENTS.map(codexHookSubcommand))) {
     const result = await runCoordinatorCommand(
       [ibBinaryPath, "hooks", hook, "@system", "--dry-run"], 5000,
       cmd => coordinatorSpawnCtx.runner(cmd, { stdout: "pipe", stderr: "pipe", cwd: itsybitsyHome() }),

@@ -91,7 +91,7 @@ describe("system Codex hooks", () => {
 
   const startup = () => ({ prompt: systemCodexStartupPrompt(launch.launchId) });
 
-  test.each(["codex:gpt-5.4", "lmstudio:local/model"])("%s records turn state with Telegram configured", async model => {
+  test.each(["codex:gpt-5.4", "lmstudio:local/model"])("%s records completed and interrupted turns with Telegram configured", async model => {
     await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify({ ...launch, model }));
     await Bun.write(join(home, "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fake-token" } } }));
     const requests: string[] = [];
@@ -106,6 +106,10 @@ describe("system Codex hooks", () => {
     await run("user-prompt-submit", { prompt: "real request" });
     expect(readSystemTurnState(home)).toBe("running");
     await run("stop");
+    expect(readSystemTurnState(home)).toBe("waiting");
+    await run("user-prompt-submit", { prompt: "interrupted request" });
+    expect(readSystemTurnState(home)).toBe("running");
+    await run("stop", { hook_event_name: "Interrupt" });
     expect(readSystemTurnState(home)).toBe("waiting");
     expect(requests).toEqual([]);
   });

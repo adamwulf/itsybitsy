@@ -2265,6 +2265,7 @@ describe("system Codex coordinator lifecycle", () => {
     expect(launchKeys).not.toContain("--dangerously-bypass-hook-trust");
     expect(launchKeys).toContain(`${SYSTEM_CODEX_LAUNCH_ENV}='${launchNonce}'`);
     expect(launchKeys).toContain("hooks.PreToolUse");
+    expect(launchKeys).toContain("hooks.Interrupt");
     expect(launchKeys).not.toContain("hooks.PreModelRequest");
     expect(launchKeys).toContain("features.multi_agent=false");
     expect(launchKeys).not.toContain("--remote-control");

@@ -76,7 +76,11 @@ describe("Codex coordinator hook admission", () => {
     expect(args.some(arg => arg.startsWith("hooks.PreModelRequest="))).toBe(false);
     const state = args.find(arg => arg.startsWith("hooks.state="))!;
     const { hooks } = Bun.TOML.parse(state) as { hooks: { state: Record<string, unknown> } };
-    expect(Object.keys(hooks.state)).toHaveLength(4);
+    expect(Object.keys(hooks.state)).toHaveLength(5);
+    const interrupt = args.find(arg => arg.startsWith("hooks.Interrupt="))!;
+    expect(Bun.TOML.parse(interrupt)).toEqual({ hooks: { Interrupt: [{ hooks: [{
+      type: "command", command: "'/opt/test/bin/ib' hooks codex-stop @system", timeout: 3,
+    }] }] } });
     const spawn = (command: string[]) => mockCoordinatorCodexConfig(command, FAKE_COORDINATOR_HOME);
     await preflightCoordinatorCodexConfig(executable, FAKE_COORDINATOR_HOME, args, spawn, SYSTEM_CODEX_REGISTERED_EVENTS);
   });

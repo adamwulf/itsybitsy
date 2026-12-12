@@ -27,7 +27,7 @@ import { REPO_CODEX_LAUNCH_ID_ENV } from "./runtime-names";
 import { probeCodexAppServer } from "./codex-live-usage";
 
 /** Hook events codex fires that itsybitsy registers a handler for. */
-export type CodexHookEvent = "PreToolUse" | "SessionStart" | "UserPromptSubmit" | "Stop" | "PreModelRequest";
+export type CodexHookEvent = "PreToolUse" | "SessionStart" | "UserPromptSubmit" | "Stop" | "Interrupt" | "PreModelRequest";
 
 /** Default hook timeout in seconds; matches the Phase 2 spike's verified value. */
 export const DEFAULT_CODEX_HOOK_TIMEOUT_SECS = 30;
@@ -38,6 +38,7 @@ const HOOK_DISPATCHER: Record<CodexHookEvent, string> = {
   SessionStart: "codex-session-start",
   UserPromptSubmit: "codex-user-prompt-submit",
   Stop: "codex-stop",
+  Interrupt: "codex-stop",
   PreModelRequest: "codex-pre-model-request",
 };
 
@@ -51,6 +52,7 @@ const HOOK_STATE_LABEL: Record<CodexHookEvent, string> = {
   SessionStart: "session_start",
   UserPromptSubmit: "user_prompt_submit",
   Stop: "stop",
+  Interrupt: "interrupt",
   PreModelRequest: "pre_model_request",
 };
 
@@ -70,7 +72,7 @@ export const CODEX_REGISTERED_EVENTS: readonly CodexHookEvent[] = [
   "Stop",
 ];
 
-export const SYSTEM_CODEX_REGISTERED_EVENTS = CODEX_REGISTERED_EVENTS;
+export const SYSTEM_CODEX_REGISTERED_EVENTS: readonly CodexHookEvent[] = [...CODEX_REGISTERED_EVENTS, "Interrupt"];
 
 export interface BuildCodexLaunchArgsInput {
   /** Model selector prefix. Omission uses Codex's default provider settings. */
@@ -413,6 +415,9 @@ export function renderCodexHookFlagPayload(
   repoLaunchId?: string,
 ): string {
   const cmd = codexHookCommand(event, ibBinaryPath, agentId, repoLaunchId);
+  if (event === "Interrupt") {
+    return `hooks.${event}=[{hooks=[{type="command",command=${JSON.stringify(cmd)},timeout=${Math.min(timeoutSecs, 3)}}]}]`;
+  }
   if (event === "PreModelRequest") {
     return `hooks.${event}=[{hooks=[{type="command",command=${JSON.stringify(cmd)},timeout=${timeoutSecs},async=true}]}]`;
   }
@@ -659,7 +664,8 @@ export function buildCodexLaunchArgs(input: BuildCodexLaunchArgsInput): CodexLau
       throw new Error("Codex coordinator requires an absolute, quote-safe working directory");
     }
     const states = events.map((event) => {
-      const hash = coordinatorHookHash(event, codexHookCommand(event, ibBinaryPath, agentId, repoLaunchId), timeoutSecs);
+      const timeout = event === "Interrupt" ? Math.min(timeoutSecs, 3) : timeoutSecs;
+      const hash = coordinatorHookHash(event, codexHookCommand(event, ibBinaryPath, agentId, repoLaunchId), timeout);
       return `${JSON.stringify(coordinatorHookKey(event))}={enabled=true,trusted_hash="${hash}"}`;
     });
     args.push(

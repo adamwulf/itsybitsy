@@ -228,8 +228,8 @@ Use the updated `ib watch` and press `R` with the system coordinator selected
 to load the current hooks. Send a Telegram prompt that keeps one turn open
 for more than four seconds. The typing indicator appears at the start and
 refreshes during the turn. After the turn ends, it expires within about five
-seconds of the last action. In Claude, press Escape during a second turn to
-check that an interruption also stops refreshes.
+seconds of the last action. Press Escape during a second turn to check that
+an interruption also stops refreshes.
 
 ### 4.6. Attachment fallback
 

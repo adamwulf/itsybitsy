@@ -24,7 +24,7 @@ export function mockCoordinatorCodexConfig(
   }
   const labels = {
     PreToolUse: "pre_tool_use", SessionStart: "session_start", UserPromptSubmit: "user_prompt_submit",
-    Stop: "stop", PreModelRequest: "pre_model_request",
+    Stop: "stop", Interrupt: "interrupt", PreModelRequest: "pre_model_request",
   };
   const sourcePath = "/<session-flags>/config.toml";
   const hooks = Object.entries(labels).flatMap(([event, label]) => {

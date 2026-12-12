@@ -1908,7 +1908,7 @@ The system coordinator runs from `~/.itsybitsy/` with restricted permissions and
 
 The `@system` SessionStart hook (§12.1.5) reads and deletes the marker on a `startup` or `resume` session start, and appends a note to `additionalContext` saying when the bounce happened. The note also says whether the `ib` running the hook (the one on `PATH`) was built after `bounced_at`. If it wasn't, the build failed or `PATH`'s `ib` is not the `./ib` that `bounce.sh` builds, and merged ib work is not live. A `compact` or `clear` session start leaves the marker alone.
 
-`ensureSystemCoordinator` also checks for the marker, before it launches Claude, because the launched session's hook deletes it. When the marker was there and the call launched a session (resumed or fresh, not `existing`), it waits for the ready marker as usual and then sends `ib watch has restarted after a bounce` through `sendToSystemCoordinator`, the path `ib send @system` uses, with the watchdog sentinel as sender (`[sent by watchdog]: …`). The hook deletes the marker on that first session start, so the message is sent once per bounce. A failed send is logged to `watch.log`.
+`ensureSystemCoordinator` checks for the bounce marker before launching Claude because the launched session's hook deletes it. When the marker is present and the call starts a fresh or resumed session, it waits for launch readiness and then sends `ib watch has restarted after a bounce` through `sendToSystemCoordinator`, the path `ib send @system` uses, with the watchdog sentinel as sender (`[sent by watchdog]: …`). The hook deletes the marker on that first session start, so the message is sent once per bounce. A failed send is logged to `watch.log`.
 
 `ib help` lists `bounce` only when run from the system coordinator's cwd, and §12.1.3 denies it to every other agent. A human at the CLI can still run it.
 
@@ -2089,6 +2089,8 @@ The system coordinator does **not** have a standard watchdog. It is not a regula
 - The system coordinator is expected to run indefinitely — it is never nudged to complete
 
 For Codex and LM Studio, the watcher uses a verified launch and the Codex pane to determine readiness and state. The system outbox holds input during startup, busy turns, and unsent drafts, then drains when an idle composer is available. Context-based autoprompts use the Codex context gauge with the recorded session ID.
+
+During Claude startup, the launcher recognizes the shared startup markers. A resumed session can show the idle input box after its startup markers have scrolled out of the capture. The launcher also accepts this input box when the pane tail is clear of startup and permission prompts. Readiness triggers pane registration for peer capture (§20.4).
 
 #### 12.1.7 Hook Installation
 

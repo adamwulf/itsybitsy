@@ -1,6 +1,6 @@
 import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout, spyOn } from "bun:test";
 import { dirname, join } from "path";
-import { chmod, mkdtemp, rm, readFile, readdir, mkdir, stat } from "fs/promises";
+import { chmod, mkdtemp, rm, readFile, readdir, mkdir, open, stat } from "fs/promises";
 import { tmpdir } from "os";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import {
@@ -75,6 +75,7 @@ import { STARTUP_MARKERS } from "./parse-state";
 import { setUserHome, resetUserHome } from "./home";
 import { fetchCtx as telegramFetchCtx } from "./channels/telegram-client";
 import { writeSystemTurnState } from "./system-coordinator-state";
+import { flock, LOCK_EX, LOCK_NB } from "./file-lock";
 import { isValidAgentId, isValidTmuxSession } from "./validation";
 import { autopromptConfigResolverCtx, recordClaudeContextRemaining } from "./autoprompt-core";
 import { waitFor } from "./test-utils";
@@ -498,23 +499,25 @@ describe("ensureSystemCoordinator", () => {
       if (cmd.includes("kill-session")) status.exitCode = 1;
       return router(cmd, opts);
     });
-    if (readyBy === "watcher poll") tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: "starting Claude" } }));
+    const idlePane = await Bun.file("src/fixtures/claude-idle-shortcuts.txt").text();
+    const startingPane = readyBy === "watcher poll" ? "starting Claude" : idlePane;
+    tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: startingPane } }));
 
     try {
       await acquireSystemCoordinator();
       await ensureSystemCoordinator();
       if (readyBy === "watcher poll") {
         expect(names).toEqual([]);
-        const pane = await Bun.file("src/fixtures/claude-idle-shortcuts.txt").text();
-        tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: pane } }));
+        tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: idlePane } }));
         await pollSystemCoordinator(true);
       }
       await waitFor(() => names.includes("Winston 🟡"), { message: "ready coordinator to publish yellow" });
       const expected = ["Winston 🟡"];
       if (readyBy === "watcher poll") {
         writeSystemTurnState("running", tmpDir);
+        tmuxSpawnCtx.set(createCommandRouter({ "capture-pane": { stdout: "You've hit your limit for the day" } }));
         await waitFor(async () => {
-          await pollSystemCoordinator(true);
+          expect(await pollSystemCoordinator(true)).toBe("rate_limited");
           return names.includes("Winston 🟢");
         }, { message: "watcher to reconcile a turn whose rename did not run" });
         expected.push("Winston 🟢");
@@ -532,6 +535,30 @@ describe("ensureSystemCoordinator", () => {
       }
       expect(redAborted).toBe(readyBy === "watcher poll");
     } finally {
+      telegramFetchCtx.reset();
+    }
+  });
+
+  test("bounds last-watcher shutdown when another rename holds the lock", async () => {
+    const configDir = join(typesHome, ".itsybitsy");
+    await mkdir(configDir, { recursive: true });
+    await Bun.write(join(configDir, "config.json"), JSON.stringify({ channels: { telegram: { bot_token: "fake-token" } } }));
+    coordinatorSpawnCtx.set(createCommandRouter({ "has-session": { exitCode: 1 } }));
+    const lock = await open(join(tmpDir, ".telegram-name-status.lock"), "a", 0o600);
+    let requests = 0;
+    telegramFetchCtx.set(async () => {
+      requests++;
+      return Response.json({ ok: true, result: { name: "Winston" } });
+    });
+    expect(flock(lock.fd, LOCK_EX | LOCK_NB)).toBe(0);
+    let released = false;
+    const release = releaseSystemCoordinator().then(() => { released = true; });
+    try {
+      await waitFor(() => released, { message: "shutdown to reach its deadline while the Telegram rename lock is held" });
+      expect(requests).toBe(0);
+    } finally {
+      await lock.close();
+      await release;
       telegramFetchCtx.reset();
     }
   });

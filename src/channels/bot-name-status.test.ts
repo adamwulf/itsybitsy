@@ -42,6 +42,14 @@ describe("bot name status", () => {
     expect(await rename).toBe(true);
     expect(f.sets).toEqual(["Winston 🟢"]);
   });
+  test("caches a matching remote dot without renaming on a cold cache", async () => {
+    const h = home();
+    const f = fake({ name: "Winston 🟡" });
+    expect(await applyBotNameStatus("waiting", f.client, { home: h })).toBe(false);
+    expect(await applyBotNameStatus("waiting", f.client, { home: h })).toBe(false);
+    expect(f.gets()).toBe(1);
+    expect(f.sets).toEqual([]);
+  });
   test("strips an existing dot from the base name", async () => {
     expect(stripStatusDot("Winston 🟢")).toBe("Winston");
     const f = fake({ name: "Winston 🟡" });

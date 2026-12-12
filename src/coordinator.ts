@@ -11,7 +11,7 @@ import { closeSync, openSync, readFileSync, existsSync, mkdirSync, renameSync, r
 import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
 import { botNameStatusNeedsUpdate, syncBotNameStatus } from "./channels/bot-name-status";
-import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureDisplayPane, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx } from "./tmux-poller";
+import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureDisplayPane, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx, tmuxCaptureCommand } from "./tmux-poller";
 import { clearSystemTurnState, overlaySystemTurnState, readSystemTurnState } from "./system-coordinator-state";
 import { computeAge, hasBackgroundTasks, isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms, processStartEpochSecondsCtx } from "./agents";
 import { STARTUP_MARKERS, claudeLoginCodePrompt, codexFolderTrustSelection, isCodexTmuxOutput, parseState, stripAnsi, stripTrailingBlanks } from "./parse-state";
@@ -1712,7 +1712,28 @@ async function coordinatorSessionPresentForBotName(): Promise<boolean> {
 
 async function liveCoordinatorBotName(generation: number, home: string, ready: boolean) {
   if (generation !== launchGeneration || !await coordinatorSessionPresentForBotName() || generation !== launchGeneration) return null;
-  return readSystemTurnState(home) ?? (ready ? "waiting" : null);
+  const turn = readSystemTurnState(home);
+  if (turn !== null || !ready) return turn;
+  // The observed prompt may belong to a predecessor launched by another
+  // process. Confirm the current pane is idle before using the fallback.
+  const idle = await coordinatorIdleForBotName(home);
+  return generation === launchGeneration ? readSystemTurnState(home) ?? (idle ? "waiting" : null) : null;
+}
+
+function claudeIdleForBotName(output: string): boolean {
+  return isCoordinatorReadyForAutoprompt(output) && parseState(output).state !== "running";
+}
+
+async function coordinatorIdleForBotName(home: string): Promise<boolean> {
+  const codex = readSystemCodexLaunch(home);
+  if (codex) {
+    if (!readySystemCodexSession(codex, home)) return false;
+    const pane = await captureVerifiedSystemCodexPane(codex);
+    return !!pane?.acceptsInput && classifySystemCodexState(pane.output) === "running" && codexComposerReady(pane.output);
+  }
+  if (hasSystemCodexLaunchRecord(home)) return false;
+  const pane = await runCoordinatorCommand(tmuxCaptureCommand(IB_COORDINATOR_SESSION, 50), 1_000, tmuxCaptureCtx.runner);
+  return pane.code === 0 && claudeIdleForBotName(stripAnsi(pane.text));
 }
 
 function reconcileCoordinatorBotName(generation: number, ready: boolean): void {
@@ -2685,7 +2706,7 @@ export async function pollSystemCoordinator(updateTelegramName = false): Promise
     if (ready && state === "running") {
       queueSystemAutoprompt(state, { sessionId: saved.sessionId, remainingPct: parseCodexContextRemaining(pane.output) });
     }
-    if (updateTelegramName && state === "running") reconcileCoordinatorBotName(generation, ready);
+    if (updateTelegramName && state !== "stopped") reconcileCoordinatorBotName(generation, state === "running" && ready);
     return displayedCoordinatorState(state, output);
   }
   if (hasSystemCodexLaunchRecord(itsybitsyHome())) return "stopped";
@@ -2702,11 +2723,9 @@ export async function pollSystemCoordinator(updateTelegramName = false): Promise
   await autoAcceptCoordinatorPrompt(output);
   // Autoprompts and the outbox key off the pane state, so a `waiting` display
   // never changes when they fire.
-  if (state === "running") {
-    const ready = isCoordinatorReadyForAutoprompt(output);
-    if (ready) queueSystemAutoprompt(state);
-    if (updateTelegramName) reconcileCoordinatorBotName(generation, ready && parseState(output).state !== "running");
-  }
+  const ready = state === "running" && isCoordinatorReadyForAutoprompt(output);
+  if (ready) queueSystemAutoprompt(state);
+  if (updateTelegramName) reconcileCoordinatorBotName(generation, ready && parseState(output).state !== "running");
   return displayedCoordinatorState(state, output);
 }
 

@@ -116,8 +116,8 @@ import {
 import { listSpawnableTypeNamesSync } from "../agent-types";
 import { listRepos } from "../registry";
 import { PEER_ALPN, requestAgentDenials, requestAgentDiff, requestAgentProbe, requestAgentDiffText, requestAgentLog, requestAgentPrompt, requestAgentStatus, requestNewAgent, requestReassignCandidates, RightPaneReadSlots, serveTrustedConnection, type PeerPane, type PeerPaneTarget, type PeerResponderDeps, type PeerSnapshot, type RemoteNewAgentRequest } from "./peer-link";
-import { captureMarkedCoordinatorPane, prepareCoordinatorEscape, sendTmuxEscape } from "../tmux-poller";
-import { classifyCoordinatorState, IB_COORDINATOR_SESSION } from "../coordinator";
+import { prepareCoordinatorEscape, sendTmuxEscape } from "../tmux-poller";
+import { captureSystemCoordinatorDisplay, classifyCoordinatorState, IB_COORDINATOR_SESSION } from "../coordinator";
 import { stripAnsi } from "../parse-state";
 import { writeRemoteAgents } from "./remote-agents";
 import { PeerPoller, type PeerLinkState } from "./poller";
@@ -256,7 +256,7 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
     readAgentTypePublishSnapshot,
     replaceAgentTypePublishSnapshot,
     captureCoordinator: async lines => {
-      const text = await captureMarkedCoordinatorPane(IB_COORDINATOR_SESSION, machine, { log, lines });
+      const text = await captureSystemCoordinatorDisplay(IB_COORDINATOR_SESSION, lines);
       return text === null ? null : { text, state: classifyCoordinatorState(stripAnsi(text)) };
     },
     remoteLifecycle: {

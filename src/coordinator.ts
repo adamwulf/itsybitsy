@@ -1422,7 +1422,7 @@ export async function captureSystemCoordinatorDisplay(session: string, lines: nu
       executable: binding.executable, socket: binding.socket, paneId: binding.paneId, panePid: binding.panePid,
     }, lines, true);
   } else {
-    output = existsSync(path) ? null : await captureDisplayPane(session, lines);
+    output = existsSync(path) ? null : await captureDisplayPane(session, lines, 5_000);
   }
   return hasSystemCodexLaunchRecord(home) ? null : output;
 }
@@ -1614,7 +1614,7 @@ export async function localCoordinatorLaunchPanePid(
 function startCoordinatorPaneRegistration(paneId: string | null, generation: number, provider: CoordinatorTmux | null): void {
   paneRegistration = recordCoordinatorPane(paneId, generation, provider).then(
     () => null,
-    err => `Remote coordinator capture disabled: ${err instanceof Error ? err.message : String(err)}`,
+    err => `Coordinator pane registration failed: ${err instanceof Error ? err.message : String(err)}`,
   ).then(warning => {
     // A newer launch owns the dashboard warning if two restarts overlapped.
     if (generation !== launchGeneration) return;
@@ -2229,7 +2229,7 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
     startCoordinatorPaneRegistration(paneId, generation, provider && { ...provider, model: `claude:${model}` });
     logToWatchLog(`[coordinator] ready mode=${lastSpawnMode} after ${readyMs}ms`);
   } else {
-    coordinatorPaneWarning = "remote capture disabled: coordinator did not become ready";
+    coordinatorPaneWarning = "Coordinator pane registration skipped: coordinator did not become ready";
     logToWatchLog(`[coordinator] readiness timed out mode=fresh after ${readyMs}ms — ${coordinatorPaneWarning}`);
     return null;
   }

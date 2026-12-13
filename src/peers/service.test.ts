@@ -13,7 +13,7 @@ import { effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability
 import type { AgentProbe } from "../agent-probe";
 import type { RemotePermissionDeps } from "./remote-permissions";
 import type { RemoteEscDeps } from "./remote-esc";
-import { sendTmuxEscape } from "../tmux-poller";
+import { sendTmuxEscape, spawnCtx as tmuxSpawnCtx } from "../tmux-poller";
 import { makeAgent, waitFor } from "../test-utils";
 import { getWatchLogPath, setWatchLogPath } from "../watch-log";
 import { acquireEndpointLock, releaseEndpointLock } from "./endpoint-lock";
@@ -2658,6 +2658,22 @@ test("defaultPeerServiceDeps answers permissions requests with the local b's own
 test("defaultPeerServiceDeps answers agent-esc requests with the local [Send Esc]'s own send-keys", () => {
   const deps = defaultPeerServiceDeps("local", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null, join(home, "staging"));
   expect(deps.remoteEsc).toMatchObject({ sendTmuxEscape });
+});
+
+test("the peer coordinator view reads a running session without launch registration", async () => {
+  const deps = defaultPeerServiceDeps("local", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null, join(home, "staging"));
+  const commands: string[][] = [];
+  const text = "Coordinator scrollback\n";
+  tmuxSpawnCtx.set(cmd => {
+    commands.push(cmd);
+    return { stdout: new Response(text).body!, stderr: null, exited: Promise.resolve(0) };
+  });
+  try {
+    expect(await deps.captureCoordinator!(42)).toEqual({ state: "running", text });
+    expect(commands).toEqual([["tmux", "capture-pane", "-t", "=ib-coordinator:", "-p", "-e", "-J", "-S", "-42", "-E", "-"]]);
+  } finally {
+    tmuxSpawnCtx.reset();
+  }
 });
 
 test("defaultPeerServiceDeps gives message sends and remote starts one attachment receiver", async () => {

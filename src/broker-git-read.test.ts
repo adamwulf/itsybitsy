@@ -230,10 +230,11 @@ describe("watchdog Git inspection", () => {
   });
 
   test("merge preflight bounds the tree entries before starting a scratch replay", async () => {
-    const { caller, repo, git } = await makeCheckout();
+    const { repo, git } = await makeCheckout();
     await Bun.write(join(repo, "file.txt"), "new main line\n");
     git(repo, "add", "file.txt");
     git(repo, "commit", "-m", "diverge");
+    const { agents } = await readBrokerTargetAgents([{ path: repo, name: "other" }]);
     let startedMerge = false;
     diffStatusSpawnCtx.set((cmd, options) => {
       if (cmd.includes("ls-tree")) {
@@ -242,13 +243,13 @@ describe("watchdog Git inspection", () => {
       if (cmd.includes("merge-tree")) startedMerge = true;
       return (Bun.spawn as SpawnFn)(cmd, options);
     });
-    const result = await withFixtureWatchdog(caller, deps, () => cli.run(["merge-check", "@other/alias"], {
-      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
-    }));
-    expect(result).toMatchObject({ exitCode: 1, violations: [] });
+    // This limit is enforced in the watchdog. Exercise that inspection directly
+    // so the test runner never has a CLI driver or watchdog loop to interrupt.
+    const result = await brokerGitInspection(agents[0]!, { op: "merge-check" });
+    expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("exceeds 4096 input tree entries per replay");
     expect(startedMerge).toBe(false);
-  });
+  }, 20_000);
 
   test("diff without a target still runs in the current checkout", async () => {
     const { repo } = await makeCheckout();

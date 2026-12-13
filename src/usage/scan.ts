@@ -553,7 +553,7 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
       index.changed = migrateUsageIndex(db);
       for (const entry of registry.repos) {
         const repo = await describeRepo(entry);
-        const repoId = index.saveRepo(repo);
+        const repoId = index.saveRepo(repo, entry.name);
         if (selected.size && !selected.has(repo.path)) continue;
         progress(`Scanning agent metadata for ${repo.name}`);
         if (!repo.available) warnings.push({ code: "unavailable-repo", path: repo.path });

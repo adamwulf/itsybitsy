@@ -13,7 +13,7 @@ async function write(path: string, data: unknown): Promise<void> {
 test("the isolated CLI publishes only verified usage from the last committed scan", async () => {
   const fixture = await createCliFixture();
   try {
-    const repo = await fixture.addRepo("alpha");
+    const repo = await fixture.addRepo("alpha", { nickname: "Alpha on this machine" });
     const alias = join(fixture.root, "second-checkout-path");
     await symlink(repo, alias);
     const archive = join(repo, ".itsybitsy", "archive", "20261102-040000-review");
@@ -47,6 +47,7 @@ test("the isolated CLI publishes only verified usage from the last committed sca
     // Deliberately change the source after the scan. Publishing must use the committed read.
     await write(localFile, event(nativeId, "local-event", 500, alias));
     await unlink(alias);
+    await fixture.writeRegistry({ repos: [] });
     const sync = await fixture.run(["usage", "sync"]);
     expect(sync.stderr).toBe("");
     expect(sync.exitCode).toBe(0);
@@ -63,6 +64,7 @@ test("the isolated CLI publishes only verified usage from the last committed sca
     ]);
     expect(db.query("SELECT SUM(output) AS output, MIN(input) AS input FROM usage_events").get()).toEqual({ output: 20, input: 0 });
     expect(db.query("SELECT repo_id FROM repos").get()).toEqual({ repo_id: expect.stringMatching(/^opaque:[0-9a-f]{64}$/) });
+    expect(db.query("SELECT name, display_name FROM repos").get()).toEqual({ name: "alpha", display_name: "Alpha on this machine" });
     expect(db.query("SELECT s.session_id FROM sessions s JOIN repos r USING (repo_id) WHERE r.name = 'alpha' ORDER BY s.owner").all())
       .toEqual([{ session_id: id }, { session_id: nativeId }]);
     expect(db.query("SELECT sessions, metered_sessions FROM coverage WHERE harness = 'claude'").get())
@@ -71,10 +73,21 @@ test("the isolated CLI publishes only verified usage from the last committed sca
     for (const text of [repo, fixture.home, external, "Private transcript content.", "Private agent prompt.", "imported-only", "parser_state"]) {
       expect(bytes.includes(text)).toBe(false);
     }
+
+    // An already-committed Phase 1 index has no separate registry names.
+    {
+      using index = new Database(report.indexPath, { create: false });
+      index.exec("DROP TABLE repo_registry_names; PRAGMA user_version = 2");
+    }
+    expect((await fixture.run(["usage", "sync"])).exitCode).toBe(0);
+    using legacy = new Database(path, { readonly: true, strict: true });
+    expect(legacy.query("SELECT name, display_name FROM repos").get()).toEqual({
+      name: "Alpha on this machine", display_name: "Alpha on this machine",
+    });
   } finally {
     await fixture.cleanup();
   }
-});
+}, 15_000);
 
 test("sync reports when the local index and peer endpoint are missing", async () => {
   const fixture = await createCliFixture();

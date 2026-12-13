@@ -17,7 +17,9 @@ const SCHEMA = {
   snapshot: `CREATE TABLE snapshot (
     id INTEGER PRIMARY KEY CHECK (id = 1), scan_completed_at TEXT NOT NULL, fetched_at TEXT
   ) STRICT`,
-  repos: `CREATE TABLE repos (repo_id TEXT PRIMARY KEY, name TEXT NOT NULL, metadata_scanned INTEGER NOT NULL) STRICT`,
+  repos: `CREATE TABLE repos (
+    repo_id TEXT PRIMARY KEY, name TEXT NOT NULL, display_name TEXT NOT NULL, metadata_scanned INTEGER NOT NULL
+  ) STRICT`,
   agents: `CREATE TABLE agents (
     agent_key TEXT PRIMARY KEY, repo_id TEXT NOT NULL REFERENCES repos(repo_id), agent_id TEXT NOT NULL,
     created_at TEXT, harness TEXT NOT NULL, provider TEXT NOT NULL, configured_model TEXT, declared_type TEXT,
@@ -130,6 +132,10 @@ export async function projectUsageIndex(path: string, output: Database): Promise
   const coveredRepos = new Map(index.query<{ id: string; name: string; metadata_scanned: number }, []>(
     "SELECT id, name, metadata_scanned FROM repo_history",
   ).all().map(row => [row.id, row]));
+  // A committed index from before registry names were stored is still publishable.
+  const registryNames = new Map(index.query("SELECT 1 FROM sqlite_schema WHERE name = 'repo_registry_names'").get()
+    ? index.query<{ repo_id: string; name: string }, []>("SELECT repo_id, name FROM repo_registry_names").all()
+      .map(row => [row.repo_id, row.name]) : []);
 
   output.exec(`PRAGMA application_id = ${APPLICATION_ID}; PRAGMA user_version = ${USAGE_SNAPSHOT_VERSION}; PRAGMA foreign_keys = ON`);
   output.transaction(() => {
@@ -138,13 +144,14 @@ export async function projectUsageIndex(path: string, output: Database): Promise
     const insert = (table: keyof typeof SCHEMA, count: number) => output.query(
       `INSERT INTO ${table} VALUES (${Array(count).fill("?").join(", ")})`,
     );
-    const addRepo = insert("repos", 3);
+    const addRepo = insert("repos", 4);
     const seen = new Set<string>();
     const repo = (id: string | null) => {
       const exported = repoKey(id);
       if (id !== null && exported !== null && !seen.has(id)) {
         const row = coveredRepos.get(id);
-        addRepo.run(exported, id === SYSTEM_REPO_ID ? "@system" : label(row?.name ?? null) ?? "Unknown repo", row?.metadata_scanned ?? 0);
+        const display = id === SYSTEM_REPO_ID ? "@system" : label(row?.name ?? null) ?? "Unknown repo";
+        addRepo.run(exported, label(registryNames.get(id) ?? null) ?? display, display, row?.metadata_scanned ?? 0);
         seen.add(id);
       }
       return exported;

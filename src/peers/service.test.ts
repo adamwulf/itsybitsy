@@ -6,6 +6,7 @@ import { mkdir, mkdtemp, readdir, readFile, open, rm, stat, utimes, writeFile } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isPidAliveCtx, processStartEpochSecondsCtx, resetProcessStartEpochSecondsCache } from "../agents";
+import { coordinatorSpawnCtx } from "../coordinator";
 import { resetUserHome, setUserHome } from "../home";
 import { IB_VERSION } from "../ib-version";
 import { agentsDir, peerDir, peerEndpointLockFile, peersFile } from "../runtime-names";
@@ -13,7 +14,7 @@ import { effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability
 import type { AgentProbe } from "../agent-probe";
 import type { RemotePermissionDeps } from "./remote-permissions";
 import type { RemoteEscDeps } from "./remote-esc";
-import { sendTmuxEscape } from "../tmux-poller";
+import { sendTmuxEscape, spawnCtx as tmuxSpawnCtx } from "../tmux-poller";
 import { makeAgent, waitFor } from "../test-utils";
 import { getWatchLogPath, setWatchLogPath } from "../watch-log";
 import { acquireEndpointLock, releaseEndpointLock } from "./endpoint-lock";
@@ -2658,6 +2659,61 @@ test("defaultPeerServiceDeps answers permissions requests with the local b's own
 test("defaultPeerServiceDeps answers agent-esc requests with the local [Send Esc]'s own send-keys", () => {
   const deps = defaultPeerServiceDeps("local", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null, join(home, "staging"));
   expect(deps.remoteEsc).toMatchObject({ sendTmuxEscape });
+});
+
+test("the peer coordinator view reads a running session without launch registration", async () => {
+  const deps = defaultPeerServiceDeps("local", () => {}, () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null, join(home, "staging"));
+  const commands: string[][] = [];
+  const text = "Coordinator scrollback\n";
+  tmuxSpawnCtx.set(cmd => {
+    commands.push(cmd);
+    return { stdout: new Response(text).body!, stderr: null, exited: Promise.resolve(0) };
+  });
+  try {
+    expect(await deps.captureCoordinator!(42)).toEqual({ state: "running", text });
+    expect(commands).toEqual([["tmux", "capture-pane", "-t", "=ib-coordinator:", "-p", "-e", "-J", "-S", "-42", "-E", "-"]]);
+  } finally {
+    tmuxSpawnCtx.reset();
+  }
+});
+
+test("the peer coordinator view uses the bound socket and distinguishes capture failures from a missing pane", async () => {
+  const logs: string[] = [];
+  const deps = defaultPeerServiceDeps("local", line => logs.push(line), () => ({ coordinator: null, repos: [], agents: [], questions: [] }), () => {}, null, join(home, "staging"));
+  const binding = { executable: "/test/tmux", socket: "/test/tmux.sock", paneId: "%4", panePid: 42 };
+  await mkdir(peerDir(), { recursive: true });
+  await Bun.write(join(peerDir(), "coordinator-tmux.json"), JSON.stringify(binding));
+  const text = "Bound coordinator scrollback\n";
+  const tmuxError = (detail: string) => {
+    coordinatorSpawnCtx.set(() => ({ stdout: null, stderr: new Response(detail).body!, exited: Promise.resolve(1) }));
+  };
+  try {
+    coordinatorSpawnCtx.set(cmd => {
+      expect(cmd.slice(0, 8)).toEqual([binding.executable, "-S", binding.socket, "-u", "if-shell", "-F", "-t", binding.paneId]);
+      expect(cmd[8]).toContain("@ib-system-coordinator-pane-id");
+      expect(cmd[8]).toContain("@ib-system-coordinator-command");
+      expect(cmd[9]).toBe("capture-pane -t %4 -p -e -J -S -200 -E -");
+      return { stdout: new Response(text).body!, stderr: null, exited: Promise.resolve(0) };
+    });
+    expect(await deps.captureCoordinator!(200)).toEqual({ state: "running", text });
+
+    tmuxError("can't find pane: %4");
+    expect(await deps.captureCoordinator!(200)).toBeNull();
+
+    const permissionError = "error connecting to /test/tmux.sock (Permission denied)";
+    tmuxError(permissionError);
+    await expect(deps.captureCoordinator!(200)).rejects.toThrow(/^Coordinator capture failed$/);
+    expect(logs.pop()).toContain(permissionError);
+
+    const exited = Promise.withResolvers<number>();
+    const kill = mock(() => exited.resolve(137));
+    coordinatorSpawnCtx.set(() => ({ stdout: null, stderr: null, exited: exited.promise, kill }));
+    await expect(deps.captureCoordinator!(200)).rejects.toThrow(/^Coordinator capture failed$/);
+    expect(kill).toHaveBeenCalledWith("SIGKILL");
+    expect(logs).toEqual(["[coordinator] Peer pane capture failed: Coordinator capture timed out"]);
+  } finally {
+    coordinatorSpawnCtx.reset();
+  }
 });
 
 test("defaultPeerServiceDeps gives message sends and remote starts one attachment receiver", async () => {

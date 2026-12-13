@@ -104,41 +104,18 @@ export async function captureLiveDisplayPane(session: string, lines: number): Pr
 export const COORDINATOR_PANE_ID = "@ib-system-coordinator-pane-id";
 export const COORDINATOR_PANE_COMMAND = "@ib-system-coordinator-command";
 
-/** Capture the launch pane only while its recorded CLI is still in the foreground. */
-export async function captureMarkedCoordinatorPane(
-  session: string, machine: string, { timeoutMs = 5_000, lines = 200, log = logToWatchLog } = {},
-): Promise<string | null> {
-  const capture = await prepareMarkedPaneCommand(session, machine, "capture", id => displayCaptureArgs(id, lines).join(" "), timeoutMs, log);
-  return capture ? capture() : null;
-}
-
 /** Look up the launch pane now. Revalidate its foreground in tmux when the paired caller sends Escape. */
 export async function prepareCoordinatorEscape(session: string, machine: string, log = logToWatchLog): Promise<() => Promise<boolean>> {
-  const send = await prepareMarkedPaneCommand(session, machine, "Escape", id => {
-    const sendKey = `send-keys -t ${id} Escape ; display-message -p sent`;
-    return `if-shell -F -t ${id} '#{pane_in_mode}' 'display-message -p in-mode' '${sendKey}'`;
-  }, 5_000, log);
-  if (!send) throw new Error("No active coordinator session");
-  return async () => {
-    const result = (await send()).trim();
-    if (result === "in-mode") throw new Error("Exit tmux mode on the coordinator pane and retry");
-    return result === "sent";
-  };
-}
-
-async function prepareMarkedPaneCommand(
-  session: string, machine: string, action: "capture" | "Escape", command: (paneId: string) => string,
-  timeoutMs: number, log: (line: string) => void,
-) {
   const failed = (detail: unknown) => {
-    log(`[coordinator] Peer pane ${action} failed: ${detail instanceof Error ? detail.message : detail}`);
-    return new Error(`Coordinator ${action} failed`);
+    log(`[coordinator] Peer pane Escape failed: ${detail instanceof Error ? detail.message : detail}`);
+    return new Error("Coordinator Escape failed");
   };
-  const run = (cmd: string[]) => runCoordinatorCommand(cmd, timeoutMs).catch(err => { throw failed(err); });
+  const run = (cmd: string[]) => runCoordinatorCommand(cmd, 5_000, spawnCtx.runner, "Coordinator Escape timed out")
+    .catch(err => { throw failed(err); });
   const target = tmuxSessionTarget(session);
   const record = await run(["tmux", "show-options", "-qv", "-t", target, COORDINATOR_PANE_ID]);
   if (record.code !== 0) {
-    if (/^can't find session:/i.test(record.error.trim())) return null;
+    if (/^can't find session:/i.test(record.error.trim())) throw new Error("No active coordinator session");
     throw failed(record.error.trim() || `show-options exited ${record.code}`);
   }
   const unverified = `Unverified coordinator pane; restart the system coordinator on ${machine}`;
@@ -147,14 +124,18 @@ async function prepareMarkedPaneCommand(
   // Evaluate the conditions in the same tmux command queue as the action.
   const recordedCommand = `#{${COORDINATOR_PANE_COMMAND}}`;
   const matches = `#{==:#{pane_id}:#{pane_dead}:#{pane_current_command},#{${COORDINATOR_PANE_ID}}:0:${recordedCommand}}`;
+  const sendKey = `send-keys -t ${id} Escape ; display-message -p sent`;
+  const command = `if-shell -F -t ${id} '#{pane_in_mode}' 'display-message -p in-mode' '${sendKey}'`;
   return async () => {
     const result = await run(["tmux", "if-shell", "-F", "-t", id,
-      `#{&&:#{!=:${recordedCommand},},${matches}}`, command(id)]);
+      `#{&&:#{!=:${recordedCommand},},${matches}}`, command]);
     if (result.code !== 0 && !/^can't find pane:/i.test(result.error.trim())) {
       throw failed(result.error.trim() || `if-shell exited ${result.code}`);
     }
     if (result.code !== 0 || !result.text) throw new Error(unverified);
-    return result.text;
+    const outcome = result.text.trim();
+    if (outcome === "in-mode") throw new Error("Exit tmux mode on the coordinator pane and retry");
+    return outcome === "sent";
   };
 }
 

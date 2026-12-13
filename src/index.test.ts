@@ -65,7 +65,7 @@ test("restart @system reports the local launch and prints a registration warning
     });
     expect(result.exitCode, result.stderr).toBe(0);
     expect(result.stdout).toContain("System coordinator restart scheduled (fresh session)");
-    expect(result.stderr).toContain("Remote coordinator capture disabled: record write failed");
+    expect(result.stderr).toContain("Coordinator pane registration failed: record write failed");
   } finally {
     await rm(home, { recursive: true, force: true });
   }

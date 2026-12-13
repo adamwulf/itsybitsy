@@ -10,7 +10,7 @@ import { accountHome, userHome } from "./home";
 import { closeSync, openSync, readFileSync, existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { lstat } from "node:fs/promises";
 import { readConfig } from "./config";
-import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureDisplayPane, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx, tmuxCaptureCommand, tmuxRawPasteFlags } from "./tmux-poller";
+import { COORDINATOR_PANE_ID, COORDINATOR_PANE_COMMAND, captureTmuxOutput, displayCaptureArgs, isDeliveryPaneLive, runCoordinatorCommand, sendTmuxEscape, spawnCtx as tmuxCaptureCtx, tmuxCaptureCommand, tmuxRawPasteFlags } from "./tmux-poller";
 import { clearSystemTurnState, overlaySystemTurnState, readSystemTurnRecord, readSystemTurnState } from "./system-coordinator-state";
 import { computeAge, hasBackgroundTasks, isCompacting, isRateLimited, isPidAliveCtx, killPidCtx, isApiError, isApiSafeguard, isApiTerms, processStartEpochSecondsCtx } from "./agents";
 import { STARTUP_MARKERS, claudeLoginCodePrompt, codexFolderTrustSelection, isCodexTmuxOutput, parseState, stripAnsi, stripTrailingBlanks } from "./parse-state";
@@ -1141,10 +1141,12 @@ function codexStartupPaneCondition(binding: CoordinatorTmux | SystemCodexPane): 
   return originalCoordinatorPaneCondition(binding, checks, true);
 }
 
-async function captureBoundClaudePane(binding: CoordinatorTmux, lines: number | "beginning", registered = false): Promise<string | null> {
+async function captureBoundClaudePane(
+  binding: CoordinatorTmux, lines: number | "beginning", registered = false, run = runBoundCoordinatorTmux,
+): Promise<string | null> {
   const checks = registered ? registeredClaudePaneChecks(binding) : [];
   try {
-    const result = await runBoundCoordinatorTmux(binding, [
+    const result = await run(binding, [
       "if-shell", "-F", "-t", binding.paneId, originalCoordinatorPaneCondition(binding, checks),
       displayCaptureArgs(binding.paneId, lines).join(" "),
     ]);
@@ -1154,9 +1156,11 @@ async function captureBoundClaudePane(binding: CoordinatorTmux, lines: number | 
   }
 }
 
-async function verifySystemCodexPane(launch: SystemCodexPane, allowPin = true): Promise<SystemCodexLaunch | null> {
+async function verifySystemCodexPane(
+  launch: SystemCodexPane, allowPin = true, run = runBoundCoordinatorTmux,
+): Promise<SystemCodexLaunch | null> {
   try {
-    const result = await runBoundCoordinatorTmux(launch, ["display-message", "-p", "-t", launch.paneId, CODEX_PANE_FORMAT]);
+    const result = await run(launch, ["display-message", "-p", "-t", launch.paneId, CODEX_PANE_FORMAT]);
     const [session, pane, dead, pid, command, launchId, pinned] = result.text.trimEnd().split("\t");
     if (result.code !== 0 || session !== IB_COORDINATOR_SESSION || pane !== launch.paneId || dead !== "0" ||
         pid !== String(launch.panePid) || !SYSTEM_CODEX_PANE_COMMANDS.has(command ?? "") || launchId !== launch.launchId) return null;
@@ -1170,7 +1174,7 @@ async function verifySystemCodexPane(launch: SystemCodexPane, allowPin = true): 
     // SessionStart and the watcher may both observe the native process first.
     // Let tmux publish one identity for the life of this pane, then read back
     // the winner before granting either hook or delivery authority.
-    const pin = await runBoundCoordinatorTmux(launch, [
+    const pin = await run(launch, [
       "if-shell", "-F", "-t", launch.paneId, codexPaneCondition(launch),
       `set-option -p -oq -t ${launch.paneId} ${CODEX_PANE_NATIVE} ${current} ; display-message -p -t ${launch.paneId} ${shellQuote(CODEX_PANE_FORMAT)}`,
     ]);
@@ -1260,19 +1264,20 @@ export async function getActiveSystemCoordinatorSessionId(): Promise<string | nu
   return readySystemCodexSession(launch)?.sessionId ?? null;
 }
 
-async function captureVerifiedSystemCodexPane(launch: SystemCodexPane, { allowPin = false, lines = 50 }: {
+async function captureVerifiedSystemCodexPane(launch: SystemCodexPane, { allowPin = false, lines = 50, run = runBoundCoordinatorTmux }: {
   allowPin?: boolean;
   lines?: number | "beginning";
+  run?: typeof runBoundCoordinatorTmux;
 } = {}) {
   try {
     const marker = `ib-pane:#{${CODEX_PANE_SUBMITTED}}:#{pane_in_mode}:#{pane_input_off}`;
-    const result = await runBoundCoordinatorTmux(launch, [
+    const result = await run(launch, [
       "if-shell", "-F", "-t", launch.paneId, codexPaneCondition(launch),
       `display-message -p -t ${launch.paneId} ${shellQuote(marker)} ; ${displayCaptureArgs(launch.paneId, lines).join(" ")}`,
     ]);
     const header = /^ib-pane:([a-f0-9]*):([01]):([01])\n/.exec(result.text);
     if (!header) return null;
-    const verified = result.code === 0 ? await verifySystemCodexPane(launch, allowPin) : null;
+    const verified = result.code === 0 ? await verifySystemCodexPane(launch, allowPin, run) : null;
     if (!verified || readSystemCodexLaunch()?.launchId !== launch.launchId) return null;
     return { output: result.text.slice(header[0].length), launch: verified, submitted: header[1], acceptsInput: header[2] === "0" && header[3] === "0" };
   } catch {
@@ -1281,12 +1286,12 @@ async function captureVerifiedSystemCodexPane(launch: SystemCodexPane, { allowPi
 }
 
 /** Read the authenticated launch pane, including while Codex is busy. */
-export async function captureSystemCodexCoordinator(lines: number | "beginning" = 50): Promise<{
+export async function captureSystemCodexCoordinator(lines: number | "beginning" = 50, run = runBoundCoordinatorTmux): Promise<{
   output: string; cli: "codex" | "lmstudio"; launchId: string; commandTarget: string;
 } | null> {
   const launch = readSystemCodexLaunch();
   if (!launch || !readySystemCodexSession(launch)) return null;
-  const pane = await captureVerifiedSystemCodexPane(launch, { lines });
+  const pane = await captureVerifiedSystemCodexPane(launch, { lines, run });
   const session = readySystemCodexSession(launch);
   return pane && session ? {
     output: pane.output, cli: launch.model.startsWith("lmstudio:") ? "lmstudio" : "codex", launchId: launch.launchId,
@@ -1408,9 +1413,25 @@ export async function sendBoundSystemClaudeInput(target: string, text: string): 
   }
 }
 
-export async function captureSystemCoordinatorDisplay(session: string, lines: number | "beginning"): Promise<string | null> {
+export async function captureSystemCoordinatorDisplay(
+  session: string, lines: number | "beginning", onFailure?: (detail: string) => void,
+): Promise<string | null> {
+  // The local dashboard can treat a failed capture as unavailable. The peer
+  // protocol needs to distinguish an operational failure from a missing pane.
+  const read = async (command: ReturnType<typeof runCoordinatorCommand>) => {
+    const result = await command.catch(err => {
+      onFailure?.(err instanceof Error ? err.message : String(err));
+      throw err;
+    });
+    const detail = result.error.trim();
+    if (result.code !== 0 && !/^(?:can't find (?:session|pane|window):|no sessions$|no server running on |error connecting to .+ \(No such file or directory\)$)/i.test(detail)) {
+      onFailure?.(detail || `tmux exited ${result.code}`);
+    }
+    return result;
+  };
+  const run: typeof runBoundCoordinatorTmux = (binding, args) => read(runBoundCoordinatorTmux(binding, args));
   const home = itsybitsyHome();
-  if (hasSystemCodexLaunchRecord(home)) return (await captureSystemCodexCoordinator(lines))?.output ?? null;
+  if (hasSystemCodexLaunchRecord(home)) return (await captureSystemCodexCoordinator(lines, run))?.output ?? null;
   const path = coordinatorTmuxPath(home);
   const binding = readCoordinatorRecord(path);
   let output: string | null;
@@ -1420,9 +1441,14 @@ export async function captureSystemCoordinatorDisplay(session: string, lines: nu
         Number.isSafeInteger(binding.panePid) && binding.panePid > 1))) {
     output = await captureBoundClaudePane({
       executable: binding.executable, socket: binding.socket, paneId: binding.paneId, panePid: binding.panePid,
-    }, lines, true);
+    }, lines, true, run);
+  } else if (!existsSync(path)) {
+    const result = await read(runCoordinatorCommand(
+      ["tmux", ...displayCaptureArgs(tmuxSessionTarget(session), lines)], 5_000,
+    )).catch(() => null);
+    output = result?.code === 0 ? result.text : null;
   } else {
-    output = existsSync(path) ? null : await captureDisplayPane(session, lines);
+    output = null;
   }
   return hasSystemCodexLaunchRecord(home) ? null : output;
 }
@@ -1614,7 +1640,7 @@ export async function localCoordinatorLaunchPanePid(
 function startCoordinatorPaneRegistration(paneId: string | null, generation: number, provider: CoordinatorTmux | null): void {
   paneRegistration = recordCoordinatorPane(paneId, generation, provider).then(
     () => null,
-    err => `Remote coordinator capture disabled: ${err instanceof Error ? err.message : String(err)}`,
+    err => `Coordinator pane registration failed: ${err instanceof Error ? err.message : String(err)}`,
   ).then(warning => {
     // A newer launch owns the dashboard warning if two restarts overlapped.
     if (generation !== launchGeneration) return;
@@ -2229,7 +2255,7 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
     startCoordinatorPaneRegistration(paneId, generation, provider && { ...provider, model: `claude:${model}` });
     logToWatchLog(`[coordinator] ready mode=${lastSpawnMode} after ${readyMs}ms`);
   } else {
-    coordinatorPaneWarning = "remote capture disabled: coordinator did not become ready";
+    coordinatorPaneWarning = "Coordinator pane registration skipped: coordinator did not become ready";
     logToWatchLog(`[coordinator] readiness timed out mode=fresh after ${readyMs}ms — ${coordinatorPaneWarning}`);
     return null;
   }

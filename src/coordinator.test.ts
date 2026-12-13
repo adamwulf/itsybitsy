@@ -806,7 +806,7 @@ describe("ensureSystemCoordinator", () => {
     expect(getLastCoordinatorSpawnMode()).toBe("fresh");
     await waitForCoordinatorPaneRegistration();
     const warning = takeCoordinatorPaneWarning();
-    expect(warning).toContain("Remote coordinator capture disabled");
+    expect(warning).toContain("Coordinator pane registration failed");
     expect(await readFile(join(tmpDir, "watch.log"), "utf8")).toContain(warning!);
     expect(takeCoordinatorPaneWarning()).toBeNull();
     expect(await ensureSystemCoordinator()).toBe("ib-coordinator");
@@ -1954,7 +1954,7 @@ describe("ensureSystemCoordinator", () => {
     }));
 
     expect(await ensureSystemCoordinator()).toBe("ib-coordinator");
-    const warning = "remote capture disabled: coordinator did not become ready";
+    const warning = "Coordinator pane registration skipped: coordinator did not become ready";
     expect(takeCoordinatorPaneWarning()).toBe(warning);
     const log = await readFile(join(tmpDir, "watch.log"), "utf8");
     expect(log).toContain("readiness timed out mode=fresh");

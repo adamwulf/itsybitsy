@@ -2,7 +2,7 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import {
   TmuxPoller,
   captureTmuxOutput,
-  captureMarkedCoordinatorPane,
+  runCoordinatorCommand,
   prepareCoordinatorEscape,
   captureTmuxOutputResult,
   captureTmuxWithPaneState,
@@ -1435,7 +1435,7 @@ describe("TmuxPoller tab handling at the boundary", () => {
   });
 });
 
-test.skipIf(!Bun.which("tmux"))("coordinator capture checks the recorded identity against the live foreground in private tmux", async () => {
+test.skipIf(!Bun.which("tmux"))("coordinator Escape checks the recorded identity against the live foreground in private tmux", async () => {
   const dir = await mkdtemp(join(tmpdir(), "ib-pane-"));
   const session = "ib-coordinator";
   spawnCtx.set((cmd, opts) => {
@@ -1447,7 +1447,7 @@ test.skipIf(!Bun.which("tmux"))("coordinator capture checks the recorded identit
     if (result.exitCode !== 0) throw new Error(result.stderr);
     return result.stdout;
   };
-  const capture = () => captureMarkedCoordinatorPane(session, "Desk");
+  const prepareEscape = () => prepareCoordinatorEscape(session, "Desk");
   const refused = "Unverified coordinator pane; restart the system coordinator on Desk";
   try {
     const pane = await tmux("new-session", "-dP", "-F", "#{pane_id}", "-s", session, "bash --noprofile --norc");
@@ -1456,10 +1456,9 @@ test.skipIf(!Bun.which("tmux"))("coordinator capture checks the recorded identit
     await waitFor(async () => await foreground() === "od");
     await tmux("split-window", "-t", pane, "bash --noprofile --norc"); // another shell is active
     await tmux("set-option", "-t", pane, "@ib-system-coordinator-pane-id", pane);
-    await expect(capture()).rejects.toThrow(refused); // missing command
+    await expect(prepareEscape().then(send => send())).rejects.toThrow(refused); // missing command
     await tmux("set-option", "-t", pane, "@ib-system-coordinator-command", await foreground());
-    expect(await capture()).toContain("coordinator-output");
-    const sendEscape = await prepareCoordinatorEscape(session, "Desk");
+    const sendEscape = await prepareEscape();
     await tmux("copy-mode", "-t", pane);
     await expect(sendEscape()).rejects.toThrow("Exit tmux mode on the coordinator pane and retry");
     expect(await tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}")).toBe("1");
@@ -1469,17 +1468,16 @@ test.skipIf(!Bun.which("tmux"))("coordinator capture checks the recorded identit
     expect(await tmux("capture-pane", "-p", "-t", pane)).toMatch(/^\s*1b\s*$/m);
     await expect(sendEscape()).rejects.toThrow(refused);
     await tmux("set-option", "-u", "-t", pane, "@ib-system-coordinator-pane-id");
-    await expect(capture()).rejects.toThrow(refused); // missing id
+    await expect(prepareEscape()).rejects.toThrow(refused); // missing id
     await tmux("set-option", "-t", pane, "@ib-system-coordinator-pane-id", pane);
-    await expect(capture()).rejects.toThrow(refused); // original shell still alive
     await tmux("respawn-pane", "-k", "-t", pane, "bash --noprofile --norc");
     expect(await tmux("display-message", "-p", "-t", pane, "#{pane_id}")).toBe(pane);
-    await expect(capture()).rejects.toThrow(refused);
+    await expect(sendEscape()).rejects.toThrow(refused);
     await tmux("set-option", "-p", "-t", pane, "remain-on-exit", "on");
     await tmux("send-keys", "-t", pane, "exit", "Enter");
     await waitFor(async () => await tmux("display-message", "-p", "-t", pane, "#{pane_dead}") === "1");
     await tmux("set-option", "-t", pane, "@ib-system-coordinator-command", await foreground());
-    await expect(capture()).rejects.toThrow(refused); // even with matching metadata
+    await expect(sendEscape()).rejects.toThrow(refused); // even with matching metadata
   } finally {
     await spawnCtx.run(["tmux", "kill-server"]);
     spawnCtx.reset();
@@ -1487,48 +1485,44 @@ test.skipIf(!Bun.which("tmux"))("coordinator capture checks the recorded identit
   }
 });
 
-test("capture distinguishes operational errors, missing sessions and stale launch records", async () => {
+test("coordinator Escape distinguishes operational errors, missing sessions and stale launch records", async () => {
   const logs: string[] = [];
-  const capture = () => captureMarkedCoordinatorPane("ib-coordinator", "Desk", { log: line => logs.push(line) });
+  const prepareEscape = () => prepareCoordinatorEscape("ib-coordinator", "Desk", line => logs.push(line));
   try {
     for (const stage of ["show-options", "if-shell"]) {
       spawnCtx.set(cmd => cmd[1] === stage
         ? { stdout: emptyStream(), stderr: streamOf("socket /private/path: Permission denied"), exited: Promise.resolve(1) }
         : { stdout: streamOf("%4"), stderr: emptyStream(), exited: Promise.resolve(0) });
-      await expect(capture()).rejects.toThrow(/^Coordinator capture failed$/);
+      await expect(prepareEscape().then(send => send())).rejects.toThrow(/^Coordinator Escape failed$/);
       expect(logs.pop()).toContain("socket /private/path: Permission denied");
     }
     mockSpawn("", 1, 0, "can't find session: ib-coordinator");
-    expect(await capture()).toBeNull();
+    await expect(prepareEscape()).rejects.toThrow("No active coordinator session");
     spawnCtx.set(cmd => cmd[1] === "show-options"
       ? { stdout: streamOf("%4"), stderr: emptyStream(), exited: Promise.resolve(0) }
       : { stdout: emptyStream(), stderr: streamOf("can't find pane: %4"), exited: Promise.resolve(1) });
-    await expect(capture()).rejects.toThrow("restart the system coordinator on Desk");
+    await expect(prepareEscape().then(send => send())).rejects.toThrow("restart the system coordinator on Desk");
     expect(logs).toEqual([]);
   } finally {
     spawnCtx.reset();
   }
 });
 
-test("stalled coordinator capture is killed and reaped before returning a bounded error", async () => {
+test("stalled display capture is killed and reaped before returning a bounded error", async () => {
   const exit = Promise.withResolvers<number>();
   const kills: (number | string | undefined)[] = [];
   const cancelled: string[] = [];
   const stdout = new ReadableStream<Uint8Array>({ cancel() { cancelled.push("stdout"); } });
   const stderr = new ReadableStream<Uint8Array>({ cancel() { cancelled.push("stderr"); } });
-  spawnCtx.set(cmd => cmd[1] === "show-options"
-    ? { stdout: streamOf("%4\n"), stderr: emptyStream(), exited: Promise.resolve(0) }
-    : { stdout, stderr, exited: exit.promise, kill: signal => { kills.push(signal); } });
+  spawnCtx.set(() => ({ stdout, stderr, exited: exit.promise, kill: signal => { kills.push(signal); } }));
   try {
     let settled = false;
-    const logs: string[] = [];
-    const read = captureMarkedCoordinatorPane("ib-coordinator", "Desk", { timeoutMs: 5, log: line => logs.push(line) }).catch(err => { settled = true; return err.message; });
+    const read = runCoordinatorCommand(["tmux", "capture-pane"], 5).catch(err => { settled = true; return err.message; });
     await waitFor(() => kills.length > 0);
     expect(kills).toEqual(["SIGKILL"]);
     expect(settled).toBe(false);
     exit.resolve(137);
-    expect(await read).toBe("Coordinator capture failed");
-    expect(logs[0]).toContain("Coordinator capture timed out");
+    expect(await read).toBe("Coordinator capture timed out");
     expect(cancelled.sort()).toEqual(["stderr", "stdout"]);
     expect(stdout.locked).toBe(false);
     expect(stderr.locked).toBe(false);

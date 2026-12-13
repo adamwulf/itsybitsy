@@ -261,6 +261,7 @@ describe("watchdog Git inspection", () => {
     await expectScratchRemoved();
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("exceeds 4096 input tree entries per replay");
+    expect(treeEntries).toEqual([]);
     expect(startedMerge).toBe(false);
   }, 25_000);
 

@@ -2,6 +2,7 @@ import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout } from
 import { join } from "path";
 import { mkdtemp, rm, readdir } from "fs/promises";
 import { tmpdir } from "os";
+import { requestWatchBounceCtx } from "../coordinator";
 import {
   TelegramDispatcher,
   TELEGRAM_SENTINEL,
@@ -1117,6 +1118,7 @@ describe("TelegramDispatcher", () => {
     logCtx.reset();
     ensureCoordinatorCtx.reset();
     restartCoordinatorCtx.reset();
+    requestWatchBounceCtx.reset();
     claudeUsageCtx.reset();
     resetAccessStateDir();
     resetLastMsgStateDir();
@@ -2281,6 +2283,64 @@ describe("TelegramDispatcher", () => {
 
     expect(logs).toContain("Telegram dispatcher: replyOnTelegram failed: Bad Gateway");
     expect(logs.some((l) => l.includes("status=502"))).toBe(false);
+  });
+
+  test("Telegram /bounce requires an allowed sender and acknowledges the requesting chat", async () => {
+    mock.enqueueResponse({ ok: true, result: [] });
+    mock.enqueueResponse({
+      ok: true,
+      result: [
+        update(1, { chat: { id: 300 }, from: { id: 8 }, text: "/bounce" }),
+        update(2, { chat: { id: 200 }, from: { id: 7 }, text: " /bounce " }),
+      ],
+    });
+    mock.enqueueResponse({ ok: true, result: { message_id: 99, chat: { id: 200 } } });
+    let requested = 0;
+    requestWatchBounceCtx.set(async () => {
+      requested++;
+      return { ok: true, exitCode: 0, stdout: "", stderr: "" };
+    });
+
+    const d = makeDispatcher({ allowedUserIds: ["7"], getCoordinatorCommandContext: async () => null });
+    await d.start();
+    try {
+      await waitFor(() => mock.allUrls().some(u => u.includes("/sendMessage")), 1_000);
+    } finally {
+      await d.stop();
+    }
+
+    const reply = mock.allUrls().findIndex(u => u.includes("/sendMessage"));
+    expect(JSON.parse(mock.allInits()[reply]?.body as string)).toMatchObject({
+      chat_id: "200", text: "ib watch bounce started.",
+    });
+    expect(requested).toBe(1);
+    expect(send.calls).toHaveLength(0);
+  });
+
+  test("Telegram /bounce reports when the watcher cannot restart", async () => {
+    mock.enqueueResponse({ ok: true, result: [] });
+    mock.enqueueResponse({
+      ok: true,
+      result: [update(1, { chat: { id: 100 }, from: { id: 7 }, text: "/bounce" })],
+    });
+    mock.enqueueResponse({ ok: true, result: { message_id: 99, chat: { id: 100 } } });
+    requestWatchBounceCtx.set(async () => ({
+      ok: false, exitCode: 1, stdout: "", stderr: "ib watch was not started by bounce.sh.",
+    }));
+
+    const d = makeDispatcher();
+    await d.start();
+    try {
+      await waitFor(() => mock.allUrls().some(u => u.includes("/sendMessage")), 1_000);
+    } finally {
+      await d.stop();
+    }
+
+    const reply = mock.allUrls().findIndex(u => u.includes("/sendMessage"));
+    expect(JSON.parse(mock.allInits()[reply]?.body as string)).toMatchObject({
+      chat_id: "100", text: "Bounce failed: ib watch was not started by bounce.sh.",
+    });
+    expect(send.calls).toHaveLength(0);
   });
 
   test("inbound '/restart' → triggers restartCoordinatorCtx and acks on Telegram, no coordinator send", async () => {

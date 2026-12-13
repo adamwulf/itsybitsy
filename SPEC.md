@@ -1919,6 +1919,10 @@ The `@system` SessionStart hook (§12.1.5) reads and deletes the marker on a `st
 
 `ensureSystemCoordinator` checks for the bounce marker before launching Claude because the launched session's hook deletes it. When the marker is present and the call starts a fresh or resumed session, it waits for launch readiness and then sends `ib watch has restarted after a bounce` through `sendToSystemCoordinator`, the path `ib send @system` uses, with the watchdog sentinel as sender (`[sent by watchdog]: …`). The hook deletes the marker on that first session start, so the message is sent once per bounce. A failed send is logged to `watch.log`.
 
+The dashboard's send-message dialogs and system coordinator input box intercept a trimmed, exact `/bounce` as a command for this machine's `ib watch`. Telegram accepts the same plain-text command from an allowed sender, including when the coordinator is offline. Both use the checks above and report a refusal to the requester.
+
+When Telegram is configured, the watcher queues `ib watch bounce started.` through the `ib tgsend` outbox when it accepts the signal, regardless of where the bounce was requested. For Telegram commands, this is the acknowledgment in the configured outbound chat. A request from a different allowed chat also gets an acknowledgment there. The quitting watcher leaves a separate completion marker for its `bounce.sh` process. After that same script's replacement watcher starts its dashboard and finishes its first agent scan, the replacement queues `ib watch bounce completed.` and clears the marker.
+
 `ib help` lists `bounce` only when run from the system coordinator's cwd, and §12.1.3 denies it to every other agent. A human at the CLI can still run it.
 
 #### 12.1.3 Permissions

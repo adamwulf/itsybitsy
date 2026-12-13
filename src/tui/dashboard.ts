@@ -46,6 +46,7 @@ import { AgentWatcher } from "../watcher";
 import { TmuxPoller, hasAttachedClient, resizeTmuxWindow, expandTabs } from "../tmux-poller";
 import { metadataCliOrClaude } from "../agent-cli";
 import {
+  BOUNCE_COMMAND,
   BOUNCE_QUIT_DELAY_MS,
   BOUNCE_SIGNAL,
   IB_COORDINATOR_SESSION,
@@ -130,6 +131,7 @@ import type { StagedTeamSendOptions, TeamSendResult } from "./message-send";
 import { choosePaths, peerAttachmentPrompt, promptAndStageAttachmentsIfNeeded } from "./attachment-prompt";
 import { getResolvableWarnings } from "../health-check";
 import { logToWatchLog, logWarning, setWatchRunning } from "../watch-log";
+import { notifyBounceCompleted, notifyBounceStarted, recordBounceShutdown } from "./watch-bounce";
 import { sandboxCollectorHealth, type CollectorHealth } from "../sandbox-collector-light";
 import { SANDBOX_DENIAL_COLLECTOR_ENABLED } from "../sandbox-log-launch";
 import {
@@ -1311,6 +1313,10 @@ export class DashboardComponent implements Component {
     this.coordinatorInputField.onSubmit = (text: string) => {
       const trimmed = text.trim();
       if (!trimmed) return;
+      if (trimmed === BOUNCE_COMMAND) {
+        void agentActions.handleWatchBounce(this);
+        return;
+      }
       // /restart and /respawn tear down and rebuild the system coordinator with
       // a FRESH session (cleared marker) rather than being typed into Claude's
       // prompt — parity with the Telegram dispatch. Intercept before the
@@ -5266,6 +5272,8 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   // coordinators running instead of pausing them. The flag keeps a signal
   // that arrives during shutdown from starting a second one.
   let quitting = false;
+  let bounceStarted: Promise<void> | null = null;
+  const watchParentPid = process.ppid;
   /** Scheduled tasks (SPEC §21.2): started at the end of this function, once the watcher and peer service are up. */
   let scheduler: Scheduler | null = null;
   /** The startup + hourly orphan scan (SPEC §8.3): started at the end of this function. */
@@ -5273,6 +5281,9 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   const quitDashboard = (pauseRepoCoordinators: boolean): void => {
     if (quitting) return;
     quitting = true;
+    const finishBounce = !pauseRepoCoordinators && tgToken && bounceStarted
+      ? bounceStarted.then(() => recordBounceShutdown(watchParentPid))
+      : Promise.resolve();
     // The [exit] line process.exit(0) writes below says this was a quit.
     crashHandlers.noteQuit(pauseRepoCoordinators ? "Ctrl+C" : "ib bounce");
     // Warnings stay on watch.log through the whole shutdown: stderr is this
@@ -5360,6 +5371,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
     const stopPeers = dashboard.shutdownPeerTransfers(peerService);
     // Flush layout save to disk before exiting, then release coordinator
     Promise.all([
+      finishBounce,
       flushPendingSave().catch(() => { /* ignore write errors on exit */ }),
       stopTelegram.catch(() => { /* ignore — already raced */ }),
       stopOutbox.catch(() => { /* ignore — already raced */ }),
@@ -5385,6 +5397,8 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   // lets it return and Claude Code record the result before quitting kills
   // that session.
   process.on(BOUNCE_SIGNAL, () => {
+    if (quitting || bounceStarted) return;
+    bounceStarted = tgToken ? notifyBounceStarted() : Promise.resolve();
     logToWatchLog(`[bounce] quitting ib watch in ${BOUNCE_QUIT_DELAY_MS}ms`);
     setTimeout(() => quitDashboard(false), BOUNCE_QUIT_DELAY_MS);
   });
@@ -5458,6 +5472,7 @@ async function startDashboard(crashHandlers: WatchCrashHandlers, bootStart: numb
   logToWatchLog(`[startup] dashboard.startPolling() called, starting watcher (+${Date.now() - bootStart}ms)`);
   await watcher.start();
   logToWatchLog(`[startup] watcher.start() resolved (+${Date.now() - bootStart}ms)`);
+  if (!quitting && !bounceStarted) void notifyBounceCompleted(watchParentPid);
   // Peering at boot, in the background like Telegram, once the first agent
   // tree has been drawn: a paired install binds the endpoint (taking the
   // endpoint lock first) and starts polling its peers. Starting it here keeps

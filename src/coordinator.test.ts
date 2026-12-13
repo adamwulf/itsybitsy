@@ -3422,6 +3422,16 @@ describe("bounceWatch", () => {
     expect(await Bun.file(markerPath()).exists()).toBe(false);
   });
 
+  test("a watcher-originated request cannot bounce a different watcher", async () => {
+    stubPs({ 111: { command: "./ib watch", ppid: 100 }, 100: BOUNCE_SH });
+
+    const result = await bounceWatch(222);
+
+    expect(result.ok).toBe(false);
+    expect(signalled).toEqual([]);
+    expect(await Bun.file(markerPath()).exists()).toBe(false);
+  });
+
   test("removes the marker when ib watch could not be signalled", async () => {
     stubPs({ 111: { command: "ib watch", ppid: 100 }, 100: BOUNCE_SH });
     const { killPidCtx } = await import("./agents");

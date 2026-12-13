@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { appendFile, mkdir, rename, rm, stat, unlink, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -8,6 +8,9 @@ import { parseUsageScanArgs } from "./usage-command";
 import { initialState, parseLine } from "./usage/parsers";
 import { emptyDiagnostics } from "./usage/types";
 import type { UsageReport } from "./usage/report";
+
+// A single test can run several isolated scans, each in its own CLI process.
+setDefaultTimeout(60_000);
 
 const agentCreated = "2026-11-01T05:30:00Z";
 const eventTime = "2026-11-02T01:00:00Z";

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { appendFile, mkdir, unlink } from "node:fs/promises";
@@ -7,6 +7,9 @@ import { Readable } from "node:stream";
 import { constants, createZstdCompress } from "node:zlib";
 import { createCliFixture, type CliFixture } from "../test-cli-runner";
 import type { UsageReport } from "./report";
+
+// A single test can run several isolated scans, each in its own CLI process.
+setDefaultTimeout(60_000);
 
 const session = "4d6698e9-4c4a-4c24-9b48-92ad2aa58fb1";
 const otherSession = "493362e7-3752-4474-9435-4b3cc9d238ea";

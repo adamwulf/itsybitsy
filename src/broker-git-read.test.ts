@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { chmod, link, mkdir, open, readdir, rm, truncate } from "node:fs/promises";
 import * as fs from "node:fs/promises";
 import { join } from "node:path";
@@ -27,6 +28,13 @@ describe("watchdog Git inspection", () => {
     resetUserHome();
     await cli.cleanup();
   });
+
+  async function expectScratchRemoved() {
+    const scratch = join(sealDir(), "git-inspection");
+    const deadline = performance.now() + 2_000;
+    while (existsSync(scratch) && performance.now() < deadline) await Bun.sleep(20);
+    expect(existsSync(scratch)).toBe(false);
+  }
 
   async function makeCheckout(linkedParent = false) {
     const own = await cli.addRepo("own");
@@ -235,10 +243,13 @@ describe("watchdog Git inspection", () => {
     git(repo, "add", "file.txt");
     git(repo, "commit", "-m", "diverge");
     const { agents } = await readBrokerTargetAgents([{ path: repo, name: "other" }]);
+    const treeEntries = [2048, 2048, 1];
     let startedMerge = false;
     diffStatusSpawnCtx.set((cmd, options) => {
       if (cmd.includes("ls-tree")) {
-        return { stdout: new Response("entry\0".repeat(4097)).body, stderr: null, exited: Promise.resolve(0) };
+        const entries = treeEntries.shift();
+        if (entries === undefined) throw new Error("Unexpected extra merge preflight tree");
+        return { stdout: new Response("entry\0".repeat(entries)).body, stderr: null, exited: Promise.resolve(0) };
       }
       if (cmd.includes("merge-tree")) startedMerge = true;
       return (Bun.spawn as SpawnFn)(cmd, options);
@@ -246,10 +257,12 @@ describe("watchdog Git inspection", () => {
     // This limit is enforced in the watchdog. Exercise that inspection directly
     // so the test runner never has a CLI driver or watchdog loop to interrupt.
     const result = await brokerGitInspection(agents[0]!, { op: "merge-check" });
+    // The broker can return a deadline response while scratch cleanup is pending.
+    await expectScratchRemoved();
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("exceeds 4096 input tree entries per replay");
     expect(startedMerge).toBe(false);
-  }, 20_000);
+  }, 25_000);
 
   test("diff without a target still runs in the current checkout", async () => {
     const { repo } = await makeCheckout();
@@ -338,7 +351,7 @@ describe("watchdog Git inspection", () => {
       releaseClone.resolve();
       copy.mockRestore();
     }
-    for (let attempt = 0; attempt < 100 && (await readdir(sealDir())).includes("git-inspection"); attempt++) await Bun.sleep(20);
+    await expectScratchRemoved();
     expect(await readdir(sealDir())).toEqual(["git-inspection.lock"]);
   });
 });

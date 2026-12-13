@@ -66,15 +66,13 @@ export function expandTabs(s: string): string {
 }
 
 /** Capture logical lines with link targets for a dashboard pane. */
-export async function captureDisplayPane(
-  session: string, lines: number | "beginning" = 200, timeoutMs = lines === "beginning" ? 5_000 : undefined,
-): Promise<string | null> {
-  const cmd = ["tmux", ...displayCaptureArgs(tmuxSessionTarget(session), lines)];
-  if (timeoutMs !== undefined) {
-    const result = await runCoordinatorCommand(cmd, timeoutMs, spawnCtx.runner, "Pane capture timed out");
+export async function captureDisplayPane(session: string, lines: number | "beginning" = 200): Promise<string | null> {
+  const target = tmuxSessionTarget(session);
+  if (lines === "beginning") {
+    const result = await runCoordinatorCommand(["tmux", ...displayCaptureArgs(target, lines)], 5_000, spawnCtx.runner, "Agent capture timed out");
     return result.code === 0 ? result.text : null;
   }
-  const proc = spawnCtx.runner(cmd, { stdout: "pipe", stderr: "pipe" });
+  const proc = spawnCtx.runner(["tmux", ...displayCaptureArgs(target, lines)], { stdout: "pipe", stderr: "pipe" });
   const [text, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited, new Response(proc.stderr).text()]);
   return code === 0 ? text : null;
 }

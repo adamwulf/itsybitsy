@@ -2,7 +2,7 @@ import { test, expect, describe, beforeEach, afterEach } from "bun:test";
 import {
   TmuxPoller,
   captureTmuxOutput,
-  captureDisplayPane,
+  runCoordinatorCommand,
   prepareCoordinatorEscape,
   captureTmuxOutputResult,
   captureTmuxWithPaneState,
@@ -1517,12 +1517,12 @@ test("stalled display capture is killed and reaped before returning a bounded er
   spawnCtx.set(() => ({ stdout, stderr, exited: exit.promise, kill: signal => { kills.push(signal); } }));
   try {
     let settled = false;
-    const read = captureDisplayPane("ib-coordinator", 200, 5).catch(err => { settled = true; return err.message; });
+    const read = runCoordinatorCommand(["tmux", "capture-pane"], 5).catch(err => { settled = true; return err.message; });
     await waitFor(() => kills.length > 0);
     expect(kills).toEqual(["SIGKILL"]);
     expect(settled).toBe(false);
     exit.resolve(137);
-    expect(await read).toBe("Pane capture timed out");
+    expect(await read).toBe("Coordinator capture timed out");
     expect(cancelled.sort()).toEqual(["stderr", "stdout"]);
     expect(stdout.locked).toBe(false);
     expect(stderr.locked).toBe(false);

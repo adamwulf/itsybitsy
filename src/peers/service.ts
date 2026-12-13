@@ -256,7 +256,12 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
     readAgentTypePublishSnapshot,
     replaceAgentTypePublishSnapshot,
     captureCoordinator: async lines => {
-      const text = await captureSystemCoordinatorDisplay(IB_COORDINATOR_SESSION, lines);
+      let failure: string | undefined;
+      const text = await captureSystemCoordinatorDisplay(IB_COORDINATOR_SESSION, lines, detail => { failure = detail; });
+      if (failure !== undefined) {
+        log(`[coordinator] Peer pane capture failed: ${failure}`);
+        throw new Error("Coordinator capture failed");
+      }
       return text === null ? null : { text, state: classifyCoordinatorState(stripAnsi(text)) };
     },
     remoteLifecycle: {

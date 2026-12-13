@@ -2690,6 +2690,9 @@ test("the peer coordinator view uses the bound socket and distinguishes capture 
   try {
     coordinatorSpawnCtx.set(cmd => {
       expect(cmd.slice(0, 8)).toEqual([binding.executable, "-S", binding.socket, "-u", "if-shell", "-F", "-t", binding.paneId]);
+      expect(cmd[8]).toContain("@ib-system-coordinator-pane-id");
+      expect(cmd[8]).toContain("@ib-system-coordinator-command");
+      expect(cmd[9]).toBe("capture-pane -t %4 -p -e -J -S -200 -E -");
       return { stdout: new Response(text).body!, stderr: null, exited: Promise.resolve(0) };
     });
     expect(await deps.captureCoordinator!(200)).toEqual({ state: "running", text });

@@ -1137,9 +1137,21 @@ function codexPaneCondition(launch: SystemCodexPane, checks: string[] = []): str
   return originalCoordinatorPaneCondition(launch, [`#{==:#{${CODEX_PANE_LAUNCH}},${launch.launchId}}`, ...checks]);
 }
 
+function codexBootstrapName(launchId: string): string {
+  return `ib-codex-start-${Bun.SHA256.hash(launchId, "hex")}`;
+}
+
 function codexStartupPaneCondition(binding: CoordinatorTmux | SystemCodexPane): string {
-  const checks = "launchId" in binding ? [`#{==:#{${CODEX_PANE_LAUNCH}},${binding.launchId}}`] : [];
-  return originalCoordinatorPaneCondition(binding, checks, true);
+  if (!("launchId" in binding)) return originalCoordinatorPaneCondition(binding, [], true);
+  // tmux 3.8 drops pane_pid when it closes the PTY. A retained dead
+  // pane must still have both the launch tag and our bootstrap command.
+  const pidMatches = `#{==:#{pane_pid},${binding.panePid}}`;
+  const deadWithoutPid = "#{&&:#{==:#{pane_dead},1},#{==:#{pane_pid},}}";
+  const bootstrapMatches = `#{m:* ${codexBootstrapName(binding.launchId)},#{pane_start_command}}`;
+  return originalCoordinatorPaneCondition({ ...binding, panePid: undefined }, [
+    `#{==:#{${CODEX_PANE_LAUNCH}},${binding.launchId}}`,
+    `#{||:${pidMatches},#{&&:${deadWithoutPid},${bootstrapMatches}}}`,
+  ], true);
 }
 
 async function captureBoundClaudePane(
@@ -1829,12 +1841,12 @@ async function launchSystemCodex(
   selection: Extract<PreparedSystemLaunch, { cli: "codex" | "lmstudio" }>,
   generation: number,
   provider: CoordinatorTmux | null,
+  launchId: string,
   retryAfterResumeFailure: boolean,
   creationError?: string,
 ): Promise<ReadyCoordinatorLaunch | null> {
   const saved = readSystemCodexSession();
   const resumeId = !retryAfterResumeFailure && saved?.hookReady && saved.model === selection.model ? saved.sessionId : undefined;
-  const launchId = crypto.randomUUID();
   let launch: SystemCodexPane | undefined;
   let scriptPath: string | undefined;
   try {
@@ -2109,8 +2121,9 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
   if (beforeLaunch !== launchGeneration) return null;
   const executable = Bun.which("tmux", { PATH: process.env.PATH });
   // Codex waits for the private launcher path before running any shell startup
-  // files. That lets us arm retention on the exact pane returned here.
-  const command = selection.cli === "claude" ? ["bash"] : CODEX_STARTUP_SHELL;
+  // files. The shell's $0 identifies our bootstrap even after the pane exits.
+  const launchId = crypto.randomUUID();
+  const command = selection.cli === "claude" ? ["bash"] : [...CODEX_STARTUP_SHELL, codexBootstrapName(launchId)];
   const paneFields = "#{pane_id}\t#{socket_path}\t#{pane_pid}";
   const marker = "ib-startup-created\t";
   const { exitCode, stdout: created, stderr } = await coordinatorSpawnCtx.run([
@@ -2140,7 +2153,7 @@ async function ensureSystemCoordinatorImpl(retryAfterResumeFailure: boolean, pre
     // pane. Preserve that failure instead of adopting our waiting bootstrap.
     const creationError = exitCode !== 0
       ? `tmux failed after creating the Codex pane: ${stderr.trim() || `exit ${exitCode}`}` : undefined;
-    return await launchSystemCodex(selection, generation, provider, retryAfterResumeFailure, creationError);
+    return await launchSystemCodex(selection, generation, provider, launchId, retryAfterResumeFailure, creationError);
   }
   rmSync(coordinatorTmuxPath(), { force: true });
   await coordinatorSpawnCtx.run(["tmux", "set-option", "-w", "-t", tmuxSessionTarget(IB_COORDINATOR_SESSION), "history-limit", "50000"]);

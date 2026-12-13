@@ -251,11 +251,16 @@ async function scanSession(
     const identity = `${info.dev}:${info.ino}`;
     const parserVersion = sessionParserVersion(harness);
     const sameParser = !options.rescan && row.parser_version === parserVersion && row.status !== "unreadable";
-    if (sameParser && version === row.fingerprint) {
+    const differentRootOrigin = rootOrigin && rootOrigin.external !== !!row.external;
+    // A touch can change the filesystem fingerprint after a root switch.
+    // Keep the checkpoint's origin when its digest still covers the file.
+    const sameObservedBytes = differentRootOrigin && version !== row.fingerprint && row.checkpoint !== null &&
+      row.offset === info.size && row.checkpoint === (await hashPrefix(file, row.offset)).digest("hex");
+    if (sameParser && (version === row.fingerprint || sameObservedBytes)) {
       skipped(index, row, files, warnings);
       return;
     }
-    const originChanged = rootOrigin && rootOrigin.external !== !!row.external && version !== row.fingerprint;
+    const originChanged = differentRootOrigin && version !== row.fingerprint && !sameObservedBytes;
     // A compressed source's fingerprint is reusable, but its decoded cursor cannot be resumed.
     const prefix = !originChanged && !archiveSessionId && !compressed && sameParser && row.parser_state && row.identity === identity && info.size > row.size
       ? await hashPrefix(file, row.offset) : null;
@@ -270,7 +275,7 @@ async function scanSession(
     try {
       if (previousState && !append) {
         index.supersede(row.id);
-        const origin = originChanged ? rootOrigin : { machine: row.machine, external: !!row.external };
+        const origin = originChanged && rootOrigin ? rootOrigin : { machine: row.machine, external: !!row.external };
         row = index.source(row.path, harness, row.scope, origin.machine, row.repo_path, origin.external, row.repo_identity);
       }
       let valid = 0;

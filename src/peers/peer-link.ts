@@ -1220,10 +1220,12 @@ async function readWatchLogReply(stream: Pick<PairStream, "read">, options: File
 const USAGE_SNAPSHOT_OP = "usage-snapshot";
 const USAGE_SNAPSHOT_UNPUBLISHED = "No published usage snapshot";
 const USAGE_SNAPSHOT_UNAVAILABLE = "Usage snapshots are unavailable";
+const closingUsageStreams = new WeakSet<PairConnection>();
 
 /** Receive one framed file body without buffering it in memory. */
 export function requestUsageSnapshot(conn: PairConnection, sink: (chunk: Uint8Array) => Promise<void>,
   setTimer = realTimer, signal?: AbortSignal, report?: WatchLogReport): Promise<void> {
+  if (closingUsageStreams.has(conn)) return Promise.reject(new Error("Previous usage snapshot stream is still closing"));
   return clientExchange(conn, encodeJson({ op: USAGE_SNAPSHOT_OP }), {
     read: async (stream, options) => {
       const prefix = await readHeaderBytes(stream, 4, options);
@@ -1249,7 +1251,17 @@ export function requestUsageSnapshot(conn: PairConnection, sink: (chunk: Uint8Ar
       if (digest !== sha256) throw new PeerProtocolError("Usage snapshot digest mismatch");
       await requireSendFin(stream, options);
     },
-  }, { setTimer, signal });
+  }, {
+    setTimer, signal,
+    onAbortedStream: stopped => {
+      // iroh serializes a receive and its stop. The peer can leave that read
+      // pending, so let the transport drain it without dropping other streams.
+      // Allow only one abandoned usage stream per connection.
+      closingUsageStreams.add(conn);
+      const release = () => { closingUsageStreams.delete(conn); };
+      void stopped.then(release, release);
+    },
+  });
 }
 
 export const NEW_AGENT_UNKNOWN = "Remote start outcome unknown. Check the peer for the agent.";
@@ -1543,6 +1555,8 @@ interface ClientOptions extends OutgoingTransfer {
    * instead of at stream open: the transfer before it has idle timeouts only.
    */
   timeoutAfterBodyReceived?: boolean;
+  /** Take ownership of a pending stream teardown after the caller cancels. */
+  onAbortedStream?: (stopped: Promise<unknown>) => void;
   /** Optional rate-limited progress prefix before the final reply or body receipt. */
   replyProgress?: { byte: number; maxCount: number; idleTimeoutMs: number };
   /**
@@ -1588,6 +1602,10 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
     }
     closeQuietly(conn, PEER_CLOSE.error, "send reset stalled");
   };
+  const settleTeardown = async (stopped: Promise<unknown>) => {
+    if (options.signal?.aborted && options.onAbortedStream) options.onAbortedStream(stopped);
+    else if (!await settledWithinGrace(stopped, { setTimer })) await closeStalled(stopped);
+  };
   let opening: Promise<PairStream> | undefined;
   let active: PairStream;
   try { active = await io(() => { options.verifyClient?.(); return opening = conn.openBi(); }); }
@@ -1595,7 +1613,7 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
     clear?.();
     if (opening) {
       const cancelled = opening.then(stream => stream.cancel());
-      if (!await settledWithinGrace(cancelled, { setTimer })) await closeStalled(cancelled);
+      await settleTeardown(cancelled);
     }
     throw err;
   }
@@ -1709,7 +1727,7 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
     if (!received || !sendDone || frameStop) {
       deadline.abort(new Error("Request writer stopped"));
       const teardown = Promise.allSettled([reply.then(() => frameStop), sendDone ? undefined : active.resetSending()]);
-      if (!await settledWithinGrace(teardown, { setTimer })) await closeStalled(teardown);
+      await settleTeardown(teardown);
     }
     if (received?.ok) return received.value;
     if (received && received.error instanceof PeerErrorReply) throw received.error;

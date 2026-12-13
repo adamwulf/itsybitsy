@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir, symlink, unlink } from "node:fs/promises";
+import { appendFile, mkdir, symlink, unlink, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createCliFixture } from "./test-cli-runner";
 import { publishedUsagePath, usageDirectory } from "./usage/snapshot";
@@ -99,9 +99,9 @@ test("moving a transcript between scan roots preserves the origin of already obs
     const newRoot = join(newHome, "projects");
     const local = join(oldRoot, "local.jsonl");
     const imported = join(newRoot, "backup.jsonl");
-    const writeEvent = (path: string, sessionId: string, output_tokens: number) => write(path, {
+    const event = (sessionId: string, output_tokens: number, id = sessionId) => ({
       type: "assistant", timestamp: "2026-11-02T01:00:00Z", sessionId,
-      message: { id: sessionId, model: "sonnet", stop_reason: "end_turn", usage: { output_tokens } },
+      message: { id, model: "sonnet", stop_reason: "end_turn", usage: { output_tokens } },
     });
     const scan = async (home: string, backup: string) => {
       const result = await fixture.run(["usage", "scan", "--json", "--session-root", `claude=${backup}`], { env: { CLAUDE_CONFIG_DIR: home } });
@@ -112,24 +112,30 @@ test("moving a transcript between scan roots preserves the origin of already obs
       using db = new Database(publishedUsagePath(usageDirectory(fixture.home)), { readonly: true });
       return db.query("SELECT SUM(output) AS total FROM usage_events").get();
     };
-    await writeEvent(local, "local-session", 11);
-    await writeEvent(imported, "imported-session", 7);
+    await write(local, event("local-session", 11));
+    await write(imported, event("imported-session", 7));
     await scan(oldHome, newRoot);
     expect(await publishedTotal()).toEqual({ total: 11 });
 
+    const touched = new Date("2026-11-03T01:00:00Z");
+    await utimes(local, touched, touched);
     await scan(newHome, oldRoot);
     expect(await publishedTotal()).toEqual({ total: 11 });
+
+    await appendFile(local, JSON.stringify(event("local-session", 13, "later-response")) + "\n");
+    await scan(oldHome, newRoot);
+    expect(await publishedTotal()).toEqual({ total: 24 });
 
     // Reparsing changes in either path should keep the last verified local
     // observation while the relocated import still has the same session ID.
-    await writeEvent(local, "local-session", 23);
-    await writeEvent(imported, "imported-session", 31);
-    await scan(newHome, oldRoot);
-    expect(await publishedTotal()).toEqual({ total: 11 });
-
-    await writeEvent(imported, "distinct-new-session", 13);
+    await write(local, event("local-session", 23));
+    await write(imported, event("imported-session", 31));
     await scan(newHome, oldRoot);
     expect(await publishedTotal()).toEqual({ total: 24 });
+
+    await write(imported, event("distinct-new-session", 13));
+    await scan(newHome, oldRoot);
+    expect(await publishedTotal()).toEqual({ total: 37 });
   } finally {
     await fixture.cleanup();
   }

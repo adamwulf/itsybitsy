@@ -1144,7 +1144,7 @@ export async function requestWatchLog(conn: PairConnection, setTimer = realTimer
   const sentAt = clock();
   const request = includeCoordinatorStatus ? { op: "watch-log", includeCoordinatorStatus: true } : { op: "watch-log" };
   const reply = await clientExchange(conn, encodeJson(request), {
-    read: (stream, options) => readWatchLogReply(stream, { ...options, signal }, clock, report),
+    read: (stream, options) => readWatchLogReply(stream, options, clock, report),
   }, { setTimer, signal });
   return { ...reply, sentAt };
 }
@@ -1621,7 +1621,7 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
           const chunk = await reading;
           fin = chunk.length === 0;
           return chunk;
-        } }, { setTimer });
+        } }, { setTimer, signal: options.signal });
       } catch (err) {
         // A malformed header can leave a body unread. An idle deadline can
         // leave a native read pending. Both belong to this exchange's grace.

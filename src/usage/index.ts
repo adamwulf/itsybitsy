@@ -171,8 +171,14 @@ export class SourceIndex {
     ).get(path, kind);
     if (existing && existing.repo_identity !== repoIdentity) {
       this.supersede(existing.id);
-    } else if (existing?.scope === scope && existing.machine === machine && existing.external === Number(external)) {
-      return existing;
+    } else if (existing) {
+      // Moving a checkpoint between configured roots changes discovery, not
+      // the provenance of the observations it already contains.
+      if (existing.parser_version > 0) {
+        machine = existing.machine;
+        external = !!existing.external;
+      }
+      if (existing.scope === scope && existing.machine === machine && existing.external === Number(external)) return existing;
     }
     this.changed = true;
     return this.db.query<SourceRow, [string, string, string, string | null, string | null, string | null, number]>(`
@@ -221,10 +227,10 @@ export class SourceIndex {
   }
 
   replaceObservedEvents(previous: SourceRow, replacement: number, sessionId: string): void {
-    const candidates = this.db.query<{ id: number }, [string, SourceRow["kind"], string, number]>(`
-      SELECT id FROM sources WHERE path = ? AND kind = ?
+    const candidates = this.db.query<{ id: number }, [string, SourceRow["kind"], number, string, number]>(`
+      SELECT id FROM sources WHERE path = ? AND kind = ? AND external = ?
         AND json_extract(parser_state, '$.session.id') = ? AND id != ? ORDER BY observed_at ASC
-    `).all(previous.path, previous.kind, sessionId, replacement);
+    `).all(previous.path, previous.kind, previous.external, sessionId, replacement);
     // A different counter value in the same source at the same logical event
     // is correction evidence. An independently discovered file is just a copy.
     const paired = this.db.query<{

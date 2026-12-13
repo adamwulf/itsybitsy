@@ -4,8 +4,8 @@ import { join } from "node:path";
 import { flock, LOCK_EX, LOCK_NB } from "../file-lock";
 import { userHome } from "../home";
 import { runtimeDir } from "../runtime-names";
-import { reconcileLocalUsage, SYSTEM_REPO_ID } from "./report";
-import { utcTime } from "./types";
+import { reconcileLocalUsage, sourceHasMissingCounters, SYSTEM_REPO_ID } from "./report";
+import { utcTime, type Harness } from "./types";
 
 export const USAGE_SNAPSHOT_VERSION = 1;
 export const MAX_USAGE_SNAPSHOT_BYTES = 1024 * 1024 * 1024;
@@ -124,8 +124,8 @@ export async function projectUsageIndex(path: string, output: Database): Promise
   if (mixed) await reconcileLocalUsage(index, local);
   const normalized = mixed ? local : index;
   const sources = new Map(index.query<{
-    id: number; kind: string; status: string; parser_state: string | null; diagnostics: string;
-  }, []>("SELECT id, kind, status, parser_state, diagnostics FROM sources WHERE external = 0").all()
+    id: number; kind: string; status: string; parser_state: string | null; parser_version: number; diagnostics: string;
+  }, []>("SELECT id, kind, status, parser_state, parser_version, diagnostics FROM sources WHERE external = 0").all()
     .map(source => [source.id, source]));
   const coveredRepos = new Map(index.query<{ id: string; name: string; metadata_scanned: number }, []>(
     "SELECT id, name, metadata_scanned FROM repo_history",
@@ -164,11 +164,14 @@ export async function projectUsageIndex(path: string, output: Database): Promise
 
     const addSession = insert("sessions", 10);
     const sessions = normalized.query<{
-      session_key: string; harness: string; provider: string; session_id: string; repo_id: string | null;
-      agent_key: string | null; attribution: string; sources: string;
+      session_key: string; harness: Harness; provider: string; session_id: string; repo_id: string | null;
+      agent_key: string | null; attribution: string; sources: string; metered: number;
     }, []>(`
       SELECT session_key, harness, provider, session_id, repo_id, agent_key, attribution,
-             json_extract(observation, '$.sources') AS sources FROM sessions
+             json_extract(observation, '$.sources') AS sources,
+             EXISTS(SELECT 1 FROM usage_events e WHERE e.session_key = sessions.session_key
+               AND COALESCE(input, output, cache_read, cache_write, reasoning) IS NOT NULL) AS metered
+      FROM sessions
     `);
     for (const s of sessions.iterate()) {
       const unresolved = s.attribution === "ambiguous" || s.attribution === "unresolved_worktree" ||
@@ -183,7 +186,7 @@ export async function projectUsageIndex(path: string, output: Database): Promise
         if (state.session.id !== s.session_id) continue;
         const time: string | undefined = state.session.forkedFrom ? state.codexStart ?? state.firstTime : state.firstTime;
         if (time && (!first || time < first)) first = time;
-        if (JSON.parse(source.diagnostics).missingCounters > 0) missing = 1;
+        if (sourceHasMissingCounters(s.harness, !!s.metered, source)) missing = 1;
       }
       addSession.run(key(s.session_key), s.harness, label(s.provider), identity(s.session_id), repo(s.repo_id),
         s.agent_key === null ? null : key(s.agent_key), s.attribution, owner, first, missing);

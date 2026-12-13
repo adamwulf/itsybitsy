@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir } from "node:fs/promises";
+import { mkdir, symlink, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createCliFixture } from "./test-cli-runner";
 import { publishedUsagePath, usageDirectory } from "./usage/snapshot";
@@ -14,6 +14,8 @@ test("the isolated CLI publishes only verified usage from the last committed sca
   const fixture = await createCliFixture();
   try {
     const repo = await fixture.addRepo("alpha");
+    const alias = join(fixture.root, "second-checkout-path");
+    await symlink(repo, alias);
     const archive = join(repo, ".itsybitsy", "archive", "20261102-040000-review");
     const external = join(fixture.root, "backup");
     const claudeRoot = join(fixture.home, ".claude", "projects", "checkout");
@@ -33,9 +35,9 @@ test("the isolated CLI publishes only verified usage from the last committed sca
     });
     await write(join(archive, "transcript.jsonl"), event(id, "retained-event", 16, repo));
     const localFile = join(claudeRoot, nativeId + ".jsonl");
-    await write(localFile, event(nativeId, "local-event", 4, fixture.home));
-    await write(join(external, "copy.jsonl"), event(nativeId, "local-event", 80, fixture.home));
-    await write(join(external, "unverified.jsonl"), event("imported-only", "imported-event", 30, fixture.home));
+    await write(localFile, event(nativeId, "local-event", 4, alias));
+    await write(join(external, "copy.jsonl"), event(nativeId, "local-event", 80, alias));
+    await write(join(external, "unverified.jsonl"), event("imported-only", "imported-event", 30, alias));
 
     const scanned = await fixture.run(["usage", "scan", "--json", "--session-root", `claude=${external}`]);
     expect(scanned.exitCode).toBe(0);
@@ -43,7 +45,8 @@ test("the isolated CLI publishes only verified usage from the last committed sca
     expect(report.usage).toContainEqual(expect.objectContaining({ owner: "standalone", tokens: expect.objectContaining({ output: 110 }) }));
 
     // Deliberately change the source after the scan. Publishing must use the committed read.
-    await write(localFile, event(nativeId, "local-event", 500, fixture.home));
+    await write(localFile, event(nativeId, "local-event", 500, alias));
+    await unlink(alias);
     const sync = await fixture.run(["usage", "sync"]);
     expect(sync.stderr).toBe("");
     expect(sync.exitCode).toBe(0);
@@ -60,6 +63,8 @@ test("the isolated CLI publishes only verified usage from the last committed sca
     ]);
     expect(db.query("SELECT SUM(output) AS output, MIN(input) AS input FROM usage_events").get()).toEqual({ output: 20, input: 0 });
     expect(db.query("SELECT repo_id FROM repos").get()).toEqual({ repo_id: expect.stringMatching(/^opaque:[0-9a-f]{64}$/) });
+    expect(db.query("SELECT s.session_id FROM sessions s JOIN repos r USING (repo_id) WHERE r.name = 'alpha' ORDER BY s.owner").all())
+      .toEqual([{ session_id: id }, { session_id: nativeId }]);
     expect(db.query("SELECT sessions, metered_sessions FROM coverage WHERE harness = 'claude'").get())
       .toEqual({ sessions: 2, metered_sessions: 2 });
     const bytes = Buffer.from(await Bun.file(path).arrayBuffer());
@@ -84,3 +89,48 @@ test("sync reports when the local index and peer endpoint are missing", async ()
     await fixture.cleanup();
   }
 });
+
+test("moving a transcript between scan roots preserves the origin of already observed history", async () => {
+  const fixture = await createCliFixture();
+  try {
+    const oldHome = join(fixture.root, "old-claude");
+    const newHome = join(fixture.root, "new-claude");
+    const oldRoot = join(oldHome, "projects");
+    const newRoot = join(newHome, "projects");
+    const local = join(oldRoot, "local.jsonl");
+    const imported = join(newRoot, "backup.jsonl");
+    const writeEvent = (path: string, sessionId: string, output_tokens: number) => write(path, {
+      type: "assistant", timestamp: "2026-11-02T01:00:00Z", sessionId,
+      message: { id: sessionId, model: "sonnet", stop_reason: "end_turn", usage: { output_tokens } },
+    });
+    const scan = async (home: string, backup: string) => {
+      const result = await fixture.run(["usage", "scan", "--json", "--session-root", `claude=${backup}`], { env: { CLAUDE_CONFIG_DIR: home } });
+      expect(result.exitCode).toBe(0);
+    };
+    const publishedTotal = async () => {
+      expect((await fixture.run(["usage", "sync"])).exitCode).toBe(0);
+      using db = new Database(publishedUsagePath(usageDirectory(fixture.home)), { readonly: true });
+      return db.query("SELECT SUM(output) AS total FROM usage_events").get();
+    };
+    await writeEvent(local, "local-session", 11);
+    await writeEvent(imported, "imported-session", 7);
+    await scan(oldHome, newRoot);
+    expect(await publishedTotal()).toEqual({ total: 11 });
+
+    await scan(newHome, oldRoot);
+    expect(await publishedTotal()).toEqual({ total: 11 });
+
+    // Reparsing changes in either path should keep the last verified local
+    // observation while the relocated import still has the same session ID.
+    await writeEvent(local, "local-session", 23);
+    await writeEvent(imported, "imported-session", 31);
+    await scan(newHome, oldRoot);
+    expect(await publishedTotal()).toEqual({ total: 11 });
+
+    await writeEvent(imported, "distinct-new-session", 13);
+    await scan(newHome, oldRoot);
+    expect(await publishedTotal()).toEqual({ total: 24 });
+  } finally {
+    await fixture.cleanup();
+  }
+}, 15_000);

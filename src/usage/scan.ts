@@ -233,7 +233,7 @@ async function completeLines(
 
 async function scanSession(
   index: SourceIndex, row: SourceRow, harness: Harness, options: ScanOptions, files: FileCounts, warnings: Warning[],
-  archiveSessionId?: string,
+  archiveSessionId?: string, rootOrigin?: { external: boolean; machine: string | null },
 ): Promise<void> {
   const previous = row;
   const compressed = harness === "codex" && row.path.endsWith(".jsonl.zst");
@@ -255,8 +255,9 @@ async function scanSession(
       skipped(index, row, files, warnings);
       return;
     }
+    const originChanged = rootOrigin && rootOrigin.external !== !!row.external && version !== row.fingerprint;
     // A compressed source's fingerprint is reusable, but its decoded cursor cannot be resumed.
-    const prefix = !archiveSessionId && !compressed && sameParser && row.parser_state && row.identity === identity && info.size > row.size
+    const prefix = !originChanged && !archiveSessionId && !compressed && sameParser && row.parser_state && row.identity === identity && info.size > row.size
       ? await hashPrefix(file, row.offset) : null;
     const append = prefix !== null && row.checkpoint === prefix.copy().digest("hex");
     const hash = compressed ? null : append ? prefix : new Bun.CryptoHasher("sha256");
@@ -269,7 +270,8 @@ async function scanSession(
     try {
       if (previousState && !append) {
         index.supersede(row.id);
-        row = index.source(row.path, harness, row.scope, row.machine, row.repo_path, !!row.external, row.repo_identity);
+        const origin = originChanged ? rootOrigin : { machine: row.machine, external: !!row.external };
+        row = index.source(row.path, harness, row.scope, origin.machine, row.repo_path, origin.external, row.repo_identity);
       }
       let valid = 0;
       const start = append ? row.offset : 0;
@@ -297,13 +299,19 @@ async function scanSession(
           (nextCheckpoint === null || nextCheckpoint !== (await hashPrefix(file, offset)).digest("hex")))) {
         throw Object.assign(new Error("Source changed while reading"), { code: "EIO" });
       }
-      const priorCost = previousState?.session.id === state.session.id ? previousState.claudeCost : undefined;
+      // A relocated import with the same session identity is still the
+      // imported history, even when a native root discovers it again.
+      if (previous.external && !row.external && previousState?.session.id === state.session.id) {
+        row = index.source(row.path, harness, row.scope, previous.machine, row.repo_path, true, row.repo_identity);
+      }
+      const replaces = previousState?.session.id === state.session.id && previous.external === row.external;
+      const priorCost = replaces ? previousState?.claudeCost : undefined;
       if (priorCost && (!state.claudeCost || (priorCost.through ?? "") > (state.claudeCost.through ?? ""))) {
         state.claudeCost = priorCost;
       }
       index.commitSource(row.id, version, identity, info.size, compressed ? 0 : offset, nextCheckpoint,
         { state, parserVersion }, diagnostics);
-      if (previousState && previousState.session.id === state.session.id) {
+      if (previousState && replaces) {
         index.replaceObservedEvents(previous, row.id, state.session.id);
       }
     } catch (err) {
@@ -595,8 +603,9 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
           const key = `${root.harness}:${path}`;
           if (visited.has(key)) return;
           visited.add(key);
-          const row = index.source(path, root.harness, scope, root.external ? null : localSource, null, root.external);
-          await scanSession(index, row, root.harness, options, files, warnings);
+          const origin = { external: root.external, machine: root.external ? null : localSource };
+          const row = index.source(path, root.harness, scope, origin.machine, null, origin.external);
+          await scanSession(index, row, root.harness, options, files, warnings, undefined, origin);
         }, warnings, denied);
         files.unreadable += index.markUnseen(scope, seen, denied);
       }

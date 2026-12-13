@@ -8,6 +8,7 @@ import { parseUsageScanArgs } from "./usage-command";
 import { initialState, parseLine } from "./usage/parsers";
 import { emptyDiagnostics } from "./usage/types";
 import type { UsageReport } from "./usage/report";
+import { publishedUsagePath, usageDirectory } from "./usage/snapshot";
 
 // A single test can run several isolated scans, each in its own CLI process.
 setDefaultTimeout(60_000);
@@ -261,6 +262,10 @@ describe("ib usage scan", () => {
       const retired = await scan(fixture);
       expect(retired.tokens.agent.output).toBe(0);
       expect(retired.sessionCoverage).toMatchObject([{ withTokens: 1, withMissingCounters: 0 }]);
+      expect((await fixture.run(["usage", "sync"])).exitCode).toBe(0);
+      using snapshot = new Database(publishedUsagePath(usageDirectory(fixture.home)), { readonly: true });
+      expect(snapshot.query("SELECT metered_sessions, sessions_missing_counters FROM coverage WHERE harness = 'agy'").get())
+        .toEqual({ metered_sessions: 1, sessions_missing_counters: 0 });
       expect((await scan(fixture)).usage).toEqual(retired.usage);
     } finally {
       await fixture.cleanup();

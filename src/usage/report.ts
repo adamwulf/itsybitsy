@@ -25,6 +25,7 @@ interface EventObservation {
   source: SourceRow;
   revision: number;
 }
+type CwdContext = { repo: string; worktree: string | null };
 interface Session {
   key: string;
   machine: string | null;
@@ -36,6 +37,7 @@ interface Session {
   attribution: "session_id" | "parent_session" | "agent_worktree" | "system_workspace" | "unresolved_worktree" | "cwd" | "ambiguous" | "unknown";
   sources: SourceRow[];
   observations: SessionObservation[];
+  cwdContexts: [string, CwdContext | null][];
   claudeCost?: { estimate: ClaudeCostEstimate; source: SourceRow };
   events: Map<string, { event: UsageEvent; sources: number[]; revision: number; copies?: EventObservation[] }>;
 }
@@ -359,7 +361,7 @@ async function readSessions(
     if (!session) {
       session = {
         key, machine: null, harness, provider: DEFAULT_PROVIDER[harness], id,
-        repoId: null, agentKey: null, attribution: "unknown", observations: [], sources: [], events: new Map(),
+        repoId: null, agentKey: null, attribution: "unknown", observations: [], cwdContexts: [], sources: [], events: new Map(),
       };
       sessions.set(key, session);
     }
@@ -417,7 +419,15 @@ async function readSessions(
   const agentsByKey = new Map(agents.map(agent => [agent.key, agent]));
   const systemPaths = [getCoordinatorHome(), legacyRuntimeDir(userHome())];
   const systemWorkspaces = new Set(committed ? systemPaths : await Promise.all(systemPaths.map(realPath)));
-  const cwdCache = new Map<string, { repo: string; worktree: string | null } | null>();
+  const cwdCache = new Map<string, CwdContext | null>();
+  if (committed) {
+    for (const { contexts } of db.query<{ contexts: string }, []>(`
+      SELECT json_extract(observation, '$.cwdContexts') AS contexts FROM sessions
+      WHERE json_type(observation, '$.cwdContexts') = 'array'
+    `).iterate()) {
+      for (const [cwd, context] of JSON.parse(contexts) as Session["cwdContexts"]) cwdCache.set(cwd, context);
+    }
+  }
   const orderedRepos = Array.from(repos.values()).sort((a, b) => b.canonicalPath.length - a.canonicalPath.length);
   const resolveCwd = async (cwd: string) => {
     if (!cwdCache.has(cwd)) {
@@ -438,23 +448,39 @@ async function readSessions(
     return cwdCache.get(cwd) ?? null;
   };
   const parents = new Map<string, string>();
-  const priorRepos = new Map(db.query<{ session_key: string; repo_id: string | null }, []>(
-    "SELECT session_key, repo_id FROM sessions WHERE attribution IN ('cwd', 'agent_worktree', 'unresolved_worktree')",
-  ).all().map(row => [row.session_key, row.repo_id]));
+  const priorLocations = new Map(db.query<{
+    session_key: string; repo_id: string | null; agent_key: string | null; attribution: Session["attribution"];
+    sources: string; has_contexts: number;
+  }, []>(`
+    SELECT session_key, repo_id, agent_key, attribution,
+      json_extract(observation, '$.sources') AS sources, json_type(observation, '$.cwdContexts') IS NOT NULL AS has_contexts
+    FROM sessions WHERE attribution IN ('cwd', 'agent_worktree', 'unresolved_worktree', 'system_workspace')
+  `).all().map(row => [row.session_key, row]));
   const historicalPaths = new Map<string, string[]>();
   for (const row of db.query<{ id: string; path: string }, []>("SELECT id, path FROM repo_history_paths").all()) {
     group(historicalPaths, row.id, row.path);
   }
+  const sourcesById = new Map(sources.map(source => [source.id, source]));
   for (const session of sessions.values()) {
     const cwds = new Set(session.observations.map(item => item.cwd).filter((cwd): cwd is string => !!cwd && isAbsolute(cwd)));
     const contexts = [];
     for (const cwd of cwds) {
       const context = await resolveCwd(cwd);
+      session.cwdContexts.push([cwd, context]);
       if (context) contexts.push(context);
     }
+    const prior = priorLocations.get(session.key);
     let cwdRepo = unique(contexts.map(context => context.repo));
-    const cwdAgent = unique(contexts.filter(context => context.repo === cwdRepo && context.worktree).map(context => context.worktree!));
-    const priorRepo = priorRepos.get(session.key);
+    let cwdAgent = unique(contexts.filter(context => context.repo === cwdRepo && context.worktree).map(context => context.worktree!));
+    // Phase 1 stored the resolved ownership but not the cwd resolution. Its
+    // direct location is still usable when every contributing source was local.
+    const previousSources: number[] = committed && prior && !prior.has_contexts ? JSON.parse(prior.sources) : [];
+    const reuseLocation = previousSources.length > 0 && previousSources.every(id => sourcesById.has(id));
+    if (reuseLocation && prior) {
+      cwdRepo = prior.repo_id;
+      cwdAgent = prior.agent_key ? agentsByKey.get(prior.agent_key)?.id ?? null : null;
+    }
+    const priorRepo = prior?.attribution === "system_workspace" ? null : prior?.repo_id;
     if (cwdRepo && priorRepo && !priorRepo.startsWith("path:") &&
         historicalPaths.get(cwdRepo)?.some(path => historicalPaths.get(priorRepo)?.includes(path))) {
       cwdRepo = priorRepo;
@@ -483,7 +509,8 @@ async function readSessions(
     session.machine = owner?.machine ?? session.machine;
     session.repoId = owner?.repoId ?? unique([...exact].map(agent => agent.repoId)) ?? cwdRepo;
     session.attribution = exactOwner ? "session_id" : worktreeOwner ? "agent_worktree" : coordinator ? "system_workspace" :
-      exact.size ? "ambiguous" : cwdAgent ? "unresolved_worktree" : cwdRepo ? "cwd" : "unknown";
+      exact.size ? "ambiguous" : cwdAgent || (reuseLocation && prior?.attribution === "unresolved_worktree") ? "unresolved_worktree" :
+        cwdRepo ? "cwd" : "unknown";
     const parent = unique(session.observations.map(item => item.parentId).filter((id): id is string => !!id));
     if (parent) parents.set(session.key, JSON.stringify([session.harness, parent]));
   }
@@ -523,7 +550,6 @@ async function readSessions(
       ${committed ? "WHERE sources.external = 0" : ""}
       ORDER BY revision DESC, sources.status = 'available' DESC, sources.observed_at DESC, source_id DESC, event_key`,
   );
-  const sourcesById = new Map(sources.map(source => [source.id, source]));
   const conflicts = new Map<string, number>();
   const claudeResponses = new Map<string, Session>();
   for (const row of eventRows.iterate()) {
@@ -603,7 +629,8 @@ function persist(db: Database, agents: Agent[], sessions: Session[]): void {
   }
   for (const session of sessions) {
     const observation = JSON.stringify({
-      sources: session.sources.map(source => source.id), sessions: session.observations, claudeCost: session.claudeCost?.estimate,
+      sources: session.sources.map(source => source.id), sessions: session.observations,
+      cwdContexts: session.cwdContexts, claudeCost: session.claudeCost?.estimate,
     });
     const hash = new Bun.CryptoHasher("sha256");
     for (const value of session.events.values()) hash.update(JSON.stringify(value));
@@ -647,6 +674,14 @@ const emptyTokens = (): Tokens => ({ input: null, output: null, cacheRead: null,
 const coverageCounts = () => ({ agents: 0, matched: 0, withTokens: 0 });
 const fields = ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const;
 
+/** Current agy observations represent missing steps as events. Older
+ * unmetered sessions can have only the file diagnostic. */
+export function sourceHasMissingCounters(harness: Harness, metered: boolean,
+  source: Pick<SourceRow, "parser_version" | "diagnostics">): boolean {
+  return (harness !== "agy" || (!metered && source.parser_version < sessionParserVersion("agy"))) &&
+    JSON.parse(source.diagnostics).missingCounters > 0;
+}
+
 function addTokens(total: Tokens, tokens: Tokens): void {
   for (const field of fields) if (tokens[field] !== null) total[field] = (total[field] ?? 0) + tokens[field];
 }
@@ -662,7 +697,8 @@ export async function buildReport(db: Database, context: ReportContext) {
   const repos = readRepos(db);
   const allSources = db.query<SourceRow, []>("SELECT * FROM sources ORDER BY path").all();
   const system = readSystemAgent(db, context.localSource);
-  if (context.changed || system.changed) {
+  const missingCwdEvidence = db.query("SELECT 1 FROM sessions WHERE json_type(observation, '$.cwdContexts') IS NULL LIMIT 1").get();
+  if (context.changed || system.changed || missingCwdEvidence) {
     const agents = readAgents(allSources, repos);
     const diagnostics: Warning[] = [];
     persist(db, agents, await readSessions(db, allSources, repos, agents, context.localSource, system.agent, diagnostics));
@@ -807,11 +843,7 @@ export async function buildReport(db: Database, context: ReportContext) {
       if (state.session.id !== session.session_id) continue;
       const time = state.session.forkedFrom ? state.codexStart ?? state.firstTime : state.firstTime;
       if (time && (!firstRecordTime || time < firstRecordTime)) firstRecordTime = time;
-      // Older agy observations only recorded the file diagnostic. Use it for
-      // unmetered sessions when the originals are gone and cannot be reparsed.
-      if (session.harness !== "agy" || (!session.metered && source.parser_version < sessionParserVersion("agy"))) {
-        missingCounters ||= JSON.parse(source.diagnostics).missingCounters > 0;
-      }
+      missingCounters ||= sourceHasMissingCounters(session.harness, !!session.metered, source);
     }
     const firstTime = session.metered || session.missing_steps ? session.first_event_time : firstRecordTime;
     const date = firstTime ? day(firstTime) : null;

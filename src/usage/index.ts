@@ -5,8 +5,9 @@ import type { UsageRepo } from "./agents";
 import { mergeEvent, type ParserState } from "./parsers";
 import type { AgentObservation, Diagnostics, Harness, UsageEvent } from "./types";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 export const PARSER_VERSION = 3;
+export const AGENT_PARSER_VERSION = 4;
 
 export function sessionParserVersion(harness: Harness): number {
   return harness === "claude" ? 4 : PARSER_VERSION;
@@ -117,13 +118,14 @@ export async function openUsageIndex(path: string): Promise<Database> {
 }
 
 /** Called under the scan write lock so two first-time scans can initialize safely. */
-export function migrateUsageIndex(db: Database): void {
+export function migrateUsageIndex(db: Database): boolean {
   const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
   if (version > SCHEMA_VERSION) throw new Error(`Unsupported usage index schema version ${version}`);
-  if (version === 0) {
-    db.exec(SCHEMA);
-    db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-  }
+  if (version === SCHEMA_VERSION) return false;
+  if (version === 0) db.exec(SCHEMA);
+  // Reconcile ownership and roles even when every v1 source has already disappeared.
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+  return true;
 }
 
 export class SourceIndex {
@@ -201,7 +203,7 @@ export class SourceIndex {
 
   markUnscannedRoots(scopes: Set<string>): void {
     const sources = this.db.query<{ id: number; scope: string }, []>(
-      "SELECT id, scope FROM sources WHERE kind IN ('claude', 'codex', 'agy') AND superseded = 0",
+      "SELECT id, scope FROM sources WHERE kind IN ('claude', 'codex', 'agy') AND repo_path IS NULL AND superseded = 0",
     ).all();
     for (const source of sources) if (!scopes.has(source.scope)) this.status(source.id, "unscanned");
   }

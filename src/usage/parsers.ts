@@ -17,6 +17,7 @@ export interface ParserState {
   knownSinceTotal: Counts;
   knownRequestIds: string[];
   firstTime?: string;
+  archiveIdentitySeen?: boolean;
   claudeLastTime?: string;
   claudeCost?: ClaudeCostEstimate;
   provider: string | null;
@@ -389,7 +390,9 @@ function agy(record: RecordObject, state: ParserState, diagnostics: Diagnostics)
 
 const parsers = { claude, codex, agy };
 
-export function parseLine(harness: Harness, line: string, state: ParserState, diagnostics: Diagnostics): UsageEvent[] {
+export function parseLine(
+  harness: Harness, line: string, state: ParserState, diagnostics: Diagnostics, archiveSessionId?: string,
+): UsageEvent[] {
   state.checkpointKey = undefined;
   if (!line.trim()) return [];
   let decoded: unknown;
@@ -403,6 +406,9 @@ export function parseLine(harness: Harness, line: string, state: ParserState, di
   if (!record || !asString(record.type)) {
     diagnostics.unsupported++;
     return [];
+  }
+  if (harness === "claude" && archiveSessionId && asString(record.sessionId) === archiveSessionId) {
+    state.archiveIdentitySeen = true;
   }
   const time = utcTime(record.timestamp ?? record.created_at);
   if (time && (!state.firstTime || time < state.firstTime)) state.firstTime = time;

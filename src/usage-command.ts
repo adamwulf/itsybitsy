@@ -71,7 +71,7 @@ export function formatUsageReport(report: UsageReport): string {
   const { window, files, attribution } = report;
   const lines = [
     `Usage scan · ${window.since ? `since ${window.since}` : "all dates"} · ${window.timezone}`,
-    `Scope  ${report.scope.allRepos ? "All registered local repos" : report.scope.repos.map(repo => repo.name).join(", ")}${report.scope.systemCoordinator ? " and system coordinator" : ""}`,
+    `Scope  ${report.scope.allRepos ? "All known local repos" : report.scope.repos.map(repo => repo.name).join(", ")}${report.scope.systemCoordinator ? " and system coordinator" : ""}`,
     `Index  ${report.indexPath}`,
     `Files  ${files.new} new · ${files.updated} updated · ${files.unchanged} unchanged · ${files.unreadable} unreadable · ${files.retained} retained`,
     "",
@@ -84,9 +84,7 @@ export function formatUsageReport(report: UsageReport): string {
   const widths = rows[0]!.map((_, column) => Math.max(...rows.map(row => row[column]!.length)));
   for (const row of rows) lines.push(row.map((cell, column) => column < 2
     ? cell.padEnd(widths[column]!) : cell.padStart(widths[column]!)).join("  "));
-  const inferred = report.agents.roleEvidence.find(evidence => evidence.role === "reviewer" && evidence.source === "assignment_inferred")?.count ?? 0;
-  const roles = ["coordinator", "manager", "worker", "reviewer", "unknown"].map(role =>
-    `${report.agents.effectiveRole[role] ?? 0} ${role}${role === "reviewer" && inferred ? ` (${inferred} inferred)` : ""}`);
+  const roles = ["coordinator", "manager", "worker", "unknown"].map(role => `${report.agents.effectiveRole[role] ?? 0} ${role}`);
   lines.push(
     "", `ib agent tokens    ${formatTokens(report.tokens.agent)}`,
     `Standalone tokens  ${formatTokens(report.tokens.standalone)}`,
@@ -94,6 +92,17 @@ export function formatUsageReport(report: UsageReport): string {
     `Agent roles        ${roles.join(" · ")}`,
     `Attribution (all indexed dates)  ${attribution.standalone} standalone sessions · ${attribution.unknownRepo} sessions with unknown repo · ${attribution.ambiguousOwner} ambiguous owners`,
   );
+  const workloads = report.agents.reviewWorkloads.map(({ kind, source, count }) =>
+    `${count} ${kind === "mixed" ? "mixed" : "review"} (${source === "declared_type" ? "declared" : "inferred"})`);
+  if (workloads.length) lines.push(`Review workload    ${workloads.join(" · ")}`);
+  const gaps = report.sessionCoverage.filter(row => row.sessions > row.withTokens || row.withMissingCounters);
+  if (gaps.length) {
+    lines.push("Session coverage gaps by first observed month");
+    for (const row of gaps) lines.push(
+      `  ${row.firstObservedMonth ?? "Unknown month"}  ${harnessName[row.harness]}  ` +
+      `${row.sessions - row.withTokens}/${row.sessions} unmetered · ${row.withMissingCounters} with records missing counters`,
+    );
+  }
   const unbucketed = Object.entries(report.unbucketed).filter(([, tokens]) => Object.values(tokens).some(value => value !== null));
   if (unbucketed.length) lines.push(`Unbucketed usage   ${unbucketed.map(([owner, tokens]) => `${owner} ${formatTokens(tokens)}`).join(" · ")}`);
   const claudeEstimates = report.claudeCostEstimates.sessions.length;
@@ -106,6 +115,7 @@ export function formatUsageReport(report: UsageReport): string {
       malformed: "malformed records", unsupported: "unsupported records", missingCounters: "records without counters",
       "missing-root": "missing roots", "unavailable-repo": "unavailable repos", "unreadable-root": "unreadable roots",
       "missing-meta": "missing agent metadata", "unreadable-session": "unreadable session files",
+      "unverified-archive-session": "archives without verified session identity",
       "unverifiedFork": "unverified fork intervals", "unverified-fork-usage": "unverified fork records",
       "ambiguousLastUsage": "ambiguous Codex request counters",
     };

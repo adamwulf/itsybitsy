@@ -7,9 +7,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { readRegistryStrict, repoResolutionError, resolveRepo } from "../registry";
 import { userHome } from "../home";
 import { runtimeDir } from "../runtime-names";
+import { isValidSessionId } from "../validation";
 import { cleanMachineName, FALLBACK_MACHINE_NAME, readMachineName } from "../machine-name";
-import { agentRoots, describeRepo, needsSavedPrompt, parseAgent, sessionIds } from "./agents";
-import { migrateUsageIndex, openUsageIndex, PARSER_VERSION, sessionParserVersion, SourceIndex, type SourceRow } from "./index";
+import { agentRoots, describeRepo, needsSavedPrompt, parseAgent, reviewWorkload, sessionIds } from "./agents";
+import { AGENT_PARSER_VERSION, migrateUsageIndex, openUsageIndex, sessionParserVersion, SourceIndex, type SourceRow } from "./index";
 import { initialState, parseLine, type ParserState } from "./parsers";
 import { buildReport } from "./report";
 import { asObject, emptyDiagnostics, type AgentObservation, type Diagnostics, type Harness } from "./types";
@@ -87,7 +88,7 @@ function failed(index: SourceIndex, row: SourceRow, files: FileCounts, warnings:
 
 async function scanAgent(
   index: SourceIndex, row: SourceRow, archived: boolean, options: ScanOptions, files: FileCounts, warnings: Warning[],
-): Promise<void> {
+): Promise<AgentObservation | undefined> {
   const folder = dirname(row.path);
   const retirementPath = join(folder, "retirement.json");
   const promptPath = join(folder, "prompt.txt");
@@ -104,10 +105,10 @@ async function scanAgent(
   const sourceFingerprint = (promptVersion: string) => JSON.stringify([metaVersion, retirementVersion, promptVersion]);
   const promptVersion = row.uses_prompt ? await sidecarVersion(promptPath) : "";
   const retrySidecar = (JSON.parse(row.source_warnings) as Warning[]).some(item => item.code === "unreadable-sidecar");
-  if (!options.rescan && row.status !== "unreadable" && row.parser_version === PARSER_VERSION &&
+  if (!options.rescan && row.status !== "unreadable" && row.parser_version === AGENT_PARSER_VERSION &&
       row.fingerprint === sourceFingerprint(promptVersion) && !retrySidecar) {
     skipped(index, row, files, warnings);
-    return;
+    return JSON.parse(row.agent!);
   }
   let meta: unknown;
   try {
@@ -143,10 +144,8 @@ async function scanAgent(
       const prior = new Map(sessionIds(old).filter(session => agent.sessions[session.harness] !== session.id)
         .map(session => [JSON.stringify(session), session]));
       if (prior.size) agent.sessionHistory = [...prior.values()];
-      if (usesPrompt && !prompt && old.roleSource === "assignment_inferred") {
-        agent.role = old.role;
-        agent.roleSource = old.roleSource;
-        agent.roleConfidence = old.roleConfidence;
+      if (usesPrompt && !prompt && agent.role !== "coordinator") {
+        agent.reviewWorkload ??= reviewWorkload(old);
       }
       if (archived && !agent.archivedAt && old.archiveTimeSource === "manifest") {
         agent.archivedAt = old.archivedAt;
@@ -161,8 +160,9 @@ async function scanAgent(
   }
   warnings.push(...sidecarWarnings);
   index.commitSource(row.id, sourceFingerprint(newPromptVersion), `${info.dev}:${info.ino}`, info.size, 0, null,
-    { agent, needsPrompt: usesPrompt }, emptyDiagnostics(), sidecarWarnings);
+    { agent, needsPrompt: usesPrompt, parserVersion: AGENT_PARSER_VERSION }, emptyDiagnostics(), sidecarWarnings);
   files[row.parser_version ? "updated" : "new"]++;
+  return agent;
 }
 
 async function readBytes(file: FileHandle, start: number, length: number): Promise<Buffer> {
@@ -233,6 +233,7 @@ async function completeLines(
 
 async function scanSession(
   index: SourceIndex, row: SourceRow, harness: Harness, options: ScanOptions, files: FileCounts, warnings: Warning[],
+  archiveSessionId?: string,
 ): Promise<void> {
   const previous = row;
   const compressed = harness === "codex" && row.path.endsWith(".jsonl.zst");
@@ -245,7 +246,8 @@ async function scanSession(
   }
   try {
     const info = await file.stat();
-    const version = fingerprint(info);
+    const versionOf = (info: Stats) => archiveSessionId ? JSON.stringify([fingerprint(info), archiveSessionId]) : fingerprint(info);
+    const version = versionOf(info);
     const identity = `${info.dev}:${info.ino}`;
     const parserVersion = sessionParserVersion(harness);
     const sameParser = !options.rescan && row.parser_version === parserVersion && row.status !== "unreadable";
@@ -254,39 +256,44 @@ async function scanSession(
       return;
     }
     // A compressed source's fingerprint is reusable, but its decoded cursor cannot be resumed.
-    const prefix = !compressed && sameParser && row.parser_state && row.identity === identity && info.size > row.size
+    const prefix = !archiveSessionId && !compressed && sameParser && row.parser_state && row.identity === identity && info.size > row.size
       ? await hashPrefix(file, row.offset) : null;
     const append = prefix !== null && row.checkpoint === prefix.copy().digest("hex");
     const hash = compressed ? null : append ? prefix : new Bun.CryptoHasher("sha256");
     const state: ParserState = append ? JSON.parse(row.parser_state!) :
       initialState(harness, compressed ? row.path.slice(0, -".zst".length) : row.path);
+    if (archiveSessionId) state.session.id = harness === "codex" ? "" : archiveSessionId;
     const diagnostics: Diagnostics = append ? JSON.parse(row.diagnostics) : emptyDiagnostics();
     const previousState: ParserState | null = row.parser_state ? JSON.parse(row.parser_state) : null;
     index.db.exec("SAVEPOINT read_source");
     try {
       if (previousState && !append) {
         index.supersede(row.id);
-        row = index.source(row.path, harness, row.scope, row.machine, null, !!row.external);
+        row = index.source(row.path, harness, row.scope, row.machine, row.repo_path, !!row.external, row.repo_identity);
       }
       let valid = 0;
       const start = append ? row.offset : 0;
-      const closed = compressed || (harness === "codex" && row.path.split("/").includes("archived_sessions"));
+      const closed = !!archiveSessionId || compressed || (harness === "codex" && row.path.split("/").includes("archived_sessions"));
       const stream = compressed
         ? decompressZstd(info.size, (start, length) => readBytes(file, start, length))
         : plainChunks(file, start, info.size);
       const offset = await completeLines(stream, start, closed, hash, line => {
         const invalid = diagnostics.malformed + diagnostics.unsupported;
-        for (const event of parseLine(harness, line, state, diagnostics)) index.event(row.id, event);
+        for (const event of parseLine(harness, line, state, diagnostics, archiveSessionId)) index.event(row.id, event);
         if (state.checkpointKey) index.checkpoint(row.id, state.checkpointKey);
         if (line.trim() && invalid === diagnostics.malformed + diagnostics.unsupported) valid++;
       });
-      if (!append && previousState?.session.id && (!valid || !state.session.id)) {
+      if (archiveSessionId && valid && (state.session.id !== archiveSessionId ||
+          (harness === "claude" && !state.archiveIdentitySeen))) {
+        throw Object.assign(new Error("Archive session identity does not match metadata"), { code: "ARCHIVE_IDENTITY" });
+      }
+      if (!append && (archiveSessionId || previousState?.session.id) && (!valid || !state.session.id)) {
         warnDiagnostics(row.path, diagnostics, warnings);
         throw Object.assign(new Error("Replacement has no usable session records"), { code: "UNUSABLE_SESSION" });
       }
       const nextCheckpoint = hash?.digest("hex") ?? null;
       const after = await file.stat();
-      if (after.size < info.size || (fingerprint(after) !== version &&
+      if (after.size < info.size || (versionOf(after) !== version &&
           (nextCheckpoint === null || nextCheckpoint !== (await hashPrefix(file, offset)).digest("hex")))) {
         throw Object.assign(new Error("Source changed while reading"), { code: "EIO" });
       }
@@ -309,8 +316,12 @@ async function scanSession(
     if (!state.session.id) warnings.push({ code: "missing-session-id", path: row.path });
     warnDiagnostics(row.path, diagnostics, warnings);
   } catch (err) {
-    if (!["ENOENT", "EACCES", "EPERM", "EIO", "EISDIR", "ENOTDIR", "UNUSABLE_SESSION"].includes(errorCode(err) ?? "")) throw err;
-    failed(index, previous, files, warnings, errorCode(err) === "UNUSABLE_SESSION" ? "unusable-session" : "unreadable-session");
+    const code = errorCode(err) ?? "";
+    if (code === "ARCHIVE_IDENTITY") failed(index, previous, files, warnings, "unverified-archive-session");
+    else if (code === "UNUSABLE_SESSION") failed(index, previous, files, warnings, "unusable-session");
+    else if (["ENOENT", "EACCES", "EPERM", "EIO", "EISDIR", "ENOTDIR"].includes(code)) {
+      failed(index, previous, files, warnings, "unreadable-session");
+    } else throw err;
   } finally {
     await file.close();
   }
@@ -329,12 +340,42 @@ function sessionRoots(options: ScanOptions): SessionRoot[] {
   const archive = join(codex, "archived_sessions");
   const explicitArchive = options.roots.some(root => root.harness === "codex" && root.path === archive);
   return [
-    { harness: "claude", path: join(home, ".claude", "projects"), external: false },
+    { harness: "claude", path: join(resolve(process.env.CLAUDE_CONFIG_DIR || join(home, ".claude")), "projects"), external: false },
     { harness: "codex", path: join(codex, "sessions"), external: false },
     { harness: "codex", path: archive, external: false, optional: !explicitArchive },
     { harness: "agy", path: join(home, ".gemini", "antigravity-cli", "brain"), external: false },
     ...options.roots.map(root => ({ ...root, external: true })),
   ];
+}
+
+async function scanRetainedTranscripts(
+  index: SourceIndex, metadata: SourceRow, agent: AgentObservation | undefined, scope: string,
+  seen: Set<string>, denied: string[], options: ScanOptions, files: FileCounts, warnings: Warning[],
+): Promise<void> {
+  const folder = dirname(metadata.path);
+  let entries;
+  try {
+    entries = await readdir(folder, { withFileTypes: true });
+  } catch (err) {
+    if (errorCode(err) !== "ENOENT") {
+      denied.push(folder);
+      warnings.push({ code: "unreadable-root", path: folder });
+    }
+    return;
+  }
+  const sessionId = agent && (agent.transcriptSessionId ?? agent.sessions[agent.harness]);
+  for (const entry of entries) {
+    if (!entry.isFile() || (entry.name !== "transcript.jsonl" && entry.name !== "transcript.jsonl.zst")) continue;
+    const path = join(folder, entry.name);
+    if (!agent || !sessionId || !isValidSessionId(sessionId) || (entry.name.endsWith(".zst") && agent.harness !== "codex")) {
+      files.unreadable++;
+      warnings.push({ code: "unverified-archive-session", path });
+      continue;
+    }
+    seen.add(path);
+    const row = index.source(path, agent.harness, scope, metadata.machine, metadata.repo_path, false, metadata.repo_identity);
+    await scanSession(index, row, agent.harness, options, files, warnings, sessionId);
+  }
 }
 
 async function walkSessions(
@@ -494,8 +535,8 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
   try {
     db.exec("BEGIN IMMEDIATE");
     try {
-      migrateUsageIndex(db);
       const index = new SourceIndex(db);
+      index.changed = migrateUsageIndex(db);
       for (const entry of registry.repos) {
         const repo = await describeRepo(entry);
         const repoId = index.saveRepo(repo);
@@ -505,7 +546,10 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
         let discovered = repo.available;
         for (const root of agentRoots(repo.path)) {
           const scope = `agent:${root.path}`;
+          const archiveScope = `agent-transcript:${root.path}`;
           const seen = new Set<string>();
+          const transcripts = new Set<string>();
+          const deniedTranscripts: string[] = [];
           let entries;
           try {
             entries = await readdir(root.path, { withFileTypes: true });
@@ -516,6 +560,7 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
               warnings.push({ code: "unreadable-root", path: root.path });
             }
             files.unreadable += index.markUnseen(scope, seen, denied);
+            if (root.archived) files.unreadable += index.markUnseen(archiveScope, transcripts, denied);
             continue;
           }
           for (const folder of entries) {
@@ -523,9 +568,13 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
             const path = join(root.path, folder.name, "meta.json");
             seen.add(path);
             const row = index.source(path, "agent", scope, localSource, repo.path, false, repoId);
-            await scanAgent(index, row, root.archived, options, files, warnings);
+            const agent = await scanAgent(index, row, root.archived, options, files, warnings);
+            if (root.archived) {
+              await scanRetainedTranscripts(index, row, agent, archiveScope, transcripts, deniedTranscripts, options, files, warnings);
+            }
           }
           index.markUnseen(scope, seen);
+          if (root.archived) files.unreadable += index.markUnseen(archiveScope, transcripts, deniedTranscripts);
         }
         index.repoScanned(repoId, discovered);
       }

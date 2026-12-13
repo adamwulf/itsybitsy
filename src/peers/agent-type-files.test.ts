@@ -304,7 +304,7 @@ describe("agent type publish snapshot", () => {
     if (oldDir) {
       expect(await readdir(dir)).toEqual(["old.md"]);
       expect((await stat(dir)).ino).toBe(oldDir.ino);
-      expect(await Bun.file(join(dir, "old.md")).text()).toBe("old");
+      expect(await readFile(join(dir, "old.md"))).toEqual(Buffer.from("old"));
     } else {
       expect(await readdir(root)).not.toContain("agent-types");
     }
@@ -428,7 +428,7 @@ describe("replaceAgentTypeFiles", () => {
     expect(await readlink(directoryLink)).toBe(outside);
     expect((await stat(outside)).mode & 0o777).toBe(0o500);
     expect((await stat(outsideChild)).mode & 0o777).toBe(0o750);
-    expect(await Bun.file(sentinel).text()).toBe("outside");
+    expect(await readFile(sentinel)).toEqual(Buffer.from("outside"));
     expect((await stat(sentinel)).mode & 0o777).toBe(0o600);
     expect((await stat(dir)).mode & 0o777).toBe(0o750);
     expect((await stat(folder)).mode & 0o777).toBe(0o511);

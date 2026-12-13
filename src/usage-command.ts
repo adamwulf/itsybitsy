@@ -1,13 +1,15 @@
 import { join, resolve } from "node:path";
 import { userHome } from "./home";
-import { scanUsage, type ScanOptions } from "./usage/scan";
+import { defaultScanOptions, scanUsage, type ScanOptions } from "./usage/scan";
 import type { UsageReport } from "./usage/report";
 import type { Harness, Tokens } from "./usage/types";
+import { handoffUsageScan } from "./peers/peer-outbox";
+import { readConnectedPeerSnapshot } from "./peers/remote-agents";
+import { singleLine } from "./peers/single-line";
+import { shortPeerId } from "./peers/store";
 
-export function parseUsageScanArgs(args: string[]): ScanOptions {
-  const options: ScanOptions = {
-    repos: [], since: null, timezone: "America/Chicago", roots: [], rescan: false, json: false,
-  };
+export function parseUsageScanArgs(args: string[]): ScanOptions & { peers?: true } {
+  const options: ScanOptions & { peers?: true } = defaultScanOptions();
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--json") {
@@ -16,6 +18,10 @@ export function parseUsageScanArgs(args: string[]): ScanOptions {
     }
     if (arg === "--rescan") {
       options.rescan = true;
+      continue;
+    }
+    if (arg === "--peers") {
+      options.peers = true;
       continue;
     }
     if (arg !== "--repo" && arg !== "--since" && arg !== "--timezone" && arg !== "--session-root") {
@@ -129,8 +135,49 @@ export function formatUsageReport(report: UsageReport): string {
   return lines.join("\n");
 }
 
-export async function runUsageScan(args: string[]): Promise<void> {
-  const options = parseUsageScanArgs(args);
-  const report = await scanUsage(options, message => console.error(message));
-  console.log(options.json ? JSON.stringify(report) : formatUsageReport(report));
+type PeerScanResult = { id: string; name: string } & ({ ok: true } | { ok: false; error: string });
+
+const errorText = (err: unknown) => singleLine(err instanceof Error ? err.message : String(err));
+
+async function scanConnectedPeers(): Promise<{ peers: PeerScanResult[]; peerError?: string }> {
+  let connected;
+  try {
+    connected = await readConnectedPeerSnapshot();
+  } catch {
+    return { peers: [], peerError: "Could not read connected peers from the endpoint-owning ib watch" };
+  }
+  const peers = await Promise.all(connected.map(async ({ id, name }): Promise<PeerScanResult> => {
+    const result = await handoffUsageScan(id, name);
+    return result.ok ? { id, name, ok: true } : { id, name, ok: false, error: singleLine(result.stderr) };
+  }));
+  return { peers };
+}
+
+export async function runUsageScan(args: string[]): Promise<number> {
+  const { peers: scanPeers, ...options } = parseUsageScanArgs(args);
+  const localScan = () => scanUsage(options, message => console.error(message));
+  if (!scanPeers) {
+    const report = await localScan();
+    console.log(options.json ? JSON.stringify(report) : formatUsageReport(report));
+    return 0;
+  }
+
+  const [remote, local] = await Promise.all([
+    scanConnectedPeers(),
+    localScan().then(report => ({ report }), err => ({ localError: errorText(err) })),
+  ]);
+  if (options.json) {
+    console.log(JSON.stringify({ ...("report" in local ? local.report : local), ...remote }));
+  } else {
+    if ("report" in local) console.log(formatUsageReport(local.report));
+    else console.error(`Usage scan failed: ${local.localError}`);
+    if (remote.peerError) console.error(remote.peerError);
+    else if (!remote.peers.length) console.log("No connected peers.");
+    for (const peer of remote.peers) {
+      const label = `${singleLine(peer.name)} (${shortPeerId(peer.id)})`;
+      if (peer.ok) console.log(`${label}: usage scan committed`);
+      else console.error(`${label}: ${peer.error}`);
+    }
+  }
+  return "localError" in local || remote.peerError || remote.peers.some(peer => !peer.ok) ? 1 : 0;
 }

@@ -423,9 +423,11 @@ const COMMAND_HELP: Record<string, string> = {
   "usage web": "Usage: ib usage web [--port <0–65535>]\n  Serve a read-only dashboard on 127.0.0.1. Omit the port to let the OS choose.",
   "usage sync": "Usage: ib usage sync\n  Publish the last local scan and pull paired installs' snapshots through ib watch.",
   "usage scan":
-    "Usage: ib usage scan [--json] [--repo <repo>] [--since YYYY-MM-DD] [--timezone <IANA zone>]\n" +
+    "Usage: ib usage scan [--peers] [--json] [--repo <repo>] [--since YYYY-MM-DD] [--timezone <IANA zone>]\n" +
     "                     [--session-root <harness>=<path>] [--rescan]\n" +
     "  Import local usage history into ~/.itsybitsy/usage/index.sqlite.\n" +
+    "  With --peers, use ib watch to request default local scans from currently connected peers\n" +
+    "  and wait for all results. Other scan flags apply locally. Use ib usage sync to exchange snapshots.\n" +
     "  Repeat --repo or --session-root to select multiple repositories or add session roots.\n" +
     "  Harnesses: claude, codex, agy. The reporting timezone defaults to America/Chicago.",
   add:
@@ -1032,7 +1034,7 @@ function printUsage(): void {
   console.log("  peer list           List paired peers");
   console.log("  peer remove <name|id>  Remove a paired peer");
   console.log("  export-logs [<machine>]  Copy ib watch logs and coordinator status from this machine and its peers (--out <dir>)");
-  console.log("  usage scan           Import local usage history and report coverage");
+  console.log("  usage scan [--peers] Import local usage history and optionally request scans from connected peers");
   console.log("  usage sync           Publish and pull usage snapshots with paired installs");
   console.log("  usage web            Browse historical token usage on localhost");
   console.log("");
@@ -1415,7 +1417,8 @@ export async function main() {
       }
       try {
         const { runUsageScan } = await import("./usage-command");
-        await runUsageScan(args.slice(2));
+        const code = await runUsageScan(args.slice(2));
+        if (code !== 0) process.exitCode = code;
       } catch (err) {
         console.error(`Usage scan failed: ${err instanceof Error ? err.message : String(err)}`);
         process.exitCode = 1;

@@ -46,19 +46,24 @@ export function writeRemoteAgents(states: PeerLinkState[], generation: string): 
   }
 }
 
-export async function readConnectedPeers(requireVisibility = false): Promise<CachedPeer[]> {
+/** Read one connected-peer snapshot from the current endpoint owner. */
+export async function readConnectedPeerSnapshot(): Promise<CachedPeer[]> {
+  const file = await open(cachePath(), "r");
   try {
-    const file = await open(cachePath(), "r");
-    let peers;
-    try {
-      const snapshot = JSON.parse(await file.readFile("utf8"));
-      if (typeof snapshot?.generation !== "string" || !await hasLiveEndpointOwner(snapshot.generation, 3 * PEER_POLL_INTERVAL_MS)) return [];
-      peers = snapshot.peers;
-    } finally { await file.close(); }
-    if (!Array.isArray(peers)) return [];
-    return peers.filter((p) => p?.connected === true && typeof p.name === "string" &&
+    const snapshot = JSON.parse(await file.readFile("utf8"));
+    if (typeof snapshot?.generation !== "string" || !Array.isArray(snapshot.peers) ||
+        !await hasLiveEndpointOwner(snapshot.generation, 3 * PEER_POLL_INTERVAL_MS)) {
+      throw new Error("No live connected-peer snapshot from ib watch");
+    }
+    return snapshot.peers.filter((p: CachedPeer) => p?.connected === true && typeof p.id === "string" && typeof p.name === "string" &&
       Array.isArray(p.agents) && p.agents.every((a: CachedAgent) =>
         typeof a?.id === "string" && typeof a.repo === "string"));
+  } finally { await file.close(); }
+}
+
+export async function readConnectedPeers(requireVisibility = false): Promise<CachedPeer[]> {
+  try {
+    return await readConnectedPeerSnapshot();
   } catch (err) {
     if (requireVisibility && ["EPERM", "EACCES"].includes((err as NodeJS.ErrnoException).code ?? "")) throw err;
     return [];

@@ -32,6 +32,10 @@ This phase is done when a saved transcript survives loss of the native file with
 
 This phase is done when repeated syncs leave totals stable, a corrected remote snapshot replaces the old totals without touching local history, and a failed or interrupted transfer leaves the previous snapshot readable. Test two peers plus local data to verify that a cached copy is never republished.
 
+## Phase 2.5 · Trigger scans on connected peers
+
+`ib usage scan --peers` runs the local scan and requests the default local scan on each peer connected at startup. It waits for the local scan and each peer's commit acknowledgement, explicit failure, or lost result. The endpoint-owning `ib watch` carries the fixed `usage-scan` operation through the authenticated link. Each install writes its own private index. Use `ib usage sync` separately to publish and fetch snapshots.
+
 ## Phase 3 · Browse the combined history on localhost
 
 Add `ib usage web` with a loopback-only `Bun.serve` page and read-only queries. Show a daily token chart, totals, a breakdown by model or other selected dimension, and a paginated session table. Apply filters consistently across the chart, totals and table. Read each install’s data using the same query fields and combine the results, so closing the page or losing a peer connection leaves the stored history intact.

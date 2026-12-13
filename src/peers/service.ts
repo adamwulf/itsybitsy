@@ -124,8 +124,9 @@ import { PeerPoller, type PeerLinkState } from "./poller";
 import { addPeer, cleanPeerName, normalizePeerId, readPeers, removePeer, shortPeerId, type Peer, type RemovePeerResult } from "./store";
 import { cleanMachineName } from "../machine-name";
 import { TransferActivity, type ActiveTransfer } from "./transfer-activity";
-import { requestUsageSnapshot, requestWatchLog } from "./peer-link";
+import { requestUsageScan, requestUsageSnapshot, requestWatchLog } from "./peer-link";
 import { UsagePeerCache } from "../usage/peer-cache";
+import { runLocalUsageScanProcess } from "../usage/remote-scan";
 import { publishedUsagePath, type UsageFreshness } from "../usage/snapshot";
 import type { PeerDenials, PeerLogFile, PeerLogReply, PeerLogWindowRequest } from "./agent-reads";
 import type { AgentDiff, AgentDiffBase } from "./agent-diff";
@@ -198,6 +199,7 @@ export interface PeerServiceDeps {
   /** This machine's watch log files for a peer's `watch-log` request (`ib export-logs`). */
   readWatchLog?: PeerResponderDeps["readWatchLog"];
   publishedUsagePath?: PeerResponderDeps["publishedUsagePath"];
+  scanUsage?: PeerResponderDeps["scanUsage"];
   usageCache?: UsagePeerCache;
   /** `S` from a paired dashboard on this machine's agents, and its note (`takeRemoteSnapshot`, `saveRemoteSnapshotNote` in remote-snapshot.ts). */
   takeSnapshot?: PeerResponderDeps["takeSnapshot"];
@@ -280,6 +282,7 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
       name: machine, version: IB_VERSION, files: await readWatchLogFiles({ includeCoordinatorStatus }),
     }),
     publishedUsagePath: () => publishedUsagePath(),
+    scanUsage: runLocalUsageScanProcess,
     usageCache: new UsagePeerCache(),
     writeRemoteAgents,
     renewLease: renewEndpointLease,
@@ -1011,6 +1014,30 @@ export class PeerService {
     }
   }
 
+  private usageScanRunning = false;
+
+  private async scanLocalUsage(): Promise<void> {
+    if (!this.deps.scanUsage) throw new Error("Remote usage scans are unavailable");
+    if (this.usageScanRunning) throw new Error("A peer-requested usage scan is already running");
+    this.usageScanRunning = true;
+    try {
+      await this.deps.scanUsage();
+    } catch (err) {
+      this.deps.log(`peer link: local usage scan failed: ${errorDetail(err)}`);
+      throw new Error("Usage scan failed on peer (see its watch log)");
+    } finally {
+      this.usageScanRunning = false;
+    }
+  }
+
+  private async scanPeerUsage(peerId: string, transfer: Pick<OutgoingTransfer, "signal" | "verifyClient">): Promise<void> {
+    if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error("Peer is offline (link disconnected)");
+    if (conn.remoteId !== peerId) throw new Error("Usage scan peer identity mismatch");
+    await requestUsageScan(conn, this.deps.setTimer, transfer);
+  }
+
   async fetchUsageSnapshot(peerId: string, { signal, verifyClient, onProgress }: OutgoingTransfer = {}): Promise<UsageFreshness> {
     const cache = this.deps.usageCache;
     if (!cache) throw new Error("Usage snapshots are unavailable in this ib watch");
@@ -1563,7 +1590,10 @@ export class PeerService {
           }).then(encodeWatchLogOutput),
           (peer, transfer) => this.fetchUsageSnapshot(peer, {
             ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
-          }).then(freshness => JSON.stringify(freshness)))
+          }).then(freshness => JSON.stringify(freshness)),
+          (peer, transfer) => this.scanPeerUsage(peer, {
+            ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
+          }))
           .catch(err => this.deps.log(`peer-outbox: ${errorDetail(err)}`))
           .finally(() => { dispatchFinished(); this.outboxPolls.delete(work); });
         this.outboxPolls.add(work);
@@ -1660,6 +1690,7 @@ export class PeerService {
           saveSnapshotNote: this.deps.saveSnapshotNote,
           readWatchLog: this.deps.readWatchLog,
           publishedUsagePath: this.deps.publishedUsagePath,
+          scanUsage: () => this.scanLocalUsage(),
           transfers: this.transfers,
           terminal: this.deps.terminal,
           paneReaders: this.paneReaders, headerReaders: this.headerReaders, rightPaneReads: this.rightPaneReads,

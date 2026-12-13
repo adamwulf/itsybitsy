@@ -25,6 +25,10 @@ export interface ScanOptions {
   json: boolean;
 }
 
+export function defaultScanOptions(): ScanOptions {
+  return { repos: [], since: null, timezone: "America/Chicago", roots: [], rescan: false, json: false };
+}
+
 export interface Warning {
   code: string;
   path: string;

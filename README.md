@@ -246,14 +246,9 @@ After confirmation, Esc closes setup while the publish continues. Reopen **Peers
 
 ### Sync historical usage over the peer link
 
-Pair the installs in `ib watch` and keep it open on each machine. Run these commands on each install to collect its local history and publish it for the others.
+Pair the installs in `ib watch` and keep it open on each machine. Run `ib usage scan --peers` from one install to scan its local history and request scans from every peer connected at startup. It waits for their commits and reports any failed or unconfirmed scan. A peer that was already offline can run `ib usage scan` locally.
 
-```sh
-ib usage scan
-ib usage sync
-```
-
-After both installs have published, run `ib usage sync` again on the first one to fetch any snapshot that was unavailable on its first pass. Sync reports the last scan and fetch times for each peer. A failed pull keeps that peer’s last good snapshot.
+Run `ib usage sync` on each install to publish its last committed scan and fetch its peers' publications. Run sync again to fetch any snapshots that were unavailable on the first pass. Sync reports the last scan and fetch times for each peer. A failed pull keeps that peer’s last good snapshot.
 
 ### Managing agents on paired machines
 
@@ -342,7 +337,7 @@ Press `?` in the dashboard for this list.
 | Repos | `add`, `clone <git-url> [subfolder]`, `remove`, `list`, `list-repos` (`repos`), `push`, `pull`, `notes show/set/clear` |
 | Spawning | `new-agent` (`new`), `list-types`, `show-type`, `init-types`, `list-models` |
 | Monitoring | `watch`, `agents` (`tree`), `look`, `status`, `diff`, `info`, `state`, `questions` |
-| Usage | `usage scan`, `usage sync`, `usage web` |
+| Usage | `usage scan [--peers]`, `usage sync`, `usage web` |
 | Messaging | `send`, `ask`, `acknowledge`, `log` |
 | Lifecycle | `merge-check`, `merge`, `retire`, `rehire`, `resume`, `respawn` (`restart`), `nuke`, `nickname` |
 | Teams | `team create/add/remove/list/delete`, `roster` |
@@ -361,6 +356,8 @@ ib usage scan --session-root codex=/Volumes/Backup/codex/sessions --rescan
 ```
 
 The default report includes indexed history for previously registered repos. Repeat `--repo` to scope the report and agent metadata scan to several currently registered repos. Shared transcript roots can still contribute to file counts and warnings. Repeat `--session-root` with a Claude projects directory, a Codex sessions or archived sessions directory, or an agy brain directory. These roots supplement the standard locations. Claude discovery uses `CLAUDE_CONFIG_DIR` when set. `--rescan` forces a refresh of the selected sources. Daily and monthly boundaries default to `America/Chicago` and accept an override with `--timezone`.
+
+With `--peers`, all other scan flags apply locally. Each peer uses its own registry, session roots, and defaults. The command exits with status 1 if a scan fails or its result is lost. In JSON mode, `--peers` adds a `peers` array with each peer's `id`, `name`, `ok` and an `error` on failure. A failed local scan supplies `localError` in place of the local report. If the command cannot read the connected-peer list from `ib watch`, it reports `peerError` and still runs the local scan.
 
 JSON report schema 2 includes the recorded agent type and the operational role of attributed usage. Review and mixed review assignments appear in `agents.reviewWorkloads`. `sessionCoverage` groups sessions by harness and the month of their first reconciled usage observation. For sessions without usage observations, it uses the first known record month or an unknown month. It shows how many sessions had measured usage or records with missing counters. File warnings describe the individual copies read by the scan.
 

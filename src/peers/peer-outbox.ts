@@ -137,13 +137,26 @@ export function handoffWatchLog(peer: string, machine: string, signal: AbortSign
   });
 }
 
+export function handoffUsageSnapshot(peer: string, machine: string, signal: AbortSignal): Promise<IbCommandResult> {
+  return handoffPeerRequest({
+    signal, id: randomUUID(),
+    success: output => ({ stdout: output, stderr: "" }),
+    overall: {
+      machine, timeout: IDLE_TIMEOUT_MS, idle: true, unknown: "no result from ib watch",
+      timedOut: "usage snapshot transfer made no progress", unclaimed: "ib watch did not take the request within 10 s",
+      notRunning: WATCH_NOT_RUNNING,
+    },
+    prepare: async () => ({ peer, usageSnapshot: true }),
+  });
+}
+
 /**
  * A request with one deadline from its publication and no progress record
  * (lifecycle commands, watch log copies), and what the CLI reports when it
  * ends without a result: `timedOut` once claimed, `unclaimed` when ib watch
  * never took it, `unknown` otherwise (each defaults to `unknown`).
  */
-interface OverallDeadline { machine: string; timeout: number; unknown: string; timedOut?: string; unclaimed?: string; notRunning: string }
+interface OverallDeadline { machine: string; timeout: number; idle?: boolean; unknown: string; timedOut?: string; unclaimed?: string; notRunning: string }
 
 async function handoffPeerRequest(options: {
   id: string; success(output: string): Pick<IbCommandResult, "stdout" | "stderr">; validate?(): void; prepare(staging: string): Promise<object>;
@@ -210,7 +223,7 @@ async function handoffPeerRequest(options: {
       return result;
     }
     async function readProgress() {
-      if (!claimed || overall) return;
+      if (!claimed || (overall && !overall.idle)) return;
       try {
         const { sequence } = JSON.parse(await readFile(join(claimed, "progress"), "utf8"));
         if (polling && Number.isSafeInteger(sequence) && sequence > lastSequence) {
@@ -231,7 +244,7 @@ async function handoffPeerRequest(options: {
       if (signal?.aborted) break;
       if (!claimedSeen && claimed) {
         claimedSeen = true;
-        deadline = overall ? publishedAt + overall.timeout : performance.now() + IDLE_TIMEOUT_MS;
+        deadline = overall && !overall.idle ? publishedAt + overall.timeout : performance.now() + IDLE_TIMEOUT_MS;
       }
       progressRead ??= readProgress().finally(() => { progressRead = undefined; });
       if (performance.now() >= deadline) break;
@@ -269,6 +282,7 @@ type Lifecycle = (peer: string, request: RemoteLifecycleRequest, transfer: Outgo
 
 /** Copy the peer's watch log; resolves to `encodeWatchLogOutput`'s JSON. A read changes nothing, so it has no client check. */
 type WatchLogFetch = (peer: string, options: { signal: AbortSignal; includeCoordinatorStatus: boolean }) => Promise<string>;
+type UsageSnapshotFetch = (peer: string, transfer: OutgoingTransfer) => Promise<string>;
 
 type Send = (peer: string, header: SendHeader, transfer: OutgoingTransfer) => Promise<string>;
 
@@ -357,7 +371,8 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
     await finishRecovery([sweep(base), sweepEntries(claimed, id => recoverClaim(claimed, id)), sweep(join(base, ".staging"), true)]);
   }
 
-  async function poll(send: Send, log: (line: string) => void, ownsEndpoint = () => true, dispatchFinished?: () => void, runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch): Promise<void> {
+  async function poll(send: Send, log: (line: string) => void, ownsEndpoint = () => true, dispatchFinished?: () => void,
+    runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch): Promise<void> {
     const base = peerOutboxDir();
     const claimed = join(base, ".claimed");
     if (!ownsEndpoint()) return;
@@ -392,9 +407,11 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
           try {
             const submitter = await inspectTransferDirectory(dir);
             if (submitter.state !== "verified-live") throw new Error("Cannot verify the peer-outbox client");
-            const { peer, header: raw, origin, lifecycle, watchLog, includeCoordinatorStatus } = await readRequest(join(dir, "request.json"));
-            const header = lifecycle === undefined && watchLog === undefined ? parseSendHeader(raw) : undefined;
-            if ((header && header.id !== id) || typeof peer !== "string" || (watchLog !== undefined && (watchLog !== true || lifecycle !== undefined))) {
+            const { peer, header: raw, origin, lifecycle, watchLog, includeCoordinatorStatus, usageSnapshot } = await readRequest(join(dir, "request.json"));
+            const operationCount = [raw, lifecycle, watchLog, usageSnapshot].filter(value => value !== undefined).length;
+            const header = raw === undefined ? undefined : parseSendHeader(raw);
+            if (operationCount !== 1 || (header && header.id !== id) || typeof peer !== "string" ||
+                (watchLog !== undefined && watchLog !== true) || (usageSnapshot !== undefined && usageSnapshot !== true)) {
               throw new Error("Invalid peer-outbox request");
             }
             if (transferOwnerState(owner, 0) !== "verified-live") throw new Error("Cannot verify the peer-outbox worker");
@@ -411,6 +428,7 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
             let warned = false;
             const checkCancel = cancellationPoll(async () => await cancellationMarkerExists(join(dir, "cancel"))
               || await cancellationMarkerExists(join(dir, "timeout")), controller);
+            const onProgress = (n: number) => { bytes = n; sequence++; };
             const tick = () => {
               if (!ownsEndpoint()) controller.abort(new Error("Send cancelled"));
               checkCancel();
@@ -426,13 +444,25 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
             try {
               if (header) {
                 const sent = await send(peer, header, {
-                  verifyClient, filesDir: join(dir, "files"), signal: controller.signal, onProgress: n => { bytes = n; sequence++; },
+                  verifyClient, filesDir: join(dir, "files"), signal: controller.signal, onProgress,
                 });
                 result = { ok: true, id: sent };
               } else if (watchLog) {
                 if (!fetchWatchLog) throw new Error("Watch log copies are unavailable");
                 // Older CLIs publish no flag and only accept watch log files in the result.
                 const output = await fetchWatchLog(peer, { signal: controller.signal, includeCoordinatorStatus: includeCoordinatorStatus === true });
+                result = { ok: true, id, output };
+              } else if (usageSnapshot) {
+                if (!fetchUsageSnapshot) throw new Error("Usage snapshots are unavailable in this ib watch");
+                const output = await fetchUsageSnapshot(peer, {
+                  signal: controller.signal, onProgress,
+                  verifyClient: () => {
+                    verifyClient();
+                    if (!ownsEndpoint() || existsSync(join(dir, "cancel")) || existsSync(join(dir, "timeout"))) {
+                      throw new Error("Usage snapshot transfer interrupted");
+                    }
+                  },
+                });
                 result = { ok: true, id, output };
               } else {
                 if (!runLifecycle) throw new Error("Remote lifecycle commands are unavailable");
@@ -453,5 +483,5 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
   return Object.assign(poll, { recover });
 }
 
-export type PeerOutboxPoll = (send: Send, log: (line: string) => void, ownsEndpoint?: () => boolean, dispatchFinished?: () => void, runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch) => Promise<void>;
+export type PeerOutboxPoll = (send: Send, log: (line: string) => void, ownsEndpoint?: () => boolean, dispatchFinished?: () => void, runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch) => Promise<void>;
 export const pollPeerOutbox: PeerOutboxPoll = createPeerOutboxPoll();

@@ -5,7 +5,7 @@ import { userHome } from "../home";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { LEGACY_RUNTIME_DIR_NAME, legacyRuntimeDir, RUNTIME_DIR_NAME } from "../runtime-names";
 import { classifyRole, realPath, reviewWorkload, sessionIds, type UsageRepo } from "./agents";
-import { sessionParserVersion, type SourceRow } from "./index";
+import { migrateUsageIndex, sessionParserVersion, type SourceRow } from "./index";
 import { mergeEvent, type ParserState } from "./parsers";
 import type { FileCounts, ScanOptions, Warning } from "./scan";
 import {
@@ -75,7 +75,7 @@ function behind(path: string, parent: string): string | null {
   return suffix === ".." || suffix.startsWith("../") || isAbsolute(suffix) ? null : suffix;
 }
 
-const SYSTEM_REPO_ID = "system-coordinator";
+export const SYSTEM_REPO_ID = "system-coordinator";
 
 function normalizedProvider(value: string): string {
   // The provider IDs used by the LM Studio and Fugu launch overrides.
@@ -266,11 +266,11 @@ function readAgents(sources: SourceRow[], repos: Map<string, Repo>): Agent[] {
   return agents;
 }
 
-function readSystemAgent(db: Database, machine: string): { agent: Agent; changed: boolean } {
+function readSystemAgent(db: Database, machine: string, committed = false): { agent: Agent; changed: boolean } {
   const key = JSON.stringify([machine, SYSTEM_REPO_ID, "@system"]);
   const row = db.query<{ observation: string }, [string]>("SELECT observation FROM agents WHERE agent_key = ?").get(key);
   const previous: Agent | undefined = row && JSON.parse(row.observation);
-  const recorded = readSystemCodexSession();
+  const recorded = committed ? null : readSystemCodexSession();
   const agent: Agent = previous ?? {
     id: "@system", key, machine, repoId: SYSTEM_REPO_ID,
     queueKey: null, createdAt: null, archivedAt: null, archiveTimeSource: null, archiveKey: null,
@@ -335,7 +335,7 @@ function reconcileEventCopies(copies: EventObservation[], harness: Harness, conf
 
 async function readSessions(
   db: Database, sources: SourceRow[], repos: Map<string, Repo>, agents: Agent[], localMachine: string,
-  system: Agent, warnings: Warning[],
+  system: Agent, warnings: Warning[], committed = false,
 ): Promise<Session[]> {
   const bySession = new Map<string, Agent[]>();
   const byWorktree = new Map<string, Agent[]>();
@@ -389,6 +389,7 @@ async function readSessions(
   type AgyHint = { scope: string; conversation_id: string; workspaces: string; parent_id: string | null };
   const agyHints = new Map<string, AgyHint[]>();
   for (const hint of db.query<AgyHint, []>("SELECT * FROM agy_conversations ORDER BY scope, conversation_id").all()) {
+    if (committed && hint.scope !== localAgyScope) continue;
     group(agyHints, hint.conversation_id, hint);
   }
   for (const [id, hints] of agyHints) {
@@ -414,21 +415,21 @@ async function readSessions(
   }
 
   const agentsByKey = new Map(agents.map(agent => [agent.key, agent]));
-  const systemWorkspaces = new Set([
-    await realPath(getCoordinatorHome()), await realPath(legacyRuntimeDir(userHome())),
-  ]);
+  const systemPaths = [getCoordinatorHome(), legacyRuntimeDir(userHome())];
+  const systemWorkspaces = new Set(committed ? systemPaths : await Promise.all(systemPaths.map(realPath)));
   const cwdCache = new Map<string, { repo: string; worktree: string | null } | null>();
   const orderedRepos = Array.from(repos.values()).sort((a, b) => b.canonicalPath.length - a.canonicalPath.length);
   const resolveCwd = async (cwd: string) => {
     if (!cwdCache.has(cwd)) {
-      const canonical = await realPath(resolve(cwd));
+      const canonical = committed ? resolve(cwd) : await realPath(resolve(cwd));
       if (systemWorkspaces.has(canonical)) {
         const context = { repo: SYSTEM_REPO_ID, worktree: null };
         cwdCache.set(cwd, context);
         return context;
       }
-      const repo = orderedRepos.find(repo => behind(canonical, repo.canonicalPath) !== null);
-      const suffix = repo ? behind(canonical, repo.canonicalPath) : null;
+      const repoSuffix = (repo: Repo) => behind(canonical, repo.canonicalPath) ?? (committed ? behind(canonical, repo.path) : null);
+      const repo = orderedRepos.find(repo => repoSuffix(repo) !== null);
+      const suffix = repo ? repoSuffix(repo) : null;
       const [runtime, agents, id, work] = suffix?.split("/") ?? [];
       const worktree = (runtime === RUNTIME_DIR_NAME || runtime === LEGACY_RUNTIME_DIR_NAME) &&
         agents === "agents" && work === "repo" ? id ?? null : null;
@@ -519,6 +520,7 @@ async function readSessions(
   const eventRows = db.query<{ source_id: number; observation: string; revision: number }, []>(
     `SELECT source_id, observation, revision FROM source_events
       JOIN sources ON sources.id = source_events.source_id
+      ${committed ? "WHERE sources.external = 0" : ""}
       ORDER BY revision DESC, sources.status = 'available' DESC, sources.observed_at DESC, source_id DESC, event_key`,
   );
   const sourcesById = new Map(sources.map(source => [source.id, source]));
@@ -627,6 +629,18 @@ function persist(db: Database, agents: Agent[], sessions: Session[]): void {
     db.query("DELETE FROM sessions WHERE session_key = ?").run(key);
   }
   for (const key of previousAgents.keys()) db.query("DELETE FROM agents WHERE agent_key = ?").run(key);
+}
+
+/** Mixed scans can merge counters from multiple origins. Reconcile the committed
+ * local observations independently before projecting a publication. */
+export async function reconcileLocalUsage(db: Database, target: Database): Promise<void> {
+  const repos = readRepos(db);
+  const sources = db.query<SourceRow, []>("SELECT * FROM sources WHERE external = 0 ORDER BY path").all();
+  const agents = readAgents(sources, repos);
+  const system = readSystemAgent(db, "local", true).agent;
+  const sessions = await readSessions(db, sources, repos, agents, "local", system, [], true);
+  migrateUsageIndex(target);
+  persist(target, agents, sessions);
 }
 
 const emptyTokens = (): Tokens => ({ input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null });

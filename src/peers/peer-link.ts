@@ -57,6 +57,9 @@ import { singleLine } from "./single-line";
 import { CHUNK_BYTES, IDLE_TIMEOUT_MS, PEER_MAX_REPLY_BYTES } from "./transfer-limits";
 import type { ActiveTransfer, TransferActivity } from "./transfer-activity";
 import { createHash } from "node:crypto";
+import { open } from "node:fs/promises";
+import { hashFile } from "./attachment-manifest";
+import { MAX_USAGE_SNAPSHOT_BYTES, USAGE_SNAPSHOT_VERSION } from "../usage/snapshot";
 import { Pacer, type PaceOptions } from "../cooperative";
 import { isAgentDiffBase, isManagerRef, MAX_AGENT_DIFF_BYTES, type AgentDiff, type AgentDiffBase, type ManagerDiff } from "./agent-diff";
 import { describeWatchLogFiles, isWatchLogFileName, totalWatchLogBytes, WATCH_LOG_FILE_NAMES, WATCH_LOG_MAX_BYTES, type PeerWatchLog, type WatchLogFile } from "./watch-log-files";
@@ -1157,23 +1160,24 @@ export interface WatchLogReport {
   progress(bytes: number): void;
 }
 
+async function readBulkRefusal(stream: Pick<PairStream, "read">, prefix: Buffer, options: FileBodyOptions, op: string): Promise<string> {
+  const parts = [prefix];
+  let length = prefix.length;
+  for (;;) {
+    const chunk = await waitForIO(options, () => stream.read(PEER_MAX_REQUEST_BYTES + 1 - length));
+    if (!chunk.length) break;
+    parts.push(Buffer.from(chunk));
+    length += chunk.length;
+    if (length > PEER_MAX_REQUEST_BYTES) throw new PeerProtocolError(`Malformed ${op} reply`);
+  }
+  const reply = decodeObject(Buffer.concat(parts), "reply");
+  if (reply.op === "error" && typeof reply.reason === "string") return sendDiagnostic(reply.reason);
+  throw new PeerProtocolError(`Malformed ${op} reply`);
+}
+
 async function readWatchLogReply(stream: Pick<PairStream, "read">, options: FileBodyOptions, clock: () => number, report?: WatchLogReport): Promise<Omit<PeerWatchLog, "sentAt">> {
   const prefix = await readHeaderBytes(stream, 4, options);
-  if (prefix[0] !== 0) {
-    // A JSON error reply: a refusal, or a peer whose ib has no watch-log op.
-    const parts = [prefix];
-    let length = prefix.length;
-    for (;;) {
-      const chunk = await waitForIO(options, () => stream.read(PEER_MAX_REQUEST_BYTES + 1 - length));
-      if (!chunk.length) break;
-      parts.push(Buffer.from(chunk));
-      length += chunk.length;
-      if (length > PEER_MAX_REQUEST_BYTES) throw new PeerProtocolError("Malformed watch-log reply");
-    }
-    const reply = decodeObject(Buffer.concat(parts), "reply");
-    if (reply.op === "error" && typeof reply.reason === "string") throw new PeerErrorReply(`the peer replied: ${sendDiagnostic(reply.reason)}`);
-    throw new PeerProtocolError("Malformed watch-log reply");
-  }
+  if (prefix[0] !== 0) throw new PeerErrorReply(`the peer replied: ${await readBulkRefusal(stream, prefix, options, "watch-log")}`);
   const header = await decodeFrameHeader(stream, prefix, options);
   const headerAt = clock();
   const malformed = () => new PeerProtocolError("Malformed watch-log header");
@@ -1211,6 +1215,41 @@ async function readWatchLogReply(stream: Pick<PairStream, "read">, options: File
   }
   await requireSendFin(stream, options);
   return { name: cleanRemoteText(machine), version: cleanRemoteText(version), now, headerAt, doneAt: clock(), files: bodies };
+}
+
+const USAGE_SNAPSHOT_OP = "usage-snapshot";
+const USAGE_SNAPSHOT_UNPUBLISHED = "No published usage snapshot";
+const USAGE_SNAPSHOT_UNAVAILABLE = "Usage snapshots are unavailable";
+
+/** Receive one framed file body without buffering it in memory. */
+export function requestUsageSnapshot(conn: PairConnection, sink: (chunk: Uint8Array) => Promise<void>,
+  setTimer = realTimer, signal?: AbortSignal, report?: WatchLogReport): Promise<void> {
+  return clientExchange(conn, encodeJson({ op: USAGE_SNAPSHOT_OP }), {
+    read: async (stream, options) => {
+      const prefix = await readHeaderBytes(stream, 4, options);
+      if (prefix[0] !== 0) {
+        const reason = await readBulkRefusal(stream, prefix, options, USAGE_SNAPSHOT_OP);
+        if (reason === `unknown op "${USAGE_SNAPSHOT_OP}"` || reason === USAGE_SNAPSHOT_UNAVAILABLE) {
+          throw new PeerErrorReply("Peer does not support usage snapshots");
+        }
+        throw new PeerErrorReply(reason);
+      }
+      const header = await decodeFrameHeader(stream, prefix, options);
+      if (!isObject(header) || header.op !== USAGE_SNAPSHOT_OP || !Number.isSafeInteger(header.version)) {
+        throw new PeerProtocolError("Malformed usage snapshot header");
+      }
+      if (header.version !== USAGE_SNAPSHOT_VERSION) throw new PeerProtocolError(`Unsupported usage snapshot version ${header.version}`);
+      const { size, sha256 } = header;
+      if (typeof size !== "number" || !Number.isSafeInteger(size) || size < 100 || size > MAX_USAGE_SNAPSHOT_BYTES ||
+          typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
+        throw new PeerProtocolError("Invalid usage snapshot length or digest");
+      }
+      report?.header(1, size);
+      const digest = await streamFileBody(stream, size, sink, { ...options, onProgress: bytes => report?.progress(bytes) });
+      if (digest !== sha256) throw new PeerProtocolError("Usage snapshot digest mismatch");
+      await requireSendFin(stream, options);
+    },
+  }, { setTimer, signal });
 }
 
 export const NEW_AGENT_UNKNOWN = "Remote start outcome unknown. Check the peer for the agent.";
@@ -1809,6 +1848,7 @@ export interface PeerResponderDeps {
   reassignCandidates?(request: ReassignCandidatesRequest): string[];
   /** This machine's name, `ib` version and watch log files, for a `watch-log` request. Without it the request is refused. */
   readWatchLog?(includeCoordinatorStatus: boolean): Promise<{ name: string; version: string; files: WatchLogFile[] }>;
+  publishedUsagePath?(): string;
   /** Transfers per peer (transfer-activity.ts): a `watch-log` reply's write is one. */
   transfers?: Pick<TransferActivity, "begin">;
   /** Shared by all connections served by this ib watch. */
@@ -2185,6 +2225,9 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     // Old requesters only accept the three watch log names in the reply.
     serve: (request, { conn, stream, from, peerName, deps, stillPaired }) =>
       serveWatchLog(conn, stream, from, peerName, deps, stillPaired, request.includeCoordinatorStatus === true),
+  },
+  [USAGE_SNAPSHOT_OP]: {
+    serve: (_request, context) => serveUsageSnapshot(context),
   },
   "agent-prompt": {
     answer: async (request, { deps }) => {
@@ -2647,4 +2690,50 @@ async function serveWatchLog(conn: PairConnection, stream: PairStream, from: str
   if (delivered) transfer?.ok();
   else transfer?.failed(new Error("writing the reply failed"));
   deps.log(delivered ? `peer link: wrote the watch log to ${peerName} (${from}) (${copied})` : `peer link: sending the watch log to ${peerName} (${from}) failed`);
+}
+
+/** The open file pins a publication across concurrent publishes. */
+async function serveUsageSnapshot({ conn, stream, deps, from, peerName, stillPaired, signal }: PeerOpContext): Promise<void> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  let transfer: ActiveTransfer | undefined;
+  let writing = false;
+  try {
+    if (!deps.publishedUsagePath) throw new Error(USAGE_SNAPSHOT_UNAVAILABLE);
+    handle = await open(deps.publishedUsagePath(), "r").catch(err => {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") throw new Error(USAGE_SNAPSHOT_UNPUBLISHED);
+      throw err;
+    });
+    const { size } = await handle.stat();
+    if (size < 100 || size > MAX_USAGE_SNAPSHOT_BYTES) throw new Error("Invalid published usage snapshot size");
+    const body = { handle, size };
+    const sha256 = await hashFile(body, signal);
+    if (await stillPaired() === null) return;
+    writing = true;
+    const options = { signal, setTimer: deps.setTimer };
+    await waitForIO(options, () => stream.setPriority(ATTACHMENT_BODY_PRIORITY));
+    transfer = deps.transfers?.begin({
+      peerId: conn.remoteId, peerName: peerName || null, op: USAGE_SNAPSHOT_OP, direction: "to",
+      files: 1, bytes: size, endsAtLastWrite: true,
+    });
+    const header = encodeFrameHeader({ op: USAGE_SNAPSHOT_OP, version: USAGE_SNAPSHOT_VERSION, size, sha256 });
+    await writeWithProgress(stream, header, deps.setTimer, signal);
+    await sendFileBody(body, stream, { ...options, onProgress: bytes => transfer?.progress(bytes) });
+    await waitForIO(options, () => stream.finish());
+    transfer?.ok();
+  } catch (err) {
+    if (writing) {
+      transfer?.failed(err);
+      if (!await settledWithinGrace(stream.cancel(), deps)) closeQuietly(conn, PEER_CLOSE.error, "usage snapshot reply stalled");
+    } else if (await stillPaired() !== null) {
+      const reason = errorDetail(err);
+      if (reason === USAGE_SNAPSHOT_UNPUBLISHED || reason === USAGE_SNAPSHOT_UNAVAILABLE) {
+        await sendReply(conn, stream, deps, encodeErrorReply(reason));
+      } else {
+        deps.log(`peer link: could not open published usage for ${from}: ${reason}`);
+        await sendReply(conn, stream, deps, encodeErrorReply("Could not read the published usage snapshot"));
+      }
+    }
+  } finally {
+    await handle?.close().catch(err => deps.log(`peer link: could not close published usage: ${errorDetail(err)}`));
+  }
 }

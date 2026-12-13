@@ -26,8 +26,17 @@ beforeEach(async () => {
 
 afterEach(async () => {
   resetUserHome();
+  await restoreFixtureAccess(home);
   await rm(home, { recursive: true, force: true });
 });
+
+async function restoreFixtureAccess(path: string) {
+  // Failed assertions can leave read-only live and staged directories behind.
+  await chmod(path, 0o700);
+  for (const entry of await readdir(path, { withFileTypes: true })) {
+    if (entry.isDirectory()) await restoreFixtureAccess(join(path, entry.name));
+  }
+}
 
 async function unzip(archive: string, option: "-Z1" | "-p", ...names: string[]) {
   const command = Bun.spawn({
@@ -90,7 +99,6 @@ describe("agent type publish snapshot", () => {
     });
     expect(await readdir(ssh)).toEqual(["next"]);
     expect(await readFile(join(ssh, "next", "git-ssh"), "utf-8")).toBe("#!/bin/sh\n");
-    await chmod(join(ssh, "next"), 0o710);
     expect((await unzip(backup, "-Z1")).toString().trim().split("\n").sort()).toEqual([
       "old.md", "ssh/", "ssh/nested/", "ssh/nested/empty/", "ssh/nested/git-ssh",
     ]);
@@ -155,10 +163,7 @@ describe("agent type publish snapshot", () => {
     expect((await readAgentTypePublishSnapshot()).ssh).toBeNull();
     const extracted = join(home, "extracted");
     expect(await Bun.spawn({ cmd: ["/usr/bin/unzip", "-q", removed, "-d", extracted] }).exited).toBe(0);
-    const extractedSsh = join(extracted, "ssh");
-    const removedMode = (await stat(extractedSsh)).mode & 0o777;
-    await chmod(extractedSsh, 0o700);
-    expect(removedMode).toBe(0o500);
+    expect((await stat(join(extracted, "ssh"))).mode & 0o777).toBe(0o500);
     expect((await readdir(root)).sort()).toEqual(["agent-types", "agent-types-backups"]);
   });
 
@@ -288,15 +293,18 @@ describe("agent type publish snapshot", () => {
     else await mkdir(root);
     await mkdir(ssh);
     await writeFile(join(ssh, "old-config"), "ssh config");
+    await chmod(ssh, 0o500);
     const oldDir = existing ? await stat(dir) : undefined;
-    const incoming = { files: [{ name: "new.md", content: "new" }], ssh: { mode: 0o700, entries: [] } };
+    const incoming = { files: [{ name: "old.md", content: "new" }], ssh: { mode: 0o700, entries: [] } };
     await expect(replaceAgentTypePublishSnapshot(incoming, async () => {
       const stage = (await readdir(root)).find(name => name.startsWith(".ssh-publish-"))!;
       await rm(join(root, stage), { recursive: true });
     })).rejects.toThrow("Could not atomically replace the SSH directory");
+    expect((await stat(ssh)).mode & 0o777).toBe(0o500);
     if (oldDir) {
       expect(await readdir(dir)).toEqual(["old.md"]);
       expect((await stat(dir)).ino).toBe(oldDir.ino);
+      expect(await readFile(join(dir, "old.md"))).toEqual(Buffer.from("old"));
     } else {
       expect(await readdir(root)).not.toContain("agent-types");
     }
@@ -380,17 +388,29 @@ describe("readAgentTypeFiles", () => {
 
 describe("replaceAgentTypeFiles", () => {
   test("replaces the markdown set and keeps the receiver's exact old bytes in a ZIP", async () => {
-    await mkdir(join(dir, "folder.md"), { recursive: true });
-    await Bun.write(join(dir, "folder.md", "nested.md"), "nested");
+    const folder = join(dir, "folder.md");
+    const nested = join(folder, "nested.md");
+    const outside = join(home, "outside");
+    const outsideChild = join(outside, "child");
+    const sentinel = join(outsideChild, "sentinel");
+    const directoryLink = join(folder, "outside");
+    await mkdir(folder, { recursive: true });
+    await mkdir(outsideChild, { recursive: true });
+    await writeFile(sentinel, "outside", { mode: 0o600 });
+    await chmod(outsideChild, 0o750);
+    await chmod(outside, 0o500);
+    await symlink(outside, directoryLink);
+    await Bun.write(nested, "nested");
     await Bun.write(join(dir, "keep.txt"), "local");
     await Bun.write(join(dir, "_all.md"), "old layer\r\n");
     const oldBytes = Buffer.from([0xef, 0xbb, 0xbf, 0xff, 0x0a]);
     await Bun.write(join(dir, "obsolete.md"), oldBytes);
     await symlink("keep.txt", join(dir, "symlink.txt"));
     await chmod(dir, 0o750);
-    await chmod(join(dir, "folder.md"), 0o511);
-    await chmod(join(dir, "folder.md", "nested.md"), 0o640);
+    await chmod(folder, 0o511);
+    await chmod(nested, 0o640);
     await chmod(join(dir, "_all.md"), 0o640);
+    const nestedInode = (await stat(nested)).ino;
     const keepInode = (await stat(join(dir, "keep.txt"))).ino;
 
     const incoming = [
@@ -402,14 +422,19 @@ describe("replaceAgentTypeFiles", () => {
     expect(await Bun.file(join(dir, "_all.md")).text()).toBe("new layer\n");
     expect(await Bun.file(join(dir, "helper.md")).text()).toBe("");
     expect((await readdir(dir)).sort()).toEqual(["_all.md", "folder.md", "helper.md", "keep.txt", "symlink.txt"]);
-    expect(await Bun.file(join(dir, "folder.md", "nested.md")).text()).toBe("nested");
+    expect(await Bun.file(nested).text()).toBe("nested");
     expect(await Bun.file(join(dir, "keep.txt")).text()).toBe("local");
     expect(await readlink(join(dir, "symlink.txt"))).toBe("keep.txt");
+    expect(await readlink(directoryLink)).toBe(outside);
+    expect((await stat(outside)).mode & 0o777).toBe(0o500);
+    expect((await stat(outsideChild)).mode & 0o777).toBe(0o750);
+    expect(await readFile(sentinel)).toEqual(Buffer.from("outside"));
+    expect((await stat(sentinel)).mode & 0o777).toBe(0o600);
     expect((await stat(dir)).mode & 0o777).toBe(0o750);
-    const folderMode = (await stat(join(dir, "folder.md"))).mode & 0o777;
-    await chmod(join(dir, "folder.md"), 0o711); // Let fixture teardown remove the nested file.
-    expect(folderMode).toBe(0o511);
-    expect((await stat(join(dir, "folder.md", "nested.md"))).mode & 0o777).toBe(0o640);
+    expect((await stat(folder)).mode & 0o777).toBe(0o511);
+    const nestedStat = await stat(nested);
+    expect(nestedStat.ino).toBe(nestedInode);
+    expect(nestedStat.mode & 0o777).toBe(0o640);
     expect((await stat(join(dir, "_all.md"))).mode & 0o777).toBe(0o640);
     expect((await stat(join(dir, "keep.txt"))).ino).toBe(keepInode);
     expect((await unzip(backup, "-Z1")).toString().trim().split("\n").sort()).toEqual(["_all.md", "obsolete.md"]);

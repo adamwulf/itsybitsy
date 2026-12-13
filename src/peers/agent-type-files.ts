@@ -214,7 +214,9 @@ async function cleanStage(path: string) {
       await rm(path, { recursive: true, force: true });
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code !== "EACCES" && code !== "EPERM") throw error;
+      // Bun on macOS can report ENOTEMPTY on the parent when it cannot
+      // unlink an entry inside a read-only directory.
+      if (code !== "EACCES" && code !== "EPERM" && code !== "ENOTEMPTY") throw error;
       // The old and new directory trees have distinct directory inodes.
       // Make only the discarded directories writable, without changing
       // permissions on hard-linked files or traversing symbolic links.

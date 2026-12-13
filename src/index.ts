@@ -419,7 +419,8 @@ export function hasHelpFlag(args: string[]): boolean {
  * main() picks the most specific available match.
  */
 const COMMAND_HELP: Record<string, string> = {
-  usage: "Usage: ib usage scan [options]\n  Import local usage history and report coverage.",
+  usage: "Usage: ib usage <scan|sync>\n  Scan local usage history or sync snapshots with paired installs.",
+  "usage sync": "Usage: ib usage sync\n  Publish the last local scan and pull paired installs' snapshots through ib watch.",
   "usage scan":
     "Usage: ib usage scan [--json] [--repo <repo>] [--since YYYY-MM-DD] [--timezone <IANA zone>]\n" +
     "                     [--session-root <harness>=<path>] [--rescan]\n" +
@@ -1031,6 +1032,7 @@ function printUsage(): void {
   console.log("  peer remove <name|id>  Remove a paired peer");
   console.log("  export-logs [<machine>]  Copy ib watch logs and coordinator status from this machine and its peers (--out <dir>)");
   console.log("  usage scan           Import local usage history and report coverage");
+  console.log("  usage sync           Publish and pull usage snapshots with paired installs");
   console.log("");
   console.log("Agent Lifecycle:");
   console.log("  new-agent, new      Spawn a new agent");
@@ -1381,6 +1383,17 @@ export async function main() {
     case "usage": {
       if (!args[1]) {
         printCommandHelp("usage");
+        break;
+      }
+      if (args[1] === "sync") {
+        try {
+          const { runUsageSync } = await import("./usage-sync-command");
+          const code = await runUsageSync(args.slice(2));
+          if (code !== 0) process.exitCode = code;
+        } catch (err) {
+          console.error(`Usage sync failed: ${err instanceof Error ? err.message : String(err)}`);
+          process.exitCode = 1;
+        }
         break;
       }
       if (args[1] !== "scan") {

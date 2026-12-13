@@ -124,7 +124,9 @@ import { PeerPoller, type PeerLinkState } from "./poller";
 import { addPeer, cleanPeerName, normalizePeerId, readPeers, removePeer, shortPeerId, type Peer, type RemovePeerResult } from "./store";
 import { cleanMachineName } from "../machine-name";
 import { TransferActivity, type ActiveTransfer } from "./transfer-activity";
-import { requestWatchLog } from "./peer-link";
+import { requestUsageSnapshot, requestWatchLog } from "./peer-link";
+import { UsagePeerCache } from "../usage/peer-cache";
+import { publishedUsagePath, type UsageFreshness } from "../usage/snapshot";
 import type { PeerDenials, PeerLogFile, PeerLogReply, PeerLogWindowRequest } from "./agent-reads";
 import type { AgentDiff, AgentDiffBase } from "./agent-diff";
 import type { AgentProbe } from "../agent-probe";
@@ -195,6 +197,8 @@ export interface PeerServiceDeps {
   reassignCandidates?: PeerResponderDeps["reassignCandidates"];
   /** This machine's watch log files for a peer's `watch-log` request (`ib export-logs`). */
   readWatchLog?: PeerResponderDeps["readWatchLog"];
+  publishedUsagePath?: PeerResponderDeps["publishedUsagePath"];
+  usageCache?: UsagePeerCache;
   /** `S` from a paired dashboard on this machine's agents, and its note (`takeRemoteSnapshot`, `saveRemoteSnapshotNote` in remote-snapshot.ts). */
   takeSnapshot?: PeerResponderDeps["takeSnapshot"];
   saveSnapshotNote?: PeerResponderDeps["saveSnapshotNote"];
@@ -275,6 +279,8 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
     readWatchLog: async (includeCoordinatorStatus) => ({
       name: machine, version: IB_VERSION, files: await readWatchLogFiles({ includeCoordinatorStatus }),
     }),
+    publishedUsagePath: () => publishedUsagePath(),
+    usageCache: new UsagePeerCache(),
     writeRemoteAgents,
     renewLease: renewEndpointLease,
     acquireLock: () => acquireEndpointLock(),
@@ -1005,6 +1011,35 @@ export class PeerService {
     }
   }
 
+  async fetchUsageSnapshot(peerId: string, { signal, verifyClient, onProgress }: OutgoingTransfer = {}): Promise<UsageFreshness> {
+    const cache = this.deps.usageCache;
+    if (!cache) throw new Error("Usage snapshots are unavailable in this ib watch");
+    const peerName = await this.peerName(peerId);
+    if (peerName === null) throw new Error("Machine is no longer paired");
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error("Peer is offline (link disconnected)");
+    if (conn.remoteId !== peerId) throw new Error("Usage snapshot peer identity mismatch");
+    let transfer: ActiveTransfer | undefined;
+    try {
+      const freshness = await cache.refresh(conn.remoteId, sink => requestUsageSnapshot(conn, sink, this.deps.setTimer, signal, {
+        header: (files, bytes) => {
+          transfer = this.transfers.begin({ peerId, peerName, op: "usage-snapshot", direction: "from", files, bytes });
+        },
+        progress: bytes => { transfer?.progress(bytes); onProgress?.(bytes); },
+      }), {
+        now: this.deps.now, signal, verifyClient,
+        commitAllowed: async () => {
+          if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
+        },
+      });
+      transfer?.ok();
+      return freshness;
+    } catch (err) {
+      transfer?.failed(err);
+      throw err;
+    }
+  }
+
   async receiveTracked(...args: Parameters<NonNullable<import("./peer-link").PeerResponderDeps["receiveMessage"]>>) {
     const [header, peer, name, body, options] = args;
     const receive = this.deps.receiveMessage!;
@@ -1525,7 +1560,10 @@ export class PeerService {
           (peer, request, transfer) => this.runRemoteLifecycle(peer, request, "handoff", transfer).then(outcome => outcome.output),
           (peer, { signal, includeCoordinatorStatus }) => this.fetchWatchLog(peer, {
             signal: AbortSignal.any([owner.signal, signal]), includeCoordinatorStatus,
-          }).then(encodeWatchLogOutput))
+          }).then(encodeWatchLogOutput),
+          (peer, transfer) => this.fetchUsageSnapshot(peer, {
+            ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
+          }).then(freshness => JSON.stringify(freshness)))
           .catch(err => this.deps.log(`peer-outbox: ${errorDetail(err)}`))
           .finally(() => { dispatchFinished(); this.outboxPolls.delete(work); });
         this.outboxPolls.add(work);
@@ -1621,6 +1659,7 @@ export class PeerService {
           takeSnapshot: this.deps.takeSnapshot,
           saveSnapshotNote: this.deps.saveSnapshotNote,
           readWatchLog: this.deps.readWatchLog,
+          publishedUsagePath: this.deps.publishedUsagePath,
           transfers: this.transfers,
           terminal: this.deps.terminal,
           paneReaders: this.paneReaders, headerReaders: this.headerReaders, rightPaneReads: this.rightPaneReads,

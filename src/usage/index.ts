@@ -5,7 +5,7 @@ import type { UsageRepo } from "./agents";
 import { mergeEvent, type ParserState } from "./parsers";
 import type { AgentObservation, Diagnostics, Harness, UsageEvent } from "./types";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 3;
 export const PARSER_VERSION = 3;
 export const AGENT_PARSER_VERSION = 4;
 
@@ -123,6 +123,7 @@ export function migrateUsageIndex(db: Database): boolean {
   if (version > SCHEMA_VERSION) throw new Error(`Unsupported usage index schema version ${version}`);
   if (version === SCHEMA_VERSION) return false;
   if (version === 0) db.exec(SCHEMA);
+  db.exec("CREATE TABLE IF NOT EXISTS repo_registry_names (repo_id TEXT PRIMARY KEY, name TEXT NOT NULL)");
   // Reconcile ownership and roles even when every v1 source has already disappeared.
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
   return true;
@@ -132,13 +133,17 @@ export class SourceIndex {
   changed = false;
   constructor(readonly db: Database) {}
 
-  saveRepo(repo: UsageRepo): string {
+  saveRepo(repo: UsageRepo, registryName: string): string {
     const existing = this.db.query<{ canonical_path: string; name: string; stable_id: string | null; available: number }, [string]>(
       "SELECT canonical_path, name, stable_id, available FROM repos WHERE path = ?",
     ).get(repo.path);
     const canonical = !repo.available && existing ? existing.canonical_path : repo.canonicalPath;
     const stable = repo.stableId ?? existing?.stable_id ?? null;
     const id = stable ?? `path:${canonical}`;
+    this.db.query(`
+      INSERT INTO repo_registry_names VALUES (?, ?)
+      ON CONFLICT(repo_id) DO UPDATE SET name = excluded.name WHERE name != excluded.name
+    `).run(id, registryName);
     if (existing?.canonical_path === canonical && existing.name === repo.name && existing.stable_id === stable &&
         existing.available === Number(repo.available)) return id;
     this.db.query(`
@@ -171,8 +176,14 @@ export class SourceIndex {
     ).get(path, kind);
     if (existing && existing.repo_identity !== repoIdentity) {
       this.supersede(existing.id);
-    } else if (existing?.scope === scope && existing.machine === machine && existing.external === Number(external)) {
-      return existing;
+    } else if (existing) {
+      // Moving a checkpoint between configured roots changes discovery, not
+      // the provenance of the observations it already contains.
+      if (existing.parser_version > 0) {
+        machine = existing.machine;
+        external = !!existing.external;
+      }
+      if (existing.scope === scope && existing.machine === machine && existing.external === Number(external)) return existing;
     }
     this.changed = true;
     return this.db.query<SourceRow, [string, string, string, string | null, string | null, string | null, number]>(`
@@ -221,10 +232,10 @@ export class SourceIndex {
   }
 
   replaceObservedEvents(previous: SourceRow, replacement: number, sessionId: string): void {
-    const candidates = this.db.query<{ id: number }, [string, SourceRow["kind"], string, number]>(`
-      SELECT id FROM sources WHERE path = ? AND kind = ?
+    const candidates = this.db.query<{ id: number }, [string, SourceRow["kind"], number, string, number]>(`
+      SELECT id FROM sources WHERE path = ? AND kind = ? AND external = ?
         AND json_extract(parser_state, '$.session.id') = ? AND id != ? ORDER BY observed_at ASC
-    `).all(previous.path, previous.kind, sessionId, replacement);
+    `).all(previous.path, previous.kind, previous.external, sessionId, replacement);
     // A different counter value in the same source at the same logical event
     // is correction evidence. An independently discovered file is just a copy.
     const paired = this.db.query<{

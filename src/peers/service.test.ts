@@ -68,6 +68,11 @@ import { connect } from "node:net";
 import { AGENT_TYPE_PUBLISH_OP, AGENT_TYPE_PUBLISH_PROGRESS_BYTE, AGENT_TYPE_PUBLISH_REPLY_IDLE_MS, encodeAgentTypePublish } from "./agent-type-publish";
 import type { AgentTypePublishSnapshot } from "./agent-type-files";
 import { IDLE_TIMEOUT_MS } from "./transfer-limits";
+import { Database } from "bun:sqlite";
+import { runUsageSync } from "../usage-sync-command";
+import { enumerateUsageSources, peerUsagePath, UsagePeerCache } from "../usage/peer-cache";
+import { migrateUsageIndex, openUsageIndex } from "../usage/index";
+import { cachedUsageFreshness, publishUsageSnapshot, publishedUsagePath, usageDirectory, usageIndexPath } from "../usage/snapshot";
 
 const ID_REMOTE = "c3".repeat(32);
 
@@ -3731,3 +3736,148 @@ describe("watch log copies (ib export-logs)", () => {
     }
   });
 });
+
+test("usage sync publishes local history and independently replaces two peers' snapshots", async () => {
+  const otherId = "d4".repeat(32);
+  const localDir = usageDirectory();
+  const remotes = new Map([[ID_REMOTE, join(home, "remote-1")], [otherId, join(home, "remote-2")]]);
+  const scanTime = "2026-11-02T01:00:00.000Z";
+  async function commitUsage(dir: string, amount: number, at = scanTime) {
+    using db = await openUsageIndex(usageIndexPath(dir));
+    db.transaction(() => {
+      migrateUsageIndex(db);
+      db.exec(`
+        INSERT OR IGNORE INTO repo_history VALUES ('same-repo', '/private/repo', 'Shared', 1);
+        INSERT OR IGNORE INTO agents VALUES (
+          'agent-key', 'local', 'same-repo', 'same-agent', NULL, 'claude', 'anthropic', NULL, 'worker', 'worker', 'declared_type', '{}'
+        );
+        INSERT OR IGNORE INTO sessions VALUES (
+          'session-key', 'local', 'claude', 'anthropic', 'same-session', 'same-repo', 'agent-key', 'session_id', '{"sources":[]}', 'events'
+        );
+      `);
+      db.query(`
+        INSERT OR REPLACE INTO usage_events VALUES (
+          'session-key', 'event', ?, 'sonnet', 0, ?, NULL, NULL, NULL, 0, '{}', '[]', NULL, 0
+        )
+      `).run(at, amount);
+      db.query("INSERT INTO scan_runs(completed_at, options, file_counts, warnings) VALUES (?, '{}', '{}', '[]')").run(at);
+    })();
+  }
+  function output(path: string) {
+    using db = new Database(path, { readonly: true, strict: true });
+    return db.query<{ total: number }, []>("SELECT SUM(output) AS total FROM usage_events").get()!.total;
+  }
+  async function totals() {
+    const sources = await enumerateUsageSources();
+    return sources.map(source => source.kind === "local" ? output(source.indexPath) : output(source.snapshotPath));
+  }
+  await commitUsage(localDir, 7);
+  await commitUsage(remotes.get(ID_REMOTE)!, 11);
+  await commitUsage(remotes.get(otherId)!, 19);
+  await publishUsageSnapshot(remotes.get(ID_REMOTE)!);
+  // The second peer connects before its first publication.
+  await addPeer({ id: ID_REMOTE, name: "Saved Laptop" });
+  await addPeer({ id: otherId, name: "Saved Laptop" });
+
+  const { service, endpoint, clock } = makeService({ pollOutbox: createPeerOutboxPoll(), usageCache: new UsagePeerCache() });
+  let corrupt = false;
+  let truncate = false;
+  endpoint.connectImpl = async id => {
+    const link = createMemoryLink("00".repeat(32), id);
+    const accept = link.b.acceptBi.bind(link.b);
+    link.b.acceptBi = async () => {
+      const stream = await accept();
+      const write = stream.write.bind(stream);
+      let header = false;
+      stream.write = async bytes => {
+        if (!header && bytes[0] === 0) header = true;
+        else if (header && id === ID_REMOTE) {
+          if (truncate) {
+            await stream.finish();
+            return bytes.length;
+          }
+          if (corrupt) {
+            const broken = Uint8Array.from(bytes);
+            broken[0] = broken[0]! ^ 1;
+            return write(broken);
+          }
+        }
+        return write(bytes);
+      };
+      return stream;
+    };
+    void serveTrustedConnection(link.b, {
+      setTimer: createFakeClock().setTimer, peerName: async () => "Desk", log: () => {},
+      snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+      publishedUsagePath: () => publishedUsagePath(remotes.get(id)!),
+    });
+    return serviceConnection(link.a, PEER_ALPN);
+  };
+  const lines: string[] = [];
+  const consoleLog = spyOn(console, "log").mockImplementation((line: string) => { lines.push(line); });
+  try {
+    await service.bootIfPaired();
+    await waitFor(() => service.view().links.filter(link => link.connected).length === 2);
+    const localBytes = Buffer.from(await Bun.file(usageIndexPath()).arrayBuffer());
+    expect(await runUsageSync([])).toBe(1);
+    expect(lines.join("\n")).toContain("No published usage snapshot; no cached snapshot");
+    expect(await totals()).toEqual([7, 11]);
+
+    await publishUsageSnapshot(remotes.get(otherId)!);
+    expect(await runUsageSync([])).toBe(0);
+    expect(await totals()).toEqual([7, 11, 19]);
+    expect(await runUsageSync([])).toBe(0);
+    expect(await totals()).toEqual([7, 11, 19]);
+    expect(output(publishedUsagePath())).toBe(7);
+    expect((await enumerateUsageSources()).slice(1)).toMatchObject([
+      { peerId: ID_REMOTE, name: "Saved Laptop" }, { peerId: otherId, name: "Saved Laptop" },
+    ]);
+
+    const updated = "2026-11-03T01:00:00.000Z";
+    await commitUsage(remotes.get(ID_REMOTE)!, 23, updated);
+    expect(await runUsageSync([])).toBe(0);
+    expect(await totals()).toEqual([7, 11, 19]); // Serving the last publication is scan-free.
+    await publishUsageSnapshot(remotes.get(ID_REMOTE)!);
+    clock.advance(1_000);
+    expect(await runUsageSync([])).toBe(0);
+    expect(await totals()).toEqual([7, 23, 19]);
+    const previous = await cachedUsageFreshness(peerUsagePath(ID_REMOTE));
+    expect(previous).toEqual({ scanCompletedAt: updated, fetchedAt: new Date(clock.now()).toISOString() });
+    const interrupted = new AbortController();
+    await expect(service.fetchUsageSnapshot(ID_REMOTE, {
+      signal: interrupted.signal, onProgress: () => interrupted.abort(new Error("test interrupted")),
+    })).rejects.toThrow("test interrupted");
+
+    corrupt = true;
+    clock.advance(1_000);
+    expect(await runUsageSync([])).toBe(1);
+    expect(lines.join("\n")).toContain("digest mismatch; kept cached snapshot");
+    corrupt = false;
+
+    // A valid transfer digest proves the bytes arrived, not that they form a
+    // supported standalone SQLite snapshot.
+    const remotePath = publishedUsagePath(remotes.get(ID_REMOTE)!);
+    {
+      using unsupported = new Database(remotePath, { create: false });
+      unsupported.exec("PRAGMA user_version = 999");
+    }
+    await expect(service.fetchUsageSnapshot(ID_REMOTE)).rejects.toThrow("Unsupported usage snapshot version 999");
+    await Bun.write(remotePath, Buffer.alloc(4096));
+    await expect(service.fetchUsageSnapshot(ID_REMOTE)).rejects.toThrow("Invalid standalone usage snapshot");
+    await publishUsageSnapshot(remotes.get(ID_REMOTE)!);
+    truncate = true;
+    expect(await runUsageSync([])).toBe(1);
+    expect(lines.join("\n")).toContain("Early EOF");
+    expect(await cachedUsageFreshness(peerUsagePath(ID_REMOTE))).toEqual(previous);
+    expect(await totals()).toEqual([7, 23, 19]);
+    expect(output(publishedUsagePath())).toBe(7);
+    expect(Buffer.from(await Bun.file(usageIndexPath()).arrayBuffer()).equals(localBytes)).toBe(true);
+
+    await service.removePeer(ID_REMOTE);
+    expect(await totals()).toEqual([7, 19]);
+    expect(output(peerUsagePath(ID_REMOTE))).toBe(23);
+  } finally {
+    consoleLog.mockRestore();
+    await service.shutdown();
+  }
+}, 15_000);

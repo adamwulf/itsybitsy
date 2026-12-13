@@ -244,6 +244,17 @@ Keep private keys in `~/.ssh` outside the published directory. On each machine, 
 
 After confirmation, Esc closes setup while the publish continues. Reopen **Peers** to see the progress or per-peer results. Publish again to reach peers that were offline. If a result is unconfirmed, check that peer before retrying.
 
+### Sync historical usage over the peer link
+
+Pair the installs in `ib watch` and keep it open on each machine. Run these commands on each install to collect its local history and publish it for the others.
+
+```sh
+ib usage scan
+ib usage sync
+```
+
+After both installs have published, run `ib usage sync` again on the first one to fetch any snapshot that was unavailable on its first pass. Sync reports the last scan and fetch times for each peer. A failed pull keeps that peer’s last good snapshot.
+
 ### Managing agents on paired machines
 
 In `ib watch`, press `.` to favorite a remote agent or pin a remote-only repo header. Both preferences are saved on this machine.

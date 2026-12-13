@@ -20,7 +20,7 @@ import { captureAgentDiff } from "./agent-diff";
 import { loadIroh, type Iroh } from "./iroh";
 import { listeningOrThrow } from "./test-pair-transport";
 import { generatePairCode } from "./pair-code";
-import { PEER_ALPN, PEER_CLOSE, encodePeerRequest, toRemoteAgents } from "./peer-link";
+import { PEER_ALPN, PEER_CLOSE, encodePeerRequest, requestAgents, requestUsageSnapshot, serveTrustedConnection, toRemoteAgents } from "./peer-link";
 import { lifecycleFixture } from "./test-remote-lifecycle";
 import type { RemoteLifecycleDeps } from "./remote-lifecycle";
 import type { RemoteSpawnDeps } from "./new-agent";
@@ -31,7 +31,7 @@ import { captureLiveDisplayPane, spawnCtx as paneProbe } from "../tmux-poller";
 import { readOutbox } from "../outbox";
 import { setSendSpawnRunner, resetSendSpawnRunner } from "../ib-commands";
 import { makeSpawnResult } from "../test-utils";
-import { PeerService } from "./service";
+import { PeerService, toPairConnection } from "./service";
 import { addPeer, readPeers, removePeer, shortPeerId } from "./store";
 import { readAgentTypePublishSnapshot, replaceAgentTypePublishSnapshot } from "./agent-type-files";
 
@@ -165,6 +165,44 @@ async function bootPair(a: Side, b: Side): Promise<void> {
 }
 
 const link = (side: Side) => side.service.view().links[0];
+
+test("cancelling a stalled usage reply preserves the real iroh connection", async () => {
+  const iroh = await loadIroh();
+  const bind = () => iroh.Endpoint.bind({
+    secretKey: iroh.SecretKey.generate().toBytes(), alpns: [PEER_ALPN],
+    preset: { kind: "local", bindAddr: "127.0.0.1:0" },
+  });
+  const a = await bind();
+  const b = await bind();
+  let serving: Promise<void> | undefined;
+  try {
+    const dial = a.connect(b.id().toString(), PEER_ALPN, b.directAddresses());
+    const remote = toPairConnection(await (await b.acceptNext())!.accept());
+    const conn = toPairConnection(await dial);
+    const abort = new AbortController();
+    const stalled = requestUsageSnapshot(conn, async () => {}, undefined, abort.signal);
+    const unanswered = await remote.acceptBi();
+    expect(JSON.parse(Buffer.from(await unanswered.readToEnd(4096)).toString())).toEqual({ op: "usage-snapshot" });
+    abort.abort(new Error("test cancelled the stalled usage pull"));
+    await expect(stalled).rejects.toThrow("test cancelled the stalled usage pull");
+    await expect(requestUsageSnapshot(conn, async () => {})).rejects.toThrow("Previous usage snapshot stream is still closing");
+    serving = serveTrustedConnection(remote, {
+      peerName: async () => "Desk",
+      snapshot: () => ({ repos: [], agents: [], coordinator: null, questions: [] }),
+      setTimer: (ms, fn) => {
+        const timer = setTimeout(fn, ms);
+        return () => clearTimeout(timer);
+      },
+      log: () => {},
+    });
+    expect(await requestAgents(conn)).toMatchObject({ agents: [] });
+    await unanswered.finish();
+  } finally {
+    await a.close();
+    await b.close();
+    await serving;
+  }
+}, 15_000);
 
 test("publishes agent types and SSH files over a live link with a payload larger than the JSON request cap", async () => {
   const net = makeNetwork(await loadIroh());

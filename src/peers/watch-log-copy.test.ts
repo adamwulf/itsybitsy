@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ATTACHMENT_BODY_PRIORITY, PEER_CLOSE, requestWatchLog, serveTrustedConnection, type PeerResponderDeps } from "./peer-link";
+import { ATTACHMENT_BODY_PRIORITY, PEER_CLOSE, requestAgents, requestUsageSnapshot, requestWatchLog, serveTrustedConnection, type PeerResponderDeps } from "./peer-link";
 import { encodeFrameHeader } from "./send-frame";
 import { createFakeClock, createMemoryLink, type MemoryConnection, type MemoryStream } from "./test-pair-transport";
 import { TRANSFER_PROGRESS_WINDOW_MS, TransferActivity } from "./transfer-activity";
@@ -15,6 +15,28 @@ import {
 const ID_A = "aa".repeat(32);
 const ID_B = "bb".repeat(32);
 const sha256 = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+test("cancelling a usage snapshot waiting for its first reply leaves the peer link usable", async () => {
+  const { a, b } = createMemoryLink(ID_A, ID_B);
+  const abort = new AbortController();
+  const copying = requestUsageSnapshot(a, async () => {}, undefined, abort.signal);
+  const stream = await b.acceptBi();
+  expect(JSON.parse(Buffer.from(await stream.readToEnd(4096)).toString())).toEqual({ op: "usage-snapshot" });
+  abort.abort(new Error("test cancelled the copy"));
+  await expect(copying).rejects.toThrow("test cancelled the copy");
+  const server = serveTrustedConnection(b, {
+    peerName: async () => "Desk",
+    snapshot: () => ({ repos: [], agents: [], coordinator: null, questions: [] }),
+    setTimer: createFakeClock().setTimer,
+    log: () => {},
+  });
+  try {
+    expect(await requestAgents(a, createFakeClock().setTimer)).toMatchObject({ agents: [] });
+  } finally {
+    a.close(0, "done");
+    await server;
+  }
+});
 
 describe("readWatchLogFiles", () => {
   let dir: string;

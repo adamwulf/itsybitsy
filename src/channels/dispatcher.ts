@@ -104,6 +104,7 @@ import { InjectionContext } from "../types";
 import type { AgentCli } from "../agent-cli";
 import { parseCodexContextRemaining } from "../autoprompt-pane";
 import { captureSystemCodexCoordinator, getCoordinatorHome, getSystemClaudeCommandTarget, hasSystemCodexLaunchRecord, isClearedSystemCommandTarget, isCoordinatorRestartCommand } from "../coordinator";
+import { BOUNCE_COMMAND, BOUNCE_STARTED_NOTICE, requestWatchBounceCtx } from "../coordinator";
 import { readClaudeUsage } from "../claude-rate-limits";
 import { TelegramClient, abortableSleep, classifyError, TELEGRAM_GETFILE_LIMIT_BYTES } from "./telegram-client";
 import type { PollOutcome } from "./telegram-client";
@@ -870,6 +871,13 @@ export class TelegramDispatcher {
         continue;
       }
 
+      // Watch control is available even when the coordinator is offline or
+      // waiting for the user to confirm a launch.
+      if (typeof msg.text === "string" && msg.text.trim() === BOUNCE_COMMAND) {
+        await this.dispatchBounce(chatId);
+        continue;
+      }
+
       const normalized = this.normalize(msg);
       if (!normalized) continue;
       // Download any attachment NOW (before grouping/wrapping) so the wrapped
@@ -1252,12 +1260,27 @@ export class TelegramDispatcher {
     }
   }
 
-  /** Reply to the configured chat. Errors are logged, never thrown. The
+  private async dispatchBounce(chatId: string): Promise<void> {
+    try {
+      const result = await requestWatchBounceCtx.fn();
+      if (!result.ok) {
+        await this.replyOnTelegram(`Bounce failed: ${result.stderr}`, chatId);
+      } else if (chatId !== this.chatId) {
+        // The configured chat receives the same acknowledgment via tgsend.
+        await this.replyOnTelegram(BOUNCE_STARTED_NOTICE, chatId);
+      }
+    } catch (err) {
+      logCtx.fn(`Telegram dispatcher: /bounce failed: ${err instanceof Error ? err.message : String(err)}`);
+      await this.replyOnTelegram("Bounce failed. See watch.log for details.", chatId);
+    }
+  }
+
+  /** Reply to the configured chat by default. Errors are logged, never thrown. The
    *  client logs only permanent HTTP failures (the outbox owns retry
    *  logging), so a non-ok answer — a 502 included — is logged here. */
-  private async replyOnTelegram(text: string): Promise<void> {
+  private async replyOnTelegram(text: string, chatId = this.chatId): Promise<void> {
     try {
-      const sent = await this.client.sendMessage({ chat_id: this.chatId, text });
+      const sent = await this.client.sendMessage({ chat_id: chatId, text });
       if (!sent.ok) {
         logCtx.fn(`Telegram dispatcher: replyOnTelegram failed: ${sent.description ?? `HTTP ${sent.status}`}`);
       }

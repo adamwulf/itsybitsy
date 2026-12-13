@@ -2357,6 +2357,8 @@ export async function releaseSystemCoordinator(
 
 /** The signal `ib bounce` sends to make a running `ib watch` quit the way Ctrl+C does. */
 export const BOUNCE_SIGNAL = "SIGUSR2";
+export const BOUNCE_COMMAND = "/bounce";
+export const BOUNCE_STARTED_NOTICE = "ib watch bounce started.";
 
 /**
  * How long `ib watch` waits after BOUNCE_SIGNAL before it quits and stops the
@@ -2411,7 +2413,7 @@ function isIbWatchCommand(command: string): boolean {
  * relaunches an `ib watch` that bounce.sh did not start, so a bounce would
  * leave it, the coordinator and Telegram down.
  */
-export async function bounceWatch(): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
+export async function bounceWatch(expectedPid?: number): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
   const refuse = (stderr: string) => ({ ok: false, exitCode: 1, stdout: "", stderr });
   const ps = async (field: string, pid: number): Promise<string> => {
     const result = await coordinatorSpawnCtx.run(["ps", "-o", `${field}=`, "-p", String(pid)]);
@@ -2428,6 +2430,9 @@ export async function bounceWatch(): Promise<{ ok: boolean; exitCode: number; st
     return refuse(`ib bounce needs exactly one ib watch, but ${watchers.length} are running (pid ${watchers.join(", ")}). Quit the others first.`);
   }
   const pid = watchers[0]!;
+  if (expectedPid !== undefined && pid !== expectedPid) {
+    return refuse("Could not identify this ib watch process for a bounce.");
+  }
   const parent = parseInt(await ps("ppid", pid), 10);
   if (!Number.isInteger(parent) || !isBounceScriptProcess(await ps("command", parent))) {
     return refuse(`ib watch (pid ${pid}) was not started by bounce.sh, so nothing would relaunch it. Start ib watch with ./bounce.sh to use ib bounce.`);
@@ -2449,6 +2454,9 @@ export async function bounceWatch(): Promise<{ ok: boolean; exitCode: number; st
     stderr: "",
   };
 }
+
+/** A dashboard or its Telegram bridge can only bounce its own watcher. */
+export const requestWatchBounceCtx = new InjectionContext(() => bounceWatch(process.pid));
 
 /** Return the mode of this restart only when its own launch reached readiness. */
 export async function restartSystemCoordinator(): Promise<ReadyCoordinatorLaunch["mode"] | null> {

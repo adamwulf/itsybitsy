@@ -40,7 +40,7 @@ import {
 } from "./agent-actions";
 import { FOREST_REPO, FOREST_ROWS, managerForest } from "./test-manager-forest";
 import { addPermissionToSettings, agentSettingsLocalPath, effectiveSpawnCapability } from "../agent-permissions";
-import { setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
+import { requestWatchBounceCtx, setCoordinatorHome, resetCoordinatorHome } from "../coordinator";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { readTeams, createTeam, addMember, removeMember, deleteTeam } from "../teams";
 import { teamLogPath, channelPath, appendChannelMessage, appendTeamLog } from "../team-channel";
@@ -835,6 +835,25 @@ describe("handlePause", () => {
 });
 
 describe("handleSend", () => {
+  test("a send dialog runs /bounce locally and shows the watcher outcome", async () => {
+    let requested = 0;
+    requestWatchBounceCtx.set(async () => {
+      requested++;
+      return { ok: true, exitCode: 0, stdout: "", stderr: "" };
+    });
+    try {
+      const agent = makeAgent({ id: "agent-1", repoPath: sendRepoDir });
+      const { ctx, dialogs, notices } = makeMockCtx({ agent });
+      handleSend(ctx);
+      assertDialog(dialogs[0]!, "textarea").onSubmit(" /bounce ");
+      await waitFor(() => notices.includes("ib watch bounce started."));
+      expect(requested).toBe(1);
+      expect(ctx.dialog).toBeNull();
+    } finally {
+      requestWatchBounceCtx.reset();
+    }
+  });
+
   test("does nothing when no agent selected", () => {
     const { ctx, dialogs } = makeMockCtx({ agent: null });
     handleSend(ctx);

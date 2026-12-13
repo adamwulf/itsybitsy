@@ -69,6 +69,7 @@ import { clampLeftWidthAbsolute } from "./widths";
 import type { RepoHealthReport } from "../health-check";
 import { getResolvableWarnings, resolveHealthWarnings } from "../health-check";
 import { IB_COORDINATOR_SESSION, sanitizeTmuxInput, restartSystemCoordinator, restartSystemCoordinatorFresh, isCoordinatorRestartCommand, checkCoordinatorExists, discardSystemCoordinator, sendSystemCoordinatorEscape } from "../coordinator";
+import { BOUNCE_COMMAND, BOUNCE_STARTED_NOTICE, requestWatchBounceCtx } from "../coordinator";
 import { isValidRepoName, isValidToolList } from "../validation";
 import { listTeams, getTeam } from "../teams";
 import type { Team } from "../teams";
@@ -1290,6 +1291,15 @@ interface SendDialogTarget {
   sendEsc?: () => void;
 }
 
+export async function handleWatchBounce(ctx: Pick<ActionCtx, "setNotice">): Promise<void> {
+  try {
+    const result = await requestWatchBounceCtx.fn();
+    ctx.setNotice(result.ok ? BOUNCE_STARTED_NOTICE : result.stderr, result.ok ? "info" : "error");
+  } catch (err) {
+    ctx.setNotice(`Bounce failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+  }
+}
+
 /**
  * The one send dialog, local and remote. Send with an empty draft closes it
  * with `Send cancelled`, so no attachment is copied. While a send is in
@@ -1314,6 +1324,11 @@ function showSendDialog(ctx: ActionCtx, target: SendDialogTarget) {
       if (dialog.inFlight) return;
       const trimmed = message.trim();
       if (!trimmed) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
+      if (trimmed === BOUNCE_COMMAND) {
+        ctx.closeDialog();
+        void handleWatchBounce(ctx);
+        return;
+      }
       let pending = false;
       let accepted = false;
       const controls: SendDialogControls = {
@@ -1597,6 +1612,11 @@ function handleSendToTeam(ctx: ActionCtx, teamName: string) {
       if (dialog.inFlight) return;
       const trimmed = message.trim();
       if (!trimmed) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
+      if (trimmed === BOUNCE_COMMAND) {
+        ctx.closeDialog();
+        void handleWatchBounce(ctx);
+        return;
+      }
       // A changed draft is a new message — resend to everyone, never skip
       // recipients accepted for a different text.
       if (trimmed !== acceptedKey) { acceptedRecipients.clear(); acceptedKey = trimmed; }
@@ -1645,6 +1665,10 @@ function handleSendToCoordinator(ctx: ActionCtx) {
       ctx.closeDialog();
       const trimmed = message.trim();
       if (!trimmed) { ctx.setNotice("Send cancelled", "info"); return; }
+      if (trimmed === BOUNCE_COMMAND) {
+        void handleWatchBounce(ctx);
+        return;
+      }
       // /restart and /respawn tear down and rebuild the system coordinator with
       // a FRESH session (cleared marker) rather than being typed into Claude's
       // prompt — parity with the Telegram dispatch and the coordinator chat box.
@@ -2956,6 +2980,11 @@ function showMessageInput(ctx: ActionCtx, repo: RepoEntry, destAgent: Agent) {
       if (dialog.inFlight) return;
       if (!message.trim()) { ctx.closeDialog(); ctx.setNotice("Send cancelled", "info"); return; }
       const trimmed = message.trim();
+      if (trimmed === BOUNCE_COMMAND) {
+        ctx.closeDialog();
+        void handleWatchBounce(ctx);
+        return;
+      }
       dialog.inFlight = true;
       void ctx.executeAndRefresh(async () => {
         await promptAndStageAttachmentsIfNeeded({

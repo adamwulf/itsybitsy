@@ -37,14 +37,14 @@ export function waitHintFor(coordinator: boolean): string {
 /**
  * A Bash command whose purpose is to busy-wait. Matched conservatively so a
  * command that merely mentions "sleep" (`grep sleep file`) is not a match:
- *  - the command IS or STARTS WITH `sleep <number>`, or
- *  - a `while`/`until` loop (anchored at start) whose body contains `sleep`.
+ *  - the command IS or STARTS WITH `sleep <number>` or `clocksleep <number>`, or
+ *  - a `while`/`until` loop (anchored at start) whose body contains either one.
  */
 export function isBusyWaitBashCommand(command: string): boolean {
-  // `sleep 45`, `sleep 5 && ib list`, `sleep 30 ; ib status x`.
-  if (/^\s*sleep\s+[0-9.]+/i.test(command)) return true;
-  // `until …; do sleep 5; done`, `while …; do sleep 2; done`.
-  return /^\s*(while|until)\b/i.test(command) && /\bsleep\b/i.test(command);
+  // `sleep 45`, `clocksleep 5 && ib list`, `sleep 30 ; ib status x`.
+  if (/^\s*(clock)?sleep\s+[0-9.]+/i.test(command)) return true;
+  // `until …; do sleep 5; done`, `while …; do clocksleep 2; done`.
+  return /^\s*(while|until)\b/i.test(command) && /\b(clock)?sleep\b/i.test(command);
 }
 
 /** A tool call whose purpose is to wait: Monitor, or a busy-wait Bash command. */

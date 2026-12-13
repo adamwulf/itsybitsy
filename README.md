@@ -342,14 +342,16 @@ Press `?` in the dashboard for this list.
 
 `ib state --cleanup` finds and kills orphaned tmux sessions and processes; add `--dry-run` to preview.
 
-`ib usage scan` imports local agent metadata and Claude Code, Codex, and Antigravity CLI sessions into the private SQLite index at `~/.itsybitsy/usage/index.sqlite`. Imported history remains available after source logs expire. Run it independently of `ib watch`.
+`ib usage scan` imports local agent metadata and Claude Code, Codex, and Antigravity CLI sessions into the private SQLite index at `~/.itsybitsy/usage/index.sqlite`. It reads native logs and retained agent transcripts, and reconciles copies of the same session. Imported history remains available after source logs expire. Run it independently of `ib watch`.
 
 ```sh
 ib usage scan --repo itsybitsy --since 2026-11-01 --json
 ib usage scan --session-root codex=/Volumes/Backup/codex/sessions --rescan
 ```
 
-Repeat `--repo` to scope the report and agent metadata scan to several registered repos. Shared transcript roots can still contribute to file counts and warnings. Repeat `--session-root` with a Claude projects directory, a Codex sessions or archived sessions directory, or an agy brain directory. These roots supplement the standard locations. `--rescan` forces a refresh of the selected sources. Daily and monthly boundaries default to `America/Chicago` and accept an override with `--timezone`.
+The default report includes indexed history for previously registered repos. Repeat `--repo` to scope the report and agent metadata scan to several currently registered repos. Shared transcript roots can still contribute to file counts and warnings. Repeat `--session-root` with a Claude projects directory, a Codex sessions or archived sessions directory, or an agy brain directory. These roots supplement the standard locations. Claude discovery uses `CLAUDE_CONFIG_DIR` when set. `--rescan` forces a refresh of the selected sources. Daily and monthly boundaries default to `America/Chicago` and accept an override with `--timezone`.
+
+The JSON report includes the recorded agent type and the operational role of attributed usage. Review and mixed review assignments appear in `agents.reviewWorkloads`. `sessionCoverage` groups sessions by harness and first observed month and shows how many had measured usage or records with missing counters. File warnings describe the individual copies read by the scan.
 
 Agent coverage describes the agents created in the reporting window. Session matches, metering availability, and attribution use all indexed dates. When repository metadata coverage is incomplete, a working directory can establish the repo while the owner remains unresolved. Token totals use recorded event times, so they can include work by agents created earlier. Usage with an unknown date or interval appears in a separate unbucketed total even when `--since` is set. The summary shows cache reads and writes alongside input and output. Claude input includes both cache reads and cache writes. Codex input includes cached input, and output includes reasoning. Codex rollouts can be plain `.jsonl` or Zstandard-compressed `.jsonl.zst`. LM Studio desktop files appear in the inventory, with token usage from LM Studio and Fugu Codex sessions included through their rollouts.
 

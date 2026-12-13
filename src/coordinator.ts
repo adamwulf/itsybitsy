@@ -1061,7 +1061,8 @@ function readSystemCodexLaunch(home = itsybitsyHome()): SystemCodexPane | null {
   return { model, ibBinaryPath, launchId, panePid, startedAt, resumeId, executable, socket, paneId };
 }
 
-function readSystemCodexSession(home = itsybitsyHome()): SystemCodexSession | null {
+/** Read the last verified SessionStart identity, independently of pane liveness. */
+export function readSystemCodexSession(home = itsybitsyHome()): SystemCodexSession | null {
   const record = readCoordinatorRecord(codexSessionPath(home));
   if (!record) return null;
   const { model, launchId, sessionId, hookReady } = record;

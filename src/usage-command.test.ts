@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFile, mkdir, rename, stat, unlink } from "node:fs/promises";
+import { appendFile, mkdir, rename, rm, stat, unlink, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createCliFixture, type CliFixture } from "./test-cli-runner";
@@ -14,13 +14,13 @@ const eventTime = "2026-11-02T01:00:00Z";
 const sessionId = "9bd8be73-7d03-4e24-9fad-c70069a46ba1";
 const line = (value: unknown) => JSON.stringify(value) + "\n";
 
-async function write(path: string, contents: string): Promise<void> {
+async function write(path: string, contents: string | Uint8Array): Promise<void> {
   await mkdir(dirname(path), { recursive: true });
   await Bun.write(path, contents);
 }
 
-async function scan(fixture: CliFixture, args: string[] = []): Promise<UsageReport> {
-  const result = await fixture.run(["usage", "scan", "--json", ...args]);
+async function scan(fixture: CliFixture, args: string[] = [], env?: Record<string, string>): Promise<UsageReport> {
+  const result = await fixture.run(["usage", "scan", "--json", ...args], { env });
   expect(result.stderr).toContain("Reconciling session ownership and usage");
   expect(result.exitCode).toBe(0);
   return JSON.parse(result.stdout);
@@ -37,6 +37,371 @@ function claude(id: string, output: number, cwd: string, session = sessionId) {
 }
 
 describe("ib usage scan", () => {
+  test("imports retained Claude copies through a configured Claude home and verifies archive identity", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const custom = join(fixture.root, "claude-config");
+      const env = { CLAUDE_CONFIG_DIR: custom };
+      const archive = join(repo, ".ittybitty", "archive", "20261102-040000-review");
+      const transcript = join(archive, "transcript.jsonl");
+      const cwd = join(repo, ".ittybitty", "agents", "review", "repo");
+      const oldSession = "deadcafe-0011-2233-4455-66778899aabb";
+      await write(join(archive, "meta.json"), line({
+        id: "review", model: "claude:sonnet", session_id: oldSession, transcript: { sessionId },
+        created: agentCreated, agentType: "code-auditor", worker: true, prompt: "Review the change.",
+      }));
+      const response = claude("archive-only", 16, cwd);
+      await write(transcript, JSON.stringify(response));
+      await write(join(fixture.home, ".claude", "projects", "default", "ignored.jsonl"),
+        line(claude("outside-config", 90, repo, "different")));
+      const first = await scan(fixture, [], env);
+      expect(first.tokens.agent.output).toBe(16);
+      expect(first.tokens.standalone.output).toBeNull();
+      expect(first.usage).toMatchObject([{ agentType: "code-auditor", role: "worker" }]);
+      expect(first.agents.reviewWorkloads).toEqual([{ kind: "reviewer", source: "assignment_inferred", count: 1 }]);
+
+      const native = join(custom, "projects", "checkout", `${sessionId}.jsonl`);
+      await write(native, line(response));
+      const both = await scan(fixture, [], env);
+      expect(both.files).toMatchObject({ new: 1, unchanged: 2 });
+      expect(both.usage).toEqual(first.usage);
+      const repeat = await scan(fixture, [], env);
+      expect(repeat.files).toMatchObject({ new: 0, updated: 0, unchanged: 3 });
+      expect(repeat.usage).toEqual(both.usage);
+
+      await Bun.write(native, line(claude("archive-only", 4, cwd)));
+      expect((await scan(fixture, [], env)).tokens.agent.output).toBe(4);
+      await unlink(native);
+      const retained = await scan(fixture, [], env);
+      expect(retained.files.retained).toBe(1);
+      expect(retained.tokens.agent.output).toBe(4);
+
+      await Bun.write(transcript, line(claude("wrong-identity", 100, cwd, oldSession)));
+      const mismatch = await scan(fixture, [], env);
+      expect(mismatch.warnings).toContainEqual({ code: "unverified-archive-session", path: transcript });
+      expect(mismatch.tokens.agent.output).toBe(4);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("deduplicates an archive-only agy conversation and distinguishes counter and date gaps", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const id = "aaabbbbb-1111-2222-3333-444444444444";
+      const archive = join(repo, ".itsybitsy", "archive", "20261102-040000-agy");
+      const file = join(archive, "transcript.jsonl");
+      await write(join(archive, "meta.json"), line({ id: "agy", model: "agy:default", agy_conversation_id: id, created: agentCreated }));
+      const step = { type: "PLANNER_RESPONSE", model: "gemini" };
+      const contents = line({ ...step, step_index: 0, created_at: eventTime, output_tokens: 0 }) +
+        line({ ...step, step_index: 1, created_at: eventTime }) +
+        line({ ...step, step_index: 2, output_tokens: 3 });
+      await write(file, contents);
+      const first = await scan(fixture);
+      expect(first.tokens.agent).toMatchObject({ input: null, output: 0 });
+      expect(first.unbucketed.agent.output).toBe(3);
+      expect(first.sessionCoverage).toEqual([
+        { harness: "agy", firstObservedMonth: "2026-11", sessions: 1, withTokens: 1, withMissingCounters: 1 },
+      ]);
+      const native = join(fixture.home, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs", "transcript_full.jsonl");
+      await write(native, contents + line({ ...step, step_index: 1, created_at: eventTime, output_tokens: 0 }));
+      const both = await scan(fixture);
+      expect(both.tokens).toEqual(first.tokens);
+      expect(both.sessionCoverage).toEqual([
+        { harness: "agy", firstObservedMonth: "2026-11", sessions: 1, withTokens: 1, withMissingCounters: 0 },
+      ]);
+      await unlink(native);
+      const repeat = await scan(fixture);
+      expect(repeat.usage).toEqual(both.usage);
+      expect(repeat.sessionCoverage).toEqual(both.sessionCoverage);
+      await fixture.writeRegistry({ version: 1, repos: [] });
+      await rm(repo, { recursive: true });
+      const unregistered = await scan(fixture);
+      expect(unregistered.usage).toEqual(both.usage);
+      expect(unregistered.scope.repos).toMatchObject([{ registered: false, available: null }]);
+      expect(unregistered.files.retained).toBe(3);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("uses a newer Claude copy and preserves the origin of responses from a copied prefix", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const parent = "cdcdcdcd-1111-2222-3333-444444444444";
+      const archive = join(repo, ".itsybitsy", "archive", "20261102-040000-agent");
+      const file = join(archive, "transcript.jsonl");
+      await write(join(archive, "meta.json"), line({ id: "agent", session_id: sessionId, model: "claude:sonnet" }));
+      await write(file, line(claude("copied-prefix", 7, repo, parent)) + line(claude("corrected", 16, repo)));
+      const native = join(fixture.home, ".claude", "projects", "checkout", `${sessionId}.jsonl`);
+      await write(native, line(claude("corrected", 4, repo)));
+      const older = new Date("2026-11-02T03:00:00Z");
+      const newer = new Date("2026-11-03T03:00:00Z");
+      await utimes(file, older, older);
+      await utimes(native, older, older);
+      const ambiguous = await scan(fixture);
+      expect(ambiguous.warnings).toContainEqual({ code: "conflicting-transcript-copy", path: file, count: 1 });
+      await utimes(native, newer, newer);
+      const first = await scan(fixture);
+      expect(first.tokens.agent.output).toBe(4);
+      expect(first.tokens.standalone.output).toBe(7);
+      const scoped = await scan(fixture, ["--repo", "alpha"]);
+      expect(scoped.tokens.standalone.output).toBe(7);
+      const laterArchive = join(repo, ".itsybitsy", "archive", "20261103-040000-agent");
+      await write(join(laterArchive, "meta.json"), await Bun.file(join(archive, "meta.json")).text());
+      await write(join(laterArchive, "transcript.jsonl"), line(claude("corrected", 4, repo)));
+      expect((await scan(fixture)).tokens).toEqual(first.tokens);
+      await unlink(native);
+      expect((await scan(fixture)).usage).toEqual(first.usage);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("applies agy date and counter corrections against retained copies", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const archive = join(repo, ".itsybitsy", "archive", "20261102-040000-agent");
+      const file = join(archive, "transcript.jsonl");
+      await write(join(archive, "meta.json"), line({ id: "agent", agy_conversation_id: sessionId, model: "agy:default" }));
+      const native = join(fixture.home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+      const step = (step_index: number, created_at: string, output_tokens?: number) =>
+        line({ type: "PLANNER_RESPONSE", model: "gemini", step_index, created_at, output_tokens });
+      const december = "2026-12-02T01:00:00Z";
+      await write(file, step(0, eventTime, 7));
+      await write(native, step(0, eventTime, 7));
+      expect((await scan(fixture)).tokens.agent.output).toBe(7);
+      await Bun.write(native, step(0, december, 7));
+      const dated = await scan(fixture, ["--since", "2026-12-01"]);
+      expect(dated.tokens.agent.output).toBe(7);
+      expect(dated.sessionCoverage).toMatchObject([{ firstObservedMonth: "2026-12", withTokens: 1 }]);
+      await Bun.write(native, step(0, december) + step(1, december, 2));
+      const corrected = await scan(fixture);
+      expect(corrected.tokens.agent.output).toBe(2);
+      expect(corrected.sessionCoverage).toMatchObject([{ firstObservedMonth: "2026-12", withTokens: 1, withMissingCounters: 1 }]);
+      await unlink(native);
+      const retained = await scan(fixture);
+      expect(retained.tokens).toEqual(corrected.tokens);
+      expect(retained.sessionCoverage).toEqual(corrected.sessionCoverage);
+
+      await unlink(corrected.indexPath);
+      await write(native, step(0, december) + step(1, december, 2));
+      const before = new Date("2026-11-02T01:00:00Z");
+      const after = new Date(december);
+      await utimes(file, before, before);
+      await utimes(native, after, after);
+      const fresh = await scan(fixture);
+      expect(fresh.tokens).toEqual(corrected.tokens);
+      expect(fresh.sessionCoverage).toEqual(corrected.sessionCoverage);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("keeps agy workspace hints tied to the store containing the transcript", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const alpha = await fixture.addRepo("alpha");
+      const beta = await fixture.addRepo("beta");
+      const local = join(fixture.home, ".gemini", "antigravity-cli", "brain");
+      const backup = join(fixture.root, "backup", "brain");
+      await write(join(local, sessionId, ".system_generated", "logs", "transcript_full.jsonl"),
+        line({ type: "PLANNER_RESPONSE", step_index: 0, created_at: eventTime, output_tokens: 7 }));
+      await mkdir(backup, { recursive: true });
+      const summarize = (root: string, workspace: string) => {
+        const db = new Database(join(dirname(root), "conversation_summaries.db"));
+        try {
+          db.exec("CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT)");
+          db.query("INSERT INTO conversation_summaries VALUES (?, ?, NULL)").run(sessionId, JSON.stringify([pathToFileURL(workspace).href]));
+        } finally {
+          db.close();
+        }
+      };
+      summarize(backup, beta);
+      const backupArgs = ["--session-root", `agy=${backup}`];
+      const unrelated = await scan(fixture, backupArgs);
+      expect(unrelated.usage).toMatchObject([{ repoId: null, tokens: { output: 7 } }]);
+      expect((await scan(fixture, ["--repo", "beta", ...backupArgs])).tokens.standalone.output).toBeNull();
+      summarize(local, alpha);
+      const before = await scan(fixture, ["--repo", "alpha"]);
+      expect(before.tokens.standalone.output).toBe(7);
+      const imported = await scan(fixture, ["--repo", "alpha", ...backupArgs]);
+      expect(imported.usage).toEqual(before.usage);
+      expect((await scan(fixture, ["--repo", "alpha"])).usage).toEqual(before.usage);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("preserves a newer archive measurement of zero over a retained agy record without counters", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const archive = join(repo, ".itsybitsy", "archive", "20261102-040000-agent");
+      const file = join(archive, "transcript.jsonl");
+      const native = join(fixture.home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+      const step = { type: "PLANNER_RESPONSE", model: "gemini", step_index: 0, created_at: eventTime };
+      await write(native, line(step));
+      const before = new Date("2026-11-02T01:00:00Z");
+      const after = new Date("2026-11-02T04:00:00Z");
+      await utimes(native, before, before);
+      expect((await scan(fixture)).tokens.standalone.output).toBeNull();
+      await unlink(native);
+
+      await write(join(archive, "meta.json"), line({ id: "agent", agy_conversation_id: sessionId, model: "agy:default" }));
+      await write(file, line({ ...step, output_tokens: 0 }));
+      await utimes(file, after, after);
+      const retired = await scan(fixture);
+      expect(retired.tokens.agent.output).toBe(0);
+      expect(retired.sessionCoverage).toMatchObject([{ withTokens: 1, withMissingCounters: 0 }]);
+      expect((await scan(fixture)).usage).toEqual(retired.usage);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("reconciles compressed Codex agent archives through provider switches and forks", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const archive = join(repo, ".itsybitsy", "archive", "20261102-040000-codex");
+      const file = join(archive, "transcript.jsonl.zst");
+      await write(join(archive, "meta.json"), line({
+        id: "codex", model: "codex:o3", transcript: { sessionId }, agentType: "manager", created: agentCreated,
+      }));
+      const codex = (type: string, payload: object, timestamp = eventTime) => line({ type, timestamp, payload });
+      const cwd = join(repo, ".itsybitsy", "agents", "codex", "repo");
+      const request = (thread_id: string, response_id: string, output_tokens: number, model: string, timestamp?: string) =>
+        codex("token_usage_record", { thread_id, response_id, usage: { output_tokens }, model }, timestamp);
+      const meta = codex("session_meta", { id: sessionId, cwd, model_provider: "openai" });
+      const openai = request(sessionId, "first", 7, "o3");
+      const switched = codex("event_msg", { type: "thread_settings_applied", thread_id: sessionId,
+        thread_settings: { model_provider_id: "itsybitsy_lmstudio", model: "local" } });
+      const local = request(sessionId, "second", 4, "local");
+      const native = join(fixture.home, ".codex", "sessions", "rollout.jsonl");
+      const quota = codex("event_msg", { type: "token_count", info: null, rate_limits: { primary: { used_percent: 2 } } });
+      await write(file, Bun.zstdCompressSync(meta + openai + switched + local + quota));
+      await write(native, meta + openai + switched + local + quota);
+      const december = "2026-12-02T01:00:00Z";
+      await write(join(fixture.home, ".codex", "sessions", "fork.jsonl"),
+        codex("session_meta", { id: "fork", cwd: repo, model_provider: "sakana", forked_from_id: sessionId }, december) +
+        openai + request("fork", "third", 2, "fugu-model", december));
+      const both = await scan(fixture);
+      expect(both.tokens.agent.output).toBe(11);
+      expect(both.tokens.standalone.output).toBe(2);
+      expect(both.sessionCoverage).toEqual([
+        { firstObservedMonth: "2026-11", harness: "codex", sessions: 1, withTokens: 1, withMissingCounters: 0 },
+        { firstObservedMonth: "2026-12", harness: "codex", sessions: 1, withTokens: 1, withMissingCounters: 0 },
+      ]);
+      expect((await scan(fixture, ["--since", "2026-12-01"])).sessionCoverage).toEqual(both.sessionCoverage.slice(1));
+      expect(both.usage).toEqual(expect.arrayContaining([
+        expect.objectContaining({ role: "manager", provider: "openai", model: "o3" }),
+        expect.objectContaining({ role: "manager", provider: "lmstudio", model: "local" }),
+        expect.objectContaining({ provider: "fugu", model: "fugu-model" }),
+      ]));
+      await unlink(native);
+      expect((await scan(fixture)).usage).toEqual(both.usage);
+      const repeat = await scan(fixture);
+      expect(repeat.files).toMatchObject({ updated: 0, new: 0, unchanged: 3, retained: 1 });
+      expect(repeat.usage).toEqual(both.usage);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("includes verified Codex coordinators and keeps older system-workspace sessions unresolved", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const system = join(fixture.home, ".itsybitsy");
+      const marker = join(system, "coordinator-codex-session.json");
+      const repoId = "cdcdcdcd-1111-2222-3333-444444444444";
+      const olderId = "acacacac-1111-2222-3333-444444444444";
+      const standaloneId = "bcbcbcbc-1111-2222-3333-444444444444";
+      const childId = "aeaeaeae-1111-2222-3333-444444444444";
+      await fixture.addAgent(repo, "alpha", {
+        worktree: false, agentType: "repo-coordinator", worker: false, created: agentCreated,
+        model: "codex:o3", transcript: { sessionId: repoId },
+      });
+      for (const [id, cwd, output] of [
+        [sessionId, system, 8], [olderId, system, 3], [repoId, repo, 5], [standaloneId, repo, 2], [childId, system, 4],
+      ] as const) {
+        await write(join(fixture.home, ".codex", "sessions", `${id}.jsonl`),
+          line({ type: "session_meta", timestamp: eventTime, payload: {
+            id, cwd, model_provider: "openai", ...(id === childId && { parent_thread_id: sessionId }),
+          } }) +
+          line({ type: "token_usage_record", timestamp: eventTime, payload: {
+            thread_id: id, response_id: "response", model: "o3", usage: { output_tokens: output },
+          } }));
+      }
+      const unresolved = await scan(fixture);
+      expect(unresolved.scope.systemCoordinator).toBe(true);
+      expect(unresolved.tokens.agent.output).toBe(5);
+      expect(unresolved.tokens.unresolved.output).toBe(15);
+      expect(unresolved.tokens.standalone.output).toBe(2);
+
+      await write(marker, line({ sessionId, model: "codex:o3", launchId: olderId, hookReady: true, capturedAt: Date.now() }));
+      const verified = await scan(fixture);
+      expect(verified.files).toEqual({ new: 0, updated: 0, unchanged: 6, unreadable: 0, retained: 0 });
+      expect(verified.tokens.agent.output).toBe(17);
+      expect(verified.tokens.unresolved.output).toBe(3);
+      expect(verified.usage).toEqual(expect.arrayContaining([
+        expect.objectContaining({ owner: "agent", role: "coordinator", agentType: "system-coordinator", tokens: expect.objectContaining({ output: 12 }) }),
+        expect.objectContaining({ owner: "agent", role: "coordinator", agentType: "repo-coordinator", tokens: expect.objectContaining({ output: 5 }) }),
+      ]));
+      await write(marker, line({ sessionId: olderId, model: "codex:o3", launchId: olderId, hookReady: true, capturedAt: Date.now() }));
+      expect((await scan(fixture)).tokens.agent.output).toBe(20);
+      await unlink(marker);
+      const retained = await scan(fixture);
+      expect(retained.tokens.agent.output).toBe(20);
+      expect(retained.tokens.unresolved.output).toBeNull();
+      expect((await scan(fixture, ["--repo", "alpha"])).tokens.agent.output).toBe(5);
+      const db = new Database(retained.indexPath, { readonly: true });
+      try {
+        expect(db.query("SELECT attribution FROM sessions WHERE session_id = ?").get(repoId)).toEqual({ attribution: "session_id" });
+        expect(db.query("SELECT attribution FROM sessions WHERE session_id = ?").get(childId)).toEqual({ attribution: "parent_session" });
+      } finally {
+        db.close();
+      }
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("backfills operational roles from retained v1 observations", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const agent = await fixture.addAgent(repo, "auditor", { agentType: "worker", prompt: "Review this change." });
+      const first = await scan(fixture);
+      await unlink(join(agent.agentDir, "meta.json"));
+      expect((await scan(fixture)).files.retained).toBe(1);
+      const db = new Database(first.indexPath);
+      try {
+        db.exec(`
+          PRAGMA user_version = 1;
+          UPDATE sources SET parser_version = 3, agent = json_set(json_remove(agent, '$.reviewWorkload'),
+            '$.role', 'reviewer', '$.roleSource', 'assignment_inferred') WHERE kind = 'agent';
+          UPDATE agents SET role = 'reviewer', role_source = 'assignment_inferred',
+            observation = json_set(json_remove(observation, '$.reviewWorkload'), '$.role', 'reviewer', '$.roleSource', 'assignment_inferred');
+        `);
+        const backfill = await scan(fixture);
+        expect(backfill.files.updated).toBe(0);
+        expect(backfill.agents.effectiveRole).toEqual({ worker: 1 });
+        expect(backfill.agents.reviewWorkloads).toEqual([{ kind: "reviewer", source: "assignment_inferred", count: 1 }]);
+        expect(db.query("SELECT declared_type, role FROM agents").get()).toEqual({ declared_type: "worker", role: "worker" });
+      } finally {
+        db.close();
+      }
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   test("validates dates, timezones, roots and missing operands", async () => {
     expect(parseUsageScanArgs(["--since", "2024-02-29"]).since).toBe("2024-02-29");
     expect(() => parseUsageScanArgs(["--since", "2026-02-29"])).toThrow("valid YYYY-MM-DD");
@@ -85,7 +450,8 @@ describe("ib usage scan", () => {
 
       const first = await scan(fixture);
       expect(first.agents.total).toBe(2);
-      expect(first.agents.effectiveRole).toEqual({ reviewer: 1, worker: 1 });
+      expect(first.agents.effectiveRole).toEqual({ worker: 2 });
+      expect(first.agents.reviewWorkloads).toEqual([{ kind: "reviewer", source: "assignment_inferred", count: 1 }]);
       expect(first.tokens.agent).toMatchObject({ input: 46, output: 12 });
       expect(first.tokens.standalone.output).toBe(9);
       expect(first.warnings).toContainEqual({ code: "missing-meta", path: join(repo, ".itsybitsy", "agents", "missing", "meta.json") });
@@ -247,6 +613,7 @@ describe("ib usage scan", () => {
         summaries.query("INSERT INTO conversation_summaries VALUES (?, ?, ?)").run(
           "agy-three", JSON.stringify([pathToFileURL(repo).href]), "agy-one",
         );
+        summaries.query("INSERT INTO conversation_summaries VALUES (?, ?, ?)").run("agy-summary-only", "[]", null);
       } finally {
         summaries.close();
       }
@@ -261,8 +628,16 @@ describe("ib usage scan", () => {
         .toEqual(["model-a", "model-b", "model-c", "unknown"]);
       expect(report.usage.find(row => row.model === "model-c")?.provider).toBe("fugu");
       expect(report.harnessCoverage).toContainEqual({ harness: "agy", provider: "google", agents: 2, matched: 2, withTokens: 1 });
+      expect(report.sessionCoverage).toContainEqual({
+        harness: "agy", firstObservedMonth: null, sessions: 1, withTokens: 0, withMissingCounters: 0,
+      });
       expect(report.harnessCoverage).toContainEqual({ harness: "codex", provider: "lmstudio", agents: 1, matched: 1, withTokens: 1 });
-      expect(report.agents.effectiveRole).toEqual({ unknown: 1, reviewer: 2 });
+      expect(report.agents.effectiveRole).toEqual({ worker: 1, unknown: 2 });
+      expect(report.agents.reviewWorkloads).toEqual(expect.arrayContaining([
+        { kind: "mixed", source: "assignment_inferred", count: 1 },
+        { kind: "reviewer", source: "assignment_inferred", count: 1 },
+        { kind: "reviewer", source: "declared_type", count: 1 },
+      ]));
       expect(report.attribution.unknownMachine).toBe(1);
       expect(report.inventory.lmStudio).toEqual({ conversations: 1, serverLogs: 1 });
     } finally {
@@ -327,8 +702,15 @@ describe("ib usage scan", () => {
       expect(reused.tokens.agent.output).toBe(6);
       await Bun.write(stableId, "bbbbbbbb");
       const recreated = await scan(fixture);
-      expect(recreated.agents.total).toBe(1);
-      expect(recreated.tokens.agent.output).toBeNull();
+      expect(recreated.agents.total).toBe(3);
+      expect(recreated.tokens.agent.output).toBe(6);
+      expect(recreated.scope.repos).toMatchObject([{ id: "bbbbbbbb", registered: true }, { id: "aaaaaaaa", registered: false }]);
+      expect((await scan(fixture, ["--repo", "alpha"])).tokens.agent.output).toBeNull();
+      await fixture.writeRegistry({ version: 1, repos: [] });
+      const unregistered = await scan(fixture);
+      expect(unregistered.tokens.agent.output).toBe(6);
+      expect(unregistered.agents.total).toBe(3);
+      expect(unregistered.scope.repos.every(repo => !repo.registered)).toBe(true);
       const db = new Database(recreated.indexPath, { readonly: true });
       try {
         expect(db.query("SELECT repo_id, COUNT(*) AS count FROM agents GROUP BY repo_id ORDER BY repo_id").all())

@@ -1,6 +1,10 @@
 export type Harness = "claude" | "codex" | "agy";
-export type Role = "coordinator" | "reviewer" | "manager" | "worker" | "unknown";
-export type RoleSource = "coordinator_identity" | "declared_type" | "assignment_inferred" | "legacy_worker" | "unknown";
+export type Role = "coordinator" | "manager" | "worker" | "unknown";
+export type RoleSource = "coordinator_identity" | "declared_type" | "legacy_worker" | "unknown";
+export interface ReviewWorkload {
+  kind: "reviewer" | "mixed";
+  source: "declared_type" | "assignment_inferred";
+}
 
 export interface AgentObservation {
   id: string;
@@ -16,10 +20,12 @@ export interface AgentObservation {
   role: Role;
   roleSource: RoleSource;
   roleConfidence: "high" | "inferred" | null;
+  reviewWorkload?: ReviewWorkload;
   configuredModel: string | null;
   harness: Harness;
   provider: string;
   sessions: Partial<Record<Harness, string>>;
+  transcriptSessionId?: string;
   sessionHistory?: { harness: Harness; id: string }[];
 }
 

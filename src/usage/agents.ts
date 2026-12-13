@@ -5,7 +5,8 @@ import { isCoordinatorType } from "../coordinator-type-names";
 import { archiveDir, agentsDir, legacyRuntimeDir, repoIdFile } from "../runtime-names";
 import { isRepoId } from "../repo-id";
 import { repoDisplayName, type RepoEntry } from "../registry";
-import { asObject, asString, utcTime, type AgentObservation, type Harness, type Role, type RoleSource } from "./types";
+import { isValidSessionId } from "../validation";
+import { asObject, asString, utcTime, type AgentObservation, type Harness, type ReviewWorkload, type Role, type RoleSource } from "./types";
 
 export interface UsageRepo {
   path: string;
@@ -69,19 +70,25 @@ function assignmentRole(prompt: string | null): "reviewer" | "mixed" | null {
   return IMPLEMENTATION_TASK.test(assignment) ? "mixed" : "reviewer";
 }
 
-function classify(
-  id: string, type: string | null, worker: boolean | null, task: "reviewer" | "mixed" | null,
+export function classifyRole(
+  id: string, type: string | null, worker: boolean | null,
 ): Pick<AgentObservation, "role" | "roleSource" | "roleConfidence"> {
   const role = (role: Role, roleSource: RoleSource, roleConfidence: AgentObservation["roleConfidence"]) =>
     ({ role, roleSource, roleConfidence });
   if (id === "@system" || id === "coordinator") return role("coordinator", "coordinator_identity", "high");
   if (isCoordinatorType(type)) return role("coordinator", "declared_type", "high");
-  if (type === "reviewer") return role("reviewer", "declared_type", "high");
-  if (task === "reviewer") return role("reviewer", "assignment_inferred", "inferred");
-  if (task === "mixed") return role("unknown", "assignment_inferred", "inferred");
   if (type === "manager" || type === "worker") return role(type, "declared_type", "high");
-  if (!type && worker !== null) return role(worker ? "worker" : "manager", "legacy_worker", "inferred");
+  if (worker !== null) return role(worker ? "worker" : "manager", "legacy_worker", "inferred");
   return role("unknown", "unknown", null);
+}
+
+export function reviewWorkload(agent: AgentObservation): ReviewWorkload | undefined {
+  if (agent.reviewWorkload) return agent.reviewWorkload;
+  // Retained metadata can outlive the file, including old index observations.
+  if (agent.declaredType === "reviewer") return { kind: "reviewer", source: "declared_type" };
+  if (String(agent.roleSource) === "assignment_inferred") {
+    return { kind: String(agent.role) === "reviewer" ? "reviewer" : "mixed", source: "assignment_inferred" };
+  }
 }
 
 export function needsSavedPrompt(meta: Record<string, unknown>): boolean {
@@ -93,6 +100,9 @@ export function needsSavedPrompt(meta: Record<string, unknown>): boolean {
 
 export function sessionIds(agent: AgentObservation): { harness: Harness; id: string }[] {
   const sessions = Object.entries(agent.sessions).map(([harness, id]) => ({ harness: harness as Harness, id }));
+  if (agent.transcriptSessionId && agent.transcriptSessionId !== agent.sessions[agent.harness]) {
+    sessions.push({ harness: agent.harness, id: agent.transcriptSessionId });
+  }
   return [...sessions, ...agent.sessionHistory ?? []];
 }
 
@@ -133,11 +143,17 @@ export function parseAgent(
     (retirement?.archiveKey === undefined || retirement.archiveKey === archiveKey)
     ? utcTime(retirement?.retiredAt) : null;
   const archiveLocalTime = !manifestTime && archiveKey ? folderTime(archiveKey) : null;
+  const reported = asString(asObject(meta.transcript)?.sessionId);
+  const role = classifyRole(id, declaredType, worker);
+  const task = role.role === "coordinator" ? null : assignmentRole(asString(meta.prompt) ?? savedPrompt);
   return {
     id, queueKey: asString(meta.queue_key), createdAt, archivedAt: manifestTime, archiveKey, archiveLocalTime,
     archiveTimeSource: manifestTime ? "manifest" : archiveLocalTime ? "folder" : null,
     archiveTimePrecision: manifestTime ? "millisecond" : archiveLocalTime ? "local_second" : null,
     declaredType, worker, configuredModel, harness, provider, sessions,
-    ...classify(id, declaredType, worker, assignmentRole(asString(meta.prompt) ?? savedPrompt)),
+    transcriptSessionId: reported && isValidSessionId(reported) ? reported : undefined,
+    ...role,
+    reviewWorkload: declaredType === "reviewer" ? { kind: "reviewer", source: "declared_type" } :
+      task ? { kind: task, source: "assignment_inferred" } : undefined,
   };
 }

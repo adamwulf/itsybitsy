@@ -2455,7 +2455,8 @@ describe("system Codex coordinator lifecycle", () => {
     const originalWhich = Bun.which.bind(Bun);
     const which = spyOn(Bun, "which").mockImplementation((name, options) =>
       name === "codex" || name === "ib" ? join(account, name) : originalWhich(name, options));
-    const tmux = (args: string[]) => Bun.spawnSync([realTmux!, "-f", "/dev/null", "-S", socket, ...args]);
+    const env = { HOME: account, PATH: "/usr/bin:/bin", SHELL: "/bin/bash" };
+    const tmux = (args: string[]) => Bun.spawnSync([realTmux!, "-f", "/dev/null", "-S", socket, ...args], { env });
     processStartEpochSecondsCtx.set(() => startedAt);
     setCoordinatorSleepFn(async () => { await Bun.sleep(10); });
     coordinatorSpawnCtx.set((cmd, opts) => {
@@ -2465,7 +2466,7 @@ describe("system Codex coordinator lifecycle", () => {
         expect(readFileSync(join(home, startupScriptOf(args.at(-1)!)!), "utf8")).toContain(`'${executable}'`);
       }
       const proc = Bun.spawn([realTmux!, "-f", "/dev/null", "-S", socket, ...args], {
-        stdin: "ignore", stdout: "pipe", stderr: "pipe",
+        stdin: "ignore", stdout: "pipe", stderr: "pipe", env,
       });
       return { stdout: proc.stdout, stderr: proc.stderr, exited: proc.exited, kill: () => proc.kill() };
     });

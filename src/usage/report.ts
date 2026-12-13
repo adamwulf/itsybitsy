@@ -301,8 +301,15 @@ function reconcileEventCopies(copies: EventObservation[], harness: Harness, conf
   if (hasArchive) {
     // Rank the raw observations first. A merge can fill fields from a copy,
     // so the merged counters cannot be used as that copy's own evidence.
-    copies.sort((a, b) => b.revision - a.revision || Number(!!b.event.claudeFinal) - Number(!!a.event.claudeFinal) ||
-      Number(localNative(b.source)) - Number(localNative(a.source)) || modificationTime(b.source) - modificationTime(a.source));
+    copies.sort((a, b) => {
+      const revision = b.revision - a.revision;
+      const modified = modificationTime(b.source) - modificationTime(a.source);
+      if (harness === "agy") {
+        return revision || a.source.external - b.source.external || modified || Number(hasCounters(b.event)) - Number(hasCounters(a.event));
+      }
+      return revision || Number(!!b.event.claudeFinal) - Number(!!a.event.claudeFinal) ||
+        Number(localNative(b.source)) - Number(localNative(a.source)) || modified;
+    });
   }
   const primary = copies[0]!;
   let merged = primary.event;
@@ -387,10 +394,14 @@ async function readSessions(
   for (const [id, hints] of agyHints) {
     const session = getSession("agy", id);
     const local = hints.find(hint => hint.scope === localAgyScope);
-    if (local) session.machine ??= localMachine;
     const transcriptScopes = new Set(session.sources.map(source => source.scope));
     const matching = hints.filter(hint => transcriptScopes.has(hint.scope));
-    const preferred = local && (transcriptScopes.has(local.scope) || !matching.length) ? [local] : matching.length ? matching : hints;
+    let preferred = matching;
+    if (!session.sources.length) preferred = local ? [local] : hints;
+    // Agent archives were copied from the local agy store. An unrelated
+    // backup summary alone cannot establish the workspace of a transcript.
+    if (local && (transcriptScopes.has(local.scope) || session.sources.some(source => source.repo_path))) preferred = [local];
+    if (local && preferred.includes(local)) session.machine ??= localMachine;
     const hasCwd = session.observations.some(observation => observation.cwd);
     const hasParent = session.observations.some(observation => observation.parentId);
     for (const hint of preferred) {

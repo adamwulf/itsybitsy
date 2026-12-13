@@ -212,7 +212,7 @@ describe("ib usage scan", () => {
       await write(join(local, sessionId, ".system_generated", "logs", "transcript_full.jsonl"),
         line({ type: "PLANNER_RESPONSE", step_index: 0, created_at: eventTime, output_tokens: 7 }));
       await mkdir(backup, { recursive: true });
-      for (const [root, workspace] of [[local, alpha], [backup, beta]] as const) {
+      const summarize = (root: string, workspace: string) => {
         const db = new Database(join(dirname(root), "conversation_summaries.db"));
         try {
           db.exec("CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT)");
@@ -220,12 +220,45 @@ describe("ib usage scan", () => {
         } finally {
           db.close();
         }
-      }
+      };
+      summarize(backup, beta);
+      const backupArgs = ["--session-root", `agy=${backup}`];
+      const unrelated = await scan(fixture, backupArgs);
+      expect(unrelated.usage).toMatchObject([{ repoId: null, tokens: { output: 7 } }]);
+      expect((await scan(fixture, ["--repo", "beta", ...backupArgs])).tokens.standalone.output).toBeNull();
+      summarize(local, alpha);
       const before = await scan(fixture, ["--repo", "alpha"]);
       expect(before.tokens.standalone.output).toBe(7);
-      const imported = await scan(fixture, ["--repo", "alpha", "--session-root", `agy=${backup}`]);
+      const imported = await scan(fixture, ["--repo", "alpha", ...backupArgs]);
       expect(imported.usage).toEqual(before.usage);
       expect((await scan(fixture, ["--repo", "alpha"])).usage).toEqual(before.usage);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("preserves a newer archive measurement of zero over a retained agy record without counters", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const archive = join(repo, ".itsybitsy", "archive", "20261102-040000-agent");
+      const file = join(archive, "transcript.jsonl");
+      const native = join(fixture.home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+      const step = { type: "PLANNER_RESPONSE", model: "gemini", step_index: 0, created_at: eventTime };
+      await write(native, line(step));
+      const before = new Date("2026-11-02T01:00:00Z");
+      const after = new Date("2026-11-02T04:00:00Z");
+      await utimes(native, before, before);
+      expect((await scan(fixture)).tokens.standalone.output).toBeNull();
+      await unlink(native);
+
+      await write(join(archive, "meta.json"), line({ id: "agent", agy_conversation_id: sessionId, model: "agy:default" }));
+      await write(file, line({ ...step, output_tokens: 0 }));
+      await utimes(file, after, after);
+      const retired = await scan(fixture);
+      expect(retired.tokens.agent.output).toBe(0);
+      expect(retired.sessionCoverage).toMatchObject([{ withTokens: 1, withMissingCounters: 0 }]);
+      expect((await scan(fixture)).usage).toEqual(retired.usage);
     } finally {
       await fixture.cleanup();
     }

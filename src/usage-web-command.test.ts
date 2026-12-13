@@ -196,6 +196,7 @@ test("usage web serves bundled assets and a read-only loopback API with no scan"
     expect(invalid.status).toBe(400);
     expect((await fetch(api, { headers: { Origin: "https://other.example" } })).status).toBe(403);
     expect((await fetch(api, { headers: { Host: "rebound.example" } })).status).toBe(403);
+    expect((await fetch(api, { headers: { "Sec-Fetch-Site": "cross-site" } })).status).toBe(403);
     expect((await fetch(api, { method: "POST" })).status).toBe(404);
     expect(await Bun.file(usageIndexPath(dir)).exists()).toBe(false);
     expect(await Bun.file(publishedUsagePath(dir)).exists()).toBe(false);

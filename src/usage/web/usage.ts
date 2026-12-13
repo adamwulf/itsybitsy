@@ -112,9 +112,12 @@ function drawDaily(daily: WebUsageResult["daily"], start: string | null, end: st
     }
   }
   context.fillStyle = "#49616d";
-  context.textAlign = "left";
-  context.fillText(firstDate, left, height - 6);
-  if (lastDate !== firstDate) {
+  if (lastDate === firstDate) {
+    context.textAlign = "center";
+    context.fillText(firstDate, (left + right) / 2, height - 6);
+  } else {
+    context.textAlign = "left";
+    context.fillText(firstDate, left, height - 6);
     context.textAlign = "right";
     context.fillText(lastDate, right, height - 6);
   }

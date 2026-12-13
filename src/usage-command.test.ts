@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { appendFile, mkdir, rename, stat, unlink } from "node:fs/promises";
+import { appendFile, mkdir, rename, rm, stat, unlink, utimes } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createCliFixture, type CliFixture } from "./test-cli-runner";
@@ -106,14 +106,81 @@ describe("ib usage scan", () => {
         { harness: "agy", firstObservedMonth: "2026-11", sessions: 1, withTokens: 1, withMissingCounters: 1 },
       ]);
       const native = join(fixture.home, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs", "transcript_full.jsonl");
-      await write(native, contents);
+      await write(native, contents + line({ ...step, step_index: 1, created_at: eventTime, output_tokens: 0 }));
       const both = await scan(fixture);
-      expect(both.usage).toEqual(first.usage);
-      expect(both.sessionCoverage).toEqual(first.sessionCoverage);
+      expect(both.tokens).toEqual(first.tokens);
+      expect(both.sessionCoverage).toEqual([
+        { harness: "agy", firstObservedMonth: "2026-11", sessions: 1, withTokens: 1, withMissingCounters: 0 },
+      ]);
       await unlink(native);
       const repeat = await scan(fixture);
-      expect(repeat.usage).toEqual(first.usage);
-      expect(repeat.sessionCoverage).toEqual(first.sessionCoverage);
+      expect(repeat.usage).toEqual(both.usage);
+      expect(repeat.sessionCoverage).toEqual(both.sessionCoverage);
+      await fixture.writeRegistry({ version: 1, repos: [] });
+      await rm(repo, { recursive: true });
+      const unregistered = await scan(fixture);
+      expect(unregistered.usage).toEqual(both.usage);
+      expect(unregistered.scope.repos).toMatchObject([{ registered: false, available: null }]);
+      expect(unregistered.files.retained).toBe(3);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("uses a newer Claude copy and preserves the origin of responses from a copied prefix", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const parent = "cdcdcdcd-1111-2222-3333-444444444444";
+      const archive = join(repo, ".itsybitsy", "archive", "20261102-040000-agent");
+      const file = join(archive, "transcript.jsonl");
+      await write(join(archive, "meta.json"), line({ id: "agent", session_id: sessionId, model: "claude:sonnet" }));
+      await write(file, line(claude("copied-prefix", 7, repo, parent)) + line(claude("corrected", 16, repo)));
+      const native = join(fixture.home, ".claude", "projects", "checkout", `${sessionId}.jsonl`);
+      await write(native, line(claude("corrected", 4, repo)));
+      const older = new Date("2026-11-02T03:00:00Z");
+      const newer = new Date("2026-11-03T03:00:00Z");
+      await utimes(file, older, older);
+      await utimes(native, older, older);
+      const ambiguous = await scan(fixture);
+      expect(ambiguous.warnings).toContainEqual({ code: "conflicting-transcript-copy", path: file, count: 1 });
+      await utimes(native, newer, newer);
+      const first = await scan(fixture);
+      expect(first.tokens.agent.output).toBe(4);
+      expect(first.tokens.standalone.output).toBe(7);
+      await unlink(native);
+      expect((await scan(fixture)).usage).toEqual(first.usage);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("applies agy date and counter corrections against retained copies", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const repo = await fixture.addRepo("alpha");
+      const archive = join(repo, ".itsybitsy", "archive", "20261102-040000-agent");
+      const file = join(archive, "transcript.jsonl");
+      await write(join(archive, "meta.json"), line({ id: "agent", agy_conversation_id: sessionId, model: "agy:default" }));
+      const native = join(fixture.home, ".gemini", "antigravity-cli", "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl");
+      const step = (step_index: number, created_at: string, output_tokens?: number) =>
+        line({ type: "PLANNER_RESPONSE", model: "gemini", step_index, created_at, output_tokens });
+      const december = "2026-12-02T01:00:00Z";
+      await write(file, step(0, eventTime, 7));
+      await write(native, step(0, eventTime, 7));
+      expect((await scan(fixture)).tokens.agent.output).toBe(7);
+      await Bun.write(native, step(0, december, 7));
+      const dated = await scan(fixture, ["--since", "2026-12-01"]);
+      expect(dated.tokens.agent.output).toBe(7);
+      expect(dated.sessionCoverage).toMatchObject([{ firstObservedMonth: "2026-12", withTokens: 1 }]);
+      await Bun.write(native, step(0, december) + step(1, december, 2));
+      const corrected = await scan(fixture);
+      expect(corrected.tokens.agent.output).toBe(2);
+      expect(corrected.sessionCoverage).toMatchObject([{ firstObservedMonth: "2026-12", withTokens: 1, withMissingCounters: 1 }]);
+      await unlink(native);
+      const retained = await scan(fixture);
+      expect(retained.tokens).toEqual(corrected.tokens);
+      expect(retained.sessionCoverage).toEqual(corrected.sessionCoverage);
     } finally {
       await fixture.cleanup();
     }
@@ -128,24 +195,31 @@ describe("ib usage scan", () => {
       await write(join(archive, "meta.json"), line({
         id: "codex", model: "codex:o3", transcript: { sessionId }, agentType: "manager", created: agentCreated,
       }));
-      const codex = (type: string, payload: object) => line({ type, timestamp: eventTime, payload });
+      const codex = (type: string, payload: object, timestamp = eventTime) => line({ type, timestamp, payload });
       const cwd = join(repo, ".itsybitsy", "agents", "codex", "repo");
-      const request = (thread_id: string, response_id: string, output_tokens: number, model: string) =>
-        codex("token_usage_record", { thread_id, response_id, usage: { output_tokens }, model });
+      const request = (thread_id: string, response_id: string, output_tokens: number, model: string, timestamp?: string) =>
+        codex("token_usage_record", { thread_id, response_id, usage: { output_tokens }, model }, timestamp);
       const meta = codex("session_meta", { id: sessionId, cwd, model_provider: "openai" });
       const openai = request(sessionId, "first", 7, "o3");
       const switched = codex("event_msg", { type: "thread_settings_applied", thread_id: sessionId,
         thread_settings: { model_provider_id: "itsybitsy_lmstudio", model: "local" } });
       const local = request(sessionId, "second", 4, "local");
       const native = join(fixture.home, ".codex", "sessions", "rollout.jsonl");
-      await write(file, Bun.zstdCompressSync(meta + openai + switched + local));
-      await write(native, meta + openai + switched + local);
+      const quota = codex("event_msg", { type: "token_count", info: null, rate_limits: { primary: { used_percent: 2 } } });
+      await write(file, Bun.zstdCompressSync(meta + openai + switched + local + quota));
+      await write(native, meta + openai + switched + local + quota);
+      const december = "2026-12-02T01:00:00Z";
       await write(join(fixture.home, ".codex", "sessions", "fork.jsonl"),
-        codex("session_meta", { id: "fork", cwd: repo, model_provider: "sakana", forked_from_id: sessionId }) +
-        openai + request("fork", "third", 2, "fugu-model"));
+        codex("session_meta", { id: "fork", cwd: repo, model_provider: "sakana", forked_from_id: sessionId }, december) +
+        openai + request("fork", "third", 2, "fugu-model", december));
       const both = await scan(fixture);
       expect(both.tokens.agent.output).toBe(11);
       expect(both.tokens.standalone.output).toBe(2);
+      expect(both.sessionCoverage).toEqual([
+        { firstObservedMonth: "2026-11", harness: "codex", sessions: 1, withTokens: 1, withMissingCounters: 0 },
+        { firstObservedMonth: "2026-12", harness: "codex", sessions: 1, withTokens: 1, withMissingCounters: 0 },
+      ]);
+      expect((await scan(fixture, ["--since", "2026-12-01"])).sessionCoverage).toEqual(both.sessionCoverage.slice(1));
       expect(both.usage).toEqual(expect.arrayContaining([
         expect.objectContaining({ role: "manager", provider: "openai", model: "o3" }),
         expect.objectContaining({ role: "manager", provider: "lmstudio", model: "local" }),
@@ -170,15 +244,18 @@ describe("ib usage scan", () => {
       const repoId = "cdcdcdcd-1111-2222-3333-444444444444";
       const olderId = "acacacac-1111-2222-3333-444444444444";
       const standaloneId = "bcbcbcbc-1111-2222-3333-444444444444";
+      const childId = "aeaeaeae-1111-2222-3333-444444444444";
       await fixture.addAgent(repo, "alpha", {
         worktree: false, agentType: "repo-coordinator", worker: false, created: agentCreated,
         model: "codex:o3", transcript: { sessionId: repoId },
       });
       for (const [id, cwd, output] of [
-        [sessionId, system, 8], [olderId, system, 3], [repoId, repo, 5], [standaloneId, repo, 2],
+        [sessionId, system, 8], [olderId, system, 3], [repoId, repo, 5], [standaloneId, repo, 2], [childId, system, 4],
       ] as const) {
         await write(join(fixture.home, ".codex", "sessions", `${id}.jsonl`),
-          line({ type: "session_meta", timestamp: eventTime, payload: { id, cwd, model_provider: "openai" } }) +
+          line({ type: "session_meta", timestamp: eventTime, payload: {
+            id, cwd, model_provider: "openai", ...(id === childId && { parent_thread_id: sessionId }),
+          } }) +
           line({ type: "token_usage_record", timestamp: eventTime, payload: {
             thread_id: id, response_id: "response", model: "o3", usage: { output_tokens: output },
           } }));
@@ -186,28 +263,29 @@ describe("ib usage scan", () => {
       const unresolved = await scan(fixture);
       expect(unresolved.scope.systemCoordinator).toBe(true);
       expect(unresolved.tokens.agent.output).toBe(5);
-      expect(unresolved.tokens.unresolved.output).toBe(11);
+      expect(unresolved.tokens.unresolved.output).toBe(15);
       expect(unresolved.tokens.standalone.output).toBe(2);
 
       await write(marker, line({ sessionId, model: "codex:o3", launchId: olderId, hookReady: true, capturedAt: Date.now() }));
       const verified = await scan(fixture);
-      expect(verified.files).toEqual({ new: 0, updated: 0, unchanged: 5, unreadable: 0, retained: 0 });
-      expect(verified.tokens.agent.output).toBe(13);
+      expect(verified.files).toEqual({ new: 0, updated: 0, unchanged: 6, unreadable: 0, retained: 0 });
+      expect(verified.tokens.agent.output).toBe(17);
       expect(verified.tokens.unresolved.output).toBe(3);
       expect(verified.usage).toEqual(expect.arrayContaining([
-        expect.objectContaining({ owner: "agent", role: "coordinator", agentType: "system-coordinator", tokens: expect.objectContaining({ output: 8 }) }),
+        expect.objectContaining({ owner: "agent", role: "coordinator", agentType: "system-coordinator", tokens: expect.objectContaining({ output: 12 }) }),
         expect.objectContaining({ owner: "agent", role: "coordinator", agentType: "repo-coordinator", tokens: expect.objectContaining({ output: 5 }) }),
       ]));
       await write(marker, line({ sessionId: olderId, model: "codex:o3", launchId: olderId, hookReady: true, capturedAt: Date.now() }));
-      expect((await scan(fixture)).tokens.agent.output).toBe(16);
+      expect((await scan(fixture)).tokens.agent.output).toBe(20);
       await unlink(marker);
       const retained = await scan(fixture);
-      expect(retained.tokens.agent.output).toBe(16);
+      expect(retained.tokens.agent.output).toBe(20);
       expect(retained.tokens.unresolved.output).toBeNull();
       expect((await scan(fixture, ["--repo", "alpha"])).tokens.agent.output).toBe(5);
       const db = new Database(retained.indexPath, { readonly: true });
       try {
         expect(db.query("SELECT attribution FROM sessions WHERE session_id = ?").get(repoId)).toEqual({ attribution: "session_id" });
+        expect(db.query("SELECT attribution FROM sessions WHERE session_id = ?").get(childId)).toEqual({ attribution: "parent_session" });
       } finally {
         db.close();
       }
@@ -457,6 +535,7 @@ describe("ib usage scan", () => {
         summaries.query("INSERT INTO conversation_summaries VALUES (?, ?, ?)").run(
           "agy-three", JSON.stringify([pathToFileURL(repo).href]), "agy-one",
         );
+        summaries.query("INSERT INTO conversation_summaries VALUES (?, ?, ?)").run("agy-summary-only", "[]", null);
       } finally {
         summaries.close();
       }
@@ -471,6 +550,9 @@ describe("ib usage scan", () => {
         .toEqual(["model-a", "model-b", "model-c", "unknown"]);
       expect(report.usage.find(row => row.model === "model-c")?.provider).toBe("fugu");
       expect(report.harnessCoverage).toContainEqual({ harness: "agy", provider: "google", agents: 2, matched: 2, withTokens: 1 });
+      expect(report.sessionCoverage).toContainEqual({
+        harness: "agy", firstObservedMonth: null, sessions: 1, withTokens: 0, withMissingCounters: 0,
+      });
       expect(report.harnessCoverage).toContainEqual({ harness: "codex", provider: "lmstudio", agents: 1, matched: 1, withTokens: 1 });
       expect(report.agents.effectiveRole).toEqual({ worker: 1, unknown: 2 });
       expect(report.agents.reviewWorkloads).toEqual(expect.arrayContaining([

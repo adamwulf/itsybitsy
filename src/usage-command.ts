@@ -116,6 +116,7 @@ export function formatUsageReport(report: UsageReport): string {
       "missing-root": "missing roots", "unavailable-repo": "unavailable repos", "unreadable-root": "unreadable roots",
       "missing-meta": "missing agent metadata", "unreadable-session": "unreadable session files",
       "unverified-archive-session": "archives without verified session identity",
+      "conflicting-transcript-copy": "conflicting transcript observations",
       "unverifiedFork": "unverified fork intervals", "unverified-fork-usage": "unverified fork records",
       "ambiguousLastUsage": "ambiguous Codex request counters",
     };

@@ -94,12 +94,15 @@ function readClaudeCost(record: RecordObject, through: string | null): ClaudeCos
   };
 }
 
-function claude(record: RecordObject, state: ParserState, diagnostics: Diagnostics): UsageEvent[] {
+function claude(record: RecordObject, state: ParserState, diagnostics: Diagnostics, archiveSessionId?: string): UsageEvent[] {
   const session = state.session;
   const sessionId = asString(record.sessionId);
-  if (!session.id && !session.parentId) session.id = sessionId ?? "";
-  session.parentId ??= asString(record.parentSessionId);
-  session.cwd ??= asString(record.cwd);
+  const own = !archiveSessionId || archiveSessionId === sessionId;
+  if (own) {
+    if (!session.id && !session.parentId) session.id = sessionId ?? "";
+    session.parentId ??= asString(record.parentSessionId);
+    session.cwd ??= asString(record.cwd);
+  }
   if (record.type === "cost-state") {
     // Forked or copied transcripts can contain a parent's lifetime snapshot.
     const estimate = sessionId === session.id ? readClaudeCost(record, state.claudeLastTime ?? null) : null;
@@ -108,12 +111,12 @@ function claude(record: RecordObject, state: ParserState, diagnostics: Diagnosti
   }
   if (record.type !== "assistant") return [];
   const message = asObject(record.message);
-  if (!message) {
+  if (!message || (archiveSessionId && !sessionId)) {
     diagnostics.unsupported++;
     return [];
   }
   if (message.model === "<synthetic>") return [];
-  const model = noteModel(state, message.model);
+  const model = own ? noteModel(state, message.model) : asString(message.model) ?? UNKNOWN;
   const usage = asObject(message.usage);
   const raw = counts(usage, ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]);
   const reasoning = counter(asObject(usage?.output_tokens_details)?.thinking_tokens);
@@ -129,7 +132,7 @@ function claude(record: RecordObject, state: ParserState, diagnostics: Diagnosti
     reasoning, counters: raw, claudeResponse: true,
     claudeFinal: !!asString(message.stop_reason), claudeBlocks: 1,
     claudeSnapshots: [JSON.stringify([record.apiBlockIndex, record.uuid, message.stop_reason, raw])],
-    originSessionId: session.parentId && sessionId === session.parentId ? session.id : sessionId,
+    originSessionId: !archiveSessionId && session.parentId && sessionId === session.parentId ? session.id : sessionId,
   };
   if (!hasCounters(event)) diagnostics.missingCounters++;
   else if (!stableId) diagnostics.unsupported++;
@@ -196,6 +199,7 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
       asString(payload.parent_session_id);
     session.forkedFrom = asString(payload.forked_from_id) ?? asString(payload.forked_from_thread_id);
     state.codexStart = utcTime(payload.timestamp) ?? time;
+    if (session.forkedFrom) state.firstTime = state.codexStart ?? undefined;
     return [];
   }
   if (state.session.forkedFrom && time && state.codexStart && time < state.codexStart) {
@@ -257,7 +261,7 @@ function codex(record: RecordObject, state: ParserState, diagnostics: Diagnostic
   if (record.type !== "event_msg" || payload.type !== "token_count") return [];
   const info = asObject(payload.info);
   if (!info) {
-    diagnostics.missingCounters++;
+    if (!asObject(payload.rate_limits)) diagnostics.missingCounters++;
     return [];
   }
   const total = counts(info.total_token_usage, CODEX_FIELDS);
@@ -383,9 +387,11 @@ function agy(record: RecordObject, state: ParserState, diagnostics: Diagnostics)
     output: raw.output_tokens ?? null, cacheRead, cacheWrite, reasoning: null, counters: raw,
   };
   if (!hasCounters(event)) diagnostics.missingCounters++;
-  else if (step === null) diagnostics.unsupported++;
-  else return [event];
-  return [];
+  if (step === null) {
+    diagnostics.unsupported++;
+    return [];
+  }
+  return [event];
 }
 
 const parsers = { claude, codex, agy };
@@ -407,13 +413,15 @@ export function parseLine(
     diagnostics.unsupported++;
     return [];
   }
-  if (harness === "claude" && archiveSessionId && asString(record.sessionId) === archiveSessionId) {
-    state.archiveIdentitySeen = true;
-  }
+  const own = harness !== "claude" || !archiveSessionId || asString(record.sessionId) === archiveSessionId;
+  if (harness === "claude" && archiveSessionId && own) state.archiveIdentitySeen = true;
   const time = utcTime(record.timestamp ?? record.created_at);
-  if (time && (!state.firstTime || time < state.firstTime)) state.firstTime = time;
-  if (harness === "claude" && time && (!state.claudeLastTime || time > state.claudeLastTime)) state.claudeLastTime = time;
-  return parsers[harness](record, state, diagnostics);
+  if (own && time) {
+    if ((!state.session.forkedFrom || !state.codexStart || time >= state.codexStart) &&
+        (!state.firstTime || time < state.firstTime)) state.firstTime = time;
+    if (harness === "claude" && (!state.claudeLastTime || time > state.claudeLastTime)) state.claudeLastTime = time;
+  }
+  return parsers[harness](record, state, diagnostics, archiveSessionId);
 }
 
 /** Claude logs can emit several content blocks of one response; keep one
@@ -429,7 +437,7 @@ export function mergeEvent(first: UsageEvent, second: UsageEvent, prefer?: "firs
     fields.filter(f => first[f] !== null).length > fields.filter(f => second[f] !== null).length ||
       (first.output ?? -1) > (second.output ?? -1) ? first : second;
   const other = preferred === first ? second : first;
-  const time = prefer ? preferred.time ?? other.time : !first.time ? second.time : !second.time ? first.time :
+  const time = prefer ? preferred.time : !first.time ? second.time : !second.time ? first.time :
     first.time < second.time ? first.time : second.time;
   if (first.claudeResponse && second.claudeResponse) {
     const counters = { ...other.counters, ...preferred.counters };

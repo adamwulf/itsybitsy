@@ -520,6 +520,7 @@ async function scanAgyWorkspaces(index: SourceIndex, root: string, scope: string
 
 export async function scanUsage(options: ScanOptions, progress: (message: string) => void = () => {}) {
   const registry = await readRegistryStrict();
+  const registered = new Set(registry.repos.map(repo => repo.path));
   const selected = new Set(options.repos.map(key => {
     const result = resolveRepo(key, registry.repos);
     if (!result.ok) throw new Error(repoResolutionError(key, result));
@@ -578,6 +579,7 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
         }
         index.repoScanned(repoId, discovered);
       }
+      index.markUnregisteredRepos(registered);
       const roots = new Set<string>();
       const visited = new Set<string>();
       for (const root of sessionRoots(options)) {
@@ -602,7 +604,7 @@ export async function scanUsage(options: ScanOptions, progress: (message: string
       await scanLmStudio(index, localSource, files, warnings);
       progress("Reconciling session ownership and usage");
       const report = await buildReport(db, {
-        path, machine, localSource, registered: new Set(registry.repos.map(repo => repo.path)), selected, options, files, warnings,
+        path, machine, localSource, registered, selected, options, files, warnings,
         changed: index.changed, completedAt: new Date().toISOString(),
       });
       db.query("INSERT INTO scan_runs(completed_at, options, file_counts, warnings) VALUES (?, ?, ?, ?)")

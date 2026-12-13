@@ -18,6 +18,7 @@ export interface ParserState {
   knownRequestIds: string[];
   firstTime?: string;
   archiveIdentitySeen?: boolean;
+  foreignClaudeSessions?: SessionObservation[];
   claudeLastTime?: string;
   claudeCost?: ClaudeCostEstimate;
   provider: string | null;
@@ -102,6 +103,15 @@ function claude(record: RecordObject, state: ParserState, diagnostics: Diagnosti
     if (!session.id && !session.parentId) session.id = sessionId ?? "";
     session.parentId ??= asString(record.parentSessionId);
     session.cwd ??= asString(record.cwd);
+  } else if (sessionId) {
+    const foreign = state.foreignClaudeSessions ??= [];
+    let observation = foreign.find(item => item.id === sessionId);
+    if (!observation) {
+      observation = { id: sessionId, cwd: null, parentId: null, provider: null, origin: null, models: [] };
+      foreign.push(observation);
+    }
+    observation.cwd ??= asString(record.cwd);
+    observation.parentId ??= asString(record.parentSessionId);
   }
   if (record.type === "cost-state") {
     // Forked or copied transcripts can contain a parent's lifetime snapshot.

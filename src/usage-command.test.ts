@@ -148,6 +148,12 @@ describe("ib usage scan", () => {
       const first = await scan(fixture);
       expect(first.tokens.agent.output).toBe(4);
       expect(first.tokens.standalone.output).toBe(7);
+      const scoped = await scan(fixture, ["--repo", "alpha"]);
+      expect(scoped.tokens.standalone.output).toBe(7);
+      const laterArchive = join(repo, ".itsybitsy", "archive", "20261103-040000-agent");
+      await write(join(laterArchive, "meta.json"), await Bun.file(join(archive, "meta.json")).text());
+      await write(join(laterArchive, "transcript.jsonl"), line(claude("corrected", 4, repo)));
+      expect((await scan(fixture)).tokens).toEqual(first.tokens);
       await unlink(native);
       expect((await scan(fixture)).usage).toEqual(first.usage);
     } finally {
@@ -181,6 +187,45 @@ describe("ib usage scan", () => {
       const retained = await scan(fixture);
       expect(retained.tokens).toEqual(corrected.tokens);
       expect(retained.sessionCoverage).toEqual(corrected.sessionCoverage);
+
+      await unlink(corrected.indexPath);
+      await write(native, step(0, december) + step(1, december, 2));
+      const before = new Date("2026-11-02T01:00:00Z");
+      const after = new Date(december);
+      await utimes(file, before, before);
+      await utimes(native, after, after);
+      const fresh = await scan(fixture);
+      expect(fresh.tokens).toEqual(corrected.tokens);
+      expect(fresh.sessionCoverage).toEqual(corrected.sessionCoverage);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("keeps agy workspace hints tied to the store containing the transcript", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const alpha = await fixture.addRepo("alpha");
+      const beta = await fixture.addRepo("beta");
+      const local = join(fixture.home, ".gemini", "antigravity-cli", "brain");
+      const backup = join(fixture.root, "backup", "brain");
+      await write(join(local, sessionId, ".system_generated", "logs", "transcript_full.jsonl"),
+        line({ type: "PLANNER_RESPONSE", step_index: 0, created_at: eventTime, output_tokens: 7 }));
+      await mkdir(backup, { recursive: true });
+      for (const [root, workspace] of [[local, alpha], [backup, beta]] as const) {
+        const db = new Database(join(dirname(root), "conversation_summaries.db"));
+        try {
+          db.exec("CREATE TABLE conversation_summaries(conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT)");
+          db.query("INSERT INTO conversation_summaries VALUES (?, ?, NULL)").run(sessionId, JSON.stringify([pathToFileURL(workspace).href]));
+        } finally {
+          db.close();
+        }
+      }
+      const before = await scan(fixture, ["--repo", "alpha"]);
+      expect(before.tokens.standalone.output).toBe(7);
+      const imported = await scan(fixture, ["--repo", "alpha", "--session-root", `agy=${backup}`]);
+      expect(imported.usage).toEqual(before.usage);
+      expect((await scan(fixture, ["--repo", "alpha"])).usage).toEqual(before.usage);
     } finally {
       await fixture.cleanup();
     }

@@ -342,7 +342,7 @@ Press `?` in the dashboard for this list.
 
 `ib state --cleanup` finds and kills orphaned tmux sessions and processes; add `--dry-run` to preview.
 
-`ib usage scan` imports local agent metadata and Claude Code, Codex, and Antigravity CLI sessions into the private SQLite index at `~/.itsybitsy/usage/index.sqlite`. It reads native logs and retained agent transcripts, and reconciles copies of the same session. Imported history remains available after source logs expire. Run it independently of `ib watch`.
+`ib usage scan` imports local agent metadata and Claude Code, Codex, and Antigravity CLI sessions into the private SQLite index at `~/.itsybitsy/usage/index.sqlite`. It reads native logs and retained agent transcripts, and reconciles copies of the same session. For conflicting copies it uses recorded source corrections and favors complete local native observations when precedence is uncertain. Imported history remains available after source logs expire. Run it independently of `ib watch`.
 
 ```sh
 ib usage scan --repo itsybitsy --since 2026-11-01 --json

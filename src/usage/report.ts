@@ -20,6 +20,11 @@ interface Agent extends AgentObservation {
   repoId: string;
   observations: { id: number; agent: AgentObservation }[];
 }
+interface EventObservation {
+  event: UsageEvent;
+  source: SourceRow;
+  revision: number;
+}
 interface Session {
   key: string;
   machine: string | null;
@@ -32,7 +37,7 @@ interface Session {
   sources: SourceRow[];
   observations: SessionObservation[];
   claudeCost?: { estimate: ClaudeCostEstimate; source: SourceRow };
-  events: Map<string, { event: UsageEvent; sources: number[]; revision: number; preferredSource: number }>;
+  events: Map<string, { event: UsageEvent; sources: number[]; revision: number; copies?: EventObservation[] }>;
 }
 
 interface ReportContext {
@@ -290,14 +295,35 @@ function modificationTime(source: SourceRow): number {
   return (source.repo_path ? JSON.parse(fingerprint[0]) : fingerprint)[3];
 }
 
-function newerNativeCopy(native: SourceRow, archive: SourceRow): boolean {
-  return !native.repo_path && !native.external && !!archive.repo_path &&
-    modificationTime(native) > modificationTime(archive);
-}
-
-function conflictingUsage(first: UsageEvent, second: UsageEvent): boolean {
-  if (first.time && second.time && first.time !== second.time) return true;
-  return fields.some(field => first[field] !== null && second[field] !== null && first[field] !== second[field]);
+function reconcileEventCopies(copies: EventObservation[], harness: Harness, conflicts: Map<string, number>): UsageEvent {
+  const hasArchive = copies.some(copy => copy.source.repo_path);
+  const localNative = (source: SourceRow) => !source.repo_path && !source.external;
+  if (hasArchive) {
+    // Rank the raw observations first. A merge can fill fields from a copy,
+    // so the merged counters cannot be used as that copy's own evidence.
+    copies.sort((a, b) => b.revision - a.revision || Number(!!b.event.claudeFinal) - Number(!!a.event.claudeFinal) ||
+      Number(localNative(b.source)) - Number(localNative(a.source)) || modificationTime(b.source) - modificationTime(a.source));
+  }
+  const primary = copies[0]!;
+  let merged = primary.event;
+  for (const copy of copies.slice(1)) {
+    const differentTime = primary.event.time !== copy.event.time;
+    const differentCounters = fields.some(field => primary.event[field] !== copy.event[field] &&
+      (harness === "agy" || (primary.event[field] !== null && copy.event[field] !== null)));
+    const knownRevision = primary.revision > copy.revision;
+    const preferPrimary = knownRevision || (hasArchive &&
+      (differentTime || differentCounters || !!primary.event.claudeFinal !== !!copy.event.claudeFinal));
+    const archive = copy.source.repo_path ? copy.source : primary.source.repo_path ? primary.source : null;
+    if (archive && !knownRevision && (differentTime || differentCounters) && primary.event.claudeFinal === copy.event.claudeFinal) {
+      const newer = modificationTime(primary.source) > modificationTime(copy.source);
+      if (!newer || (primary.source.external && !copy.source.external)) {
+        conflicts.set(archive.path, (conflicts.get(archive.path) ?? 0) + 1);
+      }
+    }
+    if (preferPrimary && harness === "agy") continue;
+    merged = mergeEvent(merged, copy.event, preferPrimary ? "first" : undefined);
+  }
+  return merged;
 }
 
 async function readSessions(
@@ -332,13 +358,9 @@ async function readSessions(
     }
     return session;
   };
-  const foreignClaudeIds = db.query<{ id: string }, [number, string]>(`
-    SELECT DISTINCT json_extract(observation, '$.originSessionId') AS id FROM source_events
-    WHERE source_id = ? AND id IS NOT NULL AND id != ?
-  `);
   for (const source of sources) {
     if (source.kind === "agent" || source.kind === "lmstudio-chat" || source.kind === "lmstudio-log" || !source.parser_state) continue;
-    const { session, claudeCost }: ParserState = JSON.parse(source.parser_state);
+    const { session, claudeCost, foreignClaudeSessions }: ParserState = JSON.parse(source.parser_state);
     if (!session.id) continue;
     const merged = getSession(source.kind, session.id);
     merged.observations.push(session);
@@ -349,29 +371,34 @@ async function readSessions(
       if (!merged.claudeCost || compareCostSources(candidate, merged.claudeCost) > 0) merged.claudeCost = candidate;
     }
     sourceSessions.set(source.id, merged);
-    if (source.kind === "claude" && source.repo_path) {
-      for (const { id } of foreignClaudeIds.all(source.id, session.id)) {
-        const foreign = getSession("claude", id);
-        foreign.sources.push(source);
-        foreign.machine ??= source.machine;
-      }
+    for (const observation of foreignClaudeSessions ?? []) {
+      const foreign = getSession("claude", observation.id);
+      foreign.observations.push(observation);
+      foreign.sources.push(source);
+      foreign.machine ??= source.machine;
     }
   }
   const localAgyScope = `agy:${join(userHome(), ".gemini", "antigravity-cli", "brain")}`;
-  const agyHints = db.query<{ scope: string; conversation_id: string; workspaces: string; parent_id: string | null }, []>(
-    "SELECT * FROM agy_conversations ORDER BY scope, conversation_id",
-  ).all();
-  const agyWithCwd = new Set([...sessions.values()].filter(session =>
-    session.harness === "agy" && session.observations.some(observation => observation.cwd)).map(session => session.id));
-  const agyWithParent = new Set([...sessions.values()].filter(session =>
-    session.harness === "agy" && session.observations.some(observation => observation.parentId)).map(session => session.id));
-  for (const { scope, conversation_id: id, workspaces, parent_id } of agyHints) {
+  type AgyHint = { scope: string; conversation_id: string; workspaces: string; parent_id: string | null };
+  const agyHints = new Map<string, AgyHint[]>();
+  for (const hint of db.query<AgyHint, []>("SELECT * FROM agy_conversations ORDER BY scope, conversation_id").all()) {
+    group(agyHints, hint.conversation_id, hint);
+  }
+  for (const [id, hints] of agyHints) {
     const session = getSession("agy", id);
-    if (scope === localAgyScope) session.machine ??= localMachine;
-    const cwds: string[] = agyWithCwd.has(id) ? [] : JSON.parse(workspaces);
-    const parentId = agyWithParent.has(id) ? null : parent_id;
-    for (const cwd of cwds.length ? cwds : [null]) {
-      session.observations.push({ id, cwd, parentId, origin: null, provider: null, models: [] });
+    const local = hints.find(hint => hint.scope === localAgyScope);
+    if (local) session.machine ??= localMachine;
+    const transcriptScopes = new Set(session.sources.map(source => source.scope));
+    const matching = hints.filter(hint => transcriptScopes.has(hint.scope));
+    const preferred = local && (transcriptScopes.has(local.scope) || !matching.length) ? [local] : matching.length ? matching : hints;
+    const hasCwd = session.observations.some(observation => observation.cwd);
+    const hasParent = session.observations.some(observation => observation.parentId);
+    for (const hint of preferred) {
+      const cwds: string[] = hasCwd ? [] : JSON.parse(hint.workspaces);
+      const parentId = hasParent ? null : hint.parent_id;
+      for (const cwd of cwds.length ? cwds : [null]) {
+        session.observations.push({ id, cwd, parentId, origin: null, provider: null, models: [] });
+      }
     }
   }
 
@@ -493,7 +520,11 @@ async function readSessions(
     const source = sourcesById.get(row.source_id)!;
     if (session.harness === "claude") {
       if (source.repo_path && event.originSessionId && event.originSessionId !== session.id) {
-        session = sessions.get(JSON.stringify(["claude", event.originSessionId]))!;
+        session = getSession("claude", event.originSessionId);
+        if (!session.sources.length) {
+          session.sources.push(source);
+          session.machine = source.machine;
+        }
       }
       // A child transcript moved outside subagents/ can carry its parent's
       // sessionId. Claude response IDs still identify the same API response.
@@ -516,30 +547,18 @@ async function readSessions(
     }
     const existing = session.events.get(event.key);
     if (existing) {
-      let prefer: "first" | "second" | undefined;
-      const prior = sourcesById.get(existing.preferredSource)!;
-      if (existing.revision !== row.revision) {
-        prefer = existing.revision > row.revision ? "first" : "second";
-      } else if (!!prior.repo_path !== !!source.repo_path && conflictingUsage(existing.event, event)) {
-        // A newer native observation can supersede a retired copy. Prefer a
-        // complete Claude reply over an unfinished snapshot of that response.
-        if (existing.event.claudeFinal === event.claudeFinal) {
-          if (newerNativeCopy(prior, source)) prefer = "first";
-          else if (newerNativeCopy(source, prior)) prefer = "second";
-          else {
-            const archivePath = (prior.repo_path ? prior : source).path;
-            conflicts.set(archivePath, (conflicts.get(archivePath) ?? 0) + 1);
-          }
-        }
-      }
-      if (session.harness === "agy" && prefer) existing.event = prefer === "first" ? existing.event : event;
-      else existing.event = mergeEvent(existing.event, event, prefer);
-      if (prefer === "second") existing.preferredSource = source.id;
+      const copies = existing.copies ??= [{ event: existing.event, source: sourcesById.get(existing.sources[0]!)!, revision: existing.revision }];
+      copies.push({ event, source, revision: row.revision });
       existing.sources.push(row.source_id);
-      existing.revision = Math.max(existing.revision, row.revision);
     } else {
-      session.events.set(event.key, { event, sources: [row.source_id], revision: row.revision, preferredSource: row.source_id });
+      session.events.set(event.key, { event, sources: [row.source_id], revision: row.revision });
     }
+  }
+  for (const session of sessions.values()) for (const record of session.events.values()) {
+    if (!record.copies) continue;
+    record.event = reconcileEventCopies(record.copies, session.harness, conflicts);
+    record.revision = record.copies[0]!.revision;
+    delete record.copies;
   }
   for (const [path, count] of conflicts) warnings.push({ code: "conflicting-transcript-copy", path, count });
   reconcileCodexSessions(sessions, warnings);

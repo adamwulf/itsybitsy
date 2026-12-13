@@ -1,0 +1,264 @@
+import { Database } from "bun:sqlite";
+import { readPeers, type Peer } from "../peers/store";
+import { repoRowKey } from "../tui/row-keys";
+import { enumerateUsageSources } from "./peer-cache";
+import { projectUsageIndex, readUsageFreshness, usageDirectory, type UsageFreshness } from "./snapshot";
+import type { Tokens } from "./types";
+import { DEFAULT_USAGE_TIMEZONE, dimensions, type Bucket, type DatasetCoverage, type Dimension,
+  type MachineCoverage, type UsageTotals, type WebSession, type WebUsageResult } from "./web-contract";
+
+export const USAGE_PAGE_SIZE = 25;
+
+type Dimensions = Record<Dimension, string>;
+type Filters = Partial<Dimensions>;
+export interface WebUsageQuery {
+  filters: Filters;
+  start: string | null;
+  end: string | null;
+  timezone: string;
+  group: Dimension;
+  page: number;
+}
+
+export function parseWebUsageQuery(params: URLSearchParams): WebUsageQuery {
+  const filters: Filters = {};
+  for (const dimension of dimensions) {
+    const value = params.get(dimension);
+    if (value) filters[dimension] = value;
+  }
+  const date = (name: "start" | "end") => {
+    const value = params.get(name);
+    if (!value) return null;
+    const parsed = new Date(`${value}T00:00:00Z`);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000") ||
+        !Number.isFinite(+parsed) || parsed.toISOString().slice(0, 10) !== value) {
+      throw new Error(`Enter a valid ${name} date (YYYY-MM-DD).`);
+    }
+    return value;
+  };
+  const start = date("start");
+  const end = date("end");
+  if (start && end && start > end) throw new Error("Start date must be on or before end date.");
+  let timezone: string;
+  try {
+    const timeZone = params.get("timezone")?.trim() || DEFAULT_USAGE_TIMEZONE;
+    if (/^[+-]/.test(timeZone)) throw new Error();
+    timezone = new Intl.DateTimeFormat("en", { timeZone }).resolvedOptions().timeZone;
+  } catch {
+    throw new Error("Enter an IANA timezone, such as America/Chicago or UTC.");
+  }
+  const group = (params.get("group") || "model") as Dimension;
+  if (!dimensions.includes(group)) throw new Error("Choose a valid breakdown dimension.");
+  const page = Number(params.get("page") || "1");
+  if (!Number.isSafeInteger(page) || page < 1) throw new Error("Enter a positive page number.");
+  return { start, end, timezone, group, page, filters };
+}
+
+const tokenFields = ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const;
+const emptyBucket = (): Bucket => ({
+  events: 0, missing: 0,
+  tokens: { input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null },
+});
+const emptyTotals = (): UsageTotals => ({ dated: emptyBucket(), undated: emptyBucket() });
+
+function addEvent(bucket: Bucket, tokens: Tokens): void {
+  bucket.events++;
+  let metered = false;
+  for (const field of tokenFields) if (tokens[field] !== null) {
+    bucket.tokens[field] = (bucket.tokens[field] ?? 0) + tokens[field];
+    metered = true;
+  }
+  if (!metered) bucket.missing++;
+}
+
+type EventRow = Tokens & {
+  sessionKey: string;
+  sessionId: string;
+  harness: string;
+  repoId: string | null;
+  repoName: string | null;
+  repoDisplay: string | null;
+  model: string | null;
+  provider: string;
+  agentType: string | null;
+  role: string;
+  owner: string;
+  eventKey: string | null;
+  time: string | null;
+};
+
+const EVENTS = `
+  SELECT s.session_key AS sessionKey, s.session_id AS sessionId, s.harness,
+    s.repo_id AS repoId, r.name AS repoName, r.display_name AS repoDisplay,
+    e.event_key AS eventKey, CASE WHEN e.time_uncertain = 0 THEN e.event_time END AS time,
+    e.model, COALESCE(e.provider, s.provider) AS provider,
+    CASE WHEN s.owner = 'agent' AND COALESCE(e.owner_uncertain, 0) = 0 THEN a.declared_type END AS agentType,
+    CASE WHEN s.owner = 'agent' AND COALESCE(e.owner_uncertain, 0) = 0 THEN COALESCE(a.role, 'unknown')
+      ELSE 'unknown' END AS role,
+    CASE WHEN e.owner_uncertain != 0 THEN 'unresolved' ELSE s.owner END AS owner,
+    e.input, e.output, e.cache_read AS cacheRead, e.cache_write AS cacheWrite, e.reasoning
+  FROM sessions s
+  LEFT JOIN repos r ON r.repo_id = s.repo_id
+  LEFT JOIN agents a ON a.agent_key = s.agent_key
+  LEFT JOIN usage_events e ON e.session_key = s.session_key
+`;
+
+const sessionDetails = ["model", "provider", "agentType", "role", "owner"] as const;
+type SessionDetail = typeof sessionDetails[number];
+type SessionAggregate = Omit<WebSession, "models" | "providers" | "agentTypes" | "roles" | "owners"> & {
+  details: Record<SessionDetail, Set<string>>;
+};
+
+const unknown = "unknown";
+const localId = "local";
+const machineId = (peer: Peer) => `peer:${peer.id}`;
+
+function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
+  const dates = new Intl.DateTimeFormat("en", { timeZone: query.timezone, year: "numeric", month: "2-digit", day: "2-digit" });
+  const dayOf = (time: string | null) => {
+    if (time === null) return null;
+    const date = new Date(time);
+    if (!Number.isFinite(+date)) return null;
+    const parts = dates.formatToParts(date);
+    const part = (name: string) => parts.find(value => value.type === name)!.value;
+    return `${part("year").padStart(4, "0")}-${part("month")}-${part("day")}`;
+  };
+  const totals = emptyTotals();
+  const days = new Map<string, Bucket>();
+  const groups = new Map<string, UsageTotals>();
+  const sessions: SessionAggregate[] = [];
+  const options: Record<Dimension, Map<string, string>> = {
+    harness: new Map(), model: new Map(), agentType: new Map(), role: new Map(),
+    repo: new Map(), machine: new Map(), provider: new Map(), owner: new Map(),
+  };
+  const filters = Object.entries(query.filters) as [Dimension, string][];
+  let sessionsWithoutEvents = 0;
+
+  function addSource(db: Database, machine: MachineCoverage): void {
+    const { id, name } = machine;
+    // Each database has its own session namespace, even when transcripts share IDs.
+    const matches = new Map<string, SessionAggregate>();
+    for (const row of db.query<EventRow, []>(EVENTS).iterate()) {
+      const hasEvent = row.eventKey !== null;
+      const repoName = row.repoName === "Unknown repo" ? null : row.repoName;
+      const values: Dimensions = {
+        harness: row.harness, model: row.model ?? unknown, provider: row.provider,
+        agentType: row.agentType ?? unknown, role: row.role, owner: row.owner,
+        machine: id, repo: repoName === null ? unknown : repoRowKey(repoName),
+      };
+      const repoLabel = repoName === null ? "Unknown repo"
+        : row.repoDisplay === repoName ? repoName : `${row.repoDisplay} (${repoName})`;
+      for (const dimension of dimensions) {
+        const value = values[dimension];
+        const label = dimension === "repo" ? repoLabel : dimension === "machine" ? name : value;
+        if (!options[dimension].has(value) || (dimension === "repo" && query.filters.machine === id)) {
+          options[dimension].set(value, label);
+        }
+      }
+      if (filters.some(([dimension, value]) => values[dimension] !== value)) continue;
+      const day = dayOf(row.time);
+      if (day !== null && ((query.start && day < query.start) || (query.end && day > query.end))) continue;
+      // No-event sessions have no matching event time. Keep them in all-history coverage.
+      if (!hasEvent && (query.start || query.end)) continue;
+
+      let session = matches.get(row.sessionKey);
+      if (!session) {
+        session = {
+          ...emptyTotals(), key: [id, row.sessionKey], repoKey: row.repoId === null ? null : [id, row.repoId],
+          sessionId: row.sessionId, machine: name, repo: repoLabel, harness: row.harness, lastDay: null,
+          details: { model: new Set(), provider: new Set(), agentType: new Set(), role: new Set(), owner: new Set() },
+        };
+        matches.set(row.sessionKey, session);
+        sessions.push(session);
+      }
+      for (const field of sessionDetails) session.details[field].add(values[field]);
+      if (!hasEvent) {
+        sessionsWithoutEvents++;
+        continue;
+      }
+      const period = day === null ? "undated" : "dated";
+      addEvent(totals[period], row);
+      addEvent(session[period], row);
+      const group = values[query.group];
+      if (!groups.has(group)) groups.set(group, emptyTotals());
+      addEvent(groups.get(group)![period], row);
+      if (day !== null) {
+        if (!session.lastDay || day > session.lastDay) session.lastDay = day;
+        if (!days.has(day)) days.set(day, emptyBucket());
+        addEvent(days.get(day)!, row);
+      }
+    }
+  }
+
+  function result(): WebUsageResult {
+    for (const machine of machines) {
+      if (machine.id === localId || machine.freshness) options.machine.set(machine.id, machine.name);
+    }
+    const label = (dimension: Dimension, value: string) => options[dimension].get(value) ?? value;
+    const breakdown = [...groups].map(([value, buckets]) => ({ value, label: label(query.group, value), ...buckets }));
+    breakdown.sort((a, b) =>
+      (b.dated.tokens.input ?? 0) + (b.dated.tokens.output ?? 0) - (a.dated.tokens.input ?? 0) - (a.dated.tokens.output ?? 0) ||
+      a.label.localeCompare(b.label));
+    sessions.sort((a, b) => (b.lastDay ?? "").localeCompare(a.lastDay ?? "") ||
+      a.key[0].localeCompare(b.key[0]) || a.key[1].localeCompare(b.key[1]));
+    const pages = Math.max(1, Math.ceil(sessions.length / USAGE_PAGE_SIZE));
+    const page = Math.min(query.page, pages);
+    const offset = (page - 1) * USAGE_PAGE_SIZE;
+    const values = (dimension: Dimension) =>
+      [...options[dimension]].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label));
+    return {
+      timezone: query.timezone, totals, breakdown,
+      daily: [...days.keys()].sort().map(day => ({ day, ...days.get(day)! })),
+      sources: machines.filter(machine => !query.filters.machine || query.filters.machine === machine.id)
+        .map(machine => ({
+          ...machine, coverage: machine.coverage.filter(row => !query.filters.harness || row.harness === query.filters.harness),
+        })),
+      options: { harness: values("harness"), model: values("model"), agentType: values("agentType"), role: values("role"),
+        repo: values("repo"), machine: values("machine"), provider: values("provider"), owner: values("owner") },
+      page, pages, sessionCount: sessions.length, sessionsWithoutEvents,
+      sessions: sessions.slice(offset, offset + USAGE_PAGE_SIZE).map(({ details, ...session }) => ({
+        ...session, models: [...details.model].sort(), providers: [...details.provider].sort(),
+        agentTypes: [...details.agentType].sort(), roles: [...details.role].sort(), owners: [...details.owner].sort(),
+      })),
+    };
+  }
+
+  return { addSource, result };
+}
+
+export async function queryWebUsage(query: WebUsageQuery, dir = usageDirectory(), paired = readPeers) {
+  const peers = [...new Map((await paired()).map(peer => [peer.id, peer])).values()];
+  const sources = await enumerateUsageSources(dir, async () => peers);
+  const machines: MachineCoverage[] = [
+    { id: localId, name: "This install", freshness: null, status: "no-scan", coverage: [] },
+    ...peers.map((peer): MachineCoverage => ({
+      id: machineId(peer),
+      name: peer.name === "This install" || peers.some(other => other.id !== peer.id && other.name === peer.name)
+        ? `${peer.name} (${peer.id.slice(0, 10)})` : peer.name,
+      freshness: null, status: "no-cache", coverage: [],
+    })),
+  ];
+  const collector = collectUsage(query, machines);
+  const read = (db: Database, machine: MachineCoverage, freshness: UsageFreshness) => {
+    machine.freshness = freshness;
+    machine.coverage = db.query<DatasetCoverage, []>("SELECT * FROM coverage ORDER BY harness").all();
+    machine.status = "ready";
+    collector.addSource(db, machine);
+  };
+  for (const source of sources) {
+    if (source.kind === "local") {
+      using projection = new Database(":memory:", { strict: true });
+      const freshness = await projectUsageIndex(source.indexPath, projection);
+      if (freshness) read(projection, machines[0]!, freshness);
+    } else {
+      const machine = machines.find(machine => machine.id === `peer:${source.peerId}`)!;
+      // A sync can replace the file after enumeration. Read the timestamps and
+      // the rows from the same open copy.
+      using db = new Database(source.snapshotPath, { readonly: true, strict: true });
+      db.exec("PRAGMA trusted_schema = OFF; BEGIN");
+      const freshness = readUsageFreshness(db);
+      if (freshness.fetchedAt) read(db, machine, freshness);
+    }
+  }
+  return collector.result();
+}

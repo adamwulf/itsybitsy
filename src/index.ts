@@ -419,7 +419,8 @@ export function hasHelpFlag(args: string[]): boolean {
  * main() picks the most specific available match.
  */
 const COMMAND_HELP: Record<string, string> = {
-  usage: "Usage: ib usage <scan|sync>\n  Scan local usage history or sync snapshots with paired installs.",
+  usage: "Usage: ib usage <scan|sync|web>\n  Scan, sync, or browse historical token usage.",
+  "usage web": "Usage: ib usage web [--port <0–65535>]\n  Serve a read-only dashboard on 127.0.0.1. Omit the port to let the OS choose.",
   "usage sync": "Usage: ib usage sync\n  Publish the last local scan and pull paired installs' snapshots through ib watch.",
   "usage scan":
     "Usage: ib usage scan [--json] [--repo <repo>] [--since YYYY-MM-DD] [--timezone <IANA zone>]\n" +
@@ -1033,6 +1034,7 @@ function printUsage(): void {
   console.log("  export-logs [<machine>]  Copy ib watch logs and coordinator status from this machine and its peers (--out <dir>)");
   console.log("  usage scan           Import local usage history and report coverage");
   console.log("  usage sync           Publish and pull usage snapshots with paired installs");
+  console.log("  usage web            Browse historical token usage on localhost");
   console.log("");
   console.log("Agent Lifecycle:");
   console.log("  new-agent, new      Spawn a new agent");
@@ -1383,6 +1385,16 @@ export async function main() {
     case "usage": {
       if (!args[1]) {
         printCommandHelp("usage");
+        break;
+      }
+      if (args[1] === "web") {
+        try {
+          const { runUsageWeb } = await import("./usage-web-command");
+          runUsageWeb(args.slice(2));
+        } catch (err) {
+          console.error(`Usage dashboard failed: ${err instanceof Error ? err.message : String(err)}`);
+          process.exit(1);
+        }
         break;
       }
       if (args[1] === "sync") {

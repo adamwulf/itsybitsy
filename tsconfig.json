@@ -26,7 +26,6 @@
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false
   },
-  // spikes/ are throwaway experiments with their own package.json and
-  // node_modules; they are not part of ib.
-  "exclude": ["node_modules", "spikes"]
+  // Check the usage browser client with its own DOM libraries.
+  "exclude": ["node_modules", "spikes", "src/usage/web"]
 }

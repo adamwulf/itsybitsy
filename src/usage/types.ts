@@ -56,6 +56,11 @@ export interface Tokens {
   reasoning: number | null;
 }
 
+export interface UsageFreshness {
+  scanCompletedAt: string;
+  fetchedAt: string | null;
+}
+
 export interface UsageEvent extends Tokens {
   key: string;
   time: string | null;

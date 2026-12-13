@@ -15,6 +15,9 @@ describe("isBusyWaitBashCommand", () => {
     "sleep 0.5",
     "sleep 45; ib look agent-x",
     "sleep 5 && ib list",
+    "clocksleep 45",
+    "  clocksleep 5 && ib list",
+    "while true; do clocksleep 2; done",
     "until ib list | grep -q done; do sleep 5; done",
     "while true; do sleep 2; done",
     // Shape of the loops agents actually ran (Claude Code's own "use Monitor
@@ -28,6 +31,7 @@ describe("isBusyWaitBashCommand", () => {
     "ib look agent-x",
     "grep sleep file.txt",
     "echo sleeping",
+    "grep clocksleep file.txt",
     "git status",
     "while read line; do echo $line; done < file",
   ])("does not match %p", (command) => {

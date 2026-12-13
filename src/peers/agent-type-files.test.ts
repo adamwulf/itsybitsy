@@ -288,12 +288,16 @@ describe("agent type publish snapshot", () => {
     else await mkdir(root);
     await mkdir(ssh);
     await writeFile(join(ssh, "old-config"), "ssh config");
+    await chmod(ssh, 0o500);
     const oldDir = existing ? await stat(dir) : undefined;
     const incoming = { files: [{ name: "new.md", content: "new" }], ssh: { mode: 0o700, entries: [] } };
     await expect(replaceAgentTypePublishSnapshot(incoming, async () => {
       const stage = (await readdir(root)).find(name => name.startsWith(".ssh-publish-"))!;
       await rm(join(root, stage), { recursive: true });
     })).rejects.toThrow("Could not atomically replace the SSH directory");
+    const sshMode = (await stat(ssh)).mode & 0o777;
+    await chmod(ssh, 0o700); // Let fixture teardown remove the local config.
+    expect(sshMode).toBe(0o500);
     if (oldDir) {
       expect(await readdir(dir)).toEqual(["old.md"]);
       expect((await stat(dir)).ino).toBe(oldDir.ino);
@@ -383,9 +387,12 @@ describe("replaceAgentTypeFiles", () => {
     const folder = join(dir, "folder.md");
     const nested = join(folder, "nested.md");
     const outside = join(home, "outside");
+    const sentinel = join(outside, "child", "sentinel");
     const directoryLink = join(folder, "outside");
     await mkdir(folder, { recursive: true });
-    await mkdir(outside, { mode: 0o500 });
+    await mkdir(join(outside, "child"), { recursive: true });
+    await writeFile(sentinel, "outside", { mode: 0o600 });
+    await chmod(outside, 0o500);
     await symlink(outside, directoryLink);
     await Bun.write(nested, "nested");
     await Bun.write(join(dir, "keep.txt"), "local");
@@ -413,7 +420,11 @@ describe("replaceAgentTypeFiles", () => {
     expect(await Bun.file(join(dir, "keep.txt")).text()).toBe("local");
     expect(await readlink(join(dir, "symlink.txt"))).toBe("keep.txt");
     expect(await readlink(directoryLink)).toBe(outside);
-    expect((await stat(outside)).mode & 0o777).toBe(0o500);
+    const outsideMode = (await stat(outside)).mode & 0o777;
+    await chmod(outside, 0o700); // Let fixture teardown remove the child directory.
+    expect(outsideMode).toBe(0o500);
+    expect(await Bun.file(sentinel).text()).toBe("outside");
+    expect((await stat(sentinel)).mode & 0o777).toBe(0o600);
     expect((await stat(dir)).mode & 0o777).toBe(0o750);
     const folderMode = (await stat(folder)).mode & 0o777;
     await chmod(folder, 0o711); // Let fixture teardown remove the nested file.

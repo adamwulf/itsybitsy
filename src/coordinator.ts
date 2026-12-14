@@ -883,8 +883,8 @@ async function writeCoordinatorFiles(remoteControl: boolean): Promise<void> {
     // Omitted only when system-coordinator.md turns Remote Control on.
     ...(remoteControl ? {} : { disableRemoteControl: true }),
     spinnerTipsEnabled: false,
-    // Claude ends interrupted and failed turns through separate hooks.
-    hooks: { ...hooks, Interrupt: hooks.Stop, StopFailure: hooks.Stop },
+    // StopFailure records the same turn state when an API error ends the turn.
+    hooks: { ...hooks, StopFailure: hooks.Stop },
     // Records Claude plan usage for `ib watch`, then runs the user's statusline.
     statusLine: buildStatusLine("@system", await resolveUserStatusLine(home)),
   };

@@ -2673,7 +2673,7 @@ export async function main() {
         const hookStartedAt = Date.now();
         await new Response(Bun.stdin.stream()).text();
         const { readSystemTurnRecord, writeSystemTurnState } = await import("./system-coordinator-state");
-        // Interrupt can run while the user submits the next prompt.
+        // The turn-end hook can overlap with submission of the next prompt.
         if ((readSystemTurnRecord()?.at ?? 0) <= hookStartedAt) writeSystemTurnState("waiting");
         console.log("waiting");
         break;

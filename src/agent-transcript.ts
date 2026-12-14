@@ -8,6 +8,7 @@ import { pipeline } from "stream/promises";
 import { fileURLToPath } from "url";
 import { isCodexBackedCli, metadataCli } from "./agent-cli";
 import { mutateAgentMeta, type AgentMeta } from "./agents";
+import { encodeClaudeProjectPath } from "./claude-project-name";
 import { userHome } from "./home";
 import { readBoundedRegularFile, withPinnedDirectory, withPinnedRegularFile } from "./pinned-directory";
 import { canonicalizeSandboxPath } from "./sandbox";
@@ -84,17 +85,6 @@ async function findCodexRollout(root: string, id: string, dateParts: RegExp[]): 
   }
   await visit(root, 0);
   return latest?.path;
-}
-
-function claudeProjectName(checkout: string): string {
-  const encoded = checkout.replace(/[^A-Za-z0-9]/g, "-");
-  if (encoded.length <= 200) return encoded;
-  // Claude truncates long directory names and appends the base-36 path hash.
-  let hash = 0;
-  for (let index = 0; index < checkout.length; index++) {
-    hash = (Math.imul(31, hash) + checkout.charCodeAt(index)) | 0;
-  }
-  return `${encoded.slice(0, 200)}-${Math.abs(hash).toString(36)}`;
 }
 
 async function verifyCodexWorkspace(file: FileHandle, size: number, source: string, id: string, checkout: string): Promise<void> {
@@ -235,7 +225,7 @@ export async function archiveAgentTranscript(
   if (cli === "claude") {
     const home = resolve(process.env.CLAUDE_CONFIG_DIR || join(userHome(), ".claude"));
     const paths = [...new Set([canonicalCheckout, checkout])]
-      .map(path => join(home, "projects", claudeProjectName(path), `${id}.jsonl`));
+      .map(path => join(home, "projects", encodeClaudeProjectPath(path), `${id}.jsonl`));
     if (reported?.path && paths.includes(reported.path) && await copy(reported.path)) return;
     for (const path of paths) {
       if (path !== reported?.path && await copy(path)) return;

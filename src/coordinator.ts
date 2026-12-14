@@ -27,6 +27,7 @@ import { deleteClaudeContext } from "./claude-context";
 import { hasClaudeDraft, hasReadyClaudeComposer, hasReadyCodexComposer, parseCodexContextRemaining } from "./autoprompt-pane";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { flock, LOCK_EX, LOCK_NB } from "./file-lock";
+import { encodeClaudeProjectPath } from "./claude-project-name";
 import {
   buildHooksBlock,
   buildLayeredPermissions,
@@ -34,16 +35,6 @@ import {
   COORDINATOR_INTERCEPT_MATCHER,
   resolveUserStatusLine,
 } from "./settings-builder";
-
-/**
- * Encode an absolute path into Claude's project-directory naming scheme:
- * replace both `/` and `.` with `-`. Inlined here (rather than importing from
- * auto-compact) because both modules need the same encoding without a
- * cross-domain dependency.
- */
-function encodeClaudeProjectPath(p: string): string {
-  return p.replace(/[/.]/g, "-");
-}
 
 export const IB_COORDINATOR_SESSION = "ib-coordinator";
 

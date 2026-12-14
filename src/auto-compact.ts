@@ -15,14 +15,9 @@ import type { Agent } from "./agents";
 import { agentWorktreePath } from "./agents";
 import { logAgent } from "./agent-lifecycle";
 import { isValidTmuxSession, tmuxSessionTarget } from "./validation";
+import { encodeClaudeProjectPath } from "./claude-project-name";
 
-/**
- * Encode a worktree path into Claude's project directory name.
- * Matches ib's encode_claude_project_path(): replace both / and . with -
- */
-export function encodeClaudeProjectPath(worktreePath: string): string {
-  return worktreePath.replace(/[/.]/g, "-");
-}
+export { encodeClaudeProjectPath };
 
 /**
  * Build the full path to an agent's transcript JSONL file.

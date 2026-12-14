@@ -2776,6 +2776,26 @@ describe("checkPathAccess with own Claude project dir", () => {
     };
   }
 
+  // A read-only `~/.claude/**` outranks a writable `~/.claude`, so the runtime
+  // root is the only write grant for the transcript. It must carry the name
+  // Claude gives a repo path with spaces.
+  test("own transcript is writable for a repo path with spaces", () => {
+    const rootRepo = "/Users/test/Filing Cabinet/PEP";
+    const agentsDir = `${rootRepo}/.itsybitsy/agents`;
+    const claudeDir = join(process.env.HOME!, ".claude");
+    const access = buildAccessFor({
+      paths: { allowRead: [`${claudeDir}/**`], allowWrite: [claudeDir] },
+      agentDir: `${agentsDir}/agent-abc123`,
+      worktreePath: `${agentsDir}/agent-abc123/repo`,
+      agentsDir,
+      rootRepo,
+    });
+    const transcript = canonicalizeSandboxPath(
+      `${claudeDir}/projects/-Users-test-Filing-Cabinet-PEP--itsybitsy-agents-agent-abc123-repo/abc-session.jsonl`,
+    );
+    expect(resolvePreparedAccess(access, transcript, "write")).toBe("allow");
+  });
+
   test("allow own tool-results file", () => {
     const ctx = makeClaudeCtx();
     const input = {

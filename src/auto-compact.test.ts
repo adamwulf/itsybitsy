@@ -87,8 +87,17 @@ describe("encodeClaudeProjectPath", () => {
     expect(encodeClaudeProjectPath("simple")).toBe("simple");
   });
 
-  test("matches ib's encode_claude_project_path behavior", () => {
-    // ib uses: echo "$path" | tr '/.' '--'
+  test("replaces spaces, underscores and other punctuation with -", () => {
+    expect(encodeClaudeProjectPath("/Users/test/Filing Cabinet/my_repo (2)")).toBe("-Users-test-Filing-Cabinet-my-repo--2-");
+  });
+
+  test("truncates a long name and appends the path hash", () => {
+    const encoded = encodeClaudeProjectPath(`/${"a".repeat(250)}`);
+    expect(encoded).toMatch(/^-a{199}-[0-9a-z]+$/);
+    expect(encodeClaudeProjectPath(`/${"a".repeat(251)}`)).not.toBe(encoded);
+  });
+
+  test("encodes an agent worktree path", () => {
     const path = "/Users/adamwulf/Developer/bun/itsybitsy/.itsybitsy/agents/agent-123/repo";
     const expected = "-Users-adamwulf-Developer-bun-itsybitsy--itsybitsy-agents-agent-123-repo";
     expect(encodeClaudeProjectPath(path)).toBe(expected);

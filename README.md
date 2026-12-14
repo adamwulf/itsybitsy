@@ -246,9 +246,9 @@ After confirmation, Esc closes setup while the publish continues. Reopen **Peers
 
 ### Sync historical usage over the peer link
 
-Pair the installs in `ib watch` and keep it open on each machine. Run `ib usage scan --peers` from one install to scan its local history and request scans from every peer connected at startup. It waits for their commits and reports any failed or unconfirmed scan. A peer that was already offline can run `ib usage scan` locally.
+Pair the installs in `ib watch` and keep it open on each machine. Run `ib usage scan --peers` from one install, then `ib usage web` to see every machine's usage together. The command scans local history and requests a scan from every peer connected at startup. Each scan publishes its result for paired peers, and the command fetches each peer's new snapshot as soon as that peer's scan commits. It reports any failed or unconfirmed scan or fetch. A peer that was already offline can run `ib usage scan` locally when it is back.
 
-Run `ib usage sync` on each install to publish its last committed scan and fetch its peers' publications. Run sync again to fetch any snapshots that were unavailable on the first pass. Sync reports the last scan and fetch times for each peer. A failed pull keeps that peer’s last good snapshot.
+Run `ib usage sync` to fetch the latest snapshot each peer has published without asking it to scan again. Sync also republishes this install's last committed scan. Sync reports the last scan and fetch times for each peer. A failed pull keeps that peer’s last good snapshot.
 
 ### Managing agents on paired machines
 

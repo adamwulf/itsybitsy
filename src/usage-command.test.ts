@@ -45,10 +45,33 @@ describe("ib usage scan", () => {
     const fixture = await createCliFixture();
     try {
       const report = await scan(fixture, ["--peers"]);
-      expect(report).toMatchObject({ peers: [] });
+      expect(report).toMatchObject({ peers: [], published: { scanCompletedAt: expect.any(String), fetchedAt: null } });
       expect(report).not.toHaveProperty("peerError");
       const help = await fixture.run(["usage", "scan", "--help"]);
       expect(help.stdout).toContain("--peers");
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("each committed scan publishes it for paired peers and reports a failed publication", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const published = publishedUsagePath(usageDirectory(fixture.home));
+      const plain = await fixture.run(["usage", "scan"]);
+      expect(plain.exitCode).toBe(0);
+      expect(plain.stdout).toContain("Published for paired peers (scan ");
+      expect(await Bun.file(published).exists()).toBe(true);
+
+      // A non-empty directory in place of the publication makes its rename fail.
+      await rm(published);
+      await write(join(published, "blocker"), "");
+      const failed = await fixture.run(["usage", "scan", "--json"]);
+      expect(failed.exitCode).toBe(1);
+      const report = JSON.parse(failed.stdout);
+      expect(report.window).toBeDefined();
+      expect(report.publishError).toEqual(expect.any(String));
+      expect(report).not.toHaveProperty("published");
     } finally {
       await fixture.cleanup();
     }

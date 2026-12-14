@@ -4,8 +4,8 @@ import { repoRowKey } from "../tui/row-keys";
 import { enumerateUsageSources } from "./peer-cache";
 import { projectUsageIndex, readUsageFreshness, usageDirectory, type UsageFreshness } from "./snapshot";
 import type { Tokens } from "./types";
-import { DEFAULT_USAGE_TIMEZONE, dimensions, type Bucket, type DatasetCoverage, type Dimension,
-  type MachineCoverage, type UsageTotals, type WebSession, type WebUsageResult } from "./web-contract";
+import { DEFAULT_USAGE_TIMEZONE, dimensions, intervals, periodStart, type Bucket, type DatasetCoverage, type Dimension,
+  type Interval, type MachineCoverage, type UsageTotals, type WebSession, type WebUsageResult } from "./web-contract";
 
 export const USAGE_PAGE_SIZE = 25;
 
@@ -17,6 +17,7 @@ export interface WebUsageQuery {
   end: string | null;
   timezone: string;
   group: Dimension;
+  interval: Interval;
   page: number;
 }
 
@@ -49,9 +50,11 @@ export function parseWebUsageQuery(params: URLSearchParams): WebUsageQuery {
   }
   const group = (params.get("group") || "model") as Dimension;
   if (!dimensions.includes(group)) throw new Error("Choose a valid breakdown dimension.");
+  const interval = (params.get("interval") || "day") as Interval;
+  if (!intervals.includes(interval)) throw new Error("Group by day, week, or month.");
   const page = Number(params.get("page") || "1");
   if (!Number.isSafeInteger(page) || page < 1) throw new Error("Enter a positive page number.");
-  return { start, end, timezone, group, page, filters };
+  return { start, end, timezone, group, interval, page, filters };
 }
 
 const tokenFields = ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const;
@@ -60,6 +63,16 @@ const emptyBucket = (): Bucket => ({
   tokens: { input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null },
 });
 const emptyTotals = (): UsageTotals => ({ dated: emptyBucket(), undated: emptyBucket() });
+
+function addBucket(target: Bucket, source: Bucket): void {
+  target.events += source.events;
+  target.missing += source.missing;
+  target.missingInput += source.missingInput;
+  target.missingOutput += source.missingOutput;
+  for (const field of tokenFields) if (source.tokens[field] !== null) {
+    target.tokens[field] = (target.tokens[field] ?? 0) + source.tokens[field];
+  }
+}
 
 function addEvent(bucket: Bucket, tokens: Tokens): void {
   bucket.events++;
@@ -193,8 +206,10 @@ function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
   }
 
   function result(): WebUsageResult {
+    // List every paired install, so one without a snapshot is visibly missing
+    // instead of absent.
     for (const machine of machines) {
-      if (machine.id === localId || machine.freshness) options.machine.set(machine.id, machine.name);
+      options.machine.set(machine.id, machine.status === "no-cache" ? `${machine.name} (no snapshot)` : machine.name);
     }
     const label = (dimension: Dimension, value: string) => options[dimension].get(value) ?? value;
     const breakdown = [...groups].map(([value, buckets]) => ({ value, label: label(query.group, value), ...buckets }));
@@ -206,11 +221,17 @@ function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
     const pages = Math.max(1, Math.ceil(sessions.length / USAGE_PAGE_SIZE));
     const page = Math.min(query.page, pages);
     const offset = (page - 1) * USAGE_PAGE_SIZE;
+    const periods = new Map<string, Bucket>();
+    for (const day of [...days.keys()].sort()) {
+      const start = periodStart(day, query.interval);
+      if (!periods.has(start)) periods.set(start, emptyBucket());
+      addBucket(periods.get(start)!, days.get(day)!);
+    }
     const values = (dimension: Dimension) =>
       [...options[dimension]].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label));
     return {
-      timezone: query.timezone, totals, breakdown,
-      daily: [...days.keys()].sort().map(day => ({ day, ...days.get(day)! })),
+      timezone: query.timezone, interval: query.interval, totals, breakdown,
+      periods: [...periods].map(([start, bucket]) => ({ start, ...bucket })),
       sources: machines.filter(machine => !query.filters.machine || query.filters.machine === machine.id)
         .map(machine => ({
           ...machine, coverage: machine.coverage.filter(row => !query.filters.harness || row.harness === query.filters.harness),

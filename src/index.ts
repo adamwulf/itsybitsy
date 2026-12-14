@@ -421,13 +421,13 @@ export function hasHelpFlag(args: string[]): boolean {
 const COMMAND_HELP: Record<string, string> = {
   usage: "Usage: ib usage <scan|sync|web>\n  Scan, sync, or browse historical token usage.",
   "usage web": "Usage: ib usage web [--port <0–65535>]\n  Serve a read-only dashboard on 127.0.0.1. Omit the port to let the OS choose.",
-  "usage sync": "Usage: ib usage sync\n  Publish the last local scan and pull paired installs' snapshots through ib watch.",
+  "usage sync": "Usage: ib usage sync\n  Publish the last local scan and pull paired installs' latest snapshots through ib watch,\n  without asking them to scan.",
   "usage scan":
     "Usage: ib usage scan [--peers] [--json] [--repo <repo>] [--since YYYY-MM-DD] [--timezone <IANA zone>]\n" +
     "                     [--session-root <harness>=<path>] [--rescan]\n" +
-    "  Import local usage history into ~/.itsybitsy/usage/index.sqlite.\n" +
-    "  With --peers, use ib watch to request default local scans from currently connected peers\n" +
-    "  and wait for all results. Other scan flags apply locally. Use ib usage sync to exchange snapshots.\n" +
+    "  Import local usage history into ~/.itsybitsy/usage/index.sqlite and publish it for paired peers.\n" +
+    "  With --peers, use ib watch to request default local scans from currently connected peers,\n" +
+    "  then fetch each peer's new snapshot for ib usage web. Other scan flags apply locally.\n" +
     "  Repeat --repo or --session-root to select multiple repositories or add session roots.\n" +
     "  Harnesses: claude, codex, agy. The reporting timezone defaults to America/Chicago.",
   add:
@@ -1034,8 +1034,8 @@ function printUsage(): void {
   console.log("  peer list           List paired peers");
   console.log("  peer remove <name|id>  Remove a paired peer");
   console.log("  export-logs [<machine>]  Copy ib watch logs and coordinator status from this machine and its peers (--out <dir>)");
-  console.log("  usage scan [--peers] Import local usage history and optionally request scans from connected peers");
-  console.log("  usage sync           Publish and pull usage snapshots with paired installs");
+  console.log("  usage scan [--peers] Import local usage history; with --peers, also scan and fetch connected peers");
+  console.log("  usage sync           Pull paired installs' latest usage snapshots without rescanning them");
   console.log("  usage web            Browse historical token usage on localhost");
   console.log("");
   console.log("Agent Lifecycle:");

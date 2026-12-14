@@ -37,16 +37,27 @@
         <div class="panel"><h2>Unknown-date usage</h2><strong id="undated"></strong><p id="undated-count"></p></div>
       </section>
       <p id="included" class="aside"></p>
+      <p id="missing-sources" class="notice" role="note" hidden></p>
       <div class="charts">
-        <section class="panel" aria-labelledby="daily-heading">
-          <div class="section-head"><h2 id="daily-heading">Daily tokens</h2><span id="timezone-label"></span></div>
-          <div class="legend"><span>Input</span><span>Output</span></div>
+        <section class="panel" aria-labelledby="period-heading">
+          <div class="section-head"><h2 id="period-heading">Daily tokens</h2><span id="timezone-label"></span></div>
+          <div class="chart-controls">
+            <div class="legend"><span>Input</span><span>Output</span></div>
+            <div class="interval">
+              <span id="interval-label">Group by</span>
+              <div id="interval" class="segmented" role="radiogroup" aria-labelledby="interval-label">
+                <label><input type="radio" name="interval" value="day" form="filters" checked>Day</label>
+                <label><input type="radio" name="interval" value="week" form="filters">Week</label>
+                <label><input type="radio" name="interval" value="month" form="filters">Month</label>
+              </div>
+            </div>
+          </div>
           <canvas id="chart" height="230" aria-label="Daily input and output token chart" role="img"></canvas>
           <p id="chart-note" class="aside"></p>
-          <details id="daily-data">
-            <summary>Daily values</summary>
-            <div class="table-wrap mini" tabindex="0" role="region" aria-label="Daily values">
-              <table><thead><tr><th>Day</th><th class="number">Input</th><th class="number">Output</th></tr></thead><tbody id="daily"></tbody></table>
+          <details id="period-data">
+            <summary id="period-summary">Daily values</summary>
+            <div id="period-region" class="table-wrap mini" tabindex="0" role="region" aria-label="Daily values">
+              <table><thead><tr><th id="period-label">Day</th><th class="number">Input</th><th class="number">Output</th></tr></thead><tbody id="periods"></tbody></table>
             </div>
           </details>
         </section>

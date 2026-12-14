@@ -5,7 +5,7 @@ import type { PathCheckInput, PathCheckContext } from "./agent-path";
 import { join } from "path";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile, symlink } from "fs/promises";
 import { tmpdir } from "os";
-import { setUserHome, resetUserHome } from "../home";
+import { setUserHome, resetUserHome, userHome } from "../home";
 import { getCoordinatorAgentId } from "../coordinator";
 import { setSandboxedProcessOverride } from "../sandbox-detect";
 import { parseDenials } from "../agents";
@@ -2782,7 +2782,7 @@ describe("checkPathAccess with own Claude project dir", () => {
   test("own transcript is writable for a repo path with spaces", () => {
     const rootRepo = "/Users/test/Filing Cabinet/PEP";
     const agentsDir = `${rootRepo}/.itsybitsy/agents`;
-    const claudeDir = join(process.env.HOME!, ".claude");
+    const claudeDir = join(userHome(), ".claude");
     const access = buildAccessFor({
       paths: { allowRead: [`${claudeDir}/**`], allowWrite: [claudeDir] },
       agentDir: `${agentsDir}/agent-abc123`,

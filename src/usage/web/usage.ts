@@ -255,7 +255,8 @@ function movePage(delta: number) {
 }
 
 form.addEventListener("submit", event => { event.preventDefault(); apply(); });
-form.addEventListener("reset", () => queueMicrotask(apply));
+// The reset event fires before the browser restores the form defaults.
+form.addEventListener("reset", () => setTimeout(apply, 0));
 previous.addEventListener("click", () => movePage(-1));
 next.addEventListener("click", () => movePage(1));
 apply();

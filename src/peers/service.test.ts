@@ -33,6 +33,7 @@ import {
   requestMergePush,
   requestPermissions,
   requestPublishAgentTypes,
+  requestUsageScan,
   requestWatchLog,
   serveTrustedConnection,
   toRemoteAgents,
@@ -3739,6 +3740,36 @@ describe("watch log copies (ib export-logs)", () => {
   });
 });
 
+test("a paired usage scan admits only the fixed operation and keeps local errors private", async () => {
+  await addPeer({ id: ID_REMOTE, name: "Peer" });
+  const finish = gate<void>();
+  const scan = mock(() => finish.promise);
+  const { service, endpoint, clock, logs } = makeService({ scanUsage: scan });
+  let peer: MemoryConnection | undefined;
+  try {
+    await service.bootIfPaired();
+    peer = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    const invalid = await rawRequest(peer, new TextEncoder().encode(JSON.stringify({ op: "usage-scan", rescan: true })));
+    expect(JSON.parse(new TextDecoder().decode(invalid as Uint8Array))).toEqual({
+      op: "error", reason: "Usage scan takes no remote options",
+    });
+    expect(scan).not.toHaveBeenCalled();
+    const pending = requestUsageScan(peer, clock.setTimer, {}).then(
+      () => null, (err: Error) => err.message,
+    );
+    await waitFor(() => scan.mock.calls.length === 1);
+    await expect(requestUsageScan(peer, clock.setTimer, {})).rejects.toThrow("already running");
+    await expect(requestAgents(peer, clock.setTimer)).resolves.toMatchObject({ agents: [] });
+    finish.reject(new Error("failed to open /private/usage/index.sqlite"));
+    expect(await pending).toBe("Usage scan failed on peer (see its watch log)");
+    expect(logs.join("\n")).toContain("/private/usage/index.sqlite");
+  } finally {
+    finish.resolve();
+    peer?.close(PEER_CLOSE.done, "done");
+    await service.shutdown();
+  }
+});
+
 test("usage scan CLI collects committed results from the peers connected at startup", async () => {
   const local = await createCliFixture();
   const first = await createCliFixture();
@@ -3751,7 +3782,7 @@ test("usage scan CLI collects committed results from the peers connected at star
   const offlineId = "e5".repeat(32);
   const remotes = new Map([[ID_REMOTE, first], [secondId, second]]);
   const conn = new Map<string, MemoryConnection>();
-  const requests: Array<{ id: string; finish: ReturnType<typeof gate<void>> }> = [];
+  const requests: Array<{ id: string; finish: ReturnType<typeof gate<void>>; committed: boolean }> = [];
   const pending = new Set<Promise<unknown>>();
   const { service, endpoint, clock } = makeService({ pollOutbox: createPeerOutboxPoll(), writeRemoteAgents });
   const countRuns = (index: string) => {
@@ -3790,10 +3821,12 @@ test("usage scan CLI collects committed results from the peers connected at star
         snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
         scanUsage: async () => {
           const finish = gate<void>();
-          requests.push({ id, finish });
+          const request = { id, finish, committed: false };
+          requests.push(request);
           await finish.promise;
           const result = await fixture.run(["usage", "scan", "--json"]);
           if (result.exitCode !== 0) throw new Error(result.stderr);
+          request.committed = true;
         },
       });
       return serviceConnection(link.a, PEER_ALPN);
@@ -3805,7 +3838,7 @@ test("usage scan CLI collects committed results from the peers connected at star
     await waitFor(() => requests.length === 2);
     const waitOn = (id: string) => requests.find(request => request.id === id)!.finish;
     waitOn(ID_REMOTE).resolve();
-    await waitFor(() => Bun.file(indexOf(first)).exists());
+    await waitFor(() => requests.some(request => request.id === ID_REMOTE && request.committed));
     // Other streams still get answers after the quick-read and transfer idle windows.
     clock.advance(2 * IDLE_TIMEOUT_MS);
     expect(await requestAgents(conn.get(secondId)!.peer, clock.setTimer)).toMatchObject({ agents: [] });

@@ -194,6 +194,21 @@ export async function waitForValue<T>(
 }
 
 /**
+ * The stdout of `git <args>` in `cwd`; throws when git fails. For output over
+ * about 100 KB, use this instead of Bun.$: under heavy CPU load (bun test
+ * --parallel) Bun 1.3.14's shell sometimes never resolves a command that
+ * prints a megabyte.
+ */
+export async function gitStdout(cwd: string, ...args: string[]): Promise<Buffer> {
+  const git = Bun.spawn(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(git.stdout).arrayBuffer(), new Response(git.stderr).text(), git.exited,
+  ]);
+  if (exitCode !== 0) throw new Error(`git ${args.join(" ")} exited ${exitCode}: ${stderr.trim()}`);
+  return Buffer.from(stdout);
+}
+
+/**
  * Run `fn` with the process's local time zone set to `zone`, then restore it.
  * `bun test` runs in UTC, where a local timestamp and a UTC one read alike, so
  * a test that must tell them apart uses a zone that is not UTC.

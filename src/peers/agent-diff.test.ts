@@ -16,7 +16,7 @@ import type { Agent } from "../agents";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { agentDir, agentWorktree } from "../runtime-names";
 import { processGroupHelperReady, testGroupExitWaitMs, useProcessGroupAssertions } from "../test-process-group";
-import { makeAgent, waitFor } from "../test-utils";
+import { gitStdout, makeAgent, waitFor } from "../test-utils";
 import type { SpawnFn, SpawnResult } from "../types";
 import { readAgentProbe, type DeadlineTimer } from "./agent-reads";
 import {
@@ -122,7 +122,7 @@ test("a remote diff round trip reproduces committed additions, uncommitted text 
     await commit(worktree, "addition");
     await Bun.write(join(worktree, "tracked"), "edited without staging\n".repeat(50_000));
     await Bun.write(join(worktree, "image"), Buffer.from([0, 4, 5, 0]));
-    const expected = (await Bun.$`git diff --binary ${base}`.cwd(worktree).quiet()).stdout;
+    const expected = await gitStdout(worktree, "diff", "--binary", base);
     await Bun.$`git config diff.noprefix true`.cwd(worktree).quiet();
     await Bun.$`git config diff.mnemonicPrefix true`.cwd(worktree).quiet();
     await Bun.$`git config diff.relative true`.cwd(worktree).quiet();
@@ -139,7 +139,7 @@ test("a remote diff round trip reproduces committed additions, uncommitted text 
     const cwd = await prepareDiffCopy(repo, "App", "Laptop B", diff, staging);
     expect((await Bun.$`git rev-parse HEAD`.cwd(cwd).text()).trim()).toBe(base);
     expect((await Bun.$`git merge-base HEAD main`.cwd(cwd).text()).trim()).toBe(base);
-    expect((await Bun.$`git diff --binary ${base}`.cwd(cwd).quiet()).stdout.equals(expected)).toBe(true);
+    expect((await gitStdout(cwd, "diff", "--binary", base)).equals(expected)).toBe(true);
     expect(await Bun.file(join(cwd, "image")).bytes()).toEqual(Uint8Array.of(0, 4, 5, 0));
     expect(await Bun.file(join(cwd, added)).text()).toBe("committed\n");
     expect(existsSync(join(cwd, "untracked"))).toBe(false);

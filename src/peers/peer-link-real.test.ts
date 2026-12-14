@@ -14,7 +14,7 @@ import { parseDenials, type Agent } from "../agents";
 import { readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText } from "./agent-reads";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { resetUserHome, setUserHome } from "../home";
-import { makeAgent, waitFor } from "../test-utils";
+import { gitStdout, makeAgent, waitFor } from "../test-utils";
 import { loadOrCreateIdentity } from "./identity";
 import { captureAgentDiff } from "./agent-diff";
 import { loadIroh, type Iroh } from "./iroh";
@@ -459,7 +459,7 @@ test("opens an agent diff larger than the JSON reply limit over a paired loopbac
   const reply = await a.service.fetchAgentDiff(b.id, "app", "worker", "main");
   expect(reply.base).toBe(base);
   expect(reply.patch.length).toBeGreaterThan(1_048_576);
-  expect(reply.patch.equals((await Bun.$`git diff --binary ${base}`.cwd(b.home).quiet()).stdout)).toBe(true);
+  expect(reply.patch.equals(await gitStdout(b.home, "diff", "--binary", base))).toBe(true);
   expect(await a.service.fetchPane(b.id, { op: "coordinator-pane" }, 200)).toMatchObject({ text: "b coordinator" });
 }, 30_000);
 

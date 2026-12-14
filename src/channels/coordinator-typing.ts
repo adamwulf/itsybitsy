@@ -5,7 +5,7 @@ import { isAllowed } from "./access";
 import type { TelegramClient } from "./telegram-client";
 
 // Telegram shows a chat action for up to five seconds. Leave a second for transit.
-const REFRESH_MS = 4_000;
+export const TYPING_REFRESH_MS = 4_000;
 
 interface TypingTurn {
   at: number | null;
@@ -19,6 +19,7 @@ export function startCoordinatorTyping(
   chatId: string,
   signal: AbortSignal,
   home = systemCoordinatorHome(),
+  refreshMs = TYPING_REFRESH_MS,
 ): void {
   if (signal.aborted) return;
   const path = systemCoordinatorStatePath(home);
@@ -47,8 +48,8 @@ export function startCoordinatorTyping(
       // A failed action is cosmetic. The next scheduled refresh can try again.
     } finally {
       if (turn === active && !active.abort.signal.aborted) {
-        // Keep four seconds between starts when possible, with one request in flight.
-        const dueAt = Math.max(startedAt + REFRESH_MS, retryAt);
+        // Keep `refreshMs` between starts when possible, with one request in flight.
+        const dueAt = Math.max(startedAt + refreshMs, retryAt);
         const delay = Math.min(2_147_483_647, Math.max(0, dueAt - performance.now()));
         active.timer = setTimeout(() => {
           sync();

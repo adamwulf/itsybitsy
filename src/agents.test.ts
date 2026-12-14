@@ -6742,7 +6742,7 @@ describe("updateAgentTransient / setAgentOperation / clearAgentOperation", () =>
       JSON.stringify({ pid: process.pid, created_at_ms: Date.now(), token: "held" })
     );
     try {
-      await updateAgentTransient(tempDir, (cur) => ({ ...cur, watchdog_pid: 5 }));
+      await updateAgentTransient(tempDir, (cur) => ({ ...cur, watchdog_pid: 5 }), undefined, 50);
       expect(await readAgentTransient(tempDir)).toBeNull();
 
       const { readFile } = await import("fs/promises");
@@ -6752,7 +6752,7 @@ describe("updateAgentTransient / setAgentOperation / clearAgentOperation", () =>
 
       // Rate-limited: the watchdog retries every 5s, and a flood would rotate
       // away the history this line exists to provide.
-      await updateAgentTransient(tempDir, (cur) => ({ ...cur, watchdog_pid: 6 }));
+      await updateAgentTransient(tempDir, (cur) => ({ ...cur, watchdog_pid: 6 }), undefined, 50);
       const after = await readFile(logPath, "utf8");
       expect(
         after.split("\n").filter((l) => l.includes("transient write dropped"))

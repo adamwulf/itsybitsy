@@ -6,7 +6,7 @@ import { resetUserHome, setUserHome } from "../home";
 import { clearSystemTurnState, writeSystemTurnState } from "../system-coordinator-state";
 import { waitFor } from "../test-utils";
 import { addChat, removeChat } from "./access";
-import { startCoordinatorTyping } from "./coordinator-typing";
+import { startCoordinatorTyping, TYPING_REFRESH_MS } from "./coordinator-typing";
 import { fetchCtx, TelegramClient, type SendChatActionOptions } from "./telegram-client";
 
 const CHAT = "12345";
@@ -30,7 +30,10 @@ afterEach(async () => {
   await rm(account, { recursive: true, force: true });
 });
 
-test("a submitted turn sends typing at once, refreshes after four seconds, then stops", async () => {
+test("a submitted turn sends typing at once, refreshes on the interval, then stops", async () => {
+  // The production interval, under Telegram's five-second display window.
+  expect(TYPING_REFRESH_MS).toBe(4_000);
+  const refreshMs = 300;
   const actions: { opts: SendChatActionOptions; at: number; signal?: AbortSignal }[] = [];
   const client = {
     async sendChatAction(opts: SendChatActionOptions, signal?: AbortSignal) {
@@ -38,22 +41,22 @@ test("a submitted turn sends typing at once, refreshes after four seconds, then 
     },
   };
   writeSystemTurnState("waiting", home);
-  startCoordinatorTyping(client, CHAT, shutdown.signal);
+  startCoordinatorTyping(client, CHAT, shutdown.signal, undefined, refreshMs);
   expect(actions).toHaveLength(0);
 
   writeSystemTurnState("running", home);
   await waitFor(() => actions.length === 1, { message: "initial typing action" });
-  await waitFor(() => actions.length === 2, { timeoutMs: 5_000, message: "typing refresh" });
+  await waitFor(() => actions.length === 2, { message: "typing refresh" });
   expect(actions.map(({ opts }) => opts)).toEqual([
     { chat_id: CHAT, action: "typing" }, { chat_id: CHAT, action: "typing" },
   ]);
-  expect(actions[1]!.at - actions[0]!.at).toBeGreaterThan(3_800);
+  expect(actions[1]!.at - actions[0]!.at).toBeGreaterThan(refreshMs - 20);
 
   writeSystemTurnState("waiting", home);
   await waitFor(() => actions[1]!.signal?.aborted === true, { message: "finished turn cancelled" });
-  await Bun.sleep(4_100);
+  await Bun.sleep(refreshMs + 100);
   expect(actions).toHaveLength(2);
-}, 13_000);
+});
 
 test("clearing a turn aborts the active request, and revoked chat access blocks the next turn", async () => {
   const actions: AbortSignal[] = [];

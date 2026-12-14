@@ -1154,6 +1154,8 @@ export class DashboardComponent implements Component {
   private clientCheckTimer: ReturnType<typeof setInterval> | null = null;
   /** The selected agent's client re-check interval; tests shorten it. */
   clientCheckIntervalMs = 3_000;
+  /** How long a header notice stays up; tests shorten it. */
+  noticeMs = 3_000;
   /** Bumped by each watchClientAttached, so a check from an earlier watch cannot stop a later watch's timer. */
   private clientWatchGeneration = 0;
   /**
@@ -2838,7 +2840,7 @@ export class DashboardComponent implements Component {
         this.lastSentNoticeKind = "info";
         this.tui?.requestRender();
       }
-    }, 3000);
+    }, this.noticeMs);
   }
 
   async executeAndRefresh(fn: () => Promise<void>) {

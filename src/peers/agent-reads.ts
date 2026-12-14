@@ -154,6 +154,8 @@ export interface GitReadBounds {
    * a `setTimeout` of `ms`.
    */
   deadlineTimer?: DeadlineTimer;
+  /** Test seam: {@link GIT_GROUP_EXIT_WAIT_MS} when unset. */
+  groupExitWaitMs?: number;
 }
 
 /** Arms a deadline of `ms`, calling `fire` when it passes; returns its cancel. */
@@ -260,7 +262,8 @@ export class BoundedGit {
   /** Each running command's stop: its group killed, its streams cancelled, git reaped and the group gone. */
   private readonly running = new Set<() => Promise<void>>();
 
-  constructor(private readonly maxBytes: number, private readonly spawn: SpawnFn) {}
+  constructor(private readonly maxBytes: number, private readonly spawn: SpawnFn,
+    private readonly groupExitWaitMs = GIT_GROUP_EXIT_WAIT_MS) {}
 
   /** DIFF's and STATUS's runner: a command the read's halt stopped fails the read. */
   readonly run: DiffStatusRunner = async cmd => {
@@ -305,7 +308,7 @@ export class BoundedGit {
       killProcessGroup(proc);
       for (const reader of readers) reader?.cancel().catch(() => {});
       await proc.exited;
-      if (proc.pid !== undefined) await processGroupGone(proc.pid, GIT_GROUP_EXIT_WAIT_MS);
+      if (proc.pid !== undefined) await processGroupGone(proc.pid, this.groupExitWaitMs);
     })();
     this.running.add(stop);
     try {
@@ -391,7 +394,7 @@ export interface GitReadOptions extends HostReadOptions {
 export async function runBoundedGitRead<T>(bounds: GitReadBounds, spawn: SpawnFn, signal: AbortSignal | undefined,
   timedOut: () => Error, read: (git: BoundedGit) => Promise<T>): Promise<T> {
   signal?.throwIfAborted();
-  const git = new BoundedGit(bounds.maxBytes, bounds.spawn ?? spawn);
+  const git = new BoundedGit(bounds.maxBytes, bounds.spawn ?? spawn, bounds.groupExitWaitMs);
   const halted = Promise.withResolvers<never>();
   halted.promise.catch(() => {});
   /** Halt the read, then refuse it with `reason` once the running git's group is gone. The first reason wins. */
@@ -520,7 +523,7 @@ export async function readAgentProbe(readSnapshot: () => AgentProcessSnapshot, r
   const { signal } = options;
   signal?.throwIfAborted();
   const bounds = options.bounds ?? PROBE_BOUNDS;
-  const git = new BoundedGit(bounds.maxBytes, bounds.spawn ?? gitStatusSpawnCtx.runner);
+  const git = new BoundedGit(bounds.maxBytes, bounds.spawn ?? gitStatusSpawnCtx.runner, bounds.groupExitWaitMs);
   let halting: Promise<void> | undefined;
   /** The deadline or a disconnect: every running git stopped, the first call's stops awaited by the answer. */
   const halt = () => { halting ??= git.halt().catch(() => {}); };

@@ -1201,12 +1201,13 @@ describe("sendMessage outbox integration", () => {
   ])("$label", async ({ ageLock }) => {
     const { sendToSystemCoordinator, setSystemCoordinatorHasSessionFn, resetSystemCoordinatorHasSessionFn } = await import("./index");
     const { getCoordinatorHome } = await import("./coordinator");
-    const { systemCoordinatorDeliveryTargetCtx } = await import("./ib-commands");
+    const { drainLockWaitCtx, systemCoordinatorDeliveryTargetCtx } = await import("./ib-commands");
     const { outboxLockPath, readOutbox } = await import("./outbox");
     const typing = Promise.withResolvers<void>();
     const resume = Promise.withResolvers<number>();
     const chunks: string[] = [];
     setSystemCoordinatorHasSessionFn(async () => true);
+    drainLockWaitCtx.set(100);
     systemCoordinatorDeliveryTargetCtx.set(async () => "claude");
     setSendSpawnRunner(cmd => {
       const result = makeSpawnResult();
@@ -1236,6 +1237,7 @@ describe("sendMessage outbox integration", () => {
       await first;
       resetSystemCoordinatorHasSessionFn();
       systemCoordinatorDeliveryTargetCtx.reset();
+      drainLockWaitCtx.reset();
     }
     expect(chunks).toEqual([long.slice(0, 500), long.slice(500), "next"]);
     expect(await readOutbox(getCoordinatorHome())).toEqual([]);
@@ -18201,16 +18203,21 @@ describe("telegramSend (native, file-drop client)", () => {
     expect(await Bun.file(join(outboxDir, files[0]!)).text()).toBe("from the hook");
   });
 
-  test("no `ib watch` running → returns ok:true with 'queued:' after the full 3s window", async () => {
+  test("no `ib watch` running → returns ok:true with 'queued:' after the full result window", async () => {
     const { ibCmds } = await loadDeps();
+    // The production window is 3s; a shorter one drives the same loop.
+    ibCmds.telegramResultWaitCtx.reset();
+    expect(ibCmds.telegramResultWaitCtx.fn).toBe(ibCmds.TELEGRAM_RESULT_WAIT_MS);
+    expect(ibCmds.TELEGRAM_RESULT_WAIT_MS).toBe(3_000);
+    ibCmds.telegramResultWaitCtx.set(300);
     const start = Date.now();
     const result = await ibCmds.telegramSend("hello");
     const elapsed = Date.now() - start;
-    // The poll loop is 30×100ms, so a run that ends in "queued" must have sat
-    // through all thirty waits. That lower bound is a property of the code, not
+    // The poll loop is 3×100ms here, so a run that ends in "queued" must have
+    // sat through all three waits. That lower bound is a property of the code, not
     // of the machine — it proves the loop ran to exhaustion instead of
     // returning early, and a busy machine can only push elapsed further above it.
-    expect(elapsed).toBeGreaterThanOrEqual(ibCmds.TELEGRAM_RESULT_WAIT_MS);
+    expect(elapsed).toBeGreaterThanOrEqual(300);
     // There is deliberately no upper bound. It used to be `< 2_500`, which is
     // the instrument commit 4449ed0 removed from wrap.test.ts: a duration
     // ceiling measures the machine as much as the code (identical work there

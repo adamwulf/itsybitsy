@@ -12,8 +12,11 @@
 <body>
   <main>
     <header class="masthead">
-      <h1>Usage history</h1>
-      <p>Local scan and cached snapshots from paired installs</p>
+      <div>
+        <h1>Usage history</h1>
+        <p>Local scan and cached snapshots from paired installs</p>
+      </div>
+      <p id="status" role="status">Loading usage…</p>
     </header>
     <form id="filters" class="panel" aria-label="Usage filters">
       <div class="filter-grid">
@@ -29,7 +32,6 @@
         <button type="reset">Reset</button>
       </div>
     </form>
-    <p id="status" role="status">Loading usage…</p>
     <div id="results" hidden>
       <section class="summary" aria-label="Token totals">
         <div class="panel"><h2>Dated input</h2><strong id="input"></strong></div>

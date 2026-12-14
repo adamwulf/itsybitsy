@@ -143,6 +143,7 @@ async function scanConnectedPeers(): Promise<{ peers: PeerScanResult[]; peerErro
   let connected;
   try {
     connected = await readConnectedPeerSnapshot();
+    if (connected.some(peer => typeof peer.id !== "string")) throw new Error("Connected-peer snapshot is missing peer IDs");
   } catch {
     // A fresh installation has no endpoint owner because watch sees no peers.
     const paired = await readPeers().catch(() => null);

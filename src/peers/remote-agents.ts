@@ -51,11 +51,11 @@ export async function readConnectedPeerSnapshot(): Promise<CachedPeer[]> {
   const file = await open(cachePath(), "r");
   try {
     const snapshot = JSON.parse(await file.readFile("utf8"));
-    if (typeof snapshot?.generation !== "string" || !Array.isArray(snapshot.peers) ||
-        !await hasLiveEndpointOwner(snapshot.generation, 3 * PEER_POLL_INTERVAL_MS)) {
+    if (typeof snapshot?.generation !== "string" ||
+        !await hasLiveEndpointOwner(snapshot.generation, 3 * PEER_POLL_INTERVAL_MS) || !Array.isArray(snapshot.peers)) {
       throw new Error("No live connected-peer snapshot from ib watch");
     }
-    return snapshot.peers.filter((p: CachedPeer) => p?.connected === true && typeof p.id === "string" && typeof p.name === "string" &&
+    return snapshot.peers.filter((p: CachedPeer) => p?.connected === true && typeof p.name === "string" &&
       Array.isArray(p.agents) && p.agents.every((a: CachedAgent) =>
         typeof a?.id === "string" && typeof a.repo === "string"));
   } finally { await file.close(); }

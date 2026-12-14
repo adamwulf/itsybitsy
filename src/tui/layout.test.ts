@@ -7,7 +7,7 @@ import { waitForValue } from "../test-utils";
 import {
   loadLayout, saveLayout, saveLayoutDebounced, cancelPendingSave, flushPendingSave,
   setLayoutPath, resetLayoutPath, getLayoutPath,
-  MIN_SIDEBAR, MAX_SIDEBAR,
+  MIN_SIDEBAR, MAX_SIDEBAR, LAYOUT_SAVE_DELAY_MS, layoutSaveDelayCtx,
 } from "./layout";
 import type { LayoutState } from "./layout";
 import {
@@ -47,10 +47,12 @@ describe("layout persistence", () => {
   beforeEach(async () => {
     tmpDir = await mkdtemp(join(tmpdir(), "itsybitsy-layout-"));
     setLayoutPath(join(tmpDir, "layout.json"));
+    layoutSaveDelayCtx.set(20);
   });
 
   afterEach(async () => {
     cancelPendingSave();
+    layoutSaveDelayCtx.reset();
     resetLayoutPath();
     await rm(tmpDir, { recursive: true, force: true });
   });
@@ -152,6 +154,10 @@ describe("layout persistence", () => {
     expect(loaded!.sidebarWidth).toBe(60);
   });
 
+  test("the production save delay", () => {
+    expect(LAYOUT_SAVE_DELAY_MS).toBe(500);
+  });
+
   test("cancelPendingSave prevents write", async () => {
     const path = join(tmpDir, "layout.json");
     setLayoutPath(path);
@@ -160,7 +166,7 @@ describe("layout persistence", () => {
     // Negative assertion — a fixed wait is correct here (there is no condition
     // to wait for, only the absence of one). Waiting longer than the 500ms
     // debounce can only make this stricter, so load cannot break it.
-    await new Promise((r) => setTimeout(r, 600));
+    await new Promise((r) => setTimeout(r, 100));
     expect(await Bun.file(path).exists()).toBe(false);
   });
 

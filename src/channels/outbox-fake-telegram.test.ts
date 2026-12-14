@@ -187,7 +187,7 @@ describe("outbox against a fake Telegram server", () => {
     });
     await outbox.start();
 
-    telegramResultWaitCtx.set(2_000);
+    telegramResultWaitCtx.set(800);
     const result = await telegramSend("never answered");
     expect(result).toEqual({
       ok: true,

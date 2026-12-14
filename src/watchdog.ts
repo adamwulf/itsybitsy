@@ -39,7 +39,7 @@ import type { MetaState } from "./agents";
 import { sendMessage } from "./ib-commands";
 import { readClaudeUsage } from "./claude-rate-limits";
 import type { UsageData, UsageResult } from "./usage";
-import { SpawnContext } from "./types";
+import { InjectionContext, SpawnContext } from "./types";
 import type { SpawnFn } from "./types";
 import { checkAndCompact } from "./auto-compact";
 import type { CompactState } from "./auto-compact";
@@ -1844,6 +1844,10 @@ const defaultSpawnBrokerHooks: SpawnBrokerHooks = {
 
 let spawnBrokerHooks: SpawnBrokerHooks = defaultSpawnBrokerHooks;
 
+/** How long a stopping per-agent watchdog with no claimed request waits for its jobs. */
+export const WATCHDOG_DRAIN_MS = 1500;
+export const watchdogDrainCtx = new InjectionContext<number>(WATCHDOG_DRAIN_MS);
+
 /** Override the spawn-request broker hooks (for testing). */
 export function setPerAgentSpawnBroker(hooks: SpawnBrokerHooks): void {
   spawnBrokerHooks = hooks;
@@ -2639,7 +2643,7 @@ export async function runPerAgentWatchdog(agentId: string, repoPath: string, lau
         let deadline: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([pending, new Promise<void>(resolve => {
-            deadline = setTimeout(resolve, 1500);
+            deadline = setTimeout(resolve, watchdogDrainCtx.fn);
           })]);
         } finally { clearTimeout(deadline); }
       }

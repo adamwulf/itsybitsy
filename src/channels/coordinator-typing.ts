@@ -20,6 +20,7 @@ export function startCoordinatorTyping(
   signal: AbortSignal,
   home = systemCoordinatorHome(),
   refreshMs = TYPING_REFRESH_MS,
+  pollMs = 200,
 ): void {
   if (signal.aborted) return;
   const path = systemCoordinatorStatePath(home);
@@ -76,7 +77,7 @@ export function startCoordinatorTyping(
 
   // Bun's directory watch can miss an atomic rename. Poll the file so a new
   // inode or a cleared state file is observed promptly.
-  watchFile(path, { persistent: false, interval: 200 }, sync);
+  watchFile(path, { persistent: false, interval: pollMs }, sync);
   signal.addEventListener("abort", () => {
     unwatchFile(path, sync);
     endTurn();

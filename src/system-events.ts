@@ -141,7 +141,7 @@ export type SystemEventName = keyof typeof EVENT_TEXT;
 export const MAX_PMSET_ENTRIES = 40;
 
 /** How long a helper exit waits for the rest of its stderr. */
-const STDERR_DRAIN_MS = 500;
+export const STDERR_DRAIN_MS = 500;
 
 /** The parts of a spawned helper this module uses (a fake in tests). */
 export interface SystemEventHelper {
@@ -162,6 +162,8 @@ export interface SystemEventMonitorOptions {
   now?: () => number;
   /** Default process.platform; anything but darwin makes start() a no-op. */
   platform?: string;
+  /** How long an exit waits for the helper's stderr to close. Default {@link STDERR_DRAIN_MS}. */
+  stderrDrainMs?: number;
 }
 
 function defaultSpawnHelper(): SystemEventHelper {
@@ -304,6 +306,7 @@ export class SystemEventMonitor {
   private readonly run: (cmd: string[]) => Promise<string>;
   private readonly now: () => number;
   private readonly platform: string;
+  private readonly stderrDrainMs: number;
   private helper: SystemEventHelper | null = null;
   private stopped = false;
   private willSleepAt: number | null = null;
@@ -319,6 +322,7 @@ export class SystemEventMonitor {
     this.run = opts.run ?? ((cmd) => runCommand(cmd));
     this.now = opts.now ?? Date.now;
     this.platform = opts.platform ?? process.platform;
+    this.stderrDrainMs = opts.stderrDrainMs ?? STDERR_DRAIN_MS;
   }
 
   /** Start the helper. A no-op off macOS, after stop(), or when started. */
@@ -337,7 +341,7 @@ export class SystemEventMonitor {
     const stderrRead = this.readStderr(helper.stderr);
     // The exit can resolve before the last stderr chunk is read, and that
     // text is the only clue to why the helper died: wait for it, briefly.
-    const stderrDrained = () => Promise.race([stderrRead, new Promise<void>((r) => setTimeout(r, STDERR_DRAIN_MS))]);
+    const stderrDrained = () => Promise.race([stderrRead, new Promise<void>((r) => setTimeout(r, this.stderrDrainMs))]);
     void helper.exited.then(
       async (code) => { await stderrDrained(); this.onExit(code); },
       async (err) => { await stderrDrained(); this.onExit(message(err)); },

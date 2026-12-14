@@ -980,7 +980,7 @@ darwinTest("SIGTERM to a daemon process restarts it like `restart`, through the 
   await writeFile(daemonScript, `
     import { appendFile } from "node:fs/promises";
     import { serveSandboxCollector } from ${MODULE};
-    process.exit(await serveSandboxCollector({ home: ${JSON.stringify(home)}, lockFd: 3, loopMs: 100,
+    process.exit(await serveSandboxCollector({ home: ${JSON.stringify(home)}, lockFd: 3, loopMs: 100, drainMs: 200,
       openProcessReader: ${childProcessReader},
       spawnStream: () => Bun.spawn([process.execPath, ${JSON.stringify(stream.script)}], { stdin: "pipe", stdout: "pipe", stderr: "pipe" }),
       emitMarker: m => { void appendFile(${JSON.stringify(stream.feed)}, JSON.stringify({ processImagePath: "/usr/bin/logger", eventMessage: m }) + "\\n"); } }));

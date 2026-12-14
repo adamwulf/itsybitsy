@@ -41,6 +41,7 @@ import {
   resetWatchdogNow,
   RATE_LIMIT_NUDGE_BACKOFF_MS,
   runPerAgentWatchdog,
+  watchdogDrainCtx,
   runManagedPerAgentWatchdog,
   setPerAgentExistsSync,
   resetPerAgentExistsSync,
@@ -4319,10 +4320,12 @@ describe("runPerAgentWatchdog", () => {
     let checks = 0;
     setPerAgentExistsSync(() => ++checks <= 1);
     setPerAgentReadState(async () => undefined);
+    expect(watchdogDrainCtx.fn).toBe(1500);
+    watchdogDrainCtx.set(100);
     try {
       await runPerAgentWatchdog("agent-test1", "/tmp/test");
       expect(signal?.aborted).toBe(true);
-    } finally { release.resolve(); }
+    } finally { release.resolve(); watchdogDrainCtx.reset(); }
   }, 3000);
 
   test("a spawn-request handler that throws never crashes the watchdog", async () => {

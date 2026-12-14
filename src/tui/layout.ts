@@ -7,6 +7,7 @@ import { join, dirname } from "path";
 import { tmpdir } from "os";
 import { userHome } from "../home";
 import { mkdir, rename } from "fs/promises";
+import { InjectionContext } from "../types";
 import { MIN_SIDEBAR, MAX_SIDEBAR } from "./sidebar";
 import { isFullyQualifiedAgentId } from "./row-keys";
 
@@ -141,6 +142,9 @@ export async function saveLayout(state: LayoutState): Promise<void> {
   await rename(tmpPath, layoutPath);
 }
 
+export const LAYOUT_SAVE_DELAY_MS = 500;
+export const layoutSaveDelayCtx = new InjectionContext<number>(LAYOUT_SAVE_DELAY_MS);
+
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingState: LayoutState | null = null;
 
@@ -157,7 +161,7 @@ export function saveLayoutDebounced(state: LayoutState): void {
     if (toSave) saveLayout(toSave).catch(() => {
       // Silently ignore write errors
     });
-  }, 500);
+  }, layoutSaveDelayCtx.fn);
 }
 
 /** Cancel any pending debounced save (for cleanup). */

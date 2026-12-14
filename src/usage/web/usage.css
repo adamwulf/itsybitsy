@@ -63,7 +63,9 @@ button[type="submit"]:hover { background: #105650; }
 .segmented label:has(input:focus-visible) { outline: 2px solid #6753ad; outline-offset: -2px; }
 .legend span::before { content: ""; display: inline-block; margin-right: 5px; width: 9px; height: 9px; border-radius: 2px; background: var(--swatch); }
 .legend small { color: var(--muted); font-size: inherit; }
-.interval select { width: auto; min-height: 0; padding: 2px 6px; font-size: .82rem; }
+.interval select, th select { width: auto; min-height: 0; padding: 2px 6px; }
+.interval select { font-size: .82rem; }
+th select { font-weight: 600; }
 #chart-scroll { overflow-x: auto; }
 canvas { display: block; width: 100%; height: 230px; }
 #chart-note { min-height: 1.5em; }

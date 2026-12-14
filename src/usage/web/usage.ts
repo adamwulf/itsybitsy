@@ -325,7 +325,7 @@ function render(data: WebUsageResult, params: URLSearchParams) {
   notice.textContent = absent.length ? `Not included: ${absent.map(source => `${source.name} (${source.status === "no-scan"
     ? "no committed scan; run ib usage scan" : "no cached snapshot; run ib usage sync on that install, then here"})`).join("; ")}.` : "";
   const dimension = (params.get("group") || "model") as Dimension;
-  get("breakdown-label").textContent = labels[dimension];
+  group.value = dimension;
   get("breakdown").replaceChildren(...(data.breakdown.length ? data.breakdown.map(row => cellRow([
     dimensionLabel(dimension, row.value, row.label), formatPair(row.dated), formatPair(row.undated),
   ], 1)) : [emptyRow("No matching events.", 3)]));
@@ -437,10 +437,11 @@ intervalGroup.addEventListener("change", () => {
   params.set("interval", intervalInputs.find(input => input.checked)?.value ?? "day");
   void load(params);
 });
-splitSelect.addEventListener("change", () => {
+// The chart split and table breakdown apply at once, keeping the applied filters.
+for (const select of [splitSelect, group]) select.addEventListener("change", () => {
   const params = new URLSearchParams(shown?.params);
-  if (splitSelect.value) params.set("split", splitSelect.value);
-  else params.delete("split");
+  if (select.value) params.set(select.name, select.value);
+  else params.delete(select.name);
   void load(params);
 });
 previous.addEventListener("click", () => movePage(-1));

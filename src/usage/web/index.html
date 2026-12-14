@@ -24,7 +24,6 @@
         <label>End date <input name="end" type="date"></label>
         <label>Timezone <input name="timezone" list="timezones" spellcheck="false"></label>
         <datalist id="timezones"></datalist>
-        <label>Breakdown by <select name="group"></select></label>
       </div>
       <div id="dimensions" class="filter-grid"></div>
       <div class="actions">
@@ -72,7 +71,7 @@
           <p class="aside">Token pairs show input / output.</p>
           <div class="table-wrap mini" tabindex="0" role="region" aria-label="Token breakdown">
             <table>
-              <thead><tr><th id="breakdown-label">Model</th><th class="number">Dated</th><th class="number">Unknown date</th></tr></thead>
+              <thead><tr><th><select name="group" form="filters" aria-label="Breakdown by"></select></th><th class="number">Dated</th><th class="number">Unknown date</th></tr></thead>
               <tbody id="breakdown"></tbody>
             </table>
           </div>

@@ -3761,8 +3761,9 @@ test("a paired usage scan admits only the fixed operation and keeps local errors
     await expect(requestUsageScan(peer, clock.setTimer, {})).rejects.toThrow("already running");
     await expect(requestAgents(peer, clock.setTimer)).resolves.toMatchObject({ agents: [] });
     finish.reject(new Error("failed to open /private/usage/index.sqlite"));
-    expect(await pending).toBe("Usage scan failed on peer (see its watch log)");
-    expect(logs.join("\n")).toContain("/private/usage/index.sqlite");
+    expect(await pending).toBe("Usage scan failed on peer (run ib usage scan there for details)");
+    expect(logs.join("\n")).toContain("local usage scan failed");
+    expect(logs.join("\n")).not.toContain("/private/usage/index.sqlite");
   } finally {
     finish.resolve();
     peer?.close(PEER_CLOSE.done, "done");

@@ -26,6 +26,7 @@ const missing = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOEN
 const detail = (err: unknown) => err instanceof Error ? err.message : String(err);
 const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
 const requestId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+const usageScanOutboxDir = () => join(peerOutboxDir(), "usage-scan");
 
 function parseClaim(name: string) {
   const match = /^([a-f0-9-]+)@([1-9]\d*)-([1-9]\d*)$/i.exec(name);
@@ -153,6 +154,7 @@ export function handoffUsageSnapshot(peer: string, machine: string, signal: Abor
 export function handoffUsageScan(peer: string, machine: string): Promise<IbCommandResult> {
   return handoffPeerRequest({
     id: randomUUID(),
+    baseDir: usageScanOutboxDir,
     success: () => ({ stdout: "", stderr: "" }),
     overall: {
       machine, timeout: IDLE_TIMEOUT_MS, idle: true, unknown: "Usage scan outcome unknown (no result from ib watch)",
@@ -174,6 +176,7 @@ async function handoffPeerRequest(options: {
   id: string; success(output: string): Pick<IbCommandResult, "stdout" | "stderr">; validate?(): void; prepare(staging: string): Promise<object>;
   signal?: AbortSignal; onProgress?: () => void; beforePublish?: () => Promise<void>;
   overall?: OverallDeadline;
+  baseDir?: () => string;
 }): Promise<IbCommandResult> {
   const { id, success, signal, onProgress, beforePublish, overall } = options;
   const unknown = overall ? overall.unknown : SEND_UNKNOWN;
@@ -184,7 +187,7 @@ async function handoffPeerRequest(options: {
     const live = await hasLivePeerWatcher();
     if (signal?.aborted) return interruptedSend("unpublished");
     if (!live) return fail(overall ? overall.notRunning : "remote sends need ib watch running on this machine");
-    const base = peerOutboxDir();
+    const base = (options.baseDir ?? peerOutboxDir)();
     const dir = join(base, id);
     const staging = join(base, ".staging", id + "." + process.pid);
     let claimed: string | undefined;
@@ -321,7 +324,8 @@ async function readRequest(path: string) {
 export function createPeerOutboxPoll(now = () => performance.now()) {
   const active = new Set<string>();
   type DeliveryResult = { ok: true; id: string; output?: string } | { ok: false; error: string };
-  let workers = 0;
+  const ordinary = { path: peerOutboxDir, workers: 0 };
+  const scans = { path: usageScanOutboxDir, workers: 0 };
 
   async function releaseBodies(dir: string, log: (line: string) => void, delay = 250): Promise<void> {
     try { await rm(join(dir, "files"), { recursive: true, force: true }); }
@@ -378,18 +382,24 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
     }
   }
 
-  async function recover() {
-    const base = peerOutboxDir();
+  async function recoverLane(base: string) {
     const claimed = join(base, ".claimed");
     await finishRecovery([sweep(base), sweepEntries(claimed, id => recoverClaim(claimed, id)), sweep(join(base, ".staging"), true)]);
   }
 
-  async function poll(send: Send, log: (line: string) => void, ownsEndpoint = () => true, dispatchFinished?: () => void,
+  async function recover() {
+    await finishRecovery([recoverLane(ordinary.path()), recoverLane(scans.path())]);
+  }
+
+  // The scan callback selects a dedicated queue so busy transfer lanes cannot
+  // delay scan claims. The claim and recovery rules are the same in both queues.
+  async function poll(send: Send | undefined, log: (line: string) => void, ownsEndpoint = () => true, dispatchFinished?: () => void,
     runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch, scanUsage?: UsageScan): Promise<void> {
-    const base = peerOutboxDir();
+    const lane = scanUsage ? scans : ordinary;
+    const base = lane.path();
     const claimed = join(base, ".claimed");
     if (!ownsEndpoint()) return;
-    if (workers >= 4) return;
+    if (lane.workers >= 4) return;
     const ready = (await transferDirectoryBatch(base, "dispatch")).filter(name => requestId.test(name));
     if (!ready.length) return;
     await mkdir(claimed, { recursive: true, mode: 0o700 });
@@ -397,7 +407,7 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
     const ids = ready.values();
     const publications: Promise<void>[] = [];
     async function worker() {
-      workers++;
+      lane.workers++;
       try {
         for (const id of ids) {
           if (!ownsEndpoint()) return;
@@ -426,7 +436,8 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
             const header = raw === undefined ? undefined : parseSendHeader(raw);
             if (operationCount !== 1 || (header && header.id !== id) || typeof peer !== "string" ||
                 (watchLog !== undefined && watchLog !== true) || (usageSnapshot !== undefined && usageSnapshot !== true) ||
-                (usageScan !== undefined && (usageScan !== true || Object.keys(request).length !== 2))) {
+                (usageScan !== undefined && (usageScan !== true || Object.keys(request).length !== 2)) ||
+                Boolean(scanUsage) !== (usageScan === true)) {
               throw new Error("Invalid peer-outbox request");
             }
             if (transferOwnerState(owner, 0) !== "verified-live") throw new Error("Cannot verify the peer-outbox worker");
@@ -465,6 +476,7 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
             const timer = setInterval(tick, 250);
             try {
               if (header) {
+                if (!send) throw new Error("Remote sends are unavailable");
                 const sent = await send(peer, header, {
                   verifyClient, filesDir: join(dir, "files"), signal: controller.signal, onProgress,
                 });
@@ -496,9 +508,9 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
           void releaseBodies(dir, log);
           publications.push(finalize(dir, result, log));
         }
-      } finally { workers--; }
+      } finally { lane.workers--; }
     }
-    await Promise.all(Array.from({ length: Math.max(0, Math.min(4 - workers, ready.length)) }, worker));
+    await Promise.all(Array.from({ length: Math.max(0, Math.min(4 - lane.workers, ready.length)) }, worker));
     dispatchFinished?.();
     await Promise.all(publications);
   }
@@ -535,8 +547,14 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
     }
     await finalize(dir, result, log);
   }
-  return Object.assign(poll, { recover });
+  const pollUsageScans: UsageScanPoll = (scan, log, ownsEndpoint, dispatchFinished) =>
+    poll(undefined, log, ownsEndpoint, dispatchFinished, undefined, undefined, undefined, scan);
+  return Object.assign(poll, { recover, pollUsageScans });
 }
 
-export type PeerOutboxPoll = (send: Send, log: (line: string) => void, ownsEndpoint?: () => boolean, dispatchFinished?: () => void, runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch, scanUsage?: UsageScan) => Promise<void>;
+type UsageScanPoll = (scan: UsageScan, log: (line: string) => void, ownsEndpoint: () => boolean, dispatchFinished: () => void) => Promise<void>;
+export type PeerOutboxPoll = ((
+  send: Send, log: (line: string) => void, ownsEndpoint?: () => boolean, dispatchFinished?: () => void,
+  runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch,
+) => Promise<void>) & { pollUsageScans?: UsageScanPoll };
 export const pollPeerOutbox: PeerOutboxPoll = createPeerOutboxPoll();

@@ -1022,9 +1022,10 @@ export class PeerService {
     this.usageScanRunning = true;
     try {
       await this.deps.scanUsage();
-    } catch (err) {
-      this.deps.log(`peer link: local usage scan failed: ${errorDetail(err)}`);
-      throw new Error("Usage scan failed on peer (see its watch log)");
+    } catch {
+      // The paired watch-log export can read this log too.
+      this.deps.log("peer link: local usage scan failed");
+      throw new Error("Usage scan failed on peer (run ib usage scan there for details)");
     } finally {
       this.usageScanRunning = false;
     }
@@ -1575,14 +1576,23 @@ export class PeerService {
     if (poll) {
       const owner = this.outboxOwner = new AbortController();
       const dispatches = new Set<symbol>();
+      const scanDispatches = new Set<symbol>();
+      const ownsEndpoint = () => !owner.signal.aborted && this.endpoint === ep && !this.shuttingDown;
+      const dispatch = (pending: Set<symbol>, limit: number, run: (finished: () => void) => Promise<void>) => {
+        if (pending.size >= limit) return;
+        const token = Symbol();
+        pending.add(token);
+        const dispatchFinished = () => { pending.delete(token); };
+        const work = run(dispatchFinished)
+          .catch(err => this.deps.log(`peer-outbox: ${errorDetail(err)}`))
+          .finally(() => { dispatchFinished(); this.outboxPolls.delete(work); });
+        this.outboxPolls.add(work);
+      };
       this.outboxTimer = setInterval(() => {
-        if (owner.signal.aborted || dispatches.size >= 4) return;
-        const dispatch = Symbol();
-        dispatches.add(dispatch);
-        const dispatchFinished = () => { dispatches.delete(dispatch); };
-        const work = poll((peer, header, transfer) => this.sendRemoteMessage(peer, header, "handoff", {
+        if (!ownsEndpoint()) return;
+        dispatch(dispatches, 4, finished => poll((peer, header, transfer) => this.sendRemoteMessage(peer, header, "handoff", {
           ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
-        }), this.deps.log, () => !owner.signal.aborted && this.endpoint === ep && !this.shuttingDown, dispatchFinished,
+        }), this.deps.log, ownsEndpoint, finished,
           // The CLI prints the output, which already names a failed push.
           (peer, request, transfer) => this.runRemoteLifecycle(peer, request, "handoff", transfer).then(outcome => outcome.output),
           (peer, { signal, includeCoordinatorStatus }) => this.fetchWatchLog(peer, {
@@ -1590,13 +1600,12 @@ export class PeerService {
           }).then(encodeWatchLogOutput),
           (peer, transfer) => this.fetchUsageSnapshot(peer, {
             ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
-          }).then(freshness => JSON.stringify(freshness)),
+          }).then(freshness => JSON.stringify(freshness))));
+        const scanPoll = poll.pollUsageScans;
+        if (scanPoll) dispatch(scanDispatches, 1, finished => scanPoll(
           (peer, transfer) => this.scanPeerUsage(peer, {
             ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
-          }))
-          .catch(err => this.deps.log(`peer-outbox: ${errorDetail(err)}`))
-          .finally(() => { dispatchFinished(); this.outboxPolls.delete(work); });
-        this.outboxPolls.add(work);
+          }), this.deps.log, ownsEndpoint, finished));
       }, 250);
     }
     return { kind: "bound" };

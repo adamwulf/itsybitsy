@@ -4,8 +4,7 @@ export async function runLocalUsageScanProcess(): Promise<void> {
   const standalone = "isStandaloneExecutable" in Bun && Bun.isStandaloneExecutable === true;
   const entry = standalone ? [] : ["--no-env-file", Bun.main];
   const scan = Bun.spawn([process.execPath, ...entry, "usage", "scan"], {
-    stdin: "ignore", stdout: "ignore", stderr: "pipe",
+    stdin: "ignore", stdout: "ignore", stderr: "ignore",
   });
-  const [code, stderr] = await Promise.all([scan.exited, new Response(scan.stderr).text()]);
-  if (code !== 0) throw new Error(stderr.trimEnd().split("\n").at(-1) || `Usage scan subprocess exited with status ${code}`);
+  if (await scan.exited !== 0) throw new Error("Usage scan subprocess failed");
 }

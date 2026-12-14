@@ -6,7 +6,7 @@ import type { Harness, Tokens } from "./usage/types";
 import { handoffUsageScan } from "./peers/peer-outbox";
 import { readConnectedPeerSnapshot } from "./peers/remote-agents";
 import { singleLine } from "./peers/single-line";
-import { shortPeerId } from "./peers/store";
+import { readPeers, shortPeerId } from "./peers/store";
 
 export function parseUsageScanArgs(args: string[]): ScanOptions & { peers?: true } {
   const options: ScanOptions & { peers?: true } = defaultScanOptions();
@@ -144,6 +144,9 @@ async function scanConnectedPeers(): Promise<{ peers: PeerScanResult[]; peerErro
   try {
     connected = await readConnectedPeerSnapshot();
   } catch {
+    // A fresh installation has no endpoint owner because watch sees no peers.
+    const paired = await readPeers().catch(() => null);
+    if (paired?.length === 0) return { peers: [] };
     return { peers: [], peerError: "Could not read connected peers from the endpoint-owning ib watch" };
   }
   const peers = await Promise.all(connected.map(async ({ id, name }): Promise<PeerScanResult> => {

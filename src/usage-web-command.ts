@@ -2,7 +2,8 @@ import page from "./usage/web/index.html";
 import { parseWebUsageQuery, queryWebUsage } from "./usage/web-query";
 
 export function serveUsageWeb(port = 0, read = queryWebUsage) {
-  return Bun.serve({
+  const accessToken = crypto.randomUUID();
+  const server = Bun.serve({
     hostname: "127.0.0.1",
     port,
     development: false,
@@ -18,6 +19,9 @@ export function serveUsageWeb(port = 0, read = queryWebUsage) {
               (origin !== null && origin !== server.url.origin) ||
               request.headers.get("sec-fetch-site") === "cross-site") {
             return new Response(null, { status: 403, headers });
+          }
+          if (request.headers.get("authorization") !== `Bearer ${accessToken}`) {
+            return Response.json({ error: "Open the complete URL printed by ib usage web." }, { status: 401, headers });
           }
           let query;
           try {
@@ -39,6 +43,10 @@ export function serveUsageWeb(port = 0, read = queryWebUsage) {
       return new Response(null, { status: 404 });
     },
   });
+  // The browser keeps the token in the fragment and sends it only to the API.
+  const url = new URL(server.url);
+  url.hash = accessToken;
+  return { server, url };
 }
 
 export function runUsageWeb(args: string[]): void {
@@ -49,6 +57,6 @@ export function runUsageWeb(args: string[]): void {
     }
     port = Number(args[1]);
   }
-  const server = serveUsageWeb(port);
-  console.log(`Usage dashboard at ${server.url} (Ctrl+C to stop)`);
+  const { url } = serveUsageWeb(port);
+  console.log(`Usage dashboard at ${url} (Ctrl+C to stop)`);
 }

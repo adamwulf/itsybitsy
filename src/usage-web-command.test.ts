@@ -57,6 +57,8 @@ async function seedUsage(dir: string, name: string, input: number) {
     event.run("other-session", "other-repo", "2026-11-01T12:00:00.000Z", "observed-model", 50, 0, null, null, null, 0, "fugu", 0);
     event.run("system-session", "system", "2026-11-01T12:00:00.000Z", "unknown", 0, 0, null, null, null, 0, null, 0);
     event.run("unknown-session", "missing", "2026-11-01T12:00:00.000Z", "unknown", null, null, null, null, null, 0, null, 0);
+    event.run("unknown-session", "zero", "2026-11-02T12:00:00.000Z", "unknown", 0, 0, null, null, null, 0, null, 0);
+    event.run("unknown-session", "output-only", "2026-11-02T12:01:00.000Z", "unknown", null, 3, null, null, null, 0, null, 0);
     for (let index = 0; index <= USAGE_PAGE_SIZE; index++) {
       const id = `extra-${index}`;
       session.run(id, "claude", id, null, null, "unknown");
@@ -117,7 +119,8 @@ test("usage web reads the committed index plus each currently paired offline sna
       ["No cache", "no-cache", null],
     ]);
     expect(combined.totals.dated).toEqual({
-      events: 6, missing: 0, tokens: { input: 66, output: 132, cacheRead: 66, cacheWrite: null, reasoning: 66 },
+      events: 6, missing: 0, missingInput: 0, missingOutput: 0,
+      tokens: { input: 66, output: 132, cacheRead: 66, cacheWrite: null, reasoning: 66 },
     });
     expect(combined.totals.undated.tokens.input).toBe(21);
     expect(combined.daily).toEqual([{ day: "2026-11-01", ...combined.totals.dated }]);
@@ -146,6 +149,15 @@ test("usage web reads the committed index plus each currently paired offline sna
     expect(missing.totals.dated.tokens.input).toBeNull();
     expect(missing.daily[0]?.missing).toBe(3);
     expect(missing.sessionCount).toBe(3);
+    const partial = await read({ harness: "agy", machine: "local", start: "2026-11-02", end: "2026-11-02" });
+    const mixed = {
+      events: 2, missing: 0, missingInput: 1, missingOutput: 0,
+      tokens: { input: 0, output: 3, cacheRead: null, cacheWrite: null, reasoning: null },
+    };
+    expect(partial.totals.dated).toEqual(mixed);
+    expect(partial.daily).toEqual([{ day: "2026-11-02", ...mixed }]);
+    expect(partial.breakdown[0]?.dated).toEqual(mixed);
+    expect(partial.sessions[0]?.dated).toEqual(mixed);
     expect((await read({ harness: "agy" })).sessionsWithoutEvents).toBe(3);
     const empty = await read({ model: "no matching model" });
     expect(empty.totals.dated).toMatchObject({ events: 0, tokens: { input: null, output: null } });
@@ -173,7 +185,7 @@ test("usage web reads the committed index plus each currently paired offline sna
 test("usage web serves bundled assets and a read-only loopback API with no scan", async () => {
   const fixture = await createCliFixture();
   const dir = usageDirectory(fixture.home);
-  const server = serveUsageWeb(0, query => queryWebUsage(query, dir, async () => []));
+  const { server, url } = serveUsageWeb(0, query => queryWebUsage(query, dir, async () => []));
   try {
     expect(server.url.hostname).toBe("127.0.0.1");
     const response = await fetch(server.url);
@@ -187,17 +199,21 @@ test("usage web serves bundled assets and a read-only loopback API with no scan"
     expect(await (await fetch(new URL(stylesheet!, server.url))).text()).toContain(".filter-grid");
 
     const api = new URL("/api/usage", server.url);
-    const result = await fetch(api);
+    expect((await fetch(api)).status).toBe(401);
+    expect((await fetch(api, { headers: { Authorization: "Bearer wrong-token" } })).status).toBe(401);
+    expect(html).not.toContain(url.hash.slice(1));
+    const headers = { Authorization: `Bearer ${url.hash.slice(1)}` };
+    const result = await fetch(api, { headers });
     expect(result.headers.get("cache-control")).toBe("no-store");
     const data = await result.json() as WebUsageResult;
     expect(data.sources[0]?.status).toBe("no-scan");
     expect(data.sessionCount).toBe(0);
-    const invalid = await fetch(new URL("/api/usage?start=2026-02-29", server.url));
+    const invalid = await fetch(new URL("/api/usage?start=2026-02-29", server.url), { headers });
     expect(invalid.status).toBe(400);
-    expect((await fetch(api, { headers: { Origin: "https://other.example" } })).status).toBe(403);
-    expect((await fetch(api, { headers: { Host: "rebound.example" } })).status).toBe(403);
-    expect((await fetch(api, { headers: { "Sec-Fetch-Site": "cross-site" } })).status).toBe(403);
-    expect((await fetch(api, { method: "POST" })).status).toBe(404);
+    expect((await fetch(api, { headers: { ...headers, Origin: "https://other.example" } })).status).toBe(403);
+    expect((await fetch(api, { headers: { ...headers, Host: "rebound.example" } })).status).toBe(403);
+    expect((await fetch(api, { headers: { ...headers, "Sec-Fetch-Site": "cross-site" } })).status).toBe(403);
+    expect((await fetch(api, { headers, method: "POST" })).status).toBe(404);
     expect(await Bun.file(usageIndexPath(dir)).exists()).toBe(false);
     expect(await Bun.file(publishedUsagePath(dir)).exists()).toBe(false);
   } finally {

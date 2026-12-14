@@ -56,13 +56,15 @@ export function parseWebUsageQuery(params: URLSearchParams): WebUsageQuery {
 
 const tokenFields = ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const;
 const emptyBucket = (): Bucket => ({
-  events: 0, missing: 0,
+  events: 0, missing: 0, missingInput: 0, missingOutput: 0,
   tokens: { input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null },
 });
 const emptyTotals = (): UsageTotals => ({ dated: emptyBucket(), undated: emptyBucket() });
 
 function addEvent(bucket: Bucket, tokens: Tokens): void {
   bucket.events++;
+  if (tokens.input === null) bucket.missingInput++;
+  if (tokens.output === null) bucket.missingOutput++;
   let metered = false;
   for (const field of tokenFields) if (tokens[field] !== null) {
     bucket.tokens[field] = (bucket.tokens[field] ?? 0) + tokens[field];

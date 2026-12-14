@@ -1,4 +1,4 @@
-import { DEFAULT_USAGE_TIMEZONE, dimensions, type Dimension, type WebUsageResult } from "../web-contract";
+import { DEFAULT_USAGE_TIMEZONE, dimensions, type Bucket, type Dimension, type WebUsageResult } from "../web-contract";
 
 const labels: Record<Dimension, string> = {
   harness: "Harness", model: "Observed model", agentType: "Agent type", role: "Role",
@@ -16,8 +16,9 @@ const next = get<HTMLButtonElement>("next");
 const number = new Intl.NumberFormat();
 const compact = new Intl.NumberFormat(undefined, { notation: "compact" });
 const token = (value: number | null) => value === null ? "—" : number.format(value);
-const formatPair = ({ input, output }: { input: number | null; output: number | null }) =>
-  `${token(input)} / ${token(output)}`;
+const primary = (value: number | null, missing: number) => `${token(value)}${value !== null && missing ? "*" : ""}`;
+const formatPair = (bucket: Bucket) =>
+  `${primary(bucket.tokens.input, bucket.missingInput)} / ${primary(bucket.tokens.output, bucket.missingOutput)}`;
 const displayValue = (value: string) => ({
   claude: "Claude Code", codex: "Codex", agy: "agy", unknown: "Unknown",
   openai: "OpenAI", google: "Google", anthropic: "Anthropic", "lm-studio": "LM Studio",
@@ -141,26 +142,26 @@ function render(data: WebUsageResult, params: URLSearchParams) {
   }
   timezone.value = data.timezone;
   const { dated, undated } = data.totals;
-  get("input").textContent = token(dated.tokens.input);
-  get("output").textContent = token(dated.tokens.output);
-  get("undated").textContent = formatPair(undated.tokens);
+  get("input").textContent = primary(dated.tokens.input, dated.missingInput);
+  get("output").textContent = primary(dated.tokens.output, dated.missingOutput);
+  get("undated").textContent = formatPair(undated);
   get("undated-count").textContent = `${number.format(undated.events)} events · input / output · outside calendar filters`;
   const included = ({ tokens }: typeof dated) =>
     `${token(tokens.cacheRead)} cache read, ${token(tokens.cacheWrite)} cache write, ${token(tokens.reasoning)} reasoning`;
   get("included").textContent = `Cache and reasoning breakdowns · Dated: ${included(dated)} · Unknown date: ${included(undated)}. ` +
-    "Primary totals already include these counters wherever the harness reported them together. — indicates a missing value.";
+    "Primary totals include these counters where the harness reported them together. — means missing. * marks a partial total.";
   get("timezone-label").textContent = data.timezone;
   chart.hidden = !data.daily.some(({ tokens }) => tokens.input !== null || tokens.output !== null);
   get("daily-data").hidden = !data.daily.length;
   get("chart-note").textContent = chart.hidden
     ? dated.events ? "No dated input or output counters for these events." : "No dated events match."
     : "Use daily values for exact counts.";
-  get("daily").replaceChildren(...data.daily.map(({ day, tokens }) =>
-    cellRow([day, token(tokens.input), token(tokens.output)], 1)));
+  get("daily").replaceChildren(...data.daily.map(({ day, tokens, missingInput, missingOutput }) =>
+    cellRow([day, primary(tokens.input, missingInput), primary(tokens.output, missingOutput)], 1)));
   const dimension = (params.get("group") || "model") as Dimension;
   get("breakdown-label").textContent = labels[dimension];
   get("breakdown").replaceChildren(...(data.breakdown.length ? data.breakdown.map(row => cellRow([
-    dimensionLabel(dimension, row.value, row.label), formatPair(row.dated.tokens), formatPair(row.undated.tokens),
+    dimensionLabel(dimension, row.value, row.label), formatPair(row.dated), formatPair(row.undated),
   ], 1)) : [emptyRow("No matching events.", 3)]));
   get("session-count").textContent = `${number.format(data.sessionCount)} matching`;
   get("sessions").replaceChildren(...(data.sessions.length ? data.sessions.map(row => cellRow([
@@ -169,7 +170,7 @@ function render(data: WebUsageResult, params: URLSearchParams) {
     [displayValue(row.harness), row.models.map(value => dimensionLabel("model", value)).join(", "), row.providers.map(displayValue).join(", ")],
     [row.owners.join(", "), row.roles.map(value => dimensionLabel("role", value)).join(", "),
       row.agentTypes.map(value => dimensionLabel("agentType", value)).join(", ")],
-    row.lastDay ?? "—", formatPair(row.dated.tokens), formatPair(row.undated.tokens),
+    row.lastDay ?? "—", formatPair(row.dated), formatPair(row.undated),
   ], 5)) : [emptyRow("No matching sessions.", 7)]));
   get("page").textContent = `Page ${number.format(data.page)} of ${number.format(data.pages)}`;
   previous.disabled = data.page <= 1;
@@ -179,6 +180,8 @@ function render(data: WebUsageResult, params: URLSearchParams) {
   const events = dated.events + undated.events;
   get("matched-coverage").textContent =
     `${number.format(events - missing)} of ${number.format(events)} matching events have counters · ` +
+    `${number.format(dated.missingInput + undated.missingInput)} missing input · ` +
+    `${number.format(dated.missingOutput + undated.missingOutput)} missing output · ` +
     `${number.format(undated.events)} unknown-date events · ${number.format(data.sessionsWithoutEvents)} sessions without events`;
   const time = new Intl.DateTimeFormat(undefined, { timeZone: data.timezone, dateStyle: "medium", timeStyle: "short" });
   get("sources").replaceChildren(...data.sources.map(source => {
@@ -227,7 +230,10 @@ async function load(params: URLSearchParams) {
   status.className = "";
   status.textContent = "Loading usage…";
   try {
-    const response = await fetch(`/api/usage?${params}`, { signal: controller.signal });
+    const response = await fetch(`/api/usage?${params}`, {
+      signal: controller.signal,
+      headers: { Authorization: `Bearer ${location.hash.slice(1)}` },
+    });
     const result = await response.json();
     if (controller.signal.aborted) return;
     if (!response.ok) throw new Error(result.error);

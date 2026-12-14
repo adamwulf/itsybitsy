@@ -7,6 +7,8 @@ export type Dimension = typeof dimensions[number];
 export interface Bucket {
   events: number;
   missing: number;
+  missingInput: number;
+  missingOutput: number;
   tokens: Tokens;
 }
 

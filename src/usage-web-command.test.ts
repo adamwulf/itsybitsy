@@ -8,7 +8,7 @@ import { migrateUsageIndex, openUsageIndex } from "./usage/index";
 import { peerUsagePath } from "./usage/peer-cache";
 import { SYSTEM_REPO_ID } from "./usage/report";
 import { publishUsageSnapshot, publishedUsagePath, usageDirectory, usageIndexPath, verifyReceivedUsage } from "./usage/snapshot";
-import { parseWebUsageQuery, queryWebUsage, USAGE_PAGE_SIZE } from "./usage/web-query";
+import { parseWebUsageQuery, queryWebUsage, USAGE_PAGE_SIZE, USAGE_SERIES_LIMIT } from "./usage/web-query";
 import { periodOrdinal, periodStart, type Bucket, type WebUsageResult } from "./usage/web-contract";
 
 const scanTime = "2026-11-03T12:00:00.000Z";
@@ -224,6 +224,32 @@ test("usage web reads the committed index plus each currently paired offline sna
       tokens: { input: 0, output: 3, cacheRead: null, cacheWrite: null, reasoning: null },
     }]);
 
+    const total = await read({ ...filters, interval: "total", split: "machine" });
+    expect(total.split?.dimension).toBe("machine");
+    expect(total.split?.series).toEqual([
+      { value: `peer:${other.id}`, label: "Laptop (cdcdcdcdcd)" },
+      { value: `peer:${laptop.id}`, label: "Laptop (ababababab)" },
+      { value: "local", label: "This install" },
+    ]);
+    expect(total.periods).toEqual([{
+      start: "total", ...combined.totals.dated, parts: [individual[2]!, individual[1]!, individual[0]!].map(one => one.totals.dated),
+    }]);
+    expect(total.totals).toEqual(combined.totals);
+    expect(total.breakdown).toEqual(combined.breakdown);
+    const harnesses = await read({ machine: "local", split: "harness" });
+    for (const [index, period] of harnesses.periods.entries()) {
+      expect(sumBuckets(period.parts!.filter(part => part !== null))).toEqual(sumBuckets([byDay.periods[index]!]));
+    }
+    // 2026-10-31 has only codex events, so the other series have no bar there.
+    expect(harnesses.periods[0]?.parts?.filter(part => part !== null)).toHaveLength(1);
+    expect(byDay.split).toBeNull();
+
+    // Several values of one filter widen it, and the split charts just those.
+    const two: [string, string][] = [["machine", "local"], ["model", "observed-model"], ["model", "another-model"], ["split", "model"]];
+    const picked = await queryWebUsage(parseWebUsageQuery(new URLSearchParams(two)), local, async () => paired);
+    expect(picked.split?.series.map(series => series.value).sort()).toEqual(["another-model", "observed-model"]);
+    expect(picked.breakdown.map(row => row.value).sort()).toEqual(["another-model", "observed-model"]);
+
     const first = await read({ harness: "claude", machine: "local" });
     const last = await read({ harness: "claude", machine: "local", page: "2" });
     expect(first.sessions).toHaveLength(USAGE_PAGE_SIZE);
@@ -237,6 +263,28 @@ test("usage web reads the committed index plus each currently paired offline sna
     expect((await read(filters)).totals.dated.tokens.input).toBe(44);
     expect(new Uint8Array(await peerFile.arrayBuffer())).toEqual(bytes);
     expect(await Bun.file(publishedUsagePath(local)).exists()).toBe(false);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("usage web combines split series beyond the limit into Other", async () => {
+  const fixture = await createCliFixture();
+  try {
+    const dir = usageDirectory(fixture.home);
+    await seedUsage(dir, "Alpha", 10);
+    {
+      using db = await openUsageIndex(usageIndexPath(dir));
+      const event = db.query(`
+        INSERT INTO usage_events VALUES ('other-session', ?, '2026-11-01T12:00:00.000Z', ?, ?, 0, NULL, NULL, NULL, 0, '{}', '[]', 'fugu', 0)
+      `);
+      for (let index = 1; index <= USAGE_SERIES_LIMIT; index++) event.run(`model-${index}`, `model-${index}`, 1000 * index);
+    }
+    const data = await queryWebUsage(parse({ split: "model", interval: "total" }), dir, async () => []);
+    expect(data.split?.series).toHaveLength(USAGE_SERIES_LIMIT);
+    expect(data.split?.series[0]).toEqual({ value: "model-8", label: "model-8" });
+    expect(data.split?.series.at(-1)).toEqual({ value: null, label: `Other (${data.breakdown.length - USAGE_SERIES_LIMIT + 1})` });
+    expect(sumBuckets(data.periods[0]!.parts!.filter(part => part !== null))).toEqual(sumBuckets([data.totals.dated]));
   } finally {
     await fixture.cleanup();
   }
@@ -291,5 +339,8 @@ test("usage web CLI help and invalid query parameters", async () => {
   expect(() => parse({ page: "-1" })).toThrow("positive page");
   expect(parse().interval).toBe("day");
   expect(parse({ interval: "month" }).interval).toBe("month");
-  expect(() => parse({ interval: "year" })).toThrow("day, week, or month");
+  expect(() => parse({ interval: "year" })).toThrow("day, week, month, or total");
+  expect(parse().split).toBeNull();
+  expect(parse({ split: "agentType" }).split).toBe("agentType");
+  expect(() => parse({ split: "session" })).toThrow("split dimension");
 });

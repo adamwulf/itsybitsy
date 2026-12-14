@@ -42,22 +42,26 @@
         <section class="panel" aria-labelledby="period-heading">
           <div class="section-head"><h2 id="period-heading">Daily tokens</h2><span id="timezone-label"></span></div>
           <div class="chart-controls">
-            <div class="legend"><span>Input</span><span>Output</span></div>
+            <label class="interval">Split by <select name="split" form="filters"><option value="">None</option></select></label>
             <div class="interval">
               <span id="interval-label">Group by</span>
               <div id="interval" class="segmented" role="radiogroup" aria-labelledby="interval-label">
                 <label><input type="radio" name="interval" value="day" form="filters" checked>Day</label>
                 <label><input type="radio" name="interval" value="week" form="filters">Week</label>
                 <label><input type="radio" name="interval" value="month" form="filters">Month</label>
+                <label><input type="radio" name="interval" value="total" form="filters">Total</label>
               </div>
             </div>
           </div>
-          <canvas id="chart" height="230" aria-label="Daily input and output token chart" role="img"></canvas>
+          <div id="legend" class="legend"></div>
+          <div id="chart-scroll" tabindex="0">
+            <canvas id="chart" height="230" aria-label="Daily input and output token chart" role="img"></canvas>
+          </div>
           <p id="chart-note" class="aside"></p>
           <details id="period-data">
             <summary id="period-summary">Daily values</summary>
             <div id="period-region" class="table-wrap mini" tabindex="0" role="region" aria-label="Daily values">
-              <table><thead><tr><th id="period-label">Day</th><th class="number">Input</th><th class="number">Output</th></tr></thead><tbody id="periods"></tbody></table>
+              <table><thead><tr><th id="period-label">Day</th><th id="series-label" hidden></th><th class="number">Input</th><th class="number">Output</th></tr></thead><tbody id="periods"></tbody></table>
             </div>
           </details>
         </section>

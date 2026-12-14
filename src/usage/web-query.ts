@@ -8,9 +8,12 @@ import { DEFAULT_USAGE_TIMEZONE, dimensions, intervals, periodStart, type Bucket
   type Interval, type MachineCoverage, type UsageTotals, type WebSession, type WebUsageResult } from "./web-contract";
 
 export const USAGE_PAGE_SIZE = 25;
+/** Most chart series. One of them combines the rest when there are more. */
+export const USAGE_SERIES_LIMIT = 8;
 
 type Dimensions = Record<Dimension, string>;
-type Filters = Partial<Dimensions>;
+/** A row matches a filtered dimension when it has any of the listed values. */
+type Filters = Partial<Record<Dimension, string[]>>;
 export interface WebUsageQuery {
   filters: Filters;
   start: string | null;
@@ -18,14 +21,15 @@ export interface WebUsageQuery {
   timezone: string;
   group: Dimension;
   interval: Interval;
+  split: Dimension | null;
   page: number;
 }
 
 export function parseWebUsageQuery(params: URLSearchParams): WebUsageQuery {
   const filters: Filters = {};
   for (const dimension of dimensions) {
-    const value = params.get(dimension);
-    if (value) filters[dimension] = value;
+    const values = params.getAll(dimension).filter(Boolean);
+    if (values.length) filters[dimension] = values;
   }
   const date = (name: "start" | "end") => {
     const value = params.get(name);
@@ -51,10 +55,12 @@ export function parseWebUsageQuery(params: URLSearchParams): WebUsageQuery {
   const group = (params.get("group") || "model") as Dimension;
   if (!dimensions.includes(group)) throw new Error("Choose a valid breakdown dimension.");
   const interval = (params.get("interval") || "day") as Interval;
-  if (!intervals.includes(interval)) throw new Error("Group by day, week, or month.");
+  if (!intervals.includes(interval)) throw new Error("Group by day, week, month, or total.");
+  const split = (params.get("split") || null) as Dimension | null;
+  if (split && !dimensions.includes(split)) throw new Error("Choose a valid split dimension.");
   const page = Number(params.get("page") || "1");
   if (!Number.isSafeInteger(page) || page < 1) throw new Error("Enter a positive page number.");
-  return { start, end, timezone, group, interval, page, filters };
+  return { start, end, timezone, group, interval, split, page, filters };
 }
 
 const tokenFields = ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const;
@@ -141,12 +147,14 @@ function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
   const totals = emptyTotals();
   const days = new Map<string, Bucket>();
   const groups = new Map<string, UsageTotals>();
+  // Dated usage per split value and day, filled only when the chart is split.
+  const splitDays = new Map<string, Map<string, Bucket>>();
   const sessions: SessionAggregate[] = [];
   const options: Record<Dimension, Map<string, string>> = {
     harness: new Map(), model: new Map(), agentType: new Map(), role: new Map(),
     repo: new Map(), machine: new Map(), provider: new Map(), owner: new Map(),
   };
-  const filters = Object.entries(query.filters) as [Dimension, string][];
+  const filters = Object.entries(query.filters) as [Dimension, string[]][];
   let sessionsWithoutEvents = 0;
 
   function addSource(db: Database, machine: MachineCoverage): void {
@@ -166,11 +174,11 @@ function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
       for (const dimension of dimensions) {
         const value = values[dimension];
         const label = dimension === "repo" ? repoLabel : dimension === "machine" ? name : value;
-        if (!options[dimension].has(value) || (dimension === "repo" && query.filters.machine === id)) {
+        if (!options[dimension].has(value) || (dimension === "repo" && query.filters.machine?.includes(id))) {
           options[dimension].set(value, label);
         }
       }
-      if (filters.some(([dimension, value]) => values[dimension] !== value)) continue;
+      if (filters.some(([dimension, wanted]) => !wanted.includes(values[dimension]))) continue;
       const day = dayOf(row.time);
       if (day !== null && ((query.start && day < query.start) || (query.end && day > query.end))) continue;
       // No-event sessions have no matching event time. Keep them in all-history coverage.
@@ -201,6 +209,13 @@ function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
         if (!session.lastDay || day > session.lastDay) session.lastDay = day;
         if (!days.has(day)) days.set(day, emptyBucket());
         addEvent(days.get(day)!, row);
+        if (query.split) {
+          const value = values[query.split];
+          if (!splitDays.has(value)) splitDays.set(value, new Map());
+          const byDay = splitDays.get(value)!;
+          if (!byDay.has(day)) byDay.set(day, emptyBucket());
+          addEvent(byDay.get(day)!, row);
+        }
       }
     }
   }
@@ -221,20 +236,44 @@ function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
     const pages = Math.max(1, Math.ceil(sessions.length / USAGE_PAGE_SIZE));
     const page = Math.min(query.page, pages);
     const offset = (page - 1) * USAGE_PAGE_SIZE;
-    const periods = new Map<string, Bucket>();
-    for (const day of [...days.keys()].sort()) {
-      const start = periodStart(day, query.interval);
-      if (!periods.has(start)) periods.set(start, emptyBucket());
-      addBucket(periods.get(start)!, days.get(day)!);
+    const byPeriod = (source: Map<string, Bucket>) => {
+      const periods = new Map<string, Bucket>();
+      for (const day of [...source.keys()].sort()) {
+        const start = periodStart(day, query.interval);
+        if (!periods.has(start)) periods.set(start, emptyBucket());
+        addBucket(periods.get(start)!, source.get(day)!);
+      }
+      return periods;
+    };
+    const periods = byPeriod(days);
+    const size = (days: Map<string, Bucket>) =>
+      [...days.values()].reduce((sum, { tokens }) => sum + (tokens.input ?? 0) + (tokens.output ?? 0), 0);
+    const ranked = [...splitDays].map(([value, days]) => ({
+      value, label: label(query.split!, value), days, size: size(days),
+    })).sort((a, b) => b.size - a.size || a.label.localeCompare(b.label));
+    const named = ranked.length > USAGE_SERIES_LIMIT ? ranked.slice(0, USAGE_SERIES_LIMIT - 1) : ranked;
+    const series = named.map(({ value, label, days }) =>
+      ({ value: value as string | null, label, periods: byPeriod(days) }));
+    const rest = ranked.slice(named.length);
+    if (rest.length) {
+      const combined = new Map<string, Bucket>();
+      for (const { days } of rest) for (const [day, bucket] of days) {
+        if (!combined.has(day)) combined.set(day, emptyBucket());
+        addBucket(combined.get(day)!, bucket);
+      }
+      series.push({ value: null, label: `Other (${rest.length})`, periods: byPeriod(combined) });
     }
     const values = (dimension: Dimension) =>
       [...options[dimension]].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label));
     return {
       timezone: query.timezone, interval: query.interval, totals, breakdown,
-      periods: [...periods].map(([start, bucket]) => ({ start, ...bucket })),
-      sources: machines.filter(machine => !query.filters.machine || query.filters.machine === machine.id)
+      split: query.split ? { dimension: query.split, series: series.map(({ value, label }) => ({ value, label })) } : null,
+      periods: [...periods].map(([start, bucket]) => ({
+        start, ...bucket, ...(query.split && { parts: series.map(part => part.periods.get(start) ?? null) }),
+      })),
+      sources: machines.filter(machine => query.filters.machine?.includes(machine.id) ?? true)
         .map(machine => ({
-          ...machine, coverage: machine.coverage.filter(row => !query.filters.harness || row.harness === query.filters.harness),
+          ...machine, coverage: machine.coverage.filter(row => query.filters.harness?.includes(row.harness) ?? true),
         })),
       options: { harness: values("harness"), model: values("model"), agentType: values("agentType"), role: values("role"),
         repo: values("repo"), machine: values("machine"), provider: values("provider"), owner: values("owner") },

@@ -3,16 +3,18 @@ import type { Tokens, UsageFreshness } from "./types";
 export const DEFAULT_USAGE_TIMEZONE = "America/Chicago";
 export const dimensions = ["harness", "model", "agentType", "role", "repo", "machine", "provider", "owner"] as const;
 export type Dimension = typeof dimensions[number];
-export const intervals = ["day", "week", "month"] as const;
+/** `total` puts all matching dates into one period. */
+export const intervals = ["day", "week", "month", "total"] as const;
 export type Interval = typeof intervals[number];
 
 const utcDay = (day: string) => new Date(`${day}T00:00:00Z`);
 const isoDay = (date: Date) => date.toISOString().slice(0, 10);
 
 /** The first calendar day (YYYY-MM-DD) of the interval that contains `day`.
- * Weeks start on Monday (ISO 8601). */
+ * Weeks start on Monday (ISO 8601). The single `total` period is "total". */
 export function periodStart(day: string, interval: Interval): string {
   if (interval === "day") return day;
+  if (interval === "total") return "total";
   if (interval === "month") return `${day.slice(0, 7)}-01`;
   const date = utcDay(day);
   date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
@@ -21,6 +23,7 @@ export function periodStart(day: string, interval: Interval): string {
 
 /** Consecutive interval starts have consecutive ordinals, for chart spacing. */
 export function periodOrdinal(start: string, interval: Interval): number {
+  if (interval === "total") return 0;
   if (interval === "month") return Number(start.slice(0, 4)) * 12 + Number(start.slice(5, 7)) - 1;
   // Day 0 is Thursday 1970-01-01, so Monday-aligned weeks start on days 4, 11, ...
   const day = Math.round(+utcDay(start) / 86_400_000);
@@ -77,8 +80,12 @@ export interface WebUsageResult {
   timezone: string;
   interval: Interval;
   totals: UsageTotals;
-  /** Dated usage per interval, keyed by the interval's first day, in order. */
-  periods: (Bucket & { start: string })[];
+  /** The chart's series when `split` is set, largest first. A null value
+   * combines the series beyond the limit. */
+  split: { dimension: Dimension; series: { value: string | null; label: string }[] } | null;
+  /** Dated usage per interval, keyed by the interval's first day, in order.
+   * With a split, `parts` has one entry per series, null where it has no events. */
+  periods: (Bucket & { start: string; parts?: (Bucket | null)[] })[];
   breakdown: (UsageTotals & { value: string; label: string })[];
   options: Record<Dimension, { value: string; label: string }[]>;
   sources: MachineCoverage[];

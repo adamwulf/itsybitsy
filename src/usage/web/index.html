@@ -12,8 +12,11 @@
 <body>
   <main>
     <header class="masthead">
-      <h1>Usage history</h1>
-      <p>Local scan and cached snapshots from paired installs</p>
+      <div>
+        <h1>Usage history</h1>
+        <p>Local scan and cached snapshots from paired installs</p>
+      </div>
+      <p id="status" role="status">Loading usage…</p>
     </header>
     <form id="filters" class="panel" aria-label="Usage filters">
       <div class="filter-grid">
@@ -21,7 +24,6 @@
         <label>End date <input name="end" type="date"></label>
         <label>Timezone <input name="timezone" list="timezones" spellcheck="false"></label>
         <datalist id="timezones"></datalist>
-        <label>Breakdown by <select name="group"></select></label>
       </div>
       <div id="dimensions" class="filter-grid"></div>
       <div class="actions">
@@ -29,7 +31,6 @@
         <button type="reset">Reset</button>
       </div>
     </form>
-    <p id="status" role="status">Loading usage…</p>
     <div id="results" hidden>
       <section class="summary" aria-label="Token totals">
         <div class="panel"><h2>Dated input</h2><strong id="input"></strong></div>
@@ -42,22 +43,26 @@
         <section class="panel" aria-labelledby="period-heading">
           <div class="section-head"><h2 id="period-heading">Daily tokens</h2><span id="timezone-label"></span></div>
           <div class="chart-controls">
-            <div class="legend"><span>Input</span><span>Output</span></div>
+            <label class="interval">Split by <select name="split" form="filters"><option value="">None</option></select></label>
             <div class="interval">
               <span id="interval-label">Group by</span>
               <div id="interval" class="segmented" role="radiogroup" aria-labelledby="interval-label">
                 <label><input type="radio" name="interval" value="day" form="filters" checked>Day</label>
                 <label><input type="radio" name="interval" value="week" form="filters">Week</label>
                 <label><input type="radio" name="interval" value="month" form="filters">Month</label>
+                <label><input type="radio" name="interval" value="total" form="filters">Total</label>
               </div>
             </div>
           </div>
-          <canvas id="chart" height="230" aria-label="Daily input and output token chart" role="img"></canvas>
+          <div id="legend" class="legend"></div>
+          <div id="chart-scroll" tabindex="0">
+            <canvas id="chart" height="230" aria-label="Daily input and output token chart" role="img"></canvas>
+          </div>
           <p id="chart-note" class="aside"></p>
           <details id="period-data">
             <summary id="period-summary">Daily values</summary>
             <div id="period-region" class="table-wrap mini" tabindex="0" role="region" aria-label="Daily values">
-              <table><thead><tr><th id="period-label">Day</th><th class="number">Input</th><th class="number">Output</th></tr></thead><tbody id="periods"></tbody></table>
+              <table><thead><tr><th id="period-label">Day</th><th id="series-label" hidden></th><th class="number">Input</th><th class="number">Output</th></tr></thead><tbody id="periods"></tbody></table>
             </div>
           </details>
         </section>
@@ -66,7 +71,7 @@
           <p class="aside">Token pairs show input / output.</p>
           <div class="table-wrap mini" tabindex="0" role="region" aria-label="Token breakdown">
             <table>
-              <thead><tr><th id="breakdown-label">Model</th><th class="number">Dated</th><th class="number">Unknown date</th></tr></thead>
+              <thead><tr><th><select name="group" form="filters" aria-label="Breakdown by"></select></th><th class="number">Dated</th><th class="number">Unknown date</th></tr></thead>
               <tbody id="breakdown"></tbody>
             </table>
           </div>

@@ -10,15 +10,54 @@ const form = get<HTMLFormElement>("filters");
 const timezone = form.elements.namedItem("timezone") as HTMLInputElement;
 timezone.defaultValue = DEFAULT_USAGE_TIMEZONE;
 const chart = get<HTMLCanvasElement>("chart");
-const selects = new Map<Dimension, HTMLSelectElement>();
+// One dropdown of checkboxes per dimension. Nothing checked means all values.
+const filters = new Map<Dimension, { menu: HTMLDetailsElement; summary: HTMLElement; list: HTMLElement }>();
+const chartScroll = get("chart-scroll");
+const splitSelect = form.elements.namedItem("split") as HTMLSelectElement;
 const intervalGroup = get("interval");
 const intervalInputs = Array.from(intervalGroup.querySelectorAll<HTMLInputElement>("input[name=interval]"));
 const periodNames: Record<Interval, { adjective: string; column: string }> = {
   day: { adjective: "Daily", column: "Day" },
   week: { adjective: "Weekly", column: "Week of" },
   month: { adjective: "Monthly", column: "Month" },
+  total: { adjective: "Total", column: "Period" },
 };
-const periodLabel = (start: string, interval: Interval) => interval === "month" ? start.slice(0, 7) : start;
+const periodLabel = (start: string, interval: Interval) =>
+  interval === "total" ? "All matching dates" : interval === "month" ? start.slice(0, 7) : start;
+// Categorical slots in their validated order. Gray is for the combined "Other".
+const seriesColors = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"];
+const otherColor = "#8a9aa1";
+const inputColor = "#176b63";
+const outputColor = "#6653ad";
+// Each value keeps its color while filters change, as long as it stays charted.
+const colorSlots = new Map<Dimension, Map<string, number>>();
+function seriesPalette({ split }: WebUsageResult): string[] {
+  if (!split) return [];
+  if (!colorSlots.has(split.dimension)) colorSlots.set(split.dimension, new Map());
+  const slots = colorSlots.get(split.dimension)!;
+  const used = new Set<number>();
+  const kept = split.series.map(({ value }) => {
+    const slot = value === null ? undefined : slots.get(value);
+    if (slot === undefined || used.has(slot)) return undefined;
+    used.add(slot);
+    return slot;
+  });
+  return split.series.map(({ value }, index) => {
+    if (value === null) return otherColor;
+    let slot = kept[index];
+    if (slot === undefined) {
+      slot = 0;
+      while (used.has(slot)) slot++;
+      used.add(slot);
+      slots.set(value, slot);
+    }
+    return seriesColors[slot]!;
+  });
+}
+const seriesName = ({ split }: WebUsageResult, index: number) => {
+  const { value, label } = split!.series[index]!;
+  return value === null ? label : dimensionLabel(split!.dimension, value, label);
+};
 const group = form.elements.namedItem("group") as HTMLSelectElement;
 const previous = get<HTMLButtonElement>("previous");
 const next = get<HTMLButtonElement>("next");
@@ -38,15 +77,38 @@ const dimensionLabel = (dimension: Dimension, value: string, label = value) =>
     ? displayValue(value) : label;
 
 for (const field of dimensions) {
-  const label = document.createElement("label");
-  const select = document.createElement("select");
-  select.name = field;
-  select.append(new Option("All", ""));
-  label.append(labels[field], select);
-  get("dimensions").append(label);
-  selects.set(field, select);
+  const wrapper = document.createElement("div");
+  wrapper.className = "filter";
+  const title = document.createElement("span");
+  title.textContent = labels[field];
+  const menu = document.createElement("details");
+  menu.name = "filter";
+  const summary = document.createElement("summary");
+  summary.textContent = "All";
+  const list = document.createElement("div");
+  list.className = "choices";
+  list.setAttribute("role", "group");
+  list.setAttribute("aria-label", labels[field]);
+  list.addEventListener("change", () => summarize(field));
+  menu.append(summary, list);
+  wrapper.append(title, menu);
+  get("dimensions").append(wrapper);
+  filters.set(field, { menu, summary, list });
   group.append(new Option(labels[field], field, field === "model", field === "model"));
+  splitSelect.append(new Option(labels[field], field));
 }
+function summarize(field: Dimension) {
+  const { summary, list } = filters.get(field)!;
+  const checked = list.querySelectorAll<HTMLInputElement>("input:checked");
+  summary.textContent = !checked.length ? "All"
+    : checked.length === 1 ? checked[0]!.parentElement!.textContent : `${checked.length} selected`;
+}
+document.addEventListener("click", ({ target }) => {
+  for (const { menu } of filters.values()) if (!menu.contains(target as Node)) menu.open = false;
+});
+document.addEventListener("keydown", ({ key }) => {
+  if (key === "Escape") for (const { menu } of filters.values()) menu.open = false;
+});
 const zones = new Set([
   DEFAULT_USAGE_TIMEZONE, "UTC", Intl.DateTimeFormat().resolvedOptions().timeZone,
   ...Intl.supportedValuesOf("timeZone"),
@@ -75,26 +137,42 @@ function emptyRow(message: string, span: number) {
   return row;
 }
 
-function drawPeriods({ periods, interval }: WebUsageResult, start: string | null, end: string | null) {
+// Hover targets of the bars as last drawn, in canvas CSS pixels.
+let targets: { from: number; to: number; text: string }[] = [];
+const minBar = 7;
+const barGap = 2;
+
+function drawPeriods(data: WebUsageResult, start: string | null, end: string | null) {
+  const { periods, interval, split } = data;
   const context = chart.getContext("2d");
   if (!context) return;
-  const { clientWidth: width, clientHeight: height } = chart;
-  if (!width) return;
-  const scale = window.devicePixelRatio || 1;
-  chart.width = width * scale;
-  chart.height = height * scale;
-  context.scale(scale, scale);
-  context.font = "11px system-ui";
+  const available = chartScroll.clientWidth;
+  if (!available) return;
   const top = 12;
-  const bottom = height - 26;
   const left = 46;
-  const right = width - 10;
+  const count = split?.series.length ?? 1;
   // Date filters can start or end inside a week or month. Its bar still spans one slot.
   const firstDate = periodStart(start || periods[0]!.start, interval);
   const lastDate = periodStart(end || periods.at(-1)!.start, interval);
   const firstSlot = periodOrdinal(firstDate, interval);
-  const slotWidth = (right - left) / (periodOrdinal(lastDate, interval) - firstSlot + 1);
-  const peak = periods.reduce((max, { tokens }) => Math.max(max, (tokens.input ?? 0) + (tokens.output ?? 0)), 1);
+  const slots = periodOrdinal(lastDate, interval) - firstSlot + 1;
+  const scale = window.devicePixelRatio || 1;
+  // A split chart scrolls instead of shrinking its bars below a visible width,
+  // up to the largest canvas that browsers reliably draw.
+  const needed = split ? left + 10 + slots * (count * (minBar + barGap) + 6) : 0;
+  const width = Math.max(available, Math.min(needed, Math.floor(16_000 / scale)));
+  chart.style.width = width > available ? `${width}px` : "";
+  const height = chart.clientHeight;
+  chart.width = width * scale;
+  chart.height = height * scale;
+  context.scale(scale, scale);
+  context.font = "11px system-ui";
+  const bottom = height - 26;
+  const right = width - 10;
+  const slotWidth = (right - left) / slots;
+  const parts = (period: (typeof periods)[number]) => split ? period.parts! : [period];
+  const peak = periods.reduce((max, period) => parts(period).reduce((most, bucket) =>
+    Math.max(most, (bucket?.tokens.input ?? 0) + (bucket?.tokens.output ?? 0)), max), 1);
   const y = (value: number) => bottom - value / peak * (bottom - top);
 
   context.textAlign = "right";
@@ -108,22 +186,45 @@ function drawPeriods({ periods, interval }: WebUsageResult, start: string | null
     context.lineTo(right, height);
     context.stroke();
   }
-  const barWidth = Math.max(1, Math.min(28, slotWidth * .78));
-  for (const { start: period, tokens } of periods) {
-    const x = left + (periodOrdinal(period, interval) - firstSlot + .5) * slotWidth - barWidth / 2;
-    const input = tokens.input ?? 0;
-    const output = tokens.output ?? 0;
-    context.fillStyle = "#176b63";
-    context.fillRect(x, y(input), barWidth, bottom - y(input));
-    context.fillStyle = "#6653ad";
-    context.fillRect(x, y(input + output), barWidth, y(input) - y(input + output));
-    if (input === 0 && output === 0 && (tokens.input !== null || tokens.output !== null)) {
-      context.fillRect(x, bottom - 1, barWidth, 2);
+  const gap = split ? barGap : 0;
+  const barWidth = Math.max(1, Math.min(slots === 1 && split ? 64 : 28, (slotWidth * .82 - gap * (count - 1)) / count));
+  const groupWidth = count * barWidth + (count - 1) * gap;
+  const colors = seriesPalette(data);
+  targets = [];
+  for (const period of periods) {
+    const center = left + (periodOrdinal(period.start, interval) - firstSlot + .5) * slotWidth;
+    for (const [index, bucket] of parts(period).entries()) {
+      if (!bucket) continue;
+      const x = center - groupWidth / 2 + index * (barWidth + gap);
+      const input = bucket.tokens.input ?? 0;
+      const output = bucket.tokens.output ?? 0;
+      // A split bar takes its series color, with a lighter shade for output.
+      context.fillStyle = colors[index] ?? inputColor;
+      context.fillRect(x, y(input), barWidth, bottom - y(input));
+      context.fillStyle = colors[index] ?? outputColor;
+      context.globalAlpha = split ? .45 : 1;
+      context.fillRect(x, y(input + output), barWidth, y(input) - y(input + output));
+      context.globalAlpha = 1;
+      if (input === 0 && output === 0 && (bucket.tokens.input !== null || bucket.tokens.output !== null)) {
+        context.fillRect(x, bottom - 1, barWidth, 2);
+      }
+      targets.push({ from: x - gap / 2, to: x + barWidth + gap / 2,
+        text: `${periodLabel(period.start, interval)}${split ? ` · ${seriesName(data, index)}` : ""}\n` +
+          `Input ${primary(bucket.tokens.input, bucket.missingInput)}\n` +
+          `Output ${primary(bucket.tokens.output, bucket.missingOutput)}` });
     }
   }
   context.fillStyle = "#49616d";
-  if (lastDate === firstDate) {
-    context.textAlign = "center";
+  context.textAlign = "center";
+  // A scrolled chart can hide both ends, so it labels periods along its width.
+  if (width > available) {
+    const step = Math.ceil(80 / slotWidth);
+    for (const [index, period] of periods.entries()) {
+      if (index % step) continue;
+      const center = left + (periodOrdinal(period.start, interval) - firstSlot + .5) * slotWidth;
+      context.fillText(periodLabel(period.start, interval), Math.min(center, right - 32), height - 6);
+    }
+  } else if (lastDate === firstDate) {
     context.fillText(periodLabel(firstDate, interval), (left + right) / 2, height - 6);
   } else {
     context.textAlign = "left";
@@ -133,21 +234,52 @@ function drawPeriods({ periods, interval }: WebUsageResult, start: string | null
   }
 }
 
+chart.addEventListener("pointermove", ({ offsetX }) => {
+  chart.title = targets.find(({ from, to }) => offsetX >= from && offsetX <= to)?.text ?? "";
+});
+
+function drawLegend(data: WebUsageResult) {
+  const entry = (text: string, color: string) => {
+    const span = document.createElement("span");
+    span.style.setProperty("--swatch", color);
+    span.textContent = text;
+    return span;
+  };
+  const colors = seriesPalette(data);
+  if (!data.split) {
+    get("legend").replaceChildren(entry("Input", inputColor), entry("Output", outputColor));
+    return;
+  }
+  const shade = document.createElement("small");
+  shade.textContent = "Solid is input, light is output.";
+  get("legend").replaceChildren(...colors.map((color, index) => entry(seriesName(data, index), color)), shade);
+}
+
 let shown: { data: WebUsageResult; params: URLSearchParams } | undefined;
 function draw() {
-  if (shown && !chart.hidden) drawPeriods(shown.data, shown.params.get("start"), shown.params.get("end"));
+  if (shown && !chartScroll.hidden) drawPeriods(shown.data, shown.params.get("start"), shown.params.get("end"));
 }
-new ResizeObserver(draw).observe(chart);
+new ResizeObserver(draw).observe(chartScroll);
 
 function render(data: WebUsageResult, params: URLSearchParams) {
-  for (const [field, select] of selects) {
-    const selected = params.get(field) ?? "";
-    select.replaceChildren(new Option("All", ""), ...(data.options[field] ?? []).map(({ value, label }) =>
-      new Option(dimensionLabel(field, value, label), value)));
-    if (selected && !Array.from(select.options).some(option => option.value === selected)) {
-      select.append(new Option("Previously selected value", selected));
+  for (const [field, { list }] of filters) {
+    const selected = new Set(params.getAll(field));
+    const choices = (data.options[field] ?? []).map(({ value, label }) =>
+      ({ value, text: dimensionLabel(field, value, label) }));
+    for (const value of selected) {
+      if (!choices.some(choice => choice.value === value)) choices.push({ value, text: "Previously selected value" });
     }
-    select.value = selected;
+    list.replaceChildren(...choices.map(({ value, text }) => {
+      const label = document.createElement("label");
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.name = field;
+      box.value = value;
+      box.checked = selected.has(value);
+      label.append(box, text);
+      return label;
+    }));
+    summarize(field);
   }
   timezone.value = data.timezone;
   const { dated, undated } = data.totals;
@@ -168,22 +300,32 @@ function render(data: WebUsageResult, params: URLSearchParams) {
   get("period-summary").textContent = `${adjective} values`;
   get("period-region").setAttribute("aria-label", `${adjective} values`);
   get("period-label").textContent = column;
-  chart.hidden = !data.periods.some(({ tokens }) => tokens.input !== null || tokens.output !== null);
+  const charted = data.periods.some(({ tokens }) => tokens.input !== null || tokens.output !== null);
+  chartScroll.hidden = get("legend").hidden = !charted;
+  splitSelect.value = data.split?.dimension ?? "";
+  get("series-label").hidden = !data.split;
+  get("series-label").textContent = data.split ? labels[data.split.dimension] : "";
+  drawLegend(data);
   get("period-data").hidden = !data.periods.length;
-  const partial = interval !== "day" && (params.get("start") || params.get("end"))
+  const partial = (interval === "week" || interval === "month") && (params.get("start") || params.get("end"))
     ? " The first and last periods count only days inside the date filters." : "";
-  get("chart-note").textContent = chart.hidden
+  get("chart-note").textContent = !charted
     ? dated.events ? "No dated input or output counters for these events." : "No dated events match."
     : `Use ${adjective.toLowerCase()} values for exact counts.${interval === "week" ? " Weeks start on Monday." : ""}${partial}`;
-  get("periods").replaceChildren(...data.periods.map(({ start, tokens, missingInput, missingOutput }) =>
-    cellRow([periodLabel(start, interval), primary(tokens.input, missingInput), primary(tokens.output, missingOutput)], 1)));
+  const valueRow = (names: string[], { tokens, missingInput, missingOutput }: Bucket) =>
+    cellRow([...names, primary(tokens.input, missingInput), primary(tokens.output, missingOutput)], names.length);
+  get("periods").replaceChildren(...data.periods.flatMap(period => {
+    const name = periodLabel(period.start, interval);
+    if (!data.split) return [valueRow([name], period)];
+    return period.parts!.flatMap((part, index) => part ? [valueRow([name, seriesName(data, index)], part)] : []);
+  }));
   const absent = data.sources.filter(source => !source.freshness);
   const notice = get("missing-sources");
   notice.hidden = !absent.length;
   notice.textContent = absent.length ? `Not included: ${absent.map(source => `${source.name} (${source.status === "no-scan"
     ? "no committed scan; run ib usage scan" : "no cached snapshot; run ib usage sync on that install, then here"})`).join("; ")}.` : "";
   const dimension = (params.get("group") || "model") as Dimension;
-  get("breakdown-label").textContent = labels[dimension];
+  group.value = dimension;
   get("breakdown").replaceChildren(...(data.breakdown.length ? data.breakdown.map(row => cellRow([
     dimensionLabel(dimension, row.value, row.label), formatPair(row.dated), formatPair(row.undated),
   ], 1)) : [emptyRow("No matching events.", 3)]));
@@ -243,6 +385,8 @@ function render(data: WebUsageResult, params: URLSearchParams) {
   get("results").hidden = false;
   shown = { data, params };
   draw();
+  // A scrolling chart opens on the latest period.
+  chartScroll.scrollLeft = chartScroll.scrollWidth;
 }
 
 let pending: AbortController | undefined;
@@ -273,7 +417,7 @@ async function load(params: URLSearchParams) {
 
 function apply() {
   const params = new URLSearchParams();
-  new FormData(form).forEach((value, key) => { if (value) params.set(key, String(value)); });
+  new FormData(form).forEach((value, key) => { if (value) params.append(key, String(value)); });
   void load(params);
 }
 
@@ -291,6 +435,13 @@ form.addEventListener("reset", () => setTimeout(apply, 0));
 intervalGroup.addEventListener("change", () => {
   const params = new URLSearchParams(shown?.params);
   params.set("interval", intervalInputs.find(input => input.checked)?.value ?? "day");
+  void load(params);
+});
+// The chart split and table breakdown apply at once, keeping the applied filters.
+for (const select of [splitSelect, group]) select.addEventListener("change", () => {
+  const params = new URLSearchParams(shown?.params);
+  if (select.value) params.set(select.name, select.value);
+  else params.delete(select.name);
   void load(params);
 });
 previous.addEventListener("click", () => movePage(-1));

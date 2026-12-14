@@ -1,4 +1,4 @@
-import type { Tokens, UsageFreshness } from "./types";
+import type { Cost, Tokens, UsageFreshness } from "./types";
 
 export const DEFAULT_USAGE_TIMEZONE = "America/Chicago";
 export const dimensions = ["harness", "model", "agentType", "role", "repo", "machine", "provider", "owner"] as const;
@@ -6,6 +6,9 @@ export type Dimension = typeof dimensions[number];
 /** `total` puts all matching dates into one period. */
 export const intervals = ["day", "week", "month", "total"] as const;
 export type Interval = typeof intervals[number];
+/** What the dashboard shows and ranks by: token counts or list-price US dollars. */
+export const units = ["tokens", "usd"] as const;
+export type Unit = typeof units[number];
 
 const utcDay = (day: string) => new Date(`${day}T00:00:00Z`);
 const isoDay = (date: Date) => date.toISOString().slice(0, 10);
@@ -36,6 +39,16 @@ export interface Bucket {
   missingInput: number;
   missingOutput: number;
   tokens: Tokens;
+  /** List-price cost of the events whose model has a price. */
+  cost: Cost;
+  /** Events with counters whose model has no list price, left out of `cost`. */
+  unpriced: number;
+}
+
+/** Input plus output in `unit`, for ordering and chart scale. Missing values count as 0. */
+export function bucketSize({ tokens, cost }: Bucket, unit: Unit): number {
+  const values = unit === "usd" ? cost : tokens;
+  return (values.input ?? 0) + (values.output ?? 0);
 }
 
 export interface UsageTotals {
@@ -79,6 +92,11 @@ export interface WebSession extends UsageTotals {
 export interface WebUsageResult {
   timezone: string;
   interval: Interval;
+  /** Orders the breakdown and the split series by tokens or by cost. */
+  unit: Unit;
+  /** When the list prices were checked, and the matching models without one,
+   * most events first. */
+  pricing: { asOf: string; unpriced: { model: string; events: number }[] };
   totals: UsageTotals;
   /** The chart's series when `split` is set, largest first. A null value
    * combines the series beyond the limit. */

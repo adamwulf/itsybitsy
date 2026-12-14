@@ -2,10 +2,12 @@ import { Database } from "bun:sqlite";
 import { readPeers, type Peer } from "../peers/store";
 import { repoRowKey } from "../tui/row-keys";
 import { enumerateUsageSources } from "./peer-cache";
+import { eventCost, modelPrice, PRICING_AS_OF } from "./pricing";
 import { projectUsageIndex, readUsageFreshness, usageDirectory, type UsageFreshness } from "./snapshot";
-import type { Tokens } from "./types";
-import { DEFAULT_USAGE_TIMEZONE, dimensions, intervals, periodStart, type Bucket, type DatasetCoverage, type Dimension,
-  type Interval, type MachineCoverage, type UsageTotals, type WebSession, type WebUsageResult } from "./web-contract";
+import { hasCounters, type Cost, type Tokens } from "./types";
+import { bucketSize, DEFAULT_USAGE_TIMEZONE, dimensions, intervals, periodStart, units, type Bucket, type DatasetCoverage,
+  type Dimension, type Interval, type MachineCoverage, type Unit, type UsageTotals, type WebSession,
+  type WebUsageResult } from "./web-contract";
 
 export const USAGE_PAGE_SIZE = 25;
 /** Most chart series. One of them combines the rest when there are more. */
@@ -22,6 +24,7 @@ export interface WebUsageQuery {
   group: Dimension;
   interval: Interval;
   split: Dimension | null;
+  unit: Unit;
   page: number;
 }
 
@@ -58,29 +61,41 @@ export function parseWebUsageQuery(params: URLSearchParams): WebUsageQuery {
   if (!intervals.includes(interval)) throw new Error("Group by day, week, month, or total.");
   const split = (params.get("split") || null) as Dimension | null;
   if (split && !dimensions.includes(split)) throw new Error("Choose a valid split dimension.");
+  const unit = (params.get("unit") || "tokens") as Unit;
+  if (!units.includes(unit)) throw new Error("Show tokens or usd.");
   const page = Number(params.get("page") || "1");
   if (!Number.isSafeInteger(page) || page < 1) throw new Error("Enter a positive page number.");
-  return { start, end, timezone, group, interval, split, page, filters };
+  return { start, end, timezone, group, interval, split, unit, page, filters };
 }
 
 const tokenFields = ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const;
+const costFields = ["input", "output", "cacheRead", "cacheWrite"] as const;
 const emptyBucket = (): Bucket => ({
   events: 0, missing: 0, missingInput: 0, missingOutput: 0,
   tokens: { input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null },
+  cost: { input: null, output: null, cacheRead: null, cacheWrite: null },
+  unpriced: 0,
 });
 const emptyTotals = (): UsageTotals => ({ dated: emptyBucket(), undated: emptyBucket() });
+
+function addCost(target: Cost, source: Cost): void {
+  for (const field of costFields) if (source[field] !== null) target[field] = (target[field] ?? 0) + source[field];
+}
 
 function addBucket(target: Bucket, source: Bucket): void {
   target.events += source.events;
   target.missing += source.missing;
   target.missingInput += source.missingInput;
   target.missingOutput += source.missingOutput;
+  target.unpriced += source.unpriced;
   for (const field of tokenFields) if (source.tokens[field] !== null) {
     target.tokens[field] = (target.tokens[field] ?? 0) + source.tokens[field];
   }
+  addCost(target.cost, source.cost);
 }
 
-function addEvent(bucket: Bucket, tokens: Tokens): void {
+/** `cost` is null for an event without counters or without a list price. */
+function addEvent(bucket: Bucket, tokens: Tokens, cost: Cost | null): void {
   bucket.events++;
   if (tokens.input === null) bucket.missingInput++;
   if (tokens.output === null) bucket.missingOutput++;
@@ -90,6 +105,8 @@ function addEvent(bucket: Bucket, tokens: Tokens): void {
     metered = true;
   }
   if (!metered) bucket.missing++;
+  if (cost) addCost(bucket.cost, cost);
+  else if (metered) bucket.unpriced++;
 }
 
 type EventRow = Tokens & {
@@ -155,6 +172,8 @@ function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
     repo: new Map(), machine: new Map(), provider: new Map(), owner: new Map(),
   };
   const filters = Object.entries(query.filters) as [Dimension, string[]][];
+  // Matching metered events per model without a list price.
+  const unpricedModels = new Map<string, number>();
   let sessionsWithoutEvents = 0;
 
   function addSource(db: Database, machine: MachineCoverage): void {
@@ -200,21 +219,25 @@ function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
         continue;
       }
       const period = day === null ? "undated" : "dated";
-      addEvent(totals[period], row);
-      addEvent(session[period], row);
+      const metered = hasCounters(row);
+      const price = metered ? modelPrice(values.model, row.provider) : null;
+      const cost = price && eventCost(row, price);
+      if (metered && !price) unpricedModels.set(values.model, (unpricedModels.get(values.model) ?? 0) + 1);
+      addEvent(totals[period], row, cost);
+      addEvent(session[period], row, cost);
       const group = values[query.group];
       if (!groups.has(group)) groups.set(group, emptyTotals());
-      addEvent(groups.get(group)![period], row);
+      addEvent(groups.get(group)![period], row, cost);
       if (day !== null) {
         if (!session.lastDay || day > session.lastDay) session.lastDay = day;
         if (!days.has(day)) days.set(day, emptyBucket());
-        addEvent(days.get(day)!, row);
+        addEvent(days.get(day)!, row, cost);
         if (query.split) {
           const value = values[query.split];
           if (!splitDays.has(value)) splitDays.set(value, new Map());
           const byDay = splitDays.get(value)!;
           if (!byDay.has(day)) byDay.set(day, emptyBucket());
-          addEvent(byDay.get(day)!, row);
+          addEvent(byDay.get(day)!, row, cost);
         }
       }
     }
@@ -228,8 +251,7 @@ function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
     }
     const label = (dimension: Dimension, value: string) => options[dimension].get(value) ?? value;
     const breakdown = [...groups].map(([value, buckets]) => ({ value, label: label(query.group, value), ...buckets }));
-    breakdown.sort((a, b) =>
-      (b.dated.tokens.input ?? 0) + (b.dated.tokens.output ?? 0) - (a.dated.tokens.input ?? 0) - (a.dated.tokens.output ?? 0) ||
+    breakdown.sort((a, b) => bucketSize(b.dated, query.unit) - bucketSize(a.dated, query.unit) ||
       a.label.localeCompare(b.label));
     sessions.sort((a, b) => (b.lastDay ?? "").localeCompare(a.lastDay ?? "") ||
       a.key[0].localeCompare(b.key[0]) || a.key[1].localeCompare(b.key[1]));
@@ -247,7 +269,7 @@ function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
     };
     const periods = byPeriod(days);
     const size = (days: Map<string, Bucket>) =>
-      [...days.values()].reduce((sum, { tokens }) => sum + (tokens.input ?? 0) + (tokens.output ?? 0), 0);
+      [...days.values()].reduce((sum, bucket) => sum + bucketSize(bucket, query.unit), 0);
     const ranked = [...splitDays].map(([value, days]) => ({
       value, label: label(query.split!, value), days, size: size(days),
     })).sort((a, b) => b.size - a.size || a.label.localeCompare(b.label));
@@ -265,8 +287,11 @@ function collectUsage(query: WebUsageQuery, machines: MachineCoverage[]) {
     }
     const values = (dimension: Dimension) =>
       [...options[dimension]].map(([value, label]) => ({ value, label })).sort((a, b) => a.label.localeCompare(b.label));
+    const unpriced = [...unpricedModels].map(([model, events]) => ({ model, events }))
+      .sort((a, b) => b.events - a.events || a.model.localeCompare(b.model));
     return {
-      timezone: query.timezone, interval: query.interval, totals, breakdown,
+      timezone: query.timezone, interval: query.interval, unit: query.unit,
+      pricing: { asOf: PRICING_AS_OF, unpriced }, totals, breakdown,
       split: query.split ? { dimension: query.split, series: series.map(({ value, label }) => ({ value, label })) } : null,
       periods: [...periods].map(([start, bucket]) => ({
         start, ...bucket, ...(query.split && { parts: series.map(part => part.periods.get(start) ?? null) }),

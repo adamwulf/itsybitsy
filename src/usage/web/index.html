@@ -16,7 +16,17 @@
         <h1>Usage history</h1>
         <p>Local scan and cached snapshots from paired installs</p>
       </div>
-      <p id="status" role="status">Loading usage…</p>
+      <div class="masthead-side">
+        <div class="interval unit-toggle">
+          <span id="unit-label">Show</span>
+          <div id="unit" class="segmented" role="radiogroup" aria-labelledby="unit-label" aria-keyshortcuts="U">
+            <label><input type="radio" name="unit" value="tokens" checked>Tokens</label>
+            <label><input type="radio" name="unit" value="usd">Dollars</label>
+          </div>
+          <kbd title="Press U to switch between tokens and dollars">U</kbd>
+        </div>
+        <p id="status" role="status">Loading usage…</p>
+      </div>
     </header>
     <form id="filters" class="panel" aria-label="Usage filters">
       <div class="filter-grid">
@@ -32,13 +42,14 @@
       </div>
     </form>
     <div id="results" hidden>
-      <section class="summary" aria-label="Token totals">
-        <div class="panel"><h2>Dated input</h2><strong id="input"></strong></div>
-        <div class="panel"><h2>Dated output</h2><strong id="output"></strong></div>
+      <section id="summary" class="summary" aria-label="Token totals">
+        <div class="panel"><h2 id="input-heading">Dated input tokens</h2><strong id="input"></strong></div>
+        <div class="panel"><h2 id="output-heading">Dated output tokens</h2><strong id="output"></strong><p id="dated-total"></p></div>
         <div class="panel"><h2>Unknown-date usage</h2><strong id="undated"></strong><p id="undated-count"></p></div>
       </section>
       <p id="included" class="aside"></p>
       <p id="missing-sources" class="notice" role="note" hidden></p>
+      <p id="unpriced" class="notice" role="note" hidden></p>
       <div class="charts">
         <section class="panel" aria-labelledby="period-heading">
           <div class="section-head"><h2 id="period-heading">Daily tokens</h2><span id="timezone-label"></span></div>
@@ -62,13 +73,13 @@
           <details id="period-data">
             <summary id="period-summary">Daily values</summary>
             <div id="period-region" class="table-wrap mini" tabindex="0" role="region" aria-label="Daily values">
-              <table><thead><tr><th id="period-label">Day</th><th id="series-label" hidden></th><th class="number">Input</th><th class="number">Output</th></tr></thead><tbody id="periods"></tbody></table>
+              <table><thead><tr><th id="period-label">Day</th><th id="series-label" hidden></th><th id="period-input" class="number">Input tokens</th><th id="period-output" class="number">Output tokens</th></tr></thead><tbody id="periods"></tbody></table>
             </div>
           </details>
         </section>
         <section class="panel" aria-labelledby="breakdown-heading">
           <h2 id="breakdown-heading">Breakdown</h2>
-          <p class="aside">Token pairs show input / output.</p>
+          <p id="breakdown-note" class="aside">Token pairs show input / output.</p>
           <div class="table-wrap mini" tabindex="0" role="region" aria-label="Token breakdown">
             <table>
               <thead><tr><th><select name="group" form="filters" aria-label="Breakdown by"></select></th><th class="number">Dated</th><th class="number">Unknown date</th></tr></thead>
@@ -82,7 +93,8 @@
         <div class="table-wrap" tabindex="0" role="region" aria-label="Filtered sessions">
           <table>
             <thead><tr><th>Session / machine</th><th>Repo</th><th>Harness / observed models</th><th>Ownership / role / type</th>
-              <th>Latest matching day</th><th class="number">Dated input / output</th><th class="number">Unknown-date input / output</th></tr></thead>
+              <th>Latest matching day</th><th id="sessions-dated" class="number">Dated input / output tokens</th>
+              <th id="sessions-undated" class="number">Unknown-date input / output tokens</th></tr></thead>
             <tbody id="sessions"></tbody>
           </table>
         </div>

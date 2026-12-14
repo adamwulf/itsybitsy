@@ -1,4 +1,5 @@
 import page from "./usage/web/index.html";
+import { units, type Unit } from "./usage/web-contract";
 import { parseWebUsageQuery, queryWebUsage } from "./usage/web-query";
 
 export function serveUsageWeb(port = 0, read = queryWebUsage) {
@@ -49,14 +50,28 @@ export function serveUsageWeb(port = 0, read = queryWebUsage) {
   return { server, url };
 }
 
-export function runUsageWeb(args: string[]): void {
-  let port = 0;
-  if (args.length) {
-    if (args[0] !== "--port" || args.length !== 2 || !/^\d{1,5}$/.test(args[1]!) || Number(args[1]) > 65535) {
-      throw new Error("Usage: ib usage web [--port <0–65535>]");
+const USAGE = "Usage: ib usage web [--port <0–65535>] [--unit tokens|usd]";
+
+export function parseUsageWebArgs(args: string[]): { port: number; unit: Unit } {
+  let port: number | undefined;
+  let unit: Unit | undefined;
+  for (let index = 0; index < args.length; index += 2) {
+    const [flag, value] = [args[index], args[index + 1]];
+    if (flag === "--port" && port === undefined && value !== undefined && /^\d{1,5}$/.test(value) && Number(value) <= 65535) {
+      port = Number(value);
+    } else if (flag === "--unit" && unit === undefined && (value === "dollars" || units.includes(value as Unit))) {
+      unit = value === "dollars" ? "usd" : value as Unit;
+    } else {
+      throw new Error(USAGE);
     }
-    port = Number(args[1]);
   }
+  return { port: port ?? 0, unit: unit ?? "tokens" };
+}
+
+export function runUsageWeb(args: string[]): void {
+  const { port, unit } = parseUsageWebArgs(args);
   const { url } = serveUsageWeb(port);
+  // The page opens in this unit. Its toggle (or the U key) switches it.
+  if (unit !== "tokens") url.searchParams.set("unit", unit);
   console.log(`Usage dashboard at ${url} (Ctrl+C to stop)`);
 }

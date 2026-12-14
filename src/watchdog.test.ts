@@ -162,6 +162,13 @@ beforeAll(async () => {
   await saveRegistry({ repos: [{ path: "/tmp/test", name: "test" }] });
 });
 
+// Again before every test: a nested cleanup that resets either override would
+// otherwise leave every later test on the real home.
+beforeEach(() => {
+  setCoordinatorHome(outboxHome);
+  setUserHome(outboxHome);
+});
+
 afterAll(() => {
   resetUserHome();
   resetCoordinatorHome();
@@ -4249,12 +4256,9 @@ describe("runPerAgentWatchdog", () => {
   });
 
   test("drains the outbox at the top of each poll tick", async () => {
-    let drainCalls = 0;
-    setPerAgentDrain(async (agent, agentDir) => {
-      drainCalls++;
-      expect(agent.id).toBe("agent-test1");
-      expect(agentDir).toBe("/tmp/test/.itsybitsy/agents/agent-test1");
-    });
+    // Recorded, not asserted in the callback: the watchdog catches a failing drain.
+    const drains: Array<[string, string]> = [];
+    setPerAgentDrain(async (agent, queueDir) => { drains.push([agent.id, queueDir]); });
     // Exit after 3 ticks via existsSync.
     let existsChecks = 0;
     setPerAgentExistsSync((_path: string) => {
@@ -4265,8 +4269,10 @@ describe("runPerAgentWatchdog", () => {
 
     await runPerAgentWatchdog("agent-test1", "/tmp/test");
 
-    // One drain per tick (3 ticks before the worktree-gone exit).
-    expect(drainCalls).toBe(3);
+    // One drain per tick (3 ticks before the worktree-gone exit), each of the
+    // agent's queue under the coordinator home.
+    const queueDir = join(outboxHome, "agents", "agent-test1");
+    expect(drains).toEqual(Array(3).fill(["agent-test1", queueDir]));
   });
 
   test("sets up the spawn-request broker once and runs it on every poll tick", async () => {

@@ -2362,7 +2362,6 @@ describe("retireAgent (native)", () => {
 
 describe("retire → rehire recovery", () => {
   let tempDir: string;
-  let originalHome: string | undefined;
 
   async function git(...args: string[]): Promise<string> {
     const proc = Bun.spawn(["git", ...args], {
@@ -2382,10 +2381,8 @@ describe("retire → rehire recovery", () => {
 
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), "rehire-integration-"));
-    originalHome = process.env.HOME;
-    process.env.HOME = join(tempDir, "home");
-    setUserHome(process.env.HOME);
-    await Bun.write(join(process.env.HOME, ".itsybitsy", "machine-name"), "studio");
+    setUserHome(join(tempDir, "home"));
+    await Bun.write(join(userHome(), ".itsybitsy", "machine-name"), "studio");
     await git("init", tempDir);
     await git("-C", tempDir, "config", "user.email", "test@example.com");
     await git("-C", tempDir, "config", "user.name", "Test User");
@@ -2416,7 +2413,7 @@ describe("retire → rehire recovery", () => {
     resetSealCapabilityCommandForTesting();
     isPidAliveCtx.reset();
     resetUserHome();
-    process.env.HOME = originalHome;
+    resetUserHome();
     await rm(tempDir, { recursive: true, force: true });
   });
 
@@ -3335,9 +3332,9 @@ describe("retire → rehire recovery", () => {
       ...(archivedMeta as unknown as Record<string, unknown>),
       sandbox: { enabled: true, rawAllow: [], domains: [] },
     };
-    await mkdir(join(process.env.HOME!, ".itsybitsy", "sealed"), { recursive: true });
+    await mkdir(join(userHome(), ".itsybitsy", "sealed"), { recursive: true });
     await Bun.write(
-      sealPath(repoId, agentId, process.env.HOME!),
+      sealPath(repoId, agentId, userHome()),
       JSON.stringify(computeSealRecord(await computeSealInputs(staleMeta))),
     );
 
@@ -3347,7 +3344,7 @@ describe("retire → rehire recovery", () => {
     const result = await rehireAgent(agentId);
 
     expect(result.ok).toBe(true);
-    expect(await readSealRecord(repoId, agentId, process.env.HOME!)).toBeNull();
+    expect(await readSealRecord(repoId, agentId, userHome())).toBeNull();
     const restoredDir = join(tempDir, ".itsybitsy", "agents", agentId);
     expect((await Bun.file(join(restoredDir, "meta.json")).json()).sandbox.enabled).toBe(false);
     const resume = await Bun.file(join(restoredDir, "resume.sh")).text();
@@ -4827,7 +4824,6 @@ describe("resumeAgent (native)", () => {
   // tell that it took the wrong branch).
 
   describe("coordinator reset path", () => {
-    let originalHome: string | undefined;
     let coordTempDir: string;
 
     beforeEach(async () => {
@@ -4838,10 +4834,6 @@ describe("resumeAgent (native)", () => {
       await mkdir(join(coordTempDir, ".itsybitsy"), { recursive: true });
       await Bun.write(join(coordTempDir, ".itsybitsy", "repo-id"), "abcd1234\n");
 
-      originalHome = process.env.HOME;
-      const fakeHome = join(coordTempDir, "home");
-      await mkdir(join(fakeHome, ".itsybitsy"), { recursive: true });
-      process.env.HOME = fakeHome;
       await (await import("./agent-types")).ensureAgentTypesDir();
 
       // Isolate user config too — newAgent reads it for default model.
@@ -4869,11 +4861,6 @@ describe("resumeAgent (native)", () => {
       resetNewAgentSpawnRunner();
       lifecycleSpawnCtx.reset();
       resetUserConfigPath();
-      if (originalHome === undefined) {
-        delete process.env.HOME;
-      } else {
-        process.env.HOME = originalHome;
-      }
     });
 
     test("keeps the stopped coordinator record when its watchdog is still draining", async () => {
@@ -5360,17 +5347,8 @@ describe("resumeAgent (native)", () => {
   // HOME is pointed at a temp fakeHome so ensureAgyTrustedWorkspace writes to
   // <fakeHome>/.gemini — the real ~/.gemini is never touched.
   describe("agy resume branch (temp HOME)", () => {
-    let originalHome: string | undefined;
     beforeEach(async () => {
-      originalHome = process.env.HOME;
-      const fakeHome = join(tempDir, "home");
-      await mkdir(join(fakeHome, ".itsybitsy"), { recursive: true });
-      process.env.HOME = fakeHome;
       await (await import("./agent-types")).ensureAgentTypesDir();
-    });
-    afterEach(() => {
-      if (originalHome === undefined) delete process.env.HOME;
-      else process.env.HOME = originalHome;
     });
 
     test("resumes an agy agent — regenerates worktree files + writes resume.sh with --conversation and no -i", async () => {
@@ -7613,7 +7591,6 @@ describe("mergeAgent --keep (real git)", () => {
   let homeDir: string;
   let agentDir: string;
   let worktree: string;
-  let originalHome: string | undefined;
 
   async function git(...args: string[]): Promise<string> {
     const proc = Bun.spawn(["git", ...args], { stdout: "pipe", stderr: "pipe" });
@@ -7652,8 +7629,6 @@ describe("mergeAgent --keep (real git)", () => {
     // seal and prunes teams, all of which resolve under the user home. Keep
     // every one of those writes out of the real ~/.itsybitsy.
     homeDir = await mkdtemp(join(tmpdir(), "merge-keep-home-"));
-    originalHome = process.env.HOME;
-    process.env.HOME = homeDir;
     await useFixtureRepo(tempDir, homeDir);
     setUserConfigPath(join(homeDir, ".itsybitsy", "config.json"));
     await git("init", "-q", "-b", "main", tempDir);
@@ -7682,8 +7657,7 @@ describe("mergeAgent --keep (real git)", () => {
     isPidAliveCtx.reset();
     resetUserConfigPath();
     resetUserHome();
-    if (originalHome === undefined) delete process.env.HOME;
-    else process.env.HOME = originalHome;
+    resetUserHome();
     await rm(tempDir, { recursive: true, force: true });
     await rm(homeDir, { recursive: true, force: true });
   });
@@ -8570,7 +8544,6 @@ describe("newAgent (native)", () => {
     return null;
   }
 
-  let originalHome: string | undefined;
   // Captures (cmd, cwd) for every codex dispatcher dry-run subprocess.
   // The codex dry-run goes through dispatcherDryRunSpawnCtx (NOT newAgentSpawnCtx)
   // so the runtime hook can resolve agentsDir from the worktree cwd. Without
@@ -8602,10 +8575,8 @@ describe("newAgent (native)", () => {
 
     // Override HOME so agent-types lookups resolve to a temp dir isolated from
     // the developer's real ~/.itsybitsy/agent-types/.
-    originalHome = process.env.HOME;
     const fakeHome = join(tempDir, "home");
     await mkdir(join(fakeHome, ".itsybitsy"), { recursive: true });
-    process.env.HOME = fakeHome;
     setUserHome(fakeHome);
     await Bun.write(join(fakeHome, ".itsybitsy", "machine-name"), "studio");
     await saveRegistry({ repos: [{ path: tempDir, name: basename(tempDir) }] });
@@ -8643,11 +8614,6 @@ describe("newAgent (native)", () => {
     lifecycleSpawnCtx.reset();
     resetUserConfigPath();
     resetUserHome();
-    if (originalHome === undefined) {
-      delete process.env.HOME;
-    } else {
-      process.env.HOME = originalHome;
-    }
     await rm(tempDir, { recursive: true, force: true });
   });
 
@@ -8657,7 +8623,7 @@ describe("newAgent (native)", () => {
    * `Bash(curl:*)`) are handled correctly by the simple YAML parser.
    */
   async function writeAllLayer(allow: string[], deny: string[]) {
-    const path = join(process.env.HOME!, ".itsybitsy", "agent-types", "_all.md");
+    const path = join(userHome(), ".itsybitsy", "agent-types", "_all.md");
     const allowYaml = `  allow: [${allow.map((a) => JSON.stringify(a)).join(", ")}]`;
     const denyYaml = `  deny: [${deny.map((d) => JSON.stringify(d)).join(", ")}]`;
     const body = `---\nname: _all\ndescription: Test all-layer\nspawnable: false\npermissions:\n${allowYaml}\n${denyYaml}\n---\n`;
@@ -8676,7 +8642,7 @@ describe("newAgent (native)", () => {
     modelLine: string,
     opts?: { spawnable?: boolean; canSpawnChildren?: boolean },
   ) {
-    const path = join(process.env.HOME!, ".itsybitsy", "agent-types", `${name}.md`);
+    const path = join(userHome(), ".itsybitsy", "agent-types", `${name}.md`);
     const spawnableLine = opts?.spawnable === false ? "spawnable: false\n" : "";
     const canSpawnLine = opts?.canSpawnChildren ? "canSpawnChildren: true\n" : "";
     const fmModel = modelLine ? `${modelLine}\n` : "";
@@ -8696,7 +8662,7 @@ describe("newAgent (native)", () => {
     effortLine: string,
     opts?: { spawnable?: boolean; canSpawnChildren?: boolean; modelLine?: string },
   ) {
-    const path = join(process.env.HOME!, ".itsybitsy", "agent-types", `${name}.md`);
+    const path = join(userHome(), ".itsybitsy", "agent-types", `${name}.md`);
     const spawnableLine = opts?.spawnable === false ? "spawnable: false\n" : "";
     const canSpawnLine = opts?.canSpawnChildren ? "canSpawnChildren: true\n" : "";
     const fmModel = opts?.modelLine ? `${opts.modelLine}\n` : "";
@@ -8750,7 +8716,7 @@ describe("newAgent (native)", () => {
     name = "sandboxed",
     options?: { enabled?: boolean; omitEnabled?: boolean; model?: string; allowRead?: string[]; allowWrite?: string[]; deny?: string[] },
   ) {
-    const path = join(process.env.HOME!, ".itsybitsy", "agent-types", `${name}.md`);
+    const path = join(userHome(), ".itsybitsy", "agent-types", `${name}.md`);
     const allowRead = JSON.stringify(options?.allowRead ?? [tempDir]);
     const allowWrite = JSON.stringify(options?.allowWrite ?? [tempDir]);
     const deny = JSON.stringify(options?.deny ?? ["**/.env"]);
@@ -8867,7 +8833,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
 
   function useRealSealVerificationHelper(): void {
     const modulePath = join(import.meta.dir, "agent-seal.ts");
-    const helperHome = process.env.HOME!;
+    const helperHome = userHome();
     setSealCapabilityCommandForTesting((action, target, repoId, meta) => {
       if (action !== "verify") return ["sh", "-c", "exit 99"];
       const script = [
@@ -9096,7 +9062,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       const id = `live-legacy-${legacyRole}`;
       const roleTool = `LiveLegacy${legacyRole[0]!.toUpperCase()}${legacyRole.slice(1)}Tool`;
       await Bun.write(
-        join(process.env.HOME!, ".itsybitsy", "agent-types", `${legacyRole}.md`),
+        join(userHome(), ".itsybitsy", "agent-types", `${legacyRole}.md`),
         `---\nname: ${legacyRole}\ncanSpawnChildren: ${!worker}\npermissions:\n  allow: ["${roleTool}"]\n---\nlegacy ${legacyRole}\n`,
       );
       const agentDir = join(agentsDir, id);
@@ -9201,13 +9167,13 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await writeSandboxType(id, { enabled: false });
     const repoId = await getRepoId(tempDir);
     const orphanMeta = { agentType: "worker", sandbox: { enabled: true }, paths: { allowRead: [], allowWrite: [], deny: [] } };
-    await mkdir(join(process.env.HOME!, ".itsybitsy", "sealed"), { recursive: true });
-    await Bun.write(sealPath(repoId, id, process.env.HOME!), JSON.stringify(computeSealRecord(await computeSealInputs(orphanMeta))));
+    await mkdir(join(userHome(), ".itsybitsy", "sealed"), { recursive: true });
+    await Bun.write(sealPath(repoId, id, userHome()), JSON.stringify(computeSealRecord(await computeSealInputs(orphanMeta))));
     setNewAgentSpawnRunner(cleanWorktreeRunner());
     setNewAgentSummaryGenerator(async () => {});
     const result = await callNewAgent("reuse orphan", { name: id, type: id });
     expect(result.ok).toBe(true);
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).toBeNull();
+    expect(await readSealRecord(repoId, id, userHome())).toBeNull();
     const resumedMeta = await Bun.file(join(agentsDir, id, "meta.json")).json() as AgentMeta;
     resumedMeta.state = "stopped";
     resumedMeta.tmux_session = "";
@@ -9224,8 +9190,8 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await writeSandboxType(id, { enabled: false });
     const repoId = await getRepoId(tempDir);
     const orphanMeta = { agentType: id, sandbox: { enabled: true }, paths: { allowRead: [], allowWrite: [], deny: [] } };
-    await mkdir(join(process.env.HOME!, ".itsybitsy", "sealed"), { recursive: true });
-    await Bun.write(sealPath(repoId, id, process.env.HOME!), JSON.stringify(computeSealRecord(await computeSealInputs(orphanMeta))));
+    await mkdir(join(userHome(), ".itsybitsy", "sealed"), { recursive: true });
+    await Bun.write(sealPath(repoId, id, userHome()), JSON.stringify(computeSealRecord(await computeSealInputs(orphanMeta))));
     setNewAgentSpawnRunner(cleanWorktreeRunner());
     setNewAgentSummaryGenerator(async () => {});
     setSealDeleteForTesting(async () => { throw Object.assign(new Error("injected stale delete failure"), { code: "EIO" }); });
@@ -9236,12 +9202,12 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     } finally {
       setSealDeleteForTesting(null);
     }
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).not.toBeNull();
+    expect(await readSealRecord(repoId, id, userHome())).not.toBeNull();
     expect(await Bun.file(join(agentsDir, id, "meta.json")).exists()).toBe(false);
 
     const retried = await callNewAgent("reuse orphan", { name: id, type: id });
     expect(retried.ok).toBe(true);
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).toBeNull();
+    expect(await readSealRecord(repoId, id, userHome())).toBeNull();
   });
 
   test("omitted sandbox.enabled defaults to an enabled fail-closed launch", async () => {
@@ -10139,7 +10105,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     // The profile, with its secret attribution tag, is in the sealed tree; no
     // file in the agent directory (which other agents can read) holds the tag.
     const profilePath = sandboxProfilePath(agentDir);
-    expect(profilePath.startsWith(join(process.env.HOME!, ".itsybitsy", "sealed") + "/")).toBe(true);
+    expect(profilePath.startsWith(join(userHome(), ".itsybitsy", "sealed") + "/")).toBe(true);
     expect((await lstat(profilePath)).mode & 0o777).toBe(0o600);
     const tag = sandboxProfileTag(await Bun.file(profilePath).text())!;
     expect(tag).toMatch(/^ib-agent:[0-9a-f]{32}$/);
@@ -10276,7 +10242,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(await Bun.file(join(agentDir, "sandbox-proxy.pid")).exists()).toBe(false);
     expect(await Bun.file(join(agentDir, "sandbox-proxy.ready")).exists()).toBe(false);
     const repoId = await getRepoId(tempDir);
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).toBeNull();
+    expect(await readSealRecord(repoId, id, userHome())).toBeNull();
   });
 
   test("refresh toggles a disabled Claude agent back to enabled and fails closed through preflight", async () => {
@@ -10324,7 +10290,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(resume).not.toContain("--permission-mode");
     expect(resumeCalls.some((cmd) => cmd[0] === "/usr/bin/sandbox-exec")).toBe(true);
     const repoId = await getRepoId(tempDir);
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).not.toBeNull();
+    expect(await readSealRecord(repoId, id, userHome())).not.toBeNull();
   });
 
   test("refresh toggles an enabled Claude agent off without changing its hook permission boundary", async () => {
@@ -10590,7 +10556,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       setSandboxRefreshPauseForTesting(null);
     }
     expect((await Bun.file(join(agentDir, "meta.json")).json()).sandbox.enabled).toBe(false);
-    expect(await readSealRecord(await getRepoId(tempDir), id, process.env.HOME!)).toBeNull();
+    expect(await readSealRecord(await getRepoId(tempDir), id, userHome())).toBeNull();
   });
 
   test("sandbox refresh refuses denied protected-record reads before pause or policy mutation", async () => {
@@ -10615,7 +10581,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       policyCalled = true;
       return true;
     });
-    const protectedDir = join(process.env.HOME!, ".itsybitsy", "sealed");
+    const protectedDir = join(userHome(), ".itsybitsy", "sealed");
     await chmod(protectedDir, 0o000);
     try {
       const result = await refreshAgentSandbox(makeAgent(id, tempDir, "running", meta));
@@ -10630,7 +10596,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       setSandboxRefreshPauseForTesting(null);
       setSandboxRefreshMetaMutateForTesting(null);
     }
-    expect(await readSealRecord(await getRepoId(tempDir), id, process.env.HOME!)).not.toBeNull();
+    expect(await readSealRecord(await getRepoId(tempDir), id, userHome())).not.toBeNull();
   });
 
   test("sandbox refresh refuses a corrupt protected record before pause or policy mutation", async () => {
@@ -10646,7 +10612,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const meta = await Bun.file(metaPath).json() as AgentMeta;
     const originalMeta = await Bun.file(metaPath).text();
     const repoId = await getRepoId(tempDir);
-    await Bun.write(sealPath(repoId, id, process.env.HOME!), "not json");
+    await Bun.write(sealPath(repoId, id, userHome()), "not json");
     let pauseCalled = false;
     let policyCalled = false;
     setSandboxRefreshPauseForTesting(async () => {
@@ -10852,7 +10818,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
   // ── A4 G3: sealed record ────────────────────────────────────────────────────
   test("malformed stored repo id is rejected before seal capability issuance or escaped mutation", async () => {
     const repoIdPath = join(tempDir, ".itsybitsy", "repo-id");
-    const escaped = join(process.env.HOME!, "escaped-agent.json");
+    const escaped = join(userHome(), "escaped-agent.json");
     await Bun.write(repoIdPath, "../../escaped\n");
     const meta = {
       id: "agent", agentType: "worker",
@@ -10874,7 +10840,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(spawned.ok).toBe(true);
 
     const repoId = await getRepoId(tempDir);
-    const record = await readSealRecord(repoId, "seal-spawn", process.env.HOME!);
+    const record = await readSealRecord(repoId, "seal-spawn", userHome());
     expect(record).not.toBeNull();
     expect(record!.inputs.agentType).toBe("seal-spawn");
     expect(record!.inputs.canSpawnChildren).toBe(false); // the sandbox type has no canSpawnChildren
@@ -10883,7 +10849,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     // The stored sha256 is exactly the canonical hash of the stored inputs.
     const { computeSealRecord } = await import("./agent-seal");
     expect(record!.sha256).toBe(computeSealRecord(record!.inputs).sha256);
-    expect(await Bun.file(sealPath(repoId, "seal-spawn", process.env.HOME!)).exists()).toBe(true);
+    expect(await Bun.file(sealPath(repoId, "seal-spawn", userHome())).exists()).toBe(true);
   });
 
   test("A4 G3: sealAgentRecord routes through the tmux server on EPERM (sandboxed spawner)", async () => {
@@ -11221,7 +11187,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       paths: { allowRead: ["/replacement"], allowWrite: [], deny: [] },
     };
     const repoId = await getRepoId(tempDir);
-    await writeSealRecordDirect(repoId, id, replacementMeta, process.env.HOME!);
+    await writeSealRecordDirect(repoId, id, replacementMeta, userHome());
 
     await expect(deleteAgentSealChecked(
       tempDir,
@@ -11229,7 +11195,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       tempDir,
       expectedMeta as unknown as Record<string, unknown>,
     )).rejects.toThrow("sealed record changed before deletion");
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).toEqual(
+    expect(await readSealRecord(repoId, id, userHome())).toEqual(
       computeSealRecord(await computeSealInputs(replacementMeta)),
     );
   });
@@ -11245,7 +11211,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(spawned.ok).toBe(true);
 
     const repoId = await getRepoId(tempDir);
-    const before = await readSealRecord(repoId, "seal-refresh", process.env.HOME!);
+    const before = await readSealRecord(repoId, "seal-refresh", userHome());
     expect(before).not.toBeNull();
 
     const agentDir = join(agentsDir, "seal-refresh");
@@ -11275,7 +11241,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       resetSendSpawnRunner();
     }
 
-    const after = await readSealRecord(repoId, "seal-refresh", process.env.HOME!);
+    const after = await readSealRecord(repoId, "seal-refresh", userHome());
     expect(after).not.toBeNull();
     // The re-seal reflects the edited type file, so its hash changed.
     expect(after!.sha256).not.toBe(before!.sha256);
@@ -11300,7 +11266,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(oldMeta));
     await sealAgentRecord(tempDir, agentId, oldMeta as unknown as Record<string, unknown>, agentDir);
     const repoId = await getRepoId(tempDir);
-    const oldSeal = await readSealRecord(repoId, agentId, process.env.HOME!);
+    const oldSeal = await readSealRecord(repoId, agentId, userHome());
     const unlinkError = Object.assign(new Error("injected unlink failure"), { code: "EIO" });
     setSealDeleteForTesting(async () => { throw unlinkError; });
     try {
@@ -11308,7 +11274,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       expect(failed.ok).toBe(false);
       expect(failed.stderr).toContain("could not remove old seal: injected unlink failure");
       expect((await Bun.file(join(agentDir, "meta.json")).json()).sandbox.enabled).toBe(true);
-      expect(await readSealRecord(repoId, agentId, process.env.HOME!)).toEqual(oldSeal);
+      expect(await readSealRecord(repoId, agentId, userHome())).toEqual(oldSeal);
     } finally {
       setSealDeleteForTesting(null);
     }
@@ -11322,7 +11288,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       resetSendSpawnRunner();
     }
     expect((await Bun.file(join(agentDir, "meta.json")).json()).sandbox.enabled).toBe(false);
-    expect(await readSealRecord(repoId, agentId, process.env.HOME!)).toBeNull();
+    expect(await readSealRecord(repoId, agentId, userHome())).toBeNull();
   });
 
   test("enabled-to-disabled metadata failure restores the old seal and retry completes", async () => {
@@ -11339,7 +11305,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(oldMeta));
     await sealAgentRecord(tempDir, id, oldMeta as unknown as Record<string, unknown>, agentDir);
     const repoId = await getRepoId(tempDir);
-    const oldSeal = await readSealRecord(repoId, id, process.env.HOME!);
+    const oldSeal = await readSealRecord(repoId, id, userHome());
     setSandboxRefreshMetaMutateForTesting(async () => false);
     try {
       const failed = await refreshAgentSandbox(makeAgent(id, tempDir, "stopped", oldMeta));
@@ -11348,8 +11314,8 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       setSandboxRefreshMetaMutateForTesting(null);
     }
     expect((await Bun.file(join(agentDir, "meta.json")).json()).sandbox.enabled).toBe(true);
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).toEqual(oldSeal);
-    expect((await verifyMetaAgainstSeal(repoId, id, oldMeta as unknown as Record<string, unknown>, process.env.HOME!)).ok).toBe(true);
+    expect(await readSealRecord(repoId, id, userHome())).toEqual(oldSeal);
+    expect((await verifyMetaAgainstSeal(repoId, id, oldMeta as unknown as Record<string, unknown>, userHome())).ok).toBe(true);
 
     setNukeResumeSpawnRunner(cleanWorktreeRunner());
     setSendSpawnRunner(() => makeSpawnResult("", 0));
@@ -11359,7 +11325,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       resetSendSpawnRunner();
     }
     expect((await Bun.file(join(agentDir, "meta.json")).json()).sandbox.enabled).toBe(false);
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).toBeNull();
+    expect(await readSealRecord(repoId, id, userHome())).toBeNull();
   });
 
   test("disabled-to-enabled metadata failure removes the new seal and retry completes", async () => {
@@ -11383,7 +11349,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       setSandboxRefreshMetaMutateForTesting(null);
     }
     expect((await Bun.file(join(agentDir, "meta.json")).json()).sandbox.enabled).toBe(false);
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).toBeNull();
+    expect(await readSealRecord(repoId, id, userHome())).toBeNull();
 
     setSandboxPortAllocatorForTesting(() => 43301);
     setSandboxPortCheckForTesting(() => {});
@@ -11395,7 +11361,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       resetSendSpawnRunner();
     }
     expect((await Bun.file(join(agentDir, "meta.json")).json()).sandbox.enabled).toBe(true);
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).not.toBeNull();
+    expect(await readSealRecord(repoId, id, userHome())).not.toBeNull();
   });
 
   test("enabled policy metadata failure restores the exact prior seal and retry applies new paths", async () => {
@@ -11416,7 +11382,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(oldMeta));
     await sealAgentRecord(tempDir, id, oldMeta as unknown as Record<string, unknown>, agentDir);
     const repoId = await getRepoId(tempDir);
-    const oldSeal = await readSealRecord(repoId, id, process.env.HOME!);
+    const oldSeal = await readSealRecord(repoId, id, userHome());
     setSandboxRefreshMetaMutateForTesting(async () => false);
     try {
       expect((await refreshAgentSandbox(makeAgent(id, tempDir, "stopped", oldMeta))).ok).toBe(false);
@@ -11424,7 +11390,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       setSandboxRefreshMetaMutateForTesting(null);
     }
     expect((await Bun.file(join(agentDir, "meta.json")).json()).paths.allowRead).toEqual([oldPath]);
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).toEqual(oldSeal);
+    expect(await readSealRecord(repoId, id, userHome())).toEqual(oldSeal);
 
     setSandboxPortAllocatorForTesting(() => 43302);
     setSandboxPortCheckForTesting(() => {});
@@ -11464,7 +11430,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       setSandboxRefreshSealRestoreForTesting(null);
     }
     expect((await Bun.file(join(agentDir, "meta.json")).json()).paths.allowRead).toEqual([tempDir]);
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).toBeNull();
+    expect(await readSealRecord(repoId, id, userHome())).toBeNull();
 
     setSandboxPortAllocatorForTesting(() => 43303);
     setSandboxPortCheckForTesting(() => {});
@@ -11475,7 +11441,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     } finally {
       resetSendSpawnRunner();
     }
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).not.toBeNull();
+    expect(await readSealRecord(repoId, id, userHome())).not.toBeNull();
   });
 
   test("A4 G3: nuke deletes the sealed record and the tagged profile", async () => {
@@ -11488,7 +11454,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(spawned.ok).toBe(true);
 
     const repoId = await getRepoId(tempDir);
-    expect(await readSealRecord(repoId, "seal-nuke", process.env.HOME!)).not.toBeNull();
+    expect(await readSealRecord(repoId, "seal-nuke", userHome())).not.toBeNull();
     const profilePath = sandboxProfilePath(join(agentsDir, "seal-nuke"));
     expect(existsSync(profilePath)).toBe(true);
 
@@ -11496,7 +11462,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       throw Object.assign(new Error("EPERM: operation not permitted"), { code: "EPERM" });
     });
     setSealCapabilityCommandForTesting((_action, target, boundRepoId) =>
-      ["rm", "-f", sealPath(boundRepoId, target, process.env.HOME!)]
+      ["rm", "-f", sealPath(boundRepoId, target, userHome())]
     );
     const nukeCalls: string[][] = [];
     setNukeResumeSpawnRunner((cmd: string[]) => {
@@ -11514,7 +11480,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     try {
       const nuked = await nukeAgent(makeAgent("seal-nuke", tempDir, "running", await Bun.file(join(agentsDir, "seal-nuke", "meta.json")).json()));
       expect(nuked.ok).toBe(true);
-      expect(await readSealRecord(repoId, "seal-nuke", process.env.HOME!)).toBeNull();
+      expect(await readSealRecord(repoId, "seal-nuke", userHome())).toBeNull();
       // Only the seal delete is made to fail as for a sandboxed caller; this
       // process can write the sealed tree, so the profile and its (now empty)
       // namespace go with the agent. (A really sandboxed caller would leave
@@ -11557,7 +11523,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
       const result = await nukeAgent(makeAgent(id, tempDir, "running", meta));
       expect(result.ok).toBe(false);
       expect(result.stderr).toContain("failed to kill");
-      expect(await readSealRecord(repoId, id, process.env.HOME!)).not.toBeNull();
+      expect(await readSealRecord(repoId, id, userHome())).not.toBeNull();
       expect(await Bun.file(join(agentDir, "meta.json")).exists()).toBe(true);
     } finally {
       setSealDeleteForTesting(null);
@@ -11621,7 +11587,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     expect(refreshed.ok).toBe(false);
     expect(refreshed.stderr).toContain("does not match the sealed record (sandbox)");
     const repoId = await getRepoId(tempDir);
-    expect(await readSealRecord(repoId, id, process.env.HOME!)).not.toBeNull();
+    expect(await readSealRecord(repoId, id, userHome())).not.toBeNull();
   });
 
   test("A4 G3: resume refuses a tampered agentType and names the field", async () => {
@@ -11836,7 +11802,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     const repoId = await getRepoId(tempDir);
     // Delete the seal the sandboxed spawn wrote — resume must now REFUSE.
     await removeAgentSeal(tempDir, "seal-missing");
-    expect(await readSealRecord(repoId, "seal-missing", process.env.HOME!)).toBeNull();
+    expect(await readSealRecord(repoId, "seal-missing", userHome())).toBeNull();
 
     const agentDir = join(agentsDir, "seal-missing");
     const meta = await Bun.file(join(agentDir, "meta.json")).json() as AgentMeta;
@@ -13435,7 +13401,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     entries: string[],
     opts?: { spawnable?: boolean; canSpawnChildren?: boolean },
   ) {
-    const path = join(process.env.HOME!, ".itsybitsy", "agent-types", `${name}.md`);
+    const path = join(userHome(), ".itsybitsy", "agent-types", `${name}.md`);
     const spawnableLine = opts?.spawnable === false ? "spawnable: false\n" : "";
     const canSpawnLine = opts?.canSpawnChildren ? "canSpawnChildren: true\n" : "";
     const list = entries.map((entry) => `  - "${entry}"\n`).join("");
@@ -14171,7 +14137,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
   });
 
   test("_non_coordinator.md layer applies to non-coordinator agents", async () => {
-    const nonCoordPath = join(process.env.HOME!, ".itsybitsy", "agent-types", "_non_coordinator.md");
+    const nonCoordPath = join(userHome(), ".itsybitsy", "agent-types", "_non_coordinator.md");
     await Bun.write(nonCoordPath, `---\nname: _non_coordinator\ndescription: Test\nspawnable: false\npermissions:\n  allow: ["Bash(test-tool:*)"]\n  deny: []\n---\n`);
 
     setNewAgentSpawnRunner(mockSpawnRunner());
@@ -14183,7 +14149,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
   });
 
   test("_non_coordinator.md layer does NOT apply to coordinator agents", async () => {
-    const nonCoordPath = join(process.env.HOME!, ".itsybitsy", "agent-types", "_non_coordinator.md");
+    const nonCoordPath = join(userHome(), ".itsybitsy", "agent-types", "_non_coordinator.md");
     await Bun.write(nonCoordPath, `---\nname: _non_coordinator\ndescription: Test\nspawnable: false\npermissions:\n  allow: ["Bash(worker-only-tool:*)"]\n  deny: []\n---\n`);
 
     setNewAgentSpawnRunner(mockSpawnRunner());
@@ -14766,7 +14732,7 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
 
   /** Write a custom agent-type file into the test's temp HOME. */
   async function writeAgentTypeFile(name: string, body: string): Promise<void> {
-    const dir = join(process.env.HOME!, ".itsybitsy", "agent-types");
+    const dir = join(userHome(), ".itsybitsy", "agent-types");
     await mkdir(dir, { recursive: true });
     await Bun.write(join(dir, `${name}.md`), body);
   }
@@ -14791,7 +14757,7 @@ body`,
 
   test("R2: newAgent accepts when type's repos includes the current repo's nickname", async () => {
     // Register this repo with a nickname that is NOT its basename.
-    const fakeHome = process.env.HOME!;
+    const fakeHome = userHome();
     await Bun.write(
       join(fakeHome, ".itsybitsy", "repos.json"),
       JSON.stringify({
@@ -14877,7 +14843,7 @@ body`,
     // Make sure no repo is registered — the test's tempDir isn't added to
     // repos.json, so the unregistered-fallback path (basename(rootRepoPath))
     // is the code under test. Clear any repos.json if one exists.
-    const reposJson = join(process.env.HOME!, ".itsybitsy", "repos.json");
+    const reposJson = join(userHome(), ".itsybitsy", "repos.json");
     if (await Bun.file(reposJson).exists()) {
       await Bun.write(reposJson, JSON.stringify({ repos: [] }));
     }
@@ -15503,7 +15469,7 @@ sandbox:
           sawTmuxCreate = true;
           try {
             const raw = require("fs").readFileSync(
-              join(process.env.HOME!, ".gemini", "antigravity-cli", "settings.json"),
+              join(userHome(), ".gemini", "antigravity-cli", "settings.json"),
               "utf8",
             );
             const tw = JSON.parse(raw).trustedWorkspaces;
@@ -15684,7 +15650,7 @@ sandbox:
       expect(result.ok).toBe(false);
       // The trust file started nonexistent; the only entry the pre-trust added
       // was this worktree's, so after the failed spawn it must be empty again.
-      const settingsPath = join(process.env.HOME!, ".gemini", "antigravity-cli", "settings.json");
+      const settingsPath = join(userHome(), ".gemini", "antigravity-cli", "settings.json");
       expect(await Bun.file(settingsPath).exists()).toBe(true);
       const settings = JSON.parse(await Bun.file(settingsPath).text());
       expect(settings.trustedWorkspaces).toEqual([]);
@@ -15699,7 +15665,7 @@ sandbox:
         model: "claude:opus",
       });
       expect(result.ok).toBe(false);
-      const settingsPath = join(process.env.HOME!, ".gemini", "antigravity-cli", "settings.json");
+      const settingsPath = join(userHome(), ".gemini", "antigravity-cli", "settings.json");
       expect(await Bun.file(settingsPath).exists()).toBe(false);
     });
   });
@@ -16046,7 +16012,6 @@ describe("validateAgentName (shared)", () => {
 describe("renameAgent (native, nickname)", () => {
   let tempDir: string;
   let secondRepo: string;
-  let originalHome: string | undefined;
   let fakeHome: string;
 
   // Register the agent's repo (and optionally a second repo) so renameAgent's
@@ -16068,15 +16033,13 @@ describe("renameAgent (native, nickname)", () => {
   beforeEach(async () => {
     tempDir = await mkdtemp(join(tmpdir(), "rename-test-"));
     secondRepo = await mkdtemp(join(tmpdir(), "rename-test2-"));
-    originalHome = process.env.HOME;
     fakeHome = await mkdtemp(join(tmpdir(), "rename-home-"));
-    process.env.HOME = fakeHome;
+    setUserHome(fakeHome);
     resetReadAgentMetaCache();
   });
 
   afterEach(async () => {
-    if (originalHome === undefined) delete process.env.HOME;
-    else process.env.HOME = originalHome;
+    resetUserHome();
     await rm(tempDir, { recursive: true, force: true });
     await rm(secondRepo, { recursive: true, force: true });
     await rm(fakeHome, { recursive: true, force: true });
@@ -17614,7 +17577,6 @@ describe("spawned_by Case 2 coordinator auto-detect", () => {
   let tempDir: string;
   let agentsDir: string;
   let fakeHome: string;
-  let originalHome: string | undefined;
   let originalClaudeSessionId: string | undefined;
   let spawnCalls: string[][];
 
@@ -17658,8 +17620,7 @@ describe("spawned_by Case 2 coordinator auto-detect", () => {
     setNewAgentNoWorktreeCallerResolver(async () => null);
 
     // Save and override HOME so listRepos reads our fake repos.json
-    originalHome = process.env.HOME;
-    process.env.HOME = fakeHome;
+    setUserHome(fakeHome);
 
     // Save original CLAUDE_SESSION_ID
     originalClaudeSessionId = process.env.CLAUDE_SESSION_ID;
@@ -17705,7 +17666,7 @@ describe("spawned_by Case 2 coordinator auto-detect", () => {
     resetNewAgentSummaryGenerator();
     lifecycleSpawnCtx.reset();
     resetUserConfigPath();
-    process.env.HOME = originalHome;
+    resetUserHome();
     if (originalClaudeSessionId !== undefined) {
       process.env.CLAUDE_SESSION_ID = originalClaudeSessionId;
     } else {

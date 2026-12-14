@@ -41,7 +41,7 @@ test("a submitted turn sends typing at once, refreshes on the interval, then sto
     },
   };
   writeSystemTurnState("waiting", home);
-  startCoordinatorTyping(client, CHAT, shutdown.signal, undefined, refreshMs);
+  startCoordinatorTyping(client, CHAT, shutdown.signal, undefined, refreshMs, 20);
   expect(actions).toHaveLength(0);
 
   writeSystemTurnState("running", home);
@@ -67,7 +67,7 @@ test("clearing a turn aborts the active request, and revoked chat access blocks 
     },
   };
   writeSystemTurnState("running", home);
-  startCoordinatorTyping(client, CHAT, shutdown.signal);
+  startCoordinatorTyping(client, CHAT, shutdown.signal, undefined, undefined, 20);
   await waitFor(() => actions.length === 1, { message: "running turn discovered at startup" });
 
   clearSystemTurnState(home);
@@ -75,7 +75,7 @@ test("clearing a turn aborts the active request, and revoked chat access blocks 
 
   await removeChat(CHAT);
   writeSystemTurnState("running", home);
-  await Bun.sleep(450);
+  await Bun.sleep(100);
   expect(actions).toHaveLength(1);
 });
 
@@ -86,12 +86,12 @@ test("a Telegram flood-control deadline still applies to the next turn", async (
     return Response.json({ ok: false, parameters: { retry_after: 30 } }, { status: 429 });
   });
   writeSystemTurnState("running", home);
-  startCoordinatorTyping(new TelegramClient({ token: "test-token" }), CHAT, shutdown.signal);
+  startCoordinatorTyping(new TelegramClient({ token: "test-token" }), CHAT, shutdown.signal, undefined, undefined, 20);
   await waitFor(() => signals.length === 1, { message: "first typing request" });
 
   writeSystemTurnState("waiting", home);
   await waitFor(() => signals[0]!.aborted, { message: "first turn ended" });
   writeSystemTurnState("running", home);
-  await Bun.sleep(450);
+  await Bun.sleep(100);
   expect(signals).toHaveLength(1);
 });

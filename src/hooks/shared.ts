@@ -74,7 +74,7 @@ export function formatDenialLog(toolName: string, input: Record<string, unknown>
  * Resolves home through the shared {@link userHome} seam (test override →
  * `HOME` → `homedir()`), matching `coordinator.ts`'s `itsybitsyHome()`. It does
  * NOT honor the test-only `setCoordinatorHome` override, but tests can redirect
- * it via `setUserHome` (or the `HOME` env var, which the seam still reads).
+ * it via `setUserHome`.
  */
 export function systemCoordinatorHome(): string {
   return join(userHome(), ".itsybitsy");

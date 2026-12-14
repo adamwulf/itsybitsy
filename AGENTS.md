@@ -34,6 +34,8 @@ test("hello world", () => {
 });
 ```
 
+The test preload points `userHome()` at a temporary directory, so no test reads or writes your real `~/.itsybitsy`. To give a test its own home, use `setUserHome` / `resetUserHome` (`src/home.ts`); don't assign `process.env.HOME`. A subprocess doesn't see either: pass it `HOME` and `IB_WATCH_LOG_PATH` in its `env`.
+
 To run the CLI from a test, use `runIsolatedCli` or `createCliFixture` from `src/test-cli-runner.ts`, never a direct `Bun.spawn` of an entry point. A direct launch from a sandboxed agent's worktree identifies that real agent and queues the command for its real watchdog; a temporary HOME does not stop it. Name the handlers a test expects (`actions: { newAgent: "record" }`) and assert what they received, not a downstream failure. `runInertEntryPoint` runs a real entry point, for commands that cannot mutate anything.
 
 ## Frontend

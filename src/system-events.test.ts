@@ -10,6 +10,7 @@ import {
   summarizeAssertions,
   summarizePowerSource,
   type SystemEventHelper,
+  STDERR_DRAIN_MS,
 } from "./system-events";
 import { isSandboxedProcess } from "./sandbox-detect";
 
@@ -153,7 +154,7 @@ function fakeHelper() {
   };
 }
 
-function setup(opts: { pmsetLog?: string; startAt?: number; failing?: Set<string> } = {}) {
+function setup(opts: { pmsetLog?: string; startAt?: number; failing?: Set<string>; stderrDrainMs?: number } = {}) {
   const lines: string[] = [];
   const runs: string[] = [];
   let clock = opts.startAt ?? Date.parse("2026-11-22T22:00:00Z");
@@ -172,6 +173,7 @@ function setup(opts: { pmsetLog?: string; startAt?: number; failing?: Set<string
     },
     now: () => clock,
     platform: "darwin",
+    stderrDrainMs: opts.stderrDrainMs,
   });
   const settle = async () => {
     await Bun.sleep(5);
@@ -335,10 +337,11 @@ describe("SystemEventMonitor", () => {
   });
 
   test("the exit line does not wait forever for a stderr that never closes", async () => {
-    const t = setup();
+    expect(STDERR_DRAIN_MS).toBe(500);
+    const t = setup({ stderrDrainMs: 50 });
     t.monitor.start();
     t.fake.exitOnly(1);
-    await Bun.sleep(700);
+    await Bun.sleep(150);
     expect(t.lines).toEqual(["system: listener stopped (exit 1)"]);
   });
 

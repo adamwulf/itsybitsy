@@ -546,6 +546,7 @@ describe("TelegramConnectionMonitor with a real TelegramOutbox", () => {
       chatId: "1",
       log: () => {},
       stallBackoff: { initialMs: 60_000, maxMs: 60_000 },
+      safetyRescanMs: 25,
     });
     const d = makeFakeDispatcher();
     const views: TelegramConnectionView[] = [];

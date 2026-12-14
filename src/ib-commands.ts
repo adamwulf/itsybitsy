@@ -6975,9 +6975,9 @@ export async function sealAgentRecord(
     // The override lets a test simulate the EPERM a real SANDBOXED spawner hits
     // when it tries to write the denied seal dir directly, exercising the tmux
     // fallback below.
-    // Seal home resolves via `process.env.HOME ?? homedir()` (the seal helpers'
-    // default) — the same `~/.itsybitsy` convention getCoordinatorHome uses, so
-    // the seal dir honors a HOME override the way the agents dir does.
+    // Seal home resolves via `userHome()` (the seal helpers' default) — the same
+    // `~/.itsybitsy` convention getCoordinatorHome uses, so the seal dir moves
+    // with the home the way the agents dir does.
     await (sealDirectWriteOverride ?? writeSealRecordDirect)(repoId, agentId, meta);
     return;
   } catch (err) {

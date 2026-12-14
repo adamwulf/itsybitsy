@@ -1,8 +1,14 @@
 /**
  * Global `bun test` preload (wired in via bunfig.toml `[test].preload`).
  *
- * Two safety jobs, both for the WHOLE test run and both impossible to forget in
+ * Three safety jobs, all for the WHOLE test run and all impossible to forget in
  * an individual test:
+ *
+ *  0. Replace the home userHome() resolves with a throwaway directory, so a
+ *     test that never calls setUserHome() still reads and writes nothing under
+ *     the developer's real ~/.itsybitsy, ~/.claude or ~/.codex. It holds a
+ *     machine name, like an installation `ib watch` has initialized. HOME is
+ *     left alone: a subprocess a test starts needs its own home in its env.
  *
  *  1. Redirect the ib-watch diagnostic log away from the developer's real
  *     ~/.itsybitsy/watch.log. logToWatchLog is reached transitively by many code
@@ -20,18 +26,20 @@
  *  2. Neuter the two spawn contexts that drive the developer's fixed-name
  *     `ib-coordinator` tmux session — see the tmux safety backstop below.
  */
-import { mkdtempSync } from "fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { setDefaultUserHome } from "./src/home";
 import type { SpawnFn, SpawnResult } from "./src/types";
 
 // The watch-log redirect MUST run before any module that reads IB_WATCH_LOG_PATH
 // at import time, so it stays first and the coordinator / tmux-poller imports
 // below are deferred to dynamic import()s after it.
-if (!process.env.IB_WATCH_LOG_PATH) {
-  const fakeHome = mkdtempSync(join(tmpdir(), "ib-test-home-"));
-  process.env.IB_WATCH_LOG_PATH = join(fakeHome, ".itsybitsy", "watch.log");
-}
+const testHome = mkdtempSync(join(tmpdir(), "ib-test-home-"));
+mkdirSync(join(testHome, ".itsybitsy"));
+writeFileSync(join(testHome, ".itsybitsy", "machine-name"), "testbox");
+setDefaultUserHome(testHome);
+process.env.IB_WATCH_LOG_PATH ||= join(testHome, ".itsybitsy", "watch.log");
 
 // ---------------------------------------------------------------------------
 // tmux safety backstop

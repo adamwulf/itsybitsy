@@ -201,7 +201,7 @@ test("a live watcher stuck before wire I/O does not renew the client deadline", 
     const run = createPeerOutboxPoll(() => now)(async () => { entered.resolve(); return finish.promise; }, () => {});
     await entered.promise;
     await Bun.sleep(100); // the client observes the real worker claim
-    for (let i = 0; i < 3; i++) { now += 21_000; await Bun.sleep(300); }
+    for (let i = 0; i < 3; i++) { now += 21_000; await Bun.sleep(100); }
     expect((await result).stderr).toContain("timed out");
     finish.resolve(h.id);
     await run;

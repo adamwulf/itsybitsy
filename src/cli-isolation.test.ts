@@ -461,8 +461,8 @@ describe("CLI routing cannot reach a live agent", () => {
   test("a run that outlives its deadline is killed and reported", async () => {
     await writeHeartbeat(caller); // looks alive, but nobody serves the queue
     await expect(
-      cli.run(["retire", "agent-peer"], { cwd: caller.sessionCwd, sandboxed: true, timeoutMs: 1_500 }),
-    ).rejects.toThrow("did not finish within 1500ms");
+      cli.run(["retire", "agent-peer"], { cwd: caller.sessionCwd, sandboxed: true, timeoutMs: 500 }),
+    ).rejects.toThrow("did not finish within 500ms");
     expect(await snapshot(live.root)).toEqual(liveBefore);
   });
 

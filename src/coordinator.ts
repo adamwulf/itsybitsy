@@ -1091,6 +1091,9 @@ function systemCoordinatorTmuxClient(session: string): string[] {
   return launch ? [launch.executable, "-S", launch.socket] : ["tmux"];
 }
 
+export const BOUND_TMUX_TIMEOUT_MS = 2000;
+export const boundTmuxTimeoutCtx = new InjectionContext<number>(BOUND_TMUX_TIMEOUT_MS);
+
 function runBoundCoordinatorTmux(binding: CoordinatorTmux, args: string[], stdin?: string) {
   const runner = stdin === undefined ? coordinatorSpawnCtx.runner : (cmd: string[]) => {
     const proc = coordinatorSpawnCtx.runner(cmd, { stdout: "pipe", stderr: "pipe", stdin: "pipe" });
@@ -1101,7 +1104,7 @@ function runBoundCoordinatorTmux(binding: CoordinatorTmux, args: string[], stdin
     })().catch(() => proc.kill?.("SIGKILL"));
     return proc;
   };
-  return runCoordinatorCommand([binding.executable, "-S", binding.socket, "-u", ...args], 2000, runner);
+  return runCoordinatorCommand([binding.executable, "-S", binding.socket, "-u", ...args], boundTmuxTimeoutCtx.fn, runner);
 }
 
 /** A peer can enqueue while the bound pane is starting or busy. */

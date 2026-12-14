@@ -134,7 +134,7 @@ test.skipIf(!Bun.which("tmux"))("the caller observes setup success and failure o
 test.skipIf(!Bun.which("tmux"))("closing the setup pane stops an active hook", async () => {
   const runner = privateTmux();
   try {
-    const hook = await writeHook(home, "touch started\nsleep 1\ntouch finished");
+    const hook = await writeHook(home, "touch started\nsleep 0.5\ntouch finished");
     const setup = worktreeHookPreamble([hook], repo, worktree, null, "attempt");
     const script = join(root, "start.sh");
     // The sandbox collector ignores HUP before setup starts.
@@ -146,7 +146,7 @@ test.skipIf(!Bun.which("tmux"))("closing the setup pane stops an active hook", a
     for (let i = 0; i < 100 && !existsSync(started); i++) await Bun.sleep(10);
     expect(existsSync(started)).toBe(true);
     await runner.run(["tmux", "kill-pane", "-t", result.stdout.trim()]);
-    await Bun.sleep(1100);
+    await Bun.sleep(600); // past the hook's own sleep
     expect(await Bun.file(join(worktree, "finished")).exists()).toBe(false);
   } finally {
     await runner.run(["tmux", "kill-server"]);

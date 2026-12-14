@@ -195,7 +195,7 @@ describe("reaction context: outbound send → id echo → reaction carries the t
 
     // Exactly the boot.ts step-3 wiring: one client, one chat id, two objects.
     client = new TelegramClient({ token: "TEST_TOKEN" });
-    outbox = new TelegramOutbox({ client, chatId: CHAT_ID, log: () => { /* silence */ } });
+    outbox = new TelegramOutbox({ client, chatId: CHAT_ID, log: () => { /* silence */ }, safetyRescanMs: 25 });
     dispatcher = new TelegramDispatcher({
       client,
       allowedChatIds: [CHAT_ID],

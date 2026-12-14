@@ -2,6 +2,7 @@ import { test, expect, describe, beforeEach, afterEach, spyOn } from "bun:test";
 import { join } from "path";
 import { mkdir, mkdtemp, readFile, rm } from "fs/promises";
 import { tmpdir } from "os";
+import { userHome } from "./home";
 import {
   encodeClaudeProjectPath,
   transcriptPath,
@@ -101,7 +102,7 @@ describe("transcriptPath", () => {
     // agentWorktreePath joins with ".itsybitsy" (see agents.ts line 51)
     const worktree = "/tmp/test-repo/.itsybitsy/agents/agent-abc123/repo";
     const encoded = encodeClaudeProjectPath(worktree);
-    const home = process.env.HOME!;
+    const home = userHome();
     expect(path).toBe(join(home, ".claude", "projects", encoded, "sess-001.jsonl"));
   });
 
@@ -109,7 +110,7 @@ describe("transcriptPath", () => {
     const agent = makeAgent({ meta: { ...makeAgent().meta, worktree: false } });
     const path = transcriptPath(agent);
     // non-worktree uses repoPath directly: /tmp/test-repo
-    const home = process.env.HOME!;
+    const home = userHome();
     expect(path).toBe(join(home, ".claude/projects/-tmp-test-repo/sess-001.jsonl"));
   });
 });

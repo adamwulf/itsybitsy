@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, readdir, readFile, open, rm, stat, utimes, writeFile } 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isPidAliveCtx, processStartEpochSecondsCtx, resetProcessStartEpochSecondsCache } from "../agents";
-import { coordinatorSpawnCtx } from "../coordinator";
+import { boundTmuxTimeoutCtx, coordinatorSpawnCtx } from "../coordinator";
 import { resetUserHome, setUserHome } from "../home";
 import { IB_VERSION } from "../ib-version";
 import { agentsDir, peerDir, peerEndpointLockFile, peersFile } from "../runtime-names";
@@ -208,6 +208,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  boundTmuxTimeoutCtx.reset();
   isPidAliveCtx.reset();
   processStartEpochSecondsCtx.reset();
   resetProcessStartEpochSecondsCache();
@@ -2716,6 +2717,8 @@ test("the peer coordinator view uses the bound socket and distinguishes capture 
     const exited = Promise.withResolvers<number>();
     const kill = mock(() => exited.resolve(137));
     coordinatorSpawnCtx.set(() => ({ stdout: null, stderr: null, exited: exited.promise, kill }));
+    expect(boundTmuxTimeoutCtx.fn).toBe(2000);
+    boundTmuxTimeoutCtx.set(100);
     await expect(deps.captureCoordinator!(200)).rejects.toThrow(/^Coordinator capture failed$/);
     expect(kill).toHaveBeenCalledWith("SIGKILL");
     expect(logs).toEqual(["[coordinator] Peer pane capture failed: Coordinator capture timed out"]);

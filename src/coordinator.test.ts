@@ -1074,8 +1074,23 @@ describe("ensureSystemCoordinator", () => {
     expect(upsCommands).toContain("ib hook-mark-running @system");
     expect(upsCommands).not.toContain("ib tgtyping");
     expect(settings.hooks.PostToolUse).toBeUndefined();
-    expect(settings.hooks.Interrupt).toEqual(settings.hooks.Stop);
+    expect(settings.hooks).not.toHaveProperty("Interrupt");
     expect(settings.hooks.StopFailure).toEqual(settings.hooks.Stop);
+  });
+
+  test("removes a stale Interrupt hook when regenerating settings.local.json", async () => {
+    coordinatorSpawnCtx.set(createCommandRouter({
+      "has-session": { exitCode: 1 },
+    }));
+    const settingsPath = join(tmpDir, ".claude", "settings.local.json");
+    await Bun.write(settingsPath, JSON.stringify({
+      hooks: { Interrupt: [{ matcher: "*", hooks: [{ type: "command", command: "ib hook-status @system" }] }] },
+    }));
+
+    await ensureSystemCoordinator();
+
+    const settings = await Bun.file(settingsPath).json();
+    expect(settings.hooks).not.toHaveProperty("Interrupt");
   });
 
   test("does NOT write coordinator-prompt.txt during creation", async () => {

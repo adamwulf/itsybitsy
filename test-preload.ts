@@ -25,21 +25,23 @@
  *
  *  2. Neuter the two spawn contexts that drive the developer's fixed-name
  *     `ib-coordinator` tmux session — see the tmux safety backstop below.
+ *
+ * Jobs 0 and 1 live in test-preload-home.ts, which MUST stay the first import:
+ * it has to run before any module that reads IB_WATCH_LOG_PATH or userHome()
+ * at import time. Every other import here is static too, never a top-level
+ * `await import()`. Under `bun test --isolate` and `--parallel` (Bun 1.3.14),
+ * the preload runs again for each test file, and the file starts without
+ * waiting for the preload's top-level await. Code after the first `await`
+ * never ran, so every spawn context kept the live `Bun.spawn`.
  */
-import { mkdirSync, mkdtempSync, writeFileSync } from "fs";
-import { tmpdir } from "os";
-import { join } from "path";
-import { setDefaultUserHome } from "./src/home";
+import "./test-preload-home";
+import { coordinatorSpawnCtx } from "./src/coordinator";
+import { spawnCtx as tmuxPollerSpawnCtx } from "./src/tmux-poller";
+import { gitStatusSpawnCtx } from "./src/git-status";
+import { codexLiveSpawnCtx } from "./src/codex-live-usage";
+import { cloneRepoSpawnCtx } from "./src/clone-repo";
+import { orphanScanSpawnCtx } from "./src/agent-lifecycle";
 import type { SpawnFn, SpawnResult } from "./src/types";
-
-// The watch-log redirect MUST run before any module that reads IB_WATCH_LOG_PATH
-// at import time, so it stays first and the coordinator / tmux-poller imports
-// below are deferred to dynamic import()s after it.
-const testHome = mkdtempSync(join(tmpdir(), "ib-test-home-"));
-mkdirSync(join(testHome, ".itsybitsy"));
-writeFileSync(join(testHome, ".itsybitsy", "machine-name"), "testbox");
-setDefaultUserHome(testHome);
-process.env.IB_WATCH_LOG_PATH ||= join(testHome, ".itsybitsy", "watch.log");
 
 // ---------------------------------------------------------------------------
 // tmux safety backstop
@@ -102,11 +104,8 @@ export const safeTestSpawnRunner: SpawnFn = (): SpawnResult => ({
   kill: () => {},
 });
 
-// Deferred to dynamic import so the IB_WATCH_LOG_PATH redirect above runs first.
 // Importing these modules only constructs the SpawnContext singletons (no spawn
 // happens at module load), then we replace their reset baseline with the stub.
-const { coordinatorSpawnCtx } = await import("./src/coordinator");
-const { spawnCtx: tmuxPollerSpawnCtx } = await import("./src/tmux-poller");
 coordinatorSpawnCtx.setDefault(safeTestSpawnRunner);
 tmuxPollerSpawnCtx.setDefault(safeTestSpawnRunner);
 
@@ -119,7 +118,6 @@ tmuxPollerSpawnCtx.setDefault(safeTestSpawnRunner);
 // backstop: the reset baseline becomes the stub (stdout "" / exit 0 → "clean").
 // The same refresh also runs `git rev-parse` (HEAD hash) and `git rev-list`
 // (commit count) through this context; on the stub both read as null.
-const { gitStatusSpawnCtx } = await import("./src/git-status");
 gitStatusSpawnCtx.setDefault(safeTestSpawnRunner);
 
 // The dashboard probes live Codex usage (`codex app-server`, src/codex-live-usage.ts)
@@ -127,13 +125,11 @@ gitStatusSpawnCtx.setDefault(safeTestSpawnRunner);
 // usageFetchCtx leaves the real probe as the fetcher, so late async work could
 // start a real codex process that talks to OpenAI. Same backstop: the stub has
 // no stdin pipe, so the probe fails at once without spawning anything.
-const { codexLiveSpawnCtx } = await import("./src/codex-live-usage");
 codexLiveSpawnCtx.setDefault(safeTestSpawnRunner);
 
 // Every dashboard setRepos reads each repo's `remote.origin.url` for the peer
 // snapshot (src/clone-repo.ts), and dashboard tests call it with fake paths.
 // Same backstop: on the stub every origin reads as unset, and no git runs.
-const { cloneRepoSpawnCtx } = await import("./src/clone-repo");
 cloneRepoSpawnCtx.setDefault(safeTestSpawnRunner);
 
 // The orphan scan (scanAndKillOrphans, src/agent-lifecycle.ts) lists every
@@ -142,5 +138,4 @@ cloneRepoSpawnCtx.setDefault(safeTestSpawnRunner);
 // from teardown, so a test that ran one with a real spawner would kill real
 // processes on the developer's machine. Same backstop: on the stub `ps` lists
 // nothing, so the scan finds no candidate and signals nothing.
-const { orphanScanSpawnCtx } = await import("./src/agent-lifecycle");
 orphanScanSpawnCtx.setDefault(safeTestSpawnRunner);

@@ -342,7 +342,7 @@ Press `?` in the dashboard for this list.
 | Repos | `add`, `clone <git-url> [subfolder]`, `remove`, `list`, `list-repos` (`repos`), `push`, `pull`, `notes show/set/clear` |
 | Spawning | `new-agent` (`new`), `list-types`, `show-type`, `init-types`, `list-models` |
 | Monitoring | `watch`, `agents` (`tree`), `look`, `status`, `diff`, `info`, `state`, `questions` |
-| Usage | `usage scan` |
+| Usage | `usage scan`, `usage sync`, `usage web` |
 | Messaging | `send`, `ask`, `acknowledge`, `log` |
 | Lifecycle | `merge-check`, `merge`, `retire`, `rehire`, `resume`, `respawn` (`restart`), `nuke`, `nickname` |
 | Teams | `team create/add/remove/list/delete`, `roster` |
@@ -367,6 +367,8 @@ JSON report schema 2 includes the recorded agent type and the operational role o
 Agent coverage describes the agents created in the reporting window. Session matches, metering availability, and attribution use all indexed dates. When repository metadata coverage is incomplete, a working directory can establish the repo while the owner remains unresolved. Token totals use recorded event times, so they can include work by agents created earlier. Usage with an unknown date or interval appears in a separate unbucketed total even when `--since` is set. The summary shows cache reads and writes alongside input and output. Claude input includes both cache reads and cache writes. Codex input includes cached input, and output includes reasoning. Codex rollouts can be plain `.jsonl` or Zstandard-compressed `.jsonl.zst`. LM Studio desktop files appear in the inventory, with token usage from LM Studio and Fugu Codex sessions included through their rollouts.
 
 The JSON report's `claudeCostEstimates` section includes the latest recorded estimate per session, with per-model costs and cache-write durations when available. Each estimate covers the session's lifetime, including spend Claude restored from earlier history. `--repo` scopes the estimates and `--since` applies to token totals. Use provider invoices for billed spend.
+
+Run `ib usage web` and open the full URL it prints in your browser. The read-only dashboard uses the latest committed local scan and cached snapshots from paired peers, including peers that are offline. It works with `ib watch` closed.
 
 `ib pull <repo>` fast-forwards main from each remote, or rebases it with `--rebase-merges` when it has diverged. It never forces, never rebases away commits another remote's main already has, and does nothing with uncommitted changes. A conflicted rebase is aborted; add `--interactive` to leave it in progress, with the conflicted files and next steps printed.
 

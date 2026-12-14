@@ -1,4 +1,5 @@
-import { DEFAULT_USAGE_TIMEZONE, dimensions, type Bucket, type Dimension, type WebUsageResult } from "../web-contract";
+import { DEFAULT_USAGE_TIMEZONE, dimensions, periodOrdinal, periodStart, type Bucket, type Dimension, type Interval,
+  type WebUsageResult } from "../web-contract";
 
 const labels: Record<Dimension, string> = {
   harness: "Harness", model: "Observed model", agentType: "Agent type", role: "Role",
@@ -10,6 +11,14 @@ const timezone = form.elements.namedItem("timezone") as HTMLInputElement;
 timezone.defaultValue = DEFAULT_USAGE_TIMEZONE;
 const chart = get<HTMLCanvasElement>("chart");
 const selects = new Map<Dimension, HTMLSelectElement>();
+const intervalGroup = get("interval");
+const intervalInputs = Array.from(intervalGroup.querySelectorAll<HTMLInputElement>("input[name=interval]"));
+const periodNames: Record<Interval, { adjective: string; column: string }> = {
+  day: { adjective: "Daily", column: "Day" },
+  week: { adjective: "Weekly", column: "Week of" },
+  month: { adjective: "Monthly", column: "Month" },
+};
+const periodLabel = (start: string, interval: Interval) => interval === "month" ? start.slice(0, 7) : start;
 const group = form.elements.namedItem("group") as HTMLSelectElement;
 const previous = get<HTMLButtonElement>("previous");
 const next = get<HTMLButtonElement>("next");
@@ -66,7 +75,7 @@ function emptyRow(message: string, span: number) {
   return row;
 }
 
-function drawDaily(daily: WebUsageResult["daily"], start: string | null, end: string | null) {
+function drawPeriods({ periods, interval }: WebUsageResult, start: string | null, end: string | null) {
   const context = chart.getContext("2d");
   if (!context) return;
   const { clientWidth: width, clientHeight: height } = chart;
@@ -80,12 +89,12 @@ function drawDaily(daily: WebUsageResult["daily"], start: string | null, end: st
   const bottom = height - 26;
   const left = 46;
   const right = width - 10;
-  const epochDay = (day: string) => Date.parse(`${day}T00:00:00Z`) / 86_400_000;
-  const firstDate = start || daily[0]!.day;
-  const lastDate = end || daily.at(-1)!.day;
-  const firstDay = epochDay(firstDate);
-  const dayWidth = (right - left) / (epochDay(lastDate) - firstDay + 1);
-  const peak = daily.reduce((max, { tokens }) => Math.max(max, (tokens.input ?? 0) + (tokens.output ?? 0)), 1);
+  // Date filters can start or end inside a week or month. Its bar still spans one slot.
+  const firstDate = periodStart(start || periods[0]!.start, interval);
+  const lastDate = periodStart(end || periods.at(-1)!.start, interval);
+  const firstSlot = periodOrdinal(firstDate, interval);
+  const slotWidth = (right - left) / (periodOrdinal(lastDate, interval) - firstSlot + 1);
+  const peak = periods.reduce((max, { tokens }) => Math.max(max, (tokens.input ?? 0) + (tokens.output ?? 0)), 1);
   const y = (value: number) => bottom - value / peak * (bottom - top);
 
   context.textAlign = "right";
@@ -99,9 +108,9 @@ function drawDaily(daily: WebUsageResult["daily"], start: string | null, end: st
     context.lineTo(right, height);
     context.stroke();
   }
-  const barWidth = Math.max(1, Math.min(28, dayWidth * .78));
-  for (const { day, tokens } of daily) {
-    const x = left + (epochDay(day) - firstDay + .5) * dayWidth - barWidth / 2;
+  const barWidth = Math.max(1, Math.min(28, slotWidth * .78));
+  for (const { start: period, tokens } of periods) {
+    const x = left + (periodOrdinal(period, interval) - firstSlot + .5) * slotWidth - barWidth / 2;
     const input = tokens.input ?? 0;
     const output = tokens.output ?? 0;
     context.fillStyle = "#176b63";
@@ -115,18 +124,18 @@ function drawDaily(daily: WebUsageResult["daily"], start: string | null, end: st
   context.fillStyle = "#49616d";
   if (lastDate === firstDate) {
     context.textAlign = "center";
-    context.fillText(firstDate, (left + right) / 2, height - 6);
+    context.fillText(periodLabel(firstDate, interval), (left + right) / 2, height - 6);
   } else {
     context.textAlign = "left";
-    context.fillText(firstDate, left, height - 6);
+    context.fillText(periodLabel(firstDate, interval), left, height - 6);
     context.textAlign = "right";
-    context.fillText(lastDate, right, height - 6);
+    context.fillText(periodLabel(lastDate, interval), right, height - 6);
   }
 }
 
 let shown: { data: WebUsageResult; params: URLSearchParams } | undefined;
 function draw() {
-  if (shown && !chart.hidden) drawDaily(shown.data.daily, shown.params.get("start"), shown.params.get("end"));
+  if (shown && !chart.hidden) drawPeriods(shown.data, shown.params.get("start"), shown.params.get("end"));
 }
 new ResizeObserver(draw).observe(chart);
 
@@ -151,13 +160,28 @@ function render(data: WebUsageResult, params: URLSearchParams) {
   get("included").textContent = `Cache and reasoning breakdowns · Dated: ${included(dated)} · Unknown date: ${included(undated)}. ` +
     "Primary totals include these counters where the harness reported them together. — means missing. * marks a partial total.";
   get("timezone-label").textContent = data.timezone;
-  chart.hidden = !data.daily.some(({ tokens }) => tokens.input !== null || tokens.output !== null);
-  get("daily-data").hidden = !data.daily.length;
+  const { interval } = data;
+  const { adjective, column } = periodNames[interval];
+  for (const input of intervalInputs) input.checked = input.value === interval;
+  get("period-heading").textContent = `${adjective} tokens`;
+  chart.setAttribute("aria-label", `${adjective} input and output token chart`);
+  get("period-summary").textContent = `${adjective} values`;
+  get("period-region").setAttribute("aria-label", `${adjective} values`);
+  get("period-label").textContent = column;
+  chart.hidden = !data.periods.some(({ tokens }) => tokens.input !== null || tokens.output !== null);
+  get("period-data").hidden = !data.periods.length;
+  const partial = interval !== "day" && (params.get("start") || params.get("end"))
+    ? " The first and last periods count only days inside the date filters." : "";
   get("chart-note").textContent = chart.hidden
     ? dated.events ? "No dated input or output counters for these events." : "No dated events match."
-    : "Use daily values for exact counts.";
-  get("daily").replaceChildren(...data.daily.map(({ day, tokens, missingInput, missingOutput }) =>
-    cellRow([day, primary(tokens.input, missingInput), primary(tokens.output, missingOutput)], 1)));
+    : `Use ${adjective.toLowerCase()} values for exact counts.${interval === "week" ? " Weeks start on Monday." : ""}${partial}`;
+  get("periods").replaceChildren(...data.periods.map(({ start, tokens, missingInput, missingOutput }) =>
+    cellRow([periodLabel(start, interval), primary(tokens.input, missingInput), primary(tokens.output, missingOutput)], 1)));
+  const absent = data.sources.filter(source => !source.freshness);
+  const notice = get("missing-sources");
+  notice.hidden = !absent.length;
+  notice.textContent = absent.length ? `Not included: ${absent.map(source => `${source.name} (${source.status === "no-scan"
+    ? "no committed scan; run ib usage scan" : "no cached snapshot; run ib usage sync on that install, then here"})`).join("; ")}.` : "";
   const dimension = (params.get("group") || "model") as Dimension;
   get("breakdown-label").textContent = labels[dimension];
   get("breakdown").replaceChildren(...(data.breakdown.length ? data.breakdown.map(row => cellRow([
@@ -197,7 +221,7 @@ function render(data: WebUsageResult, params: URLSearchParams) {
     } else {
       freshness.textContent = source.status === "no-scan"
         ? "No committed scan. Run ib usage scan to collect history."
-        : "No readable cached snapshot.";
+        : "No cached snapshot. Run ib usage sync on that install to publish one, then run it here to fetch it.";
     }
     panel.append(name, freshness);
     if (source.coverage.length) {
@@ -263,6 +287,12 @@ function movePage(delta: number) {
 form.addEventListener("submit", event => { event.preventDefault(); apply(); });
 // The reset event fires before the browser restores the form defaults.
 form.addEventListener("reset", () => setTimeout(apply, 0));
+// Switching the interval keeps the applied filters, like paging does.
+intervalGroup.addEventListener("change", () => {
+  const params = new URLSearchParams(shown?.params);
+  params.set("interval", intervalInputs.find(input => input.checked)?.value ?? "day");
+  void load(params);
+});
 previous.addEventListener("click", () => movePage(-1));
 next.addEventListener("click", () => movePage(1));
 apply();

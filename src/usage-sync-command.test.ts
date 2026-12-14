@@ -76,7 +76,7 @@ test("the isolated CLI publishes only verified usage from the last committed sca
 
     // An already-committed Phase 1 index has no separate registry names.
     {
-      using index = new Database(report.indexPath, { create: false });
+      using index = new Database(report.indexPath, { readwrite: true });
       index.exec("DROP TABLE repo_registry_names; PRAGMA user_version = 2");
     }
     expect((await fixture.run(["usage", "sync"])).exitCode).toBe(0);

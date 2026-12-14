@@ -3,6 +3,29 @@ import type { Tokens, UsageFreshness } from "./types";
 export const DEFAULT_USAGE_TIMEZONE = "America/Chicago";
 export const dimensions = ["harness", "model", "agentType", "role", "repo", "machine", "provider", "owner"] as const;
 export type Dimension = typeof dimensions[number];
+export const intervals = ["day", "week", "month"] as const;
+export type Interval = typeof intervals[number];
+
+const utcDay = (day: string) => new Date(`${day}T00:00:00Z`);
+const isoDay = (date: Date) => date.toISOString().slice(0, 10);
+
+/** The first calendar day (YYYY-MM-DD) of the interval that contains `day`.
+ * Weeks start on Monday (ISO 8601). */
+export function periodStart(day: string, interval: Interval): string {
+  if (interval === "day") return day;
+  if (interval === "month") return `${day.slice(0, 7)}-01`;
+  const date = utcDay(day);
+  date.setUTCDate(date.getUTCDate() - (date.getUTCDay() + 6) % 7);
+  return isoDay(date);
+}
+
+/** Consecutive interval starts have consecutive ordinals, for chart spacing. */
+export function periodOrdinal(start: string, interval: Interval): number {
+  if (interval === "month") return Number(start.slice(0, 4)) * 12 + Number(start.slice(5, 7)) - 1;
+  // Day 0 is Thursday 1970-01-01, so Monday-aligned weeks start on days 4, 11, ...
+  const day = Math.round(+utcDay(start) / 86_400_000);
+  return interval === "week" ? Math.floor((day + 3) / 7) : day;
+}
 
 export interface Bucket {
   events: number;
@@ -52,8 +75,10 @@ export interface WebSession extends UsageTotals {
 
 export interface WebUsageResult {
   timezone: string;
+  interval: Interval;
   totals: UsageTotals;
-  daily: (Bucket & { day: string })[];
+  /** Dated usage per interval, keyed by the interval's first day, in order. */
+  periods: (Bucket & { start: string })[];
   breakdown: (UsageTotals & { value: string; label: string })[];
   options: Record<Dimension, { value: string; label: string }[]>;
   sources: MachineCoverage[];

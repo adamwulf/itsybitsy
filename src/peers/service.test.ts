@@ -4031,7 +4031,7 @@ test("usage sync publishes local history and independently replaces two peers' s
     // supported standalone SQLite snapshot.
     const remotePath = publishedUsagePath(remotes.get(ID_REMOTE)!);
     {
-      using unsupported = new Database(remotePath, { create: false });
+      using unsupported = new Database(remotePath, { readwrite: true });
       unsupported.exec("PRAGMA user_version = 999");
     }
     await expect(service.fetchUsageSnapshot(ID_REMOTE)).rejects.toThrow("Unsupported usage snapshot version 999");

@@ -39,6 +39,8 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 .claude/scheduled_tasks.lock
 ib
 index.js.map
+# Source map of the ib usage web browser bundle, written beside ib by the build
+chunk-*.js.map
 
 # Temporary rebase/merge artifacts
 patch.diff

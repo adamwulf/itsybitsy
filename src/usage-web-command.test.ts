@@ -9,7 +9,7 @@ import { peerUsagePath } from "./usage/peer-cache";
 import { SYSTEM_REPO_ID } from "./usage/report";
 import { publishUsageSnapshot, publishedUsagePath, usageDirectory, usageIndexPath, verifyReceivedUsage } from "./usage/snapshot";
 import { parseWebUsageQuery, queryWebUsage, USAGE_PAGE_SIZE } from "./usage/web-query";
-import type { WebUsageResult } from "./usage/web-contract";
+import { periodOrdinal, periodStart, type Bucket, type WebUsageResult } from "./usage/web-contract";
 
 const scanTime = "2026-11-03T12:00:00.000Z";
 const fetchedTime = "2026-11-04T12:00:00.000Z";
@@ -68,6 +68,37 @@ async function seedUsage(dir: string, name: string, input: number) {
   })();
 }
 
+function sumBuckets(buckets: Bucket[]): Bucket {
+  const sum: Bucket = {
+    events: 0, missing: 0, missingInput: 0, missingOutput: 0,
+    tokens: { input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null },
+  };
+  for (const bucket of buckets) {
+    sum.events += bucket.events;
+    sum.missing += bucket.missing;
+    sum.missingInput += bucket.missingInput;
+    sum.missingOutput += bucket.missingOutput;
+    for (const field of ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const) {
+      const value = bucket.tokens[field];
+      if (value !== null) sum.tokens[field] = (sum.tokens[field] ?? 0) + value;
+    }
+  }
+  return sum;
+}
+
+test("usage periods start on the day, the Monday of the week, or the first of the month", () => {
+  expect(periodStart("2026-12-13", "day")).toBe("2026-12-13");
+  expect(periodStart("2026-12-13", "week")).toBe("2026-12-07");
+  expect(periodStart("2026-12-14", "week")).toBe("2026-12-14");
+  expect(periodStart("2026-01-01", "week")).toBe("2025-12-29");
+  expect(periodStart("2024-02-29", "month")).toBe("2024-02-01");
+  expect(periodStart("1970-01-01", "week")).toBe("1969-12-29");
+  expect(periodOrdinal("2026-12-14", "day") - periodOrdinal("2026-12-13", "day")).toBe(1);
+  expect(periodOrdinal("2026-01-05", "week") - periodOrdinal("2025-12-29", "week")).toBe(1);
+  expect(periodOrdinal("1970-01-05", "week") - periodOrdinal("1969-12-29", "week")).toBe(1);
+  expect(periodOrdinal("2027-01-01", "month") - periodOrdinal("2026-12-01", "month")).toBe(1);
+});
+
 test("usage web reads the committed index plus each currently paired offline snapshot", async () => {
   const fixture = await createCliFixture();
   try {
@@ -123,7 +154,14 @@ test("usage web reads the committed index plus each currently paired offline sna
       tokens: { input: 66, output: 132, cacheRead: 66, cacheWrite: null, reasoning: 66 },
     });
     expect(combined.totals.undated.tokens.input).toBe(21);
-    expect(combined.daily).toEqual([{ day: "2026-11-01", ...combined.totals.dated }]);
+    expect(combined.interval).toBe("day");
+    expect(combined.periods).toEqual([{ start: "2026-11-01", ...combined.totals.dated }]);
+    expect(combined.options.machine).toEqual([
+      { value: `peer:${laptop.id}`, label: "Laptop (ababababab)" },
+      { value: `peer:${other.id}`, label: "Laptop (cdcdcdcdcd)" },
+      { value: `peer:${absent.id}`, label: "No cache (no snapshot)" },
+      { value: "local", label: "This install" },
+    ]);
     expect(combined.breakdown).toEqual([{ value: "observed-model", label: "observed-model", ...combined.totals }]);
     for (const period of ["dated", "undated"] as const) {
       for (const field of ["input", "output", "cacheRead", "reasoning"] as const) {
@@ -147,7 +185,7 @@ test("usage web reads the committed index plus each currently paired offline sna
     expect(zero.totals.dated.missing).toBe(0);
     const missing = await read({ harness: "agy", repo: "unknown", start: "2026-11-01", end: "2026-11-01" });
     expect(missing.totals.dated.tokens.input).toBeNull();
-    expect(missing.daily[0]?.missing).toBe(3);
+    expect(missing.periods[0]?.missing).toBe(3);
     expect(missing.sessionCount).toBe(3);
     const partial = await read({ harness: "agy", machine: "local", start: "2026-11-02", end: "2026-11-02" });
     const mixed = {
@@ -155,14 +193,36 @@ test("usage web reads the committed index plus each currently paired offline sna
       tokens: { input: 0, output: 3, cacheRead: null, cacheWrite: null, reasoning: null },
     };
     expect(partial.totals.dated).toEqual(mixed);
-    expect(partial.daily).toEqual([{ day: "2026-11-02", ...mixed }]);
+    expect(partial.periods).toEqual([{ start: "2026-11-02", ...mixed }]);
     expect(partial.breakdown[0]?.dated).toEqual(mixed);
     expect(partial.sessions[0]?.dated).toEqual(mixed);
     expect((await read({ harness: "agy" })).sessionsWithoutEvents).toBe(3);
     const empty = await read({ model: "no matching model" });
     expect(empty.totals.dated).toMatchObject({ events: 0, tokens: { input: null, output: null } });
-    expect(empty.daily).toEqual([]);
+    expect(empty.periods).toEqual([]);
     expect(empty.sessions).toEqual([]);
+
+    // America/Chicago days: Sat 2026-10-31, Sun 11-01 and Mon 11-02. Weeks start on Monday.
+    const byDay = await read({ machine: "local" });
+    expect(byDay.periods.map(period => period.start)).toEqual(["2026-10-31", "2026-11-01", "2026-11-02"]);
+    for (const [interval, starts] of [["week", ["2026-10-26", "2026-11-02"]], ["month", ["2026-10-01", "2026-11-01"]]] as const) {
+      const grouped = await read({ machine: "local", interval });
+      expect(grouped.interval).toBe(interval);
+      expect(grouped.periods.map(period => period.start)).toEqual([...starts]);
+      expect(grouped.periods).toEqual(starts.map(start => ({
+        start, ...sumBuckets(byDay.periods.filter(day => periodStart(day.start, interval) === start)),
+      })));
+      expect(grouped.totals).toEqual(byDay.totals);
+      expect(grouped.breakdown).toEqual(byDay.breakdown);
+      expect(grouped.sessions).toEqual(byDay.sessions);
+    }
+    const agyWeeks = await read({ harness: "agy", machine: "local", interval: "week" });
+    expect(agyWeeks.periods.map(({ start, tokens }) => [start, tokens.input, tokens.output]))
+      .toEqual([["2026-10-26", null, null], ["2026-11-02", 0, 3]]);
+    expect((await read({ harness: "agy", machine: "local", interval: "month" })).periods).toEqual([{
+      start: "2026-11-01", events: 3, missing: 1, missingInput: 2, missingOutput: 1,
+      tokens: { input: 0, output: 3, cacheRead: null, cacheWrite: null, reasoning: null },
+    }]);
 
     const first = await read({ harness: "claude", machine: "local" });
     const last = await read({ harness: "claude", machine: "local", page: "2" });
@@ -229,4 +289,7 @@ test("usage web CLI help and invalid query parameters", async () => {
   expect(() => parse({ start: "2026-12-01", end: "2026-11-30" })).toThrow("on or before");
   expect(() => parse({ timezone: "invalid/timezone" })).toThrow("IANA timezone");
   expect(() => parse({ page: "-1" })).toThrow("positive page");
+  expect(parse().interval).toBe("day");
+  expect(parse({ interval: "month" }).interval).toBe("month");
+  expect(() => parse({ interval: "year" })).toThrow("day, week, or month");
 });

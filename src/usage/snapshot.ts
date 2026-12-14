@@ -83,7 +83,7 @@ export async function verifyReceivedUsage(path: string, fetchedAt: string): Prom
   if (header.length !== 100 || header.toString("latin1", 0, 16) !== "SQLite format 3\0" || header[18] !== 1 || header[19] !== 1) {
     throw new Error("Invalid standalone usage snapshot");
   }
-  using db = new Database(path, { strict: true, create: false });
+  using db = new Database(path, { strict: true, readwrite: true });
   db.exec("PRAGMA trusted_schema = OFF");
   const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
   if (version !== USAGE_SNAPSHOT_VERSION) throw new Error(`Unsupported usage snapshot version ${version}`);

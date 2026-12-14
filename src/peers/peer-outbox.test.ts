@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetUserHome, setUserHome } from "../home";
 import { waitFor } from "../test-utils";
-import { createPeerOutboxPoll, handoffRemoteMessage, handoffWatchLog, textHeader, pollPeerOutbox } from "./peer-outbox";
+import { createPeerOutboxPoll, handoffRemoteMessage, handoffUsageScan, handoffWatchLog, textHeader, pollPeerOutbox } from "./peer-outbox";
 import { MAX_HEADER_BYTES } from "./transfer-limits";
 
 let home: string;
@@ -561,6 +561,42 @@ test("a watch log copy needs ib watch on this machine", async () => {
   expect(await handoffWatchLog("peer", "Laptop", new AbortController().signal))
     .toMatchObject({ ok: false, exitCode: 1, stderr: "no ib watch holds this machine's peer endpoint" });
 });
+
+test("claims a usage scan while all four ordinary outbox workers are busy", async () => {
+  await Bun.write(join(home, ".itsybitsy", "peer", "endpoint.lock"), String(process.pid));
+  const finished = Promise.withResolvers<void>();
+  let occupied = 0;
+  const poll = createPeerOutboxPoll();
+  for (let n = 0; n < 4; n++) {
+    const header = textHeader({ kind: "system" }, "hold", { kind: "user" });
+    const dir = join(base, header.id);
+    await mkdir(dir, { recursive: true });
+    await writeTransferOwner(dir, { pid: process.pid, start: 100 });
+    await Bun.write(join(dir, "request.json"), JSON.stringify({ peer: "peer", header }));
+  }
+  const busy = poll(async (_peer, header) => {
+    occupied++;
+    await finished.promise;
+    occupied--;
+    return header.id;
+  }, () => {});
+  let result: ReturnType<typeof handoffUsageScan> | undefined;
+  try {
+    await waitFor(() => occupied === 4);
+    const lane = join(base, "usage-scan");
+    result = handoffUsageScan("peer", "Laptop");
+    await waitFor(async () => (await fs.readdir(lane).catch(() => [])).some(name => !name.startsWith(".")));
+    const visited: string[] = [];
+    await poll.pollUsageScans(async peer => { visited.push(peer); }, () => {}, () => true, () => {});
+    expect(await result).toMatchObject({ ok: true });
+    expect(visited).toEqual(["peer"]);
+    expect(occupied).toBe(4);
+  } finally {
+    finished.resolve();
+    await busy;
+    await result;
+  }
+}, 15_000);
 
 test("an older CLI's watch log request only asks for watch logs", async () => {
   const id = crypto.randomUUID();

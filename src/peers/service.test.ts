@@ -18,7 +18,7 @@ import { sendTmuxEscape, spawnCtx as tmuxSpawnCtx } from "../tmux-poller";
 import { makeAgent, waitFor } from "../test-utils";
 import { getWatchLogPath, setWatchLogPath } from "../watch-log";
 import { acquireEndpointLock, releaseEndpointLock } from "./endpoint-lock";
-import { readConnectedPeers } from "./remote-agents";
+import { readConnectedPeers, writeRemoteAgents } from "./remote-agents";
 import { loadOrCreateIdentity } from "./identity";
 import { IrohError, irohAddonLoaderCtx, type IrohPath } from "./iroh";
 import { PAIR_ALPN, PAIR_CLOSE, PAIR_MAX_MESSAGE_BYTES, PairProtocolError, decodePairMessage, encodePairMessage } from "./pairing";
@@ -33,6 +33,7 @@ import {
   requestMergePush,
   requestPermissions,
   requestPublishAgentTypes,
+  requestUsageScan,
   requestWatchLog,
   serveTrustedConnection,
   toRemoteAgents,
@@ -73,6 +74,8 @@ import { runUsageSync } from "../usage-sync-command";
 import { enumerateUsageSources, peerUsagePath, UsagePeerCache } from "../usage/peer-cache";
 import { migrateUsageIndex, openUsageIndex } from "../usage/index";
 import { cachedUsageFreshness, publishUsageSnapshot, publishedUsagePath, usageDirectory, usageIndexPath } from "../usage/snapshot";
+import { createCliFixture } from "../test-cli-runner";
+import { fixtureProcessStart } from "../test-cli-driver";
 
 const ID_REMOTE = "c3".repeat(32);
 
@@ -3736,6 +3739,176 @@ describe("watch log copies (ib export-logs)", () => {
     }
   });
 });
+
+test("a paired usage scan admits only the fixed operation and keeps local errors private", async () => {
+  await addPeer({ id: ID_REMOTE, name: "Peer" });
+  const finish = gate<void>();
+  const scan = mock(() => finish.promise);
+  const { service, endpoint, clock, logs } = makeService({ scanUsage: scan });
+  let peer: MemoryConnection | undefined;
+  try {
+    await service.bootIfPaired();
+    peer = incomingFrom(endpoint, service.view().selfId!, PEER_ALPN);
+    const invalid = await rawRequest(peer, new TextEncoder().encode(JSON.stringify({ op: "usage-scan", rescan: true })));
+    expect(JSON.parse(new TextDecoder().decode(invalid as Uint8Array))).toEqual({
+      op: "error", reason: "Usage scan takes no remote options",
+    });
+    expect(scan).not.toHaveBeenCalled();
+    const pending = requestUsageScan(peer, clock.setTimer, {}).then(
+      () => null, (err: Error) => err.message,
+    );
+    await waitFor(() => scan.mock.calls.length === 1);
+    await expect(requestUsageScan(peer, clock.setTimer, {})).rejects.toThrow("already running");
+    await expect(requestAgents(peer, clock.setTimer)).resolves.toMatchObject({ agents: [] });
+    finish.reject(new Error("failed to open /private/usage/index.sqlite"));
+    expect(await pending).toBe("Usage scan failed on peer (run ib usage scan there for details)");
+    expect(logs.join("\n")).toContain("local usage scan failed");
+    expect(logs.join("\n")).not.toContain("/private/usage/index.sqlite");
+  } finally {
+    finish.resolve();
+    peer?.close(PEER_CLOSE.done, "done");
+    await service.shutdown();
+  }
+});
+
+test("usage scan CLI collects committed results from the peers connected at startup", async () => {
+  const local = await createCliFixture();
+  const first = await createCliFixture();
+  const second = await createCliFixture();
+  setUserHome(local.home);
+  isPidAliveCtx.reset();
+  processStartEpochSecondsCtx.set(fixtureProcessStart);
+  resetProcessStartEpochSecondsCache();
+  const secondId = "d4".repeat(32);
+  const offlineId = "e5".repeat(32);
+  const remotes = new Map([[ID_REMOTE, first], [secondId, second]]);
+  const conn = new Map<string, MemoryConnection>();
+  const requests: Array<{ id: string; finish: ReturnType<typeof gate<void>>; committed: boolean }> = [];
+  const pending = new Set<Promise<unknown>>();
+  const { service, endpoint, clock } = makeService({ pollOutbox: createPeerOutboxPoll(), writeRemoteAgents });
+  const countRuns = (index: string) => {
+    using db = new Database(index, { readonly: true });
+    return db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM scan_runs").get()!.count;
+  };
+  const indexOf = (fixture: typeof local) => usageIndexPath(usageDirectory(fixture.home));
+  const tryScan = (args: string[]) => {
+    let returned = false;
+    const run = local.run(["usage", "scan", "--peers", "--json", ...args])
+      .finally(() => { returned = true; pending.delete(run); });
+    void run.catch(() => {});
+    pending.add(run);
+    return { run, returned: () => returned };
+  };
+  try {
+    await local.addRepo("local");
+    const native = await first.addRepo("remote");
+    await second.addRepo("remote");
+    const nativeRoot = join(first.home, ".claude", "projects", "native");
+    await mkdir(nativeRoot, { recursive: true });
+    await Bun.write(join(nativeRoot, "session.jsonl"), JSON.stringify({
+      type: "assistant", timestamp: "2026-11-02T01:00:00Z", sessionId: "abcd1234-abcd-1234-abcd-1234abcd1234",
+      cwd: native, message: { id: "native", model: "claude-sonnet-4-6", usage: { input_tokens: 13, output_tokens: 7 } },
+    }) + "\n");
+    await addPeer({ id: ID_REMOTE, name: "First" });
+    await addPeer({ id: secondId, name: "Second" });
+    await addPeer({ id: offlineId, name: "Offline" });
+    endpoint.connectImpl = async id => {
+      const fixture = remotes.get(id);
+      if (!fixture) throw new Error("Offline");
+      const link = createMemoryLink("00".repeat(32), id);
+      conn.set(id, link.b);
+      void serveTrustedConnection(link.b, {
+        setTimer: clock.setTimer, peerName: async () => "Local", log: () => {},
+        snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+        scanUsage: async () => {
+          const finish = gate<void>();
+          const request = { id, finish, committed: false };
+          requests.push(request);
+          await finish.promise;
+          const result = await fixture.run(["usage", "scan-worker"]);
+          if (result.exitCode !== 0) throw new Error(result.stderr);
+          expect(result.stdout.trim()).toBe("usage scan committed");
+          request.committed = true;
+        },
+      });
+      return serviceConnection(link.a, PEER_ALPN);
+    };
+    await service.bootIfPaired();
+    await waitFor(() => service.view().links.filter(link => link.connected).length === 2);
+
+    const firstRun = tryScan(["--repo", "local", "--timezone", "UTC", "--rescan"]);
+    await waitFor(() => requests.length === 2);
+    const waitOn = (id: string) => requests.find(request => request.id === id)!.finish;
+    waitOn(ID_REMOTE).resolve();
+    await waitFor(() => requests.some(request => request.id === ID_REMOTE && request.committed));
+    // Other streams still get answers after the quick-read and transfer idle windows.
+    clock.advance(2 * IDLE_TIMEOUT_MS);
+    expect(await requestAgents(conn.get(secondId)!.peer, clock.setTimer)).toMatchObject({ agents: [] });
+    expect(firstRun.returned()).toBe(false);
+    waitOn(secondId).resolve();
+    const success = await firstRun.run;
+    expect(success.exitCode).toBe(0);
+    expect(JSON.parse(success.stdout)).toMatchObject({
+      window: { timezone: "UTC" },
+      peers: [{ id: ID_REMOTE, name: "First", ok: true }, { id: secondId, name: "Second", ok: true }],
+    });
+    expect(countRuns(indexOf(first))).toBe(1);
+    expect(countRuns(indexOf(second))).toBe(1);
+    {
+      using db = new Database(indexOf(first), { readonly: true });
+      const scan = db.query<{ options: string }, []>("SELECT options FROM scan_runs").get()!;
+      expect(JSON.parse(scan.options)).toMatchObject({ repos: [], timezone: "America/Chicago", rescan: false });
+      expect(db.query("SELECT output FROM usage_events").all()).toEqual([{ output: 7 }]);
+    }
+
+    requests.length = 0;
+    const secondRun = tryScan([]);
+    await waitFor(() => requests.length === 2);
+    waitOn(ID_REMOTE).reject(new Error("fixture scan failure"));
+    await waitFor(() => countRuns(indexOf(local)) === 2);
+    expect(secondRun.returned()).toBe(false);
+    waitOn(secondId).resolve();
+    const failure = await secondRun.run;
+    expect(failure.exitCode).toBe(1);
+    expect(JSON.parse(failure.stdout).peers).toEqual([
+      { id: ID_REMOTE, name: "First", ok: false, error: "fixture scan failure" }, { id: secondId, name: "Second", ok: true },
+    ]);
+
+    requests.length = 0;
+    const thirdRun = tryScan(["--repo", "missing"]);
+    await waitFor(() => requests.length === 2);
+    conn.get(ID_REMOTE)!.close(PEER_CLOSE.done, "test disconnect");
+    waitOn(ID_REMOTE).reject(new Error("fixture scan stopped"));
+    expect(thirdRun.returned()).toBe(false);
+    waitOn(secondId).resolve();
+    const lost = await thirdRun.run;
+    expect(lost.exitCode).toBe(1);
+    expect(JSON.parse(lost.stdout)).toMatchObject({
+      localError: expect.stringContaining("missing"),
+      peers: [
+        { id: ID_REMOTE, name: "First", ok: false, error: expect.stringContaining("outcome unknown") },
+        { id: secondId, name: "Second", ok: true },
+      ],
+    });
+    expect(countRuns(indexOf(second))).toBe(3);
+    expect(endpoint.connects).toContain(offlineId);
+    expect(await Bun.file(publishedUsagePath()).exists()).toBe(false);
+    expect(await Bun.file(peerUsagePath(secondId)).exists()).toBe(false);
+
+    await service.shutdown();
+    const plain = await local.run(["usage", "scan", "--json"]);
+    expect(plain.exitCode).toBe(0);
+    expect(JSON.parse(plain.stdout)).not.toHaveProperty("peers");
+    expect(countRuns(indexOf(local))).toBe(3);
+  } finally {
+    for (const request of requests) request.finish.reject(new Error("test cleanup"));
+    await service.shutdown();
+    await Promise.allSettled(pending);
+    await local.cleanup();
+    await first.cleanup();
+    await second.cleanup();
+  }
+}, 60_000);
 
 test("usage sync publishes local history and independently replaces two peers' snapshots", async () => {
   const otherId = "d4".repeat(32);

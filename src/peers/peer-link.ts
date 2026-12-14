@@ -1218,6 +1218,7 @@ async function readWatchLogReply(stream: Pick<PairStream, "read">, options: File
 }
 
 const USAGE_SNAPSHOT_OP = "usage-snapshot";
+const USAGE_SCAN_OP = "usage-scan";
 const USAGE_SNAPSHOT_UNPUBLISHED = "No published usage snapshot";
 const USAGE_SNAPSHOT_UNAVAILABLE = "Usage snapshots are unavailable";
 const closingUsageStreams = new WeakSet<PairConnection>();
@@ -1265,6 +1266,16 @@ export function requestUsageSnapshot(conn: PairConnection, sink: (chunk: Uint8Ar
 }
 
 export const NEW_AGENT_UNKNOWN = "Remote start outcome unknown. Check the peer for the agent.";
+
+export function requestUsageScan(conn: PairConnection, setTimer: Timer, transfer: Pick<OutgoingTransfer, "signal" | "verifyClient">): Promise<void> {
+  // Opening and writing the stream have IO deadlines. The reply can take as
+  // long as the scan itself and is tied to this connection, with no retry.
+  return clientExchange(conn, encodeJson({ op: USAGE_SCAN_OP }), bytes => decodeReply<void>(bytes, {
+    malformed: "Invalid usage scan acknowledgement",
+    success: reply => reply.op === USAGE_SCAN_OP && reply.ok === true ? undefined : NOT_SUCCESS,
+    refusal: cleanRemoteText,
+  }), { setTimer, ...transfer, unknownAfterFin: "Usage scan outcome unknown (no valid acknowledgement from peer)" });
+}
 
 /**
  * Without files, one JSON request. With files, a framed request like `send`:
@@ -1867,6 +1878,8 @@ export interface PeerResponderDeps {
   /** This machine's name, `ib` version and watch log files, for a `watch-log` request. Without it the request is refused. */
   readWatchLog?(includeCoordinatorStatus: boolean): Promise<{ name: string; version: string; files: WatchLogFile[] }>;
   publishedUsagePath?(): string;
+  /** Resolves only once the private usage index has committed the local scan. */
+  scanUsage?(): Promise<void>;
   /** Transfers per peer (transfer-activity.ts): a `watch-log` reply's write is one. */
   transfers?: Pick<TransferActivity, "begin">;
   /** Shared by all connections served by this ib watch. */
@@ -2246,6 +2259,18 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
   },
   [USAGE_SNAPSHOT_OP]: {
     serve: (_request, context) => serveUsageSnapshot(context),
+  },
+  [USAGE_SCAN_OP]: {
+    answer: async (request, { deps, signal }) => {
+      if (Object.keys(request).length !== 1) throw new Error("Usage scan takes no remote options");
+      if (!deps.scanUsage) throw new Error("Remote usage scans are unavailable");
+      signal.throwIfAborted();
+      await deps.scanUsage();
+      return encodeJson({ op: USAGE_SCAN_OP, ok: true });
+    },
+    errorReason: cleanRemoteText,
+    recheckPairing: true,
+    untimed: true,
   },
   "agent-prompt": {
     answer: async (request, { deps }) => {

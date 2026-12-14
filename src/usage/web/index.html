@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'">
+  <title>Usage history · itsybitsy</title>
+  <link rel="stylesheet" href="./usage.css">
+  <script type="module" src="./usage.ts"></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <h1>Usage history</h1>
+      <p>Local scan and cached snapshots from paired installs</p>
+    </header>
+    <form id="filters" class="panel" aria-label="Usage filters">
+      <div class="filter-grid">
+        <label>Start date <input name="start" type="date"></label>
+        <label>End date <input name="end" type="date"></label>
+        <label>Timezone <input name="timezone" list="timezones" spellcheck="false"></label>
+        <datalist id="timezones"></datalist>
+        <label>Breakdown by <select name="group"></select></label>
+      </div>
+      <div id="dimensions" class="filter-grid"></div>
+      <div class="actions">
+        <button type="submit">Apply filters</button>
+        <button type="reset">Reset</button>
+      </div>
+    </form>
+    <p id="status" role="status">Loading usage…</p>
+    <div id="results" hidden>
+      <section class="summary" aria-label="Token totals">
+        <div class="panel"><h2>Dated input</h2><strong id="input"></strong></div>
+        <div class="panel"><h2>Dated output</h2><strong id="output"></strong></div>
+        <div class="panel"><h2>Unknown-date usage</h2><strong id="undated"></strong><p id="undated-count"></p></div>
+      </section>
+      <p id="included" class="aside"></p>
+      <div class="charts">
+        <section class="panel" aria-labelledby="daily-heading">
+          <div class="section-head"><h2 id="daily-heading">Daily tokens</h2><span id="timezone-label"></span></div>
+          <div class="legend"><span>Input</span><span>Output</span></div>
+          <canvas id="chart" height="230" aria-label="Daily input and output token chart" role="img"></canvas>
+          <p id="chart-note" class="aside"></p>
+          <details id="daily-data">
+            <summary>Daily values</summary>
+            <div class="table-wrap mini" tabindex="0" role="region" aria-label="Daily values">
+              <table><thead><tr><th>Day</th><th class="number">Input</th><th class="number">Output</th></tr></thead><tbody id="daily"></tbody></table>
+            </div>
+          </details>
+        </section>
+        <section class="panel" aria-labelledby="breakdown-heading">
+          <h2 id="breakdown-heading">Breakdown</h2>
+          <p class="aside">Token pairs show input / output.</p>
+          <div class="table-wrap mini" tabindex="0" role="region" aria-label="Token breakdown">
+            <table>
+              <thead><tr><th id="breakdown-label">Model</th><th class="number">Dated</th><th class="number">Unknown date</th></tr></thead>
+              <tbody id="breakdown"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+      <section class="panel" aria-labelledby="sessions-heading">
+        <div class="section-head"><h2 id="sessions-heading">Sessions</h2><span id="session-count"></span></div>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Filtered sessions">
+          <table>
+            <thead><tr><th>Session / machine</th><th>Repo</th><th>Harness / observed models</th><th>Ownership / role / type</th>
+              <th>Latest matching day</th><th class="number">Dated input / output</th><th class="number">Unknown-date input / output</th></tr></thead>
+            <tbody id="sessions"></tbody>
+          </table>
+        </div>
+        <div class="pagination">
+          <button id="previous" type="button">Previous</button>
+          <span id="page"></span>
+          <button id="next" type="button">Next</button>
+        </div>
+      </section>
+      <section class="panel" aria-labelledby="coverage-heading">
+        <h2 id="coverage-heading">Sources and coverage</h2>
+        <p id="matched-coverage"></p>
+        <div id="sources"></div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

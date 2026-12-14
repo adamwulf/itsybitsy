@@ -99,9 +99,10 @@ prints a table.
 
 ## Code Quality
 
-After any code change, run both:
+After any code change, run:
 1. `bun test` — all tests must pass
 2. `bunx tsc --noEmit` — zero TypeScript errors
+3. `bunx tsc --noEmit -p src/usage/web/tsconfig.json` — browser client typecheck
 
 ## Cross-Cutting Review Checklist
 

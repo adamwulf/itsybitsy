@@ -41,6 +41,19 @@ function claude(id: string, output: number, cwd: string, session = sessionId) {
 }
 
 describe("ib usage scan", () => {
+  test("scans with --peers on an unpaired install before an endpoint owner exists", async () => {
+    const fixture = await createCliFixture();
+    try {
+      const report = await scan(fixture, ["--peers"]);
+      expect(report).toMatchObject({ peers: [] });
+      expect(report).not.toHaveProperty("peerError");
+      const help = await fixture.run(["usage", "scan", "--help"]);
+      expect(help.stdout).toContain("--peers");
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   test("imports retained Claude copies through a configured Claude home and verifies archive identity", async () => {
     const fixture = await createCliFixture();
     try {

@@ -5,7 +5,9 @@ import { flock, LOCK_EX, LOCK_NB } from "../file-lock";
 import { userHome } from "../home";
 import { runtimeDir } from "../runtime-names";
 import { reconcileLocalUsage, sourceHasMissingCounters, SYSTEM_REPO_ID } from "./report";
-import { utcTime, type Harness } from "./types";
+import { utcTime, type Harness, type UsageFreshness } from "./types";
+
+export type { UsageFreshness } from "./types";
 
 export const USAGE_SNAPSHOT_VERSION = 1;
 export const MAX_USAGE_SNAPSHOT_BYTES = 1024 * 1024 * 1024;
@@ -50,11 +52,6 @@ export function usageDirectory(home = userHome()): string {
 export const usageIndexPath = (dir = usageDirectory()) => join(dir, "index.sqlite");
 export const publishedUsagePath = (dir = usageDirectory()) => join(dir, "published.sqlite");
 
-export interface UsageFreshness {
-  scanCompletedAt: string;
-  fetchedAt: string | null;
-}
-
 const missing = (err: unknown) => (err as NodeJS.ErrnoException).code === "ENOENT";
 const key = (value: string) => new Bun.CryptoHasher("sha256").update(value).digest("hex");
 const repoKey = (value: string | null) => value?.startsWith("path:") ? `opaque:${key(value)}` : value;
@@ -62,7 +59,7 @@ const pathLabel = /(?:^|:)(?:[/\\]|[a-z]:[/\\])/i;
 const label = (value: string | null) => value !== null && pathLabel.test(value) ? "unknown" : value;
 const identity = (value: string) => pathLabel.test(value) ? `opaque:${key(value)}` : value;
 
-function readFreshness(db: Database): UsageFreshness {
+export function readUsageFreshness(db: Database): UsageFreshness {
   const row = db.query<UsageFreshness, []>(
     "SELECT scan_completed_at AS scanCompletedAt, fetched_at AS fetchedAt FROM snapshot WHERE id = 1",
   ).get();
@@ -76,7 +73,7 @@ function readFreshness(db: Database): UsageFreshness {
 export async function cachedUsageFreshness(path: string): Promise<UsageFreshness | null> {
   try { await stat(path); } catch (err) { if (missing(err)) return null; throw err; }
   using db = new Database(path, { readonly: true, strict: true });
-  return readFreshness(db);
+  return readUsageFreshness(db);
 }
 
 /** Only called on a new temporary copy after length, digest and FIN verify. */
@@ -103,7 +100,7 @@ export async function verifyReceivedUsage(path: string, fetchedAt: string): Prom
       db.query("PRAGMA foreign_key_check").get()) {
     throw new Error("Corrupt usage snapshot");
   }
-  const freshness = readFreshness(db);
+  const freshness = readUsageFreshness(db);
   if (freshness.fetchedAt !== null) throw new Error("Expected a published usage snapshot");
   db.query("UPDATE snapshot SET fetched_at = ? WHERE id = 1").run(fetchedAt);
   return { scanCompletedAt: freshness.scanCompletedAt, fetchedAt };
@@ -236,7 +233,7 @@ export async function projectUsageIndex(path: string, output: Database): Promise
     const update = output.query("UPDATE coverage SET available_files = ?, retained_files = ?, unreadable_files = ? WHERE harness = ?");
     for (const [harness, counts] of files) update.run(...counts, harness);
   })();
-  return readFreshness(output);
+  return readUsageFreshness(output);
 }
 
 /** Same-directory rename publishes one complete, standalone copy. */

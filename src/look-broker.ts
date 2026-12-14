@@ -7,6 +7,7 @@ import { runBoundedGitRead, type BoundedGit } from "./peers/agent-reads";
 import { readBoundedRegularFile, withPinnedDirectory } from "./pinned-directory";
 import type { BrokerLookupBudget } from "./agents";
 import { brokerAgentDirectory, brokerTmuxSession, readBrokerDirectoryIdentity, readBrokerRepoId, resolveReadBrokerTarget, validBrokerAddress, verifyReadBrokerContext, withReadBrokerLookup, type ReadBrokerContext } from "./read-broker-context";
+import { InjectionContext } from "./types";
 import { brokerFail, SPAWN_CLIENT_TIMEOUT_MS, submitWatchdogRequest, type SpawnServerDeps } from "./spawn-broker";
 import { spawnCtx, tmuxCaptureCommand } from "./tmux-poller";
 import { shellQuote, tmuxSessionTarget } from "./validation";
@@ -17,6 +18,7 @@ const MAX_CAPTURE_BYTES = 8 * 1024 * 1024;
 const MAX_LOG_BYTES = 1024 * 1024;
 const CAPTURE_DEADLINE_MS = 4000;
 const FOLLOW_INTERVAL_MS = 1000;
+export const lookFollowIntervalCtx = new InjectionContext<number>(FOLLOW_INTERVAL_MS);
 // Includes the worst-case escaping of a snapshot inside the result envelope.
 const MAX_RESULT_BYTES = 8 * MAX_CAPTURE_BYTES + 512 * 1024;
 const sourcePattern = /^[a-f0-9]{64}$/;
@@ -68,7 +70,7 @@ export async function routeLookThroughWatchdog(options: LookOptions): Promise<Ib
       if (controller.signal.aborted) break;
       if (options.follow && !result.ok && result.stderr === "busy, try again") {
         await Bun.sleep(busyDelay);
-        busyDelay = Math.min(FOLLOW_INTERVAL_MS, busyDelay * 2);
+        busyDelay = Math.min(lookFollowIntervalCtx.fn, busyDelay * 2);
         continue;
       }
       busyDelay = 200;
@@ -95,7 +97,7 @@ export async function routeLookThroughWatchdog(options: LookOptions): Promise<Ib
         previous = snapshot.output;
         if (output) await writeLookFrame(output, controller.signal);
       }
-      if (!controller.signal.aborted) await Bun.sleep(FOLLOW_INTERVAL_MS);
+      if (!controller.signal.aborted) await Bun.sleep(lookFollowIntervalCtx.fn);
     }
     return { ok: false, exitCode: 130, stdout: "", stderr: "" };
   } finally {

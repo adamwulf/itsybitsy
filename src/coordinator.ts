@@ -1662,9 +1662,12 @@ function startCoordinatorPaneRegistration(paneId: string | null, generation: num
   });
 }
 
+export const COORDINATOR_REGISTRATION_TIMEOUT_MS = 5_000;
+export const coordinatorRegistrationTimeoutCtx = new InjectionContext<number>(COORDINATOR_REGISTRATION_TIMEOUT_MS);
+
 async function recordCoordinatorPane(paneId: string | null, generation: number, provider: CoordinatorTmux | null): Promise<void> {
   if (!paneId) throw new Error("tmux did not report the launched pane id");
-  const deadline = performance.now() + 5_000;
+  const deadline = performance.now() + coordinatorRegistrationTimeoutCtx.fn;
   const run = (args: string[]) => {
     const remaining = deadline - performance.now();
     const timeout = "coordinator pane registration timed out";

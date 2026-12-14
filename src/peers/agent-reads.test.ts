@@ -23,7 +23,7 @@ import { diffAgent, diffStatusSpawnCtx, statusAgent } from "../ib-commands";
 import { agentWorktree } from "../runtime-names";
 import { resolvePathsConfig, type PathsConfig } from "../sandbox";
 import { isSandboxedProcess } from "../sandbox-detect";
-import { processGroupHelperReady, useProcessGroupAssertions } from "../test-process-group";
+import { processGroupHelperReady, testGroupExitWaitMs, useProcessGroupAssertions } from "../test-process-group";
 import { makeAgent, waitFor } from "../test-utils";
 import { runCmd, type SpawnFn, type SpawnResult } from "../types";
 import {
@@ -112,6 +112,7 @@ const commit = (cwd: string, message: string) =>
   Bun.$`git -c user.name=test -c user.email=test@example.org -c commit.gpgsign=false commit -qm ${message}`.cwd(cwd).quiet();
 
 const { startHelper, expectGroupsStopped } = useProcessGroupAssertions();
+const groupExitWaitMs = await testGroupExitWaitMs();
 const helperGit = (pidFile: string, then: string) => ["sh", "-c", startHelper(pidFile) + "\nexec " + then];
 
 /**
@@ -263,6 +264,7 @@ describe("DIFF and STATUS over real git repos", () => {
   /** The two git reads over `[worker]`, each under `bounds` and the connection's signal; `reads` gets each read's promise. */
   function boundedReaders(bounds: GitReadBounds, reads: Promise<AgentTextRead>[] = []): Partial<PeerResponderDeps> {
     const kept = (read: Promise<AgentTextRead>) => { reads.push(read); return read; };
+    bounds = { groupExitWaitMs, ...bounds };
     return {
       readDiffText: (repo, id, signal) => kept(readAgentDiffText([worker], repo, id, { signal, bounds })),
       readStatus: (repo, id, signal) => kept(readAgentStatusText([worker], repo, id, { signal, bounds })),
@@ -582,6 +584,7 @@ describe("agent-probe over real git repos", () => {
   /** The probe over `agents`, as `startDashboard` gives it to the responder, under `bounds`; `reads` gets each read's promise. */
   function probeReaders(agents: Agent[], bounds: GitReadBounds = BOUNDS, reads: Promise<AgentProbe>[] = [],
     readPanePids?: () => ReadonlyMap<string, number>): Partial<PeerResponderDeps> {
+    bounds = { groupExitWaitMs, ...bounds };
     return {
       readProbe: (repo, id, signal) => {
         const read = readAgentProbe(() => ({ agents, liveTmuxSessions: live, tmuxPanePids: readPanePids?.() }), repo, id, { signal, bounds });

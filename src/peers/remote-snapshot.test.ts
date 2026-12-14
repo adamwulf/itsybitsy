@@ -19,7 +19,9 @@ import { resetUserConfigPath, setUserConfigPath } from "../config";
 import { yieldToEventLoop } from "../cooperative";
 import { REPO_COORDINATOR_TYPE, SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { parseStateForCli } from "../parse-state";
-import { processGroupHelperReady, useProcessGroupAssertions } from "../test-process-group";
+import { processGroupHelperReady, testGroupExitWaitMs, useProcessGroupAssertions } from "../test-process-group";
+
+const groupExitWaitMs = await testGroupExitWaitMs();
 import { makeAgent, waitFor } from "../test-utils";
 import { expandTabs, tmuxCaptureCommand } from "../tmux-poller";
 import type { SpawnFn, SpawnResult } from "../types";
@@ -151,7 +153,7 @@ function serve(options: ServeOptions = {}) {
   };
   const host = (op: HostOp, signal: AbortSignal, read: () => Promise<string | null>): RemoteSnapshotOptions => ({
     signal, readPeerName: options.lookup?.(op, read) ?? read, log: line => logs.push(line), notice: message => notices.push(message),
-    bounds: { deadlineMs: PEER_SNAPSHOT_DEADLINE_MS, maxBytes: PEER_SNAPSHOT_CAPTURE_BYTES, spawn: options.spawn, ...options.bounds },
+    bounds: { deadlineMs: PEER_SNAPSHOT_DEADLINE_MS, maxBytes: PEER_SNAPSHOT_CAPTURE_BYTES, spawn: options.spawn, groupExitWaitMs, ...options.bounds },
     ...options.seams,
   });
   const notes: Promise<void>[] = [];

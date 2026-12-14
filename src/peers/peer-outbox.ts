@@ -6,6 +6,7 @@ import type { StageRemoteFiles } from "./remote-attachments";
 import { interruptedSend, withdrawPublishedRequest } from "../spawn-broker";
 import type { VerifiedSendCaller } from "./send-caller";
 export { remoteCliCaller } from "./send-caller";
+import { InjectionContext } from "../types";
 import { randomUUID } from "node:crypto";
 import { constants, existsSync } from "node:fs";
 import { IDLE_TIMEOUT_MS, MAX_HEADER_BYTES } from "./transfer-limits";
@@ -118,6 +119,9 @@ export function handoffRemoteLifecycle(peer: string, machine: string, lifecycle:
 
 /** Long enough for about 3 MB over a slow relay (tens of KB/s). */
 export const WATCH_LOG_TIMEOUT_MS = 120_000;
+/** How long a published request waits for `ib watch` to claim it (M2). */
+export const PEER_CLAIM_WINDOW_MS = 10_000;
+export const peerClaimWindowCtx = new InjectionContext<number>(PEER_CLAIM_WINDOW_MS);
 export const WATCH_NOT_RUNNING = "no ib watch holds this machine's peer endpoint";
 
 /**
@@ -209,7 +213,7 @@ async function handoffPeerRequest(options: {
       throw err;
     }
     const publishedAt = performance.now();
-    let deadline = publishedAt + 10_000; // M2 claim window. Transfer progress uses the wire idle interval.
+    let deadline = publishedAt + peerClaimWindowCtx.fn; // M2 claim window. Transfer progress uses the wire idle interval.
     let claimedSeen = false;
     let lastSequence = 0;
     let warnedProgress = false;

@@ -67,6 +67,8 @@ export interface IsolatedCliOptions {
   /** Deliver SIGINT to this isolated child when the fixture requests it. */
   interrupt?: AbortSignal;
   timeoutMs?: number;
+  /** Production waits the child shortens, for a command whose outcome is the wait running out. */
+  waits?: { telegramResultMs?: number; peerClaimMs?: number; lookFollowMs?: number };
 }
 
 export interface IsolatedCliResult extends CliRunResult {
@@ -161,6 +163,7 @@ export async function runIsolatedCli(cliArgs: string[], options: IsolatedCliOpti
       actions: options.actions ?? {},
       allowedProcesses: options.allowedProcesses ?? [],
       ...(options.ancestry ? { ancestry: options.ancestry } : {}),
+      ...(options.waits ? { waits: options.waits } : {}),
     };
     const proc = Bun.spawn([process.execPath, "run", DRIVER_PATH, ...cliArgs], {
       cwd,

@@ -7,6 +7,7 @@ import {
   BOUNCE_RESTART_NOTICE,
   BOUNCE_SIGNAL,
   bounceNoticeCtx,
+  coordinatorRegistrationTimeoutCtx,
   bounceWatch,
   IB_COORDINATOR_SESSION,
   COORDINATOR_REMOTE_CONTROL_NAME,
@@ -833,6 +834,8 @@ describe("ensureSystemCoordinator", () => {
     await Bun.write(join(tmpDir, "coordinator-bounce.json"), "{}");
     let notice = "";
     bounceNoticeCtx.set(async message => { notice = message; return { ok: true, stderr: "" }; });
+    expect(coordinatorRegistrationTimeoutCtx.fn).toBe(5_000);
+    coordinatorRegistrationTimeoutCtx.set(250);
     try {
       const launch = ensureSystemCoordinator();
       await started.promise;
@@ -850,6 +853,7 @@ describe("ensureSystemCoordinator", () => {
     } finally {
       exit.resolve(137);
       bounceNoticeCtx.reset();
+      coordinatorRegistrationTimeoutCtx.reset();
     }
   });
 

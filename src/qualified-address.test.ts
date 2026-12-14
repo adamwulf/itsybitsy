@@ -954,12 +954,14 @@ describe("qualified agent addresses", () => {
 
   test("an unclaimed CLI handoff times out and cannot be sent later", async () => {
     await peer();
-    const result = await cli.run(["send", "laptop-b/remote/remote-id", "hi"], { timeoutMs: 15_000, ancestry: human });
+    const { PEER_CLAIM_WINDOW_MS } = await import("./peers/peer-outbox");
+    expect(PEER_CLAIM_WINDOW_MS).toBe(10_000);
+    const result = await cli.run(["send", "laptop-b/remote/remote-id", "hi"], { ancestry: human, waits: { peerClaimMs: 300 } });
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("timed out before ib watch claimed");
     await pollPeerOutbox(async () => { throw new Error("unexpected send"); }, () => {});
     expect((await (await import("node:fs/promises")).readdir(join(cli.home, ".itsybitsy", "peer-outbox"))).filter(name => !name.startsWith("."))).toEqual([]);
-  }, 16_000);
+  });
 
   test("leading @ belongs to repo addressing", async () => {
     const { wireSafeMachineName } = await import("./machine-name");

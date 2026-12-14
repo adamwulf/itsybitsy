@@ -129,7 +129,7 @@ describe("ib look watchdog broker", () => {
         return { ok: true };
       },
     }, () => cli.run(["look", "@other/alias", "--follow", "--lines", "5"], {
-      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true,
+      cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true, waits: { lookFollowMs: 100 },
     }));
 
     expect(result).toMatchObject({
@@ -501,7 +501,8 @@ describe("ib look watchdog broker", () => {
         return { ok: true };
       },
     }, async () => {
-      const client = cli.run(["look", "alias", "--follow"], { cwd: caller.sessionCwd, sandboxed: true, interrupt: interrupt.signal });
+      const client = cli.run(["look", "alias", "--follow"], { cwd: caller.sessionCwd, sandboxed: true, interrupt: interrupt.signal,
+        waits: { lookFollowMs: 100 } });
       try {
         await captured.promise;
         await Promise.all(jobs.values());
@@ -509,7 +510,8 @@ describe("ib look watchdog broker", () => {
           v: 1, id: requestId, op: "info", target: caller.id,
         }));
         await otherStarted.promise;
-        await Bun.sleep(1700);
+        // Long enough for the client to meet the busy slot several times.
+        await Bun.sleep(500);
         await cli.addAgent(own, target.id, { tmux_session: session });
         await cli.addAgent(own, "replacement", { nickname: "alias" });
         release.resolve();

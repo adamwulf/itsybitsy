@@ -19,9 +19,11 @@ import {
   formatSendOk,
   extractMessageId,
   queuedTelegramUnreachable,
+  RESULT_RETENTION_MS,
   type OutboxHealth,
   type OutboxOptions,
 } from "./outbox";
+import { TELEGRAM_RESULT_WAIT_MS } from "../ib-commands";
 import { randomCtx } from "./backoff";
 import {
   lookupMessage,
@@ -53,7 +55,9 @@ let outboxDir: string;
 const liveOutboxes: TelegramOutbox[] = [];
 
 function newOutbox(opts: OutboxOptions): TelegramOutbox {
-  const outbox = new TelegramOutbox(opts);
+  // A short safety rescan: where fs.watch drops or never delivers events, every
+  // drop would otherwise wait out the production 500ms.
+  const outbox = new TelegramOutbox({ safetyRescanMs: 25, ...opts });
   liveOutboxes.push(outbox);
   return outbox;
 }
@@ -1768,6 +1772,10 @@ describe("multi-chunk texts resume from the .progress sidecar", () => {
 });
 
 describe("cleanup race (regression: ENOENT 5s after an ok send)", () => {
+  test("results outlive the sender's wait for them", () => {
+    expect(RESULT_RETENTION_MS).toBeGreaterThan(TELEGRAM_RESULT_WAIT_MS);
+  });
+
   test("a finished item is never re-enqueued, re-read or re-sent after its retention", async () => {
     let calls = 0;
     clientFetchCtx.set(async () => {
@@ -1779,6 +1787,7 @@ describe("cleanup race (regression: ENOENT 5s after an ok send)", () => {
       client: new TelegramClient({ token: "T" }),
       chatId: "1",
       log: (line) => logs.push(line),
+      resultRetentionMs: 200,
     });
     await outbox.start();
 
@@ -1787,9 +1796,9 @@ describe("cleanup race (regression: ENOENT 5s after an ok send)", () => {
     for (let i = 0; i < 3; i++) bases.push(await drop(`${t + i}-r0000${i}.txt`, `msg ${i}`));
     for (const base of bases) await waitForFinalResult(base);
 
-    // Past the 5s retention, the files are gone; two more safety rescans run.
+    // Past the retention, the files are gone; several more safety rescans run.
     await waitFor(async () => (await readdir(outboxDir)).length === 0);
-    await new Promise<void>((r) => setTimeout(r, 1_100));
+    await new Promise<void>((r) => setTimeout(r, 100));
 
     expect(calls).toBe(3);
     expect(logs.some((l) => l.includes("failed to read"))).toBe(false);
@@ -1828,7 +1837,7 @@ describe("cleanup race (regression: ENOENT 5s after an ok send)", () => {
       const clean = internals.cleanupItem(base);
       await Promise.all([scan, clean]);
     }
-    await new Promise<void>((r) => setTimeout(r, 600)); // let any wrong re-enqueue run
+    await new Promise<void>((r) => setTimeout(r, 100)); // let any wrong re-enqueue run
 
     expect(calls).toBe(20);
     expect(logs.some((l) => l.includes("failed to read"))).toBe(false);

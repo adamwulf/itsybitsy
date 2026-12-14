@@ -61,7 +61,11 @@ const MAX_STARTS = 4;
  * emits another. So a launch is ready about 1-2 s after it registers, and one
  * whose markers never come back fails at the 3 s marker deadline, about 4 s
  * after it registers: both inside the preamble's 5 s bound. */
-const LOOP_MS = 1000;
+export const LOOP_MS = 1000;
+/** How long a new launch waits for its readiness marker to come back. */
+export const READY_TIMEOUT_MS = 3000;
+/** How long a stopping launch keeps collecting: kernel reports arrive late. */
+const STOP_DRAIN_MS = 1000;
 /** `status` and the `ib watch` Collector light only: a heartbeat this old
  * means the daemon loop is not running. */
 export const STALE_HEARTBEAT_MS = 5000;
@@ -257,6 +261,9 @@ export interface ServeOptions {
   emitMarker?: (marker: string) => void;
   openProcessReader?: typeof openSandboxProcessReader;
   loopMs?: number;
+  /** Test seams: {@link READY_TIMEOUT_MS} and {@link STOP_DRAIN_MS} when unset. */
+  readyTimeoutMs?: number;
+  drainMs?: number;
 }
 
 const sameProcess = (current: ProcessObservation | null | undefined, expected: ProcessObservation) =>
@@ -403,6 +410,7 @@ export async function serveSandboxCollector(opts: ServeOptions = {}): Promise<nu
     })().catch(error => { failed = error; });
     note(`collector started; nonce=${nonce.slice(0, 8)}`);
 
+    const readyTimeoutMs = opts.readyTimeoutMs ?? READY_TIMEOUT_MS;
     const admit = (name: string, dirText: string, now: number): void => {
       const existing = launches.get(name);
       if (existing) {
@@ -427,7 +435,7 @@ export async function serveSandboxCollector(opts: ServeOptions = {}): Promise<nu
         throw error;
       }
       const stopFd = openSync(join(accepted.dir, "stop"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const launch: Launch = { ...accepted, stopFd, marker: `${markerPrefix} ${name} ready`, markerDeadline: now + 3000,
+      const launch: Launch = { ...accepted, stopFd, marker: `${markerPrefix} ${name} ready`, markerDeadline: now + readyTimeoutMs,
         ready: false, resumed: existsSync(join(accepted.dir, "ready")), budget: new SandboxOutputBudget(), ambiguous: 0,
         lastSummary: now };
       launches.set(name, launch);
@@ -473,13 +481,13 @@ export async function serveSandboxCollector(opts: ServeOptions = {}): Promise<nu
         const registrarAlive = sameProcess(reader!.read(launch.registrar.pid), launch.registrar);
         if (leaving === "stop" || fstatSync(launch.stopFd).size > 0 || !ownerAlive || !registrarAlive) {
           if (ownerAlive && (leaving === "stop" || !registrarAlive)) status(launch, "WARNING", "collection stopping before the launch ends; coverage reduced");
-          // Kernel reports reach the stream asynchronously: drain for 1 s.
-          launch.stopAt = now + 1000;
+          // Kernel reports reach the stream asynchronously: drain first.
+          launch.stopAt = now + (opts.drainMs ?? STOP_DRAIN_MS);
         }
       }
       if (launch.stopAt !== undefined && now >= launch.stopAt) { finish(launch); return; }
       if (!launch.ready) {
-        if (now >= launch.markerDeadline) throw new Error("log stream readiness marker was not observed within 3 seconds");
+        if (now >= launch.markerDeadline) throw new Error(`log stream readiness marker was not observed within ${readyTimeoutMs / 1000} seconds`);
         emitMarker(launch.marker);
       }
       if (now - launch.lastSummary >= 60000) { summary(launch); launch.lastSummary = now; }

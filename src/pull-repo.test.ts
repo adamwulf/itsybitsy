@@ -446,7 +446,7 @@ describe("pullRepo", () => {
 
     test("is stopped at the time limit, with the ssh it started, and reported", async () => {
       const started = performance.now();
-      const result = await pullRepo(local, false, { background: true, fetchTimeoutMs: 500 });
+      const result = await pullRepo(local, false, { background: true, fetchTimeoutMs: 500, fetchStopGraceMs: 300 });
       expect(performance.now() - started).toBeLessThan(STOP_BOUND_MS);
       expect(result.ok).toBe(false);
       expect(result.stdout).toContain("✓ origin: pulled main");
@@ -455,7 +455,7 @@ describe("pullRepo", () => {
     }, 20_000);
 
     test("is stopped by ib watch's quit, and no fetch starts once the quit has begun", async () => {
-      const pull = pullRepo(local, false, { background: true, fetchTimeoutMs: 60_000 });
+      const pull = pullRepo(local, false, { background: true, fetchTimeoutMs: 60_000, fetchStopGraceMs: 300 });
       await waitFor(async () => Bun.file(pidFile).exists(), { message: "the stalled fetch to start" });
       const started = performance.now();
       const stopping = stopBackgroundPulls();
@@ -482,7 +482,7 @@ describe("pullRepo", () => {
       process.on("exit", earlier);
       try {
         expect(process.listeners("exit")).not.toContain(terminateBackgroundFetchesNow);
-        const pull = pullRepo(local, false, { background: true, fetchTimeoutMs: 60_000 });
+        const pull = pullRepo(local, false, { background: true, fetchTimeoutMs: 60_000, fetchStopGraceMs: 300 });
         await waitFor(async () => Bun.file(pidFile).exists(), { message: "the stalled fetch to start" });
         expect(process.listeners("exit")[0]).toBe(terminateBackgroundFetchesNow);
         const [fetch] = fetches().filter(({ cmd }) => cmd[4] === "stalled");

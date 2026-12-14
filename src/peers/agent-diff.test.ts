@@ -15,7 +15,7 @@ import { join } from "node:path";
 import type { Agent } from "../agents";
 import { REPO_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { agentDir, agentWorktree } from "../runtime-names";
-import { processGroupHelperReady, useProcessGroupAssertions } from "../test-process-group";
+import { processGroupHelperReady, testGroupExitWaitMs, useProcessGroupAssertions } from "../test-process-group";
 import { makeAgent, waitFor } from "../test-utils";
 import type { SpawnFn, SpawnResult } from "../types";
 import { readAgentProbe, type DeadlineTimer } from "./agent-reads";
@@ -430,6 +430,8 @@ describe("the manager base (O) over real git repos", () => {
   // --- The host's bounds: a stand-in for one git command, its own process group, and the deadline seam.
 
   const { startHelper, expectGroupsStopped } = useProcessGroupAssertions();
+  let groupExitWaitMs: number | undefined;
+  beforeAll(async () => { groupExitWaitMs = await testGroupExitWaitMs(); });
   const helperGit = (pidFile: string) => ["sh", "-c", startHelper(pidFile) + "\nexec sleep 60"];
 
   /** The git subcommand of a capture command: `git -C <tree> [-c k=v]… <sub> …`. */
@@ -473,7 +475,7 @@ describe("the manager base (O) over real git repos", () => {
   }
 
   const bounded = (spawn: SpawnFn, deadlineTimer?: DeadlineTimer, deadlineMs = 300): AgentDiffBounds =>
-    ({ deadlineMs, maxBytes: PEER_AGENT_DIFF_OUTPUT_BYTES, patchBytes: MAX_AGENT_DIFF_BYTES, spawn, ...(deadlineTimer && { deadlineTimer }) });
+    ({ deadlineMs, maxBytes: PEER_AGENT_DIFF_OUTPUT_BYTES, patchBytes: MAX_AGENT_DIFF_BYTES, spawn, groupExitWaitMs, ...(deadlineTimer && { deadlineTimer }) });
 
   // The manager base runs rev-parse, diff --quiet, merge-base, then the two patches.
   const MANAGER_COMMANDS = ["rev-parse", "diff", "merge-base", "patch", "patch"];

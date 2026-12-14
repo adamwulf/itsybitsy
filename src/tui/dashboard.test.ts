@@ -13743,6 +13743,7 @@ describe("Unified peer repos in the Agents tree", () => {
 
   test("remote text input retains a refused draft and clears it on acceptance", async () => {
     const { dashboard, service } = setup();
+    dashboard.noticeMs = 100;
     selectByKey(dashboard, WORKER_KEY);
     focusEditor(dashboard);
     dashboard.handleInput("/compact");
@@ -13767,7 +13768,8 @@ describe("Unified peer repos in the Agents tree", () => {
     const pending = Promise.withResolvers<string>();
     service.sendRemoteMessage.mockImplementationOnce(() => pending.promise);
     dashboard.inputField.submit();
-    await Bun.sleep(3100);
+    // The pending line must outlive a notice.
+    await Bun.sleep(dashboard.noticeMs + 50);
     expect(stripAnsi(dashboard.render(WIDTH).join("\n"))).toContain("sending to Laptop B/");
     const [peer, header] = service.sendRemoteMessage.mock.calls[1]!;
     expect(peer).toBe(PEER_B);

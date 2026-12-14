@@ -5015,6 +5015,8 @@ export async function deliverMessage(agent: Agent, queued: OutboxMessage, system
 const DRAIN_SETTLE_GAP_MS = 250;
 
 export const systemCoordinatorDeliveryTargetCtx = new InjectionContext(systemCoordinatorDeliveryTarget);
+/** How long an inline drain waits for the queue's delivery lock; unset, `acquireOutboxLock`'s own bound. Test seam. */
+export const drainLockWaitCtx = new InjectionContext<number | undefined>(undefined);
 
 type CodexWakeupDelivery = { action: "defer" | "discard" } |
   { action: "deliver"; paneId: string; panePid: string; message: string };
@@ -5124,7 +5126,7 @@ export async function drainOutbox(
   dir: string,
   opts?: { recheckQueue?: boolean; inlineNotice?: { lock: OutboxLock; id: string; newRecord: boolean } },
 ): Promise<IbCommandResult> {
-  const lock = opts?.inlineNotice?.lock ?? await acquireOutboxLock(dir, { steal: true });
+  const lock = opts?.inlineNotice?.lock ?? await acquireOutboxLock(dir, { steal: true, timeoutMs: drainLockWaitCtx.fn });
   if (!lock) {
     // Could not acquire — messages stay enqueued, another drainer will get them.
     return { ok: true, exitCode: 0, stdout: `Sent to ${agent.id}`, stderr: "" };
@@ -10735,7 +10737,7 @@ export const pullSpawnCtx = new SpawnContext();
 export async function pullRepo(
   repoPath: string,
   interactive = false,
-  { background = false, fetchTimeoutMs = BACKGROUND_FETCH_TIMEOUT_MS } = {},
+  { background = false, fetchTimeoutMs = BACKGROUND_FETCH_TIMEOUT_MS, fetchStopGraceMs = FETCH_STOP_GRACE_MS } = {},
 ): Promise<IbCommandResult> {
   const target = await mainBranchAndRemotes(pullSpawnCtx, repoPath);
   if (!target.ok) return target.result;
@@ -10749,6 +10751,7 @@ export async function pullRepo(
       GCM_INTERACTIVE: "false",
     },
     fetchTimeoutMs,
+    fetchStopGraceMs,
   } : undefined;
   const run = pullBranchFromRemotes(pullSpawnCtx, repoPath, target.branch, target.remotes, interactive, quiet);
   if (!quiet) return run;
@@ -10832,7 +10835,8 @@ function processGroupAlive(pgid: number): boolean {
  * out after <seconds> s`; a run stopped for the quit, or not started after
  * it, fails with `<what> stopped: ib watch is quitting`.
  */
-async function runWithDeadline(spawn: SpawnFn, cmd: string[], env: NodeJS.ProcessEnv, ms: number, what: string) {
+async function runWithDeadline(spawn: SpawnFn, cmd: string[], env: NodeJS.ProcessEnv, ms: number, what: string,
+  graceMs = FETCH_STOP_GRACE_MS) {
   const quitting = { stdout: "", stderr: `${what} stopped: ib watch is quitting`, exitCode: 1 };
   if (backgroundFetchesStopped) return quitting;
   const proc = spawn(cmd, { stdout: "pipe", stderr: "pipe", env, detached: true });
@@ -10845,8 +10849,8 @@ async function runWithDeadline(spawn: SpawnFn, cmd: string[], env: NodeJS.Proces
   let killing: Promise<void> | undefined;
   const kill = () => killing ??= (async () => {
     signal("SIGTERM");
-    const until = performance.now() + FETCH_STOP_GRACE_MS;
-    await Promise.race([proc.exited, Bun.sleep(FETCH_STOP_GRACE_MS)]);
+    const until = performance.now() + graceMs;
+    await Promise.race([proc.exited, Bun.sleep(graceMs)]);
     while (proc.pid !== undefined && processGroupAlive(proc.pid) && performance.now() < until) await Bun.sleep(20);
     signal("SIGKILL");
     await proc.exited;
@@ -10902,11 +10906,11 @@ async function pullBranchFromRemotes(
   branch: string,
   remotes: string[],
   interactive: boolean,
-  quiet?: { env: NodeJS.ProcessEnv; fetchTimeoutMs: number },
+  quiet?: { env: NodeJS.ProcessEnv; fetchTimeoutMs: number; fetchStopGraceMs?: number },
 ): Promise<IbCommandResult> {
   const git = (...args: string[]) => ctx.run(["git", "-C", repoPath, ...args], quiet?.env);
   const fetchFrom = (remote: string) => quiet
-    ? runWithDeadline(ctx.fn, ["git", "-C", repoPath, "fetch", remote], quiet.env, quiet.fetchTimeoutMs, `git fetch ${remote}`)
+    ? runWithDeadline(ctx.fn, ["git", "-C", repoPath, "fetch", remote], quiet.env, quiet.fetchTimeoutMs, `git fetch ${remote}`, quiet.fetchStopGraceMs)
     : git("fetch", remote);
 
   const head = await git("symbolic-ref", "--quiet", "--short", "HEAD");

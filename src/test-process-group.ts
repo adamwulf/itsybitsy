@@ -46,6 +46,15 @@ async function probeDescendantSignals(): Promise<boolean> {
   }
 }
 
+/**
+ * The `groupExitWaitMs` for a test's git read bounds. A sandbox that cannot
+ * signal descendants leaves every helper alive until its test releases it, so
+ * the full production wait would only run out. Elsewhere: unset, the real wait.
+ */
+export async function testGroupExitWaitMs(): Promise<number | undefined> {
+  return await (descendantSignalsAllowed ??= probeDescendantSignals()) ? undefined : 50;
+}
+
 export function useProcessGroupAssertions() {
   const holds = new Set<string>();
   let calls: () => unknown[][];

@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomBytes } from "node:crypto";
 import { appendAgentLog, attachSandboxLaunch, collectorLine, holdCollectorClient, restartSandboxCollector, sandboxCollectorPaths,
-  sandboxCollectorRunning, sandboxCollectorStatus, serveSandboxCollector, stopSandboxCollector, tryCollectorLock, validateRegistration,
+  sandboxCollectorRunning, sandboxCollectorStatus, serveSandboxCollector, stopSandboxCollector, tryCollectorLock, validateRegistration, LOOP_MS, READY_TIMEOUT_MS,
   type AttachOptions, type CollectorReader, type RegisteredProcess, type ServeOptions } from "./sandbox-collector";
 import { newSandboxTag } from "./sandbox";
 import { sandboxLogParent, sandboxProfilePath } from "./sandbox-log-paths";
@@ -401,43 +401,46 @@ async function client(home: string): Promise<{ release: () => void }> {
 }
 
 type Stream = Awaited<ReturnType<typeof fakeStream>>;
-/** A daemon with a fast loop, so lifecycle tests do not wait out the 1 s
- * cadence; "the daemon loop runs once a second" checks the real one. */
+/** A daemon with a fast loop and drain, so lifecycle tests do not wait out the
+ * 1 s cadence; the cold-start test runs the real one. */
 function startDaemon(home: string, stream: Stream, lockFd?: number): Promise<number> {
-  const served = serve({ home, lockFd, spawnStream: stream.spawnStream, emitMarker: stream.emitMarker, loopMs: 100 });
+  const served = serve({ home, lockFd, spawnStream: stream.spawnStream, emitMarker: stream.emitMarker, loopMs: 100, drainMs: 200 });
   cleanups.push(async () => { await writeFile(sandboxCollectorPaths(home).stop, "stop\n").catch(() => {}); await served; });
   return served;
 }
 
-darwinTest("the daemon loop runs once a second; readiness comes from the pump, not the loop", async () => {
+darwinTest("the daemon loop keeps its cadence; readiness comes from the pump, not the loop", async () => {
+  // The production cadence and bound, scaled below.
+  expect([LOOP_MS, READY_TIMEOUT_MS]).toEqual([1000, 3000]);
+  const loopMs = 400;
   const home = await tempHome();
   const stream = await fakeStream(home);
   const paths = sandboxCollectorPaths(home);
   const registrars = await client(home);
   // The test decides which markers come back; none reach the stream by themselves.
   const emitted: { at: number; marker: string }[] = [];
-  const served = serve({ home, spawnStream: stream.spawnStream,
+  const served = serve({ home, spawnStream: stream.spawnStream, loopMs, readyTimeoutMs: 3 * loopMs, drainMs: loopMs,
     emitMarker: marker => { emitted.push({ at: performance.now(), marker }); } });
   cleanups.push(async () => { await writeFile(paths.stop, "stop\n").catch(() => {}); await served; });
 
-  // A's markers never come back: one per pass, then the 3 s deadline fails it,
-  // inside the preamble's 5 s bound (at most one pass to admit + 3 s).
+  // A's markers never come back: one per pass, then the deadline fails it. In
+  // production that is inside the preamble's 5 s bound (a pass to admit + 3 s).
   const a = await launchDir(home, "a");
   const registered = performance.now();
   const tokenA = await register(home, a, fixtureProcess().pid);
   await until(async () => (await text(join(a.dir, "done"))) === tokenA, 8000);
-  expect(performance.now() - registered).toBeLessThan(4500);
-  expect(await text(a.agentLog)).toContain("readiness marker was not observed within 3 seconds");
+  expect(performance.now() - registered).toBeLessThan(5 * loopMs + 500);
+  expect(await text(a.agentLog)).toContain("readiness marker was not observed within 1.2 seconds");
   const passes = emitted.map(e => e.at);
   expect(passes.length).toBe(3);
   for (let i = 1; i < passes.length; i++) {
-    expect(passes[i]! - passes[i - 1]!).toBeGreaterThanOrEqual(990);
-    expect(passes[i]! - passes[i - 1]!).toBeLessThan(1500);
+    expect(passes[i]! - passes[i - 1]!).toBeGreaterThanOrEqual(loopMs - 10);
+    expect(passes[i]! - passes[i - 1]!).toBeLessThan(2 * loopMs);
   }
   // The heartbeat is written by the same pass.
   const first = JSON.parse(await text(paths.heartbeat)).updatedAt;
   await until(async () => JSON.parse(await text(paths.heartbeat)).updatedAt !== first, 3000);
-  expect(JSON.parse(await text(paths.heartbeat)).updatedAt - first).toBeGreaterThanOrEqual(990);
+  expect(JSON.parse(await text(paths.heartbeat)).updatedAt - first).toBeGreaterThanOrEqual(loopMs - 10);
 
   // B's first marker comes back: `ready` follows at once, not at the next pass.
   const b = await launchDir(home, "b");
@@ -446,13 +449,13 @@ darwinTest("the daemon loop runs once a second; readiness comes from the pump, n
   const returned = performance.now();
   await appendFile(stream.feed, `${JSON.stringify({ processImagePath: "/usr/bin/logger", eventMessage: emitted[3]!.marker })}\n`);
   await until(() => existsSync(join(b.dir, "ready")), 3000);
-  expect(performance.now() - returned).toBeLessThan(500);
+  expect(performance.now() - returned).toBeLessThan(loopMs - 100);
   expect(emitted.length).toBe(4);
   // And so is a report: B's record arrives between passes too.
   const reported = performance.now();
   await stream.report(b.tag, 101, "file-read-data");
   await until(async () => (await text(b.agentLog)).includes("pid=101"), 3000);
-  expect(performance.now() - reported).toBeLessThan(500);
+  expect(performance.now() - reported).toBeLessThan(loopMs - 100);
   registrars.release();
   await writeFile(join(b.dir, "stop"), "stop\n");
   expect(await served).toBe(0);

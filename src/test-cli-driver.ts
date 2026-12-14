@@ -70,6 +70,8 @@ export interface CliDriverConfig {
   allowedProcesses: string[][];
   /** Observations for the caller check. Without them, reading ancestry is a violation. */
   ancestry?: CliAncestry;
+  /** Production waits to shorten (see IsolatedCliOptions). */
+  waits?: { telegramResultMs?: number; peerClaimMs?: number; lookFollowMs?: number };
 }
 
 /** What the driver saw of its own launch. */
@@ -248,6 +250,9 @@ async function runDriver(): Promise<void> {
     }) as typeof realpath);
   }
   await installFixtureCallerEvidence(config, block);
+  if (config.waits?.telegramResultMs !== undefined) (await import("./ib-commands")).telegramResultWaitCtx.set(config.waits.telegramResultMs);
+  if (config.waits?.peerClaimMs !== undefined) (await import("./peers/peer-outbox")).peerClaimWindowCtx.set(config.waits.peerClaimMs);
+  if (config.waits?.lookFollowMs !== undefined) (await import("./look-broker")).lookFollowIntervalCtx.set(config.waits.lookFollowMs);
 
   const { cliActions: actions, main } = await import("./index");
   for (const name of Object.keys(actions) as CliActionName[]) {

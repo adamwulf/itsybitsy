@@ -142,6 +142,9 @@ export interface OutboxOptions {
    *  short one (the timer retries quickly). Uses a real timer, not `sleepCtx`,
    *  so a fast-forwarded `sleepCtx` cannot turn the stall into a busy loop. */
   stallBackoff?: BackoffOptions;
+  /** Test seams: {@link RESULT_RETENTION_MS} and {@link SAFETY_RESCAN_MS} when unset. */
+  resultRetentionMs?: number;
+  safetyRescanMs?: number;
 }
 
 const DEFAULT_LOG = (line: string): void => {
@@ -170,7 +173,7 @@ export type OutboxHealthChangeFn = (health: OutboxHealth) => void;
 
 /** Time to keep a final `.result` file around after writing it, so `tgsend`
  *  (a separate process) has a window to read it before we clean up. */
-const RESULT_RETENTION_MS = 5_000;
+export const RESULT_RETENTION_MS = 5_000;
 
 /** Periodic safety rescan. fs.watch on macOS occasionally drops events
  *  (especially on rapid create+rename), so we poll the dir at this cadence
@@ -276,6 +279,8 @@ export class TelegramOutbox {
   private readonly log: (line: string) => void;
   private readonly dir: string;
   private readonly stallBackoff: BackoffOptions;
+  private readonly resultRetentionMs: number;
+  private readonly safetyRescanMs: number;
 
   /** Items not yet delivered, in filename order. `queue[0]` is the head: the
    *  item being sent, or the stalled item being retried. */
@@ -343,6 +348,8 @@ export class TelegramOutbox {
     this.chatId = String(opts.chatId);
     this.log = opts.log ?? DEFAULT_LOG;
     this.stallBackoff = opts.stallBackoff ?? STALL_BACKOFF;
+    this.resultRetentionMs = opts.resultRetentionMs ?? RESULT_RETENTION_MS;
+    this.safetyRescanMs = opts.safetyRescanMs ?? SAFETY_RESCAN_MS;
     // Snapshot the dir at construction time so a mid-run setOutboxDir() in
     // tests doesn't shift our target. Same convention as boot.ts captures
     // the chat id once.
@@ -396,7 +403,7 @@ export class TelegramOutbox {
     // results in at most a 0.5s delay rather than a stuck queue.
     this.rescanTimer = setInterval(() => {
       void this.rescan();
-    }, SAFETY_RESCAN_MS);
+    }, this.safetyRescanMs);
     this.started = true;
     this.ensureDraining();
   }
@@ -1054,7 +1061,7 @@ export class TelegramOutbox {
     const timer = setTimeout(() => {
       this.cleanupTimers.delete(base);
       void this.cleanupItem(base);
-    }, RESULT_RETENTION_MS);
+    }, this.resultRetentionMs);
     this.cleanupTimers.set(base, timer);
   }
 

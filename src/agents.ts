@@ -1238,8 +1238,10 @@ export async function updateAgentTransient(
   agentDir: string,
   fn: (cur: TransientState) => TransientState,
   lockBase?: string,
+  /** `acquireAgentLifecycleLock`'s own bound when unset. Test seam. */
+  lockWaitMs?: number,
 ): Promise<boolean> {
-  const lock = await acquireAgentLifecycleLock(agentDir, undefined, lockBase);
+  const lock = await acquireAgentLifecycleLock(agentDir, lockWaitMs, lockBase);
   if (!lock) {
     // Dropping this write is not free: clearAgentOperation routes through
     // here, so a lock timeout leaves a stale operation marker behind and the

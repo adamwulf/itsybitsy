@@ -3,9 +3,10 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { Peer } from "./peers/store";
 import { createCliFixture, runInertEntryPoint } from "./test-cli-runner";
-import { serveUsageWeb } from "./usage-web-command";
+import { parseUsageWebArgs, serveUsageWeb } from "./usage-web-command";
 import { migrateUsageIndex, openUsageIndex } from "./usage/index";
 import { peerUsagePath } from "./usage/peer-cache";
+import { PRICING_AS_OF } from "./usage/pricing";
 import { SYSTEM_REPO_ID } from "./usage/report";
 import { publishUsageSnapshot, publishedUsagePath, usageDirectory, usageIndexPath, verifyReceivedUsage } from "./usage/snapshot";
 import { parseWebUsageQuery, queryWebUsage, USAGE_PAGE_SIZE, USAGE_SERIES_LIMIT } from "./usage/web-query";
@@ -68,19 +69,28 @@ async function seedUsage(dir: string, name: string, input: number) {
   })();
 }
 
+// The seeded models have no list price, so their buckets carry no cost.
+const unpricedCost = { input: null, output: null, cacheRead: null, cacheWrite: null };
+
 function sumBuckets(buckets: Bucket[]): Bucket {
   const sum: Bucket = {
     events: 0, missing: 0, missingInput: 0, missingOutput: 0,
     tokens: { input: null, output: null, cacheRead: null, cacheWrite: null, reasoning: null },
+    cost: { ...unpricedCost }, unpriced: 0,
   };
   for (const bucket of buckets) {
     sum.events += bucket.events;
     sum.missing += bucket.missing;
     sum.missingInput += bucket.missingInput;
     sum.missingOutput += bucket.missingOutput;
+    sum.unpriced += bucket.unpriced;
     for (const field of ["input", "output", "cacheRead", "cacheWrite", "reasoning"] as const) {
       const value = bucket.tokens[field];
       if (value !== null) sum.tokens[field] = (sum.tokens[field] ?? 0) + value;
+    }
+    for (const field of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+      const value = bucket.cost[field];
+      if (value !== null) sum.cost[field] = (sum.cost[field] ?? 0) + value;
     }
   }
   return sum;
@@ -152,7 +162,10 @@ test("usage web reads the committed index plus each currently paired offline sna
     expect(combined.totals.dated).toEqual({
       events: 6, missing: 0, missingInput: 0, missingOutput: 0,
       tokens: { input: 66, output: 132, cacheRead: 66, cacheWrite: null, reasoning: 66 },
+      cost: unpricedCost, unpriced: 6,
     });
+    expect(combined.unit).toBe("tokens");
+    expect(combined.pricing.unpriced).toEqual([{ model: "observed-model", events: 12 }]);
     expect(combined.totals.undated.tokens.input).toBe(21);
     expect(combined.interval).toBe("day");
     expect(combined.periods).toEqual([{ start: "2026-11-01", ...combined.totals.dated }]);
@@ -191,6 +204,7 @@ test("usage web reads the committed index plus each currently paired offline sna
     const mixed = {
       events: 2, missing: 0, missingInput: 1, missingOutput: 0,
       tokens: { input: 0, output: 3, cacheRead: null, cacheWrite: null, reasoning: null },
+      cost: unpricedCost, unpriced: 2,
     };
     expect(partial.totals.dated).toEqual(mixed);
     expect(partial.periods).toEqual([{ start: "2026-11-02", ...mixed }]);
@@ -222,6 +236,7 @@ test("usage web reads the committed index plus each currently paired offline sna
     expect((await read({ harness: "agy", machine: "local", interval: "month" })).periods).toEqual([{
       start: "2026-11-01", events: 3, missing: 1, missingInput: 2, missingOutput: 1,
       tokens: { input: 0, output: 3, cacheRead: null, cacheWrite: null, reasoning: null },
+      cost: unpricedCost, unpriced: 2,
     }]);
 
     const total = await read({ ...filters, interval: "total", split: "machine" });
@@ -290,6 +305,63 @@ test("usage web combines split series beyond the limit into Other", async () => 
   }
 });
 
+test("usage web prices each event by its model and ranks by the chosen unit", async () => {
+  const fixture = await createCliFixture();
+  try {
+    const dir = usageDirectory(fixture.home);
+    await seedUsage(dir, "Alpha", 10);
+    {
+      using db = await openUsageIndex(usageIndexPath(dir));
+      const event = db.query(`
+        INSERT INTO usage_events VALUES ('other-session', ?, '2026-11-01T12:00:00.000Z', ?, ?, ?, ?, ?, NULL, 0, '{}', '[]', ?, 0)
+      `);
+      // Opus 5.5: 50k uncached × $4 + 900k reads × $0.20 + 50k writes × $5 = $0.63 input, 10k × $20 = $0.20 output.
+      event.run("opus", "claude-opus-5-5", 1_000_000, 10_000, 900_000, 50_000, "anthropic");
+      // GPT-6.2 Sol: 200k uncached × $2 + 2.8M cached × $0.10 = $0.68 input, 5k × $10 = $0.05 output.
+      event.run("sol", "gpt-6.2-sol", 3_000_000, 5_000, 2_800_000, 0, "openai");
+      // A local model has the most tokens and costs nothing.
+      event.run("local", "qwen/qwen4-35b-a3b", 5_000_000, 1_000, null, null, "lmstudio");
+    }
+    // The seeded "other-repo" event (observed-model, 50 input) has no list price.
+    const read = (params: Record<string, string>) => queryWebUsage(parse({ repo: "/beta", ...params }), dir, async () => []);
+    const tokens = await read({});
+    const dollars = await read({ unit: "usd" });
+    expect(tokens.unit).toBe("tokens");
+    expect(dollars.unit).toBe("usd");
+    // The unit changes only the order, never the totals.
+    expect(dollars.totals).toEqual(tokens.totals);
+    expect(dollars.sessions).toEqual(tokens.sessions);
+    const { dated } = dollars.totals;
+    expect(dated.tokens.input).toBe(9_000_050);
+    expect(dated.cost.input).toBeCloseTo(0.63 + 0.68, 10);
+    expect(dated.cost.output).toBeCloseTo(0.25, 10);
+    expect(dated.cost.cacheRead).toBeCloseTo(0.18 + 0.28, 10);
+    expect(dated.cost.cacheWrite).toBeCloseTo(0.25, 10);
+    expect(dated.unpriced).toBe(1);
+    expect(dollars.pricing).toEqual({ asOf: PRICING_AS_OF, unpriced: [{ model: "observed-model", events: 1 }] });
+    expect(dollars.totals.undated.cost).toEqual(unpricedCost);
+
+    expect(tokens.breakdown.map(row => row.value)).toEqual(["qwen/qwen4-35b-a3b", "gpt-6.2-sol", "claude-opus-5-5", "observed-model"]);
+    expect(dollars.breakdown.map(row => row.value)).toEqual(["claude-opus-5-5", "gpt-6.2-sol", "observed-model", "qwen/qwen4-35b-a3b"]);
+    const opus = dollars.breakdown[0]!.dated;
+    expect(opus.cost.input).toBeCloseTo(0.63, 10);
+    expect(opus.cost.output).toBeCloseTo(0.20, 10);
+    expect(dollars.breakdown.at(-1)!.dated.cost).toEqual({ input: 0, output: 0, cacheRead: null, cacheWrite: null });
+    expect(dollars.breakdown[2]!.dated).toMatchObject({ unpriced: 1, cost: unpricedCost });
+
+    const split = (unit: string) => read({ unit, split: "model", interval: "total" });
+    expect((await split("tokens")).split?.series.map(series => series.value)).toEqual(tokens.breakdown.map(row => row.value));
+    const costSplit = await split("usd");
+    expect(costSplit.split?.series.map(series => series.value)).toEqual(dollars.breakdown.map(row => row.value));
+    const parts = sumBuckets(costSplit.periods[0]!.parts!.filter(part => part !== null));
+    expect(parts.cost.input).toBeCloseTo(dated.cost.input!, 10);
+    expect(parts.unpriced).toBe(dated.unpriced);
+    expect(costSplit.periods[0]!.cost.output).toBeCloseTo(dated.cost.output!, 10);
+  } finally {
+    await fixture.cleanup();
+  }
+});
+
 test("usage web serves bundled assets and a read-only loopback API with no scan", async () => {
   const fixture = await createCliFixture();
   const dir = usageDirectory(fixture.home);
@@ -299,6 +371,7 @@ test("usage web serves bundled assets and a read-only loopback API with no scan"
     const response = await fetch(server.url);
     const html = await response.text();
     expect(html).toContain("<h1>Usage history</h1>");
+    expect(html).toContain('<input type="radio" name="unit" value="usd">Dollars');
     const script = /src="([^"]+\.js)"/.exec(html)?.[1];
     const stylesheet = /href="([^"]+\.css)"/.exec(html)?.[1];
     expect(script).toBeDefined();
@@ -343,4 +416,17 @@ test("usage web CLI help and invalid query parameters", async () => {
   expect(parse().split).toBeNull();
   expect(parse({ split: "agentType" }).split).toBe("agentType");
   expect(() => parse({ split: "session" })).toThrow("split dimension");
+  expect(parse().unit).toBe("tokens");
+  expect(parse({ unit: "usd" }).unit).toBe("usd");
+  expect(() => parse({ unit: "dollars" })).toThrow("tokens or usd");
+
+  expect(parseUsageWebArgs([])).toEqual({ port: 0, unit: "tokens" });
+  expect(parseUsageWebArgs(["--port", "8080"])).toEqual({ port: 8080, unit: "tokens" });
+  expect(parseUsageWebArgs(["--unit", "usd", "--port", "0"])).toEqual({ port: 0, unit: "usd" });
+  expect(parseUsageWebArgs(["--port", "65535", "--unit", "dollars"])).toEqual({ port: 65535, unit: "usd" });
+  for (const args of [["--unit", "euros"], ["--unit"], ["--port"], ["--port", "65536"], ["--port", "1", "--port", "2"],
+    ["--unit", "usd", "--unit", "tokens"], ["extra"]]) {
+    expect(() => parseUsageWebArgs(args)).toThrow("Usage: ib usage web [--port <0–65535>] [--unit tokens|usd]");
+  }
+  expect(help.stdout).toContain("--unit tokens|usd");
 });

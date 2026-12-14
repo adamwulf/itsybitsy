@@ -420,7 +420,11 @@ export function hasHelpFlag(args: string[]): boolean {
  */
 const COMMAND_HELP: Record<string, string> = {
   usage: "Usage: ib usage <scan|sync|web>\n  Scan, sync, or browse historical token usage.",
-  "usage web": "Usage: ib usage web [--port <0–65535>]\n  Serve a read-only dashboard on 127.0.0.1. Omit the port to let the OS choose.",
+  "usage web":
+    "Usage: ib usage web [--port <0–65535>] [--unit tokens|usd]\n" +
+    "  Serve a read-only dashboard on 127.0.0.1. Omit the port to let the OS choose.\n" +
+    "  --unit opens it showing tokens (default) or list-price US dollars; the page's\n" +
+    "  Tokens/Dollars toggle and its U key switch between them.",
   "usage sync": "Usage: ib usage sync\n  Publish the last local scan and pull paired installs' latest snapshots through ib watch,\n  without asking them to scan.",
   "usage scan":
     "Usage: ib usage scan [--peers] [--json] [--repo <repo>] [--since YYYY-MM-DD] [--timezone <IANA zone>]\n" +
@@ -1036,7 +1040,7 @@ function printUsage(): void {
   console.log("  export-logs [<machine>]  Copy ib watch logs and coordinator status from this machine and its peers (--out <dir>)");
   console.log("  usage scan [--peers] Import local usage history; with --peers, also scan and fetch connected peers");
   console.log("  usage sync           Pull paired installs' latest usage snapshots without rescanning them");
-  console.log("  usage web            Browse historical token usage on localhost");
+  console.log("  usage web            Browse historical token usage and cost on localhost");
   console.log("");
   console.log("Agent Lifecycle:");
   console.log("  new-agent, new      Spawn a new agent");

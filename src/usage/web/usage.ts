@@ -1,5 +1,5 @@
-import { DEFAULT_USAGE_TIMEZONE, dimensions, periodOrdinal, periodStart, type Bucket, type Dimension, type Interval,
-  type WebUsageResult } from "../web-contract";
+import { bucketSize, DEFAULT_USAGE_TIMEZONE, dimensions, periodOrdinal, periodStart, units, type Bucket, type Dimension,
+  type Interval, type Unit, type WebUsageResult } from "../web-contract";
 
 const labels: Record<Dimension, string> = {
   harness: "Harness", model: "Observed model", agentType: "Agent type", role: "Role",
@@ -63,10 +63,31 @@ const previous = get<HTMLButtonElement>("previous");
 const next = get<HTMLButtonElement>("next");
 const number = new Intl.NumberFormat();
 const compact = new Intl.NumberFormat(undefined, { notation: "compact" });
+const cents = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD" });
+const fraction = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", maximumSignificantDigits: 3 });
+const compactDollars = new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", notation: "compact" });
 const token = (value: number | null) => value === null ? "—" : number.format(value);
-const primary = (value: number | null, missing: number) => `${token(value)}${value !== null && missing ? "*" : ""}`;
-const formatPair = (bucket: Bucket) =>
-  `${primary(bucket.tokens.input, bucket.missingInput)} / ${primary(bucket.tokens.output, bucket.missingOutput)}`;
+// Amounts under a dime keep three significant digits, so a cheap day is not "$0.00".
+const dollars = (value: number | null) =>
+  value === null ? "—" : value === 0 || value >= .1 ? cents.format(value) : fraction.format(value);
+const amountText = (value: number | null, unit: Unit) => unit === "usd" ? dollars(value) : token(value);
+type Side = "input" | "output";
+const amount = (bucket: Bucket, side: Side, unit: Unit) => (unit === "usd" ? bucket.cost : bucket.tokens)[side];
+// A dollar total is also partial when some of its events have no list price.
+const partial = (bucket: Bucket, side: Side, unit: Unit) =>
+  (side === "input" ? bucket.missingInput : bucket.missingOutput) > 0 || (unit === "usd" && bucket.unpriced > 0);
+const primary = (bucket: Bucket, side: Side, unit: Unit) => {
+  const value = amount(bucket, side, unit);
+  return `${amountText(value, unit)}${value !== null && partial(bucket, side, unit) ? "*" : ""}`;
+};
+const formatPair = (bucket: Bucket, unit: Unit) => `${primary(bucket, "input", unit)} / ${primary(bucket, "output", unit)}`;
+const unitWords: Record<Unit, { noun: string; pairs: string; legend: [string, string] }> = {
+  tokens: { noun: "tokens", pairs: "Token pairs show input / output.", legend: ["Input", "Output"] },
+  usd: {
+    noun: "cost", pairs: "Cost pairs show input / output in US dollars at list prices.",
+    legend: ["Input cost (incl. cache)", "Output cost"],
+  },
+};
 const displayValue = (value: string) => ({
   claude: "Claude Code", codex: "Codex", agy: "agy", unknown: "Unknown",
   openai: "OpenAI", google: "Google", anthropic: "Anthropic", "lm-studio": "LM Studio",
@@ -143,7 +164,7 @@ const minBar = 7;
 const barGap = 2;
 
 function drawPeriods(data: WebUsageResult, start: string | null, end: string | null) {
-  const { periods, interval, split } = data;
+  const { periods, interval, split, unit } = data;
   const context = chart.getContext("2d");
   if (!context) return;
   const available = chartScroll.clientWidth;
@@ -171,15 +192,17 @@ function drawPeriods(data: WebUsageResult, start: string | null, end: string | n
   const right = width - 10;
   const slotWidth = (right - left) / slots;
   const parts = (period: (typeof periods)[number]) => split ? period.parts! : [period];
+  // The smallest scale is one token or one cent.
+  const floor = unit === "usd" ? .01 : 1;
   const peak = periods.reduce((max, period) => parts(period).reduce((most, bucket) =>
-    Math.max(most, (bucket?.tokens.input ?? 0) + (bucket?.tokens.output ?? 0)), max), 1);
+    Math.max(most, bucket ? bucketSize(bucket, unit) : 0), max), floor);
   const y = (value: number) => bottom - value / peak * (bottom - top);
 
   context.textAlign = "right";
-  for (const value of (peak === 1 ? [0, 1] : [0, peak / 2, peak])) {
+  for (const value of (peak === floor ? [0, floor] : [0, peak / 2, peak])) {
     const height = y(value);
     context.fillStyle = "#49616d";
-    context.fillText(compact.format(value), left - 7, height + 3);
+    context.fillText((unit === "usd" ? compactDollars : compact).format(value), left - 7, height + 3);
     context.strokeStyle = "#d7e2e3";
     context.beginPath();
     context.moveTo(left, height);
@@ -196,8 +219,8 @@ function drawPeriods(data: WebUsageResult, start: string | null, end: string | n
     for (const [index, bucket] of parts(period).entries()) {
       if (!bucket) continue;
       const x = center - groupWidth / 2 + index * (barWidth + gap);
-      const input = bucket.tokens.input ?? 0;
-      const output = bucket.tokens.output ?? 0;
+      const input = amount(bucket, "input", unit) ?? 0;
+      const output = amount(bucket, "output", unit) ?? 0;
       // A split bar takes its series color, with a lighter shade for output.
       context.fillStyle = colors[index] ?? inputColor;
       context.fillRect(x, y(input), barWidth, bottom - y(input));
@@ -205,13 +228,15 @@ function drawPeriods(data: WebUsageResult, start: string | null, end: string | n
       context.globalAlpha = split ? .45 : 1;
       context.fillRect(x, y(input + output), barWidth, y(input) - y(input + output));
       context.globalAlpha = 1;
-      if (input === 0 && output === 0 && (bucket.tokens.input !== null || bucket.tokens.output !== null)) {
+      if (input === 0 && output === 0 && (amount(bucket, "input", unit) !== null || amount(bucket, "output", unit) !== null)) {
         context.fillRect(x, bottom - 1, barWidth, 2);
       }
+      // A cost tooltip also names the token counts behind it.
+      const line = (side: Side) => `${side === "input" ? "Input" : "Output"} ${primary(bucket, side, unit)}` +
+        (unit === "usd" ? ` · ${primary(bucket, side, "tokens")} tokens` : "");
       targets.push({ from: x - gap / 2, to: x + barWidth + gap / 2,
         text: `${periodLabel(period.start, interval)}${split ? ` · ${seriesName(data, index)}` : ""}\n` +
-          `Input ${primary(bucket.tokens.input, bucket.missingInput)}\n` +
-          `Output ${primary(bucket.tokens.output, bucket.missingOutput)}` });
+          `${line("input")}\n${line("output")}` });
     }
   }
   context.fillStyle = "#49616d";
@@ -247,7 +272,8 @@ function drawLegend(data: WebUsageResult) {
   };
   const colors = seriesPalette(data);
   if (!data.split) {
-    get("legend").replaceChildren(entry("Input", inputColor), entry("Output", outputColor));
+    const [input, output] = unitWords[data.unit].legend;
+    get("legend").replaceChildren(entry(input, inputColor), entry(output, outputColor));
     return;
   }
   const shade = document.createElement("small");
@@ -282,38 +308,69 @@ function render(data: WebUsageResult, params: URLSearchParams) {
     summarize(field);
   }
   timezone.value = data.timezone;
+  const { unit } = data;
+  showUnit(unit);
+  const usd = unit === "usd";
+  const { noun } = unitWords[unit];
   const { dated, undated } = data.totals;
-  get("input").textContent = primary(dated.tokens.input, dated.missingInput);
-  get("output").textContent = primary(dated.tokens.output, dated.missingOutput);
-  get("undated").textContent = formatPair(undated);
+  get("summary").setAttribute("aria-label", usd ? "Cost totals" : "Token totals");
+  get("input-heading").textContent = `Dated input ${noun}`;
+  get("output-heading").textContent = `Dated output ${noun}`;
+  get("input").textContent = primary(dated, "input", unit);
+  get("output").textContent = primary(dated, "output", unit);
+  const datedInput = amount(dated, "input", unit);
+  const datedOutput = amount(dated, "output", unit);
+  const datedTotal = datedInput === null && datedOutput === null ? null : (datedInput ?? 0) + (datedOutput ?? 0);
+  get("dated-total").textContent = `Input + output: ${amountText(datedTotal, unit)}` +
+    (datedTotal !== null && (partial(dated, "input", unit) || partial(dated, "output", unit)) ? "*" : "");
+  get("undated").textContent = formatPair(undated, unit);
   get("undated-count").textContent = `${number.format(undated.events)} events · input / output · outside calendar filters`;
   const included = ({ tokens }: typeof dated) =>
     `${token(tokens.cacheRead)} cache read, ${token(tokens.cacheWrite)} cache write, ${token(tokens.reasoning)} reasoning`;
-  get("included").textContent = `Cache and reasoning breakdowns · Dated: ${included(dated)} · Unknown date: ${included(undated)}. ` +
-    "Primary totals include these counters where the harness reported them together. — means missing. * marks a partial total.";
+  const cacheCosts = ({ cost }: typeof dated) => `${dollars(cost.cacheRead)} cache read, ${dollars(cost.cacheWrite)} cache write`;
+  get("included").textContent = usd
+    ? `Cache costs · Dated: ${cacheCosts(dated)} · Unknown date: ${cacheCosts(undated)}. ` +
+      `Input cost includes cache reads and writes; reasoning is billed as output. List prices checked ${data.pricing.asOf}; ` +
+      "cache writes use the 5-minute rate. — means missing. * marks a partial total: missing counters or models without a list price."
+    : `Cache and reasoning breakdowns · Dated: ${included(dated)} · Unknown date: ${included(undated)}. ` +
+      "Primary totals include these counters where the harness reported them together. — means missing. * marks a partial total.";
+  const unpriced = data.pricing.unpriced;
+  const unpricedNotice = get("unpriced");
+  unpricedNotice.hidden = !usd || !unpriced.length;
+  const named = unpriced.slice(0, 8).map(({ model, events }) =>
+    `${dimensionLabel("model", model)} (${number.format(events)} ${events === 1 ? "event" : "events"})`);
+  unpricedNotice.textContent = usd && unpriced.length
+    ? `No list price for ${named.join(", ")}${unpriced.length > named.length ? ` and ${unpriced.length - named.length} more` : ""}. ` +
+      "Their usage is left out of dollar totals."
+    : "";
   get("timezone-label").textContent = data.timezone;
   const { interval } = data;
   const { adjective, column } = periodNames[interval];
   for (const input of intervalInputs) input.checked = input.value === interval;
-  get("period-heading").textContent = `${adjective} tokens`;
-  chart.setAttribute("aria-label", `${adjective} input and output token chart`);
+  get("period-heading").textContent = usd ? `${adjective} cost (USD)` : `${adjective} tokens`;
+  chart.setAttribute("aria-label", `${adjective} input and output ${usd ? "cost" : "token"} chart`);
   get("period-summary").textContent = `${adjective} values`;
   get("period-region").setAttribute("aria-label", `${adjective} values`);
   get("period-label").textContent = column;
-  const charted = data.periods.some(({ tokens }) => tokens.input !== null || tokens.output !== null);
+  get("period-input").textContent = `Input ${noun}`;
+  get("period-output").textContent = `Output ${noun}`;
+  const charted = data.periods.some(period =>
+    amount(period, "input", unit) !== null || amount(period, "output", unit) !== null);
   chartScroll.hidden = get("legend").hidden = !charted;
   splitSelect.value = data.split?.dimension ?? "";
   get("series-label").hidden = !data.split;
   get("series-label").textContent = data.split ? labels[data.split.dimension] : "";
   drawLegend(data);
   get("period-data").hidden = !data.periods.length;
-  const partial = (interval === "week" || interval === "month") && (params.get("start") || params.get("end"))
+  const clipped = (interval === "week" || interval === "month") && (params.get("start") || params.get("end"))
     ? " The first and last periods count only days inside the date filters." : "";
   get("chart-note").textContent = !charted
-    ? dated.events ? "No dated input or output counters for these events." : "No dated events match."
-    : `Use ${adjective.toLowerCase()} values for exact counts.${interval === "week" ? " Weeks start on Monday." : ""}${partial}`;
-  const valueRow = (names: string[], { tokens, missingInput, missingOutput }: Bucket) =>
-    cellRow([...names, primary(tokens.input, missingInput), primary(tokens.output, missingOutput)], names.length);
+    ? !dated.events ? "No dated events match."
+      : usd ? "No dated events have counters and a list price." : "No dated input or output counters for these events."
+    : `Use ${adjective.toLowerCase()} values for exact ${usd ? "amounts" : "counts"}.` +
+      `${interval === "week" ? " Weeks start on Monday." : ""}${clipped}`;
+  const valueRow = (names: string[], bucket: Bucket) =>
+    cellRow([...names, primary(bucket, "input", unit), primary(bucket, "output", unit)], names.length);
   get("periods").replaceChildren(...data.periods.flatMap(period => {
     const name = periodLabel(period.start, interval);
     if (!data.split) return [valueRow([name], period)];
@@ -326,9 +383,12 @@ function render(data: WebUsageResult, params: URLSearchParams) {
     ? "no committed scan; run ib usage scan" : "no cached snapshot; run ib usage sync on that install, then here"})`).join("; ")}.` : "";
   const dimension = (params.get("group") || "model") as Dimension;
   group.value = dimension;
+  get("breakdown-note").textContent = unitWords[unit].pairs;
   get("breakdown").replaceChildren(...(data.breakdown.length ? data.breakdown.map(row => cellRow([
-    dimensionLabel(dimension, row.value, row.label), formatPair(row.dated), formatPair(row.undated),
+    dimensionLabel(dimension, row.value, row.label), formatPair(row.dated, unit), formatPair(row.undated, unit),
   ], 1)) : [emptyRow("No matching events.", 3)]));
+  get("sessions-dated").textContent = `Dated input / output ${noun}`;
+  get("sessions-undated").textContent = `Unknown-date input / output ${noun}`;
   get("session-count").textContent = `${number.format(data.sessionCount)} matching`;
   get("sessions").replaceChildren(...(data.sessions.length ? data.sessions.map(row => cellRow([
     [row.sessionId, row.machine],
@@ -336,7 +396,7 @@ function render(data: WebUsageResult, params: URLSearchParams) {
     [displayValue(row.harness), row.models.map(value => dimensionLabel("model", value)).join(", "), row.providers.map(displayValue).join(", ")],
     [row.owners.join(", "), row.roles.map(value => dimensionLabel("role", value)).join(", "),
       row.agentTypes.map(value => dimensionLabel("agentType", value)).join(", ")],
-    row.lastDay ?? "—", formatPair(row.dated), formatPair(row.undated),
+    row.lastDay ?? "—", formatPair(row.dated, unit), formatPair(row.undated, unit),
   ], 5)) : [emptyRow("No matching sessions.", 7)]));
   get("page").textContent = `Page ${number.format(data.page)} of ${number.format(data.pages)}`;
   previous.disabled = data.page <= 1;
@@ -415,11 +475,50 @@ async function load(params: URLSearchParams) {
   }
 }
 
+// The unit is outside the filter form, so Reset keeps it. `ib usage web --unit`
+// and a reload open the page in the unit named by the address.
+const unitGroup = get("unit");
+const unitInputs = Array.from(unitGroup.querySelectorAll<HTMLInputElement>("input[name=unit]"));
+const requested = new URLSearchParams(location.search).get("unit") as Unit;
+let unit: Unit = units.includes(requested) ? requested : "tokens";
+function showUnit(next: Unit) {
+  unit = next;
+  for (const input of unitInputs) input.checked = input.value === next;
+  const url = new URL(location.href);
+  if (next === "tokens") url.searchParams.delete("unit");
+  else url.searchParams.set("unit", next);
+  // The fragment keeps the access token.
+  if (url.href !== location.href) history.replaceState(null, "", url);
+}
+const withUnit = (params: URLSearchParams) => {
+  if (unit === "tokens") params.delete("unit");
+  else params.set("unit", unit);
+  return params;
+};
+
 function apply() {
   const params = new URLSearchParams();
   new FormData(form).forEach((value, key) => { if (value) params.append(key, String(value)); });
-  void load(params);
+  void load(withUnit(params));
 }
+
+// Switching the unit keeps the applied filters, like paging does.
+function switchUnit(next: Unit) {
+  showUnit(next);
+  if (shown) void load(withUnit(new URLSearchParams(shown.params)));
+  else apply();
+}
+unitGroup.addEventListener("change", () => switchUnit(unitInputs.find(input => input.checked)?.value as Unit ?? "tokens"));
+document.addEventListener("keydown", event => {
+  if (event.key.toLowerCase() !== "u" || event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
+  const target = event.target as HTMLElement;
+  const typing = target instanceof HTMLSelectElement || target instanceof HTMLTextAreaElement || target.isContentEditable ||
+    (target instanceof HTMLInputElement && target.type !== "radio" && target.type !== "checkbox");
+  if (typing) return;
+  event.preventDefault();
+  switchUnit(unit === "usd" ? "tokens" : "usd");
+});
+showUnit(unit);
 
 function movePage(delta: number) {
   if (!shown) return;

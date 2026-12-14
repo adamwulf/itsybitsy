@@ -56,6 +56,15 @@ export interface Tokens {
   reasoning: number | null;
 }
 
+/** US dollars at list prices (`src/usage/pricing.ts`). Like `Tokens.input`,
+ * `input` includes the cost of cache reads and cache writes. */
+export interface Cost {
+  input: number | null;
+  output: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+}
+
 export interface UsageFreshness {
   scanCompletedAt: string;
   fetchedAt: string | null;

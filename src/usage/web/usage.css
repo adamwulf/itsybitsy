@@ -41,7 +41,10 @@ button:disabled { opacity: .52; cursor: default; }
 button[type="submit"] { background: var(--input); color: #fff; border-color: var(--input); }
 button[type="submit"]:hover { background: #105650; }
 .actions, .pagination { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
-#status { margin-left: auto; text-align: right; }
+.masthead-side { display: grid; justify-items: end; gap: 6px; margin-left: auto; }
+.unit-toggle .segmented label { font-size: .9rem; padding: 4px 14px; }
+kbd { padding: 0 5px; border: 1px solid #bacbd0; border-bottom-width: 2px; border-radius: 4px; font: .75rem/1.5 ui-monospace, monospace; color: var(--muted); background: white; }
+#status { text-align: right; }
 #status.error { color: #922d29; font-weight: 600; }
 #results { display: grid; gap: 14px; margin-top: 16px; }
 .summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }

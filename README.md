@@ -365,7 +365,7 @@ Agent coverage describes the agents created in the reporting window. Session mat
 
 The JSON report's `claudeCostEstimates` section includes the latest recorded estimate per session, with per-model costs and cache-write durations when available. Each estimate covers the session's lifetime, including spend Claude restored from earlier history. `--repo` scopes the estimates and `--since` applies to token totals. Use provider invoices for billed spend.
 
-Run `ib usage web` and open the full URL it prints in your browser. The read-only dashboard uses the latest committed local scan and cached snapshots from paired peers, including peers that are offline. It works with `ib watch` closed.
+Run `ib usage web` and open the full URL it prints in your browser. The read-only dashboard uses the latest committed local scan and cached snapshots from paired peers, including peers that are offline. It works with `ib watch` closed. Its Tokens/Dollars toggle (or the U key) switches every total, chart and table between token counts and list-price US dollars, so models with very different token counts compare on cost; `ib usage web --unit usd` opens it in dollars. Prices come from the table in `src/usage/pricing.ts`, and the page names any model without a price.
 
 `ib pull <repo>` fast-forwards main from each remote, or rebases it with `--rebase-merges` when it has diverged. It never forces, never rebases away commits another remote's main already has, and does nothing with uncommitted changes. A conflicted rebase is aborted; add `--interactive` to leave it in progress, with the conflicted files and next steps printed.
 

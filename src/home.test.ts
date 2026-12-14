@@ -1,12 +1,29 @@
-import { test, expect, afterEach } from "bun:test";
+import { test, expect, afterEach, beforeAll, afterAll } from "bun:test";
 import { homedir } from "os";
-import { userHome, setUserHome, resetUserHome } from "./home";
+import { userHome, setUserHome, resetUserHome, setDefaultUserHome } from "./home";
 
 // These tests mutate process.env.HOME directly to exercise the seam's fallback
 // arms. Each case saves and restores the original value in a finally block, and
 // the afterEach clears any test override, so nothing leaks between tests.
 afterEach(() => {
   resetUserHome();
+});
+
+// The preload's temporary default would otherwise shadow the fallback arms.
+let testDefault: string | undefined;
+beforeAll(() => { testDefault = setDefaultUserHome(undefined); });
+afterAll(() => { setDefaultUserHome(testDefault); });
+
+test("resetUserHome returns to the default home, which outranks HOME", () => {
+  setDefaultUserHome("/tmp/default-home");
+  try {
+    setUserHome("/tmp/override-home");
+    expect(userHome()).toBe("/tmp/override-home");
+    resetUserHome();
+    expect(userHome()).toBe("/tmp/default-home");
+  } finally {
+    setDefaultUserHome(undefined);
+  }
 });
 
 test("userHome returns the test override when set", () => {

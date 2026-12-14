@@ -14,8 +14,9 @@
  *
  * Resolution order:
  *   1. the test override, when set via {@link setUserHome};
- *   2. `process.env.HOME`, when it is a non-empty string;
- *   3. `os.homedir()`.
+ *   2. the test-run default, when set via {@link setDefaultUserHome};
+ *   3. `process.env.HOME`, when it is a non-empty string;
+ *   4. `os.homedir()`.
  *
  * The `process.env.HOME || homedir()` step uses `||` (not `??`) on purpose: an
  * empty-string `$HOME` (env -i, systemd units, some sandboxes) must fall back
@@ -29,12 +30,27 @@ import { homedir, userInfo } from "os";
 let overrideHome: string | undefined;
 let overrideAccountHome: string | undefined;
 
+/** What {@link resetUserHome} returns to (undefined = the real home). */
+let defaultHome: string | undefined;
+
 /**
  * Resolve the current user's home directory. See the module header for the
  * resolution order and the empty-`$HOME` rationale.
  */
 export function userHome(): string {
-  return overrideHome ?? (process.env.HOME || homedir());
+  return overrideHome ?? defaultHome ?? (process.env.HOME || homedir());
+}
+
+/**
+ * Replace the real home for the rest of this process, including after
+ * {@link resetUserHome}. test-preload.ts sets a temporary directory, so a test
+ * with no override of its own never reaches the developer's files. Returns the
+ * previous default.
+ */
+export function setDefaultUserHome(path: string | undefined): string | undefined {
+  const previous = defaultHome;
+  defaultHome = path;
+  return previous;
 }
 
 /** Override the user home directory for testing. */
@@ -51,5 +67,5 @@ export function resetUserHome(): void {
 
 /** Account-owned policy and protected paths must follow the OS account. */
 export function accountHome(): string {
-  return overrideAccountHome ?? userInfo().homedir;
+  return overrideAccountHome ?? defaultHome ?? userInfo().homedir;
 }

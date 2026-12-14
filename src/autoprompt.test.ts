@@ -8,6 +8,7 @@ import { enqueueOutbox, readOutbox } from "./outbox";
 import { drainOutbox, setSendSpawnRunner, resetSendSpawnRunner } from "./ib-commands";
 import { spawnCtx as tmuxPollerSpawnCtx } from "./tmux-poller";
 import { IB_COORDINATOR_SESSION } from "./coordinator";
+import { setUserHome, resetUserHome } from "./home";
 import { isCodexApiError } from "./parse-state";
 import { WATCHDOG_SENTINEL } from "./watchdog";
 import {
@@ -421,14 +422,12 @@ describe("resolveAutopromptConfig", () => {
 
 describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox delivery gating", () => {
   let tempRepo: string;
-  let origHome: string | undefined;
   let fakeHome: string;
 
   beforeEach(() => {
     tempRepo = mkdtempSync(join(tmpdir(), "ib-autoprompt-repo-"));
     fakeHome = mkdtempSync(join(tmpdir(), "ib-autoprompt-sys-"));
-    origHome = process.env.HOME;
-    process.env.HOME = fakeHome;
+    setUserHome(fakeHome);
   });
 
   afterEach(() => {
@@ -437,8 +436,7 @@ describe("checkAndAutoprompt, session clear, persistDirty retry, and outbox deli
     autopromptSenderCtx.reset();
     resetSendSpawnRunner();
     tmuxPollerSpawnCtx.reset();
-    if (origHome === undefined) delete process.env.HOME;
-    else process.env.HOME = origHome;
+    resetUserHome();
     rmSync(tempRepo, { recursive: true, force: true });
     rmSync(fakeHome, { recursive: true, force: true });
   });

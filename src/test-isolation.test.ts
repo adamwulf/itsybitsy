@@ -35,6 +35,8 @@ import { codexLiveSpawnCtx, fetchCodexLiveUsage } from "./codex-live-usage";
 import { cloneRepoSpawnCtx, readOriginUrl } from "./clone-repo";
 import { orphanScanSpawnCtx, scanAndKillOrphans } from "./agent-lifecycle";
 import { isPidAliveCtx, killPidCtx } from "./agents";
+import { accountHome, userHome } from "./home";
+import { userInfo } from "os";
 import type { SpawnFn } from "./types";
 
 function streamOf(text: string): ReadableStream<Uint8Array> {
@@ -47,6 +49,12 @@ function streamOf(text: string): ReadableStream<Uint8Array> {
 }
 
 const target = tmuxSessionTarget(IB_COORDINATOR_SESSION); // "=ib-coordinator:"
+
+test("a test with no home override gets a temporary home, not the developer's", () => {
+  expect(userHome()).toContain("ib-test-home-");
+  expect(userHome()).not.toBe(userInfo().homedir);
+  expect(accountHome()).toBe(userHome());
+});
 
 /**
  * Representative command arrays for the four dangerous classes, all aimed at the

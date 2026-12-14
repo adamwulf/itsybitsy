@@ -2047,19 +2047,16 @@ describe("handleAddPermission", () => {
 describe("handleAddPermission spawn toggle re-seals (A4 G3)", () => {
   let repoDir: string;
   let homeDir: string;
-  let originalHome: string | undefined;
 
   beforeEach(async () => {
     repoDir = await mkdtemp(join(tmpdir(), "aa-toggle-seal-"));
     homeDir = await mkdtemp(join(tmpdir(), "aa-toggle-home-"));
-    originalHome = process.env.HOME;
-    process.env.HOME = homeDir; // isolate the seal dir into the sandbox
+    setUserHome(homeDir); // isolate the seal dir into the sandbox
   });
 
   afterEach(async () => {
     resetSealDirectWriteForTesting();
-    if (originalHome === undefined) delete process.env.HOME;
-    else process.env.HOME = originalHome;
+    resetUserHome();
     await rm(repoDir, { recursive: true, force: true });
     await rm(homeDir, { recursive: true, force: true });
   });

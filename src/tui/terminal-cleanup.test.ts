@@ -54,6 +54,8 @@ for (const termination of ["SIGTERM", "SIGHUP", "SIGINT", "normal", "graceful"] 
     `;
     const child = Bun.spawn([process.execPath, "--eval", script], {
       cwd: import.meta.dir,
+      // Carries the preload's IB_WATCH_LOG_PATH: the child's terminal logs.
+      env: { ...process.env },
       stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
     let output = "";

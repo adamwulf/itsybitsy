@@ -1,9 +1,11 @@
 const COMMITTED = "usage scan committed";
 
+/** A peer-requested scan publishes its result, so the requester can fetch it next. */
 export async function runUsageScanWorker(args: string[]): Promise<void> {
   if (args.length) throw new Error("The usage scan worker takes no arguments");
-  const { defaultScanOptions, scanUsage } = await import("./scan");
+  const [{ defaultScanOptions, scanUsage }, { publishUsageSnapshot }] = await Promise.all([import("./scan"), import("./snapshot")]);
   await scanUsage(defaultScanOptions());
+  if (!await publishUsageSnapshot()) throw new Error("No committed usage scan to publish");
   console.log(COMMITTED);
 }
 

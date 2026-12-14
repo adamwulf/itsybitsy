@@ -2,8 +2,9 @@ import { join, resolve } from "node:path";
 import { userHome } from "./home";
 import { defaultScanOptions, scanUsage, type ScanOptions } from "./usage/scan";
 import type { UsageReport } from "./usage/report";
-import type { Harness, Tokens } from "./usage/types";
-import { handoffUsageScan } from "./peers/peer-outbox";
+import { publishUsageSnapshot } from "./usage/snapshot";
+import type { Harness, Tokens, UsageFreshness } from "./usage/types";
+import { handoffUsageScan, handoffUsageSnapshot } from "./peers/peer-outbox";
 import { readConnectedPeerSnapshot } from "./peers/remote-agents";
 import { singleLine } from "./peers/single-line";
 import { readPeers, shortPeerId } from "./peers/store";
@@ -135,7 +136,7 @@ export function formatUsageReport(report: UsageReport): string {
   return lines.join("\n");
 }
 
-type PeerScanResult = { id: string; name: string } & ({ ok: true } | { ok: false; error: string });
+type PeerScanResult = { id: string; name: string } & ({ ok: true; snapshot: UsageFreshness } | { ok: false; error: string });
 
 const errorText = (err: unknown) => singleLine(err instanceof Error ? err.message : String(err));
 
@@ -150,38 +151,77 @@ async function scanConnectedPeers(): Promise<{ peers: PeerScanResult[]; peerErro
     if (paired?.length === 0) return { peers: [] };
     return { peers: [], peerError: "Could not read connected peers from the endpoint-owning ib watch" };
   }
+  // A peer publishes each scan it commits. Fetch it as soon as that peer finishes.
+  // Ctrl+C still ends the command, so the fetch needs no abort of its own.
+  const signal = new AbortController().signal;
   const peers = await Promise.all(connected.map(async ({ id, name }): Promise<PeerScanResult> => {
-    const result = await handoffUsageScan(id, name);
-    return result.ok ? { id, name, ok: true } : { id, name, ok: false, error: singleLine(result.stderr) };
+    const scan = await handoffUsageScan(id, name);
+    if (!scan.ok) return { id, name, ok: false, error: singleLine(scan.stderr) };
+    const pulled = await handoffUsageSnapshot(id, name, signal);
+    if (!pulled.ok) {
+      return { id, name, ok: false, error: `Usage scan committed, but fetching its snapshot failed: ${singleLine(pulled.stderr || "no result from ib watch")}` };
+    }
+    return { id, name, ok: true, snapshot: JSON.parse(pulled.stdout) as UsageFreshness };
   }));
   return { peers };
 }
 
+type Publication = { published: UsageFreshness } | { publishError: string };
+
+/** Each committed scan replaces this install's publication, so paired peers
+ * always fetch the latest scan. */
+async function publish(): Promise<Publication> {
+  try {
+    const published = await publishUsageSnapshot();
+    return published ? { published } : { publishError: "No committed usage scan to publish" };
+  } catch (err) {
+    return { publishError: errorText(err) };
+  }
+}
+
+const scanTimes = ({ scanCompletedAt, fetchedAt }: UsageFreshness) =>
+  `scan ${scanCompletedAt}${fetchedAt ? `, fetched ${fetchedAt}` : ""}`;
+
+function printPublication(publication: Publication): void {
+  if ("published" in publication) console.log(`Published for paired peers (${scanTimes(publication.published)})`);
+  else console.error(`Usage scan committed, but publishing it for paired peers failed: ${publication.publishError}`);
+}
+
 export async function runUsageScan(args: string[]): Promise<number> {
   const { peers: scanPeers, ...options } = parseUsageScanArgs(args);
-  const localScan = () => scanUsage(options, message => console.error(message));
+  const localScan = async () => {
+    const report = await scanUsage(options, message => console.error(message));
+    return { report, ...await publish() };
+  };
   if (!scanPeers) {
-    const report = await localScan();
-    console.log(options.json ? JSON.stringify(report) : formatUsageReport(report));
-    return 0;
+    const { report, ...publication } = await localScan();
+    if (options.json) console.log(JSON.stringify({ ...report, ...publication }));
+    else {
+      console.log(formatUsageReport(report));
+      printPublication(publication);
+    }
+    return "publishError" in publication ? 1 : 0;
   }
 
   const [remote, local] = await Promise.all([
     scanConnectedPeers(),
-    localScan().then(report => ({ report }), err => ({ localError: errorText(err) })),
+    localScan().catch(err => ({ localError: errorText(err) })),
   ]);
   if (options.json) {
-    console.log(JSON.stringify({ ...("report" in local ? local.report : local), ...remote }));
+    const { report, ...rest } = "report" in local ? local : { report: {}, ...local };
+    console.log(JSON.stringify({ ...report, ...rest, ...remote }));
   } else {
-    if ("report" in local) console.log(formatUsageReport(local.report));
-    else console.error(`Usage scan failed: ${local.localError}`);
+    if ("report" in local) {
+      console.log(formatUsageReport(local.report));
+      printPublication(local);
+    } else console.error(`Usage scan failed: ${local.localError}`);
     if (remote.peerError) console.error(remote.peerError);
     else if (!remote.peers.length) console.log("No connected peers.");
     for (const peer of remote.peers) {
       const label = `${singleLine(peer.name)} (${shortPeerId(peer.id)})`;
-      if (peer.ok) console.log(`${label}: usage scan committed`);
+      if (peer.ok) console.log(`${label}: usage scan committed; snapshot fetched (${scanTimes(peer.snapshot)})`);
       else console.error(`${label}: ${peer.error}`);
     }
   }
-  return "localError" in local || remote.peerError || remote.peers.some(peer => !peer.ok) ? 1 : 0;
+  return "localError" in local || "publishError" in local || remote.peerError || remote.peers.some(peer => !peer.ok) ? 1 : 0;
 }

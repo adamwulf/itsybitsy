@@ -3771,7 +3771,7 @@ test("a paired usage scan admits only the fixed operation and keeps local errors
   }
 });
 
-test("usage scan CLI collects committed results from the peers connected at startup", async () => {
+test("usage scan CLI collects committed results and fetches snapshots from the peers connected at startup", async () => {
   const local = await createCliFixture();
   const first = await createCliFixture();
   const second = await createCliFixture();
@@ -3785,7 +3785,9 @@ test("usage scan CLI collects committed results from the peers connected at star
   const conn = new Map<string, MemoryConnection>();
   const requests: Array<{ id: string; finish: ReturnType<typeof gate<void>>; committed: boolean }> = [];
   const pending = new Set<Promise<unknown>>();
-  const { service, endpoint, clock } = makeService({ pollOutbox: createPeerOutboxPoll(), writeRemoteAgents });
+  const { service, endpoint, clock } = makeService({
+    pollOutbox: createPeerOutboxPoll(), writeRemoteAgents, usageCache: new UsagePeerCache(),
+  });
   const countRuns = (index: string) => {
     using db = new Database(index, { readonly: true });
     return db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM scan_runs").get()!.count;
@@ -3820,6 +3822,7 @@ test("usage scan CLI collects committed results from the peers connected at star
       void serveTrustedConnection(link.b, {
         setTimer: clock.setTimer, peerName: async () => "Local", log: () => {},
         snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+        publishedUsagePath: () => publishedUsagePath(usageDirectory(fixture.home)),
         scanUsage: async () => {
           const finish = gate<void>();
           const request = { id, finish, committed: false };
@@ -3848,10 +3851,18 @@ test("usage scan CLI collects committed results from the peers connected at star
     waitOn(secondId).resolve();
     const success = await firstRun.run;
     expect(success.exitCode).toBe(0);
+    const fetched = { scanCompletedAt: expect.any(String), fetchedAt: expect.any(String) };
     expect(JSON.parse(success.stdout)).toMatchObject({
       window: { timezone: "UTC" },
-      peers: [{ id: ID_REMOTE, name: "First", ok: true }, { id: secondId, name: "Second", ok: true }],
+      published: { scanCompletedAt: expect.any(String), fetchedAt: null },
+      peers: [{ id: ID_REMOTE, name: "First", ok: true, snapshot: fetched }, { id: secondId, name: "Second", ok: true, snapshot: fetched }],
     });
+    // Each peer's scan published its own history, which this install now holds.
+    for (const [id, total] of [[ID_REMOTE, 7], [secondId, null]] as const) {
+      using cached = new Database(peerUsagePath(id), { readonly: true });
+      expect(cached.query("SELECT SUM(output) AS total FROM usage_events").get()).toEqual({ total });
+    }
+    expect(await Bun.file(publishedUsagePath()).exists()).toBe(true);
     expect(countRuns(indexOf(first))).toBe(1);
     expect(countRuns(indexOf(second))).toBe(1);
     {
@@ -3871,7 +3882,8 @@ test("usage scan CLI collects committed results from the peers connected at star
     const failure = await secondRun.run;
     expect(failure.exitCode).toBe(1);
     expect(JSON.parse(failure.stdout).peers).toEqual([
-      { id: ID_REMOTE, name: "First", ok: false, error: "fixture scan failure" }, { id: secondId, name: "Second", ok: true },
+      { id: ID_REMOTE, name: "First", ok: false, error: "fixture scan failure" },
+      { id: secondId, name: "Second", ok: true, snapshot: fetched },
     ]);
 
     requests.length = 0;
@@ -3887,13 +3899,11 @@ test("usage scan CLI collects committed results from the peers connected at star
       localError: expect.stringContaining("missing"),
       peers: [
         { id: ID_REMOTE, name: "First", ok: false, error: expect.stringContaining("outcome unknown") },
-        { id: secondId, name: "Second", ok: true },
+        { id: secondId, name: "Second", ok: true, snapshot: fetched },
       ],
     });
     expect(countRuns(indexOf(second))).toBe(3);
     expect(endpoint.connects).toContain(offlineId);
-    expect(await Bun.file(publishedUsagePath()).exists()).toBe(false);
-    expect(await Bun.file(peerUsagePath(secondId)).exists()).toBe(false);
 
     await service.shutdown();
     const plain = await local.run(["usage", "scan", "--json"]);

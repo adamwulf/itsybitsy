@@ -1410,15 +1410,20 @@ export async function main() {
         }
         break;
       }
-      if (args[1] !== "scan") {
+      if (args[1] !== "scan" && args[1] !== "scan-worker") {
         console.error(`Unknown usage subcommand ${args[1]}`);
         process.exitCode = 1;
         break;
       }
       try {
-        const { runUsageScan } = await import("./usage-command");
-        const code = await runUsageScan(args.slice(2));
-        if (code !== 0) process.exitCode = code;
+        if (args[1] === "scan-worker") {
+          const { runUsageScanWorker } = await import("./usage/remote-scan");
+          await runUsageScanWorker(args.slice(2));
+        } else {
+          const { runUsageScan } = await import("./usage-command");
+          const code = await runUsageScan(args.slice(2));
+          if (code !== 0) process.exitCode = code;
+        }
       } catch (err) {
         console.error(`Usage scan failed: ${err instanceof Error ? err.message : String(err)}`);
         process.exitCode = 1;

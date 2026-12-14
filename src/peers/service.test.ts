@@ -3825,8 +3825,9 @@ test("usage scan CLI collects committed results from the peers connected at star
           const request = { id, finish, committed: false };
           requests.push(request);
           await finish.promise;
-          const result = await fixture.run(["usage", "scan", "--json"]);
+          const result = await fixture.run(["usage", "scan-worker"]);
           if (result.exitCode !== 0) throw new Error(result.stderr);
+          expect(result.stdout.trim()).toBe("usage scan committed");
           request.committed = true;
         },
       });

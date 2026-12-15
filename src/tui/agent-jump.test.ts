@@ -196,25 +196,39 @@ describe("@ jump: the list (SPEC §20.5)", () => {
     expect(d.allItems[0]).toBe(`coordinator  ${"running".padEnd(16)}   5m  (system coordinator)`);
   });
 
-  test("the V filter's running-only view hides the stopped agents, local and remote, as the tree does", () => {
+  test("the V filter's running-only view does not narrow the list: the stopped agents, local and remote, are listed", () => {
     const { locals, links } = fixture();
+    const unfiltered = jumpCtx(treeOf(Object.values(locals), links)).open().allItems;
     const tree = treeOf(Object.values(locals), links);
     tree.setRepoFilter("running-only");
     const d = jumpCtx(tree).open();
-    const agents = d.allItems.slice(3).map(nameOf);
-    expect(agents).toEqual(["alpha/worker-1", "Laptop A/alpha/worker-1", "Laptop A/beta/worker-1", "beta/beta-1", "Laptop A/gamma/g-1"]);
-    expect(agents).toEqual(visibleAgentNames(tree));
+    expect(d.allItems).toEqual(unfiltered);
+    expect(d.allItems.slice(3).map(nameOf)).toEqual([
+      "alpha/worker-1", "Laptop A/alpha/worker-1", "alpha/local-2", "Laptop B/alpha/worker-1",
+      "Laptop A/beta/worker-1", "beta/beta-1", "Laptop A/gamma/g-1",
+    ]);
+    // The tree itself still hides them.
+    expect(visibleAgentNames(tree)).toEqual(["alpha/worker-1", "Laptop A/alpha/worker-1", "Laptop A/beta/worker-1", "beta/beta-1", "Laptop A/gamma/g-1"]);
   });
 
-  test("the Favorites tab lists only the favorites, local and remote, as the tree does", () => {
+  test("the V filter's non-empty view does not narrow the list: an empty repo's header is listed", () => {
+    const { locals } = fixture();
+    const tree = treeOf([locals.worker], []);
+    tree.setRepoFilter("non-empty");
+    expect(tree.visibleList.some((f) => f.kind === "repo-header" && f.repoName === "beta")).toBe(false);
+    expect(jumpCtx(tree).open().allItems).toContain("beta/  (repo)");
+  });
+
+  test("the Favorites tab does not narrow the list: every agent, local and remote, is listed", () => {
     const { locals, links } = fixture();
+    const unfiltered = jumpCtx(treeOf(Object.values(locals), links)).open().allItems;
     const tree = treeOf(Object.values(locals), links);
     tree.addFavorite("studio/alpha/worker-1");
     tree.addFavorite("Laptop B/alpha/worker-1");
     const d = jumpCtx(tree, { sidebarMode: "favorites" }).open();
-    const agents = d.allItems.filter((item) => !item.startsWith("coordinator") && !item.endsWith("(repo)")).map(nameOf);
-    expect(agents).toEqual(["alpha/worker-1", "Laptop B/alpha/worker-1"]);
-    expect(agents).toEqual(visibleAgentNames(tree));
+    expect(d.allItems).toEqual(unfiltered);
+    // The tree itself still shows only the favorites.
+    expect(visibleAgentNames(tree)).toEqual(["alpha/worker-1", "Laptop B/alpha/worker-1"]);
   });
 
   test("opens with only remote agents in the tree", () => {
@@ -396,5 +410,61 @@ describe("@ jump: choosing an agent selects exactly its row (SPEC §17.3, §20.5
     expect(j.calls).toEqual([]);
     expect(tree.selection).toBeNull();
     expect(j.ctx.sidebarMode).toBe("teams");
+  });
+});
+
+describe("@ jump: choosing a row a view filter hides selects it, and the tree shows it (SPEC §17.3)", () => {
+  const HIDDEN = [
+    { name: "alpha/local-2", key: "studio/alpha/local-2", where: "local" },
+    { name: "Laptop B/alpha/worker-1", key: "Laptop B/alpha/worker-1", where: "remote" },
+  ] as const;
+
+  for (const target of HIDDEN) {
+    test(`${target.name}, stopped, under running-only`, () => {
+      const { locals, links } = fixture();
+      const tree = treeOf(Object.values(locals), links);
+      tree.setRepoFilter("running-only");
+      expect(visibleAgentNames(tree)).not.toContain(target.name);
+      const j = jumpCtx(tree);
+      const d = j.open();
+      d.onSelect(d.allItems.findIndex((item) => nameOf(item) === target.name));
+
+      expect(j.notices).toEqual([]);
+      expect(j.calls).toEqual(["focus:agent-tree", "source:agents", "sync", "mode:AGENT LOG", "render"]);
+      expect(selectedAgentHandle(j.ctx)?.key).toBe(target.key);
+      expect(selectedAgentHandle(j.ctx)?.where).toBe(target.where);
+      // The filter stays on; the selected-row carve-out shows the row.
+      expect(tree.repoFilter).toBe("running-only");
+      expect(visibleAgentNames(tree)).toContain(target.name);
+    });
+  }
+
+  test("a non-favorite from the Favorites tab: selected, shown, and the tab stays", () => {
+    const { locals, links } = fixture();
+    const tree = treeOf(Object.values(locals), links);
+    tree.addFavorite("studio/alpha/worker-1");
+    const j = jumpCtx(tree, { sidebarMode: "favorites" });
+    const d = j.open();
+    d.onSelect(d.allItems.findIndex((item) => nameOf(item) === "beta/beta-1"));
+
+    expect(j.notices).toEqual([]);
+    expect(tree.selectedAgent).toBe(locals.beta);
+    expect(j.ctx.sidebarMode).toBe("favorites");
+    expect(tree.favoritesOnly).toBe(true);
+    expect(visibleAgentNames(tree)).toEqual(["alpha/worker-1", "beta/beta-1"]);
+  });
+
+  test("an empty repo's header under non-empty", () => {
+    const { locals } = fixture();
+    const tree = treeOf([locals.worker], []);
+    tree.setRepoFilter("non-empty");
+    const j = jumpCtx(tree);
+    const d = j.open();
+    d.onSelect(d.allItems.indexOf("beta/  (repo)"));
+
+    expect(j.notices).toEqual([]);
+    expect(j.calls).toEqual(["focus:agent-tree", "source:agents", "sync", "mode:REPO", "render"]);
+    expect(tree.selectedRepoPath).toBe("/repos/beta");
+    expect(tree.visibleList.some((f) => f.kind === "repo-header" && f.repoPath === "/repos/beta")).toBe(true);
   });
 });

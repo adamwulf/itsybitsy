@@ -56,6 +56,15 @@ export function nextRepoFilter(current: RepoFilter): RepoFilter {
   return "all";
 }
 
+/** The view filters that narrow the tree's rows: the V filter and the Favorites view. */
+interface ViewFilters {
+  readonly repoFilter: RepoFilter;
+  readonly favoritesOnly: boolean;
+}
+
+/** No view filter: every row, as the `@` jump lists them (AgentTreeComponent.unfilteredList). */
+const NO_VIEW_FILTERS: ViewFilters = { repoFilter: "all", favoritesOnly: false };
+
 /** Map agent state for display: 'unknown' shows as 'running' */
 export function displayState(state: string): string {
   return state === "unknown" ? "running" : state;
@@ -606,11 +615,11 @@ export class AgentTreeComponent implements Component {
    * agents as one forest, each tree placed by its root's spawn time, with the
    * rows that `shows` accepts and their connectors (src/tui/agent-forest.ts).
    */
-  private repoRows(local: readonly LocalAgentRow[], peer: PeerRepo | undefined, bareLoneRoot = false): TreeAgentRow[] {
+  private repoRows(local: readonly LocalAgentRow[], peer: PeerRepo | undefined, filters: ViewFilters, bareLoneRoot = false): TreeAgentRow[] {
     const localRoots = localForest(local, this.machineName);
     const roots = peer ? inSpawnOrder(localRoots, peer.roots) : localRoots;
-    const favorites = this.favoritesOnly ? favoriteNodes(roots, this.favoriteAgentIds) : null;
-    const running = this.repoFilter === "running-only" ? nonStoppedSubtrees(roots) : null;
+    const favorites = filters.favoritesOnly ? favoriteNodes(roots, this.favoriteAgentIds) : null;
+    const running = filters.repoFilter === "running-only" ? nonStoppedSubtrees(roots) : null;
     return drawForest(roots, (node) => this.shows(node, favorites, running), bareLoneRoot);
   }
 
@@ -657,6 +666,18 @@ export class AgentTreeComponent implements Component {
   }
 
   /**
+   * The rows the tree shows with neither the V filter nor the Favorites view
+   * on, in tree order: what the `@` jump lists (SPEC §17.3, §20.5), so a
+   * filter that narrows the tree never hides a jump target. Choosing a hidden
+   * row selects it, and the selected-row carve-out then shows it. Built
+   * afresh when a filter is on (once per `@`, not per render).
+   */
+  get unfilteredList(): FlatEntry[] {
+    if (this.repoFilter === "all" && !this.favoritesOnly) return this.visibleList;
+    return this.buildVisibleList(NO_VIEW_FILTERS);
+  }
+
+  /**
    * The rows the tree shows (SPEC §17.1, §20.5). Each repo's agents, local
    * and remote, come from repoRows. Repos only on peers follow the local
    * rows in display order, under a "Peer Only" parent-header when the local
@@ -668,10 +689,12 @@ export class AgentTreeComponent implements Component {
    * again only when an agent can hide (running-only, Favorites), when peer
    * repos show, or when the tree added the single repo's header; otherwise
    * the flat list's rows pass through as they are.
+   *
+   * `filters` are the tree's own view filters, or none for unfilteredList.
    */
-  private buildVisibleList(): FlatEntry[] {
+  private buildVisibleList(filters: ViewFilters = { repoFilter: this.repoFilter, favoritesOnly: this.favoritesOnly }): FlatEntry[] {
     const { rows: local, addedHeader } = this.localRows();
-    const hides = this.favoritesOnly || this.repoFilter === "running-only";
+    const hides = filters.favoritesOnly || filters.repoFilter === "running-only";
     const peered = this.peerRepos.size > 0;
     const redraw = hides || peered || addedHeader;
     const headerless = !local.some((row) => row.kind === "repo-header");
@@ -688,30 +711,30 @@ export class AgentTreeComponent implements Component {
         if (row.kind === "agent") {
           // Agents above every header: the headerless single-repo layout,
           // which no peer joins. A lone root there draws no branch.
-          rows.push(...(hides ? this.repoRows(run, undefined, headerless) : run));
+          rows.push(...(hides ? this.repoRows(run, undefined, filters, headerless) : run));
           continue;
         }
         const key = repoRowKey(row.repoRegistryName);
         const peer = remaining.get(key);
         remaining.delete(key);
-        const agents = redraw ? this.repoRows(run, peer) : run;
+        const agents = redraw ? this.repoRows(run, peer, filters) : run;
         rows.push(withShownRemoteRows(row, agents), ...agents);
         continue;
       }
       rows.push(row);
       if (row.kind === "system-coordinator") {
         for (const peer of this.peerCoordinators) {
-          if (!this.favoritesOnly || this.isSelectedRow(peer)) rows.push(peer);
+          if (!filters.favoritesOnly || this.isSelectedRow(peer)) rows.push(peer);
         }
       }
     }
     if (remaining.size > 0 && local.some((row) => row.kind === "parent-header")) {
       rows.push({ kind: "parent-header", parentDir: "", displayName: PEER_ONLY_GROUP_NAME });
     }
-    for (const repo of remaining.values()) rows.push(repo.header, ...this.repoRows([], repo));
-    if (!peered && this.repoFilter === "all" && !this.favoritesOnly) return rows;
-    let entries = this.repoFilter === "all" ? rows : this.applyRepoFilter(rows);
-    if (this.favoritesOnly) entries = this.dropAgentlessRepoHeaders(entries);
+    for (const repo of remaining.values()) rows.push(repo.header, ...this.repoRows([], repo, filters));
+    if (!peered && filters.repoFilter === "all" && !filters.favoritesOnly) return rows;
+    let entries = filters.repoFilter === "all" ? rows : this.applyRepoFilter(rows, filters.repoFilter);
+    if (filters.favoritesOnly) entries = this.dropAgentlessRepoHeaders(entries);
     return this.pruneEmptyParentHeaders(entries);
   }
 
@@ -737,14 +760,14 @@ export class AgentTreeComponent implements Component {
    * for "all". A header with no shown agent stays when it is selected,
    * pinned, sticky-revealed, or (local) passes the mode's repo test.
    */
-  private applyRepoFilter(entries: FlatEntry[]): FlatEntry[] {
+  private applyRepoFilter(entries: FlatEntry[], repoFilter: Exclude<RepoFilter, "all">): FlatEntry[] {
     const sticky = this._stickyRevealedRepoPath;
     return entries.filter((f, i) => {
       if (f.kind !== "repo-header" && f.kind !== "remote-repo-header") return true;
       const next = entries[i + 1];
       if (next?.kind === "agent" || next?.kind === "remote-agent" || this.isSelectedRow(f)) return true;
       if (f.kind === "remote-repo-header") return this.pinnedRemoteRepoNames.has(f.repoRegistryName.toLowerCase());
-      const passes = this.repoFilter === "non-empty" ? f.hasAgents : f.hasNonStoppedAgents;
+      const passes = repoFilter === "non-empty" ? f.hasAgents : f.hasNonStoppedAgents;
       return passes || this.pinnedRepoPaths.has(f.repoPath) || f.repoPath === sticky;
     });
   }

@@ -203,7 +203,8 @@ export interface ActionCtx {
     selectedRepoPath: string | null;
     isSystemCoordinatorSelected: boolean;
     flatList: FlatEntry[];
-    visibleList: FlatEntry[];
+    /** Every row the tree shows with no V filter and no Favorites view: the `@` jump's list (SPEC §17.3). */
+    unfilteredList: FlatEntry[];
     /** This machine's name: the first segment of a local agent's fully qualified id (SPEC §17.1). */
     machineName: string;
     selectAgent(agent: Agent): boolean;
@@ -2194,11 +2195,13 @@ function remoteJumpItem(row: RemoteAgentEntry, stateColWidth: number): JumpItem 
 }
 
 export function handleFuzzyAgent(ctx: ActionCtx) {
-  // visibleList includes remote rows (SPEC §20.5). The jump lists the
-  // agents of both kinds, in tree order, but only the local repo headers and
-  // the local system coordinator: not the remote-only headers or the peer
-  // coordinators.
-  const visible = ctx.agentTree.visibleList;
+  // The jump searches every row, whatever the V filter or the Favorites view
+  // hides (SPEC §17.3): choosing a hidden row selects it, and the tree's
+  // selected-row carve-out shows it. unfilteredList includes remote rows
+  // (SPEC §20.5). The jump lists the agents of both kinds, in tree order,
+  // but only the local repo headers and the local system coordinator: not
+  // the remote-only headers or the peer coordinators.
+  const visible = ctx.agentTree.unfilteredList;
   const agentEntries = visible.filter((f): f is Extract<FlatEntry, { kind: "agent" }> | RemoteAgentEntry =>
     f.kind === "agent" || f.kind === "remote-agent");
   const repoEntries = visible.filter((f): f is Extract<FlatEntry, { kind: "repo-header" }> => f.kind === "repo-header");

@@ -295,6 +295,8 @@ export class RightPaneComponent implements Component {
   errors: string[] = [];
   orphanedTmuxSessions: string[] = [];
   healthReport: RepoHealthReport | undefined = undefined;
+  /** Full hash of the selected repo's `main` branch (§8.11); null draws no row. */
+  repoMainHead: string | null = null;
   diffContent: string[] | null = null;
   diffLoading = false;
   statusContent: string[] | null = null;
@@ -546,6 +548,7 @@ export class RightPaneComponent implements Component {
       const encodedPath = repoPath.replace(/%/g, "%25").replace(/ /g, "%20").replace(/#/g, "%23").replace(/\?/g, "%3F");
       const hyperlink = `\x1b]8;;file://${encodedPath}\x07${repoPath}\x1b]8;;\x07`;
       lines.push(`${DIM}Path:${RESET} ${hyperlink}`);
+      if (this.repoMainHead) lines.push(`${DIM}Main:${RESET} ${this.repoMainHead}`);
       lines.push("");
     }
     lines.push(`${BOLD}Agents: ${repoAgents.length}${RESET}`);
@@ -649,6 +652,7 @@ export class RightPaneComponent implements Component {
           const encodedPath = repoPath.replace(/%/g, "%25").replace(/ /g, "%20").replace(/#/g, "%23").replace(/\?/g, "%3F");
           const hyperlink = `\x1b]8;;file://${encodedPath}\x07${repoPath}\x1b]8;;\x07`;
           this.content.push(`${DIM}Path:${RESET} ${hyperlink}`);
+          if (this.repoMainHead) this.content.push(`${DIM}Main:${RESET} ${this.repoMainHead}`);
           this.content.push("");
         }
         const repoAgents = this.allAgents.filter(

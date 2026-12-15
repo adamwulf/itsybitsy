@@ -18504,3 +18504,32 @@ describe("dashboard over the tree pipeline's cycle, self-managed and coordinator
     }
   });
 });
+
+describe("Repo header main hash (§8.11)", () => {
+  afterEach(() => {
+    gitStatusSpawnCtx.reset();
+  });
+
+  test("selecting a repo header shows its full main hash in both panes, and leaving clears it", async () => {
+    const hash = "0123456789abcdef0123456789abcdef01234567";
+    gitStatusSpawnCtx.set((cmd: string[]) =>
+      makeSpawnResult(0, cmd.includes("refs/heads/main^{commit}") ? `${hash}\n` : ""));
+    const dashboard = makeDashboard();
+    const agent = makeAgent("agent-main", "/repos/test");
+    dashboard.onUpdate([agent], [makeFlatRepoHeader("test", "/repos/test", true, true, true), makeFlatAgent(agent)], [], []);
+    expect(dashboard.agentTree.selectByRepoPath("/repos/test")).toBe(true);
+    dashboard.syncSelectedAgent();
+
+    await waitFor(() => dashboard.infoPanel.repoMainHead === hash, {
+      timeoutMs: WAIT_TIMEOUT_MS,
+      message: "the repo's main hash",
+    });
+    expect(dashboard.rightPane.repoMainHead).toBe(hash);
+    expect(dashboard.rightPane.render(120).join("\n")).toContain(hash);
+
+    dashboard.agentTree.moveSelection(1);
+    dashboard.syncSelectedAgent();
+    expect(dashboard.infoPanel.repoMainHead).toBeNull();
+    expect(dashboard.rightPane.repoMainHead).toBeNull();
+  });
+});

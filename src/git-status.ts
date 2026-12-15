@@ -60,6 +60,19 @@ export async function getWorktreeHead(cwd: string, run: GitStatusRunner = runGit
   }
 }
 
+/** The full commit hash of the repo's local `main` branch; null when it has none or git fails. */
+export async function getMainHead(repoPath: string, run: GitStatusRunner = runGitStatus): Promise<string | null> {
+  try {
+    const { stdout, exitCode } = await run([
+      "git", "-C", repoPath, "rev-parse", "--verify", "--quiet", "refs/heads/main^{commit}",
+    ]);
+    const hash = stdout.trim();
+    return exitCode === 0 && /^[0-9a-f]+$/i.test(hash) ? hash : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Count the commits on the worktree's HEAD since its merge base with
  * `parentBranch` — the commits HEAD has that the parent does not. `null` when

@@ -181,22 +181,25 @@ export class InfoPanelComponent implements Component {
   /**
    * The process lights, one per line, local and remote: green
    * for true, red for false, grey for null (unknown). `labelPrefix` is the
-   * repo header's `Coord `.
+   * repo header's `Coord `. Each `(PID <pid>)` suffix is dim, like the
+   * panel's field labels, and starts in one column: every label with a PID
+   * is padded to the widest of them.
    */
   private renderLights(lights: LightValues, cliLabel: string, width: number, labelPrefix = ""): string[] {
     const color = (alive: boolean | null) => alive === null ? DIM_GRAY : alive ? GREEN : RED;
-    const row = (alive: boolean | null, label: string, pid: number | undefined) => {
-      const suffix = pid === undefined ? "" : ` ${DIM_GRAY}(PID ${pid})${RESET}`;
-      return truncateToWidth(`${color(alive)}●${RESET} ${labelPrefix}${label}${suffix}`, width, "");
-    };
-    return [
-      row(lights.cli, cliLabel, lights.cliPid),
-      row(lights.watchdog, "Watchdog", lights.watchdogPid),
-      row(lights.tmux, "Tmux", lights.tmuxPanePid),
+    const rows: { alive: boolean | null; label: string; pid: number | undefined }[] = [
+      { alive: lights.cli, label: cliLabel, pid: lights.cliPid },
+      { alive: lights.watchdog, label: "Watchdog", pid: lights.watchdogPid },
+      { alive: lights.tmux, label: "Tmux", pid: lights.tmuxPanePid },
       ...(lights.proxyPid === undefined ? [] : [
-        row(lights.proxy ?? null, "Sandbox proxy", lights.proxyPid),
+        { alive: lights.proxy ?? null, label: "Sandbox proxy", pid: lights.proxyPid },
       ]),
     ];
+    const pidColumn = Math.max(0, ...rows.filter((r) => r.pid !== undefined).map((r) => visibleWidth(r.label)));
+    return rows.map(({ alive, label, pid }) => {
+      const suffix = pid === undefined ? "" : `${" ".repeat(pidColumn - visibleWidth(label))} ${DIM}(PID ${pid})${RESET}`;
+      return truncateToWidth(`${color(alive)}●${RESET} ${labelPrefix}${label}${suffix}`, width, "");
+    });
   }
 
   /**

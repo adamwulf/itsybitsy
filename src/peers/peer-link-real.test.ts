@@ -292,13 +292,14 @@ test("an id not in peers.json is closed on the peer ALPN before anything is read
   });
   try {
     const conn = await stranger.connect(b.id, PEER_ALPN, net.addresses.get(b.id));
-    const stream = await conn.openBi();
     const reply = await (async () => {
+      const stream = await conn.openBi();
       await stream.writeAll(encodePeerRequest("agents"));
       await stream.finish();
       return stream.readToEnd(1_048_576);
     })().catch((err: Error) => err);
-    // Closing before reading can surface as either a stream error or an empty reply.
+    // Closing before reading can surface as an error opening or using the
+    // stream (B may close before the stranger opens it), or as an empty reply.
     if (!(reply instanceof Error)) expect(reply).toHaveLength(0);
     await waitFor(() => conn.closeInfo() !== null, { message: "stranger closed" });
     expect(conn.closeInfo()).toEqual({ byPeer: true, code: PEER_CLOSE.notPeer, reason: "not a peer" });

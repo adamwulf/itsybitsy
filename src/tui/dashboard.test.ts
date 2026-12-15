@@ -12776,9 +12776,9 @@ describe("Unified peer repos in the Agents tree", () => {
       tick();
       await waitFor(() => dashboard.infoPanel.remoteProbe?.lights.watchdogPid === 4242);
       expect(counter.renders()).toBeGreaterThan(beforePid);
-      expect(lights(dashboard)[0]).toBe("green ● Codex (PID 4241)");
+      expect(lights(dashboard)[0]).toBe("green ● Codex    (PID 4241)");
       expect(lights(dashboard)[1]).toBe("red ● Watchdog (PID 4242)");
-      expect(lights(dashboard)[2]).toBe("green ● Tmux (PID 4243)");
+      expect(lights(dashboard)[2]).toBe("green ● Tmux     (PID 4243)");
       // Moving to the manager probes it instead, its lights grey and its Paths unknown until it answers.
       dashboard.handleInput("k");
       expect(keyOf(dashboard)).toBe(agentKey(PEER_B, "itsybitsy", "manager-def"));

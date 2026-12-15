@@ -488,7 +488,11 @@ export function checkPathAccess(
     }
   }
 
-  if (!inAllowList) {
+  // ListAgents is not an agent capability to grant: the intercept-task hook
+  // redirects it to `ib list` (read-only), so this hook must not deny it first
+  // — Claude surfaces only one of two denials, and a bare "not in allow list"
+  // would hide the listing. The deny list above still wins.
+  if (!inAllowList && toolName !== "ListAgents") {
     const command = toolName === "Bash" || toolName === "Monitor" ? toolInput.command : undefined;
     return { decision: "deny", reason: allowListDenialReason(input.invokedToolName ?? toolName, command) };
   }

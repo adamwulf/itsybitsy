@@ -175,6 +175,39 @@ async function checkBusyWaitBash(
   };
 }
 
+/** Run the same listing as `ib list` (brokered through the watchdog when sandboxed). */
+async function runIbList(): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  const { listAgents } = await import("../list-command");
+  const { routeListThroughWatchdog } = await import("../list-broker");
+  const options = { json: false, verbose: false };
+  const result = await routeListThroughWatchdog(options) ?? await listAgents(options, process.cwd());
+  return { ok: result.exitCode === 0, stdout: result.stdout, stderr: result.stderr };
+}
+
+async function interceptListAgents(
+  run: (() => Promise<{ ok: boolean; stdout: string; stderr: string }>) | undefined,
+): Promise<InterceptResult> {
+  let result: { ok: boolean; stdout: string; stderr: string };
+  try {
+    result = await (run ?? runIbList)();
+  } catch (err) {
+    result = { ok: false, stdout: "", stderr: err instanceof Error ? err.message : String(err) };
+  }
+  const reason = result.ok
+    ? `ListAgents is redirected to \`ib list\`. This "deny" is expected; the listing follows.\n\n${result.stdout}`
+    : `ListAgents is redirected to \`ib list\`, which failed: ${result.stderr || result.stdout || "unknown error"}. Run \`ib list\` in Bash to retry.`;
+  return {
+    action: "intercept",
+    output: {
+      hookSpecificOutput: {
+        hookEventName: "PreToolUse",
+        permissionDecision: "deny",
+        permissionDecisionReason: reason,
+      },
+    },
+  };
+}
+
 export async function processTaskIntercept(
   input: {
     tool_name: string;
@@ -189,6 +222,8 @@ export async function processTaskIntercept(
       prompt: string,
       spawnOpts: Record<string, unknown>
     ) => Promise<{ ok: boolean; stdout: string; stderr: string }>;
+    /** Test seam: produces the `ib list` output that replaces a ListAgents call. */
+    listAgents?: () => Promise<{ ok: boolean; stdout: string; stderr: string }>;
   }
 ): Promise<InterceptResult> {
   const resolved = await resolveInterceptAgent(input.cwd, input.agentId);
@@ -280,6 +315,15 @@ export async function processTaskIntercept(
         },
       },
     };
+  }
+
+  // 1.5. Forward Claude's ListAgents tool to `ib list`. ListAgents enumerates
+  // Claude Code's own subagents, which are never the agents this system runs;
+  // the model wants the ib roster. The tool is denied (so the native listing
+  // never runs) with the `ib list` output as the reason, like the SUCCESS
+  // redirect for Task below. It is read-only and open to every caller.
+  if (input.tool_name === "ListAgents") {
+    return interceptListAgents(opts?.listAgents);
   }
 
   // 2. Only intercept Task, Agent, and TaskCreate tools

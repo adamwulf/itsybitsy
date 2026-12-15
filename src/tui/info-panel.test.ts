@@ -1168,3 +1168,30 @@ describe("agent panel, local and remote", () => {
     });
   });
 });
+
+describe("repo main hash", () => {
+  const hash = "0123456789abcdef0123456789abcdef01234567";
+  const draw = (width: number, head: string | null) => {
+    const panel = new InfoPanelComponent();
+    panel.selectedRepoHeader = "my-repo";
+    panel.selectedRepoPath = "/repo";
+    panel.repoMainHead = head;
+    panel.displayHeight = 20;
+    return panel.render(width).map(line => line.replace(/\x1b\[[0-9;]*m/g, "").trimEnd());
+  };
+
+  test("shows the full hash on one line when it fits", () => {
+    expect(draw(60, hash)).toContain(`Main: ${hash}`);
+  });
+
+  test("wraps under the label without cutting the hash", () => {
+    const lines = draw(30, hash);
+    const at = lines.indexOf("Main:");
+    expect(at).toBeGreaterThan(-1);
+    expect(lines[at + 1]! + lines[at + 2]!).toBe(hash);
+  });
+
+  test("draws no row without a hash", () => {
+    expect(draw(60, null).join("\n")).not.toContain("Main:");
+  });
+});

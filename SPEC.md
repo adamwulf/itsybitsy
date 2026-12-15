@@ -1555,6 +1555,8 @@ The repo info content shown in REPO mode (and in the sidebar info panel below th
 - **Path** — always shown, even when the repo has no agents. The path is rendered as a terminal **OSC 8 hyperlink** using the `file://` scheme (e.g., `\x1b]8;;file:///Users/me/project\x07/Users/me/project\x1b]8;;\x07`), making it clickable in terminals that support OSC 8 (Ghostty, iTerm2, etc.). Clicking opens the path in Finder. Special characters in the path (`%`, space, `#`, `?`) are percent-encoded in the URI portion; the display text shows the raw path.
 - **Agent count** and per-state breakdown (e.g., `running: 2`, `waiting: 1`)
 
+A local repo also shows **Main:**, the full (never abbreviated) commit hash of its local `main` branch, below the path. It is read with `git rev-parse --verify --quiet refs/heads/main^{commit}` on selection and every 3 seconds while the header stays selected. The row is omitted until the first answer and when the repo has no `main`. The sidebar info panel wraps the hash under its label when the two do not fit on one line. A remote repo header does not show it.
+
 The path is sourced from the `repoPath` field on the `repo-header` FlatEntry, which is always available regardless of whether agents exist.
 
 **OSC 8 truncation safety:** Because `truncateToWidth` may drop the closing OSC 8 sequence when truncating long lines, all lines in the non-wrapping render branch pass through `closeOsc8()`, which detects unclosed hyperlinks and either appends the close tag or strips partial OSC sequences left by mid-URI truncation. The wrapping render branch (AGENT LOG, WATCHDOG LOG, PROXY LOG, QUESTIONS, etc.) also applies this fix.

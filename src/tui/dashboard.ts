@@ -62,7 +62,7 @@ import {
 import type { Agent, FlatEntry, RemoteEntry, PendingQuestion } from "../agents";
 import { agentWorktreePath } from "../agents";
 import { captureAgentDiff } from "../peers/agent-diff";
-import { GIT_STATUS_PROBE_MS, probeWorktreeGitStatus, type WorktreeCleanliness } from "../git-status";
+import { GIT_STATUS_PROBE_MS, getMainHead, probeWorktreeGitStatus, type WorktreeCleanliness } from "../git-status";
 import { SplitPane } from "./split-pane";
 import { TypePickerKeyboard } from "./type-picker-keyboard";
 import { installTerminalCleanup } from "./terminal-cleanup";
@@ -1046,6 +1046,9 @@ export class DashboardComponent implements Component {
   private gitStatusTimer: ReturnType<typeof setInterval> | null = null;
   /** In-flight guard so a slow `git status` never stacks up behind itself. */
   private gitStatusInFlight = false;
+  /** The repo whose `main` hash the panes show, and the repo a probe is running for. */
+  private mainHeadRepoPath: string | null = null;
+  private mainHeadInFlight: string | null = null;
   /**
    * One-shot timer for the next wall-clock minute boundary (see
    * scheduleClockRender). Renders are otherwise driven only by input and data
@@ -1544,6 +1547,7 @@ export class DashboardComponent implements Component {
     // and selection changes probe immediately.
     this.gitStatusTimer = setInterval(() => {
       void this.refreshGitStatus();
+      void this.refreshRepoMainHead();
     }, GIT_STATUS_PROBE_MS);
     this.scheduleClockRender();
   }
@@ -3222,6 +3226,14 @@ export class DashboardComponent implements Component {
     const healthReport = healthRepoPath && this.watcher ? this.watcher.healthReports.get(healthRepoPath) : undefined;
     this.infoPanel.healthReport = healthReport;
     this.rightPane.healthReport = healthReport;
+
+    // A repo header's `main` hash (§8.11): never show one repo's for another.
+    if (selectedRepoPath !== this.mainHeadRepoPath) {
+      this.mainHeadRepoPath = selectedRepoPath;
+      this.infoPanel.repoMainHead = null;
+      this.rightPane.repoMainHead = null;
+      void this.refreshRepoMainHead();
+    }
     this.statusBar.hasResolvableWarnings = !!(healthReport && getResolvableWarnings(healthReport.warnings).length > 0);
 
     // Find and wire per-repo coordinator for the selected repo
@@ -3617,6 +3629,28 @@ export class DashboardComponent implements Component {
     this.infoPanel.gitCleanliness = cleanliness;
     this.infoPanel.gitHead = head;
     this.infoPanel.gitCommitCount = commitCount;
+    this.tui?.requestRender();
+  }
+
+  /**
+   * Refresh the `main` hash of the selected repo header (§8.11), on selection
+   * change and on each `gitStatusTimer` tick. A result for a repo no longer
+   * selected is dropped.
+   */
+  private async refreshRepoMainHead(): Promise<void> {
+    const repoPath = this.mainHeadRepoPath;
+    if (!repoPath || this.mainHeadInFlight === repoPath) return;
+    this.mainHeadInFlight = repoPath;
+    let head: string | null;
+    try {
+      head = await getMainHead(repoPath);
+    } finally {
+      if (this.mainHeadInFlight === repoPath) this.mainHeadInFlight = null;
+    }
+    if (this.mainHeadRepoPath !== repoPath || this.infoPanel.repoMainHead === head) return;
+    this.infoPanel.repoMainHead = head;
+    this.rightPane.repoMainHead = head;
+    this.rightPane.updateContent();
     this.tui?.requestRender();
   }
 

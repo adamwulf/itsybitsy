@@ -135,6 +135,11 @@ export class InfoPanelComponent implements Component {
    * gitCleanliness; shown inside the HEAD parentheses.
    */
   gitCommitCount: number | null = null;
+  /**
+   * Full hash of the selected repo's `main` branch (SPEC §8.11). Null, with no
+   * row drawn, until probed and when the repo has no `main`.
+   */
+  repoMainHead: string | null = null;
   /** The selected repo's coordinator agent, if any — drives the repo-info stoplights. */
   repoCoordinatorAgent: Agent | null = null;
   /** The currently saved default agent type for the selected repo, if any. */
@@ -482,6 +487,15 @@ export class InfoPanelComponent implements Component {
     // Repo path
     const repoPath = this.selectedRepoPath ?? this.selectedRepoHeader ?? "";
     lines.push(truncateToWidth(`${DIM}Path:${RESET} ${repoPath}`, width, ""));
+
+    // The hash is never cut short: a narrow panel wraps it under its label.
+    if (this.repoMainHead) {
+      const label = `${DIM}Main:${RESET}`;
+      const row = `${label} ${this.repoMainHead}`;
+      lines.push(...(visibleWidth(row) <= width
+        ? [row]
+        : [truncateToWidth(label, width, ""), ...wrapLines(this.repoMainHead, width)]));
+    }
 
     // Default Agent Type — focusable cycle field
     lines.push(...this.renderDefaultAgentTypeRow(width));

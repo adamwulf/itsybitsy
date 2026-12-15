@@ -487,7 +487,7 @@ Per-agent-type permissions do **not** live here — they live in the agent-type 
 ## Development
 
 ```sh
-bun test               # all tests must pass
+bun run test           # all tests must pass (bun test --parallel)
 bunx tsc --noEmit      # zero TypeScript errors
 bunx tsc --noEmit -p src/usage/web/tsconfig.json  # browser client typecheck
 bun run build          # rebuild the `ib` binary

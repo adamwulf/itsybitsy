@@ -22,6 +22,7 @@ import { randomCtx } from "./backoff";
 import { resetMessageCache } from "./message-cache";
 import { setStatusDir, resetStatusDir } from "./connection-status";
 import { telegramSend, telegramResultWaitCtx } from "../ib-commands";
+import { waitFor } from "../test-utils";
 
 setDefaultTimeout(30_000);
 
@@ -169,6 +170,8 @@ describe("outbox against a fake Telegram server", () => {
     // Inline waits: max(Retry-After 3s, backoff 1s), then backoff 2s for the
     // 502; then the reaction's timeout retry waits backoff 1s.
     expect(sleeps).toEqual([3_000, 2_000, 1_000]);
+    // The last .result is written before the item leaves the queue.
+    await waitFor(() => outbox.getHealth().pending === 0, { message: "the queue to drain" });
     expect(outbox.getHealth()).toEqual({ pending: 0, stalled: false, lastError: null, lastErrorAt: null });
   });
 

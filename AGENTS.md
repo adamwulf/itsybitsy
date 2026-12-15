@@ -36,6 +36,8 @@ test("hello world", () => {
 
 The test preload points `userHome()` at a temporary directory, so no test reads or writes your real `~/.itsybitsy`. To give a test its own home, use `setUserHome` / `resetUserHome` (`src/home.ts`); don't assign `process.env.HOME`. A subprocess doesn't see either: pass it `HOME` and `IB_WATCH_LOG_PATH` in its `env`.
 
+`bun run test` runs `bun test --parallel`: worker processes run the files side by side, each file in a fresh global with its own temporary home. Files share no memory, but they share the machine, so use `mkdtemp` paths, never fixed names, ports or tmux sockets. On a loaded machine any step can be late: a test that moves a fake clock must not assume the code under test has already read it because a sleep ended or a file appeared. `test-preload.ts` uses only static imports, because under `--parallel` Bun does not wait for a preload's top-level `await`.
+
 To run the CLI from a test, use `runIsolatedCli` or `createCliFixture` from `src/test-cli-runner.ts`, never a direct `Bun.spawn` of an entry point. A direct launch from a sandboxed agent's worktree identifies that real agent and queues the command for its real watchdog; a temporary HOME does not stop it. Name the handlers a test expects (`actions: { newAgent: "record" }`) and assert what they received, not a downstream failure. `runInertEntryPoint` runs a real entry point, for commands that cannot mutate anything.
 
 ## Frontend
@@ -102,7 +104,7 @@ prints a table.
 ## Code Quality
 
 After any code change, run:
-1. `bun test` — all tests must pass
+1. `bun run test` — all tests must pass (`bun test --parallel`)
 2. `bunx tsc --noEmit` — zero TypeScript errors
 3. `bunx tsc --noEmit -p src/usage/web/tsconfig.json` — browser client typecheck
 

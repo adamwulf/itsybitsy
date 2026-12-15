@@ -6566,9 +6566,8 @@ describe("input field integration", () => {
       dashboard.handleInput("\t"); // input → send
       dashboard.handleInput("\r"); // submit
 
-      await new Promise((r) => setTimeout(r, 20));
-
-      expect(dashboard.dialog).not.toBeNull();
+      // The candidate paths are checked asynchronously before the dialog opens.
+      await waitFor(() => dashboard.dialog !== null, { message: "the attachment dialog" });
       expect(dashboard.dialog?.type).toBe("multi-select");
       const dlg = dashboard.dialog as Extract<NonNullable<typeof dashboard.dialog>, { type: "multi-select" }>;
       expect(dlg.items).toEqual([file]);

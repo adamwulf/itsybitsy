@@ -1,4 +1,4 @@
-import { watchFile, unwatchFile } from "node:fs";
+import { statSync } from "node:fs";
 import { systemCoordinatorHome } from "../hooks/shared";
 import { readSystemTurnRecord, systemCoordinatorStatePath } from "../system-coordinator-state";
 import { isAllowed } from "./access";
@@ -75,12 +75,31 @@ export function startCoordinatorTyping(
     void send(active);
   }
 
-  // Bun's directory watch can miss an atomic rename. Poll the file so a new
-  // inode or a cleared state file is observed promptly.
-  watchFile(path, { persistent: false, interval: pollMs }, sync);
+  // Bun's directory watch can miss an atomic rename, so poll the file's stat.
+  // Not with watchFile: Bun takes its first stat later, on another thread, and
+  // a write that lands before that stat is never reported. This baseline is
+  // taken here, before the first read.
+  let seen = fileStamp(path);
+  const poll = setInterval(() => {
+    const stamp = fileStamp(path);
+    if (stamp === seen) return;
+    seen = stamp;
+    sync();
+  }, pollMs);
+  poll.unref();
   signal.addEventListener("abort", () => {
-    unwatchFile(path, sync);
+    clearInterval(poll);
     endTurn();
   }, { once: true });
   sync();
+}
+
+/** What changes when the state file is replaced, rewritten or removed. */
+function fileStamp(path: string): string {
+  try {
+    const { ino, mtimeMs, size } = statSync(path);
+    return `${ino}:${mtimeMs}:${size}`;
+  } catch {
+    return "missing";
+  }
 }

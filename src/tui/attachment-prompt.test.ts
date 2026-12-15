@@ -13,6 +13,7 @@ import {
   stageSelectedAttachments,
 } from "./attachment-prompt";
 import { setUserHome, resetUserHome } from "../home";
+import { waitFor } from "../test-utils";
 import { dialogTitleMaxWidth, MULTI_SELECT_WIDTH, type DialogState } from "./dialog-handler";
 import { visibleWidth } from "@mariozechner/pi-tui";
 
@@ -244,7 +245,8 @@ describe("attachment-prompt", () => {
         onConfirm: () => {},
       });
 
-      await new Promise((r) => setTimeout(r, 10));
+      // The candidate paths are checked asynchronously before the dialog opens.
+      await waitFor(() => dialogState !== null, { message: "the attachment dialog" });
 
       expect(dialogState).not.toBeNull();
       expect(dialogState.type).toBe("multi-select");
@@ -273,7 +275,8 @@ describe("attachment-prompt", () => {
         onCancel: () => { cancelled = true; },
       });
 
-      await new Promise((r) => setTimeout(r, 10));
+      // The candidate paths are checked asynchronously before the dialog opens.
+      await waitFor(() => dialogState !== null, { message: "the attachment dialog" });
 
       dialogState.onCancel();
       const res = await promise;
@@ -297,7 +300,8 @@ describe("attachment-prompt", () => {
         onConfirm: (t) => { confirmedText = t; },
       });
 
-      await new Promise((r) => setTimeout(r, 10));
+      // The candidate paths are checked asynchronously before the dialog opens.
+      await waitFor(() => dialogState !== null, { message: "the attachment dialog" });
 
       // Submit with checked index 0
       dialogState.onSubmit([0]);
@@ -323,7 +327,8 @@ describe("attachment-prompt", () => {
         onConfirm: (t) => { confirmedText = t; },
       });
 
-      await new Promise((r) => setTimeout(r, 10));
+      // The candidate paths are checked asynchronously before the dialog opens.
+      await waitFor(() => dialogState !== null, { message: "the attachment dialog" });
 
       // Submit with empty array (user left all unchecked)
       dialogState.onSubmit([]);

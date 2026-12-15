@@ -14,7 +14,7 @@ import { parseDenials, type Agent } from "../agents";
 import { readAgentDenials, readAgentDiffText, readAgentLogWindow, readAgentStatusText } from "./agent-reads";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { resetUserHome, setUserHome } from "../home";
-import { makeAgent, waitFor } from "../test-utils";
+import { gitStdout, makeAgent, waitFor } from "../test-utils";
 import { loadOrCreateIdentity } from "./identity";
 import { captureAgentDiff } from "./agent-diff";
 import { loadIroh, type Iroh } from "./iroh";
@@ -88,6 +88,9 @@ function makeNetwork(iroh: Iroh) {
   async function makeSide(label: string, agents: Agent[], remoteSpawn?: RemoteSpawnDeps, remoteLifecycle?: RemoteLifecycleDeps): Promise<Side> {
     const home = await mkdtemp(join(tmpdir(), `ib-peer-link-real-${label}-`));
     homes.push(home);
+    // As every install has. The attachment receiver reads the machine name
+    // outside inHome, so it can run while another call has this home set.
+    await Bun.write(join(home, ".itsybitsy", "machine-name"), label);
     const id = (await inHome(home, loadOrCreateIdentity)).id;
     const logs: string[] = [];
     let snapshots = 0;
@@ -292,13 +295,14 @@ test("an id not in peers.json is closed on the peer ALPN before anything is read
   });
   try {
     const conn = await stranger.connect(b.id, PEER_ALPN, net.addresses.get(b.id));
-    const stream = await conn.openBi();
     const reply = await (async () => {
+      const stream = await conn.openBi();
       await stream.writeAll(encodePeerRequest("agents"));
       await stream.finish();
       return stream.readToEnd(1_048_576);
     })().catch((err: Error) => err);
-    // Closing before reading can surface as either a stream error or an empty reply.
+    // Closing before reading can surface as an error opening or using the
+    // stream (B may close before the stranger opens it), or as an empty reply.
     if (!(reply instanceof Error)) expect(reply).toHaveLength(0);
     await waitFor(() => conn.closeInfo() !== null, { message: "stranger closed" });
     expect(conn.closeInfo()).toEqual({ byPeer: true, code: PEER_CLOSE.notPeer, reason: "not a peer" });
@@ -459,7 +463,7 @@ test("opens an agent diff larger than the JSON reply limit over a paired loopbac
   const reply = await a.service.fetchAgentDiff(b.id, "app", "worker", "main");
   expect(reply.base).toBe(base);
   expect(reply.patch.length).toBeGreaterThan(1_048_576);
-  expect(reply.patch.equals((await Bun.$`git diff --binary ${base}`.cwd(b.home).quiet()).stdout)).toBe(true);
+  expect(reply.patch.equals(await gitStdout(b.home, "diff", "--binary", base))).toBe(true);
   expect(await a.service.fetchPane(b.id, { op: "coordinator-pane" }, 200)).toMatchObject({ text: "b coordinator" });
 }, 30_000);
 

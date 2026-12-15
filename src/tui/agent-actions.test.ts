@@ -1095,7 +1095,8 @@ describe("handleNewAgent", () => {
 
       // Submit with path in prompt
       d.onSubmit("worker-1", "worker", `Read ${file}`);
-      await new Promise((r) => setTimeout(r, 20));
+      // The candidate paths are checked asynchronously before the picker opens.
+      await waitFor(() => dialogs.length >= 2, { message: "the attachment picker", timeoutMs: WAIT_MS });
 
       // Should open multi-select dialog for attachments
       expect(dialogs.length).toBe(2);
@@ -4099,7 +4100,8 @@ describe("handleSend — attachment staging + acceptance-gated draft", () => {
       handleSend(ctx);
       const textDialog = assertDialog(dialogs[0]!, "textarea");
       textDialog.onSubmit(`Here is ${file1} and ${file2}`);
-      await new Promise((r) => setTimeout(r, 20));
+      // The candidate paths are checked asynchronously before the picker opens.
+      await waitFor(() => dialogs.length >= 2, { message: "the attachment picker", timeoutMs: WAIT_MS });
 
       expect(dialogs.length).toBe(2);
       const picker = assertDialog(dialogs[1]!, "multi-select");
@@ -4172,7 +4174,8 @@ describe("handleSend — attachment staging + acceptance-gated draft", () => {
       handleSend(ctx);
       const textDialog = assertDialog(dialogs[0]!, "textarea");
       textDialog.onSubmit(`Check ${existingFile}, /tmp/some_temp.png, and /nonexistent/fake.png`);
-      await new Promise((r) => setTimeout(r, 20));
+      // The candidate paths are checked asynchronously before the picker opens.
+      await waitFor(() => dialogs.length >= 2, { message: "the attachment picker", timeoutMs: WAIT_MS });
 
       expect(dialogs.length).toBe(2);
       const picker = assertDialog(dialogs[1]!, "multi-select");
@@ -4206,7 +4209,8 @@ describe("handleSend — attachment staging + acceptance-gated draft", () => {
       handleSend(ctx);
       const textDialog = assertDialog(dialogs[0]!, "textarea");
       textDialog.onSubmit(`See ${file}`);
-      await new Promise((r) => setTimeout(r, 20));
+      // The candidate paths are checked asynchronously before the picker opens.
+      await waitFor(() => dialogs.length >= 2, { message: "the attachment picker", timeoutMs: WAIT_MS });
 
       const picker = assertDialog(dialogs[1]!, "multi-select");
       picker.onCancel?.();

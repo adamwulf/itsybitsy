@@ -172,7 +172,7 @@ darwinTest("collector SIGKILL closes lifeline despite a later marker child", asy
       const h = Bun.spawn([${JSON.stringify(process.execPath)}, ${JSON.stringify(f.helper)}], {detached:true,stdin:"pipe",stdout:"ignore",stderr:"ignore"});
       while (!await Bun.file(${JSON.stringify(f.ready)}).exists()) await Bun.sleep(10);
       // A concurrent marker subprocess must not inherit the lifeline write end.
-      const marker = Bun.spawn(["/bin/sleep", "2"], {stdin:"ignore",stdout:"ignore",stderr:"ignore"});
+      const marker = Bun.spawn(["/bin/sleep", "10"], {stdin:"ignore",stdout:"ignore",stderr:"ignore"});
       await Bun.write(${JSON.stringify(join(f.dir, "marker-started"))}, "");
       process.kill(process.pid, "SIGKILL");
     `);
@@ -180,7 +180,9 @@ darwinTest("collector SIGKILL closes lifeline despite a later marker child", asy
     f.handles.push(c);
     expect(await c.exited).not.toBe(0);
     expect(c.signalCode).toBe("SIGKILL");
-    await until(() => Bun.file(f.done).exists(), 1000);
+    // The marker outlives this wait, so the peer finishing within it means the
+    // lifeline closed with the collector, not when the marker exited.
+    await until(() => Bun.file(f.done).exists());
     expect(await Bun.file(join(f.dir, "marker-started")).exists()).toBe(true);
   } finally { await f.cleanup(); }
 });

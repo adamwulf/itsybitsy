@@ -180,7 +180,8 @@ test("old EXIT writes the original stop inode even after its pathname is reused"
     await until(() => Bun.file(join(f.dir, "old-dir")).exists());
     const dir = await readFile(join(f.dir, "old-dir"), "utf8");
     await until(async () => (await Bun.file(join(f.dir, "agent.log")).text().catch(() => "")).includes("collector exited 31"));
-    await until(async () => !await Bun.file(join(dir, "ready")).exists());
+    // The directory itself, not just its ready file: rm -rf removes the files first.
+    await until(async () => !existsSync(dir));
     // Force an otherwise astronomically unlikely mktemp-name reuse after the
     // sole supervisor removal, while the old launch still has its EXIT trap.
     await mkdir(dir);

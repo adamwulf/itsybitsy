@@ -73,7 +73,7 @@ function makeCtx(options: { agent?: Agent | null; remote?: RemoteEntry | null; f
       selectedRepoPath: null,
       isSystemCoordinatorSelected: false,
       flatList,
-      visibleList: flatList,
+      unfilteredList: flatList,
       machineName: "studio",
       selectAgent: (agent) => { calls.selectAgent.push(agent); return true; },
       selectAgentByKey: (key) => { calls.selectAgentByKey.push(key); return true; },

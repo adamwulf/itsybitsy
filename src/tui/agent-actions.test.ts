@@ -198,7 +198,7 @@ function makeMockCtx(overrides?: {
       selectedRepoPath: overrides?.repoPath ?? null,
       isSystemCoordinatorSelected: false,
       flatList: overrides?.flatList ?? [],
-      visibleList: overrides?.flatList ?? [],
+      unfilteredList: overrides?.flatList ?? [],
       machineName: "studio",
       selectAgent: () => true,
       selectAgentByKey: () => true,
@@ -4300,9 +4300,9 @@ describe("handleSend — the To: field's fan-out (plan Phase 12)", () => {
     for (const from of ["local", "remote"] as const) {
       for (const choice of ["agent", "all", "local", "remote"] as const) {
         const local = recordLocal();
+        // Recipients come from the unfiltered lists (flatList, remoteAgentRows):
+        // ActionCtx exposes no list that V or Favorites narrows.
         const m = makeMockCtx({ agent: mine, flatList: [mine, other, old].map((a) => makeFlatAgent(a)), remoteRows: rows });
-        // V and Favorites hide every row: recipients come from the unfiltered lists.
-        m.ctx.agentTree.visibleList = [];
         if (from === "remote") m.ctx.remoteSelection = rows[0]!;
         const single: string[] = [];
         m.ctx.submitRemoteMessage = async (remote) => { single.push(remote.kind === "remote-agent" ? remote.remote.id : "?"); return true; };

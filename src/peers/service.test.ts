@@ -433,10 +433,11 @@ describe("PeerService binding", () => {
     expect(binds.length).toBe(1);
     expect(await lockContents()).toBe(ownLock);
     finishClose();
-    await waitFor(async () => (await lockContents()) === null, { message: "lock released" });
+    // Logged once the close has released the lock.
+    await waitFor(() => logs.includes("peering: endpoint closed"), { message: "endpoint closed" });
+    expect(await lockContents()).toBeNull();
     expect(binds.length).toBe(1);
     expect(logs).toContain("peering: accept loop stopped: Endpoint.acceptNext: socket gone; closing the endpoint");
-    expect(logs).toContain("peering: endpoint closed");
     // The dialog is open, so the retry is armed once the close is done.
     await waitFor(() => retryAt(service) !== null, { message: "retry armed" });
     expect(service.view().status).toMatchObject({ retryAt: clock.now() + 5_000 });

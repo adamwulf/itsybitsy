@@ -124,12 +124,14 @@ export async function buildAttachmentManifest(
           const handle = await open(source, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
           try {
             const opened = await handle.stat({ bigint: true });
+            // Before the path recheck: for a hard link, macOS can report the
+            // path through another of the file's links.
+            if (protectedFiles?.has(fileIdentity(opened))) throw new Error("protected attachment identity");
             if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino ||
                 await realpath(source) !== source) throw new Error("file changed while opening");
             if (sandboxed && opened.nlink !== 1n) {
               throw new Error(`${source} has multiple hard links; copy it to a new file first`);
             }
-            if (protectedFiles?.has(fileIdentity(opened))) throw new Error("protected attachment identity");
             entry = { argument, source, handle, size: Number(opened.size), name: sanitizeAttachmentName(basename(absolute)), spellings: [] };
             const result = checkManifestLimits([...entries.values(), entry], limits, { machine });
             if (!result.ok) throw new Error(result.error);

@@ -88,6 +88,9 @@ function makeNetwork(iroh: Iroh) {
   async function makeSide(label: string, agents: Agent[], remoteSpawn?: RemoteSpawnDeps, remoteLifecycle?: RemoteLifecycleDeps): Promise<Side> {
     const home = await mkdtemp(join(tmpdir(), `ib-peer-link-real-${label}-`));
     homes.push(home);
+    // As every install has. The attachment receiver reads the machine name
+    // outside inHome, so it can run while another call has this home set.
+    await Bun.write(join(home, ".itsybitsy", "machine-name"), label);
     const id = (await inHome(home, loadOrCreateIdentity)).id;
     const logs: string[] = [];
     let snapshots = 0;

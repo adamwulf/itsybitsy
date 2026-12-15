@@ -197,8 +197,15 @@ describe("watchdog Git inspection", () => {
       operation: { kind: "merging", pid: process.pid, started_at_ms: Date.now() },
     }));
     const run = () => cli.run(["merge-check", "@other/alias"], { cwd: caller.sessionCwd, home: cli.cwd, sandboxed: true });
+    // Only the marker's pid is stubbed. The broker loop also checks the pid in
+    // a temp file's name, such as the CLI's while it writes its request.
     const probes: number[] = [];
-    isPidAliveCtx.set(pid => { probes.push(pid); return false; });
+    const realProbe = isPidAliveCtx.fn;
+    isPidAliveCtx.set(pid => {
+      if (pid !== process.pid) return realProbe(pid);
+      probes.push(pid);
+      return false;
+    });
     await withFixtureWatchdog(caller, deps, async () => {
       const busy = await run();
       expect(busy).toMatchObject({ exitCode: 1, stdout: "", violations: [] });

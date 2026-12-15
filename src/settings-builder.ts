@@ -247,7 +247,7 @@ export function buildStatusLine(agentId: string, inner: CommandStatusLine | null
 
 /** Intercept-task matcher for coordinators (system + per-repo) — Bash is included
  * because coordinators have additional Bash restrictions enforced in the hook. */
-export const COORDINATOR_INTERCEPT_MATCHER = "Task|Agent|TaskCreate|Bash|AskUserQuestion";
+export const COORDINATOR_INTERCEPT_MATCHER = "Task|Agent|TaskCreate|ListAgents|Bash|AskUserQuestion";
 
 /** Intercept-task matcher for regular agents (managers + workers) — Bash IS
  * included so the busy-wait detector (checkBusyWaitBash) runs for them. Without
@@ -255,4 +255,4 @@ export const COORDINATOR_INTERCEPT_MATCHER = "Task|Agent|TaskCreate|Bash|AskUser
  * `ib hooks intercept-task`, and a manager spinning on `sleep` would not be
  * caught. The hook returns "skip" for ordinary (non-busy-wait) Bash, so the
  * only added cost is one hook-process spawn per Bash call (same as coordinators). */
-export const REGULAR_AGENT_INTERCEPT_MATCHER = "Task|Agent|TaskCreate|Bash|AskUserQuestion";
+export const REGULAR_AGENT_INTERCEPT_MATCHER = "Task|Agent|TaskCreate|ListAgents|Bash|AskUserQuestion";

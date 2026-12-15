@@ -243,6 +243,18 @@ describe("checkPathAccess", () => {
     expect(result.reason).toBe('Tool not in allow list: Bash("ls -l && pwd")');
   });
 
+  test("ListAgents passes the allow list (intercept-task redirects it to ib list)", () => {
+    const ctx = makeCtx({ allowList: ["Read"] });
+    const input = makeInput({ toolName: "ListAgents", toolInput: {} });
+    expect(checkPathAccess(input, ctx).decision).toBe("allow");
+  });
+
+  test("deny list still wins over the ListAgents bypass", () => {
+    const ctx = makeCtx({ allowList: ["Read"], denyList: ["ListAgents"] });
+    const input = makeInput({ toolName: "ListAgents", toolInput: {} });
+    expect(checkPathAccess(input, ctx)).toEqual({ decision: "deny", reason: "Tool in deny list" });
+  });
+
   test("deny list wins over a matching allow", () => {
     const ctx = makeCtx({
       allowList: ["Read", "Bash"],

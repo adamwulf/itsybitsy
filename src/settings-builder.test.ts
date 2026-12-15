@@ -82,7 +82,7 @@ describe("buildHooksBlock — byte-identical with prior inline literals", () => 
     const expected = {
       PreToolUse: [
         { matcher: "*", hooks: [{ type: "command", command: "ib hook-check-path @system" }] },
-        { matcher: "Task|Agent|TaskCreate|Bash|AskUserQuestion", hooks: [{ type: "command", command: "ib hooks intercept-task" }] },
+        { matcher: "Task|Agent|TaskCreate|ListAgents|Bash|AskUserQuestion", hooks: [{ type: "command", command: "ib hooks intercept-task" }] },
       ],
       PermissionRequest: [{ matcher: "*", hooks: [{ type: "command", command: "ib hook-permission-denied @system" }] }],
       UserPromptSubmit: [{ hooks: [{ type: "command", command: "ib hook-mark-running @system" }] }],
@@ -105,7 +105,7 @@ describe("buildHooksBlock — byte-identical with prior inline literals", () => 
       PermissionRequest: [{ matcher: "*", hooks: [{ type: "command", command: `ib hook-permission-denied ${id}` }] }],
       PreToolUse: [
         { matcher: "*", hooks: [{ type: "command", command: `ib hook-check-path ${id}` }] },
-        { matcher: "Task|Agent|TaskCreate|Bash|AskUserQuestion", hooks: [{ type: "command", command: "ib hooks intercept-task" }] },
+        { matcher: "Task|Agent|TaskCreate|ListAgents|Bash|AskUserQuestion", hooks: [{ type: "command", command: "ib hooks intercept-task" }] },
       ],
       UserPromptSubmit: [{ hooks: [{ type: "command", command: `ib hook-mark-running ${id}` }] }],
       SessionStart: [{ hooks: [{ type: "command", command: `ib hooks session-start ${id}` }] }],
@@ -150,7 +150,7 @@ describe("buildHooksBlock — byte-identical with prior inline literals", () => 
       PermissionRequest: [{ matcher: "*", hooks: [{ type: "command", command: `ib hook-permission-denied ${id}` }] }],
       PreToolUse: [
         { matcher: "*", hooks: [{ type: "command", command: `ib hook-check-path ${id}` }] },
-        { matcher: "Task|Agent|TaskCreate|Bash|AskUserQuestion", hooks: [{ type: "command", command: "ib hooks intercept-task" }] },
+        { matcher: "Task|Agent|TaskCreate|ListAgents|Bash|AskUserQuestion", hooks: [{ type: "command", command: "ib hooks intercept-task" }] },
       ],
       UserPromptSubmit: [{ hooks: [{ type: "command", command: `ib hook-mark-running ${id}` }] }],
       SessionStart: [{ hooks: [{ type: "command", command: "ib hooks session-start" }] }],
@@ -179,8 +179,8 @@ describe("buildHooksBlock — byte-identical with prior inline literals", () => 
   });
 
   test("intercept matcher constants match the original literals", () => {
-    expect(COORDINATOR_INTERCEPT_MATCHER).toBe("Task|Agent|TaskCreate|Bash|AskUserQuestion");
-    expect(REGULAR_AGENT_INTERCEPT_MATCHER).toBe("Task|Agent|TaskCreate|Bash|AskUserQuestion");
+    expect(COORDINATOR_INTERCEPT_MATCHER).toBe("Task|Agent|TaskCreate|ListAgents|Bash|AskUserQuestion");
+    expect(REGULAR_AGENT_INTERCEPT_MATCHER).toBe("Task|Agent|TaskCreate|ListAgents|Bash|AskUserQuestion");
   });
 
   test("regular-agent matcher includes Bash so busy-wait interception fires for managers/workers (BLOCKER fix)", () => {

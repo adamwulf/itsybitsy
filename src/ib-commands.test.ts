@@ -17332,7 +17332,7 @@ describe("installInterceptHook", () => {
     expect(settings.hooks.PreToolUse).toHaveLength(1);
     // Includes Bash so the busy-wait detector fires for any session this
     // global install covers (managers/workers included).
-    expect(settings.hooks.PreToolUse[0].matcher).toBe("Task|Agent|TaskCreate|Bash|AskUserQuestion");
+    expect(settings.hooks.PreToolUse[0].matcher).toBe("Task|Agent|TaskCreate|ListAgents|Bash|AskUserQuestion");
     expect(settings.hooks.PreToolUse[0].hooks[0].command).toBe("ib hooks intercept-task");
   });
 

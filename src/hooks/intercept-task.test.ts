@@ -2270,3 +2270,33 @@ describe("busy-wait Bash interception", () => {
     }
   });
 });
+
+describe("ListAgents forwarding", () => {
+  test("denies ListAgents with the ib list output as the reason", async () => {
+    const result = await processTaskIntercept(
+      { tool_name: "ListAgents", tool_input: {}, cwd: "/some/repo" },
+      { listAgents: async () => ({ ok: true, stdout: "System\n@system  waiting", stderr: "" }) },
+    );
+    expect(result.action).toBe("intercept");
+    const hookOutput = (result.output as Record<string, any>).hookSpecificOutput;
+    expect(hookOutput.permissionDecision).toBe("deny");
+    expect(hookOutput.permissionDecisionReason).toContain("redirected to `ib list`");
+    expect(hookOutput.permissionDecisionReason).toContain("@system  waiting");
+  });
+
+  test("a failing or throwing listing reports the error and points at ib list", async () => {
+    for (const listAgents of [
+      async () => ({ ok: false, stdout: "", stderr: "no repos" }),
+      async () => { throw new Error("broker down"); },
+    ]) {
+      const result = await processTaskIntercept(
+        { tool_name: "ListAgents", tool_input: {}, cwd: "/some/repo" },
+        { listAgents },
+      );
+      const reason = (result.output as Record<string, any>).hookSpecificOutput.permissionDecisionReason;
+      expect(reason).toContain("which failed");
+      expect(reason).toMatch(/no repos|broker down/);
+      expect(reason).toContain("Run `ib list` in Bash");
+    }
+  });
+});

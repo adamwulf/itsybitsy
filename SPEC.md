@@ -1092,15 +1092,16 @@ The `@system` coordinator and primary Claude have no agent record and get no fla
 ### 6.4 Intercept Task Hook (PreToolUse)
 
 **Command**: `ib hooks intercept-task`
-**Matcher**: `Task|Agent|TaskCreate|Bash|AskUserQuestion`
+**Matcher**: `Task|Agent|TaskCreate|ListAgents|Bash|AskUserQuestion`
 **Hook type**: PreToolUse
 
-Intercepts Claude Code's Task, Agent, TaskCreate, AskUserQuestion, and Bash tools and redirects/restricts them in the ib system instead:
+Intercepts Claude Code's Task, Agent, TaskCreate, ListAgents, AskUserQuestion, and Bash tools and redirects/restricts them in the ib system instead:
 
 1. **AskUserQuestion denial**: Always denied. Managers (and primary Claude) are told to use `ib ask "question"` — which routes through the dashboard's QUESTIONS pane and the question-acknowledgement flow — instead of Claude Code's built-in multi-choice prompt. Leaf agents are told to report to their manager instead of asking the user directly.
 2. **Leaf agent denial**: If Task/Agent/TaskCreate is called from a leaf agent (an agent whose type has `canSpawnChildren: false`, detected via CWD + `meta.json`), denies with "Workers cannot create tasks or spawn sub-agents"
 3. **Busy-wait denial**: Bash commands whose purpose is to busy-wait/poll for a sub-agent are denied by the detector wherever this hook runs. The detector itself is identity-independent (it does not branch on agent type), but the SHIPPED coverage is whatever roles actually get the hook installed — in production that is managers and coordinators (spawned workers do not get the intercept hook; see install scope below). Matched conservatively: a command that is or starts with `sleep <number>` or `clocksleep <number>`, or a `while`/`until` loop whose body contains `sleep` or `clocksleep`. The agent is told to emit `WAITING` instead of spinning tokens: a `run_in_background` command wakes it when the command exits, and the watchdog notifies it when a sub-agent completes or needs input (§8.5 / §8.5.1). This is the same wait hint that §6.1 adds to its own denials, because Claude surfaces only one reason when both PreToolUse hooks deny. Coordinators get the coordinator variant of the hint, as in §6.1. The busy-wait check runs before the coordinator Bash restrictions (§12.2.4). A one-line polling loop always contains `;`, so if the coordinator check ran first, a coordinator would get the metacharacter message instead of the wait hint. Ordinary Bash (and commands that merely mention "sleep", e.g. `grep sleep file`) passes through. This is why `Bash` is in the matcher for regular agents, not just coordinators.
-4. **Only redirects `Task`, `Agent`, `TaskCreate`, and `AskUserQuestion`** (and busy-wait Bash, above) — all other tools, including ordinary Bash, pass through
+3a. **`ListAgents` is forwarded to `ib list`**: Claude's own `ListAgents` tool lists Claude Code subagents, not ib agents, so the hook denies it with the `ib list` output (same code path as the CLI, including the watchdog broker for sandboxed agents) as the reason. It is read-only and open to every caller. The path hook (`checkPathAccess`) lets `ListAgents` past the allow list (the deny list still applies) so its own "Tool not in allow list" denial cannot hide the listing.
+4. **Only redirects `Task`, `Agent`, `TaskCreate`, `ListAgents`, and `AskUserQuestion`** (and busy-wait Bash, above) — all other tools, including ordinary Bash, pass through
 5. **Skip for certain subagent_types**: `Bash`, `statusline-setup`, `claude-code-guide`, `meta-agent`, `ib-merge` pass through unintercepted
 6. **Model validation**: Only `sonnet`, `opus`, `haiku`, or empty string are allowed
 7. **Spawn behavior**:
@@ -1179,7 +1180,7 @@ The status bar's `codex` segment shows the newer of two readings. Only the dashb
 These are optional hooks that the user installs globally:
 
 - **Main-path hook** (`ib hooks main-path`): PreToolUse hook on `Bash` matcher that prevents the primary Claude from `cd`-ing into agent worktrees. Only checks Bash `cd` commands — allows Read/Write/Edit to worktree paths. Resolves relative paths via `cwd` from stdin JSON. Exits 0 (allow) or 2 (deny with JSON written to stdout).
-- **Intercept-task hook** (`ib hooks intercept-task`): PreToolUse hook on `Task|Agent|TaskCreate|Bash|AskUserQuestion` matcher (global version, enables task/agent/TaskCreate interception, AskUserQuestion denial, and busy-wait Bash denial for all repos). `Bash` is in the matcher so the busy-wait detector fires; ordinary Bash still passes through.
+- **Intercept-task hook** (`ib hooks intercept-task`): PreToolUse hook on `Task|Agent|TaskCreate|ListAgents|Bash|AskUserQuestion` matcher (global version, enables task/agent/TaskCreate interception, AskUserQuestion denial, and busy-wait Bash denial for all repos). `Bash` is in the matcher so the busy-wait detector fires; ordinary Bash still passes through.
 - **Status injection hooks** (`ib hooks inject-status`): Two hooks — a UserPromptSubmit hook (no matcher, `--full --visible`) and a PostToolUse hook (`Bash|Task` matcher, `--if-changed --visible`). Skips injection when CWD is inside an agent worktree. Supports modes: `--full` (complete agent tree), `--brief` (one-liner summary), `--if-changed` (hash-compared, outputs brief only when changed). `--visible` adds a `systemMessage` field for user-visible status line.
 - **Session-start hook** (`ib hooks session-start`): SessionStart hook that injects itsybitsy context
 
@@ -2581,7 +2582,7 @@ Each check produces zero or more **warnings**. Warnings have a severity level an
 
 **Detection**: Read `~/.claude/settings.json` and check for the presence of:
 - **Safety hooks** (checked as a group): `ib hooks main-path` (PreToolUse), `ib hooks session-start` (SessionStart), and at least one `ib hooks inject-status` hook (UserPromptSubmit or PostToolUse). If ANY of these are missing, warn.
-- **Intercept-task hook**: `ib hooks intercept-task` in PreToolUse (installed with the `Task|Agent|TaskCreate|Bash|AskUserQuestion` matcher). Detection matches on the command only, not the matcher string, so older Bash-less installs still register as installed. Checked separately since it's an optional but recommended hook.
+- **Intercept-task hook**: `ib hooks intercept-task` in PreToolUse (installed with the `Task|Agent|TaskCreate|ListAgents|Bash|AskUserQuestion` matcher). Detection matches on the command only, not the matcher string, so older Bash-less installs still register as installed. Checked separately since it's an optional but recommended hook.
 
 **Message**: `"Missing global safety hooks in ~/.claude/settings.json — run setup (h) to install"` or `"Missing intercept-task hook in ~/.claude/settings.json — run setup (h) to install"`
 

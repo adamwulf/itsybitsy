@@ -769,24 +769,43 @@ describe("send broker", () => {
       const cwd = await linkWorktree();
       let now = 0;
       let id = "";
-      const answer = await routeCliSend({ target: "laptop/@system", readMessage: async () => MESSAGE, usage: "usage", repos }, {
-        cwd, watchdogLive: async () => true, now: () => now,
-        sleep: async () => {
-          now += 40_000;
-          if (!id) {
-            const [name] = await readdir(spawnRequestDir(agentDir));
-            id = name!.replace(/\.json$/, "");
-            await rm(join(spawnRequestDir(agentDir), name!));
-          }
-          const path = join(spawnResultDir(agentDir), id + ".progress");
-          await mkdir(spawnResultDir(agentDir), { recursive: true });
-          if (!await Bun.file(path).exists()) await Bun.write(path, Buffer.alloc(16));
-          await fs.appendFile(path, "1");
-          if (now >= 120_000) await Bun.write(join(spawnResultDir(agentDir), id + ".json"), JSON.stringify({ id, ok: true, exitCode: 0 }));
-        },
-      });
-      expect(answer).toMatchObject({ result: { ok: true } });
-      expect(now).toBe(120_000);
+      // The client reads progress in the background and renews its deadline
+      // when the read ends. The clock moves only after that read and its
+      // deadline update have run, however late a loaded machine finishes them.
+      const progressReads: Promise<unknown>[] = [];
+      const stat = fs.stat;
+      const statSpy = spyOn(fs, "stat").mockImplementation(((path: Parameters<typeof stat>[0], options?: Parameters<typeof stat>[1]) => {
+        const read = stat(path, options);
+        if (String(path).endsWith(".progress")) progressReads.push(read.catch(() => {}));
+        return read;
+      }) as typeof stat);
+      try {
+        const answer = await routeCliSend({ target: "laptop/@system", readMessage: async () => MESSAGE, usage: "usage", repos }, {
+          cwd, watchdogLive: async () => true, now: () => now,
+          sleep: async () => {
+            await Promise.all(progressReads.splice(0));
+            await Bun.sleep(0); // the deadline update runs in the read's promise callbacks
+            if (!id) {
+              // The claim lands inside the 10 s claim window: with the clock
+              // already past it, the client would have no time to see it.
+              const [name] = await readdir(spawnRequestDir(agentDir));
+              id = name!.replace(/\.json$/, "");
+              await rm(join(spawnRequestDir(agentDir), name!));
+            } else {
+              now += 40_000;
+            }
+            const path = join(spawnResultDir(agentDir), id + ".progress");
+            await mkdir(spawnResultDir(agentDir), { recursive: true });
+            if (!await Bun.file(path).exists()) await Bun.write(path, Buffer.alloc(16));
+            await fs.appendFile(path, "1");
+            if (now >= 120_000) await Bun.write(join(spawnResultDir(agentDir), id + ".json"), JSON.stringify({ id, ok: true, exitCode: 0 }));
+          },
+        });
+        expect(answer).toMatchObject({ result: { ok: true } });
+        expect(now).toBe(120_000);
+      } finally {
+        statSpy.mockRestore();
+      }
       await expect(fs.stat(join(agentDir, "send-attachments"))).rejects.toMatchObject({ code: "ENOENT" });
     });
 

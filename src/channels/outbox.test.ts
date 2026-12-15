@@ -740,9 +740,9 @@ describe("outbox logging for transient failures", () => {
 
     const base = await drop(`${Date.now()}-pp1111.txt`, "msg");
     await waitForFinalResult(base);
-    expect(logs).toContain(
-      "telegram outbox: 3 chars -> chat 777: failed (sendMessage failed: Bad Request: chat not found)",
-    );
+    // The line is logged after the result is written and the item removed.
+    const failed = "telegram outbox: 3 chars -> chat 777: failed (sendMessage failed: Bad Request: chat not found)";
+    await waitFor(() => logs.includes(failed));
     expect(logs.some((l) => l.includes("send stalled"))).toBe(false);
 
     await outbox.stop();

@@ -44,13 +44,16 @@ test("a submitted turn sends typing at once, refreshes on the interval, then sto
   startCoordinatorTyping(client, CHAT, shutdown.signal, undefined, refreshMs, 20);
   expect(actions).toHaveLength(0);
 
+  const runningAt = performance.now();
   writeSystemTurnState("running", home);
   await waitFor(() => actions.length === 1, { message: "initial typing action" });
   await waitFor(() => actions.length === 2, { message: "typing refresh" });
   expect(actions.map(({ opts }) => opts)).toEqual([
     { chat_id: CHAT, action: "typing" }, { chat_id: CHAT, action: "typing" },
   ]);
-  expect(actions[1]!.at - actions[0]!.at).toBeGreaterThan(refreshMs - 20);
+  // The interval runs between starts, and the first start follows this write.
+  // The first action itself can be late: its access check reads a file.
+  expect(actions[1]!.at - runningAt).toBeGreaterThan(refreshMs - 20);
 
   writeSystemTurnState("waiting", home);
   await waitFor(() => actions[1]!.signal?.aborted === true, { message: "finished turn cancelled" });

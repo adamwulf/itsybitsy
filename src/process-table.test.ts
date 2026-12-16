@@ -87,18 +87,7 @@ test.skipIf(process.platform !== "darwin")("reads live command arguments and ker
   expect(table?.get(process.pid)?.started).toBe(readProcessStart(process.pid));
 });
 
-test.skipIf(process.platform !== "darwin")("child lookups skip the caller and its ancestors", async () => {
-  const parent = process.ppid;
-  const grandparent = readProcessParents()?.get(parent);
-  expect(grandparent).toBeGreaterThan(0);
-
-  expect(await readChildPids(parent, "bun")).not.toContain(process.pid);
-  expect(await readChildPids(parent)).not.toContain(process.pid);
-  expect(await readChildPids(grandparent!)).not.toContain(parent);
-  expect(await readChildPids(grandparent!, ".")).not.toContain(parent);
-});
-
-test.skipIf(process.platform !== "darwin")("the argv0 reader returns the invocation alias of a live executable", async () => {
+test.skipIf(process.platform !== "darwin")("child lookups find an owned child and skip the caller and its ancestors", async () => {
   const child = Bun.spawn(["/bin/bash", "-c", "exec -a /fixture/bin/claude /bin/cat"], {
     stdin: "pipe", stdout: "ignore", stderr: "ignore",
   });
@@ -108,6 +97,16 @@ test.skipIf(process.platform !== "darwin")("the argv0 reader returns the invocat
       message: "cat to exec with the fixture argv0",
     });
     expect(readProcessArgv0(record)).toBe("/fixture/bin/claude");
+    expect(await readChildPids(process.pid, "/fixture/bin/claude")).toContain(child.pid);
+    expect(await readChildPids(process.pid)).toContain(child.pid);
+
+    const parent = process.ppid;
+    const grandparent = readProcessParents()?.get(parent);
+    expect(grandparent).toBeGreaterThan(0);
+    // Filter by command only within the owned tree. An unfiltered ancestry
+    // check does not read the argv of other parallel test workers.
+    expect(await readChildPids(parent)).not.toContain(process.pid);
+    expect(await readChildPids(grandparent!)).not.toContain(parent);
   } finally {
     child.stdin.end();
     await child.exited;

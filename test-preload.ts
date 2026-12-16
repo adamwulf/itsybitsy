@@ -138,8 +138,9 @@ cloneRepoSpawnCtx.setDefault(safeTestSpawnRunner);
 
 // Retire, merge and nuke can scan for orphaned processes and signal them.
 // An empty snapshot prevents unit tests from reaching live processes.
+export const emptyOrphanProcessListing = async () => [];
 orphanScanSpawnCtx.setDefault(safeTestSpawnRunner);
-orphanScanProcessCtx.setDefault(async () => []);
+orphanScanProcessCtx.setDefault(emptyOrphanProcessListing);
 lifecycleChildPidsCtx.setDefault(async () => []);
 sendProcessParentsCtx.setDefault(async () => null);
 resumeProcessCommandCtx.setDefault(async () => null);

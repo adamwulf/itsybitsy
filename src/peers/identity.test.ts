@@ -1,5 +1,5 @@
 import * as fs from "node:fs/promises";
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -160,16 +160,22 @@ test("cross-device identity publication leaves no key or temporary secret", asyn
 
 test("identity load removes an interrupted dead publisher's extra link", async () => {
   const { writeTransferOwner } = await import("./transfer-owner");
-  const { isPidAliveCtx } = await import("../agents");
+  const { isPidAliveCtx, processStartEpochSecondsCtx } = await import("../agents");
   const original = await loadOrCreateIdentity();
   const dir = join(home, ".itsybitsy/sealed/.key-staging", crypto.randomUUID());
   await mkdir(dir);
   await writeTransferOwner(dir, { pid: 42, start: 10 });
   await fs.link(peerSecretKeyFile(), join(dir, "key"));
   isPidAliveCtx.set(pid => pid !== 42);
+  const start = mock(() => null);
+  processStartEpochSecondsCtx.set(start);
   try {
     expect((await loadOrCreateIdentity()).id).toBe(original.id);
     expect((await stat(peerSecretKeyFile())).nlink).toBe(1);
     expect(await fs.readdir(join(home, ".itsybitsy/sealed/.key-staging"))).toEqual([]);
-  } finally { isPidAliveCtx.reset(); }
+    expect(start).toHaveBeenCalledWith(42);
+  } finally {
+    isPidAliveCtx.reset();
+    processStartEpochSecondsCtx.reset();
+  }
 });

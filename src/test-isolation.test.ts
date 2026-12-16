@@ -21,7 +21,7 @@
  * overrides it and reset returns to the stub afterwards.
  */
 import { test, expect, describe, afterEach } from "bun:test";
-import { safeTestSpawnRunner } from "../test-preload";
+import { emptyOrphanProcessListing, safeTestSpawnRunner } from "../test-preload";
 import { coordinatorSpawnCtx, IB_COORDINATOR_SESSION } from "./coordinator";
 import {
   spawnCtx as tmuxPollerSpawnCtx,
@@ -33,7 +33,7 @@ import { tmuxSessionTarget } from "./validation";
 import { gitStatusSpawnCtx, checkWorktreeCleanliness } from "./git-status";
 import { codexLiveSpawnCtx, fetchCodexLiveUsage } from "./codex-live-usage";
 import { cloneRepoSpawnCtx, readOriginUrl } from "./clone-repo";
-import { orphanScanSpawnCtx, scanAndKillOrphans } from "./agent-lifecycle";
+import { orphanScanProcessCtx, orphanScanSpawnCtx, scanAndKillOrphans } from "./agent-lifecycle";
 import { isPidAliveCtx, killPidCtx } from "./agents";
 import { accountHome, userHome } from "./home";
 import { userInfo } from "os";
@@ -78,6 +78,7 @@ afterEach(() => {
   gitStatusSpawnCtx.reset();
   codexLiveSpawnCtx.reset();
   cloneRepoSpawnCtx.reset();
+  orphanScanProcessCtx.reset();
   orphanScanSpawnCtx.reset();
 });
 
@@ -140,7 +141,11 @@ describe("orphan scan backstop", () => {
     expect(orphanScanSpawnCtx.runner).not.toBe(Bun.spawn as unknown as SpawnFn);
   });
 
-  test("scanAndKillOrphans on the stub lists no process and signals nothing", async () => {
+  test("orphanScanProcessCtx.reset() restores an empty listing and the scan signals nothing", async () => {
+    orphanScanProcessCtx.set(async () => { throw new Error("test listing was not reset"); });
+    orphanScanProcessCtx.reset();
+    expect(orphanScanProcessCtx.fn).toBe(emptyOrphanProcessListing);
+    expect(await orphanScanProcessCtx.fn()).toEqual([]);
     orphanScanSpawnCtx.reset();
     const signals: number[] = [];
     isPidAliveCtx.set(() => true);

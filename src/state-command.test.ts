@@ -635,7 +635,8 @@ describe("gatherOrphans", () => {
     ["unindented dashboard", "ib watch --help"],
     ["indented dashboard", "  ib watch --help"],
     ["unindented watchdog", "ib watchdog agent-x"],
-    ["indented watchdog", "  /usr/local/bin/ib watchdog agent-x"],
+    ["indented watchdog", "  ib watchdog agent-x"],
+    ["indented watchdog with a path", "  /usr/local/bin/ib watchdog agent-x"],
   ])("a multiline agent prompt cannot supply an %s command", async (_case, mention) => {
     const pid = 4242;
     const command = formatDarwinProcessCommand([
@@ -837,7 +838,7 @@ describe("gatherOrphans", () => {
     ]);
   });
 
-  test("reports all ib watch processes (no tracked set — informational)", async () => {
+  test("reports all ib watch processes because dashboards have no tracked set", async () => {
     const tracked: TrackedSets = {
       tmuxSessions: new Set(),
       claudePids: new Set(),

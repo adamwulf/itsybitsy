@@ -490,6 +490,8 @@ Orphan-process detection checks the command shape and the current working direct
 
 For both watchdogs and dashboards, macOS checks that the basename of argv[0] is `ib` and argv[1] is the exact subcommand. Other platforms use an anchored match on ps text, which lacks argument boundaries for executable paths containing spaces.
 
+`ib bounce` (`bounceWatch` in `src/coordinator.ts`) finds the dashboard with the same `isIbWatchProcess(command, argv)` matcher, passing the argv that `readProcessCommands()` returns, so a dashboard under a path with spaces is found and counted by its single-dashboard guard. It imports `state-command` lazily, because `state-command` imports `coordinator`. Do not loosen the text fallback: the anchor keeps an agent whose spawn prompt mentions "ib watch" from counting as a dashboard.
+
 The tracked set is built from ALL agents in ALL registered repos plus the system coordinator's session.
 
 `ib state --cleanup` kills every orphan: `tmux kill-session` for sessions, SIGTERM then SIGKILL for processes. Safety:

@@ -59,8 +59,6 @@ export interface MoveAgentFacts {
   repo: string;
   /** The agent's merge base with main, which the receiving machine needs; null when it could not be found. */
   base: string | null;
-  /** Whether the agent runs in the kernel sandbox (its frozen setting, which a rehire keeps). */
-  sandbox: boolean;
 }
 
 /** Why the move cannot happen (`problems`), and what would change if it did (`warnings`). */
@@ -93,8 +91,12 @@ export interface MoveCheckDeps {
    * could not be read, so a miss may be an unreadable agent.
    */
   resolveAgent(id: string, repo: RepoEntry): Promise<{ agent: Agent | null; incompleteVisibility?: unknown }>;
-  /** Throws when the type, or a type it inherits from, is missing or invalid here. */
-  loadAgentType(name: string): Promise<void>;
+  /**
+   * Whether an agent of type `name` gets the kernel sandbox here, as `ib
+   * sandbox refresh` derives it (the `_all` and `_non_coordinator` layers,
+   * then the type with its inherits chain). Throws when the type does not load.
+   */
+  typeSandbox(name: string): Promise<boolean>;
   /** A git or tmux command, stopped when `signal` aborts. */
   run(cmd: string[], signal?: AbortSignal): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   /** The transcript a rehire resumes (`findClaudeTranscript`); throws when one is there but cannot be opened. */
@@ -160,14 +162,17 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   if (cli !== "claude") problems.push(`Only Claude agents can move; ${agent.id} runs ${cli ?? "an unknown CLI"}`);
   if (meta.worktree === false) problems.push("Agents without their own worktree cannot move");
   // What resume refuses before it starts anything (resumeAgent): a saved model
-  // that is not `<cli>:<model>`. (Its frozen sandbox paths name this machine's
-  // paths; a move derives them again on the receiving machine.)
+  // that is not `<cli>:<model>`. (Its frozen sandbox policy names this
+  // machine's paths; a move derives it again on the receiving machine from
+  // the agent's type, as `ib sandbox refresh` does, which needs a type.)
   const rawModel = typeof meta.model === "string" && meta.model !== "null" ? meta.model : "";
   if (cli === "claude" && rawModel && !resumableModel(rawModel)) {
     problems.push(`${agent.id} would not resume: its saved model ${rawModel} is not <cli>:<model>`);
   }
-  const { resolveSandboxConfig } = await import("../sandbox");
-  const sandbox = resolveSandboxConfig({ sandbox: meta.sandbox }).enabled;
+  const agentType = typeof meta.agentType === "string" && meta.agentType ? meta.agentType : null;
+  if (agentType === null && !isCoordinatorType(meta.agentType)) {
+    problems.push(`${agent.id} has no agent type: a move derives its sandbox policy from its type`);
+  }
   const agentDir = agent.storageDir ?? join(runtimeNames.agentsDir(agent.repoPath), agent.id);
   const worktree = join(agentDir, "repo");
   if (meta.worktree !== false) {
@@ -201,10 +206,9 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
     agent: {
       id: agent.id,
       nickname: meta.nickname || null,
-      agentType: typeof meta.agentType === "string" && meta.agentType ? meta.agentType : null,
+      agentType,
       repo: agent.repoRegistryName,
       base,
-      sandbox,
     },
   };
 }
@@ -235,9 +239,14 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
     return { problems, warnings };
   }
   const repo = matching[0]!;
+  // The type gives the agent its sandbox policy here (a move derives it again),
+  // and an enabled sandbox needs Seatbelt on this machine.
   if (facts.agentType !== null) {
-    try { await deps.loadAgentType(facts.agentType); }
+    let sandboxed = false;
+    try { sandboxed = await deps.typeSandbox(facts.agentType); }
     catch { problems.push(`Agent type ${facts.agentType} could not be loaded here, with its inherits chain`); }
+    const reason = sandboxed ? deps.sandboxUnavailable() : null;
+    if (reason) problems.push(`This machine cannot run the sandbox of ${facts.id}: ${reason}`);
   }
   signal?.throwIfAborted();
   const { agents, unreadableRepos } = await deps.readAgents(repos.map(repoInput));
@@ -299,11 +308,6 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
     const holder = agents.find(agent => agent.id === facts.nickname || agent.meta.nickname === facts.nickname);
     if (holder) warnings.push(`Nickname ${facts.nickname} is used by ${holder.id}; the moved agent would have none`);
   }
-  // A rehire keeps the agent's sandbox setting, and an enabled one needs Seatbelt here.
-  if (facts.sandbox) {
-    const reason = deps.sandboxUnavailable();
-    if (reason) problems.push(`This machine cannot run the sandbox of ${facts.id}: ${reason}`);
-  }
   // The agent's launch finds claude on its tmux shell's PATH, which can differ from this one.
   if (!deps.onPath("claude")) warnings.push("claude was not found on this machine's PATH");
   return { problems, warnings };
@@ -343,12 +347,12 @@ const isRepoName = (value: unknown): value is string => isStoredRepoName(value) 
 
 function parseFacts(raw: unknown): MoveAgentFacts | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const { id, nickname, agentType, repo, base, sandbox } = raw as Record<string, unknown>;
-  if (!isAgentId(id) || !isRepoName(repo) || typeof sandbox !== "boolean") return null;
+  const { id, nickname, agentType, repo, base } = raw as Record<string, unknown>;
+  if (!isAgentId(id) || !isRepoName(repo)) return null;
   if (nickname !== null && !isLineText(nickname, MAX_ID_CHARS)) return null;
   if (agentType !== null && (!isLineText(agentType, MAX_ID_CHARS) || agentType.includes("/"))) return null;
   if (base !== null && (typeof base !== "string" || !OBJECT_ID.test(base))) return null;
-  return { id, nickname, agentType, repo, base, sandbox };
+  return { id, nickname, agentType, repo, base };
 }
 
 /** A `move-check` request, from the trusted link or the peer outbox. Every field is checked before anything is read. */
@@ -458,7 +462,11 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
       };
     },
     resolveAgent: (id, repo) => resolveAgentTarget(id, [repo], "/", "agent", true),
-    loadAgentType: async name => { await loadAgentType(name); },
+    typeSandbox: async name => {
+      const { mergeSandboxLayerConfigs } = await import("../ib-commands");
+      const layer = (layerName: string) => loadAgentType(layerName).catch(() => undefined);
+      return mergeSandboxLayerConfigs([await layer("_all"), await layer("_non_coordinator"), await loadAgentType(name)]).sandbox.enabled;
+    },
     run: async (cmd, signal) => {
       // An abort before the spawn starts nothing; the checks then stop at their next step.
       signal?.throwIfAborted();

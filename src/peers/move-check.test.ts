@@ -36,6 +36,8 @@ function deps(options: {
   retirement?: string;
   repoId?: string | null | Error;
   sandboxUnavailable?: string;
+  /** Whether the agent's type gives it the sandbox here. */
+  sandboxed?: boolean;
   /** Commands missing from PATH. */
   missing?: string[];
   paths?: Record<string, PathState>;
@@ -52,8 +54,9 @@ function deps(options: {
       agent: (options.agents ?? []).find(a => a.repoPath === repo.path && (a.id === id || a.meta.nickname === id)) ?? null,
       ...(options.incomplete && { incompleteVisibility: { unreadableDirs: [`${repo.path}/.itsybitsy/agents/x`] } }),
     }),
-    loadAgentType: async name => {
+    typeSandbox: async name => {
       if (!(options.types ?? ["worker", "manager"]).includes(name)) throw new Error(`/home/u/.itsybitsy/agent-types/${name}.md: missing`);
+      return options.sandboxed ?? false;
     },
     run: async cmd => {
       const key = cmd.join(" ");
@@ -98,7 +101,7 @@ describe("checkMoveSource", () => {
     const { deps: d } = deps({ agents: [worker], commands: movable("worker-1") });
     expect(await checkMoveSource(worker, d)).toEqual({
       problems: [], warnings: [],
-      agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, sandbox: true },
+      agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE },
     });
   });
 
@@ -145,7 +148,7 @@ describe("checkMoveSource", () => {
       "Could not find the agent's merge base with main",
     ]);
     expect(found.warnings).toEqual(["worker-1 would no longer be managed by boss"]);
-    expect(found.agent).toEqual({ id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null, sandbox: true });
+    expect(found.agent).toEqual({ id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null });
   });
 
   test("a session file that is there but cannot be opened is a problem that names no path", async () => {
@@ -166,19 +169,18 @@ describe("checkMoveSource", () => {
     expect((await checkMoveSource(codex, d)).problems[0]).toBe("Only Claude agents can move; codex-1 runs codex");
   });
 
-  test("a saved model resume would refuse is a problem; the frozen sandbox paths are not, as a move derives them again", async () => {
+  test("a saved model resume would refuse, and no agent type, are problems; the frozen sandbox paths are not", async () => {
     const legacy = agent("worker-1", { model: "sonnet" });
     const { deps: d } = deps({ agents: [legacy], commands: movable("worker-1") });
     expect((await checkMoveSource(legacy, d)).problems).toEqual(["worker-1 would not resume: its saved model sonnet is not <cli>:<model>"]);
     const unpathed = agent("worker-1", { paths: undefined });
     const found = await checkMoveSource(unpathed, deps({ agents: [unpathed], commands: movable("worker-1") }).deps);
+    // A move derives the sandbox policy again from the type on the receiving machine.
     expect(found.problems).toEqual([]);
-    expect(found.agent?.sandbox).toBe(true);
-    // An agent whose sandbox is off says so in its facts.
-    const off = agent("worker-1", { paths: undefined, sandbox: { enabled: false, rawAllow: [], domains: [] } });
-    const offFound = await checkMoveSource(off, deps({ agents: [off], commands: movable("worker-1") }).deps);
-    expect(offFound.problems).toEqual([]);
-    expect(offFound.agent?.sandbox).toBe(false);
+    const untyped = agent("worker-1", { agentType: undefined });
+    const untypedFound = await checkMoveSource(untyped, deps({ agents: [untyped], commands: movable("worker-1") }).deps);
+    expect(untypedFound.problems).toEqual(["worker-1 has no agent type: a move derives its sandbox policy from its type"]);
+    expect(untypedFound.agent?.agentType).toBeNull();
   });
 
   test("an agent whose metadata could not be read is not described at all", async () => {
@@ -199,7 +201,7 @@ describe("checkMoveSource", () => {
 });
 
 describe("checkMoveTarget", () => {
-  const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE, sandbox: false };
+  const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE };
   const catFile = `git -C ${REPO.path} cat-file -e ${BASE}^{commit}`;
   const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/agent`;
   const tmux = "tmux has-session -t =itsybitsy-rid-worker-1:";
@@ -298,11 +300,12 @@ describe("checkMoveTarget", () => {
     }
   });
 
-  test("a sandboxed agent needs a machine that can run its sandbox", async () => {
-    const { deps: d } = deps({ commands: ready, sandboxUnavailable: "Seatbelt requires macOS (this machine is linux)" });
-    expect((await checkMoveTarget({ ...facts, sandbox: true }, d)).problems)
-      .toEqual(["This machine cannot run the sandbox of worker-1: Seatbelt requires macOS (this machine is linux)"]);
-    expect((await checkMoveTarget(facts, d)).problems).toEqual([]);
+  test("an agent whose type gives it the sandbox here needs a machine that can run it", async () => {
+    const linux = "Seatbelt requires macOS (this machine is linux)";
+    const sandboxed = deps({ commands: ready, sandboxUnavailable: linux, sandboxed: true });
+    expect((await checkMoveTarget(facts, sandboxed.deps)).problems).toEqual([`This machine cannot run the sandbox of worker-1: ${linux}`]);
+    const unsandboxed = deps({ commands: ready, sandboxUnavailable: linux, sandboxed: false });
+    expect((await checkMoveTarget(facts, unsandboxed.deps)).problems).toEqual([]);
   });
 
   test("no claude on the PATH is a warning; a legacy agent with no type, and no merge base, skips those checks", async () => {
@@ -330,7 +333,7 @@ describe("acceptMoveCheck", () => {
 
   test("a target request runs the receiving half", async () => {
     const { deps: d } = deps();
-    const reply = await acceptMoveCheck({ role: "target", agent: { id: "w", nickname: null, agentType: null, repo: "web", base: null, sandbox: false } }, d);
+    const reply = await acceptMoveCheck({ role: "target", agent: { id: "w", nickname: null, agentType: null, repo: "web", base: null } }, d);
     expect(reply).toEqual({ problems: ["Repo web is not registered"], warnings: [] });
   });
 });
@@ -355,7 +358,7 @@ describe("this machine's dependencies", () => {
     try {
       const real = await localMoveCheckDeps();
       const d: MoveCheckDeps = { ...real, listRepos: async () => [{ path: repo, name: "app" } as RepoEntry], machineName: async () => "laptop-a" };
-      const found = await checkMoveTarget({ id: "worker-1", nickname: null, agentType: null, repo: "app", base: null, sandbox: false }, d);
+      const found = await checkMoveTarget({ id: "worker-1", nickname: null, agentType: null, repo: "app", base: null }, d);
       expect(found.problems).toEqual([]);
       expect(await Bun.file(join(repo, ".itsybitsy", "repo-id")).exists()).toBe(false);
     } finally { await rm(dir, { recursive: true, force: true }); }
@@ -368,10 +371,16 @@ describe("this machine's dependencies", () => {
       const agentDir = join(dir, "worker-1");
       const worktree = join(agentDir, "repo");
       await mkdir(agentDir, { recursive: true });
-      await Bun.write(join(agentDir, "meta.json"), "{}");
       await git(repo, "worktree", "add", "-b", "agent/worker-1", worktree);
       const { retirementProblem } = await localMoveCheckDeps();
+      // Retirement copies meta.json, which must be there, and the runtime files that are, each a regular file.
+      expect(await retirementProblem(agentDir, worktree)).toBe("agent meta.json is not a regular file");
+      await Bun.write(join(agentDir, "meta.json"), "{}");
       expect(await retirementProblem(agentDir, worktree)).toBeNull();
+      await Bun.write(join(dir, "shared.log"), "");
+      await symlink("../shared.log", join(agentDir, "agent.log"));
+      expect(await retirementProblem(agentDir, worktree)).toBe("agent.log is not a regular file");
+      await rm(join(agentDir, "agent.log"));
       // A settings file shared by a link: retirement copies only regular files.
       await mkdir(join(worktree, ".claude"));
       await Bun.write(join(dir, "shared.json"), "{}");
@@ -426,17 +435,23 @@ describe("this machine's dependencies", () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
-  test("the type loader loads a type that is not spawnable and refuses one whose parent is missing", async () => {
+  test("a type's sandbox is derived with its layers, for a type that is not spawnable too; a missing parent refuses", async () => {
     const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-types-")));
     setUserHome(dir);
     try {
       const types = join(dir, ".itsybitsy", "agent-types");
       await mkdir(types, { recursive: true });
       await Bun.write(join(types, "solo.md"), "---\nname: solo\nspawnable: false\n---\nSolo.\n");
+      await Bun.write(join(types, "open.md"), "---\nname: open\nsandbox: false\n---\nOpen.\n");
       await Bun.write(join(types, "child.md"), "---\nname: child\ninherits: gone\n---\nChild.\n");
-      const { loadAgentType } = await localMoveCheckDeps();
-      await loadAgentType("solo");
-      await expect(loadAgentType("child")).rejects.toThrow();
+      const { typeSandbox } = await localMoveCheckDeps();
+      // No layer or type says otherwise: the sandbox is on, as for a spawn.
+      expect(await typeSandbox("solo")).toBe(true);
+      expect(await typeSandbox("open")).toBe(false);
+      // The _all layer's setting reaches a type that leaves it alone.
+      await Bun.write(join(types, "_all.md"), "---\nname: _all\nspawnable: false\nsandbox: false\n---\n");
+      expect(await typeSandbox("solo")).toBe(false);
+      await expect(typeSandbox("child")).rejects.toThrow();
     } finally { resetUserHome(); await rm(dir, { recursive: true, force: true }); }
   });
 
@@ -478,7 +493,7 @@ describe("this machine's dependencies", () => {
 });
 
 describe("wire", () => {
-  const facts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, sandbox: true };
+  const facts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE };
   const source = { role: "source", repo: "APP", id: "worker-1" } as const;
   const target = { role: "target", agent: facts } as const;
 
@@ -495,7 +510,6 @@ describe("wire", () => {
       [{ role: "target", agent: { ...facts, nickname: "a\nb" } }, "Invalid agent description"],
       [{ role: "target", agent: { ...facts, agentType: "../worker" } }, "Invalid agent description"],
       [{ role: "target", agent: { ...facts, nickname: undefined } }, "Invalid agent description"],
-      [{ role: "target", agent: { ...facts, sandbox: "yes" } }, "Invalid agent description"],
       [{ role: "constructor" }, "Unknown move-check role"],
     ] as const) {
       expect(() => parseMoveCheckRequest(raw as Record<string, unknown>)).toThrow(error);

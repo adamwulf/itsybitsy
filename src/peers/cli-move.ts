@@ -74,7 +74,7 @@ async function remoteHalf<R extends MoveCheckRequest>(deps: MoveCliDeps, machine
   // not know. That watch, and the failures below, are this machine's, not the
   // paired machine's problem: they end the check unattributed.
   if (!result.ok && result.stderr === "Invalid peer-outbox request") throw new Error(MOVE_CHECK_OLD_WATCH);
-  if (!result.ok && result.stderr === "Watcher shutting down") throw new Error(MOVE_CHECK_INTERRUPTED);
+  if (!result.ok && (result.stderr === "Watcher shutting down" || result.stderr === "Endpoint stopped")) throw new Error(MOVE_CHECK_INTERRUPTED);
   if (!result.ok && LOCAL_HANDOFF_FAILURES.has(result.stderr)) throw new Error(result.stderr);
   if (!result.ok) return result.stderr || result.stdout || "Move check failed";
   let raw: unknown;

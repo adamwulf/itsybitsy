@@ -315,7 +315,9 @@ export async function withFixtureWatchdog<T>(
 
 /** Commands with no external effect, so they may run outside the driver's guards. */
 export function isInertCliCommand(cliArgs: string[]): boolean {
-  if (cliArgs.includes("--help") || cliArgs.includes("-h")) return true;
+  // As index.ts reads help: for `move`, words after `--` are operands, not help flags.
+  const helpWords = cliArgs[0] === "move" && cliArgs.includes("--") ? cliArgs.slice(0, cliArgs.indexOf("--")) : cliArgs;
+  if (helpWords.includes("--help") || helpWords.includes("-h")) return true;
   if (cliArgs[0] === "init-types" || cliArgs[0] === "init-agent-types") return cliArgs[1] === "--check";
   return cliArgs.length === 0 || [
     "help", "list-types", "list-agent-types", "show-type", "show-agent-type", "list-models", "models",

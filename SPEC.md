@@ -22,9 +22,12 @@ matching metadata ID, Git administration directory, and worktree backlink
 before skipping process inspection. Other callers retain the ancestry checks.
 On macOS, `src/process-table.ts` reads PID, parent PID, start time and the
 kernel process name with `sysctl`. It reads command arguments separately for
-processes it can inspect. Caller ancestry checks the kernel name and the
-basename of argv[0] when available. Command strings escape control characters
-and preserve printable Unicode paths. Other platforms use the same
+processes it can inspect. Dashboard classification and the unregistered Claude
+launch-pane fallback recognize a process by either its kernel name or the
+basename of argv[0]. The native system Codex name check uses the kernel name.
+Shared-checkout attribution checks the recorded PID against the caller's
+ancestry and verifies its start time. Command strings escape control
+characters and preserve printable Unicode paths. Other platforms use the same
 readers with their existing `ps` lookups, including absolute `/bin/ps` for
 caller identity. When Seatbelt denies resolving the parent repo root itself,
 `ib new-agent` can use an exact account registry match or verify a registered

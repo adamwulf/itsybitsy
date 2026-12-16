@@ -12,6 +12,7 @@ import { resetUserHome, setUserHome } from "../home";
 import { IB_VERSION } from "../ib-version";
 import { agentsDir, peerDir, peerEndpointLockFile, peersFile } from "../runtime-names";
 import { effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability } from "../agent-permissions";
+import { readProcessTable, type ProcessRecord } from "../process-table";
 import type { AgentProbe } from "../agent-probe";
 import type { RemotePermissionDeps } from "./remote-permissions";
 import type { RemoteEscDeps } from "./remote-esc";
@@ -759,11 +760,14 @@ describe("PeerService reconnectPeer and removePeer", () => {
 });
 
 describe("PeerService at boot", () => {
-  test.skipIf(process.env.IB_LIVE_CALLER !== "1")("reads launchd from the production macOS process snapshot", async () => {
+  test.skipIf(process.platform !== "darwin" || process.env.IB_LIVE_CALLER !== "1")("classifies launchd from its kernel name when argv is unavailable", async () => {
+    const readArgv0 = mock((_process: ProcessRecord) => null);
     expect(await remoteStartDenialAtStartup({
       stdinTTY: true, stdoutTTY: true, env: {}, cwd: "/", pid: 1,
+      processes: { readTable: readProcessTable, readArgv0 },
       resolveCaller: async () => "no-agent",
     })).toBeNull();
+    expect(readArgv0).toHaveBeenCalledWith(expect.objectContaining({ pid: 1, name: "launchd" }));
   });
 
   test.each([
@@ -878,7 +882,7 @@ describe("PeerService at boot", () => {
 
   test("caches one denial when the reader succeeds at the deadline before the timer fires", async () => {
     const clock = createFakeClock();
-    const table = Promise.withResolvers<Map<number, import("../process-table").ProcessRecord>>();
+    const table = Promise.withResolvers<Map<number, ProcessRecord>>();
     const resolveCaller = mock(async () => "no-agent" as const);
     const decision = remoteStartDenialAtStartup({
       stdinTTY: true, stdoutTTY: true, env: {}, cwd: "/", pid: 1,

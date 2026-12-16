@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { visibleWidth } from "@mariozechner/pi-tui";
-import { spawnCtx as stateSpawnCtx } from "./agent-lifecycle";
+import { brokerProcessParentCtx } from "./read-broker";
 import { resetUserHome, setUserHome } from "./home";
 import type { CachedAgent } from "./peers/remote-agents";
 import { handleReadRequest } from "./read-broker";
@@ -253,10 +253,10 @@ describe("typed watchdog views", () => {
     await cli.addAgent(other, "manager", { nickname: "boss", tmux_session: "" });
     await cli.addAgent(other, "child", { manager: "manager", tmux_session: "", claude_pid: "42", watchdog_pid: 42 });
     await cli.addAgent(other, "other-worker", { tmux_session: "" });
-    const calls: string[][] = [];
-    stateSpawnCtx.set(args => {
-      calls.push(args);
-      return { stdout: new Response("  42 ib watchdog agent-orphan\n").body, stderr: null, exited: Promise.resolve(0) };
+    const lookedUp: number[] = [];
+    brokerProcessParentCtx.set(async pid => {
+      lookedUp.push(pid);
+      return null;
     });
     try {
       const result = await withFixtureWatchdog(caller, deps, () => cli.run(["state", "--json", "-v", "--manager", "@other/boss"], {
@@ -268,9 +268,9 @@ describe("typed watchdog views", () => {
       });
       expect(JSON.parse(result.stdout)).not.toHaveProperty("orphans");
       expect(JSON.parse(result.stdout)).not.toHaveProperty("cleanup_actions");
-      expect(calls).toEqual([]);
+      expect(lookedUp).toEqual([]);
       const cleanup = await cli.run(["state", "--cleanup", "--dry-run"], { cwd: caller.sessionCwd, sandboxed: true, home: cli.cwd });
       expect(cleanup).toMatchObject({ exitCode: 0, stdout: "No repos registered. Use 'ib add <path>' to add one.\n" });
-    } finally { stateSpawnCtx.reset(); }
+    } finally { brokerProcessParentCtx.reset(); }
   });
 });

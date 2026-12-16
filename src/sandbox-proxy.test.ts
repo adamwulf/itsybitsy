@@ -17,23 +17,28 @@ import {
   stopSandboxProxyProcess,
 } from "./sandbox-proxy";
 import { isPidAliveCtx, killPidCtx, processStartEpochSecondsCtx } from "./agents";
+import { formatDarwinProcessCommand } from "./process-table";
 import { withTimeZone } from "./test-utils";
 
-test("proxy cleanup signals only the still-current process bound to the launcher files", async () => {
+test.each(["/agent", "/café"])("proxy cleanup signals only the still-current process bound to launcher files in %s", async path => {
   const pid = process.pid + 1;
   const options = {
-    port: 43123, domainsFile: "/agent/domains", logFile: "/agent/proxy.log",
-    agentLogFile: "/agent/agent.log", pidFile: "/agent/proxy.pid", readyFile: "/agent/proxy.ready",
+    port: 43123, domainsFile: join(path, "domains"), logFile: join(path, "proxy.log"),
+    agentLogFile: join(path, "agent.log"), pidFile: join(path, "proxy.pid"), readyFile: join(path, "proxy.ready"),
   };
-  const invocation = "ib sandbox-proxy --port 43123 --domains /agent/domains --log /agent/proxy.log " +
-    "--agent-log /agent/agent.log --pid-file /agent/proxy.pid --ready-file /agent/proxy.ready";
+  const command = (pidFile: string) => formatDarwinProcessCommand([
+    "ib", "sandbox-proxy", "--port", String(options.port),
+    "--domains", options.domainsFile, "--log", options.logFile, "--agent-log", options.agentLogFile,
+    "--pid-file", pidFile, "--ready-file", options.readyFile,
+  ]);
+  const invocation = command(options.pidFile);
   const signalled: number[] = [];
   let start = 1234;
   isPidAliveCtx.set(() => true);
   processStartEpochSecondsCtx.set(() => start);
   killPidCtx.set(candidate => { signalled.push(candidate); return true; });
   try {
-    expect(await stopSandboxProxyProcess(pid, options, () => invocation.replace("/agent/proxy.pid", "/other/proxy.pid"))).toBe(false);
+    expect(await stopSandboxProxyProcess(pid, options, () => command("/other/proxy.pid"))).toBe(false);
     expect(await stopSandboxProxyProcess(pid, options, () => { start++; return invocation; })).toBe(false);
     expect(signalled).toEqual([]);
     expect(await stopSandboxProxyProcess(pid, options, () => invocation)).toBe(true);

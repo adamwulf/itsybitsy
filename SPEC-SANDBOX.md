@@ -204,9 +204,10 @@ in place — `$!` *is* `claude`, PID/watchdog unchanged; the `env`-link drop wor
 `sandbox-exec`, like `setsid`, calls `sandbox_init` then **execs** the target
 in place (no fork), so after the exec chain `$!` is the single pid that *is*
 `claude` — `CLAUDE_PID=$!` (`:5046`/`:1602`), the meta write, `kill`, and
-`wait $CLAUDE_PID` all keep working unchanged. And `pgrep -P <panePid> -f
-"claude"` (`agent-lifecycle.ts:510`) matches the full cmdline, which still
-contains `claude`. The spike confirmed the discovered PID's real command/argv is
+`wait $CLAUDE_PID` all keep working unchanged. On macOS, `readChildPids` in
+`src/process-table.ts` reads the kernel process snapshot and matches the
+children's command lines for `claude`, skipping the caller and its ancestors.
+The spike confirmed the discovered PID's real command/argv is
 the target rather than a lingering wrapper, resolving the original checklist item.
 **Simplification applied above:** drop the `env` wrapper link entirely — export
 the proxy vars in `start.sh` before the launch line. One fewer process in the
@@ -1226,7 +1227,7 @@ and `--model` were refused, and both queue directories were left empty.
    Retire, merge and rehire no longer need those grants: they go through the
    broker (§4C.7).
 2. `worktree:false` agents resolve as callers by process ancestry
-   (`ps` must work inside the sandbox); if it does not, `ib new-agent` reports
+   (macOS reads ancestry from the kernel); if it is unavailable, `ib new-agent` reports
    the verification error instead of spawning. A verified caller can request
    a spawn through its live per-agent watchdog (§4C.7 limitation 3).
 3. The child sandbox preflight (profile lint, port allocation) now runs in the

@@ -652,24 +652,29 @@ describe("no-worktree explicit identity", () => {
 
   test("unvalidated explicit identity fails closed instead of becoming primary Claude", async () => {
     let spawnCalled = false;
-    const result = await processTaskIntercept(
-      {
-        tool_name: "Task",
-        tool_input: { prompt: "must not gain manager privileges" },
-        cwd: "/tmp/not-an-itsybitsy-repo",
-        agentId: "agent-missing01",
-      },
-      {
-        spawnAgent: async () => {
-          spawnCalled = true;
-          return { ok: true, stdout: "Created agent-deadbeef", stderr: "" };
+    setNoWorktreeRepoRootsLoader(async () => []);
+    try {
+      const result = await processTaskIntercept(
+        {
+          tool_name: "Task",
+          tool_input: { prompt: "must not gain manager privileges" },
+          cwd: "/tmp/not-an-itsybitsy-repo",
+          agentId: "agent-missing01",
         },
-      },
-    );
-    const hookOutput = result.output as { hookSpecificOutput: { permissionDecision: string; permissionDecisionReason: string } };
-    expect(spawnCalled).toBe(false);
-    expect(hookOutput.hookSpecificOutput.permissionDecision).toBe("deny");
-    expect(hookOutput.hookSpecificOutput.permissionDecisionReason).toContain("Cannot validate");
+        {
+          spawnAgent: async () => {
+            spawnCalled = true;
+            return { ok: true, stdout: "Created agent-deadbeef", stderr: "" };
+          },
+        },
+      );
+      const hookOutput = result.output as { hookSpecificOutput: { permissionDecision: string; permissionDecisionReason: string } };
+      expect(spawnCalled).toBe(false);
+      expect(hookOutput.hookSpecificOutput.permissionDecision).toBe("deny");
+      expect(hookOutput.hookSpecificOutput.permissionDecisionReason).toContain("Cannot validate");
+    } finally {
+      resetNoWorktreeRepoRootsLoader();
+    }
   });
 
   test("CLI dispatcher forwards an unauthenticated explicit id to fail-closed handling", async () => {

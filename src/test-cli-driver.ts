@@ -1,3 +1,5 @@
+import { fixtureProcessAncestry } from "./test-utils";
+import type { ProcessRecord } from "./process-table";
 /**
  * Test-only CLI entry point. Launched by src/test-cli-runner.ts; nothing in
  * production imports it, and it is not part of the `ib` binary.
@@ -48,7 +50,7 @@ export interface CliAncestry {
   sendTTY?: "stdout" | "stderr" | "controlling";
   /** The pid the caller check starts from. */
   pid: number;
-  /** [pid, parent pid] pairs, as `ps` would report them. */
+  /** [pid, parent pid] pairs, from the process snapshot. */
   parents: [number, number][];
   /** The answer to "is this recorded CLI process still the same process?". */
   identityCurrent: boolean;
@@ -152,13 +154,17 @@ async function installFixtureCallerEvidence(config: CliDriverConfig, block: (vio
     const { processStartEpochSecondsCtx } = await import("./agents");
     processStartEpochSecondsCtx.set(pid => pid === process.pid ? fixtureProcessStart(pid) : null);
   }
+  const { stateChildPidsCtx, stateProcessCommandCtx, stateProcessListCtx } = await import("./state-command");
+  stateChildPidsCtx.set(async () => []);
+  stateProcessCommandCtx.set(async () => null);
+  stateProcessListCtx.set(async () => []);
   const ancestry = (): CliAncestry => config.ancestry ?? block({ kind: "process-ancestry", detail: {} });
   const resolver: Parameters<typeof setNewAgentNoWorktreeCallerResolver>[0] = (cwd, options) => resolveNoWorktreeCaller(cwd, {
     ...options,
     registryHome: config.accountHome ?? config.home,
     pid: config.ancestry?.pid,
     readParents: () => {
-      if (ancestry().denyProcessProbe) throw new Error("fixture denied ps");
+      if (ancestry().denyProcessProbe) throw new Error("fixture denied process ancestry");
       return new Map(ancestry().parents);
     },
     identityCurrent: () => ancestry().identityCurrent,
@@ -174,30 +180,28 @@ async function installFixtureCallerEvidence(config: CliDriverConfig, block: (vio
       stderrTTY: terminal !== undefined && config.ancestry?.sendTTY === "stderr",
       hasControllingTerminal: async () => terminal !== undefined && config.ancestry?.sendTTY === "controlling",
       env: terminal === "tmux" || config.ancestry?.tmuxSession ? { TMUX: "/tmp/test" } : {},
-      readProcessTable: async () => config.ancestry?.denyProcessProbe ? "" : [
-        "PID PPID STARTED                  KERNEL COMMAND",
-        "300    1 Sat Nov 21 12:01:00 2026 " + (terminal === "agent" ? "codex  codex" : "bash   bash"),
-        "  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd",
-      ].join("\n"),
+      processes: fixtureProcessAncestry(async () => config.ancestry?.denyProcessProbe ? null : new Map([
+        [300, { pid: 300, ppid: 1, started: 1_795_262_460, name: "fixture", argv0: terminal === "agent" ? "codex" : "bash" }],
+        [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", argv0: "/sbin/launchd" }],
+      ])),
       resolveCaller: (cwd, ancestors, options) => resolveDashboardCaller(cwd, ancestors, { ...options, registryHome: config.accountHome ?? config.home }),
     };
   };
   remoteCliCaller.humanDenial = (_input, mode) => humanSendTerminalDenial(terminalInput(), mode);
   const { lifecycleCliCaller } = await import("./peers/cli-lifecycle");
   lifecycleCliCaller.denial = () => remoteStartDenialAtStartup(terminalInput());
-  const readSystemAncestors = async () => [
-    "PID PPID STARTED                  KERNEL COMMAND",
-    ...ancestry().parents.map(([pid, parent]) => {
+  const systemAncestry = fixtureProcessAncestry(async () => new Map<number, ProcessRecord>([
+    ...ancestry().parents.map(([pid, ppid]) => {
       const name = pid === ancestry().systemClaudePid ? "claude" : "bash";
-      return `${String(pid).padStart(3)} ${String(parent).padStart(4)} Sat Nov 21 12:01:00 2026 ${name.padEnd(7)}${name}`;
+      return [pid, { pid, ppid, started: 1_795_262_460, name, argv0: name }] as const;
     }),
-    "  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd",
-  ].join("\n");
+    [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", argv0: "/sbin/launchd" }],
+  ]));
   const registeredSystemPane = async () => config.ancestry?.systemPanePid ?? null;
   remoteCliCaller.isSystem = async () => !!config.ancestry?.systemPanePid &&
-    isSystemPaneCaller(ancestry().pid, registeredSystemPane, readSystemAncestors);
+    isSystemPaneCaller(ancestry().pid, registeredSystemPane, systemAncestry);
   localCliCaller.isSystem = () => isLocalSystemPaneCaller(config.ancestry?.pid ?? 300, registeredSystemPane,
-    async () => config.ancestry?.localSystemPanePid ?? null, readSystemAncestors);
+    async () => config.ancestry?.localSystemPanePid ?? null, systemAncestry);
   setNewAgentNoWorktreeCallerResolver(resolver);
   setBoundNoWorktreeCallerResolver(resolver);
   setNoWorktreeRepoRootsLoader(async () => {

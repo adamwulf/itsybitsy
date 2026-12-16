@@ -1,3 +1,4 @@
+import { readProcessStart, readProcessStarts } from "./process-table";
 import * as runtimeNames from "./runtime-names";
 /**
  * Read .itsybitsy/agents/ directory directly to get agent data.
@@ -2641,9 +2642,8 @@ const reapedTmuxSessions = new Set<string>();
  * non-archived stopped agent on every watcher tick, forever, and each call
  * takes the lifecycle lock (staging write + link + unlink), re-reads meta.json
  * and meta.transient.json, and — for a claude_pid that is alive because the
- * PID was recycled — spawns a blocking `ps` for the veto's fresh identity
- * probe. reapedTmuxSessions only skips the kill-session; this skips the whole
- * pass: no lock, no reads, no `ps`.
+ * PID was recycled — reads its start time again to verify its identity.
+ * reapedTmuxSessions only skips the kill-session; this skips the entire reap.
  *
  * An entry is written only at the end of a pass that held the lock, saw
  * unchanged metadata and no operation marker, was not vetoed, sent no signal,
@@ -3190,12 +3190,8 @@ export const CLAUDE_PID_START_MARGIN_SECONDS = 60;
  *    wrong-coloured dot for one window and nothing else.
  *  - agent-probe's probeProcessLights, the same stoplight as a paired
  *    machine's info panel draws it (the `agent-probe` op, SPEC §20.4). It
- *    decides nothing either. On a miss it reads the start time with its own
- *    bounded `ps`, parsed as _processStartEpochSeconds parses it, for that
- *    reply only: it NEVER writes the cache. Its `ps` can finish after a local
- *    check cached a newer start time for the same PID, and writing then would
- *    put the older one back, so this machine's own detection and lights
- *    would take a recycled PID for the live agent. Only local code writes it.
+ *    uses a fresh bounded observation on a miss and never writes the cache.
+ *    A delayed probe could otherwise overwrite a newer local observation.
  *
  * BYPASSES the cache — every decision that destroys something. Each deletes
  * the entry and probes fresh at the moment of use, so no teardown, signal, or
@@ -3215,13 +3211,8 @@ export const CLAUDE_PID_START_MARGIN_SECONDS = 60;
  * in the first list; a new caller that ends a process, a session, or another
  * process's claim to a lock belongs in the second.
  *
- * It is deliberately long. Each miss costs a posix_spawn of `ps` (~5ms
- * blocking), and detectAgentStates checks TWO pids per agent per pass — the
- * claude_pid gate and the transient fast-path's watchdog identity. At the old
- * 5s the watch loop spent ~500 `ps` spawns/min on 20 agents; this repo has a
- * documented history of watch-loop spawn pressure SIGHUPing live agents into
- * `stopped`, so that is a real hazard, not a theoretical one. At 60s the same
- * 20 agents cost ~40/min.
+ * A watch pass may read two start times per agent. The TTL still bounds
+ * subprocess overhead on platforms that use the portable process reader.
  *
  * What a longer TTL actually delays, in both directions, is bounded and
  * non-destructive:
@@ -3288,47 +3279,8 @@ export function writeCachedProcessStart(pid: number, value: number | null, now =
   processStartEpochSecondsCache.set(pid, { value, expiresAt: now + PROCESS_START_CACHE_TTL_MS });
 }
 
-/** The command that reads the start time of `pid`: portable `ps` lstart output. */
-export function processStartCommand(pid: number): string[] {
-  return ["ps", "-o", "lstart=", "-p", String(pid)];
-}
-
-/** The environment {@link processStartCommand} runs in: the C locale, so `Date.parse` reads its date. */
-export function processStartEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, LC_ALL: "C", LC_TIME: "C" };
-}
-
-/**
- * The start time, in whole seconds, that {@link processStartCommand}'s
- * output gives: null when it failed (a non-zero exit, as for a gone PID),
- * printed nothing or printed no date.
- */
-export function parseProcessStart(exitCode: number, stdout: string): number | null {
-  if (exitCode !== 0) return null;
-  const raw = stdout.trim();
-  if (!raw) return null;
-  const epochMs = Date.parse(raw);
-  return Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
-}
-
-/** Read a process start time via portable ps lstart output. */
-function _processStartEpochSeconds(pid: number): number | null {
-  try {
-    const result = Bun.spawnSync(processStartCommand(pid), {
-      stdout: "pipe",
-      stderr: "ignore",
-      env: processStartEnv(),
-    });
-    return parseProcessStart(result.exitCode, new TextDecoder().decode(result.stdout));
-  } catch {
-    return null;
-  }
-}
-
 /** Injectable process-start lookup for guarded Claude PID tests. */
-export const processStartEpochSecondsCtx = new InjectionContext<(pid: number) => number | null>(
-  _processStartEpochSeconds
-);
+export const processStartEpochSecondsCtx = new InjectionContext<(pid: number) => number | null>(readProcessStart);
 
 /**
  * Our own process start time, resolved at most once per process. Unlike every
@@ -3339,9 +3291,7 @@ export const processStartEpochSecondsCtx = new InjectionContext<(pid: number) =>
  * epoch rather than record a guess.
  */
 let selfProcessStartEpochSecondsMemo: number | null = null;
-/** Separate flag so an unavailable (null) result is memoized too — inside a
- *  codex sandbox `ps` is denied outright, and re-probing per call would spawn
- *  on every lock acquisition forever. */
+/** Memoize an unavailable start time as well. */
 let selfProcessStartEpochSecondsResolved = false;
 
 export function selfProcessStartEpochSeconds(): number | undefined {
@@ -3369,80 +3319,15 @@ function getProcessStartEpochSeconds(pid: number): number | null {
   return value;
 }
 
-/**
- * Read process start times for MANY pids in ONE `ps` spawn. Returns the raw
- * stdout of `ps -o pid=,lstart=`, one `<pid> <lstart>` record per line (pids
- * are right-justified, so lines carry leading whitespace; a pid that is not
- * alive is simply absent from the output). Async and injectable so the batch
- * primer below never blocks the event loop and tests can feed canned output.
- * Empty stdout on any spawn failure — callers treat every requested pid as
- * absent, i.e. dead, which is the safe rendering fallback.
- */
-async function _batchProcessStartRaw(pids: number[]): Promise<string> {
-  try {
-    const proc = Bun.spawn(["ps", "-o", "pid=,lstart=", "-p", pids.join(",")], {
-      stdout: "pipe",
-      stderr: "ignore",
-      env: { ...process.env, LC_ALL: "C", LC_TIME: "C" },
-    });
-    const raw = await new Response(proc.stdout).text();
-    await proc.exited;
-    return raw;
-  } catch {
-    return "";
-  }
-}
+/** Injectable batch process-start reader, paired with processStartEpochSecondsCtx. */
+export const batchProcessStartCtx = new InjectionContext(readProcessStarts);
 
-/** Injectable batch process-start reader — sibling of processStartEpochSecondsCtx. */
-export const batchProcessStartRawCtx = new InjectionContext<(pids: number[]) => Promise<string>>(
-  _batchProcessStartRaw
-);
-
-/**
- * Prime {@link processStartEpochSecondsCache} for many pids with ONE async
- * `ps` spawn, so the synchronous per-agent readers in detectAgentStates
- * (getProcessStartEpochSeconds ← isPidAliveSince) hit the cache instead of
- * serializing N blocking `Bun.spawnSync(["ps", ...])` calls on the event loop.
- *
- * Same TTL and same value semantics as the on-demand path: a pid present in
- * the `ps` output caches its floored epoch (or null when its lstart can't be
- * parsed); a requested pid ABSENT from the output caches `null` (dead). The
- * caller is expected to pass only pids whose entry is missing or expired, but
- * an already-cached entry is simply overwritten with an identical value on a
- * fresh TTL — process start times are immutable, so this can never poison a
- * verdict. No spawn on an empty pid list.
- */
+/** Prime the rendering cache for the watch loop. Missing rows cache an unknown start. */
 export async function primeProcessStartCache(pids: number[]): Promise<void> {
   if (pids.length === 0) return;
-  const raw = await batchProcessStartRawCtx.fn(pids);
+  const starts = await batchProcessStartCtx.fn(pids);
   const now = Date.now();
-  const seen = new Set<number>();
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const spaceIdx = trimmed.indexOf(" ");
-    if (spaceIdx <= 0) continue;
-    const pid = parseInt(trimmed.slice(0, spaceIdx), 10);
-    if (!Number.isFinite(pid) || pid <= 0) continue;
-    const lstart = trimmed.slice(spaceIdx + 1).trim();
-    const epochMs = Date.parse(lstart);
-    const value = Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
-    seen.add(pid);
-    processStartEpochSecondsCache.set(pid, {
-      value,
-      expiresAt: now + PROCESS_START_CACHE_TTL_MS,
-    });
-  }
-  // A requested pid absent from the output is dead (ps reports nothing for it).
-  // Cache the null verdict so the sync reader does not re-spawn per agent.
-  for (const pid of pids) {
-    if (!seen.has(pid)) {
-      processStartEpochSecondsCache.set(pid, {
-        value: null,
-        expiresAt: now + PROCESS_START_CACHE_TTL_MS,
-      });
-    }
-  }
+  for (const pid of pids) writeCachedProcessStart(pid, starts.get(pid) ?? null, now);
 }
 
 function isProcessStartCurrent(
@@ -3459,8 +3344,8 @@ function isProcessStartCurrent(
  * margin of the current PID-write time. Once signal-0 has affirmatively
  * established that the PID exists, failure to read the start time is
  * "unknown" and fails open as alive. This is required inside Codex sandboxes,
- * where signal-0 may return EPERM (alive but unsignalable) and spawning `ps`
- * is denied; treating that combination as dead reaps live agents.
+ * where signal-0 may return EPERM (alive but unsignalable). An unknown start
+ * must not cause live agents to be reaped.
  */
 function _isPidAliveSince(pid: number, pidWriteEpochSeconds: number | undefined): boolean {
   const check = pidAliveSincePrecheck(pid, pidWriteEpochSeconds);
@@ -3518,12 +3403,9 @@ export const isPidAliveSinceCtx = new InjectionContext<
  * detectAgentStates both renders AND reaps, so that verdict reaches
  * reapOrphanedClaude and takes the agent's tmux session with it.
  *
- * Deliberately a re-check, not a replacement: callers must consult the cached
- * path FIRST and only reach this when it already said dead. Every genuinely
- * stopped agent short-circuits at signal-0 without spawning `ps`, so the only
- * case that pays a process spawn is a LIVE pid whose start time disagrees with
- * the record — rare by construction, and precisely the case worth paying for.
- * That keeps PROCESS_START_CACHE_TTL_MS doing its job on the hot path.
+ * Callers consult the rendering path first and recheck a dead verdict before
+ * teardown. Signal 0 already settles a missing PID, so only a live PID that
+ * disagrees with the recorded epoch needs a fresh start-time read.
  *
  * Delegates through isPidAliveSinceCtx so a test that stubs the liveness seam
  * still governs both reads; the only production difference is the eviction.
@@ -4131,20 +4013,9 @@ export async function detectAgentStates(
     ? opts.broker.observe(agent)
     : observeTmuxSession(agent, await getLiveTmuxSessions(), requireConsecutiveTmuxConfirmation);
 
-  // Batch-prime the process-start cache with ONE async `ps` spawn before the
-  // per-agent Promise.all below. The claude_pid gate in each agent's branch
-  // reads getProcessStartEpochSeconds SYNCHRONOUSLY (via isPidAliveSince); on a
-  // cold/expired cache that read spawns `ps` with Bun.spawnSync, and N such
-  // sync spawns serialize and block the event loop — the TUI-input jank this
-  // fix targets. Priming here collapses them into a single non-blocking spawn.
-  //
-  // Prime ONLY claude_pids that are >0, have a recorded epoch, are signal-0
-  // alive right now, and whose cache entry is missing or expired. A dead pid
-  // never reaches the process-start read (isPidAliveSince short-circuits at
-  // signal-0), a legacy record with no epoch bypasses it too, and a fresh cache
-  // entry needs no refresh — so none of those are worth a spawn slot. This does
-  // NOT change any state verdict: it only pre-populates the same cache the sync
-  // path would fill on demand, with the same TTL and value semantics.
+  // Prime the rendering cache once for live CLI PIDs with a recorded epoch
+  // and no fresh cache entry. This replaces per-agent synchronous subprocess
+  // reads on platforms that use the portable process-table implementation.
   const primeNow = Date.now();
   const pidsToPrime: number[] = [];
   const primeSeen = new Set<number>();
@@ -4240,9 +4111,8 @@ export async function detectAgentStates(
       // The re-probe is skipped when that reap is memoized as a no-op for this
       // exact generation and watchdog (reapPassMemos): no teardown can follow,
       // and a cached read may RENDER. For a dead PID the re-probe costs nothing
-      // (signal-0 short-circuits), but for a RECYCLED one it is a blocking `ps`
-      // on every tick, forever. The cached entry it would replace is refreshed
-      // by the async batch primer every PROCESS_START_CACHE_TTL_MS.
+      // (signal-0 short-circuits). A recycled PID would otherwise read its
+      // start again on every tick, even though no cleanup remains.
       // reapOrphanedClaude checks the same memo before its first await, so the
       // two decisions cannot diverge; if they ever did, its veto re-probes
       // uncached before anything is destroyed.
@@ -4348,14 +4218,6 @@ export async function detectAgentStates(
       // TRANSIENT_FRESH_MS. isPidAliveSince is the rendering-side counterpart —
       // it preserves PID-only behavior for legacy transients that carry no
       // epoch, and fails open as alive when the start time can't be read.
-      //
-      // This is the SECOND process-start consumer on this path (the claude_pid
-      // gate above is the first), which is why PROCESS_START_CACHE_TTL_MS is
-      // long: a short TTL turns "two identity checks per agent per pass" into
-      // hundreds of `ps` spawns per minute on the loop whose whole purpose is
-      // to avoid a posix_spawn per agent per tick. Measured at 20 agents: 404
-      // spawns/min and ~100ms of blocking per 2s tick at a 5s TTL, versus 53
-      // spawns/min and ~5ms at 60s.
       if (
         transient &&
         transient.updated_at_ms > 0 &&

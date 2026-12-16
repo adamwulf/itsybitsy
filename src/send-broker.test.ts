@@ -1,3 +1,4 @@
+import { fixtureProcessAncestry } from "./test-utils";
 import { writeFileSync } from "node:fs";
 import { fixtureProcessStart } from "./test-cli-driver";
 import * as fs from "fs/promises";
@@ -9,13 +10,16 @@ import { processStartEpochSecondsCtx, resetListTmuxSessionsCache, type Agent, ty
 import { resetUserHome, setUserHome } from "./home";
 import {
   resetMessageAttachmentStagerForTesting,
+  resetNewAgentNoWorktreeCallerResolver,
   resetSendSpawnRunner,
   setMessageAttachmentStagerForTesting,
+  setNewAgentNoWorktreeCallerResolver,
   setSendSpawnRunner,
   type IbCommandResult,
   type NewAgentOptions,
   type ResolvedCallerContext,
 } from "./ib-commands";
+import { resolveNoWorktreeCaller } from "./no-worktree-caller";
 import type { RepoEntry } from "./registry";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
 import {
@@ -78,6 +82,9 @@ describe("send broker", () => {
     // this home, never the real one.
     home = await mkdtemp(join(tmpdir(), "ib-send-home-"));
     setUserHome(home);
+    // Caller verification uses the OS account registry unless given the fixture registry.
+    setNewAgentNoWorktreeCallerResolver((cwd, options) =>
+      resolveNoWorktreeCaller(cwd, { ...options, registryHome: home }));
     senderRepo = await mkdtemp(join(tmpdir(), "ib-send-hunch-"));
     targetRepo = await mkdtemp(join(tmpdir(), "ib-send-iris-"));
     repos = [
@@ -103,6 +110,7 @@ describe("send broker", () => {
     tmuxPollerSpawnCtx.reset();
     resetListTmuxSessionsCache();
     resetMessageAttachmentStagerForTesting();
+    resetNewAgentNoWorktreeCallerResolver();
     resetUserHome();
     await rm(senderRepo, { recursive: true, force: true });
     await rm(targetRepo, { recursive: true, force: true });
@@ -316,9 +324,12 @@ describe("send broker", () => {
       await linkWorktree();
       const { isAgentSendProcess } = await import("./peers/remote-start-caller");
       const started = "Sat Nov 21 12:01:00 2026", epoch = Date.parse(started) / 1000;
-      const table = async () => ["PID PPID STARTED                  KERNEL COMMAND",
-        "300  200 " + started + " bash   bash", "200    1 " + started + " codex  codex",
-        "100    1 " + started + " codex  codex", "  1    0 " + started + " init   /sbin/launchd"].join("\n");
+      const table = fixtureProcessAncestry(async () => new Map([
+        [300, { pid: 300, ppid: 200, started: epoch, name: "bash", argv0: "bash" }],
+        [200, { pid: 200, ppid: 1, started: epoch, name: "codex", argv0: "codex" }],
+        [100, { pid: 100, ppid: 1, started: epoch, name: "codex", argv0: "codex" }],
+        [1, { pid: 1, ppid: 0, started: epoch, name: "launchd", argv0: "launchd" }],
+      ]));
       const client = { pid: 300, start: epoch };
       expect(await isAgentSendProcess(client, { claude_pid: "200", claude_pid_epoch: epoch }, table)).toBe(true);
       const { deps } = server({ send: {

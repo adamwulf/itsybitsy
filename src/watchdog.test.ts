@@ -1,3 +1,5 @@
+import { sendProcessParentsCtx } from "./ib-commands";
+afterEach(() => sendProcessParentsCtx.reset());
 import { localAttachmentVolume } from "./peers/local-attachments";
 import { autopromptConfigResolverCtx, autopromptContextReaderCtx, autopromptSenderCtx } from "./autoprompt";
 import { test, expect, describe, beforeEach, afterEach, beforeAll, afterAll, mock, spyOn, setDefaultTimeout } from "bun:test";
@@ -3929,13 +3931,13 @@ describe("runPerAgentWatchdog", () => {
         return makeSpawnResult(0, "ib-input-sent");
       }
       if (cmd.includes("list-panes")) return makeSpawnResult(0, "%18 778 0 0 0\n%17 777 0 0 0");
-      if (cmd[0] === "/bin/ps") return makeSpawnResult(0, "1999 888\n888 777\n777 1\n778 1");
       if (cmd.includes("capture-pane")) {
         expect(cmd[cmd.indexOf("-t") + 1]).toBe("%17");
         return makeSpawnResult(0, composer);
       }
       return makeSpawnResult();
     });
+    sendProcessParentsCtx.set(async () => new Map([[1999, 888], [888, 777], [777, 1], [778, 1]]));
     tmuxPollerSpawnCtx.set(() => makeSpawnResult(0, composer));
     isPidIdentityCurrentCtx.set((pid, epoch) => {
       expect(pid).toBe(1999);

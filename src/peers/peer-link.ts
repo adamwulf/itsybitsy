@@ -1861,7 +1861,7 @@ export interface PeerResponderDeps {
   /**
    * The info panel's process lights, Git Status line and path lists of an
    * agent the `agents` reply lists, as the local panel computes them
-   * (`readAgentProbe`: its git and its `ps` bounded, a deadline answering the
+   * (`readAgentProbe`: its git and start-time reads bounded, a deadline answering the
    * fields that finished; the path lists whole, which the op cuts). It
    * throws for any other agent, and once `signal` aborts, after stopping its
    * git; nothing is sent then. It shares the right-pane reads' slots.

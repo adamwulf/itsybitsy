@@ -1725,16 +1725,7 @@ describe("CLI tree output over manager cycles, self-managed agents and repo coor
 
   test("ib state shows the cycle members, the self-managed agent and the coordinator's children", async () => {
     await addForest();
-    // The orphan scan lists the machine's processes. A fixture `ps` that lists
-    // none stands in for it, so the host's processes never enter the run.
-    const bin = join(cli.root, "bin");
-    await mkdir(bin);
-    await Bun.write(join(bin, "ps"), "#!/bin/sh\nexit 0\n");
-    await chmod(join(bin, "ps"), 0o755);
-    const runState = (cliArgs: string[]) => cli.run(cliArgs, {
-      env: { PATH: `${bin}:/usr/bin:/bin` },
-      allowedProcesses: [["ps", "-o", "pid=,command=", "-A"]],
-    });
+    const runState = (cliArgs: string[]) => cli.run(cliArgs);
     const json = await runState(["state", "--json"]);
     expect(json.exitCode).toBe(0);
     const payload = JSON.parse(json.stdout) as { agents: { id: string }[] };

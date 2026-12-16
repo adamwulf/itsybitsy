@@ -1,3 +1,5 @@
+import { resumeProcessCommandCtx } from "./ib-commands";
+import { formatDarwinProcessCommand } from "./process-table";
 import { Database } from "bun:sqlite";
 import * as fsPromises from "node:fs/promises";
 import { mock, spyOn } from "bun:test";
@@ -143,7 +145,7 @@ import {
 import { sealPath, readSealRecord, computeSealInputs, computeSealRecord, verifyMetaAgainstSeal, writeSealRecordDirect } from "./agent-seal";
 import {
   spawnCtx as lifecycleSpawnCtx,
-  orphanScanSpawnCtx,
+  orphanScanProcessCtx,
   setSandboxProxyKillForTesting,
   resetSandboxProxyKillForTesting,
   isRunningAsAgent,
@@ -312,6 +314,8 @@ async function codexHookRoleText(agentId: string, agentDir: string): Promise<str
   });
   return JSON.parse(out.join("")).hookSpecificOutput.additionalContext;
 }
+
+afterEach(() => resumeProcessCommandCtx.reset());
 
 describe("Claude PID bootstrap", () => {
   test("uses the trusted running ib path despite a PATH shadow and preserves the launch PID", async () => {
@@ -4515,9 +4519,9 @@ describe("resumeAgent (native)", () => {
     expect((await Bun.file(join(agentDir, "meta.json")).json()).watchdog_pid).toBeUndefined();
   });
 
-  async function writeBrokeredResumeWorktree(id: string, agentDir: string): Promise<void> {
+  async function writeBrokeredResumeWorktree(id: string, agentDir: string, repoPath = tempDir): Promise<void> {
     const workdir = join(agentDir, "repo");
-    const gitDir = join(tempDir, ".git", "worktrees", id);
+    const gitDir = join(repoPath, ".git", "worktrees", id);
     await mkdir(workdir, { recursive: true });
     await mkdir(gitDir, { recursive: true });
     await Bun.write(join(workdir, ".git"), `gitdir: ${gitDir}\n`);
@@ -4640,25 +4644,33 @@ describe("resumeAgent (native)", () => {
     }
   });
 
-  test.each(["attributed-cli", "attributed-proxy", "foreign-cli", "foreign-proxy", "legacy-cli", "pane-reopened"])(
+  test.each(["attributed-cli", "attributed-proxy", "attributed-unicode-proxy", "attributed-unicode-agy",
+    "foreign-cli", "foreign-proxy", "legacy-cli", "pane-reopened"])(
     "brokered resume verifies surviving processes (%s)", async kind => {
     const id = "agent-detached";
-    const agentDir = join(tempDir, ".itsybitsy", "agents", id);
+    const repoPath = kind.includes("unicode") ? join(tempDir, "café") : tempDir;
+    if (repoPath !== tempDir) {
+      await mkdir(repoPath);
+      await useFixtureRepo(repoPath, fixtureHome);
+    }
+    const agentDir = join(repoPath, ".itsybitsy", "agents", id);
     const workdir = join(agentDir, "repo");
-    const tmuxSession = tmuxSessionName(await getRepoId(tempDir), id);
+    const tmuxSession = tmuxSessionName(await getRepoId(repoPath), id);
     const sessionId = "a1b2c3d4-e5f6-7890-abcd-ef1234567890";
     const cliPid = 44556;
     const proxyPid = 44557;
     const isProxy = kind.endsWith("-proxy");
+    const isAgy = kind.endsWith("-agy");
     const attributed = kind.startsWith("attributed-");
     const meta = {
       tmux_session: tmuxSession, session_id: sessionId, worktree: true, claude_pid: "",
       ...(!isProxy && { claude_pid: String(cliPid), claude_pid_epoch: 123 }),
       ...(isProxy && { sandbox_proxy_pid: proxyPid, sandbox_proxy_port: 41023 }),
+      ...(isAgy && { model: "agy:gemini-3.7-flash-low", agy_conversation_id: sessionId }),
     };
-    await writeBrokeredResumeWorktree(id, agentDir);
+    await writeBrokeredResumeWorktree(id, agentDir, repoPath);
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify({ id, ...meta }));
-    const agent = makeAgent(id, tempDir, "stopped", meta);
+    const agent = makeAgent(id, repoPath, "stopped", meta);
     await armAgent(agent);
     if (kind !== "legacy-cli") await setWatchdogLaunch(agentDir, crypto.randomUUID());
 
@@ -4676,19 +4688,23 @@ describe("resumeAgent (native)", () => {
     killPidCtx.set((pid) => { signals.push(pid); alive.delete(pid); return true; });
     const runner = makeDefaultResumeRunner(spawnCalls);
     let huskPresent = true;
+    resumeProcessCommandCtx.set(async pid => {
+      if (pid !== candidate) return null;
+      if (!attributed && kind !== "pane-reopened") return "unrelated process";
+      if (isAgy) return formatDarwinProcessCommand([
+        "agy", "--conversation", sessionId, "--log-file", join(agentDir, "agy.log"),
+      ]);
+      if (!isProxy) return `claude --resume ${sessionId}`;
+      return formatDarwinProcessCommand([
+        "ib", "sandbox-proxy", "--port", "41023",
+        "--domains", join(agentDir, "sandbox-domains.txt"),
+        "--log", join(agentDir, "sandbox-proxy.log"),
+        "--agent-log", join(agentDir, "agent.log"),
+        "--pid-file", join(agentDir, "sandbox-proxy.pid"),
+        "--ready-file", join(agentDir, "sandbox-proxy.ready"),
+      ]);
+    });
     setNukeResumeSpawnRunner((cmd) => {
-      if (cmd[0] === "/bin/ps") {
-        if (!attributed && kind !== "pane-reopened") return makeSpawnResult(0, "unrelated process");
-        if (!isProxy) return makeSpawnResult(0, `claude --resume ${sessionId}`);
-        return makeSpawnResult(0, [
-          "ib sandbox-proxy --port 41023",
-          `--domains ${join(agentDir, "sandbox-domains.txt")}`,
-          `--log ${join(agentDir, "sandbox-proxy.log")}`,
-          `--agent-log ${join(agentDir, "agent.log")}`,
-          `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`,
-          `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
-        ].join(" "));
-      }
       if (huskPresent && cmd[0] === "tmux" && cmd[1] === "has-session") return makeSpawnResult(0);
       if (cmd[0] === "tmux" && cmd[1] === "kill-session") huskPresent = false;
       return runner(cmd);
@@ -9964,16 +9980,17 @@ ${options?.omitEnabled ? "" : `  enabled: ${options?.enabled ?? true}\n`}
     await Bun.write(join(agentDir, "meta.json"), JSON.stringify(meta, null, 2));
 
     let createdSession = false;
+    resumeProcessCommandCtx.set(async pid => {
+      if (pid === oldProxy) return "fixture unrelated process";
+      if (pid !== lastProxy) return null;
+      return [
+        "ib sandbox-proxy --port 43130", `--domains ${join(agentDir, "sandbox-domains.txt")}`,
+        `--log ${join(agentDir, "sandbox-proxy.log")}`, `--agent-log ${join(agentDir, "agent.log")}`,
+        `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`, `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
+      ].join(" ");
+    });
     setNukeResumeSpawnRunner((cmd: string[]) => {
       const cmdStr = cmd.join(" ");
-      if (cmd[0] === "/bin/ps" && cmd.includes(String(lastProxy))) {
-        return makeSpawnResult([
-          "ib sandbox-proxy --port 43130", `--domains ${join(agentDir, "sandbox-domains.txt")}`,
-          `--log ${join(agentDir, "sandbox-proxy.log")}`, `--agent-log ${join(agentDir, "agent.log")}`,
-          `--pid-file ${join(agentDir, "sandbox-proxy.pid")}`, `--ready-file ${join(agentDir, "sandbox-proxy.ready")}`,
-        ].join(" "), 0);
-      }
-      if (cmd[0] === "/bin/ps" && cmd.includes(String(oldProxy))) return makeSpawnResult("fixture unrelated process", 0);
       if (cmd[0] === "which" && cmd[1] === "sandbox-exec") return makeSpawnResult("/usr/bin/sandbox-exec", 0);
       if (cmd[0] === "/usr/bin/sandbox-exec") return makeSpawnResult("", 0);
       if (cmdStr.includes("--git-common-dir")) return makeSpawnResult(".git", 0);
@@ -19471,7 +19488,7 @@ describe("teams: teardown leave-notices (retire / merge / nuke)", () => {
     }
   });
 
-  test.each(["ok", "spawn denied", "nonzero exit"])("retireAgent sends its leave notice after the process scan (%s)", async scan => {
+  test.each(["ok", "snapshot unavailable"])("retireAgent sends its leave notice after the process scan (%s)", async scan => {
     const { createTeam, addMember, getTeam } = await import("./teams");
     const { readOutbox } = await import("./outbox");
     const { readChannel } = await import("./team-channel");
@@ -19482,16 +19499,12 @@ describe("teams: teardown leave-notices (retire / merge / nuke)", () => {
     await addMember("backend", "agent-leaver");
     resetReadAgentMetaCache();
 
-    if (scan === "spawn denied") orphanScanSpawnCtx.set(() => {
-      throw Object.assign(new Error("spawn ps: Operation not permitted"), { code: "EPERM" });
-    });
-    if (scan === "nonzero exit") orphanScanSpawnCtx.set(() => makeSpawnResult(17));
-    const res = await retireAgent(agentOf("agent-leaver")).finally(() => orphanScanSpawnCtx.reset());
+    if (scan === "snapshot unavailable") orphanScanProcessCtx.set(async () => { throw new Error("Cannot read process table"); });
+    const res = await retireAgent(agentOf("agent-leaver")).finally(() => orphanScanProcessCtx.reset());
     expect(res.ok).toBe(true);
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toBe("Closed agent: agent-leaver");
-    if (scan === "spawn denied") expect(res.stderr).toContain("Warning: could not scan for orphaned processes after retirement: spawn ps: Operation not permitted");
-    if (scan === "nonzero exit") expect(res.stderr).toContain("Warning: could not scan for orphaned processes after retirement: ps exited with status 17");
+    if (scan === "snapshot unavailable") expect(res.stderr).toContain("Warning: could not scan for orphaned processes after retirement: Cannot read process table");
 
     // The departed id is pruned from the roster.
     const team = await getTeam("backend");

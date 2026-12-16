@@ -35,12 +35,15 @@
  * never ran, so every spawn context kept the live `Bun.spawn`.
  */
 import "./test-preload-home";
-import { coordinatorSpawnCtx } from "./src/coordinator";
+import { brokerProcessParentCtx } from "./src/read-broker";
+import { resumeProcessCommandCtx, sendProcessParentsCtx } from "./src/ib-commands";
+import { stateChildPidsCtx, stateProcessCommandCtx, stateProcessListCtx } from "./src/state-command";
+import { bounceProcessCtx, coordinatorSpawnCtx } from "./src/coordinator";
 import { spawnCtx as tmuxPollerSpawnCtx } from "./src/tmux-poller";
 import { gitStatusSpawnCtx } from "./src/git-status";
 import { codexLiveSpawnCtx } from "./src/codex-live-usage";
 import { cloneRepoSpawnCtx } from "./src/clone-repo";
-import { orphanScanSpawnCtx } from "./src/agent-lifecycle";
+import { lifecycleChildPidsCtx, orphanScanProcessCtx, orphanScanSpawnCtx } from "./src/agent-lifecycle";
 import type { SpawnFn, SpawnResult } from "./src/types";
 
 // ---------------------------------------------------------------------------
@@ -107,6 +110,7 @@ export const safeTestSpawnRunner: SpawnFn = (): SpawnResult => ({
 // Importing these modules only constructs the SpawnContext singletons (no spawn
 // happens at module load), then we replace their reset baseline with the stub.
 coordinatorSpawnCtx.setDefault(safeTestSpawnRunner);
+bounceProcessCtx.setDefault({ list: async () => [], parent: async () => null, command: async () => null });
 tmuxPollerSpawnCtx.setDefault(safeTestSpawnRunner);
 
 // The dashboard's "Git Status" stoplight probe (src/git-status.ts) runs
@@ -132,10 +136,15 @@ codexLiveSpawnCtx.setDefault(safeTestSpawnRunner);
 // Same backstop: on the stub every origin reads as unset, and no git runs.
 cloneRepoSpawnCtx.setDefault(safeTestSpawnRunner);
 
-// The orphan scan (scanAndKillOrphans, src/agent-lifecycle.ts) lists every
-// process with `ps` and kills a `bun test` whose cwd is gone and a claude
-// process whose agent directory is gone. Retire, merge and nuke reach it
-// from teardown, so a test that ran one with a real spawner would kill real
-// processes on the developer's machine. Same backstop: on the stub `ps` lists
-// nothing, so the scan finds no candidate and signals nothing.
+// Retire, merge and nuke can scan for orphaned processes and signal them.
+// An empty snapshot prevents unit tests from reaching live processes.
+export const emptyOrphanProcessListing = async () => [];
 orphanScanSpawnCtx.setDefault(safeTestSpawnRunner);
+orphanScanProcessCtx.setDefault(emptyOrphanProcessListing);
+lifecycleChildPidsCtx.setDefault(async () => []);
+sendProcessParentsCtx.setDefault(async () => null);
+resumeProcessCommandCtx.setDefault(async () => null);
+brokerProcessParentCtx.setDefault(async () => null);
+stateChildPidsCtx.setDefault(async () => []);
+stateProcessCommandCtx.setDefault(async () => null);
+stateProcessListCtx.setDefault(async () => []);

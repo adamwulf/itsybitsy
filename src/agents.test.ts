@@ -60,11 +60,8 @@ import {
   writeCachedProcessStart,
   pidAliveSincePrecheck,
   pidStartAllows,
-  processStartCommand,
-  processStartEnv,
-  parseProcessStart,
   primeProcessStartCache,
-  batchProcessStartRawCtx,
+  batchProcessStartCtx,
   CLAUDE_PID_START_MARGIN_SECONDS,
   PROCESS_START_CACHE_TTL_MS,
   LIFECYCLE_LOCK_STALE_MS,
@@ -100,23 +97,8 @@ import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 beforeEach(() => {
   resetProcessStartEpochSecondsCache();
   processStartEpochSecondsCtx.set(() => 0);
-  // detectAgentStates now batch-primes the process-start cache through the
-  // separate batchProcessStartRawCtx seam BEFORE the per-agent gate reads it
-  // per-pid. Keep the two seams consistent by default so a focused test that
-  // stubs only processStartEpochSecondsCtx sees the same value through the
-  // primer: derive the batch `ps` output from the per-pid stub, omitting any
-  // pid the per-pid stub reports as dead (null) — exactly as real `ps` omits a
-  // dead pid. Tests that assert on the batch spawn itself override this.
-  batchProcessStartRawCtx.set(async (pids) =>
-    pids
-      .map((pid) => {
-        const epoch = processStartEpochSecondsCtx.fn(pid);
-        if (epoch === null) return null;
-        return `${pid} ${new Date(epoch * 1000).toUTCString()}`;
-      })
-      .filter((line): line is string => line !== null)
-      .join("\n") + "\n"
-  );
+  // Keep the batch primer and the individual lookup on the same test observations.
+  batchProcessStartCtx.set(async pids => new Map(pids.map(pid => [pid, processStartEpochSecondsCtx.fn(pid)])));
   // Existing fixtures intentionally use synthetic/incomplete AgentMeta. Keep
   // them on their historical bare-PID seam; focused tests below reset this to
   // exercise the real guarded implementation.
@@ -132,7 +114,7 @@ beforeEach(() => {
 afterEach(() => {
   resetProcessStartEpochSecondsCache();
   processStartEpochSecondsCtx.reset();
-  batchProcessStartRawCtx.reset();
+  batchProcessStartCtx.reset();
   isPidAliveSinceCtx.reset();
   isPidIdentityCurrentCtx.reset();
   captureTmuxOutputResultCtx.reset();
@@ -149,7 +131,7 @@ describe("primeProcessStartCache (batch process-start priming)", () => {
   const S100 = Math.floor(Date.parse("Sat Aug 15 21:00:00 2026") / 1000);
   const S200 = Math.floor(Date.parse("Sat Aug 15 20:00:00 2026") / 1000);
 
-  test("populates the cache from ONE batch spawn; dead pid → null entry", async () => {
+  test("populates the cache from one batch read and caches a missing PID as unknown", async () => {
     resetProcessStartEpochSecondsCache();
     // Read the guarded implementation (not the bare-PID beforeEach seam) so the
     // process-start cache is actually consulted.
@@ -158,16 +140,15 @@ describe("primeProcessStartCache (batch process-start priming)", () => {
 
     let batchCalls = 0;
     let requested: number[] = [];
-    // pid 300 is deliberately ABSENT from the output — ps reports nothing for a
-    // dead pid, so prime must cache a null entry for it.
-    batchProcessStartRawCtx.set(async (pids) => {
+    // PID 300 is absent from the snapshot. Its cached start is unknown.
+    batchProcessStartCtx.set(async (pids) => {
       batchCalls++;
       requested = pids;
-      return `  100 Sat Aug 15 21:00:00 2026    \n200 Sat Aug 15 20:00:00 2026\n`;
+      return new Map([[100, S100], [200, S200]]);
     });
     // After priming, EVERY read must hit the cache — never the per-pid spawn.
     processStartEpochSecondsCtx.set(() => {
-      throw new Error("per-pid ps spawn must not run after a batch prime");
+      throw new Error("per-PID reader must not run after a batch prime");
     });
 
     await primeProcessStartCache([100, 200, 300]);
@@ -189,23 +170,23 @@ describe("primeProcessStartCache (batch process-start priming)", () => {
     expect(isPidAliveSinceCtx.fn(300, S100 + 3600)).toBe(true);
   });
 
-  test("no spawn for an empty pid list", async () => {
+  test("no batch read for an empty PID list", async () => {
     let batchCalls = 0;
-    batchProcessStartRawCtx.set(async () => {
+    batchProcessStartCtx.set(async () => {
       batchCalls++;
-      return "";
+      return new Map();
     });
     await primeProcessStartCache([]);
     expect(batchCalls).toBe(0);
   });
 
-  test("unparseable lstart caches null (not a bogus epoch)", async () => {
+  test("unavailable start caches null", async () => {
     resetProcessStartEpochSecondsCache();
     isPidAliveSinceCtx.reset();
     isPidAliveCtx.set(() => true);
-    batchProcessStartRawCtx.set(async () => `  100 not-a-real-date\n`);
+    batchProcessStartCtx.set(async () => new Map([[100, null]]));
     processStartEpochSecondsCtx.set(() => {
-      throw new Error("per-pid ps spawn must not run after a batch prime");
+      throw new Error("per-PID reader must not run after a batch prime");
     });
     await primeProcessStartCache([100]);
     // null entry → fails open as alive for any epoch, no per-pid spawn.
@@ -213,7 +194,7 @@ describe("primeProcessStartCache (batch process-start priming)", () => {
     expect(isPidAliveSinceCtx.fn(100, S100)).toBe(true);
   });
 
-  test("detectAgentStates primes alive claude_pids with one batch spawn", async () => {
+  test("detectAgentStates primes alive claude_pids with one batch read", async () => {
     resetProcessStartEpochSecondsCache();
     isPidAliveSinceCtx.reset();
     isPidAliveCtx.set(() => true);
@@ -223,16 +204,15 @@ describe("primeProcessStartCache (batch process-start priming)", () => {
     const nowEpoch = Math.floor(Date.now() / 1000);
     let batchCalls = 0;
     let requested: number[] = [];
-    batchProcessStartRawCtx.set(async (pids) => {
+    batchProcessStartCtx.set(async (pids) => {
       batchCalls++;
       requested = pids;
       // Report each requested pid with a start time within margin of nowEpoch.
-      const stamp = new Date(nowEpoch * 1000).toUTCString();
-      return pids.map((p) => `${p} ${stamp}`).join("\n") + "\n";
+      return new Map(pids.map(pid => [pid, nowEpoch]));
     });
     // If the batch prime worked, the synchronous per-pid path is never hit.
     processStartEpochSecondsCtx.set(() => {
-      throw new Error("per-pid ps spawn must not run when the batch prime covers the pid");
+      throw new Error("per-PID reader must not run when the batch prime covers the pid");
     });
 
     const mk = (id: string, session: string, pid: string) =>
@@ -255,7 +235,7 @@ describe("primeProcessStartCache (batch process-start priming)", () => {
     expect(agents.map((a) => a.state)).toEqual(["running", "running"]);
   });
 
-  test("detectAgentStates does not spawn a batch for dead or epoch-less claude_pids", async () => {
+  test("detectAgentStates does not request a batch for dead or epoch-less claude_pids", async () => {
     resetProcessStartEpochSecondsCache();
     isPidAliveSinceCtx.reset();
     // pid alive check returns false → nothing to prime (dead pids never read the
@@ -264,9 +244,9 @@ describe("primeProcessStartCache (batch process-start priming)", () => {
     liveTmuxSessionsCtx.set(async () => new Set());
 
     let batchCalls = 0;
-    batchProcessStartRawCtx.set(async () => {
+    batchProcessStartCtx.set(async () => {
       batchCalls++;
-      return "";
+      return new Map();
     });
 
     const a = makeAgent({
@@ -4597,8 +4577,7 @@ describe("detectAgentStates — reap-pass memo", () => {
   });
 
   test("a recycled claude_pid costs no blocking process-start lookup after the first pass", async () => {
-    // Real guards: the gate's uncached re-probe and the reap's veto each spawn
-    // a synchronous `ps` for a live PID. Only the async batch primer may run.
+    // The gate and reap veto each re-read the current start time for a live PID.
     isPidAliveSinceCtx.reset();
     isPidIdentityCurrentCtx.reset();
     isPidAliveCtx.set(() => true); // the numeric PID is alive — someone else's now
@@ -4607,8 +4586,8 @@ describe("detectAgentStates — reap-pass memo", () => {
       syncStartCalls++;
       return RECYCLED_START;
     });
-    batchProcessStartRawCtx.set(async (pids) =>
-      pids.map((pid) => `${pid} ${new Date(RECYCLED_START * 1000).toUTCString()}`).join("\n") + "\n"
+    batchProcessStartCtx.set(async (pids) =>
+      new Map(pids.map(pid => [pid, RECYCLED_START]))
     );
     const a = await makeStoppedAgent("agent-memo-recycled");
 
@@ -7918,37 +7897,7 @@ describe("isPidAliveSince's shared pieces", () => {
     expect(startTimeCalls).toBe(0);
   });
 
-  test("the ps command, its C locale and the parse of its output", () => {
-    expect(processStartCommand(42)).toEqual(["ps", "-o", "lstart=", "-p", "42"]);
-    expect(processStartEnv()).toEqual({ ...process.env, LC_ALL: "C", LC_TIME: "C" });
-    const at = "Fri Nov 27 10:00:00 2026";
-    expect(parseProcessStart(0, at)).toBe(Math.floor(Date.parse(at) / 1000));
-    expect(parseProcessStart(0, ` ${at}\n`)).toBe(Math.floor(Date.parse(at) / 1000));
-    expect(parseProcessStart(0, "2026-11-27T10:00:00.900Z")).toBe(Math.floor(Date.parse("2026-11-27T10:00:00Z") / 1000));
-    expect(parseProcessStart(1, at)).toBeNull();
-    expect(parseProcessStart(0, "")).toBeNull();
-    expect(parseProcessStart(0, " \n")).toBeNull();
-    expect(parseProcessStart(0, "not a date")).toBeNull();
-  });
 
-  test("the direct ps result agrees with the local start-time reader", async () => {
-    processStartEpochSecondsCtx.reset();
-    const command = processStartCommand(process.pid);
-    const options = { stdout: "pipe", stderr: "ignore", env: processStartEnv() } as const;
-    const local = processStartEpochSecondsCtx.fn(process.pid);
-    let proc;
-    try {
-      proc = Bun.spawn(command, options);
-    } catch (error) {
-      // macOS can refuse to launch the setuid ps binary from Seatbelt.
-      if (!isSandboxedProcess() || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
-      expect(local).toBeNull();
-      return;
-    }
-    const stdout = await new Response(proc.stdout).text();
-    expect(local).not.toBeNull();
-    expect(parseProcessStart(await proc.exited, stdout)).toBe(local);
-  });
 });
 
 // Regression: inside a codex agent sandbox, process.kill(pid, 0) against a PID

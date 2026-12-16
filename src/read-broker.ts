@@ -1,3 +1,5 @@
+import { readProcessParent } from "./process-table";
+import { InjectionContext } from "./types";
 import { randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { collectManagedAgents, detectAgentStates, type Agent, type BrokerLookupBudget, type PendingQuestion } from "./agents";
@@ -276,8 +278,8 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
             const claimed = /^\d+$/.test(agent.meta.claude_pid) ? Number(agent.meta.claude_pid) : 0;
             let claudePid: number | null = null;
             if (panePid && Number.isSafeInteger(claimed) && claimed > 1) {
-              const result = await runner.runBounded(["ps", "-o", "ppid=", "-p", String(claimed)]);
-              if (result.exitCode === 0 && !result.cut && !result.halted && Number(result.stdout) === panePid) claudePid = claimed;
+              const parent = await brokerProcessParentCtx.fn(claimed, cmd => runner.runBounded(cmd));
+              if (parent === panePid) claudePid = claimed;
             }
             const watchdogPid = agent.id === ctx.agentId && agent.repoPath === context.repoPath ? process.pid : null;
             return {
@@ -300,3 +302,5 @@ export async function handleReadRequest(ctx: ReadBrokerContext, op: ReadBrokerOp
       request.width, await readSystemCoordinatorListing(), peers), stderr);
   });
 }
+
+export const brokerProcessParentCtx = new InjectionContext(readProcessParent);

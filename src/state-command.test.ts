@@ -20,6 +20,9 @@ import {
   sanitizeForDisplay,
   cleanupSleepCtx,
   readProcessCwdCtx,
+  stateChildPidsCtx,
+  stateProcessCommandCtx,
+  stateProcessListCtx,
   type OrphanReport,
   type TrackedSets,
 } from "./state-command";
@@ -28,8 +31,15 @@ import { isPidAliveCtx, killPidCtx, processStartEpochSecondsCtx } from "./agents
 import { spawnCtx } from "./agent-lifecycle";
 import type { TransientState } from "./agents";
 import type { SpawnResult } from "./types";
+import { formatDarwinProcessCommand } from "./process-table";
 import { resetUserHome, setUserHome } from "./home";
 import { acquireWatchdogOwnership, setWatchdogLaunch } from "./watchdog-ownership";
+
+afterEach(() => {
+  stateChildPidsCtx.reset();
+  stateProcessCommandCtx.reset();
+  stateProcessListCtx.reset();
+});
 
 /** Helper: build a fake spawn router keyed on argv prefix. */
 function makeSpawnRouter(handlers: { match: (cmd: string[]) => boolean; result: SpawnResult }[]) {
@@ -180,13 +190,11 @@ describe("gatherAgentState", () => {
     // Spawn router:
     //   tmux has-session -> 0
     //   tmux list-panes  -> "3000\n"
-    //   pgrep -P 3000    -> "1111\n9999\n"  (claude + one stranger)
-    //   ps -p 9999       -> "node weird-process"
+    stateChildPidsCtx.set(async pid => pid === 3000 ? [1111, 9999] : []);
+    stateProcessCommandCtx.set(async pid => pid === 9999 ? { pid, command: "node weird-process" } : null);
     spawnCtx.set(makeSpawnRouter([
       { match: (c) => c[0] === "tmux" && c[1] === "has-session" && c[3] === "=ib-test01:", result: makeSpawnResult(0) },
       { match: (c) => c[0] === "tmux" && c[1] === "list-panes" && c[3] === "=ib-test01:", result: makeSpawnResult(0, "3000\n") },
-      { match: (c) => c[0] === "pgrep" && c[2] === "3000", result: makeSpawnResult(0, "1111\n9999\n") },
-      { match: (c) => c[0] === "ps" && c[c.length - 1] === "9999", result: makeSpawnResult(0, "node weird-process\n") },
     ]));
 
     const row = await gatherAgentState(agent);
@@ -298,10 +306,9 @@ describe("gatherAgentState", () => {
     spawnCtx.set(makeSpawnRouter([
       { match: (c) => c[0] === "tmux" && c[1] === "has-session", result: makeSpawnResult(0) },
       { match: (c) => c[0] === "tmux" && c[1] === "list-panes", result: makeSpawnResult(0, "3000\n") },
-      // Only the claude PID under the pane — should produce zero orphans.
-      { match: (c) => c[0] === "pgrep", result: makeSpawnResult(0, "1111\n") },
     ]));
 
+    stateChildPidsCtx.set(async () => [1111]);
     const row = await gatherAgentState(agent);
     expect(row.unexpected_children).toEqual([]);
   });
@@ -491,7 +498,12 @@ describe("isWatchdogProcess", () => {
 describe("isIbWatchProcess", () => {
   test("matches `ib watch`", () => {
     expect(isIbWatchProcess("ib watch")).toBe(true);
+    expect(isIbWatchProcess("./ib watch")).toBe(true);
     expect(isIbWatchProcess("/usr/local/bin/ib watch")).toBe(true);
+  });
+  test("flat process text cannot supply a path with spaces", () => {
+    expect(isIbWatchProcess("/Users/me/Dev Projects/ib watch")).toBe(false);
+    expect(isWatchdogProcess("/Users/me/Dev Projects/ib watchdog agent-x")).toBe(false);
   });
   test("rejects `ib watchdog` (different command)", () => {
     expect(isIbWatchProcess("ib watchdog agent-foo")).toBe(false);
@@ -606,15 +618,6 @@ describe("buildTrackedSets", () => {
   });
 });
 
-/**
- * Helper: build a fake `ps -o pid=,command= -A` stdout from an array of
- * { pid, command } entries. Mimics the formatting `ps` produces (pid then
- * single-space then command).
- */
-function fakePsOutput(entries: { pid: number; command: string }[]): string {
-  return entries.map((e) => `${e.pid} ${e.command}`).join("\n") + "\n";
-}
-
 // Helper: install a `readProcessCwdCtx` fake that reports each PID as living
 // inside an itsybitsy worktree at `/tmp/repo` — used by tests that want
 // claude detection to succeed (cwd anchor + repo cross-reference are
@@ -633,6 +636,38 @@ describe("gatherOrphans", () => {
     readProcessCwdCtx.reset();
   });
 
+  test.each([
+    ["unindented dashboard", "ib watch --help"],
+    ["indented dashboard", "  ib watch --help"],
+    ["unindented watchdog", "ib watchdog agent-x"],
+    ["indented watchdog", "  ib watchdog agent-x"],
+    ["indented watchdog with a path", "  /usr/local/bin/ib watchdog agent-x"],
+  ])("a multiline agent prompt cannot supply an %s command", async (_case, mention) => {
+    const pid = 4242;
+    const argv = [
+      "/opt/homebrew/bin/claude", "--resume", "fixture",
+      `Review this output:\n${mention}`,
+    ];
+    const command = formatDarwinProcessCommand(argv);
+
+    const tracked = { ...EMPTY_TRACKED, claudePids: new Set([pid]) };
+    stateProcessListCtx.set(async () => [{ pid, command, argv }]);
+    const signalled: number[] = [];
+    cleanupSleepCtx.set(async () => {});
+    isPidAliveCtx.set(() => true);
+    killPidCtx.set(pid => { signalled.push(pid); return true; });
+    const report = await gatherOrphans(tracked, new Set(), FAKE_REPOS);
+    expect((await cleanupOrphans(report, tracked)).actions).toEqual([]);
+    expect(signalled).toEqual([]);
+    expect(report.claude_processes).toEqual([]);
+    expect(report.watchdog_processes).toEqual([]);
+    expect(report.ib_watch_processes).toEqual([]);
+    expect(isIbWatchProcess(command, argv)).toBe(false);
+    expect(isWatchdogProcess(command, argv)).toBe(false);
+    expect(isIbWatchProcess(command)).toBe(false);
+    expect(isWatchdogProcess(command)).toBe(false);
+  });
+
   test("clean state — no orphans of any kind", async () => {
     fakeCwdInsideWorktree();
     const tracked: TrackedSets = {
@@ -641,15 +676,10 @@ describe("gatherOrphans", () => {
       watchdogPids: new Set([2222]),
     };
 
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") {
-        return makeSpawnResult(0, fakePsOutput([
-          { pid: 1111, command: "claude --resume abc --model sonnet" },
-          { pid: 2222, command: "ib watchdog agent-aaaa" },
-        ]));
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessListCtx.set(async () => [
+      { pid: 1111, command: "claude --resume abc --model sonnet" },
+      { pid: 2222, command: "ib watchdog agent-aaaa" },
+    ]);
 
     const orphans = await gatherOrphans(
       tracked,
@@ -674,7 +704,6 @@ describe("gatherOrphans", () => {
         listSessionsCalled = true;
         return makeSpawnResult(0, "ib-coordinator\nitsybitsy-stale-foo\n");
       }
-      if (cmd[0] === "ps") return makeSpawnResult(0, "");
       return makeSpawnResult(1);
     });
 
@@ -689,10 +718,6 @@ describe("gatherOrphans", () => {
       claudePids: new Set(),
       watchdogPids: new Set(),
     };
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") return makeSpawnResult(0, "");
-      return makeSpawnResult(1);
-    });
 
     const live = new Set(["ib-coordinator", "itsybitsy-aabbccdd-agent-stale", "user-session"]);
     const orphans = await gatherOrphans(tracked, live);
@@ -708,17 +733,12 @@ describe("gatherOrphans", () => {
       claudePids: new Set([1111]),
       watchdogPids: new Set(),
     };
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") {
-        return makeSpawnResult(0, fakePsOutput([
-          { pid: 1111, command: "claude --resume abc" },           // tracked
-          { pid: 9999, command: "claude --resume orphan-id" },     // orphan
-          { pid: 8888, command: "claude" },                        // ignored (no --resume/--session-id)
-          { pid: 7777, command: "vim claude.txt" },                // ignored (not claude binary)
-        ]));
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessListCtx.set(async () => [
+      { pid: 1111, command: "claude --resume abc" },           // tracked
+      { pid: 9999, command: "claude --resume orphan-id" },     // orphan
+      { pid: 8888, command: "claude" },                        // ignored (no --resume/--session-id)
+      { pid: 7777, command: "vim claude.txt" },                // ignored (not claude binary)
+    ]);
 
     const orphans = await gatherOrphans(tracked, new Set(), FAKE_REPOS);
     expect(orphans.claude_processes).toEqual([
@@ -735,14 +755,9 @@ describe("gatherOrphans", () => {
       claudePids: new Set(),
       watchdogPids: new Set(),
     };
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") {
-        return makeSpawnResult(0, fakePsOutput([
-          { pid: 9999, command: "claude --resume my-personal-session" },
-        ]));
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessListCtx.set(async () => [
+      { pid: 9999, command: "claude --resume my-personal-session" },
+    ]);
 
     const orphans = await gatherOrphans(tracked, new Set(), FAKE_REPOS);
     expect(orphans.claude_processes).toEqual([]);
@@ -755,16 +770,11 @@ describe("gatherOrphans", () => {
       claudePids: new Set([1111]), // agy PIDs are tracked under claude_pid too
       watchdogPids: new Set(),
     };
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") {
-        return makeSpawnResult(0, fakePsOutput([
-          { pid: 1111, command: "agy --dangerously-skip-permissions --conversation abc" }, // tracked
-          { pid: 9999, command: "agy --dangerously-skip-permissions --model gemini-3.7-flash-low" }, // orphan
-          { pid: 8888, command: "agy --version" }, // ignored (not a launch/resume shape)
-        ]));
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessListCtx.set(async () => [
+      { pid: 1111, command: "agy --dangerously-skip-permissions --conversation abc" }, // tracked
+      { pid: 9999, command: "agy --dangerously-skip-permissions --model gemini-3.7-flash-low" }, // orphan
+      { pid: 8888, command: "agy --version" }, // ignored (not a launch/resume shape)
+    ]);
 
     const orphans = await gatherOrphans(tracked, new Set(), FAKE_REPOS);
     expect(orphans.claude_processes).toEqual([
@@ -779,14 +789,9 @@ describe("gatherOrphans", () => {
       claudePids: new Set(),
       watchdogPids: new Set(),
     };
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") {
-        return makeSpawnResult(0, fakePsOutput([
-          { pid: 9999, command: "agy --conversation my-personal-session --model x" },
-        ]));
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessListCtx.set(async () => [
+      { pid: 9999, command: "agy --conversation my-personal-session --model x" },
+    ]);
 
     const orphans = await gatherOrphans(tracked, new Set(), FAKE_REPOS);
     expect(orphans.claude_processes).toEqual([]);
@@ -799,14 +804,9 @@ describe("gatherOrphans", () => {
       claudePids: new Set(),
       watchdogPids: new Set(),
     };
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") {
-        return makeSpawnResult(0, fakePsOutput([
-          { pid: 9999, command: "claude --resume something" },
-        ]));
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessListCtx.set(async () => [
+      { pid: 9999, command: "claude --resume something" },
+    ]);
 
     const orphans = await gatherOrphans(tracked, new Set(), FAKE_REPOS);
     expect(orphans.claude_processes).toEqual([]);
@@ -821,14 +821,9 @@ describe("gatherOrphans", () => {
       claudePids: new Set(),
       watchdogPids: new Set(),
     };
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") {
-        return makeSpawnResult(0, fakePsOutput([
-          { pid: 9999, command: "claude --resume something" },
-        ]));
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessListCtx.set(async () => [
+      { pid: 9999, command: "claude --resume something" },
+    ]);
 
     const orphans = await gatherOrphans(tracked, new Set(), FAKE_REPOS);
     expect(orphans.claude_processes).toEqual([]);
@@ -840,15 +835,10 @@ describe("gatherOrphans", () => {
       claudePids: new Set(),
       watchdogPids: new Set([2222]),
     };
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") {
-        return makeSpawnResult(0, fakePsOutput([
-          { pid: 2222, command: "ib watchdog agent-foo" },           // tracked
-          { pid: 9999, command: "ib watchdog agent-orphan" },        // orphan
-        ]));
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessListCtx.set(async () => [
+      { pid: 2222, command: "ib watchdog agent-foo" },           // tracked
+      { pid: 9999, command: "ib watchdog agent-orphan" },        // orphan
+    ]);
 
     const orphans = await gatherOrphans(tracked, new Set());
     expect(orphans.watchdog_processes).toEqual([
@@ -856,25 +846,37 @@ describe("gatherOrphans", () => {
     ]);
   });
 
-  test("reports all ib watch processes (no tracked set — informational)", async () => {
+  test("reports all ib watch processes because dashboards have no tracked set", async () => {
     const tracked: TrackedSets = {
       tmuxSessions: new Set(),
       claudePids: new Set(),
       watchdogPids: new Set(),
     };
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") {
-        return makeSpawnResult(0, fakePsOutput([
-          { pid: 5555, command: "ib watch" },
-          { pid: 5556, command: "/usr/local/bin/ib watch" },
-        ]));
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessListCtx.set(async () => [
+      { pid: 5555, command: "ib watch" },
+      { pid: 5556, command: "/usr/local/bin/ib watch" },
+    ]);
 
     const orphans = await gatherOrphans(tracked, new Set());
     expect(orphans.ib_watch_processes.length).toBe(2);
     expect(orphans.ib_watch_processes.map((p) => p.pid).sort()).toEqual([5555, 5556]);
+  });
+
+  test.each([
+    ["watch", ["ib", "watch"]],
+    ["watch", ["./ib", "watch"]],
+    ["watch", ["/Users/me/Dev Projects/ib", "watch"]],
+    ["watchdog", ["/usr/local/bin/ib", "watchdog", "agent-x"]],
+    ["watchdog", ["/Users/me/Dev Projects/ib", "watchdog", "agent-x"]],
+  ] as const)("discovers an ib %s invocation from argv %j", async (subcommand, args) => {
+    const pid = 4242;
+    const argv = [...args];
+    const command = formatDarwinProcessCommand(argv);
+    stateProcessListCtx.set(async () => [{ pid, command, argv }]);
+
+    const report = await gatherOrphans(EMPTY_TRACKED, new Set());
+    const matches = subcommand === "watch" ? report.ib_watch_processes : report.watchdog_processes;
+    expect(matches).toEqual([{ pid, command }]);
   });
 
   test("multiple orphan types together", async () => {
@@ -884,18 +886,13 @@ describe("gatherOrphans", () => {
       claudePids: new Set([1111]),
       watchdogPids: new Set([2222]),
     };
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") {
-        return makeSpawnResult(0, fakePsOutput([
-          { pid: 1111, command: "claude --resume good" },
-          { pid: 2222, command: "ib watchdog agent-good" },
-          { pid: 3333, command: "claude --resume orphan" },
-          { pid: 4444, command: "ib watchdog agent-orphan" },
-          { pid: 5555, command: "ib watch" },
-        ]));
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessListCtx.set(async () => [
+      { pid: 1111, command: "claude --resume good" },
+      { pid: 2222, command: "ib watchdog agent-good" },
+      { pid: 3333, command: "claude --resume orphan" },
+      { pid: 4444, command: "ib watchdog agent-orphan" },
+      { pid: 5555, command: "ib watch" },
+    ]);
 
     const live = new Set(["ib-coordinator", "itsybitsy-aaaa-agent-good", "itsybitsy-bbbb-agent-stale"]);
     const orphans = await gatherOrphans(tracked, live, FAKE_REPOS);
@@ -915,10 +912,6 @@ describe("gatherOrphans", () => {
       claudePids: new Set(),
       watchdogPids: new Set(),
     };
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps") return makeSpawnResult(0, "");
-      return makeSpawnResult(1);
-    });
 
     const orphans = await gatherOrphans(tracked, new Set(["itsybitsy-aaaa-agent-tracked"]));
     expect(orphans.tmux_sessions).toEqual([]);
@@ -974,17 +967,12 @@ describe("gatherOrphans", () => {
       });
 
       const tracked = await buildTrackedSets([aA, aB]);
-      spawnCtx.set((cmd: string[]) => {
-        if (cmd[0] === "ps") {
-          return makeSpawnResult(0, fakePsOutput([
-            { pid: 1010, command: "claude --resume sa" },
-            { pid: 1020, command: "claude --resume sb" },
-            { pid: 2010, command: "ib watchdog agent-a" },
-            { pid: 2020, command: "ib watchdog agent-b" },
-          ]));
-        }
-        return makeSpawnResult(1);
-      });
+      stateProcessListCtx.set(async () => [
+        { pid: 1010, command: "claude --resume sa" },
+        { pid: 1020, command: "claude --resume sb" },
+        { pid: 2010, command: "ib watchdog agent-a" },
+        { pid: 2020, command: "ib watchdog agent-b" },
+      ]);
 
       const orphans = await gatherOrphans(
         tracked,
@@ -1067,14 +1055,9 @@ describe("cleanupOrphans", () => {
       signals.push({ pid, signal });
       return true;
     });
-    // PID-reuse re-check: ps command lookup must return the original cmd
+    // PID-reuse re-check: command lookup must return the original cmd
     // so killProcessGracefully proceeds to SIGKILL.
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps" && cmd[1] === "-o" && cmd[2] === "command=") {
-        return makeSpawnResult(0, "claude --resume x\n");
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessCommandCtx.set(async pid => ({ pid, command: "claude --resume x" }));
 
     const report: OrphanReport = {
       tmux_sessions: [],
@@ -1198,6 +1181,72 @@ describe("cleanupOrphans", () => {
     }
   });
 
+  test.each(["watch", "watchdog"])("re-verifies an ib %s invocation under a path with spaces before SIGKILL", async subcommand => {
+    const pid = 4242;
+    const args = subcommand === "watchdog" ? [subcommand, "agent-x"] : [subcommand];
+    const previous = { pid, command: ["ib", ...args].join(" ") };
+    const report: OrphanReport = {
+      tmux_sessions: [],
+      claude_processes: [],
+      watchdog_processes: subcommand === "watchdog" ? [previous] : [],
+      ib_watch_processes: subcommand === "watch" ? [previous] : [],
+    };
+    let alive = true;
+    isPidAliveCtx.set(() => alive);
+    cleanupSleepCtx.set(async () => {});
+    const signals: (NodeJS.Signals | number)[] = [];
+    killPidCtx.set((_pid, signal) => {
+      signals.push(signal);
+      if (signal === "SIGKILL") alive = false;
+      return true;
+    });
+    const argv = ["/Users/me/Dev Projects/ib", ...args];
+    stateProcessCommandCtx.set(async pid => ({ pid, command: formatDarwinProcessCommand(argv), argv }));
+    const result = await cleanupOrphans(report, EMPTY_TRACKED);
+    expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(result.actions[0]?.killed).toBe(true);
+  });
+
+  test.each(["watch", "watchdog"])("refuses SIGKILL when a reused ib %s command has different argv boundaries", async subcommand => {
+    const pid = 4242;
+    const before = { pid, command: `/Users/me/Dev Projects/ib ${subcommand}` };
+    const report: OrphanReport = {
+      tmux_sessions: [],
+      claude_processes: [],
+      watchdog_processes: subcommand === "watchdog" ? [before] : [],
+      ib_watch_processes: subcommand === "watch" ? [before] : [],
+    };
+    isPidAliveCtx.set(() => true);
+    cleanupSleepCtx.set(async () => {});
+    const signals: (NodeJS.Signals | number)[] = [];
+    killPidCtx.set((_pid, signal) => { signals.push(signal); return true; });
+    const argv = [before.command];
+    stateProcessCommandCtx.set(async pid => ({ pid, command: formatDarwinProcessCommand(argv), argv }));
+    const result = await cleanupOrphans(report, EMPTY_TRACKED);
+    expect(signals).toEqual(["SIGTERM"]);
+    expect(result.actions[0]?.error).toContain("PID reuse");
+  });
+
+  test.each(["watch", "watchdog"])("PID reuse into a command mentioning ib %s refuses SIGKILL", async subcommand => {
+    const pid = 4242;
+    const before = { pid, command: `ib ${subcommand}${subcommand === "watchdog" ? " agent-x" : ""}` };
+    const report: OrphanReport = {
+      tmux_sessions: [],
+      claude_processes: [],
+      watchdog_processes: subcommand === "watchdog" ? [before] : [],
+      ib_watch_processes: subcommand === "watch" ? [before] : [],
+    };
+    isPidAliveCtx.set(() => true);
+    cleanupSleepCtx.set(async () => {});
+    const signals: (NodeJS.Signals | number)[] = [];
+    killPidCtx.set((_pid, signal) => { signals.push(signal); return true; });
+    const argv = ["claude", "--resume", "live", `Read this: ${before.command}`];
+    stateProcessCommandCtx.set(async pid => ({ pid, command: formatDarwinProcessCommand(argv), argv }));
+    const result = await cleanupOrphans(report, EMPTY_TRACKED);
+    expect(signals).toEqual(["SIGTERM"]);
+    expect(result.actions[0]?.error).toContain("PID reuse");
+  });
+
   test("PID-REUSE GUARD: refuses SIGKILL if cmd no longer matches", async () => {
     cleanupSleepCtx.set(async () => { /* skip */ });
     isPidAliveCtx.set(() => true);
@@ -1207,12 +1256,7 @@ describe("cleanupOrphans", () => {
       return true;
     });
     // After SIGTERM, the PID was reused by `vim` — kernel recycled it.
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps" && cmd[1] === "-o" && cmd[2] === "command=") {
-        return makeSpawnResult(0, "vim some-other-file.txt\n");
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessCommandCtx.set(async pid => ({ pid, command: "vim some-other-file.txt" }));
 
     const report: OrphanReport = {
       tmux_sessions: [],
@@ -1226,7 +1270,7 @@ describe("cleanupOrphans", () => {
     expect(cleanup.actions[0]!.error).toContain("PID reuse");
   });
 
-  test("PID-REUSE GUARD: refuses SIGKILL when ps -o command= returns empty (verification couldn't happen)", async () => {
+  test("PID-REUSE GUARD: refuses SIGKILL when the command line is unavailable (verification couldn't happen)", async () => {
     cleanupSleepCtx.set(async () => { /* skip */ });
     isPidAliveCtx.set(() => true);
     const signals: NodeJS.Signals[] = [];
@@ -1234,14 +1278,9 @@ describe("cleanupOrphans", () => {
       signals.push(signal as NodeJS.Signals);
       return true;
     });
-    // After SIGTERM, ps fails to look up the command line (transient
+    // After SIGTERM, the command line is unavailable (transient
     // permission / race). Safer default: refuse SIGKILL.
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps" && cmd[1] === "-o" && cmd[2] === "command=") {
-        return makeSpawnResult(1, "");
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessCommandCtx.set(async () => null);
 
     const report: OrphanReport = {
       tmux_sessions: [],
@@ -1267,14 +1306,9 @@ describe("cleanupOrphans", () => {
       signals.push(signal as NodeJS.Signals);
       return true;
     });
-    // ps reports a different (but still claude --resume) cmd — argv matcher
+    // The reader reports a different (but still claude --resume) cmd — argv matcher
     // would say "still claude, fine" but cwd is OUTSIDE every registered repo.
-    spawnCtx.set((cmd: string[]) => {
-      if (cmd[0] === "ps" && cmd[1] === "-o" && cmd[2] === "command=") {
-        return makeSpawnResult(0, "claude --resume my-personal\n");
-      }
-      return makeSpawnResult(1);
-    });
+    stateProcessCommandCtx.set(async pid => ({ pid, command: "claude --resume my-personal" }));
     readProcessCwdCtx.set(async () => "/Users/me/Documents/notes");
 
     const report: OrphanReport = {
@@ -1327,20 +1361,15 @@ describe("cleanupOrphans", () => {
         killedSession = cmd[3] ?? null;
         return makeSpawnResult(0);
       }
-      if (cmd[0] === "ps" && cmd[1] === "-o" && cmd[2] === "command=") {
-        return makeSpawnResult(0, "claude --resume stale\n");
-      }
-      if (cmd[0] === "ps") {
-        const procs = killedSession
-          ? [{ pid: 1111, command: "claude --resume good" }]
-          : [
-              { pid: 1111, command: "claude --resume good" },
-              { pid: 9999, command: "claude --resume stale" },
-            ];
-        return makeSpawnResult(0, fakePsOutput(procs));
-      }
       return makeSpawnResult(1);
     });
+    stateProcessCommandCtx.set(async pid => ({ pid, command: "claude --resume stale" }));
+    stateProcessListCtx.set(async () => killedSession
+      ? [{ pid: 1111, command: "claude --resume good" }]
+      : [
+          { pid: 1111, command: "claude --resume good" },
+          { pid: 9999, command: "claude --resume stale" },
+        ]);
 
     const tracked: TrackedSets = {
       tmuxSessions: new Set(["ib-coordinator", "itsybitsy-aaaa-agent-good"]),

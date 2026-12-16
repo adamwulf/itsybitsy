@@ -1,3 +1,4 @@
+import { fixtureProcessAncestry } from "./test-utils";
 import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout, spyOn } from "bun:test";
 import { dirname, join } from "path";
 import { chmod, mkdtemp, rm, readFile, readdir, mkdir, open, stat } from "fs/promises";
@@ -67,6 +68,7 @@ import {
   shouldDeferSystemCoordinatorDelivery,
 } from "./coordinator";
 import { processStartEpochSecondsCtx } from "./agents";
+import { bounceProcessCtx } from "./coordinator";
 import { SYSTEM_CODEX_LAUNCH_ENV, systemCodexNonceCtx, systemCodexProcessTableCtx } from "./peers/remote-start-caller";
 import { lmStudioSpawnCtx } from "./lmstudio";
 import { encodeClaudeProjectPath } from "./auto-compact";
@@ -637,12 +639,11 @@ describe("ensureSystemCoordinator", () => {
       return { stdout: mockStream("ib-coordinator\t%22\t0\t%22\t" + (selected ? "200" : "250")), stderr: emptyStream(), exited: Promise.resolve(0) };
     });
     try {
-      const ancestors = async () => [
-        "PID PPID STARTED                  KERNEL COMMAND",
-        "300  200 Sat Nov 21 12:01:00 2026 bash   bash",
-        "200    1 Sat Nov 21 12:01:00 2026 bash   bash",
-        "  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd",
-      ].join("\n");
+      const ancestors = fixtureProcessAncestry(async () => new Map([
+        [300, { pid: 300, ppid: 200, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
+        [200, { pid: 200, ppid: 1, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
+        [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", argv0: "/sbin/launchd" }],
+      ]));
       expect(await isSystemPaneCaller(300, coordinatorSenderPanePid, ancestors)).toBe(false);
       expect(calls).toBe(1);
     } finally {
@@ -656,12 +657,11 @@ describe("ensureSystemCoordinator", () => {
     const { isSystemPaneCaller } = await import("./peers/remote-start-caller");
     const path = join(tmpDir, "peer", "coordinator-tmux.json");
     const record = { executable: "/launcher/bin/tmux", socket: "/launcher/socket", paneId: "%22" };
-    const from = (parent: number) => isSystemPaneCaller(300, coordinatorSenderPanePid, async () => [
-      "PID PPID STARTED                  KERNEL COMMAND",
-      `300  ${parent} Sat Nov 21 12:01:00 2026 bash   bash`,
-      `${parent}    1 Sat Nov 21 12:01:00 2026 bash   bash`,
-      "  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd",
-    ].join("\n"));
+    const from = (parent: number) => isSystemPaneCaller(300, coordinatorSenderPanePid, fixtureProcessAncestry(async () => new Map([
+      [300, { pid: 300, ppid: parent, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
+      [parent, { pid: parent, ppid: 1, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
+      [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", argv0: "/sbin/launchd" }],
+    ])));
     let calls = 0;
     let session = "ib-coordinator", dead = "0", registered = "%22";
     coordinatorSpawnCtx.set(cmd => {
@@ -718,13 +718,12 @@ describe("ensureSystemCoordinator", () => {
       expect(opts?.env).toEqual({ LC_ALL: "C" });
       return { stdout: mockStream(panes.join("\n")), stderr: emptyStream(), exited: Promise.resolve(0) };
     });
-    const ancestry = (claudeParent: number, name = "claude") => async () => [
-      "PID PPID STARTED                  KERNEL COMMAND",
-      "300  250 Sat Nov 21 12:01:00 2026 bash   bash",
-      `250  ${claudeParent} Sat Nov 21 12:01:00 2026 ${name.padEnd(7)}${name}`,
-      `${claudeParent}    1 Sat Nov 21 12:01:00 2026 bash   bash`,
-      "  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd",
-    ].join("\n");
+    const ancestry = (claudeParent: number, name = "claude") => fixtureProcessAncestry(async () => new Map([
+      [300, { pid: 300, ppid: 250, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
+      [250, { pid: 250, ppid: claudeParent, started: 1_795_262_460, name }],
+      [claudeParent, { pid: claudeParent, ppid: 1, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
+      [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", argv0: "/sbin/launchd" }],
+    ]));
     const launchPane = () => localCoordinatorLaunchPanePid(executable, socketDir);
     const localCaller = (claudeParent: number, name?: string) =>
       isLocalSystemPaneCaller(300, localRegisteredCoordinatorPanePid, launchPane, ancestry(claudeParent, name));
@@ -2092,15 +2091,12 @@ describe("system Codex coordinator lifecycle", () => {
     startedAt = 1_770_000_000;
     processStartEpochSecondsCtx.set(pid => pid === 101 ? startedAt : null);
     systemCodexProcessTableCtx.set(async () => {
-      const [day, month, dateOfMonth, year, time] = new Date(startedAt * 1000).toString().split(" ");
-      const date = `${day} ${month} ${dateOfMonth} ${time} ${year}`;
-      const child = (pid: number) => `${pid}  101 ${date} codex  /fixture/codex`;
-      return [
-        "PID PPID STARTED                  KERNEL COMMAND",
-        `101    1 ${date} ${screenCommand.padEnd(6)} /fixture/${screenCommand}`,
+      const child = (pid: number) => [pid, { pid, ppid: 101, started: startedAt, name: "codex" }] as const;
+      return new Map([
+        [101, { pid: 101, ppid: 1, started: startedAt, name: screenCommand }],
         ...(screenCommand === "node" ? [child(nativePid)] : []),
         ...(extraNative ? [child(104)] : []),
-      ].join("\n");
+      ]);
     });
     systemCodexNonceCtx.set((pid, nonce) => nonce === launchNonce && pid === (screenCommand === "node" ? nativePid : 101));
     lmStudioSpawnCtx.set(cmd => {
@@ -2539,9 +2535,9 @@ describe("system Codex coordinator lifecycle", () => {
       } satisfies SystemCodexPane;
       await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify(launch));
       tmux("set-option", "-p", "-t", launch.paneId, "@ib-system-codex-launch", launchId);
-      const [day, month, dateOfMonth, year, time] = new Date(startedAt * 1000).toString().split(" ");
-      const processPrefix = `${pid}  1 ${day} ${month} ${dateOfMonth} ${time} ${year} `;
-      systemCodexProcessTableCtx.set(async () => `${"PID PPID STARTED".padEnd(processPrefix.length)}KERNEL COMMAND\n${processPrefix}codex  /fixture/codex`);
+      systemCodexProcessTableCtx.set(async () => new Map([
+        [launch.panePid, { pid: launch.panePid, ppid: 1, started: startedAt, name: "codex" }],
+      ]));
       systemCodexNonceCtx.set((nativePid, nonce) => nativePid === launch.panePid && nonce === launchId);
       let enterCopyMode = false;
       let rotateBeforePaste = false;
@@ -3348,22 +3344,11 @@ describe("bounceWatch", () => {
   let signalled: [number, NodeJS.Signals | number][];
   const markerPath = () => join(tmpDir, "coordinator-bounce.json");
 
-  // `ps` answers from this table: `-o pid=,command= -A` lists every process,
-  // `-o <field>= -p <pid>` reads one; other PIDs are gone.
-  function stubPs(processes: Record<number, { command: string; ppid?: number }>): void {
-    coordinatorSpawnCtx.set((cmd: string[], _opts?: any) => {
-      let value: string | undefined;
-      if (cmd[0] === "ps" && cmd.includes("-A")) {
-        value = Object.entries(processes).map(([pid, proc]) => `${pid.padStart(5)} ${proc.command}`).join("\n");
-      } else if (cmd[0] === "ps") {
-        const proc = processes[Number(cmd[cmd.length - 1])];
-        value = proc === undefined ? undefined : cmd[2] === "ppid=" ? String(proc.ppid ?? 1) : proc.command;
-      }
-      return {
-        stdout: mockStream(value === undefined ? "" : value + "\n"),
-        stderr: emptyStream(),
-        exited: Promise.resolve(value === undefined ? 1 : 0),
-      };
+  function stubProcesses(processes: Record<number, { command: string; ppid?: number }>): void {
+    bounceProcessCtx.set({
+      list: async () => Object.entries(processes).map(([pid, proc]) => ({ pid: Number(pid), command: proc.command })),
+      parent: async pid => processes[pid] ? processes[pid].ppid ?? 1 : null,
+      command: async pid => processes[pid]?.command ?? null,
     });
   }
   const BOUNCE_SH = { command: "/bin/bash ./bounce.sh" };
@@ -3382,7 +3367,7 @@ describe("bounceWatch", () => {
   afterEach(async () => {
     const { killPidCtx } = await import("./agents");
     killPidCtx.reset();
-    coordinatorSpawnCtx.reset();
+    bounceProcessCtx.reset();
     resetCoordinatorHome();
     await rm(tmpDir, { recursive: true, force: true });
   });
@@ -3390,7 +3375,7 @@ describe("bounceWatch", () => {
   // No coordinator.refs is written here: the dashboard's own `x` and /restart
   // drop its refs entry, so bounceWatch must find ib watch without it.
   test("sends BOUNCE_SIGNAL to the ib watch bounce.sh started and writes the marker", async () => {
-    stubPs({
+    stubProcesses({
       111: { command: "./ib watch", ppid: 100 },
       100: BOUNCE_SH,
       333: { command: "/usr/bin/vim notes.txt" },
@@ -3410,7 +3395,7 @@ describe("bounceWatch", () => {
   });
 
   test("fails without signalling or writing the marker when no ib watch is running", async () => {
-    stubPs({ 333: { command: "ib watchdog agent-1" }, 100: BOUNCE_SH });
+    stubProcesses({ 333: { command: "ib watchdog agent-1" }, 100: BOUNCE_SH });
 
     const result = await bounceWatch();
 
@@ -3421,7 +3406,7 @@ describe("bounceWatch", () => {
   });
 
   test("refuses when more than one ib watch is running", async () => {
-    stubPs({ 111: { command: "./ib watch", ppid: 100 }, 100: BOUNCE_SH, 222: { command: "/usr/local/bin/ib watch", ppid: 200 } });
+    stubProcesses({ 111: { command: "./ib watch", ppid: 100 }, 100: BOUNCE_SH, 222: { command: "/usr/local/bin/ib watch", ppid: 200 } });
 
     const result = await bounceWatch();
 
@@ -3432,7 +3417,7 @@ describe("bounceWatch", () => {
   });
 
   test("refuses when bounce.sh did not start ib watch, since nothing would relaunch it", async () => {
-    stubPs({ 111: { command: "ib watch", ppid: 200 }, 200: { command: "-zsh" } });
+    stubProcesses({ 111: { command: "ib watch", ppid: 200 }, 200: { command: "-zsh" } });
 
     const result = await bounceWatch();
 
@@ -3443,7 +3428,7 @@ describe("bounceWatch", () => {
   });
 
   test("a watcher-originated request cannot bounce a different watcher", async () => {
-    stubPs({ 111: { command: "./ib watch", ppid: 100 }, 100: BOUNCE_SH });
+    stubProcesses({ 111: { command: "./ib watch", ppid: 100 }, 100: BOUNCE_SH });
 
     const result = await bounceWatch(222);
 
@@ -3453,7 +3438,7 @@ describe("bounceWatch", () => {
   });
 
   test("removes the marker when ib watch could not be signalled", async () => {
-    stubPs({ 111: { command: "ib watch", ppid: 100 }, 100: BOUNCE_SH });
+    stubProcesses({ 111: { command: "ib watch", ppid: 100 }, 100: BOUNCE_SH });
     const { killPidCtx } = await import("./agents");
     killPidCtx.set(() => false);
 

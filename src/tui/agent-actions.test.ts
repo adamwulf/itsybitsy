@@ -61,9 +61,11 @@ import {
   setNukeResumeSpawnRunner, resetNukeResumeSpawnRunner,
   setSendSpawnRunner, resetSendSpawnRunner,
   setNewAgentSpawnRunner, resetNewAgentSpawnRunner,
+  setNewAgentNoWorktreeCallerResolver, resetNewAgentNoWorktreeCallerResolver,
   sealAgentRecord, getRepoId,
   setSealDirectWriteForTesting, resetSealDirectWriteForTesting,
 } from "../ib-commands";
+import { resolveNoWorktreeCaller } from "../no-worktree-caller";
 import { verifyMetaAgainstSeal, readSealRecord } from "../agent-seal";
 import { spawnCtx as lifecycleSpawnCtx } from "../agent-lifecycle";
 import { spawnCtx as tmuxSpawnCtx } from "../tmux-poller";
@@ -327,6 +329,8 @@ beforeEach(async () => {
   setNewAgentSpawnRunner(noopSpawnRunner);
   lifecycleSpawnCtx.set(noopSpawnRunner);
   sendRepoDir = await mkdtemp(join(tmpdir(), "agent-actions-send-"));
+  setNewAgentNoWorktreeCallerResolver((cwd, options) =>
+    resolveNoWorktreeCaller(cwd, { ...options, registryHome: sendRepoDir }));
   const { setCoordinatorHome } = await import("../coordinator");
   setCoordinatorHome(join(sendRepoDir, "coord-home"));
   setUserHome(sendRepoDir);
@@ -338,6 +342,7 @@ afterEach(async () => {
   resetNukeResumeSpawnRunner();
   resetSendSpawnRunner();
   resetNewAgentSpawnRunner();
+  resetNewAgentNoWorktreeCallerResolver();
   lifecycleSpawnCtx.reset();
   tmuxSpawnCtx.reset();
   const { resetCoordinatorHome } = await import("../coordinator");

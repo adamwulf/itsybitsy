@@ -1,3 +1,4 @@
+import { readChildPids, readProcessCommandRecord, readProcessCommands, readProcessCwd, type ProcessCommand } from "./process-table";
 import * as runtimeNames from "./runtime-names";
 /**
  * `ib state` — read-only diagnostic command that lists agents (like `ib list`)
@@ -14,7 +15,7 @@ import * as runtimeNames from "./runtime-names";
  * input parsing and human/JSON rendering.
  */
 
-import { join } from "path";
+import { basename, join } from "path";
 import type { Agent } from "./agents";
 import { buildAgentTree, collectManagedAgents, isPidAliveCtx, isPidAliveSinceCtx, killPidCtx, readAgentTransient, resolveAgentIcon } from "./agents";
 import { spawnCtx } from "./agent-lifecycle";
@@ -83,30 +84,20 @@ async function readTmuxPanePid(tmuxSession: string): Promise<number | null> {
   return parsePid(first);
 }
 
-/**
- * Collect child PIDs of `panePid` that are NOT the recorded claudePid, and
- * resolve each to its command string via `ps -o command=`. A child whose
- * `ps` lookup fails is skipped (process raced and exited, or insufficient
- * permission — neither is interesting for diagnostics).
- */
+export const stateChildPidsCtx = new InjectionContext((pid: number) => readChildPids(pid, undefined, spawnCtx.runner));
+export const stateProcessCommandCtx = new InjectionContext((pid: number) => readProcessCommandRecord(pid));
+export const stateProcessListCtx = new InjectionContext(() => readProcessCommands());
+
+/** Skip the recorded CLI and children whose command cannot be read. */
 async function readUnexpectedChildren(
   panePid: number,
   claudePid: number | null,
 ): Promise<UnexpectedChild[]> {
-  const pgrep = await spawnCtx.run(["pgrep", "-P", String(panePid)]);
-  if (pgrep.exitCode !== 0 || !pgrep.stdout) return [];
-  const children = pgrep.stdout
-    .split("\n")
-    .map((line) => parsePid(line))
-    .filter((n): n is number => n !== null && n !== claudePid);
-  if (children.length === 0) return [];
   const out: UnexpectedChild[] = [];
-  for (const pid of children) {
-    const ps = await spawnCtx.run(["ps", "-o", "command=", "-p", String(pid)]);
-    if (ps.exitCode !== 0) continue;
-    const command = ps.stdout.split("\n")[0]?.trim() ?? "";
-    if (!command) continue;
-    out.push({ pid, command });
+  for (const pid of await stateChildPidsCtx.fn(panePid)) {
+    if (pid === claudePid) continue;
+    const command = (await stateProcessCommandCtx.fn(pid))?.command.trim();
+    if (command) out.push({ pid, command });
   }
   return out;
 }
@@ -211,7 +202,7 @@ export function isItsybitsyTmuxSession(name: string): boolean {
 /**
  * Strip control characters and ANSI escape sequences from a string before
  * printing it. tmux itself rejects most metacharacters, but a session name or
- * `ps` command line could in theory contain ANSI escapes that bleed into the
+ * process command line could in theory contain ANSI escapes that bleed into the
  * rendered output.
  *
  * Two-step strip:
@@ -226,97 +217,36 @@ export function sanitizeForDisplay(s: string): string {
     .replace(/[\x00-\x1f\x7f-\x9f]/g, "?");
 }
 
+async function listAllProcesses(): Promise<ProcessCommand[]> {
+  return stateProcessListCtx.fn().catch(() => []);
+}
+
+/** Injectable cwd lookup for tests. An empty value prevents classification. */
+export const readProcessCwdCtx = new InjectionContext(async (pid: number) =>
+  (await readProcessCwd(pid, spawnCtx.runner)) ?? "");
+
 /**
- * Parse the output of `ps -o pid=,command= -A` into a list of `{ pid, command }`
- * entries. Each line has the pid (possibly left-padded by `ps`), one or more
- * spaces, then the command tail. Blank or unparseable lines are skipped.
+ * Decide whether a command line is an `ib watchdog <agent-id>` invocation.
+ * Match the executable and subcommand at their original argument boundaries.
+ * Other platforms only have ps text, so they use an anchored match for paths
+ * without spaces. The text has already lost the original argument boundaries.
  */
-export function parsePsLines(stdout: string): OrphanProcess[] {
-  const out: OrphanProcess[] = [];
-  for (const raw of stdout.split("\n")) {
-    const line = raw.replace(/^\s+/, "");
-    if (!line) continue;
-    // `ps -o pid=,command=` always emits PID, then whitespace, then command.
-    const m = line.match(/^(\d+)\s+(.+)$/);
-    if (!m) continue;
-    const pid = parsePid(m[1]!);
-    if (pid === null) continue;
-    const command = m[2]!.trim();
-    if (!command) continue;
-    out.push({ pid, command });
-  }
-  return out;
-}
-
-/** Run `ps -o pid=,command= -A` once and return parsed entries. */
-async function listAllProcesses(): Promise<OrphanProcess[]> {
-  const result = await spawnCtx.run(["ps", "-o", "pid=,command=", "-A"]);
-  if (result.exitCode !== 0 || !result.stdout) return [];
-  return parsePsLines(result.stdout);
+export function isWatchdogProcess(command: string, argv?: string[]): boolean {
+  if (argv) return basename(argv[0] ?? "") === "ib" && argv[1] === "watchdog";
+  return /^(?:\S*\/)?ib\s+watchdog(?:\s|$)/.test(command);
 }
 
 /**
- * Resolve a process's current working directory via `lsof -a -d cwd -p <pid>
- * -Fn` (macOS). Returns the empty string on Linux fallback failure or when
- * lsof isn't available — callers must treat empty as "unknown" and refuse to
- * flag the process as an itsybitsy orphan.
+ * Match an `ib watch` invocation at the start of its command line. Cleanup
+ * attempts to stop every matching dashboard because there is no tracked set.
  */
-async function readProcessCwd(pid: number): Promise<string> {
-  // macOS: lsof
-  if (process.platform === "darwin") {
-    const result = await spawnCtx.run(["lsof", "-a", "-d", "cwd", "-p", String(pid), "-Fn"]);
-    if (result.exitCode !== 0) return "";
-    const nLine = result.stdout.split("\n").find((l) => l.startsWith("n"));
-    return nLine ? nLine.slice(1) : "";
-  }
-  // Linux: /proc/<pid>/cwd readlink. Direct fs call (not via spawnCtx) so the
-  // synthetic-path fakes spawnCtx tests install for other commands don't leak
-  // here. Tests should override `readProcessCwdCtx` directly rather than rely
-  // on the real `/proc/<pid>/cwd`.
-  try {
-    const { readlink } = await import("fs/promises");
-    return await readlink(`/proc/${pid}/cwd`);
-  } catch {
-    return "";
-  }
-}
-
-/** Injectable cwd lookup for tests. */
-export const readProcessCwdCtx = new InjectionContext<(pid: number) => Promise<string>>(
-  readProcessCwd,
-);
-
-/** Lookup a process's current command line via `ps -o command= -p <pid>`. */
-async function readProcessCommand(pid: number): Promise<string> {
-  const result = await spawnCtx.run(["ps", "-o", "command=", "-p", String(pid)]);
-  if (result.exitCode !== 0) return "";
-  return (result.stdout.split("\n")[0] ?? "").trim();
+export function isIbWatchProcess(command: string, argv?: string[]): boolean {
+  if (argv) return basename(argv[0] ?? "") === "ib" && argv[1] === "watch";
+  return /^(?:\S*\/)?ib\s+watch(?:\s|$)/.test(command);
 }
 
 /**
- * Decide whether a `ps` command line is an `ib watchdog <agent-id>` invocation.
- * Agent spawn auto-spawns `Bun.spawn(["ib", "watchdog", agentId], ...)` so the
- * argv preserves these positional tokens. We anchor on the `ib` token (so an
- * unrelated binary in someone's PATH whose name contains "watchdog" is not
- * matched) and require `watchdog` as the next arg.
- */
-export function isWatchdogProcess(command: string): boolean {
-  if (!command) return false;
-  return /(?:^|\/|\s)ib\s+watchdog(?:\s|$)/.test(command);
-}
-
-/**
- * Decide whether a `ps` command line is an `ib watch` TUI invocation. We do
- * NOT have a "tracked" set for ib watch — every such process is reported as
- * informational so the user can see how many dashboards are open.
- */
-export function isIbWatchProcess(command: string): boolean {
-  if (!command) return false;
-  return /(?:^|\/|\s)ib\s+watch(?:\s|$)/.test(command);
-}
-
-/**
- * Decide whether a `ps` command line LOOKS LIKE a Claude CLI invocation. The
+ * Decide whether a command line LOOKS LIKE a Claude CLI invocation. The
  * argv shape `claude --resume <id>` and `claude --session-id <uuid>` is shared
  * between the user's own terminal sessions and itsybitsy's start.sh template
  * — argv alone is NOT enough to claim the process is ours. Use this only as a
@@ -329,7 +259,7 @@ export function looksLikeClaudeArgv(command: string): boolean {
 }
 
 /**
- * Decide whether a `ps` command line LOOKS LIKE an Antigravity CLI (`agy`)
+ * Decide whether a command line LOOKS LIKE an Antigravity CLI (`agy`)
  * invocation spawned by itsybitsy. The launch/resume argv shapes are
  * `agy --log-file … -i …` (spawn) and `agy --conversation <uuid>` (resume).
  * Enabled kernel mode also adds `--dangerously-skip-permissions`; disabled
@@ -499,29 +429,27 @@ export async function gatherOrphans(
   const claudeOrphans: OrphanProcess[] = [];
   const watchdogOrphans: OrphanProcess[] = [];
   const ibWatchAll: OrphanProcess[] = [];
-  for (const proc of processes) {
-    if (isWatchdogProcess(proc.command)) {
-      if (!tracked.watchdogPids.has(proc.pid)) watchdogOrphans.push(proc);
+  for (const { pid, command, argv } of processes) {
+    if (isWatchdogProcess(command, argv)) {
+      if (!tracked.watchdogPids.has(pid)) watchdogOrphans.push({ pid, command });
       continue;
     }
-    if (isIbWatchProcess(proc.command)) {
-      ibWatchAll.push(proc);
+    if (isIbWatchProcess(command, argv)) {
+      ibWatchAll.push({ pid, command });
       continue;
     }
     // Agent-CLI checks are async (cwd lookup) so they go last — the cheap
     // matchers above short-circuit common processes first. claude and agy share
     // the `claude_processes` orphan bucket (their PIDs are ALL tracked under
     // `claude_pid`, so `tracked.claudePids` covers both).
-    if (looksLikeClaudeArgv(proc.command)) {
-      if (tracked.claudePids.has(proc.pid)) continue;
-      const isOurs = await isClaudeAgentProcess(proc.pid, proc.command, repoPaths);
-      if (isOurs) claudeOrphans.push(proc);
+    if (looksLikeClaudeArgv(command)) {
+      if (tracked.claudePids.has(pid)) continue;
+      if (await isClaudeAgentProcess(pid, command, repoPaths)) claudeOrphans.push({ pid, command });
       continue;
     }
-    if (looksLikeAgyArgv(proc.command)) {
-      if (tracked.claudePids.has(proc.pid)) continue;
-      const isOurs = await isAgyAgentProcess(proc.pid, proc.command, repoPaths);
-      if (isOurs) claudeOrphans.push(proc);
+    if (looksLikeAgyArgv(command)) {
+      if (tracked.claudePids.has(pid)) continue;
+      if (await isAgyAgentProcess(pid, command, repoPaths)) claudeOrphans.push({ pid, command });
     }
   }
 
@@ -659,6 +587,8 @@ export const cleanupSleepCtx = new InjectionContext<(ms: number) => Promise<void
 /** Grace period (ms) between SIGTERM and SIGKILL during cleanup. */
 const CLEANUP_GRACE_MS = 200;
 
+type OrphanVerifier = (observed: OrphanProcess, current: ProcessCommand) => boolean | Promise<boolean>;
+
 /**
  * SIGTERM, sleep `CLEANUP_GRACE_MS`, then SIGKILL if still alive. Mirrors the
  * shape of `killAgentProcess` in src/agent-lifecycle.ts but tighter (interactive
@@ -666,25 +596,15 @@ const CLEANUP_GRACE_MS = 200;
  * `{ killed: true }` when the process is gone, `{ killed: false, error }` on
  * any failure including "still alive after SIGKILL".
  *
- * `verifyCommand` is the original command line we observed for the orphan.
- * `verifyMatcher` decides whether the CURRENT process at `pid` still belongs
- * to the same itsybitsy category that flagged it (async because the claude
- * matcher re-runs the cwd check via `isClaudeAgentProcess`).
- *
- * Before SIGKILL we re-resolve `ps -o command= -p <pid>` and require either
- * an exact-match command line (no PID reuse) or a still-matching pattern
- * via `verifyMatcher`. Two safety rules:
- *   - If `ps` returns empty (transient permission/race failure), we REFUSE
- *     SIGKILL — verification couldn't happen, so we can't be sure the PID
- *     still belongs to us.
- *   - If the command line changed AND the matcher rejects the new value,
- *     somebody else owns this PID and we must NOT SIGKILL it.
+ * Before SIGKILL we reread the command and ask the category's verifier
+ * whether the PID still belongs to a process eligible for cleanup.
+ * An unavailable command or a failed verification prevents escalation.
  */
 async function killProcessGracefully(
-  pid: number,
-  verifyCommand: string,
-  verifyMatcher: (pid: number, cmd: string) => Promise<boolean>,
+  observed: OrphanProcess,
+  verifyMatcher: OrphanVerifier,
 ): Promise<{ killed: boolean; error?: string }> {
+  const { pid, command: verifyCommand } = observed;
   // Already dead?
   if (!isPidAliveCtx.fn(pid)) return { killed: true };
 
@@ -697,21 +617,19 @@ async function killProcessGracefully(
 
   // PID-reuse defense: confirm the PID still belongs to a matching itsybitsy
   // process before escalating.
-  const currentCommand = await readProcessCommand(pid);
-  if (!currentCommand) {
+  const current = await stateProcessCommandCtx.fn(pid);
+  const currentCommand = current?.command.trim();
+  if (!current || !currentCommand) {
     return {
       killed: false,
       error: "could not verify PID still matches — refused to SIGKILL",
     };
   }
-  if (currentCommand !== verifyCommand) {
-    const stillOurs = await verifyMatcher(pid, currentCommand);
-    if (!stillOurs) {
-      return {
-        killed: false,
-        error: `PID reuse detected — refused to SIGKILL (was: ${verifyCommand}, now: ${currentCommand})`,
-      };
-    }
+  if (!await verifyMatcher(observed, { ...current, command: currentCommand })) {
+    return {
+      killed: false,
+      error: `PID reuse detected — refused to SIGKILL (was: ${verifyCommand}, now: ${currentCommand})`,
+    };
   }
 
   if (!killPidCtx.fn(pid, "SIGKILL")) {
@@ -811,7 +729,7 @@ export async function cleanupOrphans(
     list: OrphanProcess[],
     kind: CleanupAction["kind"],
     trackedPids: Set<number>,
-    verifyMatcher: (pid: number, cmd: string) => Promise<boolean>,
+    verifyMatcher: OrphanVerifier,
   ): Promise<void> => {
     for (const proc of list) {
       if (trackedPids.has(proc.pid)) {
@@ -836,7 +754,7 @@ export async function cleanupOrphans(
         });
         continue;
       }
-      const result = await killProcessGracefully(proc.pid, proc.command, verifyMatcher);
+      const result = await killProcessGracefully(proc, verifyMatcher);
       actions.push({
         kind,
         target: String(proc.pid),
@@ -847,23 +765,18 @@ export async function cleanupOrphans(
     }
   };
 
-  // Per-kind verify matchers. These run only on a CHANGED command line — they
-  // decide whether the new owner of the PID is still an itsybitsy process of
-  // the same category (i.e. true → safe to SIGKILL, false → refuse).
-  //   - agent process (claude OR agy): re-run the matching cwd-anchored check so
-  //     the cwd anchor is re-verified. argv-only matching here would re-introduce
-  //     R1#1's false-positive hole during PID reuse. Both share the bucket, so a
-  //     changed command line is safe to SIGKILL if it is EITHER an itsybitsy
-  //     claude OR agy agent process.
-  //   - watchdog / ib watch: argv check is sufficient; no cwd anchor exists
-  //     for these (the original orphan classification didn't use one either).
-  const claudeVerify = async (pid: number, cmd: string): Promise<boolean> =>
-    (await isClaudeAgentProcess(pid, cmd, repoPaths)) ||
-    (await isAgyAgentProcess(pid, cmd, repoPaths));
-  const watchdogVerify = async (_pid: number, cmd: string): Promise<boolean> =>
-    isWatchdogProcess(cmd);
-  const ibWatchVerify = async (_pid: number, cmd: string): Promise<boolean> =>
-    isIbWatchProcess(cmd);
+  // An exact command match preserves the existing shortcut for Claude and
+  // agy. A changed line must still match the CLI and registered cwd.
+  const claudeVerify: OrphanVerifier = async (observed, { pid, command }) =>
+    observed.command === command ||
+    (await isClaudeAgentProcess(pid, command, repoPaths)) ||
+    (await isAgyAgentProcess(pid, command, repoPaths));
+  // When available, use argv even if the rendered line matches. Two
+  // invocations with different argument boundaries can render the same text.
+  const watchdogVerify: OrphanVerifier = (observed, { command, argv }) =>
+    (argv === undefined && observed.command === command) || isWatchdogProcess(command, argv);
+  const ibWatchVerify: OrphanVerifier = (observed, { command, argv }) =>
+    (argv === undefined && observed.command === command) || isIbWatchProcess(command, argv);
 
   // For ib watch processes there is no tracked PID set — pass an empty Set so
   // every process in the list gets a kill attempt (or skipped only if we

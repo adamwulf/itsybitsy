@@ -4,8 +4,14 @@
 
 import { basename } from "node:path";
 import type { Agent, AgentMeta, FlatEntry } from "./agents";
+import type { ProcessAncestryReaders } from "./peers/remote-start-caller";
 import type { AgentState } from "./parse-state";
 import type { SpawnResult, FetchLike } from "./types";
+
+/** A fixture never looks up its synthetic PIDs through the live kernel. */
+export function fixtureProcessAncestry(readTable: ProcessAncestryReaders["readTable"]): ProcessAncestryReaders {
+  return { readTable, readArgv0: row => row.argv0 ?? null };
+}
 
 /** A fixture repo's registry name: its folder's name, as `ib add` names it; `fallback` when there is no path. */
 function registryNameOf(repoPath: string, fallback: string): string {

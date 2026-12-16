@@ -101,8 +101,16 @@ describe("checkMoveSource", () => {
     const { deps: d } = deps({ agents: [worker], commands: movable("worker-1") });
     expect(await checkMoveSource(worker, d)).toEqual({
       problems: [], warnings: [],
-      agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE },
+      agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, history: [] },
     });
+  });
+
+  test("samples the merge base's first-parent history at distances 1, 2, 4, … for the receiving machine", async () => {
+    const worker = agent("worker-1");
+    const line = Array.from({ length: 6 }, (_, n) => n.toString(16).repeat(40));
+    const revList = `git -C ${worktreeOf("worker-1")} rev-list --first-parent --max-count=1025 ${BASE}`;
+    const { deps: d } = deps({ agents: [worker], commands: { ...movable("worker-1"), [revList]: { stdout: `${line.join("\n")}\n`, exitCode: 0 } } });
+    expect((await checkMoveSource(worker, d)).agent?.history).toEqual([line[1]!, line[2]!, line[4]!]);
   });
 
   test("uses master only when git lists no main", async () => {
@@ -112,7 +120,8 @@ describe("checkMoveSource", () => {
       [mergeBase("worker-1", "master")]: { stdout: BASE, exitCode: 0 },
     } });
     expect((await checkMoveSource(worker, d)).agent?.base).toBe(BASE);
-    expect(ran).toEqual([branches("worker-1"), mergeBase("worker-1", "master")]);
+    expect(ran).toEqual([branches("worker-1"), mergeBase("worker-1", "master"),
+      `git -C ${worktreeOf("worker-1")} rev-list --first-parent --max-count=1025 ${BASE}`]);
 
     // A main that shares no history with the agent is not replaced by master,
     // and branches git cannot list are not taken as no main.
@@ -148,7 +157,7 @@ describe("checkMoveSource", () => {
       "Could not find the agent's merge base with main",
     ]);
     expect(found.warnings).toEqual(["worker-1 would no longer be managed by boss"]);
-    expect(found.agent).toEqual({ id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null });
+    expect(found.agent).toEqual({ id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null, history: [] });
   });
 
   test("a session file that is there but cannot be opened is a problem that names no path", async () => {
@@ -201,7 +210,7 @@ describe("checkMoveSource", () => {
 });
 
 describe("checkMoveTarget", () => {
-  const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE };
+  const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE, history: [] };
   const catFile = `git -C ${REPO.path} cat-file -e ${BASE}^{commit}`;
   const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/agent`;
   const tmux = "tmux has-session -t =itsybitsy-rid-worker-1:";
@@ -240,7 +249,7 @@ describe("checkMoveTarget", () => {
         "Branch agent/worker-1 already exists in app",
         "A tmux session for worker-1 is already running",
         "The message queue laptop-a/app/worker-1 is already reserved here",
-        `Commit ${BASE.slice(0, 10)} (the agent's merge base) is not in app: pull app first`,
+        `app here has none of the agent's recent history (its merge base ${BASE.slice(0, 10)} and the commits sampled behind it): pull app first`,
       ],
       warnings: ["Nickname builder is used by builder-2; the moved agent would have none"],
     });
@@ -255,6 +264,22 @@ describe("checkMoveTarget", () => {
     expect((await checkMoveTarget(facts, sibling.deps)).problems).toEqual([]);
   });
 
+
+  test("a merge base missing here is carried by a move from the newest sampled commit here; none shared is a problem", async () => {
+    const older = "a".repeat(40);
+    const oldest = "b".repeat(40);
+    const has = (commit: string) => `git -C ${REPO.path} cat-file -e ${commit}^{commit}`;
+    const carried = deps({ commands: { [branch]: { exitCode: 0 }, [has(oldest)]: { exitCode: 0 } } });
+    expect(await checkMoveTarget({ ...facts, history: [older, oldest] }, carried.deps)).toEqual({
+      problems: [],
+      warnings: [`app here lacks the agent's merge base ${BASE.slice(0, 10)}: a move carries it, with the commits after ${oldest.slice(0, 10)}`],
+    });
+    // Newest first, and no further once one is found.
+    expect(carried.ran.filter(command => command.includes("cat-file"))).toEqual([catFile, has(older), has(oldest)]);
+    const unrelated = deps({ commands: { [branch]: { exitCode: 0 } } });
+    expect((await checkMoveTarget({ ...facts, history: [older, oldest] }, unrelated.deps)).problems)
+      .toEqual([`app here has none of the agent's recent history (its merge base ${BASE.slice(0, 10)} and the commits sampled behind it): pull app first`]);
+  });
 
   test("a leftover or unreadable agent directory, and unreadable agents or queue, are problems", async () => {
     const dir = `${REPO.path}/.itsybitsy/agents/worker-1`;
@@ -333,7 +358,7 @@ describe("acceptMoveCheck", () => {
 
   test("a target request runs the receiving half", async () => {
     const { deps: d } = deps();
-    const reply = await acceptMoveCheck({ role: "target", agent: { id: "w", nickname: null, agentType: null, repo: "web", base: null } }, d);
+    const reply = await acceptMoveCheck({ role: "target", agent: { id: "w", nickname: null, agentType: null, repo: "web", base: null, history: [] } }, d);
     expect(reply).toEqual({ problems: ["Repo web is not registered"], warnings: [] });
   });
 });
@@ -358,7 +383,7 @@ describe("this machine's dependencies", () => {
     try {
       const real = await localMoveCheckDeps();
       const d: MoveCheckDeps = { ...real, listRepos: async () => [{ path: repo, name: "app" } as RepoEntry], machineName: async () => "laptop-a" };
-      const found = await checkMoveTarget({ id: "worker-1", nickname: null, agentType: null, repo: "app", base: null }, d);
+      const found = await checkMoveTarget({ id: "worker-1", nickname: null, agentType: null, repo: "app", base: null, history: [] }, d);
       expect(found.problems).toEqual([]);
       expect(await Bun.file(join(repo, ".itsybitsy", "repo-id")).exists()).toBe(false);
     } finally { await rm(dir, { recursive: true, force: true }); }
@@ -493,7 +518,7 @@ describe("this machine's dependencies", () => {
 });
 
 describe("wire", () => {
-  const facts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE };
+  const facts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, history: [] };
   const source = { role: "source", repo: "APP", id: "worker-1" } as const;
   const target = { role: "target", agent: facts } as const;
 
@@ -510,6 +535,10 @@ describe("wire", () => {
       [{ role: "target", agent: { ...facts, nickname: "a\nb" } }, "Invalid agent description"],
       [{ role: "target", agent: { ...facts, agentType: "../worker" } }, "Invalid agent description"],
       [{ role: "target", agent: { ...facts, nickname: undefined } }, "Invalid agent description"],
+      [{ role: "target", agent: { ...facts, history: ["HEAD"] } }, "Invalid agent description"],
+      [{ role: "target", agent: { ...facts, history: Array(12).fill(BASE) } }, "Invalid agent description"],
+      [{ role: "target", agent: { ...facts, base: null, history: [BASE] } }, "Invalid agent description"],
+      [{ role: "target", agent: { ...facts, history: undefined } }, "Invalid agent description"],
       [{ role: "constructor" }, "Unknown move-check role"],
     ] as const) {
       expect(() => parseMoveCheckRequest(raw as Record<string, unknown>)).toThrow(error);

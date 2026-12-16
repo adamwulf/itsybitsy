@@ -125,12 +125,12 @@ describe("runMove", () => {
     });
     expect(handoffs).toEqual([{
       peer: LAPTOP_B.id, machine: "laptop-b",
-      request: { role: "target", agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE } },
+      request: { role: "target", agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, history: [] } },
     }]);
   });
 
   test("a paired machine's agent moving here: that machine checks the agent, this one checks it can take it", async () => {
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [] };
     const { deps, handoffs } = fixture({
       replies: { "laptop-b": ok({ problems: [], warnings: ["worker-9 would no longer be managed by boss"], agent: facts }) },
       localTarget: { free: false },
@@ -141,7 +141,7 @@ describe("runMove", () => {
       ok: false, exitCode: 1, stdout: "",
       stderr: [
         "worker-9 cannot move from laptop-b to laptop-a:",
-        `  laptop-a: Commit ${BASE.slice(0, 10)} (the agent's merge base) is not in app: pull app first`,
+        `  laptop-a: app here has none of the agent's recent history (its merge base ${BASE.slice(0, 10)} and the commits sampled behind it): pull app first`,
         "Warning: laptop-b: worker-9 would no longer be managed by boss",
       ].join("\n"),
     });
@@ -187,7 +187,7 @@ describe("runMove", () => {
 
   test("Ctrl-C while this machine checks its half reports a cancelled check", async () => {
     const controller = new AbortController();
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [] };
     const inbound = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) }, onRun: () => controller.abort() });
     expect(await runMove(["laptop-b/worker-9", "laptop-a", "--check"], inbound.deps, controller.signal))
       .toEqual({ ok: false, exitCode: 130, stdout: "", stderr: "Move check cancelled" });
@@ -238,7 +238,7 @@ describe("runMove", () => {
   });
 
   test("this machine's half ends at its own deadline when a command hangs, as its problem", async () => {
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [] };
     const { deps } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) } });
     const base = await deps.checkDeps();
     deps.checkDeps = async () => ({
@@ -253,7 +253,7 @@ describe("runMove", () => {
   });
 
   test("a reply about another agent, or with no facts and no problem, is malformed", async () => {
-    const facts = { id: "worker-2", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const facts = { id: "worker-2", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [] };
     for (const reply of [{ problems: [], warnings: [], agent: facts }, { problems: [], warnings: [], agent: null }]) {
       const { deps } = fixture({ replies: { "laptop-b": ok(reply) } });
       expect((await runMove(["laptop-b/worker-9", "laptop-a", "--check"], deps)).stderr).toBe(

@@ -7,6 +7,7 @@ import { isStoredRepoName, repoDisplayName, type RepoEntry } from "../registry";
 import { sameRepoPath } from "../repo-identity";
 import * as runtimeNames from "../runtime-names";
 import { isValidAgentId, isValidModel, tmuxSessionTarget } from "../validation";
+import { MAX_SAMPLED_COMMITS, newestSharedCommit, OBJECT_ID, sampleBaseHistory } from "./move-commits";
 import { singleLine } from "./single-line";
 
 /**
@@ -34,7 +35,6 @@ export const MOVE_CHECK_NOT_RUNNING = "Moving agents needs ib watch running on t
 export const MOVE_CHECK_INTERRUPTED = "ib watch stopped during the move check";
 /** Ids, nicknames and type names are file and directory names here: at most 255 characters. */
 const MAX_ID_CHARS = 255;
-const OBJECT_ID = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /**
  * The environment of the check's git: it asks what is here and changes
@@ -57,8 +57,15 @@ export interface MoveAgentFacts {
   agentType: string | null;
   /** The repo's registry name: the receiving machine must have it registered too. */
   repo: string;
-  /** The agent's merge base with main, which the receiving machine needs; null when it could not be found. */
+  /** The agent's merge base with main; null when it could not be found. */
   base: string | null;
+  /**
+   * Commits on the merge base's first-parent line at growing distances behind
+   * it (`sampleBaseHistory`), newest first; empty without a base. The
+   * receiving machine finds the newest of the base and these that it has: a
+   * move carries every commit after it.
+   */
+  history: string[];
 }
 
 /** Why the move cannot happen (`problems`), and what would change if it did (`warnings`). */
@@ -199,6 +206,8 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   signal?.throwIfAborted();
   const base = meta.worktree === false ? null : await mergeBase(worktree, deps, signal);
   signal?.throwIfAborted();
+  const history = base === null ? [] : await sampleBaseHistory(deps.run, worktree, base, signal);
+  signal?.throwIfAborted();
   if (base === null && meta.worktree !== false) problems.push("Could not find the agent's merge base with main");
   if (meta.manager) warnings.push(`${agent.id} would no longer be managed by ${meta.manager}`);
   return {
@@ -209,6 +218,7 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
       agentType,
       repo: agent.repoRegistryName,
       base,
+      history,
     },
   };
 }
@@ -299,9 +309,15 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
     problems.push(`Could not find the message queue ${facts.id} would get here`);
   }
   signal?.throwIfAborted();
+  // A move carries the commits this repo lacks (a git bundle over the link),
+  // starting from the newest of the merge base and its sampled history here.
   if (facts.base !== null) {
-    const found = await deps.run(["git", "-C", repo.path, "cat-file", "-e", `${facts.base}^{commit}`], signal);
-    if (found.exitCode !== 0) problems.push(`Commit ${facts.base.slice(0, 10)} (the agent's merge base) is not in ${repo.name}: pull ${repo.name} first`);
+    const shared = await newestSharedCommit(deps.run, repo.path, facts.base, facts.history, signal);
+    if (shared === null) {
+      problems.push(`${repo.name} here has none of the agent's recent history (its merge base ${facts.base.slice(0, 10)} and the commits sampled behind it): pull ${repo.name} first`);
+    } else if (shared !== facts.base) {
+      warnings.push(`${repo.name} here lacks the agent's merge base ${facts.base.slice(0, 10)}: a move carries it, with the commits after ${shared.slice(0, 10)}`);
+    }
   }
   signal?.throwIfAborted();
   if (facts.nickname !== null) {
@@ -347,12 +363,14 @@ const isRepoName = (value: unknown): value is string => isStoredRepoName(value) 
 
 function parseFacts(raw: unknown): MoveAgentFacts | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const { id, nickname, agentType, repo, base } = raw as Record<string, unknown>;
+  const { id, nickname, agentType, repo, base, history } = raw as Record<string, unknown>;
   if (!isAgentId(id) || !isRepoName(repo)) return null;
   if (nickname !== null && !isLineText(nickname, MAX_ID_CHARS)) return null;
   if (agentType !== null && (!isLineText(agentType, MAX_ID_CHARS) || agentType.includes("/"))) return null;
   if (base !== null && (typeof base !== "string" || !OBJECT_ID.test(base))) return null;
-  return { id, nickname, agentType, repo, base };
+  if (!Array.isArray(history) || history.length > MAX_SAMPLED_COMMITS || (base === null && history.length) ||
+      !history.every(commit => typeof commit === "string" && OBJECT_ID.test(commit))) return null;
+  return { id, nickname, agentType, repo, base, history: [...history] };
 }
 
 /** A `move-check` request, from the trusted link or the peer outbox. Every field is checked before anything is read. */

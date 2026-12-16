@@ -9,7 +9,7 @@ import { createFakeClock, createMemoryLink } from "./test-pair-transport";
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
 const BASE = "0123456789abcdef0123456789abcdef01234567";
-const FACTS = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE };
+const FACTS = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, history: [] };
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
 
 beforeEach(() => {

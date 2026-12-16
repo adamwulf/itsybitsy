@@ -487,8 +487,8 @@ Orphan-process detection recognizes each agent CLI by its argv shape AND a cwd i
 
 - **tmux sessions** — sessions matching `ib-coordinator` (exact) or `itsybitsy-<repoId>-<agentId>` that aren't in any registered repo's tracked set.
 - **claude processes** — running `claude --resume <id>` / `claude --session-id <uuid>` whose **cwd is inside an itsybitsy worktree** and whose PID isn't recorded in any tracked agent's `meta.json` `claude_pid`. cwd anchor is critical — a user running `claude --resume <id>` in their own terminal must NEVER be flagged. cwd lookup uses `lsof -d cwd` on macOS and `/proc/<pid>/cwd` on Linux.
-- **watchdog processes** — running `ib watchdog <agent-id>` whose PID isn't in any agent's `watchdog_pid`.
-- **ib watch processes** — every running `ib watch` (informational; no tracked set).
+- **watchdog processes** — a command line beginning with the `ib` executable and `watchdog` subcommand, whose PID isn't in any agent's `watchdog_pid`.
+- **ib watch processes** — a command line beginning with the `ib` executable and `watch` subcommand. Every match is eligible for cleanup because dashboards have no tracked set.
 
 The tracked set is built from ALL agents in ALL registered repos plus the system coordinator's session.
 

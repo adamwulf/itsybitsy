@@ -227,24 +227,19 @@ export const readProcessCwdCtx = new InjectionContext(async (pid: number) =>
 
 /**
  * Decide whether a command line is an `ib watchdog <agent-id>` invocation.
- * Agent spawn auto-spawns `Bun.spawn(["ib", "watchdog", agentId], ...)` so the
- * argv preserves these positional tokens. We anchor on the `ib` token (so an
- * unrelated binary in someone's PATH whose name contains "watchdog" is not
- * matched) and require `watchdog` as the next arg.
+ * Match the executable and subcommand at the start of the command line.
+ * Prompts and other arguments can mention `ib watchdog`.
  */
 export function isWatchdogProcess(command: string): boolean {
-  if (!command) return false;
-  return /(?:^|\/|\s)ib\s+watchdog(?:\s|$)/.test(command);
+  return /^(?:\S*\/)?ib\s+watchdog(?:\s|$)/.test(command);
 }
 
 /**
- * Decide whether a command line is an `ib watch` TUI invocation. We do
- * NOT have a "tracked" set for ib watch — every such process is reported as
- * informational so the user can see how many dashboards are open.
+ * Match an `ib watch` invocation at the start of its command line. Cleanup
+ * attempts to stop every matching dashboard because there is no tracked set.
  */
 export function isIbWatchProcess(command: string): boolean {
-  if (!command) return false;
-  return /(?:^|\/|\s)ib\s+watch(?:\s|$)/.test(command);
+  return /^(?:\S*\/)?ib\s+watch(?:\s|$)/.test(command);
 }
 
 /**

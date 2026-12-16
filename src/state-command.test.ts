@@ -631,29 +631,32 @@ describe("gatherOrphans", () => {
     readProcessCwdCtx.reset();
   });
 
-  test.skipIf(process.platform !== "darwin")("a multiline agent prompt cannot supply an ib watch or watchdog command", async () => {
+  test.skipIf(process.platform !== "darwin").each([
+    ["unindented dashboard", "ib watch --help"],
+    ["indented dashboard", "  ib watch --help"],
+    ["unindented watchdog", "ib watchdog agent-x"],
+    ["indented watchdog", "  /usr/local/bin/ib watchdog agent-x"],
+  ])("a multiline agent prompt cannot supply an %s command", async (_case, mention) => {
     const pid = 4242;
     const command = formatDarwinProcessCommand([
       "/opt/homebrew/bin/claude", "--resume", "fixture",
-      "Review this output:\nib watch\nib watchdog agent-fixture\t\r\x01\x7f\u0085\n",
+      `Review this output:\n${mention}`,
     ]);
-    expect(command).toContain("output:\\012ib watch\\012ib watchdog agent-fixture\\011^M^A");
-    expect(command).toEndWith("\\012");
-    expect(command).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
-    expect(isIbWatchProcess(command)).toBe(false);
-    expect(isWatchdogProcess(command)).toBe(false);
 
     const tracked = { ...EMPTY_TRACKED, claudePids: new Set([pid]) };
     stateProcessListCtx.set(async () => [{ pid, command }]);
     const signalled: number[] = [];
+    cleanupSleepCtx.set(async () => {});
     isPidAliveCtx.set(() => true);
     killPidCtx.set(pid => { signalled.push(pid); return true; });
     const report = await gatherOrphans(tracked, new Set(), FAKE_REPOS);
+    expect((await cleanupOrphans(report, tracked)).actions).toEqual([]);
+    expect(signalled).toEqual([]);
     expect(report.claude_processes).toEqual([]);
     expect(report.watchdog_processes).toEqual([]);
     expect(report.ib_watch_processes).toEqual([]);
-    expect((await cleanupOrphans(report, tracked)).actions).toEqual([]);
-    expect(signalled).toEqual([]);
+    expect(isIbWatchProcess(command)).toBe(false);
+    expect(isWatchdogProcess(command)).toBe(false);
   });
 
   test("clean state — no orphans of any kind", async () => {
@@ -1150,6 +1153,25 @@ describe("cleanupOrphans", () => {
     for (const action of cleanup.actions) {
       expect(action.error).toContain("raced");
     }
+  });
+
+  test.each(["watch", "watchdog"])("PID reuse into a command mentioning ib %s refuses SIGKILL", async subcommand => {
+    const pid = 4242;
+    const before = { pid, command: `ib ${subcommand}${subcommand === "watchdog" ? " agent-x" : ""}` };
+    const report: OrphanReport = {
+      tmux_sessions: [],
+      claude_processes: [],
+      watchdog_processes: subcommand === "watchdog" ? [before] : [],
+      ib_watch_processes: subcommand === "watch" ? [before] : [],
+    };
+    isPidAliveCtx.set(() => true);
+    cleanupSleepCtx.set(async () => {});
+    const signals: (NodeJS.Signals | number)[] = [];
+    killPidCtx.set((_pid, signal) => { signals.push(signal); return true; });
+    stateProcessCommandCtx.set(async () => `claude --resume live Read this: ${before.command}`);
+    const result = await cleanupOrphans(report, EMPTY_TRACKED);
+    expect(signals).toEqual(["SIGTERM"]);
+    expect(result.actions[0]?.error).toContain("PID reuse");
   });
 
   test("PID-REUSE GUARD: refuses SIGKILL if cmd no longer matches", async () => {

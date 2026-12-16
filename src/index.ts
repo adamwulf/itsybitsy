@@ -2079,7 +2079,7 @@ export async function main() {
       // agent caller is refused. An unverifiable caller is denied (fail-closed).
       const { resolveCallerAgentContext } = await import("./ib-commands");
       try {
-        const nukeCaller = await resolveCallerAgentContext(process.cwd(), { includeWorktreePids: true });
+        const nukeCaller = await resolveCallerAgentContext(process.cwd());
         const { localCliCaller } = await import("./peers/send-caller");
         const callerId = nukeCaller
           ? (typeof nukeCaller.meta.id === "string" ? nukeCaller.meta.id : "this agent")

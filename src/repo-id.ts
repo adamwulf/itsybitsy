@@ -5,7 +5,8 @@ export function isRepoId(id: string): boolean {
   return /^[0-9a-f]{8}$/.test(id);
 }
 
-async function storedRepoId(repoPath: string): Promise<string | null> {
+/** The repo's id, or null when none was assigned yet. Never assigns one; an unreadable or invalid id throws. */
+export async function storedRepoId(repoPath: string): Promise<string | null> {
   const file = runtimeNames.repoIdFile(repoPath);
   let id: string;
   try {

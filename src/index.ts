@@ -563,6 +563,20 @@ const COMMAND_HELP: Record<string, string> = {
     "  Retire an agent: stop it and archive its directory. Removes the tmux\n" +
     "  session and git worktree.\n" +
     "  --force         Skip confirmation prompts",
+  move:
+    "Usage: ib move <agent> <machine> --check\n" +
+    "  Check whether an agent can move between this machine and a paired one,\n" +
+    "  in either direction: <agent> is an agent here, or <machine>/<agent> or\n" +
+    "  <machine>/<repo>/<agent> on a paired machine, and <machine> is where it\n" +
+    "  would go. One end must be this machine. The machine that has the agent\n" +
+    "  checks the agent (a Claude agent with its own worktree and session, no\n" +
+    "  active sub-agents, a merge base with main); the other checks it can take\n" +
+    "  it (the same registered repo, the agent type, the id free, the merge\n" +
+    "  base). Prints every problem found. Needs ib watch running here.\n" +
+    "  Only the check exists so far: nothing is moved.\n" +
+    "  --check         Required: check, and change nothing\n" +
+    "  --              Every word after it is an operand (a machine name that\n" +
+    "                  starts with -)",
   rehire:
     "Usage: ib rehire <agent-id>\n" +
     "  Reconstruct a retired or merged agent and resume its original session.\n" +
@@ -1037,6 +1051,7 @@ function printUsage(): void {
   console.log("  peer id             Print this install's peer id");
   console.log("  peer list           List paired peers");
   console.log("  peer remove <name|id>  Remove a paired peer");
+  console.log("  move <agent> <machine> --check  Check whether an agent can move to or from a paired machine");
   console.log("  export-logs [<machine>]  Copy ib watch logs and coordinator status from this machine and its peers (--out <dir>)");
   console.log("  usage scan [--peers] Import local usage history; with --peers, also scan and fetch connected peers");
   console.log("  usage sync           Pull paired installs' latest usage snapshots without rescanning them");
@@ -1152,9 +1167,12 @@ export async function main() {
   // --help` resolves to the "team" entry.
   // `ib notes set <repo> <text...>` takes free text, so only the verb and repo
   // positions ask for help; a -h or --help after the repo is part of the notes.
+  // `ib move` takes operands after `--` (a machine named -h is an operand there).
   const wantsHelp = command === "notes"
     ? args.slice(1, 3).some((a) => a === "--help" || a === "-h")
-    : hasHelpFlag(args);
+    : command === "move" && args.includes("--")
+      ? hasHelpFlag(args.slice(0, args.indexOf("--")))
+      : hasHelpFlag(args);
   // The send parser checks --attach operands before returning its help text.
   if (command && command !== "send" && wantsHelp) {
     // Try the deepest match first: "<command> <sub>" if a sub is present.
@@ -3181,6 +3199,17 @@ export async function main() {
       const { runPeerCommand } = await import("./peers/peer-command");
       const code = await runPeerCommand(args.slice(1));
       if (code !== 0) process.exit(code);
+      break;
+    }
+    case "move": {
+      // A check only (SPEC §20.4 "Moving agents"); never loads the iroh addon.
+      const { localMoveCliDeps, runMove } = await import("./peers/cli-move");
+      const controller = new AbortController();
+      const interrupt = () => controller.abort();
+      process.on("SIGINT", interrupt);
+      try {
+        await printAndExit(await runMove(args.slice(1), await localMoveCliDeps(), controller.signal));
+      } finally { process.off("SIGINT", interrupt); }
       break;
     }
     case "export-logs": {

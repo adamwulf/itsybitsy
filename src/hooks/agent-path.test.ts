@@ -2401,6 +2401,26 @@ describe("checkIbCommandAccess", () => {
     expect(await checkIbCommandAccess("ib send agent-target1 peer", "agent-manager1", agentsDir)).toBeNull();
   });
 
+  test("denies ib move to a manager, its own sub-agent included, and to a repo coordinator — user-only", async () => {
+    await writeAgentMeta("agent-target1", { id: "agent-target1", manager: "agent-manager1" });
+    await writeAgentMeta("itsybitsy", { id: "itsybitsy", agentType: "repo-coordinator" });
+    for (const [command, caller] of [
+      ["ib move agent-target1 laptop-b --check", "agent-manager1"],
+      ["ib move laptop-b/agent-target1 laptop-a --check", "agent-manager1"],
+      ["ib list;ib move agent-target1 laptop-b", "agent-manager1"],
+      ["ib move agent-target1 laptop-b --check", "itsybitsy"],
+    ]) {
+      const result = await checkIbCommandAccess(command!, caller!, agentsDir);
+      expect(result?.decision).toBe("deny");
+      expect(result!.reason).toContain("'ib move' is a user-only command");
+    }
+  });
+
+  test("a message that only mentions ib move is not a move", async () => {
+    await writeAgentMeta("agent-target1", { id: "agent-target1", manager: "agent-manager1" });
+    expect(await checkIbCommandAccess('ib send agent-target1 "ask the user to run ib move x laptop-b --check"', "agent-manager1", agentsDir)).toBeNull();
+  });
+
   test("merge-check is unrestricted — returns null even for non-manager", async () => {
     await writeAgentMeta("agent-target1", { id: "agent-target1", manager: "agent-manager1" });
     const result = await checkIbCommandAccess("ib merge-check agent-target1", "agent-other111", agentsDir);
@@ -2575,6 +2595,12 @@ describe("checkIbCommandAccess", () => {
     for (const command of EXPORT_LOGS_COMMANDS) {
       expect(await checkIbCommandAccess(command, "@system", agentsDir)).toBeNull();
     }
+  });
+
+  test("@system is denied ib move — user-only", async () => {
+    const result = await checkIbCommandAccess("ib move laptop-b/agent-target1 laptop-a --check", "@system", agentsDir);
+    expect(result?.decision).toBe("deny");
+    expect(result!.reason).toContain("'ib move' is a user-only command");
   });
 
   test("@system is also denied ib peer — user-only, not even @system may run it", async () => {

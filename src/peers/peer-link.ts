@@ -6,6 +6,10 @@ import {
 import { parsePermissionRequest, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
 import { parseEscRequest, type RemoteEscRequest } from "./remote-esc";
 import {
+  encodeMoveCheckReply, MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_OP, MOVE_CHECK_TIMEOUT_MS, parseMoveCheckReply, parseMoveCheckRequest,
+  type MoveCheckReply, type MoveCheckRequest,
+} from "./move-check";
+import {
   isRemoteManagerId, MAX_REASSIGN_CANDIDATES, parseReassignCandidatesRequest, REMOTE_MANAGER_ID_MAX_CHARS, type ReassignCandidatesRequest,
 } from "./remote-reassign";
 import {
@@ -37,7 +41,7 @@ import { singleLine } from "./single-line";
  * A stream whose first byte is 1 is a long-lived remote terminal, served by
  * terminal-host.ts (SPEC §20.4 "Remote terminal").
  *
- * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads and the agent probe (agent-reads.ts), new-agent, lifecycle, reassign-candidates, acknowledge, permissions, agent-esc, the snapshot ops (remote-snapshot.ts) and send.
+ * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads and the agent probe (agent-reads.ts), new-agent, lifecycle, move-check (move-check.ts), reassign-candidates, acknowledge, permissions, agent-esc, the snapshot ops (remote-snapshot.ts) and send.
  * A `watch-log` reply (`ib export-logs`, "Watch log copies") is framed like `agent-diff`.
  *
  * A request over its op-specific cap, or one that is not UTF-8, not JSON, not an object
@@ -1350,6 +1354,48 @@ export async function requestLifecycle(conn: PairConnection, request: LifecycleW
   }), machine, lifecycleTimeout(request.action), { ...transfer, setTimer });
 }
 
+/**
+ * One half of a move check, answered by `machine` (SPEC §20.4 "Moving
+ * agents"): `source` when it has the agent, `target` when it would receive
+ * it. A read: a timeout or a lost reply is a failure, not an unknown outcome.
+ * A machine whose ib has no move checks answers `unknown op`, which is
+ * reported as such.
+ */
+export async function requestMoveCheck<R extends MoveCheckRequest>(conn: PairConnection, request: R, machine: string, setTimer: Timer,
+  transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient">): Promise<MoveCheckReply<R["role"]>> {
+  const bytes = encodeJson({ ...request, op: MOVE_CHECK_OP });
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) throw new Error("Move check request exceeds the request limit");
+  // The deadline ends the wait the way Ctrl-C does, through the signal, so
+  // neither one closes the connection: the stream is left to settle on its
+  // own (the receiver answers within its own deadline), and every other
+  // stream on the connection keeps going.
+  const timedOut = new Error(`Move check on ${machine} timed out`);
+  const deadline = new AbortController();
+  const stop = setTimer(MOVE_CHECK_TIMEOUT_MS, () => deadline.abort(timedOut));
+  // A requester that is gone (the CLI exited after Ctrl-C) ends the wait the
+  // same way, so its teardown stays on this stream too.
+  const gone = new AbortController();
+  const verifyClient = transfer?.verifyClient && (() => {
+    try { transfer.verifyClient!(); } catch (err) { gone.abort(err); throw err; }
+  });
+  try {
+    return await clientExchange(conn, bytes, payload => decodeReply(payload, {
+      success: reply => (reply.op === MOVE_CHECK_OP && parseMoveCheckReply(reply, request)) || NOT_SUCCESS,
+      refusal: reason => reason === `unknown op "${MOVE_CHECK_OP}"`
+        ? `${machine} runs an ib without move checks; update ib there`
+        : cleanRemoteText(reason),
+      malformed: "Malformed move-check reply",
+    }), {
+      verifyClient, setTimer,
+      signal: AbortSignal.any([...transfer?.signal ? [transfer.signal] : [], deadline.signal, gone.signal]),
+      onAbortedStream: stopped => { void stopped.catch(() => {}); },
+    });
+  } catch (err) {
+    if (deadline.signal.aborted && !transfer?.signal?.aborted && !gone.signal.aborted) throw timedOut;
+    throw err;
+  } finally { stop(); }
+}
+
 /** Deliver one push result on the trusted link. The recipient matches it to its own request. */
 export function requestMergePush(conn: PairConnection, result: MergePushNotification, setTimer: Timer, signal?: AbortSignal): Promise<void> {
   let bytes = encodeJson({ op: "merge-push", ...result });
@@ -1893,6 +1939,12 @@ export interface PeerResponderDeps {
   /** Epoch ms, for the disconnect line's uptime and slow-answer lines. Defaults to Date.now. */
   now?(): number;
   lifecycle?(request: LifecycleWireRequest, readPeerName: () => Promise<string | null>): Promise<AcceptedLifecycleOutcome>;
+  /**
+   * One half of a move check (`acceptMoveCheck`, move-check.ts): a read. It
+   * stops its work, its git and tmux included, once `signal` aborts. Without
+   * it the request is refused.
+   */
+  moveCheck?(request: MoveCheckRequest, signal: AbortSignal): Promise<MoveCheckReply>;
   notifyMergePush?(peerId: string, result: MergePushNotification, signal: AbortSignal): Promise<void>;
   receiveMergePush?(peerId: string, result: MergePushNotification): void;
   /** The request's `repo` and `id` as received: the handler validates them. */
@@ -2396,6 +2448,36 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     errorReply: (reason, err) => err instanceof AmbiguousRemoteRehire
       ? encodeJson({ op: "error", reason, candidates: err.candidates }) : encodeErrorReply(reason),
     failureLine: (reason, { from }) => `peer link: lifecycle request from ${from} failed: ${singleLine(reason)}`,
+  },
+  // `ib move --check` (SPEC §20.4 "Moving agents"): this machine's half of
+  // the check. It reads agents, the registry and git and changes nothing; the
+  // pairing is checked again after it, before the reply. It stops at its own
+  // deadline, under the dialer's, or when the connection closes. The key is
+  // a literal: move-check.ts and this module import each other, and an
+  // imported constant is not yet initialized while this table is built.
+  "move-check": {
+    answer: async (request, { deps, signal }) => {
+      if (!deps.moveCheck) throw new Error("Move checks are unavailable");
+      const parsed = parseMoveCheckRequest(request);
+      const deadline = new AbortController();
+      const stop = deps.setTimer(MOVE_CHECK_HOST_DEADLINE_MS,
+        () => deadline.abort(new Error(`Move check took longer than ${MOVE_CHECK_HOST_DEADLINE_MS / 1000} s`)));
+      const stopping = AbortSignal.any([signal, deadline.signal]);
+      try {
+        stopping.throwIfAborted();
+        // The half stops its own git and tmux; a stalled file read cannot hold
+        // the answer past the deadline either.
+        const stopped = new Promise<never>((_, reject) => stopping.addEventListener("abort", () => reject(stopping.reason), { once: true }));
+        const checking = deps.moveCheck(parsed, stopping);
+        stopped.catch(() => {});
+        checking.catch(() => {});
+        const reply = await Promise.race([checking, stopped]);
+        return encodeJson({ op: MOVE_CHECK_OP, ...encodeMoveCheckReply(reply) });
+      } finally { stop(); }
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: move-check from ${from} failed: ${reason}`,
+    recheckPairing: true,
   },
   "merge-push": {
     answer: (request, { conn, deps }) => {

@@ -298,7 +298,7 @@ export function remotePublishAgentTypesDenial(reason: string): string {
     .replace("start an agent on another machine", "publish agent types and SSH files to paired machines");
 }
 
-export function remoteLifecycleDenial(reason: string, action: RemoteLifecycleAction | "acknowledge"): string {
+export function remoteLifecycleDenial(reason: string, action: RemoteLifecycleAction | "acknowledge" | "move"): string {
   if (reason === TMUX_START_DENIAL) return `Remote ${action} is disabled inside tmux. Use a terminal outside tmux.`;
   return reason.replace("Remote starts are", `Remote ${action} is`)
     .replace("Remote starts require", `Remote ${action} requires`)

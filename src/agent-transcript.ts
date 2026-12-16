@@ -177,33 +177,77 @@ async function verifyAgyWorkspace(store: string, id: string, checkout: string): 
   }
 }
 
-/** Open through pinned directories so an archive request cannot follow a link
- * from the harness store to an unrelated file. Publish only a complete copy. */
-async function copyTranscript(source: string, archiveFolder: string,
-  verify: (file: FileHandle, size: number) => Promise<void>,
-): Promise<boolean> {
+/**
+ * Open a harness transcript through pinned directories, so an archive request
+ * cannot follow a link from the harness store to an unrelated file, and run
+ * `use` on it. False when it is not there; any other failure throws.
+ */
+async function withTranscriptSource(source: string, use: (file: FileHandle, size: number) => Promise<void>): Promise<boolean> {
   let sourceOpened = false;
   try {
     await withPinnedDirectory(dirname(source), false, sourceDir =>
       withPinnedRegularFile(join(sourceDir, basename(source)), async (file, info) => {
         sourceOpened = true;
-        await verify(file, Number(info.size));
-        await withPinnedDirectory(archiveFolder, false, async archiveDir => {
-          const name = source.endsWith(".zst") ? "transcript.jsonl.zst" : "transcript.jsonl";
-          const temp = join(archiveDir, `.transcript-${randomUUID()}`);
-          try {
-            await pipeline(file.createReadStream({ start: 0, autoClose: false }), createWriteStream(temp, { flags: "wx", mode: 0o600 }));
-            await rename(temp, join(archiveDir, name));
-          } finally {
-            await rm(temp, { force: true });
-          }
-        });
+        await use(file, Number(info.size));
       }));
     return true;
   } catch (error) {
     if (!sourceOpened && isMissing(error)) return false;
     throw error;
   }
+}
+
+/** Copy a transcript opened by {@link withTranscriptSource}. Publish only a complete copy. */
+function copyTranscript(source: string, archiveFolder: string,
+  verify: (file: FileHandle, size: number) => Promise<void>,
+): Promise<boolean> {
+  return withTranscriptSource(source, async (file, size) => {
+    await verify(file, size);
+    await withPinnedDirectory(archiveFolder, false, async archiveDir => {
+      const name = source.endsWith(".zst") ? "transcript.jsonl.zst" : "transcript.jsonl";
+      const temp = join(archiveDir, `.transcript-${randomUUID()}`);
+      try {
+        await pipeline(file.createReadStream({ start: 0, autoClose: false }), createWriteStream(temp, { flags: "wx", mode: 0o600 }));
+        await rename(temp, join(archiveDir, name));
+      } finally {
+        await rm(temp, { force: true });
+      }
+    });
+  });
+}
+
+/**
+ * Where Claude keeps session `id` of the agent checkout, in the order the
+ * archive tries them: the hook-reported path when it is one of them, then the
+ * project folders of the canonical and the given checkout path.
+ */
+function claudeTranscriptPaths(id: string, reportedPath: string | undefined, checkout: string,
+  canonicalCheckout = canonicalizeSandboxPath(checkout)): string[] {
+  const home = resolve(process.env.CLAUDE_CONFIG_DIR || join(userHome(), ".claude"));
+  const paths = [...new Set([canonicalCheckout, checkout])]
+    .map(path => join(home, "projects", encodeClaudeProjectPath(path), `${id}.jsonl`));
+  return reportedPath && paths.includes(reportedPath)
+    ? [reportedPath, ...paths.filter(path => path !== reportedPath)]
+    : paths;
+}
+
+/**
+ * The transcript of the Claude session a rehire would resume (`session_id`),
+ * where the archive looks for it and opened as the archive opens it: the
+ * first of {@link claudeTranscriptPaths} that is there, or undefined when the
+ * agent is not a Claude agent, has no session id, or none is there. Any other
+ * failure to open one throws, as it would fail the archive's copy. A move
+ * check (src/peers/move-check.ts) uses it to see that the session can travel.
+ * After `/clear` the hook-reported session can be a newer one than the one
+ * rehire resumes; the reported path then names another file and is not used.
+ */
+export async function findClaudeTranscript(meta: AgentMeta, checkout: string): Promise<string | undefined> {
+  if (metadataCli(meta.model) !== "claude" || !isSessionId(meta.session_id)) return undefined;
+  const reported = meta.transcript?.sessionId === meta.session_id ? meta.transcript.path : undefined;
+  for (const path of claudeTranscriptPaths(meta.session_id, reported, checkout)) {
+    if (await withTranscriptSource(path, async () => {})) return path;
+  }
+  return undefined;
 }
 
 export async function archiveAgentTranscript(
@@ -223,12 +267,8 @@ export async function archiveAgentTranscript(
     });
   const canonicalCheckout = canonicalizeSandboxPath(checkout);
   if (cli === "claude") {
-    const home = resolve(process.env.CLAUDE_CONFIG_DIR || join(userHome(), ".claude"));
-    const paths = [...new Set([canonicalCheckout, checkout])]
-      .map(path => join(home, "projects", encodeClaudeProjectPath(path), `${id}.jsonl`));
-    if (reported?.path && paths.includes(reported.path) && await copy(reported.path)) return;
-    for (const path of paths) {
-      if (path !== reported?.path && await copy(path)) return;
+    for (const path of claudeTranscriptPaths(id, reported?.path, checkout, canonicalCheckout)) {
+      if (await copy(path)) return;
     }
   } else if (cli === "agy") {
     const store = join(userHome(), ".gemini", "antigravity-cli");

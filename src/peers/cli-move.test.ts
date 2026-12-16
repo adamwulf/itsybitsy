@@ -1,0 +1,311 @@
+import { describe, expect, test } from "bun:test";
+import type { Agent } from "../agents";
+import type { IbCommandResult } from "../ib-commands";
+import type { RepoEntry } from "../registry";
+import { isInertCliCommand } from "../test-cli-runner";
+import { makeAgent } from "../test-utils";
+import { MOVE_USAGE, parseMoveArgs, runMove, type MoveCliDeps } from "./cli-move";
+import type { MoveCheckDeps, MoveCheckRequest } from "./move-check";
+import type { Peer } from "./store";
+
+const BASE = "0123456789abcdef0123456789abcdef01234567";
+const LAPTOP_B: Peer = { id: "b2".repeat(32), name: "Laptop B", pairedAt: "2026-12-01T00:00:00Z" };
+const STUDIO: Peer = { id: "c3".repeat(32), name: "studio", pairedAt: "2026-12-01T00:00:00Z" };
+const REPO = { path: "/repos/app", name: "app" } as RepoEntry;
+
+function localAgent(id: string): Agent {
+  const agent = makeAgent({ id, repoPath: REPO.path, repoName: "app", repoRegistryName: "app", storageDir: `${REPO.path}/.itsybitsy/agents/${id}` });
+  Object.assign(agent.meta, { agentType: "worker", nickname: "builder", paths: { allowRead: [], allowWrite: [], deny: [] } });
+  return agent;
+}
+
+/** This machine is `laptop-a`, paired with `Laptop B` and `studio`. */
+function fixture(options: {
+  agents?: Agent[];
+  /** What each paired machine's ib watch hands back, by clean name. */
+  replies?: Record<string, IbCommandResult | ((request: MoveCheckRequest) => IbCommandResult)>;
+  denial?: string | null;
+  localTarget?: { problems?: string[]; free?: boolean };
+  watcher?: boolean;
+  /** Paired machines the connected-peers snapshot lists; both by default. */
+  connected?: Peer[];
+  /** Runs in place of the local git and tmux, before they answer. */
+  onRun?: () => void;
+} = {}) {
+  const handoffs: { peer: string; machine: string; request: MoveCheckRequest }[] = [];
+  const agents = options.agents ?? [localAgent("worker-1")];
+  const check: MoveCheckDeps = {
+    listRepos: async () => [REPO],
+    readAgents: async () => ({ agents, unreadableRepos: [] }),
+    resolveAgent: async () => ({ agent: null }),
+    typeSandbox: async () => false,
+    run: async cmd => {
+      options.onRun?.();
+      const line = cmd.join(" ");
+      if (line.includes("merge-base")) return { stdout: BASE, stderr: "", exitCode: 0 };
+      if (line.includes("for-each-ref")) return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
+      if (line.includes("cat-file")) return { stdout: "", stderr: "", exitCode: options.localTarget?.free === false ? 1 : 0 };
+      if (line.includes("branch --list")) return { stdout: "", stderr: "", exitCode: 0 };
+      if (line.startsWith("tmux")) return { stdout: "", stderr: `can't find session: ${cmd.at(-1)}`, exitCode: 1 };
+      return { stdout: "", stderr: "", exitCode: 1 };
+    },
+    findTranscript: async () => "/session.jsonl",
+    retirementProblem: async () => null,
+    repoId: async () => "rid",
+    queueDir: key => `/home/u/.itsybitsy/agents/${key}`,
+    machineName: async () => "laptop-a",
+    pathState: async () => "missing",
+    hasEntry: async () => false,
+    onPath: () => true,
+    sandboxUnavailable: () => null,
+  };
+  const deps: MoveCliDeps = {
+    denial: async () => options.denial ?? null,
+    readMachineName: async () => "laptop-a",
+    readPeers: async () => [LAPTOP_B, STUDIO],
+    hasWatcher: async () => options.watcher !== false,
+    listRepos: async () => [REPO],
+    resolve: async address => {
+      const parts = address.split("/");
+      const name = parts.at(-1)!;
+      if (parts.length > 1 && parts[0] !== "laptop-a" && !parts[0]!.startsWith("@")) {
+        const peer = (options.connected ?? [LAPTOP_B, STUDIO]).find(p => p.name.toLowerCase().replace(" ", "-") === parts[0]);
+        if (!peer) return { agent: null, isSystemCoordinator: false, error: `Unknown machine: ${parts[0]}` };
+        return { agent: null, isSystemCoordinator: false, remote: { peer: peer.id, target: { kind: "agent", repo: "app", agent: name } } };
+      }
+      const agent = agents.find(a => a.id === name || a.meta.nickname === name);
+      return agent ? { agent, isSystemCoordinator: false } : { agent: null, isSystemCoordinator: false, error: `Agent not found: ${address}` };
+    },
+    checkDeps: async () => check,
+    handoff: async (peer, machine, request) => {
+      handoffs.push({ peer, machine, request });
+      const reply = options.replies?.[machine];
+      if (!reply) return { ok: false, exitCode: 1, stdout: "", stderr: `${machine} is disconnected` };
+      return typeof reply === "function" ? reply(request) : reply;
+    },
+  };
+  return { deps, handoffs };
+}
+
+const ok = (reply: unknown): IbCommandResult => ({ ok: true, exitCode: 0, stdout: JSON.stringify(reply), stderr: "" });
+
+describe("the CLI test guard", () => {
+  test("treats move's help as inert only before --", () => {
+    expect(isInertCliCommand(["move", "--help"])).toBe(true);
+    expect(isInertCliCommand(["move", "worker-1", "--check", "--", "--help"])).toBe(false);
+    expect(isInertCliCommand(["move", "-h", "--", "worker-1", "laptop-b"])).toBe(true);
+  });
+});
+
+describe("parseMoveArgs", () => {
+  test("takes the agent, the machine and --check", () => {
+    expect(parseMoveArgs(["worker-1", "laptop-b", "--check"])).toEqual({ agent: "worker-1", machine: "laptop-b", check: true });
+    expect(parseMoveArgs(["--check", "worker-1", "laptop-b"])).toEqual({ agent: "worker-1", machine: "laptop-b", check: true });
+    expect(parseMoveArgs(["worker-1"])).toEqual({ error: MOVE_USAGE });
+    expect(parseMoveArgs(["worker-1", "laptop-b", "--force"])).toEqual({ error: `Unknown option: --force\n${MOVE_USAGE}` });
+    // A machine whose clean name starts with "-" comes after --.
+    expect(parseMoveArgs(["--check", "--", "worker-1", "-desktop"])).toEqual({ agent: "worker-1", machine: "-desktop", check: true });
+    expect(parseMoveArgs(["worker-1", "-desktop", "--check"])).toEqual({ error: `Unknown option: -desktop\n${MOVE_USAGE}` });
+  });
+});
+
+describe("runMove", () => {
+  test("without --check nothing is checked and nothing is sent", async () => {
+    const { deps, handoffs } = fixture();
+    const result = await runMove(["worker-1", "laptop-b"], deps);
+    expect(result).toMatchObject({ ok: false, exitCode: 1 });
+    expect(result.stderr).toBe("ib move only checks a move so far: add --check to see whether worker-1 can move to laptop-b");
+    expect(handoffs).toEqual([]);
+  });
+
+  test("an agent here moving to a paired machine: checks it here, then asks that machine with the facts found", async () => {
+    const { deps, handoffs } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [] }) } });
+    expect(await runMove(["builder", "Laptop B", "--check"], deps)).toEqual({
+      ok: true, exitCode: 0, stdout: "worker-1 can move from laptop-a to laptop-b", stderr: "",
+    });
+    expect(handoffs).toEqual([{
+      peer: LAPTOP_B.id, machine: "laptop-b",
+      request: { role: "target", agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE } },
+    }]);
+  });
+
+  test("a paired machine's agent moving here: that machine checks the agent, this one checks it can take it", async () => {
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const { deps, handoffs } = fixture({
+      replies: { "laptop-b": ok({ problems: [], warnings: ["worker-9 would no longer be managed by boss"], agent: facts }) },
+      localTarget: { free: false },
+    });
+    const result = await runMove(["laptop-b/worker-9", "laptop-a", "--check"], deps);
+    expect(handoffs).toEqual([{ peer: LAPTOP_B.id, machine: "laptop-b", request: { role: "source", repo: "app", id: "worker-9" } }]);
+    expect(result).toEqual({
+      ok: false, exitCode: 1, stdout: "",
+      stderr: [
+        "worker-9 cannot move from laptop-b to laptop-a:",
+        `  laptop-a: Commit ${BASE.slice(0, 10)} (the agent's merge base) is not in app: pull app first`,
+        "Warning: laptop-b: worker-9 would no longer be managed by boss",
+      ].join("\n"),
+    });
+  });
+
+  test("problems on both machines are all reported, each under its machine", async () => {
+    const worker = localAgent("worker-1");
+    worker.meta.model = "codex:gpt-5.5";
+    const { deps } = fixture({ agents: [worker], replies: { studio: ok({ problems: ["Repo app is not registered"], warnings: [] }) } });
+    const result = await runMove(["worker-1", "studio", "--check"], deps);
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toBe([
+      "worker-1 cannot move from laptop-a to studio:",
+      "  laptop-a: Only Claude agents can move; worker-1 runs codex",
+      "  studio: Repo app is not registered",
+    ].join("\n"));
+  });
+
+  test("a paired machine that cannot answer is a problem on that machine", async () => {
+    const { deps } = fixture();
+    expect((await runMove(["worker-1", "laptop-b", "--check"], deps)).stderr).toBe(
+      "worker-1 cannot move from laptop-a to laptop-b:\n  laptop-b: laptop-b is disconnected");
+    const remote = fixture({ replies: { "laptop-b": { ok: true, exitCode: 0, stdout: "{\"problems\":[]}", stderr: "" } } });
+    expect((await runMove(["laptop-b/worker-9", "laptop-a", "--check"], remote.deps)).stderr).toBe(
+      "worker-9 cannot move from laptop-b to laptop-a:\n  laptop-b: Malformed move-check result");
+  });
+
+  test("an @repo/agent address names an agent here, as for ib retire", async () => {
+    const { deps, handoffs } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [] }) } });
+    expect((await runMove(["@app/worker-1", "laptop-b", "--check"], deps)).stdout).toBe("worker-1 can move from laptop-a to laptop-b");
+    expect(handoffs.map(h => h.machine)).toEqual(["laptop-b"]);
+  });
+
+  test("a paired source that cannot be asked says why, not that the machine is unknown", async () => {
+    const disconnected = fixture({ connected: [STUDIO] });
+    expect((await runMove(["laptop-b/worker-9", "laptop-a", "--check"], disconnected.deps)).stderr).toBe("laptop-b is disconnected");
+    const noWatch = fixture({ watcher: false });
+    expect((await runMove(["laptop-b/worker-9", "laptop-a", "--check"], noWatch.deps)).stderr).toBe("Moving agents needs ib watch running on this machine");
+    const { deps } = fixture();
+    expect((await runMove(["nowhere/worker-9", "laptop-a", "--check"], deps)).stderr).toBe("Unknown machine: nowhere");
+    expect([...disconnected.handoffs, ...noWatch.handoffs]).toEqual([]);
+  });
+
+  test("Ctrl-C while this machine checks its half reports a cancelled check", async () => {
+    const controller = new AbortController();
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const inbound = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) }, onRun: () => controller.abort() });
+    expect(await runMove(["laptop-b/worker-9", "laptop-a", "--check"], inbound.deps, controller.signal))
+      .toEqual({ ok: false, exitCode: 130, stdout: "", stderr: "Move check cancelled" });
+    const outbound = new AbortController();
+    const local = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [] }) }, onRun: () => outbound.abort() });
+    expect((await runMove(["worker-1", "laptop-b", "--check"], local.deps, outbound.signal)).stderr).toBe("Move check cancelled");
+    expect(local.handoffs).toEqual([]);
+  });
+
+  test("Ctrl-C before any check, while this machine's state is still being read, is a cancelled check", async () => {
+    const controller = new AbortController();
+    const { deps } = fixture();
+    const stalled = Promise.withResolvers<string>();
+    deps.readMachineName = () => stalled.promise;
+    const result = runMove(["worker-1", "laptop-b", "--check"], deps, controller.signal, 0);
+    controller.abort();
+    expect(await result).toEqual({ ok: false, exitCode: 130, stdout: "", stderr: "Move check cancelled" });
+    stalled.resolve("laptop-a");
+  });
+
+  test("after Ctrl-C the paired machine's request is withdrawn before the command ends", async () => {
+    const controller = new AbortController();
+    let withdrawn = false;
+    const { deps } = fixture();
+    deps.handoff = async (_peer, _machine, _request, signal) => {
+      controller.abort();
+      await new Promise(resolve => signal.aborted ? resolve(undefined) : signal.addEventListener("abort", resolve, { once: true }));
+      await Bun.sleep(5);
+      withdrawn = true;
+      return { ok: false, exitCode: 130, stdout: "", stderr: "cancelled before sending" };
+    };
+    expect(await runMove(["worker-1", "laptop-b", "--check"], deps, controller.signal))
+      .toEqual({ ok: false, exitCode: 130, stdout: "", stderr: "Move check cancelled" });
+    expect(withdrawn).toBe(true);
+  });
+
+  test("an agent here whose record cannot be read is reported as such, not as missing", async () => {
+    const { deps } = fixture();
+    const base = await deps.checkDeps();
+    deps.checkDeps = async () => ({ ...base, hasEntry: async (dir, name) => dir === "/repos/app/.itsybitsy/agents" && name === "scout" });
+    expect((await runMove(["@app/scout", "laptop-b", "--check"], deps)).stderr).toBe("The metadata of scout could not be read");
+    expect((await runMove(["nobody", "laptop-b", "--check"], deps)).stderr).toBe("Agent not found: nobody");
+    // A typo that differs only in case is not taken for the agent.
+    expect((await runMove(["@app/SCOUT", "laptop-b", "--check"], deps)).stderr).toBe("Agent not found: @app/SCOUT");
+    // The repo segment is matched as the resolver matches it: a stray space names no repo.
+    expect((await runMove(["laptop-a/app /scout", "laptop-b", "--check"], deps)).stderr).toBe("Agent not found: laptop-a/app /scout");
+    expect((await runMove(["laptop-a/APP/scout", "laptop-b", "--check"], deps)).stderr).toBe("The metadata of scout could not be read");
+  });
+
+  test("this machine's half ends at its own deadline when a command hangs, as its problem", async () => {
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const { deps } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) } });
+    const base = await deps.checkDeps();
+    deps.checkDeps = async () => ({
+      ...base,
+      // A wedged tmux server: the probe returns only when its signal stops it.
+      run: async (cmd, signal) => cmd[0] === "tmux"
+        ? new Promise(resolve => signal?.addEventListener("abort", () => resolve({ stdout: "", stderr: "killed", exitCode: 137 }), { once: true }))
+        : base.run(cmd, signal),
+    });
+    const result = await runMove(["laptop-b/worker-9", "laptop-a", "--check"], deps, new AbortController().signal, 0, 50);
+    expect(result.stderr).toBe("worker-9 cannot move from laptop-b to laptop-a:\n  laptop-a: Move check took longer than 0.05 s");
+  });
+
+  test("a reply about another agent, or with no facts and no problem, is malformed", async () => {
+    const facts = { id: "worker-2", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    for (const reply of [{ problems: [], warnings: [], agent: facts }, { problems: [], warnings: [], agent: null }]) {
+      const { deps } = fixture({ replies: { "laptop-b": ok(reply) } });
+      expect((await runMove(["laptop-b/worker-9", "laptop-a", "--check"], deps)).stderr).toBe(
+        "worker-9 cannot move from laptop-b to laptop-a:\n  laptop-b: Malformed move-check result");
+    }
+  });
+
+  test("a destination name this machine shares with a peer is ambiguous", async () => {
+    const { deps } = fixture();
+    deps.readMachineName = async () => "studio";
+    expect((await runMove(["worker-1", "studio", "--check"], deps)).stderr).toBe("Ambiguous machine: studio");
+  });
+
+  test("this machine's ib watch failures end the check under no machine's name", async () => {
+    const stopped = fixture({ watcher: false });
+    // Checked before either half runs: this machine's half reads nothing.
+    stopped.deps.checkDeps = async () => { throw new Error("this machine's half ran"); };
+    expect((await runMove(["worker-1", "laptop-b", "--check"], stopped.deps)).stderr).toBe("Moving agents needs ib watch running on this machine");
+    expect(stopped.handoffs).toEqual([]);
+    for (const [stderr, expected] of [
+      ["ib watch did not take the request within 10 s", "ib watch did not take the request within 10 s"],
+      ["Watcher shutting down", "ib watch stopped during the move check"],
+      ["Endpoint stopped", "ib watch stopped during the move check"],
+      ["ib watch stopped during the move check", "ib watch stopped during the move check"],
+    ]) {
+      const { deps } = fixture({ replies: { "laptop-b": { ok: false, exitCode: 1, stdout: "", stderr: stderr! } } });
+      expect((await runMove(["worker-1", "laptop-b", "--check"], deps)).stderr).toBe(expected!);
+    }
+  });
+
+  test("an ib watch older than move checks is told apart from a failed check", async () => {
+    const { deps } = fixture({ replies: { "laptop-b": { ok: false, exitCode: 1, stdout: "", stderr: "Invalid peer-outbox request" } } });
+    // The watch that needs a restart is this machine's, in either direction.
+    expect((await runMove(["worker-1", "laptop-b", "--check"], deps)).stderr).toBe("This machine's ib watch predates move checks: restart ib watch here");
+    expect((await runMove(["laptop-b/worker-9", "laptop-a", "--check"], deps)).stderr).toBe("This machine's ib watch predates move checks: restart ib watch here");
+  });
+
+  test("one end must be this machine, and the two ends must differ", async () => {
+    const { deps, handoffs } = fixture();
+    expect((await runMove(["laptop-b/worker-9", "studio", "--check"], deps)).stderr).toBe("One end of a move must be this machine (laptop-a)");
+    expect((await runMove(["laptop-b/worker-9", "laptop-b", "--check"], deps)).stderr).toBe("worker-9 is already on laptop-b");
+    expect((await runMove(["worker-1", "laptop-a", "--check"], deps)).stderr).toBe("worker-1 is already on laptop-a");
+    expect(handoffs).toEqual([]);
+  });
+
+  test("an unknown machine, an unknown agent and a human-only refusal stop before any check", async () => {
+    const { deps, handoffs } = fixture();
+    expect((await runMove(["worker-1", "nowhere", "--check"], deps)).stderr).toBe("Unknown machine: nowhere");
+    expect((await runMove(["nobody", "laptop-b", "--check"], deps)).stderr).toBe("Agent not found: nobody");
+    const denied = fixture({ denial: "Remote starts are disabled: the caller could not be verified" });
+    expect((await runMove(["worker-1", "laptop-b", "--check"], denied.deps)).stderr).toBe("Remote move is disabled: the caller could not be verified");
+    expect(handoffs).toEqual([]);
+    expect(denied.handoffs).toEqual([]);
+  });
+});

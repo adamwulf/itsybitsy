@@ -1,4 +1,5 @@
 import { parseHandoffLifecycleRequest, lifecycleTimeout, lifecyclePast, type HandoffLifecycleAction, type RemoteLifecycleRequest } from "./remote-lifecycle";
+import { MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_CHECK_TIMEOUT_MS, parseMoveCheckRequest, type MoveCheckRequest } from "./move-check";
 import { requestLookup } from "../request-lookup";
 import { transferOwnerState, type TransferOwner, finishRecovery, inspectTransferDirectory, reclaimTransfer, safeTransferParent, sweepEntries, sweepTransferDirectory, transferDirectoryBatch, writeTransferOwner, stagingOwnerStart } from "./transfer-owner";
 import { cancellationPoll, cancellationMarkerExists, trackSendCleanup, warnSendCleanup } from "../send-cleanup";
@@ -114,6 +115,26 @@ export function handoffRemoteLifecycle(peer: string, machine: string, lifecycle:
       notRunning: "Remote lifecycle commands need ib watch running on this machine",
     },
     prepare: async () => ({ peer, lifecycle }),
+  });
+}
+
+/** The claim window and the wire deadline, so ib watch's own timeout reaches the CLI first. */
+export const MOVE_CHECK_HANDOFF_TIMEOUT_MS = MOVE_CHECK_TIMEOUT_MS + 15_000;
+
+/**
+ * Ask the endpoint-owning `ib watch` for paired machine `peer`'s half of a
+ * move check (SPEC §20.4 "Moving agents"). On success the result's stdout is
+ * the reply as JSON, which the CLI parses again (`parseMoveCheckReply`).
+ */
+export function handoffMoveCheck(peer: string, machine: string, request: MoveCheckRequest, signal: AbortSignal): Promise<IbCommandResult> {
+  return handoffPeerRequest({
+    signal, id: randomUUID(),
+    success: output => ({ stdout: output, stderr: "" }),
+    overall: {
+      machine, timeout: MOVE_CHECK_HANDOFF_TIMEOUT_MS, unknown: `no move check result from ${machine}`,
+      unclaimed: "ib watch did not take the request within 10 s", notRunning: MOVE_CHECK_NOT_RUNNING,
+    },
+    prepare: async () => ({ peer, moveCheck: request }),
   });
 }
 
@@ -298,6 +319,8 @@ async function handoffPeerRequest(options: {
 }
 
 type Lifecycle = (peer: string, request: RemoteLifecycleRequest, transfer: OutgoingTransfer) => Promise<string>;
+/** One half of a move check on `peer`; resolves to the reply as JSON. A read, so it changes nothing. */
+type MoveCheck = (peer: string, request: MoveCheckRequest, transfer: Pick<OutgoingTransfer, "signal" | "verifyClient">) => Promise<string>;
 
 /** Copy the peer's watch log; resolves to `encodeWatchLogOutput`'s JSON. A read changes nothing, so it has no client check. */
 type WatchLogFetch = (peer: string, options: { signal: AbortSignal; includeCoordinatorStatus: boolean }) => Promise<string>;
@@ -382,7 +405,9 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
     if (transferOwnerState(claim.owner, 0) === "proven-dead") {
       // A claim can survive a crash on either side of FIN. Never re-dispatch it.
       await rm(join(dir, "files"), { recursive: true, force: true });
-      await writeJson(dir, "result.json", { ok: false, error: "outcome unknown — check the recipient" });
+      // A move check changes nothing, so its outcome is no result, not an unknown one.
+      const moveCheck = await readRequest(join(dir, "request.json")).then(request => request?.moveCheck !== undefined, () => false);
+      await writeJson(dir, "result.json", { ok: false, error: moveCheck ? MOVE_CHECK_INTERRUPTED : "outcome unknown — check the recipient" });
     }
   }
 
@@ -398,7 +423,8 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
   // The scan callback selects a dedicated queue so busy transfer lanes cannot
   // delay scan claims. The claim and recovery rules are the same in both queues.
   async function poll(send: Send | undefined, log: (line: string) => void, ownsEndpoint = () => true, dispatchFinished?: () => void,
-    runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch, scanUsage?: UsageScan): Promise<void> {
+    runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch, checkMove?: MoveCheck,
+    scanUsage?: UsageScan): Promise<void> {
     const lane = scanUsage ? scans : ordinary;
     const base = lane.path();
     const claimed = join(base, ".claimed");
@@ -435,11 +461,12 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
             const submitter = await inspectTransferDirectory(dir);
             if (submitter.state !== "verified-live") throw new Error("Cannot verify the peer-outbox client");
             const request = await readRequest(join(dir, "request.json"));
-            const { peer, header: raw, origin, lifecycle, watchLog, includeCoordinatorStatus, usageSnapshot, usageScan } = request;
-            const operationCount = [raw, lifecycle, watchLog, usageSnapshot, usageScan].filter(value => value !== undefined).length;
+            const { peer, header: raw, origin, lifecycle, watchLog, includeCoordinatorStatus, usageSnapshot, usageScan, moveCheck } = request;
+            const operationCount = [raw, lifecycle, watchLog, usageSnapshot, usageScan, moveCheck].filter(value => value !== undefined).length;
             const header = raw === undefined ? undefined : parseSendHeader(raw);
             if (operationCount !== 1 || (header && header.id !== id) || typeof peer !== "string" ||
                 (watchLog !== undefined && watchLog !== true) || (usageSnapshot !== undefined && usageSnapshot !== true) ||
+                (moveCheck !== undefined && (typeof moveCheck !== "object" || moveCheck === null || Array.isArray(moveCheck))) ||
                 (usageScan !== undefined && (usageScan !== true || Object.keys(request).length !== 2)) ||
                 Boolean(scanUsage) !== (usageScan === true)) {
               throw new Error("Invalid peer-outbox request");
@@ -502,6 +529,9 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
                   },
                 });
                 result = { ok: true, id, output };
+              } else if (moveCheck !== undefined) {
+                if (!checkMove) throw new Error("Move checks are unavailable in this ib watch");
+                result = { ok: true, id, output: await checkMove(peer, parseMoveCheckRequest(moveCheck), { verifyClient, signal: controller.signal }) };
               } else {
                 if (!runLifecycle) throw new Error("Remote lifecycle commands are unavailable");
                 result = { ok: true, id, output: await runLifecycle(peer, parseHandoffLifecycleRequest(lifecycle), { verifyClient, signal: controller.signal }) };
@@ -552,13 +582,13 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
     await finalize(dir, result, log);
   }
   const pollUsageScans: UsageScanPoll = (scan, log, ownsEndpoint, dispatchFinished) =>
-    poll(undefined, log, ownsEndpoint, dispatchFinished, undefined, undefined, undefined, scan);
+    poll(undefined, log, ownsEndpoint, dispatchFinished, undefined, undefined, undefined, undefined, scan);
   return Object.assign(poll, { recover, pollUsageScans });
 }
 
 type UsageScanPoll = (scan: UsageScan, log: (line: string) => void, ownsEndpoint: () => boolean, dispatchFinished: () => void) => Promise<void>;
 export type PeerOutboxPoll = ((
   send: Send, log: (line: string) => void, ownsEndpoint?: () => boolean, dispatchFinished?: () => void,
-  runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch,
+  runLifecycle?: Lifecycle, fetchWatchLog?: WatchLogFetch, fetchUsageSnapshot?: UsageSnapshotFetch, checkMove?: MoveCheck,
 ) => Promise<void>) & { pollUsageScans?: UsageScanPoll };
 export const pollPeerOutbox: PeerOutboxPoll = createPeerOutboxPoll();

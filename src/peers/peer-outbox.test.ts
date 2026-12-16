@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetUserHome, setUserHome } from "../home";
 import { waitFor } from "../test-utils";
-import { createPeerOutboxPoll, handoffRemoteMessage, handoffUsageScan, handoffWatchLog, peerClaimWindowCtx, textHeader, pollPeerOutbox } from "./peer-outbox";
+import { createPeerOutboxPoll, handoffMoveCheck, handoffRemoteMessage, handoffUsageScan, handoffWatchLog, peerClaimWindowCtx, textHeader, pollPeerOutbox } from "./peer-outbox";
 import { MAX_HEADER_BYTES } from "./transfer-limits";
 
 let home: string;
@@ -695,4 +695,50 @@ test("a CLI lifecycle handoff still reaches the peer", async () => {
     async (peer, request) => { requests.push([peer, request]); return ""; });
   expect(await Bun.file(join(base, ".claimed", id + `@${process.pid}-100`, "result.json")).json()).toEqual({ ok: true, id, output: "" });
   expect(requests).toEqual([["peer", expect.objectContaining({ action: "retire", repo: "App", id: "worker" })]]);
+});
+
+const MOVE_FACTS = { id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null };
+
+test("a move check goes to ib watch's checker and its JSON comes back to the CLI", async () => {
+  await Bun.write(join(home, ".itsybitsy", "peer", "endpoint.lock"), String(process.pid));
+  const client = handoffMoveCheck("peer", "laptop-b", { role: "target", agent: MOVE_FACTS }, new AbortController().signal);
+  await waitFor(async () => (await fs.readdir(base).catch(() => [])).some(name => !name.startsWith(".")));
+  const seen: unknown[] = [];
+  await createPeerOutboxPoll()(async () => "", () => {}, undefined, undefined, undefined, undefined, undefined, async (peer, request) => {
+    seen.push([peer, request]);
+    return JSON.stringify({ problems: [], warnings: [] });
+  });
+  expect(seen).toEqual([["peer", { role: "target", agent: MOVE_FACTS }]]);
+  expect(await client).toEqual({ ok: true, exitCode: 0, stdout: "{\"problems\":[],\"warnings\":[]}", stderr: "" });
+});
+
+test.each([
+  ["not an object", "yes"],
+  ["an invalid role", { role: "other" }],
+])("a move check request that is %s is refused without checking", async (_label, moveCheck) => {
+  const id = crypto.randomUUID();
+  const dir = join(base, id);
+  await mkdir(dir, { recursive: true });
+  await writeTransferOwner(dir, { pid: process.pid, start: 100 });
+  await Bun.write(join(dir, "request.json"), JSON.stringify({ peer: "peer", moveCheck }));
+  let checks = 0;
+  await createPeerOutboxPoll()(async () => "", () => {}, undefined, undefined, undefined, undefined, undefined, async () => { checks++; return ""; });
+  expect(await Bun.file(join(base, ".claimed", id + `@${process.pid}-100`, "result.json")).json()).toMatchObject({ ok: false });
+  expect(checks).toBe(0);
+});
+
+test("a move check whose ib watch died after claiming it reports no result, not an unknown outcome", async () => {
+  const { client, ready, claimed } = await readyRequest();
+  await Bun.write(join(ready, "request.json"), JSON.stringify({ peer: "peer", moveCheck: { role: "target", agent: MOVE_FACTS } }));
+  await mkdir(join(base, ".claimed"), { recursive: true });
+  await fs.rename(ready, claimed);
+  // The claiming ib watch is gone (its pid now has another start); the CLI still waits.
+  processStartEpochSecondsCtx.set(pid => pid === process.pid ? 201 : client.start);
+  await createPeerOutboxPoll().recover();
+  expect(await Bun.file(join(claimed, "result.json")).json()).toEqual({ ok: false, error: "ib watch stopped during the move check" });
+});
+
+test("a move check needs ib watch on this machine", async () => {
+  expect(await handoffMoveCheck("peer", "laptop-b", { role: "target", agent: MOVE_FACTS }, new AbortController().signal))
+    .toMatchObject({ ok: false, exitCode: 1, stderr: "Moving agents needs ib watch running on this machine" });
 });

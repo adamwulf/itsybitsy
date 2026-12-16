@@ -1,3 +1,4 @@
+import { readProcessParentsAsync } from "./process-table";
 import { waitForIO, type FileBodyOptions } from "./peers/send-frame";
 import { fullyQualifiedAgentId } from "./tui/row-keys";
 import { initializeMachineName } from "./machine-name";
@@ -140,7 +141,7 @@ import {
   resolveUserStatusLine,
 } from "./settings-builder";
 import { listRepos, readRegistryStrict, repoDisplayName, type RepoEntry } from "./registry";
-import { ancestorPids, isRegisteredAgentWorktree, isSharedCodexCoordinator, parseParentPids, resolveNoWorktreeCaller, type CallerLookupOptions, type NoWorktreeCaller } from "./no-worktree-caller";
+import { ancestorPids, isRegisteredAgentWorktree, isSharedCodexCoordinator, resolveNoWorktreeCaller, type CallerLookupOptions, type NoWorktreeCaller } from "./no-worktree-caller";
 import { readBoundedRegularFile } from "./pinned-directory";
 import {
   REPO_CODEX_PANE_FORMAT,
@@ -4620,6 +4621,7 @@ export async function mergeAgent(
 
 /** Spawn context for send operations */
 export const sendSpawnCtx = new SpawnContext();
+export const sendProcessParentsCtx = new InjectionContext(readProcessParentsAsync);
 /** Override delay for tests (null = use calculated delay) */
 let sendDelayOverrideMs: number | null = null;
 
@@ -5027,9 +5029,9 @@ async function findCodexWakeupPane(session: string, nativePid: number): Promise<
     const panes = await sendSpawnCtx.run(["tmux", "list-panes", "-s", "-t", tmuxSessionTarget(session),
       "-F", "#{pane_id} #{pane_pid} #{pane_dead} #{pane_in_mode} #{pane_input_off}"]);
     if (panes.exitCode !== 0) return;
-    const processes = await sendSpawnCtx.run(["/bin/ps", "-axo", "pid=,ppid="]);
-    if (processes.exitCode !== 0) return;
-    const ancestors = ancestorPids(nativePid, parseParentPids(processes.stdout));
+    const parents = await sendProcessParentsCtx.fn();
+    if (!parents) return;
+    const ancestors = ancestorPids(nativePid, parents);
     const matches = [...panes.stdout.matchAll(/^(%\d+) (\d+) 0 0 0$/gm)]
       .filter(pane => ancestors.has(Number(pane[2])));
     if (matches.length === 1) return [matches[0]![1]!, matches[0]![2]!];

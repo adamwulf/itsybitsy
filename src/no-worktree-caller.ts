@@ -8,7 +8,6 @@ import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { isValidAgentId, isValidPeerSenderIdSegment } from "./validation";
 import { userInfo } from "os";
 import { logToWatchLog } from "./watch-log";
-export { parseParentPids } from "./process-table";
 import { readProcessParents, readProcessStart } from "./process-table";
 
 export interface NoWorktreeCaller {

@@ -260,7 +260,7 @@ export async function readBoundedProcessStart(
   }
 }
 
-export function parseParentPids(table: string): Map<number, number> {
+function parseParentPids(table: string): Map<number, number> {
   const parents = new Map<number, number>();
   for (const line of table.split("\n")) {
     const fields = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
@@ -279,6 +279,13 @@ export function readProcessParents(): Map<number, number> | null {
     stdout: "pipe", stderr: "pipe", timeout: 2_000, env: locale,
   });
   return result.exitCode === 0 && result.stdout.length <= 4 * 1024 * 1024 ? parseParentPids(result.stdout.toString()) : null;
+}
+
+/** Watchdog ancestry lookup. Retain the asynchronous fallback off Darwin. */
+export async function readProcessParentsAsync(): Promise<Map<number, number> | null> {
+  if (process.platform === "darwin") return readProcessParents();
+  const result = await runCmd(Bun.spawn, [PS, "-axo", "pid=,ppid="]);
+  return result.exitCode === 0 ? parseParentPids(result.stdout) : null;
 }
 
 export async function readProcessTable(signal?: AbortSignal): Promise<Map<number, ProcessRecord> | null> {

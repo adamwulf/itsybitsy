@@ -1,3 +1,4 @@
+import { readChildPids, readProcessCommand, readProcessCommands, readProcessCwd } from "./process-table";
 import * as runtimeNames from "./runtime-names";
 /**
  * `ib state` — read-only diagnostic command that lists agents (like `ib list`)
@@ -83,30 +84,20 @@ async function readTmuxPanePid(tmuxSession: string): Promise<number | null> {
   return parsePid(first);
 }
 
-/**
- * Collect child PIDs of `panePid` that are NOT the recorded claudePid, and
- * resolve each to its command string via `ps -o command=`. A child whose
- * `ps` lookup fails is skipped (process raced and exited, or insufficient
- * permission — neither is interesting for diagnostics).
- */
+export const stateChildPidsCtx = new InjectionContext((pid: number) => readChildPids(pid, undefined, spawnCtx.runner));
+export const stateProcessCommandCtx = new InjectionContext((pid: number) => readProcessCommand(pid));
+export const stateProcessListCtx = new InjectionContext(() => readProcessCommands());
+
+/** Skip the recorded CLI and children whose command cannot be read. */
 async function readUnexpectedChildren(
   panePid: number,
   claudePid: number | null,
 ): Promise<UnexpectedChild[]> {
-  const pgrep = await spawnCtx.run(["pgrep", "-P", String(panePid)]);
-  if (pgrep.exitCode !== 0 || !pgrep.stdout) return [];
-  const children = pgrep.stdout
-    .split("\n")
-    .map((line) => parsePid(line))
-    .filter((n): n is number => n !== null && n !== claudePid);
-  if (children.length === 0) return [];
   const out: UnexpectedChild[] = [];
-  for (const pid of children) {
-    const ps = await spawnCtx.run(["ps", "-o", "command=", "-p", String(pid)]);
-    if (ps.exitCode !== 0) continue;
-    const command = ps.stdout.split("\n")[0]?.trim() ?? "";
-    if (!command) continue;
-    out.push({ pid, command });
+  for (const pid of await stateChildPidsCtx.fn(panePid)) {
+    if (pid === claudePid) continue;
+    const command = (await stateProcessCommandCtx.fn(pid))?.trim();
+    if (command) out.push({ pid, command });
   }
   return out;
 }
@@ -211,7 +202,7 @@ export function isItsybitsyTmuxSession(name: string): boolean {
 /**
  * Strip control characters and ANSI escape sequences from a string before
  * printing it. tmux itself rejects most metacharacters, but a session name or
- * `ps` command line could in theory contain ANSI escapes that bleed into the
+ * process command line could in theory contain ANSI escapes that bleed into the
  * rendered output.
  *
  * Two-step strip:
@@ -248,53 +239,16 @@ export function parsePsLines(stdout: string): OrphanProcess[] {
   return out;
 }
 
-/** Run `ps -o pid=,command= -A` once and return parsed entries. */
 async function listAllProcesses(): Promise<OrphanProcess[]> {
-  const result = await spawnCtx.run(["ps", "-o", "pid=,command=", "-A"]);
-  if (result.exitCode !== 0 || !result.stdout) return [];
-  return parsePsLines(result.stdout);
+  return stateProcessListCtx.fn().catch(() => []);
 }
+
+/** Injectable cwd lookup for tests. An empty value prevents classification. */
+export const readProcessCwdCtx = new InjectionContext(async (pid: number) =>
+  (await readProcessCwd(pid, spawnCtx.runner)) ?? "");
 
 /**
- * Resolve a process's current working directory via `lsof -a -d cwd -p <pid>
- * -Fn` (macOS). Returns the empty string on Linux fallback failure or when
- * lsof isn't available — callers must treat empty as "unknown" and refuse to
- * flag the process as an itsybitsy orphan.
- */
-async function readProcessCwd(pid: number): Promise<string> {
-  // macOS: lsof
-  if (process.platform === "darwin") {
-    const result = await spawnCtx.run(["lsof", "-a", "-d", "cwd", "-p", String(pid), "-Fn"]);
-    if (result.exitCode !== 0) return "";
-    const nLine = result.stdout.split("\n").find((l) => l.startsWith("n"));
-    return nLine ? nLine.slice(1) : "";
-  }
-  // Linux: /proc/<pid>/cwd readlink. Direct fs call (not via spawnCtx) so the
-  // synthetic-path fakes spawnCtx tests install for other commands don't leak
-  // here. Tests should override `readProcessCwdCtx` directly rather than rely
-  // on the real `/proc/<pid>/cwd`.
-  try {
-    const { readlink } = await import("fs/promises");
-    return await readlink(`/proc/${pid}/cwd`);
-  } catch {
-    return "";
-  }
-}
-
-/** Injectable cwd lookup for tests. */
-export const readProcessCwdCtx = new InjectionContext<(pid: number) => Promise<string>>(
-  readProcessCwd,
-);
-
-/** Lookup a process's current command line via `ps -o command= -p <pid>`. */
-async function readProcessCommand(pid: number): Promise<string> {
-  const result = await spawnCtx.run(["ps", "-o", "command=", "-p", String(pid)]);
-  if (result.exitCode !== 0) return "";
-  return (result.stdout.split("\n")[0] ?? "").trim();
-}
-
-/**
- * Decide whether a `ps` command line is an `ib watchdog <agent-id>` invocation.
+ * Decide whether a command line is an `ib watchdog <agent-id>` invocation.
  * Agent spawn auto-spawns `Bun.spawn(["ib", "watchdog", agentId], ...)` so the
  * argv preserves these positional tokens. We anchor on the `ib` token (so an
  * unrelated binary in someone's PATH whose name contains "watchdog" is not
@@ -306,7 +260,7 @@ export function isWatchdogProcess(command: string): boolean {
 }
 
 /**
- * Decide whether a `ps` command line is an `ib watch` TUI invocation. We do
+ * Decide whether a command line is an `ib watch` TUI invocation. We do
  * NOT have a "tracked" set for ib watch — every such process is reported as
  * informational so the user can see how many dashboards are open.
  */
@@ -316,7 +270,7 @@ export function isIbWatchProcess(command: string): boolean {
 }
 
 /**
- * Decide whether a `ps` command line LOOKS LIKE a Claude CLI invocation. The
+ * Decide whether a command line LOOKS LIKE a Claude CLI invocation. The
  * argv shape `claude --resume <id>` and `claude --session-id <uuid>` is shared
  * between the user's own terminal sessions and itsybitsy's start.sh template
  * — argv alone is NOT enough to claim the process is ours. Use this only as a
@@ -329,7 +283,7 @@ export function looksLikeClaudeArgv(command: string): boolean {
 }
 
 /**
- * Decide whether a `ps` command line LOOKS LIKE an Antigravity CLI (`agy`)
+ * Decide whether a command line LOOKS LIKE an Antigravity CLI (`agy`)
  * invocation spawned by itsybitsy. The launch/resume argv shapes are
  * `agy --log-file … -i …` (spawn) and `agy --conversation <uuid>` (resume).
  * Enabled kernel mode also adds `--dangerously-skip-permissions`; disabled
@@ -671,10 +625,10 @@ const CLEANUP_GRACE_MS = 200;
  * to the same itsybitsy category that flagged it (async because the claude
  * matcher re-runs the cwd check via `isClaudeAgentProcess`).
  *
- * Before SIGKILL we re-resolve `ps -o command= -p <pid>` and require either
+ * Before SIGKILL we re-read the current command line and require either
  * an exact-match command line (no PID reuse) or a still-matching pattern
  * via `verifyMatcher`. Two safety rules:
- *   - If `ps` returns empty (transient permission/race failure), we REFUSE
+ *   - If the command line is unavailable (transient permission/race failure), we REFUSE
  *     SIGKILL — verification couldn't happen, so we can't be sure the PID
  *     still belongs to us.
  *   - If the command line changed AND the matcher rejects the new value,
@@ -697,7 +651,7 @@ async function killProcessGracefully(
 
   // PID-reuse defense: confirm the PID still belongs to a matching itsybitsy
   // process before escalating.
-  const currentCommand = await readProcessCommand(pid);
+  const currentCommand = (await stateProcessCommandCtx.fn(pid))?.trim();
   if (!currentCommand) {
     return {
       killed: false,

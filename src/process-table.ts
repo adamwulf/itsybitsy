@@ -437,3 +437,18 @@ export async function readProcessCwds(
     return cwd && !/[\\^]/.test(cwd.path) ? cwd : null;
   };
 }
+
+/** A fresh cwd lookup for diagnostics, including their original lsof exit check. */
+export async function readProcessCwd(pid: number, spawn: SpawnFn = Bun.spawn): Promise<string | null> {
+  if (!validPid(pid)) return null;
+  if (process.platform !== "darwin") {
+    try {
+      return await readlink(`/proc/${pid}/cwd`);
+    } catch {
+      return null;
+    }
+  }
+  const result = await runCmd(spawn, ["lsof", "-a", "-d", "cwd", "-p", String(pid), "-Fn"]);
+  if (result.exitCode !== 0) return null;
+  return result.stdout.split("\n").find(line => line.startsWith("n"))?.slice(1) ?? null;
+}

@@ -1,3 +1,4 @@
+import { stateChildPidsCtx, stateProcessCommandCtx, stateProcessListCtx } from "./src/state-command";
 /**
  * Global `bun test` preload (wired in via bunfig.toml `[test].preload`).
  *
@@ -141,3 +142,6 @@ cloneRepoSpawnCtx.setDefault(safeTestSpawnRunner);
 orphanScanSpawnCtx.setDefault(safeTestSpawnRunner);
 orphanScanProcessCtx.setDefault(async () => []);
 lifecycleChildPidsCtx.setDefault(async () => []);
+stateChildPidsCtx.setDefault(async () => []);
+stateProcessCommandCtx.setDefault(async () => null);
+stateProcessListCtx.setDefault(async () => []);

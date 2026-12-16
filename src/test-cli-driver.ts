@@ -48,7 +48,7 @@ export interface CliAncestry {
   sendTTY?: "stdout" | "stderr" | "controlling";
   /** The pid the caller check starts from. */
   pid: number;
-  /** [pid, parent pid] pairs, as `ps` would report them. */
+  /** [pid, parent pid] pairs, from the process snapshot. */
   parents: [number, number][];
   /** The answer to "is this recorded CLI process still the same process?". */
   identityCurrent: boolean;
@@ -152,6 +152,10 @@ async function installFixtureCallerEvidence(config: CliDriverConfig, block: (vio
     const { processStartEpochSecondsCtx } = await import("./agents");
     processStartEpochSecondsCtx.set(pid => pid === process.pid ? fixtureProcessStart(pid) : null);
   }
+  const { stateChildPidsCtx, stateProcessCommandCtx, stateProcessListCtx } = await import("./state-command");
+  stateChildPidsCtx.set(async () => []);
+  stateProcessCommandCtx.set(async () => null);
+  stateProcessListCtx.set(async () => []);
   const ancestry = (): CliAncestry => config.ancestry ?? block({ kind: "process-ancestry", detail: {} });
   const resolver: Parameters<typeof setNewAgentNoWorktreeCallerResolver>[0] = (cwd, options) => resolveNoWorktreeCaller(cwd, {
     ...options,

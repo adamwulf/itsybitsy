@@ -1404,9 +1404,9 @@ export async function requestMoveCheck<R extends MoveCheckRequest>(conn: PairCon
 /**
  * Push a bundle of agent `header.id`'s commits to `machine` (SPEC §20.4
  * "Carrying commits"): the frame header, the staged body (file `0` in
- * `filesDir`), then FIN. The reply names the head the machine fetched into its
+ * `filesDir`), then FIN. The reply names the head the machine keeps under its
  * hidden ref. A reply lost after FIN leaves the outcome unknown, since the
- * machine may have fetched it. A machine whose ib has no move bundles refuses
+ * machine may have stored it. A machine whose ib has no move bundles refuses
  * the frame.
  */
 export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader, filesDir: string, machine: string, setTimer: Timer,
@@ -1431,7 +1431,7 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
  * no commit after the shared one.
  */
 export function requestMoveBundleFetch(conn: PairConnection, request: MoveBundleRequest, sink: (chunk: Uint8Array) => Promise<void>,
-  machine: string, setTimer: Timer, transfer?: Pick<OutgoingTransfer, "signal" | "onProgress">): Promise<{ head: string; size: number }> {
+  machine: string, setTimer: Timer, transfer?: Pick<OutgoingTransfer, "signal" | "onProgress"> & { onHeader?: (bytes: number) => void }): Promise<{ head: string; size: number }> {
   return clientExchange(conn, encodeJson({ op: MOVE_BUNDLE_FETCH_OP, ...request }), {
     read: async (stream, options) => {
       const prefix = await readHeaderBytes(stream, 4, options);
@@ -1447,6 +1447,7 @@ export function requestMoveBundleFetch(conn: PairConnection, request: MoveBundle
         throw new PeerProtocolError("Malformed move-bundle-fetch header");
       }
       if (size > 0) {
+        transfer?.onHeader?.(size);
         const digest = await streamFileBody(stream, size, sink, { ...options, onProgress: transfer?.onProgress });
         if (digest !== sha256) throw new PeerProtocolError("The bundle arrived damaged (SHA-256 mismatch)");
       }
@@ -1999,7 +2000,7 @@ export interface PeerResponderDeps {
   /**
    * A pushed bundle of one agent's commits (`receiveMoveBundle` in
    * move-bundle.ts): its body read and checked and, with the pairing held
-   * (`stillPaired`), fetched into the hidden ref. Without it the frame is refused.
+   * (`stillPaired`), kept under the hidden ref. Without it the frame is refused.
    */
   receiveMoveBundle?(header: MoveBundleHeader, body: Pick<PairStream, "read">, options: FileBodyOptions,
     stillPaired: () => Promise<boolean>): Promise<CarriedCommits>;
@@ -2712,7 +2713,7 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           }) });
         } else if (op === MOVE_BUNDLE_OP) {
           // `ib move --commits` (SPEC §20.4 "Carrying commits"): one agent's
-          // commits as a bundle, fetched here into the hidden ref.
+          // commits as a bundle, stored here under the hidden ref.
           carrying = true;
           const header = parseMoveBundleHeader(frame);
           if (!deps.receiveMoveBundle) throw new Error("Move bundles are unavailable");
@@ -2720,10 +2721,19 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           if (slot.busy) throw new Error("busy, try again");
           slot.busy = true;
           deps.headerReaders?.delete(stream);
+          const transfer = deps.transfers?.begin({
+            peerId: conn.remoteId, peerName: acceptedPeerName, op: MOVE_BUNDLE_OP, direction: "from", files: 1, bytes: header.size,
+          });
           try {
-            const carried = await deps.receiveMoveBundle(header, reader, { ...options, signal }, async () => await readPeerName() !== null);
+            // The ref changes only while the pairing holds (receiveMoveBundle asks right before).
+            const carried = await deps.receiveMoveBundle(header, reader, { ...options, signal, onProgress: bytes => transfer?.progress(bytes) },
+              async () => await readPeerName() !== null);
+            transfer?.ok();
             reply = encodeJson({ op: MOVE_BUNDLE_OP, ok: true, ...carried });
             deps.log(`peer link: ${singleLine(acceptedPeerName)} carried the commits of ${header.id} into ${header.repo} (${carried.head.slice(0, 10)})`);
+          } catch (err) {
+            transfer?.failed(err);
+            throw err;
           } finally { slot.busy = false; }
         } else if (op === AGENT_TYPE_PUBLISH_OP) {
           publishing = true;
@@ -2934,15 +2944,15 @@ async function serveMoveBundleFetch(request: PeerRequest, { conn, stream, deps, 
     if (slot.busy) throw new Error("busy, try again");
     slot.busy = held = true;
     bundle = await deps.bundleAgentCommits(parsed, signal);
+    // Everything that can fail before the reply's first byte, so its failure is a refusal.
+    const body = bundle.file === null ? null : { handle: handle = await open(bundle.file, "r"), size: bundle.size };
+    const sha256 = body && await hashFile(body, signal);
     if (await stillPaired() === null) return;
     writing = true;
     const options = { signal, setTimer: deps.setTimer };
-    if (bundle.file === null) {
+    if (body === null) {
       await writeWithProgress(stream, encodeFrameHeader({ op: MOVE_BUNDLE_FETCH_OP, head: bundle.head, size: 0 }), deps.setTimer, signal);
     } else {
-      handle = await open(bundle.file, "r");
-      const body = { handle, size: bundle.size };
-      const sha256 = await hashFile(body, signal);
       await waitForIO(options, () => stream.setPriority(ATTACHMENT_BODY_PRIORITY));
       transfer = deps.transfers?.begin({
         peerId: conn.remoteId, peerName: peerName || null, op: MOVE_BUNDLE_FETCH_OP, direction: "to",

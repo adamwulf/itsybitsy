@@ -7,7 +7,8 @@ import { isStoredRepoName, repoDisplayName, type RepoEntry } from "../registry";
 import { sameRepoPath } from "../repo-identity";
 import * as runtimeNames from "../runtime-names";
 import { isValidAgentId, isValidModel, tmuxSessionTarget } from "../validation";
-import { MAX_SAMPLED_COMMITS, newestSharedCommit, OBJECT_ID, sampleBaseHistory } from "./move-commits";
+import { killProcessGroup, processGroupGone } from "../process-group";
+import { agentBranchRef, MAX_SAMPLED_COMMITS, newestSharedCommit, OBJECT_ID, sampleBaseHistory } from "./move-commits";
 import { singleLine } from "./single-line";
 
 /**
@@ -33,6 +34,8 @@ export const MAX_MOVE_CHECK_LINE_CHARS = 300;
 export const MOVE_CHECK_NOT_RUNNING = "Moving agents needs ib watch running on this machine";
 /** A move check whose ib watch here stopped after taking it (recovery, or a shutdown). */
 export const MOVE_CHECK_INTERRUPTED = "ib watch stopped during the move check";
+/** This machine's ib watch stopped while it carried commits: the receiving machine may have them already. */
+export const MOVE_COMMITS_INTERRUPTED = "ib watch stopped while carrying commits; the receiving machine may already have them";
 /** Ids, nicknames and type names are file and directory names here: at most 255 characters. */
 const MAX_ID_CHARS = 255;
 
@@ -87,9 +90,10 @@ export type MoveCheckRequest =
  * The receiving half's findings, and `shared`: the newest of the merge base
  * and its sampled history that the repo has, from which a bundle of the
  * agent's commits starts; null when there is none (or no merge base).
+ * Absent from the reply of an ib before bundles.
  */
 export interface MoveTargetFindings extends MoveCheckFindings {
-  shared: string | null;
+  shared?: string | null;
 }
 
 export type MoveCheckReply<R extends MoveCheckRequest["role"] = MoveCheckRequest["role"]> =
@@ -140,18 +144,23 @@ function registeredRepos(repos: RepoEntry[], name: string): RepoEntry[] {
   return repos.filter(repo => repo.name.toLowerCase() === name.toLowerCase());
 }
 
+/** How long a stopped git's helpers get to be gone once git itself is. */
+const MOVE_GIT_GROUP_EXIT_WAIT_MS = 2_000;
+
 /**
- * The merge base of `worktree`'s HEAD with the repo's main branch: `main`,
- * or `master` only when git lists no `main`. Null when the branches cannot be
- * listed, neither exists, or they share no history.
+ * The merge base of agent `id`'s branch with the repo's main branch: `main`,
+ * or `master` only when git lists no `main`. The branch, not the worktree's
+ * HEAD, since the branch is what a move carries (an agent mid-rebase has
+ * another HEAD). Null when the branches cannot be listed, neither exists, or
+ * they share no history.
  */
-async function mergeBase(worktree: string, deps: Pick<MoveCheckDeps, "run">, signal?: AbortSignal): Promise<string | null> {
+async function mergeBase(worktree: string, id: string, deps: Pick<MoveCheckDeps, "run">, signal?: AbortSignal): Promise<string | null> {
   const listed = await deps.run(["git", "-C", worktree, "for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/heads/master"], signal);
   if (listed.exitCode !== 0) return null;
   const refs = listed.stdout.split("\n");
   const ref = ["refs/heads/main", "refs/heads/master"].find(name => refs.includes(name));
   if (!ref) return null;
-  const result = await deps.run(["git", "-C", worktree, "merge-base", "HEAD", ref], signal);
+  const result = await deps.run(["git", "-C", worktree, "merge-base", agentBranchRef(id), ref], signal);
   const base = result.stdout.trim();
   return result.exitCode === 0 && OBJECT_ID.test(base) ? base : null;
 }
@@ -213,7 +222,7 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
     problems.push(`${agent.id} manages ${managed.join(", ")}: merge, retire or reassign ${managed.length === 1 ? "it" : "them"} first`);
   }
   signal?.throwIfAborted();
-  const base = meta.worktree === false ? null : await mergeBase(worktree, deps, signal);
+  const base = meta.worktree === false ? null : await mergeBase(worktree, agent.id, deps, signal);
   signal?.throwIfAborted();
   const history = base === null ? [] : await sampleBaseHistory(deps.run, worktree, base, signal);
   signal?.throwIfAborted();
@@ -378,9 +387,11 @@ function parseFacts(raw: unknown): MoveAgentFacts | null {
   if (nickname !== null && !isLineText(nickname, MAX_ID_CHARS)) return null;
   if (agentType !== null && (!isLineText(agentType, MAX_ID_CHARS) || agentType.includes("/"))) return null;
   if (base !== null && (typeof base !== "string" || !OBJECT_ID.test(base))) return null;
-  if (!Array.isArray(history) || history.length > MAX_SAMPLED_COMMITS || (base === null && history.length) ||
-      !history.every(commit => typeof commit === "string" && OBJECT_ID.test(commit))) return null;
-  return { id, nickname, agentType, repo, base, history: [...history] };
+  // An ib from before bundles sends no history: the merge base alone, then.
+  const sampled = history ?? [];
+  if (!Array.isArray(sampled) || sampled.length > MAX_SAMPLED_COMMITS || (base === null && sampled.length) ||
+      !sampled.every(commit => typeof commit === "string" && OBJECT_ID.test(commit))) return null;
+  return { id, nickname, agentType, repo, base, history: [...sampled] };
 }
 
 /** A `move-check` request, from the trusted link or the peer outbox. Every field is checked before anything is read. */
@@ -432,10 +443,10 @@ export function parseMoveCheckReply<R extends MoveCheckRequest>(raw: Record<stri
   const warnings = lines(raw.warnings);
   if (!problems || !warnings) return null;
   if (request.role === "target") {
-    // An ib from before bundles sends no `shared`: it is then unknown, as none.
+    // An ib from before bundles sends no `shared`, which stays absent.
     const { shared } = raw;
     if (raw.agent !== undefined || (shared !== undefined && shared !== null && !(typeof shared === "string" && OBJECT_ID.test(shared)))) return null;
-    return { problems, warnings, shared: shared ?? null } as MoveCheckReply<R["role"]>;
+    return { problems, warnings, ...(shared !== undefined && { shared }) } as MoveCheckReply<R["role"]>;
   }
   if (raw.agent === null) return problems.length ? { problems, warnings, agent: null } as MoveCheckReply<R["role"]> : null;
   const agent = parseFacts(raw.agent);
@@ -510,11 +521,21 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
       try {
         // The check asks what is here: see MOVE_CHECK_GIT_ENV.
         const env = cmd[0] === "git" ? { ...process.env, ...MOVE_CHECK_GIT_ENV } : undefined;
-        const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore", env });
-        const stop = () => proc.kill("SIGKILL");
+        // Its own process group: a stop takes git's helpers (pack-objects,
+        // index-pack) with it, which could otherwise run on and hold the pipes.
+        const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore", env, detached: true });
+        let stopped: Promise<void> | undefined;
+        const stop = () => {
+          stopped ??= (async () => {
+            killProcessGroup(proc);
+            await proc.exited;
+            await processGroupGone(proc.pid, MOVE_GIT_GROUP_EXIT_WAIT_MS);
+          })();
+        };
         signal?.addEventListener("abort", stop, { once: true });
         try {
           const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+          await stopped;
           return { stdout, stderr, exitCode };
         } finally { signal?.removeEventListener("abort", stop); }
       } catch (err) {

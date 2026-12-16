@@ -19,12 +19,12 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 }
 
 /** A repo with `count` commits on main; returns its path and the commits, oldest first. */
-async function repoWithCommits(dir: string, count: number) {
+async function repoWithCommits(dir: string, count: number, label = "commit") {
   const repo = join(dir, "source");
   await run(["git", "init", "-q", "-b", "main", repo]);
   const commits: string[] = [];
   for (let n = 0; n < count; n++) {
-    await git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", `commit ${n}`);
+    await git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", `${label} ${n}`);
     commits.push(await git(repo, "rev-parse", "HEAD"));
   }
   return { repo, commits };
@@ -36,7 +36,11 @@ describe("the commits a move carries", () => {
     try {
       const { repo, commits } = await repoWithCommits(dir, 10);
       const newestFirst = [...commits].reverse();
-      expect(await sampleBaseHistory(run, repo, newestFirst[0]!)).toEqual([newestFirst[1]!, newestFirst[2]!, newestFirst[4]!, newestFirst[8]!]);
+      // A line that ends inside the reach adds its root, which a young repo may share and nothing else.
+      expect(await sampleBaseHistory(run, repo, newestFirst[0]!))
+        .toEqual([newestFirst[1]!, newestFirst[2]!, newestFirst[4]!, newestFirst[8]!, newestFirst[9]!]);
+      expect(await sampleBaseHistory(run, repo, commits[3]!)).toEqual([commits[2]!, commits[1]!, commits[0]!]);
+      expect(await sampleBaseHistory(run, repo, commits[4]!)).toEqual([commits[3]!, commits[2]!, commits[0]!]);
       // The root has no history behind it.
       expect(await sampleBaseHistory(run, repo, commits[0]!)).toEqual([]);
       expect(await sampleBaseHistory(run, repo, "f".repeat(40))).toEqual([]);
@@ -57,12 +61,12 @@ describe("the commits a move carries", () => {
       await git(behind, "gc", "-q", "--prune=now");
       const base = commits[9]!;
       const history = await sampleBaseHistory(run, repo, base);
-      // Distances 1, 2, 4, 8 behind commit 9 are commits 8, 7, 5 and 1: the newest it has is 5.
+      // Distances 1, 2, 4, 8 behind commit 9 are commits 8, 7, 5 and 1 (then the root): the newest it has is 5.
       expect(await newestSharedCommit(run, behind, base, history)).toBe(commits[5]!);
       // A clone with the base starts from the base.
       expect(await newestSharedCommit(run, repo, base, history)).toBe(base);
       // An unrelated repository shares nothing.
-      const other = await repoWithCommits(join(dir, "other"), 1);
+      const other = await repoWithCommits(join(dir, "other"), 1, "unrelated");
       expect(await newestSharedCommit(run, other.repo, base, history)).toBeNull();
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
@@ -106,6 +110,43 @@ describe("the commits a move carries", () => {
       const again = join(dir, "again.bundle");
       await createAgentBundle(run, repo, "worker-1", shared!, again);
       expect(await importAgentBundle(run, behind, "worker-1", again)).toBe(next);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("a carry changes only the hidden ref, and only once every check passed", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-")));
+    try {
+      const { repo, commits } = await repoWithCommits(dir, 4);
+      const commit = (cwd: string, message: string) =>
+        git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", message);
+      const clone = join(dir, "clone");
+      await run(["git", "clone", "-q", "--no-local", repo, clone]);
+      await git(repo, "checkout", "-q", "-b", "agent/worker-1", commits[3]!);
+      await commit(repo, "agent 1");
+      const head = await git(repo, "rev-parse", "HEAD");
+      await git(repo, "checkout", "-q", "-b", "side", commits[1]!);
+      await commit(repo, "side");
+      const side = await git(repo, "rev-parse", "HEAD");
+      await git(repo, "checkout", "-q", "main");
+      const refs = async () => (await git(clone, "for-each-ref", "--format=%(refname) %(objectname)")).split("\n").sort();
+      const config = () => git(clone, "config", "--local", "--list");
+      const [refsBefore, configBefore] = [await refs(), await config()];
+
+      const file = join(dir, "worker-1.bundle");
+      expect(await createAgentBundle(run, repo, "worker-1", commits[3]!, file)).toEqual({ head, empty: false });
+      // Another head than the one announced: refused before any ref changes.
+      await expect(importAgentBundle(run, clone, "worker-1", file, { expectedHead: commits[3]! })).rejects.toThrow("The commits of worker-1 did not arrive whole");
+      // A pairing gone right before the update: refused, nothing changed.
+      await expect(importAgentBundle(run, clone, "worker-1", file, {
+        beforeUpdate: async () => { throw new Error("Machine is no longer paired"); },
+      })).rejects.toThrow("Machine is no longer paired");
+      expect(await refs()).toEqual(refsBefore);
+      expect(await importAgentBundle(run, clone, "worker-1", file, { expectedHead: head })).toBe(head);
+      expect(await refs()).toEqual([...refsBefore, `${incomingCommitsRef("worker-1")} ${head}`].sort());
+      expect(await config()).toBe(configBefore);
+      // A start that is not in the agent's history is refused before anything is bundled.
+      await expect(createAgentBundle(run, repo, "worker-1", side, join(dir, "side.bundle")))
+        .rejects.toThrow(`Commit ${side.slice(0, 10)} is not in the history of agent/worker-1`);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 

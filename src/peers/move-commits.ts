@@ -21,7 +21,8 @@ export const MAX_SAMPLED_COMMITS = Math.log2(MAX_SAMPLE_DEPTH) + 1;
  * {@link MAX_SAMPLE_DEPTH} behind it, newest first, as far back as the line
  * goes. A receiving machine that lacks `base` usually has one of the newest:
  * the commits in between are what a move carries besides the agent's own.
- * Empty when git cannot list them.
+ * A line that ends inside that reach adds its oldest commit (the root), which
+ * a young repo may share and nothing else. Empty when git cannot list them.
  */
 export async function sampleBaseHistory(run: RunCommand, gitDir: string, base: string, signal?: AbortSignal): Promise<string[]> {
   const listed = await run(["git", "-C", gitDir, "rev-list", "--first-parent", `--max-count=${MAX_SAMPLE_DEPTH + 1}`, base], signal);
@@ -29,6 +30,8 @@ export async function sampleBaseHistory(run: RunCommand, gitDir: string, base: s
   const line = listed.stdout.split("\n").filter(commit => OBJECT_ID.test(commit));
   const sample: string[] = [];
   for (let distance = 1; distance < line.length; distance *= 2) sample.push(line[distance]!);
+  const oldest = line.at(-1);
+  if (line.length > 1 && line.length <= MAX_SAMPLE_DEPTH && sample.at(-1) !== oldest) sample.push(oldest!);
   return sample;
 }
 
@@ -62,42 +65,78 @@ export const incomingCommitsRef = (id: string): string => `refs/itsybitsy/incomi
 /** The largest bundle a move carries. */
 export const MAX_MOVE_BUNDLE_BYTES = 256 * 1024 * 1024;
 
+export const bundleTooLarge = (id: string): string => `The commits of ${id} make a bundle over ${MAX_MOVE_BUNDLE_BYTES / 1024 / 1024} MiB`;
+
+/** The head of agent `id`'s branch in bundle `file`, which must hold exactly that branch. */
+async function bundleHead(run: RunCommand, repoPath: string, id: string, file: string, signal?: AbortSignal): Promise<string> {
+  const listed = await run(["git", "-C", repoPath, "bundle", "list-heads", file], signal);
+  const heads = listed.stdout.split("\n").filter(Boolean);
+  const match = listed.exitCode === 0 && heads.length === 1 ? /^([0-9a-f]{40}|[0-9a-f]{64}) (\S+)$/.exec(heads[0]!) : null;
+  if (!match || match[2] !== agentBranchRef(id)) throw new Error(`The bundle does not hold exactly the branch of ${id}`);
+  return match[1]!;
+}
+
 /**
  * Bundle agent `id`'s branch in `repoPath`, with every commit after `shared`,
- * into `file`. `empty` (and no file) when the branch adds no commit after
- * `shared`, which the receiving machine then already has.
+ * into `file`. `shared` must be in the branch's history. `empty` (and no
+ * file) when the branch adds no commit after `shared`, which the receiving
+ * machine then already has. The head is the one the bundle holds: the branch
+ * can move while git packs it.
  */
 export async function createAgentBundle(run: RunCommand, repoPath: string, id: string, shared: string, file: string,
   signal?: AbortSignal): Promise<{ head: string; empty: boolean }> {
   const ref = agentBranchRef(id);
-  const head = (await run(["git", "-C", repoPath, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], signal)).stdout.trim();
-  if (!OBJECT_ID.test(head)) throw new Error(`Branch agent/${id} was not found`);
-  if ((await run(["git", "-C", repoPath, "merge-base", "--is-ancestor", head, shared], signal)).exitCode === 0) return { head, empty: true };
+  const tip = (await run(["git", "-C", repoPath, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], signal)).stdout.trim();
+  if (!OBJECT_ID.test(tip)) throw new Error(`Branch agent/${id} was not found`);
+  // `merge-base --is-ancestor` exits 1 for "no"; any other failure is git's.
+  const covered = (await run(["git", "-C", repoPath, "merge-base", "--is-ancestor", tip, shared], signal)).exitCode;
+  if (covered === 0) return { head: tip, empty: true };
+  const behind = covered === 1 ? (await run(["git", "-C", repoPath, "merge-base", "--is-ancestor", shared, tip], signal)).exitCode : covered;
+  if (behind === 1) throw new Error(`Commit ${shared.slice(0, 10)} is not in the history of agent/${id}`);
+  if (behind !== 0) throw new Error(`Could not find commit ${shared.slice(0, 10)} in the history of agent/${id}`);
+  // The new objects' size on disk, before git writes a bundle of them (git
+  // 2.38 and later; an older git leaves the check to the finished file).
+  const usage = await run(["git", "-C", repoPath, "rev-list", "--objects", "--disk-usage", tip, `^${shared}`], signal);
+  if (usage.exitCode === 0 && Number(usage.stdout.trim()) > MAX_MOVE_BUNDLE_BYTES) throw new Error(bundleTooLarge(id));
   const made = await run(["git", "-C", repoPath, "bundle", "create", "-q", file, ref, `^${shared}`], signal);
   if (made.exitCode !== 0) throw new Error(`Could not bundle the commits of ${id}`);
-  return { head, empty: false };
+  return { head: await bundleHead(run, repoPath, id, file, signal), empty: false };
+}
+
+export interface ImportOptions {
+  /** The head the other machine announced; a bundle that holds another is refused before any ref changes. */
+  expectedHead?: string;
+  /** Run right before the ref is updated, every check passed: a pairing or requester that is gone throws. */
+  beforeUpdate?: () => Promise<void>;
 }
 
 /**
- * Fetch a bundle that holds exactly agent `id`'s branch into
- * {@link incomingCommitsRef} in `repoPath`, replacing an earlier one, after
- * checking that the repo has every commit the bundle starts from. Returns the
- * branch's head as it arrived.
+ * Store a bundle that holds exactly agent `id`'s branch in `repoPath`, and
+ * point {@link incomingCommitsRef} at its head, replacing an earlier one.
+ * Returns that head. The repo must have every commit the bundle starts from.
+ * `git bundle unbundle` only adds the objects: unlike a fetch, it touches no
+ * other ref, no submodule and no remote. The head must then be a commit whose
+ * history is all here, and only then does the ref change.
  */
-export async function importAgentBundle(run: RunCommand, repoPath: string, id: string, file: string, signal?: AbortSignal): Promise<string> {
+export async function importAgentBundle(run: RunCommand, repoPath: string, id: string, file: string, options: ImportOptions = {},
+  signal?: AbortSignal): Promise<string> {
   if ((await run(["git", "-C", repoPath, "bundle", "verify", "-q", file], signal)).exitCode !== 0) {
     throw new Error("The bundle starts from commits this repo does not have");
   }
-  const ref = agentBranchRef(id);
-  const listed = await run(["git", "-C", repoPath, "bundle", "list-heads", file], signal);
-  const heads = listed.stdout.split("\n").filter(Boolean);
-  const match = listed.exitCode === 0 && heads.length === 1 ? /^([0-9a-f]{40}|[0-9a-f]{64}) (\S+)$/.exec(heads[0]!) : null;
-  if (!match || match[2] !== ref) throw new Error(`The bundle does not hold exactly the branch of ${id}`);
-  const target = incomingCommitsRef(id);
-  if ((await run(["git", "-C", repoPath, "fetch", "-q", "--no-tags", "--no-write-fetch-head", file, `+${ref}:${target}`], signal)).exitCode !== 0) {
-    throw new Error(`Could not fetch the commits of ${id} from the bundle`);
+  const head = await bundleHead(run, repoPath, id, file, signal);
+  const whole = `The commits of ${id} did not arrive whole`;
+  if (options.expectedHead !== undefined && head !== options.expectedHead) throw new Error(whole);
+  if ((await run(["git", "-C", repoPath, "bundle", "unbundle", file], signal)).exitCode !== 0) {
+    throw new Error(`Could not store the commits of ${id} from the bundle`);
   }
-  const head = (await run(["git", "-C", repoPath, "rev-parse", "--verify", "--quiet", `${target}^{commit}`], signal)).stdout.trim();
-  if (head !== match[1]) throw new Error(`The commits of ${id} did not arrive whole`);
+  if ((await run(["git", "-C", repoPath, "cat-file", "-t", head], signal)).stdout.trim() !== "commit") throw new Error(whole);
+  // Every object the head reaches, down to the history the repo's refs already hold.
+  if ((await run(["git", "-C", repoPath, "rev-list", "--objects", "--quiet", head, "--not", "--all"], signal)).exitCode !== 0) throw new Error(whole);
+  await options.beforeUpdate?.();
+  signal?.throwIfAborted();
+  const target = incomingCommitsRef(id);
+  if ((await run(["git", "-C", repoPath, "update-ref", target, head], signal)).exitCode !== 0) {
+    throw new Error(`Could not keep the commits of ${id} as ${target}`);
+  }
   return head;
 }

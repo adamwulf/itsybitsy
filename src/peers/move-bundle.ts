@@ -1,11 +1,12 @@
-import { mkdir, mkdtemp, open, rm, stat } from "fs/promises";
+import { mkdir, mkdtemp, open, readdir, rm, stat, type FileHandle } from "fs/promises";
 import { join } from "path";
+import { metadataCli } from "../agent-cli";
 import type { Agent } from "../agents";
 import { isStoredRepoName, type RepoEntry } from "../registry";
 import * as runtimeNames from "../runtime-names";
 import { isValidAgentId } from "../validation";
 import {
-  createAgentBundle, importAgentBundle, incomingCommitsRef, MAX_MOVE_BUNDLE_BYTES, OBJECT_ID, type RunCommand,
+  bundleTooLarge, createAgentBundle, importAgentBundle, incomingCommitsRef, MAX_MOVE_BUNDLE_BYTES, OBJECT_ID, type RunCommand,
 } from "./move-commits";
 import { requireSendFin, streamFileBody, type FileBodyOptions } from "./send-frame";
 
@@ -13,8 +14,9 @@ import { requireSendFin, streamFileBody, type FileBodyOptions } from "./send-fra
  * Carrying an agent's commits to a paired machine as a git bundle over the
  * trusted link (SPEC §20.4 "Carrying commits"), in either direction: `move-bundle`
  * pushes a bundle from the machine that has the agent, and `move-bundle-fetch`
- * pulls one from it. The receiving machine fetches the bundle into a hidden
- * ref, `refs/itsybitsy/incoming/<id>`, until a move places it.
+ * pulls one from it. The receiving machine stores the bundle's objects and
+ * keeps its head under a hidden ref, `refs/itsybitsy/incoming/<id>`, until a
+ * move places it.
  */
 
 export const MOVE_BUNDLE_OP = "move-bundle";
@@ -68,18 +70,79 @@ export function parseCarriedCommits(raw: Record<string, unknown>, id: string): C
   return { head, ref };
 }
 
-/** The one repo registered under registry name `name` here, ignoring case. */
-async function registeredRepo(deps: Pick<MoveBundleDeps, "listRepos">, name: string): Promise<RepoEntry> {
-  const matching = (await deps.listRepos()).filter(repo => repo.name.toLowerCase() === name.toLowerCase());
-  if (matching.length !== 1) throw new Error("Repo is not uniquely registered on this machine");
-  return matching[0]!;
+/**
+ * How long one silent git phase of a carry may take: building a bundle, or
+ * storing one. Under the requester's 60 s wait for progress, so a slow phase
+ * ends as its own failure, and frees the bundle slot, before that wait does.
+ */
+export const MOVE_BUNDLE_PHASE_DEADLINE_MS = 45_000;
+
+type Timer = (ms: number, callback: () => void) => () => void;
+const defaultTimer: Timer = (ms, callback) => {
+  const timer = setTimeout(callback, ms);
+  return () => clearTimeout(timer);
+};
+
+/** `work` under {@link MOVE_BUNDLE_PHASE_DEADLINE_MS}: past it, its git is stopped and it fails as `what` taking too long. */
+export async function withinPhaseDeadline<T>(what: string, work: (signal: AbortSignal) => Promise<T>, signal?: AbortSignal,
+  setTimer: Timer = defaultTimer): Promise<T> {
+  const deadline = new AbortController();
+  const stop = setTimer(MOVE_BUNDLE_PHASE_DEADLINE_MS,
+    () => deadline.abort(new Error(`${what} took longer than ${MOVE_BUNDLE_PHASE_DEADLINE_MS / 1000} s`)));
+  try {
+    return await work(signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal);
+  } catch (err) {
+    // A stopped git fails as itself; the deadline is why.
+    if (deadline.signal.aborted && !signal?.aborted) throw deadline.signal.reason;
+    throw err;
+  } finally { stop(); }
 }
 
-/** A fresh scratch folder for one bundle under the repo's runtime folder; the caller removes it. */
+/**
+ * The one repo registered under registry name `name` here, ignoring case,
+ * which must still be a repo of its own at its registered path: one that is
+ * gone is neither recreated by the scratch folder nor taken for a repo that
+ * encloses its path.
+ */
+async function registeredRepo(deps: Pick<MoveBundleDeps, "listRepos" | "run">, name: string, signal?: AbortSignal): Promise<RepoEntry> {
+  const matching = (await deps.listRepos()).filter(repo => repo.name.toLowerCase() === name.toLowerCase());
+  if (matching.length !== 1) throw new Error("Repo is not uniquely registered on this machine");
+  const repo = matching[0]!;
+  const top = await deps.run(["git", "-C", repo.path, "rev-parse", "--show-toplevel"], signal);
+  const [found, registered] = await Promise.all([
+    top.exitCode === 0 ? stat(top.stdout.trim()).catch(() => null) : null, stat(repo.path).catch(() => null)]);
+  if (!found || !registered || found.dev !== registered.dev || found.ino !== registered.ino) {
+    throw new Error(`Repo ${repo.name} is not at its registered path on this machine`);
+  }
+  return repo;
+}
+
+/** How old a bundle's scratch folder is when only an ib watch that died mid-carry can have left it. */
+const STALE_SCRATCH_MS = 60 * 60 * 1000;
+
+/**
+ * A fresh scratch folder for one bundle under the repo's runtime folder; the
+ * caller removes it. Folders an hour old are removed first.
+ */
 async function bundleScratch(repoPath: string): Promise<string> {
   const root = join(runtimeNames.runtimeDir(repoPath), "move-bundles");
   await mkdir(root, { recursive: true, mode: 0o700 });
+  for (const name of await readdir(root).catch(() => [])) {
+    if (!name.startsWith("bundle-")) continue;
+    const dir = join(root, name);
+    const info = await stat(dir).catch(() => null);
+    if (info && Date.now() - info.mtimeMs > STALE_SCRATCH_MS) await rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
   return mkdtemp(join(root, "bundle-"));
+}
+
+/** Write all of `chunk`: a write can be short on a nearly full volume. */
+async function writeWhole(handle: FileHandle, chunk: Uint8Array): Promise<void> {
+  for (let at = 0; at < chunk.length;) {
+    const { bytesWritten } = await handle.write(chunk, at, chunk.length - at);
+    if (bytesWritten <= 0) throw new Error("Could not write the bundle");
+    at += bytesWritten;
+  }
 }
 
 /**
@@ -89,19 +152,27 @@ async function bundleScratch(repoPath: string): Promise<string> {
  */
 export interface BuiltBundle { head: string; file: string | null; size: number; dir: string; cleanup(): Promise<void> }
 
-/** Bundle agent `id`'s commits after `shared`, on the machine that has the agent. */
-export async function bundleAgentCommits(request: MoveBundleRequest, deps: MoveBundleDeps, signal?: AbortSignal): Promise<BuiltBundle> {
-  const repo = await registeredRepo(deps, request.repo);
+/**
+ * Bundle agent `id`'s commits after `shared`, on the machine that has the
+ * agent, which must be a Claude agent (only those move), within the phase
+ * deadline.
+ */
+export async function bundleAgentCommits(request: MoveBundleRequest, deps: MoveBundleDeps, signal?: AbortSignal,
+  setTimer?: Timer): Promise<BuiltBundle> {
+  const repo = await registeredRepo(deps, request.repo, signal);
   const { agent } = await deps.resolveAgent(request.id, repo);
   if (!agent || agent.id !== request.id) throw new Error(`Agent not found: ${request.id}`);
+  const cli = metadataCli(agent.meta.model);
+  if (cli !== "claude") throw new Error(`Only Claude agents can move; ${agent.id} runs ${cli ?? "an unknown CLI"}`);
   const dir = await bundleScratch(repo.path);
   const cleanup = () => rm(dir, { recursive: true, force: true });
   try {
     const file = join(dir, "0");
-    const created = await createAgentBundle(deps.run, repo.path, request.id, request.shared, file, signal);
+    const created = await withinPhaseDeadline(`Bundling the commits of ${request.id}`,
+      stopping => createAgentBundle(deps.run, repo.path, request.id, request.shared, file, stopping), signal, setTimer);
     if (created.empty) return { head: created.head, file: null, size: 0, dir, cleanup };
     const { size } = await stat(file);
-    if (size > MAX_MOVE_BUNDLE_BYTES) throw new Error(`The commits of ${request.id} make a bundle over ${MAX_MOVE_BUNDLE_BYTES / 1024 / 1024} MiB`);
+    if (size > MAX_MOVE_BUNDLE_BYTES) throw new Error(bundleTooLarge(request.id));
     return { head: created.head, file, size, dir, cleanup };
   } catch (err) {
     await cleanup();
@@ -120,7 +191,7 @@ export async function receiveBundleFile<T>(repoPath: string, size: number, sha25
     const file = join(dir, "bundle");
     const handle = await open(file, "wx", 0o600);
     let digest: string;
-    try { digest = await streamFileBody(body, size, async chunk => { await handle.write(chunk); }, options); }
+    try { digest = await streamFileBody(body, size, chunk => writeWhole(handle, chunk), options); }
     finally { await handle.close(); }
     if (digest !== sha256) throw new Error("The bundle arrived damaged (SHA-256 mismatch)");
     await requireSendFin(body, options);
@@ -134,38 +205,53 @@ type FileBodyStream = { read(limit: number): Promise<Uint8Array> };
 
 /**
  * The receiving machine's side of a push: the header's repo must be
- * registered here once; the body is checked and, with the pairing still
- * held, fetched into the hidden ref.
+ * registered here once; the body is checked and stored, and the hidden ref
+ * updated only while the pairing still holds.
  */
 export async function receiveMoveBundle(header: MoveBundleHeader, body: FileBodyStream, options: FileBodyOptions,
   stillPaired: () => Promise<boolean>, deps: MoveBundleDeps): Promise<CarriedCommits> {
-  const repo = await registeredRepo(deps, header.repo);
+  const repo = await registeredRepo(deps, header.repo, options.signal);
   return receiveBundleFile(repo.path, header.size, header.sha256, body, options, async file => {
-    if (!await stillPaired()) throw new Error("Machine is no longer paired");
-    const head = await importAgentBundle(deps.run, repo.path, header.id, file, options.signal);
+    const head = await withinPhaseDeadline(`Storing the commits of ${header.id}`, stopping => importAgentBundle(deps.run, repo.path, header.id, file, {
+      beforeUpdate: async () => { if (!await stillPaired()) throw new Error("Machine is no longer paired"); },
+    }, stopping), options.signal, options.setTimer);
     return { head, ref: incomingCommitsRef(header.id) };
   });
+}
+
+export interface PullOptions {
+  signal?: AbortSignal;
+  setTimer?: Timer;
+  /** Run right before the hidden ref is updated: a pairing or requester that is gone throws. */
+  beforeUpdate?: () => Promise<void>;
 }
 
 /**
  * The pulling machine's side: `fetch` writes the bundle's body to the sink
  * it is given (a scratch file in this machine's registered repo `repoName`)
- * and returns the head and size the other machine announced. The file is then
- * fetched into the hidden ref; size 0 carries nothing.
+ * and returns the head and size the other machine announced. A bundle that
+ * holds that head is stored and the hidden ref updated. Size 0 carries
+ * nothing: the announced head must then already be here, in `shared`'s history.
  */
-export async function pullAgentBundle(repoName: string, id: string, deps: MoveBundleDeps,
-  fetch: (sink: (chunk: Uint8Array) => Promise<void>) => Promise<{ head: string; size: number }>, signal?: AbortSignal): Promise<CarriedCommits> {
-  const repo = await registeredRepo(deps, repoName);
+export async function pullAgentBundle(repoName: string, id: string, shared: string, deps: MoveBundleDeps,
+  fetch: (sink: (chunk: Uint8Array) => Promise<void>) => Promise<{ head: string; size: number }>, options: PullOptions = {}): Promise<CarriedCommits> {
+  const { signal } = options;
+  const repo = await registeredRepo(deps, repoName, signal);
   const dir = await bundleScratch(repo.path);
   try {
     const file = join(dir, "bundle");
     const handle = await open(file, "wx", 0o600);
     let announced: { head: string; size: number };
-    try { announced = await fetch(async chunk => { await handle.write(chunk); }); }
+    try { announced = await fetch(chunk => writeWhole(handle, chunk)); }
     finally { await handle.close(); }
-    if (announced.size === 0) return { head: announced.head, ref: null };
-    const head = await importAgentBundle(deps.run, repo.path, id, file, signal);
-    if (head !== announced.head) throw new Error(`The commits of ${id} did not arrive whole`);
+    if (announced.size === 0) {
+      const here = await deps.run(["git", "-C", repo.path, "merge-base", "--is-ancestor", announced.head, shared], signal);
+      if (here.exitCode !== 0) throw new Error(`The commits of ${id} are not all here (head ${announced.head.slice(0, 10)})`);
+      return { head: announced.head, ref: null };
+    }
+    const head = await withinPhaseDeadline(`Storing the commits of ${id}`, stopping => importAgentBundle(deps.run, repo.path, id, file, {
+      expectedHead: announced.head, beforeUpdate: options.beforeUpdate,
+    }, stopping), signal, options.setTimer);
     return { head, ref: incomingCommitsRef(id) };
   } finally {
     await rm(dir, { recursive: true, force: true });

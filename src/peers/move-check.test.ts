@@ -89,7 +89,7 @@ function deps(options: {
 
 const worktreeOf = (id: string) => `${REPO.path}/.itsybitsy/agents/${id}/repo`;
 const branches = (id: string) => `git -C ${worktreeOf(id)} for-each-ref --format=%(refname) refs/heads/main refs/heads/master`;
-const mergeBase = (id: string, branch = "main") => `git -C ${worktreeOf(id)} merge-base HEAD refs/heads/${branch}`;
+const mergeBase = (id: string, branch = "main") => `git -C ${worktreeOf(id)} merge-base refs/heads/agent/${id} refs/heads/${branch}`;
 const movable = (id: string) => ({
   [branches(id)]: { stdout: "refs/heads/main\n", exitCode: 0 },
   [mergeBase(id)]: { stdout: `${BASE}\n`, exitCode: 0 },
@@ -110,7 +110,8 @@ describe("checkMoveSource", () => {
     const line = Array.from({ length: 6 }, (_, n) => n.toString(16).repeat(40));
     const revList = `git -C ${worktreeOf("worker-1")} rev-list --first-parent --max-count=1025 ${BASE}`;
     const { deps: d } = deps({ agents: [worker], commands: { ...movable("worker-1"), [revList]: { stdout: `${line.join("\n")}\n`, exitCode: 0 } } });
-    expect((await checkMoveSource(worker, d)).agent?.history).toEqual([line[1]!, line[2]!, line[4]!]);
+    // The line ends inside the reach: its root comes last.
+    expect((await checkMoveSource(worker, d)).agent?.history).toEqual([line[1]!, line[2]!, line[4]!, line[5]!]);
   });
 
   test("uses master only when git lists no main", async () => {
@@ -540,11 +541,14 @@ describe("wire", () => {
       [{ role: "target", agent: { ...facts, history: ["HEAD"] } }, "Invalid agent description"],
       [{ role: "target", agent: { ...facts, history: Array(12).fill(BASE) } }, "Invalid agent description"],
       [{ role: "target", agent: { ...facts, base: null, history: [BASE] } }, "Invalid agent description"],
-      [{ role: "target", agent: { ...facts, history: undefined } }, "Invalid agent description"],
+      [{ role: "target", agent: { ...facts, history: {} } }, "Invalid agent description"],
       [{ role: "constructor" }, "Unknown move-check role"],
     ] as const) {
       expect(() => parseMoveCheckRequest(raw as Record<string, unknown>)).toThrow(error);
     }
+    // An ib from before bundles sends its merge base without a sample: the base alone is checked.
+    const { history: _, ...older } = facts;
+    expect(parseMoveCheckRequest({ role: "target", agent: older })).toEqual({ role: "target", agent: { ...older, history: [] } });
   });
 
   test("replies: lines are cleaned and capped, and the agent appears exactly for a source check", () => {
@@ -554,8 +558,9 @@ describe("wire", () => {
     expect((encoded.problems as string[])[1]!.length).toBe(MAX_MOVE_CHECK_LINE_CHARS);
     expect(parseMoveCheckReply(encoded, source)).toEqual({ problems: encoded.problems as string[], warnings: [], agent: null });
     expect(parseMoveCheckReply({ problems: [], warnings: [], agent: facts }, source)).toEqual({ problems: [], warnings: [], agent: facts });
-    // An ib from before bundles names no shared commit: it reads as none.
-    expect(parseMoveCheckReply({ problems: [], warnings: [] }, target)).toEqual({ problems: [], warnings: [], shared: null });
+    // An ib from before bundles names no shared commit: it stays absent, which a carry reads as that ib.
+    expect(parseMoveCheckReply({ problems: [], warnings: [] }, target)).toEqual({ problems: [], warnings: [] });
+    expect(parseMoveCheckReply({ problems: [], warnings: [], shared: null }, target)).toEqual({ problems: [], warnings: [], shared: null });
     expect(parseMoveCheckReply({ problems: [], warnings: [], shared: BASE }, target)).toEqual({ problems: [], warnings: [], shared: BASE });
     expect(parseMoveCheckReply({ problems: [], warnings: [], shared: "HEAD" }, target)).toBeNull();
     expect(parseMoveCheckReply({ problems: [], warnings: [], agent: facts }, target)).toBeNull();

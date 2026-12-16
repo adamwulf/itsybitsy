@@ -8,7 +8,9 @@
  *   owns its body; or a `watch-log` copy (`ib export-logs`): the requester's
  *   receipt of the reply from its header, and the responder's reply write
  *   (service.ts `fetchWatchLog`, peer-link.ts `serveWatchLog`), or a publish
- *   of agent types and SSH files. It logs one line when the transfer starts and one when it ends: ok or
+ *   of agent types and SSH files, or a carry of an agent's commits on either
+ *   side (service.ts `carryMoveCommits`, peer-link.ts's `move-bundle`
+ *   receiver and `serveMoveBundleFetch`). It logs one line when the transfer starts and one when it ends: ok or
  *   failed with the reason, bytes moved, elapsed seconds and average KB/s.
  *   Nothing is logged per chunk.
  * - Each progress report (a body chunk QUIC accepted for sending or one

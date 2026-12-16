@@ -6,7 +6,7 @@ import type { Agent } from "../agents";
 import type { RepoEntry } from "../registry";
 import { hashFile } from "./attachment-manifest";
 import { irohAddonLoaderCtx } from "./iroh";
-import { bundleAgentCommits, MOVE_BUNDLE_OP, pullAgentBundle, receiveMoveBundle, type MoveBundleDeps } from "./move-bundle";
+import { bundleAgentCommits, MOVE_BUNDLE_OP, MOVE_BUNDLE_PHASE_DEADLINE_MS, pullAgentBundle, receiveMoveBundle, type MoveBundleDeps } from "./move-bundle";
 import { importAgentBundle, incomingCommitsRef, type RunCommand } from "./move-commits";
 import { PEER_CLOSE, PeerErrorReply, requestMoveBundle, requestMoveBundleFetch, serveTrustedConnection } from "./peer-link";
 import { createFakeClock, createMemoryLink } from "./test-pair-transport";
@@ -64,7 +64,7 @@ async function machines(dir: string) {
 function depsFor(repoPath: string): MoveBundleDeps {
   return {
     listRepos: async () => [{ path: repoPath, name: "app" } as RepoEntry],
-    resolveAgent: async id => ({ agent: id === "worker-1" ? { id } as Agent : null }),
+    resolveAgent: async id => ({ agent: id === "worker-1" ? { id, meta: {} } as Agent : null }),
     run,
   };
 }
@@ -135,7 +135,7 @@ describe("carrying commits over the trusted link", () => {
     // B has the agent this time; A pulls into its copy behind.
     const side = serve(source);
     try {
-      const carried = await pullAgentBundle("app", "worker-1", depsFor(target),
+      const carried = await pullAgentBundle("app", "worker-1", main[1]!, depsFor(target),
         sink => requestMoveBundleFetch(side.link.a, { repo: "app", id: "worker-1", shared: main[1]! }, sink, "laptop-b", side.clock.setTimer));
       expect(carried).toEqual({ head, ref: incomingCommitsRef("worker-1") });
       expect(await git(target, "rev-parse", incomingCommitsRef("worker-1"))).toBe(head);
@@ -147,6 +147,10 @@ describe("carrying commits over the trusted link", () => {
       // An agent it does not have is refused before any body.
       await expect(requestMoveBundleFetch(side.link.a, { repo: "app", id: "worker-2", shared: main[1]! }, async () => {}, "laptop-b", side.clock.setTimer))
         .rejects.toThrow(new PeerErrorReply("Agent not found: worker-2"));
+      // "Nothing to carry" is believed only for a head already here, in the shared commit's history.
+      const unknown = "c".repeat(40);
+      await expect(pullAgentBundle("app", "worker-1", main[1]!, depsFor(target), async () => ({ head: unknown, size: 0 })))
+        .rejects.toThrow(`The commits of worker-1 are not all here (head ${unknown.slice(0, 10)})`);
     } finally {
       side.link.a.close(PEER_CLOSE.done, "done");
       await side.done;
@@ -178,6 +182,47 @@ describe("carrying commits over the trusted link", () => {
       } finally { await bundle.cleanup(); }
       link.a.close(PEER_CLOSE.done, "done");
     } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("a bundle that takes longer than the phase deadline is refused, and the slot is free for the next", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    const { source, main, head } = await machines(dir);
+    const link = createMemoryLink(ID_A, ID_B);
+    const clock = createFakeClock();
+    let hang = true;
+    const started = Promise.withResolvers<void>();
+    // The first `git bundle create` runs until it is stopped, as a slow pack or a requester that is gone would leave it.
+    const slow: RunCommand = async (cmd, signal) => {
+      if (hang && cmd.includes("bundle") && cmd.includes("create")) {
+        hang = false;
+        started.resolve();
+        await new Promise<void>(resolve => signal?.addEventListener("abort", () => resolve(), { once: true }));
+        return { stdout: "", stderr: "killed", exitCode: 137 };
+      }
+      return run(cmd, signal);
+    };
+    const deps = { ...depsFor(source), run: slow };
+    const done = serveTrustedConnection(link.b, {
+      setTimer: clock.setTimer, now: clock.now, peerName: async () => "Alice",
+      snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+      bundleAgentCommits: (request, signal) => bundleAgentCommits(request, deps, signal, clock.setTimer),
+      log: () => {},
+    });
+    try {
+      const request = { repo: "app", id: "worker-1", shared: main[1]! };
+      const first = requestMoveBundleFetch(link.a, request, async () => {}, "laptop-b", clock.setTimer).catch((err: Error) => err);
+      await started.promise;
+      clock.advance(MOVE_BUNDLE_PHASE_DEADLINE_MS);
+      expect(await first).toEqual(new PeerErrorReply(`Bundling the commits of worker-1 took longer than ${MOVE_BUNDLE_PHASE_DEADLINE_MS / 1000} s`));
+      let bytes = 0;
+      const second = await requestMoveBundleFetch(link.a, request, async chunk => { bytes += chunk.length; }, "laptop-b", clock.setTimer);
+      expect(second.head).toBe(head);
+      expect(bytes).toBe(second.size);
+    } finally {
+      link.a.close(PEER_CLOSE.done, "done");
+      await done;
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("importing checks the bundle against the repo it lands in", async () => {

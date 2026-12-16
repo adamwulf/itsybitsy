@@ -27,6 +27,7 @@ import {
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { checkWorktreeCleanliness, getAgentCommitCount, getWorktreeHead, gitStatusSpawnCtx, type GitStatusRunner } from "../git-status";
 import { diffAgent, diffStatusSpawnCtx, statusAgent, type DiffStatusRunner, type IbCommandResult } from "../ib-commands";
+import { killProcessGroup, processGroupGone } from "../process-group";
 import { resolvePathsConfig } from "../sandbox";
 import type { SpawnFn, SpawnResult } from "../types";
 import { PEER_MAX_REPLY_BYTES } from "./transfer-limits";
@@ -173,32 +174,6 @@ const GIT_READ_BOUNDS: GitReadBounds = { deadlineMs: PEER_GIT_DEADLINE_MS, maxBy
 /** How long a stop waits, once git is reaped, for the rest of its process group (the helpers it started) to be gone. */
 export const GIT_GROUP_EXIT_WAIT_MS = 2_000;
 
-/**
- * SIGKILL the process group `proc` leads (it was spawned `detached`), then
- * `proc` itself, for a spawn that gave it no group of its own.
- */
-function killProcessGroup(proc: SpawnResult): void {
-  if (proc.pid !== undefined) {
-    try { process.kill(-proc.pid, "SIGKILL"); } catch { /* no such group: it is gone, or the spawn made none */ }
-  }
-  proc.kill?.("SIGKILL");
-}
-
-/** Whether the process group `pgid` has a member left (EPERM: one this process may not signal). */
-function processGroupAlive(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException | null)?.code === "EPERM";
-  }
-}
-
-/** Wait until the process group `pgid` is gone, or `ms` passed. */
-async function processGroupGone(pgid: number, ms: number): Promise<void> {
-  const until = performance.now() + ms;
-  while (processGroupAlive(pgid) && performance.now() < until) await Bun.sleep(10);
-}
 
 /**
  * One command run by {@link BoundedGit.runBounded}: its outputs (each kept

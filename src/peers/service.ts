@@ -78,8 +78,8 @@ import type { AttachmentEntry, SendHeader } from "./send-frame";
 import { PEER_CLOSE, cleanRemoteText, closeQuietly, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestMergePush, requestMoveBundle, requestMoveBundleFetch, requestMoveCheck, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
 import { acceptMoveCheck, localMoveCheckDeps, type MoveCheckDeps, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
 import {
-  bundleAgentCommits, MOVE_BUNDLE_OP, pullAgentBundle, receiveMoveBundle,
-  type CarriedCommits, type MoveBundleDeps, type MoveCommitsRequest,
+  bundleAgentCommits, MOVE_BUNDLE_FETCH_OP, MOVE_BUNDLE_OP, pullAgentBundle, receiveMoveBundle,
+  type CarriedCommits, type MoveBundleDeps, type MoveBundleRequest, type MoveCommitsRequest,
 } from "./move-bundle";
 import { hashFile as hashBundleFile } from "./attachment-manifest";
 import { open as openBundle } from "node:fs/promises";
@@ -1237,23 +1237,56 @@ export class PeerService {
     const conn = this.poller.connectedConnection(peerId);
     if (!conn) throw new Error(`${machine} is disconnected`);
     if (!this.deps.moveBundles) throw new Error("Move bundles are unavailable");
-    const deps = await this.deps.moveBundles();
-    const { direction, ...wanted } = request;
-    if (direction === "pull") {
-      return pullAgentBundle(wanted.repo, wanted.id, deps,
-        sink => requestMoveBundleFetch(conn, wanted, sink, machine, this.deps.setTimer, transfer), transfer?.signal);
-    }
-    const bundle = await bundleAgentCommits(wanted, deps, transfer?.signal);
+    // One bundle at a time in this ib watch, in or out, so two carries never
+    // update the same hidden ref at once.
+    const slot = this.moveBundleSlot;
+    if (slot.busy) throw new Error("Another carry of commits is running in this ib watch; try again");
+    slot.busy = true;
     try {
-      if (bundle.file === null) return { head: bundle.head, ref: null };
-      const handle = await openBundle(bundle.file, "r");
-      let sha256: string;
-      try { sha256 = await hashBundleFile({ handle, size: bundle.size }, transfer?.signal); }
-      finally { await handle.close(); }
-      return await requestMoveBundle(conn, { op: MOVE_BUNDLE_OP, repo: wanted.repo, id: wanted.id, size: bundle.size, sha256 },
-        bundle.dir, machine, this.deps.setTimer, transfer);
-    } finally {
-      await bundle.cleanup();
+      const deps = await this.deps.moveBundles();
+      const { direction, ...wanted } = request;
+      if (direction === "pull") return await this.pullMoveCommits(peerId, name, machine, conn, wanted, deps, transfer);
+      const bundle = await bundleAgentCommits(wanted, deps, transfer?.signal, this.deps.setTimer);
+      try {
+        if (bundle.file === null) return { head: bundle.head, ref: null };
+        const handle = await openBundle(bundle.file, "r");
+        let sha256: string;
+        try { sha256 = await hashBundleFile({ handle, size: bundle.size }, transfer?.signal); }
+        finally { await handle.close(); }
+        const header = { op: MOVE_BUNDLE_OP, repo: wanted.repo, id: wanted.id, size: bundle.size, sha256 } as const;
+        const carried = await this.transfers.track({ peerId, peerName: name, op: MOVE_BUNDLE_OP, direction: "to", files: 1, bytes: bundle.size },
+          progress => requestMoveBundle(conn, header, bundle.dir, machine, this.deps.setTimer, reportingTo(progress, transfer)));
+        if (carried.ref === null || carried.head !== bundle.head) throw new Error(`${machine} did not keep the commits of ${wanted.id} it was sent`);
+        return carried;
+      } finally {
+        await bundle.cleanup();
+      }
+    } finally { slot.busy = false; }
+  }
+
+  /** The pull half of {@link carryMoveCommits}: the paired machine's bundle, stored here once the CLI, the claim and the pairing still hold. */
+  private async pullMoveCommits(peerId: string, name: string, machine: string, conn: PairConnection, wanted: MoveBundleRequest,
+    deps: MoveBundleDeps, transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<CarriedCommits> {
+    await transfer?.verifyClient?.();
+    let active: ActiveTransfer | undefined;
+    try {
+      const carried = await pullAgentBundle(wanted.repo, wanted.id, wanted.shared, deps, sink => requestMoveBundleFetch(conn, wanted, sink, machine, this.deps.setTimer, {
+        signal: transfer?.signal,
+        onHeader: bytes => { active = this.transfers.begin({ peerId, peerName: name, op: MOVE_BUNDLE_FETCH_OP, direction: "from", files: 1, bytes }); },
+        onProgress: bytes => { active?.progress(bytes); transfer?.onProgress?.(bytes); },
+      }), {
+        signal: transfer?.signal, setTimer: this.deps.setTimer,
+        beforeUpdate: async () => {
+          await transfer?.verifyClient?.();
+          transfer?.signal?.throwIfAborted();
+          if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
+        },
+      });
+      active?.ok();
+      return carried;
+    } catch (err) {
+      active?.failed(err);
+      throw err;
     }
   }
 
@@ -1745,7 +1778,7 @@ export class PeerService {
           receiveMoveBundle: this.deps.moveBundles && (async (header, body, options, stillPaired) =>
             receiveMoveBundle(header, body, options, stillPaired, await this.deps.moveBundles!())),
           bundleAgentCommits: this.deps.moveBundles && (async (request, signal) =>
-            bundleAgentCommits(request, await this.deps.moveBundles!(), signal)),
+            bundleAgentCommits(request, await this.deps.moveBundles!(), signal, this.deps.setTimer)),
           notifyMergePush: (peerId, result, signal) => this.notifyMergePush(peerId, result, signal),
           receiveMergePush: (peerId, result) => this.acceptMergePush(peerId, result),
           acknowledgeQuestion: this.deps.remoteQuestions && ((repo, id, readPeerName) =>

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { resetUserHome, setUserHome } from "../home";
 import { waitFor } from "../test-utils";
 import { createPeerOutboxPoll, handoffMoveCheck, handoffMoveCommits, handoffRemoteMessage, handoffUsageScan, handoffWatchLog, peerClaimWindowCtx, textHeader, pollPeerOutbox } from "./peer-outbox";
+import { MOVE_COMMITS_INTERRUPTED } from "./move-check";
 import { MAX_HEADER_BYTES } from "./transfer-limits";
 
 let home: string;
@@ -738,6 +739,16 @@ test("a move check whose ib watch died after claiming it reports no result, not 
   expect(await Bun.file(join(claimed, "result.json")).json()).toEqual({ ok: false, error: "ib watch stopped during the move check" });
 });
 
+test("a carry whose ib watch died after claiming it says the receiving machine may have the commits", async () => {
+  const { client, ready, claimed } = await readyRequest();
+  await Bun.write(join(ready, "request.json"), JSON.stringify({ peer: "peer", moveCommits: { direction: "push", repo: "app", id: "w", shared: "a".repeat(40) } }));
+  await mkdir(join(base, ".claimed"), { recursive: true });
+  await fs.rename(ready, claimed);
+  processStartEpochSecondsCtx.set(pid => pid === process.pid ? 201 : client.start);
+  await createPeerOutboxPoll().recover();
+  expect(await Bun.file(join(claimed, "result.json")).json()).toEqual({ ok: false, error: MOVE_COMMITS_INTERRUPTED });
+});
+
 test("a move check needs ib watch on this machine", async () => {
   expect(await handoffMoveCheck("peer", "laptop-b", { role: "target", agent: MOVE_FACTS }, new AbortController().signal))
     .toMatchObject({ ok: false, exitCode: 1, stderr: "Moving agents needs ib watch running on this machine" });
@@ -749,12 +760,16 @@ test("a carry of an agent's commits goes to ib watch's carrier, with its progres
   const client = handoffMoveCommits("peer", "laptop-b", request, new AbortController().signal);
   await waitFor(async () => (await fs.readdir(base).catch(() => [])).some(name => !name.startsWith(".")));
   const seen: unknown[] = [];
+  const claimedDir = async () => join(base, ".claimed", (await fs.readdir(join(base, ".claimed"))).find(name => !name.startsWith("."))!);
   await createPeerOutboxPoll()(async () => "", () => {}, undefined, undefined, undefined, undefined, undefined, undefined,
     async (peer, carried, transfer) => {
-      seen.push([peer, carried, typeof transfer.onProgress]);
+      seen.push([peer, carried]);
+      // The transfer's progress renews the CLI's wait, as a usage snapshot's does.
+      transfer.onProgress!(4096);
+      await waitFor(async () => (await Bun.file(join(await claimedDir(), "progress")).json().catch(() => null))?.bytes === 4096);
       return JSON.stringify({ head: "b".repeat(40), ref: "refs/itsybitsy/incoming/worker-1" });
     });
-  expect(seen).toEqual([["peer", request, "function"]]);
+  expect(seen).toEqual([["peer", request]]);
   expect(await client).toEqual({
     ok: true, exitCode: 0, stderr: "", stdout: JSON.stringify({ head: "b".repeat(40), ref: "refs/itsybitsy/incoming/worker-1" }),
   });

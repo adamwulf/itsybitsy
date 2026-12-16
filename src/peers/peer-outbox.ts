@@ -1,6 +1,7 @@
 import { parseHandoffLifecycleRequest, lifecycleTimeout, lifecyclePast, type HandoffLifecycleAction, type RemoteLifecycleRequest } from "./remote-lifecycle";
-import { MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_CHECK_TIMEOUT_MS, parseMoveCheckRequest, type MoveCheckRequest } from "./move-check";
+import { MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_CHECK_TIMEOUT_MS, MOVE_COMMITS_INTERRUPTED, parseMoveCheckRequest, type MoveCheckRequest } from "./move-check";
 import { parseMoveCommitsRequest, type MoveCommitsRequest } from "./move-bundle";
+import { incomingCommitsRef } from "./move-commits";
 import { requestLookup } from "../request-lookup";
 import { transferOwnerState, type TransferOwner, finishRecovery, inspectTransferDirectory, reclaimTransfer, safeTransferParent, sweepEntries, sweepTransferDirectory, transferDirectoryBatch, writeTransferOwner, stagingOwnerStart } from "./transfer-owner";
 import { cancellationPoll, cancellationMarkerExists, trackSendCleanup, warnSendCleanup } from "../send-cleanup";
@@ -143,15 +144,20 @@ export function handoffMoveCheck(peer: string, machine: string, request: MoveChe
  * Ask the endpoint-owning `ib watch` to carry an agent's commits to or from
  * paired machine `peer` (SPEC §20.4 "Carrying commits"). The wait is renewed
  * by the transfer's progress, as a usage snapshot's is. On success the result's
- * stdout is the carried commits as JSON (`parseCarriedCommits`).
+ * stdout is the carried commits as JSON (`parseCarriedCommits`). A carry that
+ * ends without a result names the machine that may have the commits anyway:
+ * `machine` for a push, this machine for a pull.
  */
 export function handoffMoveCommits(peer: string, machine: string, request: MoveCommitsRequest, signal: AbortSignal): Promise<IbCommandResult> {
+  const receiver = request.direction === "push" ? machine : "this machine";
+  const where = `${incomingCommitsRef(request.id)} on ${receiver}`;
   return handoffPeerRequest({
     signal, id: randomUUID(),
     success: output => ({ stdout: output, stderr: "" }),
     overall: {
-      machine, timeout: IDLE_TIMEOUT_MS, idle: true, unknown: `outcome unknown — check ${machine}`,
-      timedOut: "the commit transfer made no progress", unclaimed: "ib watch did not take the request within 10 s",
+      machine: where, timeout: IDLE_TIMEOUT_MS, idle: true, unknown: `outcome unknown — check ${where}`,
+      timedOut: `the commit transfer made no progress for ${IDLE_TIMEOUT_MS / 1000} s; ${receiver} may already have the commits (check ${incomingCommitsRef(request.id)})`,
+      unclaimed: "ib watch did not take the request within 10 s",
       notRunning: MOVE_CHECK_NOT_RUNNING,
     },
     prepare: async () => ({ peer, moveCommits: request }),
@@ -428,8 +434,11 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
       // A claim can survive a crash on either side of FIN. Never re-dispatch it.
       await rm(join(dir, "files"), { recursive: true, force: true });
       // A move check changes nothing, so its outcome is no result, not an unknown one.
-      const moveCheck = await readRequest(join(dir, "request.json")).then(request => request?.moveCheck !== undefined, () => false);
-      await writeJson(dir, "result.json", { ok: false, error: moveCheck ? MOVE_CHECK_INTERRUPTED : "outcome unknown — check the recipient" });
+      const kind = await readRequest(join(dir, "request.json")).then(
+        request => request?.moveCheck !== undefined ? "check" : request?.moveCommits !== undefined ? "commits" : null, () => null);
+      await writeJson(dir, "result.json", {
+        ok: false, error: kind === "check" ? MOVE_CHECK_INTERRUPTED : kind === "commits" ? MOVE_COMMITS_INTERRUPTED : "outcome unknown — check the recipient",
+      });
     }
   }
 

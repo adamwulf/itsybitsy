@@ -5,10 +5,11 @@ import { resolveRepo, type RepoEntry } from "../registry";
 import * as runtimeNames from "../runtime-names";
 import type { ResolvedSendTarget } from "../resolve-target";
 import {
-  checkMoveSource, checkMoveTarget, MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, parseMoveCheckReply,
+  checkMoveSource, checkMoveTarget, MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_COMMITS_INTERRUPTED, parseMoveCheckReply,
   type MoveAgentFacts, type MoveCheckDeps, type MoveCheckFindings, type MoveCheckReply, type MoveCheckRequest,
 } from "./move-check";
 import { parseCarriedCommits, type MoveCommitsRequest } from "./move-bundle";
+import { incomingCommitsRef } from "./move-commits";
 import { remoteLifecycleDenial } from "./remote-start-caller";
 import { cleanPeerName, type Peer } from "./store";
 
@@ -56,6 +57,8 @@ export function parseMoveArgs(args: string[]): { agent: string; machine: string;
   const flags = options.filter(arg => arg.startsWith("-"));
   const unknown = flags.filter(flag => flag !== "--check" && flag !== "--commits");
   if (unknown.length) return { error: `Unknown option: ${unknown[0]}\n${MOVE_USAGE}` };
+  // --check promises nothing changes; --commits writes. One or the other.
+  if (flags.includes("--check") && flags.includes("--commits")) return { error: `--check and --commits do not go together\n${MOVE_USAGE}` };
   if (positional.length !== 2) return { error: MOVE_USAGE };
   return { agent: positional[0]!, machine: positional[1]!, check: flags.includes("--check"), commits: flags.includes("--commits") };
 }
@@ -112,6 +115,8 @@ const LOCAL_HANDOFF_FAILURES = new Set([MOVE_CHECK_NOT_RUNNING, MOVE_CHECK_INTER
 
 /** This machine's ib watch is too old to hand a move check to the paired machine. */
 export const MOVE_CHECK_OLD_WATCH = "This machine's ib watch predates move checks: restart ib watch here";
+/** This machine's ib watch is too old to carry commits. */
+export const MOVE_COMMITS_OLD_WATCH = "This machine's ib watch predates carrying commits: restart ib watch here";
 
 /**
  * The id of a local address (`<agent>`, `@<repo>/<agent>` or
@@ -167,15 +172,27 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
   if (!parsed.check && !parsed.commits) {
     return fail(`ib move only checks a move, or carries an agent's commits, so far: add --check to see whether ${parsed.agent} can move to ${parsed.machine}, or --commits to carry its commits there`);
   }
+  // Once a carry is handed to ib watch, Ctrl-C cannot say whether it landed.
+  const carrying: CarryState = {};
+  const stopped = (): IbCommandResult => carrying.started ? carryCancelled(carrying.started) : cancelled();
   try {
     const mode = parsed.commits ? "commits" : "check";
-    const result = await untilAborted(check(parsed, deps, signal, localDeadlineMs, mode), signal, cancelGraceMs);
-    return signal.aborted ? cancelled() : result;
+    const result = await untilAborted(check(parsed, deps, signal, localDeadlineMs, mode, carrying), signal, cancelGraceMs);
+    // A carry that landed is reported even after Ctrl-C; anything else stopped.
+    return signal.aborted && !(carrying.started && result.ok) ? stopped() : result;
   } catch (err) {
-    if (signal.aborted) return cancelled();
+    if (signal.aborted) return stopped();
     return fail(err instanceof Error ? err.message : String(err));
   }
 }
+
+/** The carry this run handed to ib watch, if any: the agent and the machine that would receive its commits. */
+type CarryState = { started?: { id: string; to: string } };
+
+const carryCancelled = ({ id, to }: { id: string; to: string }): IbCommandResult => ({
+  ok: false, exitCode: 130, stdout: "",
+  stderr: `Carry cancelled: ${to} may already have the commits of ${id} (check ${incomingCommitsRef(id)} there)`,
+});
 
 /**
  * This machine's half under the receiver's own deadline, so a stuck git or
@@ -200,33 +217,43 @@ async function localHalf<T>(run: (signal: AbortSignal) => Promise<T>, signal: Ab
  * commit stops it; the move's other problems do not concern its commits, and
  * are listed after the result.
  */
-async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, id: string, from: Machine, to: Machine, facts: MoveAgentFacts,
-  shared: string | null, halves: { machine: string; findings: MoveCheckFindings }[]): Promise<IbCommandResult> {
+async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: CarryState, id: string, from: Machine, to: Machine,
+  facts: MoveAgentFacts, shared: string | null | undefined, halves: { machine: string; findings: MoveCheckFindings }[]): Promise<IbCommandResult> {
   const problems = halves.flatMap(({ machine, findings }) => findings.problems.map(text => `  ${machine}: ${text}`));
-  if (shared === null) {
-    return fail([`The commits of ${id} cannot be carried from ${from.name} to ${to.name}:`,
-      ...problems.length ? problems : [`  ${to.name}: named no commit to start a bundle from`]].join("\n"));
-  }
+  const refused = problems.length ? ["The move itself would still be refused:", ...problems] : [];
+  const cannot = (reason: string) => fail([`The commits of ${id} cannot be carried from ${from.name} to ${to.name}:`, ...problems.length ? problems : [`  ${reason}`]].join("\n"));
+  // A receiving half from an ib before bundles names no shared commit at all.
+  if (shared === undefined) return fail(`${to.name} runs an ib without move bundles; update ib there`);
+  if (shared === null) return cannot(`${to.name}: named no commit to start a bundle from`);
+  // Only a commit the agent's machine offered: the merge base or its sample.
+  if (shared !== facts.base && !facts.history.includes(shared)) return cannot(`${to.name}: named a commit the agent's history was not sampled at`);
   const other = (from.peer ? from : to) as Required<Machine>;
+  carrying.started = { id, to: to.name };
   const result = await deps.carry(other.peer, other.name, { direction: from.peer ? "pull" : "push", repo: facts.repo, id, shared }, signal);
-  if (signal.aborted) return cancelled();
   if (!result.ok) {
-    const own = ownWatchFailure(result.stderr);
-    return fail(own ?? `Could not carry the commits of ${id} from ${from.name} to ${to.name}: ${result.stderr || result.stdout || "no result"}`);
+    if (signal.aborted) return carryCancelled(carrying.started);
+    const own = carryWatchFailure(result.stderr);
+    return fail([own ?? `Could not carry the commits of ${id} from ${from.name} to ${to.name}: ${result.stderr || result.stdout || "no result"}`, ...refused].join("\n"));
   }
   let raw: unknown;
   try { raw = JSON.parse(result.stdout); } catch { raw = null; }
   const carried = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? parseCarriedCommits(raw as Record<string, unknown>, id) : null;
-  if (!carried) return fail(`Could not carry the commits of ${id}: malformed result`);
+  if (!carried) return fail([`Could not carry the commits of ${id}: malformed result`, ...refused].join("\n"));
   const done = carried.ref === null
     ? `${to.name} already has every commit of ${id} (${carried.head.slice(0, 10)})`
     : `Carried the commits of ${id} from ${from.name} to ${to.name} (${carried.head.slice(0, 10)}); ${to.name} keeps them as ${carried.ref}`;
-  const note = problems.length ? ["The move itself would still be refused:", ...problems].join("\n") : "";
-  return { ok: true, exitCode: 0, stdout: done, stderr: note };
+  return { ok: true, exitCode: 0, stdout: done, stderr: refused.join("\n") };
+}
+
+/** {@link ownWatchFailure} for a carry, whose stopped or too-old ib watch reads as the carry's. */
+function carryWatchFailure(stderr: string): string | null {
+  if (stderr === "Invalid peer-outbox request") return MOVE_COMMITS_OLD_WATCH;
+  if (stderr === "Watcher shutting down" || stderr === "Endpoint stopped" || stderr === MOVE_COMMITS_INTERRUPTED) return MOVE_COMMITS_INTERRUPTED;
+  return ownWatchFailure(stderr);
 }
 
 async function check(parsed: { agent: string; machine: string }, deps: MoveCliDeps, signal: AbortSignal, localDeadlineMs: number,
-  mode: "check" | "commits" = "check"): Promise<IbCommandResult> {
+  mode: "check" | "commits" = "check", carrying: CarryState = {}): Promise<IbCommandResult> {
   const denial = await deps.denial();
   if (denial !== null) return fail(remoteLifecycleDenial(denial, "move"));
   const [local, peers, repos] = await Promise.all([deps.readMachineName(), deps.readPeers(), deps.listRepos()]);
@@ -280,14 +307,14 @@ async function check(parsed: { agent: string; machine: string }, deps: MoveCliDe
     if (signal.aborted) return cancelled();
     if (typeof source === "string") return report(id, from.name, to.name, [{ machine: from.name, findings: halfFailure(source) }]);
     const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
-    let shared: string | null = null;
+    let shared: string | null | undefined = null;
     if (source.agent) {
       const target = await remoteHalf(deps, to as Required<Machine>, { role: "target", agent: source.agent }, signal);
       halves.push({ machine: to.name, findings: typeof target === "string" ? halfFailure(target) : target });
       if (typeof target !== "string") shared = target.shared;
     }
     if (signal.aborted) return cancelled();
-    if (mode === "commits" && source.agent) return carryCommits(deps, signal, id, from, to, source.agent, shared, halves);
+    if (mode === "commits" && source.agent) return carryCommits(deps, signal, carrying, id, from, to, source.agent, shared, halves);
     return report(id, from.name, to.name, halves);
   }
   // The paired machine has the agent; this machine would receive it.
@@ -295,7 +322,7 @@ async function check(parsed: { agent: string; machine: string }, deps: MoveCliDe
   if (signal.aborted) return cancelled();
   if (typeof source === "string") return report(id, from.name, to.name, [{ machine: from.name, findings: halfFailure(source) }]);
   const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
-  let shared: string | null = null;
+  let shared: string | null | undefined = null;
   if (source.agent) {
     const facts = source.agent;
     const target = await localHalf(stopping => checkMoveTarget(facts, checkDeps, stopping), signal, localDeadlineMs);
@@ -303,7 +330,7 @@ async function check(parsed: { agent: string; machine: string }, deps: MoveCliDe
     if (typeof target !== "string") shared = target.shared;
   }
   if (signal.aborted) return cancelled();
-  if (mode === "commits" && source.agent) return carryCommits(deps, signal, id, from, to, source.agent, shared, halves);
+  if (mode === "commits" && source.agent) return carryCommits(deps, signal, carrying, id, from, to, source.agent, shared, halves);
   return report(id, from.name, to.name, halves);
 }
 

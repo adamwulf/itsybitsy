@@ -771,6 +771,7 @@ describe("CLI arg parsing", () => {
     const peerList = await runCli(["peer", "list"], { cwd, ancestry });
     expect(peerList.exitCode).toBe(0);
     expect(peerList.stdout).toBe("No paired peers.\n");
+    expect(await Bun.file(join(cli.home, ".claude", "commands", "respawn.md")).exists()).toBe(false);
     for (const args of [["id"], ["remove", "laptop-b"], ["attach", "laptop-b/worker"], ["future"], ["list", "--unknown"]]) {
       const result = await runCli(["peer", ...args], { cwd, ancestry });
       expect(result.exitCode, args.join(" ")).toBe(1);

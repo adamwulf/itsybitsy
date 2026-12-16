@@ -92,7 +92,7 @@ describe("ib peer (CLI)", () => {
     const repo = await cli.addRepo("agent-peer-access");
     const { sessionCwd } = await cli.addAgent(repo, "peer-worker");
     for (const [args, options] of [
-      [["list"], { cwd: sessionCwd }],
+      [["list"], { cwd: sessionCwd, ancestry: { ...ancestry, terminal: "agent" as const } }],
       [["id"], { cwd, ancestry }],
       [["list", "--unknown"], { cwd, ancestry }],
     ] as const) {
@@ -100,6 +100,26 @@ describe("ib peer (CLI)", () => {
       expect(result.exitCode, args.join(" ")).toBe(1);
       expect(result.stderr).toContain("Only the user can run");
     }
+    expect(await Bun.file(peerSecretKeyFile()).exists()).toBe(false);
+  });
+
+  test("headless operators and detached tmux panes can reach the peer CLI", async () => {
+    const repo = await cli.addRepo("operator-peer-access");
+    const { sessionCwd } = await cli.addAgent(repo, "operator-peer-worker");
+    const result = await cli.run(["peer", "list"], { cwd: sessionCwd });
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(result.stdout).toBe("No paired peers.\n");
+    const attach = await cli.run(["peer", "attach", "--help"], {
+      cwd: cli.cwd, env: { TMUX: "/tmp/fake-tmux,1,0" },
+    });
+    expect(attach.exitCode, attach.stderr).toBe(0);
+    expect(attach.stdout).toContain("Usage: ib peer attach");
+  });
+
+  test("the peer CLI refuses identity creation when caller ancestry cannot be checked", async () => {
+    const ancestry = { pid: 300, parents: [[300, 1]] as [number, number][], identityCurrent: true, denyProcessProbe: true };
+    const result = await cli.run(["peer", "id"], { ancestry });
+    expect(result.exitCode).toBe(1);
     expect(await Bun.file(peerSecretKeyFile()).exists()).toBe(false);
   });
 

@@ -4,6 +4,8 @@
  * Argument and executable reads are separate so an unreadable command line
  * does not hide a process from its ancestry. A null observation means the
  * process disappeared or the requested information could not be read.
+ * Darwin command strings join argv with spaces and use the system ps's vis
+ * escaping so tabs, newlines and other control characters stay on one line.
  * Darwin uses kernel sysctl reads. The other platforms retain their ps backend.
  */
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
@@ -19,6 +21,7 @@ const KERN_PROC = 14;
 const KERN_PROC_ALL = 0;
 const KERN_PROC_PID = 1;
 const KERN_PROCARGS2 = 49;
+const PS_VIS_FLAGS = 0x0008 | 0x0010 | 0x0040; // VIS_TAB | VIS_NL | VIS_NOSLASH
 // 16,000 processes occupy about 10 MiB, before the kernel's estimate padding.
 const MAX_TABLE_BYTES = 16 * 1024 * 1024;
 
@@ -52,6 +55,7 @@ function openProcessSysctl() {
   return dlopen("/usr/lib/libSystem.B.dylib", {
     sysctl: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
     __error: { args: [], returns: FFIType.ptr },
+    strvis: { args: [FFIType.ptr, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
   });
 }
 
@@ -213,6 +217,26 @@ export function readProcessArgv(pid: number): string[] | null {
   return process.platform === "darwin" ? readDarwinProcessArguments(pid)?.argv ?? null : null;
 }
 
+/** Match the flags used by macOS ps's get_command_and_or_args. */
+export function formatDarwinProcessCommand(argv: string[]): string {
+  const command = argv.join(" ");
+  if (!/[^\x20-\x7e]/.test(command)) return command;
+  const data = Buffer.from(command + "\0");
+  const escaped = Buffer.alloc(data.length * 4 + 1);
+  const lib = openProcessSysctl();
+  try {
+    const length = lib.symbols.strvis(ptr(escaped), ptr(data), PS_VIS_FLAGS);
+    return escaped.toString("utf8", 0, length);
+  } finally {
+    lib.close();
+  }
+}
+
+function readDarwinProcessCommand(pid: number): string | null {
+  const argv = readProcessArgv(pid);
+  return argv && formatDarwinProcessCommand(argv);
+}
+
 export function processHasEnvironmentEntry(pid: number, entry: string): boolean {
   if (!validPid(pid)) return false;
   if (process.platform === "darwin") return readDarwinProcessArguments(pid)?.environment.includes(entry) ?? false;
@@ -363,14 +387,14 @@ function processCommandArgs(pid: number, wide: boolean): string[] {
 
 export function readProcessCommandSync(pid: number): string | null {
   if (!validPid(pid)) return null;
-  if (process.platform === "darwin") return readProcessArgv(pid)?.join(" ") ?? null;
+  if (process.platform === "darwin") return readDarwinProcessCommand(pid);
   const result = Bun.spawnSync(processCommandArgs(pid, true), { stderr: "ignore" });
   return result.exitCode === 0 ? result.stdout.toString().trim() : null;
 }
 
 export async function readProcessCommand(pid: number, wide = false): Promise<string | null> {
   if (!validPid(pid)) return null;
-  if (process.platform === "darwin") return readProcessArgv(pid)?.join(" ") ?? null;
+  if (process.platform === "darwin") return readDarwinProcessCommand(pid);
   const result = await runCmd(spawnProcess, processCommandArgs(pid, wide));
   return result.exitCode === 0 ? (wide ? result.stdout : result.stdout.split("\n", 1)[0]!.trim()) : null;
 }
@@ -382,7 +406,7 @@ export async function readProcessCommands(wide = false): Promise<ProcessCommand[
     if (!processes) throw new Error("Cannot read process table");
     const commands: ProcessCommand[] = [];
     for (const pid of processes.keys()) {
-      const command = readProcessArgv(pid)?.join(" ");
+      const command = readDarwinProcessCommand(pid);
       if (command) commands.push({ pid, command });
     }
     return commands;
@@ -404,9 +428,16 @@ export async function readChildPids(parent: number, match?: string, spawn: Spawn
   if (process.platform === "darwin") {
     const records = readDarwinProcessTable();
     if (!records) return [];
+    // Match pgrep's exclusion of itself and all of its ancestors.
+    const callerChain = new Set<number>();
+    let pid = process.pid;
+    while (pid > 0 && !callerChain.has(pid)) {
+      callerChain.add(pid);
+      pid = records.get(pid)?.ppid ?? 0;
+    }
     const pattern = match === undefined ? null : new RegExp(match);
     return [...records.values()]
-      .filter(row => row.ppid === parent && (!pattern || pattern.test(readProcessArgv(row.pid)?.join(" ") ?? "")))
+      .filter(row => row.ppid === parent && !callerChain.has(row.pid) && (!pattern || pattern.test(readDarwinProcessCommand(row.pid) ?? "")))
       .map(row => row.pid)
       .sort((a, b) => a - b);
   }

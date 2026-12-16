@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import {
   parseDarwinProcessArguments, parseDarwinProcessTable, parseDarwinProcessStart,
-  readProcessArgv, readProcessParents, readProcessStart, readProcessTable,
+  readChildPids, readProcessArgv, readProcessParents, readProcessStart, readProcessTable,
 } from "./process-table";
 
 test.skipIf(process.platform !== "darwin")("reads the kernel parent table, including launchd", () => {
@@ -71,4 +71,15 @@ test.skipIf(process.platform !== "darwin")("reads live command arguments and ker
   const table = await readProcessTable();
   expect(table?.get(1)?.name).toBe("launchd");
   expect(table?.get(process.pid)?.started).toBe(readProcessStart(process.pid));
+});
+
+test.skipIf(process.platform !== "darwin")("child lookups skip the caller and its ancestors", async () => {
+  const parent = process.ppid;
+  const grandparent = readProcessParents()?.get(parent);
+  expect(grandparent).toBeGreaterThan(0);
+
+  expect(await readChildPids(parent, "bun")).not.toContain(process.pid);
+  expect(await readChildPids(parent)).not.toContain(process.pid);
+  expect(await readChildPids(grandparent!)).not.toContain(parent);
+  expect(await readChildPids(grandparent!, ".")).not.toContain(parent);
 });

@@ -31,6 +31,7 @@ import { isPidAliveCtx, killPidCtx, processStartEpochSecondsCtx } from "./agents
 import { spawnCtx } from "./agent-lifecycle";
 import type { TransientState } from "./agents";
 import type { SpawnResult } from "./types";
+import { formatDarwinProcessCommand } from "./process-table";
 import { resetUserHome, setUserHome } from "./home";
 import { acquireWatchdogOwnership, setWatchdogLaunch } from "./watchdog-ownership";
 
@@ -628,6 +629,31 @@ describe("gatherOrphans", () => {
     killPidCtx.reset();
     cleanupSleepCtx.reset();
     readProcessCwdCtx.reset();
+  });
+
+  test.skipIf(process.platform !== "darwin")("a multiline agent prompt cannot supply an ib watch or watchdog command", async () => {
+    const pid = 4242;
+    const command = formatDarwinProcessCommand([
+      "/opt/homebrew/bin/claude", "--resume", "fixture",
+      "Review this output:\nib watch\nib watchdog agent-fixture\t\r\x01\x7f\u0085\n",
+    ]);
+    expect(command).toContain("output:\\012ib watch\\012ib watchdog agent-fixture\\011^M^A");
+    expect(command).toEndWith("\\012");
+    expect(command).not.toMatch(/[\x00-\x1f\x7f-\x9f]/);
+    expect(isIbWatchProcess(command)).toBe(false);
+    expect(isWatchdogProcess(command)).toBe(false);
+
+    const tracked = { ...EMPTY_TRACKED, claudePids: new Set([pid]) };
+    stateProcessListCtx.set(async () => [{ pid, command }]);
+    const signalled: number[] = [];
+    isPidAliveCtx.set(() => true);
+    killPidCtx.set(pid => { signalled.push(pid); return true; });
+    const report = await gatherOrphans(tracked, new Set(), FAKE_REPOS);
+    expect(report.claude_processes).toEqual([]);
+    expect(report.watchdog_processes).toEqual([]);
+    expect(report.ib_watch_processes).toEqual([]);
+    expect((await cleanupOrphans(report, tracked)).actions).toEqual([]);
+    expect(signalled).toEqual([]);
   });
 
   test("clean state — no orphans of any kind", async () => {

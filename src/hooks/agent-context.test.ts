@@ -4,6 +4,7 @@ import * as fsPromises from "fs/promises";
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import * as noWorktreeCaller from "../no-worktree-caller";
+import { readDarwinParentPids, readDarwinProcessStart } from "../process-table";
 import {
   findNoWorktreeAgentsDir,
   resetBoundNoWorktreeCallerResolver,
@@ -60,12 +61,18 @@ function assertLiveCapability(capability: LiveCapability): void {
   }
 }
 
-/**
- * The observations the real caller resolver will make of this process, made the
- * way it makes them: its parent table reaching pid 1, its start time, and a
- * signal-0 check. Returns the start epoch; throws what the host cannot observe.
- */
+/** Run the same platform-specific observations as the caller resolver. */
 function readLiveCallerEpoch(): number {
+  if (process.platform !== "darwin") return readPsCallerEpoch();
+  const parents = readDarwinParentPids();
+  if (parents === null) throw new Error("sysctl parent table is unavailable");
+  noWorktreeCaller.ancestorPids(process.pid, parents);
+  const epoch = readDarwinProcessStart(process.pid);
+  if (epoch === null) throw new Error("sysctl start time is unavailable");
+  return epoch;
+}
+
+function readPsCallerEpoch(): number {
   const ps = (what: string, args: string[]): string => {
     const result = Bun.spawnSync(["/bin/ps", ...args], {
       stdout: "pipe", stderr: "pipe", timeout: 2_000,
@@ -307,28 +314,24 @@ describe("registered hook agent binding when the repo root is not readable", () 
     return { readParents, identityCurrent };
   }
 
-  // The opt-in capability check has its own ps probe.
   /** One `ps` observation. An answer that throws is a ps the host refuses to spawn. */
   type PsAnswer = () => { exitCode?: number; stdout?: string; stderr?: string };
 
   function observeFixtureProcesses(
     parentTable: PsAnswer = () => ({ stdout: `${process.pid} ${FIXTURE_CLI_PID}\n${FIXTURE_CLI_PID} 1\n` }),
     startTime: PsAnswer = () => ({ stdout: FIXTURE_CLI_START }),
-  ): string[][] {
-    const psCalls: string[][] = [];
+  ): void {
     const realSpawnSync = Bun.spawnSync;
     const realKill = process.kill;
     processSpies.push(
       spyOn(Bun, "spawnSync").mockImplementation(((args: string[], ...rest: unknown[]) => {
         if (args[0] !== "/bin/ps") return (realSpawnSync as (...a: unknown[]) => unknown).call(Bun, args, ...rest);
-        psCalls.push(args);
         const { exitCode = 0, stdout = "", stderr = "" } = (args.includes("lstart=") ? startTime : parentTable)();
         return { exitCode, stdout: Buffer.from(stdout), stderr: Buffer.from(stderr) };
       }) as typeof Bun.spawnSync),
       spyOn(process, "kill").mockImplementation(((pid: number, signal?: number | string) =>
         pid === FIXTURE_CLI_PID || pid === process.pid ? true : realKill.call(process, pid, signal)) as typeof process.kill),
     );
-    return psCalls;
   }
 
   async function writeSharedAgent(repo: string, id: string, overrides: Record<string, unknown> = {}): Promise<string> {
@@ -368,15 +371,15 @@ describe("registered hook agent binding when the repo root is not readable", () 
     await expectSearchFollowsSandboxPolicy(process.pid, liveCliEpoch);
   });
 
-  describe("the IB_LIVE_CALLER prerequisite", () => {
-    test("without the opt-in it is not even checked", () => {
-      const psCalls = observeFixtureProcesses();
-      for (const optIn of [undefined, "", "0", "true"]) {
-        expect(resolveLiveCapability(optIn, readLiveCallerEpoch)).toEqual({ state: "off" });
-      }
-      expect(psCalls).toEqual([]);
-    });
+  test("the IB_LIVE_CALLER prerequisite is only checked with the opt-in", () => {
+    const check = mock(readLiveCallerEpoch);
+    for (const optIn of [undefined, "", "0", "true"]) {
+      expect(resolveLiveCapability(optIn, check)).toEqual({ state: "off" });
+    }
+    expect(check).not.toHaveBeenCalled();
+  });
 
+  describe.skipIf(process.platform === "darwin")("the ps-based IB_LIVE_CALLER prerequisite", () => {
     test("valid observations let the probe run with the observed start time", () => {
       observeFixtureProcesses();
       let epoch = Number.NaN;

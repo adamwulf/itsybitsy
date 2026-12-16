@@ -2397,15 +2397,6 @@ export function isBounceScriptProcess(command: string): boolean {
   return /(?:^|[\s/])bounce\.sh(?:\s|$)/.test(command);
 }
 
-/**
- * True when a process command line runs an `ib` binary as `ib watch`. Anchored
- * at the start: an agent's claude process carries its whole spawn prompt in
- * argv, and a prompt that mentions "ib watch" must not count as a dashboard.
- */
-function isIbWatchCommand(command: string): boolean {
-  return /^(?:\S*\/)?ib\s+watch(?:\s|$)/.test(command);
-}
-
 export const bounceProcessCtx = new InjectionContext({
   list: () => readProcessCommands(),
   parent: (pid: number) => readProcessParent(pid),
@@ -2433,8 +2424,13 @@ export const bounceProcessCtx = new InjectionContext({
 export async function bounceWatch(expectedPid?: number): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
   const refuse = (stderr: string) => ({ ok: false, exitCode: 1, stdout: "", stderr });
   const processes = bounceProcessCtx.fn;
+  // The matcher lives in state-command, which imports this module, so load it
+  // lazily. It matches argv boundaries where the reader has them, so a dashboard
+  // under a path with spaces counts, and an agent whose spawn prompt mentions
+  // "ib watch" does not; otherwise it uses an anchored match on the command text.
+  const { isIbWatchProcess } = await import("./state-command");
   const watchers = (await processes.list().catch(() => []))
-    .filter((proc) => isIbWatchCommand(proc.command))
+    .filter((proc) => isIbWatchProcess(proc.command, proc.argv))
     .map((proc) => proc.pid);
   if (watchers.length === 0) return refuse("ib watch is not running");
   if (watchers.length > 1) {

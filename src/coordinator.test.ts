@@ -3344,9 +3344,10 @@ describe("bounceWatch", () => {
   let signalled: [number, NodeJS.Signals | number][];
   const markerPath = () => join(tmpDir, "coordinator-bounce.json");
 
-  function stubProcesses(processes: Record<number, { command: string; ppid?: number }>): void {
+  function stubProcesses(processes: Record<number, { command: string; ppid?: number; argv?: string[] }>): void {
     bounceProcessCtx.set({
-      list: async () => Object.entries(processes).map(([pid, proc]) => ({ pid: Number(pid), command: proc.command })),
+      list: async () =>
+        Object.entries(processes).map(([pid, proc]) => ({ pid: Number(pid), command: proc.command, argv: proc.argv })),
       parent: async pid => processes[pid] ? processes[pid].ppid ?? 1 : null,
       command: async pid => processes[pid]?.command ?? null,
     });
@@ -3414,6 +3415,54 @@ describe("bounceWatch", () => {
     expect(result.stderr).toContain("needs exactly one ib watch, but 2 are running (pid 111, 222)");
     expect(signalled).toEqual([]);
     expect(await Bun.file(markerPath()).exists()).toBe(false);
+  });
+
+  // With argv boundaries (macOS), the executable path may contain spaces. The
+  // joined command text has lost those boundaries, so the text regex cannot
+  // see this dashboard.
+  const SPACED_IB = "/Users/me/Dev Projects/itsybitsy/ib";
+  const spacedWatch = (ppid: number) => ({ command: `${SPACED_IB} watch`, argv: [SPACED_IB, "watch"], ppid });
+
+  test("finds an ib watch whose executable path contains spaces", async () => {
+    stubProcesses({ 111: spacedWatch(100), 100: { command: "/bin/bash /Users/me/Dev Projects/itsybitsy/bounce.sh" } });
+
+    const result = await bounceWatch();
+
+    expect(result.stderr).toBe("");
+    expect(result.exitCode).toBe(0);
+    expect(signalled).toEqual([[111, BOUNCE_SIGNAL]]);
+  });
+
+  test("counts a spaced-path ib watch toward the single-dashboard guard", async () => {
+    stubProcesses({
+      111: { command: "./ib watch", argv: ["./ib", "watch"], ppid: 100 },
+      100: BOUNCE_SH,
+      222: spacedWatch(200),
+    });
+
+    const result = await bounceWatch();
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("needs exactly one ib watch, but 2 are running (pid 111, 222)");
+    expect(signalled).toEqual([]);
+    expect(await Bun.file(markerPath()).exists()).toBe(false);
+  });
+
+  test("with argv, an agent whose prompt mentions ib watch is still not a dashboard", async () => {
+    stubProcesses({
+      111: spacedWatch(100),
+      100: BOUNCE_SH,
+      444: {
+        command: "claude --session-id x run ib watch",
+        argv: ["claude", "--session-id", "x", "run ib watch"],
+      },
+      555: { command: `${SPACED_IB} watchdog agent-1`, argv: [SPACED_IB, "watchdog", "agent-1"] },
+    });
+
+    const result = await bounceWatch();
+
+    expect(result.exitCode).toBe(0);
+    expect(signalled).toEqual([[111, BOUNCE_SIGNAL]]);
   });
 
   test("refuses when bounce.sh did not start ib watch, since nothing would relaunch it", async () => {

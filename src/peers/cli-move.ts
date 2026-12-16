@@ -1,7 +1,7 @@
 import type { Agent } from "../agents";
 import type { IbCommandResult } from "../ib-commands";
 import { cleanMachineName } from "../machine-name";
-import { repoDisplayName, type RepoEntry } from "../registry";
+import { resolveRepo, type RepoEntry } from "../registry";
 import * as runtimeNames from "../runtime-names";
 import type { ResolvedSendTarget } from "../resolve-target";
 import {
@@ -45,8 +45,11 @@ const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, std
 const cancelled = (): IbCommandResult => ({ ok: false, exitCode: 130, stdout: "", stderr: "Move check cancelled" });
 
 export function parseMoveArgs(args: string[]): { agent: string; machine: string; check: boolean } | { error: string } {
-  const positional = args.filter(arg => !arg.startsWith("-"));
-  const flags = args.filter(arg => arg.startsWith("-"));
+  // After `--`, every word is an operand: a machine whose clean name starts with `-`.
+  const end = args.indexOf("--");
+  const options = end < 0 ? args : args.slice(0, end);
+  const positional = [...options.filter(arg => !arg.startsWith("-")), ...end < 0 ? [] : args.slice(end + 1)];
+  const flags = options.filter(arg => arg.startsWith("-"));
   const unknown = flags.filter(flag => flag !== "--check");
   if (unknown.length) return { error: `Unknown option: ${unknown[0]}\n${MOVE_USAGE}` };
   if (positional.length !== 2) return { error: MOVE_USAGE };
@@ -56,8 +59,9 @@ export function parseMoveArgs(args: string[]): { agent: string; machine: string;
 /** The destination: this machine or exactly one paired machine, by clean name. */
 function destination(raw: string, local: string, peers: Peer[]): Machine | string {
   const name = cleanMachineName(raw);
-  if (name && name === local) return { name: local };
   const matches = name ? peers.filter(peer => cleanPeerName(peer) === name) : [];
+  // A peer that shares this machine's clean name could be either end.
+  if (name && name === local) return matches.length ? `Ambiguous machine: ${raw}` : { name: local };
   if (matches.length > 1) return `Ambiguous machine: ${raw}`;
   if (!matches.length) return `Unknown machine: ${raw}`;
   return { name: cleanPeerName(matches[0]!), peer: matches[0]!.id };
@@ -66,6 +70,8 @@ function destination(raw: string, local: string, peers: Peer[]): Machine | strin
 /** The paired machine's half, parsed again: the CLI does not trust its own ib watch's output blindly. */
 async function remoteHalf<R extends MoveCheckRequest>(deps: MoveCliDeps, machine: Required<Machine>, request: R, signal: AbortSignal): Promise<MoveCheckReply<R["role"]> | string> {
   const result = await deps.handoff(machine.peer, machine.name, request, signal);
+  // An ib watch started before move checks existed refuses the request it does not know.
+  if (!result.ok && result.stderr === "Invalid peer-outbox request") return "This machine's ib watch predates move checks: restart it";
   if (!result.ok) return result.stderr || result.stdout || "Move check failed";
   let raw: unknown;
   try { raw = JSON.parse(result.stdout); } catch { return "Malformed move-check result"; }
@@ -93,9 +99,15 @@ const halfFailure = (reason: string): MoveCheckFindings => ({ problems: [reason]
 async function unreadableLocalAgent(address: string, repos: RepoEntry[], checkDeps: MoveCheckDeps): Promise<string | null> {
   const parts = address.split("/");
   const id = parts.at(-1)!;
-  const repo = (address.startsWith("@") ? parts[0]!.slice(1) : parts.length === 3 ? parts[1]! : undefined)?.trim().toLowerCase();
-  const scope = repo === undefined ? repos
-    : repos.filter(entry => [entry.name, repoDisplayName(entry)].some(name => name.toLowerCase() === repo));
+  // The repos the resolver searched, by its rule for each form: `@<repo>`
+  // through resolveRepo, `<machine>/<repo>` by registry name ignoring case.
+  let scope = repos;
+  if (address.startsWith("@")) {
+    const resolved = resolveRepo(parts[0]!.slice(1), repos, process.cwd());
+    scope = resolved.ok ? [resolved.repo] : [];
+  } else if (parts.length === 3) {
+    scope = repos.filter(entry => entry.name.toLowerCase() === parts[1]!.toLowerCase());
+  }
   for (const entry of scope) {
     // An exact entry only: a lookup on a case-insensitive volume would take a typo for the agent.
     if (await checkDeps.hasEntry(runtimeNames.agentsDir(entry.path), id)) return id;

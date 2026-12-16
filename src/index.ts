@@ -574,7 +574,9 @@ const COMMAND_HELP: Record<string, string> = {
     "  it (the same registered repo, the agent type, the id free, the merge\n" +
     "  base). Prints every problem found. Needs ib watch running here.\n" +
     "  Only the check exists so far: nothing is moved.\n" +
-    "  --check         Required: check, and change nothing",
+    "  --check         Required: check, and change nothing\n" +
+    "  --              Every word after it is an operand (a machine name that\n" +
+    "                  starts with -)",
   rehire:
     "Usage: ib rehire <agent-id>\n" +
     "  Reconstruct a retired or merged agent and resume its original session.\n" +

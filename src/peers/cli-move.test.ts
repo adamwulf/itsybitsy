@@ -14,7 +14,7 @@ const REPO = { path: "/repos/app", name: "app" } as RepoEntry;
 
 function localAgent(id: string): Agent {
   const agent = makeAgent({ id, repoPath: REPO.path, repoName: "app", repoRegistryName: "app", storageDir: `${REPO.path}/.itsybitsy/agents/${id}` });
-  Object.assign(agent.meta, { agentType: "worker", nickname: "builder" });
+  Object.assign(agent.meta, { agentType: "worker", nickname: "builder", paths: { allowRead: [], allowWrite: [], deny: [] } });
   return agent;
 }
 
@@ -56,6 +56,7 @@ function fixture(options: {
     pathState: async () => "missing",
     hasEntry: async () => false,
     onPath: () => true,
+    sandboxUnavailable: () => null,
   };
   const deps: MoveCliDeps = {
     denial: async () => options.denial ?? null,
@@ -93,6 +94,9 @@ describe("parseMoveArgs", () => {
     expect(parseMoveArgs(["--check", "worker-1", "laptop-b"])).toEqual({ agent: "worker-1", machine: "laptop-b", check: true });
     expect(parseMoveArgs(["worker-1"])).toEqual({ error: MOVE_USAGE });
     expect(parseMoveArgs(["worker-1", "laptop-b", "--force"])).toEqual({ error: `Unknown option: --force\n${MOVE_USAGE}` });
+    // A machine whose clean name starts with "-" comes after --.
+    expect(parseMoveArgs(["--check", "--", "worker-1", "-desktop"])).toEqual({ agent: "worker-1", machine: "-desktop", check: true });
+    expect(parseMoveArgs(["worker-1", "-desktop", "--check"])).toEqual({ error: `Unknown option: -desktop\n${MOVE_USAGE}` });
   });
 });
 
@@ -112,12 +116,12 @@ describe("runMove", () => {
     });
     expect(handoffs).toEqual([{
       peer: LAPTOP_B.id, machine: "laptop-b",
-      request: { role: "target", agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE } },
+      request: { role: "target", agent: { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, sandbox: true } },
     }]);
   });
 
   test("a paired machine's agent moving here: that machine checks the agent, this one checks it can take it", async () => {
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, sandbox: true };
     const { deps, handoffs } = fixture({
       replies: { "laptop-b": ok({ problems: [], warnings: ["worker-9 would no longer be managed by boss"], agent: facts }) },
       localTarget: { free: false },
@@ -174,7 +178,7 @@ describe("runMove", () => {
 
   test("Ctrl-C while this machine checks its half reports a cancelled check", async () => {
     const controller = new AbortController();
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, sandbox: true };
     const inbound = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) }, onRun: () => controller.abort() });
     expect(await runMove(["laptop-b/worker-9", "laptop-a", "--check"], inbound.deps, controller.signal))
       .toEqual({ ok: false, exitCode: 130, stdout: "", stderr: "Move check cancelled" });
@@ -219,10 +223,13 @@ describe("runMove", () => {
     expect((await runMove(["nobody", "laptop-b", "--check"], deps)).stderr).toBe("Agent not found: nobody");
     // A typo that differs only in case is not taken for the agent.
     expect((await runMove(["@app/SCOUT", "laptop-b", "--check"], deps)).stderr).toBe("Agent not found: @app/SCOUT");
+    // The repo segment is matched as the resolver matches it: a stray space names no repo.
+    expect((await runMove(["laptop-a/app /scout", "laptop-b", "--check"], deps)).stderr).toBe("Agent not found: laptop-a/app /scout");
+    expect((await runMove(["laptop-a/APP/scout", "laptop-b", "--check"], deps)).stderr).toBe("The metadata of scout could not be read");
   });
 
   test("this machine's half ends at its own deadline when a command hangs, as its problem", async () => {
-    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, sandbox: true };
     const { deps } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) } });
     const base = await deps.checkDeps();
     deps.checkDeps = async () => ({
@@ -237,12 +244,24 @@ describe("runMove", () => {
   });
 
   test("a reply about another agent, or with no facts and no problem, is malformed", async () => {
-    const facts = { id: "worker-2", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const facts = { id: "worker-2", nickname: null, agentType: "worker", repo: "app", base: BASE, sandbox: true };
     for (const reply of [{ problems: [], warnings: [], agent: facts }, { problems: [], warnings: [], agent: null }]) {
       const { deps } = fixture({ replies: { "laptop-b": ok(reply) } });
       expect((await runMove(["laptop-b/worker-9", "laptop-a", "--check"], deps)).stderr).toBe(
         "worker-9 cannot move from laptop-b to laptop-a:\n  laptop-b: Malformed move-check result");
     }
+  });
+
+  test("a destination name this machine shares with a peer is ambiguous", async () => {
+    const { deps } = fixture();
+    deps.readMachineName = async () => "studio";
+    expect((await runMove(["worker-1", "studio", "--check"], deps)).stderr).toBe("Ambiguous machine: studio");
+  });
+
+  test("an ib watch older than move checks is told apart from a failed check", async () => {
+    const { deps } = fixture({ replies: { "laptop-b": { ok: false, exitCode: 1, stdout: "", stderr: "Invalid peer-outbox request" } } });
+    expect((await runMove(["worker-1", "laptop-b", "--check"], deps)).stderr)
+      .toBe("worker-1 cannot move from laptop-a to laptop-b:\n  laptop-b: This machine's ib watch predates move checks: restart it");
   });
 
   test("one end must be this machine, and the two ends must differ", async () => {

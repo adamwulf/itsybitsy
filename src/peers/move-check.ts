@@ -1,12 +1,12 @@
 import { lstat, open, readdir, readlink } from "fs/promises";
 import { isAbsolute, join } from "path";
-import { metadataCli } from "../agent-cli";
+import { metadataCli, parseModel } from "../agent-cli";
 import type { Agent, AgentMeta, RepoReadInput } from "../agents";
 import { isCoordinatorType } from "../coordinator-type-names";
 import { isStoredRepoName, repoDisplayName, type RepoEntry } from "../registry";
 import { sameRepoPath } from "../repo-identity";
 import * as runtimeNames from "../runtime-names";
-import { isValidAgentId, tmuxSessionTarget } from "../validation";
+import { isValidAgentId, isValidModel, tmuxSessionTarget } from "../validation";
 import { singleLine } from "./single-line";
 
 /**
@@ -57,6 +57,8 @@ export interface MoveAgentFacts {
   repo: string;
   /** The agent's merge base with main, which the receiving machine needs; null when it could not be found. */
   base: string | null;
+  /** Whether the agent runs in the kernel sandbox (its frozen setting, which a rehire keeps). */
+  sandbox: boolean;
 }
 
 /** Why the move cannot happen (`problems`), and what would change if it did (`warnings`). */
@@ -107,6 +109,8 @@ export interface MoveCheckDeps {
   hasEntry(dir: string, name: string): Promise<boolean>;
   /** Whether `name` is on this process's PATH. */
   onPath(name: string): boolean;
+  /** Why this machine cannot run an agent's kernel sandbox (not macOS, no sandbox-exec), or null. */
+  sandboxUnavailable(): string | null;
 }
 
 const repoInput = (repo: RepoEntry): RepoReadInput => ({ path: repo.path, name: repoDisplayName(repo), registryName: repo.name });
@@ -153,6 +157,17 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   const cli = metadataCli(meta.model);
   if (cli !== "claude") problems.push(`Only Claude agents can move; ${agent.id} runs ${cli ?? "an unknown CLI"}`);
   if (meta.worktree === false) problems.push("Agents without their own worktree cannot move");
+  // What resume refuses before it starts anything (resumeAgent): a saved model
+  // that is not `<cli>:<model>`, and an enabled sandbox without its paths.
+  const rawModel = typeof meta.model === "string" && meta.model !== "null" ? meta.model : "";
+  if (cli === "claude" && rawModel && !resumableModel(rawModel)) {
+    problems.push(`${agent.id} would not resume: its saved model ${rawModel} is not <cli>:<model>`);
+  }
+  const { resolveSandboxConfig } = await import("../sandbox");
+  const sandbox = resolveSandboxConfig({ sandbox: meta.sandbox }).enabled;
+  if (sandbox && !meta.paths) {
+    problems.push(`${agent.id} would not resume: its sandbox has no paths block; refresh its sandbox first`);
+  }
   const agentDir = agent.storageDir ?? join(runtimeNames.agentsDir(agent.repoPath), agent.id);
   const worktree = join(agentDir, "repo");
   if (meta.worktree !== false) {
@@ -189,8 +204,15 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
       agentType: typeof meta.agentType === "string" && meta.agentType ? meta.agentType : null,
       repo: agent.repoRegistryName,
       base,
+      sandbox,
     },
   };
+}
+
+/** A saved model resume accepts (`isValidModel`, then `parseModel`). */
+function resumableModel(model: string): boolean {
+  if (!isValidModel(model)) return false;
+  try { parseModel(model); return true; } catch { return false; }
 }
 
 /** tmux's answer for a session that does not exist, or for no server or socket (as the tmux poller reads it). */
@@ -275,6 +297,11 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
     const holder = agents.find(agent => agent.id === facts.nickname || agent.meta.nickname === facts.nickname);
     if (holder) warnings.push(`Nickname ${facts.nickname} is used by ${holder.id}; the moved agent would have none`);
   }
+  // A rehire keeps the agent's sandbox setting, and an enabled one needs Seatbelt here.
+  if (facts.sandbox) {
+    const reason = deps.sandboxUnavailable();
+    if (reason) problems.push(`This machine cannot run the sandbox of ${facts.id}: ${reason}`);
+  }
   // The agent's launch finds claude on its tmux shell's PATH, which can differ from this one.
   if (!deps.onPath("claude")) warnings.push("claude was not found on this machine's PATH");
   return { problems, warnings };
@@ -314,12 +341,12 @@ const isRepoName = (value: unknown): value is string => isStoredRepoName(value) 
 
 function parseFacts(raw: unknown): MoveAgentFacts | null {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return null;
-  const { id, nickname, agentType, repo, base } = raw as Record<string, unknown>;
-  if (!isAgentId(id) || !isRepoName(repo)) return null;
+  const { id, nickname, agentType, repo, base, sandbox } = raw as Record<string, unknown>;
+  if (!isAgentId(id) || !isRepoName(repo) || typeof sandbox !== "boolean") return null;
   if (nickname !== null && !isLineText(nickname, MAX_ID_CHARS)) return null;
   if (agentType !== null && (!isLineText(agentType, MAX_ID_CHARS) || agentType.includes("/"))) return null;
   if (base !== null && (typeof base !== "string" || !OBJECT_ID.test(base))) return null;
-  return { id, nickname, agentType, repo, base };
+  return { id, nickname, agentType, repo, base, sandbox };
 }
 
 /** A `move-check` request, from the trusted link or the peer outbox. Every field is checked before anything is read. */
@@ -455,5 +482,8 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
       (err: NodeJS.ErrnoException): PathState => err.code === "ENOENT" || err.code === "ENOTDIR" ? "missing" : "unreadable"),
     onPath: name => Bun.which(name) !== null,
     hasEntry: (dir, name) => readdir(dir).then(names => names.includes(name), () => false),
+    // As resolveSandboxExecPath decides it, without launching anything.
+    sandboxUnavailable: () => process.platform !== "darwin" ? `Seatbelt requires macOS (this machine is ${process.platform})`
+      : Bun.which("sandbox-exec") ? null : "sandbox-exec was not found",
   };
 }

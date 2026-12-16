@@ -8,7 +8,7 @@ import { createFakeClock, createMemoryLink } from "./test-pair-transport";
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
 const BASE = "0123456789abcdef0123456789abcdef01234567";
-const FACTS = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE };
+const FACTS = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "app", base: BASE, sandbox: true };
 const encode = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
 
 beforeEach(() => {
@@ -117,24 +117,26 @@ describe("move-check over the trusted link", () => {
     }
   });
 
-  test("a requester that is gone before FIN leaves the shared connection open", async () => {
-    const release = Promise.withResolvers<MoveCheckReply>();
-    const side = serve(async () => release.promise);
-    try {
-      let checks = 0;
-      // The third check is the one right before FIN: the CLI has exited by then.
-      const verifyClient = () => { if (++checks === 3) throw new Error("Cannot verify the peer-outbox client"); };
-      const result = await requestMoveCheck(side.link.a, { role: "target", agent: FACTS }, "laptop-b", side.clock.setTimer, { verifyClient })
-        .catch((err: Error) => err);
-      expect(result).toEqual(new Error("Cannot verify the peer-outbox client"));
-      side.clock.advance(1_000);
-      await Bun.sleep(0);
-      expect(side.link.a.closeInfo()).toBeNull();
-      release.resolve({ problems: [], warnings: [] });
-    } finally {
-      side.link.a.close(PEER_CLOSE.done, "done");
-      await side.done;
-    }
+  test("a requester that is gone before FIN leaves the shared connection open while the teardown stalls", async () => {
+    const link = createMemoryLink(ID_A, ID_B);
+    const clock = createFakeClock();
+    let checks = 0;
+    // The third check is the one right before FIN: the CLI has exited by then.
+    const verifyClient = () => { if (++checks === 3) throw new Error("Cannot verify the peer-outbox client"); };
+    let settled = false;
+    const result = requestMoveCheck(link.a, { role: "target", agent: FACTS }, "laptop-b", clock.setTimer, { verifyClient })
+      .catch((err: Error) => err).finally(() => { settled = true; });
+    // The far end takes the stream and holds it: the dialer's teardown cannot finish.
+    const far = await link.b.acceptBi();
+    await Bun.sleep(0);
+    clock.advance(749); await Bun.sleep(0);
+    clock.advance(1_000); await Bun.sleep(0);
+    expect(link.a.closeInfo()).toBeNull();
+    expect(link.b.closeInfo()).toBeNull();
+    expect(settled).toBe(true);
+    expect(await result).toEqual(new Error("Cannot verify the peer-outbox client"));
+    void far;
+    link.a.close(PEER_CLOSE.done, "done");
   });
 
   test("an unpaired caller is refused before the check runs", async () => {

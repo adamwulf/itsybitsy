@@ -697,7 +697,7 @@ test("a CLI lifecycle handoff still reaches the peer", async () => {
   expect(requests).toEqual([["peer", expect.objectContaining({ action: "retire", repo: "App", id: "worker" })]]);
 });
 
-const MOVE_FACTS = { id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null };
+const MOVE_FACTS = { id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null, sandbox: true };
 
 test("a move check goes to ib watch's checker and its JSON comes back to the CLI", async () => {
   await Bun.write(join(home, ".itsybitsy", "peer", "endpoint.lock"), String(process.pid));

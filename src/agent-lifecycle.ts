@@ -169,13 +169,19 @@ export function parseRetirementManifest(
 
 async function runRawBytes(
   cmd: string[],
+  options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
 ): Promise<{ stdout: Uint8Array; stderr: string; exitCode: number }> {
-  const proc = spawnCtx.runner(cmd, { stdout: "pipe", stderr: "pipe" });
-  const [stdout, stderr] = await Promise.all([
-    new Response(proc.stdout).bytes(),
-    new Response(proc.stderr).text(),
-  ]);
-  return { stdout, stderr, exitCode: await proc.exited };
+  options.signal?.throwIfAborted();
+  const proc = spawnCtx.runner(cmd, { stdout: "pipe", stderr: "pipe", ...(options.env && { env: options.env }) });
+  const stop = () => proc.kill?.("SIGKILL");
+  options.signal?.addEventListener("abort", stop, { once: true });
+  try {
+    const [stdout, stderr] = await Promise.all([
+      new Response(proc.stdout).bytes(),
+      new Response(proc.stderr).text(),
+    ]);
+    return { stdout, stderr, exitCode: await proc.exited };
+  } finally { options.signal?.removeEventListener("abort", stop); }
 }
 
 async function copySnapshotEntry(source: string, destination: string): Promise<void> {
@@ -213,15 +219,21 @@ export async function hasUnfinishedRetirement(agentDir: string): Promise<boolean
 }
 
 /**
- * The untracked, non-ignored paths a retirement snapshots from the worktree,
- * each checked as a retirement checks it: valid UTF-8 names, no path or
- * symlink that leads out of the worktree. Throws what a retirement would
- * throw, before it copies anything; a move check runs it read-only.
+ * Each untracked, non-ignored path a retirement snapshots from the worktree,
+ * checked as a retirement checks it (valid UTF-8 names, no path or symlink
+ * that leads out of the worktree) and then handed to `visit` with its full
+ * path, one at a time: a retirement copies each entry right after checking
+ * it. Throws what a retirement would throw. A move check runs it read-only,
+ * with its own `visit`, `signal` (which also stops git) and git `env`.
  */
-export async function untrackedRetirementPaths(worktreePath: string): Promise<string[]> {
+export async function visitRetirementUntracked(
+  worktreePath: string,
+  visit: (relativePath: string, source: string) => Promise<void>,
+  options: { env?: NodeJS.ProcessEnv; signal?: AbortSignal } = {},
+): Promise<void> {
   const untrackedResult = await runRawBytes([
     "git", "-C", worktreePath, "ls-files", "--others", "--exclude-standard", "-z",
-  ]);
+  ], options);
   if (untrackedResult.exitCode !== 0) {
     throw new Error(untrackedResult.stderr.trim() || "could not enumerate untracked files");
   }
@@ -235,9 +247,9 @@ export async function untrackedRetirementPaths(worktreePath: string): Promise<st
       "untracked filenames must be valid UTF-8 to create a recoverable retirement",
     );
   }
-  const paths: string[] = [];
   for (const relativePath of untrackedOutput.split("\0")) {
     if (!relativePath) continue;
+    options.signal?.throwIfAborted();
     if (!isSafeRetirementRelativePath(relativePath)) {
       throw new Error(`unsafe untracked path reported by git: ${JSON.stringify(relativePath)}`);
     }
@@ -256,9 +268,8 @@ export async function untrackedRetirementPaths(worktreePath: string): Promise<st
         throw new Error(`untracked symlink escapes worktree: ${relativePath}`);
       }
     }
-    paths.push(relativePath);
+    await visit(relativePath, source);
   }
-  return paths;
 }
 
 export async function prepareAgentRetirement(
@@ -358,13 +369,13 @@ export async function prepareAgentRetirement(
       }
       await Bun.write(join(payloadDir, WORKTREE_PATCH_FILE), patchResult.stdout);
 
-      for (const relativePath of await untrackedRetirementPaths(worktreePath)) {
+      await visitRetirementUntracked(worktreePath, async (relativePath, source) => {
         await copySnapshotEntry(
-          resolve(worktreePath, relativePath),
+          source,
           join(payloadDir, UNTRACKED_DIR, relativePath),
         );
         untrackedFiles.push(relativePath);
-      }
+      });
 
       headRef = runtimeNames.retiredHeadRef(archiveKey);
       const refResult = await spawnCtx.run([

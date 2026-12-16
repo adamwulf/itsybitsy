@@ -99,7 +99,8 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
     // A paired machine named in the address is resolved from the agents it
     // last reported, which a stopped ib watch or a lost link leaves without
     // it. Say which of those it is, not that the machine is unknown.
-    const named = parsed.agent.includes("/") ? cleanMachineName(parsed.agent.split("/")[0]!) : local;
+    // `@<repo>/<agent>` names a repo here, not a machine (as for `ib retire`).
+    const named = parsed.agent.includes("/") && !parsed.agent.startsWith("@") ? cleanMachineName(parsed.agent.split("/")[0]!) : local;
     const pairedSource = named === local ? [] : peers.filter(peer => named && cleanPeerName(peer) === named);
     if (named !== local) {
       if (pairedSource.length > 1) return fail(`Ambiguous machine: ${parsed.agent.split("/")[0]}`);

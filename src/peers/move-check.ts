@@ -1,4 +1,4 @@
-import { lstat } from "fs/promises";
+import { lstat, open } from "fs/promises";
 import { join } from "path";
 import { metadataCli } from "../agent-cli";
 import type { Agent, AgentMeta, RepoReadInput } from "../agents";
@@ -69,16 +69,20 @@ export interface MoveCheckDeps {
   listRepos(): Promise<RepoEntry[]>;
   /** The active agents of these repos (no archives), and the repo paths with an agent directory that could not be read. */
   readAgents(repos: RepoReadInput[]): Promise<{ agents: Agent[]; unreadableRepos: string[] }>;
-  /** One registered repo's agent `id` (exact id or nickname), as `ib retire` would find it. */
-  resolveAgent(id: string, repo: RepoEntry): Promise<{ agent: Agent | null }>;
+  /**
+   * One registered repo's agent `id` (exact id or nickname), as `ib retire`
+   * would find it. `incompleteVisibility` when an agent directory of the repo
+   * could not be read, so a miss may be an unreadable agent.
+   */
+  resolveAgent(id: string, repo: RepoEntry): Promise<{ agent: Agent | null; incompleteVisibility?: unknown }>;
   /** Throws when the type, or a type it inherits from, is missing or invalid here. */
   loadAgentType(name: string): Promise<void>;
   /** A git or tmux command, stopped when `signal` aborts. */
   run(cmd: string[], signal?: AbortSignal): Promise<{ stdout: string; stderr: string; exitCode: number }>;
   /** The transcript a rehire resumes (`findClaudeTranscript`); throws when one is there but cannot be opened. */
   findTranscript(meta: AgentMeta, checkout: string): Promise<string | undefined>;
-  /** Why a retirement of the agent could not start (its own preconditions), or null. */
-  retirementProblem(agentDir: string, worktree: string): Promise<string | null>;
+  /** Why a retirement of the agent could not start (its own preconditions), or null. Stops its git once `signal` aborts. */
+  retirementProblem(agentDir: string, worktree: string, signal?: AbortSignal): Promise<string | null>;
   /** The repo's id, or null when none was assigned yet; never assigns one. Throws when it cannot be read. */
   repoId(repoPath: string): Promise<string | null>;
   /** The queue directory of a queue key (`queueDirForKey`); throws for a key it refuses. */
@@ -98,18 +102,18 @@ function registeredRepos(repos: RepoEntry[], name: string): RepoEntry[] {
 
 /**
  * The merge base of `worktree`'s HEAD with the repo's main branch: `main`,
- * or `master` only when there is no `main`. Null when neither exists or they
- * share no history.
+ * or `master` only when git lists no `main`. Null when the branches cannot be
+ * listed, neither exists, or they share no history.
  */
 async function mergeBase(worktree: string, deps: Pick<MoveCheckDeps, "run">, signal?: AbortSignal): Promise<string | null> {
-  for (const branch of ["main", "master"]) {
-    const ref = `refs/heads/${branch}`;
-    if ((await deps.run(["git", "-C", worktree, "rev-parse", "--verify", "--quiet", ref], signal)).exitCode !== 0) continue;
-    const result = await deps.run(["git", "-C", worktree, "merge-base", "HEAD", ref], signal);
-    const base = result.stdout.trim();
-    return result.exitCode === 0 && OBJECT_ID.test(base) ? base : null;
-  }
-  return null;
+  const listed = await deps.run(["git", "-C", worktree, "for-each-ref", "--format=%(refname)", "refs/heads/main", "refs/heads/master"], signal);
+  if (listed.exitCode !== 0) return null;
+  const refs = listed.stdout.split("\n");
+  const ref = ["refs/heads/main", "refs/heads/master"].find(name => refs.includes(name));
+  if (!ref) return null;
+  const result = await deps.run(["git", "-C", worktree, "merge-base", "HEAD", ref], signal);
+  const base = result.stdout.trim();
+  return result.exitCode === 0 && OBJECT_ID.test(base) ? base : null;
 }
 
 /**
@@ -122,6 +126,13 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   const { meta } = agent;
   // A placeholder or repaired record describes nothing that could travel.
   if (agent.metadataError) return { problems: [`The metadata of ${agent.id} could not be read`], warnings, agent: null };
+  // The receiving machine matches the repo by its registry name, so the agent's
+  // repo must be the one registered under that name here (a bare id resolved
+  // in an unregistered checkout carries only the folder's name).
+  const registered = registeredRepos(await deps.listRepos(), agent.repoRegistryName);
+  if (registered.length !== 1 || !sameRepoPath(registered[0]!.path, agent.repoPath)) {
+    return { problems: [`The repo of ${agent.id} is not registered on this machine`], warnings, agent: null };
+  }
   if (isCoordinatorType(meta.agentType)) problems.push("Coordinators cannot move");
   const cli = metadataCli(meta.model);
   if (cli !== "claude") problems.push(`Only Claude agents can move; ${agent.id} runs ${cli ?? "an unknown CLI"}`);
@@ -129,7 +140,7 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   const agentDir = agent.storageDir ?? join(runtimeNames.agentsDir(agent.repoPath), agent.id);
   const worktree = join(agentDir, "repo");
   if (meta.worktree !== false) {
-    const retirement = await deps.retirementProblem(agentDir, worktree);
+    const retirement = await deps.retirementProblem(agentDir, worktree, signal);
     if (retirement) problems.push(`${agent.id} cannot be retired: ${retirement}`);
     signal?.throwIfAborted();
     if (cli === "claude") {
@@ -164,8 +175,8 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   };
 }
 
-/** tmux's answer for a session that does not exist, or for a server that is not running. */
-const NO_TMUX_SESSION = /can't find session|no server running|error connecting to/i;
+/** tmux's answer for a session that does not exist, or for no server or socket (as the tmux poller reads it). */
+const NO_TMUX_SESSION = /^(?:can't find session:.*|no sessions|no server running on .+|error connecting to .+ \(No such file or directory\))$/i;
 
 /**
  * The half of a move check run by the machine that would receive the agent
@@ -191,6 +202,8 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   signal?.throwIfAborted();
   const { agents, unreadableRepos } = await deps.readAgents(repos.map(repoInput));
   if (unreadableRepos.some(path => sameRepoPath(path, repo.path))) problems.push(`Could not read every agent of ${repo.name}`);
+  // The nickname checks below span every repo here.
+  else if (unreadableRepos.length) problems.push("Could not read every agent on this machine");
   if (agents.some(agent => agent.id === facts.id && sameRepoPath(agent.repoPath, repo.path))) {
     problems.push(`An agent ${facts.id} is already active in ${repo.name}`);
   } else {
@@ -212,7 +225,7 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   if (repoId !== null) {
     const probe = await deps.run(["tmux", "has-session", "-t", tmuxSessionTarget(runtimeNames.tmuxSessionName(repoId, facts.id))], signal);
     if (probe.exitCode === 0) problems.push(`A tmux session for ${facts.id} is already running`);
-    else if (!NO_TMUX_SESSION.test(probe.stderr)) problems.push(`Could not ask tmux whether ${facts.id} has a session here`);
+    else if (!NO_TMUX_SESSION.test(probe.stderr.trim())) problems.push(`Could not ask tmux whether ${facts.id} has a session here`);
   }
   signal?.throwIfAborted();
   try {
@@ -247,7 +260,8 @@ export async function acceptMoveCheck(request: MoveCheckRequest, deps: MoveCheck
   if (request.role === "target") return checkMoveTarget(request.agent, deps, signal);
   const matching = registeredRepos(await deps.listRepos(), request.repo);
   if (matching.length !== 1) throw new Error("Repo is not uniquely registered on this machine");
-  const { agent } = await deps.resolveAgent(request.id, matching[0]!);
+  const { agent, incompleteVisibility } = await deps.resolveAgent(request.id, matching[0]!);
+  if (!agent && incompleteVisibility) throw new Error(`Could not read every agent of ${matching[0]!.name}`);
   if (!agent || agent.id !== request.id) throw new Error(`Agent not found: ${request.id}`);
   return checkMoveSource(agent, deps, signal);
 }
@@ -325,17 +339,29 @@ export function parseMoveCheckReply<R extends MoveCheckRequest>(raw: Record<stri
 
 // ── This machine's dependencies ──────────────────────────────────────────────
 
-/** Retirement's own preconditions, as `prepareAgentRetirement` checks them, worded without paths. */
-async function localRetirementProblem(agentDir: string, worktree: string): Promise<string | null> {
-  const { hasUnfinishedRetirement, untrackedRetirementPaths } = await import("../agent-lifecycle");
+/**
+ * Retirement's own preconditions, as `prepareAgentRetirement` checks them,
+ * worded without this machine's paths: no unfinished retirement, and every
+ * untracked entry one it can copy (checked by retirement's own walk, then
+ * opened for reading or seen to be a symlink, as its copy needs).
+ */
+async function localRetirementProblem(agentDir: string, worktree: string, signal?: AbortSignal): Promise<string | null> {
+  const { hasUnfinishedRetirement, visitRetirementUntracked } = await import("../agent-lifecycle");
   if (await hasUnfinishedRetirement(agentDir)) return "an unfinished retirement left its recovery state; resolve it first";
   try {
-    await untrackedRetirementPaths(worktree);
+    await visitRetirementUntracked(worktree, async (relativePath, source) => {
+      const info = await lstat(source);
+      if (info.isSymbolicLink()) return;
+      if (!info.isFile()) throw new Error(`unsupported untracked file type: ${relativePath}`);
+      try { await (await open(source, "r")).close(); }
+      catch { throw new Error(`untracked file cannot be read: ${relativePath}`); }
+    }, { signal, env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } });
     return null;
   } catch (err) {
+    signal?.throwIfAborted();
     const message = err instanceof Error ? err.message : String(err);
     // These name a path relative to the worktree; anything else (git's own errors) may name this machine's paths.
-    return /^(untracked (symlink|path) escapes worktree|unsafe untracked path|untracked filenames must be valid UTF-8)/.test(message)
+    return /^(untracked (symlink|path) escapes worktree|unsafe untracked path|untracked filenames must be valid UTF-8|unsupported untracked file type|untracked file cannot be read)/.test(message)
       ? message : "its untracked files could not be listed";
   }
 }
@@ -358,6 +384,8 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
     resolveAgent: (id, repo) => resolveAgentTarget(id, [repo], "/", "agent", true),
     loadAgentType: async name => { await loadAgentType(name); },
     run: async (cmd, signal) => {
+      // An abort before the spawn starts nothing; the checks then stop at their next step.
+      signal?.throwIfAborted();
       try {
         // A missing commit must not make a partial clone fetch it: the check asks what is here.
         const env = cmd[0] === "git" ? { ...process.env, GIT_NO_LAZY_FETCH: "1" } : undefined;

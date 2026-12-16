@@ -1371,7 +1371,13 @@ export function requestMoveCheck<R extends MoveCheckRequest>(conn: PairConnectio
       ? `${machine} runs an ib without move checks; update ib there`
       : cleanRemoteText(reason),
     malformed: "Malformed move-check reply",
-  }), { ...transfer, setTimer, timeout: [MOVE_CHECK_TIMEOUT_MS, new Error(`Move check on ${machine} timed out`)] });
+  }), {
+    ...transfer, setTimer, timeout: [MOVE_CHECK_TIMEOUT_MS, new Error(`Move check on ${machine} timed out`)],
+    // After Ctrl-C the stream drains on its own: the receiver answers within
+    // its own deadline, and closing the connection would cut every other
+    // stream on it.
+    onAbortedStream: stopped => { void stopped.catch(() => {}); },
+  });
 }
 
 /** Deliver one push result on the trusted link. The recipient matches it to its own request. */
@@ -2430,16 +2436,26 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
   // `ib move --check` (SPEC §20.4 "Moving agents"): this machine's half of
   // the check. It reads agents, the registry and git and changes nothing; the
   // pairing is checked again after it, before the reply. It stops at its own
-  // deadline, under the dialer's, or when the connection closes.
-  [MOVE_CHECK_OP]: {
+  // deadline, under the dialer's, or when the connection closes. The key is
+  // a literal: move-check.ts and this module import each other, and an
+  // imported constant is not yet initialized while this table is built.
+  "move-check": {
     answer: async (request, { deps, signal }) => {
       if (!deps.moveCheck) throw new Error("Move checks are unavailable");
       const parsed = parseMoveCheckRequest(request);
       const deadline = new AbortController();
       const stop = deps.setTimer(MOVE_CHECK_HOST_DEADLINE_MS,
         () => deadline.abort(new Error(`Move check took longer than ${MOVE_CHECK_HOST_DEADLINE_MS / 1000} s`)));
+      const stopping = AbortSignal.any([signal, deadline.signal]);
       try {
-        const reply = await deps.moveCheck(parsed, AbortSignal.any([signal, deadline.signal]));
+        stopping.throwIfAborted();
+        // The half stops its own git and tmux; a stalled file read cannot hold
+        // the answer past the deadline either.
+        const stopped = new Promise<never>((_, reject) => stopping.addEventListener("abort", () => reject(stopping.reason), { once: true }));
+        const checking = deps.moveCheck(parsed, stopping);
+        stopped.catch(() => {});
+        checking.catch(() => {});
+        const reply = await Promise.race([checking, stopped]);
         return encodeJson({ op: MOVE_CHECK_OP, ...encodeMoveCheckReply(reply) });
       } finally { stop(); }
     },

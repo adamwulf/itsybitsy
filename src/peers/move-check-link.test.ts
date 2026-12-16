@@ -74,15 +74,13 @@ describe("move-check over the trusted link", () => {
     }
   });
 
-  test("the receiver stops its half at its own deadline, before the dialer's, and says so", async () => {
+  test("the receiver answers at its own deadline, before the dialer's, even while its half is stuck", async () => {
     let aborted: unknown;
     let started = false;
-    const side = serve((_request, signal) => new Promise((_, reject) => {
+    // A half stuck in a file read that does not heed its signal.
+    const side = serve((_request, signal) => new Promise(() => {
       started = true;
-      signal.addEventListener("abort", () => {
-        aborted = signal.reason;
-        reject(signal.reason);
-      }, { once: true });
+      signal.addEventListener("abort", () => { aborted = signal.reason; }, { once: true });
     }));
     try {
       const result = requestMoveCheck(side.link.a, { role: "target", agent: FACTS }, "laptop-b", side.clock.setTimer).catch((err: Error) => err);
@@ -91,6 +89,28 @@ describe("move-check over the trusted link", () => {
       side.clock.advance(MOVE_CHECK_HOST_DEADLINE_MS);
       expect(await result).toEqual(new PeerErrorReply("Move check took longer than 20 s"));
       expect(aborted).toEqual(new Error("Move check took longer than 20 s"));
+    } finally {
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
+    }
+  });
+
+  test("Ctrl-C while the receiver is still checking leaves the shared connection open", async () => {
+    const release = Promise.withResolvers<MoveCheckReply>();
+    let started = false;
+    const side = serve(async () => { started = true; return release.promise; });
+    try {
+      const controller = new AbortController();
+      const result = requestMoveCheck(side.link.a, { role: "target", agent: FACTS }, "laptop-b", side.clock.setTimer, { signal: controller.signal })
+        .catch((err: Error) => err);
+      await waitFor(() => started, { message: "the receiver's half started" });
+      controller.abort(new Error("Move check cancelled"));
+      expect(await result).toBeInstanceOf(Error);
+      // Past the stream teardown's grace: the connection is not closed for it.
+      side.clock.advance(1_000);
+      await Bun.sleep(0);
+      expect(side.link.a.closeInfo()).toBeNull();
+      release.resolve({ problems: [], warnings: [] });
     } finally {
       side.link.a.close(PEER_CLOSE.done, "done");
       await side.done;

@@ -42,10 +42,10 @@ function fixture(options: {
       options.onRun?.();
       const line = cmd.join(" ");
       if (line.includes("merge-base")) return { stdout: BASE, stderr: "", exitCode: 0 };
-      if (line.includes("rev-parse --verify --quiet refs/heads/main")) return { stdout: "", stderr: "", exitCode: 0 };
+      if (line.includes("for-each-ref")) return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
       if (line.includes("cat-file")) return { stdout: "", stderr: "", exitCode: options.localTarget?.free === false ? 1 : 0 };
       if (line.includes("branch --list")) return { stdout: "", stderr: "", exitCode: 0 };
-      if (line.startsWith("tmux")) return { stdout: "", stderr: "can't find session", exitCode: 1 };
+      if (line.startsWith("tmux")) return { stdout: "", stderr: `can't find session: ${cmd.at(-1)}`, exitCode: 1 };
       return { stdout: "", stderr: "", exitCode: 1 };
     },
     findTranscript: async () => "/session.jsonl",
@@ -65,7 +65,7 @@ function fixture(options: {
     resolve: async address => {
       const parts = address.split("/");
       const name = parts.at(-1)!;
-      if (parts.length > 1 && parts[0] !== "laptop-a") {
+      if (parts.length > 1 && parts[0] !== "laptop-a" && !parts[0]!.startsWith("@")) {
         const peer = (options.connected ?? [LAPTOP_B, STUDIO]).find(p => p.name.toLowerCase().replace(" ", "-") === parts[0]);
         if (!peer) return { agent: null, isSystemCoordinator: false, error: `Unknown machine: ${parts[0]}` };
         return { agent: null, isSystemCoordinator: false, remote: { peer: peer.id, target: { kind: "agent", repo: "app", agent: name } } };
@@ -153,6 +153,12 @@ describe("runMove", () => {
     const remote = fixture({ replies: { "laptop-b": { ok: true, exitCode: 0, stdout: "{\"problems\":[]}", stderr: "" } } });
     expect((await runMove(["laptop-b/worker-9", "laptop-a", "--check"], remote.deps)).stderr).toBe(
       "worker-9 cannot move from laptop-b to laptop-a:\n  laptop-b: Malformed move-check result");
+  });
+
+  test("an @repo/agent address names an agent here, as for ib retire", async () => {
+    const { deps, handoffs } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [] }) } });
+    expect((await runMove(["@app/worker-1", "laptop-b", "--check"], deps)).stdout).toBe("worker-1 can move from laptop-a to laptop-b");
+    expect(handoffs.map(h => h.machine)).toEqual(["laptop-b"]);
   });
 
   test("a paired source that cannot be asked says why, not that the machine is unknown", async () => {

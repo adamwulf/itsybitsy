@@ -1,3 +1,4 @@
+import { readBoundedProcessStart } from "../process-table";
 /**
  * The right-pane reads of a paired machine's agent (plan Phase 8, SPEC §20.4):
  * DIFF, STATUS, the three tail logs and DENIALS, each computed on the host by
@@ -18,9 +19,9 @@
 import { constants } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { probeProcessLights, type AgentProbe, type AgentProcessSnapshot, type ProcessStartRead } from "../agent-probe";
+import { probeProcessLights, type AgentProbe, type AgentProcessSnapshot } from "../agent-probe";
 import {
-  agentStorageDir, agentWorktreePath, matchDenial, parseProcessStart, processStartCommand, processStartEnv, readLogTail,
+  agentStorageDir, agentWorktreePath, matchDenial, readLogTail,
   type Agent, type DenialEntry, type LogWindow,
 } from "../agents";
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
@@ -466,31 +467,8 @@ export const PEER_PROBE_OUTPUT_BYTES = 64 * 1024;
 
 const PROBE_BOUNDS: GitReadBounds = { deadlineMs: PEER_PROBE_DEADLINE_MS, maxBytes: PEER_PROBE_OUTPUT_BYTES };
 
-/**
- * The probe's read of a process's start time, for its CLI light: the local
- * read's `ps` command and environment, run through the probe's `git` as its
- * git commands are: in its own process group, under the probe's deadline and
- * the connection's signal, its whole group killed when either stops it.
- * - Stopped that way, or cut at the output bound: null (unknown).
- * - Otherwise its output is parsed as the local read parses it.
- * - A spawn that fails while the probe is not halted is the local read's
- *   failure: a null value, which fails open as alive.
- * The value serves this reply only. The probe reads the shared process-start
- * cache (probeProcessLights) but never writes it: a `ps` that finishes late
- * could otherwise replace a newer start time a local check cached meanwhile,
- * and make this machine's own state detection and lights take a recycled PID
- * for the live agent. The cache stays owned by the local code.
- */
-function boundedStartRead(git: BoundedGit): ProcessStartRead {
-  return async pid => {
-    try {
-      const run = await git.runBounded(processStartCommand(pid), processStartEnv());
-      if (run.halted || run.cut) return null;
-      return { value: parseProcessStart(run.exitCode, run.stdout) };
-    } catch {
-      return git.halted ? null : { value: null };
-    }
-  };
+interface AgentProbeReadOptions extends GitReadOptions {
+  readStart?: typeof readBoundedProcessStart;
 }
 
 /**
@@ -514,11 +492,11 @@ function boundedStartRead(git: BoundedGit): ProcessStartRead {
  * fresh completed watcher snapshot after git, which keeps the recorded PIDs
  * and tmux observations together through a same-name restart. The CLI and
  * Watchdog lights' start times come from
- * the shared process-start cache, and on a miss from `ps` under the same
- * deadline and signal as git (see {@link boundedStartRead}).
+ * the shared process-start cache. On a miss the process reader observes the
+ * same deadline and signal as git. The observation serves only this reply.
  */
 export async function readAgentProbe(readSnapshot: () => AgentProcessSnapshot, repo: string, id: string,
-  options: GitReadOptions = {}): Promise<AgentProbe> {
+  options: AgentProbeReadOptions = {}): Promise<AgentProbe> {
   const agent = findSharedAgent(readSnapshot().agents, repo, id);
   const { signal } = options;
   signal?.throwIfAborted();
@@ -546,7 +524,9 @@ export async function readAgentProbe(readSnapshot: () => AgentProcessSnapshot, r
     ]);
     const snapshot = readSnapshot();
     const currentAgent = findSharedAgent(snapshot.agents, repo, id);
-    const lights = await probeProcessLights(currentAgent, snapshot.liveTmuxSessions, boundedStartRead(git),
+    const readStart = options.readStart ?? readBoundedProcessStart;
+    const lights = await probeProcessLights(currentAgent, snapshot.liveTmuxSessions,
+      pid => git.halted ? Promise.resolve(null) : readStart(pid, () => git.halted, (cmd, env) => git.runBounded(cmd, env)),
       snapshot.tmuxPanePids?.get(currentAgent.meta.tmux_session));
     // A halted command's field is already null; its group is gone once the halt is done.
     await halting;

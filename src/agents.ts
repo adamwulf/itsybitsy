@@ -3289,29 +3289,6 @@ export function writeCachedProcessStart(pid: number, value: number | null, now =
   processStartEpochSecondsCache.set(pid, { value, expiresAt: now + PROCESS_START_CACHE_TTL_MS });
 }
 
-/** The command that reads the start time of `pid`: portable `ps` lstart output. */
-export function processStartCommand(pid: number): string[] {
-  return ["ps", "-o", "lstart=", "-p", String(pid)];
-}
-
-/** The environment {@link processStartCommand} runs in: the C locale, so `Date.parse` reads its date. */
-export function processStartEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, LC_ALL: "C", LC_TIME: "C" };
-}
-
-/**
- * The start time, in whole seconds, that {@link processStartCommand}'s
- * output gives: null when it failed (a non-zero exit, as for a gone PID),
- * printed nothing or printed no date.
- */
-export function parseProcessStart(exitCode: number, stdout: string): number | null {
-  if (exitCode !== 0) return null;
-  const raw = stdout.trim();
-  if (!raw) return null;
-  const epochMs = Date.parse(raw);
-  return Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
-}
-
 /** Injectable process-start lookup for guarded Claude PID tests. */
 export const processStartEpochSecondsCtx = new InjectionContext<(pid: number) => number | null>(readProcessStart);
 

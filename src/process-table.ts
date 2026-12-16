@@ -242,6 +242,23 @@ export function readProcessStart(pid: number, identity = false): number | null {
   }
 }
 
+/** A bounded probe distinguishes cancellation from an unavailable start. */
+export async function readBoundedProcessStart(
+  pid: number,
+  halted: () => boolean,
+  run: (cmd: string[], env: NodeJS.ProcessEnv) => Promise<{ exitCode: number; stdout: string; halted: boolean; cut: boolean }>,
+): Promise<{ value: number | null } | null> {
+  if (halted()) return null;
+  if (process.platform === "darwin") return { value: readProcessStart(pid) };
+  try {
+    const result = await run([PS, "-o", "lstart=", "-p", String(pid)], { ...process.env, ...locale });
+    if (result.halted || result.cut) return null;
+    return { value: result.exitCode === 0 ? parseStart(result.stdout) : null };
+  } catch {
+    return halted() ? null : { value: null };
+  }
+}
+
 export function parseParentPids(table: string): Map<number, number> {
   const parents = new Map<number, number>();
   for (const line of table.split("\n")) {

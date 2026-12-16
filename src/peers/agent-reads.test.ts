@@ -20,6 +20,7 @@ import {
 import { SYSTEM_COORDINATOR_TYPE } from "../coordinator-type-names";
 import { gitStatusSpawnCtx, probeWorktreeGitStatus } from "../git-status";
 import { diffAgent, diffStatusSpawnCtx, statusAgent } from "../ib-commands";
+import { readBoundedProcessStart, readProcessStart } from "../process-table";
 import { agentWorktree } from "../runtime-names";
 import { resolvePathsConfig, type PathsConfig } from "../sandbox";
 import { isSandboxedProcess } from "../sandbox-detect";
@@ -673,7 +674,7 @@ describe("agent-probe over real git repos", () => {
     const ps: { cmd: string[]; detached?: boolean; env?: NodeJS.ProcessEnv }[] = [];
     const procs: Subprocess[] = [];
     const spawn: SpawnFn = (cmd, opts) => {
-      if (cmd[0] !== "/bin/ps") return realGit(cmd, opts);
+      if (cmd[0] !== "ps") return realGit(cmd, opts);
       ps.push({ cmd, detached: opts?.detached, env: opts?.env });
       const proc = Bun.spawn(standIn(cmd[4]!), { stdout: "pipe", stderr: "pipe", ...opts });
       procs.push(proc);
@@ -849,7 +850,7 @@ describe("agent-probe over real git repos", () => {
     try {
       expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBe(true);
       expect(ps).toHaveLength(1);
-      expect(ps[0]!.cmd).toEqual(["/bin/ps", "-o", "lstart=", "-p", "1111"]);
+      expect(ps[0]!.cmd).toEqual(["ps", "-o", "lstart=", "-p", "1111"]);
       expect(ps[0]!.detached).toBe(true);
       expect(ps[0]!.env).toEqual({ ...process.env, LC_ALL: "C", LC_TIME: "C" });
       expect(readCachedProcessStart(1111)).toBeUndefined();
@@ -963,6 +964,55 @@ describe("agent-probe over real git repos", () => {
       expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBe(true);
       expect(readCachedProcessStart(1111)).toBeUndefined();
     } finally { await side.close(); }
+  });
+
+  test.each(["spawn rejected", "nonzero exit"])("portable process reader: %s keeps a live CLI lit", async failure => {
+    isPidAliveCtx.set(pid => pid === 1111);
+    let processReads = 0;
+    const spawn: SpawnFn = (cmd, opts) => {
+      if (cmd[0] !== "ps") return realGit(cmd, opts);
+      processReads++;
+      if (failure === "spawn rejected") throw new Error("process command could not start");
+      // A parseable but stale timestamp must still be ignored on nonzero exit.
+      return { stdout: new Response(lstart(EPOCH + 3600)).body, stderr: null, exited: Promise.resolve(1) };
+    };
+    const readStart: typeof readBoundedProcessStart = (...args) => {
+      const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+      Object.defineProperty(process, "platform", { ...descriptor, value: "linux" });
+      try {
+        return readBoundedProcessStart(...args);
+      } finally {
+        Object.defineProperty(process, "platform", descriptor);
+      }
+    };
+    const side = serve(probeReaders([withCli(clean)], { ...BOUNDS, spawn, readStart }));
+    try {
+      expect((await requestAgentProbe(side.a, "app", "clean")).lights.cli).toBe(true);
+      expect(processReads).toBe(1);
+      expect(readCachedProcessStart(1111)).toBeUndefined();
+    } finally { await side.close(); }
+  });
+
+  test.skipIf(process.platform !== "darwin")("a start-time read that crosses the deadline leaves the CLI light unknown", async () => {
+    const bounds = { ...BOUNDS, deadlineTimer: testDeadline().deadlineTimer };
+    const agent = withCli(clean);
+    agent.meta.claude_pid = String(process.pid);
+    agent.meta.claude_pid_epoch = readProcessStart(process.pid)!;
+    expect(agent.meta.claude_pid_epoch).toBeGreaterThan(0);
+    isPidAliveCtx.set(pid => pid === process.pid);
+    let now = 0;
+    const reply = await readAgentProbe(() => ({ agents: [agent], liveTmuxSessions: live }), "app", "clean", {
+      bounds,
+      now: () => now,
+      readStart: (pid, halted, run) => readBoundedProcessStart(pid, () => {
+        const stopped = halted();
+        now = bounds.deadlineMs;
+        return stopped;
+      }, run),
+    });
+    expect(reply.lights.cli).toBeNull();
+    expect(reply.git.cleanliness).toBe("clean");
+    expect(readCachedProcessStart(process.pid)).toBeUndefined();
   });
 
   test("a probe read that finishes after a newer local observation leaves the local cache unchanged", async () => {

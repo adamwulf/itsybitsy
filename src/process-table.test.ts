@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import {
   parseDarwinProcessArguments, parseDarwinProcessTable, parseDarwinProcessStart,
-  readChildPids, readProcessArgv, readProcessParents, readProcessStart, readProcessTable,
+  readChildPids, readProcessArgv, readProcessCommand, readProcessCommands, readProcessCommandSync, readProcessParent,
+  readProcessParents, readProcessParentsAsync, readProcessStart, readProcessStarts, readProcessTable,
 } from "./process-table";
 
 test.skipIf(process.platform !== "darwin")("reads the kernel parent table, including launchd", () => {
@@ -82,4 +83,38 @@ test.skipIf(process.platform !== "darwin")("child lookups skip the caller and it
   expect(await readChildPids(parent)).not.toContain(process.pid);
   expect(await readChildPids(grandparent!)).not.toContain(parent);
   expect(await readChildPids(grandparent!, ".")).not.toContain(parent);
+});
+
+test("portable process commands preserve each caller's PATH or absolute lookup", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...descriptor, value: "linux" });
+  const spawn = spyOn(Bun, "spawn").mockImplementation((() => ({
+    stdout: new Response("").body, stderr: null, exited: Promise.resolve(0),
+  })) as typeof Bun.spawn);
+  const spawnSync = spyOn(Bun, "spawnSync").mockImplementation((() => ({
+    stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0, success: true,
+  })) as typeof Bun.spawnSync);
+  try {
+    const pid = process.pid;
+    await readProcessStarts([pid]);
+    await readProcessCommands(true);
+    await readProcessCommands();
+    await readProcessCommand(pid);
+    await readProcessCommand(pid, true);
+    await readProcessParent(pid);
+    await readProcessParentsAsync();
+    expect(spawn.mock.calls.map(([argv]) => argv[0])).toEqual([
+      "ps", "ps", "ps", "ps", "/bin/ps", "ps", "/bin/ps",
+    ]);
+
+    readProcessStart(pid);
+    readProcessStart(pid, true);
+    readProcessParents();
+    readProcessCommandSync(pid);
+    expect(spawnSync.mock.calls.map(([argv]) => argv[0])).toEqual(["ps", "/bin/ps", "/bin/ps", "/bin/ps"]);
+  } finally {
+    spawn.mockRestore();
+    spawnSync.mockRestore();
+    Object.defineProperty(process, "platform", descriptor);
+  }
 });

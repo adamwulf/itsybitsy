@@ -22,8 +22,9 @@ matching metadata ID, Git administration directory, and worktree backlink
 before skipping process inspection. Other callers retain the ancestry checks.
 On macOS, `src/process-table.ts` reads PID, parent PID, start time and the
 kernel process name with `sysctl`. It reads command arguments and executable
-paths separately for processes it can inspect. The other platforms use the
-same readers with a `/bin/ps` fallback. When Seatbelt denies resolving the parent repo root itself,
+paths separately for processes it can inspect. Other platforms use the same
+readers with their existing `ps` lookups, including absolute `/bin/ps` for
+caller identity. When Seatbelt denies resolving the parent repo root itself,
 `ib new-agent` can use an exact account registry match or verify a registered
 alias by directory identity. It still requires matching worktree metadata and
 reciprocal Git pointers. When the CLI recovers a registered root after a

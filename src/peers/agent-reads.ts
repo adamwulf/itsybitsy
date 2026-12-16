@@ -469,6 +469,8 @@ const PROBE_BOUNDS: GitReadBounds = { deadlineMs: PEER_PROBE_DEADLINE_MS, maxByt
 
 interface AgentProbeReadOptions extends GitReadOptions {
   readStart?: typeof readBoundedProcessStart;
+  /** Monotonic clock for tests that advance a deadline during a kernel read. */
+  now?: () => number;
 }
 
 /**
@@ -493,7 +495,9 @@ interface AgentProbeReadOptions extends GitReadOptions {
  * and tmux observations together through a same-name restart. The CLI and
  * Watchdog lights' start times come from
  * the shared process-start cache. On a miss the process reader observes the
- * same deadline and signal as git. The observation serves only this reply.
+ * same deadline and signal as git. The Darwin read checks the deadline again
+ * on return because the timer callback cannot run during a synchronous syscall.
+ * The observation serves only this reply.
  */
 export async function readAgentProbe(readSnapshot: () => AgentProcessSnapshot, repo: string, id: string,
   options: AgentProbeReadOptions = {}): Promise<AgentProbe> {
@@ -502,9 +506,16 @@ export async function readAgentProbe(readSnapshot: () => AgentProcessSnapshot, r
   signal?.throwIfAborted();
   const bounds = options.bounds ?? PROBE_BOUNDS;
   const git = new BoundedGit(bounds.maxBytes, bounds.spawn ?? gitStatusSpawnCtx.runner, bounds.groupExitWaitMs);
+  // A custom timer without a clock advances only when the test fires it.
+  const now = options.now ?? (() => performance.now());
+  const deadline = bounds.deadlineTimer && !options.now ? Infinity : now() + bounds.deadlineMs;
   let halting: Promise<void> | undefined;
   /** The deadline or a disconnect: every running git stopped, the first call's stops awaited by the answer. */
   const halt = () => { halting ??= git.halt().catch(() => {}); };
+  const halted = () => {
+    if (now() >= deadline) halt();
+    return git.halted;
+  };
   const cancelDeadline = (bounds.deadlineTimer ?? realDeadlineTimer)(bounds.deadlineMs, halt);
   signal?.addEventListener("abort", halt, { once: true });
   /** One probe command's runner: a command stopped at the bound or by a halt fails. `stdoutCut` hears that its stdout went past the bound. */
@@ -526,7 +537,7 @@ export async function readAgentProbe(readSnapshot: () => AgentProcessSnapshot, r
     const currentAgent = findSharedAgent(snapshot.agents, repo, id);
     const readStart = options.readStart ?? readBoundedProcessStart;
     const lights = await probeProcessLights(currentAgent, snapshot.liveTmuxSessions,
-      pid => git.halted ? Promise.resolve(null) : readStart(pid, () => git.halted, (cmd, env) => git.runBounded(cmd, env)),
+      pid => halted() ? Promise.resolve(null) : readStart(pid, halted, (cmd, env) => git.runBounded(cmd, env)),
       snapshot.tmuxPanePids?.get(currentAgent.meta.tmux_session));
     // A halted command's field is already null; its group is gone once the halt is done.
     await halting;

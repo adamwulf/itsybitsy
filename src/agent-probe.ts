@@ -245,9 +245,8 @@ function tmuxLight(agent: Agent, liveTmuxSessions: ReadonlySet<string>): boolean
 }
 
 /**
- * A bounded read of a process's start time: `{ value }` as
- * `parseProcessStart` reads it (null when it is unavailable), or null when
- * the read was stopped before it finished, so the start time is unknown.
+ * A bounded read returns the start time in whole seconds as `{ value }`.
+ * An unavailable start yields `{ value: null }`. A stopped read yields null.
  */
 export type ProcessStartRead = (pid: number) => Promise<{ value: number | null } | null>;
 

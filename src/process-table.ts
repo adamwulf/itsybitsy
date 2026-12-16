@@ -237,7 +237,7 @@ export function processHasEnvironmentEntry(pid: number, entry: string): boolean 
   }
 }
 
-const PS = "/bin/ps";
+const ABSOLUTE_PS = "/bin/ps";
 const locale = { LC_ALL: "C", LC_TIME: "C" };
 const execFileAsync = promisify(execFile);
 const spawnProcess: SpawnFn = (cmd, opts) => Bun.spawn(cmd, opts) as ReturnType<SpawnFn>;
@@ -252,7 +252,7 @@ export async function readProcessStarts(pids: number[]): Promise<Map<number, num
   if (pids.length === 0) return new Map();
   if (process.platform === "darwin") return new Map(pids.map(pid => [pid, readProcessStart(pid)]));
   try {
-    const proc = Bun.spawn([PS, "-o", "pid=,lstart=", "-p", pids.join(",")], {
+    const proc = Bun.spawn(["ps", "-o", "pid=,lstart=", "-p", pids.join(",")], {
       stdout: "pipe", stderr: "ignore", env: { ...process.env, ...locale },
     });
     const stdout = await new Response(proc.stdout).text();
@@ -274,7 +274,7 @@ export function readProcessStart(pid: number, identity = false): number | null {
   try {
     // The shared caller identity check also requires signal 0 off Darwin.
     if (identity) process.kill(pid, 0);
-    const result = Bun.spawnSync([PS, "-o", "lstart=", "-p", String(pid)], {
+    const result = Bun.spawnSync([identity ? ABSOLUTE_PS : "ps", "-o", "lstart=", "-p", String(pid)], {
       stdout: "pipe", stderr: identity ? "pipe" : "ignore",
       ...(identity ? { timeout: 2_000, env: locale } : { env: { ...process.env, ...locale } }),
     });
@@ -291,9 +291,12 @@ export async function readBoundedProcessStart(
   run: (cmd: string[], env: NodeJS.ProcessEnv) => Promise<{ exitCode: number; stdout: string; halted: boolean; cut: boolean }>,
 ): Promise<{ value: number | null } | null> {
   if (halted()) return null;
-  if (process.platform === "darwin") return { value: readProcessStart(pid) };
+  if (process.platform === "darwin") {
+    const value = readProcessStart(pid);
+    return halted() ? null : { value };
+  }
   try {
-    const result = await run([PS, "-o", "lstart=", "-p", String(pid)], { ...process.env, ...locale });
+    const result = await run(["ps", "-o", "lstart=", "-p", String(pid)], { ...process.env, ...locale });
     if (result.halted || result.cut) return null;
     return { value: result.exitCode === 0 ? parseStart(result.stdout) : null };
   } catch {
@@ -316,7 +319,7 @@ export function readProcessParents(): Map<number, number> | null {
     const records = readDarwinProcessTable();
     return records && new Map([...records].map(([pid, row]) => [pid, row.ppid]));
   }
-  const result = Bun.spawnSync([PS, "-axo", "pid=,ppid="], {
+  const result = Bun.spawnSync([ABSOLUTE_PS, "-axo", "pid=,ppid="], {
     stdout: "pipe", stderr: "pipe", timeout: 2_000, env: locale,
   });
   return result.exitCode === 0 && result.stdout.length <= 4 * 1024 * 1024 ? parseParentPids(result.stdout.toString()) : null;
@@ -325,14 +328,14 @@ export function readProcessParents(): Map<number, number> | null {
 /** Watchdog ancestry lookup. Retain the asynchronous fallback off Darwin. */
 export async function readProcessParentsAsync(): Promise<Map<number, number> | null> {
   if (process.platform === "darwin") return readProcessParents();
-  const result = await runCmd(spawnProcess, [PS, "-axo", "pid=,ppid="]);
+  const result = await runCmd(spawnProcess, [ABSOLUTE_PS, "-axo", "pid=,ppid="]);
   return result.exitCode === 0 ? parseParentPids(result.stdout) : null;
 }
 
 export async function readProcessTable(signal?: AbortSignal): Promise<Map<number, ProcessRecord> | null> {
   if (signal?.aborted) return null;
   if (process.platform === "darwin") return readDarwinProcessTable();
-  const { stdout } = await execFileAsync(PS, ["-axww", "-o", "pid=PID,ppid=PPID,lstart=STARTED,ucomm=KERNEL,comm=COMMAND"], {
+  const { stdout } = await execFileAsync(ABSOLUTE_PS, ["-axww", "-o", "pid=PID,ppid=PPID,lstart=STARTED,ucomm=KERNEL,comm=COMMAND"], {
     signal, maxBuffer: 4 * 1024 * 1024, env: { LC_ALL: "C" },
   });
   const [header, ...rows] = stdout.split("\n");
@@ -365,13 +368,13 @@ export async function readProcessParent(
 ): Promise<number | null> {
   if (!validPid(pid)) return null;
   if (process.platform === "darwin") return readDarwinProcess(pid)?.ppid ?? null;
-  const result = await run([PS, "-o", "ppid=", "-p", String(pid)]);
+  const result = await run(["ps", "-o", "ppid=", "-p", String(pid)]);
   const parent = result.stdout.trim();
   return result.exitCode === 0 && !result.halted && !result.cut && /^\d+$/.test(parent) ? Number(parent) : null;
 }
 
 function processCommandArgs(pid: number, wide: boolean): string[] {
-  return wide ? [PS, "-ww", "-p", String(pid), "-o", "command="] : [PS, "-o", "command=", "-p", String(pid)];
+  return wide ? [ABSOLUTE_PS, "-ww", "-p", String(pid), "-o", "command="] : ["ps", "-o", "command=", "-p", String(pid)];
 }
 
 export function readProcessCommandSync(pid: number): string | null {
@@ -400,7 +403,7 @@ export async function readProcessCommands(wide = false): Promise<ProcessCommand[
     }
     return commands;
   }
-  const argv = wide ? [PS, "-A", "-ww", "-o", "pid=,command="] : [PS, "-o", "pid=,command=", "-A"];
+  const argv = wide ? ["ps", "-A", "-ww", "-o", "pid=,command="] : ["ps", "-o", "pid=,command=", "-A"];
   const result = await runCmd(spawnProcess, argv);
   if (result.exitCode !== 0) throw new Error(`Process listing exited with status ${result.exitCode}`);
   const commands: ProcessCommand[] = [];

@@ -2356,15 +2356,35 @@ describe("checkIbCommandAccess", () => {
     }
   });
 
-  const PEER_COMMANDS = [
+  const PEER_LIST_COMMANDS = [
+    "ib peer list",
+    "/usr/local/bin/ib peer list",
+    "ib 'peer' list",
+    "ib pe''er l\\ist",
+  ];
+
+  const RESTRICTED_PEER_COMMANDS = [
     "ib peer",
     "ib peer id",
-    "ib peer list",
     "ib peer remove laptop-b",
     `ib peer remove ${"a".repeat(64)}`,
+    "ib peer attach laptop-b/app/worker",
+    "ib peer pair laptop-b",
+    "ib peer add laptop-b",
+    "ib peer rename laptop-b other-name",
+    "ib peer trust laptop-b",
+    "ib peer export",
+    "ib peer future-verb",
     "ib peer --help",
+    "ib peer --list",
+    "ib peer list --json",
+    "ib peer list --help",
+    "ib peer list laptop-b",
+    "ib peer list ''",
+    "ib peer list --",
+    "ib peer $VERB",
+    "ib peer list $EXTRA",
     "/usr/local/bin/ib peer id",
-    "ib 'peer' list",
     // Glued to an operator: tokenizeBashPaths splits only on whitespace.
     "ib list;ib peer id",
     "ib list&&ib peer id",
@@ -2376,11 +2396,15 @@ describe("checkIbCommandAccess", () => {
     "ib peer;true",
     "ib peer>/tmp/peer-out",
     "ib peer<<<x",
+    "ib peer list>/tmp/peer-out",
+    "ib peer list;ib peer remove laptop-b",
+    "ib peer <<list remove laptop-b\nlist",
     // Quotes or escapes inside the word.
     "ib pe''er id",
     'ib "pe"er id',
     "ib p\\eer id",
   ];
+  const PEER_COMMANDS = [...PEER_LIST_COMMANDS, ...RESTRICTED_PEER_COMMANDS];
 
   test("denies every ib peer subcommand to a regular agent — user-only", async () => {
     for (const command of PEER_COMMANDS) {
@@ -2603,8 +2627,14 @@ describe("checkIbCommandAccess", () => {
     expect(result!.reason).toContain("'ib move' is a user-only command");
   });
 
-  test("@system is also denied ib peer — user-only, not even @system may run it", async () => {
-    for (const command of PEER_COMMANDS) {
+  test("@system can run exact ib peer list and the existing agent listing", async () => {
+    for (const command of [...PEER_LIST_COMMANDS, "ib list"]) {
+      expect(await checkIbCommandAccess(command, "@system", agentsDir)).toBeNull();
+    }
+  });
+
+  test("@system is denied every other ib peer form", async () => {
+    for (const command of RESTRICTED_PEER_COMMANDS) {
       const result = await checkIbCommandAccess(command, "@system", agentsDir);
       expect(result?.decision).toBe("deny");
       expect(result!.reason).toContain("'ib peer' is a user-only command");

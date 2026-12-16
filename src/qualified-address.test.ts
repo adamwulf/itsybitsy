@@ -308,6 +308,34 @@ describe("qualified agent addresses", () => {
     expect(result.stdout).toContain("Acknowledged foo (waiting)");
   });
 
+  test("the system coordinator discovers a paired machine and its agents under the send address", async () => {
+    const system = join(cli.home, ".itsybitsy");
+    const peerId = "ab".repeat(32);
+    const displayName = "Laptop B";
+    const machine = "laptop-b";
+    const cwd = system;
+    const ancestry = { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true };
+    await Bun.write(join(system, ".claude", "settings.local.json"), JSON.stringify({ permissions: { allow: ["Bash(ib:*)"] } }));
+    await peer();
+    const snapshot = Bun.file(join(system, "peer", "remote-agents.json"));
+    const cache = await snapshot.json();
+    Object.assign(cache.peers[0], { id: peerId, name: displayName });
+    await Bun.write(snapshot, JSON.stringify(cache));
+    await Bun.write(join(system, "peer", "peers.json"), JSON.stringify([{ id: peerId, name: displayName }]));
+
+    expect(await dispatchHook("claude", "@system", "ib peer list", cwd)).toMatchObject({ decision: "allow" });
+    expect(await dispatchHook("claude", "@system", "ib list", cwd)).toMatchObject({ decision: "allow" });
+    const paired = await cli.run(["peer", "list"], { cwd, ancestry });
+    expect(paired.exitCode).toBe(0);
+    expect(paired.stdout).toContain(`${displayName}  ${machine}  ${peerId}`);
+    const agents = await cli.run(["list"], { cwd, ancestry });
+    expect(agents.exitCode).toBe(0);
+    expect(agents.stdout).toContain(`${machine}/remote/remote-id`);
+    expect((await resolveSendTarget(`${machine}/@system`, [], cwd)).remote).toEqual({
+      peer: peerId, target: { kind: "system" },
+    });
+  });
+
   test("remote sends resolve qualified targets while bare lifecycle targets stay local", async () => {
     await peer();
     for (const address of ["remote-id", "LAPTOP-B/foo", "laptop-B/ReMoTe/foo"]) {

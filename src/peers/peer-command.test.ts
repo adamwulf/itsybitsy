@@ -61,18 +61,21 @@ describe("ib peer (CLI)", () => {
     const result = await cli.run(["peer", "list"]);
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toBe("No paired peers.\n");
+    expect(await Bun.file(peerSecretKeyFile()).exists()).toBe(false);
   });
 
-  test("ib peer list prints each peer's name, full id and pairedAt", async () => {
+  test("ib peer list prints each peer's name, machine name, full id and pairedAt", async () => {
     await seedPeers();
+    await addPeer({ id: ID_A, name: "Laptop B", pairedAt: "2026-11-15T01:00:00.000Z" });
     const result = await cli.run(["peer", "list"]);
     expect(result.exitCode).toBe(0);
     const lines = result.stdout.trimEnd().split("\n");
     expect(lines.length).toBe(4);
-    expect(lines[0]).toMatch(/^NAME\s+ID\s+PAIRED AT$/);
-    expect(lines[1]).toBe(`alpha  ${ID_A}  2026-11-15T01:00:00.000Z`);
-    expect(lines[2]).toBe(`twin   ${ID_B}  2026-11-15T02:00:00.000Z`);
-    expect(lines[3]).toBe(`twin   ${ID_C}  2026-11-15T03:00:00.000Z`);
+    expect(lines[0]).toMatch(/^NAME\s+MACHINE\s+ID\s+PAIRED AT$/);
+    expect(lines).toContain(`Laptop B  laptop-b  ${ID_A}  2026-11-15T01:00:00.000Z`);
+    expect(lines).toContain(`twin      twin      ${ID_B}  2026-11-15T02:00:00.000Z`);
+    expect(lines).toContain(`twin      twin      ${ID_C}  2026-11-15T03:00:00.000Z`);
+    expect(await Bun.file(peerSecretKeyFile()).exists()).toBe(false);
   });
 
   test("ib peer list reports a malformed peers.json instead of listing nothing", async () => {

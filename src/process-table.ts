@@ -5,7 +5,8 @@ const CTL_KERN = 1;
 const KERN_PROC = 14;
 const KERN_PROC_ALL = 0;
 const KERN_PROC_PID = 1;
-const MAX_TABLE_BYTES = 4 * 1024 * 1024;
+// 16,000 processes occupy about 10 MiB, before the kernel's estimate padding.
+const MAX_TABLE_BYTES = 16 * 1024 * 1024;
 
 // The 64-bit Darwin kinfo_proc layout from sys/sysctl.h and sys/proc.h.
 const RECORD_BYTES = 648;
@@ -42,10 +43,10 @@ export function readDarwinParentPids(): Map<number, number> | null {
     const mib = new Int32Array([CTL_KERN, KERN_PROC, KERN_PROC_ALL]);
     const size = new BigUint64Array(1);
     if (sysctl(ptr(mib), mib.length, null, ptr(size), null, 0) !== 0) return null;
-    if (size[0]! < RECORD_BYTES || size[0]! > MAX_TABLE_BYTES) return null;
-
-    const required = Number(size[0]);
-    let capacity = Math.min(MAX_TABLE_BYTES, required + Math.ceil(required / 4));
+    const estimate = Number(size[0]);
+    // The estimate includes slack. Try the capped read even when the estimate
+    // exceeds the cap, so only the actual table length determines whether it fits.
+    let capacity = Math.min(MAX_TABLE_BYTES, Math.max(RECORD_BYTES, estimate + Math.ceil(estimate / 4)));
     // Forks between the size query and the read can exhaust the spare space.
     for (let attempt = 0; attempt < 3; attempt++) {
       const data = Buffer.alloc(capacity);

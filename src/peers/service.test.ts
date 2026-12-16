@@ -758,7 +758,7 @@ describe("PeerService reconnectPeer and removePeer", () => {
 });
 
 describe("PeerService at boot", () => {
-  test.skipIf(process.env.IB_LIVE_CALLER !== "1")("reads launchd from the production macOS ps columns", async () => {
+  test.skipIf(process.env.IB_LIVE_CALLER !== "1")("reads launchd from the production macOS process snapshot", async () => {
     expect(await remoteStartDenialAtStartup({
       stdinTTY: true, stdoutTTY: true, env: {}, cwd: "/", pid: 1,
       resolveCaller: async () => "no-agent",
@@ -789,20 +789,18 @@ describe("PeerService at boot", () => {
   ] as const)("classifies the %s dashboard once for the service lifetime", async (kind, stdinTTY, stdoutTTY, tmux, reason) => {
     let evidence = kind as string;
     const input = { stdinTTY, stdoutTTY, env: { TMUX: tmux }, cwd: "/app", pid: 30,
-      readProcessTable: async (command: string[]) => {
-        expect(command).toEqual(["/bin/ps", "-axww", "-o", "pid=PID,ppid=PPID,lstart=STARTED,ucomm=KERNEL,comm=COMMAND"]);
-        if (evidence === "ancestry error") throw new Error("ps failed");
+      readProcessTable: async () => {
+        if (evidence === "ancestry error") throw new Error("process table unavailable");
         const parent = evidence === "missing parent" ? 999 : evidence === "early PID zero" ? 0 : evidence === "cycle" ? 30 : 1;
         const exe = ["claude", "codex", "agy"].includes(evidence) ? evidence : "Terminal";
         const kernel = evidence === "missing kernel name" ? "" : evidence === "kernel agent" ? "codex" : "My Terminal";
         const commandName = evidence === "missing executable" ? "" : `/Applications/My Apps/${exe}`;
-        return [
-          "PID PPID STARTED                  KERNEL           COMMAND",
-          " 30   20 Sat Nov 21 12:01:00 2026 ib               /bin/ib",
-          " 20   10 Sat Nov 21 12:01:00 2026 zsh              /bin/zsh",
-          ` 10 ${String(parent).padStart(4)} Sat Nov 21 12:01:00 2026 ${kernel.padEnd(16)} ${commandName}`,
-          "  1    0 Sat Nov 21 12:01:00 2026 launchd          /sbin/launchd",
-        ].join("\n");
+        return new Map([
+          [30, { pid: 30, ppid: 20, started: 1_795_262_460, name: "ib", executable: "/bin/ib" }],
+          [20, { pid: 20, ppid: 10, started: 1_795_262_460, name: "zsh", executable: "/bin/zsh" }],
+          [10, { pid: 10, ppid: parent, started: 1_795_262_460, name: kernel, executable: commandName }],
+          [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", executable: "/sbin/launchd" }],
+        ]);
       },
       resolveCaller: async (): Promise<"agent" | "no-agent" | "unverifiable"> => {
         if (evidence === "resolver error") throw new Error("unavailable");
@@ -829,14 +827,14 @@ describe("PeerService at boot", () => {
   });
 
   test.each(["process table", "metadata"])("boots while the %s reader is pending and keeps a timeout denial after it finishes", async stage => {
-    const table = "PID PPID STARTED                  KERNEL COMMAND\n  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd";
+    const table = new Map([[1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", executable: "/sbin/launchd" }]]);
     const release = Promise.withResolvers<void>();
     const reading = Promise.withResolvers<AbortSignal>();
     let signal: AbortSignal;
     const clock = createFakeClock();
     const decision = remoteStartDenialAtStartup({
       stdinTTY: true, stdoutTTY: true, env: {}, cwd: "/", pid: 1,
-      readProcessTable: async (_command, abort) => {
+      readProcessTable: async (abort) => {
         signal = abort;
         if (stage === "process table") {
           reading.resolve(abort);
@@ -879,7 +877,7 @@ describe("PeerService at boot", () => {
 
   test("caches one denial when the reader succeeds at the deadline before the timer fires", async () => {
     const clock = createFakeClock();
-    const table = Promise.withResolvers<string>();
+    const table = Promise.withResolvers<Map<number, import("../process-table").ProcessRecord>>();
     const resolveCaller = mock(async () => "no-agent" as const);
     const decision = remoteStartDenialAtStartup({
       stdinTTY: true, stdoutTTY: true, env: {}, cwd: "/", pid: 1,
@@ -892,7 +890,7 @@ describe("PeerService at boot", () => {
 
     clock.jump(2_000);
     expect(clock.pending()).toBe(1);
-    table.resolve("PID PPID STARTED                  KERNEL COMMAND\n  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd");
+    table.resolve(new Map([[1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", executable: "/sbin/launchd" }]]));
     const denial = await decision;
     expect(resolveCaller).toHaveBeenCalledTimes(1);
     expect(denial).toContain("timed out");

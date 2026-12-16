@@ -59,14 +59,13 @@ describe("system Codex hooks", () => {
     await rm(user, { recursive: true, force: true });
   });
 
-  const ancestors = (parent: number, command = "codex") => async () => [
-    "PID PPID STARTED                  KERNEL COMMAND",
-    `300  ${parent} ${started} ib     /fixture/ib`,
-    `201    1 ${started} ${command.padEnd(6)} /fixture/${command}`,
-    `202    1 ${started} bash   /bin/bash`,
-    `203  201 ${started} codex  /fixture/codex`,
-    `  1    0 ${started} init   /sbin/launchd`,
-  ].join("\n");
+  const ancestors = (parent: number, command = "codex", native = 203) => async () => new Map([
+    [300, { pid: 300, ppid: parent, started: launch.startedAt, name: "ib" }],
+    [201, { pid: 201, ppid: 1, started: launch.startedAt, name: command }],
+    [202, { pid: 202, ppid: 1, started: launch.startedAt, name: "bash" }],
+    [native, { pid: native, ppid: 201, started: launch.startedAt, name: "codex" }],
+    [1, { pid: 1, ppid: 0, started: launch.startedAt, name: "launchd" }],
+  ]);
 
   async function run(
     event: "pre-tool-use" | "session-start" | "user-prompt-submit" | "pre-model-request" | "stop",
@@ -119,7 +118,7 @@ describe("system Codex hooks", () => {
     expect(await isSystemCodexLaunchCaller(wrapped, 300, ancestors(203, "node"))).toBe(true);
     expect(await isSystemCodexLaunchCaller(wrapped, 300, ancestors(201, "node"))).toBe(false);
     expect(await isSystemCodexLaunchCaller(wrapped, 300, ancestors(203, "bash"))).toBe(false);
-    const replacement = async () => (await ancestors(203, "node")()).replaceAll("203", "204");
+    const replacement = ancestors(204, "node", 204);
     expect(await isSystemCodexLaunchCaller(wrapped, 300, replacement)).toBe(false);
     expect(await isSystemCodexLaunchCaller({ ...wrapped, nativeStartedAt: wrapped.nativeStartedAt + 1 }, 300, ancestors(203, "node"))).toBe(false);
   });

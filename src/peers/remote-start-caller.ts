@@ -1,12 +1,11 @@
 import type { RemoteLifecycleAction } from "./remote-lifecycle";
-import { constants, readFileSync } from "node:fs";
+import { constants } from "node:fs";
 import { open } from "node:fs/promises";
-import { execFile } from "node:child_process";
 import { basename } from "node:path";
-import { promisify } from "node:util";
 import { CLAUDE_PID_START_MARGIN_SECONDS } from "../agents";
 import { coordinatorSenderPanePid, getLocalVerifiedSystemCodexLaunch, hasSystemCodexLaunchRecord, localCoordinatorLaunchPanePid, localRegisteredCoordinatorPanePid, type SystemCodexLaunch, type SystemCodexPane } from "../coordinator";
 import { resolveDashboardCaller } from "../no-worktree-caller";
+import { processHasEnvironmentEntry, readProcessExecutable, readProcessTable, type ProcessRecord } from "../process-table";
 import { InjectionContext } from "../types";
 
 interface DashboardCaller {
@@ -17,63 +16,41 @@ interface DashboardCaller {
   env: NodeJS.ProcessEnv;
   cwd: string;
   pid: number;
-  readProcessTable?(command: [string, ...string[]], signal: AbortSignal): Promise<string>;
+  readProcessTable?: ProcessTableReader;
   resolveCaller: typeof resolveDashboardCaller;
 }
 
-const execFileAsync = promisify(execFile);
+type ProcessTableReader = (signal: AbortSignal) => ReturnType<typeof readProcessTable>;
 const TMUX_START_DENIAL = "Remote starts are disabled inside tmux";
 export const TMUX_SEND_DENIAL = "Remote sends from a human are disabled inside tmux; run ib send from a terminal outside tmux";
 
-async function readProcessTable([file, ...args]: [string, ...string[]], signal: AbortSignal): Promise<string> {
-  const { stdout } = await execFileAsync(file, args, { signal, maxBuffer: 4 * 1024 * 1024, env: { LC_ALL: "C" } });
-  return stdout;
+interface Ancestor extends ProcessRecord {
+  names: [string, string];
 }
 
-interface Ancestor {
-  parent: number;
-  names: string[];
-  started: string;
-}
-
-async function readProcesses(readTable: NonNullable<DashboardCaller["readProcessTable"]>, signal: AbortSignal): Promise<Map<number, Ancestor> | null> {
-  const processes = new Map<number, Ancestor>();
+async function readProcesses(readTable: ProcessTableReader, signal: AbortSignal): Promise<Map<number, ProcessRecord> | null> {
   try {
-    // ps pads columns in bytes. Use the headings so spaces within either name
-    // are preserved and a blank field cannot borrow text from the next one.
-    const table = await readTable(["/bin/ps", "-axww", "-o", "pid=PID,ppid=PPID,lstart=STARTED,ucomm=KERNEL,comm=COMMAND"], signal);
-    if (signal.aborted) return null;
-    const [header, ...rows] = table.split("\n");
-    if (!header || !/^\s*PID\s+PPID\s+STARTED\s+KERNEL\s+COMMAND\s*$/.test(header)) return null;
-    const kernel = header.indexOf("KERNEL");
-    const command = header.indexOf("COMMAND");
-    for (const line of rows) {
-      const bytes = Buffer.from(line);
-      const ids = /^\s*(\d+)\s+(\d+)\s+(.+?)\s+$/.exec(bytes.toString("utf8", 0, kernel));
-      if (!ids) continue;
-      const names = [bytes.toString("utf8", kernel, command).trim(), bytes.toString("utf8", command).trim()];
-      processes.set(Number(ids[1]), { parent: Number(ids[2]), started: ids[3]!, names: names.map(name => basename(name)) });
-    }
+    const processes = await readTable(signal);
+    return signal.aborted ? null : processes;
   } catch {
     return null;
   }
-  return processes;
 }
 
-/** One ps snapshot. Require an unbroken chain from this process through PID 1. */
-async function readAncestors(pid: number, readTable: NonNullable<DashboardCaller["readProcessTable"]>, signal: AbortSignal): Promise<Map<number, Ancestor> | null> {
+/** Require an unbroken chain from the caller through PID 1 in one snapshot. */
+async function readAncestors(pid: number, readTable: ProcessTableReader, signal: AbortSignal): Promise<Map<number, Ancestor> | null> {
   const processes = await readProcesses(readTable, signal);
   if (!processes) return null;
   const ancestry = new Map<number, Ancestor>();
   while (pid > 0 && !ancestry.has(pid)) {
-    const process = processes.get(pid);
-    // macOS ps may show "(launchd)" in comm when another user's argv is unreadable.
-    // We also check ucomm, the kernel p_comm that a process cannot set. Agent
-    // CLIs run as the same user, so ps can read their argv.
-    if (!process || process.names.some(name => !name)) break;
-    ancestry.set(pid, process);
+    const record = processes.get(pid);
+    if (!record) break;
+    // A root-owned ancestor such as launchd may expose only its kernel name.
+    const names: Ancestor["names"] = [basename(record.name), basename(readProcessExecutable(record) ?? record.name)];
+    if (names.some(name => !name)) break;
+    ancestry.set(pid, { ...record, names });
     if (pid === 1) return ancestry;
-    pid = process.parent;
+    pid = record.ppid;
   }
   return null;
 }
@@ -111,8 +88,8 @@ async function classifyCaller(signal: AbortSignal, input: DashboardCaller | unde
       ...(mode === "local-send" && { localCheckout: true }),
       identityCurrent: (pid, epoch) => {
         const ancestor = ancestors.get(pid);
-        return ancestor !== undefined && epoch !== undefined
-          && Math.abs(Date.parse(ancestor.started) / 1_000 - epoch) <= CLAUDE_PID_START_MARGIN_SECONDS;
+        return ancestor?.started != null && epoch !== undefined
+          && Math.abs(ancestor.started - epoch) <= CLAUDE_PID_START_MARGIN_SECONDS;
       },
     });
     if (caller === "no-agent") return null;
@@ -162,7 +139,7 @@ export function humanSendTerminalDenial(input?: DashboardCaller, mode: "remote-s
 export async function isSystemPaneCaller(
   pid = process.pid,
   readPane = coordinatorSenderPanePid,
-  readTable = readProcessTable,
+  readTable: ProcessTableReader = readProcessTable,
 ): Promise<boolean> {
   if (readPane === coordinatorSenderPanePid && hasSystemCodexLaunchRecord()) {
     const launch = await getLocalVerifiedSystemCodexLaunch();
@@ -176,7 +153,7 @@ export async function isLocalSystemPaneCaller(
   pid = process.pid,
   readRegisteredPane = localRegisteredCoordinatorPanePid,
   readLaunchPane = localCoordinatorLaunchPanePid,
-  readTable = readProcessTable,
+  readTable: ProcessTableReader = readProcessTable,
 ): Promise<boolean> {
   if (readRegisteredPane === localRegisteredCoordinatorPanePid && hasSystemCodexLaunchRecord()) {
     const launch = await getLocalVerifiedSystemCodexLaunch();
@@ -196,43 +173,7 @@ const CODEX_PACKAGE_RUNNERS = new Set(["node", "bun"]);
 /** Read the exec environment separately from argv, where a process could
  * include arbitrary strings that look like environment assignments. */
 function hasSystemCodexNonce(pid: number, launchId: string): boolean {
-  const token = `${SYSTEM_CODEX_LAUNCH_ENV}=${launchId}`;
-  try {
-    if (process.platform === "linux") {
-      return readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(token);
-    }
-    if (process.platform !== "darwin") return false;
-    const { dlopen, FFIType, ptr } = require("bun:ffi") as typeof import("bun:ffi");
-    const lib = dlopen("/usr/lib/libSystem.B.dylib", {
-      sysctl: { args: [FFIType.ptr, FFIType.u32, FFIType.ptr, FFIType.ptr, FFIType.ptr, FFIType.u64], returns: FFIType.i32 },
-    });
-    try {
-      // CTL_KERN / KERN_PROCARGS2: argc, exec path, NUL padding, argv, env.
-      const mib = new Int32Array([1, 49, pid]);
-      const size = new BigUint64Array(1);
-      const sysctl = lib.symbols.sysctl;
-      if (sysctl(ptr(mib), mib.length, null, ptr(size), null, 0) !== 0 || size[0]! < 4n || size[0]! > 8_388_608n) return false;
-      const data = Buffer.alloc(Number(size[0]));
-      if (sysctl(ptr(mib), mib.length, ptr(data), ptr(size), null, 0) !== 0) return false;
-      const bytes = data.subarray(0, Number(size[0]));
-      if (bytes.length < 4) return false;
-      const argc = bytes.readInt32LE();
-      const execEnd = bytes.indexOf(0, 4);
-      if (argc <= 0 || execEnd < 0) return false;
-      let offset = execEnd + 1;
-      while (offset < bytes.length && bytes[offset] === 0) offset++;
-      for (let i = 0; i < argc; i++) {
-        const end = bytes.indexOf(0, offset);
-        if (end < 0) return false;
-        offset = end + 1;
-      }
-      return bytes.toString("utf8", offset).split("\0").includes(token);
-    } finally {
-      lib.close();
-    }
-  } catch {
-    return false;
-  }
+  return processHasEnvironmentEntry(pid, `${SYSTEM_CODEX_LAUNCH_ENV}=${launchId}`);
 }
 
 export const systemCodexProcessTableCtx = new InjectionContext(readProcessTable);
@@ -244,14 +185,14 @@ export async function readSystemCodexNativeProcess(launch: SystemCodexPane): Pro
   const signal = AbortSignal.timeout(2_000);
   const processes = await readProcesses(systemCodexProcessTableCtx.fn, signal);
   const pane = processes?.get(launch.panePid);
-  if (!processes || !pane || Date.parse(pane.started) / 1000 !== launch.startedAt || signal.aborted) return null;
+  if (!processes || !pane || pane.started !== launch.startedAt || signal.aborted) return null;
 
-  const candidates = [...processes].filter(([pid, row]) => row.names[0] === "codex" &&
-    (pid === launch.panePid || (CODEX_PACKAGE_RUNNERS.has(pane.names[0]!) && row.parent === launch.panePid)));
+  const candidates = [...processes].filter(([pid, row]) => basename(row.name) === "codex" &&
+    (pid === launch.panePid || (CODEX_PACKAGE_RUNNERS.has(basename(pane.name)) && row.ppid === launch.panePid)));
   if (candidates.length !== 1) return null;
   const [nativePid, native] = candidates[0]!;
-  const nativeStartedAt = Date.parse(native.started) / 1000;
-  if (!Number.isSafeInteger(nativeStartedAt) || nativeStartedAt < launch.startedAt || !systemCodexNonceCtx.fn(nativePid, launch.launchId)) return null;
+  const nativeStartedAt = native.started;
+  if (nativeStartedAt === null || !Number.isSafeInteger(nativeStartedAt) || nativeStartedAt < launch.startedAt || !systemCodexNonceCtx.fn(nativePid, launch.launchId)) return null;
   return { nativePid, nativeStartedAt };
 }
 
@@ -260,7 +201,7 @@ export async function readSystemCodexNativeProcess(launch: SystemCodexPane): Pro
 export async function isSystemCodexLaunchCaller(
   launch: SystemCodexLaunch,
   pid = process.pid,
-  readTable = readProcessTable,
+  readTable: ProcessTableReader = readProcessTable,
 ): Promise<boolean> {
   if (pid === launch.nativePid) return false;
   const signal = AbortSignal.timeout(2_000);
@@ -268,8 +209,8 @@ export async function isSystemCodexLaunchCaller(
   const native = ancestors?.get(launch.nativePid);
   const pane = ancestors?.get(launch.panePid);
   if (!ancestors || !native || !pane || signal.aborted || native.names[0] !== "codex" ||
-      Date.parse(native.started) / 1000 !== launch.nativeStartedAt || Date.parse(pane.started) / 1000 !== launch.startedAt ||
-      (launch.nativePid !== launch.panePid && (native.parent !== launch.panePid || !CODEX_PACKAGE_RUNNERS.has(pane.names[0]!)))) return false;
+      native.started !== launch.nativeStartedAt || pane.started !== launch.startedAt ||
+      (launch.nativePid !== launch.panePid && (native.ppid !== launch.panePid || !CODEX_PACKAGE_RUNNERS.has(pane.names[0]!)))) return false;
   for (const [ancestorPid, { names }] of ancestors) {
     if (ancestorPid === launch.nativePid) return true;
     if (names[0] === "codex") return false;
@@ -280,7 +221,7 @@ export async function isSystemCodexLaunchCaller(
 async function systemPaneAncestry(
   pid: number,
   readPane: () => Promise<{ pane: number | null; requireClaude: boolean }>,
-  readTable: typeof readProcessTable,
+  readTable: ProcessTableReader,
 ): Promise<boolean> {
   const signal = AbortSignal.timeout(2000);
   try {
@@ -301,15 +242,15 @@ async function systemPaneAncestry(
  * This verifies the named process tree, not the writer of a broker record. */
 export async function isAgentSendProcess(
   origin: { pid: number; start: number | null }, meta: { claude_pid: string; claude_pid_epoch?: number },
-  readTable = readProcessTable,
+  readTable: ProcessTableReader = readProcessTable,
 ): Promise<boolean> {
   const agent = Number(meta.claude_pid);
   if (!Number.isSafeInteger(agent) || agent <= 1 || agent === origin.pid || !meta.claude_pid_epoch || origin.start === null) return false;
   const signal = AbortSignal.timeout(2000);
   const ancestors = await readAncestors(origin.pid, readTable, signal);
   const cli = ancestors?.get(origin.pid), parent = ancestors?.get(agent);
-  return !signal.aborted && !!cli && !!parent && Date.parse(cli.started) / 1000 === origin.start &&
-    Math.abs(Date.parse(parent.started) / 1000 - meta.claude_pid_epoch) <= CLAUDE_PID_START_MARGIN_SECONDS;
+  return !signal.aborted && !!cli && parent?.started != null && cli.started === origin.start &&
+    Math.abs(parent.started - meta.claude_pid_epoch) <= CLAUDE_PID_START_MARGIN_SECONDS;
 }
 
 /** Use the same startup decision when the dashboard sends a message. */

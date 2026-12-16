@@ -637,12 +637,11 @@ describe("ensureSystemCoordinator", () => {
       return { stdout: mockStream("ib-coordinator\t%22\t0\t%22\t" + (selected ? "200" : "250")), stderr: emptyStream(), exited: Promise.resolve(0) };
     });
     try {
-      const ancestors = async () => [
-        "PID PPID STARTED                  KERNEL COMMAND",
-        "300  200 Sat Nov 21 12:01:00 2026 bash   bash",
-        "200    1 Sat Nov 21 12:01:00 2026 bash   bash",
-        "  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd",
-      ].join("\n");
+      const ancestors = async () => new Map([
+        [300, { pid: 300, ppid: 200, started: 1_795_262_460, name: "bash" }],
+        [200, { pid: 200, ppid: 1, started: 1_795_262_460, name: "bash" }],
+        [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", executable: "/sbin/launchd" }],
+      ]);
       expect(await isSystemPaneCaller(300, coordinatorSenderPanePid, ancestors)).toBe(false);
       expect(calls).toBe(1);
     } finally {
@@ -656,12 +655,11 @@ describe("ensureSystemCoordinator", () => {
     const { isSystemPaneCaller } = await import("./peers/remote-start-caller");
     const path = join(tmpDir, "peer", "coordinator-tmux.json");
     const record = { executable: "/launcher/bin/tmux", socket: "/launcher/socket", paneId: "%22" };
-    const from = (parent: number) => isSystemPaneCaller(300, coordinatorSenderPanePid, async () => [
-      "PID PPID STARTED                  KERNEL COMMAND",
-      `300  ${parent} Sat Nov 21 12:01:00 2026 bash   bash`,
-      `${parent}    1 Sat Nov 21 12:01:00 2026 bash   bash`,
-      "  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd",
-    ].join("\n"));
+    const from = (parent: number) => isSystemPaneCaller(300, coordinatorSenderPanePid, async () => new Map([
+      [300, { pid: 300, ppid: parent, started: 1_795_262_460, name: "bash" }],
+      [parent, { pid: parent, ppid: 1, started: 1_795_262_460, name: "bash" }],
+      [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", executable: "/sbin/launchd" }],
+    ]));
     let calls = 0;
     let session = "ib-coordinator", dead = "0", registered = "%22";
     coordinatorSpawnCtx.set(cmd => {
@@ -718,13 +716,12 @@ describe("ensureSystemCoordinator", () => {
       expect(opts?.env).toEqual({ LC_ALL: "C" });
       return { stdout: mockStream(panes.join("\n")), stderr: emptyStream(), exited: Promise.resolve(0) };
     });
-    const ancestry = (claudeParent: number, name = "claude") => async () => [
-      "PID PPID STARTED                  KERNEL COMMAND",
-      "300  250 Sat Nov 21 12:01:00 2026 bash   bash",
-      `250  ${claudeParent} Sat Nov 21 12:01:00 2026 ${name.padEnd(7)}${name}`,
-      `${claudeParent}    1 Sat Nov 21 12:01:00 2026 bash   bash`,
-      "  1    0 Sat Nov 21 12:01:00 2026 init   /sbin/launchd",
-    ].join("\n");
+    const ancestry = (claudeParent: number, name = "claude") => async () => new Map([
+      [300, { pid: 300, ppid: 250, started: 1_795_262_460, name: "bash" }],
+      [250, { pid: 250, ppid: claudeParent, started: 1_795_262_460, name }],
+      [claudeParent, { pid: claudeParent, ppid: 1, started: 1_795_262_460, name: "bash" }],
+      [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", executable: "/sbin/launchd" }],
+    ]);
     const launchPane = () => localCoordinatorLaunchPanePid(executable, socketDir);
     const localCaller = (claudeParent: number, name?: string) =>
       isLocalSystemPaneCaller(300, localRegisteredCoordinatorPanePid, launchPane, ancestry(claudeParent, name));
@@ -2092,15 +2089,12 @@ describe("system Codex coordinator lifecycle", () => {
     startedAt = 1_770_000_000;
     processStartEpochSecondsCtx.set(pid => pid === 101 ? startedAt : null);
     systemCodexProcessTableCtx.set(async () => {
-      const [day, month, dateOfMonth, year, time] = new Date(startedAt * 1000).toString().split(" ");
-      const date = `${day} ${month} ${dateOfMonth} ${time} ${year}`;
-      const child = (pid: number) => `${pid}  101 ${date} codex  /fixture/codex`;
-      return [
-        "PID PPID STARTED                  KERNEL COMMAND",
-        `101    1 ${date} ${screenCommand.padEnd(6)} /fixture/${screenCommand}`,
+      const child = (pid: number) => [pid, { pid, ppid: 101, started: startedAt, name: "codex" }] as const;
+      return new Map([
+        [101, { pid: 101, ppid: 1, started: startedAt, name: screenCommand }],
         ...(screenCommand === "node" ? [child(nativePid)] : []),
         ...(extraNative ? [child(104)] : []),
-      ].join("\n");
+      ]);
     });
     systemCodexNonceCtx.set((pid, nonce) => nonce === launchNonce && pid === (screenCommand === "node" ? nativePid : 101));
     lmStudioSpawnCtx.set(cmd => {
@@ -2539,9 +2533,9 @@ describe("system Codex coordinator lifecycle", () => {
       } satisfies SystemCodexPane;
       await Bun.write(join(home, "coordinator-codex-launch.json"), JSON.stringify(launch));
       tmux("set-option", "-p", "-t", launch.paneId, "@ib-system-codex-launch", launchId);
-      const [day, month, dateOfMonth, year, time] = new Date(startedAt * 1000).toString().split(" ");
-      const processPrefix = `${pid}  1 ${day} ${month} ${dateOfMonth} ${time} ${year} `;
-      systemCodexProcessTableCtx.set(async () => `${"PID PPID STARTED".padEnd(processPrefix.length)}KERNEL COMMAND\n${processPrefix}codex  /fixture/codex`);
+      systemCodexProcessTableCtx.set(async () => new Map([
+        [launch.panePid, { pid: launch.panePid, ppid: 1, started: startedAt, name: "codex" }],
+      ]));
       systemCodexNonceCtx.set((nativePid, nonce) => nativePid === launch.panePid && nonce === launchId);
       let enterCopyMode = false;
       let rotateBeforePaste = false;

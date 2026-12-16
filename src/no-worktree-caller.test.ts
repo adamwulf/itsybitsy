@@ -46,13 +46,12 @@ describe("trusted no-worktree caller attribution", () => {
   async function dashboardDenial(cwd: string) {
     return remoteStartDenialAtStartup({
       stdinTTY: true, stdoutTTY: true, env: {}, cwd, pid: 500,
-      readProcessTable: async () => [
-        "PID PPID STARTED                  KERNEL   COMMAND",
-        "500  400 1970-01-01T03:25:45.000Z ib       ib",
-        "400  300 1970-01-01T03:25:45.000Z sh       sh",
-        "300    1 1970-01-01T03:25:45.000Z Terminal Terminal",
-        "  1    0 1970-01-01T03:25:45.000Z launchd  launchd",
-      ].join("\n"),
+      readProcessTable: async () => new Map([
+        [500, { pid: 500, ppid: 400, started: 12_345, name: "ib" }],
+        [400, { pid: 400, ppid: 300, started: 12_345, name: "sh" }],
+        [300, { pid: 300, ppid: 1, started: 12_345, name: "Terminal" }],
+        [1, { pid: 1, ppid: 0, started: 12_345, name: "launchd" }],
+      ]),
       resolveCaller: (path, ancestry, snapshot) => resolveDashboardCaller(path, ancestry, { ...deps(), ...snapshot }),
     });
   }

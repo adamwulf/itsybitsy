@@ -205,6 +205,27 @@ function parseStart(stdout: string): number | null {
   return Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
 }
 
+/** Read a set of start times, retaining the asynchronous batch on other platforms. */
+export async function readProcessStarts(pids: number[]): Promise<Map<number, number | null>> {
+  if (pids.length === 0) return new Map();
+  if (process.platform === "darwin") return new Map(pids.map(pid => [pid, readProcessStart(pid)]));
+  try {
+    const proc = Bun.spawn([PS, "-o", "pid=,lstart=", "-p", pids.join(",")], {
+      stdout: "pipe", stderr: "ignore", env: { ...process.env, ...locale },
+    });
+    const stdout = await new Response(proc.stdout).text();
+    await proc.exited;
+    const starts = new Map<number, number | null>();
+    for (const line of stdout.split("\n")) {
+      const match = /^\s*(\d+)\s+(.+)$/.exec(line);
+      if (match) starts.set(Number(match[1]), parseStart(match[2]!));
+    }
+    return starts;
+  } catch {
+    return new Map();
+  }
+}
+
 export function readProcessStart(pid: number, identity = false): number | null {
   if (!validPid(pid)) return null;
   if (process.platform === "darwin") return readDarwinProcess(pid)?.started ?? null;

@@ -1,3 +1,4 @@
+import { readProcessStart, readProcessStarts } from "./process-table";
 import * as runtimeNames from "./runtime-names";
 /**
  * Read .itsybitsy/agents/ directory directly to get agent data.
@@ -3311,24 +3312,8 @@ export function parseProcessStart(exitCode: number, stdout: string): number | nu
   return Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
 }
 
-/** Read a process start time via portable ps lstart output. */
-function _processStartEpochSeconds(pid: number): number | null {
-  try {
-    const result = Bun.spawnSync(processStartCommand(pid), {
-      stdout: "pipe",
-      stderr: "ignore",
-      env: processStartEnv(),
-    });
-    return parseProcessStart(result.exitCode, new TextDecoder().decode(result.stdout));
-  } catch {
-    return null;
-  }
-}
-
 /** Injectable process-start lookup for guarded Claude PID tests. */
-export const processStartEpochSecondsCtx = new InjectionContext<(pid: number) => number | null>(
-  _processStartEpochSeconds
-);
+export const processStartEpochSecondsCtx = new InjectionContext<(pid: number) => number | null>(readProcessStart);
 
 /**
  * Our own process start time, resolved at most once per process. Unlike every
@@ -3339,9 +3324,7 @@ export const processStartEpochSecondsCtx = new InjectionContext<(pid: number) =>
  * epoch rather than record a guess.
  */
 let selfProcessStartEpochSecondsMemo: number | null = null;
-/** Separate flag so an unavailable (null) result is memoized too — inside a
- *  codex sandbox `ps` is denied outright, and re-probing per call would spawn
- *  on every lock acquisition forever. */
+/** Memoize an unavailable start time as well. */
 let selfProcessStartEpochSecondsResolved = false;
 
 export function selfProcessStartEpochSeconds(): number | undefined {
@@ -3369,80 +3352,15 @@ function getProcessStartEpochSeconds(pid: number): number | null {
   return value;
 }
 
-/**
- * Read process start times for MANY pids in ONE `ps` spawn. Returns the raw
- * stdout of `ps -o pid=,lstart=`, one `<pid> <lstart>` record per line (pids
- * are right-justified, so lines carry leading whitespace; a pid that is not
- * alive is simply absent from the output). Async and injectable so the batch
- * primer below never blocks the event loop and tests can feed canned output.
- * Empty stdout on any spawn failure — callers treat every requested pid as
- * absent, i.e. dead, which is the safe rendering fallback.
- */
-async function _batchProcessStartRaw(pids: number[]): Promise<string> {
-  try {
-    const proc = Bun.spawn(["ps", "-o", "pid=,lstart=", "-p", pids.join(",")], {
-      stdout: "pipe",
-      stderr: "ignore",
-      env: { ...process.env, LC_ALL: "C", LC_TIME: "C" },
-    });
-    const raw = await new Response(proc.stdout).text();
-    await proc.exited;
-    return raw;
-  } catch {
-    return "";
-  }
-}
+/** Injectable batch process-start reader, paired with processStartEpochSecondsCtx. */
+export const batchProcessStartCtx = new InjectionContext(readProcessStarts);
 
-/** Injectable batch process-start reader — sibling of processStartEpochSecondsCtx. */
-export const batchProcessStartRawCtx = new InjectionContext<(pids: number[]) => Promise<string>>(
-  _batchProcessStartRaw
-);
-
-/**
- * Prime {@link processStartEpochSecondsCache} for many pids with ONE async
- * `ps` spawn, so the synchronous per-agent readers in detectAgentStates
- * (getProcessStartEpochSeconds ← isPidAliveSince) hit the cache instead of
- * serializing N blocking `Bun.spawnSync(["ps", ...])` calls on the event loop.
- *
- * Same TTL and same value semantics as the on-demand path: a pid present in
- * the `ps` output caches its floored epoch (or null when its lstart can't be
- * parsed); a requested pid ABSENT from the output caches `null` (dead). The
- * caller is expected to pass only pids whose entry is missing or expired, but
- * an already-cached entry is simply overwritten with an identical value on a
- * fresh TTL — process start times are immutable, so this can never poison a
- * verdict. No spawn on an empty pid list.
- */
+/** Prime the rendering cache for the watch loop. Missing rows cache an unknown start. */
 export async function primeProcessStartCache(pids: number[]): Promise<void> {
   if (pids.length === 0) return;
-  const raw = await batchProcessStartRawCtx.fn(pids);
+  const starts = await batchProcessStartCtx.fn(pids);
   const now = Date.now();
-  const seen = new Set<number>();
-  for (const line of raw.split("\n")) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    const spaceIdx = trimmed.indexOf(" ");
-    if (spaceIdx <= 0) continue;
-    const pid = parseInt(trimmed.slice(0, spaceIdx), 10);
-    if (!Number.isFinite(pid) || pid <= 0) continue;
-    const lstart = trimmed.slice(spaceIdx + 1).trim();
-    const epochMs = Date.parse(lstart);
-    const value = Number.isFinite(epochMs) ? Math.floor(epochMs / 1000) : null;
-    seen.add(pid);
-    processStartEpochSecondsCache.set(pid, {
-      value,
-      expiresAt: now + PROCESS_START_CACHE_TTL_MS,
-    });
-  }
-  // A requested pid absent from the output is dead (ps reports nothing for it).
-  // Cache the null verdict so the sync reader does not re-spawn per agent.
-  for (const pid of pids) {
-    if (!seen.has(pid)) {
-      processStartEpochSecondsCache.set(pid, {
-        value: null,
-        expiresAt: now + PROCESS_START_CACHE_TTL_MS,
-      });
-    }
-  }
+  for (const pid of pids) writeCachedProcessStart(pid, starts.get(pid) ?? null, now);
 }
 
 function isProcessStartCurrent(
@@ -3459,8 +3377,8 @@ function isProcessStartCurrent(
  * margin of the current PID-write time. Once signal-0 has affirmatively
  * established that the PID exists, failure to read the start time is
  * "unknown" and fails open as alive. This is required inside Codex sandboxes,
- * where signal-0 may return EPERM (alive but unsignalable) and spawning `ps`
- * is denied; treating that combination as dead reaps live agents.
+ * where signal-0 may return EPERM (alive but unsignalable). An unknown start
+ * must not cause live agents to be reaped.
  */
 function _isPidAliveSince(pid: number, pidWriteEpochSeconds: number | undefined): boolean {
   const check = pidAliveSincePrecheck(pid, pidWriteEpochSeconds);

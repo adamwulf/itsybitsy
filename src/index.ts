@@ -1162,6 +1162,11 @@ export async function main() {
     }
   }
 
+  if (command === "peer") {
+    const { assertPeerCommandAccess } = await import("./peers/peer-command");
+    await assertPeerCommandAccess(args.slice(1));
+  }
+
   // Per-command help dispatch: `ib <command> --help` (or -h). Handled BEFORE
   // the switch so each case body doesn't need its own help check. Nested
   // subcommands (hooks / team / config / peer / notes) are checked at both layers — e.g.
@@ -1873,8 +1878,9 @@ export async function main() {
       collectSendCleanupDiagnostics();
       // Parse known flags (--attach, --from, -f/--file) at any position. Unknown short
       // flags (e.g. `-x`) and unknown long flags (e.g. `--bogus`) are rejected
-      // BEFORE the target is seen so typos surface immediately. AFTER the
-      // target, raw tokens — including ones that start with `-` — are joined
+      // BEFORE the target is seen so typos surface immediately. A machine
+      // name in a qualified target can start with `-`. AFTER the target,
+      // raw tokens — including ones that start with `-` — are joined
       // as the message body, so users can send messages like "-n hello".
       const sendArgs = args.slice(1);
       // Check the raw tokens before --from or -f can consume an incomplete
@@ -1914,8 +1920,7 @@ export async function main() {
           continue;
         }
         if (!seenTarget) {
-          // Before the target: anything starting with `-` is an unknown flag.
-          if (tok.startsWith("-")) {
+          if (tok.startsWith("-") && !/^[-a-z0-9_]+\/[^/]/i.test(tok)) {
             console.error(`Error: unknown flag '${tok}'`);
             process.exit(1);
           }

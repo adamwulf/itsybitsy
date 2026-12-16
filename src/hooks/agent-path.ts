@@ -473,6 +473,11 @@ export function checkPathAccess(
       return { decision: "deny", reason: "Tool in deny list" };
     }
   }
+  if (ctx.agentId === SYSTEM_AGENT_ID && toolName === "Bash" &&
+      typeof toolInput.command === "string" && isReadOnlyPeerShellCommand(toolInput.command) &&
+      deniesLiteralIbCommand(["ib", "peer", "list"], ctx.denyList ?? [])) {
+    return { decision: "deny", reason: "Tool in deny list" };
+  }
 
   if (typeof cwd !== "string") {
     return invalidToolInputReason("cwd must be a string");
@@ -1415,6 +1420,19 @@ function tokenizeIbOperands(command: string): string[] | null {
 /** Read literal ib arguments, leaving expansion and other shell syntax unresolved. */
 export function literalIbWords(command: string): (string | undefined)[] {
   return tokenizeIbOperands(command.replace(/\\\r?\n/g, ""))?.map(literalWord) ?? [];
+}
+
+/** Match an ib deny against shell words or the CLI's expanded argv. */
+export function deniesLiteralIbCommand(words: readonly (string | undefined)[], denyList: readonly string[]): boolean {
+  return denyList.some(pattern => {
+    if (pattern === "Bash") return true;
+    const prefix = /^Bash\(([^:]+):\*\)$/.exec(pattern);
+    const command = prefix?.[1] ?? /^Bash\((.+)\)$/.exec(pattern)?.[1];
+    if (!command) return false;
+    const denied = literalIbWords(command);
+    if (denied[0] !== "ib" || (!prefix && denied.length !== words.length)) return false;
+    return denied.every((word, index) => word !== undefined && word === words[index]);
+  });
 }
 
 /** Accept only literal shell words in positions used to authorize an action. */

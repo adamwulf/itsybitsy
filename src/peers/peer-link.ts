@@ -1372,6 +1372,12 @@ export async function requestMoveCheck<R extends MoveCheckRequest>(conn: PairCon
   const timedOut = new Error(`Move check on ${machine} timed out`);
   const deadline = new AbortController();
   const stop = setTimer(MOVE_CHECK_TIMEOUT_MS, () => deadline.abort(timedOut));
+  // A requester that is gone (the CLI exited after Ctrl-C) ends the wait the
+  // same way, so its teardown stays on this stream too.
+  const gone = new AbortController();
+  const verifyClient = transfer?.verifyClient && (() => {
+    try { transfer.verifyClient!(); } catch (err) { gone.abort(err); throw err; }
+  });
   try {
     return await clientExchange(conn, bytes, payload => decodeReply(payload, {
       success: reply => (reply.op === MOVE_CHECK_OP && parseMoveCheckReply(reply, request)) || NOT_SUCCESS,
@@ -1380,12 +1386,12 @@ export async function requestMoveCheck<R extends MoveCheckRequest>(conn: PairCon
         : cleanRemoteText(reason),
       malformed: "Malformed move-check reply",
     }), {
-      verifyClient: transfer?.verifyClient, setTimer,
-      signal: transfer?.signal ? AbortSignal.any([transfer.signal, deadline.signal]) : deadline.signal,
+      verifyClient, setTimer,
+      signal: AbortSignal.any([...transfer?.signal ? [transfer.signal] : [], deadline.signal, gone.signal]),
       onAbortedStream: stopped => { void stopped.catch(() => {}); },
     });
   } catch (err) {
-    if (deadline.signal.aborted && !transfer?.signal?.aborted) throw timedOut;
+    if (deadline.signal.aborted && !transfer?.signal?.aborted && !gone.signal.aborted) throw timedOut;
     throw err;
   } finally { stop(); }
 }

@@ -54,6 +54,7 @@ function fixture(options: {
     queueDir: key => `/home/u/.itsybitsy/agents/${key}`,
     machineName: async () => "laptop-a",
     pathState: async () => "missing",
+    hasEntry: async () => false,
     onPath: () => true,
   };
   const deps: MoveCliDeps = {
@@ -213,9 +214,26 @@ describe("runMove", () => {
   test("an agent here whose record cannot be read is reported as such, not as missing", async () => {
     const { deps } = fixture();
     const base = await deps.checkDeps();
-    deps.checkDeps = async () => ({ ...base, pathState: async path => path === "/repos/app/.itsybitsy/agents/scout" ? "present" : "missing" });
+    deps.checkDeps = async () => ({ ...base, hasEntry: async (dir, name) => dir === "/repos/app/.itsybitsy/agents" && name === "scout" });
     expect((await runMove(["@app/scout", "laptop-b", "--check"], deps)).stderr).toBe("The metadata of scout could not be read");
     expect((await runMove(["nobody", "laptop-b", "--check"], deps)).stderr).toBe("Agent not found: nobody");
+    // A typo that differs only in case is not taken for the agent.
+    expect((await runMove(["@app/SCOUT", "laptop-b", "--check"], deps)).stderr).toBe("Agent not found: @app/SCOUT");
+  });
+
+  test("this machine's half ends at its own deadline when a command hangs, as its problem", async () => {
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const { deps } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) } });
+    const base = await deps.checkDeps();
+    deps.checkDeps = async () => ({
+      ...base,
+      // A wedged tmux server: the probe returns only when its signal stops it.
+      run: async (cmd, signal) => cmd[0] === "tmux"
+        ? new Promise(resolve => signal?.addEventListener("abort", () => resolve({ stdout: "", stderr: "killed", exitCode: 137 }), { once: true }))
+        : base.run(cmd, signal),
+    });
+    const result = await runMove(["laptop-b/worker-9", "laptop-a", "--check"], deps, new AbortController().signal, 0, 50);
+    expect(result.stderr).toBe("worker-9 cannot move from laptop-b to laptop-a:\n  laptop-a: Move check took longer than 0.05 s");
   });
 
   test("a reply about another agent, or with no facts and no problem, is malformed", async () => {

@@ -1,4 +1,3 @@
-import { join } from "path";
 import type { Agent } from "../agents";
 import type { IbCommandResult } from "../ib-commands";
 import { cleanMachineName } from "../machine-name";
@@ -6,7 +5,7 @@ import { repoDisplayName, type RepoEntry } from "../registry";
 import * as runtimeNames from "../runtime-names";
 import type { ResolvedSendTarget } from "../resolve-target";
 import {
-  checkMoveSource, checkMoveTarget, MOVE_CHECK_NOT_RUNNING, parseMoveCheckReply,
+  checkMoveSource, checkMoveTarget, MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_NOT_RUNNING, parseMoveCheckReply,
   type MoveCheckDeps, type MoveCheckFindings, type MoveCheckReply, type MoveCheckRequest,
 } from "./move-check";
 import { remoteLifecycleDenial } from "./remote-start-caller";
@@ -94,11 +93,12 @@ const halfFailure = (reason: string): MoveCheckFindings => ({ problems: [reason]
 async function unreadableLocalAgent(address: string, repos: RepoEntry[], checkDeps: MoveCheckDeps): Promise<string | null> {
   const parts = address.split("/");
   const id = parts.at(-1)!;
-  const repo = address.startsWith("@") ? parts[0]!.slice(1) : parts.length === 3 ? parts[1]! : undefined;
+  const repo = (address.startsWith("@") ? parts[0]!.slice(1) : parts.length === 3 ? parts[1]! : undefined)?.trim().toLowerCase();
   const scope = repo === undefined ? repos
-    : repos.filter(entry => [entry.name, repoDisplayName(entry)].some(name => name.toLowerCase() === repo.toLowerCase()));
+    : repos.filter(entry => [entry.name, repoDisplayName(entry)].some(name => name.toLowerCase() === repo));
   for (const entry of scope) {
-    if (await checkDeps.pathState(join(runtimeNames.agentsDir(entry.path), id)) !== "missing") return id;
+    // An exact entry only: a lookup on a case-insensitive volume would take a typo for the agent.
+    if (await checkDeps.hasEntry(runtimeNames.agentsDir(entry.path), id)) return id;
   }
   return null;
 }
@@ -127,14 +127,14 @@ function untilAborted<T>(work: Promise<T>, signal: AbortSignal, graceMs: number)
 }
 
 export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSignal = new AbortController().signal,
-  cancelGraceMs = MOVE_CANCEL_GRACE_MS): Promise<IbCommandResult> {
+  cancelGraceMs = MOVE_CANCEL_GRACE_MS, localDeadlineMs = MOVE_CHECK_HOST_DEADLINE_MS): Promise<IbCommandResult> {
   const parsed = parseMoveArgs(args);
   if ("error" in parsed) return fail(parsed.error);
   if (!parsed.check) {
     return fail(`ib move only checks a move so far: add --check to see whether ${parsed.agent} can move to ${parsed.machine}`);
   }
   try {
-    const result = await untilAborted(check(parsed, deps, signal), signal, cancelGraceMs);
+    const result = await untilAborted(check(parsed, deps, signal, localDeadlineMs), signal, cancelGraceMs);
     return signal.aborted ? cancelled() : result;
   } catch (err) {
     if (signal.aborted) return cancelled();
@@ -142,7 +142,24 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
   }
 }
 
-async function check(parsed: { agent: string; machine: string }, deps: MoveCliDeps, signal: AbortSignal): Promise<IbCommandResult> {
+/**
+ * This machine's half under the receiver's own deadline, so a stuck git or
+ * tmux (a wedged tmux server) ends as that half's problem instead of a CLI
+ * that waits until Ctrl-C. Ctrl-C still rejects.
+ */
+async function localHalf<T>(run: (signal: AbortSignal) => Promise<T>, signal: AbortSignal, deadlineMs: number): Promise<T | string> {
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(new Error(`Move check took longer than ${deadlineMs / 1000} s`)), deadlineMs);
+  const stopping = AbortSignal.any([signal, deadline.signal]);
+  try {
+    return await untilAborted(run(stopping), stopping, 0);
+  } catch (err) {
+    if (!signal.aborted && deadline.signal.aborted) return (deadline.signal.reason as Error).message;
+    throw err;
+  } finally { clearTimeout(timer); }
+}
+
+async function check(parsed: { agent: string; machine: string }, deps: MoveCliDeps, signal: AbortSignal, localDeadlineMs: number): Promise<IbCommandResult> {
   const denial = await deps.denial();
   if (denial !== null) return fail(remoteLifecycleDenial(denial, "move"));
   const [local, peers, repos] = await Promise.all([deps.readMachineName(), deps.readPeers(), deps.listRepos()]);
@@ -190,8 +207,9 @@ async function check(parsed: { agent: string; machine: string }, deps: MoveCliDe
   const checkDeps = await deps.checkDeps();
   if (agent) {
     // This machine has the agent; the paired machine would receive it.
-    const source = await checkMoveSource(agent, checkDeps, signal);
+    const source = await localHalf(stopping => checkMoveSource(agent, checkDeps, stopping), signal, localDeadlineMs);
     if (signal.aborted) return cancelled();
+    if (typeof source === "string") return report(id, from.name, to.name, [{ machine: from.name, findings: halfFailure(source) }]);
     const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
     if (source.agent) {
       const target = await remoteHalf(deps, to as Required<Machine>, { role: "target", agent: source.agent }, signal);
@@ -205,7 +223,11 @@ async function check(parsed: { agent: string; machine: string }, deps: MoveCliDe
   if (signal.aborted) return cancelled();
   if (typeof source === "string") return report(id, from.name, to.name, [{ machine: from.name, findings: halfFailure(source) }]);
   const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
-  if (source.agent) halves.push({ machine: to.name, findings: await checkMoveTarget(source.agent, checkDeps, signal) });
+  if (source.agent) {
+    const facts = source.agent;
+    const target = await localHalf(stopping => checkMoveTarget(facts, checkDeps, stopping), signal, localDeadlineMs);
+    halves.push({ machine: to.name, findings: typeof target === "string" ? halfFailure(target) : target });
+  }
   if (signal.aborted) return cancelled();
   return report(id, from.name, to.name, halves);
 }

@@ -73,6 +73,7 @@ function deps(options: {
     },
     machineName: async () => "laptop-a",
     pathState: async path => options.paths?.[path] ?? "missing",
+    hasEntry: async (dir, name) => options.paths?.[`${dir}/${name}`] === "present",
     onPath: () => options.claude !== false,
   };
   return { deps: d, ran };
@@ -180,15 +181,14 @@ describe("checkMoveSource", () => {
 describe("checkMoveTarget", () => {
   const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE };
   const catFile = `git -C ${REPO.path} cat-file -e ${BASE}^{commit}`;
-  const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads`;
-  const ignoreCase = `git -C ${REPO.path} config --bool core.ignorecase`;
+  const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/agent`;
   const tmux = "tmux has-session -t =itsybitsy-rid-worker-1:";
   const ready = { [catFile]: { exitCode: 0 }, [branch]: { exitCode: 0 } };
 
   test("a free id in the same registered repo with the merge base present is ready, the repo matched ignoring case", async () => {
     const { deps: d, ran } = deps({ commands: ready });
     expect(await checkMoveTarget(facts, d)).toEqual({ problems: [], warnings: [] });
-    expect(ran).toEqual([branch, ignoreCase, tmux, catFile]);
+    expect(ran).toEqual([branch, tmux, catFile]);
   });
 
   test("an unregistered repo is the only problem: nothing else can be checked", async () => {
@@ -233,13 +233,6 @@ describe("checkMoveTarget", () => {
     expect((await checkMoveTarget(facts, sibling.deps)).problems).toEqual([]);
   });
 
-  test("where the repo's git ignores case, a branch that differs only in case stops it too", async () => {
-    const listing = { stdout: "refs/heads/Agent/Worker-1\n", exitCode: 0 };
-    const folded = deps({ commands: { ...ready, [branch]: listing, [ignoreCase]: { stdout: "true\n", exitCode: 0 } } });
-    expect((await checkMoveTarget(facts, folded.deps)).problems).toEqual(["Branch Agent/Worker-1 in app stops creating agent/worker-1"]);
-    const exact = deps({ commands: { ...ready, [branch]: listing, [ignoreCase]: { stdout: "false\n", exitCode: 0 } } });
-    expect((await checkMoveTarget(facts, exact.deps)).problems).toEqual([]);
-  });
 
   test("a leftover or unreadable agent directory, and unreadable agents or queue, are problems", async () => {
     const dir = `${REPO.path}/.itsybitsy/agents/worker-1`;
@@ -378,6 +371,17 @@ describe("this machine's dependencies", () => {
       expect((await d.readAgents([{ path: repo, name: "app", registryName: "app" }])).unreadableRepos).toEqual([repo]);
       await expect(acceptMoveCheck({ role: "source", repo: "app", id: "scout" }, d)).rejects.toThrow(new Error("The metadata of scout could not be read"));
     } finally { isRecentlyCreatedDirCtx.reset(); await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("an agent entry must match exactly, case included", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-entry-")));
+    try {
+      await mkdir(join(dir, "scout"));
+      const { hasEntry } = await localMoveCheckDeps();
+      expect(await hasEntry(dir, "scout")).toBe(true);
+      expect(await hasEntry(dir, "SCOUT")).toBe(false);
+      expect(await hasEntry(join(dir, "missing"), "scout")).toBe(false);
+    } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
   test("the type loader loads a type that is not spawnable and refuses one whose parent is missing", async () => {

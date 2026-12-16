@@ -117,6 +117,26 @@ describe("move-check over the trusted link", () => {
     }
   });
 
+  test("a requester that is gone before FIN leaves the shared connection open", async () => {
+    const release = Promise.withResolvers<MoveCheckReply>();
+    const side = serve(async () => release.promise);
+    try {
+      let checks = 0;
+      // The third check is the one right before FIN: the CLI has exited by then.
+      const verifyClient = () => { if (++checks === 3) throw new Error("Cannot verify the peer-outbox client"); };
+      const result = await requestMoveCheck(side.link.a, { role: "target", agent: FACTS }, "laptop-b", side.clock.setTimer, { verifyClient })
+        .catch((err: Error) => err);
+      expect(result).toEqual(new Error("Cannot verify the peer-outbox client"));
+      side.clock.advance(1_000);
+      await Bun.sleep(0);
+      expect(side.link.a.closeInfo()).toBeNull();
+      release.resolve({ problems: [], warnings: [] });
+    } finally {
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
+    }
+  });
+
   test("an unpaired caller is refused before the check runs", async () => {
     const moveCheck = mock(async () => ({ problems: [], warnings: [] }));
     const side = serve(moveCheck, () => false);

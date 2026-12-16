@@ -1,4 +1,4 @@
-import { lstat, open, readlink } from "fs/promises";
+import { lstat, open, readdir, readlink } from "fs/promises";
 import { isAbsolute, join } from "path";
 import { metadataCli } from "../agent-cli";
 import type { Agent, AgentMeta, RepoReadInput } from "../agents";
@@ -103,6 +103,8 @@ export interface MoveCheckDeps {
   queueDir(key: string, id: string): string;
   machineName(): Promise<string>;
   pathState(path: string): Promise<PathState>;
+  /** Whether `dir` holds an entry named exactly `name` (case included, unlike a lookup on a case-insensitive volume). */
+  hasEntry(dir: string, name: string): Promise<boolean>;
   /** Whether `name` is on this process's PATH. */
   onPath(name: string): boolean;
 }
@@ -232,18 +234,16 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   signal?.throwIfAborted();
   // Rehire creates agent/<id>; that branch, a branch named agent, or one
   // below agent/<id>/ stops it (git keeps a branch name and a folder of
-  // branches apart), compared without case where the repo's git does
-  // (core.ignorecase, as on a default macOS volume).
+  // branches apart). Names are compared exactly: whether a branch that
+  // differs only in case also stops it depends on the volume and on whether
+  // git has packed that ref, which the check does not model.
   const branch = `refs/heads/agent/${facts.id}`;
-  const listed = await deps.run(["git", "-C", repo.path, "for-each-ref", "--format=%(refname)", "refs/heads"], signal);
+  const listed = await deps.run(["git", "-C", repo.path, "for-each-ref", "--format=%(refname)", "refs/heads/agent"], signal);
   if (listed.exitCode !== 0) problems.push(`Could not read the branches of ${repo.name}`);
   else {
-    const ignoreCase = (await deps.run(["git", "-C", repo.path, "config", "--bool", "core.ignorecase"], signal)).stdout.trim() === "true";
-    const fold = (ref: string) => ignoreCase ? ref.toLowerCase() : ref;
     const refs = listed.stdout.split("\n").filter(Boolean);
     if (refs.includes(branch)) problems.push(`Branch agent/${facts.id} already exists in ${repo.name}`);
-    const blocking = refs.find(ref => ref !== branch &&
-      (fold(ref) === fold(branch) || fold(ref) === fold("refs/heads/agent") || fold(ref).startsWith(`${fold(branch)}/`)));
+    const blocking = refs.find(ref => ref === "refs/heads/agent" || ref.startsWith(`${branch}/`));
     if (blocking) problems.push(`Branch ${blocking.slice("refs/heads/".length)} in ${repo.name} stops creating agent/${facts.id}`);
   }
   signal?.throwIfAborted();
@@ -293,7 +293,7 @@ export async function acceptMoveCheck(request: MoveCheckRequest, deps: MoveCheck
   const { agent, incompleteVisibility } = await deps.resolveAgent(request.id, repo);
   if (!agent || agent.id !== request.id) {
     // An agent the lookup cannot read is not an absent one.
-    if (await deps.pathState(join(runtimeNames.agentsDir(repo.path), request.id)) !== "missing") {
+    if (await deps.hasEntry(runtimeNames.agentsDir(repo.path), request.id)) {
       throw new Error(`The metadata of ${request.id} could not be read`);
     }
     if (!agent && incompleteVisibility) throw new Error(`Could not read every agent of ${repo.name}`);
@@ -454,5 +454,6 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
     pathState: path => lstat(path).then((): PathState => "present",
       (err: NodeJS.ErrnoException): PathState => err.code === "ENOENT" || err.code === "ENOTDIR" ? "missing" : "unreadable"),
     onPath: name => Bun.which(name) !== null,
+    hasEntry: (dir, name) => readdir(dir).then(names => names.includes(name), () => false),
   };
 }

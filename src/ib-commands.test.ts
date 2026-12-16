@@ -144,7 +144,7 @@ import {
 import { sealPath, readSealRecord, computeSealInputs, computeSealRecord, verifyMetaAgainstSeal, writeSealRecordDirect } from "./agent-seal";
 import {
   spawnCtx as lifecycleSpawnCtx,
-  orphanScanSpawnCtx,
+  orphanScanProcessCtx,
   setSandboxProxyKillForTesting,
   resetSandboxProxyKillForTesting,
   isRunningAsAgent,
@@ -19476,7 +19476,7 @@ describe("teams: teardown leave-notices (retire / merge / nuke)", () => {
     }
   });
 
-  test.each(["ok", "spawn denied", "nonzero exit"])("retireAgent sends its leave notice after the process scan (%s)", async scan => {
+  test.each(["ok", "snapshot unavailable"])("retireAgent sends its leave notice after the process scan (%s)", async scan => {
     const { createTeam, addMember, getTeam } = await import("./teams");
     const { readOutbox } = await import("./outbox");
     const { readChannel } = await import("./team-channel");
@@ -19487,16 +19487,12 @@ describe("teams: teardown leave-notices (retire / merge / nuke)", () => {
     await addMember("backend", "agent-leaver");
     resetReadAgentMetaCache();
 
-    if (scan === "spawn denied") orphanScanSpawnCtx.set(() => {
-      throw Object.assign(new Error("spawn ps: Operation not permitted"), { code: "EPERM" });
-    });
-    if (scan === "nonzero exit") orphanScanSpawnCtx.set(() => makeSpawnResult(17));
-    const res = await retireAgent(agentOf("agent-leaver")).finally(() => orphanScanSpawnCtx.reset());
+    if (scan === "snapshot unavailable") orphanScanProcessCtx.set(async () => { throw new Error("Cannot read process table"); });
+    const res = await retireAgent(agentOf("agent-leaver")).finally(() => orphanScanProcessCtx.reset());
     expect(res.ok).toBe(true);
     expect(res.exitCode).toBe(0);
     expect(res.stdout).toBe("Closed agent: agent-leaver");
-    if (scan === "spawn denied") expect(res.stderr).toContain("Warning: could not scan for orphaned processes after retirement: spawn ps: Operation not permitted");
-    if (scan === "nonzero exit") expect(res.stderr).toContain("Warning: could not scan for orphaned processes after retirement: ps exited with status 17");
+    if (scan === "snapshot unavailable") expect(res.stderr).toContain("Warning: could not scan for orphaned processes after retirement: Cannot read process table");
 
     // The departed id is pruned from the roster.
     const team = await getTeam("backend");

@@ -395,7 +395,7 @@ describe("CLI routing cannot reach a live agent", () => {
     { hint: "IB_AGENT_DIR", denyRoot: true },
     { hint: "CODEX_THREAD_ID", denyRoot: true },
     { hint: "IB_AGENT_DIR", denyRoot: false },
-  ])("ps denial from an unverified worktree cannot select a different live watchdog with $hint (root denied=$denyRoot)", async ({ hint, denyRoot }) => {
+  ])("process read denial from an unverified worktree cannot select a different live watchdog with $hint (root denied=$denyRoot)", async ({ hint, denyRoot }) => {
     const otherRepo = await cli.addRepo("other-repo");
     const session = crypto.randomUUID();
     const alternate = await cli.addAgent(otherRepo, "agent-alternate", {
@@ -412,7 +412,7 @@ describe("CLI routing cannot reach a live agent", () => {
 
     expect(result).toMatchObject({ exitCode: 1, actions: [] });
     expect(result.stderr).toContain("no registered Git worktree or verified process ancestry");
-    expect(result.stderr).toContain("fixture denied ps");
+    expect(result.stderr).toContain("fixture denied process ancestry");
     expect(calls).toEqual([]);
     expect(await queueEntries(caller)).toEqual([]);
     expect(await queueEntries(alternate)).toEqual([]);

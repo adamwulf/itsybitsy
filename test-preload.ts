@@ -1,6 +1,3 @@
-import { brokerProcessParentCtx } from "./src/read-broker";
-import { resumeProcessCommandCtx, sendProcessParentsCtx } from "./src/ib-commands";
-import { stateChildPidsCtx, stateProcessCommandCtx, stateProcessListCtx } from "./src/state-command";
 /**
  * Global `bun test` preload (wired in via bunfig.toml `[test].preload`).
  *
@@ -38,6 +35,9 @@ import { stateChildPidsCtx, stateProcessCommandCtx, stateProcessListCtx } from "
  * never ran, so every spawn context kept the live `Bun.spawn`.
  */
 import "./test-preload-home";
+import { brokerProcessParentCtx } from "./src/read-broker";
+import { resumeProcessCommandCtx, sendProcessParentsCtx } from "./src/ib-commands";
+import { stateChildPidsCtx, stateProcessCommandCtx, stateProcessListCtx } from "./src/state-command";
 import { bounceProcessCtx, coordinatorSpawnCtx } from "./src/coordinator";
 import { spawnCtx as tmuxPollerSpawnCtx } from "./src/tmux-poller";
 import { gitStatusSpawnCtx } from "./src/git-status";
@@ -136,12 +136,8 @@ codexLiveSpawnCtx.setDefault(safeTestSpawnRunner);
 // Same backstop: on the stub every origin reads as unset, and no git runs.
 cloneRepoSpawnCtx.setDefault(safeTestSpawnRunner);
 
-// The orphan scan (scanAndKillOrphans, src/agent-lifecycle.ts) lists every
-// process with `ps` and kills a `bun test` whose cwd is gone and a claude
-// process whose agent directory is gone. Retire, merge and nuke reach it
-// from teardown, so a test that ran one with a real spawner would kill real
-// processes on the developer's machine. Same backstop: on the stub `ps` lists
-// nothing, so the scan finds no candidate and signals nothing.
+// Retire, merge and nuke can scan for orphaned processes and signal them.
+// An empty snapshot prevents unit tests from reaching live processes.
 orphanScanSpawnCtx.setDefault(safeTestSpawnRunner);
 orphanScanProcessCtx.setDefault(async () => []);
 lifecycleChildPidsCtx.setDefault(async () => []);

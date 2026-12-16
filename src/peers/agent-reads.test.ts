@@ -6,7 +6,7 @@
  * shared rules (pairing re-checks, error cleaning, malformed replies) are in
  * peer-link-helpers.test.ts.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { mock, afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { Subprocess } from "bun";
 import { chmod, mkdir, mkdtemp, rm, symlink, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";

@@ -1,3 +1,4 @@
+import type { ProcessRecord } from "./process-table";
 /**
  * Test-only CLI entry point. Launched by src/test-cli-runner.ts; nothing in
  * production imports it, and it is not part of the `ib` binary.
@@ -188,7 +189,7 @@ async function installFixtureCallerEvidence(config: CliDriverConfig, block: (vio
   remoteCliCaller.humanDenial = (_input, mode) => humanSendTerminalDenial(terminalInput(), mode);
   const { lifecycleCliCaller } = await import("./peers/cli-lifecycle");
   lifecycleCliCaller.denial = () => remoteStartDenialAtStartup(terminalInput());
-  const readSystemAncestors = async () => new Map([
+  const readSystemAncestors = async () => new Map<number, ProcessRecord>([
     ...ancestry().parents.map(([pid, ppid]) => {
       const name = pid === ancestry().systemClaudePid ? "claude" : "bash";
       return [pid, { pid, ppid, started: 1_795_262_460, name }] as const;

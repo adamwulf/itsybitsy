@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "crypto";
 import { createWriteStream, type BigIntStats } from "fs";
 import type { FileHandle } from "fs/promises";
-import { readdir, rename, rm } from "fs/promises";
+import { lstat, readdir, rename, rm } from "fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "path";
 import { pipeline } from "stream/promises";
 import { fileURLToPath } from "url";
@@ -206,6 +206,38 @@ async function copyTranscript(source: string, archiveFolder: string,
   }
 }
 
+/**
+ * Where Claude keeps session `id` of the agent checkout, in the order the
+ * archive tries them: the hook-reported path when it is one of them, then the
+ * project folders of the canonical and the given checkout path.
+ */
+function claudeTranscriptPaths(id: string, reportedPath: string | undefined, checkout: string): string[] {
+  const home = resolve(process.env.CLAUDE_CONFIG_DIR || join(userHome(), ".claude"));
+  const paths = [...new Set([canonicalizeSandboxPath(checkout), checkout])]
+    .map(path => join(home, "projects", encodeClaudeProjectPath(path), `${id}.jsonl`));
+  return reportedPath && paths.includes(reportedPath)
+    ? [reportedPath, ...paths.filter(path => path !== reportedPath)]
+    : paths;
+}
+
+/**
+ * The Claude transcript a retire of this agent would archive: the first of
+ * {@link claudeTranscriptPaths} that is a regular file, or undefined when the
+ * agent is not a Claude agent, has no session id, or none is there. A move
+ * check (src/peers/move-check.ts) uses it to see that the session can travel.
+ */
+export async function findClaudeTranscript(meta: AgentMeta, checkout: string): Promise<string | undefined> {
+  if (metadataCli(meta.model) !== "claude") return undefined;
+  const reported = meta.transcript;
+  const id = isSessionId(reported?.sessionId) ? reported.sessionId : meta.session_id;
+  if (!isSessionId(id)) return undefined;
+  for (const path of claudeTranscriptPaths(id, reported?.path, checkout)) {
+    const info = await lstat(path).catch(() => null);
+    if (info?.isFile()) return path;
+  }
+  return undefined;
+}
+
 export async function archiveAgentTranscript(
   meta: AgentMeta, checkout: string, archiveFolder: string, sharedCheckout: boolean,
 ): Promise<void> {
@@ -223,12 +255,8 @@ export async function archiveAgentTranscript(
     });
   const canonicalCheckout = canonicalizeSandboxPath(checkout);
   if (cli === "claude") {
-    const home = resolve(process.env.CLAUDE_CONFIG_DIR || join(userHome(), ".claude"));
-    const paths = [...new Set([canonicalCheckout, checkout])]
-      .map(path => join(home, "projects", encodeClaudeProjectPath(path), `${id}.jsonl`));
-    if (reported?.path && paths.includes(reported.path) && await copy(reported.path)) return;
-    for (const path of paths) {
-      if (path !== reported?.path && await copy(path)) return;
+    for (const path of claudeTranscriptPaths(id, reported?.path, checkout)) {
+      if (await copy(path)) return;
     }
   } else if (cli === "agy") {
     const store = join(userHome(), ".gemini", "antigravity-cli");

@@ -1540,6 +1540,12 @@ const IB_EXPORT_LOGS_COMMANDS = new Set(["export-logs"]);
  * not even @system, may run it.
  */
 const IB_PEER_COMMANDS = new Set(["peer"]);
+/**
+ * `ib move` checks (and will make) a move of an agent between this machine
+ * and a paired one (SPEC §20.4 "Moving agents"). Human-only: no agent, not
+ * even @system, may run it. The CLI also refuses any caller in tmux.
+ */
+const IB_MOVE_COMMANDS = new Set(["move"]);
 const IB_NUKE_COMMANDS = new Set(["nuke"]);
 const IB_CONFIG_COMMANDS = new Set(["config"]);
 
@@ -1776,6 +1782,12 @@ export async function checkIbCommandAccess(
     return {
       decision: "deny",
       reason: "Access denied: 'ib peer' is a user-only command — it manages this install's peering identity and trusted peers. Ask the user to run it",
+    };
+  }
+  if (containsIbSubcommandInvocation(normalizedCommand, IB_MOVE_COMMANDS)) {
+    return {
+      decision: "deny",
+      reason: "Access denied: 'ib move' is a user-only command — it moves agents between paired machines. Ask the user to run it",
     };
   }
 

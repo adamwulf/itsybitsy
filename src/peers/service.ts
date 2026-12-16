@@ -75,7 +75,8 @@ import { finishRecovery, sweepDiffCopies, sweepOutgoingDirectories } from "./tra
 
 import { createPeerOutboxPoll, type pollPeerOutbox } from "./peer-outbox";
 import type { AttachmentEntry, SendHeader } from "./send-frame";
-import { PEER_CLOSE, cleanRemoteText, closeQuietly, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestMergePush, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
+import { PEER_CLOSE, cleanRemoteText, closeQuietly, requestAcknowledge, requestAgentEsc, requestAgentSnapshot, requestAgentSnapshotNote, requestLifecycle, requestMergePush, requestMoveCheck, requestPermissions, requestSend, type OutgoingTransfer } from "./peer-link";
+import { acceptMoveCheck, localMoveCheckDeps, type MoveCheckDeps, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
 import type { RemoteSnapshotReply } from "./remote-snapshot";
 import { createMessageReceiver, targetLabel } from "./receive-message";
 import { createAttachmentReceiver, totalBytes } from "./receive-attachments";
@@ -208,6 +209,8 @@ export interface PeerServiceDeps {
   readAgentTypePublishSnapshot?: typeof readAgentTypePublishSnapshot;
   replaceAgentTypePublishSnapshot?: PeerResponderDeps["replaceAgentTypePublishSnapshot"];
   remoteLifecycle?: RemoteLifecycleDeps;
+  /** This machine's half of a paired machine's move check (move-check.ts), made per request. Without it the request is refused. */
+  moveCheck?: () => Promise<MoveCheckDeps>;
   remoteQuestions?: RemoteQuestionDeps;
   remotePermissions?: RemotePermissionDeps;
   /** [Send Esc] from a paired dashboard on this machine's agents (SPEC §20.4 "Remote Esc"). */
@@ -274,6 +277,7 @@ export function defaultPeerServiceDeps(machine: string, log: (line: string) => v
       listRepos, mergeAgent, mergeCheckAgent, retireAgent, rehireAgent, resumeAgent, pauseAgent, renameAgent, nukeAgent, reassignAgent,
       readRepoAgents, detectAgentStates, machine, notice,
     },
+    moveCheck: localMoveCheckDeps,
     remoteQuestions: { listRepos, acknowledgeQuestion, notice },
     remotePermissions: { listRepos, effectiveSpawnCapability, grantAgentPermission, setAgentSpawnCapability, notice },
     remoteEsc: { listRepos, sendTmuxEscape, prepareCoordinatorEscape: () => prepareCoordinatorEscape(IB_COORDINATOR_SESSION, machine, log), notice },
@@ -1193,6 +1197,20 @@ export class PeerService {
     }
   }
 
+  /**
+   * Paired machine `peerId`'s half of a move check, for the CLI's handoff
+   * (SPEC §20.4 "Moving agents"). Its errors are agent-visible CLI output, so
+   * they name the machine by its clean name.
+   */
+  async runMoveCheck<R extends MoveCheckRequest>(peerId: string, request: R, transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient">): Promise<MoveCheckReply<R["role"]>> {
+    const name = await this.peerName(peerId);
+    if (name === null) throw new Error("Machine is no longer paired");
+    const machine = cleanPeerName({ id: peerId, name });
+    const conn = this.poller.connectedConnection(peerId);
+    if (!conn) throw new Error(`${machine} is disconnected`);
+    return requestMoveCheck(conn, request, machine, this.deps.setTimer, transfer);
+  }
+
   private acceptMergePush(peerId: string, { token, repo, id, ...result }: MergePushNotification): void {
     const pending = this.pendingMergePushes.get(token);
     if (pending?.peerId !== peerId || pending.repo !== repo || pending.id !== id) return;
@@ -1600,7 +1618,10 @@ export class PeerService {
           }).then(encodeWatchLogOutput),
           (peer, transfer) => this.fetchUsageSnapshot(peer, {
             ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
-          }).then(freshness => JSON.stringify(freshness))));
+          }).then(freshness => JSON.stringify(freshness)),
+          (peer, request, transfer) => this.runMoveCheck(peer, request, {
+            ...transfer, signal: transfer.signal ? AbortSignal.any([owner.signal, transfer.signal]) : owner.signal,
+          }).then(reply => JSON.stringify(reply))));
         const scanPoll = poll.pollUsageScans;
         if (scanPoll) dispatch(scanDispatches, 1, finished => scanPoll(
           (peer, transfer) => this.scanPeerUsage(peer, {
@@ -1670,6 +1691,7 @@ export class PeerService {
           agentTypePublishSlot: this.agentTypePublishSlot,
           lifecycle: this.deps.remoteLifecycle && ((request, readPeerName) =>
             acceptRemoteLifecycle(request, readPeerName, this.deps.remoteLifecycle!, this.deps.log)),
+          moveCheck: this.deps.moveCheck && (async request => acceptMoveCheck(request, await this.deps.moveCheck!())),
           notifyMergePush: (peerId, result, signal) => this.notifyMergePush(peerId, result, signal),
           receiveMergePush: (peerId, result) => this.acceptMergePush(peerId, result),
           acknowledgeQuestion: this.deps.remoteQuestions && ((repo, id, readPeerName) =>

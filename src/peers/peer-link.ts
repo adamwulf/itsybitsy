@@ -6,6 +6,10 @@ import {
 import { parsePermissionRequest, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
 import { parseEscRequest, type RemoteEscRequest } from "./remote-esc";
 import {
+  encodeMoveCheckReply, MOVE_CHECK_OP, MOVE_CHECK_TIMEOUT_MS, parseMoveCheckReply, parseMoveCheckRequest,
+  type MoveCheckReply, type MoveCheckRequest,
+} from "./move-check";
+import {
   isRemoteManagerId, MAX_REASSIGN_CANDIDATES, parseReassignCandidatesRequest, REMOTE_MANAGER_ID_MAX_CHARS, type ReassignCandidatesRequest,
 } from "./remote-reassign";
 import {
@@ -37,7 +41,7 @@ import { singleLine } from "./single-line";
  * A stream whose first byte is 1 is a long-lived remote terminal, served by
  * terminal-host.ts (SPEC §20.4 "Remote terminal").
  *
- * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads and the agent probe (agent-reads.ts), new-agent, lifecycle, reassign-candidates, acknowledge, permissions, agent-esc, the snapshot ops (remote-snapshot.ts) and send.
+ * SPEC §20.4 defines the wire shapes for agents, pane and prompt reads, the right-pane reads and the agent probe (agent-reads.ts), new-agent, lifecycle, move-check (move-check.ts), reassign-candidates, acknowledge, permissions, agent-esc, the snapshot ops (remote-snapshot.ts) and send.
  * A `watch-log` reply (`ib export-logs`, "Watch log copies") is framed like `agent-diff`.
  *
  * A request over its op-specific cap, or one that is not UTF-8, not JSON, not an object
@@ -1350,6 +1354,26 @@ export async function requestLifecycle(conn: PairConnection, request: LifecycleW
   }), machine, lifecycleTimeout(request.action), { ...transfer, setTimer });
 }
 
+/**
+ * One half of a move check, answered by `machine` (SPEC §20.4 "Moving
+ * agents"): `source` when it has the agent, `target` when it would receive
+ * it. A read: a timeout or a lost reply is a failure, not an unknown outcome.
+ * A machine whose ib has no move checks answers `unknown op`, which is
+ * reported as such.
+ */
+export function requestMoveCheck<R extends MoveCheckRequest>(conn: PairConnection, request: R, machine: string, setTimer: Timer,
+  transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient">): Promise<MoveCheckReply<R["role"]>> {
+  const bytes = encodeJson({ ...request, op: MOVE_CHECK_OP });
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) return Promise.reject(new Error("Move check request exceeds the request limit"));
+  return clientExchange(conn, bytes, payload => decodeReply(payload, {
+    success: reply => parseMoveCheckReply<R["role"]>(reply, request.role) ?? NOT_SUCCESS,
+    refusal: reason => reason === `unknown op "${MOVE_CHECK_OP}"`
+      ? `${machine} runs an ib without move checks; update ib there`
+      : cleanRemoteText(reason),
+    malformed: "Malformed move-check reply",
+  }), { ...transfer, setTimer, timeout: [MOVE_CHECK_TIMEOUT_MS, new Error(`Move check on ${machine} timed out`)] });
+}
+
 /** Deliver one push result on the trusted link. The recipient matches it to its own request. */
 export function requestMergePush(conn: PairConnection, result: MergePushNotification, setTimer: Timer, signal?: AbortSignal): Promise<void> {
   let bytes = encodeJson({ op: "merge-push", ...result });
@@ -1893,6 +1917,8 @@ export interface PeerResponderDeps {
   /** Epoch ms, for the disconnect line's uptime and slow-answer lines. Defaults to Date.now. */
   now?(): number;
   lifecycle?(request: LifecycleWireRequest, readPeerName: () => Promise<string | null>): Promise<AcceptedLifecycleOutcome>;
+  /** One half of a move check (`acceptMoveCheck`, move-check.ts): a read. Without it the request is refused. */
+  moveCheck?(request: MoveCheckRequest): Promise<MoveCheckReply>;
   notifyMergePush?(peerId: string, result: MergePushNotification, signal: AbortSignal): Promise<void>;
   receiveMergePush?(peerId: string, result: MergePushNotification): void;
   /** The request's `repo` and `id` as received: the handler validates them. */
@@ -2396,6 +2422,19 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
     errorReply: (reason, err) => err instanceof AmbiguousRemoteRehire
       ? encodeJson({ op: "error", reason, candidates: err.candidates }) : encodeErrorReply(reason),
     failureLine: (reason, { from }) => `peer link: lifecycle request from ${from} failed: ${singleLine(reason)}`,
+  },
+  // `ib move --check` (SPEC §20.4 "Moving agents"): this machine's half of
+  // the check. It reads agents, the registry and git and changes nothing; the
+  // pairing is checked again after it, before the reply.
+  [MOVE_CHECK_OP]: {
+    answer: async (request, { deps }) => {
+      if (!deps.moveCheck) throw new Error("Move checks are unavailable");
+      const reply = await deps.moveCheck(parseMoveCheckRequest(request));
+      return encodeJson({ op: MOVE_CHECK_OP, ...encodeMoveCheckReply(reply) });
+    },
+    errorReason: cleanRemoteText,
+    failureLine: (reason, { from }) => `peer link: move-check from ${from} failed: ${reason}`,
+    recheckPairing: true,
   },
   "merge-push": {
     answer: (request, { conn, deps }) => {

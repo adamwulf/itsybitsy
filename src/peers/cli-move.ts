@@ -1,0 +1,154 @@
+import type { Agent } from "../agents";
+import type { IbCommandResult } from "../ib-commands";
+import { cleanMachineName } from "../machine-name";
+import type { RepoEntry } from "../registry";
+import type { ResolvedSendTarget } from "../resolve-target";
+import {
+  checkMoveSource, checkMoveTarget, parseMoveCheckReply,
+  type MoveCheckDeps, type MoveCheckFindings, type MoveCheckReply, type MoveCheckRequest,
+} from "./move-check";
+import { remoteLifecycleDenial } from "./remote-start-caller";
+import { cleanPeerName, type Peer } from "./store";
+
+/**
+ * `ib move <agent> <machine> --check` (SPEC §20.4 "Moving agents"): can the
+ * agent move between this machine and a paired one, in either direction?
+ * One end must be this machine. The machine that has the agent checks the
+ * agent; the machine that would receive it checks that it can. This machine
+ * runs its own half and asks the paired machine for the other half through
+ * its `ib watch`. Only the check exists so far: without `--check` the command
+ * refuses, and nothing is moved.
+ */
+
+export const MOVE_USAGE = "Usage: ib move <agent> <machine> --check";
+
+export interface MoveCliDeps {
+  /** The remote lifecycle commands' caller decision: a human outside tmux. Null allows. */
+  denial(): Promise<string | null>;
+  readMachineName(): Promise<string>;
+  readPeers(): Promise<Peer[]>;
+  listRepos(): Promise<RepoEntry[]>;
+  /** The address as `ib retire` resolves it, a remote agent included (`resolveAgentTarget`'s "lifecycle"). */
+  resolve(address: string, repos: RepoEntry[]): Promise<ResolvedSendTarget & { error?: string }>;
+  checkDeps(): Promise<MoveCheckDeps>;
+  /** The paired machine's half, through this machine's `ib watch` (`handoffMoveCheck`): its stdout is the reply as JSON. */
+  handoff(peer: string, machine: string, request: MoveCheckRequest, signal: AbortSignal): Promise<IbCommandResult>;
+}
+
+type Machine = { name: string; peer?: string };
+
+const fail = (stderr: string): IbCommandResult => ({ ok: false, exitCode: 1, stdout: "", stderr });
+/** Ctrl-C. A check changes nothing on either machine, so there is no outcome to be unsure of. */
+const cancelled = (): IbCommandResult => ({ ok: false, exitCode: 130, stdout: "", stderr: "Move check cancelled" });
+
+export function parseMoveArgs(args: string[]): { agent: string; machine: string; check: boolean } | { error: string } {
+  const positional = args.filter(arg => !arg.startsWith("-"));
+  const flags = args.filter(arg => arg.startsWith("-"));
+  const unknown = flags.filter(flag => flag !== "--check");
+  if (unknown.length) return { error: `Unknown option: ${unknown[0]}\n${MOVE_USAGE}` };
+  if (positional.length !== 2) return { error: MOVE_USAGE };
+  return { agent: positional[0]!, machine: positional[1]!, check: flags.includes("--check") };
+}
+
+/** The destination: this machine or exactly one paired machine, by clean name. */
+function destination(raw: string, local: string, peers: Peer[]): Machine | string {
+  const name = cleanMachineName(raw);
+  if (name && name === local) return { name: local };
+  const matches = name ? peers.filter(peer => cleanPeerName(peer) === name) : [];
+  if (matches.length > 1) return `Ambiguous machine: ${raw}`;
+  if (!matches.length) return `Unknown machine: ${raw}`;
+  return { name: cleanPeerName(matches[0]!), peer: matches[0]!.id };
+}
+
+/** The paired machine's half, parsed again: the CLI does not trust its own ib watch's output blindly. */
+async function remoteHalf<R extends MoveCheckRequest>(deps: MoveCliDeps, machine: Required<Machine>, request: R, signal: AbortSignal): Promise<MoveCheckReply<R["role"]> | string> {
+  const result = await deps.handoff(machine.peer, machine.name, request, signal);
+  if (!result.ok) return result.stderr || result.stdout || "Move check failed";
+  let raw: unknown;
+  try { raw = JSON.parse(result.stdout); } catch { return "Malformed move-check result"; }
+  const reply = typeof raw === "object" && raw !== null && !Array.isArray(raw)
+    ? parseMoveCheckReply<R["role"]>(raw as Record<string, unknown>, request.role) : null;
+  return reply ?? "Malformed move-check result";
+}
+
+function report(id: string, from: string, to: string, halves: { machine: string; findings: MoveCheckFindings }[]): IbCommandResult {
+  const problems = halves.flatMap(({ machine, findings }) => findings.problems.map(text => `  ${machine}: ${text}`));
+  const warnings = halves.flatMap(({ machine, findings }) => findings.warnings.map(text => `Warning: ${machine}: ${text}`));
+  if (!problems.length) {
+    return { ok: true, exitCode: 0, stdout: `${id} can move from ${from} to ${to}`, stderr: warnings.join("\n") };
+  }
+  return fail([`${id} cannot move from ${from} to ${to}:`, ...problems, ...warnings].join("\n"));
+}
+
+const halfFailure = (reason: string): MoveCheckFindings => ({ problems: [reason], warnings: [] });
+
+export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSignal = new AbortController().signal): Promise<IbCommandResult> {
+  const parsed = parseMoveArgs(args);
+  if ("error" in parsed) return fail(parsed.error);
+  if (!parsed.check) {
+    return fail(`ib move only checks a move so far: add --check to see whether ${parsed.agent} can move to ${parsed.machine}`);
+  }
+  try {
+    const denial = await deps.denial();
+    if (denial !== null) return fail(remoteLifecycleDenial(denial, "move"));
+    const [local, peers, repos] = await Promise.all([deps.readMachineName(), deps.readPeers(), deps.listRepos()]);
+    const to = destination(parsed.machine, local, peers);
+    if (typeof to === "string") return fail(to);
+    const resolved = await deps.resolve(parsed.agent, repos);
+    const agent: Agent | null = resolved.agent;
+    let from: Machine;
+    let remoteTarget: { repo: string; id: string } | undefined;
+    if (agent) {
+      from = { name: local };
+    } else if (resolved.remote?.target.kind === "agent" && resolved.remote.target.repo) {
+      const peer = peers.find(entry => entry.id === resolved.remote!.peer);
+      if (!peer) return fail(`Unknown machine: ${parsed.agent.split("/")[0]}`);
+      from = { name: cleanPeerName(peer), peer: peer.id };
+      remoteTarget = { repo: resolved.remote.target.repo, id: resolved.remote.target.agent };
+    } else {
+      const error = resolved.error ?? `Agent not found: ${parsed.agent}`;
+      return fail(error === "remote agents are read-only"
+        ? `${parsed.agent} is on another machine: name it as <machine>/${parsed.agent}` : error);
+    }
+    const id = agent?.id ?? remoteTarget!.id;
+    if (from.name === to.name) return fail(`${id} is already on ${to.name}`);
+    if (from.peer && to.peer) return fail(`One end of a move must be this machine (${local})`);
+
+    const checkDeps = await deps.checkDeps();
+    if (agent) {
+      // This machine has the agent; the paired machine would receive it.
+      const source = await checkMoveSource(agent, checkDeps);
+      const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
+      if (source.agent) {
+        const target = await remoteHalf(deps, to as Required<Machine>, { role: "target", agent: source.agent }, signal);
+        halves.push({ machine: to.name, findings: typeof target === "string" ? halfFailure(target) : target });
+      }
+      if (signal.aborted) return cancelled();
+      return report(id, from.name, to.name, halves);
+    }
+    // The paired machine has the agent; this machine would receive it.
+    const source = await remoteHalf(deps, from as Required<Machine>, { role: "source", ...remoteTarget! }, signal);
+    if (signal.aborted) return cancelled();
+    if (typeof source === "string") return report(id, from.name, to.name, [{ machine: from.name, findings: halfFailure(source) }]);
+    const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
+    if (source.agent) halves.push({ machine: to.name, findings: await checkMoveTarget(source.agent, checkDeps) });
+    return report(id, from.name, to.name, halves);
+  } catch (err) {
+    if (signal.aborted) return cancelled();
+    return fail(err instanceof Error ? err.message : String(err));
+  }
+}
+
+/** This machine's dependencies, loaded on use so `ib move` alone pays for them. */
+export async function localMoveCliDeps(): Promise<MoveCliDeps> {
+  const [{ readMachineName }, { readPeers }, { listRepos }, { resolveAgentTarget }, { localMoveCheckDeps }, { handoffMoveCheck }, { lifecycleCliCaller }] =
+    await Promise.all([import("../machine-name"), import("./store"), import("../registry"), import("../resolve-target"),
+      import("./move-check"), import("./peer-outbox"), import("./cli-lifecycle")]);
+  return {
+    denial: () => lifecycleCliCaller.denial(),
+    readMachineName, readPeers, listRepos,
+    resolve: (address, repos) => resolveAgentTarget(address, repos, process.cwd(), "lifecycle"),
+    checkDeps: localMoveCheckDeps,
+    handoff: handoffMoveCheck,
+  };
+}

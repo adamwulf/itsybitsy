@@ -56,8 +56,6 @@ function deps(options: {
       ran.push(key);
       const answer = options.commands?.[key];
       if (!answer && cmd[0] === "tmux") return { stdout: "", stderr: `can't find session: ${cmd.at(-1)}`, exitCode: 1 };
-      // Retirement's tracked diff reads fine unless a test says otherwise.
-      if (!answer && cmd.includes("--output=/dev/null")) return { stdout: "", stderr: "", exitCode: 0 };
       return { stdout: answer?.stdout ?? "", stderr: answer?.stderr ?? "", exitCode: answer?.exitCode ?? 1 };
     },
     findTranscript: async () => {
@@ -83,7 +81,6 @@ function deps(options: {
 const worktreeOf = (id: string) => `${REPO.path}/.itsybitsy/agents/${id}/repo`;
 const branches = (id: string) => `git -C ${worktreeOf(id)} for-each-ref --format=%(refname) refs/heads/main refs/heads/master`;
 const mergeBase = (id: string, branch = "main") => `git -C ${worktreeOf(id)} merge-base HEAD refs/heads/${branch}`;
-const trackedDiff = (id: string) => `git -C ${worktreeOf(id)} diff --binary --full-index --no-ext-diff --no-textconv --output=/dev/null HEAD --`;
 const movable = (id: string) => ({
   [branches(id)]: { stdout: "refs/heads/main\n", exitCode: 0 },
   [mergeBase(id)]: { stdout: `${BASE}\n`, exitCode: 0 },
@@ -106,7 +103,7 @@ describe("checkMoveSource", () => {
       [mergeBase("worker-1", "master")]: { stdout: BASE, exitCode: 0 },
     } });
     expect((await checkMoveSource(worker, d)).agent?.base).toBe(BASE);
-    expect(ran).toEqual([trackedDiff("worker-1"), branches("worker-1"), mergeBase("worker-1", "master")]);
+    expect(ran).toEqual([branches("worker-1"), mergeBase("worker-1", "master")]);
 
     // A main that shares no history with the agent is not replaced by master,
     // and branches git cannot list are not taken as no main.
@@ -143,12 +140,6 @@ describe("checkMoveSource", () => {
     ]);
     expect(found.warnings).toEqual(["worker-1 would no longer be managed by boss"]);
     expect(found.agent).toEqual({ id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null });
-  });
-
-  test("tracked changes retirement's diff cannot read are a problem", async () => {
-    const worker = agent("worker-1");
-    const { deps: d } = deps({ agents: [worker], commands: { ...movable("worker-1"), [trackedDiff("worker-1")]: { stderr: "fatal: cannot read", exitCode: 128 } } });
-    expect((await checkMoveSource(worker, d)).problems).toEqual(["worker-1 cannot be retired: its tracked changes could not be read"]);
   });
 
   test("a session file that is there but cannot be opened is a problem that names no path", async () => {
@@ -189,14 +180,15 @@ describe("checkMoveSource", () => {
 describe("checkMoveTarget", () => {
   const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE };
   const catFile = `git -C ${REPO.path} cat-file -e ${BASE}^{commit}`;
-  const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/agent`;
+  const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads`;
+  const ignoreCase = `git -C ${REPO.path} config --bool core.ignorecase`;
   const tmux = "tmux has-session -t =itsybitsy-rid-worker-1:";
   const ready = { [catFile]: { exitCode: 0 }, [branch]: { exitCode: 0 } };
 
   test("a free id in the same registered repo with the merge base present is ready, the repo matched ignoring case", async () => {
     const { deps: d, ran } = deps({ commands: ready });
     expect(await checkMoveTarget(facts, d)).toEqual({ problems: [], warnings: [] });
-    expect(ran).toEqual([branch, tmux, catFile]);
+    expect(ran).toEqual([branch, ignoreCase, tmux, catFile]);
   });
 
   test("an unregistered repo is the only problem: nothing else can be checked", async () => {
@@ -239,6 +231,14 @@ describe("checkMoveTarget", () => {
     }
     const sibling = deps({ commands: { ...ready, [branch]: { stdout: "refs/heads/agent/worker-10\n", exitCode: 0 } } });
     expect((await checkMoveTarget(facts, sibling.deps)).problems).toEqual([]);
+  });
+
+  test("where the repo's git ignores case, a branch that differs only in case stops it too", async () => {
+    const listing = { stdout: "refs/heads/Agent/Worker-1\n", exitCode: 0 };
+    const folded = deps({ commands: { ...ready, [branch]: listing, [ignoreCase]: { stdout: "true\n", exitCode: 0 } } });
+    expect((await checkMoveTarget(facts, folded.deps)).problems).toEqual(["Branch Agent/Worker-1 in app stops creating agent/worker-1"]);
+    const exact = deps({ commands: { ...ready, [branch]: listing, [ignoreCase]: { stdout: "false\n", exitCode: 0 } } });
+    expect((await checkMoveTarget(facts, exact.deps)).problems).toEqual([]);
   });
 
   test("a leftover or unreadable agent directory, and unreadable agents or queue, are problems", async () => {

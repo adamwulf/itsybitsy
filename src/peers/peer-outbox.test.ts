@@ -727,6 +727,17 @@ test.each([
   expect(checks).toBe(0);
 });
 
+test("a move check whose ib watch died after claiming it reports no result, not an unknown outcome", async () => {
+  const { client, ready, claimed } = await readyRequest();
+  await Bun.write(join(ready, "request.json"), JSON.stringify({ peer: "peer", moveCheck: { role: "target", agent: MOVE_FACTS } }));
+  await mkdir(join(base, ".claimed"), { recursive: true });
+  await fs.rename(ready, claimed);
+  // The claiming ib watch is gone (its pid now has another start); the CLI still waits.
+  processStartEpochSecondsCtx.set(pid => pid === process.pid ? 201 : client.start);
+  await createPeerOutboxPoll().recover();
+  expect(await Bun.file(join(claimed, "result.json")).json()).toEqual({ ok: false, error: "ib watch stopped during the move check" });
+});
+
 test("a move check needs ib watch on this machine", async () => {
   expect(await handoffMoveCheck("peer", "laptop-b", { role: "target", agent: MOVE_FACTS }, new AbortController().signal))
     .toMatchObject({ ok: false, exitCode: 1, stderr: "Moving agents needs ib watch running on this machine" });

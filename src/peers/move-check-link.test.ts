@@ -158,8 +158,9 @@ describe("requestMoveCheck against other answers", () => {
       await stream.finish();
     }
     const outcome = await result;
+    const closed = link.a.closeInfo();
     link.a.close(PEER_CLOSE.done, "done");
-    return { sent, outcome };
+    return { sent, outcome, closed };
   }
 
   test("the request carries the op and the role's fields", async () => {
@@ -183,7 +184,9 @@ describe("requestMoveCheck against other answers", () => {
   });
 
   test("no answer within the deadline is a failure naming the machine", async () => {
-    const { outcome } = await against(undefined);
+    const { outcome, closed } = await against(undefined);
     expect(outcome).toHaveProperty("message", "Move check on laptop-b timed out");
+    // The stream is left to settle; the connection's other streams keep going.
+    expect(closed).toBeNull();
   });
 });

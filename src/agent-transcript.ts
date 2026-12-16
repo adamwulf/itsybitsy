@@ -221,9 +221,10 @@ function copyTranscript(source: string, archiveFolder: string,
  * archive tries them: the hook-reported path when it is one of them, then the
  * project folders of the canonical and the given checkout path.
  */
-function claudeTranscriptPaths(id: string, reportedPath: string | undefined, checkout: string): string[] {
+function claudeTranscriptPaths(id: string, reportedPath: string | undefined, checkout: string,
+  canonicalCheckout = canonicalizeSandboxPath(checkout)): string[] {
   const home = resolve(process.env.CLAUDE_CONFIG_DIR || join(userHome(), ".claude"));
-  const paths = [...new Set([canonicalizeSandboxPath(checkout), checkout])]
+  const paths = [...new Set([canonicalCheckout, checkout])]
     .map(path => join(home, "projects", encodeClaudeProjectPath(path), `${id}.jsonl`));
   return reportedPath && paths.includes(reportedPath)
     ? [reportedPath, ...paths.filter(path => path !== reportedPath)]
@@ -266,7 +267,7 @@ export async function archiveAgentTranscript(
     });
   const canonicalCheckout = canonicalizeSandboxPath(checkout);
   if (cli === "claude") {
-    for (const path of claudeTranscriptPaths(id, reported?.path, checkout)) {
+    for (const path of claudeTranscriptPaths(id, reported?.path, checkout, canonicalCheckout)) {
       if (await copy(path)) return;
     }
   } else if (cli === "agy") {

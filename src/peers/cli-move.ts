@@ -1,7 +1,9 @@
+import { join } from "path";
 import type { Agent } from "../agents";
 import type { IbCommandResult } from "../ib-commands";
 import { cleanMachineName } from "../machine-name";
-import type { RepoEntry } from "../registry";
+import { repoDisplayName, type RepoEntry } from "../registry";
+import * as runtimeNames from "../runtime-names";
 import type { ResolvedSendTarget } from "../resolve-target";
 import {
   checkMoveSource, checkMoveTarget, MOVE_CHECK_NOT_RUNNING, parseMoveCheckReply,
@@ -85,28 +87,55 @@ function report(id: string, from: string, to: string, halves: { machine: string;
 const halfFailure = (reason: string): MoveCheckFindings => ({ problems: [reason], warnings: [] });
 
 /**
- * `work`, or a rejection once `signal` aborts. The checks stop their git and
- * tmux on the signal themselves; this keeps a slow file read from holding
- * Ctrl-C.
+ * The id of a local address (`<agent>`, `@<repo>/<agent>` or
+ * `<machine>/<repo>/<agent>`) whose agent directory is there in a repo it
+ * names, when the lookup did not find the agent: its record could not be read.
  */
-function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+async function unreadableLocalAgent(address: string, repos: RepoEntry[], checkDeps: MoveCheckDeps): Promise<string | null> {
+  const parts = address.split("/");
+  const id = parts.at(-1)!;
+  const repo = address.startsWith("@") ? parts[0]!.slice(1) : parts.length === 3 ? parts[1]! : undefined;
+  const scope = repo === undefined ? repos
+    : repos.filter(entry => [entry.name, repoDisplayName(entry)].some(name => name.toLowerCase() === repo.toLowerCase()));
+  for (const entry of scope) {
+    if (await checkDeps.pathState(join(runtimeNames.agentsDir(entry.path), id)) !== "missing") return id;
+  }
+  return null;
+}
+
+/** How long Ctrl-C waits for the check to wind down before the CLI gives up on it. */
+export const MOVE_CANCEL_GRACE_MS = 2_000;
+
+/**
+ * `work`, or a rejection once `signal` aborts and `work` has had `graceMs` to
+ * finish. The checks stop their git and tmux on the signal themselves, and
+ * the peer-outbox handoff withdraws its request or marks it cancelled; the
+ * grace lets that happen, and keeps a stuck file read from holding Ctrl-C
+ * for longer.
+ */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal, graceMs: number): Promise<T> {
   work.catch(() => {});
-  if (signal.aborted) return Promise.reject(signal.reason);
   return new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
+    const abort = () => {
+      const timer = setTimeout(() => reject(signal.reason), graceMs);
+      void work.then(() => {}, () => {}).finally(() => { clearTimeout(timer); reject(signal.reason); });
+    };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
     work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
   });
 }
 
-export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSignal = new AbortController().signal): Promise<IbCommandResult> {
+export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSignal = new AbortController().signal,
+  cancelGraceMs = MOVE_CANCEL_GRACE_MS): Promise<IbCommandResult> {
   const parsed = parseMoveArgs(args);
   if ("error" in parsed) return fail(parsed.error);
   if (!parsed.check) {
     return fail(`ib move only checks a move so far: add --check to see whether ${parsed.agent} can move to ${parsed.machine}`);
   }
   try {
-    return await untilAborted(check(parsed, deps, signal), signal);
+    const result = await untilAborted(check(parsed, deps, signal), signal, cancelGraceMs);
+    return signal.aborted ? cancelled() : result;
   } catch (err) {
     if (signal.aborted) return cancelled();
     return fail(err instanceof Error ? err.message : String(err));
@@ -146,6 +175,11 @@ async function check(parsed: { agent: string; machine: string }, deps: MoveCliDe
     remoteTarget = { repo: resolved.remote.target.repo, id: resolved.remote.target.agent };
   } else {
     const error = resolved.error ?? `Agent not found: ${parsed.agent}`;
+    if (named === local && error.startsWith("Agent not found")) {
+      // An agent whose record cannot be read is skipped by the lookup; it is not an absent one.
+      const unreadable = await unreadableLocalAgent(parsed.agent, repos, await deps.checkDeps());
+      if (unreadable) return fail(`The metadata of ${unreadable} could not be read`);
+    }
     return fail(error === "remote agents are read-only"
       ? `${parsed.agent} is on another machine: name it as <machine>/${parsed.agent}` : error);
   }

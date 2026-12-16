@@ -118,6 +118,9 @@ export function handoffRemoteLifecycle(peer: string, machine: string, lifecycle:
   });
 }
 
+/** A move check whose ib watch stopped after claiming it. */
+export const MOVE_CHECK_INTERRUPTED = "ib watch stopped during the move check";
+
 /** The claim window and the wire deadline, so ib watch's own timeout reaches the CLI first. */
 export const MOVE_CHECK_HANDOFF_TIMEOUT_MS = MOVE_CHECK_TIMEOUT_MS + 15_000;
 
@@ -405,7 +408,9 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
     if (transferOwnerState(claim.owner, 0) === "proven-dead") {
       // A claim can survive a crash on either side of FIN. Never re-dispatch it.
       await rm(join(dir, "files"), { recursive: true, force: true });
-      await writeJson(dir, "result.json", { ok: false, error: "outcome unknown — check the recipient" });
+      // A move check changes nothing, so its outcome is no result, not an unknown one.
+      const moveCheck = await readRequest(join(dir, "request.json")).then(request => request?.moveCheck !== undefined, () => false);
+      await writeJson(dir, "result.json", { ok: false, error: moveCheck ? MOVE_CHECK_INTERRUPTED : "outcome unknown — check the recipient" });
     }
   }
 

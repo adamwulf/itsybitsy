@@ -1361,23 +1361,33 @@ export async function requestLifecycle(conn: PairConnection, request: LifecycleW
  * A machine whose ib has no move checks answers `unknown op`, which is
  * reported as such.
  */
-export function requestMoveCheck<R extends MoveCheckRequest>(conn: PairConnection, request: R, machine: string, setTimer: Timer,
+export async function requestMoveCheck<R extends MoveCheckRequest>(conn: PairConnection, request: R, machine: string, setTimer: Timer,
   transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient">): Promise<MoveCheckReply<R["role"]>> {
   const bytes = encodeJson({ ...request, op: MOVE_CHECK_OP });
-  if (bytes.length > PEER_MAX_REQUEST_BYTES) return Promise.reject(new Error("Move check request exceeds the request limit"));
-  return clientExchange(conn, bytes, payload => decodeReply(payload, {
-    success: reply => (reply.op === MOVE_CHECK_OP && parseMoveCheckReply(reply, request)) || NOT_SUCCESS,
-    refusal: reason => reason === `unknown op "${MOVE_CHECK_OP}"`
-      ? `${machine} runs an ib without move checks; update ib there`
-      : cleanRemoteText(reason),
-    malformed: "Malformed move-check reply",
-  }), {
-    ...transfer, setTimer, timeout: [MOVE_CHECK_TIMEOUT_MS, new Error(`Move check on ${machine} timed out`)],
-    // After Ctrl-C the stream drains on its own: the receiver answers within
-    // its own deadline, and closing the connection would cut every other
-    // stream on it.
-    onAbortedStream: stopped => { void stopped.catch(() => {}); },
-  });
+  if (bytes.length > PEER_MAX_REQUEST_BYTES) throw new Error("Move check request exceeds the request limit");
+  // The deadline ends the wait the way Ctrl-C does, through the signal, so
+  // neither one closes the connection: the stream is left to settle on its
+  // own (the receiver answers within its own deadline), and every other
+  // stream on the connection keeps going.
+  const timedOut = new Error(`Move check on ${machine} timed out`);
+  const deadline = new AbortController();
+  const stop = setTimer(MOVE_CHECK_TIMEOUT_MS, () => deadline.abort(timedOut));
+  try {
+    return await clientExchange(conn, bytes, payload => decodeReply(payload, {
+      success: reply => (reply.op === MOVE_CHECK_OP && parseMoveCheckReply(reply, request)) || NOT_SUCCESS,
+      refusal: reason => reason === `unknown op "${MOVE_CHECK_OP}"`
+        ? `${machine} runs an ib without move checks; update ib there`
+        : cleanRemoteText(reason),
+      malformed: "Malformed move-check reply",
+    }), {
+      verifyClient: transfer?.verifyClient, setTimer,
+      signal: transfer?.signal ? AbortSignal.any([transfer.signal, deadline.signal]) : deadline.signal,
+      onAbortedStream: stopped => { void stopped.catch(() => {}); },
+    });
+  } catch (err) {
+    if (deadline.signal.aborted && !transfer?.signal?.aborted) throw timedOut;
+    throw err;
+  } finally { stop(); }
 }
 
 /** Deliver one push result on the trusted link. The recipient matches it to its own request. */

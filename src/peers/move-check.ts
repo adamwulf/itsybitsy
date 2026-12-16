@@ -156,11 +156,8 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   if (meta.worktree !== false) {
     const retirement = await deps.retirementProblem(agentDir, worktree, signal);
     if (retirement) problems.push(`${agent.id} cannot be retired: ${retirement}`);
-    signal?.throwIfAborted();
-    // Retirement snapshots tracked changes with this diff; one it cannot read stops it.
-    const tracked = await deps.run(["git", "-C", worktree, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
-      "--output=/dev/null", "HEAD", "--"], signal);
-    if (tracked.exitCode !== 0) problems.push(`${agent.id} cannot be retired: its tracked changes could not be read`);
+    // Tracked changes are not probed: comparing their contents runs the
+    // repo's clean filters (Git LFS's among them), which write.
     signal?.throwIfAborted();
     if (cli === "claude") {
       try {
@@ -235,14 +232,18 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   signal?.throwIfAborted();
   // Rehire creates agent/<id>; that branch, a branch named agent, or one
   // below agent/<id>/ stops it (git keeps a branch name and a folder of
-  // branches apart).
+  // branches apart), compared without case where the repo's git does
+  // (core.ignorecase, as on a default macOS volume).
   const branch = `refs/heads/agent/${facts.id}`;
-  const listed = await deps.run(["git", "-C", repo.path, "for-each-ref", "--format=%(refname)", "refs/heads/agent"], signal);
+  const listed = await deps.run(["git", "-C", repo.path, "for-each-ref", "--format=%(refname)", "refs/heads"], signal);
   if (listed.exitCode !== 0) problems.push(`Could not read the branches of ${repo.name}`);
   else {
-    const refs = listed.stdout.split("\n");
+    const ignoreCase = (await deps.run(["git", "-C", repo.path, "config", "--bool", "core.ignorecase"], signal)).stdout.trim() === "true";
+    const fold = (ref: string) => ignoreCase ? ref.toLowerCase() : ref;
+    const refs = listed.stdout.split("\n").filter(Boolean);
     if (refs.includes(branch)) problems.push(`Branch agent/${facts.id} already exists in ${repo.name}`);
-    const blocking = refs.find(ref => ref === "refs/heads/agent" || ref.startsWith(`${branch}/`));
+    const blocking = refs.find(ref => ref !== branch &&
+      (fold(ref) === fold(branch) || fold(ref) === fold("refs/heads/agent") || fold(ref).startsWith(`${fold(branch)}/`)));
     if (blocking) problems.push(`Branch ${blocking.slice("refs/heads/".length)} in ${repo.name} stops creating agent/${facts.id}`);
   }
   signal?.throwIfAborted();

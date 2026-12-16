@@ -43,7 +43,6 @@ function fixture(options: {
       const line = cmd.join(" ");
       if (line.includes("merge-base")) return { stdout: BASE, stderr: "", exitCode: 0 };
       if (line.includes("for-each-ref")) return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
-      if (line.includes("--output=/dev/null")) return { stdout: "", stderr: "", exitCode: 0 };
       if (line.includes("cat-file")) return { stdout: "", stderr: "", exitCode: options.localTarget?.free === false ? 1 : 0 };
       if (line.includes("branch --list")) return { stdout: "", stderr: "", exitCode: 0 };
       if (line.startsWith("tmux")) return { stdout: "", stderr: `can't find session: ${cmd.at(-1)}`, exitCode: 1 };
@@ -189,10 +188,34 @@ describe("runMove", () => {
     const { deps } = fixture();
     const stalled = Promise.withResolvers<string>();
     deps.readMachineName = () => stalled.promise;
-    const result = runMove(["worker-1", "laptop-b", "--check"], deps, controller.signal);
+    const result = runMove(["worker-1", "laptop-b", "--check"], deps, controller.signal, 0);
     controller.abort();
     expect(await result).toEqual({ ok: false, exitCode: 130, stdout: "", stderr: "Move check cancelled" });
     stalled.resolve("laptop-a");
+  });
+
+  test("after Ctrl-C the paired machine's request is withdrawn before the command ends", async () => {
+    const controller = new AbortController();
+    let withdrawn = false;
+    const { deps } = fixture();
+    deps.handoff = async (_peer, _machine, _request, signal) => {
+      controller.abort();
+      await new Promise(resolve => signal.aborted ? resolve(undefined) : signal.addEventListener("abort", resolve, { once: true }));
+      await Bun.sleep(5);
+      withdrawn = true;
+      return { ok: false, exitCode: 130, stdout: "", stderr: "cancelled before sending" };
+    };
+    expect(await runMove(["worker-1", "laptop-b", "--check"], deps, controller.signal))
+      .toEqual({ ok: false, exitCode: 130, stdout: "", stderr: "Move check cancelled" });
+    expect(withdrawn).toBe(true);
+  });
+
+  test("an agent here whose record cannot be read is reported as such, not as missing", async () => {
+    const { deps } = fixture();
+    const base = await deps.checkDeps();
+    deps.checkDeps = async () => ({ ...base, pathState: async path => path === "/repos/app/.itsybitsy/agents/scout" ? "present" : "missing" });
+    expect((await runMove(["@app/scout", "laptop-b", "--check"], deps)).stderr).toBe("The metadata of scout could not be read");
+    expect((await runMove(["nobody", "laptop-b", "--check"], deps)).stderr).toBe("Agent not found: nobody");
   });
 
   test("a reply about another agent, or with no facts and no problem, is malformed", async () => {

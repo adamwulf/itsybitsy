@@ -167,19 +167,20 @@ export interface ImportOptions {
 
 /**
  * Store a bundle that holds exactly agent `id`'s branch in `repoPath`, and
- * point {@link incomingCommitsRef} at its head, replacing an earlier one.
- * Returns that head. The repo must have every commit the bundle starts from.
- * `git bundle unbundle` only adds the objects: unlike a fetch, it touches no
- * other ref, no submodule and no remote. The head must then be a commit whose
- * objects are all here, down to the history the repo's refs already hold (a
- * partial clone's own missing objects stay missing, as under its other
- * commits), and only then does the ref change, with no hook run.
+ * return its head, ready for {@link keepIncomingRef}. The repo must have
+ * every commit the bundle starts from. `git bundle unbundle` only adds the
+ * objects: unlike a fetch, it touches no ref, no submodule and no remote. The
+ * head must then be a commit whose objects are all here, down to the history
+ * the repo's refs already hold (a partial clone's own missing objects stay
+ * missing, as under its other commits), and follow from `shared` when given.
+ * No ref changes here.
  */
-export async function importAgentBundle(run: RunCommand, repoPath: string, id: string, file: string, options: ImportOptions = {},
+export async function storeAgentBundle(run: RunCommand, repoPath: string, id: string, file: string, options: ImportOptions = {},
   signal?: AbortSignal): Promise<string> {
   await checkBundleHeader(file, id);
+  // Git's exit status does not say which check failed: the start commits, or the bundle itself.
   if ((await run(["git", "-C", repoPath, "bundle", "verify", "-q", file], signal)).exitCode !== 0) {
-    throw new Error("The bundle starts from commits this repo does not have");
+    throw new Error("This repo cannot take the bundle: it lacks the commits the bundle starts from, or the bundle is malformed");
   }
   const head = await bundleHead(run, repoPath, id, file, signal);
   const whole = `The commits of ${id} did not arrive whole`;
@@ -194,14 +195,30 @@ export async function importAgentBundle(run: RunCommand, repoPath: string, id: s
   if (options.shared !== undefined && await isAncestor(run, repoPath, options.shared, head, signal) !== 0) {
     throw new Error(`The commits of ${id} do not follow from ${options.shared.slice(0, 10)}`);
   }
-  await options.allowed?.();
-  signal?.throwIfAborted();
+  return head;
+}
+
+/**
+ * Point {@link incomingCommitsRef} at `head`, replacing an earlier one: the
+ * carry's one write. No reference-transaction hook runs (a carry writes this
+ * one ref and nothing else). Not stopped once begun (it takes milliseconds):
+ * a kill mid-update would leave the ref's lock file behind and refuse the
+ * next carry. The caller runs it outside any phase deadline, so a carry
+ * never reports a failure while it may still land.
+ */
+export async function keepIncomingRef(run: RunCommand, repoPath: string, id: string, head: string): Promise<void> {
   const target = incomingCommitsRef(id);
-  // No reference-transaction hook: a carry writes this one ref and nothing
-  // else. Not stopped once begun (it takes milliseconds): a kill mid-update
-  // would leave the ref's lock file behind and refuse the next carry.
   if ((await run(["git", "-c", "core.hooksPath=/dev/null", "-C", repoPath, "update-ref", target, head])).exitCode !== 0) {
     throw new Error(`Could not keep the commits of ${id} as ${target}`);
   }
+}
+
+/** {@link storeAgentBundle}, `allowed` once more, then {@link keepIncomingRef}: returns the head. */
+export async function importAgentBundle(run: RunCommand, repoPath: string, id: string, file: string, options: ImportOptions = {},
+  signal?: AbortSignal): Promise<string> {
+  const head = await storeAgentBundle(run, repoPath, id, file, options, signal);
+  await options.allowed?.();
+  signal?.throwIfAborted();
+  await keepIncomingRef(run, repoPath, id, head);
   return head;
 }

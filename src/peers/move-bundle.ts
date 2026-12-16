@@ -6,7 +6,8 @@ import { isStoredRepoName, type RepoEntry } from "../registry";
 import * as runtimeNames from "../runtime-names";
 import { isValidAgentId } from "../validation";
 import {
-  bundleTooLarge, createAgentBundle, hasCommit, importAgentBundle, incomingCommitsRef, MAX_MOVE_BUNDLE_BYTES, OBJECT_ID, type RunCommand,
+  bundleTooLarge, createAgentBundle, hasCommit, incomingCommitsRef, keepIncomingRef, MAX_MOVE_BUNDLE_BYTES, OBJECT_ID, storeAgentBundle,
+  type ImportOptions, type RunCommand,
 } from "./move-commits";
 import { hashFile } from "./attachment-manifest";
 import { requireSendFin, streamFileBody, type FileBodyOptions } from "./send-frame";
@@ -40,8 +41,12 @@ export interface MoveBundleDeps {
   run: RunCommand;
 }
 
-/** The frame header of a pushed bundle: its body follows, `size` bytes with this SHA-256. */
-export interface MoveBundleHeader { op: typeof MOVE_BUNDLE_OP; repo: string; id: string; size: number; sha256: string }
+/**
+ * The frame header of a pushed bundle: its body follows, `size` bytes with
+ * this SHA-256, holding the agent's commits after `shared`, which the
+ * receiving machine named and checks the head follows from.
+ */
+export interface MoveBundleHeader { op: typeof MOVE_BUNDLE_OP; repo: string; id: string; shared: string; size: number; sha256: string }
 
 /** What to bundle: agent `id` of registered repo `repo`, with every commit after `shared`. */
 export interface MoveBundleRequest { repo: string; id: string; shared: string }
@@ -56,12 +61,12 @@ const isCommit = (value: unknown): value is string => typeof value === "string" 
 /** A pushed bundle's header, every field checked before any body is read. */
 export function parseMoveBundleHeader(value: unknown): MoveBundleHeader {
   if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Malformed move-bundle header");
-  const { op, repo, id, size, sha256 } = value as Record<string, unknown>;
-  if (op !== MOVE_BUNDLE_OP || !isRepoName(repo) || !isAgentId(id) || typeof size !== "number" || !Number.isSafeInteger(size) ||
+  const { op, repo, id, shared, size, sha256 } = value as Record<string, unknown>;
+  if (op !== MOVE_BUNDLE_OP || !isRepoName(repo) || !isAgentId(id) || !isCommit(shared) || typeof size !== "number" || !Number.isSafeInteger(size) ||
       size < 1 || size > MAX_MOVE_BUNDLE_BYTES || typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
     throw new Error("Malformed move-bundle header");
   }
-  return { op, repo, id, size, sha256 };
+  return { op, repo, id, shared, size, sha256 };
 }
 
 /** What a `move-bundle-fetch` request, or the CLI's handoff, asks to bundle. */
@@ -192,6 +197,8 @@ export function bundleAgentCommits(request: MoveBundleRequest, deps: MoveBundleD
     const { agent } = await deps.resolveAgent(request.id, repo);
     stopping.throwIfAborted();
     if (!agent || agent.id !== request.id) throw new Error(`Agent not found: ${request.id}`);
+    // A record being written (a spawn in progress) or repaired says nothing about its CLI.
+    if (agent.metadataError) throw new Error(`The metadata of ${agent.id} could not be read`);
     const cli = metadataCli(agent.meta.model);
     if (cli !== "claude") throw new Error(`Only Claude agents can move; ${agent.id} runs ${cli ?? "an unknown CLI"}`);
     const dir = await bundleScratch(repo.path);
@@ -207,21 +214,21 @@ export function bundleAgentCommits(request: MoveBundleRequest, deps: MoveBundleD
       try { sha256 = await hashFile({ handle, size }, stopping); } finally { await handle.close(); }
       return { head: created.head, file, size, sha256, dir, cleanup };
     } catch (err) {
-      await cleanup();
+      // Not awaited: removing it must not hold the bundle slot, nor hide why the build failed.
+      void cleanup();
       throw err;
     }
   }, signal, setTimer, late => void late.cleanup());
 }
 
 /**
- * Receive a bundle body into a scratch file, check its size and SHA-256, and
- * hand the file to `use` (then remove it). `body` ends at FIN after it.
+ * Receive a bundle body into the prepared scratch file, check its size and
+ * SHA-256, and hand the file to `use` (then remove it). `body` ends at FIN
+ * after it.
  */
-async function receiveBundleFile<T>(dir: string, size: number, sha256: string, body: Pick<FileBodyStream, "read">,
+async function receiveBundleFile<T>({ dir, file, handle }: PreparedScratch, size: number, sha256: string, body: Pick<FileBodyStream, "read">,
   options: FileBodyOptions, use: (file: string) => Promise<T>): Promise<T> {
   try {
-    const file = join(dir, "bundle");
-    const handle = await open(file, "wx", 0o600);
     let digest: string;
     try { digest = await streamFileBody(body, size, chunk => writeWhole(handle, chunk), options); }
     finally { await handle.close(); }
@@ -234,17 +241,38 @@ async function receiveBundleFile<T>(dir: string, size: number, sha256: string, b
   }
 }
 
+/** A registered repo, a fresh scratch folder in it, and the bundle file there, open for writing. */
+interface PreparedScratch { repo: RepoEntry; dir: string; file: string; handle: FileHandle }
+
 /**
- * The registered repo `name` and a fresh scratch folder in it, within the
- * phase deadline, so a stalled volume cannot hold the bundle slot before the
- * transfer starts; a folder made after the deadline is removed.
+ * The registered repo `name`, a fresh scratch folder in it and its bundle
+ * file, within the phase deadline, so a stalled volume cannot hold the bundle
+ * slot before the transfer starts; what is made after the deadline is removed.
  */
-function prepareScratch(deps: MoveBundleDeps, name: string, id: string, signal?: AbortSignal,
-  setTimer?: Timer): Promise<{ repo: RepoEntry; dir: string }> {
+function prepareScratch(deps: MoveBundleDeps, name: string, id: string, signal?: AbortSignal, setTimer?: Timer): Promise<PreparedScratch> {
   return withinPhaseDeadline(`Preparing for the commits of ${id}`, async stopping => {
     const repo = await registeredRepo(deps, name, stopping);
-    return { repo, dir: await bundleScratch(repo.path) };
-  }, signal, setTimer, late => void removeScratch(late.dir));
+    const dir = await bundleScratch(repo.path);
+    const file = join(dir, "bundle");
+    try { return { repo, dir, file, handle: await open(file, "wx", 0o600) }; }
+    catch (err) { void removeScratch(dir); throw err; }
+  }, signal, setTimer, late => { void late.handle.close().catch(() => {}).finally(() => removeScratch(late.dir)); });
+}
+
+/**
+ * Store a received bundle under the phase deadline, then, with `allowed`
+ * passed once more, keep its head under the hidden ref outside it: the ref
+ * update is the carry's commit point, so a deadline never reports a failure
+ * while it may still land.
+ */
+async function storeAndKeep(deps: MoveBundleDeps, repo: RepoEntry, id: string, file: string, options: Omit<ImportOptions, "allowed">,
+  allowed: () => Promise<void>, signal?: AbortSignal, setTimer?: Timer): Promise<string> {
+  const head = await withinPhaseDeadline(`Storing the commits of ${id}`,
+    stopping => storeAgentBundle(deps.run, repo.path, id, file, { ...options, allowed }, stopping), signal, setTimer);
+  await allowed();
+  signal?.throwIfAborted();
+  await keepIncomingRef(deps.run, repo.path, id, head);
+  return head;
 }
 
 type FileBodyStream = { read(limit: number): Promise<Uint8Array> };
@@ -257,12 +285,11 @@ type FileBodyStream = { read(limit: number): Promise<Uint8Array> };
  */
 export async function receiveMoveBundle(header: MoveBundleHeader, body: FileBodyStream, options: FileBodyOptions,
   stillPaired: () => Promise<boolean>, deps: MoveBundleDeps, received?: () => Promise<void>): Promise<CarriedCommits> {
-  const { repo, dir } = await prepareScratch(deps, header.repo, header.id, options.signal, options.setTimer);
-  return receiveBundleFile(dir, header.size, header.sha256, body, options, async file => {
+  const scratch = await prepareScratch(deps, header.repo, header.id, options.signal, options.setTimer);
+  return receiveBundleFile(scratch, header.size, header.sha256, body, options, async file => {
     await received?.();
-    const head = await withinPhaseDeadline(`Storing the commits of ${header.id}`, stopping => importAgentBundle(deps.run, repo.path, header.id, file, {
-      allowed: async () => { if (!await stillPaired()) throw new Error("Machine is no longer paired"); },
-    }, stopping), options.signal, options.setTimer);
+    const head = await storeAndKeep(deps, scratch.repo, header.id, file, { shared: header.shared },
+      async () => { if (!await stillPaired()) throw new Error("Machine is no longer paired"); }, options.signal, options.setTimer);
     return { head, ref: incomingCommitsRef(header.id) };
   });
 }
@@ -270,6 +297,8 @@ export async function receiveMoveBundle(header: MoveBundleHeader, body: FileBody
 export interface PullOptions {
   signal?: AbortSignal;
   setTimer?: Timer;
+  /** Called when this machine is ready to ask, and when the body is in: the CLI's wait starts again between phases. */
+  onPhase?: () => void;
   /** Run before anything is stored and right before the hidden ref is updated: a pairing or requester that is gone throws. */
   allowed?: () => Promise<void>;
 }
@@ -284,22 +313,21 @@ export interface PullOptions {
 export async function pullAgentBundle(repoName: string, id: string, shared: string, deps: MoveBundleDeps,
   fetch: (sink: (chunk: Uint8Array) => Promise<void>) => Promise<{ head: string; size: number }>, options: PullOptions = {}): Promise<CarriedCommits> {
   const { signal } = options;
-  const { repo, dir } = await prepareScratch(deps, repoName, id, signal, options.setTimer);
+  const { repo, dir, file, handle } = await prepareScratch(deps, repoName, id, signal, options.setTimer);
   try {
-    const file = join(dir, "bundle");
-    const handle = await open(file, "wx", 0o600);
+    options.onPhase?.();
     let announced: { head: string; size: number };
     try { announced = await fetch(chunk => writeWhole(handle, chunk)); }
     finally { await handle.close(); }
+    options.onPhase?.();
     if (announced.size === 0) {
       const here = await hasCommit(deps.run, repo.path, announced.head, signal)
         && (await deps.run(["git", "-C", repo.path, "merge-base", "--is-ancestor", announced.head, shared], signal)).exitCode === 0;
       if (!here) throw new Error(`The commits of ${id} are not all here (head ${announced.head.slice(0, 10)})`);
       return { head: announced.head, ref: null };
     }
-    const head = await withinPhaseDeadline(`Storing the commits of ${id}`, stopping => importAgentBundle(deps.run, repo.path, id, file, {
-      expectedHead: announced.head, shared, allowed: options.allowed,
-    }, stopping), signal, options.setTimer);
+    const head = await storeAndKeep(deps, repo, id, file, { expectedHead: announced.head, shared },
+      options.allowed ?? (async () => {}), signal, options.setTimer);
     return { head, ref: incomingCommitsRef(id) };
   } finally {
     // Not awaited: removing it must not hold the bundle slot.

@@ -1247,7 +1247,7 @@ export class PeerService {
       const bundle = await bundleAgentCommits(wanted, deps, transfer?.signal, this.deps.setTimer);
       try {
         if (bundle.file === null || bundle.sha256 === null) return { head: bundle.head, ref: null };
-        const header = { op: MOVE_BUNDLE_OP, repo: wanted.repo, id: wanted.id, size: bundle.size, sha256: bundle.sha256 } as const;
+        const header = { op: MOVE_BUNDLE_OP, repo: wanted.repo, id: wanted.id, shared: wanted.shared, size: bundle.size, sha256: bundle.sha256 } as const;
         return await this.transfers.track({ peerId, peerName: name, op: MOVE_BUNDLE_OP, direction: "to", files: 1, bytes: bundle.size }, async progress => {
           const carried = await requestMoveBundle(conn, header, bundle.dir, machine, this.deps.setTimer, reportingTo(progress, transfer));
           if (carried.ref === null || carried.head !== bundle.head) throw new Error(`${machine} did not keep the commits of ${wanted.id} it was sent`);
@@ -1272,10 +1272,16 @@ export class PeerService {
     try {
       const carried = await pullAgentBundle(wanted.repo, wanted.id, wanted.shared, deps, sink => requestMoveBundleFetch(conn, wanted, sink, machine, this.deps.setTimer, {
         signal: transfer?.signal,
-        onHeader: bytes => { active = this.transfers.begin({ peerId, peerName: name, op: MOVE_BUNDLE_FETCH_OP, direction: "from", files: 1, bytes }); },
+        onHeader: bytes => {
+          active = this.transfers.begin({ peerId, peerName: name, op: MOVE_BUNDLE_FETCH_OP, direction: "from", files: 1, bytes });
+          transfer?.onProgress?.(0);
+        },
         onProgress: bytes => { active?.progress(bytes); transfer?.onProgress?.(bytes); },
       }), {
         signal: transfer?.signal, setTimer: this.deps.setTimer,
+        // Each phase (preparing here, building there, storing here) has its own
+        // 45 s; the CLI's 60 s wait starts again between them.
+        onPhase: () => transfer?.onProgress?.(0),
         allowed: async () => {
           if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
           // After the pairing lookup, so a cancel the CLI recorded meanwhile still counts.

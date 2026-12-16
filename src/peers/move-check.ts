@@ -47,6 +47,9 @@ const MAX_ID_CHARS = 255;
 export const MOVE_CHECK_GIT_ENV = {
   GIT_NO_LAZY_FETCH: "1",
   GIT_OPTIONAL_LOCKS: "0",
+  // The objects themselves: a replacement (`git replace --graft`) would give
+  // ancestry that exists only on this machine.
+  GIT_NO_REPLACE_OBJECTS: "1",
   GIT_CONFIG_COUNT: "1",
   GIT_CONFIG_KEY_0: "core.fsmonitor",
   GIT_CONFIG_VALUE_0: "false",

@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtemp, realpath, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -29,6 +29,9 @@ async function repoWithCommits(dir: string, count: number, label = "commit") {
   }
   return { repo, commits };
 }
+
+// Each test runs dozens of git commands: on a loaded machine that takes longer than bun's 5 s default.
+setDefaultTimeout(30_000);
 
 describe("the commits a move carries", () => {
   test("the sample walks the merge base's first-parent line at distances 1, 2, 4, …", async () => {
@@ -190,7 +193,7 @@ describe("the commits a move carries", () => {
       await createAgentBundle(run, repo, "worker-2", commits[1]!, file);
       const target = await repoWithCommits(join(dir, "target"), 1);
       // The target has none of the source's history: the bundle's start is missing.
-      await expect(importAgentBundle(run, target.repo, "worker-2", file)).rejects.toThrow("The bundle starts from commits this repo does not have");
+      await expect(importAgentBundle(run, target.repo, "worker-2", file)).rejects.toThrow("This repo cannot take the bundle: it lacks the commits the bundle starts from, or the bundle is malformed");
       // The right history, but asked for as another agent's branch.
       const clone = join(dir, "clone");
       await run(["git", "clone", "-q", "--no-local", repo, clone]);

@@ -1412,6 +1412,7 @@ export async function requestMoveCheck<R extends MoveCheckRequest>(conn: PairCon
  */
 export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader, filesDir: string, machine: string, setTimer: Timer,
   transfer?: Pick<OutgoingTransfer, "signal" | "verifyClient" | "onProgress">): Promise<CarriedCommits> {
+  if (closingBundleStreams.has(conn)) return Promise.reject(new Error(`A cancelled carry of commits with ${machine} is still closing; try again`));
   return clientExchange(conn, encodeFrameHeader(header), payload => decodeReply(payload, {
     successFirst: true,
     success: reply => (reply.op === MOVE_BUNDLE_OP && reply.ok === true && parseCarriedCommits(reply, header.id)) || NOT_SUCCESS,
@@ -1422,10 +1423,22 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
     // The receiver's markers while the body arrives: at most one per received chunk.
     replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 1, idleTimeoutMs: IDLE_TIMEOUT_MS },
     unknownAfterFin: `outcome unknown — check ${machine}`,
-    // A cancel leaves the stream to settle; the connection's other streams keep going.
-    onAbortedStream: stopped => { void stopped.catch(() => {}); },
+    onAbortedStream: abandonBundleStream(conn),
   });
 }
+
+/**
+ * Bundle streams a cancel left to settle, one per connection: the peer can
+ * hold a read open, so a cancelled carry does not take the connection down
+ * (its other streams keep going), and the next carry on it waits until that
+ * stream is gone, as a usage snapshot's does.
+ */
+const closingBundleStreams = new WeakSet<PairConnection>();
+const abandonBundleStream = (conn: PairConnection) => (stopped: Promise<unknown>) => {
+  closingBundleStreams.add(conn);
+  const release = () => { closingBundleStreams.delete(conn); };
+  void stopped.then(release, release);
+};
 
 /**
  * Pull a bundle of agent `request.id`'s commits after `request.shared` from
@@ -1435,6 +1448,7 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
  */
 export function requestMoveBundleFetch(conn: PairConnection, request: MoveBundleRequest, sink: (chunk: Uint8Array) => Promise<void>,
   machine: string, setTimer: Timer, transfer?: Pick<OutgoingTransfer, "signal" | "onProgress"> & { onHeader?: (bytes: number) => void }): Promise<{ head: string; size: number }> {
+  if (closingBundleStreams.has(conn)) return Promise.reject(new Error(`A cancelled carry of commits with ${machine} is still closing; try again`));
   return clientExchange(conn, encodeJson({ op: MOVE_BUNDLE_FETCH_OP, ...request }), {
     read: async (stream, options) => {
       const prefix = await readHeaderBytes(stream, 4, options);
@@ -1459,7 +1473,7 @@ export function requestMoveBundleFetch(conn: PairConnection, request: MoveBundle
     },
   }, {
     setTimer, signal: transfer?.signal,
-    onAbortedStream: stopped => { void stopped.catch(() => {}); },
+    onAbortedStream: abandonBundleStream(conn),
   });
 }
 
@@ -2730,21 +2744,26 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           // While the body arrives, a space now and then (JSON whitespace in
           // the reply) starts the sender's wait again: on a slow link the last
           // stream window can take longer than that wait to arrive.
+          // One marker per KiB received at most (the sender's limit), at most
+          // every 10 s, and one write outstanding: a backed-up reply path
+          // does not queue more.
           const now = deps.now ?? Date.now;
           let nextMarkAt = -Infinity;
-          let marking = Promise.resolve();
-          const mark = () => {
+          let markedAt = 0;
+          let marking: Promise<void> | undefined;
+          const mark = (bytes: number) => {
             const at = now();
-            if (at < nextMarkAt) return;
+            if (marking || at < nextMarkAt || bytes - markedAt < 1024) return;
             nextMarkAt = at + MOVE_BUNDLE_PROGRESS_INTERVAL_MS;
-            marking = marking.then(() => writeWithProgress(stream, MOVE_BUNDLE_PROGRESS, deps.setTimer, signal)).catch(() => {});
+            markedAt = bytes;
+            marking = writeWithProgress(stream, MOVE_BUNDLE_PROGRESS, deps.setTimer, signal).catch(() => {}).finally(() => { marking = undefined; });
           };
           try {
             // The ref changes only while the pairing holds (receiveMoveBundle asks
             // right before). Once the body is in, a newline starts the sender's
             // wait again for the store.
             const carried = await deps.receiveMoveBundle(header, reader,
-              { ...options, signal, onProgress: bytes => { transfer?.progress(bytes); mark(); } },
+              { ...options, signal, onProgress: bytes => { transfer?.progress(bytes); mark(bytes); } },
               async () => await readPeerName() !== null,
               async () => { await marking; await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal); });
             transfer?.ok();
@@ -2752,6 +2771,8 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
             deps.log(`peer link: ${singleLine(acceptedPeerName)} carried the commits of ${header.id} into ${header.repo} (${carried.head.slice(0, 10)})`);
           } catch (err) {
             transfer?.failed(err);
+            // The refusal follows a marker write still under way, never inside it.
+            await marking;
             throw err;
           } finally { slot.busy = false; }
         } else if (op === AGENT_TYPE_PUBLISH_OP) {

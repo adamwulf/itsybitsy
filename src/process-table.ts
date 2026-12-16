@@ -318,11 +318,15 @@ export function readProcessExecutable(record: ProcessRecord): string | null {
   return record.executable ?? (process.platform === "darwin" ? readDarwinProcessArguments(record.pid)?.executable ?? null : null);
 }
 
-export async function readProcessParent(pid: number, spawn: SpawnFn = Bun.spawn): Promise<number | null> {
+export async function readProcessParent(
+  pid: number,
+  run: (cmd: string[]) => Promise<{ exitCode: number; stdout: string; halted?: boolean; cut?: boolean }> = cmd => runCmd(Bun.spawn, cmd),
+): Promise<number | null> {
   if (!validPid(pid)) return null;
   if (process.platform === "darwin") return readDarwinProcess(pid)?.ppid ?? null;
-  const result = await runCmd(spawn, [PS, "-o", "ppid=", "-p", String(pid)]);
-  return result.exitCode === 0 && /^\d+$/.test(result.stdout) ? Number(result.stdout) : null;
+  const result = await run([PS, "-o", "ppid=", "-p", String(pid)]);
+  const parent = result.stdout.trim();
+  return result.exitCode === 0 && !result.halted && !result.cut && /^\d+$/.test(parent) ? Number(parent) : null;
 }
 
 function processCommandArgs(pid: number, wide: boolean): string[] {

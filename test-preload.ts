@@ -1,3 +1,4 @@
+import { brokerProcessParentCtx } from "./src/read-broker";
 import { resumeProcessCommandCtx, sendProcessParentsCtx } from "./src/ib-commands";
 import { stateChildPidsCtx, stateProcessCommandCtx, stateProcessListCtx } from "./src/state-command";
 /**
@@ -146,6 +147,7 @@ orphanScanProcessCtx.setDefault(async () => []);
 lifecycleChildPidsCtx.setDefault(async () => []);
 sendProcessParentsCtx.setDefault(async () => null);
 resumeProcessCommandCtx.setDefault(async () => null);
+brokerProcessParentCtx.setDefault(async () => null);
 stateChildPidsCtx.setDefault(async () => []);
 stateProcessCommandCtx.setDefault(async () => null);
 stateProcessListCtx.setDefault(async () => []);

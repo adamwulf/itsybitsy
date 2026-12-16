@@ -59,6 +59,14 @@ function openProcessSysctl() {
   });
 }
 
+// Retain the handle for the module's lifetime. A process scan can make
+// hundreds of calls and reopening libSystem for each one dominates the scan.
+let processSysctl: ReturnType<typeof openProcessSysctl> | undefined;
+
+function processSymbols() {
+  return (processSysctl ??= openProcessSysctl()).symbols;
+}
+
 export function parseDarwinProcessTable(data: Buffer): Map<number, ProcessRecord> | null {
   if (!data.length || data.length > MAX_TABLE_BYTES || data.length % RECORD_BYTES !== 0) return null;
   const processes = new Map<number, ProcessRecord>();
@@ -71,34 +79,29 @@ export function parseDarwinProcessTable(data: Buffer): Map<number, ProcessRecord
 }
 
 function readDarwinProcessTable(): Map<number, ProcessRecord> | null {
-  const lib = openProcessSysctl();
-  try {
-    const { sysctl, __error } = lib.symbols;
-    const mib = new Int32Array([CTL_KERN, KERN_PROC, KERN_PROC_ALL]);
-    const size = new BigUint64Array(1);
-    if (sysctl(ptr(mib), mib.length, null, ptr(size), null, 0) !== 0) return null;
-    const estimate = Number(size[0]);
-    // The estimate includes slack. Try the capped read even when the estimate
-    // exceeds the cap, so only the actual table length determines whether it fits.
-    let capacity = Math.min(MAX_TABLE_BYTES, Math.max(RECORD_BYTES, estimate + Math.ceil(estimate / 4)));
-    // Forks between the size query and the read can exhaust the spare space.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const data = Buffer.alloc(capacity);
-      size[0] = BigInt(capacity);
-      if (sysctl(ptr(mib), mib.length, ptr(data), ptr(size), null, 0) === 0) {
-        if (size[0]! > capacity) return null;
-        const processes = parseDarwinProcessTable(data.subarray(0, Number(size[0])));
-        // Check known rows before trusting offsets for other PIDs.
-        if (processes?.get(1)?.ppid !== 0 || processes.get(process.pid)?.ppid !== process.ppid) return null;
-        return processes;
-      }
-      if (read.i32(__error()!) !== constants.errno.ENOMEM || capacity === MAX_TABLE_BYTES) return null;
-      capacity = Math.min(MAX_TABLE_BYTES, capacity * 2);
+  const { sysctl, __error } = processSymbols();
+  const mib = new Int32Array([CTL_KERN, KERN_PROC, KERN_PROC_ALL]);
+  const size = new BigUint64Array(1);
+  if (sysctl(ptr(mib), mib.length, null, ptr(size), null, 0) !== 0) return null;
+  const estimate = Number(size[0]);
+  // The estimate includes slack. Try the capped read even when the estimate
+  // exceeds the cap, so only the actual table length determines whether it fits.
+  let capacity = Math.min(MAX_TABLE_BYTES, Math.max(RECORD_BYTES, estimate + Math.ceil(estimate / 4)));
+  // Forks between the size query and the read can exhaust the spare space.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const data = Buffer.alloc(capacity);
+    size[0] = BigInt(capacity);
+    if (sysctl(ptr(mib), mib.length, ptr(data), ptr(size), null, 0) === 0) {
+      if (size[0]! > capacity) return null;
+      const processes = parseDarwinProcessTable(data.subarray(0, Number(size[0])));
+      // Check known rows before trusting offsets for other PIDs.
+      if (processes?.get(1)?.ppid !== 0 || processes.get(process.pid)?.ppid !== process.ppid) return null;
+      return processes;
     }
-    return null;
-  } finally {
-    lib.close();
+    if (read.i32(__error()!) !== constants.errno.ENOMEM || capacity === MAX_TABLE_BYTES) return null;
+    capacity = Math.min(MAX_TABLE_BYTES, capacity * 2);
   }
+  return null;
 }
 
 function parseDarwinRecord(data: Buffer): ProcessRecord | null {
@@ -121,18 +124,14 @@ export function parseDarwinProcessStart(data: Buffer, pid: number): number | nul
 
 function readDarwinProcess(pid: number): ProcessRecord | null {
   try {
-    const lib = openProcessSysctl();
-    try {
-      const mib = new Int32Array([CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]);
-      const data = Buffer.alloc(RECORD_BYTES);
-      const size = new BigUint64Array([BigInt(RECORD_BYTES)]);
-      if (lib.symbols.sysctl(ptr(mib), mib.length, ptr(data), ptr(size), null, 0) !== 0 ||
-          size[0] !== BigInt(RECORD_BYTES)) return null;
-      const record = parseDarwinRecord(data);
-      return record?.pid === pid ? record : null;
-    } finally {
-      lib.close();
-    }
+    const { sysctl } = processSymbols();
+    const mib = new Int32Array([CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]);
+    const data = Buffer.alloc(RECORD_BYTES);
+    const size = new BigUint64Array([BigInt(RECORD_BYTES)]);
+    if (sysctl(ptr(mib), mib.length, ptr(data), ptr(size), null, 0) !== 0 ||
+        size[0] !== BigInt(RECORD_BYTES)) return null;
+    const record = parseDarwinRecord(data);
+    return record?.pid === pid ? record : null;
   } catch {
     return null;
   }
@@ -195,18 +194,13 @@ export function parseDarwinProcessArguments(bytes: Buffer): ProcessArguments | n
 function readDarwinProcessArguments(pid: number): ProcessArguments | null {
   if (!validPid(pid)) return null;
   try {
-    const lib = openProcessSysctl();
-    try {
-      const { sysctl } = lib.symbols;
-      const mib = new Int32Array([CTL_KERN, KERN_PROCARGS2, pid]);
-      const size = new BigUint64Array(1);
-      if (sysctl(ptr(mib), mib.length, null, ptr(size), null, 0) !== 0 || size[0]! < 4n || size[0]! > 8_388_608n) return null;
-      const data = Buffer.alloc(Number(size[0]));
-      if (sysctl(ptr(mib), mib.length, ptr(data), ptr(size), null, 0) !== 0 || size[0]! > data.length) return null;
-      return parseDarwinProcessArguments(data.subarray(0, Number(size[0])));
-    } finally {
-      lib.close();
-    }
+    const { sysctl } = processSymbols();
+    const mib = new Int32Array([CTL_KERN, KERN_PROCARGS2, pid]);
+    const size = new BigUint64Array(1);
+    if (sysctl(ptr(mib), mib.length, null, ptr(size), null, 0) !== 0 || size[0]! < 4n || size[0]! > 8_388_608n) return null;
+    const data = Buffer.alloc(Number(size[0]));
+    if (sysctl(ptr(mib), mib.length, ptr(data), ptr(size), null, 0) !== 0 || size[0]! > data.length) return null;
+    return parseDarwinProcessArguments(data.subarray(0, Number(size[0])));
   } catch {
     return null;
   }
@@ -223,13 +217,8 @@ export function formatDarwinProcessCommand(argv: string[]): string {
   if (!/[^\x20-\x7e]/.test(command)) return command;
   const data = Buffer.from(command + "\0");
   const escaped = Buffer.alloc(data.length * 4 + 1);
-  const lib = openProcessSysctl();
-  try {
-    const length = lib.symbols.strvis(ptr(escaped), ptr(data), PS_VIS_FLAGS);
-    return escaped.toString("utf8", 0, length);
-  } finally {
-    lib.close();
-  }
+  const length = processSymbols().strvis(ptr(escaped), ptr(data), PS_VIS_FLAGS);
+  return escaped.toString("utf8", 0, length);
 }
 
 function readDarwinProcessCommand(pid: number): string | null {

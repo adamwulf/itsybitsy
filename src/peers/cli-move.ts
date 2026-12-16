@@ -4,7 +4,7 @@ import { cleanMachineName } from "../machine-name";
 import type { RepoEntry } from "../registry";
 import type { ResolvedSendTarget } from "../resolve-target";
 import {
-  checkMoveSource, checkMoveTarget, parseMoveCheckReply,
+  checkMoveSource, checkMoveTarget, MOVE_CHECK_NOT_RUNNING, parseMoveCheckReply,
   type MoveCheckDeps, type MoveCheckFindings, type MoveCheckReply, type MoveCheckRequest,
 } from "./move-check";
 import { remoteLifecycleDenial } from "./remote-start-caller";
@@ -27,6 +27,8 @@ export interface MoveCliDeps {
   denial(): Promise<string | null>;
   readMachineName(): Promise<string>;
   readPeers(): Promise<Peer[]>;
+  /** Whether an `ib watch` here holds the peer endpoint (`hasLivePeerWatcher`). */
+  hasWatcher(): Promise<boolean>;
   listRepos(): Promise<RepoEntry[]>;
   /** The address as `ib retire` resolves it, a remote agent included (`resolveAgentTarget`'s "lifecycle"). */
   resolve(address: string, repos: RepoEntry[]): Promise<ResolvedSendTarget & { error?: string }>;
@@ -67,7 +69,7 @@ async function remoteHalf<R extends MoveCheckRequest>(deps: MoveCliDeps, machine
   let raw: unknown;
   try { raw = JSON.parse(result.stdout); } catch { return "Malformed move-check result"; }
   const reply = typeof raw === "object" && raw !== null && !Array.isArray(raw)
-    ? parseMoveCheckReply<R["role"]>(raw as Record<string, unknown>, request.role) : null;
+    ? parseMoveCheckReply(raw as Record<string, unknown>, request) : null;
   return reply ?? "Malformed move-check result";
 }
 
@@ -94,7 +96,20 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
     const [local, peers, repos] = await Promise.all([deps.readMachineName(), deps.readPeers(), deps.listRepos()]);
     const to = destination(parsed.machine, local, peers);
     if (typeof to === "string") return fail(to);
+    // A paired machine named in the address is resolved from the agents it
+    // last reported, which a stopped ib watch or a lost link leaves without
+    // it. Say which of those it is, not that the machine is unknown.
+    const named = parsed.agent.includes("/") ? cleanMachineName(parsed.agent.split("/")[0]!) : local;
+    const pairedSource = named === local ? [] : peers.filter(peer => named && cleanPeerName(peer) === named);
+    if (named !== local) {
+      if (pairedSource.length > 1) return fail(`Ambiguous machine: ${parsed.agent.split("/")[0]}`);
+      if (!pairedSource.length) return fail(`Unknown machine: ${parsed.agent.split("/")[0]}`);
+      if (!await deps.hasWatcher()) return fail(MOVE_CHECK_NOT_RUNNING);
+    }
     const resolved = await deps.resolve(parsed.agent, repos);
+    if (named !== local && !resolved.agent && !resolved.remote && resolved.error?.startsWith("Unknown machine")) {
+      return fail(`${cleanPeerName(pairedSource[0]!)} is disconnected`);
+    }
     const agent: Agent | null = resolved.agent;
     let from: Machine;
     let remoteTarget: { repo: string; id: string } | undefined;
@@ -117,7 +132,8 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
     const checkDeps = await deps.checkDeps();
     if (agent) {
       // This machine has the agent; the paired machine would receive it.
-      const source = await checkMoveSource(agent, checkDeps);
+      const source = await checkMoveSource(agent, checkDeps, signal);
+      if (signal.aborted) return cancelled();
       const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
       if (source.agent) {
         const target = await remoteHalf(deps, to as Required<Machine>, { role: "target", agent: source.agent }, signal);
@@ -131,7 +147,8 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
     if (signal.aborted) return cancelled();
     if (typeof source === "string") return report(id, from.name, to.name, [{ machine: from.name, findings: halfFailure(source) }]);
     const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
-    if (source.agent) halves.push({ machine: to.name, findings: await checkMoveTarget(source.agent, checkDeps) });
+    if (source.agent) halves.push({ machine: to.name, findings: await checkMoveTarget(source.agent, checkDeps, signal) });
+    if (signal.aborted) return cancelled();
     return report(id, from.name, to.name, halves);
   } catch (err) {
     if (signal.aborted) return cancelled();
@@ -141,12 +158,13 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
 
 /** This machine's dependencies, loaded on use so `ib move` alone pays for them. */
 export async function localMoveCliDeps(): Promise<MoveCliDeps> {
-  const [{ readMachineName }, { readPeers }, { listRepos }, { resolveAgentTarget }, { localMoveCheckDeps }, { handoffMoveCheck }, { lifecycleCliCaller }] =
+  const [{ readMachineName }, { readPeers }, { listRepos }, { resolveAgentTarget }, { localMoveCheckDeps }, { handoffMoveCheck }, { lifecycleCliCaller },
+    { hasLivePeerWatcher }] =
     await Promise.all([import("../machine-name"), import("./store"), import("../registry"), import("../resolve-target"),
-      import("./move-check"), import("./peer-outbox"), import("./cli-lifecycle")]);
+      import("./move-check"), import("./peer-outbox"), import("./cli-lifecycle"), import("./endpoint-lock")]);
   return {
     denial: () => lifecycleCliCaller.denial(),
-    readMachineName, readPeers, listRepos,
+    readMachineName, readPeers, hasWatcher: hasLivePeerWatcher, listRepos,
     resolve: (address, repos) => resolveAgentTarget(address, repos, process.cwd(), "lifecycle"),
     checkDeps: localMoveCheckDeps,
     handoff: handoffMoveCheck,

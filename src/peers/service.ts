@@ -1691,7 +1691,7 @@ export class PeerService {
           agentTypePublishSlot: this.agentTypePublishSlot,
           lifecycle: this.deps.remoteLifecycle && ((request, readPeerName) =>
             acceptRemoteLifecycle(request, readPeerName, this.deps.remoteLifecycle!, this.deps.log)),
-          moveCheck: this.deps.moveCheck && (async request => acceptMoveCheck(request, await this.deps.moveCheck!())),
+          moveCheck: this.deps.moveCheck && (async (request, signal) => acceptMoveCheck(request, await this.deps.moveCheck!(), signal)),
           notifyMergePush: (peerId, result, signal) => this.notifyMergePush(peerId, result, signal),
           receiveMergePush: (peerId, result) => this.acceptMergePush(peerId, result),
           acknowledgeQuestion: this.deps.remoteQuestions && ((repo, id, readPeerName) =>

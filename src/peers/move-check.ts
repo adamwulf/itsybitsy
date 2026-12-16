@@ -22,11 +22,16 @@ import { singleLine } from "./single-line";
 export const MOVE_CHECK_OP = "move-check";
 /** The dialer's wait for a `move-check` reply. A check is a read: a timeout is a failure. */
 export const MOVE_CHECK_TIMEOUT_MS = 30_000;
+/** The receiver's own deadline for its half, under the dialer's, so its refusal can still cross. */
+export const MOVE_CHECK_HOST_DEADLINE_MS = 20_000;
 /** At most this many problems, and as many warnings, in one reply. */
 export const MAX_MOVE_CHECK_LINES = 32;
 /** Each problem or warning is one line of at most this many characters. */
 export const MAX_MOVE_CHECK_LINE_CHARS = 300;
+/** What the CLI says when no ib watch here can ask the paired machine. */
+export const MOVE_CHECK_NOT_RUNNING = "Moving agents needs ib watch running on this machine";
 const MAX_ID_CHARS = 128;
+const OBJECT_ID = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
 
 /** What the machine that has the agent tells the machine that would receive it. */
 export interface MoveAgentFacts {
@@ -47,7 +52,7 @@ export interface MoveCheckFindings {
 }
 
 export interface MoveSourceFindings extends MoveCheckFindings {
-  /** Null when the agent could not be read well enough to describe it. */
+  /** Null when the agent could not be read well enough to describe it; there is then at least one problem. */
   agent: MoveAgentFacts | null;
 }
 
@@ -58,17 +63,30 @@ export type MoveCheckRequest =
 export type MoveCheckReply<R extends MoveCheckRequest["role"] = MoveCheckRequest["role"]> =
   R extends "source" ? MoveSourceFindings : MoveCheckFindings;
 
+export type PathState = "missing" | "present" | "unreadable";
+
 export interface MoveCheckDeps {
   listRepos(): Promise<RepoEntry[]>;
-  /** The active agents of these repos (no archives). */
-  readAgents(repos: RepoReadInput[]): Promise<Agent[]>;
+  /** The active agents of these repos (no archives), and the repo paths with an agent directory that could not be read. */
+  readAgents(repos: RepoReadInput[]): Promise<{ agents: Agent[]; unreadableRepos: string[] }>;
   /** One registered repo's agent `id` (exact id or nickname), as `ib retire` would find it. */
-  resolveAgent(id: string, repo: RepoEntry): Promise<{ agent: Agent | null; error?: string }>;
-  listSpawnableTypes(): string[];
-  run(cmd: string[]): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  resolveAgent(id: string, repo: RepoEntry): Promise<{ agent: Agent | null }>;
+  /** Throws when the type, or a type it inherits from, is missing or invalid here. */
+  loadAgentType(name: string): Promise<void>;
+  /** A git or tmux command, stopped when `signal` aborts. */
+  run(cmd: string[], signal?: AbortSignal): Promise<{ stdout: string; stderr: string; exitCode: number }>;
+  /** The transcript a rehire resumes (`findClaudeTranscript`); throws when one is there but cannot be opened. */
   findTranscript(meta: AgentMeta, checkout: string): Promise<string | undefined>;
-  repoId(repoPath: string): Promise<string>;
-  exists(path: string): Promise<boolean>;
+  /** Why a retirement of the agent could not start (its own preconditions), or null. */
+  retirementProblem(agentDir: string, worktree: string): Promise<string | null>;
+  /** The repo's id, or null when none was assigned yet; never assigns one. Throws when it cannot be read. */
+  repoId(repoPath: string): Promise<string | null>;
+  /** The queue directory of a queue key (`queueDirForKey`); throws for a key it refuses. */
+  queueDir(key: string, id: string): string;
+  machineName(): Promise<string>;
+  pathState(path: string): Promise<PathState>;
+  /** Whether `name` is on this process's PATH. */
+  onPath(name: string): boolean;
 }
 
 const repoInput = (repo: RepoEntry): RepoReadInput => ({ path: repo.path, name: repoDisplayName(repo), registryName: repo.name });
@@ -78,12 +96,18 @@ function registeredRepos(repos: RepoEntry[], name: string): RepoEntry[] {
   return repos.filter(repo => repo.name.toLowerCase() === name.toLowerCase());
 }
 
-/** The merge base of `worktree`'s HEAD with main (master when the repo has no main), or null. */
-async function mergeBase(worktree: string, deps: Pick<MoveCheckDeps, "run">): Promise<string | null> {
+/**
+ * The merge base of `worktree`'s HEAD with the repo's main branch: `main`,
+ * or `master` only when there is no `main`. Null when neither exists or they
+ * share no history.
+ */
+async function mergeBase(worktree: string, deps: Pick<MoveCheckDeps, "run">, signal?: AbortSignal): Promise<string | null> {
   for (const branch of ["main", "master"]) {
-    const result = await deps.run(["git", "-C", worktree, "merge-base", "HEAD", branch]);
+    const ref = `refs/heads/${branch}`;
+    if ((await deps.run(["git", "-C", worktree, "rev-parse", "--verify", "--quiet", ref], signal)).exitCode !== 0) continue;
+    const result = await deps.run(["git", "-C", worktree, "merge-base", "HEAD", ref], signal);
     const base = result.stdout.trim();
-    if (result.exitCode === 0 && /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(base)) return base;
+    return result.exitCode === 0 && OBJECT_ID.test(base) ? base : null;
   }
   return null;
 }
@@ -92,7 +116,7 @@ async function mergeBase(worktree: string, deps: Pick<MoveCheckDeps, "run">): Pr
  * The half of a move check run by the machine that has `agent`: whether it
  * is an agent that can move, and the facts the receiving machine checks.
  */
-export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps): Promise<MoveSourceFindings> {
+export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?: AbortSignal): Promise<MoveSourceFindings> {
   const problems: string[] = [];
   const warnings: string[] = [];
   const { meta } = agent;
@@ -102,16 +126,30 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps): Promis
   const cli = metadataCli(meta.model);
   if (cli !== "claude") problems.push(`Only Claude agents can move; ${agent.id} runs ${cli ?? "an unknown CLI"}`);
   if (meta.worktree === false) problems.push("Agents without their own worktree cannot move");
-  const worktree = join(agent.storageDir ?? join(runtimeNames.agentsDir(agent.repoPath), agent.id), "repo");
-  if (cli === "claude" && meta.worktree !== false && !await deps.findTranscript(meta, worktree)) {
-    problems.push(`The Claude session of ${agent.id} was not found on this machine`);
+  const agentDir = agent.storageDir ?? join(runtimeNames.agentsDir(agent.repoPath), agent.id);
+  const worktree = join(agentDir, "repo");
+  if (meta.worktree !== false) {
+    const retirement = await deps.retirementProblem(agentDir, worktree);
+    if (retirement) problems.push(`${agent.id} cannot be retired: ${retirement}`);
+    signal?.throwIfAborted();
+    if (cli === "claude") {
+      try {
+        if (!await deps.findTranscript(meta, worktree)) problems.push(`The Claude session of ${agent.id} was not found on this machine`);
+      } catch {
+        problems.push(`The Claude session of ${agent.id} could not be read on this machine`);
+      }
+    }
   }
-  const agents = await deps.readAgents([{ path: agent.repoPath, name: agent.repoName, registryName: agent.repoRegistryName }]);
+  signal?.throwIfAborted();
+  const { agents, unreadableRepos } = await deps.readAgents([{ path: agent.repoPath, name: agent.repoName, registryName: agent.repoRegistryName }]);
+  if (unreadableRepos.some(path => sameRepoPath(path, agent.repoPath))) problems.push(`Could not read every agent of ${agent.repoRegistryName}`);
   const managed = agents.filter(other => other.id !== agent.id && other.meta.manager === agent.id).map(other => other.id).sort();
   if (managed.length) {
     problems.push(`${agent.id} manages ${managed.join(", ")}: merge, retire or reassign ${managed.length === 1 ? "it" : "them"} first`);
   }
-  const base = meta.worktree === false ? null : await mergeBase(worktree, deps);
+  signal?.throwIfAborted();
+  const base = meta.worktree === false ? null : await mergeBase(worktree, deps, signal);
+  signal?.throwIfAborted();
   if (base === null && meta.worktree !== false) problems.push("Could not find the agent's merge base with main");
   if (meta.manager) warnings.push(`${agent.id} would no longer be managed by ${meta.manager}`);
   return {
@@ -126,12 +164,17 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps): Promis
   };
 }
 
+/** tmux's answer for a session that does not exist, or for a server that is not running. */
+const NO_TMUX_SESSION = /can't find session|no server running|error connecting to/i;
+
 /**
  * The half of a move check run by the machine that would receive the agent
- * `facts` describes: the same registered repo, the agent type, no agent,
- * directory, branch or tmux session already using the id, and the merge base.
+ * `facts` describes: the same registered repo, the agent type, the id free
+ * (agent, directory, branch, tmux session, message queue, nickname), and the
+ * merge base. The tmux session and the queue are the ones the agent would get
+ * here: a move gives it this repo's session name and this machine's queue key.
  */
-export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps): Promise<MoveCheckFindings> {
+export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps, signal?: AbortSignal): Promise<MoveCheckFindings> {
   const problems: string[] = [];
   const warnings: string[] = [];
   const repos = await deps.listRepos();
@@ -141,43 +184,72 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
     return { problems, warnings };
   }
   const repo = matching[0]!;
-  if (facts.agentType !== null && !deps.listSpawnableTypes().includes(facts.agentType)) {
-    problems.push(`Agent type ${facts.agentType} is unknown or not spawnable`);
+  if (facts.agentType !== null) {
+    try { await deps.loadAgentType(facts.agentType); }
+    catch { problems.push(`Agent type ${facts.agentType} is missing here, or a type it inherits from is`); }
   }
-  const agents = await deps.readAgents(repos.map(repoInput));
+  signal?.throwIfAborted();
+  const { agents, unreadableRepos } = await deps.readAgents(repos.map(repoInput));
+  if (unreadableRepos.some(path => sameRepoPath(path, repo.path))) problems.push(`Could not read every agent of ${repo.name}`);
   if (agents.some(agent => agent.id === facts.id && sameRepoPath(agent.repoPath, repo.path))) {
     problems.push(`An agent ${facts.id} is already active in ${repo.name}`);
-  } else if (await deps.exists(join(runtimeNames.agentsDir(repo.path), facts.id))) {
-    problems.push(`The agent directory ${facts.id} already exists in ${repo.name}`);
+  } else {
+    const state = await deps.pathState(join(runtimeNames.agentsDir(repo.path), facts.id));
+    if (state === "present") problems.push(`The agent directory ${facts.id} already exists in ${repo.name}`);
+    if (state === "unreadable") problems.push(`Could not read the agents directory of ${repo.name}`);
   }
   const nicknamed = agents.find(agent => agent.meta.nickname === facts.id);
   if (nicknamed) problems.push(`Agent id ${facts.id} is the nickname of ${nicknamed.id}`);
-  const branch = await deps.run(["git", "-C", repo.path, "branch", "--list", `agent/${facts.id}`]);
+  signal?.throwIfAborted();
+  const branch = await deps.run(["git", "-C", repo.path, "branch", "--list", `agent/${facts.id}`], signal);
   if (branch.exitCode !== 0) problems.push(`Could not read the branches of ${repo.name}`);
   else if (branch.stdout.trim()) problems.push(`Branch agent/${facts.id} already exists in ${repo.name}`);
-  const session = runtimeNames.tmuxSessionName(await deps.repoId(repo.path), facts.id);
-  if ((await deps.run(["tmux", "has-session", "-t", tmuxSessionTarget(session)])).exitCode === 0) {
-    problems.push(`A tmux session for ${facts.id} is already running`);
+  signal?.throwIfAborted();
+  let repoId: string | null = null;
+  try { repoId = await deps.repoId(repo.path); }
+  catch { problems.push(`Could not read the repository id of ${repo.name}`); }
+  // No id yet: no agent ever ran in this repo here, so no session has its name.
+  if (repoId !== null) {
+    const probe = await deps.run(["tmux", "has-session", "-t", tmuxSessionTarget(runtimeNames.tmuxSessionName(repoId, facts.id))], signal);
+    if (probe.exitCode === 0) problems.push(`A tmux session for ${facts.id} is already running`);
+    else if (!NO_TMUX_SESSION.test(probe.stderr)) problems.push(`Could not ask tmux whether ${facts.id} has a session here`);
   }
+  signal?.throwIfAborted();
+  try {
+    const key = `${await deps.machineName()}/${repo.name}/${facts.id}`;
+    const state = await deps.pathState(deps.queueDir(key, facts.id));
+    if (state === "present") problems.push(`The message queue ${key} is already reserved here`);
+    if (state === "unreadable") problems.push(`Could not read the message queue ${key}`);
+  } catch {
+    problems.push(`Could not find the message queue ${facts.id} would get here`);
+  }
+  signal?.throwIfAborted();
   if (facts.base !== null) {
-    const found = await deps.run(["git", "-C", repo.path, "cat-file", "-e", `${facts.base}^{commit}`]);
+    const found = await deps.run(["git", "-C", repo.path, "cat-file", "-e", `${facts.base}^{commit}`], signal);
     if (found.exitCode !== 0) problems.push(`Commit ${facts.base.slice(0, 10)} (the agent's merge base) is not in ${repo.name}: pull ${repo.name} first`);
   }
+  signal?.throwIfAborted();
   if (facts.nickname !== null) {
     const holder = agents.find(agent => agent.id === facts.nickname || agent.meta.nickname === facts.nickname);
     if (holder) warnings.push(`Nickname ${facts.nickname} is used by ${holder.id}; the moved agent would have none`);
   }
+  // The agent's launch finds claude on its tmux shell's PATH, which can differ from this one.
+  if (!deps.onPath("claude")) warnings.push("claude was not found on this machine's PATH");
   return { problems, warnings };
 }
 
-/** The receiver's answer to a `move-check` request from a paired machine. */
-export async function acceptMoveCheck(request: MoveCheckRequest, deps: MoveCheckDeps): Promise<MoveCheckReply> {
-  if (request.role === "target") return checkMoveTarget(request.agent, deps);
+/**
+ * The receiver's answer to a `move-check` request from a paired machine. A
+ * source request names an agent by exact id in its one registered repo of
+ * that name. Its refusals name no path of this machine.
+ */
+export async function acceptMoveCheck(request: MoveCheckRequest, deps: MoveCheckDeps, signal?: AbortSignal): Promise<MoveCheckReply> {
+  if (request.role === "target") return checkMoveTarget(request.agent, deps, signal);
   const matching = registeredRepos(await deps.listRepos(), request.repo);
   if (matching.length !== 1) throw new Error("Repo is not uniquely registered on this machine");
-  const { agent, error } = await deps.resolveAgent(request.id, matching[0]!);
-  if (!agent || agent.id !== request.id) throw new Error(error ?? `Agent not found: ${request.id}`);
-  return checkMoveSource(agent, deps);
+  const { agent } = await deps.resolveAgent(request.id, matching[0]!);
+  if (!agent || agent.id !== request.id) throw new Error(`Agent not found: ${request.id}`);
+  return checkMoveSource(agent, deps, signal);
 }
 
 // ── Wire ─────────────────────────────────────────────────────────────────────
@@ -196,7 +268,7 @@ function parseFacts(raw: unknown): MoveAgentFacts | null {
   if (!isAgentId(id) || !isRepoName(repo)) return null;
   if (nickname !== null && !isLineText(nickname, MAX_ID_CHARS)) return null;
   if (agentType !== null && (!isLineText(agentType, MAX_ID_CHARS) || agentType.includes("/"))) return null;
-  if (base !== null && (typeof base !== "string" || !/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(base))) return null;
+  if (base !== null && (typeof base !== "string" || !OBJECT_ID.test(base))) return null;
   return { id, nickname, agentType, repo, base };
 }
 
@@ -235,40 +307,79 @@ export function encodeMoveCheckReply(reply: MoveCheckReply): Record<string, unkn
   return { problems: cap(reply.problems), warnings: cap(reply.warnings), ...("agent" in reply && { agent: reply.agent }) };
 }
 
-/** A `move-check` reply for a request of `role`, or null when it is malformed. */
-export function parseMoveCheckReply<R extends MoveCheckRequest["role"]>(raw: Record<string, unknown>, role: R): MoveCheckReply<R> | null {
+/**
+ * The answer to `request`, or null when it is not one: a target reply carries
+ * no agent; a source reply carries the facts of the agent it asked about (its
+ * id, and its repo ignoring case), or null facts with at least one problem.
+ */
+export function parseMoveCheckReply<R extends MoveCheckRequest>(raw: Record<string, unknown>, request: R): MoveCheckReply<R["role"]> | null {
   const problems = lines(raw.problems);
   const warnings = lines(raw.warnings);
   if (!problems || !warnings) return null;
-  if (role === "target") return raw.agent === undefined ? { problems, warnings } as MoveCheckReply<R> : null;
-  const agent = raw.agent === null ? null : parseFacts(raw.agent);
-  if (agent === null && raw.agent !== null) return null;
-  return { problems, warnings, agent } as MoveCheckReply<R>;
+  if (request.role === "target") return raw.agent === undefined ? { problems, warnings } as MoveCheckReply<R["role"]> : null;
+  if (raw.agent === null) return problems.length ? { problems, warnings, agent: null } as MoveCheckReply<R["role"]> : null;
+  const agent = parseFacts(raw.agent);
+  if (!agent || agent.id !== request.id || agent.repo.toLowerCase() !== request.repo.toLowerCase()) return null;
+  return { problems, warnings, agent } as MoveCheckReply<R["role"]>;
 }
 
 // ── This machine's dependencies ──────────────────────────────────────────────
 
+/** Retirement's own preconditions, as `prepareAgentRetirement` checks them, worded without paths. */
+async function localRetirementProblem(agentDir: string, worktree: string): Promise<string | null> {
+  const { hasUnfinishedRetirement, untrackedRetirementPaths } = await import("../agent-lifecycle");
+  if (await hasUnfinishedRetirement(agentDir)) return "an unfinished retirement left its recovery state; resolve it first";
+  try {
+    await untrackedRetirementPaths(worktree);
+    return null;
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    // These name a path relative to the worktree; anything else (git's own errors) may name this machine's paths.
+    return /^(untracked (symlink|path) escapes worktree|unsafe untracked path|untracked filenames must be valid UTF-8)/.test(message)
+      ? message : "its untracked files could not be listed";
+  }
+}
+
 export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
-  const [{ readAgentsOfRepos }, { listRepos }, { listSpawnableTypeNamesSync }, { findClaudeTranscript }, { getRepoId }, { resolveAgentTarget }] =
+  const [{ readAgentsOfRepos }, { listRepos }, { loadAgentType }, { findClaudeTranscript }, { storedRepoId }, { resolveAgentTarget },
+    { queueDirForKey }, { readMachineName }] =
     await Promise.all([import("../agents"), import("../registry"), import("../agent-types"), import("../agent-transcript"),
-      import("../repo-id"), import("../resolve-target")]);
+      import("../repo-id"), import("../resolve-target"), import("../outbox"), import("../machine-name")]);
   return {
     listRepos,
-    readAgents: async repos => (await readAgentsOfRepos(repos, false)).agents.filter(agent => !agent.archived && !agent.metadataError),
+    readAgents: async repos => {
+      const { agents, errors } = await readAgentsOfRepos(repos, false);
+      return {
+        agents: agents.filter(agent => !agent.archived && !agent.metadataError),
+        unreadableRepos: repos.filter(repo => errors.some(error =>
+          error.agentDir === runtimeNames.agentsDir(repo.path) || error.agentDir.startsWith(runtimeNames.agentsDir(repo.path) + "/"))).map(repo => repo.path),
+      };
+    },
     resolveAgent: (id, repo) => resolveAgentTarget(id, [repo], "/", "agent", true),
-    listSpawnableTypes: listSpawnableTypeNamesSync,
-    run: async cmd => {
+    loadAgentType: async name => { await loadAgentType(name); },
+    run: async (cmd, signal) => {
       try {
-        const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore" });
-        const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-        return { stdout, stderr, exitCode };
+        // A missing commit must not make a partial clone fetch it: the check asks what is here.
+        const env = cmd[0] === "git" ? { ...process.env, GIT_NO_LAZY_FETCH: "1" } : undefined;
+        const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore", env });
+        const stop = () => proc.kill("SIGKILL");
+        signal?.addEventListener("abort", stop, { once: true });
+        try {
+          const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+          return { stdout, stderr, exitCode };
+        } finally { signal?.removeEventListener("abort", stop); }
       } catch (err) {
         // A missing program (no tmux on this machine) is a failed command, not a failed check.
         return { stdout: "", stderr: err instanceof Error ? err.message : String(err), exitCode: 127 };
       }
     },
     findTranscript: findClaudeTranscript,
-    repoId: getRepoId,
-    exists: path => lstat(path).then(() => true, () => false),
+    retirementProblem: localRetirementProblem,
+    repoId: storedRepoId,
+    queueDir: queueDirForKey,
+    machineName: readMachineName,
+    pathState: path => lstat(path).then((): PathState => "present",
+      (err: NodeJS.ErrnoException): PathState => err.code === "ENOENT" || err.code === "ENOTDIR" ? "missing" : "unreadable"),
+    onPath: name => Bun.which(name) !== null,
   };
 }

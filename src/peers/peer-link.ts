@@ -6,7 +6,7 @@ import {
 import { parsePermissionRequest, type RemotePermissionOutcome, type RemotePermissionRequest } from "./remote-permissions";
 import { parseEscRequest, type RemoteEscRequest } from "./remote-esc";
 import {
-  encodeMoveCheckReply, MOVE_CHECK_OP, MOVE_CHECK_TIMEOUT_MS, parseMoveCheckReply, parseMoveCheckRequest,
+  encodeMoveCheckReply, MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_OP, MOVE_CHECK_TIMEOUT_MS, parseMoveCheckReply, parseMoveCheckRequest,
   type MoveCheckReply, type MoveCheckRequest,
 } from "./move-check";
 import {
@@ -1366,7 +1366,7 @@ export function requestMoveCheck<R extends MoveCheckRequest>(conn: PairConnectio
   const bytes = encodeJson({ ...request, op: MOVE_CHECK_OP });
   if (bytes.length > PEER_MAX_REQUEST_BYTES) return Promise.reject(new Error("Move check request exceeds the request limit"));
   return clientExchange(conn, bytes, payload => decodeReply(payload, {
-    success: reply => parseMoveCheckReply<R["role"]>(reply, request.role) ?? NOT_SUCCESS,
+    success: reply => (reply.op === MOVE_CHECK_OP && parseMoveCheckReply(reply, request)) || NOT_SUCCESS,
     refusal: reason => reason === `unknown op "${MOVE_CHECK_OP}"`
       ? `${machine} runs an ib without move checks; update ib there`
       : cleanRemoteText(reason),
@@ -1917,8 +1917,12 @@ export interface PeerResponderDeps {
   /** Epoch ms, for the disconnect line's uptime and slow-answer lines. Defaults to Date.now. */
   now?(): number;
   lifecycle?(request: LifecycleWireRequest, readPeerName: () => Promise<string | null>): Promise<AcceptedLifecycleOutcome>;
-  /** One half of a move check (`acceptMoveCheck`, move-check.ts): a read. Without it the request is refused. */
-  moveCheck?(request: MoveCheckRequest): Promise<MoveCheckReply>;
+  /**
+   * One half of a move check (`acceptMoveCheck`, move-check.ts): a read. It
+   * stops its work, its git and tmux included, once `signal` aborts. Without
+   * it the request is refused.
+   */
+  moveCheck?(request: MoveCheckRequest, signal: AbortSignal): Promise<MoveCheckReply>;
   notifyMergePush?(peerId: string, result: MergePushNotification, signal: AbortSignal): Promise<void>;
   receiveMergePush?(peerId: string, result: MergePushNotification): void;
   /** The request's `repo` and `id` as received: the handler validates them. */
@@ -2425,12 +2429,19 @@ const PEER_OPS: Readonly<Record<string, PeerOp>> = {
   },
   // `ib move --check` (SPEC §20.4 "Moving agents"): this machine's half of
   // the check. It reads agents, the registry and git and changes nothing; the
-  // pairing is checked again after it, before the reply.
+  // pairing is checked again after it, before the reply. It stops at its own
+  // deadline, under the dialer's, or when the connection closes.
   [MOVE_CHECK_OP]: {
-    answer: async (request, { deps }) => {
+    answer: async (request, { deps, signal }) => {
       if (!deps.moveCheck) throw new Error("Move checks are unavailable");
-      const reply = await deps.moveCheck(parseMoveCheckRequest(request));
-      return encodeJson({ op: MOVE_CHECK_OP, ...encodeMoveCheckReply(reply) });
+      const parsed = parseMoveCheckRequest(request);
+      const deadline = new AbortController();
+      const stop = deps.setTimer(MOVE_CHECK_HOST_DEADLINE_MS,
+        () => deadline.abort(new Error(`Move check took longer than ${MOVE_CHECK_HOST_DEADLINE_MS / 1000} s`)));
+      try {
+        const reply = await deps.moveCheck(parsed, AbortSignal.any([signal, deadline.signal]));
+        return encodeJson({ op: MOVE_CHECK_OP, ...encodeMoveCheckReply(reply) });
+      } finally { stop(); }
     },
     errorReason: cleanRemoteText,
     failureLine: (reason, { from }) => `peer link: move-check from ${from} failed: ${reason}`,

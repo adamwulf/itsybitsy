@@ -1,5 +1,5 @@
 import { parseHandoffLifecycleRequest, lifecycleTimeout, lifecyclePast, type HandoffLifecycleAction, type RemoteLifecycleRequest } from "./remote-lifecycle";
-import { MOVE_CHECK_TIMEOUT_MS, parseMoveCheckRequest, type MoveCheckRequest } from "./move-check";
+import { MOVE_CHECK_NOT_RUNNING, MOVE_CHECK_TIMEOUT_MS, parseMoveCheckRequest, type MoveCheckRequest } from "./move-check";
 import { requestLookup } from "../request-lookup";
 import { transferOwnerState, type TransferOwner, finishRecovery, inspectTransferDirectory, reclaimTransfer, safeTransferParent, sweepEntries, sweepTransferDirectory, transferDirectoryBatch, writeTransferOwner, stagingOwnerStart } from "./transfer-owner";
 import { cancellationPoll, cancellationMarkerExists, trackSendCleanup, warnSendCleanup } from "../send-cleanup";
@@ -120,7 +120,6 @@ export function handoffRemoteLifecycle(peer: string, machine: string, lifecycle:
 
 /** The claim window and the wire deadline, so ib watch's own timeout reaches the CLI first. */
 export const MOVE_CHECK_HANDOFF_TIMEOUT_MS = MOVE_CHECK_TIMEOUT_MS + 15_000;
-export const MOVE_CHECK_NOT_RUNNING = "Moving agents needs ib watch running on this machine";
 
 /**
  * Ask the endpoint-owning `ib watch` for paired machine `peer`'s half of a

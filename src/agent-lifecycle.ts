@@ -203,6 +203,64 @@ async function copySnapshotEntry(source: string, destination: string): Promise<v
  * stays under the agent directory until archiveAgent moves it into the final
  * timestamped archive.
  */
+/**
+ * Whether an unfinished retirement left its payload in `agentDir`. Its
+ * recovery state blocks every later retirement until it is resolved
+ * (`prepareAgentRetirement`); a move check reports it.
+ */
+export async function hasUnfinishedRetirement(agentDir: string): Promise<boolean> {
+  return lstat(join(agentDir, RETIREMENT_PAYLOAD_DIR)).then(() => true, () => false);
+}
+
+/**
+ * The untracked, non-ignored paths a retirement snapshots from the worktree,
+ * each checked as a retirement checks it: valid UTF-8 names, no path or
+ * symlink that leads out of the worktree. Throws what a retirement would
+ * throw, before it copies anything; a move check runs it read-only.
+ */
+export async function untrackedRetirementPaths(worktreePath: string): Promise<string[]> {
+  const untrackedResult = await runRawBytes([
+    "git", "-C", worktreePath, "ls-files", "--others", "--exclude-standard", "-z",
+  ]);
+  if (untrackedResult.exitCode !== 0) {
+    throw new Error(untrackedResult.stderr.trim() || "could not enumerate untracked files");
+  }
+  let untrackedOutput: string;
+  try {
+    untrackedOutput = new TextDecoder("utf-8", { fatal: true }).decode(
+      untrackedResult.stdout,
+    );
+  } catch {
+    throw new Error(
+      "untracked filenames must be valid UTF-8 to create a recoverable retirement",
+    );
+  }
+  const paths: string[] = [];
+  for (const relativePath of untrackedOutput.split("\0")) {
+    if (!relativePath) continue;
+    if (!isSafeRetirementRelativePath(relativePath)) {
+      throw new Error(`unsafe untracked path reported by git: ${JSON.stringify(relativePath)}`);
+    }
+    const source = resolve(worktreePath, relativePath);
+    if (source !== worktreePath && !source.startsWith(worktreePath + "/")) {
+      throw new Error(`untracked path escapes worktree: ${relativePath}`);
+    }
+    const sourceStat = await lstat(source);
+    if (sourceStat.isSymbolicLink()) {
+      const target = await readlink(source);
+      const resolvedTarget = resolve(dirname(source), target);
+      if (
+        (resolvedTarget !== worktreePath &&
+          !resolvedTarget.startsWith(worktreePath + "/"))
+      ) {
+        throw new Error(`untracked symlink escapes worktree: ${relativePath}`);
+      }
+    }
+    paths.push(relativePath);
+  }
+  return paths;
+}
+
 export async function prepareAgentRetirement(
   repoPath: string,
   agentId: string,
@@ -300,44 +358,9 @@ export async function prepareAgentRetirement(
       }
       await Bun.write(join(payloadDir, WORKTREE_PATCH_FILE), patchResult.stdout);
 
-      const untrackedResult = await runRawBytes([
-        "git", "-C", worktreePath, "ls-files", "--others", "--exclude-standard", "-z",
-      ]);
-      if (untrackedResult.exitCode !== 0) {
-        throw new Error(untrackedResult.stderr.trim() || "could not enumerate untracked files");
-      }
-      let untrackedOutput: string;
-      try {
-        untrackedOutput = new TextDecoder("utf-8", { fatal: true }).decode(
-          untrackedResult.stdout,
-        );
-      } catch {
-        throw new Error(
-          "untracked filenames must be valid UTF-8 to create a recoverable retirement",
-        );
-      }
-      for (const relativePath of untrackedOutput.split("\0")) {
-        if (!relativePath) continue;
-        if (!isSafeRetirementRelativePath(relativePath)) {
-          throw new Error(`unsafe untracked path reported by git: ${JSON.stringify(relativePath)}`);
-        }
-        const source = resolve(worktreePath, relativePath);
-        if (source !== worktreePath && !source.startsWith(worktreePath + "/")) {
-          throw new Error(`untracked path escapes worktree: ${relativePath}`);
-        }
-        const sourceStat = await lstat(source);
-        if (sourceStat.isSymbolicLink()) {
-          const target = await readlink(source);
-          const resolvedTarget = resolve(dirname(source), target);
-          if (
-            (resolvedTarget !== worktreePath &&
-              !resolvedTarget.startsWith(worktreePath + "/"))
-          ) {
-            throw new Error(`untracked symlink escapes worktree: ${relativePath}`);
-          }
-        }
+      for (const relativePath of await untrackedRetirementPaths(worktreePath)) {
         await copySnapshotEntry(
-          source,
+          resolve(worktreePath, relativePath),
           join(payloadDir, UNTRACKED_DIR, relativePath),
         );
         untrackedFiles.push(relativePath);

@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { randomUUID } from "crypto";
 import { createWriteStream, type BigIntStats } from "fs";
 import type { FileHandle } from "fs/promises";
-import { lstat, readdir, rename, rm } from "fs/promises";
+import { readdir, rename, rm } from "fs/promises";
 import { basename, dirname, isAbsolute, join, resolve } from "path";
 import { pipeline } from "stream/promises";
 import { fileURLToPath } from "url";
@@ -177,33 +177,43 @@ async function verifyAgyWorkspace(store: string, id: string, checkout: string): 
   }
 }
 
-/** Open through pinned directories so an archive request cannot follow a link
- * from the harness store to an unrelated file. Publish only a complete copy. */
-async function copyTranscript(source: string, archiveFolder: string,
-  verify: (file: FileHandle, size: number) => Promise<void>,
-): Promise<boolean> {
+/**
+ * Open a harness transcript through pinned directories, so an archive request
+ * cannot follow a link from the harness store to an unrelated file, and run
+ * `use` on it. False when it is not there; any other failure throws.
+ */
+async function withTranscriptSource(source: string, use: (file: FileHandle, size: number) => Promise<void>): Promise<boolean> {
   let sourceOpened = false;
   try {
     await withPinnedDirectory(dirname(source), false, sourceDir =>
       withPinnedRegularFile(join(sourceDir, basename(source)), async (file, info) => {
         sourceOpened = true;
-        await verify(file, Number(info.size));
-        await withPinnedDirectory(archiveFolder, false, async archiveDir => {
-          const name = source.endsWith(".zst") ? "transcript.jsonl.zst" : "transcript.jsonl";
-          const temp = join(archiveDir, `.transcript-${randomUUID()}`);
-          try {
-            await pipeline(file.createReadStream({ start: 0, autoClose: false }), createWriteStream(temp, { flags: "wx", mode: 0o600 }));
-            await rename(temp, join(archiveDir, name));
-          } finally {
-            await rm(temp, { force: true });
-          }
-        });
+        await use(file, Number(info.size));
       }));
     return true;
   } catch (error) {
     if (!sourceOpened && isMissing(error)) return false;
     throw error;
   }
+}
+
+/** Copy a transcript opened by {@link withTranscriptSource}. Publish only a complete copy. */
+function copyTranscript(source: string, archiveFolder: string,
+  verify: (file: FileHandle, size: number) => Promise<void>,
+): Promise<boolean> {
+  return withTranscriptSource(source, async (file, size) => {
+    await verify(file, size);
+    await withPinnedDirectory(archiveFolder, false, async archiveDir => {
+      const name = source.endsWith(".zst") ? "transcript.jsonl.zst" : "transcript.jsonl";
+      const temp = join(archiveDir, `.transcript-${randomUUID()}`);
+      try {
+        await pipeline(file.createReadStream({ start: 0, autoClose: false }), createWriteStream(temp, { flags: "wx", mode: 0o600 }));
+        await rename(temp, join(archiveDir, name));
+      } finally {
+        await rm(temp, { force: true });
+      }
+    });
+  });
 }
 
 /**
@@ -221,19 +231,20 @@ function claudeTranscriptPaths(id: string, reportedPath: string | undefined, che
 }
 
 /**
- * The Claude transcript a retire of this agent would archive: the first of
- * {@link claudeTranscriptPaths} that is a regular file, or undefined when the
- * agent is not a Claude agent, has no session id, or none is there. A move
+ * The transcript of the Claude session a rehire would resume (`session_id`),
+ * where the archive looks for it and opened as the archive opens it: the
+ * first of {@link claudeTranscriptPaths} that is there, or undefined when the
+ * agent is not a Claude agent, has no session id, or none is there. Any other
+ * failure to open one throws, as it would fail the archive's copy. A move
  * check (src/peers/move-check.ts) uses it to see that the session can travel.
+ * After `/clear` the hook-reported session can be a newer one than the one
+ * rehire resumes; the reported path then names another file and is not used.
  */
 export async function findClaudeTranscript(meta: AgentMeta, checkout: string): Promise<string | undefined> {
-  if (metadataCli(meta.model) !== "claude") return undefined;
-  const reported = meta.transcript;
-  const id = isSessionId(reported?.sessionId) ? reported.sessionId : meta.session_id;
-  if (!isSessionId(id)) return undefined;
-  for (const path of claudeTranscriptPaths(id, reported?.path, checkout)) {
-    const info = await lstat(path).catch(() => null);
-    if (info?.isFile()) return path;
+  if (metadataCli(meta.model) !== "claude" || !isSessionId(meta.session_id)) return undefined;
+  const reported = meta.transcript?.sessionId === meta.session_id ? meta.transcript.path : undefined;
+  for (const path of claudeTranscriptPaths(meta.session_id, reported, checkout)) {
+    if (await withTranscriptSource(path, async () => {})) return path;
   }
   return undefined;
 }

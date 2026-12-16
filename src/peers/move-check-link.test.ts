@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { irohAddonLoaderCtx } from "./iroh";
-import { MOVE_CHECK_TIMEOUT_MS, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
+import { waitFor } from "../test-utils";
+import { MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_TIMEOUT_MS, type MoveCheckReply, type MoveCheckRequest } from "./move-check";
 import { PEER_CLOSE, PeerErrorReply, PeerProtocolError, requestMoveCheck, serveTrustedConnection } from "./peer-link";
 import { createFakeClock, createMemoryLink } from "./test-pair-transport";
 
@@ -18,7 +19,7 @@ beforeEach(() => {
 afterEach(() => irohAddonLoaderCtx.reset());
 
 /** B answers move checks with `moveCheck`; `paired(n)` decides the n-th pairing check. */
-function serve(moveCheck?: (request: MoveCheckRequest) => Promise<MoveCheckReply>, paired: (check: number) => boolean = () => true) {
+function serve(moveCheck?: (request: MoveCheckRequest, signal: AbortSignal) => Promise<MoveCheckReply>, paired: (check: number) => boolean = () => true) {
   const link = createMemoryLink(ID_A, ID_B);
   const clock = createFakeClock();
   const logs: string[] = [];
@@ -70,6 +71,29 @@ describe("move-check over the trusted link", () => {
       side.link.a.close(PEER_CLOSE.done, "done");
       bare.link.a.close(PEER_CLOSE.done, "done");
       await Promise.all([side.done, bare.done]);
+    }
+  });
+
+  test("the receiver stops its half at its own deadline, before the dialer's, and says so", async () => {
+    let aborted: unknown;
+    let started = false;
+    const side = serve((_request, signal) => new Promise((_, reject) => {
+      started = true;
+      signal.addEventListener("abort", () => {
+        aborted = signal.reason;
+        reject(signal.reason);
+      }, { once: true });
+    }));
+    try {
+      const result = requestMoveCheck(side.link.a, { role: "target", agent: FACTS }, "laptop-b", side.clock.setTimer).catch((err: Error) => err);
+      // The receiver arms its deadline right before it starts its half.
+      await waitFor(() => started, { message: "the receiver's half started" });
+      side.clock.advance(MOVE_CHECK_HOST_DEADLINE_MS);
+      expect(await result).toEqual(new PeerErrorReply("Move check took longer than 20 s"));
+      expect(aborted).toEqual(new Error("Move check took longer than 20 s"));
+    } finally {
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
     }
   });
 
@@ -126,6 +150,11 @@ describe("requestMoveCheck against other answers", () => {
   test("a machine whose ib has no move checks is named as such", async () => {
     const { outcome } = await against({ op: "error", reason: 'unknown op "move-check"' });
     expect(outcome).toEqual(new PeerErrorReply("laptop-b runs an ib without move checks; update ib there"));
+  });
+
+  test("a reply that does not name the op is malformed", async () => {
+    const { outcome } = await against({ problems: [], warnings: [] });
+    expect(outcome).toEqual(new PeerProtocolError("Malformed move-check reply"));
   });
 
   test("a reply without the agent for a source check is malformed", async () => {

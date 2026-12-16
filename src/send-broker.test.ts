@@ -1,3 +1,4 @@
+import { fixtureProcessAncestry } from "./test-utils";
 import { writeFileSync } from "node:fs";
 import { fixtureProcessStart } from "./test-cli-driver";
 import * as fs from "fs/promises";
@@ -323,12 +324,12 @@ describe("send broker", () => {
       await linkWorktree();
       const { isAgentSendProcess } = await import("./peers/remote-start-caller");
       const started = "Sat Nov 21 12:01:00 2026", epoch = Date.parse(started) / 1000;
-      const table = async () => new Map([
-        [300, { pid: 300, ppid: 200, started: epoch, name: "bash" }],
-        [200, { pid: 200, ppid: 1, started: epoch, name: "codex" }],
-        [100, { pid: 100, ppid: 1, started: epoch, name: "codex" }],
-        [1, { pid: 1, ppid: 0, started: epoch, name: "launchd" }],
-      ]);
+      const table = fixtureProcessAncestry(async () => new Map([
+        [300, { pid: 300, ppid: 200, started: epoch, name: "bash", argv0: "bash" }],
+        [200, { pid: 200, ppid: 1, started: epoch, name: "codex", argv0: "codex" }],
+        [100, { pid: 100, ppid: 1, started: epoch, name: "codex", argv0: "codex" }],
+        [1, { pid: 1, ppid: 0, started: epoch, name: "launchd", argv0: "launchd" }],
+      ]));
       const client = { pid: 300, start: epoch };
       expect(await isAgentSendProcess(client, { claude_pid: "200", claude_pid_epoch: epoch }, table)).toBe(true);
       const { deps } = server({ send: {

@@ -1,3 +1,4 @@
+import { fixtureProcessAncestry } from "./test-utils";
 import { test, expect, describe, beforeEach, afterEach, setDefaultTimeout, spyOn } from "bun:test";
 import { dirname, join } from "path";
 import { chmod, mkdtemp, rm, readFile, readdir, mkdir, open, stat } from "fs/promises";
@@ -638,11 +639,11 @@ describe("ensureSystemCoordinator", () => {
       return { stdout: mockStream("ib-coordinator\t%22\t0\t%22\t" + (selected ? "200" : "250")), stderr: emptyStream(), exited: Promise.resolve(0) };
     });
     try {
-      const ancestors = async () => new Map([
-        [300, { pid: 300, ppid: 200, started: 1_795_262_460, name: "bash" }],
-        [200, { pid: 200, ppid: 1, started: 1_795_262_460, name: "bash" }],
-        [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", executable: "/sbin/launchd" }],
-      ]);
+      const ancestors = fixtureProcessAncestry(async () => new Map([
+        [300, { pid: 300, ppid: 200, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
+        [200, { pid: 200, ppid: 1, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
+        [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", argv0: "/sbin/launchd" }],
+      ]));
       expect(await isSystemPaneCaller(300, coordinatorSenderPanePid, ancestors)).toBe(false);
       expect(calls).toBe(1);
     } finally {
@@ -656,11 +657,11 @@ describe("ensureSystemCoordinator", () => {
     const { isSystemPaneCaller } = await import("./peers/remote-start-caller");
     const path = join(tmpDir, "peer", "coordinator-tmux.json");
     const record = { executable: "/launcher/bin/tmux", socket: "/launcher/socket", paneId: "%22" };
-    const from = (parent: number) => isSystemPaneCaller(300, coordinatorSenderPanePid, async () => new Map([
-      [300, { pid: 300, ppid: parent, started: 1_795_262_460, name: "bash" }],
-      [parent, { pid: parent, ppid: 1, started: 1_795_262_460, name: "bash" }],
-      [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", executable: "/sbin/launchd" }],
-    ]));
+    const from = (parent: number) => isSystemPaneCaller(300, coordinatorSenderPanePid, fixtureProcessAncestry(async () => new Map([
+      [300, { pid: 300, ppid: parent, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
+      [parent, { pid: parent, ppid: 1, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
+      [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", argv0: "/sbin/launchd" }],
+    ])));
     let calls = 0;
     let session = "ib-coordinator", dead = "0", registered = "%22";
     coordinatorSpawnCtx.set(cmd => {
@@ -717,12 +718,12 @@ describe("ensureSystemCoordinator", () => {
       expect(opts?.env).toEqual({ LC_ALL: "C" });
       return { stdout: mockStream(panes.join("\n")), stderr: emptyStream(), exited: Promise.resolve(0) };
     });
-    const ancestry = (claudeParent: number, name = "claude") => async () => new Map([
-      [300, { pid: 300, ppid: 250, started: 1_795_262_460, name: "bash" }],
+    const ancestry = (claudeParent: number, name = "claude") => fixtureProcessAncestry(async () => new Map([
+      [300, { pid: 300, ppid: 250, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
       [250, { pid: 250, ppid: claudeParent, started: 1_795_262_460, name }],
-      [claudeParent, { pid: claudeParent, ppid: 1, started: 1_795_262_460, name: "bash" }],
-      [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", executable: "/sbin/launchd" }],
-    ]);
+      [claudeParent, { pid: claudeParent, ppid: 1, started: 1_795_262_460, name: "bash", argv0: "/bin/bash" }],
+      [1, { pid: 1, ppid: 0, started: 1_795_262_460, name: "launchd", argv0: "/sbin/launchd" }],
+    ]));
     const launchPane = () => localCoordinatorLaunchPanePid(executable, socketDir);
     const localCaller = (claudeParent: number, name?: string) =>
       isLocalSystemPaneCaller(300, localRegisteredCoordinatorPanePid, launchPane, ancestry(claudeParent, name));

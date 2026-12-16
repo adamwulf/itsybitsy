@@ -1,9 +1,10 @@
 import { expect, spyOn, test } from "bun:test";
 import {
   parseDarwinProcessArguments, parseDarwinProcessTable, parseDarwinProcessStart,
-  readChildPids, readProcessArgv, readProcessCommand, readProcessCommands, readProcessCommandSync, readProcessParent,
+  readChildPids, readProcessArgv, readProcessArgv0, readProcessCommand, readProcessCommands, readProcessCommandSync, readProcessParent,
   readProcessParents, readProcessParentsAsync, readProcessStart, readProcessStarts, readProcessTable,
 } from "./process-table";
+import { waitFor } from "./test-utils";
 
 test.skipIf(process.platform !== "darwin")("reads the kernel parent table, including launchd", () => {
   const parents = readProcessParents();
@@ -85,15 +86,31 @@ test.skipIf(process.platform !== "darwin")("child lookups skip the caller and it
   expect(await readChildPids(grandparent!, ".")).not.toContain(parent);
 });
 
+test.skipIf(process.platform !== "darwin")("the argv0 reader returns the invocation alias of a live executable", async () => {
+  const child = Bun.spawn(["/bin/bash", "-c", "exec -a /fixture/bin/claude /bin/cat"], {
+    stdin: "pipe", stdout: "ignore", stderr: "ignore",
+  });
+  const record = { pid: child.pid, ppid: process.pid, started: null, name: "cat" };
+  try {
+    await waitFor(() => readProcessArgv(child.pid)?.[0] === "/fixture/bin/claude", {
+      message: "cat to exec with the fixture argv0",
+    });
+    expect(readProcessArgv0(record)).toBe("/fixture/bin/claude");
+  } finally {
+    child.stdin.end();
+    await child.exited;
+  }
+});
+
 test("portable process commands preserve each caller's PATH or absolute lookup", async () => {
   const descriptor = Object.getOwnPropertyDescriptor(process, "platform")!;
   Object.defineProperty(process, "platform", { ...descriptor, value: "linux" });
   const spawn = spyOn(Bun, "spawn").mockImplementation((() => ({
     stdout: new Response("").body, stderr: null, exited: Promise.resolve(0),
-  })) as typeof Bun.spawn);
+  })) as unknown as typeof Bun.spawn);
   const spawnSync = spyOn(Bun, "spawnSync").mockImplementation((() => ({
     stdout: Buffer.alloc(0), stderr: Buffer.alloc(0), exitCode: 0, success: true,
-  })) as typeof Bun.spawnSync);
+  })) as unknown as typeof Bun.spawnSync);
   try {
     const pid = process.pid;
     await readProcessStarts([pid]);

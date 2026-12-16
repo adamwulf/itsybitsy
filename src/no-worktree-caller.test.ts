@@ -1,3 +1,4 @@
+import { fixtureProcessAncestry } from "./test-utils";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fsPromises from "fs/promises";
 import { chmod, mkdtemp, mkdir, realpath, rm, symlink } from "fs/promises";
@@ -46,12 +47,12 @@ describe("trusted no-worktree caller attribution", () => {
   async function dashboardDenial(cwd: string) {
     return remoteStartDenialAtStartup({
       stdinTTY: true, stdoutTTY: true, env: {}, cwd, pid: 500,
-      readProcessTable: async () => new Map([
-        [500, { pid: 500, ppid: 400, started: 12_345, name: "ib" }],
-        [400, { pid: 400, ppid: 300, started: 12_345, name: "sh" }],
-        [300, { pid: 300, ppid: 1, started: 12_345, name: "Terminal" }],
-        [1, { pid: 1, ppid: 0, started: 12_345, name: "launchd" }],
-      ]),
+      processes: fixtureProcessAncestry(async () => new Map([
+        [500, { pid: 500, ppid: 400, started: 12_345, name: "ib", argv0: "ib" }],
+        [400, { pid: 400, ppid: 300, started: 12_345, name: "sh", argv0: "sh" }],
+        [300, { pid: 300, ppid: 1, started: 12_345, name: "Terminal", argv0: "Terminal" }],
+        [1, { pid: 1, ppid: 0, started: 12_345, name: "launchd", argv0: "launchd" }],
+      ])),
       resolveCaller: (path, ancestry, snapshot) => resolveDashboardCaller(path, ancestry, { ...deps(), ...snapshot }),
     });
   }

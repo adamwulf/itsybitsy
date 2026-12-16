@@ -1,7 +1,7 @@
 /**
  * Process inspection. Snapshots and individual records carry PID, parent PID,
  * start time in whole epoch seconds, and the kernel's short process name.
- * Argument and executable reads are separate so an unreadable command line
+ * Arguments are read separately so an unreadable command line
  * does not hide a process from its ancestry. A null observation means the
  * process disappeared or the requested information could not be read.
  * Darwin command strings join argv with spaces and use the system ps's vis
@@ -38,8 +38,8 @@ export interface ProcessRecord {
   ppid: number;
   started: number | null;
   name: string;
-  /** The executable from the portable snapshot, when it supplies one. */
-  executable?: string;
+  /** The portable snapshot's command name, when it supplies one. */
+  argv0?: string;
 }
 
 export interface ProcessCommand {
@@ -352,14 +352,15 @@ export async function readProcessTable(signal?: AbortSignal): Promise<Map<number
     processes.set(pid, {
       pid, ppid: Number(ids[2]), started: parseStart(ids[3]!),
       name: bytes.toString("utf8", kernel, command).trim(),
-      executable: bytes.toString("utf8", command).trim(),
+      argv0: bytes.toString("utf8", command).trim(),
     });
   }
   return processes;
 }
 
-export function readProcessExecutable(record: ProcessRecord): string | null {
-  return record.executable ?? (process.platform === "darwin" ? readDarwinProcessArguments(record.pid)?.executable ?? null : null);
+/** The invocation name used for the second name in caller ancestry. */
+export function readProcessArgv0(record: ProcessRecord): string | null {
+  return record.argv0 ?? readProcessArgv(record.pid)?.[0] ?? null;
 }
 
 export async function readProcessParent(

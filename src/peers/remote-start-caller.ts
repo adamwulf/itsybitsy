@@ -5,7 +5,7 @@ import { basename } from "node:path";
 import { CLAUDE_PID_START_MARGIN_SECONDS } from "../agents";
 import { coordinatorSenderPanePid, getLocalVerifiedSystemCodexLaunch, hasSystemCodexLaunchRecord, localCoordinatorLaunchPanePid, localRegisteredCoordinatorPanePid, type SystemCodexLaunch, type SystemCodexPane } from "../coordinator";
 import { resolveDashboardCaller } from "../no-worktree-caller";
-import { processHasEnvironmentEntry, readProcessExecutable, readProcessTable, type ProcessRecord } from "../process-table";
+import { processHasEnvironmentEntry, readProcessArgv0, readProcessTable, type ProcessRecord } from "../process-table";
 import { InjectionContext } from "../types";
 
 interface DashboardCaller {
@@ -16,11 +16,18 @@ interface DashboardCaller {
   env: NodeJS.ProcessEnv;
   cwd: string;
   pid: number;
-  readProcessTable?: ProcessTableReader;
+  processes?: ProcessAncestryReaders;
   resolveCaller: typeof resolveDashboardCaller;
 }
 
 type ProcessTableReader = (signal: AbortSignal) => ReturnType<typeof readProcessTable>;
+
+export interface ProcessAncestryReaders {
+  readTable: ProcessTableReader;
+  readArgv0: typeof readProcessArgv0;
+}
+
+const processAncestry: ProcessAncestryReaders = { readTable: readProcessTable, readArgv0: readProcessArgv0 };
 const TMUX_START_DENIAL = "Remote starts are disabled inside tmux";
 export const TMUX_SEND_DENIAL = "Remote sends from a human are disabled inside tmux; run ib send from a terminal outside tmux";
 
@@ -38,15 +45,15 @@ async function readProcesses(readTable: ProcessTableReader, signal: AbortSignal)
 }
 
 /** Require an unbroken chain from the caller through PID 1 in one snapshot. */
-async function readAncestors(pid: number, readTable: ProcessTableReader, signal: AbortSignal): Promise<Map<number, Ancestor> | null> {
-  const processes = await readProcesses(readTable, signal);
+async function readAncestors(pid: number, readers: ProcessAncestryReaders, signal: AbortSignal): Promise<Map<number, Ancestor> | null> {
+  const processes = await readProcesses(readers.readTable, signal);
   if (!processes) return null;
   const ancestry = new Map<number, Ancestor>();
   while (pid > 0 && !ancestry.has(pid)) {
     const record = processes.get(pid);
     if (!record) break;
     // A root-owned ancestor such as launchd may expose only its kernel name.
-    const names: Ancestor["names"] = [basename(record.name), basename(readProcessExecutable(record) ?? record.name)];
+    const names: Ancestor["names"] = [basename(record.name), basename(readers.readArgv0(record) ?? record.name)];
     if (names.some(name => !name)) break;
     ancestry.set(pid, { ...record, names });
     if (pid === 1) return ancestry;
@@ -66,16 +73,16 @@ async function hasControllingTerminal(): Promise<boolean> {
 async function classifyCaller(signal: AbortSignal, input: DashboardCaller | undefined, mode: "start" | "remote-send" | "local-send"): Promise<string | null> {
   const unverified = "Cannot verify the dashboard caller’s agent metadata for remote starts";
   try {
-    const { stdinTTY, stdoutTTY, stderrTTY, hasControllingTerminal: controllingTTY, env, cwd, resolveCaller, pid, readProcessTable: readTable = readProcessTable } = input ?? {
+    const { stdinTTY, stdoutTTY, stderrTTY, hasControllingTerminal: controllingTTY, env, cwd, resolveCaller, pid, processes: readers = processAncestry } = input ?? {
       stdinTTY: process.stdin.isTTY, stdoutTTY: process.stdout.isTTY, stderrTTY: process.stderr.isTTY,
       hasControllingTerminal, env: process.env,
-      cwd: process.cwd(), pid: process.pid, readProcessTable, resolveCaller: resolveDashboardCaller,
+      cwd: process.cwd(), pid: process.pid, resolveCaller: resolveDashboardCaller,
     };
     const humanSend = mode !== "start";
     const interactive = humanSend ? stdoutTTY === true || stderrTTY === true || await controllingTTY?.() : stdinTTY === true && stdoutTTY === true;
     if (!interactive) return "Remote starts require an interactive terminal";
     if (mode !== "local-send" && env.TMUX !== undefined) return mode === "start" ? TMUX_START_DENIAL : TMUX_SEND_DENIAL;
-    const ancestors = await readAncestors(pid, readTable, signal);
+    const ancestors = await readAncestors(pid, readers, signal);
     if (!ancestors) return "Cannot verify dashboard process ancestry for remote starts";
     for (const { names } of ancestors.values()) {
       const agent = names.find(name => ["claude", "codex", "agy"].includes(name.toLowerCase()));
@@ -139,13 +146,13 @@ export function humanSendTerminalDenial(input?: DashboardCaller, mode: "remote-s
 export async function isSystemPaneCaller(
   pid = process.pid,
   readPane = coordinatorSenderPanePid,
-  readTable: ProcessTableReader = readProcessTable,
+  readers: ProcessAncestryReaders = processAncestry,
 ): Promise<boolean> {
   if (readPane === coordinatorSenderPanePid && hasSystemCodexLaunchRecord()) {
     const launch = await getLocalVerifiedSystemCodexLaunch();
-    return launch !== null && await isSystemCodexLaunchCaller(launch, pid, readTable);
+    return launch !== null && await isSystemCodexLaunchCaller(launch, pid, readers);
   }
-  return await systemPaneAncestry(pid, async () => ({ pane: await readPane(), requireClaude: false }), readTable);
+  return await systemPaneAncestry(pid, async () => ({ pane: await readPane(), requireClaude: false }), readers);
 }
 
 /** Local attribution can identify the coordinator's launch pane before remote registration. */
@@ -153,18 +160,18 @@ export async function isLocalSystemPaneCaller(
   pid = process.pid,
   readRegisteredPane = localRegisteredCoordinatorPanePid,
   readLaunchPane = localCoordinatorLaunchPanePid,
-  readTable: ProcessTableReader = readProcessTable,
+  readers: ProcessAncestryReaders = processAncestry,
 ): Promise<boolean> {
   if (readRegisteredPane === localRegisteredCoordinatorPanePid && hasSystemCodexLaunchRecord()) {
     const launch = await getLocalVerifiedSystemCodexLaunch();
-    return launch !== null && await isSystemCodexLaunchCaller(launch, pid, readTable);
+    return launch !== null && await isSystemCodexLaunchCaller(launch, pid, readers);
   }
   return await systemPaneAncestry(pid, async () => {
     const pane = await readRegisteredPane().catch(() => null);
     return pane === null
       ? { pane: await readLaunchPane(), requireClaude: true }
       : { pane, requireClaude: false };
-  }, readTable);
+  }, readers);
 }
 
 export const SYSTEM_CODEX_LAUNCH_ENV = "IB_SYSTEM_CODEX_LAUNCH";
@@ -176,7 +183,7 @@ function hasSystemCodexNonce(pid: number, launchId: string): boolean {
   return processHasEnvironmentEntry(pid, `${SYSTEM_CODEX_LAUNCH_ENV}=${launchId}`);
 }
 
-export const systemCodexProcessTableCtx = new InjectionContext(readProcessTable);
+export const systemCodexProcessTableCtx = new InjectionContext<ProcessTableReader>(readProcessTable);
 export const systemCodexNonceCtx = new InjectionContext(hasSystemCodexNonce);
 
 /** The package launcher has one direct native child. A direct install execs
@@ -201,11 +208,11 @@ export async function readSystemCodexNativeProcess(launch: SystemCodexPane): Pro
 export async function isSystemCodexLaunchCaller(
   launch: SystemCodexLaunch,
   pid = process.pid,
-  readTable: ProcessTableReader = readProcessTable,
+  readers: ProcessAncestryReaders = processAncestry,
 ): Promise<boolean> {
   if (pid === launch.nativePid) return false;
   const signal = AbortSignal.timeout(2_000);
-  const ancestors = await readAncestors(pid, readTable, signal);
+  const ancestors = await readAncestors(pid, readers, signal);
   const native = ancestors?.get(launch.nativePid);
   const pane = ancestors?.get(launch.panePid);
   if (!ancestors || !native || !pane || signal.aborted || native.names[0] !== "codex" ||
@@ -221,13 +228,13 @@ export async function isSystemCodexLaunchCaller(
 async function systemPaneAncestry(
   pid: number,
   readPane: () => Promise<{ pane: number | null; requireClaude: boolean }>,
-  readTable: ProcessTableReader,
+  readers: ProcessAncestryReaders,
 ): Promise<boolean> {
   const signal = AbortSignal.timeout(2000);
   try {
     const { pane, requireClaude } = await readPane();
     if (pane === null || signal.aborted) return false;
-    const ancestors = await readAncestors(pid, readTable, signal);
+    const ancestors = await readAncestors(pid, readers, signal);
     if (signal.aborted || !ancestors) return false;
     let underClaude = false;
     for (const [ancestorPid, { names }] of ancestors) {
@@ -242,12 +249,12 @@ async function systemPaneAncestry(
  * This verifies the named process tree, not the writer of a broker record. */
 export async function isAgentSendProcess(
   origin: { pid: number; start: number | null }, meta: { claude_pid: string; claude_pid_epoch?: number },
-  readTable: ProcessTableReader = readProcessTable,
+  readers: ProcessAncestryReaders = processAncestry,
 ): Promise<boolean> {
   const agent = Number(meta.claude_pid);
   if (!Number.isSafeInteger(agent) || agent <= 1 || agent === origin.pid || !meta.claude_pid_epoch || origin.start === null) return false;
   const signal = AbortSignal.timeout(2000);
-  const ancestors = await readAncestors(origin.pid, readTable, signal);
+  const ancestors = await readAncestors(origin.pid, readers, signal);
   const cli = ancestors?.get(origin.pid), parent = ancestors?.get(agent);
   return !signal.aborted && !!cli && parent?.started != null && cli.started === origin.start &&
     Math.abs(parent.started - meta.claude_pid_epoch) <= CLAUDE_PID_START_MARGIN_SECONDS;

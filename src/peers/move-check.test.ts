@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
-import type { Agent, AgentMeta } from "../agents";
+import { isRecentlyCreatedDirCtx, type Agent, type AgentMeta } from "../agents";
 import { findClaudeTranscript } from "../agent-transcript";
 import { resetUserHome, setUserHome } from "../home";
 import type { RepoEntry } from "../registry";
@@ -56,6 +56,8 @@ function deps(options: {
       ran.push(key);
       const answer = options.commands?.[key];
       if (!answer && cmd[0] === "tmux") return { stdout: "", stderr: `can't find session: ${cmd.at(-1)}`, exitCode: 1 };
+      // Retirement's tracked diff reads fine unless a test says otherwise.
+      if (!answer && cmd.includes("--output=/dev/null")) return { stdout: "", stderr: "", exitCode: 0 };
       return { stdout: answer?.stdout ?? "", stderr: answer?.stderr ?? "", exitCode: answer?.exitCode ?? 1 };
     },
     findTranscript: async () => {
@@ -81,6 +83,7 @@ function deps(options: {
 const worktreeOf = (id: string) => `${REPO.path}/.itsybitsy/agents/${id}/repo`;
 const branches = (id: string) => `git -C ${worktreeOf(id)} for-each-ref --format=%(refname) refs/heads/main refs/heads/master`;
 const mergeBase = (id: string, branch = "main") => `git -C ${worktreeOf(id)} merge-base HEAD refs/heads/${branch}`;
+const trackedDiff = (id: string) => `git -C ${worktreeOf(id)} diff --binary --full-index --no-ext-diff --no-textconv --output=/dev/null HEAD --`;
 const movable = (id: string) => ({
   [branches(id)]: { stdout: "refs/heads/main\n", exitCode: 0 },
   [mergeBase(id)]: { stdout: `${BASE}\n`, exitCode: 0 },
@@ -103,7 +106,7 @@ describe("checkMoveSource", () => {
       [mergeBase("worker-1", "master")]: { stdout: BASE, exitCode: 0 },
     } });
     expect((await checkMoveSource(worker, d)).agent?.base).toBe(BASE);
-    expect(ran).toEqual([branches("worker-1"), mergeBase("worker-1", "master")]);
+    expect(ran).toEqual([trackedDiff("worker-1"), branches("worker-1"), mergeBase("worker-1", "master")]);
 
     // A main that shares no history with the agent is not replaced by master,
     // and branches git cannot list are not taken as no main.
@@ -140,6 +143,12 @@ describe("checkMoveSource", () => {
     ]);
     expect(found.warnings).toEqual(["worker-1 would no longer be managed by boss"]);
     expect(found.agent).toEqual({ id: "worker-1", nickname: null, agentType: "worker", repo: "app", base: null });
+  });
+
+  test("tracked changes retirement's diff cannot read are a problem", async () => {
+    const worker = agent("worker-1");
+    const { deps: d } = deps({ agents: [worker], commands: { ...movable("worker-1"), [trackedDiff("worker-1")]: { stderr: "fatal: cannot read", exitCode: 128 } } });
+    expect((await checkMoveSource(worker, d)).problems).toEqual(["worker-1 cannot be retired: its tracked changes could not be read"]);
   });
 
   test("a session file that is there but cannot be opened is a problem that names no path", async () => {
@@ -180,7 +189,7 @@ describe("checkMoveSource", () => {
 describe("checkMoveTarget", () => {
   const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE };
   const catFile = `git -C ${REPO.path} cat-file -e ${BASE}^{commit}`;
-  const branch = `git -C ${REPO.path} branch --list agent/worker-1`;
+  const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/agent`;
   const tmux = "tmux has-session -t =itsybitsy-rid-worker-1:";
   const ready = { [catFile]: { exitCode: 0 }, [branch]: { exitCode: 0 } };
 
@@ -206,12 +215,12 @@ describe("checkMoveTarget", () => {
       repos: [REPO, { path: "/repos/web", name: "web" } as RepoEntry],
       agents: [clash, nicknamed, builder],
       types: ["manager"],
-      commands: { [branch]: { stdout: "  agent/worker-1\n", exitCode: 0 }, [tmux]: { exitCode: 0 } },
+      commands: { [branch]: { stdout: "refs/heads/agent/other\nrefs/heads/agent/worker-1\n", exitCode: 0 }, [tmux]: { exitCode: 0 } },
       paths: { [`${QUEUE_ROOT}/laptop-a/app/worker-1`]: "present" },
     });
     expect(await checkMoveTarget(facts, d)).toEqual({
       problems: [
-        "Agent type worker is missing here, or a type it inherits from is",
+        "Agent type worker could not be loaded here, with its inherits chain",
         "An agent worker-1 is already active in app",
         "Agent id worker-1 is the nickname of helper",
         "Branch agent/worker-1 already exists in app",
@@ -221,6 +230,15 @@ describe("checkMoveTarget", () => {
       ],
       warnings: ["Nickname builder is used by builder-2; the moved agent would have none"],
     });
+  });
+
+  test("a branch named agent, or one below agent/<id>/, stops creating the agent's branch", async () => {
+    for (const [listing, blocking] of [["refs/heads/agent\n", "agent"], ["refs/heads/agent/worker-1/docs\n", "agent/worker-1/docs"]]) {
+      const { deps: d } = deps({ commands: { ...ready, [branch]: { stdout: listing, exitCode: 0 } } });
+      expect((await checkMoveTarget(facts, d)).problems).toEqual([`Branch ${blocking} in app stops creating agent/worker-1`]);
+    }
+    const sibling = deps({ commands: { ...ready, [branch]: { stdout: "refs/heads/agent/worker-10\n", exitCode: 0 } } });
+    expect((await checkMoveTarget(facts, sibling.deps)).problems).toEqual([]);
   });
 
   test("a leftover or unreadable agent directory, and unreadable agents or queue, are problems", async () => {
@@ -277,6 +295,9 @@ describe("acceptMoveCheck", () => {
     await expect(acceptMoveCheck({ role: "source", repo: "web", id: "worker-1" }, d)).rejects.toThrow("Repo is not uniquely registered on this machine");
     const unreadable = deps({ agents: [], incomplete: true });
     await expect(acceptMoveCheck({ role: "source", repo: "app", id: "worker-1" }, unreadable.deps)).rejects.toThrow(new Error("Could not read every agent of app"));
+    // The agent's own directory is there but its record could not be read.
+    const damaged = deps({ agents: [], paths: { [`${REPO.path}/.itsybitsy/agents/worker-1`]: "present" } });
+    await expect(acceptMoveCheck({ role: "source", repo: "app", id: "worker-1" }, damaged.deps)).rejects.toThrow(new Error("The metadata of worker-1 could not be read"));
   });
 
   test("a target request runs the receiving half", async () => {
@@ -325,6 +346,11 @@ describe("this machine's dependencies", () => {
       await symlink("../../app/settings.txt", join(worktree, "shared-settings.txt"));
       expect(await retirementProblem(agentDir, worktree)).toBe("untracked symlink escapes worktree: shared-settings.txt");
       await rm(join(worktree, "shared-settings.txt"));
+      // A link to an absolute path inside the worktree names this machine's path.
+      await Bun.write(join(worktree, "local.txt"), "x");
+      await symlink(join(worktree, "local.txt"), join(worktree, "local-link.txt"));
+      expect(await retirementProblem(agentDir, worktree)).toBe("untracked symlink has an absolute target: local-link.txt");
+      await rm(join(worktree, "local-link.txt"));
       await Bun.write(join(worktree, "build.bin"), "x");
       await chmod(join(worktree, "build.bin"), 0);
       expect(await retirementProblem(agentDir, worktree)).toBe("untracked file cannot be read: build.bin");
@@ -336,6 +362,22 @@ describe("this machine's dependencies", () => {
       await rm(join(agentDir, ".retirement"), { recursive: true });
       await expect(retirementProblem(agentDir, worktree, stopped.signal)).rejects.toThrow("Move check took longer than 20 s");
     } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("a damaged meta.json marks its repo unread, and a source lookup of it says so", async () => {
+    const { dir, repo } = await gitRepo();
+    // An agent directory this new reads as a spawn still writing its meta.json.
+    isRecentlyCreatedDirCtx.set(async () => false);
+    try {
+      const agentDir = join(repo, ".itsybitsy", "agents", "scout");
+      await mkdir(agentDir, { recursive: true });
+      await Bun.write(join(agentDir, "meta.json"), "{");
+      const real = await localMoveCheckDeps();
+      const entry = { path: repo, name: "app" } as RepoEntry;
+      const d: MoveCheckDeps = { ...real, listRepos: async () => [entry] };
+      expect((await d.readAgents([{ path: repo, name: "app", registryName: "app" }])).unreadableRepos).toEqual([repo]);
+      await expect(acceptMoveCheck({ role: "source", repo: "app", id: "scout" }, d)).rejects.toThrow(new Error("The metadata of scout could not be read"));
+    } finally { isRecentlyCreatedDirCtx.reset(); await rm(dir, { recursive: true, force: true }); }
   });
 
   test("the type loader loads a type that is not spawnable and refuses one whose parent is missing", async () => {
@@ -399,7 +441,7 @@ describe("wire", () => {
     expect(parseMoveCheckRequest({ role: "target", agent: facts })).toEqual({ role: "target", agent: facts });
     for (const [raw, error] of [
       [{ role: "source", repo: "app", id: "../x" }, "Invalid agent id"],
-      [{ role: "source", repo: "app", id: "x".repeat(129) }, "Invalid agent id"],
+      [{ role: "source", repo: "app", id: "x".repeat(256) }, "Invalid agent id"],
       [{ role: "source", repo: "a/b", id: "w" }, "Invalid repo registry name"],
       [{ role: "source", repo: "app", id: "w", agent: facts }, "A source check carries no agent"],
       [{ role: "target", repo: "app", agent: facts }, "A target check carries only the agent"],

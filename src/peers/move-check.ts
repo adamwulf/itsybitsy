@@ -1,5 +1,5 @@
-import { lstat, open } from "fs/promises";
-import { join } from "path";
+import { lstat, open, readlink } from "fs/promises";
+import { isAbsolute, join } from "path";
 import { metadataCli } from "../agent-cli";
 import type { Agent, AgentMeta, RepoReadInput } from "../agents";
 import { isCoordinatorType } from "../coordinator-type-names";
@@ -30,8 +30,22 @@ export const MAX_MOVE_CHECK_LINES = 32;
 export const MAX_MOVE_CHECK_LINE_CHARS = 300;
 /** What the CLI says when no ib watch here can ask the paired machine. */
 export const MOVE_CHECK_NOT_RUNNING = "Moving agents needs ib watch running on this machine";
-const MAX_ID_CHARS = 128;
+/** Ids, nicknames and type names are file and directory names here: at most 255 characters. */
+const MAX_ID_CHARS = 255;
 const OBJECT_ID = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
+
+/**
+ * The environment of the check's git: it asks what is here and changes
+ * nothing, so no lazy fetch in a partial clone, no fsmonitor daemon started,
+ * and no index refresh written.
+ */
+export const MOVE_CHECK_GIT_ENV = {
+  GIT_NO_LAZY_FETCH: "1",
+  GIT_OPTIONAL_LOCKS: "0",
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "core.fsmonitor",
+  GIT_CONFIG_VALUE_0: "false",
+} as const;
 
 /** What the machine that has the agent tells the machine that would receive it. */
 export interface MoveAgentFacts {
@@ -143,6 +157,11 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
     const retirement = await deps.retirementProblem(agentDir, worktree, signal);
     if (retirement) problems.push(`${agent.id} cannot be retired: ${retirement}`);
     signal?.throwIfAborted();
+    // Retirement snapshots tracked changes with this diff; one it cannot read stops it.
+    const tracked = await deps.run(["git", "-C", worktree, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+      "--output=/dev/null", "HEAD", "--"], signal);
+    if (tracked.exitCode !== 0) problems.push(`${agent.id} cannot be retired: its tracked changes could not be read`);
+    signal?.throwIfAborted();
     if (cli === "claude") {
       try {
         if (!await deps.findTranscript(meta, worktree)) problems.push(`The Claude session of ${agent.id} was not found on this machine`);
@@ -197,7 +216,7 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   const repo = matching[0]!;
   if (facts.agentType !== null) {
     try { await deps.loadAgentType(facts.agentType); }
-    catch { problems.push(`Agent type ${facts.agentType} is missing here, or a type it inherits from is`); }
+    catch { problems.push(`Agent type ${facts.agentType} could not be loaded here, with its inherits chain`); }
   }
   signal?.throwIfAborted();
   const { agents, unreadableRepos } = await deps.readAgents(repos.map(repoInput));
@@ -214,9 +233,18 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   const nicknamed = agents.find(agent => agent.meta.nickname === facts.id);
   if (nicknamed) problems.push(`Agent id ${facts.id} is the nickname of ${nicknamed.id}`);
   signal?.throwIfAborted();
-  const branch = await deps.run(["git", "-C", repo.path, "branch", "--list", `agent/${facts.id}`], signal);
-  if (branch.exitCode !== 0) problems.push(`Could not read the branches of ${repo.name}`);
-  else if (branch.stdout.trim()) problems.push(`Branch agent/${facts.id} already exists in ${repo.name}`);
+  // Rehire creates agent/<id>; that branch, a branch named agent, or one
+  // below agent/<id>/ stops it (git keeps a branch name and a folder of
+  // branches apart).
+  const branch = `refs/heads/agent/${facts.id}`;
+  const listed = await deps.run(["git", "-C", repo.path, "for-each-ref", "--format=%(refname)", "refs/heads/agent"], signal);
+  if (listed.exitCode !== 0) problems.push(`Could not read the branches of ${repo.name}`);
+  else {
+    const refs = listed.stdout.split("\n");
+    if (refs.includes(branch)) problems.push(`Branch agent/${facts.id} already exists in ${repo.name}`);
+    const blocking = refs.find(ref => ref === "refs/heads/agent" || ref.startsWith(`${branch}/`));
+    if (blocking) problems.push(`Branch ${blocking.slice("refs/heads/".length)} in ${repo.name} stops creating agent/${facts.id}`);
+  }
   signal?.throwIfAborted();
   let repoId: string | null = null;
   try { repoId = await deps.repoId(repo.path); }
@@ -260,9 +288,16 @@ export async function acceptMoveCheck(request: MoveCheckRequest, deps: MoveCheck
   if (request.role === "target") return checkMoveTarget(request.agent, deps, signal);
   const matching = registeredRepos(await deps.listRepos(), request.repo);
   if (matching.length !== 1) throw new Error("Repo is not uniquely registered on this machine");
-  const { agent, incompleteVisibility } = await deps.resolveAgent(request.id, matching[0]!);
-  if (!agent && incompleteVisibility) throw new Error(`Could not read every agent of ${matching[0]!.name}`);
-  if (!agent || agent.id !== request.id) throw new Error(`Agent not found: ${request.id}`);
+  const repo = matching[0]!;
+  const { agent, incompleteVisibility } = await deps.resolveAgent(request.id, repo);
+  if (!agent || agent.id !== request.id) {
+    // An agent the lookup cannot read is not an absent one.
+    if (await deps.pathState(join(runtimeNames.agentsDir(repo.path), request.id)) !== "missing") {
+      throw new Error(`The metadata of ${request.id} could not be read`);
+    }
+    if (!agent && incompleteVisibility) throw new Error(`Could not read every agent of ${repo.name}`);
+    throw new Error(`Agent not found: ${request.id}`);
+  }
   return checkMoveSource(agent, deps, signal);
 }
 
@@ -351,17 +386,22 @@ async function localRetirementProblem(agentDir: string, worktree: string, signal
   try {
     await visitRetirementUntracked(worktree, async (relativePath, source) => {
       const info = await lstat(source);
-      if (info.isSymbolicLink()) return;
+      // A link to an absolute path inside the worktree passes retirement's
+      // check, but names this machine's path: rehire elsewhere refuses it.
+      if (info.isSymbolicLink()) {
+        if (isAbsolute(await readlink(source))) throw new Error(`untracked symlink has an absolute target: ${relativePath}`);
+        return;
+      }
       if (!info.isFile()) throw new Error(`unsupported untracked file type: ${relativePath}`);
       try { await (await open(source, "r")).close(); }
       catch { throw new Error(`untracked file cannot be read: ${relativePath}`); }
-    }, { signal, env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } });
+    }, { signal, env: { ...process.env, ...MOVE_CHECK_GIT_ENV } });
     return null;
   } catch (err) {
     signal?.throwIfAborted();
     const message = err instanceof Error ? err.message : String(err);
     // These name a path relative to the worktree; anything else (git's own errors) may name this machine's paths.
-    return /^(untracked (symlink|path) escapes worktree|unsafe untracked path|untracked filenames must be valid UTF-8|unsupported untracked file type|untracked file cannot be read)/.test(message)
+    return /^(untracked (symlink|path) escapes worktree|untracked symlink has an absolute target|unsafe untracked path|untracked filenames must be valid UTF-8|unsupported untracked file type|untracked file cannot be read)/.test(message)
       ? message : "its untracked files could not be listed";
   }
 }
@@ -375,10 +415,14 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
     listRepos,
     readAgents: async repos => {
       const { agents, errors } = await readAgentsOfRepos(repos, false);
+      const active = agents.filter(agent => !agent.archived);
+      // A placeholder or repaired record (an unreadable meta.json, a spawn still
+      // writing it) has no manager or nickname to check: its repo is not fully read.
+      const unread = (path: string) => active.some(agent => agent.metadataError && sameRepoPath(agent.repoPath, path)) ||
+        errors.some(error => error.agentDir === runtimeNames.agentsDir(path) || error.agentDir.startsWith(runtimeNames.agentsDir(path) + "/"));
       return {
-        agents: agents.filter(agent => !agent.archived && !agent.metadataError),
-        unreadableRepos: repos.filter(repo => errors.some(error =>
-          error.agentDir === runtimeNames.agentsDir(repo.path) || error.agentDir.startsWith(runtimeNames.agentsDir(repo.path) + "/"))).map(repo => repo.path),
+        agents: active.filter(agent => !agent.metadataError),
+        unreadableRepos: repos.filter(repo => unread(repo.path)).map(repo => repo.path),
       };
     },
     resolveAgent: (id, repo) => resolveAgentTarget(id, [repo], "/", "agent", true),
@@ -387,8 +431,8 @@ export async function localMoveCheckDeps(): Promise<MoveCheckDeps> {
       // An abort before the spawn starts nothing; the checks then stop at their next step.
       signal?.throwIfAborted();
       try {
-        // A missing commit must not make a partial clone fetch it: the check asks what is here.
-        const env = cmd[0] === "git" ? { ...process.env, GIT_NO_LAZY_FETCH: "1" } : undefined;
+        // The check asks what is here: see MOVE_CHECK_GIT_ENV.
+        const env = cmd[0] === "git" ? { ...process.env, ...MOVE_CHECK_GIT_ENV } : undefined;
         const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", stdin: "ignore", env });
         const stop = () => proc.kill("SIGKILL");
         signal?.addEventListener("abort", stop, { once: true });

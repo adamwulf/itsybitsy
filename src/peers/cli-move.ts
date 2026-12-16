@@ -84,6 +84,21 @@ function report(id: string, from: string, to: string, halves: { machine: string;
 
 const halfFailure = (reason: string): MoveCheckFindings => ({ problems: [reason], warnings: [] });
 
+/**
+ * `work`, or a rejection once `signal` aborts. The checks stop their git and
+ * tmux on the signal themselves; this keeps a slow file read from holding
+ * Ctrl-C.
+ */
+function untilAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  work.catch(() => {});
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
 export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSignal = new AbortController().signal): Promise<IbCommandResult> {
   const parsed = parseMoveArgs(args);
   if ("error" in parsed) return fail(parsed.error);
@@ -91,70 +106,74 @@ export async function runMove(args: string[], deps: MoveCliDeps, signal: AbortSi
     return fail(`ib move only checks a move so far: add --check to see whether ${parsed.agent} can move to ${parsed.machine}`);
   }
   try {
-    const denial = await deps.denial();
-    if (denial !== null) return fail(remoteLifecycleDenial(denial, "move"));
-    const [local, peers, repos] = await Promise.all([deps.readMachineName(), deps.readPeers(), deps.listRepos()]);
-    const to = destination(parsed.machine, local, peers);
-    if (typeof to === "string") return fail(to);
-    // A paired machine named in the address is resolved from the agents it
-    // last reported, which a stopped ib watch or a lost link leaves without
-    // it. Say which of those it is, not that the machine is unknown.
-    // `@<repo>/<agent>` names a repo here, not a machine (as for `ib retire`).
-    const named = parsed.agent.includes("/") && !parsed.agent.startsWith("@") ? cleanMachineName(parsed.agent.split("/")[0]!) : local;
-    const pairedSource = named === local ? [] : peers.filter(peer => named && cleanPeerName(peer) === named);
-    if (named !== local) {
-      if (pairedSource.length > 1) return fail(`Ambiguous machine: ${parsed.agent.split("/")[0]}`);
-      if (!pairedSource.length) return fail(`Unknown machine: ${parsed.agent.split("/")[0]}`);
-      if (!await deps.hasWatcher()) return fail(MOVE_CHECK_NOT_RUNNING);
-    }
-    const resolved = await deps.resolve(parsed.agent, repos);
-    if (named !== local && !resolved.agent && !resolved.remote && resolved.error?.startsWith("Unknown machine")) {
-      return fail(`${cleanPeerName(pairedSource[0]!)} is disconnected`);
-    }
-    const agent: Agent | null = resolved.agent;
-    let from: Machine;
-    let remoteTarget: { repo: string; id: string } | undefined;
-    if (agent) {
-      from = { name: local };
-    } else if (resolved.remote?.target.kind === "agent" && resolved.remote.target.repo) {
-      const peer = peers.find(entry => entry.id === resolved.remote!.peer);
-      if (!peer) return fail(`Unknown machine: ${parsed.agent.split("/")[0]}`);
-      from = { name: cleanPeerName(peer), peer: peer.id };
-      remoteTarget = { repo: resolved.remote.target.repo, id: resolved.remote.target.agent };
-    } else {
-      const error = resolved.error ?? `Agent not found: ${parsed.agent}`;
-      return fail(error === "remote agents are read-only"
-        ? `${parsed.agent} is on another machine: name it as <machine>/${parsed.agent}` : error);
-    }
-    const id = agent?.id ?? remoteTarget!.id;
-    if (from.name === to.name) return fail(`${id} is already on ${to.name}`);
-    if (from.peer && to.peer) return fail(`One end of a move must be this machine (${local})`);
-
-    const checkDeps = await deps.checkDeps();
-    if (agent) {
-      // This machine has the agent; the paired machine would receive it.
-      const source = await checkMoveSource(agent, checkDeps, signal);
-      if (signal.aborted) return cancelled();
-      const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
-      if (source.agent) {
-        const target = await remoteHalf(deps, to as Required<Machine>, { role: "target", agent: source.agent }, signal);
-        halves.push({ machine: to.name, findings: typeof target === "string" ? halfFailure(target) : target });
-      }
-      if (signal.aborted) return cancelled();
-      return report(id, from.name, to.name, halves);
-    }
-    // The paired machine has the agent; this machine would receive it.
-    const source = await remoteHalf(deps, from as Required<Machine>, { role: "source", ...remoteTarget! }, signal);
-    if (signal.aborted) return cancelled();
-    if (typeof source === "string") return report(id, from.name, to.name, [{ machine: from.name, findings: halfFailure(source) }]);
-    const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
-    if (source.agent) halves.push({ machine: to.name, findings: await checkMoveTarget(source.agent, checkDeps, signal) });
-    if (signal.aborted) return cancelled();
-    return report(id, from.name, to.name, halves);
+    return await untilAborted(check(parsed, deps, signal), signal);
   } catch (err) {
     if (signal.aborted) return cancelled();
     return fail(err instanceof Error ? err.message : String(err));
   }
+}
+
+async function check(parsed: { agent: string; machine: string }, deps: MoveCliDeps, signal: AbortSignal): Promise<IbCommandResult> {
+  const denial = await deps.denial();
+  if (denial !== null) return fail(remoteLifecycleDenial(denial, "move"));
+  const [local, peers, repos] = await Promise.all([deps.readMachineName(), deps.readPeers(), deps.listRepos()]);
+  const to = destination(parsed.machine, local, peers);
+  if (typeof to === "string") return fail(to);
+  // A paired machine named in the address is resolved from the agents it
+  // last reported, which a stopped ib watch or a lost link leaves without
+  // it. Say which of those it is, not that the machine is unknown.
+  // `@<repo>/<agent>` names a repo here, not a machine (as for `ib retire`).
+  const named = parsed.agent.includes("/") && !parsed.agent.startsWith("@") ? cleanMachineName(parsed.agent.split("/")[0]!) : local;
+  const pairedSource = named === local ? [] : peers.filter(peer => named && cleanPeerName(peer) === named);
+  if (named !== local) {
+    if (pairedSource.length > 1) return fail(`Ambiguous machine: ${parsed.agent.split("/")[0]}`);
+    if (!pairedSource.length) return fail(`Unknown machine: ${parsed.agent.split("/")[0]}`);
+    if (!await deps.hasWatcher()) return fail(MOVE_CHECK_NOT_RUNNING);
+  }
+  const resolved = await deps.resolve(parsed.agent, repos);
+  if (named !== local && !resolved.agent && !resolved.remote && resolved.error?.startsWith("Unknown machine")) {
+    return fail(`${cleanPeerName(pairedSource[0]!)} is disconnected`);
+  }
+  const agent: Agent | null = resolved.agent;
+  let from: Machine;
+  let remoteTarget: { repo: string; id: string } | undefined;
+  if (agent) {
+    from = { name: local };
+  } else if (resolved.remote?.target.kind === "agent" && resolved.remote.target.repo) {
+    const peer = peers.find(entry => entry.id === resolved.remote!.peer);
+    if (!peer) return fail(`Unknown machine: ${parsed.agent.split("/")[0]}`);
+    from = { name: cleanPeerName(peer), peer: peer.id };
+    remoteTarget = { repo: resolved.remote.target.repo, id: resolved.remote.target.agent };
+  } else {
+    const error = resolved.error ?? `Agent not found: ${parsed.agent}`;
+    return fail(error === "remote agents are read-only"
+      ? `${parsed.agent} is on another machine: name it as <machine>/${parsed.agent}` : error);
+  }
+  const id = agent?.id ?? remoteTarget!.id;
+  if (from.name === to.name) return fail(`${id} is already on ${to.name}`);
+  if (from.peer && to.peer) return fail(`One end of a move must be this machine (${local})`);
+
+  const checkDeps = await deps.checkDeps();
+  if (agent) {
+    // This machine has the agent; the paired machine would receive it.
+    const source = await checkMoveSource(agent, checkDeps, signal);
+    if (signal.aborted) return cancelled();
+    const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
+    if (source.agent) {
+      const target = await remoteHalf(deps, to as Required<Machine>, { role: "target", agent: source.agent }, signal);
+      halves.push({ machine: to.name, findings: typeof target === "string" ? halfFailure(target) : target });
+    }
+    if (signal.aborted) return cancelled();
+    return report(id, from.name, to.name, halves);
+  }
+  // The paired machine has the agent; this machine would receive it.
+  const source = await remoteHalf(deps, from as Required<Machine>, { role: "source", ...remoteTarget! }, signal);
+  if (signal.aborted) return cancelled();
+  if (typeof source === "string") return report(id, from.name, to.name, [{ machine: from.name, findings: halfFailure(source) }]);
+  const halves = [{ machine: from.name, findings: source as MoveCheckFindings }];
+  if (source.agent) halves.push({ machine: to.name, findings: await checkMoveTarget(source.agent, checkDeps, signal) });
+  if (signal.aborted) return cancelled();
+  return report(id, from.name, to.name, halves);
 }
 
 /** This machine's dependencies, loaded on use so `ib move` alone pays for them. */

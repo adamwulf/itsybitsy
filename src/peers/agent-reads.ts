@@ -242,7 +242,7 @@ function streamText({ bytes, cut, afterStop }: CollectedStream, raw = false): st
 
 /**
  * The runner a host DIFF, STATUS or probe read gives its git commands, and
- * the probe its `ps` (SPEC §20.4 "Agent right-pane reads", "Agent probe").
+ * the probe's portable process reader (SPEC §20.4 "Agent right-pane reads", "Agent probe").
  * Each command runs in its
  * own process group, so stopping it stops what git started too: an external
  * diff, a textconv filter, an fsmonitor hook, a submodule's git. It keeps at

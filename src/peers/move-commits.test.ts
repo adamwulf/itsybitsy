@@ -2,7 +2,9 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, realpath, rm } from "fs/promises";
 import { tmpdir } from "os";
 import { join } from "path";
-import { newestSharedCommit, sampleBaseHistory, type RunCommand } from "./move-commits";
+import {
+  createAgentBundle, importAgentBundle, incomingCommitsRef, newestSharedCommit, sampleBaseHistory, type RunCommand,
+} from "./move-commits";
 
 const run: RunCommand = async cmd => {
   const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } });
@@ -62,6 +64,70 @@ describe("the commits a move carries", () => {
       // An unrelated repository shares nothing.
       const other = await repoWithCommits(join(dir, "other"), 1);
       expect(await newestSharedCommit(run, other.repo, base, history)).toBeNull();
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("a bundle carries the agent's branch and the main commits the other machine lacks, into a hidden ref", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-")));
+    try {
+      const { repo, commits } = await repoWithCommits(dir, 6);
+      const commit = (cwd: string, message: string) =>
+        git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", message);
+      // The receiving machine has main up to commit 4; the source then committed 5 to main, unpushed.
+      const behind = join(dir, "behind");
+      await run(["git", "clone", "-q", "--no-local", repo, behind]);
+      await git(behind, "reset", "-q", "--hard", commits[4]!);
+      await git(behind, "remote", "remove", "origin");
+      await git(behind, "reflog", "expire", "--expire=now", "--all");
+      await git(behind, "gc", "-q", "--prune=now");
+      // The agent branched from commit 5 and made two commits of its own.
+      await git(repo, "branch", "agent/worker-1", commits[5]!);
+      await git(repo, "checkout", "-q", "agent/worker-1");
+      await commit(repo, "agent 1");
+      await commit(repo, "agent 2");
+      const head = await git(repo, "rev-parse", "HEAD");
+      await git(repo, "checkout", "-q", "main");
+
+      const base = commits[5]!;
+      const shared = await newestSharedCommit(run, behind, base, await sampleBaseHistory(run, repo, base));
+      expect(shared).toBe(commits[4]!);
+      const file = join(dir, "worker-1.bundle");
+      expect(await createAgentBundle(run, repo, "worker-1", shared!, file)).toEqual({ head, empty: false });
+      expect(await importAgentBundle(run, behind, "worker-1", file)).toBe(head);
+      expect(await git(behind, "rev-parse", incomingCommitsRef("worker-1"))).toBe(head);
+      // The merge base came with it, and no branch was made.
+      expect((await run(["git", "-C", behind, "cat-file", "-e", `${base}^{commit}`])).exitCode).toBe(0);
+      expect(await git(behind, "branch", "--list", "agent/*")).toBe("");
+      // A second carry replaces the hidden ref.
+      await git(repo, "checkout", "-q", "agent/worker-1");
+      await commit(repo, "agent 3");
+      const next = await git(repo, "rev-parse", "HEAD");
+      await git(repo, "checkout", "-q", "main");
+      const again = join(dir, "again.bundle");
+      await createAgentBundle(run, repo, "worker-1", shared!, again);
+      expect(await importAgentBundle(run, behind, "worker-1", again)).toBe(next);
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("nothing to carry when the branch adds no commit; a bundle for another agent, or missing its start, is refused", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-")));
+    try {
+      const { repo, commits } = await repoWithCommits(dir, 3);
+      await git(repo, "branch", "agent/idle", commits[1]!);
+      expect(await createAgentBundle(run, repo, "idle", commits[2]!, join(dir, "idle.bundle"))).toEqual({ head: commits[1]!, empty: true });
+      await expect(createAgentBundle(run, repo, "nobody", commits[2]!, join(dir, "none.bundle"))).rejects.toThrow("Branch agent/nobody was not found");
+
+      await git(repo, "branch", "agent/worker-2", commits[2]!);
+      const file = join(dir, "worker-2.bundle");
+      await createAgentBundle(run, repo, "worker-2", commits[1]!, file);
+      const target = await repoWithCommits(join(dir, "target"), 1);
+      // The target has none of the source's history: the bundle's start is missing.
+      await expect(importAgentBundle(run, target.repo, "worker-2", file)).rejects.toThrow("The bundle starts from commits this repo does not have");
+      // The right history, but asked for as another agent's branch.
+      const clone = join(dir, "clone");
+      await run(["git", "clone", "-q", "--no-local", repo, clone]);
+      await expect(importAgentBundle(run, clone, "worker-3", file)).rejects.toThrow("The bundle does not hold exactly the branch of worker-3");
+      expect(await importAgentBundle(run, clone, "worker-2", file)).toBe(commits[2]!);
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 });

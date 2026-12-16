@@ -218,13 +218,13 @@ describe("checkMoveTarget", () => {
 
   test("a free id in the same registered repo with the merge base present is ready, the repo matched ignoring case", async () => {
     const { deps: d, ran } = deps({ commands: ready });
-    expect(await checkMoveTarget(facts, d)).toEqual({ problems: [], warnings: [] });
+    expect(await checkMoveTarget(facts, d)).toEqual({ problems: [], warnings: [], shared: BASE });
     expect(ran).toEqual([branch, tmux, catFile]);
   });
 
   test("an unregistered repo is the only problem: nothing else can be checked", async () => {
     const { deps: d, ran } = deps({ repos: [{ path: "/repos/web", name: "web" } as RepoEntry] });
-    expect(await checkMoveTarget(facts, d)).toEqual({ problems: ["Repo APP is not registered"], warnings: [] });
+    expect(await checkMoveTarget(facts, d)).toEqual({ problems: ["Repo APP is not registered"], warnings: [], shared: null });
     expect(ran).toEqual([]);
     const twice = deps({ repos: [REPO, { path: "/other/app", name: "app" } as RepoEntry] });
     expect((await checkMoveTarget(facts, twice.deps)).problems).toEqual(["Repo APP is registered more than once"]);
@@ -252,6 +252,7 @@ describe("checkMoveTarget", () => {
         `app here has none of the agent's recent history (its merge base ${BASE.slice(0, 10)} and the commits sampled behind it): pull app first`,
       ],
       warnings: ["Nickname builder is used by builder-2; the moved agent would have none"],
+      shared: null,
     });
   });
 
@@ -273,6 +274,7 @@ describe("checkMoveTarget", () => {
     expect(await checkMoveTarget({ ...facts, history: [older, oldest] }, carried.deps)).toEqual({
       problems: [],
       warnings: [`app here lacks the agent's merge base ${BASE.slice(0, 10)}: a move carries it, with the commits after ${oldest.slice(0, 10)}`],
+      shared: oldest,
     });
     // Newest first, and no further once one is found.
     expect(carried.ran.filter(command => command.includes("cat-file"))).toEqual([catFile, has(older), has(oldest)]);
@@ -303,7 +305,7 @@ describe("checkMoveTarget", () => {
 
   test("a repo with no id yet skips the tmux probe; an unreadable id or a failed probe is a problem", async () => {
     const fresh = deps({ commands: ready, repoId: null });
-    expect(await checkMoveTarget(facts, fresh.deps)).toEqual({ problems: [], warnings: [] });
+    expect(await checkMoveTarget(facts, fresh.deps)).toEqual({ problems: [], warnings: [], shared: BASE });
     expect(fresh.ran).not.toContain(tmux);
     const broken = deps({ commands: ready, repoId: new Error("Cannot read repository id /repos/app/.itsybitsy/repo-id") });
     expect((await checkMoveTarget(facts, broken.deps)).problems).toEqual(["Could not read the repository id of app"]);
@@ -336,7 +338,7 @@ describe("checkMoveTarget", () => {
   test("no claude on the PATH is a warning; a legacy agent with no type, and no merge base, skips those checks", async () => {
     const { deps: d, ran } = deps({ types: [], commands: { [branch]: { exitCode: 0 } }, claude: false });
     expect(await checkMoveTarget({ ...facts, agentType: null, base: null, nickname: null }, d))
-      .toEqual({ problems: [], warnings: ["claude was not found on this machine's PATH"] });
+      .toEqual({ problems: [], warnings: ["claude was not found on this machine's PATH"], shared: null });
     expect(ran).not.toContain(catFile);
   });
 });
@@ -359,7 +361,7 @@ describe("acceptMoveCheck", () => {
   test("a target request runs the receiving half", async () => {
     const { deps: d } = deps();
     const reply = await acceptMoveCheck({ role: "target", agent: { id: "w", nickname: null, agentType: null, repo: "web", base: null, history: [] } }, d);
-    expect(reply).toEqual({ problems: ["Repo web is not registered"], warnings: [] });
+    expect(reply).toEqual({ problems: ["Repo web is not registered"], warnings: [], shared: null });
   });
 });
 
@@ -552,7 +554,10 @@ describe("wire", () => {
     expect((encoded.problems as string[])[1]!.length).toBe(MAX_MOVE_CHECK_LINE_CHARS);
     expect(parseMoveCheckReply(encoded, source)).toEqual({ problems: encoded.problems as string[], warnings: [], agent: null });
     expect(parseMoveCheckReply({ problems: [], warnings: [], agent: facts }, source)).toEqual({ problems: [], warnings: [], agent: facts });
-    expect(parseMoveCheckReply({ problems: [], warnings: [] }, target)).toEqual({ problems: [], warnings: [] });
+    // An ib from before bundles names no shared commit: it reads as none.
+    expect(parseMoveCheckReply({ problems: [], warnings: [] }, target)).toEqual({ problems: [], warnings: [], shared: null });
+    expect(parseMoveCheckReply({ problems: [], warnings: [], shared: BASE }, target)).toEqual({ problems: [], warnings: [], shared: BASE });
+    expect(parseMoveCheckReply({ problems: [], warnings: [], shared: "HEAD" }, target)).toBeNull();
     expect(parseMoveCheckReply({ problems: [], warnings: [], agent: facts }, target)).toBeNull();
     expect(parseMoveCheckReply({ problems: [], warnings: [] }, source)).toBeNull();
     expect(parseMoveCheckReply({ problems: [], warnings: [], agent: { ...facts, id: "a/b" } }, source)).toBeNull();

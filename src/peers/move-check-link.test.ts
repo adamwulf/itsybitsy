@@ -43,13 +43,13 @@ describe("move-check over the trusted link", () => {
       seen.push(request);
       return request.role === "source"
         ? { problems: ["one\nproblem"], warnings: [], agent: FACTS }
-        : { problems: [], warnings: ["Nickname builder is used by other"] };
+        : { problems: [], warnings: ["Nickname builder is used by other"], shared: BASE };
     });
     try {
       expect(await requestMoveCheck(side.link.a, { role: "source", repo: "app", id: "worker-1" }, "laptop-b", side.clock.setTimer))
         .toEqual({ problems: ["one problem"], warnings: [], agent: FACTS });
       expect(await requestMoveCheck(side.link.a, { role: "target", agent: FACTS }, "laptop-b", side.clock.setTimer))
-        .toEqual({ problems: [], warnings: ["Nickname builder is used by other"] });
+        .toEqual({ problems: [], warnings: ["Nickname builder is used by other"], shared: BASE });
       expect(seen).toEqual([{ role: "source", repo: "app", id: "worker-1" }, { role: "target", agent: FACTS }]);
     } finally {
       side.link.a.close(PEER_CLOSE.done, "done");
@@ -111,7 +111,7 @@ describe("move-check over the trusted link", () => {
       side.clock.advance(1_000);
       await Bun.sleep(0);
       expect(side.link.a.closeInfo()).toBeNull();
-      release.resolve({ problems: [], warnings: [] });
+      release.resolve({ problems: [], warnings: [], shared: null });
     } finally {
       side.link.a.close(PEER_CLOSE.done, "done");
       await side.done;
@@ -141,7 +141,7 @@ describe("move-check over the trusted link", () => {
   });
 
   test("an unpaired caller is refused before the check runs", async () => {
-    const moveCheck = mock(async () => ({ problems: [], warnings: [] }));
+    const moveCheck = mock(async () => ({ problems: [], warnings: [], shared: null }));
     const side = serve(moveCheck, () => false);
     await expect(requestMoveCheck(side.link.a, { role: "target", agent: FACTS }, "laptop-b", side.clock.setTimer)).rejects.toThrow();
     expect(side.link.a.closeInfo()).toEqual({ byPeer: true, code: PEER_CLOSE.notPeer, reason: "not a peer" });
@@ -151,7 +151,7 @@ describe("move-check over the trusted link", () => {
 
   test("a pairing removed during the check closes the connection and sends no reply", async () => {
     let checks = 0;
-    const side = serve(async () => { checks = side.checks(); return { problems: [], warnings: [] }; }, check => checks === 0 || check <= checks);
+    const side = serve(async () => { checks = side.checks(); return { problems: [], warnings: [], shared: null }; }, check => checks === 0 || check <= checks);
     await expect(requestMoveCheck(side.link.a, { role: "target", agent: FACTS }, "laptop-b", side.clock.setTimer)).rejects.toThrow();
     expect(side.link.a.closeInfo()).toEqual({ byPeer: true, code: PEER_CLOSE.notPeer, reason: "not a peer" });
     await side.done;

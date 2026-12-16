@@ -83,8 +83,17 @@ export type MoveCheckRequest =
   | { role: "source"; repo: string; id: string }
   | { role: "target"; agent: MoveAgentFacts };
 
+/**
+ * The receiving half's findings, and `shared`: the newest of the merge base
+ * and its sampled history that the repo has, from which a bundle of the
+ * agent's commits starts; null when there is none (or no merge base).
+ */
+export interface MoveTargetFindings extends MoveCheckFindings {
+  shared: string | null;
+}
+
 export type MoveCheckReply<R extends MoveCheckRequest["role"] = MoveCheckRequest["role"]> =
-  R extends "source" ? MoveSourceFindings : MoveCheckFindings;
+  R extends "source" ? MoveSourceFindings : MoveTargetFindings;
 
 export type PathState = "missing" | "present" | "unreadable";
 
@@ -239,14 +248,14 @@ const NO_TMUX_SESSION = /^(?:can't find session:.*|no sessions|no server running
  * merge base. The tmux session and the queue are the ones the agent would get
  * here: a move gives it this repo's session name and this machine's queue key.
  */
-export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps, signal?: AbortSignal): Promise<MoveCheckFindings> {
+export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps, signal?: AbortSignal): Promise<MoveTargetFindings> {
   const problems: string[] = [];
   const warnings: string[] = [];
   const repos = await deps.listRepos();
   const matching = registeredRepos(repos, facts.repo);
   if (matching.length !== 1) {
     problems.push(matching.length ? `Repo ${facts.repo} is registered more than once` : `Repo ${facts.repo} is not registered`);
-    return { problems, warnings };
+    return { problems, warnings, shared: null };
   }
   const repo = matching[0]!;
   // The type gives the agent its sandbox policy here (a move derives it again),
@@ -311,8 +320,9 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   signal?.throwIfAborted();
   // A move carries the commits this repo lacks (a git bundle over the link),
   // starting from the newest of the merge base and its sampled history here.
+  let shared: string | null = null;
   if (facts.base !== null) {
-    const shared = await newestSharedCommit(deps.run, repo.path, facts.base, facts.history, signal);
+    shared = await newestSharedCommit(deps.run, repo.path, facts.base, facts.history, signal);
     if (shared === null) {
       problems.push(`${repo.name} here has none of the agent's recent history (its merge base ${facts.base.slice(0, 10)} and the commits sampled behind it): pull ${repo.name} first`);
     } else if (shared !== facts.base) {
@@ -326,7 +336,7 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   }
   // The agent's launch finds claude on its tmux shell's PATH, which can differ from this one.
   if (!deps.onPath("claude")) warnings.push("claude was not found on this machine's PATH");
-  return { problems, warnings };
+  return { problems, warnings, shared };
 }
 
 /**
@@ -405,7 +415,11 @@ function lines(value: unknown): string[] | null {
 /** The reply's fields, cleaned and capped: what the receiver writes and what the dialer accepts. */
 export function encodeMoveCheckReply(reply: MoveCheckReply): Record<string, unknown> {
   const cap = (list: string[]) => list.map(moveCheckLine).filter(Boolean).slice(0, MAX_MOVE_CHECK_LINES);
-  return { problems: cap(reply.problems), warnings: cap(reply.warnings), ...("agent" in reply && { agent: reply.agent }) };
+  return {
+    problems: cap(reply.problems), warnings: cap(reply.warnings),
+    ...("agent" in reply && { agent: reply.agent }),
+    ...("shared" in reply && { shared: reply.shared }),
+  };
 }
 
 /**
@@ -417,7 +431,12 @@ export function parseMoveCheckReply<R extends MoveCheckRequest>(raw: Record<stri
   const problems = lines(raw.problems);
   const warnings = lines(raw.warnings);
   if (!problems || !warnings) return null;
-  if (request.role === "target") return raw.agent === undefined ? { problems, warnings } as MoveCheckReply<R["role"]> : null;
+  if (request.role === "target") {
+    // An ib from before bundles sends no `shared`: it is then unknown, as none.
+    const { shared } = raw;
+    if (raw.agent !== undefined || (shared !== undefined && shared !== null && !(typeof shared === "string" && OBJECT_ID.test(shared)))) return null;
+    return { problems, warnings, shared: shared ?? null } as MoveCheckReply<R["role"]>;
+  }
   if (raw.agent === null) return problems.length ? { problems, warnings, agent: null } as MoveCheckReply<R["role"]> : null;
   const agent = parseFacts(raw.agent);
   if (!agent || agent.id !== request.id || agent.repo.toLowerCase() !== request.repo.toLowerCase()) return null;

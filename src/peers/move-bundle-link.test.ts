@@ -1,0 +1,194 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { mkdtemp, open, realpath, rm } from "fs/promises";
+import { tmpdir } from "os";
+import { join } from "path";
+import type { Agent } from "../agents";
+import type { RepoEntry } from "../registry";
+import { hashFile } from "./attachment-manifest";
+import { irohAddonLoaderCtx } from "./iroh";
+import { bundleAgentCommits, MOVE_BUNDLE_OP, pullAgentBundle, receiveMoveBundle, type MoveBundleDeps } from "./move-bundle";
+import { importAgentBundle, incomingCommitsRef, type RunCommand } from "./move-commits";
+import { PEER_CLOSE, PeerErrorReply, requestMoveBundle, requestMoveBundleFetch, serveTrustedConnection } from "./peer-link";
+import { createFakeClock, createMemoryLink } from "./test-pair-transport";
+
+const ID_A = "a1".repeat(32);
+const ID_B = "b2".repeat(32);
+
+beforeEach(() => {
+  irohAddonLoaderCtx.set(async () => {
+    throw new Error("a move-bundle test loaded the iroh addon");
+  });
+});
+afterEach(() => irohAddonLoaderCtx.reset());
+
+const run: RunCommand = async (cmd, signal) => {
+  signal?.throwIfAborted();
+  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe", env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } });
+  const [stdout, stderr, exitCode] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+};
+
+async function git(cwd: string, ...args: string[]): Promise<string> {
+  const result = await run(["git", "-C", cwd, ...args]);
+  if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr}`);
+  return result.stdout.trim();
+}
+
+const commit = (cwd: string, message: string) =>
+  git(cwd, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", message);
+
+/**
+ * Two machines' copies of repo `app`: the source has main 0..2 and agent
+ * worker-1's branch with two commits on it; the target is a clone at main 1.
+ */
+async function machines(dir: string) {
+  const source = join(dir, "source", "app");
+  await run(["git", "init", "-q", "-b", "main", source]);
+  const main: string[] = [];
+  for (let n = 0; n < 3; n++) { await commit(source, `main ${n}`); main.push(await git(source, "rev-parse", "HEAD")); }
+  const target = join(dir, "target", "app");
+  await run(["git", "clone", "-q", "--no-local", source, target]);
+  await git(target, "reset", "-q", "--hard", main[1]!);
+  await git(target, "remote", "remove", "origin");
+  await git(target, "reflog", "expire", "--expire=now", "--all");
+  await git(target, "gc", "-q", "--prune=now");
+  await git(source, "checkout", "-q", "-b", "agent/worker-1");
+  await commit(source, "agent 1");
+  await commit(source, "agent 2");
+  const head = await git(source, "rev-parse", "HEAD");
+  await git(source, "checkout", "-q", "main");
+  return { source, target, main, head };
+}
+
+/** One machine's move-bundle deps over its own copy of `app`. */
+function depsFor(repoPath: string): MoveBundleDeps {
+  return {
+    listRepos: async () => [{ path: repoPath, name: "app" } as RepoEntry],
+    resolveAgent: async id => ({ agent: id === "worker-1" ? { id } as Agent : null }),
+    run,
+  };
+}
+
+/** B serves the trusted ALPN with bundle deps over `repoPath`. */
+function serve(repoPath: string) {
+  const link = createMemoryLink(ID_A, ID_B);
+  const clock = createFakeClock();
+  const logs: string[] = [];
+  const deps = depsFor(repoPath);
+  const done = serveTrustedConnection(link.b, {
+    setTimer: clock.setTimer,
+    now: clock.now,
+    peerName: async () => "Alice",
+    snapshot: () => ({ coordinator: null, repos: [], agents: [], questions: [] }),
+    receiveMoveBundle: (header, body, options, stillPaired) => receiveMoveBundle(header, body, options, stillPaired, deps),
+    bundleAgentCommits: (request, signal) => bundleAgentCommits(request, deps, signal),
+    log: line => logs.push(line),
+  });
+  return { link, clock, logs, done };
+}
+
+describe("carrying commits over the trusted link", () => {
+  test("a pushed bundle lands in the receiving machine's hidden ref", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    const { source, target, main, head } = await machines(dir);
+    const side = serve(target);
+    try {
+      const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
+      try {
+        const handle = await open(bundle.file!, "r");
+        const sha256 = await hashFile({ handle, size: bundle.size }).finally(() => handle.close());
+        const carried = await requestMoveBundle(side.link.a, { op: MOVE_BUNDLE_OP, repo: "APP", id: "worker-1", size: bundle.size, sha256 },
+          bundle.dir, "laptop-b", side.clock.setTimer);
+        expect(carried).toEqual({ head, ref: incomingCommitsRef("worker-1") });
+      } finally { await bundle.cleanup(); }
+      expect(await git(target, "rev-parse", incomingCommitsRef("worker-1"))).toBe(head);
+      expect(side.logs).toContain(`peer link: Alice carried the commits of worker-1 into APP (${head.slice(0, 10)})`);
+    } finally {
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a pushed bundle that arrives damaged is refused and fetches nothing", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    const { source, target, main } = await machines(dir);
+    const side = serve(target);
+    try {
+      const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
+      try {
+        await expect(requestMoveBundle(side.link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", size: bundle.size, sha256: "0".repeat(64) },
+          bundle.dir, "laptop-b", side.clock.setTimer)).rejects.toThrow(new PeerErrorReply("The bundle arrived damaged (SHA-256 mismatch)"));
+      } finally { await bundle.cleanup(); }
+      expect((await run(["git", "-C", target, "rev-parse", "--verify", "--quiet", incomingCommitsRef("worker-1")])).exitCode).not.toBe(0);
+      expect(side.logs.some(line => line.startsWith("peer link: move-bundle from"))).toBe(true);
+    } finally {
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a fetched bundle streams back, and the pulling machine fetches it into its hidden ref", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    const { source, target, main, head } = await machines(dir);
+    // B has the agent this time; A pulls into its copy behind.
+    const side = serve(source);
+    try {
+      const carried = await pullAgentBundle("app", "worker-1", depsFor(target),
+        sink => requestMoveBundleFetch(side.link.a, { repo: "app", id: "worker-1", shared: main[1]! }, sink, "laptop-b", side.clock.setTimer));
+      expect(carried).toEqual({ head, ref: incomingCommitsRef("worker-1") });
+      expect(await git(target, "rev-parse", incomingCommitsRef("worker-1"))).toBe(head);
+      // From the agent's own head there is nothing to carry.
+      const none = await requestMoveBundleFetch(side.link.a, { repo: "app", id: "worker-1", shared: head }, async () => {
+        throw new Error("no body expected");
+      }, "laptop-b", side.clock.setTimer);
+      expect(none).toEqual({ head, size: 0 });
+      // An agent it does not have is refused before any body.
+      await expect(requestMoveBundleFetch(side.link.a, { repo: "app", id: "worker-2", shared: main[1]! }, async () => {}, "laptop-b", side.clock.setTimer))
+        .rejects.toThrow(new PeerErrorReply("Agent not found: worker-2"));
+    } finally {
+      side.link.a.close(PEER_CLOSE.done, "done");
+      await side.done;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("a machine whose ib has no move bundles is named as such, in both directions", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    const { source, main } = await machines(dir);
+    try {
+      const link = createMemoryLink(ID_A, ID_B);
+      const clock = createFakeClock();
+      const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[1]! }, depsFor(source));
+      try {
+        const pushed = requestMoveBundle(link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", size: bundle.size, sha256: "0".repeat(64) },
+          bundle.dir, "laptop-b", clock.setTimer).catch((err: Error) => err);
+        const far = await link.b.acceptBi();
+        await far.writeAll(new TextEncoder().encode(JSON.stringify({ op: "error", reason: "Malformed frame header" })));
+        await far.finish();
+        expect(await pushed).toEqual(new PeerErrorReply("laptop-b runs an ib without move bundles; update ib there"));
+        const fetched = requestMoveBundleFetch(link.a, { repo: "app", id: "worker-1", shared: main[1]! }, async () => {}, "laptop-b", clock.setTimer)
+          .catch((err: Error) => err);
+        const farFetch = await link.b.acceptBi();
+        await farFetch.readToEnd(4096);
+        await farFetch.writeAll(new TextEncoder().encode(JSON.stringify({ op: "error", reason: 'unknown op "move-bundle-fetch"' })));
+        await farFetch.finish();
+        expect(await fetched).toEqual(new PeerErrorReply("laptop-b runs an ib without move bundles; update ib there"));
+      } finally { await bundle.cleanup(); }
+      link.a.close(PEER_CLOSE.done, "done");
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+
+  test("importing checks the bundle against the repo it lands in", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    const { source, target, main } = await machines(dir);
+    try {
+      // From main 2, which the target lacks: the bundle's start is not there.
+      const bundle = await bundleAgentCommits({ repo: "app", id: "worker-1", shared: main[2]! }, depsFor(source));
+      try {
+        await expect(importAgentBundle(run, target, "worker-1", bundle.file!)).rejects.toThrow("The bundle starts from commits this repo does not have");
+      } finally { await bundle.cleanup(); }
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  });
+});

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resetUserHome, setUserHome } from "../home";
 import { waitFor } from "../test-utils";
-import { createPeerOutboxPoll, handoffMoveCheck, handoffRemoteMessage, handoffUsageScan, handoffWatchLog, peerClaimWindowCtx, textHeader, pollPeerOutbox } from "./peer-outbox";
+import { createPeerOutboxPoll, handoffMoveCheck, handoffMoveCommits, handoffRemoteMessage, handoffUsageScan, handoffWatchLog, peerClaimWindowCtx, textHeader, pollPeerOutbox } from "./peer-outbox";
 import { MAX_HEADER_BYTES } from "./transfer-limits";
 
 let home: string;
@@ -741,4 +741,34 @@ test("a move check whose ib watch died after claiming it reports no result, not 
 test("a move check needs ib watch on this machine", async () => {
   expect(await handoffMoveCheck("peer", "laptop-b", { role: "target", agent: MOVE_FACTS }, new AbortController().signal))
     .toMatchObject({ ok: false, exitCode: 1, stderr: "Moving agents needs ib watch running on this machine" });
+});
+
+test("a carry of an agent's commits goes to ib watch's carrier, with its progress, and its JSON comes back", async () => {
+  await Bun.write(join(home, ".itsybitsy", "peer", "endpoint.lock"), String(process.pid));
+  const request = { direction: "push" as const, repo: "app", id: "worker-1", shared: "a".repeat(40) };
+  const client = handoffMoveCommits("peer", "laptop-b", request, new AbortController().signal);
+  await waitFor(async () => (await fs.readdir(base).catch(() => [])).some(name => !name.startsWith(".")));
+  const seen: unknown[] = [];
+  await createPeerOutboxPoll()(async () => "", () => {}, undefined, undefined, undefined, undefined, undefined, undefined,
+    async (peer, carried, transfer) => {
+      seen.push([peer, carried, typeof transfer.onProgress]);
+      return JSON.stringify({ head: "b".repeat(40), ref: "refs/itsybitsy/incoming/worker-1" });
+    });
+  expect(seen).toEqual([["peer", request, "function"]]);
+  expect(await client).toEqual({
+    ok: true, exitCode: 0, stderr: "", stdout: JSON.stringify({ head: "b".repeat(40), ref: "refs/itsybitsy/incoming/worker-1" }),
+  });
+});
+
+test("a carry request with an unknown direction is refused without carrying", async () => {
+  const id = crypto.randomUUID();
+  const dir = join(base, id);
+  await mkdir(dir, { recursive: true });
+  await writeTransferOwner(dir, { pid: process.pid, start: 100 });
+  await Bun.write(join(dir, "request.json"), JSON.stringify({ peer: "peer", moveCommits: { direction: "sideways", repo: "app", id: "w", shared: "a".repeat(40) } }));
+  let carries = 0;
+  await createPeerOutboxPoll()(async () => "", () => {}, undefined, undefined, undefined, undefined, undefined, undefined,
+    async () => { carries++; return ""; });
+  expect(await Bun.file(join(base, ".claimed", id + `@${process.pid}-100`, "result.json")).json()).toEqual({ ok: false, error: "Unknown carry direction" });
+  expect(carries).toBe(0);
 });

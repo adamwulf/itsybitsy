@@ -45,7 +45,7 @@ export interface TransferStart {
   /** The paired name, or null when unknown: the line then names the short id alone. */
   peerName: string | null;
   /** The request that carries the bodies: a watch-log copy's are in its reply. */
-  op: "send" | "new-agent" | "watch-log" | "usage-snapshot" | typeof AGENT_TYPE_PUBLISH_OP;
+  op: "send" | "new-agent" | "watch-log" | "usage-snapshot" | "move-bundle" | "move-bundle-fetch" | typeof AGENT_TYPE_PUBLISH_OP;
   /** Outbound ("to" the peer) or inbound ("from" it). */
   direction: "to" | "from";
   files?: number;

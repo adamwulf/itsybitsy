@@ -564,17 +564,20 @@ const COMMAND_HELP: Record<string, string> = {
     "  session and git worktree.\n" +
     "  --force         Skip confirmation prompts",
   move:
-    "Usage: ib move <agent> <machine> --check\n" +
+    "Usage: ib move <agent> <machine> --check | --commits\n" +
     "  Check whether an agent can move between this machine and a paired one,\n" +
     "  in either direction: <agent> is an agent here, or <machine>/<agent> or\n" +
     "  <machine>/<repo>/<agent> on a paired machine, and <machine> is where it\n" +
     "  would go. One end must be this machine. The machine that has the agent\n" +
     "  checks the agent (a Claude agent with its own worktree and session, no\n" +
     "  active sub-agents, a merge base with main); the other checks it can take\n" +
-    "  it (the same registered repo, the agent type, the id free, the merge\n" +
-    "  base). Prints every problem found. Needs ib watch running here.\n" +
-    "  Only the check exists so far: nothing is moved.\n" +
-    "  --check         Required: check, and change nothing\n" +
+    "  it (the same registered repo, the agent type, the id free, history it\n" +
+    "  shares with the agent's). Prints every problem found. Needs ib watch\n" +
+    "  running here. Moving the agent itself does not exist yet.\n" +
+    "  --check         Check, and change nothing\n" +
+    "  --commits       Check, then carry the agent's commits to the machine that\n" +
+    "                  would receive it, as a git bundle over the peer link (no\n" +
+    "                  push or pull); it keeps them as refs/itsybitsy/incoming/<id>\n" +
     "  --              Every word after it is an operand (a machine name that\n" +
     "                  starts with -)",
   rehire:
@@ -1053,7 +1056,7 @@ function printUsage(): void {
   console.log("  peer id             Print this install's peer id");
   console.log("  peer list           List paired peers");
   console.log("  peer remove <name|id>  Remove a paired peer");
-  console.log("  move <agent> <machine> --check  Check whether an agent can move to or from a paired machine");
+  console.log("  move <agent> <machine> --check  Check whether an agent can move to or from a paired machine (--commits carries its commits)");
   console.log("  export-logs [<machine>]  Copy ib watch logs and coordinator status from this machine and its peers (--out <dir>)");
   console.log("  usage scan [--peers] Import local usage history; with --peers, also scan and fetch connected peers");
   console.log("  usage sync           Pull paired installs' latest usage snapshots without rescanning them");

@@ -5,6 +5,7 @@ import type { RepoEntry } from "../registry";
 import { isInertCliCommand } from "../test-cli-runner";
 import { makeAgent } from "../test-utils";
 import { MOVE_USAGE, parseMoveArgs, runMove, type MoveCliDeps } from "./cli-move";
+import type { MoveCommitsRequest } from "./move-bundle";
 import type { MoveCheckDeps, MoveCheckRequest } from "./move-check";
 import type { Peer } from "./store";
 
@@ -31,8 +32,11 @@ function fixture(options: {
   connected?: Peer[];
   /** Runs in place of the local git and tmux, before they answer. */
   onRun?: () => void;
+  /** What this machine's ib watch answers a carry with; the head carried into the hidden ref by default. */
+  carried?: IbCommandResult;
 } = {}) {
   const handoffs: { peer: string; machine: string; request: MoveCheckRequest }[] = [];
+  const carries: { peer: string; machine: string; request: MoveCommitsRequest }[] = [];
   const agents = options.agents ?? [localAgent("worker-1")];
   const check: MoveCheckDeps = {
     listRepos: async () => [REPO],
@@ -83,9 +87,15 @@ function fixture(options: {
       if (!reply) return { ok: false, exitCode: 1, stdout: "", stderr: `${machine} is disconnected` };
       return typeof reply === "function" ? reply(request) : reply;
     },
+    carry: async (peer, machine, request) => {
+      carries.push({ peer, machine, request });
+      return options.carried ?? ok({ head: HEAD, ref: `refs/itsybitsy/incoming/${request.id}` });
+    },
   };
-  return { deps, handoffs };
+  return { deps, handoffs, carries };
 }
+
+const HEAD = "fedcba9876543210fedcba9876543210fedcba98";
 
 const ok = (reply: unknown): IbCommandResult => ({ ok: true, exitCode: 0, stdout: JSON.stringify(reply), stderr: "" });
 
@@ -99,12 +109,13 @@ describe("the CLI test guard", () => {
 
 describe("parseMoveArgs", () => {
   test("takes the agent, the machine and --check", () => {
-    expect(parseMoveArgs(["worker-1", "laptop-b", "--check"])).toEqual({ agent: "worker-1", machine: "laptop-b", check: true });
-    expect(parseMoveArgs(["--check", "worker-1", "laptop-b"])).toEqual({ agent: "worker-1", machine: "laptop-b", check: true });
+    expect(parseMoveArgs(["worker-1", "laptop-b", "--check"])).toEqual({ agent: "worker-1", machine: "laptop-b", check: true, commits: false });
+    expect(parseMoveArgs(["--check", "worker-1", "laptop-b"])).toEqual({ agent: "worker-1", machine: "laptop-b", check: true, commits: false });
+    expect(parseMoveArgs(["worker-1", "laptop-b", "--commits"])).toEqual({ agent: "worker-1", machine: "laptop-b", check: false, commits: true });
     expect(parseMoveArgs(["worker-1"])).toEqual({ error: MOVE_USAGE });
     expect(parseMoveArgs(["worker-1", "laptop-b", "--force"])).toEqual({ error: `Unknown option: --force\n${MOVE_USAGE}` });
     // A machine whose clean name starts with "-" comes after --.
-    expect(parseMoveArgs(["--check", "--", "worker-1", "-desktop"])).toEqual({ agent: "worker-1", machine: "-desktop", check: true });
+    expect(parseMoveArgs(["--check", "--", "worker-1", "-desktop"])).toEqual({ agent: "worker-1", machine: "-desktop", check: true, commits: false });
     expect(parseMoveArgs(["worker-1", "-desktop", "--check"])).toEqual({ error: `Unknown option: -desktop\n${MOVE_USAGE}` });
   });
 });
@@ -114,7 +125,7 @@ describe("runMove", () => {
     const { deps, handoffs } = fixture();
     const result = await runMove(["worker-1", "laptop-b"], deps);
     expect(result).toMatchObject({ ok: false, exitCode: 1 });
-    expect(result.stderr).toBe("ib move only checks a move so far: add --check to see whether worker-1 can move to laptop-b");
+    expect(result.stderr).toBe("ib move only checks a move, or carries an agent's commits, so far: add --check to see whether worker-1 can move to laptop-b, or --commits to carry its commits there");
     expect(handoffs).toEqual([]);
   });
 
@@ -289,6 +300,50 @@ describe("runMove", () => {
     // The watch that needs a restart is this machine's, in either direction.
     expect((await runMove(["worker-1", "laptop-b", "--check"], deps)).stderr).toBe("This machine's ib watch predates move checks: restart ib watch here");
     expect((await runMove(["laptop-b/worker-9", "laptop-a", "--check"], deps)).stderr).toBe("This machine's ib watch predates move checks: restart ib watch here");
+  });
+
+  test("--commits pushes the agent's commits here from the shared commit the other machine names", async () => {
+    const older = "a".repeat(40);
+    const { deps, carries } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: older }) } });
+    expect(await runMove(["worker-1", "laptop-b", "--commits"], deps)).toEqual({
+      ok: true, exitCode: 0, stderr: "",
+      stdout: `Carried the commits of worker-1 from laptop-a to laptop-b (${HEAD.slice(0, 10)}); laptop-b keeps them as refs/itsybitsy/incoming/worker-1`,
+    });
+    expect(carries).toEqual([{ peer: LAPTOP_B.id, machine: "laptop-b", request: { direction: "push", repo: "app", id: "worker-1", shared: older } }]);
+  });
+
+  test("--commits pulls a paired machine's agent's commits from the shared commit this machine has", async () => {
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE, history: [] };
+    const { deps, carries } = fixture({
+      replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) },
+      carried: ok({ head: HEAD, ref: null }),
+    });
+    expect((await runMove(["laptop-b/worker-9", "laptop-a", "--commits"], deps)).stdout)
+      .toBe(`laptop-a already has every commit of worker-9 (${HEAD.slice(0, 10)})`);
+    expect(carries).toEqual([{ peer: LAPTOP_B.id, machine: "laptop-b", request: { direction: "pull", repo: "app", id: "worker-9", shared: BASE } }]);
+  });
+
+  test("--commits needs a shared commit; the move's other problems only follow the result", async () => {
+    const none = fixture({ replies: { "laptop-b": ok({ problems: ["Repo app is not registered"], warnings: [], shared: null }) } });
+    expect((await runMove(["worker-1", "laptop-b", "--commits"], none.deps)).stderr)
+      .toBe("The commits of worker-1 cannot be carried from laptop-a to laptop-b:\n  laptop-b: Repo app is not registered");
+    expect(none.carries).toEqual([]);
+    const busy = fixture({ replies: { "laptop-b": ok({ problems: ["An agent worker-1 is already active in app"], warnings: [], shared: BASE }) } });
+    const result = await runMove(["worker-1", "laptop-b", "--commits"], busy.deps);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toBe("The move itself would still be refused:\n  laptop-b: An agent worker-1 is already active in app");
+  });
+
+  test("a carry that fails says so, this machine's ib watch failures under no machine's name", async () => {
+    const lost = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: BASE }) },
+      carried: { ok: false, exitCode: 1, stdout: "", stderr: "laptop-b runs an ib without move bundles; update ib there" } });
+    expect((await runMove(["worker-1", "laptop-b", "--commits"], lost.deps)).stderr)
+      .toBe("Could not carry the commits of worker-1 from laptop-a to laptop-b: laptop-b runs an ib without move bundles; update ib there");
+    const stopped = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: BASE }) },
+      carried: { ok: false, exitCode: 1, stdout: "", stderr: "Endpoint stopped" } });
+    expect((await runMove(["worker-1", "laptop-b", "--commits"], stopped.deps)).stderr).toBe("ib watch stopped during the move check");
+    const malformed = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], shared: BASE }) }, carried: ok({ head: "HEAD", ref: null }) });
+    expect((await runMove(["worker-1", "laptop-b", "--commits"], malformed.deps)).stderr).toBe("Could not carry the commits of worker-1: malformed result");
   });
 
   test("one end must be this machine, and the two ends must differ", async () => {

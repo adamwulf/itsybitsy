@@ -48,3 +48,56 @@ export async function newestSharedCommit(run: RunCommand, repoPath: string, base
   }
   return null;
 }
+
+// ── The bundle ───────────────────────────────────────────────────────────────
+
+/** The ref an agent's commits travel under in a bundle: its own branch. */
+export const agentBranchRef = (id: string): string => `refs/heads/agent/${id}`;
+/**
+ * Where a receiving machine keeps an agent's carried commits until a move
+ * places them: a hidden ref, outside the branches, that keeps them from
+ * garbage collection.
+ */
+export const incomingCommitsRef = (id: string): string => `refs/itsybitsy/incoming/${id}`;
+/** The largest bundle a move carries. */
+export const MAX_MOVE_BUNDLE_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Bundle agent `id`'s branch in `repoPath`, with every commit after `shared`,
+ * into `file`. `empty` (and no file) when the branch adds no commit after
+ * `shared`, which the receiving machine then already has.
+ */
+export async function createAgentBundle(run: RunCommand, repoPath: string, id: string, shared: string, file: string,
+  signal?: AbortSignal): Promise<{ head: string; empty: boolean }> {
+  const ref = agentBranchRef(id);
+  const head = (await run(["git", "-C", repoPath, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], signal)).stdout.trim();
+  if (!OBJECT_ID.test(head)) throw new Error(`Branch agent/${id} was not found`);
+  if ((await run(["git", "-C", repoPath, "merge-base", "--is-ancestor", head, shared], signal)).exitCode === 0) return { head, empty: true };
+  const made = await run(["git", "-C", repoPath, "bundle", "create", "-q", file, ref, `^${shared}`], signal);
+  if (made.exitCode !== 0) throw new Error(`Could not bundle the commits of ${id}`);
+  return { head, empty: false };
+}
+
+/**
+ * Fetch a bundle that holds exactly agent `id`'s branch into
+ * {@link incomingCommitsRef} in `repoPath`, replacing an earlier one, after
+ * checking that the repo has every commit the bundle starts from. Returns the
+ * branch's head as it arrived.
+ */
+export async function importAgentBundle(run: RunCommand, repoPath: string, id: string, file: string, signal?: AbortSignal): Promise<string> {
+  if ((await run(["git", "-C", repoPath, "bundle", "verify", "-q", file], signal)).exitCode !== 0) {
+    throw new Error("The bundle starts from commits this repo does not have");
+  }
+  const ref = agentBranchRef(id);
+  const listed = await run(["git", "-C", repoPath, "bundle", "list-heads", file], signal);
+  const heads = listed.stdout.split("\n").filter(Boolean);
+  const match = listed.exitCode === 0 && heads.length === 1 ? /^([0-9a-f]{40}|[0-9a-f]{64}) (\S+)$/.exec(heads[0]!) : null;
+  if (!match || match[2] !== ref) throw new Error(`The bundle does not hold exactly the branch of ${id}`);
+  const target = incomingCommitsRef(id);
+  if ((await run(["git", "-C", repoPath, "fetch", "-q", "--no-tags", "--no-write-fetch-head", file, `+${ref}:${target}`], signal)).exitCode !== 0) {
+    throw new Error(`Could not fetch the commits of ${id} from the bundle`);
+  }
+  const head = (await run(["git", "-C", repoPath, "rev-parse", "--verify", "--quiet", `${target}^{commit}`], signal)).stdout.trim();
+  if (head !== match[1]) throw new Error(`The commits of ${id} did not arrive whole`);
+  return head;
+}

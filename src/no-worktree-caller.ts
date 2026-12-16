@@ -8,6 +8,7 @@ import { REPO_COORDINATOR_TYPE } from "./coordinator-type-names";
 import { isValidAgentId, isValidPeerSenderIdSegment } from "./validation";
 import { userInfo } from "os";
 import { logToWatchLog } from "./watch-log";
+import { readDarwinParentPids, readDarwinProcessStart } from "./process-table";
 
 export interface NoWorktreeCaller {
   meta: Record<string, unknown>;
@@ -25,7 +26,7 @@ export interface CallerLookupOptions {
   worktreeLaunchDir?: string;
   /** A destructive command may classify a caller as human only after a complete lookup. */
   requireCompleteLookup?: boolean;
-  /** Session hints are for local attribution when ps is unavailable. */
+  /** Session hints are for local attribution when process ancestry is unavailable. */
   allowSessionFallback?: boolean;
 }
 
@@ -63,6 +64,15 @@ export function isSharedCodexCoordinator(meta: Record<string, unknown>): boolean
 }
 
 function readParentPids(): Map<number, number> {
+  if (process.platform === "darwin") {
+    try {
+      const parents = readDarwinParentPids();
+      if (parents) return parents;
+    } catch (cause) {
+      throw new Error("Cannot verify no-worktree caller process ancestry", { cause });
+    }
+    throw new Error("Cannot verify no-worktree caller process ancestry");
+  }
   const result = Bun.spawnSync(["/bin/ps", "-axo", "pid=,ppid="], {
     stdout: "pipe", stderr: "pipe", timeout: 2_000,
     env: { LC_ALL: "C", LC_TIME: "C" },
@@ -82,8 +92,12 @@ export function parseParentPids(table: string): Map<number, number> {
   return parents;
 }
 
-function processIdentityCurrent(pid: number, epoch: number | undefined): boolean {
+export function processIdentityCurrent(pid: number, epoch: number | undefined): boolean {
   if (typeof epoch !== "number" || !Number.isFinite(epoch) || epoch <= 0) return false;
+  if (process.platform === "darwin") {
+    const start = readDarwinProcessStart(pid);
+    return start !== null && Math.abs(start - epoch) <= CLAUDE_PID_START_MARGIN_SECONDS;
+  }
   try {
     process.kill(pid, 0);
     const result = Bun.spawnSync(["/bin/ps", "-o", "lstart=", "-p", String(pid)], {

@@ -9,13 +9,16 @@ import { processStartEpochSecondsCtx, resetListTmuxSessionsCache, type Agent, ty
 import { resetUserHome, setUserHome } from "./home";
 import {
   resetMessageAttachmentStagerForTesting,
+  resetNewAgentNoWorktreeCallerResolver,
   resetSendSpawnRunner,
   setMessageAttachmentStagerForTesting,
+  setNewAgentNoWorktreeCallerResolver,
   setSendSpawnRunner,
   type IbCommandResult,
   type NewAgentOptions,
   type ResolvedCallerContext,
 } from "./ib-commands";
+import { resolveNoWorktreeCaller } from "./no-worktree-caller";
 import type { RepoEntry } from "./registry";
 import { setSandboxedProcessOverride } from "./sandbox-detect";
 import {
@@ -78,6 +81,9 @@ describe("send broker", () => {
     // this home, never the real one.
     home = await mkdtemp(join(tmpdir(), "ib-send-home-"));
     setUserHome(home);
+    // Caller verification uses the OS account registry unless given the fixture registry.
+    setNewAgentNoWorktreeCallerResolver((cwd, options) =>
+      resolveNoWorktreeCaller(cwd, { ...options, registryHome: home }));
     senderRepo = await mkdtemp(join(tmpdir(), "ib-send-hunch-"));
     targetRepo = await mkdtemp(join(tmpdir(), "ib-send-iris-"));
     repos = [
@@ -103,6 +109,7 @@ describe("send broker", () => {
     tmuxPollerSpawnCtx.reset();
     resetListTmuxSessionsCache();
     resetMessageAttachmentStagerForTesting();
+    resetNewAgentNoWorktreeCallerResolver();
     resetUserHome();
     await rm(senderRepo, { recursive: true, force: true });
     await rm(targetRepo, { recursive: true, force: true });

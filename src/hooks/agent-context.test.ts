@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, describe, expect, mock, spyOn, test } from "bun:test";
 import { join } from "path";
 import * as fsPromises from "fs/promises";
 import { chmod, mkdir, mkdtemp, realpath, rm, symlink } from "fs/promises";
 import { tmpdir } from "os";
+import * as noWorktreeCaller from "../no-worktree-caller";
 import {
   findNoWorktreeAgentsDir,
   resetBoundNoWorktreeCallerResolver,
@@ -286,9 +287,7 @@ describe("registered hook agent binding when the repo root is not readable", () 
     expect(bound).toMatchObject({ agentDir: agent.agentDir, repoPath: repo, worktreePath: repo });
   });
 
-  // The OS below the real caller resolver: what `ps` reports and whether the
-  // recorded CLI is alive. A native sandbox can deny ps, so the default suite
-  // never observes real processes; IB_LIVE_CALLER=1 runs the search against them.
+  // Simulate process ancestry and identity below the real caller resolver.
   const FIXTURE_CLI_PID = 4_000_001;
   const FIXTURE_CLI_START = "Wed Sep  9 12:00:00 2026";
   const FIXTURE_CLI_EPOCH = Date.parse(FIXTURE_CLI_START) / 1000;
@@ -298,6 +297,17 @@ describe("registered hook agent binding when the repo root is not readable", () 
     for (const spy of processSpies.splice(0)) spy.mockRestore();
   });
 
+  function observeCallerProcesses(parentPid = FIXTURE_CLI_PID) {
+    const resolve = noWorktreeCaller.resolveNoWorktreeCaller;
+    const readParents = mock(() => new Map([[process.pid, parentPid], [FIXTURE_CLI_PID, 1]]));
+    const identityCurrent = mock((pid: number, epoch: number | undefined) =>
+      pid === FIXTURE_CLI_PID && epoch === FIXTURE_CLI_EPOCH);
+    processSpies.push(spyOn(noWorktreeCaller, "resolveNoWorktreeCaller")
+      .mockImplementation((cwd, deps) => resolve(cwd, { ...deps, readParents, identityCurrent })));
+    return { readParents, identityCurrent };
+  }
+
+  // The opt-in capability check has its own ps probe.
   /** One `ps` observation. An answer that throws is a ps the host refuses to spawn. */
   type PsAnswer = () => { exitCode?: number; stdout?: string; stderr?: string };
 
@@ -333,16 +343,15 @@ describe("registered hook agent binding when the repo root is not readable", () 
     return agentDir;
   }
 
-  // The real caller resolver (process ancestry through ps), not a mock. Inside
-  // the sandbox it must search only the repo of the record already found: no
-  // other registered repo is readable there, and each realpath of one is a
+  // Inside the sandbox the real resolver must search only the repo of the
+  // record already found. A realpath of any other registered repo is a
   // kernel denial.
   test("a sandboxed shared-repo agent binds through the real caller resolver, touching no other repo", async () => {
-    const psCalls = observeFixtureProcesses();
+    const { readParents, identityCurrent } = observeCallerProcesses();
     await expectSearchFollowsSandboxPolicy(FIXTURE_CLI_PID, FIXTURE_CLI_EPOCH);
     // Each bind checks ancestry and identity twice; the observations were used.
-    expect(psCalls.filter((args) => args.includes("pid=,ppid="))).toHaveLength(4);
-    expect(psCalls.filter((args) => args.includes("lstart="))).toHaveLength(4);
+    expect(readParents).toHaveBeenCalledTimes(4);
+    expect(identityCurrent).toHaveBeenCalledTimes(4);
   });
 
   // IB_LIVE_CALLER=1 bun test src/hooks/agent-context.test.ts --test-name-pattern LIVE
@@ -408,17 +417,17 @@ describe("registered hook agent binding when the repo root is not readable", () 
     const repo = await realpath(await makeRepo());
     await writeSharedAgent(repo, "agent-shared");
     const registryHome = await registryFor([repo]);
-    const psCalls = observeFixtureProcesses(() => ({ stdout: `${process.pid} 1\n` }));
+    const { identityCurrent } = observeCallerProcesses(1);
     await expect(resolveBoundHookAgent("agent-shared", repo, { registryHome }))
       .rejects.toThrow("cwd is outside its worktree");
-    expect(psCalls.filter((args) => args.includes("lstart="))).toEqual([]);
+    expect(identityCurrent).not.toHaveBeenCalled();
   });
 
   test("a recorded CLI whose start time differs is a stale identity, not the agent", async () => {
     const repo = await realpath(await makeRepo());
     await writeSharedAgent(repo, "agent-shared", { claude_pid_epoch: FIXTURE_CLI_EPOCH - 86_400 });
     const registryHome = await registryFor([repo]);
-    observeFixtureProcesses();
+    observeCallerProcesses();
     await expect(resolveBoundHookAgent("agent-shared", repo, { registryHome }))
       .rejects.toThrow("process identity");
   });
@@ -428,7 +437,7 @@ describe("registered hook agent binding when the repo root is not readable", () 
     await writeSharedAgent(repo, "agent-a");
     await writeSharedAgent(repo, "agent-b", { claude_pid: String(FIXTURE_CLI_PID + 1) });
     const registryHome = await registryFor([repo]);
-    observeFixtureProcesses();
+    observeCallerProcesses();
     await expect(resolveBoundHookAgent("agent-b", repo, { registryHome }))
       .rejects.toThrow("process belongs to another agent");
     await expect(resolveBoundHookAgent("agent-a", repo, { registryHome }))

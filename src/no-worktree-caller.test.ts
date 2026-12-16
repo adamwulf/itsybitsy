@@ -367,10 +367,13 @@ describe("trusted no-worktree caller attribution", () => {
     const originalPath = process.env.PATH;
     const fakeBin = join(repo, "fake-bin");
     await Bun.write(join(fakeBin, "ps"), "#!/bin/sh\nexit 99\n");
+    const darwin = process.platform === "darwin";
     const start = "Wed Sep  9 12:00:00 2026";
-    await record(repo, "live", { claude_pid: String(process.pid), claude_pid_epoch: Date.parse(start) / 1000 });
+    const epoch = darwin ? Math.floor(Date.now() / 1000 - process.uptime()) : Date.parse(start) / 1000;
+    await record(repo, "live", { claude_pid: String(process.pid), claude_pid_epoch: epoch });
     const calls: string[][] = [];
     const probe = spyOn(Bun, "spawnSync").mockImplementation(((args: string[], options: { env: Record<string, string> }) => {
+      if (darwin) throw new Error("Darwin authority probes must use sysctl");
       expect(args[0]).toBe("/bin/ps");
       expect(options.env).toEqual({ LC_ALL: "C", LC_TIME: "C" });
       calls.push(args);
@@ -380,8 +383,12 @@ describe("trusted no-worktree caller attribution", () => {
       process.env.PATH = fakeBin;
       const caller = await resolveNoWorktreeCaller(repo, { registryHome: join(repo, "home") });
       expect(caller?.meta.id).toBe("live");
-      expect(calls.filter(args => args.includes("lstart="))).toHaveLength(2);
-      expect(calls.filter(args => args.includes("pid=,ppid="))).toHaveLength(2);
+      if (darwin) {
+        expect(probe).not.toHaveBeenCalled();
+      } else {
+        expect(calls.filter(args => args.includes("lstart="))).toHaveLength(2);
+        expect(calls.filter(args => args.includes("pid=,ppid="))).toHaveLength(2);
+      }
     } finally {
       if (originalPath === undefined) delete process.env.PATH;
       else process.env.PATH = originalPath;
@@ -389,9 +396,7 @@ describe("trusted no-worktree caller attribution", () => {
     }
   });
 
-  // Codex's native sandbox can deny spawning ps. Keep the actual OS probe
-  // opt-in; the unavailable-observation test above verifies the default-deny
-  // behavior independently of that host permission.
+  // This opt-in probe can exercise the live ps fallback on other platforms.
   test.skipIf(process.env.IB_LIVE_CALLER !== "1")("reads actual OS ancestry without relying on caller environment variables", async () => {
     await record(repo, "live-test", { claude_pid: String(process.pid) });
     const caller = await resolveNoWorktreeCaller(repo, { registryHome: join(repo, "home"), identityCurrent: () => true });

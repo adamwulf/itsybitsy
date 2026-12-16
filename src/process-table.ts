@@ -134,6 +134,33 @@ function readDarwinProcess(pid: number): ProcessRecord | null {
   }
 }
 
+export interface ProcessBirth {
+  pid: number;
+  ppid: number;
+  birth: string;
+}
+
+/** The denial collector preserves libproc's same-user visibility and subsecond
+ * birth identity. ABI: sys/proc_info.h proc_bsdinfo, PROC_PIDTBSDINFO=3.
+ */
+export function openProcessBirthReader() {
+  const lib = dlopen("/usr/lib/libproc.dylib", {
+    proc_pidinfo: { args: [FFIType.i32, FFIType.i32, FFIType.u64, FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+  });
+  const data = Buffer.alloc(136);
+  return {
+    read(pid: number): ProcessBirth | null {
+      const length = lib.symbols.proc_pidinfo(pid, 3, 0, ptr(data), data.length);
+      if (length !== data.length || data.readUInt32LE(12) !== pid) return null;
+      const seconds = data.readBigUInt64LE(120);
+      const micros = data.readBigUInt64LE(128);
+      if (!seconds || micros >= 1_000_000n) return null;
+      return { pid, ppid: data.readUInt32LE(16), birth: `${seconds}:${micros}` };
+    },
+    close: () => lib.close(),
+  };
+}
+
 interface ProcessArguments {
   executable: string;
   argv: string[];
@@ -200,6 +227,7 @@ export function processHasEnvironmentEntry(pid: number, entry: string): boolean 
 const PS = "/bin/ps";
 const locale = { LC_ALL: "C", LC_TIME: "C" };
 const execFileAsync = promisify(execFile);
+const spawnProcess: SpawnFn = (cmd, opts) => Bun.spawn(cmd, opts) as ReturnType<SpawnFn>;
 
 function parseStart(stdout: string): number | null {
   const epochMs = Date.parse(stdout.trim());
@@ -284,7 +312,7 @@ export function readProcessParents(): Map<number, number> | null {
 /** Watchdog ancestry lookup. Retain the asynchronous fallback off Darwin. */
 export async function readProcessParentsAsync(): Promise<Map<number, number> | null> {
   if (process.platform === "darwin") return readProcessParents();
-  const result = await runCmd(Bun.spawn, [PS, "-axo", "pid=,ppid="]);
+  const result = await runCmd(spawnProcess, [PS, "-axo", "pid=,ppid="]);
   return result.exitCode === 0 ? parseParentPids(result.stdout) : null;
 }
 
@@ -320,7 +348,7 @@ export function readProcessExecutable(record: ProcessRecord): string | null {
 
 export async function readProcessParent(
   pid: number,
-  run: (cmd: string[]) => Promise<{ exitCode: number; stdout: string; halted?: boolean; cut?: boolean }> = cmd => runCmd(Bun.spawn, cmd),
+  run: (cmd: string[]) => Promise<{ exitCode: number; stdout: string; halted?: boolean; cut?: boolean }> = cmd => runCmd(spawnProcess, cmd),
 ): Promise<number | null> {
   if (!validPid(pid)) return null;
   if (process.platform === "darwin") return readDarwinProcess(pid)?.ppid ?? null;
@@ -343,7 +371,7 @@ export function readProcessCommandSync(pid: number): string | null {
 export async function readProcessCommand(pid: number, wide = false): Promise<string | null> {
   if (!validPid(pid)) return null;
   if (process.platform === "darwin") return readProcessArgv(pid)?.join(" ") ?? null;
-  const result = await runCmd(Bun.spawn, processCommandArgs(pid, wide));
+  const result = await runCmd(spawnProcess, processCommandArgs(pid, wide));
   return result.exitCode === 0 ? (wide ? result.stdout : result.stdout.split("\n", 1)[0]!.trim()) : null;
 }
 
@@ -360,7 +388,7 @@ export async function readProcessCommands(wide = false): Promise<ProcessCommand[
     return commands;
   }
   const argv = wide ? [PS, "-A", "-ww", "-o", "pid=,command="] : [PS, "-o", "pid=,command=", "-A"];
-  const result = await runCmd(Bun.spawn, argv);
+  const result = await runCmd(spawnProcess, argv);
   if (result.exitCode !== 0) throw new Error(`Process listing exited with status ${result.exitCode}`);
   const commands: ProcessCommand[] = [];
   for (const line of result.stdout.split("\n")) {
@@ -371,7 +399,7 @@ export async function readProcessCommands(wide = false): Promise<ProcessCommand[
 }
 
 /** Direct children, optionally matched by a regular expression against their command line. */
-export async function readChildPids(parent: number, match?: string, spawn: SpawnFn = Bun.spawn): Promise<number[]> {
+export async function readChildPids(parent: number, match?: string, spawn: SpawnFn = spawnProcess): Promise<number[]> {
   if (!validPid(parent)) return [];
   if (process.platform === "darwin") {
     const records = readDarwinProcessTable();
@@ -438,7 +466,7 @@ async function readProcCwd(pid: number): Promise<ProcessCwd | null> {
  * Other platforms preserve their existing per-PID cwd read.
  */
 export async function readProcessCwds(
-  pids: number[], spawn: SpawnFn = Bun.spawn,
+  pids: number[], spawn: SpawnFn = spawnProcess,
 ): Promise<(pid: number) => Promise<ProcessCwd | null>> {
   if (process.platform !== "darwin") return readProcCwd;
   const result = await runCmd(spawn, ["lsof", "-a", "-d", "cwd", "-p", pids.join(","), "-Fpin"]);
@@ -450,7 +478,7 @@ export async function readProcessCwds(
 }
 
 /** A fresh cwd lookup for diagnostics, including their original lsof exit check. */
-export async function readProcessCwd(pid: number, spawn: SpawnFn = Bun.spawn): Promise<string | null> {
+export async function readProcessCwd(pid: number, spawn: SpawnFn = spawnProcess): Promise<string | null> {
   if (!validPid(pid)) return null;
   if (process.platform !== "darwin") {
     try {

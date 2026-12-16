@@ -81,7 +81,7 @@ plus `pmset` entries read after a wake) give the OS view in the same file.
   the style of `agent-diff`. The CLI reaches `ib watch` through the peer
   outbox.
 - **Access:** humans and @system. The agent hook denies the command to every
-  other agent, as it does for `ib bounce`. `ib peer` stays human-only.
+  other agent, as it does for `ib bounce`. See SPEC.md §12.1.3 for `ib peer` access.
 
 ## Cross-cutting checklist
 

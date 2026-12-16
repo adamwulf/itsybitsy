@@ -5,7 +5,7 @@ import { userHome } from "../home";
 import { isValidSessionId } from "../validation";
 import { writeSystemTurnState } from "../system-coordinator-state";
 import { isSystemCodexLaunchCaller } from "../peers/remote-start-caller";
-import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSystemTelegramFilePath, literalIbWords, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
+import { checkIbCommandAccess, checkPathAccess, checkSystemFileOperand, checkSystemTelegramFilePath, isReadOnlyPeerCommand, literalIbWords, systemProtectedWritePaths, toolMatchesPattern, type HookDecision, type PathCheckContext } from "./agent-path";
 import type { CodexDispatcherEvent } from "./codex-dispatcher";
 import { buildSystemHookPolicy } from "./paths-table";
 import { buildSystemSessionStartContext } from "./session-start";
@@ -54,7 +54,7 @@ const SYSTEM_SHELL_TOOLS = new Set(["Bash", "exec_command", "shell_command"]);
 // protect the operator's registry, access settings, local usage data and
 // dashboard, plus commands that can act as another agent.
 const SYSTEM_CODEX_OPERATOR_COMMANDS = new Set([
-  "add", "clone", "remove", "peer", "tgallow", "tgdeny",
+  "add", "clone", "remove", "tgallow", "tgdeny",
   "init-types", "init-agent-types", "usage", "watch", "ask", "acknowledge",
 ]);
 const SYSTEM_CODEX_INTERNAL_COMMANDS = new Set([
@@ -63,7 +63,10 @@ const SYSTEM_CODEX_INTERNAL_COMMANDS = new Set([
   "sandbox", "sandbox-collector", "sandbox-log-stream", "sandbox-proxy", "sandbox-proxy-launch", "sandbox-proxy-stop",
 ]);
 
-function systemCodexProtectedOperationDenial(verb: string): string | null {
+function systemCodexProtectedOperationDenial(verb: string, args: readonly (string | undefined)[]): string | null {
+  if (verb === "peer" && !isReadOnlyPeerCommand(args)) {
+    return "Only the user can run this form of ib peer. The system coordinator may run exactly ib peer list.";
+  }
   if (SYSTEM_CODEX_OPERATOR_COMMANDS.has(verb)) return `Only the user can run ib ${verb} from the system coordinator.`;
   if (SYSTEM_CODEX_INTERNAL_COMMANDS.has(verb)) return `ib ${verb} is an internal operation.`;
   return null;
@@ -83,7 +86,7 @@ function deniesSystemCodexIb(words: readonly (string | undefined)[], denyList: r
 }
 
 export async function assertSystemCodexCommand(verb: string, args: readonly string[]): Promise<void> {
-  const protectedOperation = systemCodexProtectedOperationDenial(verb);
+  const protectedOperation = systemCodexProtectedOperationDenial(verb, args.slice(1));
   if (protectedOperation) throw new Error(protectedOperation);
   const { permissions } = await buildSystemCoordinatorSettings();
   if (deniesSystemCodexIb(["ib", ...args], permissions.deny)) {
@@ -129,7 +132,7 @@ async function checkSystemCodexTool(
     if (command.trim() !== "ib") {
       const verb = words[1];
       if (verb === undefined) return deny("ib requires a literal command");
-      const protectedOperation = systemCodexProtectedOperationDenial(verb);
+      const protectedOperation = systemCodexProtectedOperationDenial(verb, words.slice(2));
       if (protectedOperation) return deny(protectedOperation);
     }
   }

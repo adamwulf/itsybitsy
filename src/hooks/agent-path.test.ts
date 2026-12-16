@@ -2637,7 +2637,7 @@ describe("checkIbCommandAccess", () => {
     for (const command of RESTRICTED_PEER_COMMANDS) {
       const result = await checkIbCommandAccess(command, "@system", agentsDir);
       expect(result?.decision).toBe("deny");
-      expect(result!.reason).toContain("'ib peer' is a user-only command");
+      expect(result!.reason).toContain("only the user can run this form of 'ib peer'");
     }
   });
 
@@ -3211,7 +3211,7 @@ describe("checkPathAccess — @system protected config writes (Phase B security)
       const result = checkPathAccess(makeInput({ toolName: "Write", toolInput: { file_path: target } }), systemCtx());
       expect(result.decision).toBe("deny");
       expect(result.reason).toBe(peerDirWriteDenyReason(PEER_DIR));
-      expect(result.reason).toContain("human-only 'ib peer'");
+      expect(result.reason).toContain("the user's peering commands");
       expect(result.reason).not.toContain("may read it");
     });
   }

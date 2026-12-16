@@ -323,12 +323,13 @@ install gets its own section:
 **CLI (v1).**
 
 - `ib peer id` prints this install's id.
-- `ib peer list` prints paired peers (name and id).
+- `ib peer list` prints each paired peer's display name, machine name for
+  `ib send <machine>/@system`, public id and pairing time. `ib list` shows the
+  agents on connected peers.
 - `ib peer remove <name|id>` removes a peer.
-- `checkIbCommandAccess` denies every `ib peer` command to agent sessions.
-  Peering is human-only in v1. This also avoids `ib peer id` behaving
-  differently depending on whether the agent sandbox, which denies
-  `secret.key`, is on.
+- The system coordinator can run exactly `ib peer list`. All other forms
+  stay user-only, including `ib peer id`, which creates a key if needed.
+  See SPEC.md §12.1.3 for the command policy.
 
 Pairing happens only in the watch window. There is no `ib peer add`.
 

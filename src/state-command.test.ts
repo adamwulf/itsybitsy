@@ -191,7 +191,7 @@ describe("gatherAgentState", () => {
     //   tmux has-session -> 0
     //   tmux list-panes  -> "3000\n"
     stateChildPidsCtx.set(async pid => pid === 3000 ? [1111, 9999] : []);
-    stateProcessCommandCtx.set(async pid => pid === 9999 ? "node weird-process" : null);
+    stateProcessCommandCtx.set(async pid => pid === 9999 ? { pid, command: "node weird-process" } : null);
     spawnCtx.set(makeSpawnRouter([
       { match: (c) => c[0] === "tmux" && c[1] === "has-session" && c[3] === "=ib-test01:", result: makeSpawnResult(0) },
       { match: (c) => c[0] === "tmux" && c[1] === "list-panes" && c[3] === "=ib-test01:", result: makeSpawnResult(0, "3000\n") },
@@ -498,7 +498,12 @@ describe("isWatchdogProcess", () => {
 describe("isIbWatchProcess", () => {
   test("matches `ib watch`", () => {
     expect(isIbWatchProcess("ib watch")).toBe(true);
+    expect(isIbWatchProcess("./ib watch")).toBe(true);
     expect(isIbWatchProcess("/usr/local/bin/ib watch")).toBe(true);
+  });
+  test("flat process text cannot supply a path with spaces", () => {
+    expect(isIbWatchProcess("/Users/me/Dev Projects/ib watch")).toBe(false);
+    expect(isWatchdogProcess("/Users/me/Dev Projects/ib watchdog agent-x")).toBe(false);
   });
   test("rejects `ib watchdog` (different command)", () => {
     expect(isIbWatchProcess("ib watchdog agent-foo")).toBe(false);
@@ -639,13 +644,14 @@ describe("gatherOrphans", () => {
     ["indented watchdog with a path", "  /usr/local/bin/ib watchdog agent-x"],
   ])("a multiline agent prompt cannot supply an %s command", async (_case, mention) => {
     const pid = 4242;
-    const command = formatDarwinProcessCommand([
+    const argv = [
       "/opt/homebrew/bin/claude", "--resume", "fixture",
       `Review this output:\n${mention}`,
-    ]);
+    ];
+    const command = formatDarwinProcessCommand(argv);
 
     const tracked = { ...EMPTY_TRACKED, claudePids: new Set([pid]) };
-    stateProcessListCtx.set(async () => [{ pid, command }]);
+    stateProcessListCtx.set(async () => [{ pid, command, argv }]);
     const signalled: number[] = [];
     cleanupSleepCtx.set(async () => {});
     isPidAliveCtx.set(() => true);
@@ -656,6 +662,8 @@ describe("gatherOrphans", () => {
     expect(report.claude_processes).toEqual([]);
     expect(report.watchdog_processes).toEqual([]);
     expect(report.ib_watch_processes).toEqual([]);
+    expect(isIbWatchProcess(command, argv)).toBe(false);
+    expect(isWatchdogProcess(command, argv)).toBe(false);
     expect(isIbWatchProcess(command)).toBe(false);
     expect(isWatchdogProcess(command)).toBe(false);
   });
@@ -854,6 +862,23 @@ describe("gatherOrphans", () => {
     expect(orphans.ib_watch_processes.map((p) => p.pid).sort()).toEqual([5555, 5556]);
   });
 
+  test.each([
+    ["watch", ["ib", "watch"]],
+    ["watch", ["./ib", "watch"]],
+    ["watch", ["/Users/me/Dev Projects/ib", "watch"]],
+    ["watchdog", ["/usr/local/bin/ib", "watchdog", "agent-x"]],
+    ["watchdog", ["/Users/me/Dev Projects/ib", "watchdog", "agent-x"]],
+  ] as const)("discovers an ib %s invocation from argv %j", async (subcommand, args) => {
+    const pid = 4242;
+    const argv = [...args];
+    const command = formatDarwinProcessCommand(argv);
+    stateProcessListCtx.set(async () => [{ pid, command, argv }]);
+
+    const report = await gatherOrphans(EMPTY_TRACKED, new Set());
+    const matches = subcommand === "watch" ? report.ib_watch_processes : report.watchdog_processes;
+    expect(matches).toEqual([{ pid, command }]);
+  });
+
   test("multiple orphan types together", async () => {
     fakeCwdInsideWorktree();
     const tracked: TrackedSets = {
@@ -1032,7 +1057,7 @@ describe("cleanupOrphans", () => {
     });
     // PID-reuse re-check: command lookup must return the original cmd
     // so killProcessGracefully proceeds to SIGKILL.
-    stateProcessCommandCtx.set(async () => "claude --resume x");
+    stateProcessCommandCtx.set(async pid => ({ pid, command: "claude --resume x" }));
 
     const report: OrphanReport = {
       tmux_sessions: [],
@@ -1156,6 +1181,52 @@ describe("cleanupOrphans", () => {
     }
   });
 
+  test.each(["watch", "watchdog"])("re-verifies an ib %s invocation under a path with spaces before SIGKILL", async subcommand => {
+    const pid = 4242;
+    const args = subcommand === "watchdog" ? [subcommand, "agent-x"] : [subcommand];
+    const previous = { pid, command: ["ib", ...args].join(" ") };
+    const report: OrphanReport = {
+      tmux_sessions: [],
+      claude_processes: [],
+      watchdog_processes: subcommand === "watchdog" ? [previous] : [],
+      ib_watch_processes: subcommand === "watch" ? [previous] : [],
+    };
+    let alive = true;
+    isPidAliveCtx.set(() => alive);
+    cleanupSleepCtx.set(async () => {});
+    const signals: (NodeJS.Signals | number)[] = [];
+    killPidCtx.set((_pid, signal) => {
+      signals.push(signal);
+      if (signal === "SIGKILL") alive = false;
+      return true;
+    });
+    const argv = ["/Users/me/Dev Projects/ib", ...args];
+    stateProcessCommandCtx.set(async pid => ({ pid, command: formatDarwinProcessCommand(argv), argv }));
+    const result = await cleanupOrphans(report, EMPTY_TRACKED);
+    expect(signals).toEqual(["SIGTERM", "SIGKILL"]);
+    expect(result.actions[0]?.killed).toBe(true);
+  });
+
+  test.each(["watch", "watchdog"])("refuses SIGKILL when a reused ib %s command has different argv boundaries", async subcommand => {
+    const pid = 4242;
+    const before = { pid, command: `/Users/me/Dev Projects/ib ${subcommand}` };
+    const report: OrphanReport = {
+      tmux_sessions: [],
+      claude_processes: [],
+      watchdog_processes: subcommand === "watchdog" ? [before] : [],
+      ib_watch_processes: subcommand === "watch" ? [before] : [],
+    };
+    isPidAliveCtx.set(() => true);
+    cleanupSleepCtx.set(async () => {});
+    const signals: (NodeJS.Signals | number)[] = [];
+    killPidCtx.set((_pid, signal) => { signals.push(signal); return true; });
+    const argv = [before.command];
+    stateProcessCommandCtx.set(async pid => ({ pid, command: formatDarwinProcessCommand(argv), argv }));
+    const result = await cleanupOrphans(report, EMPTY_TRACKED);
+    expect(signals).toEqual(["SIGTERM"]);
+    expect(result.actions[0]?.error).toContain("PID reuse");
+  });
+
   test.each(["watch", "watchdog"])("PID reuse into a command mentioning ib %s refuses SIGKILL", async subcommand => {
     const pid = 4242;
     const before = { pid, command: `ib ${subcommand}${subcommand === "watchdog" ? " agent-x" : ""}` };
@@ -1169,7 +1240,8 @@ describe("cleanupOrphans", () => {
     cleanupSleepCtx.set(async () => {});
     const signals: (NodeJS.Signals | number)[] = [];
     killPidCtx.set((_pid, signal) => { signals.push(signal); return true; });
-    stateProcessCommandCtx.set(async () => `claude --resume live Read this: ${before.command}`);
+    const argv = ["claude", "--resume", "live", `Read this: ${before.command}`];
+    stateProcessCommandCtx.set(async pid => ({ pid, command: formatDarwinProcessCommand(argv), argv }));
     const result = await cleanupOrphans(report, EMPTY_TRACKED);
     expect(signals).toEqual(["SIGTERM"]);
     expect(result.actions[0]?.error).toContain("PID reuse");
@@ -1184,7 +1256,7 @@ describe("cleanupOrphans", () => {
       return true;
     });
     // After SIGTERM, the PID was reused by `vim` — kernel recycled it.
-    stateProcessCommandCtx.set(async () => "vim some-other-file.txt");
+    stateProcessCommandCtx.set(async pid => ({ pid, command: "vim some-other-file.txt" }));
 
     const report: OrphanReport = {
       tmux_sessions: [],
@@ -1236,7 +1308,7 @@ describe("cleanupOrphans", () => {
     });
     // The reader reports a different (but still claude --resume) cmd — argv matcher
     // would say "still claude, fine" but cwd is OUTSIDE every registered repo.
-    stateProcessCommandCtx.set(async () => "claude --resume my-personal");
+    stateProcessCommandCtx.set(async pid => ({ pid, command: "claude --resume my-personal" }));
     readProcessCwdCtx.set(async () => "/Users/me/Documents/notes");
 
     const report: OrphanReport = {
@@ -1291,7 +1363,7 @@ describe("cleanupOrphans", () => {
       }
       return makeSpawnResult(1);
     });
-    stateProcessCommandCtx.set(async () => "claude --resume stale");
+    stateProcessCommandCtx.set(async pid => ({ pid, command: "claude --resume stale" }));
     stateProcessListCtx.set(async () => killedSession
       ? [{ pid: 1111, command: "claude --resume good" }]
       : [

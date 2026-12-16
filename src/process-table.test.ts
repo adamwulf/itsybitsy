@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import {
   formatDarwinProcessCommand,
   parseDarwinProcessArguments, parseDarwinProcessTable, parseDarwinProcessStart,
-  readChildPids, readProcessArgv, readProcessArgv0, readProcessCommand, readProcessCommands, readProcessCommandSync, readProcessParent,
+  readChildPids, readProcessArgv, readProcessArgv0, readProcessCommand, readProcessCommandRecord, readProcessCommands, readProcessCommandSync, readProcessParent,
   readProcessParents, readProcessParentsAsync, readProcessStart, readProcessStarts, readProcessTable,
 } from "./process-table";
 import { waitFor } from "./test-utils";
@@ -29,7 +29,6 @@ test.skipIf(process.platform !== "darwin")("reads the kernel start time for live
   const start = readProcessStart(process.pid);
   expect(start).not.toBeNull();
   expect(Math.abs(start! - expected)).toBeLessThan(5);
-  expect(readProcessStart(1)).toBeGreaterThan(0);
   expect(readProcessStart(0x7fffffff)).toBeNull();
 });
 
@@ -88,16 +87,19 @@ test.skipIf(process.platform !== "darwin")("reads live command arguments and ker
 });
 
 test.skipIf(process.platform !== "darwin")("child lookups find an owned child and skip the caller and its ancestors", async () => {
-  const child = Bun.spawn(["/bin/bash", "-c", "exec -a /fixture/bin/claude /bin/cat"], {
+  const argv0 = "/fixture/Dev Projects/claude";
+  const child = Bun.spawn(["/bin/bash", "-c", 'exec -a "$1" /bin/cat', "fixture", argv0], {
     stdin: "pipe", stdout: "ignore", stderr: "ignore",
   });
   const record = { pid: child.pid, ppid: process.pid, started: null, name: "cat" };
   try {
-    await waitFor(() => readProcessArgv(child.pid)?.[0] === "/fixture/bin/claude", {
+    await waitFor(() => readProcessArgv(child.pid)?.[0] === argv0, {
       message: "cat to exec with the fixture argv0",
     });
-    expect(readProcessArgv0(record)).toBe("/fixture/bin/claude");
-    expect(await readChildPids(process.pid, "/fixture/bin/claude")).toContain(child.pid);
+    expect(readProcessStart(child.pid)).toBeGreaterThan(0);
+    expect(readProcessArgv0(record)).toBe(argv0);
+    expect(await readProcessCommandRecord(child.pid)).toEqual({ pid: child.pid, command: argv0, argv: [argv0] });
+    expect(await readChildPids(process.pid, argv0)).toContain(child.pid);
     expect(await readChildPids(process.pid)).toContain(child.pid);
 
     const parent = process.ppid;

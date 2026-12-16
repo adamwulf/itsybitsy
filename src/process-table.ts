@@ -1,13 +1,15 @@
 /**
  * Process inspection. Snapshots and individual records carry PID, parent PID,
  * start time in whole epoch seconds, and the kernel's short process name.
- * Arguments are read separately so an unreadable command line
- * does not hide a process from its ancestry. A null observation means the
- * process disappeared or the requested information could not be read.
+ * Arguments and environment are read separately so an unreadable command
+ * line does not hide a process from its ancestry. A null observation means
+ * the process disappeared or the requested information could not be read.
  * Darwin command strings join argv with spaces. Only C0 controls, DEL and C1
  * controls are escaped (\t, \n, \r or octal) so printable Unicode paths
  * survive verbatim and control characters cannot start new output lines.
- * Darwin uses kernel sysctl reads. The other platforms retain their ps backend.
+ * Darwin reads records and argv through sysctl. Cwd lookups use lsof on
+ * macOS, and the denial collector uses the libproc subsecond birth reader.
+ * Other platforms retain their ps backend and existing cwd readers.
  */
 import { dlopen, FFIType, ptr, read } from "bun:ffi";
 import { constants } from "node:os";
@@ -45,6 +47,8 @@ export interface ProcessRecord {
 export interface ProcessCommand {
   pid: number;
   command: string;
+  /** Original argument boundaries when the reader can provide them. */
+  argv?: string[];
 }
 
 function validPid(pid: number): boolean {
@@ -221,9 +225,9 @@ export function formatDarwinProcessCommand(argv: string[]): string {
   });
 }
 
-function readDarwinProcessCommand(pid: number): string | null {
+function readDarwinProcessCommand(pid: number): ProcessCommand | null {
   const argv = readProcessArgv(pid);
-  return argv && formatDarwinProcessCommand(argv);
+  return argv && { pid, command: formatDarwinProcessCommand(argv), argv };
 }
 
 export function processHasEnvironmentEntry(pid: number, entry: string): boolean {
@@ -380,16 +384,22 @@ function processCommandArgs(pid: number, wide: boolean): string[] {
 
 export function readProcessCommandSync(pid: number): string | null {
   if (!validPid(pid)) return null;
-  if (process.platform === "darwin") return readDarwinProcessCommand(pid);
+  if (process.platform === "darwin") return readDarwinProcessCommand(pid)?.command ?? null;
   const result = Bun.spawnSync(processCommandArgs(pid, true), { stderr: "ignore" });
   return result.exitCode === 0 ? result.stdout.toString().trim() : null;
 }
 
 export async function readProcessCommand(pid: number, wide = false): Promise<string | null> {
+  return (await readProcessCommandRecord(pid, wide))?.command ?? null;
+}
+
+/** A command line and its argument boundaries when available. */
+export async function readProcessCommandRecord(pid: number, wide = false): Promise<ProcessCommand | null> {
   if (!validPid(pid)) return null;
   if (process.platform === "darwin") return readDarwinProcessCommand(pid);
   const result = await runCmd(spawnProcess, processCommandArgs(pid, wide));
-  return result.exitCode === 0 ? (wide ? result.stdout : result.stdout.split("\n", 1)[0]!.trim()) : null;
+  if (result.exitCode !== 0) return null;
+  return { pid, command: wide ? result.stdout : result.stdout.split("\n", 1)[0]!.trim() };
 }
 
 /** Read all command lines. Unreadable individual Darwin processes are skipped. */
@@ -399,8 +409,8 @@ export async function readProcessCommands(wide = false): Promise<ProcessCommand[
     if (!processes) throw new Error("Cannot read process table");
     const commands: ProcessCommand[] = [];
     for (const pid of processes.keys()) {
-      const command = readDarwinProcessCommand(pid);
-      if (command) commands.push({ pid, command });
+      const process = readDarwinProcessCommand(pid);
+      if (process?.command) commands.push(process);
     }
     return commands;
   }
@@ -430,7 +440,7 @@ export async function readChildPids(parent: number, match?: string, spawn: Spawn
     }
     const pattern = match === undefined ? null : new RegExp(match);
     return [...records.values()]
-      .filter(row => row.ppid === parent && !callerChain.has(row.pid) && (!pattern || pattern.test(readDarwinProcessCommand(row.pid) ?? "")))
+      .filter(row => row.ppid === parent && !callerChain.has(row.pid) && (!pattern || pattern.test(readDarwinProcessCommand(row.pid)?.command ?? "")))
       .map(row => row.pid)
       .sort((a, b) => a - b);
   }

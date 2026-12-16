@@ -48,6 +48,9 @@ function fixture(options: {
       const line = cmd.join(" ");
       if (line.includes("merge-base")) return { stdout: BASE, stderr: "", exitCode: 0 };
       if (line.includes("for-each-ref")) return { stdout: "refs/heads/main\n", stderr: "", exitCode: 0 };
+      if (line.includes("rev-parse --verify --quiet --end-of-options")) {
+        return options.localTarget?.free === false ? { stdout: "", stderr: "", exitCode: 1 } : { stdout: `${cmd.at(-1)}\n`, stderr: "", exitCode: 0 };
+      }
       if (line.includes("cat-file")) return options.localTarget?.free === false ? { stdout: "", stderr: "", exitCode: 128 } : { stdout: "commit\n", stderr: "", exitCode: 0 };
       if (line.includes("branch --list")) return { stdout: "", stderr: "", exitCode: 0 };
       if (line.startsWith("tmux")) return { stdout: "", stderr: `can't find session: ${cmd.at(-1)}`, exitCode: 1 };
@@ -372,6 +375,14 @@ describe("runMove", () => {
       "The move itself would still be refused:", "  laptop-b: An agent worker-1 is already active in app"].join("\n"));
     expect(older.carries).toEqual([]);
     expect(parseMoveArgs(["worker-1", "laptop-b", "--check", "--commits"])).toEqual({ error: `--check and --commits do not go together\n${MOVE_USAGE}` });
+  });
+
+  test("a pull from an agent's machine that sent no history sample names the ib there, or this machine's ib watch", async () => {
+    const facts = { id: "worker-9", nickname: null, agentType: "worker", repo: "app", base: BASE };
+    const { deps, carries } = fixture({ replies: { "laptop-b": ok({ problems: [], warnings: [], agent: facts }) } });
+    expect((await runMove(["laptop-b/worker-9", "laptop-a", "--commits"], deps)).stderr)
+      .toBe("laptop-b runs an ib without move bundles, or this machine's ib watch predates them: update ib there, or restart ib watch here");
+    expect(carries).toEqual([]);
   });
 
   test("Ctrl-C once the carry is handed to ib watch says the commits may have landed", async () => {

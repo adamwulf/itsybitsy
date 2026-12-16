@@ -38,11 +38,13 @@ export async function sampleBaseHistory(run: RunCommand, gitDir: string, base: s
 }
 
 /**
- * Whether `repoPath` has commit `commit`, that very object (a tag naming a
- * commit is not one), asked without fetching it (the caller's env turns lazy
- * fetching off).
+ * Whether `repoPath` has commit `commit`, that very object: not a tag naming
+ * a commit, nor a longer id that a 40-digit one abbreviates in a SHA-256
+ * repo. Asked without fetching it (the caller's env turns lazy fetching off).
  */
 export async function hasCommit(run: RunCommand, repoPath: string, commit: string, signal?: AbortSignal): Promise<boolean> {
+  const full = await run(["git", "-C", repoPath, "rev-parse", "--verify", "--quiet", "--end-of-options", commit], signal);
+  if (full.exitCode !== 0 || full.stdout.trim() !== commit) return false;
   const typed = await run(["git", "-C", repoPath, "cat-file", "-t", commit], signal);
   return typed.exitCode === 0 && typed.stdout.trim() === "commit";
 }
@@ -130,24 +132,32 @@ export async function createAgentBundle(run: RunCommand, repoPath: string, id: s
   return { head, empty: false };
 }
 
+/** The longest bundle header a move reads: one branch and its few prerequisites take well under it. */
+const MAX_BUNDLE_HEADER_BYTES = 64 * 1024;
+
 /**
- * Whether bundle `file` says it leaves objects out (a v3 `@filter` line):
- * the receiving repo would record a promisor pack for them. A move never
- * makes one.
+ * Refuse bundle `file` unless its whole header (up to its first blank line)
+ * fits in {@link MAX_BUNDLE_HEADER_BYTES} and says nothing is left out (no v3
+ * `@filter` line): for a filtered bundle the receiving repo would record a
+ * promisor pack. A move never makes one.
  */
-async function isFilteredBundle(file: string): Promise<boolean> {
+async function checkBundleHeader(file: string, id: string): Promise<void> {
   const handle = await open(file, "r");
+  let text: string;
   try {
-    const { buffer, bytesRead } = await handle.read(Buffer.alloc(64 * 1024), 0, 64 * 1024, 0);
-    // The header ends at its first blank line; the pack follows.
-    const header = buffer.subarray(0, bytesRead).toString("latin1").split("\n\n")[0]!;
-    return header.split("\n").some(line => line.startsWith("@filter"));
+    const { buffer, bytesRead } = await handle.read(Buffer.alloc(MAX_BUNDLE_HEADER_BYTES), 0, MAX_BUNDLE_HEADER_BYTES, 0);
+    text = buffer.subarray(0, bytesRead).toString("latin1");
   } finally { await handle.close(); }
+  const end = text.indexOf("\n\n");
+  if (end < 0) throw new Error(`The bundle of ${id} has no header this ib reads`);
+  if (text.slice(0, end).split("\n").some(line => line.startsWith("@filter"))) throw new Error(`The bundle of ${id} leaves objects out`);
 }
 
 export interface ImportOptions {
   /** The head the other machine announced; a bundle that holds another is refused before anything is stored. */
   expectedHead?: string;
+  /** The commit the bundle was asked to start after: the head must have it in its history. */
+  shared?: string;
   /**
    * Run before anything is stored and again right before the ref is
    * updated: a pairing or requester that is gone throws.
@@ -167,7 +177,7 @@ export interface ImportOptions {
  */
 export async function importAgentBundle(run: RunCommand, repoPath: string, id: string, file: string, options: ImportOptions = {},
   signal?: AbortSignal): Promise<string> {
-  if (await isFilteredBundle(file)) throw new Error(`The bundle of ${id} leaves objects out`);
+  await checkBundleHeader(file, id);
   if ((await run(["git", "-C", repoPath, "bundle", "verify", "-q", file], signal)).exitCode !== 0) {
     throw new Error("The bundle starts from commits this repo does not have");
   }
@@ -181,11 +191,16 @@ export async function importAgentBundle(run: RunCommand, repoPath: string, id: s
   }
   if (!await hasCommit(run, repoPath, head, signal)) throw new Error(whole);
   if ((await run(["git", "-C", repoPath, "rev-list", "--objects", "--quiet", head, "--not", "--all"], signal)).exitCode !== 0) throw new Error(whole);
+  if (options.shared !== undefined && await isAncestor(run, repoPath, options.shared, head, signal) !== 0) {
+    throw new Error(`The commits of ${id} do not follow from ${options.shared.slice(0, 10)}`);
+  }
   await options.allowed?.();
   signal?.throwIfAborted();
   const target = incomingCommitsRef(id);
-  // No reference-transaction hook: a carry writes this one ref and nothing else.
-  if ((await run(["git", "-c", "core.hooksPath=/dev/null", "-C", repoPath, "update-ref", target, head], signal)).exitCode !== 0) {
+  // No reference-transaction hook: a carry writes this one ref and nothing
+  // else. Not stopped once begun (it takes milliseconds): a kill mid-update
+  // would leave the ref's lock file behind and refuse the next carry.
+  if ((await run(["git", "-c", "core.hooksPath=/dev/null", "-C", repoPath, "update-ref", target, head])).exitCode !== 0) {
     throw new Error(`Could not keep the commits of ${id} as ${target}`);
   }
   return head;

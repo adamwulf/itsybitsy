@@ -212,15 +212,16 @@ describe("checkMoveSource", () => {
 
 describe("checkMoveTarget", () => {
   const facts: MoveAgentFacts = { id: "worker-1", nickname: "builder", agentType: "worker", repo: "APP", base: BASE, history: [] };
+  const revParse = (commit: string) => `git -C ${REPO.path} rev-parse --verify --quiet --end-of-options ${commit}`;
   const catFile = `git -C ${REPO.path} cat-file -t ${BASE}`;
   const branch = `git -C ${REPO.path} for-each-ref --format=%(refname) refs/heads/agent`;
   const tmux = "tmux has-session -t =itsybitsy-rid-worker-1:";
-  const ready = { [catFile]: { stdout: "commit\n", exitCode: 0 }, [branch]: { exitCode: 0 } };
+  const ready = { [revParse(BASE)]: { stdout: `${BASE}\n`, exitCode: 0 }, [catFile]: { stdout: "commit\n", exitCode: 0 }, [branch]: { exitCode: 0 } };
 
   test("a free id in the same registered repo with the merge base present is ready, the repo matched ignoring case", async () => {
     const { deps: d, ran } = deps({ commands: ready });
     expect(await checkMoveTarget(facts, d)).toEqual({ problems: [], warnings: [], shared: BASE });
-    expect(ran).toEqual([branch, tmux, catFile]);
+    expect(ran).toEqual([branch, tmux, revParse(BASE), catFile]);
   });
 
   test("an unregistered repo is the only problem: nothing else can be checked", async () => {
@@ -271,14 +272,18 @@ describe("checkMoveTarget", () => {
     const older = "a".repeat(40);
     const oldest = "b".repeat(40);
     const has = (commit: string) => `git -C ${REPO.path} cat-file -t ${commit}`;
-    const carried = deps({ commands: { [branch]: { exitCode: 0 }, [has(oldest)]: { stdout: "commit\n", exitCode: 0 } } });
+    const carried = deps({ commands: {
+      [branch]: { exitCode: 0 }, [revParse(oldest)]: { stdout: `${oldest}\n`, exitCode: 0 }, [has(oldest)]: { stdout: "commit\n", exitCode: 0 },
+    } });
     expect(await checkMoveTarget({ ...facts, history: [older, oldest] }, carried.deps)).toEqual({
       problems: [],
       warnings: [`app here lacks the agent's merge base ${BASE.slice(0, 10)}: a move carries it, with the commits after ${oldest.slice(0, 10)}`],
       shared: oldest,
     });
     // Newest first, and no further once one is found.
-    expect(carried.ran.filter(command => command.includes("cat-file"))).toEqual([catFile, has(older), has(oldest)]);
+    // An id this repo does not resolve to itself is not looked up further.
+    expect(carried.ran.filter(command => command.includes("rev-parse --verify"))).toEqual([revParse(BASE), revParse(older), revParse(oldest)]);
+    expect(carried.ran.filter(command => command.includes("cat-file"))).toEqual([has(oldest)]);
     const unrelated = deps({ commands: { [branch]: { exitCode: 0 } } });
     expect((await checkMoveTarget({ ...facts, history: [older, oldest] }, unrelated.deps)).problems)
       .toEqual([`app here has none of the agent's recent history (its merge base ${BASE.slice(0, 10)} and the commits sampled behind it): pull app first`]);
@@ -340,7 +345,7 @@ describe("checkMoveTarget", () => {
     const { deps: d, ran } = deps({ types: [], commands: { [branch]: { exitCode: 0 } }, claude: false });
     expect(await checkMoveTarget({ ...facts, agentType: null, base: null, nickname: null }, d))
       .toEqual({ problems: [], warnings: ["claude was not found on this machine's PATH"], shared: null });
-    expect(ran).not.toContain(catFile);
+    expect(ran).not.toContain(revParse(BASE));
   });
 });
 
@@ -548,7 +553,7 @@ describe("wire", () => {
     }
     // An ib from before bundles sends its merge base without a sample: the base alone is checked.
     const { history: _, ...older } = facts;
-    expect(parseMoveCheckRequest({ role: "target", agent: older })).toEqual({ role: "target", agent: { ...older, history: [] } });
+    expect(parseMoveCheckRequest({ role: "target", agent: older })).toEqual({ role: "target", agent: older });
   });
 
   test("replies: lines are cleaned and capped, and the agent appears exactly for a source check", () => {

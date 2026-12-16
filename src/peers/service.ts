@@ -1254,7 +1254,8 @@ export class PeerService {
           return carried;
         });
       } finally {
-        await bundle.cleanup();
+        // Not awaited: removing it must not hold the bundle slot.
+        void bundle.cleanup();
       }
     } catch (err) {
       // This ib watch stopping is its own failure, not the paired machine's.
@@ -1276,9 +1277,10 @@ export class PeerService {
       }), {
         signal: transfer?.signal, setTimer: this.deps.setTimer,
         allowed: async () => {
+          if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
+          // After the pairing lookup, so a cancel the CLI recorded meanwhile still counts.
           await transfer?.verifyClient?.();
           transfer?.signal?.throwIfAborted();
-          if (await this.peerName(peerId) === null) throw new Error("Machine is no longer paired");
         },
       });
       active?.ok();

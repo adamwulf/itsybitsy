@@ -163,6 +163,13 @@ describe("the commits a move carries", () => {
       const tag = await git(repo, "rev-parse", "v1");
       await expect(createAgentBundle(run, repo, "worker-1", tag, join(dir, "tag.bundle")))
         .rejects.toThrow(`Commit ${tag.slice(0, 10)} is not in the history of agent/worker-1`);
+      // A pull asked to start after `side` refuses a bundle whose head does not follow from it.
+      await expect(importAgentBundle(run, clone, "worker-1", file, { shared: side }))
+        .rejects.toThrow(`The commits of worker-1 do not follow from ${side.slice(0, 10)}`);
+      // A header whose end this ib does not see is refused before git reads it.
+      const long = join(dir, "long.bundle");
+      await Bun.write(long, `# v2 git bundle\n${`-${"0".repeat(40)} padding\n`.repeat(2000)}`);
+      await expect(importAgentBundle(run, clone, "worker-1", long)).rejects.toThrow("The bundle of worker-1 has no header this ib reads");
       // A bundle that says it leaves objects out is refused before git reads it.
       const filtered = join(dir, "filtered.bundle");
       await Bun.write(filtered, `# v3 git bundle\n@object-format=sha1\n@filter=blob:none\n${head} ${"refs/heads/agent/worker-1"}\n\nPACK`);

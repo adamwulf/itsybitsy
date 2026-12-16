@@ -749,6 +749,19 @@ test("a carry whose ib watch died after claiming it says the receiving machine m
   expect(await Bun.file(join(claimed, "result.json")).json()).toEqual({ ok: false, error: MOVE_COMMITS_INTERRUPTED });
 });
 
+test("a carry whose CLI is gone without a cancel stops, freeing the bundle slot", async () => {
+  const { client, ready, claimed } = await readyRequest();
+  await Bun.write(join(ready, "request.json"), JSON.stringify({ peer: "peer", moveCommits: { direction: "push", repo: "app", id: "w", shared: "a".repeat(40) } }));
+  await createPeerOutboxPoll()(async () => "", () => {}, undefined, undefined, undefined, undefined, undefined, undefined,
+    async (_peer, _request, transfer) => {
+      // The CLI's terminal closes mid-carry: its pid is gone, and no cancel marker was written.
+      isPidAliveCtx.set(pid => pid !== client.pid);
+      await new Promise((_, reject) => transfer.signal!.addEventListener("abort", () => reject(transfer.signal!.reason), { once: true }));
+      return "";
+    });
+  expect(await Bun.file(join(claimed, "result.json")).json()).toEqual({ ok: false, error: "Carry interrupted" });
+});
+
 test("a move check needs ib watch on this machine", async () => {
   expect(await handoffMoveCheck("peer", "laptop-b", { role: "target", agent: MOVE_FACTS }, new AbortController().signal))
     .toMatchObject({ ok: false, exitCode: 1, stderr: "Moving agents needs ib watch running on this machine" });

@@ -86,9 +86,10 @@ export interface MoveAgentFacts {
    * Commits on the merge base's first-parent line at growing distances behind
    * it (`sampleBaseHistory`), newest first; empty without a base. The
    * receiving machine finds the newest of the base and these that it has: a
-   * move carries every commit after it.
+   * move carries every commit after it. Absent from an ib before bundles (or
+   * relayed by an ib watch from before them), which sends the base alone.
    */
-  history: string[];
+  history?: string[];
 }
 
 /** Why the move cannot happen (`problems`), and what would change if it did (`warnings`). */
@@ -352,7 +353,7 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   // starting from the newest of the merge base and its sampled history here.
   let shared: string | null = null;
   if (facts.base !== null) {
-    shared = await newestSharedCommit(deps.run, repo.path, facts.base, facts.history, signal);
+    shared = await newestSharedCommit(deps.run, repo.path, facts.base, facts.history ?? [], signal);
     if (shared === null) {
       problems.push(`${repo.name} here has none of the agent's recent history (its merge base ${facts.base.slice(0, 10)} and the commits sampled behind it): pull ${repo.name} first`);
     } else if (shared !== facts.base) {
@@ -408,11 +409,11 @@ function parseFacts(raw: unknown): MoveAgentFacts | null {
   if (nickname !== null && !isLineText(nickname, MAX_ID_CHARS)) return null;
   if (agentType !== null && (!isLineText(agentType, MAX_ID_CHARS) || agentType.includes("/"))) return null;
   if (base !== null && (typeof base !== "string" || !OBJECT_ID.test(base))) return null;
-  // An ib from before bundles sends no history: the merge base alone, then.
-  const sampled = history ?? [];
-  if (!Array.isArray(sampled) || sampled.length > MAX_SAMPLED_COMMITS || (base === null && sampled.length) ||
-      !sampled.every(commit => typeof commit === "string" && OBJECT_ID.test(commit))) return null;
-  return { id, nickname, agentType, repo, base, history: [...sampled] };
+  // An ib from before bundles sends no history: the merge base alone, then, and the absence is kept.
+  if (history === undefined) return { id, nickname, agentType, repo, base };
+  if (!Array.isArray(history) || history.length > MAX_SAMPLED_COMMITS || (base === null && history.length) ||
+      !history.every(commit => typeof commit === "string" && OBJECT_ID.test(commit))) return null;
+  return { id, nickname, agentType, repo, base, history: [...history] };
 }
 
 /** A `move-check` request, from the trusted link or the peer outbox. Every field is checked before anything is read. */

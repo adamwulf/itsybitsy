@@ -10,6 +10,7 @@ import { importAgentBundle, incomingCommitsRef, type RunCommand } from "./move-c
 import { PEER_CLOSE, PeerErrorReply, requestMoveBundle, requestMoveBundleFetch, serveTrustedConnection } from "./peer-link";
 import { encodeFrameHeader } from "./send-frame";
 import { createFakeClock, createMemoryLink } from "./test-pair-transport";
+import { waitFor } from "../test-utils";
 
 const ID_A = "a1".repeat(32);
 const ID_B = "b2".repeat(32);
@@ -120,13 +121,43 @@ describe("carrying commits over the trusted link", () => {
         await stream.writeAll(new Uint8Array(await Bun.file(bundle.file!).arrayBuffer()));
         await stream.finish();
         const reply = await stream.readToEnd(4096);
-        // A newline first (JSON whitespace), then the reply.
-        expect(reply[0]).toBe(0x0a);
+        // Progress spaces while the body arrived, then a newline (all JSON whitespace), then the reply.
+        expect(reply[reply.findIndex(byte => byte !== 0x20)]).toBe(0x0a);
         expect(JSON.parse(new TextDecoder().decode(reply))).toEqual({ op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") });
       } finally { await bundle.cleanup(); }
     } finally {
       side.link.a.close(PEER_CLOSE.done, "done");
       await side.done;
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("progress markers while the body arrives keep a slow push alive past the sender's 60 s wait", async () => {
+    const link = createMemoryLink(ID_A, ID_B);
+    const clock = createFakeClock();
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "ib-move-bundle-link-")));
+    try {
+      // 4 KiB: the sender allows one marker per KiB received, and one more.
+      await Bun.write(join(dir, "0"), "b".repeat(4096));
+      const head = "d".repeat(40);
+      let progress = 0;
+      const pushed = requestMoveBundle(link.a, { op: MOVE_BUNDLE_OP, repo: "app", id: "worker-1", size: 4096, sha256: "0".repeat(64) },
+        dir, "laptop-b", clock.setTimer, { onProgress: () => { progress++; } }).catch((err: Error) => err);
+      // The far end has the request; its last window is still arriving: a marker every 30 s, 90 s in all.
+      const far = await link.b.acceptBi();
+      await far.readToEnd(8192);
+      for (let n = 0; n < 3; n++) {
+        const before = progress;
+        await far.writeAll(Uint8Array.of(0x20));
+        // Each marker is a progress report on the sending side, and starts its wait again.
+        await waitFor(() => progress > before);
+        clock.advance(30_000);
+      }
+      await far.writeAll(new TextEncoder().encode(`\n${JSON.stringify({ op: MOVE_BUNDLE_OP, ok: true, head, ref: incomingCommitsRef("worker-1") })}`));
+      await far.finish();
+      expect(await pushed).toEqual({ head, ref: incomingCommitsRef("worker-1") });
+    } finally {
+      link.a.close(PEER_CLOSE.done, "done");
       await rm(dir, { recursive: true, force: true });
     }
   });

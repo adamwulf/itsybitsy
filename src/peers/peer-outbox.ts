@@ -3,6 +3,7 @@ import { MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, MOVE_CHECK_TIMEOUT_MS, 
 import { parseMoveCommitsRequest, type MoveCommitsRequest } from "./move-bundle";
 import { incomingCommitsRef } from "./move-commits";
 import { requestLookup } from "../request-lookup";
+import { isPidAliveCtx } from "../agents";
 import { transferOwnerState, type TransferOwner, finishRecovery, inspectTransferDirectory, reclaimTransfer, safeTransferParent, sweepEntries, sweepTransferDirectory, transferDirectoryBatch, writeTransferOwner, stagingOwnerStart } from "./transfer-owner";
 import { cancellationPoll, cancellationMarkerExists, trackSendCleanup, warnSendCleanup } from "../send-cleanup";
 import type { StageRemoteFiles } from "./remote-attachments";
@@ -534,6 +535,11 @@ export function createPeerOutboxPoll(now = () => performance.now()) {
             const onProgress = (n: number) => { bytes = n; sequence++; };
             const tick = () => {
               if (!ownsEndpoint()) controller.abort(new Error("Send cancelled"));
+              // A carry whose CLI is gone without a cancel (its terminal closed)
+              // stops: it holds this watch's one bundle slot while it runs.
+              if (moveCommits !== undefined && submitter.owner && !isPidAliveCtx.fn(submitter.owner.pid)) {
+                controller.abort(new Error("Carry interrupted"));
+              }
               checkCancel();
               if (writing || sequence === recorded) return;
               const next = sequence;

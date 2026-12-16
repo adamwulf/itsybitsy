@@ -225,9 +225,11 @@ async function carryCommits(deps: MoveCliDeps, signal: AbortSignal, carrying: Ca
   const cannot = (reason: string) => fail([`The commits of ${id} cannot be carried from ${from.name} to ${to.name}: ${reason}`, ...refused].join("\n"));
   // A receiving half from an ib before bundles names no shared commit at
   // all; so does this machine's ib watch from before them, which rebuilds the reply.
-  if (shared === undefined) {
-    return fail(`${to.name} runs an ib without move bundles, or this machine's ib watch predates them: update ib there, or restart ib watch here`);
-  }
+  const oldIb = (machine: string) =>
+    fail([`${machine} runs an ib without move bundles, or this machine's ib watch predates them: update ib there, or restart ib watch here`, ...refused].join("\n"));
+  if (shared === undefined) return oldIb(to.name);
+  // The agent's machine (or this machine's ib watch, relaying it) sent no history sample: the same, on that side.
+  if (facts.history === undefined) return oldIb(from.name);
   // Its reason (none of the agent's recent history there) is among the move's problems.
   if (shared === null) return cannot(`${to.name} named no commit to start a bundle from`);
   // Only a commit the agent's machine offered: the merge base or its sample.

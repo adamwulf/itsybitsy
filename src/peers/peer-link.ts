@@ -64,7 +64,7 @@ import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import { hashFile } from "./attachment-manifest";
 import {
-  MOVE_BUNDLE_FETCH_OP, MOVE_BUNDLE_OP, parseCarriedCommits, parseMoveBundleHeader, parseMoveBundleRequest,
+  MOVE_BUNDLE_FETCH_OP, MOVE_BUNDLE_OP, MOVE_BUNDLE_PROGRESS_BYTE, MOVE_BUNDLE_PROGRESS_INTERVAL_MS, parseCarriedCommits, parseMoveBundleHeader, parseMoveBundleRequest,
   type BuiltBundle, type CarriedCommits, type MoveBundleHeader, type MoveBundleRequest,
 } from "./move-bundle";
 import { MAX_MOVE_BUNDLE_BYTES, OBJECT_ID as COMMIT_ID } from "./move-commits";
@@ -119,6 +119,7 @@ export const PEER_REQUEST_TIMEOUT_MS = 30_000;
 const RESPONDER_START_TIMEOUT_MS = 25_000;
 const BODY_RECEIVED = Uint8Array.of(0x0a);
 const PUBLISH_PROGRESS = Uint8Array.of(AGENT_TYPE_PUBLISH_PROGRESS_BYTE);
+const MOVE_BUNDLE_PROGRESS = Uint8Array.of(MOVE_BUNDLE_PROGRESS_BYTE);
 /**
  * "Files received": the first byte of a framed new-agent's reply once the
  * responder has received, verified and committed every body, before it spawns.
@@ -1418,6 +1419,8 @@ export function requestMoveBundle(conn: PairConnection, header: MoveBundleHeader
     malformed: "Malformed move-bundle reply",
   }), {
     ...transfer, setTimer, filesDir, files: [{ size: header.size } as AttachmentEntry],
+    // The receiver's markers while the body arrives: at most one per received chunk.
+    replyProgress: { byte: MOVE_BUNDLE_PROGRESS_BYTE, maxCount: Math.ceil(header.size / 1024) + 1, idleTimeoutMs: IDLE_TIMEOUT_MS },
     unknownAfterFin: `outcome unknown — check ${machine}`,
     // A cancel leaves the stream to settle; the connection's other streams keep going.
     onAbortedStream: stopped => { void stopped.catch(() => {}); },
@@ -1779,7 +1782,7 @@ async function clientExchange<T>(conn: PairConnection, bytes: Uint8Array | [head
         let offset = 0;
         while (chunk[offset] === replyProgress.byte) offset++;
         progressCount += offset;
-        if (progressCount > replyProgress.maxCount) throw new Error("Too many agent type publish progress markers");
+        if (progressCount > replyProgress.maxCount) throw new Error("Too many progress markers in the reply");
         chunk = chunk.subarray(offset);
         if (!chunk.length) {
           options.onProgress?.(sent);
@@ -2724,14 +2727,26 @@ async function serveRequest(conn: PairConnection, stream: PairStream, from: stri
           const transfer = deps.transfers?.begin({
             peerId: conn.remoteId, peerName: acceptedPeerName, op: MOVE_BUNDLE_OP, direction: "from", files: 1, bytes: header.size,
           });
+          // While the body arrives, a space now and then (JSON whitespace in
+          // the reply) starts the sender's wait again: on a slow link the last
+          // stream window can take longer than that wait to arrive.
+          const now = deps.now ?? Date.now;
+          let nextMarkAt = -Infinity;
+          let marking = Promise.resolve();
+          const mark = () => {
+            const at = now();
+            if (at < nextMarkAt) return;
+            nextMarkAt = at + MOVE_BUNDLE_PROGRESS_INTERVAL_MS;
+            marking = marking.then(() => writeWithProgress(stream, MOVE_BUNDLE_PROGRESS, deps.setTimer, signal)).catch(() => {});
+          };
           try {
             // The ref changes only while the pairing holds (receiveMoveBundle asks
-            // right before). Once the body is in, a newline (JSON whitespace in
-            // the reply) starts the sender's wait again for the store, which a
-            // slow link's last window can otherwise use up.
-            const carried = await deps.receiveMoveBundle(header, reader, { ...options, signal, onProgress: bytes => transfer?.progress(bytes) },
+            // right before). Once the body is in, a newline starts the sender's
+            // wait again for the store.
+            const carried = await deps.receiveMoveBundle(header, reader,
+              { ...options, signal, onProgress: bytes => { transfer?.progress(bytes); mark(); } },
               async () => await readPeerName() !== null,
-              () => writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal));
+              async () => { await marking; await writeWithProgress(stream, BODY_RECEIVED, deps.setTimer, signal); });
             transfer?.ok();
             reply = encodeJson({ op: MOVE_BUNDLE_OP, ok: true, ...carried });
             deps.log(`peer link: ${singleLine(acceptedPeerName)} carried the commits of ${header.id} into ${header.repo} (${carried.head.slice(0, 10)})`);

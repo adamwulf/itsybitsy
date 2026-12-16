@@ -3212,7 +3212,9 @@ export async function main() {
       break;
     }
     case "move": {
-      // A check only (SPEC §20.4 "Moving agents"); never loads the iroh addon.
+      // A check, or with --commits a carry that writes objects and a hidden ref
+      // on the receiving machine (SPEC §20.4 "Moving agents", "Carrying
+      // commits"); ib watch does the peer work, so this never loads the iroh addon.
       const { localMoveCliDeps, runMove } = await import("./peers/cli-move");
       const controller = new AbortController();
       const interrupt = () => controller.abort();

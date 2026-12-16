@@ -311,8 +311,8 @@ describe("qualified agent addresses", () => {
   test("the system coordinator discovers a paired machine and its agents under the send address", async () => {
     const system = join(cli.home, ".itsybitsy");
     const peerId = "ab".repeat(32);
-    const displayName = "Laptop B";
-    const machine = "laptop-b";
+    const displayName = "💻 Laptop B";
+    const machine = "-laptop-b";
     const cwd = system;
     const ancestry = { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true };
     await Bun.write(join(system, ".claude", "settings.local.json"), JSON.stringify({ permissions: { allow: ["Bash(ib:*)"] } }));
@@ -331,9 +331,36 @@ describe("qualified agent addresses", () => {
     const agents = await cli.run(["list"], { cwd, ancestry });
     expect(agents.exitCode).toBe(0);
     expect(agents.stdout).toContain(`${machine}/remote/remote-id`);
-    expect((await resolveSendTarget(`${machine}/@system`, [], cwd)).remote).toEqual({
-      peer: peerId, target: { kind: "system" },
-    });
+    const received: { peer: string; header: SendHeader }[] = [];
+    const poll = createPeerOutboxPoll();
+    let flight: Promise<void> | undefined;
+    const timer = setInterval(() => {
+      flight ??= poll(async (peer, header) => {
+        received.push({ peer, header });
+        return header.id;
+      }, () => {}).finally(() => { flight = undefined; });
+    }, 20);
+    try {
+      const result = await cli.run(["send", `${machine}/@system`, "hello"], { cwd, ancestry });
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout.trim()).toBe("Sent to @system");
+      expect(received).toMatchObject([{ peer: peerId, header: {
+        from: { kind: "system" }, target: { kind: "system" }, message: "hello",
+      } }]);
+    } finally {
+      clearInterval(timer);
+      await flight;
+    }
+  });
+
+  test("the Claude coordinator's peer list deny covers equivalent shell spellings", async () => {
+    const cwd = join(cli.home, ".itsybitsy");
+    await Bun.write(join(cwd, ".claude", "settings.local.json"), JSON.stringify({
+      permissions: { allow: ["Bash(ib:*)"], deny: ["Bash(ib peer list)"] },
+    }));
+    for (const command of ["ib peer list", "ib 'peer' 'list'", "ib  peer  list"]) {
+      expect(await dispatchHook("claude", "@system", command, cwd)).toMatchObject({ decision: "deny" });
+    }
   });
 
   test("remote sends resolve qualified targets while bare lifecycle targets stay local", async () => {

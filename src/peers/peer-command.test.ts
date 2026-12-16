@@ -86,6 +86,23 @@ describe("ib peer (CLI)", () => {
     expect(result.stderr).toContain("peers.json: not valid JSON");
   });
 
+  test("the peer CLI checks agent callers independently of the shell hook", async () => {
+    const cwd = join(cli.home, ".itsybitsy");
+    const ancestry = { pid: 300, parents: [[300, 200], [200, 1]] as [number, number][], systemPanePid: 200, identityCurrent: true };
+    const repo = await cli.addRepo("agent-peer-access");
+    const { sessionCwd } = await cli.addAgent(repo, "peer-worker");
+    for (const [args, options] of [
+      [["list"], { cwd: sessionCwd }],
+      [["id"], { cwd, ancestry }],
+      [["list", "--unknown"], { cwd, ancestry }],
+    ] as const) {
+      const result = await cli.run(["peer", ...args], options);
+      expect(result.exitCode, args.join(" ")).toBe(1);
+      expect(result.stderr).toContain("Only the user can run");
+    }
+    expect(await Bun.file(peerSecretKeyFile()).exists()).toBe(false);
+  });
+
   test("ib peer remove <name> removes that peer", async () => {
     await seedPeers();
     const result = await cli.run(["peer", "remove", "alpha"]);

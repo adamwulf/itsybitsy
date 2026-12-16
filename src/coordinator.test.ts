@@ -67,6 +67,7 @@ import {
   shouldDeferSystemCoordinatorDelivery,
 } from "./coordinator";
 import { processStartEpochSecondsCtx } from "./agents";
+import { bounceProcessCtx } from "./coordinator";
 import { SYSTEM_CODEX_LAUNCH_ENV, systemCodexNonceCtx, systemCodexProcessTableCtx } from "./peers/remote-start-caller";
 import { lmStudioSpawnCtx } from "./lmstudio";
 import { encodeClaudeProjectPath } from "./auto-compact";
@@ -3342,22 +3343,11 @@ describe("bounceWatch", () => {
   let signalled: [number, NodeJS.Signals | number][];
   const markerPath = () => join(tmpDir, "coordinator-bounce.json");
 
-  // `ps` answers from this table: `-o pid=,command= -A` lists every process,
-  // `-o <field>= -p <pid>` reads one; other PIDs are gone.
-  function stubPs(processes: Record<number, { command: string; ppid?: number }>): void {
-    coordinatorSpawnCtx.set((cmd: string[], _opts?: any) => {
-      let value: string | undefined;
-      if (cmd[0] === "ps" && cmd.includes("-A")) {
-        value = Object.entries(processes).map(([pid, proc]) => `${pid.padStart(5)} ${proc.command}`).join("\n");
-      } else if (cmd[0] === "ps") {
-        const proc = processes[Number(cmd[cmd.length - 1])];
-        value = proc === undefined ? undefined : cmd[2] === "ppid=" ? String(proc.ppid ?? 1) : proc.command;
-      }
-      return {
-        stdout: mockStream(value === undefined ? "" : value + "\n"),
-        stderr: emptyStream(),
-        exited: Promise.resolve(value === undefined ? 1 : 0),
-      };
+  function stubProcesses(processes: Record<number, { command: string; ppid?: number }>): void {
+    bounceProcessCtx.set({
+      list: async () => Object.entries(processes).map(([pid, proc]) => ({ pid: Number(pid), command: proc.command })),
+      parent: async pid => processes[pid] ? processes[pid].ppid ?? 1 : null,
+      command: async pid => processes[pid]?.command ?? null,
     });
   }
   const BOUNCE_SH = { command: "/bin/bash ./bounce.sh" };
@@ -3376,7 +3366,7 @@ describe("bounceWatch", () => {
   afterEach(async () => {
     const { killPidCtx } = await import("./agents");
     killPidCtx.reset();
-    coordinatorSpawnCtx.reset();
+    bounceProcessCtx.reset();
     resetCoordinatorHome();
     await rm(tmpDir, { recursive: true, force: true });
   });
@@ -3384,7 +3374,7 @@ describe("bounceWatch", () => {
   // No coordinator.refs is written here: the dashboard's own `x` and /restart
   // drop its refs entry, so bounceWatch must find ib watch without it.
   test("sends BOUNCE_SIGNAL to the ib watch bounce.sh started and writes the marker", async () => {
-    stubPs({
+    stubProcesses({
       111: { command: "./ib watch", ppid: 100 },
       100: BOUNCE_SH,
       333: { command: "/usr/bin/vim notes.txt" },
@@ -3404,7 +3394,7 @@ describe("bounceWatch", () => {
   });
 
   test("fails without signalling or writing the marker when no ib watch is running", async () => {
-    stubPs({ 333: { command: "ib watchdog agent-1" }, 100: BOUNCE_SH });
+    stubProcesses({ 333: { command: "ib watchdog agent-1" }, 100: BOUNCE_SH });
 
     const result = await bounceWatch();
 
@@ -3415,7 +3405,7 @@ describe("bounceWatch", () => {
   });
 
   test("refuses when more than one ib watch is running", async () => {
-    stubPs({ 111: { command: "./ib watch", ppid: 100 }, 100: BOUNCE_SH, 222: { command: "/usr/local/bin/ib watch", ppid: 200 } });
+    stubProcesses({ 111: { command: "./ib watch", ppid: 100 }, 100: BOUNCE_SH, 222: { command: "/usr/local/bin/ib watch", ppid: 200 } });
 
     const result = await bounceWatch();
 
@@ -3426,7 +3416,7 @@ describe("bounceWatch", () => {
   });
 
   test("refuses when bounce.sh did not start ib watch, since nothing would relaunch it", async () => {
-    stubPs({ 111: { command: "ib watch", ppid: 200 }, 200: { command: "-zsh" } });
+    stubProcesses({ 111: { command: "ib watch", ppid: 200 }, 200: { command: "-zsh" } });
 
     const result = await bounceWatch();
 
@@ -3437,7 +3427,7 @@ describe("bounceWatch", () => {
   });
 
   test("a watcher-originated request cannot bounce a different watcher", async () => {
-    stubPs({ 111: { command: "./ib watch", ppid: 100 }, 100: BOUNCE_SH });
+    stubProcesses({ 111: { command: "./ib watch", ppid: 100 }, 100: BOUNCE_SH });
 
     const result = await bounceWatch(222);
 
@@ -3447,7 +3437,7 @@ describe("bounceWatch", () => {
   });
 
   test("removes the marker when ib watch could not be signalled", async () => {
-    stubPs({ 111: { command: "ib watch", ppid: 100 }, 100: BOUNCE_SH });
+    stubProcesses({ 111: { command: "ib watch", ppid: 100 }, 100: BOUNCE_SH });
     const { killPidCtx } = await import("./agents");
     killPidCtx.set(() => false);
 

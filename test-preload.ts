@@ -36,7 +36,7 @@ import { stateChildPidsCtx, stateProcessCommandCtx, stateProcessListCtx } from "
  * never ran, so every spawn context kept the live `Bun.spawn`.
  */
 import "./test-preload-home";
-import { coordinatorSpawnCtx } from "./src/coordinator";
+import { bounceProcessCtx, coordinatorSpawnCtx } from "./src/coordinator";
 import { spawnCtx as tmuxPollerSpawnCtx } from "./src/tmux-poller";
 import { gitStatusSpawnCtx } from "./src/git-status";
 import { codexLiveSpawnCtx } from "./src/codex-live-usage";
@@ -108,6 +108,7 @@ export const safeTestSpawnRunner: SpawnFn = (): SpawnResult => ({
 // Importing these modules only constructs the SpawnContext singletons (no spawn
 // happens at module load), then we replace their reset baseline with the stub.
 coordinatorSpawnCtx.setDefault(safeTestSpawnRunner);
+bounceProcessCtx.setDefault({ list: async () => [], parent: async () => null, command: async () => null });
 tmuxPollerSpawnCtx.setDefault(safeTestSpawnRunner);
 
 // The dashboard's "Git Status" stoplight probe (src/git-status.ts) runs

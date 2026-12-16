@@ -217,28 +217,6 @@ export function sanitizeForDisplay(s: string): string {
     .replace(/[\x00-\x1f\x7f-\x9f]/g, "?");
 }
 
-/**
- * Parse the output of `ps -o pid=,command= -A` into a list of `{ pid, command }`
- * entries. Each line has the pid (possibly left-padded by `ps`), one or more
- * spaces, then the command tail. Blank or unparseable lines are skipped.
- */
-export function parsePsLines(stdout: string): OrphanProcess[] {
-  const out: OrphanProcess[] = [];
-  for (const raw of stdout.split("\n")) {
-    const line = raw.replace(/^\s+/, "");
-    if (!line) continue;
-    // `ps -o pid=,command=` always emits PID, then whitespace, then command.
-    const m = line.match(/^(\d+)\s+(.+)$/);
-    if (!m) continue;
-    const pid = parsePid(m[1]!);
-    if (pid === null) continue;
-    const command = m[2]!.trim();
-    if (!command) continue;
-    out.push({ pid, command });
-  }
-  return out;
-}
-
 async function listAllProcesses(): Promise<OrphanProcess[]> {
   return stateProcessListCtx.fn().catch(() => []);
 }

@@ -1,3 +1,4 @@
+import { readProcessCommand, readProcessCommands, readProcessParent } from "./process-table";
 import * as runtimeNames from "./runtime-names";
 /**
  * System coordinator configuration, prompt, permissions, and lifecycle.
@@ -2391,19 +2392,25 @@ export const bounceNoticeCtx = new InjectionContext<(message: string) => Promise
   },
 );
 
-/** True when a `ps` command line is the bash process running bounce.sh. */
+/** True when a process command line is the bash process running bounce.sh. */
 export function isBounceScriptProcess(command: string): boolean {
   return /(?:^|[\s/])bounce\.sh(?:\s|$)/.test(command);
 }
 
 /**
- * True when a `ps` command line runs an `ib` binary as `ib watch`. Anchored
+ * True when a process command line runs an `ib` binary as `ib watch`. Anchored
  * at the start: an agent's claude process carries its whole spawn prompt in
  * argv, and a prompt that mentions "ib watch" must not count as a dashboard.
  */
 function isIbWatchCommand(command: string): boolean {
   return /^(?:\S*\/)?ib\s+watch(?:\s|$)/.test(command);
 }
+
+export const bounceProcessCtx = new InjectionContext({
+  list: () => readProcessCommands(),
+  parent: (pid: number) => readProcessParent(pid),
+  command: (pid: number) => readProcessCommand(pid),
+});
 
 /**
  * `ib bounce`: ask the running `ib watch` to quit the way Ctrl+C does, so
@@ -2425,14 +2432,8 @@ function isIbWatchCommand(command: string): boolean {
  */
 export async function bounceWatch(expectedPid?: number): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
   const refuse = (stderr: string) => ({ ok: false, exitCode: 1, stdout: "", stderr });
-  const ps = async (field: string, pid: number): Promise<string> => {
-    const result = await coordinatorSpawnCtx.run(["ps", "-o", `${field}=`, "-p", String(pid)]);
-    return result.exitCode === 0 ? result.stdout.trim() : "";
-  };
-  // Dynamic: state-command imports this module.
-  const { parsePsLines } = await import("./state-command");
-  const table = await coordinatorSpawnCtx.run(["ps", "-o", "pid=,command=", "-A"]);
-  const watchers = (table.exitCode === 0 ? parsePsLines(table.stdout) : [])
+  const processes = bounceProcessCtx.fn;
+  const watchers = (await processes.list().catch(() => []))
     .filter((proc) => isIbWatchCommand(proc.command))
     .map((proc) => proc.pid);
   if (watchers.length === 0) return refuse("ib watch is not running");
@@ -2443,8 +2444,8 @@ export async function bounceWatch(expectedPid?: number): Promise<{ ok: boolean; 
   if (expectedPid !== undefined && pid !== expectedPid) {
     return refuse("Could not identify this ib watch process for a bounce.");
   }
-  const parent = parseInt(await ps("ppid", pid), 10);
-  if (!Number.isInteger(parent) || !isBounceScriptProcess(await ps("command", parent))) {
+  const parent = await processes.parent(pid);
+  if (parent === null || !isBounceScriptProcess((await processes.command(parent))?.trim() ?? "")) {
     return refuse(`ib watch (pid ${pid}) was not started by bounce.sh, so nothing would relaunch it. Start ib watch with ./bounce.sh to use ib bounce.`);
   }
 

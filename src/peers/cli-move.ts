@@ -5,7 +5,7 @@ import { resolveRepo, type RepoEntry } from "../registry";
 import * as runtimeNames from "../runtime-names";
 import type { ResolvedSendTarget } from "../resolve-target";
 import {
-  checkMoveSource, checkMoveTarget, MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_NOT_RUNNING, parseMoveCheckReply,
+  checkMoveSource, checkMoveTarget, MOVE_CHECK_HOST_DEADLINE_MS, MOVE_CHECK_INTERRUPTED, MOVE_CHECK_NOT_RUNNING, parseMoveCheckReply,
   type MoveCheckDeps, type MoveCheckFindings, type MoveCheckReply, type MoveCheckRequest,
 } from "./move-check";
 import { remoteLifecycleDenial } from "./remote-start-caller";
@@ -70,8 +70,12 @@ function destination(raw: string, local: string, peers: Peer[]): Machine | strin
 /** The paired machine's half, parsed again: the CLI does not trust its own ib watch's output blindly. */
 async function remoteHalf<R extends MoveCheckRequest>(deps: MoveCliDeps, machine: Required<Machine>, request: R, signal: AbortSignal): Promise<MoveCheckReply<R["role"]> | string> {
   const result = await deps.handoff(machine.peer, machine.name, request, signal);
-  // An ib watch started before move checks existed refuses the request it does not know.
-  if (!result.ok && result.stderr === "Invalid peer-outbox request") return "This machine's ib watch predates move checks: restart it";
+  // An ib watch started before move checks existed refuses the request it does
+  // not know. That watch, and the failures below, are this machine's, not the
+  // paired machine's problem: they end the check unattributed.
+  if (!result.ok && result.stderr === "Invalid peer-outbox request") throw new Error(MOVE_CHECK_OLD_WATCH);
+  if (!result.ok && result.stderr === "Watcher shutting down") throw new Error(MOVE_CHECK_INTERRUPTED);
+  if (!result.ok && LOCAL_HANDOFF_FAILURES.has(result.stderr)) throw new Error(result.stderr);
   if (!result.ok) return result.stderr || result.stdout || "Move check failed";
   let raw: unknown;
   try { raw = JSON.parse(result.stdout); } catch { return "Malformed move-check result"; }
@@ -90,6 +94,12 @@ function report(id: string, from: string, to: string, halves: { machine: string;
 }
 
 const halfFailure = (reason: string): MoveCheckFindings => ({ problems: [reason], warnings: [] });
+
+/** Handoff failures of this machine's own ib watch, as the peer outbox reports them. */
+const LOCAL_HANDOFF_FAILURES = new Set([MOVE_CHECK_NOT_RUNNING, MOVE_CHECK_INTERRUPTED, "ib watch did not take the request within 10 s"]);
+
+/** This machine's ib watch is too old to hand a move check to the paired machine. */
+export const MOVE_CHECK_OLD_WATCH = "This machine's ib watch predates move checks: restart ib watch here";
 
 /**
  * The id of a local address (`<agent>`, `@<repo>/<agent>` or
@@ -216,6 +226,8 @@ async function check(parsed: { agent: string; machine: string }, deps: MoveCliDe
   if (from.name === to.name) return fail(`${id} is already on ${to.name}`);
   if (from.peer && to.peer) return fail(`One end of a move must be this machine (${local})`);
 
+  // Either way the paired machine's half goes through this machine's ib watch.
+  if (!await deps.hasWatcher()) return fail(MOVE_CHECK_NOT_RUNNING);
   const checkDeps = await deps.checkDeps();
   if (agent) {
     // This machine has the agent; the paired machine would receive it.

@@ -30,6 +30,8 @@ export const MAX_MOVE_CHECK_LINES = 32;
 export const MAX_MOVE_CHECK_LINE_CHARS = 300;
 /** What the CLI says when no ib watch here can ask the paired machine. */
 export const MOVE_CHECK_NOT_RUNNING = "Moving agents needs ib watch running on this machine";
+/** A move check whose ib watch here stopped after taking it (recovery, or a shutdown). */
+export const MOVE_CHECK_INTERRUPTED = "ib watch stopped during the move check";
 /** Ids, nicknames and type names are file and directory names here: at most 255 characters. */
 const MAX_ID_CHARS = 255;
 const OBJECT_ID = /^([0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -158,16 +160,14 @@ export async function checkMoveSource(agent: Agent, deps: MoveCheckDeps, signal?
   if (cli !== "claude") problems.push(`Only Claude agents can move; ${agent.id} runs ${cli ?? "an unknown CLI"}`);
   if (meta.worktree === false) problems.push("Agents without their own worktree cannot move");
   // What resume refuses before it starts anything (resumeAgent): a saved model
-  // that is not `<cli>:<model>`, and an enabled sandbox without its paths.
+  // that is not `<cli>:<model>`. (Its frozen sandbox paths name this machine's
+  // paths; a move derives them again on the receiving machine.)
   const rawModel = typeof meta.model === "string" && meta.model !== "null" ? meta.model : "";
   if (cli === "claude" && rawModel && !resumableModel(rawModel)) {
     problems.push(`${agent.id} would not resume: its saved model ${rawModel} is not <cli>:<model>`);
   }
   const { resolveSandboxConfig } = await import("../sandbox");
   const sandbox = resolveSandboxConfig({ sandbox: meta.sandbox }).enabled;
-  if (sandbox && !meta.paths) {
-    problems.push(`${agent.id} would not resume: its sandbox has no paths block; refresh its sandbox first`);
-  }
   const agentDir = agent.storageDir ?? join(runtimeNames.agentsDir(agent.repoPath), agent.id);
   const worktree = join(agentDir, "repo");
   if (meta.worktree !== false) {
@@ -272,8 +272,10 @@ export async function checkMoveTarget(facts: MoveAgentFacts, deps: MoveCheckDeps
   let repoId: string | null = null;
   try { repoId = await deps.repoId(repo.path); }
   catch { problems.push(`Could not read the repository id of ${repo.name}`); }
+  // Rehire runs the agent in tmux, whether or not this repo has had an agent here.
+  if (!deps.onPath("tmux")) problems.push("tmux was not found on this machine's PATH");
   // No id yet: no agent ever ran in this repo here, so no session has its name.
-  if (repoId !== null) {
+  else if (repoId !== null) {
     const probe = await deps.run(["tmux", "has-session", "-t", tmuxSessionTarget(runtimeNames.tmuxSessionName(repoId, facts.id))], signal);
     if (probe.exitCode === 0) problems.push(`A tmux session for ${facts.id} is already running`);
     else if (!NO_TMUX_SESSION.test(probe.stderr.trim())) problems.push(`Could not ask tmux whether ${facts.id} has a session here`);
@@ -409,8 +411,10 @@ export function parseMoveCheckReply<R extends MoveCheckRequest>(raw: Record<stri
  * opened for reading or seen to be a symlink, as its copy needs).
  */
 async function localRetirementProblem(agentDir: string, worktree: string, signal?: AbortSignal): Promise<string | null> {
-  const { hasUnfinishedRetirement, visitRetirementUntracked } = await import("../agent-lifecycle");
+  const { hasUnfinishedRetirement, retirementFileProblem, visitRetirementUntracked } = await import("../agent-lifecycle");
   if (await hasUnfinishedRetirement(agentDir)) return "an unfinished retirement left its recovery state; resolve it first";
+  const file = await retirementFileProblem(agentDir, worktree);
+  if (file) return file;
   try {
     await visitRetirementUntracked(worktree, async (relativePath, source) => {
       const info = await lstat(source);

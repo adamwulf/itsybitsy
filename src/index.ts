@@ -1167,9 +1167,12 @@ export async function main() {
   // --help` resolves to the "team" entry.
   // `ib notes set <repo> <text...>` takes free text, so only the verb and repo
   // positions ask for help; a -h or --help after the repo is part of the notes.
+  // `ib move` takes operands after `--` (a machine named -h is an operand there).
   const wantsHelp = command === "notes"
     ? args.slice(1, 3).some((a) => a === "--help" || a === "-h")
-    : hasHelpFlag(args);
+    : command === "move" && args.includes("--")
+      ? hasHelpFlag(args.slice(0, args.indexOf("--")))
+      : hasHelpFlag(args);
   // The send parser checks --attach operands before returning its help text.
   if (command && command !== "send" && wantsHelp) {
     // Try the deepest match first: "<command> <sub>" if a sub is present.

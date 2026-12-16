@@ -209,6 +209,29 @@ async function copySnapshotEntry(source: string, destination: string): Promise<v
  * stays under the agent directory until archiveAgent moves it into the final
  * timestamped archive.
  */
+/** The agent-directory files a retirement copies when they are there; each must be a regular file. */
+const RETIREMENT_RUNTIME_FILES = ["agent.log", "prompt.txt", "start.sh", "exit-check.sh"] as const;
+
+/**
+ * Retirement's own refusal of a file it copies that is not a regular file
+ * (a symlink, say), checked read-only with its rules and in its words, or
+ * null. A move check runs it; `prepareAgentRetirement` checks the same files.
+ */
+export async function retirementFileProblem(agentDir: string, worktreePath: string): Promise<string | null> {
+  const regular = (path: string) => lstat(path).then(info => info.isFile(), () => false);
+  const present = (path: string) => Bun.file(path).exists().catch(() => false);
+  if (!await regular(join(agentDir, "meta.json"))) return "agent meta.json is not a regular file";
+  for (const fileName of RETIREMENT_RUNTIME_FILES) {
+    const source = join(agentDir, fileName);
+    if (await present(source) && !await regular(source)) return `${fileName} is not a regular file`;
+  }
+  const coordinatorSettings = join(agentDir, ".claude", "settings.local.json");
+  if (await present(coordinatorSettings) && !await regular(coordinatorSettings)) return "coordinator settings.local.json is not a regular file";
+  const worktreeSettings = join(worktreePath, ".claude", "settings.local.json");
+  if (await present(worktreeSettings) && !await regular(worktreeSettings)) return "worktree settings.local.json is not a regular file";
+  return null;
+}
+
 /**
  * Whether an unfinished retirement left its payload in `agentDir`. Its
  * recovery state blocks every later retirement until it is resolved
@@ -314,7 +337,7 @@ export async function prepareAgentRetirement(
       throw new Error("agent meta.json is not a regular file");
     }
     await cp(metaSource, join(runtimeDir, "meta.json"));
-    for (const fileName of ["agent.log", "prompt.txt", "start.sh", "exit-check.sh"]) {
+    for (const fileName of RETIREMENT_RUNTIME_FILES) {
       const source = join(agentDir, fileName);
       if (await Bun.file(source).exists().catch(() => false)) {
         if (!(await lstat(source)).isFile()) {

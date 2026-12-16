@@ -258,10 +258,25 @@ describe("runMove", () => {
     expect((await runMove(["worker-1", "studio", "--check"], deps)).stderr).toBe("Ambiguous machine: studio");
   });
 
+  test("this machine's ib watch failures end the check under no machine's name", async () => {
+    const stopped = fixture({ watcher: false });
+    expect((await runMove(["worker-1", "laptop-b", "--check"], stopped.deps)).stderr).toBe("Moving agents needs ib watch running on this machine");
+    expect(stopped.handoffs).toEqual([]);
+    for (const [stderr, expected] of [
+      ["ib watch did not take the request within 10 s", "ib watch did not take the request within 10 s"],
+      ["Watcher shutting down", "ib watch stopped during the move check"],
+      ["ib watch stopped during the move check", "ib watch stopped during the move check"],
+    ]) {
+      const { deps } = fixture({ replies: { "laptop-b": { ok: false, exitCode: 1, stdout: "", stderr: stderr! } } });
+      expect((await runMove(["worker-1", "laptop-b", "--check"], deps)).stderr).toBe(expected!);
+    }
+  });
+
   test("an ib watch older than move checks is told apart from a failed check", async () => {
     const { deps } = fixture({ replies: { "laptop-b": { ok: false, exitCode: 1, stdout: "", stderr: "Invalid peer-outbox request" } } });
-    expect((await runMove(["worker-1", "laptop-b", "--check"], deps)).stderr)
-      .toBe("worker-1 cannot move from laptop-a to laptop-b:\n  laptop-b: This machine's ib watch predates move checks: restart it");
+    // The watch that needs a restart is this machine's, in either direction.
+    expect((await runMove(["worker-1", "laptop-b", "--check"], deps)).stderr).toBe("This machine's ib watch predates move checks: restart ib watch here");
+    expect((await runMove(["laptop-b/worker-9", "laptop-a", "--check"], deps)).stderr).toBe("This machine's ib watch predates move checks: restart ib watch here");
   });
 
   test("one end must be this machine, and the two ends must differ", async () => {

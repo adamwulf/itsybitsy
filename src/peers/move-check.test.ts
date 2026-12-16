@@ -36,6 +36,8 @@ function deps(options: {
   retirement?: string;
   repoId?: string | null | Error;
   sandboxUnavailable?: string;
+  /** Commands missing from PATH. */
+  missing?: string[];
   paths?: Record<string, PathState>;
   claude?: boolean;
 } = {}) {
@@ -76,7 +78,7 @@ function deps(options: {
     machineName: async () => "laptop-a",
     pathState: async path => options.paths?.[path] ?? "missing",
     hasEntry: async (dir, name) => options.paths?.[`${dir}/${name}`] === "present",
-    onPath: () => options.claude !== false,
+    onPath: name => !(options.missing ?? []).includes(name) && (name !== "claude" || options.claude !== false),
     sandboxUnavailable: () => options.sandboxUnavailable ?? null,
   };
   return { deps: d, ran };
@@ -164,14 +166,15 @@ describe("checkMoveSource", () => {
     expect((await checkMoveSource(codex, d)).problems[0]).toBe("Only Claude agents can move; codex-1 runs codex");
   });
 
-  test("what resume refuses before starting is a problem: a model that is not <cli>:<model>, a sandbox without its paths", async () => {
+  test("a saved model resume would refuse is a problem; the frozen sandbox paths are not, as a move derives them again", async () => {
     const legacy = agent("worker-1", { model: "sonnet" });
     const { deps: d } = deps({ agents: [legacy], commands: movable("worker-1") });
     expect((await checkMoveSource(legacy, d)).problems).toEqual(["worker-1 would not resume: its saved model sonnet is not <cli>:<model>"]);
     const unpathed = agent("worker-1", { paths: undefined });
     const found = await checkMoveSource(unpathed, deps({ agents: [unpathed], commands: movable("worker-1") }).deps);
-    expect(found.problems).toEqual(["worker-1 would not resume: its sandbox has no paths block; refresh its sandbox first"]);
-    // An agent whose sandbox is off needs no paths block, and says so in its facts.
+    expect(found.problems).toEqual([]);
+    expect(found.agent?.sandbox).toBe(true);
+    // An agent whose sandbox is off says so in its facts.
     const off = agent("worker-1", { paths: undefined, sandbox: { enabled: false, rawAllow: [], domains: [] } });
     const offFound = await checkMoveSource(off, deps({ agents: [off], commands: movable("worker-1") }).deps);
     expect(offFound.problems).toEqual([]);
@@ -287,6 +290,14 @@ describe("checkMoveTarget", () => {
     expect((await checkMoveTarget(facts, denied.deps)).problems).toEqual(["Could not ask tmux whether worker-1 has a session here"]);
   });
 
+  test("no tmux on this machine is a problem, even for a repo that never had an agent here", async () => {
+    for (const repoId of ["rid", null]) {
+      const { deps: d, ran } = deps({ commands: ready, repoId, missing: ["tmux"] });
+      expect((await checkMoveTarget(facts, d)).problems).toEqual(["tmux was not found on this machine's PATH"]);
+      expect(ran).not.toContain(tmux);
+    }
+  });
+
   test("a sandboxed agent needs a machine that can run its sandbox", async () => {
     const { deps: d } = deps({ commands: ready, sandboxUnavailable: "Seatbelt requires macOS (this machine is linux)" });
     expect((await checkMoveTarget({ ...facts, sandbox: true }, d)).problems)
@@ -357,9 +368,16 @@ describe("this machine's dependencies", () => {
       const agentDir = join(dir, "worker-1");
       const worktree = join(agentDir, "repo");
       await mkdir(agentDir, { recursive: true });
+      await Bun.write(join(agentDir, "meta.json"), "{}");
       await git(repo, "worktree", "add", "-b", "agent/worker-1", worktree);
       const { retirementProblem } = await localMoveCheckDeps();
       expect(await retirementProblem(agentDir, worktree)).toBeNull();
+      // A settings file shared by a link: retirement copies only regular files.
+      await mkdir(join(worktree, ".claude"));
+      await Bun.write(join(dir, "shared.json"), "{}");
+      await symlink("../../../shared.json", join(worktree, ".claude", "settings.local.json"));
+      expect(await retirementProblem(agentDir, worktree)).toBe("worktree settings.local.json is not a regular file");
+      await rm(join(worktree, ".claude"), { recursive: true });
       await symlink("../../app/settings.txt", join(worktree, "shared-settings.txt"));
       expect(await retirementProblem(agentDir, worktree)).toBe("untracked symlink escapes worktree: shared-settings.txt");
       await rm(join(worktree, "shared-settings.txt"));
